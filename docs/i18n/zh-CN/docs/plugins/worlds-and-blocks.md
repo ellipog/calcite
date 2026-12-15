@@ -58,6 +58,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `blocks_write(world, box, states, flags)` | 按相同顺序设置框内的所有方块状态，每个方块的设置方式与 `block_set` 相同。最多 4,096 个方块。 | 超过 4,096 个方块、某条边方向颠倒或状态不是每个方块 4 字节时返回 `bad_argument`。`block_set` 对其中任一方块会给出的拒绝都会拒绝整个框，什么都不会设置。 |
 | `block_entity_nbt_read(world, pos)` | 方块实体的 NBT，与 `/data get block` 显示的相同。 | `unsupported`。 |
 | `block_entity_nbt_merge(world, pos, nbt)` | 将 NBT 合并到方块实体中，与 `/data merge block` 相同，并发送给客户端。 | `unsupported`。 |
+| `container_set_loot_table(world, pos, table, seed)` | 像 `/data merge block` 一样，为本区域内已加载的容器方块设置尚未生成的战利品表和种子。需要 `world_write`。可以在同一次调用中先用 `block_set` 放置容器，再调用此函数。种子为零时使用常规随机源。 | 战利品表 ID 无效或方块不支持战利品表时返回 `bad_argument`。 |
 
 ## 方块何时被设置 {#when-blocks-are-set}
 

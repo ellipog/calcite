@@ -40,6 +40,7 @@ import registry.item_views.{CUSTOM_DATA, has_marker}
 import registry.registries.{Registries, builtin_registries}
 import protocol.play.{Abilities as PlayerAbilities}
 import registry.builtin.{builtin_entries}
+import resources.identifier.{Identifier}
 import server.counters.{IdBlock, Seeds}
 import server.regions.{Owners}
 import server.users.{Profiles}
@@ -366,6 +367,7 @@ pub struct BlockWrite {
     pub z: i32
     pub state: u32
     pub flags: i32
+    pub loot: (String, i64)? = none
 }
 
 /// The levels of the server's worlds, by world index, which a region call reads where they are
@@ -385,6 +387,7 @@ pub interface LentWorlds {
     fn full(self, dim: usize, cx: i32, cz: i32) -> bool
     /// How many block states there are in world `dim`, vanilla's and any custom blocks'.
     fn states(self, dim: usize) -> u32
+    fn loot_container(self, dim: usize, state: u32) -> bool
 }
 
 /// What a `mob_ai` call reads of the blocks of its mob's world: the world's level itself, read
@@ -425,6 +428,7 @@ pub enum PlayerChange {
     Prefix(u64, String)
     Level(u64, i32?)
     Abilities(u64, Abilities)
+    Heal(u64, f32)
     // Where to, as `/tp` takes them, into another world too.
     Teleport(u64, Location)
     Handoff(u64, Location)
@@ -2509,6 +2513,12 @@ impl HostV1 for CoreHost {
         return self.queue_player(PlayerChange.Mode(player.raw, GameType.by_id(i32.wrap(mode))), 0)
     }
 
+    fn player_heal(mut self, ctx: CtxToken, player: AbiHandle, amount: f32) -> i32 {
+        if not amount.is_finite() or amount < 0.0f32 { return STATUS_BAD_ARGUMENT }
+        if let err(e) = self.local_player(player, true) { return e }
+        return self.queue_player(PlayerChange.Heal(player.raw, amount), 0, some(player))
+    }
+
     fn player_send(mut self, ctx: CtxToken, player: AbiHandle, text: List<u8>, overlay: bool) -> i32 {
         if text.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
@@ -3021,6 +3031,43 @@ impl HostV1 for CoreHost {
     // set them (CAL-2200).
     fn block_set(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, state: u32, flags: u32) -> i32 {
         return self.keep_writes(world, BlockBox { min_x: pos.x, min_y: pos.y, min_z: pos.z, max_x: pos.x, max_y: pos.y, max_z: pos.z }, [state], flags)
+    }
+
+    fn container_set_loot_table(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, table: String, seed: i64) -> i32 {
+        let ok(id) = Identifier.parse(table) else return STATUS_BAD_ARGUMENT
+        if id.path.is_empty() { return STATUS_BAD_ARGUMENT }
+        let name = id.to_string()
+        if name.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        let b = match s.value.bindings {
+            some(bindings) => bindings.copy(),
+            none => { unsafe { _ = s.into_ptr() }; return STATUS_UNSUPPORTED },
+        }
+        let status = write_status(b, world, BlockBox { min_x: pos.x, min_y: pos.y, min_z: pos.z, max_x: pos.x, max_y: pos.y, max_z: pos.z }, [])
+        if status != STATUS_OK {
+            unsafe { _ = s.into_ptr() }
+            return status
+        }
+        let levels = b.levels!
+        let dim = usize(world.index())
+        var state = levels.state(dim, pos.x, pos.y, pos.z)
+        var e = s.value.changes()
+        var i = e.value.blocks.len()
+        while i > 0 {
+            i -= 1
+            if e.value.blocks[i].loot == none and e.value.blocks[i].world == world.raw and e.value.blocks[i].x == pos.x and e.value.blocks[i].y == pos.y and e.value.blocks[i].z == pos.z {
+                state = some(e.value.blocks[i].state)
+                break
+            }
+        }
+        let found = state else return leave(s, e, STATUS_NOT_FOUND)
+        if not levels.loot_container(dim, found) { return leave(s, e, STATUS_BAD_ARGUMENT) }
+        if e.value.blocks.len() >= MAX_BLOCK_WRITES { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        let bytes = BLOCK_WRITE_BYTES + name.len()
+        let reserved = if e.value.blocks.is_empty() { s.value.reserve(bytes) } else { s.value.reserve_more(bytes) }
+        if not reserved { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        e.value.blocks.push(BlockWrite { world: world.raw, x: pos.x, y: pos.y, z: pos.z, state: found, flags: 0, loot: some((name, seed)) })
+        return leave(s, e, STATUS_OK)
     }
 
     // A box's blocks are set as `block_set` sets each, in Y, then Z, then X order.
