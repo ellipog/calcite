@@ -187,6 +187,13 @@ impl StorageInstance for Slow {
 
     fn load(mut self, kind: RecordKind, pos: ChunkPos) -> InstanceRead {
         self.call("load {kind.folder()}")
+        if pos == guarded_pos() {
+            if let ok(some(mode)) = read_text(self.mode.copy()) {
+                if mode == "corrupt {kind.folder()}" {
+                    return InstanceRead.Corrupt(String("checksum mismatch"))
+                }
+            }
+        }
         let file = file_in(self.dir.copy(), kind, pos)
         if let b = self.held.find(file.copy()) {
             return InstanceRead.Present(b.copy())
@@ -650,6 +657,7 @@ fn reads_child() {
     var scanning = scan_jobs
     var began = now()
     let scan = scanning.scan_starts(origin())
+    check(scan.unavailable, String("reads: a provider scan failure must not look absent"))
     var took = now().nanos_since(began)
     check(took >= BOUND_NS and took < SLOW_NS, "reads: the scan took {took / 1000000} ms")
     check(late_lines(scan.lines.copy()).is_empty(), "reads: the scan's own lines are {shown(scan.lines.copy())}")
@@ -660,7 +668,8 @@ fn reads_child() {
     let (now_owners, now_jobs, now_net) = reading(now_case.copy())
     var reading_now = now_jobs
     began = now()
-    _ = reading_now.read_starts_now(origin())
+    let proto = reading_now.read_starts_now(origin())
+    check(proto.unavailable and not proto.started, String("reads: a provider failure furnished a proto"))
     took = now().nanos_since(began)
     check(took >= BOUND_NS and took < SLOW_NS, "reads: the read waited for took {took / 1000000} ms")
     let now_logged = logged_by(mut reading_now)
@@ -745,8 +754,12 @@ fn recover(case: String, bound_ns: u64?, stamp: str) -> (Recovery, List<Entry>, 
 
 // The newest record of `key` the journal in `rescue` holds.
 fn journal_record(rescue: String, key: String) -> List<u8>? {
+    return journal_record_in(rescue, String("journal"), key)
+}
+
+fn journal_record_in(rescue: String, prefix: String, key: String) -> List<u8>? {
     var newest: List<u8>? = none
-    for (_, file) in journal_files(rescue, String("journal")) {
+    for (_, file) in journal_files(rescue, prefix) {
         if let ok(bytes) = read(file.copy()) {
             for b in read_journal(bytes).batches {
                 for rec in b.records {
@@ -1107,6 +1120,143 @@ fn peek() {
     println("ok peek")
 }
 
+fn guarded_pos() -> ChunkPos {
+    return ChunkPos { x: 125, z: 125 }
+}
+
+fn guarded_child(which: str) {
+    let case = folder_of(which)
+    let v = load_vanilla_data()
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    owners.set_call_bound_for_test(BOUND_NS)
+    var rig = served(v, net, mut owners, which)
+    let bytes = journal_chunk(case.copy(), "read failure")
+    put("{case}/original", bytes.copy())
+    let pos = guarded_pos()
+    put(file_in("{case}/store", RecordKind.Chunk, pos), bytes)
+    let mode = if which == "failed-timeout" { "load region" } else { "corrupt region" }
+    tell(case.copy(), mode)
+    rig.console(String("forceload add 2000 2000"))
+    let began = now()
+    var saw_fault = false
+    while not saw_fault and now().nanos_since(began) < 10000000000 {
+        rig.tick_n(5)
+        for line in rig.server.take_logs() {
+            if line.message.contains("checksum mismatch") or line.message == late(RecordKind.Chunk, "load") {
+                saw_fault = true
+            }
+        }
+    }
+    check(saw_fault, "{which}: failed read was not reported")
+    rig.tick_n(30)
+    check(not answer(mut rig, String("execute if loaded 2000 0 2000")).contains("passed"), "{which}: failed chunk was loaded")
+    check(journal_record("{case}/rescue", spatial_key(String(REGION), pos)) == none, "{which}: failed chunk was journaled")
+    _ = owners
+    exit(KILLED)
+}
+
+fn guarded(which: str) {
+    let case = fresh(which)
+    let out = Command.new(current_exe()).arg("cal_1886").env("CAL_1886_CHILD", String(which)).output()!
+    check(out.status.code == some(i32(KILLED)), "{which}: the server wasn't cut off: {out.status}: {out.text()}{out.error_text()}")
+    tell(case.copy(), "")
+    let pos = guarded_pos()
+    let file = file_in("{case}/store", RecordKind.Chunk, pos)
+    let want = read("{case}/original")!
+    check(read(file.copy())! == want, "{which}: failed chunk was saved")
+    let (recovered, lines, _) = recover(case.copy(), none, "2026-12-15_15-00-00")
+    match recovered {
+        Recovery.Done(_) | Recovery.Matched => {},
+        _ => panic("cal_1886: {which}: restart recovery failed: {shown(lines)}"),
+    }
+    check(read(file)! == want, "{which}: recovery changed the failed chunk")
+    remove_dir_all(case)!
+    println("ok {which}")
+}
+
+fn unreadable_entities_child() {
+    let case = folder_of("failed-entities")
+    let v = load_vanilla_data()
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    var rig = served(v, net, mut owners, "failed-entities")
+    let pos = guarded_pos()
+    let file = file_in("{case}/store", RecordKind.Entities, pos)
+    let encoded = pig_chunk()
+    let length = i64.wrap(encoded.len())
+    var ignored = List<Entry>()
+    let bytes = unpack(pos, Stored { sectors: encoded, length: length, external: External.None }, mut ignored)! ?? panic("test entity chunk is empty")
+    put(file.copy(), bytes.copy())
+    tell(case.copy(), "corrupt entities")
+    rig.console(String("forceload add 2000 2000"))
+    let began = now()
+    var saw_fault = false
+    while not saw_fault and now().nanos_since(began) < 10000000000 {
+        rig.tick_n(5)
+        for line in rig.server.take_logs() {
+            if line.message.contains("Failed to load entity chunk [125, 125]") and line.message.contains("checksum mismatch") {
+                saw_fault = true
+            }
+        }
+    }
+    check(saw_fault, String("entities: did not reach the unreadable entity path"))
+    rig.server.run_save_all_entity_chunks_for_test(0)
+    rig.tick_n(30)
+    let key = spatial_key(String("dimensions/minecraft/overworld/entities"), pos)
+    check(journal_record("{case}/rescue", key) == none, String("entities: failed chunk appeared in the saver journal"))
+    check(journal_record_in("{case}/rescue", String("entities-minecraft_overworld"), key) == none, String("entities: failed chunk appeared in its journal"))
+    check(read(file)! == bytes, String("entities: failed chunk was overwritten"))
+    _ = owners
+    exit(KILLED)
+}
+
+fn unreadable_entities() {
+    let case = fresh("failed-entities")
+    let out = Command.new(current_exe()).arg("cal_1886").env("CAL_1886_CHILD", "failed-entities").output()!
+    check(out.status.code == some(i32(KILLED)), "entities: the server wasn't cut off: {out.status}: {out.text()}{out.error_text()}")
+    remove_dir_all(case)!
+    println("ok failed-entities")
+}
+
+fn unreadable_poi_child() {
+    let case = folder_of("failed-poi")
+    let v = load_vanilla_data()
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    var rig = served(v, net, mut owners, "failed-poi")
+    let pos = guarded_pos()
+    let file = file_in("{case}/store", RecordKind.Poi, pos)
+    let bytes = journal_chunk(case.copy(), "poi read failure")
+    put(file.copy(), bytes.copy())
+    tell(case.copy(), "corrupt poi")
+    rig.console(String("forceload add 2000 2000"))
+    let began = now()
+    var saw_fault = false
+    while not saw_fault and now().nanos_since(began) < 10000000000 {
+        rig.tick_n(5)
+        for line in rig.server.take_logs() {
+            if line.message.contains("poi store") and line.message.contains("[125, 125]") and line.message.contains("checksum mismatch") {
+                saw_fault = true
+            }
+        }
+    }
+    check(saw_fault, String("poi: asynchronous failure was not reported"))
+    rig.tick_n(30)
+    check(not answer(mut rig, String("execute if loaded 2000 0 2000")).contains("passed"), String("poi: chunk loaded despite failed POI read"))
+    check(read(file)! == bytes, String("poi: failed record was overwritten"))
+    _ = owners
+    exit(KILLED)
+}
+
+fn unreadable_poi() {
+    let case = fresh("failed-poi")
+    let out = Command.new(current_exe()).arg("cal_1886").env("CAL_1886_CHILD", "failed-poi").output()!
+    check(out.status.code == some(i32(KILLED)), "poi: the server wasn't cut off: {out.status}: {out.text()}{out.error_text()}")
+    remove_dir_all(case)!
+    println("ok failed-poi")
+}
+
 // The server of `seal`, in the child: a hot restart's freeze, then its seal, the close of its
 // drain past the bound. The seal gives the store that didn't let go, so the restart fails, one
 // line says which call it was, and the server runs on, unsealed: the instance is called no more,
@@ -1234,6 +1384,14 @@ pub fn main() {
             play_child()
         } else if child == "peek" {
             peek_child()
+        } else if child == "failed-timeout" {
+            guarded_child("failed-timeout")
+        } else if child == "failed-corrupt" {
+            guarded_child("failed-corrupt")
+        } else if child == "failed-entities" {
+            unreadable_entities_child()
+        } else if child == "failed-poi" {
+            unreadable_poi_child()
         } else if child == "seal" {
             seal_child()
         } else if child == "failed_close" {
@@ -1261,6 +1419,10 @@ pub fn main() {
     play()
     drain()
     peek()
+    guarded("failed-timeout")
+    guarded("failed-corrupt")
+    unreadable_entities()
+    unreadable_poi()
     sealing()
     failing("failed_close")
     failing("failed_save")

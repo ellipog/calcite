@@ -570,19 +570,41 @@ impl Scheduler {
     // decoration ordering edges, before unwant removes those edges. Leave
     // unrelated roots and already completed work alone.
     fn unavailable_terrain(mut self, x: i32, z: i32) {
-        let failed = node(TERRAIN, x, z)
         self.out -= 1
+        _ = self.unavailable_node(node(TERRAIN, x, z))
+    }
+
+    pub fn unavailable_read(mut self, x: i32, z: i32, whole: bool) -> List<(i32, i32)> {
+        let kind = if whole { READ } else { PEEK }
+        let failed = node(kind, x, z)
+        if self.nodes.contains(failed) and self.nodes[failed].state == RUNNING {
+            return self.unavailable_node(failed)
+        }
+        return []
+    }
+
+    fn unavailable_node(mut self, failed: i64) -> List<(i32, i32)> {
         self.nodes[failed].state = WAITING
         var pending: List<i64> = [failed]
         var seen = Set<i64>()
         var roots = List<i64>()
+        var starts = List<i64>()
         while let n = pending.pop() {
             if seen.contains(n) { continue }
             seen.insert(n)
             if kind_of(n) == FINISH or (kind_of(n) == DECORATE and self.wants_decorated(x_of(n), z_of(n))) {
                 roots.push(n)
             }
+            if kind_of(n) == STARTS and self.nodes[n].starts_requested {
+                starts.push(n)
+            }
             for next in self.nodes[n].dependents { pending.push(next) }
+        }
+        var blocks = List<(i32, i32)>()
+        for n in starts {
+            self.nodes[n].starts_requested = false
+            blocks.push((x_of(n), z_of(n)))
+            self.drop_node(n)
         }
         for root in roots {
             let (cx, cz) = (x_of(root), z_of(root))
@@ -595,6 +617,7 @@ impl Scheduler {
         }
         // A withdrawal may have removed the last waiter while this job ran.
         self.drop_node(failed)
+        return blocks
     }
 
     // Drops the node if nothing waits for it and it's waiting or ready; then each node it needed
@@ -2436,6 +2459,8 @@ pub struct Generator {
     given_olds: Map<i64, OldChunk> = Map<i64, OldChunk>()
     // Each full chunk's save read whole, as `give_whole` has it, for a read to find (CAL-1185).
     given_wholes: Map<i64, WholeChunk> = Map<i64, WholeChunk>()
+    failed_peeks: Set<i64> = Set<i64>()
+    failed_wholes: Set<i64> = Set<i64>()
     // In a replay, the decorations the recording's generator did, in its order, not yet done
     // here (CAL-903).
     scripted: Deque<(i32, i32)> = Deque<(i32, i32)>()
@@ -2506,6 +2531,26 @@ impl Generator {
     /// generator read it (CAL-1185).
     pub fn give_whole(mut self, x: i32, z: i32, whole: own WholeChunk) {
         self.given_wholes.insert(chunk_key(x, z), whole)
+    }
+
+    pub fn give_failed_read(mut self, x: i32, z: i32, whole: bool) {
+        let key = chunk_key(x, z)
+        if whole {
+            self.failed_wholes.insert(key)
+        } else {
+            self.failed_peeks.insert(key)
+        }
+    }
+
+    fn read_failed(mut self, x: i32, z: i32, whole: bool) -> bool {
+        let key = chunk_key(x, z)
+        let failed = if whole { self.failed_wholes.contains(key) } else { self.failed_peeks.contains(key) }
+        if failed {
+            if whole { self.failed_wholes.remove(key) } else { self.failed_peeks.remove(key) }
+            _ = self.s.unavailable_read(x, z, whole)
+            self.s.unavailable.clear()
+        }
+        return failed
     }
 
     /// The decoration of the chunk at `x`, `z` the recording's generator did next, which this one,
@@ -2639,11 +2684,13 @@ impl Generator {
             }
             if let at = self.s.next_peek() {
                 let (px, pz) = at
+                if self.read_failed(px, pz, false) { continue }
                 self.s.peeked_with(px, pz, self.given.remove(chunk_key(px, pz)) ?? Saved.Nothing, self.given_starts.remove(chunk_key(px, pz)))
                 continue
             }
             if let at = self.s.next_read() {
                 let (rx, rz) = at
+                if self.read_failed(rx, rz, true) { continue }
                 self.s.read_whole(rx, rz, self.given_wholes.remove(chunk_key(rx, rz)))
                 continue
             }
@@ -2695,11 +2742,13 @@ impl Generator {
         loop {
             if let at = self.s.next_peek() {
                 let (px, pz) = at
+                if self.read_failed(px, pz, false) { continue }
                 self.s.peeked_old(px, pz, self.given.remove(chunk_key(px, pz)) ?? Saved.Nothing, self.given_starts.remove(chunk_key(px, pz)), self.given_olds.remove(chunk_key(px, pz)))
                 continue
             }
             if let at = self.s.next_read() {
                 let (rx, rz) = at
+                if self.read_failed(rx, rz, true) { continue }
                 self.s.read_whole(rx, rz, self.given_wholes.remove(chunk_key(rx, rz)))
                 continue
             }
@@ -2736,11 +2785,13 @@ impl Generator {
             while not self.s.is_finished(x, z) {
                 if let at = self.s.next_peek() {
                     let (px, pz) = at
+                    if self.read_failed(px, pz, false) { continue }
                     self.s.peeked_old(px, pz, self.given.remove(chunk_key(px, pz)) ?? Saved.Nothing, self.given_starts.remove(chunk_key(px, pz)), self.given_olds.remove(chunk_key(px, pz)))
                     continue
                 }
                 if let at = self.s.next_read() {
                     let (rx, rz) = at
+                    if self.read_failed(rx, rz, true) { continue }
                     self.s.read_whole(rx, rz, self.given_wholes.remove(chunk_key(rx, rz)))
                     continue
                 }
