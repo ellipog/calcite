@@ -2,6 +2,7 @@
 module test.support.plugin_terrain_replay
 
 import nbt.snbt.{parse}
+import nbt.tag.{Tag}
 import pack.data.{Data}
 import pack.vanilla.{vanilla_jar}
 import plugin.abi_v1.{AbiHandle, HANDLE_WORLD}
@@ -13,7 +14,7 @@ import plugin.wasm.{WasmConfig, WasmLimits}
 import protocol.wire.{Writer}
 import registry.registries.{Registries}
 import rig.registries.{load_vanilla}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT, Loaded}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT, Loaded, Whole, starts_of}
 import server.level.{Level}
 import server.link.{AdoptionStep, Input, Link, LocateAnswer, LocateRequest, StreamOutcome}
 import server.log.{Entry}
@@ -112,21 +113,26 @@ fn row(z: i32) -> List<ChunkPos> {
     return [ChunkPos { x: 0, z: z }, ChunkPos { x: 8, z: z }, ChunkPos { x: 16, z: z }]
 }
 
-fn same(a: Chunk, b: Chunk, what: String) {
+fn same(a: Chunk, b: Chunk, what: String, exact_palette: bool = true) {
     assert(a.biome_bytes() == b.biome_bytes(), "{what}: biomes differ")
     assert(a.section_count() == b.section_count(), "{what}: sections differ")
     for i in 0..a.section_count() {
         let left = a.section(i)
         let right = b.section(i)
-        var lb = List<u8>()
-        left.biomes().write_exact(mut lb)
-        var rb = List<u8>()
-        right.biomes().write_exact(mut rb)
-        if lb != rb {
-            panic("{what}: section {i}'s biome containers differ")
+        if exact_palette {
+            var lb = List<u8>()
+            left.biomes().write_exact(mut lb)
+            var rb = List<u8>()
+            right.biomes().write_exact(mut rb)
+            if lb != rb {
+                panic("{what}: section {i}'s biome containers differ")
+            }
         }
         for cell in 0..4096 {
             let (x, y, z) = (cell & 15, cell >> 8, (cell >> 4) & 15)
+            if not exact_palette and left.biome(x, y, z) != right.biome(x, y, z) {
+                panic("{what}: biome differs in section {i} at {cell}")
+            }
             if left.block(x, y, z) != right.block(x, y, z) {
                 panic("{what}: block differs in section {i} at {cell}")
             }
@@ -302,12 +308,14 @@ struct Recording {
     chunks: Map<i64, Chunk>
     details: Map<i64, (String, String)>
     arrivals: List<(u64, i64)>
+    starts: Map<i64, Tag> = Map<i64, Tag>()
+    warnings: List<String> = []
 }
 
 // Records `waves` of chunks asked of `workers` chunk workers, one wave after another, with what
 // the workers hand back recorded as `Network.dimension_read` records it and a tick of the loop
 // after each poll.
-fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, path: String, workers: i32, waves: List<List<ChunkPos>>, ordered: bool, saved: bool, park: bool = false) -> Recording {
+fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, path: String, workers: i32, waves: List<List<ChunkPos>>, ordered: bool, saved: bool, park: bool = false, save_generated: bool = false) -> Recording {
     var link = Link.record(Net.new()!)
     // As `Network.open_world` keeps it, with terrain providers live.
     if host.settings.live_terrain { link.block_numbering(host.block_numbering()) }
@@ -316,6 +324,8 @@ fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, 
     var chunks = Map<i64, Chunk>()
     var details = Map<i64, (String, String)>()
     var arrivals = List<(u64, i64)>()
+    var starts = Map<i64, Tag>()
+    var warnings = List<String>()
     var wave = 0
     for asks in waves {
         let dir = "{path}/{wave}"
@@ -364,7 +374,7 @@ fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, 
                     Done.RefsSaved(pos, stage) => link.refs_saved(0, pos, stage),
                     Done.RefsDropped(pos) => link.refs_dropped(0, pos),
                     Done.Decorated(pos, _, _, _, kept) => link.chunk_decorated(0, pos, kept),
-                    Done.Chunk(pos, io, bytes, _, loaded) => {
+                    Done.Chunk(pos, io, bytes, made, loaded) => {
                         let Loaded.Saved(s) = loaded else panic("the generator returned no chunk at {pos.x}, {pos.z}")
                         if s.init_only { link.chunk_init(0, pos) }
                         link.chunk_read(0, pos, io, bytes)
@@ -373,7 +383,12 @@ fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, 
                         if s.rest != none {
                             let rest = s.rest!.unpack()
                             details.insert(pos.pack(), (references_text(rest), decorated_text(rest)))
+                            if save_generated {
+                                starts.insert(pos.pack(), starts_of(rest.structures)!)
+                                jobs.save_chunk(pos, Whole { chunk: s.chunk.copy(), rest: s.rest!.copy(), light_on: false }, none)
+                            }
                         }
+                        if save_generated { for e in made { warnings.push(e.message.copy()) } }
                         received += 1
                         if received == asks.len() { jobs.close() }
                     },
@@ -389,7 +404,7 @@ fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, 
     }
     // The last batch settles at the next tick.
     tick(mut link, mut host, mut ticks, mut seen)
-    return Recording { log: link.take_log(), ticks: ticks, seen: seen, chunks: chunks, details: details, arrivals: arrivals }
+    return Recording { log: link.take_log(), ticks: ticks, seen: seen, chunks: chunks, details: details, arrivals: arrivals, starts: starts, warnings: warnings }
 }
 
 struct Replayed {
@@ -402,6 +417,8 @@ struct Replayed {
     terrain: List<String>
     // The records the generator didn't take.
     left: usize
+    starts: Map<i64, Tag> = Map<i64, Tag>()
+    warnings: List<String> = []
 }
 
 // Process each arrival before reading the next input, as Network.given does. With `lookups`, the
@@ -427,6 +444,8 @@ fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<Strin
     var chunks = Map<i64, Chunk>()
     var details = Map<i64, (String, String)>()
     var arrivals = List<(u64, i64)>()
+    var starts = Map<i64, Tag>()
+    var warnings = List<String>()
     while let input = link.next_input() {
         match input {
             Input.Tick(now) => {
@@ -443,6 +462,7 @@ fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<Strin
                     if biomes.len() != 2 or biomes.contains(-1) { link.diverged("a lookup at {pos.x}, {pos.z} found no biomes: {looked}") }
                 }
                 let loaded = level.make(pos, bytes, mut lines)
+                for e in lines { warnings.push(e.message.copy()) }
                 if let why = level.terrain_problem() {
                     link.diverged(why)
                     continue
@@ -453,6 +473,7 @@ fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<Strin
                     if s.rest != none {
                         let rest = s.rest!.unpack()
                         details.insert(pos.pack(), (references_text(rest), decorated_text(rest)))
+                        if let given = starts_of(rest.structures) { starts.insert(pos.pack(), given) }
                     }
                 } else {
                     link.diverged("no chunk at {pos.x}, {pos.z}")
@@ -492,7 +513,7 @@ fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<Strin
         }
     }
     if arrivals.len() != asks.len() { link.diverged(String("missing chunk arrival")) }
-    return Replayed { seen: seen, chunks: chunks, details: details, arrivals: arrivals, stopped: link.report().stopped, terrain: terrain, left: level.pending_terrain() }
+    return Replayed { seen: seen, chunks: chunks, details: details, arrivals: arrivals, stopped: link.report().stopped, terrain: terrain, left: level.pending_terrain(), starts: starts, warnings: warnings }
 }
 
 // The replay went as the recording did: the same effects at the same ticks, every record taken,
@@ -541,6 +562,43 @@ fn withdrawn_workers(world: World, dir: String, workers: i32) {
 fn provider_sources() -> List<(str, String)> {
     let source = String(PROVIDER)
     return [("ridge", source.replace("MARK", "2")), ("valley", source.replace("world == 2", "world == 1").replace("MARK", "3"))]
+}
+
+fn starts_source() -> String {
+    let valid = #"{id:"minecraft:buried_treasure",ChunkX:0,ChunkZ:0,references:0,Children:[{id:"minecraft:btp",BB:[I;0,60,0,0,60,0],O:-1,GD:0}]}"#
+    var good = List<u8>()
+    parse("[{valid}]")!.write_any(mut good)!
+    var bad = List<u8>()
+    let first = String(valid).replace("ChunkX:0", "ChunkX:1")
+    parse("[{first},{first}]")!.write_any(mut bad)!
+    let good_bytes = good.map(|b| "{b}").join(", ")
+    let bad_bytes = bad.map(|b| "{b}").join(", ")
+    return String(#"
+import calcite.abi
+import std.bytes.{i32_le}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    return abi.worldgen_claim(ctx, "*", 1, 0, 1, mut claim)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, _kind: u32, target: u64, _len: u32) -> i32 {
+    var stage = List<u8>()
+    if abi.worldgen_stage(ctx, mut stage) != 40 or i32_le(stage, 32) != 0 { return -1 }
+    let x = i32_le(stage, 16)
+    let z = i32_le(stage, 20)
+    if x == 0 and z == 0 { return abi.invocation_output(ctx, [GOOD_BYTES]) }
+    if x == 1 and z == 0 { return abi.invocation_output(ctx, [BAD_BYTES]) }
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) != 4 { return -1 }
+    var vanilla = List<u8>()
+    let status = abi.provider_call_vanilla(ctx, target, input, mut vanilla)
+    if status < 0 { return status }
+    return abi.invocation_output(ctx, vanilla)
+}
+"#).replace("GOOD_BYTES", good_bytes).replace("BAD_BYTES", bad_bytes)
 }
 
 // The same folders as the release fixtures' builds were made from.
@@ -1111,11 +1169,67 @@ fn replay_structure_starts(world: World) {
     assert(invalid.is_empty() and rejected.len() == 1 and tape.problem() != none, "invalid replay starts did not stop replay")
 }
 
+fn live_structure_starts(world: World, dir: String, builds: Builds) {
+    plugins("{dir}/starts", [("ridge", starts_source())])
+    var host = open_host(world, dir, builds, "starts", "live", [String("ridge")], 40, false)
+    var setup = world.setup.copy()
+    setup.terrain_hook = host.terrain_hook(0, 3, world.type_id, setup.seed, -64, 384)
+    assert(setup.terrain_hook != none, "no live structure-start hook")
+    var lines = List<Entry>()
+    let zip = setup_data(setup, mut lines)!
+    var worker = Worker.new(zip, setup)!
+    let rings = Rings { sets: [], lists: [] }
+    let (single, warnings) = worker.starts_one(0, 0, rings.copy(), false)
+    assert(warnings.is_empty() and single.len() == 1 and single[0].id == "minecraft:buried_treasure", "wrong live starts: {warnings}")
+    let Made.Starts(_, _, starts, problems, _) = worker.run(Job.Starts(0, 0, rings, false, List<(i64, List<Start>)>())) else panic("not structure starts")
+    assert(starts[0].len() == 1 and starts[0][0].tag().java_equals(single[0].tag()), "batch starts differ from single-chunk starts")
+    assert(starts[1].is_empty(), "partial invalid starts were published")
+    assert(problems.len() == 1 and problems[0].message.contains("duplicate structure minecraft:buried_treasure"), "missing validation warning: {problems}")
+    host.shutdown()
+
+    let asks: List<ChunkPos> = [ChunkPos { x: 0, z: 0 }, ChunkPos { x: 1, z: 0 }]
+    let ids: List<String> = [String("ridge")]
+    var live = open_host(world, dir, builds, "starts", "record", ids, 40, false)
+    let hook = live.terrain_hook(0, 3, world.type_id, world.setup.seed, -64, 384)
+    let path = "{dir}/starts-chunks"
+    let rec = record_waves(world, mut live, hook, path, 1, [asks.copy()], false, false, save_generated: true)
+    live.shutdown()
+    var replay = open_host(world, dir, builds, "starts", "replay", ids, 40, true)
+    let selected = replay.replay_terrain(0, 3, world.type_id, world.setup.seed, -64, 384)
+    assert(selected == some(ids.copy()), "no replay structure-start provider selected")
+    let back = replay_log(world, rec.log, mut replay, selected, asks)
+    matches(rec, back, asks, "recorded structure starts")
+    assert(replay.settle_terrain(skip_empty: true).is_empty(), "replay ran the structure-start provider")
+    replay.shutdown()
+    assert(rec.warnings.any(|w| w.contains("duplicate structure minecraft:buried_treasure")), "recording omitted structure-start warning")
+    assert(back.warnings.any(|w| w.contains("duplicate structure minecraft:buried_treasure")), "replay omitted structure-start warning")
+    var regions = RegionStorage.new("{path}/0", false)
+    var level = Level.new(4, 4)
+    var flat = FlatWorld.empty(world.ctx.table.copy(), -64, 24, world.ctx.format.plains)
+    level.ground(flat.take_chunk()!)
+    level.open(none, world.ctx.copy(), some(world.setup.copy()))
+    for pos in asks {
+        let at = pos.pack()
+        let expected = rec.starts.find(at) else panic("missing recorded starts for {pos}")
+        let logged_starts = back.starts.find(at) else panic("missing replayed starts for {pos}")
+        assert(expected.java_equals(logged_starts), "replay starts differ at {pos}")
+        var reloaded_lines = List<Entry>()
+        let read = regions.read_chunk(pos, mut reloaded_lines)
+        let Loaded.Saved(saved) = level.make(pos, read, mut reloaded_lines) else panic("no saved chunk at {pos}: {reloaded_lines}")
+        let rest = saved.rest!.unpack()
+        assert(expected.java_equals(starts_of(rest.structures)!), "reloaded starts differ at {pos}")
+        same(rec.chunks[at], saved.chunk.value, "reloaded structure-start chunk {pos}", exact_palette: false)
+        assert(rec.chunks[at].heightmap_longs(WORLD_SURFACE) == saved.chunk.value.heightmap_longs(WORLD_SURFACE), "reloaded surface heights differ at {pos}")
+    }
+    regions.close()!
+}
+
 fn exercise_core(dir: String, builds: Builds) {
     tags()
     locate_answers()
     let (world, _) = make_world(dir)
     replay_structure_starts(world)
+    live_structure_starts(world, dir, builds)
     let type_id = world.type_id
     let seed = world.setup.seed
     codec(world.setup.table, world.ctx.format.plains)
@@ -1544,6 +1658,7 @@ fn tags() {
 fn all_replay_sources() -> List<(str, String)> {
     var sources = provider_sources()
     sources.push(("ridge", String(CUSTOM_PROVIDER)))
+    sources.push(("ridge", starts_source()))
     return sources
 }
 

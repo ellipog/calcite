@@ -32,7 +32,7 @@ import plugin.permissions.{Answer, PermissionProvider}
 import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServiceHost}
 import plugin.registries.{Def, PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.text.{checked_message, checked_wire, component_tag}
-import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, StageInfo}
+import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, SCOPE_WORLDGEN, StageInfo}
 import plugin.worldgen.{Generation, SectionEdits}
 import plugin.worldgen_selection.{Claim, StageClaim, WORLDGEN_TARGETS, valid_target}
 import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs}
@@ -816,6 +816,22 @@ pub interface ServiceRouter {
     fn refuse_rest(mut self)
 }
 
+pub interface WorldgenContinuation {
+    fn call(self, input: List<u8>, vanilla: bool, out: mut List<u8>) -> i32
+}
+
+pub struct WorldgenCall {
+    pub claim: AbiHandle
+    pub next: dyn WorldgenContinuation
+    used: bool = false
+}
+
+impl WorldgenCall {
+    pub fn new(claim: AbiHandle, next: own dyn WorldgenContinuation) -> WorldgenCall {
+        return WorldgenCall { claim: claim, next: next }
+    }
+}
+
 /// A call's player changes in the order they were made, each with its owner's load-order slot:
 /// `slot` for the call's own, and the slot of the plugin whose service made each of the others.
 pub fn ordered_players(e: Effects, slot: usize) -> List<(usize, PlayerChange)> {
@@ -837,6 +853,7 @@ pub fn ordered_players(e: Effects, slot: usize) -> List<(usize, PlayerChange)> {
 
 pub struct Bindings {
     pub generation: Shared<Generation>? = none
+    pub worldgen: WorldgenCall? = none
     pub online: Shared<List<OnlinePlayer>>? = none
     pub profiles: Shared<Profiles>? = none
     pub worlds: Shared<List<(u64, String)>>? = none
@@ -1911,6 +1928,29 @@ impl CoreHost {
     // its own calls.
     fn chain_call(self, ctx: CtxToken, provider: AbiHandle, input: List<u8>, out: mut List<u8>, vanilla: bool) -> i32 {
         var s = unsafe { state_at(self.state) }
+        if ctx.scope() == SCOPE_WORLDGEN {
+            var status = STATUS_WRONG_PHASE
+            var next: (dyn WorldgenContinuation)? = none
+            let same_input = input == s.value.input
+            if let b = mut s.value.bindings {
+                if let call = mut b.worldgen {
+                    if provider.raw != call.claim.raw {
+                        status = STATUS_STALE_HANDLE
+                    } else if not call.used {
+                        call.used = true
+                        if same_input {
+                            next = some(call.next.copy())
+                        } else {
+                            status = STATUS_BAD_LAYOUT
+                        }
+                    }
+                }
+            }
+            unsafe { _ = s.into_ptr() }
+            let continuation = next else return status
+            out.clear()
+            return continuation.call(input, vanilla, mut out)
+        }
         var status = if mob_claim(provider) or combat_claim(provider) or rule_claim(provider) { STATUS_WRONG_PHASE } else { STATUS_UNSUPPORTED }
         var running: MobCall? = none
         var router: (dyn ServiceRouter)? = none

@@ -13,7 +13,7 @@ import protocol.wire.{DecodeError, Reader, Writer}
 import std.palette.{Packed, PalettedContainer}
 import world.biome_palette.{BiomeContainer}
 import world.chunk.{BlockStates, Chunk, HEIGHTMAP_KINDS, Section, TerrainEdits}
-import worldgen.generator.{TerrainProvider, TerrainResult}
+import worldgen.generator.{StartOutput, TerrainProvider, TerrainResult}
 
 // A record's first byte: its format.
 const FORMAT: u8 = 1
@@ -25,6 +25,7 @@ const REPLACED: u8 = 1
 const REPLACED_QUARTS: u8 = 2
 const REPLACED_EDITS: u8 = 3
 const STRUCTURE_STARTS: u8 = 4
+const REJECTED_STARTS: u8 = 5
 const MAX_START_BYTES: usize = 2097152
 // What a record is read within. No section has more states than cells, nor more longs than
 // cells, and a section's biomes as `write_exact` writes them take less than 20,000 bytes.
@@ -308,14 +309,19 @@ fn held_key(x: i32, z: i32) -> i64 {
 pub struct RecordedStarts {
     pub id: String
     pub output: List<u8>
+    pub rejected: String? = none
 }
 
 pub fn encode_recorded_starts(record: RecordedStarts) -> List<u8> {
     var w = Writer.new()
     w.u8(FORMAT)
-    w.u8(STRUCTURE_STARTS)
+    w.u8(if record.rejected == none { STRUCTURE_STARTS } else { REJECTED_STARTS })
     w.raw_string(record.id)
-    w.byte_array(record.output)
+    if let reason = record.rejected {
+        w.raw_string(reason)
+    } else {
+        w.byte_array(record.output)
+    }
     return w.into_bytes()
 }
 
@@ -324,9 +330,15 @@ fn read_recorded_starts(bytes: List<u8>) -> RecordedStarts ! DecodeError {
     _ = try r.u8()
     _ = try r.u8()
     let id = try r.raw_string(MAX_ID)
-    let output = try r.byte_array(MAX_START_BYTES)
+    var output = List<u8>()
+    var rejected: String? = none
+    if bytes[1] == REJECTED_STARTS {
+        rejected = some(try r.raw_string(MAX_START_BYTES))
+    } else {
+        output = try r.byte_array(MAX_START_BYTES)
+    }
     if r.left() != 0 { fail damaged("trailing data after recorded structure starts") }
-    return RecordedStarts { id: id, output: output }
+    return RecordedStarts { id: id, output: output, rejected: rejected }
 }
 
 /// The generator thread keeps a worker's result as long as the scheduler keeps its undecorated
@@ -414,7 +426,7 @@ impl TerrainTape {
     /// which stops a replay: the record's damaged, names a provider the replay didn't select, or
     /// more chunks' records are held than `MAX_HELD`.
     pub fn take_in(self, x: i32, z: i32, bytes: List<u8>, table: BlockStates, sections: usize, ids: List<String>) -> String? {
-        if bytes.len() >= 2 and bytes[0] == FORMAT and bytes[1] == STRUCTURE_STARTS {
+        if bytes.len() >= 2 and bytes[0] == FORMAT and (bytes[1] == STRUCTURE_STARTS or bytes[1] == REJECTED_STARTS) {
             let starts = match read_recorded_starts(bytes) {
                 ok(got) => got,
                 err(e) => return some("the recording's structure starts for chunk {x}, {z} are damaged: {e.message}"),
@@ -543,10 +555,10 @@ impl TerrainProvider for ReplayTerrain {
         return true
     }
 
-    fn recorded_starts(self, x: i32, z: i32, peek: bool) -> List<u8>? {
+    fn recorded_starts(self, x: i32, z: i32, peek: bool) -> StartOutput? {
         let got = if peek { self.tape.peek_starts(x, z) } else { self.tape.take_starts(x, z) }
         let record = got else return none
-        return some(record.output)
+        return some(StartOutput { id: record.id, bytes: record.output, rejected: record.rejected })
     }
 
     fn reject_recorded_starts(self, problem: String) {

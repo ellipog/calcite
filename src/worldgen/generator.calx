@@ -39,7 +39,7 @@ import registry.registries.{Registries}
 import registry.registry.{Registry}
 import registry.songs.{Songs}
 import server.counters.{IdBlock, Seeds}
-import server.log.{Entry}
+import server.log.{Entry, invalid_provider_starts}
 import std.math.{PI, sin, cos}
 import std.palette.{Packed, PalettedContainer, Strategy}
 import storage.chunk.{Blending, ChunkData, ChunkFormat, ChunkRest, SavedTick}
@@ -62,7 +62,7 @@ import worldgen.climate.{Parameter, quantize}
 import worldgen.density.{Functions, data_json}
 import worldgen.facts.{BlockSet, Facts}
 import worldgen.flat_gen.{FlatGen, flat_terrain, spawn_height}
-import worldgen.provider_starts.{decode_starts}
+import worldgen.provider_starts.{decode_starts, encode_starts}
 import worldgen.features.{Catalog, Decoration, Gen, place_feature, place_placed}
 import worldgen.interval.{Thrown}
 import worldgen.jigsaw.{Alias, JigsawConfig, Pools, box_of, box_thrown, element_of_tag, jigsaw_from, read_saved_element}
@@ -301,6 +301,12 @@ pub enum TerrainResult {
     Unavailable
 }
 
+pub struct StartOutput {
+    pub id: String
+    pub bytes: List<u8>
+    pub rejected: String? = none
+}
+
 pub interface TerrainProvider {
     fn batch(self, opening: bool)
     fn queue(self, joining: bool)
@@ -308,7 +314,21 @@ pub interface TerrainProvider {
     fn active(self) -> bool
     fn capacity(self) -> bool
     fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> TerrainResult
-    fn recorded_starts(self, x: i32, z: i32, peek: bool) -> List<u8>? {
+    fn claims_starts(self) -> bool { return false }
+    fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>) -> StartOutput? {
+        _ = x
+        _ = z
+        _ = states
+        _ = chunk
+        _ = vanilla
+        return none
+    }
+    fn record_starts(self, x: i32, z: i32, result: StartOutput) {
+        _ = x
+        _ = z
+        _ = result
+    }
+    fn recorded_starts(self, x: i32, z: i32, peek: bool) -> StartOutput? {
         _ = x
         _ = z
         _ = peek
@@ -328,6 +348,16 @@ pub struct TerrainHook {
 unsafe impl Send for TerrainHook {}
 
 impl TerrainHook {
+    pub fn claims_starts(self) -> bool { return self.provider.claims_starts() }
+
+    pub fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>) -> StartOutput? {
+        return self.provider.replace_starts(x, z, states, chunk, vanilla)
+    }
+
+    pub fn record_starts(self, x: i32, z: i32, result: StartOutput) {
+        self.provider.record_starts(x, z, result)
+    }
+
     pub fn batch(self, opening: bool) {
         self.provider.batch(opening)
     }
@@ -1470,9 +1500,13 @@ impl Worker {
 
     fn chunk_starts(mut self, x: i32, z: i32, peek: bool, problems: mut List<Entry>) -> List<Start> {
         if let hook = self.setup.value.terrain_hook.copy() {
-            if let bytes = hook.value.provider.recorded_starts(x, z, peek) {
+            if let record = hook.value.provider.recorded_starts(x, z, peek) {
+                if let reason = record.rejected {
+                    problems.push(invalid_provider_starts(record.id, x, z, reason))
+                    return List<Start>()
+                }
                 let known = self.placer.structures.value.structure_ids.copy()
-                let starts = match decode_starts(bytes, ChunkPos { x: x, z: z }, known, mut self) {
+                let starts = match decode_starts(record.bytes, ChunkPos { x: x, z: z }, known, mut self) {
                     ok(got) => got,
                     err(reason) => {
                         let problem = "Couldn't replay the structure starts of chunk [{x}, {z}]: {reason}"
@@ -1486,6 +1520,41 @@ impl Worker {
                 return starts
             }
         }
+        let out = self.vanilla_starts(x, z, mut problems)
+        if let hook = self.setup.value.terrain_hook.copy() {
+            if hook.value.claims_starts() {
+                let table = self.setup.value.table.copy()
+                let chunk = Chunk.new(table, self.w.level_min, self.w.level_height >> 4, 0)
+                let vanilla = match encode_starts(out) {
+                    ok(bytes) => bytes,
+                    err(reason) => {
+                        problems.push(Entry.warn("Couldn't encode the structure starts of chunk [{x}, {z}]: {reason}"))
+                        return out
+                    },
+                }
+                if let result = hook.value.replace_starts(x, z, table, chunk, vanilla) {
+                    let known = self.placer.structures.value.structure_ids.copy()
+                    let starts = match decode_starts(result.bytes, ChunkPos { x: x, z: z }, known, mut self) {
+                        ok(starts) => {
+                            hook.value.record_starts(x, z, result)
+                            starts
+                        },
+                        err(reason) => {
+                            problems.push(invalid_provider_starts(result.id, x, z, reason))
+                            hook.value.record_starts(x, z, StartOutput { id: result.id.copy(), bytes: [], rejected: some(reason.copy()) })
+                            List<Start>()
+                        },
+                    }
+                    problems.extend(self.w.logged.copy())
+                    self.w.logged.clear()
+                    return starts
+                }
+            }
+        }
+        return out
+    }
+
+    fn vanilla_starts(mut self, x: i32, z: i32, problems: mut List<Entry>) -> List<Start> {
         var out = List<Start>()
         var failed: Thrown? = none
         match create_structures(mut self.w, mut self.placer.pools, self.zip.value, self.placer.structures.value, mut self.state, x, z) {
