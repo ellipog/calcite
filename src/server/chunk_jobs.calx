@@ -58,7 +58,7 @@ import std.time.{Instant, Timestamp}
 import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, LoadCache, PackedRest, SaveCache, StructureIndex, Upgrade, this_version}
 import storage.region.{Compression, External, ReadError, Stored, encode_cached, unpack_cut_into}
 import storage.regions.{ChunkRead, StartsScan, encode_tag, read_root_cut, unpack_root}
-import storage.store.{RecordKind, RecordStore, StoreId}
+import storage.store.{RecordKind, RecordStore, StoreId, take_late}
 import world.biome_palette.{BiomeContainer}
 import world.block_entity_updates.{pos_from_tag}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
@@ -1824,8 +1824,9 @@ pub enum Ask {
     /// Writes only ready chunks permitted by `ChunkGate`, syncs region files, and replies `true`
     /// only when writes and sync succeeded and no uncommitted gated chunks remain (CAL-1761).
     SyncReady(Sender<bool>)
-    /// What's held to write written and the files closed, then `true` sent back, and nothing
-    /// read or written after till `Unseal`: a hot restart's new process has the files from here.
+    /// What's held to write written and the files closed, then whether the store let go sent
+    /// back, false only where an instance's drain failed (CAL-1886), and nothing read or written
+    /// after till `Unseal`: a hot restart's new process has the files from here.
     /// Each process keeps a region file's header as it last read or wrote it, so a write from
     /// this one, such as the generator's as it lets go of what it kept, would put its header
     /// over the other's, which then points at what isn't there or at another chunk (CAL-1054).
@@ -2472,6 +2473,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             // file logs it.
             var logged = List<Entry>()
             let presence = s.storage.presence(region, mut logged)
+            s.tell_late(mut logged)
             s.gen.send(GenIn.Presence(chunk_key(region.x, region.z), presence))
         },
         Ask.Peek(pos) => s.peek(pos),
@@ -2487,6 +2489,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         Ask.Bits(region, to) => {
             var logged = List<Entry>()
             var presence = s.storage.presence(region, mut logged)
+            s.tell_late(mut logged)
             s.overlay_presence(region, mut presence)
             var reply = to
             reply.send(presence)
@@ -2734,7 +2737,10 @@ impl IoState {
                 some(e) => {
                     self.sync_failed = true
                     var lines = List<Entry>()
-                    on([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], io_thread(), mut lines)
+                    var logged = self.storage.untold()
+                    self.tell_late(mut logged)
+                    logged.push(Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}"))
+                    on(logged, io_thread(), mut lines)
                     self.gen.send(GenIn.Written(List<(i64, u64)>(), List<(i64, u64)>(), lines))
                 },
             }
@@ -2827,7 +2833,10 @@ impl IoState {
             some(e) => {
                 self.sync_failed = true
                 var lines = List<Entry>()
-                on([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], io_thread(), mut lines)
+                var logged = self.storage.untold()
+                self.tell_late(mut logged)
+                logged.push(Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}"))
+                on(logged, io_thread(), mut lines)
                 self.gen.send(GenIn.Written(List<(i64, u64)>(), List<(i64, u64)>(), lines))
             },
         }
@@ -2858,7 +2867,10 @@ impl IoState {
                 some(e) => {
                     self.sync_failed = true
                     var lines = List<Entry>()
-                    on([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], io_thread(), mut lines)
+                    var logged = self.storage.untold()
+                    self.tell_late(mut logged)
+                    logged.push(Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}"))
+                    on(logged, io_thread(), mut lines)
                     self.gen.send(GenIn.Written(List<(i64, u64)>(), List<(i64, u64)>(), lines))
                 },
             }
@@ -2907,6 +2919,23 @@ impl IoState {
         }
     }
 
+    // Hands the server the late calls' lines in `logged` at once, taking them out of it: not
+    // with the next chunk the generator hands back, which a quiet server may not have before it
+    // stops, nor lost with lines no one logs. A call given up on isn't made again, so its line is
+    // the only one (CAL-1886).
+    fn tell_late(mut self, logged: mut List<Entry>) {
+        let late = take_late(mut logged)
+        if late.is_empty() {
+            return
+        }
+        var lines = List<Entry>()
+        on(late, io_thread(), mut lines)
+        for e in lines {
+            self.done.send(Done.Logged(e.copy()))
+        }
+        self.waker.wake()
+    }
+
     fn flush_batch(mut self, batch: mut List<(ChunkPos, List<u8>?)>, gens: List<u64>) {
         var batch_io_gens = List<u64>()
         for (pos, _) in batch {
@@ -2917,7 +2946,9 @@ impl IoState {
                 self.parking.remove(key)
             }
         }
-        let ok_keys = write_out_result(mut self.storage, mut batch, gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes)
+        var late = List<Entry>()
+        let ok_keys = write_out_result(mut self.storage, mut batch, gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut late)
+        self.tell_late(mut late)
         for (key, g) in ok_keys {
             if g > 0 {
                 if let (_, pgen) = self.latest_park.get(key) {
@@ -2960,6 +2991,7 @@ impl IoState {
                 if e.message == "Root tag must be a named compound tag" {
                     out.stored = true
                 } else {
+                    self.tell_late(mut logged)
                     logged.push(Entry.warn("Failed to bulk scan chunk {at(pos)}"))
                     on(logged, io_thread(), mut out.lines)
                     out.lines.push(Entry.warn("Failed to read chunk {at(pos)}"))
@@ -2968,6 +3000,7 @@ impl IoState {
                 }
             },
         }
+        self.tell_late(mut logged)
         on(logged, io_thread(), mut out.lines)
         return out
     }
@@ -3007,6 +3040,7 @@ impl IoState {
         }
         var logged = List<Entry>()
         let read = self.storage.read_chunk(pos, mut logged)
+        self.tell_late(mut logged)
         self.work.send(Work.ProtoNow(pos, read, to))
     }
 
@@ -3039,7 +3073,9 @@ impl IoState {
             return
         }
         var logged = List<Entry>()
-        match self.storage.read_chunk(pos, mut logged) {
+        let got = self.storage.read_chunk(pos, mut logged)
+        self.tell_late(mut logged)
+        match got {
             ChunkRead.Stored(stored) => self.work.send(Work.Peek(pos, stored, 0)),
             _ => self.gen.send(GenIn.Peeked(pos.x, pos.z, Saved.Nothing, none, none, none, none, 0)),
         }
@@ -3062,7 +3098,9 @@ impl IoState {
             return
         }
         var logged = List<Entry>()
-        match self.storage.read_chunk(pos, mut logged) {
+        let got = self.storage.read_chunk(pos, mut logged)
+        self.tell_late(mut logged)
+        match got {
             ChunkRead.Stored(stored) => self.work.send(Work.Whole(pos, stored)),
             _ => self.gen.send(GenIn.Whole(pos.x, pos.z, none, none)),
         }
@@ -3189,10 +3227,24 @@ impl IoState {
             sreply.send(base_good and (not gated or (self.gate_failed_from == 0 and self.writes.is_empty())))
         }
         var logged = List<Entry>()
+        // Whether its store let go: an instance's whose drain failed may still be writing, as a
+        // call it gave up on may still run, so the world isn't handed on (CAL-1886).
+        var let_go = true
         if let e = self.storage.drain() {
+            logged.extend(self.storage.untold())
             logged.push(Entry.error("Failed to close the region files: {e}"))
+            let_go = self.storage.is_anvil()
         }
-        if not logged.is_empty() {
+        self.tell_late(mut logged)
+        if not let_go {
+            // To the server at once, which runs on.
+            var lines = List<Entry>()
+            on(logged, io_thread(), mut lines)
+            for e in lines {
+                self.done.send(Done.Logged(e.copy()))
+            }
+            self.waker.wake()
+        } else if not logged.is_empty() {
             // Logged as a failed write's lines are.
             var lines = List<Entry>()
             on(logged, io_thread(), mut lines)
@@ -3200,7 +3252,7 @@ impl IoState {
         }
         self.sealed = true
         var reply = to
-        reply.send(true)
+        reply.send(let_go)
     }
 
     // What's asked while the files are sealed (CAL-1054): `Unseal` lifts it, and the rest waits
@@ -3291,6 +3343,7 @@ impl IoState {
         // system's once written (CAL-1882).
         var flushed = true
         if let e = self.storage.drain() {
+            logged.extend(self.storage.untold())
             logged.push(Entry.error("Failed to close the region files: {e}"))
             flushed = self.storage.is_anvil()
         }
@@ -3391,14 +3444,24 @@ fn byte_count(bytes: List<u8>?) -> usize {
 // older held write never clears a newer unresolved write failure (CAL-1761).
 fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?) {
     var failed_writes = Map<i64, u64>()
-    _ = write_out_result(mut storage, mut writes, gens, List<u64>(), mut gen, report, mut failed_writes)
+    var late = List<Entry>()
+    _ = write_out_result(mut storage, mut writes, gens, List<u64>(), mut gen, report, mut failed_writes, mut late)
+    // With no way to the server of its own, it hands a late call's line on as the others.
+    if not late.is_empty() {
+        var lines = List<Entry>()
+        on(late, io_thread(), mut lines)
+        gen.send(GenIn.Written(List<(i64, u64)>(), List<(i64, u64)>(), lines))
+    }
 }
 
-fn write_out_result(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>) -> List<(i64, u64)> {
+// As `write_out`, the late calls' lines its store logged put in `late`, for the IO thread to hand
+// on at once (CAL-1886).
+fn write_out_result(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, late: mut List<Entry>) -> List<(i64, u64)> {
     var logged = List<Entry>()
     var keys = List<(i64, u64)>()
     let now = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000)
     let result = storage.write(writes, now, mut logged)
+    late = take_late(mut logged)
     var key_io_gen = Map<i64, u64>()
     for i in 0..writes.len() {
         let key = chunk_key(writes[i].0.x, writes[i].0.z)
@@ -8183,26 +8246,37 @@ impl ChunkJobs {
     /// lets go of what it kept, waits with the rest. Where the IO thread never started, its
     /// store is drained here, as the thread drains it, so an instance the dimension's kinds share
     /// is flushed and closed with the rest (CAL-1716): what failed then, as a line to log, which
-    /// the thread logs itself.
-    pub fn seal(mut self) -> String? {
+    /// the thread logs itself. And whether its store let go, false only where an instance's
+    /// drain failed, so a hot restart doesn't hand on a world a provider may still be writing
+    /// (CAL-1886).
+    pub fn seal(mut self) -> (String?, bool) {
         if self.storage != none {
             if let why = self.drain_unstarted() {
-                return some("Failed to close the region files: {why}")
+                return (some("Failed to close the region files: {why}"), self.unstarted_anvil())
             }
-            return none
+            return (none, true)
         }
         var reply = Receiver<bool>()
         self.to_asks.send(Ask.Seal(reply.sender()))
-        _ = reply.wait()
-        return none
+        return (none, reply.wait() ?? true)
     }
 
-    // Drains the store the IO thread would have had, had it started: none, or why it failed.
+    // Drains the store the IO thread would have had, had it started: none, or why it failed. A
+    // call it gave up on is told as the IO thread tells one, for the server to log (CAL-1886).
     fn drain_unstarted(mut self) -> String? {
         let held = self.storage.take() else return none
         var store = held
         let why = store.drain()
+        let late = store.untold()
         self.storage = some(store)
+        if not late.is_empty() {
+            var lines = List<Entry>()
+            on(late, io_thread(), mut lines)
+            for e in lines {
+                self.to_done.send(Done.Logged(e.copy()))
+            }
+            self.waker.wake()
+        }
         return why
     }
 
