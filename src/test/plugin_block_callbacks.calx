@@ -37,7 +37,6 @@ import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe}
-import std.time.{Instant}
 import test.support.hostile.{Rig, Vanilla, load_vanilla_data_for, open_server, open_server_on, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.digging.{START_DESTROY_BLOCK}
@@ -168,9 +167,10 @@ fn wasmtime() -> bool {
 fn host_for(dir: String, name: String, wasm: bool, tick_ms: i32, inputs: bool, replays: bool) -> PluginHost {
     let plugins = join(dir.copy(), "plugins-{name}")
     copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
+    // Faults count within an hour, so none ages out before the third on a slow machine.
     var settings = Settings {
         dir: plugins, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"), universe: join(dir.copy(), "universe-{name}"),
-        trusted: [String(ID)], fault_limit: 3, terrain_inputs: inputs, replays: replays,
+        trusted: [String(ID)], fault_limit: 3, fault_window_seconds: 3600, terrain_inputs: inputs, replays: replays,
     }
     settings.budgets.tick_ms = tick_ms
     if wasm {
@@ -223,6 +223,16 @@ impl Said {
     }
 }
 
+// The milliseconds a budget fault's `message` names: N in "ran past its N ms budget" and in
+// "S ms / N ms", or the backstop N in "W ms on the wall clock / N ms".
+fn budget_named(message: String) -> i64? {
+    let words = message.split_whitespace()
+    let n = words.len()
+    if n == 6 and words[0] == "ran" and words[5] == "budget" { return i64.parse(words[3].copy()) }
+    if n >= 5 and words[n - 3] == "/" and words[n - 1] == "ms" { return i64.parse(words[n - 2].copy()) }
+    return none
+}
+
 fn said_by(server: mut Network) -> Said {
     var out = Said {}
     let d = mut server.driver.value else panic("no plugins")
@@ -243,6 +253,12 @@ fn said(rig: mut Rig) -> Said {
 
 fn set(rig: mut Rig, x: i32, y: i32, z: i32, state: u32) {
     check(rig.server.set_block_for_test(0, x, y, z, state), "{state} wasn't set at {x} {y} {z}")
+}
+
+// Has each call into the plugin take `ns` on the host's set clock.
+fn call_time(rig: mut Rig, ns: u64) {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    check(d.host.set_call_time(ID, 0, ns), String("the host's clock isn't set"))
 }
 
 // A use of the block at `pos` on its face `face`, the top or the north side.
@@ -279,7 +295,11 @@ fn wisps(server: Network) -> List<i32> {
 fn live(v: Vanilla, dir: String, host: own PluginHost, s: States, wasm: bool) {
     let net = Net.new()!
     var server = open_server(v, net, RsaKey.generate(1024), join(dir.copy(), "world-live"), true)
-    server.install_plugins(host)
+    // On a set clock, each call takes only what `call_time` gives it, so the budgets are spent
+    // alike on every machine.
+    var timed = host
+    timed.use_set_clock()
+    server.install_plugins(timed)
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 0"] {
@@ -438,26 +458,26 @@ fn live(v: Vanilla, dir: String, host: own PluginHost, s: States, wasm: bool) {
     check(over.faults.len() == 1 and over.faults[0].kind == FaultKind.Failed and over.faults[0].message.contains("answered 4 bytes its callback doesn't take"), "past the cap: {over.shown()}")
     check(over.starting("tick 5 100 5").is_empty(), "past the cap: {over.shown()}")
 
-    // A spinner's `place` stopped at the tick budget, the spinner placed all the same.
-    let start = unsafe { Instant.now() }
+    // A spinner's `place` stopped at the tick budget, the spinner placed all the same. On the set
+    // clock its fuel stops it, on Wasmtime too, and it takes the whole tick.
+    call_time(mut rig, 100000000)
     set(mut rig, -3, -60, -3, s.spinner)
-    let took = unsafe { Instant.now() }.secs_since(start)
+    call_time(mut rig, 0)
     let spun = said(mut rig)
     let stopped_kind = spun.faults.len() == 1 and (spun.faults[0].kind == FaultKind.OutOfFuel or spun.faults[0].kind == FaultKind.OverBudget)
     check(stopped_kind and not spun.faults[0].disabled and spun.starting("spun").is_empty(), "the spinner: {spun.shown()}")
-    check(took < 3.0, "the spinner's place took {took} s")
+    // On the tick's 100 ms, not the load's 5000: the fault names that budget.
+    check((budget_named(spun.faults[0].message.copy()) ?? 0) == 100, "the spinner's budget: {spun.shown()}")
     check(rig.server.block_state_for_test(0, -3, -60, -3) == s.spinner, String("the spinner wasn't placed"))
-    // The third fault disables it. Natively, the rest of the tick the spinner spent its budget in
-    // nothing of the plugin's is called, and the third is the next tick's spinner's. On Wasmtime
-    // it's the next call's, at once, as the spinner's left the instance unusable.
+    // The third fault disables it. The rest of the tick the spinner spent, nothing of the plugin's
+    // is called, and the third is the next tick's: natively the next spinner's, and on Wasmtime
+    // its first call's, as the spinner left the instance unusable.
     set(mut rig, -5, -60, -4, s.spinner)
-    var last = said(mut rig)
-    if not wasm {
-        check(last.lines.is_empty() and last.faults.is_empty(), "the spinner's tick: {last.shown()}")
-        rig.tick()
-        set(mut rig, -5, -60, -3, s.spinner)
-        last = said(mut rig)
-    }
+    let skipped = said(mut rig)
+    check(skipped.lines.is_empty() and skipped.faults.is_empty(), "the spinner's tick: {skipped.shown()}")
+    rig.tick()
+    set(mut rig, -5, -60, -3, s.spinner)
+    let last = said(mut rig)
     check(last.faults.len() == 1 and last.faults[0].disabled, "the third fault: {last.shown()}")
     check(not wasm or last.faults[0].message.contains("unusable until it's reloaded"), "the third fault: {last.shown()}")
     check(rig.server.block_state_for_test(0, -5, -60, -4) == s.spinner, String("the second spinner wasn't placed"))
