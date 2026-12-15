@@ -208,7 +208,11 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"tab_complete"` は、プレイヤーがコマンドの補完候補を求めたときに発火します。ハンドラーは `suggestions` を追加、削除、並べ替えできます。もとからある候補はツールチップを保ち、新しい候補にはツールチップがありません。そのあとサーバーは先頭の 1000 件を送り、どれもコマンドの同じ部分を置き換えます。
 
-チャットメッセージはキャンセルやマスクはできますが、変更はできません。そのため署名は有効なままです。`"command_preprocess"` は、コンソールコマンドに対してグローバルインスタンスでも実行されます。
+`"player_chat"` は通常のプレイヤーチャットをサーバーがテキストフィルターに通した後、配信する前に、クライアントの予算で実行されます。キャンセルすると誰にも配信されません。プラグインのマスクはテキストフィルターの設定に関わらず、送信者以外の全員に適用されます。有効なマスクが設定されなければ、バニラのマスクは従来どおり設定に従います。署名された本文は変更されません。
+
+省略可能な `filter_mask` は複合タグで、`type` は `pass_through`、`fully_filtered`、`partially_filtered` のいずれかです。部分マスクの `mask` は long 型配列で、最下位ビットから順に UTF-16 コード単位を示します。無効なマスクはサーバーに無視されます。
+
+`"command_preprocess"` は、コンソールコマンドに対してグローバルインスタンスでも実行されます。
 
 ### ブロック、アイテム、インベントリ {#blocks-items-and-inventories}
 
@@ -269,6 +273,6 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"tick_start"` と `"tick_end"` は、各リージョンとグローバルインスタンスに対して定義されています。それ以外はグローバルインスタンスで実行されます。
 
-現在発火するもの：`"block_break"`、`"configuration_start"`, `"container_open"`、`"hot_restart_adopt"`、`"item_consumed"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_transfer"`、`"pre_auth"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`。サーバーはほかのイベントをまだ発火せず、`"tick_start"` もグローバルインスタンスでしか発火しません。
+現在発火するもの：`"block_break"`、`"configuration_start"`、`"container_open"`、`"hot_restart_adopt"`、`"item_consumed"`、`"player_chat"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_transfer"`、`"pre_auth"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`。サーバーはほかのイベントをまだ発火せず、`"tick_start"` もグローバルインスタンスでしか発火しません。
 
 `"container_open"` はルートテーブルからアイテムが生成された後、メニューを開く前に発火します。`inventory` はそのハンドラー内だけで有効な読み取り専用スナップショットです。`inventory_size` と `inventory_get` で読み取れます。キャンセルするとメニューは開かず、プレイヤーのインベントリが再同期されます。生成済みのアイテムはそのまま残ります。

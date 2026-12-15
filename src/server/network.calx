@@ -63,7 +63,7 @@ import plugin.service_host.{Snapshot as PluginSnapshot}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_CONTAINER_OPEN, EVENT_ITEM_CONSUMED, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_CONTAINER_OPEN, EVENT_ITEM_CONSUMED, EVENT_PLAYER_CHAT, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.loader.{EventOutcome}
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
@@ -150,7 +150,7 @@ import server.restart_transfer.{COOKIE_KEY, MOST_COOKIE, SECRET_FILE, answers as
 import server.proxy.{INFO, Offer, PHASE, PROFILE, Resume, gate_hello, phase_byte}
 import server.sending.{INLINE_BYTES, Outbox, Sending, UNTRANSLATED_CHUNK, written as write_encoded}
 import server.status.{PlayerSample, ServerStatus}
-import server.text_filter.{FilteredText, Filtering, TextFilter}
+import server.text_filter.{FilteredText, Filtering, TextFilter, chat_mask_tag, plugin_chat_mask}
 import server.play.{environment_with, World, WorldState, component_of as text_of, damage_types_of, entity_tag_kinds, poi_tag_bits, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
 import server.entity_io.{DecodedEntityChunk, EntityDone, EntityJobs, decode_entity_chunk}
 import server.entity_regions.{EntityRegions}
@@ -993,6 +993,12 @@ pub enum DryStop {
     OtherEntity
     /// A function that isn't `rollback_safe`.
     UnsafeFunction
+}
+
+enum OpenResult {
+    Accepted
+    LootRejected
+    PluginCancelled
 }
 
 // What a dry run runs (CAL-1685): a break, or a container's loot with its awards, in a block, by
@@ -29671,11 +29677,11 @@ impl Network {
     }
 
     // `Player.openMenu` of the container `o` opens (CAL-144): `menu_opening`, then `open_made`.
-    fn open_container(mut self, con: mut Connection, o: Opening) -> bool {
+    fn open_container(mut self, con: mut Connection, o: Opening) -> OpenResult {
         if self.menu_opening(mut con) {
             return self.open_made(mut con, o)
         }
-        return true
+        return OpenResult.Accepted
     }
 
     // `Player.openMenu`'s start (CAL-144): the menu the player has open closed first,
@@ -29700,10 +29706,10 @@ impl Network {
     // (CAL-295); the menu made, whose `startOpen` counts them, unless they're a spectator, its
     // sounds sent at once; then `ClientboundOpenScreenPacket` with its type and title, and the
     // whole menu sent, `setSynchronizer`.
-    // A rejected loot fill or plugin cancellation cancels the interaction. A lock still consumes the click.
-    fn open_made(mut self, con: mut Connection, o: Opening) -> bool {
+    // A lock still consumes the click.
+    fn open_made(mut self, con: mut Connection, o: Opening) -> OpenResult {
         let d = con.player.dim
-        let shared = self.levels[d].shared_env() else return true
+        let shared = self.levels[d].shared_env() else return OpenResult.Accepted
         let Env { facts: f, .. } = shared.value
         // A spectator's refused a container block whose loot's yet to be made, its loot table still
         // there, `RandomizableContainerBlockEntity.canOpen`, nothing made of it:
@@ -29711,19 +29717,19 @@ impl Network {
         // A chest vehicle's refused before this, `open_boat_chest` (CAL-730).
         if con.player.mode == GameType.Spectator and self.loot_unmade(d, o) {
             self.send(mut con, ClientboundSystemChat { content: Component.translatable("container.spectatorCantOpen", []).colored("red"), overlay: true }, State.Play)
-            return true
+            return OpenResult.Accepted
         }
         if not o.locks.is_empty() and con.player.mode != GameType.Spectator and not self.unlocks(con, o.locks) {
             self.send(mut con, ClientboundSystemChat { content: Component.translatable(String("container.isLocked"), [o.title.copy()]), overlay: true }, State.Play)
             let (lx, ly, lz) = o.locked_at
             self.levels[d].play_sound_at(lx, ly, lz, String("block.chest.locked"), 1.0f32, 1.0f32)
             self.send_level_events_with(d, mut con)
-            return true
+            return OpenResult.Accepted
         }
         if not o.ender {
             for p in o.parts {
                 if not self.unpack_for(mut con, p.x, p.y, p.z) {
-                    return false
+                    return OpenResult.LootRejected
                 }
             }
         }
@@ -29742,7 +29748,7 @@ impl Network {
                 if let trader = o.trader {
                     self.stop_trading(d, trader)
                 }
-                return false
+                return OpenResult.PluginCancelled
             }
         }
         var opened = o.copy()
@@ -29801,7 +29807,7 @@ impl Network {
         // so the player's, added after, hears nothing then (CAL-1233).
         self.listening(mut con, not crafter)
         self.send_container(mut con)
-        return true
+        return OpenResult.Accepted
     }
 
     fn allow_container_open(mut self, con: mut Connection, pos: (i32, i32, i32)?, inventory: own List<Tag?>) -> bool {
@@ -76628,7 +76634,7 @@ impl Network {
                     if let room = o.room {
                         shut = not self.lid_has_room(con.player.dim, room)
                     }
-                    shut or self.open_container(mut con, o)
+                    shut or self.open_container(mut con, o) == OpenResult.Accepted
                 },
                 Handed.Honeycomb(x, y, z) => {
                     let tool = held_in(con, hand)
@@ -87615,9 +87621,9 @@ impl Network {
         }
         let title = self.shown_in_own_team(entity_display_name(kind, uuid, custom), (uuid.most, uuid.least))
         if hopper {
-            return self.open_made(mut con, Opening { kind: HOPPER_MENU, menu_type: String("minecraft:hopper"), title: title, parts: List<Part>(), vehicle: some(id) })
+            return self.open_made(mut con, Opening { kind: HOPPER_MENU, menu_type: String("minecraft:hopper"), title: title, parts: List<Part>(), vehicle: some(id) }) == OpenResult.Accepted
         }
-        if not self.open_made(mut con, Opening { kind: CHEST_MENU, menu_type: String("minecraft:generic_9x3"), title: title, parts: List<Part>(), vehicle: some(id) }) {
+        if self.open_made(mut con, Opening { kind: CHEST_MENU, menu_type: String("minecraft:generic_9x3"), title: title, parts: List<Part>(), vehicle: some(id) }) == OpenResult.PluginCancelled {
             return false
         }
         // A spectator reaches `openMenu` only through `Player.interactOn`, which posts nothing and
@@ -91922,7 +91928,7 @@ impl Network {
             }
         }
         if let (o, offers, level, xp, villager) = trade {
-            if self.open_container(mut con, o) {
+            if self.open_container(mut con, o) != OpenResult.PluginCancelled {
                 self.send_offers(mut con, offers, level, xp, villager)
             }
         }
@@ -92100,12 +92106,40 @@ impl Network {
     // A chat message once it's filtered, `broadcastChatMessage`: to every player, then counted
     // toward the sender's spam. False where the sender's connection is to close.
     fn chat_filtered(mut self, con: mut Connection, message: ChatMessage) -> bool {
-        self.broadcast_chat(mut con, message)
+        if self.plugins_listen(EVENT_PLAYER_CHAT) {
+            self.broadcast_plugin_chat(mut con, message)
+        } else {
+            self.broadcast_chat(mut con, message)
+        }
         // Sending it may have ended the sender's connection, with too many messages unseen.
         if con.closing {
             return false
         }
         return self.spam(mut con, false)
+    }
+
+    fn broadcast_plugin_chat(mut self, con: mut Connection, message: ChatMessage) {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+        fields.insert(String("message"), Tag.Str(message.body.content.copy()))
+        if let mask = chat_mask_tag(message.filter_mask) {
+            fields.insert(String("filter_mask"), mask)
+        }
+        let lent = self.lend_player(con)
+        let outcome = self.slot_event(con.conn.slot(), EVENT_PLAYER_CHAT, fields, true)
+        self.take_lent(mut con, lent)
+        if outcome.cancelled or con.closing or con.gone { return }
+        if outcome.changed("filter_mask") {
+            if let tag = outcome.field("filter_mask") {
+                if let mask = plugin_chat_mask(tag, message.body.content.utf16_len()) {
+                    var filtered = message.copy()
+                    filtered.filter_mask = mask
+                    self.broadcast_chat(mut con, filtered, true)
+                    return
+                }
+            }
+        }
+        self.broadcast_chat(mut con, message)
     }
 
     // `handleEditBook` (CAL-446): for a hotbar slot or the offhand, 40, its title, where it's
@@ -112818,7 +112852,7 @@ impl Network {
     // it: logged, as not secure unless it's signed and hasn't expired, then sent as
     // `minecraft:chat`, from the player's name, to each player who shows all chat, the sender
     // too.
-    fn broadcast_chat(mut self, con: mut Connection, message: ChatMessage) {
+    fn broadcast_chat(mut self, con: mut Connection, message: ChatMessage, force_mask: bool = false) {
         var found: GameProfile? = none
         if let p = con.profile {
             found = some(p.copy())
@@ -112837,7 +112871,7 @@ impl Network {
         // Filtered for each player but the sender where either filters text,
         // `shouldFilterMessageTo`; and the sender told, where the filter hid it all from any
         // (CAL-506).
-        let filtering = con.information.text_filtering_enabled
+        let filtering = force_mask or con.information.text_filtering_enabled
         var fully = false
         if message.signature == none and message.body.last_seen.is_empty() {
             let pid = ClientboundPlayerChat.id(State.Play)
