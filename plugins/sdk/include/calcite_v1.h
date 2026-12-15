@@ -355,6 +355,12 @@ extern "C" {
 #define CALCITE_V1_HIT_COOLDOWN_IGNORE 0u
 #define CALCITE_V1_HIT_COOLDOWN_EXCESS 1u
 #define CALCITE_V1_HIT_COOLDOWN_FULL 2u
+#define CALCITE_V1_KNOCKBACK_KIND_HURT 0u
+#define CALCITE_V1_KNOCKBACK_KIND_ATTACK 1u
+#define CALCITE_V1_KNOCKBACK_KIND_SWEEP 2u
+#define CALCITE_V1_KNOCKBACK_KIND_SHIELD 3u
+#define CALCITE_V1_KNOCKBACK_KIND_PROJECTILE 4u
+#define CALCITE_V1_KNOCKBACK_KIND_EXPLOSION 5u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -431,6 +437,7 @@ extern "C" {
 #define CALCITE_V1_PROVIDER_COMBAT_OP_DAMAGE 0u
 #define CALCITE_V1_PROVIDER_COMBAT_OP_ATTACK_STRENGTH 1u
 #define CALCITE_V1_PROVIDER_COMBAT_OP_INVULNERABILITY 2u
+#define CALCITE_V1_PROVIDER_COMBAT_OP_KNOCKBACK 3u
 #define CALCITE_V1_PROVIDER_PHYSICS 6u
 #define CALCITE_V1_PROVIDER_PHYSICS_OP_MOVE 0u
 #define CALCITE_V1_PROVIDER_BLOCK_RULES 7u
@@ -886,6 +893,27 @@ typedef struct CalciteV1CooldownOut {
 CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1CooldownOut) == 8, "CalciteV1CooldownOut is 8 bytes");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1CooldownOut, outcome) == 0, "CalciteV1CooldownOut.outcome is at 0");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1CooldownOut, cooldown) == 4, "CalciteV1CooldownOut.cooldown is at 4");
+
+/* What `combat`'s `knockback` op works from: vanilla's inputs to its push, with the way vanilla
+ * draws for it already drawn.
+ */
+typedef struct CalciteV1KnockbackIn {
+    double strength;
+    double resistance;
+    double x;
+    double y;
+    double z;
+    uint32_t kind;
+    uint32_t flags;
+} CalciteV1KnockbackIn;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1KnockbackIn) == 48, "CalciteV1KnockbackIn is 48 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, strength) == 0, "CalciteV1KnockbackIn.strength is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, resistance) == 8, "CalciteV1KnockbackIn.resistance is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, x) == 16, "CalciteV1KnockbackIn.x is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, y) == 24, "CalciteV1KnockbackIn.y is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, z) == 32, "CalciteV1KnockbackIn.z is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, kind) == 40, "CalciteV1KnockbackIn.kind is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, flags) == 44, "CalciteV1KnockbackIn.flags is at 44");
 
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
