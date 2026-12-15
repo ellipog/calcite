@@ -1287,4 +1287,12 @@ int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t 
     return t->event_lookup(t->host, ctx, plugin_ptr, plugin_len, name_ptr, name_len, out);
 }
 
+int32_t calcite_v1_rpc_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* description_ptr, size_t description_len, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 157u || (size_t)t->struct_size < offsetof(CalciteHostV1, rpc_register) + sizeof(t->rpc_register) || t->rpc_register == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->rpc_register(t->host, ctx, name_ptr, name_len, description_ptr, description_len, out);
+}
+
 #endif
