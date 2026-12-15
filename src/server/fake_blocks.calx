@@ -1,0 +1,406 @@
+/// The fake blocks one connection is shown (CAL-2074): the plugins' `VIRTUAL_KIND_FAKE_BLOCK`
+/// objects it sees, laid over the block packets it's sent. The server's world, `block_get` and the
+/// save never see them. Where two objects put a block at one position, the newer object's shows.
+///
+/// A block entity at a fake block's position isn't sent, so a fake chest or sign over air has
+/// none, and a real one under a fake block stays hidden till the fake goes.
+module server.fake_blocks
+
+import nbt.tag.{Accounter, DEFAULT_QUOTA}
+import plugin.virtual.{FakeBlock}
+import protocol.play.{ClientboundAddTransientBlock, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundLevelChunkWithLight, ClientboundSectionBlocksUpdate}
+import protocol.state.{State}
+import protocol.wire.{DecodeError, Reader, Writer}
+import std.palette.{BitStorage, PalettedContainer, Strategy}
+import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
+import world.block_flags.{AIR, FLUID}
+import world.chunk.{BlockStates}
+
+// The most a chunk packet's sections may hold, as client_ids allows.
+const MOST_SECTIONS: usize = 2097152
+
+// The objects with a block at one position, by ID, with the state each puts there: most
+// positions have one.
+enum Stack {
+    One(u64, u32)
+    Many(SortedMap<u64, u32>)
+}
+
+impl Stack {
+    // The newest object's state.
+    fn top(self) -> u32 {
+        return match self {
+            Stack.One(_, s) => s,
+            Stack.Many(m) => m.get(m.last()!)!,
+        }
+    }
+}
+
+/// One connection's fake blocks.
+pub struct FakeView {
+    // Each object shown, by ID: the index of its world among the server's, none for a world the
+    // server doesn't have, and its blocks.
+    objects: SortedMap<u64, (usize?, List<FakeBlock>)> = SortedMap<u64, (usize?, List<FakeBlock>)>()
+    // The objects with a block at each position, by world, then chunk, with the state each puts
+    // there: the newest's shows.
+    shown: Map<usize, Map<(i32, i32), Map<(i32, i32, i32), Stack>>> = Map<usize, Map<(i32, i32), Map<(i32, i32, i32), Stack>>>()
+}
+
+/// A position a change touched: its world's index and its block coordinates.
+pub struct FakeSpot {
+    pub dim: usize
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+impl FakeView {
+    /// Whether it shows nothing, as for every connection where no plugin made a fake block.
+    pub fn is_empty(self) -> bool {
+        return self.objects.is_empty()
+    }
+
+    /// Whether object `id` is shown.
+    pub fn has(self, id: u64) -> bool {
+        return self.objects.contains(id)
+    }
+
+    /// Shows object `id`'s `blocks` in world `dim`, or changes what it shows: every position
+    /// it showed or shows now, whose block the client must be sent again.
+    pub fn set(mut self, id: u64, dim: usize?, blocks: List<FakeBlock>) -> List<FakeSpot> {
+        var touched = self.remove(id)
+        if let d = dim {
+            for b in blocks {
+                touched.push(FakeSpot { dim: d, x: b.x, y: b.y, z: b.z })
+                self.lay(d, id, b.x, b.y, b.z, b.state)
+            }
+        }
+        self.objects.insert(id, (dim, blocks.copy()))
+        return touched
+    }
+
+    /// Stops showing object `id`: the positions it showed.
+    pub fn remove(mut self, id: u64) -> List<FakeSpot> {
+        var touched = List<FakeSpot>()
+        let (dim, blocks) = self.objects.remove(id) else return touched
+        if let d = dim {
+            for b in blocks {
+                touched.push(FakeSpot { dim: d, x: b.x, y: b.y, z: b.z })
+                self.lift(d, id, b.x, b.y, b.z)
+            }
+        }
+        return touched
+    }
+
+    // Puts object `id`'s block of `state` at `x`, `y`, `z` among those there.
+    fn lay(mut self, d: usize, id: u64, x: i32, y: i32, z: i32, state: u32) {
+        if not self.shown.contains(d) { self.shown.insert(d, Map<(i32, i32), Map<(i32, i32, i32), Stack>>()) }
+        let chunks = mut self.shown.find(d) else return
+        let key = (x >> 4, z >> 4)
+        if not chunks.contains(key) { chunks.insert(key, Map<(i32, i32, i32), Stack>()) }
+        let blocks = mut chunks.find(key) else return
+        let next = match blocks.remove((x, y, z)) {
+            none => Stack.One(id, state),
+            some(Stack.One(other, s)) => {
+                var m = SortedMap<u64, u32>()
+                m.insert(other, s)
+                m.insert(id, state)
+                Stack.Many(m)
+            },
+            some(Stack.Many(m)) => {
+                var more = m
+                more.insert(id, state)
+                Stack.Many(more)
+            },
+        }
+        blocks.insert((x, y, z), next)
+    }
+
+    // Takes object `id`'s block at `x`, `y`, `z` away.
+    fn lift(mut self, d: usize, id: u64, x: i32, y: i32, z: i32) {
+        let key = (x >> 4, z >> 4)
+        var dim_empty = false
+        if let chunks = mut self.shown.find(d) {
+            var chunk_empty = false
+            if let blocks = mut chunks.find(key) {
+                match blocks.remove((x, y, z)) {
+                    none => {},
+                    some(Stack.One(other, s)) => {
+                        if other != id { blocks.insert((x, y, z), Stack.One(other, s)) }
+                    },
+                    some(Stack.Many(m)) => {
+                        var left = m
+                        _ = left.remove(id)
+                        if left.len() == 1 {
+                            let only = left.first()!
+                            blocks.insert((x, y, z), Stack.One(only, left.get(only)!))
+                        } else if not left.is_empty() {
+                            blocks.insert((x, y, z), Stack.Many(left))
+                        }
+                    },
+                }
+                chunk_empty = blocks.is_empty()
+            }
+            if chunk_empty { _ = chunks.remove(key) }
+            dim_empty = chunks.is_empty()
+        }
+        if dim_empty { _ = self.shown.remove(d) }
+    }
+
+    /// The state shown at `x`, `y`, `z` in world `dim`, if a fake block's there.
+    pub fn at(self, dim: usize, x: i32, y: i32, z: i32) -> u32? {
+        let chunks = self.shown.find(dim) else return none
+        let blocks = chunks.find((x >> 4, z >> 4)) else return none
+        let stack = blocks.find((x, y, z)) else return none
+        return some(stack.top())
+    }
+
+    /// The state shown at `x`, `y`, `z` in world `dim` where it's one of `table`'s: a fake block
+    /// whose state isn't, as one a hot restart carried of a block that's gone, shows the real one.
+    pub fn shown_state(self, dim: usize, x: i32, y: i32, z: i32, table: BlockStates) -> u32? {
+        let state = self.at(dim, x, y, z) else return none
+        if state >= table.len() { return none }
+        return some(state)
+    }
+
+    /// Whether a fake block's in chunk `cx`, `cz` of world `dim`.
+    pub fn in_chunk(self, dim: usize, cx: i32, cz: i32) -> bool {
+        let chunks = self.shown.find(dim) else return false
+        return chunks.contains((cx, cz))
+    }
+
+    /// `packet`, a play packet sent to a player in world `dim`, whose lowest block is at
+    /// `min_y`, with the fake blocks laid over it, the states counted with `table`: a block
+    /// update at a fake block's position shows the fake one, a chunk's sections hold them, and a
+    /// block entity at one goes. None where the packet goes unsent, as a block entity's at a fake
+    /// block's position.
+    pub fn overlay(self, dim: usize, min_y: i32, table: BlockStates, packet: own List<u8>) -> List<u8>? ! DecodeError {
+        let chunks = self.shown.find(dim) else return some(packet)
+        var r = Reader.new(packet)
+        let id = try r.varint()
+        let play = State.Play
+        if id == ClientboundBlockUpdate.id(play) or id == ClientboundAddTransientBlock.id(play) {
+            let at = try r.i64()
+            let (x, y, z) = unpack_block(at)
+            let fake = self.shown_state(dim, x, y, z, table) else {
+                r.rewind(0)
+                return some(r.into_bytes())
+            }
+            _ = try r.varint()
+            var w = Writer.new()
+            w.varint(id)
+            w.i64(at)
+            w.varint(i32.wrap(fake))
+            w.raw(r.rest())
+            return some(w.into_bytes())
+        }
+        if id == ClientboundBlockEntityData.id(play) {
+            let (x, y, z) = unpack_block(try r.i64())
+            if self.shown_state(dim, x, y, z, table) != none { return none }
+            r.rewind(0)
+            return some(r.into_bytes())
+        }
+        if id == ClientboundSectionBlocksUpdate.id(play) {
+            let at = try r.i64()
+            let sx = i32.wrap(at >> 42)
+            let sz = i32.wrap((at << 22) >> 42)
+            let sy = i32.wrap((at << 44) >> 44)
+            if not chunks.contains((sx, sz)) {
+                r.rewind(0)
+                return some(r.into_bytes())
+            }
+            let n = try r.count(4096)
+            var w = Writer.new()
+            w.varint(id)
+            w.i64(at)
+            w.count(n)
+            for _ in 0..n {
+                let packed = try r.varlong()
+                let local = i32.wrap(packed & 4095)
+                let x = (sx << 4) | ((local >> 8) & 15)
+                let z = (sz << 4) | ((local >> 4) & 15)
+                let y = (sy << 4) | (local & 15)
+                if let fake = self.shown_state(dim, x, y, z, table) {
+                    w.varlong((i64(fake) << 12) | (packed & 4095))
+                } else {
+                    w.varlong(packed)
+                }
+            }
+            w.raw(r.rest())
+            return some(w.into_bytes())
+        }
+        if id == ClientboundLevelChunkWithLight.id(play) {
+            let at = try r.i64()
+            let cx = i32.wrap(at >> 32)
+            let cz = i32.wrap(at)
+            let blocks = chunks.find((cx, cz)) else {
+                r.rewind(0)
+                return some(r.into_bytes())
+            }
+            var w = Writer.new()
+            w.varint(id)
+            w.i64(at)
+            let heightmaps = try r.count(256)
+            w.count(heightmaps)
+            for _ in 0..heightmaps {
+                w.varint(try r.varint())
+                let longs = try r.count(4096)
+                w.count(longs)
+                w.raw(try r.bytes(longs * 8))
+            }
+            let data = try r.byte_array(MOST_SECTIONS)
+            let laid = try lay_sections(data, cx, cz, min_y, blocks, table)
+            if laid.len() > MOST_SECTIONS {
+                fail DecodeError { message: "a chunk's sections with fake blocks exceed the section limit" }
+            }
+            w.byte_array(laid)
+            let left = r.left()
+            let n = try r.count(left)
+            var kept = Writer.new()
+            var count: usize = 0
+            for _ in 0..n {
+                let start = r.position()
+                let xz = try r.u8()
+                let y = i32(try r.i16())
+                _ = try r.varint()
+                _ = try r.nbt(Accounter.with_quota(DEFAULT_QUOTA))
+                let x = (cx << 4) | ((i32(xz) >> 4) & 15)
+                let z = (cz << 4) | (i32(xz) & 15)
+                if let s = blocks.find((x, y, z)) {
+                    if s.top() < table.len() { continue }
+                }
+                let end = r.position()
+                r.rewind(start)
+                kept.raw(try r.bytes(end - start))
+                count += 1
+            }
+            w.count(count)
+            w.raw(kept.into_bytes())
+            w.raw(r.rest())
+            return some(w.into_bytes())
+        }
+        r.rewind(0)
+        return some(r.into_bytes())
+    }
+}
+
+/// Whether a packet of play packet ID `id` is one `FakeView.overlay` may change.
+pub fn overlaid(id: i32) -> bool {
+    let play = State.Play
+    return id == ClientboundBlockUpdate.id(play) or id == ClientboundAddTransientBlock.id(play) or id == ClientboundBlockEntityData.id(play) or id == ClientboundSectionBlocksUpdate.id(play) or id == ClientboundLevelChunkWithLight.id(play)
+}
+
+// A block position as the protocol packs it: x in the top 26 bits, then z in 26, then y in 12.
+fn unpack_block(at: i64) -> (i32, i32, i32) {
+    return (i32.wrap(at >> 38), i32.wrap((at << 52) >> 52), i32.wrap((at << 26) >> 38))
+}
+
+// A chunk packet's sections `data`, chunk `cx`, `cz`'s from `min_y` up, with `blocks` laid over
+// them, each changed section's counts made again with `table`.
+fn lay_sections(data: own List<u8>, cx: i32, cz: i32, min_y: i32, blocks: Map<(i32, i32, i32), Stack>, table: BlockStates) -> List<u8> ! DecodeError {
+    // The blocks in each section, by its index from the bottom.
+    var by_section = Map<i32, List<(usize, u32)>>()
+    for (pos, stack) in blocks {
+        let state = stack.top()
+        if state >= table.len() { continue }
+        let (x, y, z) = pos
+        if y < min_y { continue }
+        let index = (y - min_y) >> 4
+        let local = usize.wrap(((((y - min_y) & 15) << 4 | (z - (cz << 4))) << 4) | (x - (cx << 4)))
+        if not by_section.contains(index) { by_section.insert(index, List<(usize, u32)>()) }
+        by_section[index].push((local, state))
+    }
+    var w = Writer.with_capacity(data.len())
+    var r = Reader.new(data)
+    var section = 0
+    let strategy = table.block_strategy()
+    while r.left() != 0 {
+        let start = r.position()
+        _ = try r.i32()
+        if let laid = by_section.find(section) {
+            var values = try read_blocks(mut r, strategy)
+            for (i, state) in laid { values[i] = state }
+            var non_empty = 0
+            var fluid = 0
+            for v in values {
+                let flags = table.flags(v)
+                if flags & AIR == 0 {
+                    non_empty += 1
+                    if flags & FLUID != 0 { fluid += 1 }
+                }
+            }
+            w.i16(i16.wrap(non_empty))
+            w.i16(i16.wrap(fluid))
+            var out = List<u8>()
+            PalettedContainer.from_values(values[0], strategy, values).write_aligned(mut out)
+            w.raw(out)
+        } else {
+            try skip_container(mut r, 4096, 8)
+            let end = r.position()
+            r.rewind(start)
+            w.raw(try r.bytes(end - start))
+        }
+        let biomes = r.position()
+        try skip_container(mut r, BIOME_ENTRIES, BIOME_MAX_BITS)
+        let end = r.position()
+        r.rewind(biomes)
+        w.raw(try r.bytes(end - biomes))
+        section += 1
+    }
+    return w.into_bytes()
+}
+
+// A section's block states, read from `r` as a chunk packet holds them, each below the
+// strategy's registry size.
+fn read_blocks(r: mut Reader, strategy: Strategy) -> List<u32> ! DecodeError {
+    let size = strategy.size()
+    let bits = try r.u8()
+    if bits == 0 {
+        let v = u32.wrap(try r.varint())
+        if v >= strategy.registry_size() { fail DecodeError { message: "a block state {v} past the registry" } }
+        return [v; 4096]
+    }
+    if bits > 32 { fail DecodeError { message: "invalid palette width {bits}" } }
+    var palette = List<u32>()
+    let local = bits <= 8
+    if local {
+        let n = try r.count(size)
+        for _ in 0..n { palette.push(u32.wrap(try r.varint())) }
+    }
+    let per = 64usize / usize(bits)
+    let words = (size + per - 1) / per
+    var longs = List<i64>()
+    for _ in 0..words { longs.push(try r.i64()) }
+    let storage = match BitStorage.from_longs(i32(bits), size, longs) {
+        ok(s) => s,
+        err(_) => fail DecodeError { message: "a section's block states don't read" },
+    }
+    var values = storage.values()
+    for i in 0..values.len() {
+        var v = values[i]
+        if local {
+            if usize(v) >= palette.len() { fail DecodeError { message: "a palette index {v} past its end" } }
+            v = palette[usize(v)]
+        }
+        if v >= strategy.registry_size() { fail DecodeError { message: "a block state {v} past the registry" } }
+        values[i] = v
+    }
+    return values
+}
+
+// Reads past a paletted container of `size` entries, local up to `most_local` bits.
+fn skip_container(r: mut Reader, size: usize, most_local: i32) ! DecodeError {
+    let bits = try r.u8()
+    if bits == 0 {
+        _ = try r.varint()
+        return
+    }
+    if bits > 32 { fail DecodeError { message: "invalid palette width {bits}" } }
+    if i32(bits) <= most_local {
+        let n = try r.count(size)
+        for _ in 0..n { _ = try r.varint() }
+    }
+    let per = 64usize / usize(bits)
+    let words = (size + per - 1) / per
+    _ = try r.bytes(words * 8)
+}
