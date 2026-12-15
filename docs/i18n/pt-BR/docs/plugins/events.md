@@ -208,7 +208,11 @@ Um jogador que um hot restart trouxe junto recebe `"hot_restart_adopt"` no lugar
 
 `"tab_complete"` dispara quando um jogador pede as sugestões de um comando. Um handler pode adicionar, remover ou reordenar `suggestions`. Uma que já estava mantém sua dica; uma nova não tem. Depois o servidor envia as primeiras 1000, cada uma substituindo a mesma parte do comando.
 
-Uma mensagem de chat pode ser cancelada ou mascarada, nunca alterada, para que sua assinatura continue válida. `"command_preprocess"` também roda na instância global para comandos do console.
+`"player_chat"` é executado no orçamento do cliente, depois do filtro de texto do servidor e antes de distribuir o chat normal do jogador. Se for cancelada, ninguém recebe a mensagem. Uma máscara do plugin se aplica a todos os destinatários, exceto o remetente, independentemente da configuração do filtro. Se o plugin não definir uma máscara válida, a máscara do vanilla continua respeitando essa configuração. O texto assinado nunca muda.
+
+O campo opcional `filter_mask` é um composto com um `type` que pode ser `pass_through`, `fully_filtered` ou `partially_filtered`. Em uma máscara parcial, `mask` é um vetor de inteiros longos cujos bits marcam unidades de código UTF-16, começando pelo bit menos significativo. O servidor ignora máscaras inválidas.
+
+`"command_preprocess"` também roda na instância global para comandos do console.
 
 ### Blocos, itens e inventários {#blocks-items-and-inventories}
 
@@ -269,4 +273,4 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 
 `"tick_start"` e `"tick_end"` são definidos para cada região e para a instância global. Os demais rodam na instância global.
 
-Disparados hoje: `"block_break"`, `"configuration_start"`, `"hot_restart_adopt"`, `"item_consumed"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
+Disparados hoje: `"block_break"`, `"configuration_start"`, `"hot_restart_adopt"`, `"item_consumed"`, `"player_chat"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.

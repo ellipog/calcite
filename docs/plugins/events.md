@@ -208,7 +208,11 @@ A player a hot restart carried over gets `"hot_restart_adopt"` in place of `"pla
 
 `"tab_complete"` fires when a player asks for a command's suggestions. A handler can add, remove or reorder `suggestions`. One that was there keeps its tooltip; a new one has none. The server then sends the first 1000, each replacing the same part of the command.
 
-A chat message can be cancelled or masked, never changed, so its signature still holds. `"command_preprocess"` also runs in the global instance for console commands.
+`"player_chat"` fires before the server broadcasts ordinary player chat, after the server's text filter, on the client's budget. Cancelling drops the message for everyone. A plugin mask reaches every recipient except the sender, regardless of their text-filter setting. Vanilla's mask keeps its normal opt-in behavior if the plugin does not set a valid mask. The signed text is never changed.
+
+The optional `filter_mask` is a compound with a `type` of `pass_through`, `fully_filtered`, or `partially_filtered`. For a partial mask, `mask` is a long array whose bits mark UTF-16 code units, least significant bit first. The server ignores an invalid mask.
+
+`"command_preprocess"` also runs in the global instance for console commands.
 
 ### Blocks, items and inventories
 
@@ -269,4 +273,4 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 
 `"tick_start"` and `"tick_end"` are defined for each region and the global instance. The rest run in the global instance.
 
-Fired today: `"block_break"`, `"configuration_start"`, `"hot_restart_adopt"`, `"item_consumed"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
+Fired today: `"block_break"`, `"configuration_start"`, `"hot_restart_adopt"`, `"item_consumed"`, `"player_chat"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
