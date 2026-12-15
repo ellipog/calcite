@@ -2031,6 +2031,9 @@ pub struct Level {
     // (CAL-164).
     key: String = String()
     exp_cache: ExplosionCache = ExplosionCache()
+    seen_jobs: List<SeenJob> = List<SeenJob>()
+    seen_vals: List<f32> = List<f32>()
+    seen_w: List<SeenWorker> = List<SeenWorker>()
     exp_epoch_counter: u64 = 0
     exp_all_air_replays_count: u64 = 0
     block_edits: u64 = 0
@@ -25489,6 +25492,179 @@ fn want_y_mask(sec_y: i32, y_lo: i32, y_hi: i32) -> u16 {
     return u16.wrap(((1u32 << w) - 1u32) << u32.wrap(lo))
 }
 
+// What's left of an entity's `getSeenPercent` once its box is wholly in the L1 cube: its clips,
+// to be worked out with those of the rest of the explosion's entities at once.
+struct SeenJob {
+    center: (f64, f64, f64)
+    bb: Aabb
+    xs: f64
+    ys: f64
+    zs: f64
+    x_offset: f64
+    z_offset: f64
+    mover: Mover
+}
+
+// One part's clips: each of its jobs' clips that saw the centre and its count of clips, its
+// hits -1 where a clip left the cube or met a block whose shape needs the level.
+struct SeenWorker {
+    hits: List<i32> = List<i32>()
+    counts: List<i32> = List<i32>()
+}
+
+const SEEN_PARTS: usize = 8
+const SEEN_PAR_MIN: usize = 4
+
+// The jobs `k`, `k + parts` and so on, each clip as `exp_ray_misses_l1` makes it, reading the
+// L1 cube and the chunks without changing either.
+fn seen_part(w: mut SeenWorker, jobs: List<SeenJob>, c: ExplosionCache, cols: Columns, f: Facts, m: MovementStates, k: usize, parts: usize) {
+    w.hits.clear()
+    w.counts.clear()
+    var i = k
+    while i < jobs.len() {
+        let bb = jobs[i].bb
+        let center = jobs[i].center
+        let xs = jobs[i].xs
+        let ys = jobs[i].ys
+        let zs = jobs[i].zs
+        let x_offset = jobs[i].x_offset
+        let z_offset = jobs[i].z_offset
+        var hits = 0
+        var count = 0
+        var bail = false
+        var xx = 0.0
+        while xx <= 1.0 {
+            var yy = 0.0
+            while yy <= 1.0 {
+                var zz = 0.0
+                while zz <= 1.0 {
+                    if not bail {
+                        let from = (bb.min_x + xx * (bb.max_x - bb.min_x) + x_offset, bb.min_y + yy * (bb.max_y - bb.min_y), bb.min_z + zz * (bb.max_z - bb.min_z) + z_offset)
+                        let r = l1_seen_ray(c, cols, f, m, from, center)
+                        if r < 0 {
+                            bail = true
+                        } else if r > 0 {
+                            hits += 1
+                        }
+                    }
+                    count += 1
+                    zz += zs
+                }
+                yy += ys
+            }
+            xx += xs
+        }
+        w.hits.push(if bail { -1 } else { hits })
+        w.counts.push(count)
+        i += parts
+    }
+}
+
+// `exp_ray_misses_l1` without its writes: 1 where the clip misses, 0 where it hits, -1 where it
+// leaves the cube or meets a block whose shape needs the level.
+fn l1_seen_ray(c: ExplosionCache, cols: Columns, f: Facts, m: MovementStates, from: (f64, f64, f64), to: (f64, f64, f64)) -> i32 {
+    let (ax, ay, az) = from
+    let (bx, by, bz) = to
+    if from == to {
+        return 1
+    }
+    let to_x = exp_lerp(-1.0e-7, bx, ax)
+    let to_y = exp_lerp(-1.0e-7, by, ay)
+    let to_z = exp_lerp(-1.0e-7, bz, az)
+    let from_x = exp_lerp(-1.0e-7, ax, bx)
+    let from_y = exp_lerp(-1.0e-7, ay, by)
+    let from_z = exp_lerp(-1.0e-7, az, bz)
+    var x = i32.saturate(from_x.floor())
+    var y = i32.saturate(from_y.floor())
+    var z = i32.saturate(from_z.floor())
+    let l1_min_x = c.l1_min_x
+    let l1_min_y = c.l1_min_y
+    let l1_min_z = c.l1_min_z
+    let cur = c.l1_cur_stamp
+    let ne_y = u32(c.l1_non_empty_y)
+    unsafe {
+        let st_p = c.l1_stamp.as_ptr()
+        let bs_p = c.l1_state.as_ptr()
+        let ux0 = u32.wrap(x - l1_min_x)
+        let uy0 = u32.wrap(y - l1_min_y)
+        let uz0 = u32.wrap(z - l1_min_z)
+        if ux0 >= 15u32 or uy0 >= 15u32 or uz0 >= 15u32 {
+            return -1
+        }
+        let ly0 = usize(uy0)
+        if ((ne_y >> uy0) & 1u32) != 0u32 {
+            let lidx0 = (ly0 << 8) | (usize(uz0) << 4) | usize(ux0)
+            var b0: u32 = AIR_STATE
+            if st_p.add(lidx0).read() >= cur {
+                b0 = bs_p.add(lidx0).read()
+            } else {
+                let lci = usize.wrap(((z >> 4) - c.l1_cz0) << 1) | usize.wrap((x >> 4) - c.l1_cx0)
+                b0 = exp_block_at(cols, c.chunk_kind, c.chunk_live, c.chunk_saved, c.l1_chunk_ci[lci], x, y, z)
+            }
+            if b0 != AIR_STATE {
+                let h = m.clip_plain_state_hits(f, b0, x, y, z, from, to)
+                if h != 0 {
+                    return if h > 0 { 0 } else { -1 }
+                }
+            }
+        }
+        let dx = to_x - from_x
+        let dy = to_y - from_y
+        let dz = to_z - from_z
+        let sx = exp_sign(dx)
+        let sy = exp_sign(dy)
+        let sz = exp_sign(dz)
+        let sx_step = if sx == 0 { f64.MAX } else { f64(sx) / dx }
+        let sy_step = if sy == 0 { f64.MAX } else { f64(sy) / dy }
+        let sz_step = if sz == 0 { f64.MAX } else { f64(sz) / dz }
+        var tx = sx_step * (if sx > 0 { 1.0 - exp_frac(from_x) } else { exp_frac(from_x) })
+        var ty = sy_step * (if sy > 0 { 1.0 - exp_frac(from_y) } else { exp_frac(from_y) })
+        var tz = sz_step * (if sz > 0 { 1.0 - exp_frac(from_z) } else { exp_frac(from_z) })
+        while tx <= 1.0 or ty <= 1.0 or tz <= 1.0 {
+            if tx < ty {
+                if tx < tz {
+                    x += sx
+                    tx = tx + sx_step
+                } else {
+                    z += sz
+                    tz = tz + sz_step
+                }
+            } else if ty < tz {
+                y += sy
+                ty = ty + sy_step
+            } else {
+                z += sz
+                tz = tz + sz_step
+            }
+            let ux = u32.wrap(x - l1_min_x)
+            let uy = u32.wrap(y - l1_min_y)
+            let uz = u32.wrap(z - l1_min_z)
+            if ux >= 15u32 or uy >= 15u32 or uz >= 15u32 {
+                return -1
+            }
+            let ly = usize(uy)
+            if ((ne_y >> uy) & 1u32) == 0u32 {
+                continue
+            }
+            let lidx = (ly << 8) | (usize(uz) << 4) | usize(ux)
+            var bstate: u32 = AIR_STATE
+            if st_p.add(lidx).read() >= cur {
+                bstate = bs_p.add(lidx).read()
+            } else {
+                let lci = usize.wrap(((z >> 4) - c.l1_cz0) << 1) | usize.wrap((x >> 4) - c.l1_cx0)
+                bstate = exp_block_at(cols, c.chunk_kind, c.chunk_live, c.chunk_saved, c.l1_chunk_ci[lci], x, y, z)
+            }
+            if bstate != AIR_STATE {
+                let h = m.clip_plain_state_hits(f, bstate, x, y, z, from, to)
+                if h != 0 {
+                    return if h > 0 { 0 } else { -1 }
+                }
+            }
+        }
+    }
+    return 1
+}
+
 fn exp_lerp(delta: f64, a: f64, b: f64) -> f64 {
     return a + delta * (b - a)
 }
@@ -27090,16 +27266,98 @@ impl Level {
     }
 
     pub fn seen_percent_fast(mut self, f: Facts, m: MovementStates, mover: Mover, center: (f64, f64, f64), bb: Aabb) -> f32 {
+        return self.seen_percent_at(f, m, mover, center, bb, false) ?? 0.0f32
+    }
+
+    /// `seen_percent_fast`, but none where its clips are left to `seen_take` to make with the rest
+    /// of the explosion's, all at once. Those it makes now are made after the ones left so far.
+    pub fn seen_percent_defer(mut self, f: Facts, m: MovementStates, mover: Mover, center: (f64, f64, f64), bb: Aabb) -> f32? {
+        return self.seen_percent_at(f, m, mover, center, bb, true)
+    }
+
+    // The clips of the jobs left so far, in parts at once, then each part's results in the jobs'
+    // order. A job one of them gave up on is made here, as `seen_percent_fast` makes it.
+    fn seen_flush(mut self, f: Facts, m: MovementStates) {
+        let n = self.seen_jobs.len()
+        if n == 0 {
+            return
+        }
+        if self.seen_w.is_empty() {
+            for _ in 0usize..SEEN_PARTS {
+                self.seen_w.push(SeenWorker())
+            }
+        }
+        var parts: usize = 1
+        if n >= SEEN_PAR_MIN {
+            parts = SEEN_PARTS
+            parallel for k in 0usize..SEEN_PARTS {
+                seen_part(mut self.seen_w[k], self.seen_jobs, self.exp_cache, self.columns, f, m, k, SEEN_PARTS)
+            }
+        } else {
+            seen_part(mut self.seen_w[0], self.seen_jobs, self.exp_cache, self.columns, f, m, 0, 1)
+        }
+        for i in 0usize..n {
+            let wk = i % parts
+            let at = i / parts
+            let hits = self.seen_w[wk].hits[at]
+            if hits < 0 {
+                let job = self.seen_jobs[i]
+                let v = self.seen_rays_l1(f, m, job.mover, job.center, job.bb, job.xs, job.ys, job.zs, job.x_offset, job.z_offset)
+                self.seen_vals.push(v)
+            } else {
+                self.seen_vals.push(f32.nearest(hits) / f32.nearest(self.seen_w[wk].counts[at]))
+            }
+        }
+        self.seen_jobs.clear()
+    }
+
+    /// What `seen_percent_defer` left, in the order it was left, each as `seen_percent_fast`
+    /// would have given it.
+    pub fn seen_take(mut self, f: Facts, m: MovementStates) -> List<f32> {
+        self.seen_flush(f, m)
+        let out = self.seen_vals.copy()
+        self.seen_vals.clear()
+        return out
+    }
+
+    // `seen_percent_fast`'s clips of a box wholly in the L1 cube.
+    fn seen_rays_l1(mut self, f: Facts, m: MovementStates, mover: Mover, center: (f64, f64, f64), bb: Aabb, xs: f64, ys: f64, zs: f64, x_offset: f64, z_offset: f64) -> f32 {
+        var hits = 0
+        var count = 0
+        var xx = 0.0
+        while xx <= 1.0 {
+            var yy = 0.0
+            while yy <= 1.0 {
+                var zz = 0.0
+                while zz <= 1.0 {
+                    let from = (bb.min_x + xx * (bb.max_x - bb.min_x) + x_offset, bb.min_y + yy * (bb.max_y - bb.min_y), bb.min_z + zz * (bb.max_z - bb.min_z) + z_offset)
+                    if self.exp_ray_misses_l1(f, m, mover, from, center) {
+                        hits += 1
+                    }
+                    count += 1
+                    zz += zs
+                }
+                yy += ys
+            }
+            xx += xs
+        }
+        return f32.nearest(hits) / f32.nearest(count)
+    }
+
+    fn seen_percent_at(mut self, f: Facts, m: MovementStates, mover: Mover, center: (f64, f64, f64), bb: Aabb, defer: bool) -> f32? {
         let xs = 1.0 / ((bb.max_x - bb.min_x) * 2.0 + 1.0)
         let ys = 1.0 / ((bb.max_y - bb.min_y) * 2.0 + 1.0)
         let zs = 1.0 / ((bb.max_z - bb.min_z) * 2.0 + 1.0)
         let x_offset = (1.0 - (1.0 / xs).floor() * xs) / 2.0
         let z_offset = (1.0 - (1.0 / zs).floor() * zs) / 2.0
         if not (xs >= 0.0 and ys >= 0.0 and zs >= 0.0) {
-            return 0.0f32
+            return some(0.0f32)
         }
         if not self.exp_cache.valid or mover.stands_on_lava or self.sections == 0 or self.region != none or self.peeking or self.post_center != none {
-            return seen_percent(f, m, self, mover, center, bb)
+            if defer {
+                self.seen_flush(f, m)
+            }
+            return some(seen_percent(f, m, self, mover, center, bb))
         }
         let (cx, cy, cz) = center
         let bx_lo = if bb.min_x + x_offset < cx { bb.min_x + x_offset } else { cx }
@@ -27120,7 +27378,10 @@ impl Level {
         let world_min_y = self.min_section * 16
         let world_max_y = (self.min_section + self.sections) * 16
         if rx0 < min_x or rx1 >= min_x + EXP_SIDE or ry0 < min_y or ry1 >= min_y + EXP_SIDE or rz0 < min_z or rz1 >= min_z + EXP_SIDE or ry0 < world_min_y or ry1 >= world_max_y {
-            return seen_percent(f, m, self, mover, center, bb)
+            if defer {
+                self.seen_flush(f, m)
+            }
+            return some(seen_percent(f, m, self, mover, center, bb))
         }
         let cx0 = self.exp_cache.cx0
         let cz0 = self.exp_cache.cz0
@@ -27152,7 +27413,7 @@ impl Level {
         let in_l1 = all_asked and self.exp_cache.l1_valid and rx0 >= self.exp_cache.l1_min_x and rx1 < self.exp_cache.l1_min_x + 15 and ry0 >= self.exp_cache.l1_min_y and ry1 < self.exp_cache.l1_min_y + 15 and rz0 >= self.exp_cache.l1_min_z and rz1 < self.exp_cache.l1_min_z + 15
         if in_l1 {
             if self.exp_cache.l1_all_air_cube {
-                return 1.0f32
+                return some(1.0f32)
             }
             let l1_min_x = self.exp_cache.l1_min_x
             let l1_min_y = self.exp_cache.l1_min_y
@@ -27162,7 +27423,7 @@ impl Level {
             let ly1 = usize.wrap(ry1 - l1_min_y)
             let want_l1_y = ((1u32 << u32.wrap(ly1 - ly0 + 1)) - 1u32) << u32.wrap(ly0)
             if (ne_y & want_l1_y) == 0u32 {
-                return 1.0f32
+                return some(1.0f32)
             }
             let lx0 = usize.wrap(rx0 - l1_min_x)
             let lx1 = usize.wrap(rx1 - l1_min_x)
@@ -27255,7 +27516,7 @@ impl Level {
                 }
             }
             if not any_solid {
-                return 1.0f32
+                return some(1.0f32)
             }
         } else if all_asked {
             let rsy0 = ry0 >> 4
@@ -27279,8 +27540,15 @@ impl Level {
                 }
             }
             if secs_all_air {
-                return 1.0f32
+                return some(1.0f32)
             }
+        }
+        if defer {
+            if in_l1 {
+                self.seen_jobs.push(SeenJob { center: center, bb: bb, xs: xs, ys: ys, zs: zs, x_offset: x_offset, z_offset: z_offset, mover: mover })
+                return none
+            }
+            self.seen_flush(f, m)
         }
         var hits = 0
         var count = 0
@@ -27306,7 +27574,7 @@ impl Level {
             }
             xx += xs
         }
-        return f32.nearest(hits) / f32.nearest(count)
+        return some(f32.nearest(hits) / f32.nearest(count))
     }
 
     fn exp_ray_misses_l1(mut self, f: Facts, m: MovementStates, mover: Mover, from: (f64, f64, f64), to: (f64, f64, f64)) -> bool {

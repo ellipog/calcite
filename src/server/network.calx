@@ -52514,19 +52514,62 @@ impl Network {
         var all = self.take_entities(d)
         var remote = Map<i32, ((i64, i64), Reached)>()
         let cands = all.list.blast_candidates(area, e.source ?? -1, e.x, e.y, e.z, reach, e.affects_blocklike(), e.source_wet, resistance, mut remote)
+        // Each one's clips that are wholly in the explosion's L1 cube are left for the level to make
+        // with the rest at once, `seen_take`; any other read of the level makes those left first.
+        var deferred = List<usize>()
         for r in cands {
+            var tried: (Blasted?, usize)? = none
+            if not r.is_player {
+                let before = self.levels[d].reads_waiting()
+                let (got, later) = blasted_defer_at_level(f, m, mut self.levels[d], e, r, r.flying)
+                if self.levels[d].first_unloaded_read(before) == none {
+                    if let b = got {
+                        if later {
+                            deferred.push(blasted.len())
+                        }
+                        blasted.push(b)
+                    }
+                    continue
+                }
+                var have = got
+                if later {
+                    let vals = self.levels[d].seen_take(f, m)
+                    let start = vals.len() - deferred.len() - 1
+                    for i in 0usize..deferred.len() {
+                        blasted[deferred[i]].exposure = vals[start + i]
+                    }
+                    deferred.clear()
+                    if let b = mut have {
+                        b.exposure = vals[vals.len() - 1]
+                    }
+                }
+                tried = some((have, before))
+            }
+            if not deferred.is_empty() {
+                let vals = self.levels[d].seen_take(f, m)
+                for i in 0usize..deferred.len() {
+                    blasted[deferred[i]].exposure = vals[i]
+                }
+                deferred.clear()
+            }
             // `getSeenPercent`'s clips read a chunk that isn't full there and then, `getChunk`
             // waiting for it, `managedBlock`: where one's read, the entities and states are put
             // back for a main-thread pass, `read_now`, and the clips go again once it's full
             // (CAL-904). Where it can't be, it's read as nothing, as before.
             loop {
-                let before = self.levels[d].reads_waiting()
+                var before: usize = 0
                 var got: Blasted? = none
-                if r.is_player {
-                    let slot = self.player_slot(d, r.id) else break
-                    got = self.blasted_player(f, m, d, e, slot, area, resistance)
+                if let (have, at) = tried.take() {
+                    got = have
+                    before = at
                 } else {
-                    got = blasted_at_level(f, m, mut self.levels[d], e, r, r.flying)
+                    before = self.levels[d].reads_waiting()
+                    if r.is_player {
+                        let slot = self.player_slot(d, r.id) else break
+                        got = self.blasted_player(f, m, d, e, slot, area, resistance)
+                    } else {
+                        got = blasted_at_level(f, m, mut self.levels[d], e, r, r.flying)
+                    }
                 }
                 let (at, waiting) = self.levels[d].first_unloaded_read(before) else {
                     if let b = got {
@@ -52545,6 +52588,12 @@ impl Network {
                     }
                     break
                 }
+            }
+        }
+        if not deferred.is_empty() {
+            let vals = self.levels[d].seen_take(f, m)
+            for i in 0usize..deferred.len() {
+                blasted[deferred[i]].exposure = vals[i]
             }
         }
         let parts = all.list.parts_reached(area, e.source ?? -1)
@@ -129492,6 +129541,27 @@ fn blasted_at<B: CollisionBlocks>(f: Facts, m: MovementStates, ground: B, e: Exp
     let sees = damages(e) or knockback_multiplier(e, flying) != 0.0f32
     let exposure = if sees { seen_percent(f, m, ground, r.mover, (e.x, e.y, e.z), r.bounds) } else { 0.0f32 }
     return some(Blasted { id: r.id, idx: r.idx, kind: r.kind, dist: dist, dist_sqr: dist_sqr, exposure: exposure, way: way, resistance: r.resistance, flying: flying })
+}
+
+// `blasted_at_level`, its exposure left to `seen_take` where the second is true.
+fn blasted_defer_at_level(f: Facts, m: MovementStates, ground: mut Level, e: Explosion, r: Reached, flying: bool) -> (Blasted?, bool) {
+    let (dx, dy, dz) = (r.x - e.x, r.y - e.y, r.z - e.z)
+    let dist_sqr = dx * dx + dy * dy + dz * dz
+    let dist = reach_part(e, dist_sqr)
+    if dist > 1.0 {
+        return (none, false)
+    }
+    let way = blast_way(e, (r.x, r.y + r.eyes, r.z))
+    let sees = damages(e) or knockback_multiplier(e, flying) != 0.0f32
+    var exposure = 0.0f32
+    var later = false
+    if sees {
+        match ground.seen_percent_defer(f, m, r.mover, (e.x, e.y, e.z), r.bounds) {
+            some(v) => exposure = v,
+            none => later = true,
+        }
+    }
+    return (some(Blasted { id: r.id, idx: r.idx, kind: r.kind, dist: dist, dist_sqr: dist_sqr, exposure: exposure, way: way, resistance: r.resistance, flying: flying }), later)
 }
 
 fn blasted_at_level(f: Facts, m: MovementStates, ground: mut Level, e: Explosion, r: Reached, flying: bool) -> Blasted? {
