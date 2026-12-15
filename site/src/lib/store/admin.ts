@@ -108,19 +108,21 @@ export class ApiError extends Error {
 const API = '/api/v1';
 export const SIGN_IN = `${API}/sign-in`;
 
-/** Call the API. Writes carry the session's form token. A non-2xx answer throws ApiError; a network
- *  failure throws the fetch's TypeError. */
+/** Call the API. Writes carry the session's form token, and a Blob body goes as the file's bytes
+ *  rather than JSON. A non-2xx answer throws ApiError; a network failure throws the fetch's
+ *  TypeError. */
 export async function api<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, token?: string, body?: unknown): Promise<T> {
 	const headers: Record<string, string> = {};
+	const file = body instanceof Blob;
 	if (method !== 'GET') {
-		headers['Content-Type'] = 'application/json';
+		headers['Content-Type'] = file ? 'application/octet-stream' : 'application/json';
 		if (token) headers['X-Form-Token'] = token;
 	}
 	const res = await fetch(`${API}${path}`, {
 		method,
 		credentials: 'same-origin',
 		headers,
-		body: method === 'GET' ? undefined : JSON.stringify(body ?? {}),
+		body: method === 'GET' ? undefined : file ? body : JSON.stringify(body ?? {}),
 	});
 	const value: unknown = await res.json().catch(() => null);
 	if (!res.ok) {

@@ -208,7 +208,11 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"tab_complete"` 在玩家请求命令补全建议时触发。处理函数可以添加、删除或重新排序 `suggestions`。原有的建议保留其提示文字，新加的没有。服务器随后发送前 1000 条，每条都替换命令中的同一部分。
 
-聊天消息可以被取消或遮蔽，但不能被修改，因此其签名始终有效。`"command_preprocess"` 也会在全局实例中针对控制台命令运行。
+`"player_chat"` 在服务器完成文本过滤后、广播普通玩家聊天前触发，使用该客户端的预算。取消后不会向任何人发送。插件设置的遮蔽会应用于发送者以外的所有接收者，不受文本过滤设置影响。若插件未设置有效的遮蔽，原版遮蔽仍按原有设置生效。签名文本不会改变。
+
+可选字段 `filter_mask` 是一个复合标签，其 `type` 可为 `pass_through`、`fully_filtered` 或 `partially_filtered`。部分遮蔽的 `mask` 是一个长整型数组，按最低有效位优先标记 UTF-16 代码单元。服务器会忽略无效的遮蔽。
+
+`"command_preprocess"` 也会在全局实例中针对控制台命令运行。
 
 ### 方块、物品和物品栏 {#blocks-items-and-inventories}
 
@@ -269,4 +273,4 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"tick_start"` 和 `"tick_end"` 为每个区域和全局实例分别定义。其余事件在全局实例中运行。
 
-当前已触发：`"block_break"`、`"configuration_start"`、`"hot_restart_adopt"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_transfer"`、`"pre_auth"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
+当前已触发：`"block_break"`、`"configuration_start"`、`"hot_restart_adopt"`、`"item_consumed"`、`"player_chat"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_transfer"`、`"pre_auth"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。

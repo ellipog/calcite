@@ -1,11 +1,10 @@
 'use client';
 
 // The store's built-in pictures: banner plates for listings without screenshots, the listing's
-// emblem over its banner, and the identicon beside a publisher's name.
+// emblem over its banner, and an account's identicon.
 
 import { useEffect, useRef } from 'react';
-import type { BannerArt, Listing } from '@/lib/store/listing';
-import { mediaUrl, type Media } from '@/lib/store/media';
+import type { BannerArt, Image, Listing } from '@/lib/store/listing';
 
 // Each plate's sky top, horizon, light, then its far, middle and near ground.
 const PRESETS: Record<BannerArt, string[]> = {
@@ -143,19 +142,19 @@ export function Backdrop({ name, className = 'scene' }: { name: BannerArt; class
 export function Emblem({ listing }: { listing: Listing }) {
 	if (!listing.icon) return <span aria-hidden="true" className="emblem blank" />;
 	// eslint-disable-next-line @next/next/no-img-element
-	return <img className="emblem" alt="" src={mediaUrl(listing.icon)} />;
+	return <img className="emblem" alt="" src={listing.icon.url} />;
 }
 
 /** A listing's banner: its first screenshot, or else its built-in plate, with its emblem over it.
  *  `scene` shows another picture in its place. */
-export function Banner({ listing, scene }: { listing: Listing; scene?: Media }) {
+export function Banner({ listing, scene }: { listing: Listing; scene?: Image }) {
 	const builtIn = !listing.gallery.length;
-	const picture = scene ?? listing.gallery[0]?.media;
+	const picture = scene ?? listing.gallery[0];
 	return (
 		<span className={builtIn ? 'banner built-in' : 'banner'}>
 			{picture ? (
 				// eslint-disable-next-line @next/next/no-img-element
-				<img className="scene" alt="" src={mediaUrl(picture)} />
+				<img className="scene" alt="" src={picture.url} />
 			) : (
 				<Backdrop name={listing.banner} />
 			)}
@@ -180,15 +179,5 @@ export function Avatar({ seed: from }: { seed: string }) {
 			<rect width="7" height="7" fill={`hsl(${hue},51%,93%)`} />
 			<path d={blocks.join('')} />
 		</svg>
-	);
-}
-
-/** The publisher's name as text beside its identicon. Profiles come later (CAL-1930). */
-export function Byline({ publisher }: { publisher: Listing['publisher'] }) {
-	return (
-		<span className="creator">
-			<Avatar seed={`${publisher.provider}:${publisher.account_id}`} />
-			<span>{publisher.display_name}</span>
-		</span>
 	);
 }

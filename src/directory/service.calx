@@ -49,7 +49,7 @@ import directory.media_host.{ImageRequest, ImageRoute, WAITING_MAX, busy as imag
 import directory.online_key.{OnlineKey}
 import directory.public_blobs.{PublicBlobs}
 import directory.remote_blobs.{Credentials, RemoteBlobs}
-import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, answer, bearer, blob, blob_head, body_json, decision_in, details_json, document, event_in, forced_in, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, order_in, over_limit, owner_in, page_of, path_of, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, too_busy, upload_json, wrapped}
+import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, answer, bearer, blob, blob_head, body_json, decision_in, details_json, document, event_in, forced_in, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, order_in, over_limit, owner_in, page_of, path_of, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, too_busy, upload_json, wrapped}
 import directory.sessions.{SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, cookie, set_cookie}
 import directory.settings.{Account, Backend, CiSettings, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
@@ -117,6 +117,8 @@ enum StoreAsk {
     Stage(u64, Inspection, List<u8>, Owner, CiSource?, i64, Locale)
     // The review of this digest, for the publisher who uploaded it.
     UploadState(u64, String, Owner)
+    // A page of the reviews staged for this publisher.
+    Uploads(u64, Owner, String?, usize)
     // The admins' queue, and the reviews decided last.
     Pending(u64, String?, usize)
     Decisions(u64)
@@ -360,6 +362,10 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
                 err(e) => [failed(t, e)],
             },
             ok(none) => [StoreAnswer.Review(t, none, none)],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.Uploads(t, asker, after, limit) => match store.uploads_of(asker, after, limit) {
+            ok(list) => [StoreAnswer.Details(t, list)],
             err(e) => [failed(t, e)],
         },
         StoreAsk.Pending(t, after, limit) => match store.queue(after, limit) {
@@ -907,8 +913,9 @@ enum Then {
     // A decision on the upload with this digest: when it's a rejection that changed something,
     // the upload stops counting against its account's storage.
     Decided(String, bool)
-    // A page of pending reviews or of listings, of at most this many.
+    // A page of pending reviews, of a publisher's uploads or of listings, of at most this many.
     Pending(usize)
+    Uploads(usize)
     Listings(usize)
     // The reviews decided last.
     Decisions
@@ -1372,6 +1379,15 @@ impl Loop {
                 let t = self.ticket()
                 self.store_asks.send(StoreAsk.UploadState(t, digest.copy(), owner_of(session.account)))
                 self.park(t, at, Then.Plain)
+            },
+            Route.Uploads => {
+                let page = page_of(at.req.query.copy(), true, PAGE_SIZE, PAGE_MAX) else {
+                    self.bad_request(at)
+                    return
+                }
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.Uploads(t, owner_of(session.account), page.after.copy(), page.limit))
+                self.park(t, at, Then.Uploads(page.limit))
             },
             Route.Handover(id) => {
                 let to = owner_in(body_json(at.req.body) ?? Json.Null, "to") else {
@@ -2191,11 +2207,20 @@ impl Loop {
             StoreAnswer.Review(_, some(r), feedback) => self.send(at, answer(200, wrapped("upload", upload_json(r, feedback)))),
             StoreAnswer.Details(_, list) => {
                 var items: List<Json> = []
+                let mine = match then {
+                    Then.Uploads(_) => true,
+                    _ => false,
+                }
                 for d in list {
-                    items.push(details_json(d))
+                    items.push(if mine { mine_json(d) } else { details_json(d) })
                 }
                 var body = LinkedMap<String, Json>()
                 match then {
+                    Then.Uploads(limit) => {
+                        let next = if list.len() == limit { Json.Str(list[limit - 1].review.sha256.copy()) } else { Json.Null }
+                        body.insert(String("uploads"), Json.Array(items))
+                        body.insert(String("next"), next)
+                    },
                     Then.Pending(limit) => {
                         let next = if list.len() == limit { Json.Str(list[limit - 1].review.sha256.copy()) } else { Json.Null }
                         body.insert(String("pending"), Json.Array(items))

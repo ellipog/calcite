@@ -117,14 +117,14 @@ import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log
 import server.log.{Entry}
 import std.bytes.{from_hex, hex, put_u16_le, put_u32_le, put_u64_le, u16_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
-import std.fs.{File, Kind, exists, is_dir, is_file, kind as file_kind, list, make_dir, make_dir_all, metadata, open, read, remove_dir, remove_dir_all, remove_file, rename, rename_synced, walk, write_parts}
+import std.fs.{File, Kind, exists, is_dir, is_file, kind as file_kind, list, make_dir, make_dir_all, metadata, open, read, read_part, remove_dir, remove_dir_all, remove_file, rename, rename_synced, walk, write_parts}
 import std.hash.{sha256}
 import std.path
 import std.time.{Timestamp}
 import storage.check.{Checked, RegionKind, check_json, check_nbt, check_region}
 import storage.region.{External, Stored, file_name as region_file, index_of, region_of, stored_in, unpack}
 import storage.regions.{ChunkRead, unpack_root}
-import storage.store.{RecordKind, RecordStore, StoreId, keep_late}
+import storage.store.{JournalReplay, JournalRevision, JournalWrite, RecordKind, RecordStore, StoreId, keep_late}
 import storage.world.{join, read_gzipped, replace_file}
 import world.pos.{ChunkPos}
 
@@ -2919,6 +2919,133 @@ pub struct JournalSetup {
     pub locale: Locale = Locale.En
 }
 
+struct SyncedFile {
+    path: String
+    number: u64
+    size: u64
+}
+
+struct SyncedFiles {
+    serial: u64 = 0
+    files: Map<String, SyncedFile> = Map<String, SyncedFile>()
+}
+
+/// The synced prefixes of one running world's journals. The file list, not the payloads, is
+/// shared by the journal writers and stores. The live view never retires any journal.
+pub struct LiveJournal {
+    level: String
+    world: String
+    files: Shared<Receiver<SyncedFiles>>
+}
+
+impl LiveJournal {
+    pub fn new(level: String, world: String) -> LiveJournal {
+        let files = Receiver<SyncedFiles>()
+        var to = files.sender()
+        to.send(SyncedFiles {})
+        return LiveJournal { level: level.copy(), world: world.copy(), files: Shared(files) }
+    }
+
+    fn publish(self, prefix: String, file: own SyncedFile?) {
+        var from = self.files.value.share()
+        var set = from.wait() ?? panic("synced journal queue closed")
+        set.serial += 1
+        if let f = file {
+            set.files.insert(prefix.copy(), f)
+        } else {
+            _ = set.files.remove(prefix)
+        }
+        var to = from.sender()
+        to.send(set)
+    }
+
+    fn published(self) -> SyncedFiles {
+        var from = self.files.value.share()
+        let set = from.wait() ?? panic("synced journal queue closed")
+        var to = from.sender()
+        to.send(set.copy())
+        return set
+    }
+
+    fn read_synced(self, id: StoreId, files: Map<String, SyncedFile>) -> List<JournalWrite> ! String {
+        var journals = List<(String, u64, String)>()
+        for (prefix, file) in files {
+            journals.push((prefix.copy(), file.number, file.path.copy()))
+        }
+        sort_journals(mut journals)
+        var records = List<JournalWrite>()
+        var latest = Map<(String, i64), usize>()
+        for (prefix, _, _) in journals {
+            let f = files[prefix].copy()
+            let bytes = match read_part(f.path.copy(), 0, usize.wrap(f.size)) {
+                ok(b) => b,
+                err(e) => fail "can't read the published journal {f.path}: {e}",
+            }
+            if u64(bytes.len()) != f.size { fail "the published journal {f.path} is truncated" }
+            let parsed = read_journal(bytes)
+            let header = parsed.header else fail "the published journal {f.path} has no header"
+            if parsed.problem != none or parsed.torn != 0 or header.level != self.level or header.data_version != DATA_VERSION {
+                fail "the published journal {f.path} is invalid"
+            }
+            for batch in parsed.batches {
+                for i in 0..batch.records.len() {
+                    let r = batch.records[i].copy()
+                    let target = target_of(r.key)
+                    let (folder, pos, kind) = match target {
+                        some(Target.Chunk(fold, p)) => (fold.copy(), p, RecordKind.Chunk),
+                        some(Target.Entities(fold, p)) => (fold.copy(), p, RecordKind.Entities),
+                        _ => continue,
+                    }
+                    if dimension_of(folder.copy()) != id.dimension {
+                        continue
+                    }
+                    if r.kind != KIND_FILE { fail "invalid record kind in {r.key}" }
+                    let revision = JournalRevision { tick: r.tick, saver: prefix == SAVER, prefix: prefix.copy(), file: f.number, batch: batch.seq, index: i }
+                    let key = (folder.copy(), pos.pack())
+                    if let prev = latest.get(key) {
+                        if revision.precedes(records[prev].revision) { continue }
+                    }
+                    if let problem = record_problem(r.key, r.payload, DATA_VERSION) { fail problem.copy() }
+                    var ignored = List<Entry>()
+                    let nbt: List<u8>? = if r.payload.is_empty() { none } else {
+                        let b = r.payload.copy()
+                        match unpack(pos, Stored { sectors: b.copy(), length: i64.wrap(b.len()), external: External.None }, mut ignored) {
+                            ok(some(n)) => some(n),
+                            _ => fail "{r.key}: the journal's record doesn't unpack",
+                        }
+                    }
+                    latest.insert(key, records.len())
+                    records.push(JournalWrite { id: id.copy(), kind: kind, pos: pos, nbt: nbt, revision: revision })
+                }
+            }
+        }
+        var chosen = List<usize>()
+        for (_, i) in latest { chosen.push(i) }
+        chosen.sort()
+        var out = List<JournalWrite>()
+        for i in chosen {
+            if records[i].kind == RecordKind.Chunk and records[i].nbt == none { continue }
+            out.push(records[i].copy())
+        }
+        return out
+    }
+}
+
+impl JournalReplay for LiveJournal {
+    fn snapshot(self, id: StoreId) -> List<JournalWrite> ! String {
+        if id.world != self.world { fail "the journal belongs to another world" }
+        let set = self.published()
+        match self.read_synced(id, set.files) {
+            ok(records) => return records,
+            err(why) => {
+                let newer = self.published()
+                if newer.serial == set.serial { fail why.copy() }
+                return try self.read_synced(id, newer.files)
+            },
+        }
+    }
+}
+
 // What a new journal file keeps of the one before: nothing; the chunks' records taken after the
 // base of the full save numbered as given, or every one of them with 0 (CAL-1976); or every key's
 // last record.
@@ -2954,6 +3081,8 @@ pub struct Journal {
     world: String
     file: File?
     current_path: String? = none
+    live: LiveJournal? = none
+    number: u64 = 0
     size: u64
     seq: u64
     // Per-key metadata (tick, CRC32C, byte length) for deduplication, pruning, and disk-backed
@@ -2991,6 +3120,19 @@ impl Journal {
         var j = Journal { setup: setup, world: world, file: none, current_path: none, size: 0, seq: 0, meta: Map<String, LatestMeta>(), order: [], compact_at: max_b, last_ok: false, next_sync_fails: false }
         j.last_ok = j.start_file(Keep.Nothing, false, mut lines)
         return j
+    }
+
+    /// Starts publishing only this writer's successfully synced prefix for live replay.
+    pub fn publish_to(mut self, live: own LiveJournal) {
+        self.live = some(live)
+        self.publish()
+    }
+
+    fn publish(self) {
+        if let live = self.live {
+            let file = if let p = self.current_path { some(SyncedFile { path: p.copy(), number: self.number, size: self.size }) } else { none }
+            live.publish(self.setup.prefix, file)
+        }
     }
 
     /// Injects a single post-write sync failure on the next `add()` frame (for tests).
@@ -3123,6 +3265,7 @@ impl Journal {
         }
         self.file = some(new_file)
         self.current_path = some(name.copy())
+        self.number = n
         self.meta = want
         self.order = kept_order
         self.oldest = oldest
@@ -3133,6 +3276,7 @@ impl Journal {
         self.bytes += u64(bytes.len())
         self.syncs += 2
         self.size = u64(bytes.len())
+        self.publish()
         self.compact_at = if self.size >= self.setup.max_bytes { self.size + self.setup.max_bytes } else { self.setup.max_bytes }
         for (k, file) in old {
             if older and k < n {
@@ -3227,6 +3371,7 @@ impl Journal {
         }
         self.seq = next_seq
         self.size += u64(framed.len())
+        self.publish()
         self.bytes += u64(framed.len())
         self.syncs += 1
         self.batches += 1
@@ -3327,6 +3472,7 @@ impl Journal {
             close_quietly(f)
         }
         self.current_path = none
+        self.publish()
         self.last_ok = false
         for (_, file) in journal_files(self.setup.folder.copy(), self.setup.prefix.copy()) {
             forget(file.copy())

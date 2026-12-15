@@ -60,7 +60,7 @@ El servidor se niega a recargar, y la versión antigua sigue funcionando, cuando
 - ya se está preparando otra recarga;
 - el plugin no está en marcha, su archivo ya no está, o dos archivos tienen su ID;
 - la nueva versión no pasa las comprobaciones de un arranque: su versión de API o de protocolo, su confianza o su compilación;
-- el plugin genera terreno, o registra contenido o hooks de red que los clientes reciben al entrar;
+- el plugin genera terreno, o la versión nueva añade, elimina o cambia entradas de registros personalizados o hooks de red que los clientes reciben al entrar;
 - a la nueva versión se le conceden otras capacidades o no tiene la misma confianza, o trae otros paquetes de datos o de recursos;
 - un plugin que depende de él necesita una versión que la nueva no es, y no se recarga después con una nueva versión que la acepte, o la nueva necesita un plugin que no está en marcha en la versión que pide;
 - la nueva versión rompe a un plugin que llama a uno de sus servicios, y ese plugin no se recarga después;
@@ -68,7 +68,7 @@ El servidor se niega a recargar, y la versión antigua sigue funcionando, cuando
 
 Cada negativa que necesita un reinicio dice que se use `/restart`, y cada una que `--cascade` dejaría pasar lo dice.
 
-La mayoría de las negativas llegan antes de tocar nada de la versión antigua. El contenido o los hooks de red que registra la nueva versión, y los servicios que exporta, solo se ven cuando su `on_load` ya se ejecutó, así que para entonces el `on_unload` de la versión antigua ya se ejecutó, como cuando falla su `on_load`. Una versión que rompe a un plugin que la llama se niega en ese punto, y la versión antigua sigue funcionando con sus servicios y sus handles.
+La mayoría de las negativas llegan antes de tocar nada de la versión antigua. El servidor comprueba los registros y los servicios exportados por la versión nueva después de su `on_load`; para entonces ya se ejecutó el `on_unload` de la versión antigua. Si la nueva versión registra las mismas entradas personalizadas y los mismos hooks de red, el servidor conserva los registros, los ID y los handles existentes. Si difieren o la versión nueva rompe a un plugin que llama a uno de sus servicios, la versión antigua sigue funcionando con sus registros y servicios.
 
 ## Bibliotecas nativas
 
