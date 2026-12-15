@@ -71,7 +71,8 @@ import plugin.host.{MobBlocks, MobCall, MobLayer, MobView, mob_handle}
 import plugin.abi_v1.{BlockBox}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
 import plugin.isolation.{Clocked}
-import plugin.stats.{NO_PLUGIN, PluginRow, PluginTick, SLOT_COMMAND, SLOT_MOB_ACT, SLOT_MOB_GOAL, SLOT_MOB_SENSE, SLOT_SUGGEST, slot_name as plugin_slot_name}
+import plugin.stats.{NO_PLUGIN, PluginRow, PluginTick, SLOT_COMMAND, SLOT_MOB_ACT, SLOT_MOB_GOAL, SLOT_MOB_SENSE, SLOT_RPC, SLOT_SUGGEST, slot_name as plugin_slot_name}
+import plugin.rpc_methods.{RpcMethod, error_data as rpc_error_data}
 import plugin.services.{mix as seed_mix}
 import plugin.virtual.{Spec, VirtualOp}
 import world.entities.{MobClaims, MobSight, sight_of}
@@ -84,7 +85,7 @@ import world.effects.{INVISIBILITY}
 import world.entity_data.{GLOWING_FLAG}
 import plugin.text.{markup as rank_text}
 import plugin.commands.{Call as PluginCall, Merged, PlayerFinder, Resync, Source as CommandSender, read_suggestions}
-import plugin.abi_v1.{CALL_KIND_COMMAND}
+import plugin.abi_v1.{CALL_KIND_COMMAND, CALL_KIND_RPC}
 import plugin.isolation.{Budget as PluginBudget, CLIENT_ADDRESS}
 import plugin.value_codec.{Codec, ComponentDef}
 import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
@@ -137,7 +138,7 @@ import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POI
 import server.profiler_ui.{format_chunks_lines_in, format_entities_lines_in, format_health_lines_in, format_health_plugins_in, format_monitor_line_in, format_mspt_lines_in, format_mspt_plugins_in, format_plugins_lines_in, format_profile_summary_in, format_spikes_lines_in, format_tps_lines_in, format_tps_plugins_in, format_upload_done_in, parse_start_options_in, parse_stop_options_in}
 import server.management.{Job, ToManagement}
 import server.regions.{Contents as RegionContents, GLOBAL, Owners, Regions, WholeTick}
-import server.rpc.{Admin, IpBan, Operator, Run as RpcRun, Setting, UserBan, Value as SettingValue, ip_ban_json, notification, operator_json, player_json, rule_json, run_request, runs_of, runs_text, status_json, text as rpc_text_of, user_ban_json}
+import server.rpc.{Admin, Code as RpcCode, IpBan, Operator, RpcError, Run as RpcRun, Setting, UserBan, Value as SettingValue, ip_ban_json, notification, operator_json, player_json, rule_json, run_request, runs_of, runs_text, status_json, text as rpc_text_of, user_ban_json}
 import server.restart_transfer.{COOKIE_KEY, MOST_COOKIE, SECRET_FILE, answers as target_answers, REMOUNT_REACH, REMOUNT_TICKS, Place, Rejection, Rejoin, Restarts, Secret, from_unsigned, open as open_token, parse_address, read_secret, seal, secret_at, token_for, transfer_host, unsigned}
 import server.proxy.{INFO, Offer, PHASE, PROFILE, Resume, gate_hello, phase_byte}
 import server.sending.{INLINE_BYTES, Outbox, Sending, written as write_encoded}
@@ -899,6 +900,11 @@ fn plugin_client(con: Connection, state: u32) -> u64 {
     let origin = if con.origin != 0 { con.origin } else if let peer = con.peer { origin_key(peer.ip) } else { 0 }
     return CLIENT_ADDRESS | u64.wrap(origin)
 }
+
+// Under it, a management client's ID is its key on the plugins' budget for clients when it calls
+// a plugin's method (CAL-2090): an address's kind of key, so its first call in a tick isn't sure
+// to run, with a bit no address's `origin_key` sets.
+const RPC_CLIENT: u64 = CLIENT_ADDRESS | (1u64 << 62)
 
 struct BreakTarget {
     pos: BlockPos
@@ -132231,11 +132237,18 @@ impl Network {
     /// Requests a client sent, run on the server's thread as `MinecraftApi.submit` runs them, in
     /// order, with what each answered sent back; a notification any sent goes after.
     pub fn rpc_job(mut self, job: own Job) {
-        self.link.rpc(job.conn, job.client, runs_text(job.runs))
-        let answers = self.rpc_run(job.client, job.runs)
+        let answers = self.rpc_answers(job.conn, job.client, job.runs)
+        self.tell_management(ToManagement.Done(job.conn, answers))
+    }
+
+    /// Runs the requests `runs` that client `client` sent on connection `conn`, recorded, as
+    /// `rpc_job` runs a job's, and returns what each answered.
+    pub fn rpc_answers(mut self, conn: u32, client: i32, runs: List<RpcRun>) -> List<Json?> {
+        self.link.rpc(conn, client, runs_text(runs))
+        let answers = self.rpc_run(client, runs)
         self.management_turn()
         self.rpc_sent()
-        self.tell_management(ToManagement.Done(job.conn, answers))
+        return answers
     }
 
     // What the requests had the server send its players, sent now, as vanilla's are written as
@@ -132838,6 +132851,75 @@ impl Admin for Network {
 
     fn rpc_plugins(self) -> List<PluginRow> {
         return self.plugin_rows()
+    }
+
+    fn rpc_plugin_methods(self) -> List<RpcMethod> {
+        return if let d = self.driver { d.host.rpc_methods() } else { [] }
+    }
+
+    // A plugin's method, run as a global call for the management client `client` (CAL-2090).
+    // Clients can call as often as they like, so a call runs on the plugin's budget for clients,
+    // as a player's command does: held to the tick budget alone, apart from the plugin's own
+    // calls in the tick, and skipped with no fault once its calls for clients, or this client's,
+    // have spent their part.
+    // A method no plugin whose calls run registered isn't found. A negative status answers an
+    // internal error with the output's text, bounded; a fault of the host's, a panic, a budget
+    // stop, a skip or output that isn't JSON answers one with no data, its details in the log and
+    // the crash report.
+    fn rpc_plugin(mut self, called: String, params: Json?, client: i32) -> Json ! RpcError {
+        let found = if let d = self.driver { d.host.rpc_method(called) } else { none }
+        let (owner, handle) = found else fail RpcError { code: RpcCode.MethodNotFound, data: some("Method not found: {called}") }
+        let view = self.plugin_snapshot()
+        self.publish_plugin_services(view)
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, snapshot) = self.player_directory(slots, false, mut joined, false)
+        self.bind_plugin_items()
+        let input = if let p = params { rpc_text_of(p.copy()).to_bytes() } else { List<u8>() }
+        var answered: (i32, List<u8>)? = none
+        var skipped = false
+        var plugin = String()
+        var pending = List<(usize, PlayerChange)>()
+        if let d = mut self.driver {
+            plugin = d.host.plugins[owner].manifest.id.copy()
+            d.host.bindings.worlds = some(Shared(view.worlds.copy()))
+            d.host.bindings.owners = snapshot
+            d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
+            d.host.bindings.online = some(directory)
+            d.host.client = RPC_CLIENT | u64(u32.wrap(client))
+            let out = d.host.call(owner, String("rpc"), SCOPE_GLOBAL, PluginBudget.Client, CALL_KIND_RPC, handle, input, slot: SLOT_RPC)
+            d.host.client = 0
+            // A negative status is the method's error answer and no fault; a fault has no answer.
+            if let status = out.status {
+                if out.fault == none { answered = some((status, out.output.copy())) }
+            } else if out.fault == none {
+                skipped = true
+            }
+            d.host.bindings.inventories = none
+            d.host.bindings.online = none
+            d.host.bindings.profiles = none
+            d.host.bindings.owners = none
+            d.host.bindings.worlds = none
+            pending = d.host.player_changes.copy()
+            d.host.player_changes.clear()
+        }
+        self.apply_player_changes(pending, slots)
+        if skipped {
+            self.logs.push(Entry.warn("Plugin {plugin}'s method {called} wasn't run: calls for clients used up its budget for them this tick"))
+        }
+        let (status, output) = answered else fail RpcError { code: RpcCode.Internal, data: none }
+        if status < 0 {
+            fail RpcError { code: RpcCode.Internal, data: rpc_error_data(output) }
+        }
+        if output.is_empty() {
+            return Json.Null
+        }
+        let text = String.from_utf8(output) ?? String()
+        if let value = parse_json(text) {
+            return value
+        }
+        self.logs.push(Entry.warn("Plugin {plugin}'s method {called} answered with output that isn't JSON"))
+        fail RpcError { code: RpcCode.Internal, data: none }
     }
 }
 
