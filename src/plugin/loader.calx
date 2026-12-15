@@ -27,7 +27,7 @@
 module plugin.loader
 
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
-import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PROVIDERS, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
+import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_TASK, CtxToken, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.async_io.{Completion, IoTape}
 import plugin.carry.{Carried, rebase}
@@ -53,7 +53,7 @@ import plugin.host.{Bindings, EventCall, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalE
 import world.goal_names.{edit_name}
 import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
 import world.mob.{species_named}
-import plugin.isolation.{Budget, CLOCK_FUEL, CallClock, Clocked, FUEL_PER_MS, Fault, FaultKind, Guard, MAX_STAGE_REPORTS, Outcome, StageAccount, StageReport, StageSettled, WorkerScope, caller_fuel_cell, clock_ns, own_ns, routed_clock, set_clock, set_table}
+import plugin.isolation.{Budget, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, FUEL_PER_MS, Fault, FaultKind, Guard, MAX_STAGE_REPORTS, Outcome, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, own_ns, routed_clock, set_clock, set_table, stalled_clock}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.registries.{PluginRegistries, entry_handle}
@@ -132,6 +132,10 @@ pub struct Settings {
     /// `--replay`, for the plugins' services.
     pub universe: String = "."
     pub replays: bool = false
+    /// Whether every call is charged its wall time, not its thread's CPU time: the replay of a log
+    /// made before calls were charged CPU time, whose tape has no `CPU_MARK`, decides its calls
+    /// as its recording did (CAL-1967).
+    pub wall_clock: bool = false
     pub game_time: i64 = 0
     /// What a hot restart's old server carried of the services, which they start from.
     pub carried: Carried? = none
@@ -227,6 +231,9 @@ pub enum Problem {
     /// A live reload's (CAL-2045): a plugin, by ID, looked up its service, by name, which the
     /// new version doesn't export at a version that plugin asked for, and isn't reloaded after it.
     ReloadBreaks(String, String)
+    /// A live reload's (CAL-2085): the new version defined this event of its own again with a
+    /// field dropped, or a field's type or whether it's mutable changed.
+    ReloadEventChanged(String)
     /// A live reload's: it added registry entries, channels, configuration tasks or a handshake
     /// interception, which clients were set up with, or its new version asks to.
     ReloadRegistries
@@ -717,6 +724,13 @@ impl TerrainOwner {
 }
 
 impl Plugin {
+    /// A WebAssembly plugin's CPU floors between calls, its own and its global instance's (see
+    /// `WasmPlugin.idle_floors`), none for another backend.
+    pub fn wasm_floors(self) -> (u64, u64?)? {
+        if let Backend.Wasm(w, _) = self.backend { return some(w.idle_floors()) }
+        return none
+    }
+
     fn terrain_plan(mut self, settings: Settings, b: own Bindings, info: StageInfo, seed: i64, claim: AbiHandle) -> TerrainSlot? {
         let (runner, features, targets) = match self.backend {
             Backend.Native(lib) => {
@@ -1028,6 +1042,7 @@ impl ProviderFrame {
         // recorded, and a replay forces them (CAL-1737).
         if p.guard.disabled or not gate(self.bindings.clocks, p.guard.tick_below_percent(90)) { return Answer.Default }
         var b = self.bindings.copy()
+        b.unrouted = true
         var subject = PermissionSubject { player: player, mode: 0, uuid: PluginUuid { most: u64.wrap(uuid.most), least: u64.wrap(uuid.least) }, location: Location {}, dimension: String() }
         if let online = b.online {
             for entry in online.value {
@@ -1118,21 +1133,48 @@ struct ServiceFrame {
     depth: u32 = 0
     faults: List<(usize, Fault)> = []
     // When the call that runs now must end, in nanoseconds of charged time: since `began` on
-    // `call_clock`, which times every call routed here, less what the service clock holds.
+    // `call_clock`, which times every call routed here, less what the service clock holds, and no
+    // more than the thread CPU time since then (CAL-1967).
     call_clock: CallClock
-    began: u64
+    began: Stamp
     deadline_ns: u64
+    // The wall time since `began` the invocation may take before it's past its caller's backstop,
+    // which the time of the calls routed in it counts toward, less those that faulted (CAL-1967).
+    room_ns: u64
     // Whether a call routed in this invocation came back `budget_exceeded`, so no other runs.
     exhausted: bool = false
     // The address of the loader's `RouteTape`, 0 for none.
     tape: u64 = 0
+    // The plugins subscribed to each plugin event, by load-order slot (CAL-2085).
+    subs: Shared<Map<u32, List<(usize, u32)>>>
 }
 
 // The charged time of the call `frame` lends for, now: see `ServiceFrame.deadline_ns`.
 fn charged_ns(frame: ServiceFrame) -> u64 {
-    let wall = frame.call_clock.since(frame.began)
+    let clock = frame.call_clock
+    let now = clock.now()
+    let wall = if now < frame.began.wall { 0u64 } else { now - frame.began.wall }
     let reports = clock_ns(frame.bindings.service_clock)
-    return if reports >= wall { 0 } else { wall - reports }
+    let mine = if reports >= wall { 0u64 } else { wall - reports }
+    // Under `CPU_READ_NS`, the wall time is near enough. Past it, the CPU clock is read only where
+    // its last reading is that old: a later one and the time since bound the CPU time now.
+    if mine < CPU_READ_NS { return mine }
+    return clock.charge(frame.began, mine, read: clock.due(now))
+}
+
+// The wall time the call `frame` lends for has taken, less what the calls routed in it that
+// faulted took: what its backstop holds (CAL-1967).
+fn walled_ns(frame: ServiceFrame) -> u64 {
+    let wall = frame.call_clock.since(frame.began.wall)
+    let faulted = faulted_ns(frame.bindings.service_clock)
+    return if faulted >= wall { 0 } else { wall - faulted }
+}
+
+// What the service clock at `clock` holds of the calls that faulted: all of it but the stalls.
+fn faulted_ns(clock: u64) -> u64 {
+    let reports = clock_ns(clock)
+    let stalls = clock_ns(stalled_clock(clock))
+    return if reports > stalls { reports - stalls } else { 0u64 }
 }
 
 // What became of a routed call, as the clock decided (CAL-1760). Its outcome stands as it came.
@@ -1245,8 +1287,11 @@ struct Router {
     at: u64
 }
 
-impl ServiceRouter for Router {
-    fn route(mut self, scope: u32, owner: String, service: AbiHandle, function: u32, input: List<u8>, caller: String, parent: CtxToken) -> Routed {
+impl Router {
+    // Runs plugin `owner`'s call of `kind` at `subject`, handed `given`, as its `handler`, from
+    // the call whose token with the services is `parent`: a service's call or, where `event` is
+    // set, a plugin event's handler (CAL-1760, CAL-2085).
+    fn lend(self, scope: u32, owner: String, given: List<u8>, parent: CtxToken, event: EventCall?, kind: u32, subject: u64, handler: String) -> Routed {
         let cell: [u64; 1] = [self.at]
         var frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
         var found: usize? = none
@@ -1285,6 +1330,12 @@ impl ServiceRouter for Router {
         let reserve_ns = u64.wrap(SERVICE_RESERVE_MS) * 1000000
         let deadline = frame.value.deadline_ns
         let begun_at = charged_ns(frame.value)
+        // Its wall time, and every service's it routes but those that faulted, is held to what
+        // its caller has left before its backstop: a service that stalls with CPU time to spare
+        // spends it too, so a chain of them ends (CAL-1967).
+        let room = frame.value.room_ns
+        let walled = walled_ns(frame.value)
+        let room_left = if walled >= room { 0u64 } else { room - walled }
         // A WebAssembly caller's import wrote what its store has left; the runtime's fuel is a
         // native caller's.
         var fuel_left = unsafe { cx_fuel_left() }
@@ -1306,7 +1357,7 @@ impl ServiceRouter for Router {
         if fuel_left >= 0 and fuel_left - reserve_fuel < live_fuel { live_fuel = fuel_left - reserve_fuel }
         // The cap is the service's own budget when its caller has more left, in time and fuel.
         let own_cap = budget_ns <= room_ns and live_fuel == own_fuel
-        let live = RouteVerdict { refused: cap_ns == 0 or live_fuel <= 0, fuel: live_fuel, own_cap: own_cap }
+        let live = RouteVerdict { refused: cap_ns == 0 or live_fuel <= 0 or room_left == 0, fuel: live_fuel, own_cap: own_cap }
         let tape = frame.value.tape
         let (verdict, forced, slot) = tape_begin(tape, live)
         if verdict.refused {
@@ -1315,21 +1366,27 @@ impl ServiceRouter for Router {
             return Routed { status: STATUS_BUDGET_EXCEEDED }
         }
         var lent = frame.value.plugins.remove(k)
+        // Past its backstop it's held up, whatever its CPU time: its cap's, or the room its caller
+        // has left where that's less, though never short of its cap and the grace, so a fault on
+        // the wall clock is one on the CPU time too. Its own services get what it has left of it.
+        let grace_ns = service_grace_ns(lent.plugin)
+        let capped_at = backstop_ns(cap_ns)
+        let roomy = if room_left < capped_at { room_left } else { capped_at }
+        let backstop = if roomy < cap_ns + grace_ns { cap_ns + grace_ns } else { roomy }
+        var wasm = false
+        if let Backend.Wasm(_, _) = lent.plugin.backend { wasm = true }
         let timer = frame.value.call_clock
         frame.value.deadline_ns = begun_at + cap_ns
+        frame.value.room_ns = walled + backstop
         frame.value.depth += 1
         var b = frame.value.bindings.copy()
         b.service_fuel = verdict.fuel
         b.service_cap_ns = if forced { 0u64 } else { cap_ns }
+        b.service_backstop_ns = if forced { 0u64 } else { backstop }
         b.serving = true
         // Release the frame before the service runs: its own calls take it again.
         unsafe { _ = frame.into_ptr() }
         let clock = b.service_clock
-        var given = List<u8>()
-        put_u32_le(mut given, function)
-        given.push(u8.wrap(caller.len()))
-        given.extend(caller.to_bytes())
-        given.extend(input)
         var services = unsafe { services_at(b.services) }
         let mark = services.value.service_mark(parent)
         let begun = services.value.begin_service(parent, owner, given)
@@ -1339,7 +1396,7 @@ impl ServiceRouter for Router {
         var ran: Outcome? = none
         if let token = begun {
             b.plugin = u32.wrap(lent.slot)
-            b.event = none
+            b.event = event.copy()
             b.net = NetCall()
             b.service_ctx = token.raw
             b.router = some(Router { at: self.at })
@@ -1354,22 +1411,33 @@ impl ServiceRouter for Router {
             }
             let held = clock_ns(clock)
             let routed_held = clock_ns(routed_clock(clock))
+            let stalls_held = clock_ns(stalled_clock(clock))
             // The service's row is counted below, once its fault is known, as `invoke` counts
             // other calls.
             let outer_ns = clock_ns(b.nest)
             set_clock(b.nest, 0)
-            let called = timer.now()
-            let out = invoke_backend(mut lent.plugin, mut runtimes, b, String("service"), Entry.Call, scope, false, Budget.Service, CALL_KIND_SERVICE, service.raw, given, false)
-            let ran_ns = timer.since(called)
+            let called = timer.stamp()
+            let out = invoke_backend(mut lent.plugin, mut runtimes, b, handler.copy(), Entry.Call, scope, false, Budget.Service, kind, subject, given, false)
+            let ran_ns = timer.since(called.wall)
             let nested_ns = clock_ns(b.nest)
             let clocked = lent.plugin.guard.take_clock()
             // Its time as its caller is charged it: less what its own service calls kept out.
             let inside = clock_ns(clock) - held
             let run_ns = if inside >= ran_ns { 0u64 } else { ran_ns - inside }
-            let end = if forced { verdict.end } else if out.outer { ROUTE_CAPPED } else if out.fault != none or run_ns <= cap_ns { ROUTE_RAN } else if run_ns > cap_ns + service_grace_ns(lent.plugin) { ROUTE_OVERRAN } else { ROUTE_LATE }
+            // Past its cap on the wall clock, it's judged on the thread's CPU time, unless it's past
+            // its backstop, where it's late whatever its CPU time (CAL-1967). Its own services had
+            // its room, so the time they ran past their caps with no fault counts toward it. A
+            // native service stopped on the capped fuel after that was held up first: its stop is
+            // no excuse. A WebAssembly one is stopped at its backstop, on its cap.
+            let stalls = clock_ns(stalled_clock(clock))
+            let faulted_in = if inside + stalls_held > stalls { inside + stalls_held - stalls } else { 0u64 }
+            let wall_ns = if faulted_in >= ran_ns { 0u64 } else { ran_ns - faulted_in }
+            let held_up = wall_ns > backstop
+            let spent = if run_ns <= cap_ns { run_ns } else { timer.charge(called, run_ns, read: true) }
+            let end = if forced { verdict.end } else if out.outer and (wasm or not held_up) { ROUTE_CAPPED } else if out.fault != none or (spent <= cap_ns and not held_up) { ROUTE_RAN } else if held_up or spent > cap_ns + grace_ns { ROUTE_OVERRAN } else { ROUTE_LATE }
             var failed = out.fault.copy()
             if end == ROUTE_OVERRAN and failed == none {
-                failed = some(lent.plugin.guard.overran(String("service"), run_ns, cap_ns))
+                failed = some(if held_up and spent <= cap_ns + grace_ns { lent.plugin.guard.held_up(handler.copy(), wall_ns, backstop) } else { lent.plugin.guard.overran(handler.copy(), spent, cap_ns) })
             }
             // Stopping a WASM service poisons its instance: it gets a fresh one, as a pooled
             // worker does. A replay's gets one too, whether or not its own run was stopped.
@@ -1377,7 +1445,7 @@ impl ServiceRouter for Router {
                 if let Backend.Wasm(w, _) = mut lent.plugin.backend { w.reset_global() }
             }
             // The fault report and the fresh instance are the service's time too.
-            let took = timer.since(called)
+            let took = timer.since(called.wall)
             let charged = if inside >= took { 0u64 } else { took - inside }
             // A call that faulted, its capture and report included, is the service's time, not its
             // callers': with what its own services added, the clock gains all of it. Any other
@@ -1386,10 +1454,14 @@ impl ServiceRouter for Router {
             let limit = if forced { verdict.charged_ns } else { cap_ns }
             let billed = if failed != none { 0u64 } else if charged > limit { limit } else { charged }
             tape_end(tape, slot, end, clocked, billed)
+            // What it holds of stalls is undone with a fault, as the clock then holds all of its
+            // time, and otherwise gains its own past its cap.
             if failed != none {
                 set_clock(clock, held + took)
+                set_clock(stalled_clock(clock), stalls_held)
             } else if charged > limit {
                 set_clock(clock, held + inside + (charged - limit))
+                set_clock(stalled_clock(clock), stalls + (charged - limit))
             }
             // Every call's time, its own services' included once, which a calling service's own
             // time leaves out.
@@ -1428,6 +1500,10 @@ impl ServiceRouter for Router {
         var back = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
         back.value.depth -= 1
         back.value.deadline_ns = deadline
+        back.value.room_ns = room
+        // A fire's next subscriber is capped by the same store fuel its WebAssembly firer's
+        // import wrote, which this one took (CAL-2085).
+        if event != none and stored > 0 { set_clock(fuel_cell, stored) }
         if routed.status == STATUS_BUDGET_EXCEEDED { back.value.exhausted = true }
         if let f = fault { back.value.faults.push((lent.slot, f)) }
         if let out = ran {
@@ -1439,6 +1515,36 @@ impl ServiceRouter for Router {
         back.value.plugins.insert(k, lent)
         unsafe { _ = back.into_ptr() }
         return routed
+    }
+}
+
+impl ServiceRouter for Router {
+    fn route(mut self, scope: u32, owner: String, service: AbiHandle, function: u32, input: List<u8>, caller: String, parent: CtxToken) -> Routed {
+        var given = List<u8>()
+        put_u32_le(mut given, function)
+        given.push(u8.wrap(caller.len()))
+        given.extend(caller.to_bytes())
+        given.extend(input)
+        return self.lend(scope, owner, given, parent, none, CALL_KIND_SERVICE, service.raw, String("service"))
+    }
+
+    fn route_event(mut self, scope: u32, owner: String, call: EventCall, target: u64, input: List<u8>, parent: CtxToken) -> Routed {
+        return self.lend(scope, owner, input, parent, some(call.copy()), CALL_KIND_EVENT, target, String("event"))
+    }
+
+    fn subscribers(self, event: u32) -> List<(String, u32)> {
+        let cell: [u64; 1] = [self.at]
+        let frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        var out = List<(String, u32)>()
+        if let listeners = frame.value.subs.value.find(event) {
+            for (slot, mask) in listeners {
+                for l in frame.value.plugins {
+                    if l.slot == slot { out.push((l.plugin.manifest.id.copy(), mask)) }
+                }
+            }
+        }
+        unsafe { _ = frame.into_ptr() }
+        return out
     }
 
     fn refuse_rest(mut self) {
@@ -1750,6 +1856,9 @@ pub struct PluginHost {
     terrain_scratch: TerrainScratch? = none
     // Plugin index and priority mask in successful load order, per built-in event, at its ID.
     events: List<List<(usize, u32)>> = []
+    // Plugin index and priority mask in load order, per plugin event, by its ID (CAL-2085). Each
+    // change makes a new map, so a copy taken before a reload stays as it was.
+    plugin_subs: Shared<Map<u32, List<(usize, u32)>>> = Shared(Map<u32, List<(usize, u32)>>())
     /// The built-in events an enabled plugin subscribes to (D2315).
     pub hooks: ActiveHooks = ActiveHooks()
     pub bindings: Bindings
@@ -1782,10 +1891,12 @@ pub struct PluginHost {
     // The wall time of the plugin calls nested in the one running, in a box of its own so the
     // address `bindings.nest` holds stays put (CAL-1733).
     nest: Box<[u64; 1]>? = none
-    // The clock calls are timed on, which each guard has a copy of, and a set clock's time, in a
-    // box of its own so the address the copies read stays put (CAL-2049).
+    // The clock calls are timed on, which each guard has a copy of, a set clock's time and thread
+    // CPU time, and the last reading of the CPU clock, each in a box of its own so the address the
+    // copies read stays put (CAL-2049, CAL-1967).
     call_clock: CallClock = CallClock()
-    set_time: Box<u64>? = none
+    set_time: Box<[u64; 2]>? = none
+    cpu_mark: Box<[u64; 2]>? = none
     // D50: packet -> global and global -> world can run this tick, region -> region waits.
     mail: Deque<Delivery> = Deque<Delivery>()
     // The players whose plugin data is loaded, as of the last tick.
@@ -1884,7 +1995,7 @@ impl PluginHost {
     fn load<T: IoTape>(settings: own Settings, runtimes: own List<dyn Runtime>, vanilla: Shared<Registries>?, tape: mut T, before_packs: bool = false) -> PluginHost {
         let began = unsafe { Instant.now() }
         var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes, bindings: Bindings.empty(vanilla) }
-        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES) | (1u64 << FEATURE_VIRTUAL)
+        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES) | (1u64 << FEATURE_PLUGIN_EVENTS) | (1u64 << FEATURE_VIRTUAL)
         let (found, unreadable) = discover(host.settings.dir.copy())
         if before_packs and not found.is_empty() {
             host.bindings = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
@@ -1894,7 +2005,11 @@ impl PluginHost {
             let p = Box([0u64]).into_ptr()
             host.bindings.nest = u64(p.addr())
             host.nest = some(p.to_box())
+            let m = Box([0u64, 0]).into_ptr()
+            host.call_clock = host.call_clock.marked(u64(m.addr()))
+            host.cpu_mark = some(m.to_box())
         }
+        if host.settings.wall_clock { host.call_clock = host.call_clock.on_wall() }
         var refused = 0usize
         for u in unreadable {
             let problem = match u {
@@ -2219,9 +2334,9 @@ impl PluginHost {
                     self.mob_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.mob_ai.copy() })
                 }
                 for (event, mask) in registration.events {
-                    while self.events.len() <= usize(event) { self.events.push([]) }
-                    self.events[usize(event)].push((self.plugins.len(), mask))
-                    _ = self.hooks.add(event)
+                    let slot = self.plugins.len()
+                    self.subscribe_at(slot, event, mask)
+                    if event < PLUGIN_EVENT_BASE { _ = self.hooks.add(event) }
                 }
                 if registration.goals.len() != self.bindings.goal_edits.value.len() { self.goal_version += 1 }
                 self.bindings.commit(registration)
@@ -2288,10 +2403,11 @@ impl PluginHost {
     }
 
     // A WASM plugin's limits from its budgets. The fuel a millisecond is the configured limits',
-    // which tests lower to run a store down.
+    // which tests lower to run a store down. On the wall clock, its start and every call outside
+    // `invoke_backend`'s are charged their wall time too (CAL-1967).
     fn wasm_limits(self, budgets: Budgets) -> WasmLimits {
         let rate = if let c = self.settings.wasm { c.limits.fuel_per_ms } else { WasmLimits {}.fuel_per_ms }
-        return WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576, fuel_per_ms: rate }
+        return WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576, fuel_per_ms: rate, cpu_floor: wall_floor(self.settings.wall_clock) }
     }
 
     /// The plugin with ID `id`, by its place, or none.
@@ -2422,7 +2538,10 @@ impl PluginHost {
     /// every plugin counts its faults at the tick's recorded time.
     pub fn record_clocks(mut self) {
         self.clock_tape()
-        if let t = mut self.clocks { t.value.record() }
+        // Its tape is marked as charging CPU time, so its replay does too. With no plugin, there's
+        // nothing to charge, and as before it keeps no tape.
+        let cpu = not self.call_clock.walled() and not self.plugins.is_empty()
+        if let t = mut self.clocks { t.value.record(cpu) }
         self.tick_times()
     }
 
@@ -3015,6 +3134,8 @@ impl PluginHost {
     /// Starts a new tick for every plugin's tick budget.
     pub fn new_tick(mut self) {
         self.collect_terrain()
+        // The tick's first call reads the CPU clock on the thread the tick runs on (CAL-1967).
+        self.call_clock.forget()
         self.permission_tick += 1
         self.waiting_clients.clear()
         for p in mut self.plugins {
@@ -3058,6 +3179,8 @@ impl PluginHost {
     /// Clears what its plugins took since the last tick closed without counting it, as the
     /// server takes the host: their loads ran before any tick.
     pub fn forget_tick(mut self) {
+        // A host handed to another server may next run on another thread (CAL-1967).
+        self.call_clock.forget()
         for i in 0..self.plugins.len() {
             self.plugins[i].stats.value.forget_tick()
         }
@@ -3200,6 +3323,7 @@ impl PluginHost {
                 let id = self.plugins[i].manifest.id.copy()
                 let token = self.begin_service_call(id, SCOPE_GLOBAL, false, [])
                 var bindings = self.bindings.copy()
+                bindings.unrouted = true
                 bindings.worlds = worlds.copy()
                 var out = invoke(mut self.plugins[i], mut self.runtimes, bindings, String("on_unload"), SLOT_UNLOAD, Entry.Unload, SCOPE_GLOBAL, false, Budget.Load, 0, 0, [])
                 self.end_service_call(token, mut out)
@@ -3268,6 +3392,7 @@ impl PluginHost {
         self.mob_ai_conflicts.clear()
         self.mob_resolved = 0
         self.events.clear()
+        self.plugin_subs = Shared(Map<u32, List<(usize, u32)>>())
         self.hooks = ActiveHooks()
         if let s = mut self.services { s.value.stop() }
     }
@@ -3514,7 +3639,8 @@ impl PluginHost {
         if scope == SCOPE_WORLDGEN or self.bindings.services == 0 { return false }
         if self.plugins[i].granted & (1u64 << CAP_MESSAGING) == 0 { return false }
         let s = self.services else return false
-        return s.value.exports_services()
+        // A plugin event's subscribers are lent as services are (CAL-2085).
+        return s.value.exports_services() or not self.plugin_subs.value.is_empty()
     }
 
     // Runs plugin `i`'s call with the other plugins lent to a service frame (CAL-1760), the
@@ -3532,11 +3658,11 @@ impl PluginHost {
         }
         // The time of service calls that faulted, kept out of each caller's own, then that of every
         // service call, kept out of a calling service's own, then a WebAssembly caller's fuel left
-        // (CAL-1760).
-        var clock: [u64; 3] = [0, 0, 0]
+        // (CAL-1760), then the stalls the first holds, which a backstop counts (CAL-1967).
+        var clock: [u64; 4] = [0, 0, 0, 0]
         self.bindings.service_clock = unsafe { u64(clock.as_mut_ptr().addr()) }
         let left = caller.guard.left_ns(budget)
-        let lent = ServiceFrame { plugins: others, bindings: self.bindings.copy(), call_clock: self.call_clock, began: self.call_clock.now(), deadline_ns: left, tape: self.routes_at }
+        let lent = ServiceFrame { plugins: others, bindings: self.bindings.copy(), call_clock: self.call_clock, began: self.call_clock.stamp(), deadline_ns: left, room_ns: caller.guard.backstop_left_ns(budget), tape: self.routes_at, subs: self.plugin_subs.copy() }
         var lent_at = 0u64
         var frame = unsafe {
             let ptr = Box(lent).into_ptr()
@@ -3833,11 +3959,22 @@ impl PluginHost {
     pub fn use_set_clock(mut self) {
         if self.call_clock.is_set() { return }
         unsafe {
-            let p = Box(0u64).into_ptr()
-            self.call_clock = CallClock.set_at(u64(p.addr()))
+            let p = Box([0u64, 0]).into_ptr()
+            self.call_clock = self.call_clock.set_to(u64(p.addr()))
             self.set_time = some(p.to_box())
         }
+        self.call_clock.forget()
         for p in mut self.plugins { p.guard.call_clock = self.call_clock }
+    }
+
+    /// On a set clock, has the host's thread wait `stall_ns` to run as each call into plugin `id`
+    /// ends, which the call's time counts and its CPU time doesn't (CAL-1967): false if the clock
+    /// isn't set or no plugin has that ID.
+    pub fn set_call_stall(mut self, id: str, stall_ns: u64) -> bool {
+        if not self.call_clock.is_set() { return false }
+        let i = self.find(String(id)) else return false
+        self.plugins[i].guard.call_clock.stall_ns = stall_ns
+        return true
     }
 
     /// On a set clock, has each call into plugin `id` take `before_ns` as it begins, before any
@@ -4249,6 +4386,13 @@ fn invoke_wasm(wasm: mut WasmPlugin, api: mut (dyn HostV1)?, entry: Entry, call:
     }
 }
 
+// The CPU floor of a WASM call outside `invoke_backend`, which sets its own: on the wall clock,
+// `u64.MAX`, so the epoch charges its wall time, as no CPU reading is past it, and otherwise 0,
+// to read the CPU clock as it starts (CAL-1967).
+fn wall_floor(walled: bool) -> u64 {
+    return if walled { u64.MAX } else { 0u64 }
+}
+
 // How a guard counts a WASM call's fault: running out of fuel or time as running past its
 // budget, anything else as a panic, in English words for the report.
 fn wasm_stop(f: PluginFault) -> Stop {
@@ -4281,7 +4425,9 @@ fn wasm_stage(guard: mut Guard, api: own dyn HostV1, stores: WasmStores, store: 
         return Outcome { status: none, fault: none, micros: 0 }
     }
     push_plugin_context(guard.id, "worldgen.stage")
-    let start = unsafe { Instant.now() }
+    // On the guard's clock, as a native stage's call is, judged on the thread's CPU time
+    // (CAL-1967).
+    let start = guard.begin_call(Budget.Worldgen)
     var host: (dyn HostV1)? = some(api)
     var returned: i32? = none
     var stop: Stop? = none
@@ -4299,11 +4445,12 @@ fn wasm_stage(guard: mut Guard, api: own dyn HostV1, stores: WasmStores, store: 
     }
     inst.time_by_fuel(false, -1)
     stores.give(inst)
+    guard.call_clock.end()
     let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
     if effects.sections.rejected { returned = some(STATUS_BAD_ARGUMENT) }
-    let ns = unsafe { Instant.now() }.nanos_since(start)
+    let ns = guard.took(start)
     pop_context()
-    var out = guard.settle("worldgen.stage", Budget.Worldgen, true, ms, returned, stop, ns)
+    var out = guard.settle("worldgen.stage", Budget.Worldgen, true, ms, returned, stop, ns, some(start))
     if out.fault == none and out.code() >= 0 { out.effects = effects }
     return out
 }
@@ -4354,8 +4501,11 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             let ctx = host.begin(scope, load, input)
             var api: (dyn HostV1)? = some(host.wasm_host())
             push_plugin_context(p.manifest.id, handler)
-            let start = p.guard.call_clock.begin()
+            let start = p.guard.begin_call(budget)
             let nested = clock_ns(clock)
+            // On the wall, the epoch charges it its wall time: no CPU reading is past `u64.MAX`.
+            wasm.limits.cpu_floor = if p.guard.call_clock.walled() { u64.MAX } else { start.cpu }
+            wasm.limits.backstop_ns = if serving { bindings.service_backstop_ns } else { 0u64 }
             wasm.limits.tick_ms = u32.wrap(ms)
             wasm.limits.clock = clock
             wasm.limits.cap_fuel = cap_fuel
@@ -4382,6 +4532,8 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             p.guard.call_clock.end()
             let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
             // These limits are this call's only, not a new instance's or reload's after it.
+            wasm.limits.cpu_floor = wall_floor(p.guard.call_clock.walled())
+            wasm.limits.backstop_ns = 0
             wasm.limits.clock = 0
             wasm.limits.cap_fuel = 0
             wasm.limits.cap_ns = 0
@@ -4389,7 +4541,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             wasm.limits.untimed = false
             wasm.limits.fuel = -1
             wasm.limits.fuel_cell = 0
-            let wall = p.guard.call_clock.since(start)
+            let wall = p.guard.took(start)
             let ns = own_ns(wall, clock, nested)
             pop_context()
             // Stopped on its cap, below its own budget: no fault, as a native service.
@@ -4402,7 +4554,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
                     return stopped
                 }
             }
-            var out = p.guard.settle(handler, budget, status_faults, ms, returned, stop, ns)
+            var out = p.guard.settle(handler, budget, status_faults, ms, returned, stop, ns, some(start))
             match stop {
                 some(Stop.OutOfFuel(_)) => p.guard.stopped_at(wasm.global_fuel()),
                 _ => {},
@@ -4425,7 +4577,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
                 Outcome { status: none, fault: none, micros: 0 }
             } else {
                 push_plugin_context(p.manifest.id, handler)
-                let start = p.guard.call_clock.begin()
+                let start = p.guard.begin_call(budget)
                 var returned: i32? = none
                 var stop: Stop? = none
                 match runtimes[r].call(handle, entry, scope, kind, subject, input, ms) {
@@ -4433,9 +4585,9 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
                     err(e) => stop = some(e),
                 }
                 p.guard.call_clock.end()
-                let ns = p.guard.call_clock.since(start)
+                let ns = p.guard.took(start)
                 pop_context()
-                var out = p.guard.settle(handler, budget, status_faults, ms, returned, stop, ns)
+                var out = p.guard.settle(handler, budget, status_faults, ms, returned, stop, ns, some(start))
                 out.ran = true
                 out.wall = ns
                 out
@@ -4933,6 +5085,7 @@ impl PluginHost {
             return self.not_reloaded(id, from, Problem.ReloadBusy)
         }
         let events = self.events.copy()
+        let subs = self.plugin_subs.copy()
         let custom = self.bindings.custom.copy()
         let hooks = self.bindings.hooks.copy()
         let subscription = self.bindings.next_subscription
@@ -4975,6 +5128,13 @@ impl PluginHost {
         } else if out.code() < 0 {
             problem = some(Problem.OnLoad(out.code()))
         }
+        // An event changed in a way its subscribers can't read is the reason, whatever `on_load`
+        // made of the `conflict` it got (CAL-2085).
+        if out.fault == none {
+            if let s = self.services {
+                if let name = s.value.changed_event(id.copy()) { problem = some(Problem.ReloadEventChanged(name)) }
+            }
+        }
         let registration = out.effects.load.take()
         if problem == none {
             if let reg = registration {
@@ -5005,6 +5165,7 @@ impl PluginHost {
             self.retire(fresh.backend)
             self.plugins.insert(i, old)
             self.events = events
+            self.plugin_subs = subs
             self.rebuild_hooks()
             self.bindings.custom = custom
             self.bindings.hooks = hooks
@@ -5172,6 +5333,7 @@ impl PluginHost {
         let id = self.plugins[i].manifest.id.copy()
         let token = self.begin_service_call(id, SCOPE_GLOBAL, false, [])
         var bindings = self.bindings.copy()
+        bindings.unrouted = true
         if not self.dimensions.is_empty() { bindings.worlds = some(Shared(self.dimensions.copy())) }
         var out = invoke(mut self.plugins[i], mut self.runtimes, bindings, String("on_unload"), SLOT_UNLOAD, Entry.Unload, SCOPE_GLOBAL, false, Budget.Load, 0, 0, [])
         self.end_service_call(token, mut out)
@@ -5189,11 +5351,29 @@ impl PluginHost {
         for listeners in mut self.events {
             listeners.retain(|e| e.0 != i)
         }
+        var subs = self.plugin_subs.value.copy()
+        for listeners in mut subs.values() {
+            listeners.retain(|e| e.0 != i)
+        }
+        self.plugin_subs = Shared(subs)
     }
 
     // Subscribes plugin `i` to `event` at `mask`, in its place by load order among the others.
-    // The hook set is left to `rebuild_hooks`.
+    // The hook set is left to `rebuild_hooks`; a plugin event has none.
     fn subscribe_at(mut self, i: usize, event: u32, mask: u32) {
+        if event >= PLUGIN_EVENT_BASE {
+            var subs = self.plugin_subs.value.copy()
+            var listeners = List<(usize, u32)>()
+            if let l = subs.find(event) { listeners = l.copy() }
+            var place = 0usize
+            for (j, _) in listeners {
+                if j < i { place += 1 }
+            }
+            listeners.insert(place, (i, mask))
+            subs.insert(event, listeners)
+            self.plugin_subs = Shared(subs)
+            return
+        }
         let at = usize(event)
         while self.events.len() <= at { self.events.push([]) }
         var place = 0usize

@@ -98,12 +98,13 @@ import command.dispatcher.{ArgType, Kind as DispatchKind, Node as DispatchNode, 
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codecs.{environment_attributes}
 import registry.components.{BLOCK_ITEM_DEPTH, CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH}
+import registry.item_views.{shown_ids, shown_item_ids}
 import registry.load.{reload_registries}
 import registry.loot_tables.{LootCodecs}
 import registry.registries.{ItemExtensions, Registries, builtin_registries}
 import registry.registry.{Registry}
 import registry.tags.{TagFiles, build_tags, tag_entries}
-import registry.streams.{Streams, WirePart, filter_wire, for_wire, has_components}
+import registry.streams.{Streams, WirePart, filter_wire, for_wire, has_filters}
 import random.source.{RandomSource, shuffle}
 import random.taped.{RecordedRandom, TapedRandom}
 import resources.identifier.{Identifier}
@@ -3808,12 +3809,14 @@ enum Inbound {
 }
 
 // A creative slot's stack as it's read: nothing to read it by, a component whose stream Calcite
-// doesn't read yet, why it doesn't read, or the stack and whether its count is no more than its
-// item stacks to.
+// doesn't read yet, why it doesn't read, a custom item shown as its base that can't be made in
+// creative, as the client sent it (CAL-2079), or the stack and whether its count is no more than
+// its item stacks to.
 enum CreativeStack {
     Unready
     Unread(String)
     Fault(String)
+    Kept(Tag?)
     Read(Tag?, bool)
 }
 
@@ -31692,11 +31695,29 @@ impl Network {
                 if rd.left() != 0 {
                     out = CreativeStack.Fault("Packet play/{packet} (ServerboundSetCreativeModeSlotPacket) was larger than I expected, found {rd.left()} bytes extra whilst reading packet {packet}")
                 } else {
-                    var valid = true
-                    if let s = t {
-                        valid = count_of(s) <= items.max_stack_size(s) and items.fits_creative_slot(s, i32(c.slot))
+                    var sent = t
+                    // A custom item a vanilla client was shown as its base is that item again, unless
+                    // it or one it holds can't be made in creative, when it's kept from the slot
+                    // (CAL-2079).
+                    var marked = false
+                    var restored: Tag? = none
+                    if let s = sent {
+                        let (m, back) = items.restored_stack(s)
+                        marked = m
+                        restored = back
                     }
-                    out = CreativeStack.Read(t, valid)
+                    if marked and restored == none {
+                        out = CreativeStack.Kept(sent)
+                    } else {
+                        if marked {
+                            sent = restored
+                        }
+                        var valid = true
+                        if let s = sent {
+                            valid = count_of(s) <= items.max_stack_size(s) and items.fits_creative_slot(s, i32(c.slot))
+                        }
+                        out = CreativeStack.Read(sent, valid)
+                    }
                 }
             },
             err(e) => {
@@ -31722,6 +31743,7 @@ impl Network {
     // all the same is let be, with a warning, where vanilla has no such case (CAL-709).
     fn creative_slot(mut self, con: mut Connection, c: ServerboundSetCreativeModeSlot) -> bool {
         var stack: Tag? = none
+        var kept = false
         match self.creative_stack(c) {
             CreativeStack.Unready => return true,
             CreativeStack.Unread(why) => {
@@ -31731,6 +31753,10 @@ impl Network {
             CreativeStack.Fault(f) => {
                 self.fault(mut con, decode_exception(f))
                 return false
+            },
+            CreativeStack.Kept(t) => {
+                kept = true
+                stack = t
             },
             CreativeStack.Read(t, valid) => {
                 if not valid {
@@ -31749,6 +31775,21 @@ impl Network {
             // the crafting grid tells the menu of; then the client has it, and what it hasn't is
             // sent (D374).
             let n = usize.wrap(slot)
+            // A custom item shown as its base that can't be made in creative isn't put in the
+            // slot, nor taken from it: the client is sent the slot again (CAL-2079).
+            var refused = kept
+            if not refused {
+                if let held = con.player.inventory.menu_slot(n) {
+                    let items = self.items.take() else return true
+                    refused = items.holds_uncreative(held)
+                    self.items = some(items)
+                }
+            }
+            if refused {
+                con.player.menu.set_remote(n, stack)
+                self.broadcast_inventory(mut con)
+                return true
+            }
             // A stack set in the slot held is another stack, the one there before left whole
             // (CAL-1308).
             if i32.wrap(n) == 36 + con.player.selected {
@@ -31766,7 +31807,7 @@ impl Network {
             self.send_level_events_with(d, mut con)
             con.player.menu.set_remote(n, stack)
             self.broadcast_inventory(mut con)
-        } else if slot < 0 {
+        } else if slot < 0 and not kept {
             if con.player.drop_spam.is_under_threshold() {
                 con.player.drop_spam.increment()
                 if let s = stack {
@@ -93074,8 +93115,13 @@ impl Network {
         var sets = List<ItemSet>()
         var stonecutter = Stonecutting()
         if let shared = self.world.recipes {
+            // A custom item shown as its base is in a set as its base (CAL-2079).
+            let shown = match self.world.registries {
+                some(r) => shown_item_ids(r.value),
+                none => Map<i32, i32>(),
+            }
             for (key, items) in shared.value.item_sets {
-                sets.push(ItemSet { key: key.copy(), items: items.copy() })
+                sets.push(ItemSet { key: key.copy(), items: shown_ids(items, shown) })
             }
             stonecutter = shared.value.stonecutter.copy()
         }
@@ -128837,7 +128883,7 @@ impl WireText for PacketText {
 fn packet_writer(registries: Shared<Registries>?) -> Writer {
     var w = Writer.new()
     if let r = registries {
-        if has_components(r.value) {
+        if has_filters(r.value) {
             w.text_filter = some(PacketText { registries: r.copy() })
         }
     }

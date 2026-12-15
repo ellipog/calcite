@@ -15,10 +15,11 @@ import protocol.wire.{DecodeError, Reader}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codec.{Codec, Codecs, Dispatched, Field, FloatRange, HolderCodec, HolderKind, IntRange, Kinds, Many, MapOf, Need, Read, Refs, Then, same}
 import registry.codecs.{bool_codec, by_name, def, dispense_behavior_list, f32_codec, f64_codec, field, fixed_floats, i32_codec, i64_codec, id, inline, int_interval, int_tag, item_stack_template, non_negative_int, not_air, opt, particle, positive_float, positive_int, profile, read_compound_tag, registry_codec, req, rgb_int, sound, string, string_within, style_record, text, text_raw, uuid, vec3i}
+import registry.item_views.{has_views, make_view, view_of}
 import registry.predicates.{block, holder_set, item, predicate_types, snbt_compound}
 import registry.registries.{Registries}
 import registry.songs.{JukeboxSong, Songs}
-import registry.streams.{Decoded, Streams, WirePart, WireStack, bounded_nbt, filter_wire, for_wire, has_components}
+import registry.streams.{Decoded, Streams, WirePart, WireStack, bounded_nbt, filter_wire, for_wire, has_filters, restored_fields, shown_in, uncreative_stack}
 import resources.identifier.{Identifier}
 import world.blocks.{block_properties, property_names, property_starts}
 import world.item_defaults.{block_named_items, item_patches, shared_components}
@@ -544,8 +545,42 @@ impl ItemCodecs {
         return some(for_wire(resolved, WirePart.Text, self.registries.value))
     }
 
+    /// `stack` as a vanilla client is shown it, where it is or holds a custom item shown as its
+    /// base: the base, with its patch over the base's defaults (CAL-2079). `none` for any other
+    /// stack.
+    pub fn shown_stack(self, stack: Tag) -> Tag? {
+        return shown_in(stack, self.registries.value)
+    }
+
+    /// Whether `stack` is or holds a custom item shown as its base that can't be made in
+    /// creative (CAL-2079).
+    pub fn holds_uncreative(self, stack: Tag) -> bool {
+        return uncreative_stack(stack, self.registries.value)
+    }
+
+    /// A stack a client sent, read, as the custom item its marker names where the client was shown
+    /// it as its base (CAL-2079): `(true, the stack)` as `stack` reads it, or `(true, none)` where
+    /// the item can't be made in creative or the stack doesn't read. `(false, none)` otherwise.
+    pub fn restored_stack(self, stack: Tag) -> (bool, Tag?) {
+        if not has_views(self.registries.value) {
+            return (false, none)
+        }
+        let Tag.Compound(m) = stack else return (false, none)
+        let (marked, fields) = restored_fields(m.copy(), self.registries.value)
+        if not marked {
+            return (false, none)
+        }
+        let f = fields else return (true, none)
+        return (true, self.stack(Tag.Compound(f), false))
+    }
+
+    /// Whether `name`, a whole ID, is a custom item a vanilla client is shown as its base.
+    pub fn shown_as_base(self, name: String) -> bool {
+        return view_of(self.registries.value, name) != none
+    }
+
     pub fn has_wire_filters(self) -> bool {
-        return has_components(self.registries.value)
+        return has_filters(self.registries.value)
     }
 
     pub fn filter_update(self, value: mut Tag, part: WirePart) -> bool {
@@ -1686,6 +1721,37 @@ fn field_of(value: Json, name: str) -> Json? {
         _ => {},
     }
     return none
+}
+
+/// `r` with a view for each custom item that has a base, read with codecs over `r`: the base's
+/// default components and the ones every item shares (CAL-2079). `r` as it was where no custom
+/// item has a base, so a server without one writes nothing differently.
+pub fn bind_item_views(r: own Registries) -> Registries ! String {
+    let ext = r.item_extensions.copy() else return r
+    if ext.value.bases.is_empty() {
+        return r
+    }
+    var codecs = ItemCodecs.new(Shared(r.copy()))
+    codecs.bind_defaults()
+    let shared = match codecs.codecs.shared_defaults {
+        some(s) => match s.value {
+            Tag.Compound(m) => m.copy(),
+            _ => fail String("the components every item shares don't read"),
+        },
+        none => fail String("the components every item shares don't read"),
+    }
+    var next = ext.value.copy()
+    for (custom, base) in ext.value.bases {
+        let base_defaults = defaults_of(codecs.codecs, base.copy(), r) else fail "{custom}'s base {base} has no default components"
+        var item_own = JavaHashMap<String, Tag>()
+        if let Tag.Compound(m) = ext.value.defaults.find(custom.copy()) {
+            item_own = m.copy()
+        }
+        next.views.insert(custom.copy(), Shared(make_view(custom.copy(), base.copy(), item_own, base_defaults, shared, ext.value)))
+    }
+    var out = r
+    out.item_extensions = some(Shared(next))
+    return out
 }
 
 /// The default components of the item `item_id`, a whole ID, from `c.item_defaults` where they've

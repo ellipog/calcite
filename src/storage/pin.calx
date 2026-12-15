@@ -1,0 +1,320 @@
+/// A provider world's pin record (CAL-1890, `docs/plugins/STORAGE.md` P0): which storage provider
+/// keeps the world's chunk, entity and POI records, the format version it keeps them in, and the
+/// world's ID (`storage.store.WorldId`), which the world's stores name as their world. It's
+/// `storage/pin.txt` in the world's folder, beside the Overworld's provider store,
+/// `storage/<provider>/`, which it can't be taken for, as a provider's ID never has a `.`; a copy
+/// of the world's folder carries it. An Anvil world has none, and nothing here is called for one.
+///
+/// It's text, each line ending in `\n`:
+///
+///     calcite storage pin
+///     format=1
+///     provider=<the provider's ID>
+///     provider-format=<its format version>
+///     world=<the world's ID, 32 lowercase hex digits>
+///
+/// `pin_first` writes it when the world first selects a provider, and never again: one that's
+/// there is read, not written over. It's written beside its place as `pin.txt.part`, synced, then
+/// moved into place with its folder synced, so a crash leaves no record or the whole of it, and a
+/// `.part` one left is never read as one. A record is read only as these lines, byte for byte, so
+/// one that reads is written again the same. Nothing selects a provider yet: the slice of CAL-1716
+/// that does calls `pin_first` from the world's configuration.
+module storage.pin
+
+import plugin.escape.{clipped, escaped}
+import server.i18n.{Locale, log_pin_bad_provider, log_pin_bad_world, log_pin_no_world, log_pin_not_pin, log_pin_not_provider, log_pin_unreadable, log_pin_unwritable}
+import std.fs.{Kind, kind as file_kind, list, make_dir, read, remove_file, rename, rename_synced, write_parts}
+import storage.store.{WorldId}
+import storage.world.{join}
+
+/// The folder in a world's folder that holds its pin record and its Overworld's provider store.
+pub const FOLDER: str = "storage"
+
+/// The pin record's file in `FOLDER`.
+pub const FILE: str = "pin.txt"
+
+// What the record and its folder are made as beside their places, before each is moved in.
+const PART: str = ".part"
+
+// The record's first line.
+const MAGIC: str = "calcite storage pin"
+
+// The most bytes a provider's ID has, as a plugin's.
+const PROVIDER_MAX: usize = 64
+
+/// A world's pin record.
+pub struct Pin {
+    /// The ID of the provider that keeps the world's records.
+    pub provider: String
+    /// The format version it keeps them in.
+    pub format: u32
+    /// The world's ID.
+    pub world: WorldId
+}
+
+impl Pin {
+    /// The record's bytes, as it's written.
+    pub fn bytes(self) -> List<u8> {
+        let text = "{MAGIC}\nformat=1\nprovider={self.provider}\nprovider-format={self.format}\nworld={self.world.to_string()}\n"
+        return text.to_bytes()
+    }
+}
+
+/// Why a world's pin record can't be read or written, each with the record's path.
+pub enum PinProblem {
+    /// It can't be read, and why.
+    Unreadable(String, String)
+    /// It isn't a pin record this server reads.
+    NotPin(String)
+    /// It names no world ID.
+    NoWorld(String)
+    /// Its world ID isn't one: the ID as it has it.
+    BadWorld(String, String)
+    /// Its provider isn't a provider's ID: the provider as it has it.
+    BadProvider(String, String)
+    /// The provider it was to be written for isn't a provider's ID: the provider as it was asked.
+    NotProvider(String, String)
+    /// It can't be written, and why.
+    Unwritable(String, String)
+}
+
+impl PinProblem {
+    /// Its words in `loc`, naming the record.
+    pub fn words(self, loc: Locale) -> String {
+        return match self {
+            PinProblem.Unreadable(path, why) => log_pin_unreadable(loc, path.copy(), why.copy()),
+            PinProblem.NotPin(path) => log_pin_not_pin(loc, path.copy()),
+            PinProblem.NoWorld(path) => log_pin_no_world(loc, path.copy()),
+            PinProblem.BadWorld(path, value) => log_pin_bad_world(loc, path.copy(), escaped(clipped(value.copy()))),
+            PinProblem.BadProvider(path, value) => log_pin_bad_provider(loc, path.copy(), escaped(clipped(value.copy()))),
+            PinProblem.NotProvider(path, value) => log_pin_not_provider(loc, path.copy(), escaped(clipped(value.copy()))),
+            PinProblem.Unwritable(path, why) => log_pin_unwritable(loc, path.copy(), why.copy()),
+        }
+    }
+}
+
+/// The path of the pin record of the world in `world_dir`.
+pub fn pin_path(world_dir: String) -> String {
+    return join(join(world_dir, String(FOLDER)), String(FILE))
+}
+
+/// The pin record of the world in `world_dir`: none where it has none, as an Anvil world, or why
+/// it can't be read.
+pub fn pin_read(world_dir: String) -> Pin? ! PinProblem {
+    let path = pin_path(world_dir)
+    match file_kind(path.copy()) {
+        ok(none) => return none,
+        ok(some(Kind.File)) => {},
+        ok(_) => {
+            fail PinProblem.NotPin(path)
+        },
+        err(e) => {
+            fail PinProblem.Unreadable(path, "{e}")
+        },
+    }
+    return match read(path.copy()) {
+        ok(bytes) => some(try parsed(path, bytes)),
+        err(e) => {
+            fail PinProblem.Unreadable(path, "{e}")
+        },
+    }
+}
+
+/// The pin record of the world in `world_dir`. Where it has none, one is written first, for
+/// `provider` and its format version `format`, with a new world ID, and is on the disk once this
+/// returns. One that's there is read and never written over, whatever provider and format it
+/// names: the caller checks them against those it asked for. The caller holds the world's folder
+/// (`storage.world`, its `session.lock`), so no other server writes the record at the same time.
+pub fn pin_first(world_dir: String, provider: String, format: u32) -> Pin ! PinProblem {
+    if let p = try pin_read(world_dir.copy()) {
+        return p
+    }
+    let path = pin_path(world_dir.copy())
+    if not provider_named(provider) {
+        fail PinProblem.NotProvider(path, provider.copy())
+    }
+    if let why = folder_made(join(world_dir.copy(), String(FOLDER))) {
+        fail PinProblem.Unwritable(path, why)
+    }
+    let pin = Pin { provider: provider.copy(), format: format, world: WorldId.mint() }
+    if let why = written(path.copy(), pin.bytes()) {
+        fail PinProblem.Unwritable(path, why)
+    }
+    return pin
+}
+
+// The record `bytes`, read from `path`, or why it isn't one.
+fn parsed(path: own String, bytes: own List<u8>) -> Pin ! PinProblem {
+    let text = match String.from_utf8(bytes.copy()) {
+        some(t) => t,
+        none => {
+            fail PinProblem.NotPin(path)
+        },
+    }
+    var lines = List<String>()
+    for line in text.split("\n") {
+        lines.push(line.copy())
+    }
+    if lines.is_empty() or lines[0] != MAGIC {
+        fail PinProblem.NotPin(path)
+    }
+    let world = match field(lines, "world=") {
+        none => {
+            fail PinProblem.NoWorld(path)
+        },
+        some(w) => match WorldId.parse(w.copy()) {
+            some(id) => id,
+            none => {
+                fail PinProblem.BadWorld(path, w)
+            },
+        },
+    }
+    let provider = match field(lines, "provider=") {
+        some(p) => p,
+        none => {
+            fail PinProblem.NotPin(path)
+        },
+    }
+    if not provider_named(provider) {
+        fail PinProblem.BadProvider(path, provider)
+    }
+    let format = match field(lines, "provider-format=") {
+        some(f) => match decimal(f) {
+            some(n) => n,
+            none => {
+                fail PinProblem.NotPin(path)
+            },
+        },
+        none => {
+            fail PinProblem.NotPin(path)
+        },
+    }
+    let pin = Pin { provider: provider, format: format, world: world }
+    // Only the lines it's written as, in their order, with nothing else.
+    if pin.bytes() != bytes {
+        fail PinProblem.NotPin(path)
+    }
+    return pin
+}
+
+// What follows `prefix` in the first of `lines` it starts.
+fn field(lines: List<String>, prefix: str) -> String? {
+    for line in lines {
+        if line.starts_with(prefix) {
+            return some(line[prefix.len()..].copy())
+        }
+    }
+    return none
+}
+
+// The number `text` writes in decimal digits, or none where it doesn't fit in a `u32`.
+fn decimal(text: String) -> u32? {
+    if text.is_empty() or text.len() > 10 {
+        return none
+    }
+    var n: u64 = 0
+    for b in text.to_bytes() {
+        if b < b'0' or b > b'9' {
+            return none
+        }
+        n = n * 10 + u64(b - b'0')
+    }
+    if n > u64(u32.MAX) {
+        return none
+    }
+    return some(u32.wrap(n))
+}
+
+// Whether `id` is a provider's ID: as a plugin's, 1 to 64 bytes of lowercase ASCII letters,
+// digits, `_` and `-`, starting with a letter, so it never has the `.` the record's name has.
+fn provider_named(id: String) -> bool {
+    if id.is_empty() or id.len() > PROVIDER_MAX {
+        return false
+    }
+    let bytes = id.to_bytes()
+    if bytes[0] < b'a' or bytes[0] > b'z' {
+        return false
+    }
+    for b in bytes {
+        if not ((b >= b'a' and b <= b'z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'-') {
+            return false
+        }
+    }
+    return true
+}
+
+// The folder `dir`, made where it's missing: beside its place as `<dir>.part`, then moved into it,
+// which syncs the folder it's in, so it's on the disk before the record's written in it. An empty
+// `.part` a cut-off write left is used again; anything else there is left as it is, and this
+// fails. Why not, if it can't be.
+fn folder_made(dir: String) -> String? {
+    match file_kind(dir.copy()) {
+        ok(some(Kind.Dir)) => return none,
+        ok(none) => {},
+        ok(_) => return some("{dir} isn't a folder"),
+        err(e) => return some("{dir} can't be read: {e}"),
+    }
+    let part = "{dir}{PART}"
+    match file_kind(part.copy()) {
+        ok(none) => {
+            if let err(e) = make_dir(part.copy()) {
+                return some("{part} can't be made: {e}")
+            }
+        },
+        ok(some(Kind.Dir)) => {
+            match list(part.copy()) {
+                ok(names) => {
+                    if not names.is_empty() {
+                        return some("{part} isn't empty")
+                    }
+                },
+                err(e) => return some("{part} can't be read: {e}"),
+            }
+        },
+        ok(_) => return some("{part} isn't a folder"),
+        err(e) => return some("{part} can't be read: {e}"),
+    }
+    if let err(e) = rename_synced(part.copy(), dir.copy()) {
+        // The move may be done but not on the disk yet: it's undone where it's done, so the next
+        // try moves the folder in again and syncs it, not taking one a power cut could still lose.
+        match rename(dir.copy(), part) {
+            ok => {},
+            // The move wasn't done, or this try is as far as it can be undone.
+            err(_) => {},
+        }
+        return some("{dir} can't be made: {e}")
+    }
+    return none
+}
+
+// `bytes` written to `file`, which isn't there: beside it as `<file>.part`, synced, then moved
+// into place with its folder synced, so a crash leaves no file or the whole of it, on the disk
+// once this returns. A `.part` a cut-off write left is removed first. Why not, if it can't be.
+fn written(file: String, bytes: List<u8>) -> String? {
+    let part = "{file}{PART}"
+    match file_kind(part.copy()) {
+        ok(none) => {},
+        ok(some(Kind.File)) => {
+            if let err(e) = remove_file(part.copy()) {
+                return some("{part} can't be removed: {e}")
+            }
+        },
+        ok(_) => return some("{part} isn't a file"),
+        err(e) => return some("{part} can't be read: {e}"),
+    }
+    if let err(e) = write_parts(part.copy(), [(0u64, bytes.copy())], true) {
+        return some("{part} can't be written: {e}")
+    }
+    if let err(e) = rename_synced(part, file.copy()) {
+        // The move may be done but not on the disk yet: the record is removed where it's there, so
+        // the next try writes and syncs it again, not reading one a power cut could still lose.
+        // Its ID was never handed out, as this fails.
+        match remove_file(file.copy()) {
+            ok => {},
+            // The move wasn't done, or this try is as far as it can be undone.
+            err(_) => {},
+        }
+        return some("{file} can't be written: {e}")
+    }
+    return none
+}

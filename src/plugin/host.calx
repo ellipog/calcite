@@ -14,22 +14,24 @@ import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_PLAYER_TRANSFER, event_field}
 import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
-import plugin.abi_v1.{HANDLE_INVENTORY, STATUS_INTERNAL}
+import plugin.abi_v1.{CAP_MODDED_CLIENTS, HANDLE_INVENTORY, STATUS_INTERNAL}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, GOAL_SELECTOR_GOALS, GOAL_SELECTOR_TARGETS, HANDLE_ENTITY, PROVIDER_MOB_AI, Vec3}
 import world.goal_names.{known_goal_name}
 import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG}
+import plugin.abi_v1.{FEATURE_PLUGIN_EVENTS, PLUGIN_EVENT_BASE}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks, packet_bytes, sendable}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.permissions.{PermissionProvider}
-import plugin.service_host.{MAX_RANDOM_BYTES, ServiceHost}
+import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServiceHost}
 import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.text.{checked_message, checked_wire, component_tag}
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, StageInfo}
 import plugin.worldgen.{Generation, SectionEdits}
 import plugin.worldgen_selection.{Claim, valid_target}
 import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs}
+import registry.item_views.{CUSTOM_DATA, has_marker}
 import registry.registries.{Registries, builtin_registries}
 import protocol.play.{Abilities as PlayerAbilities}
 import server.regions.{Owners}
@@ -37,6 +39,7 @@ import server.users.{Profiles}
 import std.bytes.{u64_le}
 import std.crypto.{random_bytes}
 import std.random.{Random}
+import std.thread.{sleep}
 import world.attributes.{broken}
 import world.blocks.{STATE_COUNT}
 import world.strict_stack.{strict_error}
@@ -272,6 +275,8 @@ pub struct EventCall {
     // Fields this dispatch shows but won't take a change to, `STATUS_DENIED`: a late
     // `block_break`'s drops or XP of which some already spawned (CAL-1685).
     pub fixed: List<String> = []
+    // A plugin event's fields, as its plugin defined them (CAL-2085).
+    pub fields: List<EventField> = []
 }
 
 pub enum PlayerChange {
@@ -409,6 +414,7 @@ fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
 }
 
 fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>, bindings: Bindings) -> (List<u8>, Shared<Tag>?) ! i32 {
+    if call.event >= PLUGIN_EVENT_BASE { return (try changed_plugin_event(call, name, value, input), none) }
     let info = event_field(call.event, name) else fail STATUS_NOT_FOUND
     if not info.mutable or not call.mutable or call.fixed.contains(name) { fail STATUS_DENIED }
     if value.len() > MAX_PAYLOAD or (value.is_empty() and not info.optional) { fail STATUS_BAD_ARGUMENT }
@@ -464,6 +470,30 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
     return (try frame_event(fields), none)
 }
 
+// A plugin event's fields once a handler sets `name` to `value`, or leaves it out where `value` is
+// empty (CAL-2085): only a field its plugin made mutable, and to a value of the tag type it has.
+fn changed_plugin_event(call: EventCall, name: String, value: List<u8>, input: List<u8>) -> List<u8> ! i32 {
+    var mutable: bool? = none
+    for f in call.fields {
+        if f.name == name { mutable = some(f.mutable) }
+    }
+    let settable = mutable else fail STATUS_NOT_FOUND
+    if not settable or not call.mutable { fail STATUS_DENIED }
+    // A plugin event has each of its fields, and each keeps the NBT tag the firer gave it.
+    if value.is_empty() or value.len() > MAX_PAYLOAD { fail STATUS_BAD_ARGUMENT }
+    var fields = JavaHashMap<String, Tag>()
+    if not input.is_empty() {
+        let ok(Tag.Compound(m)) = component_tag(input) else fail STATUS_BAD_LAYOUT
+        fields = m
+    }
+    let ok(tag) = component_tag(value) else fail STATUS_BAD_LAYOUT
+    if let was = fields.find(name.copy()) {
+        if was.id() != tag.id() { fail STATUS_BAD_ARGUMENT }
+    }
+    fields.insert(name.copy(), tag)
+    return try frame_event(fields)
+}
+
 /// Check the exact input a handler will read, including the surrounding
 /// compound's depth, byte length and NBT allocation quota after normalization.
 pub fn frame_event(fields: own JavaHashMap<String, Tag>) -> List<u8> ! i32 {
@@ -472,6 +502,21 @@ pub fn frame_event(fields: own JavaHashMap<String, Tag>) -> List<u8> ! i32 {
     if framed.len() > MAX_PAYLOAD { fail STATUS_BAD_ARGUMENT }
     if let err(_) = component_tag(framed) { fail STATUS_BAD_ARGUMENT }
     return framed
+}
+
+// What `event_fire` gives back for a checked payload no subscriber changed: the payload as it
+// was given, an empty one as an empty compound (CAL-2085).
+fn fire_answer(cancelled: bool, payload: List<u8>) -> List<u8> {
+    var answer = List<u8>()
+    answer.reserve(payload.len() + 2)
+    answer.push(if cancelled { 1u8 } else { 0u8 })
+    if payload.is_empty() {
+        answer.push(10)
+        answer.push(0)
+    } else {
+        answer.extend(payload)
+    }
+    return answer
 }
 
 // Whether `tag` is what a field of type `ty` holds, as the schema maps types to NBT.
@@ -569,6 +614,14 @@ pub interface ServiceRouter {
     /// `caller`, from the call whose token with the services is `parent`.
     fn route(mut self, scope: u32, owner: String, service: AbiHandle, function: u32, input: List<u8>, caller: String, parent: CtxToken) -> Routed
 
+    /// Runs plugin `owner`'s handler of the plugin event `call` describes, at `target`, handed
+    /// `input`, as `route` runs a service's call (CAL-2085).
+    fn route_event(mut self, scope: u32, owner: String, call: EventCall, target: u64, input: List<u8>, parent: CtxToken) -> Routed
+
+    /// The plugins lent here that subscribe to plugin event `event`, in load order, each with its
+    /// priorities, one bit each (CAL-2085).
+    fn subscribers(self, event: u32) -> List<(String, u32)>
+
     /// Refuses every later call in this outermost call with `budget_exceeded`, as one that came
     /// back with it does.
     fn refuse_rest(mut self)
@@ -609,6 +662,10 @@ pub struct Bindings {
     pub permissions: u32? = none
     pub voter: dyn PermissionProvider? = none
     pub router: dyn ServiceRouter? = none
+    /// Whether this call runs with no other plugin lent to it whatever they export or subscribe
+    /// to, as `on_unload` and a permission provider's vote do, so that a fire there gives
+    /// `denied` rather than reach nobody (CAL-2085).
+    pub unrouted: bool = false
     /// The address of the service clock of the call running, 0 outside a call that routes services:
     /// the time of its service calls that faulted, which isn't the call's own.
     pub service_clock: u64 = 0
@@ -618,6 +675,9 @@ pub struct Bindings {
     /// The time a service's call may take at most, 0 for its own budget: its cap. A replay stops
     /// it on fuel alone, as its recording decided the rest.
     pub service_cap_ns: u64 = 0
+    /// The wall time past which a service's call is held up whatever its CPU time, 0 for its
+    /// cap's backstop: no more than its caller has left of its own (CAL-1967).
+    pub service_backstop_ns: u64 = 0
     /// The address of the loader's nesting cell, 0 for none: the wall time of the plugin calls
     /// made so far inside the call running, which `invoke` takes off its self time (CAL-1733).
     pub nest: u64 = 0
@@ -652,6 +712,10 @@ pub struct Bindings {
     /// The address of the loader's `ClockTape`, which records or forces what the clock decides of
     /// calls on the tick budget, or 0 for none (CAL-1737).
     pub clocks: u64 = 0
+    /// On a test's host, how long each `server_tick` call sleeps before it answers, 0 for none: the
+    /// host's thread held up inside a plugin's call, which the call's wall time counts and its CPU
+    /// time doesn't (CAL-1967).
+    pub stall_ns: u64 = 0
 }
 
 impl Bindings {
@@ -1259,6 +1323,16 @@ impl CoreHost {
         return got
     }
 
+    // Plugin event `event` as its plugin defined it, where it can be found and fired (CAL-2085).
+    fn plugin_event(self, event: u32) -> PluginEvent? {
+        let (at, _) = self.services() else return none
+        let h = unsafe { services_at(at) }
+        let defined = h.value.plugin_event(event)
+        unsafe { _ = h.into_ptr() }
+        let e = defined else return none
+        return if e.live { some(e) } else { none }
+    }
+
     fn permission_subject(self) -> PermissionSubject? {
         let s = unsafe { state_at(self.state) }
         let subject = if let b = s.value.bindings { b.subject.copy() } else { none }
@@ -1688,6 +1762,11 @@ impl HostV1 for CoreHost {
         if status != STATUS_OK { return status }
         let stack = made else return STATUS_BAD_ARGUMENT
         if strict_error(codecs.value, stack.copy()) != none { return STATUS_BAD_ARGUMENT }
+        // Nor can a plugin's own custom_data hold the key a stack shown as its base is marked
+        // with, in whatever form it was given.
+        if let data = codecs.value.component(stack.copy(), String(CUSTOM_DATA)) {
+            if has_marker(data) { return STATUS_BAD_ARGUMENT }
+        }
         var bytes = List<u8>()
         if let err(_) = stack.write_any(mut bytes) { return STATUS_INTERNAL }
         // The codec can expand what it was given, and the stack must still read where every
@@ -2244,7 +2323,7 @@ impl HostV1 for CoreHost {
         if not s.value.reserve(self.id.len() + name.len() * 2 + definition.len()) { return exhausted(s) }
         var e = s.value.registration()
         let plugin = s.value.bindings!.plugin
-        let (status, h) = if let reg = mut e.value.load { reg.custom.register_budgeted(plugin, self.id, registry, name, definition, mut s.value.effect_left) } else { panic("no load") }
+        let (status, h) = if let reg = mut e.value.load { reg.custom.register_budgeted(plugin, self.id, registry, name, definition, mut s.value.effect_left, ((self.granted >> u64(CAP_MODDED_CLIENTS)) & 1) != 0) } else { panic("no load") }
         if status == STATUS_OK {
             out = s.value.bindings!.handle(registry, h.index())
         }
@@ -2289,8 +2368,15 @@ impl HostV1 for CoreHost {
     }
 
     fn event_subscribe(mut self, ctx: CtxToken, event: u32, priority: u32, out: mut AbiHandle) -> i32 {
-        let info = event_info(event) else return STATUS_UNSUPPORTED
-        if self.has_feature(ctx, info.feature) == 0 { return STATUS_UNSUPPORTED }
+        if event >= PLUGIN_EVENT_BASE {
+            if self.has_feature(ctx, FEATURE_PLUGIN_EVENTS) == 0 { return STATUS_UNSUPPORTED }
+            let defined = self.plugin_event(event) else return STATUS_NOT_FOUND
+            // A plugin's call runs none of its own handlers, so it doesn't hear its own events.
+            if defined.owner == self.id { return STATUS_DENIED }
+        } else {
+            let info = event_info(event) else return STATUS_UNSUPPORTED
+            if self.has_feature(ctx, info.feature) == 0 { return STATUS_UNSUPPORTED }
+        }
         if priority > PRIORITY_OBSERVE { return STATUS_BAD_ARGUMENT }
         var s = unsafe { state_at(self.state) }
         if s.value.bindings == none {
@@ -2506,6 +2592,10 @@ impl HostV1 for CoreHost {
     // Data, config, permission nodes, commands, text, randoms, the clock, tasks and messages are
     // the services' (D50), for the call's token there.
     fn server_tick(mut self, ctx: CtxToken, out: mut i64) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let stall = if let b = s.value.bindings { b.stall_ns } else { 0u64 }
+        unsafe { _ = s.into_ptr() }
+        if stall != 0 { unsafe { sleep(stall) } }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.server_tick(token, mut out)
@@ -2774,6 +2864,121 @@ impl HostV1 for CoreHost {
         let status = h.value.service_lookup(token, plugin, name, version, mut out)
         unsafe { _ = h.into_ptr() }
         return status
+    }
+
+    fn event_define(mut self, ctx: CtxToken, name: String, schema: List<u8>, out: mut u32) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.event_define(token, name, schema, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn event_lookup(mut self, ctx: CtxToken, plugin: String, name: String, out: mut u32) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.event_lookup(token, plugin, name, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    // The subscribers run before this returns, each lent from the loader as a service's call is
+    // (CAL-2085): in this scope, capped by what this call has left, and kept only if it is. Each
+    // gets the fields as the ones before it left them; one that fails or is refused changes
+    // nothing. Unless one set a field, the payload, once checked, comes back as it was given, and
+    // with nobody subscribed nothing but the answer is allocated. Where no plugin is lent, as in
+    // `on_unload`, a fire is refused as a service call is.
+    fn event_fire(mut self, ctx: CtxToken, event: u32, payload: List<u8>, out: mut List<u8>) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        if payload.len() > MAX_SERVICE_BYTES { return STATUS_BAD_ARGUMENT }
+        // A `mob_ai` call fires nothing, as it calls no service.
+        let (mob, _) = self.mob_phase()
+        if mob { return STATUS_DENIED }
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        // Whether it may, and exactly the schema's fields, which subscribers read without
+        // checking: the same check whether anyone subscribes or not.
+        let kept = unsafe { services_at(at) }
+        let checked = kept.value.fire_check(event, self.id, payload)
+        unsafe { _ = kept.into_ptr() }
+        if checked != STATUS_OK { return checked }
+        let bound = unsafe { state_at(self.state) }
+        var heard = false
+        var unrouted = false
+        if let b = bound.value.bindings {
+            if let r = b.router { heard = not r.subscribers(event).is_empty() }
+            unrouted = b.unrouted
+        }
+        unsafe { _ = bound.into_ptr() }
+        // Where no other plugin is lent, as in `on_unload`, no subscriber could hear it.
+        if unrouted { return STATUS_DENIED }
+        if not heard {
+            out = fire_answer(false, payload)
+            return STATUS_OK
+        }
+        let defined = self.plugin_event(event) else return STATUS_NOT_FOUND
+        var fields = JavaHashMap<String, Tag>()
+        if not payload.is_empty() {
+            let ok(Tag.Compound(m)) = component_tag(payload) else return STATUS_BAD_ARGUMENT
+            fields = m
+        }
+        // The check passed, so this is never longer than the payload, and reads back.
+        var current = match frame_event(fields) {
+            ok(bytes) => bytes,
+            err(status) => return status,
+        }
+        let s = unsafe { state_at(self.state) }
+        var router = if let b = s.value.bindings { b.router.copy() } else { none }
+        unsafe { _ = s.into_ptr() }
+        var cancelled = false
+        var changed = false
+        if let r = mut router {
+            let subscribed = r.subscribers(event)
+            for priority in 0..=PRIORITY_OBSERVE {
+                let bit = 1u32 << priority
+                for (owner, mask) in subscribed {
+                    if mask & bit == 0 { continue }
+                    let target = if mask == bit { u64(event) } else { u64(event) | ((u64(priority) + 1) << 32) }
+                    let observe = priority == PRIORITY_OBSERVE
+                    let call = EventCall { cancelled: cancelled, writable: not observe, event: event, mutable: not observe, fields: defined.fields.copy() }
+                    let h = unsafe { services_at(at) }
+                    let mark = h.value.service_mark(token)
+                    unsafe { _ = h.into_ptr() }
+                    let routed = r.route_event(ctx.scope(), owner.copy(), call, target, current, token)
+                    // Refused, failed, or lent no more: it changed nothing.
+                    if routed.status < 0 { continue }
+                    let cost = weigh(routed)
+                    if cost > 0 {
+                        var st = unsafe { state_at(self.state) }
+                        if not st.value.reserve(cost) {
+                            unsafe { _ = st.into_ptr() }
+                            var back = unsafe { services_at(at) }
+                            back.value.rewind(token, mark)
+                            unsafe { _ = back.into_ptr() }
+                            r.refuse_rest()
+                            continue
+                        }
+                        var e = st.value.changes()
+                        absorb(mut e.value, routed)
+                        _ = leave(st, e, STATUS_OK)
+                    }
+                    cancelled = routed.effects.cancelled ?? cancelled
+                    if not routed.effects.event_input.is_empty() {
+                        current = routed.effects.event_input.copy()
+                        changed = true
+                    }
+                }
+            }
+        }
+        // Fields no subscriber set come back in the firer's own bytes.
+        if not changed {
+            out = fire_answer(cancelled, payload)
+            return STATUS_OK
+        }
+        var result = List<u8>()
+        result.push(if cancelled { 1u8 } else { 0u8 })
+        result.extend(current)
+        out = result
+        return STATUS_OK
     }
 
     // The service runs as its plugin's own call, with the loader's other plugins lent to the
