@@ -18,7 +18,7 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Das 19 capacidades, 9 são concedidas só por pedir. As outras 10 também precisam que o operador as conceda em `plugins/capabilities.toml`, onde `deny` tira uma das que vêm por pedir:
+Das 20 capacidades, 9 são concedidas só por pedir. As outras 11 também precisam que o operador as conceda em `plugins/capabilities.toml`, onde `deny` tira uma das que vêm por pedir:
 
 ```toml
 [plugins.notes]
@@ -35,7 +35,7 @@ Um plugin que pede uma capacidade que não recebe carrega mesmo assim. O console
 | Chamada | Orçamento |
 |---|---|
 | A maioria das chamadas em um tick: eventos, comandos, tarefas | O orçamento de tick, 10 ms por padrão, dividido entre as chamadas do plugin no tick. Cada chamada recebe o que resta dele no tick. |
-| Uma chamada pelo que um cliente enviou, como um handler de `"player_move"` | O orçamento de tick para cada chamada, com as chamadas de cada cliente limitadas a uma parte de mais um orçamento de tick ([enxurradas](events.md#floods)) |
+| Uma chamada pelo que um cliente enviou, como um handler de `"player_move"`, ou a chamada de um cliente de gerenciamento a um [método RPC](services.md#management-rpc-methods) de um plugin | O orçamento de tick para cada chamada, com as chamadas de cada cliente limitadas a uma parte de mais um orçamento de tick ([enxurradas](events.md#floods)) |
 | Uma etapa de geração do mundo | O orçamento de geração do mundo, 500 ms por padrão, para cada etapa de um chunk |
 | A chamada de outro plugin a um dos [serviços](services.md#time) dele | O orçamento de tick para cada chamada, à parte das chamadas próprias dele no tick, e nunca mais do que resta a quem chama menos 1 ms |
 | Uma [camada](providers.md#wraps) de `"mob_ai"` para a qual a camada anterior passa uma chamada | O que resta do orçamento de tick do plugin, como nas outras chamadas dele no tick, e nunca mais do que resta a quem chama menos 1 ms. O tempo dela não é cobrado de quem chama. |

@@ -9,10 +9,10 @@
 //   it's for.
 // - `@config`, `@save`, `@session`, `@nbt`, `@message`, `@event`, `@item`, `@entity`, `@block`,
 //   `@permission` and `@service_fn` go on structs; `@command`, `@on`, `@override`, `@goal`,
-//   `@every`, `@task`, `@io`, `@export_fn` and `@migrate` on functions; and `@export_service` on
-//   either. Each attributed declaration but a `@service_fn` is a part, and a function's part is a
-//   struct named after it in UpperCamelCase, `sethome` making `Sethome`. An `@export_fn`'s part is
-//   a field of its `@export_service` struct, not of the `@plugin` struct.
+//   `@every`, `@task`, `@io`, `@export_fn`, `@rpc_method` and `@migrate` on functions; and
+//   `@export_service` on either. Each attributed declaration but a `@service_fn` is a part, and a
+//   function's part is a struct named after it in UpperCamelCase, `sethome` making `Sethome`. An
+//   `@export_fn`'s part is a field of its `@export_service` struct, not of the `@plugin` struct.
 // - On fields: `@was("old")` reads a stored field under an older name, `@derived` keeps a
 //   config field out of its TOML, set by the config's own `derive(mut self)`, and `@range(min, max)`
 //   and `@values("a", "b")` give a `@block` property's values.
@@ -1017,7 +1017,7 @@ pub fn command(decl: FnDecl, name: String, requires: String = "", aliases: Strin
     return out
 }
 
-// --- @on, @every, @task, @io, @override, @goal, @export_service ----------------------------------
+// --- @on, @every, @task, @io, @override, @goal, @export_service, @rpc_method ----------------
 
 /// Handles a built-in event by its name, such as `player_join`, as `fn(ctx, e: Event)` with the
 /// context of the event's scope, at `priority`. Ties run in plugin field order. Another plugin's
@@ -1941,6 +1941,92 @@ fn raw_service(decl: FnDecl, name: String, version: String) -> Generated ! Strin
                 let ctx = #{ctx_of(scope)}
         #{answer}
                 return match output(ctx, answer) {
+                    ok => some(0),
+                    err(fault) => some(fault.code),
+                }
+            }
+        }
+        "#)
+    return out
+}
+
+/// A method on the management server's JSON-RPC API, `plugin:<id>/<name>`, which its clients call
+/// with the management secret. It needs the `management_rpc` capability, which only the server's
+/// operator grants. The function, `fn(ctx: GlobalCtx, params: String) -> String`, gets the
+/// request's `params` as JSON text, empty when it has none, and returns the result as JSON text,
+/// empty for `null`. A failure with `String` answers error -32603 with the text, at most 1 KiB, as
+/// its `data`, and one with `AbiError` the same error without it.
+@attribute
+pub fn rpc_method(decl: FnDecl, name: String, description: String = "") -> Generated ! String {
+    let scope = try scope_of(decl, "@rpc_method")
+    if scope != "GlobalCtx" or decl.params.len() != 2 or decl.params[1].ty.text != "String" or decl.result.text != "String" {
+        fail "`@rpc_method` goes on `fn {decl.name}(ctx: GlobalCtx, params: String) -> String`"
+    }
+    let told = decl.can_fail and type_name(decl.error) == "String"
+    if decl.can_fail and not told and type_name(decl.error) != "AbiError" {
+        fail "`@rpc_method` on `{decl.name}` fails with `String`, the error's text, or `AbiError`, not `{decl.error.text}`"
+    }
+    let part = camel(decl.name)
+    var g = Gen.new(part)
+    for k in ["Part", "matches_target", "output"] {
+        g.use_kit(String(k))
+    }
+    for s in ["AbiError", "CALL_KIND_RPC", "GlobalCtx"] {
+        g.use_sdk(String(s))
+    }
+    if told {
+        g.use_sdk(String("STATUS_BAD_ARGUMENT"))
+    }
+    let key = quote("calcite:rpc:{name}")
+    let answer = if told {
+        #"
+                let answer = match #{decl.name}(ctx, params) {
+                    ok(a) => a,
+                    err(text) => {
+                        if let err(e) = output(ctx, text.to_bytes()) {
+                            return some(e.code)
+                        }
+                        return some(STATUS_BAD_ARGUMENT)
+                    },
+                }
+        "#
+    } else if decl.can_fail {
+        #"
+                let answer = match #{decl.name}(ctx, params) {
+                    ok(a) => a,
+                    err(e) => return some(e.code),
+                }
+        "#
+    } else {
+        "        let answer = {decl.name}(ctx, params)\n"
+    }
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(#"
+        /// The part of the management RPC method `#{name}`.
+        pub struct #{part} {}
+
+        impl #{part} {
+            /// The method's name after the plugin's `plugin:<id>/`.
+            pub fn method() -> str {
+                return #{quote(name)}
+            }
+        }
+
+        impl Part for #{part} {
+            fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {
+                let m = try ctx.rpc_register(String(#{quote(name)}), String(#{quote(description)}))
+                targets.insert(String(#{key}), m.raw)
+            }
+
+            fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+                if kind != CALL_KIND_RPC or not matches_target(token, String(#{key}), target) {
+                    return none
+                }
+                let ctx = GlobalCtx { token: token }
+                let params = String.from_utf8(data.copy()) ?? String()
+        #{answer}
+                return match output(ctx, answer.to_bytes()) {
                     ok => some(0),
                     err(fault) => some(fault.code),
                 }

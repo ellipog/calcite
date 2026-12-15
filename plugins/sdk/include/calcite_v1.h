@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 157u
+#define CALCITE_V1_FN_COUNT 158u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -117,6 +117,7 @@ extern "C" {
 #define CALCITE_V1_FEATURE_MODDED_CLIENTS 8u
 #define CALCITE_V1_FEATURE_SERVICES 9u
 #define CALCITE_V1_FEATURE_PLUGIN_EVENTS 10u
+#define CALCITE_V1_FEATURE_MANAGEMENT_RPC 11u
 
 #define CALCITE_V1_CAP_EVENTS 0u
 #define CALCITE_V1_CAP_COMMANDS 1u
@@ -137,6 +138,7 @@ extern "C" {
 #define CALCITE_V1_CAP_AUTH 16u
 #define CALCITE_V1_CAP_MODDED_CLIENTS 17u
 #define CALCITE_V1_CAP_SESSION_OP 18u
+#define CALCITE_V1_CAP_MANAGEMENT_RPC 19u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -154,6 +156,7 @@ extern "C" {
 #define CALCITE_V1_HANDLE_SUBSCRIPTION 14u
 #define CALCITE_V1_HANDLE_PROVIDER 15u
 #define CALCITE_V1_HANDLE_COMMAND 16u
+#define CALCITE_V1_HANDLE_RPC_METHOD 17u
 
 #define CALCITE_V1_LOG_LEVEL_TRACE 0u
 #define CALCITE_V1_LOG_LEVEL_DEBUG 1u
@@ -263,6 +266,7 @@ extern "C" {
 #define CALCITE_V1_CALL_KIND_PACKET 7u
 #define CALCITE_V1_CALL_KIND_CONFIG_TASK 8u
 #define CALCITE_V1_CALL_KIND_RELOAD 9u
+#define CALCITE_V1_CALL_KIND_RPC 10u
 #define CALCITE_V1_GOAL_SELECTOR_GOALS 0u
 #define CALCITE_V1_GOAL_SELECTOR_TARGETS 1u
 #define CALCITE_V1_GOAL_PHASE_CAN_USE 0u
@@ -748,6 +752,7 @@ typedef struct CalciteHostV1 {
     int32_t (*goal_move)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, const uint8_t* goal_ptr, size_t goal_len, int32_t priority, int32_t to);
     int32_t (*goal_add)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, int32_t priority, uint32_t flags, uint32_t every_tick, uint64_t* out);
     int32_t (*event_lookup)(void* host, uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, uint32_t* out);
+    int32_t (*rpc_register)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* description_ptr, size_t description_len, uint64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1284,6 +1289,14 @@ CALCITE_V1_IMPORT("goal_add") int32_t calcite_v1_goal_add(uint64_t ctx, const ui
  * where that plugin isn't loaded or defines no such event. (ID 156)
  */
 CALCITE_V1_IMPORT("event_lookup") int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, uint32_t* out);
+/* Registers a method on the management server's JSON-RPC API as `plugin:<id>/<name>`, `<id>` being
+ * this plugin's ID. Its calls arrive as `rpc` calls in the global scope, on the server's thread on
+ * the budget for clients, as a player's command does, and are recorded for `--replay` with the
+ * requests. `rpc.discover` doesn't list it; `calcite:plugins` lists each plugin's methods with
+ * their descriptions. The method is gone once the plugin is disabled or unloaded, and a live
+ * reload's new version registers its own. (ID 157)
+ */
+CALCITE_V1_IMPORT("rpc_register") int32_t calcite_v1_rpc_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* description_ptr, size_t description_len, uint64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

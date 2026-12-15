@@ -1,6 +1,6 @@
 ---
 title: Services
-description: Functions one plugin exports under a name and a version for other plugins to call.
+description: Functions one plugin exports under a name and a version for other plugins to call, and methods it adds to the management server.
 ---
 
 # Services
@@ -227,6 +227,44 @@ A service pays for the services it calls in the same way: their time is its own,
 
 A recording keeps what the clock decided of each call, and a replay decides each call the same way, whatever its own timing. A replayed service runs on the recorded fuel, not on its own clock, and its caller is charged no more of its time than the recording charged.
 
+## Management RPC methods
+
+A plugin can also add methods to the management server's JSON-RPC API, which its clients call with the management secret. Each is named `plugin:<id>/<name>` after the plugin's ID, so it can't take another plugin's name or vanilla's. Registering one needs the `management_rpc` feature and capability. The capability is never granted on request: the operator grants it by trusting the plugin in `trusted-plugins`, or in `plugins/capabilities.toml`:
+
+```toml
+[plugins.clock]
+grant = ["management_rpc"]
+```
+
+`@rpc_method(name, description:)` goes on `fn(ctx: GlobalCtx, params: String) -> String`, which may also fail with `String` or `AbiError`. It registers the method as the plugin loads, so a plugin that isn't granted the capability doesn't load. Each call runs the function on the server thread, in the global scope, on the plugin's budget for clients, as a player's command does: the call has the tick budget to itself, apart from the plugin's own calls, and once calls for clients have used their part of a tick, further calls in that tick are skipped. `params` is the request's `params` as JSON text, empty when it has none, and what the function returns is the result, as JSON text, empty for `null`. A failure with `String` answers error -32603 with the text as the error's `data`, cut to at most 1 KiB on a character's edge. A failure with `AbiError` answers the same error with no `data`. Neither counts as a fault.
+
+This clock answers `plugin:clock/tick` with the server's tick:
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{plugin, rpc_method}
+
+@plugin(id: "clock", name: "Clock", version: "1.0.0")
+pub struct Clock {
+    tick: Tick
+}
+
+@rpc_method("tick", description: "The server's tick")
+pub fn tick(ctx: GlobalCtx, params: String) -> String ! String {
+    if not params.is_empty() and params != "[]" { fail String("tick takes no params") }
+    return match ctx.server_tick() {
+        ok(t) => "{t}",
+        err(e) => fail "server_tick failed: {e.name()}",
+    }
+}
+```
+
+A client sends `{"jsonrpc":"2.0","id":1,"method":"plugin:clock/tick"}` and gets `{"jsonrpc":"2.0","id":1,"result":1234}`.
+
+A panic, a budget stop, a skipped call or a result that isn't JSON answers -32603 with no `data`, with the details in the log. A panic or a budget stop also writes a crash report and counts as a fault, as in any call, so a method should fail with a `String` on bad `params` rather than panic: a client that keeps sending a request that panics gets the plugin disabled. Plugin methods answer only once the server has started, as vanilla's do. A method goes when its plugin is disabled or unloaded, and a call to it then answers -32601, method not found. A live reload drops the old version's methods and the new version registers its own; when the reload fails, the old version keeps them.
+
+`calcite:plugins` lists each plugin's methods with their descriptions. `rpc.discover` doesn't list them, so its document stays vanilla's. A plugin's method calls have a row of their own, `rpc`, in its timings. A recording keeps the requests with the server's other input, so a replay runs each method again.
+
 ## Calls
 
 | Call | Does | Fails with |
@@ -234,6 +272,7 @@ A recording keeps what the clock decided of each call, and a replay decides each
 | `service_export(name, version)` | Exports a service and returns its handle. Global instance, while the plugin loads. | `bad_argument` for a name or version that isn't valid, `conflict` when the plugin already exports that name. |
 | `service_lookup(plugin, name, version)` | Finds another plugin's service whose version meets a requirement, such as `^1.2`, and returns its handle. Region, global instance and network thread. | `not_found` when the plugin isn't loaded or exports no such service, `bad_argument` for a malformed ID, name or requirement. |
 | `service_call(service, function, input)` | Calls a function of a service, by its index, in the caller's scope, and returns its result. The service defines what `input` and the result hold. Region, global instance and network thread. | The statuses below. |
+| `rpc_register(name, description)` | Registers a management RPC method, `plugin:<id>/<name>`, and returns its handle. Global instance, while the plugin loads. | `bad_argument` for a name that isn't 1 to 64 of `a-z`, `0-9`, `_`, `-`, `.` and `/`, or starts or ends with `/`, or a description over 256 bytes; `conflict` when the plugin already registered that name; `missing_capability` without `management_rpc`. |
 
 What `service_call` fails with:
 
@@ -246,4 +285,4 @@ What `service_call` fails with:
 | `bad_argument` | `input` is over 1 MiB. |
 | The service's own status | The service failed with a negative status, which the caller gets unchanged. Nothing it did stands. |
 
-Reference: [service](api/service.md).
+Reference: [service](api/service.md), [rpc](api/rpc.md).

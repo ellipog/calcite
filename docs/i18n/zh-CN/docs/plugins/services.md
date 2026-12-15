@@ -1,6 +1,6 @@
 ---
 title: 服务
-description: 一个插件以名称和版本导出、供其他插件调用的函数。
+description: 一个插件以名称和版本导出、供其他插件调用的函数，以及它添加到管理服务器的方法。
 ---
 
 # 服务
@@ -227,6 +227,44 @@ pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
 
 录制会保存时钟对每次调用的判定，回放时无论自身快慢，每次调用都按同样的判定进行。回放的服务按录制的燃料运行，而不是按自己的时钟，调用方为它付出的时间不会超过录制时所计的。
 
+## 管理 RPC 方法 {#management-rpc-methods}
+
+插件还可以向管理服务器的 JSON-RPC API 添加方法，管理服务器的客户端凭管理密钥调用它们。每个方法都以插件 ID 命名为 `plugin:<id>/<name>`，因此不会占用其他插件或原版的名称。注册方法需要 `management_rpc` 功能和能力。该能力从不在申请后授予：由服务器管理员授予，方法是在 `trusted-plugins` 中信任该插件，或在 `plugins/capabilities.toml` 中授予：
+
+```toml
+[plugins.clock]
+grant = ["management_rpc"]
+```
+
+`@rpc_method(name, description:)` 用于 `fn(ctx: GlobalCtx, params: String) -> String`，该函数也可以以 `String` 或 `AbiError` 失败。它在插件加载时注册方法，因此未获授予该能力的插件无法加载。每次调用都在服务器线程上、全局作用域中运行该函数，与玩家的命令一样使用插件面向客户端的预算：每次调用独享 tick 预算，不计插件自身的调用；一个 tick 内面向客户端的调用用完其份额后，该 tick 内的后续调用会被跳过。`params` 是请求的 `params` 的 JSON 文本，没有时为空；函数的返回值即结果，是 JSON 文本，为空时表示 `null`。以 `String` 失败时返回错误 -32603，文本作为错误的 `data`，在字符边界处截断到最多 1 KiB。以 `AbiError` 失败时返回同样的错误，但没有 `data`。两者都不算出错。
+
+下面的时钟插件以服务器的 tick 回答 `plugin:clock/tick`：
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{plugin, rpc_method}
+
+@plugin(id: "clock", name: "Clock", version: "1.0.0")
+pub struct Clock {
+    tick: Tick
+}
+
+@rpc_method("tick", description: "The server's tick")
+pub fn tick(ctx: GlobalCtx, params: String) -> String ! String {
+    if not params.is_empty() and params != "[]" { fail String("tick takes no params") }
+    return match ctx.server_tick() {
+        ok(t) => "{t}",
+        err(e) => fail "server_tick failed: {e.name()}",
+    }
+}
+```
+
+客户端发送 `{"jsonrpc":"2.0","id":1,"method":"plugin:clock/tick"}`，得到 `{"jsonrpc":"2.0","id":1,"result":1234}`。
+
+panic、预算停止、被跳过的调用或不是 JSON 的结果返回 -32603，且没有 `data`，详情写入日志。panic 或预算停止还会写入崩溃报告，并像任何调用一样记一次出错，因此方法遇到错误的 `params` 时应以 `String` 失败，而不是 panic：客户端反复发送会导致 panic 的请求，就会让插件被禁用。与原版方法一样，插件方法只在服务器启动后才会响应。插件被禁用或卸载时，它的方法随之消失，此后调用该方法返回 -32601（找不到方法）。热重载会移除旧版本的方法，由新版本注册自己的方法；重载失败时，旧版本保留它们。
+
+`calcite:plugins` 列出每个插件的方法及其描述。`rpc.discover` 不会列出这些方法，因此其文档与原版保持一致。插件的方法调用在其计时中有自己的一行 `rpc`。录制会把这些请求与服务器的其他输入一起保存，因此回放会再次运行每个方法。
+
 ## 调用 {#calls}
 
 | 调用 | 作用 | 失败情况 |
@@ -234,6 +272,7 @@ pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
 | `service_export(name, version)` | 导出一个服务并返回其句柄。全局实例，仅在插件加载期间。 | 名称或版本无效时返回 `bad_argument`，插件已导出该名称时返回 `conflict`。 |
 | `service_lookup(plugin, name, version)` | 查找另一个插件中版本满足某个要求（如 `^1.2`）的服务，并返回其句柄。区域、全局实例和网络线程。 | 插件未加载或没有导出这样的服务时返回 `not_found`，ID、名称或要求格式错误时返回 `bad_argument`。 |
 | `service_call(service, function, input)` | 按索引调用服务的某个函数，在调用方的作用域中运行，并返回其结果。`input` 和结果的内容由服务定义。区域、全局实例和网络线程。 | 见下表中的状态码。 |
+| `rpc_register(name, description)` | 注册一个管理 RPC 方法 `plugin:<id>/<name>` 并返回其句柄。全局实例，仅在插件加载期间。 | 名称不是由 `a-z`、`0-9`、`_`、`-`、`.` 和 `/` 组成的 1 到 64 个字符，或以 `/` 开头或结尾，或描述超过 256 字节时返回 `bad_argument`；插件已注册该名称时返回 `conflict`；没有 `management_rpc` 时返回 `missing_capability`。 |
 
 `service_call` 的失败情况：
 
@@ -246,4 +285,4 @@ pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
 | `bad_argument` | `input` 超过 1 MiB。 |
 | 服务自己的状态码 | 服务以自己的负数状态码失败，调用方原样得到它。它所做的一切都不保留。 |
 
-参考文档（英文）：[service](../../../../../docs/plugins/api/service.md)。
+参考文档（英文）：[service](../../../../../docs/plugins/api/service.md)、[rpc](../../../../../docs/plugins/api/rpc.md)。
