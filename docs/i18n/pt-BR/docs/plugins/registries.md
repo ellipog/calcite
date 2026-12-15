@@ -117,7 +117,7 @@ O host chama o plugin que registrou um bloco ou tipo de entidade personalizado p
 | `random_tick` de bloco | Depois do do template, quando recebe um tick aleatório. Os estados dele recebem ticks aleatórios, a menos que um estado diga o contrário. | Um atraso, ou nada. |
 | `place` de bloco | Depois do do template, quando é colocado. | Um atraso, ou nada. |
 | `use` de bloco | Antes do do template, quando um jogador o usa. | 1 quando o plugin tratou o uso, e então o uso do template não roda, ou nada. |
-| `break` de bloco | Depois do do template, quando um jogador o quebra. | Nada. |
+| `break` de bloco | Depois do do template, quando um jogador o quebra fora do modo criativo com algo que o coleta, onde o `playerDestroy` do vanilla roda. | Nada. |
 | `tick` de entidade | Depois do próprio tick, quando o turno dela termina. | Nada. |
 | `interact` de entidade | Antes do padrão, quando um jogador a usa. | 1 quando o plugin tratou o uso, e então o padrão não roda, ou nada. |
 

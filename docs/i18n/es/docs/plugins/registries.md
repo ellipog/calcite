@@ -117,7 +117,7 @@ El host llama al plugin que registró un bloque o un tipo de entidad personaliza
 | `random_tick` de bloque | Después del de la plantilla, cuando recibe un tick aleatorio. Sus estados reciben ticks aleatorios salvo que un estado diga lo contrario. | Un retardo, o nada. |
 | `place` de bloque | Después del de la plantilla, cuando se coloca. | Un retardo, o nada. |
 | `use` de bloque | Antes del de la plantilla, cuando un jugador lo usa. | 1 si el plugin lo manejó, y entonces el uso de la plantilla no se ejecuta, o nada. |
-| `break` de bloque | Después del de la plantilla, cuando un jugador lo rompe. | Nada. |
+| `break` de bloque | Después del de la plantilla, cuando un jugador lo rompe fuera del modo creativo con algo que lo recoge, donde se ejecuta el `playerDestroy` de vanilla. | Nada. |
 | `tick` de entidad | Después de su propio tick, al terminar su turno. | Nada. |
 | `interact` de entidad | Antes del predeterminado, cuando un jugador la usa. | 1 si el plugin lo manejó, y entonces el predeterminado no se ejecuta, o nada. |
 

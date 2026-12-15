@@ -117,7 +117,7 @@ The host calls the plugin that registered a custom block or entity type for each
 | Block `random_tick` | After the template's, as it ticks randomly. Its states tick randomly unless a state says otherwise. | A delay, or nothing. |
 | Block `place` | After the template's, as it's placed. | A delay, or nothing. |
 | Block `use` | Before the template's, as a player uses it. | 1 when the plugin handled it, so the template's use doesn't run, or nothing. |
-| Block `break` | After the template's, as a player breaks it. | Nothing. |
+| Block `break` | After the template's, as a player breaks it outside creative mode with something that harvests it, where vanilla's `playerDestroy` runs. | Nothing. |
 | Entity `tick` | After its own tick, as its turn ends. | Nothing. |
 | Entity `interact` | Before the default, as a player uses it. | 1 when the plugin handled it, so the default doesn't run, or nothing. |
 
