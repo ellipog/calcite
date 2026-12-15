@@ -63,7 +63,7 @@ import plugin.service_host.{Snapshot as PluginSnapshot}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_PLAYER_CHAT, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.loader.{EventOutcome}
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
@@ -151,7 +151,7 @@ import server.restart_transfer.{COOKIE_KEY, MOST_COOKIE, SECRET_FILE, answers as
 import server.proxy.{INFO, Offer, PHASE, PROFILE, Resume, gate_hello, phase_byte}
 import server.sending.{INLINE_BYTES, Outbox, Sending, UNTRANSLATED_CHUNK, written as write_encoded}
 import server.status.{PlayerSample, ServerStatus}
-import server.text_filter.{FilteredText, Filtering, TextFilter}
+import server.text_filter.{FilteredText, Filtering, TextFilter, chat_mask_tag, plugin_chat_mask}
 import server.play.{environment_with, World, WorldState, component_of as text_of, damage_types_of, entity_tag_kinds, poi_tag_bits, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
 import server.entity_io.{DecodedEntityChunk, EntityDone, EntityJobs, decode_entity_chunk}
 import server.entity_regions.{EntityRegions}
@@ -91984,12 +91984,40 @@ impl Network {
     // A chat message once it's filtered, `broadcastChatMessage`: to every player, then counted
     // toward the sender's spam. False where the sender's connection is to close.
     fn chat_filtered(mut self, con: mut Connection, message: ChatMessage) -> bool {
-        self.broadcast_chat(mut con, message)
+        if self.plugins_listen(EVENT_PLAYER_CHAT) {
+            self.broadcast_plugin_chat(mut con, message)
+        } else {
+            self.broadcast_chat(mut con, message)
+        }
         // Sending it may have ended the sender's connection, with too many messages unseen.
         if con.closing {
             return false
         }
         return self.spam(mut con, false)
+    }
+
+    fn broadcast_plugin_chat(mut self, con: mut Connection, message: ChatMessage) {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+        fields.insert(String("message"), Tag.Str(message.body.content.copy()))
+        if let mask = chat_mask_tag(message.filter_mask) {
+            fields.insert(String("filter_mask"), mask)
+        }
+        let lent = self.lend_player(con)
+        let outcome = self.slot_event(con.conn.slot(), EVENT_PLAYER_CHAT, fields, true)
+        self.take_lent(mut con, lent)
+        if outcome.cancelled or con.closing or con.gone { return }
+        if outcome.changed("filter_mask") {
+            if let tag = outcome.field("filter_mask") {
+                if let mask = plugin_chat_mask(tag, message.body.content.utf16_len()) {
+                    var filtered = message.copy()
+                    filtered.filter_mask = mask
+                    self.broadcast_chat(mut con, filtered, true)
+                    return
+                }
+            }
+        }
+        self.broadcast_chat(mut con, message)
     }
 
     // `handleEditBook` (CAL-446): for a hotbar slot or the offhand, 40, its title, where it's
@@ -112702,7 +112730,7 @@ impl Network {
     // it: logged, as not secure unless it's signed and hasn't expired, then sent as
     // `minecraft:chat`, from the player's name, to each player who shows all chat, the sender
     // too.
-    fn broadcast_chat(mut self, con: mut Connection, message: ChatMessage) {
+    fn broadcast_chat(mut self, con: mut Connection, message: ChatMessage, force_mask: bool = false) {
         var found: GameProfile? = none
         if let p = con.profile {
             found = some(p.copy())
@@ -112721,7 +112749,7 @@ impl Network {
         // Filtered for each player but the sender where either filters text,
         // `shouldFilterMessageTo`; and the sender told, where the filter hid it all from any
         // (CAL-506).
-        let filtering = con.information.text_filtering_enabled
+        let filtering = force_mask or con.information.text_filtering_enabled
         var fully = false
         if message.signature == none and message.body.last_seen.is_empty() {
             let pid = ClientboundPlayerChat.id(State.Play)
