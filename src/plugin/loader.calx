@@ -1711,6 +1711,11 @@ struct Candidate {
     wasm_missed: bool = false
 }
 
+pub struct WarmPlugins {
+    wasm: WasmRuntime? = none
+    modules: Map<String, WasmModule> = Map<String, WasmModule>()
+}
+
 /// Where each plugin goes in the load order: the order, as places in `ms`, and why each plugin
 /// left out was left out.
 pub struct Ordered {
@@ -2112,11 +2117,57 @@ impl PluginHost {
     /// fixed here, but pack-backed registries won't be numbered until selection.
     pub fn before_packs(settings: own Settings) -> PluginHost {
         var tape = LiveInputs {}
-        return PluginHost.load(settings, [], none, mut tape, true)
+        return PluginHost.load(settings, [], none, mut tape, true, WarmPlugins {})
     }
 
     pub fn before_packs_with_inputs<T: IoTape>(settings: own Settings, tape: mut T) -> PluginHost {
-        return PluginHost.load(settings, [], none, mut tape, true)
+        return PluginHost.load(settings, [], none, mut tape, true, WarmPlugins {})
+    }
+
+    /// Prepares artifacts without mapping native libraries or instantiating WASM. The actual
+    /// load rediscovers the plugins and decides again which ones can load.
+    pub fn prewarm(settings: Settings) -> (WarmPlugins, List<(String, Artifact, bool)>) {
+        var host = PluginHost { settings: settings.copy(), plugins: [], bindings: Bindings.empty(none) }
+        let (found, _) = discover(settings.dir.copy())
+        let ok(policy) = Policy.load(join(settings.dir.copy(), CAPABILITIES_FILE), settings.trusted.copy(), settings.budgets) else return (WarmPlugins {}, [])
+        var refused = 0usize
+        var candidates = host.check(found, policy, mut refused, false)
+        var manifests: List<Manifest> = []
+        for c in candidates { manifests.push(c.manifest.copy()) }
+        let ordered = order(manifests)
+        for (i, problem) in ordered.failed {
+            candidates[i].problem = some(problem.copy())
+        }
+        host.prepare_inputs(mut candidates, false)
+        var warm = WarmPlugins {}
+        var packs: List<(String, Artifact, bool)> = []
+        for i in ordered.order {
+            let c = candidates[i].copy_out()
+            if c.problem != none { continue }
+            if c.foreign {
+                if warm.wasm == none {
+                    if let config = settings.wasm {
+                        if let ok(runtime) = unsafe { WasmRuntime.open(config.copy()) } {
+                            warm.wasm = some(runtime)
+                        }
+                    }
+                }
+                let compiled = if let runtime = warm.wasm {
+                    if let ok(bytes) = wasm_bytes(c.artifact) {
+                        if let ok(code) = runtime.compiler().compile(bytes) { some(code) } else { none }
+                    } else { none }
+                } else { none }
+                if let code = compiled {
+                    warm.modules.insert(c.artifact.hash.copy(), code)
+                }
+            }
+            packs.push((c.manifest.id.copy(), c.artifact.copy(), c.trusted and not c.foreign))
+        }
+        return (warm, packs)
+    }
+
+    pub fn after_prewarm<T: IoTape>(settings: own Settings, tape: mut T, warm: own WarmPlugins) -> PluginHost {
+        return PluginHost.load(settings, [], none, mut tape, true, warm)
     }
 
     pub fn bind_registries(mut self, registries: Shared<Registries>) {
@@ -2133,7 +2184,7 @@ impl PluginHost {
 
     pub fn boot(settings: own Settings, runtimes: own List<dyn Runtime>, vanilla: Shared<Registries>?) -> PluginHost {
         var tape = LiveInputs {}
-        var host = PluginHost.load(settings, runtimes, vanilla, mut tape)
+        var host = PluginHost.load(settings, runtimes, vanilla, mut tape, false, WarmPlugins {})
         host.freeze()
         return host
     }
@@ -2152,8 +2203,9 @@ impl PluginHost {
         self.bindings.hooks = Shared(hooks.registered)
     }
 
-    fn load<T: IoTape>(settings: own Settings, runtimes: own List<dyn Runtime>, vanilla: Shared<Registries>?, tape: mut T, before_packs: bool = false) -> PluginHost {
+    fn load<T: IoTape>(settings: own Settings, runtimes: own List<dyn Runtime>, vanilla: Shared<Registries>?, tape: mut T, before_packs: bool, warm: own WarmPlugins) -> PluginHost {
         let began = unsafe { Instant.now() }
+        var ready = warm
         var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes, bindings: Bindings.empty(vanilla) }
         host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES) | (1u64 << FEATURE_PLUGIN_EVENTS) | (1u64 << FEATURE_VIRTUAL) | (1u64 << FEATURE_MANAGEMENT_RPC)
         let (found, unreadable) = discover(host.settings.dir.copy())
@@ -2218,6 +2270,7 @@ impl PluginHost {
             candidates[i].problem = some(p.copy())
         }
         host.prepare(mut candidates, ordered.order)
+        host.wasm = ready.wasm.take()
         for c in candidates {
             if let p = c.problem.copy() {
                 host.notices.push(Notice.Refused(c.manifest.id.copy(), p))
@@ -2229,7 +2282,8 @@ impl PluginHost {
                 continue
             }
             var c = candidates[i].copy_out()
-            if host.load_one(mut c, policy, mut tape) {
+            var compiled = if c.foreign { ready.modules.remove(c.artifact.hash.copy()) } else { none }
+            if host.load_one(mut c, policy, mut tape, compiled.take()) {
                 continue
             }
             refused += 1
@@ -2248,7 +2302,7 @@ impl PluginHost {
 
     // Step 2: each artifact's manifest parsed and checked, its ID unique and not quarantined, and
     // its capabilities decided.
-    fn check(mut self, found: List<Artifact>, policy: Policy, refused: mut usize) -> List<Candidate> {
+    fn check(mut self, found: List<Artifact>, policy: Policy, refused: mut usize, peek_native: bool = true) -> List<Candidate> {
         var out: List<Candidate> = []
         var seen = Map<String, String>()
         for a in found {
@@ -2308,7 +2362,7 @@ impl PluginHost {
                 refused += 1
                 continue
             }
-            if art.kind == Kind.Native and art.manifest == none {
+            if peek_native and art.kind == Kind.Native and art.manifest == none {
                 if let ok(some(d)) = peek(art.path.copy(), m.id.copy(), trusted) {
                     if let ok(v) = Version.parse(d.version.copy()) {
                         m.version = v
@@ -2326,6 +2380,23 @@ impl PluginHost {
 
     // Step 4: each candidate's library ready, in parallel.
     fn prepare(self, candidates: mut List<Candidate>, load_order: List<usize>) {
+        self.prepare_inputs(mut candidates, true)
+        // Resolve aliases in load order, never in worker completion order. Binding even
+        // once more would replace the winning plugin's host table for all its calls.
+        var owners = Map<u64, String>()
+        for i in load_order {
+            let mapped = candidates[i].mapped.take() else continue
+            let address = mapped.bind_address()
+            if let owner = owners.find(address) {
+                candidates[i].problem = some(Problem.DuplicateLibrary(owner.copy()))
+                continue
+            }
+            owners.insert(address, candidates[i].manifest.id.copy())
+            candidates[i].mapped = some(mapped)
+        }
+    }
+
+    fn prepare_inputs(self, candidates: mut List<Candidate>, map_native: bool) {
         var needs_compiler = false
         for c in mut candidates {
             if self.settings.wasm != none and (c.artifact.kind == Kind.Wasm or c.artifact.wasm) {
@@ -2345,27 +2416,23 @@ impl PluginHost {
         parallel for c in mut candidates {
             if c.problem == none {
                 let start = unsafe { Instant.now() }
-                prepare_one(mut c, s, calx_text)
+                let input = ready_input(mut c, s, calx_text)
+                if map_native {
+                    if let ready = input {
+                        let id = c.manifest.id.copy()
+                        match MappedLib.open(ready, id, c.trusted, s.trusted_source.contains(id.copy())) {
+                            ok(lib) => c.mapped = some(lib),
+                            err(e) => c.problem = some(open_problem(e)),
+                        }
+                    }
+                }
                 c.micros = unsafe { Instant.now() }.nanos_since(start) / 1000
             }
-        }
-        // Resolve aliases in load order, never in worker completion order. Binding even
-        // once more would replace the winning plugin's host table for all its calls.
-        var owners = Map<u64, String>()
-        for i in load_order {
-            let mapped = candidates[i].mapped.take() else continue
-            let address = mapped.bind_address()
-            if let owner = owners.find(address) {
-                candidates[i].problem = some(Problem.DuplicateLibrary(owner.copy()))
-                continue
-            }
-            owners.insert(address, candidates[i].manifest.id.copy())
-            candidates[i].mapped = some(mapped)
         }
     }
 
     // Step 5 for one candidate: its runtime's load, its guard and its `on_load`. Whether it loaded.
-    fn load_one<T: IoTape>(mut self, c: mut Candidate, policy: Policy, tape: mut T) -> bool {
+    fn load_one<T: IoTape>(mut self, c: mut Candidate, policy: Policy, tape: mut T, precompiled: own WasmModule?) -> bool {
         let id = c.manifest.id.copy()
         for d in c.manifest.depends {
             if d.soft {
@@ -2430,7 +2497,7 @@ impl PluginHost {
                 // Every WASM plugin runs metered in a store of its own, so each may provide
                 // terrain on the chunk workers (CAL-1736).
                 if self.settings.live_terrain { features |= 1u64 << FEATURE_WORLDGEN }
-                match self.open_wasm(c.artifact, id, c.granted, budgets) {
+                match self.open_compiled_or_wasm(c.artifact, id, precompiled, c.granted, budgets) {
                     ok(instance) => {
                         backend = Backend.Wasm(instance, HostBox.new(id.copy(), c.granted, features))
                         loaded = true
@@ -2566,9 +2633,9 @@ impl PluginHost {
         }
     }
 
-    // Opens plugin `id`'s new version for a live reload, from the module compiled while it was
+    // Opens plugin `id` from the module compiled while it was
     // made ready where there's one, so only the linking is left for the tick.
-    fn open_reloaded(mut self, a: Artifact, id: String, precompiled: own WasmModule?, granted: u64, budgets: Budgets) -> WasmPlugin ! String {
+    fn open_compiled_or_wasm(mut self, a: Artifact, id: String, precompiled: own WasmModule?, granted: u64, budgets: Budgets) -> WasmPlugin ! String {
         match precompiled {
             some(compiled) => {
                 let limits = self.wasm_limits(budgets)
@@ -4717,16 +4784,6 @@ fn builds(c: mut Candidate, s: Settings) -> bool {
     return true
 }
 
-// Step 4 for one candidate: its library extracted, built or opened, or its problem.
-fn prepare_one(c: mut Candidate, s: Settings, calx_text: String) {
-    let input = ready_input(mut c, s, calx_text) else return
-    let id = c.manifest.id.copy()
-    match MappedLib.open(input, id, c.trusted, s.trusted_source.contains(id.copy())) {
-        ok(lib) => c.mapped = some(lib),
-        err(e) => c.problem = some(open_problem(e)),
-    }
-}
-
 // Step 4 for one candidate, short of mapping it: its native library extracted or built, or none
 // where a runtime loads it or it has a problem, which it's given.
 fn ready_input(c: mut Candidate, s: Settings, calx_text: String) -> NativeInput? {
@@ -5508,7 +5565,7 @@ impl PluginHost {
             native = true
         } else if r.foreign and self.settings.wasm != none {
             runtime = String("wasm")
-            match self.open_reloaded(a, id, precompiled, r.granted, r.budgets) {
+            match self.open_compiled_or_wasm(a, id, precompiled, r.granted, r.budgets) {
                 ok(instance) => backend = Backend.Wasm(instance, HostBox.new(id.copy(), r.granted, features)),
                 err(e) => return self.not_reloaded(id, from, Problem.LoadFailed(e)),
             }
