@@ -15,7 +15,7 @@ description: 一个插件以名称和版本导出、供其他插件调用的函�
 
 - `@service_fn(service:, version:, index:, answer:)` 用于函数的参数结构体。`service` 是服务名称，`version` 是该声明所属的服务版本，`index` 是函数在服务中的编号，`answer` 是应答类型的名称：`String`、数字类型、`bool` 或 `@nbt` 结构体。列表、映射或可选类型的应答要放进一个 `@nbt` 结构体。不作应答的函数省略 `answer`。该结构体获得 `lookup(ctx, plugin)`，它在具有该 ID 的插件中查找服务，接受与声明主版本相同的任何版本；以及 `call(ctx, service)`，它以结构体的字段作为参数调用该函数，并返回其应答。
 - `@export_fn` 用于实现某个函数的函数：`fn(ctx, args: T) -> A`，或者需要知道调用方插件 ID 时用 `fn(ctx, caller: String, args: T) -> A`，其中 `T` 是 `@service_fn` 结构体，`A` 是其应答；不作应答时没有结果。上下文是调用方发起调用时所在的上下文，即 `RegionCtx`、`GlobalCtx` 或 `NetCtx`，函数可以以 `AbiError` 失败。如果结果不是 `T` 声明的应答，构建会失败。
-- `@export_service(name:, version:)` 用于一个以服务的函数为字段的结构体，每个字段是某个 `@export_fn` 的部件：一个以函数名的 UpperCamelCase 形式命名的结构体，例如 `serve_deposit` 对应 `ServeDeposit`。`@plugin` 结构体包含 `@export_service` 结构体，而不是这些函数。无论字段顺序如何，调用都会到达具有该索引的函数。
+- `@export_service(name:, version:)` 用于一个以服务的函数为字段的结构体，每个字段是某个 `@export_fn` 的部件：一个以函数名的 UpperCamelCase 形式命名的结构体，例如 `serve_deposit` 对应 `ServeDeposit`。`@plugin` 结构体包含 `@export_service` 结构体，而不是这些函数。如果某个 `@export_fn` 没有被任何 `@export_service` 结构体包含，构建会失败。无论字段顺序如何，调用都会到达具有该索引的函数。
 
 如果插件的服务中有两个函数使用同一个索引，或某个函数的 `@service_fn` 属于另一个服务或另一个主版本，该插件不会加载，并在日志中记录是哪一个。
 
