@@ -30,7 +30,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-宿主可以查找世界，并能在[生物 AI 提供者](providers.md#mob-ai)的调用中读取方块和高度图。它还不能更改方块，其他所有方块、区块、声音和粒子调用都返回 `unsupported`。
+宿主可以查找世界，在区域调用中读取方块和高度图，并在[生物 AI 提供者](providers.md#mob-ai)之外的区域调用中设置方块。[权限检查](providers.md#permission-checks)两者都不能做，这些调用在其中返回 `wrong_phase`。其他所有方块、区块、声音和粒子调用都返回 `unsupported`。
 
 ## 世界 {#worlds}
 
@@ -38,7 +38,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | --- | --- | --- |
 | `world_by_name(name)` | 某个维度 ID（如 `minecraft:the_nether`）对应的已加载世界。 | `not_found`。在宿主没有世界列表的地方返回 `wrong_phase`。 |
 | `world_name(world)` | 世界的维度 ID。在世界生成调用中同样可用。 | 世界未加载时返回 `stale_handle`。 |
-| `world_top_y(world, x, z, heightmap)` | 按原版的某个高度图（`HEIGHTMAP_WORLD_SURFACE` 等），某一列中最高方块上方的 Y。在 `mob_ai` 调用中可用，读取的方块与 `block_get` 相同。 | 对 `HEIGHTMAP_WORLD_SURFACE_WG` 和 `HEIGHTMAP_OCEAN_FLOOR_WG` 返回 `bad_argument`，只有正在生成的区块才保留这两种高度图。其他世界或调用区域之外的列返回 `out_of_region`。该列的区块未完全加载时返回 `not_found`。未加载的世界返回 `stale_handle`。在 `mob_ai` 调用之外返回 `unsupported`。 |
+| `world_top_y(world, x, z, heightmap)` | 按原版的某个高度图（`HEIGHTMAP_WORLD_SURFACE` 等），某一列中最高方块上方的 Y。读取的方块与 `block_get` 相同。 | 对 `HEIGHTMAP_WORLD_SURFACE_WG` 和 `HEIGHTMAP_OCEAN_FLOOR_WG` 返回 `bad_argument`，只有正在生成的区块才保留这两种高度图。其他世界或调用区域之外的列返回 `out_of_region`。该列的区块未完全加载时返回 `not_found`。未加载的世界返回 `stale_handle`。在权限提供者的调用中返回 `wrong_phase`。 |
 | `world_play_sound(world, sound, at, volume, pitch)` | 向范围内的玩家播放一个声音事件。音量和音调为 1 表示正常。 | `unsupported`。 |
 | `world_particles(world, particle, at, spread, count, speed)` | 向范围内的玩家显示粒子，与 `/particle` 相同。 | `unsupported`。 |
 | `world_create(name, settings)` | 在插件的命名空间中创建或加载一个世界，从下一个游戏刻起可用。`settings` 是一个 NBT 复合标签：`dimension_type`、`generator`、`storage` 和 `seed`。仅限全局实例。需要 `dynamic_worlds` 功能和能力。 | `unsupported`。 |
@@ -48,16 +48,24 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## 方块 {#blocks}
 
-写入接受 `BLOCK_UPDATE_*` 标志，与原版的 `setBlock` 相同。常用值为 `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS`。写入需要 `world_write`。
+写入接受 [`BlockUpdate`](../../../../../docs/plugins/api/types.md#blockupdate) 标志，与原版的 `setBlock` 相同。常用值为 `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS`。写入需要 `world_write`。
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `block_get(world, pos)` | 某个位置的方块状态，在 `mob_ai` 调用中可用：在 `sense` 中是本游戏刻任何实体移动之前的状态，在 `act` 中是该生物回合开始时的状态，包含之前的回合所做的更改。世界上方和下方是 `minecraft:void_air`。 | 其他世界或调用区域之外的位置返回 `out_of_region`。所在区块未完全加载时返回 `not_found`。未加载的世界返回 `stale_handle`。在 `mob_ai` 调用之外返回 `unsupported`。 |
-| `block_set(world, pos, state, flags)` | 设置某个位置的方块状态。 | `unsupported`。 |
-| `blocks_read(world, box)` | 某个 `BlockBox` 内的所有方块状态（包括两个角），以小端序 `u32` 按先 Y、再 Z、再 X 的顺序排列，X 变化最快。最多 4,096 个方块，例如 16×16×16 的立方体。在 `mob_ai` 调用中可用，每个方块与 `block_get` 读取的相同。 | 超过 4,096 个方块或某条边方向颠倒时返回 `bad_argument`。其他世界或框延伸到调用区域之外的区块时返回 `out_of_region`。框内某个区块未完全加载时返回 `not_found`，不读取任何内容。未加载的世界返回 `stale_handle`。在 `mob_ai` 调用之外返回 `unsupported`。 |
-| `blocks_write(world, box, states, flags)` | 按相同顺序设置框内的所有方块状态。 | `unsupported`。 |
+| `block_get(world, pos)` | 某个位置的方块状态，取自调用运行时的世界。在 `mob_ai` 的 `sense` 中是本游戏刻任何实体移动之前的状态，在 `act` 中是该生物回合开始时的状态，包含之前的回合所做的更改。世界上方和下方是 `minecraft:void_air`。 | 其他世界或调用区域之外的位置返回 `out_of_region`。所在区块未完全加载时返回 `not_found`。未加载的世界返回 `stale_handle`。在权限提供者的调用中返回 `wrong_phase`。 |
+| `block_set(world, pos, state, flags)` | 在调用成功之后设置某个位置的方块状态，与原版的 `setBlock` 使用 `flags` 时相同。参见[方块何时被设置](#when-blocks-are-set)。 | 位置在世界上方或下方、状态不存在或标志未知时返回 `bad_argument`。其他世界或调用区域之外的位置返回 `out_of_region`。所在区块未完全加载时返回 `not_found`。一次调用（包括其服务）超过 32,768 个方块时返回 `budget_exceeded`。未加载的世界返回 `stale_handle`。在 `mob_ai` 调用或权限提供者的调用中返回 `wrong_phase`。 |
+| `blocks_read(world, box)` | 某个 `BlockBox` 内的所有方块状态（包括两个角），以小端序 `u32` 按先 Y、再 Z、再 X 的顺序排列，X 变化最快。最多 4,096 个方块，例如 16×16×16 的立方体。每个方块与 `block_get` 读取的相同。 | 超过 4,096 个方块或某条边方向颠倒时返回 `bad_argument`。其他世界或框延伸到调用区域之外的区块时返回 `out_of_region`。框内某个区块未完全加载时返回 `not_found`，不读取任何内容。未加载的世界返回 `stale_handle`。在权限提供者的调用中返回 `wrong_phase`。 |
+| `blocks_write(world, box, states, flags)` | 按相同顺序设置框内的所有方块状态，每个方块的设置方式与 `block_set` 相同。最多 4,096 个方块。 | 超过 4,096 个方块、某条边方向颠倒或状态不是每个方块 4 字节时返回 `bad_argument`。`block_set` 对其中任一方块会给出的拒绝都会拒绝整个框，什么都不会设置。 |
 | `block_entity_nbt_read(world, pos)` | 方块实体的 NBT，与 `/data get block` 显示的相同。 | `unsupported`。 |
 | `block_entity_nbt_merge(world, pos, nbt)` | 将 NBT 合并到方块实体中，与 `/data merge block` 相同，并发送给客户端。 | `unsupported`。 |
+
+## 方块何时被设置 {#when-blocks-are-set}
+
+调用的写入不会在调用运行时设置。宿主在调用发出每个写入时检查它，并把它与调用一起保留。只有成功的调用才会设置它的方块：返回错误、发生故障或超时的调用一个也不设置，而同一步骤中在它之前的调用仍会设置自己的方块。
+
+方块在发起调用的步骤结束时设置。一个步骤是一条命令、一个数据包及其引发的事件、一次补全建议的回复、一名玩家离开，或一个方块或实体的一次刻。一刻为玩家运行的加入、`tick_start`、消息和任务合起来是一个步骤，所以一个任务看不到同一刻到期的另一个任务设置的方块。方块按调用发出写入的顺序设置，排在该步骤此前已排队的内容之后。设置方块所引发的内容随后逐轮进行：邻居更新、方块回调，以及它们发出的写入。超过 512 轮的链在那里停止，服务器会记录跳过了多少个方块。设置方块和它引发的回调各占一轮，所以如果回调设置的方块会再次引发该回调，它大约重复 256 次。
+
+因此，调用本身和同一步骤中在它之后运行的处理函数都读不到它的写入：紧接在 `block_set` 之后的 `block_get` 返回旧状态。宿主无法在写入设置之前展示它，因为 `setBlock` 留下的结果可能与请求的状态不同。在空中设置的沙子会落下，下方没有东西的火把会掉落，方块的 `onPlace` 也可能改变它。只在调用成功之后才设置方块，也意味着中途失败的调用会让世界保持原样。
 
 ## 区块 {#chunks}
 
@@ -68,6 +76,6 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `chunk_at(world, chunk_x, chunk_z)` | 某个区块坐标处的区块，用于读取其 NBT。 | `unsupported`。 |
 | `chunk_nbt_read(chunk)` | 区块按 Anvil 格式保存的 NBT，放在临时缓冲区中，供 `scratch_read` 读取。 | `unsupported`。 |
 
-宿主尚未实现：`world_play_sound`、`world_particles`、`world_create`、`world_unload`、`block_set`、`blocks_write`、`block_entity_nbt_read`、`block_entity_nbt_merge`、`chunk_section_read`、`chunk_section_write`、`chunk_at`、`chunk_nbt_read`。它们返回 `unsupported`。
+宿主尚未实现：`world_play_sound`、`world_particles`、`world_create`、`world_unload`、`block_entity_nbt_read`、`block_entity_nbt_merge`、`chunk_section_read`、`chunk_section_write`、`chunk_at`、`chunk_nbt_read`。它们返回 `unsupported`。
 
 参考文档（英文）：[world](../../../../../docs/plugins/api/world.md)、[block](../../../../../docs/plugins/api/block.md)。

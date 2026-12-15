@@ -1,0 +1,252 @@
+/// Checks that a chain of a custom block's `neighbor` callbacks and the blocks they set stops at
+/// the level queue's generation limit (CAL-2200), natively and on Wasmtime. An echo's `neighbor`
+/// turns the block east of it from air to stone or back, which tells it again: a generation for
+/// the callback, and one for the block it set. Set off by a block set beside it, the callbacks
+/// come at generations 0, 2, ... 512, 257 of them, and the last one's block, at 513, is skipped.
+/// Set off by a `tab_complete` handler's `block_set`, the blocks come at 0, 2, ... 512 and the
+/// callbacks at 1, 3, ... 511, 256 of them, and the callback the last block sets off is skipped.
+/// Each chain logs one line for what it skipped, each callback sees the block as the one before it
+/// left it, and the server ticks on with nothing left queued.
+module test.plugin_block_echo
+
+import plugin.abi_v1.{REGISTRY_BLOCK}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.registries.{Def}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate}
+import protocol.play.{ServerboundCommandSuggestion}
+import protocol.state.{State}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, current_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data_for, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+
+const ID: str = "echo"
+const CAPABILITIES: str = "\"events\", \"registries\", \"world_write\""
+// `minecraft:stone`'s state, which the plugin sets as a number.
+const STONE: u32 = 1
+
+const ECHO: str = #"
+import calcite.{AbiError, BlockNeighborCall, BlockPos, LOG_LEVEL_INFO, RegionCtx, World}
+import calcite.attrs.{block, on, plugin}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "echo", name: "Echo", version: "1.0.0")
+pub struct Echo {
+    echo: EchoBlock
+    asked: Asked
+}
+
+// Told of a change beside it, it turns the block east of it, which tells it again.
+@block("echo:echo", template: "minecraft:stone", on_neighbor: "echo_neighbor")
+pub struct EchoBlock {}
+
+// Sets the block east of `x`, `y`, `z` to stone where it's air and to air where it isn't: what
+// it was.
+fn turn(ctx: RegionCtx, world: World, x: i32, y: i32, z: i32) -> u32 ! AbiError {
+    let east = BlockPos { x: x + 1, y: y, z: z }
+    let was = try ctx.block_get(world, east)
+    try ctx.block_set(world, east, if was == 0 { 1u32 } else { 0u32 }, 3u32)
+    return was
+}
+
+fn echo_neighbor(ctx: RegionCtx, call: BlockNeighborCall) -> u32 ! AbiError {
+    let was = try turn(ctx, World { raw: call.world }, call.x, call.y, call.z)
+    try ctx.log(LOG_LEVEL_INFO, "echo {was}")
+    return 0
+}
+
+// Asking for the suggestions of `echo X Y Z` turns the block east of X, Y, Z, as an echo there
+// would.
+@on("tab_complete")
+pub fn asked(ctx: RegionCtx, e: Event) ! AbiError {
+    let t = e.fields.find(String("command")) else return
+    let typed = match t {
+        Tag.String(s) => s.copy(),
+        _ => return,
+    }
+    let words = typed.split_whitespace()
+    if words.len() != 4 or words[0] != "echo" { return }
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let was = try turn(ctx, world, i32.parse(words[1].copy()) ?? 0, i32.parse(words[2].copy()) ?? 0, i32.parse(words[3].copy()) ?? 0)
+    try ctx.log(LOG_LEVEL_INFO, "asked {was}")
+}
+"#
+
+fn check(okay: bool, reason: String) {
+    if not okay {
+        panic(reason)
+    }
+}
+
+fn wasmtime() -> bool {
+    var notes = List<String>()
+    return match locate(none, true, join(current_dir()!, "cache"), mut notes) {
+        ok(_) => true,
+        err(_) => {
+            if variable("CI") != none { panic("missing Wasmtime") }
+            false
+        },
+    }
+}
+
+// A host for the plugin in `dir`, loaded before the packs, as the server loads one, so its block
+// is numbered after vanilla's.
+fn host_for(dir: String, wasm: bool) -> PluginHost {
+    var settings = Settings {
+        dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"),
+        trusted: [String(ID)], fault_limit: 3,
+    }
+    settings.budgets.tick_ms = 5000
+    if wasm {
+        settings.wasm = some(WasmConfig { allow_download: true })
+    }
+    var host = PluginHost.before_packs(settings)
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+fn state_of(host: PluginHost, name: str) -> u32 {
+    let e = host.bindings.custom.value.named(REGISTRY_BLOCK, String(name)) else panic("no {name}")
+    let Def.Block(b) = e.def else panic("{name} isn't a block")
+    return b.first_state + b.default_offset
+}
+
+// What the plugin logged since the host was last asked. A fault fails the test.
+fn lines(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    let d = mut rig.server.driver else panic("no plugins")
+    for n in d.host.take_notices() {
+        if let Notice.Log(id, _, text) = n {
+            if id == ID { out.push(text.copy()) }
+        }
+        if let Notice.Faulted(f) = n {
+            if f.plugin == ID { panic("{f.handler} {f.kind.name()}: {f.message}") }
+        }
+    }
+    return out
+}
+
+// The server's lines about what a chain skipped, since it was last asked.
+fn skips(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    for e in rig.server.take_logs() {
+        if e.message.starts_with("Skipped ") { out.push(e.message.copy()) }
+    }
+    return out
+}
+
+// The `n` lines `got` from the echo's callbacks, each with the block it found east of it, which
+// the one before it turned, the first finding `first`.
+fn echoed(got: List<String>, n: usize, first: u32, what: str) {
+    check(got.len() == n, "{what}: {got.len()} lines, not {n}")
+    let other = if first == 0 { STONE } else { 0u32 }
+    for i in 0..n {
+        let was = if i % 2 == 0 { first } else { other }
+        check(got[i] == "echo {was}", "{what}: line {i} is {got[i]}, not echo {was}")
+    }
+}
+
+// The two chains on a live server with Steve on it, the echo at 4, -60, 4.
+fn live(v: Vanilla, dir: String, host: own PluginHost, echo: u32) {
+    let net = Net.new()!
+    var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 0"] {
+        rig.console(String(c))
+    }
+    rig.tick_n(20)
+    let steve = rig.join(String("Steve"))
+    rig.tick_n(5)
+    rig.console(String("setblock 30 -60 30 minecraft:stone"))
+    check(rig.server.block_state_for_test(0, 30, -60, 30) == STONE, String("stone isn't state 1"))
+    check(rig.server.set_block_for_test(0, 4, -60, 4, echo), String("the echo wasn't set"))
+    check(lines(mut rig).is_empty(), String("the echo's callbacks ran as it was set"))
+    _ = skips(mut rig)
+
+    // A block set beside it: 257 callbacks, each finding the block the one before it turned, and
+    // the last one's block skipped.
+    check(rig.server.set_block_for_test(0, 5, -60, 4, STONE), String("the stone beside the echo wasn't set"))
+    echoed(lines(mut rig), 257, STONE, "a block set beside it")
+    let sets = skips(mut rig)
+    check(sets.len() == 1 and sets[0] == "Skipped 1 blocks plugins set in minecraft:overworld: each came at the end of a chain of more than 512 plugin callbacks and blocks set", "a block set beside it skipped {sets}")
+    check(rig.server.block_state_for_test(0, 5, -60, 4) == STONE, String("256 turns didn't leave stone"))
+
+    // A `tab_complete` handler's block: 257 blocks, its own first, and 256 callbacks, the one
+    // the last block sets off skipped.
+    rig.send(steve, packet(ServerboundCommandSuggestion { request: 1, command: String("/echo 4 -60 4") }, State.Play))
+    rig.tick()
+    let got = lines(mut rig)
+    check(not got.is_empty() and got[0] == "asked {STONE}", "the handler: {got}")
+    var after = List<String>()
+    for i in 1..got.len() {
+        after.push(got[i].copy())
+    }
+    echoed(after, 256, 0u32, "a handler's block beside it")
+    let calls = skips(mut rig)
+    check(calls.len() == 1 and calls[0] == "Skipped 1 plugin callbacks in minecraft:overworld: each was set off by a chain of more than 512 plugin callbacks and blocks set", "a handler's block skipped {calls}")
+    check(rig.server.block_state_for_test(0, 5, -60, 4) == 0u32, String("257 turns didn't leave air"))
+
+    // Nothing more comes of either, and the server ticks on.
+    let time = rig.game_time()
+    rig.tick_n(10)
+    check(lines(mut rig).is_empty() and skips(mut rig).is_empty(), String("the chains went on"))
+    check(rig.game_time() >= time + 10, String("the server stopped ticking"))
+    check(rig.server.queue_left == 0, "{rig.server.queue_left} entries left queued")
+    stopped(mut rig)
+}
+
+fn exercise(dir: String, runtime: String) {
+    let wasm = runtime == "wasm"
+    if wasm and not wasmtime() {
+        println("no Wasmtime sidecar, skipping live WASM")
+        return
+    }
+    let (v, host) = load_vanilla_data_for(host_for(dir.copy(), wasm))
+    check(host.plugins[0].runtime == runtime, "echo isn't on {runtime}")
+    let echo = state_of(host, "echo:echo")
+    live(v, dir, host, echo)
+    println("{runtime}: a chain of neighbor callbacks and blocks set, started by a block set and by a handler's write, stopped at 512 generations with one line each")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_ECHO_DIR") {
+        exercise(dir, variable("CALCITE_ECHO_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_ECHO_FIXTURES")
+    let publish = "CALCITE_BUILD_ECHO_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            check(build_plugin(dir.copy(), ID, String(ECHO), CAPABILITIES, runtime == "wasm"), String("building echo needs calx"))
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+            remove_dir_all(dir)!
+            continue
+        }
+        // Native libraries stay mapped till the process that loaded them exits, which on Windows
+        // keeps their files.
+        let child = Command.new(current_exe()).arg("plugin_block_echo").env("CALCITE_ECHO_DIR", dir.copy()).env("CALCITE_ECHO_RUNTIME", String(runtime)).output()!
+        check(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        print(child.text())
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

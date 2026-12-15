@@ -67,7 +67,7 @@ import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
 import plugin.host.{NetCall, NetSubject, Post}
 import plugin.host.{InventoryChange, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, player_slot_id}
-import plugin.host.{EntityDraws, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, mob_handle}
+import plugin.host.{BlockWrite, EntityDraws, LentWorlds, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, mob_handle}
 import plugin.abi_v1.{BlockBox}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
 import plugin.isolation.{Clocked}
@@ -149,12 +149,12 @@ import server.entity_io.{DecodedEntityChunk, EntityDone, EntityJobs, decode_enti
 import server.entity_regions.{EntityRegions}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{StoreEvent, journal_kept_unflushed, plugin_pack_source, restart_stores}
-import server.i18n.{log_queue_too_deep}
+import server.i18n.{log_queue_too_deep, log_sets_too_deep}
 import plugin.abi_v1.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, CALL_KIND_CALLBACK, EntityInteractCall, EntityTickCall, REGISTRY_BLOCK}
 import plugin.callbacks.{delay_of, handled as answered_handled}
 import plugin.stats.{SLOT_CALLBACK}
 import world.callbacks.{BLOCK_BREAK, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_USE, BlockAsk, ENTITY_INTERACT, ENTITY_TICK, EntityAsk}
-import world.level_queue.{MAX_GENERATION, QueueEntry as LevelEntry}
+import world.level_queue.{MAX_GENERATION, PluginBlock, QueueEntry as LevelEntry}
 import server.suppressed.{Suppressed}
 import server.crash_keeper.{Flush, Keep}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
@@ -1387,8 +1387,74 @@ unsafe fn level_at(addr: u64) -> Box<Level> {
     return unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
 }
 
+// Every world's level, which a region call other than `mob_ai`'s reads the blocks of, and checks
+// the blocks it sets against, where they are (CAL-2200): the address of the first in the
+// network's list of levels and how many there are. As with `LentLevel`, it's only in a call's
+// bindings while the network method that bound it runs, on the tick thread, where nothing adds a
+// level or takes one out, and the call only reads: the blocks it sets wait until it returns.
+struct LentLevels {
+    at: u64
+    count: usize
+}
+
+impl LentLevels {
+    // The levels of `levels`, for the calls made before `levels` next changes.
+    fn of(levels: List<Level>) -> LentLevels {
+        return LentLevels { at: unsafe { u64(levels.as_ptr().addr()) }, count: levels.len() }
+    }
+
+    // World `dim`'s level, none for no such world.
+    fn level(self, dim: usize) -> LentLevel? {
+        if dim >= self.count { return none }
+        let cell: [u64; 1] = [self.at]
+        return some(LentLevel { at: unsafe { u64(cell.as_ptr().cast<*const Level>().read().add(dim).addr()) } })
+    }
+}
+
+impl LentWorlds for LentLevels {
+    fn state(self, dim: usize, x: i32, y: i32, z: i32) -> u32? {
+        let lent = self.level(dim) else return none
+        return lent.state(x, y, z)
+    }
+
+    fn read(self, dim: usize, box: BlockBox, out: mut List<u8>) -> bool {
+        let lent = self.level(dim) else return false
+        return lent.read(box, mut out)
+    }
+
+    fn top(self, dim: usize, kind: i32, x: i32, z: i32) -> i32? {
+        let lent = self.level(dim) else return none
+        return lent.top(kind, x, z)
+    }
+
+    fn height(self, dim: usize) -> (i32, i32)? {
+        let lent = self.level(dim) else return none
+        let level = unsafe { level_at(lent.at) }
+        let height = level.value.build_height()
+        unsafe { _ = level.into_ptr() }
+        return some(height)
+    }
+
+    fn full(self, dim: usize, cx: i32, cz: i32) -> bool {
+        let lent = self.level(dim) else return false
+        let level = unsafe { level_at(lent.at) }
+        let full = level.value.full(ChunkPos { x: cx, z: cz })
+        unsafe { _ = level.into_ptr() }
+        return full
+    }
+
+    fn states(self, dim: usize) -> u32 {
+        let lent = self.level(dim) else return 0
+        let level = unsafe { level_at(lent.at) }
+        let total = level.value.state_total()
+        unsafe { _ = level.into_ptr() }
+        return total
+    }
+}
+
 fn unbind_mob_ai(host: mut PluginHost) {
     host.bindings.blocks = none
+    host.bindings.levels = none
     host.bindings.mob = none
     host.bindings.region = 0
     host.bindings.region_world = 0
@@ -22316,6 +22382,7 @@ impl Network {
         let worlds = if services { view.worlds.copy() } else { self.plugin_worlds() }
         if let d = mut self.driver {
             d.host.bindings.worlds = some(Shared(worlds))
+            d.host.bindings.levels = some(LentLevels.of(self.levels))
             d.host.bindings.owners = snapshot
             if net {
                 self.net_tick_started = true
@@ -22341,6 +22408,7 @@ impl Network {
             d.host.bindings.inventories = none
             d.host.bindings.owners = none
             d.host.bindings.worlds = none
+            d.host.bindings.levels = none
             d.host.bindings.online = none
             d.host.bindings.profiles = none
             pending = d.host.player_changes.copy()
@@ -22349,7 +22417,12 @@ impl Network {
         for (joined_at, m) in said {
             self.broadcast_system(m.copy(), Look.Quiet, some(joined_at))
         }
+        // The phase's joins, `tick_start`, mail and tasks are one step: what its calls queued, as
+        // it ends, ahead of the callbacks its player changes queue, as they come after the calls
+        // (CAL-2200, D2372).
+        self.queue_plugin_writes()
         self.apply_player_changes(pending, slots)
+        self.drain_between()
     }
 
     fn invoke_command(mut self, call: PluginCall, suggesting: bool) -> CommandResult? {
@@ -22387,6 +22460,7 @@ impl Network {
         var spawns = List<SpawnOrder>()
         if let d = mut self.driver {
             d.host.bindings.worlds = some(Shared(view.worlds.copy()))
+            d.host.bindings.levels = some(LentLevels.of(self.levels))
             d.host.bindings.owners = snapshot
             d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
             d.host.bindings.online = some(directory)
@@ -22416,10 +22490,13 @@ impl Network {
             drawn = d.host.bindings.draws.take()
             spawns = d.host.spawns.copy()
             d.host.spawns.clear()
+            d.host.bindings.levels = none
             pending = d.host.player_changes.copy()
             d.host.player_changes.clear()
         }
         self.give_back_draws(drawn)
+        // Set when the command ends, with what else it queued (CAL-2200, D2372).
+        self.queue_plugin_writes()
         self.apply_player_changes(pending, slots)
         self.spawned(spawns)
         return result
@@ -22634,10 +22711,15 @@ impl Network {
             dr.host.bindings.region_world = AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw
             dr.host.bindings.region = if let o = frame.owners { o.value.of(d, cx, cz) } else { GLOBAL }
             dr.host.bindings.blocks = some(lent)
+            // What it reads is its level, `blocks`; what it sets is checked against the levels
+            // (CAL-2200).
+            dr.host.bindings.levels = some(LentLevels.of(self.levels))
             let out = dr.host.call(usize(plugin), String("callback"), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_CALLBACK, handle, input, slot: SLOT_CALLBACK)
             if out.fault == none and out.status != none and out.code() >= 0 { answer = some(out.output.copy()) }
             unbind_mob_ai(mut dr.host)
         }
+        // What it set, at the generation of what it brings about, behind the rest (CAL-2200).
+        self.queue_plugin_writes()
         self.levels[d].queue.generation = outer
         return answer
     }
@@ -22647,17 +22729,24 @@ impl Network {
     // empty; then one line for what the generation limit skipped.
     fn drain_queue(mut self, d: usize) {
         if d >= self.levels.len() { return }
-        if self.levels[d].queue.is_empty() and self.levels[d].queue.skipped == 0 { return }
+        if not self.levels[d].queue.waiting() { return }
         loop {
             let q = self.levels[d].queue.pop() else break
             match q.entry {
                 LevelEntry.Callback(ask) => self.block_callback(d, ask, q.generation),
+                LevelEntry.Set(s) => self.plugin_set(d, s, q.generation),
             }
         }
         let skipped = self.levels[d].queue.take_skipped()
         if skipped > 0 {
             let dim = self.world.dims[d].id.to_string()
-            self.logs.push(Entry.warn("Skipped {skipped} plugin callbacks in {dim}: each was set off by a chain of more than {MAX_GENERATION} callbacks").calcite(Look.Words(log_queue_too_deep(self.locale, skipped, MAX_GENERATION, dim.copy()))))
+            self.logs.push(Entry.warn("Skipped {skipped} plugin callbacks in {dim}: each was set off by a chain of more than {MAX_GENERATION} plugin callbacks and blocks set").calcite(Look.Words(log_queue_too_deep(self.locale, skipped, MAX_GENERATION, dim.copy()))))
+        }
+        // The blocks plugins set past the limit, on a line of their own (CAL-2200).
+        let sets = self.levels[d].queue.take_skipped_sets()
+        if sets > 0 {
+            let dim = self.world.dims[d].id.to_string()
+            self.logs.push(Entry.warn("Skipped {sets} blocks plugins set in {dim}: each came at the end of a chain of more than {MAX_GENERATION} plugin callbacks and blocks set").calcite(Look.Words(log_sets_too_deep(self.locale, sets, MAX_GENERATION, dim.copy()))))
         }
     }
 
@@ -22669,7 +22758,7 @@ impl Network {
     // Whether a level's queue holds a call or a skip still to log (CAL-2160).
     fn any_queued(self) -> bool {
         for d in 0..self.levels.len() {
-            if not self.levels[d].queue.is_empty() or self.levels[d].queue.skipped > 0 { return true }
+            if self.levels[d].queue.waiting() { return true }
         }
         return false
     }
@@ -23324,6 +23413,7 @@ impl Network {
         var changed = false
         if let d = mut self.driver {
             d.host.bindings.worlds = some(Shared(worlds))
+            d.host.bindings.levels = some(LentLevels.of(self.levels))
             d.host.bindings.owners = snapshot
             d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
             d.host.bindings.online = some(directory.copy())
@@ -23341,6 +23431,7 @@ impl Network {
             d.host.bindings.profiles = none
             d.host.bindings.owners = none
             d.host.bindings.worlds = none
+            d.host.bindings.levels = none
             pending = d.host.player_changes.copy()
             d.host.player_changes.clear()
         }
@@ -23353,7 +23444,11 @@ impl Network {
             // Hide the handle again, retaining its records until the actual quit.
             self.publish_plugin_services(view)
         }
+        // The message is a step: what its handlers queued, as it ends, ahead of the callbacks its
+        // player changes queue, with the player still lent among the others (CAL-2200, D2372).
+        self.queue_plugin_writes()
         self.apply_player_changes(pending, slots, some(leaving))
+        self.drain_between()
         self.take_lent(mut con, lent)
         return (said, changed)
     }
@@ -23382,6 +23477,7 @@ impl Network {
             for p in directory.value {
                 if p.info.player != raw { continue }
                 d.host.bindings.worlds = some(worlds.copy())
+                d.host.bindings.levels = some(LentLevels.of(self.levels))
                 d.host.bindings.owners = snapshot
                 d.host.bindings.online = some(directory.copy())
                 d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
@@ -23395,12 +23491,15 @@ impl Network {
                 d.host.bindings.profiles = none
                 d.host.bindings.owners = none
                 d.host.bindings.worlds = none
+                d.host.bindings.levels = none
                 break
             }
             d.host.bindings.inventories = none
             pending = d.host.player_changes.copy()
             d.host.player_changes.clear()
         }
+        // Set as the packet or command it came in ends (CAL-2200, D2372).
+        self.queue_plugin_writes()
         self.apply_player_changes(pending, slots)
         return outcome
     }
@@ -23455,6 +23554,7 @@ impl Network {
                 fields.insert(String("drops"), Tag.List(rewards.items.copy()))
                 fields.insert(String("xp"), Tag.Int(rewards.xp))
                 d.host.bindings.worlds = some(worlds.copy())
+                d.host.bindings.levels = some(LentLevels.of(self.levels))
                 d.host.bindings.owners = snapshot
                 d.host.bindings.online = some(directory.copy())
                 d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
@@ -23469,10 +23569,13 @@ impl Network {
                 d.host.bindings.profiles = none
                 d.host.bindings.owners = none
                 d.host.bindings.worlds = none
+                d.host.bindings.levels = none
                 break
             }
             d.host.bindings.inventories = none
         }
+        // Queued before the break it fired for goes on, set as the packet ends (CAL-2200, D2372).
+        self.queue_plugin_writes()
         self.take_lent(mut con, lent)
         return outcome
     }
@@ -23617,9 +23720,51 @@ impl Network {
     }
 
     fn plugin_barrier(mut self) {
+        // Whatever a step left queued is drained before the barrier's work (CAL-2200).
+        self.queue_plugin_writes()
+        self.drain_between()
         if not self.has_plugin_services() { return }
         let world = self.plugin_snapshot()
         if let d = mut self.driver { d.host.barrier_services(world) }
+    }
+
+    // Queues the blocks plugins' region calls set, in the order the calls that set them returned,
+    // each in its world's level at the generation that level queues at now (CAL-2200, D2372). It
+    // runs as soon as the calls do, before anything else is queued, so the step's drain sets
+    // them first in first out with its callbacks, each as vanilla's `setBlock` sets one with its
+    // flags. Nothing waits with no plugin host.
+    fn queue_plugin_writes(mut self) {
+        var writes = List<BlockWrite>()
+        if let d = mut self.driver {
+            if d.host.block_writes.is_empty() { return }
+            writes = d.host.block_writes.copy()
+            d.host.block_writes.clear()
+        }
+        for w in writes {
+            let dim = usize(AbiHandle { raw: w.world }.index())
+            if dim >= self.levels.len() or AbiHandle.make(HANDLE_WORLD, u32.wrap(dim), 1).raw != w.world { continue }
+            self.levels[dim].queue.push(LevelEntry.Set(PluginBlock { x: w.x, y: w.y, z: w.z, state: w.state, flags: w.flags }))
+        }
+    }
+
+    // Sets the block `s` a plugin's call set in the level `d`, as the level's queue reaches it at
+    // `generation` (CAL-2200, D2372): as vanilla's `setBlock` sets one with its flags, what it
+    // sets off queued a generation on. As `setblock` sets one, the level's lent the world's maps
+    // and the random sequences, which what it leaves without support draws its drops from, and
+    // they go back where they were after it (CAL-2099); then what it dropped is made, its level
+    // events sent and its mobs told, as `heard_now` does.
+    fn plugin_set(mut self, d: usize, s: PluginBlock, generation: u32) {
+        let outer = self.levels[d].queue.generation
+        self.levels[d].queue.generation = generation + 1
+        self.refresh_entity_place(d)
+        let lent_maps = self.maps_acquire(d)
+        let previous = self.sequences_at
+        self.sequences_to(d)
+        _ = self.levels[d].set_block(s.x, s.y, s.z, s.state, s.flags)
+        self.maps_release(d, lent_maps)
+        self.restore_sequences(previous)
+        self.levels[d].queue.generation = outer
+        self.heard_now(d)
     }
 
     fn plugin_enabled(self, owner: usize) -> bool {
@@ -91390,6 +91535,9 @@ impl Network {
         self.connections[slot] = some(con)
         let (id, command) = asked else return
         self.answer_suggestion(slot, id, command)
+        // The answer is a step: what its suggestion and `tab_complete` calls queued, as it ends,
+        // between ticks or at the player's tick's end (CAL-2200, D2372).
+        self.drain_between()
     }
 
     // The answer to the request `id` for `command` of the player in `slot`, no more than 1000
@@ -111391,6 +111539,7 @@ impl Network {
         var by: u32? = none
         if let d = mut self.driver {
             d.host.bindings.worlds = some(Shared(worlds))
+            d.host.bindings.levels = some(LentLevels.of(self.levels))
             d.host.bindings.owners = snapshot
             d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
             d.host.bindings.online = some(directory.copy())
@@ -111414,7 +111563,10 @@ impl Network {
             d.host.bindings.profiles = none
             d.host.bindings.owners = none
             d.host.bindings.worlds = none
+            d.host.bindings.levels = none
         }
+        // Set as the packet ends (CAL-2200, D2372).
+        self.queue_plugin_writes()
         // The directory may have allocated the first entity handle of this life.
         con.player.plugin_entity = self.connections[slot].take()!.player.plugin_entity
         return by

@@ -38,7 +38,7 @@ import registry.builtin.{builtin_entries}
 import server.counters.{IdBlock, Seeds}
 import server.regions.{Owners}
 import server.users.{Profiles}
-import std.bytes.{u64_le}
+import std.bytes.{u32_le, u64_le}
 import std.crypto.{random_bytes}
 import std.random.{Random}
 import std.thread.{sleep}
@@ -281,6 +281,44 @@ impl MobCall {
 /// The most blocks `blocks_read` reads in one call, a 16 by 16 by 16 cube (CAL-1832).
 pub const MAX_BLOCKS_READ: i64 = 4096
 
+/// The most blocks one call sets, `block_set`'s and `blocks_write`'s together, its services'
+/// included: vanilla's `max_block_modifications` default, which caps a `/fill` (CAL-2200).
+pub const MAX_BLOCK_WRITES: usize = 32768
+
+// The effect bytes a block a call sets keeps until the server sets it.
+const BLOCK_WRITE_BYTES: usize = 32
+
+/// A block a region call set (CAL-2200): its world's handle, its position, the state and the
+/// `BLOCK_UPDATE_*` flags. The server sets it once the call has returned, and only if the call
+/// succeeded, as vanilla's `setBlock` sets one with those flags, in the order the calls set them.
+pub struct BlockWrite {
+    pub world: u64
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub state: u32
+    pub flags: i32
+}
+
+/// The levels of the server's worlds, by world index, which a region call reads where they are
+/// while it runs on the tick thread, as a `mob_ai` call reads its own (CAL-2200). Nothing changes
+/// them until the call returns: the blocks it sets wait until then.
+pub interface LentWorlds {
+    /// The block state at `x`, `y`, `z` of world `dim`, as `MobBlocks.state` reads it; none where
+    /// its chunk isn't full or there's no such world.
+    fn state(self, dim: usize, x: i32, y: i32, z: i32) -> u32?
+    /// The block states of `box` in world `dim`, as `MobBlocks.read` reads them.
+    fn read(self, dim: usize, box: BlockBox, out: mut List<u8>) -> bool
+    /// The height of a column of world `dim`, as `MobBlocks.top` reads it.
+    fn top(self, dim: usize, kind: i32, x: i32, z: i32) -> i32?
+    /// The lowest Y of world `dim` and one above its highest, none for no such world.
+    fn height(self, dim: usize) -> (i32, i32)?
+    /// Whether the chunk `cx`, `cz` of world `dim` is full.
+    fn full(self, dim: usize, cx: i32, cz: i32) -> bool
+    /// How many block states there are in world `dim`, vanilla's and any custom blocks'.
+    fn states(self, dim: usize) -> u32
+}
+
 /// What a `mob_ai` call reads of the blocks of its mob's world: the world's level itself, read
 /// where it is while the call runs, which nothing changes until the call returns. So every `sense`
 /// of a tick reads the blocks as they are before any entity moves, and an `act` as they are as its
@@ -457,6 +495,9 @@ pub struct Effects {
     /// The IDs and seeds lent to the call as its last spawn left them, none where it spawned
     /// nothing (CAL-1592).
     pub draws: EntityDraws? = none
+    /// The blocks the call set, its services' after its own as each returned, in call order
+    /// (CAL-2200).
+    pub blocks: List<BlockWrite> = List<BlockWrite>()
 }
 
 fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
@@ -785,6 +826,10 @@ pub struct Bindings {
     /// The entity IDs and seeds the call's world lent it, in a call that may spawn entities
     /// (CAL-1592).
     pub draws: EntityDraws? = none
+    /// The worlds' levels, which region calls set the blocks of, and other than `mob_ai`'s and
+    /// callbacks' read them, while the server that bound them is in the middle of the tick on its
+    /// own thread (CAL-2200).
+    pub levels: dyn LentWorlds? = none
     /// The address of the loader's `ClockTape`, which records or forces what the clock decides of
     /// calls on the tick budget, or 0 for none (CAL-1737).
     pub clocks: u64 = 0
@@ -993,6 +1038,14 @@ impl CoreState {
         return true
     }
 
+    // `bytes` more for an effect whose overhead the call already reserved, as each block it sets
+    // after its first (CAL-2200).
+    fn reserve_more(mut self, bytes: usize) -> bool {
+        if bytes > self.effect_left { return false }
+        self.effect_left -= bytes
+        return true
+    }
+
     fn event(self) -> EventCall? {
         let b = self.bindings else return none
         return b.event.copy()
@@ -1191,6 +1244,7 @@ fn weigh(r: Routed) -> usize {
 // A service's or `mob_ai` layer's effects, after the caller's own so far. Its player changes stay
 // its plugin's. A service gets no event, packet or command of its caller's, so it has none of
 // those effects, and gives no mob orders; a layer's are queued as the caller's own (CAL-1800).
+// The blocks it set are set after the caller's so far (CAL-2200).
 fn absorb(into: mut Effects, from: Routed) {
     let at = into.players.len()
     for (slot, change) in from.players {
@@ -1198,6 +1252,7 @@ fn absorb(into: mut Effects, from: Routed) {
     }
     into.inventory.extend(from.effects.inventory)
     into.posts.extend(from.effects.posts)
+    into.blocks.extend(from.effects.blocks)
     if from.effects.invalidate { into.invalidate = true }
     for o in from.effects.orders { queue_order(mut into.orders, o.copy()) }
 }
@@ -1528,6 +1583,40 @@ impl CoreHost {
         return found
     }
 
+    // Keeps the blocks of `box` the call set, to `states` in Y, then Z, then X order, with `flags`,
+    // for the server to set once the call returns, if it succeeded (CAL-2200); a write that
+    // `write_status` refuses, or that takes the call past `MAX_BLOCK_WRITES` or its effect bytes,
+    // keeps nothing. The call's blocks cost `BLOCK_WRITE_BYTES` each and one `EFFECT_OVERHEAD`
+    // for them all, so `MAX_BLOCK_WRITES` set one at a time fit as they do in boxes.
+    fn keep_writes(self, world: AbiHandle, box: BlockBox, states: List<u32>, flags: u32) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        var status = STATUS_UNSUPPORTED
+        if let b = s.value.bindings { status = write_status(b, world, box, states) }
+        if status != STATUS_OK {
+            unsafe { _ = s.into_ptr() }
+            return status
+        }
+        var e = s.value.changes()
+        if e.value.blocks.len() + states.len() > MAX_BLOCK_WRITES {
+            return leave(s, e, STATUS_BUDGET_EXCEEDED)
+        }
+        let bytes = states.len() * BLOCK_WRITE_BYTES
+        let reserved = if e.value.blocks.is_empty() { s.value.reserve(bytes) } else { s.value.reserve_more(bytes) }
+        if not reserved {
+            return leave(s, e, STATUS_BUDGET_EXCEEDED)
+        }
+        var i: usize = 0
+        for y in box.min_y..=box.max_y {
+            for z in box.min_z..=box.max_z {
+                for x in box.min_x..=box.max_x {
+                    e.value.blocks.push(BlockWrite { world: world.raw, x: x, y: y, z: z, state: states[i], flags: i32.wrap(flags) })
+                    i += 1
+                }
+            }
+        }
+        return leave(s, e, STATUS_OK)
+    }
+
     // Queues `order` for the mob `entity`, which must be the one a `mob_ai` `act` is for, if it's
     // `valid`, in place of an earlier one of its kind, counting `extra` bytes more against the
     // call's effects; a call outside `mob_ai` gets `outside`.
@@ -1609,7 +1698,7 @@ impl CoreHost {
         let cost = weigh(routed)
         if cost > 0 {
             var st = unsafe { state_at(self.state) }
-            if not st.value.reserve(cost) {
+            if too_many_blocks(mut st, routed) or not st.value.reserve(cost) {
                 unsafe { _ = st.into_ptr() }
                 var back = unsafe { services_at(at) }
                 back.value.rewind(token, mark)
@@ -1760,14 +1849,16 @@ fn spawn_checked(b: Bindings, world: AbiHandle, kind: AbiHandle, at: Vec3, nbt: 
 }
 
 // What a read of the blocks of `box` in `world` gets before it reads them, in a call with the
-// bindings `b`: `unsupported` outside a `mob_ai` call or a callback, which lend the level read
-// (CAL-2160); `stale_handle` for a world that isn't one;
+// bindings `b`: `wrong_phase` in a permission vote, which is lent no level as the command tree's
+// refresh asks for it; `unsupported` where no level is lent to the call, a `mob_ai` call's or a
+// callback's own (CAL-2160) or, in another region call, the worlds' (CAL-2200); `stale_handle`
+// for a world that isn't one;
 // `out_of_region` in another world or where a chunk the box is in is outside the call's region;
 // `bad_argument` for a box with a side the wrong way round or more than `MAX_BLOCKS_READ` blocks;
 // else `ok`, as `entities_in_box` checks a box (CAL-1832).
-fn mob_block_status(b: Bindings, world: AbiHandle, box: BlockBox) -> i32 {
-    if b.blocks == none { return STATUS_UNSUPPORTED }
+fn block_status(b: Bindings, world: AbiHandle, box: BlockBox) -> i32 {
     if b.subject != none { return STATUS_WRONG_PHASE }
+    if b.blocks == none and b.levels == none { return STATUS_UNSUPPORTED }
     let worlds = b.worlds.copy() else return STATUS_WRONG_PHASE
     let dim = usize(world.index())
     if dim >= worlds.value.len() or worlds.value[dim].0 != world.raw { return STATUS_STALE_HANDLE }
@@ -1782,6 +1873,43 @@ fn mob_block_status(b: Bindings, world: AbiHandle, box: BlockBox) -> i32 {
         }
     }
     return STATUS_OK
+}
+
+// What a write of `states` to the blocks of `box` in `world` gets before the call keeps it, in a
+// call with the bindings `b` (CAL-2200): `wrong_phase` in a `mob_ai` call, whose blocks only read;
+// what `block_status` gives a read of the box; then `bad_argument` for a box reaching above or
+// below the world or a state that isn't one; `not_found` where a chunk the box is in isn't full;
+// else `ok`.
+fn write_status(b: Bindings, world: AbiHandle, box: BlockBox, states: List<u32>) -> i32 {
+    if b.mob != none { return STATUS_WRONG_PHASE }
+    let status = block_status(b, world, box)
+    if status != STATUS_OK { return status }
+    let dim = usize(world.index())
+    if let levels = b.levels {
+        let (low, high) = levels.height(dim) else return STATUS_STALE_HANDLE
+        if box.min_y < low or box.max_y >= high { return STATUS_BAD_ARGUMENT }
+        let known = levels.states(dim)
+        for state in states {
+            if state >= known { return STATUS_BAD_ARGUMENT }
+        }
+        for cx in box.min_x >> 4..=box.max_x >> 4 {
+            for cz in box.min_z >> 4..=box.max_z >> 4 {
+                if not levels.full(dim, cx, cz) { return STATUS_NOT_FOUND }
+            }
+        }
+        return STATUS_OK
+    }
+    return STATUS_UNSUPPORTED
+}
+
+// Whether the blocks a service's call set would take the blocks the call `st` keeps past
+// `MAX_BLOCK_WRITES` (CAL-2200).
+fn too_many_blocks(st: mut Box<CoreState>, routed: Routed) -> bool {
+    if routed.effects.blocks.is_empty() { return false }
+    let e = st.value.changes()
+    let over = e.value.blocks.len() + routed.effects.blocks.len() > MAX_BLOCK_WRITES
+    unsafe { _ = e.into_ptr() }
+    return over
 }
 
 impl HostV1 for CoreHost {
@@ -2377,19 +2505,24 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
-    // Only `mob_ai` calls read blocks, in their own region, from the level as it is while the
-    // call runs; a chunk that isn't full reads as `not_found` (CAL-1832).
+    // Region calls read blocks in their own region, from the level as it is while the call runs:
+    // a `mob_ai` call its mob's, another its world's (CAL-1832, CAL-2200). Not what the call set,
+    // which waits until it returns. A chunk that isn't full reads as `not_found`.
     fn block_get(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, out: mut u32) -> i32 {
         let s = unsafe { state_at(self.state) }
         var status = STATUS_UNSUPPORTED
         if let b = s.value.bindings {
-            status = mob_block_status(b, world, BlockBox { min_x: pos.x, min_y: pos.y, min_z: pos.z, max_x: pos.x, max_y: pos.y, max_z: pos.z })
+            status = block_status(b, world, BlockBox { min_x: pos.x, min_y: pos.y, min_z: pos.z, max_x: pos.x, max_y: pos.y, max_z: pos.z })
             if status == STATUS_OK {
+                var found: u32? = none
                 if let blocks = b.blocks {
-                    match blocks.state(pos.x, pos.y, pos.z) {
-                        some(state) => out = state,
-                        none => status = STATUS_NOT_FOUND,
-                    }
+                    found = blocks.state(pos.x, pos.y, pos.z)
+                } else if let levels = b.levels {
+                    found = levels.state(usize(world.index()), pos.x, pos.y, pos.z)
+                }
+                match found {
+                    some(state) => out = state,
+                    none => status = STATUS_NOT_FOUND,
                 }
             }
         }
@@ -2401,16 +2534,43 @@ impl HostV1 for CoreHost {
         let s = unsafe { state_at(self.state) }
         var status = STATUS_UNSUPPORTED
         if let b = s.value.bindings {
-            status = mob_block_status(b, world, box)
+            status = block_status(b, world, box)
             if status == STATUS_OK {
+                out.clear()
+                var whole = false
                 if let blocks = b.blocks {
-                    out.clear()
-                    if not blocks.read(box, mut out) { status = STATUS_NOT_FOUND }
+                    whole = blocks.read(box, mut out)
+                } else if let levels = b.levels {
+                    whole = levels.read(usize(world.index()), box, mut out)
                 }
+                if not whole { status = STATUS_NOT_FOUND }
             }
         }
         unsafe { _ = s.into_ptr() }
         return status
+    }
+
+    // A region call sets blocks in its own region, but not until it returns, and only if it
+    // succeeded; the server then sets each as vanilla's `setBlock` does, in the order the calls
+    // set them (CAL-2200).
+    fn block_set(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, state: u32, flags: u32) -> i32 {
+        return self.keep_writes(world, BlockBox { min_x: pos.x, min_y: pos.y, min_z: pos.z, max_x: pos.x, max_y: pos.y, max_z: pos.z }, [state], flags)
+    }
+
+    // A box's blocks are set as `block_set` sets each, in Y, then Z, then X order.
+    fn blocks_write(mut self, ctx: CtxToken, world: AbiHandle, box: BlockBox, states: List<u8>, flags: u32) -> i32 {
+        if box.min_x > box.max_x or box.min_y > box.max_y or box.min_z > box.max_z { return STATUS_BAD_ARGUMENT }
+        let (dx, dy, dz) = (i64(box.max_x) - i64(box.min_x) + 1, i64(box.max_y) - i64(box.min_y) + 1, i64(box.max_z) - i64(box.min_z) + 1)
+        if dx > MAX_BLOCKS_READ or dy > MAX_BLOCKS_READ or dz > MAX_BLOCKS_READ or dx * dy * dz > MAX_BLOCKS_READ { return STATUS_BAD_ARGUMENT }
+        if i64.wrap(states.len()) != dx * dy * dz * 4 { return STATUS_BAD_ARGUMENT }
+        var each = List<u32>()
+        each.reserve(states.len() / 4)
+        var at: usize = 0
+        while at < states.len() {
+            each.push(u32_le(states, at))
+            at += 4
+        }
+        return self.keep_writes(world, box, each, flags)
     }
 
     // A world's chunks keep four of vanilla's heightmaps; the two a chunk has while it generates
@@ -2419,16 +2579,20 @@ impl HostV1 for CoreHost {
         let s = unsafe { state_at(self.state) }
         var status = STATUS_UNSUPPORTED
         if let b = s.value.bindings {
-            status = mob_block_status(b, world, BlockBox { min_x: x, min_y: 0, min_z: z, max_x: x, max_y: 0, max_z: z })
+            status = block_status(b, world, BlockBox { min_x: x, min_y: 0, min_z: z, max_x: x, max_y: 0, max_z: z })
             if status == STATUS_OK and (heightmap == HEIGHTMAP_WORLD_SURFACE_WG or heightmap == HEIGHTMAP_OCEAN_FLOOR_WG) {
                 status = STATUS_BAD_ARGUMENT
             }
             if status == STATUS_OK {
+                var found: i32? = none
                 if let blocks = b.blocks {
-                    match blocks.top(i32.wrap(heightmap), x, z) {
-                        some(top) => out = top,
-                        none => status = STATUS_NOT_FOUND,
-                    }
+                    found = blocks.top(i32.wrap(heightmap), x, z)
+                } else if let levels = b.levels {
+                    found = levels.top(usize(world.index()), i32.wrap(heightmap), x, z)
+                }
+                match found {
+                    some(top) => out = top,
+                    none => status = STATUS_NOT_FOUND,
                 }
             }
         }
@@ -3236,7 +3400,7 @@ impl HostV1 for CoreHost {
                     let cost = weigh(routed)
                     if cost > 0 {
                         var st = unsafe { state_at(self.state) }
-                        if not st.value.reserve(cost) {
+                        if too_many_blocks(mut st, routed) or not st.value.reserve(cost) {
                             unsafe { _ = st.into_ptr() }
                             var back = unsafe { services_at(at) }
                             back.value.rewind(token, mark)

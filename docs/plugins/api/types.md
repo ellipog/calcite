@@ -92,6 +92,9 @@ How a block change is applied, as vanilla's `setBlock` flags. The usual value is
 | `known_shape` | 16 | Skip neighbor shape updates. |
 | `suppress_drops` | 32 | Drop nothing from a block that is replaced. |
 | `move_by_piston` | 64 | The block is being moved by a piston. |
+| `skip_shape_update_on_wire` | 128 | Skip redstone wire's shape updates around the block. |
+| `skip_block_entity_sideeffects` | 256 | The block entity taken away does nothing as it goes: a container doesn't drop what it holds. |
+| `skip_on_place` | 512 | Don't run the new block's `onPlace`. |
 
 ### Priority
 

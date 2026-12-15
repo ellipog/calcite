@@ -205,6 +205,9 @@ extern "C" {
 #define CALCITE_V1_BLOCK_UPDATE_KNOWN_SHAPE 16u
 #define CALCITE_V1_BLOCK_UPDATE_SUPPRESS_DROPS 32u
 #define CALCITE_V1_BLOCK_UPDATE_MOVE_BY_PISTON 64u
+#define CALCITE_V1_BLOCK_UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE 128u
+#define CALCITE_V1_BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS 256u
+#define CALCITE_V1_BLOCK_UPDATE_SKIP_ON_PLACE 512u
 #define CALCITE_V1_PRIORITY_EARLY 0u
 #define CALCITE_V1_PRIORITY_NORMAL 1u
 #define CALCITE_V1_PRIORITY_LATE 2u
@@ -1127,38 +1130,48 @@ CALCITE_V1_IMPORT("world_name") int32_t calcite_v1_world_name(uint64_t ctx, uint
 CALCITE_V1_IMPORT("world_create") int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
 /* Unloads a world the plugin created, moving its players to the overworld's spawn first. (ID 54) */
 CALCITE_V1_IMPORT("world_unload") int32_t calcite_v1_world_unload(uint64_t ctx, uint64_t world, uint32_t save);
-/* The top of a column by one of vanilla's heightmaps. Served in `mob_ai` calls and custom blocks'
- * and entities' callbacks, from the world as it is while the call runs, as `block_get` reads it. A
- * chunk keeps four heightmaps, so `world_surface_wg` and `ocean_floor_wg`, which only a generating
- * chunk has, return `bad_argument`. Returns `out_of_region` for another world or a column outside
- * the calling region, `not_found` where the column's chunk isn't fully loaded, and `unsupported`
- * in other calls. (ID 55)
+/* The top of a column by one of vanilla's heightmaps, from the world as it is while the call runs,
+ * as `block_get` reads it. A chunk keeps four heightmaps, so `world_surface_wg` and
+ * `ocean_floor_wg`, which only a generating chunk has, return `bad_argument`. Returns
+ * `out_of_region` for another world or a column outside the calling region, `not_found` where the
+ * column's chunk isn't fully loaded, and `wrong_phase` in a permission provider's call. (ID 55)
  */
 CALCITE_V1_IMPORT("world_top_y") int32_t calcite_v1_world_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
 /* Plays a sound to the players in range, as vanilla does. (ID 56) */
 CALCITE_V1_IMPORT("world_play_sound") int32_t calcite_v1_world_play_sound(uint64_t ctx, uint64_t world, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
 /* Shows particles to the players in range, as `/particle` does. (ID 57) */
 CALCITE_V1_IMPORT("world_particles") int32_t calcite_v1_world_particles(uint64_t ctx, uint64_t world, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
-/* The block state at a position. Served in `mob_ai` calls, from the world as it is while the call
- * runs: in `sense` as it is before any entity moves this tick, in `act` as it is when the mob's
- * turn begins, with what the turns before it changed, and in `goal` as it is at that point of the
- * mob's turn. Served too in custom blocks' and entities' callbacks, as the world is when the
- * callback runs. Above and below the world it's `minecraft:void_air`, as in vanilla. Returns
+/* The block state at a position, from the world as it is while the call runs. In `mob_ai`'s
+ * `sense` that's as it is before any entity moves this tick, in `act` as it is when the mob's turn
+ * begins, with what the turns before it changed, and in `goal` as it is at that point of the mob's
+ * turn. What `block_set` and `blocks_write` set isn't there yet: it's set when the step that made
+ * the call ends. Above and below the world it's `minecraft:void_air`, as in vanilla. Returns
  * `out_of_region` for another world or a position outside the calling region, `not_found` where
- * its chunk isn't fully loaded, and `unsupported` in other calls. (ID 58)
+ * its chunk isn't fully loaded, and `wrong_phase` in a permission provider's call. (ID 58)
  */
 CALCITE_V1_IMPORT("block_get") int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
-/* Sets the block state at a position, as vanilla's `setBlock` does. (ID 59) */
+/* Sets the block state at a position, as vanilla's `setBlock` does with `flags`, when the step
+ * that made the call ends, and only if the call succeeds: one that returns an error, faults or
+ * runs out of time sets nothing. A step's calls set their blocks in the order they made them, so
+ * neither the call nor the handlers after it in the step read them back. Returns `out_of_region`
+ * for another world or a position outside the calling region, `bad_argument` for a position above
+ * or below the world, a state that isn't one or an unknown flag, `not_found` where its chunk isn't
+ * fully loaded, `budget_exceeded` past 32,768 blocks in one call, its services' included, and
+ * `wrong_phase` in a `mob_ai` call or a permission provider's call. (ID 59)
+ */
 CALCITE_V1_IMPORT("block_set") int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
-/* Every block state in a box, in one call. Served in `mob_ai` calls and custom blocks' and
- * entities' callbacks, each block as `block_get` reads it. A box holds at most 4,096 blocks, such
- * as a 16 by 16 by 16 cube; a bigger one, or one with a side the wrong way round, returns
- * `bad_argument`. Returns `out_of_region` for another world or where a chunk the box is in is
- * outside the calling region, `not_found`, with nothing read, where one isn't fully loaded, and
- * `unsupported` in other calls. (ID 60)
+/* Every block state in a box, in one call, each block as `block_get` reads it. A box holds at most
+ * 4,096 blocks, such as a 16 by 16 by 16 cube; a bigger one, or one with a side the wrong way
+ * round, returns `bad_argument`. Returns `out_of_region` for another world or where a chunk the
+ * box is in is outside the calling region, `not_found`, with nothing read, where one isn't fully
+ * loaded, and `wrong_phase` in a permission provider's call. (ID 60)
  */
 CALCITE_V1_IMPORT("blocks_read") int32_t calcite_v1_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
-/* Sets every block state in a box, in one call. (ID 61) */
+/* Sets every block state in a box, in one call, each as `block_set` sets it, in Y, then Z, then X
+ * order. A box holds at most 4,096 blocks, as `blocks_read` reads; a bigger one, one with a side
+ * the wrong way round, or states that aren't 4 bytes a block return `bad_argument`. Any refusal
+ * `block_set` gives a block refuses the whole box, and nothing is set. (ID 61)
+ */
 CALCITE_V1_IMPORT("blocks_write") int32_t calcite_v1_blocks_write(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t flags);
 /* A block entity's NBT, as `/data get block` shows it. (ID 62) */
 CALCITE_V1_IMPORT("block_entity_nbt_read") int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);

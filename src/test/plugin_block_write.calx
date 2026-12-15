@@ -1,0 +1,874 @@
+/// Checks `block_set` and `blocks_write` in region calls (CAL-2200), and the block reads every
+/// region call now has, natively and on Wasmtime. A write is set as the step that made the call
+/// ends, as vanilla's `setBlock` sets it with the call's flags: each flag shows itself on a live
+/// server, the three new ones too (skip the wire's shape, the block entity's side effects and
+/// `onPlace`). The call doesn't read its own write back. A call that fails, or faults, sets
+/// nothing, while a call before it in the same step still sets its blocks. Each refusal is
+/// checked against the host, and again from a plugin where a server is needed. A session of the
+/// plugin's writes, recorded with 1 worker and with 4, replays the same with 1 and with 4.
+module test.plugin_block_write
+
+import plugin.abi_v1.{AbiHandle, BlockBox, BlockPos as AbiBlockPos, CAP_WORLD_WRITE, FEATURES_ALL, HANDLE_WORLD, Location, SCOPE_REGION, Uuid}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND, STATUS_OK, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
+import plugin.host.{Bindings, HostBox, LentWorlds, MobCall, MobView, PermissionSubject, collect_effects}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundBlockUpdate, ClientboundSectionBlocksUpdate, ClientboundSystemChat, ServerboundCommandSuggestion}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import server.layout.{Layout, Placed}
+import server.link.{Link}
+import server.regions.{Owners}
+import std.bytes.{put_u32_le}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, current_dir, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, open_server, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, recorded_server, run_child_on}
+
+const ID: str = "builder"
+const CAPABILITIES: str = "\"commands\", \"events\", \"world_write\""
+
+const BUILDER: str = #"
+import calcite.{AbiError, BlockBox, BlockPos, HEIGHTMAP_WORLD_SURFACE, Player, RegionCtx, World}
+import calcite.attrs.{command, on, plugin, task}
+import calcite.kit.{Event, Source, TaskOn, Text, schedule}
+import std.bytes.{put_u32_le, u32_le}
+import std.nbt.{Tag}
+
+@plugin(id: "builder", name: "Builder", version: "1.0.0")
+pub struct Builder {
+    put: Put
+    look: Look
+    put_look: PutLook
+    top: Top
+    scan: Scan
+    tiles: Tiles
+    bad_box: BadBox
+    budget: Budget
+    nether: Nether
+    pair: Pair
+    good: Good
+    failing: Failing
+    bad: Bad
+    later: Later
+    due: Due
+    completing: Completing
+}
+
+// The commands take block states as numbers, as the host doesn't name them yet.
+
+fn overworld(ctx: RegionCtx) -> World ! AbiError {
+    return try ctx.world_by_name(String("minecraft:overworld"))
+}
+
+// Each answer ends in a full stop, so that "status -1." isn't found in "status -11.".
+fn put_at(ctx: RegionCtx, x: i32, y: i32, z: i32, state: i32, flags: i32) -> String ! AbiError {
+    let world = try overworld(ctx)
+    try ctx.block_set(world, BlockPos { x: x, y: y, z: z }, u32.wrap(state), u32.wrap(flags))
+    return String("status 0.")
+}
+
+@command("bput")
+pub fn put(ctx: RegionCtx, x: i32, y: i32, z: i32, state: i32, flags: i32) -> Text {
+    return Text.plain(match put_at(ctx, x, y, z, state, flags) { ok(s) => s, err(e) => "status {e.code}." })
+}
+
+fn look_at(ctx: RegionCtx, x: i32, y: i32, z: i32) -> String ! AbiError {
+    let world = try overworld(ctx)
+    let state = try ctx.block_get(world, BlockPos { x: x, y: y, z: z })
+    return "is {state}."
+}
+
+@command("bget")
+pub fn look(ctx: RegionCtx, x: i32, y: i32, z: i32) -> Text {
+    return Text.plain(match look_at(ctx, x, y, z) { ok(s) => s, err(e) => "status {e.code}." })
+}
+
+// Sets a block, then reads it in the same call.
+fn put_look_at(ctx: RegionCtx, x: i32, y: i32, z: i32, state: i32) -> String ! AbiError {
+    let world = try overworld(ctx)
+    let pos = BlockPos { x: x, y: y, z: z }
+    try ctx.block_set(world, pos, u32.wrap(state), 3u32)
+    let now = try ctx.block_get(world, pos)
+    return "was {now}."
+}
+
+@command("bputget")
+pub fn put_look(ctx: RegionCtx, x: i32, y: i32, z: i32, state: i32) -> Text {
+    return Text.plain(match put_look_at(ctx, x, y, z, state) { ok(s) => s, err(e) => "status {e.code}." })
+}
+
+fn top_at(ctx: RegionCtx, x: i32, z: i32) -> String ! AbiError {
+    let world = try overworld(ctx)
+    let y = try ctx.world_top_y(world, x, z, HEIGHTMAP_WORLD_SURFACE)
+    return "top {y}."
+}
+
+@command("btop")
+pub fn top(ctx: RegionCtx, x: i32, z: i32) -> Text {
+    return Text.plain(match top_at(ctx, x, z) { ok(s) => s, err(e) => "status {e.code}." })
+}
+
+fn scan_at(ctx: RegionCtx, box: BlockBox, state: i32) -> String ! AbiError {
+    let world = try overworld(ctx)
+    let all = try ctx.blocks_read(world, box)
+    let want = u32.wrap(state)
+    var n = 0
+    var at: usize = 0
+    while at < all.len() {
+        if u32_le(all, at) == want { n += 1 }
+        at += 4
+    }
+    return "count {n} of {all.len() / 4}."
+}
+
+@command("bscan")
+pub fn scan(ctx: RegionCtx, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state: i32) -> Text {
+    let box = BlockBox { min_x: x0, min_y: y0, min_z: z0, max_x: x1, max_y: y1, max_z: z1 }
+    return Text.plain(match scan_at(ctx, box, state) { ok(s) => s, err(e) => "status {e.code}." })
+}
+
+// Four states in a 2 by 1 by 2 box, in Y, then Z, then X order.
+fn tiles_at(ctx: RegionCtx, x: i32, y: i32, z: i32, each: List<i32>) -> String ! AbiError {
+    let world = try overworld(ctx)
+    var states = List<u8>()
+    for s in each {
+        put_u32_le(mut states, u32.wrap(s))
+    }
+    try ctx.blocks_write(world, BlockBox { min_x: x, min_y: y, min_z: z, max_x: x + 1, max_y: y, max_z: z + 1 }, states, 3u32)
+    return String("status 0.")
+}
+
+@command("btiles")
+pub fn tiles(ctx: RegionCtx, x: i32, y: i32, z: i32, a: i32, b: i32, c: i32, d: i32) -> Text {
+    return Text.plain(match tiles_at(ctx, x, y, z, [a, b, c, d]) { ok(s) => s, err(e) => "status {e.code}." })
+}
+
+// A box of 17 by 16 by 16 blocks, one the wrong way round, or one with 3 states for 4 blocks.
+fn bad_box_at(ctx: RegionCtx, kind: i32) -> String ! AbiError {
+    let world = try overworld(ctx)
+    var box = BlockBox { min_x: 0, min_y: -64, min_z: 0, max_x: 16, max_y: -49, max_z: 15 }
+    var n = 17 * 16 * 16
+    if kind == 1 {
+        box = BlockBox { min_x: 1, min_y: -60, min_z: 0, max_x: 0, max_y: -60, max_z: 0 }
+        n = 1
+    } else if kind == 2 {
+        box = BlockBox { min_x: 0, min_y: -60, min_z: 0, max_x: 1, max_y: -60, max_z: 1 }
+        n = 3
+    }
+    var states = List<u8>()
+    for _ in 0..n {
+        put_u32_le(mut states, 0u32)
+    }
+    try ctx.blocks_write(world, box, states, 3u32)
+    return String("status 0.")
+}
+
+@command("bbadbox")
+pub fn bad_box(ctx: RegionCtx, kind: i32) -> Text {
+    return Text.plain(match bad_box_at(ctx, kind) { ok(s) => s, err(e) => "status {e.code}." })
+}
+
+// Nine boxes of 4,096 blocks of air (state 0) high above the ground, then one block: the last two
+// go past 32,768 blocks in one call.
+fn budget_at(ctx: RegionCtx) -> String ! AbiError {
+    let world = try overworld(ctx)
+    var states = List<u8>()
+    for _ in 0..4096 {
+        put_u32_le(mut states, 0u32)
+    }
+    var codes = List<String>()
+    for i in 0..9 {
+        let y = 64 + 16 * i
+        let box = BlockBox { min_x: 0, min_y: y, min_z: 0, max_x: 15, max_y: y + 15, max_z: 15 }
+        let code = match ctx.blocks_write(world, box, states.copy(), 3u32) { ok => 0, err(e) => e.code }
+        codes.push("{code}")
+    }
+    let last = match ctx.block_set(world, BlockPos { x: 0, y: 250, z: 0 }, 0u32, 3u32) { ok => 0, err(e) => e.code }
+    codes.push("{last}")
+    let joined = codes.join(" ")
+    return "budget {joined}."
+}
+
+@command("bbudget")
+pub fn budget(ctx: RegionCtx) -> Text {
+    return Text.plain(match budget_at(ctx) { ok(s) => s, err(e) => "status {e.code}." })
+}
+
+fn nether_at(ctx: RegionCtx, x: i32, y: i32, z: i32, state: i32) -> String ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:the_nether"))
+    try ctx.block_set(world, BlockPos { x: x, y: y, z: z }, u32.wrap(state), 3u32)
+    return String("status 0.")
+}
+
+@command("bnether")
+pub fn nether(ctx: RegionCtx, x: i32, y: i32, z: i32, state: i32) -> Text {
+    return Text.plain(match nether_at(ctx, x, y, z, state) { ok(s) => s, err(e) => "status {e.code}." })
+}
+
+fn after(ctx: RegionCtx, p: Player, callback: u32, state: List<u8>) -> i32 {
+    return match schedule(ctx, TaskOn.Player(p), 1, 0, callback, state) { ok(_) => 0, err(e) => e.code }
+}
+
+// Three tasks for the next tick, which run in one step: one that sets `state`, one that sets it
+// and fails, and one that sets it and faults.
+@command("bpair")
+pub fn pair(ctx: RegionCtx, src: Source, state: i32) -> Text {
+    let p = src.player() else return Text.plain(String("no player."))
+    var captures = List<u8>()
+    put_u32_le(mut captures, u32.wrap(state))
+    let a = after(ctx, p, Good.callback(), captures.copy())
+    let b = after(ctx, p, Failing.callback(), captures.copy())
+    let c = after(ctx, p, Bad.callback(), captures)
+    return Text.plain("paired {a} {b} {c}.")
+}
+
+fn set_at(ctx: RegionCtx, x: i32, captures: List<u8>) ! AbiError {
+    let world = try overworld(ctx)
+    try ctx.block_set(world, BlockPos { x: x, y: -60, z: 10 }, u32_le(captures, 0), 3u32)
+}
+
+@task
+pub fn good(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    try set_at(ctx, 14, captures)
+}
+
+@task
+pub fn failing(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    try set_at(ctx, 16, captures)
+    fail AbiError { code: -1 }
+}
+
+@task
+pub fn bad(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    try set_at(ctx, 18, captures)
+    panic("builder broke")
+}
+
+// A task for the next tick that sets `state` at `x`, `y`, `z` with `flags`, as `bput` does.
+@command("blater")
+pub fn later(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32, flags: i32) -> Text {
+    let p = src.player() else return Text.plain(String("no player."))
+    var captures = List<u8>()
+    for v in [x, y, z, state, flags] {
+        put_u32_le(mut captures, u32.wrap(v))
+    }
+    return Text.plain("later {after(ctx, p, Due.callback(), captures)}.")
+}
+
+@task
+pub fn due(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let world = try overworld(ctx)
+    let at = BlockPos { x: i32.wrap(u32_le(captures, 0)), y: i32.wrap(u32_le(captures, 4)), z: i32.wrap(u32_le(captures, 8)) }
+    try ctx.block_set(world, at, u32_le(captures, 12), u32_le(captures, 16))
+}
+
+// Asking for the suggestions of a whole `bput` sets its block, as `bput` would.
+@on("tab_complete")
+pub fn completing(ctx: RegionCtx, e: Event) ! AbiError {
+    let t = e.fields.find(String("command")) else return
+    let typed = match t {
+        Tag.String(s) => s.copy(),
+        _ => return,
+    }
+    let words = typed.split_whitespace()
+    if words.len() != 6 or words[0] != "bput" { return }
+    var n = List<i32>()
+    for i in 1usize..6 {
+        n.push(i32.parse(words[i].copy()) ?? 0)
+    }
+    let world = try overworld(ctx)
+    try ctx.block_set(world, BlockPos { x: n[0], y: n[1], z: n[2] }, u32.wrap(n[3]), u32.wrap(n[4]))
+}
+"#
+
+fn check(okay: bool, reason: String) {
+    if not okay {
+        panic(reason)
+    }
+}
+
+// --- The host's answers ---------------------------------------------------------------------
+
+// Worlds for `statuses` whose blocks are all state 1 of 100, from -64 to 320, with chunk 3, 0 not
+// full and each column's top at -60.
+struct StubWorlds {}
+
+impl LentWorlds for StubWorlds {
+    fn state(self, dim: usize, x: i32, y: i32, z: i32) -> u32? {
+        _ = y
+        if self.full(dim, x >> 4, z >> 4) { return some(1u32) }
+        return none
+    }
+
+    fn read(self, dim: usize, box: BlockBox, out: mut List<u8>) -> bool {
+        for cx in box.min_x >> 4..=box.max_x >> 4 {
+            for cz in box.min_z >> 4..=box.max_z >> 4 {
+                if not self.full(dim, cx, cz) { return false }
+            }
+        }
+        let n = (box.max_x - box.min_x + 1) * (box.max_y - box.min_y + 1) * (box.max_z - box.min_z + 1)
+        for _ in 0..n {
+            put_u32_le(mut out, 1u32)
+        }
+        return true
+    }
+
+    fn top(self, dim: usize, kind: i32, x: i32, z: i32) -> i32? {
+        _ = kind
+        if self.full(dim, x >> 4, z >> 4) { return some(-60) }
+        return none
+    }
+
+    fn height(self, dim: usize) -> (i32, i32)? {
+        if dim < 2 { return some((-64, 320)) }
+        return none
+    }
+
+    fn full(self, dim: usize, cx: i32, cz: i32) -> bool {
+        _ = dim
+        return not (cx == 3 and cz == 0)
+    }
+
+    fn states(self, dim: usize) -> u32 {
+        _ = dim
+        return 100u32
+    }
+}
+
+// Regions 1 and 2 of the overworld, chunks -4 to 4 each way and chunks 26 to 34 along X.
+fn two_regions() -> Owners {
+    var l = Layout.new()
+    let placed: List<Placed> = [
+        Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 4, slot: 1 },
+        Placed { player: 2, dim: 0, x: 30, z: 0, simulation: 4, slot: 2 },
+    ]
+    _ = l.update(placed)
+    return Owners.of_layout(l, placed)
+}
+
+fn states_of(n: usize, state: u32) -> List<u8> {
+    var out = List<u8>()
+    for _ in 0..n {
+        put_u32_le(mut out, state)
+    }
+    return out
+}
+
+// What `block_set` and `blocks_write` answer before anything's set: `unsupported` where no world
+// is lent to the call; `wrong_phase` in a `mob_ai` call or a permission vote; `stale_handle`,
+// `out_of_region`, `bad_argument` and `not_found` as reads give them, and `bad_argument` for a
+// block above or below the world or a state that isn't one, which refuses the whole box;
+// `budget_exceeded` past 32,768 blocks in one call. Reads in a region call with the worlds lent
+// read them.
+fn statuses() {
+    let overworld = AbiHandle.make(HANDLE_WORLD, 0, 1)
+    let nether = AbiHandle.make(HANDLE_WORLD, 1, 1)
+    var b = Bindings.empty(none)
+    b.worlds = some(Shared([(overworld.raw, String("minecraft:overworld")), (nether.raw, String("minecraft:the_nether"))]))
+    b.owners = some(Shared(two_regions()))
+    b.region = 1
+    b.region_world = overworld.raw
+    var h = HostBox.new(String("writer"), 1u64 << u64(CAP_WORLD_WRITE), FEATURES_ALL)
+    var host = h.wasm_host()
+    let floor = AbiBlockPos { x: 1, y: -61, z: 2 }
+    let cube = BlockBox { min_x: 0, min_y: -64, min_z: 0, max_x: 15, max_y: -49, max_z: 15 }
+    var got = 0u32
+    var out = List<u8>()
+    var top = 0i32
+
+    // The call state the effects are kept on, the same for each call.
+    let state = h.attach(b.copy())
+    var ctx = h.begin(SCOPE_REGION, false, [])
+    check(host.block_set(ctx, overworld, floor, 1u32, 3u32) == STATUS_UNSUPPORTED, String("a write with no world lent"))
+    check(host.block_get(ctx, overworld, floor, mut got) == STATUS_UNSUPPORTED, String("a read with no world lent"))
+    h.end()
+
+    b.levels = some(StubWorlds {})
+    _ = h.attach(b.copy())
+    ctx = h.begin(SCOPE_REGION, false, [])
+    check(host.block_get(ctx, overworld, floor, mut got) == STATUS_OK and got == 1u32, "the floor read {got}")
+    check(host.blocks_read(ctx, overworld, cube, mut out) == STATUS_OK and out.len() == 16384, "the cube read {out.len()} bytes")
+    check(host.world_top_y(ctx, overworld, 1, 2, 1, mut top) == STATUS_OK and top == -60, "the top read {top}")
+    check(host.block_set(ctx, overworld, floor, 1u32, 3u32) == STATUS_OK, String("a write"))
+    check(host.block_set(ctx, overworld, AbiBlockPos { x: 1, y: -64, z: 2 }, 99u32, 3u32) == STATUS_OK, String("the last state at the bottom"))
+    check(host.block_set(ctx, overworld, AbiBlockPos { x: 1, y: 319, z: 2 }, 0u32, 3u32) == STATUS_OK, String("the top block"))
+    check(host.block_set(ctx, overworld, floor, 100u32, 3u32) == STATUS_BAD_ARGUMENT, String("a state that isn't one"))
+    check(host.block_set(ctx, overworld, AbiBlockPos { x: 1, y: -65, z: 2 }, 1u32, 3u32) == STATUS_BAD_ARGUMENT, String("below the world"))
+    check(host.block_set(ctx, overworld, AbiBlockPos { x: 1, y: 320, z: 2 }, 1u32, 3u32) == STATUS_BAD_ARGUMENT, String("above the world"))
+    for stale in [AbiHandle.make(HANDLE_WORLD, 2, 1), AbiHandle.make(HANDLE_WORLD, 1, 2)] {
+        check(host.block_set(ctx, stale, floor, 1u32, 3u32) == STATUS_STALE_HANDLE, String("a stale world"))
+    }
+    check(host.block_set(ctx, nether, floor, 1u32, 3u32) == STATUS_OUT_OF_REGION, String("the nether"))
+    check(host.block_set(ctx, overworld, AbiBlockPos { x: 480, y: -61, z: 0 }, 1u32, 3u32) == STATUS_OUT_OF_REGION, String("region 2"))
+    check(host.block_set(ctx, overworld, AbiBlockPos { x: 48, y: -61, z: 0 }, 1u32, 3u32) == STATUS_NOT_FOUND, String("a chunk that isn't full"))
+    check(host.blocks_write(ctx, overworld, cube, states_of(4096, 1u32), 3u32) == STATUS_OK, String("a box of 4,096 blocks"))
+    let deeper = BlockBox { min_x: 0, min_y: -64, min_z: 0, max_x: 15, max_y: -48, max_z: 15 }
+    check(host.blocks_write(ctx, overworld, deeper, states_of(4352, 1u32), 3u32) == STATUS_BAD_ARGUMENT, String("16 by 17 by 16 blocks"))
+    let flipped = BlockBox { min_x: 0, min_y: -60, min_z: 0, max_x: 0, max_y: -61, max_z: 0 }
+    check(host.blocks_write(ctx, overworld, flipped, [], 3u32) == STATUS_BAD_ARGUMENT, String("a box the wrong way round"))
+    let pair = BlockBox { min_x: 0, min_y: -60, min_z: 0, max_x: 1, max_y: -60, max_z: 0 }
+    check(host.blocks_write(ctx, overworld, pair, states_of(3, 1u32), 3u32) == STATUS_BAD_ARGUMENT, String("3 states for 2 blocks"))
+    var one_bad = states_of(1, 1u32)
+    put_u32_le(mut one_bad, 100u32)
+    check(host.blocks_write(ctx, overworld, pair, one_bad, 3u32) == STATUS_BAD_ARGUMENT, String("a box with a state that isn't one"))
+    let crossing = BlockBox { min_x: 40, min_y: -61, min_z: 0, max_x: 55, max_y: -61, max_z: 0 }
+    check(host.blocks_write(ctx, overworld, crossing, states_of(16, 1u32), 3u32) == STATUS_NOT_FOUND, String("a box into a chunk that isn't full"))
+    let high = BlockBox { min_x: 0, min_y: 310, min_z: 0, max_x: 0, max_y: 320, max_z: 0 }
+    check(host.blocks_write(ctx, overworld, high, states_of(11, 1u32), 3u32) == STATUS_BAD_ARGUMENT, String("a box reaching above the world"))
+    // Three blocks and a box of 4,096 kept, the refused writes none.
+    var kept = collect_effects(state, true)
+    check(kept.blocks.len() == 4099, "the blocks kept: {kept.blocks.len()}")
+    h.end()
+
+    // 32,768 blocks in one call, in boxes or one at a time, at 32 bytes each and 256 for them
+    // all, and not one more; the next call starts again.
+    let all_bytes: usize = 256 + 32768 * 32
+    for boxed in [true, false] {
+        _ = h.attach(b.copy())
+        ctx = h.begin(SCOPE_REGION, false, [])
+        if boxed {
+            for _ in 0..8 {
+                check(host.blocks_write(ctx, overworld, cube, states_of(4096, 1u32), 3u32) == STATUS_OK, String("a box within the budget"))
+            }
+        } else {
+            for i in 0..32768 {
+                if host.block_set(ctx, overworld, floor, 1u32, 3u32) != STATUS_OK { check(false, "block {i} refused within the budget") }
+            }
+        }
+        check(host.block_set(ctx, overworld, floor, 1u32, 3u32) == STATUS_BUDGET_EXCEEDED, "the 32,769th block, boxed {boxed}")
+        kept = collect_effects(state, true)
+        check(kept.blocks.len() == 32768 and kept.reserved == all_bytes, "boxed {boxed}: {kept.blocks.len()} blocks kept in {kept.reserved} bytes")
+        h.end()
+    }
+    _ = h.attach(b.copy())
+    ctx = h.begin(SCOPE_REGION, false, [])
+    check(host.block_set(ctx, overworld, floor, 1u32, 3u32) == STATUS_OK, String("a block in the next call"))
+    kept = collect_effects(state, true)
+    check(kept.blocks.len() == 1, "the next call kept {kept.blocks.len()} blocks")
+    h.end()
+
+    // A `mob_ai` call only reads.
+    for acting in [false, true] {
+        var m = b.copy()
+        m.mob = some(MobCall { entity: 1, acting: acting, seed: 0, mobs: Shared(List<MobView>()), index: Shared(Map<u64, usize>()) })
+        _ = h.attach(m)
+        ctx = h.begin(SCOPE_REGION, false, [])
+        check(host.block_set(ctx, overworld, floor, 1u32, 3u32) == STATUS_WRONG_PHASE, "a write in mob_ai, acting {acting}")
+        check(host.blocks_write(ctx, overworld, cube, states_of(4096, 1u32), 3u32) == STATUS_WRONG_PHASE, "a box in mob_ai, acting {acting}")
+        h.end()
+    }
+
+    // A permission vote neither reads nor writes, lent the worlds or, as the command tree's
+    // refresh asks for one, not.
+    b.subject = some(PermissionSubject { player: 1, mode: 0, uuid: Uuid {}, location: Location {}, dimension: String("minecraft:overworld") })
+    for lent in [true, false] {
+        if not lent { b.levels = none }
+        _ = h.attach(b.copy())
+        ctx = h.begin(SCOPE_REGION, false, [])
+        check(host.block_set(ctx, overworld, floor, 1u32, 3u32) == STATUS_WRONG_PHASE, "a write in a permission vote, lent {lent}")
+        check(host.blocks_write(ctx, overworld, cube, states_of(4096, 1u32), 3u32) == STATUS_WRONG_PHASE, "a box in a permission vote, lent {lent}")
+        check(host.block_get(ctx, overworld, floor, mut got) == STATUS_WRONG_PHASE, "a read in a permission vote, lent {lent}")
+        check(host.blocks_read(ctx, overworld, cube, mut out) == STATUS_WRONG_PHASE, "a box read in a permission vote, lent {lent}")
+        check(host.world_top_y(ctx, overworld, 1, 2, 1, mut top) == STATUS_WRONG_PHASE, "the top in a permission vote, lent {lent}")
+        h.end()
+    }
+    println("the host's answers to block writes")
+}
+
+// --- A live server --------------------------------------------------------------------------
+
+fn wasmtime() -> bool {
+    var notes = List<String>()
+    return match locate(none, true, join(current_dir()!, "cache"), mut notes) {
+        ok(_) => true,
+        err(_) => {
+            if variable("CI") != none { panic("missing Wasmtime") }
+            false
+        },
+    }
+}
+
+// A server on a new flat world in `dir` with the builder loaded, on Wasmtime where `wasm`.
+fn started(v: Vanilla, dir: String, wasm: bool) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: [String(ID)], fault_limit: 5 }
+    settings.budgets.tick_ms = 5000
+    if wasm {
+        settings.wasm = some(WasmConfig { allow_download: true })
+    }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    let net = Net.new()!
+    var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// Steve, an operator, at 0.5, -60, 0.5, with mobs off and the time still.
+fn prepared(rig: mut Rig) -> usize {
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false"] {
+        rig.console(String(c))
+    }
+    rig.tick_n(20)
+    let steve = rig.join(String("Steve"))
+    rig.console(String("op Steve"))
+    rig.console(String("tp Steve 0.5 -60 0.5"))
+    rig.accept_pending(steve)
+    rig.tick_n(5)
+    return steve
+}
+
+// What player `at` is told after running `line`.
+fn said(rig: mut Rig, at: usize, line: String) -> String {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    rig.tick()
+    var reply: String? = none
+    for _ in 0..400 {
+        if let packets = mut rig.clients[at].command_packets {
+            while let (name, body) = packets.pop() {
+                if name == "system_chat" {
+                    var r = Reader.new(body)
+                    reply = some(ClientboundSystemChat.read(mut r)!.content.to_json())
+                }
+            }
+        }
+        if reply != none { break }
+        rig.wait_step()
+    }
+    let got = reply else panic("no answer to {line}")
+    // A command counts 20 towards the spam kick, which falls one a tick.
+    rig.tick_n(20)
+    rig.settle()
+    return got
+}
+
+// `line`'s answer, which must hold `want`.
+fn expect(rig: mut Rig, at: usize, line: String, want: String) -> String {
+    let got = said(mut rig, at, line.copy())
+    check(got.contains(want), "{line}: {got}, not {want}")
+    return got
+}
+
+// Whether the client at `at` was told the block at `x`, `y`, `z` changed since its packets were
+// cleared, alone or with others in its section.
+fn told(rig: Rig, at: usize, x: i32, y: i32, z: i32) -> bool {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[at].play_bytes else return false
+    for (packet_id, body) in raw {
+        let i = usize.wrap(packet_id)
+        if i >= names.len() { continue }
+        if names[i] == "block_update" {
+            var r = Reader.new(body.copy())
+            let p = ClientboundBlockUpdate.read(mut r)!
+            if p.pos.x == x and p.pos.y == y and p.pos.z == z { return true }
+        } else if names[i] == "section_blocks_update" {
+            var r = Reader.new(body.copy())
+            let p = ClientboundSectionBlocksUpdate.read(mut r)!
+            // `SectionPos.asLong`: X in the top 22 bits, then Z in 22, then Y in 20, each signed.
+            let sx = i32.wrap(p.section >> 42)
+            var sy = i32.wrap(p.section & 0xfffff)
+            if sy >= 0x80000 { sy -= 0x100000 }
+            var sz = i32.wrap((p.section >> 20) & 0x3fffff)
+            if sz >= 0x200000 { sz -= 0x400000 }
+            for b in p.blocks {
+                let local = b & 0xfff
+                if sx * 16 + i32.wrap((local >> 8) & 15) == x and sy * 16 + i32.wrap(local & 15) == y and sz * 16 + i32.wrap((local >> 4) & 15) == z { return true }
+            }
+        }
+    }
+    return false
+}
+
+// The items lying within 2 blocks of the middle of `x`, `z`.
+fn items_near(rig: Rig, x: i32, z: i32) -> i32 {
+    var n = 0
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.kind != "minecraft:item" { continue }
+        let dx = p.x - (f64(x) + 0.5)
+        let dz = p.z - (f64(z) + 0.5)
+        if dx * dx + dz * dz < 4.0 { n += 1 }
+    }
+    return n
+}
+
+// How the plugin's calls faulted since the host was last asked, as the kinds' names.
+fn faults(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver else panic("no plugins")
+    var kinds = List<String>()
+    for n in d.host.take_notices() {
+        if let Notice.Faulted(f) = n {
+            if f.plugin == ID { kinds.push(String(f.kind.name())) }
+        }
+    }
+    return kinds
+}
+
+// The state `block` has, set at 30, -60, 30 from the console and read back.
+fn state_of(rig: mut Rig, block: str) -> u32 {
+    rig.console("setblock 30 -60 30 {block}")
+    let state = rig.server.block_state_for_test(0, 30, -60, 30)
+    rig.console(String("setblock 30 -60 30 minecraft:air"))
+    return state
+}
+
+// The states the builder is given, as numbers.
+struct States {
+    stone: u32
+    power: u32
+    sand: u32
+    dirt: u32
+    planks: u32
+    grass: u32
+}
+
+fn states(rig: mut Rig) -> States {
+    let stone = state_of(mut rig, "minecraft:stone")
+    let power = state_of(mut rig, "minecraft:redstone_block")
+    let sand = state_of(mut rig, "minecraft:sand")
+    let dirt = state_of(mut rig, "minecraft:dirt")
+    let planks = state_of(mut rig, "minecraft:oak_planks")
+    let grass = state_of(mut rig, "minecraft:grass_block")
+    check(stone != 0u32 and power != 0u32 and sand != 0u32 and dirt != 0u32 and planks != 0u32 and grass != 0u32, String("a state read as air"))
+    return States { stone: stone, power: power, sand: sand, dirt: dirt, planks: planks, grass: grass }
+}
+
+// Whether the block at `x`, `y`, `z` matches `predicate`, as `execute if block` finds.
+fn holds(rig: mut Rig, x: i32, y: i32, z: i32, predicate: str) -> bool {
+    return answer(mut rig, "execute if block {x} {y} {z} {predicate}").contains("Test passed")
+}
+
+fn exercise(dir: String, runtime: String) {
+    let wasm = runtime == "wasm"
+    if wasm and not wasmtime() {
+        println("no Wasmtime sidecar, skipping live WASM")
+        return
+    }
+    var rig = started(load_vanilla_data(), dir, wasm)
+    check(rig.server.driver!.host.plugins[0].runtime == runtime, "builder isn't on {runtime}")
+    let steve = prepared(mut rig)
+    let s = states(mut rig)
+
+    // Reads in a command, before anything's set.
+    _ = expect(mut rig, steve, "btop 14 14", "top -60.")
+    _ = expect(mut rig, steve, "bget 14 -61 14", "is {s.grass}.")
+    _ = expect(mut rig, steve, "bscan 0 -61 0 15 -61 15 {s.grass}", "count 256 of 256.")
+
+    // Refusals, which set nothing. The server is one region, so a far block is in it but not
+    // loaded, while another world is outside it.
+    _ = expect(mut rig, steve, "bput 14 -60 14 {s.stone} 1024", "status -1.")
+    _ = expect(mut rig, steve, "bput 14 -60 14 2147483647 3", "status -1.")
+    _ = expect(mut rig, steve, "bput 14 400 14 {s.stone} 3", "status -1.")
+    _ = expect(mut rig, steve, "bput 14 -100 14 {s.stone} 3", "status -1.")
+    _ = expect(mut rig, steve, "bput 20000 -60 14 {s.stone} 3", "status -9.")
+    _ = expect(mut rig, steve, "bnether 14 64 14 {s.stone}", "status -11.")
+    for kind in 0..3 {
+        _ = expect(mut rig, steve, "bbadbox {kind}", "status -1.")
+    }
+    _ = expect(mut rig, steve, "bbudget", "budget 0 0 0 0 0 0 0 0 -15 -15.")
+    _ = expect(mut rig, steve, "bget 14 -60 14", "is 0.")
+
+    // The call doesn't read its own write back; the next one does.
+    _ = expect(mut rig, steve, "bputget 14 -60 2 {s.stone}", "was 0.")
+    _ = expect(mut rig, steve, "bget 14 -60 2", "is {s.stone}.")
+    // A box, in Y, then Z, then X order.
+    _ = expect(mut rig, steve, "btiles 14 -60 6 {s.stone} {s.dirt} {s.planks} {s.stone}", "status 0.")
+    for (x, z, state) in [(14, 6, s.stone), (15, 6, s.dirt), (14, 7, s.planks), (15, 7, s.stone)] {
+        _ = expect(mut rig, steve, "bget {x} -60 {z}", "is {state}.")
+    }
+
+    // 2: the change is sent to clients, and with 0 it isn't.
+    for (x, flags, sent) in [(2, 0, false), (6, 2, true)] {
+        rig.clients[steve].play_bytes = some([])
+        _ = expect(mut rig, steve, "bput {x} -60 2 {s.stone} {flags}", "status 0.")
+        check(told(rig, steve, x, -60, 2) == sent, "flags {flags}: Steve was told {not sent}")
+        _ = expect(mut rig, steve, "bget {x} -60 2", "is {s.stone}.")
+    }
+    rig.clients[steve].play_bytes = none
+
+    // 1: a lamp beside a redstone block set with 3 lights, with 2 it doesn't.
+    rig.console(String("setblock 2 -60 6 minecraft:redstone_lamp"))
+    rig.console(String("setblock 8 -60 6 minecraft:redstone_lamp"))
+    _ = expect(mut rig, steve, "bput 3 -60 6 {s.power} 3", "status 0.")
+    _ = expect(mut rig, steve, "bput 9 -60 6 {s.power} 2", "status 0.")
+    check(holds(mut rig, 2, -60, 6, "minecraft:redstone_lamp[lit=true]"), String("flags 3 left the lamp out"))
+    check(holds(mut rig, 8, -60, 6, "minecraft:redstone_lamp[lit=false]"), String("flags 2 lit the lamp"))
+
+    // 16: a torch on stone taken away with 3 pops and drops, with 19 it stays.
+    for x in [2, 8] {
+        rig.console("setblock {x} -60 10 minecraft:stone")
+        rig.console("setblock {x} -59 10 minecraft:torch")
+    }
+    _ = expect(mut rig, steve, "bput 2 -60 10 0 3", "status 0.")
+    _ = expect(mut rig, steve, "bput 8 -60 10 0 19", "status 0.")
+    check(holds(mut rig, 2, -59, 10, "minecraft:air"), String("flags 3 left the torch"))
+    check(holds(mut rig, 8, -59, 10, "minecraft:torch"), String("flags 19 popped the torch"))
+    check(items_near(rig, 2, 10) == 1 and items_near(rig, 8, 10) == 0, "the torches dropped {items_near(rig, 2, 10)} and {items_near(rig, 8, 10)}")
+
+    // 64: a powered lever taken away with 3 lets the lamp its stone powers go out, with 67, as a
+    // piston moves it, it doesn't.
+    for x in [2, 8] {
+        rig.console("setblock {x + 1} -60 14 minecraft:stone")
+        rig.console("setblock {x + 2} -60 14 minecraft:lever[face=wall,facing=east,powered=true]")
+        rig.console("setblock {x} -60 14 minecraft:redstone_lamp[lit=true]")
+    }
+    _ = expect(mut rig, steve, "bput 4 -60 14 0 3", "status 0.")
+    _ = expect(mut rig, steve, "bput 10 -60 14 0 67", "status 0.")
+    rig.tick_n(10)
+    check(holds(mut rig, 2, -60, 14, "minecraft:redstone_lamp[lit=false]"), String("flags 3 left the lamp lit"))
+    check(holds(mut rig, 8, -60, 14, "minecraft:redstone_lamp[lit=true]"), String("flags 67 put the lamp out"))
+
+    // 128: wire beside a redstone block set with 3 turns to it, with 131 it keeps its shape.
+    rig.console(String("setblock 2 -60 18 minecraft:redstone_wire"))
+    rig.console(String("setblock 8 -60 18 minecraft:redstone_wire"))
+    _ = expect(mut rig, steve, "bput 3 -60 18 {s.power} 3", "status 0.")
+    _ = expect(mut rig, steve, "bput 9 -60 18 {s.power} 131", "status 0.")
+    check(holds(mut rig, 2, -60, 18, "minecraft:redstone_wire[east=side]"), String("flags 3 left the wire's shape"))
+    check(holds(mut rig, 8, -60, 18, "minecraft:redstone_wire[east=none]"), String("flags 131 turned the wire"))
+
+    // 256: a chest taken away with 3 spills what it holds, with 259 it doesn't.
+    for x in [2, 8] {
+        rig.console("setblock {x} -60 22 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:3\}]\}")
+    }
+    _ = expect(mut rig, steve, "bput 2 -60 22 0 3", "status 0.")
+    _ = expect(mut rig, steve, "bput 8 -60 22 0 259", "status 0.")
+    check(items_near(rig, 2, 22) == 1 and items_near(rig, 8, 22) == 0, "the chests spilled {items_near(rig, 2, 22)} and {items_near(rig, 8, 22)}")
+
+    // 512: sand set in the air with 3 falls, with 515 it doesn't.
+    _ = expect(mut rig, steve, "bput 2 -55 26 {s.sand} 3", "status 0.")
+    _ = expect(mut rig, steve, "bput 8 -55 26 {s.sand} 515", "status 0.")
+    rig.tick_n(40)
+    check(holds(mut rig, 2, -55, 26, "minecraft:air") and holds(mut rig, 2, -60, 26, "minecraft:sand"), String("flags 3 left the sand up"))
+    check(holds(mut rig, 8, -55, 26, "minecraft:sand"), String("flags 515 let the sand fall"))
+
+    // A task's block, set as the tick's player phase ends, drops what it leaves without support
+    // as a command's does, with the random sequences lent to its level (CAL-2099).
+    rig.console(String("setblock 5 -60 34 minecraft:stone"))
+    rig.console(String("setblock 5 -59 34 minecraft:torch"))
+    _ = expect(mut rig, steve, "blater 5 -60 34 0 3", "later 0.")
+    rig.tick_n(5)
+    check(holds(mut rig, 5, -59, 34, "minecraft:air") and items_near(rig, 5, 34) == 1, "the task's torch dropped {items_near(rig, 5, 34)}")
+
+    // A suggestion's answer is a step: what its `tab_complete` handler set is set as it ends.
+    rig.send(steve, packet(ServerboundCommandSuggestion { request: 7, command: "/bput 5 -60 38 {s.stone} 3" }, State.Play))
+    rig.tick()
+    let suggested = rig.server.block_state_for_test(0, 5, -60, 38)
+    check(suggested == s.stone, "the suggestion's block: {suggested}, stone {s.stone}")
+
+    // Last, as a WebAssembly plugin can't run again after a fault until it's reloaded: three
+    // tasks in one step, of which only the first, which succeeds, sets its block.
+    let before = faults(mut rig)
+    check(before.is_empty(), "faults before the tasks: {before}")
+    _ = expect(mut rig, steve, "bpair {s.stone}", "paired 0 0 0.")
+    rig.tick_n(5)
+    // The failing task's error, then the bad one's panic, which a WebAssembly plugin traps on.
+    let kinds = faults(mut rig)
+    check(kinds == [String("failed"), String("panicked")], "the tasks faulted {kinds}")
+    let set = [rig.server.block_state_for_test(0, 14, -60, 10), rig.server.block_state_for_test(0, 16, -60, 10), rig.server.block_state_for_test(0, 18, -60, 10)]
+    check(set == [s.stone, 0u32, 0u32], "the tasks set {set}, stone {s.stone}")
+    stopped(mut rig)
+    println("{runtime}: each flag as vanilla's, no read-back, refusals, and a failed or faulted call's blocks dropped")
+}
+
+// --- Replays --------------------------------------------------------------------------------
+
+// A session of the builder's writes, recorded with `case_workers()` workers.
+fn recorded(dir: String) {
+    let threads = case_workers()
+    set_workers(threads)
+    var rig = recorded_server(dir.copy(), [String(ID)], load_vanilla_data(), join(dir.copy(), "world-{threads}"))
+    rig.server.reseed_levels(0, 1685)
+    let steve = prepared(mut rig)
+    let s = states(mut rig)
+    rig.console(String("setblock 2 -60 6 minecraft:redstone_lamp"))
+    rig.console(String("setblock 2 -60 22 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:3\}]\}"))
+    for line in ["bput 3 -60 6 {s.power} 3", "bput 2 -55 26 {s.sand} 3", "bput 8 -55 26 {s.sand} 515", "btiles 14 -60 6 {s.stone} {s.dirt} {s.planks} {s.stone}", "bput 2 -60 22 0 3", "bputget 14 -60 2 {s.stone}"] {
+        _ = said(mut rig, steve, line.copy())
+    }
+    rig.tick_n(40)
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "writes-{threads}.log"), rig.server.take_log())!
+}
+
+// The recording made on `made` workers replayed with `case_workers()`, in a process of its own,
+// as a native plugin binds to one host in a process.
+fn replayed(dir: String, made: usize) {
+    let threads = case_workers()
+    set_workers(threads)
+    var replay = open_server_on(load_vanilla_data(), Link.replay(read(join(dir.copy(), "writes-{made}.log"))!)!, join(dir.copy(), "replay-{made}-{threads}"), true, false)
+    replay.install_plugins(plugin_host(dir.copy(), [String(ID)], 5, true))
+    replay.reseed_levels(0, 1685)
+    let report = replay.replay_all()
+    check(report.same(), "the builder's writes recorded with {made} workers, replayed with {threads}: {report.to_string()}")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_WRITE_DIR") {
+        exercise(dir, variable("CALCITE_WRITE_RUNTIME") ?? String("native"))
+        return
+    }
+    if let dir = variable("CALCITE_WRITE_RECORD") {
+        recorded(dir)
+        return
+    }
+    if let dir = variable("CALCITE_WRITE_REPLAY_1") {
+        replayed(dir, 1)
+        return
+    }
+    if let dir = variable("CALCITE_WRITE_REPLAY_4") {
+        replayed(dir, 4)
+        return
+    }
+    let prebuilt = variable("CALCITE_WRITE_FIXTURES")
+    let publish = "CALCITE_BUILD_WRITE_FIXTURES"
+    if variable(publish) == none {
+        statuses()
+    }
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            check(build_plugin(dir.copy(), ID, String(BUILDER), CAPABILITIES, runtime == "wasm"), String("building builder needs calx"))
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+            remove_dir_all(dir)!
+            continue
+        }
+        // Native libraries stay mapped till the process that loaded them exits, which on Windows
+        // keeps their files.
+        let child = Command.new(current_exe()).arg("plugin_block_write").env("CALCITE_WRITE_DIR", dir.copy()).env("CALCITE_WRITE_RUNTIME", String(runtime)).output()!
+        check(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        print(child.text())
+        if runtime == "native" {
+            for threads in [1usize, 4] {
+                run_child_on("plugin_block_write", "CALCITE_WRITE_RECORD", dir.copy(), threads, true)
+            }
+            for threads in [1usize, 4] {
+                for key in ["CALCITE_WRITE_REPLAY_1", "CALCITE_WRITE_REPLAY_4"] {
+                    run_child_on("plugin_block_write", key, dir.copy(), threads, true)
+                }
+            }
+            println("native: the builder's writes, recorded with 1 and with 4 workers, replayed the same with each")
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

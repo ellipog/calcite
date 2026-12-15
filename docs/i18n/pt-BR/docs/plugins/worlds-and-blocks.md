@@ -30,7 +30,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-O host busca mundos, e lê blocos e heightmaps dentro das chamadas de um [provedor de IA de mobs](providers.md#mob-ai). Ainda não altera blocos, e todas as outras chamadas de bloco, chunk, som e partícula retornam `unsupported`.
+O host busca mundos, lê blocos e heightmaps nas chamadas de região, e define blocos nas chamadas de região que não são de um [provedor de IA de mobs](providers.md#mob-ai). Uma [verificação de permissão](providers.md#permission-checks) não faz nenhuma das duas coisas, e ali essas chamadas retornam `wrong_phase`. Todas as outras chamadas de bloco, chunk, som e partícula retornam `unsupported`.
 
 ## Mundos {#worlds}
 
@@ -38,7 +38,7 @@ O host busca mundos, e lê blocos e heightmaps dentro das chamadas de um [proved
 | --- | --- | --- |
 | `world_by_name(name)` | O mundo carregado de um ID de dimensão, como `minecraft:the_nether`. | `not_found`. `wrong_phase` onde o host não tem lista de mundos. |
 | `world_name(world)` | O ID de dimensão do mundo. Também funciona em chamadas de worldgen. | `stale_handle` para um mundo que não está carregado. |
-| `world_top_y(world, x, z, heightmap)` | O Y acima do bloco mais alto de uma coluna, por um dos heightmaps do vanilla, `HEIGHTMAP_WORLD_SURFACE` e os outros. Dentro das chamadas `mob_ai`, a partir dos mesmos blocos que `block_get` lê. | `bad_argument` para `HEIGHTMAP_WORLD_SURFACE_WG` e `HEIGHTMAP_OCEAN_FLOOR_WG`, que só um chunk sendo gerado guarda. `out_of_region` para outro mundo ou uma coluna fora da região que chama. `not_found` onde o chunk da coluna não está totalmente carregado. `stale_handle` para um mundo que não está carregado. `unsupported` fora das chamadas `mob_ai`. |
+| `world_top_y(world, x, z, heightmap)` | O Y acima do bloco mais alto de uma coluna, por um dos heightmaps do vanilla, `HEIGHTMAP_WORLD_SURFACE` e os outros, a partir dos mesmos blocos que `block_get` lê. | `bad_argument` para `HEIGHTMAP_WORLD_SURFACE_WG` e `HEIGHTMAP_OCEAN_FLOOR_WG`, que só um chunk sendo gerado guarda. `out_of_region` para outro mundo ou uma coluna fora da região que chama. `not_found` onde o chunk da coluna não está totalmente carregado. `stale_handle` para um mundo que não está carregado. `wrong_phase` na chamada de um provedor de permissões. |
 | `world_play_sound(world, sound, at, volume, pitch)` | Toca um evento de som para os jogadores ao alcance. Volume e tom normais são 1. | `unsupported`. |
 | `world_particles(world, particle, at, spread, count, speed)` | Mostra partículas aos jogadores ao alcance, como `/particle` faz. | `unsupported`. |
 | `world_create(name, settings)` | Cria ou carrega um mundo no namespace do plugin, pronto a partir do próximo tick. `settings` é um compound NBT: `dimension_type`, `generator`, `storage` e `seed`. Só na instância global. Exige o recurso e a capacidade `dynamic_worlds`. | `unsupported`. |
@@ -48,16 +48,24 @@ Um plugin não confiável só recebe a capacidade `dynamic_worlds` se o operador
 
 ## Blocos {#blocks}
 
-As escritas recebem flags `BLOCK_UPDATE_*`, como o `setBlock` do vanilla. O valor usual é `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS`. As escritas exigem `world_write`.
+As escritas recebem flags [`BlockUpdate`](../../../../../docs/plugins/api/types.md#blockupdate), como o `setBlock` do vanilla. O valor usual é `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS`. As escritas exigem `world_write`.
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
-| `block_get(world, pos)` | O estado de bloco em uma posição, dentro das chamadas `mob_ai`: em `sense` como estava antes de qualquer entidade se mover neste tick, em `act` como está no início do turno do mob, com o que os turnos anteriores mudaram. Acima e abaixo do mundo é `minecraft:void_air`. | `out_of_region` para outro mundo ou uma posição fora da região que chama. `not_found` onde o chunk dela não está totalmente carregado. `stale_handle` para um mundo que não está carregado. `unsupported` fora das chamadas `mob_ai`. |
-| `block_set(world, pos, state, flags)` | Define o estado de bloco em uma posição. | `unsupported`. |
-| `blocks_read(world, box)` | Todos os estados em um `BlockBox`, incluindo os dois cantos, como `u32`s little-endian na ordem Y, depois Z, depois X, então X muda mais rápido. No máximo 4.096 blocos, como um cubo de 16 por 16 por 16. Dentro das chamadas `mob_ai`, cada bloco como `block_get` o lê. | `bad_argument` para mais de 4.096 blocos ou um lado invertido. `out_of_region` para outro mundo ou uma caixa que alcança um chunk fora da região que chama. `not_found`, sem ler nada, onde um chunk da caixa não está totalmente carregado. `stale_handle` para um mundo que não está carregado. `unsupported` fora das chamadas `mob_ai`. |
-| `blocks_write(world, box, states, flags)` | Define todos os estados em uma caixa, na mesma ordem. | `unsupported`. |
+| `block_get(world, pos)` | O estado de bloco em uma posição, do mundo como ele está enquanto a chamada roda. No `sense` de `mob_ai` é como estava antes de qualquer entidade se mover neste tick, em `act` como está no início do turno do mob, com o que os turnos anteriores mudaram. Acima e abaixo do mundo é `minecraft:void_air`. | `out_of_region` para outro mundo ou uma posição fora da região que chama. `not_found` onde o chunk dela não está totalmente carregado. `stale_handle` para um mundo que não está carregado. `wrong_phase` na chamada de um provedor de permissões. |
+| `block_set(world, pos, state, flags)` | Define o estado de bloco em uma posição, como o `setBlock` do vanilla faz com `flags`, depois que a chamada dá certo. Veja [Quando os blocos são definidos](#when-blocks-are-set). | `bad_argument` para uma posição acima ou abaixo do mundo, um estado que não existe ou uma flag desconhecida. `out_of_region` para outro mundo ou uma posição fora da região que chama. `not_found` onde o chunk dela não está totalmente carregado. `budget_exceeded` ao passar de 32.768 blocos em uma chamada, contando os dos serviços dela. `stale_handle` para um mundo que não está carregado. `wrong_phase` em uma chamada `mob_ai` ou na chamada de um provedor de permissões. |
+| `blocks_read(world, box)` | Todos os estados em um `BlockBox`, incluindo os dois cantos, como `u32`s little-endian na ordem Y, depois Z, depois X, então X muda mais rápido. No máximo 4.096 blocos, como um cubo de 16 por 16 por 16. Cada bloco como `block_get` o lê. | `bad_argument` para mais de 4.096 blocos ou um lado invertido. `out_of_region` para outro mundo ou uma caixa que alcança um chunk fora da região que chama. `not_found`, sem ler nada, onde um chunk da caixa não está totalmente carregado. `stale_handle` para um mundo que não está carregado. `wrong_phase` na chamada de um provedor de permissões. |
+| `blocks_write(world, box, states, flags)` | Define todos os estados em uma caixa, na mesma ordem, cada um como `block_set` o define. No máximo 4.096 blocos. | `bad_argument` para mais de 4.096 blocos, um lado invertido ou estados que não têm 4 bytes por bloco. Qualquer recusa que `block_set` daria a um dos blocos recusa a caixa inteira, e nada é definido. |
 | `block_entity_nbt_read(world, pos)` | O NBT de uma entidade de bloco, como `/data get block` o mostra. | `unsupported`. |
 | `block_entity_nbt_merge(world, pos, nbt)` | Mescla NBT em uma entidade de bloco, como `/data merge block` faz, e a envia aos clientes. | `unsupported`. |
+
+## Quando os blocos são definidos {#when-blocks-are-set}
+
+As escritas de uma chamada não são definidas enquanto ela roda. O host confere cada uma quando a chamada a faz e a guarda com a chamada. Só uma chamada que dá certo define os blocos dela: uma que retorna um erro, falha ou fica sem tempo não define nenhum, enquanto uma chamada anterior no mesmo passo ainda define os dela.
+
+Os blocos são definidos quando termina o passo que fez a chamada. Um passo é um comando, um pacote e os eventos que ele dispara, a resposta a uma sugestão, a saída de um jogador, ou o tick de um bloco ou de uma entidade. As entradas, o `tick_start`, as mensagens e as tarefas que um tick roda para os jogadores formam um só passo, então uma tarefa não vê os blocos definidos por outra tarefa que vence no mesmo tick. Os blocos são definidos na ordem em que as chamadas os fizeram, depois do que o passo enfileirou antes deles. O que definir os blocos dispara vem em seguida, rodada a rodada: atualizações de vizinhos, callbacks de blocos e as escritas que eles fazem. Uma cadeia com mais de 512 rodadas para aí, e o servidor registra quantos blocos pulou. Definir um bloco e o callback que ele dispara ocupam uma rodada cada, então um callback que define um bloco que o chama de novo se repete umas 256 vezes.
+
+Então nem a chamada nem os handlers depois dela no mesmo passo leem as escritas dela: `block_get` logo depois de `block_set` dá o estado antigo. O host não consegue mostrar uma escrita antes de defini-la, porque o que o `setBlock` deixa pode ser diferente do estado pedido. Areia definida no ar cai, uma tocha sem nada embaixo se solta, e o `onPlace` de um bloco pode mudá-lo. Definir os blocos só depois que a chamada dá certo também faz uma chamada que falha no meio deixar o mundo como estava.
 
 ## Chunks {#chunks}
 
@@ -68,6 +76,6 @@ As escritas recebem flags `BLOCK_UPDATE_*`, como o `setBlock` do vanilla. O valo
 | `chunk_at(world, chunk_x, chunk_z)` | O chunk nessas coordenadas de chunk, para ler o NBT dele. | `unsupported`. |
 | `chunk_nbt_read(chunk)` | O NBT do chunk como o Anvil o salva, em um buffer temporário para `scratch_read`. | `unsupported`. |
 
-Ainda não estão no host: `world_play_sound`, `world_particles`, `world_create`, `world_unload`, `block_set`, `blocks_write`, `block_entity_nbt_read`, `block_entity_nbt_merge`, `chunk_section_read`, `chunk_section_write`, `chunk_at`, `chunk_nbt_read`. Elas retornam `unsupported`.
+Ainda não estão no host: `world_play_sound`, `world_particles`, `world_create`, `world_unload`, `block_entity_nbt_read`, `block_entity_nbt_merge`, `chunk_section_read`, `chunk_section_write`, `chunk_at`, `chunk_nbt_read`. Elas retornam `unsupported`.
 
 Referência (em inglês): [world](../../../../../docs/plugins/api/world.md), [block](../../../../../docs/plugins/api/block.md).
