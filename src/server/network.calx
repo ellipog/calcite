@@ -150,10 +150,10 @@ import server.entity_regions.{EntityRegions}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{StoreEvent, journal_kept_unflushed, plugin_pack_source, restart_stores}
 import server.i18n.{log_queue_too_deep}
-import plugin.abi_v1.{BlockNeighborCall, BlockPlaceCall, BlockTickCall, CALL_KIND_CALLBACK, EntityTickCall, REGISTRY_BLOCK}
-import plugin.callbacks.{delay_of}
+import plugin.abi_v1.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, CALL_KIND_CALLBACK, EntityInteractCall, EntityTickCall, REGISTRY_BLOCK}
+import plugin.callbacks.{delay_of, handled as answered_handled}
 import plugin.stats.{SLOT_CALLBACK}
-import world.callbacks.{BLOCK_NEIGHBOR, BLOCK_PLACE, BlockAsk, ENTITY_TICK, EntityAsk}
+import world.callbacks.{BLOCK_BREAK, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_USE, BlockAsk, ENTITY_INTERACT, ENTITY_TICK, EntityAsk}
 import world.level_queue.{MAX_GENERATION, QueueEntry as LevelEntry}
 import server.suppressed.{Suppressed}
 import server.crash_keeper.{Flush, Keep}
@@ -69216,6 +69216,41 @@ impl Network {
 
     // `Entity.interact` for any other entity (end crystal, item, falling block, display, etc.)
     // checking reach/border/spectator before shearing held leashes (CAL-1441).
+    // The `interact` callback of the custom entity `id`, of the type `kind`, in the level `d`,
+    // which the player of `con` used with `hand` where they reach it, before the default, with
+    // them lent back among the others so the call finds them (CAL-2160, D2371): whether the
+    // plugin answered that it handled it. `rest` is the packet's, with where on it they clicked.
+    fn entity_interact_callback(mut self, con: mut Connection, d: usize, id: i32, kind: i32, hand: i32, secondary: bool, rest: List<u8>) -> bool {
+        if self.driver == none or d >= self.entities.len() { return false }
+        let caller = self.callback_caller(REGISTRY_ENTITY_TYPE, u32.wrap(kind)) else return false
+        if caller.2 & ENTITY_INTERACT == 0 { return false }
+        if self.entities[d] == none { return false }
+        let b = self.entities[d]!.list.bounds_of(id) else return false
+        let (tx, _, tz) = self.entities[d]!.list.place(id) else return false
+        let pose = con.player.entity_data.number(POSE_ID)
+        let near = entity_in_reach(con.player.attributes, pose, con.player.scale, con.player.x, con.player.y, con.player.z, b, 3.0)
+        if not self.world.dims[d].border.within(f64(i32.saturate(tx.floor())), f64(i32.saturate(tz.floor()))) or not near or con.player.mode == GameType.Spectator {
+            return false
+        }
+        var flags: u32 = 0
+        var point = (0.0, 0.0, 0.0)
+        if rest.len() > 1 {
+            let (at, _) = read_lp_vec3(rest, 0)
+            point = at
+            flags |= 1
+        }
+        if secondary { flags |= 2 }
+        let (px, py, pz) = point
+        let world = AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw
+        let input = EntityInteractCall { entity: mob_handle(id), world: world, player: plugin_player(con), hand: u32.wrap(hand), flags: flags, x: px, y: py, z: pz }.encode()
+        let lent = self.lend_player(con)
+        self.tick_callbacks = none
+        let answer = self.call_back(d, caller, ENTITY_INTERACT, input, i32.saturate(tx.floor()) >> 4, i32.saturate(tz.floor()) >> 4, 0)
+        self.tick_callbacks = none
+        self.take_lent(mut con, lent)
+        return if let a = answer { answered_handled(a) } else { false }
+    }
+
     fn use_other_entity(mut self, con: mut Connection, d: usize, es: own LevelEntities, id: i32, hand: i32) {
         let b = es.list.bounds_of(id) else {
             self.put_entities(d, es)
@@ -74943,12 +74978,35 @@ impl Network {
         return false
     }
 
+    // The `use` callback of the custom block `state` at `x`, `y`, `z`, which the player of `con`
+    // uses as `who` says, before its template's use, with them lent back among the others so the
+    // call finds them (CAL-2160, D2371): whether the plugin answered that it handled it.
+    fn block_use_callback(mut self, con: mut Connection, d: usize, state: u32, x: i32, y: i32, z: i32, who: User) -> bool {
+        if self.driver == none { return false }
+        let caller = self.callback_caller(REGISTRY_BLOCK, state) else return false
+        if caller.2 & BLOCK_USE == 0 { return false }
+        var flags: u32 = 0
+        if con.player.shift { flags |= 1 }
+        if who.held != none { flags |= 2 }
+        let world = AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw
+        let rest = BlockUseCall { world: world, x: x, y: y, z: z, state: state, player: plugin_player(con), hand: u32.wrap(who.hand), face: u32.wrap(who.face), flags: flags, hit_x: who.at_x, hit_y: who.at_y, hit_z: who.at_z }.encode()
+        let lent = self.lend_player(con)
+        self.tick_callbacks = none
+        let answer = self.call_back(d, caller, BLOCK_USE, rest, x >> 4, z >> 4, 0)
+        self.tick_callbacks = none
+        self.take_lent(mut con, lent)
+        return if let a = answer { answered_handled(a) } else { false }
+    }
+
     // The block `state` at `x`, `y`, `z` used as `who` says, with what's held, then, for the main
     // hand where that tries an empty one, without it, `world.block_use`: which consumed the click,
     // 1 for the use with what's held, 2 for the one without, 0 for neither, none to refuse
     // the click without falling through to the held item; what it does to the
     // player put in `handed`. What it'd do that Calcite doesn't yet is told of.
     fn block_used(mut self, con: mut Connection, d: usize, f: Facts, p: PlaceFacts, state: u32, x: i32, y: i32, z: i32, who: User, handed: mut List<Handed>) -> i32? {
+        // A custom block's `use` that its plugin handled is the block's own use, and its
+        // template's doesn't run (CAL-2160, D2371).
+        if self.block_use_callback(mut con, d, state, x, y, z, who) { return some(2) }
         let items = self.items.take() else return some(0)
         var missing = List<String>()
         let lent_maps = self.maps_acquire(d)
@@ -82018,8 +82076,25 @@ impl Network {
                 self.send_level_events_with(d, mut con)
                 self.bee_nest_trigger(mut con, f, adjusted, held.copy(), left)
             }
+            // A custom block's `break`, after its template's `playerDestroy` (CAL-2160, D2371).
+            self.block_break_callback(mut con, d, adjusted, x, y, z)
         }
         return true
+    }
+
+    // The `break` callback of the custom block `state` the player of `con` broke at `x`, `y`,
+    // `z`, with them lent back among the others so the call finds them (CAL-2160, D2371).
+    fn block_break_callback(mut self, con: mut Connection, d: usize, state: u32, x: i32, y: i32, z: i32) {
+        if self.driver == none { return }
+        let caller = self.callback_caller(REGISTRY_BLOCK, state) else return
+        if caller.2 & BLOCK_BREAK == 0 { return }
+        let world = AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw
+        let rest = BlockBreakCall { world: world, x: x, y: y, z: z, state: state, player: plugin_player(con) }.encode()
+        let lent = self.lend_player(con)
+        self.tick_callbacks = none
+        _ = self.call_back(d, caller, BLOCK_BREAK, rest, x >> 4, z >> 4, 0)
+        self.tick_callbacks = none
+        self.take_lent(mut con, lent)
     }
 
     fn emit_break_edits(mut self, d: usize, x: i32, y: i32, z: i32, edit: BreakEdits) {
@@ -89101,6 +89176,15 @@ impl Network {
             if let slot = self.slot_of_entity(p.entity_id) {
                 self.use_player(mut con, d, es, slot, hand)
                 return true
+            }
+            // A custom entity's `interact` first, and the default not where its plugin handled
+            // it (CAL-2160, D2371).
+            if let (ckind, callbacks) = es.list.custom_callbacks(p.entity_id) {
+                if callbacks & ENTITY_INTERACT != 0 {
+                    self.put_entities(d, es)
+                    if self.entity_interact_callback(mut con, d, p.entity_id, ckind, hand, secondary, p.rest) { return true }
+                    es = self.take_entities(d)
+                }
             }
             // Any other entity inherits `Entity.interact`, shearing any leashes it holds (CAL-1441).
             self.use_other_entity(mut con, d, es, p.entity_id, hand)
