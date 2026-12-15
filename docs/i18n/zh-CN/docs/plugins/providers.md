@@ -269,7 +269,7 @@ pub struct Paths {}
 impl Part for Paths {
     fn part_load(ctx: GlobalCtx) ! AbiError {
         try ctx.path_malus_set(String("minecraft:zombie"), PATH_TYPE_WATER, -1.0f32)
-        let thorns = try ctx.registry_register(REGISTRY_BLOCK, String("thorns"), try nbt(#"{template: "minecraft:short_grass"}"#))
+        let thorns = try ctx.registry_register(REGISTRY_BLOCK, String("thorns"), try nbt(#"{template: "minecraft:dead_bush"}"#))
         let state = try ctx.block_states_register(thorns, try nbt(#"{}"#))
         try ctx.path_block_type_set(state, PATH_TYPE_DAMAGING)
     }
