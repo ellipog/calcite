@@ -1267,10 +1267,10 @@ CALCITE_V1_IMPORT("goal_move") int32_t calcite_v1_goal_move(uint64_t ctx, const 
 CALCITE_V1_IMPORT("goal_add") int32_t calcite_v1_goal_add(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, int32_t priority, uint32_t flags, uint32_t every_tick, uint64_t* out);
 /* Registers a method on the management server's JSON-RPC API as `plugin:<id>/<name>`, `<id>` being
  * this plugin's ID. Its calls arrive as `rpc` calls in the global scope, on the server's thread on
- * the tick budget, and are recorded for `--replay` with the requests. `rpc.discover` doesn't list
- * it; `calcite:plugins` lists each plugin's methods with their descriptions. The method is gone
- * once the plugin is disabled or unloaded, and a live reload's new version registers its own. (ID
- * 156)
+ * the budget for clients, as a player's command does, and are recorded for `--replay` with the
+ * requests. `rpc.discover` doesn't list it; `calcite:plugins` lists each plugin's methods with
+ * their descriptions. The method is gone once the plugin is disabled or unloaded, and a live
+ * reload's new version registers its own. (ID 156)
  */
 CALCITE_V1_IMPORT("rpc_register") int32_t calcite_v1_rpc_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* description_ptr, size_t description_len, uint64_t* out);
 

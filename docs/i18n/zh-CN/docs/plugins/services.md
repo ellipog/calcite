@@ -111,7 +111,7 @@ pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
 grant = ["management_rpc"]
 ```
 
-`@rpc_method(name, description:)` 用于 `fn(ctx: GlobalCtx, params: String) -> String`，该函数也可以以 `String` 或 `AbiError` 失败。它在插件加载时注册方法，并在每次调用时在服务器线程上、全局作用域中、按插件的 tick 预算运行该函数。`params` 是请求的 `params` 的 JSON 文本，没有时为空；函数的返回值即结果，是 JSON 文本，为空时表示 `null`。以 `String` 失败时返回错误 -32603，文本作为错误的 `data`，在字符边界处截断到最多 1 KiB。以 `AbiError` 失败时返回同样的错误，但没有 `data`。两者都不算出错，因此客户端发送错误的请求无法让插件被禁用。
+`@rpc_method(name, description:)` 用于 `fn(ctx: GlobalCtx, params: String) -> String`，该函数也可以以 `String` 或 `AbiError` 失败。它在插件加载时注册方法，因此未获授予该能力的插件无法加载。每次调用都在服务器线程上、全局作用域中运行该函数，与玩家的命令一样使用插件面向客户端的预算：每次调用独享 tick 预算，不计插件自身的调用；一个 tick 内面向客户端的调用用完其份额后，该 tick 内的后续调用会被跳过。`params` 是请求的 `params` 的 JSON 文本，没有时为空；函数的返回值即结果，是 JSON 文本，为空时表示 `null`。以 `String` 失败时返回错误 -32603，文本作为错误的 `data`，在字符边界处截断到最多 1 KiB。以 `AbiError` 失败时返回同样的错误，但没有 `data`。两者都不算出错。
 
 下面的时钟插件以服务器的 tick 回答 `plugin:clock/tick`：
 
@@ -136,7 +136,7 @@ pub fn tick(ctx: GlobalCtx, params: String) -> String ! String {
 
 客户端发送 `{"jsonrpc":"2.0","id":1,"method":"plugin:clock/tick"}`，得到 `{"jsonrpc":"2.0","id":1,"result":1234}`。
 
-panic、预算停止或不是 JSON 的结果返回 -32603，且没有 `data`。详情写入日志和崩溃报告，panic 或预算停止会像任何调用一样记一次出错。与原版方法一样，插件方法只在服务器启动后才会响应。插件被禁用或卸载时，它的方法随之消失，此后调用该方法返回 -32601（找不到方法）。热重载会移除旧版本的方法，由新版本注册自己的方法；重载失败时，旧版本保留它们。
+panic、预算停止、被跳过的调用或不是 JSON 的结果返回 -32603，且没有 `data`，详情写入日志。panic 或预算停止还会写入崩溃报告，并像任何调用一样记一次出错，因此方法遇到错误的 `params` 时应以 `String` 失败，而不是 panic：客户端反复发送会导致 panic 的请求，就会让插件被禁用。与原版方法一样，插件方法只在服务器启动后才会响应。插件被禁用或卸载时，它的方法随之消失，此后调用该方法返回 -32601（找不到方法）。热重载会移除旧版本的方法，由新版本注册自己的方法；重载失败时，旧版本保留它们。
 
 `calcite:plugins` 列出每个插件的方法及其描述。`rpc.discover` 不会列出这些方法，因此其文档与原版保持一致。插件的方法调用在其计时中有自己的一行 `rpc`。录制会把这些请求与服务器的其他输入一起保存，因此回放会再次运行每个方法。
 

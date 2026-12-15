@@ -111,7 +111,7 @@ A plugin can also add methods to the management server's JSON-RPC API, which its
 grant = ["management_rpc"]
 ```
 
-`@rpc_method(name, description:)` goes on `fn(ctx: GlobalCtx, params: String) -> String`, which may also fail with `String` or `AbiError`. It registers the method as the plugin loads, and runs the function for each call on the server thread, in the global scope, on the plugin's tick budget. `params` is the request's `params` as JSON text, empty when it has none, and what the function returns is the result, as JSON text, empty for `null`. A failure with `String` answers error -32603 with the text as the error's `data`, cut to at most 1 KiB on a character's edge. A failure with `AbiError` answers the same error with no `data`. Neither counts as a fault, so a client sending bad requests can't get the plugin disabled.
+`@rpc_method(name, description:)` goes on `fn(ctx: GlobalCtx, params: String) -> String`, which may also fail with `String` or `AbiError`. It registers the method as the plugin loads, so a plugin that isn't granted the capability doesn't load. Each call runs the function on the server thread, in the global scope, on the plugin's budget for clients, as a player's command does: the call has the tick budget to itself, apart from the plugin's own calls, and once calls for clients have used their part of a tick, further calls in that tick are skipped. `params` is the request's `params` as JSON text, empty when it has none, and what the function returns is the result, as JSON text, empty for `null`. A failure with `String` answers error -32603 with the text as the error's `data`, cut to at most 1 KiB on a character's edge. A failure with `AbiError` answers the same error with no `data`. Neither counts as a fault.
 
 This clock answers `plugin:clock/tick` with the server's tick:
 
@@ -136,7 +136,7 @@ pub fn tick(ctx: GlobalCtx, params: String) -> String ! String {
 
 A client sends `{"jsonrpc":"2.0","id":1,"method":"plugin:clock/tick"}` and gets `{"jsonrpc":"2.0","id":1,"result":1234}`.
 
-A panic, a budget stop or a result that isn't JSON answers -32603 with no `data`. The details go to the log and the crash report, and a panic or a budget stop counts as a fault, as in any call. Plugin methods answer only once the server has started, as vanilla's do. A method goes when its plugin is disabled or unloaded, and a call to it then answers -32601, method not found. A live reload drops the old version's methods and the new version registers its own; when the reload fails, the old version keeps them.
+A panic, a budget stop, a skipped call or a result that isn't JSON answers -32603 with no `data`, with the details in the log. A panic or a budget stop also writes a crash report and counts as a fault, as in any call, so a method should fail with a `String` on bad `params` rather than panic: a client that keeps sending a request that panics gets the plugin disabled. Plugin methods answer only once the server has started, as vanilla's do. A method goes when its plugin is disabled or unloaded, and a call to it then answers -32601, method not found. A live reload drops the old version's methods and the new version registers its own; when the reload fails, the old version keeps them.
 
 `calcite:plugins` lists each plugin's methods with their descriptions. `rpc.discover` doesn't list them, so its document stays vanilla's. A plugin's method calls have a row of their own, `rpc`, in its timings. A recording keeps the requests with the server's other input, so a replay runs each method again.
 

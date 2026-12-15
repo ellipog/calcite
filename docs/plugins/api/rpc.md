@@ -11,7 +11,7 @@ Methods a plugin adds to the management server's JSON-RPC API, which its clients
 
 ## rpc_register
 
-Registers a method on the management server's JSON-RPC API as `plugin:<id>/<name>`, `<id>` being this plugin's ID. Its calls arrive as `rpc` calls in the global scope, on the server's thread on the tick budget, and are recorded for `--replay` with the requests. `rpc.discover` doesn't list it; `calcite:plugins` lists each plugin's methods with their descriptions. The method is gone once the plugin is disabled or unloaded, and a live reload's new version registers its own.
+Registers a method on the management server's JSON-RPC API as `plugin:<id>/<name>`, `<id>` being this plugin's ID. Its calls arrive as `rpc` calls in the global scope, on the server's thread on the budget for clients, as a player's command does, and are recorded for `--replay` with the requests. `rpc.discover` doesn't list it; `calcite:plugins` lists each plugin's methods with their descriptions. The method is gone once the plugin is disabled or unloaded, and a live reload's new version registers its own.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
