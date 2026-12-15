@@ -35,7 +35,11 @@
 /// chunks' records until the chunk threads say it's on the disk; a clean stop removes them all.
 /// The entity threads' journals let go of a full save's records only once the saver's holds no file
 /// but the one it writes now, so none holds a chunk's newer write the saver's older snapshot would
-/// be recovered without (CAL-1945, D2322).
+/// be recovered without (CAL-1945, D2322). Each record is marked, in memory only, with the number
+/// of the last full save whose base came before it was taken: once the threads say they've written
+/// what a full save handed them, the records taken before its base are let go of, whatever their
+/// tick, and neither journal leaves a record out as the same as one taken before its last base, so
+/// what stands for a chunk is never a record a prune lets go of first (CAL-1976, D2373).
 ///
 /// **Recovery**, `recover`, on every start before the world's read: each journal read to its last
 /// whole batch, then refused whole, and moved aside to `refused-<time>/`, unless every batch
@@ -2862,18 +2866,18 @@ pub struct JournalSetup {
     pub locale: Locale = Locale.En
 }
 
-// What a new journal file keeps of the one before: nothing; the chunks' records newer than a
-// tick, less, with a full save's number, those of the tick after it taken before that save's
-// base, as `stays` says; or every key's last record.
+// What a new journal file keeps of the one before: nothing; the chunks' records taken after the
+// base of the full save numbered as given, or every one of them with 0 (CAL-1976); or every key's
+// last record.
 enum Keep {
     Nothing
-    Spatial(u64, u64?)
+    Spatial(u64)
     All
 }
 
 // Metadata kept in memory per journal key instead of duplicating full compressed payloads in RAM:
-// tick, payload CRC32C, payload byte length, and the number of the last full save's base before
-// it was taken (CAL-1976), 24 bytes vs ~20 KB per chunk.
+// tick, payload CRC32C, payload byte length, and the number of the last full save whose base came
+// before it was taken (CAL-1976), 24 bytes vs ~20 KB per chunk. The number isn't in the file.
 struct LatestMeta {
     tick: u64
     sum: u32
@@ -2881,17 +2885,14 @@ struct LatestMeta {
     gen: u64 = 0
 }
 
-// Whether the record `m` stays where those of the tick `above` and before are let go of, and
-// with `since`, those of the tick after it taken before the base of the full save numbered
-// `since` too: that save, of that tick, came after them (CAL-1976).
-fn stays(m: LatestMeta, above: u64, since: u64?) -> bool {
-    if m.tick <= above {
-        return false
+// The lower of `a` and `b`, `b` where there's no `a`.
+fn lower(a: u64?, b: u64) -> u64? {
+    if let x = a {
+        if x < b {
+            return some(x)
+        }
     }
-    if let s = since {
-        return m.tick - 1 != above or m.gen >= s
-    }
-    return true
+    return some(b)
 }
 
 /// The journal the saver, or an entity thread, writes, as the module's top says.
@@ -2920,8 +2921,11 @@ pub struct Journal {
     // would be with those records let go of (CAL-1945).
     repeat_upto: u64? = none
     // The number of the last full save's base it was told of, which each record `add` writes is
-    // marked with (CAL-1976).
+    // marked with unless it's given one (CAL-1976).
     gen: u64 = 0
+    // The lowest number a record its file holds is marked with, superseded ones too; none where
+    // it holds none. A prune by a higher number starts a new file (CAL-1976).
+    oldest: u64? = none
 }
 
 impl Journal {
@@ -2949,6 +2953,7 @@ impl Journal {
         var want = Map<String, LatestMeta>()
         var order = List<String>()
         var most: u64 = 0
+        var oldest: u64? = none
         for key in self.order {
             if not self.meta.contains(key) {
                 continue
@@ -2956,13 +2961,14 @@ impl Journal {
             let m = self.meta[key]
             let kept = match keep {
                 Keep.Nothing => false,
-                Keep.Spatial(above, since) => spatial(key) and stays(m, above, since),
+                Keep.Spatial(from) => spatial(key) and m.gen >= from,
                 Keep.All => true,
             }
             if kept {
                 if m.tick > most {
                     most = m.tick
                 }
+                oldest = lower(oldest, m.gen)
                 want.insert(key.copy(), m)
                 order.push(key.copy())
             }
@@ -3066,6 +3072,7 @@ impl Journal {
         self.current_path = some(name.copy())
         self.meta = want
         self.order = kept_order
+        self.oldest = oldest
         self.seq = new_seq
         if new_seq > 0 {
             self.batches += 1
@@ -3084,11 +3091,15 @@ impl Journal {
     }
 
     /// Adds `entries`, files and chunks of the world by their keys, ticks and bytes, as one batch
-    /// of the tick `tick`, with one write and one sync. A key whose bytes are what the journal last
-    /// has for it is left out, unless that record is of the tick `repeat_through` was last given
-    /// or before (or forced). If writing or rotating fails, the last valid journal file and its
-    /// recorded metadata are kept intact so a subsequent retry preserves prior committed records.
-    pub fn add(mut self, tick: u64, entries: List<(String, u64, List<u8>)>, lines: mut List<Entry>, force: List<bool> = []) {
+    /// of the tick `tick`, with one write and one sync, each marked with the number in `gens` at
+    /// its place, the last full save whose base came before it was taken, or with none there, the
+    /// last it was told of (CAL-1976). A key whose bytes are what the journal last has for it is
+    /// left out, unless that record was taken before the base of the entry's number (CAL-1976),
+    /// which a prune lets go of before the entry's, or is of the tick `repeat_through` was last
+    /// given or before, or the entry's forced. If writing or rotating fails, the last valid journal
+    /// file and its recorded metadata are kept intact so a subsequent retry preserves prior
+    /// committed records.
+    pub fn add(mut self, tick: u64, entries: List<(String, u64, List<u8>)>, lines: mut List<Entry>, force: List<bool> = [], gens: List<u64> = []) {
         if self.file == none {
             let keep = if self.current_path != none and not self.meta.is_empty() { Keep.All } else { Keep.Nothing }
             if not self.start_file(keep, true, mut lines) {
@@ -3100,11 +3111,13 @@ impl Journal {
         var batch_meta = Map<String, LatestMeta>()
         var batch_new = Set<String>()
         var batch_new_order = List<String>()
+        var batch_oldest: u64? = none
         for i in 0..entries.len() {
             let (key, t, bytes) = entries[i]
             let sum = crc32c(bytes.copy())
             let len = bytes.len()
             let forced = i < force.len() and force[i]
+            let gen = if i < gens.len() { gens[i] } else { self.gen }
             let prev: LatestMeta? = if batch_meta.contains(key) {
                 some(batch_meta[key])
             } else if self.meta.contains(key) {
@@ -3113,14 +3126,15 @@ impl Journal {
                 none
             }
             if let p = prev {
-                if not forced and p.sum == sum and p.len == len and not self.repeats(p.tick) {
+                if not forced and p.sum == sum and p.len == len and p.gen >= gen and not self.repeats(p.tick) {
                     continue
                 }
             } else if not batch_new.contains(key) {
                 batch_new.insert(key.copy())
                 batch_new_order.push(key.copy())
             }
-            batch_meta.insert(key.copy(), LatestMeta { tick: t, sum: sum, len: len, gen: self.gen })
+            batch_oldest = lower(batch_oldest, gen)
+            batch_meta.insert(key.copy(), LatestMeta { tick: t, sum: sum, len: len, gen: gen })
             records.push(Record { kind: KIND_FILE, tick: t, key: key.copy(), payload: bytes.copy() })
         }
         if records.is_empty() {
@@ -3155,6 +3169,9 @@ impl Journal {
         for (key, m) in batch_meta {
             self.meta.insert(key.copy(), m)
         }
+        if let b = batch_oldest {
+            self.oldest = lower(self.oldest, b)
+        }
         self.seq = next_seq
         self.size += u64(framed.len())
         self.bytes += u64(framed.len())
@@ -3171,32 +3188,27 @@ impl Journal {
     /// the full save's number, each record from here on is marked as taken after its base, as
     /// `since_base` does.
     pub fn base(mut self, lines: mut List<Entry>, gen: u64 = 0) {
-        self.last_ok = self.start_file(Keep.Spatial(0, none), true, mut lines)
+        self.last_ok = self.start_file(Keep.Spatial(0), true, mut lines)
         self.since_base(gen)
     }
 
     /// Each record from here on marked as taken after the base of the full save numbered `gen`,
-    /// or of a later one it was told of, for `prune`'s `since` (CAL-1976).
+    /// or of a later one it was told of, for `prune` (CAL-1976).
     pub fn since_base(mut self, gen: u64) {
         if gen > self.gen {
             self.gen = gen
         }
     }
 
-    /// The chunk threads have written every chunk saved at the tick `tick` and before: their
-    /// records of then and before let go of, in a new journal, where there are any. With `since`,
-    /// those of the tick after it taken before the base of the full save numbered `since`, which
-    /// they've written too, go as well: that save, of that tick, came after them (CAL-1976).
-    pub fn prune(mut self, tick: u64, lines: mut List<Entry>, since: u64? = none) {
-        var any = false
-        for key in self.order {
-            if self.meta.contains(key) and not stays(self.meta[key], tick, since) {
-                any = true
-                break
+    /// The chunk threads have written every chunk handed them before the base of the full save
+    /// numbered `gen`: the records taken before it let go of, in a new journal, where its file
+    /// holds any, its last record of a key or one after it (CAL-1976). Whatever their tick: the
+    /// game's time can stand, and a batch can come between ticks.
+    pub fn prune(mut self, gen: u64, lines: mut List<Entry>) {
+        if let o = self.oldest {
+            if o < gen {
+                self.last_ok = self.start_file(Keep.Spatial(gen), true, mut lines)
             }
-        }
-        if any {
-            self.last_ok = self.start_file(Keep.Spatial(tick, since), true, mut lines)
         }
     }
 

@@ -63,12 +63,15 @@ pub enum Ask {
     /// The saver's atomic rescue-journal batch `seq` failed to write or sync; do not advance
     /// `durable`, and resolve any waiting `FlushAt` probes <= `seq` with `false` (CAL-1761).
     Failed(u64)
-    /// The rescue journal's writes of the tick given and before let go of: they're on the disk.
+    /// The rescue journal's writes handed before the base of the full save numbered as given let
+    /// go of: they're on the disk (CAL-1976).
     Prune(u64)
     /// A repeat of one of the rescue journal's writes of the tick given and before written again
-    /// from here, as it is once they're let go of (CAL-1945), by the writes handed before it not
-    /// in the log yet too (CAL-1976).
+    /// from here, as it is once they're let go of (CAL-1945).
     Repeat(u64)
+    /// The full save numbered as given has handed over its writes: each handed from here is marked
+    /// as after its base, for `Prune` and for what the log leaves out (CAL-1976).
+    Base(u64)
     /// What it holds to write written, then whether all writes succeeded sent back (CAL-909).
     Flush(Sender<bool>)
     /// Writes only what is already durable-ready under `Gate`, then sends whether writes succeeded.
@@ -171,6 +174,9 @@ pub struct PendingEntityWrite {
     pub coalesced: bool = false
     pub need: u64 = 0
     pub repeat: u64? = none
+    // The number of the last full save whose base the thread was told of before it was handed the
+    // write, which the log marks its record with (CAL-1976).
+    pub gen: u64 = 0
 }
 
 pub struct PendingEntityWrites {
@@ -206,42 +212,23 @@ impl PendingEntityWrites {
     }
 
     pub fn put(mut self, pos: ChunkPos, tag: own Tag?, tick: u64, now: u64) {
-        self.put_gated(pos, tag, tick, now, 0, none)
+        self.put_gated(pos, tag, tick, now, 0, none, 0)
     }
 
-    pub fn put_gated(mut self, pos: ChunkPos, tag: own Tag?, tick: u64, now: u64, need: u64, repeat: u64?) {
+    pub fn put_gated(mut self, pos: ChunkPos, tag: own Tag?, tick: u64, now: u64, need: u64, repeat: u64?, gen: u64) {
         let key = chunk_key(pos.x, pos.z)
         if let idx = self.at.get(key) {
             let keep_at = self.list[idx].at_ns
-            self.list[idx] = PendingEntityWrite { pos: pos, tag: tag, tick: tick, at_ns: keep_at, journaled: false, coalesced: true, need: need, repeat: repeat }
+            self.list[idx] = PendingEntityWrite { pos: pos, tag: tag, tick: tick, at_ns: keep_at, journaled: false, coalesced: true, need: need, repeat: repeat, gen: gen }
             return
         }
         self.at.insert(key, self.list.len())
-        self.list.push(PendingEntityWrite { pos: pos, tag: tag, tick: tick, at_ns: now, journaled: false, coalesced: false, need: need, repeat: repeat })
+        self.list.push(PendingEntityWrite { pos: pos, tag: tag, tick: tick, at_ns: now, journaled: false, coalesced: false, need: need, repeat: repeat, gen: gen })
         match self.since {
             none => self.since = some(now),
             some(prev) => if now < prev {
                 self.since = some(now)
             },
-        }
-    }
-
-    /// Each write not in the log yet has it write a repeat of a record of `tick` or before again,
-    /// as one put from here on does (CAL-1976): a full save puts its writes before it tells the
-    /// log of the records it's to repeat, and its write of a chunk the same as the log's record
-    /// of the full save before is to be newer than what the saver took of the chunk since.
-    pub fn repeat_through(mut self, tick: u64) {
-        for i in 0..self.list.len() {
-            if self.list[i].journaled {
-                continue
-            }
-            let raise = match self.list[i].repeat {
-                some(r) => r < tick,
-                none => true,
-            }
-            if raise {
-                self.list[i].repeat = some(tick)
-            }
         }
     }
 
@@ -427,6 +414,8 @@ pub struct EntityIoState {
     wal: Journal? = none
     folder_key: String = String()
     repeat_upto: u64? = none
+    // The number of the last full save whose base it was told of (CAL-1976).
+    gen: u64 = 0
     gated: bool = false
     durable: u64 = 0
     gate_failed_from: u64 = 0
@@ -549,6 +538,7 @@ impl EntityIoState {
         var max_repeat: u64? = none
         var entries = List<(String, u64, List<u8>)>()
         var force = List<bool>()
+        var gens = List<u64>()
         var most: u64 = 0
         for i in 0..self.writes.list.len() {
             if self.writes.list[i].journaled {
@@ -576,6 +566,7 @@ impl EntityIoState {
             }
             entries.push((spatial_key(self.folder_key, pos), t, bytes))
             force.push(self.writes.list[i].coalesced)
+            gens.push(self.writes.list[i].gen)
         }
         var durable = journal.active()
         if not entries.is_empty() {
@@ -583,7 +574,7 @@ impl EntityIoState {
             if let r = max_repeat {
                 journal.repeat_through(r)
             }
-            journal.add(most, entries, mut logged, force)
+            journal.add(most, entries, mut logged, force, gens)
             durable = journal.active()
             self.wal_failed = not durable
             if durable {
@@ -687,6 +678,8 @@ impl EntityIoState {
             if let r = self.repeat_upto {
                 journal.repeat_through(r)
             }
+            // Each marked with the last base the log was told of, as the batch is handed in one ask
+            // and journaled as it comes (CAL-1976).
             journal.add(most, entries, mut logged, force)
             let active = journal.active()
             self.wal_failed = not active
@@ -1352,7 +1345,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                     }
                     return if wait_for_ask { true } else { flushed }
                 }
-                s.writes.put_gated(pos, tag, tick, s.now_ns(), 0, s.repeat_upto)
+                s.writes.put_gated(pos, tag, tick, s.now_ns(), 0, s.repeat_upto, s.gen)
                 s.flush_overflow_while_failed()
             }
         },
@@ -1369,7 +1362,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                     }
                     return if wait_for_ask { true } else { flushed }
                 }
-                s.writes.put_gated(pos, tag, tick, s.now_ns(), need_seq, s.repeat_upto)
+                s.writes.put_gated(pos, tag, tick, s.now_ns(), need_seq, s.repeat_upto, s.gen)
                 s.flush_overflow_while_failed()
             }
         },
@@ -1425,7 +1418,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                 flags.reverse()
                 while let (pos, tag, tick) = queue.pop() {
                     let was_coalesced = flags.pop() ?? false
-                    s.writes.put_gated(pos, tag, tick, now, 0, s.repeat_upto)
+                    s.writes.put_gated(pos, tag, tick, now, 0, s.repeat_upto, s.gen)
                     if was_coalesced {
                         if let idx = s.writes.place(chunk_key(pos.x, pos.z)) {
                             s.writes.list[idx].coalesced = true
@@ -1458,14 +1451,16 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                 var queue = items
                 queue.reverse()
                 while let (pos, tag, tick, need_seq) = queue.pop() {
-                    s.writes.put_gated(pos, tag, tick, now, need_seq, s.repeat_upto)
+                    s.writes.put_gated(pos, tag, tick, now, need_seq, s.repeat_upto, s.gen)
                 }
                 s.flush_overflow_while_failed()
             }
         },
         Ask.Journal(setup, key) => {
             var logged = List<Entry>()
-            s.wal = some(Journal.open(setup, String(), mut logged))
+            var opened = Journal.open(setup, String(), mut logged)
+            opened.since_base(s.gen)
+            s.wal = some(opened)
             s.folder_key = key
             s.repeat_upto = none
             s.wal_failed = false
@@ -1534,21 +1529,21 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             }
             s.flush_overflow_while_failed()
         },
-        Ask.Prune(tick) => {
+        Ask.Prune(gen) => {
             if let j = s.wal.take() {
                 var journal = j
                 var logged = List<Entry>()
-                var pending_at_or_before = not s.pending_regions.is_empty()
-                if not pending_at_or_before {
+                var pending_before = not s.pending_regions.is_empty()
+                if not pending_before {
                     for w in s.writes.list {
-                        if w.tick <= tick {
-                            pending_at_or_before = true
+                        if w.gen < gen {
+                            pending_before = true
                             break
                         }
                     }
                 }
-                if journal.active() and not pending_at_or_before {
-                    journal.prune(tick, mut logged)
+                if journal.active() and not pending_before {
+                    journal.prune(gen, mut logged)
                 }
                 if not journal.active() {
                     s.invalidate_journaled()
@@ -1568,13 +1563,22 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             if advance {
                 s.repeat_upto = some(tick)
             }
-            s.writes.repeat_through(tick)
             if s.writes.is_empty() {
                 if let j = s.wal.take() {
                     var journal = j
                     journal.repeat_through(tick)
                     s.wal = some(journal)
                 }
+            }
+        },
+        Ask.Base(gen) => {
+            if gen > s.gen {
+                s.gen = gen
+            }
+            if let j = s.wal.take() {
+                var journal = j
+                journal.since_base(gen)
+                s.wal = some(journal)
             }
         },
         Ask.Close => {
@@ -1963,13 +1967,25 @@ impl EntityJobs {
         return EntityGate { to: self.to_asks.copy() }
     }
 
-    /// Lets the rescue journal's log go of the writes of `tick` and before (CAL-1040).
-    pub fn prune(mut self, tick: u64) {
+    /// Lets the rescue journal's log go of the writes handed before the base of the full save
+    /// numbered `gen` (CAL-1040, CAL-1976).
+    pub fn prune(mut self, gen: u64) {
         self.flush_write_group()
         if self.storage != none {
             return
         }
-        self.to_asks.send(Ask.Prune(tick))
+        self.to_asks.send(Ask.Prune(gen))
+    }
+
+    /// Tells the thread the full save numbered `gen` has handed over its writes: each handed from
+    /// here is marked as after its base (CAL-1976). Only once it's started, as it marks writes for
+    /// its log, which starts it.
+    pub fn base(mut self, gen: u64) {
+        self.flush_write_group()
+        if self.storage != none {
+            return
+        }
+        self.to_asks.send(Ask.Base(gen))
     }
 
     /// Has the rescue journal's log write a repeat of one of its writes of `tick` and before
