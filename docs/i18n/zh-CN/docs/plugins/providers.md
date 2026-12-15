@@ -334,6 +334,40 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 
 把生物移到服务器线程上，可能会让它们的效果（例如掉落物的 ID 和种子）相对于其他区域的生物以不同的顺序发生，因此即使每一层都原样传递每个操作、每次攻击都得到原版的回答，数据包也可能与没有插件时不同。无论一个还是多个工作线程，以及重放时，它们都相同。`mob_ai` 声明也以同样方式移动生物。
 
+## 方块规则 {#block-rules}
+
+`"block_rules"` 提供者接管一个方块的行为，原版方块和自定义方块都可以。目标是方块的 ID，如 `minecraft:redstone_lamp`，或某个自定义方块的 ID。`*` 会以 `unsupported` 失败，因为对所有方块的声明会让每次邻居更新都变成一次插件调用。插件可以声明另一个插件添加的自定义方块，即使那个插件在它之后加载。所有插件加载完毕后仍不指向任何方块的目标，什么也不声明。
+
+```calx
+import calcite.{AbiError, BLOCK_RULE_ACTION_KEEP, BlockRuleAnswer, RegionCtx}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "steady")
+pub struct Steady {
+    lamps: Lamps
+}
+
+// Redstone lamps stay as they are when a block beside them changes.
+@override("block_rules", target: "minecraft:redstone_lamp", replace: true)
+pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    return BlockRuleAnswer { action: BLOCK_RULE_ACTION_KEEP }.encode()
+}
+```
+
+`neighbor_changed`，操作 0，在原版的 `neighborChanged` 会运行的地方运行：被声明方块旁边的方块改变时，各种邻居更新都会调用它，原版快速路径会跳过的方块（如石头）也一样。它的输入是 `BlockNeighborCall`，它用 `BlockRuleAnswer` 回答：
+
+- `vanilla`：方块自己的代码运行，与没有声明时相同。对于自定义方块，就是先运行它的模板的代码，再运行它的 `neighbor` 回调。
+- `keep`：什么都不运行，方块保持原样。自定义方块的 `neighbor` 回调也不运行。
+- `set`：方块变成回答中的状态，与 `setBlock` 使用标志 3 时相同，其他任何东西都不运行，包括回调。
+
+`random_tick`（操作 1）和 `redstone_power`（操作 2）可以声明，但目前还不会被调用。[提供者参考](../../../../../docs/plugins/api/providers.md#block_rules)给出了每个操作的输入和输出字节。
+
+每个操作运行该方块的链：先是它的包装，`priority` 最高者在前，其次是先加载的插件；然后是一个替换，按[谁胜出](#who-wins)所述选出；最后是原版。`plugins/overrides.toml` 中的 `[block_rules]` 为某个方块指定替换，如 `"minecraft:redstone_lamp" = "steady"`。一层最多把操作传下去一次，用它的部件的 `call_next` 或 `call_vanilla`。原版的回答总是 `vanilla`，原版的代码在链返回后运行，因此把每个操作都传下去的链不会改变任何东西。一个游戏刻运行的是在它开始时已启用的插件的声明。
+
+操作在更新中途于服务器线程上运行，并且只读取：会改变内容的函数返回 `wrong_phase`，`service_call` 和 `event_fire` 返回 `denied`。方块读取是实时的，即更新发生时世界的样子。`random_u64` 从插件自己的随机流取值，与原版的随机数分开，因此录制会以相同方式重放。
+
+调用出错、超时、返回错误或回答超出范围时，这次更新使用原版的回答。超出范围指：回答不是 `BlockRuleAnswer`、动作未知，或为 `set` 但状态是服务器没有的。
+
 ## 提供者 {#providers}
 
 每个提供者都注明了所需的功能。插件可以在依赖某项功能之前用 `has_feature` 检查。
@@ -347,7 +381,7 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 | `"spawning"` | `providers` | 0 `natural`、1 `special` | 自然生成器和特殊生成器。 |
 | `"combat"` | `providers` | 0 `damage`、1 `attack_strength`、2 `invulnerability` | 伤害、护甲、附魔、击退、横扫攻击、盾牌和伤害冷却。见[战斗](#combat)。 |
 | `"physics"` | `providers` | 0 `move` | 实体移动、重力、阻力和弹射物飞行。 |
-| `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | 方块行为，适用于自定义方块和原版方块。 |
+| `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | 方块行为，适用于自定义方块和原版方块。见[方块规则](#block-rules)。 |
 | `"loot"` | `providers` | 0 `roll` | 战利品表抽取。 |
 | `"recipes"` | `providers` | 0 `match` | 配方匹配和结果。 |
 | `"trades"` | `providers` | 0 `offers` | 村民和流浪商人的交易。 |
@@ -357,6 +391,6 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 
 [提供者参考](../../../../../docs/plugins/api/providers.md)给出了每个操作的输入和输出字节。
 
-当前已路由：`"combat"`、`"mob_ai"`、`"permissions"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage` 和 `invulnerability` 会被调用。
+当前已路由：`"block_rules"`、`"combat"`、`"mob_ai"`、`"permissions"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage` 和 `invulnerability` 会被调用。`"block_rules"` 的操作中只有 `neighbor_changed` 会被调用。
 
 参考文档（英文）：[provider](../../../../../docs/plugins/api/provider.md)、[providers](../../../../../docs/plugins/api/providers.md)。

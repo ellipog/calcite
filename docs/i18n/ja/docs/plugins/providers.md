@@ -334,6 +334,40 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 
 モブをサーバーのスレッドに移すと、ドロップの ID やシードなど、その効果の順序がほかのリージョンのモブに対して変わることがあります。そのため、どのレイヤーも各操作を変えずに渡し、どの攻撃もバニラの答えになる場合でも、パケットはプラグインなしで動かした場合と異なることがあります。ワーカーが 1 つでも複数でも、また再生でも同じです。`mob_ai` の取得も同じようにモブを移します。
 
+## ブロックのルール {#block-rules}
+
+`"block_rules"` プロバイダーは、バニラまたはカスタムのブロックの挙動を引き継ぎます。対象はブロックの ID で、`minecraft:redstone_lamp` のように指定するか、カスタムブロックの ID です。`*` は `unsupported` で失敗します。すべてのブロックに対する取得は、隣接更新のたびにプラグインを呼び出すことになるからです。プラグインは、別のプラグインが追加するカスタムブロックを、そのプラグインが後から読み込まれる場合でも取得できます。すべてのプラグインが読み込まれた後にどのブロックも指さない対象は、何も取得しません。
+
+```calx
+import calcite.{AbiError, BLOCK_RULE_ACTION_KEEP, BlockRuleAnswer, RegionCtx}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "steady")
+pub struct Steady {
+    lamps: Lamps
+}
+
+// Redstone lamps stay as they are when a block beside them changes.
+@override("block_rules", target: "minecraft:redstone_lamp", replace: true)
+pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    return BlockRuleAnswer { action: BLOCK_RULE_ACTION_KEEP }.encode()
+}
+```
+
+`neighbor_changed`（操作 0）は、バニラの `neighborChanged` が実行される場所で実行されます。取得したブロックの隣のブロックが変わったとき、あらゆる種類の隣接更新で呼ばれ、石のようにバニラの高速経路が飛ばすブロックでも呼ばれます。入力は `BlockNeighborCall` で、`BlockRuleAnswer` で答えます。
+
+- `vanilla`：取得がない場合と同じく、ブロック自身のコードが実行されます。カスタムブロックでは、テンプレートのコード、続いてその `neighbor` コールバックです。
+- `keep`：何も実行されず、ブロックはそのままです。カスタムブロックの `neighbor` コールバックも実行されません。
+- `set`：ブロックは、フラグ 3 の `setBlock` と同じように答えの状態になり、コールバックを含め、ほかには何も実行されません。
+
+`random_tick`（操作 1）と `redstone_power`（操作 2）は取得できますが、まだ呼び出されません。各操作の入力と出力のバイト列は[プロバイダーリファレンス](../../../../../docs/plugins/api/providers.md#block_rules)にあります。
+
+各操作は、ブロックの連鎖を実行します。まずラップが `priority` の高い順に、同じなら先に読み込まれたプラグインから実行され、次に[優先されるプラグイン](#who-wins)のとおりに選ばれた置き換えが 1 つ、最後にバニラが続きます。`plugins/overrides.toml` の `[block_rules]` は、`"minecraft:redstone_lamp" = "steady"` のように、ブロックに置き換えを指定します。レイヤーは、部品の `call_next` または `call_vanilla` で、操作を最大 1 回だけ次に渡します。バニラの答えは常に `vanilla` で、バニラのコードは連鎖が戻った後に実行されるので、すべての操作を次に渡す連鎖は何も変えません。ティックでは、その開始時点で有効なプラグインの取得が実行されます。
+
+操作は更新の途中にサーバーのスレッドで実行され、読み取りだけを行います。何かを変更する関数は `wrong_phase` を返し、`service_call` と `event_fire` は `denied` を返します。ブロックの読み取りは、更新の時点のワールドのライブの値です。`random_u64` はバニラの乱数とは別の、プラグイン専用のストリームから値を引くので、記録は同じように再生されます。
+
+呼び出しがフォールトした、時間切れになった、エラーを返した、または範囲外の答えを返した場合、その更新にはバニラの答えが使われます。範囲外とは、`BlockRuleAnswer` でない、未知のアクションを持つ、またはサーバーにない状態への `set` である答えです。
+
 ## プロバイダー {#providers}
 
 各プロバイダーには、必要な機能が示されています。プラグインは機能に依存する前に `has_feature` で確認できます。
@@ -347,7 +381,7 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 | `"spawning"` | `providers` | 0 `natural`、1 `special` | 自然スポーンと特殊スポーン。 |
 | `"combat"` | `providers` | 0 `damage`、1 `attack_strength`、2 `invulnerability` | ダメージ、防具、エンチャント、ノックバック、なぎ払い攻撃、盾、ダメージクールダウン。[戦闘](#combat)を参照してください。 |
 | `"physics"` | `providers` | 0 `move` | エンティティの移動、重力、抗力、投射物の飛行。 |
-| `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | カスタムブロックとバニラのブロックの挙動。 |
+| `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | カスタムブロックとバニラのブロックの挙動。[ブロックのルール](#block-rules)を参照してください。 |
 | `"loot"` | `providers` | 0 `roll` | ルートテーブルの抽選。 |
 | `"recipes"` | `providers` | 0 `match` | レシピの照合と結果。 |
 | `"trades"` | `providers` | 0 `offers` | 村人と行商人の取引内容。 |
@@ -357,6 +391,6 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 
 各操作の入力と出力のバイト列は[プロバイダーリファレンス](../../../../../docs/plugins/api/providers.md)にあります。
 
-現在ルーティングされるもの：`"combat"`、`"mob_ai"`、`"permissions"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。`"worldgen"` の操作のうち呼び出されるのは `stage` だけで、それも `terrain` ステージに対してのみです。`"combat"` の操作のうち呼び出されるのは `damage` と `invulnerability` だけです。
+現在ルーティングされるもの：`"block_rules"`、`"combat"`、`"mob_ai"`、`"permissions"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。`"worldgen"` の操作のうち呼び出されるのは `stage` だけで、それも `terrain` ステージに対してのみです。`"combat"` の操作のうち呼び出されるのは `damage` と `invulnerability` だけです。`"block_rules"` の操作のうち呼び出されるのは `neighbor_changed` だけです。
 
 リファレンス（英語）：[プロバイダー](../../../../../docs/plugins/api/provider.md)、[プロバイダー一覧](../../../../../docs/plugins/api/providers.md)。

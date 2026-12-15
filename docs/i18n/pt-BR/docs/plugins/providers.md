@@ -334,6 +334,40 @@ Um mob cujo tipo uma reivindicação cobre para `damage` ou `invulnerability` s�
 
 Mover mobs para a thread do servidor pode ordenar os efeitos deles, como os IDs e as sementes do que eles derrubam, de outro jeito em relação aos mobs de outras regiões, então os pacotes podem diferir de uma execução sem plugin, mesmo quando cada camada passa cada op sem mudanças e cada golpe recebe a resposta do vanilla. Eles são os mesmos com uma ou várias threads de trabalho e em uma reprodução. As reivindicações de `mob_ai` movem mobs do mesmo jeito.
 
+## Regras de blocos {#block-rules}
+
+Um provedor de `"block_rules"` assume o que um bloco faz, do vanilla ou personalizado. O alvo é o ID do bloco, como `minecraft:redstone_lamp`, ou o de um bloco personalizado. `*` falha com `unsupported`, porque uma reivindicação em todos os blocos transformaria cada atualização de vizinhos em uma chamada a um plugin. Um plugin pode reivindicar um bloco personalizado que outro plugin adiciona, mesmo que esse plugin carregue depois. Um alvo que não nomeia nenhum bloco depois que todos os plugins carregaram não reivindica nada.
+
+```calx
+import calcite.{AbiError, BLOCK_RULE_ACTION_KEEP, BlockRuleAnswer, RegionCtx}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "steady")
+pub struct Steady {
+    lamps: Lamps
+}
+
+// Redstone lamps stay as they are when a block beside them changes.
+@override("block_rules", target: "minecraft:redstone_lamp", replace: true)
+pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    return BlockRuleAnswer { action: BLOCK_RULE_ACTION_KEEP }.encode()
+}
+```
+
+`neighbor_changed`, a op 0, roda onde o `neighborChanged` do vanilla rodaria: quando um bloco ao lado do bloco reivindicado muda, em qualquer tipo de atualização de vizinhos, e também em blocos como a pedra, que os caminhos rápidos do vanilla pulam. A entrada dela é um `BlockNeighborCall`, e ela responde com um `BlockRuleAnswer`:
+
+- `vanilla`: o código do próprio bloco roda, como sem reivindicação. Em um bloco personalizado, é o código do modelo dele e depois o callback `neighbor` dele.
+- `keep`: nada roda, e o bloco fica como está. O callback `neighbor` de um bloco personalizado também não roda.
+- `set`: o bloco passa para o estado da resposta, como o `setBlock` faz com as flags 3, e nada mais roda, nem o callback.
+
+`random_tick`, a op 1, e `redstone_power`, a op 2, podem ser reivindicadas, mas ainda não são chamadas. A [referência de provedores](../../../../../docs/plugins/api/providers.md#block_rules) mostra os bytes de entrada e saída de cada op.
+
+Cada op roda a cadeia do bloco: os encapsulamentos dele, primeiro a maior `priority` e depois o plugin que carregou primeiro; depois uma substituição, escolhida como diz [Quem vence](#who-wins); depois o vanilla. `[block_rules]` em `plugins/overrides.toml` fixa a substituição para um bloco, como `"minecraft:redstone_lamp" = "steady"`. Uma camada passa a op adiante no máximo uma vez, com `call_next` ou `call_vanilla` da parte dela. A resposta do vanilla é sempre `vanilla`, e o código do vanilla roda quando a cadeia retorna, então uma cadeia que passa todas as ops adiante não muda nada. Um tick roda as reivindicações dos plugins ativados quando ele começa.
+
+As ops rodam na thread do servidor no meio da atualização, e só leem: funções que mudam algo retornam `wrong_phase`, e `service_call` e `event_fire` retornam `denied`. As leituras de blocos são ao vivo, como o mundo está na atualização. `random_u64` tira valores de um fluxo próprio do plugin, separado dos aleatórios do vanilla, então uma gravação é reproduzida igual.
+
+Quando uma chamada tem uma falha grave, fica sem tempo, retorna um erro ou responde fora do intervalo, essa atualização usa a resposta do vanilla. Fora do intervalo é uma resposta que não é um `BlockRuleAnswer`, tem uma ação desconhecida, ou é `set` com um estado que o servidor não tem.
+
 ## Provedores {#providers}
 
 Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recurso com `has_feature` antes de depender dele.
@@ -347,7 +381,7 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 | `"spawning"` | `providers` | 0 `natural`, 1 `special` | Spawners naturais e especiais. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability` | Dano, armadura, encantamentos, knockback, ataques de varredura, escudos e o cooldown de dano. Veja [Combate](#combat). |
 | `"physics"` | `providers` | 0 `move` | Movimento de entidades, gravidade, arrasto e voo de projéteis. |
-| `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | O comportamento dos blocos, personalizados e do vanilla. |
+| `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | O comportamento dos blocos, personalizados e do vanilla. Veja [Regras de blocos](#block-rules). |
 | `"loot"` | `providers` | 0 `roll` | Sorteios de tabelas de loot. |
 | `"recipes"` | `providers` | 0 `match` | Correspondência e resultados de receitas. |
 | `"trades"` | `providers` | 0 `offers` | Ofertas de aldeões e do vendedor ambulante. |
@@ -357,6 +391,6 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 
 A [referência de provedores](../../../../../docs/plugins/api/providers.md) mostra os bytes de entrada e saída de cada op.
 
-Roteados hoje: `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage` e `invulnerability` são chamadas.
+Roteados hoje: `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage` e `invulnerability` são chamadas. Das ops de `"block_rules"`, só `neighbor_changed` é chamada.
 
 Referência (em inglês): [provider](../../../../../docs/plugins/api/provider.md), [providers](../../../../../docs/plugins/api/providers.md).

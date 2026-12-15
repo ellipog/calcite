@@ -334,6 +334,40 @@ A mob whose type a claim covers for `damage` or `invulnerability` ticks on the s
 
 Moving mobs to the server's thread can order their effects, such as the IDs and seeds of their drops, differently against mobs in other regions, so the packets can differ from a run with no plugin, even where every layer hands each op on unchanged and each hit gets vanilla's answer. They're the same on one worker or many and on a replay. `mob_ai` claims move mobs in the same way.
 
+## Block rules
+
+A `"block_rules"` provider takes over what a block does, vanilla or custom. The target is the block's ID, such as `minecraft:redstone_lamp`, or a custom block's. `*` fails with `unsupported`, as a claim on every block would make every neighbor update a plugin call. A plugin can claim a custom block another plugin adds, even one that loads after it. A target that names no block once every plugin has loaded claims nothing.
+
+```calx
+import calcite.{AbiError, BLOCK_RULE_ACTION_KEEP, BlockRuleAnswer, RegionCtx}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "steady")
+pub struct Steady {
+    lamps: Lamps
+}
+
+// Redstone lamps stay as they are when a block beside them changes.
+@override("block_rules", target: "minecraft:redstone_lamp", replace: true)
+pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    return BlockRuleAnswer { action: BLOCK_RULE_ACTION_KEEP }.encode()
+}
+```
+
+`neighbor_changed`, op 0, runs where vanilla's `neighborChanged` would: when a block beside the claimed block changes, for every kind of neighbor update, and also for blocks such as stone that vanilla's fast paths skip. Its input is a `BlockNeighborCall`, and it answers with a `BlockRuleAnswer`:
+
+- `vanilla`: the block's own code runs, as with no claim. For a custom block, that's its template's code and then its `neighbor` callback.
+- `keep`: nothing runs, and the block stays as it is. A custom block's `neighbor` callback doesn't run either.
+- `set`: the block becomes the answer's state, as `setBlock` does with flags 3, and nothing else runs, the callback included.
+
+`random_tick`, op 1, and `redstone_power`, op 2, can be claimed but aren't called yet. The [provider reference](api/providers.md#block_rules) gives each op's input and output bytes.
+
+Each op runs the block's chain: its wraps, the highest `priority` first and then the plugin that loaded first; then one replacement, picked as [Who wins](#who-wins) says; then vanilla. `[block_rules]` in `plugins/overrides.toml` pins the replacement for a block, as `"minecraft:redstone_lamp" = "steady"`. A layer hands the op on at most once, with its part's `call_next` or `call_vanilla`. Vanilla's answer is always `vanilla`, and vanilla's code runs once the chain returns, so a chain that hands every op on changes nothing. A tick runs the claims of the plugins enabled as it starts.
+
+Ops run on the server's thread in the middle of the update, and only read: functions that change something return `wrong_phase`, and `service_call` and `event_fire` return `denied`. Block reads are live, as the level is at the update. `random_u64` draws from a stream of the plugin's own, apart from vanilla's randoms, so a recording replays the same.
+
+A call that faults, runs out of time, returns an error or answers out of range gets vanilla's answer for that update. Out of range is an answer that isn't a `BlockRuleAnswer`, has an unknown action, or is `set` with a state the server doesn't have.
+
 ## Providers
 
 Each provider names the feature it needs. A plugin can check a feature with `has_feature` before relying on it.
@@ -347,7 +381,7 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 | `"spawning"` | `providers` | 0 `natural`, 1 `special` | Natural and special spawners. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability` | Damage, armor, enchantments, knockback, sweeps, shields and the damage cooldown. See [Combat](#combat). |
 | `"physics"` | `providers` | 0 `move` | Entity movement, gravity, drag and projectile flight. |
-| `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | Block behavior, for custom and vanilla blocks. |
+| `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | Block behavior, for custom and vanilla blocks. See [Block rules](#block-rules). |
 | `"loot"` | `providers` | 0 `roll` | Loot table rolls. |
 | `"recipes"` | `providers` | 0 `match` | Recipe matching and results. |
 | `"trades"` | `providers` | 0 `offers` | Villager and wandering trader offers. |
@@ -357,6 +391,6 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 
 The [provider reference](api/providers.md) gives each op's input and output bytes.
 
-Routed today: `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage. Of the `"combat"` ops only `damage` and `invulnerability` are called.
+Routed today: `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage. Of the `"combat"` ops only `damage` and `invulnerability` are called. Of the `"block_rules"` ops only `neighbor_changed` is called.
 
 Reference: [provider](api/provider.md), [providers](api/providers.md).

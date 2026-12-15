@@ -334,6 +334,40 @@ Un mob cuyo tipo cubre una reclamación para `damage` o `invulnerability` solo s
 
 Mover mobs al hilo del servidor puede ordenar sus efectos, como los IDs y las semillas de lo que sueltan, de otra forma frente a los mobs de otras regiones, así que los paquetes pueden diferir de una ejecución sin plugin, aunque cada capa pase cada op sin cambios y cada golpe reciba la respuesta de vanilla. Son los mismos con uno o varios hilos de trabajo y en una reproducción. Las reclamaciones de `mob_ai` mueven los mobs de la misma forma.
 
+## Reglas de bloques {#block-rules}
+
+Un proveedor de `"block_rules"` se encarga de lo que hace un bloque, de vanilla o personalizado. El objetivo es el ID del bloque, como `minecraft:redstone_lamp`, o el de un bloque personalizado. `*` falla con `unsupported`, porque una reclamación sobre todos los bloques convertiría cada actualización de vecinos en una llamada a un plugin. Un plugin puede reclamar un bloque personalizado que añade otro plugin, aunque ese plugin cargue después. Un objetivo que no nombra ningún bloque una vez cargados todos los plugins no reclama nada.
+
+```calx
+import calcite.{AbiError, BLOCK_RULE_ACTION_KEEP, BlockRuleAnswer, RegionCtx}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "steady")
+pub struct Steady {
+    lamps: Lamps
+}
+
+// Redstone lamps stay as they are when a block beside them changes.
+@override("block_rules", target: "minecraft:redstone_lamp", replace: true)
+pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    return BlockRuleAnswer { action: BLOCK_RULE_ACTION_KEEP }.encode()
+}
+```
+
+`neighbor_changed`, la op 0, se ejecuta donde se ejecutaría `neighborChanged` de vanilla: cuando cambia un bloque junto al bloque reclamado, en cualquier tipo de actualización de vecinos, y también en bloques como la piedra que los caminos rápidos de vanilla se saltan. Su entrada es un `BlockNeighborCall`, y responde con un `BlockRuleAnswer`:
+
+- `vanilla`: se ejecuta el código propio del bloque, como sin reclamación. En un bloque personalizado, es el código de su plantilla y luego su callback `neighbor`.
+- `keep`: no se ejecuta nada y el bloque se queda como está. El callback `neighbor` de un bloque personalizado tampoco se ejecuta.
+- `set`: el bloque pasa al estado de la respuesta, como hace `setBlock` con las banderas 3, y no se ejecuta nada más, tampoco el callback.
+
+`random_tick`, la op 1, y `redstone_power`, la op 2, se pueden reclamar, pero todavía no se llaman. La [referencia de proveedores](../../../../../docs/plugins/api/providers.md#block_rules) indica los bytes de entrada y salida de cada op.
+
+Cada op ejecuta la cadena del bloque: sus envoltorios, primero la `priority` más alta y después el plugin que se cargó primero; luego un reemplazo, elegido como dice [Quién gana](#who-wins); y luego vanilla. `[block_rules]` en `plugins/overrides.toml` fija el reemplazo para un bloque, como `"minecraft:redstone_lamp" = "steady"`. Una capa pasa la op adelante como mucho una vez, con `call_next` o `call_vanilla` de su componente. La respuesta de vanilla es siempre `vanilla`, y el código de vanilla se ejecuta cuando la cadena vuelve, así que una cadena que pasa adelante todas las ops no cambia nada. Un tick ejecuta las reclamaciones de los plugins activados al empezar.
+
+Las ops se ejecutan en el hilo del servidor en mitad de la actualización, y solo leen: las funciones que cambian algo devuelven `wrong_phase`, y `service_call` y `event_fire` devuelven `denied`. Las lecturas de bloques son en vivo, como está el mundo en la actualización. `random_u64` saca valores de un flujo propio del plugin, aparte de los aleatorios de vanilla, así que una grabación se reproduce igual.
+
+Cuando una llamada da un fallo grave, se queda sin tiempo, devuelve un error o responde fuera de rango, esa actualización usa la respuesta de vanilla. Fuera de rango es una respuesta que no sea un `BlockRuleAnswer`, tenga una acción desconocida, o sea `set` con un estado que el servidor no tiene.
+
 ## Proveedores {#providers}
 
 Cada proveedor indica la característica que necesita. Un plugin puede comprobar una característica con `has_feature` antes de depender de ella.
@@ -347,7 +381,7 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 | `"spawning"` | `providers` | 0 `natural`, 1 `special` | Los spawners naturales y especiales. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability` | Daño, armadura, encantamientos, retroceso, ataques de barrido, escudos y el enfriamiento de daño. Consulta [Combate](#combat). |
 | `"physics"` | `providers` | 0 `move` | Movimiento de entidades, gravedad, rozamiento y vuelo de proyectiles. |
-| `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | El comportamiento de los bloques, tanto personalizados como de vanilla. |
+| `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | El comportamiento de los bloques, tanto personalizados como de vanilla. Consulta [Reglas de bloques](#block-rules). |
 | `"loot"` | `providers` | 0 `roll` | Tiradas de tablas de botín. |
 | `"recipes"` | `providers` | 0 `match` | Coincidencia de recetas y sus resultados. |
 | `"trades"` | `providers` | 0 `offers` | Ofertas de los aldeanos y del comerciante errante. |
@@ -357,6 +391,6 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 
 La [referencia de proveedores](../../../../../docs/plugins/api/providers.md) indica los bytes de entrada y salida de cada op.
 
-Se enrutan hoy: `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. De las ops de `"worldgen"` solo se llama a `stage`, y solo para la etapa `terrain`. De las ops de `"combat"` solo se llama a `damage` e `invulnerability`.
+Se enrutan hoy: `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. De las ops de `"worldgen"` solo se llama a `stage`, y solo para la etapa `terrain`. De las ops de `"combat"` solo se llama a `damage` e `invulnerability`. De las ops de `"block_rules"` solo se llama a `neighbor_changed`.
 
 Referencia (en inglés): [proveedor](../../../../../docs/plugins/api/provider.md), [proveedores](../../../../../docs/plugins/api/providers.md).
