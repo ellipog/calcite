@@ -1,0 +1,148 @@
+module plugin.virtual_hud
+
+import chat.component.{Component}
+import nbt.tag.{Accounter, read_any}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST}
+import plugin.storage.{fits_depth, fits_payload}
+import protocol.play.{BossShown}
+import std.nbt.{Tag, encode_any}
+
+pub struct Sidebar {
+    pub title: Component
+    pub lines: List<Component>
+}
+
+pub struct TeamView {
+    pub name: Component
+    pub prefix: Component
+    pub suffix: Component
+    pub color: i32?
+    pub members: List<String>
+}
+
+pub struct TabEntry {
+    pub label: Component
+    pub latency: i32
+    pub order: i32
+}
+
+pub enum HudView {
+    Boss(BossShown)
+    Sidebar(Sidebar)
+    Team(TeamView)
+    Tab(TabEntry)
+}
+
+pub struct Hud {
+    pub fields: LinkedMap<String, Tag>
+    pub display: HudView
+    pub bytes: List<u8>
+}
+
+pub fn hud_kind(kind: u32) -> bool {
+    return kind == VIRTUAL_KIND_BOSS_BAR or kind == VIRTUAL_KIND_SCOREBOARD or kind == VIRTUAL_KIND_TAB_LIST
+}
+
+fn text(tag: Tag) -> Component ! i32 {
+    var size = 1usize
+    if not fits_depth(tag, 32) or not fits_payload(tag, mut size) { fail STATUS_BAD_ARGUMENT }
+    var bytes = List<u8>()
+    encode_any(tag, mut bytes)
+    var at = 0usize
+    var budget = Accounter.with_quota(2097152)
+    let t = match read_any(bytes, mut at, mut budget) {
+        ok(t) => t,
+        err(_) => fail STATUS_BAD_ARGUMENT,
+    }
+    return match Component.from_nbt(t) {
+        ok(c) => c,
+        err(_) => fail STATUS_BAD_ARGUMENT,
+    }
+}
+
+fn allowed(m: LinkedMap<String, Tag>, keys: List<str>) -> bool {
+    for (key, _) in m {
+        var found = false
+        for k in keys {
+            if key == k { found = true }
+        }
+        if not found { return false }
+    }
+    return true
+}
+
+fn title(m: LinkedMap<String, Tag>, key: str, required: bool = true) -> Component ! i32 {
+    if let t = m.find(String(key)) { return try text(t.copy()) }
+    if required { fail STATUS_BAD_ARGUMENT }
+    return Component.literal("")
+}
+
+fn integer(m: LinkedMap<String, Tag>, key: str, default: i32, low: i32, high: i32) -> i32 ! i32 {
+    let tag = m.find(String(key)) else return default
+    let Tag.Int(n) = tag else fail STATUS_BAD_ARGUMENT
+    if n < low or n > high { fail STATUS_BAD_ARGUMENT }
+    return n
+}
+
+fn board_mode(m: LinkedMap<String, Tag>) -> String ! i32 {
+    let t = m.find(String("mode")) else return "sidebar"
+    if let Tag.String(s) = t { return s.copy() }
+    fail STATUS_BAD_ARGUMENT
+}
+
+fn board(m: LinkedMap<String, Tag>) -> HudView ! i32 {
+    let mode = try board_mode(m)
+    if mode == "sidebar" {
+        if not allowed(m, ["mode", "title", "lines"]) { fail STATUS_BAD_ARGUMENT }
+        var lines = List<Component>()
+        if let t = m.find(String("lines")) {
+            let Tag.List(list) = t else fail STATUS_BAD_ARGUMENT
+            if list.len() > 15 { fail STATUS_BAD_ARGUMENT }
+            for line in list { lines.push(try text(line.copy())) }
+        }
+        return HudView.Sidebar(Sidebar { title: try title(m, "title"), lines: lines })
+    }
+    if mode != "team" or not allowed(m, ["mode", "title", "prefix", "suffix", "color", "members"]) { fail STATUS_BAD_ARGUMENT }
+    var members = List<String>()
+    if let t = m.find(String("members")) {
+        let Tag.List(list) = t else fail STATUS_BAD_ARGUMENT
+        if list.len() > 64 { fail STATUS_BAD_ARGUMENT }
+        for v in list {
+            let Tag.String(s) = v else fail STATUS_BAD_ARGUMENT
+            if s.is_empty() or s.len() > 40 or members.contains(s.copy()) { fail STATUS_BAD_ARGUMENT }
+            members.push(s.copy())
+        }
+    }
+    let color = try integer(m, "color", -1, -1, 15)
+    return HudView.Team(TeamView { name: try title(m, "title"), prefix: try title(m, "prefix", false), suffix: try title(m, "suffix", false), color: if color == -1 { none } else { some(color) }, members: members })
+}
+
+pub fn read_hud(kind: u32, fields: LinkedMap<String, Tag>, old: Hud?, most: usize) -> Hud ! i32 {
+    var m = if let before = old { before.fields.copy() } else { LinkedMap<String, Tag>() }
+    for (key, value) in fields { m.insert(key.copy(), value.copy()) }
+    let tag = Tag.Compound(m.copy())
+    var size = 1usize
+    if not fits_depth(tag, 35) or not fits_payload(tag, mut size) { fail STATUS_BAD_ARGUMENT }
+    var bytes = List<u8>()
+    encode_any(tag, mut bytes)
+    if bytes.len() > most { fail STATUS_BAD_ARGUMENT }
+    let display = if kind == VIRTUAL_KIND_BOSS_BAR {
+        if not allowed(m, ["title", "progress", "color", "overlay", "flags"]) { fail STATUS_BAD_ARGUMENT }
+        var progress = 1.0f32
+        if let t = m.find(String("progress")) {
+            let Tag.Float(f) = t else fail STATUS_BAD_ARGUMENT
+            if not f.is_finite() or f < 0.0 or f > 1.0 { fail STATUS_BAD_ARGUMENT }
+            progress = f
+        }
+        HudView.Boss(BossShown { name: try title(m, "title"), progress: progress, color: try integer(m, "color", 0, 0, 6), overlay: try integer(m, "overlay", 0, 0, 4), flags: u8.wrap(try integer(m, "flags", 0, 0, 7)) })
+    } else if kind == VIRTUAL_KIND_SCOREBOARD {
+        if let before = old {
+            if (try board_mode(m)) != (try board_mode(before.fields)) { fail STATUS_BAD_ARGUMENT }
+        }
+        try board(m)
+    } else {
+        if not allowed(m, ["label", "latency", "order"]) { fail STATUS_BAD_ARGUMENT }
+        HudView.Tab(TabEntry { label: try title(m, "label"), latency: try integer(m, "latency", 0, 0, 2147483647), order: try integer(m, "order", 0, 0, 2147483647) })
+    }
+    return Hud { fields: m, display: display, bytes: bytes }
+}

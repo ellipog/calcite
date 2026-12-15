@@ -16,6 +16,7 @@ module plugin.virtual
 import java.uuid.{Uuid}
 import plugin.abi_v1.{AbiHandle, HANDLE_VIRTUAL_OBJECT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM}
 import plugin.storage.{fits_depth, fits_payload}
+import plugin.virtual_hud.{Hud, hud_kind, read_hud}
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.builtin.{builtin_entries, builtin_names}
 import std.nbt.{Tag, decode_any, encode_any}
@@ -165,6 +166,7 @@ pub struct Spec {
     pub world: String
     pub blocks: List<FakeBlock>
     pub entity: FakeEntity? = none
+    pub hud: Hud? = none
 }
 
 impl Spec {
@@ -180,7 +182,8 @@ impl Spec {
     // What it counts toward `MAX_STAGED_BLOCKS` each time it's sent: its blocks, and for an
     // entity 1 and a block's worth for each `BLOCK_BYTES` of its own.
     fn weight(self) -> usize {
-        return self.blocks.len() + self.entity_weight()
+        let hud = if let h = self.hud { 1 + h.bytes.len() / BLOCK_BYTES } else { 0usize }
+        return self.blocks.len() + self.entity_weight() + hud
     }
 
     fn entity_weight(self) -> usize {
@@ -196,7 +199,8 @@ impl Spec {
 
     /// What its blocks or entity count toward `MAX_TOTAL_BYTES`.
     pub fn total_bytes(self) -> usize {
-        return self.blocks.len() * BLOCK_BYTES + self.entity_bytes()
+        let hud = if let h = self.hud { h.bytes.len() } else { 0usize }
+        return self.blocks.len() * BLOCK_BYTES + self.entity_bytes() + hud
     }
 }
 
@@ -283,7 +287,7 @@ fn read_blocks(items: List<Tag>, states: u32) -> List<FakeBlock> ! i32 {
 /// `states` block states: `unsupported` for a kind not built yet, `bad_layout` for bytes that
 /// aren't one NBT compound, `bad_argument` for anything else wrong with it.
 pub fn read_spec(kind: u32, bytes: List<u8>, states: u32, before: Spec?) -> Spec ! i32 {
-    if kind != VIRTUAL_KIND_FAKE_BLOCK and kind != VIRTUAL_KIND_FAKE_ENTITY and kind != VIRTUAL_KIND_HOLOGRAM { fail STATUS_UNSUPPORTED }
+    if kind != VIRTUAL_KIND_FAKE_BLOCK and kind != VIRTUAL_KIND_FAKE_ENTITY and kind != VIRTUAL_KIND_HOLOGRAM and not hud_kind(kind) { fail STATUS_UNSUPPORTED }
     if bytes.len() > MAX_SPEC { fail STATUS_BAD_ARGUMENT }
     var at: usize = 0
     let tag = match decode_any(bytes, mut at) {
@@ -292,6 +296,10 @@ pub fn read_spec(kind: u32, bytes: List<u8>, states: u32, before: Spec?) -> Spec
     }
     if at != bytes.len() { fail STATUS_BAD_LAYOUT }
     let Tag.Compound(m) = tag else fail STATUS_BAD_ARGUMENT
+    if hud_kind(kind) {
+        let old = if let spec = before { spec.hud.copy() } else { none }
+        return Spec { world: String(), blocks: [], hud: some(try read_hud(kind, m, old, MAX_SPEC)) }
+    }
     if kind != VIRTUAL_KIND_FAKE_BLOCK { return try read_entity_spec(kind, m, before, false) }
     for (key, _) in m {
         if key != "world" and key != "blocks" { fail STATUS_BAD_ARGUMENT }
@@ -1149,14 +1157,14 @@ impl VirtualTable {
     /// objects still kept, those of plugins that didn't load again, whose blocks their client
     /// shows till they're sent the real ones and whose entities till they're removed, and the
     /// network IDs of fake entities the old process destroyed, which their client may still show.
-    pub fn carried_view(self, who: Uuid) -> (List<(u64, Spec)>, List<Spec>, List<i32>) {
+    pub fn carried_view(self, who: Uuid) -> (List<(u64, Spec)>, List<(u64, Spec)>, List<i32>) {
         var kept = List<(u64, Spec)>()
         for (id, o) in self.live {
             if o.viewers.contains(who) { kept.push((id, o.spec.copy())) }
         }
-        var stale = List<Spec>()
-        for (_, o) in self.orphans {
-            if o.viewers.contains(who) { stale.push(o.spec.copy()) }
+        var stale = List<(u64, Spec)>()
+        for (id, o) in self.orphans {
+            if o.viewers.contains(who) { stale.push((id, o.spec.copy())) }
         }
         return (kept, stale, self.eids.held.copy())
     }
