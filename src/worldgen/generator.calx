@@ -62,6 +62,7 @@ import worldgen.climate.{Parameter, quantize}
 import worldgen.density.{Functions, data_json}
 import worldgen.facts.{BlockSet, Facts}
 import worldgen.flat_gen.{FlatGen, flat_terrain, spawn_height}
+import worldgen.provider_starts.{decode_starts}
 import worldgen.features.{Catalog, Decoration, Gen, place_feature, place_placed}
 import worldgen.interval.{Thrown}
 import worldgen.jigsaw.{Alias, JigsawConfig, Pools, box_of, box_thrown, element_of_tag, jigsaw_from, read_saved_element}
@@ -307,6 +308,15 @@ pub interface TerrainProvider {
     fn active(self) -> bool
     fn capacity(self) -> bool
     fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> TerrainResult
+    fn recorded_starts(self, x: i32, z: i32, peek: bool) -> List<u8>? {
+        _ = x
+        _ = z
+        _ = peek
+        return none
+    }
+    fn reject_recorded_starts(self, problem: String) {
+        _ = problem
+    }
 }
 
 // The trait object erases Send. Only new can construct it, before erasure,
@@ -1441,22 +1451,7 @@ impl Worker {
         let rebuilt = self.reloaded_starts(saved, mut problems)
         for z in bz << BLOCK_SHIFT..(bz + 1) << BLOCK_SHIFT {
             for x in bx << BLOCK_SHIFT..(bx + 1) << BLOCK_SHIFT {
-                var failed: Thrown? = none
-                match create_structures(mut self.w, mut self.placer.pools, self.zip.value, self.placer.structures.value, mut self.state, x, z) {
-                    ok(starts) => lists.push(starts),
-                    err(t) => {
-                        failed = some(t)
-                        lists.push(List<Start>())
-                    },
-                }
-                // What vanilla logged making them, before what went wrong.
-                for line in self.w.logged {
-                    problems.push(line.copy())
-                }
-                self.w.logged.clear()
-                if let t = failed {
-                    problems.push(Entry.warn("Couldn't start the structures of chunk [{x}, {z}]: {t.exception}: {t.message}"))
-                }
+                lists.push(self.chunk_starts(x, z, false, mut problems))
             }
         }
         return Made.Starts(bx, bz, lists, problems, rebuilt)
@@ -1469,6 +1464,28 @@ impl Worker {
         self.state.set_rings(rings)
         self.flat_as(adjusted)
         var problems = List<Entry>()
+        let starts = self.chunk_starts(x, z, true, mut problems)
+        return (starts, problems)
+    }
+
+    fn chunk_starts(mut self, x: i32, z: i32, peek: bool, problems: mut List<Entry>) -> List<Start> {
+        if let hook = self.setup.value.terrain_hook.copy() {
+            if let bytes = hook.value.provider.recorded_starts(x, z, peek) {
+                let known = self.placer.structures.value.structure_ids.copy()
+                let starts = match decode_starts(bytes, ChunkPos { x: x, z: z }, known, mut self) {
+                    ok(got) => got,
+                    err(reason) => {
+                        let problem = "Couldn't replay the structure starts of chunk [{x}, {z}]: {reason}"
+                        hook.value.provider.reject_recorded_starts(problem.copy())
+                        problems.push(Entry.warn(problem))
+                        List<Start>()
+                    },
+                }
+                problems.extend(self.w.logged.copy())
+                self.w.logged.clear()
+                return starts
+            }
+        }
         var out = List<Start>()
         var failed: Thrown? = none
         match create_structures(mut self.w, mut self.placer.pools, self.zip.value, self.placer.structures.value, mut self.state, x, z) {
@@ -1482,7 +1499,7 @@ impl Worker {
         if let t = failed {
             problems.push(Entry.warn("Couldn't start the structures of chunk [{x}, {z}]: {t.exception}: {t.message}"))
         }
-        return (out, problems)
+        return out
     }
 
     // `BiomeSource.chunk` for each chunk of the block, through its blender where it has one,

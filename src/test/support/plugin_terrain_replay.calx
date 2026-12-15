@@ -1,6 +1,7 @@
 /// Shared helpers for native terrain providers' results recorded through the input log and replayed (CAL-1689).
 module test.support.plugin_terrain_replay
 
+import nbt.snbt.{parse}
 import pack.data.{Data}
 import pack.vanilla.{vanilla_jar}
 import plugin.abi_v1.{AbiHandle, HANDLE_WORLD}
@@ -33,7 +34,9 @@ import world.chunk.{BlockStates, Chunk, Section, WORLD_SURFACE}
 import world.flat.{FlatWorld}
 import world.pos.{BlockPos, ChunkPos}
 import worldgen.flat_gen.{FlatGen}
-import worldgen.generator.{GenSetup, TerrainHook, TerrainProvider, TerrainResult}
+import worldgen.generator.{GenSetup, Job, Made, TerrainHook, TerrainProvider, TerrainResult, Worker, setup_data}
+import worldgen.pieces.{Start}
+import worldgen.structures.{Rings}
 import worldgen.terrain_tape.{MAX_HELD, PendingTerrain, RecordedStarts, ReplayTerrain, TerrainTape, biome_snapshot, decode_terrain, encode_recorded_starts, encode_terrain}
 
 // Marks the first blocks of the section at Y 304, the second with two more than the dimension
@@ -1079,10 +1082,40 @@ fn make_world(dir: String) -> (World, List<(str, String)>) {
     return (world, sources)
 }
 
+fn replay_structure_starts(world: World) {
+    let tape = TerrainTape.new()
+    var setup = world.setup.copy()
+    setup.terrain_hook = some(TerrainHook.new(ReplayTerrain.new(tape.copy())))
+    var lines = List<Entry>()
+    let zip = setup_data(setup, mut lines)!
+    var worker = Worker.new(zip, setup)!
+    let rings = Rings { sets: [], lists: [] }
+    let pos = ChunkPos { x: 0, z: 0 }
+    let start = parse(String(#"[{id:"minecraft:buried_treasure",ChunkX:0,ChunkZ:0,references:0,Children:[{id:"minecraft:btp",BB:[I;0,60,0,0,60,0],O:-1,GD:0}]}]"#))!
+    var bytes = List<u8>()
+    start.write_any(mut bytes)!
+    let ids: List<String> = [String("ridge")]
+    assert(tape.take_in(pos.x, pos.z, encode_recorded_starts(RecordedStarts { id: "ridge", output: bytes }), setup.table, 24, ids) == none)
+
+    tape.looking(true)
+    let (peeked, warnings) = worker.starts_one(pos.x, pos.z, rings.copy(), false)
+    tape.looking(false)
+    assert(warnings.is_empty() and peeked.len() == 1 and peeked[0].id == "minecraft:buried_treasure")
+    assert(tape.len() == 1, "single-chunk lookup consumed the starts record")
+    let Made.Starts(_, _, starts, problems, _) = worker.run(Job.Starts(0, 0, rings.copy(), false, List<(i64, List<Start>)>())) else panic("not structure starts")
+    assert(problems.is_empty() and starts[0].len() == 1 and starts[0][0].tag().java_equals(peeked[0].tag()))
+    assert(tape.len() == 0, "generation left the starts record unread")
+
+    assert(tape.take_in(pos.x, pos.z, encode_recorded_starts(RecordedStarts { id: "ridge", output: [0u8] }), setup.table, 24, ids) == none)
+    let (invalid, rejected) = worker.starts_one(pos.x, pos.z, rings, false)
+    assert(invalid.is_empty() and rejected.len() == 1 and tape.problem() != none, "invalid replay starts did not stop replay")
+}
+
 fn exercise_core(dir: String, builds: Builds) {
     tags()
     locate_answers()
     let (world, _) = make_world(dir)
+    replay_structure_starts(world)
     let type_id = world.type_id
     let seed = world.setup.seed
     codec(world.setup.table, world.ctx.format.plains)
