@@ -18,8 +18,10 @@ import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.chunk_jobs.{ChunkContext, Loaded}
 import server.level.{Level, SPAWN_RADIUS}
+import std.env.{args}
+import std.process.{Command, current_exe}
 import storage.chunk.{ChunkFormat}
-import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RULE_NEIGHBOR, RULE_POWER, RuleAction, RuleSkips}
+import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RULE_NEIGHBOR, RULE_POWER, RuleAction, RuleCall, RuleSkips}
 import world.callbacks.{BLOCK_NEIGHBOR}
 import world.chunk.{AIR_STATE, BlockStates}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
@@ -182,21 +184,26 @@ fn skippable(level: Level, block: u32) -> bool {
     return env.value.facts.is_plain_neighbour(block)
 }
 
-// The network's caller, as a test has it: each ask sent to `out`, then answered `answer`, or
-// none where `busy`, as the host is in another plugin's call.
+// The network's caller, as a test has it: each ask sent to `out`, then answered `answer`; or
+// not asked where `busy`, as the host is in another plugin's call, or `lent`, as a caller left
+// pointing at the network's driver while a mob's turn has it.
 struct Calls {
     answer: RuleAction
     busy: bool = false
+    lent: bool = false
     out: Sender<NeighborAsk>
 }
 
 impl BlockRuleCalls for Calls {
-    fn neighbor_changed(mut self, ask: NeighborAsk) -> RuleAction? {
+    fn neighbor_changed(mut self, ask: NeighborAsk) -> RuleCall {
         self.out.send(ask)
         if self.busy {
-            return none
+            return RuleCall.MidCall
         }
-        return some(self.answer)
+        if self.lent {
+            return RuleCall.Lent
+        }
+        return RuleCall.Answered(self.answer)
     }
 }
 
@@ -210,7 +217,7 @@ fn asked(r: mut Receiver<NeighborAsk>) -> List<NeighborAsk> {
 }
 
 fn no_skips(level: Level, what: str) {
-    check(level.rule_skips.no_caller == 0 and level.rule_skips.mid_call == 0, "{what}: a claimed block's op was reached with no plugin to ask")
+    check(level.rule_skips.is_empty(), "{what}: a claimed block's op was reached with no plugin to ask")
 }
 
 // Stone, a plain block the fast paths skip, claimed and so hooked: a block set beside it, inside
@@ -365,14 +372,14 @@ fn same_as_vanilla(f: Facts, on: bool) {
 }
 
 // With claims and no caller, the update is vanilla's, counted; with a caller in another
-// plugin's call, too, counted apart.
+// plugin's call, or one pointing at a driver a mob's turn has, too, each counted apart.
 fn skips(f: Facts) {
     var level = flat_level(f, false)
     rule(mut level, f, claiming(f, ["redstone_lamp"], RULE_NEIGHBOR))
     set(mut level, 6, Y, 6, named(f, "redstone_lamp"), "the lamp wasn't set")
     set(mut level, 5, Y, 6, named(f, "redstone_block"), "the redstone block wasn't set")
     check(lit(f, level, 6, Y, 6), "a claimed lamp with no caller didn't light as vanilla's does")
-    check(level.rule_skips.no_caller == 1 and level.rule_skips.mid_call == 0, "the lamp's ask with no caller wasn't counted once")
+    check(level.rule_skips.no_caller == 1 and level.rule_skips.mid_call == 0 and level.rule_skips.lent == 0, "the lamp's ask with no caller wasn't counted once")
     var busy = flat_level(f, false)
     var r = Receiver<NeighborAsk>()
     rule(mut busy, f, claiming(f, ["redstone_lamp"], RULE_NEIGHBOR))
@@ -381,10 +388,45 @@ fn skips(f: Facts) {
     set(mut busy, 5, Y, 6, named(f, "redstone_block"), "the redstone block wasn't set")
     check(asked(mut r).len() == 1, "the busy caller wasn't asked")
     check(lit(f, busy, 6, Y, 6), "a claimed lamp whose caller was busy didn't light as vanilla's does")
-    check(busy.rule_skips.mid_call == 1 and busy.rule_skips.no_caller == 0, "the lamp's ask mid-call wasn't counted once")
+    check(busy.rule_skips.mid_call == 1 and busy.rule_skips.no_caller == 0 and busy.rule_skips.lent == 0, "the lamp's ask mid-call wasn't counted once")
+    var lent = flat_level(f, false)
+    var l = Receiver<NeighborAsk>()
+    rule(mut lent, f, claiming(f, ["redstone_lamp"], RULE_NEIGHBOR))
+    lent.rule_calls = some(Calls { answer: RuleAction.Keep, lent: true, out: l.sender() })
+    set(mut lent, 6, Y, 6, named(f, "redstone_lamp"), "the lamp wasn't set")
+    set(mut lent, 5, Y, 6, named(f, "redstone_block"), "the redstone block wasn't set")
+    check(asked(mut l).len() == 1, "the lent caller wasn't asked")
+    check(lit(f, lent, 6, Y, 6), "a claimed lamp whose caller's driver was lent didn't light as vanilla's does")
+    check(lent.rule_skips.lent == 1 and lent.rule_skips.no_caller == 0 and lent.rule_skips.mid_call == 0, "the lamp's ask through a lent driver wasn't counted once")
     quiet(mut level, "the uncalled lamp")
     quiet(mut busy, "the busy lamp")
+    quiet(mut lent, "the lent lamp")
+    strict_panics("no-caller", "with no plugin caller")
+    strict_panics("lent", "while a mob's turn had it")
     println("ok skips")
+}
+
+// What `strict_rules` makes of a skip, in this test run again as its own program, as a panic
+// ends it: with no caller, or through a caller whose driver is lent, the lamp's update panics,
+// with `why` in its message.
+fn strict_panics(how: str, why: str) {
+    let out = Command.new(current_exe()).arg(String("--strict")).arg(String(how)).output()!
+    let said = "{out.error_text()}{out.text()}"
+    check(not out.status.success(), "strict_rules with {how} didn't end the run")
+    check(said.contains(why), "strict_rules with {how} ended the run without its panic: {said}")
+}
+
+// The lamp's update with `strict_rules`, with no caller, `how` "no-caller", or through a caller
+// whose driver is lent, "lent", which panics.
+fn strict_skip(f: Facts, how: String) {
+    var level = flat_level(f, false)
+    let r = Receiver<NeighborAsk>()
+    rule(mut level, f, claiming(f, ["redstone_lamp"], RULE_NEIGHBOR))
+    level.strict_rules = true
+    if how == "lent" { level.rule_calls = some(Calls { answer: RuleAction.Keep, lent: true, out: r.sender() }) }
+    set(mut level, 6, Y, 6, named(f, "redstone_lamp"), "the lamp wasn't set")
+    set(mut level, 5, Y, 6, named(f, "redstone_block"), "the redstone block wasn't set")
+    println("strict_rules let the {how} skip through")
 }
 
 // A worker's view gets the claims, the facts with the claimed blocks hooked and `strict_rules`,
@@ -407,10 +449,10 @@ fn worker_view(f: Facts) {
         some(_) => panic("a worker's view got the level's caller"),
         none => {},
     }
-    view.value.rule_skips = RuleSkips { no_caller: 2, mid_call: 1 }
+    view.value.rule_skips = RuleSkips { no_caller: 2, mid_call: 1, lent: 3 }
     level.accept_rule_skips(mut view.value)
-    check(level.rule_skips.no_caller == 2 and level.rule_skips.mid_call == 1, "the view's counts didn't reach the level")
-    check(view.value.rule_skips.no_caller == 0 and view.value.rule_skips.mid_call == 0, "the view kept its counts")
+    check(level.rule_skips.no_caller == 2 and level.rule_skips.mid_call == 1 and level.rule_skips.lent == 3, "the view's counts didn't reach the level")
+    check(view.value.rule_skips.is_empty(), "the view kept its counts")
     // Claims gone, the next view has none.
     rule(mut level, f, BlockRules {})
     let again = level.mob_terrain(some(terrain))
@@ -512,6 +554,11 @@ fn callback_block(v: Facts) {
 
 pub fn main() {
     let f = facts()
+    let given = args()
+    if given.len() >= 3 and given[1] == "--strict" {
+        strict_skip(f, given[2].copy())
+        return
+    }
     stone_reached(f)
     answers(f)
     same_as_vanilla(f, false)

@@ -156,7 +156,7 @@ import world.bone_meal.{Meal, grow_crop, grow_water_plant}
 import world.level_writer.{LevelWriter, UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UPDATE_LIMIT, UPDATE_MOVE_BY_PISTON, UPDATE_NEIGHBORS, UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, UPDATE_SKIP_ON_PLACE, UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE}
 import world.light.{CompactLayer, CompactLight, SkySources, expand_compact_layer}
 import world.mob.{ChestAt, GoalAnswer, GoalCalls, Mob, MobLight, bed_wake, held_name}
-import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RULE_NEIGHBOR, RuleAction, RuleSkips}
+import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RULE_NEIGHBOR, RuleAction, RuleCall, RuleSkips}
 import world.goals.{Grazed, PluginGoal}
 import world.navigation.{NavLevel, SentBlock, SentLog}
 import world.entity_facts.{MONSTER}
@@ -2561,13 +2561,14 @@ pub struct Level {
     /// The blocks plugins claim for `block_rules` ops, as the network last set them; a worker's
     /// view has the live level's (CAL-2201).
     pub block_rules: BlockRules = BlockRules {}
-    /// What calls the claimed ops, which the network sets on a live level with claims; none
-    /// otherwise, and always on a worker's view of it (CAL-2203).
+    /// What calls the claimed ops, which the network sets on a live level with claims while a
+    /// phase of the tick runs; none otherwise, and always on a worker's view of it (CAL-2203).
     pub rule_calls: dyn BlockRuleCalls? = none
     /// The claimed ops reached where no plugin could be asked, each answering vanilla.
     pub rule_skips: RuleSkips = RuleSkips {}
-    /// Whether a claimed op reached with no caller panics, as tests have it, rather than
-    /// answering vanilla and counting it.
+    /// Whether a claimed op reached with no caller, or through a caller pointing at a driver a
+    /// mob's turn has, panics, rather than answering vanilla and counting it. Tests set it; it's
+    /// no setting of the server's.
     pub strict_rules: bool = false
 }
 
@@ -3276,9 +3277,10 @@ impl Level {
     /// Takes the claimed ops a worker's view `view` reached with no plugin to ask into the
     /// level's own counts, which stay 0 (CAL-2203).
     pub fn accept_rule_skips(mut self, view: mut Level) {
-        if view.rule_skips.no_caller != 0 or view.rule_skips.mid_call != 0 {
+        if not view.rule_skips.is_empty() {
             self.rule_skips.no_caller += view.rule_skips.no_caller
             self.rule_skips.mid_call += view.rule_skips.mid_call
+            self.rule_skips.lent += view.rule_skips.lent
             view.rule_skips = RuleSkips {}
         }
     }
@@ -11115,7 +11117,7 @@ impl Level {
         let some_env = self.env.copy()
         let shared = some_env else return
         if self.block_rules.on and self.block_rules.claims(shared.value.facts.block(state), RULE_NEIGHBOR) {
-            match self.rule_neighbor(NeighborAsk { state: state, x: x, y: y, z: z, source: source, moved: moved, o: o }) {
+            match self.rule_neighbor(NeighborAsk { state: state, block: shared.value.facts.block(state), x: x, y: y, z: z, source: source, moved: moved, o: o }) {
                 RuleAction.Vanilla => {},
                 RuleAction.Keep => return,
                 RuleAction.Set(s) => {
@@ -11145,20 +11147,29 @@ impl Level {
     }
 
     // What the chain for `ask`'s claimed block answers to `neighbor_changed`: vanilla where no
-    // plugin can be asked, with no caller, as on a worker's view, which panics with
-    // `strict_rules`, or while the host is in another plugin's call; each counted.
+    // plugin can be asked, each counted: with no caller, as on a worker's view or outside a phase;
+    // while the host is in another plugin's call; or through a caller still pointing at the
+    // network's driver while a mob's turn has it. The first and last panic with `strict_rules`.
     fn rule_neighbor(mut self, ask: NeighborAsk) -> RuleAction {
-        if let calls = mut self.rule_calls {
-            if let answer = calls.neighbor_changed(ask) {
-                return answer
+        var made: RuleCall? = none
+        if let calls = mut self.rule_calls { made = some(calls.neighbor_changed(ask)) }
+        let call = made else {
+            if self.strict_rules {
+                panic("a claimed block's neighbor_changed was reached at {ask.x}, {ask.y}, {ask.z} with no plugin caller")
             }
-            self.rule_skips.mid_call += 1
+            self.rule_skips.no_caller += 1
             return RuleAction.Vanilla
         }
-        if self.strict_rules {
-            panic("a claimed block's neighbor_changed was reached at {ask.x}, {ask.y}, {ask.z} with no plugin caller")
+        match call {
+            RuleCall.Answered(answer) => return answer,
+            RuleCall.MidCall => self.rule_skips.mid_call += 1,
+            RuleCall.Lent => {
+                if self.strict_rules {
+                    panic("a claimed block's neighbor_changed at {ask.x}, {ask.y}, {ask.z} was called through the network's driver while a mob's turn had it")
+                }
+                self.rule_skips.lent += 1
+            },
         }
-        self.rule_skips.no_caller += 1
         return RuleAction.Vanilla
     }
 
