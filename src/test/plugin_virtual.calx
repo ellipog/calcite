@@ -8,22 +8,26 @@
 /// Then a hot restart: a player kept in play keeps what they're shown, sent nothing again but the
 /// real blocks of a plugin the new process didn't load, and its handles still work; a player sent
 /// through configuration again is sent their chunks with the fake blocks in.
+/// And fake entities and a hologram (CAL-2075): spawned only to the players shown them and in
+/// range, moved, renamed, retyped, hidden and destroyed as packets to those clients alone, taking
+/// no ID from the server's entities, their clicks ignored, and moved to an ID of their own where
+/// a real entity is sent with theirs.
 module test.plugin_virtual
 
 import java.uuid.{Uuid}
-import plugin.abi_v1.{VIRTUAL_KIND_FAKE_BLOCK}
+import plugin.abi_v1.{VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY}
 import plugin.carry.{Carried}
 import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
 import plugin.notices.{why}
-import plugin.virtual.{FakeBlock, Live, Spec}
+import plugin.virtual.{FakeBlock, FakeEntity, Live, MOVED_FIRST, Spec, fake_entity_type, is_fake_id}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.codec.{Codec}
-import protocol.play.{ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundLevelChunkWithLight, ClientboundSectionBlocksUpdate, ClientboundSystemChat, ServerboundClientTickEnd, ServerboundMovePlayerPos}
-import protocol.ids.{packet_names}
+import protocol.play.{ClientboundAddEntity, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundEntityPositionSync, ClientboundLevelChunkWithLight, ClientboundRemoveEntities, ClientboundSectionBlocksUpdate, ClientboundSetEntityData, ClientboundSystemChat, ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPos}
+import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import protocol.state.{Bound, State}
-import protocol.wire.{DecodeError, Reader}
+import protocol.wire.{DecodeError, Reader, Writer}
 import server.handoff.{Received, from_blob}
 import server.i18n.{Locale}
 import server.restart.{plugins_carried}
@@ -45,7 +49,7 @@ const MIN_Y: i32 = -64
 const STONE: u32 = 1
 
 const MIRAGE: str = #"
-import calcite.{AbiError, FEATURE_VIRTUAL, RegionCtx, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
+import calcite.{AbiError, FEATURE_VIRTUAL, PROTOCOL_STATE_PLAY, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
 import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text, to_bytes}
 import std.nbt.{Tag}
@@ -58,6 +62,123 @@ pub struct Mirage {
     move: Move
     probe: Probe
     crash: Crash
+    fake: Fake
+    holo: Holo
+    place: Place
+    rename: Rename
+    retype: Retype
+    destroy: Destroy
+    clash: Clash
+}
+
+fn spec_of(m: LinkedMap<String, Tag>) -> List<u8> {
+    return to_bytes(Tag.Compound(m.copy()))
+}
+
+fn pos(x: i32, y: i32, z: i32) -> Tag {
+    return Tag.List([Tag.Double(f64(x) + 0.5), Tag.Double(f64(y)), Tag.Double(f64(z) + 0.5)])
+}
+
+// A fake entity of type `kind` at the middle of block `x`, `y`, `z`, in the overworld.
+fn entity_at(kind: String, x: i32, y: i32, z: i32) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("world"), Tag.String(String("overworld")))
+    m.insert(String("type"), Tag.String(kind.copy()))
+    m.insert(String("pos"), pos(x, y, z))
+    return spec_of(m)
+}
+
+
+
+// The bytes `hex` spells, two lowercase hex digits each.
+fn unhex(hex: String) -> List<u8> {
+    var out = List<u8>()
+    var i: usize = 0
+    while i + 1 < hex.len() {
+        out.push(nibble(hex.byte_at(i)) * 16u8 + nibble(hex.byte_at(i + 1)))
+        i += 2
+    }
+    return out
+}
+
+fn nibble(b: u8) -> u8 {
+    if b >= 97u8 { return b - 87u8 }
+    return b - 48u8
+}
+
+@command("vfake")
+pub fn fake(ctx: RegionCtx, kind: String, x: i32, y: i32, z: i32) -> Text {
+    return match ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, entity_at(kind, x, y, z)) {
+        ok(o) => Text.plain("made {o.raw}."),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+@command("vholo")
+pub fn holo(ctx: RegionCtx, x: i32, y: i32, z: i32) -> Text {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("world"), Tag.String(String("overworld")))
+    m.insert(String("pos"), pos(x, y, z))
+    m.insert(String("lines"), Tag.List([Tag.String(String("Hello")), Tag.String(String("World"))]))
+    return match ctx.virtual_create(VIRTUAL_KIND_HOLOGRAM, spec_of(m)) {
+        ok(o) => Text.plain("made {o.raw}."),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+@command("vplace")
+pub fn place(ctx: RegionCtx, h: String, x: i32, y: i32, z: i32) -> Text {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("pos"), pos(x, y, z))
+    return match ctx.virtual_update(object(h), spec_of(m)) {
+        ok => Text.plain("done"),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+@command("vrename")
+pub fn rename(ctx: RegionCtx, h: String, name: String) -> Text {
+    var nbt = LinkedMap<String, Tag>()
+    nbt.insert(String("CustomName"), Tag.String(name.copy()))
+    nbt.insert(String("CustomNameVisible"), Tag.Byte(1i8))
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("nbt"), Tag.Compound(nbt))
+    return match ctx.virtual_update(object(h), spec_of(m)) {
+        ok => Text.plain("done"),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+@command("vretype")
+pub fn retype(ctx: RegionCtx, h: String, kind: String) -> Text {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("type"), Tag.String(kind.copy()))
+    return match ctx.virtual_update(object(h), spec_of(m)) {
+        ok => Text.plain("done"),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+@command("vdestroy")
+pub fn destroy(ctx: RegionCtx, h: String) -> Text {
+    return match ctx.virtual_destroy(object(h)) {
+        ok => Text.plain("done"),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+// Sends the player who ran it the play packet `packet`, its body spelled in `hex`.
+@command("vclash")
+pub fn clash(ctx: RegionCtx, src: Source, packet: i32, hex: String) -> Text {
+    let p = src.player() else return Text.plain("no player")
+    let connection = match ctx.player_connection(p) {
+        ok(c) => c,
+        err(e) => return Text.plain("error {e.code}"),
+    }
+    return match ctx.packet_send(connection, PROTOCOL_STATE_PLAY, u32.wrap(packet), unhex(hex)) {
+        ok => Text.plain("done"),
+        err(e) => Text.plain("error {e.code}"),
+    }
 }
 
 // `n` blocks of `state` from `x`, `y`, `z` east, in the overworld.
@@ -105,10 +226,14 @@ fn code(ctx: RegionCtx, kind: u32, spec: List<u8>) -> i32 {
 fn probed(ctx: RegionCtx, src: Source) -> String ! AbiError {
     let p = src.player() else fail AbiError { code: -1 }
     if not (try ctx.has_feature(FEATURE_VIRTUAL)) { return String("no feature") }
-    let unbuilt = code(ctx, VIRTUAL_KIND_HOLOGRAM, row(0, 0, 0, 1, 1))
-    if unbuilt != STATUS_UNSUPPORTED { return "hologram {unbuilt}" }
+    let unbuilt = code(ctx, 3u32, row(0, 0, 0, 1, 1))
+    if unbuilt != STATUS_UNSUPPORTED { return "unbuilt {unbuilt}" }
     let garbled = code(ctx, VIRTUAL_KIND_FAKE_BLOCK, [1, 2, 3])
     if garbled != STATUS_BAD_LAYOUT { return "garbled {garbled}" }
+    let player_type = code(ctx, VIRTUAL_KIND_FAKE_ENTITY, entity_at(String("player"), 0, 0, 0))
+    if player_type != STATUS_BAD_ARGUMENT { return "fake player {player_type}" }
+    let typed = code(ctx, VIRTUAL_KIND_HOLOGRAM, entity_at(String("zombie"), 0, 0, 0))
+    if typed != STATUS_BAD_ARGUMENT { return "typed hologram {typed}" }
     // A call sees what it made and destroyed before it ends.
     let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_BLOCK, row(0, 0, 0, 1, 1))
     try ctx.virtual_show(o, p)
@@ -593,6 +718,7 @@ fn exercise(dir: String, runtime: String) {
     let steve = joined(mut rig, "Steve")
     let alex = joined(mut rig, "Alex")
     _ = shows(mut rig, steve, alex)
+    fakes(mut rig, steve, alex)
     chunks(mut rig, steve, alex)
     floating(mut rig, steve, alex)
     goings(mut rig)
@@ -600,7 +726,8 @@ fn exercise(dir: String, runtime: String) {
 }
 
 // A hot restart's old server: Steve is shown a block at 3 -60 3 and one at 5 -60 3, each its own
-// object, then the server freezes and writes what it hands on, and the first object's handle.
+// object, and a fake zombie at 4 -60 5, then the server freezes and writes what it hands on, the
+// first object's handle, and the zombie's handle and network ID.
 fn froze(dir: String, runtime: String) {
     set_workers(case_workers())
     var rig = started(dir.copy(), String("world-restart"), runtime == "wasm")
@@ -610,6 +737,11 @@ fn froze(dir: String, runtime: String) {
     let other = made(mut rig, steve, "mirage:vmake 5 -60 3 1 1")
     done(mut rig, steve, "mirage:vshow {other}")
     check(state_at(rig, steve, 3, -60, 3) == some(STONE) and state_at(rig, steve, 5, -60, 3) == some(STONE), "the blocks before the restart aren't shown")
+    let zombie_h = made(mut rig, steve, "mirage:vfake zombie 4 -60 5")
+    let since = mark(rig, steve)
+    done(mut rig, steve, "mirage:vshow {zombie_h}")
+    let z = fake_only(spawns(rig, steve, since))
+    check(z.len() == 1, "Steve was spawned {z.len()} fake zombies before the restart")
     rig.server.freeze_for_restart(rig.now)
     for _ in 0..2000 {
         if rig.server.restart_settled() { break }
@@ -618,21 +750,30 @@ fn froze(dir: String, runtime: String) {
     check(rig.server.restart_settled(), "the freeze didn't settle")
     let handed = rig.server.handed(rig.net, -1, rig.port, none, 0, rig.now)
     write(join(dir.copy(), "restart.blob"), handed.to_blob())!
-    write_text(join(dir, "restart.handle"), kept)!
+    write_text(join(dir.copy(), "restart.handle"), kept)!
+    write_text(join(dir, "restart.zombie"), "{zombie_h} {z[0].id}")!
 }
 
 // A hot restart's new process taking Steve over from `froze`, sent through configuration again
-// where `reconfigured`. What it carries also has an object of a plugin it doesn't load, which
-// Steve was shown at 7 -60 3.
+// where `reconfigured`. What it carries also has a fake block and a fake zombie of a plugin it
+// doesn't load, which Steve was shown at 7 -60 3 and 6 -60 5.
 fn resumed(dir: String, runtime: String, reconfigured: bool) {
     set_workers(case_workers())
     let Received.Handed(handoff) = from_blob(read(join(dir.copy(), "restart.blob"))!) else panic("not a handoff")
     var handed = handoff
     var carried = plugins_carried(handed)! ?? panic("the old server carried nothing")
-    check(carried.virtuals.len() == 2, "the old server carried {carried.virtuals.len()} objects")
+    check(carried.virtuals.len() == 3, "the old server carried {carried.virtuals.len()} objects")
     let steve_id = Uuid.name_based("OfflinePlayer:Steve".to_bytes())
     let ghost = Spec { world: String("minecraft:overworld"), blocks: [FakeBlock { x: 7, y: -60, z: 3, state: STONE }] }
     carried.virtuals.push((carried.virtual_next, Live { plugin: String("ghost"), kind: VIRTUAL_KIND_FAKE_BLOCK, spec: ghost, viewers: [steve_id] }))
+    carried.virtual_next += 1
+    // And a fake entity of that plugin's, which Steve's client shows still.
+    let (type_name, type_id, range) = fake_entity_type(String("minecraft:zombie")) ?? panic("no zombie")
+    let ghost_eid = carried.virtual_eids.next
+    carried.virtual_eids.next += 1
+    let haunt = FakeEntity { type_name: type_name, type_id: type_id, x: 6.5, y: -60.0, z: 5.5, range: range, eid: ghost_eid }
+    let ghost_zombie = Spec { world: String("minecraft:overworld"), blocks: [], entity: some(haunt) }
+    carried.virtuals.push((carried.virtual_next, Live { plugin: String("ghost"), kind: VIRTUAL_KIND_FAKE_ENTITY, spec: ghost_zombie, viewers: [steve_id] }))
     carried.virtual_next += 1
     let net = Net.new()!
     let srv = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir.copy(), "world-restart"), false)
@@ -656,7 +797,12 @@ fn resumed(dir: String, runtime: String, reconfigured: bool) {
     check(rig.server.adopt_handed(rig.net, handed.players, changed, rig.now) == 1, "Steve wasn't taken over")
     rig.server.settle_carried_plugins()
     rig.settle()
-    let kept = read_text(join(dir, "restart.handle"))! ?? panic("no handle from the old server")
+    let kept = read_text(join(dir.copy(), "restart.handle"))! ?? panic("no handle from the old server")
+    let zombie_line = read_text(join(dir, "restart.zombie"))! ?? panic("no zombie from the old server")
+    let zombie_parts = zombie_line.split(" ")
+    let zombie_h = zombie_parts[0].copy()
+    let zombie = i32.parse(zombie_parts[1].copy()) ?? panic("bad zombie ID: {zombie_line}")
+    let pair: List<i32> = [zombie, ghost_eid]
     // The world the old server saved has the real blocks.
     let saved = answer(mut rig, String("execute if block 3 -60 3 minecraft:air"))
     check(saved.contains("passed"), "the saved world has the fake block: {saved}")
@@ -670,6 +816,10 @@ fn resumed(dir: String, runtime: String, reconfigured: bool) {
         check(chunk_of(rig, 0, 0, 0) != none, "Steve wasn't sent their chunks again")
         check(state_at(rig, 0, 3, -60, 3) == some(STONE) and state_at(rig, 0, 5, -60, 3) == some(STONE), "the chunks sent again lack the carried blocks")
         check(state_at(rig, 0, 7, -60, 3) == some(0u32), "the chunks sent again show the unloaded plugin's block")
+        // Its client let every entity go: the carried zombie is spawned again, the unloaded
+        // plugin's isn't, and neither is removed.
+        let got = spawned_or_gone(told(rig, 0, 0, pair.copy()))
+        check(got == ["add {zombie}"], "Steve, sent through configuration again, was told of the fake zombies: {got}")
     } else {
         rig.tick_n(3)
         rig.settle()
@@ -677,7 +827,14 @@ fn resumed(dir: String, runtime: String, reconfigured: bool) {
         check(not sent.contains("level_chunk_with_light"), "Steve, kept in play, was sent chunks again: {sent}")
         check(state_at(rig, 0, 7, -60, 3) == some(0u32), "the unloaded plugin's block wasn't sent as it really is: {sent}")
         check(state_at(rig, 0, 3, -60, 3) == none and state_at(rig, 0, 5, -60, 3) == none, "the carried blocks were sent again: {sent}")
+        // Its client shows both still: both are removed, and the carried one spawned again.
+        let got = spawned_or_gone(told(rig, 0, 0, pair.copy()))
+        check(got == ["remove {zombie}", "remove {ghost_eid}", "add {zombie}"], "Steve, kept in play, was told of the fake zombies: {got}")
     }
+    let before = mark(rig, 0)
+    done(mut rig, 0, "mirage:vhide {zombie_h}")
+    let hid = told(rig, 0, before, pair)
+    check(hid == ["remove {zombie}"], "hiding the fake zombie by its carried handle sent {hid}")
     // The old process's handle reaches the same object.
     done(mut rig, 0, "mirage:vhide {kept}")
     check(state_at(rig, 0, 3, -60, 3) == some(0u32), "hiding by the carried handle left the block")
@@ -704,7 +861,10 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            check(build_plugin(dir.copy(), ID, String(MIRAGE), "\"commands\", \"virtual\"", runtime == "wasm"), "building mirage needs calx")
+            check(build_plugin(dir.copy(), ID, String(MIRAGE), "\"commands\", \"virtual\", \"raw_packets\"", runtime == "wasm"), "building mirage needs calx")
+            // `vclash` sends a raw packet, which a plugin pinned to this protocol may.
+            let manifest = join(plugins.copy(), "{ID}.toml")
+            write_text(manifest.copy(), "{read_text(manifest)! ?? String()}protocol = [{PROTOCOL_VERSION}]\n")!
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!
@@ -737,4 +897,202 @@ fn names_of(ids: List<i32>) -> List<String> {
     var out = List<String>()
     for id in ids { out.push(names[usize.wrap(id)].copy()) }
     return out
+}
+
+// An entity a client was sent the spawn of: its ID, its UUID's halves, its type, how far east it
+// is, and the spawn packet's body after the ID.
+struct Spawn {
+    id: i32
+    hi: i64
+    lo: i64
+    kind: i32
+    x: f64
+    body: List<u8>
+}
+
+// The entities client `at` was sent the spawns of from packet `since`.
+fn spawns(rig: Rig, at: usize, since: usize) -> List<Spawn> {
+    var out = List<Spawn>()
+    let packets = rig.clients[at].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    for i in since..packets.len() {
+        let (id, body) = packets[i].copy()
+        if id != ClientboundAddEntity.id(State.Play) { continue }
+        var r = Reader.new(body)
+        let p = ClientboundAddEntity.read(mut r)!
+        var b = Reader.new(p.body.copy())
+        let hi = b.i64()!
+        let lo = b.i64()!
+        let kind = b.varint()!
+        let x = b.f64()!
+        out.push(Spawn { id: p.entity_id, hi: hi, lo: lo, kind: kind, x: x, body: p.body.copy() })
+    }
+    return out
+}
+
+// The fake entities among `all`, by their IDs.
+fn fake_only(all: List<Spawn>) -> List<Spawn> {
+    var out = List<Spawn>()
+    for s in all {
+        if is_fake_id(s.id) { out.push(s.copy()) }
+    }
+    return out
+}
+
+// The real entities among `all`, as their IDs are the server's own.
+fn server_owned(all: List<Spawn>) -> List<Spawn> {
+    var out = List<Spawn>()
+    for s in all {
+        if s.id > 0 { out.push(s.copy()) }
+    }
+    return out
+}
+
+// What client `at` was told from packet `since` of the entities `ids`, in order: "add ID",
+// "remove ID", "data ID" and "sync ID X".
+fn told(rig: Rig, at: usize, since: usize, ids: List<i32>) -> List<String> {
+    var out = List<String>()
+    let play = State.Play
+    let packets = rig.clients[at].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    for i in since..packets.len() {
+        let (id, body) = packets[i].copy()
+        var r = Reader.new(body)
+        if id == ClientboundAddEntity.id(play) {
+            let p = ClientboundAddEntity.read(mut r)!
+            if ids.contains(p.entity_id) { out.push("add {p.entity_id}") }
+        } else if id == ClientboundRemoveEntities.id(play) {
+            for e in ClientboundRemoveEntities.read(mut r)!.entity_ids {
+                if ids.contains(e) { out.push("remove {e}") }
+            }
+        } else if id == ClientboundSetEntityData.id(play) {
+            let p = ClientboundSetEntityData.read(mut r)!
+            if ids.contains(p.entity_id) { out.push("data {p.entity_id}") }
+        } else if id == ClientboundEntityPositionSync.id(play) {
+            let p = ClientboundEntityPositionSync.read(mut r)!
+            if ids.contains(p.entity_id) { out.push("sync {p.entity_id} {p.x}") }
+        }
+    }
+    return out
+}
+
+// `told` without the values sent with each spawn.
+fn spawned_or_gone(lines: List<String>) -> List<String> {
+    var out = List<String>()
+    for l in lines {
+        if not l.starts_with("data ") { out.push(l.copy()) }
+    }
+    return out
+}
+
+fn hex_of(bytes: List<u8>) -> String {
+    let digits: List<str> = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    var out = String()
+    for b in bytes {
+        let v = usize(b)
+        out.push_str(digits[v >> 4])
+        out.push_str(digits[v & 15])
+    }
+    return out
+}
+
+fn summoned(rig: mut Rig, at: usize, line: str) -> Spawn {
+    let since = mark(rig, at)
+    rig.console(String(line))
+    rig.tick()
+    rig.settle()
+    let got = server_owned(spawns(rig, at, since))
+    check(got.len() == 1, "{line} spawned {got.len()} entities")
+    return got[0].copy()
+}
+
+// Fake entities and a hologram (CAL-2075), shown to Steve, to Alex, or to both: spawned only to
+// those they're shown to and in range, moved, renamed, retyped, hidden and destroyed as packets
+// to those clients alone; taking no ID from the server's entities; their clicks ignored; and a
+// real entity sent with a fake one's ID moving the fake one to an ID of its own.
+fn fakes(rig: mut Rig, steve: usize, alex: usize) {
+    moved_to(mut rig, steve, 0.5, -60.0, 0.5)
+    moved_to(mut rig, alex, 0.5, -60.0, 0.5)
+    // No mob to hurt either player, or to lay an egg that takes an ID in test (a); and the
+    // experience the dead drop as they finish dying, 20 ticks on, dropped before it.
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("kill @e[type=!minecraft:player]"))
+    rig.tick_n(40)
+    rig.settle()
+    // Test (a): a pig summoned before the fake entities and one after are numbered one apart,
+    // as on a server without them.
+    let pig = summoned(mut rig, steve, "summon minecraft:pig 1 -60 -4")
+    let zombie_h = made(mut rig, steve, "mirage:vfake zombie 3 -60 3")
+    let (s0, a0) = (mark(rig, steve), mark(rig, alex))
+    done(mut rig, steve, "mirage:vshow {zombie_h}")
+    let z = fake_only(spawns(rig, steve, s0))
+    check(z.len() == 1 and is_fake_id(z[0].id) and z[0].hi == 0 and z[0].lo == i64(z[0].id) and z[0].x == 3.5, "Steve wasn't spawned the fake zombie as it is: {z.len()}")
+    check(fake_only(spawns(rig, alex, a0)).is_empty(), "Alex was spawned Steve's fake zombie")
+    let zombie = z[0].id
+    let holo_h = made(mut rig, steve, "mirage:vholo 2 -59 -2")
+    let (s1, a1) = (mark(rig, steve), mark(rig, alex))
+    done(mut rig, steve, "mirage:vshow {holo_h}")
+    done(mut rig, alex, "mirage:vshow {holo_h}")
+    let hs = fake_only(spawns(rig, steve, s1))
+    let ha = fake_only(spawns(rig, alex, a1))
+    check(hs.len() == 1 and ha.len() == 1 and hs[0].id == ha[0].id and hs[0].id == zombie + 1 and hs[0].kind != z[0].kind, "the hologram wasn't spawned to both with the next fake ID")
+    let holo = hs[0].id
+    check(told(rig, steve, s1, [holo]) == ["add {holo}", "data {holo}"], "the hologram's text wasn't sent with it: {told(rig, steve, s1, [holo])}")
+    let next_pig = summoned(mut rig, steve, "summon minecraft:pig 1 -60 -6")
+    check(next_pig.id == pig.id + 1, "the fake entities took IDs from the server's: {pig.id} then {next_pig.id}")
+
+    // Moved, renamed, then made a pig, which is spawned again as one.
+    let m0 = mark(rig, steve)
+    done(mut rig, steve, "mirage:vplace {zombie_h} 5 -60 3")
+    check(told(rig, steve, m0, [zombie]) == ["sync {zombie} 5.5"], "the moved fake zombie: {told(rig, steve, m0, [zombie])}")
+    let n0 = mark(rig, steve)
+    done(mut rig, steve, "mirage:vrename {zombie_h} Bob")
+    check(told(rig, steve, n0, [zombie]) == ["data {zombie}"], "the renamed fake zombie: {told(rig, steve, n0, [zombie])}")
+    let t0 = mark(rig, steve)
+    done(mut rig, steve, "mirage:vretype {zombie_h} pig")
+    check(spawned_or_gone(told(rig, steve, t0, [zombie])) == ["remove {zombie}", "add {zombie}"], "the retyped fake entity: {told(rig, steve, t0, [zombie])}")
+    let retyped = fake_only(spawns(rig, steve, t0))
+    check(retyped.len() == 1 and retyped[0].kind == pig.kind, "the retyped fake entity isn't a pig")
+    // Out of range and back.
+    let r0 = mark(rig, steve)
+    done(mut rig, steve, "mirage:vplace {zombie_h} 40 -60 3")
+    check(told(rig, steve, r0, [zombie]) == ["sync {zombie} 40.5", "remove {zombie}"], "the fake entity out of range: {told(rig, steve, r0, [zombie])}")
+    let r1 = mark(rig, steve)
+    done(mut rig, steve, "mirage:vplace {zombie_h} 5 -60 3")
+    check(spawned_or_gone(told(rig, steve, r1, [zombie])) == ["add {zombie}"], "the fake entity back in range: {told(rig, steve, r1, [zombie])}")
+
+    // A click on a fake entity is ignored.
+    rig.send(steve, packet(ServerboundAttack { entity_id: zombie }, State.Play))
+    rig.tick_n(2)
+    rig.settle()
+    check(not rig.clients[steve].closed, "Steve was kicked for hitting a fake entity")
+
+    // Test (c): a real entity sent to Steve with the hologram's ID, here by the plugin, as only a
+    // plugin's packets can. The hologram is removed first, and spawned again with a moved ID;
+    // Alex goes on seeing it as it was.
+    var body = hs[0].body.copy()
+    for i in 0usize..16 { body[i] = 7u8 }
+    var w = Writer.new()
+    w.varint(holo)
+    w.raw(body)
+    let (c0, ca) = (mark(rig, steve), mark(rig, alex))
+    done(mut rig, steve, "mirage:vclash {ClientboundAddEntity.id(State.Play)} {hex_of(w.into_bytes())}")
+    check(told(rig, steve, c0, [holo, MOVED_FIRST]) == ["remove {holo}", "add {holo}", "add {MOVED_FIRST}", "data {MOVED_FIRST}"], "the real entity sent with the hologram's ID: {told(rig, steve, c0, [holo, MOVED_FIRST])}")
+    let moved = fake_only(spawns(rig, steve, c0))
+    check(moved.len() == 2 and moved[0].hi != 0 and moved[0].hi == moved[0].lo and moved[1].hi == 0 and moved[1].lo == i64(holo), "the hologram moved off isn't the one it was")
+    check(told(rig, alex, ca, [holo, MOVED_FIRST]).is_empty(), "Alex was told of Steve's clash")
+    let p0 = (mark(rig, steve), mark(rig, alex))
+    done(mut rig, steve, "mirage:vplace {holo_h} 2 -59 -1")
+    check(told(rig, steve, p0.0, [holo, MOVED_FIRST]) == ["sync {MOVED_FIRST} 2.5"] and told(rig, alex, p0.1, [holo, MOVED_FIRST]) == ["sync {holo} 2.5"], "the moved hologram wasn't sent by each client's ID")
+
+    // Hidden and destroyed.
+    let h0 = (mark(rig, steve), mark(rig, alex))
+    done(mut rig, steve, "mirage:vhide {zombie_h}")
+    check(told(rig, steve, h0.0, [zombie]) == ["remove {zombie}"], "hiding the fake entity didn't remove it")
+    done(mut rig, steve, "mirage:vdestroy {holo_h}")
+    check(told(rig, steve, h0.0, [holo, MOVED_FIRST]) == ["remove {MOVED_FIRST}"] and told(rig, alex, h0.1, [holo, MOVED_FIRST]) == ["remove {holo}"], "destroying the hologram didn't remove it from both")
+    done(mut rig, steve, "mirage:vdestroy {zombie_h}")
+    // The server's world never had them.
+    for kind in ["minecraft:text_display", "minecraft:zombie"] {
+        let found = answer(mut rig, "execute if entity @e[type={kind}]")
+        check(not found.contains("passed"), "the server's world has a {kind}: {found}")
+    }
 }

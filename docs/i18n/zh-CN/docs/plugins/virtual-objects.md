@@ -7,7 +7,7 @@ description: 只存在于数据包中的对象，如全息图、Boss 栏和假�
 
 虚拟对象只存在于发送给部分玩家的数据包中：代替真实方块显示的方块、实体、浮动文字、Boss 栏等。服务器不为其保留任何方块或实体，只有向其显示的玩家才能看到它。
 
-假方块已经可用。其他类型尚未实现，`virtual_create` 对它们返回 `unsupported`。[类型](#kinds)表列出了哪些可用。依赖其中任何功能之前，请先检查 `has_feature(FEATURE_VIRTUAL)`。
+假方块、假实体和全息图已经可用。其他类型尚未实现，`virtual_create` 对它们返回 `unsupported`。[类型](#kinds)表列出了哪些可用。依赖其中任何功能之前，请先检查 `has_feature(FEATURE_VIRTUAL)`。
 
 ## 调用 {#calls}
 
@@ -34,8 +34,8 @@ description: 只存在于数据包中的对象，如全息图、Boss 栏和假�
 | 类型 | 说明 | 已实现 |
 | --- | --- | --- |
 | `VIRTUAL_KIND_FAKE_BLOCK` | 代替真实方块显示的方块。 | 是 |
-| `VIRTUAL_KIND_FAKE_ENTITY` | 一个实体，包括展示实体。 | 否 |
-| `VIRTUAL_KIND_HOLOGRAM` | 浮在某个位置的几行文字。 | 否 |
+| `VIRTUAL_KIND_FAKE_ENTITY` | 一个实体，包括展示实体。 | 是 |
+| `VIRTUAL_KIND_HOLOGRAM` | 浮在某个位置的几行文字。 | 是 |
 | `VIRTUAL_KIND_BOSS_BAR` | 一个 Boss 栏。 | 否 |
 | `VIRTUAL_KIND_SCOREBOARD` | 侧边栏、名称下方或列表记分项。 | 否 |
 | `VIRTUAL_KIND_TAB_LIST` | 玩家列表的页眉、页脚和条目。 | 否 |
@@ -86,11 +86,54 @@ fn row_for(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> V
 - 客户端会与假方块发生碰撞，服务器则不会。站在悬空假地板上的玩家在服务器看来是在漂浮，服务器会在 80 tick 后以飞行为由将其踢出，就像对待站在只有其客户端才有的方块上的玩家一样。当客户端声称自己站在地面上而脚下什么都没有时，服务器会重新发送玩家脚下的方块，而这些方块会显示假地板。
 - 假方块会隐藏真实方块的方块实体：假方块显示期间不发送其数据，隐藏后会重新发送。假箱子或假告示牌没有方块实体，因此显示为空的箱子或空白的告示牌。
 
+## 假实体和全息图 {#fake-entities-and-holograms}
+
+假实体对象是一个实体，可以是能发送给客户端的任何类型，玩家除外。全息图是一个朝向观看者的文本展示实体，其文字由若干行组成。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | String | 世界。创建时必须提供。 |
+| `pos` | 3 个 double 的列表 | 位置：x、y 和 z。创建时必须提供。 |
+| `rotation` | 2 个 float 的列表 | 偏航角和俯仰角，单位为度。未给出时为 0 和 0。 |
+| `range` | Int | 玩家在水平方向上多少格以内能看到它，从 1 到其类型自身的范围，默认值也是该范围。 |
+| `type` | String | 仅限假实体。实体类型，如 `"zombie"` 或 `"minecraft:block_display"`。创建时必须提供。 |
+| `data` | Int | 仅限假实体。生成数据包中的数据，如下落方块的状态 ID。未给出时为 0。 |
+| `invisible` | Byte | 仅限假实体。1 表示隐形，否则为 0。 |
+| `pose` | String | 仅限假实体。姿势，用小写名称表示，如 `"crouching"` 或 `"sleeping"`。 |
+| `lines` | 列表 | 仅限全息图。每行是一个字符串或文本组件，最多 256 行。 |
+| `nbt` | 复合标签 | 按实体存档数据中的形式给出的值，取自下面的列表。 |
+
+任何类型都可以在 `nbt` 中给出 `CustomName`、`CustomNameVisible`、`Silent`、`NoGravity`、`Glowing` 和 `TicksFrozen`。方块、物品或文本展示实体还可以给出展示字段（`transformation`、`billboard`、`brightness`、`view_range`、`shadow_radius`、`shadow_strength`、`width`、`height`、`glow_color_override`、`interpolation_duration`、`start_interpolation`、`teleport_duration`）以及各自的字段：`block_state`；`item` 和 `item_display`；或 `text`、`line_width`、`text_opacity`、`background`、`shadow`、`see_through`、`default_background` 和 `alignment`。交互实体可以给出 `width`、`height` 和 `response`。值按实体自身的加载方式读取，因此无法读取的值保持默认。全息图的文字来自其 `lines`，而不是 `nbt`。
+
+更新时可以给出其中任意字段，其余保持不变。`nbt` 中的值会加到之前给出的值上。新的 `type` 会采用该类型的范围，除非给出了 `range`，并且只保留任何类型都能有的 `nbt` 值。每个玩家在所有插件的对象中最多看到 4096 个假实体。
+
+```calx
+import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
+import calcite.kit.{Source, to_bytes}
+import std.nbt.{Tag}
+
+// Shows the player who ran the command two lines of text only they see.
+fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
+    let player = src.player() else fail AbiError { code: -1 }
+    var spec = LinkedMap<String, Tag>()
+    spec.insert(String("world"), Tag.String(String("overworld")))
+    spec.insert(String("pos"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+    spec.insert(String("lines"), Tag.List([Tag.String(String("Welcome")), Tag.String(String("to the shop"))]))
+    let o = try ctx.virtual_create(VIRTUAL_KIND_HOLOGRAM, to_bytes(Tag.Compound(spec)))
+    try ctx.virtual_show(o, player)
+    return o
+}
+```
+
+与真实实体一样，当假实体位于玩家客户端已有的区块中，且水平距离不超过其范围与玩家视距中较小的一个时，会发送给向其显示的玩家。超出后会被移除，回来时再次发送。移动或值的更改会照此发送，更改类型或世界则会先移除再重新发送。
+
+只有客户端能看到假实体。它不会自行移动、下落或发出声音，服务器会忽略玩家对它的攻击和使用。它的网络 ID 是负数，因此绝不会占用真实实体的 ID 或与之共用。如果插件的原始数据包在某个客户端上生成了一个带有假实体 ID 的真实实体，假实体会在该客户端上移到另一个 ID。
+
 ## 重载和重启 {#reloads-and-restarts}
 
 重载时，新版本加载完成后，旧版本的对象会从每个玩家那里移除，旧句柄从此失效。如果重载失败，旧版本保留它的对象。卸载插件，或在出错后禁用插件，都会移除它的对象。
 
-热重启会保留每个对象、它的句柄以及能看到它的玩家。仍在游戏中的玩家继续看到原来看到的内容；重新经过配置阶段的玩家会收到包含假方块的区块。如果某个插件在新进程中没有加载，它的对象会被移除，并重新发送真实方块。
+热重启会保留每个对象、它的句柄以及能看到它的玩家。仍在游戏中的玩家继续看到原来看到的内容；重新经过配置阶段的玩家会收到包含假方块的区块。接管玩家时，假实体会被移除并重新发送。如果某个插件在新进程中没有加载，它的对象会被移除，并重新发送真实方块。
 
 离开的玩家重新加入后什么都看不到。请重新向他们显示这些对象。
 

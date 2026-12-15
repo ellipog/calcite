@@ -10,16 +10,17 @@ module plugin.carry
 
 import java.uuid.{Uuid}
 import plugin.services.{Delivery, Firing, Follows, Message, Place, PostSnapshot, Scheduled, SchedulerSnapshot, Target}
-import plugin.abi_v1.{VIRTUAL_KIND_FAKE_BLOCK}
+import plugin.abi_v1.{VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM}
 import plugin.storage.{Owner, SessionRecord}
-import plugin.virtual.{Live, MAX_OBJECTS, MAX_SEEN, read_carried_spec, write_spec}
+import plugin.virtual.{EidPool, FAKE_FIRST, FAKE_LAST, Live, MAX_OBJECTS, MAX_SEEN, MAX_SEEN_ENTITIES, read_carried_entity_spec, read_carried_spec, write_entity_spec, write_spec}
 import protocol.wire.{DecodeError, Reader, Writer}
 import std.random.{Random}
 
 /// The version of what's carried, its first byte. Each version adds a section after the last
 /// one's, written only where it holds something, so a server that has none writes the version
-/// before it.
-pub const VERSION: u8 = 3
+/// before it. Version 3 adds the packet-only objects and version 4 the fake entities, with the
+/// pool their network IDs come from.
+pub const VERSION: u8 = 4
 
 // The most of anything one list or byte array may hold, past what the bytes left already bound.
 const MOST: usize = 268435456
@@ -44,6 +45,8 @@ pub struct Carried {
     /// The next packet-only object's ID, 1 where none was ever made, and the objects, by ID.
     pub virtual_next: u64 = 1
     pub virtuals: List<(u64, Live)> = []
+    /// The fake entities' network IDs the table has given.
+    pub virtual_eids: EidPool = EidPool {}
     /// What decoding let go of the objects as over a limit, with the players who were shown it:
     /// never written, as their clients are sent the real blocks.
     pub trimmed: List<(u64, Live)> = []
@@ -62,6 +65,10 @@ impl Carried {
 
     // The version its bytes need: the oldest that holds all of it.
     fn version(self) -> u8 {
+        if self.virtual_eids != EidPool() { return 4 }
+        for (_, o) in self.virtuals {
+            if o.kind != VIRTUAL_KIND_FAKE_BLOCK { return 4 }
+        }
         if self.virtual_next != 1 or not self.virtuals.is_empty() { return 3 }
         if not self.due.is_empty() or not self.streams.is_empty() or self.global_io != 0 or not self.regional_io.is_empty() { return 2 }
         return 1
@@ -146,14 +153,35 @@ impl Carried {
         }
         if version >= 3 {
             w.i64(i64.wrap(self.virtual_next))
-            w.count(self.virtuals.len())
+            var blocks = List<(u64, Live)>()
+            var entities = List<(u64, Live)>()
             for (id, o) in self.virtuals {
+                if o.kind == VIRTUAL_KIND_FAKE_BLOCK { blocks.push((id, o.copy())) } else { entities.push((id, o.copy())) }
+            }
+            w.count(blocks.len())
+            for (id, o) in blocks {
                 w.i64(i64.wrap(id))
                 w.raw_string(o.plugin)
                 w.i32(i32.wrap(o.kind))
                 write_spec(mut w, o.spec)
                 w.count(o.viewers.len())
                 for v in o.viewers { w.uuid(v) }
+            }
+            if version >= 4 {
+                w.i32(self.virtual_eids.next)
+                w.count(self.virtual_eids.free.len())
+                for e in self.virtual_eids.free { w.i32(e) }
+                w.count(self.virtual_eids.held.len())
+                for e in self.virtual_eids.held { w.i32(e) }
+                w.count(entities.len())
+                for (id, o) in entities {
+                    w.i64(i64.wrap(id))
+                    w.raw_string(o.plugin)
+                    w.i32(i32.wrap(o.kind))
+                    write_entity_spec(mut w, o.spec)
+                    w.count(o.viewers.len())
+                    for v in o.viewers { w.uuid(v) }
+                }
             }
         }
         return w.into_bytes()
@@ -266,51 +294,88 @@ impl Carried {
             if carried.virtual_next == 0 {
                 fail DecodeError { message: "a next packet-only object ID of 0" }
             }
+            var read = List<(u64, Live)>()
             let n_objects = try r.count(MOST)
-            var ids = Set<u64>()
-            var owned = Map<String, usize>()
-            var shown = Map<Uuid, usize>()
             for _ in 0..n_objects {
                 let id = u64.wrap(try r.i64())
                 let plugin = try r.raw_string(MOST_TEXT)
                 let kind = u32.wrap(try r.i32())
+                if kind != VIRTUAL_KIND_FAKE_BLOCK { fail DecodeError { message: "invalid packet-only object {id}" } }
                 let spec = try read_carried_spec(mut r)
-                let n_viewers = try r.count(MOST)
-                var given = List<Uuid>()
-                var unique = Set<Uuid>()
-                for _ in 0..n_viewers {
-                    let v = try r.uuid()
-                    if unique.contains(v) { fail DecodeError { message: "a packet-only object shown twice to one player" } }
-                    unique.insert(v)
-                    given.push(v)
+                let viewers = try read_viewers(mut r)
+                read.push((id, Live { plugin: plugin, kind: kind, spec: spec, viewers: viewers }))
+            }
+            if version >= 4 {
+                // The fake entities' network IDs: each given at most once, to an object or back.
+                var eids = Set<i32>()
+                let next = try r.i32()
+                if next < FAKE_FIRST or next > FAKE_LAST { fail DecodeError { message: "a next fake entity ID of {next}" } }
+                carried.virtual_eids.next = next
+                let n_free = try r.count(MOST)
+                for _ in 0..n_free {
+                    let e = try read_eid(mut r, next, mut eids)
+                    carried.virtual_eids.free.push(e)
                 }
-                if id == 0 or id >= carried.virtual_next or ids.contains(id) or kind != VIRTUAL_KIND_FAKE_BLOCK {
+                let n_held = try r.count(MOST)
+                for _ in 0..n_held {
+                    let e = try read_eid(mut r, next, mut eids)
+                    carried.virtual_eids.held.push(e)
+                }
+                let n_entities = try r.count(MOST)
+                for _ in 0..n_entities {
+                    let id = u64.wrap(try r.i64())
+                    let plugin = try r.raw_string(MOST_TEXT)
+                    let kind = u32.wrap(try r.i32())
+                    if kind != VIRTUAL_KIND_FAKE_ENTITY and kind != VIRTUAL_KIND_HOLOGRAM {
+                        fail DecodeError { message: "invalid packet-only object {id}" }
+                    }
+                    let spec = try read_carried_entity_spec(mut r)
+                    let e = spec.entity.copy() else fail DecodeError { message: "invalid packet-only object {id}" }
+                    if e.eid >= next or eids.contains(e.eid) { fail DecodeError { message: "a fake entity ID of {e.eid} given twice" } }
+                    eids.insert(e.eid)
+                    let viewers = try read_viewers(mut r)
+                    read.push((id, Live { plugin: plugin, kind: kind, spec: spec, viewers: viewers }))
+                }
+            }
+            // In the table's order, by ID, so what's trimmed is what the old process made last.
+            read.sort_by(|a, b| a.0.cmp(b.0))
+            var ids = Set<u64>()
+            var owned = Map<String, usize>()
+            var shown = Map<Uuid, usize>()
+            var shown_entities = Map<Uuid, usize>()
+            for (id, o) in read {
+                if id == 0 or id >= carried.virtual_next or ids.contains(id) {
                     fail DecodeError { message: "invalid packet-only object {id}" }
                 }
                 ids.insert(id)
                 // Past a limit, as nested calls can go, what's over is let go, not the rest
-                // of what's carried, and its viewers are sent the real blocks.
-                let count = (owned.get(plugin) ?? 0usize) + 1
+                // of what's carried, and its viewers are sent the real blocks, or the entity's
+                // removal.
+                let count = (owned.get(o.plugin) ?? 0usize) + 1
                 if count > MAX_OBJECTS {
-                    carried.trimmed.push((id, Live { plugin: plugin, kind: kind, spec: spec, viewers: given }))
+                    carried.trimmed.push((id, o.copy()))
                     continue
                 }
-                owned.insert(plugin.copy(), count)
+                owned.insert(o.plugin.copy(), count)
+                let blocks = o.spec.blocks.len()
+                let entities: usize = if o.spec.entity == none { 0 } else { 1 }
                 var viewers = List<Uuid>()
                 var over = List<Uuid>()
-                for v in given {
-                    let seen = (shown.get(v) ?? 0usize) + spec.blocks.len()
-                    if seen > MAX_SEEN {
+                for v in o.viewers {
+                    let seen = (shown.get(v) ?? 0usize) + blocks
+                    let seen_entities = (shown_entities.get(v) ?? 0usize) + entities
+                    if seen > MAX_SEEN or seen_entities > MAX_SEEN_ENTITIES {
                         over.push(v)
                         continue
                     }
                     shown.insert(v, seen)
+                    shown_entities.insert(v, seen_entities)
                     viewers.push(v)
                 }
                 if not over.is_empty() {
-                    carried.trimmed.push((id, Live { plugin: plugin.copy(), kind: kind, spec: spec.copy(), viewers: over }))
+                    carried.trimmed.push((id, Live { plugin: o.plugin.copy(), kind: o.kind, spec: o.spec.copy(), viewers: over }))
                 }
-                carried.virtuals.push((id, Live { plugin: plugin, kind: kind, spec: spec, viewers: viewers }))
+                carried.virtuals.push((id, Live { plugin: o.plugin.copy(), kind: o.kind, spec: o.spec.copy(), viewers: viewers }))
             }
         }
         if r.left() != 0 {
@@ -318,6 +383,28 @@ impl Carried {
         }
         return carried
     }
+}
+
+// The players an object is shown to, each once.
+fn read_viewers(r: mut Reader) -> List<Uuid> ! DecodeError {
+    let n = try r.count(MOST)
+    var given = List<Uuid>()
+    var unique = Set<Uuid>()
+    for _ in 0..n {
+        let v = try r.uuid()
+        if unique.contains(v) { fail DecodeError { message: "a packet-only object shown twice to one player" } }
+        unique.insert(v)
+        given.push(v)
+    }
+    return given
+}
+
+// A fake entity's network ID from the pool, below `next` and not given before.
+fn read_eid(r: mut Reader, next: i32, seen: mut Set<i32>) -> i32 ! DecodeError {
+    let e = try r.i32()
+    if e < FAKE_FIRST or e >= next or seen.contains(e) { fail DecodeError { message: "a fake entity ID of {e} given twice" } }
+    seen.insert(e)
+    return e
 }
 
 fn write_tagged_uuid(w: mut Writer, kind: u8, id: Uuid) {
