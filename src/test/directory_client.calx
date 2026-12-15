@@ -4,13 +4,17 @@ module test.directory_client
 // standing in for the directory's CDN: keys.json and index.json read within their caps and
 // checked at the clock floor (D2325), what was seen saved before the index is given back, so an
 // older index is refused after a restart, and bundles fetched by their SHA-256 and handed on only
-// once checked, so a tampered one is refused. A directory with no root key fetches nothing.
+// once checked, so a tampered one is refused. A directory with no root key fetches nothing, and
+// the directory calcite.properties picks is the one checked (CAL-2088).
 
+import java.properties.{Properties}
 import plugin.directory_client.{FetchProblem, Source, check_directory, clock_floor, fetch_release, tag_time}
-import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, KEYS_BYTES_MAX, Release, Withdrawn, index_document, key_list}
+import plugin.directory_index.{Directory, INDEX_BYTES_MAX, Index, IndexProblem, KEYS_BYTES_MAX, Release, Withdrawn, index_document, key_list, official_directory}
 import plugin.directory_seen.{Refusal, SeenError, load_seen, seen_file}
+import plugin.directory_setting.{SettingProblem}
 import plugin.directory_sign.{Context, DocType, TrustedKey, sign}
-import server.i18n.{Locale, plugin_directory_rollback, updater_no_target_archive, updater_plugin_not_ready, updater_plugins_checked, updater_plugins_stopped}
+import server.config.{CalciteConfig}
+import server.i18n.{Locale, plugin_directory_rollback, updater_no_target_archive, updater_plugin_not_ready, updater_plugins_checked, updater_plugins_setting_stopped, updater_plugins_stopped}
 import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup, plugin_state_beside}
 import std.bytes.{hex}
 import std.crypto.{Ed25519Key}
@@ -352,7 +356,24 @@ fn lines(up: mut Updater, n: usize, polls: u32) -> List<String> {
 // An updater that can't download a build for this machine, so a checked directory goes on to say
 // so and nothing is downloaded, and whose release manifest nothing serves.
 fn plugin_updater(state: String, base: String, plugins: Directory?, loc: Locale) -> Updater {
-    return Updater.start_with(UpdaterSetup {
+    var setup = updater_setup(state, loc)
+    setup.plugin_source = base.copy()
+    setup.plugin_directory = plugins.copy()
+    return Updater.start_with(setup)
+}
+
+// The same, with the plugin directory the calcite.properties text `text` picks, as the server
+// starts it.
+fn config_updater(state: String, text: String, loc: Locale) -> Updater {
+    let config = match Properties.parse(text) {
+        ok(p) => CalciteConfig.from(p),
+        err(e) => panic("properties: {e}"),
+    }
+    return Updater.start_with(updater_setup(state, loc).with_plugin_directory(config.plugin_directory()))
+}
+
+fn updater_setup(state: String, loc: Locale) -> UpdaterSetup {
+    return UpdaterSetup {
         manifest_url: String("http://127.0.0.1:1/api/releases.json"),
         release_base: String("http://127.0.0.1:1/releases/download"),
         exe_path: "{state}/calcite",
@@ -368,9 +389,7 @@ fn plugin_updater(state: String, base: String, plugins: Directory?, loc: Locale)
         target: String(),
         locale: loc,
         plugin_state_dir: plugin_state_beside("{state}/world"),
-        plugin_source: base.copy(),
-        plugin_directory: plugins.copy(),
-    })
+    }
 }
 
 // `update --plugins` checks the plugin directory before anything else and stops the whole update
@@ -439,6 +458,67 @@ fn plugin_update() {
     finish(h)
 }
 
+// `update --plugins` checks the directory calcite.properties picks (CAL-2088): one of the
+// operator's own, by its ID and root key, and under the official ID only through the root keys
+// built in, so a mirror's own root key is never taken. Settings that can't be used stop the
+// update before anything is fetched, and the binary isn't updated either.
+fn configured() {
+    var h = host()
+    let state = temp_dir()!
+    let real = unsafe { Timestamp.now() }.unix_ms / 1000
+    let (r1, _) = release(1, "1.0.0", "first")
+    put(h, String("keys.json"), keys_text(real - DAY, real + 365 * DAY).to_bytes())
+    put(h, String("index.json"), index_text(5, [r1.copy()], real - DAY, real + 6 * DAY).to_bytes())
+    let root = "root-1 {hex(key(1).public_key().bytes())}"
+
+    let mine = "plugin-directory-url={h.base}\nplugin-directory-id={DIR}\nplugin-directory-root-keys={root}\n"
+    var up = config_updater(state.copy(), mine, Locale.En)
+    up.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: true, force: false })
+    let first = lines(mut up, 2, 1000)
+    check(first == [updater_plugins_checked(Locale.En, String(DIR), 5, 1), updater_no_target_archive(Locale.En, false)], "its own directory: {first}")
+    check(asked(mut h) == [String("/keys.json"), String("/index.json")], "the two documents")
+    up.stop()
+
+    // The same host as a mirror of the official directory, its key list signed for the official
+    // ID by its own root key. Only the built-in root keys count, and there are none yet, so
+    // nothing is fetched and the binary update goes on.
+    let official_keys = key_list(3, real - DAY, real + 365 * DAY, 1, [TrustedKey { key_id: String("online-1"), public: key(2).public_key().bytes(), not_after: some(real + 365 * DAY) }])
+    let signed_official = match sign(official_keys, key(1), String("root-1"), Context { doc: DocType.Keys, directory: official_directory().id }) {
+        ok(d) => d,
+        err(e) => panic("sign: {e}"),
+    }
+    put(h, String("keys.json"), "{signed_official}".to_bytes())
+    var mirror = config_updater(state.copy(), "plugin-directory-url={h.base}\n", Locale.En)
+    mirror.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: true, force: false })
+    let second = lines(mut mirror, 2, 1000)
+    check(second == [updater_plugin_not_ready(Locale.En), updater_no_target_archive(Locale.En, false)], "a mirror: {second}")
+    check(asked(mut h).is_empty(), "nothing fetched from the mirror")
+    mirror.stop()
+
+    // Its root key set beside the official ID stops the update, before anything is fetched.
+    var forced = config_updater(state.copy(), "plugin-directory-url={h.base}\nplugin-directory-root-keys={root}\n", Locale.Pt)
+    forced.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: true, force: false })
+    let third = lines(mut forced, 2, 50)
+    check(third == [updater_plugins_setting_stopped(Locale.Pt, SettingProblem.OfficialRoots.words(Locale.Pt))], "official with a root key: {third}")
+    check(asked(mut h).is_empty(), "nothing fetched")
+    forced.stop()
+
+    // So does `official` in other letters, and an address Calcite doesn't read from.
+    var spelled = config_updater(state.copy(), "plugin-directory-url={h.base}\nplugin-directory-id=Official\nplugin-directory-root-keys={root}\n", Locale.En)
+    spelled.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: true, force: false })
+    let fourth = lines(mut spelled, 2, 50)
+    check(fourth == [updater_plugins_setting_stopped(Locale.En, SettingProblem.LooksOfficial(String("Official")).words(Locale.En))], "Official: {fourth}")
+    spelled.stop()
+    var plain = config_updater(state.copy(), "plugin-directory-url=http://plugins.example.org/\nplugin-directory-id={DIR}\nplugin-directory-root-keys={root}\n", Locale.En)
+    plain.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: true, force: false })
+    let fifth = lines(mut plain, 2, 50)
+    check(fifth.len() == 1 and fifth[0].starts_with("Update stopped: the plugin directory settings in calcite.properties can't be used: plugin-directory-url can't be used ("), "plain http: {fifth}")
+    plain.stop()
+    check(asked(mut h).is_empty(), "nothing fetched")
+    remove_dir_all(state)!
+    finish(h)
+}
+
 // Every problem has words in every language, and English says what `describe` does in its terms.
 fn words() {
     let problems: List<FetchProblem> = [
@@ -475,6 +555,7 @@ pub fn main() {
     sources()
     fetching()
     plugin_update()
+    configured()
     words()
     println("ok")
 }

@@ -94,7 +94,7 @@ OS やハードウェア情報、プレイヤー数・名前、ワールド名�
 
 Calcite では同一 Minecraft バージョン内の更新と、新しい Minecraft バージョンへのアップグレードを明確に分けています。
 
-- `update` は現在の Minecraft バージョン向け最新ビルドを取得し、`https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS` で SHA-256 チェックサムを直接検証したうえで、現行バイナリとその隣の Wasmtime ライブラリを `calcite.prev` と `libwasmtime.so.prev`（`wasmtime.dll.prev`、`libwasmtime.dylib.prev`）として退避し、新しいものへ一緒に差し替えてプレイヤーを切断せずにホットリスタートします（Linux / macOS 対応。Windows は実行中の `.exe` をリネームしてクリーン再起動します）。26.3 のビルドのように Wasmtime ライブラリを含まないビルドでは、サーバーの隣のライブラリはそのままです。確認のみは `update check`、タグ指定は `update <tag>`、以前のバイナリとライブラリに戻すには `update rollback` を使います。更新が途中で中断されて取り消された場合、実行中のバイナリとライブラリはすでに更新前のものなので、`update rollback` はロールバックする更新がないと表示し、そのままにします。直近のプラグイン更新がロールバックポイントを残している場合、`update rollback` は再起動時に `plugins/` と `plugins-data/` も元に戻します（[アップグレードとロールバックでのプラグイン](../hosting.md#plugins-across-upgrades-and-rollbacks) を参照）。`update --plugins` はまだ利用できず、Calcite 本体だけを更新してその旨を表示します。
+- `update` は現在の Minecraft バージョン向け最新ビルドを取得し、`https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS` で SHA-256 チェックサムを直接検証したうえで、現行バイナリとその隣の Wasmtime ライブラリを `calcite.prev` と `libwasmtime.so.prev`（`wasmtime.dll.prev`、`libwasmtime.dylib.prev`）として退避し、新しいものへ一緒に差し替えてプレイヤーを切断せずにホットリスタートします（Linux / macOS 対応。Windows は実行中の `.exe` をリネームしてクリーン再起動します）。26.3 のビルドのように Wasmtime ライブラリを含まないビルドでは、サーバーの隣のライブラリはそのままです。確認のみは `update check`、タグ指定は `update <tag>`、以前のバイナリとライブラリに戻すには `update rollback` を使います。更新が途中で中断されて取り消された場合、実行中のバイナリとライブラリはすでに更新前のものなので、`update rollback` はロールバックする更新がないと表示し、そのままにします。直近のプラグイン更新がロールバックポイントを残している場合、`update rollback` は再起動時に `plugins/` と `plugins-data/` も元に戻します（[アップグレードとロールバックでのプラグイン](../hosting.md#plugins-across-upgrades-and-rollbacks) を参照）。`update --plugins` はまず `calcite.properties` で選んだプラグインディレクトリを確認し（[プラグインディレクトリ](#the-plugin-directory)を参照）、確認に失敗すると更新を中止します。プラグイン更新のインストールはまだ利用できず、公式ディレクトリのルート鍵もまだ組み込まれていないため、公式ディレクトリでは Calcite 本体だけを更新してその旨を表示します。
 - `upgrade`（または `upgrade <version>`）はより新しい Minecraft バージョンへアップグレードします（ダウングレードは拒否されます）。バックアップやダウンロードの前に、`plugins/` 内の各プラグインを対象バージョンと照合します。照合するのは `api_version` のプラグイン API メジャーバージョン、固定された `mc_version`、固定された `protocol` 番号です。対応しないプラグインとその理由を一覧し、対象のプラグイン API バージョンやプロトコルが不明で確認できないプラグインは別の行に出して、中止します。`releases.json` がプロトコルを提供する前のリリースにはプロトコルがないため、そのようなリリースへは `protocol` を固定したプラグインがあると必ず中止されます。`upgrade <version> --force` で強制的に続行できます。`--no-plugins` では確認は省略されません。既定でワールドフォルダを `backups/pre-upgrade-<from>-<timestamp>/` へ、プラグインがある場合は `plugins/` と `plugins-data/` を `backups/pre-upgrade-<from>-<timestamp>-plugins/` へバックアップし（`--no-backup` で両方を省略）、プレイヤーに新バージョン案内を出して切断したあと、新バイナリを起動します。プラグインの更新はまだアップグレードに含まれません。利用可能な新バージョン一覧は `upgrade check` で確認できます。
 
 リリース一覧の取得には `https://calcitemc.com/api/releases.json` を使うため共有ホスティングの IP でも GitHub API のレート制限を避けられ、アーカイブとチェックサム本体は GitHub Releases から直接取得します。`calcite.properties` で `auto-update=off|check|apply`（既定 `check`）、`auto-update-when=anytime|empty`、`auto-upgrade=false` を設定できます。
@@ -148,6 +148,22 @@ heap-mb = 512
 開発時はソースを信頼できるプラグインの ID だけを `trusted-source-plugins` にカンマ区切りで指定してください。`--safe-only` でのビルドが許可されますが、ホストの追加権限やビルド済みライブラリの読み込みは許可されません。サンドボックスではないので、補助モジュールからでもファイルへの書き込みやサーバーの終了が可能です。`unsafe`、`extern`、C（`[c]`）や追加の依存関係を使う場合は、代わりに `trusted-plugins` が必要です。
 
 `--dev` も `compile-source-plugins` も信頼設定を変更しません。Calcite はフォルダー、バンドル内のソース、キャッシュ済みのビルドのいずれでも信頼設定を確認し、キャッシュしたライブラリをビルド記録と照合します。`plugins/` と `cache/plugins/` はサーバー側で管理してください。サーバーをクラッシュさせたプラグインは `quarantine release <id>` を実行するまで隔離されます。
+
+### プラグインディレクトリ {#the-plugin-directory}
+
+`update --plugins` は、署名された鍵リストとインデックスをプラグインディレクトリから取得します。どのディレクトリを使うかは `calcite.properties` の 3 つの設定で決まります。
+
+| 設定 | 既定値 | 内容 |
+| --- | --- | --- |
+| `plugin-directory-url` | `https://plugins.calcitemc.com/` | `keys.json`、`index.json`、`blobs/` の取得先。`https://` で `/` で終わること。`http://` はこのマシン上のみ |
+| `plugin-directory-id` | `official` | ディレクトリの署名が示す ID |
+| `plugin-directory-root-keys` | 空 | 公式以外のディレクトリのルート鍵。それぞれ鍵 ID、空白、小文字 16 進 64 桁の公開鍵で、カンマ区切り |
+
+公式ディレクトリ `official` は、Calcite に組み込まれたルート鍵だけで信頼されます。設定でルート鍵を追加することはできず、`official` と一緒にルート鍵を設定すると `update --plugins` は中止されます。別のアドレスを設定するとミラーになり、同じ組み込みの鍵で検証されます。
+
+独自のディレクトリには、独自の ID、アドレス、少なくとも 1 つのルート鍵が必要です。ルート鍵の公開鍵は `calx src/directory/keys.calx public ROOT.pem` で表示できます。`Official` のように大文字小文字だけが違う `official` は拒否されます。
+
+使えない設定があってもサーバーは起動します。起動時に問題がログに出て、修正するまで `update --plugins` は同じ理由で中止され、Calcite も更新しません。各ディレクトリについて確認済みの内容は、ID ごとにワールドの隣の `plugin-directory/` に保存されます。
 
 ### プラグインファイルの移行 {#migrating-plugin-files}
 
