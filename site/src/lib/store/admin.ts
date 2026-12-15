@@ -1,0 +1,258 @@
+// The directory service's admin API as the store's admin pages call it: the shapes it sends and
+// takes, one fetch helper for every call, and the pure checks the pages run before a write.
+// Everything a publisher or the server wrote stays text: the pages never render it as HTML.
+
+import { LOCALE_LABELS, LOCALES } from '@/lib/i18n/config';
+import { fill, type StoreDict } from '@/lib/i18n/store-en';
+import type { Entry } from './directory';
+import type { Shelf } from './listing';
+
+export type Account = { provider: 'github'; account_id: string };
+
+export interface Session {
+	account: Account;
+	form_token: string;
+	admin: boolean;
+	expires: number;
+}
+
+export interface CiSource {
+	repository_id: number;
+	repository_owner_id: number;
+	commit: string;
+	workflow_ref: string;
+	run_id: number;
+	verified_build: boolean;
+	workflow_commit: string;
+	event_name: string;
+	ref_type: string;
+	ref_protected: boolean;
+}
+
+export type ReviewState = 'pending' | 'approved' | 'rejected';
+export type Route = 'manual' | 'byo_ci' | 'verified_ci';
+
+/** One staged release, pending or decided. */
+export interface ReleaseDetails {
+	id: string;
+	version: string;
+	sha256: string;
+	state: ReviewState;
+	size: number;
+	route: Route;
+	ci: CiSource | null;
+	/** The draft index entry, unsigned until approval. */
+	entry: Omit<Entry, 'signature'>;
+	notes: string[];
+	publisher: Account;
+	staged_at: number;
+	decided_by: Account | null;
+	decided_at: number | null;
+	feedback: string | null;
+	official: boolean;
+	published_at: number | null;
+	revoked_at: number | null;
+}
+
+export const EVENT_TYPES = ['project.created', 'project.updated', 'release.created', 'release.updated', 'review.requested', 'review.approved', 'review.rejected'] as const;
+export type EventType = (typeof EVENT_TYPES)[number];
+
+/** The events a new webhook starts with: all but the review decisions. */
+export const DEFAULT_EVENTS: readonly EventType[] = EVENT_TYPES.filter((t) => t !== 'review.approved' && t !== 'review.rejected');
+
+export interface Hook {
+	id: number;
+	name: string;
+	url: string;
+	events: string[];
+	paused: boolean;
+	created_at: number;
+}
+
+export interface Delivery {
+	hook: number;
+	hook_name: string;
+	event: string;
+	type: string;
+	attempts: number;
+	status: number | null;
+	due: number | null;
+	last_at: number | null;
+	retry: boolean;
+}
+
+export interface DirectoryEvent {
+	id: string;
+	type: string;
+	created: number;
+	data: { plugin: string; version?: string; sha256?: string; publisher?: string; owner?: string; change?: string };
+}
+
+export interface Webhooks {
+	hooks: Hook[];
+	deliveries: Delivery[];
+	events: DirectoryEvent[];
+}
+
+/** A refusal from the service, with its message in the reader's language when it gave one. */
+export class ApiError extends Error {
+	constructor(
+		readonly status: number,
+		readonly code: string,
+		message: string,
+	) {
+		super(message);
+	}
+}
+
+const API = '/api/v1';
+export const SIGN_IN = `${API}/sign-in`;
+
+/** Call the API. Writes carry the session's form token. A non-2xx answer throws ApiError; a network
+ *  failure throws the fetch's TypeError. */
+export async function api<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, token?: string, body?: unknown): Promise<T> {
+	const headers: Record<string, string> = {};
+	if (method !== 'GET') {
+		headers['Content-Type'] = 'application/json';
+		if (token) headers['X-Form-Token'] = token;
+	}
+	const res = await fetch(`${API}${path}`, {
+		method,
+		credentials: 'same-origin',
+		headers,
+		body: method === 'GET' ? undefined : JSON.stringify(body ?? {}),
+	});
+	const value: unknown = await res.json().catch(() => null);
+	if (!res.ok) {
+		const e = (value ?? {}) as { error?: unknown; message?: unknown };
+		throw new ApiError(res.status, typeof e.error === 'string' ? e.error : '', typeof e.message === 'string' ? e.message : '');
+	}
+	return value as T;
+}
+
+/** The signed-in session, or null when signed out (any answer but 200). */
+export async function session(): Promise<Session | null> {
+	try {
+		return await api<Session>('GET', '/session');
+	} catch (e) {
+		if (e instanceof ApiError) return null;
+		throw e;
+	}
+}
+
+/** Every pending release, following the pages to the end. */
+export async function pending(): Promise<ReleaseDetails[]> {
+	const out: ReleaseDetails[] = [];
+	let after: string | null = '';
+	for (let page = 0; after !== null && page < 100; page++) {
+		const q: string = after ? `?after=${encodeURIComponent(after)}&limit=100` : '?limit=100';
+		const r: { pending: ReleaseDetails[]; next: string | null } = await api('GET', `/admin/pending${q}`);
+		out.push(...r.pending);
+		after = r.next;
+	}
+	return out;
+}
+
+export const decisions = () => api<{ decided: ReleaseDetails[] }>('GET', '/admin/decisions').then((r) => r.decided);
+
+export const decide = (token: string, sha256: string, body: { decision: 'approve' | 'reject'; official?: boolean; feedback?: string }) =>
+	api<{ changed: true }>('POST', `/admin/reviews/${encodeURIComponent(sha256)}`, token, body);
+export const publish = (token: string, sha256: string) => api<{ changed: true }>('POST', `/admin/publish/${encodeURIComponent(sha256)}`, token);
+export const revoke = (token: string, sha256: string) => api<{ changed: true }>('POST', `/admin/revoke/${encodeURIComponent(sha256)}`, token);
+
+export const featured = () => api<{ shelves: Shelf[] }>('GET', '/featured').then((r) => r.shelves);
+export const saveFeatured = (token: string, shelves: Shelf[]) => api<{ changed: true }>('PUT', '/admin/featured', token, { shelves });
+
+export const webhooks = () => api<Webhooks>('GET', '/admin/webhooks');
+export const addHook = (token: string, body: { name: string; url: string; events: string[] }) =>
+	api<{ hook: Hook; secret: string }>('POST', '/admin/webhooks', token, body);
+export const hookAction = (token: string, id: number, action: 'pause' | 'resume') => api<{ changed: true }>('POST', `/admin/webhooks/${id}/${action}`, token);
+export const deleteHook = (token: string, id: number) => api<{ changed: true }>('DELETE', `/admin/webhooks/${id}`, token);
+export const rotateHook = (token: string, id: number) => api<{ secret: string }>('POST', `/admin/webhooks/${id}/rotate`, token);
+export const retryDelivery = (token: string, id: number, event: string) => api<{ changed: true }>('POST', `/admin/webhooks/${id}/retry`, token, { event });
+
+/** An event type's label, or the type itself when the dictionary doesn't know it. */
+export function eventLabel(labels: Record<EventType, string>, type: string): string {
+	return (EVENT_TYPES as readonly string[]).includes(type) ? labels[type as EventType] : type;
+}
+
+/** What a delivery's status shows: a failed connection, the HTTP status, or queued. */
+export function deliveryStatus(status: number | null, text: { failed: string; queued: string }): string {
+	if (status === null) return text.queued;
+	return status === 0 ? text.failed : String(status);
+}
+
+/** A Unix time in UTC, as "14 Dec 2026, 09:05 UTC" in the reader's language. */
+export function utc(intl: string, seconds: number): string {
+	const f = new Intl.DateTimeFormat(intl, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' });
+	return `${f.format(seconds * 1000)} UTC`;
+}
+
+export const SHELVES_MAX = 12;
+export const SHELF_ITEMS_MAX = 24;
+export const SHELF_ID = /^[a-z][a-z0-9-]*$/;
+export const SHELF_ID_BYTES = 40;
+export const SHELF_TITLE_MAX = 80;
+
+export type ShelfProblem =
+	| { kind: 'shelves'; max: number }
+	| { kind: 'items'; shelf: number; max: number }
+	| { kind: 'id'; shelf: number }
+	| { kind: 'duplicateId'; shelf: number; id: string }
+	| { kind: 'title'; shelf: number; locale: (typeof LOCALES)[number] }
+	| { kind: 'duplicateItem'; shelf: number; item: string };
+
+/** What's wrong with the shelves against the service's limits, by shelf index, or nothing. */
+export function shelfProblems(shelves: Shelf[]): ShelfProblem[] {
+	const out: ShelfProblem[] = [];
+	if (shelves.length > SHELVES_MAX) out.push({ kind: 'shelves', max: SHELVES_MAX });
+	const ids = new Set<string>();
+	shelves.forEach((s, shelf) => {
+		if (!SHELF_ID.test(s.id) || new TextEncoder().encode(s.id).length > SHELF_ID_BYTES) out.push({ kind: 'id', shelf });
+		else if (ids.has(s.id)) out.push({ kind: 'duplicateId', shelf, id: s.id });
+		ids.add(s.id);
+		for (const locale of LOCALES) {
+			const n = [...(s.title[locale] ?? '')].length;
+			if (n < 1 || n > SHELF_TITLE_MAX) out.push({ kind: 'title', shelf, locale });
+		}
+		if (s.items.length < 1 || s.items.length > SHELF_ITEMS_MAX) out.push({ kind: 'items', shelf, max: SHELF_ITEMS_MAX });
+		const seen = new Set<string>();
+		for (const item of s.items) {
+			if (seen.has(item)) out.push({ kind: 'duplicateItem', shelf, item });
+			seen.add(item);
+		}
+	});
+	return out;
+}
+
+/** Move the entry at `from` by `by` places, or return the list unchanged past either end. */
+export function move<T>(list: readonly T[], from: number, by: number): T[] {
+	const to = from + by;
+	if (from < 0 || from >= list.length || to < 0 || to >= list.length) return [...list];
+	const out = [...list];
+	const [x] = out.splice(from, 1);
+	out.splice(to, 0, x);
+	return out;
+}
+
+/** Each problem as a line naming its shelf by ID, or by its place when it has none. */
+export function problemLines(d: StoreDict, shelves: Shelf[], problems: ShelfProblem[]): string[] {
+	const p = d.admin.problems;
+	const name = (i: number) => shelves[i].id || fill(d.admin.shelfN, { n: i + 1 });
+	return problems.map((x) => {
+		switch (x.kind) {
+			case 'shelves':
+				return fill(p.shelves, { n: x.max });
+			case 'items':
+				return fill(p.items, { shelf: name(x.shelf), n: x.max });
+			case 'id':
+				return fill(p.id, { shelf: name(x.shelf), n: SHELF_ID_BYTES });
+			case 'duplicateId':
+				return fill(p.duplicateId, { id: x.id });
+			case 'title':
+				return fill(p.title, { shelf: name(x.shelf), language: LOCALE_LABELS[x.locale].native, n: SHELF_TITLE_MAX });
+			case 'duplicateItem':
+				return fill(p.duplicateItem, { shelf: name(x.shelf), item: x.item });
+		}
+	});
+}

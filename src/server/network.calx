@@ -73,6 +73,7 @@ import plugin.abi_v1.{CALL_KIND_PROVIDER, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_A
 import plugin.isolation.{Clocked}
 import plugin.stats.{NO_PLUGIN, PluginRow, PluginTick, SLOT_COMMAND, SLOT_MOB_ACT, SLOT_MOB_GOAL, SLOT_MOB_SENSE, SLOT_SUGGEST, slot_name as plugin_slot_name}
 import plugin.services.{mix as seed_mix}
+import plugin.virtual.{Spec, VirtualOp}
 import world.entities.{MobSight, sight_of}
 import plugin.abi_v1.{Abilities as PluginAbilities}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
@@ -118,6 +119,7 @@ import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk, ProfileAction, Comput
 import server.command_safety.{FunctionSafety, analyze_functions, analyze_rollback}
 import server.config.{CRASH_MESSAGE_BACK, RESTART_BACK, RESTART_FAILED, RESTART_MISSING, RESTART_REJOIN, RESTART_START}
 import server.client_ids.{client_explosion, client_falling_body, client_menu_slot, client_packet, filter_metadata, mapped, mapped_chunks, plain_chunk}
+import server.fake_blocks.{FakeSpot, FakeView, overlaid}
 import server.configuration.{Configuration, strip_color, update_tags}
 import server.handoff.{HandedPlayer, HandedServer, needs_configuring}
 import server.i18n.{Locale, cmd_cant_change_data, cmd_cant_change_data_no_reg, cmd_cant_clear_tests, cmd_cant_compute_no_blocks, cmd_cant_compute_no_loot, cmd_cant_enchant_no_codecs, cmd_cant_enchant_no_reg, cmd_cant_give_recipes, cmd_cant_grant_advancements, cmd_cant_load_test_chunk, cmd_cant_look_blocks, cmd_cant_look_blocks_yet, cmd_cant_make_items, cmd_cant_random_seq, cmd_cant_roll_loot, cmd_cant_run_test_kind, cmd_cant_set_blocks, cmd_cant_spread_entities, cmd_cant_summon_mobs, cmd_cant_summon_no_codecs, cmd_cant_summon_yet, cmd_cant_test_blocks, cmd_cant_test_blocks_yet, cmd_cant_test_items, cmd_cant_test_predicates_no_blocks, cmd_cant_test_predicates_no_loot, cmd_cant_vibration_entity, cmd_dimension_other, cmd_dimension_self, cmd_flyspeed_query, cmd_flyspeed_set, cmd_invalid_selector_component, cmd_lang_player_auto, cmd_lang_player_override, cmd_lang_player_server, cmd_lang_player_set, cmd_lang_player_set_auto, cmd_lang_server_current, cmd_lang_server_set, cmd_no_clock, cmd_plugin_reload_busy, cmd_plugin_reload_nothing, cmd_plugin_reload_readying, cmd_plugin_reload_recording, cmd_plugin_reload_stopping, cmd_plugin_reload_unknown, cmd_no_timeline, cmd_pregen_already_running, cmd_pregen_cancelled, cmd_pregen_center, cmd_pregen_dimension, cmd_pregen_empty_selection, cmd_pregen_none_paused, cmd_pregen_none_running, cmd_pregen_pattern, cmd_pregen_paused, cmd_pregen_quiet, cmd_pregen_radius, cmd_pregen_resumed, cmd_pregen_selection, cmd_pregen_shape, cmd_pregen_silent, cmd_pregen_spawn, cmd_pregen_spawn_pending, cmd_pregen_started, cmd_pregen_worldborder, cmd_profile_already_running, cmd_profile_cancelled, cmd_profile_monitor_enabled, cmd_profile_monitor_stopped, cmd_profile_monitor_usage, cmd_profile_not_running, cmd_profile_not_running_stop, cmd_profile_started, cmd_profile_status_idle, cmd_profile_status_running, cmd_quarantine_chunk_unloaded, cmd_quarantine_count, cmd_quarantine_empty, cmd_quarantine_no_level, cmd_quarantine_not_found, cmd_quarantine_released, cmd_quarantine_unreadable, cmd_restart_already_in_progress, cmd_restart_into_console_only, cmd_restart_starting, cmd_unrun, cmd_update_applying, cmd_update_checking, cmd_update_rcon_denied, cmd_update_rolling_back, cmd_upgrade_checking, cmd_upgrade_rcon_denied, cmd_upgrade_starting, console_function_load_error, console_joined, console_left, console_quarantine_removed, console_quarantined_startup, console_restart_transfer_no_target, console_restart_transfer_unreachable, console_saving_world, console_stopping, console_turned_away, crash_back, login_refused, login_throttled, pregen_radii, restart_back, restart_failed, restart_missing, restart_rejoin, restart_start, update_rejoin, upgrade_rejoin}
@@ -763,6 +765,8 @@ struct Connection {
     filter_key: u64 = 0
     // What plugins' network hooks keep of it, untouched while none are registered (CAL-1565).
     hooks: ConnHooks = ConnHooks()
+    // The plugins' fake blocks it's shown, empty where no plugin shows it one (CAL-2074).
+    fakes: FakeView = FakeView {}
 }
 
 // Where a joining player goes, as vanilla's `PrepareSpawnTask` works it out: the search for the
@@ -6977,6 +6981,9 @@ impl Network {
                 con.rejoin.carried = true
                 con.keep_alive_time = ms
                 con.keep_alive_pending = false
+                // Its client lets its chunks go, so the fake blocks it saw are laid over those
+                // it's sent again (CAL-2074).
+                self.adopt_fakes(mut con, false)
                 con.carried.reconfiguring = true
                 self.send(mut con, ClientboundStartConfiguration {}, State.Play)
                 con.outbound = State.Configuration
@@ -7092,6 +7099,9 @@ impl Network {
         let names = packet_names(State.Play, Bound.Clientbound)
         for (slot, p) in slots {
             var con = self.connections[slot].take() else continue
+            // The fake blocks its client shows still, laid over what it's sent from now, and those
+            // of plugins that didn't load again sent as they really are (CAL-2074).
+            self.adopt_fakes(mut con, true)
             if not p.entities.is_empty() {
                 self.send(mut con, ClientboundRemoveEntities { entity_ids: p.entities.copy() }, State.Play)
             }
@@ -59567,7 +59577,8 @@ impl Network {
                     return
                 }
                 // Both the preframed and shared forms carry server IDs.
-                if mapped(con.hooks, self.net_hooks) or con.carried.adopting or con.player.stats.has_scored() or (con.outbound == State.Play and fan.is_boss) {
+                // So are fake blocks, laid over in `send_bytes` (CAL-2074).
+                if mapped(con.hooks, self.net_hooks) or con.carried.adopting or con.player.stats.has_scored() or (con.outbound == State.Play and fan.is_boss) or faked_packet(con, fan.pid) {
                     do_slow = true
                 } else {
                     if not fan.link_live {
@@ -59628,7 +59639,7 @@ impl Network {
         }
         let pid = leading_varint(packet)
         let needs_slow = not self.rider_pending.is_empty() or unwritable(packet) != none or match self.connections[slot] {
-            some(c) => c.player.stats.has_scored() or mapped(c.hooks, self.net_hooks) or filter_metadata(self.packet_items, c.outbound, pid),
+            some(c) => c.player.stats.has_scored() or mapped(c.hooks, self.net_hooks) or filter_metadata(self.packet_items, c.outbound, pid) or faked_packet(c, pid),
             none => return,
         }
         if needs_slow {
@@ -59725,7 +59736,7 @@ impl Network {
         if con.gone or con.closing {
             return
         }
-        if not fan.global_slow and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored() and not (con.outbound == State.Play and fan.is_boss) {
+        if not fan.global_slow and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored() and not (con.outbound == State.Play and fan.is_boss) and not faked_packet(con, fan.pid) {
             if not fan.link_live {
                 self.link.sent(con.conn, packet)
             }
@@ -81856,8 +81867,8 @@ impl Network {
         }
         self.note_alloc_activity()
         let parts = con.player.sender.batches()
-        let private_chunk = mapped_chunks(con.hooks, self.net_hooks)
-        let defer = not private_chunk and not self.link.checks_sent() and not con.gone and not con.closing and not con.carried.adopting and not self.world.settings.rig_gate
+        let private_chunks = mapped_chunks(con.hooks, self.net_hooks)
+        let defer = not private_chunks and not self.link.checks_sent() and not con.gone and not con.closing and not con.carried.adopting and not self.world.settings.rig_gate
         var at: usize = 0
         for part in 0..parts {
             let size = batch.len() / parts + (if part < batch.len() % parts { 1usize } else { 0 })
@@ -81865,7 +81876,11 @@ impl Network {
             for i in at..at + size {
                 let c = batch[i]
                 let keep = self.wanted(d, c)
-                let pkt = if defer {
+                // A chunk with a plugin's fake block in it is laid over as it's sent, so it goes
+                // through `send_bytes`, never encoded off the thread (CAL-2074).
+                let faked = not con.fakes.is_empty() and con.fakes.in_chunk(d, c.x, c.z)
+                let private_chunk = private_chunks or faked
+                let pkt = if defer and not faked {
                     self.levels[d].packet_deferred(c, self.world.dims[d].ground, keep)
                 } else {
                     self.levels[d].packet(c, self.world.dims[d].ground, keep)
@@ -81898,10 +81913,21 @@ impl Network {
                         }
                     },
                     ChunkPacket.CompressedShared { body, threshold, packet } => {
-                        if let p = packet {
-                            self.link.sent(con.conn, p)
+                        if faked {
+                            match plain_chunk(body.value.copy(), threshold, packet) {
+                                ok(p) => self.send_bytes(mut con, p),
+                                err(e) => {
+                                    self.fault(mut con, e.message)
+                                    self.close(mut con)
+                                    return
+                                },
+                            }
+                        } else {
+                            if let p = packet {
+                                self.link.sent(con.conn, p)
+                            }
+                            con.out.shared_compressed(body, threshold)
                         }
-                        con.out.shared_compressed(body, threshold)
                     },
                     ChunkPacket.Pending(pending) => {
                         con.out.chunk_pending(pending)
@@ -126048,8 +126074,27 @@ impl Network {
             }
         }
         let sent_now = (con.outbound, leading_varint(packet))
+        // The plugins' fake blocks laid over a block packet, before the client's IDs: a block
+        // entity's under one isn't sent (CAL-2074).
+        let shown = if con.fakes.is_empty() or con.outbound != State.Play or not overlaid(sent_now.1) {
+            packet
+        } else {
+            let d = con.player.dim
+            let table = self.levels[d].block_table() else {
+                self.unwritten(mut con, sent_now.0, sent_now.1, String("no block states to lay fake blocks over"))
+                return
+            }
+            match con.fakes.overlay(d, self.world.dims[d].min_y, table, packet) {
+                ok(some(bytes)) => bytes,
+                ok(none) => return,
+                err(e) => {
+                    self.unwritten(mut con, sent_now.0, sent_now.1, e.message)
+                    return
+                },
+            }
+        }
         let outgoing = if mapped(con.hooks, self.net_hooks) or filter_metadata(self.packet_items, sent_now.0, sent_now.1) {
-            match client_packet(con.hooks, self.net_hooks, con.outbound, packet, self.packet_items, self.streams) {
+            match client_packet(con.hooks, self.net_hooks, con.outbound, shown, self.packet_items, self.streams) {
                 ok(bytes) => bytes,
                 err(e) => {
                     self.unwritten(mut con, sent_now.0, sent_now.1, e.message)
@@ -126057,7 +126102,7 @@ impl Network {
                 },
             }
         } else {
-            packet
+            shown
         }
         self.link.sent(con.conn, outgoing)
         con.last_sent = sent_now
@@ -126066,6 +126111,128 @@ impl Network {
             Network.gate_records(mut con)
         }
         self.list(mut con)
+    }
+
+    // The plugins' packet-only objects' changes kept since the last flush, sent to the players
+    // who see them (CAL-2074). Only a flush takes them, with every connection in its slot, on
+    // the thread that sends chunks: in region mode too, as the regions' calls stage them and the
+    // tick's thread keeps them, so a chunk can't be sent between a change and its view's.
+    fn apply_virtual_ops(mut self) {
+        let ops = if let d = mut self.driver { d.host.take_virtual_ops() } else { List<VirtualOp>() }
+        for op in ops {
+            match op {
+                VirtualOp.Show(id, who, spec) => self.show_fakes(id, [who], spec, false),
+                VirtualOp.Hide(id, who) => self.hide_fakes(id, some([who])),
+                // A change reaches only those it was shown to, and an object's end every
+                // connection that shows it, whoever the table counts as its viewers: a player back
+                // before their old session's quit settles isn't one.
+                VirtualOp.Change(id, spec, viewers) => self.show_fakes(id, viewers, spec, true),
+                VirtualOp.Gone(id, _) => self.hide_fakes(id, none),
+            }
+        }
+    }
+
+    // What `con`, a player a hot restart carried, was shown of the plugins' fake blocks as the old
+    // process let go: each object still kept laid over what it's sent from now, which its client
+    // shows already; and, where `resend`, as its client keeps its chunks, the blocks of objects
+    // whose plugins didn't load again sent as they really are.
+    fn adopt_fakes(mut self, con: mut Connection, resend: bool) {
+        let profile = con.profile.copy() else return
+        let (kept, stale) = if let d = self.driver { d.host.carried_virtuals(profile.id) } else { return }
+        for (id, spec) in kept {
+            _ = con.fakes.set(id, self.world_index(spec.world), spec.blocks)
+        }
+        if not resend or stale.is_empty() { return }
+        var touched = List<FakeSpot>()
+        for spec in stale {
+            let d = self.world_index(spec.world) else continue
+            for b in spec.blocks { touched.push(FakeSpot { dim: d, x: b.x, y: b.y, z: b.z }) }
+        }
+        self.resend_touched(mut con, touched)
+    }
+
+    // The index among the server's worlds of the world named `name`.
+    fn world_index(self, name: String) -> usize? {
+        for d in 0..self.world.dims.len() {
+            if self.world.dims[d].id.to_string() == name { return some(d) }
+        }
+        return none
+    }
+
+    // Shows `spec`, object `id`'s fake blocks, to `viewers`, or, where `shown_only`, what it shows
+    // now to those of them it's shown to.
+    fn show_fakes(mut self, id: u64, viewers: List<Uuid>, spec: Spec, shown_only: bool) {
+        let dim = self.world_index(spec.world)
+        for slot in 0..self.connections.len() {
+            let sees = if let c = self.connections[slot] { viewer_of(c, viewers) and (not shown_only or c.fakes.has(id)) } else { false }
+            if not sees { continue }
+            var con = self.connections[slot].take() else continue
+            let touched = con.fakes.set(id, dim, spec.blocks)
+            self.resend_touched(mut con, touched)
+            self.connections[slot] = some(con)
+        }
+    }
+
+    // Stops showing object `id` to `viewers`, or to every connection where none.
+    fn hide_fakes(mut self, id: u64, viewers: List<Uuid>?) {
+        for slot in 0..self.connections.len() {
+            let sees = if let c = self.connections[slot] {
+                c.fakes.has(id) and (if let v = viewers { viewer_of(c, v) } else { true })
+            } else {
+                false
+            }
+            if not sees { continue }
+            var con = self.connections[slot].take() else continue
+            let touched = con.fakes.remove(id)
+            self.resend_touched(mut con, touched)
+            self.connections[slot] = some(con)
+        }
+    }
+
+    // Sends `con` the blocks at `touched` again, those in chunks its client has of the world it's
+    // in: the real ones, which `send_bytes` lays the fake ones shown now over, a section's in one
+    // packet, and a real block entity's data where no fake block hides it.
+    fn resend_touched(mut self, con: mut Connection, touched: List<FakeSpot>) {
+        if not in_world(con) or con.player.removed { return }
+        let d = con.player.dim
+        let f = self.block_facts(d) else return
+        let table = self.levels[d].block_table() else return
+        var sections = SortedMap<(i32, i32, i32), List<(i32, i32, i32)>>()
+        var listed = Set<(i32, i32, i32)>()
+        for t in touched {
+            if t.dim != d or listed.contains((t.x, t.y, t.z)) or not con.player.sender.has(ChunkPos { x: t.x >> 4, z: t.z >> 4 }) { continue }
+            listed.insert((t.x, t.y, t.z))
+            let key = (t.x >> 4, t.y >> 4, t.z >> 4)
+            if let positions = mut sections.find(key) {
+                positions.push((t.x, t.y, t.z))
+            } else {
+                sections.insert(key, [(t.x, t.y, t.z)])
+            }
+        }
+        for (key, positions) in sections {
+            // The positions whose real block is known, with it.
+            var known = List<(i32, i32, i32, u32)>()
+            for (x, y, z) in positions {
+                let state = self.block_at(d, f.copy(), x, y, z) else continue
+                known.push((x, y, z, state))
+            }
+            if known.len() == 1 {
+                let (x, y, z, state) = known[0]
+                self.send(mut con, ClientboundBlockUpdate { pos: BlockPos { x: x, y: y, z: z }, state: i32.wrap(state) }, State.Play)
+            } else if not known.is_empty() {
+                var entries = List<i64>()
+                for (x, y, z, state) in known {
+                    entries.push((i64(state) << 12) | i64(((x & 15) << 8) | ((z & 15) << 4) | (y & 15)))
+                }
+                self.send(mut con, ClientboundSectionBlocksUpdate { section: section_key(key.0, key.1, key.2), blocks: entries }, State.Play)
+            }
+            for (x, y, z, state) in known {
+                if con.fakes.shown_state(d, x, y, z, table) != none or self.levels[d].saved_block_entity(x, y, z) == none { continue }
+                if let packet = self.levels[d].block_entity_update(x, y, z, state) {
+                    self.send(mut con, packet, State.Play)
+                }
+            }
+        }
     }
 
     // Puts the connection on the list to flush.
@@ -126081,6 +126248,8 @@ impl Network {
     // were first listed, as vanilla sends each packet as it's made between ticks, and a tick's
     // end goes by `flush_by_joining`.
     fn flush(mut self) {
+        // What the plugins changed of the fake blocks players see, first (CAL-2074).
+        self.apply_virtual_ops()
         // What of the effects of what they ride changed while they were out, for those back in
         // their slots and sent nothing since (CAL-734).
         if not self.rider_pending.is_empty() {
@@ -126158,6 +126327,7 @@ impl Network {
     // `tickChildren` resumes each player's flushing in `playerList`'s order, so the clients
     // that answer it are heard in that order (CAL-287). The rest follow as they were listed.
     fn flush_by_joining(mut self) {
+        self.apply_virtual_ops()
         if self.to_flush.is_empty() {
             return
         }
@@ -133486,6 +133656,18 @@ pub fn with_chat_index(pid: i32, index: i32, tail: List<u8>) -> List<u8> {
     var out = w.into_bytes()
     out.extend(tail)
     return out
+}
+
+// Whether `con` is shown fake blocks that a play packet of ID `pid` may need laid over, in
+// `send_bytes` (CAL-2074).
+fn faked_packet(con: Connection, pid: i32) -> bool {
+    return not con.fakes.is_empty() and con.outbound == State.Play and overlaid(pid)
+}
+
+// Whether `con` is the connection of one of `viewers`.
+fn viewer_of(con: Connection, viewers: List<Uuid>) -> bool {
+    let p = con.profile else return false
+    return viewers.contains(p.id)
 }
 
 struct Fanout {
