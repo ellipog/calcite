@@ -13,6 +13,7 @@ import auth.services.{Services}
 import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
+import nbt.snbt.{parse}
 import nbt.tag.{Tag}
 import pack.resources.{KnownPack}
 import plugin.isolation.{Budget}
@@ -21,9 +22,9 @@ import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, CALL_
 import plugin.net_hooks.{CLIENTBOUND_CONFIGURATION_PACKETS, CLIENTBOUND_PLAY_PACKETS, ConnHooks, Finish, MAX_CHANNEL_NAME, MAX_CLIENT_CHANNELS, MAX_PAYLOAD, NetActions, NetHooks, NetPlugins, OutCall, OutSetting, Outgoing, PLUGIN_TASK_TIMEOUT_MS, TaskStep, body, connection_handle, interceptable, keeps, out_packet_name, out_rule, packet_bytes, packet_name, sendable, split_channels, split_host}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.codec.{Codec}
-import protocol.common.{ServerboundCustomPayload, ServerboundKeepAlive}
-import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
-import protocol.play.{Abilities, ClientboundEntityEvent, ClientboundPlayerAbilities, ClientboundPlayerInfoUpdate, ClientboundSetPlayerTeam, ClientboundSystemChat, UPDATE_DISPLAY_NAME}
+import protocol.common.{ClientboundCustomPayload, ClientboundDisconnect, ServerboundCustomPayload, ServerboundKeepAlive}
+import protocol.configuration.{ClientboundFinishConfiguration, ClientboundRegistryData, ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.play.{Abilities, ClientboundEntityEvent, ClientboundLogin, ClientboundPlayerAbilities, ClientboundPlayerInfoUpdate, ClientboundSetPlayerTeam, ClientboundSystemChat, UPDATE_DISPLAY_NAME}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{game_version, packet_names}
 import protocol.login.{ClientboundCustomQuery, ServerboundCustomQueryAnswer, ServerboundHello, ServerboundLoginAcknowledged}
@@ -545,15 +546,23 @@ fn joined(with: NetHooks?) -> Rig {
     return connect(with, none)
 }
 
-fn network(net: Net, secret: own String? = none) -> Network {
+fn network_with(net: Net, config: own Configuration, secret: own String?) -> Network {
     let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: secret }
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
-    return Network.new(Link.record(net), status, settings, Language.empty(), Services.offline(), configuration(), World.defaults())
+    return Network.new(Link.record(net), status, settings, Language.empty(), Services.offline(), config, World.defaults())
+}
+
+fn network(net: Net, secret: own String? = none) -> Network {
+    return network_with(net, configuration(), secret)
 }
 
 fn connect(with: NetHooks?, host: own PluginHost?, forwarded_name: String? = none, startup: bool = false) -> Rig {
+    return connect_with(configuration(), with, host, forwarded_name, startup)
+}
+
+fn connect_with(config: own Configuration, with: NetHooks?, host: own PluginHost?, forwarded_name: String?, startup: bool) -> Rig {
     let net = Net.new()!
-    var server = network(net, if forwarded_name != none { some(String("proxy")) } else { none })
+    var server = network_with(net, config, if forwarded_name != none { some(String("proxy")) } else { none })
     if let h = with {
         server.set_net_hooks(h.copy())
     }
@@ -852,6 +861,69 @@ fn clientbound_id(state: State, name: String) -> usize {
 
 fn payload(channel: String, data: String) -> String {
     return "{clientbound_id(State.Configuration, "custom_payload")}:{s(channel)}{hex(data.to_bytes())}"
+}
+
+pub fn showcase_tcp(host: own PluginHost, version: u8?) {
+    let channel = Identifier.parse("modded_showcase:version")!
+    let damage = Identifier.parse("minecraft:damage_type")!
+    let entry = Identifier.parse("modded_showcase:resonance")!
+    let registries = Registries { synced: [Registry.new(damage.copy(), true)], builtin: [] }
+    let config = Configuration.with_plugins("calcite", [], [id("vanilla")], registries, [some(core())], some(host.bindings.custom.copy()))!
+    var rig = connect_with(config, none, some(host), none, false)
+    check(rig.client.next(), "1:{s("minecraft:brand")}{s("calcite")}", "the brand")
+    check(rig.client.next(), "13:01{s("minecraft:vanilla")}", "the features")
+    check(rig.client.next(), payload("minecraft:register", channel.to_string()), "showcase channel announced")
+    check(rig.client.next(), "15:01{s("minecraft")}{s("core")}{s("26.4")}", "the packs offered")
+    if version != none {
+        rig.send(packet(ServerboundCustomPayload { channel: Identifier.parse("minecraft:register")!, payload: channel.to_string().to_bytes() }, State.Configuration))
+    }
+    rig.send(packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
+    rig.tick(50)
+    var synced = false
+    var challenged = false
+    var refused = false
+    while let data_in = rig.client.codec.next()! {
+        var r = Reader.new(data_in)
+        let pid = r.varint()!
+        if pid == ClientboundRegistryData.id(State.Configuration) {
+            let data = ClientboundRegistryData.read(mut r)!
+            if data.registry == damage {
+                yes(data.entries.len() == 1 and data.entries[0].id == entry, "custom damage type synced")
+                let expected = parse(#"{message_id:"modded_showcase.resonance",scaling:"never",exhaustion:0.1f}"#)!
+                yes(data.entries[0].data.copy()!.java_equals(expected), "custom damage type data")
+                synced = true
+            }
+        } else if pid == ClientboundCustomPayload.id(State.Configuration) {
+            let message = ClientboundCustomPayload.read(mut r)!
+            yes(synced and message.channel == channel and message.payload == [1u8], "version challenge follows registry sync")
+            challenged = true
+        } else if pid == ClientboundDisconnect.id(State.Configuration) {
+            refused = true
+        }
+        yes(pid != ClientboundFinishConfiguration.id(State.Configuration), "configuration must not finish before a compatible reply")
+    }
+    yes(synced and challenged == (version != none) and refused == (version == none), "registry sync and initial negotiation")
+    if let answer = version {
+        yes(not rig.client.closed, "announcing client waits for its reply")
+        rig.send(packet(ServerboundCustomPayload { channel: channel, payload: [answer] }, State.Configuration))
+        rig.tick(50)
+        if answer == 1 {
+            check(rig.client.next(), "{ClientboundFinishConfiguration.id(State.Configuration)}:", "compatible reply finishes configuration")
+            rig.send(packet(ServerboundFinishConfiguration {}, State.Configuration))
+            rig.tick(50)
+            var entered = false
+            while let data_in = rig.client.codec.next()! {
+                var r = Reader.new(data_in)
+                if r.varint()! == ClientboundLogin.id(State.Play) { entered = true }
+            }
+            yes(entered and not rig.client.closed, "compatible client enters Play")
+        } else {
+            var r = Reader.new(rig.client.codec.next()!!)
+            yes(r.varint()! == ClientboundDisconnect.id(State.Configuration), "incompatible version disconnects before Play")
+        }
+    }
+    if version != some(1u8) { yes(rig.client.closed, "refused client socket closes") }
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
 }
 
 // What the client is sent until the registries, with `register` the channels announced, if any.
