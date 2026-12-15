@@ -103,6 +103,8 @@ Release discovery reads `https://calcitemc.com/api/releases.json` so servers on 
 
 ## Plugins
 
+Plugins can show virtual HUD elements to selected players without changing the world scoreboard.
+
 The default `plugin-reload-registry-policy=refuse` requires `/restart` for plugin reloads that would change synced registries. Live reconfiguration is not available yet. Setting `reconfigure` prevents the server from starting.
 
 Plugins go in `plugins/`, beside `server.properties`:

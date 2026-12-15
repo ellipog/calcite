@@ -103,6 +103,8 @@ A descoberta de releases lê `https://calcitemc.com/api/releases.json` para evit
 
 ## Plugins {#plugins}
 
+Plugins podem exibir elementos virtuais para jogadores selecionados sem alterar o placar do mundo.
+
 O padrão `plugin-reload-registry-policy=refuse` exige `/restart` quando recarregar um plugin alteraria registros sincronizados. A reconfiguração com jogadores conectados ainda não está disponível. Se você definir `reconfigure`, o servidor não inicia.
 
 Os plugins ficam em `plugins/`, ao lado de `server.properties`:
