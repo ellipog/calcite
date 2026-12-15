@@ -46,7 +46,7 @@ version = "0.1.0"
 calcite = { path = "../sdk" }
 ```
 
-插件 ID 为 `hello`，因此 Calcite 默认查找 `hello.calx`。加载时，SDK 的 `abi.log` 以级别 2（信息）写入日志。即使插件不处理任何调用，加载器也要求它导出 `on_call`。
+插件 ID 为 `hello`，因此 Calcite 默认查找 `hello.calx`。插件 ID 由 1 到 64 个小写字母、数字、`_` 和 `-` 组成，以字母开头。它也是插件所注册条目的命名空间，因此 Calcite 不会加载 ID 为 `minecraft`（原版的命名空间）或 `calcite`（Calcite 自己的命名空间）的插件。加载时，SDK 的 `abi.log` 以级别 2（信息）写入日志。即使插件不处理任何调用，加载器也要求它导出 `on_call`。
 
 `plugins/hello/hello.calx`
 

@@ -8,6 +8,8 @@
 /// takes pending effects even after a trap and commits them only on success within budget.
 module plugin.host
 
+import command.block_state.{parse_for_block}
+import command.reader.{Reader}
 import java.uuid.{Uuid as ProfileId}
 import math.mth.{floor, wrap_degrees}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
@@ -49,6 +51,7 @@ import world.entity_facts.{PEACEFUL, SUMMON, types as type_facts}
 import world.strict_stack.{strict_error}
 import world.modes.{GameType}
 import world.mob.{ENDER_DRAGON, MANNEQUIN, MobOrder, goal_driven, queue_order, species_named}
+import world.states.{ExtraBlock, StateCodec}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
 
@@ -786,6 +789,9 @@ pub struct Bindings {
     pub before_packs: bool = false
     pub vanilla: Shared<Registries>?
     text_codecs: Shared<ItemCodecs>? = none
+    /// Vanilla's block states and the custom blocks', which `block_state_resolve` and
+    /// `block_state_name` read once loading is over (CAL-2140).
+    pub states: Shared<StateCodec>? = none
     pub custom: Shared<PluginRegistries>
     pub hooks: Shared<Declarations>
     pub next_subscription: u32 = 0
@@ -914,6 +920,13 @@ impl Bindings {
         self.text_codecs = some(Shared(ItemCodecs.new(regs)))
     }
 
+    /// Shares one codec of vanilla's block states and the custom blocks' across calls, once the
+    /// custom blocks are frozen (CAL-2140).
+    pub fn prepare_states(mut self) {
+        let (_, blocks, _) = self.custom.value.numbered_blocks(true)
+        self.states = some(Shared(vanilla_states(self.vanilla).with_blocks(blocks)))
+    }
+
     pub fn commit(mut self, registration: own Registration) {
         self.custom = Shared(registration.custom)
         self.hooks = Shared(registration.hooks)
@@ -983,6 +996,9 @@ pub struct CoreState {
     logs: List<u8> = List<u8>()
     log_bytes: usize = 0
     log_lines: usize = 0
+    // The block states a load's calls read, with how many custom blocks were numbered when it
+    // was made, until the load ends (CAL-2140).
+    load_states: (usize, StateCodec)? = none
 }
 
 impl CoreState {
@@ -1027,6 +1043,7 @@ impl CoreState {
         self.inventory_grants.clear()
         self.kept.clear()
         self.kept_set = false
+        self.load_states = none
     }
 
     fn reserve(mut self, bytes: usize) -> bool {
@@ -1094,6 +1111,43 @@ impl CoreState {
             2 => some(v.value.world[v.value.find_world(key)!].entries[n].to_string()),
             _ => none,
         }
+    }
+
+    // The block states `block_state_resolve` and `block_state_name` read (CAL-2140): while
+    // loading, vanilla's and the custom blocks numbered so far, with the name of one whose states
+    // aren't yet; else vanilla's and every custom block's.
+    fn block_states(mut self, ctx: CtxToken) -> (StateCodec, String?) {
+        if ctx.in_load() {
+            let (count, _, pending) = self.load_blocks(false)
+            if let kept = self.load_states {
+                if kept.0 == count { return (kept.1.copy(), pending) }
+            }
+            let (_, blocks, _) = self.load_blocks(true)
+            let vanilla = if let b = self.bindings { b.vanilla.copy() } else { none }
+            let codec = vanilla_states(vanilla).with_blocks(blocks)
+            self.load_states = some((count, codec.copy()))
+            return (codec, pending)
+        }
+        let b = self.bindings else return (vanilla_states(none), none)
+        if let shared = b.states {
+            if shared.value.total() == b.custom.value.state_total() { return (shared.value.copy(), none) }
+        }
+        let (_, blocks, _) = b.custom.value.numbered_blocks(true)
+        return (vanilla_states(b.vanilla).with_blocks(blocks), none)
+    }
+
+    // `PluginRegistries.numbered_blocks` of the custom blocks a load sees: its own registration,
+    // else what the plugins before it registered (CAL-2140).
+    fn load_blocks(mut self, list: bool) -> (usize, List<ExtraBlock>, String?) {
+        if self.effects != 0 {
+            let e = self.changes()
+            var found: (usize, List<ExtraBlock>, String?)? = none
+            if let reg = e.value.load { found = some(reg.custom.numbered_blocks(list)) }
+            unsafe { _ = e.into_ptr() }
+            if let f = found { return f }
+        }
+        let b = self.bindings else return (0, List<ExtraBlock>(), none)
+        return b.custom.value.numbered_blocks(list)
     }
 
     fn grant_inventory(mut self, player: u64) -> AbiHandle ! i32 {
@@ -1172,6 +1226,15 @@ impl CoreState {
         self.logs.clear()
         return lines
     }
+}
+
+// Vanilla's block states, from the block registry of `vanilla`, else the built-in one.
+fn vanilla_states(vanilla: Shared<Registries>?) -> StateCodec {
+    if let v = vanilla {
+        if let b = v.value.find_builtin(String("block")) { return StateCodec.new(v.value.builtin[b]) }
+    }
+    let builtin = Registries { builtin: builtin_registries(), synced: [] }
+    return StateCodec.new(builtin.builtin[builtin.find_builtin(String("block"))!])
 }
 
 // The state at `addr`, borrowed from its box, which the caller hands back with `into_ptr`.
@@ -2678,12 +2741,59 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    // `BlockStateParser.parseForBlock` of `state` with no NBT, which must read all of it, over
+    // vanilla's states and the custom blocks' (CAL-2140): `not_found` for a block there isn't,
+    // `wrong_phase` while loading for a custom block whose states aren't numbered yet, and
+    // `bad_argument` for anything else that doesn't read.
+    fn block_state_resolve(mut self, ctx: CtxToken, state: String, out: mut u32) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        let (codec, pending) = s.value.block_states(ctx)
+        unsafe { _ = s.into_ptr() }
+        var r = Reader.new(state.copy())
+        if r.can_read() and r.peek() == '#' { return STATUS_BAD_ARGUMENT }
+        let id = match r.read_identifier() {
+            ok(found) => found,
+            err(_) => return STATUS_BAD_ARGUMENT,
+        }
+        // A name stops at what can't be in one.
+        if r.can_read() and r.peek() != '[' { return STATUS_BAD_ARGUMENT }
+        let name = id.to_string()
+        if let err(_) = codec.blocks.parse(name.copy()) {
+            if let waiting = pending {
+                if waiting == name { return STATUS_WRONG_PHASE }
+            }
+            // An empty path reads only as a block a plugin registered with one, such as `demo:`;
+            // nothing else reads as `minecraft:`.
+            if id.path.is_empty() { return STATUS_BAD_ARGUMENT }
+            return STATUS_NOT_FOUND
+        }
+        var whole = Reader.new(state.copy())
+        let parsed = match parse_for_block(mut whole, codec, false) {
+            ok(b) => b,
+            err(_) => return STATUS_BAD_ARGUMENT,
+        }
+        if whole.can_read() { return STATUS_BAD_ARGUMENT }
+        out = parsed.state
+        return STATUS_OK
+    }
+
+    // `BlockStateParser.serialize` of `state`, `bad_argument` past the last state (CAL-2140).
+    fn block_state_name(mut self, ctx: CtxToken, state: u32, out: mut String) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        let (codec, _) = s.value.block_states(ctx)
+        unsafe { _ = s.into_ptr() }
+        if state >= codec.total() { return STATUS_BAD_ARGUMENT }
+        out.push_str(codec.command_text(state))
+        return STATUS_OK
+    }
+
     fn registry_register(mut self, ctx: CtxToken, registry: u32, name: String, definition: List<u8>, out: mut AbiHandle) -> i32 {
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(self.id.len() + name.len() * 2 + definition.len()) { return exhausted(s) }
         var e = s.value.registration()
         let plugin = s.value.bindings!.plugin
-        let (status, h) = if let reg = mut e.value.load { reg.custom.register_budgeted(plugin, self.id, registry, name, definition, mut s.value.effect_left, ((self.granted >> u64(CAP_MODDED_CLIENTS)) & 1) != 0) } else { panic("no load") }
+        let vanilla = s.value.bindings!.vanilla.copy()
+        let (status, h) = if let reg = mut e.value.load { reg.custom.register_budgeted(plugin, self.id, registry, name, definition, mut s.value.effect_left, vanilla, ((self.granted >> u64(CAP_MODDED_CLIENTS)) & 1) != 0) } else { panic("no load") }
         if status == STATUS_OK {
             out = s.value.bindings!.handle(registry, h.index())
         }
