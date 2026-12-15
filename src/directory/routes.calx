@@ -46,8 +46,38 @@
 ///   is signed.
 /// - `GET /api/v1/listings/<id>`: `{"as_of", "id", "releases": [LISTING, ...]}`, newest first.
 ///
-/// `LISTING` is `{"id", "entry", "publisher": ACCOUNT, "order", "published": {VERSION: TIME}}`,
-/// with the signed entry as the index lists it.
+/// `LISTING` is `{"id", "entry", "publisher": ACCOUNT, "order", "published": {VERSION: TIME},
+/// "icon", "gallery": [IMAGE, ...]}`, with the signed entry as the index lists it, and the
+/// plugin ID's approved images, `icon` being an `IMAGE` or null. `IMAGE` is `{"url", "alt",
+/// "width", "height"}`, its address on the media host.
+///
+/// Images (CAL-1954) need the settings' `[media]`, and are refused with `media_off` (404)
+/// without it. Each is sent as its file's bytes, at most 2 MiB for an icon and 8 MiB for a
+/// gallery image, to `POST /api/v1/ids/<id>/media?kind=icon|gallery&alt=<text>` by the ID's
+/// owner, the alt text needed for a gallery image. It's encoded again as PNG, or JPEG for a JPEG
+/// gallery image, and answers `{"media": MEDIA}`, with 202 while it waits for review. It's
+/// refused with `bad_image` or `bad_alt` (400), `too_large` (413), `not_owner` (403), `blocked`
+/// (403) when it or the file it was made from was taken down, `gallery_full` (409), or past the
+/// image upload limits, `hourly` or `daily` (429). An ID has one icon and up to 8 gallery
+/// images, and a new icon takes the place of the old once it's approved. The others answer
+/// `{"changed": true}`, or `unchanged` (409) as the other writes do.
+///
+/// - `GET /api/v1/ids/<id>/media`: `{"id", "media": [MEDIA, ...]}`, for its owner.
+/// - `PUT /api/v1/ids/<id>/media`: `{"gallery": [<sha256>, ...]}`, each image of the gallery
+///   pending or approved once, in the order it's shown.
+/// - `DELETE /api/v1/ids/<id>/media/<sha256>`.
+/// - `GET /api/v1/admin/media`: `{"pending": [MEDIA, ...], "next"}`, by `<sha256>/<id>`.
+/// - `POST /api/v1/admin/media/<sha256>`: `{"id", "decision": "approve" | "reject", "reason"}`,
+///   the reason needed to reject.
+/// - `POST /api/v1/admin/media/<sha256>/takedown`: `{"reason"}`. The image leaves every
+///   listing, its files are removed, and it, and each file it was made from, can't be uploaded
+///   again.
+///
+/// `MEDIA` is `{"id", "sha256", "kind", "type": "png" | "jpg", "width", "height", "size", "alt",
+/// "position", "state", "reason", "url"}`, `state` being `pending`, `approved`, `rejected` or
+/// `taken_down`, `url` the image's public address once approved, its preview while pending, and
+/// null otherwise, and `uploader`, an `ACCOUNT`, added for admins. A reason is one line of at
+/// most `REASON_MAX` bytes.
 ///
 /// `GET /api/v1/ids/<id>/handovers` gives `{"id", "handovers": [{"record", "key_list"}, ...]}`:
 /// each signed hand-over record of the ID by sequence, with the key list that named the key it's
@@ -58,9 +88,11 @@ module directory.routes
 
 import directory.blobs.{canonical_digest}
 import directory.limits.{Over}
+import directory.media.{MediaKind}
 import plugin.directory_handover.{ForcedReason, Owner, forced_reason}
 import plugin.directory_review.{Decision, Review}
-import plugin.directory_store.{HandoverRecord, Listed}
+import plugin.directory_store.{HandoverRecord, Listed, MediaRow}
+import plugin.escape.{hidden}
 import plugin.manifest.{id_problem}
 import server.i18n.{Locale, directory_account_busy, directory_busy, directory_daily, directory_hourly, directory_service_busy, directory_storage, directory_too_large}
 import std.http.server.{Response}
@@ -72,6 +104,8 @@ import std.url.{form_decode}
 pub const DOCUMENT_MAX_AGE: i64 = 60
 /// The most bytes the JSON body of a route other than an upload may have.
 pub const BODY_MAX: usize = 16384
+/// The most bytes the reason for an image's rejection or takedown may have.
+pub const REASON_MAX: usize = 1000
 /// The header that carries a session's form token.
 pub const FORM_TOKEN_HEADER: str = "X-Form-Token"
 /// The cookies a browser keeps: the session, and a sign-in on its way.
@@ -112,6 +146,16 @@ pub enum Route {
     Publish(String)
     Revoke(String)
     ForceHandover(String)
+    /// `GET`, `POST` and `PUT /api/v1/ids/<id>/media`: the ID's images, a new one, and the
+    /// gallery's order; `DELETE /api/v1/ids/<id>/media/<sha256>` (CAL-1954).
+    Media(String)
+    MediaUpload(String)
+    MediaOrder(String)
+    MediaRemove(String, String)
+    /// `GET /api/v1/admin/media`, `POST /api/v1/admin/media/<sha256>`, `.../takedown`.
+    PendingMedia
+    DecideMedia(String)
+    Takedown(String)
     /// A known address asked with another method: the methods it takes, for `Allow`.
     WrongMethod(str)
     /// Nothing is served there.
@@ -132,6 +176,25 @@ impl Route {
             Route.Publish(_) => true,
             Route.Revoke(_) => true,
             Route.ForceHandover(_) => true,
+            Route.MediaUpload(_) => true,
+            Route.MediaOrder(_) => true,
+            Route.MediaRemove(_, _) => true,
+            Route.DecideMedia(_) => true,
+            Route.Takedown(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether it's about listing images, which need the media host.
+    pub fn media(self) -> bool {
+        return match self {
+            Route.Media(_) => true,
+            Route.MediaUpload(_) => true,
+            Route.MediaOrder(_) => true,
+            Route.MediaRemove(_, _) => true,
+            Route.PendingMedia => true,
+            Route.DecideMedia(_) => true,
+            Route.Takedown(_) => true,
             _ => false,
         }
     }
@@ -144,6 +207,9 @@ impl Route {
             Route.Publish(_) => true,
             Route.Revoke(_) => true,
             Route.ForceHandover(_) => true,
+            Route.PendingMedia => true,
+            Route.DecideMedia(_) => true,
+            Route.Takedown(_) => true,
             _ => false,
         }
     }
@@ -153,9 +219,20 @@ impl Route {
 /// is the path of the sign-in's redirect URL.
 pub fn route(method: String, path: String, callback: String) -> Route {
     let (r, takes) = target(path, callback) else return Route.Unknown
-    let fits = if takes == "GET, HEAD" { method == "GET" or method == "HEAD" } else { method == takes }
+    let fits = match takes {
+        "GET, HEAD" => method == "GET" or method == "HEAD",
+        "GET, POST, PUT" => method == "GET" or method == "POST" or method == "PUT",
+        _ => method == takes,
+    }
     if not fits {
         return Route.WrongMethod(takes)
+    }
+    if let Route.Media(id) = r {
+        return match method {
+            "POST" => Route.MediaUpload(id),
+            "PUT" => Route.MediaOrder(id),
+            _ => Route.Media(id),
+        }
     }
     return r
 }
@@ -203,12 +280,16 @@ fn target(path: String, callback: String) -> (Route, str)? {
         return some((Route.CiUpload, "POST"))
     }
     if p0 == "ids" and n >= 3 and id_problem(p1.copy()) == none {
+        if n == 4 and parts[2] == "media" and canonical_digest(parts[3].copy()) {
+            return some((Route.MediaRemove(p1, parts[3].copy()), "DELETE"))
+        }
         let rest = parts[2..].join("/")
         return match rest {
             "handover" => some((Route.Handover(p1), "POST")),
             "handover/accept" => some((Route.HandoverAccept(p1), "POST")),
             "ci-repositories" => some((Route.CiRepositories(p1), "PUT")),
             "handovers" => some((Route.Handovers(p1), "GET")),
+            "media" => some((Route.Media(p1), "GET, POST, PUT")),
             _ => none,
         }
     }
@@ -218,14 +299,21 @@ fn target(path: String, callback: String) -> (Route, str)? {
     if n == 2 and p1 == "pending" {
         return some((Route.Pending, "GET"))
     }
+    if n == 2 and p1 == "media" {
+        return some((Route.PendingMedia, "GET"))
+    }
     if n == 3 and canonical_digest(parts[2].copy()) {
         let digest = parts[2].copy()
         return match p1.copy() {
             "reviews" => some((Route.Decide(digest), "POST")),
             "publish" => some((Route.Publish(digest), "POST")),
             "revoke" => some((Route.Revoke(digest), "POST")),
+            "media" => some((Route.DecideMedia(digest), "POST")),
             _ => none,
         }
+    }
+    if n == 4 and p1 == "media" and parts[3] == "takedown" and canonical_digest(parts[2].copy()) {
+        return some((Route.Takedown(parts[2].copy()), "POST"))
     }
     if n == 4 and p1 == "ids" and parts[3] == "force-handover" and id_problem(parts[2].copy()) == none {
         return some((Route.ForceHandover(parts[2].copy()), "POST"))
@@ -458,14 +546,35 @@ pub struct Page {
     pub limit: usize
 }
 
+// What a page's `after` is: a plugin ID, a SHA-256, or a pending image's `<sha256>/<id>`.
+enum PageKey {
+    Id
+    Digest
+    Media
+}
+
 /// The page `query` asks for, with `after` a plugin ID, or a SHA-256 when `digests`, and `limit`
 /// from 1 to `max`, `standard` when it isn't given. None when either is given and isn't one.
 pub fn page_of(query: String, digests: bool, standard: usize, max: usize) -> Page? {
+    return paged(query, if digests { PageKey.Digest } else { PageKey.Id }, standard, max)
+}
+
+/// The page of images pending review `query` asks for, as `page_of`, with `after` a key
+/// `<sha256>/<id>`.
+pub fn media_page_of(query: String, standard: usize, max: usize) -> Page? {
+    return paged(query, PageKey.Media, standard, max)
+}
+
+fn paged(query: String, key: PageKey, standard: usize, max: usize) -> Page? {
     var after: String? = none
     var limit = standard
     for (k, v) in form_decode(query) {
         if k == "after" {
-            let fits = if digests { canonical_digest(v.copy()) } else { id_problem(v.copy()) == none }
+            let fits = match key {
+                PageKey.Id => id_problem(v.copy()) == none,
+                PageKey.Digest => canonical_digest(v.copy()),
+                PageKey.Media => media_after(v.copy()),
+            }
             if not fits {
                 return none
             }
@@ -479,6 +588,12 @@ pub fn page_of(query: String, digests: bool, standard: usize, max: usize) -> Pag
         }
     }
     return some(Page { after: after, limit: limit })
+}
+
+// Whether `key` is a pending image's page key, `<sha256>/<id>`.
+fn media_after(key: String) -> bool {
+    let slash = key.find("/") else return false
+    return canonical_digest(key[..slash].copy()) and id_problem(key[slash + 1..].copy()) == none
 }
 
 /// `{"<name>": value}`.
@@ -515,17 +630,127 @@ pub fn account_json(o: Owner) -> Json {
     return Json.Object(m)
 }
 
-/// A release as `LISTING`.
-pub fn listed_json(l: Listed) -> Json {
+/// A release as `LISTING`, with its plugin ID's images under the media host's `media_url`, or
+/// none when it has no media host.
+pub fn listed_json(l: Listed, media_url: String?) -> Json {
     var published = LinkedMap<String, Json>()
     published.insert(l.release.copy(), Json.Int(l.published))
+    var icon = Json.Null
+    var gallery: List<Json> = []
+    if let base = media_url {
+        for r in l.media {
+            var shown = LinkedMap<String, Json>()
+            shown.insert(String("url"), Json.Str("{base}media/{r.sha256}.{r.ty.ext()}"))
+            shown.insert(String("alt"), Json.Str(r.alt.copy()))
+            shown.insert(String("width"), Json.Int(r.width))
+            shown.insert(String("height"), Json.Int(r.height))
+            if r.kind == MediaKind.Icon {
+                icon = Json.Object(shown)
+            } else {
+                gallery.push(Json.Object(shown))
+            }
+        }
+    }
     var m = LinkedMap<String, Json>()
     m.insert(String("id"), Json.Str(l.id.copy()))
     m.insert(String("entry"), l.entry.copy())
     m.insert(String("publisher"), account_json(l.owner.copy()))
     m.insert(String("order"), Json.Int(l.order))
     m.insert(String("published"), Json.Object(published))
+    m.insert(String("icon"), icon)
+    m.insert(String("gallery"), Json.Array(gallery))
     return Json.Object(m)
+}
+
+/// An image as `MEDIA`, under the media host's `media_url`. Its `url` is its public address once
+/// it's approved, its preview while it's pending, and null otherwise. Only an admin sees who
+/// uploaded it.
+pub fn media_json(r: MediaRow, media_url: String, admin: bool) -> Json {
+    let file = "{r.sha256}.{r.ty.ext()}"
+    let url = if r.state == "approved" {
+        Json.Str("{media_url}media/{file}")
+    } else if r.state == "pending" {
+        Json.Str("{media_url}preview/{r.token}/{file}")
+    } else {
+        Json.Null
+    }
+    var m = LinkedMap<String, Json>()
+    m.insert(String("id"), Json.Str(r.id.copy()))
+    m.insert(String("sha256"), Json.Str(r.sha256.copy()))
+    m.insert(String("kind"), Json.Str(String(r.kind.name())))
+    m.insert(String("type"), Json.Str(String(r.ty.ext())))
+    m.insert(String("width"), Json.Int(r.width))
+    m.insert(String("height"), Json.Int(r.height))
+    m.insert(String("size"), Json.Int(r.size))
+    m.insert(String("alt"), Json.Str(r.alt.copy()))
+    m.insert(String("position"), Json.Int(r.position))
+    m.insert(String("state"), Json.Str(r.state.copy()))
+    m.insert(String("reason"), if let why = r.reason { Json.Str(why.copy()) } else { Json.Null })
+    m.insert(String("url"), url)
+    if admin {
+        m.insert(String("uploader"), account_json(r.uploader.copy()))
+    }
+    return Json.Object(m)
+}
+
+/// `[MEDIA, ...]`.
+pub fn media_array(rows: List<MediaRow>, media_url: String, admin: bool) -> Json {
+    var items: List<Json> = []
+    for r in rows {
+        items.push(media_json(r.copy(), media_url.copy(), admin))
+    }
+    return Json.Array(items)
+}
+
+/// The gallery order a `PUT /api/v1/ids/<id>/media` body gives: `{"gallery": [<sha256>, ...]}`.
+pub fn order_in(doc: Json) -> List<String>? {
+    let Json.Array(items) = doc.get(String("gallery")) ?? Json.Null else return none
+    var out: List<String> = []
+    for item in items {
+        let Json.Str(d) = item.copy() else return none
+        if not canonical_digest(d.copy()) {
+            return none
+        }
+        out.push(d)
+    }
+    return some(out)
+}
+
+/// The `reason` member of a body, trimmed, when it's one: from 1 to `REASON_MAX` bytes, on one
+/// line, with no hidden characters.
+pub fn reason_in(doc: Json) -> String? {
+    let Json.Str(given) = doc.get(String("reason")) ?? Json.Null else return none
+    let text = given.trim().copy()
+    if text.is_empty() or text.len() > REASON_MAX {
+        return none
+    }
+    for r in text.runes() {
+        if hidden(u32(r)) {
+            return none
+        }
+    }
+    return some(text)
+}
+
+/// The plugin ID, decision and reason a `POST /api/v1/admin/media/<sha256>` body gives:
+/// `{"id", "decision": "approve" | "reject", "reason"}`, with the reason needed to reject.
+pub fn media_decision_in(doc: Json) -> (String, bool, String?)? {
+    let Json.Str(id) = doc.get(String("id")) ?? Json.Null else return none
+    if id_problem(id.copy()) != none {
+        return none
+    }
+    let Json.Str(word) = doc.get(String("decision")) ?? Json.Null else return none
+    let approve = match word {
+        "approve" => true,
+        "reject" => false,
+        _ => return none,
+    }
+    let reason = reason_in(doc.copy())
+    let given = doc.get(String("reason")) ?? Json.Null
+    if (given != Json.Null and reason == none) or (not approve and reason == none) {
+        return none
+    }
+    return some((id, approve, reason))
 }
 
 /// The plugin ID's hand-over records, as `GET /api/v1/ids/<id>/handovers` gives them.
