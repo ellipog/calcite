@@ -53,7 +53,7 @@ import pack.vanilla.{data_path, vanilla_data}
 import pack.data.{Data}
 import pack.resources.{folder_ids, templates_now}
 import plugin.abi_v1.{AbiHandle, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
-import plugin.net_hooks.{ConnHooks, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle}
+import plugin.net_hooks.{ConnHooks, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
 import plugin.loader.{Driver, Entry as PluginEntry, PluginHost, ReloadAsked, Runtime, Settings as PluginSettings}
 import plugin.bundle.{Artifact}
 import plugin.capabilities.{Budgets}
@@ -20435,10 +20435,12 @@ impl Network {
     }
 
     // Handles one packet. False when the connection is to close. Each packet that decodes counts
-    // toward `rate-limit`, as vanilla counts those its `Connection` hands its listener.
+    // toward `rate-limit`, as vanilla counts those its `Connection` hands its listener. Plugins
+    // that intercept a packet see it before it's read (CAL-2071).
     fn packet(mut self, con: mut Connection, body: own List<u8>, now: u64) -> bool {
         var r = Reader.new(body)
-        con.last_received = (phase_state(con.phase), r.peek_varint() ?? -1)
+        let first = r.peek_varint() ?? -1
+        con.last_received = (phase_state(con.phase), first)
         match con.phase {
             Phase.Handshake => {
                 let decoded = match isolate_owned(r, decode_handshake) {
@@ -20465,6 +20467,9 @@ impl Network {
                 return self.intention(mut con, intention, now)
             },
             Phase.Status => {
+                if self.net_hooks.intercepted(PROTOCOL_STATE_STATUS, first) and not self.intercept(mut con, PROTOCOL_STATE_STATUS, mut r) {
+                    return true
+                }
                 let decoded = match isolate_owned(r, decode_status) {
                     ok(d) => d,
                     err(p) => return self.packet_panicked(mut con, p),
@@ -20504,6 +20509,9 @@ impl Network {
                 return self.login_packet(mut con, p, now)
             },
             Phase.Configuration => {
+                if self.net_hooks.intercepted(PROTOCOL_STATE_CONFIGURATION, first) and not self.intercept(mut con, PROTOCOL_STATE_CONFIGURATION, mut r) {
+                    return true
+                }
                 let decoded = match isolate_owned(r, decode_configuration) {
                     ok(d) => d,
                     err(p) => return self.packet_panicked(mut con, p),
@@ -20532,6 +20540,9 @@ impl Network {
                         con.phase = Phase.Configuration
                         self.configure(mut con, now)
                     }
+                    return true
+                }
+                if self.net_hooks.intercepted(PROTOCOL_STATE_PLAY, first) and not self.intercept(mut con, PROTOCOL_STATE_PLAY, mut r) {
                     return true
                 }
                 // A packet Calcite doesn't read yet is skipped whole. One whose ID doesn't read,
@@ -20582,6 +20593,35 @@ impl Network {
                 return true
             },
         }
+    }
+
+    // Runs the plugins that intercept the packet `r` holds, which `con` sent in `state`, before
+    // it's read (CAL-2071), leaving in `r` what they make of it. False where one cancelled it,
+    // which counts as a packet received. Their calls are for `con`'s client, on its part of their
+    // budget for clients, so a slow one defers what the client sends next, and what they send
+    // goes out before the packet is handled.
+    fn intercept(mut self, con: mut Connection, state: u32, r: mut Reader) -> bool {
+        let at = r.position()
+        let id = match r.varint() {
+            ok(v) => v,
+            err(_) => {
+                r.rewind(at)
+                return true
+            },
+        }
+        let data = r.rest()
+        // A connection a restart handed over starts in play, past where the handle is set.
+        con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+        self.plugins_client(plugin_client(con, state))
+        let kept = self.net_hooks.intercept_with(mut self.driver, mut con.hooks, state, u32.wrap(id), data)
+        self.plugins_client(0)
+        self.flush_hooks(mut con)
+        let body = kept else {
+            con.received += 1
+            return false
+        }
+        r = Reader.new(packet_bytes(u32.wrap(id), body))
+        return true
     }
 
     // Whether the connection's `_id` query property matches `allowed-connection-ids`, matching
@@ -23791,6 +23831,8 @@ impl Network {
 
     // A custom payload `con`'s client sent in `state`, for the plugins (CAL-1565).
     fn plugin_payload(mut self, con: mut Connection, state: u32, c: ServerboundCustomPayload, now_ms: i64) {
+        // A connection a restart handed over starts in play, past where the handle is set.
+        con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
         self.plugins_client(plugin_client(con, state))
         let result = self.net_hooks.payload_with(mut self.driver, mut con.hooks, state, c.channel, c.payload, now_ms)
         self.plugins_client(0)
