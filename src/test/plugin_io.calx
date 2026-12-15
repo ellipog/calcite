@@ -2,13 +2,14 @@
 /// folder, its SQLite database, HTTP, and TCP, UDP and WebSocket connections run off the tick
 /// against local servers, each cut's completions recorded on a tape; then the same plugin calls
 /// replayed from the tape with no network, disk or database give the same completions and results
-/// at the same cuts. Also the sandbox, requests the host refuses, a region's I/O started at the
-/// barrier in region order, and the link's record of it.
+/// at the same cuts. Also an HTTPS request an untrusted certificate stops, the sandbox, requests
+/// the host refuses, the capability `async_socket` needs, a region's I/O started at the barrier in
+/// region order, and the link's record of it.
 module test.plugin_io
 
 import plugin.abi_v1.{
-    CAPS_GRANTED, CAP_FILES, CAP_SQLITE, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_LIST, FILE_OP_READ, FILE_OP_WRITE,
-    FN_ASYNC_FILE, FN_ASYNC_SQL, SCOPE_GLOBAL, SCOPE_REGION, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT,
+    CAPS_GRANTED, CAP_FILES, CAP_NET_HTTP, CAP_SOCKETS, CAP_SQLITE, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_LIST, FILE_OP_READ, FILE_OP_WRITE,
+    FN_ASYNC_FILE, FN_ASYNC_HTTP, FN_ASYNC_SOCKET, FN_ASYNC_SQL, SCOPE_GLOBAL, SCOPE_REGION, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT,
     STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, TASK_OWNER_GLOBAL, AbiHandle,
     CtxToken, check_call,
 }
@@ -17,17 +18,18 @@ import plugin.service_host.{ServiceHost, World}
 import plugin.services.{Finder, Place, Target}
 import java.uuid.{Uuid}
 import server.link.{Link}
+import std.crypto.{P256Key, X509Builder, X509Name}
 import std.env.{os}
 import std.fs.{Kind, exists, kind, make_dir_all, make_link, read, remove_dir_all, temp_dir, write, write_parts}
 import std.http.{Header}
 import std.http.server.{Response, Server, ServerEvent}
 import std.http.websocket.{Message as WsMessage}
 import std.nbt.{Tag, decode_any, encode_any}
-import std.net.{Conn, Event, Net, resolve}
+import std.net.{Certificate, Conn, Event, Ip, Net, resolve}
 import std.path
-import std.process.{Command, which}
+import std.process.{Command, Stdio, which}
 import std.thread.{sleep}
-import std.time.{Instant}
+import std.time.{Instant, Timestamp}
 
 fn check(good: bool, what: String) {
     if not good {
@@ -558,6 +560,78 @@ fn confined_sql(dir: String) {
     }
 }
 
+// `async_socket` needs the `sockets` capability. A plugin with `net_http`, which `async_http`
+// takes, is refused it; one with `sockets` alone may call it but not `async_http`. Both functions
+// have the same feature and scopes, so the capability is all that differs.
+fn sockets_gate(dir: String) {
+    let plugins = "{dir}/gate"
+    var host = ServiceHost.new(dir.copy(), plugins.copy(), 1, false, OneWorld {})
+    _ = host.add_plugin(String("web"), "{plugins}/web", CAPS_GRANTED | (1u64 << u64(CAP_NET_HTTP)))
+    let web = host.begin(String("web"), SCOPE_GLOBAL, none, false, [])
+    let web_now = host.invocation(web) ?? panic("missing context for web")
+    same(check_call(FN_ASYNC_HTTP, web, web_now), STATUS_OK, "HTTP with net_http")
+    same(check_call(FN_ASYNC_SOCKET, web, web_now), STATUS_MISSING_CAPABILITY, "no socket without sockets")
+    _ = host.end(web)
+    _ = host.add_plugin(String("chat"), "{plugins}/chat", 1u64 << u64(CAP_SOCKETS))
+    let chat = host.begin(String("chat"), SCOPE_GLOBAL, none, false, [])
+    let chat_now = host.invocation(chat) ?? panic("missing context for chat")
+    same(check_call(FN_ASYNC_SOCKET, chat, chat_now), STATUS_OK, "a socket with sockets")
+    same(check_call(FN_ASYNC_HTTP, chat, chat_now), STATUS_MISSING_CAPABILITY, "no HTTP without net_http")
+    _ = host.end(chat)
+    host.stop()
+}
+
+// A self-signed P-256 certificate for 127.0.0.1, valid from an hour ago for a day: its PEM, which
+// a client would trust, and the certificate with its key, which a server serves.
+fn self_signed() -> (String, Certificate) {
+    let now = unsafe { Timestamp.now() }
+    let key = P256Key.generate()
+    let cert = X509Builder {
+        subject: X509Name { common_name: "localhost" },
+        not_before: Timestamp { unix_ms: now.unix_ms - 3600000 },
+        not_after: Timestamp { unix_ms: now.unix_ms + 86400000 },
+        dns: ["localhost"],
+        ips: [Ip.parse("127.0.0.1") ?? panic("the loopback address")],
+    }.sign(key)
+    return (cert.pem(), Certificate.from_pem(cert.pem(), key.pem())!)
+}
+
+// What the system's libcurl, which std.http uses on Linux, makes of `srv`'s certificate, through
+// curl. Without the certificate curl exits 60, CURLE_PEER_FAILED_VERIFICATION: the server's
+// certificate isn't trusted. Given it with --cacert, curl gets the response. So the handshake
+// works and only the trust is missing, which std.http reports as no more than `Tls` (CLX-705).
+fn refused_issuer(srv: mut Server, root_pem: String, dir: String) {
+    if which(String("curl")) == none {
+        println("skipped: no curl, so the refused issuer isn't checked")
+        return
+    }
+    let root = path.join(dir, "https-root.pem")
+    write(root.copy(), root_pem.to_bytes())!
+    let url = "https://127.0.0.1:{srv.port}/secure"
+    for trusted in [false, true] {
+        // -q first, so no ~/.curlrc; and without CURL_CA_BUNDLE, which only curl reads, curl
+        // trusts what libcurl does.
+        var args: List<String> = [String("-q"), String("-sS"), String("--max-time"), String("20")]
+        if trusted {
+            args.push(String("--cacert"))
+            args.push(root.copy())
+        }
+        args.push(url.copy())
+        var child = Command.new(String("curl")).args(args).env_remove(String("CURL_CA_BUNDLE")).stdout(Stdio.Pipe).stderr(Stdio.Pipe).timeout(30000).spawn()!
+        while child.try_wait() == none {
+            if let got = srv.next(20) {
+                srv.respond(got, Response.text(String("secure")))
+            }
+        }
+        let out = child.wait()
+        if trusted {
+            check(out.status.success() and out.text() == "secure", "curl with the certificate: {out.status}: {out.error_text()}")
+        } else {
+            check(out.status.code == some(60), "curl without the certificate: {out.status}: {out.error_text()}")
+        }
+    }
+}
+
 fn recorded_and_replayed(dir: String) {
     let plugins = path.join(dir.copy(), "plugins")
     var r = Runner { io: AsyncIo.new(plugins.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
@@ -723,6 +797,38 @@ fn recorded_and_replayed(dir: String) {
     r.live(Act.Cancel(12))
     r.until(1, "file while WebSocket closes")
     check(unsafe { Instant.now() }.nanos_since(start) < 3000000000 and r.seen[r.seen.len() - 1].contains("cb 22: \{ok:1b"), "file completed without waiting for close: {r.seen}")
+
+    // HTTPS to a local server whose certificate is self-signed, which the system doesn't trust.
+    // The request fails in the TLS handshake, the server never gets it, and the failure is
+    // recorded as any result is. std.http calls every TLS failure `Tls`, so on Linux curl, on the
+    // system's libcurl, shows the issuer is what's refused (`refused_issuer`). Elsewhere, WinHTTP's
+    // or URLSession's reason doesn't reach Calx either, so only the TLS failure is checked.
+    let (root_pem, served) = self_signed()
+    var tls_srv = Server.listen_https(0, served)!
+    tls_srv.log = false
+    let https_op = r.ops.len()
+    r.live(Act.Http(request("GET", "https://127.0.0.1:{tls_srv.port}/secure", [], [])))
+    let before_https = r.seen.len()
+    var https = String()
+    for _ in 0..10000 {
+        if let sent = tls_srv.next(1) {
+            panic("the untrusted server got a request: {sent.method} {sent.path}")
+        }
+        r.live(Act.Cut)
+        for i in before_https..r.seen.len() {
+            if r.seen[i].starts_with("op {https_op} cb 11: ") {
+                https = r.seen[i].copy()
+            }
+        }
+        if not https.is_empty() {
+            break
+        }
+    }
+    check(https.contains("ok:0b") and https.contains("the TLS handshake failed"), "the HTTPS request failed in the TLS handshake: {r.seen}")
+    if os() == "linux" {
+        refused_issuer(mut tls_srv, root_pem, dir.copy())
+    }
+    tls_srv.shutdown(1000)
     ws_srv.shutdown(1000)
     r.io.stop()
     srv.shutdown(1000)
@@ -1254,6 +1360,7 @@ pub fn main() {
     task_clock(dir)
     guarded_requests(dir)
     confined_sql(dir)
+    sockets_gate(dir)
     canceled_results(dir)
     worker_failures(dir)
     checks(dir.copy())
