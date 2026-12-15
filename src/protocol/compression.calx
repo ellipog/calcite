@@ -3,8 +3,10 @@
 /// deflated with zlib, or a VarInt 0 then the packet as it is if it's shorter than the threshold.
 module protocol.compression
 
-import protocol.wire.{DecodeError, Reader, Writer}
+import protocol.wire.{DecodeError, Reader}
 import std.zlib.{Format, Error, compress_into, decompress_into}
+
+extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
 
 /// The longest a packet can be before compression, in either direction.
 pub const MAX_UNCOMPRESSED: usize = 8388608
@@ -17,15 +19,68 @@ pub fn compress(packet: List<u8>, threshold: i32) -> List<u8> ! String {
         fail "Packet too big (is {n}, should be less than 8388608)"
     }
     if threshold > 0 and n < usize.wrap(threshold) {
-        var w = Writer.with_capacity(n + 1)
-        w.varint(0)
-        w.raw(packet)
-        return w.into_bytes()
+        var out = List<u8>()
+        out.reserve(n + 1usize)
+        out.push(0u8)
+        if n > 0usize {
+            unsafe {
+                _ = memcpy(out.as_mut_ptr().add(1usize), packet.as_ptr(), n)
+                out.set_len(n + 1usize)
+            }
+        }
+        return out
     }
-    var w = Writer.with_capacity(5)
-    w.varint(i32.wrap(n))
-    var out = w.into_bytes()
+    var out = List<u8>()
+    var u = u32.wrap(i32.wrap(n))
+    loop {
+        if (u & 0xFFFFFF80u32) == 0u32 {
+            out.push(u8.wrap(u))
+            break
+        }
+        out.push(u8.wrap((u & 0x7Fu32) | 0x80u32))
+        u >>= 7
+    }
     compress_into(packet, 0, n, Format.Zlib, 6, mut out)
+    return out
+}
+
+/// Like `compress`, deflating into `scratch` and returning a right-sized body so cached
+/// compressed packets don't retain `cx_deflate_bound` slack capacity.
+pub fn compress_with_scratch(packet: List<u8>, threshold: i32, scratch: mut List<u8>) -> List<u8> ! String {
+    let n = packet.len()
+    if n > MAX_UNCOMPRESSED {
+        fail "Packet too big (is {n}, should be less than 8388608)"
+    }
+    if threshold > 0 and n < usize.wrap(threshold) {
+        var out = List<u8>()
+        out.reserve(n + 1usize)
+        out.push(0u8)
+        if n > 0usize {
+            unsafe {
+                _ = memcpy(out.as_mut_ptr().add(1usize), packet.as_ptr(), n)
+                out.set_len(n + 1usize)
+            }
+        }
+        return out
+    }
+    scratch.clear()
+    var u = u32.wrap(i32.wrap(n))
+    loop {
+        if (u & 0xFFFFFF80u32) == 0u32 {
+            scratch.push(u8.wrap(u))
+            break
+        }
+        scratch.push(u8.wrap((u & 0x7Fu32) | 0x80u32))
+        u >>= 7
+    }
+    compress_into(packet, 0, n, Format.Zlib, 6, mut scratch)
+    let out_len = scratch.len()
+    var out = List<u8>()
+    out.reserve(out_len)
+    unsafe {
+        _ = memcpy(out.as_mut_ptr(), scratch.as_ptr(), out_len)
+        out.set_len(out_len)
+    }
     return out
 }
 

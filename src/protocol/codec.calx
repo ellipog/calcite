@@ -8,7 +8,7 @@
 /// for a client.
 module protocol.codec
 
-import protocol.compression.{MAX_UNCOMPRESSED, compress, decompress}
+import protocol.compression.{MAX_UNCOMPRESSED, compress, compress_with_scratch, decompress}
 import protocol.frame.{FrameReader, MAX_FRAME, frame}
 import protocol.wire.{DecodeError, Reader, Writer}
 import std.crypto.{Cfb8}
@@ -127,6 +127,15 @@ impl Decoder {
 
 fn write_varint_into(out: mut List<u8>, v: i32) {
     var u = u32.wrap(v)
+    if u < 0x80u32 {
+        out.push(u8.wrap(u))
+        return
+    }
+    if u < 0x4000u32 {
+        out.push(u8.wrap((u & 0x7Fu32) | 0x80u32))
+        out.push(u8.wrap(u >> 7))
+        return
+    }
     loop {
         if (u & 0xFFFFFF80u32) == 0u32 {
             out.push(u8.wrap(u))
@@ -138,10 +147,12 @@ fn write_varint_into(out: mut List<u8>, v: i32) {
 }
 
 pub fn frame_body_into(body: List<u8>, out: mut List<u8>) ! String {
-    if body.len() > MAX_FRAME {
-        fail "Packet too large: size {body.len()} is over 8"
+    let blen = body.len()
+    if blen > MAX_FRAME {
+        fail "Packet too large: size {blen} is over 8"
     }
-    write_varint_into(mut out, i32.wrap(body.len()))
+    out.reserve(blen + 3usize)
+    write_varint_into(mut out, i32.wrap(blen))
     out.extend(body)
 }
 
@@ -253,6 +264,14 @@ impl Encoder {
     pub fn body(self, packet: own List<u8>) -> List<u8> ! String {
         if self.threshold >= 0 {
             return try compress(packet, self.threshold)
+        }
+        return packet
+    }
+
+    /// Like `body`, reusing `scratch` during zlib compression and returning a right-sized body.
+    pub fn body_with_scratch(self, packet: own List<u8>, scratch: mut List<u8>) -> List<u8> ! String {
+        if self.threshold >= 0 {
+            return try compress_with_scratch(packet, self.threshold, mut scratch)
         }
         return packet
     }
@@ -397,7 +416,7 @@ pub fn preframe_plain_into(packet: List<u8>, threshold: i32, out: mut List<u8>) 
         if plen > MAX_FRAME {
             return false
         }
-        out.reserve(out.len() + plen + 3)
+        out.reserve(plen + 3usize)
         write_varint_into(mut out, i32.wrap(plen))
         out.extend(packet)
         return true
@@ -405,7 +424,7 @@ pub fn preframe_plain_into(packet: List<u8>, threshold: i32, out: mut List<u8>) 
     if plen >= usize.wrap(threshold) or plen + 1 > MAX_FRAME {
         return false
     }
-    out.reserve(out.len() + plen + 4)
+    out.reserve(plen + 4usize)
     write_varint_into(mut out, i32.wrap(plen + 1))
     out.push(0u8)
     out.extend(packet)
@@ -420,4 +439,26 @@ pub fn preframe_plain(packet: List<u8>, threshold: i32) -> List<u8>? {
         return none
     }
     return some(out)
+}
+
+/// Compresses and frames a packet at or above `threshold` once for broadcast fanout, returning
+/// `(wire_frame, compressed_body)` so unencrypted recipients append `wire_frame` directly and
+/// encrypted recipients reuse `compressed_body` without re-running zlib.
+pub fn preframe_compressed(packet: List<u8>, threshold: i32) -> (List<u8>, List<u8>)? {
+    if threshold < 0 or packet.len() < usize.wrap(threshold) or packet.len() > MAX_UNCOMPRESSED {
+        return none
+    }
+    let body = match compress(packet, threshold) {
+        ok(b) => b,
+        err(_) => return none,
+    }
+    if body.len() > MAX_FRAME {
+        return none
+    }
+    var framed = List<u8>()
+    framed.reserve(body.len() + 3usize)
+    match frame_body_into(body, mut framed) {
+        ok => return some((framed, body)),
+        err(_) => return none,
+    }
 }
