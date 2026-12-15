@@ -59,7 +59,7 @@ import pack.data.{Data}
 import pack.repository.{Repository, Setup, discover, discover_for_boot, ensure_datapacks, fingerprint, is_owned_pack, pack_list, selected_found, try_vanilla_fingerprint, world_datapacks_empty}
 import pack.resources.{Resources}
 import plugin.datapacks.{find_packs}
-import pack.vanilla.{data_path, vanilla_data}
+import pack.vanilla.{data_path, vanilla_data, vanilla_data_disk}
 import protocol.ids.{game_version}
 import registry.components.{ItemCodecs}
 import registry.load.{load_with_plugins}
@@ -953,17 +953,17 @@ fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<Str
     var adv_task: (Receiver<(Shared<Advancements>, List<Entry>)>, Thread)? = none
     var rec_task: (Receiver<(Shared<Recipes>, List<Entry>)>, Thread)? = none
     let have_adv_logs = pre_advs != none or not boot.advancement_logs.is_empty()
-    if pre_advs == none {
+    let have_rec_logs = pre_recs != none or not boot.recipe_logs.is_empty()
+    if not have_adv_logs {
         let rx = Receiver<(Shared<Advancements>, List<Entry>)>()
-        let t = unsafe { Thread.spawn(AdvancementsMaker { registries: registries.copy(), unchecked: not boot.advancement_logs.is_empty(), out: rx.sender() }) }
+        let t = unsafe { Thread.spawn(AdvancementsMaker { registries: registries.copy(), unchecked: false, out: rx.sender() }) }
         adv_task = some((rx, t))
     }
-    if pre_recs == none {
+    if not have_rec_logs {
         let rx = Receiver<(Shared<Recipes>, List<Entry>)>()
         let t = unsafe { Thread.spawn(RecipesMaker { registries: registries.copy(), out: rx.sender() }) }
         rec_task = some((rx, t))
     }
-    var advancements: Shared<Advancements>? = pre_advs
     if have_adv_logs {
         for e in boot.advancement_logs {
             main_log(mut out, e)
@@ -972,8 +972,7 @@ fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<Str
         var rx = pair.0
         let got = rx.wait()
         pair.1.join()
-        if let (advs, lines) = got {
-            advancements = some(advs)
+        if let (_, lines) = got {
             for e in lines {
                 main_log(mut out, e)
             }
@@ -1023,7 +1022,7 @@ fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<Str
             return none
         },
     }
-    var made_world = match World.load_with_plugins(props, seed, registries, boot.chat_types, stems, data, Shared(language.copy()), some(plugins.bindings.custom.copy())) {
+    let made_world = match World.load_with_plugins(props, seed, registries, boot.chat_types, stems, data, Shared(language.copy()), some(plugins.bindings.custom.copy())) {
         ok(w) => w,
         err(message) => {
             join_config_tasks(mut adv_task, mut rec_task)
@@ -1033,41 +1032,27 @@ fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<Str
     }
     configuration.codes = codes
     configuration.pack = offer
+    configuration.drop_full()
     if let pair = adv_task.take() {
+        var rx = pair.0
+        _ = rx.wait()
+        pair.1.join()
+    }
+    // Advancements and recipes are built lazily on first player join, command, or furnace tick;
+    // their boot validation logs are still emitted here in vanilla's order.
+    if have_rec_logs {
+        for e in boot.recipe_logs {
+            main_log(mut out, e)
+        }
+    } else if let pair = rec_task.take() {
         var rx = pair.0
         let got = rx.wait()
         pair.1.join()
-        if let (advs, _) = got {
-            advancements = some(advs)
+        if let (_, rlines) = got {
+            for e in rlines {
+                main_log(mut out, e)
+            }
         }
-    }
-    // With the advancements, and the recipes, as `finalizeRecipeLoading` finishes them as
-    // the server is made.
-    made_world.advancements = some(advancements ?? Shared(Advancements()))
-    match pre_recs {
-        some(recs) => {
-            made_world.recipes = some(recs)
-            for e in boot.recipe_logs {
-                main_log(mut out, e)
-            }
-        },
-        none => {
-            var lines = List<Entry>()
-            var recs = Shared(Recipes())
-            if let pair = rec_task.take() {
-                var rx = pair.0
-                let got = rx.wait()
-                pair.1.join()
-                if let (r, rlines) = got {
-                    recs = r
-                    lines = rlines
-                }
-            }
-            made_world.recipes = some(recs)
-            for e in lines {
-                main_log(mut out, e)
-            }
-        },
     }
     world = some(made_world)
     return some(configuration)
@@ -1679,7 +1664,25 @@ fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: Serve
     return WorldState { weather: weather, clocks: clocks, borders: borders, advance_time: rules.advance_time, advance_weather: rules.advance_weather, pause_when_empty: props.pause_when_empty_seconds, max_world_size: props.max_world_size, max_chained: props.max_chained_neighbor_updates, water_source_conversion: rules.water_source_conversion, lava_source_conversion: rules.lava_source_conversion, seeds: seeds, spawn_rules: rules.spawn, random_tick_speed: rules.random_tick_speed, fire_spread_radius: rules.fire_spread_radius, max_snow: rules.max_snow, natural_regeneration: rules.natural_regeneration, cramming: rules.cramming, sleeping_percentage: rules.sleeping_percentage, max_block_modifications: rules.max_block_modifications, trader: trader, trader_seed: trader_seed, tickets: tickets, sequences: sequences, block_drops: rules.block_drops, mob_griefing: rules.mob_griefing, mob_drops: rules.mob_drops, entity_drops: rules.entity_drops, damage_rules: rules.damage, movement_check: rules.movement_check, allow_flight: props.allow_flight, portal_delay: rules.portal_delay, portal_creative_delay: rules.portal_creative_delay, nether_portals: rules.nether_portals, pearls_vanish: rules.pearls_vanish, global_sounds: rules.global_sounds, keep_inventory: rules.keep_inventory, show_death_messages: rules.show_death_messages, show_advancement_messages: rules.show_advancement_messages, pvp: rules.pvp, locator_bar: rules.locator_bar, universal_anger: rules.universal_anger, forgive_dead_players: rules.forgive_dead_players, projectiles_can_break_blocks: rules.projectiles_can_break_blocks, explosions: rules.explosions, scoreboard: scoreboard, scheduled: scheduled, boss_bars: boss_bars, fights: fights, game_rules: rules.map.copy(), stopwatches: stopwatches, raids: raids, raid_seeds: raid_seeds }
 }
 
+fn tune_system_malloc() {
+    // Cap glibc per-thread arenas (M_ARENA_MAX = -8) so short-lived and idle worker threads
+    // (zlib/libcurl/libcrypto) share arenas instead of retaining ~388 KiB per thread.
+    unsafe {
+        match CLibrary.open(String("libc.so.6")) {
+            ok(lib) => {
+                let sym = lib.symbol(String("mallopt"))
+                if not sym.is_null() {
+                    let f = sym.to_fn<extern "C" fn(i32, i32) -> i32>()
+                    _ = f(-8, 2)
+                }
+            },
+            err(_) => {},
+        }
+    }
+}
+
 pub fn main() ! String {
+    tune_system_malloc()
     let started = unsafe { Timestamp.now() }
     // Calcite's own options, and the rest, which are vanilla's (CAL-507).
     let parts = split(args())
@@ -2495,6 +2498,14 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     var world = loaded_world else return
     if let d = world_data {
         world.set_data(d)
+    } else {
+        var data_lines = List<Entry>()
+        if let ok(data) = vanilla_data_disk(data_path(), mut data_lines) {
+            world.set_data(Shared(data))
+        }
+        for e in data_lines {
+            out.entry("ServerMain", e)
+        }
     }
     // A dimension whose folder a `..` takes out of `dimensions`, which only a zip pack's entry or
     // a hand-made `world_gen_settings` names, stops the server as vanilla's `createLevels` throws
@@ -3039,7 +3050,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     }
     let took = unsafe { Instant.now() }.nanos_since(start)
     say(mut out, Level.Info, "Done ({seconds(took - level_from)})! For help, type \"help\"", Look.Quiet)
-    if let d = mut network.driver { d.host.post_listen() }
+    if let d = mut network.driver.value { d.host.post_listen() }
     plugin_notices(mut network, mut out)
     if let announce = props.announce_player_achievements {
         network.announce_achievements(announce)
@@ -3235,11 +3246,14 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // A hot restart's program starts it once the old server's gone, as it reads the console then:
     // till then the old server answers on the same channel.
     var hang_diag: Sender<HangDiagCmd>? = none
+    var hang_diag_waker_rx: Receiver<Waker>? = none
     var responder: HangResponder? = none
     if restarter.hang_diag >= 0 {
         let cmds = Receiver<HangDiagCmd>()
+        let wrx = Receiver<Waker>()
         hang_diag = some(cmds.sender())
-        let r = HangResponder { channel: restarter.hang_diag, cmds: cmds }
+        let r = HangResponder { channel: restarter.hang_diag, cmds: cmds, waker_out: some(wrx.sender()) }
+        hang_diag_waker_rx = some(wrx)
         if handoff_flag == none {
             _ = unsafe { Thread.spawn(r) }
         } else {
@@ -3267,8 +3281,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     let auto_update_mode = if config.rig_gate or not config.level_random_seed.is_empty() or heartbeat_suppressed_by_env() { String("off") } else { config.auto_update.copy() }
     var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, config.auto_upgrade, server_locale, config.plugin_directory()))
     var cold_exec = false
-    run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, hang_diag, responder, mut restarter, mut updater, update_exe.copy(), config.auto_update_when.copy(), mut cold_exec, mut out)
-    if let d = mut network.driver { d.host.shutdown() }
+    run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, hang_diag, hang_diag_waker_rx, responder, mut restarter, mut updater, update_exe.copy(), config.auto_update_when.copy(), mut cold_exec, mut out)
+    if let d = mut network.driver.value { d.host.shutdown() }
     network.clear_plugin_players()
     plugin_notices(mut network, mut out)
     if let saved = network.finish_cli_profile() {
@@ -3377,7 +3391,7 @@ pub fn replay(network: mut Network, path: String, out: mut Log) ! String {
         }
     }
     let report = network.report()
-    if let d = mut network.driver { d.host.shutdown() }
+    if let d = mut network.driver.value { d.host.shutdown() }
     network.clear_plugin_players()
     plugin_notices(mut network, mut out)
     if not report.same() {
@@ -3539,7 +3553,7 @@ const DRAIN_NS: u64 = 3000000000
 // for the bar and the benchmark alone: nothing the server does depends on them. With
 // `--rng-tape FILE`, what the levels' randoms drew is written to the file as it ends (D312), and
 // with `--entity-trace FILE`, each mob's state as each of its ticks was done (CAL-159).
-fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<ConsoleInput>, jobs: own Receiver<Job>?, recorder: mut Sender<List<u8>>?, rcon: mut Rcon?, query: mut Query?, dashboard: own Sender<ToConsole>?, tick_times: own String?, rng_tape: own String?, entity_trace: own String?, watchdog: own Sender<Watch>?, hang_diag_in: own Sender<HangDiagCmd>?, responder_in: own HangResponder?, restarter: mut Restarter, updater: mut Updater?, update_exe: String, auto_update_when: String, cold_exec: mut bool, out: mut Log) {
+fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<ConsoleInput>, jobs: own Receiver<Job>?, recorder: mut Sender<List<u8>>?, rcon: mut Rcon?, query: mut Query?, dashboard: own Sender<ToConsole>?, tick_times: own String?, rng_tape: own String?, entity_trace: own String?, watchdog: own Sender<Watch>?, hang_diag_in: own Sender<HangDiagCmd>?, hang_diag_waker_in: own Receiver<Waker>?, responder_in: own HangResponder?, restarter: mut Restarter, updater: mut Updater?, update_exe: String, auto_update_when: String, cold_exec: mut bool, out: mut Log) {
     var console = typed
     var rpc_jobs = jobs
     var bar = dashboard
@@ -3566,10 +3580,14 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
     // Where the watchdog's told the next tick's time, and when it's next told the server's
     // details (CAL-507).
     var watch = watchdog
+    var last_watch_details = String()
     var hang_diag = hang_diag_in
+    var hang_diag_waker_rx = hang_diag_waker_in
+    var hang_diag_waker: Waker? = none
     var responder = responder_in
     var diag_probes_sent: usize = 0
     var next_details: u64 = 0
+    var deep_idle = false
     // With `rig-unpaced`, whether the last tick's next was due as soon as the gate opened, so the
     // tick it starts is on time, its next a tick's time after it (CAL-1229).
     var unpaced = false
@@ -3584,14 +3602,39 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             if let hd = hang_diag.take() {
                 var h = hd
                 h.send(HangDiagCmd.Stop)
+                if hang_diag_waker == none {
+                    if let rx = hang_diag_waker_rx.take() {
+                        var r = rx
+                        hang_diag_waker = r.next()
+                        hang_diag_waker_rx = some(r)
+                    }
+                }
+                if let hw = hang_diag_waker {
+                    hw.wake()
+                }
             }
             restarter.stopping(net)
         }
         // A stop tells the supervisor itself as it begins, before its saves (CAL-1756).
         network.supervised_on(restarter.supervisor())
         let before = unsafe { Instant.now() }.nanos_since(start)
+        let idle_now = not network.stopping() and rcon == none and bar == none and not restarter.prewarming() and waiting_empty_update == none and waiting_restart_update == none and network.can_deep_idle()
+        if idle_now and not deep_idle {
+            deep_idle = true
+            if let w = watch.take() {
+                var s = w
+                s.send(Watch.Pause)
+                watch = some(s)
+            }
+        }
         let until = if network.stopping() { deadline } else { next }
-        var wait = if until > before { i64.wrap((until - before + 999999) / 1000000) } else { 0 }
+        var wait: i64 = if deep_idle {
+            30000i64
+        } else if until > before {
+            i64.wrap((until - before + 999999) / 1000000)
+        } else {
+            0i64
+        }
         // Past the deadline, a stopping server waits only for its saves, which wake the poll as
         // each is written.
         if network.stopping() and wait == 0 and network.saves_away() > 0 {
@@ -3599,7 +3642,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
         }
         // A tick that's due but held for the players' acks, or for the levels' chunk work, waits
         // for what comes, which wakes the poll (CAL-539, CAL-501).
-        if wait == 0 and not network.stopping() and network.gate_shut(before) {
+        if not deep_idle and wait == 0 and not network.stopping() and network.gate_shut(before) {
             wait = 10
         }
         if restarter.prewarming() and wait > 5 {
@@ -3610,7 +3653,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
         // the old server had (CAL-909).
         let handed_input = restarter.probation(mut out)
         if restarter.parent_released() {
-            if let d = mut network.driver { d.host.release_services() }
+            if let d = mut network.driver.value { d.host.release_services() }
             // And answers the hang guard itself (CAL-1958).
             if let r = responder.take() {
                 _ = unsafe { Thread.spawn(r) }
@@ -3895,6 +3938,17 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 next = reset_now + network.tick_nanos()
                 overload.reset(next, next)
             }
+            // When deep-idle (paused-when-empty with no active work) and no events woke us,
+            // skip the 50ms tick and return to `net.poll`.
+            if deep_idle {
+                let still_idle = events.is_empty() and not signalled and handed_input.is_empty() and not network.stopping() and rcon == none and bar == none and not restarter.prewarming() and waiting_empty_update == none and waiting_restart_update == none and network.can_deep_idle()
+                if still_idle {
+                    continue
+                }
+                deep_idle = false
+                next = now
+                overload.reset(next, now)
+            }
             // With `rig-gate`, a due tick waits till the levels' chunk work is done, up to a cap,
             // and each player's client has said it's read the time packets and chunk batches' ends
             // it was sent (CAL-501, CAL-539).
@@ -3925,13 +3979,20 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     }
                 }
                 next += step
-                // The watchdog's told when the next tick's due, `getNextTickTime`, and each second
-                // what its report would say of the server (CAL-507).
+                // `Watch.Next` is sent every tick, and `Watch.Details` only when its details
+                // change (CAL-507).
                 if let w = watch.take() {
                     var s = w
                     s.send(Watch.Next(next, f32.nearest(network.tick_nanos()) / 1000000.0f32))
                     if now >= next_details {
-                        s.send(Watch.Details(network.watchdog_details()))
+                        let d = network.watchdog_details()
+                        let packs = d.packs.copy() ?? String()
+                        let avail = d.available.copy() ?? String()
+                        let dkey = "{d.players}\u{1F}{d.tick_speed}\u{1F}{packs}\u{1F}{avail}\u{1F}{d.suppressed.encode()}"
+                        if dkey != last_watch_details {
+                            last_watch_details = dkey
+                            s.send(Watch.Details(d))
+                        }
                     }
                     watch = some(s)
                 }
@@ -3952,6 +4013,16 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                                 var h = hd
                                 h.send(HangDiagCmd.Probes(diags))
                                 hang_diag = some(h)
+                                if hang_diag_waker == none {
+                                    if let rx = hang_diag_waker_rx.take() {
+                                        var r = rx
+                                        hang_diag_waker = r.next()
+                                        hang_diag_waker_rx = some(r)
+                                    }
+                                }
+                                if let hw = hang_diag_waker {
+                                    hw.wake()
+                                }
                             }
                         }
                     }
@@ -4228,7 +4299,7 @@ fn updater_locale(updater: mut Updater?, loc: Locale) {
 // language, of a plugin disabled for its faults (CAL-1563).
 fn plugin_notices(network: mut Network, out: mut Log) {
     network.flush_plugin_posts()
-    let (limit, window, notices) = if let d = mut network.driver {
+    let (limit, window, notices) = if let d = mut network.driver.value {
         if not d.host.has_notices() { return }
         (usize.wrap(d.host.settings.fault_limit), d.host.settings.fault_window_seconds, d.host.take_notices())
     } else { return }

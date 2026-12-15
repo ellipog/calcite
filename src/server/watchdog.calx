@@ -9,7 +9,7 @@ import server.chunk_jobs.{GenDiag, GenSeqDiag}
 import server.crash.{CrashReport, ReportKind, ServerNow, crash_file, system_details}
 import server.i18n.{log_watchdog_stop}
 import server.log.{Level, Log, Look}
-import std.net.{Conn, Event, Net}
+import std.net.{Conn, Event, Net, Waker}
 import std.process.{exit}
 import std.text.utf8.{decode_lossy}
 import std.thread.{Task, set_name as thread_name}
@@ -28,6 +28,8 @@ pub enum Watch {
     /// Each started dimension's generator, asked what it's working on only as a report is
     /// written, and told again whenever the number of them changes (CAL-1958).
     Probes(List<(String, GenDiag)>)
+    /// The server entered deep empty-server idle; pause hang checks until the next `Next`.
+    Pause
     /// The server's stopping, so the watchdog ends, as vanilla's does once it isn't running.
     Stop
 }
@@ -108,16 +110,25 @@ pub enum HangDiagCmd {
 pub struct HangResponder {
     pub channel: i64
     pub cmds: Receiver<HangDiagCmd>
+    pub waker_out: Sender<Waker>? = none
 }
 
 impl Task for HangResponder {
     fn run(own self) {
         thread_name("Hang diag")
-        let HangResponder { channel: channel, cmds: rx } = self
+        let HangResponder { channel: channel, cmds: rx, waker_out: waker_out } = self
         var cmds = rx
         let net = match Net.new() {
             ok(n) => n,
             err(_) => return,
+        }
+        var has_waker = false
+        if let out = waker_out {
+            var tx = out
+            if let ok(w) = net.waker() {
+                tx.send(w)
+                has_waker = true
+            }
         }
         let conn = match net.adopt(channel) {
             ok(c) => c,
@@ -176,7 +187,7 @@ impl Task for HangResponder {
             if gone {
                 return
             }
-            net.poll(1000, mut events)
+            net.poll(if has_waker { -1 } else { 1000 }, mut events)
         }
     }
 }
@@ -218,17 +229,37 @@ impl Task for Watchdog {
         var ms_per_tick = 50.0f32
         var server = ServerNow()
         var probes = List<(String, GenDiag)>()
+        var paused = false
         loop {
             while let m = watch.next() {
                 match m {
                     Watch.Next(n, ms) => {
                         next = n
                         ms_per_tick = ms
+                        paused = false
                     },
                     Watch.Details(d) => server = d,
                     Watch.Probes(p) => probes = p,
+                    Watch.Pause => paused = true,
                     Watch.Stop => return,
                 }
+            }
+            if paused {
+                match watch.wait() {
+                    some(m) => match m {
+                        Watch.Next(n, ms) => {
+                            next = n
+                            ms_per_tick = ms
+                            paused = false
+                        },
+                        Watch.Details(d) => server = d,
+                        Watch.Probes(p) => probes = p,
+                        Watch.Pause => paused = true,
+                        Watch.Stop => return,
+                    },
+                    none => return,
+                }
+                continue
             }
             let now = unsafe { Instant.now() }.nanos_since(self.start)
             if now > next and now - next > max {
@@ -255,9 +286,11 @@ impl Task for Watchdog {
                     Watch.Next(n, ms) => {
                         next = n
                         ms_per_tick = ms
+                        paused = false
                     },
                     Watch.Details(d) => server = d,
                     Watch.Probes(p) => probes = p,
+                    Watch.Pause => paused = true,
                     Watch.Stop => return,
                 },
                 none => {

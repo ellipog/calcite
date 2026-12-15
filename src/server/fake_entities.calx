@@ -1,0 +1,259 @@
+/// The fake entities and holograms one connection is shown (CAL-2075): the plugins'
+/// `VIRTUAL_KIND_FAKE_ENTITY` and `VIRTUAL_KIND_HOLOGRAM` objects it sees, each spawned on its
+/// client as vanilla's `ChunkMap.TrackedEntity.updatePlayer` would a real one: while it's in the
+/// player's world, in a chunk the client has, and no further across than its range and the
+/// player's view. The server's entities, their IDs and the save never see them.
+///
+/// Each is sent with its network ID from the plugins' table, but where a real entity comes to
+/// have that ID, as only one whose ID wrapped past 2^31 or a plugin's own packet could, it's
+/// removed and sent again with a moved one, this connection's own, so the real one shows as it
+/// would; and one spawned while a real entity has its ID is spawned with a moved one.
+module server.fake_entities
+
+import plugin.virtual.{MOVED_FIRST, MOVED_LAST}
+import protocol.wire.{Writer}
+import world.entity_data.{EntityData}
+import world.item_tracker.{lp_vec3, pack_degrees}
+
+// The most fake entities' IDs one connection notes as a real entity's. Only a plugin's own packets
+// spawn more real entities with them at once, and past this they're not noted, so a fake entity
+// may be spawned over one. With the at most `MAX_SEEN_ENTITIES` spawned, it keeps most of the
+// moved IDs free.
+const MOST_TAKEN: usize = 4096
+
+/// One fake entity as a connection's shown it.
+pub struct ShownEntity {
+    /// The index of its world among the server's, none for a world the server doesn't have.
+    pub dim: usize?
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+    pub pitch: f32
+    /// Its type's network ID, its spawn packet's data and its range across, in blocks.
+    pub type_id: i32
+    pub spawn_data: i32
+    pub range: i32
+    /// Its ID in the plugins' pool, which its UUID is made from, and the one its client knows it
+    /// by, a moved one where a real entity took that.
+    pub eid: i32
+    pub wire: i32
+    /// Its values, as its client has them while it's spawned.
+    pub data: EntityData
+    /// Whether it's a display, whose interpolation delay is sent with each change.
+    pub display: bool = false
+    pub spawned: bool = false
+}
+
+impl ShownEntity {
+    /// Its spawn packet's body, `ClientboundAddEntityPacket` after the ID: its UUID, type, where
+    /// it is, still, which way it faces, its head as its body, and its data.
+    pub fn add_body(self) -> List<u8> {
+        return self.add_body_as(self.spawn_data)
+    }
+
+    /// Its spawn packet's body with `data` as its data, a falling block's state as its client
+    /// numbers it.
+    pub fn add_body_as(self, data: i32) -> List<u8> {
+        var w = Writer.new()
+        w.i64(0)
+        w.i64(i64(self.eid))
+        w.varint(self.type_id)
+        w.f64(self.x)
+        w.f64(self.y)
+        w.f64(self.z)
+        lp_vec3(mut w, 0.0, 0.0, 0.0)
+        w.i8(pack_degrees(self.pitch))
+        w.i8(pack_degrees(self.yaw))
+        w.i8(pack_degrees(self.yaw))
+        w.varint(data)
+        return w.into_bytes()
+    }
+
+    /// Whether a player in world `dim` at `x`, `z`, sent chunks `view` across each way, sees it
+    /// from there: its range or the view, whichever's less, as `updatePlayer` takes it.
+    pub fn in_range(self, dim: usize, x: f64, z: f64, view: i32) -> bool {
+        if self.dim != some(dim) { return false }
+        let most = f64(self.range.min(view * 16))
+        let dx = x - self.x
+        let dz = z - self.z
+        return dx * dx + dz * dz <= most * most
+    }
+
+    /// The chunk it's in.
+    pub fn chunk(self) -> (i32, i32) {
+        return (i32.saturate(self.x.floor()) >> 4, i32.saturate(self.z.floor()) >> 4)
+    }
+}
+
+/// One connection's fake entities.
+pub struct FakeEntities {
+    // Each object shown, by ID.
+    objects: SortedMap<u64, ShownEntity> = SortedMap<u64, ShownEntity>()
+    // The object spawned with each ID its client knows.
+    spawned: Map<i32, u64> = Map<i32, u64>()
+    // The next moved ID to try.
+    next_moved: i32 = MOVED_FIRST
+    // The fake entities' IDs a real entity's spawned with on its client, till it's removed, which
+    // none is spawned with: at most `MOST_TAKEN`, so with those spawned some moved ID is free.
+    taken: Set<i32> = Set<i32>()
+    /// The ID a fake entity's being spawned with, whose spawn isn't a real entity's.
+    pub spawning: i32? = none
+    /// Where the player was, and what their client had, as the objects were last checked: none
+    /// where they must be checked again.
+    pub checked: (usize, i32, i32, i32, i32, u64)? = none
+}
+
+impl FakeEntities {
+    /// Whether it shows nothing, as for every connection where no plugin made a fake entity.
+    pub fn is_empty(self) -> bool {
+        return self.objects.is_empty()
+    }
+
+    /// Whether object `id` is shown.
+    pub fn has(self, id: u64) -> bool {
+        return self.objects.contains(id)
+    }
+
+    /// Whether a fake entity is spawned with the ID `wire` on its client: a click on it is on
+    /// the fake one.
+    pub fn spawned_as(self, wire: i32) -> bool {
+        return self.spawned.contains(wire)
+    }
+
+    /// Object `id` as it's shown.
+    pub fn get(self, id: u64) -> ShownEntity? {
+        if let s = self.objects.find(id) { return some(s.copy()) }
+        return none
+    }
+
+    /// Keeps object `id` as `shown`, spawned or not.
+    pub fn put(mut self, id: u64, shown: own ShownEntity) {
+        let was = if let old = self.objects.find(id) { if old.spawned { some(old.wire) } else { none } } else { none }
+        if let wire = was { _ = self.spawned.remove(wire) }
+        if shown.spawned { self.spawned.insert(shown.wire, id) }
+        self.objects.insert(id, shown)
+        self.checked = none
+    }
+
+    /// Stops showing object `id`: the ID its client must be told to remove, where it's spawned.
+    pub fn remove(mut self, id: u64) -> i32? {
+        let old = self.objects.remove(id) else return none
+        if not old.spawned { return none }
+        _ = self.spawned.remove(old.wire)
+        return some(old.wire)
+    }
+
+    /// The objects shown, by ID.
+    pub fn ids(self) -> List<u64> {
+        var out = List<u64>()
+        for (id, _) in self.objects { out.push(id) }
+        return out
+    }
+
+    /// Marks object `id` spawned on its client, or not.
+    pub fn set_spawned(mut self, id: u64, spawned: bool) {
+        let s = mut self.objects.find(id) else return
+        if s.spawned == spawned { return }
+        s.spawned = spawned
+        if spawned {
+            self.spawned.insert(s.wire, id)
+        } else {
+            _ = self.spawned.remove(s.wire)
+        }
+    }
+
+    /// Every object marked unspawned, as its client let its world go, as with a respawn, and no
+    /// ID taken by a real entity.
+    pub fn forget_all(mut self) {
+        for s in mut self.objects.values() { s.spawned = false }
+        self.spawned.clear()
+        self.taken.clear()
+        self.checked = none
+    }
+
+    /// Whether a real entity's spawned with any of the fake entities' IDs on its client.
+    pub fn any_taken(self) -> bool {
+        return not self.taken.is_empty()
+    }
+
+    /// Notes a real entity spawned with `wire`, one of the fake entities' IDs, which none may be
+    /// spawned with till it's removed.
+    pub fn take(mut self, wire: i32) {
+        if self.taken.len() < MOST_TAKEN { self.taken.insert(wire) }
+    }
+
+    /// Notes the entities `wires` removed: those a real entity took are free again.
+    pub fn removed(mut self, wires: List<i32>) {
+        if self.taken.is_empty() { return }
+        for w in wires { self.taken.remove(w) }
+    }
+
+    // A moved ID neither spawned nor taken, nor `but`, nor `player`, from the next to try, or none
+    // after every one's been tried, as can't be while `taken` holds at most `MOST_TAKEN`.
+    fn free_moved(mut self, but: i32, player: i32) -> i32? {
+        var moved = self.next_moved
+        for _ in 0..(MOVED_LAST - MOVED_FIRST + 1) {
+            let next = if moved >= MOVED_LAST { MOVED_FIRST } else { moved + 1 }
+            if moved != but and moved != player and not self.spawned.contains(moved) and not self.taken.contains(moved) {
+                self.next_moved = next
+                return some(moved)
+            }
+            moved = next
+        }
+        return none
+    }
+
+    /// Object `id`, not spawned, given a moved ID where a real entity has its own, as one that
+    /// came to share it while it wasn't spawned, or where it's `player`, the player's own entity's ID, as
+    /// one past 2^31 may be (CAL-2156): as it is to be spawned.
+    pub fn to_spawn(mut self, id: u64, player: i32) -> ShownEntity? {
+        var wire: i32 = 0
+        if let s = self.objects.find(id) { wire = s.wire } else { return none }
+        if self.taken.contains(wire) or wire == player {
+            let moved = self.free_moved(wire, player) else return none
+            let s = mut self.objects.find(id) else return none
+            s.wire = moved
+        }
+        let s = self.objects.find(id) else return none
+        return some(s.copy())
+    }
+
+    /// The IDs its client knows the spawned objects by, in the objects' order, which a hot
+    /// restart's new process removes, as it can't know them.
+    pub fn spawned_wires(self) -> List<i32> {
+        var out = List<i32>()
+        for (_, s) in self.objects {
+            if s.spawned { out.push(s.wire) }
+        }
+        return out
+    }
+
+    /// The IDs of the objects spawned in chunk `cx`, `cz` of world `dim`, marked unspawned, as
+    /// its client lets the chunk go.
+    pub fn forget_chunk(mut self, dim: usize, cx: i32, cz: i32) -> List<i32> {
+        var out = List<i32>()
+        if self.spawned.is_empty() { return out }
+        for s in mut self.objects.values() {
+            if s.spawned and s.dim == some(dim) and s.chunk() == (cx, cz) {
+                s.spawned = false
+                out.push(s.wire)
+            }
+        }
+        for w in out { _ = self.spawned.remove(w) }
+        return out
+    }
+
+    /// Gives the object spawned as `wire`, which a real entity's now to be sent with, a moved ID
+    /// none spawned has, nor `player`, the player's own entity's, marked unspawned: its ID, where one was.
+    pub fn move_off(mut self, wire: i32, player: i32) -> u64? {
+        let id = self.spawned.remove(wire) else return none
+        // Where none's free, it keeps its ID, which `to_spawn` moves when it's spawned again.
+        let moved = self.free_moved(wire, player) ?? wire
+        let s = mut self.objects.find(id) else return none
+        s.wire = moved
+        s.spawned = false
+        self.checked = none
+        return some(id)
+    }
+}

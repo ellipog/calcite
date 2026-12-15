@@ -35,6 +35,12 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 }
 ```
 
+A part the struct leaves out never runs. Unless the plugin names it somewhere else, as it names a task's part to schedule it, the build fails at its attribute:
+
+```text
+`count` is an `@every` timer that no `@plugin` struct lists, so it never runs: add `count: Count` to the plugin's `@plugin` struct
+```
+
 [Your first native Calx plugin](../../docs/plugins/first-plugin.md) builds and loads one.
 
 ## Contexts and scopes

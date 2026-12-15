@@ -7,7 +7,7 @@ description: Objetos que solo existen en paquetes, como hologramas, barras de je
 
 Un objeto virtual solo existe en los paquetes que se envían a algunos jugadores: bloques que se muestran en lugar de los reales, entidades, texto flotante, barras de jefe, etc. El servidor no guarda ningún bloque ni entidad para él, y solo lo ven los jugadores a los que se muestra.
 
-Los bloques falsos funcionan. Los demás tipos aún no están hechos, y `virtual_create` devuelve `unsupported` para ellos. La tabla de [tipos](#kinds) dice cuál es cuál. Comprueba `has_feature(FEATURE_VIRTUAL)` antes de depender de cualquiera.
+Los bloques falsos, las entidades falsas y los hologramas funcionan. Los demás tipos aún no están hechos, y `virtual_create` devuelve `unsupported` para ellos. La tabla de [tipos](#kinds) dice cuál es cuál. Comprueba `has_feature(FEATURE_VIRTUAL)` antes de depender de cualquiera.
 
 ## Llamadas {#calls}
 
@@ -15,15 +15,17 @@ Un objeto se crea oculto, se muestra a los jugadores de uno en uno y se destruye
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
-| `virtual_create(kind, spec)` | Crea un objeto de un tipo `VIRTUAL_KIND_*` a partir de un compuesto NBT, aún sin mostrar a nadie. En una región o en la instancia global. | `unsupported` para un tipo que no está hecho, `bad_layout` si `spec` no se decodifica, `bad_argument` si incumple las reglas del tipo, `denied` pasados los 4096 objetos del plugin. |
-| `virtual_update(object, spec)` | Cambia los campos que da `spec` y vuelve a enviar el objeto a los jugadores que lo ven. En una región o en la instancia global. | `bad_layout`, `bad_argument`, `denied` pasado el límite de un jugador. |
-| `virtual_show(object, player)` | Muestra el objeto a un jugador de la región que llama. Mostrarlo otra vez no hace nada. | `stale_handle` si el jugador se fue, `denied` pasado su límite. |
+| `virtual_create(kind, spec)` | Crea un objeto de un tipo `VIRTUAL_KIND_*` a partir de un compuesto NBT, aún sin mostrar a nadie. En una región o en la instancia global. | `unsupported` para un tipo que no está hecho, `bad_layout` si `spec` no se decodifica, `bad_argument` si incumple las reglas del tipo, `denied` pasados los 4096 objetos del plugin o los 128 MiB que comparten los objetos de todos los plugins. |
+| `virtual_update(object, spec)` | Cambia los campos que da `spec` y vuelve a enviar el objeto a los jugadores que lo ven. En una región o en la instancia global. | `bad_layout`, `bad_argument`, `denied` pasado el límite de un jugador o los 128 MiB que comparten los objetos de todos los plugins. |
+| `virtual_show(object, player)` | Muestra el objeto a un jugador de la región que llama. Mostrarlo otra vez no hace nada. | `stale_handle` si el jugador se fue, `denied` pasado su límite o los 128 MiB que comparten los objetos de todos los plugins. |
 | `virtual_hide(object, player)` | Oculta el objeto a un jugador de la región que llama. Ocultarlo otra vez no hace nada. | `stale_handle` si el jugador se fue. |
 | `virtual_destroy(object)` | Quita el objeto a todos los jugadores que lo ven. En una región o en la instancia global. | |
 
 Todas las llamadas fallan además con `bad_handle` para un handle que no es uno de los objetos del plugin, y con `stale_handle` para uno ya destruido.
 
 Una llamada al plugin (un manejador, una tarea o un comando) puede hacer como mucho 16384 cambios en sus objetos, y entre todos pueden tocar como mucho 1048576 bloques falsos: los bloques de un spec cuentan una vez, y otra más por cada jugador al que se envían al mostrar, ocultar, cambiar o destruir un objeto. Un cambio que pase cualquiera de los dos límites falla con `denied`, salvo el primer cambio de una llamada, que se hace toque los bloques que toque, así que un objeto mostrado a muchos jugadores siempre se puede cambiar o destruir.
+
+Los objetos de todos los plugins comparten un total de 128 MiB, así que los objetos de un plugin pueden dejar sin sitio a los de otro. Un objeto cuenta lo que de él lleva un reinicio en caliente: 16 bytes por cada bloque falso, los campos de una entidad falsa o un holograma (los mismos bytes que cuenta su límite de 256 KiB), 16 bytes por cada jugador al que se muestra, y 32 bytes más los nombres de su mundo y su plugin. Una creación, una muestra o una actualización que haga ocupar más a un objeto falla con `denied` si pasa el total, y el servidor registra un aviso que nombra al plugin, como mucho una vez por minuto para cada plugin. Destruir u ocultar un objeto, o una actualización que lo haga ocupar menos, devuelve el sitio.
 
 Aún no están en el host: `inventory_open_virtual`. Devuelve `unsupported`.
 
@@ -34,8 +36,8 @@ Los cambios de una llamada surten efecto cuando vuelve, y se envían a los jugad
 | Tipo | Es | Hecho |
 | --- | --- | --- |
 | `VIRTUAL_KIND_FAKE_BLOCK` | Bloques que se muestran en lugar de los reales. | Sí |
-| `VIRTUAL_KIND_FAKE_ENTITY` | Una entidad, incluidas las entidades de visualización. | No |
-| `VIRTUAL_KIND_HOLOGRAM` | Líneas de texto flotando en una posición. | No |
+| `VIRTUAL_KIND_FAKE_ENTITY` | Una entidad, incluidas las entidades de visualización. | Sí |
+| `VIRTUAL_KIND_HOLOGRAM` | Líneas de texto flotando en una posición. | Sí |
 | `VIRTUAL_KIND_BOSS_BAR` | Una barra de jefe. | No |
 | `VIRTUAL_KIND_SCOREBOARD` | Un objetivo de barra lateral, bajo el nombre o de lista. | No |
 | `VIRTUAL_KIND_TAB_LIST` | La cabecera, el pie y las entradas de la lista de jugadores. | No |
@@ -86,11 +88,54 @@ Solo el cliente ve un bloque falso. El servidor sigue usando el real para todo l
 - El cliente choca con el bloque falso y el servidor no. Un jugador de pie sobre un suelo falso encima de aire está flotando para el servidor, que lo expulsa por volar tras 80 ticks, como haría con un jugador sobre un bloque que solo tiene su cliente. Cuando el cliente dice que está en el suelo sin nada debajo, el servidor vuelve a enviar los bloques bajo el jugador, y estos muestran el suelo falso.
 - Un bloque falso oculta la entidad de bloque del bloque real: sus datos no se envían mientras se muestra el bloque falso, y se vuelven a enviar cuando se oculta. Un cofre o cartel falso no tiene entidad de bloque, así que se ve vacío o en blanco.
 
+## Entidades falsas y hologramas {#fake-entities-and-holograms}
+
+Un objeto de entidad falsa es una entidad de cualquier tipo que se pueda enviar a un cliente, salvo un jugador o un dragón del End. Un holograma es una entidad de visualización de texto que mira a quien la observa, con su texto hecho de líneas.
+
+| Campo | Tipo | Es |
+| --- | --- | --- |
+| `world` | String | El mundo. Obligatorio al crear. |
+| `pos` | Lista de 3 doubles | Dónde está: x, y y z. Obligatorio al crear. |
+| `rotation` | Lista de 2 floats | Su giro horizontal y vertical, en grados. 0 y 0 si no se da. |
+| `range` | Int | Desde cuántos bloques de distancia en horizontal lo ve un jugador, de 1 hasta el alcance propio de su tipo, que es también el valor por defecto. |
+| `type` | String | Solo entidad falsa. Su tipo de entidad, como `"zombie"` o `"minecraft:block_display"`. Obligatorio al crear. |
+| `data` | Int | Solo entidad falsa. El dato del paquete de aparición, como el ID de estado de un bloque que cae, que cada cliente recibe con el número que ese cliente da a ese estado, como con un bloque que cae real. 0 si no se da. |
+| `invisible` | Byte | Solo entidad falsa. 1 para invisible, 0 si no. |
+| `pose` | String | Solo entidad falsa. Su postura, por su nombre en minúsculas, como `"crouching"` o `"sleeping"`. |
+| `lines` | Lista | Solo holograma. Cada línea es un string o un componente de texto, como mucho 256. |
+| `nbt` | Compuesto | Valores tal como los tienen los datos guardados de la entidad, de la lista de abajo. |
+
+`nbt` puede dar `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` y `TicksFrozen` para cualquier tipo. Una entidad de visualización de bloque, objeto o texto puede dar además sus campos de visualización (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`) y los suyos propios: `block_state`; `item` e `item_display`; o `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` y `alignment`. Una interacción puede dar `width`, `height` y `response`. Un valor se lee como lo lee la carga propia de la entidad, así que uno que no puede leer se queda con su valor por defecto. El texto de un holograma sale de sus `lines`, no de `nbt`.
+
+Una actualización puede dar cualquiera de estos campos y conserva el resto. Los valores de `nbt` se añaden a los dados antes. Un `type` nuevo toma el alcance de ese tipo salvo que se dé `range`, y conserva solo los valores de `nbt` que puede tener cualquier tipo. Cada jugador ve como mucho 4096 entidades falsas entre los objetos de todos los plugins. Los campos de un objeto, con sus líneas y los valores de `nbt` de todas sus actualizaciones, ocupan como mucho 256 KiB, sus cadenas como mucho 65535 bytes cada una en Modified UTF-8, y sus listas y compuestos como mucho 512 niveles de profundidad tal como los lleva un reinicio en caliente, donde una línea está cuatro niveles dentro y un valor de `nbt` dos. Cuentan para los 1048576 bloques falsos de una invocación como uno, más uno por cada 16 bytes. Las entidades falsas y los hologramas de un plugin ocupan como mucho 32 MiB en total, y una creación o actualización que lo pase da `denied`.
+
+```calx
+import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
+import calcite.kit.{Source, to_bytes}
+import std.nbt.{Tag}
+
+// Shows the player who ran the command two lines of text only they see.
+fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
+    let player = src.player() else fail AbiError { code: -1 }
+    var spec = LinkedMap<String, Tag>()
+    spec.insert(String("world"), Tag.String(String("overworld")))
+    spec.insert(String("pos"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+    spec.insert(String("lines"), Tag.List([Tag.String(String("Welcome")), Tag.String(String("to the shop"))]))
+    let o = try ctx.virtual_create(VIRTUAL_KIND_HOLOGRAM, to_bytes(Tag.Compound(spec)))
+    try ctx.virtual_show(o, player)
+    return o
+}
+```
+
+A un jugador se le envía una entidad falsa que se le muestra en cuanto está en un chunk que tiene su cliente y a no más distancia en horizontal que su alcance o la distancia de visión del jugador, la que sea menor, como con una entidad real. Se quita cuando sale de ahí y se vuelve a enviar cuando vuelve. Un movimiento o un cambio de sus valores se envía como tal, y un cambio de tipo o de mundo la quita y la vuelve a enviar.
+
+Solo el cliente ve una entidad falsa. No se mueve, no cae ni hace sonidos por sí misma, y el servidor ignora los ataques y usos de un jugador sobre ella. Su ID de red es negativo, así que nunca toma ni comparte uno con una entidad real. Si un paquete crudo de un plugin hace aparecer en un cliente una entidad real con el ID de una entidad falsa, la falsa pasa a otro ID en ese cliente.
+
 ## Recargas y reinicios {#reloads-and-restarts}
 
 Una recarga quita los objetos de la versión antigua a todos los jugadores en cuanto la nueva versión ha cargado, y desde entonces los handles antiguos están caducados. Si la recarga falla, la versión antigua conserva sus objetos. Descargar un plugin, o desactivarlo tras un fallo, quita sus objetos.
 
-Un reinicio en caliente conserva cada objeto, su handle y quién lo ve. Un jugador que sigue en juego sigue viendo lo que veía, y a uno que vuelve a pasar por la configuración se le envían sus chunks con los bloques falsos dentro. Si un plugin no se carga en el nuevo proceso, sus objetos se quitan y se vuelven a enviar los bloques reales.
+Un reinicio en caliente conserva cada objeto, su handle y quién lo ve. Un jugador que sigue en juego sigue viendo lo que veía, y a uno que vuelve a pasar por la configuración se le envían sus chunks con los bloques falsos dentro. Las entidades falsas se quitan y se vuelven a enviar cuando se toma el control del jugador. Si un plugin no se carga en el nuevo proceso, sus objetos se quitan y se vuelven a enviar los bloques reales. Si lo que se conserva pasa algún límite, como el total de 128 MiB, los objetos que no caben, en el orden en que se crearon, se quitan de la misma manera.
 
 Un jugador que se va no ve nada al volver a entrar. Muéstrale los objetos otra vez.
 

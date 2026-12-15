@@ -5,13 +5,138 @@ description: 一个插件以名称和版本导出、供其他插件调用的函�
 
 # 服务
 
-服务是一个插件导出、供其他插件调用的一组函数，输入和输出都是字节，无论各插件是原生插件还是 WebAssembly 插件。插件在加载时以名称和语义化版本导出服务，另一个插件通过导出方的插件 ID、服务名称和版本要求查找它，然后按索引调用其函数。
+服务是一个插件导出、供其他插件调用的一组函数，无论各插件是原生插件还是 WebAssembly 插件。插件在加载时以名称和语义化版本导出服务，另一个插件通过导出方的插件 ID、服务名称和版本要求查找它，然后按索引调用其函数。每次调用的输入和输出都是字节，SDK 的类型化服务把这些字节转换为一个参数结构体和一个应答。
 
 这些调用需要 `services` 功能和 `messaging` 能力，该能力在申请后即授予。
 
+## 类型化服务 {#typed-services}
+
+类型化服务的每个函数只声明一次，各自声明为一个包含其参数的结构体，导出插件和调用方各自保留一份所用声明的副本。参数和应答如何以字节传递，以及调用到达哪个函数，由 SDK 生成：
+
+- `@service_fn(service:, version:, index:, answer:)` 用于函数的参数结构体。`service` 是服务名称，`version` 是该声明所属的服务版本，`index` 是函数在服务中的编号，`answer` 是应答类型的名称：`String`、数字类型、`bool` 或 `@nbt` 结构体。列表、映射或可选类型的应答要放进一个 `@nbt` 结构体。不作应答的函数省略 `answer`。该结构体获得 `lookup(ctx, plugin)`，它在具有该 ID 的插件中查找服务，接受与声明主版本相同的任何版本；以及 `call(ctx, service)`，它以结构体的字段作为参数调用该函数，并返回其应答。
+- `@export_fn` 用于实现某个函数的函数：`fn(ctx, args: T) -> A`，或者需要知道调用方插件 ID 时用 `fn(ctx, caller: String, args: T) -> A`，其中 `T` 是 `@service_fn` 结构体，`A` 是其应答；不作应答时没有结果。上下文是调用方发起调用时所在的上下文，即 `RegionCtx`、`GlobalCtx` 或 `NetCtx`，函数可以以 `AbiError` 失败。如果结果不是 `T` 声明的应答，构建会失败。
+- `@export_service(name:, version:)` 用于一个以服务的函数为字段的结构体，每个字段是某个 `@export_fn` 的部件：一个以函数名的 UpperCamelCase 形式命名的结构体，例如 `serve_deposit` 对应 `ServeDeposit`。`@plugin` 结构体包含 `@export_service` 结构体，而不是这些函数。除非插件在别处用到它的部件的名字，否则如果某个 `@export_fn` 没有被任何 `@export_service` 结构体包含，构建会失败。无论字段顺序如何，调用都会到达具有该索引的函数。
+
+如果插件的服务中有两个函数使用同一个索引，或某个函数的 `@service_fn` 属于另一个服务或另一个主版本，该插件不会加载，并在日志中记录是哪一个。
+
+下面的银行导出一个包含两个函数的服务：仅供商店使用的 `deposit`，以及 `balance`。
+
+```calx
+import calcite.{AbiError, GlobalCtx, STATUS_DENIED}
+import calcite.attrs.{Owner, export_fn, export_service, nbt, plugin, save, service_fn}
+
+@plugin(id: "bank", name: "Bank", version: "1.2.0")
+pub struct Bank {
+    vault: Vault
+    service: BankService
+}
+
+@save(per: Owner.Global)
+pub struct Vault {
+    pub coins: i32 = 0
+    pub deposits: i32 = 0
+}
+
+// The service's declarations, which its callers copy.
+@nbt
+pub struct Totals {
+    pub coins: i32 = 0
+    pub deposits: i32 = 0
+}
+
+@service_fn(service: "bank", version: "1.2.0", index: 0, answer: "i32")
+pub struct Deposit {
+    pub coins: i32
+    pub note: String = ""
+}
+
+@service_fn(service: "bank", version: "1.2.0", index: 1, answer: "Totals")
+pub struct Balance {}
+
+@export_service("bank", version: "1.2.0")
+pub struct BankService {
+    deposit: ServeDeposit
+    balance: ServeBalance
+}
+
+@export_fn
+pub fn serve_deposit(ctx: GlobalCtx, caller: String, d: Deposit) -> i32 ! AbiError {
+    if caller != "shop" { fail AbiError { code: STATUS_DENIED } }
+    var v = try Vault.of(ctx)
+    v.coins += d.coins
+    v.deposits += 1
+    try v.put(ctx)
+    return v.coins
+}
+
+@export_fn
+pub fn serve_balance(ctx: GlobalCtx, _: Balance) -> Totals ! AbiError {
+    let v = try Vault.of(ctx)
+    return Totals { coins: v.coins, deposits: v.deposits }
+}
+```
+
+商店复制它要调用的声明，并在玩家运行 `/sell` 时存入 5 枚金币：
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{command, plugin, service_fn}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "shop", name: "Shop", version: "1.0.0")
+pub struct Shop {
+    sell: Sell
+}
+
+@service_fn(service: "bank", version: "1.2.0", index: 0, answer: "i32")
+pub struct Deposit {
+    pub coins: i32
+    pub note: String = ""
+}
+
+@command("sell")
+pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
+    _ = src
+    let bank = match Deposit.lookup(ctx, String("bank")) {
+        ok(s) => s,
+        err(_) => fail Text.plain("The bank isn't open."),
+    }
+    let sale = Deposit { coins: 5, note: String("sale") }
+    let total = match sale.call(ctx, bank) {
+        ok(n) => n,
+        err(e) => fail Text.plain("The bank refused: {e.name()}."),
+    }
+    return Text.plain("Sold. The bank holds {total} coins.")
+}
+```
+
+### 版本 {#versions}
+
+类型化服务的版本，无论在 `@service_fn` 还是 `@export_service` 中，都是正式版本，即由三个数字组成的版本，例如 `1.2.0`，因为按主版本查找不会找到预发布版本。`lookup` 要求声明的主版本，因此针对某个服务的一个次版本构建的调用方，可以调用同一主版本下任何次版本的导出方。在一个主版本内，每种变更在两个方向上都能继续工作：
+
+- 导出方忽略它不认识的字段，因此较新的调用方添加的字段到达较旧的导出方时，就像没有发送一样。
+- 缺少的字段取其默认值，可选字段则为 `none`，因此较新的导出方读取较旧调用方的调用时，新增字段为默认值。两者都没有的字段必须存在，否则调用得到 `bad_argument`。
+- 因此，在次版本中新增的字段要有默认值或是可选的。
+- 在次版本中新增的函数使用自己的新索引。较旧的导出方对调用它的请求应答 `not_found`。
+
+其他任何变更都会破坏调用方，需要新的主版本：删除、重命名字段或更改其类型，添加没有默认值的字段，把可选字段改为必需，更改函数的索引或其应答的类型，以及删除函数。一个插件的每个服务名称只以一个版本导出，因此一旦它导出新的主版本，针对旧主版本构建的调用方就会从 `lookup` 得到 `not_found`。
+
+### 应答与错误 {#answers-and-errors}
+
+参数以一个 NBT 复合标签传递，每个字段一个键，键为字段名；应答以一个 NBT 标签传递。两者都采用 ABI 传递 NBT 的形式：先是标签类型，然后是它的值，没有名称。每个值以其类型对应的标签传递，例如 `i32` 为 int，`bool` 为 byte，`List` 为列表，`@nbt` 结构体为复合标签；读取时使用该标签，在不丢失任何信息时也接受更窄的标签：`i16`、`i32` 或 `i64` 可从更窄的整数（例如 byte）读取，`f64` 可从 float 读取。其他任何标签都属于另一种类型。不作应答的函数不发送字节。用其他语言编写的插件可以通过 `service_call` 和自己的 `service` 调用，以相同的字节调用或提供类型化服务。
+
+类型化调用会以 `service_call` 失败时的状态码失败（见[下文](#calls)），此外还有：
+
+| 状态码 | 何时 |
+| --- | --- |
+| `not_found` | 来自 `lookup`：插件未加载，或没有以声明的主版本导出该名称的服务。来自 `call`：导出方在该索引上没有函数，例如后来的次版本才新增的函数。 |
+| `bad_argument` | 导出方无法按其声明读取参数：参数不是后面没有其他内容的单个复合标签，缺少没有默认值的字段，或某个字段的类型不同。函数没有运行。 |
+| `bad_layout` | 应答不是调用方声明所指类型的单个标签，或调用方声明不作应答而应答不为空。函数已经运行，因此除非调用方自己的调用失败，它所做的都会保留。 |
+| 函数的状态码 | 函数以 `AbiError` 失败，调用方原样得到其状态码。它所做的一切都不会保留。 |
+
 ## 导出 {#exporting}
 
-`@export_service(name:, version:)` 用于 `fn(ctx, caller: String, input: List<u8>) -> List<u8>`，该函数也可以以 `AbiError` 失败。它在插件加载时导出服务，并在每次调用时运行该函数，在调用方的作用域中运行，调用方插件的 ID 作为 `caller` 传入，参数作为 `input` 传入；函数的返回值即调用方得到的结果。`version` 默认为 `1.0.0`。不需要知道调用方的服务可以省略 `caller`：`fn(ctx, input: List<u8>) -> List<u8>`。
+`@export_service(name:, version:)` 也可用于输入和输出都是字节的函数 `fn(ctx, caller: String, input: List<u8>) -> List<u8>`，该函数也可以以 `AbiError` 失败。它在插件加载时导出服务，并在每次调用时运行该函数，在调用方的作用域中运行，调用方插件的 ID 作为 `caller` 传入，参数作为 `input` 传入；函数的返回值即调用方得到的结果。`version` 默认为 `1.0.0`。不需要知道调用方的服务可以省略 `caller`：`fn(ctx, input: List<u8>) -> List<u8>`。
 
 任何已加载的插件都可以查找并调用服务。`caller` 由主机设置，因此插件无法冒充另一个插件调用。代表调用方行事、或信任收到内容的服务，要先检查 `caller`，并拒绝它不认识的插件。
 
@@ -43,11 +168,11 @@ pub fn deposit(ctx: GlobalCtx, caller: String, input: List<u8>) -> List<u8> ! Ab
 }
 ```
 
-对已导出服务的调用以 `service` 调用的形式到达：其目标是服务的句柄，其输入依次是 4 字节小端序的函数索引、调用方的 ID（1 字节的长度加上相应数量的字节），然后是参数。`calcite.kit` 中的 `service_input` 把它拆分为 `function`、`caller` 和 `args`。`@export_service` 为每个服务提供一个函数，并忽略索引。自行处理 `service` 调用的插件可以为一个服务提供多个函数。
+对已导出服务的调用以 `service` 调用的形式到达：其目标是服务的句柄，其输入依次是 4 字节小端序的函数索引、调用方的 ID（1 字节的长度加上相应数量的字节），然后是参数。`calcite.kit` 中的 `service_input` 把它拆分为 `function`、`caller` 和 `args`。用于函数的 `@export_service` 只为其服务提供这一个函数，位于索引 0，并对调用其他任何索引的请求应答 `not_found`。自行处理 `service` 调用的插件可以为一个服务提供多个函数，就像用于结构体的 `@export_service` 那样。
 
 ## 调用服务 {#calling}
 
-`service_lookup` 查找服务，`service_call` 调用其中一个函数。下面的商店在玩家运行 `/sell` 时向上面的银行存入 5 枚金币：
+`service_lookup` 查找服务，`service_call` 调用其中一个函数，类型化调用在底层也是这样做的。下面的商店在玩家运行 `/sell` 时向上面的银行存入 5 枚金币：
 
 ```calx
 import calcite.{GlobalCtx}
