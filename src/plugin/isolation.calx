@@ -5,6 +5,9 @@
 /// `--plugin` code counts at loop back-edges and function entries (CLX-6, CLX-623). A call that
 /// panics, or runs out of fuel, comes back as `Stop`, with its heap freed and the tick untouched.
 /// A call that returns but took longer than its budget on the clock counts as one that ran out.
+/// The clock is the thread's CPU time, so a call isn't charged for time the host's thread spent
+/// waiting to run; past `backstop_ns` of wall time, a call is over whatever its CPU time
+/// (CAL-1967).
 ///
 /// - **Budgets.** A tick's calls share the plugin's tick budget, 10 ms by default, which
 ///   `new_tick` starts again; a worldgen chunk stage's call gets the worldgen budget, 500 ms by
@@ -54,6 +57,27 @@ pub const CLIENT_ADDRESS: u64 = 1u64 << 63
 pub const MAX_STAGE_REPORTS: usize = 32
 /// Where fault reports go.
 pub const REPORTS_DIR: str = "crash-reports"
+/// How recent the last reading of the thread's CPU clock must be for a call to begin from it
+/// instead of a reading of its own, in nanoseconds. On Linux a reading is a system call, 120 ns on
+/// bare hardware and some 1.7 us on a cloud VM with its CPU's mitigations, so the clock is read at
+/// most about once a millisecond: a call takes a reading as it ends only when its time can be over
+/// or this long has passed since the last (CAL-1967).
+pub const CPU_READ_NS: u64 = 1000000
+/// The least wall time a call may take before it's over whatever its CPU time: one tick, longer
+/// than three of the 15.6 ms steps Windows's scheduler takes, so a thread that waits a few of them
+/// to run again isn't at fault (CAL-1967).
+pub const BACKSTOP_MIN_NS: u64 = 50000000
+/// How many budgets of wall time a call may take before it's over whatever its CPU time.
+pub const BACKSTOP_BUDGETS: u64 = 4
+
+/// The wall time past which a call on a budget of `limit_ns` is over, however little of the
+/// thread's CPU it took: `BACKSTOP_BUDGETS` budgets, and no less than `BACKSTOP_MIN_NS`. It holds
+/// up a plugin that waits without working, on a sleep, a lock or I/O, which the CPU clock doesn't
+/// count (CAL-1967).
+pub fn backstop_ns(limit_ns: u64) -> u64 {
+    let budgets = if limit_ns > u64.MAX / BACKSTOP_BUDGETS { u64.MAX } else { limit_ns * BACKSTOP_BUDGETS }
+    return if budgets < BACKSTOP_MIN_NS { BACKSTOP_MIN_NS } else { budgets }
+}
 
 /// Which budget a call runs on.
 pub enum Budget {
@@ -447,6 +471,8 @@ pub struct Guard {
     window: FaultWindow
     // Only providers sharing the input log's tick clock use this, for all of their callbacks.
     input_ns: u64? = none
+    // The tick budget's time spent: what the closed groups of calls were charged, and the open
+    // group's wall time (CAL-1967).
     tick_spent_ns: u64 = 0
     /// The client the next call on `Budget.Client` or `Budget.Packet` is for: a player's handle,
     /// or an address's key, as the network gives it.
@@ -456,6 +482,20 @@ pub struct Guard {
     client_spent_ns: u64 = 0
     clients: Map<u64, u64> = Map<u64, u64>()
     owed: List<(u64, u64)> = List<(u64, u64)>()
+    // The tick's calls are charged in groups: calls that begin within `CPU_READ_NS` of the last
+    // reading of the CPU clock join the open one, which starts from that reading, and which the
+    // next reading after its last call ends closes, charging the CPU time since it started, never
+    // more than its calls' wall time. What the closed groups were charged, whether one is open, the
+    // reading it starts from, its calls' own wall time, and when its last call ended.
+    tick_closed_ns: u64 = 0
+    open: bool = false
+    open_cpu: u64 = 0
+    open_wall: u64 = 0
+    open_end: u64 = 0
+    // The tick's calls' own wall time, which the backstop holds to.
+    tick_wall_ns: u64 = 0
+    // When the last call ended on its clock, as `took` read it.
+    ended: u64 = 0
     epoch: Instant
     // What the clock decided of the next call, as a recording had it, which a replay forces
     // in place of its own clock's verdict, and what it decided of the last call (CAL-1568).
@@ -502,6 +542,9 @@ fn record_load(at: u64, status: i32) -> bool {
 
 // The monotonic clock `Instant.now` reads, in nanoseconds (calx_rt.h).
 extern "C" fn cx_clock_ns() -> u64
+// The calling thread's CPU time, in nanoseconds, which `std.time.ThreadClock` reads (calx_rt.h,
+// CLX-687).
+extern "C" fn cx_clock_thread_cpu_ns() -> u64
 
 /// The clock plugin calls are timed on, which decides whether each kept to its budget and a
 /// service to its cap: the monotonic clock, or in a test, a set clock, which moves only as the
@@ -512,19 +555,56 @@ extern "C" fn cx_clock_ns() -> u64
 /// `before_ns` as it begins, before any service call it makes, and `after_ns` as it ends. A
 /// WebAssembly call on a set clock has no epoch deadline: its fuel alone stops it, as a native
 /// call's does, and the time it took is judged once it ends.
+///
+/// A call is charged the thread's CPU time it took, never more than its wall time (CAL-1967). The
+/// CPU clock is read as a call begins only where the last reading, which every copy of the clock
+/// shares, is `CPU_READ_NS` old; a call that begins sooner starts from that reading, which is no
+/// later than its start. A set clock keeps a CPU time beside its time, which `before_ns` and
+/// `after_ns` move as well, and `stall_ns` doesn't: a stall of the host's thread.
 pub struct CallClock {
-    // The address of a set clock's time, in nanoseconds, 0 for the monotonic clock.
+    // The address of a set clock's time, in nanoseconds, 0 for the monotonic clock. Its thread CPU
+    // time is the cell after it.
     at: u64 = 0
+    // The address of the last reading of the thread CPU clock: `CPU_READ_NS` after the time it was
+    // taken, when the next call reads the clock, or 0 for no reading, and the reading. 0 for none,
+    // where each call reads the clock as it begins.
+    mark: u64 = 0
     /// On a set clock, what each call into the plugin takes as it begins.
     pub before_ns: u64 = 0
     /// On a set clock, what each call into the plugin takes as it ends.
     pub after_ns: u64 = 0
+    /// On a set clock, how long the host's thread waits to run as each call into the plugin ends,
+    /// which its time counts and its CPU time doesn't.
+    pub stall_ns: u64 = 0
+}
+
+/// When a call began on both of a `CallClock`'s clocks: its time, and a reading of the thread CPU
+/// clock no later than that (CAL-1967).
+pub struct Stamp {
+    pub wall: u64 = 0
+    pub cpu: u64 = 0
 }
 
 impl CallClock {
-    /// A set clock whose time is the cell at `at`, which must outlive it and every copy.
+    /// A set clock whose time is the cell at `at`, and its CPU time the cell after it, which must
+    /// outlive it and every copy.
     pub fn set_at(at: u64) -> CallClock {
         return CallClock { at: at }
+    }
+
+    /// The clock set to the cells at `at`, as `set_at` makes one, keeping its last CPU reading's.
+    pub fn set_to(self, at: u64) -> CallClock {
+        var clock = self
+        clock.at = at
+        return clock
+    }
+
+    /// The clock with its last CPU reading kept in the two cells at `mark`, which must outlive it
+    /// and every copy: copies share it, so a call reads the CPU clock only where no call has lately.
+    pub fn marked(self, mark: u64) -> CallClock {
+        var clock = self
+        clock.mark = mark
+        return clock
     }
 
     /// Whether it's a set clock.
@@ -546,16 +626,93 @@ impl CallClock {
         return if now < earlier { 0 } else { now - earlier }
     }
 
-    /// The time as a call into the plugin begins, after which a set clock moves on `before_ns`.
-    pub fn begin(self) -> u64 {
-        let now = self.now()
-        if self.at != 0 { set_clock(self.at, now + self.before_ns) }
-        return now
+    /// The thread's CPU time now: the set clock's, or the calling thread's, in nanoseconds.
+    pub fn cpu_now(self) -> u64 {
+        if self.at == 0 {
+            return unsafe { cx_clock_thread_cpu_ns() }
+        }
+        return clock_ns(self.at + 8)
     }
 
-    /// Moves a set clock on `after_ns`, as a call into the plugin ends.
+    /// Reads the thread CPU clock at `wall`, a time of this clock, and keeps the reading for the
+    /// calls after it.
+    pub fn read_cpu(self, wall: u64) -> u64 {
+        let cpu = self.cpu_now()
+        if self.mark != 0 {
+            set_clock(self.mark, wall + CPU_READ_NS)
+            set_clock(self.mark + 8, cpu)
+        }
+        return cpu
+    }
+
+    /// When the next call reads the CPU clock, `CPU_READ_NS` after the last reading was taken, 0
+    /// where there's no reading kept.
+    pub fn next_read(self) -> u64 {
+        return clock_ns(self.mark)
+    }
+
+    /// Whether the last reading of the CPU clock was taken at `wall` or later.
+    pub fn read_since(self, wall: u64) -> bool {
+        let next = self.next_read()
+        return next != 0 and next - CPU_READ_NS >= wall
+    }
+
+    /// Forgets the last reading of the CPU clock, as a tick begins, so no call begins from one
+    /// taken on another thread.
+    pub fn forget(self) {
+        set_clock(self.mark, 0)
+    }
+
+    /// Whether a call at `wall` reads the CPU clock: the last reading is `CPU_READ_NS` old, or
+    /// there's none.
+    pub fn due(self, wall: u64) -> bool {
+        let next = self.next_read()
+        return next == 0 or wall >= next
+    }
+
+    /// The time now on both clocks, reading the CPU clock only if it's due.
+    pub fn stamp(self) -> Stamp {
+        let now = self.now()
+        if not self.due(now) { return Stamp { wall: now, cpu: clock_ns(self.mark + 8) } }
+        return Stamp { wall: now, cpu: self.read_cpu(now) }
+    }
+
+    /// The time as a call into the plugin begins, after which a set clock moves on `before_ns`.
+    pub fn begin(self) -> Stamp {
+        let start = self.stamp()
+        if self.at != 0 {
+            set_clock(self.at, start.wall + self.before_ns)
+            set_clock(self.at + 8, clock_ns(self.at + 8) + self.before_ns)
+        }
+        return start
+    }
+
+    /// Moves a set clock on `after_ns`, and its time on `stall_ns` more, as a call into the plugin
+    /// ends.
     pub fn end(self) {
-        if self.at != 0 { set_clock(self.at, self.now() + self.after_ns) }
+        if self.at != 0 {
+            set_clock(self.at, self.now() + self.after_ns + self.stall_ns)
+            set_clock(self.at + 8, clock_ns(self.at + 8) + self.after_ns)
+        }
+    }
+
+    /// The thread CPU time since `floor`, a reading of this clock, or more: with `read`, or no
+    /// reading kept, it reads the clock; without, the last reading plus the time since it bounds
+    /// it, as a thread's CPU time gains no faster than time passes. `u64.MAX` where `floor` is past
+    /// it, as a reading on another thread can be.
+    pub fn cpu_since(self, floor: u64, read: bool) -> u64 {
+        let now = self.now()
+        let next = self.next_read()
+        let cpu = if read or next == 0 or now + CPU_READ_NS < next { self.read_cpu(now) } else { clock_ns(self.mark + 8) + (now + CPU_READ_NS - next) }
+        return if cpu < floor { u64.MAX } else { cpu - floor }
+    }
+
+    /// What a call that began at `start` and took `wall` of its own time is charged: the thread CPU
+    /// time since then, never more than `wall`. Without `read`, that's `wall` unless the clock was
+    /// read since `start`.
+    pub fn charge(self, start: Stamp, wall: u64, read: bool) -> u64 {
+        let cpu = self.cpu_since(start.cpu, read)
+        return if cpu < wall { cpu } else { wall }
     }
 }
 
@@ -795,6 +952,10 @@ impl Guard {
     /// clients, of which a client that ran past its part owes what it ran past.
     pub fn new_tick(mut self) {
         self.tick_spent_ns = 0
+        self.tick_closed_ns = 0
+        self.open = false
+        self.open_wall = 0
+        self.tick_wall_ns = 0
         self.client_spent_ns = 0
         if self.clients.is_empty() { return }
         let part = self.client_part_ns()
@@ -815,6 +976,92 @@ impl Guard {
     // One client's part of the budget for clients in a tick, in nanoseconds.
     fn client_part_ns(self) -> u64 {
         return u64.wrap(self.budgets.tick_ms) * 1000000 / CLIENT_SHARES
+    }
+
+    /// Begins a call on `budget` on its clock. A call on the tick budget closes the open group of
+    /// calls where the CPU clock was read since the group's last call ended, and joins the open
+    /// group or opens one (CAL-1967).
+    pub fn begin_call(mut self, budget: Budget) -> Stamp {
+        let start = self.call_clock.begin()
+        if budget != Budget.Tick { return start }
+        // Only a reading between this plugin's calls covers the group's whole time: one taken in its
+        // last call, by a service it called, would leave the rest of that call out. The call began
+        // from the last reading, so that's `start.cpu`.
+        if self.open and self.call_clock.read_since(self.open_end) { self.close_group(start.cpu, 0) }
+        if not self.open {
+            self.open = true
+            self.open_cpu = start.cpu
+            self.open_wall = 0
+        }
+        return start
+    }
+
+    /// The wall time a call that began at `start` took, on its clock, up to now, which the call's
+    /// charge on the tick budget reads as when it ended, so the clock is read once as a call ends.
+    pub fn took(mut self, start: Stamp) -> u64 {
+        let now = self.call_clock.now()
+        self.ended = now
+        return if now < start.wall { 0 } else { now - start.wall }
+    }
+
+    // Closes the open group with `cpu`, a reading of the CPU clock taken after its calls and
+    // `wall` more of them ended: what they're charged is the CPU time since the group started,
+    // never more than their own wall time.
+    fn close_group(mut self, cpu: u64, wall: u64) {
+        let used = if cpu < self.open_cpu { u64.MAX } else { cpu - self.open_cpu }
+        let group = self.open_wall + wall
+        self.tick_closed_ns += if used < group { used } else { group }
+        self.open = false
+        self.open_wall = 0
+        self.tick_spent_ns = self.tick_closed_ns
+    }
+
+    // Charges a call on the tick budget that began at `start` and took `wall` of its own time. It
+    // reads the CPU clock where the call can take the tick past its budget, so a fault is judged on
+    // a reading, or where the last reading is `CPU_READ_NS` old, as after any call that long; the
+    // reading closes its group. Otherwise the call's wall time stays on the open group, which the
+    // next reading closes.
+    fn charge_tick(mut self, start: Stamp, wall: u64) {
+        self.tick_wall_ns += wall
+        if not self.open {
+            // Settled without `begin_call`, as a test settles a time it says.
+            self.tick_closed_ns += wall
+            self.tick_spent_ns = self.tick_closed_ns + self.open_wall
+            return
+        }
+        let limit = u64.wrap(self.budgets.tick_ms) * 1000000
+        // The time `took` read as the call ended, or now where it didn't.
+        let now = if self.ended >= start.wall { self.ended } else { self.call_clock.now() }
+        if self.tick_closed_ns + self.open_wall + wall > limit or self.call_clock.due(now) {
+            let cpu = self.call_clock.read_cpu(now)
+            self.close_group(cpu, wall)
+            return
+        }
+        self.open_wall += wall
+        self.open_end = now
+        self.tick_spent_ns = self.tick_closed_ns + self.open_wall
+    }
+
+    /// What a call on `budget`, of which it had `ms` milliseconds, that began at `start` and took
+    /// `ns` of its own time, is charged, which `settle` judges it on: on the tick budget, the
+    /// tick's whole time so far. With no `start`, `ns`, as a test settles a time it says.
+    fn charged_ns(mut self, budget: Budget, ms: i64, ns: u64, start: Stamp?) -> u64 {
+        if budget == Budget.Tick {
+            match start {
+                some(s) => self.charge_tick(s, ns),
+                none => {
+                    self.tick_wall_ns += ns
+                    self.tick_closed_ns += ns
+                    self.tick_spent_ns = self.tick_closed_ns + self.open_wall
+                },
+            }
+            return self.tick_spent_ns
+        }
+        let s = start else return ns
+        // Only a call whose wall time is past its budget can be over on the CPU clock, and under
+        // `CPU_READ_NS` its wall time is near enough what a client's call spends.
+        if ns < CPU_READ_NS and ns <= u64.wrap(ms) * 1000000 { return ns }
+        return self.call_clock.charge(s, ns, read: true)
     }
 
     pub fn tick_below_percent(self, percent: u64) -> bool {
@@ -936,7 +1183,7 @@ impl Guard {
         // on its own fuel, never an outer call's, and running out is the cap's doing.
         let capped = budget == Budget.Service and cap >= 0 and cap < ms * FUEL_PER_MS
         push_plugin_context(self.id, handler)
-        let start = self.call_clock.begin()
+        let start = self.begin_call(budget)
         let nested = clock_ns(clock)
         var returned: i32? = none
         var stop: Stop? = none
@@ -981,7 +1228,7 @@ impl Guard {
         self.call_clock.end()
         let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
         if effects.sections.rejected { returned = some(STATUS_BAD_ARGUMENT) }
-        let wall = self.call_clock.since(start)
+        let wall = self.took(start)
         let ns = own_ns(wall, clock, nested)
         pop_context()
         // A service that ran out of what its caller had left, not its own fuel, isn't at fault
@@ -994,7 +1241,7 @@ impl Guard {
                 return stopped
             }
         }
-        var out = self.settle(handler, budget, status_faults, ms, returned, stop, ns)
+        var out = self.settle(handler, budget, status_faults, ms, returned, stop, ns, some(start))
         if out.fault == none and out.code() >= 0 {
             out.effects = effects
             if loading { self.slots = fresh }
@@ -1021,30 +1268,44 @@ impl Guard {
         return self.fault(handler, FaultKind.OverBudget, message, took_ns / 1000, none)
     }
 
-    /// Counts a call that ran `ns` nanoseconds on `budget`, of which it had `ms` milliseconds, and
-    /// returned `returned` or stopped with `stop`, a negative status a fault with `status_faults`:
-    /// what it came to. `run` settles each call it makes; a `Runtime` that runs a call itself, as Wasmtime does, has its call settled with this.
-    pub fn settle(mut self, handler: String, budget: Budget, status_faults: bool, ms: i64, returned: i32?, stop: Stop?, ns: u64) -> Outcome {
+    /// The fault of a service call that took `wall_ns` nanoseconds on the wall clock, past
+    /// `limit_ns`, the backstop of the cap its caller's time set, whatever its CPU time: the
+    /// service's (CAL-1967).
+    pub fn held_up(mut self, handler: String, wall_ns: u64, limit_ns: u64) -> Fault {
+        let message = "{f64.nearest(wall_ns) / 1000000.0:.3} ms on the wall clock, past its cap's backstop of {limit_ns / 1000000} ms"
+        return self.fault(handler, FaultKind.OverBudget, message, wall_ns / 1000, none)
+    }
+
+    /// Counts a call that ran `ns` nanoseconds of its own on `budget`, of which it had `ms`
+    /// milliseconds, and returned `returned` or stopped with `stop`, a negative status a fault with
+    /// `status_faults`: what it came to. A call that `begin_call` began at `start` is judged on the
+    /// thread's CPU time, and on `ns` against the backstop; with no `start`, on `ns` alone. `run`
+    /// settles each call it makes; a `Runtime` that runs a call itself, as Wasmtime does, has its
+    /// call settled with this.
+    pub fn settle(mut self, handler: String, budget: Budget, status_faults: bool, ms: i64, returned: i32?, stop: Stop?, ns: u64, start: Stamp? = none) -> Outcome {
         self.calls += 1
         self.busy_ns += ns
         let micros = ns / 1000
         self.busy_micros += micros
-        if budget == Budget.Tick {
-            self.tick_spent_ns += ns
-        } else if budget == Budget.Client or budget == Budget.Packet {
-            // A raw hook's call spends only its client's part: a flood of them skips no other
-            // client's calls.
-            if budget == Budget.Client { self.client_spent_ns += ns }
-            // At least a nanosecond, so the client's next call isn't its first.
-            let theirs = self.clients.get(self.client) ?? 0
-            self.clients.insert(self.client, theirs + (if ns == 0 { 1u64 } else { ns }))
-        }
         // Fuel is rounded up to milliseconds. The clock still enforces the exact tick total. A
         // call on any other budget, `Budget.Client`'s and `Budget.Packet`'s too, is held to its own
         // time alone.
-        let spent = if budget == Budget.Tick { self.tick_spent_ns } else { ns }
+        let spent = self.charged_ns(budget, ms, ns, start)
+        if budget == Budget.Client or budget == Budget.Packet {
+            // A raw hook's call spends only its client's part: a flood of them skips no other
+            // client's calls. What it's charged, as a stall of the host's thread in it isn't its
+            // client's doing (CAL-1967).
+            if budget == Budget.Client { self.client_spent_ns += spent }
+            // At least a nanosecond, so the client's next call isn't its first.
+            let theirs = self.clients.get(self.client) ?? 0
+            self.clients.insert(self.client, theirs + (if spent == 0 { 1u64 } else { spent }))
+        }
         let limit = if budget == Budget.Tick { i64(self.budgets.tick_ms) } else { ms }
-        let over = spent > u64.wrap(limit) * 1000000
+        let limit_ns = u64.wrap(limit) * 1000000
+        let wall = if budget == Budget.Tick { self.tick_wall_ns } else { ns }
+        let backstop = backstop_ns(limit_ns)
+        let held = wall > backstop
+        let over = spent > limit_ns or held
         let natural = match stop {
             some(Stop.OutOfFuel(_)) => CLOCK_FUEL,
             none => if over { CLOCK_OVER } else { CLOCK_NONE },
@@ -1058,7 +1319,8 @@ impl Guard {
         self.last_clock = Clocked { ms: ms, fault: verdict }
         let status = returned ?? 0
         var out = if verdict == CLOCK_OVER {
-            let fault = self.fault(handler, FaultKind.OverBudget, "{f64.nearest(spent) / 1000000.0:.6} ms / {limit} ms", micros, none)
+            let message = if held and spent <= limit_ns { "{f64.nearest(wall) / 1000000.0:.6} ms on the wall clock / {backstop / 1000000} ms" } else { "{f64.nearest(spent) / 1000000.0:.6} ms / {limit} ms" }
+            let fault = self.fault(handler, FaultKind.OverBudget, message, micros, none)
             Outcome { status: some(status), fault: some(fault), micros: micros }
         } else if verdict == CLOCK_FUEL {
             let p = match stop {

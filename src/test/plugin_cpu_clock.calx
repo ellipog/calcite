@@ -1,0 +1,309 @@
+/// A call is charged the thread's CPU time it took, never more than its wall time, and past the
+/// backstop of wall time it's over whatever its CPU time (CAL-1967). On a set clock, which keeps a
+/// CPU time beside its time, over random ticks of calls, host work between them, and the host's
+/// thread held up in them and between them: a call the CPU charge faults, the wall charge faults
+/// at that call or before; a call that each call's exact CPU time faults, the CPU charge faults at
+/// that call or before; and with no host work between calls, the CPU charge faults just where
+/// exact CPU time or the backstop does, so a stall short of the backstop never faults a call.
+module test.plugin_cpu_clock
+
+import plugin.capabilities.{Budgets}
+import plugin.isolation.{Budget, CPU_READ_NS, CallClock, Guard, Outcome, backstop_ns, clock_ns, set_clock}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.random.{Random}
+
+// Every call's CPU time is one more than a multiple of `GRAIN`, and every stall and every gap of
+// host work a multiple, so whatever a tick's calls are charged, on any of the clocks, is as many
+// more than a multiple as it has had calls. Below a budget's own remainder that's never the budget
+// exactly, where the clocks could part on whether the next call runs.
+const GRAIN: u64 = 1024
+// The worldgen budget, whose calls are judged each on its own.
+const GEN_MS: i32 = 10
+
+// What happens in a tick, in order.
+enum Step {
+    // A call on the tick budget, which takes the first of the thread's CPU time, and the second
+    // more of its wall time, waiting to run.
+    Tick(u64, u64)
+    // A worldgen call, likewise.
+    Gen(u64, u64)
+    // Host work between calls: time and CPU time pass.
+    Work(u64)
+    // The host's thread waits between calls: only time passes.
+    Wait(u64)
+}
+
+// A set clock's time and thread CPU time, and the last reading of its CPU clock, which the guard's
+// clock reads by address, in boxes so the addresses stay put.
+struct Cells {
+    at: u64
+    mark: u64
+    time: Box<[u64; 2]>
+    last: Box<[u64; 2]>
+}
+
+impl Cells {
+    fn new() -> Cells {
+        return unsafe {
+            let t = Box([0u64, 0]).into_ptr()
+            let m = Box([0u64, 0]).into_ptr()
+            Cells { at: u64(t.addr()), mark: u64(m.addr()), time: t.to_box(), last: m.to_box() }
+        }
+    }
+
+    fn work(self, ns: u64) {
+        set_clock(self.at, clock_ns(self.at) + ns)
+        set_clock(self.at + 8, clock_ns(self.at + 8) + ns)
+    }
+
+    fn wait(self, ns: u64) {
+        set_clock(self.at, clock_ns(self.at) + ns)
+    }
+}
+
+// The CPU time of a call `k` grains long.
+fn cpu_of(k: u64) -> u64 {
+    return k * GRAIN + 1
+}
+
+// A call into `g` on `budget` that takes `cpu` of the thread's CPU time and `stall` more of its wall
+// time.
+fn call(g: mut Guard, budget: Budget, cpu: u64, stall: u64) -> Outcome {
+    g.call_clock.before_ns = cpu
+    g.call_clock.stall_ns = stall
+    return g.run(String("call"), budget, false, || 0i32)
+}
+
+// Starts a tick of `ms` milliseconds on `g`, as the host starts one.
+fn new_tick(g: mut Guard, ms: i32) {
+    g.budgets.tick_ms = ms
+    g.new_tick()
+    g.call_clock.forget()
+}
+
+// Runs `steps` as a tick of `ms` milliseconds on `g`, whose clock is set to `cells`: the first call
+// on the tick budget it faults, and whether it faulted each worldgen call. Till the first fault,
+// every call runs, and the tick's charge is never less than its calls' CPU time nor more than
+// their wall time.
+fn run_tick(g: mut Guard, cells: Cells, steps: List<Step>, ms: i32, what: String) -> (usize?, List<bool>) {
+    new_tick(mut g, ms)
+    let limit = u64.wrap(ms) * 1000000
+    var first: usize? = none
+    var gens = List<bool>()
+    var i = 0usize
+    var exact = 0u64
+    var wall = 0u64
+    for s in steps {
+        match s {
+            Step.Tick(cpu, stall) => {
+                let out = call(mut g, Budget.Tick, cpu, stall)
+                if first == none {
+                    assert(out.ran, "{what}: call {i} didn't run, and none before it faulted")
+                    exact += cpu
+                    wall += cpu + stall
+                    if out.fault != none {
+                        first = some(i)
+                    } else {
+                        let spent = limit - g.left_ns(Budget.Tick)
+                        assert(exact <= spent and spent <= wall, "{what}: after call {i} the tick is charged {spent} ns, its calls' CPU time {exact} ns, their wall time {wall} ns")
+                    }
+                }
+                i += 1
+            },
+            Step.Gen(cpu, stall) => gens.push(call(mut g, Budget.Worldgen, cpu, stall).fault != none),
+            Step.Work(ns) => cells.work(ns),
+            Step.Wait(ns) => cells.wait(ns),
+        }
+    }
+    return (first, gens)
+}
+
+// The first call on the tick budget in `steps` that takes the tick past `limit_ns`, charging each
+// its wall time, or only its CPU time, none for none.
+fn first_over(steps: List<Step>, limit_ns: u64, wall: bool) -> usize? {
+    var spent = 0u64
+    var i = 0usize
+    for s in steps {
+        if let Step.Tick(cpu, stall) = s {
+            spent += if wall { cpu + stall } else { cpu }
+            if spent > limit_ns { return some(i) }
+            i += 1
+        }
+    }
+    return none
+}
+
+fn earlier(a: usize?, b: usize?) -> usize? {
+    let x = a else return b
+    let y = b else return a
+    return some(if x < y { x } else { y })
+}
+
+// The calls a tick of `ms` milliseconds may have, below its budget's remainder of `GRAIN`, at most
+// `most`.
+fn room(ms: i32, most: u64) -> u64 {
+    let left = u64.wrap(ms) * 1000000 % GRAIN - 1
+    return if left < most { left } else { most }
+}
+
+// A call's CPU time: a few microseconds, just under, at or just over `CPU_READ_NS`, or up to some
+// 0.2 or 2 ms.
+fn draw_cpu(r: mut Random) -> u64 {
+    let pick = r.below(4)
+    let k = if pick == 0 { r.below(8) } else if pick == 1 { CPU_READ_NS / GRAIN - 1 + r.below(3) } else if pick == 2 { r.below(200) } else { r.below(2000) }
+    return cpu_of(k)
+}
+
+// How long the host's thread waits in a call: mostly not at all, now and then up to 3 ms, and
+// rarely up to 61 ms, past the backstop of some budgets.
+fn draw_stall(r: mut Random) -> u64 {
+    let pick = r.below(10)
+    let k = if pick == 0 { r.below(3000) } else if pick == 1 { r.below(60000) } else { 0u64 }
+    return k * GRAIN
+}
+
+// A gap between calls: up to 0.1 ms, or near `CPU_READ_NS`.
+fn draw_gap(r: mut Random) -> u64 {
+    let k = if r.coin() { r.below(100) } else { CPU_READ_NS / GRAIN - 1 + r.below(3) }
+    return k * GRAIN
+}
+
+// A random tick of `calls` calls on the tick budget, with host work and worldgen calls between them
+// where `work`, and waits.
+fn random_tick(r: mut Random, calls: u64, work: bool) -> List<Step> {
+    var steps = List<Step>()
+    var n = 0u64
+    while n < calls {
+        if work and r.chance(0.6) { steps.push(Step.Work(draw_gap(mut r))) }
+        if r.chance(0.2) { steps.push(Step.Wait(draw_gap(mut r))) }
+        if work and r.chance(0.15) { steps.push(Step.Gen(draw_cpu(mut r), draw_stall(mut r))) }
+        steps.push(Step.Tick(draw_cpu(mut r), draw_stall(mut r)))
+        n += 1
+    }
+    return steps
+}
+
+// Checks a tick with host work: the CPU charge faults no call the wall charge doesn't, at or
+// before it, and every call exact CPU time faults, at or before it; and a worldgen call likewise,
+// each on its own.
+fn check_work(g: mut Guard, cells: Cells, steps: List<Step>, ms: i32, what: String) {
+    let limit = u64.wrap(ms) * 1000000
+    let (first, gens) = run_tick(mut g, cells, steps, ms, what)
+    let by_wall = first_over(steps, limit, true)
+    let by_cpu = first_over(steps, limit, false)
+    if let k = first {
+        let w = by_wall else panic("{what}: call {k} faulted, where the wall charge faults none")
+        assert(w <= k, "{what}: call {k} faulted, where the wall charge faults call {w}")
+    }
+    if let k = by_cpu {
+        let c = first else panic("{what}: no call faulted, where exact CPU time faults call {k}")
+        assert(c <= k, "{what}: call {c} faulted, where exact CPU time faults call {k}")
+    }
+    let gen_limit = u64.wrap(GEN_MS) * 1000000
+    var j = 0usize
+    for s in steps {
+        if let Step.Gen(cpu, stall) = s {
+            assert(not gens[j] or cpu + stall > gen_limit, "{what}: worldgen call {j} faulted in {cpu + stall} ns")
+            assert(gens[j] or cpu <= gen_limit, "{what}: worldgen call {j} took {cpu} ns of CPU time and didn't fault")
+            j += 1
+        }
+    }
+}
+
+// Checks a tick with no host work, where a group of calls' CPU time is theirs alone: the CPU charge
+// faults just the call that exact CPU time or the backstop does first.
+fn check_exact(g: mut Guard, cells: Cells, steps: List<Step>, ms: i32, what: String) -> usize? {
+    let limit = u64.wrap(ms) * 1000000
+    let (first, _) = run_tick(mut g, cells, steps, ms, what)
+    let want = earlier(first_over(steps, limit, false), first_over(steps, backstop_ns(limit), true))
+    assert(first == want, "{what}: the first fault is call {first}, not {want}")
+    return first
+}
+
+// `n` times `steps`.
+fn times(n: usize, steps: List<Step>) -> List<Step> {
+    var out = List<Step>()
+    for _ in 0..n { out.extend(steps.copy()) }
+    return out
+}
+
+// A tick of 10 ms whose calls are held up past it on the wall clock, but not past the backstop:
+// nothing faults, where the wall clock faults a call.
+fn unfaulted(g: mut Guard, cells: Cells, steps: List<Step>, what: String) {
+    assert(first_over(steps, 10000000, true) != none, "{what}: the wall clock faults no call")
+    let at = check_exact(mut g, cells, steps, 10, what)
+    assert(at == none, "{what}: a call faulted")
+}
+
+// The cases CAL-1967 names.
+fn cases(g: mut Guard, cells: Cells) {
+    // Host work just short of `CPU_READ_NS` before each call, so each begins from the last reading,
+    // taken before the work: capped at its wall time, a call isn't charged the work, so on 50 ms the
+    // 50th of calls just over `CPU_READ_NS` faults, as on the wall clock. Charged the work, the 26th
+    // would.
+    let gaps = times(100, [Step.Work((CPU_READ_NS / GRAIN - 1) * GRAIN), Step.Tick(cpu_of(CPU_READ_NS / GRAIN + 1), 0)])
+    let (gapped, _) = run_tick(mut g, cells, gaps, 50, "host work")
+    assert(gapped == some(49usize) and first_over(gaps, 50000000, true) == some(49usize), "host work: the first fault is call {gapped}")
+    // Calls back to back just under and just over `CPU_READ_NS`, on 20 ms.
+    for k in [CPU_READ_NS / GRAIN, CPU_READ_NS / GRAIN + 1] {
+        let near = times(60, [Step.Tick(cpu_of(k), 0)])
+        let at = check_exact(mut g, cells, near, 20, "{cpu_of(k)} ns calls")
+        assert(at == some(usize.wrap(20000000 / cpu_of(k))), "{cpu_of(k)} ns calls: the first fault is call {at}")
+    }
+    // One stall of 40 ms in a tick of 10 ms, and 100 calls of 20 us each held up 0.3 ms: under the
+    // backstop of 50 ms, nothing faults, where the wall clock would.
+    let long: List<Step> = [Step.Tick(cpu_of(1), 39062 * GRAIN)]
+    unfaulted(mut g, cells, long, "a long stall")
+    unfaulted(mut g, cells, times(100, [Step.Tick(cpu_of(19), 293 * GRAIN)]), "short stalls")
+    // Past the backstop, a call is over: one stall of 60 ms, and the 157th of 200 short ones.
+    let past = check_exact(mut g, cells, times(200, [Step.Tick(cpu_of(19), 293 * GRAIN)]), 10, "short stalls past the backstop")
+    assert(past == some(156usize), "short stalls past the backstop: the first fault is call {past}")
+    new_tick(mut g, 10)
+    let held = call(mut g, Budget.Tick, cpu_of(1), 58594 * GRAIN)
+    let f = held.fault else panic("a 60 ms stall didn't fault")
+    assert(f.message.contains("on the wall clock"), "a 60 ms stall: {f.message}")
+    // A worldgen call on 10 ms is judged on its own CPU time, and its wall time past the backstop.
+    let gen_stall = call(mut g, Budget.Worldgen, cpu_of(1), 39062 * GRAIN)
+    assert(gen_stall.fault == none, "a worldgen call held up 40 ms faulted")
+    let gen_busy = call(mut g, Budget.Worldgen, cpu_of(9766), 0)
+    assert(gen_busy.fault != none, "a worldgen call of {cpu_of(9766)} ns of CPU time didn't fault")
+    let gen_held = call(mut g, Budget.Worldgen, cpu_of(1), 58594 * GRAIN)
+    let gf = gen_held.fault else panic("a worldgen call held up 60 ms didn't fault")
+    assert(gf.message.contains("on the wall clock"), "a worldgen call held up 60 ms: {gf.message}")
+    // A call for a client held up 5 ms spends its CPU time of its client's part, a quarter of
+    // 10 ms, which the wall time would have used up; one of 2.5 ms of CPU time uses it up.
+    new_tick(mut g, 10)
+    g.client = 7
+    let flooded = call(mut g, Budget.Client, cpu_of(1), 4883 * GRAIN)
+    assert(flooded.fault == none and not g.client_over(7), "a client's call held up 5 ms spent its client's part")
+    let busy = call(mut g, Budget.Client, cpu_of(2442), 0)
+    assert(busy.fault == none and g.client_over(7), "a client's call of {cpu_of(2442)} ns of CPU time left its client within its part")
+}
+
+// Random ticks on budgets of 1, 2 and 5 ms, from fixed seeds, with host work and without.
+fn random(g: mut Guard, cells: Cells) {
+    let budgets: List<i32> = [1, 2, 5]
+    var r = Random.new(1967)
+    for t in 0..3000 {
+        let ms = budgets[r.index(budgets.len())]
+        let calls = 1 + r.below(room(ms, 48))
+        let steps = random_tick(mut r, calls, t % 3 != 2)
+        let what = "tick {t} on {ms} ms"
+        if t % 3 != 2 { check_work(mut g, cells, steps, ms, what) } else { _ = check_exact(mut g, cells, steps, ms, what) }
+    }
+}
+
+pub fn main() {
+    let scratch = temp_dir()!
+    // Fault reports go under a file, so none is written.
+    write_text(join(scratch.copy(), "file"), String())!
+    var g = Guard.new(String("clocked"), Budgets { tick_ms: 5, worldgen_ms: GEN_MS, heap_mb: 1 }, i32.MAX, 1)!
+    g.reports = join(scratch.copy(), "file/reports")
+    let cells = Cells.new()
+    g.call_clock = CallClock.set_at(cells.at).marked(cells.mark)
+    cases(mut g, cells)
+    random(mut g, cells)
+    remove_dir_all(scratch)!
+    println("ok")
+}

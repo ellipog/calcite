@@ -3,7 +3,8 @@
 /// time left to be asked, the fault window, and WASM calls the clock stopped, `mob_ai` ones too,
 /// native and WASM, on a machine of any speed. A recording with no plugin keeps no such record, and one made
 /// before there was one replays its calls on its own clock, as it did. What the clock decided of
-/// one call never carries over to the next, on the tape or in a `mob_ai` call's own record.
+/// one call never carries over to the next, on the tape or in a `mob_ai` call's own record. A
+/// call isn't charged for the host's thread held up inside it, up to the backstop (CAL-1967).
 module test.plugin_clock_replay
 
 import java.uuid.{Uuid as PlayerId}
@@ -742,6 +743,34 @@ fn stall(host: mut PluginHost, staller: usize, name: str) {
     assert(f.kind == FaultKind.OverBudget, "{name}: the slow task: {f.kind.name()} after {f.micros} us")
 }
 
+// The host's thread held up inside the staller's calls, as a loaded machine's waits to run, by a
+// sleep in each `server_tick` it asks for, on a tick budget of 20 ms: a call's CPU time leaves the
+// sleep out, so a stall its wall time is past the budget for isn't at fault, 30 ms of it in one
+// call or three 10 ms ones in a tick, where the wall clock would have faulted both. A stall past the
+// backstop of 80 ms is, whatever its CPU time, natively or on WASM, whose clock stops it once the
+// stall ends (CAL-1967).
+fn held_up(run: String, fixtures: String, wasm: String?) {
+    let name = if wasm == none { "held-native" } else { "held-wasm" }
+    var host = scene_host(run, fixtures, String("stall"), name, wasm, 20, 1000, 60, false)
+    let staller = host.find("staller")!
+    host.new_tick()
+    host.bindings.stall_ns = 30000000
+    let long = host.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
+    assert(long.status != none and long.fault == none, "{name}: a 30 ms stall in one call: {long.fault}")
+    host.new_tick()
+    host.bindings.stall_ns = 10000000
+    for i in 0..3 {
+        let short = host.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
+        assert(short.status != none and short.fault == none, "{name}: call {i} of three with 10 ms stalls in a tick: {short.fault}")
+    }
+    host.new_tick()
+    host.bindings.stall_ns = 200000000
+    let held = host.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
+    let f = held.fault else panic("{name}: a 200 ms stall, past the backstop, didn't fault")
+    assert(f.kind == FaultKind.OverBudget or (wasm != none and f.kind == FaultKind.OutOfFuel), "{name}: a 200 ms stall: {f.kind.name()}, {f.message}")
+    host.shutdown()
+}
+
 // A `mob_ai` call by `plugin`, and the verdict its own record takes, as the server's does. The
 // server takes the clock before each one as well; this doesn't, so the call itself must clear it.
 fn mob_once(host: mut PluginHost, plugin: usize) -> Clocked {
@@ -788,6 +817,7 @@ fn exercise(dir: String, runtime: String) {
     let easy = tight_and_easy(v, run.copy(), fixtures.copy(), wasm)
     old_logs(v, run.copy(), fixtures.copy(), wasm, easy)
     forced_gates(run.copy(), fixtures.copy(), wasm)
+    held_up(run.copy(), fixtures.copy(), wasm)
     if let lib = wasm {
         mob_ai_calls_stop_where_recorded(run.copy(), fixtures.copy(), lib.copy())
         forced_wasm_calls_end_by_fuel(run, fixtures, lib)
