@@ -13,14 +13,17 @@
 /// verified. A call that signs takes the online key and refuses at or past its `not_after`.
 module plugin.directory_store
 
-import directory.blobs.{BlobError, DiskBlobs}
+import directory.blobs.{BlobError, DiskBlobs, MediaCopy, MediaType, file_is, read_checked, temp_suffix, write_whole}
+import directory.media.{Intake, MediaKind}
 import directory.online_key.{OnlineKey}
 import directory.public_blobs.{PublicBlobs}
 import plugin.bundle.{BUNDLE_MAX, read_bundle_bytes}
 import plugin.directory_canonical.{SAFE_INTEGER, canonical, parse_strict}
 import plugin.directory_entry.{entry_problems}
+import plugin.directory_featured.{Shelf, ShelfProblem, Tab, shelves_text}
 import plugin.directory_handover.{ForcedReason, Handover, Owner, handover_document, read_handover}
 import plugin.directory_inspect.{Draft, Inspection, Route, finish_entry}
+import plugin.directory_listing.{long_text}
 import plugin.directory_members.{entry_head, entry_members}
 import plugin.directory_review.{Decision, ReleaseVersion, Review, submission}
 import plugin.directory_sign.{Context, DocType, INDEX_LIFETIME_MAX, INDEX_RELEASES_MAX, INDEX_TEXT_MAX, KEYS_TEXT_MAX, KeySet, TrustedKey, check_signature, lower_hex}
@@ -32,8 +35,17 @@ import std.hash.{sha256}
 import std.json.{Json}
 import std.sqlite.{Database, SqliteError, Value}
 
-/// The catalog format this store reads and writes, as its `PRAGMA user_version`.
-pub const CATALOG_FORMAT: i64 = 2
+/// The catalog format this store reads and writes, as its `PRAGMA user_version`. Format 3 adds
+/// listing images (CAL-1954), and format 4 each review's inspection notes and decision feedback
+/// and the featured shelves (CAL-1955, CAL-2044). A format 2 or 3 catalog is brought to it, a
+/// format at a time, when the store opens it.
+pub const CATALOG_FORMAT: i64 = 4
+
+/// The longest feedback an admin gives with a decision, in characters.
+pub const FEEDBACK_MAX: usize = 4096
+
+/// The most decided reviews one call to `decided` gives.
+pub const DECIDED_MAX: usize = 100
 
 /// The most reviews one call to `pending` gives.
 pub const PAGE_MAX: usize = 500
@@ -53,6 +65,9 @@ pub const INDEX_ISSUED_AHEAD_MAX: i64 = 3600
 
 // SQLITE_CONSTRAINT_UNIQUE: an insert or update another row's unique key already has.
 const UNIQUE_FAILED: i32 = 2067
+
+// The reviews columns `details_at` reads, in its order.
+const DETAIL_COLUMNS: str = "id,release,decision,sha256,size,route,ci,draft,notes,provider,account,staged_at,decided_provider,decided_account,decided_at,feedback,official,published,published_at,revoked_at"
 
 /// The plugin ID is supplied separately. A pin names a release version, which only its parser
 /// makes, so a pin never holds `1.2`, `1+ci` or `1.2.0+ci.7`; an exact pin names the SHA-256
@@ -151,6 +166,34 @@ pub struct Listed {
     pub release: String
     /// When it was published, in Unix seconds.
     pub published: i64
+    /// The plugin ID's approved images: its icon, then its gallery in order (CAL-1954).
+    pub media: List<MediaRow>
+}
+
+/// Everything the catalog keeps about one review that an admin reviews it by (CAL-1955).
+pub struct ReviewDetails {
+    pub review: Review
+    pub size: i64
+    pub route: Route
+    /// Where a CI upload came from, as `CiSource` gives it, without the token's ID.
+    pub ci: Json?
+    /// The inspection's unsigned entry.
+    pub draft: Json
+    /// The inspection's notes for the reviewer (CAL-2044). A review staged before catalog format
+    /// 3 has none.
+    pub notes: List<String>
+    /// The publisher the upload is staged for.
+    pub publisher: Owner
+    pub staged_at: i64
+    /// The admin who decided it, and when, once it's decided.
+    pub decided_by: Owner?
+    pub decided_at: i64?
+    /// The text the admin gave with the decision, or none.
+    pub feedback: String?
+    pub official: bool
+    /// When its entry was signed, once it's published.
+    pub published_at: i64?
+    pub revoked_at: i64?
 }
 
 // Whom an upload is staged for, or why it isn't, in the uploader's language.
@@ -207,6 +250,15 @@ fn prepare(db: Database) ! StoreError {
     let version = try db.query_one("PRAGMA user_version") else fail StoreError.InvalidRecord
     let format = version[0].as_int() else fail StoreError.InvalidRecord
     if format == CATALOG_FORMAT {
+        return
+    }
+    if format == 2 or format == 3 {
+        // A format at a time, each in one transaction, so a catalog is always one format: one
+        // stopped between two is brought the rest of the way when it next opens.
+        if format == 2 {
+            try add_media(db)
+        }
+        try add_review_details(db)
         return
     }
     if format != 0 {
@@ -306,6 +358,76 @@ fn prepare(db: Database) ! StoreError {
         PRAGMA user_version = 2;
         COMMIT;
         "#)
+    try add_media(db)
+    try add_review_details(db)
+}
+
+// Format 2 to 3: listing images (CAL-1954). listing_media: each image of each plugin ID, `type`
+// being its file's type, `position` its place in the gallery, `token` the unguessable part of its
+// preview address while it waits for review, `provider` and `account` its uploader, and `reason`
+// why it was rejected or taken down. A row is kept when it's rejected or taken down, so its
+// owner sees why, until the owner removes it. media_blocklist: images taken down, by the SHA-256
+// of the file served and of the file uploaded, never taken again.
+fn add_media(db: Database) ! StoreError {
+    try db.execute_script(#"
+        BEGIN;
+        CREATE TABLE listing_media (
+            id TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            input_sha256 TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK(kind IN ('icon','gallery')),
+            type TEXT NOT NULL CHECK(type IN ('png','jpg')),
+            width INTEGER NOT NULL CHECK(width > 0),
+            height INTEGER NOT NULL CHECK(height > 0),
+            size INTEGER NOT NULL CHECK(size > 0),
+            alt TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','approved','rejected','taken_down')),
+            token TEXT NOT NULL UNIQUE,
+            provider TEXT NOT NULL,
+            account TEXT NOT NULL,
+            staged_at INTEGER NOT NULL,
+            decided_provider TEXT,
+            decided_account TEXT,
+            decided_at INTEGER,
+            reason TEXT,
+            PRIMARY KEY (id, sha256)
+        );
+        CREATE INDEX listing_media_by_sha ON listing_media(sha256);
+        CREATE UNIQUE INDEX one_pending_icon ON listing_media(id) WHERE kind = 'icon' AND state = 'pending';
+        CREATE UNIQUE INDEX one_approved_icon ON listing_media(id) WHERE kind = 'icon' AND state = 'approved';
+        CREATE TABLE media_blocklist (
+            sha256 TEXT PRIMARY KEY NOT NULL,
+            reason TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            account TEXT NOT NULL,
+            at INTEGER NOT NULL
+        );
+        PRAGMA user_version = 3;
+        COMMIT;
+        "#)
+}
+
+// Format 3 to 4: review details and featured shelves (CAL-1955, CAL-2044). In reviews, `notes`
+// are the inspection's notes for the reviewer, as a JSON array of strings, and `feedback` the
+// text the admin gave with the decision, or none. Reviews staged before have no notes kept, and
+// none is the store's record of that. featured: the featured shelves an admin set last, as
+// `directory_featured` checked them, and who set them when.
+fn add_review_details(db: Database) ! StoreError {
+    try db.execute_script(#"
+        BEGIN;
+        ALTER TABLE reviews ADD COLUMN notes TEXT NOT NULL DEFAULT '[]';
+        ALTER TABLE reviews ADD COLUMN feedback TEXT;
+        CREATE TABLE featured (
+            one INTEGER PRIMARY KEY NOT NULL CHECK(one = 1),
+            shelves TEXT NOT NULL,
+            set_provider TEXT NOT NULL,
+            set_account TEXT NOT NULL,
+            set_at INTEGER NOT NULL
+        );
+        PRAGMA user_version = 4;
+        COMMIT;
+        "#)
 }
 
 /// Published bytes and the identity they were checked against.
@@ -323,9 +445,10 @@ pub struct DirectoryStore {
 
 fn writer(root: String) -> (FileLock, Database) ! StoreError {
     try make_dir_all(root.copy())
-    let dir = "{root}/staging"
-    try make_dir_all(dir.copy())
-    if try kind(dir) != some(Kind.Dir) { fail StoreError.Files(FsError.BadPath) }
+    for dir in ["{root}/staging", "{root}/staging/media"] {
+        try make_dir_all(dir.copy())
+        if try kind(dir) != some(Kind.Dir) { fail StoreError.Files(FsError.BadPath) }
+    }
     let lock = try try_lock("{root}/writer.lock", []) else fail StoreError.Files(FsError.Exists)
     let db = match open_catalog(root) {
         ok(connection) => connection,
@@ -347,7 +470,9 @@ fn owner_values(o: Owner) -> List<Value> {
     return [Value.Text(o.provider.copy()), Value.Text(o.account.copy())]
 }
 
-fn route_name(route: Route) -> str {
+/// The name an upload's route has in the catalog and the admin API: `manual`, `byo_ci` or
+/// `verified_ci`.
+pub fn route_name(route: Route) -> str {
     return match route {
         Route.Manual => "manual",
         Route.Ci => "byo_ci",
@@ -487,7 +612,8 @@ impl DirectoryStore {
     ///
     /// The ID's owner may restage bytes another account left pending, or bytes approved for an
     /// owner the ID moved from whose entry isn't signed or revoked yet, and the review becomes
-    /// theirs. Restaging identical bytes repairs staging without resetting a decision.
+    /// theirs, without the feedback the decision gave the account before. Restaging identical
+    /// bytes repairs staging without resetting a decision.
     pub fn stage(self, inspected: Inspection, bytes: own List<u8>, uploader: Owner, ci: CiSource?, now: i64, loc: Locale) -> Staged ! StoreError {
         if uploader.problem() != none {
             return Staged.Refused([directory_upload_not_publisher(loc)])
@@ -514,9 +640,10 @@ impl DirectoryStore {
             err(_) => fail StoreError.InvalidRecord,
         }
         let ci_json = if let c = ci { Value.Text(try ci_text(c.copy())) } else { Value.Null }
+        let notes = try notes_text(inspected.notes.copy())
         try self.write_incoming(bytes)
         try self.db.begin()
-        let staged = match self.stage_incoming(draft.key, draft.size, text, route, ci, ci_json, uploader, now, loc) {
+        let staged = match self.stage_incoming(draft.key, draft.size, text, notes, route, ci, ci_json, uploader, now, loc) {
             ok(s) => s,
             err(e) => {
                 try self.end()
@@ -533,7 +660,7 @@ impl DirectoryStore {
 
     // In a transaction, with the upload in staging/incoming: uses up a CI upload's token, then
     // keeps the upload and its review, or removes it and says why not.
-    fn stage_incoming(self, key: Review, size: u64, draft: String, route: Route, ci: CiSource?, ci_json: own Value, uploader: Owner, now: i64, loc: Locale) -> Staged ! StoreError {
+    fn stage_incoming(self, key: Review, size: u64, draft: String, notes: String, route: Route, ci: CiSource?, ci_json: own Value, uploader: Owner, now: i64, loc: Locale) -> Staged ! StoreError {
         if let c = ci {
             _ = try self.db.execute("DELETE FROM ci_tokens WHERE replay_until < ?", [Value.Int(now)])
             let fresh = try self.db.execute("INSERT INTO ci_tokens(token_id,replay_until) VALUES(?,?) ON CONFLICT(token_id) DO NOTHING",
@@ -552,15 +679,16 @@ impl DirectoryStore {
         }
         try self.keep(key.sha256.copy())
         _ = try self.db.execute(#"
-            INSERT INTO reviews(sha256,id,release,provider,account,size,route,ci,draft,staged_at) VALUES(?,?,?,?,?,?,?,?,?,?)
+            INSERT INTO reviews(sha256,id,release,provider,account,size,route,ci,draft,staged_at,notes) VALUES(?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(sha256) DO UPDATE SET provider=excluded.provider,account=excluded.account,route=excluded.route,
-                ci=excluded.ci,staged_at=excluded.staged_at
+                ci=excluded.ci,staged_at=excluded.staged_at,notes=excluded.notes,
+                feedback=CASE WHEN provider<>excluded.provider OR account<>excluded.account THEN NULL ELSE feedback END
             WHERE decision='pending' OR (decision='approved' AND entry IS NULL AND revoked_at IS NULL
                 AND (provider<>excluded.provider OR account<>excluded.account))
             "#,
             [Value.Text(key.sha256.copy()), Value.Text(key.id.copy()), Value.Text(key.version.copy()),
                 Value.Text(publisher.provider.copy()), Value.Text(publisher.account.copy()), Value.Int(i64.wrap(size)),
-                Value.Text(String(route_name(route))), ci_json, Value.Text(draft.copy()), Value.Int(now)])
+                Value.Text(String(route_name(route))), ci_json, Value.Text(draft.copy()), Value.Int(now), Value.Text(notes.copy())])
         let saved = try self.review(key.sha256.copy()) else fail StoreError.InvalidRecord
         if not saved.matches(key) { fail StoreError.InvalidRecord }
         return Staged.Accepted(saved)
@@ -668,6 +796,84 @@ impl DirectoryStore {
         return out
     }
 
+    /// Everything the catalog keeps about the review of `digest`, as an admin reviews it, or none
+    /// when there's no such review (CAL-1955).
+    pub fn details(self, digest: String) -> ReviewDetails? ! StoreError {
+        if not digest_ok(digest.copy()) { return none }
+        let row = try self.db.query_one("SELECT {DETAIL_COLUMNS} FROM reviews WHERE sha256=?", [Value.Text(digest.copy())]) else return none
+        return some(try details_at(row))
+    }
+
+    /// As `pending`, with each review's details: the admins' queue.
+    pub fn queue(self, after: String?, limit: usize) -> List<ReviewDetails> ! StoreError {
+        let from = if let a = after { Value.Text(a.copy()) } else { Value.Null }
+        let rows = try self.db.query("SELECT {DETAIL_COLUMNS} FROM reviews WHERE decision='pending' AND (?1 IS NULL OR sha256 > ?1) ORDER BY sha256 LIMIT ?2",
+            [from, Value.Int(i64.wrap(u64(limit.min(PAGE_MAX))))])
+        var out: List<ReviewDetails> = []
+        for row in rows {
+            out.push(try details_at(row))
+        }
+        return out
+    }
+
+    /// The last `limit`, at most `DECIDED_MAX`, reviews decided, newest decision first.
+    pub fn decided(self, limit: usize) -> List<ReviewDetails> ! StoreError {
+        let rows = try self.db.query("SELECT {DETAIL_COLUMNS} FROM reviews WHERE decision<>'pending' ORDER BY decided_at DESC, sha256 LIMIT ?",
+            [Value.Int(i64.wrap(u64(limit.min(DECIDED_MAX))))])
+        var out: List<ReviewDetails> = []
+        for row in rows {
+            out.push(try details_at(row))
+        }
+        return out
+    }
+
+    /// How many releases of the plugin ID are published, revoked since or not.
+    pub fn published_count(self, id: String) -> i64 ! StoreError {
+        let row = try self.db.query_one("SELECT count(*) FROM reviews WHERE id=? AND published=1", [Value.Text(id.copy())]) else fail StoreError.InvalidRecord
+        return row[0].as_int() ?? 0
+    }
+
+    /// The featured shelves an admin set last, as `shelves_text` gives them, or none before any.
+    pub fn featured(self) -> String? ! StoreError {
+        let row = try self.db.query_one("SELECT shelves FROM featured WHERE one=1") else return none
+        let text = row[0].as_text() else fail StoreError.InvalidRecord
+        return some(text)
+    }
+
+    /// Sets the featured shelves to `shelves`, which `shelves_of` read, on `admin`'s say at `now`.
+    /// Trusted input only: the caller checked `admin` is an admin. Refused, with nothing changed,
+    /// when a shelf names a plugin ID that isn't listed now, or is listed on the other tab: a Mod
+    /// Port goes on the ports tab, any other plugin on the plugins tab. Fails with `InvalidRecord`
+    /// when `admin` isn't an account.
+    pub fn set_featured(self, shelves: List<Shelf>, admin: Owner, now: i64) -> ShelfProblem? ! StoreError {
+        if admin.problem() != none {
+            fail StoreError.InvalidRecord
+        }
+        var n: usize = 0
+        for s in shelves {
+            n += 1
+            for id in s.items {
+                let listed = try self.listing(id.copy())
+                if listed.is_empty() {
+                    return some(ShelfProblem.Unlisted(n, id.copy()))
+                }
+                let port = listed[0].entry.get(String("port")) != none
+                if port != (s.tab == Tab.Ports) {
+                    return some(ShelfProblem.Unlisted(n, id.copy()))
+                }
+            }
+        }
+        var values = [Value.Text(shelves_text(shelves))].to_list()
+        values.extend(owner_values(admin.copy()))
+        values.push(Value.Int(now))
+        _ = try self.db.execute(#"
+            INSERT INTO featured(one,shelves,set_provider,set_account,set_at) VALUES(1,?,?,?,?)
+            ON CONFLICT(one) DO UPDATE SET shelves=excluded.shelves,set_provider=excluded.set_provider,
+                set_account=excluded.set_account,set_at=excluded.set_at
+            "#, values)
+        return none
+    }
+
     /// The plugin ID's owner, or none before its first approval.
     pub fn owner(self, id: String) -> Owner? ! StoreError {
         let row = try self.db.query_one("SELECT provider,account FROM owners WHERE id=?", [Value.Text(id.copy())]) else return none
@@ -682,24 +888,35 @@ impl DirectoryStore {
     /// approval makes that publisher its owner, in the same transaction. `official` confirms a
     /// port official, and changes nothing but on the approval of a port.
     pub fn decide(self, key: Review, decision: Decision, official: bool, admin: Owner, now: i64) -> bool ! StoreError {
-        if admin.problem() != none {
+        return try self.decide_with_feedback(key, decision, official, String(), admin, now)
+    }
+
+    /// As `decide`, keeping `feedback` with the decision for the uploader and the admins, with
+    /// each CR LF as LF, or none when it's empty (CAL-1955). Also changes nothing when
+    /// `feedback_problem` finds one.
+    pub fn decide_with_feedback(self, key: Review, decision: Decision, official: bool, feedback: String, admin: Owner, now: i64) -> bool ! StoreError {
+        if admin.problem() != none or decision == Decision.Pending {
             return false
         }
-        if decision == Decision.Pending {
-            return false
+        var said = Value.Null
+        if not feedback.is_empty() {
+            said = match long_text(feedback.copy(), FEEDBACK_MAX) {
+                ok(t) => Value.Text(t),
+                err(_) => return false,
+            }
         }
         if decision == Decision.Rejected {
             if official { return false }
             let changed = try self.db.execute(#"
-                UPDATE reviews SET decision='rejected',decided_provider=?,decided_account=?,decided_at=?
+                UPDATE reviews SET decision='rejected',decided_provider=?,decided_account=?,decided_at=?,feedback=?
                 WHERE sha256=? AND id=? AND release=? AND decision='pending'
                 "#,
-                [Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()), Value.Int(now),
+                [Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()), Value.Int(now), said,
                     Value.Text(key.sha256.copy()), Value.Text(key.id.copy()), Value.Text(key.version.copy())])
             return changed == 1
         }
         try self.db.begin()
-        let approved = match self.approve(key, official, admin, now) {
+        let approved = match self.approve(key, official, said, admin, now) {
             ok(done) => done,
             err(e) => {
                 try self.end()
@@ -726,7 +943,7 @@ impl DirectoryStore {
 
     // In a transaction: approves `key` if it's pending and its publisher owns the ID, or nobody
     // does yet and it becomes the owner.
-    fn approve(self, key: Review, official: bool, admin: Owner, now: i64) -> bool ! StoreError {
+    fn approve(self, key: Review, official: bool, feedback: own Value, admin: Owner, now: i64) -> bool ! StoreError {
         let row = try self.db.query_one("SELECT provider,account,draft FROM reviews WHERE sha256=? AND id=? AND release=? AND decision='pending'",
             [Value.Text(key.sha256.copy()), Value.Text(key.id.copy()), Value.Text(key.version.copy())]) else return false
         let publisher = owner_at(row, 0) else fail StoreError.InvalidRecord
@@ -749,11 +966,11 @@ impl DirectoryStore {
         // one_approved_release is the only check on a second digest of an ID and release
         // version, so two approvals can't both pass it.
         return match self.db.execute(#"
-            UPDATE reviews SET decision='approved',official=?,decided_provider=?,decided_account=?,decided_at=?
+            UPDATE reviews SET decision='approved',official=?,decided_provider=?,decided_account=?,decided_at=?,feedback=?
             WHERE sha256=? AND decision='pending'
             "#,
             [Value.Int(if official { 1 } else { 0 }), Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()),
-                Value.Int(now), Value.Text(key.sha256.copy())]) {
+                Value.Int(now), feedback, Value.Text(key.sha256.copy())]) {
             ok(changed) => changed == 1,
             err(e) => {
                 if e.code == UNIQUE_FAILED { return false }
@@ -1300,7 +1517,7 @@ impl DirectoryStore {
             AND r.publication_order = (SELECT max(publication_order) FROM reviews WHERE id = r.id AND published=1 AND revoked_at IS NULL)
             ORDER BY r.id LIMIT ?2
             "#, [from, Value.Int(i64.wrap(u64(limit.min(LISTINGS_MAX))))])
-        return try listed_rows(rows)
+        return try self.with_media(try listed_rows(rows))
     }
 
     /// The plugin ID's published releases not revoked, newest first in publication order.
@@ -1309,7 +1526,7 @@ impl DirectoryStore {
             SELECT r.entry,r.publication_order,o.provider,o.account,r.id,r.release,r.published_at FROM reviews r JOIN owners o ON o.id = r.id
             WHERE r.id=? AND r.published=1 AND r.revoked_at IS NULL ORDER BY r.publication_order DESC
             "#, [Value.Text(id.copy())])
-        return try listed_rows(rows)
+        return try self.with_media(try listed_rows(rows))
     }
 
     /// Last publication for this ID.
@@ -1397,6 +1614,91 @@ fn review_at(row: List<Value>, digest: String) -> Review ! StoreError {
     return Review { id: id, version: version, sha256: digest.copy(), decision: decision }
 }
 
+// The review in `row`, read with DETAIL_COLUMNS.
+fn details_at(row: List<Value>) -> ReviewDetails ! StoreError {
+    let digest = row[3].as_text() else fail StoreError.InvalidRecord
+    let review = try review_at(row, digest)
+    let size = row[4].as_int() else fail StoreError.InvalidRecord
+    let route_text = row[5].as_text() else fail StoreError.InvalidRecord
+    let route = route_named(route_text) else fail StoreError.InvalidRecord
+    var ci: Json? = none
+    if let text = row[6].as_text() {
+        let Json.Object(m) = try json_record(text) else fail StoreError.InvalidRecord
+        var shown = LinkedMap<String, Json>()
+        for (k, v) in m {
+            if k != "token_id" {
+                shown.insert(k.copy(), v.copy())
+            }
+        }
+        ci = some(Json.Object(shown))
+    }
+    let draft_text = row[7].as_text() else fail StoreError.InvalidRecord
+    let draft = try json_record(draft_text)
+    let kept_notes = row[8].as_text() else fail StoreError.InvalidRecord
+    let publisher = owner_at(row, 9) else fail StoreError.InvalidRecord
+    let staged_at = row[11].as_int() else fail StoreError.InvalidRecord
+    let published_at = if row[17].as_int() == some(1) { row[18].as_int() } else { none }
+    return ReviewDetails {
+        review: review,
+        size: size,
+        route: route,
+        ci: ci,
+        draft: draft,
+        notes: try notes_of(kept_notes),
+        publisher: publisher,
+        staged_at: staged_at,
+        decided_by: owner_at(row, 12),
+        decided_at: row[14].as_int(),
+        feedback: row[15].as_text(),
+        official: row[16].as_int() == some(1),
+        published_at: published_at,
+        revoked_at: row[19].as_int(),
+    }
+}
+
+// The JSON the catalog keeps in `text`.
+fn json_record(text: String) -> Json ! StoreError {
+    return match parse_strict(text) {
+        ok(d) => d,
+        err(_) => fail StoreError.InvalidRecord,
+    }
+}
+
+// An inspection's notes as the catalog keeps them: a canonical JSON array of strings.
+fn notes_text(notes: List<String>) -> String ! StoreError {
+    var items: List<Json> = []
+    for n in notes {
+        items.push(Json.Str(n.copy()))
+    }
+    return match canonical(Json.Array(items)) {
+        ok(t) => t,
+        err(_) => fail StoreError.InvalidRecord,
+    }
+}
+
+// The notes `notes_text` kept as `text`.
+fn notes_of(text: String) -> List<String> ! StoreError {
+    let Json.Array(items) = try json_record(text) else fail StoreError.InvalidRecord
+    var out: List<String> = []
+    for item in items {
+        let s = item.as_str() else fail StoreError.InvalidRecord
+        out.push(s)
+    }
+    return out
+}
+
+/// Why `text` can't be the feedback an admin gives with a decision, in English, or none: as
+/// `long_text` checks text, at most `FEEDBACK_MAX` characters. Empty is no feedback.
+pub fn feedback_problem(text: String) -> String? {
+    if text.is_empty() {
+        return none
+    }
+    return match long_text(text, FEEDBACK_MAX) {
+        ok(_) => none,
+        err(why) => some(why),
+    }
+}
+
 fn listed_rows(rows: List<List<Value>>) -> List<Listed> ! StoreError {
     var out: List<Listed> = []
     for row in rows {
@@ -1410,7 +1712,7 @@ fn listed_rows(rows: List<List<Value>>) -> List<Listed> ! StoreError {
         let id = row[4].as_text() else fail StoreError.InvalidRecord
         let release = row[5].as_text() else fail StoreError.InvalidRecord
         let published = row[6].as_int() else fail StoreError.InvalidRecord
-        out.push(Listed { entry: entry, owner: owner, order: order, id: id, release: release, published: published })
+        out.push(Listed { entry: entry, owner: owner, order: order, id: id, release: release, published: published, media: List<MediaRow>() })
     }
     return out
 }
@@ -1461,5 +1763,410 @@ fn identify(digest: String, bytes: own List<u8>) -> Review? {
     return match read_bundle_bytes("{digest}.calcite", bytes) {
         ok(bundle) => submission(bundle),
         err(_) => none,
+    }
+}
+
+/// A listing image as the catalog keeps it (CAL-1954).
+pub struct MediaRow {
+    pub id: String
+    pub sha256: String
+    pub kind: MediaKind
+    pub ty: MediaType
+    pub width: i64
+    pub height: i64
+    pub size: i64
+    pub alt: String
+    /// Its place in the gallery, lowest first.
+    pub position: i64
+    /// `pending`, `approved`, `rejected` or `taken_down`.
+    pub state: String
+    /// The unguessable part of its preview address, served only while it's pending.
+    pub token: String
+    pub uploader: Owner
+    pub staged_at: i64
+    /// Why it was rejected or taken down.
+    pub reason: String?
+}
+
+/// What came of an image upload.
+pub enum MediaStaged {
+    /// It's staged for review, or was already: its row.
+    Accepted(MediaRow)
+    /// The uploader doesn't own the plugin ID.
+    NotOwner
+    /// It was taken down before.
+    Blocked
+    /// The plugin ID's gallery has this many images already.
+    Full(usize)
+}
+
+const MEDIA_COLUMNS: str = "id,sha256,kind,type,width,height,size,alt,position,state,token,provider,account,staged_at,reason"
+
+fn media_row(row: List<Value>) -> MediaRow ! StoreError {
+    let id = row[0].as_text() else fail StoreError.InvalidRecord
+    let digest = row[1].as_text() else fail StoreError.InvalidRecord
+    let what = MediaKind.of_name(row[2].as_text() ?? String()) else fail StoreError.InvalidRecord
+    let ty = MediaType.of_ext(row[3].as_text() ?? String()) else fail StoreError.InvalidRecord
+    let width = row[4].as_int() else fail StoreError.InvalidRecord
+    let height = row[5].as_int() else fail StoreError.InvalidRecord
+    let size = row[6].as_int() else fail StoreError.InvalidRecord
+    let alt = row[7].as_text() else fail StoreError.InvalidRecord
+    let position = row[8].as_int() else fail StoreError.InvalidRecord
+    let state = row[9].as_text() else fail StoreError.InvalidRecord
+    let token = row[10].as_text() else fail StoreError.InvalidRecord
+    let uploader = owner_at(row, 11) else fail StoreError.InvalidRecord
+    let staged_at = row[13].as_int() else fail StoreError.InvalidRecord
+    return MediaRow {
+        id: id, sha256: digest, kind: what, ty: ty, width: width, height: height, size: size, alt: alt, position: position,
+        state: state, token: token, uploader: uploader, staged_at: staged_at, reason: row[14].as_text(),
+    }
+}
+
+fn media_rows(rows: List<List<Value>>) -> List<MediaRow> ! StoreError {
+    var out: List<MediaRow> = []
+    for row in rows {
+        out.push(try media_row(row))
+    }
+    return out
+}
+
+// The listing images (CAL-1954). An upload is staged in `<root>/staging/media`, private, and an
+// approval hands a copy to the public backend's `media/`. A file stays while a row needs it: the
+// staged one while a row of it is pending, the public one while one is approved, since an image
+// can be on more than one listing of the same owner. A takedown removes both and blocks the
+// image, by the SHA-256 of the file served and of each file it came from, for good.
+impl DirectoryStore {
+    fn staged_media(self, digest: String, ty: MediaType) -> String {
+        return "{self.root}/staging/media/{digest}.{ty.ext()}"
+    }
+
+    fn blocked(self, digest: String) -> bool ! StoreError {
+        return try self.db.query_one("SELECT 1 FROM media_blocklist WHERE sha256=?", [Value.Text(digest.copy())]) != none
+    }
+
+    fn media_at(self, id: String, digest: String) -> MediaRow? ! StoreError {
+        let row = try self.db.query_one("SELECT {MEDIA_COLUMNS} FROM listing_media WHERE id=? AND sha256=?", [Value.Text(id.copy()), Value.Text(digest.copy())]) else return none
+        return some(try media_row(row))
+    }
+
+    /// Stages the image `intake`, uploaded by `uploader` as the plugin ID `id`'s `what` with
+    /// `alt`, for review at `now`, with `token` for its preview address. An image of the ID that's
+    /// pending or approved already is accepted as it is, and one rejected before is staged again.
+    /// A new icon takes the place of one still pending; the approved one stays until the new one
+    /// is approved.
+    ///
+    /// Refused when `uploader` doesn't own the ID, the image or the file it came from was taken
+    /// down, or the gallery has `gallery_max` images pending or approved.
+    pub fn stage_media(self, id: String, what: MediaKind, intake: Intake, alt: String, uploader: Owner, gallery_max: usize, token: String, now: i64) -> MediaStaged ! StoreError {
+        // Ownership first, so only an ID's owner learns whether an image is blocked.
+        if try self.owner(id.copy()) != some(uploader.copy()) {
+            return MediaStaged.NotOwner
+        }
+        if try self.blocked(intake.sha256.copy()) or try self.blocked(intake.input_sha256.copy()) {
+            return MediaStaged.Blocked
+        }
+        if let row = try self.media_at(id.copy(), intake.sha256.copy()) {
+            if row.state == "pending" or row.state == "approved" {
+                return MediaStaged.Accepted(row)
+            }
+        }
+        if what == MediaKind.Gallery {
+            let row = try self.db.query_one("SELECT count(*) FROM listing_media WHERE id=? AND kind='gallery' AND state IN ('pending','approved')", [Value.Text(id.copy())]) else fail StoreError.InvalidRecord
+            let count = row[0].as_int() else fail StoreError.InvalidRecord
+            if count >= i64.wrap(u64(gallery_max)) {
+                return MediaStaged.Full(gallery_max)
+            }
+        }
+        let path = self.staged_media(intake.sha256.copy(), intake.ty)
+        if not try file_is(path.copy(), intake.sha256.copy()) {
+            try write_whole("{path}.{temp_suffix()}.part", path, intake.bytes.copy())
+        }
+        try self.db.begin()
+        let replaced = match self.media_insert(id.copy(), what, intake, alt, uploader, token, now) {
+            ok(r) => r,
+            err(e) => {
+                try self.end()
+                fail e
+            },
+        }
+        if let err(e) = self.db.commit() {
+            try self.end()
+            fail StoreError.Catalog(e)
+        }
+        if let (digest, ty) = replaced {
+            try self.tidy_media(digest, ty, false)
+        }
+        let row = try self.media_at(id, intake.sha256.copy()) else fail StoreError.InvalidRecord
+        return MediaStaged.Accepted(row)
+    }
+
+    // In a transaction: the image's row, in place of a rejected one of it and of a pending icon.
+    // Gives the pending icon it replaced.
+    fn media_insert(self, id: String, what: MediaKind, intake: Intake, alt: String, uploader: Owner, token: String, now: i64) -> (String, MediaType)? ! StoreError {
+        var replaced: (String, MediaType)? = none
+        if what == MediaKind.Icon {
+            if let row = try self.db.query_one("SELECT sha256,type FROM listing_media WHERE id=? AND kind='icon' AND state='pending'", [Value.Text(id.copy())]) {
+                let digest = row[0].as_text() else fail StoreError.InvalidRecord
+                let ty = MediaType.of_ext(row[1].as_text() ?? String()) else fail StoreError.InvalidRecord
+                _ = try self.db.execute("DELETE FROM listing_media WHERE id=? AND sha256=?", [Value.Text(id.copy()), Value.Text(digest.copy())])
+                replaced = some((digest, ty))
+            }
+        }
+        _ = try self.db.execute("DELETE FROM listing_media WHERE id=? AND sha256=?", [Value.Text(id.copy()), Value.Text(intake.sha256.copy())])
+        let position = if what == MediaKind.Icon {
+            0i64
+        } else {
+            let row = try self.db.query_one("SELECT coalesce(max(position),-1)+1 FROM listing_media WHERE id=? AND kind='gallery'", [Value.Text(id.copy())]) else fail StoreError.InvalidRecord
+            row[0].as_int() ?? 0
+        }
+        _ = try self.db.execute(#"
+            INSERT INTO listing_media(id,sha256,input_sha256,kind,type,width,height,size,alt,position,token,provider,account,staged_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            "#, [
+            Value.Text(id.copy()), Value.Text(intake.sha256.copy()), Value.Text(intake.input_sha256.copy()), Value.Text(String(what.name())),
+            Value.Text(String(intake.ty.ext())), Value.Int(i64.wrap(u64(intake.width))), Value.Int(i64.wrap(u64(intake.height))),
+            Value.Int(i64.wrap(u64(intake.bytes.len()))), Value.Text(alt.copy()), Value.Int(position), Value.Text(token.copy()),
+            Value.Text(uploader.provider.copy()), Value.Text(uploader.account.copy()), Value.Int(now),
+        ])
+        return replaced
+    }
+
+    // Removes the files of the image `digest` that no row needs any more: the staged one once no
+    // row of it is pending, and, when it may be public, the public one once none is approved.
+    fn tidy_media(self, digest: String, ty: MediaType, public: bool) ! StoreError {
+        let key = [Value.Text(digest.copy())].to_list()
+        if try self.db.query_one("SELECT 1 FROM listing_media WHERE sha256=? AND state='pending'", key.copy()) == none {
+            let path = self.staged_media(digest.copy(), ty)
+            if try kind(path.copy()) == some(Kind.File) {
+                try remove_file(path)
+            }
+        }
+        if public and try self.db.query_one("SELECT 1 FROM listing_media WHERE sha256=? AND state='approved'", key) == none {
+            try self.public.remove_media(digest, ty)
+        }
+    }
+
+    /// The plugin ID's images, every state, when `owner` owns it: the icons, then the gallery in
+    /// order. None for anyone else.
+    pub fn media_of(self, id: String, owner: Owner) -> List<MediaRow>? ! StoreError {
+        if try self.owner(id.copy()) != some(owner.copy()) {
+            return none
+        }
+        return some(try media_rows(try self.db.query("SELECT {MEDIA_COLUMNS} FROM listing_media WHERE id=? ORDER BY kind='gallery', position, sha256", [Value.Text(id.copy())])))
+    }
+
+    /// Puts the plugin ID's gallery in `order`, which lists each image pending or approved in it
+    /// once, by SHA-256. False, with nothing changed, when `owner` doesn't own the ID, `order`
+    /// lists other images, or the gallery is in that order already.
+    pub fn arrange_media(self, id: String, owner: Owner, order: List<String>) -> bool ! StoreError {
+        if try self.owner(id.copy()) != some(owner.copy()) {
+            return false
+        }
+        let rows = try self.db.query("SELECT sha256 FROM listing_media WHERE id=? AND kind='gallery' AND state IN ('pending','approved') ORDER BY position, sha256", [Value.Text(id.copy())])
+        if rows.len() != order.len() {
+            return false
+        }
+        var same = true
+        var i: usize = 0
+        while i < rows.len() {
+            let current = rows[i][0].as_text() else fail StoreError.InvalidRecord
+            var listed: usize = 0
+            for o in order {
+                if o == current {
+                    listed += 1
+                }
+            }
+            if listed != 1 {
+                return false
+            }
+            if order[i] != current {
+                same = false
+            }
+            i += 1
+        }
+        if same {
+            return false
+        }
+        try self.db.begin()
+        var at: usize = 0
+        while at < order.len() {
+            if let err(e) = self.db.execute("UPDATE listing_media SET position=? WHERE id=? AND sha256=?", [Value.Int(i64.wrap(u64(at))), Value.Text(id.copy()), Value.Text(order[at].copy())]) {
+                try self.end()
+                fail StoreError.Catalog(e)
+            }
+            at += 1
+        }
+        if let err(e) = self.db.commit() {
+            try self.end()
+            fail StoreError.Catalog(e)
+        }
+        return true
+    }
+
+    /// Removes the plugin ID's image `digest` at its owner's say, in any state. A taken-down
+    /// image stays blocked. False when `owner` doesn't own the ID or it has no such image.
+    pub fn remove_media(self, id: String, digest: String, owner: Owner) -> bool ! StoreError {
+        if try self.owner(id.copy()) != some(owner.copy()) {
+            return false
+        }
+        let row = try self.media_at(id.copy(), digest.copy()) else return false
+        _ = try self.db.execute("DELETE FROM listing_media WHERE id=? AND sha256=?", [Value.Text(id.copy()), Value.Text(digest.copy())])
+        try self.tidy_media(digest, row.ty, row.state == "approved")
+        return true
+    }
+
+    /// Up to `limit`, at most `PAGE_MAX`, images pending review, by SHA-256 and plugin ID, after
+    /// the key `<sha256>/<id>` when given.
+    pub fn pending_media(self, after: String?, limit: usize) -> List<MediaRow> ! StoreError {
+        let from = if let a = after { Value.Text(a.copy()) } else { Value.Null }
+        return try media_rows(try self.db.query("SELECT {MEDIA_COLUMNS} FROM listing_media WHERE state='pending' AND (?1 IS NULL OR sha256 || '/' || id > ?1) ORDER BY sha256 || '/' || id LIMIT ?2",
+            [from, Value.Int(i64.wrap(u64(limit.min(PAGE_MAX))))]))
+    }
+
+    /// `admin`'s decision at `now` on the plugin ID's pending image `digest`: approved, or
+    /// rejected for `reason`. An approval hands it to the public backend before the catalog
+    /// shows it, and an approved icon takes the place of the one before. False, with nothing
+    /// changed, when there's no such pending image. Trusted input only: the caller checked
+    /// `admin` is an admin.
+    pub fn decide_media(self, id: String, digest: String, approve: bool, reason: String?, admin: Owner, now: i64) -> bool ! StoreError {
+        if admin.problem() != none {
+            return false
+        }
+        let row = try self.media_at(id.copy(), digest.copy()) else return false
+        if row.state != "pending" {
+            return false
+        }
+        if approve {
+            let staged = self.staged_media(digest.copy(), row.ty)
+            let bytes = try read_checked(staged.copy(), digest.copy(), BUNDLE_MAX) else fail StoreError.Files(FsError.NotFound)
+            // The public backend moves the file it takes, and other rows may still need the
+            // staged one, so it gets a copy.
+            let copy = "{staged}.{temp_suffix()}.take"
+            try write_whole("{copy}.part", copy.copy(), bytes)
+            if let err(e) = self.public.take_media(digest.copy(), row.ty, copy.copy()) {
+                if let ok(some(Kind.File)) = kind(copy.copy()) {
+                    if let err(_) = remove_file(copy) {}
+                }
+                fail StoreError.Blobs(e)
+            }
+        }
+        try self.db.begin()
+        let replaced = match self.media_decided(row, approve, reason, admin, now) {
+            ok(r) => r,
+            err(e) => {
+                try self.end()
+                fail e
+            },
+        }
+        if let err(e) = self.db.commit() {
+            try self.end()
+            fail StoreError.Catalog(e)
+        }
+        try self.tidy_media(digest, row.ty, false)
+        if let (old, ty) = replaced {
+            try self.tidy_media(old, ty, true)
+        }
+        return true
+    }
+
+    // In a transaction: the decision on `row`, and the approved icon an approved icon replaces.
+    fn media_decided(self, row: MediaRow, approve: bool, reason: String?, admin: Owner, now: i64) -> (String, MediaType)? ! StoreError {
+        var replaced: (String, MediaType)? = none
+        if approve and row.kind == MediaKind.Icon {
+            if let old = try self.db.query_one("SELECT sha256,type FROM listing_media WHERE id=? AND kind='icon' AND state='approved'", [Value.Text(row.id.copy())]) {
+                let digest = old[0].as_text() else fail StoreError.InvalidRecord
+                let ty = MediaType.of_ext(old[1].as_text() ?? String()) else fail StoreError.InvalidRecord
+                _ = try self.db.execute("DELETE FROM listing_media WHERE id=? AND sha256=?", [Value.Text(row.id.copy()), Value.Text(digest.copy())])
+                replaced = some((digest, ty))
+            }
+        }
+        let why = if let r = reason { Value.Text(r.copy()) } else { Value.Null }
+        _ = try self.db.execute("UPDATE listing_media SET state=?,decided_provider=?,decided_account=?,decided_at=?,reason=? WHERE id=? AND sha256=? AND state='pending'", [
+            Value.Text(String(if approve { "approved" } else { "rejected" })), Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()),
+            Value.Int(now), why, Value.Text(row.id.copy()), Value.Text(row.sha256.copy()),
+        ])
+        return replaced
+    }
+
+    /// Takes the image `digest` down from every listing at `admin`'s say at `now`, for `reason`:
+    /// each row of it is marked taken down, its files are removed, and it's blocked, with every
+    /// file it came from. False, with nothing changed, when no row of it is left to take down.
+    /// Trusted input only, as `decide_media`.
+    pub fn takedown_media(self, digest: String, reason: String, admin: Owner, now: i64) -> bool ! StoreError {
+        if admin.problem() != none {
+            return false
+        }
+        let rows = try self.db.query("SELECT type,input_sha256 FROM listing_media WHERE sha256=? AND state != 'taken_down'", [Value.Text(digest.copy())])
+        if rows.is_empty() {
+            return false
+        }
+        let ty = MediaType.of_ext(rows[0][0].as_text() ?? String()) else fail StoreError.InvalidRecord
+        try self.db.begin()
+        if let err(e) = self.taken_down(digest.copy(), rows, reason, admin, now) {
+            try self.end()
+            fail e
+        }
+        if let err(e) = self.db.commit() {
+            try self.end()
+            fail StoreError.Catalog(e)
+        }
+        try self.tidy_media(digest.copy(), ty, false)
+        try self.public.remove_media(digest, ty)
+        return true
+    }
+
+    fn taken_down(self, digest: String, rows: List<List<Value>>, reason: String, admin: Owner, now: i64) ! StoreError {
+        var hashes = [digest.copy()].to_list()
+        for row in rows {
+            hashes.push(row[1].as_text() ?? digest.copy())
+        }
+        for h in hashes {
+            _ = try self.db.execute("INSERT INTO media_blocklist(sha256,reason,provider,account,at) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",
+                [Value.Text(h.copy()), Value.Text(reason.copy()), Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()), Value.Int(now)])
+        }
+        _ = try self.db.execute("UPDATE listing_media SET state='taken_down',decided_provider=?,decided_account=?,decided_at=?,reason=? WHERE sha256=? AND state != 'taken_down'",
+            [Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()), Value.Int(now), Value.Text(reason.copy()), Value.Text(digest.copy())])
+    }
+
+    /// Where the image `digest` is served from to anyone, once an approved row of it is on a
+    /// plugin ID with a published release that isn't revoked, and it isn't blocked: none
+    /// otherwise, and when the public backend has nothing under its name.
+    pub fn public_media(self, digest: String, ty: MediaType, limit: u64) -> MediaCopy? ! StoreError {
+        let shown = try self.db.query_one(#"
+            SELECT 1 FROM listing_media m WHERE m.sha256=? AND m.type=? AND m.state='approved'
+            AND EXISTS (SELECT 1 FROM reviews r WHERE r.id = m.id AND r.published = 1 AND r.revoked_at IS NULL)
+            AND NOT EXISTS (SELECT 1 FROM media_blocklist b WHERE b.sha256 = m.sha256)
+            "#, [Value.Text(digest.copy()), Value.Text(String(ty.ext()))])
+        if shown == none {
+            return none
+        }
+        return try self.public.media_copy(digest, ty, limit)
+    }
+
+    /// The staged file of the pending image `digest` whose preview token is `token`, or none.
+    pub fn preview_media(self, token: String, digest: String, ty: MediaType) -> String? ! StoreError {
+        if try self.db.query_one("SELECT 1 FROM listing_media WHERE token=? AND sha256=? AND type=? AND state='pending'",
+            [Value.Text(token.copy()), Value.Text(digest.copy()), Value.Text(String(ty.ext()))]) == none {
+            return none
+        }
+        let path = self.staged_media(digest, ty)
+        return if try kind(path.copy()) == some(Kind.File) { some(path) } else { none }
+    }
+
+    // The plugin ID's approved images, as its listing shows them: its icon, then its gallery in
+    // order.
+    fn shown_media(self, id: String) -> List<MediaRow> ! StoreError {
+        return try media_rows(try self.db.query("SELECT {MEDIA_COLUMNS} FROM listing_media WHERE id=? AND state='approved' ORDER BY kind='gallery', position, sha256", [Value.Text(id.copy())]))
+    }
+
+    // `listed` with each listing's images.
+    fn with_media(self, listed: own List<Listed>) -> List<Listed> ! StoreError {
+        var out = listed
+        var i: usize = 0
+        while i < out.len() {
+            out[i].media = try self.shown_media(out[i].id.copy())
+            i += 1
+        }
+        return out
     }
 }

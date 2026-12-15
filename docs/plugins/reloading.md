@@ -14,7 +14,7 @@ description: Putting a plugin's new version in place on a running server with /c
 3. If that succeeds, the new version takes the old one's place in the load order. Its `@on_reload` function runs with the version it replaced, and players get the new command tree.
 4. Operators are told it reloaded, from which version to which, and how long the swap took, or why it didn't.
 
-If the new version fails to get ready, or its `on_load` fails or faults, the old version runs on as it was: its commands, permission nodes, tasks, events, mob claims and config are put back, and what the new version stored or sent is dropped. Its `on_unload` has run by then, and it isn't loaded again, as when a hot restart fails.
+If the new version fails to get ready, or its `on_load` fails or faults, the old version runs on as it was: its commands, permission nodes, tasks, events, mob claims and config are put back, and what the new version stored, sent or drew is dropped. Its `on_unload` has run by then, and it isn't loaded again, as when a hot restart fails.
 
 ## What the new version keeps
 
@@ -24,9 +24,11 @@ If the new version fails to get ready, or its `on_load` fails or faults, the old
 | Messages waiting for it. | Scheduled tasks. The new version schedules its own. |
 | Its random streams. | Async I/O the old version started, which is cancelled as an unload cancels it. |
 | Its place in the load order, and the mob types it claims again in `on_load`. | Events it subscribed to. The new version subscribes in `on_load`. |
+| The goals it adds again in `on_load` as the old version added them, with the same priority and controls and in the same order. They keep their places in mobs, running or not, and the new version answers their calls. | Goal edits. The new version makes its own in `on_load`. A goal it no longer adds, or adds another way, is taken out of its mobs at the next tick without a `stop` call. |
 | Other plugins' handles to the services it exports again, at a version they asked for. | Its own lookups of other plugins' services. The new version looks them up again. |
+| | Its virtual objects. They're removed from every player once the new version has loaded. |
 
-The config is read again before the new version's `on_load`, so `Config.get` returns what the file holds now.
+The config is read again before the new version's `on_load`, so `Config.get` returns what the file holds now. The defaults the new version writes to it are saved once it takes over, so a version refused after its `on_load` leaves the file as it was.
 
 ```calx
 import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
@@ -70,6 +72,6 @@ Most refusals come before anything of the old version is touched. Content or net
 
 ## Native libraries
 
-A native library can't be unloaded, so each native reload maps a copy of its own, in `cache/plugins/reload/<run>/`. The copy is written beside its name and renamed into place, so a crash leaves no half-written library to map. Old versions stay in memory until the server stops, which is why a native plugin can be reloaded at most 32 times in one run. The next start removes the copies of earlier runs. The host doesn't stop threads a native plugin starts itself: end them in `on_unload`, or they keep running the old version's code.
+A native library can't be unloaded, so each native reload maps a copy of its own, in `cache/plugins/reload/<run>/`. The copy is written beside its name and renamed into place, so a crash leaves no half-written library to map. Each copy is mapped at the end of a tick, as it's put in place, so the library's constructors run there and never off the tick. Old versions stay in memory until the server stops, which is why a native plugin can be reloaded at most 32 times in one run; a version refused once its copy is mapped counts too. A start removes the copies of servers that have stopped, and keeps those of a server still running that shares the cache folder. The host doesn't stop threads a native plugin starts itself: end them in `on_unload`, or they keep running the old version's code.
 
 At start, a loose native library (`plugins/<id>.so`, `.dylib` or `.dll`) is mapped from the plugins folder. Windows doesn't let a mapped file be replaced or removed, so rename it first, to a name that doesn't end in the library's extension, such as `<id>.dll.old`, then put the new version in its place. Bundles and source plugins are mapped from the cache and can be replaced as they are.

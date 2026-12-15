@@ -81,9 +81,9 @@ Un handle de un jugador desconectado que ya se ha visto antes solo funciona con 
 | `player_set_abilities(player, abilities)` | Cambia las habilidades y las envía al cliente. Requiere `player_admin`. | `bad_argument` para flags por encima de 15, volar sin poder volar o una velocidad fuera de 0 a 1. |
 | `player_kick(player, reason)` | Desconecta al jugador con un motivo. | `unsupported`. |
 | `player_transfer(player, server, port)` | Envía al jugador a otro servidor, como hace `/transfer`. El envío queda en cola: cuando vuelve el manejador o callback que hizo la llamada, `"player_transfer"` se dispara como con `/transfer`, y una cancelación descarta el envío. Quien llama ve el resultado en su propio manejador de `"player_transfer"`. Requiere `player_admin`. | `bad_argument` si `server` está vacío o pasa de 32767 bytes, o si el puerto no está entre 1 y 65535. `denied` dentro de un manejador de `"player_transfer"`. `stale_handle` para un jugador que se está yendo. |
-| `player_connection(player)` | La conexión del jugador, para payloads personalizados y paquetes sin procesar. | `unsupported`. |
+| `player_connection(player)` | La conexión del jugador, para [payloads personalizados y paquetes sin procesar](raw-packets.md). En los handlers de `player_login` y `configuration_start`, también la del jugador del evento, que aún no está conectado. | `stale_handle` para un jugador que no está conectado o se está yendo. |
 
-Aún no están en el host: `player_kick`, `player_connection`. Devuelven `unsupported`.
+Aún no están en el host: `player_kick`. Devuelve `unsupported`.
 
 ## Equipos, prefijos y niveles de operador {#teams-prefixes-and-operator-levels}
 

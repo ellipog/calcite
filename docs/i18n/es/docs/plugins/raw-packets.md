@@ -1,11 +1,11 @@
 ---
 title: Paquetes sin procesar y clientes con mods
-description: Cómo leer y reemplazar el handshake, y usar canales de payloads personalizados, tareas de configuración y la reasignación de registros para clientes con mods.
+description: Cómo interceptar los paquetes que envía un cliente, y usar canales de payloads personalizados, tareas de configuración y la reasignación de registros para clientes con mods.
 ---
 
 # Paquetes sin procesar y clientes con mods
 
-Estas llamadas trabajan sobre la conexión de un cliente antes del tick y fuera de él: el handshake, los payloads personalizados, las tareas de configuración que se ejecutan antes de que un jugador entre y los IDs que se envían a un cliente. Los ports de mods de cliente al lado del servidor las usan para detectar un mod, comprobar su versión y sincronizar sus registros. Las llamadas de paquetes sin procesar nombran los paquetes por su número en una versión del protocolo, así que un plugin que las usa queda atado a esa versión. Si no hay nada registrado, la red se comporta exactamente igual que la de vanilla.
+Estas llamadas trabajan sobre la conexión de un cliente antes del tick y fuera de él: los paquetes que envía el cliente, los payloads personalizados, las tareas de configuración que se ejecutan antes de que un jugador entre y los IDs que se envían a un cliente. Los ports de mods de cliente al lado del servidor las usan para detectar un mod, comprobar su versión y sincronizar sus registros. Las llamadas de paquetes sin procesar nombran los paquetes por su número en una versión del protocolo, así que un plugin que las usa queda atado a esa versión. Si no hay nada registrado, la red se comporta exactamente igual que la de vanilla.
 
 ## Ejemplo {#example}
 
@@ -64,7 +64,7 @@ El plugin solicita `modded_clients` en `plugin.toml`, que el operador concede en
 
 ## El ámbito net {#the-net-scope}
 
-Las llamadas de handshake, de tareas de configuración y de payloads personalizados se ejecutan en el ámbito net, con un `NetCtx`, en el hilo de red mientras procesa la conexión. Están fuera de todas las regiones: una llamada cuya referencia no incluye el ámbito net, como cualquier llamada de mundo, de entidad o de inventario, falla con `wrong_scope`. Las búsquedas de jugadores funcionan, sobre los jugadores conectados al inicio del tick.
+Las llamadas de paquetes, de tareas de configuración y de payloads personalizados se ejecutan en el ámbito net, con un `NetCtx`, en el hilo de red mientras procesa la conexión. Están fuera de todas las regiones: una llamada cuya referencia no incluye el ámbito net, como cualquier llamada de mundo, de entidad o de inventario, falla con `wrong_scope`. Las búsquedas de jugadores funcionan, sobre los jugadores conectados al inicio del tick.
 
 En una llamada net, el handle `Connection { raw: 0x0900000000000000 }` indica la conexión a la que corresponde la llamada. Su propio handle activo también funciona. Cualquier otra conexión falla con `stale_handle`.
 
@@ -93,19 +93,46 @@ El host comprueba esa lista al cargar: un plugin cuya lista no incluye 778 se re
 
 ## Interceptar paquetes {#intercepting-packets}
 
-`packet_intercept(state, direction, packet, priority)` se suscribe al cargar a un tipo de paquete en un estado del protocolo y una dirección. Por ahora solo funciona el handshake: `PROTOCOL_STATE_HANDSHAKE`, `DIRECTION_SERVERBOUND` y el paquete 0, cuyo ID es el mismo en todas las versiones. Cualquier otro paquete falla con `unsupported`.
+`packet_intercept(state, direction, packet, priority)` se suscribe al cargar a un tipo de paquete que envía el cliente, en un estado del protocolo: el handshake (`PROTOCOL_STATE_HANDSHAKE` y el paquete 0, cuyo ID es el mismo en todas las versiones), o un paquete hacia el servidor en estado, configuración o juego, por su ID en esta versión del protocolo. El login, donde están los paquetes del inicio de sesión, y los paquetes hacia el cliente fallan con `unsupported`. Algunos paquetes siguen siendo de Calcite:
 
-Cada handshake pasa por todas las intercepciones como una llamada `CALL_KIND_PACKET` en el ámbito net, cuyo objetivo es la suscripción. Se ejecutan por prioridad y después en el orden de carga de los plugins, y cada una ve el handshake tal como lo dejó la anterior. Después Calcite lee el resultado y divide el nombre de host en los bytes NUL, donde los clientes de Forge y NeoForge añaden marcadores como `FML3`. El reenvío moderno de Velocity llega más tarde, en el inicio de sesión, y estas llamadas no lo tocan.
+| Paquetes | Interceptarlos |
+| --- | --- |
+| `finish_configuration` de configuración y `configuration_acknowledged` de juego | Falla con `denied`. Llevan al cliente a otro estado, lo que cambia cómo se lee el resto de lo que envía. |
+| `keep_alive` y `pong` en configuración y juego, y `ping_request` en estado y juego | Solo funciona en `PRIORITY_OBSERVE`, y falla con `denied` en cualquier otra prioridad. El servidor mide la conexión con ellos. |
+
+Cada paquete pasa por todas las intercepciones de su tipo como una llamada `CALL_KIND_PACKET` en el ámbito net, cuyo objetivo es la suscripción. Las llamadas se ejecutan en el hilo de red, en el orden en que el cliente envió sus paquetes, antes de que Calcite lea el paquete, y en el mismo orden sin importar cuántos trabajadores de región tenga el servidor. Se ejecutan por prioridad y después en el orden de carga de los plugins, y cada una ve el paquete tal como lo dejó la anterior. Una cancelación descarta el paquete: Calcite nunca lo lee y ninguna intercepción posterior lo ve. Una intercepción en `PRIORITY_OBSERVE` ve el paquete pero no puede cambiarlo. Lo que envía una llamada sale cuando termina, antes de que Calcite responda al paquete.
+
+Un reemplazo debe leerse como exactamente un paquete de su tipo, tal como lo lee Calcite. Uno que no se lee así se ignora, el paquete sigue como estaba, y el registro del servidor lo indica la primera vez que lo hace cada intercepción. Un paquete de juego que Calcite aún no lee acepta cualquier cuerpo.
+
+Para el handshake, Calcite divide después el nombre de host en los bytes NUL, donde los clientes de Forge y NeoForge añaden marcadores como `FML3`. El reenvío moderno de Velocity llega más tarde, en el inicio de sesión, y estas llamadas no lo tocan.
+
+Las intercepciones usan el presupuesto para clientes del plugin, como toda llamada net. Su tiempo cuenta para lo que puede tardar su cliente en el tick, así que una intercepción lenta hace que los paquetes posteriores de ese cliente esperen a un tick posterior, todavía en el orden en que los envió, y no afecta a los paquetes de los demás clientes.
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
-| `packet_intercept(state, direction, packet, priority)` | Se suscribe a un tipo de paquete, al cargar. Devuelve la suscripción. | `unsupported` para cualquier paquete que no sea el handshake. `bad_argument` para una prioridad más allá de `PRIORITY_OBSERVE`. `wrong_phase` después de la carga. |
-| `handshake_read()` | El cuerpo del handshake, sin su longitud ni su ID: la versión del protocolo, el nombre de host, el puerto y la intención, tal como los escribió el cliente o los dejó la última intercepción. | `wrong_phase` fuera de una llamada de paquete. |
-| `handshake_replace(data)` | Reemplaza el cuerpo del handshake, como hace el reenvío de un proxy. Un cuerpo que no se lee como exactamente un handshake se ignora, igual que cualquier reemplazo en `PRIORITY_OBSERVE`. | `wrong_phase` fuera de una llamada de paquete. `budget_exceeded` cuando los cambios en cola de la llamada pasan de 8 MiB. |
-| `packet_read()` | El cuerpo del paquete interceptado. Para el handshake es lo que da `handshake_read`. | `wrong_phase` fuera de una llamada de paquete. |
-| `packet_replace(data)` | Reemplaza el cuerpo del paquete interceptado. Para el handshake es `handshake_replace`. | Como `handshake_replace`. |
-| `packet_cancel()` | Descarta el paquete interceptado. | `unsupported`. |
-| `packet_send(connection, state, packet, data)` | Envía un paquete que construyó el plugin. | `unsupported`. |
+| `packet_intercept(state, direction, packet, priority)` | Se suscribe a un tipo de paquete, al cargar. Devuelve la suscripción. | `unsupported` para el login y los paquetes hacia el cliente. `bad_argument` para un estado o una dirección que no existe, un ID más allá de los paquetes hacia el servidor del estado, o una prioridad más allá de `PRIORITY_OBSERVE`. `denied` para los paquetes de arriba. `wrong_phase` después de la carga. |
+| `handshake_read()` | El cuerpo del handshake, sin su longitud ni su ID: la versión del protocolo, el nombre de host, el puerto y la intención, tal como los escribió el cliente o los dejó la última intercepción. | `wrong_phase` fuera de una llamada de paquete del handshake. |
+| `handshake_replace(data)` | Reemplaza el cuerpo del handshake, como hace el reenvío de un proxy. Un cuerpo que no se lee como exactamente un handshake se ignora, igual que cualquier reemplazo en `PRIORITY_OBSERVE`. | `wrong_phase` fuera de una llamada de paquete del handshake. `budget_exceeded` cuando los cambios en cola de la llamada pasan de 8 MiB. |
+| `packet_read()` | El cuerpo del paquete interceptado, sin su longitud ni su ID, tal como lo escribió el cliente o lo dejó la última intercepción. | `wrong_phase` fuera de una llamada de paquete. |
+| `packet_replace(data)` | Reemplaza el cuerpo del paquete interceptado. Un cuerpo que no se lee como exactamente un paquete de su tipo se ignora, igual que cualquier reemplazo en `PRIORITY_OBSERVE`. | `wrong_phase` fuera de una llamada de paquete. `budget_exceeded` cuando los cambios en cola de la llamada pasan de 8 MiB. |
+| `packet_cancel()` | Descarta el paquete interceptado. Se ignora en `PRIORITY_OBSERVE`. | `wrong_phase` fuera de una llamada de paquete. `denied` para el handshake. |
+| `packet_send(connection, state, packet, data)` | Envía un paquete que construyó el plugin: ver [Enviar paquetes](#sending-packets). | Ver abajo. |
+
+## Enviar paquetes {#sending-packets}
+
+`packet_send(connection, state, packet, data)` envía al cliente un paquete que construyó el plugin. `packet` es su ID en `state` en esta versión del protocolo, y `data` es su cuerpo, sin su longitud ni su ID. Calcite no lee el cuerpo, así que un cuerpo que el cliente no puede leer desconecta a ese cliente, como cualquier paquete erróneo. Sale igual que los paquetes propios de Calcite, comprimido y cifrado con ellos, y la reasignación de registros de la conexión también se le aplica. Tres partes llegan al cliente tal como se escribieron: las partículas y el sonido de `explode`, el estado de bloque en el `add_entity` de un bloque que cae y los valores de `container_set_data`.
+
+Desde una llamada net, va a la propia conexión de la llamada, en el estado actual de la conexión, cuando la llamada termina, en orden con los payloads personalizados de la llamada. Desde una región o la instancia global, va a una conexión en juego, mediante el handle activo que da `player_connection`. El éxito significa que está en cola: la red lo envía al empezar el siguiente tick, o lo descarta si para entonces la conexión ya no existe o ha salido del juego.
+
+| Falla con | Cuándo |
+| --- | --- |
+| `unsupported` | `state` es login. |
+| `bad_argument` | `state` no tiene ningún paquete hacia el cliente con ese ID (aquí el handshake y el estado no tienen ninguno), o el cuerpo pasa de 1 MiB. |
+| `denied` | El paquete es `bundle_delimiter` o `start_configuration` de juego, o `finish_configuration` de configuración. Cambian cómo lee el cliente lo que sigue, así que solo los envía Calcite. |
+| `wrong_phase` | En una llamada net, `state` no es el estado de la conexión. Desde una región o la instancia global, `state` no es juego. En una llamada de un proveedor de IA de mobs. |
+| `stale_handle` | En una llamada net, otra conexión. Desde una región o la instancia global, el handle de la conexión actual, o un jugador que se ha ido o se está yendo. |
+| `bad_handle` | `connection` no es un handle de conexión. |
+| `budget_exceeded` | Los cambios en cola de la llamada pasan de 8 MiB. |
 
 ## Canales de payloads personalizados {#custom-payload-channels}
 
@@ -120,7 +147,7 @@ Durante el inicio de sesión, un payload que envía el plugin sale como una cons
 | `channel_register(channel, states)` | Registra un canal, al cargar. Un nombre sin espacio de nombres recibe `minecraft:`. Registrar el mismo canal otra vez con los mismos estados no hace nada. | `bad_argument` para un nombre que no es un ID con espacio de nombres, ningún estado, o un estado distinto de inicio de sesión, configuración y juego. `conflict` para el canal de otro plugin, el mismo canal con otros estados, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` y `velocity:player_info`. `wrong_phase` después de la carga. |
 | `custom_payload_send(connection, channel, payload)` | Envía un payload por uno de los canales del plugin. En una llamada net sale cuando la llamada termina. | `bad_argument` por encima de 1 MiB. `not_found` para un canal que ningún plugin registró. `denied` para el canal de otro plugin. En una llamada net, `wrong_phase` para un canal que no está abierto en el estado de la conexión, y `stale_handle` para otra conexión. |
 
-Desde una región o la instancia global, el éxito significa que el payload está en cola. La red lo envía después de la llamada, o lo descarta si la conexión ya no existe, si su estado no es uno en el que el canal está abierto o, en juego, si el cliente no ha anunciado el canal. Esas llamadas necesitan el handle activo de la conexión (el handle de la conexión actual falla allí con `stale_handle`), y todavía nada da uno: `player_connection` devuelve `unsupported` y los eventos de conexión no se disparan. Hasta que lo hagan, envía desde una llamada net.
+Desde una región o la instancia global, el éxito significa que el payload está en cola. La red lo envía después de la llamada, o lo descarta si la conexión ya no existe, si su estado no es uno en el que el canal está abierto o, en juego, si el cliente no ha anunciado el canal. Esas llamadas necesitan el handle activo de la conexión, que `player_connection` da para un jugador conectado. El handle de la conexión actual falla allí con `stale_handle`.
 
 ## Tareas de configuración {#configuration-tasks}
 
@@ -142,7 +169,5 @@ Un cliente cuyos mods añaden entradas de registro puede numerarlas de forma dis
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | Reasigna los IDs de red de un registro para una conexión. Funciona en cualquier llamada net salvo en una llamada de paquete. | `bad_argument` para un registro desconocido, una longitud que no es múltiplo de 8, un ID del servidor que aparece dos veces, dos IDs del servidor asignados a un mismo ID del cliente, un ID del cliente fuera de rango, o un registro basado en datos cuyos pares no intercambian IDs entre sí. Para bloques, también `bad_argument` para un ID que no es un bloque, un bloque distinto del aire asignado al aire (0), o un bloque asignado a uno con un número distinto de estados, salvo que los bloques intercambien IDs en un ciclo. `wrong_phase` en una llamada de paquete. `stale_handle` para otra conexión. |
-
-Aún no están en el host: `packet_cancel`, `packet_send`, `player_connection`. Devuelven `unsupported`.
 
 Referencia (en inglés): [red](../../../../../docs/plugins/api/net.md).

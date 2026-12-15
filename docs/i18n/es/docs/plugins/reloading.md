@@ -14,7 +14,7 @@ description: Poner la nueva versión de un plugin en un servidor en marcha con /
 3. Si sale bien, la nueva versión ocupa el lugar de la antigua en el orden de carga. Su función `@on_reload` se ejecuta con la versión a la que sustituyó, y los jugadores reciben el nuevo árbol de comandos.
 4. Se avisa a los operadores de que se recargó, de qué versión a cuál y cuánto tardó el cambio, o de por qué no se recargó.
 
-Si la nueva versión no llega a estar lista, o su `on_load` falla o da un fallo, la versión antigua sigue como estaba: se le devuelven sus comandos, nodos de permiso, tareas, eventos, reclamos de mobs y configuración, y se descarta lo que la nueva versión guardó o envió. Para entonces su `on_unload` ya se ejecutó, y no se vuelve a cargar, igual que cuando falla un reinicio en caliente.
+Si la nueva versión no llega a estar lista, o su `on_load` falla o da un fallo, la versión antigua sigue como estaba: se le devuelven sus comandos, nodos de permiso, tareas, eventos, reclamos de mobs y configuración, y se descarta lo que la nueva versión guardó o envió, y los números aleatorios que sacó. Para entonces su `on_unload` ya se ejecutó, y no se vuelve a cargar, igual que cuando falla un reinicio en caliente.
 
 ## Qué conserva la nueva versión
 
@@ -24,9 +24,11 @@ Si la nueva versión no llega a estar lista, o su `on_load` falla o da un fallo,
 | Los mensajes que esperan por él. | Las tareas programadas. La nueva versión programa las suyas. |
 | Sus flujos aleatorios. | La E/S asíncrona que inició la versión antigua, que se cancela como la cancela una descarga. |
 | Su lugar en el orden de carga, y los tipos de mob que vuelve a reclamar en `on_load`. | Los eventos a los que se suscribió. La nueva versión se suscribe en `on_load`. |
+| Las metas que vuelve a añadir en `on_load` como las añadió la versión antigua, con la misma prioridad y los mismos controles y en el mismo orden. Conservan su lugar en los mobs, estén en marcha o no, y la nueva versión responde a sus llamadas. | Los cambios de metas. La nueva versión hace los suyos en `on_load`. Una meta que ya no añade, o que añade de otra forma, se quita de sus mobs en el siguiente tick sin una llamada a `stop`. |
 | Los handles que otros plugins tienen de los servicios que vuelve a exportar, en una versión que pidieron. | Sus propias búsquedas de servicios de otros plugins. La nueva versión los vuelve a buscar. |
+| | Sus objetos virtuales. Se quitan a cada jugador en cuanto la nueva versión ha cargado. |
 
-La configuración se vuelve a leer antes del `on_load` de la nueva versión, así que `Config.get` devuelve lo que tiene ahora el archivo.
+La configuración se vuelve a leer antes del `on_load` de la nueva versión, así que `Config.get` devuelve lo que tiene ahora el archivo. Los valores por defecto que la nueva versión escribe en él se guardan cuando toma el relevo, así que una versión rechazada después de su `on_load` deja el archivo como estaba.
 
 ```calx
 import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
@@ -70,6 +72,6 @@ La mayoría de las negativas llegan antes de tocar nada de la versión antigua. 
 
 ## Bibliotecas nativas
 
-Una biblioteca nativa no se puede descargar, así que cada recarga nativa mapea una copia propia, en `cache/plugins/reload/<run>/`. La copia se escribe junto a su nombre y se renombra a su sitio, así que un fallo no deja una biblioteca a medio escribir que mapear. Las versiones antiguas siguen en memoria hasta que el servidor se detiene, por eso un plugin nativo se puede recargar como mucho 32 veces en una ejecución. El siguiente arranque borra las copias de ejecuciones anteriores. El host no detiene los hilos que un plugin nativo inicia por su cuenta: termínalos en `on_unload`, o seguirán ejecutando el código de la versión antigua.
+Una biblioteca nativa no se puede descargar, así que cada recarga nativa mapea una copia propia, en `cache/plugins/reload/<run>/`. La copia se escribe junto a su nombre y se renombra a su sitio, así que un fallo no deja una biblioteca a medio escribir que mapear. Cada copia se mapea al final de un tick, al ponerla en su sitio, así que los constructores de la biblioteca se ejecutan ahí y nunca fuera del tick. Las versiones antiguas siguen en memoria hasta que el servidor se detiene, por eso un plugin nativo se puede recargar como mucho 32 veces en una ejecución; una versión rechazada después de mapear su copia también cuenta. Un arranque borra las copias de los servidores que se detuvieron, y conserva las de un servidor que sigue en marcha y comparte la carpeta de caché. El host no detiene los hilos que un plugin nativo inicia por su cuenta: termínalos en `on_unload`, o seguirán ejecutando el código de la versión antigua.
 
 Al arrancar, una biblioteca nativa suelta (`plugins/<id>.so`, `.dylib` o `.dll`) se mapea desde la carpeta de plugins. Windows no deja reemplazar ni borrar un archivo mapeado, así que primero renómbrala a un nombre que no termine en la extensión de la biblioteca, como `<id>.dll.old`, y luego pon la nueva versión en su lugar. Los paquetes y los plugins de código fuente se mapean desde la caché y se pueden reemplazar tal cual.

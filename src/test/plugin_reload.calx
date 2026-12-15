@@ -14,7 +14,7 @@ import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_PLAYER_JOIN, EVENT_PLAYER_LOGIN, EVE
 import plugin.bundle.{native_ext}
 import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
 import plugin.notices.{why}
-import plugin.reload.{FOLDER, copy_library, prune_copies}
+import plugin.reload.{FOLDER, copy_library, lock_run, prune_copies}
 import plugin.stats.{SLOT_RELOAD}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
@@ -170,11 +170,17 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 // A bank exporting the service `bank.coins` at @VERSION@, which answers with the version's word.
 const BANK: str = #"
 import calcite.{GlobalCtx}
-import calcite.attrs.{export_service, plugin}
+import calcite.attrs.{config, export_service, plugin}
 
 @plugin(id: "bank", version: "@VERSION@")
 pub struct Bank {
+    config: Config
     coins: Coins
+}
+
+@config
+pub struct Config {
+    pub @WORD@_word: String = "@WORD@"
 }
 
 @export_service("bank.coins", version: "@VERSION@")
@@ -626,10 +632,14 @@ fn services(dir: String, fixtures: String, bank_runtime: str, shop_runtime: str)
 
     // A major version, which the shop's lookup doesn't take: refused, and the old version answers
     // on the same handle.
+    // Its config default, written as it loaded, isn't saved (CAL-2052).
+    let config = join(join(plugins.copy(), "bank"), "config.toml")
+    assert(bank_words(config.copy()) == [String("v1"), String("v2")], "before the major version: {bank_words(config.copy())}")
     put_plugin("bank", join(banks.copy(), "bank3"), plugins.copy(), bank_runtime, mut moved)
     let (broke, broke_calls) = swapped(mut rig, "calcite plugin reload bank")
     assert(broke == [Notice.NotReloaded(String("bank"), String("1.1.0"), Problem.ReloadBreaks(String("shop"), String("bank.coins")))], "{broke}")
     assert(called(broke_calls, ["v2"], "the refused major version")[0] == first, "the refused version moved the handle")
+    assert(bank_words(config.copy()) == [String("v1"), String("v2")], "the refused version's default was saved: {bank_words(config.copy())}")
 
     // With `--cascade`, but a shop whose new version is refused whatever the bank runs, for a
     // capability more: the bank, which would break the shop running on, is refused first.
@@ -638,6 +648,7 @@ fn services(dir: String, fixtures: String, bank_runtime: str, shop_runtime: str)
     let breaks = Notice.NotReloaded(String("bank"), String("1.1.0"), Problem.ReloadBreaks(String("shop"), String("bank.coins")))
     assert(greedy == [breaks, Notice.NotReloaded(String("shop"), String("1.0.0"), Problem.ReloadCapabilities)], "{greedy}")
     assert(called(greedy_calls, ["v2"], "the refused cascade")[0] == first, "the refused cascade moved the handle")
+    assert(bank_words(config.copy()) == [String("v1"), String("v2")], "the refused cascade's default was saved: {bank_words(config.copy())}")
 
     // With `--cascade`, the shop's new version, which needs the major version, is put in place
     // after the bank's, and calls it on the handle its lookup found.
@@ -647,6 +658,7 @@ fn services(dir: String, fixtures: String, bank_runtime: str, shop_runtime: str)
     let cascaded_at = called(cascaded_calls, ["v2", "v3"], "the cascade")
     let major = cascaded_at[1].copy()
     assert(same_or_none(cascaded_at[0], first) and major != first, "the major version kept the handle the shop's old lookup didn't take")
+    assert(bank_words(config.copy()) == [String("v1"), String("v2"), String("v3")], "the major version's default wasn't saved: {bank_words(config.copy())}")
 
     // Back to the first version: the running shop needs the major version, so the bank alone is
     // refused, and with `--cascade` it's checked against the shop's version that comes after it.
@@ -674,6 +686,16 @@ fn services(dir: String, fixtures: String, bank_runtime: str, shop_runtime: str)
     assert(same_or_none(kept_at[0], downgraded) and kept_at[1] == downgraded, "the major version the shop takes moved the handle")
     stopped(mut rig)
     println("services: {bank_runtime} bank, {shop_runtime} shop, reloaded live")
+}
+
+// The versions whose config default the bank's config file holds, each a key of its own.
+fn bank_words(file: String) -> List<String> {
+    let text = read_text(file)! ?? String()
+    var out = List<String>()
+    for word in ["v1", "v2", "v3"] {
+        if text.contains("{word}_word") { out.push(String(word)) }
+    }
+    return out
 }
 
 // Asks for `line`, ticks till the reloads asked for are done and a few ticks more, and gives the
@@ -774,7 +796,8 @@ fn greets(rig: mut Rig, name: str) -> List<String> {
 }
 
 // The library copy: written beside its name and renamed, over a part file a crash left, and no
-// copy at all where it fails; a start clears other runs' copies.
+// copy at all where it fails; a start clears other runs' copies, but not those of a run whose
+// server still holds its lock (CAL-1980).
 fn copies(dir: String) {
     let cache = join(dir.copy(), "copy-cache")
     let from = join(dir.copy(), "library.bin")
@@ -790,9 +813,18 @@ fn copies(dir: String) {
         panic("a missing library was copied")
     }
     assert(not exists(join(folder.copy(), "{ID}-3.{native_ext()}")) and not exists(join(folder.copy(), "{ID}-3.{native_ext()}.part")))
-    _ = copy_library(cache.copy(), "run-b", String(ID), 1, from)!
+    _ = copy_library(cache.copy(), "run-b", String(ID), 1, from.copy())!
+    let running = lock_run(cache.copy(), "run-c") else panic("run-c's lock wasn't had")
+    _ = copy_library(cache.copy(), "run-c", String(ID), 1, from)!
+    let reloads = join(cache.copy(), FOLDER)
+    write(join(reloads.copy(), "run-d.lock"), [])!
     prune_copies(cache.copy(), "run-b")
-    assert(not is_dir(folder) and is_dir(join(join(cache, FOLDER), "run-b")))
+    assert(not is_dir(folder) and is_dir(join(reloads.copy(), "run-b")), "run-a's copies outlived it")
+    assert(is_dir(join(reloads.copy(), "run-c")), "a running server's copies were cleared")
+    assert(not exists(join(reloads.copy(), "run-a.lock")) and not exists(join(reloads.copy(), "run-d.lock")), "a lock outlived its run")
+    running.release()!
+    prune_copies(cache, "run-b")
+    assert(not is_dir(join(reloads.copy(), "run-c")) and not exists(join(reloads.copy(), "run-c.lock")), "a stopped server's copies stayed")
     println("copies: ok")
 }
 

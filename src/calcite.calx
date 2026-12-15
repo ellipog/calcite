@@ -2316,10 +2316,11 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         // Plugins' data goes beside the world's folder, where the saver writes it (D36).
         plugin_config.universe = parent_dir(world_path.copy()) ?? String(".")
         plugin_config.replays = replaying != none
-        plugin_config.live_terrain = folder != none and replaying == none and not config.record_inputs
+        // A replay opens no world folder. Its providers register as the recording's did, though
+        // it runs none, and a log recorded with none live replays with none (CAL-1696).
+        plugin_config.live_terrain = if replaying != none { link.terrain_was_live() } else { folder != none }
         // Recording or replaying, terrain providers' calls settle once a tick, where the log keeps
-        // them (CAL-1689). `live_terrain` stays off for both until that path is verified on a
-        // running server.
+        // them (CAL-1689).
         plugin_config.terrain_inputs = replaying != none or config.record_inputs
         if let level = level_data { plugin_config.game_time = level.time }
         // A hot restart's plugin services are back before any plugin loads (CAL-909).
@@ -3332,11 +3333,17 @@ fn serve_query(query: mut Query?, u: Udp, network: Network, now: u64) -> bool {
     return mine
 }
 
-/// Replays the remaining input, unloading plugins before reporting any divergence.
+/// Replays the remaining input, unloading plugins before reporting any divergence. What the
+/// plugin host has to say is handed on after each sweep of the server's loop, as `run` hands it
+/// on, so an operator's told of a plugin disabled at the same sweep, and its pack goes then
+/// (CAL-1696).
 pub fn replay(network: mut Network, path: String, out: mut Log) ! String {
     while network.replay_step() {
         for e in network.take_logs() {
             out.entry("Server thread", e)
+        }
+        if network.swept_in_loop() {
+            plugin_notices(mut network, mut out)
         }
     }
     let report = network.report()
@@ -3388,14 +3395,23 @@ fn prepare_world(net: Net, network: mut Network, start: Instant, recorder: mut S
 // or it runs out.
 fn replay_preparation(network: mut Network, start: Instant, out: mut Log) {
     var log = LoadLog.new(network, unsafe { Instant.now() }.nanos_since(start) / 1000000, mut out)
+    var stepped = false
     while not network.ready() {
         if not network.replay_step() {
             return
         }
+        stepped = true
         for e in network.take_logs() {
             out.entry("Server thread", e)
         }
         log.turn(network, unsafe { Instant.now() }.nanos_since(start) / 1000000, mut out)
+    }
+    // Each preparation step sweeps after its tick, so the levels' last one does too before the
+    // plugin host's notices are handed on (CAL-1696). Levels already prepared took no step.
+    if stepped and network.sweep_next() and network.replay_step() {
+        for e in network.take_logs() {
+            out.entry("Server thread", e)
+        }
     }
 }
 
@@ -4151,6 +4167,13 @@ pub fn plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, loc
     s.compile_source = config.compile_source_plugins or dev
     s.trusted_source = parse_trusted(config.trusted_source_plugins.copy())
     s.trusted = parse_trusted(config.trusted_plugins.copy())
+    for id in parse_trusted(config.wasm_plugins.copy()) {
+        if id == "*" {
+            s.wasm_all = true
+        } else {
+            s.wasm_only.push(id.copy())
+        }
+    }
     s.budgets = Budgets { tick_ms: config.plugin_tick_budget_ms, worldgen_ms: config.plugin_worldgen_budget_ms, heap_mb: config.plugin_heap_mb }
     s.fault_limit = config.plugin_fault_limit
     s.fault_window_seconds = config.plugin_fault_window_seconds

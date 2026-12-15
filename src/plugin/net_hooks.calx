@@ -1,9 +1,9 @@
 /// What plugins do with a connection before and outside the region tick, for server-side ports of
-/// client mods (P7.13a, CAL-1565, D2274): reading and changing its handshake, custom
-/// configuration tasks that run before configuration finishes, custom payload channels in login,
-/// configuration and play, announced in `minecraft:register`, and per-connection and server-wide
-/// registry ID remapping. First-party `fabric-compat` and `neoforge-compat` plugins detect their
-/// clients and sync their registries with these.
+/// client mods (P7.13a, CAL-1565, D2274): reading and changing its handshake and the packets its
+/// client sends (CAL-2071), custom configuration tasks that run before configuration finishes,
+/// custom payload channels in login, configuration and play, announced in `minecraft:register`,
+/// and per-connection and server-wide registry ID remapping. First-party `fabric-compat` and
+/// `neoforge-compat` plugins detect their clients and sync their registries with these.
 ///
 /// The hooks are state and steps, with no I/O: the network asks them what to do at each point,
 /// sends what they queue in a connection's `outbox`, and hands each plugin call to `NetPlugins`,
@@ -14,11 +14,17 @@
 /// network does exactly what vanilla's does.
 module plugin.net_hooks
 
-import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, CALL_KIND_PACKET, HANDLE_CONFIG_TASK, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_WRONG_PHASE}
+import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, CALL_KIND_PACKET, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONFIG_TASK, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, PROTOCOL_STATE_STATUS, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
 import plugin.registries.{RemapTable}
+import protocol.configuration.{ClientboundFinishConfiguration, ConfigurationIn}
 import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundBundleDelimiter, ClientboundStartConfiguration, PlayIn}
+import protocol.state.{Bound, State}
+import protocol.status.{StatusIn}
 import protocol.wire.{Reader, Writer}
 import resources.identifier.{Identifier}
+import std.panic.{isolate_owned}
 
 /// The largest custom payload a plugin can send, as vanilla's `ClientboundCustomPayloadPacket`
 /// allows.
@@ -56,6 +62,10 @@ pub interface NetPlugins {
 
     fn in_state(mut self, state: u32) {}
     fn enabled(self, plugin: u32) -> bool { return true }
+
+    /// The plugin numbered `plugin` replaced the packet `name`, as `packet_name` names it, with
+    /// bytes that don't read as one, and the packet was kept: reported once per interception.
+    fn rejected(mut self, plugin: u32, name: String) {}
 }
 
 /// No plugins, which every call does nothing for.
@@ -86,21 +96,160 @@ pub struct ConfigTask {
     pub handle: AbiHandle
 }
 
-/// A plugin's interception of the handshake, `packet_intercept` on the handshake state's
-/// `intention`.
-pub struct HandshakeHook {
+/// A plugin's interception of one serverbound packet type, `packet_intercept`: the handshake
+/// state's `intention`, or a packet a client sends in status, configuration or play (CAL-2071).
+pub struct PacketHook {
     pub plugin: u32
     pub subscription: AbiHandle
     pub priority: u32
+    /// The packet's `ProtocolState` and its ID there.
+    pub state: u32
+    pub packet: u32
+}
+
+/// Whether a plugin may intercept the packet `packet` going `direction` in `state` at `priority`,
+/// as `packet_intercept` checks (CAL-2071): `unsupported` for clientbound packets and login, where
+/// sign-in's packets are, and `bad_argument` for an ID that isn't one of the state's serverbound
+/// packets. `denied` for the packets that move the client to another state, which change how the
+/// rest of what it sends is read, and, below `PRIORITY_OBSERVE`, for keep-alives and pings, whose
+/// timing the server measures the connection by.
+pub fn interceptable(state: u32, direction: u32, packet: u32, priority: u32) -> i32 {
+    if state > PROTOCOL_STATE_PLAY or direction > DIRECTION_CLIENTBOUND or priority > PRIORITY_OBSERVE {
+        return STATUS_BAD_ARGUMENT
+    }
+    if direction != DIRECTION_SERVERBOUND or state == PROTOCOL_STATE_LOGIN {
+        return STATUS_UNSUPPORTED
+    }
+    let names = packet_names(protocol_state(state), Bound.Serverbound)
+    if usize(packet) >= names.len() {
+        return STATUS_BAD_ARGUMENT
+    }
+    let name = names[usize(packet)].copy()
+    if name == "finish_configuration" or name == "configuration_acknowledged" {
+        return STATUS_DENIED
+    }
+    if priority != PRIORITY_OBSERVE and (name == "keep_alive" or name == "pong" or name == "ping_request") {
+        return STATUS_DENIED
+    }
+    return STATUS_OK
+}
+
+/// The serverbound packet `packet` in `state` as a log names it, `play/minecraft:chat_command`.
+pub fn packet_name(state: u32, packet: u32) -> String {
+    let s = protocol_state(state)
+    let names = packet_names(s, Bound.Serverbound)
+    let name = if usize(packet) < names.len() { names[usize(packet)].copy() } else { "{packet}" }
+    let word = match s {
+        State.Handshake => "handshake",
+        State.Status => "status",
+        State.Login => "login",
+        State.Configuration => "configuration",
+        State.Play => "play",
+    }
+    return "{word}/minecraft:{name}"
+}
+
+// The protocol's state a `ProtocolState` value names, one `interceptable` passed.
+fn protocol_state(state: u32) -> State {
+    return if state == PROTOCOL_STATE_HANDSHAKE {
+        State.Handshake
+    } else if state == PROTOCOL_STATE_STATUS {
+        State.Status
+    } else if state == PROTOCOL_STATE_LOGIN {
+        State.Login
+    } else if state == PROTOCOL_STATE_CONFIGURATION {
+        State.Configuration
+    } else {
+        State.Play
+    }
+}
+
+/// Whether `data` reads as exactly one serverbound packet `packet` of `state`, as Calcite reads what
+/// a client sends, so a plugin's replacement of it can stand (CAL-2071). A read that panics doesn't
+/// count. A play packet Calcite doesn't read yet, which it skips whole, takes any bytes.
+pub fn reads_whole(state: u32, packet: u32, data: List<u8>) -> bool {
+    if state == PROTOCOL_STATE_PLAY and not PlayIn.reads(i32.wrap(packet)) {
+        return true
+    }
+    let r = Reader.new(packet_bytes(packet, data))
+    return match isolate_owned(r, if state == PROTOCOL_STATE_STATUS { reads_status } else if state == PROTOCOL_STATE_CONFIGURATION { reads_configuration } else { reads_play }) {
+        ok(whole) => whole,
+        err(_) => false,
+    }
+}
+
+// Each reads one packet and fails on bytes left after it, `@packets`' `read`.
+fn reads_status(r: own Reader) -> bool {
+    var rd = r
+    return match StatusIn.read(mut rd) {
+        ok(_) => true,
+        err(_) => false,
+    }
+}
+
+fn reads_configuration(r: own Reader) -> bool {
+    var rd = r
+    return match ConfigurationIn.read(mut rd) {
+        ok(_) => true,
+        err(_) => false,
+    }
+}
+
+fn reads_play(r: own Reader) -> bool {
+    var rd = r
+    return match PlayIn.read(mut rd) {
+        ok(_) => true,
+        err(_) => false,
+    }
 }
 
 /// A custom payload the network is to send, in the connection's state: a login query in login,
-/// with its transaction ID, and `custom_payload` after.
+/// with its transaction ID, and `custom_payload` after. Or, where `packet` is set, a packet
+/// `packet_send` built, `payload` its ID and then its body, with no channel (CAL-2069).
 pub struct Outgoing {
     pub state: u32
     pub channel: String
     pub payload: List<u8>
     pub transaction: i32 = 0
+    pub packet: bool = false
+}
+
+/// How many clientbound packets configuration and play have in protocol 778: the IDs from 0 up to
+/// these are the ones `packet_send` takes. `plugin_net_hooks` checks them against `packet_names`.
+pub const CLIENTBOUND_CONFIGURATION_PACKETS: u32 = 22
+pub const CLIENTBOUND_PLAY_PACKETS: u32 = 145
+
+/// Whether a plugin may send the clientbound packet `packet` in `state` with a body of `len`
+/// bytes, as `packet_send` checks first (CAL-2069): `unsupported` in login, `bad_argument` for an
+/// ID that isn't a clientbound packet of the state or a body over `MAX_PAYLOAD`, and `denied` for a
+/// packet after which the client would read what the server sends differently from how the server
+/// wrote it: a bundle delimiter, which would take the server's own packets into a bundle, and the
+/// packets that move the client to another state.
+pub fn sendable(state: u32, packet: u32, len: usize) -> i32 {
+    if state == PROTOCOL_STATE_LOGIN {
+        return STATUS_UNSUPPORTED
+    }
+    let count = if state == PROTOCOL_STATE_PLAY { CLIENTBOUND_PLAY_PACKETS } else if state == PROTOCOL_STATE_CONFIGURATION { CLIENTBOUND_CONFIGURATION_PACKETS } else { 0u32 }
+    if packet >= count or len > MAX_PAYLOAD {
+        return STATUS_BAD_ARGUMENT
+    }
+    let id = i32.wrap(packet)
+    if state == PROTOCOL_STATE_PLAY and (id == ClientboundBundleDelimiter.id(State.Play) or id == ClientboundStartConfiguration.id(State.Play)) {
+        return STATUS_DENIED
+    }
+    if state == PROTOCOL_STATE_CONFIGURATION and id == ClientboundFinishConfiguration.id(State.Configuration) {
+        return STATUS_DENIED
+    }
+    return STATUS_OK
+}
+
+/// The packet `packet_send` sends: `packet`'s ID and then `data`, its body, as the network queues
+/// a packet.
+pub fn packet_bytes(packet: u32, data: List<u8>) -> List<u8> {
+    var w = Writer.new()
+    w.varint(i32.wrap(packet))
+    w.raw(data)
+    return w.into_bytes()
 }
 
 /// A configuration task's end, as `config_task_finish` asked for it.
@@ -115,8 +264,11 @@ pub struct Finish {
 pub struct NetActions {
     /// No successful callback, distinct from a task waiting for a client reply.
     pub failed: bool = false
-    /// The handshake's body in place of the one it had, `handshake_replace`.
-    pub handshake: List<u8>? = none
+    /// The intercepted packet's body in place of the one it had, `packet_replace` or
+    /// `handshake_replace`.
+    pub replacement: List<u8>? = none
+    /// The intercepted packet is dropped, `packet_cancel` (CAL-2071).
+    pub cancelled: bool = false
     pub sends: List<Outgoing> = List<Outgoing>()
     pub finished: List<Finish> = List<Finish>()
     /// Each registry's remapping for the connection, `registry_remap`.
@@ -124,9 +276,16 @@ pub struct NetActions {
 }
 
 impl NetActions {
-    /// `handshake_replace`: the handshake's body is `data` from here on.
-    pub fn replace_handshake(mut self, data: List<u8>) -> i32 {
-        self.handshake = some(data.copy())
+    /// `packet_replace` and `handshake_replace`: the intercepted packet's body is `data` from
+    /// here on.
+    pub fn replace(mut self, data: List<u8>) -> i32 {
+        self.replacement = some(data.copy())
+        return STATUS_OK
+    }
+
+    /// `packet_cancel`: the intercepted packet is dropped.
+    pub fn cancel(mut self) -> i32 {
+        self.cancelled = true
         return STATUS_OK
     }
 
@@ -147,6 +306,13 @@ impl NetActions {
             return STATUS_BAD_ARGUMENT
         }
         self.sends.push(Outgoing { state: state, channel: c.name.copy(), payload: payload.copy() })
+        return STATUS_OK
+    }
+
+    /// `packet_send` in a net call, to its connection in `state`: the packet `packet` with `data`,
+    /// which `sendable` passed, sent with the call's custom payloads in the order they came.
+    pub fn send_packet(mut self, state: u32, packet: u32, data: List<u8>) -> i32 {
+        self.sends.push(Outgoing { state: state, channel: String(), payload: packet_bytes(packet, data), packet: true })
         return STATUS_OK
     }
 
@@ -310,7 +476,10 @@ impl ConnHooks {
 pub struct Declarations {
     channels: List<Channel> = List<Channel>()
     tasks: List<ConfigTask> = List<ConfigTask>()
-    handshakes: List<HandshakeHook> = List<HandshakeHook>()
+    packets: List<PacketHook> = List<PacketHook>()
+    /// A bit per serverbound packet some plugin intercepts, 256 per `ProtocolState`, from when
+    /// loading ends; empty while none does, so a packet costs one test (CAL-2071).
+    hooked: List<u64> = List<u64>()
     frozen: bool = false
     /// How many calls asked to declare something once loading was over, which a live reload's
     /// new version refuses (CAL-1734).
@@ -323,6 +492,8 @@ pub struct NetHooks {
     /// The IDs every connection's client is sent where it has no remapping of its own.
     pub server_remap: RemapTable = RemapTable()
     pub registered: Declarations = Declarations()
+    /// The interceptions, by subscription, whose rejected replacement was reported.
+    warned: List<u64> = List<u64>()
 }
 
 impl NetHooks {
@@ -336,10 +507,23 @@ impl NetHooks {
         return self.plugins.call(plugin, kind, target, connection, input)
     }
 
-    /// Whether any plugin registered a channel, a task or a handshake interception: when not,
-    /// the network does as vanilla's does, with no other check.
+    /// Whether any plugin registered a channel, a task or a packet interception: when not, the
+    /// network does as vanilla's does, with no other check.
     pub fn active(self) -> bool {
-        return not self.registered.channels.is_empty() or not self.registered.tasks.is_empty() or not self.registered.handshakes.is_empty()
+        return not self.registered.channels.is_empty() or not self.registered.tasks.is_empty() or not self.registered.packets.is_empty()
+    }
+
+    /// Whether a plugin intercepts the serverbound packet `packet` in `state`, a `ProtocolState`,
+    /// or the ID a client's packet starts with, -1 for none. With no interception, one test.
+    pub fn intercepted(self, state: u32, packet: i32) -> bool {
+        if self.registered.hooked.is_empty() {
+            return false
+        }
+        if packet < 0 or packet > 255 or state > PROTOCOL_STATE_PLAY {
+            return false
+        }
+        let bit = usize(state) * 256 + usize.wrap(packet)
+        return self.registered.hooked[bit / 64] & (1u64 << u64(bit % 64)) != 0
     }
 
     /// Whether any plugin registered a configuration task.
@@ -347,16 +531,17 @@ impl NetHooks {
         return not self.registered.tasks.is_empty()
     }
 
-    /// Ends loading: nothing more can be registered, and the handshake interceptions are put in
-    /// their order, by priority, then by plugin.
+    /// Ends loading: nothing more can be registered, and the packet interceptions are put in
+    /// their order, by priority, then by plugin, with a bit set for each packet they intercept
+    /// after the handshake.
     pub fn freeze(mut self) {
         if self.registered.frozen {
             return
         }
-        var sorted = List<HandshakeHook>()
+        var sorted = List<PacketHook>()
         for p in 0..=PRIORITY_OBSERVE {
-            var at = List<HandshakeHook>()
-            for h in self.registered.handshakes {
+            var at = List<PacketHook>()
+            for h in self.registered.packets {
                 if h.priority == p {
                     at.push(h)
                 }
@@ -376,7 +561,19 @@ impl NetHooks {
                 sorted.push(h)
             }
         }
-        self.registered.handshakes = sorted
+        for h in sorted {
+            if h.state == PROTOCOL_STATE_HANDSHAKE {
+                continue
+            }
+            if self.registered.hooked.is_empty() {
+                for _ in 0..(usize(PROTOCOL_STATE_PLAY) + 1) * 4 {
+                    self.registered.hooked.push(0)
+                }
+            }
+            let bit = usize(h.state) * 256 + usize(h.packet)
+            self.registered.hooked[bit / 64] |= 1u64 << u64(bit % 64)
+        }
+        self.registered.packets = sorted
         self.registered.frozen = true
     }
 
@@ -386,6 +583,10 @@ impl NetHooks {
 
     pub fn register_task(mut self, plugin: u32, namespace: String, name: String) -> (i32, AbiHandle) {
         return self.registered.register_task(plugin, namespace, name)
+    }
+
+    pub fn register_intercept(mut self, plugin: u32, subscription: AbiHandle, state: u32, direction: u32, packet: u32, priority: u32) -> i32 {
+        return self.registered.register_intercept(plugin, subscription, state, direction, packet, priority)
     }
 
     pub fn intercept_handshake(mut self, plugin: u32, subscription: AbiHandle, priority: u32) -> i32 {
@@ -407,8 +608,8 @@ impl NetHooks {
 }
 
 impl Declarations {
-    /// Whether the plugin numbered `plugin` declared a channel, a configuration task or a
-    /// handshake interception, which connections are set up with, so only a restart changes it.
+    /// Whether the plugin numbered `plugin` declared a channel, a configuration task or a packet
+    /// interception, which connections are set up with, so only a restart changes it.
     pub fn owns(self, plugin: u32) -> bool {
         for c in self.channels {
             if c.plugin == plugin { return true }
@@ -416,7 +617,7 @@ impl Declarations {
         for t in self.tasks {
             if t.plugin == plugin { return true }
         }
-        for h in self.handshakes {
+        for h in self.packets {
             if h.plugin == plugin { return true }
         }
         return false
@@ -472,11 +673,11 @@ impl Declarations {
         return (STATUS_OK, handle)
     }
 
-    /// `packet_intercept` on the handshake for the plugin numbered `plugin`: each handshake is
-    /// handed to it, in `priority` order, as a `packet` call with `subscription` its target.
-    /// Gives `wrong_phase` once loading is over, `bad_handle` for a handle that isn't a
-    /// subscription, and `bad_argument` for a priority past `PRIORITY_OBSERVE`.
-    pub fn intercept_handshake(mut self, plugin: u32, subscription: AbiHandle, priority: u32) -> i32 {
+    /// `packet_intercept` for the plugin numbered `plugin`: each packet `packet` going
+    /// `direction` in `state` is handed to it, in `priority` order, as a `packet` call with
+    /// `subscription` its target. Gives `wrong_phase` once loading is over, `bad_handle` for a
+    /// handle that isn't a subscription, and what `interceptable` gives for the packet.
+    pub fn register_intercept(mut self, plugin: u32, subscription: AbiHandle, state: u32, direction: u32, packet: u32, priority: u32) -> i32 {
         if self.frozen {
             self.late += 1
             return STATUS_WRONG_PHASE
@@ -484,11 +685,17 @@ impl Declarations {
         if subscription.kind() != HANDLE_SUBSCRIPTION {
             return STATUS_BAD_HANDLE
         }
-        if priority > PRIORITY_OBSERVE {
-            return STATUS_BAD_ARGUMENT
+        let status = interceptable(state, direction, packet, priority)
+        if status != STATUS_OK {
+            return status
         }
-        self.handshakes.push(HandshakeHook { plugin: plugin, subscription: subscription, priority: priority })
+        self.packets.push(PacketHook { plugin: plugin, subscription: subscription, priority: priority, state: state, packet: packet })
         return STATUS_OK
+    }
+
+    /// `packet_intercept` on the handshake, `intention`.
+    pub fn intercept_handshake(mut self, plugin: u32, subscription: AbiHandle, priority: u32) -> i32 {
+        return self.register_intercept(plugin, subscription, PROTOCOL_STATE_HANDSHAKE, DIRECTION_SERVERBOUND, 0, priority)
     }
 
     /// The registered channel `name`, or none.
@@ -523,19 +730,27 @@ impl NetHooks {
 
     pub fn handshake_with<T: NetPlugins>(mut self, driver: mut T?, con: mut ConnHooks, p: ClientIntention) -> ClientIntention {
         var current = p.copy()
-        for i in 0..self.registered.handshakes.len() {
-            let hook = self.registered.handshakes[i]
-            let actions = self.dispatch(mut driver, 0, hook.plugin, CALL_KIND_PACKET, hook.subscription.raw, con.handle, body(current))
+        for i in 0..self.registered.packets.len() {
+            let hook = self.registered.packets[i]
+            if hook.state != PROTOCOL_STATE_HANDSHAKE {
+                continue
+            }
+            let actions = self.dispatch(mut driver, PROTOCOL_STATE_HANDSHAKE, hook.plugin, CALL_KIND_PACKET, hook.subscription.raw, con.handle, body(current))
             if hook.priority == PRIORITY_OBSERVE {
                 continue
             }
-            if let data = actions.handshake {
+            if let data = actions.replacement {
                 var r = Reader.new(data.copy())
+                var whole = false
                 match ClientIntention.read(mut r) {
                     ok(replaced) => if r.left() == 0 {
                         current = replaced
+                        whole = true
                     },
                     err(_) => {},
+                }
+                if not whole {
+                    self.report(mut driver, hook.plugin, hook.subscription.raw, PROTOCOL_STATE_HANDSHAKE, 0)
                 }
             }
         }
@@ -543,6 +758,60 @@ impl NetHooks {
         info.replaced = current != p
         con.handshake = some(info)
         return current
+    }
+
+    /// What the interceptions of the serverbound packet `packet`, which `con`'s client sent in
+    /// `state`, leave of its body `data`, or none where one cancelled it (CAL-2071). Each runs as a
+    /// `packet` call whose input is the body as the one before left it, by priority, then by
+    /// plugin, and what it sends goes in `con`'s outbox. An observer can't change the packet. A
+    /// replacement that doesn't read as one whole packet of its kind is ignored, and reported
+    /// the first time each interception makes one.
+    pub fn intercept(mut self, con: mut ConnHooks, state: u32, packet: u32, data: own List<u8>) -> List<u8>? {
+        var driver: NoPlugins? = none
+        return self.intercept_with(mut driver, mut con, state, packet, data)
+    }
+
+    pub fn intercept_with<T: NetPlugins>(mut self, driver: mut T?, con: mut ConnHooks, state: u32, packet: u32, data: own List<u8>) -> List<u8>? {
+        var current = data
+        for i in 0..self.registered.packets.len() {
+            let hook = self.registered.packets[i]
+            if hook.state != state or hook.packet != packet {
+                continue
+            }
+            let actions = self.dispatch(mut driver, state, hook.plugin, CALL_KIND_PACKET, hook.subscription.raw, con.handle, current.copy())
+            if actions.failed {
+                continue
+            }
+            _ = self.apply(mut con, hook.plugin, state, actions)
+            if hook.priority == PRIORITY_OBSERVE {
+                continue
+            }
+            if actions.cancelled {
+                return none
+            }
+            let replaced = actions.replacement else continue
+            if reads_whole(state, packet, replaced) {
+                current = replaced.copy()
+            } else {
+                self.report(mut driver, hook.plugin, hook.subscription.raw, state, packet)
+            }
+        }
+        return some(current)
+    }
+
+    // Reports that the plugin numbered `plugin` replaced the packet `packet` in `state` with bytes
+    // that don't read as one, the first time its interception `subscription` does (CAL-2071).
+    fn report<T: NetPlugins>(mut self, driver: mut T?, plugin: u32, subscription: u64, state: u32, packet: u32) {
+        if self.warned.contains(subscription) {
+            return
+        }
+        self.warned.push(subscription)
+        let name = packet_name(state, packet)
+        if let d = mut driver {
+            d.rejected(plugin, name)
+        } else {
+            self.plugins.rejected(plugin, name)
+        }
     }
 
     /// Configuration starts for `con`: its client is told the channels open in configuration, and
@@ -700,7 +969,7 @@ impl NetHooks {
                 continue
             }
             var out = o.copy()
-            if state == PROTOCOL_STATE_LOGIN {
+            if state == PROTOCOL_STATE_LOGIN and not o.packet {
                 var found: usize? = none
                 for i in 0..self.registered.channels.len() {
                     if self.registered.channels[i].name == o.channel {

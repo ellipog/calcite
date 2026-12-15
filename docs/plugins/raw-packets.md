@@ -1,11 +1,11 @@
 ---
 title: Raw packets and modded clients
-description: Reading and replacing the handshake, custom payload channels, configuration tasks and registry remapping for modded clients.
+description: Intercepting the packets a client sends, custom payload channels, configuration tasks and registry remapping for modded clients.
 ---
 
 # Raw packets and modded clients
 
-These calls work on a client's connection before and outside the tick: the handshake, custom payloads, configuration tasks that run before a player joins, and the IDs a client is sent. Server-side ports of client mods use them to detect a mod, check its version and sync its registries. Raw packet calls name packets by their number in one protocol version, so a plugin that uses them is pinned to that version. With nothing registered, the network behaves exactly as vanilla's does.
+These calls work on a client's connection before and outside the tick: the packets a client sends, custom payloads, configuration tasks that run before a player joins, and the IDs a client is sent. Server-side ports of client mods use them to detect a mod, check its version and sync its registries. Raw packet calls name packets by their number in one protocol version, so a plugin that uses them is pinned to that version. With nothing registered, the network behaves exactly as vanilla's does.
 
 ## Example
 
@@ -64,7 +64,7 @@ The plugin requests `modded_clients` in `plugin.toml`, which the operator grants
 
 ## The net scope
 
-Handshake, configuration task and custom payload calls run in the net scope, with a `NetCtx`, on the network thread while it handles the connection. They are outside every region: a call whose reference doesn't list the net scope, such as any world, entity or inventory call, fails with `wrong_scope`. Player lookups work, against the players online at the start of the tick.
+Packet, configuration task and custom payload calls run in the net scope, with a `NetCtx`, on the network thread while it handles the connection. They are outside every region: a call whose reference doesn't list the net scope, such as any world, entity or inventory call, fails with `wrong_scope`. Player lookups work, against the players online at the start of the tick.
 
 In a net call, the handle `Connection { raw: 0x0900000000000000 }` names the connection the call is for. Its own live handle works too. Any other connection fails with `stale_handle`.
 
@@ -93,19 +93,46 @@ The host checks that list at load: a plugin whose list doesn't include 778 is re
 
 ## Intercepting packets
 
-`packet_intercept(state, direction, packet, priority)` subscribes at load to one packet type in one protocol state and direction. Only the handshake works so far: `PROTOCOL_STATE_HANDSHAKE`, `DIRECTION_SERVERBOUND` and packet 0, whose ID is the same in every version. Any other packet fails with `unsupported`.
+`packet_intercept(state, direction, packet, priority)` subscribes at load to one type of packet a client sends, in one protocol state: the handshake (`PROTOCOL_STATE_HANDSHAKE` and packet 0, whose ID is the same in every version), or a serverbound packet in status, configuration or play, by its ID in this protocol version. Login, where sign-in's packets are, and clientbound packets fail with `unsupported`. Some packets stay Calcite's:
 
-Each handshake goes to every interception as a `CALL_KIND_PACKET` call in the net scope, whose target is the subscription. They run by priority, then in plugin load order, and each sees the handshake as the one before left it. Calcite then reads the result, and splits the host name at NUL bytes, where Forge and NeoForge clients add markers such as `FML3`. Velocity's modern forwarding comes later, in login, and these calls don't touch it.
+| Packets | Intercepting them |
+| --- | --- |
+| Configuration's `finish_configuration` and play's `configuration_acknowledged` | Fails with `denied`. They move the client to another state, which changes how the rest of what it sends is read. |
+| `keep_alive` and `pong` in configuration and play, and `ping_request` in status and play | Works only at `PRIORITY_OBSERVE`, and fails with `denied` at any other priority. The server times the connection by them. |
+
+Each packet goes to every interception of its type as a `CALL_KIND_PACKET` call in the net scope, whose target is the subscription. The calls run on the network thread, in the order the client sent its packets, before Calcite reads the packet, and in the same order however many region workers the server runs. They run by priority, then in plugin load order, and each sees the packet as the one before left it. A cancel drops the packet: Calcite never reads it, and no interception after sees it. An interception at `PRIORITY_OBSERVE` sees the packet but can't change it. What a call sends goes out once it returns, before Calcite answers the packet.
+
+A replacement must read as exactly one packet of its type, as Calcite reads it. One that doesn't is ignored, the packet goes on as it was, and the server log says so the first time each interception does it. A play packet Calcite doesn't read yet takes any body.
+
+For the handshake, Calcite then splits the host name at NUL bytes, where Forge and NeoForge clients add markers such as `FML3`. Velocity's modern forwarding comes later, in login, and these calls don't touch it.
+
+Interceptions run on the plugin's budget for clients, as every net call does. Their time counts toward what their client may take in the tick, so a slow interception makes that client's later packets wait for a later tick, still in the order it sent them, and leaves other clients' packets alone.
 
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `packet_intercept(state, direction, packet, priority)` | Subscribes to a packet type, at load. Returns the subscription. | `unsupported` for any packet but the handshake. `bad_argument` for a priority past `PRIORITY_OBSERVE`. `wrong_phase` after load. |
-| `handshake_read()` | The handshake's body, without its length and ID: the protocol version, the host name, the port and the intention, as the client wrote them or the last interception left them. | `wrong_phase` outside a packet call. |
-| `handshake_replace(data)` | Replaces the handshake's body, as a proxy's forwarding does. A body that doesn't read as exactly one handshake is ignored, and so is any replacement at `PRIORITY_OBSERVE`. | `wrong_phase` outside a packet call. `budget_exceeded` once the call's queued changes pass 8 MiB. |
-| `packet_read()` | The intercepted packet's body. For the handshake it's what `handshake_read` gives. | `wrong_phase` outside a packet call. |
-| `packet_replace(data)` | Replaces the intercepted packet's body. For the handshake it's `handshake_replace`. | As `handshake_replace`. |
-| `packet_cancel()` | Drops the intercepted packet. | `unsupported`. |
-| `packet_send(connection, state, packet, data)` | Sends a packet the plugin built. | `unsupported`. |
+| `packet_intercept(state, direction, packet, priority)` | Subscribes to a packet type, at load. Returns the subscription. | `unsupported` for login and clientbound packets. `bad_argument` for a state or direction that doesn't exist, an ID past the state's serverbound packets, or a priority past `PRIORITY_OBSERVE`. `denied` for the packets above. `wrong_phase` after load. |
+| `handshake_read()` | The handshake's body, without its length and ID: the protocol version, the host name, the port and the intention, as the client wrote them or the last interception left them. | `wrong_phase` outside a packet call for the handshake. |
+| `handshake_replace(data)` | Replaces the handshake's body, as a proxy's forwarding does. A body that doesn't read as exactly one handshake is ignored, and so is any replacement at `PRIORITY_OBSERVE`. | `wrong_phase` outside a packet call for the handshake. `budget_exceeded` once the call's queued changes pass 8 MiB. |
+| `packet_read()` | The intercepted packet's body, without its length and ID, as the client wrote it or the last interception left it. | `wrong_phase` outside a packet call. |
+| `packet_replace(data)` | Replaces the intercepted packet's body. A body that doesn't read as exactly one packet of its type is ignored, and so is any replacement at `PRIORITY_OBSERVE`. | `wrong_phase` outside a packet call. `budget_exceeded` once the call's queued changes pass 8 MiB. |
+| `packet_cancel()` | Drops the intercepted packet. Ignored at `PRIORITY_OBSERVE`. | `wrong_phase` outside a packet call. `denied` for the handshake. |
+| `packet_send(connection, state, packet, data)` | Sends a packet the plugin built: see [Sending packets](#sending-packets). | See below. |
+
+## Sending packets
+
+`packet_send(connection, state, packet, data)` sends the client a packet the plugin built. `packet` is its ID in `state` in this protocol version, and `data` is its body, without its length and ID. Calcite doesn't read the body, so a body the client can't read disconnects that client, as any bad packet does. It goes out the way Calcite's own packets do, compressed and encrypted with them, and a connection's registry remapping applies to it too. Three parts reach the client as written: the particles and sound in `explode`, the block state in a falling block's `add_entity`, and `container_set_data` values.
+
+From a net call, it goes to the call's own connection, in the connection's current state, once the call returns, in order with the call's custom payloads. From a region or the global instance, it goes to a connection in play, through the live handle that `player_connection` gives. Success means it's queued: the network sends it as the next tick starts, or drops it if by then the connection is gone or has left play.
+
+| Fails with | When |
+| --- | --- |
+| `unsupported` | `state` is login. |
+| `bad_argument` | `state` has no clientbound packet with that ID (handshake and status have none here), or the body is over 1 MiB. |
+| `denied` | The packet is play's `bundle_delimiter` or `start_configuration`, or configuration's `finish_configuration`. They change how the client reads what follows, so only Calcite sends them. |
+| `wrong_phase` | In a net call, `state` isn't the connection's state. From a region or the global instance, `state` isn't play. In a mob AI provider's call. |
+| `stale_handle` | In a net call, another connection. From a region or the global instance, the current-connection handle, or a player who has left or is leaving. |
+| `bad_handle` | `connection` isn't a connection handle. |
+| `budget_exceeded` | The call's queued changes pass 8 MiB. |
 
 ## Custom payload channels
 
@@ -120,7 +147,7 @@ In login, a payload the plugin sends goes out as a login query. The client's ans
 | `channel_register(channel, states)` | Registers a channel, at load. A name without a namespace gets `minecraft:`. Registering the same channel again with the same states does nothing. | `bad_argument` for a name that isn't a namespaced ID, no states, or a state other than login, configuration and play. `conflict` for another plugin's channel, the same channel with other states, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` and `velocity:player_info`. `wrong_phase` after load. |
 | `custom_payload_send(connection, channel, payload)` | Sends a payload on one of the plugin's channels. In a net call it goes out once the call returns. | `bad_argument` over 1 MiB. `not_found` for a channel no plugin registered. `denied` for another plugin's channel. In a net call, `wrong_phase` for a channel that isn't open in the connection's state, and `stale_handle` for another connection. |
 
-From a region or the global instance, success means the payload is queued. The network sends it after the call, or drops it if the connection is gone, its state isn't one the channel is open in, or, in play, the client hasn't announced the channel. Those calls need the connection's live handle (the current-connection handle fails with `stale_handle` there), and nothing gives one yet: `player_connection` returns `unsupported`, and the connection events don't fire. Until they do, send from a net call.
+From a region or the global instance, success means the payload is queued. The network sends it after the call, or drops it if the connection is gone, its state isn't one the channel is open in, or, in play, the client hasn't announced the channel. Those calls need the connection's live handle, which `player_connection` gives for an online player. The current-connection handle fails with `stale_handle` there.
 
 ## Configuration tasks
 
@@ -142,7 +169,5 @@ A client whose mods add registry entries may number them differently from the se
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | Remaps a registry's network IDs for one connection. Works in any net call but a packet call. | `bad_argument` for an unknown registry, a length that isn't a multiple of 8, a server ID listed twice, two server IDs mapped to one client ID, a client ID out of range, or a data-driven registry whose pairs don't swap IDs among themselves. For blocks, also `bad_argument` for an ID that isn't a block, a block other than air mapped to air (0), or a block mapped onto one with a different number of states, unless the blocks swap IDs in a cycle. `wrong_phase` in a packet call. `stale_handle` for another connection. |
-
-Not in the host yet: `packet_cancel`, `packet_send`, `player_connection`. They return `unsupported`.
 
 Reference: [net](api/net.md).

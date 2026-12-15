@@ -112,7 +112,18 @@ Os plugins ficam em `plugins/`, ao lado de `server.properties`:
 
 Para instalar um plugin WASM, escolha **uma só opção**: coloque `plugins/hello.calcite` com apenas `plugin.toml` e `plugin.wasm` na raiz do zip ou coloque `plugins/hello.wasm` e `plugins/hello.toml` lado a lado.
 
-O Calcite dá preferência à biblioteca nativa que corresponde ao sistema operacional e à CPU do servidor (por exemplo, `native/linux-x64.so`). Nesse caso, se o ID do plugin não estiver em `trusted-plugins`, o Calcite recusa o pacote em vez de usar WASM. Se não houver correspondência, usa `plugin.wasm` quando disponível.
+O Calcite dá preferência à biblioteca nativa que corresponde ao sistema operacional e à CPU do servidor (por exemplo, `native/linux-x64.so`). Nesse caso, se o ID do plugin não estiver em `trusted-plugins`, o Calcite recusa o pacote em vez de usar WASM, a menos que `wasm-plugins` o cite. Se não houver correspondência, usa `plugin.wasm` quando disponível.
+
+Para usar o `plugin.wasm` de um plugin no lugar, adicione o ID dele a `wasm-plugins` (separados por vírgula). Ele passa a rodar em WASM mesmo que tenha um build nativo ou não esteja em `trusted-plugins`, e um plugin listado sem `plugin.wasm` não é carregado. `wasm-plugins=*` faz o mesmo com todos os plugins que têm `plugin.wasm`. Um que não tenha é carregado como seria sem a opção, e o console o cita uma vez ("roda de forma nativa: ele não tem build WASM para wasm-plugins=*"). É possível combinar `*` e IDs: um ID listado sem `plugin.wasm` continua sendo recusado.
+
+Um plugin forçado a WASM mantém suas capacidades: um confiável continua recebendo todas as que pede, exceto `session_op`, como no nativo, e todas funcionam em WASM. O pacote `data/` dele não é carregado, porque só plugins nativos confiáveis carregam um. Ele também roda de outro jeito:
+
+- `usize` e `isize` têm 32 bits, não 64.
+- `plugin-heap-mb` limita a memória de cada uma das instâncias dele, e não o que uma única chamada ocupa, e essa memória dura entre chamadas e nunca diminui. As chamadas dele compartilham uma instância, e um plugin de terreno tem até 16 a mais para as etapas de geração do mundo.
+- Uma chamada que passa do orçamento de tempo é interrompida onde estiver, cerca de 1 ms depois (16 ms no Windows). Uma chamada nativa só é interrompida quando o combustível acaba, se foi compilada com ele, e uma que termina atrasada conta como falha.
+- Depois de um pânico, uma trap ou uma chamada interrompida por passar do orçamento, todas as chamadas seguintes falham até o plugin ser recarregado, embora as etapas de geração do mundo recebam uma instância nova. Num plugin nativo, a próxima chamada roda normalmente.
+
+Um replay roda os plugins de `plugins/` com o `calcite.properties` atual, seja qual for o que a gravação rodou. Fazer o replay de uma gravação com outro `wasm-plugins` só bate se os dois builds se comportarem igual.
 
 O Wasmtime é uma biblioteca compartilhada, separada do manifesto do plugin. Ao carregar o primeiro plugin WASM, o servidor procura primeiro o arquivo indicado por `CALCITE_WASMTIME` e depois `libwasmtime.so`, `wasmtime.dll` ou `libwasmtime.dylib` ao lado do executável do servidor. Ele não baixa o Wasmtime automaticamente.
 
