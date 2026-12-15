@@ -86,8 +86,9 @@ import plugin.host.{Bindings, HostBox, OnlinePlayer, PermissionSubject, PlayerCh
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
 import plugin.registries.{Def as PluginDef, entry_handle}
 import plugin.combat.{cooldown_answer, cooldown_input, damage_answer, damage_input, source_of, victim_snapshot}
-import plugin.abi_v1.{DamageSource, PROVIDER_COMBAT, REGISTRY_DAMAGE_TYPE}
-import plugin.stats.{SLOT_COMBAT_COOLDOWN, SLOT_COMBAT_DAMAGE}
+import plugin.abi_v1.{DamageSource, PROVIDER_BLOCK_RULES, PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED, PROVIDER_COMBAT, REGISTRY_DAMAGE_TYPE}
+import plugin.stats.{SLOT_BLOCK_NEIGHBOR, SLOT_COMBAT_COOLDOWN, SLOT_COMBAT_DAMAGE}
+import plugin.block_rules.{neighbor_input, rule_answer}
 import world.living.{COMBAT_COOLDOWN, COMBAT_DAMAGE, CombatAsks, CombatCalls, HIT_FULL, HIT_IGNORE, Reductions, Victim, armor_step, cooldown_rule, draws_protection, protection_step, resistance_step}
 import world.effects.{INVISIBILITY}
 import world.entity_data.{GLOWING_FLAG}
@@ -215,7 +216,7 @@ import world.potent_sulfur.{SULFUR_LAUNCH, geyser_state_passable}
 import world.vault.{VAULT_ACTIVE, VAULT_EJECTING, VAULT_INACTIVE, VAULT_UNLOCKING, VaultConfig, VaultServer, VaultShared}
 import world.trial_spawner.{ACTIVE, COOLDOWN, EJECTING_REWARD, INACTIVE, TrialConfig, TrialData, TrialFull, WAITING_FOR_PLAYERS, WAITING_FOR_REWARD_EJECTION, empty_spawn, entity_of, full_numbers, names_entity}
 import world.block_entity_updates.{be_after_pre_remove}
-import world.block_rules.{BlockRules}
+import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RuleAction, RuleCall, RuleSkips}
 import world.currents.{InFluids, apply_impulses, current_impulse, fluids_seen_in, normalize}
 import world.damage.{damage_tag_names, Aim, BYPASSES_COOLDOWN, BYPASSES_INVULNERABILITY, DAMAGES_HELMET, Damage, DamageTypes, IS_FALL, IS_FIRE, IS_FREEZING, IS_EXPLOSION, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, ShotAim, resists}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, orb_values}
@@ -1635,6 +1636,130 @@ fn combat_call(dr: mut Driver, frame: CombatFrame, at: CombatAt, chain: List<(us
     if out.fault == none and out.status != none and out.code() >= 0 { answer = some(dr.host.output(i)) }
     unbind_mob_ai(mut dr.host)
     return answer
+}
+
+/// What a level's `block_rules` calls read (CAL-2203), made as a tick or a task between ticks
+/// starts where a claim names a block: each op's chain of claims for each claimed block, by block
+/// ID; entities as they were then, as a `combat` call reads them, `CombatFrame`; and the server's
+/// block state count, which a `set` answer stays below.
+struct RuleFrame {
+    chains: Shared<Map<u32, List<List<(usize, u64)>>>>
+    mobs: Shared<List<MobView>>
+    index: Shared<Map<u64, usize>>
+    directory: Shared<List<OnlinePlayer>>
+    owners: Shared<Owners>?
+    worlds: Shared<List<(u64, String)>>
+    profiles: Shared<Profiles>
+    states: u32
+}
+
+/// The calls of a level's `block_rules` ops, on the server's thread (CAL-2203): set in the level
+/// as a phase of a tick, or a task between ticks, starts, and taken away as it ends. `at` is where
+/// the network's plugin driver is: the value of its box, or with `turn`, the `GoalTurn` a mob's
+/// turn or hurt has it in, which `lend_goal_turn` points the callers at right after the driver
+/// goes in and `end_goal_turn` points them back from right after it comes out. `lent` is the
+/// level whose blocks the calls read; `seed` the world's seed and `time` the game time as the
+/// window opened, which seed each call.
+struct RuleCaller {
+    at: u64
+    turn: bool
+    lent: LentLevel
+    d: usize
+    frame: RuleFrame
+    seed: u64
+    time: i64
+}
+
+impl BlockRuleCalls for RuleCaller {
+    fn neighbor_changed(mut self, ask: NeighborAsk) -> RuleCall {
+        if self.turn {
+            var turn = unsafe { turn_at(self.at) }
+            let turned = rule_call(mut turn.value.driver, self, ask)
+            unsafe { _ = turn.into_ptr() }
+            return turned
+        }
+        var slot = unsafe { driver_at(self.at) }
+        // An empty box is a driver lent to a turn the caller wasn't pointed at.
+        var made = RuleCall.Lent
+        if let dr = mut slot.value { made = rule_call(mut dr, self, ask) }
+        unsafe { _ = slot.into_ptr() }
+        return made
+    }
+}
+
+// The network's plugin driver, the value of its box at `addr`, borrowed where it is, which the
+// caller hands back with `into_ptr`. Nothing holds a view of that value while a level call runs
+// that can reach a neighbour update, so this is the only way to it while a call runs.
+unsafe fn driver_at(addr: u64) -> Box<Driver?> {
+    let cell: [u64; 1] = [addr]
+    return unsafe { cell.as_ptr().cast<*(Driver?)>().read().to_box() }
+}
+
+// What the chain of claims `c`'s frame has for `ask`'s block makes of `neighbor_changed`, called
+// through `dr` (CAL-2203): `MidCall` where the host is in another plugin's call, whose bindings
+// the call would take over; else the chain's answer. That's `Vanilla` where the block has no
+// chain for the op, or its first plugin is disabled, as a fault earlier in the tick disables it,
+// and where the call faulted, ran out of time, was skipped, returned an error or answered out of
+// range. Its block reads read the level, live; its entity reads `c`'s frame. It only reads: no
+// service, event or write.
+fn rule_call(dr: mut Driver, c: RuleCaller, ask: NeighborAsk) -> RuleCall {
+    if dr.host.bindings.service_ctx != 0 { return RuleCall.MidCall }
+    let op = PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED
+    let chain = rule_chain(dr.host, c.frame, ask.block, op) else return RuleCall.Answered(RuleAction.Vanilla)
+    let (i, claim) = chain[0]
+    // The calls at a game time are counted from 0, so each call's place among them is its own.
+    if dr.rule_time != c.time {
+        dr.rule_time = c.time
+        dr.rule_count = 0
+    }
+    let n = dr.rule_count
+    dr.rule_count += 1
+    let world = AbiHandle.make(HANDLE_WORLD, u32.wrap(c.d), 1).raw
+    dr.host.bindings.worlds = some(c.frame.worlds.copy())
+    dr.host.bindings.owners = c.frame.owners.copy()
+    dr.host.bindings.profiles = some(c.frame.profiles.copy())
+    dr.host.bindings.online = some(c.frame.directory.copy())
+    dr.host.bindings.region_world = world
+    dr.host.bindings.blocks = some(c.lent)
+    dr.host.bindings.region = if let o = c.frame.owners { o.value.of(c.d, ask.x >> 4, ask.z >> 4) } else { GLOBAL }
+    let key = "{op} {c.d} {ask.x} {ask.y} {ask.z} {c.time} {n}"
+    let (first, layers) = rule_layers(dr.host, chain, c.seed, key)
+    dr.host.bindings.mob = some(MobCall { provider: PROVIDER_BLOCK_RULES, op: op, entity: 0, acting: false, seed: first, mobs: c.frame.mobs.copy(), index: c.frame.index.copy(), claim: claim, chain: layers })
+    let input = neighbor_input(world, ask, entry_handle(REGISTRY_BLOCK, ask.source).raw)
+    let out = dr.host.call(i, String("block_rules.neighbor_changed"), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, input, slot: SLOT_BLOCK_NEIGHBOR)
+    _ = dr.host.take_clock(i)
+    var action = RuleAction.Vanilla
+    if out.fault == none and out.status != none and out.code() >= 0 {
+        if let answered = rule_answer(dr.host.output(i), c.frame.states) { action = answered }
+    }
+    unbind_mob_ai(mut dr.host)
+    return RuleCall.Answered(action)
+}
+
+// The chain of claims `frame` has the `block_rules` op `op` call for the block `block`
+// (CAL-2203): none where it has none, or where its first plugin is disabled.
+fn rule_chain(host: PluginHost, frame: RuleFrame, block: u32, op: u32) -> List<(usize, u64)>? {
+    let ops = frame.chains.value.find(block) else return none
+    let at = usize(op)
+    if at >= ops.len() or ops[at].is_empty() { return none }
+    let i = ops[at][0].0
+    if i >= host.plugins.len() or not host.plugins[i].enabled { return none }
+    return some(ops[at].copy())
+}
+
+// The seed of the first call of the chain of claims `layers` of a `block_rules` call, from the
+// world's `seed`, keyed by its plugin's ID and `key`, the op, the level, the block's place, the
+// game time and the calls before it at that time; and where the chain has more layers than that
+// one, each with its own seed so keyed (CAL-2203).
+fn rule_layers(host: PluginHost, layers: List<(usize, u64)>, seed: u64, key: String) -> (u64, Shared<List<MobLayer>>?) {
+    let first = seed_mix(seed, "{host.plugins[layers[0].0].manifest.id}\0block_rules {key}")
+    if layers.len() == 1 { return (first, none) }
+    var all = List<MobLayer>()
+    for (i, claim) in layers {
+        let mixed = if all.is_empty() { first } else { seed_mix(seed, "{host.plugins[i].manifest.id}\0block_rules {key}") }
+        all.push(MobLayer { slot: i, claim: claim, seed: mixed })
+    }
+    return (first, some(Shared(all)))
 }
 
 fn player_event(key: own String, value: i64) -> List<u8> {
@@ -5045,10 +5170,14 @@ pub struct Network {
     combat_calls: u64 = 0
     combat_time: i64 = -1
     combat_player: u32? = none
-    // Each op's chain of plugins' `block_rules` claims for each claimed block, by block ID, as the
-    // tick or a task between ticks started, `frame_block_rules` (CAL-2203): what the network's
-    // caller dispatches until the next, so a plugin disabled meanwhile is refused at its own layer.
-    rule_chains: Map<u32, List<List<(usize, u64)>>> = Map<u32, List<List<(usize, u64)>>>()
+    // Each level's frame of plugins' `block_rules` calls, as the tick or a task between ticks
+    // started, `frame_block_rules`, with each op's chain of claims for each claimed block; none
+    // with no claim (CAL-2203). A plugin disabled meanwhile is refused at its own layer.
+    rule_frames: Map<usize, RuleFrame> = Map<usize, RuleFrame>()
+    // Whether the levels with claims have their callers: from each phase of a tick's start to its
+    // end, and a task's between ticks, `rule_task`, which `task_ended` ends (CAL-2203).
+    rule_open: bool = false
+    rule_task: bool = false
     // The blocks claimed for `neighbor_changed` whose neighbour updates every level's facts hook,
     // `BlockRules.hooked`, as `frame_block_rules` last made them (CAL-2203).
     rule_hooked: List<u32> = List<u32>()
@@ -6559,8 +6688,13 @@ impl Network {
         self.park_light(true)
         // Their hits read the entities as this tick starts, as a tick's packets do (CAL-2186).
         self.frame_combat()
+        // Their block updates call plugins' `block_rules` claims as the tick's packet phase
+        // would (CAL-2203).
+        self.frame_block_rules()
+        self.open_rules()
         self.run_scheduled(now)
         self.kill_deferred()
+        self.close_rules()
         self.set_in_tick(false)
         self.park_light(false)
         self.close_screens_for_restart()
@@ -13111,8 +13245,10 @@ impl PeerLookup for Network {
 }
 
 impl WholeTick for Network {
-    // `processPacketsAndTick` runs the packets held for the tick first (CAL-150).
+    // `processPacketsAndTick` runs the packets held for the tick first (CAL-150). Each phase is
+    // a window of plugins' `block_rules` calls, where any level has claims (CAL-2203).
     fn packet_phase(mut self, now: u64) -> bool {
+        self.open_rules()
         let p_sched_0 = self.profiler.clock_ns()
         self.run_scheduled(now)
         // What a packet handled off the server's queue left for its sender once they're back
@@ -13120,7 +13256,9 @@ impl WholeTick for Network {
         self.kill_deferred()
         self.locates_in()
         self.profiler.add_phase_since(PHASE_SCHEDULED, p_sched_0)
-        return self.advance_after_packets(now)
+        let going = self.advance_after_packets(now)
+        self.close_rules()
+        return going
     }
 
     // The global phase (D50), on the server's thread with every actor to hand: what the packet
@@ -13130,6 +13268,7 @@ impl WholeTick for Network {
     // world's world-wide steps, its border, weather, sleep and time, run at vanilla's point in its
     // level's tick in the world phase, as the one region has every world to itself (D52).
     fn global_phase(mut self, now: u64) {
+        self.open_rules()
         self.player_callbacks(PluginPhase.Global)
         let p_fn_0 = self.profiler.clock_ns()
         self.tick_functions()
@@ -13146,10 +13285,12 @@ impl WholeTick for Network {
         // The world's spawn as the levels see it this tick, as `tickChildren` works it out
         // before they tick (CAL-705).
         self.update_effective_respawn()
+        self.close_rules()
     }
 
     // WHOLE holds the lent state throughout, so no actor needs a new share before levels tick.
     fn world_phase(mut self, now: u64) {
+        self.open_rules()
         self.player_callbacks(PluginPhase.World)
         self.observe_hands()
         for d in self.all_levels() {
@@ -13169,6 +13310,7 @@ impl WholeTick for Network {
         self.dispatch_all()
         self.tick_connections(now)
         self.profiler.add_phase_since(PHASE_NETWORK, p_net_0)
+        self.close_rules()
     }
 
     // The barrier (D50), on the server's thread: what was typed into the console, where vanilla's
@@ -13177,6 +13319,7 @@ impl WholeTick for Network {
     // again from where everyone is now, `Regions.barrier`, which hands the lent state out again;
     // and each player sent the chunks that are due.
     fn barrier(mut self) {
+        self.open_rules()
         let p_net_0 = self.profiler.clock_ns()
         // Finish cross-region effects before services snapshot the players.
         self.deliver_entity_mail()
@@ -13201,6 +13344,7 @@ impl WholeTick for Network {
         // The far chunks the players' senders came to are read.
         self.dispatch_all()
         self.profiler.add_phase_since(PHASE_NETWORK, p_chunks_net_0)
+        self.close_rules()
     }
 }
 
@@ -22662,6 +22806,9 @@ impl Network {
         }
         self.driver.value = some(Driver { host: next })
         self.plugin_hosts += 1
+        // Put in where a window of `block_rules` calls is open, it goes on with this host's claims
+        // (CAL-2203).
+        self.reframe_rules()
         // A handshake can run before the first gameplay tick, even on reload.
         if self.net_callbacks() {
             var joined = List<usize>()
@@ -23274,6 +23421,9 @@ impl Network {
         let time = self.world.game_time
         if with_goals { self.levels[d].plugin_goals = some(GoalCaller { at: at, lent: LentLevel.of(self.levels, d), d: d, seed: seed, time: time }) }
         if with_combat { self.levels[d].plugin_combat = some(CombatCaller { at: at, lent: LentLevel.of(self.levels, d), d: d, seed: seed, time: time }) }
+        // The levels' `block_rules` calls go through the turn while it has the driver: no level
+        // call ran since it left the box (CAL-2203).
+        if self.rule_open { self.point_rules(at, true) }
         return true
     }
 
@@ -23290,6 +23440,11 @@ impl Network {
         if turn.frame != none { self.link.keep_mob_ai_clocks(turn.clocks) }
         self.combat_calls = turn.calls
         self.driver.value = some(turn.driver)
+        // And through the box again, before any level call runs (CAL-2203).
+        if self.rule_open {
+            let at = self.driver_at()
+            self.point_rules(at, false)
+        }
     }
 
     // The frame this tick's custom block and entity callbacks read, made as the first of them is
@@ -23456,18 +23611,21 @@ impl Network {
 
     // What a level's block updates ask plugins' `block_rules` claims, as a tick starts, before its
     // packets, or as a task between ticks starts (CAL-2203): the ops claimed for each block, set in
-    // every level as its `BlockRules` where they changed, and each op's chain of claims, which the
-    // network's caller dispatches until the next. A claim names a block, vanilla's or a plugin's,
-    // and one naming no block this server has is left out. A claim begins, ends or passes to
-    // another plugin only between ticks. With no claim, it only clears what an earlier call set,
-    // and allocates nothing.
+    // every level as its `BlockRules` where they changed, and each level's frame of calls, with
+    // each op's chain of claims, which its caller dispatches until the next. A claim names a
+    // block, vanilla's or a plugin's, and one naming no block this server has is left out. A claim
+    // begins, ends or passes to another plugin only between ticks, or as a reload swaps a plugin
+    // in at a tick's barrier. With no claim, it only clears what an earlier call set, and
+    // allocates nothing.
     fn frame_block_rules(mut self) {
         var listed = List<(String, List<List<(usize, AbiHandle)>>)>()
         if let driver = self.driver.value {
             if driver.host.has_block_rules() { listed = driver.host.block_rule_chains() }
         }
-        if not self.rule_chains.is_empty() { self.rule_chains.clear() }
+        if not self.rule_frames.is_empty() { self.rule_frames.clear() }
         var ops = List<u8>()
+        var chains = Map<u32, List<List<(usize, u64)>>>()
+        var states = 0u32
         if not listed.is_empty() {
             var env: Shared<Env>? = none
             for d in 0..self.levels.len() {
@@ -23475,20 +23633,21 @@ impl Network {
                 if env != none { break }
             }
             if let shared = env {
-                for (target, chains) in listed {
+                states = shared.value.facts.codec.total()
+                for (target, claimed) in listed {
                     let block = shared.value.facts.block_named(target.copy()) else continue
                     var layers = List<List<(usize, u64)>>()
                     var mask = 0u8
-                    for op in 0..chains.len() {
+                    for op in 0..claimed.len() {
                         var one = List<(usize, u64)>()
-                        for (i, handle) in chains[op] { one.push((i, handle.raw)) }
+                        for (i, handle) in claimed[op] { one.push((i, handle.raw)) }
                         if not one.is_empty() { mask |= u8.wrap(1u32 << u32.wrap(op)) }
                         layers.push(one)
                     }
                     if mask == 0 { continue }
                     while ops.len() <= usize(block) { ops.push(0u8) }
                     ops[usize(block)] = mask
-                    self.rule_chains.insert(block, layers)
+                    chains.insert(block, layers)
                 }
             }
         }
@@ -23505,6 +23664,162 @@ impl Network {
             self.levels[d].block_rules = rules.copy()
         }
         self.rehook(rules.hooked())
+        self.frame_rules(Shared(chains), states)
+    }
+
+    // Each level's frame of `block_rules` calls (CAL-2203): `chains`, `states`, and what its calls
+    // read of entities, as `combat` calls read them: the level's mobs and the online players as
+    // they are now, taken from its combat frame where `frame_combat` just made one.
+    fn frame_rules(mut self, chains: Shared<Map<u32, List<List<(usize, u64)>>>>, states: u32) {
+        var combat = List<CombatFrame?>()
+        for d in 0..self.levels.len() {
+            var found: CombatFrame? = none
+            if let c = self.combat_frames.find(d) {
+                if c.host == self.plugin_hosts { found = some(c.copy()) }
+            }
+            combat.push(found)
+        }
+        var reads: (Shared<List<OnlinePlayer>>, Shared<Owners>?, Shared<List<(u64, String)>>, Shared<Profiles>)? = none
+        for c in combat {
+            if let f = c {
+                reads = some((f.directory.copy(), f.owners.copy(), f.worlds.copy(), f.profiles.copy()))
+                break
+            }
+        }
+        if reads == none {
+            var joined = List<usize>()
+            let slots = self.by_joining()
+            let (online, held) = self.player_directory(slots, false, mut joined, true)
+            reads = some((online, held, Shared(self.plugin_worlds()), self.users.profiles_snapshot(self.clock.unix_ms)))
+        }
+        let (directory, owners, worlds, profiles) = reads ?? panic("the players were just read")
+        for d in 0..self.levels.len() {
+            let (seen, index) = if let f = combat[d] { (f.mobs.copy(), f.index.copy()) } else { self.mob_frame(d, owners.copy()) }
+            self.rule_frames.insert(d, RuleFrame {
+                chains: chains.copy(), mobs: seen, index: index, directory: directory.copy(), owners: owners.copy(), worlds: worlds.copy(),
+                profiles: profiles.copy(), states: states,
+            })
+        }
+    }
+
+    // The mobs of the level `d` as plugins' calls read them, as they are now, and where each is
+    // among them by its handle (CAL-2203); none for a level with no entities.
+    fn mob_frame(self, d: usize, owners: Shared<Owners>?) -> (Shared<List<MobView>>, Shared<Map<u64, usize>>) {
+        var mobs = List<MobView>()
+        var index = Map<u64, usize>()
+        if d < self.entities.len() {
+            if let es = self.entities[d] {
+                for s in es.list.mob_sights() {
+                    let (cx, cz) = (i32.saturate(s.x.floor()) >> 4, i32.saturate(s.z.floor()) >> 4)
+                    let region = if let o = owners { o.value.of(d, cx, cz) } else { GLOBAL }
+                    index.insert(mob_handle(s.id), mobs.len())
+                    mobs.push(MobView { snapshot: mob_snapshot(s, entry_handle(REGISTRY_ENTITY_TYPE, s.kind).raw), region: region, owned: s.owned })
+                }
+            }
+        }
+        return (Shared(mobs), Shared(index))
+    }
+
+    // The address of the value of the network's plugin driver's box, which stays put for the
+    // network's life: the box is never replaced, only what's in it (CAL-2203).
+    fn driver_at(mut self) -> u64 {
+        return unsafe { u64(addr_of(mut self.driver.value).addr()) }
+    }
+
+    // Gives each level with claims a caller of its `block_rules` calls through the driver where it
+    // is now, `at`: the value of its box, or with `turn` the turn that has it (CAL-2203).
+    fn point_rules(mut self, at: u64, turn: bool) {
+        let seed = u64.wrap(self.world.seed)
+        let time = self.world.game_time
+        for d in 0..self.levels.len() {
+            if not self.levels[d].block_rules.on { continue }
+            var framed: RuleFrame? = none
+            if let frame = self.rule_frames.find(d) { framed = some(frame.copy()) }
+            let frame = framed.take() else continue
+            let caller = RuleCaller { at: at, turn: turn, lent: LentLevel.of(self.levels, d), d: d, frame: frame, seed: seed, time: time }
+            self.levels[d].rule_calls = some(caller)
+        }
+    }
+
+    // Opens a window of plugins' `block_rules` calls, as a phase of a tick or a task between ticks
+    // starts, where any level has claims, with the claims `frame_block_rules` last framed; with
+    // none, one test (CAL-2203). An update of a claimed block outside a window asks no plugin, and
+    // is counted.
+    fn open_rules(mut self) {
+        if self.rule_frames.is_empty() { return }
+        self.rule_open = true
+        let at = self.driver_at()
+        self.point_rules(at, false)
+    }
+
+    // Closes the window `open_rules` opened, as its phase or task ends: no level keeps a caller.
+    fn close_rules(mut self) {
+        if not self.rule_open { return }
+        self.rule_open = false
+        for d in 0..self.levels.len() {
+            self.levels[d].rule_calls = none
+        }
+    }
+
+    // The claims framed again and the window opened again with them, where one's open, as the
+    // plugins whose claims it has may have changed: a host put in, or a reload swapped in
+    // (CAL-2203).
+    fn reframe_rules(mut self) {
+        if not self.rule_open { return }
+        self.close_rules()
+        self.frame_block_rules()
+        self.open_rules()
+    }
+
+    /// For tests: what the levels' claimed `block_rules` ops reached with no plugin to ask, added
+    /// up (CAL-2203).
+    pub fn rule_skips_for_test(self) -> RuleSkips {
+        var all = RuleSkips {}
+        for level in self.levels {
+            all.no_caller += level.rule_skips.no_caller
+            all.mid_call += level.rule_skips.mid_call
+            all.lent += level.rule_skips.lent
+        }
+        return all
+    }
+
+    /// For tests: whether the fast neighbour updates of the level `d` skip the block `block`, as
+    /// they skip `stone` unless a `neighbor_changed` claim on it hooks it (CAL-2203).
+    pub fn plain_neighbour_for_test(self, d: usize, block: u32) -> bool {
+        let shared = self.levels[d].shared_env() else panic("the level {d} has no facts")
+        return shared.value.facts.is_plain_neighbour(block)
+    }
+
+    /// For tests: each level's `strict_rules` set to `on`, so a claimed op reached with no plugin
+    /// to ask panics (CAL-2203).
+    pub fn strict_rules_for_test(mut self, on: bool) {
+        for d in 0..self.levels.len() {
+            self.levels[d].strict_rules = on
+        }
+    }
+
+    /// For tests: `set_block_for_test` as a task between ticks runs it, with the host as if in
+    /// another plugin's call with `mid_call`, or with the driver lent to a turn in the level `d`
+    /// with `lent`, which needs the level to have a combat frame (CAL-2203).
+    pub fn set_block_ruled_for_test(mut self, d: usize, x: i32, y: i32, z: i32, state: u32, mid_call: bool = false, lent: bool = false) -> bool {
+        self.task_begun()
+        var held = 0u64
+        if mid_call {
+            if let dr = mut self.driver.value {
+                held = dr.host.bindings.service_ctx
+                dr.host.bindings.service_ctx = 1
+            }
+        }
+        let lent_turn = lent and self.lend_goal_turn(d, false)
+        assert(lent_turn == lent, "the level {d} has no combat frame to lend a turn")
+        let set = self.levels[d].set_block_limited(x, y, z, state, 3, UPDATE_LIMIT)
+        if lent_turn { self.end_goal_turn(d) }
+        if mid_call {
+            if let dr = mut self.driver.value { dr.host.bindings.service_ctx = held }
+        }
+        self.task_ended()
+        self.drain_between()
+        return set
     }
 
     // Every level's facts with the neighbour updates of `hooked`, the blocks claimed for
@@ -24544,6 +24859,8 @@ impl Network {
         // A swap can change the `combat` claims too, so the frames are made again, with the
         // entities as they are now, for the hits after it in the tick (CAL-2186).
         self.frame_combat()
+        // The rest of the barrier calls the claims of the plugins now in place (CAL-2203).
+        self.reframe_rules()
         self.hooks = self.driver.value!.host.hooks
         if self.permission_paths != none { self.permission_restore = self.connections.len() }
         self.permission_paths = none
@@ -92750,16 +93067,24 @@ impl Network {
             self.levels[d].in_task = true
         }
         // A hit in a task between ticks reads its entities as the task begins (CAL-2186), and its
-        // block updates the blocks claimed then (CAL-2203).
+        // block updates call the blocks claimed then, in a window of its own (CAL-2203).
         if not self.in_tick_now() {
             self.frame_combat()
             self.frame_block_rules()
+            if not self.rule_open {
+                self.open_rules()
+                self.rule_task = self.rule_open
+            }
         }
     }
 
     // The task ended: what waited of its levels' points of interest queued after what's queued
     // already, as `server.execute` queues it (CAL-604).
     fn task_ended(mut self) {
+        if self.rule_task {
+            self.rule_task = false
+            self.close_rules()
+        }
         for d in 0..self.levels.len() {
             self.levels[d].in_task = false
             let due = self.levels[d].pois_due.copy()
