@@ -209,3 +209,24 @@ int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
 | `chunk` | [`handle:chunk`](README.md#handles) | The chunk, in this region. |
 
 Resultado: [`handle:scratch`](README.md#handles). The buffer holding the NBT compound.
+
+## container_set_loot_table
+
+Establece la tabla de botín aún sin sortear y la semilla de un bloque contenedor cargado en esta región. Tras una llamada exitosa, cambia los datos de la entidad de bloque en el orden de escritura de bloques y reemplaza los objetos almacenados. El botín se genera normalmente en el primer acceso. En la misma llamada se puede colocar primero el contenedor con `block_set`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 165 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo de esta región. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | La posición del bloque contenedor que admite botín. |
+| `table` | `str` | El ID de recurso de la tabla de botín. Si se omite el espacio de nombres, se usa `minecraft`. |
+| `seed` | `i64` | La semilla, o cero para usar la fuente aleatoria normal. |
+
+Devuelve 0 si la operación se completa correctamente.

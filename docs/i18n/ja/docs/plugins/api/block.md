@@ -209,3 +209,24 @@ int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
 | `chunk` | [`handle:chunk`](README.md#handles) | The chunk, in this region. |
 
 結果: [`handle:scratch`](README.md#handles). The buffer holding the NBT compound.
+
+## container_set_loot_table
+
+このリージョンに読み込まれたコンテナブロックに、未抽選の戦利品テーブルとシードを設定します。呼び出しに成功すると、ブロックの書き込み順にブロックエンティティのデータを更新し、保存済みのアイテムを置き換えます。戦利品は初回アクセス時に通常どおり抽選されます。同じ呼び出し内で先に `block_set` でコンテナを設置することもできます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 165 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | このリージョンが属するワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 戦利品を生成できるコンテナブロックの座標。 |
+| `table` | `str` | 戦利品テーブルのリソース ID。名前空間を省略すると `minecraft` になります。 |
+| `seed` | `i64` | シード。0 の場合は通常の乱数源を使います。 |
+
+成功時は 0 を返します。

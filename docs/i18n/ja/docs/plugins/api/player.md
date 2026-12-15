@@ -472,3 +472,22 @@ int32_t calcite_v1_player_set_abilities(uint64_t ctx, uint64_t player, const uin
 | `abilities` | [`layout:Abilities`](types.md#abilities) | Only bits 0 through 3 are valid. Flying requires may fly. Both speeds must be finite and between 0 and 1 inclusive. |
 
 成功時は 0 を返します。
+
+## player_heal
+
+呼び出しに成功すると、このリージョンの生存中のプレイヤーの体力を、現在の最大値を超えない範囲で回復します。体力の変化は通常のプレイヤーティックでクライアントに送信されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 164 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_heal(uint64_t ctx, uint64_t player, float amount);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `amount` | `f32` | 加える体力。有限かつ非負でなければなりません。死亡したプレイヤーは復活しません。 |
+
+成功時は 0 を返します。

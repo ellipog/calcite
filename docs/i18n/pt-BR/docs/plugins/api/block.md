@@ -209,3 +209,24 @@ int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
 | `chunk` | [`handle:chunk`](README.md#handles) | The chunk, in this region. |
 
 Resultado: [`handle:scratch`](README.md#handles). The buffer holding the NBT compound.
+
+## container_set_loot_table
+
+Define a tabela de saque ainda não sorteada e a semente de um bloco contêiner carregado nesta região. Após uma chamada bem-sucedida, altera os dados da entidade de bloco na ordem de escrita dos blocos, substituindo os itens armazenados. O saque é sorteado normalmente no primeiro acesso. Na mesma chamada, é possível primeiro colocar o contêiner com `block_set`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 165 | 1.0 | region | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo desta região. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | A posição do bloco contêiner que aceita saque. |
+| `table` | `str` | O ID de recurso da tabela de saque. Se o namespace for omitido, usa `minecraft`. |
+| `seed` | `i64` | A semente, ou zero para usar a fonte aleatória normal. |
+
+Retorna 0 se a operação for bem-sucedida.

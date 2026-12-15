@@ -209,3 +209,24 @@ int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
 | `chunk` | [`handle:chunk`](README.md#handles) | The chunk, in this region. |
 
 结果： [`handle:scratch`](README.md#handles). The buffer holding the NBT compound.
+
+## container_set_loot_table
+
+为本区域内已加载的容器方块设置尚未抽取的战利品表和种子。调用成功后，按方块写入顺序更新方块实体数据，替换原有物品。首次访问容器时按常规方式生成战利品。也可以在同一次调用中先用 `block_set` 放置容器。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 165 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 本区域所在的世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 可生成战利品的容器方块的位置。 |
+| `table` | `str` | 战利品表的资源 ID。省略命名空间时使用 `minecraft`。 |
+| `seed` | `i64` | 种子。设为零时使用常规随机源。 |
+
+成功时返回 0。

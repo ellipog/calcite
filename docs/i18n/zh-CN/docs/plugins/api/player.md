@@ -472,3 +472,22 @@ int32_t calcite_v1_player_set_abilities(uint64_t ctx, uint64_t player, const uin
 | `abilities` | [`layout:Abilities`](types.md#abilities) | Only bits 0 through 3 are valid. Flying requires may fly. Both speeds must be finite and between 0 and 1 inclusive. |
 
 成功时返回 0。
+
+## player_heal
+
+调用成功后为本区域内仍存活的玩家恢复生命值，不超过当前上限。常规玩家刻处理会将生命值变化发送给客户端。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 164 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_heal(uint64_t ctx, uint64_t player, float amount);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 本区域内的玩家。 |
+| `amount` | `f32` | 要增加的生命值，必须为有限且非负的数。不会复活已死亡的玩家。 |
+
+成功时返回 0。

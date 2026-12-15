@@ -182,8 +182,8 @@ The kinds of packet-only objects.
 | `fake_entity` | 1 | An entity, including display entities, that exists only in packets. |
 | `hologram` | 2 | Lines of text floating at a position. |
 | `boss_bar` | 3 | A boss bar. |
-| `scoreboard` | 4 | A sidebar, below-name or list objective. |
-| `tab_list` | 5 | The tab list's header, footer and entries. |
+| `scoreboard` | 4 | 在不更改世界计分板的情况下显示的侧栏计分项或队伍。 |
+| `tab_list` | 5 | 玩家的 Tab 列表中的一条虚拟条目。 |
 | `dialog` | 6 | A dialog screen. |
 | `camera` | 7 | A camera position the player sees from. |
 | `world_border` | 8 | A world border shown to the player alone. |
