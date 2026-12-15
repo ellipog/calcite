@@ -105,6 +105,8 @@ Release discovery reads `https://calcitemc.com/api/releases.json` so servers on 
 
 The default `plugin-reload-registry-policy=refuse` requires `/restart` for plugin reloads that would change synced registries. Live reconfiguration is not available yet. Setting `reconfigure` prevents the server from starting.
 
+For a plugin that exports services, a [live reload](../plugins/reloading.md#services) also checks whether the new version can keep the handles its callers are using.
+
 Plugins go in `plugins/`, beside `server.properties`:
 
 | What | Loads as |
