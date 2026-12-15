@@ -427,6 +427,12 @@ impl WebhookDb {
                 body TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS events_by_time ON events (created);
+            CREATE TABLE IF NOT EXISTS creator_event_cursors (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                event TEXT NOT NULL UNIQUE REFERENCES events(id) ON DELETE CASCADE
+            );
+            INSERT INTO creator_event_cursors (event)
+                SELECT id FROM events WHERE id NOT IN (SELECT event FROM creator_event_cursors) ORDER BY rowid;
             CREATE TABLE IF NOT EXISTS deliveries (
                 hook INTEGER NOT NULL REFERENCES hooks (id) ON DELETE CASCADE,
                 event TEXT NOT NULL REFERENCES events (id) ON DELETE CASCADE,
@@ -536,12 +542,27 @@ impl WebhookDb {
     fn queue(self, id: String, kind: EventKind, body: String, now: i64) ! SqliteError {
         _ = try self.db.execute("INSERT INTO events (id, kind, created, body) VALUES (?, ?, ?, ?)",
             [Value.Text(id.copy()), Value.Text(String(kind.name())), Value.Int(now), Value.Text(body.copy())])
+        _ = try self.db.execute("INSERT INTO creator_event_cursors (event) VALUES (?)", [Value.Text(id.copy())])
         for h in try self.hooks() {
             if h.events.contains(kind) {
                 _ = try self.db.execute("INSERT INTO deliveries (hook, event, due) VALUES (?, ?, ?)",
                     [Value.Int(h.id), Value.Text(id.copy()), Value.Int(now)])
             }
         }
+    }
+
+    pub fn creator_events(self, owner: Owner, project: String, after: i64) -> List<Json> ! SqliteError {
+        let account = "{owner.provider}:{owner.account}"
+        var out: List<Json> = []
+        for row in try self.db.query(#"
+            SELECT json_set(e.body,'$.cursor',c.seq) FROM creator_event_cursors c JOIN events e ON e.id=c.event
+            WHERE c.seq>? AND coalesce(json_extract(e.body,'$.data.publisher'),json_extract(e.body,'$.data.owner'))=?
+            AND (?='' OR json_extract(e.body,'$.data.plugin')=?) ORDER BY c.seq LIMIT 100
+            "#, [Value.Int(after), Value.Text(account), Value.Text(project.copy()), Value.Text(project.copy())]) {
+            let body = row[0].as_text() ?? String()
+            if let ok(doc) = json.parse(body) { out.push(doc) }
+        }
+        return out
     }
 
     /// The last `limit`, at most `LIST_MAX`, events, newest first.

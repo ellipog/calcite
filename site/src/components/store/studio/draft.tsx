@@ -8,8 +8,8 @@ import { useRouter } from 'next/navigation';
 import { useState, type FormEvent } from 'react';
 import { fill, type StoreDict } from '@/lib/i18n/store-en';
 import { STUDIO, studioPath } from '@/lib/store/config';
-import { SUMMARY_MAX, TAGS_MAX } from '@/lib/store/listing';
-import { DESCRIPTION_FILE, DIRECTORY_CATEGORIES, directoryToml, draftProblems, emptyDraft, listOf, NAME_MAX, type Draft, type DraftField, type DraftProblem } from '@/lib/store/studio';
+import { CATEGORIES, SUMMARY_MAX, TAGS_MAX } from '@/lib/store/listing';
+import { DESCRIPTION_FILE, directoryToml, draftProblems, emptyDraft, listOf, NAME_MAX, type Draft, type DraftField, type DraftProblem } from '@/lib/store/studio';
 import { Problems, Requirement } from '../admin/shell';
 import { useStore } from '../context';
 import { Icon } from '../icons';
@@ -74,7 +74,7 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 		e.preventDefault();
 		const next = { ...draft, tags: listOf(tags).map((t) => t.toLowerCase()), authors: listOf(authors) };
 		const taken = fixedId ? [] : projects.map((p) => p.id);
-		const problems = draftProblems(next, DIRECTORY_CATEGORIES.map((c) => c.id), taken);
+		const problems = draftProblems(next, CATEGORIES.map((c) => c.id), taken);
 		setWrong(new Set(problems.map((p) => p.field)));
 		await run(async () => {
 			if (problems.length) throw new Problems(problems.map((p) => problemLine(d, p)));
@@ -129,7 +129,7 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 					{f.category} <Requirement required />
 					<select className="field" name="category" value={draft.category} aria-invalid={invalid('category')} onChange={(e) => set('category', e.target.value)}>
 						<option value="">{s.chooseCategory}</option>
-						{DIRECTORY_CATEGORIES.map((c) => (
+						{CATEGORIES.map((c) => (
 							<option key={c.id} value={c.id}>
 								{c.name[locale]}
 							</option>

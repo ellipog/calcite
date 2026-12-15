@@ -5,6 +5,12 @@ description: 用 Calx 原生库及其清单创建、检查和安装 .calcite 压
 
 # 打包原生插件
 
+## 通过 MCP 发布
+
+登录目录账号后签发创作者密钥。HTTP 客户端向 `POST /mcp` 发送 Bearer 令牌。若使用 stdio，运行 `calx build src/directory/agent.calx -o build/directory-agent`。提供完整的 MCP URL、密钥文件的绝对路径和专用可信包目录的绝对路径。除本机环回外，请使用 HTTPS。
+
+用 `create_project` 创建私有草稿，编辑或上传前用 `get_project` 读取当前修订号。用 `upload_release` 发送 Base64 归档，或用 stdio 的 `upload_file` 指定 `.calcite` 文件名。草稿不会保留插件 ID，也不会更改签名后的目录条目。
+
 在 `plugins/` 之外新建一个目录，放入已为 Linux x86-64 编译好的 Calx 插件（`libhello.so`）和对应的 UTF-8 清单 `plugin.toml`。下面是示例清单。打包自己的插件时，请保留原有的 ID、版本、API 版本、依赖项和能力声明。
 
 ```toml

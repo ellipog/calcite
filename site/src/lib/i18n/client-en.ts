@@ -1,6 +1,18 @@
 import type { Dashboard, Difficulty, GameMode, WorldType } from '@/lib/setup/settings';
 
 export interface ClientDict {
+	profilePlugins: {
+		plugin: string;
+		time: string;
+		share: string;
+		handler: string;
+		total: string;
+		calls: string;
+		selfTime: string;
+		longestCall: string;
+		budgetHits: string;
+		faults: string;
+	};
 	tools: {
 		plan: string; radius: string; estimate: string;
 		search: string; tests: string; differences: string; empty: string; coverage: string; more: string; reset: string;
@@ -281,6 +293,18 @@ export interface ClientDict {
 }
 
 export const CLIENT_EN: ClientDict = {
+	profilePlugins: {
+		plugin: 'Plugin',
+		time: 'Plugin time in ticks',
+		share: 'Share of tick work',
+		handler: 'Handler',
+		total: 'Total',
+		calls: 'Calls',
+		selfTime: 'Self time',
+		longestCall: 'Longest call',
+		budgetHits: 'Budget hits',
+		faults: 'Faults',
+	},
 	tools: {
 		plan: 'Pregeneration time', radius: 'Square radius in blocks', estimate: 'Estimates use the selected benchmark rates. Disk speed, terrain and online players can change the result.',
 		search: 'Search for redstone, proxies, locate…', tests: 'Test scenarios', differences: 'Differences', empty: 'No matches. This does not mean the feature is unsupported.',

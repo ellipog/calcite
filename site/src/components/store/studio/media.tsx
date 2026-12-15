@@ -7,7 +7,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import { ApiError } from '@/lib/store/admin';
-import { BANNER_ART } from '@/lib/store/listing';
+import { bannerOf } from '@/lib/store/listing';
 import {
 	ALT_MAX,
 	GALLERY_IMAGES,
@@ -213,8 +213,6 @@ export function MediaEditor({ id }: { id: string }) {
 	);
 }
 
-const artOf = (id: string) => BANNER_ART[[...id].reduce((n, c) => (31 * n + c.charCodeAt(0)) >>> 0, 0) % BANNER_ART.length];
-
 /** The project as the store will show it, with pending media in place of what it replaces. */
 export function Preview({ p, card = false }: { p: StudioProject; card?: boolean }) {
 	const { d } = useStore();
@@ -231,7 +229,7 @@ export function Preview({ p, card = false }: { p: StudioProject; card?: boolean 
 		<article className={card ? 'preview card-preview' : 'preview'}>
 			<span className={sceneSrc ? 'banner' : 'banner built-in'}>
 				{/* eslint-disable-next-line @next/next/no-img-element */}
-				{sceneSrc ? <img className="scene" alt="" src={sceneSrc} /> : <Backdrop name={artOf(p.id)} />}
+				{sceneSrc ? <img className="scene" alt="" src={sceneSrc} /> : <Backdrop name={bannerOf(p.id)} />}
 				{/* eslint-disable-next-line @next/next/no-img-element */}
 				{iconSrc && <img className="emblem" alt="" src={iconSrc} />}
 			</span>

@@ -60,7 +60,7 @@ The server refuses a reload, and the old version runs on, where:
 - another reload is being made ready;
 - the plugin isn't running, its file is gone, or two files have its ID;
 - the new version fails the checks a start makes: its API or protocol version, its trust, or its build;
-- the plugin generates terrain, or registers content or network hooks that clients get when they join;
+- the plugin generates terrain, or the new version adds, removes or changes custom registry entries or network hooks that clients get when they join;
 - the new version is granted other capabilities or is trusted differently, or ships other data or resource packs;
 - a plugin that depends on it needs a version the new one isn't, and isn't reloaded after it with a new version that takes it, or the new one needs a plugin that isn't running at the version it asks for;
 - the new version breaks a plugin that calls one of its services, and that plugin isn't reloaded after it;
@@ -68,10 +68,20 @@ The server refuses a reload, and the old version runs on, where:
 
 Each refusal that needs a restart says to use `/restart`, and each that `--cascade` would let through says so.
 
-Most refusals come before anything of the old version is touched. Content or network hooks the new version registers, and the services it exports, show only once its `on_load` has run, so the old version's `on_unload` has run by then, as when its `on_load` fails. A version that breaks a caller is refused at that point, and the old version runs on with its services and their handles.
+Most refusals come before anything of the old version is touched. The server checks the new version's registrations and service exports after its `on_load`, so the old version's `on_unload` has already run. If the new version registers the same custom entries and network hooks, the server keeps the existing registrations, IDs and handles. If they differ or the new version breaks a service caller, the old version runs on with its registrations and services.
+
+The default `plugin-reload-registry-policy=refuse` in `calcite.properties` requires `/restart` for changes to synced registries. Live reconfiguration is not available yet. Setting `reconfigure` prevents the server from starting.
 
 ## Native libraries
 
 A native library can't be unloaded, so each native reload maps a copy of its own, in `cache/plugins/reload/<run>/`. The copy is written beside its name and renamed into place, so a crash leaves no half-written library to map. Each copy is mapped at the end of a tick, as it's put in place, so the library's constructors run there and never off the tick. Old versions stay in memory until the server stops, which is why a native plugin can be reloaded at most 32 times in one run; a version refused once its copy is mapped counts too. A start removes the copies of servers that have stopped, and keeps those of a server still running that shares the cache folder. The host doesn't stop threads a native plugin starts itself: end them in `on_unload`, or they keep running the old version's code.
 
 At start, a loose native library (`plugins/<id>.so`, `.dylib` or `.dll`) is mapped from the plugins folder. Windows doesn't let a mapped file be replaced or removed, so rename it first, to a name that doesn't end in the library's extension, such as `<id>.dll.old`, then put the new version in its place. Bundles and source plugins are mapped from the cache and can be replaced as they are.
+
+## Hot restarts {#hot-restarts}
+
+During a pre-warmed `/restart`, the new process prepares native builds, compiles WASM modules and warms the data pack cache. It does not execute plugin code until the old process has saved the world and handed it over. The new process runs `on_load` with the restored session data and loads packs only from plugins that started successfully.
+
+- Saved data stays on disk. Session data, scheduled tasks, queued messages and gameplay random streams carry over for plugins that load and, for player-owned state, players whose connections are handed over. Plugin memory does not carry over.
+- In-flight async operations do not carry over. The new process starts its own operations and runs carried tasks only once the old process releases it.
+- If only commands change, clients can stay in play and receive the new command tree. Other contract changes can require reconfiguration or a transfer. If the new process fails during probation, the old process resumes with its plugins.

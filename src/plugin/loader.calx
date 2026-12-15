@@ -41,7 +41,7 @@ import server.saving.{Save, Saving}
 import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.host.{PermissionSubject, services_at}
-import plugin.host.{Effects, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, SpawnOrder}
+import plugin.host.{BlockWrite, Effects, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, SpawnOrder}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
@@ -75,8 +75,10 @@ import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_TERRAIN}
 import plugin.worldgen.{Generation}
 import plugin.worldgen_selection.{Claim, Claimant, Selection}
+import plugin.block_rules.{RULE_OPS, RULE_RUNS}
 import plugin.combat.{COMBAT_OPS, COMBAT_RUNS, op_handler}
-import plugin.abi_v1.{PROVIDER_COMBAT}
+import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT}
+import plugin.stats.{SLOT_BLOCK_NEIGHBOR}
 import world.living.{WORKER_COMBAT_OPS}
 import plugin.hooks.{ActiveHooks}
 import std.toml.{Toml}
@@ -297,6 +299,11 @@ pub enum Notice {
     /// workers, so every mob of a type it doesn't claim apart for those ops ticks on the tick
     /// thread.
     CombatEveryMob(String)
+    /// Plugins replaced one block's rules: the block, the plugin chosen and the others (CAL-2203).
+    BlockRulesConflict(String, String, List<String>)
+    /// `[block_rules]` in `plugins/overrides.toml` is invalid or names a plugin without that
+    /// claim.
+    InvalidBlockRulesOverride
     RestoreFailed(String)
     /// A line a plugin logged: its ID, level and text.
     Log(String, u32, String)
@@ -367,6 +374,8 @@ pub struct Plugin {
     mob_ai: bool = false
     // Whether it claimed combat for a type (CAL-2186).
     combat: bool = false
+    // Whether it claimed a block's rules (CAL-2203).
+    block_rules: bool = false
     terrain_stops: List<TerrainLease> = []
     terrain_worlds: List<u64> = []
     pool: TerrainPool? = none
@@ -1409,6 +1418,11 @@ impl ServiceRouter for Router {
             let (name, slot) = op_handler(call.op)
             handler = String(name)
             stat = slot
+        } else if call.provider == PROVIDER_BLOCK_RULES {
+            // A `block_rules` op's next layer, its own op; `neighbor_changed` is the only one this
+            // server runs (CAL-2203).
+            handler = String("block_rules.neighbor_changed")
+            stat = SLOT_BLOCK_NEIGHBOR
         }
         let lending = Lending { handler: handler, budget: Budget.Tick, kind: CALL_KIND_PROVIDER, subject: next.claim, stat: stat, mob: some(inner) }
         return self.run_lent(frame, found!, scope, lending, input, parent, owner)
@@ -1697,6 +1711,11 @@ struct Candidate {
     wasm_missed: bool = false
 }
 
+pub struct WarmPlugins {
+    wasm: WasmRuntime? = none
+    modules: Map<String, WasmModule> = Map<String, WasmModule>()
+}
+
 /// Where each plugin goes in the load order: the order, as places in `ms`, and why each plugin
 /// left out was left out.
 pub struct Ordered {
@@ -1980,6 +1999,11 @@ pub struct PluginHost {
     // (CAL-2186).
     combat_policy: Selection = Selection()
     combat_resolved: usize = 0
+    pub rules_conflicts: List<Notice> = []
+    // Which plugins' `block_rules` claims run for each block, and how many claims it last chose
+    // among (CAL-2203).
+    rules_policy: Selection = Selection()
+    rules_resolved: usize = 0
     /// How many times the enabled plugins' goal edits have changed, as a plugin with some loads
     /// or is disabled, which the server reads between ticks to edit its mobs' goals again
     /// (CAL-1853).
@@ -2008,6 +2032,10 @@ pub struct PluginHost {
     pub waiting_clients: List<u64> = List<u64>()
     wasm: WasmRuntime? = none
     pub posts: List<Post> = List<Post>()
+    /// The blocks the region calls set, in the order the calls that set them returned, each only
+    /// if its call succeeded, for the server to set at the end of the step that made them
+    /// (CAL-2200).
+    pub block_writes: List<BlockWrite> = List<BlockWrite>()
     pub settings: Settings
     pub plugins: List<Plugin>
     /// Plugin IDs in the order they loaded.
@@ -2090,11 +2118,57 @@ impl PluginHost {
     /// fixed here, but pack-backed registries won't be numbered until selection.
     pub fn before_packs(settings: own Settings) -> PluginHost {
         var tape = LiveInputs {}
-        return PluginHost.load(settings, [], none, mut tape, true)
+        return PluginHost.load(settings, [], none, mut tape, true, WarmPlugins {})
     }
 
     pub fn before_packs_with_inputs<T: IoTape>(settings: own Settings, tape: mut T) -> PluginHost {
-        return PluginHost.load(settings, [], none, mut tape, true)
+        return PluginHost.load(settings, [], none, mut tape, true, WarmPlugins {})
+    }
+
+    /// Prepares artifacts without mapping native libraries or instantiating WASM. The actual
+    /// load rediscovers the plugins and decides again which ones can load.
+    pub fn prewarm(settings: Settings) -> (WarmPlugins, List<(String, Artifact, bool)>) {
+        var host = PluginHost { settings: settings.copy(), plugins: [], bindings: Bindings.empty(none) }
+        let (found, _) = discover(settings.dir.copy())
+        let ok(policy) = Policy.load(join(settings.dir.copy(), CAPABILITIES_FILE), settings.trusted.copy(), settings.budgets) else return (WarmPlugins {}, [])
+        var refused = 0usize
+        var candidates = host.check(found, policy, mut refused, false)
+        var manifests: List<Manifest> = []
+        for c in candidates { manifests.push(c.manifest.copy()) }
+        let ordered = order(manifests)
+        for (i, problem) in ordered.failed {
+            candidates[i].problem = some(problem.copy())
+        }
+        host.prepare_inputs(mut candidates, false)
+        var warm = WarmPlugins {}
+        var packs: List<(String, Artifact, bool)> = []
+        for i in ordered.order {
+            let c = candidates[i].copy_out()
+            if c.problem != none { continue }
+            if c.foreign {
+                if warm.wasm == none {
+                    if let config = settings.wasm {
+                        if let ok(runtime) = unsafe { WasmRuntime.open(config.copy()) } {
+                            warm.wasm = some(runtime)
+                        }
+                    }
+                }
+                let compiled = if let runtime = warm.wasm {
+                    if let ok(bytes) = wasm_bytes(c.artifact) {
+                        if let ok(code) = runtime.compiler().compile(bytes) { some(code) } else { none }
+                    } else { none }
+                } else { none }
+                if let code = compiled {
+                    warm.modules.insert(c.artifact.hash.copy(), code)
+                }
+            }
+            packs.push((c.manifest.id.copy(), c.artifact.copy(), c.trusted and not c.foreign))
+        }
+        return (warm, packs)
+    }
+
+    pub fn after_prewarm<T: IoTape>(settings: own Settings, tape: mut T, warm: own WarmPlugins) -> PluginHost {
+        return PluginHost.load(settings, [], none, mut tape, true, warm)
     }
 
     pub fn bind_registries(mut self, registries: Shared<Registries>) {
@@ -2111,7 +2185,7 @@ impl PluginHost {
 
     pub fn boot(settings: own Settings, runtimes: own List<dyn Runtime>, vanilla: Shared<Registries>?) -> PluginHost {
         var tape = LiveInputs {}
-        var host = PluginHost.load(settings, runtimes, vanilla, mut tape)
+        var host = PluginHost.load(settings, runtimes, vanilla, mut tape, false, WarmPlugins {})
         host.freeze()
         return host
     }
@@ -2130,8 +2204,9 @@ impl PluginHost {
         self.bindings.hooks = Shared(hooks.registered)
     }
 
-    fn load<T: IoTape>(settings: own Settings, runtimes: own List<dyn Runtime>, vanilla: Shared<Registries>?, tape: mut T, before_packs: bool = false) -> PluginHost {
+    fn load<T: IoTape>(settings: own Settings, runtimes: own List<dyn Runtime>, vanilla: Shared<Registries>?, tape: mut T, before_packs: bool, warm: own WarmPlugins) -> PluginHost {
         let began = unsafe { Instant.now() }
+        var ready = warm
         var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes, bindings: Bindings.empty(vanilla) }
         host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES) | (1u64 << FEATURE_PLUGIN_EVENTS) | (1u64 << FEATURE_VIRTUAL) | (1u64 << FEATURE_MANAGEMENT_RPC)
         let (found, unreadable) = discover(host.settings.dir.copy())
@@ -2180,6 +2255,7 @@ impl PluginHost {
                 host.select_worldgen()
                 host.select_mob_ai()
                 host.select_combat()
+                host.select_block_rules()
                 let took = unsafe { Instant.now() }.nanos_since(began) / 1000
                 host.notices.push(Notice.Summary(0, refused, took))
                 return host
@@ -2195,6 +2271,7 @@ impl PluginHost {
             candidates[i].problem = some(p.copy())
         }
         host.prepare(mut candidates, ordered.order)
+        host.wasm = ready.wasm.take()
         for c in candidates {
             if let p = c.problem.copy() {
                 host.notices.push(Notice.Refused(c.manifest.id.copy(), p))
@@ -2206,7 +2283,8 @@ impl PluginHost {
                 continue
             }
             var c = candidates[i].copy_out()
-            if host.load_one(mut c, policy, mut tape) {
+            var compiled = if c.foreign { ready.modules.remove(c.artifact.hash.copy()) } else { none }
+            if host.load_one(mut c, policy, mut tape, compiled.take()) {
                 continue
             }
             refused += 1
@@ -2216,6 +2294,7 @@ impl PluginHost {
         host.select_worldgen()
         host.select_mob_ai()
         host.select_combat()
+        host.select_block_rules()
         host.deferred.push(Work.PruneCache)
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         host.notices.push(Notice.Summary(host.load_order.len(), refused, took))
@@ -2224,7 +2303,7 @@ impl PluginHost {
 
     // Step 2: each artifact's manifest parsed and checked, its ID unique and not quarantined, and
     // its capabilities decided.
-    fn check(mut self, found: List<Artifact>, policy: Policy, refused: mut usize) -> List<Candidate> {
+    fn check(mut self, found: List<Artifact>, policy: Policy, refused: mut usize, peek_native: bool = true) -> List<Candidate> {
         var out: List<Candidate> = []
         var seen = Map<String, String>()
         for a in found {
@@ -2284,7 +2363,7 @@ impl PluginHost {
                 refused += 1
                 continue
             }
-            if art.kind == Kind.Native and art.manifest == none {
+            if peek_native and art.kind == Kind.Native and art.manifest == none {
                 if let ok(some(d)) = peek(art.path.copy(), m.id.copy(), trusted) {
                     if let ok(v) = Version.parse(d.version.copy()) {
                         m.version = v
@@ -2302,6 +2381,23 @@ impl PluginHost {
 
     // Step 4: each candidate's library ready, in parallel.
     fn prepare(self, candidates: mut List<Candidate>, load_order: List<usize>) {
+        self.prepare_inputs(mut candidates, true)
+        // Resolve aliases in load order, never in worker completion order. Binding even
+        // once more would replace the winning plugin's host table for all its calls.
+        var owners = Map<u64, String>()
+        for i in load_order {
+            let mapped = candidates[i].mapped.take() else continue
+            let address = mapped.bind_address()
+            if let owner = owners.find(address) {
+                candidates[i].problem = some(Problem.DuplicateLibrary(owner.copy()))
+                continue
+            }
+            owners.insert(address, candidates[i].manifest.id.copy())
+            candidates[i].mapped = some(mapped)
+        }
+    }
+
+    fn prepare_inputs(self, candidates: mut List<Candidate>, map_native: bool) {
         var needs_compiler = false
         for c in mut candidates {
             if self.settings.wasm != none and (c.artifact.kind == Kind.Wasm or c.artifact.wasm) {
@@ -2321,27 +2417,23 @@ impl PluginHost {
         parallel for c in mut candidates {
             if c.problem == none {
                 let start = unsafe { Instant.now() }
-                prepare_one(mut c, s, calx_text)
+                let input = ready_input(mut c, s, calx_text)
+                if map_native {
+                    if let ready = input {
+                        let id = c.manifest.id.copy()
+                        match MappedLib.open(ready, id, c.trusted, s.trusted_source.contains(id.copy())) {
+                            ok(lib) => c.mapped = some(lib),
+                            err(e) => c.problem = some(open_problem(e)),
+                        }
+                    }
+                }
                 c.micros = unsafe { Instant.now() }.nanos_since(start) / 1000
             }
-        }
-        // Resolve aliases in load order, never in worker completion order. Binding even
-        // once more would replace the winning plugin's host table for all its calls.
-        var owners = Map<u64, String>()
-        for i in load_order {
-            let mapped = candidates[i].mapped.take() else continue
-            let address = mapped.bind_address()
-            if let owner = owners.find(address) {
-                candidates[i].problem = some(Problem.DuplicateLibrary(owner.copy()))
-                continue
-            }
-            owners.insert(address, candidates[i].manifest.id.copy())
-            candidates[i].mapped = some(mapped)
         }
     }
 
     // Step 5 for one candidate: its runtime's load, its guard and its `on_load`. Whether it loaded.
-    fn load_one<T: IoTape>(mut self, c: mut Candidate, policy: Policy, tape: mut T) -> bool {
+    fn load_one<T: IoTape>(mut self, c: mut Candidate, policy: Policy, tape: mut T, precompiled: own WasmModule?) -> bool {
         let id = c.manifest.id.copy()
         for d in c.manifest.depends {
             if d.soft {
@@ -2406,7 +2498,7 @@ impl PluginHost {
                 // Every WASM plugin runs metered in a store of its own, so each may provide
                 // terrain on the chunk workers (CAL-1736).
                 if self.settings.live_terrain { features |= 1u64 << FEATURE_WORLDGEN }
-                match self.open_wasm(c.artifact, id, c.granted, budgets) {
+                match self.open_compiled_or_wasm(c.artifact, id, precompiled, c.granted, budgets) {
                     ok(instance) => {
                         backend = Backend.Wasm(instance, HostBox.new(id.copy(), c.granted, features))
                         loaded = true
@@ -2484,6 +2576,10 @@ impl PluginHost {
                     self.combat_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.combat.copy() })
                     if every_mob(registration.combat) { self.notices.push(Notice.CombatEveryMob(id.copy())) }
                 }
+                p.block_rules = not registration.block_rules.is_empty()
+                if p.block_rules {
+                    self.rules_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.block_rules.copy() })
+                }
                 for (event, mask) in registration.events {
                     let slot = self.plugins.len()
                     self.subscribe_at(slot, event, mask)
@@ -2538,9 +2634,9 @@ impl PluginHost {
         }
     }
 
-    // Opens plugin `id`'s new version for a live reload, from the module compiled while it was
+    // Opens plugin `id` from the module compiled while it was
     // made ready where there's one, so only the linking is left for the tick.
-    fn open_reloaded(mut self, a: Artifact, id: String, precompiled: own WasmModule?, granted: u64, budgets: Budgets) -> WasmPlugin ! String {
+    fn open_compiled_or_wasm(mut self, a: Artifact, id: String, precompiled: own WasmModule?, granted: u64, budgets: Budgets) -> WasmPlugin ! String {
         match precompiled {
             some(compiled) => {
                 let limits = self.wasm_limits(budgets)
@@ -2696,6 +2792,73 @@ impl PluginHost {
                     ops.push(List<(usize, AbiHandle)>())
                 } else {
                     ops.push(self.combat_policy.op_chain(key.copy(), op, enabled))
+                }
+            }
+            out.push((key.copy(), ops))
+        }
+        return out
+    }
+
+    // Picks which plugin replaces each claimed block's rules, as `[block_rules]` in
+    // `plugins/overrides.toml` pins it, else by priority (CAL-2203).
+    fn select_block_rules(mut self) {
+        let valid = match provider_override(self.settings.dir, "block_rules") {
+            ok(some(value)) => self.rules_policy.configure(value),
+            ok(none) => true,
+            err(_) => false,
+        }
+        self.resolve_block_rules(valid)
+    }
+
+    fn resolve_block_rules(mut self, valid: bool) {
+        let (conflicts, found) = self.rules_policy.resolve()
+        self.rules_resolved = self.rules_policy.claims.len()
+        if (not valid or not found) and not self.rules_policy.warned_invalid {
+            self.notices.push(Notice.InvalidBlockRulesOverride)
+            self.rules_policy.warned_invalid = true
+        }
+        var current = List<Notice>()
+        for c in conflicts {
+            let notice = Notice.BlockRulesConflict(c.target.copy(), c.winner.copy(), c.others.copy())
+            if not self.rules_conflicts.contains(notice.copy()) { self.notices.push(notice.copy()) }
+            current.push(notice)
+        }
+        self.rules_conflicts = current
+    }
+
+    /// Whether any enabled plugin claims a block's rules (CAL-2203).
+    pub fn has_block_rules(self) -> bool {
+        for p in self.plugins {
+            if p.block_rules and p.enabled { return true }
+        }
+        return false
+    }
+
+    /// Each block enabled plugins' `block_rules` claims name, by ID in name order, with each op's
+    /// chain by its ID (CAL-2203): the claims that run for that block, each with its plugin's
+    /// index, empty for an op none covers or this server doesn't run. Whether an ID is a block is
+    /// for the caller, which knows every plugin's blocks.
+    pub fn block_rule_chains(self) -> List<(String, List<List<(usize, AbiHandle)>>)> {
+        var enabled = Set<usize>()
+        for i in 0..self.plugins.len() {
+            if self.plugins[i].enabled and self.plugins[i].block_rules { enabled.insert(i) }
+        }
+        var keys = Set<String>()
+        for c in self.rules_policy.claims {
+            if not enabled.contains(c.index) { continue }
+            for (key, _) in c.targets { keys.insert(key.copy()) }
+        }
+        var ordered = List<String>()
+        for key in keys { ordered.push(key.copy()) }
+        ordered.sort()
+        var out = List<(String, List<List<(usize, AbiHandle)>>)>()
+        for key in ordered {
+            var ops = List<List<(usize, AbiHandle)>>()
+            for op in 0u32..RULE_OPS {
+                if (RULE_RUNS >> op) & 1 == 0 {
+                    ops.push(List<(usize, AbiHandle)>())
+                } else {
+                    ops.push(self.rules_policy.op_chain(key.copy(), op, enabled))
                 }
             }
             out.push((key.copy(), ops))
@@ -3135,6 +3298,7 @@ impl PluginHost {
         self.settle_service_faults()
         if out.effects.invalidate { self.permissions_changed() }
         if not out.effects.posts.is_empty() { self.posts.extend(out.effects.posts) }
+        if not out.effects.blocks.is_empty() { self.block_writes.extend(out.effects.blocks) }
         // A change a service made stays its plugin's, so it can undo it and loses it on a disable.
         for (owner, change) in ordered_players(out.effects, i) {
             self.bindings.project_player(change)
@@ -3177,6 +3341,8 @@ impl PluginHost {
         if self.plugins[i].mob_ai { self.mob_policy.remove(i) }
         // Its types' combat falls to the next claim, or back to vanilla's (CAL-2186).
         if self.plugins[i].combat { self.combat_policy.remove(i) }
+        // Its blocks' rules fall to the next claim, or back to vanilla's (CAL-2203).
+        if self.plugins[i].block_rules { self.rules_policy.remove(i) }
         // Its goal edits end, which the server undoes in its mobs between ticks, never under a
         // goal selector's pass (CAL-1853).
         if self.bindings.drop_goal_edits(u32.wrap(i)) { self.goal_version += 1 }
@@ -3209,6 +3375,7 @@ impl PluginHost {
         if self.generation_policy.claims.len() != previous_claims { self.resolve_worldgen(true) }
         if self.mob_policy.claims.len() != self.mob_resolved { self.resolve_mob_ai(true) }
         if self.combat_policy.claims.len() != self.combat_resolved { self.resolve_combat(true) }
+        if self.rules_policy.claims.len() != self.rules_resolved { self.resolve_block_rules(true) }
     }
 
     // Queue accepted stacks for the server and show them to subsequent callbacks.
@@ -3739,6 +3906,9 @@ impl PluginHost {
         self.combat_policy = Selection()
         self.combat_conflicts.clear()
         self.combat_resolved = 0
+        self.rules_policy = Selection()
+        self.rules_conflicts.clear()
+        self.rules_resolved = 0
         self.events.clear()
         self.plugin_subs = Shared(Map<u32, List<(usize, u32)>>())
         self.hooks = ActiveHooks()
@@ -4632,16 +4802,6 @@ fn builds(c: mut Candidate, s: Settings) -> bool {
     return true
 }
 
-// Step 4 for one candidate: its library extracted, built or opened, or its problem.
-fn prepare_one(c: mut Candidate, s: Settings, calx_text: String) {
-    let input = ready_input(mut c, s, calx_text) else return
-    let id = c.manifest.id.copy()
-    match MappedLib.open(input, id, c.trusted, s.trusted_source.contains(id.copy())) {
-        ok(lib) => c.mapped = some(lib),
-        err(e) => c.problem = some(open_problem(e)),
-    }
-}
-
 // Step 4 for one candidate, short of mapping it: its native library extracted or built, or none
 // where a runtime loads it or it has a problem, which it's given.
 fn ready_input(c: mut Candidate, s: Settings, calx_text: String) -> NativeInput? {
@@ -4928,7 +5088,11 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
                 if f.fault == CLOCK_FUEL and stop == none { wasm.poison_global() }
             }
             host.end(load and out.fault == none and out.code() >= 0)
-            if out.fault == none and out.code() >= 0 { out.effects = effects }
+            if out.fault == none and out.code() >= 0 {
+                out.effects = effects
+            } else {
+                out.effects.reload_registration_rejected = effects.reload_registration_rejected
+            }
             out.ran = true
             out.wall = wall
             out
@@ -5419,7 +5583,7 @@ impl PluginHost {
             native = true
         } else if r.foreign and self.settings.wasm != none {
             runtime = String("wasm")
-            match self.open_reloaded(a, id, precompiled, r.granted, r.budgets) {
+            match self.open_compiled_or_wasm(a, id, precompiled, r.granted, r.budgets) {
                 ok(instance) => backend = Backend.Wasm(instance, HostBox.new(id.copy(), r.granted, features)),
                 err(e) => return self.not_reloaded(id, from, Problem.LoadFailed(e)),
             }
@@ -5448,10 +5612,6 @@ impl PluginHost {
         }
         let events = self.events.copy()
         let subs = self.plugin_subs.copy()
-        let custom = self.bindings.custom.copy()
-        let hooks = self.bindings.hooks.copy()
-        let subscription = self.bindings.next_subscription
-        let late = self.bindings.custom.value.late + self.bindings.hooks.value.late
         self.unsubscribe(i)
         // The old version's goal edits are set aside, so the new one's edit the goals afresh, from
         // the first handle, rather than clash with them (CAL-1853).
@@ -5481,7 +5641,9 @@ impl PluginHost {
         })
         self.bindings.plugin = u32.wrap(i)
         let token = self.begin_service_call(id.copy(), SCOPE_GLOBAL, true, [])
-        var out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, String("on_load"), SLOT_LOAD, Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])
+        var checking = self.bindings.copy()
+        checking.check_reload = true
+        var out = invoke(mut self.plugins[i], mut self.runtimes, checking, String("on_load"), SLOT_LOAD, Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])
         self.end_service_call(token, mut out)
         var fresh = self.plugins.remove(i)
         fresh.load_micros = out.micros
@@ -5490,6 +5652,8 @@ impl PluginHost {
         if let f = out.fault {
             self.notices.push(Notice.Faulted(f.copy()))
             problem = some(Problem.OnLoadFault(f.message.copy()))
+        } else if out.effects.reload_registration_rejected {
+            problem = some(Problem.ReloadRegistries)
         } else if out.code() < 0 {
             problem = some(Problem.OnLoad(out.code()))
         }
@@ -5502,12 +5666,15 @@ impl PluginHost {
         }
         let registration = out.effects.load.take()
         if problem == none {
+            let owner = u32.wrap(i)
             if let reg = registration {
-                if reg.custom.late + reg.hooks.late != late {
+                if not reg.custom.reload_matches(owner) or not reg.hooks.reload_matches(owner) {
                     problem = some(Problem.ReloadRegistries)
                 } else if not reg.worldgen.is_empty() {
                     problem = some(Problem.ReloadWorldgen)
                 }
+            } else if self.bindings.custom.value.owns(owner) or self.bindings.hooks.value.owns(owner) {
+                problem = some(Problem.ReloadRegistries)
             }
         }
         // A caller of a service the new version breaks must be put in place after it, to look
@@ -5532,9 +5699,6 @@ impl PluginHost {
             self.events = events
             self.plugin_subs = subs
             self.rebuild_hooks()
-            self.bindings.custom = custom
-            self.bindings.hooks = hooks
-            self.bindings.next_subscription = subscription
             self.bindings.goal_edits = goal_edits
             self.bindings.path_edits = path_edits
             if let s = mut self.services { s.value.put_back(id.copy(), held) }
@@ -5552,10 +5716,12 @@ impl PluginHost {
         let to = "{fresh.manifest.version}"
         let was_mob = old.mob_ai
         let was_combat = old.combat
+        let was_rules = old.block_rules
         let was_provider = self.bindings.permissions == some(u32.wrap(i))
         let claimed = old.permission_priority != none
         if was_mob { self.mob_policy.remove(i) }
         if was_combat { self.combat_policy.remove(i) }
+        if was_rules { self.rules_policy.remove(i) }
         if let reg = registration {
             fresh.permission_priority = reg.permission_priority
             fresh.mob_ai = not reg.mob_ai.is_empty()
@@ -5575,6 +5741,14 @@ impl PluginHost {
                 self.combat_policy.claims.insert(place, Claimant { index: i, id: id.copy(), targets: reg.combat.copy() })
                 if every_mob(reg.combat) { self.notices.push(Notice.CombatEveryMob(id.copy())) }
             }
+            fresh.block_rules = not reg.block_rules.is_empty()
+            if fresh.block_rules {
+                var place = 0usize
+                while place < self.rules_policy.claims.len() and self.rules_policy.claims[place].index < i {
+                    place += 1
+                }
+                self.rules_policy.claims.insert(place, Claimant { index: i, id: id.copy(), targets: reg.block_rules.copy() })
+            }
             for (event, mask) in reg.events {
                 self.subscribe_at(i, event, mask)
             }
@@ -5583,7 +5757,7 @@ impl PluginHost {
             if had_goals or reg.goals.len() != self.bindings.goal_edits.value.len() { self.goal_version += 1 }
             // And its path edits are applied again, the same ones changing nothing (CAL-2138).
             if had_paths or reg.paths.len() != self.bindings.path_edits.value.len() { self.path_version += 1 }
-            self.bindings.commit(reg)
+            self.bindings.commit(reg, keeping_contract: true)
         } else {
             if had_goals { self.goal_version += 1 }
             if had_paths { self.path_version += 1 }
@@ -5591,6 +5765,7 @@ impl PluginHost {
         self.posts.extend(out.effects.posts)
         let is_mob = fresh.mob_ai
         let is_combat = fresh.combat
+        let is_rules = fresh.block_rules
         let claims_now = fresh.permission_priority != none
         old.enabled = false
         old.guard.disable()
@@ -5604,6 +5779,7 @@ impl PluginHost {
         if claimed or claims_now { self.select_permissions() }
         if was_mob or is_mob { self.resolve_mob_ai(true) }
         if was_combat or is_combat { self.resolve_combat(true) }
+        if was_rules or is_rules { self.resolve_block_rules(true) }
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         self.notices.push(Notice.Reloaded(id.copy(), from.copy(), to, runtime, took))
         _ = self.call(i, String("on_reload"), SCOPE_GLOBAL, Budget.Load, CALL_KIND_RELOAD, 0, from.to_bytes())
@@ -5673,9 +5849,6 @@ impl PluginHost {
         }
         if self.plugins[i].worldgen or self.plugins[i].pool != none {
             return some(Problem.ReloadWorldgen)
-        }
-        if self.bindings.custom.value.owns(u32.wrap(i)) or self.bindings.hooks.value.owns(u32.wrap(i)) {
-            return some(Problem.ReloadRegistries)
         }
         if r.granted != self.plugins[i].granted or r.trusted != self.plugins[i].trusted {
             return some(Problem.ReloadCapabilities)
@@ -5790,6 +5963,11 @@ pub struct Driver {
     // The packet the server sends that the calls are for, or none for what a client sends
     // (CAL-2072).
     out: OutCall? = none
+    /// How many `block_rules` calls were made at the game time `rule_time`, which seeds each
+    /// (CAL-2203). Kept with the driver, which a mob's turn borrows, so a call counts the same
+    /// wherever the driver is.
+    pub rule_time: i64 = -1
+    pub rule_count: u64 = 0
 }
 
 impl NetPlugins for Driver {

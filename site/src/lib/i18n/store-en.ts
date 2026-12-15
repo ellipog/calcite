@@ -17,7 +17,7 @@ export interface StoreDict {
 		filters: string;
 		savedToggle: string;
 		sortLabel: string;
-		sort: { trending: string; best: string; popular: string; updated: string; name: string };
+		sort: { best: string; updated: string; name: string };
 		layout: string;
 		density: { list: string; large: string; normal: string; compact: string };
 		all: string;
@@ -32,12 +32,11 @@ export interface StoreDict {
 		noSavedPorts: string;
 		browseAll: string;
 	};
-	card: { downloads: string; save: string; saved: string; unsave: string; saveNamed: string; more: string; less: string };
+	card: { save: string; saved: string; unsave: string; saveNamed: string; more: string; less: string };
 	clients: { vanilla: string };
 	port: { unofficial: string; confirmed: string };
 	badges: Record<Badge | 'Verified CI Build', string>;
 	page: {
-		downloads: string;
 		source: string;
 		homepage: string;
 		issues: string;
@@ -59,7 +58,6 @@ export interface StoreDict {
 		authors: string;
 		maintainers: string;
 		license: string;
-		commands: string;
 		releases: string;
 		releaseDetails: string;
 		pluginApi: string;
@@ -83,26 +81,7 @@ export interface StoreDict {
 	};
 	capabilities: Record<Capability, string>;
 	targets: Record<Target, string>;
-	gallery: { label: string; enlarge: string; shot: string; previous: string; next: string; prev: string; nextShort: string; close: string; video: string; play: string };
-	player: {
-		label: string;
-		close: string;
-		play: string;
-		pause: string;
-		replay: string;
-		mute: string;
-		unmute: string;
-		fullscreen: string;
-		exitFullscreen: string;
-		seek: string;
-		volume: string;
-		speed: string;
-		speedNamed: string;
-		buffering: string;
-		unavailable: string;
-		resume: string;
-		noFullscreen: string;
-	};
+	gallery: { label: string; enlarge: string; shot: string; previous: string; next: string; prev: string; nextShort: string; close: string };
 	units: { b: string; kb: string; mb: string };
 	admin: AdminDict;
 	studio: StudioDict;
@@ -329,7 +308,7 @@ export const STORE_EN: StoreDict = {
 		filters: 'Filters',
 		savedToggle: 'Saved',
 		sortLabel: 'Sort by',
-		sort: { trending: 'Trending', best: 'Best match', popular: 'Most downloaded', updated: 'Recently updated', name: 'Name (A-Z)' },
+		sort: { best: 'Best match', updated: 'Recently updated', name: 'Name (A-Z)' },
 		layout: 'Layout',
 		density: { list: 'List', large: 'Large grid', normal: 'Standard grid', compact: 'Compact grid' },
 		all: 'All',
@@ -344,12 +323,11 @@ export const STORE_EN: StoreDict = {
 		noSavedPorts: 'No saved Mod Ports',
 		browseAll: 'Browse all',
 	},
-	card: { downloads: 'Downloads', save: 'Save', saved: 'Saved', unsave: 'Remove from saved', saveNamed: 'Save {name}', more: '+{n} more', less: 'Less' },
+	card: { save: 'Save', saved: 'Saved', unsave: 'Remove from saved', saveNamed: 'Save {name}', more: '+{n} more', less: 'Less' },
 	clients: { vanilla: 'Vanilla client' },
 	port: { unofficial: 'Unofficial', confirmed: 'Confirmed official' },
 	badges: { 'WASM Sandboxed': 'WASM Sandboxed', 'Safe Native Calx': 'Safe Native Calx', 'Trusted Native': 'Trusted Native', 'Verified CI Build': 'Verified CI Build' },
 	page: {
-		downloads: '{n} downloads',
 		source: 'Source',
 		homepage: 'Homepage',
 		issues: 'Issues',
@@ -371,7 +349,6 @@ export const STORE_EN: StoreDict = {
 		authors: 'Authors',
 		maintainers: 'Port maintainers',
 		license: 'License or permission',
-		commands: 'Commands',
 		releases: 'Releases',
 		releaseDetails: 'Release details',
 		pluginApi: 'Plugin API',
@@ -436,27 +413,6 @@ export const STORE_EN: StoreDict = {
 		prev: 'Previous',
 		nextShort: 'Next',
 		close: 'Close',
-		video: 'Video',
-		play: 'Play {name} video',
-	},
-	player: {
-		label: '{name} video',
-		close: 'Close video',
-		play: 'Play',
-		pause: 'Pause',
-		replay: 'Replay',
-		mute: 'Mute',
-		unmute: 'Unmute',
-		fullscreen: 'Fullscreen',
-		exitFullscreen: 'Exit fullscreen',
-		seek: 'Seek',
-		volume: 'Volume',
-		speed: 'Playback speed',
-		speedNamed: 'Playback speed {rate}',
-		buffering: 'Buffering',
-		unavailable: 'Video unavailable',
-		resume: 'Press play to resume',
-		noFullscreen: 'Fullscreen unavailable',
 	},
 	units: { b: '{n} B', kb: '{n} KB', mb: '{n} MB' },
 	admin: {

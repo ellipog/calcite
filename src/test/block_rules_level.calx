@@ -1,0 +1,613 @@
+/// Checks a level's side of plugins' `block_rules` claims for `neighbor_changed` (CAL-2203),
+/// through a test caller standing in for the network's: a claimed block's neighbour update asks
+/// the caller in its `neighborChanged`'s place, even a plain block the fast paths would skip, as
+/// the claim hooks it until no claim names it; the answers `vanilla`, `keep` and `set` run vanilla's code, nothing, or `setBlock` with flags 3; a
+/// claim answering `vanilla` everywhere leaves the level as one with none, with and without
+/// `redstone_experiments`; with no caller, or a caller in another plugin's call, the update is
+/// vanilla's and counted; a worker's view gets the claims but never the caller; a dry run's view
+/// gets them too, and marks the op it reaches, uncounted, for the run to stop; and a custom
+/// block's template and then its `neighbor` callback run only where the chain answers `vanilla`.
+module test.block_rules_level
+
+import nbt.snbt.{parse}
+import plugin.abi_v1.{REGISTRY_BLOCK, STATUS_OK}
+import plugin.registries.{PluginRegistries}
+import random.taped.{TapedRandom}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded}
+import server.level.{Level, SPAWN_RADIUS}
+import std.env.{variable}
+import std.process.{Command, current_exe}
+import storage.chunk.{ChunkFormat}
+import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RULE_NEIGHBOR, RULE_POWER, RuleAction, RuleCall, RuleSkips}
+import world.callbacks.{BLOCK_NEIGHBOR}
+import world.chunk.{AIR_STATE, BlockStates}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.level_queue.{QueueEntry}
+import world.level_writer.{UPDATE_ALL}
+import world.pos.{ChunkPos}
+import worldgen.facts.{Facts}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+// The level random's seed in each test.
+const SEED: i64 = 2203
+
+// The row the tests build on, one block above the flat world's grass.
+const Y: i32 = -60
+
+fn check(got: bool, what: String) {
+    if not got {
+        panic(what)
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+// The built-in registries, and plains as the one biome, in a world from y -64 to 320, with the
+// block states of `f`, custom ones among them.
+fn context(f: Facts) -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    var made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    made.states = f.codec.copy()
+    return ChunkContext { format: made, table: f.table.copy(), min_section: -4, sections: 24, sky_light: true }
+}
+
+// The flat world: bedrock, two dirt and grass, by vanilla's IDs, air from y -60, its sections
+// holding the states of `table`.
+fn flat_chunk(table: BlockStates) -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, table)
+    let made = world.take_chunk() else panic("the flat world has no chunk")
+    return made
+}
+
+fn registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(full(String(name)), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+// The block facts, from the built-in block and fluid registries.
+fn facts() -> Facts {
+    return match Facts.new(registry(5, "block"), registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+// A flat level, its spawn's chunks full and given the facts, with a player at its middle, so
+// its chunks tick, its random seeded with `SEED`, and `redstone_experiments` on where `on`.
+fn flat_level(f: Facts, on: bool) -> Level {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk(f.table.copy()))
+    level.open(none, context(f), none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            check(level.read_chunk(ChunkPos { x: x, z: z }, [], Loaded.Generate, []), "a spawn chunk wasn't asked for")
+        }
+    }
+    check(level.full_around(spawn, SPAWN_RADIUS), "the spawn isn't full")
+    level.add_player(spawn, 1)
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    level.set_random(TapedRandom.new(SEED))
+    level.experimental_redstone = on
+    return level
+}
+
+fn block_of(f: Facts, name: str) -> u32 {
+    return match f.named_block(String(name)) {
+        ok(b) => b,
+        err(_) => panic("no block {name}"),
+    }
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return f.default_state(block_of(f, name))
+}
+
+fn set(level: mut Level, x: i32, y: i32, z: i32, state: u32, what: str) {
+    check(level.set_block(x, y, z, state, UPDATE_ALL), what)
+}
+
+fn lit(f: Facts, level: Level, x: i32, y: i32, z: i32) -> bool {
+    return f.get_bool(level.spawn_state(x, y, z), String("lit"))
+}
+
+// Runs `ticks` ticks of the level's blocks, as `ServerLevel.tick` runs them.
+fn run(level: mut Level, ticks: i32) {
+    for _ in 0..ticks {
+        level.game_time += 1
+        level.run_block_ticks()
+    }
+}
+
+// The level's report of anything Calcite doesn't do yet, which none of these does.
+fn quiet(level: mut Level, what: str) {
+    var out = String("")
+    for e in level.take_lines() {
+        if e.message.contains("isn't in Calcite yet") {
+            out = "{out}{e.message}; "
+        }
+    }
+    if not out.is_empty() {
+        panic("{what} reported {out}")
+    }
+}
+
+// Rules claiming the blocks `names` for the op `op`.
+fn claiming(f: Facts, names: List<str>, op: u8) -> BlockRules {
+    var ops = List<u8>()
+    for n in names {
+        let i = usize(block_of(f, n))
+        while ops.len() <= i {
+            ops.push(0u8)
+        }
+        ops[i] = ops[i] | op
+    }
+    return BlockRules.of(ops)
+}
+
+// Gives `level` the claims `rules` as the network does as a tick starts: its facts made again
+// from `f`, which hook no claimed block, with the blocks `rules` claims for `neighbor_changed`
+// hooked.
+fn rule(level: mut Level, f: Facts, rules: BlockRules) {
+    level.rehooked(f.with_hooked_neighbours(rules.hooked()))
+    level.block_rules = rules.copy()
+}
+
+// Whether the level's facts let the fast neighbour updates skip the block `block`.
+fn skippable(level: Level, block: u32) -> bool {
+    let env = level.shared_env() else panic("the level has no facts")
+    return env.value.facts.is_plain_neighbour(block)
+}
+
+// The network's caller, as a test has it: each ask sent to `out`, then answered `answer`; or
+// not asked where `busy`, as the host is in another plugin's call, or `lent`, as a caller left
+// pointing where the network's driver was before a mob's turn took it or gave it back.
+struct Calls {
+    answer: RuleAction
+    busy: bool = false
+    lent: bool = false
+    out: Sender<NeighborAsk>
+}
+
+impl BlockRuleCalls for Calls {
+    fn neighbor_changed(mut self, ask: NeighborAsk, here: u64, time: i64) -> RuleCall {
+        check(here != 0 and time >= 0, "the level asked from no address, or at a time before 0")
+        self.out.send(ask)
+        if self.busy {
+            return RuleCall.MidCall
+        }
+        if self.lent {
+            return RuleCall.Lent
+        }
+        return RuleCall.Answered(self.answer)
+    }
+}
+
+// The asks the caller sent since this was last asked.
+fn asked(r: mut Receiver<NeighborAsk>) -> List<NeighborAsk> {
+    var all = List<NeighborAsk>()
+    while let a = r.next() {
+        all.push(a)
+    }
+    return all
+}
+
+fn no_skips(level: Level, what: str) {
+    check(level.rule_skips.is_empty(), "{what}: a claimed block's op was reached with no plugin to ask")
+}
+
+// Stone, a plain block the fast paths skip, claimed and so hooked: a block set beside it asks
+// the caller once, for the stone, with what vanilla's update carries, the stone inside its chunk,
+// on its edge with the block set inside it, and on its edge with the block set across it, in the
+// next chunk, where the fast path doesn't run. Unclaimed, or claimed for another op only, it's
+// never asked, and it's plain again once no claim names it.
+fn stone_reached(f: Facts) {
+    let stone = named(f, "stone")
+    let block = block_of(f, "stone")
+    check(f.is_plain_neighbour(block), "vanilla's stone isn't plain")
+    for x in [6, 0, 15] {
+        var level = flat_level(f, false)
+        var r = Receiver<NeighborAsk>()
+        rule(mut level, f, claiming(f, ["stone"], RULE_NEIGHBOR))
+        check(not skippable(level, block), "the claimed stone isn't hooked")
+        level.rule_calls = some(Calls { answer: RuleAction.Vanilla, out: r.sender() })
+        set(mut level, x, Y, 6, stone, "the stone wasn't set")
+        _ = asked(mut r)
+        set(mut level, x + 1, Y, 6, named(f, "dirt"), "the dirt wasn't set")
+        let got = asked(mut r)
+        check(got.len() == 1, "the claimed stone at x {x} was asked {got.len()} times, not once")
+        let a = got[0]
+        check(a.state == stone and a.x == x and a.y == Y and a.z == 6, "the ask isn't the stone's")
+        check(not a.moved and a.o == none, "the ask isn't vanilla's update: moved {a.moved}, an orientation {a.o != none}")
+        // Taken away beside it too.
+        set(mut level, x + 1, Y, 6, AIR_STATE, "the dirt wasn't taken away")
+        check(asked(mut r).len() == 1, "the claimed stone wasn't asked as the dirt went")
+        no_skips(level, "the stone")
+        // The claim gone, the stone is plain again, its facts the world's, and never asked.
+        rule(mut level, f, BlockRules {})
+        check(skippable(level, block), "stone no claim names is still hooked")
+        set(mut level, x + 1, Y, 6, named(f, "dirt"), "the dirt wasn't set again")
+        check(asked(mut r).is_empty(), "stone no claim names was asked")
+        quiet(mut level, "the stone")
+    }
+    var other = flat_level(f, false)
+    var r = Receiver<NeighborAsk>()
+    rule(mut other, f, claiming(f, ["stone"], RULE_POWER))
+    check(skippable(other, block), "stone claimed for another op was hooked")
+    other.rule_calls = some(Calls { answer: RuleAction.Vanilla, out: r.sender() })
+    set(mut other, 6, Y, 6, stone, "the stone wasn't set")
+    set(mut other, 7, Y, 6, named(f, "dirt"), "the dirt wasn't set")
+    check(asked(mut r).is_empty(), "stone claimed for another op was asked its neighbor_changed")
+    println("ok stone reached")
+}
+
+// A lamp claimed, answering `answer`, with a redstone block set beside it: whether it's lit, and
+// what's there.
+fn lamp_answers(f: Facts, answer: RuleAction) -> (bool, u32) {
+    var level = flat_level(f, false)
+    var r = Receiver<NeighborAsk>()
+    rule(mut level, f, claiming(f, ["redstone_lamp"], RULE_NEIGHBOR))
+    level.rule_calls = some(Calls { answer: answer, out: r.sender() })
+    set(mut level, 6, Y, 6, named(f, "redstone_lamp"), "the lamp wasn't set")
+    _ = asked(mut r)
+    set(mut level, 5, Y, 6, named(f, "redstone_block"), "the redstone block wasn't set")
+    let got = asked(mut r)
+    check(got.len() == 1, "the claimed lamp was asked {got.len()} times, not once")
+    no_skips(level, "the lamp")
+    quiet(mut level, "the lamp")
+    return (lit(f, level, 6, Y, 6), level.spawn_state(6, Y, 6))
+}
+
+// `vanilla` runs the lamp's own code, which lights it; `keep` runs nothing; `set` sets the block
+// the answer names.
+fn answers(f: Facts) {
+    let (on, _) = lamp_answers(f, RuleAction.Vanilla)
+    check(on, "a lamp whose chain answered vanilla didn't light")
+    let (kept, _) = lamp_answers(f, RuleAction.Keep)
+    check(not kept, "a lamp whose chain answered keep lit")
+    let gold = named(f, "gold_block")
+    let (_, there) = lamp_answers(f, RuleAction.Set(gold))
+    check(there == gold, "a lamp whose chain answered set isn't the block it named")
+    println("ok answers")
+}
+
+// Every block in the box from x 0 to 12, y -61 to -57, z 2 to 10.
+fn box_states(level: Level) -> List<u32> {
+    var all = List<u32>()
+    for x in 0..13 {
+        for y in -61..-56 {
+            for z in 2..11 {
+                all.push(level.spawn_state(x, y, z))
+            }
+        }
+    }
+    return all
+}
+
+// Wire from a redstone block to a lamp, a torch under a block, a repeater, stone among it all,
+// built, run, and taken apart: what `level` ends as.
+fn build(f: Facts, level: mut Level) {
+    let stone = named(f, "stone")
+    for z in 2..11 {
+        set(mut level, 0, Y, z, stone, "the stone wall wasn't set")
+    }
+    set(mut level, 6, Y, 4, named(f, "redstone_lamp"), "the lamp wasn't set")
+    for x in 1..6 {
+        set(mut level, x, Y, 4, named(f, "redstone_wire"), "the wire wasn't set")
+    }
+    set(mut level, 1, Y, 3, stone, "the stone beside the wire wasn't set")
+    set(mut level, 1, Y, 5, named(f, "redstone_block"), "the redstone block wasn't set")
+    run(mut level, 3)
+    set(mut level, 8, Y, 8, stone, "the torch's block wasn't set")
+    set(mut level, 8, Y + 1, 8, named(f, "redstone_torch"), "the torch wasn't set")
+    set(mut level, 9, Y, 8, named(f, "redstone_lamp"), "the second lamp wasn't set")
+    set(mut level, 7, Y, 8, named(f, "redstone_wire"), "the wire by the torch wasn't set")
+    run(mut level, 4)
+    set(mut level, 1, Y, 5, AIR_STATE, "the redstone block wasn't taken away")
+    set(mut level, 8, Y + 1, 8, AIR_STATE, "the torch wasn't taken away")
+    set(mut level, 8, Y, 8, AIR_STATE, "the torch's block wasn't taken away")
+    run(mut level, 8)
+    set(mut level, 3, Y, 4, stone, "the stone across the wire wasn't set")
+    run(mut level, 4)
+}
+
+// The same built in a level with no claims and in one with every block it uses claimed and
+// answering `vanilla`: the same blocks, the same draws after, and the claimed one asked.
+fn same_as_vanilla(f: Facts, on: bool) {
+    var plain = flat_level(f, on)
+    build(f, mut plain)
+    var claimed = flat_level(f, on)
+    var r = Receiver<NeighborAsk>()
+    rule(mut claimed, f, claiming(f, ["stone", "redstone_lamp", "redstone_wire", "redstone_torch", "redstone_wall_torch", "redstone_block", "dirt", "grass_block"], RULE_NEIGHBOR))
+    claimed.rule_calls = some(Calls { answer: RuleAction.Vanilla, out: r.sender() })
+    build(f, mut claimed)
+    let got = asked(mut r)
+    check(got.len() > 20, "the claimed level was asked only {got.len()} times")
+    var oriented = 0
+    for a in got {
+        if a.o != none {
+            oriented += 1
+        }
+    }
+    if on {
+        check(oriented > 0, "no ask carried an orientation with redstone_experiments")
+    } else {
+        check(oriented == 0, "an ask carried an orientation without redstone_experiments")
+    }
+    check(box_states(plain) == box_states(claimed), "a claim answering vanilla left other blocks than none, redstone_experiments {on}")
+    var a = plain.lend_random()
+    var b = claimed.lend_random()
+    for _ in 0..8 {
+        check(a.next_int_below(1000) == b.next_int_below(1000), "a claim answering vanilla moved the level's random, redstone_experiments {on}")
+    }
+    plain.give_back_random(a)
+    claimed.give_back_random(b)
+    no_skips(claimed, "the claimed build")
+    quiet(mut plain, "the plain build")
+    quiet(mut claimed, "the claimed build")
+    println("ok same as vanilla, redstone_experiments {on}")
+}
+
+// With claims and no caller, the update is vanilla's, counted; with a caller in another
+// plugin's call, or one pointing at a driver a mob's turn has, too, each counted apart.
+fn skips(f: Facts) {
+    var level = flat_level(f, false)
+    rule(mut level, f, claiming(f, ["redstone_lamp"], RULE_NEIGHBOR))
+    set(mut level, 6, Y, 6, named(f, "redstone_lamp"), "the lamp wasn't set")
+    set(mut level, 5, Y, 6, named(f, "redstone_block"), "the redstone block wasn't set")
+    check(lit(f, level, 6, Y, 6), "a claimed lamp with no caller didn't light as vanilla's does")
+    check(level.rule_skips.no_caller == 1 and level.rule_skips.mid_call == 0 and level.rule_skips.lent == 0, "the lamp's ask with no caller wasn't counted once")
+    var busy = flat_level(f, false)
+    var r = Receiver<NeighborAsk>()
+    rule(mut busy, f, claiming(f, ["redstone_lamp"], RULE_NEIGHBOR))
+    busy.rule_calls = some(Calls { answer: RuleAction.Keep, busy: true, out: r.sender() })
+    set(mut busy, 6, Y, 6, named(f, "redstone_lamp"), "the lamp wasn't set")
+    set(mut busy, 5, Y, 6, named(f, "redstone_block"), "the redstone block wasn't set")
+    check(asked(mut r).len() == 1, "the busy caller wasn't asked")
+    check(lit(f, busy, 6, Y, 6), "a claimed lamp whose caller was busy didn't light as vanilla's does")
+    check(busy.rule_skips.mid_call == 1 and busy.rule_skips.no_caller == 0 and busy.rule_skips.lent == 0, "the lamp's ask mid-call wasn't counted once")
+    var lent = flat_level(f, false)
+    var l = Receiver<NeighborAsk>()
+    rule(mut lent, f, claiming(f, ["redstone_lamp"], RULE_NEIGHBOR))
+    lent.rule_calls = some(Calls { answer: RuleAction.Keep, lent: true, out: l.sender() })
+    set(mut lent, 6, Y, 6, named(f, "redstone_lamp"), "the lamp wasn't set")
+    set(mut lent, 5, Y, 6, named(f, "redstone_block"), "the redstone block wasn't set")
+    check(asked(mut l).len() == 1, "the lent caller wasn't asked")
+    check(lit(f, lent, 6, Y, 6), "a claimed lamp whose caller's driver was lent didn't light as vanilla's does")
+    check(lent.rule_skips.lent == 1 and lent.rule_skips.no_caller == 0 and lent.rule_skips.mid_call == 0, "the lamp's ask through a lent driver wasn't counted once")
+    quiet(mut level, "the uncalled lamp")
+    quiet(mut busy, "the busy lamp")
+    quiet(mut lent, "the lent lamp")
+    strict_panics("no-caller", "with no plugin caller")
+    strict_panics("lent", "before a mob's turn took it or gave it back")
+    println("ok skips")
+}
+
+// What `strict_rules` makes of a skip, in this test run again as its own program, as a panic
+// ends it: with no caller, or through a caller whose driver is lent, the lamp's update panics,
+// with `why` in its message. The suite's program takes the test's name first, and a test's own
+// program ignores it.
+fn strict_panics(how: str, why: str) {
+    let out = Command.new(current_exe()).arg("block_rules_level").env("CALCITE_STRICT_SKIP", how).output()!
+    let said = "{out.error_text()}{out.text()}"
+    check(not out.status.success(), "strict_rules with {how} didn't end the run")
+    check(said.contains(why), "strict_rules with {how} ended the run without its panic: {said}")
+}
+
+// The lamp's update with `strict_rules`, with no caller, `how` "no-caller", or through a caller
+// whose driver is lent, "lent", which panics.
+fn strict_skip(f: Facts, how: String) {
+    var level = flat_level(f, false)
+    let r = Receiver<NeighborAsk>()
+    rule(mut level, f, claiming(f, ["redstone_lamp"], RULE_NEIGHBOR))
+    level.strict_rules = true
+    if how == "lent" { level.rule_calls = some(Calls { answer: RuleAction.Keep, lent: true, out: r.sender() }) }
+    set(mut level, 6, Y, 6, named(f, "redstone_lamp"), "the lamp wasn't set")
+    set(mut level, 5, Y, 6, named(f, "redstone_block"), "the redstone block wasn't set")
+    println("strict_rules let the {how} skip through")
+}
+
+// A worker's view gets the claims, the facts with the claimed blocks hooked and `strict_rules`,
+// never the caller, and what it counts goes back to the level; with the claims gone, a view kept
+// from before, its terrain the same, gets the facts unhooked.
+fn worker_view(f: Facts) {
+    let stone = block_of(f, "stone")
+    var level = flat_level(f, false)
+    let r = Receiver<NeighborAsk>()
+    rule(mut level, f, claiming(f, ["stone"], RULE_NEIGHBOR))
+    level.rule_calls = some(Calls { answer: RuleAction.Vanilla, out: r.sender() })
+    level.strict_rules = true
+    let terrain = level.mob_terrain(none)
+    var view = Box(Level.new(0, 0))
+    level.mob_view(mut view, terrain)
+    check(view.value.block_rules.on and view.value.block_rules.claims(stone, RULE_NEIGHBOR), "a worker's view didn't get the claims")
+    check(not skippable(view.value, stone), "a worker's view didn't get the claimed stone hooked")
+    check(view.value.strict_rules, "a worker's view didn't get strict_rules")
+    match view.value.rule_calls {
+        some(_) => panic("a worker's view got the level's caller"),
+        none => {},
+    }
+    view.value.rule_skips = RuleSkips { no_caller: 2, mid_call: 1, lent: 3 }
+    level.accept_rule_skips(mut view.value)
+    check(level.rule_skips.no_caller == 2 and level.rule_skips.mid_call == 1 and level.rule_skips.lent == 3, "the view's counts didn't reach the level")
+    check(view.value.rule_skips.is_empty(), "the view kept its counts")
+    // Claims gone, the next view has none.
+    rule(mut level, f, BlockRules {})
+    let again = level.mob_terrain(some(terrain))
+    level.mob_view(mut view, again)
+    check(not view.value.block_rules.on, "a worker's view kept claims the level dropped")
+    check(skippable(view.value, stone), "a worker's view kept the stone hooked after the claims went")
+    println("ok worker view")
+}
+
+// A dry run's view of a level with a claimed lamp (CAL-1685) gets the claims and the facts with the
+// lamp hooked, never the caller. The lamp's update in it asks no plugin, runs vanilla's code and
+// counts nothing, even with `strict_rules`, and marks the view, so the network stops the run, as
+// the live level would ask. An update of no claimed block leaves the view unmarked.
+fn dry_view(f: Facts) {
+    let lamp = block_of(f, "redstone_lamp")
+    var level = flat_level(f, false)
+    var r = Receiver<NeighborAsk>()
+    rule(mut level, f, claiming(f, ["redstone_lamp"], RULE_NEIGHBOR))
+    level.rule_calls = some(Calls { answer: RuleAction.Keep, out: r.sender() })
+    level.strict_rules = true
+    set(mut level, 6, Y, 6, named(f, "redstone_lamp"), "the lamp wasn't set")
+    var keys = List<i64>()
+    for x in -1..2 {
+        for z in -1..2 {
+            keys.push(ChunkPos { x: x, z: z }.pack())
+        }
+    }
+    var view = level.mining_level(keys.copy(), [])
+    check(view.block_rules.on and view.block_rules.claims(lamp, RULE_NEIGHBOR), "a dry run's view didn't get the claims")
+    check(not skippable(view, lamp), "a dry run's view didn't get the claimed lamp hooked")
+    match view.rule_calls {
+        some(_) => panic("a dry run's view got the level's caller"),
+        none => {},
+    }
+    view.strict_rules = true
+    set(mut view, 9, Y, 9, named(f, "redstone_block"), "the redstone block wasn't set away from the lamp")
+    check(not view.dry_ruled, "an update of no claimed block marked the dry run's view")
+    set(mut view, 5, Y, 6, named(f, "redstone_block"), "the redstone block wasn't set beside the lamp")
+    check(view.dry_ruled, "the claimed lamp's update didn't mark the dry run's view")
+    check(lit(f, view, 6, Y, 6), "the claimed lamp in a dry run's view didn't light as vanilla's does")
+    check(view.rule_skips.is_empty(), "the dry run's view counted the lamp's update as a skip")
+    check(asked(mut r).is_empty(), "the level's caller was asked from a dry run's view")
+    check(not level.dry_ruled and level.rule_skips.is_empty(), "the dry run's view marked or counted on the level")
+    quiet(mut view, "the dry run's lamp")
+    println("ok dry view")
+}
+
+// `v` with one custom block after vanilla's: `testmod:glow`, a redstone lamp, lit or not, whose
+// plugin handles its `neighbor` callback.
+fn with_glow(v: Facts) -> Facts {
+    var plugins = PluginRegistries.of(Registries { synced: [], builtin: builtin_registries() }, v.table.len())
+    var bytes = List<u8>()
+    parse(String(#"{template: "minecraft:redstone_lamp", callbacks: ["neighbor"], properties: {lit: ["false", "true"]}, default: {lit: "false"}}"#))!.write_any(mut bytes)!
+    let (status, _) = plugins.register(7, "testmod", REGISTRY_BLOCK, String("glow"), bytes)
+    check(status == STATUS_OK, "the glow wasn't registered: {status}")
+    plugins.freeze()
+    let codec = plugins.states_codec(v.codec)
+    return plugins.world_facts(v, codec, plugins.states_table(v.table, codec))
+}
+
+// The states the `neighbor` callbacks queued in `level` for the block at x, y, z asked with, in
+// the order queued, the queue emptied.
+fn neighbor_asks(level: mut Level, x: i32, y: i32, z: i32) -> List<u32> {
+    var out = List<u32>()
+    while let q = level.queue.pop() {
+        match q.entry {
+            QueueEntry.Callback(a) => {
+                if a.bit == BLOCK_NEIGHBOR and a.x == x and a.y == y and a.z == z {
+                    out.push(a.state)
+                }
+            },
+            QueueEntry.Set(_) => {},
+        }
+    }
+    return out
+}
+
+// A custom lamp whose plugin handles its `neighbor` callback, claimed, lit by a redstone block
+// beside it that's then taken away (D2377, D2371). Answering `vanilla`, its template's code runs,
+// putting it out 4 ticks on, and then its callback is queued, with the lamp still the state it
+// asked with, so the network makes the call as the step ends. Answering `keep` or `set`, neither
+// runs: nothing is queued, and the lamp stays lit, or is the block `set` named.
+fn callback_block(v: Facts) {
+    let f = with_glow(v)
+    let glow = f.block_named(String("testmod:glow")) else panic("no glow block")
+    let on = match f.with_bool(f.default_state(glow), "lit", true) {
+        ok(s) => s,
+        err(_) => panic("the glow has no lit"),
+    }
+    let out = match f.with_bool(on, "lit", false) {
+        ok(s) => s,
+        err(_) => panic("the glow has no lit"),
+    }
+    check(on != out, "the glow's lit and unlit states are the same")
+    let gold = named(f, "gold_block")
+    var ops = List<u8>()
+    while ops.len() <= usize(glow) {
+        ops.push(0u8)
+    }
+    ops[usize(glow)] = RULE_NEIGHBOR
+    for answer in [RuleAction.Vanilla, RuleAction.Keep, RuleAction.Set(gold)] {
+        var level = flat_level(f, false)
+        var r = Receiver<NeighborAsk>()
+        rule(mut level, f, BlockRules.of(ops.copy()))
+        level.rule_calls = some(Calls { answer: answer, out: r.sender() })
+        set(mut level, 5, Y, 6, named(f, "redstone_block"), "the redstone block wasn't set")
+        set(mut level, 6, Y, 6, on, "the lit glow wasn't set")
+        _ = asked(mut r)
+        _ = neighbor_asks(mut level, 6, Y, 6)
+        set(mut level, 5, Y, 6, AIR_STATE, "the redstone block wasn't taken away")
+        let got = asked(mut r)
+        check(got.len() == 1, "the claimed glow was asked {got.len()} times, not once")
+        check(got[0].state == on, "the ask isn't the lit glow's")
+        let queued = neighbor_asks(mut level, 6, Y, 6)
+        let now = level.spawn_state(6, Y, 6)
+        run(mut level, 4)
+        let later = level.spawn_state(6, Y, 6)
+        match answer {
+            RuleAction.Vanilla => {
+                check(queued.len() == 1 and queued[0] == on, "vanilla: the callback was queued {queued.len()} times, not once with the lit glow")
+                check(now == on, "vanilla: the glow changed before its callback was made")
+                check(later == out, "vanilla: the template's code didn't put the glow out")
+            },
+            RuleAction.Keep => {
+                check(queued.is_empty(), "keep: the callback was queued")
+                check(now == on and later == on, "keep: the template's code ran")
+            },
+            RuleAction.Set(s) => {
+                check(queued.is_empty(), "set: the callback was queued")
+                check(now == s and later == s, "set: the glow isn't the block the answer named")
+            },
+        }
+        no_skips(level, "the glow")
+        quiet(mut level, "the glow")
+    }
+    println("ok callback block")
+}
+
+pub fn main() {
+    let f = facts()
+    if let how = variable("CALCITE_STRICT_SKIP") {
+        strict_skip(f, how)
+        return
+    }
+    stone_reached(f)
+    answers(f)
+    same_as_vanilla(f, false)
+    same_as_vanilla(f, true)
+    skips(f)
+    worker_view(f)
+    dry_view(f)
+    callback_block(f)
+    println("ok")
+}

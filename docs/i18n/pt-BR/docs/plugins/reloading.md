@@ -60,7 +60,7 @@ O servidor recusa um recarregamento, e a versão antiga continua rodando, quando
 - outro recarregamento já está sendo preparado;
 - o plugin não está rodando, o arquivo dele sumiu, ou dois arquivos têm o ID dele;
 - a nova versão não passa nas verificações de uma inicialização: a versão de API ou de protocolo, a confiança ou a compilação;
-- o plugin gera terreno, ou registra conteúdo ou hooks de rede que os clientes recebem ao entrar;
+- o plugin gera terreno, ou a nova versão adiciona, remove ou altera entradas de registros personalizados ou hooks de rede que os clientes recebem ao entrar;
 - a nova versão recebe outras capacidades ou não tem a mesma confiança, ou traz outros pacotes de dados ou de recursos;
 - um plugin que depende dele precisa de uma versão que a nova não é, e não é recarregado depois com uma nova versão que a aceite, ou a nova precisa de um plugin que não está rodando na versão que ela pede;
 - a nova versão quebra um plugin que chama um dos serviços dela, e esse plugin não é recarregado depois;
@@ -68,10 +68,20 @@ O servidor recusa um recarregamento, e a versão antiga continua rodando, quando
 
 Cada recusa que precisa de um reinício diz para usar `/restart`, e cada uma que `--cascade` deixaria passar diz isso.
 
-A maioria das recusas vem antes de qualquer coisa da versão antiga ser tocada. Conteúdo ou hooks de rede que a nova versão registra, e serviços que ela exporta, só aparecem depois que o `on_load` dela roda, então o `on_unload` da versão antiga já rodou a essa altura, como quando o `on_load` dela falha. Uma versão que quebra um plugin que a chama é recusada nesse ponto, e a versão antiga continua rodando com os serviços e os handles dela.
+A maioria das recusas vem antes de qualquer coisa da versão antiga ser tocada. O servidor verifica os registros e os serviços exportados depois do `on_load` da nova versão, quando o `on_unload` da versão antiga já rodou. Se a nova versão registrar as mesmas entradas personalizadas e os mesmos hooks de rede, o servidor mantém os registros, IDs e handles existentes. Se houver diferenças ou a nova versão quebrar um plugin que chama um dos serviços dela, a versão antiga continua rodando com seus registros e serviços.
+
+O valor padrão `plugin-reload-registry-policy=refuse` em `calcite.properties` exige `/restart` para alterações nos registros sincronizados. A reconfiguração com jogadores conectados ainda não está disponível. Se você definir `reconfigure`, o servidor não inicia.
 
 ## Bibliotecas nativas
 
 Uma biblioteca nativa não pode ser descarregada, então cada recarregamento nativo mapeia uma cópia própria, em `cache/plugins/reload/<run>/`. A cópia é gravada ao lado do nome dela e renomeada para o lugar, então uma falha não deixa uma biblioteca meio gravada para mapear. Cada cópia é mapeada no fim de um tick, ao ser posta no lugar, então os construtores da biblioteca rodam ali e nunca fora do tick. As versões antigas ficam na memória até o servidor parar, e por isso um plugin nativo pode ser recarregado no máximo 32 vezes em uma execução; uma versão recusada depois que a cópia dela foi mapeada também conta. Uma inicialização apaga as cópias de servidores que pararam, e mantém as de um servidor ainda em execução que compartilha a pasta de cache. O host não para as threads que um plugin nativo inicia por conta própria: encerre-as no `on_unload`, ou elas continuam rodando o código da versão antiga.
 
 Na inicialização, uma biblioteca nativa avulsa (`plugins/<id>.so`, `.dylib` ou `.dll`) é mapeada direto da pasta de plugins. O Windows não deixa substituir nem apagar um arquivo mapeado, então primeiro renomeie-a para um nome que não termine na extensão da biblioteca, como `<id>.dll.old`, e depois coloque a nova versão no lugar. Pacotes e plugins de código-fonte são mapeados a partir do cache e podem ser substituídos como estão.
+
+## Reinicializações a quente {#hot-restarts}
+
+Durante um `/restart` com inicialização antecipada, o novo processo prepara as bibliotecas nativas, compila os módulos WASM e preenche o cache de pacotes de dados. Ele não executa código de plugins até o processo antigo salvar e entregar o mundo. O novo processo executa `on_load` com os dados de sessão restaurados e só carrega pacotes de plugins que iniciaram com sucesso.
+
+- Os dados salvos ficam no disco. Os dados de sessão, as tarefas agendadas, as mensagens na fila e as sequências aleatórias do jogo passam para os plugins que carregam. O estado de um jogador só passa se a conexão dele for assumida. A memória do plugin não passa.
+- Operações assíncronas em andamento não passam. O novo processo só inicia suas próprias operações e executa as tarefas herdadas depois que o processo antigo libera a execução.
+- Se só os comandos mudarem, os clientes podem continuar jogando e receber a nova árvore de comandos. Outras mudanças no contrato podem exigir reconfiguração ou transferência. Se o novo processo falhar durante o período de teste, o antigo retoma a execução com seus plugins.
