@@ -72,6 +72,7 @@ import server.boot.{Boot, cache_key, cache_key_prefix, cache_path, cleanup_stale
 import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
 import plugin.bundle.{may_have_plugins}
 import plugin.capabilities.{Budgets, parse_trusted}
+import plugin.clocks.{CPU_MARK}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{beside_server}
@@ -130,6 +131,7 @@ import std.time.{Instant, Timestamp}
 import storage.check.{check_world}
 import storage.filefix.{UpgradeNote, fix_world, needs_file_fixing}
 import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, Openable, Spawn, VANILLA_FEATURES, feature_ids, openable}
+import storage.pin.{journal_refusal}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
 import storage.rescue.{JournalSetup, Recovery, recover_in, rescue_folder}
@@ -265,9 +267,14 @@ fn keep_old_wasmtime(network: mut Network, update_exe: String, rollback: bool) {
 // from before 1.7.6 are still there (CAL-742), `Failed to initialize server` thrown, or threw
 // `exception` itself, as a ban list does (CAL-1095): logged as an unexpected exception, its crash
 // report, `Exception in server tick loop`, saved in `crash-reports/`; then `stopServer`, which,
-// with no players' list or levels made yet, saves none of them.
-fn failed_to_start(out: mut Log, exception: String) {
+// with no players' list or levels made yet, saves none of them. An instance the world's records
+// are kept in is flushed and closed, and waited for, so the process doesn't end with it open;
+// Anvil's region files are let go as they are (CAL-1867).
+fn failed_to_start(out: mut Log, network: mut Network, exception: String) {
     start_failed(mut out, exception.copy(), String("The server couldn't start"))
+    for e in network.drain_instances() {
+        out.entry(String("Server thread"), e)
+    }
 }
 
 // `runServer`'s end for a server that threw `exception` as it started, `words` in Calcite's.
@@ -595,6 +602,9 @@ fn calcite_config(out: mut Log) -> CalciteConfig? {
     if let message = config.problem_in(prob_loc) {
         out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {message}")
         return none
+    }
+    if let message = config.plugin_directory_problem(prob_loc) {
+        out.log("ServerMain", Level.Warn, message)
     }
     return some(config)
 }
@@ -2116,6 +2126,21 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             return
         }
     }
+    // A world whose records a storage provider keeps, as its pin record says, needs the rescue
+    // journal: an instance holds what it's handed only till it flushes, so with the journal off a
+    // process that ends without a stop would lose it. Such a world doesn't start with it off, nor
+    // one whose record can't be read, before anything of it is read or changed (CAL-1867). With
+    // the journal on nothing's read here, and an Anvil world has no record.
+    if let f = folder {
+        if let refused = journal_refusal(f.path.copy(), config.rescue_journal) {
+            // A hot restart's old server runs on, told why.
+            if let a = adoption.take() {
+                a.give_up(refused.words(Locale.En))
+            }
+            out.write("ServerMain", Level.Error, refused.words(Locale.En), Look.Words(refused.words(server_locale)))
+            return
+        }
+    }
     // Then what the rescue journal holds of a server that didn't stop cleanly is put back into
     // the world, before anything of it is read, so it's read as if it had been saved (CAL-1039).
     // A hot restart's new process leaves it, as the old server may yet run on.
@@ -2316,10 +2341,14 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         // Plugins' data goes beside the world's folder, where the saver writes it (D36).
         plugin_config.universe = parent_dir(world_path.copy()) ?? String(".")
         plugin_config.replays = replaying != none
-        plugin_config.live_terrain = folder != none and replaying == none and not config.record_inputs
+        // A log made before plugins' calls were charged their thread's CPU time replays with each
+        // charged its wall time, as then (CAL-1967).
+        plugin_config.wall_clock = replaying != none and not link.clocks_begin_with(CPU_MARK)
+        // A replay opens no world folder. Its providers register as the recording's did, though
+        // it runs none, and a log recorded with none live replays with none (CAL-1696).
+        plugin_config.live_terrain = if replaying != none { link.terrain_was_live() } else { folder != none }
         // Recording or replaying, terrain providers' calls settle once a tick, where the log keeps
-        // them (CAL-1689). `live_terrain` stays off for both until that path is verified on a
-        // running server.
+        // them (CAL-1689).
         plugin_config.terrain_inputs = replaying != none or config.record_inputs
         if let level = level_data { plugin_config.game_time = level.time }
         // A hot restart's plugin services are back before any plugin loads (CAL-909).
@@ -2703,7 +2732,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // And its points of interest from its `poi` folder's (CAL-160).
     var poi_folders = List<String>()
     // Each through its store, one of each kind for each world and dimension, Anvil's in its
-    // folder (CAL-1716).
+    // folder (CAL-1716). Where one fails to open, or an `--rng-*` argument below doesn't read,
+    // those opened are let go as the server returns, before it ends: each kind's lets go of its
+    // instance and waits, and the last flushes and closes it (CAL-1867).
     var store_owners = StoreOwners.new()
     var stores = List<DimensionStores>()
     if let f = folder {
@@ -2724,11 +2755,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     let world_kind = language.get_or_default("generator.minecraft.{preset}", String(preset))
     var network = Network.new(link, status_info(props, none), settings, language, services, configuration, world)
     network.set_locale(server_locale, locale_auto)
-    network.install_plugins(plugins)
-    pulse.beat()
+    // Before the plugins, which are handed the item codecs as they're installed.
     if let facts = warm_facts.take() {
         network.take_facts(facts)
     }
+    network.install_plugins(plugins)
+    pulse.beat()
     network.set_restart_into_from_rcon(config.restart_into_from_rcon)
     // The packs the repository has from the start, as `configurePackRepository` found them, till
     // `/reload` or `datapack list` finds them again (CAL-1178).
@@ -2871,7 +2903,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words(console_bad_port(server_locale, props.server_port)))
         say(mut out, Level.Warn, "The exception was: java.lang.IllegalArgumentException: port out of range:{props.server_port}", Look.Quiet)
         say(mut out, Level.Warn, "Perhaps a server is already running on that port?", Look.Quiet)
-        failed_to_start(mut out, String("java.lang.IllegalStateException: Failed to initialize server"))
+        failed_to_start(mut out, mut network, String("java.lang.IllegalStateException: Failed to initialize server"))
         return
     }
     // A hot restart's program takes the old server's listening socket over instead, once it lets go
@@ -2897,7 +2929,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
                 say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words(console_cant_listen(server_locale, place.copy(), bind_words(e))))
                 say(mut out, Level.Warn, "The exception was: {bind_error(e)}", Look.Quiet)
                 say(mut out, Level.Warn, "Perhaps a server is already running on that port?", Look.Quiet)
-                failed_to_start(mut out, String("java.lang.IllegalStateException: Failed to initialize server"))
+                failed_to_start(mut out, mut network, String("java.lang.IllegalStateException: Failed to initialize server"))
                 return
             },
         }
@@ -2936,7 +2968,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             for e in conversion {
                 out.entry(String("Server thread"), e)
             }
-            failed_to_start(mut out, thrown)
+            failed_to_start(mut out, mut network, thrown)
             return
         }
         if converted.converted {
@@ -2953,7 +2985,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             out.entry(String("Server thread"), e)
         }
         if not removed {
-            failed_to_start(mut out, String("java.lang.IllegalStateException: Failed to initialize server"))
+            failed_to_start(mut out, mut network, String("java.lang.IllegalStateException: Failed to initialize server"))
             return
         }
     }
@@ -2974,7 +3006,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         out.entry(String("Server thread"), e)
     }
     if let thrown = access.start_failure() {
-        failed_to_start(mut out, thrown)
+        failed_to_start(mut out, mut network, thrown)
         return
     }
     network.set_users(users)
@@ -3233,7 +3265,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     let update_exe = restarter.target_program(config.restart_binary.copy())
     restarter.set_update_exe(update_exe.copy())
     let auto_update_mode = if config.rig_gate or not config.level_random_seed.is_empty() or heartbeat_suppressed_by_env() { String("off") } else { config.auto_update.copy() }
-    var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, config.auto_upgrade, server_locale))
+    var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, config.auto_upgrade, server_locale, config.plugin_directory()))
     var cold_exec = false
     run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, hang_diag, responder, mut restarter, mut updater, update_exe.copy(), config.auto_update_when.copy(), mut cold_exec, mut out)
     if let d = mut network.driver { d.host.shutdown() }
@@ -3331,11 +3363,17 @@ fn serve_query(query: mut Query?, u: Udp, network: Network, now: u64) -> bool {
     return mine
 }
 
-/// Replays the remaining input, unloading plugins before reporting any divergence.
+/// Replays the remaining input, unloading plugins before reporting any divergence. What the
+/// plugin host has to say is handed on after each sweep of the server's loop, as `run` hands it
+/// on, so an operator's told of a plugin disabled at the same sweep, and its pack goes then
+/// (CAL-1696).
 pub fn replay(network: mut Network, path: String, out: mut Log) ! String {
     while network.replay_step() {
         for e in network.take_logs() {
             out.entry("Server thread", e)
+        }
+        if network.swept_in_loop() {
+            plugin_notices(mut network, mut out)
         }
     }
     let report = network.report()
@@ -3387,14 +3425,23 @@ fn prepare_world(net: Net, network: mut Network, start: Instant, recorder: mut S
 // or it runs out.
 fn replay_preparation(network: mut Network, start: Instant, out: mut Log) {
     var log = LoadLog.new(network, unsafe { Instant.now() }.nanos_since(start) / 1000000, mut out)
+    var stepped = false
     while not network.ready() {
         if not network.replay_step() {
             return
         }
+        stepped = true
         for e in network.take_logs() {
             out.entry("Server thread", e)
         }
         log.turn(network, unsafe { Instant.now() }.nanos_since(start) / 1000000, mut out)
+    }
+    // Each preparation step sweeps after its tick, so the levels' last one does too before the
+    // plugin host's notices are handed on (CAL-1696). Levels already prepared took no step.
+    if stepped and network.sweep_next() and network.replay_step() {
+        for e in network.take_logs() {
+            out.entry("Server thread", e)
+        }
     }
 }
 
@@ -4150,6 +4197,13 @@ pub fn plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, loc
     s.compile_source = config.compile_source_plugins or dev
     s.trusted_source = parse_trusted(config.trusted_source_plugins.copy())
     s.trusted = parse_trusted(config.trusted_plugins.copy())
+    for id in parse_trusted(config.wasm_plugins.copy()) {
+        if id == "*" {
+            s.wasm_all = true
+        } else {
+            s.wasm_only.push(id.copy())
+        }
+    }
     s.budgets = Budgets { tick_ms: config.plugin_tick_budget_ms, worldgen_ms: config.plugin_worldgen_budget_ms, heap_mb: config.plugin_heap_mb }
     s.fault_limit = config.plugin_fault_limit
     s.fault_window_seconds = config.plugin_fault_window_seconds

@@ -74,20 +74,90 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 
 取消 `"player_move"` 或 `"player_move_block"` 会像服务器自己拒绝移动那样拒绝这次移动：玩家被放回原处，速度归零。取消 `"player_move"` 还会让玩家转回原来的朝向。移动在此之前已造成的效果（如脚步声或摔落距离重置）会保留。
 
+## 洪泛 {#floods}
+
+客户端可以随意频繁地触发一些事件：连接时的 `"status_ping"`、`"pre_auth"`、`"player_login"` 和 `"configuration_start"`，以及游戏中的 `"player_move"`、`"player_move_block"`、`"tab_complete"` 和 `"block_break"`。这些事件的处理函数、玩家执行的插件命令和命令建议，以及客户端数据包触发的原始网络钩子，使用插件的客户端预算运行，与它的 tick 预算分开，因此即使客户端以最快速度发送，处理函数都很快的插件也不会被禁用。
+
+- 每次调用都单独获得完整的 tick 预算，只有它自己超出预算时才算故障。每次调用都很慢的处理函数在 `plugin-fault-limit` 次故障后仍会被禁用。
+- 在一个 tick 内，原始网络钩子以外的调用共享另一份 tick 预算，每个客户端的调用最多占用其中的四分之一。玩家的连接进入配置阶段后，客户端就是指该玩家，在此之前是指其连接来自的地址，与等待的登录相同。
+- 事件处理函数的调用如果会在其客户端的四分之一或共享预算用完之后才开始，就不会运行，也不算故障。ping 得到服务器自己的状态，登录等到之后的 tick，建议保持不变，命令执行失败。如果能取消移动或破坏的处理函数没有运行，该移动或破坏会像被取消一样被拒绝，因此洪泛无法绕过检查：被拒绝的移动会把玩家送回原处。
+- 客户端的调用超出其四分之一的部分会从之后几个 tick 的四分之一中扣除，因此一次调用就用掉大部分预算的客户端要等几个 tick 才能运行下一次。即使共享预算已用完，玩家在一个 tick 中的第一次调用仍会运行，除非该玩家仍有这样欠下的时间，因此其他客户端的洪泛无法让玩家在一个 tick 中的第一个事件得不到处理。地址没有这样的调用。
+- 原始网络钩子的调用（客户端发送的数据包、配置任务、自定义负载或登录应答）总会运行，因为跳过它会拒绝客户端、让客户端卡住，或让客户端发送的内容不经钩子检查就通过。它的时间计入其客户端的四分之一，因此对钩子发起洪泛的客户端会被跳过自己的事件处理函数调用，但不计入共享预算，因此不会跳过其他客户端的调用。一旦钩子的调用使某个客户端超出其四分之一，服务器在下一个游戏刻之前不再处理该客户端的其他数据包，之后从停下的地方继续：每个数据包仍会按顺序到达钩子，洪泛时会晚几个游戏刻，而游戏刻的耗时保持有界。客户端在此期间发送的内容会在服务器内存中等待，因此如果不受信任的客户端能访问插件的频道，也请在 `server.properties` 中设置 `rate-limit`。
+
+必须看到某个客户端每个事件的处理函数（例如反作弊的移动检查），在一个 tick 内处理该客户端所有事件的时间必须远低于 tick 预算的四分之一：超出后，该客户端的移动会被拒绝，直到之后的 tick。与原版相同，服务器每个 tick 对每个玩家只回应一次命令建议请求。
+
+## 插件自己的事件 {#a-plugins-own-events}
+
+带有 `@event` 和名称的结构体是插件在加载时定义的事件。每个字段都会发给订阅者；带 `@mutable` 的字段订阅者可以修改，其余字段只读。字段不能是可选的。`fire` 在返回之前运行订阅者，顺序和取消规则与上文相同，并返回事件最终是否被取消，以及订阅者留下的字段。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{event, plugin}
+
+@plugin(id: "homes", name: "Homes", version: "1.0.0")
+pub struct Homes {
+    teleport: Teleport
+}
+
+@event("teleport")
+pub struct Teleport {
+    pub player: u64 = 0
+    pub home: String = ""
+    @mutable
+    pub delay: i32 = 0
+}
+
+// The ticks to wait before the teleport, or none where a subscriber cancelled it.
+pub fn delay(ctx: GlobalCtx, player: u64, home: own String) -> i32? ! AbiError {
+    let sent = Teleport { player: player, home: home, delay: 60 }
+    let fired = try sent.fire(ctx)
+    if fired.cancelled {
+        return none
+    }
+    return some(fired.event.delay)
+}
+```
+
+另一个插件用 `@on` 加上事件所属的插件和事件名来订阅，并依赖该插件，使其先加载。事件不存在时加载失败；带上 `optional: true` 时，则改为不注册该处理函数。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "quick", name: "Quick", version: "1.0.0")
+pub struct Quick {
+    faster: Faster
+}
+
+// Nobody waits more than a second.
+@on("homes:teleport", priority: Priority.Early, optional: true)
+pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
+    let delay: i32? = e.get("delay")
+    if (delay ?? 0) > 20 {
+        try ctx.event_set_field(String("delay"), to_bytes(Tag.Int(20)))
+    }
+}
+```
+
+处理函数在触发者的作用域中运行，并且只运行上下文与之相符的：`RegionCtx` 在区域中，`GlobalCtx` 在全局阶段，`u64` 两者皆可。每个处理函数都像服务调用一样运行，使用触发者的调用剩下的时间，连同它们调用的服务在内，最多嵌套 4 层调用。失败的处理函数不会改变任何东西，下一个处理函数照常运行。因时间用尽而停止的处理函数同样不会改变任何东西，并且与服务调用返回 `budget_exceeded` 之后一样，这次触发中不会再运行后面的处理函数；它的下一次调用照常运行。插件不会收到自己的事件。主机只检查触发时字段的名称，不检查类型，所以把字段当作另一种类型读取的处理函数会从 `e.get` 得到 none。没有处理函数设置字段时，触发者拿回的就是它发出的字节。
+
+热重载会保留事件的 ID 和订阅者。新版本可以添加字段，但删除字段、改变字段类型或改变其是否可变的新版本不会被重载。
+
 ## 调用 {#calls}
 
 属性会发起这些调用。不使用 SDK 的插件需要自己调用。
 
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
-| `event_subscribe` | 在加载时以某个优先级订阅事件。`@on` 会调用它。 | 在同一优先级第二次订阅时返回 `conflict`，加载之后调用返回 `wrong_phase`。 |
+| `event_subscribe` | 在加载时以某个优先级订阅事件。`@on` 会调用它。 | 在同一优先级第二次订阅时返回 `conflict`，订阅插件自己的事件返回 `denied`，加载之后调用返回 `wrong_phase`。 |
 | `event_cancel` | 取消或撤销取消当前事件。 | 在 `Observe` 处理函数中或事件无法取消时返回 `denied`，在事件处理函数之外返回 `wrong_phase`。 |
 | `event_cancelled` | 当前事件到目前为止是否已被取消。 | 在事件处理函数之外返回 `wrong_phase`。 |
 | `event_set_field` | 以 NBT 形式修改当前事件的一个可变字段。传入空字节会省略可选字段。 | 事件没有该字段时返回 `not_found`，字段不可变或已无法更改，或在 `Observe` 处理函数中返回 `denied`，值的类型错误时返回 `bad_argument`。 |
-| `event_define` | 在加载时根据 `@event` 结构体定义插件自己的事件。 | |
-| `event_fire` | 触发插件自己的某个事件，在当前作用域中运行其订阅者。 | |
-
-宿主尚未实现：`event_define`、`event_fire`。在实现之前，带有 `@event` 组件的插件会以 `unsupported` 加载失败。
+| `event_define` | 在加载时根据 `@event` 结构体定义插件自己的事件，并返回其 ID。 | 名称或结构无效时返回 `bad_argument`，同一次加载中重复定义同一名称返回 `conflict`，超过 256 个事件返回 `budget_exceeded`。 |
+| `event_lookup` | 在加载时按插件 ID 和事件名查找另一个插件的事件。`@on` 会调用它。 | 该插件未加载或没有该事件时返回 `not_found`。 |
+| `event_fire` | 触发插件自己的某个事件，在当前作用域中运行其订阅者，并返回它最终是否被取消以及它的字段。 | 其他插件的事件，以及在 `on_unload`、权限提供者的调用或 `mob_ai` 调用中，返回 `denied`，未知事件返回 `not_found`，载荷的字段与事件的字段不完全一致、某个字段名出现两次或以超长形式编码、或字符串中含有原始零字节时返回 `bad_argument`，无论是否有订阅者，加载时调用返回 `wrong_phase`。 |
 
 ## 事件 {#events}
 
@@ -108,7 +178,7 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 
 每个 tick 最多触发 16 个 `"player_login"` 事件。超出的登录，或处理函数没有运行的登录，会像下文 `"pre_auth"` 那样等到之后的 tick，同一地址一次只等一个登录。
 
-每个 tick 最多触发 16 个 `"status_ping"` 事件和 16 个 `"pre_auth"` 事件，因此不断打开新连接的对端无法让每个连接都调用处理函数。服务器提前运行的 tick（例如追赶进度时）只有在距上次重新计数至少半个 tick 的时间后才会重新计数，因此一个 tick 的时间内最多触发两倍的数量。超出的 ping 得到服务器自己的状态，与没有插件时相同。超出的登录会等到之后的 tick，按连接到来的顺序，届时再询问。某个处理函数因其插件的 tick 预算用完而没有运行的登录也会等待，之后所有处理函数都会重新询问，因此 `"pre_auth"` 处理函数可能多次看到同一个登录。同一地址同时只能有一个登录在等待：IPv4 地址，或 IPv6 地址的前 48 位；在 Velocity 后面则是代理转发的地址。已有登录在等待时，来自该地址的其他登录会被视为尝试过快而拒绝，不会询问处理函数。拥有大量地址的对端仍然可以这样拖慢登录：前面每有 16 个登录，一个登录就要多等一个 tick，而登录在 30 秒后超时。在每个已启用插件的处理函数都运行之前，任何登录都不会继续。已禁用插件的处理函数不再运行，因此插件一旦因故障被禁用（例如一个缓慢的 `"status_ping"` 处理函数超出预算），它的 `"pre_auth"` 处理函数也就不再检查登录。
+每个 tick 最多触发 16 个 `"status_ping"` 事件和 16 个 `"pre_auth"` 事件，因此不断打开新连接的对端无法让每个连接都调用处理函数。服务器提前运行的 tick（例如追赶进度时）只有在距上次重新计数至少半个 tick 的时间后才会重新计数，因此一个 tick 的时间内最多触发两倍的数量。超出的 ping 得到服务器自己的状态，与没有插件时相同。超出的登录会等到之后的 tick，按连接到来的顺序，届时再询问。某个处理函数没有运行的登录（例如插件的客户端预算或其地址在其中的份额已用完）也会等待，之后所有处理函数都会重新询问，因此 `"pre_auth"` 处理函数可能多次看到同一个登录。同一地址同时只能有一个登录在等待：IPv4 地址，或 IPv6 地址的前 48 位；在 Velocity 后面则是代理转发的地址。已有登录在等待时，来自该地址的其他登录会被视为尝试过快而拒绝，不会询问处理函数。拥有大量地址的对端仍然可以这样拖慢登录：前面每有 16 个登录，一个登录就要多等一个 tick，而登录在 30 秒后超时。在每个已启用插件的处理函数都运行之前，任何登录都不会继续。已禁用插件的处理函数不再运行，因此插件一旦因故障被禁用（例如一个每次调用都超出预算的 `"status_ping"` 处理函数），它的 `"pre_auth"` 处理函数也就不再检查登录。无论 ping 有多少，单靠 ping 都不会禁用处理函数很快的插件：见[洪泛](#floods)。
 
 ### 玩家 {#players}
 

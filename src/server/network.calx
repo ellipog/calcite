@@ -53,7 +53,7 @@ import pack.vanilla.{data_path, vanilla_data}
 import pack.data.{Data}
 import pack.resources.{folder_ids, templates_now}
 import plugin.abi_v1.{AbiHandle, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
-import plugin.net_hooks.{ConnHooks, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle}
+import plugin.net_hooks.{ConnHooks, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
 import plugin.loader.{Driver, Entry as PluginEntry, PluginHost, ReloadAsked, Runtime, Settings as PluginSettings}
 import plugin.bundle.{Artifact}
 import plugin.capabilities.{Budgets}
@@ -65,15 +65,17 @@ import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BL
 import plugin.loader.{EventOutcome}
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
-import plugin.host.{NetCall, NetSubject}
+import plugin.host.{NetCall, NetSubject, Post}
 import plugin.host.{InventoryChange, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, player_slot_id}
-import plugin.host.{MobBlocks, MobCall, MobView, mob_handle}
+import plugin.host.{MobBlocks, MobCall, MobLayer, MobView, mob_handle}
 import plugin.abi_v1.{BlockBox}
-import plugin.abi_v1.{CALL_KIND_PROVIDER, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE}
+import plugin.abi_v1.{CALL_KIND_PROVIDER, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
 import plugin.isolation.{Clocked}
-import plugin.stats.{NO_PLUGIN, PluginRow, PluginTick, SLOT_COMMAND, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_SUGGEST, slot_name as plugin_slot_name}
+import plugin.stats.{NO_PLUGIN, PluginRow, PluginTick, SLOT_COMMAND, SLOT_MOB_ACT, SLOT_MOB_GOAL, SLOT_MOB_SENSE, SLOT_RPC, SLOT_SUGGEST, slot_name as plugin_slot_name}
+import plugin.rpc_methods.{RpcMethod, error_data as rpc_error_data}
 import plugin.services.{mix as seed_mix}
-import world.entities.{MobSight}
+import plugin.virtual.{Spec, VirtualOp}
+import world.entities.{MobClaims, MobSight, sight_of}
 import plugin.abi_v1.{Abilities as PluginAbilities}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
 import plugin.host.{Bindings, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects, frame_event}
@@ -83,8 +85,8 @@ import world.effects.{INVISIBILITY}
 import world.entity_data.{GLOWING_FLAG}
 import plugin.text.{markup as rank_text}
 import plugin.commands.{Call as PluginCall, Merged, PlayerFinder, Resync, Source as CommandSender, read_suggestions}
-import plugin.abi_v1.{CALL_KIND_COMMAND}
-import plugin.isolation.{Budget as PluginBudget}
+import plugin.abi_v1.{CALL_KIND_COMMAND, CALL_KIND_RPC}
+import plugin.isolation.{Budget as PluginBudget, CLIENT_ADDRESS}
 import plugin.value_codec.{Codec, ComponentDef}
 import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
 import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_TEXT, text_display_data}
@@ -95,12 +97,13 @@ import command.dispatcher.{ArgType, Kind as DispatchKind, Node as DispatchNode, 
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codecs.{environment_attributes}
 import registry.components.{BLOCK_ITEM_DEPTH, CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH}
+import registry.item_views.{shown_ids, shown_item_ids}
 import registry.load.{reload_registries}
 import registry.loot_tables.{LootCodecs}
 import registry.registries.{ItemExtensions, Registries, builtin_registries}
 import registry.registry.{Registry}
 import registry.tags.{TagFiles, build_tags, tag_entries}
-import registry.streams.{Streams, WirePart, filter_wire, for_wire, has_components}
+import registry.streams.{Streams, WirePart, filter_wire, for_wire, has_filters}
 import random.source.{RandomSource, shuffle}
 import random.taped.{RecordedRandom, TapedRandom}
 import resources.identifier.{Identifier}
@@ -118,6 +121,7 @@ import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk, ProfileAction, Comput
 import server.command_safety.{FunctionSafety, analyze_functions, analyze_rollback}
 import server.config.{CRASH_MESSAGE_BACK, RESTART_BACK, RESTART_FAILED, RESTART_MISSING, RESTART_REJOIN, RESTART_START}
 import server.client_ids.{client_explosion, client_falling_body, client_menu_slot, client_packet, filter_metadata, mapped, mapped_chunks, plain_chunk}
+import server.fake_blocks.{FakeSpot, FakeView, overlaid}
 import server.configuration.{Configuration, strip_color, update_tags}
 import server.handoff.{HandedPlayer, HandedServer, needs_configuring}
 import server.i18n.{Locale, cmd_cant_change_data, cmd_cant_change_data_no_reg, cmd_cant_clear_tests, cmd_cant_compute_no_blocks, cmd_cant_compute_no_loot, cmd_cant_enchant_no_codecs, cmd_cant_enchant_no_reg, cmd_cant_give_recipes, cmd_cant_grant_advancements, cmd_cant_load_test_chunk, cmd_cant_look_blocks, cmd_cant_look_blocks_yet, cmd_cant_make_items, cmd_cant_random_seq, cmd_cant_roll_loot, cmd_cant_run_test_kind, cmd_cant_set_blocks, cmd_cant_spread_entities, cmd_cant_summon_mobs, cmd_cant_summon_no_codecs, cmd_cant_summon_yet, cmd_cant_test_blocks, cmd_cant_test_blocks_yet, cmd_cant_test_items, cmd_cant_test_predicates_no_blocks, cmd_cant_test_predicates_no_loot, cmd_cant_vibration_entity, cmd_dimension_other, cmd_dimension_self, cmd_flyspeed_query, cmd_flyspeed_set, cmd_invalid_selector_component, cmd_lang_player_auto, cmd_lang_player_override, cmd_lang_player_server, cmd_lang_player_set, cmd_lang_player_set_auto, cmd_lang_server_current, cmd_lang_server_set, cmd_no_clock, cmd_plugin_reload_busy, cmd_plugin_reload_nothing, cmd_plugin_reload_readying, cmd_plugin_reload_recording, cmd_plugin_reload_stopping, cmd_plugin_reload_unknown, cmd_no_timeline, cmd_pregen_already_running, cmd_pregen_cancelled, cmd_pregen_center, cmd_pregen_dimension, cmd_pregen_empty_selection, cmd_pregen_none_paused, cmd_pregen_none_running, cmd_pregen_pattern, cmd_pregen_paused, cmd_pregen_quiet, cmd_pregen_radius, cmd_pregen_resumed, cmd_pregen_selection, cmd_pregen_shape, cmd_pregen_silent, cmd_pregen_spawn, cmd_pregen_spawn_pending, cmd_pregen_started, cmd_pregen_worldborder, cmd_profile_already_running, cmd_profile_cancelled, cmd_profile_monitor_enabled, cmd_profile_monitor_stopped, cmd_profile_monitor_usage, cmd_profile_not_running, cmd_profile_not_running_stop, cmd_profile_started, cmd_profile_status_idle, cmd_profile_status_running, cmd_quarantine_chunk_unloaded, cmd_quarantine_count, cmd_quarantine_empty, cmd_quarantine_no_level, cmd_quarantine_not_found, cmd_quarantine_released, cmd_quarantine_unreadable, cmd_restart_already_in_progress, cmd_restart_into_console_only, cmd_restart_starting, cmd_unrun, cmd_update_applying, cmd_update_checking, cmd_update_rcon_denied, cmd_update_rolling_back, cmd_upgrade_checking, cmd_upgrade_rcon_denied, cmd_upgrade_starting, console_function_load_error, console_joined, console_left, console_quarantine_removed, console_quarantined_startup, console_restart_transfer_no_target, console_restart_transfer_unreachable, console_saving_world, console_stopping, console_turned_away, crash_back, login_refused, login_throttled, pregen_radii, restart_back, restart_failed, restart_missing, restart_rejoin, restart_start, update_rejoin, upgrade_rejoin}
@@ -134,7 +138,7 @@ import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POI
 import server.profiler_ui.{format_chunks_lines_in, format_entities_lines_in, format_health_lines_in, format_health_plugins_in, format_monitor_line_in, format_mspt_lines_in, format_mspt_plugins_in, format_plugins_lines_in, format_profile_summary_in, format_spikes_lines_in, format_tps_lines_in, format_tps_plugins_in, format_upload_done_in, parse_start_options_in, parse_stop_options_in}
 import server.management.{Job, ToManagement}
 import server.regions.{Contents as RegionContents, GLOBAL, Owners, Regions, WholeTick}
-import server.rpc.{Admin, IpBan, Operator, Run as RpcRun, Setting, UserBan, Value as SettingValue, ip_ban_json, notification, operator_json, player_json, rule_json, run_request, runs_of, runs_text, status_json, text as rpc_text_of, user_ban_json}
+import server.rpc.{Admin, Code as RpcCode, IpBan, Operator, RpcError, Run as RpcRun, Setting, UserBan, Value as SettingValue, ip_ban_json, notification, operator_json, player_json, rule_json, run_request, runs_of, runs_text, status_json, text as rpc_text_of, user_ban_json}
 import server.restart_transfer.{COOKIE_KEY, MOST_COOKIE, SECRET_FILE, answers as target_answers, REMOUNT_REACH, REMOUNT_TICKS, Place, Rejection, Rejoin, Restarts, Secret, from_unsigned, open as open_token, parse_address, read_secret, seal, secret_at, token_for, transfer_host, unsigned}
 import server.proxy.{INFO, Offer, PHASE, PROFILE, Resume, gate_hello, phase_byte}
 import server.sending.{INLINE_BYTES, Outbox, Sending, written as write_encoded}
@@ -247,6 +251,7 @@ import world.loot.{Attacked, context_float_exact, context_int_exact, provider_st
 import world.item_tracker.{PathStep, Tracker, Sent, cart_steps_bytes, delta_bytes, delta_rot_bytes, lp_vec3_bytes, path_sync_bytes, section_of, steps_properties}
 import world.movement.{AXIS_Y, MovementStates, Mover, collide_along, lit_campfire, meets}
 import world.path_ahead.{PathAhead, PathAsk, find_ahead, parse_paths_ahead}
+import world.paths.{PathTypeCache}
 import math.mth.{RAD_TO_DEG, floor as mth_floor, round_double, round_float, table_atan2, table_cos, table_sin}
 import std.java.math.{acos as strict_acos, cos as strict_cos, sin as strict_sin}
 import random.xoroshiro.{mix_stafford13}
@@ -310,8 +315,9 @@ import world.inventory.{EnderChest, Inventory, MENU_SLOTS, equipment_names, kept
 import world.slots.{Pick, Provider, SlotRef, SlotSet, range_slots}
 import world.crafting.{Input as CraftInput, RecipeCache, made_by, result as crafted}
 import world.brain_dump.{Names, brain_dump, held_ids}
-import world.goal_names.{debug_goals}
-import world.goals.{Bred, Grazed, sees as line_of_sight}
+import world.goal_names.{debug_goals, edit_name}
+import world.goals.{Bred, GoalSelector, GoalTable, Grazed, PluginGoal, sees as line_of_sight}
+import world.mob.{GOAL_PHASE_START, GoalAnswer, GoalCalls}
 import world.enchanting_table.{bookshelves, enchantable, enchanted_with, table_offers, table_picks}
 import world.anvil.{Anvil, anvil_result, remove_component_named, repairs, valid_name}
 import world.analog_output.{book_pages}
@@ -570,7 +576,8 @@ enum LoginState {
     /// Waiting for the player data a Velocity proxy forwards.
     Forwarding
     /// Waiting for a tick's turn at the plugins' `pre_auth`, past the tick's
-    /// `NET_EVENTS_PER_TICK`, or where a handler didn't run, its plugin's tick budget spent (D2315).
+    /// `NET_EVENTS_PER_TICK`, or where a handler didn't run, its plugin's budget for clients or the
+    /// address's part of it spent (D2315, CAL-2019).
     PreAuth
     /// Waiting for Mojang's session server.
     Authenticating
@@ -760,6 +767,8 @@ struct Connection {
     filter_key: u64 = 0
     // What plugins' network hooks keep of it, untouched while none are registered (CAL-1565).
     hooks: ConnHooks = ConnHooks()
+    // The plugins' fake blocks it's shown, empty where no plugin shows it one (CAL-2074).
+    fakes: FakeView = FakeView {}
 }
 
 // Where a joining player goes, as vanilla's `PrepareSpawnTask` works it out: the search for the
@@ -880,6 +889,22 @@ fn plugin_player(con: Connection) -> u64 {
     let h = connection_handle(con.conn.slot(), con.accepted)
     return AbiHandle.make(HANDLE_PLAYER, h.index(), h.generation()).raw
 }
+
+// The client the plugins' calls for what `con` sent in `state` are for, whose part of their
+// budget for clients those spend (CAL-2019): in configuration and play, the player's own handle,
+// so players behind one address don't share it; before, the address it comes from,
+// `origin_key`'s, under `CLIENT_ADDRESS`, so a peer that opens connection after connection is one
+// client.
+fn plugin_client(con: Connection, state: u32) -> u64 {
+    if state == PROTOCOL_STATE_PLAY or state == PROTOCOL_STATE_CONFIGURATION { return plugin_player(con) }
+    let origin = if con.origin != 0 { con.origin } else if let peer = con.peer { origin_key(peer.ip) } else { 0 }
+    return CLIENT_ADDRESS | u64.wrap(origin)
+}
+
+// Under it, a management client's ID is its key on the plugins' budget for clients when it calls
+// a plugin's method (CAL-2090): an address's kind of key, so its first call in a tick isn't sure
+// to run, with a bit no address's `origin_key` sets.
+const RPC_CLIENT: u64 = CLIENT_ADDRESS | (1u64 << 62)
 
 struct BreakTarget {
     pos: BlockPos
@@ -1113,12 +1138,13 @@ fn plugin_snapshot(player: mut Player, info: DirectoryInfo, sequence: mut u64, k
     }
 }
 
-/// A level's `mob_ai` tick (CAL-1568): which plugin runs each claimed type's AI, by species, with
-/// its claim's handle; what each claimed mob's `sense` gave its `act`; the mobs who've had their
-/// `act`; and what the calls read, as it was when the `sense` calls began, the mobs with where
-/// each is among them by its handle (CAL-1799).
+/// A level's `mob_ai` tick (CAL-1568): which plugins run each claimed type's AI, by species, each
+/// with its claim's handle, in the order its chain of claims runs them (CAL-1800); what each
+/// claimed mob's `sense` gave its `act`; the mobs who've had their `act`; and what the calls read,
+/// as it was when the `sense` calls began, the mobs with where each is among them by its handle
+/// (CAL-1799).
 struct MobAiFrame {
-    claims: Map<i32, (usize, u64)>
+    claims: Map<i32, List<(usize, u64)>>
     states: Map<i32, List<u8>>
     acted: Set<i32> = Set<i32>()
     mobs: Shared<List<MobView>>
@@ -1147,8 +1173,149 @@ fn mob_snapshot(s: MobSight, kind: u64) -> EntitySnapshot {
     }
 }
 
+// A mob type's `mob_ai` claims as a level holds them, from its chain `chain`, which a replacement
+// ends where `replaced` (CAL-1800).
+fn claims_of(chain: List<(usize, AbiHandle)>, replaced: bool) -> MobClaims {
+    var handles = List<u64>()
+    for (_, handle) in chain { handles.push(handle.raw) }
+    return MobClaims { handles: handles, replaced: replaced }
+}
+
+// The seed of the first `mob_ai` call of the chain of claims `layers` on the mob `id`, in op `op`
+// on tick `time`, from the world's `seed`, keyed by its plugin's ID; and where the chain has more
+// layers than that one, each with its own seed so keyed (CAL-1800).
+fn mob_chain(host: PluginHost, layers: List<(usize, u64)>, seed: u64, id: i32, time: i64, op: u32) -> (u64, Shared<List<MobLayer>>?) {
+    let first = seed_mix(seed, "{host.plugins[layers[0].0].manifest.id}\0mob {id} {time} {op}")
+    if layers.len() == 1 { return (first, none) }
+    var all = List<MobLayer>()
+    for (i, claim) in layers {
+        let mixed = if all.is_empty() { first } else { seed_mix(seed, "{host.plugins[i].manifest.id}\0mob {id} {time} {op}") }
+        all.push(MobLayer { slot: i, claim: claim, seed: mixed })
+    }
+    return (first, some(Shared(all)))
+}
+
 // Gives a plugin's `mob_ai` calls in the world `world` what they read of `frame`.
 fn bind_mob_ai(host: mut PluginHost, frame: MobAiFrame, world: u64) {
+    host.bindings.worlds = some(frame.worlds.copy())
+    host.bindings.owners = frame.owners.copy()
+    host.bindings.profiles = some(frame.profiles.copy())
+    host.bindings.online = some(frame.directory.copy())
+    host.bindings.region_world = world
+}
+
+/// A level's plugin goals' tick (CAL-1853): what their calls read, as it was when the level's
+/// entities began their ticks, the same as its `mob_ai` calls read where it has those; and its
+/// mobs by ID as their orders name them then, `Entities.goal_followers`.
+struct GoalFrame {
+    mobs: Shared<List<MobView>>
+    index: Shared<Map<u64, usize>>
+    directory: Shared<List<OnlinePlayer>>
+    owners: Shared<Owners>?
+    worlds: Shared<List<(u64, String)>>
+    profiles: Shared<Profiles>
+    followers: Shared<Map<i32, Follower>>
+}
+
+/// One entity's turn whose plugin goals may be called (CAL-1853): the network's plugin driver,
+/// lent to the turn from its start to its end, so nothing else holds or uses it meanwhile; what
+/// the calls read; and what the clock decided of each, in the order they ran, kept for a
+/// recording, with what a replay forces them to and how many it has forced; and the level it
+/// was lent in.
+struct GoalTurn {
+    driver: Driver
+    d: usize
+    frame: GoalFrame
+    forced: List<(i64, u8)>? = none
+    next: usize = 0
+    clocks: List<(i64, u8)> = []
+}
+
+/// The calls of plugin goals for one entity's turn, on the server's thread (CAL-1853): set in its
+/// level right before the turn and taken away right after it, however it ends. `at` is where its
+/// `GoalTurn` is, the only entry of the network's `goal_turn`, which nothing else touches until
+/// the turn ends; `lent` the level the calls read, the one whose entity is having its turn.
+struct GoalCaller {
+    at: u64
+    lent: LentLevel
+    d: usize
+    seed: u64
+    time: i64
+}
+
+impl GoalCalls for GoalCaller {
+    fn call(self, mob: Mob, goal: PluginGoal, phase: i32) -> GoalAnswer? {
+        var turn = unsafe { turn_at(self.at) }
+        let answer = goal_call(mut turn.value, self, mob, goal, phase)
+        unsafe { _ = turn.into_ptr() }
+        return answer
+    }
+}
+
+// The turn at `addr`, borrowed where it is, which the caller hands back with `into_ptr`.
+unsafe fn turn_at(addr: u64) -> Box<GoalTurn> {
+    let cell: [u64; 1] = [addr]
+    return unsafe { cell.as_ptr().cast<*GoalTurn>().read().to_box() }
+}
+
+// Plugin `goal.plugin`'s `mob_ai` `goal` op for `mob`'s goal `goal` in the phase `phase`
+// (CAL-1853): what it answers in `can_use` and `can_continue`, its orders in `start`, `stop` and
+// `tick`. None where the call faulted, ran out of time, was skipped, returned an error or its
+// plugin is disabled, as it is from a fault in an earlier call: a goal answers false to that in
+// `can_use` and `can_continue`, and does nothing in `start` and `tick`, and in `stop` lets go of
+// what its controls hold, without the plugin.
+fn goal_call(turn: mut GoalTurn, c: GoalCaller, mob: Mob, goal: PluginGoal, phase: i32) -> GoalAnswer? {
+    let i = usize(goal.plugin)
+    if i >= turn.driver.host.plugins.len() { return none }
+    let s = sight_of(mob)
+    let live = mob_snapshot(s, entry_handle(REGISTRY_ENTITY_TYPE, s.kind).raw)
+    let (cx, cz) = (i32.saturate(s.x.floor()) >> 4, i32.saturate(s.z.floor()) >> 4)
+    var rest = List<u8>()
+    put_u32_le(mut rest, u32.wrap(phase))
+    rest.extend(live.encode())
+    let acting = phase >= GOAL_PHASE_START
+    bind_goals(mut turn.driver.host, turn.frame, AbiHandle.make(HANDLE_WORLD, u32.wrap(c.d), 1).raw)
+    turn.driver.host.bindings.blocks = some(c.lent)
+    turn.driver.host.bindings.region = if let o = turn.frame.owners { o.value.of(c.d, cx, cz) } else { GLOBAL }
+    turn.driver.host.bindings.mob = some(MobCall { entity: live.entity, acting: acting, goal: true, live: live, owned: s.owned, strikes: s.strikes, seed: seed_mix(c.seed, "{turn.driver.host.plugins[i].manifest.id}\0mob {s.id} {c.time} {PROVIDER_MOB_AI_OP_GOAL} {phase} {goal.handle}"), mobs: turn.frame.mobs.copy(), index: turn.frame.index.copy() })
+    // A replay decides each call as the recording's clock did (CAL-1568).
+    _ = turn.driver.host.take_clock(i)
+    var forced: Clocked? = none
+    if let f = turn.forced {
+        if turn.next < f.len() { forced = some(Clocked { ms: f[turn.next].0, fault: f[turn.next].1 }) }
+    }
+    if forced != none { turn.driver.host.force_clock(i, forced) }
+    turn.next += 1
+    let out = turn.driver.host.call(i, String("mob_ai.goal"), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, goal.handle, mob_ai_input(PROVIDER_MOB_AI_OP_GOAL, rest), slot: SLOT_MOB_GOAL)
+    let clock = turn.driver.host.take_clock(i)
+    turn.clocks.push((clock.ms, clock.fault))
+    var answer: GoalAnswer? = none
+    if out.fault == none and out.status != none and out.code() >= 0 {
+        if acting {
+            // The mobs its orders name, as they were as the level's entities began their ticks.
+            var named = List<Follower>()
+            for order in out.effects.orders {
+                let id = match order {
+                    MobOrder.Target(t) => t,
+                    MobOrder.Attack(t) => some(t),
+                    _ => none,
+                }
+                if let n = id {
+                    if let p = turn.frame.followers.value.find(n) { named.push(p.copy()) }
+                }
+            }
+            answer = some(GoalAnswer { orders: out.effects.orders.copy(), named: named })
+        } else {
+            let said = turn.driver.host.output(i)
+            answer = some(GoalAnswer { yes: said.len() >= 1 and said[0] == 1 })
+        }
+    }
+    unbind_mob_ai(mut turn.driver.host)
+    return answer
+}
+
+// Gives a plugin's goal calls in the world `world` what they read of `frame`, as `bind_mob_ai`.
+fn bind_goals(host: mut PluginHost, frame: GoalFrame, world: u64) {
     host.bindings.worlds = some(frame.worlds.copy())
     host.bindings.owners = frame.owners.copy()
     host.bindings.profiles = some(frame.profiles.copy())
@@ -1161,6 +1328,9 @@ fn bind_mob_ai(host: mut PluginHost, frame: MobAiFrame, world: u64) {
 // bindings while the call runs on the tick thread, where nothing else runs to change or move the
 // level until it returns, however it returns (CAL-1832). It only reads: should `sense` calls ever
 // run on several threads at once, as their ABI doc allows, nothing may write the level meanwhile.
+// world_create must append to Network.levels at the barrier, never inside a plugin call, because
+// an append can reallocate the list under a held slot address; same for dry_run's remove and
+// insert.
 struct LentLevel {
     at: u64
 }
@@ -1877,6 +2047,14 @@ struct AheadSearch {
     id: i32
     ask: PathAsk?
     found: PathAhead? = none
+}
+
+// A lane of the searches found ahead of the mobs' turns, which run one after another, on one
+// worker, through a cache of path types of its own, `PathTypeCache.lane`, frozen from the level's
+// as the pass begins and left so after each (CAL-2060).
+struct AheadLane {
+    cache: PathTypeCache
+    searches: List<AheadSearch> = List<AheadSearch>()
 }
 
 const SEE_BAND: f64 = 12.0
@@ -3655,12 +3833,14 @@ enum Inbound {
 }
 
 // A creative slot's stack as it's read: nothing to read it by, a component whose stream Calcite
-// doesn't read yet, why it doesn't read, or the stack and whether its count is no more than its
-// item stacks to.
+// doesn't read yet, why it doesn't read, a custom item shown as its base that can't be made in
+// creative, as the client sent it (CAL-2079), or the stack and whether its count is no more than
+// its item stacks to.
 enum CreativeStack {
     Unready
     Unread(String)
     Fault(String)
+    Kept(Tag?)
     Read(Tag?, bool)
 }
 
@@ -4556,12 +4736,26 @@ pub struct Network {
     // Each level's `mob_ai` tick, from its `sense` calls to the end of its entities' ticks
     // (CAL-1568).
     mob_ai_frames: Map<usize, MobAiFrame> = Map<usize, MobAiFrame>()
+    // What plugins change of mob types' goals (CAL-1853): the table as it was read from the plugin
+    // host, the edits' version and the host it was read at, whether it adds any goal; each level's
+    // goal frame, from its entities' first turn to their end; the driver lent to the one turn whose
+    // plugin goals may be called, empty between such turns; and how many turns `end_items` had to
+    // end, which their own `tick_one` always ends, so none.
+    goal_table: GoalTable = GoalTable()
+    goal_version: u64 = 0
+    goal_host: u64 = 0
+    goal_adds: bool = false
+    goal_frames: Map<usize, GoalFrame> = Map<usize, GoalFrame>()
+    goal_turn: List<GoalTurn> = List<GoalTurn>()
+    pub goal_turns_left: u64 = 0
     // How many times a player has come into a level, which orders each level's players.
     entries: u64 = 0
     level_name: String = "world"
     // Each dimension's stores, in the world's order, as `use_stores` gave them, until its threads
     // take them (CAL-1716).
     stores: List<DimensionStores> = List<DimensionStores>()
+    // Which of those keep their records in an instance, by dimension (CAL-1867).
+    in_instance: List<bool> = List<bool>()
     // Which dimensions' kinds' stores a thread has taken, by `store_taken`, so none is taken twice.
     stores_taken: Set<String> = Set<String>()
     saving: Saving? = none
@@ -4735,6 +4929,11 @@ pub struct Network {
     // (CAL-556).
     preparing_total: i32 = 0
     levels_ready: bool = true
+    // Replaying, whether the last tick handed over began with the levels prepared, so was the
+    // server loop's, not a preparation step's; and whether the input just handed over was that
+    // loop's sweep, after which the loop hands on what the plugin host has to say (CAL-1696).
+    loop_tick: bool = false
+    loop_swept: bool = false
     // Whether a new world's spawn is chosen as the server starts, `setInitialSpawn`, which the
     // log says (CAL-556).
     choosing_spawn: bool = false
@@ -4978,6 +5177,8 @@ pub struct Network {
     ahead_passes: u64 = 0
     paths_ahead_env: bool = false
     pub paths_ahead: bool? = none
+    // The lanes the searches of a pass run in, kept for the next (CAL-2060).
+    ahead_lanes: List<AheadLane> = List<AheadLane>()
     movement: MovementStates? = none
     cached_watery: List<i32>? = none
     map_loans_active: usize = 0
@@ -6814,6 +7015,9 @@ impl Network {
                 con.rejoin.carried = true
                 con.keep_alive_time = ms
                 con.keep_alive_pending = false
+                // Its client lets its chunks go, so the fake blocks it saw are laid over those
+                // it's sent again (CAL-2074).
+                self.adopt_fakes(mut con, false)
                 con.carried.reconfiguring = true
                 self.send(mut con, ClientboundStartConfiguration {}, State.Play)
                 con.outbound = State.Configuration
@@ -6929,6 +7133,9 @@ impl Network {
         let names = packet_names(State.Play, Bound.Clientbound)
         for (slot, p) in slots {
             var con = self.connections[slot].take() else continue
+            // The fake blocks its client shows still, laid over what it's sent from now, and those
+            // of plugins that didn't load again sent as they really are (CAL-2074).
+            self.adopt_fakes(mut con, true)
             if not p.entities.is_empty() {
                 self.send(mut con, ClientboundRemoveEntities { entity_ids: p.entities.copy() }, State.Play)
             }
@@ -7969,6 +8176,14 @@ impl Network {
                 self.levels[d].replay_terrain(selected)
             }
         }
+        // Terrain providers' records hold plugins' block states by number, so a recording with
+        // providers live keeps how they were numbered, which also tells its replay to register
+        // them, and a replay that numbers them otherwise stops here (CAL-1696).
+        var numbering: List<u8>? = none
+        if let driver = self.driver {
+            if driver.host.settings.live_terrain { numbering = some(driver.host.block_numbering()) }
+        }
+        if let n = numbering { self.link.block_numbering(n) }
         // `MinecraftServer.createLevels` (CAL-1541): a debug world opens frozen on every load,
         // whether or not it has already been initialized.
         if not self.world.dims.is_empty() and self.world.dims[0].debug {
@@ -8193,8 +8408,28 @@ impl Network {
             return false
         }
         self.replay_starts()
+        self.loop_swept = false
         self.given(input)
+        // Terrain a lookup made, which took no record, stops it there (CAL-1696).
+        for d in 0..self.levels.len() {
+            if let why = self.levels[d].terrain_problem() {
+                self.link.diverged(why)
+            }
+        }
         return true
+    }
+
+    /// Replaying, whether the input `replay_step` just handed over was a sweep of the server's
+    /// loop, after which the loop hands on what the plugin host has to say, as it did as it was
+    /// recorded (CAL-1696). A preparation step's sweep isn't.
+    pub fn swept_in_loop(self) -> bool {
+        return self.loop_swept
+    }
+
+    /// Replaying, whether the next input is a sweep, as the one that ends a preparation step
+    /// after its tick (CAL-1696).
+    pub fn sweep_next(self) -> bool {
+        return self.link.sweep_next()
     }
 
     // What the server's loop, or a main-thread pass in its tick, handed it as it ran, handed
@@ -8205,6 +8440,7 @@ impl Network {
             Input.Event(e, now) => _ = self.handle(e, now),
             Input.Tick(now) => {
                 let t0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
+                self.loop_tick = self.levels_ready
                 self.tick(now)
                 // The plugins' tick closes as `tick_took` closes it live (CAL-1733).
                 let t1 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
@@ -8216,7 +8452,10 @@ impl Network {
                     self.profiler.plugins_outside(plugin_ns + between)
                 }
             },
-            Input.Sweep(now) => self.sweep(now),
+            Input.Sweep(now) => {
+                self.sweep(now)
+                self.loop_swept = self.loop_tick
+            },
             Input.Clock(t) => self.set_clock(t),
             Input.Command(line) => self.command(line),
             Input.Rcon(line) => self.rcon(line),
@@ -9953,6 +10192,11 @@ impl Network {
         if self.journal_probe_due == none {
             return none
         }
+        // Answers a full save kept, not all in when it came, are taken by the next before this
+        // save's are asked: one set waits at a time (CAL-2100).
+        if let (_, _) = self.journal_probes {
+            return none
+        }
         for d in self.all_levels() {
             if not self.levels[d].journal_saves_lit() {
                 return none
@@ -10142,7 +10386,46 @@ impl Network {
         // The chunks' records of the full save before let go of, where the chunk and entity
         // threads have said they've written it, and no level is kept from saving (CAL-1040).
         if let held = self.journal_probes.take() {
-            let (asked, probes) = held
+            let (asked, waiting) = held
+            // Each answer read, and put back to be read again where they're kept.
+            var probes = List<Receiver<bool>>()
+            var missing = false
+            var refused = false
+            var unread = waiting
+            while let p = unread.pop() {
+                var r = p
+                match r.next() {
+                    none => {
+                        missing = true
+                        probes.push(r)
+                    },
+                    some(said) => {
+                        if not said {
+                            refused = true
+                        }
+                        let again = Receiver<bool>()
+                        var to = again.sender()
+                        to.send(said)
+                        probes.push(again)
+                    },
+                }
+            }
+            // Answers not all in yet, and none that it couldn't, are kept for the next full save,
+            // which lets go of what they cover, rather than dropped for this save's to be asked:
+            // each answers only once the batch it was asked at is on the disk (CAL-1761), and
+            // full saves closer together than that would each drop the last's, and the journal
+            // would hold its chunks' records for as long as they came so (CAL-2100). Only once
+            // the game's time has gone on past `asked`: at a save while it stands there, what
+            // this save hands the threads is of that tick but after them, which the full save
+            // that took them would let go of, and one asked at that tick waits for the next,
+            // which a frozen game doesn't reach. Those are dropped and this save's asked, as
+            // before.
+            if missing and not refused and u64.wrap(self.world.game_time) > asked {
+                self.journal_probes = some((asked, probes))
+                self.saving = some(saving)
+                self.journal_probe_due_at_save()
+                return
+            }
             // What the threads' answers cover: each write handed them before they were asked, at
             // the end of the tick `asked`, which is each of that tick and before, as a write is
             // stamped with the tick it's handed on, unless the game's time stood at that tick on
@@ -10152,16 +10435,9 @@ impl Network {
             let still = self.journal_probes_stood or u64.wrap(self.world.game_time) <= asked
             self.journal_probes_stood = false
             let at = if still and asked > 0 { asked - 1 } else { asked }
-            var all = not still or asked > 0
-            var waiting = probes
-            // One that answered it couldn't make them durable, an instance whose flush failed,
-            // keeps the journal as one that hasn't answered does (CAL-1877).
-            while let p = waiting.pop() {
-                var r = p
-                if r.next() != some(true) {
-                    all = false
-                }
-            }
+            // One that answered it couldn't make them durable, an instance whose flush failed, or
+            // hasn't answered, keeps the journal, and this save's are asked about (CAL-1877).
+            var all = (not still or asked > 0) and not refused and not missing
             for d in self.all_levels() {
                 if self.levels[d].no_save {
                     all = false
@@ -10181,9 +10457,13 @@ impl Network {
             }
         }
         self.saving = some(saving)
-        // This save's chunks asked about once light's handed them on, `journal_probe_ready`; one
-        // before it whose light hasn't yet keeps its place, so each is asked about in turn however
-        // far behind light runs (CAL-1975).
+        self.journal_probe_due_at_save()
+    }
+
+    // This save's chunks asked about once light's handed them on, `journal_probe_ready`, and once
+    // no answers kept from before wait; one before it whose light hasn't yet keeps its place, so
+    // each is asked about in turn however far behind light runs (CAL-1975).
+    fn journal_probe_due_at_save(mut self) {
         if self.journal_probe_due == none {
             self.journal_probe_due = some(u64.wrap(self.world.game_time))
             for d in self.all_levels() {
@@ -11064,6 +11344,9 @@ impl Network {
         // any plugin's called in it, so a plugin disabled in the tick keeps its types to its end
         // (CAL-1799).
         self.set_mob_claims()
+        // What plugins change of mob types' goals from this tick, before any goal runs in it
+        // (CAL-1853).
+        self.set_goal_edits()
         self.link.tick(now)
         self.settle_plugin_terrain()
         self.services.tick(now, mut self.logs, mut self.link)
@@ -20190,13 +20473,14 @@ impl Network {
 
     // Reads the packets that have come on the connection, each handled as it's read or held for
     // the next tick, up to one that ends configuration, after which nothing's read until it's
-    // run (CAL-150). False when it's to close. A frame or packet that can't be read closes the
-    // connection. In the handshake and status vanilla can't send the reason, since neither state
-    // has a disconnect packet, and logs it only at debug level, so it's dropped there. Later the
-    // client is told.
+    // run (CAL-150), or until its client's raw hook calls pass its part of a plugin's budget for
+    // clients, after which the rest wait, in order, for a later tick (CAL-2019). False when it's
+    // to close. A frame or packet that can't be read closes the connection. In the handshake and
+    // status vanilla can't send the reason, since neither state has a disconnect packet, and logs
+    // it only at debug level, so it's dropped there. Later the client is told.
     fn decode(mut self, con: mut Connection, now: u64) -> bool {
         loop {
-            if con.held {
+            if con.held or self.deferred(con) {
                 return true
             }
             let body = match con.codec.next() {
@@ -20216,10 +20500,12 @@ impl Network {
     }
 
     // Handles one packet. False when the connection is to close. Each packet that decodes counts
-    // toward `rate-limit`, as vanilla counts those its `Connection` hands its listener.
+    // toward `rate-limit`, as vanilla counts those its `Connection` hands its listener. Plugins
+    // that intercept a packet see it before it's read (CAL-2071).
     fn packet(mut self, con: mut Connection, body: own List<u8>, now: u64) -> bool {
         var r = Reader.new(body)
-        con.last_received = (phase_state(con.phase), r.peek_varint() ?? -1)
+        let first = r.peek_varint() ?? -1
+        con.last_received = (phase_state(con.phase), first)
         match con.phase {
             Phase.Handshake => {
                 let decoded = match isolate_owned(r, decode_handshake) {
@@ -20238,12 +20524,17 @@ impl Network {
                         }
                     }
                     con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+                    self.plugins_client(plugin_client(con, 0))
                     let changed = self.net_hooks.handshake_with(mut self.driver, mut con.hooks, intention)
+                    self.plugins_client(0)
                     return self.intention(mut con, changed, now)
                 }
                 return self.intention(mut con, intention, now)
             },
             Phase.Status => {
+                if self.net_hooks.intercepted(PROTOCOL_STATE_STATUS, first) and not self.intercept(mut con, PROTOCOL_STATE_STATUS, mut r) {
+                    return true
+                }
                 let decoded = match isolate_owned(r, decode_status) {
                     ok(d) => d,
                     err(p) => return self.packet_panicked(mut con, p),
@@ -20283,6 +20574,9 @@ impl Network {
                 return self.login_packet(mut con, p, now)
             },
             Phase.Configuration => {
+                if self.net_hooks.intercepted(PROTOCOL_STATE_CONFIGURATION, first) and not self.intercept(mut con, PROTOCOL_STATE_CONFIGURATION, mut r) {
+                    return true
+                }
                 let decoded = match isolate_owned(r, decode_configuration) {
                     ok(d) => d,
                     err(p) => return self.packet_panicked(mut con, p),
@@ -20311,6 +20605,9 @@ impl Network {
                         con.phase = Phase.Configuration
                         self.configure(mut con, now)
                     }
+                    return true
+                }
+                if self.net_hooks.intercepted(PROTOCOL_STATE_PLAY, first) and not self.intercept(mut con, PROTOCOL_STATE_PLAY, mut r) {
                     return true
                 }
                 // A packet Calcite doesn't read yet is skipped whole. One whose ID doesn't read,
@@ -20361,6 +20658,35 @@ impl Network {
                 return true
             },
         }
+    }
+
+    // Runs the plugins that intercept the packet `r` holds, which `con` sent in `state`, before
+    // it's read (CAL-2071), leaving in `r` what they make of it. False where one cancelled it,
+    // which counts as a packet received. Their calls are for `con`'s client, on its part of their
+    // budget for clients, so a slow one defers what the client sends next, and what they send
+    // goes out before the packet is handled.
+    fn intercept(mut self, con: mut Connection, state: u32, r: mut Reader) -> bool {
+        let at = r.position()
+        let id = match r.varint() {
+            ok(v) => v,
+            err(_) => {
+                r.rewind(at)
+                return true
+            },
+        }
+        let data = r.rest()
+        // A connection a restart handed over starts in play, past where the handle is set.
+        con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+        self.plugins_client(plugin_client(con, state))
+        let kept = self.net_hooks.intercept_with(mut self.driver, mut con.hooks, state, u32.wrap(id), data)
+        self.plugins_client(0)
+        self.flush_hooks(mut con)
+        let body = kept else {
+            con.received += 1
+            return false
+        }
+        r = Reader.new(packet_bytes(u32.wrap(id), body))
+        return true
     }
 
     // Whether the connection's `_id` query property matches `allowed-connection-ids`, matching
@@ -20485,7 +20811,9 @@ impl Network {
                 d.host.bindings.net_profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
             }
             d.host.bindings.net = NetCall { connection: handle, state: state, kind: CALL_KIND_EVENT, target: u64(event) }
+            d.host.client = plugin_client(con, state)
             outcome = d.host.dispatch_from(event, SCOPE_NET, input, cancelled)
+            d.host.client = 0
             d.host.bindings.net = NetCall()
             // The receive loop expires what a plugin disabled here had changed.
             if outcome.disabled { d.disabled_during_dispatch = true }
@@ -20524,9 +20852,9 @@ impl Network {
 
     // `pre_auth` (D2315): whether the plugins let `con`'s login go on, before it's
     // authenticated. One they refuse is told why, as a refused login is, and logged. Past the
-    // tick's `NET_EVENTS_PER_TICK`, or where a handler didn't run, its plugin's tick budget spent,
-    // the login waits for a later tick's turn, where every handler runs again: it never goes on
-    // unasked.
+    // tick's `NET_EVENTS_PER_TICK`, or where a handler didn't run, its plugin's budget for clients
+    // or the address's part of it spent (CAL-2019), the login waits for a later tick's turn,
+    // where every handler runs again: it never goes on unasked.
     fn pre_auth(mut self, con: mut Connection) -> PreAuthTurn {
         if self.net_logins >= NET_EVENTS_PER_TICK { return self.pre_auth_later(mut con) }
         self.net_logins += 1
@@ -20590,8 +20918,9 @@ impl Network {
     // `player_login` (D2336): whether the plugins let `con` in once the server checked its ban,
     // the whitelist and room for it, `told` the server's reason where it refuses it. The event
     // starts cancelled with that reason. Past the tick's `NET_EVENTS_PER_TICK`, or where a
-    // handler didn't run, its plugin's tick budget spent, the login waits for a later tick's
-    // turn as `pre_auth`'s does, where every handler runs again: it never goes on unasked.
+    // handler didn't run, its plugin's budget for clients or the address's part of it spent
+    // (CAL-2019), the login waits for a later tick's turn as `pre_auth`'s does, where every handler
+    // runs again: it never goes on unasked.
     fn player_login(mut self, con: mut Connection, told: Component?) -> LoginTurn {
         if self.net_admits >= NET_EVENTS_PER_TICK { return self.player_login_later(mut con) }
         self.net_admits += 1
@@ -21147,7 +21476,9 @@ impl Network {
             },
             Task.Plugins => {
                 let now_ms = millis(self.handed_at)
+                self.plugins_client(plugin_client(con, PROTOCOL_STATE_CONFIGURATION))
                 let step = self.net_hooks.next_task_with(mut self.driver, mut con.hooks, now_ms)
+                self.plugins_client(0)
                 self.expire_network_changes()
                 self.plugin_step(mut con, step)
             },
@@ -21699,6 +22030,8 @@ impl Network {
         }
         let seed = self.world.seed
         if let d = mut self.driver { d.host.reseed_services(seed) }
+        // Any callback can make or read a stack, a player in it or not, a terrain worker's too.
+        if not self.driver!.host.plugins.is_empty() { self.bind_plugin_items() }
         if self.has_plugin_services() {
             let view = self.plugin_snapshot()
             self.publish_plugin_services(view)
@@ -22006,7 +22339,13 @@ impl Network {
             d.host.bindings.region_world = world
             d.host.bindings.region_player = session
             let scope = if call.global { SCOPE_GLOBAL } else { SCOPE_REGION }
-            let out = d.host.call(owner, if suggesting { "command.suggest" } else { "command" }, scope, PluginBudget.Tick, CALL_KIND_COMMAND, call.handle, call.input, slot: if suggesting { SLOT_SUGGEST } else { SLOT_COMMAND })
+            // A player's command runs on the plugins' budget for clients (CAL-2019). Its sender is
+            // whom its output goes to, `command_sender`'s, so one the console runs `as` a player
+            // is the console's, on the tick budget.
+            d.host.client = call.sender_player ?? 0
+            let budget = if d.host.client != 0 { PluginBudget.Client } else { PluginBudget.Tick }
+            let out = d.host.call(owner, if suggesting { "command.suggest" } else { "command" }, scope, budget, CALL_KIND_COMMAND, call.handle, call.input, slot: if suggesting { SLOT_SUGGEST } else { SLOT_COMMAND })
+            d.host.client = 0
             if out.fault == none and out.status != none and out.code() >= 0 {
                 result = some(CommandResult { replies: out.effects.replies.copy(), output: if suggesting { d.host.output(owner) } else { [] } })
             }
@@ -22033,12 +22372,12 @@ impl Network {
     // claims. A mob whose type's claim ended lets go of the target its plugin gave it. With no
     // claim, it only clears what an earlier tick claimed.
     fn set_mob_claims(mut self) {
-        var claimed = List<(i32, u64)>()
+        var claimed = List<(i32, MobClaims)>()
         if let driver = self.driver {
             if driver.host.has_mob_ai() {
-                for (target, _, handle) in driver.host.mob_ai_claims() {
+                for (target, chain, replaced) in driver.host.mob_ai_chains() {
                     let s = species_named(target) else continue
-                    claimed.push((s, handle.raw))
+                    claimed.push((s, claims_of(chain, replaced)))
                 }
             }
         }
@@ -22051,15 +22390,153 @@ impl Network {
         }
     }
 
+    // What plugins change of mob types' goals from now, read from the plugin host installed now as
+    // the tick starts, before any goal runs in it (CAL-1853): only when its plugins' edits or the
+    // host itself changed since the last tick, so with neither it's two comparisons. Mobs made
+    // from now are edited as they're made; each loaded mob of a type whose edits may have changed
+    // is edited in place, `Mob.re_edit_goals`. So the edits, and the controls their goals hold,
+    // never change under a running selector: a plugin disabled during a tick keeps its goals' places
+    // to its end, answered as a disabled plugin's calls are. A new host's plugins may stand where
+    // another's did, so every goal the old one's added is taken out first.
+    fn set_goal_edits(mut self) {
+        let version = if let driver = self.driver { driver.host.goal_version } else { 0u64 }
+        if version == self.goal_version and self.plugin_hosts == self.goal_host { return }
+        let table = if let driver = self.driver { driver.host.goal_table() } else { GoalTable() }
+        var species = Set<i32>()
+        for (s, _) in self.goal_table.goals { species.insert(s) }
+        for (s, _) in self.goal_table.targets { species.insert(s) }
+        if self.plugin_hosts != self.goal_host and not species.is_empty() {
+            self.edit_goals(GoalTable(), species)
+        }
+        for (s, _) in table.goals { species.insert(s) }
+        for (s, _) in table.targets { species.insert(s) }
+        self.goal_version = version
+        self.goal_host = self.plugin_hosts
+        self.goal_adds = table.adds_any()
+        self.edit_goals(table, species)
+    }
+
+    // Every mob of the types `species` edited to `table` from now, as are those made from now.
+    fn edit_goals(mut self, table: own GoalTable, species: Set<i32>) {
+        self.goal_table = table
+        if let lf = mut self.living_facts { lf.goal_edits = self.goal_table.copy() }
+        var fresh: LivingFacts? = none
+        if let kept = self.kept_living_facts { fresh = some(kept.value.copy()) }
+        if let held = fresh.take() {
+            var lf = held
+            lf.goal_edits = self.goal_table.copy()
+            self.kept_living_facts = some(Shared(lf))
+        }
+        if species.is_empty() { return }
+        for d in 0..self.entities.len() {
+            if self.entities[d] == none { continue }
+            var es = self.take_entities(d)
+            es.list.edit_mob_goals(self.goal_table, species)
+            self.put_entities(d, es)
+        }
+    }
+
+    // The level `d`'s goal frame for its entities' turns this tick (CAL-1853), where a mob of a type
+    // plugins add goals to is among them, made after its `sense` calls, before anything in it
+    // moves: what its `mob_ai` calls read where it has those, else read as they read it.
+    fn frame_goals(mut self, d: usize) {
+        if not self.goal_adds or self.driver == none { return }
+        if d >= self.entities.len() or self.entities[d] == none { return }
+        if not self.entities[d]!.list.any_asks_plugins() { return }
+        let followers = self.goal_followers(d)
+        var shared: GoalFrame? = none
+        if let f = self.mob_ai_frames.find(d) {
+            shared = some(GoalFrame { mobs: f.mobs.copy(), index: f.index.copy(), directory: f.directory.copy(), owners: f.owners.copy(), worlds: f.worlds.copy(), profiles: f.profiles.copy(), followers: followers.copy() })
+        }
+        if let frame = shared.take() {
+            self.goal_frames.insert(d, frame)
+            return
+        }
+        let sights = self.entities[d]!.list.mob_sights()
+        let view = self.plugin_snapshot()
+        self.publish_plugin_services(view)
+        var joined = List<usize>()
+        let slots = self.by_joining()
+        let (directory, owners) = self.player_directory(slots, false, mut joined, true)
+        var mobs = List<MobView>()
+        var index = Map<u64, usize>()
+        for s in sights {
+            let (cx, cz) = (i32.saturate(s.x.floor()) >> 4, i32.saturate(s.z.floor()) >> 4)
+            let region = if let o = owners { o.value.of(d, cx, cz) } else { GLOBAL }
+            index.insert(mob_handle(s.id), mobs.len())
+            mobs.push(MobView { snapshot: mob_snapshot(s, entry_handle(REGISTRY_ENTITY_TYPE, s.kind).raw), region: region, owned: s.owned })
+        }
+        let frame = GoalFrame {
+            mobs: Shared(mobs), index: Shared(index), directory: directory, owners: owners,
+            worlds: Shared(view.worlds.copy()), profiles: self.users.profiles_snapshot(self.clock.unix_ms),
+            followers: followers,
+        }
+        self.goal_frames.insert(d, frame)
+    }
+
+    // The level `d`'s mobs by ID as a plugin goal's orders name them, made once for its goal frame
+    // as its entities begin their ticks (CAL-1853), `Entities.goal_followers`.
+    fn goal_followers(self, d: usize) -> Shared<Map<i32, Follower>> {
+        var out = Map<i32, Follower>()
+        if let es = self.entities[d] {
+            if let lf = self.living_facts {
+                out = es.list.goal_followers(lf)
+            } else if let kept = self.kept_living_facts {
+                out = es.list.goal_followers(kept.value)
+            }
+        }
+        return Shared(out)
+    }
+
+    // Whether the turn about to run in the level `d`, of the first of `ids` that's there, may call
+    // plugin goals: a mob's of a type plugins add goals to, in a level with a goal frame
+    // (CAL-1853).
+    fn goal_turn_of(self, d: usize, es: LevelEntities, ids: List<i32?>) -> bool {
+        if self.goal_frames.is_empty() or not self.goal_frames.contains(d) { return false }
+        for id in ids {
+            if let i = id {
+                if es.list.asks_plugins(i) { return true }
+            }
+        }
+        return false
+    }
+
+    // Lends the plugin driver to the turn about to run in the level `d`, and sets its level's goal
+    // calls to call through it, until `end_goal_turn` (CAL-1853). From here to there the network
+    // isn't reached: the turn runs in the level's entities alone, so no other mob's call, event,
+    // permission vote, service or terrain call can use the driver or move the level.
+    fn lend_goal_turn(mut self, d: usize) {
+        var found: GoalFrame? = none
+        if let frame = self.goal_frames.find(d) { found = some(frame.copy()) }
+        let kept = found.take() else return
+        let driver = self.driver.take() else return
+        let forced = self.link.mob_ai_clocks()
+        self.goal_turn.push(GoalTurn { driver: driver, d: d, frame: kept, forced: forced })
+        let at = unsafe { u64(self.goal_turn.as_ptr().addr()) }
+        self.levels[d].plugin_goals = some(GoalCaller { at: at, lent: LentLevel.of(self.levels, d), d: d, seed: u64.wrap(self.world.seed), time: self.world.game_time })
+    }
+
+    // Ends the turn `lend_goal_turn` began in the level `d`, however it went: its level's goal calls
+    // taken away, and those of the level it was lent in where `end_items` ends it from another,
+    // what the clock decided of them kept for a recording, and the driver given back.
+    fn end_goal_turn(mut self, d: usize) {
+        self.levels[d].plugin_goals = none
+        let turn = self.goal_turn.pop() else return
+        self.levels[turn.d].plugin_goals = none
+        self.link.keep_mob_ai_clocks(turn.clocks)
+        self.driver = some(turn.driver)
+    }
+
     // Finds ahead the searches the mobs of the level `d` will likely ask for in their turns this
     // tick, before any of them moves (CAL-2038): each mob's, `Entities.path_asks`, in the order
     // they came, all found at once in parallel, each reading the level with its chunk cache set
-    // aside and a cache of path types of its own, `find_ahead`, so the level's left as it was;
+    // aside and its path types through its lane's cache, frozen from the level's (CAL-2060),
+    // `find_ahead`, so the level's left as it was;
     // then given to their mobs, whose navigations take one where it's the very search asked for,
     // reading the same, and else find their own, as they always did. A pass runs where
     // `CALCITE_PATHS_AHEAD` turns them on and there's more than one thread to run its searches on,
-    // or where `paths_ahead` says so. They're off by default: in a crowd they cost CPU for no tick
-    // gain yet (D2339).
+    // or where `paths_ahead` says so. They're off by default: in a crowd they cost CPU for a tick
+    // gain only where its players move (D2339, D2351).
     fn find_paths_ahead(mut self, d: usize) {
         if d >= self.entities.len() or self.entities[d] == none {
             return
@@ -22094,25 +22571,48 @@ impl Network {
                 }
             }
         }
-        if not searches.is_empty() {
-            parallel for s in mut searches {
-                let ask = s.ask.take()!
-                s.found = find_ahead(lf.paths, self.movement!, f, self.levels[d], ask, at)
+        // Dealt to twice as many lanes as there are workers, or one each where there are fewer,
+        // the `j`th to lane `j % lanes`, so a worker that runs out of lanes takes another's. A
+        // lane's cache is as the level's was before and after each search, so what each finds
+        // doesn't hang on the lane it's in or what that ran before it.
+        let total = searches.len()
+        let lanes = total.min(2 * unsafe { workers() }.max(1))
+        while self.ahead_lanes.len() < lanes {
+            self.ahead_lanes.push(AheadLane { cache: PathTypeCache.lane() })
+        }
+        searches.reverse()
+        var j: usize = 0
+        while let s = searches.pop() {
+            self.ahead_lanes[j % lanes].searches.push(s)
+            j += 1
+        }
+        if lanes > 0 {
+            parallel for k in 0usize..lanes {
+                self.ahead_lanes[k].cache.freeze(self.entities[d]!.list.path_types)
+                for i in 0usize..self.ahead_lanes[k].searches.len() {
+                    let ask = self.ahead_lanes[k].searches[i].ask.take()!
+                    let a = find_ahead(lf.paths, self.movement!, f, self.levels[d], mut self.ahead_lanes[k].cache, self.entities[d]!.list.path_types, ask, at)
+                    self.ahead_lanes[k].searches[i].found = a
+                }
             }
         }
         self.levels[d].set_reads_aside(false)
         self.living_facts = some(lf)
         var found = List<(i32, List<PathAhead>)>()
-        searches.reverse()
-        while let done = searches.pop() {
-            var s = done
-            let a = s.found.take() else continue
+        for i in 0usize..total {
+            let lane = i % lanes
+            let at_lane = i / lanes
+            let id = self.ahead_lanes[lane].searches[at_lane].id
+            let a = self.ahead_lanes[lane].searches[at_lane].found.take() else continue
             let n = found.len()
-            if n > 0 and found[n - 1].0 == s.id {
+            if n > 0 and found[n - 1].0 == id {
                 found[n - 1].1.push(a)
             } else {
-                found.push((s.id, [a]))
+                found.push((id, [a]))
             }
+        }
+        for k in 0usize..lanes {
+            self.ahead_lanes[k].searches.clear()
         }
         if let es = mut self.entities[d] {
             es.list.give_paths_ahead(found)
@@ -22126,25 +22626,31 @@ impl Network {
     fn sense_mobs(mut self, d: usize) {
         if d >= self.entities.len() or self.entities[d] == none { return }
         if self.entities[d]!.list.mob_claims.is_empty() { return }
-        var claims = List<(String, usize, AbiHandle)>()
+        var chains = List<(String, List<(usize, AbiHandle)>, bool)>()
         if let driver = self.driver {
-            if driver.host.has_mob_ai() { claims = driver.host.mob_ai_claims() }
+            if driver.host.has_mob_ai() { chains = driver.host.mob_ai_chains() }
         }
-        var species = Map<i32, (usize, u64)>()
-        for (target, i, handle) in claims {
+        var species = Map<i32, List<(usize, u64)>>()
+        for (target, chain, replaced) in chains {
             let s = species_named(target) else continue
-            if self.entities[d]!.list.holds_claim(s, handle.raw) { species.insert(s, (i, handle.raw)) }
+            if not self.entities[d]!.list.holds_claims(s, claims_of(chain, replaced)) { continue }
+            var layers = List<(usize, u64)>()
+            for (i, handle) in chain { layers.push((i, handle.raw)) }
+            species.insert(s, layers)
         }
         if species.is_empty() { return }
         let sights = self.entities[d]!.list.mob_sights()
-        let frozen = self.entities[d]!.list.frozen
-        // The mobs a claim covers that think this tick. With none, there's no call to bind, so no
-        // services to publish, directory to build or profiles to copy.
+        // This tick's, which the level's own flag takes only as its entities begin to tick, after
+        // this: on the tick a freeze begins or ends it still says the last tick's (CAL-1800).
+        let frozen = not self.tick_rate.runs
+        // The mobs a claim covers that think this tick, on a frozen one only those carrying a
+        // player, as `act_mob` takes them. With none, there's no call to bind, so no services to
+        // publish, directory to build or profiles to copy.
         var sensing = List<usize>()
         var n: usize = 0
         for s in sights {
             let (cx, cz) = (i32.saturate(s.x.floor()) >> 4, i32.saturate(s.z.floor()) >> 4)
-            if species.contains(s.species) and not s.no_ai and s.health > 0.0f32 and not frozen and self.levels[d].ticks_entities(cx, cz) {
+            if species.contains(s.species) and not s.no_ai and s.health > 0.0f32 and (not frozen or self.entities[d]!.list.carries_a_player(s.id)) and self.levels[d].ticks_entities(cx, cz) {
                 sensing.push(n)
             }
             n += 1
@@ -22180,11 +22686,12 @@ impl Network {
             dr.host.bindings.blocks = some(lent)
             for k in 0..sensing.len() {
                 let at = sensing[k]
-                let (i, claim) = frame.claims[sights[at].species]
+                let (i, claim) = frame.claims[sights[at].species][0]
                 let id = sights[at].id
                 let snapshot = shared.value[at].snapshot
+                let (first, chain) = mob_chain(dr.host, frame.claims[sights[at].species], seed, id, time, PROVIDER_MOB_AI_OP_SENSE)
                 dr.host.bindings.region = shared.value[at].region
-                dr.host.bindings.mob = some(MobCall { entity: snapshot.entity, acting: false, seed: seed_mix(seed, "{dr.host.plugins[i].manifest.id}\0mob {id} {time} {PROVIDER_MOB_AI_OP_SENSE}"), mobs: shared.copy(), index: indexed.copy() })
+                dr.host.bindings.mob = some(MobCall { entity: snapshot.entity, acting: false, seed: first, mobs: shared.copy(), index: indexed.copy(), claim: claim, chain: chain })
                 _ = dr.host.take_clock(i)
                 if let f = forced {
                     if k < f.len() { dr.host.force_clock(i, some(Clocked { ms: f[k].0, fault: f[k].1 })) }
@@ -22208,7 +22715,7 @@ impl Network {
     // or that has died since, gets none and idles. A mob no plugin claims is left be (CAL-1568).
     fn act_mob(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
         var all = es
-        if not all.list.ai_claimed(id) { return all }
+        if not all.list.ai_called(id) { return all }
         let unfrozen = not all.list.frozen or all.list.carries_a_player(id)
         let (x, _, z) = all.list.place(id) ?? (0.0, 0.0, 0.0)
         let (cx, cz) = (i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4)
@@ -22230,7 +22737,8 @@ impl Network {
         let state = if alive { frame.states.remove(id) } else { none }
         if let s = sight {
             if let kept = state {
-                if let (i, claim) = frame.claims.get(s.species) {
+                if let layers = frame.claims.find(s.species) {
+                    let (i, claim) = layers[0]
                     let live = mob_snapshot(s, entry_handle(REGISTRY_ENTITY_TYPE, s.kind).raw)
                     var input = mob_ai_input(PROVIDER_MOB_AI_OP_ACT, live.encode())
                     input.extend(kept)
@@ -22243,7 +22751,8 @@ impl Network {
                         bind_mob_ai(mut dr.host, frame, AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw)
                         dr.host.bindings.blocks = some(lent)
                         dr.host.bindings.region = if let o = frame.owners { o.value.of(d, cx, cz) } else { GLOBAL }
-                        dr.host.bindings.mob = some(MobCall { entity: live.entity, acting: true, live: live, owned: s.owned, strikes: s.strikes, seed: seed_mix(seed, "{dr.host.plugins[i].manifest.id}\0mob {id} {time} {PROVIDER_MOB_AI_OP_ACT}"), mobs: frame.mobs.copy(), index: frame.index.copy() })
+                        let (first, chain) = mob_chain(dr.host, layers, seed, id, time, PROVIDER_MOB_AI_OP_ACT)
+                        dr.host.bindings.mob = some(MobCall { entity: live.entity, acting: true, live: live, owned: s.owned, strikes: s.strikes, seed: first, mobs: frame.mobs.copy(), index: frame.index.copy(), claim: claim, chain: chain })
                         _ = dr.host.take_clock(i)
                         if let f = forced {
                             if not f.is_empty() { dr.host.force_clock(i, some(Clocked { ms: f[0].0, fault: f[0].1 })) }
@@ -22536,6 +23045,21 @@ impl Network {
         return d.host.listens(event)
     }
 
+    // Says whose packet the plugins' net calls that follow are for, `plugin_client`'s, which they
+    // run on the budget for clients for; 0 for the server's own (CAL-2019).
+    fn plugins_client(mut self, client: u64) {
+        if let d = mut self.driver { d.host.client = client }
+    }
+
+    // Whether what's left of what `con` sent waits for the next tick, as the host defers its
+    // client's packets: with no plugin, one test.
+    fn deferred(self, con: Connection) -> bool {
+        let d = self.driver else return false
+        if d.host.waiting_clients.is_empty() { return false }
+        let state = if con.phase == Phase.Play { PROTOCOL_STATE_PLAY } else if con.phase == Phase.Configuration { PROTOCOL_STATE_CONFIGURATION } else { PROTOCOL_STATE_LOGIN }
+        return d.host.defers(plugin_client(con, state))
+    }
+
     // Whether net calls run: a plugin hooks the network or handles a net event. They read the
     // tick's directory then.
     fn net_callbacks(self) -> bool {
@@ -22622,8 +23146,9 @@ impl Network {
 
     // Fires the region event `event` for the player in `slot`, in their slot, which their region
     // owns, with the directory as it is now; then what its handlers changed of the players is
-    // done (D2336).
-    fn slot_event(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>) -> EventOutcome {
+    // done (D2336). Where the player's client `sent` what it's for, it runs on the plugins'
+    // budget for clients (CAL-2019).
+    fn slot_event(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, sent: bool = false) -> EventOutcome {
         let raw = match self.connections[slot] {
             some(c) => plugin_player(c),
             none => return EventOutcome(),
@@ -22649,6 +23174,7 @@ impl Network {
                 d.host.bindings.region_player = p.info.player
                 d.host.bindings.region = p.region
                 d.host.bindings.region_world = p.info.world
+                if sent { d.host.client = p.info.player }
                 outcome = d.host.dispatch_fields(event, SCOPE_REGION, input)
                 d.host.clear_region()
                 d.host.bindings.online = none
@@ -22722,6 +23248,7 @@ impl Network {
                 d.host.bindings.region_player = p.info.player
                 d.host.bindings.region = p.region
                 d.host.bindings.region_world = p.info.world
+                d.host.client = p.info.player
                 outcome = d.host.dispatch_break(fields, cancellable, fixed.copy())
                 d.host.clear_region()
                 d.host.bindings.online = none
@@ -23288,9 +23815,27 @@ impl Network {
             d.host.posts.clear()
             queued
         } else { return }
-        for (connection, on, data) in posts {
-            _ = self.plugin_send(connection, on, data)
+        for sent in posts {
+            match sent {
+                Post.Payload(connection, on, data) => { _ = self.plugin_send(connection, on, data) },
+                Post.Packet(connection, packet) => self.plugin_packet(connection, packet.copy()),
+            }
         }
+    }
+
+    // `packet_send` from a region or the global scope: `packet`, a play packet's ID and body, to
+    // the connection `connection`, a `connection` handle the plugin's call found online. Dropped
+    // where the connection has gone, its slot is another's, or it has left play since (CAL-2069).
+    fn plugin_packet(mut self, connection: u64, packet: own List<u8>) {
+        let slot = usize(AbiHandle { raw: connection }.index())
+        if slot >= self.connections.len() { return }
+        var held = self.connections[slot].take()
+        if let con = mut held {
+            if connection_handle(slot, con.accepted).raw == connection and not con.closing and not con.gone and plugin_state(con) == some(PROTOCOL_STATE_PLAY) {
+                self.send_bytes(mut con, packet)
+            }
+        }
+        self.connections[slot] = held
     }
 
     /// `custom_payload_send` from a region or the global scope: `payload` on the channel `on` to the
@@ -23362,7 +23907,11 @@ impl Network {
 
     // A custom payload `con`'s client sent in `state`, for the plugins (CAL-1565).
     fn plugin_payload(mut self, con: mut Connection, state: u32, c: ServerboundCustomPayload, now_ms: i64) {
+        // A connection a restart handed over starts in play, past where the handle is set.
+        con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+        self.plugins_client(plugin_client(con, state))
         let result = self.net_hooks.payload_with(mut self.driver, mut con.hooks, state, c.channel, c.payload, now_ms)
+        self.plugins_client(0)
         // Decoding continues on this player before the receive loop restores its slot.
         if state == PROTOCOL_STATE_PLAY { self.expire_player_change(mut con) }
         if let step = result {
@@ -23376,7 +23925,10 @@ impl Network {
     // asked. Its payload is there when its first byte says so (CAL-1565).
     fn plugin_query_answer(mut self, con: mut Connection, a: ServerboundCustomQueryAnswer) -> bool {
         let payload: List<u8>? = if not a.payload.is_empty() and a.payload[0] != 0 { some(a.payload[1..]) } else { none }
-        if not self.net_hooks.login_answer_with(mut self.driver, mut con.hooks, a.transaction_id, payload) {
+        self.plugins_client(plugin_client(con, PROTOCOL_STATE_LOGIN))
+        let answered = self.net_hooks.login_answer_with(mut self.driver, mut con.hooks, a.transaction_id, payload)
+        self.plugins_client(0)
+        if not answered {
             return false
         }
         self.flush_hooks(mut con)
@@ -23390,6 +23942,11 @@ impl Network {
         for o in con.hooks.take_outbox() {
             let state = allowed else continue
             if o.state != state {
+                continue
+            }
+            // A packet `packet_send` built, its ID and body, as the plugin wrote it (CAL-2069).
+            if o.packet {
+                self.send_bytes(mut con, o.payload.copy())
                 continue
             }
             let id = match Identifier.parse(o.channel) {
@@ -31115,7 +31672,7 @@ impl Network {
 
     fn install_item_codecs(mut self, items: own ItemCodecs) {
         if let d = mut self.driver {
-            if d.host.bindings.items != none { d.host.bindings.items = some(Shared(items.copy())) }
+            if d.host.bindings.items != none or not d.host.plugins.is_empty() { d.host.bindings.items = some(Shared(items.copy())) }
         }
         self.packet_items = some(items.copy())
         self.items = some(items)
@@ -31198,11 +31755,29 @@ impl Network {
                 if rd.left() != 0 {
                     out = CreativeStack.Fault("Packet play/{packet} (ServerboundSetCreativeModeSlotPacket) was larger than I expected, found {rd.left()} bytes extra whilst reading packet {packet}")
                 } else {
-                    var valid = true
-                    if let s = t {
-                        valid = count_of(s) <= items.max_stack_size(s) and items.fits_creative_slot(s, i32(c.slot))
+                    var sent = t
+                    // A custom item a vanilla client was shown as its base is that item again, unless
+                    // it or one it holds can't be made in creative, when it's kept from the slot
+                    // (CAL-2079).
+                    var marked = false
+                    var restored: Tag? = none
+                    if let s = sent {
+                        let (m, back) = items.restored_stack(s)
+                        marked = m
+                        restored = back
                     }
-                    out = CreativeStack.Read(t, valid)
+                    if marked and restored == none {
+                        out = CreativeStack.Kept(sent)
+                    } else {
+                        if marked {
+                            sent = restored
+                        }
+                        var valid = true
+                        if let s = sent {
+                            valid = count_of(s) <= items.max_stack_size(s) and items.fits_creative_slot(s, i32(c.slot))
+                        }
+                        out = CreativeStack.Read(sent, valid)
+                    }
                 }
             },
             err(e) => {
@@ -31228,6 +31803,7 @@ impl Network {
     // all the same is let be, with a warning, where vanilla has no such case (CAL-709).
     fn creative_slot(mut self, con: mut Connection, c: ServerboundSetCreativeModeSlot) -> bool {
         var stack: Tag? = none
+        var kept = false
         match self.creative_stack(c) {
             CreativeStack.Unready => return true,
             CreativeStack.Unread(why) => {
@@ -31237,6 +31813,10 @@ impl Network {
             CreativeStack.Fault(f) => {
                 self.fault(mut con, decode_exception(f))
                 return false
+            },
+            CreativeStack.Kept(t) => {
+                kept = true
+                stack = t
             },
             CreativeStack.Read(t, valid) => {
                 if not valid {
@@ -31255,6 +31835,21 @@ impl Network {
             // the crafting grid tells the menu of; then the client has it, and what it hasn't is
             // sent (D374).
             let n = usize.wrap(slot)
+            // A custom item shown as its base that can't be made in creative isn't put in the
+            // slot, nor taken from it: the client is sent the slot again (CAL-2079).
+            var refused = kept
+            if not refused {
+                if let held = con.player.inventory.menu_slot(n) {
+                    let items = self.items.take() else return true
+                    refused = items.holds_uncreative(held)
+                    self.items = some(items)
+                }
+            }
+            if refused {
+                con.player.menu.set_remote(n, stack)
+                self.broadcast_inventory(mut con)
+                return true
+            }
             // A stack set in the slot held is another stack, the one there before left whole
             // (CAL-1308).
             if i32.wrap(n) == 36 + con.player.selected {
@@ -31272,7 +31867,7 @@ impl Network {
             self.send_level_events_with(d, mut con)
             con.player.menu.set_remote(n, stack)
             self.broadcast_inventory(mut con)
-        } else if slot < 0 {
+        } else if slot < 0 and not kept {
             if con.player.drop_spam.is_under_threshold() {
                 con.player.drop_spam.increment()
                 if let s = stack {
@@ -32131,6 +32726,8 @@ impl Network {
         self.begin_items(d)
         // The mobs a plugin's `mob_ai` claims sense the level before anything in it moves (CAL-1568).
         self.sense_mobs(d)
+        // And what plugins' goals read in it, as it is then (CAL-1853).
+        self.frame_goals(d)
         // Then the searches the mobs will likely ask for are found ahead (CAL-2038).
         self.find_paths_ahead(d)
         for (entered, slot) in order {
@@ -34412,6 +35009,13 @@ impl Network {
         self.clear_tick_followers()
         self.lightning_teams.clear()
         if not self.mob_ai_frames.is_empty() { _ = self.mob_ai_frames.remove(d) }
+        if not self.goal_frames.is_empty() { _ = self.goal_frames.remove(d) }
+        // Every goal turn ends in its own `tick_one`; one left here is counted, which a test
+        // checks never happens, and ended (CAL-1853).
+        if not self.goal_turn.is_empty() {
+            self.goal_turns_left += 1
+            self.end_goal_turn(d)
+        }
         var es = self.take_entities(d)
         es.list.end_tick()
         let range = es.list.sensor_range
@@ -35084,6 +35688,8 @@ impl Network {
         var pending_sounds = List<EntitySound>()
         var pending_ticking: i32? = none
         var pending_ghast_sync: GhastSync? = none
+        // Whether a mob here may ask a plugin's goal (CAL-1853).
+        let goals_here = not self.goal_frames.is_empty() and self.goal_frames.contains(d)
         loop {
             let resuming = fast_es.list.resuming_id()
             if resuming != none {
@@ -35100,7 +35706,7 @@ impl Network {
             let ticking = fast_es.list.next_up(before)
             if let id = ticking {
                 // A mob a plugin's `mob_ai` claimed takes its orders in `tick_one` first (CAL-1568).
-                if fast_es.list.may_enter_portal(id) or fast_es.list.is_species(id, CREAKING) or fast_es.list.ai_claimed(id) {
+                if fast_es.list.may_enter_portal(id) or fast_es.list.is_species(id, CREAKING) or fast_es.list.ai_called(id) {
                     yielded_for_slow = true
                     break
                 }
@@ -35125,7 +35731,13 @@ impl Network {
                 p_ent_t0 = self.profiler.clock_ns()
             }
             pending_sounds.clear()
+            // A mob of a type plugins add goals to has its goal turn here as in `tick_one`, with the
+            // plugin driver lent to that turn alone (CAL-1853): leaving this path for `tick_one`
+            // cost each such mob several times its plugin calls.
+            let goal_turn = if let id = ticking { goals_here and fast_es.list.asks_plugins(id) } else { false }
+            if goal_turn { self.lend_goal_turn(d) }
             let going = fast_es.list.tick_next(before, f, m, t, fast_lf, codecs, self.levels[d], min_y, fast, players, mut pending_sounds)
+            if goal_turn { self.end_goal_turn(d) }
             if self.profiler.active {
                 if let (ekind, ecx, ecz) = p_ent_info {
                     let dt = self.profiler.clock_ns() - p_ent_t0
@@ -35343,7 +35955,13 @@ impl Network {
             }
             p_ent_t0 = self.profiler.clock_ns()
         }
+        // A mob of a type plugins add goals to calls them in its own turn, through its level,
+        // with the plugin driver lent to that turn alone and given back as it returns (CAL-1853).
+        // The list is built only where there are goal frames, never on a server without plugin goals.
+        let goal_turn = not self.goal_frames.is_empty() and self.goal_turn_of(d, es, [ticking, riding_next, resuming])
+        if goal_turn { self.lend_goal_turn(d) }
         let going = es.list.tick_next(before, f, m, t, lf, codecs, self.levels[d], min_y, fast, players, mut sounds)
+        if goal_turn { self.end_goal_turn(d) }
         if self.profiler.active {
             if let (ekind, ecx, ecz) = p_ent_info {
                 let dt = self.profiler.clock_ns() - p_ent_t0 + worker_ns
@@ -56519,6 +57137,8 @@ impl Network {
     // shuns, what a golden dandelion doesn't lock the age of, what composts and the loot. Made
     // again on `/reload`, as each vanilla check reads the tags bound now (CAL-826).
     fn read_living_tags(mut self, lf: mut LivingFacts, f: Facts) {
+        // The goals plugins change, as the tick last read them (CAL-1853).
+        lf.goal_edits = self.goal_table.copy()
         if let items = self.items {
             lf.apply_sound_sets(items)
         }
@@ -59128,7 +59748,8 @@ impl Network {
                     return
                 }
                 // Both the preframed and shared forms carry server IDs.
-                if mapped(con.hooks, self.net_hooks) or con.carried.adopting or con.player.stats.has_scored() or (con.outbound == State.Play and fan.is_boss) {
+                // So are fake blocks, laid over in `send_bytes` (CAL-2074).
+                if mapped(con.hooks, self.net_hooks) or con.carried.adopting or con.player.stats.has_scored() or (con.outbound == State.Play and fan.is_boss) or faked_packet(con, fan.pid) {
                     do_slow = true
                 } else {
                     if not fan.link_live {
@@ -59189,7 +59810,7 @@ impl Network {
         }
         let pid = leading_varint(packet)
         let needs_slow = not self.rider_pending.is_empty() or unwritable(packet) != none or match self.connections[slot] {
-            some(c) => c.player.stats.has_scored() or mapped(c.hooks, self.net_hooks) or filter_metadata(self.packet_items, c.outbound, pid),
+            some(c) => c.player.stats.has_scored() or mapped(c.hooks, self.net_hooks) or filter_metadata(self.packet_items, c.outbound, pid) or faked_packet(c, pid),
             none => return,
         }
         if needs_slow {
@@ -59286,7 +59907,7 @@ impl Network {
         if con.gone or con.closing {
             return
         }
-        if not fan.global_slow and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored() and not (con.outbound == State.Play and fan.is_boss) {
+        if not fan.global_slow and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored() and not (con.outbound == State.Play and fan.is_boss) and not faked_packet(con, fan.pid) {
             if not fan.link_live {
                 self.link.sent(con.conn, packet)
             }
@@ -59772,7 +60393,45 @@ impl Network {
     /// `stores`, in the world's order, by `open_world`, `open_entities` and `open_pois`, rather than
     /// in Anvil's region files in the folders they're given (CAL-1716).
     pub fn use_stores(mut self, stores: own List<DimensionStores>) {
+        self.in_instance = List<bool>()
+        for s in stores {
+            self.in_instance.push(s.in_instance())
+        }
         self.stores = stores
+    }
+
+    /// For a server that failed to start, so the process doesn't end with an instance open
+    /// (CAL-1867): each dimension whose records an instance keeps has its IO threads write what
+    /// they hold and let go of the instance, as a hot restart's seal has them, and its stores no
+    /// thread took let go of it too, so it's flushed and closed, and this waits till each has.
+    /// Anvil's region files are let go as they are, as before, and the rescue journal is left as
+    /// it is. What failed, as lines to log.
+    pub fn drain_instances(mut self) -> List<Entry> {
+        var lines = List<Entry>()
+        for d in self.all_levels() {
+            if d >= self.in_instance.len() or not self.in_instance[d] {
+                continue
+            }
+            for why in self.levels[d].seal_saves() {
+                lines.push(Entry.error(why.copy()))
+            }
+            var es = self.take_entities(d)
+            var failed: String? = none
+            if let held = es.jobs.take() {
+                var jobs = held
+                failed = jobs.seal()
+                es.jobs = some(jobs)
+            }
+            self.put_entities(d, es)
+            if let why = failed {
+                lines.push(Entry.error(why))
+            }
+            let id = StoreId { world: self.level_name.copy(), dimension: self.world.dims[d].id.to_string() }
+            for (kind, why, _) in self.stores[d].drain_rest() {
+                lines.push(store_error(store_line(StoreEvent.CloseFailed(why.copy()), kind, id)))
+            }
+        }
+        return lines
     }
 
     // Dimension `d`'s store of `kind`, for the thread that's to own it: the one `use_stores` gave,
@@ -81417,8 +82076,8 @@ impl Network {
         }
         self.note_alloc_activity()
         let parts = con.player.sender.batches()
-        let private_chunk = mapped_chunks(con.hooks, self.net_hooks)
-        let defer = not private_chunk and not self.link.checks_sent() and not con.gone and not con.closing and not con.carried.adopting and not self.world.settings.rig_gate
+        let private_chunks = mapped_chunks(con.hooks, self.net_hooks)
+        let defer = not private_chunks and not self.link.checks_sent() and not con.gone and not con.closing and not con.carried.adopting and not self.world.settings.rig_gate
         var at: usize = 0
         for part in 0..parts {
             let size = batch.len() / parts + (if part < batch.len() % parts { 1usize } else { 0 })
@@ -81426,7 +82085,11 @@ impl Network {
             for i in at..at + size {
                 let c = batch[i]
                 let keep = self.wanted(d, c)
-                let pkt = if defer {
+                // A chunk with a plugin's fake block in it is laid over as it's sent, so it goes
+                // through `send_bytes`, never encoded off the thread (CAL-2074).
+                let faked = not con.fakes.is_empty() and con.fakes.in_chunk(d, c.x, c.z)
+                let private_chunk = private_chunks or faked
+                let pkt = if defer and not faked {
                     self.levels[d].packet_deferred(c, self.world.dims[d].ground, keep)
                 } else {
                     self.levels[d].packet(c, self.world.dims[d].ground, keep)
@@ -81459,10 +82122,21 @@ impl Network {
                         }
                     },
                     ChunkPacket.CompressedShared { body, threshold, packet } => {
-                        if let p = packet {
-                            self.link.sent(con.conn, p)
+                        if faked {
+                            match plain_chunk(body.value.copy(), threshold, packet) {
+                                ok(p) => self.send_bytes(mut con, p),
+                                err(e) => {
+                                    self.fault(mut con, e.message)
+                                    self.close(mut con)
+                                    return
+                                },
+                            }
+                        } else {
+                            if let p = packet {
+                                self.link.sent(con.conn, p)
+                            }
+                            con.out.shared_compressed(body, threshold)
                         }
-                        con.out.shared_compressed(body, threshold)
                     },
                     ChunkPacket.Pending(pending) => {
                         con.out.chunk_pending(pending)
@@ -90251,7 +90925,7 @@ impl Network {
         fields.insert(String("player"), Tag.Long(i64.wrap(raw)))
         fields.insert(String("command"), Tag.Str(command.trim_prefix("/")))
         fields.insert(String("suggestions"), Tag.List(texts))
-        let outcome = self.slot_event(slot, EVENT_TAB_COMPLETE, fields)
+        let outcome = self.slot_event(slot, EVENT_TAB_COMPLETE, fields, true)
         if not outcome.changed("suggestions") { return found }
         let Tag.List(items) = outcome.field("suggestions") ?? Tag.End else return found
         var at = Map<String, usize>()
@@ -91341,10 +92015,14 @@ impl Network {
                 }
             },
             Parsed.Clone(from_dim, begin, end, to_dim, destination, strict, taking, how) => {
+                // Each command that sets blocks lends the random sequences to the level it sets
+                // them in, and they go back where they were after it (CAL-2099).
+                let previous = self.sequences_at
                 match self.clone_command(source, from_dim, begin, end, to_dim, destination, strict, taking, how) {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
+                self.restore_sequences(previous)
             },
             Parsed.FillBiome(from, to, biome, filter) => {
                 match self.fillbiome_command(source, from, to, biome, filter) {
@@ -91460,28 +92138,36 @@ impl Network {
                 }
             },
             Parsed.PlaceTemplate(id, at, rotation, mirror, integrity, seed, strict) => {
+                let previous = self.sequences_at
                 match self.place_template_command(source, id, at, rotation, mirror, integrity, seed, strict) {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
+                self.restore_sequences(previous)
             },
             Parsed.PlaceJigsaw(pool, target, depth, at) => {
+                let previous = self.sequences_at
                 match self.place_jigsaw_command(source, pool, target, depth, at) {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
+                self.restore_sequences(previous)
             },
             Parsed.PlaceStructure(structure, at) => {
+                let previous = self.sequences_at
                 match self.place_structure_command(source, structure, at) {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
+                self.restore_sequences(previous)
             },
             Parsed.PlaceFeature(feature, at) => {
+                let previous = self.sequences_at
                 match self.place_feature_command(source, feature, at) {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
+                self.restore_sequences(previous)
             },
             Parsed.SetBlock(at, block, mode) => {
                 let previous = self.sequences_at
@@ -91489,9 +92175,7 @@ impl Network {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
-                if mode == "destroy" {
-                    self.restore_sequences(previous)
-                }
+                self.restore_sequences(previous)
             },
             Parsed.Fill(from, to, block, mode, filter) => {
                 let previous = self.sequences_at
@@ -91499,9 +92183,7 @@ impl Network {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
-                if mode == "destroy" {
-                    self.restore_sequences(previous)
-                }
+                self.restore_sequences(previous)
             },
             Parsed.Give(targets, item, count) => {
                 match self.give_command(source, targets, item, count) {
@@ -92564,8 +93246,13 @@ impl Network {
         var sets = List<ItemSet>()
         var stonecutter = Stonecutting()
         if let shared = self.world.recipes {
+            // A custom item shown as its base is in a set as its base (CAL-2079).
+            let shown = match self.world.registries {
+                some(r) => shown_item_ids(r.value),
+                none => Map<i32, i32>(),
+            }
             for (key, items) in shared.value.item_sets {
-                sets.push(ItemSet { key: key.copy(), items: items.copy() })
+                sets.push(ItemSet { key: key.copy(), items: shown_ids(items, shown) })
             }
             stonecutter = shared.value.stonecutter.copy()
         }
@@ -98197,6 +98884,9 @@ impl Network {
         }
         let flags = if strict { 2 | 816 } else { 2 }
         if how == CLONE_MOVE {
+            // The random sequences in each level as its blocks are set, for what a cleared or
+            // replaced block leaves without support to drop (CAL-2099).
+            self.sequences_to(fd)
             let lent_src = self.maps_acquire(fd)
             for (x, y, z) in clear {
                 _ = self.levels[fd].set_block_limited(x, y, z, barrier, flags | 816, UPDATE_LIMIT)
@@ -98212,6 +98902,11 @@ impl Network {
                 self.renavigate(fd)
             }
             self.maps_release(fd, lent_src)
+            // Into another level: what the cleared blocks dropped there is in the world now, as
+            // vanilla adds it, not once the destination's block updates send their own (CAL-2099).
+            if fd != td {
+                self.heard_now(fd)
+            }
         }
         var all = solid
         for b in with_entities {
@@ -98220,6 +98915,7 @@ impl Network {
         for b in others {
             all.push(b.copy())
         }
+        self.sequences_to(td)
         let lent_dst = self.maps_acquire(td)
         var i = all.len()
         while i > 0 {
@@ -105919,6 +106615,8 @@ impl Network {
         var lines = List<Entry>()
         var placed = false
         var unread: String? = none
+        // The random sequences, for what the placed blocks leave without support to drop (CAL-2099).
+        self.sequences_to(d)
         match self.levels[d].place_feature(json, x, y, z, mut lines) {
             ok(p) => placed = p,
             err(why) => unread = some(typed_maps(why, feature)),
@@ -105995,6 +106693,8 @@ impl Network {
         if not self.read_area_now(d, bounds.min_x, bounds.min_z, bounds.max_x, bounds.max_z) {
             fail Failure.alone(Component.translatable("argument.pos.unloaded", []))
         }
+        // The random sequences, for what the placed blocks leave without support to drop (CAL-2099).
+        self.sequences_to(d)
         let placed = self.levels[d].place_template(tp, x, y, z, bounds, mut lines)
         for e in lines {
             self.logs.push(e.copy())
@@ -106039,6 +106739,8 @@ impl Network {
         var jp = JigsawPlacement { pool: pool.to_string(), target: target.to_string(), max_depth: depth }
         var lines = List<Entry>()
         self.ready_placing(d)
+        // The random sequences, for what the placed blocks leave without support to drop (CAL-2099).
+        self.sequences_to(d)
         let made = self.levels[d].placed(GenPlacement.Jigsaw(jp.copy()), x, y, z, x >> 4, z >> 4, 1, mut lines)
         // A pool that isn't there, then the place given, are the arguments', so they fail before
         // anything generating logged (CAL-874).
@@ -106156,6 +106858,8 @@ impl Network {
         var sp = StructurePlacement { id: id.to_string() }
         var lines = List<Entry>()
         self.ready_placing(d)
+        // The random sequences, for what the placed blocks leave without support to drop (CAL-2099).
+        self.sequences_to(d)
         let made = self.levels[d].placed(GenPlacement.Structure(sp.copy()), x, y, z, x >> 4, z >> 4, 1, mut lines)
         // A structure that isn't there, then the place given, are the arguments', so they fail
         // before anything generating logged (CAL-874).
@@ -106225,8 +106929,11 @@ impl Network {
         var needed = true
         self.refresh_entity_place(d)
         let lent_maps = self.maps_acquire(d)
+        // The random sequences, which what breaks draws its drops from: the block there broken
+        // with `destroy`, and in every mode a neighbour that the new block's shape or neighbour
+        // updates leave without support, as a wall lever whose block is replaced (CAL-2099).
+        self.sequences_to(d)
         if mode == "destroy" {
-            self.sequences_to(d)
             // A block there broken, `destroyBlock`, whose `setBlock` updates its neighbours,
             // their chunks loaded (CAL-750).
             if not f.is_air(here) {
@@ -107055,6 +107762,67 @@ impl Network {
         return self.levels[d].full(ChunkPos { x: cx, z: cz })
     }
 
+    /// The mob `id` of the level `d`: its goals and target goals, whole, and whether it walks a path
+    /// (CAL-1853).
+    pub fn mob_goals_for_test(mut self, d: usize, id: i32) -> (GoalSelector, GoalSelector, bool) {
+        let es = self.take_entities(d)
+        let m = es.list.mob(id)
+        let out = (m.live_goals(), m.live_targets(), m.navigating())
+        self.put_entities(d, es)
+        return out
+    }
+
+    /// The target of the mob `id` of the level `d`, none for none (CAL-1853).
+    pub fn mob_target_for_test(mut self, d: usize, id: i32) -> i32? {
+        let es = self.take_entities(d)
+        let out = es.list.mob(id).target_unchecked()
+        self.put_entities(d, es)
+        return out
+    }
+
+    /// The goal of the mob `id` of the level `d` that edits name `name` deleted from its goals, as
+    /// a build whose type never added it would have them; false where it has no such goal or its
+    /// goals are edited (CAL-1853).
+    pub fn delete_goal_for_test(mut self, d: usize, id: i32, name: str) -> bool {
+        var es = self.take_entities(d)
+        var deleted = false
+        if let lent = es.list.lend_mob(id) {
+            var m = lent
+            var g = m.take_live_goals()
+            var at: usize? = none
+            if not g.edited() {
+                let entries = g.debug_entries()
+                for i in 0..entries.len() {
+                    let (_, _, held) = entries[i]
+                    if let goal = held {
+                        if at == none and edit_name(m.species, goal) == name { at = some(i) }
+                    }
+                }
+            }
+            if let i = at {
+                g.remove_at(i)
+                deleted = true
+            }
+            m.put_live_goals(g)
+            es.list.give_back_mob(m)
+        }
+        self.put_entities(d, es)
+        return deleted
+    }
+
+    /// Whether the level `d`'s goal calls are set, how many turns hold the plugin driver, and how
+    /// many `end_items` had to end, which only a turn its `tick_one` didn't end leaves (CAL-1853).
+    pub fn goal_turns_for_test(self, d: usize) -> (bool, usize, u64) {
+        let set = if let _ = self.levels[d].plugin_goals { true } else { false }
+        return (set, self.goal_turn.len(), self.goal_turns_left)
+    }
+
+    /// Stops writing the entity trace, so a level of one region takes its fast entity path again,
+    /// which tracing turns off (CAL-1853).
+    pub fn untrace_entities_for_test(mut self) {
+        self.tracing = false
+    }
+
     pub fn mob_ids_for_test(self, d: usize) -> List<i32> {
         if d < self.entities.len() {
             if let es = self.entities[d] {
@@ -107233,14 +108001,14 @@ impl Network {
         let Env { facts: f, .. } = shared.value
         let strict = mode == "strict"
         let flags = if strict { 2 | 816 } else { 2 | 256 }
+        // The random sequences, which what breaks draws its drops from: each block broken with
+        // `destroy`, and in every mode a neighbour the new blocks leave without support (CAL-2099).
+        self.sequences_to(d)
         if self.fill_unoptimized_for_test or self.levels[d].exp_cache_active() {
             let core = BlockInput { state: f.ids.air_state, given: [], nbt: none }
             var count = 0
             var updates = List<(i32, i32, i32, u32)>()
             let lent_maps = self.maps_acquire(d)
-            if mode == "destroy" {
-                self.sequences_to(d)
-            }
             for z in min_z..max_z + 1 {
                 for y in min_y..max_y + 1 {
                     for x in min_x..max_x + 1 {
@@ -107317,9 +108085,6 @@ impl Network {
         var count = 0
         var updates = List<(i32, i32, i32, u32)>()
         let lent_maps = self.maps_acquire(d)
-        if is_destroy {
-            self.sequences_to(d)
-        }
         var known_full = OpenHashSet<i64>()
         var row = FillRow {}
         var nav_spheres = self.nav_spheres(d)
@@ -110043,7 +110808,8 @@ impl Network {
     // Ask the listeners about a move the server took to `to`, `before` the player as it began:
     // they see them there, and its region owns the events. First `player_move`, where `turn`
     // gives the yaw and pitch it ends at (D2336), then, unless that's cancelled, a walk's
-    // `player_move_block`, where `crossed`. The event that cancelled it, if one did.
+    // `player_move_block`, where `crossed`. The event that cancelled it, if one did, as one does
+    // whose handler that could cancel it didn't run, its budget for clients spent (CAL-2019).
     fn cancel_walk(mut self, con: mut Connection, before: own Connection, to: (f64, f64, f64), turn: (f32, f32)?, crossed: bool) -> u32? {
         let slot = before.conn.slot()
         if self.connections[slot] != none { return none }
@@ -110087,6 +110853,7 @@ impl Network {
                 d.host.bindings.region = player.region
                 d.host.bindings.region_world = player.info.world
                 d.host.bindings.region_player = raw
+                d.host.client = raw
                 if let input = moved {
                     if d.host.dispatch_event(EVENT_PLAYER_MOVE, SCOPE_REGION, input) { by = some(EVENT_PLAYER_MOVE) }
                 }
@@ -125521,8 +126288,27 @@ impl Network {
             }
         }
         let sent_now = (con.outbound, leading_varint(packet))
+        // The plugins' fake blocks laid over a block packet, before the client's IDs: a block
+        // entity's under one isn't sent (CAL-2074).
+        let shown = if con.fakes.is_empty() or con.outbound != State.Play or not overlaid(sent_now.1) {
+            packet
+        } else {
+            let d = con.player.dim
+            let table = self.levels[d].block_table() else {
+                self.unwritten(mut con, sent_now.0, sent_now.1, String("no block states to lay fake blocks over"))
+                return
+            }
+            match con.fakes.overlay(d, self.world.dims[d].min_y, table, packet) {
+                ok(some(bytes)) => bytes,
+                ok(none) => return,
+                err(e) => {
+                    self.unwritten(mut con, sent_now.0, sent_now.1, e.message)
+                    return
+                },
+            }
+        }
         let outgoing = if mapped(con.hooks, self.net_hooks) or filter_metadata(self.packet_items, sent_now.0, sent_now.1) {
-            match client_packet(con.hooks, self.net_hooks, con.outbound, packet, self.packet_items, self.streams) {
+            match client_packet(con.hooks, self.net_hooks, con.outbound, shown, self.packet_items, self.streams) {
                 ok(bytes) => bytes,
                 err(e) => {
                     self.unwritten(mut con, sent_now.0, sent_now.1, e.message)
@@ -125530,7 +126316,7 @@ impl Network {
                 },
             }
         } else {
-            packet
+            shown
         }
         self.link.sent(con.conn, outgoing)
         con.last_sent = sent_now
@@ -125539,6 +126325,128 @@ impl Network {
             Network.gate_records(mut con)
         }
         self.list(mut con)
+    }
+
+    // The plugins' packet-only objects' changes kept since the last flush, sent to the players
+    // who see them (CAL-2074). Only a flush takes them, with every connection in its slot, on
+    // the thread that sends chunks: in region mode too, as the regions' calls stage them and the
+    // tick's thread keeps them, so a chunk can't be sent between a change and its view's.
+    fn apply_virtual_ops(mut self) {
+        let ops = if let d = mut self.driver { d.host.take_virtual_ops() } else { List<VirtualOp>() }
+        for op in ops {
+            match op {
+                VirtualOp.Show(id, who, spec) => self.show_fakes(id, [who], spec, false),
+                VirtualOp.Hide(id, who) => self.hide_fakes(id, some([who])),
+                // A change reaches only those it was shown to, and an object's end every
+                // connection that shows it, whoever the table counts as its viewers: a player back
+                // before their old session's quit settles isn't one.
+                VirtualOp.Change(id, spec, viewers) => self.show_fakes(id, viewers, spec, true),
+                VirtualOp.Gone(id, _) => self.hide_fakes(id, none),
+            }
+        }
+    }
+
+    // What `con`, a player a hot restart carried, was shown of the plugins' fake blocks as the old
+    // process let go: each object still kept laid over what it's sent from now, which its client
+    // shows already; and, where `resend`, as its client keeps its chunks, the blocks of objects
+    // whose plugins didn't load again sent as they really are.
+    fn adopt_fakes(mut self, con: mut Connection, resend: bool) {
+        let profile = con.profile.copy() else return
+        let (kept, stale) = if let d = self.driver { d.host.carried_virtuals(profile.id) } else { return }
+        for (id, spec) in kept {
+            _ = con.fakes.set(id, self.world_index(spec.world), spec.blocks)
+        }
+        if not resend or stale.is_empty() { return }
+        var touched = List<FakeSpot>()
+        for spec in stale {
+            let d = self.world_index(spec.world) else continue
+            for b in spec.blocks { touched.push(FakeSpot { dim: d, x: b.x, y: b.y, z: b.z }) }
+        }
+        self.resend_touched(mut con, touched)
+    }
+
+    // The index among the server's worlds of the world named `name`.
+    fn world_index(self, name: String) -> usize? {
+        for d in 0..self.world.dims.len() {
+            if self.world.dims[d].id.to_string() == name { return some(d) }
+        }
+        return none
+    }
+
+    // Shows `spec`, object `id`'s fake blocks, to `viewers`, or, where `shown_only`, what it shows
+    // now to those of them it's shown to.
+    fn show_fakes(mut self, id: u64, viewers: List<Uuid>, spec: Spec, shown_only: bool) {
+        let dim = self.world_index(spec.world)
+        for slot in 0..self.connections.len() {
+            let sees = if let c = self.connections[slot] { viewer_of(c, viewers) and (not shown_only or c.fakes.has(id)) } else { false }
+            if not sees { continue }
+            var con = self.connections[slot].take() else continue
+            let touched = con.fakes.set(id, dim, spec.blocks)
+            self.resend_touched(mut con, touched)
+            self.connections[slot] = some(con)
+        }
+    }
+
+    // Stops showing object `id` to `viewers`, or to every connection where none.
+    fn hide_fakes(mut self, id: u64, viewers: List<Uuid>?) {
+        for slot in 0..self.connections.len() {
+            let sees = if let c = self.connections[slot] {
+                c.fakes.has(id) and (if let v = viewers { viewer_of(c, v) } else { true })
+            } else {
+                false
+            }
+            if not sees { continue }
+            var con = self.connections[slot].take() else continue
+            let touched = con.fakes.remove(id)
+            self.resend_touched(mut con, touched)
+            self.connections[slot] = some(con)
+        }
+    }
+
+    // Sends `con` the blocks at `touched` again, those in chunks its client has of the world it's
+    // in: the real ones, which `send_bytes` lays the fake ones shown now over, a section's in one
+    // packet, and a real block entity's data where no fake block hides it.
+    fn resend_touched(mut self, con: mut Connection, touched: List<FakeSpot>) {
+        if not in_world(con) or con.player.removed { return }
+        let d = con.player.dim
+        let f = self.block_facts(d) else return
+        let table = self.levels[d].block_table() else return
+        var sections = SortedMap<(i32, i32, i32), List<(i32, i32, i32)>>()
+        var listed = Set<(i32, i32, i32)>()
+        for t in touched {
+            if t.dim != d or listed.contains((t.x, t.y, t.z)) or not con.player.sender.has(ChunkPos { x: t.x >> 4, z: t.z >> 4 }) { continue }
+            listed.insert((t.x, t.y, t.z))
+            let key = (t.x >> 4, t.y >> 4, t.z >> 4)
+            if let positions = mut sections.find(key) {
+                positions.push((t.x, t.y, t.z))
+            } else {
+                sections.insert(key, [(t.x, t.y, t.z)])
+            }
+        }
+        for (key, positions) in sections {
+            // The positions whose real block is known, with it.
+            var known = List<(i32, i32, i32, u32)>()
+            for (x, y, z) in positions {
+                let state = self.block_at(d, f.copy(), x, y, z) else continue
+                known.push((x, y, z, state))
+            }
+            if known.len() == 1 {
+                let (x, y, z, state) = known[0]
+                self.send(mut con, ClientboundBlockUpdate { pos: BlockPos { x: x, y: y, z: z }, state: i32.wrap(state) }, State.Play)
+            } else if not known.is_empty() {
+                var entries = List<i64>()
+                for (x, y, z, state) in known {
+                    entries.push((i64(state) << 12) | i64(((x & 15) << 8) | ((z & 15) << 4) | (y & 15)))
+                }
+                self.send(mut con, ClientboundSectionBlocksUpdate { section: section_key(key.0, key.1, key.2), blocks: entries }, State.Play)
+            }
+            for (x, y, z, state) in known {
+                if con.fakes.shown_state(d, x, y, z, table) != none or self.levels[d].saved_block_entity(x, y, z) == none { continue }
+                if let packet = self.levels[d].block_entity_update(x, y, z, state) {
+                    self.send(mut con, packet, State.Play)
+                }
+            }
+        }
     }
 
     // Puts the connection on the list to flush.
@@ -125554,6 +126462,8 @@ impl Network {
     // were first listed, as vanilla sends each packet as it's made between ticks, and a tick's
     // end goes by `flush_by_joining`.
     fn flush(mut self) {
+        // What the plugins changed of the fake blocks players see, first (CAL-2074).
+        self.apply_virtual_ops()
         // What of the effects of what they ride changed while they were out, for those back in
         // their slots and sent nothing since (CAL-734).
         if not self.rider_pending.is_empty() {
@@ -125631,6 +126541,7 @@ impl Network {
     // `tickChildren` resumes each player's flushing in `playerList`'s order, so the clients
     // that answer it are heard in that order (CAL-287). The rest follow as they were listed.
     fn flush_by_joining(mut self) {
+        self.apply_virtual_ops()
         if self.to_flush.is_empty() {
             return
         }
@@ -127885,7 +128796,7 @@ impl WireText for PacketText {
 fn packet_writer(registries: Shared<Registries>?) -> Writer {
     var w = Writer.new()
     if let r = registries {
-        if has_components(r.value) {
+        if has_filters(r.value) {
             w.text_filter = some(PacketText { registries: r.copy() })
         }
     }
@@ -131400,11 +132311,18 @@ impl Network {
     /// Requests a client sent, run on the server's thread as `MinecraftApi.submit` runs them, in
     /// order, with what each answered sent back; a notification any sent goes after.
     pub fn rpc_job(mut self, job: own Job) {
-        self.link.rpc(job.conn, job.client, runs_text(job.runs))
-        let answers = self.rpc_run(job.client, job.runs)
+        let answers = self.rpc_answers(job.conn, job.client, job.runs)
+        self.tell_management(ToManagement.Done(job.conn, answers))
+    }
+
+    /// Runs the requests `runs` that client `client` sent on connection `conn`, recorded, as
+    /// `rpc_job` runs a job's, and returns what each answered.
+    pub fn rpc_answers(mut self, conn: u32, client: i32, runs: List<RpcRun>) -> List<Json?> {
+        self.link.rpc(conn, client, runs_text(runs))
+        let answers = self.rpc_run(client, runs)
         self.management_turn()
         self.rpc_sent()
-        self.tell_management(ToManagement.Done(job.conn, answers))
+        return answers
     }
 
     // What the requests had the server send its players, sent now, as vanilla's are written as
@@ -132007,6 +132925,75 @@ impl Admin for Network {
 
     fn rpc_plugins(self) -> List<PluginRow> {
         return self.plugin_rows()
+    }
+
+    fn rpc_plugin_methods(self) -> List<RpcMethod> {
+        return if let d = self.driver { d.host.rpc_methods() } else { [] }
+    }
+
+    // A plugin's method, run as a global call for the management client `client` (CAL-2090).
+    // Clients can call as often as they like, so a call runs on the plugin's budget for clients,
+    // as a player's command does: held to the tick budget alone, apart from the plugin's own
+    // calls in the tick, and skipped with no fault once its calls for clients, or this client's,
+    // have spent their part.
+    // A method no plugin whose calls run registered isn't found. A negative status answers an
+    // internal error with the output's text, bounded; a fault of the host's, a panic, a budget
+    // stop, a skip or output that isn't JSON answers one with no data, its details in the log and
+    // the crash report.
+    fn rpc_plugin(mut self, called: String, params: Json?, client: i32) -> Json ! RpcError {
+        let found = if let d = self.driver { d.host.rpc_method(called) } else { none }
+        let (owner, handle) = found else fail RpcError { code: RpcCode.MethodNotFound, data: some("Method not found: {called}") }
+        let view = self.plugin_snapshot()
+        self.publish_plugin_services(view)
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, snapshot) = self.player_directory(slots, false, mut joined, false)
+        self.bind_plugin_items()
+        let input = if let p = params { rpc_text_of(p.copy()).to_bytes() } else { List<u8>() }
+        var answered: (i32, List<u8>)? = none
+        var skipped = false
+        var plugin = String()
+        var pending = List<(usize, PlayerChange)>()
+        if let d = mut self.driver {
+            plugin = d.host.plugins[owner].manifest.id.copy()
+            d.host.bindings.worlds = some(Shared(view.worlds.copy()))
+            d.host.bindings.owners = snapshot
+            d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
+            d.host.bindings.online = some(directory)
+            d.host.client = RPC_CLIENT | u64(u32.wrap(client))
+            let out = d.host.call(owner, String("rpc"), SCOPE_GLOBAL, PluginBudget.Client, CALL_KIND_RPC, handle, input, slot: SLOT_RPC)
+            d.host.client = 0
+            // A negative status is the method's error answer and no fault; a fault has no answer.
+            if let status = out.status {
+                if out.fault == none { answered = some((status, out.output.copy())) }
+            } else if out.fault == none {
+                skipped = true
+            }
+            d.host.bindings.inventories = none
+            d.host.bindings.online = none
+            d.host.bindings.profiles = none
+            d.host.bindings.owners = none
+            d.host.bindings.worlds = none
+            pending = d.host.player_changes.copy()
+            d.host.player_changes.clear()
+        }
+        self.apply_player_changes(pending, slots)
+        if skipped {
+            self.logs.push(Entry.warn("Plugin {plugin}'s method {called} wasn't run: calls for clients used up its budget for them this tick"))
+        }
+        let (status, output) = answered else fail RpcError { code: RpcCode.Internal, data: none }
+        if status < 0 {
+            fail RpcError { code: RpcCode.Internal, data: rpc_error_data(output) }
+        }
+        if output.is_empty() {
+            return Json.Null
+        }
+        let text = String.from_utf8(output) ?? String()
+        if let value = parse_json(text) {
+            return value
+        }
+        self.logs.push(Entry.warn("Plugin {plugin}'s method {called} answered with output that isn't JSON"))
+        fail RpcError { code: RpcCode.Internal, data: none }
     }
 }
 
@@ -132980,6 +133967,18 @@ pub fn with_chat_index(pid: i32, index: i32, tail: List<u8>) -> List<u8> {
     var out = w.into_bytes()
     out.extend(tail)
     return out
+}
+
+// Whether `con` is shown fake blocks that a play packet of ID `pid` may need laid over, in
+// `send_bytes` (CAL-2074).
+fn faked_packet(con: Connection, pid: i32) -> bool {
+    return not con.fakes.is_empty() and con.outbound == State.Play and overlaid(pid)
+}
+
+// Whether `con` is the connection of one of `viewers`.
+fn viewer_of(con: Connection, viewers: List<Uuid>) -> bool {
+    let p = con.profile else return false
+    return viewers.contains(p.id)
 }
 
 struct Fanout {

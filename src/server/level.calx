@@ -152,8 +152,8 @@ import world.speleothem.{DripShapes}
 import world.bone_meal.{Meal, grow_crop, grow_water_plant}
 import world.level_writer.{LevelWriter, UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UPDATE_LIMIT, UPDATE_MOVE_BY_PISTON, UPDATE_NEIGHBORS, UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, UPDATE_SKIP_ON_PLACE, UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE}
 import world.light.{CompactLayer, CompactLight, SkySources, expand_compact_layer}
-import world.mob.{ChestAt, MobLight, bed_wake, held_name}
-import world.goals.{Grazed}
+import world.mob.{ChestAt, GoalAnswer, GoalCalls, Mob, MobLight, bed_wake, held_name}
+import world.goals.{Grazed, PluginGoal}
 import world.navigation.{NavLevel, SentBlock, SentLog}
 import world.entity_facts.{MONSTER}
 import world.natural.{Mobs, SpawnLevel, Spawner, StartAt, raw_brightness}
@@ -2534,6 +2534,10 @@ pub struct Level {
     pub profile_be: bool = false
     be_origin: Instant? = none
     be_samples: List<(i32, i32, i32, u64)>? = none
+    /// What calls plugin goals' plugins while its entities tick, which the network sets only
+    /// where some are here, for its entities' turns on the server's thread, and takes away as
+    /// they end, `end_items`; none otherwise, and always on a worker's view of it (CAL-1853).
+    pub plugin_goals: dyn GoalCalls? = none
 }
 
 /// How many ticks a level may go without a ticket that keeps it ticking before its fight,
@@ -4493,7 +4497,9 @@ impl Level {
                 if let held = self.generator.take() {
                     var g = held
                     var logged = List<Entry>()
+                    self.terrain_lookup(true)
                     rebuilt = g.reloaded_structures(read_starts, pos, mut logged)
+                    self.terrain_lookup(false)
                     self.generator = some(g)
                     lines.extend(logged)
                 }
@@ -4510,10 +4516,12 @@ impl Level {
             p.fresh = true
             return p
         }
+        self.terrain_lookup(true)
         p.starts = match g.starts_at(pos.x, pos.z) {
             some(t) => starts_of(t),
             none => none,
         }
+        self.terrain_lookup(false)
         for e in g.problems {
             lines.push(e.copy().on(gen_thread()))
         }
@@ -14009,7 +14017,9 @@ impl Level {
             }
         }
         var look = SavedLook.new(known, GivenSaved { scans: given })
+        self.terrain_lookup(true)
         let found = g.locate(wanted, x, y, z, reach, mut look)
+        self.terrain_lookup(false)
         if self.starts_from_log {
             self.answered(found.scans)
         }
@@ -14049,7 +14059,9 @@ impl Level {
             self.make_generator(mut lines)
             if let made = self.generator.take() {
                 var g = made
+                self.terrain_lookup(true)
                 got = g.noise_biomes(asked)
+                self.terrain_lookup(false)
                 self.generator = some(g)
             }
         }
@@ -14502,7 +14514,9 @@ impl Level {
             self.make_generator(mut lines)
             if let held = self.generator.take() {
                 var g = held
+                self.terrain_lookup(true)
                 back = some(g.place(job))
+                self.terrain_lookup(false)
                 self.generator = some(g)
             }
         }
@@ -15162,7 +15176,9 @@ impl Level {
         self.make_generator(mut lines)
         var g = self.generator.take() else return s
         var logged = List<Entry>()
+        self.terrain_lookup(true)
         let rebuilt = g.reloaded_structures(structures, pos, mut logged)
+        self.terrain_lookup(false)
         self.generator = some(g)
         lines.extend(logged)
         return with_structures(s, rebuilt)
@@ -15621,6 +15637,14 @@ impl Level {
     pub fn pending_terrain(self) -> usize {
         let tape = self.terrain_tape else return 0
         return tape.len()
+    }
+
+    // Replaying with terrain providers, marks the generator's work from here a lookup's or
+    // placement's, `on`, which takes no chunk's terrain record, or a chunk's own generation's
+    // again (CAL-1696). A recording's lookups make no terrain, so a recording holds none for
+    // them.
+    fn terrain_lookup(self, on: bool) {
+        if let tape = self.terrain_tape { tape.looking(on) }
     }
 
     /// Replaying, has its generator make each chunk's terrain as the recording's generator did
@@ -19708,7 +19732,9 @@ impl Level {
             self.jobs = some(jobs)
         } else if let held = self.generator.take() {
             var g = held
+            self.terrain_lookup(true)
             g.claim(x, z, id.copy())
+            self.terrain_lookup(false)
             self.generator = some(g)
         }
         self.claimed.push((x, z, id.copy()))
@@ -20065,10 +20091,12 @@ impl Level {
         }
         if let held = self.generator.take() {
             var g = held
+            self.terrain_lookup(true)
             let starts = match g.peek_starts_at(pos.x, pos.z) {
                 some(t) => starts_of(t),
                 none => none,
             }
+            self.terrain_lookup(false)
             for e in g.problems {
                 self.lines.push(e.copy().on(gen_thread()))
             }
@@ -20225,6 +20253,12 @@ fn with_reference(structures: Tag, id: String) -> Tag {
 
 // What a mob reads of the light where it is (CAL-156).
 impl MobLight for Level {
+    // What its plugin goals' caller gets of the plugin, none where it has none (CAL-1853).
+    fn plugin_goal(self, mob: Mob, goal: PluginGoal, phase: i32) -> GoalAnswer? {
+        let calls = self.plugin_goals else return none
+        return calls.call(mob, goal, phase)
+    }
+
     // `hasChunkAt`, then `getMaxLocalRawBrightness` over 15, curved and lerped to 1 by the
     // dimension's ambient light.
     fn magic_light(self, x: i32, y: i32, z: i32) -> f32 {

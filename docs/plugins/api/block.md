@@ -11,7 +11,7 @@ Block states one at a time and in bulk boxes and chunk sections, and block entit
 
 ## block_get
 
-The block state at a position. Served in `mob_ai` calls, from the world as it is while the call runs: in `sense` as it is before any entity moves this tick, and in `act` as it is when the mob's turn begins, with what the turns before it changed. Above and below the world it's `minecraft:void_air`, as in vanilla. Returns `out_of_region` for another world or a position outside the calling region, `not_found` where its chunk isn't fully loaded, and `unsupported` outside `mob_ai`.
+The block state at a position. Served in `mob_ai` calls, from the world as it is while the call runs: in `sense` as it is before any entity moves this tick, in `act` as it is when the mob's turn begins, with what the turns before it changed, and in `goal` as it is at that point of the mob's turn. Above and below the world it's `minecraft:void_air`, as in vanilla. Returns `out_of_region` for another world or a position outside the calling region, `not_found` where its chunk isn't fully loaded, and `unsupported` outside `mob_ai`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

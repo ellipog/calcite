@@ -1,6 +1,7 @@
 # Nightly and maintenance builds of the Calcite server (CAL-230, CAL-475, CAL-1436, CAL-1507,
 # CAL-1511). Once a day the newest commit on main whose rig run passed is built in release for
-# Windows, Linux and macOS (x86-64 and ARM64) and published as an immutable dated prerelease
+# Windows, Linux and macOS (x86-64 and ARM64), plus Legacy x86-64-v2 builds for Windows and Linux
+# beside the Standard x86-64-v3 ones (CAL-2107), and published as an immutable dated prerelease
 # `nightly-YYYY-MM-DD`, with a categorized changelog since the previous nightly; dated nightlies
 # older than 30 days are pruned automatically. Maintenance branches such as `26.3` run in bugfix
 # support mode: no daily schedule, publishing `<branch>-YYYY-MM-DD` (never pruned) whenever a new
@@ -59,7 +60,7 @@ concurrency:
 jobs:
   pick:
     if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository)
-    runs-on: boat
+    runs-on: ubuntu-latest
     outputs:
       build: ${{ steps.pick.outputs.build }}
       branch: ${{ steps.pick.outputs.branch }}
@@ -456,16 +457,33 @@ jobs:
     name: build (${{ matrix.target }})
     strategy:
       fail-fast: true
+      # `calx_target` is the Calx archive, compiler and Wasmtime library a target builds with.
+      # `cpu` is the processor level a release build counts on, empty for Calx's default
+      # (x86-64-v3 on x86-64, the Standard archives). The Legacy x86-64-v2 archives (CAL-2107) run
+      # on processors without AVX2; their builds are stamped so `update` and `upgrade` keep them
+      # on Legacy archives.
       matrix:
         include:
           - os: windows-latest
             target: windows-x64
+            calx_target: windows-x64
+            cpu: ""
             platform: windows
             arch: x64
             asset: calcite-windows-x64.zip
             calx: zip
+          - os: windows-latest
+            target: windows-x64-v2
+            calx_target: windows-x64
+            cpu: x86-64-v2
+            platform: windows
+            arch: x64
+            asset: calcite-windows-x64-v2.zip
+            calx: zip
           - os: windows-11-arm
             target: windows-arm64
+            calx_target: windows-arm64
+            cpu: ""
             platform: windows
             arch: arm64
             asset: calcite-windows-arm64.zip
@@ -473,12 +491,24 @@ jobs:
           # The oldest supported Ubuntu, so the Linux builds run on glibc 2.35 and later.
           - os: ubuntu-22.04
             target: linux-x64
+            calx_target: linux-x64
+            cpu: ""
             platform: linux
             arch: x64
             asset: calcite-linux-x64.tar.gz
             calx: tar.gz
+          - os: ubuntu-22.04
+            target: linux-x64-v2
+            calx_target: linux-x64
+            cpu: x86-64-v2
+            platform: linux
+            arch: x64
+            asset: calcite-linux-x64-v2.tar.gz
+            calx: tar.gz
           - os: ubuntu-22.04-arm
             target: linux-arm64
+            calx_target: linux-arm64
+            cpu: ""
             platform: linux
             arch: arm64
             asset: calcite-linux-arm64.tar.gz
@@ -630,7 +660,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE: ${{ needs.pick.outputs.calx_release }}
-          ARCHIVE: calx-${{ needs.pick.outputs.calx_version }}-${{ matrix.target }}.${{ matrix.calx }}
+          ARCHIVE: calx-${{ needs.pick.outputs.calx_version }}-${{ matrix.calx_target }}.${{ matrix.calx }}
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/calx-release"
@@ -694,8 +724,8 @@ jobs:
         if: needs.pick.outputs.calx_release == ''
         id: calx-build
         with:
-          path: calx/build/compiler/${{ matrix.target }}
-          key: calx-build-${{ matrix.target }}-${{ needs.pick.outputs.calx }}
+          path: calx/build/compiler/${{ matrix.calx_target }}
+          key: calx-build-${{ matrix.calx_target }}-${{ needs.pick.outputs.calx }}
       # The Windows image's MSVC STL 14.52 wants clang 22 and stops at its first header,
       # STL1000, while the image's LLVM is 20 (2026-11-18); calx's compiler builds and runs with
       # the check let through. On Linux and macOS the variable is empty.
@@ -703,7 +733,7 @@ jobs:
         if: needs.pick.outputs.calx_release == '' && steps.calx-build.outputs.cache-hit != 'true'
         shell: bash
         env:
-          TARGET: ${{ matrix.target }}
+          TARGET: ${{ matrix.calx_target }}
           CXXFLAGS: ${{ runner.os == 'Windows' && '-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH' || '' }}
         run: |
           set -euo pipefail
@@ -716,7 +746,7 @@ jobs:
       - name: Put calx on the path
         if: needs.pick.outputs.calx_release == ''
         shell: bash
-        run: echo "$GITHUB_WORKSPACE/calx/build/compiler/${{ matrix.target }}" >> "$GITHUB_PATH"
+        run: echo "$GITHUB_WORKSPACE/calx/build/compiler/${{ matrix.calx_target }}" >> "$GITHUB_PATH"
       - name: Build Calcite
         shell: bash
         working-directory: calcite
@@ -725,6 +755,7 @@ jobs:
           BUILD_TAG: ${{ needs.pick.outputs.tag }}
           BUILD_KIND: ${{ needs.pick.outputs.kind }}
           BUILD_TARGET: ${{ matrix.target }}
+          BUILD_CPU: ${{ matrix.cpu }}
         run: |
           set -euo pipefail
           exe=""
@@ -735,9 +766,16 @@ jobs:
               -e "s|^pub const BUILD_TAG: str = .*|pub const BUILD_TAG: str = \"$BUILD_TAG\"|" \
               -e "s|^pub const BUILD_CHANNEL: str = .*|pub const BUILD_CHANNEL: str = \"$BUILD_KIND\"|" \
               -e "s|^pub const BUILD_TARGET: str = .*|pub const BUILD_TARGET: str = \"$BUILD_TARGET\"|" \
+              -e "s|^pub const BUILD_CPU: str = .*|pub const BUILD_CPU: str = \"$BUILD_CPU\"|" \
               src/server/build_info.calx
             rm -f src/server/build_info.calx.bak
           fi
+          # A Legacy build is stamped with its own target, so an updater from before BUILD_CPU
+          # finds no archive for it rather than the Standard one; a source with no build_info has
+          # no updater.
+          # Calx's default level (x86-64-v3 on x86-64) unless the target names another.
+          cpu_flag=()
+          if [ -n "$BUILD_CPU" ]; then cpu_flag=(--cpu "$BUILD_CPU"); fi
           echo "$(command -v calx): $(calx --version)"
           echo "$(command -v clang): $(clang --version | sed -n 1p)"
           mkdir -p "$GITHUB_WORKSPACE/out/calcite"
@@ -757,18 +795,54 @@ jobs:
           if [ "$RUNNER_OS" = "Linux" ]; then export CALX_PROFILE=1; fi
           touch "$RUNNER_TEMP/build-start"
           sleep 1
-          calx build --release --timings src/calcite.calx -o "$GITHUB_WORKSPACE/out/calcite/calcite$exe"
+          calx build --release "${cpu_flag[@]}" --timings src/calcite.calx -o "$GITHUB_WORKSPACE/out/calcite/calcite$exe"
       # The Wasmtime library WASM plugins run on, beside calcite, so they work offline. It's
-      # opened only when a WASM plugin loads (CAL-1571, D17).
+      # opened only when a WASM plugin loads (CAL-1571, D17). The Legacy archives have the same one.
       - name: Add the Wasmtime sidecar
         shell: bash
         working-directory: calcite
         env:
-          TARGET: ${{ matrix.target }}
+          TARGET: ${{ matrix.calx_target }}
         run: |
           set -euo pipefail
           if [ -f tools/wasmtime_sidecar.calx ]; then
             calx tools/wasmtime_sidecar.calx --target "$TARGET" --out "$GITHUB_WORKSPACE/out/calcite"
+          fi
+      # The Legacy Linux build's first start, which writes server.properties and eula.txt and
+      # stops, on a processor without AVX: qemu as a Nehalem, the x86-64-v2 level.
+      - name: Start the Legacy build without AVX
+        if: matrix.cpu != '' && runner.os == 'Linux'
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          apt_opts="-o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20"
+          if ! command -v qemu-x86_64 > /dev/null; then
+            ok=0
+            for try in 1 2 3; do
+              if sudo timeout 300 apt-get $apt_opts update && sudo timeout 300 apt-get $apt_opts install -y --no-install-recommends qemu-user; then
+                ok=1
+                break
+              fi
+              echo "apt-get failed or hung on try $try"
+              sleep 15
+            done
+            [ "$ok" = 1 ] || exit 1
+          fi
+          qemu-x86_64 --version | head -1
+          dir="$RUNNER_TEMP/legacy-start"
+          mkdir -p "$dir"
+          cd "$dir"
+          # With the crash guard on, the server runs as a child process, which qemu-user starts on
+          # the runner's own processor, so only the supervisor would be checked.
+          printf 'crash-guard=false\n' > calcite.properties
+          set +e
+          timeout 600 qemu-x86_64 -cpu Nehalem "$GITHUB_WORKSPACE/out/calcite/calcite" > start.log 2>&1
+          code=$?
+          set -e
+          cat start.log
+          if [ "$code" -ne 0 ] || [ ! -f eula.txt ] || [ ! -f server.properties ]; then
+            echo "::error::The Legacy build's first start on a Nehalem exited $code"
+            exit 1
           fi
       # calx touches each object it finds in the cache, so one older than the build wasn't used.
       # lld keeps its ThinLTO cache to 512 MB itself.
@@ -826,6 +900,17 @@ jobs:
           else
             wasmtime_notice="This release line has no WASM plugin support (no Wasmtime library is bundled); third-party notices are in THIRD_PARTY.txt."
           fi
+          # Which x86-64 archive this is (CAL-2107); nothing for Arm.
+          case "$TARGET" in
+            linux-x64|windows-x64)
+              cpu_notice="This is the Standard x86-64 build, for processors with AVX2 (x86-64-v3). For one without AVX2, use the Legacy archive, ${ASSET/-x64./-x64-v2.}." ;;
+            linux-x64-v2|windows-x64-v2)
+              cpu_notice="This is the Legacy x86-64 build, for processors without AVX2 (x86-64-v2). On builds with the updater, update and upgrade keep it on Legacy archives." ;;
+            *)
+              cpu_notice="" ;;
+          esac
+          cpu_line=(-e "s|CPU_NOTICE|$cpu_notice|g")
+          if [ -z "$cpu_notice" ]; then cpu_line=(-e "/^CPU_NOTICE\$/,/^\$/d"); fi
           sed \
             -e "s|MINECRAFT|$MINECRAFT|g" \
             -e "s|BRANCH|$BRANCH|g" \
@@ -834,6 +919,7 @@ jobs:
             -e "s|CALXVERSION|${CALX_VERSION:-built from source}|g" \
             -e "s|CALX|$CALX|g" \
             -e "s|WASMTIME_NOTICE|$wasmtime_notice|g" \
+            "${cpu_line[@]}" \
             workflow/.github/nightly/README.txt > "$out/calcite/README.txt"
           mkdir -p dist
           if [ "$RUNNER_OS" = "Windows" ]; then
@@ -927,7 +1013,7 @@ jobs:
   publish:
     needs: [pick, build, build-macos, build-macos-fallback]
     if: always() && needs.pick.outputs.build == 'true' && needs.build.result == 'success' && (needs.build-macos.result == 'success' || needs.build-macos-fallback.result == 'success')
-    runs-on: boat
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -958,10 +1044,11 @@ jobs:
         run: |
           set -euo pipefail
           built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          glibc_x64=$(cat glibc-linux-x64.txt)
+          # The Standard and Legacy x86-64 builds share one glibc line: the newer of the two.
+          glibc_x64=$(cat glibc-linux-x64.txt glibc-linux-x64-v2.txt | sort -V | tail -1)
           glibc_arm64=$(cat glibc-linux-arm64.txt)
           glibc=$(printf '%s\n%s\n' "$glibc_x64" "$glibc_arm64" | sort -V | tail -1)
-          rm glibc-linux-x64.txt glibc-linux-arm64.txt
+          rm glibc-linux-x64.txt glibc-linux-x64-v2.txt glibc-linux-arm64.txt
 
           chmod +x ./nightly-changelog
           ./nightly-changelog \
@@ -977,7 +1064,8 @@ jobs:
             --markdown-out changelog.md
           rm ./nightly-changelog
 
-          files="calcite-windows-x64.zip calcite-windows-arm64.zip calcite-linux-x64.tar.gz calcite-linux-arm64.tar.gz calcite-macos-arm64.tar.gz"
+          # The five Standard archives, then the Legacy x86-64-v2 ones (CAL-2107).
+          files="calcite-windows-x64.zip calcite-windows-arm64.zip calcite-linux-x64.tar.gz calcite-linux-arm64.tar.gz calcite-macos-arm64.tar.gz calcite-windows-x64-v2.zip calcite-linux-x64-v2.tar.gz"
           sha256sum $files > SHA256SUMS
           assets='[]'
           for f in $files; do
@@ -1062,6 +1150,11 @@ jobs:
           - **Linux** (x86-64, glibc $glibc_x64 or later): \`calcite-linux-x64.tar.gz\`
           - **Linux** (ARM64, glibc $glibc_arm64 or later): \`calcite-linux-arm64.tar.gz\`
           - **macOS** (Apple Silicon): \`calcite-macos-arm64.tar.gz\`
+
+          The x86-64 archives above are the Standard builds, for processors with AVX2 (x86-64-v3). For an older x86-64 processor without AVX2, use a Legacy build (x86-64-v2). On builds with the updater, \`update\` and \`upgrade\` keep a Legacy install on Legacy archives:
+
+          - **Windows** (x86-64, Legacy): \`calcite-windows-x64-v2.zip\`
+          - **Linux** (x86-64, Legacy, glibc $glibc_x64 or later): \`calcite-linux-x64-v2.tar.gz\`
 
           Unpack it and start \`calcite\` in the folder you want the server's files in. On macOS, builds are signed ad hoc; if you downloaded the archive in a browser, run \`xattr -dr com.apple.quarantine calcite\` before starting it. [Getting started](https://calcitemc.com/docs/start) says what it does the first time and how to let players in. \`SHA256SUMS\` has the archives' checksums.
 

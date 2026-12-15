@@ -20,6 +20,11 @@
 #   never marking `rig.yml` failed. `nightly.yml` requires both `rig.yml` and `rig-deep.yml` green.
 # - Release CI jobs use `tools/ci_cc.calx` (`-O3` -> `-O1`) with `CALX_LTO=0` to cut cold and
 #   incremental compile times ~2x while preserving Calx's wrapping/strict-FP release semantics.
+# - Linux release builds use the clang the resolved Calx release builds with (its toolchain
+#   archive, named in `toolchain.txt`); Windows uses the runner's. Object caches, plugin fixtures
+#   and the wrapper are keyed on that clang and the Calx release, and the wrapper names the real
+#   clang in the VERSION Calx's toolchain identity reads, so objects and PCH files another clang
+#   built are never used.
 name: rig
 
 on:
@@ -72,7 +77,7 @@ jobs:
   release-build-linux:
     name: ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !(github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.event.label.name != 'windows-ci')) && 'Rig gate' || 'Build release (ubuntu-latest)' }}
     if: ${{ !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.event.label.name != 'windows-ci') }}
-    runs-on: boat
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
@@ -360,52 +365,117 @@ jobs:
           fi
           echo "${{ github.workspace }}/calx/build/compiler/linux" >> "$GITHUB_PATH"
 
-      - uses: actions/cache/restore@v4
-        if: github.run_attempt == '1' && steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_server_suite == 'true'
-        id: obj-cache-server
-        with:
-          path: calx-cache/server/obj
-          key: calx-objects-linux-release-ci3-server-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
-          restore-keys: |
-            calx-objects-linux-release-ci3-server-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-
+      # A Calx release archive carries no clang. It names the toolchain it builds with (clang and
+      # lld, an archive of its own in the same release) in toolchain.txt: file, SHA-256, VERSION.
+      - name: Find the toolchain the Calx release builds with
+        id: calx-toolchain
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.calx.outputs.release != ''
+        run: |
+          set -euo pipefail
+          root="$(dirname "$(dirname "$(command -v calx)")")"
+          if [ -f "$root/toolchain/bin/clang" ] || [ ! -f "$root/toolchain.txt" ]; then
+            exit 0
+          fi
+          {
+            echo "root=$root"
+            echo "file=$(sed -n 1p "$root/toolchain.txt")"
+            echo "sum=$(sed -n 2p "$root/toolchain.txt")"
+            echo "name=$(sed -n 3p "$root/toolchain.txt")"
+          } >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache/restore@v4
-        if: github.run_attempt == '1' && steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_unit_suite == 'true'
-        id: obj-cache-unit
+      - uses: actions/cache@v4
+        id: calx-toolchain-cache
+        if: steps.calx-toolchain.outputs.sum != ''
         with:
-          path: calx-cache/unit/obj
-          key: calx-objects-linux-release-ci3-unit-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
-          restore-keys: |
-            calx-objects-linux-release-ci3-unit-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-
+          path: ${{ steps.calx-toolchain.outputs.root }}/toolchain
+          key: calx-toolchain-linux-x64-${{ steps.calx-toolchain.outputs.sum }}
+
+      - name: Install the Calx toolchain and pick the clang CI builds with
+        id: clang
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ steps.calx.outputs.release }}
+          TC_ROOT: ${{ steps.calx-toolchain.outputs.root }}
+          TC_FILE: ${{ steps.calx-toolchain.outputs.file }}
+          TC_SUM: ${{ steps.calx-toolchain.outputs.sum }}
+          TC_NAME: ${{ steps.calx-toolchain.outputs.name }}
+          TC_HIT: ${{ steps.calx-toolchain-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          if [ -n "$TC_FILE" ] && [ "$TC_HIT" != "true" ]; then
+            if [ -e "${TC_ROOT:?}/toolchain" ]; then
+              echo "::error::$TC_ROOT/toolchain is there without its clang."
+              exit 1
+            fi
+            work="${RUNNER_TEMP:?}/calx-toolchain-download"
+            mkdir -p "$work"
+            # The plan takes a Calx release once its compiler archives are up, which can be before
+            # its toolchain has finished uploading, so a new release gets a few minutes to finish.
+            for attempt in 1 2 3 4 5 6 7 8 9 10; do
+              if gh release download "$RELEASE" -R ellipog/calx -p "$TC_FILE" -D "$work" --clobber; then
+                got="$(sha256sum "$work/$TC_FILE" | cut -d' ' -f1)"
+                if [ "$got" = "$TC_SUM" ]; then
+                  break
+                fi
+                echo "$TC_FILE has SHA-256 $got, but toolchain.txt says $TC_SUM."
+              fi
+              if [ "$attempt" = "10" ]; then
+                echo "::error::Couldn't download $TC_FILE with SHA-256 $TC_SUM from Calx $RELEASE."
+                exit 1
+              fi
+              echo "Trying $TC_FILE again in 30 seconds (attempt $attempt of 10)."
+              sleep 30
+            done
+            tar -xJf "$work/$TC_FILE" -C "$TC_ROOT"
+            if [ "$(cat "$TC_ROOT/toolchain/VERSION")" != "$TC_NAME" ]; then
+              echo "::error::$TC_FILE unpacked a toolchain that isn't $TC_NAME."
+              exit 1
+            fi
+          fi
+          calx_bin="$(dirname "$(command -v calx)")"
+          bundled="$calx_bin/../toolchain/bin/clang"
+          if [ -f "$bundled" ]; then
+            real_clang="$(realpath "$bundled")"
+            echo "bundled=true" >> "$GITHUB_OUTPUT"
+          else
+            real_clang="$(realpath "$(command -v clang)")"
+            echo "bundled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Calx ${RELEASE:-built from source} has no toolchain of its own, so this builds with $real_clang."
+          fi
+          version="$("$real_clang" --version | sed -n 1p)"
+          echo "Building with $real_clang: $version"
+          # Object caches, plugin fixtures and the wrapper are keyed on this, so a cache another clang built is never restored.
+          digest="$(printf '%s\n%s\n' "$real_clang" "$version" | sha256sum | cut -c1-12)"
+          {
+            echo "path=$real_clang"
+            echo "key=${RELEASE:-source}-clang-$("$real_clang" -dumpversion)-$digest"
+          } >> "$GITHUB_OUTPUT"
 
       - uses: actions/cache@v4
         id: ci-cc-cache
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
         with:
           path: calcite/build/ci-cc
-          key: ci-cc-v3-linux-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}
-
-      - uses: actions/cache@v4
-        id: plugin-fixtures-cache
-        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_plugin_fixtures == 'true'
-        with:
-          path: calcite/build/plugin-fixtures
-          key: plugin-fixtures-v1-linux-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/plugins/**', 'calcite/src/plugin/**', 'calcite/src/test/plugin_*.calx', 'calcite/src/test/support/plugin_*.calx') }}
+          key: ci-cc-v3-linux-${{ steps.calx.outputs.sha }}-${{ steps.clang.outputs.key }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}
 
       - name: Build -O1 compiler wrapper for CI release builds
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
         working-directory: calcite
+        env:
+          REAL_CLANG: ${{ steps.clang.outputs.path }}
+          BUNDLED: ${{ steps.clang.outputs.bundled }}
         run: |
           set -euo pipefail
-          calx_bin="$(dirname "$(command -v calx)")"
-          bundled="$calx_bin/../toolchain/bin/clang"
-          if [ -f "$bundled" ]; then
-            real_clang="$(realpath "$bundled")"
-            wrap_dir="$(dirname "$real_clang")"
+          # Calx's toolchain identity, which every object and PCH it caches is keyed on, takes in
+          # the compiler's path, size and mtime, and the VERSION one level above its directory.
+          # The wrapper hides the real clang, so that VERSION has to name it.
+          if [ "$BUNDLED" = "true" ]; then
+            wrap_dir="$(dirname "$REAL_CLANG")"
           else
-            real_clang="$(realpath "$(command -v clang)")"
-            wrap_dir="$RUNNER_TEMP/ci-cc"
+            wrap_dir="${RUNNER_TEMP:?}/ci-cc/bin"
             mkdir -p "$wrap_dir"
+            printf '%s\n%s\n' "$REAL_CLANG" "$("$REAL_CLANG" --version | sed -n 1p)" > "$RUNNER_TEMP/ci-cc/VERSION"
           fi
           cached="build/ci-cc/ci-clang"
           wrap="$wrap_dir/ci-clang"
@@ -418,8 +488,33 @@ jobs:
           chmod +x "$wrap"
           # Pin mtime so Calx's toolchain identity hash stays stable across runs.
           touch -d "2026-01-01T00:00:00Z" "$wrap"
-          echo "CI_REAL_CLANG=$real_clang" >> "$GITHUB_ENV"
+          echo "CI_REAL_CLANG=$REAL_CLANG" >> "$GITHUB_ENV"
           echo "CI_WRAP_CLANG=$wrap" >> "$GITHUB_ENV"
+
+      - uses: actions/cache/restore@v4
+        if: github.run_attempt == '1' && steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_server_suite == 'true'
+        id: obj-cache-server
+        with:
+          path: calx-cache/server/obj
+          key: calx-objects-linux-release-ci3-server-${{ steps.calx.outputs.sha }}-${{ steps.clang.outputs.key }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
+          restore-keys: |
+            calx-objects-linux-release-ci3-server-${{ steps.calx.outputs.sha }}-${{ steps.clang.outputs.key }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-
+
+      - uses: actions/cache/restore@v4
+        if: github.run_attempt == '1' && steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_unit_suite == 'true'
+        id: obj-cache-unit
+        with:
+          path: calx-cache/unit/obj
+          key: calx-objects-linux-release-ci3-unit-${{ steps.calx.outputs.sha }}-${{ steps.clang.outputs.key }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
+          restore-keys: |
+            calx-objects-linux-release-ci3-unit-${{ steps.calx.outputs.sha }}-${{ steps.clang.outputs.key }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-
+
+      - uses: actions/cache@v4
+        id: plugin-fixtures-cache
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_plugin_fixtures == 'true'
+        with:
+          path: calcite/build/plugin-fixtures
+          key: plugin-fixtures-v1-linux-${{ steps.calx.outputs.sha }}-${{ steps.clang.outputs.key }}-${{ hashFiles('calcite/plugins/**', 'calcite/src/plugin/**', 'calcite/src/test/plugin_*.calx', 'calcite/src/test/support/plugin_*.calx') }}
 
       - name: Mark build start
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
@@ -506,6 +601,10 @@ jobs:
               CALCITE_BUILD_CLOCK_REPLAY_FIXTURES="$fx/plugin-clock-replay" "$out/ci-server-release" plugin_clock_replay
               CALCITE_BUILD_PLUGIN_UPGRADE_FIXTURES="$fx/plugin-upgrade" "$out/ci-server-release" plugin_upgrade
               CALCITE_BUILD_RELOAD_FIXTURES="$fx/plugin-reload" "$out/ci-server-release" plugin_reload
+              CALCITE_BUILD_DEFINED_EVENT_FIXTURES="$fx/plugin-defined-events" "$out/ci-server-release" plugin_defined_events
+              CALCITE_BUILD_ITEMS_FIXTURES="$fx/plugin-items" "$out/ci-server-release" plugin_items
+              CALCITE_BUILD_VANILLA_ITEMS_FIXTURES="$fx/plugin-vanilla-items" "$out/ci-server-release" plugin_vanilla_items
+              CALCITE_BUILD_VIRTUAL_FIXTURES="$fx/plugin-virtual" "$out/ci-server-release" plugin_virtual
               export CALX_CACHE="$saved_cache"
             fi
             cp -r "$fx"/* "$out/"
@@ -585,13 +684,13 @@ jobs:
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_server_suite == 'true' && github.run_attempt == '1' && steps.obj-cache-server.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.') || steps.obj-cache-server.outputs.cache-matched-key == '')
         with:
           path: calx-cache/server/obj
-          key: calx-objects-linux-release-ci3-server-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
+          key: calx-objects-linux-release-ci3-server-${{ steps.calx.outputs.sha }}-${{ steps.clang.outputs.key }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
 
       - uses: actions/cache/save@v4
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_unit_suite == 'true' && github.run_attempt == '1' && steps.obj-cache-unit.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.') || steps.obj-cache-unit.outputs.cache-matched-key == '')
         with:
           path: calx-cache/unit/obj
-          key: calx-objects-linux-release-ci3-unit-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
+          key: calx-objects-linux-release-ci3-unit-${{ steps.calx.outputs.sha }}-${{ steps.clang.outputs.key }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
 
       - name: Prune superseded object caches
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '')) && github.ref == 'refs/heads/main' && github.run_attempt == '1'
@@ -704,6 +803,10 @@ jobs:
           CALCITE_CLOCK_REPLAY_FIXTURES: build/ci-bin/plugin-clock-replay
           CALCITE_PLUGIN_UPGRADE_FIXTURES: build/ci-bin/plugin-upgrade
           CALCITE_RELOAD_FIXTURES: build/ci-bin/plugin-reload
+          CALCITE_DEFINED_EVENT_FIXTURES: build/ci-bin/plugin-defined-events
+          CALCITE_ITEMS_FIXTURES: build/ci-bin/plugin-items
+          CALCITE_VANILLA_ITEMS_FIXTURES: build/ci-bin/plugin-vanilla-items
+          CALCITE_VIRTUAL_FIXTURES: build/ci-bin/plugin-virtual
         run: |
           set -euo pipefail
           suite_args=()
@@ -1158,53 +1261,58 @@ jobs:
           fi
           echo "${{ github.workspace }}/calx/build/compiler/windows" >> "$GITHUB_PATH"
 
-      - uses: actions/cache/restore@v4
-        if: github.run_attempt == '1' && steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_server_suite == 'true'
-        id: obj-cache-server
-        with:
-          path: calx-cache/server/obj
-          key: calx-objects-windows-release-ci3-server-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
-          restore-keys: |
-            calx-objects-windows-release-ci3-server-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-
-
-      - uses: actions/cache/restore@v4
-        if: github.run_attempt == '1' && steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_unit_suite == 'true'
-        id: obj-cache-unit
-        with:
-          path: calx-cache/unit/obj
-          key: calx-objects-windows-release-ci3-unit-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
-          restore-keys: |
-            calx-objects-windows-release-ci3-unit-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-
-
-      - uses: actions/cache@v4
-        id: ci-cc-cache
+      # Windows builds with the runner's clang, which an image update can change.
+      - name: Pick the clang CI builds with
+        id: clang
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
-        with:
-          path: calcite/build/ci-cc
-          key: ci-cc-v3-windows-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}
-
-      - uses: actions/cache@v4
-        id: plugin-fixtures-cache
-        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_plugin_fixtures == 'true'
-        with:
-          path: calcite/build/plugin-fixtures
-          key: plugin-fixtures-v1-windows-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/plugins/**', 'calcite/src/plugin/**', 'calcite/src/test/plugin_*.calx', 'calcite/src/test/support/plugin_*.calx') }}
-
-      - name: Build -O1 compiler wrapper for CI release builds
-        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
-        working-directory: calcite
         shell: bash
+        env:
+          RELEASE: ${{ steps.calx.outputs.release }}
         run: |
           set -euo pipefail
           calx_bin="$(dirname "$(command -v calx)")"
           bundled="$calx_bin/../toolchain/bin/clang.exe"
           if [ -f "$bundled" ]; then
             real_clang="$(realpath "$bundled")"
-            wrap_dir="$(dirname "$real_clang")"
+            echo "bundled=true" >> "$GITHUB_OUTPUT"
           else
             real_clang="$(realpath "$(command -v clang)")"
-            wrap_dir="$RUNNER_TEMP/ci-cc"
+            echo "bundled=false" >> "$GITHUB_OUTPUT"
+          fi
+          version="$("$real_clang" --version | sed -n 1p | tr -d '\r')"
+          echo "Building with $real_clang: $version"
+          # Object caches, plugin fixtures and the wrapper are keyed on this, so a cache another clang built is never restored.
+          digest="$(printf '%s\n%s\n' "$real_clang" "$version" | sha256sum | cut -c1-12)"
+          {
+            echo "path=$real_clang"
+            echo "key=${RELEASE:-source}-clang-$("$real_clang" -dumpversion | tr -d '\r')-$digest"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        id: ci-cc-cache
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
+        with:
+          path: calcite/build/ci-cc
+          key: ci-cc-v3-windows-${{ steps.calx.outputs.sha }}-${{ steps.clang.outputs.key }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}
+
+      - name: Build -O1 compiler wrapper for CI release builds
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
+        working-directory: calcite
+        shell: bash
+        env:
+          REAL_CLANG: ${{ steps.clang.outputs.path }}
+          BUNDLED: ${{ steps.clang.outputs.bundled }}
+        run: |
+          set -euo pipefail
+          # Calx's toolchain identity, which every object and PCH it caches is keyed on, takes in
+          # the compiler's path, size and mtime, and the VERSION one level above its directory.
+          # The wrapper hides the real clang, so that VERSION has to name it.
+          if [ "$BUNDLED" = "true" ]; then
+            wrap_dir="$(dirname "$REAL_CLANG")"
+          else
+            wrap_dir="${RUNNER_TEMP:?}/ci-cc/bin"
             mkdir -p "$wrap_dir"
+            printf '%s\n%s\n' "$REAL_CLANG" "$("$REAL_CLANG" --version | sed -n 1p | tr -d '\r')" > "$RUNNER_TEMP/ci-cc/VERSION"
           fi
           cached="build/ci-cc/ci-clang.exe"
           wrap="$wrap_dir/ci-clang.exe"
@@ -1215,10 +1323,35 @@ jobs:
           cp "$cached" "$wrap"
           # Pin mtime so Calx's toolchain identity hash stays stable across runs.
           touch -d "2026-01-01T00:00:00Z" "$wrap"
-          real_clang="$(cygpath -w "$real_clang")"
+          real_clang="$(cygpath -w "$REAL_CLANG")"
           wrap="$(cygpath -w "$wrap")"
           echo "CI_REAL_CLANG=$real_clang" >> "$GITHUB_ENV"
           echo "CI_WRAP_CLANG=$wrap" >> "$GITHUB_ENV"
+
+      - uses: actions/cache/restore@v4
+        if: github.run_attempt == '1' && steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_server_suite == 'true'
+        id: obj-cache-server
+        with:
+          path: calx-cache/server/obj
+          key: calx-objects-windows-release-ci3-server-${{ steps.calx.outputs.sha }}-${{ steps.clang.outputs.key }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
+          restore-keys: |
+            calx-objects-windows-release-ci3-server-${{ steps.calx.outputs.sha }}-${{ steps.clang.outputs.key }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-
+
+      - uses: actions/cache/restore@v4
+        if: github.run_attempt == '1' && steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_unit_suite == 'true'
+        id: obj-cache-unit
+        with:
+          path: calx-cache/unit/obj
+          key: calx-objects-windows-release-ci3-unit-${{ steps.calx.outputs.sha }}-${{ steps.clang.outputs.key }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
+          restore-keys: |
+            calx-objects-windows-release-ci3-unit-${{ steps.calx.outputs.sha }}-${{ steps.clang.outputs.key }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-
+
+      - uses: actions/cache@v4
+        id: plugin-fixtures-cache
+        if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_plugin_fixtures == 'true'
+        with:
+          path: calcite/build/plugin-fixtures
+          key: plugin-fixtures-v1-windows-${{ steps.calx.outputs.sha }}-${{ steps.clang.outputs.key }}-${{ hashFiles('calcite/plugins/**', 'calcite/src/plugin/**', 'calcite/src/test/plugin_*.calx', 'calcite/src/test/support/plugin_*.calx') }}
 
       - name: Mark build start
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true'
@@ -1307,6 +1440,10 @@ jobs:
               CALCITE_BUILD_CLOCK_REPLAY_FIXTURES="$fx/plugin-clock-replay" "$out/ci-server-release.exe" plugin_clock_replay
               CALCITE_BUILD_PLUGIN_UPGRADE_FIXTURES="$fx/plugin-upgrade" "$out/ci-server-release.exe" plugin_upgrade
               CALCITE_BUILD_RELOAD_FIXTURES="$fx/plugin-reload" "$out/ci-server-release.exe" plugin_reload
+              CALCITE_BUILD_DEFINED_EVENT_FIXTURES="$fx/plugin-defined-events" "$out/ci-server-release.exe" plugin_defined_events
+              CALCITE_BUILD_ITEMS_FIXTURES="$fx/plugin-items" "$out/ci-server-release.exe" plugin_items
+              CALCITE_BUILD_VANILLA_ITEMS_FIXTURES="$fx/plugin-vanilla-items" "$out/ci-server-release.exe" plugin_vanilla_items
+              CALCITE_BUILD_VIRTUAL_FIXTURES="$fx/plugin-virtual" "$out/ci-server-release.exe" plugin_virtual
               export CALX_CACHE="$saved_cache"
             fi
             cp -r "$fx"/* "$out/"
@@ -1387,13 +1524,13 @@ jobs:
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_server_suite == 'true' && github.run_attempt == '1' && steps.obj-cache-server.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.') || steps.obj-cache-server.outputs.cache-matched-key == '')
         with:
           path: calx-cache/server/obj
-          key: calx-objects-windows-release-ci3-server-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
+          key: calx-objects-windows-release-ci3-server-${{ steps.calx.outputs.sha }}-${{ steps.clang.outputs.key }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
 
       - uses: actions/cache/save@v4
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && steps.plan.outputs.build_unit_suite == 'true' && github.run_attempt == '1' && steps.obj-cache-unit.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/26.') || steps.obj-cache-unit.outputs.cache-matched-key == '')
         with:
           path: calx-cache/unit/obj
-          key: calx-objects-windows-release-ci3-unit-${{ steps.calx.outputs.sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
+          key: calx-objects-windows-release-ci3-unit-${{ steps.calx.outputs.sha }}-${{ steps.clang.outputs.key }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}-${{ github.sha }}
 
       - name: Prune superseded object caches
         if: steps.plan.outputs.run_ci == 'true' && steps.plan.outputs.need_release_bin == 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_baseline && inputs.calx_ref == '')) && github.ref == 'refs/heads/main' && github.run_attempt == '1'
@@ -1520,6 +1657,10 @@ jobs:
           CALCITE_CLOCK_REPLAY_FIXTURES: build/ci-bin/plugin-clock-replay
           CALCITE_PLUGIN_UPGRADE_FIXTURES: build/ci-bin/plugin-upgrade
           CALCITE_RELOAD_FIXTURES: build/ci-bin/plugin-reload
+          CALCITE_DEFINED_EVENT_FIXTURES: build/ci-bin/plugin-defined-events
+          CALCITE_ITEMS_FIXTURES: build/ci-bin/plugin-items
+          CALCITE_VANILLA_ITEMS_FIXTURES: build/ci-bin/plugin-vanilla-items
+          CALCITE_VIRTUAL_FIXTURES: build/ci-bin/plugin-virtual
         run: |
           set -euo pipefail
           suite_args=()
@@ -1659,7 +1800,7 @@ jobs:
       fail-fast: false
       matrix:
         shard: ["1/2", "2/2"]
-    runs-on: boat
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -1812,6 +1953,10 @@ jobs:
           CALCITE_CLOCK_REPLAY_FIXTURES: build/ci-bin/plugin-clock-replay
           CALCITE_PLUGIN_UPGRADE_FIXTURES: build/ci-bin/plugin-upgrade
           CALCITE_RELOAD_FIXTURES: build/ci-bin/plugin-reload
+          CALCITE_DEFINED_EVENT_FIXTURES: build/ci-bin/plugin-defined-events
+          CALCITE_ITEMS_FIXTURES: build/ci-bin/plugin-items
+          CALCITE_VANILLA_ITEMS_FIXTURES: build/ci-bin/plugin-vanilla-items
+          CALCITE_VIRTUAL_FIXTURES: build/ci-bin/plugin-virtual
         run: |
           set -euo pipefail
           suite_args=()
@@ -2006,6 +2151,10 @@ jobs:
           CALCITE_CLOCK_REPLAY_FIXTURES: build/ci-bin/plugin-clock-replay
           CALCITE_PLUGIN_UPGRADE_FIXTURES: build/ci-bin/plugin-upgrade
           CALCITE_RELOAD_FIXTURES: build/ci-bin/plugin-reload
+          CALCITE_DEFINED_EVENT_FIXTURES: build/ci-bin/plugin-defined-events
+          CALCITE_ITEMS_FIXTURES: build/ci-bin/plugin-items
+          CALCITE_VANILLA_ITEMS_FIXTURES: build/ci-bin/plugin-vanilla-items
+          CALCITE_VIRTUAL_FIXTURES: build/ci-bin/plugin-virtual
         run: |
           set -euo pipefail
           suite_args=()
@@ -2043,7 +2192,7 @@ jobs:
       needs.release-build-linux.outputs.run_ci == 'true' &&
       needs.release-build-linux.outputs.inline_release != 'true' &&
       (needs.release-build-linux.outputs.run_score == 'true' || needs.release-build-linux.outputs.run_lockstep == 'true' || needs.release-build-linux.outputs.run_signals == 'true')
-    runs-on: boat
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -2203,7 +2352,7 @@ jobs:
     name: ${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.event.label.name != 'windows-ci') && 'Rig gate (ignored label)' || ((github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci')) && 'Rig gate (sharded)' || 'Rig gate') }}
     needs: [release-build-linux, release-build-windows, release-tests-linux, release-tests-windows, release-checks-linux, release-checks-windows]
     if: ${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.event.label.name != 'windows-ci') && !(github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
-    runs-on: boat
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read

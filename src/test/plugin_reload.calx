@@ -7,15 +7,17 @@
 /// copy of its own, written beside it and renamed into place, which the next start clears.
 /// A plugin calling another's service goes on calling it through the other's reload, on the same
 /// handle, where the new version exports it again at a version its lookup takes; one that breaks
-/// the lookup is refused, and `--cascade` reloads the caller after it (CAL-2045).
+/// the lookup is refused, and `--cascade` reloads the caller after it (CAL-2045). Clients call
+/// the management RPC method of the version running, and a version that doesn't take over leaves
+/// the old one's in place; a recording's replay runs those calls as recorded (CAL-2090).
 module test.plugin_reload
 
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_PLAYER_JOIN, EVENT_PLAYER_LOGIN, EVENT_TICK_START}
 import plugin.bundle.{native_ext}
 import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
 import plugin.notices.{why}
-import plugin.reload.{FOLDER, copy_library, prune_copies}
-import plugin.stats.{SLOT_RELOAD}
+import plugin.reload.{FOLDER, copy_library, lock_run, prune_copies}
+import plugin.stats.{SLOT_RELOAD, SLOT_RPC}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.play.{ClientboundSystemChat}
@@ -23,6 +25,8 @@ import protocol.state.{State}
 import protocol.wire.{Reader}
 import server.i18n.{Locale}
 import server.link.{Link}
+import server.log.{Entry}
+import server.rpc.{read_text as read_request}
 import std.crypto.{RsaKey}
 import std.env.{variable}
 import std.fs.{copy, copy_dir_all, exists, is_dir, list, make_dir_all, read, read_text, remove_dir_all, rename, temp_dir, write, write_text}
@@ -35,17 +39,18 @@ import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, open_s
 import test.support.plugin_fixture.{build_plugin, closed, plugin_host, recorded_server}
 
 const ID: str = "keeper"
-const CAPABILITIES: str = "\"commands\", \"events\", \"files\", \"modded_clients\", \"persistence\", \"providers\""
+const CAPABILITIES: str = "\"commands\", \"events\", \"files\", \"management_rpc\", \"modded_clients\", \"persistence\", \"providers\""
 const RUNTIMES: [str; 2] = ["native", "wasm"]
 
 // The plugin each good version builds from: a count it saves for the server, the version it last
 // heard `@on_reload` replace, a claim on the zombie's AI, a handler of @EVENT@, which the first
 // version hears and the second doesn't, or the other way round, and a greeting for each player
 // @GREET@ names. @RECORD@ is the count's record version; the new version's migration marks a
-// count the old one stored. Every version but the first logs each login, `LOGIN`.
+// count the old one stored. Every version but the first logs each login, `LOGIN`. Each has a
+// management RPC method named and answering with its word, registered before `last` loads.
 const KEEPER: str = #"
 import calcite.{AbiError, FILE_OP_WRITE, GlobalCtx, LOG_LEVEL_INFO, @NET@PROTOCOL_STATE_PLAY, RegionCtx}
-import calcite.attrs.{Owner, command, migrate, on, on_reload, override, plugin, save, session}
+import calcite.attrs.{Owner, command, migrate, on, on_reload, override, plugin, rpc_method, save, session}
 import calcite.kit.{Event, Part, Text}
 import std.nbt.{Tag}
 
@@ -59,7 +64,16 @@ pub struct Keeper {
     zombies: Zombies
     heard: Heard
     greeted: Greeted@LOGIN_PART@
+    said: Said
     last: @LAST@
+}
+
+// Answers with the version's word.
+@rpc_method("@WORD@")
+pub fn said(ctx: GlobalCtx, params: String) -> String {
+    _ = ctx
+    _ = params
+    return String("\"@WORD@\"")
 }
 
 // Logs a greeting with the version's word. Mia's fails, a fault.
@@ -170,11 +184,17 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 // A bank exporting the service `bank.coins` at @VERSION@, which answers with the version's word.
 const BANK: str = #"
 import calcite.{GlobalCtx}
-import calcite.attrs.{export_service, plugin}
+import calcite.attrs.{config, export_service, plugin}
 
 @plugin(id: "bank", version: "@VERSION@")
 pub struct Bank {
+    config: Config
     coins: Coins
+}
+
+@config
+pub struct Config {
+    pub @WORD@_word: String = "@WORD@"
 }
 
 @export_service("bank.coins", version: "@VERSION@")
@@ -445,6 +465,33 @@ fn claim(rig: Rig) -> u64 {
     return claims[0].2.raw
 }
 
+// The management RPC methods the server lists, and what it answers a call of keeper's `name`,
+// run as a client's job is, so a recording keeps it.
+fn rpc_says(rig: mut Rig, name: str) -> (List<String>, String) {
+    var listed = List<String>()
+    for m in rig.server.driver!.host.rpc_methods() {
+        listed.push(m.method())
+    }
+    var log = List<Entry>()
+    let request = read_request("\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"plugin:keeper/{name}\"\}", true, mut log)
+    let ran = rig.server.rpc_answers(0, 7, request.runs())
+    return (listed, request.reply(ran) ?? String())
+}
+
+// The server lists keeper's method `name` alone, and a call of it answers with `name`.
+fn runs_method(rig: mut Rig, name: str) {
+    let (listed, got) = rpc_says(mut rig, name)
+    let method = "plugin:keeper/{name}"
+    assert(listed.len() == 1 and listed[0] == method, "methods: {listed}")
+    assert(got == "\{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"{name}\"\}", "{method}: {got}")
+}
+
+// A call of keeper's method `name` answers that there's no such method.
+fn method_gone(rig: mut Rig, name: str) {
+    let (_, got) = rpc_says(mut rig, name)
+    assert(got.contains("-32601"), "plugin:keeper/{name}: {got}")
+}
+
 fn not_reloaded(notices: List<Notice>, problem: Problem) {
     assert(notices == [Notice.NotReloaded(String(ID), String("1.0.0"), problem.copy())], "{notices}")
 }
@@ -467,15 +514,18 @@ fn live(dir: String, fixtures: String, runtime: str) {
     _ = tally(mut rig, alex, "v1 1 from - migrated 0 ticks 0")
     let first = claim(rig)
     hears(rig, true, false)
+    runs_method(mut rig, "v1")
 
-    // A version whose load fails after it changed the count and the session the host keeps and
-    // started a file write: the old one runs on with its count, session, command, claim and
-    // events, and the write never happens.
+    // A version whose load fails after it changed the count and the session the host keeps,
+    // started a file write and registered its RPC method: the old one runs on with its count,
+    // session, command, claim, events and method, and the write never happens.
     put(join(stages.copy(), "broken"), plugins.copy(), runtime, mut moved)
     not_reloaded(reload(mut rig, "calcite plugin reload keeper"), Problem.OnLoad(-7))
     _ = tally(mut rig, alex, "v1 2 from - migrated 0 ticks 0")
     assert(claim(rig) == first, "the failed load moved the claim")
     hears(rig, true, false)
+    runs_method(mut rig, "v1")
+    method_gone(mut rig, "broken")
     let files = join(join(plugins.copy(), String(ID)), "files")
 
     // One that loads after it changed the same and registered a channel, which only a start
@@ -485,6 +535,8 @@ fn live(dir: String, fixtures: String, runtime: str) {
     _ = tally(mut rig, alex, "v1 3 from - migrated 0 ticks 0")
     assert(claim(rig) == first, "the refused load moved the claim")
     hears(rig, true, false)
+    runs_method(mut rig, "v1")
+    method_gone(mut rig, "grown")
 
     // One asking for an API this server hasn't: refused before anything's touched.
     put(join(stages.copy(), "future"), plugins.copy(), runtime, mut moved)
@@ -510,6 +562,9 @@ fn live(dir: String, fixtures: String, runtime: str) {
     // Joins, which the first version didn't hear, are heard, by the new version alone.
     let steve = greets(mut rig, "Steve")
     assert(steve == [String("v2 lets Steve in"), String("v2 greets Steve")], "after the reload: {steve}")
+    // Clients call the new version's method, and the old one's is gone.
+    runs_method(mut rig, "v2")
+    method_gone(mut rig, "v1")
 
     // One reload is made ready at a time, and an ID that isn't running is told so.
     if let d = mut rig.server.driver {
@@ -525,6 +580,7 @@ fn live(dir: String, fixtures: String, runtime: str) {
     // A join goes to the version that replaced the one heard it, once.
     let ann = greets(mut rig, "Ann")
     assert(ann == [String("v2 lets Ann in"), String("v2 greets Ann")], "after the second reload: {ann}")
+    runs_method(mut rig, "v2")
     if let d = mut rig.server.driver {
         let ReloadAsked.Unknown(other) = d.host.ask_reload(some([String("nobody")]), false) else panic("an unknown ID was made ready")
         assert(other == "nobody" and not d.host.reloading())
@@ -581,6 +637,9 @@ fn live(dir: String, fixtures: String, runtime: str) {
     assert(not rig.server.driver!.host.listens(EVENT_PLAYER_LOGIN), "the fault left keeper hearing logins")
     let ben = greets(mut rig, "Ben")
     assert(ben.is_empty(), "after the unload: {ben}")
+    let (listed, _) = rpc_says(mut rig, "v2")
+    assert(listed.is_empty(), "after the unload: {listed}")
+    method_gone(mut rig, "v2")
     // A server that reloads keeps no tape of what the clock decides of plugins' calls: only a
     // recording or a replay has one, and both refuse the command.
     assert(rig.server.driver!.host.bindings.clocks == 0, "a live server has a clock tape")
@@ -626,10 +685,14 @@ fn services(dir: String, fixtures: String, bank_runtime: str, shop_runtime: str)
 
     // A major version, which the shop's lookup doesn't take: refused, and the old version answers
     // on the same handle.
+    // Its config default, written as it loaded, isn't saved (CAL-2052).
+    let config = join(join(plugins.copy(), "bank"), "config.toml")
+    assert(bank_words(config.copy()) == [String("v1"), String("v2")], "before the major version: {bank_words(config.copy())}")
     put_plugin("bank", join(banks.copy(), "bank3"), plugins.copy(), bank_runtime, mut moved)
     let (broke, broke_calls) = swapped(mut rig, "calcite plugin reload bank")
     assert(broke == [Notice.NotReloaded(String("bank"), String("1.1.0"), Problem.ReloadBreaks(String("shop"), String("bank.coins")))], "{broke}")
     assert(called(broke_calls, ["v2"], "the refused major version")[0] == first, "the refused version moved the handle")
+    assert(bank_words(config.copy()) == [String("v1"), String("v2")], "the refused version's default was saved: {bank_words(config.copy())}")
 
     // With `--cascade`, but a shop whose new version is refused whatever the bank runs, for a
     // capability more: the bank, which would break the shop running on, is refused first.
@@ -638,6 +701,7 @@ fn services(dir: String, fixtures: String, bank_runtime: str, shop_runtime: str)
     let breaks = Notice.NotReloaded(String("bank"), String("1.1.0"), Problem.ReloadBreaks(String("shop"), String("bank.coins")))
     assert(greedy == [breaks, Notice.NotReloaded(String("shop"), String("1.0.0"), Problem.ReloadCapabilities)], "{greedy}")
     assert(called(greedy_calls, ["v2"], "the refused cascade")[0] == first, "the refused cascade moved the handle")
+    assert(bank_words(config.copy()) == [String("v1"), String("v2")], "the refused cascade's default was saved: {bank_words(config.copy())}")
 
     // With `--cascade`, the shop's new version, which needs the major version, is put in place
     // after the bank's, and calls it on the handle its lookup found.
@@ -647,6 +711,7 @@ fn services(dir: String, fixtures: String, bank_runtime: str, shop_runtime: str)
     let cascaded_at = called(cascaded_calls, ["v2", "v3"], "the cascade")
     let major = cascaded_at[1].copy()
     assert(same_or_none(cascaded_at[0], first) and major != first, "the major version kept the handle the shop's old lookup didn't take")
+    assert(bank_words(config.copy()) == [String("v1"), String("v2"), String("v3")], "the major version's default wasn't saved: {bank_words(config.copy())}")
 
     // Back to the first version: the running shop needs the major version, so the bank alone is
     // refused, and with `--cascade` it's checked against the shop's version that comes after it.
@@ -674,6 +739,16 @@ fn services(dir: String, fixtures: String, bank_runtime: str, shop_runtime: str)
     assert(same_or_none(kept_at[0], downgraded) and kept_at[1] == downgraded, "the major version the shop takes moved the handle")
     stopped(mut rig)
     println("services: {bank_runtime} bank, {shop_runtime} shop, reloaded live")
+}
+
+// The versions whose config default the bank's config file holds, each a key of its own.
+fn bank_words(file: String) -> List<String> {
+    let text = read_text(file)! ?? String()
+    var out = List<String>()
+    for word in ["v1", "v2", "v3"] {
+        if text.contains("{word}_word") { out.push(String(word)) }
+    }
+    return out
 }
 
 // Asks for `line`, ticks till the reloads asked for are done and a few ticks more, and gives the
@@ -774,7 +849,8 @@ fn greets(rig: mut Rig, name: str) -> List<String> {
 }
 
 // The library copy: written beside its name and renamed, over a part file a crash left, and no
-// copy at all where it fails; a start clears other runs' copies.
+// copy at all where it fails; a start clears other runs' copies, but not those of a run whose
+// server still holds its lock (CAL-1980).
 fn copies(dir: String) {
     let cache = join(dir.copy(), "copy-cache")
     let from = join(dir.copy(), "library.bin")
@@ -790,23 +866,35 @@ fn copies(dir: String) {
         panic("a missing library was copied")
     }
     assert(not exists(join(folder.copy(), "{ID}-3.{native_ext()}")) and not exists(join(folder.copy(), "{ID}-3.{native_ext()}.part")))
-    _ = copy_library(cache.copy(), "run-b", String(ID), 1, from)!
+    _ = copy_library(cache.copy(), "run-b", String(ID), 1, from.copy())!
+    let running = lock_run(cache.copy(), "run-c") else panic("run-c's lock wasn't had")
+    _ = copy_library(cache.copy(), "run-c", String(ID), 1, from)!
+    let reloads = join(cache.copy(), FOLDER)
+    write(join(reloads.copy(), "run-d.lock"), [])!
     prune_copies(cache.copy(), "run-b")
-    assert(not is_dir(folder) and is_dir(join(join(cache, FOLDER), "run-b")))
+    assert(not is_dir(folder) and is_dir(join(reloads.copy(), "run-b")), "run-a's copies outlived it")
+    assert(is_dir(join(reloads.copy(), "run-c")), "a running server's copies were cleared")
+    assert(not exists(join(reloads.copy(), "run-a.lock")) and not exists(join(reloads.copy(), "run-d.lock")), "a lock outlived its run")
+    running.release()!
+    prune_copies(cache, "run-b")
+    assert(not is_dir(join(reloads.copy(), "run-c")) and not exists(join(reloads.copy(), "run-c.lock")), "a stopped server's copies stayed")
     println("copies: ok")
 }
 
 // A recording refuses the reload, and its replay refuses it the same.
 // The recording keeps what the clock decides of each call on the tick budget. The first version
 // greets each player who leaves, before and after the refused reload, so the tape has calls on it
-// from both sides of the refusal.
+// from both sides of the refusal. A client calls its management RPC method on each side too, so
+// the replay runs those calls as recorded (CAL-2090).
 fn record(dir: String) {
     var rig = recorded_server(dir.copy(), [String(ID)], load_vanilla_data(), join(dir.copy(), "recorded"))
     assert(rig.server.driver!.host.bindings.clocks != 0, "the recording keeps no clock tape")
     var heard = left(mut rig, "Steve")
+    runs_method(mut rig, "v1")
     let reply = answer(mut rig, "calcite plugin reload keeper")
     assert(reply.contains("recorded or replayed"), reply)
     assert(not rig.server.driver!.host.reloading())
+    runs_method(mut rig, "v1")
     heard.extend(left(mut rig, "Ann"))
     assert(heard == [String("v1 greets Steve"), String("v1 greets Ann")], "recorded: {heard}")
     rig.tick()
@@ -834,6 +922,7 @@ fn left(rig: mut Rig, name: str) -> List<String> {
 }
 
 // The replay forces each call's clock decision from the recording's tape, and matches every one.
+// It runs both of the recording's management RPC calls.
 fn replay(dir: String) {
     var replaying = open_server_on(load_vanilla_data(), Link.replay(read(join(dir.copy(), "reload.log"))!)!, join(dir.copy(), "replayed"), true, false)
     replaying.install_plugins(plugin_host(dir, [String(ID)], 5, true))
@@ -842,6 +931,8 @@ fn replay(dir: String) {
     assert(report.same(), "replay: {report.to_string()}")
     let (missing, left_over) = replaying.driver!.host.clocks_unmatched()
     assert(missing == 0 and left_over == 0, "clock decisions unmatched: {missing} the recording lacks, {left_over} the replay didn't make")
+    let rpc_calls = replaying.driver!.host.rows()[0].handlers[SLOT_RPC].calls
+    assert(rpc_calls == 2, "the replay ran {rpc_calls} management RPC calls, not the recording's 2")
     println("replay: {report.to_string()}; clock decisions unmatched ({missing}, {left_over})")
 }
 

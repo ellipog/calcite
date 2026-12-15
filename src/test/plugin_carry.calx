@@ -1,13 +1,16 @@
 /// Checks what a hot restart carries of the plugins' services (CAL-1570): every kind of owner,
 /// task and message through the bytes and back, another version or trailing bytes refused, due
 /// ticks moved to the new process's count, a task the load scheduled again folded into the
-/// carried one, and the mail carried without being taken from a server that runs on.
+/// carried one, the mail carried without being taken from a server that runs on, and the
+/// packet-only objects with their next ID.
 module test.plugin_carry
 
 import java.uuid.{Uuid}
+import plugin.abi_v1.{VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_HOLOGRAM}
 import plugin.carry.{Carried, VERSION, rebase}
 import plugin.services.{Delivery, Firing, Follows, Message, Place, Post, PostSnapshot, Randoms, Scheduled, Scheduler, SchedulerSnapshot, Target}
 import plugin.storage.{Owner, SessionRecord}
+import plugin.virtual.{FakeBlock, Live, MAX_BLOCKS, MAX_OBJECTS, MAX_SEEN, Spec}
 
 fn check(okay: bool, why: String) {
     if not okay {
@@ -83,7 +86,7 @@ fn pending() {
     c.due = [Firing { plugin: "live", id: 2, follows: Follows.Player(Uuid.new(1, 2)), callback: 7, captures: [9] }]
     let bytes = c.encode()
     let back = Carried.decode(bytes.copy())!
-    check(bytes[0] == VERSION and back.encode() == bytes and back.due == c.due, "pending work round trip")
+    check(bytes[0] == 2 and back.encode() == bytes and back.due == c.due, "pending work round trip")
     var resumed = Randoms.new(-7)
     resumed.resume(back.streams, ["live"])
     check(resumed.snapshot().len() == 2, "removed plugin forgotten")
@@ -97,6 +100,66 @@ fn pending() {
     check(refused(c.encode()), "duplicate stream")
     c.streams = [(String("live\u{0}global"), [0; 4])]
     check(refused(c.encode()), "zero state")
+}
+
+// Packet-only objects (CAL-2074): carried with the next ID, in a version 3 section that only a
+// server that made one writes; IDs given twice, past the next one or of an unbuilt kind refused.
+fn virtuals() {
+    let steve = Uuid.new(1, 2)
+    var c = every_kind()
+    c.virtual_next = 4
+    let spec = Spec { world: "minecraft:overworld", blocks: [FakeBlock { x: 1, y: -64, z: -3, state: 7 }, FakeBlock { x: 2, y: 319, z: 9, state: 0 }] }
+    c.virtuals = [(1u64, Live { plugin: "live", kind: VIRTUAL_KIND_FAKE_BLOCK, spec: spec.copy(), viewers: [steve] }), (3u64, Live { plugin: "else", kind: VIRTUAL_KIND_FAKE_BLOCK, spec: Spec { world: "minecraft:the_nether", blocks: [] }, viewers: [] })]
+    let bytes = c.encode()
+    check(bytes[0] == VERSION and VERSION == 3, "objects write version three")
+    let back = Carried.decode(bytes.copy())!
+    check(back.encode() == bytes and back.virtual_next == 4 and back.virtuals == c.virtuals, "objects round trip")
+
+    // Every object destroyed still carries the next ID, so a stored handle stays stale.
+    var spent = every_kind()
+    spent.virtual_next = 9
+    check(spent.encode()[0] == 3 and Carried.decode(spent.encode())!.virtual_next == 9, "the next ID alone")
+    check(every_kind().encode()[0] == 1, "no object, no section")
+
+    var twice = c.copy()
+    twice.virtuals.push(twice.virtuals[0].copy())
+    check(refused(twice.encode()), "an ID twice")
+    var ahead = c.copy()
+    ahead.virtual_next = 3
+    check(refused(ahead.encode()), "an ID past the next")
+    var unbuilt = c.copy()
+    unbuilt.virtuals[1].1.kind = VIRTUAL_KIND_HOLOGRAM
+    check(refused(unbuilt.encode()), "an unbuilt kind")
+    var far = c.copy()
+    far.virtuals[0].1.spec.blocks[0].x = 30000000
+    check(refused(far.encode()), "a block past the world's edge")
+    var doubled = c.copy()
+    doubled.virtuals[0].1.spec.blocks[1] = doubled.virtuals[0].1.spec.blocks[0]
+    check(refused(doubled.encode()), "a position twice in one object")
+    var nameless = c.copy()
+    nameless.virtuals[0].1.spec.world = "Overworld"
+    check(refused(nameless.encode()), "a world no call could name")
+    var seen_twice = c.copy()
+    seen_twice.virtuals[0].1.viewers.push(steve)
+    check(refused(seen_twice.encode()), "a player shown one object twice")
+    // Past a plugin's objects or a player's fake blocks, as nested calls can go, what's over is let go.
+    var hoard = every_kind()
+    hoard.virtual_next = u64(MAX_OBJECTS) + 2
+    for id in 1..u64(MAX_OBJECTS) + 2 { hoard.virtuals.push((id, Live { plugin: "live", kind: VIRTUAL_KIND_FAKE_BLOCK, spec: Spec { world: "minecraft:overworld", blocks: [] }, viewers: [] })) }
+    let trimmed = Carried.decode(hoard.encode())!
+    check(trimmed.virtuals.len() == MAX_OBJECTS and trimmed.virtual_next == hoard.virtual_next, "more objects than a plugin may have weren't trimmed")
+    check(trimmed.trimmed.len() == 1 and trimmed.trimmed[0].0 == u64(MAX_OBJECTS) + 1, "the object let go isn't kept to resend its real blocks")
+    var full = every_kind()
+    full.virtual_next = u64(MAX_SEEN / MAX_BLOCKS) + 2
+    for id in 1..u64(MAX_SEEN / MAX_BLOCKS) + 2 {
+        var blocks = List<FakeBlock>()
+        for i in 0..MAX_BLOCKS { blocks.push(FakeBlock { x: i32.wrap(i), y: i32.wrap(id), z: 0, state: 1 }) }
+        full.virtuals.push((id, Live { plugin: "live", kind: VIRTUAL_KIND_FAKE_BLOCK, spec: Spec { world: "minecraft:overworld", blocks: blocks }, viewers: [steve] }))
+    }
+    let fewer = Carried.decode(full.encode())!
+    let last = fewer.virtuals.len() - 1
+    check(fewer.virtuals.len() == MAX_SEEN / MAX_BLOCKS + 1 and fewer.virtuals[0].1.viewers == [steve] and fewer.virtuals[last].1.viewers.is_empty(), "more fake blocks than a player may be shown weren't trimmed")
+    check(fewer.trimmed.len() == 1 and fewer.trimmed[0].0 == fewer.virtuals[last].0 and fewer.trimmed[0].1.viewers == [steve], "a player let go of an object isn't sent its real blocks")
 }
 
 fn refused(bytes: own List<u8>) -> bool {
@@ -153,6 +216,7 @@ fn post_carry() {
 
 pub fn main() {
     pending()
+    virtuals()
     round_trip()
     rebasing()
     folding()

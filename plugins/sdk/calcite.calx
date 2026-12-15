@@ -20,7 +20,7 @@ pub const ABI_VERSION: u32 = 0x10000
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 153
+pub const FN_COUNT: u32 = 158
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 52
 /// How many providers the ABI defines.
@@ -44,7 +44,7 @@ pub const STATUS_UNSUPPORTED: i32 = -4
 pub const STATUS_WRONG_SCOPE: i32 = -5
 /// The function isn't valid at this point: it's only valid while the plugin loads, before the world
 /// does, and the load has finished; or it changes something and the call only reads, as `mob_ai`'s
-/// `sense` does.
+/// `sense` does; or it hands a provider's call on outside that call, or a second time in one.
 pub const STATUS_WRONG_PHASE: i32 = -6
 /// The plugin wasn't granted the capability the function needs.
 pub const STATUS_MISSING_CAPABILITY: i32 = -7
@@ -76,8 +76,8 @@ pub const STATUS_IO_ERROR: i32 = -17
 pub const STATUS_PENDING: i32 = -18
 /// The host failed in a way the plugin can't fix. The host logs the details.
 pub const STATUS_INTERNAL: i32 = -19
-/// The service a `service_call` reached panicked, trapped, ran past its own budget or answered over
-/// 1 MiB. Nothing it did stands.
+/// The service a `service_call` reached, or the provider `provider_call_next` reached, panicked,
+/// trapped, ran past its own budget or answered over 1 MiB. Nothing it did stands.
 pub const STATUS_SERVICE_FAILED: i32 = -20
 
 /// The `region` scope's value in a context token. A region's tick: events, player commands, tasks
@@ -116,7 +116,8 @@ pub const FEATURE_CUSTOM_REGISTRIES: u32 = 3
 pub const FEATURE_PROVIDERS: u32 = 4
 /// The `virtual` feature's bit, for `has_feature`. Packet-only objects shown to chosen players:
 /// fake blocks and entities, holograms, boss bars, scoreboards, tab lists, dialogs, cameras, world
-/// borders and virtual containers.
+/// borders and virtual containers. Fake blocks are built; `virtual_create` returns `unsupported`
+/// for the other kinds, and `inventory_open_virtual` returns it too.
 pub const FEATURE_VIRTUAL: u32 = 5
 /// The `async_io` feature's bit, for `has_feature`. Off-tick HTTP, files in the plugin's folder, a
 /// per-plugin SQLite database and sockets, whose results enter the tick as recorded inputs (D21).
@@ -131,11 +132,14 @@ pub const FEATURE_MODDED_CLIENTS: u32 = 8
 /// across native and WASM plugins.
 pub const FEATURE_SERVICES: u32 = 9
 /// The `plugin_events` feature's bit, for `has_feature`. Events one plugin defines and fires, which
-/// other plugins subscribe to. No host offers it yet: `has_feature` reports it absent and
-/// `event_define` and `event_fire` return `unsupported`.
+/// other plugins subscribe to. Native and WebAssembly plugins have it; a plugin on another runtime
+/// doesn't.
 pub const FEATURE_PLUGIN_EVENTS: u32 = 10
+/// The `management_rpc` feature's bit, for `has_feature`. Methods a plugin adds to the management
+/// server's JSON-RPC API.
+pub const FEATURE_MANAGEMENT_RPC: u32 = 11
 /// Every feature this version of the ABI defines, as a bit set.
-pub const FEATURES_ALL: u64 = 0x7ff
+pub const FEATURES_ALL: u64 = 0xfff
 
 /// The `events` capability's bit. Subscribe to events and change their outcome.
 pub const CAP_EVENTS: u32 = 0
@@ -176,11 +180,15 @@ pub const CAP_RAW_PACKETS: u32 = 15
 /// The `auth` capability's bit. Decide logins as the authentication provider.
 pub const CAP_AUTH: u32 = 16
 /// The `modded_clients` capability's bit. Register custom payload channels and configuration tasks,
-/// send custom payloads, and remap registry IDs per connection.
+/// send custom payloads, remap registry IDs per connection, and register items with no `base`,
+/// which only a modded client shows.
 pub const CAP_MODDED_CLIENTS: u32 = 17
 /// The `session_op` capability's bit. Override online players' operator levels until disconnect.
 /// Requires an explicit grant, even for trusted plugins.
 pub const CAP_SESSION_OP: u32 = 18
+/// The `management_rpc` capability's bit. Register methods on the management server's JSON-RPC API,
+/// which its clients call with the management secret.
+pub const CAP_MANAGEMENT_RPC: u32 = 19
 /// The capabilities granted on request, without the operator, as a bit set.
 pub const CAPS_GRANTED: u64 = 0x1ff
 
@@ -221,6 +229,8 @@ pub const HANDLE_SUBSCRIPTION: u32 = 14
 pub const HANDLE_PROVIDER: u32 = 15
 /// The `command` handle kind. A registered command.
 pub const HANDLE_COMMAND: u32 = 16
+/// The `rpc_method` handle kind. A method registered on the management server's JSON-RPC API.
+pub const HANDLE_RPC_METHOD: u32 = 17
 
 /// `LogLevel.trace`: Detail for tracing a problem.
 pub const LOG_LEVEL_TRACE: u32 = 0
@@ -433,8 +443,8 @@ pub const CALL_KIND_COMMAND: u32 = 1
 pub const CALL_KIND_TASK: u32 = 2
 /// `CallKind.message`: A message arrived. The target is its channel and the input its payload.
 pub const CALL_KIND_MESSAGE: u32 = 3
-/// `CallKind.provider`: A provider operation. The target is the provider handle; the operation and
-/// input are as the provider's op says.
+/// `CallKind.provider`: A provider operation. The target is the provider handle, or for `mob_ai`'s
+/// `goal` op the handle `goal_add` gave; the operation and input are as the provider's op says.
 pub const CALL_KIND_PROVIDER: u32 = 4
 /// `CallKind.service`: Another plugin called an exported service. The target is the service handle.
 /// The input is the function index as a little-endian u32, the calling plugin's ID as a length byte
@@ -454,6 +464,26 @@ pub const CALL_KIND_CONFIG_TASK: u32 = 8
 /// `CallKind.reload`: The plugin was reloaded live, after its new version's `calcite_v1_on_load`
 /// succeeded and it took over. The target is 0 and the input the version it replaced, as UTF-8.
 pub const CALL_KIND_RELOAD: u32 = 9
+/// `CallKind.rpc`: A management server client called a method registered with `rpc_register`. The
+/// target is the method handle and the input the request's `params` as JSON text, empty when it has
+/// none. The result, set with `invocation_output`, is JSON text, and none answers `null`. A
+/// negative status answers error -32603, with the output text, at most 1 KiB, as its `data`, and
+/// isn't a fault, as a service's failure isn't; a panic or a budget stop answers it with no `data`.
+pub const CALL_KIND_RPC: u32 = 10
+/// `GoalSelector.goals`: Its goals, `goalSelector`.
+pub const GOAL_SELECTOR_GOALS: u32 = 0
+/// `GoalSelector.targets`: Its target goals, `targetSelector`.
+pub const GOAL_SELECTOR_TARGETS: u32 = 1
+/// `GoalPhase.can_use`: Whether it can start, `canUse`.
+pub const GOAL_PHASE_CAN_USE: u32 = 0
+/// `GoalPhase.can_continue`: Whether it can go on running, `canContinueToUse`.
+pub const GOAL_PHASE_CAN_CONTINUE: u32 = 1
+/// `GoalPhase.start`: It starts, `start`.
+pub const GOAL_PHASE_START: u32 = 2
+/// `GoalPhase.stop`: It stops, `stop`.
+pub const GOAL_PHASE_STOP: u32 = 3
+/// `GoalPhase.tick`: It runs this tick, `tick`.
+pub const GOAL_PHASE_TICK: u32 = 4
 /// `MoveCause.walk`: The player's own movement.
 pub const MOVE_CAUSE_WALK: u32 = 0
 /// `MoveCause.teleport`: A teleport.
@@ -689,7 +719,7 @@ pub const PROVIDER_CHUNK_STORAGE_OP_FLUSH: u32 = 2
 /// `act` in place of its goals each tick; vanilla still moves it, steers its vehicle and runs its
 /// sensing. Wraps, `*`, types that aren't mobs and brain-driven types such as villagers and piglins
 /// return `unsupported`. `[mob_ai]` in `plugins/overrides.toml` picks among plugins claiming one
-/// type.
+/// type. `goal` runs the goals plugins add to a type's own with `goal_add`, without a claim.
 pub const PROVIDER_MOB_AI: u32 = 2
 /// The `mob_ai` provider's `sense` op. Reads the world without changing it, before any entity moves
 /// this tick, for every claimed mob in the region in tick order. May run on several threads at
@@ -711,6 +741,21 @@ pub const PROVIDER_MOB_AI_OP_SENSE: u32 = 0
 /// players or send payloads return `wrong_phase`. A mob whose `sense` failed, was skipped or gave
 /// more than 4 KiB, or that died after it, gets no `act` and no orders this tick.
 pub const PROVIDER_MOB_AI_OP_ACT: u32 = 1
+/// The `mob_ai` provider's `goal` op. Runs a goal that `goal_add` added, for one mob, as its goal
+/// selector asks it, on the tick thread in the middle of the mob's turn. The target is the goal's
+/// handle. `can_use` and `can_continue` only read, as `sense` does: functions that change something
+/// return `wrong_phase`. `start`, `stop` and `tick` steer the mob with `mob_navigate`, `mob_stop`,
+/// `mob_look_at`, `entity_set_velocity`, `mob_set_target` and `mob_attack`, which apply as the call
+/// returns, only the last of each kind; `entity_damage`, `entity_heal`, `entity_add_effect` and
+/// `entity_remove_effect` return `wrong_phase`. `block_get`, `blocks_read` and `world_top_y` read
+/// the blocks as they are then, and `entities_in_box` and other mobs' handles see the mobs as they
+/// were before any entity moved this tick. A call that faults, runs out of time or returns an error
+/// answers no in `can_use` and `can_continue` and does nothing in the other phases; a `stop` that
+/// doesn't run drops the mob's path and target where the goal holds those controls. A disabled
+/// plugin's goals are asked nothing and answer no until they're taken out at the next tick. A type
+/// whose AI a plugin's `mob_ai` replaces runs no goals, plugin goals included. Functions that
+/// change players or send payloads return `wrong_phase`.
+pub const PROVIDER_MOB_AI_OP_GOAL: u32 = 2
 /// The `pathfinding` provider. Path searches and node costs for mobs.
 pub const PROVIDER_PATHFINDING: u32 = 3
 /// The `pathfinding` provider's `find_path` op. Finds a path.
@@ -957,6 +1002,13 @@ pub struct Provider {
 
 /// A registered command. A `command` handle, which can be stored and sent.
 pub struct Command {
+    /// The handle's bits.
+    pub raw: u64
+}
+
+/// A method registered on the management server's JSON-RPC API. A `rpc_method` handle, which can be
+/// stored and sent.
+pub struct RpcMethod {
     /// The handle's bits.
     pub raw: u64
 }
@@ -2468,11 +2520,13 @@ fn do_event_define(token: u64, name: String, schema: List<u8>) -> u32 ! AbiError
     return out
 }
 
-fn do_event_fire(token: u64, event: u32, payload: List<u8>) ! AbiError {
-    let status = abi.event_fire(token, event, payload)
+fn do_event_fire(token: u64, event: u32, payload: List<u8>) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.event_fire(token, event, payload, mut out)
     if status < 0 {
         fail AbiError { code: status }
     }
+    return out
 }
 
 fn do_command_register(token: u64, spec: List<u8>) -> Command ! AbiError {
@@ -3058,6 +3112,47 @@ fn do_entity_remove_effect(token: u64, entity: Entity, effect: RegistryEntry) ! 
     }
 }
 
+fn do_goal_remove(token: u64, target: String, selector: u32, goal: String, priority: i32) ! AbiError {
+    let status = abi.goal_remove(token, target, selector, goal, priority)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_goal_move(token: u64, target: String, selector: u32, goal: String, priority: i32, to: i32) ! AbiError {
+    let status = abi.goal_move(token, target, selector, goal, priority, to)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_goal_add(token: u64, target: String, selector: u32, priority: i32, flags: u32, every_tick: bool) -> Provider ! AbiError {
+    var out: u64 = 0
+    let status = abi.goal_add(token, target, selector, priority, flags, every_tick, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return Provider { raw: out }
+}
+
+fn do_event_lookup(token: u64, plugin: String, name: String) -> u32 ! AbiError {
+    var out: u32 = 0
+    let status = abi.event_lookup(token, plugin, name, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_rpc_register(token: u64, name: String, description: String) -> RpcMethod ! AbiError {
+    var out: u64 = 0
+    let status = abi.rpc_register(token, name, description, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return RpcMethod { raw: out }
+}
+
 impl RegionCtx {
     /// The host's ABI version. A plugin built against a later minor version checks features before
     /// using functions added since.
@@ -3294,9 +3389,10 @@ impl RegionCtx {
         try do_entity_teleport(self.token, entity, to)
     }
 
-    /// Sets an entity's velocity. Served in `mob_ai`'s `act` for the acting mob, applied with its
-    /// other orders before it moves. Returns `wrong_phase` in `sense`, `denied` for another entity
-    /// and `unsupported` elsewhere.
+    /// Sets an entity's velocity. Served in `mob_ai`'s `act`, and a goal's `start`, `stop` and
+    /// `tick`, for the acting mob, applied with its other orders before it moves. Returns
+    /// `wrong_phase` in `sense`, `can_use` and `can_continue`, `denied` for another entity and
+    /// `unsupported` elsewhere.
     pub fn entity_set_velocity(self, entity: Entity, velocity: Vec3) ! AbiError {
         try do_entity_set_velocity(self.token, entity, velocity)
     }
@@ -3305,22 +3401,22 @@ impl RegionCtx {
     /// `mob_ai`'s `act` for the acting mob, applied as the call returns, as `/damage` deals it. No
     /// player is credited with the damage, so an attacker that is a player, or a tame animal or
     /// horse with an owner, returns `bad_argument`. A mob a player hurt in the last 100 ticks still
-    /// counts as that player's kill, as with `/damage` in vanilla. Returns `wrong_phase` in
-    /// `sense`, `denied` for another entity and `unsupported` elsewhere.
+    /// counts as that player's kill, as with `/damage` in vanilla. Returns `wrong_phase` in `sense`
+    /// and in `goal`, `denied` for another entity and `unsupported` elsewhere.
     pub fn entity_damage(self, entity: Entity, amount: f32, source: RegistryEntry, attacker: Entity?) ! AbiError {
         try do_entity_damage(self.token, entity, amount, source, attacker)
     }
 
     /// Heals a living entity, capped at its maximum health. Served in `mob_ai`'s `act` for the
-    /// acting mob, applied as the call returns. Returns `wrong_phase` in `sense`, `denied` for
-    /// another entity and `unsupported` elsewhere.
+    /// acting mob, applied as the call returns. Returns `wrong_phase` in `sense` and in `goal`,
+    /// `denied` for another entity and `unsupported` elsewhere.
     pub fn entity_heal(self, entity: Entity, amount: f32) ! AbiError {
         try do_entity_heal(self.token, entity, amount)
     }
 
     /// Gives a living entity a mob effect. Served in `mob_ai`'s `act` for the acting mob, applied
-    /// as the call returns, as `/effect give` gives it. Returns `wrong_phase` in `sense`, `denied`
-    /// for another entity and `unsupported` elsewhere.
+    /// as the call returns, as `/effect give` gives it. Returns `wrong_phase` in `sense` and in
+    /// `goal`, `denied` for another entity and `unsupported` elsewhere.
     pub fn entity_add_effect(self, entity: Entity, effect: RegistryEntry, duration: i32, amplifier: i32, flags: u32) ! AbiError {
         try do_entity_add_effect(self.token, entity, effect, duration, amplifier, flags)
     }
@@ -3336,8 +3432,8 @@ impl RegionCtx {
     }
 
     /// Snapshots of every entity whose position is in a box, in one call. Served in `mob_ai` calls:
-    /// players first, then mobs in tick order, as they were when the tick's `sense` calls began.
-    /// Elsewhere it returns `unsupported`.
+    /// players first, then mobs in tick order, as they were before any entity moved this tick, when
+    /// the `sense` calls began. Elsewhere it returns `unsupported`.
     pub fn entities_in_box(self, world: World, box: BlockBox) -> List<EntitySnapshot> ! AbiError {
         return try do_entities_in_box(self.token, world, box)
     }
@@ -3373,11 +3469,11 @@ impl RegionCtx {
     }
 
     /// The block state at a position. Served in `mob_ai` calls, from the world as it is while the
-    /// call runs: in `sense` as it is before any entity moves this tick, and in `act` as it is when
-    /// the mob's turn begins, with what the turns before it changed. Above and below the world it's
-    /// `minecraft:void_air`, as in vanilla. Returns `out_of_region` for another world or a position
-    /// outside the calling region, `not_found` where its chunk isn't fully loaded, and
-    /// `unsupported` outside `mob_ai`.
+    /// call runs: in `sense` as it is before any entity moves this tick, in `act` as it is when the
+    /// mob's turn begins, with what the turns before it changed, and in `goal` as it is at that
+    /// point of the mob's turn. Above and below the world it's `minecraft:void_air`, as in vanilla.
+    /// Returns `out_of_region` for another world or a position outside the calling region,
+    /// `not_found` where its chunk isn't fully loaded, and `unsupported` outside `mob_ai`.
     pub fn block_get(self, world: World, pos: BlockPos) -> u32 ! AbiError {
         return try do_block_get(self.token, world, pos)
     }
@@ -3476,16 +3572,26 @@ impl RegionCtx {
         return try do_event_cancelled(self.token)
     }
 
-    /// Changes one of the current event's mutable fields, which later handlers see. Returns
-    /// `denied` in an `observe` handler, or for a field that can't be changed any more, such as a
-    /// `block_break`'s `drops` once some have spawned.
+    /// Changes one of the current event's mutable fields, which later handlers see, and for a
+    /// plugin event its firer too. Returns `denied` in an `observe` handler, for a plugin event's
+    /// read-only field, or for a field that can't be changed any more, such as a `block_break`'s
+    /// `drops` once some have spawned. For a plugin event, returns `not_found` for a field its
+    /// schema doesn't name and `bad_argument` for a value whose NBT tag differs from the field's.
     pub fn event_set_field(self, field: String, value: List<u8>) ! AbiError {
         try do_event_set_field(self.token, field, value)
     }
 
-    /// Fires a plugin event the plugin defined, running its subscribers in this scope.
-    pub fn event_fire(self, event: u32, payload: List<u8>) ! AbiError {
-        try do_event_fire(self.token, event, payload)
+    /// Fires a plugin event the plugin defined, running its subscribers in this scope before it
+    /// returns, in the order and with the cancelling built-in events have. Each handler runs as a
+    /// service call does: capped at the firer's time left, at most 4 calls deep counting service
+    /// calls and fires, and kept only if the firer's call succeeds. A handler refused for time, or
+    /// whose plugin is in the chain already, is skipped. Returns `denied` for another plugin's
+    /// event and in a `mob_ai` call, `on_unload` or a permission provider's call, `not_found` for
+    /// an unknown one, `bad_argument` for a payload without exactly the schema's fields, by name,
+    /// each once and in its shortest form, or with a raw zero byte in a string, whether or not
+    /// anyone subscribes, and `wrong_phase` in `on_load`. The fields' types aren't checked.
+    pub fn event_fire(self, event: u32, payload: List<u8>) -> List<u8> ! AbiError {
+        return try do_event_fire(self.token, event, payload)
     }
 
     /// Replies to the sender of the current command.
@@ -3554,12 +3660,13 @@ impl RegionCtx {
     }
 
     /// Runs the next provider in the chain for the current operation: another plugin's wrap, a
-    /// replacement, or vanilla's.
+    /// replacement, or vanilla's. Once per operation.
     pub fn provider_call_next(self, provider: Provider, input: List<u8>) -> List<u8> ! AbiError {
         return try do_provider_call_next(self.token, provider, input)
     }
 
-    /// Runs vanilla's implementation of the current operation, skipping the rest of the chain.
+    /// Runs vanilla's implementation of the current operation, skipping the rest of the chain. Once
+    /// per operation.
     pub fn provider_call_vanilla(self, provider: Provider, input: List<u8>) -> List<u8> ! AbiError {
         return try do_provider_call_vanilla(self.token, provider, input)
     }
@@ -3712,57 +3819,62 @@ impl RegionCtx {
         try do_player_set_abilities(self.token, player, abilities)
     }
 
-    /// Orders the acting mob in `mob_ai`'s `act` to walk to a point, as a goal's `moveTo` does: its
-    /// navigation finds the path and moves it. Returns `wrong_phase` in `sense` and `denied`
-    /// elsewhere or for another mob.
+    /// Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to walk to
+    /// a point, as a goal's `moveTo` does: its navigation finds the path and moves it. Returns
+    /// `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for
+    /// another mob.
     pub fn mob_navigate(self, entity: Entity, to: Vec3, speed: f64) ! AbiError {
         try do_mob_navigate(self.token, entity, to, speed)
     }
 
-    /// Orders the acting mob in `mob_ai`'s `act` to drop its path. Returns `wrong_phase` in `sense`
-    /// and `denied` elsewhere or for another mob.
+    /// Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to drop
+    /// its path. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied`
+    /// elsewhere or for another mob.
     pub fn mob_stop(self, entity: Entity) ! AbiError {
         try do_mob_stop(self.token, entity)
     }
 
-    /// Orders the acting mob in `mob_ai`'s `act` to turn its head toward a point at its usual
-    /// speed. Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
+    /// Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to turn
+    /// its head toward a point at its usual speed. Returns `wrong_phase` in `sense`, `can_use` and
+    /// `can_continue`, and `denied` elsewhere or for another mob.
     pub fn mob_look_at(self, entity: Entity, at: Vec3) ! AbiError {
         try do_mob_look_at(self.token, entity, at)
     }
 
-    /// Orders the acting mob in `mob_ai`'s `act` to take up a target, as a target goal does, or to
-    /// drop the one it has. A target it can't attack leaves it with none: a dead entity, a player
-    /// in creative or spectator mode, a ghast, one an iron golem won't attack, or a tame mob's
-    /// owner. A mob with an owner takes up only what a tame wolf would for its owner: not its
-    /// owner, a creeper, a ghast, a tame wolf with the same owner, any other tame animal or tamed
-    /// horse, or a player its owner can't harm, and no player while its owner is offline. A target
-    /// it may not take still returns `ok`, and leaves it with no target. A creeper ordered to take
-    /// a goat keeps the target it had, as in vanilla. Returns `wrong_phase` in `sense` and `denied`
-    /// elsewhere or for another mob.
+    /// Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to take up
+    /// a target, as a target goal does, or to drop the one it has. A target it can't attack leaves
+    /// it with none: a dead entity, a player in creative or spectator mode, a ghast, one an iron
+    /// golem won't attack, or a tame mob's owner. A mob with an owner takes up only what a tame
+    /// wolf would for its owner: not its owner, a creeper, a ghast, a tame wolf with the same
+    /// owner, any other tame animal or tamed horse, or a player its owner can't harm, and no player
+    /// while its owner is offline. A target it may not take still returns `ok`, and leaves it with
+    /// no target. A creeper ordered to take a goat keeps the target it had, as in vanilla. Returns
+    /// `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for
+    /// another mob.
     pub fn mob_set_target(self, entity: Entity, target: Entity?) ! AbiError {
         try do_mob_set_target(self.token, entity, target)
     }
 
-    /// Orders the acting mob in `mob_ai`'s `act` to hit an entity, as a melee goal does: when it
-    /// thinks, if the entity is within its reach and in its sight, it swings and deals its attack.
-    /// An entity `mob_set_target` would leave it without, such as a dead one or a player in
-    /// creative mode, isn't hit, nor is one out of reach or sight, and the call still returns `ok`.
-    /// Nothing paces the hits, so the plugin sets the cooldown. A mob with an owner hits only what
-    /// `mob_set_target` would let it take up, and a tame wolf whose type a plugin claims gives its
-    /// owner nothing for what it deals. A mob with an attack damage but no melee attack in vanilla,
-    /// such as a guardian, an evoker, an illusioner, a witch, a wither, a parrot or a rabbit,
-    /// strikes for that damage, and a slime or magma cube for its size; a creeper swings and deals
-    /// nothing. Returns `unsupported` for a mob whose type has no attack damage, such as a cow or a
-    /// horse, and for a tiny slime, which hurts nothing, `wrong_phase` in `sense` and `denied`
-    /// elsewhere or for another mob.
+    /// Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to hit an
+    /// entity, as a melee goal does: when it thinks, if the entity is within its reach and in its
+    /// sight, it swings and deals its attack. An entity `mob_set_target` would leave it without,
+    /// such as a dead one or a player in creative mode, isn't hit, nor is one out of reach or
+    /// sight, and the call still returns `ok`. Nothing paces the hits, so the plugin sets the
+    /// cooldown. A mob with an owner hits only what `mob_set_target` would let it take up, and a
+    /// tame wolf whose type a plugin claims gives its owner nothing for what it deals. A mob with
+    /// an attack damage but no melee attack in vanilla, such as a guardian, an evoker, an
+    /// illusioner, a witch, a wither, a parrot or a rabbit, strikes for that damage, and a slime or
+    /// magma cube for its size; a creeper swings and deals nothing. Returns `unsupported` for a mob
+    /// whose type has no attack damage, such as a cow or a horse, and for a tiny slime, which hurts
+    /// nothing, `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or
+    /// for another mob.
     pub fn mob_attack(self, entity: Entity, target: Entity) ! AbiError {
         try do_mob_attack(self.token, entity, target)
     }
 
     /// Takes a mob effect off a living entity. Served in `mob_ai`'s `act` for the acting mob,
-    /// applied as the call returns. Returns `wrong_phase` in `sense`, `denied` for another entity
-    /// and `unsupported` elsewhere.
+    /// applied as the call returns. Returns `wrong_phase` in `sense` and in `goal`, `denied` for
+    /// another entity and `unsupported` elsewhere.
     pub fn entity_remove_effect(self, entity: Entity, effect: RegistryEntry) ! AbiError {
         try do_entity_remove_effect(self.token, entity, effect)
     }
@@ -3976,21 +4088,35 @@ impl GlobalCtx {
         return try do_event_cancelled(self.token)
     }
 
-    /// Changes one of the current event's mutable fields, which later handlers see. Returns
-    /// `denied` in an `observe` handler, or for a field that can't be changed any more, such as a
-    /// `block_break`'s `drops` once some have spawned.
+    /// Changes one of the current event's mutable fields, which later handlers see, and for a
+    /// plugin event its firer too. Returns `denied` in an `observe` handler, for a plugin event's
+    /// read-only field, or for a field that can't be changed any more, such as a `block_break`'s
+    /// `drops` once some have spawned. For a plugin event, returns `not_found` for a field its
+    /// schema doesn't name and `bad_argument` for a value whose NBT tag differs from the field's.
     pub fn event_set_field(self, field: String, value: List<u8>) ! AbiError {
         try do_event_set_field(self.token, field, value)
     }
 
-    /// Defines a plugin event other plugins can subscribe to.
+    /// Defines a plugin event other plugins can subscribe to. An event keeps its ID across the
+    /// plugin's live reloads: a new version that defines it again may add fields, and one that
+    /// drops a field or changes a field's type or whether it's mutable isn't reloaded. Returns
+    /// `bad_argument` for a bad name or schema, `conflict` for a name the plugin already defined in
+    /// this load and `budget_exceeded` past 256 events a plugin defined in this run.
     pub fn event_define(self, name: String, schema: List<u8>) -> u32 ! AbiError {
         return try do_event_define(self.token, name, schema)
     }
 
-    /// Fires a plugin event the plugin defined, running its subscribers in this scope.
-    pub fn event_fire(self, event: u32, payload: List<u8>) ! AbiError {
-        try do_event_fire(self.token, event, payload)
+    /// Fires a plugin event the plugin defined, running its subscribers in this scope before it
+    /// returns, in the order and with the cancelling built-in events have. Each handler runs as a
+    /// service call does: capped at the firer's time left, at most 4 calls deep counting service
+    /// calls and fires, and kept only if the firer's call succeeds. A handler refused for time, or
+    /// whose plugin is in the chain already, is skipped. Returns `denied` for another plugin's
+    /// event and in a `mob_ai` call, `on_unload` or a permission provider's call, `not_found` for
+    /// an unknown one, `bad_argument` for a payload without exactly the schema's fields, by name,
+    /// each once and in its shortest form, or with a raw zero byte in a string, whether or not
+    /// anyone subscribes, and `wrong_phase` in `on_load`. The fields' types aren't checked.
+    pub fn event_fire(self, event: u32, payload: List<u8>) -> List<u8> ! AbiError {
+        return try do_event_fire(self.token, event, payload)
     }
 
     /// Registers a command tree. The host sends it to clients inside vanilla's tree, filtered by
@@ -4102,12 +4228,13 @@ impl GlobalCtx {
     }
 
     /// Runs the next provider in the chain for the current operation: another plugin's wrap, a
-    /// replacement, or vanilla's.
+    /// replacement, or vanilla's. Once per operation.
     pub fn provider_call_next(self, provider: Provider, input: List<u8>) -> List<u8> ! AbiError {
         return try do_provider_call_next(self.token, provider, input)
     }
 
-    /// Runs vanilla's implementation of the current operation, skipping the rest of the chain.
+    /// Runs vanilla's implementation of the current operation, skipping the rest of the chain. Once
+    /// per operation.
     pub fn provider_call_vanilla(self, provider: Provider, input: List<u8>) -> List<u8> ! AbiError {
         return try do_provider_call_vanilla(self.token, provider, input)
     }
@@ -4246,6 +4373,62 @@ impl GlobalCtx {
     pub fn player_clear_op_level(self, player: Player) ! AbiError {
         try do_player_clear_op_level(self.token, player)
     }
+
+    /// Takes a goal out of a goal-driven mob type's goals or target goals, by its vanilla class
+    /// name, in every mob of the type: those made from now on, and those already loaded from the
+    /// next tick. The goal keeps its place but never starts, and one running stops at the mob's
+    /// next full goal tick through its own `stop`. A name no vanilla goal has returns `not_found`.
+    /// A name the type doesn't add, or adds only in some states, such as `BreakDoorGoal`, which a
+    /// zombie adds only when it can break doors, is accepted and applies wherever the type adds it,
+    /// including later, as a weapon or difficulty changes. An edit of a goal that an earlier edit
+    /// of this plugin or another enabled plugin already covers, at the same priority or with either
+    /// at -1, returns `conflict`. When the plugin is disabled, its mobs get the goal back at the
+    /// next tick. A brain-driven type, such as a villager, and a type that isn't a mob return
+    /// `unsupported`.
+    pub fn goal_remove(self, target: String, selector: u32, goal: String, priority: i32) ! AbiError {
+        try do_goal_remove(self.token, target, selector, goal, priority)
+    }
+
+    /// Gives a goal of a goal-driven mob type's goals or target goals another priority, by its
+    /// vanilla class name, in every mob of the type, as `goal_remove` applies. The goal keeps its
+    /// place in the order the type adds its goals, which is the order the selector asks them in, so
+    /// moving it onto a priority another goal holds puts it before or after that goal as the type
+    /// added them. As in vanilla, a goal only takes the controls of a running goal with a greater
+    /// priority number, so goals of equal priority don't replace each other. Names, conflicts and
+    /// the result of a disable are as for `goal_remove`.
+    pub fn goal_move(self, target: String, selector: u32, goal: String, priority: i32, to: i32) ! AbiError {
+        try do_goal_move(self.token, target, selector, goal, priority, to)
+    }
+
+    /// Adds a goal of the plugin's own to a goal-driven mob type's goals or target goals, after
+    /// those the type adds, in every mob of the type, as `goal_remove` applies. Its selector runs
+    /// it through `mob_ai`'s `goal` op, with the returned handle as the target; no `mob_ai` claim
+    /// is needed. Goals that several plugins add to one type come in load order. A type with a
+    /// plugin goal ticks on the server's thread only, never on worker threads, which costs a server
+    /// with many of its mobs some tick time. Removing or moving goals doesn't. When the plugin is
+    /// disabled, the goal is taken out of its mobs at the next tick without a `stop` call; a mob it
+    /// was running in drops its path and target where the goal held those controls. A brain-driven
+    /// type, such as a villager, and a type that isn't a mob return `unsupported`.
+    pub fn goal_add(self, target: String, selector: u32, priority: i32, flags: u32, every_tick: bool) -> Provider ! AbiError {
+        return try do_goal_add(self.token, target, selector, priority, flags, every_tick)
+    }
+
+    /// Finds another plugin's event by its name, to subscribe to with `event_subscribe`. The plugin
+    /// that defines it loads first where the caller depends on it, hard or soft. Returns
+    /// `not_found` where that plugin isn't loaded or defines no such event.
+    pub fn event_lookup(self, plugin: String, name: String) -> u32 ! AbiError {
+        return try do_event_lookup(self.token, plugin, name)
+    }
+
+    /// Registers a method on the management server's JSON-RPC API as `plugin:<id>/<name>`, `<id>`
+    /// being this plugin's ID. Its calls arrive as `rpc` calls in the global scope, on the server's
+    /// thread on the budget for clients, as a player's command does, and are recorded for
+    /// `--replay` with the requests. `rpc.discover` doesn't list it; `calcite:plugins` lists each
+    /// plugin's methods with their descriptions. The method is gone once the plugin is disabled or
+    /// unloaded, and a live reload's new version registers its own.
+    pub fn rpc_register(self, name: String, description: String) -> RpcMethod ! AbiError {
+        return try do_rpc_register(self.token, name, description)
+    }
 }
 
 impl WorldgenCtx {
@@ -4381,12 +4564,13 @@ impl WorldgenCtx {
     }
 
     /// Runs the next provider in the chain for the current operation: another plugin's wrap, a
-    /// replacement, or vanilla's.
+    /// replacement, or vanilla's. Once per operation.
     pub fn provider_call_next(self, provider: Provider, input: List<u8>) -> List<u8> ! AbiError {
         return try do_provider_call_next(self.token, provider, input)
     }
 
-    /// Runs vanilla's implementation of the current operation, skipping the rest of the chain.
+    /// Runs vanilla's implementation of the current operation, skipping the rest of the chain. Once
+    /// per operation.
     pub fn provider_call_vanilla(self, provider: Provider, input: List<u8>) -> List<u8> ! AbiError {
         return try do_provider_call_vanilla(self.token, provider, input)
     }
@@ -4623,9 +4807,11 @@ impl NetCtx {
         return try do_event_cancelled(self.token)
     }
 
-    /// Changes one of the current event's mutable fields, which later handlers see. Returns
-    /// `denied` in an `observe` handler, or for a field that can't be changed any more, such as a
-    /// `block_break`'s `drops` once some have spawned.
+    /// Changes one of the current event's mutable fields, which later handlers see, and for a
+    /// plugin event its firer too. Returns `denied` in an `observe` handler, for a plugin event's
+    /// read-only field, or for a field that can't be changed any more, such as a `block_break`'s
+    /// `drops` once some have spawned. For a plugin event, returns `not_found` for a field its
+    /// schema doesn't name and `bad_argument` for a value whose NBT tag differs from the field's.
     pub fn event_set_field(self, field: String, value: List<u8>) ! AbiError {
         try do_event_set_field(self.token, field, value)
     }
@@ -4647,12 +4833,13 @@ impl NetCtx {
     }
 
     /// Runs the next provider in the chain for the current operation: another plugin's wrap, a
-    /// replacement, or vanilla's.
+    /// replacement, or vanilla's. Once per operation.
     pub fn provider_call_next(self, provider: Provider, input: List<u8>) -> List<u8> ! AbiError {
         return try do_provider_call_next(self.token, provider, input)
     }
 
-    /// Runs vanilla's implementation of the current operation, skipping the rest of the chain.
+    /// Runs vanilla's implementation of the current operation, skipping the rest of the chain. Once
+    /// per operation.
     pub fn provider_call_vanilla(self, provider: Provider, input: List<u8>) -> List<u8> ! AbiError {
         return try do_provider_call_vanilla(self.token, provider, input)
     }

@@ -1,5 +1,6 @@
 // The plugin store's strings. Templates name their values in braces: fill('{n} matches', { n }).
 
+import type { EventType } from '@/lib/store/admin';
 import type { Badge, Capability, Target } from '@/lib/store/directory';
 
 export interface StoreDict {
@@ -101,6 +102,123 @@ export interface StoreDict {
 		noFullscreen: string;
 	};
 	units: { b: string; kb: string; mb: string };
+	admin: AdminDict;
+}
+
+/** The admin pages: reviews, webhooks and featured shelves. */
+export interface AdminDict {
+	title: string;
+	nav: string;
+	reviews: string;
+	webhooks: string;
+	featured: string;
+	refresh: string;
+	signIn: string;
+	notAdmin: string;
+	offline: string;
+	failed: string;
+	required: string;
+	optional: string;
+	yes: string;
+	no: string;
+	account: string;
+	providers: { github: string };
+	awaiting: string;
+	recent: string;
+	noPending: string;
+	noReleases: string;
+	states: { pending: string; approved: string; rejected: string };
+	original: string;
+	authors: string;
+	permission: string;
+	status: string;
+	notes: string;
+	reviewFeedback: string;
+	decidedBy: string;
+	decided: string;
+	official: string;
+	published: string;
+	revoked: string;
+	bundle: string;
+	size: string;
+	sha256: string;
+	route: string;
+	routes: { manual: string; byo_ci: string; verified_ci: string };
+	ci: {
+		heading: string;
+		repository: string;
+		owner: string;
+		commit: string;
+		workflow: string;
+		run: string;
+		verified: string;
+		workflowCommit: string;
+		event: string;
+		refType: string;
+		protected: string;
+	};
+	targets: string;
+	capabilities: string;
+	entry: string;
+	feedback: string;
+	approve: string;
+	reject: string;
+	approved: string;
+	rejected: string;
+	publish: string;
+	revoke: string;
+	confirmRevoke: string;
+	publishedNow: string;
+	revokedNow: string;
+	destinations: string;
+	noHooks: string;
+	pause: string;
+	resume: string;
+	paused: string;
+	rotate: string;
+	delete: string;
+	confirmDelete: string;
+	cancel: string;
+	addHook: string;
+	name: string;
+	namePlaceholder: string;
+	destination: string;
+	events: string;
+	saveHook: string;
+	pickEvent: string;
+	hookSaved: string;
+	hookDeleted: string;
+	secretRotated: string;
+	retried: string;
+	secret: string;
+	copy: string;
+	copied: string;
+	copyFailed: string;
+	deliveries: string;
+	noDeliveries: string;
+	connectionFailed: string;
+	queued: string;
+	attempt: string;
+	attempts: string;
+	retry: string;
+	activity: string;
+	noEvents: string;
+	types: Record<EventType, string>;
+	noShelves: string;
+	addShelf: string;
+	removeShelf: string;
+	shelfId: string;
+	ranked: string;
+	items: string;
+	itemPlaceholder: string;
+	add: string;
+	up: string;
+	down: string;
+	remove: string;
+	save: string;
+	shelvesSaved: string;
+	shelfN: string;
+	problems: { shelves: string; items: string; id: string; duplicateId: string; title: string; duplicateItem: string };
 }
 
 export const STORE_EN: StoreDict = {
@@ -253,6 +371,135 @@ export const STORE_EN: StoreDict = {
 		noFullscreen: 'Fullscreen unavailable',
 	},
 	units: { b: '{n} B', kb: '{n} KB', mb: '{n} MB' },
+	admin: {
+		title: 'Store admin',
+		nav: 'Store admin',
+		reviews: 'Reviews',
+		webhooks: 'Webhooks',
+		featured: 'Featured',
+		refresh: 'Refresh',
+		signIn: 'Sign in',
+		notAdmin: 'This account isn’t an admin.',
+		offline: 'Can’t reach the directory service.',
+		failed: 'Request failed.',
+		required: 'Required',
+		optional: 'Optional',
+		yes: 'Yes',
+		no: 'No',
+		account: '{provider} {id}',
+		providers: { github: 'GitHub' },
+		awaiting: 'Awaiting approval',
+		recent: 'Recent decisions',
+		noPending: 'No pending reviews',
+		noReleases: 'No releases',
+		states: { pending: 'Pending', approved: 'Approved', rejected: 'Rejected' },
+		original: 'Original mod',
+		authors: 'Authors',
+		permission: 'Permission',
+		status: 'Status',
+		notes: 'Inspection notes',
+		reviewFeedback: 'Review feedback',
+		decidedBy: 'Decided by',
+		decided: 'Decided',
+		official: 'Official',
+		published: 'Published',
+		revoked: 'Revoked',
+		bundle: 'Bundle details',
+		size: 'Size',
+		sha256: 'SHA-256',
+		route: 'Route',
+		routes: { manual: 'Manual upload', byo_ci: 'Own CI', verified_ci: 'Verified CI' },
+		ci: {
+			heading: 'CI source',
+			repository: 'Repository ID',
+			owner: 'Owner ID',
+			commit: 'Commit',
+			workflow: 'Workflow',
+			run: 'Run ID',
+			verified: 'Verified build',
+			workflowCommit: 'Workflow commit',
+			event: 'Event',
+			refType: 'Ref type',
+			protected: 'Protected ref',
+		},
+		targets: 'Targets',
+		capabilities: 'Capabilities',
+		entry: 'Draft entry',
+		feedback: 'Feedback',
+		approve: 'Approve',
+		reject: 'Reject',
+		approved: '{name} v{version} approved',
+		rejected: '{name} v{version} rejected',
+		publish: 'Publish',
+		revoke: 'Revoke',
+		confirmRevoke: 'Revoke for good',
+		publishedNow: '{name} v{version} published',
+		revokedNow: '{name} v{version} revoked',
+		destinations: 'Destinations',
+		noHooks: 'No webhooks',
+		pause: 'Pause',
+		resume: 'Resume',
+		paused: 'Paused',
+		rotate: 'Rotate secret',
+		delete: 'Delete',
+		confirmDelete: 'Delete and drop pending retries',
+		cancel: 'Cancel',
+		addHook: 'Add webhook',
+		name: 'Name',
+		namePlaceholder: 'Release notifications',
+		destination: 'Destination',
+		events: 'Events',
+		saveHook: 'Save webhook',
+		pickEvent: 'Select at least one event.',
+		hookSaved: 'Webhook saved',
+		hookDeleted: 'Webhook deleted',
+		secretRotated: 'Secret rotated',
+		retried: 'Delivery queued',
+		secret: 'Signing secret',
+		copy: 'Copy',
+		copied: 'Copied',
+		copyFailed: 'Copy failed',
+		deliveries: 'Deliveries',
+		noDeliveries: 'No deliveries',
+		connectionFailed: 'Connection failed',
+		queued: 'Queued',
+		attempt: '{n} attempt',
+		attempts: '{n} attempts',
+		retry: 'Retry',
+		activity: 'Activity',
+		noEvents: 'No events',
+		types: {
+			'project.created': 'Project created',
+			'project.updated': 'Listing changed',
+			'release.created': 'First release',
+			'release.updated': 'Release updated',
+			'review.requested': 'Approval required',
+			'review.approved': 'Approved',
+			'review.rejected': 'Rejected',
+		},
+		noShelves: 'No shelves',
+		addShelf: 'Add shelf',
+		removeShelf: 'Remove shelf',
+		shelfId: 'Shelf ID',
+		ranked: 'Ranked',
+		items: 'Plugin IDs',
+		itemPlaceholder: 'plugin-id',
+		add: 'Add',
+		up: 'Move {id} up',
+		down: 'Move {id} down',
+		remove: 'Remove {id}',
+		save: 'Save shelves',
+		shelvesSaved: 'Shelves saved',
+		shelfN: 'Shelf {n}',
+		problems: {
+			shelves: 'At most {n} shelves',
+			items: '{shelf}: 1 to {n} plugins',
+			id: '{shelf}: the ID takes lowercase letters, digits and hyphens, starts with a letter, and is at most {n} bytes',
+			duplicateId: 'Shelf ID {id} is used more than once',
+			title: '{shelf}: the {language} title needs 1 to {n} characters',
+			duplicateItem: '{shelf}: {item} is listed more than once',
+		},
+	},
 };
 
 /** A template with its {names} filled in. */

@@ -24,7 +24,7 @@ import server.users.{UserCache}
 import java.properties.{Properties}
 import plugin.abi_v1.{
     FN_COUNT, FN_PERMISSION_INVALIDATE, FN_SCRATCH_READ, HANDLE_SCRATCH, STATUS_BAD_HANDLE,
-    CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CAP_RAW_PACKETS, FN_CONFIG_TASK_FINISH, FN_HANDSHAKE_REPLACE, FN_PACKET_REPLACE, STATUS_WRONG_PHASE,
+    CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CAP_RAW_PACKETS, FN_CONFIG_TASK_FINISH, FN_HANDSHAKE_REPLACE, FN_PACKET_CANCEL, FN_PACKET_REPLACE, PROTOCOL_STATE_HANDSHAKE, STATUS_WRONG_PHASE,
     AbiHandle, FEATURES_ALL, FN_CUSTOM_PAYLOAD_SEND, HANDLE_CONNECTION, PROTOCOL_STATE_PLAY, SCOPE_NET,
     ABI_MAJOR, ABI_MINOR, CAPS_GRANTED, CAP_COMMANDS, CAP_CONSOLE, CAP_EVENTS, CAP_FILES, CAP_MODDED_CLIENTS,
     CAP_NET_HTTP, CAP_REGISTRIES, CtxToken, FN_INVOCATION_INPUT, FN_INVOCATION_OUTPUT, FN_LAST_ERROR, FN_LOG, FN_PLUGIN_ID,
@@ -32,7 +32,7 @@ import plugin.abi_v1.{
 }
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, may_have_plugins, native_ext, read_bundle, read_bundle_bytes, target}
 import plugin.capabilities.{Budgets, CAPABILITY_NAMES, Policy, capability_bit, capability_names, parse_trusted}
-import plugin.abi_v1.{CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE}
+import plugin.abi_v1.{CAP_MANAGEMENT_RPC, CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import std.bytes.{u64_le}
@@ -48,10 +48,15 @@ import world.chunk.{BlockStates, Chunk}
 import plugin.abi_v1.{CAP_WORLD_WRITE, FN_PLAYER_TELEPORT}
 import plugin.abi_v1.{CAP_PLAYER_ADMIN, FN_PLAYER_SET_GAME_MODE, STATUS_WRONG_SCOPE}
 import world.modes.{GameType}
-import plugin.host.{Bindings, EFFECT_BYTES, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, NetCall, OnlinePlayer, PermissionSubject, PlayerChange, PlayerItems, collect_effects, route}
+import plugin.host.{Bindings, EFFECT_BYTES, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, MobCall, MobView, NetCall, NetSubject, OnlinePlayer, PermissionSubject, PlayerChange, PlayerItems, collect_effects, route}
 import plugin.text.{component_bytes}
 import chat.component.{Component}
-import plugin.net_hooks.{Declarations, MAX_PAYLOAD}
+import plugin.net_hooks.{CLIENTBOUND_PLAY_PACKETS, Declarations, MAX_PAYLOAD, packet_bytes}
+import plugin.abi_v1.{FEATURE_RAW_PACKETS, FN_PACKET_INTERCEPT, FN_PACKET_SEND, FN_PLAYER_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, STATUS_DENIED}
+import plugin.host.{Post}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundSetPlayerTeam}
+import protocol.state.{Bound, State}
 import plugin.isolation.{Budget, Fault, FaultKind, FaultWindow, Guard, write_report}
 import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, Runtime, Settings, TerrainSlot, order}
 import plugin.datapacks.{find_packs}
@@ -175,10 +180,16 @@ fn capabilities() {
     check(capability_bit(String("events")) == some(CAP_EVENTS) and capability_bit(String("commands")) == some(CAP_COMMANDS), "the first capability bits")
     check(capability_bit(String("files")) == some(CAP_FILES) and capability_bit(String("registries")) == some(CAP_REGISTRIES), "the middle capability bits")
     check(capability_bit(String("console")) == some(CAP_CONSOLE) and capability_bit(String("net_http")) == some(CAP_NET_HTTP), "the operator's capability bits")
-    check(capability_bit(String("session_op")) == some(CAP_SESSION_OP) and CAPABILITY_NAMES.len() == 19, "the session capability bit")
-    let policy = Policy.parse("[plugins.staff]\ngrant = [\"session_op\"]", ["trusted"], Budgets {})!
+    check(capability_bit(String("session_op")) == some(CAP_SESSION_OP) and capability_bit(String("management_rpc")) == some(CAP_MANAGEMENT_RPC) and CAPABILITY_NAMES.len() == 20, "the session and management RPC capability bits")
+    let policy = Policy.parse("[plugins.staff]\ngrant = [\"session_op\", \"management_rpc\"]", ["trusted"], Budgets {})!
     check(policy.decide("trusted", ["session_op"]).granted == 0, "even trusted plugins must opt in")
     check(policy.decide("staff", ["session_op"]).granted == 1u64 << u64(CAP_SESSION_OP), "explicit session authority")
+    // Management RPC is the operator's to grant, in `capabilities.toml` or by trusting the plugin,
+    // never on request (CAL-2090).
+    let rpc = 1u64 << u64(CAP_MANAGEMENT_RPC)
+    let asked = policy.decide("asker", ["management_rpc"])
+    check(asked.granted == 0 and asked.denied == [String("management_rpc")], "management RPC isn't granted on request")
+    check(policy.decide("staff", ["management_rpc"]).granted == rpc and policy.decide("trusted", ["management_rpc"]).granted == rpc, "management RPC granted by the operator")
     player_effects()
     inventory_effects()
     player_lookups()
@@ -1260,6 +1271,141 @@ fn player_modes() {
     h.end()
 }
 
+// The packet `packet_send` queued, its connection and its ID and body, or none.
+fn queued_packet(posts: List<Post>) -> (u64, List<u8>)? {
+    if posts.len() != 1 { return none }
+    return match posts[0] {
+        Post.Packet(connection, packet) => some((connection, packet.copy())),
+        Post.Payload(_, _, _) => none,
+    }
+}
+
+// `player_connection` and `packet_send` (CAL-2069). A player's connection has their handle's slot
+// and generation. From a region or the global instance a send goes to an online player's
+// connection in play and is queued as its ID and body; from a net call it goes with the call's
+// actions, to its own connection in its own state. Leaving players, earlier sessions, other
+// connections, the wrong state or scope, a missing capability and the feature an unpinned plugin
+// doesn't get are refused, and a refusal queues nothing.
+fn raw_packet_sends() {
+    let steve = AbiHandle.make(HANDLE_PLAYER, 1, 2)
+    let lee = AbiHandle.make(HANDLE_PLAYER, 2, 1)
+    let world = AbiHandle.make(HANDLE_WORLD, 1, 1).raw
+    var bindings = Bindings.empty(none)
+    bindings.region = 7
+    bindings.region_world = world
+    bindings.online = some(Shared([
+        OnlinePlayer { info: PlayerInfo { player: steve.raw, world: world }, name: "Steve", region: 7 },
+        OnlinePlayer { info: PlayerInfo { player: lee.raw, world: world }, name: "Lee", region: 8, departing: true },
+    ]))
+    let conn = AbiHandle.make(HANDLE_CONNECTION, 1, 2).raw
+    let play = u64(PROTOCOL_STATE_PLAY)
+    let config = u64(PROTOCOL_STATE_CONFIGURATION)
+    let team = u64.wrap(ClientboundSetPlayerTeam.id(State.Play))
+    let body: List<u8> = [1, 2, 3]
+    let ptr = bytes_at(body)
+    let out: List<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var start = 0u64
+    for i in 0..names.len() {
+        if names[i] == "start_configuration" { start = u64(i) }
+    }
+    var h = HostBox.new(String("crier"), 1u64 << u64(CAP_RAW_PACKETS), FEATURES_ALL)
+    for scope in [SCOPE_REGION, SCOPE_GLOBAL] {
+        let state = h.attach(bindings)
+        let ctx = h.begin(scope, false, [])
+        if scope == SCOPE_REGION {
+            var host = h.wasm_host()
+            var found = AbiHandle { raw: 0 }
+            check(host.player_connection(ctx, steve, mut found) == STATUS_OK and found.raw == conn, "Steve's connection")
+            check(host.player_connection(ctx, lee, mut found) == STATUS_STALE_HANDLE, "a leaving player's connection")
+            check(host.player_connection(ctx, AbiHandle.make(HANDLE_PLAYER, 1, 1), mut found) == STATUS_STALE_HANDLE, "an earlier session's connection")
+            check(h.dispatch(FN_PLAYER_CONNECTION, ctx, [AbiHandle.make(HANDLE_CONNECTION, 1, 2).raw, bytes_at(out)]) == STATUS_BAD_HANDLE, "a connection isn't a player")
+        } else {
+            check(h.dispatch(FN_PLAYER_CONNECTION, ctx, [steve.raw, bytes_at(out)]) == STATUS_WRONG_SCOPE, "no connections from the global instance")
+        }
+        let refused: List<(List<u64>, i32, str)> = [
+            ([conn, config, 0, ptr, 3], STATUS_WRONG_PHASE, "configuration outside a net call"),
+            ([AbiHandle.make(HANDLE_CONNECTION, 2, 1).raw, play, team, ptr, 3], STATUS_STALE_HANDLE, "a leaving player's connection"),
+            ([AbiHandle.make(HANDLE_CONNECTION, 1, 1).raw, play, team, ptr, 3], STATUS_STALE_HANDLE, "an earlier session's connection"),
+            ([AbiHandle.make(HANDLE_CONNECTION, 0, 0).raw, play, team, ptr, 3], STATUS_STALE_HANDLE, "the current connection outside a net call"),
+            ([steve.raw, play, team, ptr, 3], STATUS_BAD_HANDLE, "a player handle"),
+            ([conn, play, u64(CLIENTBOUND_PLAY_PACKETS), ptr, 3], STATUS_BAD_ARGUMENT, "an ID past play's"),
+            ([conn, play, start, ptr, 0], STATUS_DENIED, "start_configuration"),
+            ([conn, u64(PROTOCOL_STATE_LOGIN), 0, ptr, 0], STATUS_UNSUPPORTED, "login"),
+        ]
+        for (args, want, what) in refused {
+            check(h.dispatch(FN_PACKET_SEND, ctx, args) == want, "{what} from scope {scope}")
+        }
+        check(h.dispatch(FN_PACKET_SEND, ctx, [conn, play, team, ptr, 3]) == STATUS_OK, "a team update from scope {scope}")
+        let effects = collect_effects(state, true)
+        let (to, packet) = queued_packet(effects.posts) else panic("scope {scope}: no queued packet")
+        check(to == conn and packet == packet_bytes(u32.wrap(team), body) and effects.actions.sends.is_empty(), "scope {scope}: the packet queued as its ID and body")
+        h.end()
+    }
+    bindings.net = NetCall { connection: conn, state: PROTOCOL_STATE_CONFIGURATION }
+    let state = h.attach(bindings)
+    let ctx = h.begin(SCOPE_NET, false, [])
+    let current = AbiHandle.make(HANDLE_CONNECTION, 0, 0).raw
+    check(h.dispatch(FN_PACKET_SEND, ctx, [current, config, 0, ptr, 3]) == STATUS_OK, "the current connection in a net call")
+    check(h.dispatch(FN_PACKET_SEND, ctx, [conn, config, 0, ptr, 0]) == STATUS_OK, "its live handle")
+    check(h.dispatch(FN_PACKET_SEND, ctx, [AbiHandle.make(HANDLE_CONNECTION, 3, 1).raw, config, 0, ptr, 0]) == STATUS_STALE_HANDLE, "another connection from a net call")
+    check(h.dispatch(FN_PACKET_SEND, ctx, [conn, play, team, ptr, 3]) == STATUS_WRONG_PHASE, "play while it configures")
+    let effects = collect_effects(state, true)
+    let sends = effects.actions.sends
+    check(effects.posts.is_empty() and sends.len() == 2 and sends[0].packet and sends[0].payload == packet_bytes(0, body), "net sends go with the call")
+    h.end()
+    // The net event's own player has a connection before they're online. Sends share the call's
+    // effect budget, and one refused for its state reserves none of it.
+    let ann = AbiHandle.make(HANDLE_PLAYER, 3, 1)
+    bindings.net_subject = some(NetSubject { player: ann.raw, name: String("Ann"), uuid: Uuid { most: 1, least: 2 } })
+    let joining = h.attach(bindings)
+    let net = h.begin(SCOPE_NET, false, [])
+    var host = h.wasm_host()
+    var found = AbiHandle { raw: 0 }
+    check(host.player_connection(net, ann, mut found) == STATUS_OK and found.raw == AbiHandle.make(HANDLE_CONNECTION, 3, 1).raw, "the net event's own player")
+    var full = List<u8>()
+    for _ in 0usize..MAX_PAYLOAD { full.push(0) }
+    let whole = bytes_at(full)
+    check(h.dispatch(FN_PACKET_SEND, net, [conn, play, team, whole, u64(MAX_PAYLOAD)]) == STATUS_WRONG_PHASE, "a full play body while it configures")
+    for _ in 1usize..(EFFECT_BYTES / MAX_PAYLOAD) {
+        check(h.dispatch(FN_PACKET_SEND, net, [conn, config, 0, whole, u64(MAX_PAYLOAD)]) == STATUS_OK, "a full body")
+    }
+    check(h.dispatch(FN_PACKET_SEND, net, [conn, config, 0, whole, u64(MAX_PAYLOAD)]) == STATUS_BUDGET_EXCEEDED, "past the effect budget")
+    check(h.dispatch(FN_PACKET_SEND, net, [conn, config, 0, ptr, 3]) == STATUS_OK, "a smaller body still fits")
+    check(collect_effects(joining, true).actions.sends.len() == EFFECT_BYTES / MAX_PAYLOAD, "only the sent bodies are queued")
+    h.end()
+    bindings.net_subject = none
+    // A mob AI call changes nothing but its mob.
+    bindings.mob = some(MobCall { entity: 1, acting: true, seed: 0, mobs: Shared(List<MobView>()), index: Shared(Map<u64, usize>()) })
+    let acting = h.attach(bindings)
+    let mob = h.begin(SCOPE_REGION, false, [])
+    check(h.dispatch(FN_PACKET_SEND, mob, [conn, play, team, ptr, 3]) == STATUS_WRONG_PHASE, "a send from a mob AI call")
+    check(collect_effects(acting, true).posts.is_empty(), "a mob AI call queues no packet")
+    h.end()
+    bindings.mob = none
+    var mute = HostBox.new(String("mute"), 0, FEATURES_ALL)
+    _ = mute.attach(bindings)
+    let silent = mute.begin(SCOPE_REGION, false, [])
+    check(mute.dispatch(FN_PACKET_SEND, silent, [conn, play, team, ptr, 3]) == STATUS_MISSING_CAPABILITY, "raw_packets is needed")
+    mute.end()
+    var loose = HostBox.new(String("loose"), 1u64 << u64(CAP_RAW_PACKETS), FEATURES_ALL & ~(1u64 << u64(FEATURE_RAW_PACKETS)))
+    _ = loose.attach(bindings)
+    let unpinned = loose.begin(SCOPE_REGION, false, [])
+    check(loose.dispatch(FN_PACKET_SEND, unpinned, [conn, play, team, ptr, 3]) == STATUS_UNSUPPORTED, "a plugin pinned to no protocol")
+    loose.end()
+    // Intercepting a client's packets needs the same (CAL-2071).
+    var deaf = HostBox.new(String("deaf"), 0, FEATURES_ALL)
+    _ = deaf.attach(bindings)
+    let loading = deaf.begin(SCOPE_GLOBAL, true, [])
+    check(deaf.dispatch(FN_PACKET_INTERCEPT, loading, [play, 0, 7, 1, 0]) == STATUS_MISSING_CAPABILITY, "intercepting needs raw_packets")
+    deaf.end()
+    var drifting = HostBox.new(String("drifting"), 1u64 << u64(CAP_RAW_PACKETS), FEATURES_ALL & ~(1u64 << u64(FEATURE_RAW_PACKETS)))
+    _ = drifting.attach(bindings)
+    let pinless = drifting.begin(SCOPE_GLOBAL, true, [])
+    check(drifting.dispatch(FN_PACKET_INTERCEPT, pinless, [play, 0, 7, 1, 0]) == STATUS_UNSUPPORTED, "intercepting with no protocol pinned")
+    drifting.end()
+}
+
 fn effect_budget() {
     var h = HostBox.new(String("demo"), (1u64 << u64(CAP_MODDED_CLIENTS)) | (1u64 << u64(CAP_RAW_PACKETS)), FEATURES_ALL)
     var hooks = Declarations()
@@ -1303,8 +1449,10 @@ fn effect_budget() {
         let finish: List<u64> = [connection, task.raw, 0, ptr, size]
         if kind == CALL_KIND_PACKET {
             check(h.dispatch(FN_CONFIG_TASK_FINISH, ctx, finish) == STATUS_WRONG_PHASE, "phase checked before reason size")
-            check(h.dispatch(FN_HANDSHAKE_REPLACE, ctx, [ptr, size]) == STATUS_BUDGET_EXCEEDED, "oversized handshake")
+            check(h.dispatch(FN_HANDSHAKE_REPLACE, ctx, [ptr, 1]) == STATUS_WRONG_PHASE, "the handshake's calls outside its packet call")
+            check(h.dispatch(FN_PACKET_REPLACE, ctx, [ptr, size]) == STATUS_BUDGET_EXCEEDED, "oversized packet")
             check(h.dispatch(FN_PACKET_REPLACE, ctx, [ptr, 1]) == STATUS_OK, "a small replacement fits")
+            check(h.dispatch(FN_PACKET_CANCEL, ctx, []) == STATUS_OK, "a cancel")
         } else {
             check(h.dispatch(FN_PACKET_REPLACE, ctx, [ptr, size]) == STATUS_WRONG_PHASE, "phase checked before packet size")
             check(h.dispatch(FN_CONFIG_TASK_FINISH, ctx, finish) == STATUS_BUDGET_EXCEEDED, "oversized reason")
@@ -1322,11 +1470,22 @@ fn effect_budget() {
         let effects = collect_effects(state, true)
         h.end()
         if kind == CALL_KIND_PACKET {
-            check(effects.actions.handshake!.len() == 1, "rejected replacement kept the previous packet")
+            check(effects.actions.replacement!.len() == 1 and effects.actions.cancelled, "rejected replacement kept the previous packet")
         } else {
             check(effects.actions.finished.len() == 1 and effects.actions.finished[0].reason.len() == 1, "only the accepted finish was staged")
         }
     }
+    // The handshake's own calls work in its packet call, which can't be cancelled (CAL-2071).
+    bindings.net.kind = CALL_KIND_PACKET
+    bindings.net.state = PROTOCOL_STATE_HANDSHAKE
+    let shaking = h.attach(bindings)
+    let hello = h.begin(SCOPE_NET, false, [])
+    check(h.dispatch(FN_HANDSHAKE_REPLACE, hello, [ptr, u64(large.len())]) == STATUS_BUDGET_EXCEEDED, "oversized handshake")
+    check(h.dispatch(FN_PACKET_CANCEL, hello, []) == STATUS_DENIED, "a cancelled handshake")
+    check(h.dispatch(FN_HANDSHAKE_REPLACE, hello, [ptr, 1]) == STATUS_OK, "a small handshake")
+    let shaken = collect_effects(shaking, true)
+    h.end()
+    check(shaken.actions.replacement!.len() == 1 and not shaken.actions.cancelled, "the handshake's replacement")
 }
 
 fn log_budget() {
@@ -3464,6 +3623,7 @@ pub fn main() {
     short_descriptor()
     core_host()
     effect_budget()
+    raw_packet_sends()
     log_budget()
     notice_texts()
     cache_cleanup(scratch.copy())
