@@ -83,6 +83,81 @@ pub interface BlobBackend {
     fn take(self, digest: String, from: String) ! BlobError
 }
 
+/// The type of a listing's image (CAL-1954): the directory re-encodes every one to one of these.
+pub enum MediaType {
+    Png
+    Jpeg
+}
+
+impl MediaType {
+    /// Its file name ending, without the dot.
+    pub fn ext(self) -> str {
+        return match self {
+            MediaType.Png => "png",
+            MediaType.Jpeg => "jpg",
+        }
+    }
+
+    /// Its `Content-Type`.
+    pub fn content_type(self) -> str {
+        return match self {
+            MediaType.Png => "image/png",
+            MediaType.Jpeg => "image/jpeg",
+        }
+    }
+
+    /// The type a file name ending names, or none.
+    pub fn of_ext(ext: String) -> MediaType? {
+        return match ext {
+            "png" => some(MediaType.Png),
+            "jpg" => some(MediaType.Jpeg),
+            _ => none,
+        }
+    }
+}
+
+/// An image's path under a backend's root or base URL, `media/<sha256>.<png|jpg>`, or none when
+/// `digest` isn't canonical.
+pub fn media_path(digest: String, ty: MediaType) -> String? {
+    if not canonical_digest(digest.copy()) {
+        return none
+    }
+    return some("media/{digest}.{ty.ext()}")
+}
+
+/// The image a cache key `<sha256>.<png|jpg>` names, or none for another key.
+pub fn media_key(key: String) -> (String, MediaType)? {
+    let dot = key.find(".") else return none
+    let digest = key[..dot].copy()
+    let ty = MediaType.of_ext(key[dot + 1..].copy()) else return none
+    return if canonical_digest(digest.copy()) { some((digest, ty)) } else { none }
+}
+
+/// Where an image is served from.
+pub enum MediaCopy {
+    /// A file on this machine, to stream.
+    File(String)
+    /// Its bytes, checked, when no local copy could be kept.
+    Bytes(List<u8>)
+}
+
+/// Where a listing's images are kept (CAL-1954), beside the blobs and with the same rules: an
+/// image is named by its SHA-256 and type, given only once its bytes hash to its name, and never
+/// replaced while it's there. Unlike a blob, an image can be removed, when it's taken down or no
+/// listing shows it any more.
+pub interface MediaOrigin {
+    /// The image, once its bytes are at most `limit` long and hash to `digest`, or none when
+    /// nothing is stored under its name. As `BlobBackend.get` otherwise.
+    fn get_media(self, digest: String, ty: MediaType, limit: u64) -> List<u8>? ! BlobError
+
+    /// Stores the file at `from`, whose SHA-256 must be `digest`, as that image, then removes
+    /// `from`. As `BlobBackend.take` otherwise.
+    fn take_media(self, digest: String, ty: MediaType, from: String) ! BlobError
+
+    /// Removes the image. Nothing stored under its name counts as removed.
+    fn remove_media(self, digest: String, ty: MediaType) ! BlobError
+}
+
 /// Whether `digest` is a SHA-256 in lowercase hex, the only way a blob is named.
 pub fn canonical_digest(digest: String) -> bool {
     if digest.len() != 64 {
@@ -174,22 +249,53 @@ pub fn temp_suffix() -> String {
     return hex(random_bytes(8))
 }
 
-/// Blobs on a local disk, as `<root>/blobs/<sha256>.calcite`. `take` moves a file in with a
-/// synced rename, so `from` must be on the same volume: the store's staging folder is.
+/// Blobs on a local disk, as `<root>/blobs/<sha256>.calcite`, and images as
+/// `<root>/media/<sha256>.<png|jpg>`. `take` moves a file in with a synced rename, so `from` must
+/// be on the same volume: the store's staging folder is.
 pub struct DiskBlobs {
     root: String
 }
 
 impl DiskBlobs {
-    /// Blobs under `root`, making `<root>/blobs` if it isn't there.
+    /// Blobs under `root`, making `<root>/blobs` and `<root>/media` if they aren't there.
     pub fn open(root: String) -> DiskBlobs ! BlobError {
-        let dir = "{root}/blobs"
-        try make_dir_all(dir.copy())
-        if try kind(dir) != some(Kind.Dir) {
-            fail BlobError.Files(FsError.BadPath)
+        for name in ["blobs", "media"] {
+            let dir = "{root}/{name}"
+            try make_dir_all(dir.copy())
+            if try kind(dir) != some(Kind.Dir) {
+                fail BlobError.Files(FsError.BadPath)
+            }
         }
         return DiskBlobs { root: root.copy() }
     }
+
+    /// The file that holds the image, to stream it from, or none when nothing is there. It was
+    /// checked against its name when it was stored, and isn't read again here.
+    pub fn media_file(self, digest: String, ty: MediaType) -> String? ! BlobError {
+        let name = media_path(digest, ty) else fail BlobError.BadDigest
+        let path = "{self.root}/{name}"
+        let found = try kind(path.copy()) else return none
+        if found != Kind.File {
+            fail BlobError.Mismatch
+        }
+        return some(path)
+    }
+}
+
+// Moves the file at `from`, whose SHA-256 must be `digest`, to `dest` with a synced rename. A
+// file at `dest` with those bytes counts as moved there, and `from` is removed.
+fn move_checked(from: String, dest: String, digest: String) ! BlobError {
+    if not try file_is(from.copy(), digest.copy()) {
+        fail BlobError.Mismatch
+    }
+    if let current = try kind(dest.copy()) {
+        if current != Kind.File or not try file_is(dest, digest) {
+            fail BlobError.Mismatch
+        }
+        try remove_file(from)
+        return
+    }
+    try rename_synced(from, dest)
 }
 
 impl BlobBackend for DiskBlobs {
@@ -200,17 +306,26 @@ impl BlobBackend for DiskBlobs {
 
     fn take(self, digest: String, from: String) ! BlobError {
         let name = blob_path(digest) else fail BlobError.BadDigest
-        if not try file_is(from.copy(), digest) {
-            fail BlobError.Mismatch
+        try move_checked(from, "{self.root}/{name}", digest)
+    }
+}
+
+impl MediaOrigin for DiskBlobs {
+    fn get_media(self, digest: String, ty: MediaType, limit: u64) -> List<u8>? ! BlobError {
+        let name = media_path(digest, ty) else fail BlobError.BadDigest
+        return try read_checked("{self.root}/{name}", digest, limit)
+    }
+
+    fn take_media(self, digest: String, ty: MediaType, from: String) ! BlobError {
+        let name = media_path(digest, ty) else fail BlobError.BadDigest
+        try move_checked(from, "{self.root}/{name}", digest)
+    }
+
+    fn remove_media(self, digest: String, ty: MediaType) ! BlobError {
+        let name = media_path(digest, ty) else fail BlobError.BadDigest
+        let path = "{self.root}/{name}"
+        if try kind(path.copy()) == some(Kind.File) {
+            try remove_file(path)
         }
-        let dest = "{self.root}/{name}"
-        if let current = try kind(dest.copy()) {
-            if current != Kind.File or not try file_is(dest, digest) {
-                fail BlobError.Mismatch
-            }
-            try remove_file(from)
-            return
-        }
-        try rename_synced(from, dest)
     }
 }
