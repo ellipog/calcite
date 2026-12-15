@@ -176,8 +176,23 @@ fn is_non_code_path(p: String) -> bool {
     return false
 }
 
+/// Whether a module in `affected`, a changed one or one that imports it, is a source file under
+/// src/ outside src/test/ with `@test` functions, which tools/run_inline_tests.calx runs in the
+/// Rig gate (CAL-2207).
+fn inline_tests_affected(repo_dir: String, g: Graph, affected: Set<String>) -> bool {
+    for m in affected {
+        if not g.mod_to_file.contains(m) { continue }
+        let p = g.mod_to_file[m].copy()
+        if not p.starts_with("src/") or p.starts_with("src/test/") { continue }
+        if let ok(some(text)) = read_text(path.join(repo_dir.copy(), p)) {
+            if text.contains("@test") { return true }
+        }
+    }
+    return false
+}
+
 fn is_global_trigger(p: String) -> bool {
-    return p == ".github/workflows/rig.yml" or p == ".github/workflows/rig-deep.yml" or p == ".github/calx-min-commit" or p == "tools/ci_plan.calx" or p == "tools/ci_suite_groups.calx" or p == "tools/ci_cc.calx" or p == "tools/clx585.calx" or p == "tools/clx585_retry.calx" or p == "tools/repo.calx" or p == "src/test/run.calx" or p == "oracle/versions.json" or p == "tools/run_rig_tests.calx"
+    return p == ".github/workflows/rig.yml" or p == ".github/workflows/rig-deep.yml" or p == ".github/calx-min-commit" or p == "tools/ci_plan.calx" or p == "tools/ci_suite_groups.calx" or p == "tools/ci_cc.calx" or p == "tools/clx585.calx" or p == "tools/clx585_retry.calx" or p == "tools/repo.calx" or p == "src/test/run.calx" or p == "oracle/versions.json" or p == "tools/run_rig_tests.calx" or p == "tools/run_inline_tests.calx"
 }
 
 /// The test a fixture beside it belongs to: `src/test/<stem>.json` is `test.<stem>`'s, where
@@ -793,8 +808,11 @@ fn compute_plan_with_revisions_in(repo_dir: String, changed: List<String>, calx_
     if calx_changed {
         return full_plan(String("Calx compiler changed"))
     }
+    return plan_code_changes(repo_dir, build_graph(), changed, base, head)
+}
 
-    let g = build_graph()
+/// The plan for `changed`, which holds code, given the module graph `g`.
+fn plan_code_changes(repo_dir: String, g: Graph, changed: List<String>, base: String, head: String?) -> Plan {
     let all_stems = discover_test_stems()
     let all_probes = discover_probes()
 
@@ -1063,7 +1081,8 @@ fn compute_plan_with_revisions_in(repo_dir: String, changed: List<String>, calx_
     let adapter_changed = intersects(adapter_mods, changed_mods)
     let session_mods = reachable_modules(g, String("rig.session"))
     let session_changed = intersects(session_mods, changed_mods)
-    let run_build_checks = server_changed or adapter_changed
+    // A source file's own tests run in the gate even where nothing the server or rig builds reaches it.
+    let run_build_checks = server_changed or adapter_changed or inline_tests_affected(repo_dir.copy(), g, affected)
     let run_bot_build = session_changed
 
     let run_oracle_tests = oracle_changed or oracle_tests_flag
@@ -6887,4 +6906,49 @@ fn folded_pr_rig_gate_peer_verification_fails_closed_on_red_cancelled_skipped_an
         PeerPollState.Failed(_) => true,
         _ => false,
     }, "Windows-only rerun fails closed if Linux Rig gate peer failed")
+}
+
+@test
+fn inline_test_runner_runs_full_ci() {
+    let p = compute_plan([String("tools/run_inline_tests.calx")])
+    assert(p.run_ci and p.mode == "full", "the inline test runner should run full CI: {p.mode}")
+}
+
+@test
+fn source_files_with_inline_tests_build() {
+    // `tested` has inline tests and imports `helper`; nothing else reaches either. `test.suite`'s
+    // tests are the suite's, not inline ones.
+    let dir = temp_dir()!
+    make_dir_all(path.join(dir.copy(), "src/test"))!
+    write_text(path.join(dir.copy(), "src/tested.calx"), String("module tested\n\nimport helper\n\n@test\nfn one() \{\}\n"))!
+    write_text(path.join(dir.copy(), "src/helper.calx"), String("module helper\n"))!
+    write_text(path.join(dir.copy(), "src/plain.calx"), String("module plain\n"))!
+    write_text(path.join(dir.copy(), "src/test/suite.calx"), String("module test.suite\n\nimport plain\n\n@test\nfn one() \{\}\n"))!
+    var file_to_mod = Map<String, String>()
+    var mod_to_file = Map<String, String>()
+    for (f, m) in [("src/tested.calx", "tested"), ("src/helper.calx", "helper"), ("src/plain.calx", "plain"), ("src/test/suite.calx", "test.suite")] {
+        file_to_mod.insert(String(f), String(m))
+        mod_to_file.insert(String(m), String(f))
+    }
+    var imports = Map<String, List<String>>()
+    imports.insert(String("tested"), [String("helper")])
+    imports.insert(String("test.suite"), [String("plain")])
+    var dependents = Map<String, List<String>>()
+    dependents.insert(String("helper"), [String("tested")])
+    dependents.insert(String("plain"), [String("test.suite")])
+    let g = Graph { file_to_mod: file_to_mod, mod_to_file: mod_to_file, imports: imports, dependents: dependents, fixture_seeds: Set<String>() }
+    var helper = Set<String>()
+    helper.insert(String("helper"))
+    var plain = Set<String>()
+    plain.insert(String("plain"))
+    assert(inline_tests_affected(dir.copy(), g, affected_modules(g, helper)), "a helper of a module with inline tests should build")
+    assert(not inline_tests_affected(dir.copy(), g, affected_modules(g, plain)), "a suite test's own tests aren't inline")
+    let standalone = plan_code_changes(dir.copy(), g, [String("src/helper.calx")], String(""), none)
+    assert(standalone.run_ci and standalone.run_build_checks, "a module nothing else reaches should build for its inline tests: {standalone.mode}")
+    let without = plan_code_changes(dir.copy(), g, [String("src/plain.calx")], String(""), none)
+    assert(not without.run_build_checks, "a module without inline tests needs no build of its own")
+    remove_dir_all(dir)!
+    // The server's own file is in the graph; its tests build the server.
+    let p = compute_plan([String("src/plugin/rpc_methods.calx")])
+    assert(p.run_ci and p.run_build_checks, "a source file with inline tests should build: {p.mode}")
 }
