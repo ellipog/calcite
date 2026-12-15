@@ -24,9 +24,12 @@ import server.handoff.{HandedPlayer, MOST_MESSAGE}
 import server.light_service.{RESET_STEP}
 import server.log.{Entry, Level}
 import std.crypto.{RsaKey, random_bytes}
+import std.fs.{is_file}
 import std.http.{Error, Header, Request, Response, Timings, get as http_get, post as http_post}
+import std.io.{flush as io_flush, read as io_read, write as io_write}
 import std.lz4.{xxh32}
 import std.net.{Address, Conn, Event, Ip, Net, NetError, Waker}
+import std.process.{Child, Command}
 import std.time.{Timestamp}
 import storage.region.{External, ReadError, Stored}
 import storage.regions.{ChunkRead, StartsScan}
@@ -155,6 +158,7 @@ pub enum FileRead {
 /// A request of a web service, which a replay answers from the log.
 pub struct Call {
     request: List<Request>
+    sub: List<Child> = List<Child>()
 }
 
 /// What a replay found: how many ticks it ran, how many packets and lines it compared with the
@@ -492,6 +496,9 @@ pub struct Link {
     // Replaying: how the recording numbered plugins' block states, none if the log didn't keep
     // it, made before it was kept or with no terrain provider (CAL-1696).
     numbering: List<u8>? = none
+    // When non-empty, live HTTP requests run in a short-lived helper subprocess so libcurl and
+    // TLS shared libraries are not mapped permanently into the server process.
+    pub http_exe: String = String()
 }
 
 impl Link {
@@ -1888,6 +1895,12 @@ impl Link {
         if self.replaying() {
             return Call { request: List<Request>() }
         }
+        if not self.http_exe.is_empty() and is_file(self.http_exe.copy()) {
+            let payload = encode_http_ask(false, url.copy(), headers.copy(), List<u8>(), timeout_ms, limit, 0u32, 0u32)
+            if let ok(child) = Command.new(self.http_exe.copy()).arg(String("--internal-http-link")).input(payload).spawn() {
+                return Call { request: List<Request>(), sub: [child] }
+            }
+        }
         return Call { request: [http_get(url, headers, timeout_ms, limit)] }
     }
 
@@ -1897,6 +1910,12 @@ impl Link {
     pub fn post(self, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, connect_timeout_ms: u32 = 0, read_timeout_ms: u32 = 0) -> Call {
         if self.replaying() {
             return Call { request: List<Request>() }
+        }
+        if not self.http_exe.is_empty() and is_file(self.http_exe.copy()) {
+            let payload = encode_http_ask(true, url.copy(), headers.copy(), body.copy(), timeout_ms, limit, connect_timeout_ms, read_timeout_ms)
+            if let ok(child) = Command.new(self.http_exe.copy()).arg(String("--internal-http-link")).input(payload).spawn() {
+                return Call { request: List<Request>(), sub: [child] }
+            }
         }
         return Call { request: [http_post(url, headers, body, timeout_ms, limit, connect_timeout_ms: connect_timeout_ms, read_timeout_ms: read_timeout_ms)] }
     }
@@ -1913,7 +1932,11 @@ impl Link {
                 },
             }
         }
-        let finished = call.request.is_empty() or call.request[0].done()
+        let finished = if not call.sub.is_empty() {
+            call.sub[0].ended()
+        } else {
+            call.request.is_empty() or call.request[0].done()
+        }
         if self.recording() {
             var w = Writer.new()
             w.bool(finished)
@@ -1932,6 +1955,40 @@ impl Link {
                 ok(Answered.Failed(e)) => fail e,
                 err(e) => {
                     self.damaged(e)
+                    fail Error.Unavailable
+                },
+            }
+        }
+        if not call.sub.is_empty() {
+            var child = call.sub.pop()!
+            let out = child.wait()
+            var r = Reader.new(out.stdout)
+            match read_response(mut r) {
+                ok(Answered.Got(response)) => {
+                    if self.recording() {
+                        var w = Writer.new()
+                        w.u8(0)
+                        write_response(mut w, response)
+                        self.put(RESPONSE, w)
+                    }
+                    return response
+                },
+                ok(Answered.Failed(e)) => {
+                    if self.recording() {
+                        var w = Writer.new()
+                        w.u8(1)
+                        write_error(mut w, e)
+                        self.put(RESPONSE, w)
+                    }
+                    fail e
+                },
+                err(_) => {
+                    if self.recording() {
+                        var w = Writer.new()
+                        w.u8(1)
+                        write_error(mut w, Error.Unavailable)
+                        self.put(RESPONSE, w)
+                    }
                     fail Error.Unavailable
                 },
             }
@@ -2576,6 +2633,75 @@ fn read_peer(r: mut Reader) -> Address? ! DecodeError {
     }
     let scope = u32.wrap(try r.i32())
     return some(Address { ip: Ip.V6(b, scope), port: try r.u16() })
+}
+
+fn encode_http_ask(is_post: bool, url: String, headers: List<Header>, body: List<u8>, timeout_ms: u32, limit: usize, connect_timeout_ms: u32, read_timeout_ms: u32) -> List<u8> {
+    var w = Writer.new()
+    w.bool(is_post)
+    w.byte_array(url.to_bytes())
+    w.count(headers.len())
+    for h in headers {
+        w.byte_array(h.name.to_bytes())
+        w.byte_array(h.value.to_bytes())
+    }
+    w.byte_array(body)
+    w.i32(i32.wrap(timeout_ms))
+    w.i64(i64.wrap(limit))
+    w.i32(i32.wrap(connect_timeout_ms))
+    w.i32(i32.wrap(read_timeout_ms))
+    return w.into_bytes()
+}
+
+/// Runs a single `Link.get`/`Link.post` request inside a short-lived helper subprocess, reading
+/// its encoded arguments from stdin and writing the encoded `Response`/`Error` to stdout.
+pub fn run_http_helper() -> bool {
+    var input = List<u8>()
+    var chunk = List<u8>()
+    loop {
+        let n = io_read(mut chunk, 65536)
+        if n == 0 {
+            break
+        }
+        input.extend(chunk)
+        chunk.clear()
+    }
+    var r = Reader.new(input)
+    let is_post = match r.bool() { ok(v) => v, err(_) => return false }
+    let url_bytes = match r.byte_array(65536) { ok(v) => v, err(_) => return false }
+    let url = String.from_utf8(url_bytes) else return false
+    let n_hdr = match r.count(4096) { ok(v) => v, err(_) => return false }
+    var headers = List<Header>()
+    for _ in 0..n_hdr {
+        let nb = match r.byte_array(65536) { ok(v) => v, err(_) => return false }
+        let vb = match r.byte_array(65536) { ok(v) => v, err(_) => return false }
+        let name = String.from_utf8(nb) else return false
+        let value = String.from_utf8(vb) else return false
+        headers.push(Header { name: name, value: value })
+    }
+    let body = match r.byte_array(16777216) { ok(v) => v, err(_) => return false }
+    let timeout_ms = u32.wrap(match r.i32() { ok(v) => v, err(_) => return false })
+    let limit = usize.wrap(match r.i64() { ok(v) => v, err(_) => return false })
+    let connect_ms = u32.wrap(match r.i32() { ok(v) => v, err(_) => return false })
+    let read_ms = u32.wrap(match r.i32() { ok(v) => v, err(_) => return false })
+    var req = if is_post {
+        http_post(url, headers, body, timeout_ms, limit, connect_timeout_ms: connect_ms, read_timeout_ms: read_ms)
+    } else {
+        http_get(url, headers, timeout_ms, limit)
+    }
+    var w = Writer.new()
+    match req.wait() {
+        ok(response) => {
+            w.u8(0)
+            write_response(mut w, response)
+        },
+        err(e) => {
+            w.u8(1)
+            write_error(mut w, e)
+        },
+    }
+    io_write(w.into_bytes())
+    io_flush()
+    return true
 }
 
 fn write_response(w: mut Writer, response: Response) {
