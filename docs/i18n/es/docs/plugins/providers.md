@@ -28,7 +28,7 @@ pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 }
 ```
 
-`@override("name", target:, replace:, priority:)` se pone en `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, que también puede fallar con `AbiError`. `op` es el ID de la operación según la tabla de abajo e `input` es el resto de su entrada. `target` es lo que cubre la reclamación, como `minecraft:overworld`, y por defecto es `*`, todo. `replace: true` reemplaza el sistema. Sin él, la reclamación es un envoltorio, que se ejecuta antes que el sistema y pasa cada operación adelante con `provider_call_next`. Solo `"mob_ai"` y `"combat"` aceptan envoltorios, como dicen [Envoltorios](#wraps) y [Combate](#combat). Un envoltorio de otro proveedor falla, así que el plugin no carga.
+`@override("name", target:, replace:, priority:)` se pone en `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, que también puede fallar con `AbiError`. `op` es el ID de la operación según la tabla de abajo e `input` es el resto de su entrada. `target` es lo que cubre la reclamación, como `minecraft:overworld`, y por defecto es `*`, todo. `replace: true` reemplaza el sistema. Sin él, la reclamación es un envoltorio, que se ejecuta antes que el sistema y pasa cada operación adelante con `provider_call_next`. Solo `"mob_ai"`, `"combat"` y `"block_rules"` aceptan envoltorios, como dicen [Envoltorios](#wraps), [Combate](#combat) y [Reglas de bloques](#block-rules). Un envoltorio de otro proveedor falla, así que el plugin no carga.
 
 Reclamar un proveedor requiere la capacidad `providers`, que solo concede el operador:
 
@@ -56,10 +56,10 @@ La fijación de una dimensión tiene preferencia sobre la fijación `*`. Una fij
 
 | Llamada | Devuelve | Falla con |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | La reclamación. `@override` la hace por ti mientras se carga el plugin. | `missing_capability` sin `providers`. `unsupported` para un proveedor que el host no enruta, para `"worldgen"` sin la característica `worldgen`, para una reclamación de `"mob_ai"` sobre `*` o sobre un tipo que no sea un mob guiado por metas, o para una reclamación de `"combat"` sobre un objetivo que no sea `*`, `minecraft:player` ni un tipo de mob. `bad_argument` para un envoltorio de `"permissions"` o `"worldgen"`, un objetivo de `"permissions"` que no sea todo, un objetivo de `"worldgen"` o `"combat"` que no sea `*` ni un ID con espacio de nombres, o un objetivo de `"mob_ai"` que no sea un ID con espacio de nombres. `conflict` para una segunda reclamación sobre el mismo objetivo. `wrong_phase` después de la carga. |
-| `provider_call_next(provider, input)` | La salida de la siguiente capa para la operación actual, ejecutada con `input`. `provider` es la reclamación para la que llegó la llamada. Consulta [Envoltorios](#wraps). | `wrong_phase` fuera de las llamadas propias de la reclamación, su `sense` y su `act` o una op de `"combat"`, o para una segunda llamada dentro de una de ellas, que en una op de `"combat"` incluye un `provider_call_vanilla` después de ella. `stale_handle` en una llamada para cualquier reclamación que no sea la suya, o para una siguiente capa cuyo plugin se desactivó. `unsupported` fuera de una llamada de `"mob_ai"` o `"combat"`, para la reclamación de otro proveedor. `bad_layout` en una op de `"combat"` para una entrada que no sea una entrada entera de esa op. `denied` más allá del límite de profundidad. `budget_exceeded` o `service_failed` como dice [Envoltorios](#wraps), y el propio error de la siguiente capa. |
+| `provider_claim(provider, target, mode, priority)` | La reclamación. `@override` la hace por ti mientras se carga el plugin. | `missing_capability` sin `providers`. `unsupported` para un proveedor que el host no enruta, para `"worldgen"` sin la característica `worldgen`, para una reclamación de `"mob_ai"` sobre `*` o sobre un tipo que no sea un mob guiado por metas, para una reclamación de `"combat"` sobre un objetivo que no sea `*`, `minecraft:player` ni un tipo de mob, o para una reclamación de `"block_rules"` sobre `*`. `bad_argument` para un envoltorio de `"permissions"` o `"worldgen"`, un objetivo de `"permissions"` que no sea todo, un objetivo de `"worldgen"` o `"combat"` que no sea `*` ni un ID con espacio de nombres, o un objetivo de `"mob_ai"` o `"block_rules"` que no sea un ID con espacio de nombres. `conflict` para una segunda reclamación sobre el mismo objetivo. `wrong_phase` después de la carga. |
+| `provider_call_next(provider, input)` | La salida de la siguiente capa para la operación actual, ejecutada con `input`. `provider` es la reclamación para la que llegó la llamada. Consulta [Envoltorios](#wraps). | `wrong_phase` fuera de las llamadas propias de la reclamación, su `sense` y su `act` o una op de `"combat"` o `"block_rules"`, o para una segunda llamada dentro de una de ellas, que en una op de `"combat"` incluye un `provider_call_vanilla` después de ella. `stale_handle` en una llamada para cualquier reclamación que no sea la suya, o para una siguiente capa cuyo plugin se desactivó. `unsupported` fuera de una llamada de `"mob_ai"`, `"combat"` o `"block_rules"`, para la reclamación de otro proveedor. `bad_layout` en una op de `"combat"` o `"block_rules"` para una entrada que no sea una entrada entera de esa op. `denied` más allá del límite de profundidad. `budget_exceeded` o `service_failed` como dice [Envoltorios](#wraps), y el propio error de la siguiente capa. |
 | `provider_call_vanilla(provider, input)` | La salida de vanilla para la operación actual, saltándose el resto de la cadena. | Como `provider_call_next`, sin los errores de una siguiente capa. |
-| `provider_claim_ops(provider, ops)` | Nada. Limita una reclamación de `"combat"` a las ops que nombra `ops`, `1 << op` por cada una, como dice [Combate](#combat). `ops:` en `@override` hace la llamada por ti. | `unsupported` para la reclamación de otro proveedor. `bad_handle` para un handle que no sea una reclamación. `bad_argument` para 0 o para un bit de una op que el proveedor no tiene. `stale_handle` para la reclamación de otro plugin. `wrong_phase` después de la carga. |
+| `provider_claim_ops(provider, ops)` | Nada. Limita una reclamación de `"combat"` o `"block_rules"` a las ops que nombra `ops`, `1 << op` por cada una, como dice [Combate](#combat). Para una reclamación de `"combat"`, `ops:` en `@override` hace la llamada por ti. | `unsupported` para la reclamación de otro proveedor. `bad_handle` para un handle que no sea una reclamación. `bad_argument` para 0 o para un bit de una op que el proveedor no tiene. `stale_handle` para la reclamación de otro plugin. `wrong_phase` después de la carga. |
 | `permission_invalidate()` | Nada. Caducan todas las respuestas de permisos en caché y los jugadores conectados reciben árboles de comandos nuevos. Llámala después de que cambien los rangos de un jugador. | `denied` salvo que este plugin sea el proveedor de permisos en uso, o cuando se llama durante una comprobación de permisos. |
 | `goal_remove(target, selector, goal, priority)` | Nada. Quita una meta de las metas de un tipo de mob, como dice [Metas de mobs](#mob-goals). | `missing_capability` sin `providers`. `not_found` para un nombre que ninguna meta de vanilla tiene. `unsupported` para un tipo que no sea un mob guiado por metas, como un aldeano. `bad_argument` para un selector distinto de 0 o 1, `*` o un objetivo que no sea un ID con espacio de nombres, o una prioridad menor que -1. `conflict` para una meta que cubre un cambio anterior. `wrong_phase` después de la carga. |
 | `goal_move(target, selector, goal, priority, to)` | Nada. Da a la meta la prioridad `to`. | Como `goal_remove`, y `bad_argument` para un `to` menor que 0. |
@@ -335,6 +335,40 @@ Un mob cuyo tipo cubre una reclamación para `damage`, `invulnerability` o `knoc
 
 Mover mobs al hilo del servidor puede ordenar sus efectos, como los IDs y las semillas de lo que sueltan, de otra forma frente a los mobs de otras regiones, así que los paquetes pueden diferir de una ejecución sin plugin, aunque cada capa pase cada op sin cambios y cada golpe reciba la respuesta de vanilla. Son los mismos con uno o varios hilos de trabajo y en una reproducción. Las reclamaciones de `mob_ai` mueven los mobs de la misma forma.
 
+## Reglas de bloques {#block-rules}
+
+Un proveedor de `"block_rules"` se encarga de lo que hace un bloque, de vanilla o personalizado. El objetivo es el ID del bloque, como `minecraft:redstone_lamp`, o el de un bloque personalizado. `*` falla con `unsupported`, porque una reclamación sobre todos los bloques convertiría cada actualización de vecinos en una llamada a un plugin. Un plugin puede reclamar un bloque personalizado que añade otro plugin, aunque ese plugin cargue después. Un objetivo que no nombra ningún bloque una vez cargados todos los plugins no reclama nada.
+
+```calx
+import calcite.{AbiError, BLOCK_RULE_ACTION_KEEP, BlockRuleAnswer, RegionCtx}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "steady")
+pub struct Steady {
+    lamps: Lamps
+}
+
+// Redstone lamps stay as they are when a block beside them changes.
+@override("block_rules", target: "minecraft:redstone_lamp", replace: true)
+pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    return BlockRuleAnswer { action: BLOCK_RULE_ACTION_KEEP }.encode()
+}
+```
+
+`neighbor_changed`, la op 0, se ejecuta donde se ejecutaría `neighborChanged` de vanilla: cuando cambia un bloque junto al bloque reclamado, en cualquier tipo de actualización de vecinos, y también en bloques como la piedra que los caminos rápidos de vanilla se saltan. Su entrada es un `BlockNeighborCall`, y responde con un `BlockRuleAnswer`:
+
+- `vanilla`: se ejecuta el código propio del bloque, como sin reclamación. En un bloque personalizado, es el código de su plantilla y luego su callback `neighbor`.
+- `keep`: no se ejecuta nada y el bloque se queda como está. El callback `neighbor` de un bloque personalizado tampoco se ejecuta.
+- `set`: el bloque pasa al estado de la respuesta, como hace `setBlock` con las banderas 3, y no se ejecuta nada más, tampoco el callback.
+
+`random_tick`, la op 1, y `redstone_power`, la op 2, se pueden reclamar, pero todavía no se llaman. La [referencia de proveedores](../../../../../docs/plugins/api/providers.md#block_rules) indica los bytes de entrada y salida de cada op.
+
+Cada op ejecuta la cadena del bloque: sus envoltorios, primero la `priority` más alta y después el plugin que se cargó primero; luego un reemplazo, elegido como dice [Quién gana](#who-wins); y luego vanilla. `[block_rules]` en `plugins/overrides.toml` fija el reemplazo para un bloque, como `"minecraft:redstone_lamp" = "steady"`. Una capa puede llamar a `call_next` y a `call_vanilla` de su componente como mucho una vez cada una. La respuesta de vanilla es siempre `vanilla`, y el código de vanilla se ejecuta cuando la cadena vuelve, así que una cadena que pasa adelante todas las ops no cambia nada. Un tick ejecuta las reclamaciones de los plugins activados al empezar.
+
+Las ops se ejecutan en el hilo del servidor en mitad de la actualización, y solo leen: las funciones que cambian algo devuelven `wrong_phase`, y `service_call` y `event_fire` devuelven `denied`. Las lecturas de bloques son en vivo, como está el mundo en la actualización. `random_u64` saca valores de un flujo propio del plugin, aparte de los aleatorios de vanilla, así que una grabación se reproduce igual.
+
+Cuando una llamada da un fallo grave, se queda sin tiempo, devuelve un error o responde fuera de rango, esa actualización usa la respuesta de vanilla. Fuera de rango es una respuesta que no sea un `BlockRuleAnswer`, tenga una acción desconocida, o sea `set` con un estado que el servidor no tiene.
+
 ## Proveedores {#providers}
 
 Cada proveedor indica la característica que necesita. Un plugin puede comprobar una característica con `has_feature` antes de depender de ella.
@@ -348,7 +382,7 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 | `"spawning"` | `providers` | 0 `natural`, 1 `special` | Los spawners naturales y especiales. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback` | Daño, armadura, encantamientos, retroceso, ataques de barrido, escudos y el enfriamiento de daño. Consulta [Combate](#combat). |
 | `"physics"` | `providers` | 0 `move` | Movimiento de entidades, gravedad, rozamiento y vuelo de proyectiles. |
-| `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | El comportamiento de los bloques, tanto personalizados como de vanilla. |
+| `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | El comportamiento de los bloques, tanto personalizados como de vanilla. Consulta [Reglas de bloques](#block-rules). |
 | `"loot"` | `providers` | 0 `roll` | Tiradas de tablas de botín. |
 | `"recipes"` | `providers` | 0 `match` | Coincidencia de recetas y sus resultados. |
 | `"trades"` | `providers` | 0 `offers` | Ofertas de los aldeanos y del comerciante errante. |
@@ -358,6 +392,6 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 
 La [referencia de proveedores](../../../../../docs/plugins/api/providers.md) indica los bytes de entrada y salida de cada op.
 
-Se enrutan hoy: `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. De las ops de `"worldgen"` solo se llama a `stage`, y solo para la etapa `terrain`. De las ops de `"combat"` solo se llama a `damage`, `invulnerability` y `knockback`.
+Se enrutan hoy: `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. De las ops de `"worldgen"` solo se llama a `stage`, y solo para la etapa `terrain`. De las ops de `"combat"` solo se llama a `damage`, `invulnerability` y `knockback`. De las ops de `"block_rules"` solo se llama a `neighbor_changed`.
 
 Referencia (en inglés): [proveedor](../../../../../docs/plugins/api/provider.md), [proveedores](../../../../../docs/plugins/api/providers.md).

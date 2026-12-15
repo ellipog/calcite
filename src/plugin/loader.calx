@@ -75,8 +75,10 @@ import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_TERRAIN}
 import plugin.worldgen.{Generation}
 import plugin.worldgen_selection.{Claim, Claimant, Selection}
+import plugin.block_rules.{RULE_OPS, RULE_RUNS}
 import plugin.combat.{COMBAT_OPS, COMBAT_RUNS, op_handler}
-import plugin.abi_v1.{PROVIDER_COMBAT}
+import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT}
+import plugin.stats.{SLOT_BLOCK_NEIGHBOR}
 import world.living.{WORKER_COMBAT_OPS}
 import plugin.hooks.{ActiveHooks}
 import std.toml.{Toml}
@@ -297,6 +299,11 @@ pub enum Notice {
     /// workers, so every mob of a type it doesn't claim apart for those ops ticks on the tick
     /// thread.
     CombatEveryMob(String)
+    /// Plugins replaced one block's rules: the block, the plugin chosen and the others (CAL-2203).
+    BlockRulesConflict(String, String, List<String>)
+    /// `[block_rules]` in `plugins/overrides.toml` is invalid or names a plugin without that
+    /// claim.
+    InvalidBlockRulesOverride
     RestoreFailed(String)
     /// A line a plugin logged: its ID, level and text.
     Log(String, u32, String)
@@ -367,6 +374,8 @@ pub struct Plugin {
     mob_ai: bool = false
     // Whether it claimed combat for a type (CAL-2186).
     combat: bool = false
+    // Whether it claimed a block's rules (CAL-2203).
+    block_rules: bool = false
     terrain_stops: List<TerrainLease> = []
     terrain_worlds: List<u64> = []
     pool: TerrainPool? = none
@@ -1409,6 +1418,11 @@ impl ServiceRouter for Router {
             let (name, slot) = op_handler(call.op)
             handler = String(name)
             stat = slot
+        } else if call.provider == PROVIDER_BLOCK_RULES {
+            // A `block_rules` op's next layer, its own op; `neighbor_changed` is the only one this
+            // server runs (CAL-2203).
+            handler = String("block_rules.neighbor_changed")
+            stat = SLOT_BLOCK_NEIGHBOR
         }
         let lending = Lending { handler: handler, budget: Budget.Tick, kind: CALL_KIND_PROVIDER, subject: next.claim, stat: stat, mob: some(inner) }
         return self.run_lent(frame, found!, scope, lending, input, parent, owner)
@@ -1980,6 +1994,11 @@ pub struct PluginHost {
     // (CAL-2186).
     combat_policy: Selection = Selection()
     combat_resolved: usize = 0
+    pub rules_conflicts: List<Notice> = []
+    // Which plugins' `block_rules` claims run for each block, and how many claims it last chose
+    // among (CAL-2203).
+    rules_policy: Selection = Selection()
+    rules_resolved: usize = 0
     /// How many times the enabled plugins' goal edits have changed, as a plugin with some loads
     /// or is disabled, which the server reads between ticks to edit its mobs' goals again
     /// (CAL-1853).
@@ -2183,6 +2202,7 @@ impl PluginHost {
                 host.select_worldgen()
                 host.select_mob_ai()
                 host.select_combat()
+                host.select_block_rules()
                 let took = unsafe { Instant.now() }.nanos_since(began) / 1000
                 host.notices.push(Notice.Summary(0, refused, took))
                 return host
@@ -2219,6 +2239,7 @@ impl PluginHost {
         host.select_worldgen()
         host.select_mob_ai()
         host.select_combat()
+        host.select_block_rules()
         host.deferred.push(Work.PruneCache)
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         host.notices.push(Notice.Summary(host.load_order.len(), refused, took))
@@ -2487,6 +2508,10 @@ impl PluginHost {
                     self.combat_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.combat.copy() })
                     if every_mob(registration.combat) { self.notices.push(Notice.CombatEveryMob(id.copy())) }
                 }
+                p.block_rules = not registration.block_rules.is_empty()
+                if p.block_rules {
+                    self.rules_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.block_rules.copy() })
+                }
                 for (event, mask) in registration.events {
                     let slot = self.plugins.len()
                     self.subscribe_at(slot, event, mask)
@@ -2699,6 +2724,73 @@ impl PluginHost {
                     ops.push(List<(usize, AbiHandle)>())
                 } else {
                     ops.push(self.combat_policy.op_chain(key.copy(), op, enabled))
+                }
+            }
+            out.push((key.copy(), ops))
+        }
+        return out
+    }
+
+    // Picks which plugin replaces each claimed block's rules, as `[block_rules]` in
+    // `plugins/overrides.toml` pins it, else by priority (CAL-2203).
+    fn select_block_rules(mut self) {
+        let valid = match provider_override(self.settings.dir, "block_rules") {
+            ok(some(value)) => self.rules_policy.configure(value),
+            ok(none) => true,
+            err(_) => false,
+        }
+        self.resolve_block_rules(valid)
+    }
+
+    fn resolve_block_rules(mut self, valid: bool) {
+        let (conflicts, found) = self.rules_policy.resolve()
+        self.rules_resolved = self.rules_policy.claims.len()
+        if (not valid or not found) and not self.rules_policy.warned_invalid {
+            self.notices.push(Notice.InvalidBlockRulesOverride)
+            self.rules_policy.warned_invalid = true
+        }
+        var current = List<Notice>()
+        for c in conflicts {
+            let notice = Notice.BlockRulesConflict(c.target.copy(), c.winner.copy(), c.others.copy())
+            if not self.rules_conflicts.contains(notice.copy()) { self.notices.push(notice.copy()) }
+            current.push(notice)
+        }
+        self.rules_conflicts = current
+    }
+
+    /// Whether any enabled plugin claims a block's rules (CAL-2203).
+    pub fn has_block_rules(self) -> bool {
+        for p in self.plugins {
+            if p.block_rules and p.enabled { return true }
+        }
+        return false
+    }
+
+    /// Each block enabled plugins' `block_rules` claims name, by ID in name order, with each op's
+    /// chain by its ID (CAL-2203): the claims that run for that block, each with its plugin's
+    /// index, empty for an op none covers or this server doesn't run. Whether an ID is a block is
+    /// for the caller, which knows every plugin's blocks.
+    pub fn block_rule_chains(self) -> List<(String, List<List<(usize, AbiHandle)>>)> {
+        var enabled = Set<usize>()
+        for i in 0..self.plugins.len() {
+            if self.plugins[i].enabled and self.plugins[i].block_rules { enabled.insert(i) }
+        }
+        var keys = Set<String>()
+        for c in self.rules_policy.claims {
+            if not enabled.contains(c.index) { continue }
+            for (key, _) in c.targets { keys.insert(key.copy()) }
+        }
+        var ordered = List<String>()
+        for key in keys { ordered.push(key.copy()) }
+        ordered.sort()
+        var out = List<(String, List<List<(usize, AbiHandle)>>)>()
+        for key in ordered {
+            var ops = List<List<(usize, AbiHandle)>>()
+            for op in 0u32..RULE_OPS {
+                if (RULE_RUNS >> op) & 1 == 0 {
+                    ops.push(List<(usize, AbiHandle)>())
+                } else {
+                    ops.push(self.rules_policy.op_chain(key.copy(), op, enabled))
                 }
             }
             out.push((key.copy(), ops))
@@ -3181,6 +3273,8 @@ impl PluginHost {
         if self.plugins[i].mob_ai { self.mob_policy.remove(i) }
         // Its types' combat falls to the next claim, or back to vanilla's (CAL-2186).
         if self.plugins[i].combat { self.combat_policy.remove(i) }
+        // Its blocks' rules fall to the next claim, or back to vanilla's (CAL-2203).
+        if self.plugins[i].block_rules { self.rules_policy.remove(i) }
         // Its goal edits end, which the server undoes in its mobs between ticks, never under a
         // goal selector's pass (CAL-1853).
         if self.bindings.drop_goal_edits(u32.wrap(i)) { self.goal_version += 1 }
@@ -3213,6 +3307,7 @@ impl PluginHost {
         if self.generation_policy.claims.len() != previous_claims { self.resolve_worldgen(true) }
         if self.mob_policy.claims.len() != self.mob_resolved { self.resolve_mob_ai(true) }
         if self.combat_policy.claims.len() != self.combat_resolved { self.resolve_combat(true) }
+        if self.rules_policy.claims.len() != self.rules_resolved { self.resolve_block_rules(true) }
     }
 
     // Queue accepted stacks for the server and show them to subsequent callbacks.
@@ -3726,6 +3821,9 @@ impl PluginHost {
         self.combat_policy = Selection()
         self.combat_conflicts.clear()
         self.combat_resolved = 0
+        self.rules_policy = Selection()
+        self.rules_conflicts.clear()
+        self.rules_resolved = 0
         self.events.clear()
         self.plugin_subs = Shared(Map<u32, List<(usize, u32)>>())
         self.hooks = ActiveHooks()
@@ -5543,10 +5641,12 @@ impl PluginHost {
         let to = "{fresh.manifest.version}"
         let was_mob = old.mob_ai
         let was_combat = old.combat
+        let was_rules = old.block_rules
         let was_provider = self.bindings.permissions == some(u32.wrap(i))
         let claimed = old.permission_priority != none
         if was_mob { self.mob_policy.remove(i) }
         if was_combat { self.combat_policy.remove(i) }
+        if was_rules { self.rules_policy.remove(i) }
         if let reg = registration {
             fresh.permission_priority = reg.permission_priority
             fresh.mob_ai = not reg.mob_ai.is_empty()
@@ -5566,6 +5666,14 @@ impl PluginHost {
                 self.combat_policy.claims.insert(place, Claimant { index: i, id: id.copy(), targets: reg.combat.copy() })
                 if every_mob(reg.combat) { self.notices.push(Notice.CombatEveryMob(id.copy())) }
             }
+            fresh.block_rules = not reg.block_rules.is_empty()
+            if fresh.block_rules {
+                var place = 0usize
+                while place < self.rules_policy.claims.len() and self.rules_policy.claims[place].index < i {
+                    place += 1
+                }
+                self.rules_policy.claims.insert(place, Claimant { index: i, id: id.copy(), targets: reg.block_rules.copy() })
+            }
             for (event, mask) in reg.events {
                 self.subscribe_at(i, event, mask)
             }
@@ -5582,6 +5690,7 @@ impl PluginHost {
         self.posts.extend(out.effects.posts)
         let is_mob = fresh.mob_ai
         let is_combat = fresh.combat
+        let is_rules = fresh.block_rules
         let claims_now = fresh.permission_priority != none
         old.enabled = false
         old.guard.disable()
@@ -5595,6 +5704,7 @@ impl PluginHost {
         if claimed or claims_now { self.select_permissions() }
         if was_mob or is_mob { self.resolve_mob_ai(true) }
         if was_combat or is_combat { self.resolve_combat(true) }
+        if was_rules or is_rules { self.resolve_block_rules(true) }
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         self.notices.push(Notice.Reloaded(id.copy(), from.copy(), to, runtime, took))
         _ = self.call(i, String("on_reload"), SCOPE_GLOBAL, Budget.Load, CALL_KIND_RELOAD, 0, from.to_bytes())
@@ -5778,6 +5888,11 @@ pub struct Driver {
     // The packet the server sends that the calls are for, or none for what a client sends
     // (CAL-2072).
     out: OutCall? = none
+    /// How many `block_rules` calls were made at the game time `rule_time`, which seeds each
+    /// (CAL-2203). Kept with the driver, which a mob's turn borrows, so a call counts the same
+    /// wherever the driver is.
+    pub rule_time: i64 = -1
+    pub rule_count: u64 = 0
 }
 
 impl NetPlugins for Driver {
