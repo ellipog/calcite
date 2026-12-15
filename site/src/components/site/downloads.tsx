@@ -14,6 +14,7 @@ import {
 	DEFAULT_RELEASE_LINE,
 	detectTarget,
 	mb,
+	offersTarget,
 	RELEASE_LINES,
 	releaseDownloadBase,
 	startCommand,
@@ -45,6 +46,7 @@ export function Downloads({
 	selected,
 	setupTitle,
 	nightly,
+	archives,
 	release = DEFAULT_RELEASE_LINE,
 	releaseLines = RELEASE_LINES,
 	onReleaseChange,
@@ -53,6 +55,7 @@ export function Downloads({
 	selected: TargetId;
 	setupTitle: string;
 	nightly: Nightly | null;
+	archives: ReadonlySet<string> | null;
 	release?: ReleaseLine;
 	releaseLines?: readonly ReleaseLine[];
 	onReleaseChange?: (tag: string) => void;
@@ -84,7 +87,8 @@ export function Downloads({
 
 	const target = TARGETS[selected];
 	const asset = nightly?.assets.find((a) => a.name === target.file) ?? null;
-	const missing = nightly !== null && asset === null;
+	const missing = !offersTarget(target, archives);
+	const missingNote = target.cpu === 'legacy' ? d.legacyUnavailable : d.publishedNextNightly;
 	const downloadBase = releaseDownloadBase(release.tag);
 
 	const copyHash = async (hash: string, file: string) => {
@@ -109,8 +113,8 @@ export function Downloads({
 						<Segmented label={d.minecraft} name="dl-mc" options={releaseOptions} value={release.tag} onChange={onReleaseChange}
 							className="min-w-0 max-w-none! [&_[role=radiogroup]]:h-11 [&_[role=radiogroup]]:w-full [&_label]:flex-1 [&_label>span]:grid [&_label>span]:h-full [&_label>span]:place-items-center" />
 					</div>
-					<p className="text-sm">{missing ? d.publishedNextNightly : localizedRequirements(target, nightly, d)}</p>
-					{cpuNote(target, d) && <p className="text-sm">{cpuNote(target, d)}</p>}
+					<p className="text-sm">{missing ? missingNote : localizedRequirements(target, nightly, d)}</p>
+					{!missing && cpuNote(target, d) && <p className="text-sm">{cpuNote(target, d)}</p>}
 					<div className="grid auto-rows-fr gap-3 text-center sm:grid-cols-2">
 						{missing ? <Button disabled>{dict.nav.download}</Button> : (
 							<a href={downloadBase + target.file} aria-label={tpl(d.downloadFor, { label: target.label })} className={buttonClass()}>
@@ -136,7 +140,7 @@ export function Downloads({
 					columns={[{ label: d.colSystem }, { label: d.colArch }, { label: d.colArchive }, { label: d.colSize, num: true }, { label: d.colSha }]}
 					rows={TARGET_LIST.map((t) => {
 						const a = nightly?.assets.find((x) => x.name === t.file) ?? null;
-						const unavailable = nightly !== null && a === null;
+						const unavailable = !offersTarget(t, archives);
 						return [
 							<button key="sys" type="button" onClick={() => choose(t.id)} className="text-left text-ink hover:underline hover:decoration-2 hover:underline-offset-4">
 								{t.osLabel}
@@ -147,7 +151,7 @@ export function Downloads({
 							</span>,
 							unavailable ? (
 								<span key="file" className="font-mono text-sm text-soft">
-									{t.file} <span className="text-xs">{d.nextNightlyTag}</span>
+									{t.file} <span className="text-xs">{t.cpu === 'legacy' ? d.legacyUnavailableTag : d.nextNightlyTag}</span>
 								</span>
 							) : (
 								<a key="file" href={downloadBase + t.file} className="link font-mono text-sm">

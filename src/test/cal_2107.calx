@@ -20,6 +20,8 @@ import std.zip.{Writer as ZipWriter}
 const OLD_TAG: str = "nightly-2026-12-10"
 const NEW_TAG: str = "nightly-2026-12-11"
 const UPGRADE_TAG: str = "nightly-2026-12-12"
+// A tag asked for by name, not the manifest's choice.
+const NAMED_TAG: str = "nightly-2026-12-09"
 
 fn check(got: String, want: str, what: str) {
     if got != want {
@@ -84,17 +86,19 @@ fn archive(file: String, program: String) -> List<u8> {
 
 // What a run of the worker against the loopback release server saw.
 struct Outcome {
-    // Paths the worker asked the server for, in order.
+    // Paths the worker asked the server for, in order, with `HEAD ` before a HEAD's.
     asked: List<String>
     logs: List<String>
     ready: bool
     ready_tag: String
 }
 
-// The release server: per tag, the archives it publishes and their bytes.
+// The release server: per tag, the archives its SHA256SUMS lists and their bytes, and those of
+// them it doesn't serve.
 struct Release {
     tag: String
     files: List<(String, List<u8>)>
+    unserved: List<String>
 }
 
 fn sums_of(r: Release) -> String {
@@ -116,7 +120,11 @@ fn serve(up: own Updater, server: own Server, releases: List<Release>, index: St
     var guard = 0
     while not ready and not errored and guard < 400 {
         if let req = srv.next(25) {
-            asked.push(req.path.copy())
+            if req.method == "HEAD" {
+                asked.push("HEAD {req.path}")
+            } else {
+                asked.push(req.path.copy())
+            }
             var answered = false
             if req.path == "/api/releases.json" {
                 srv.respond(req, Response.json(index.copy()))
@@ -131,7 +139,7 @@ fn serve(up: own Updater, server: own Server, releases: List<Release>, index: St
                         answered = true
                     } else {
                         for f in r.files {
-                            if req.path == "/releases/download/{r.tag}/{f.0}" {
+                            if req.path == "/releases/download/{r.tag}/{f.0}" and not r.unserved.contains(f.0) {
                                 srv.respond(req, Response.new(200, String("application/octet-stream"), f.1.copy()))
                                 answered = true
                                 break
@@ -254,13 +262,21 @@ fn both(tag: str, label: str) -> Release {
             (std_file.copy(), archive(std_file, "{label}_V3")),
             (legacy_file.copy(), archive(legacy_file, "{label}_V2")),
         ],
+        unserved: [],
     }
 }
 
 // A release from before Legacy archives, with only the Standard one.
 fn standard_only(tag: str, label: str) -> Release {
     let std_file = archive_name(standard_target())!
-    return Release { tag: String(tag), files: [(std_file.copy(), archive(std_file, "{label}_V3"))] }
+    return Release { tag: String(tag), files: [(std_file.copy(), archive(std_file, "{label}_V3"))], unserved: [] }
+}
+
+// A release whose SHA256SUMS lists the Legacy archive, but which answers 404 for it.
+fn legacy_listed_not_served(tag: str, label: str) -> Release {
+    var r = both(tag, label)
+    r.unserved.push(archive_name(legacy_target())!)
+    return r
 }
 
 fn archive_path(tag: str, target: String) -> String {
@@ -336,21 +352,70 @@ fn legacy_update_refuses_without_legacy_archive() {
     println("ok legacy update refused")
 }
 
-// The same for an explicit tag and `--force`, which skip the manifest's choice.
+// The same for a tag asked for by name with `--force`, which skips the manifest's choice: the
+// manifest's tag has both archives, the named one only the Standard archive, and only the named
+// tag's SHA256SUMS is read.
 fn legacy_forced_update_refuses_without_legacy_archive() {
     let c = fresh_case("v2-forced")
     var srv = Server.listen(0)!
     srv.log = false
     var up = start(c.copy(), legacy_target(), srv.url(), Locale.En)
-    up.send(UpdateMsg.ApplyUpdate { tag: String(NEW_TAG), include_plugins: false, force: true })
-    let o = serve(up, srv, [standard_only(NEW_TAG, "NEW")], manifest())
-    let refusal = updater_no_legacy_archive(Locale.En, String(NEW_TAG), archive_name(legacy_target())!, false)
+    up.send(UpdateMsg.ApplyUpdate { tag: String(NAMED_TAG), include_plugins: false, force: true })
+    let o = serve(up, srv, [both(NEW_TAG, "NEW"), standard_only(NAMED_TAG, "NAMED")], manifest())
+    let refusal = updater_no_legacy_archive(Locale.En, String(NAMED_TAG), archive_name(legacy_target())!, false)
     check_bool(has_log(o.copy(), refusal), true, "refusal for a forced update: {o.logs.join(" | ")}")
     check_bool(o.ready, false, String("refused forced update restarts"))
     check(text_of(c.exe.copy()), "INSTALLED", "refused forced update left the program")
-    check_bool(has_path(o.copy(), archive_path(NEW_TAG, standard_target())), false, String("refused forced update fetched the standard archive"))
+    check_bool(has_path(o.copy(), "/releases/download/{NAMED_TAG}/SHA256SUMS"), true, "named tag's checksums read: {o.asked}")
+    check_bool(has_path(o.copy(), "/releases/download/{NEW_TAG}/SHA256SUMS"), false, "manifest tag's checksums left alone: {o.asked}")
+    for tag in [NAMED_TAG, NEW_TAG] {
+        for target in [standard_target(), legacy_target()] {
+            let p = archive_path(tag, target.copy())
+            check_bool(has_path(o.copy(), p.copy()), false, "refused forced update fetched {p}")
+            check_bool(has_path(o.copy(), "HEAD {p}"), false, "refused forced update asked after {p}")
+        }
+    }
     remove_dir_all(c.root)!
     println("ok legacy forced update refused")
+}
+
+// SHA256SUMS lists the Legacy archive, but the release has none to give: the update is refused
+// at the HEAD for it, and neither archive is downloaded.
+fn legacy_update_refuses_listed_but_missing() {
+    let c = fresh_case("v2-listed")
+    var srv = Server.listen(0)!
+    srv.log = false
+    var up = start(c.copy(), legacy_target(), srv.url(), Locale.Es)
+    up.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: false, force: false })
+    let o = serve(up, srv, [legacy_listed_not_served(NEW_TAG, "NEW")], manifest())
+    let refusal = updater_no_legacy_archive(Locale.Es, String(NEW_TAG), archive_name(legacy_target())!, false)
+    check_bool(has_log(o.copy(), refusal), true, "refusal for a listed missing archive: {o.logs.join(" | ")}")
+    check_bool(o.ready, false, String("listed missing archive restarts"))
+    check(text_of(c.exe.copy()), "INSTALLED", "listed missing archive left the program")
+    check_bool(has_path(o.copy(), "HEAD {archive_path(NEW_TAG, legacy_target())}"), true, "legacy archive asked after: {o.asked}")
+    check_bool(has_path(o.copy(), archive_path(NEW_TAG, legacy_target())), false, String("listed missing archive downloaded"))
+    check_bool(has_path(o.copy(), archive_path(NEW_TAG, standard_target())), false, String("listed missing archive took the standard one"))
+    remove_dir_all(c.root)!
+    println("ok legacy update refused at a missing archive")
+}
+
+// The same for an upgrade, before the world is backed up.
+fn legacy_upgrade_refuses_listed_but_missing() {
+    let c = fresh_case("v2-upgrade-listed")
+    var srv = Server.listen(0)!
+    srv.log = false
+    var up = start(c.copy(), legacy_target(), srv.url(), Locale.Zh)
+    up.send(UpdateMsg.ApplyUpgrade { target_version: String("26.5"), backup: true, include_plugins: false, force: false })
+    let o = serve(up, srv, [legacy_listed_not_served(UPGRADE_TAG, "UP")], manifest())
+    let refusal = updater_no_legacy_archive(Locale.Zh, String(UPGRADE_TAG), archive_name(legacy_target())!, true)
+    check_bool(has_log(o.copy(), refusal), true, "refusal for an upgrade's listed missing archive: {o.logs.join(" | ")}")
+    check_bool(o.ready, false, String("upgrade's listed missing archive restarts"))
+    check(text_of(c.exe.copy()), "INSTALLED", "upgrade's listed missing archive left the program")
+    check_bool(is_dir(c.backups.copy()), false, String("upgrade's listed missing archive backed the world up"))
+    check_bool(has_path(o.copy(), archive_path(UPGRADE_TAG, legacy_target())), false, String("upgrade's listed missing archive downloaded"))
+    check_bool(has_path(o.copy(), archive_path(UPGRADE_TAG, standard_target())), false, String("upgrade's listed missing archive took the standard one"))
+    remove_dir_all(c.root)!
+    println("ok legacy upgrade refused at a missing archive")
 }
 
 // An upgrade is refused the same way, before the world is backed up.
@@ -367,6 +432,7 @@ fn legacy_upgrade_refuses_without_legacy_archive() {
     check(text_of(c.exe.copy()), "INSTALLED", "refused upgrade left the program")
     check_bool(is_dir(c.backups.copy()), false, String("refused upgrade backed the world up"))
     check_bool(has_path(o.copy(), archive_path(UPGRADE_TAG, standard_target())), false, String("refused upgrade fetched the standard archive"))
+    check_bool(has_path(o.copy(), archive_path(UPGRADE_TAG, legacy_target())), false, String("refused upgrade fetched a missing archive"))
     remove_dir_all(c.root)!
     println("ok legacy upgrade refused")
 }
@@ -394,5 +460,7 @@ pub fn main() {
     legacy_update_refuses_without_legacy_archive()
     legacy_forced_update_refuses_without_legacy_archive()
     legacy_upgrade_refuses_without_legacy_archive()
+    legacy_update_refuses_listed_but_missing()
+    legacy_upgrade_refuses_listed_but_missing()
     println("ok")
 }

@@ -146,6 +146,8 @@ export const CLIENT_ES: ClientDict = {
 		reqLinuxNoGlibc: 'Linux en {arch}, con libcurl y certificados CA.',
 		cpuStandard: 'Compilación estándar: requiere AVX2 (x86-64-v3). Para un procesador más antiguo, elige la compilación Legacy.',
 		cpuLegacy: 'Compilación Legacy: para procesadores sin AVX2 (x86-64-v2). Las actualizaciones siguen en compilaciones Legacy.',
+		legacyUnavailable: 'Esta versión no publicó una compilación Legacy.',
+		legacyUnavailableTag: '(no está en esta versión)',
 		recentBuilds: 'Compilaciones recientes',
 		releaseNotes: 'Lanzamiento en GitHub',
 		compareDiff: 'cambios',
