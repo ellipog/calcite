@@ -1233,23 +1233,26 @@ impl Guard {
     /// Runs `f`, a call into the plugin named `handler`, in its heap on `budget`. With
     /// `status_faults`, a negative status it returns is a fault too, as `on_call`'s is. The time of the
     /// service calls it makes that fault, which they add to the service clock at `clock`, isn't its
-    /// own. A service call gets no more than `cap` ticks of fuel where that's less than its own
-    /// budget (CAL-1760): what its caller has left, less what the caller keeps to go on with.
-    pub fn run<F: Fn() -> i32>(mut self, handler: String, budget: Budget, status_faults: bool, f: F, state: u64 = 0, loading: bool = false, clock: u64 = 0, cap: i64 = -1) -> Outcome {
+    /// own. A service's call, or a `mob_ai` layer's, gets no more than `cap` ticks of fuel where
+    /// that's less than its own budget (CAL-1760, CAL-1800): what its caller has left, less what
+    /// the caller keeps to go on with. With `own_cap`, the cap is a layer's own budget, short of
+    /// the whole milliseconds it gives only as it's rounded, and running out is its own fault.
+    pub fn run<F: Fn() -> i32>(mut self, handler: String, budget: Budget, status_faults: bool, f: F, state: u64 = 0, loading: bool = false, clock: u64 = 0, cap: i64 = -1, own_cap: bool = false) -> Outcome {
         let ms = self.call_ms(budget)
         if ms <= 0 {
             return Outcome { status: none, fault: none, micros: 0 }
         }
         // A capped call has the least fuel of every call it runs inside, so the runtime stops it
         // on its own fuel, never an outer call's, and running out is the cap's doing.
-        let capped = budget == Budget.Service and cap >= 0 and cap < ms * FUEL_PER_MS
+        let limited = cap >= 0 and cap < ms * FUEL_PER_MS
+        let capped = limited and not own_cap
         push_plugin_context(self.id, handler)
         let start = self.begin_call(budget)
         let nested = clock_ns(clock)
         var returned: i32? = none
         var stop: Stop? = none
         var fresh: Slots? = none
-        let fuel = if capped { cap } else { ms * FUEL_PER_MS }
+        let fuel = if limited { cap } else { ms * FUEL_PER_MS }
         match self.heap {
             some(h) => {
                 if loading {
@@ -1292,11 +1295,11 @@ impl Guard {
         let wall = self.took(start)
         let ns = own_ns(wall, clock, nested)
         pop_context()
-        // A service that ran out of what its caller had left, not its own fuel, isn't at fault
-        // (CAL-1760).
+        // A service or layer that ran out of what its caller had left, not its own fuel, isn't
+        // at fault (CAL-1760, CAL-1800).
         if capped {
             if let Stop.OutOfFuel(_) = stop.copy() {
-                var stopped = self.stopped_outer(ns)
+                var stopped = self.stopped_outer(budget, ns)
                 stopped.ran = true
                 stopped.wall = wall
                 return stopped
@@ -1313,11 +1316,13 @@ impl Guard {
     }
 
     /// Counts a service call that ran `ns` nanoseconds and stopped on the cap its caller's
-    /// time set, below its own budget: no fault, no status (CAL-1760).
-    pub fn stopped_outer(mut self, ns: u64) -> Outcome {
+    /// time set, below its own budget: no fault, no status (CAL-1760). A `mob_ai` layer's, on
+    /// `budget` `Budget.Tick`, is spent from its tick all the same (CAL-1800).
+    pub fn stopped_outer(mut self, budget: Budget, ns: u64) -> Outcome {
         self.calls += 1
         self.busy_ns += ns
         self.busy_micros += ns / 1000
+        if budget == Budget.Tick { self.tick_spent_ns += ns }
         return Outcome { status: none, fault: none, micros: ns / 1000, nanos: ns, outer: true }
     }
 
