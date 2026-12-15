@@ -64,6 +64,7 @@ import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ITEM_CONSUMED, EVENT_PLAYER_CHAT, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
+import plugin.abi_v1.{EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_RESPAWN}
 import plugin.loader.{EventOutcome}
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
@@ -451,6 +452,7 @@ impl AllocTrimGate {
 // A player on their way to another dimension: their entity, the dimension, by its place in the
 // world's, where in it they're going, and the source who sent them, if it's not they (CAL-69).
 struct Travel {
+    client: u64 = 0
     entity_id: i32
     to: usize
     x: f64
@@ -2239,6 +2241,7 @@ struct PortalExit {
 // it found there, `found`, whose chunk its ticket's put at, else where what it takes comes out,
 // `PLACE_PORTAL_TICKET`, and its sound played to a player, `PLAY_PORTAL_SOUND`.
 struct Crossing {
+    client: u64 = 0
     to: usize
     x: f64
     y: f64
@@ -4402,6 +4405,7 @@ struct Pose {
 }
 
 struct Source {
+    client: u64 = 0
     // A sign has the player's output and entity, but its own command authority.
     permission_player: usize? = none
     output: Output
@@ -24359,9 +24363,9 @@ impl Network {
 
     // Fires the region event `event` for the player in `slot`, in their slot, which their region
     // owns, with the directory as it is now; then what its handlers changed of the players is
-    // done (D2336). Where the player's client `sent` what it's for, it runs on the plugins'
-    // budget for clients (CAL-2019).
-    fn slot_event(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, sent: bool = false) -> EventOutcome {
+    // done (D2336). Charge an explicit initiating client, or this player's client where `sent`
+    // (CAL-2019).
+    fn slot_event(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, sent: bool = false, client: u64 = 0) -> EventOutcome {
         let raw = match self.connections[slot] {
             some(c) => plugin_player(c),
             none => return EventOutcome(),
@@ -24388,7 +24392,11 @@ impl Network {
                 d.host.bindings.region_player = p.info.player
                 d.host.bindings.region = p.region
                 d.host.bindings.region_world = p.info.world
-                if sent { d.host.client = p.info.player }
+                if client != 0 {
+                    d.host.client = client
+                } else if sent {
+                    d.host.client = p.info.player
+                }
                 outcome = d.host.dispatch_fields(event, SCOPE_REGION, input)
                 d.host.clear_region()
                 d.host.bindings.online = none
@@ -33615,8 +33623,8 @@ impl Network {
     // put at the place, and enter the new level, which sends its chunks, then their abilities,
     // the level's info, their inventory and the slot they hold, their effects and the post
     // effects (D514). In the same dimension, they're only put at the place (CAL-69).
-    fn change_dimension(mut self, con: mut Connection, to: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32) {
-        self.change_dimension_by(mut con, to, x, y, z, y_rot, x_rot, 0)
+    fn change_dimension(mut self, con: mut Connection, to: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, client: u64 = 0) {
+        self.change_dimension_by(mut con, to, x, y, z, y_rot, x_rot, 0, client)
     }
 
     // `change_dimension` of a change with `relatives`, `Relative`'s bits, as `teleport_by` takes
@@ -33625,10 +33633,10 @@ impl Network {
     // `enteredNetherPosition`; and once they're in the new level, `CHANGED_DIMENSION` is
     // triggered, then, from the Nether into the Overworld, `NETHER_TRAVEL` from where they went
     // into it, which is forgotten out of the Nether, `triggerDimensionChangeTriggers`.
-    fn change_dimension_by(mut self, con: mut Connection, to: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32) {
+    fn change_dimension_by(mut self, con: mut Connection, to: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32, client: u64 = 0) {
         let from = con.player.dim
-        if self.change_dimension_core(mut con, to, x, y, z, y_rot, x_rot, relatives) {
-            self.spectators_follow_player(mut con, from, x, y, z, y_rot, x_rot, relatives, false, none)
+        if self.change_dimension_core(mut con, to, x, y, z, y_rot, x_rot, relatives, client) {
+            self.spectators_follow_player(mut con, from, x, y, z, y_rot, x_rot, relatives, false, none, client)
         }
     }
 
@@ -33636,7 +33644,7 @@ impl Network {
     // before `teleportSpectators`, so portal callers can run `postTeleportTransition`
     // (`PLAY_PORTAL_SOUND`, `PLACE_PORTAL_TICKET`) before spectators follow. Returns whether
     // `con` changed to a different dimension.
-    fn change_dimension_core(mut self, con: mut Connection, to: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32) -> bool {
+    fn change_dimension_core(mut self, con: mut Connection, to: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32, client: u64 = 0) -> bool {
         let from = con.player.dim
         // In the same level, `connection.teleport` and `resetPosition` alone: their view moves at
         // the next `ChunkMap.tick`, `updateChunkTracking`, and their tickets as their client's
@@ -33721,7 +33729,21 @@ impl Network {
         con.player.status.sent_xp = -1
         con.player.status.sent_health = -1.0f32
         con.player.status.sent_food = -1
+        self.player_changed_world(mut con, from, client)
         return true
+    }
+
+    fn player_changed_world(mut self, con: mut Connection, from: usize, client: u64) {
+        let to = con.player.dim
+        if from == to or not self.plugins_listen(EVENT_PLAYER_CHANGE_WORLD) { return }
+        let lent = self.lend_player(con)
+        if not lent { return }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+        fields.insert(String("from"), Tag.Long(i64.wrap(AbiHandle.make(HANDLE_WORLD, u32.wrap(from), 1).raw)))
+        fields.insert(String("to"), Tag.Long(i64.wrap(AbiHandle.make(HANDLE_WORLD, u32.wrap(to), 1).raw)))
+        _ = self.slot_event(con.conn.slot(), EVENT_PLAYER_CHANGE_WORLD, fields, client: client)
+        self.take_lent(mut con, lent)
     }
 
     // Whether the dimension at `d` is vanilla's `minecraft:` one named `path`.
@@ -74266,12 +74288,12 @@ impl Network {
     // 0, 0, 0 to them alone, `PLAY_PORTAL_SOUND`, and a portal ticket's put 3 about the chunk of
     // the portal it found, `placePortalTicket`, or of where they came out of one it built,
     // `PLACE_PORTAL_TICKET`.
-    fn portal_travel(mut self, con: mut Connection, exit: PortalExit) {
+    fn portal_travel(mut self, con: mut Connection, exit: PortalExit, client: u64 = 0) {
         if self.dim_is(exit.to, "the_nether") and not self.world.nether_portals {
             return
         }
         let from = con.player.dim
-        let changed = self.change_dimension_core(mut con, exit.to, exit.x, exit.y, exit.z, exit.y_rot, 0.0f32, 504)
+        let changed = self.change_dimension_core(mut con, exit.to, exit.x, exit.y, exit.z, exit.y_rot, 0.0f32, 504, client)
         self.send(mut con, ClientboundLevelEvent { kind: 1032, pos: BlockPos { x: 0, y: 0, z: 0 }, data: 0, global: false }, State.Play)
         let (tx, tz) = match exit.found {
             some((fx, _, fz)) => (fx, fz),
@@ -74281,7 +74303,7 @@ impl Network {
         self.level_lines()
         self.levels[exit.to].dispatch()
         if changed {
-            self.spectators_follow_player(mut con, from, exit.x, exit.y, exit.z, exit.y_rot, 0.0f32, 504, true, exit.found)
+            self.spectators_follow_player(mut con, from, exit.x, exit.y, exit.z, exit.y_rot, 0.0f32, 504, true, exit.found, client)
         }
     }
 
@@ -74418,12 +74440,13 @@ impl Network {
                 let self_id = con.player.entity_id
                 self.set_camera(mut con, none, self_id, true)
             }
+            let client = if self.plugins_listen(EVENT_PLAYER_CHANGE_WORLD) { plugin_player(con) } else { 0 }
             if gateway {
                 self.gateway_travel(mut con, process)
             } else if end {
-                self.end_portal_travel(mut con)
+                self.end_portal_travel(mut con, client)
             } else if let e = exit {
-                self.portal_travel(mut con, e)
+                self.portal_travel(mut con, e, client)
             }
         } else {
             self.send(mut con, ClientboundSystemChat { content: Component.translatable("spectator.cannot_teleport", []).colored("red"), overlay: true }, State.Play)
@@ -74619,7 +74642,7 @@ impl Network {
     // still, nothing heard and no ticket, `DO_NOTHING`, into the Nether only where portals may
     // take them there, `isAllowedToEnterPortal`, told first where the block their spawn's set by
     // is missing. Where the world has no End, nowhere.
-    fn end_portal_travel(mut self, con: mut Connection) {
+    fn end_portal_travel(mut self, con: mut Connection, client: u64 = 0) {
         if not self.dim_is(con.player.dim, "the_end") {
             let to = self.the_end() else return
             if con.player.mode != GameType.Spectator {
@@ -74633,13 +74656,13 @@ impl Network {
             let ex = f64(END_SPAWN_X) + 0.5
             let ey = f64(END_SPAWN_Y - 1)
             let ez = f64(END_SPAWN_Z) + 0.5
-            let changed = self.change_dimension_core(mut con, to, ex, ey, ez, 90.0f32, 0.0f32, END_RELATIVES)
+            let changed = self.change_dimension_core(mut con, to, ex, ey, ez, 90.0f32, 0.0f32, END_RELATIVES, client)
             self.send(mut con, ClientboundLevelEvent { kind: 1032, pos: BlockPos { x: 0, y: 0, z: 0 }, data: 0, global: false }, State.Play)
             self.levels[to].load_portal(ChunkPos { x: i32.saturate(con.player.x.floor()) >> 4, z: i32.saturate(con.player.z.floor()) >> 4 })
             self.level_lines()
             self.levels[to].dispatch()
             if changed {
-                self.spectators_follow_player(mut con, from, ex, ey, ez, 90.0f32, 0.0f32, END_RELATIVES, true, none)
+                self.spectators_follow_player(mut con, from, ex, ey, ez, 90.0f32, 0.0f32, END_RELATIVES, true, none, client)
             }
             return
         }
@@ -74654,7 +74677,7 @@ impl Network {
         if missing {
             self.send(mut con, ClientboundGameEvent { event: NO_RESPAWN_BLOCK_AVAILABLE, param: 0.0 }, State.Play)
         }
-        self.change_dimension_by(mut con, d, x, y, z, y_rot, x_rot, 0)
+        self.change_dimension_by(mut con, d, x, y, z, y_rot, x_rot, 0, client)
     }
 
     // What isn't a player, the entity `id` of the level at `d`, through a nether portal, `way`,
@@ -74969,8 +74992,8 @@ impl Network {
     // at `d` by a command (CAL-167), `x`, `y`, `z` and its turn each the change from where it is
     // along what `relatives` makes relative, as `performTeleport` gives them: as `cross_entity`
     // takes it, what rides it with it (CAL-492), no portal's.
-    fn command_cross(mut self, ed: usize, id: i32, d: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32) {
-        let c = Crossing { to: d, x: x, y: y, z: z, y_rot: y_rot, x_rot: x_rot, relatives: relatives }
+    fn command_cross(mut self, ed: usize, id: i32, d: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32, client: u64) {
+        let c = Crossing { to: d, x: x, y: y, z: z, y_rot: y_rot, x_rot: x_rot, relatives: relatives, client: client }
         _ = self.cross_entity(ed, id, c, false)
         self.level_lines()
         self.levels[d].dispatch()
@@ -75085,7 +75108,7 @@ impl Network {
             self.levels[c.to].place_portal_ticket(ChunkPos { x: px, z: pz })
         }
         // Then those watching it follow, `teleportSpectators` (CAL-701, CAL-1437).
-        self.spectators_follow(ed, id, c.to, c.x, c.y, c.z, c.y_rot, c.x_rot, c.relatives, c.portal, c.found)
+        self.spectators_follow(ed, id, c.to, c.x, c.y, c.z, c.y_rot, c.x_rot, c.relatives, c.portal, c.found, c.client)
         return some(made_id)
     }
 
@@ -75155,7 +75178,7 @@ impl Network {
                 self.connections[slot] = some(con)
                 if went {
                     if changed {
-                        self.spectators_follow(d, r, pc.to, pc.x, pc.y, pc.z, pc.y_rot, pc.x_rot, pc.relatives, pc.portal, pc.found)
+                        self.spectators_follow(d, r, pc.to, pc.x, pc.y, pc.z, pc.y_rot, pc.x_rot, pc.relatives, pc.portal, pc.found, pc.client)
                     }
                     out.push((r, true))
                 }
@@ -75184,7 +75207,7 @@ impl Network {
         if con.player.removed {
             return (false, false)
         }
-        let changed = self.change_dimension_core(mut con, c.to, c.x, c.y, c.z, c.y_rot, c.x_rot, c.relatives)
+        let changed = self.change_dimension_core(mut con, c.to, c.x, c.y, c.z, c.y_rot, c.x_rot, c.relatives, c.client)
         if c.portal {
             self.send(mut con, ClientboundLevelEvent { kind: 1032, pos: BlockPos { x: 0, y: 0, z: 0 }, data: 0, global: false }, State.Play)
             let (tx, tz) = match c.found {
@@ -76722,7 +76745,8 @@ impl Network {
                     self.connections[slot] = some(con.copy())
                     lent = true
                 }
-                let source = Source { output: Output.Player(slot), entity: some(slot), x: f64(x) + 0.5, y: f64(y) + 0.5, z: f64(z) + 0.5, x_rot: 0.0f32, y_rot: 0.0f32, dim: d, level: GAMEMASTERS, silent: true }
+                let client = if self.plugins_listen(EVENT_PLAYER_CHANGE_WORLD) { plugin_player(con) } else { 0 }
+                let source = Source { output: Output.Player(slot), entity: some(slot), x: f64(x) + 0.5, y: f64(y) + 0.5, z: f64(z) + 0.5, x_rot: 0.0f32, y_rot: 0.0f32, dim: d, level: GAMEMASTERS, silent: true, client: client }
                 let input = if command.starts_with("/") { command[1..command.len()] } else { command.copy() }
                 self.run_command(source, input, List<(String, ChatMessage)>())
                 if lent {
@@ -81452,7 +81476,8 @@ impl Network {
         let turn = wrap_degrees(y_rot)
         let tilt = wrap_degrees(x_rot)
         if con.player.dim != d {
-            self.change_dimension_by(mut con, d, x, y, z, turn, tilt, 0)
+            let client = if self.plugins_listen(EVENT_PLAYER_CHANGE_WORLD) { plugin_player(con) } else { 0 }
+            self.change_dimension_by(mut con, d, x, y, z, turn, tilt, 0, client)
         } else {
             self.teleport_by(mut con, x, y, z, turn, tilt, 0)
             reset_position(mut con)
@@ -92668,7 +92693,11 @@ impl Network {
         self.connections[slot] = some(con)
         var ran = false
         if let (text, signed) = run {
-            if let source = self.player_source(slot) {
+            if let original = self.player_source(slot) {
+                var source = original
+                if self.plugins_listen(EVENT_PLAYER_CHANGE_WORLD) {
+                    source.client = plugin_player(self.connections[slot]!)
+                }
                 self.task_begun()
                 self.run_command(source, text, signed)
                 self.task_ended()
@@ -100954,12 +100983,12 @@ impl Network {
                         turn = some((c.player.y_rot, c.player.x_rot))
                     }
                     if let (y_rot, x_rot) = turn {
-                        try self.perform_teleport(slot, d, x, y, z, 0, y_rot, x_rot, none, false, false)
+                        try self.perform_teleport(slot, d, x, y, z, 0, y_rot, x_rot, none, false, false, source.client)
                     }
                 },
                 Picked.Entity(ed, id) => {
                     if let pose = self.picked_pose(found[k]) {
-                        try self.entity_teleport(ed, id, d, x, y, z, 0, pose.y_rot, pose.x_rot, none, false)
+                        try self.entity_teleport(ed, id, d, x, y, z, 0, pose.y_rot, pose.x_rot, none, false, source.client)
                     }
                 },
             }
@@ -101650,8 +101679,8 @@ impl Network {
     // A spectator's command refresh can disable the provider while the player
     // they follow is out of their slot. Revoke that player's grants before
     // returning to gameplay, with the spectators back to receive rank clears.
-    fn spectators_follow_player(mut self, con: mut Connection, from: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32, portal: bool, found: (i32, i32, i32)?) {
-        self.spectators_follow(from, con.player.entity_id, con.player.dim, x, y, z, y_rot, x_rot, relatives, portal, found)
+    fn spectators_follow_player(mut self, con: mut Connection, from: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32, portal: bool, found: (i32, i32, i32)?, client: u64 = 0) {
+        self.spectators_follow(from, con.player.entity_id, con.player.dim, x, y, z, y_rot, x_rot, relatives, portal, found, client)
         if self.permission_cleanup_pending { self.expire_provider_changes(mut con) }
     }
 
@@ -101660,7 +101689,7 @@ impl Network {
     // `y_rot`, `x_rot`, along what `relatives` makes relative, `ServerPlayer.teleport` (including
     // `postTeleportTransition`: `PLAY_PORTAL_SOUND` and `PLACE_PORTAL_TICKET` where `portal`),
     // then their camera theirs again, `setCamera(null)`.
-    fn spectators_follow(mut self, from: usize, id: i32, to: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32, portal: bool, found: (i32, i32, i32)?) {
+    fn spectators_follow(mut self, from: usize, id: i32, to: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32, portal: bool, found: (i32, i32, i32)?, client: u64 = 0) {
         for slot in 0..self.connections.len() {
             if not self.playing(slot) {
                 continue
@@ -101673,7 +101702,7 @@ impl Network {
                 continue
             }
             var spectator = self.connections[slot].take() else continue
-            let changed = self.change_dimension_core(mut spectator, to, x, y, z, y_rot, x_rot, relatives)
+            let changed = self.change_dimension_core(mut spectator, to, x, y, z, y_rot, x_rot, relatives, client)
             if portal {
                 self.send(mut spectator, ClientboundLevelEvent { kind: 1032, pos: BlockPos { x: 0, y: 0, z: 0 }, data: 0, global: false }, State.Play)
                 let (tx, tz) = match found {
@@ -101685,7 +101714,7 @@ impl Network {
             let spectator_id = spectator.player.entity_id
             self.connections[slot] = some(spectator)
             if changed {
-                self.spectators_follow(from, spectator_id, to, x, y, z, y_rot, x_rot, relatives, portal, found)
+                self.spectators_follow(from, spectator_id, to, x, y, z, y_rot, x_rot, relatives, portal, found, client)
             }
             if let taken = self.connections[slot].take() {
                 var back = taken
@@ -110794,8 +110823,8 @@ impl Network {
                         pose = now
                     }
                     match victim {
-                        Picked.Player(slot) => try self.perform_teleport(slot, pose.dim, pose.x, pose.y, pose.z, 0, pose.y_rot, pose.x_rot, none, source.eyes, true),
-                        Picked.Entity(ed, id) => try self.entity_teleport(ed, id, pose.dim, pose.x, pose.y, pose.z, 0, pose.y_rot, pose.x_rot, none, source.eyes),
+                        Picked.Player(slot) => try self.perform_teleport(slot, pose.dim, pose.x, pose.y, pose.z, 0, pose.y_rot, pose.x_rot, none, source.eyes, true, source.client),
+                        Picked.Entity(ed, id) => try self.entity_teleport(ed, id, pose.dim, pose.x, pose.y, pose.z, 0, pose.y_rot, pose.x_rot, none, source.eyes, source.client),
                     }
                 }
                 let target_name = self.picked_name(target)
@@ -110869,8 +110898,8 @@ impl Network {
                         none => relatives |= 8 | 16,
                     }
                     match victim {
-                        Picked.Player(slot) => try self.perform_teleport(slot, d, x, y, z, relatives, y_rot, x_rot, look, source.eyes, true),
-                        Picked.Entity(ed, id) => try self.entity_teleport(ed, id, d, x, y, z, relatives, y_rot, x_rot, look, source.eyes),
+                        Picked.Player(slot) => try self.perform_teleport(slot, d, x, y, z, relatives, y_rot, x_rot, look, source.eyes, true, source.client),
+                        Picked.Entity(ed, id) => try self.entity_teleport(ed, id, d, x, y, z, relatives, y_rot, x_rot, look, source.eyes, source.client),
                     }
                 }
                 let (fx, fy, fz) = (format_fixed(x, 6), format_fixed(y, 6), format_fixed(z, 6))
@@ -110894,7 +110923,7 @@ impl Network {
     // anchored; then, not gliding, their motion up and down none and on the ground. Not where
     // `settle` isn't, as `teleportTo` alone, for `spreadplayers`, leaves them. One who's
     // been removed isn't moved.
-    fn perform_teleport(mut self, slot: usize, d: usize, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32, look: Toward?, from_eyes: bool, settle: bool) ! Failure {
+    fn perform_teleport(mut self, slot: usize, d: usize, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32, look: Toward?, from_eyes: bool, settle: bool, client: u64 = 0) ! Failure {
         let (bx, by, bz) = (mth_floor(x), mth_floor(y), mth_floor(z))
         if by < -20000000 or by >= 20000000 or bx < -30000000 or bz < -30000000 or bx >= 30000000 or bz >= 30000000 {
             fail Failure.alone(Component.translatable("commands.teleport.invalidPosition", []))
@@ -110925,7 +110954,7 @@ impl Network {
         self.remove_vehicle_now(was_in, mut con)
         // Into another level as `ServerPlayer.teleport` takes them, as a portal does (CAL-167).
         if con.player.dim != d {
-            self.change_dimension_by(mut con, d, cx, cy, cz, c_y_rot, c_x_rot, relatives)
+            self.change_dimension_by(mut con, d, cx, cy, cz, c_y_rot, c_x_rot, relatives, client)
         } else {
             self.teleport_by(mut con, cx, cy, cz, c_y_rot, c_x_rot, relatives)
             reset_position(mut con)
@@ -110955,7 +110984,7 @@ impl Network {
     // told of its teleport, `sendTeleportTransitionToPlayers` (CAL-492): one who steers it,
     // `getControllingPassenger`, as the command gives it, relative where it's relative, the others
     // where it is now; those who see it but don't ride it only where they're told at all.
-    fn entity_teleport(mut self, ed: usize, id: i32, d: usize, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32, look: Toward?, from_eyes: bool) ! Failure {
+    fn entity_teleport(mut self, ed: usize, id: i32, d: usize, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32, look: Toward?, from_eyes: bool, client: u64) ! Failure {
         let (bx, by, bz) = (mth_floor(x), mth_floor(y), mth_floor(z))
         if by < -20000000 or by >= 20000000 or bx < -30000000 or bz < -30000000 or bx >= 30000000 or bz >= 30000000 {
             fail Failure.alone(Component.translatable("commands.teleport.invalidPosition", []))
@@ -110975,7 +111004,7 @@ impl Network {
         let part = held.list.part_of(id) != none
         self.put_entities(ed, held)
         if ed != d {
-            self.command_cross(ed, id, d, cx, cy, cz, c_y_rot, c_x_rot, relatives)
+            self.command_cross(ed, id, d, cx, cy, cz, c_y_rot, c_x_rot, relatives, client)
             return
         }
         // What it's to face: a place, or the feet or eyes of a player as they are now, or of an
@@ -112381,7 +112410,7 @@ impl Network {
             self.levels[to].load_portal(chunk)
             self.level_lines()
             self.levels[to].dispatch()
-            self.travels.push(Travel { entity_id: entity_id, to: to, x: x, z: z, told: if me { none } else { some(source) } })
+            self.travels.push(Travel { entity_id: entity_id, to: to, x: x, z: z, told: if me { none } else { some(source) }, client: source.client })
         }
         return 1
     }
@@ -112427,7 +112456,7 @@ impl Network {
             let (x, y, z) = self.standing_place(to, t.x, con.player.y, t.z)
             let y_rot = con.player.y_rot
             let x_rot = con.player.x_rot
-            self.change_dimension(mut con, to, x, y, z, y_rot, x_rot)
+            self.change_dimension(mut con, to, x, y, z, y_rot, x_rot, t.client)
             let name = self.world.dims[to].id.to_string()
             let ploc = self.player_locale(con)
             self.system_message(mut con, Component.literal(cmd_dimension_self(ploc, name.copy())))
@@ -127336,15 +127365,16 @@ impl Network {
         if con.prepare.portal {
             return
         }
+        let from = con.player.dim
+        let original = con.prepare.dim
+        let (d, x, y, z) = self.respawn_destination(mut con)
         if not con.player.removed {
             self.remove_dead(mut con)
         }
         self.player_goes(con)
-        let d = con.prepare.dim
         let missing = con.prepare.missing
         let keep_all = con.prepare.keep_all
         let kept: RespawnConfig? = if missing { none } else { con.player.respawn.copy() }
-        let (x, y, z) = (con.prepare.x, con.prepare.y, con.prepare.z)
         let y_rot = if finite(con.prepare.y_rot) { con.prepare.y_rot } else { 0.0f32 }
         var x_rot = 0.0f32
         if finite(con.prepare.x_rot) {
@@ -127445,17 +127475,48 @@ impl Network {
         self.enter_level(mut con)
         self.init_inventory(mut con)
         if not keep_all {
-            self.anchor_depletes(mut con, d)
+            self.anchor_depletes(mut con, original)
         }
         reset_position(mut con)
         // After the credits, from the End into the Overworld, wherever they are (D586).
         if keep_all {
-            self.dimension_criteria(mut con, String("minecraft:the_end"), String("minecraft:overworld"))
+            let destination = if d == original { String("minecraft:overworld") } else { self.world.dims[d].id.to_string() }
+            self.dimension_criteria(mut con, String("minecraft:the_end"), destination)
+            let client = plugin_player(con)
+            self.player_changed_world(mut con, from, client)
             return
         }
         if self.world.settings.hardcore {
             _ = self.mode_changed(mut con, GameType.Spectator)
         }
+        let client = plugin_player(con)
+        self.player_changed_world(mut con, from, client)
+    }
+
+    fn respawn_destination(mut self, con: mut Connection) -> (usize, f64, f64, f64) {
+        let vanilla = (con.prepare.dim, con.prepare.x, con.prepare.y, con.prepare.z)
+        if not self.plugins_listen(EVENT_PLAYER_RESPAWN) { return vanilla }
+        let (d, x, y, z) = vanilla
+        let lent = self.lend_player(con)
+        if not lent { return vanilla }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+        fields.insert(String("world"), Tag.Long(i64.wrap(AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw)))
+        fields.insert(String("at"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+        let outcome = self.slot_event(con.conn.slot(), EVENT_PLAYER_RESPAWN, fields, true)
+        self.take_lent(mut con, lent)
+        let edited = outcome.fields else return vanilla
+        let Tag.Long(raw) = edited["world"] else return vanilla
+        let world = AbiHandle { raw: u64.wrap(raw) }
+        let to = usize(world.index())
+        if not world.is(HANDLE_WORLD) or world.generation() != 1 or to >= self.levels.len() { return vanilla }
+        let Tag.List(at) = edited["at"] else return vanilla
+        if at.len() != 3 { return vanilla }
+        let Tag.Double(px) = at[0] else return vanilla
+        let Tag.Double(py) = at[1] else return vanilla
+        let Tag.Double(pz) = at[2] else return vanilla
+        if not (px >= -30000000.0 and px < 30000000.0 and py >= -20000000.0 and py < 20000000.0 and pz >= -30000000.0 and pz < 30000000.0) { return vanilla }
+        return (to, px, py, pz)
     }
 
     // The player of `con` as they respawn, their `ServerPlayer` removed (CAL-1356): what every
@@ -130788,7 +130849,7 @@ fn passenger_crossing(c: Crossing, v: (f64, f64, f64, f32, f32), p: (f64, f64, f
     let x = c.x + (if c.relatives & 1 != 0 { 0.0 } else { px - vx })
     let y = c.y + (if c.relatives & 2 != 0 { 0.0 } else { py - vy })
     let z = c.z + (if c.relatives & 4 != 0 { 0.0 } else { pz - vz })
-    return Crossing { to: c.to, x: x, y: y, z: z, y_rot: y_rot, x_rot: x_rot, relatives: c.relatives, found: c.found, portal: c.portal, end: c.end }
+    return Crossing { to: c.to, x: x, y: y, z: z, y_rot: y_rot, x_rot: x_rot, relatives: c.relatives, found: c.found, portal: c.portal, end: c.end, client: c.client }
 }
 
 // Where `c` puts what's at `e`, as it's turned, moving `m`, `PositionMoveRotation.calculateAbsolute`
