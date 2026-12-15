@@ -63,8 +63,10 @@ La fijación de una dimensión tiene preferencia sobre la fijación `*`. Una fij
 | `goal_remove(target, selector, goal, priority)` | Nada. Quita una meta de las metas de un tipo de mob, como dice [Metas de mobs](#mob-goals). | `missing_capability` sin `providers`. `not_found` para un nombre que ninguna meta de vanilla tiene. `unsupported` para un tipo que no sea un mob guiado por metas, como un aldeano. `bad_argument` para un selector distinto de 0 o 1, `*` o un objetivo que no sea un ID con espacio de nombres, o una prioridad menor que -1. `conflict` para una meta que cubre un cambio anterior. `wrong_phase` después de la carga. |
 | `goal_move(target, selector, goal, priority, to)` | Nada. Da a la meta la prioridad `to`. | Como `goal_remove`, y `bad_argument` para un `to` menor que 0. |
 | `goal_add(target, selector, priority, flags, every_tick)` | El handle de la meta, el objetivo de sus llamadas `goal`. `@goal` lo crea por ti mientras se carga el plugin. | Como `goal_remove` sin `not_found`, y `bad_argument` para una prioridad menor que 0 o unos flags que no sean 1, 2, 4 y 8 sumados. |
+| `path_malus_set(target, path_type, malus)` | Nada. Fija el malus de un tipo de mob para un tipo de ruta, como dice [Costes de rutas](#path-costs). | `missing_capability` sin `providers`. `unsupported` para un tipo que no sea un mob. `bad_argument` para `*` o un objetivo que no sea un ID con espacio de nombres, un tipo de ruta que no exista, o un malus que no sea finito o sea menor que -1. `conflict` para un malus que fijó un cambio anterior. `wrong_phase` después de la carga. |
+| `path_block_type_set(state, path_type)` | Nada. Da un tipo de ruta a un estado de bloque. | `missing_capability` sin `providers`. `bad_argument` para un estado que ningún bloque tenga, o un tipo de ruta que un bloque no pueda tener por sí mismo. `conflict` para un estado al que un cambio anterior dio tipo. `wrong_phase` después de la carga. |
 
-Aún no están en el host: `auth_complete`. Devuelve `unsupported`.
+Aún no están en el host: `auth_complete`, `block_state_resolve`. Devuelven `unsupported`.
 
 ## Comprobaciones de permisos {#permission-checks}
 
@@ -245,6 +247,50 @@ Las llamadas se ejecutan en el hilo del servidor en mitad del turno del mob, y l
 Una llamada que falla, se queda sin tiempo o devuelve un error responde que no en `can_use` y `can_continue`, y no hace nada en las demás fases. Un `stop` que su plugin no puede responder suelta la ruta del mob donde la meta tiene el control de movimiento, y su objetivo donde tiene el control de objetivo. A un plugin desactivado durante un tick no se le consulta nada más y responde que no hasta el siguiente tick. Entonces se deshacen sus cambios: las metas quitadas vuelven, las movidas vuelven a sus prioridades, y sus propias metas se retiran sin llamar a `stop`, y un mob en el que una estaba en marcha suelta su ruta y su objetivo como arriba. Un tipo con reclamaciones de `"mob_ai"` ejecuta sus metas, incluidas las de los plugins, solo donde su cadena de reclamaciones llega a vanilla, como dice [Envoltorios](#wraps), así que nunca bajo un reemplazo que no llame a vanilla.
 
 Un tipo con una meta de plugin solo se ejecuta en el hilo del servidor, nunca en hilos de trabajo, porque sus metas llaman al plugin en mitad del turno de cada mob. Una meta de plugin cuesta tiempo de tick: 200 zombis con una que responde al instante, junto a otros 400 mobs, añadieron 3,7 ms por tick en una región y 1,9 ms repartidos en cuatro. Quitar o mover metas no saca a un tipo de los hilos de trabajo.
+
+## Costes de rutas {#path-costs}
+
+Un plugin puede cambiar lo que cuestan las rutas de los mobs sin quedarse con la búsqueda de rutas. `path_malus_set` fija el malus de un tipo de mob para un [tipo de ruta](../../../../../docs/plugins/api/types.md#pathtype), el `setPathfindingMalus` de vanilla, y `path_block_type_set` da a un estado de bloque el tipo de ruta que le da la búsqueda de rutas. Necesitan la capacidad `providers` y solo funcionan mientras el plugin se carga.
+
+```calx
+import calcite.{AbiError, GlobalCtx, PATH_TYPE_DAMAGING, PATH_TYPE_WATER, REGISTRY_BLOCK, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "thorns")
+pub struct Thorns {
+    paths: Paths
+}
+
+// Zombies keep out of water, and every mob's paths keep a block away from thorns.
+pub struct Paths {}
+
+impl Part for Paths {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.path_malus_set(String("minecraft:zombie"), PATH_TYPE_WATER, -1.0f32)
+        let thorns = try ctx.registry_register(REGISTRY_BLOCK, String("thorns"), try nbt(#"{template: "minecraft:dead_bush"}"#))
+        let state = try ctx.block_states_register(thorns, try nbt(#"{}"#))
+        try ctx.path_block_type_set(state, PATH_TYPE_DAMAGING)
+    }
+}
+
+fn nbt(snbt: str) -> List<u8> ! AbiError {
+    let ok(tag) = parse_snbt(String(snbt)) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return to_bytes(tag)
+}
+```
+
+Registrar el bloque también necesita la capacidad `registries`.
+
+- Un malus se aplica a todos los mobs del tipo: a los creados desde entonces, y a los ya cargados desde el siguiente tick. Prevalece sobre el malus propio del tipo y sobre cualquier cambio que las metas o la navegación del mob le hagan después, como el malus de agua de un lobo mientras sigue a su dueño. -1 mantiene las rutas fuera de los bloques de ese tipo de ruta, 0 no añade nada, y un valor mayor añade eso a cada paso hacia uno de ellos.
+- El tipo de ruta de un estado de bloque se aplica a todos los mobs desde el siguiente tick. Los bloques abiertos de alrededor toman su tipo de él como en vanilla: junto a un estado `damaging` son `damaging_in_neighbor`, que cuesta 8 salvo que un malus lo cambie. A un estado solo se le puede dar un tipo que un bloque pueda tener por sí mismo: `blocked`, `open`, `drop_down`, `powder_snow`, `fence`, `lava`, `water`, `rail`, `fire`, `damaging`, `door_open`, `door_wood_closed`, `door_iron_closed`, `leaves`, `sticky`, `avoid_in_air` o `damage_cautious`.
+- El ID de un estado de vanilla no se puede buscar por nombre hasta que `block_state_resolve` esté en el host, así que por ahora da tipos a los estados de los bloques propios del plugin, que devuelve `block_states_register`.
+- Un segundo malus para el mismo tipo y tipo de ruta, o un segundo tipo de ruta para el mismo estado, de este plugin o de otro, devuelve `conflict`, así que lo conserva el plugin que se cargó primero.
+- Ninguna búsqueda de rutas llama al plugin, así que los mobs siguen buscando en hilos de trabajo, y una grabación se reproduce igual.
+- Un mob conserva la ruta que ya encontró hasta que busca otra, así que un cambio, y también deshacerlo, solo afecta a las rutas que los mobs encuentran desde entonces.
+
+Cuando el plugin se desactiva, o se recarga a una versión que ya no hace un cambio, el cambio se deshace en el siguiente tick: los mobs vuelven a los malus de su tipo, con lo que hayan cambiado sus metas, y los estados a sus propios tipos de ruta.
 
 ## Proveedores {#providers}
 

@@ -53,6 +53,7 @@ import plugin.host.{Bindings, EventCall, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalE
 import world.goal_names.{edit_name}
 import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
 import world.mob.{species_named}
+import world.paths.{PathTable}
 import plugin.isolation.{Budget, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, FUEL_PER_MS, Fault, FaultKind, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, own_ns, routed_clock, set_clock, set_table, stalled_clock}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate}
 import protocol.wire.{DecodeError, Reader, Writer}
@@ -1944,6 +1945,9 @@ pub struct PluginHost {
     /// or is disabled, which the server reads between ticks to edit its mobs' goals again
     /// (CAL-1853).
     pub goal_version: u64 = 0
+    /// How many times the enabled plugins' path edits have changed, as `goal_version` counts goal
+    /// edits' (CAL-2138).
+    pub path_version: u64 = 0
     // Open replay dimensions have no ChunkJobs to hold their provider plans.
     replay_choices: List<TerrainChoice> = []
     terrain_scratch: TerrainScratch? = none
@@ -2432,6 +2436,7 @@ impl PluginHost {
                     if event < PLUGIN_EVENT_BASE { _ = self.hooks.add(event) }
                 }
                 if registration.goals.len() != self.bindings.goal_edits.value.len() { self.goal_version += 1 }
+                if registration.paths.len() != self.bindings.path_edits.value.len() { self.path_version += 1 }
                 self.bindings.commit(registration)
             }
             self.posts.extend(out.effects.posts)
@@ -2582,6 +2587,24 @@ impl PluginHost {
         var table = GoalTable()
         for (s, e) in goals { table.goals.insert(s, Shared(e.copy())) }
         for (s, e) in targets { table.targets.insert(s, Shared(e.copy())) }
+        return table
+    }
+
+    /// What the enabled plugins change of pathfinding (CAL-2138): each mob type's maluses and each
+    /// block state's path type, in load order, then each plugin's in the order it set them.
+    pub fn path_table(self) -> PathTable {
+        var table = PathTable()
+        for r in self.bindings.path_edits.value {
+            let i = usize(r.plugin)
+            if i >= self.plugins.len() or not self.plugins[i].enabled { continue }
+            if r.block {
+                table.blocks.push((r.state, r.path_type))
+                continue
+            }
+            let species = species_named(r.target) else continue
+            if not table.maluses.contains(species) { table.maluses.insert(species, List<(u8, f32)>()) }
+            table.maluses[species].push((r.path_type, r.malus))
+        }
         return table
     }
 
@@ -3010,6 +3033,8 @@ impl PluginHost {
         // Its goal edits end, which the server undoes in its mobs between ticks, never under a
         // goal selector's pass (CAL-1853).
         if self.bindings.drop_goal_edits(u32.wrap(i)) { self.goal_version += 1 }
+        // Its path edits end too, undone between ticks as well (CAL-2138).
+        if self.bindings.drop_path_edits(u32.wrap(i)) { self.path_version += 1 }
         if let Backend.Wasm(_, _) = self.plugins[i].backend { self.plugins[i].backend = Backend.None }
         self.rebuild_hooks()
     }
@@ -5264,6 +5289,9 @@ impl PluginHost {
         // the first handle, rather than clash with them (CAL-1853).
         let goal_edits = self.bindings.goal_edits.copy()
         let had_goals = self.bindings.drop_goal_edits(u32.wrap(i))
+        // So are its path edits, which the new version sets again without a conflict (CAL-2138).
+        let path_edits = self.bindings.path_edits.copy()
+        let had_paths = self.bindings.drop_path_edits(u32.wrap(i))
 
         // The new version loads at the old one's place.
         var old = self.plugins.remove(i)
@@ -5340,6 +5368,7 @@ impl PluginHost {
             self.bindings.hooks = hooks
             self.bindings.next_subscription = subscription
             self.bindings.goal_edits = goal_edits
+            self.bindings.path_edits = path_edits
             if let s = mut self.services { s.value.put_back(id.copy(), held) }
             self.notices.push(Notice.NotReloaded(id.copy(), from, why))
             if self.plugins[i].guard.disabled {
@@ -5373,9 +5402,12 @@ impl PluginHost {
             // Its mobs' goals are edited again between ticks: a goal the new version adds as the
             // old one did keeps its place, running or not, and its calls go to the new version.
             if had_goals or reg.goals.len() != self.bindings.goal_edits.value.len() { self.goal_version += 1 }
+            // And its path edits are applied again, the same ones changing nothing (CAL-2138).
+            if had_paths or reg.paths.len() != self.bindings.path_edits.value.len() { self.path_version += 1 }
             self.bindings.commit(reg)
-        } else if had_goals {
-            self.goal_version += 1
+        } else {
+            if had_goals { self.goal_version += 1 }
+            if had_paths { self.path_version += 1 }
         }
         self.posts.extend(out.effects.posts)
         let is_mob = fresh.mob_ai
