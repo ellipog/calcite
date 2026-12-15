@@ -541,7 +541,7 @@ A custom block's `neighbor` callback, after the 4-byte callback bit. 40 bytes, a
 | `state` | `u32` | 20 | The block's runtime block-state ID. |
 | `source` | `u64` | 24 | The `registry_entry` handle of the block whose change this is, as vanilla's `neighborChanged` gets it. |
 | `moved` | `u32` | 32 | 1 where a piston moved it, else 0. |
-| `reserved` | `u32` | 36 | Zero. |
+| `orientation` | `u32` | 36 | The index of the vanilla `Orientation` the update came with, `getIndex`, from 0 to 47, where the world has `redstone_experiments`; else 4294967295, `u32` max. |
 
 ### BlockUseCall
 

@@ -1,6 +1,8 @@
 /// Checks custom blocks' and entity types' callbacks on a live server (CAL-2160), natively and on
 /// Wasmtime. A lamp's `place` asks for a tick 2 ticks on and each `tick` for another 5 on, so it
-/// ticks on its own; a block set beside it calls its `neighbor`; and one placed where its `place`
+/// ticks on its own; a block set beside it calls its `neighbor`, with the orientation its update
+/// came with where the world has `redstone_experiments`, a lever's, and with none where it
+/// hasn't; and one placed where its `place`
 /// answers past the hour-long cap faults and ticks no more. Its template, a crafting table, doesn't
 /// tick randomly, but its `random_tick` makes it, and reads the block below it. A use on its top
 /// face it takes over, so no crafting menu opens, and one on its side it leaves to the template. A
@@ -36,7 +38,9 @@ import std.time.{Instant}
 import test.support.hostile.{Rig, Vanilla, load_vanilla_data_for, open_server, open_server_on, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.digging.{START_DESTROY_BLOCK}
+import world.orientation.{Orientation}
 import world.pos.{BlockPos}
+import worldgen.facts.{EAST, NORTH}
 
 const ID: str = "ticker"
 // Where the recording's and the replays' new entities' seeds start.
@@ -61,7 +65,7 @@ pub struct Lamp {
 }
 
 fn lamp_neighbor(ctx: RegionCtx, call: BlockNeighborCall) -> u32 ! AbiError {
-    try ctx.log(LOG_LEVEL_INFO, "neighbor {call.x} {call.y} {call.z} moved {call.moved}")
+    try ctx.log(LOG_LEVEL_INFO, "neighbor {call.x} {call.y} {call.z} moved {call.moved} orientation {call.orientation}")
     return 0
 }
 
@@ -292,10 +296,43 @@ fn live(v: Vanilla, dir: String, host: own PluginHost, s: States, wasm: bool) {
     }
     check(at == [2, 7, 12, 17, 22], "the lamp ticked at {at}")
 
-    // A block set beside it.
+    // A block set beside it, in a world without `redstone_experiments`: its update comes with no
+    // orientation.
+    let none_told = "neighbor 2 -60 2 moved 0 orientation {u32.MAX}"
     rig.console(String("setblock 3 -60 2 minecraft:stone"))
     let beside = said(mut rig)
-    check(beside.starting("neighbor").join("; ") == "neighbor 2 -60 2 moved 0" and beside.faults.is_empty(), "beside: {beside.shown()}")
+    check(beside.starting("neighbor").join("; ") == none_told and beside.faults.is_empty(), "beside: {beside.shown()}")
+
+    // With `redstone_experiments`, a lever on the floor west of it pulled tells it twice: as the
+    // lever's state is set, with an orientation `initialOrientation` draws from the level's
+    // random, biased left and turned to face the lamp, east; then from
+    // `LeverBlock.updateNeighbours`, with the lever's own, up its facing, north, and front down,
+    // toward the floor, biased left and turned to face the lamp. Its index is `getIndex`'s. Taken
+    // away without the experiment, the lever's updates come with none.
+    rig.server.set_experimental_redstone_for_test(0, true)
+    rig.console(String("setblock 1 -60 2 minecraft:lever[face=floor,facing=north]"))
+    _ = said(mut rig)
+    rig.send(steve, use_face(BlockPos { x: 1, y: -60, z: 2 }, 1, 1))
+    rig.tick_n(2)
+    let pulled = said(mut rig)
+    let told = pulled.starting("neighbor")
+    check(told.len() == 2 and pulled.faults.is_empty(), "the lever pulled: {pulled.shown()}")
+    var drawn = false
+    for i in 0..48 {
+        let o = Orientation.from_index(i)
+        if told[0] == "neighbor 2 -60 2 moved 0 orientation {i}" and o.front == EAST and o.left { drawn = true }
+    }
+    check(drawn, "the lever set: {told[0]}")
+    let lever = Orientation.of(NORTH, EAST, true).index()
+    check(told[1] == "neighbor 2 -60 2 moved 0 orientation {lever}", "the lever's own update: {told[1]}")
+    rig.server.set_experimental_redstone_for_test(0, false)
+    rig.console(String("setblock 1 -60 2 minecraft:air"))
+    let gone = said(mut rig)
+    let removed = gone.starting("neighbor")
+    check(not removed.is_empty() and gone.faults.is_empty(), "the lever taken away: {gone.shown()}")
+    for line in removed {
+        check(line == none_told, "the lever taken away: {gone.shown()}")
+    }
 
     // Its random ticks, which its template hasn't, each reading the block below it: stone, as
     // the grass there would turn to dirt under it as it ticks randomly too.
@@ -314,12 +351,12 @@ fn live(v: Vanilla, dir: String, host: own PluginHost, s: States, wasm: bool) {
 
     // A use of its top face it takes over; one of its side opens the crafting table's menu.
     rig.clients[steve].play_bytes = some([])
-    rig.send(steve, use_face(BlockPos { x: 2, y: -60, z: 2 }, 1, 1))
+    rig.send(steve, use_face(BlockPos { x: 2, y: -60, z: 2 }, 1, 2))
     rig.tick_n(2)
     let top = said(mut rig)
     check(top.starting("use").join("; ") == "use 2 -60 2 face 1 hand 0" and top.faults.is_empty(), "the top face: {top.shown()}")
     check(not was_sent(rig, steve, "open_screen"), String("the top face's use opened a menu"))
-    rig.send(steve, use_face(BlockPos { x: 2, y: -60, z: 2 }, 2, 2))
+    rig.send(steve, use_face(BlockPos { x: 2, y: -60, z: 2 }, 2, 3))
     rig.tick_n(2)
     let side = said(mut rig)
     check(side.starting("use").join("; ") == "use 2 -60 2 face 2 hand 0" and side.faults.is_empty(), "the side: {side.shown()}")
@@ -328,14 +365,14 @@ fn live(v: Vanilla, dir: String, host: own PluginHost, s: States, wasm: bool) {
 
     // A jelly broken in survival, then one broken in creative, where `playerDestroy` doesn't run.
     set(mut rig, 0, -60, 3, s.jelly)
-    rig.send(steve, dig(BlockPos { x: 0, y: -60, z: 3 }, 3))
+    rig.send(steve, dig(BlockPos { x: 0, y: -60, z: 3 }, 4))
     rig.tick_n(2)
     let broken = said(mut rig)
     check(broken.starting("break").join("; ") == "break 0 -60 3" and broken.faults.is_empty(), "broken in survival: {broken.shown()}")
     check(rig.server.block_state_for_test(0, 0, -60, 3) == 0, String("the jelly wasn't broken in survival"))
     rig.console(String("gamemode creative Steve"))
     set(mut rig, -2, -60, 3, s.jelly)
-    rig.send(steve, dig(BlockPos { x: -2, y: -60, z: 3 }, 4))
+    rig.send(steve, dig(BlockPos { x: -2, y: -60, z: 3 }, 5))
     rig.tick_n(2)
     let creative = said(mut rig)
     check(creative.starting("break").is_empty() and creative.faults.is_empty(), "broken in creative: {creative.shown()}")

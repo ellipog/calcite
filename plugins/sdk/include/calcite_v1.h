@@ -620,7 +620,7 @@ typedef struct CalciteV1BlockNeighborCall {
     uint32_t state;
     uint64_t source;
     uint32_t moved;
-    uint32_t reserved;
+    uint32_t orientation;
 } CalciteV1BlockNeighborCall;
 CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockNeighborCall) == 40, "CalciteV1BlockNeighborCall is 40 bytes");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, world) == 0, "CalciteV1BlockNeighborCall.world is at 0");
@@ -630,7 +630,7 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, z) == 16, "Calcite
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, state) == 20, "CalciteV1BlockNeighborCall.state is at 20");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, source) == 24, "CalciteV1BlockNeighborCall.source is at 24");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, moved) == 32, "CalciteV1BlockNeighborCall.moved is at 32");
-CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, reserved) == 36, "CalciteV1BlockNeighborCall.reserved is at 36");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, orientation) == 36, "CalciteV1BlockNeighborCall.orientation is at 36");
 
 /* A custom block's `use` callback, after the 4-byte callback bit. */
 typedef struct CalciteV1BlockUseCall {
