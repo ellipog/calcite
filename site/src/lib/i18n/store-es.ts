@@ -330,11 +330,11 @@ export const STORE_ES: StoreDict = {
 		description: 'Descripción',
 		createDraft: 'Crear borrador',
 		saveDraft: 'Guardar borrador',
-		draftSaved: 'Borrador guardado en este navegador',
+		draftSaved: 'Borrador guardado',
 		downloadFile: 'Descargar {file}',
 		profileFields: { name: 'Nombre visible', bio: 'Biografía', website: 'Sitio web', discord: 'Discord', x: 'X' },
 		saveProfile: 'Guardar perfil',
-		profileSaved: 'Perfil guardado en este navegador',
+		profileSaved: 'Perfil guardado',
 		analytics: {
 			project: 'Proyecto',
 			allProjects: 'Todos los proyectos',

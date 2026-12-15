@@ -613,11 +613,11 @@ export const STORE_EN: StoreDict = {
 		description: 'Description',
 		createDraft: 'Create draft',
 		saveDraft: 'Save draft',
-		draftSaved: 'Draft saved in this browser',
+		draftSaved: 'Draft saved',
 		downloadFile: 'Download {file}',
 		profileFields: { name: 'Display name', bio: 'Bio', website: 'Website', discord: 'Discord', x: 'X' },
 		saveProfile: 'Save profile',
-		profileSaved: 'Profile saved in this browser',
+		profileSaved: 'Profile saved',
 		analytics: {
 			project: 'Project',
 			allProjects: 'All projects',

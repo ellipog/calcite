@@ -39,9 +39,10 @@ import std.sqlite.{Database, SqliteError, Value}
 /// The catalog format this store reads and writes, as its `PRAGMA user_version`. Format 3 adds
 /// listing images (CAL-1954), and format 4 each review's inspection notes and decision feedback
 /// and the featured shelves (CAL-1955, CAL-2044), format 5 creator projects (CAL-1956), and format
-/// 6 each review's listing page and the download counts (CAL-2253). A format 2 to 5 catalog is
-/// brought to it, a format at a time, when the store opens it.
-pub const CATALOG_FORMAT: i64 = 6
+/// 6 each review's listing page and the download counts (CAL-2253), and format 7 when each
+/// creator project last changed and the publisher profiles (CAL-2248). A format 2 to 6 catalog
+/// is brought to it, a format at a time, when the store opens it.
+pub const CATALOG_FORMAT: i64 = 7
 
 /// The days of downloads a listing's trend is scored from.
 pub const TREND_DAYS: i64 = 14
@@ -263,7 +264,7 @@ fn prepare(db: Database) ! StoreError {
     if format == CATALOG_FORMAT {
         return
     }
-    if format >= 2 and format <= 5 {
+    if format >= 2 and format <= 6 {
         // A format at a time, each in one transaction, so a catalog is always one format: one
         // stopped between two is brought the rest of the way when it next opens.
         if format == 2 {
@@ -275,7 +276,10 @@ fn prepare(db: Database) ! StoreError {
         if format < 5 {
             try add_creator_projects(db)
         }
-        try add_listing_pages(db)
+        if format < 6 {
+            try add_listing_pages(db)
+        }
+        try add_studio(db)
         return
     }
     if format != 0 {
@@ -379,6 +383,7 @@ fn prepare(db: Database) ! StoreError {
     try add_review_details(db)
     try add_creator_projects(db)
     try add_listing_pages(db)
+    try add_studio(db)
 }
 
 // Format 5 to 6 (CAL-2253): `page`, what the directory serves beside the entry, as `page_json`
@@ -396,6 +401,25 @@ fn add_listing_pages(db: Database) ! StoreError {
             PRIMARY KEY(id,release,day)
         );
         PRAGMA user_version = 6;
+        COMMIT;
+        "#)
+}
+
+// Format 6 to 7 (CAL-2248): `updated`, when a creator project was last created or changed, in
+// Unix seconds, 0 for one from before. creator_profiles: each publisher's profile, as
+// `directory.routes.profile_in` gives it, and when it was last set.
+fn add_studio(db: Database) ! StoreError {
+    try db.execute_script(#"
+        BEGIN;
+        ALTER TABLE creator_projects ADD COLUMN updated INTEGER NOT NULL DEFAULT 0;
+        CREATE TABLE creator_profiles (
+            provider TEXT NOT NULL,
+            account TEXT NOT NULL,
+            profile TEXT NOT NULL,
+            updated INTEGER NOT NULL,
+            PRIMARY KEY(provider,account)
+        );
+        PRAGMA user_version = 7;
         COMMIT;
         "#)
 }
@@ -624,18 +648,53 @@ impl DirectoryStore {
 
     pub fn create_creator_project(self, owner: Owner, id: String, listing: Json) -> bool ! StoreError {
         return (try self.db.execute(#"
-            INSERT OR IGNORE INTO creator_projects (provider,account,id,revision,listing)
-            SELECT ?,?,?,1,? WHERE (SELECT count(*) FROM creator_projects WHERE provider=? AND account=?) < 100
+            INSERT OR IGNORE INTO creator_projects (provider,account,id,revision,listing,updated)
+            SELECT ?,?,?,1,?,unixepoch() WHERE (SELECT count(*) FROM creator_projects WHERE provider=? AND account=?) < 100
             "#, [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(id.copy()),
             Value.Text("{listing}"), Value.Text(owner.provider.copy()), Value.Text(owner.account.copy())])) == 1
     }
 
     pub fn update_creator_project(self, owner: Owner, id: String, revision: i64, listing: Json) -> bool ! StoreError {
         return (try self.db.execute(#"
-            UPDATE creator_projects SET listing=?,revision=revision+1
+            UPDATE creator_projects SET listing=?,revision=revision+1,updated=unixepoch()
             WHERE provider=? AND account=? AND id=? AND revision=? AND revision<2147483647
             "#, [Value.Text("{listing}"), Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()),
             Value.Text(id.copy()), Value.Int(revision)])) == 1
+    }
+
+    /// The publisher's projects, or the one with ID `id` when it isn't empty, each with its `id`,
+    /// `revision` and when it last changed, `updated`, the newest first, for the creator pages
+    /// (CAL-2248).
+    pub fn studio_projects(self, owner: Owner, id: String) -> List<Json> ! StoreError {
+        var items: List<Json> = []
+        for row in try self.db.query(#"
+            SELECT json_set(listing,'$.id',id,'$.revision',revision,'$.updated',updated) FROM creator_projects
+            WHERE provider=? AND account=? AND (?='' OR id=?) ORDER BY updated DESC, id LIMIT 100
+            "#, [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(id.copy()), Value.Text(id.copy())]) {
+            items.push(try json_record(row[0].as_text() ?? String()))
+        }
+        return items
+    }
+
+    /// Removes the publisher's project with ID `id`: false when they have none. Its uploads stay.
+    pub fn remove_creator_project(self, owner: Owner, id: String) -> bool ! StoreError {
+        return (try self.db.execute("DELETE FROM creator_projects WHERE provider=? AND account=? AND id=?",
+            [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(id.copy())])) == 1
+    }
+
+    /// The publisher's profile, or none before they set one.
+    pub fn creator_profile(self, owner: Owner) -> Json? ! StoreError {
+        let row = try self.db.query_one("SELECT profile FROM creator_profiles WHERE provider=? AND account=?",
+            [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy())]) else return none
+        return some(try json_record(row[0].as_text() ?? String()))
+    }
+
+    /// Sets the publisher's profile at `now`, in place of the one before.
+    pub fn set_creator_profile(self, owner: Owner, profile: Json, now: i64) ! StoreError {
+        _ = try self.db.execute(#"
+            INSERT INTO creator_profiles (provider,account,profile,updated) VALUES (?,?,?,?)
+            ON CONFLICT(provider,account) DO UPDATE SET profile=excluded.profile,updated=excluded.updated
+            "#, [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text("{profile}"), Value.Int(now)])
     }
 
     pub fn creator_upload_snapshot(self, owner: Owner, id: String, revision: i64) -> Json? ! StoreError {
