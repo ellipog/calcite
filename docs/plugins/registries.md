@@ -104,7 +104,61 @@ Both calls work only in the global instance while the plugin loads.
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`; `fallback`, a vanilla argument type (default `brigadier:string`). |
 | `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` or `neutral`; `color`, `0xRRGGBB`; `instant`. |
 
-Keys an entry doesn't have take their defaults, and keys the host doesn't know are kept. Blocks and entity types also take `callbacks`, but the host doesn't call plugins for them yet. Every other registry, such as biomes, enchantments and damage types, keeps the definition as given, which is the entry's data pack contents; the host doesn't check it.
+Keys an entry doesn't have take their defaults, and keys the host doesn't know are kept. Blocks and entity types also take `callbacks`, the methods their plugin handles for them, below. Every other registry, such as biomes, enchantments and damage types, keeps the definition as given, which is the entry's data pack contents; the host doesn't check it.
+
+## Callbacks
+
+The host calls the plugin that registered a custom block or entity type for each callback its `callbacks` lists, with call kind `callback`. The target is the type's registry entry handle, and the input is the callback's bit as a little-endian `u32`, then its layout.
+
+| Callback | Called | Answer |
+| --- | --- | --- |
+| Block `neighbor` | After the template's, as a block next to it changes. | A delay, or nothing. |
+| Block `tick` | After the template's, as a tick scheduled for it comes. | A delay, or nothing. |
+| Block `random_tick` | After the template's, as it ticks randomly. Its states tick randomly unless a state says otherwise. | A delay, or nothing. |
+| Block `place` | After the template's, as it's placed. | A delay, or nothing. |
+| Block `use` | Before the template's, as a player uses it. | 1 when the plugin handled it, so the template's use doesn't run, or nothing. |
+| Block `break` | After the template's, as a player breaks it. | Nothing. |
+| Entity `tick` | After its own tick, as its turn ends. | Nothing. |
+| Entity `interact` | Before the default, as a player uses it. | 1 when the plugin handled it, so the default doesn't run, or nothing. |
+
+`physics`, `collide` and `hurt` are accepted but not called yet.
+
+A delay is a little-endian `u32` of 1 to 72000 ticks after which the block ticks again, if it's still the same state then. Any other answer fails the call, and a call that fails changes nothing.
+
+The calls run on the tick thread, in the block's or entity's region, on the tick budget, and can read their region's blocks with `block_get`, `blocks_read` and `world_top_y`. `use`, `break` and `interact` run as the player acts. A block's other callbacks are queued in its level and called as the step that brought them about ends, such as a scheduled tick or a player's packet, in the order they came, and the calls those bring about are queued behind them. A chain more than 512 calls long stops there, and the server logs what it skipped.
+
+With the SDK, `@block` and `@entity` take an `on_` argument for each callback, naming the function it calls, and add the callback to `callbacks`:
+
+```calx
+import calcite.{BlockPlaceCall, BlockTickCall, BlockUseCall, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{block}
+
+@block("lamps:lamp", template: "minecraft:redstone_lamp", on_use: "lamp_use", on_place: "lamp_place", on_tick: "lamp_tick")
+pub struct Lamp {
+    pub lit: bool = false
+}
+
+// A use on the lamp's top face is the plugin's; any other is the redstone lamp's.
+fn lamp_use(ctx: RegionCtx, call: BlockUseCall) -> bool ! AbiError {
+    if call.face != 1 {
+        return false
+    }
+    try ctx.log(LOG_LEVEL_INFO, "lamp used at {call.x} {call.y} {call.z}")
+    return true
+}
+
+// A placed lamp ticks a second later, and each tick schedules the next.
+fn lamp_place(_ctx: RegionCtx, _call: BlockPlaceCall) -> u32 ! AbiError {
+    return 20
+}
+
+fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "lamp ticked at {call.x} {call.y} {call.z}")
+    return 20
+}
+```
+
+A block's `on_neighbor`, `on_tick`, `on_random_tick` and `on_place` functions return a delay, 0 for none; `on_use` and an entity's `on_interact` return whether they handled the use; `on_break` and an entity's `on_tick` return nothing.
 
 ## Clients
 

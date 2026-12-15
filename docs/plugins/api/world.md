@@ -85,7 +85,7 @@ Returns 0 on success.
 
 ## world_top_y
 
-The top of a column by one of vanilla's heightmaps. Served in `mob_ai` calls, from the world as it is while the call runs, as `block_get` reads it. A chunk keeps four heightmaps, so `world_surface_wg` and `ocean_floor_wg`, which only a generating chunk has, return `bad_argument`. Returns `out_of_region` for another world or a column outside the calling region, `not_found` where the column's chunk isn't fully loaded, and `unsupported` outside `mob_ai`.
+The top of a column by one of vanilla's heightmaps. Served in `mob_ai` calls and custom blocks' and entities' callbacks, from the world as it is while the call runs, as `block_get` reads it. A chunk keeps four heightmaps, so `world_surface_wg` and `ocean_floor_wg`, which only a generating chunk has, return `bad_argument`. Returns `out_of_region` for another world or a column outside the calling region, `not_found` where the column's chunk isn't fully loaded, and `unsupported` in other calls.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

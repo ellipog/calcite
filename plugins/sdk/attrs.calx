@@ -2241,13 +2241,31 @@ fn check_values(decl: StructDecl, what: str) ! String {
 }
 
 // An item or entity type whose definition is the struct's fields at their defaults.
-fn content(decl: StructDecl, what: str, registry: str, id: String, base: String, keys: List<(str, str, str)>) -> Generated ! String {
+fn content(decl: StructDecl, what: str, registry: str, id: String, base: String, keys: List<(str, str, str)>, handlers: List<(CallbackKind, String)> = []) -> Generated ! String {
     if not base.is_empty() and registry != "REGISTRY_ITEM" {
         fail "`{what}` has no `base`: the host shows vanilla clients no stand-in for a custom entity type, so remove it"
     }
     try check_content(decl, what, id)
     var snbt = try check_keys(decl, what, keys)
     try check_values(decl, what)
+    // The callbacks its handlers handle are in its `callbacks`: those its field lists, or else
+    // those it's sent with.
+    if not handlers.is_empty() {
+        var listed = false
+        for f in decl.fields {
+            if f.name == "callbacks" {
+                listed = true
+                for (k, handler) in handlers {
+                    if not f.default.contains("\"{k.name}\"") {
+                        fail "`{what}` handles `{k.name}` with `{handler}`, so its `callbacks` lists \"{k.name}\""
+                    }
+                }
+            }
+        }
+        if not listed {
+            snbt.push((String("callbacks"), callbacks_snbt(handlers)))
+        }
+    }
     // An item's base can be the attribute's argument rather than a field, sent as the field is.
     if not base.is_empty() {
         if not valid_id(base) {
@@ -2275,6 +2293,26 @@ fn content(decl: StructDecl, what: str, registry: str, id: String, base: String,
     for (key, text) in snbt {
         parsed.push_str("\n_ = def.insert(String({quote(key)}), parse_snbt(String({quote(text)}))!)")
     }
+    // One with handlers registers as its target is kept, for its calls to find it (CAL-2160).
+    let key = "calcite:content:{id}"
+    let part = if handlers.is_empty() {
+        #"
+            fn part_load(ctx: GlobalCtx) ! AbiError {
+                #{binding} def = #{n}().to_nbt()#{parsed}
+                _ = try ctx.registry_register(#{registry}, String(#{quote(id)}), to_bytes(def))
+            }
+        "#
+    } else {
+        let call = callback_call(mut g, key.copy(), handlers)
+        #"
+            fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {
+                #{binding} def = #{n}().to_nbt()#{parsed}
+                let entry = try ctx.registry_register(#{registry}, String(#{quote(id)}), to_bytes(def))
+                targets.insert(String(#{quote(key)}), entry.raw)
+            }
+        #{call}
+        "#
+    }
     var out = Generated.new()
     out.add(g.imports())
     if not snbt.is_empty() {
@@ -2284,10 +2322,7 @@ fn content(decl: StructDecl, what: str, registry: str, id: String, base: String,
     out.add(content_id(n.copy(), id.copy()))
     out.add(#"
         impl Part for #{n} {
-            fn part_load(ctx: GlobalCtx) ! AbiError {
-                #{binding} def = #{n}().to_nbt()#{parsed}
-                _ = try ctx.registry_register(#{registry}, String(#{quote(id)}), to_bytes(def))
-            }
+        #{part}
         }
         "#)
     out.add(g.helpers.copy())
@@ -2558,6 +2593,135 @@ fn block_property(g: mut Gen, f: Field) -> (String, u64) ! String {
     return (line, count)
 }
 
+// A callback of a custom block or entity type: its name in a definition's `callbacks`, its bit,
+// the layout its call holds after the bit, that layout's size, and what its handler gives back:
+// `delay`, the ticks after which the block ticks again, 0 for none; `handled`, whether it took
+// the use over from the template's; or `none`.
+struct CallbackKind {
+    name: str
+    bit: str
+    layout: str
+    size: str
+    answer: str
+}
+
+fn block_callback_kinds() -> List<CallbackKind> {
+    return [
+        CallbackKind { name: "neighbor", bit: "BLOCK_CALLBACK_NEIGHBOR", layout: "BlockNeighborCall", size: "BLOCK_NEIGHBOR_CALL_SIZE", answer: "delay" },
+        CallbackKind { name: "tick", bit: "BLOCK_CALLBACK_TICK", layout: "BlockTickCall", size: "BLOCK_TICK_CALL_SIZE", answer: "delay" },
+        CallbackKind { name: "random_tick", bit: "BLOCK_CALLBACK_RANDOM_TICK", layout: "BlockTickCall", size: "BLOCK_TICK_CALL_SIZE", answer: "delay" },
+        CallbackKind { name: "use", bit: "BLOCK_CALLBACK_USE", layout: "BlockUseCall", size: "BLOCK_USE_CALL_SIZE", answer: "handled" },
+        CallbackKind { name: "break", bit: "BLOCK_CALLBACK_BREAK", layout: "BlockBreakCall", size: "BLOCK_BREAK_CALL_SIZE", answer: "none" },
+        CallbackKind { name: "place", bit: "BLOCK_CALLBACK_PLACE", layout: "BlockPlaceCall", size: "BLOCK_PLACE_CALL_SIZE", answer: "delay" },
+    ]
+}
+
+fn entity_callback_kinds() -> List<CallbackKind> {
+    return [
+        CallbackKind { name: "tick", bit: "ENTITY_CALLBACK_TICK", layout: "EntityTickCall", size: "ENTITY_TICK_CALL_SIZE", answer: "none" },
+        CallbackKind { name: "interact", bit: "ENTITY_CALLBACK_INTERACT", layout: "EntityInteractCall", size: "ENTITY_INTERACT_CALL_SIZE", answer: "handled" },
+    ]
+}
+
+// The handlers `given` names, each (a callback's name, its function, empty for none), with their
+// kinds from `kinds`, in the kinds' order.
+fn callback_handlers(kinds: List<CallbackKind>, given: List<(str, String)>) -> List<(CallbackKind, String)> {
+    var out = List<(CallbackKind, String)>()
+    for k in kinds {
+        for (name, handler) in given {
+            if name == k.name and not handler.is_empty() {
+                out.push((k, handler.copy()))
+            }
+        }
+    }
+    return out
+}
+
+// The SNBT list of the callbacks `handlers` handle, for a definition's `callbacks`.
+fn callbacks_snbt(handlers: List<(CallbackKind, String)>) -> String {
+    var names = List<String>()
+    for (k, _) in handlers {
+        names.push("\"{k.name}\"")
+    }
+    return "[{names.join(", ")}]"
+}
+
+// `part_call` for the callbacks `handlers` route, each (its kind, the function that handles it),
+// for the target the part kept under `key`: the call's layout read, handed to its function, and
+// what that gives back answered as the host takes it.
+fn callback_call(g: mut Gen, key: String, handlers: List<(CallbackKind, String)>) -> String {
+    for k in ["matches_target", "output"] {
+        g.use_kit(String(k))
+    }
+    for s in ["CALL_KIND_CALLBACK", "RegionCtx"] {
+        g.use_sdk(String(s))
+    }
+    var arms = String()
+    for (k, handler) in handlers {
+        for s in [k.bit, k.layout, k.size] {
+            g.use_sdk(String(s))
+        }
+        let body = if k.answer == "delay" {
+            #"
+                    let delay = match #{handler}(ctx, call) {
+                        ok(n) => n,
+                        err(e) => return some(e.code),
+                    }
+                    if delay == 0 {
+                        return some(0)
+                    }
+                    var out = List<u8>()
+                    for k in 0u32..4 {
+                        out.push(u8.wrap(delay >> (8 * k)))
+                    }
+                    return match output(ctx, out) {
+                        ok => some(0),
+                        err(fault) => some(fault.code),
+                    }
+            "#
+        } else if k.answer == "handled" {
+            #"
+                    let took = match #{handler}(ctx, call) {
+                        ok(t) => t,
+                        err(e) => return some(e.code),
+                    }
+                    if not took {
+                        return some(0)
+                    }
+                    return match output(ctx, [1u8]) {
+                        ok => some(0),
+                        err(fault) => some(fault.code),
+                    }
+            "#
+        } else {
+            #"
+                    return match #{handler}(ctx, call) {
+                        ok => some(0),
+                        err(e) => some(e.code),
+                    }
+            "#
+        }
+        arms.push_str(#"
+                if bit == #{k.bit} and data.len() == 4 + #{k.size} {
+                    let call = #{k.layout}.read(data, 4)
+        #{body}
+                }
+        "#)
+        arms.push('\n')
+    }
+    return #"
+            fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+                if kind != CALL_KIND_CALLBACK or data.len() < 4 or not matches_target(token, String(#{quote(key)}), target) {
+                    return none
+                }
+                let ctx = RegionCtx { token: token }
+                let bit = u32(data[0]) | (u32(data[1]) << 8) | (u32(data[2]) << 16) | (u32(data[3]) << 24)
+        #{arms}
+                return some(0)
+            }
+    "#
+}
+
 /// A custom item, `id`, registered with the struct's fields at their defaults as its definition's
 /// keys: `max_stack`, an `i32` literal from 1 to 99; `components`, a `String` of SNBT for a
 /// compound of data components, such as `#"{'minecraft:rarity': 'rare'}"#`; `block`, a
@@ -2587,9 +2751,15 @@ pub fn item(decl: StructDecl, id: String, base: String = "") -> Generated ! Stri
 /// `data` as its text, as `@item` keeps `components`.
 /// Vanilla clients don't know custom entity types, so only clients with a mod that adds `id` can
 /// show it; `base` is refused for that reason.
+/// `on_tick` names the function its `tick` calls, `fn(ctx: RegionCtx, call: EntityTickCall) !
+/// AbiError`, after its own tick each tick, and `on_interact` the one a player's use of it calls,
+/// `fn(ctx: RegionCtx, call: EntityInteractCall) -> bool ! AbiError`, before the default: true
+/// means it handled the use, so the default doesn't run. Each is in its `callbacks`: a `callbacks`
+/// field lists it, or without one, it's sent with those its handlers handle.
 @attribute("was")
-pub fn entity(decl: StructDecl, id: String, base: String = "") -> Generated ! String {
-    return try content(decl, "@entity", "REGISTRY_ENTITY_TYPE", id, base, entity_keys())
+pub fn entity(decl: StructDecl, id: String, base: String = "", on_tick: String = "", on_interact: String = "") -> Generated ! String {
+    let handlers = callback_handlers(entity_callback_kinds(), [("tick", on_tick.copy()), ("interact", on_interact.copy())])
+    return try content(decl, "@entity", "REGISTRY_ENTITY_TYPE", id, base, entity_keys(), handlers)
 }
 
 /// A custom block, `id`, that behaves as the vanilla block `template`, with a state for each
@@ -2599,8 +2769,18 @@ pub fn entity(decl: StructDecl, id: String, base: String = "") -> Generated ! St
 /// default is a literal among its values, and together they're its default state. It has at most
 /// 65,536 states. Vanilla clients don't know custom blocks, so only clients with a mod that adds
 /// `id` can show it. `base` was this attribute's old name for `template`, and is refused.
+/// The `on_` arguments name the functions its callbacks call, each after its template's own:
+/// `on_neighbor` as a block next to it changes, `fn(ctx: RegionCtx, call: BlockNeighborCall) ->
+/// u32 ! AbiError`; `on_tick` as a tick scheduled for it comes, and `on_random_tick` as it ticks
+/// randomly, which makes each of its states tick randomly, both `fn(ctx: RegionCtx, call:
+/// BlockTickCall) -> u32 ! AbiError`; `on_place` as it's placed, `fn(ctx: RegionCtx, call:
+/// BlockPlaceCall) -> u32 ! AbiError`; and `on_break` as a player breaks it, `fn(ctx: RegionCtx,
+/// call: BlockBreakCall) ! AbiError`. Those that give a `u32` give the ticks after which the block
+/// ticks again, from 1 to 72000, or 0 for none. `on_use` runs before its template's use instead,
+/// `fn(ctx: RegionCtx, call: BlockUseCall) -> bool ! AbiError`: true means it handled the use, so
+/// the template's doesn't run.
 @attribute("was", "range", "values")
-pub fn block(decl: StructDecl, id: String, template: String = "minecraft:stone", base: String = "") -> Generated ! String {
+pub fn block(decl: StructDecl, id: String, template: String = "minecraft:stone", base: String = "", on_neighbor: String = "", on_tick: String = "", on_random_tick: String = "", on_use: String = "", on_break: String = "", on_place: String = "") -> Generated ! String {
     if not base.is_empty() {
         fail "`@block` takes the vanilla block it behaves as as `template`: write `template: {quote(base)}`"
     }
@@ -2647,18 +2827,44 @@ pub fn block(decl: StructDecl, id: String, template: String = "minecraft:stone",
             d.insert(String("default"), Tag.Compound(defaults))
             "#
     }
-    var out = Generated.new()
-    out.add(g.imports())
-    out.add(body)
-    out.add(content_id(n.copy(), id.copy()))
-    out.add(#"
-        impl Part for #{n} {
+    let given: List<(str, String)> = [("neighbor", on_neighbor.copy()), ("tick", on_tick.copy()), ("random_tick", on_random_tick.copy()), ("use", on_use.copy()), ("break", on_break.copy()), ("place", on_place.copy())]
+    let handlers = callback_handlers(block_callback_kinds(), given)
+    // One with handlers registers as its target is kept, for its calls to find it (CAL-2160).
+    let part = if handlers.is_empty() {
+        #"
             fn part_load(ctx: GlobalCtx) ! AbiError {
                 var d = LinkedMap<String, Tag>()
                 d.insert(String("template"), Tag.String(String(#{quote(template)})))
         #{states}
                 _ = try ctx.registry_register(REGISTRY_BLOCK, String(#{quote(id)}), to_bytes(Tag.Compound(d)))
             }
+        "#
+    } else {
+        let key = "calcite:content:{id}"
+        var names = String()
+        for (k, _) in handlers {
+            names.push_str("Tag.String(String({quote(k.name)})), ")
+        }
+        let call = callback_call(mut g, key.copy(), handlers)
+        #"
+            fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {
+                var d = LinkedMap<String, Tag>()
+                d.insert(String("template"), Tag.String(String(#{quote(template)})))
+                d.insert(String("callbacks"), Tag.List([#{names}]))
+        #{states}
+                let entry = try ctx.registry_register(REGISTRY_BLOCK, String(#{quote(id)}), to_bytes(Tag.Compound(d)))
+                targets.insert(String(#{quote(key)}), entry.raw)
+            }
+        #{call}
+        "#
+    }
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(body)
+    out.add(content_id(n.copy(), id.copy()))
+    out.add(#"
+        impl Part for #{n} {
+        #{part}
         }
         "#)
     out.add(g.helpers.copy())
