@@ -1327,4 +1327,20 @@ int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t 
     return t->provider_claim_ops(t->host, ctx, provider, ops);
 }
 
+int32_t calcite_v1_player_heal(uint64_t ctx, uint64_t player, float amount) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 162u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_heal) + sizeof(t->player_heal) || t->player_heal == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_heal(t->host, ctx, player, amount);
+}
+
+int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 163u || (size_t)t->struct_size < offsetof(CalciteHostV1, container_set_loot_table) + sizeof(t->container_set_loot_table) || t->container_set_loot_table == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->container_set_loot_table(t->host, ctx, world, pos_ptr, pos_len, table_ptr, table_len, seed);
+}
+
 #endif
