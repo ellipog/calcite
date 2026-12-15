@@ -284,6 +284,9 @@ struct Columns {
     rtick_min_y: i32 = 0
     rtick_sec_count: usize = 0
     rtick_mask: u64 = 0u64
+    read_ok: bool = false
+    read_key: i64 = 0
+    read_idx: usize = 0
     // A chunk nothing reads, one for the level, which a saved body whose own copy is in `live`
     // holds in place of the shared one it came as (D330).
     stand_in: Shared<Chunk>? = none
@@ -547,13 +550,23 @@ impl Columns {
     }
 
     fn invalidate_rtick(mut self) {
+        self.read_ok = false
         if self.rtick_kind != RTICK_NONE {
             self.rtick_kind = RTICK_NONE
             self.rtick_saved = none
         }
     }
 
+    fn invalidate_read_at(mut self, k: i64) {
+        if self.read_key == k {
+            self.read_ok = false
+        }
+    }
+
     fn invalidate_rtick_at(mut self, k: i64) {
+        if self.read_key == k {
+            self.read_ok = false
+        }
         if self.rtick_kind != RTICK_NONE and self.rtick_key == k {
             self.rtick_kind = RTICK_NONE
             self.rtick_saved = none
@@ -561,6 +574,7 @@ impl Columns {
     }
 
     fn refresh_rtick_live(mut self, k: i64, idx: usize) -> bool {
+        self.invalidate_read_at(k)
         let flushed = self.flush_hoppers()
         if self.rtick_kind == RTICK_LIVE and self.rtick_key == k {
             let n = self.live_chunks[idx].section_count()
@@ -2681,6 +2695,7 @@ impl Level {
         for k in keys {
             if not self.full(unpacked(k)) { continue }
             let column = self.columns.slots.find(k) else continue
+            v.columns.invalidate_rtick_at(k)
             v.full_chunks.insert(k)
             if let ticks = self.block_ticks.membership(k) { v.block_ticks.add_container(k, ticks) }
             v.inhabited.insert(k, self.inhabited_time(unpacked(k)))
@@ -3224,6 +3239,7 @@ impl Level {
                 return
             }
         }
+        v.value.columns.invalidate_rtick()
         v.value.terrain = some(terrain.copy())
         v.value.makes_terrain = self.makes_terrain
         v.value.has_sky = self.has_sky
@@ -4961,6 +4977,23 @@ impl Level {
         return self.columns.slots.contains(k) and self.dm.chunk_level(k, false) <= FULL
     }
 
+    fn prime_read_cache(mut self, x: i32, z: i32) {
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        if self.columns.read_ok and self.columns.read_key == k {
+            return
+        }
+        if not self.opened or self.terrain != none or self.post_center != none or self.region != none or self.peeking or not in_valid_across(x, z) {
+            return
+        }
+        if let idx = self.columns.live_idx.get(k) {
+            if self.full_k(k) {
+                self.columns.read_idx = idx
+                self.columns.read_key = k
+                self.columns.read_ok = true
+            }
+        }
+    }
+
     // Whether the chunk at `k` is full as the entities are told it, lit as well where chunks
     // are read.
     fn full_now(self, k: i64) -> bool {
@@ -4984,11 +5017,13 @@ impl Level {
     fn confirm_at(mut self, k: i64, level: i32) {
         let was_full = self.full_level.contains(k)
         if level <= FULL {
+            self.columns.invalidate_rtick_at(k)
             self.full_level.insert(k)
             if self.loaded_chunks.contains(k) {
                 self.full_chunks.insert(k)
             }
         } else {
+            self.columns.invalidate_rtick_at(k)
             self.full_level.remove(k)
             self.full_chunks.remove(k)
         }
@@ -6701,6 +6736,7 @@ impl Level {
                 }
                 self.cache_chunk_for_reads(ChunkPos { x: t.x >> 4, z: t.z >> 4 }.pack())
                 push_context_values("block_tick", [p])
+                self.prime_read_cache(t.x, t.z)
                 match tick_block(shared.value, mut self, t.kind, t.x, t.y, t.z) {
                     ok => {},
                     err(thrown) => self.report(thrown.message),
@@ -6740,6 +6776,7 @@ impl Level {
                 }
                 self.cache_chunk_for_reads(ChunkPos { x: t.x >> 4, z: t.z >> 4 }.pack())
                 push_context_values("block_tick", [p])
+                self.prime_read_cache(t.x, t.z)
                 match tick_block(shared.value, mut self, t.kind, t.x, t.y, t.z) {
                     ok => {},
                     err(thrown) => self.report(thrown.message),
@@ -11636,9 +11673,11 @@ impl Level {
         match u {
             Update.Shape { d, neighbour, x, y, z, flags, limit } => {
                 if let shared = some_env {
+                    self.prime_read_cache(x, z)
                     let Env { facts: f, .. } = shared.value
                     if let s = self.state_or_report(f, x, y, z) {
                         if not f.is_plain_shape(f.block(s)) {
+                            self.prime_read_cache(x, z)
                             self.shape_update_with(shared.value, s, d, x, y, z, neighbour, flags, limit)
                         }
                     }
@@ -11647,9 +11686,11 @@ impl Level {
             },
             Update.Simple { x, y, z, source, o } => {
                 if let shared = some_env {
+                    self.prime_read_cache(x, z)
                     let Env { facts: f, .. } = shared.value
                     if let s = self.state_or_report(f, x, y, z) {
                         if not f.is_plain_neighbour(f.block(s)) {
+                            self.prime_read_cache(x, z)
                             match on_neighbour_changed(shared.value, mut self, s, x, y, z, source, false, o) {
                                 ok => {},
                                 err(t) => self.report(t.message),
@@ -11663,6 +11704,7 @@ impl Level {
                 if let shared = some_env {
                     let Env { facts: f, .. } = shared.value
                     if not f.is_plain_neighbour(f.block(state)) {
+                        self.prime_read_cache(x, z)
                         match on_neighbour_changed(shared.value, mut self, state, x, y, z, source, moved, o) {
                             ok => {},
                             err(t) => self.report(t.message),
@@ -11676,8 +11718,6 @@ impl Level {
                     let Env { facts: f, .. } = shared.value
                     if not self.experimental_redstone {
                         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
-                        let same_chunk = (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.columns.rtick_kind == RTICK_LIVE and self.columns.rtick_key == k and self.post_center == none and self.region == none and not self.peeking and self.asked_chunks.hit(k, READ_FULL, true)
-                        let li = self.columns.rtick_live_idx
                         var cur = next
                         while cur < 6 {
                             let d = update_order(cur)
@@ -11688,6 +11728,11 @@ impl Level {
                             let nx = x + step_x(d)
                             let ny = y + step_y(d)
                             let nz = z + step_z(d)
+                            self.prime_read_cache(nx, nz)
+                            let rtick_live = self.columns.rtick_kind == RTICK_LIVE and self.columns.rtick_key == k
+                            let read_live = self.columns.read_ok and self.columns.read_key == k and self.terrain == none
+                            let same_chunk = (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and (rtick_live or read_live) and self.post_center == none and self.region == none and not self.peeking and self.asked_chunks.hit(k, READ_FULL, true)
+                            let li = if rtick_live { self.columns.rtick_live_idx } else { self.columns.read_idx }
                             let s_opt: u32? = if same_chunk {
                                 some(self.columns.live_chunks[li].block(nx & 15, ny, nz & 15))
                             } else {
@@ -11696,6 +11741,7 @@ impl Level {
                             if let s = s_opt {
                                 if not f.is_plain_neighbour(f.block(s)) {
                                     self.update_stack[top] = Update.Multi { x: x, y: y, z: z, source: source, skip: skip, next: after, o: o }
+                                    self.prime_read_cache(nx, nz)
                                     match on_neighbour_changed(shared.value, mut self, s, nx, ny, nz, source, false, none) {
                                         ok => {},
                                         err(t) => self.report(t.message),
@@ -11715,6 +11761,7 @@ impl Level {
                     let nx = x + step_x(d)
                     let ny = y + step_y(d)
                     let nz = z + step_z(d)
+                    self.prime_read_cache(nx, nz)
                     let state = self.state_or_report(f, nx, ny, nz)
                     var kept = o
                     if kept == none {
@@ -11724,6 +11771,7 @@ impl Level {
                     self.update_stack[top] = Update.Multi { x: x, y: y, z: z, source: source, skip: skip, next: after, o: kept }
                     if let s = state {
                         if not f.is_plain_neighbour(f.block(s)) {
+                            self.prime_read_cache(nx, nz)
                             match on_neighbour_changed(shared.value, mut self, s, nx, ny, nz, source, false, told) {
                                 ok => {},
                                 err(t) => self.report(t.message),
@@ -22851,6 +22899,7 @@ impl BlockLevel for Level {
         if self.columns.refresh_rtick_live(k, li) {
             self.terrain_revision += 1
         }
+        self.prime_read_cache(x, z)
         if exp_ci < 9 {
             let tbit = 1u32 << u32.wrap(exp_ci)
             if (self.exp_cache.touched_mask & tbit) == 0u32 {
@@ -24586,14 +24635,16 @@ impl BlockLevel for Level {
         if y - 2 < self.min_section * 16 or y + 1 >= (self.min_section + self.sections) * 16 {
             return none
         }
-        if self.columns.rtick_kind != RTICK_LIVE or self.post_center != none or self.region != none or self.peeking {
+        if self.post_center != none or self.region != none or self.peeking {
             return none
         }
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
-        if self.columns.rtick_key != k or not self.asked_chunks.hit(k, READ_FULL, true) {
+        let rtick_live = self.columns.rtick_kind == RTICK_LIVE and self.columns.rtick_key == k
+        let read_live = self.columns.read_ok and self.columns.read_key == k and self.terrain == none
+        if not (rtick_live or read_live) or not self.asked_chunks.hit(k, READ_FULL, true) {
             return none
         }
-        let li = self.columns.rtick_live_idx
+        let li = if rtick_live { self.columns.rtick_live_idx } else { self.columns.read_idx }
         var most = 0
         var wire_most = 0
         var above_checked = false
@@ -25293,11 +25344,14 @@ impl BlockAccess for Level {
         if not in_valid_across(x, z) {
             return facts.ids.void_air_state
         }
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         if self.columns.rtick_kind == RTICK_LIVE {
-            let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
             if self.columns.rtick_key == k and self.post_center == none and self.region == none and not self.peeking and self.asked_chunks.hit(k, READ_FULL, true) {
                 return self.columns.live_chunks[self.columns.rtick_live_idx].block(x & 15, y, z & 15)
             }
+        }
+        if self.columns.read_ok and self.columns.read_key == k and self.post_center == none and self.region == none and not self.peeking and self.terrain == none and self.asked_chunks.hit(k, READ_FULL, true) {
+            return self.columns.live_chunks[self.columns.read_idx].block(x & 15, y, z & 15)
         }
         let s = self.collision_state(x, y, z) else fail Thrown { exception: "Unimplemented", message: "Reading a block where its chunk isn't full" }
         return s
