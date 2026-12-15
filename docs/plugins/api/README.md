@@ -163,7 +163,7 @@ A plugin requests capabilities in `plugin.toml`. Those granted on request need n
 | `sockets` | 14 | no | Open TCP, UDP and WebSocket connections. |
 | `raw_packets` | 15 | no | Read, change and cancel the raw packets clients send and are sent, send raw packets, and change handshakes. |
 | `auth` | 16 | no | Decide logins as the authentication provider. |
-| `modded_clients` | 17 | no | Register custom payload channels and configuration tasks, send custom payloads, remap registry IDs per connection, and register items with no `base`, which only a modded client shows. |
+| `modded_clients` | 17 | no | Register custom payload channels and configuration tasks, send custom payloads, remap registry IDs per connection, register items with no `base`, which only a modded client shows, and register blocks a vanilla client would be shown otherwise than the server has them. |
 | `session_op` | 18 | no | Override online players' operator levels until disconnect. Requires an explicit grant, even for trusted plugins. |
 | `management_rpc` | 19 | no | Register methods on the management server's JSON-RPC API, which its clients call with the management secret. |
 
@@ -183,7 +183,7 @@ A `plugin.wasm` that imports one of these `calcite_v1` functions must ask for it
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register` |
-| `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add` |
+| `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add`, `path_malus_set`, `path_block_type_set` |
 | `dynamic_worlds` | `world_create`, `world_unload` |
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |

@@ -146,3 +146,42 @@ int32_t calcite_v1_goal_add(uint64_t ctx, const uint8_t* target_ptr, size_t targ
 | `every_tick` | `bool` | Whether it ticks every tick, `requiresUpdateEveryTick`, else every other tick, as most vanilla goals. |
 
 Result: [`handle:provider`](README.md#handles). The goal, the target of its `goal` calls.
+
+## path_malus_set
+
+Sets a mob type's malus for a path type, vanilla's `setPathfindingMalus`, in every mob of the type: those made from now on, and those already loaded from the next tick. The malus holds over the type's own and over any change the mob's goals or navigation make to it later, such as a wolf's water malus while it follows its owner. -1 keeps the mob's paths out of blocks of that type, 0 makes them cost nothing extra, and a greater value adds that much to each step into one. As in vanilla, a place a mob may stand in starts as `blocked` and takes each type in the mob's box whose malus is at least as great, so with a `blocked` malus over 0, places whose types cost less stay `blocked`. A mob keeps a path it has already found until it looks for another. No path search calls the plugin, so searches still run on worker threads. A second malus for the same type and path type, from this plugin or another enabled one, returns `conflict`. When the plugin is disabled, its mobs go back to their type's own maluses at the next tick. A type that isn't a mob returns `unsupported`, as do the mannequin and the ender dragon, which no path search moves.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 158 | 1.0 | global, load phase only | `providers` | `providers` | version-resilient |
+
+```c
+int32_t calcite_v1_path_malus_set(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t path_type, float malus);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `target` | `str` | The mob type, such as `minecraft:zombie`. |
+| `path_type` | [`enum:PathType`](types.md#pathtype) | The path type. |
+| `malus` | `f32` | Its malus: finite and at least -1. |
+
+Returns 0 on success.
+
+## path_block_type_set
+
+Gives a block state, a custom block's included, the path type pathfinding gives it in place of the one its block and the world's `pathfinding` block tags give it, for every mob, from the next tick. A mob keeps a path it has already found until it looks for another. The blocks around it take their types from it as in vanilla, so the open blocks beside a state given `damaging` are `damaging_in_neighbor`. Only the types a block can have of itself are taken: `blocked`, `open`, `drop_down`, `powder_snow`, `fence`, `lava`, `water`, `rail`, `fire`, `damaging`, `door_open`, `door_wood_closed`, `door_iron_closed`, `leaves`, `sticky`, `avoid_in_air` and `damage_cautious`. Another type, or a state no block has, returns `bad_argument`. A second type for the same state, from this plugin or another enabled one, returns `conflict`. When the plugin is disabled, the states go back to their own types at the next tick.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 159 | 1.0 | global, load phase only | `providers` | `providers` | version-resilient |
+
+```c
+int32_t calcite_v1_path_block_type_set(uint64_t ctx, uint32_t state, uint32_t path_type);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `state` | `u32` | The runtime block-state ID, such as `block_states_register` gives. |
+| `path_type` | [`enum:PathType`](types.md#pathtype) | The path type. |
+
+Returns 0 on success.

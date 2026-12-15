@@ -253,7 +253,7 @@ Turns one of the plugin's clientbound interceptions on or off for one connection
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 158 | 1.0 | global, region, net | `raw_packets` | `raw_packets` | protocol-pinned |
+| 160 | 1.0 | global, region, net | `raw_packets` | `raw_packets` | protocol-pinned |
 
 ```c
 int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);

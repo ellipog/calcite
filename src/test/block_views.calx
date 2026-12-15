@@ -1,0 +1,576 @@
+/// Checks plugins' custom blocks on vanilla clients (CAL-2148). A custom block whose state a
+/// vanilla client would predict otherwise than the server has it (its collision or outline
+/// shape, light, fluid, whether it's replaceable, its hardness or its use) is refused unless the
+/// plugin has `modded_clients`, and a `shown` that isn't a vanilla state is refused either way. A
+/// custom state's facts are its template's state with its values of the properties both have, a
+/// value the template hasn't taking the template's default, and its own settings over them. A
+/// vanilla client is sent each custom state as its shown state, in block updates, block events,
+/// chunks and their global palettes; a custom block entity as the vanilla type its blocks are
+/// shown with, or not at all; and no custom block in a block tag or statistic. A connection with
+/// its own block IDs gets none of it, and the chunk translated for one such client, or the body a
+/// codec thread compressed it to, is kept for the next only until a block in it changes. A world
+/// saves a custom block by name, and a server without the plugin reads air there, with vanilla's
+/// line.
+module test.block_views
+
+import nbt.snbt.{parse, parse_compound}
+import nbt.tag.{Tag}
+import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ITEM, STATUS_BAD_ARGUMENT}
+import plugin.net_hooks.{ConnHooks, NetHooks}
+import plugin.registries.{Def, PluginRegistries, state_values}
+import protocol.common.{ClientboundUpdateTags, RegistryTags, TagIds}
+import protocol.play.{ClientboundAwardStats, ClientboundBlockEntityData, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundLevelChunkWithLight, SentStat}
+import protocol.state.{State}
+import protocol.wire.{Writer}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded}
+import server.client_ids.{client_packet, mapped, shares_view}
+import server.level.{ChunkPacket, Level, SPAWN_RADIUS}
+import server.log.{Entry}
+import server.sending.{Compressed}
+import storage.chunk.{ChunkData, ChunkFormat}
+import world.biome_palette.{ceil_log2}
+import world.block_entity_updates.{block_entity_ids}
+import world.blocks.{STATE_COUNT}
+import world.chunk.{BlockStates}
+import world.collision.{CollisionStates}
+import world.flat.{FlatBlocks, FlatWorld}
+import world.level_writer.{UPDATE_ALL}
+import world.light.{LightStates}
+import world.movement.{MovementStates}
+import world.pos.{ChunkPos}
+import world.stats.{stat_types}
+import world.states.{StateCodec}
+import worldgen.facts.{Facts}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+fn yes(cond: bool, what: String) {
+    if not cond {
+        panic("failed: {what}")
+    }
+}
+
+fn registries() -> Registries {
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    return Registries { synced: [biomes], builtin: builtin_registries() }
+}
+
+fn builtin(r: Registries, name: str) -> Registry {
+    let at = r.find_builtin(String(name)) else panic("no {name} registry")
+    return r.builtin[at].copy()
+}
+
+fn def(snbt: String) -> List<u8> {
+    var out = List<u8>()
+    parse(snbt)!.write_any(mut out)!
+    return out
+}
+
+// Registers the block `name` as a plugin with `modded_clients` would where `modded`, giving
+// its status.
+fn block(r: mut PluginRegistries, name: str, snbt: String, modded: bool) -> i32 {
+    var left = 4000000usize
+    let (status, _) = r.register_budgeted(7, "testmod", REGISTRY_BLOCK, String(name), def(snbt), mut left, modded)
+    return status
+}
+
+fn accepted(r: mut PluginRegistries, name: str, snbt: str, modded: bool) {
+    let status = block(mut r, name, String(snbt), modded)
+    yes(status == 0, "{name} wasn't registered: {status} {r.last_error}")
+}
+
+// The block is refused without `modded_clients`, for its fact `what`, and registered with it.
+fn refused(name: str, snbt: str, what: str) {
+    var r = PluginRegistries.of(registries(), STATE_COUNT)
+    let status = block(mut r, name, String(snbt), false)
+    yes(status == STATUS_BAD_ARGUMENT, "{name} wasn't refused: {status}")
+    yes(r.last_error.contains("'s {what} isn't that of "), "{name} wasn't refused for its {what}: {r.last_error}")
+    yes(r.resolve(REGISTRY_BLOCK, "testmod:{name}") == none, "{name} was kept")
+    var m = PluginRegistries.of(registries(), STATE_COUNT)
+    accepted(mut m, name, snbt, true)
+}
+
+fn accepted_alone(name: str, snbt: str) {
+    var r = PluginRegistries.of(registries(), STATE_COUNT)
+    accepted(mut r, name, snbt, false)
+}
+
+// A `shown` that isn't a vanilla state, refused with `modded_clients` too.
+fn bad_shown(r: mut PluginRegistries, name: str, shown: str, why: str) {
+    let status = block(mut r, name, "\{template: \"minecraft:stone\", shown: \"{shown}\"\}", true)
+    yes(status == STATUS_BAD_ARGUMENT, "{shown} wasn't refused: {status}")
+    yes(r.last_error.contains(why), "{shown}'s refusal: {r.last_error}")
+}
+
+// The vanilla state of `name` with `values`, by vanilla's codec.
+fn vanilla(codec: StateCodec, name: str, values: str) -> u32 {
+    return codec.decode(parse("\{id: \"{name}\", properties: \{{values}\}\}")!)!
+}
+
+// The custom block `name`'s state with `values`, `a=b,c=d` in property name order.
+fn custom(r: PluginRegistries, name: str, values: str) -> u32 {
+    let id = r.resolve(REGISTRY_BLOCK, "testmod:{name}") else panic("no block {name}")
+    let e = r.entry(REGISTRY_BLOCK, id) else panic("no entry {name}")
+    let Def.Block(b) = e.def else panic("{name} isn't a block")
+    for i in 0..b.states.len() {
+        var text = String()
+        for (p, v) in state_values(b.properties, u32.wrap(i)) {
+            if not text.is_empty() {
+                text.push_str(",")
+            }
+            text.push_str("{p}={v}")
+        }
+        if text == values {
+            return b.first_state + u32.wrap(i)
+        }
+    }
+    panic("{name} has no state {values}")
+}
+
+fn block_id(r: PluginRegistries, name: str) -> u32 {
+    let id = r.resolve(REGISTRY_BLOCK, "testmod:{name}") else panic("no block {name}")
+    return id
+}
+
+fn swap(a: u32, b: u32) -> List<u8> {
+    var bytes = List<u8>()
+    for v in [a, b, b, a] {
+        for shift in [0u32, 8, 16, 24] {
+            bytes.push(u8.wrap(v >> shift))
+        }
+    }
+    return bytes
+}
+
+fn play(id: i32, fields: List<u8>) -> List<u8> {
+    var w = Writer.new()
+    w.varint(id)
+    w.raw(fields)
+    return w.into_bytes()
+}
+
+fn block_packet(id: i32, value: u32) -> List<u8> {
+    var w = Writer.new()
+    w.varint(id)
+    w.i64(42)
+    if id == ClientboundBlockEvent.id(State.Play) {
+        w.raw([8, 9])
+    }
+    w.varint(i32.wrap(value))
+    return w.into_bytes()
+}
+
+// A chunk whose sections are `state` alone, `state` and air in a local palette, and `state` and
+// air in a global palette `bits` wide; with a block entity of each of `kinds`, a compound's data
+// but for type 3's, which has none.
+fn chunk(state: u32, bits: u8, kinds: List<u32>) -> List<u8> {
+    var sections = Writer.new()
+    for width in [0u8, 4, bits] {
+        sections.i32(42)
+        sections.u8(width)
+        if width == bits {
+            let per = 64u32 / u32(bits)
+            for _ in 0..(4096u32 + per - 1) / per {
+                // The first and last of each long's IDs are `state`, the rest air.
+                sections.i64(i64(state) | (i64(state) << ((per - 1) * u32(bits))))
+            }
+        } else {
+            if width == 4 {
+                sections.varint(2)
+                sections.varint(0)
+            }
+            sections.varint(i32.wrap(state))
+            if width == 4 {
+                for _ in 0..256 {
+                    sections.i64(5)
+                }
+            }
+        }
+        sections.u8(0)
+        sections.varint(5)
+    }
+    var w = Writer.new()
+    w.varint(ClientboundLevelChunkWithLight.id(State.Play))
+    w.i64(5)
+    w.varint(1)
+    w.varint(3)
+    w.varint(1)
+    w.i64(5)
+    w.byte_array(sections.into_bytes())
+    w.count(kinds.len())
+    for kind in kinds {
+        w.u8(5)
+        w.i16(-64)
+        w.varint(i32.wrap(kind))
+        if kind == 3 {
+            w.u8(0)
+        } else {
+            w.raw([10, 1, 0, 1, 97, 5, 0])
+        }
+    }
+    w.raw([0, 0, 1, 5, 0, 0, 0])
+    return w.into_bytes()
+}
+
+fn entity_data(kind: u32) -> List<u8> {
+    var w = Writer.new()
+    w.i64(5)
+    w.varint(i32.wrap(kind))
+    w.raw([10, 1, 0, 1, 97, 5, 0])
+    return play(ClientboundBlockEntityData.id(State.Play), w.into_bytes())
+}
+
+// One refusal per fact a vanilla client predicts, and a `shown` of a block whose facts differ.
+fn refusals() {
+    refused("low", "\{template: \"minecraft:stone\", collision: [[0, 0, 0, 16, 8, 16]]\}", "collision shape")
+    refused("thin", "\{template: \"minecraft:stone\", outline: [[0, 0, 0, 16, 8, 16]]\}", "outline shape")
+    refused("bright", "\{template: \"minecraft:redstone_lamp\", properties: \{lit: [\"false\", \"true\"]\}, states: [\{when: \{lit: \"true\"\}, light: 12\}]\}", "light")
+    refused("murky", "\{template: \"minecraft:stone\", opacity: 3\}", "light")
+    refused("ebb", "\{template: \"minecraft:water\", properties: \{level: [\"0\", \"1\"]\}, states: [\{when: \{level: \"0\"\}, shown: \"minecraft:water[level=1]\"\}]\}", "fluid")
+    refused("loose", "\{template: \"minecraft:stone\", replaceable: 1b\}", "replaceable")
+    refused("tough", "\{template: \"minecraft:stone\", hardness: 5.0f\}", "hardness")
+    refused("lid", "\{template: \"minecraft:chest\", callbacks: [\"use\"]\}", "use")
+    refused("pane", "\{template: \"minecraft:stone\", shown: \"minecraft:glass\"\}", "light")
+    // Falling water has source water's fluid and amount, but isn't a source.
+    refused("fall", "\{template: \"minecraft:water\", shown: \"minecraft:water[level=8]\"\}", "fluid")
+    // A client moves bamboo by where it stands and scaffolding by what's on it; the server
+    // doesn't for a custom state, even shown as its own template.
+    refused("cane", "\{template: \"minecraft:bamboo\"\}", "fixed shape")
+    refused("rig", "\{template: \"minecraft:scaffolding\"\}", "fixed shape")
+    // A button's use reads `powered` by its place among vanilla's values, true first.
+    var press = PluginRegistries.of(registries(), STATE_COUNT)
+    let pressed = block(mut press, "press", String("\{template: \"minecraft:stone_button\", properties: \{face: [\"floor\", \"wall\", \"ceiling\"], facing: [\"north\", \"south\", \"west\", \"east\"], powered: [\"false\", \"true\"]\}\}"), false)
+    yes(pressed == STATUS_BAD_ARGUMENT and press.last_error.contains("keeps the use of minecraft:stone_button"), "a button with its values out of order wasn't refused: {pressed} {press.last_error}")
+    accepted_alone("button", "\{template: \"minecraft:stone_button\", properties: \{face: [\"floor\", \"wall\", \"ceiling\"], facing: [\"north\", \"south\", \"west\", \"east\"], powered: [\"true\", \"false\"]\}\}")
+
+    // States given after the block is registered are checked as they're given.
+    var r = PluginRegistries.of(registries(), STATE_COUNT)
+    var left = 4000000usize
+    let (s, casing) = r.register_budgeted(7, "testmod", REGISTRY_BLOCK, String("casing"), def(String("\{template: \"minecraft:stone\"\}")), mut left, false)
+    yes(s == 0, "the casing wasn't registered: {r.last_error}")
+    let (late, _) = r.block_states_budgeted(casing, def(String("\{properties: \{level: [0, 1]\}, states: [\{when: \{level: 1\}, light: 7\}]\}")), mut left, false)
+    yes(late == STATUS_BAD_ARGUMENT and r.last_error.contains("'s light isn't that of "), "late states weren't checked: {late} {r.last_error}")
+}
+
+fn shown_refusals() {
+    var r = PluginRegistries.of(registries(), STATE_COUNT)
+    accepted(mut r, "base", "\{\}", true)
+    bad_shown(mut r, "nowhere", "minecraft:nope", "there's no vanilla block minecraft:nope")
+    bad_shown(mut r, "itself", "testmod:base", "there's no vanilla block testmod:base")
+    bad_shown(mut r, "facing", "minecraft:stone[facing=up]", "has no property facing")
+    bad_shown(mut r, "maybe", "minecraft:redstone_lamp[lit=maybe]", "maybe isn't a value of lit")
+    bad_shown(mut r, "open", "minecraft:redstone_lamp[lit=true", "don't end with")
+    bad_shown(mut r, "bare", "minecraft:redstone_lamp[lit]", "isn't `property=value`")
+    // The block's own, though every state gives one in its place.
+    let masked = block(mut r, "masked", String("\{template: \"minecraft:stone\", shown: \"minecraft:nope\", states: [\{shown: \"minecraft:stone\"\}]\}"), true)
+    yes(masked == STATUS_BAD_ARGUMENT and r.last_error.contains("there's no vanilla block minecraft:nope"), "a block's own shown wasn't checked: {masked} {r.last_error}")
+}
+
+pub fn main() {
+    refusals()
+    shown_refusals()
+    let regs = registries()
+    let codec = StateCodec.new(builtin(regs, "block"))
+
+    // Blocks a vanilla client predicts as the server has them, without `modded_clients`.
+    var r = PluginRegistries.of(regs, STATE_COUNT)
+    accepted(mut r, "lamp", "\{template: \"minecraft:redstone_lamp\", properties: \{lit: [\"false\", \"true\"]\}, default: \{lit: \"false\"\}\}", false)
+    accepted(mut r, "slab", "\{template: \"minecraft:oak_slab\", properties: \{type: [\"bottom\", \"top\", \"double\"], waterlogged: [\"true\", \"false\"]\}, default: \{type: \"bottom\", waterlogged: \"false\"\}\}", false)
+    accepted(mut r, "odd", "\{template: \"minecraft:oak_slab\", properties: \{type: [\"top\", \"sideways\"]\}\}", false)
+    accepted(mut r, "door", "\{template: \"minecraft:oak_door\", properties: \{facing: [\"north\", \"south\", \"west\", \"east\"], half: [\"upper\", \"lower\"], hinge: [\"left\", \"right\"], open: [\"true\", \"false\"], powered: [\"true\", \"false\"]\}\}", false)
+    accepted(mut r, "rock", "\{template: \"minecraft:stone\", shown: \"minecraft:granite\"\}", false)
+    accepted(mut r, "strongbox", "\{template: \"minecraft:chest\", block_entity: \"testmod:strongbox\", properties: \{facing: [\"north\", \"south\", \"west\", \"east\"], type: [\"single\", \"left\", \"right\"], waterlogged: [\"true\", \"false\"]\}\}", false)
+    accepted(mut r, "gears", "\{template: \"minecraft:stone\", block_entity: \"testmod:gears\"\}", false)
+    var left = 4000000usize
+    for name in ["strongbox", "gears"] {
+        let (s, _) = r.register_budgeted(7, "testmod", REGISTRY_BLOCK_ENTITY_TYPE, String(name), def("\{blocks: [\"testmod:{name}\"]\}"), mut left, false)
+        yes(s == 0, "the block entity type {name} wasn't registered: {r.last_error}")
+    }
+    r.freeze()
+
+    // A custom state's facts are its template's matching state's, explicit settings over them.
+    let ext = r.states_codec(codec)
+    let base = BlockStates.new([1], [1], 2)
+    let vanilla_facts = Facts.new(builtin(regs, "block"), builtin(regs, "fluid"), base.copy())!
+    let table = r.states_table(base, ext)
+    let f = r.world_facts(vanilla_facts, ext, table)
+    let light = LightStates.with_table(some(table.copy()))
+    let collision = CollisionStates.with_table(some(table.copy()))
+    let movement = MovementStates.new(f)
+    let lit = custom(r, "lamp", "lit=true")
+    yes(light.emission(lit) == 15 and f.light_emission(lit) == 15, "the lit lamp's light isn't the lit redstone lamp's: {light.emission(lit)}")
+    yes(light.emission(custom(r, "lamp", "lit=false")) == 0, "the unlit lamp glows")
+    var m = PluginRegistries.of(regs, STATE_COUNT)
+    accepted(mut m, "bright", "\{template: \"minecraft:redstone_lamp\", properties: \{lit: [\"false\", \"true\"]\}, states: [\{when: \{lit: \"true\"\}, light: 12\}]\}", true)
+    m.freeze()
+    let m_table = m.states_table(BlockStates.new([1], [1], 2), m.states_codec(codec))
+    let bright = custom(m, "bright", "lit=true")
+    yes(LightStates.with_table(some(m_table)).emission(bright) == 12, "an explicit light doesn't win over the template state's")
+    for (slab, shown) in [("type=top,waterlogged=false", "type: \"top\", waterlogged: \"false\""), ("type=bottom,waterlogged=true", "type: \"bottom\", waterlogged: \"true\""), ("type=double,waterlogged=false", "type: \"double\", waterlogged: \"false\"")] {
+        let s = custom(r, "slab", slab)
+        let v = vanilla(codec, "minecraft:oak_slab", shown)
+        yes(collision.state_boxes(s) == collision.state_boxes(v) and movement.outline_boxes(f, s, 0, 5) == movement.outline_boxes(f, v, 0, 5), "the slab's {slab} isn't shaped as oak's")
+        yes(r.block_view.state(s) == v, "the slab's {slab} isn't shown as oak's")
+    }
+    yes(f.fluid(custom(r, "slab", "type=bottom,waterlogged=true")) == f.fluid(vanilla(codec, "minecraft:oak_slab", "type: \"bottom\", waterlogged: \"true\"")), "the waterlogged slab isn't")
+    for (door, shown) in [("facing=north,half=lower,hinge=left,open=false,powered=false", "facing: \"north\", half: \"lower\", hinge: \"left\", open: \"false\", powered: \"false\""), ("facing=east,half=upper,hinge=right,open=true,powered=false", "facing: \"east\", half: \"upper\", hinge: \"right\", open: \"true\", powered: \"false\"")] {
+        let s = custom(r, "door", door)
+        let v = vanilla(codec, "minecraft:oak_door", shown)
+        yes(collision.state_boxes(s) == collision.state_boxes(v) and movement.outline_boxes(f, s, 0, 5) == movement.outline_boxes(f, v, 0, 5), "the door's {door} isn't shaped as oak's")
+        yes(r.block_view.state(s) == v, "the door's {door} isn't shown as oak's")
+    }
+    // A value the template hasn't takes its default.
+    let odd_id = block_id(r, "odd")
+    let odd_entry = r.entry(REGISTRY_BLOCK, odd_id) else panic("no odd slab")
+    let Def.Block(odd) = odd_entry.def else panic("the odd slab isn't a block")
+    let templates = r.state_templates(codec, odd)
+    let slab_default = vanilla(codec, "minecraft:oak_slab", "type: \"bottom\", waterlogged: \"false\"")
+    yes(templates[0] == vanilla(codec, "minecraft:oak_slab", "type: \"top\", waterlogged: \"false\"") and templates[1] == slab_default, "the odd slab's templates: {templates}")
+    yes(r.block_view.state(custom(r, "odd", "type=sideways")) == slab_default, "sideways isn't shown as the template's default")
+
+    // What a vanilla client is sent.
+    let view = r.block_view.copy()
+    yes(view.state(lit) == vanilla(codec, "minecraft:redstone_lamp", "lit: \"true\""), "the lit lamp isn't shown lit")
+    let granite = codec.decode(parse(String("\"minecraft:granite\""))!)!
+    yes(view.state(custom(r, "rock", "")) == granite, "the rock isn't shown as granite")
+    yes(view.block(block_id(r, "rock")) == codec.block_of(granite), "the rock's block isn't granite")
+    yes(view.state(5) == 5 and view.block(5) == 5, "a vanilla ID changed")
+    let hooks = NetHooks { server_remap: r.server_remap.copy(), block_view: view.copy() }
+    let shown_lit = view.state(lit)
+    let update = ClientboundBlockUpdate.id(State.Play)
+    yes(client_packet(ConnHooks(), hooks, State.Play, block_packet(update, lit), none, none)! == block_packet(update, shown_lit), "a block update")
+    let event = ClientboundBlockEvent.id(State.Play)
+    let lamp_block = block_id(r, "lamp")
+    yes(client_packet(ConnHooks(), hooks, State.Play, block_packet(event, lamp_block), none, none)! == block_packet(event, codec.block_of(shown_lit)), "a block event")
+    let chest = block_entity_ids().get(String("minecraft:chest")) else panic("no chest type")
+    let be_base = r.base(REGISTRY_BLOCK_ENTITY_TYPE)
+    let strongbox = be_base
+    let gears = be_base + 1
+    yes(view.block_entity(strongbox) == some(u32.wrap(chest)) and view.block_entity(gears) == none, "the custom block entity types: {view.block_entity(strongbox)} {view.block_entity(gears)} chest {chest} base {be_base}")
+    let bits = u8.wrap(ceil_log2(usize(STATE_COUNT)))
+    let server_chunk = chunk(lit, 16, [gears, 3, strongbox])
+    let sent = client_packet(ConnHooks(), hooks, State.Play, server_chunk.copy(), none, none)!
+    yes(sent == chunk(shown_lit, bits, [3u32, u32.wrap(chest)]), "a chunk")
+    yes(client_packet(ConnHooks(), hooks, State.Play, entity_data(gears), none, none)!.is_empty(), "a custom block entity a vanilla client has no type for was sent")
+    yes(client_packet(ConnHooks(), hooks, State.Play, entity_data(strongbox), none, none)! == entity_data(u32.wrap(chest)), "a custom block entity's update")
+
+    // Who's sent it: not a connection or a server with block IDs of its own, and the same chunk
+    // bytes only to one with no IDs of its own at all.
+    yes(not mapped(ConnHooks(), NetHooks()) and not ConnHooks().viewed(NetHooks()), "a server with no custom blocks maps IDs")
+    yes(ConnHooks().viewed(hooks) and shares_view(ConnHooks(), hooks), "a vanilla client isn't sent the view")
+    var items = ConnHooks()
+    yes(items.remap.set(REGISTRY_ITEM, swap(5, 9)) == 0, "an item mapping")
+    yes(items.viewed(hooks) and not shares_view(items, hooks), "a client with its own items shares chunk bytes")
+    var blocks = ConnHooks()
+    yes(blocks.remap.set_for_client(hooks.server_remap, REGISTRY_BLOCK, swap(8, 9)) == 0, "a block mapping")
+    yes(not blocks.viewed(hooks) and not shares_view(blocks, hooks), "a client with its own blocks is sent the view")
+    yes(client_packet(blocks, hooks, State.Play, block_packet(update, lit), none, none)! == block_packet(update, lit), "a client with its own blocks was sent a shown state")
+    var server = hooks.copy()
+    yes(server.server_remap.set(REGISTRY_BLOCK, swap(8, 9)) == 0, "a server block mapping")
+    yes(not ConnHooks().viewed(server) and not shares_view(ConnHooks(), server), "a server with its own blocks sends the view")
+    // A client with block entity types of its own, but not blocks, is sent the view with its
+    // types: custom ones as vanilla ones first.
+    var types = ConnHooks()
+    yes(types.remap.set(REGISTRY_BLOCK_ENTITY_TYPE, swap(5, 9)) == 0, "a block entity type mapping")
+    yes(types.viewed(hooks) and not shares_view(types, hooks), "a client with its own block entity types shares chunk bytes")
+    let mine = if chest == 5 { 9u32 } else if chest == 9 { 5u32 } else { u32.wrap(chest) }
+    yes(client_packet(types, hooks, State.Play, entity_data(5), none, none)! == entity_data(9), "a vanilla block entity's update wasn't mapped")
+    yes(client_packet(types, hooks, State.Play, entity_data(strongbox), none, none)! == entity_data(mine), "a custom block entity's update wasn't shown then mapped")
+    yes(client_packet(types, hooks, State.Play, entity_data(gears), none, none)!.is_empty(), "a custom block entity of no vanilla type was sent with mapped types")
+    yes(client_packet(types, hooks, State.Play, chunk(lit, 16, [gears, 5, strongbox]), none, none)! == chunk(shown_lit, bits, [9u32, mine]), "a chunk's block entities weren't mapped")
+
+    tags_and_stats(hooks, block_id(r, "rock"), blocks.copy())
+    kept(regs, hooks)
+    kept_body(regs)
+    saved(regs, r)
+    println("ok")
+}
+
+// An update_tags packet with one block tag of `ids`.
+fn block_tag(ids: own List<i32>) -> List<u8> {
+    var w = Writer.new()
+    w.varint(ClientboundUpdateTags.id(State.Play))
+    let update = ClientboundUpdateTags { registries: [RegistryTags { registry: Identifier { namespace: "minecraft", path: "block" }, tags: [TagIds { name: Identifier { namespace: "minecraft", path: "mineable/pickaxe" }, ids: ids }] }] }
+    update.write(mut w)
+    return w.into_bytes()
+}
+
+// An award_stats packet of the statistic `kind` of each of `values`.
+fn award(kind: i32, values: List<i32>) -> List<u8> {
+    var sent = List<SentStat>()
+    for v in values {
+        sent.push(SentStat { kind: kind, value: v, count: 3 })
+    }
+    var w = Writer.new()
+    w.varint(ClientboundAwardStats.id(State.Play))
+    let packet = ClientboundAwardStats { stats: sent }
+    packet.write(mut w)
+    return w.into_bytes()
+}
+
+// A vanilla client is sent no custom block in a block tag or a block statistic, which it would
+// count as the block it's shown as; a client with its own block IDs is sent them.
+fn tags_and_stats(hooks: NetHooks, rock: u32, own_blocks: ConnHooks) {
+    let rock_id = i32.wrap(rock)
+    yes(client_packet(ConnHooks(), hooks, State.Play, block_tag([1, rock_id, 2]), none, none)! == block_tag([1, 2]), "a vanilla client was sent a custom block in a tag")
+    yes(client_packet(own_blocks, hooks, State.Play, block_tag([1, rock_id, 2]), none, none)! == block_tag([1, rock_id, 2]), "a client with its own blocks wasn't sent a custom block in a tag")
+    let types = stat_types()
+    var mined = -1
+    for i in 0..types.len() {
+        if types[i].0 == "minecraft:mined" {
+            mined = i32.wrap(i)
+        }
+    }
+    yes(mined >= 0, "there's no mined statistic")
+    yes(client_packet(ConnHooks(), hooks, State.Play, award(mined, [1, rock_id]), none, none)! == award(mined, [1]), "a vanilla client was sent a custom block's statistic")
+    yes(client_packet(own_blocks, hooks, State.Play, award(mined, [1, rock_id]), none, none)! == award(mined, [1, rock_id]), "a client with its own blocks wasn't sent a custom block's statistic")
+}
+
+// A world saves a custom block by its name, and a server without the plugin reads air there.
+fn saved(regs: Registries, r: PluginRegistries) {
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let plain = ChunkFormat.new(Registries { synced: [biomes], builtin: regs.builtin.copy() })!
+    var with_plugin = plain.copy()
+    with_plugin.states = r.states_codec(plain.states)
+    let Tag.Compound(root) = parse_compound(#"{status:"minecraft:full",xPos:0,zPos:0,sections:[{Y:0b,block_states:{palette:["testmod:rock"]},biomes:{palette:["minecraft:plains"]}}]}"#)! else panic("not a compound")
+    var logs = List<Entry>()
+    let first = ChunkData.parse(with_plugin, -4, 24, root, mut logs)!!
+    let written = first.write(with_plugin)!
+    let text = written.to_snbt()
+    yes(text.contains("testmod:rock") and not text.contains("granite"), "the rock wasn't saved by its name: {text}")
+    let Tag.Compound(saved_root) = written.copy() else panic("the saved chunk isn't a compound")
+    let again = ChunkData.parse(with_plugin, -4, 24, saved_root.copy(), mut logs)!!
+    yes(again.write(with_plugin)!.to_snbt() == text and logs.is_empty(), "the rock didn't survive a reload: {logs.len()}")
+    var vanilla_logs = List<Entry>()
+    let read = match ChunkData.parse(plain, -4, 24, saved_root, mut vanilla_logs) {
+        ok(c) => c!.write(plain)!.to_snbt(),
+        err(e) => panic("a server without the plugin couldn't read the chunk: {e.exception}: {e.message}"),
+    }
+    yes(read.contains("block_states:\{palette:[\"minecraft:air\"]\}"), "a server without the plugin didn't read air: {read}")
+    let want = "Recoverable errors when loading section [0, 0, 0]: (Failed to parse either. First: Unknown registry key in ResourceKey[minecraft:root / minecraft:block]: testmod:rock; Second: Not a map: \"testmod:rock\" -> using default)"
+    yes(vanilla_logs.len() == 1 and vanilla_logs[0].message == want, "a server without the plugin didn't log vanilla's line")
+}
+
+// A flat level with the spawn's chunks full.
+fn flat_level(regs: Registries, f: Facts) -> Level {
+    var level = Level.new(10, 10)
+    var world = flat_world()
+    let made = world.take_chunk() else panic("the flat world has no chunk")
+    level.ground(made)
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let format = ChunkFormat.new(Registries { synced: [biomes], builtin: regs.builtin.copy() })!
+    level.open(none, ChunkContext { format: format, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }, none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            yes(level.read_chunk(ChunkPos { x: x, z: z }, [], Loaded.Generate, []), "a spawn chunk wasn't asked for")
+        }
+    }
+    yes(level.full_around(spawn, SPAWN_RADIUS), "the spawn isn't full")
+    level.add_player(spawn, 1)
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    return level
+}
+
+fn flat_world() -> FlatWorld {
+    return FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+}
+
+// What `network` sends a client that shares the view of chunk (0, 0): the copy kept, or the kept
+// packet translated, which is kept for the next.
+fn send_viewed(level: mut Level, hooks: NetHooks) -> List<u8> {
+    let pos = ChunkPos { x: 0, z: 0 }
+    if let v = level.kept_view(pos, true) {
+        return v
+    }
+    let packet = match level.packet(pos, flat_world(), true) {
+        ChunkPacket.Shared { packet, .. } => packet.copy(),
+        _ => panic("the chunk's packet wasn't kept"),
+    }
+    let v = client_packet(ConnHooks(), hooks, State.Play, packet, none, none)!
+    level.keep_view(pos, v.copy())
+    return v
+}
+
+// The chunk translated for one vanilla client is sent the next as it is, and once a block in it
+// changes, the next is sent the chunk as it is now.
+fn kept(regs: Registries, hooks: NetHooks) {
+    let f = Facts.new(builtin(regs, "block"), builtin(regs, "fluid"), BlockStates.new([1], [1], 1))!
+    var level = flat_level(regs, f)
+    let pos = ChunkPos { x: 0, z: 0 }
+    let stone = f.default_state(f.named_block(String("stone"))!)
+    let glass = f.default_state(f.named_block(String("glass"))!)
+    yes(level.set_block(3, -60, 3, stone, UPDATE_ALL), "the stone wasn't set")
+    yes(level.kept_view(pos, true) == none, "a view was kept before one was sent")
+    let first = send_viewed(mut level, hooks)
+    yes(level.kept_view(pos, true) == some(first.copy()), "the first client's view wasn't kept")
+    yes(send_viewed(mut level, hooks) == first, "the second client wasn't sent the view kept")
+    yes(level.set_block(3, -60, 3, glass, UPDATE_ALL), "the glass wasn't set")
+    yes(level.kept_view(pos, true) == none, "the view was kept after a block in it changed")
+    let after = send_viewed(mut level, hooks)
+    yes(after != first, "the next client was sent the chunk as it was")
+    let now = match level.packet(pos, flat_world(), true) {
+        ChunkPacket.Shared { packet, .. } => packet.copy(),
+        _ => panic("the chunk's packet wasn't kept"),
+    }
+    yes(after == client_packet(ConnHooks(), hooks, State.Play, now, none, none)!, "the next client wasn't sent the chunk as it is now")
+    // The last client it's kept for takes it, and it's let go.
+    yes(level.kept_view(pos, false) == some(after.copy()), "the last client wasn't sent the view kept")
+    yes(level.kept_view(pos, true) == none, "the view was kept after the last client took it")
+}
+
+// The key and version of chunk (0, 0)'s packet kept to be encoded on a codec thread.
+fn deferred(level: mut Level) -> (i64, u64) {
+    return match level.packet_deferred(ChunkPos { x: 0, z: 0 }, flat_world(), true) {
+        ChunkPacket.PendingShared { key, version, .. } => (key, version),
+        _ => panic("the chunk's packet wasn't kept to be encoded"),
+    }
+}
+
+// The frame's body a codec thread translated and compressed a kept chunk to for one vanilla client
+// is sent the next as it is, apart from what the server's own packet is compressed to, and once a
+// block in it changes, it isn't; one for the packet kept before that comes back late is let go.
+fn kept_body(regs: Registries) {
+    let f = Facts.new(builtin(regs, "block"), builtin(regs, "fluid"), BlockStates.new([1], [1], 1))!
+    var level = flat_level(regs, f)
+    let pos = ChunkPos { x: 0, z: 0 }
+    let stone = f.default_state(f.named_block(String("stone"))!)
+    let glass = f.default_state(f.named_block(String("glass"))!)
+    yes(level.set_block(3, -60, 3, stone, UPDATE_ALL), "the stone wasn't set")
+    let (key, version) = deferred(mut level)
+    yes(level.kept_view_body(pos, true) == none, "a view's body was kept before one was compressed")
+    // The server's own body isn't the view's, nor the view's the server's.
+    level.compressed_back(Compressed { key: key, version: version, body: [1u8, 2, 3], threshold: 256 }, true)
+    yes(level.kept_view_body(pos, true) == none, "the server's compressed packet was kept as the view's")
+    level.compressed_back(Compressed { key: key, version: version, body: [7u8, 8, 9], threshold: 256, view: true }, true)
+    let (framed, threshold) = level.kept_view_body(pos, true) ?? panic("the view's body wasn't kept")
+    yes(framed.value == [7u8, 8, 9] and threshold == 256, "the view's body kept is {framed.value} with {threshold}")
+    match level.packet_deferred(pos, flat_world(), true) {
+        ChunkPacket.CompressedShared { body, .. } => yes(body.value == [1u8, 2, 3], "the server's body kept is {body.value}"),
+        _ => panic("the server's compressed packet wasn't kept"),
+    }
+    // Only the first body back is kept.
+    level.compressed_view(key, version, [4u8], 256)
+    let (again, _) = level.kept_view_body(pos, true) ?? panic("the view's body went")
+    yes(again.value == [7u8, 8, 9], "a second body replaced the first")
+    yes(level.set_block(3, -60, 3, glass, UPDATE_ALL), "the glass wasn't set")
+    yes(level.kept_view_body(pos, true) == none, "the view's body was kept after a block in it changed")
+    let (now_key, now_version) = deferred(mut level)
+    yes(now_key == key and now_version != version, "the chunk's packet wasn't made again")
+    level.compressed_view(key, version, [5u8], 256)
+    yes(level.kept_view_body(pos, true) == none, "a body for the packet kept before was kept")
+    level.compressed_view(now_key, now_version, [6u8], 256)
+    // The last client it's kept for takes it, and it's let go.
+    let (last, _) = level.kept_view_body(pos, false) ?? panic("the last client wasn't sent the view's body")
+    yes(last.value == [6u8], "the last client was sent {last.value}")
+    yes(level.kept_view_body(pos, true) == none, "the view's body was kept after the last client took it")
+}
