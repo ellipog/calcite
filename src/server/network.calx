@@ -20677,6 +20677,8 @@ impl Network {
                     return false
                 }
                 con.phase = Phase.Status
+                // What it's sent now is status's, which the plugins' interceptions see (CAL-2072).
+                con.outbound = State.Status
                 con.status_protocol = p.protocol_version
                 return true
             },
@@ -81986,11 +81988,8 @@ impl Network {
         }
         self.note_alloc_activity()
         let parts = con.player.sender.batches()
-        // A plugin's interception sees each chunk as it's sent, so they go through `send_bytes`,
-        // never encoded off the thread (CAL-2072).
-        let hooked_chunks = self.net_hooks.out_version != 0 and self.hooked_now(mut con, ClientboundLevelChunkWithLight.id(State.Play))
-        let private_chunks = mapped_chunks(con.hooks, self.net_hooks) or hooked_chunks
-        let defer = not private_chunks and not self.link.checks_sent() and not con.gone and not con.closing and not con.carried.adopting and not self.world.settings.rig_gate
+        let mapped_batch = mapped_chunks(con.hooks, self.net_hooks)
+        let deferrable = not mapped_batch and not self.link.checks_sent() and not con.gone and not con.closing and not con.carried.adopting and not self.world.settings.rig_gate
         var at: usize = 0
         for part in 0..parts {
             let size = batch.len() / parts + (if part < batch.len() % parts { 1usize } else { 0 })
@@ -82001,8 +82000,12 @@ impl Network {
                 // A chunk with a plugin's fake block in it is laid over as it's sent, so it goes
                 // through `send_bytes`, never encoded off the thread (CAL-2074).
                 let faked = not con.fakes.is_empty() and con.fakes.in_chunk(d, c.x, c.z)
-                let private_chunk = private_chunks or faked
-                let pkt = if defer and not faked {
+                // A plugin's interception sees each chunk as it's sent, so they go through
+                // `send_bytes`, never encoded off the thread. Asked again for each chunk, as a call
+                // for what was sent before it may have turned one on (CAL-2072).
+                let hooked_chunks = self.net_hooks.out_version != 0 and self.hooked_now(mut con, ClientboundLevelChunkWithLight.id(State.Play))
+                let private_chunk = mapped_batch or hooked_chunks or faked
+                let pkt = if deferrable and not hooked_chunks and not faked {
                     self.levels[d].packet_deferred(c, self.world.dims[d].ground, keep)
                 } else {
                     self.levels[d].packet(c, self.world.dims[d].ground, keep)
@@ -126224,10 +126227,11 @@ impl Network {
             }
         }
         // The plugins' interceptions of what the server sends, after the fake blocks and before
-        // the client's own IDs: every packet but a plugin's own. With none, one test (CAL-2072).
+        // the client's own IDs: every packet but a plugin's own, and the rig's tick ends and
+        // syncs, which a replay doesn't send. With none, one test (CAL-2072).
         let client_ids = mapped(con.hooks, self.net_hooks) or filter_metadata(self.packet_items, sent_now.0, sent_now.1)
         let untouched: List<u8>? = none
-        let (hooked, unhooked) = if self.net_hooks.out_version == 0 or plugins_own or not self.hooked_now(mut con, sent_now.1) {
+        let (hooked, unhooked) = if self.net_hooks.out_version == 0 or plugins_own or not self.hooked_now(mut con, sent_now.1) or (self.world.settings.rig_gate and is_marker(shown)) {
             (shown, untouched)
         } else {
             match self.intercept_out(mut con, sent_now.1, shown, client_ids) {

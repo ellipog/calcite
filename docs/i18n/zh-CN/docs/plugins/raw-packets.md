@@ -139,7 +139,8 @@ Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with
 | --- | --- |
 | 游戏状态的 `bundle_delimiter`、`start_configuration`、`chunk_batch_start` 和 `chunk_batch_finished`，以及配置状态的 `finish_configuration` | `packet_intercept` 以 `denied` 失败。它们为前后的数据包划定边界，或让客户端进入另一个状态。 |
 | 状态（status）的 `pong_response`。配置状态的 `keep_alive`、`ping`、`registry_data`、`update_tags` 和 `update_enabled_features`。游戏状态的 `keep_alive`、`ping`、`pong_response`、`login`、`respawn`、`player_position`、`set_chunk_cache_center`、`set_chunk_cache_radius`、`forget_level_chunk`、`block_changed_ack`、`set_held_slot`、`player_abilities`、`set_camera`、`commands`、`update_tags`、`game_event`、`player_chat`、`mount_screen_open`、`container_close`、`open_sign_editor`、`set_passengers` 和 `move_vehicle` | 仅在 `PRIORITY_OBSERVE` 可用。在其他优先级中 `packet_intercept` 以 `denied` 失败。服务器靠它们为连接计时、等待客户端回应它们，或保留它们告诉客户端的内容的副本，取消或更改会让两者不一致：世界和维度、玩家的位置、视野、选中的槽位、能力和视角、方块确认、命令树、Calcite 自己的界面以及载具。注册表、标签和功能决定客户端如何读取之后发送的每个注册表 ID，而更改会破坏 `player_chat` 的签名链。 |
-| 配置状态的 `select_known_packs` 和 `code_of_conduct`。游戏状态的 `level_chunk_with_light`、`set_cursor_item`、`player_info_update` 和 `set_time` | `packet_cancel` 以 `denied` 失败。服务器等待客户端回应它们，或保留它们告诉客户端的内容。 |
+| 配置状态的 `select_known_packs` 和 `code_of_conduct`。游戏状态的 `set_cursor_item`、`player_info_update`、`set_time`、`map_item_data`、`set_health`、`set_experience`、`container_set_data`、`player_rotation` 和 `player_look_at` | `packet_cancel` 以 `denied` 失败。服务器等待客户端回应它们，或保留它们告诉客户端的内容。 |
+| 游戏状态的 `level_chunk_with_light` | 不能取消，替换会保留区块坐标，服务器会将该坐标的区块记为已发送。 |
 | 配置状态的 `resource_pack_push` | 不能取消，替换会保留资源包的 UUID，客户端用它来回应。 |
 | 游戏状态的 `open_screen` 和 `container_set_content` | 不能取消，替换会保留前两个字段：容器 ID，然后是菜单类型或状态 ID。客户端每次点击时都会把它们发回。 |
 | 游戏状态的 `container_set_slot` | 不能取消，替换会保留容器 ID、状态 ID 和槽位。 |

@@ -139,7 +139,8 @@ Calcite はチャンクを前もってほかのスレッドで準備しますが
 | --- | --- |
 | プレイの `bundle_delimiter`、`start_configuration`、`chunk_batch_start`、`chunk_batch_finished` と、コンフィグレーションの `finish_configuration` | `packet_intercept` は `denied` で失敗します。これらは前後のパケットを区切るか、クライアントを別の状態に移します。 |
 | ステータスの `pong_response`。コンフィグレーションの `keep_alive`、`ping`、`registry_data`、`update_tags`、`update_enabled_features`。プレイの `keep_alive`、`ping`、`pong_response`、`login`、`respawn`、`player_position`、`set_chunk_cache_center`、`set_chunk_cache_radius`、`forget_level_chunk`、`block_changed_ack`、`set_held_slot`、`player_abilities`、`set_camera`、`commands`、`update_tags`、`game_event`、`player_chat`、`mount_screen_open`、`container_close`、`open_sign_editor`、`set_passengers`、`move_vehicle` | `PRIORITY_OBSERVE` でだけ使えます。ほかの優先度では `packet_intercept` は `denied` で失敗します。サーバーはこれらで接続の時間を計るか、クライアントの応答を待つか、これらがクライアントに伝える内容のコピーを保持していて、キャンセルや変更はそのコピーとクライアントをずらしてしまいます：ワールドとディメンション、プレイヤーの位置、視界、選択中のスロット、能力、カメラ、ブロックの確認応答、コマンドツリー、Calcite 自身の画面、乗り物です。レジストリ、タグ、機能は、その後に送られるすべてのレジストリ ID をクライアントがどう読むかを決め、変更は `player_chat` の署名チェーンを壊します。 |
-| コンフィグレーションの `select_known_packs` と `code_of_conduct`。プレイの `level_chunk_with_light`、`set_cursor_item`、`player_info_update`、`set_time` | `packet_cancel` は `denied` で失敗します。サーバーはクライアントの応答を待つか、これらが伝える内容を保持しています。 |
+| コンフィグレーションの `select_known_packs` と `code_of_conduct`。プレイの `set_cursor_item`、`player_info_update`、`set_time`、`map_item_data`、`set_health`、`set_experience`、`container_set_data`、`player_rotation`、`player_look_at` | `packet_cancel` は `denied` で失敗します。サーバーはクライアントの応答を待つか、これらが伝える内容を保持しています。 |
+| プレイの `level_chunk_with_light` | キャンセルはできず、置き換えはチャンクの座標を保ちます。サーバーはその座標のチャンクを送信済みとして記録します。 |
 | コンフィグレーションの `resource_pack_push` | キャンセルはできず、置き換えはリソースパックの UUID を保ちます。クライアントはその UUID で応答します。 |
 | プレイの `open_screen` と `container_set_content` | キャンセルはできず、置き換えは最初の 2 つのフィールドを保ちます：コンテナ ID、次にメニューの種類または状態 ID です。クライアントはクリックのたびにそれらを送り返します。 |
 | プレイの `container_set_slot` | キャンセルはできず、置き換えはコンテナ ID、状態 ID、スロットを保ちます。 |
