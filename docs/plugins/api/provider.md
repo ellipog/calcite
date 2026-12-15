@@ -32,7 +32,7 @@ Result: [`handle:provider`](README.md#handles). The claim.
 
 ## provider_call_next
 
-Runs the next provider in the chain for the current operation: another plugin's wrap, a replacement, or vanilla's.
+Runs the next provider in the chain for the current operation: another plugin's wrap, a replacement, or vanilla's. Once per operation.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -44,14 +44,14 @@ int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uin
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `provider` | [`handle:provider`](README.md#handles) | The claim running now. |
+| `provider` | [`handle:provider`](README.md#handles) | The claim the current call is for. |
 | `input` | `bytes` | The operation's input, as given or changed. |
 
 Result: `bytes`. The operation's output.
 
 ## provider_call_vanilla
 
-Runs vanilla's implementation of the current operation, skipping the rest of the chain.
+Runs vanilla's implementation of the current operation, skipping the rest of the chain. Once per operation.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -63,7 +63,7 @@ int32_t calcite_v1_provider_call_vanilla(uint64_t ctx, uint64_t provider, const 
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `provider` | [`handle:provider`](README.md#handles) | The claim running now. |
+| `provider` | [`handle:provider`](README.md#handles) | The claim the current call is for. |
 | `input` | `bytes` | The operation's input. |
 
 Result: `bytes`. The operation's output.

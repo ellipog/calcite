@@ -34,13 +34,13 @@ import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
 import plugin.service_host.{LiveInputs, ServiceHost, Snapshot}
 import plugin.services.{Delivery, Firing, Follows, Place, Scheduler, Target}
-import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_LOAD, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
+import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
 import plugin.storage.{Owner, SessionRecord}
 import server.saving.{Save, Saving}
 import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.host.{PermissionSubject, services_at}
-import plugin.host.{MAX_SERVICE_BYTES, Post, Routed, ServiceRouter}
+import plugin.host.{MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
@@ -1118,6 +1118,10 @@ fn service_grace_ns(plugin: Plugin) -> u64 {
 // plugin's (calx_rt.h).
 extern "C" fn cx_fuel_left() -> i64
 
+// Sets the thread's fuel to `fuel`: in a host function, the calling plugin's, as it goes on
+// from there (calx_rt.h).
+extern "C" fn cx_fuel_set(fuel: i64)
+
 // A plugin lent to a service frame, with its place in the load order.
 struct Lent {
     slot: usize
@@ -1288,52 +1292,149 @@ struct Router {
     at: u64
 }
 
-impl Router {
-    // Runs plugin `owner`'s call of `kind` at `subject`, handed `given`, as its `handler`, from
-    // the call whose token with the services is `parent`: a service's call or, where `event` is
-    // set, a plugin event's handler (CAL-1760, CAL-2085).
-    fn lend(self, scope: u32, owner: String, given: List<u8>, parent: CtxToken, event: EventCall?, kind: u32, subject: u64, handler: String) -> Routed {
+// What a call through the service frame is (CAL-1800): a service's or a plugin event handler's, on
+// the service budget, the handler's with its `event` (CAL-2085), or the next `mob_ai` claim's in
+// its type's chain, a layer's, on its own tick budget, with its own `mob` call.
+struct Lending {
+    handler: String
+    budget: Budget
+    kind: u32
+    subject: u64
+    stat: usize
+    event: EventCall? = none
+    mob: MobCall? = none
+}
+
+// The plugin lent at `k` of `frame`, if it may run a call: none, and the frame handed back, with
+// the status of a call that can't, as a service's call gets it (CAL-1760): one past the depth
+// limit, on another runtime, whose plugins the frame doesn't lend, or after a call in this
+// invocation came back `budget_exceeded`.
+fn may_lend(frame: own Box<ServiceFrame>, found: usize?) -> (Box<ServiceFrame>, i32?) {
+    let k = found ?? frame.value.plugins.len()
+    if found == none or frame.value.depth >= MAX_SERVICE_DEPTH { return (frame, some(STATUS_DENIED)) }
+    if let Backend.Foreign(_, _) = frame.value.plugins[k].plugin.backend { return (frame, some(STATUS_DENIED)) }
+    if not frame.value.plugins[k].plugin.enabled or frame.value.plugins[k].plugin.guard.disabled { return (frame, some(STATUS_STALE_HANDLE)) }
+    if frame.value.exhausted { return (frame, some(STATUS_BUDGET_EXCEEDED)) }
+    return (frame, none)
+}
+
+impl ServiceRouter for Router {
+    fn route(mut self, scope: u32, owner: String, service: AbiHandle, function: u32, input: List<u8>, caller: String, parent: CtxToken) -> Routed {
         let cell: [u64; 1] = [self.at]
-        var frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        let taken = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
         var found: usize? = none
-        for (k, l) in frame.value.plugins.enumerate() {
+        for (k, l) in taken.value.plugins.enumerate() {
             if l.plugin.manifest.id == owner { found = some(k) }
-        }
-        let k = found ?? frame.value.plugins.len()
-        if found == none or frame.value.depth >= MAX_SERVICE_DEPTH {
-            unsafe { _ = frame.into_ptr() }
-            return Routed { status: STATUS_DENIED }
-        }
-        // A plugin on another runtime gets its calls through the loader's runtimes, which the
-        // frame doesn't lend.
-        if let Backend.Foreign(_, _) = frame.value.plugins[k].plugin.backend {
-            unsafe { _ = frame.into_ptr() }
-            return Routed { status: STATUS_DENIED }
-        }
-        if not frame.value.plugins[k].plugin.enabled or frame.value.plugins[k].plugin.guard.disabled {
-            unsafe { _ = frame.into_ptr() }
-            return Routed { status: STATUS_STALE_HANDLE }
         }
         // A mob AI provider's call gets no services. The host's `route` denies it first; this
         // stays as a second guard.
-        if frame.value.bindings.mob != none {
+        let mob = taken.value.bindings.mob != none
+        let (frame, refused) = may_lend(taken, if mob { none } else { found })
+        if let status = refused {
             unsafe { _ = frame.into_ptr() }
+            return Routed { status: status }
+        }
+        var given = List<u8>()
+        put_u32_le(mut given, function)
+        given.push(u8.wrap(caller.len()))
+        given.extend(caller.to_bytes())
+        given.extend(input)
+        let lending = Lending { handler: String("service"), budget: Budget.Service, kind: CALL_KIND_SERVICE, subject: service.raw, stat: SLOT_SERVICE }
+        return self.run_lent(frame, found!, scope, lending, given, parent, owner)
+    }
+
+    fn layer(mut self, scope: u32, call: MobCall, input: List<u8>, parent: CtxToken) -> Routed {
+        let cell: [u64; 1] = [self.at]
+        let taken = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        let chain = call.chain.copy() else {
+            unsafe { _ = taken.into_ptr() }
             return Routed { status: STATUS_DENIED }
         }
-        // Once a call in this invocation came back `budget_exceeded`, no other runs.
-        if frame.value.exhausted {
-            unsafe { _ = frame.into_ptr() }
-            return Routed { status: STATUS_BUDGET_EXCEEDED }
+        let at = call.at + 1
+        if at >= chain.value.len() {
+            unsafe { _ = taken.into_ptr() }
+            return Routed { status: STATUS_DENIED }
         }
-        // The service's cap: its own per-call budget, but no more than the caller has left past
-        // the reserve it keeps to go on with, in time and in fuel. With nothing past the reserve,
-        // nothing runs. A recording keeps what the clock decided here and a replay forces it.
+        let next = chain.value[at]
+        var found: usize? = none
+        for (k, l) in taken.value.plugins.enumerate() {
+            if l.slot == next.slot { found = some(k) }
+        }
+        let (frame, refused) = may_lend(taken, found)
+        if let status = refused {
+            unsafe { _ = frame.into_ptr() }
+            return Routed { status: status }
+        }
+        let owner = frame.value.plugins[found!].plugin.manifest.id.copy()
+        var inner = call.copy()
+        inner.claim = next.claim
+        inner.seed = next.seed
+        inner.at = at
+        inner.used = 0
+        let handler = String(if call.acting { "mob_ai.act" } else { "mob_ai.sense" })
+        let lending = Lending { handler: handler, budget: Budget.Tick, kind: CALL_KIND_PROVIDER, subject: next.claim, stat: if call.acting { SLOT_MOB_ACT } else { SLOT_MOB_SENSE }, mob: some(inner) }
+        return self.run_lent(frame, found!, scope, lending, input, parent, owner)
+    }
+
+    fn route_event(mut self, scope: u32, owner: String, call: EventCall, target: u64, input: List<u8>, parent: CtxToken) -> Routed {
+        let cell: [u64; 1] = [self.at]
+        let taken = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        var found: usize? = none
+        for (k, l) in taken.value.plugins.enumerate() {
+            if l.plugin.manifest.id == owner { found = some(k) }
+        }
+        // A mob AI provider's call fires no event, as it calls no service. The host's
+        // `event_fire` denies it first; this stays as a second guard.
+        let mob = taken.value.bindings.mob != none
+        let (frame, refused) = may_lend(taken, if mob { none } else { found })
+        if let status = refused {
+            unsafe { _ = frame.into_ptr() }
+            return Routed { status: status }
+        }
+        let lending = Lending { handler: String("event"), budget: Budget.Service, kind: CALL_KIND_EVENT, subject: target, stat: SLOT_SERVICE, event: some(call.copy()) }
+        return self.run_lent(frame, found!, scope, lending, input, parent, owner)
+    }
+
+    fn subscribers(self, event: u32) -> List<(String, u32)> {
+        let cell: [u64; 1] = [self.at]
+        let frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        var out = List<(String, u32)>()
+        if let listeners = frame.value.subs.value.find(event) {
+            for (slot, mask) in listeners {
+                for l in frame.value.plugins {
+                    if l.slot == slot { out.push((l.plugin.manifest.id.copy(), mask)) }
+                }
+            }
+        }
+        unsafe { _ = frame.into_ptr() }
+        return out
+    }
+
+    fn refuse_rest(mut self) {
+        let cell: [u64; 1] = [self.at]
+        var frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        frame.value.exhausted = true
+        unsafe { _ = frame.into_ptr() }
+    }
+}
+
+impl Router {
+    // Runs `lending`, the call of the plugin lent at `k` of `frame`, `owner`, handed `given`, from
+    // the call whose token with the services is `parent`: what it came to (CAL-1760, CAL-1800).
+    fn run_lent(self, frame: own Box<ServiceFrame>, k: usize, scope: u32, lending: Lending, given: List<u8>, parent: CtxToken, owner: String) -> Routed {
+        let cell: [u64; 1] = [self.at]
+        // A layer's time is its own, on its own tick budget, never its caller's (CAL-1800).
+        let layer = lending.mob != none
+        // The call's cap: its own budget, but no more than the caller has left past the reserve it
+        // keeps to go on with, in time and in fuel. With nothing past the reserve, nothing runs. A
+        // recording keeps what the clock decided here and a replay forces it.
         let reserve_ns = u64.wrap(SERVICE_RESERVE_MS) * 1000000
         let deadline = frame.value.deadline_ns
         let begun_at = charged_ns(frame.value)
         // Its wall time, and every service's it routes but those that faulted, is held to what
         // its caller has left before its backstop: a service that stalls with CPU time to spare
-        // spends it too, so a chain of them ends (CAL-1967).
+        // spends it too, so a chain of them ends (CAL-1967). A layer is held to it as a service
+        // is, though its time, its own, never counts toward its caller's (CAL-1800).
         let room = frame.value.room_ns
         let walled = walled_ns(frame.value)
         let room_left = if walled >= room { 0u64 } else { room - walled }
@@ -1350,13 +1451,13 @@ impl Router {
             if fuel_left < 0 or store_fuel < fuel_left { fuel_left = store_fuel }
         }
         let reserve_fuel = SERVICE_RESERVE_MS * FUEL_PER_MS
-        let budget_ns = frame.value.plugins[k].plugin.guard.left_ns(Budget.Service)
+        let budget_ns = frame.value.plugins[k].plugin.guard.left_ns(lending.budget)
         let room_ns = if begun_at >= deadline or deadline - begun_at <= reserve_ns { 0u64 } else { deadline - begun_at - reserve_ns }
         let cap_ns = if budget_ns < room_ns { budget_ns } else { room_ns }
         let own_fuel = i64.wrap(cap_ns / 1000) * (FUEL_PER_MS / 1000)
         var live_fuel = own_fuel
         if fuel_left >= 0 and fuel_left - reserve_fuel < live_fuel { live_fuel = fuel_left - reserve_fuel }
-        // The cap is the service's own budget when its caller has more left, in time and fuel.
+        // The cap is the call's own budget when its caller has more left, in time and fuel.
         let own_cap = budget_ns <= room_ns and live_fuel == own_fuel
         let live = RouteVerdict { refused: cap_ns == 0 or live_fuel <= 0 or room_left == 0, fuel: live_fuel, own_cap: own_cap }
         let tape = frame.value.tape
@@ -1369,7 +1470,7 @@ impl Router {
         var lent = frame.value.plugins.remove(k)
         // Past its backstop it's held up, whatever its CPU time: its cap's, or the room its caller
         // has left where that's less, though never short of its cap and the grace, so a fault on
-        // the wall clock is one on the CPU time too. Its own services get what it has left of it.
+        // the wall clock is one on the CPU time too. Its own calls get what it has left of it.
         let grace_ns = service_grace_ns(lent.plugin)
         let capped_at = backstop_ns(cap_ns)
         let roomy = if room_left < capped_at { room_left } else { capped_at }
@@ -1384,8 +1485,14 @@ impl Router {
         b.service_fuel = verdict.fuel
         b.service_cap_ns = if forced { 0u64 } else { cap_ns }
         b.service_backstop_ns = if forced { 0u64 } else { backstop }
-        b.serving = true
-        // Release the frame before the service runs: its own calls take it again.
+        // A layer whose cap is its own budget is held to it, but its running out is its own
+        // fault, not a stop its caller's time made, as the cap, to the microsecond, falls short
+        // of the whole milliseconds its budget gives (CAL-1800).
+        b.service_own = layer and verdict.own_cap
+        b.serving = not layer
+        b.lent = true
+        if layer { b.mob = lending.mob.copy() }
+        // Release the frame before the call runs: its own calls take it again.
         unsafe { _ = frame.into_ptr() }
         let clock = b.service_clock
         var services = unsafe { services_at(b.services) }
@@ -1397,39 +1504,51 @@ impl Router {
         var ran: Outcome? = none
         if let token = begun {
             b.plugin = u32.wrap(lent.slot)
-            b.event = event.copy()
+            b.event = lending.event.copy()
             b.net = NetCall()
             b.service_ctx = token.raw
             b.router = some(Router { at: self.at })
             var runtimes = List<dyn Runtime>()
-            // A replay's service decides on its own budget as the recording's did, and runs
-            // untimed, its fuel alone stopping it. One stopped at its cap never settled, so it
-            // decides as a call that ran on its whole budget.
+            // A replay's call decides on its own budget as the recording's did, and runs untimed,
+            // its fuel alone stopping it. One stopped at its cap never settled: it decides on the
+            // milliseconds the recording ran it on, or, where a recording kept none, as a call that
+            // ran on its whole budget.
             _ = lent.plugin.guard.take_clock()
+            let live_ms = lent.plugin.guard.budget_ms(lending.budget)
             if forced {
-                let recorded = if verdict.clock.ms > 0 { verdict.clock } else { Clocked { ms: i64.wrap(budget_ns / 1000000) } }
+                let recorded = if verdict.clock.ms > 0 { verdict.clock } else { Clocked { ms: i64.wrap((budget_ns + 999999) / 1000000) } }
                 lent.plugin.guard.force_clock(some(recorded))
             }
             let held = clock_ns(clock)
             let routed_held = clock_ns(routed_clock(clock))
             let stalls_held = clock_ns(stalled_clock(clock))
-            // The service's row is counted below, once its fault is known, as `invoke` counts
-            // other calls.
+            // The call's row is counted below, once its fault is known, as `invoke` counts other
+            // calls.
             let outer_ns = clock_ns(b.nest)
             set_clock(b.nest, 0)
+            // A native caller's fuel left as a layer starts: the runtime takes what a native layer
+            // burns off its caller's fuel too, and the caller gets it back, since the layer's time
+            // is its own (CAL-1800).
+            let caller_fuel = if layer { unsafe { cx_fuel_left() } } else { -1 }
             let called = timer.stamp()
-            let out = invoke_backend(mut lent.plugin, mut runtimes, b, handler.copy(), Entry.Call, scope, false, Budget.Service, kind, subject, given, false)
+            // A layer's status is its own, as any `mob_ai` call's, and a negative one faults it.
+            let out = invoke_backend(mut lent.plugin, mut runtimes, b, lending.handler, Entry.Call, scope, false, lending.budget, lending.kind, lending.subject, given, layer)
+            if caller_fuel >= 0 { unsafe { cx_fuel_set(caller_fuel) } }
             let ran_ns = timer.since(called.wall)
             let nested_ns = clock_ns(b.nest)
-            let clocked = lent.plugin.guard.take_clock()
+            var clocked = lent.plugin.guard.take_clock()
+            // One stopped at its cap kept no clock. The milliseconds it ran on go on the tape, as a
+            // layer's on its tick budget are what it has left of it, which a replay's own time
+            // wouldn't give again (CAL-1800).
+            if out.outer and not forced and clocked.ms == 0 { clocked = Clocked { ms: live_ms } }
             // Its time as its caller is charged it: less what its own service calls kept out.
             let inside = clock_ns(clock) - held
             let run_ns = if inside >= ran_ns { 0u64 } else { ran_ns - inside }
             // Past its cap on the wall clock, it's judged on the thread's CPU time, unless it's past
             // its backstop, where it's late whatever its CPU time (CAL-1967). Its own services had
             // its room, so the time they ran past their caps with no fault counts toward it. A
-            // native service stopped on the capped fuel after that was held up first: its stop is
-            // no excuse. A WebAssembly one is stopped at its backstop, on its cap.
+            // native call stopped on the capped fuel after that was held up first: its stop is no
+            // excuse. A WebAssembly one is stopped at its backstop, on its cap.
             let stalls = clock_ns(stalled_clock(clock))
             let faulted_in = if inside + stalls_held > stalls { inside + stalls_held - stalls } else { 0u64 }
             let wall_ns = if faulted_in >= ran_ns { 0u64 } else { ran_ns - faulted_in }
@@ -1438,31 +1557,34 @@ impl Router {
             let end = if forced { verdict.end } else if out.outer and (wasm or not held_up) { ROUTE_CAPPED } else if out.fault != none or (spent <= cap_ns and not held_up) { ROUTE_RAN } else if held_up or spent > cap_ns + grace_ns { ROUTE_OVERRAN } else { ROUTE_LATE }
             var failed = out.fault.copy()
             if end == ROUTE_OVERRAN and failed == none {
-                failed = some(if held_up and spent <= cap_ns + grace_ns { lent.plugin.guard.held_up(handler.copy(), wall_ns, backstop) } else { lent.plugin.guard.overran(handler.copy(), spent, cap_ns) })
+                failed = some(if held_up and spent <= cap_ns + grace_ns { lent.plugin.guard.held_up(lending.handler, wall_ns, backstop) } else { lent.plugin.guard.overran(lending.handler, spent, cap_ns) })
             }
-            // Stopping a WASM service poisons its instance: it gets a fresh one, as a pooled
-            // worker does. A replay's gets one too, whether or not its own run was stopped.
+            // Stopping a WASM call poisons its instance: it gets a fresh one, as a pooled worker
+            // does. A replay's gets one too, whether or not its own run was stopped.
             if end == ROUTE_CAPPED {
                 if let Backend.Wasm(w, _) = mut lent.plugin.backend { w.reset_global() }
             }
-            // The fault report and the fresh instance are the service's time too.
+            // The fault report and the fresh instance are the call's time too.
             let took = timer.since(called.wall)
             let charged = if inside >= took { 0u64 } else { took - inside }
             // A call that faulted, its capture and report included, is the service's time, not its
             // callers': with what its own services added, the clock gains all of it. Any other
             // call is charged to its callers up to its cap, never past it, and on a replay up to
-            // what the recording charged, so a service slower now doesn't make its caller late.
-            let limit = if forced { verdict.charged_ns } else { cap_ns }
+            // what the recording charged, so a service slower now doesn't make its caller late. A
+            // layer's whole time is its own, never its callers' (CAL-1800).
+            let limit = if layer { 0u64 } else if forced { verdict.charged_ns } else { cap_ns }
             let billed = if failed != none { 0u64 } else if charged > limit { limit } else { charged }
             tape_end(tape, slot, end, clocked, billed)
             // What it holds of stalls is undone with a fault, as the clock then holds all of its
-            // time, and otherwise gains its own past its cap.
+            // time, and otherwise gains its own past its cap. A layer's time past its cap, all of
+            // it, is no stall: its callers' backstops leave it out, as their own time does
+            // (CAL-1800).
             if failed != none {
                 set_clock(clock, held + took)
                 set_clock(stalled_clock(clock), stalls_held)
             } else if charged > limit {
                 set_clock(clock, held + inside + (charged - limit))
-                set_clock(stalled_clock(clock), stalls + (charged - limit))
+                if not layer { set_clock(stalled_clock(clock), stalls + (charged - limit)) }
             }
             // Every call's time, its own services' included once, which a calling service's own
             // time leaves out.
@@ -1470,17 +1592,18 @@ impl Router {
             // Its row: all of the call, its fault report and fresh instance included, less the
             // plugin calls in it, with an overrun counted as running out of budget (CAL-1733).
             set_clock(b.nest, outer_ns + took)
-            if out.ran { lent.plugin.stats.value.record(SLOT_SERVICE, if took > nested_ns { took - nested_ns } else { 0 }, fault_class(failed)) }
-            let over = match failed {
-                some(f) => f.kind == FaultKind.OverBudget or f.kind == FaultKind.OutOfFuel,
-                none => false,
+            if out.ran { lent.plugin.stats.value.record(lending.stat, if took > nested_ns { took - nested_ns } else { 0 }, fault_class(failed)) }
+            let (over, negative) = match failed {
+                some(f) => (f.kind == FaultKind.OverBudget or f.kind == FaultKind.OutOfFuel, f.kind == FaultKind.Failed),
+                none => (false, false),
             }
             // One that ended at or past its cap comes back `budget_exceeded`, what it did dropped,
             // unless it ran past its own budget, which its caller's time didn't lower: that's
-            // `service_failed`, so the caller can tell it from its own time running out.
+            // `service_failed`, so the caller can tell it from its own time running out. A layer
+            // that returned a negative status hands it on.
             let dropped = end != ROUTE_RAN or out.outer
             var kept = not dropped and failed == none and out.status != none and out.code() >= 0
-            routed.status = if over and verdict.own_cap { STATUS_SERVICE_FAILED } else if dropped or over { STATUS_BUDGET_EXCEEDED } else if failed != none or out.status == none { STATUS_SERVICE_FAILED } else { out.code() }
+            routed.status = if over and verdict.own_cap { STATUS_SERVICE_FAILED } else if dropped or over { STATUS_BUDGET_EXCEEDED } else if negative and out.status != none { out.code() } else if failed != none or out.status == none { STATUS_SERVICE_FAILED } else { out.code() }
             if kept {
                 let result = plugin_output(lent.plugin)
                 if result.len() > MAX_SERVICE_BYTES {
@@ -1504,7 +1627,7 @@ impl Router {
         back.value.room_ns = room
         // A fire's next subscriber is capped by the same store fuel its WebAssembly firer's
         // import wrote, which this one took (CAL-2085).
-        if event != none and stored > 0 { set_clock(fuel_cell, stored) }
+        if lending.event != none and stored > 0 { set_clock(fuel_cell, stored) }
         if routed.status == STATUS_BUDGET_EXCEEDED { back.value.exhausted = true }
         if let f = fault { back.value.faults.push((lent.slot, f)) }
         if let out = ran {
@@ -1516,43 +1639,6 @@ impl Router {
         back.value.plugins.insert(k, lent)
         unsafe { _ = back.into_ptr() }
         return routed
-    }
-}
-
-impl ServiceRouter for Router {
-    fn route(mut self, scope: u32, owner: String, service: AbiHandle, function: u32, input: List<u8>, caller: String, parent: CtxToken) -> Routed {
-        var given = List<u8>()
-        put_u32_le(mut given, function)
-        given.push(u8.wrap(caller.len()))
-        given.extend(caller.to_bytes())
-        given.extend(input)
-        return self.lend(scope, owner, given, parent, none, CALL_KIND_SERVICE, service.raw, String("service"))
-    }
-
-    fn route_event(mut self, scope: u32, owner: String, call: EventCall, target: u64, input: List<u8>, parent: CtxToken) -> Routed {
-        return self.lend(scope, owner, input, parent, some(call.copy()), CALL_KIND_EVENT, target, String("event"))
-    }
-
-    fn subscribers(self, event: u32) -> List<(String, u32)> {
-        let cell: [u64; 1] = [self.at]
-        let frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
-        var out = List<(String, u32)>()
-        if let listeners = frame.value.subs.value.find(event) {
-            for (slot, mask) in listeners {
-                for l in frame.value.plugins {
-                    if l.slot == slot { out.push((l.plugin.manifest.id.copy(), mask)) }
-                }
-            }
-        }
-        unsafe { _ = frame.into_ptr() }
-        return out
-    }
-
-    fn refuse_rest(mut self) {
-        let cell: [u64; 1] = [self.at]
-        var frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
-        frame.value.exhausted = true
-        unsafe { _ = frame.into_ptr() }
     }
 }
 
@@ -2533,6 +2619,38 @@ impl PluginHost {
         return out
     }
 
+    /// Each mob type enabled plugins' `mob_ai` wrap or replace, in name order, with its chain
+    /// (CAL-1800): the claims in the order they run, its wraps, the highest priority first, then
+    /// the first loaded, and then the replacement chosen, each with its plugin's index; and
+    /// whether a replacement ends it, where vanilla's AI otherwise does.
+    pub fn mob_ai_chains(self) -> List<(String, List<(usize, AbiHandle)>, bool)> {
+        let wrapped = self.mob_policy.wrapped()
+        var out = List<(String, List<(usize, AbiHandle)>, bool)>()
+        let replaced = self.mob_ai_claims()
+        var r: usize = 0
+        var w: usize = 0
+        // Both lists are in name order: merged, each type once.
+        while r < replaced.len() or w < wrapped.len() {
+            let take_wrap = r >= replaced.len() or (w < wrapped.len() and wrapped[w] <= replaced[r].0)
+            let key = if take_wrap { wrapped[w].copy() } else { replaced[r].0.copy() }
+            var chain = List<(usize, AbiHandle)>()
+            if take_wrap {
+                for (i, handle) in self.mob_policy.wraps(key.copy()) {
+                    if i < self.plugins.len() and self.plugins[i].enabled and self.plugins[i].mob_ai { chain.push((i, handle)) }
+                }
+                w += 1
+            }
+            var ends = false
+            if r < replaced.len() and replaced[r].0 == key {
+                chain.push((replaced[r].1, replaced[r].2))
+                ends = true
+                r += 1
+            }
+            if not chain.is_empty() { out.push((key, chain, ends)) }
+        }
+        return out
+    }
+
     /// The fuel plugin `i`'s WebAssembly global instance burned on its last call, 0 for any other
     /// plugin.
     pub fn wasm_fuel(self, i: usize) -> u64 {
@@ -2951,7 +3069,7 @@ impl PluginHost {
         if voting {
             if let Backend.Foreign(_, _) = self.plugins[usize(winner!)].backend { voting = false }
         }
-        if self.routes_services(i, scope) {
+        if self.routes_services(i, scope) or self.layered() {
             return self.invoke_routed(i, if voting { winner } else { none }, handler, slot, scope, budget, kind, subject, input)
         }
         if not voting {
@@ -3666,6 +3784,15 @@ impl PluginHost {
         let s = self.services else return false
         // A plugin event's subscribers are lent as services are (CAL-2085).
         return s.value.exports_services() or not self.plugin_subs.value.is_empty()
+    }
+
+    // Whether the call about to run is a `mob_ai` call with a plugin's layer after it in its mob
+    // type's chain of claims, which reaches it through the router (CAL-1800).
+    fn layered(self) -> bool {
+        return match self.bindings.mob {
+            some(m) => m.layered(),
+            none => false,
+        }
     }
 
     // Runs plugin `i`'s call with the other plugins lent to a service frame (CAL-1760), the
@@ -4504,7 +4631,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
                 },
                 Entry.Call => {
                     let at = lib.call_entry()
-                    p.guard.run(handler, budget, status_faults, || run_call(at, token, kind, subject, n), state, clock: clock, cap: if budget == Budget.Service { bindings.service_fuel } else { -1 })
+                    p.guard.run(handler, budget, status_faults, || run_call(at, token, kind, subject, n), state, clock: clock, cap: if bindings.lent { bindings.service_fuel } else { -1 }, own_cap: bindings.lent and bindings.service_own)
                 },
             }
             lib.end(load and out.fault == none and out.code() >= 0)
@@ -4515,12 +4642,13 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             if ms <= 0 {
                 return Outcome { status: none, fault: none, micros: 0 }
             }
-            // A WASM service is stopped at its cap as a native one is, in fuel and in time; the
-            // route gives it a fresh instance after, as a trap poisons this one (CAL-1760).
-            let serving = budget == Budget.Service
+            // A WASM service or layer is stopped at its cap as a native one is, in fuel and in
+            // time, a layer's own budget's its own fault; the route gives it a fresh instance
+            // after, as a trap poisons this one (CAL-1760, CAL-1800).
+            let serving = bindings.lent
             let cap_fuel = if not serving or bindings.service_fuel < 0 { 0u64 } else if u64.wrap(bindings.service_fuel) > u64.MAX / wasm.limits.fuel_per_ms { u64.MAX } else { u64.wrap(bindings.service_fuel) * wasm.limits.fuel_per_ms / u64.wrap(FUEL_PER_MS) }
             let cap_ns = if serving { bindings.service_cap_ns } else { 0u64 }
-            let capped = (cap_fuel > 0 and bindings.service_fuel < ms * FUEL_PER_MS) or (cap_ns > 0 and cap_ns < u64.wrap(ms) * 1000000)
+            let capped = not bindings.service_own and ((cap_fuel > 0 and bindings.service_fuel < ms * FUEL_PER_MS) or (cap_ns > 0 and cap_ns < u64.wrap(ms) * 1000000))
             let state = host.attach(bindings)
             let ctx = host.begin(scope, load, input)
             var api: (dyn HostV1)? = some(host.wasm_host())
@@ -4572,7 +4700,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             if capped {
                 if let Stop.OutOfFuel(_) = stop.copy() {
                     host.end(false)
-                    var stopped = p.guard.stopped_outer(ns)
+                    var stopped = p.guard.stopped_outer(budget, ns)
                     stopped.ran = true
                     stopped.wall = wall
                     return stopped

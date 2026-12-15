@@ -28,7 +28,7 @@ pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 }
 ```
 
-`@override("name", target:, replace:, priority:)` goes on `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, which may also fail with `AbiError`. `op` is the operation's ID from the table below and `input` is the rest of its input. `target` is what the claim covers, such as `minecraft:overworld`, and defaults to `*`, everything. `replace: true` replaces the system. The host only takes replacements today: without `replace: true` the claim is a wrap, which fails, so the plugin doesn't load.
+`@override("name", target:, replace:, priority:)` goes on `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, which may also fail with `AbiError`. `op` is the operation's ID from the table below and `input` is the rest of its input. `target` is what the claim covers, such as `minecraft:overworld`, and defaults to `*`, everything. `replace: true` replaces the system. Without it the claim is a wrap, which runs before the system and hands each operation on with `provider_call_next`. Only `"mob_ai"` takes wraps, as [Wraps](#wraps) says. A wrap of another provider fails, so the plugin doesn't load.
 
 Claiming a provider needs the `providers` capability, which only the operator grants:
 
@@ -56,9 +56,9 @@ A pin for a dimension beats the `*` pin. A pin naming a plugin that has no claim
 
 | Call | Returns | Fails with |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | The claim. `@override` makes it for you, while the plugin loads. | `missing_capability` without `providers`. `unsupported` for a provider the host doesn't route, `"worldgen"` without the `worldgen` feature, or a `"mob_ai"` wrap, `*` or type that isn't a goal-driven mob. `bad_argument` for a `"permissions"` or `"worldgen"` wrap, a `"permissions"` target other than everything, a `"worldgen"` target that isn't `*` or a namespaced ID, or a `"mob_ai"` target that isn't a namespaced ID. `conflict` for a second claim on the same target. `wrong_phase` after load. |
-| `provider_call_next(provider, input)` | The next provider's output for the current operation. | `unsupported`. |
-| `provider_call_vanilla(provider, input)` | Vanilla's output for the current operation. | `unsupported`. |
+| `provider_claim(provider, target, mode, priority)` | The claim. `@override` makes it for you, while the plugin loads. | `missing_capability` without `providers`. `unsupported` for a provider the host doesn't route, `"worldgen"` without the `worldgen` feature, or a `"mob_ai"` claim on `*` or on a type that isn't a goal-driven mob. `bad_argument` for a `"permissions"` or `"worldgen"` wrap, a `"permissions"` target other than everything, a `"worldgen"` target that isn't `*` or a namespaced ID, or a `"mob_ai"` target that isn't a namespaced ID. `conflict` for a second claim on the same target. `wrong_phase` after load. |
+| `provider_call_next(provider, input)` | The next layer's output for the current operation, run with `input`. `provider` is the claim the call came for. See [Wraps](#wraps). | `wrong_phase` outside the claim's `sense` and `act`, or for a second call in one. `stale_handle` in a call for any claim but its own, or for a next layer whose plugin was disabled. `unsupported` outside a `"mob_ai"` call, for another provider's claim. `denied` past the depth limit. `budget_exceeded` or `service_failed` as [Wraps](#wraps) says, and the next layer's own error. |
+| `provider_call_vanilla(provider, input)` | Vanilla's output for the current operation, skipping the rest of the chain. | As `provider_call_next`, without the errors of a next layer. |
 | `permission_invalidate()` | Nothing. Every cached permission answer expires and online players get fresh command trees. Call it after a player's ranks change. | `denied` unless this plugin is the permissions provider in use, or when called during a permission check. |
 | `goal_remove(target, selector, goal, priority)` | Nothing. Takes a goal out of a mob type's goals, as [Mob goals](#mob-goals) says. | `missing_capability` without `providers`. `not_found` for a name no vanilla goal has. `unsupported` for a type that isn't a goal-driven mob, such as a villager. `bad_argument` for a selector other than 0 or 1, `*` or a target that isn't a namespaced ID, or a priority under -1. `conflict` for a goal an earlier edit covers. `wrong_phase` after load. |
 | `goal_move(target, selector, goal, priority, to)` | Nothing. Gives the goal the priority `to`. | As `goal_remove`, and `bad_argument` for a `to` under 0. |
@@ -66,7 +66,7 @@ A pin for a dimension beats the `*` pin. A pin naming a plugin that has no claim
 | `path_malus_set(target, path_type, malus)` | Nothing. Sets a mob type's malus for a path type, as [Path costs](#path-costs) says. | `missing_capability` without `providers`. `unsupported` for a type that isn't a mob. `bad_argument` for `*` or a target that isn't a namespaced ID, a path type that isn't one, or a malus that isn't finite or is under -1. `conflict` for a malus an earlier edit set. `wrong_phase` after load. |
 | `path_block_type_set(state, path_type)` | Nothing. Gives a block state a path type. | `missing_capability` without `providers`. `bad_argument` for a state no block has, or a path type a block can't have of itself. `conflict` for a state an earlier edit typed. `wrong_phase` after load. |
 
-Not in the host yet: `provider_call_next`, `provider_call_vanilla`, `auth_complete`, `block_state_resolve`. They return `unsupported`.
+Not in the host yet: `auth_complete`, `block_state_resolve`. They return `unsupported`.
 
 ## Permission checks
 
@@ -76,7 +76,7 @@ During a check the provider may read only the player being checked: `player_loca
 
 ## Mob AI
 
-A `"mob_ai"` provider replaces the goals of one mob type. The target is the type's ID, such as `minecraft:zombie`. Vanilla still moves the mob, steers its vehicle and runs its sensing. Types whose AI isn't goals, such as villagers, piglins and the ender dragon, can't be claimed yet.
+A `"mob_ai"` provider replaces the goals of one mob type, or wraps them as [Wraps](#wraps) says. The target is the type's ID, such as `minecraft:zombie`. Vanilla still moves the mob, steers its vehicle and runs its sensing. Types whose AI isn't goals, such as villagers, piglins and the ender dragon, can't be claimed yet.
 
 ```calx
 import calcite.{AbiError, ENTITY_SNAPSHOT_SIZE, Entity, EntitySnapshot, RegionCtx, Vec3}
@@ -127,11 +127,54 @@ The orders, all on the mob itself:
 | `entity_heal` | Heals it. | As the call returns. |
 | `entity_add_effect` or `entity_remove_effect` | Gives it an effect as `/effect give` does, or takes one off. Each effect is its own kind. | As the call returns. |
 
-Orders that apply as the call returns go in the order of their last calls, and once one kills the mob, none of its other orders apply. A target or attacker is a mob or player in the region: one in another region is `out_of_region`, one that's gone is `stale_handle`, and the mob itself as a target is `bad_argument`. No player is credited with a plugin's damage or with a hit it orders: an attacker that is a player, or a tame animal or horse with an owner, is `bad_argument`, and a tame wolf whose type a plugin claims gives its owner nothing for what it deals. A mob a player hurt in the last 100 ticks still counts as that player's kill, as with `/damage` in vanilla.
+Orders that apply as the call returns go in the order of their last calls, and once one kills the mob, none of its other orders apply. A target or attacker is a mob or player in the region: one in another region is `out_of_region`, one that's gone is `stale_handle`, and the mob itself as a target is `bad_argument`. No player is credited with a plugin's damage or with a hit it orders: an attacker that is a player, or a tame animal or horse with an owner, is `bad_argument`, and a tame wolf whose type a plugin replaces gives its owner nothing for what it deals. Under wraps alone, only the hits its orders deal give its owner nothing. A mob a player hurt in the last 100 ticks still counts as that player's kill, as with `/damage` in vanilla.
 
-When no plugin claims a type any more, or another plugin takes it over, its mobs drop the target the plugin gave them as the next tick begins; until then, a plugin disabled during the tick keeps its claim, with no orders. Effects a plugin gave persist, as `/effect give` leaves them.
+When no plugin replaces a type any more, or another plugin takes it over, its mobs drop the target the plugin gave them as the next tick begins; until then, a plugin disabled during the tick keeps its claim, with no orders. A change in a type's wraps alone drops nothing, as its goals still run. Effects a plugin gave persist, as `/effect give` leaves them.
 
 Neither call can call a service: `service_call` returns `denied`.
+
+### Wraps
+
+A `"mob_ai"` claim without `replace: true` wraps the type's AI instead of replacing it. Each tick, a type's claims run as one chain: its wraps, the highest `priority` first and then the plugin that loaded first, then the replacement that wins as [Who wins](#who-wins) says, then vanilla's AI. A `[mob_ai]` pin picks the replacement and leaves the wraps alone. The host calls the first layer, and each layer's `sense` and `act` can hand the call on:
+
+- `provider_call_next(claim, input)` runs the next layer's same op with `input` and returns its output. `claim` is the claim the call came for, and `input` is the whole input, its op first, as the layer got it or changed.
+- `provider_call_vanilla(claim, input)` skips the rest of the chain and runs vanilla's.
+- Vanilla's `sense` returns nothing, and vanilla's `act` runs the mob's goals.
+
+The host passes input and output through as they are. Each of the two functions runs once in an op: a second call returns `wrong_phase`. A layer that calls neither ends the chain there.
+
+With `@override`, the claim's part has both as functions that take the op and the rest of the input as the function got them:
+
+```calx
+import calcite.{AbiError, ENTITY_SNAPSHOT_SIZE, Entity, EntitySnapshot, RegionCtx, Vec3}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "watchers")
+pub struct Watchers {
+    zombies: Zombies
+}
+
+// Zombies keep their goals, but look at the middle of the world.
+@override("mob_ai", target: "minecraft:zombie")
+pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let out = try Zombies.call_next(ctx, op, input)
+    if op == 1 and input.len() >= ENTITY_SNAPSHOT_SIZE {
+        let me = EntitySnapshot.read(input, 0)
+        try ctx.mob_look_at(Entity { raw: me.entity }, Vec3 { x: 0.5, y: me.y + 1.5, z: 0.5 })
+    }
+    return out
+}
+```
+
+The goals run where the chain reached vanilla among the layers' orders. Orders given before that apply before the goals run, and orders given after it apply after them: a `mob_set_target` before `provider_call_next` is the target vanilla's melee goal goes on with, and a `mob_look_at` after it wins over `LookAtPlayerGoal`. Only the last of each kind counts on each side. Hurt, heal and effects apply as the first layer's `act` returns, wherever they came. Where the chain never reaches vanilla, no goals run that tick, and running goals stay as they were, neither ticking nor stopping. Goals plugins added with `goal_add` run with the type's goals.
+
+A layer's call runs on its caller's time as a service's call does, by the rules in [Services](services.md#time): it starts only while its caller has more than its 1 ms reserve left, its cap is the smaller of its own budget and what its caller has left less that reserve, and one that's stopped or ends late is undone with `budget_exceeded` or `service_failed`. The difference is that a layer's time is its own, out of its own tick budget, and isn't charged to its caller. Only the layer that ran over is at fault: an inner layer that ended in its time isn't blamed when an outer one runs over after it.
+
+A layer whose call fails, faults or runs out of time hands that status to the layer that called it, and its orders are dropped. That layer can go on, for example with `provider_call_vanilla`. A chain of calls goes at most 4 deep, as services' do: in a chain of more than 5 layers, the fifth one's call on returns `denied`.
+
+When a layer's plugin is disabled during a tick, the calls that reach it return `stale_handle`. From the next tick, the chain runs without it, as with a replacement.
+
+A permissions provider can be a layer too. A check it can't answer now, because it is running up the chain or is the plugin asking from inside its own `act`, gets the node's default, which is cached for the tick as any answer is. A provider that needs its own answers there should keep them in its own state, not ask the host.
 
 ## Mob goals
 
@@ -201,7 +244,7 @@ The calls run on the server's thread in the middle of the mob's turn, and what t
 - `mob_set_target` and `mob_attack` can name any mob within the mob's follow range. A mob other than its target, the mob that hurt it and the mobs its type hunts is read as it was before any entity moved this tick, as `entities_in_box` shows it. `mob_set_target` with a mob out of range clears the target, and `mob_attack` with one does nothing.
 - In every phase, blocks read as they are at the call, with what earlier turns this tick changed, while `entities_in_box` and other mobs' handles see the mobs as they were before any entity moved this tick. `goal_remove`, `goal_move` and `goal_add` return `wrong_scope`, functions that change players or send payloads return `wrong_phase`, and `service_call` returns `denied`.
 
-A call that faults, runs out of time or returns an error answers no in `can_use` and `can_continue`, and does nothing in the other phases. A `stop` that its plugin can't answer drops the mob's path where the goal holds the move control, and its target where it holds the target control. A plugin disabled during a tick is asked nothing more and answers no until the next tick. Then its edits are undone: removed goals come back, moved goals go back to their priorities, and its own goals are taken out without a `stop` call, a mob one was running in dropping its path and target as above. A type whose AI a `"mob_ai"` claim replaces runs no goals, plugin goals included.
+A call that faults, runs out of time or returns an error answers no in `can_use` and `can_continue`, and does nothing in the other phases. A `stop` that its plugin can't answer drops the mob's path where the goal holds the move control, and its target where it holds the target control. A plugin disabled during a tick is asked nothing more and answers no until the next tick. Then its edits are undone: removed goals come back, moved goals go back to their priorities, and its own goals are taken out without a `stop` call, a mob one was running in dropping its path and target as above. A type with `"mob_ai"` claims runs its goals, plugin goals included, only where its chain of claims reaches vanilla, as [Wraps](#wraps) says, so never under a replacement that doesn't call vanilla.
 
 A type with a plugin goal ticks on the server's thread only, never on worker threads, as its goals call into the plugin in the middle of each mob's turn. A plugin goal costs tick time: 200 zombies with one that answers at once, beside 400 other mobs, added 3.7 ms a tick in one region and 1.9 ms across four. Removing or moving goals doesn't take a type off worker threads.
 

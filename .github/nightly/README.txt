@@ -7,6 +7,8 @@ with Calx CALXVERSION, https://github.com/ellipog/calx/commit/CALX
 This is a development build: the newest commit on BRANCH whose tests passed, and tested no further.
 Back up a world before you open it with this build.
 
+CPU_NOTICE
+
 On Linux (x86-64 and ARM64) it needs libcurl (libcurl.so.4) and CA certificates, for its HTTPS
 requests to Mojang. Most systems have them; on a minimal Debian or Ubuntu, apt install libcurl4t64
 ca-certificates (libcurl4 before Ubuntu 24.04 and Debian 13).
