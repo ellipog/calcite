@@ -984,7 +984,8 @@ enum LogTell {
 
 /// What stopped a dry run (CAL-1685): something it would have done that it can't undo.
 pub enum DryStop {
-    /// A plugin's command, which calls into its guest.
+    /// A plugin's command, which calls into its guest, or an op of a block a plugin claims for
+    /// `block_rules`, which the live level would call it for.
     GuestCall
     /// A chunk the live level would have read or loaded there and then.
     ChunkLoad
@@ -23822,6 +23823,32 @@ impl Network {
         return shared.value.facts.is_plain_neighbour(block)
     }
 
+    /// For tests: how the dry run (CAL-1685) of the player named `name` breaking the block at `x`,
+    /// `y`, `z` with the right tool ended, as a `block_break` handler has it run: "guest call"
+    /// where it stopped there, as at a claimed block's op (CAL-2203), "another stop", or "through".
+    /// It leaves the level and the player as they were.
+    pub fn dry_break_for_test(mut self, name: str, x: i32, y: i32, z: i32) -> str {
+        var found: Connection? = none
+        for slot in self.by_joining() {
+            let c = self.connections[slot] else continue
+            if let p = c.profile {
+                if p.name == name { found = some(c.copy()) }
+            }
+        }
+        let con = found else panic("no player named {name}")
+        let d = con.player.dim
+        let shared = self.levels[d].shared_env() else panic("the level {d} has no facts")
+        let state = self.levels[d].state_here(x, y, z) else panic("no block at {x}, {y}, {z}")
+        let target = BreakTarget { pos: BlockPos { x: x, y: y, z: z }, state: state, correct: true, held: none }
+        let out = self.dry_run(con, x, z, DryTask.Break(target, shared))
+        self.end_mined(d, out.staged, false)
+        let stop = out.stop else return "through"
+        return match stop {
+            DryStop.GuestCall => "guest call",
+            _ => "another stop",
+        }
+    }
+
     /// For tests: each level's `strict_rules` set to `on`, so a claimed op reached with no plugin
     /// to ask panics, and the network's, so a window opened while one's still open panics
     /// (CAL-2203).
@@ -24507,9 +24534,17 @@ impl Network {
         // callbacks, a command's suggestions or a player's leaving between ticks, inventories'
         // too, are applied in a frame of their own: a hit one leads to, as an advancement's
         // reward's `damage`, reads the entities and claims as they are now, not as the last tick
-        // or task began. A task's keep the frame it made as it began (CAL-2186).
+        // or task began. A task's keep the frame it made as it began (CAL-2186). So do the claims of
+        // `block_rules`, in a window of their own where none is open, as a reward's `setblock`
+        // beside a claimed block calls its plugins (CAL-2203).
+        var windowed = false
         if not self.in_tick_now() and not self.in_task_now() and (not pending.is_empty() or self.inventory_queued()) {
             self.frame_combat()
+            if not self.rule_window {
+                self.frame_block_rules(true)
+                self.open_rules()
+                windowed = true
+            }
         }
         // A queued send fires `player_transfer`, whose handlers' changes are applied in turn, so
         // it goes once the rest of what queued it is applied, inventories too (D2336).
@@ -24537,6 +24572,7 @@ impl Network {
             if self.plugin_enabled(owner) { self.player_change(owner, change, leaving) }
         }
         self.expire_player_changes(slots)
+        if windowed { self.close_rules() }
     }
 
     // Whether an enabled plugin subscribes to `event`. Where none ever did, as with no plugins,
@@ -83351,6 +83387,9 @@ impl Network {
             var trial = con.copy()
             let marks = self.begin_dry(trial, d)
             let complete = self.dry_body(mut trial, task)
+            // An op of a block plugins claim, which the live level would call them for, stops it
+            // as a plugin's command does (CAL-2203).
+            if self.levels[d].dry_ruled { _ = self.dry_stop(DryStop.GuestCall) }
             let dry = self.end_dry(marks)
             var view = self.levels.remove(d)
             self.levels.insert(d, live)

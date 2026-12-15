@@ -224,7 +224,7 @@ Uma mensagem de chat pode ser cancelada ou mascarada, nunca alterada, para que s
 | `"container_close"` | não | `player`, `inventory` |
 | `"craft_item"` | sim | `player`, `recipe`, `result`* |
 
-Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas que ele dispara executam algo que o servidor não pode desfazer, como um comando de plugin ou uma mudança em outro jogador: nesse ponto o bloco já se foi e a recompensa já rodou, então `Event.cancel` retorna `denied`. Seus `drops` e `xp` ainda podem ser alterados, exceto um tipo do qual algo já apareceu, como o conteúdo de um baú ou a XP de uma fornalha.
+Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas que ele dispara executam algo que o servidor não pode desfazer, como um comando de plugin ou uma mudança em outro jogador: nesse ponto o bloco já se foi e a recompensa já rodou, então `Event.cancel` retorna `denied`. Também não pode ser cancelado um cuja quebra atualiza um bloco que um plugin reivindica com `"block_rules"`, porque o servidor não pode consultar esse plugin antes da quebra. Seus `drops` e `xp` ainda podem ser alterados, exceto um tipo do qual algo já apareceu, como o conteúdo de um baú ou a XP de uma fornalha.
 
 ### Entidades {#entities}
 
