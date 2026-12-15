@@ -131,6 +131,7 @@ import std.time.{Instant, Timestamp}
 import storage.check.{check_world}
 import storage.filefix.{UpgradeNote, fix_world, needs_file_fixing}
 import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, Openable, Spawn, VANILLA_FEATURES, feature_ids, openable}
+import storage.pin.{journal_refusal}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
 import storage.rescue.{JournalSetup, Recovery, recover_in, rescue_folder}
@@ -266,9 +267,14 @@ fn keep_old_wasmtime(network: mut Network, update_exe: String, rollback: bool) {
 // from before 1.7.6 are still there (CAL-742), `Failed to initialize server` thrown, or threw
 // `exception` itself, as a ban list does (CAL-1095): logged as an unexpected exception, its crash
 // report, `Exception in server tick loop`, saved in `crash-reports/`; then `stopServer`, which,
-// with no players' list or levels made yet, saves none of them.
-fn failed_to_start(out: mut Log, exception: String) {
+// with no players' list or levels made yet, saves none of them. An instance the world's records
+// are kept in is flushed and closed, and waited for, so the process doesn't end with it open;
+// Anvil's region files are let go as they are (CAL-1867).
+fn failed_to_start(out: mut Log, network: mut Network, exception: String) {
     start_failed(mut out, exception.copy(), String("The server couldn't start"))
+    for e in network.drain_instances() {
+        out.entry(String("Server thread"), e)
+    }
 }
 
 // `runServer`'s end for a server that threw `exception` as it started, `words` in Calcite's.
@@ -2120,6 +2126,21 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             return
         }
     }
+    // A world whose records a storage provider keeps, as its pin record says, needs the rescue
+    // journal: an instance holds what it's handed only till it flushes, so with the journal off a
+    // process that ends without a stop would lose it. Such a world doesn't start with it off, nor
+    // one whose record can't be read, before anything of it is read or changed (CAL-1867). With
+    // the journal on nothing's read here, and an Anvil world has no record.
+    if let f = folder {
+        if let refused = journal_refusal(f.path.copy(), config.rescue_journal) {
+            // A hot restart's old server runs on, told why.
+            if let a = adoption.take() {
+                a.give_up(refused.words(Locale.En))
+            }
+            out.write("ServerMain", Level.Error, refused.words(Locale.En), Look.Words(refused.words(server_locale)))
+            return
+        }
+    }
     // Then what the rescue journal holds of a server that didn't stop cleanly is put back into
     // the world, before anything of it is read, so it's read as if it had been saved (CAL-1039).
     // A hot restart's new process leaves it, as the old server may yet run on.
@@ -2711,7 +2732,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // And its points of interest from its `poi` folder's (CAL-160).
     var poi_folders = List<String>()
     // Each through its store, one of each kind for each world and dimension, Anvil's in its
-    // folder (CAL-1716).
+    // folder (CAL-1716). Where one fails to open, or an `--rng-*` argument below doesn't read,
+    // those opened are let go as the server returns, before it ends: each kind's lets go of its
+    // instance and waits, and the last flushes and closes it (CAL-1867).
     var store_owners = StoreOwners.new()
     var stores = List<DimensionStores>()
     if let f = folder {
@@ -2880,7 +2903,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words(console_bad_port(server_locale, props.server_port)))
         say(mut out, Level.Warn, "The exception was: java.lang.IllegalArgumentException: port out of range:{props.server_port}", Look.Quiet)
         say(mut out, Level.Warn, "Perhaps a server is already running on that port?", Look.Quiet)
-        failed_to_start(mut out, String("java.lang.IllegalStateException: Failed to initialize server"))
+        failed_to_start(mut out, mut network, String("java.lang.IllegalStateException: Failed to initialize server"))
         return
     }
     // A hot restart's program takes the old server's listening socket over instead, once it lets go
@@ -2906,7 +2929,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
                 say(mut out, Level.Warn, "**** FAILED TO BIND TO PORT!", Look.Words(console_cant_listen(server_locale, place.copy(), bind_words(e))))
                 say(mut out, Level.Warn, "The exception was: {bind_error(e)}", Look.Quiet)
                 say(mut out, Level.Warn, "Perhaps a server is already running on that port?", Look.Quiet)
-                failed_to_start(mut out, String("java.lang.IllegalStateException: Failed to initialize server"))
+                failed_to_start(mut out, mut network, String("java.lang.IllegalStateException: Failed to initialize server"))
                 return
             },
         }
@@ -2945,7 +2968,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             for e in conversion {
                 out.entry(String("Server thread"), e)
             }
-            failed_to_start(mut out, thrown)
+            failed_to_start(mut out, mut network, thrown)
             return
         }
         if converted.converted {
@@ -2962,7 +2985,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             out.entry(String("Server thread"), e)
         }
         if not removed {
-            failed_to_start(mut out, String("java.lang.IllegalStateException: Failed to initialize server"))
+            failed_to_start(mut out, mut network, String("java.lang.IllegalStateException: Failed to initialize server"))
             return
         }
     }
@@ -2983,7 +3006,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         out.entry(String("Server thread"), e)
     }
     if let thrown = access.start_failure() {
-        failed_to_start(mut out, thrown)
+        failed_to_start(mut out, mut network, thrown)
         return
     }
     network.set_users(users)
