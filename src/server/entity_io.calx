@@ -21,7 +21,7 @@ import storage.entities.{EntityChunk}
 import storage.region.{Compression, External, Stored}
 import storage.regions.{ChunkRead, encode_tag, unpack_root}
 import storage.rescue.{Journal, JournalSetup, spatial_key}
-import storage.store.{RecordKind, RecordStore, StoreId}
+import storage.store.{RecordKind, RecordStore, StoreId, take_late}
 import world.poi.{PoiSource}
 import world.pos.{ChunkPos}
 import worldgen.references.{chunk_key}
@@ -869,7 +869,22 @@ impl EntityIoState {
                 _ => {},
             }
         }
+        self.tell_late(mut ignored)
         return out
+    }
+
+    // Hands the server the late calls' lines in `logged` at once, taking them out of it, where
+    // what they're logged with isn't logged: a call given up on isn't made again, so its line is
+    // the only one (CAL-1886).
+    fn tell_late(mut self, logged: mut List<Entry>) {
+        let late = take_late(mut logged)
+        if late.is_empty() {
+            return
+        }
+        var lines = List<Entry>()
+        on_io(late, mut lines)
+        self.done.send(EntityDone.Wrote(lines))
+        self.waker.wake()
     }
 
     fn while_sealed(mut self, ask: own Ask) {
@@ -1275,8 +1290,11 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
         },
         Ask.Recorded(to) => {
             _ = s.write_all()
+            var late = List<Entry>()
+            let found = recorded(mut s.storage, mut late)
+            s.tell_late(mut late)
             var reply = to
-            reply.send(recorded(mut s.storage))
+            reply.send(found)
         },
         Ask.ReadNow(chunks, to) => {
             var reply = to
@@ -1608,8 +1626,9 @@ impl Task for EntityIoThread {
 }
 
 // Every chunk saved in the folder's region files that has a record in a section, `Records`, as a
-// `poi` folder saves them, with its NBT, region by region; what can't be read is passed over.
-fn recorded(storage: mut RecordStore) -> List<(ChunkPos, Tag)> {
+// `poi` folder saves them, with its NBT, region by region; what can't be read is passed over. The
+// line of a call its store gave up on, which nothing else logs, is put in `late` (CAL-1886).
+fn recorded(storage: mut RecordStore, late: mut List<Entry>) -> List<(ChunkPos, Tag)> {
     var out = List<(ChunkPos, Tag)>()
     var ignored = List<Entry>()
     for region in storage.regions() {
@@ -1629,6 +1648,9 @@ fn recorded(storage: mut RecordStore) -> List<(ChunkPos, Tag)> {
             }
         }
     }
+    // `regions` takes no lines.
+    ignored.extend(storage.untold())
+    late = take_late(mut ignored)
     return out
 }
 

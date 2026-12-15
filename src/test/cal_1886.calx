@@ -9,16 +9,27 @@
 ///   that, of every kind, fail at once with no line, and the load's answer, once it comes, isn't
 ///   taken for the next read. The faulted dimension stays held open. With the default bound, the
 ///   same slow load is waited for.
+/// - `batches`: a save whose `batches` passes the bound fails as the bound passes, and its records
+///   aren't handed to the instance after.
+/// - `losers`: each kind's read at once, behind a load past the bound: each fails as its own bound
+///   passes, and one line says so.
 /// - `play`: a server whose Overworld's stores are an instance's that keeps what it's handed till
 ///   it's flushed. The save of its chunk passes the bound: the journal keeps the chunk through
 ///   every save after, as no flush says it's durable, one line says so, and the instance is
 ///   called no more. The process is cut off. The next start's recovery, through an instance
 ///   whose save passes the bound, stops and keeps the journal; through one whose first flush
-///   does, the same. Each logs its line before its first call to the store. Through the default
-///   bound and the same slow flush, it puts the journal's chunk in the store.
+///   does, or whose last close does, the same. Each logs its line before its first call to the
+///   store. Through the default bound and the same slow flush, it puts the journal's chunk in the
+///   store.
 /// - `drain`: the same server, the close of its stop's drain past the bound: the stop keeps the
-///   journal and says so, one line says which call it was, the instance is called no more, and
-///   the next start's recovery puts the journal's chunk in the store.
+///   journal and says so, one line says which call it was, and the instance is called no more.
+///   The next start's recovery, through an instance whose close passes the bound, stops and keeps
+///   the journal; through the default bound, it puts the journal's chunk in the store.
+/// - `peek`: the same server, a chunk forceloaded in a new region, the store's first `load` for it
+///   past the bound: its line is logged.
+/// - `seal`: the same server, a hot restart's seal, the close of its drain past the bound: the seal
+///   gives the store held on, so the restart fails, its line is logged, and the server runs on,
+///   the journal keeping what changes, the instance called no more.
 /// - `words`: the two new lines in all five languages.
 module test.cal_1886
 
@@ -112,9 +123,10 @@ fn note(calls: String, what: String) {
 // An instance that writes each record it's handed to a file of its own in `dir`,
 // `<kind>/<x>.<z>.nbt`: with `buffers`, it keeps them in its memory till it's flushed and loses
 // what it kept as it closes, as a provider's that buffers its writes; else it writes each at
-// once. Each call is added to the file `calls`, as `open <dimension>`, `load <kind>`,
-// `save <kind>`, `flush`, `close` and so on. The next call the file `mode` names takes `SLOW_NS`
-// first, then `<call> done` is added, and it goes on as any call does.
+// once. Each call is added to the file `calls`, as `open <dimension>`, `load <kind>`, `batches`,
+// `save <kind>`, `flush`, `close` and so on. The next call the file `mode` names, or the next of
+// any kind where it names the call alone, as `load`, takes `SLOW_NS` first, then `<call> done`
+// is added, and it goes on as any call does.
 struct Slow {
     dir: String
     mode: String
@@ -137,7 +149,7 @@ impl Slow {
     fn call(self, call: String) {
         note(self.calls.copy(), call.copy())
         if let ok(some(m)) = read_text(self.mode.copy()) {
-            if m == call {
+            if not m.is_empty() and (m == call or call.starts_with("{m} ")) {
                 tell(path.parent_dir(self.mode.copy()) ?? String("."), "")
                 unsafe { sleep(SLOW_NS) }
                 note(self.calls.copy(), "{call} done")
@@ -168,6 +180,7 @@ impl StorageInstance for Slow {
     }
 
     fn batches(self) -> bool {
+        self.call(String("batches"))
         return true
     }
 
@@ -240,6 +253,18 @@ fn wait_for_call(case: String, last: str) {
         unsafe { sleep(50000000) }
     }
     panic("cal_1886: {case}: the calls never came to {last}: {calls_in(case.copy())}")
+}
+
+// Waits, at most 10 s, till `case`'s slow call is done, whichever it was.
+fn wait_for_done(case: String) {
+    for _ in 0..200 {
+        let calls = calls_in(case.copy())
+        if not calls.is_empty() and calls[calls.len() - 1].ends_with(" done") {
+            return
+        }
+        unsafe { sleep(50000000) }
+    }
+    panic("cal_1886: {case}: the slow call was never done: {calls_in(case.copy())}")
 }
 
 // The calls `case`'s instances were told from the `from`th on.
@@ -321,12 +346,41 @@ impl Task for Behind {
     }
 }
 
+// A kind's read of the chunk at the origin, on a thread of its own, made once `go` says, and sent
+// back as `Behind`'s is.
+struct AtOnce {
+    store: RecordStore
+    go: Receiver<bool>
+    out: Sender<Waited>
+}
+
+impl Task for AtOnce {
+    fn run(own self) {
+        var store = self.store
+        var go = self.go
+        var out = self.out
+        _ = go.wait()
+        var lines = List<Entry>()
+        let began = now()
+        let got = store.read_chunk(origin(), mut lines)
+        let took = now().nanos_since(began)
+        out.send(Waited { store: store, read: got, lines: lines, took: took })
+    }
+}
+
 fn compound(entries: List<(str, Tag)>) -> Tag {
     var m = JavaHashMap<String, Tag>()
     for (k, v) in entries {
         m.insert(String(k), v.copy())
     }
     return Tag.Compound(m)
+}
+
+// The entity chunk at the origin, a pig in it, as an entity store's write takes it.
+fn pig_chunk() -> List<u8> {
+    let at: List<i32> = [0, 0]
+    let entity = compound([("DataVersion", Tag.Int(DATA_VERSION)), ("Position", Tag.IntArray(at)), ("Entities", Tag.List([compound([("id", Tag.Str(String("minecraft:pig")))])]))])
+    return encode_tag(entity, Compression.Deflate)
 }
 
 fn unit(dir: String) {
@@ -362,16 +416,14 @@ fn unit(dir: String) {
     // Each kind's calls after it fail at once, as the load did, with no line.
     let after = now()
     var written_lines = List<Entry>()
-    let at: List<i32> = [0, 0]
-    let entity = compound([("DataVersion", Tag.Int(DATA_VERSION)), ("Position", Tag.IntArray(at)), ("Entities", Tag.List([compound([("id", Tag.Str(String("minecraft:pig")))])]))])
-    let written = entity_store.write([(origin(), some(encode_tag(entity, Compression.Deflate)))], 0, mut written_lines)
+    let written = entity_store.write([(origin(), some(pig_chunk()))], 0, mut written_lines)
     check(written.failed.len() == 1 and written.failed[0].1 == why, String("unit: the entity write after the fault didn't fail as faulted"))
     check(written_lines.is_empty(), "unit: the entity write after the fault has lines: {shown(written_lines)}")
     check(poi.sync() == some(why.copy()), String("unit: the POI flush after the fault didn't fail as faulted"))
     var presence_lines = List<Entry>()
     check(poi.presence(origin(), mut presence_lines) == [0xFFFFFFFFFFFFFFFFu64; 16], String("unit: the POI presence after the fault isn't every chunk"))
     check(presence_lines.is_empty() and poi.untold().is_empty() and chunk.untold().is_empty() and entity_store.untold().is_empty(), "unit: a line after the fault: {shown(presence_lines)}")
-    check(entity_store.faulted() == some(why.copy()) and poi.faulted() == some(why.copy()), String("unit: a kind doesn't say it's faulted"))
+    check(chunk.faulted() == some(why.copy()) and entity_store.faulted() == some(why.copy()) and poi.faulted() == some(why.copy()), String("unit: a kind doesn't say it's faulted"))
     let at_once = now().nanos_since(after)
     check(at_once < BOUND_NS / 2, "unit: the calls after the fault took {at_once / 1000000} ms")
     // Once the load's answer has come, the chunk store doesn't take it for its next read.
@@ -417,6 +469,77 @@ fn unit(dir: String) {
     println("ok unit")
 }
 
+// An instance whose `batches`, asked as a save's records are handed to it, passes the bound: the
+// write fails as the bound passes, with the save's line, and the records aren't handed to it once
+// `batches` returns.
+fn batching(dir: String) {
+    let case = "{dir}/batches"
+    make_dir_all(case.copy())!
+    tell(case.copy(), "batches")
+    var owners = StoreOwners.new()
+    owners.set_call_bound_for_test(BOUND_NS)
+    var stores = owners.open_instance(overworld(), slow(case.copy(), false))!
+    var entities = stores.take(RecordKind.Entities) ?? panic("cal_1886: batches: no entity store")
+    let why = late(RecordKind.Entities, "save")
+    var lines = List<Entry>()
+    let began = now()
+    let written = entities.write([(origin(), some(pig_chunk()))], 0, mut lines)
+    let took = now().nanos_since(began)
+    check(took >= BOUND_NS and took < SLOW_NS, "batches: the write past the bound took {took / 1000000} ms")
+    check(written.failed.len() == 1 and written.failed[0].1 == why, "batches: the write past the bound failed with {written.failed}")
+    check(late_lines(lines.copy()) == [why.copy()], "batches: the write's lines are {shown(lines)}")
+    wait_for_call(case.copy(), "batches done")
+    unsafe { sleep(BEHIND_NS) }
+    let calls = calls_in(case.copy())
+    check(calls == [String("open minecraft:overworld"), String("batches"), String("batches done")], "batches: the instance was called for {calls}")
+    check(not is_file(file_in("{case}/store", RecordKind.Entities, origin())), String("batches: the record was saved after the fault"))
+    println("ok batches")
+}
+
+// Each kind's read at once, the first of them to come a load past the bound, the others waiting
+// behind it, round after round: each fails as its own bound passes, not waiting on another's, and
+// one line says so, whichever kind gives up first.
+fn losers(dir: String) {
+    var cases = List<String>()
+    for round in 0..5 {
+        let case = "{dir}/losers-{round}"
+        cases.push(case.copy())
+        make_dir_all(case.copy())!
+        tell(case.copy(), "load")
+        var owners = StoreOwners.new()
+        owners.set_call_bound_for_test(BOUND_NS)
+        var stores = owners.open_instance(overworld(), slow(case.copy(), false))!
+        let waited = Receiver<Waited>()
+        let go = Receiver<bool>()
+        for kind in [RecordKind.Chunk, RecordKind.Entities, RecordKind.Poi] {
+            let store = stores.take(kind) ?? panic("cal_1886: losers: no {kind.folder()} store")
+            _ = unsafe { Thread.spawn(AtOnce { store: store, go: go.share(), out: waited.sender() }) }
+        }
+        var start = go.sender()
+        for _ in 0..3 {
+            start.send(true)
+        }
+        var waiting = waited
+        var lines = List<Entry>()
+        for _ in 0..3 {
+            let w = waiting.wait() ?? panic("cal_1886: losers: a read never came back")
+            check(w.took >= BOUND_NS and w.took < SLOW_NS, "losers: round {round}: a read took {w.took / 1000000} ms")
+            let failed = match w.read {
+                ChunkRead.Failed(_) => true,
+                _ => false,
+            }
+            check(failed, "losers: round {round}: a read behind the load read {read_words(w.read.copy())}")
+            lines.extend(w.lines.copy())
+        }
+        check(late_lines(lines.copy()).len() == 1, "losers: round {round}: the reads' lines are {shown(lines)}")
+    }
+    // Each round's slow load, which still runs, done before its folder goes.
+    for case in cases {
+        wait_for_done(case.copy())
+    }
+    println("ok losers")
+}
+
 // The stores recovery is given for `case`'s world: the Overworld's a `Slow` that writes at once,
 // its bound `bound_ns`, or the default where that's none, and the other dimensions' their own
 // region files. A line it's told at once is added to the instance's calls, so its order shows.
@@ -452,6 +575,19 @@ impl RecoveryStores for Stores {
     }
 
     fn before_change(mut self) {}
+
+    // The kinds recovery wasn't given drained, the instance flushed and closed with the last.
+    fn finish(mut self, lines: mut List<Entry>) -> String? {
+        var failed: String? = none
+        for s in mut self.opened {
+            let drained = s.drain_rest()
+            lines.extend(s.untold())
+            if failed == none and not drained.is_empty() {
+                failed = some(drained[0].1.copy())
+            }
+        }
+        return failed
+    }
 }
 
 // The next start's recovery of `case`, through stores whose bound is `bound_ns`, or the default:
@@ -675,6 +811,23 @@ fn play() {
     wait_for_call(case.copy(), "flush done")
     calls = calls_from(case.copy(), from)
     check(calls == [told.copy(), String("open minecraft:overworld"), String("flush"), String("flush done")], "play: recovery through a flush past the bound called {calls}")
+    // Through one whose close, once every kind's let go of it, passes the bound: the chunk's put
+    // in the store and flushed, but the instance never closes, so it stops, keeping the journal,
+    // and says which call it was.
+    from = calls_in(case.copy()).len()
+    tell(case.copy(), "close")
+    let (closing, closing_lines, closing_took) = recover(case.copy(), some(BOUND_NS), "2026-12-15_11-30-00")
+    match closing {
+        Recovery.Retry(_) => {},
+        _ => panic("cal_1886: play: recovery through a close past the bound didn't stop: {shown(closing_lines)}"),
+    }
+    check(closing_took < SLOW_NS, "play: recovery through a close past the bound took {closing_took / 1000000} ms")
+    let closing_late = late_lines(closing_lines.copy())
+    check(closing_late.len() == 1 and closing_late[0].contains("`close`"), "play: recovery through a close past the bound logged {shown(closing_lines)}")
+    check(journal_holds(rescue.copy(), chunk_key()), String("play: recovery through a close past the bound let go of the journal"))
+    wait_for_call(case.copy(), "close done")
+    calls = calls_from(case.copy(), from)
+    check(calls[0] == told and calls[calls.len() - 2] == "close", "play: recovery through a close past the bound called {calls}")
     // Through the default bound, the same slow flush is waited for, and the journal's chunk is
     // put in the store.
     tell(case.copy(), "flush")
@@ -727,6 +880,18 @@ fn drain() {
     check(out.status.code == some(i32(STOPPED)), "drain: the server's process didn't end after its stop: {out.status}: {out.text()}{out.error_text()}")
     check(journal_holds("{case}/rescue", chunk_key()), String("drain: the stop let go of the journal"))
     let want = journal_chunk(case.copy(), "drain")
+    // Through an instance whose close, once every kind's let go, passes the bound, the next start
+    // stops, keeping the journal, and says which call it was.
+    tell(case.copy(), "close")
+    let (closing, closing_lines, _) = recover(case.copy(), some(BOUND_NS), "2026-12-15_12-30-00")
+    match closing {
+        Recovery.Retry(_) => {},
+        _ => panic("cal_1886: drain: recovery through a close past the bound didn't stop: {shown(closing_lines)}"),
+    }
+    let closing_late = late_lines(closing_lines.copy())
+    check(closing_late.len() == 1 and closing_late[0].contains("`close`"), "drain: recovery through a close past the bound logged {shown(closing_lines)}")
+    check(journal_holds("{case}/rescue", chunk_key()), String("drain: recovery through a close past the bound let go of the journal"))
+    wait_for_call(case.copy(), "close done")
     let (r, lines, _) = recover(case.copy(), none, "2026-12-15_13-00-00")
     match r {
         Recovery.Done(_) | Recovery.Matched => {},
@@ -736,6 +901,98 @@ fn drain() {
     check(is_file(file.copy()) and read(file)! == want, String("drain: the store doesn't hold the journal's chunk"))
     remove_dir_all(case)!
     println("ok drain")
+}
+
+// The server of `peek`, in the child: a chunk forceloaded in a region nothing read before, the
+// store's first `load` for it past the bound. Its line, which nothing else logs, comes to the
+// server's log. Then the process is cut off.
+fn peek_child() {
+    let case = folder_of("peek")
+    let v = load_vanilla_data()
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    owners.set_call_bound_for_test(BOUND_NS)
+    var rig = served(v, net, mut owners, "peek")
+    let from = calls_in(case.copy()).len()
+    tell(case.copy(), "load region")
+    rig.console(String("forceload add 2000 2000"))
+    var logs = List<Entry>()
+    let began = now()
+    while late_lines(logs.copy()).is_empty() and now().nanos_since(began) < 10000000000 {
+        rig.tick_n(5)
+        logs.extend(rig.server.take_logs())
+    }
+    check(late_lines(logs.copy()) == [late(RecordKind.Chunk, "load")], "peek: the late calls' lines are {late_lines(logs.copy())}, the instance called for {calls_from(case.copy(), from)}: {shown(logs.copy())}")
+    _ = owners
+    exit(KILLED)
+}
+
+fn peek() {
+    let case = fresh("peek")
+    let out = Command.new(current_exe()).arg("cal_1886").env("CAL_1886_CHILD", "peek").output()!
+    check(out.status.code == some(i32(KILLED)), "peek: the server wasn't cut off: {out.status}: {out.text()}{out.error_text()}")
+    remove_dir_all(case)!
+    println("ok peek")
+}
+
+// The server of `seal`, in the child: a hot restart's freeze, then its seal, the close of its
+// drain past the bound. The seal gives the store that didn't let go, so the restart fails, one
+// line says which call it was, and the server runs on, unsealed: the instance is called no more,
+// and the journal keeps the chunk changed after.
+fn seal_child() {
+    let case = folder_of("seal")
+    let v = load_vanilla_data()
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    owners.set_call_bound_for_test(BOUND_NS)
+    var rig = served(v, net, mut owners, "seal")
+    let from = calls_in(case.copy()).len()
+    tell(case.copy(), "close")
+    rig.server.freeze_for_restart(rig.now)
+    let start = now()
+    while not rig.server.restart_settled() {
+        check(now().nanos_since(start) < 30000000000, String("seal: the freeze's saves didn't settle"))
+        rig.wait_step()
+    }
+    let held_on = rig.server.seal_world()
+    check(not held_on.is_empty(), "seal: no store was held on, the instance called for {calls_from(case.copy(), from)}")
+    for (_, dimension) in held_on {
+        check(dimension == "minecraft:overworld", "seal: a store of {dimension} was held on: {held_on}")
+    }
+    rig.server.unseal_world()
+    var logs = rig.server.take_logs()
+    let began = now()
+    while late_lines(logs.copy()).is_empty() and now().nanos_since(began) < 10000000000 {
+        rig.tick_n(5)
+        logs.extend(rig.server.take_logs())
+    }
+    let lates = late_lines(logs.copy())
+    check(lates.len() == 1 and lates[0].contains("`close`") and lates[0].contains("store of minecraft:overworld in world"), "seal: the late calls' lines are {lates}: {shown(logs.copy())}")
+    wait_for_call(case.copy(), "close done")
+    let closed = calls_from(case.copy(), from)
+    check(closed.len() >= 2 and closed[closed.len() - 2] == "close", "seal: the instance was called for {closed}")
+    // Run on: the chunk changed and saved again, the journal keeps it and the instance isn't
+    // called.
+    let rescue = "{case}/rescue"
+    rig.console(String("setblock 0 -55 0 minecraft:diamond_block"))
+    for round in 0..3 {
+        rig.console(String("save-all"))
+        rig.tick_n(12)
+        saves_settled(mut rig)
+        check(journal_holds(rescue.copy(), chunk_key()), "seal: the journal let go of the chunk at save {round} after the seal")
+    }
+    let after = calls_from(case.copy(), from)
+    check(after == closed, "seal: the instance was called after the seal: {after}")
+    _ = owners
+    exit(KILLED)
+}
+
+fn sealing() {
+    let case = fresh("seal")
+    let out = Command.new(current_exe()).arg("cal_1886").env("CAL_1886_CHILD", "seal").output()!
+    check(out.status.code == some(i32(KILLED)), "seal: the server wasn't cut off: {out.status}: {out.text()}{out.error_text()}")
+    remove_dir_all(case)!
+    println("ok seal")
 }
 
 fn words() {
@@ -756,6 +1013,10 @@ pub fn main() {
     if let child = variable("CAL_1886_CHILD") {
         if child == "play" {
             play_child()
+        } else if child == "peek" {
+            peek_child()
+        } else if child == "seal" {
+            seal_child()
         } else {
             drain_child()
         }
@@ -767,8 +1028,12 @@ pub fn main() {
         remove_dir_all(dir.copy())!
     }
     unit(dir.copy())
+    batching(dir.copy())
+    losers(dir.copy())
     remove_dir_all(dir)!
     play()
     drain()
+    peek()
+    sealing()
     println("ok")
 }
