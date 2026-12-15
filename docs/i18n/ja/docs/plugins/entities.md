@@ -28,7 +28,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-ホストはプレイヤーのエンティティを `player_entity` を通じて見つけ、モブは [モブ AI プロバイダー](providers.md#mob-ai)の呼び出しの中でだけ見つけます。その呼び出しでは `entity_snapshot` のほかに `entities_in_box` が使え、`act` では自分のモブに対して `entity_set_velocity`、`entity_damage`、`entity_heal`、`entity_add_effect`、`entity_remove_effect` も使えます。コマンドの呼び出しでは `entity_spawn` が使えます。残りはすべて `unsupported` を返します。
+ホストはプレイヤーのエンティティを `player_entity` を通じて見つけ、モブは [モブ AI プロバイダー](providers.md#mob-ai)と[戦闘プロバイダー](providers.md#combat)の呼び出しの中でだけ見つけます。戦闘プロバイダーの呼び出しでの見え方はその節のとおりです。その呼び出しでは `entity_snapshot` のほかに `entities_in_box` が使え、`act` では自分のモブに対して `entity_set_velocity`、`entity_damage`、`entity_heal`、`entity_add_effect`、`entity_remove_effect` も使えます。コマンドの呼び出しでは `entity_spawn` が使えます。残りはすべて `unsupported` を返します。
 
 ## スナップショット {#snapshots}
 
@@ -52,7 +52,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | 上記のとおりエンティティを読み取ります。 | `stale_handle`、`out_of_region`。 |
-| `entities_in_box(world, box)` | 位置が `BlockBox` 内にあるすべてのエンティティのスナップショット。順序は固定で、プレイヤー、続いてそのティックの `sense` 呼び出しが始まった時点のモブです。モブ AI の呼び出しの中でだけ使えます。 | それ以外では `unsupported`。 |
+| `entities_in_box(world, box)` | 位置が `BlockBox` 内にあるすべてのエンティティのスナップショット。順序は固定で、プレイヤー、続いてそのティックの `sense` 呼び出しが始まった時点のモブです。戦闘の呼び出しでは[戦闘](providers.md#combat)のとおりです。モブ AI と戦闘の呼び出しの中でだけ使えます。 | それ以外では `unsupported`。 |
 | `entity_spawn(world, kind, at, nbt)` | バニラまたは[カスタム](#custom-entity-types)の種類のエンティティを、`/summon` と同じように、呼び出しが戻るときにスポーンさせ、それを返します。ID と UUID は呼び出しの中で、`/summon` と同じ順序で取り、エンダードラゴンの部位はその次の ID と UUID を取ります。`/summon` が一緒に追加する乗り物や乗り手（スパイダージョッキーのものなど）は、呼び出しのほかのスポーンの後で自分の ID と UUID を取ります。`nbt` は追加のエンティティ NBT、または空です。`world_write` が必要です。コマンドの呼び出しの中でだけ使えます。障害になった呼び出しは何もスポーンさせません。 | ほかのワールドの位置や呼び出しのリージョンの外の位置では `out_of_region`。グローバルなコマンドの呼び出しでは `wrong_scope`。召喚できない種類、またはピースフルで `/summon` が拒む種類には `denied`。ワールドの外の位置、またはコンパウンドでないか `Passengers` を持つ NBT には `bad_argument`。読めない `nbt` には `bad_layout`。コマンドの呼び出しの外では `wrong_phase`。 |
 | `entity_remove(entity)` | エンティティを倒さずに削除します。そのため何もドロップしません。`world_write` が必要です。 | `unsupported`。 |
 | `entity_teleport(entity, to)` | エンティティを `Location` に移動します。移動先がほかのリージョンにあれば、そのリージョンに引き渡します。`world_write` が必要です。 | `unsupported`。 |

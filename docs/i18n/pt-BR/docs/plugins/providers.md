@@ -28,7 +28,7 @@ pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 }
 ```
 
-`@override("name", target:, replace:, priority:)` vai em `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, que também pode falhar com `AbiError`. `op` é o ID da operação na tabela abaixo e `input` é o restante da entrada. `target` é o que a reivindicação cobre, como `minecraft:overworld`, e o padrão é `*`, tudo. `replace: true` substitui o sistema. Sem ele, a reivindicação é um encapsulamento, que roda antes do sistema e passa cada operação adiante com `provider_call_next`. Só `"mob_ai"` aceita encapsulamentos, como diz [Encapsulamentos](#wraps). Um encapsulamento de outro provedor falha, então o plugin não carrega.
+`@override("name", target:, replace:, priority:)` vai em `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, que também pode falhar com `AbiError`. `op` é o ID da operação na tabela abaixo e `input` é o restante da entrada. `target` é o que a reivindicação cobre, como `minecraft:overworld`, e o padrão é `*`, tudo. `replace: true` substitui o sistema. Sem ele, a reivindicação é um encapsulamento, que roda antes do sistema e passa cada operação adiante com `provider_call_next`. Só `"mob_ai"` e `"combat"` aceitam encapsulamentos, como dizem [Encapsulamentos](#wraps) e [Combate](#combat). Um encapsulamento de outro provedor falha, então o plugin não carrega.
 
 Reivindicar um provedor exige a capacidade `providers`, que só o operador concede:
 
@@ -56,9 +56,10 @@ Uma fixação para uma dimensão tem precedência sobre a fixação `*`. Uma fix
 
 | Chamada | Retorna | Falha com |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | A reivindicação. `@override` a faz por você enquanto o plugin carrega. | `missing_capability` sem `providers`. `unsupported` para um provedor que o host não roteia, `"worldgen"` sem o recurso `worldgen`, ou uma reivindicação de `"mob_ai"` em `*` ou em um tipo que não seja um mob guiado por metas. `bad_argument` para um encapsulamento de `"permissions"` ou `"worldgen"`, um alvo de `"permissions"` diferente de tudo, um alvo de `"worldgen"` que não é `*` nem um ID com namespace, ou um alvo de `"mob_ai"` que não é um ID com namespace. `conflict` para uma segunda reivindicação no mesmo alvo. `wrong_phase` depois do carregamento. |
-| `provider_call_next(provider, input)` | A saída da próxima camada para a operação atual, rodada com `input`. `provider` é a reivindicação para a qual a chamada veio. Veja [Encapsulamentos](#wraps). | `wrong_phase` fora do `sense` e do `act` da reivindicação, ou para uma segunda chamada dentro de um deles. `stale_handle` em uma chamada para qualquer reivindicação que não seja a dela, ou para uma próxima camada cujo plugin foi desativado. `unsupported` fora de uma chamada de `"mob_ai"`, para a reivindicação de outro provedor. `denied` além do limite de profundidade. `budget_exceeded` ou `service_failed` como diz [Encapsulamentos](#wraps), e o próprio erro da próxima camada. |
+| `provider_claim(provider, target, mode, priority)` | A reivindicação. `@override` a faz por você enquanto o plugin carrega. | `missing_capability` sem `providers`. `unsupported` para um provedor que o host não roteia, `"worldgen"` sem o recurso `worldgen`, uma reivindicação de `"mob_ai"` em `*` ou em um tipo que não seja um mob guiado por metas, ou uma reivindicação de `"combat"` em um alvo que não seja `*`, `minecraft:player` nem um tipo de mob. `bad_argument` para um encapsulamento de `"permissions"` ou `"worldgen"`, um alvo de `"permissions"` diferente de tudo, um alvo de `"worldgen"` ou `"combat"` que não é `*` nem um ID com namespace, ou um alvo de `"mob_ai"` que não é um ID com namespace. `conflict` para uma segunda reivindicação no mesmo alvo. `wrong_phase` depois do carregamento. |
+| `provider_call_next(provider, input)` | A saída da próxima camada para a operação atual, rodada com `input`. `provider` é a reivindicação para a qual a chamada veio. Veja [Encapsulamentos](#wraps). | `wrong_phase` fora das chamadas da própria reivindicação, o `sense` e o `act` dela ou uma op de `"combat"`, ou para uma segunda chamada dentro de uma delas, o que numa op de `"combat"` inclui um `provider_call_vanilla` depois dela. `stale_handle` em uma chamada para qualquer reivindicação que não seja a dela, ou para uma próxima camada cujo plugin foi desativado. `unsupported` fora de uma chamada de `"mob_ai"` ou `"combat"`, para a reivindicação de outro provedor. `bad_layout` em uma op de `"combat"` para uma entrada que não seja uma entrada inteira dessa op. `denied` além do limite de profundidade. `budget_exceeded` ou `service_failed` como diz [Encapsulamentos](#wraps), e o próprio erro da próxima camada. |
 | `provider_call_vanilla(provider, input)` | A saída do vanilla para a operação atual, pulando o resto da cadeia. | Como `provider_call_next`, sem os erros de uma próxima camada. |
+| `provider_claim_ops(provider, ops)` | Nada. Limita uma reivindicação de `"combat"` às ops que `ops` nomeia, `1 << op` para cada uma, como diz [Combate](#combat). `ops:` em `@override` faz a chamada por você. | `unsupported` para a reivindicação de outro provedor. `bad_handle` para um handle que não seja uma reivindicação. `bad_argument` para 0 ou para um bit de uma op que o provedor não tem. `stale_handle` para a reivindicação de outro plugin. `wrong_phase` depois do carregamento. |
 | `permission_invalidate()` | Nada. Todas as respostas de permissão em cache expiram e os jogadores online recebem árvores de comandos novas. Chame-a depois que os cargos de um jogador mudarem. | `denied` a menos que este plugin seja o provedor de permissões em uso, ou quando chamada durante uma verificação de permissão. |
 | `goal_remove(target, selector, goal, priority)` | Nada. Tira uma meta das metas de um tipo de mob, como diz [Metas de mobs](#mob-goals). | `missing_capability` sem `providers`. `not_found` para um nome que nenhuma meta do vanilla tem. `unsupported` para um tipo que não seja um mob guiado por metas, como um aldeão. `bad_argument` para um seletor diferente de 0 ou 1, `*` ou um alvo que não seja um ID com namespace, ou uma prioridade menor que -1. `conflict` para uma meta que uma mudança anterior cobre. `wrong_phase` depois da carga. |
 | `goal_move(target, selector, goal, priority, to)` | Nada. Dá à meta a prioridade `to`. | Como `goal_remove`, e `bad_argument` para um `to` menor que 0. |
@@ -292,6 +293,47 @@ Registrar o bloco também precisa da capacidade `registries`.
 
 Quando o plugin é desativado, ou recarregado para uma versão que não faz mais uma mudança, a mudança é desfeita no próximo tick: os mobs voltam aos malus do tipo deles, com o que as metas deles tiverem mudado, e os estados aos próprios tipos de caminho.
 
+## Combate {#combat}
+
+Um provedor de `"combat"` calcula os números de um golpe: o que a armadura, a Resistência, os encantamentos e a resistência de uma bruxa deixam do dano dele, e o que ele faz contra o cooldown de dano da vítima. O alvo é o tipo da entidade atingida, como `minecraft:zombie` ou `minecraft:player`, ou `*` para todos os tipos. A reivindicação de um plugin em um tipo toma o lugar da própria reivindicação `*` dele para esse tipo.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{override, plugin}
+import std.bytes.{f32_le, put_f32_le}
+
+@plugin(id: "tough")
+pub struct Tough {
+    zombies: Zombies
+}
+
+// Zombies take half the damage vanilla leaves them.
+@override("combat", target: "minecraft:zombie", replace: true, ops: 1)
+pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let vanilla = try Zombies.call_vanilla(ctx, op, input)
+    var out = List<u8>()
+    put_f32_le(mut out, f32_le(vanilla, 0) / 2.0f32)
+    return out
+}
+```
+
+Um golpe pede duas ops:
+
+- `invulnerability`, a op 2, quando o golpe encontra o cooldown de dano da vítima. Ela responde com um `CooldownOut`: o golpe é ignorado, conta pelo dano além do último golpe, ou conta inteiro e começa um novo cooldown.
+- `damage`, a op 0, quando o golpe conta. Ela responde com o dano que sobra para a absorção e a vida, como um `f32` little-endian.
+
+`attack_strength`, a op 1, pode ser reivindicada, mas ainda não é chamada. A [referência de provedores](../../../../../docs/plugins/api/providers.md#combat) mostra os bytes de entrada e saída de cada op.
+
+Cada op roda a cadeia do tipo atingido: os encapsulamentos dele, no tipo e em `*`, primeiro a maior `priority` e depois o plugin que carregou primeiro; depois uma substituição, uma reivindicação no próprio tipo onde alguma cubra a op e, se não, uma reivindicação `*`, escolhida como diz [Quem vence](#who-wins); depois o vanilla. `[combat]` em `plugins/overrides.toml` fixa a substituição para um tipo ou para `*`, como `"minecraft:zombie" = "tough"`. A fixação de um tipo escolhe entre as reivindicações `*` onde nenhum plugin reivindica o próprio tipo, e uma fixação `*` não vale para um tipo que o plugin dela reivindica à parte. Uma camada passa a op adiante uma vez, com `call_next` ou com `call_vanilla` da parte dela mas não com os dois, e com a entrada inteira da op, mudada ou não. Uma segunda chamada recebe `wrong_phase`. A resposta do vanilla é calculada só a partir dessa entrada, então um encapsulamento pode mudar um golpe mudando o que passa adiante. `ops:` em `@override`, ou `provider_claim_ops`, limita uma reivindicação a algumas ops, `1 << op` para cada uma. Para as outras, a cadeia roda como se a reivindicação não existisse.
+
+As ops rodam na thread do servidor no meio do golpe, e só leem: funções que mudam algo retornam `wrong_phase`, e `service_call` e `event_fire` retornam `denied`. O `EntitySnapshot` da vítima e o `DamageSource` da entrada são os do próprio golpe, ao vivo. As outras leituras de entidades não são ao vivo. `entity_snapshot`, `entities_in_box` e as leituras de jogadores veem o mundo da vítima como estava no início do tick, antes dos pacotes dele, ou, para um golpe em uma tarefa entre ticks, como a de um comando RCON, como estava no início dessa tarefa, ou, para um que mudanças de plugins entre ticks fora de uma tarefa causam, como estava quando essas mudanças são aplicadas. Um atacante que se moveu antes no tick é lido onde estava então, e um projétil não é encontrado. Um atacante que renasceu, mudou de dimensão ou entrou desde então aparece no `DamageSource` com o handle que tem agora, que `entity_snapshot` ainda não conhece, então ele dá `stale_handle`. Depois de uma recarga no tick, as entidades são lidas como estavam ao fim da recarga. As leituras de blocos são ao vivo no momento do golpe, como em [Metas de mobs](#mob-goals). `random_u64` tira valores de um fluxo próprio do plugin, separado dos aleatórios do vanilla, então uma gravação é reproduzida igual.
+
+Quando uma chamada tem uma falha grave, fica sem tempo, retorna um erro ou responde fora do intervalo, esse golpe usa a resposta do vanilla, assim como a op quando o plugin da primeira camada dela foi desativado durante o tick. Quando uma camada posterior falha, a camada que passou a op a ela não recebe resposta, e sim um status: `service_failed` se ela teve uma falha grave, respondeu fora do intervalo ou passou do próprio tempo, `budget_exceeded` se acabou o tempo da camada que passou a op, `stale_handle` se o plugin dela foi desativado durante o tick, ou então o erro que ela retornou. Depois, a camada que passou a op responde ou falha por conta própria. Fora do intervalo é uma resposta de `damage` que não tem 4 bytes, ou é negativa, NaN ou infinita; ou uma resposta de `invulnerability` que não é um `CooldownOut`, tem um resultado desconhecido, é `full` com um cooldown fora de 0 a 1200 ticks, ou é `excess` para um dano não maior que `last_hurt`.
+
+Um mob cujo tipo uma reivindicação cobre para `damage` ou `invulnerability` só roda na thread do servidor, nunca em uma thread de trabalho, porque os ferimentos dele chamam o plugin no meio do turno dele. Por isso uma reivindicação `*` que cobre essas ops mantém todos os mobs vivos na thread do servidor, exceto os dos tipos que o plugin dela reivindica à parte sem nenhuma das duas ops, e o servidor registra uma linha no carregamento para cada plugin que faz uma. Reivindique os tipos que você muda, ou limite uma reivindicação `*` com `ops:` a ops que não mantêm mobs ali. Uma reivindicação de `minecraft:player` não mantém nenhum mob ali.
+
+Mover mobs para a thread do servidor pode ordenar os efeitos deles, como os IDs e as sementes do que eles derrubam, de outro jeito em relação aos mobs de outras regiões, então os pacotes podem diferir de uma execução sem plugin, mesmo quando cada camada passa cada op sem mudanças e cada golpe recebe a resposta do vanilla. Eles são os mesmos com uma ou várias threads de trabalho e em uma reprodução. As reivindicações de `mob_ai` movem mobs do mesmo jeito.
+
 ## Provedores {#providers}
 
 Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recurso com `has_feature` antes de depender dele.
@@ -303,7 +345,7 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | A IA de um tipo de mob, em uma fase somente leitura e uma fase de alteração, e as metas que os plugins adicionam. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Buscas de caminho e custos de nós para mobs. |
 | `"spawning"` | `providers` | 0 `natural`, 1 `special` | Spawners naturais e especiais. |
-| `"combat"` | `providers` | 0 `damage`, 1 `attack_strength` | Dano, armadura, knockback e força de ataque. |
+| `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability` | Dano, armadura, encantamentos, knockback, ataques de varredura, escudos e o cooldown de dano. Veja [Combate](#combat). |
 | `"physics"` | `providers` | 0 `move` | Movimento de entidades, gravidade, arrasto e voo de projéteis. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | O comportamento dos blocos, personalizados e do vanilla. |
 | `"loot"` | `providers` | 0 `roll` | Sorteios de tabelas de loot. |
@@ -315,6 +357,6 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 
 A [referência de provedores](../../../../../docs/plugins/api/providers.md) mostra os bytes de entrada e saída de cada op.
 
-Roteados hoje: `"mob_ai"`, `"permissions"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`.
+Roteados hoje: `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage` e `invulnerability` são chamadas.
 
 Referência (em inglês): [provider](../../../../../docs/plugins/api/provider.md), [providers](../../../../../docs/plugins/api/providers.md).

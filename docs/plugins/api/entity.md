@@ -11,7 +11,7 @@ Entities by handle, and entity snapshots in bulk.
 
 ## entity_snapshot
 
-An entity's position, motion, health and flags. Players are served everywhere. Mobs are served in `mob_ai` calls: the acting mob as it is now, others as they were when the tick's `sense` calls began. A mob's handle outside them returns `unsupported`.
+An entity's position, motion, health and flags. Players are served everywhere. Mobs are served in `mob_ai` calls: the acting mob as it is now, others as they were when the tick's `sense` calls began; and in `combat` calls, as the `combat` provider says. A mob's handle outside those returns `unsupported`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -205,7 +205,7 @@ Returns 0 on success.
 
 ## entities_in_box
 
-Snapshots of every entity whose position is in a box, in one call. Served in `mob_ai` calls: players first, then mobs in tick order, as they were before any entity moved this tick, when the `sense` calls began. Elsewhere it returns `unsupported`.
+Snapshots of every entity whose position is in a box, in one call. Served in `mob_ai` calls: players first, then mobs in tick order, as they were before any entity moved this tick, when the `sense` calls began; and in `combat` calls, as the `combat` provider says. Elsewhere it returns `unsupported`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

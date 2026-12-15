@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 161u
+#define CALCITE_V1_FN_COUNT 162u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -352,6 +352,9 @@ extern "C" {
 #define CALCITE_V1_PATH_TYPE_DAMAGE_CAUTIOUS 24u
 #define CALCITE_V1_PATH_TYPE_ON_TOP_OF_DROP_DOWN 25u
 #define CALCITE_V1_PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER 26u
+#define CALCITE_V1_HIT_COOLDOWN_IGNORE 0u
+#define CALCITE_V1_HIT_COOLDOWN_EXCESS 1u
+#define CALCITE_V1_HIT_COOLDOWN_FULL 2u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -427,6 +430,7 @@ extern "C" {
 #define CALCITE_V1_PROVIDER_COMBAT 5u
 #define CALCITE_V1_PROVIDER_COMBAT_OP_DAMAGE 0u
 #define CALCITE_V1_PROVIDER_COMBAT_OP_ATTACK_STRENGTH 1u
+#define CALCITE_V1_PROVIDER_COMBAT_OP_INVULNERABILITY 2u
 #define CALCITE_V1_PROVIDER_PHYSICS 6u
 #define CALCITE_V1_PROVIDER_PHYSICS_OP_MOVE 0u
 #define CALCITE_V1_PROVIDER_BLOCK_RULES 7u
@@ -821,6 +825,68 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, attacker) == 24, "Cal
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, amount) == 32, "CalciteV1EntityHurtCall.amount is at 32");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, reserved) == 36, "CalciteV1EntityHurtCall.reserved is at 36");
 
+/* What a hit's damage came from, as `combat` ops get it. */
+typedef struct CalciteV1DamageSource {
+    uint64_t damage_type;
+    uint64_t attacker;
+    uint64_t direct;
+    double x;
+    double y;
+    double z;
+    uint32_t flags;
+    uint32_t reserved;
+} CalciteV1DamageSource;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1DamageSource) == 56, "CalciteV1DamageSource is 56 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageSource, damage_type) == 0, "CalciteV1DamageSource.damage_type is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageSource, attacker) == 8, "CalciteV1DamageSource.attacker is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageSource, direct) == 16, "CalciteV1DamageSource.direct is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageSource, x) == 24, "CalciteV1DamageSource.x is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageSource, y) == 32, "CalciteV1DamageSource.y is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageSource, z) == 40, "CalciteV1DamageSource.z is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageSource, flags) == 48, "CalciteV1DamageSource.flags is at 48");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageSource, reserved) == 52, "CalciteV1DamageSource.reserved is at 52");
+
+/* What `combat`'s `damage` op works from: vanilla's inputs to its armor, Resistance, protection
+ * and witch reductions, with what vanilla draws for them already drawn.
+ */
+typedef struct CalciteV1DamageIn {
+    float amount;
+    float armor;
+    float toughness;
+    float armor_share;
+    float protection;
+    int32_t resistance;
+    uint32_t flags;
+} CalciteV1DamageIn;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1DamageIn) == 28, "CalciteV1DamageIn is 28 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageIn, amount) == 0, "CalciteV1DamageIn.amount is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageIn, armor) == 4, "CalciteV1DamageIn.armor is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageIn, toughness) == 8, "CalciteV1DamageIn.toughness is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageIn, armor_share) == 12, "CalciteV1DamageIn.armor_share is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageIn, protection) == 16, "CalciteV1DamageIn.protection is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageIn, resistance) == 20, "CalciteV1DamageIn.resistance is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageIn, flags) == 24, "CalciteV1DamageIn.flags is at 24");
+
+/* What `combat`'s `invulnerability` op works from: a hit and its victim's damage cooldown. */
+typedef struct CalciteV1CooldownIn {
+    float amount;
+    float last_hurt;
+    int32_t cooldown;
+} CalciteV1CooldownIn;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1CooldownIn) == 12, "CalciteV1CooldownIn is 12 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1CooldownIn, amount) == 0, "CalciteV1CooldownIn.amount is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1CooldownIn, last_hurt) == 4, "CalciteV1CooldownIn.last_hurt is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1CooldownIn, cooldown) == 8, "CalciteV1CooldownIn.cooldown is at 8");
+
+/* What `combat`'s `invulnerability` op answers. */
+typedef struct CalciteV1CooldownOut {
+    uint32_t outcome;
+    int32_t cooldown;
+} CalciteV1CooldownOut;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1CooldownOut) == 8, "CalciteV1CooldownOut is 8 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1CooldownOut, outcome) == 0, "CalciteV1CooldownOut.outcome is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1CooldownOut, cooldown) == 4, "CalciteV1CooldownOut.cooldown is at 4");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -993,6 +1059,7 @@ typedef struct CalciteHostV1 {
     int32_t (*path_malus_set)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t path_type, float malus);
     int32_t (*path_block_type_set)(void* host, uint64_t ctx, uint32_t state, uint32_t path_type);
     int32_t (*packet_intercept_for)(void* host, uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
+    int32_t (*provider_claim_ops)(void* host, uint64_t ctx, uint64_t provider, uint32_t ops);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1100,7 +1167,8 @@ CALCITE_V1_IMPORT("player_connection") int32_t calcite_v1_player_connection(uint
 CALCITE_V1_IMPORT("player_transfer") int32_t calcite_v1_player_transfer(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len, uint32_t port);
 /* An entity's position, motion, health and flags. Players are served everywhere. Mobs are served
  * in `mob_ai` calls: the acting mob as it is now, others as they were when the tick's `sense`
- * calls began. A mob's handle outside them returns `unsupported`. (ID 40)
+ * calls began; and in `combat` calls, as the `combat` provider says. A mob's handle outside those
+ * returns `unsupported`. (ID 40)
  */
 CALCITE_V1_IMPORT("entity_snapshot") int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
 /* Spawns an entity, as `/summon` does, once the call returns. It takes its ID and UUID in the
@@ -1146,7 +1214,8 @@ CALCITE_V1_IMPORT("entity_nbt_read") int32_t calcite_v1_entity_nbt_read(uint64_t
 CALCITE_V1_IMPORT("entity_nbt_merge") int32_t calcite_v1_entity_nbt_merge(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
 /* Snapshots of every entity whose position is in a box, in one call. Served in `mob_ai` calls:
  * players first, then mobs in tick order, as they were before any entity moved this tick, when the
- * `sense` calls began. Elsewhere it returns `unsupported`. (ID 50)
+ * `sense` calls began; and in `combat` calls, as the `combat` provider says. Elsewhere it returns
+ * `unsupported`. (ID 50)
  */
 CALCITE_V1_IMPORT("entities_in_box") int32_t calcite_v1_entities_in_box(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
 /* A loaded world by its dimension's ID. (ID 51) */
@@ -1157,34 +1226,35 @@ CALCITE_V1_IMPORT("world_name") int32_t calcite_v1_world_name(uint64_t ctx, uint
 CALCITE_V1_IMPORT("world_create") int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
 /* Unloads a world the plugin created, moving its players to the overworld's spawn first. (ID 54) */
 CALCITE_V1_IMPORT("world_unload") int32_t calcite_v1_world_unload(uint64_t ctx, uint64_t world, uint32_t save);
-/* The top of a column by one of vanilla's heightmaps. Served in `mob_ai` calls and custom blocks'
- * and entities' callbacks, from the world as it is while the call runs, as `block_get` reads it. A
- * chunk keeps four heightmaps, so `world_surface_wg` and `ocean_floor_wg`, which only a generating
- * chunk has, return `bad_argument`. Returns `out_of_region` for another world or a column outside
- * the calling region, `not_found` where the column's chunk isn't fully loaded, and `unsupported`
- * in other calls. (ID 55)
+/* The top of a column by one of vanilla's heightmaps. Served in `mob_ai` and `combat` calls and
+ * custom blocks' and entities' callbacks, from the world as it is while the call runs, as
+ * `block_get` reads it. A chunk keeps four heightmaps, so `world_surface_wg` and `ocean_floor_wg`,
+ * which only a generating chunk has, return `bad_argument`. Returns `out_of_region` for another
+ * world or a column outside the calling region, `not_found` where the column's chunk isn't fully
+ * loaded, and `unsupported` in other calls. (ID 55)
  */
 CALCITE_V1_IMPORT("world_top_y") int32_t calcite_v1_world_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
 /* Plays a sound to the players in range, as vanilla does. (ID 56) */
 CALCITE_V1_IMPORT("world_play_sound") int32_t calcite_v1_world_play_sound(uint64_t ctx, uint64_t world, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
 /* Shows particles to the players in range, as `/particle` does. (ID 57) */
 CALCITE_V1_IMPORT("world_particles") int32_t calcite_v1_world_particles(uint64_t ctx, uint64_t world, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
-/* The block state at a position. Served in `mob_ai` calls, from the world as it is while the call
- * runs: in `sense` as it is before any entity moves this tick, in `act` as it is when the mob's
- * turn begins, with what the turns before it changed, and in `goal` as it is at that point of the
- * mob's turn. Served too in custom blocks' and entities' callbacks, as the world is when the
- * callback runs. Above and below the world it's `minecraft:void_air`, as in vanilla. Returns
- * `out_of_region` for another world or a position outside the calling region, `not_found` where
- * its chunk isn't fully loaded, and `unsupported` in other calls. (ID 58)
+/* The block state at a position. Served in `mob_ai` and `combat` calls, from the world as it is
+ * while the call runs: in `sense` as it is before any entity moves this tick, in `act` as it is
+ * when the mob's turn begins, with what the turns before it changed, in `goal` as it is at that
+ * point of the mob's turn, and in `combat` as it is at the hit. Served too in custom blocks' and
+ * entities' callbacks, as the world is when the callback runs. Above and below the world it's
+ * `minecraft:void_air`, as in vanilla. Returns `out_of_region` for another world or a position
+ * outside the calling region, `not_found` where its chunk isn't fully loaded, and `unsupported` in
+ * other calls. (ID 58)
  */
 CALCITE_V1_IMPORT("block_get") int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
 /* Sets the block state at a position, as vanilla's `setBlock` does. (ID 59) */
 CALCITE_V1_IMPORT("block_set") int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
-/* Every block state in a box, in one call. Served in `mob_ai` calls and custom blocks' and
- * entities' callbacks, each block as `block_get` reads it. A box holds at most 4,096 blocks, such
- * as a 16 by 16 by 16 cube; a bigger one, or one with a side the wrong way round, returns
- * `bad_argument`. Returns `out_of_region` for another world or where a chunk the box is in is
- * outside the calling region, `not_found`, with nothing read, where one isn't fully loaded, and
+/* Every block state in a box, in one call. Served in `mob_ai` and `combat` calls and custom
+ * blocks' and entities' callbacks, each block as `block_get` reads it. A box holds at most 4,096
+ * blocks, such as a 16 by 16 by 16 cube; a bigger one, or one with a side the wrong way round,
+ * returns `bad_argument`. Returns `out_of_region` for another world or where a chunk the box is in
+ * is outside the calling region, `not_found`, with nothing read, where one isn't fully loaded, and
  * `unsupported` in other calls. (ID 60)
  */
 CALCITE_V1_IMPORT("blocks_read") int32_t calcite_v1_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
@@ -1316,11 +1386,12 @@ CALCITE_V1_IMPORT("block_states_register") int32_t calcite_v1_block_states_regis
 /* Claims a game system for a target, to wrap or replace it. (ID 99) */
 CALCITE_V1_IMPORT("provider_claim") int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint64_t* out);
 /* Runs the next provider in the chain for the current operation: another plugin's wrap, a
- * replacement, or vanilla's. Once per operation. (ID 100)
+ * replacement, or vanilla's. Once per operation, and in a `combat` op only where
+ * `provider_call_vanilla` hasn't run. (ID 100)
  */
 CALCITE_V1_IMPORT("provider_call_next") int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
 /* Runs vanilla's implementation of the current operation, skipping the rest of the chain. Once per
- * operation. (ID 101)
+ * operation, and in a `combat` op only where `provider_call_next` hasn't run. (ID 101)
  */
 CALCITE_V1_IMPORT("provider_call_vanilla") int32_t calcite_v1_provider_call_vanilla(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
 /* The chunk and stage this worldgen invocation works on. (ID 102) */
@@ -1589,6 +1660,12 @@ CALCITE_V1_IMPORT("path_block_type_set") int32_t calcite_v1_path_block_type_set(
  * connection handle, and `stale_handle` for a connection that has gone. (ID 160)
  */
 CALCITE_V1_IMPORT("packet_intercept_for") int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
+/* Limits one of this plugin's `combat` claims to some of the provider's ops. Its plugin isn't
+ * called for the others, which run the rest of the chain as if it weren't there. Without it a
+ * claim covers every op. Another provider's claim returns `unsupported`, and one that isn't this
+ * plugin's returns `stale_handle`. (ID 161)
+ */
+CALCITE_V1_IMPORT("provider_claim_ops") int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t ops);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

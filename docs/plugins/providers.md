@@ -28,7 +28,7 @@ pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 }
 ```
 
-`@override("name", target:, replace:, priority:)` goes on `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, which may also fail with `AbiError`. `op` is the operation's ID from the table below and `input` is the rest of its input. `target` is what the claim covers, such as `minecraft:overworld`, and defaults to `*`, everything. `replace: true` replaces the system. Without it the claim is a wrap, which runs before the system and hands each operation on with `provider_call_next`. Only `"mob_ai"` takes wraps, as [Wraps](#wraps) says. A wrap of another provider fails, so the plugin doesn't load.
+`@override("name", target:, replace:, priority:)` goes on `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, which may also fail with `AbiError`. `op` is the operation's ID from the table below and `input` is the rest of its input. `target` is what the claim covers, such as `minecraft:overworld`, and defaults to `*`, everything. `replace: true` replaces the system. Without it the claim is a wrap, which runs before the system and hands each operation on with `provider_call_next`. Only `"mob_ai"` and `"combat"` take wraps, as [Wraps](#wraps) and [Combat](#combat) say. A wrap of another provider fails, so the plugin doesn't load.
 
 Claiming a provider needs the `providers` capability, which only the operator grants:
 
@@ -56,9 +56,10 @@ A pin for a dimension beats the `*` pin. A pin naming a plugin that has no claim
 
 | Call | Returns | Fails with |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | The claim. `@override` makes it for you, while the plugin loads. | `missing_capability` without `providers`. `unsupported` for a provider the host doesn't route, `"worldgen"` without the `worldgen` feature, or a `"mob_ai"` claim on `*` or on a type that isn't a goal-driven mob. `bad_argument` for a `"permissions"` or `"worldgen"` wrap, a `"permissions"` target other than everything, a `"worldgen"` target that isn't `*` or a namespaced ID, or a `"mob_ai"` target that isn't a namespaced ID. `conflict` for a second claim on the same target. `wrong_phase` after load. |
-| `provider_call_next(provider, input)` | The next layer's output for the current operation, run with `input`. `provider` is the claim the call came for. See [Wraps](#wraps). | `wrong_phase` outside the claim's `sense` and `act`, or for a second call in one. `stale_handle` in a call for any claim but its own, or for a next layer whose plugin was disabled. `unsupported` outside a `"mob_ai"` call, for another provider's claim. `denied` past the depth limit. `budget_exceeded` or `service_failed` as [Wraps](#wraps) says, and the next layer's own error. |
+| `provider_claim(provider, target, mode, priority)` | The claim. `@override` makes it for you, while the plugin loads. | `missing_capability` without `providers`. `unsupported` for a provider the host doesn't route, `"worldgen"` without the `worldgen` feature, a `"mob_ai"` claim on `*` or on a type that isn't a goal-driven mob, or a `"combat"` claim on a target other than `*`, `minecraft:player` or a mob type. `bad_argument` for a `"permissions"` or `"worldgen"` wrap, a `"permissions"` target other than everything, a `"worldgen"` or `"combat"` target that isn't `*` or a namespaced ID, or a `"mob_ai"` target that isn't a namespaced ID. `conflict` for a second claim on the same target. `wrong_phase` after load. |
+| `provider_call_next(provider, input)` | The next layer's output for the current operation, run with `input`. `provider` is the claim the call came for. See [Wraps](#wraps). | `wrong_phase` outside the claim's own calls, its `sense` and `act` or a `"combat"` op, or for a second call in one, which in a `"combat"` op includes a `provider_call_vanilla` after it. `stale_handle` in a call for any claim but its own, or for a next layer whose plugin was disabled. `unsupported` outside a `"mob_ai"` or `"combat"` call, for another provider's claim. `bad_layout` in a `"combat"` op for an input that isn't a whole input of that op. `denied` past the depth limit. `budget_exceeded` or `service_failed` as [Wraps](#wraps) says, and the next layer's own error. |
 | `provider_call_vanilla(provider, input)` | Vanilla's output for the current operation, skipping the rest of the chain. | As `provider_call_next`, without the errors of a next layer. |
+| `provider_claim_ops(provider, ops)` | Nothing. Limits a `"combat"` claim to the ops `ops` names, `1 << op` for each, as [Combat](#combat) says. `ops:` on `@override` makes the call for you. | `unsupported` for another provider's claim. `bad_handle` for a handle that isn't a claim. `bad_argument` for 0 or a bit for an op the provider doesn't have. `stale_handle` for another plugin's claim. `wrong_phase` after load. |
 | `permission_invalidate()` | Nothing. Every cached permission answer expires and online players get fresh command trees. Call it after a player's ranks change. | `denied` unless this plugin is the permissions provider in use, or when called during a permission check. |
 | `goal_remove(target, selector, goal, priority)` | Nothing. Takes a goal out of a mob type's goals, as [Mob goals](#mob-goals) says. | `missing_capability` without `providers`. `not_found` for a name no vanilla goal has. `unsupported` for a type that isn't a goal-driven mob, such as a villager. `bad_argument` for a selector other than 0 or 1, `*` or a target that isn't a namespaced ID, or a priority under -1. `conflict` for a goal an earlier edit covers. `wrong_phase` after load. |
 | `goal_move(target, selector, goal, priority, to)` | Nothing. Gives the goal the priority `to`. | As `goal_remove`, and `bad_argument` for a `to` under 0. |
@@ -292,6 +293,47 @@ Registering the block also needs the `registries` capability.
 
 When the plugin is disabled, or reloaded to a version that no longer makes an edit, the edit is undone at the next tick: mobs go back to their type's maluses, with any change their goals made, and states to their own path types.
 
+## Combat
+
+A `"combat"` provider works out a hit's numbers: what armor, Resistance, enchantments and a witch's resistance leave of its damage, and what it does against its victim's damage cooldown. The target is the type of the entity hit, such as `minecraft:zombie` or `minecraft:player`, or `*` for every type. A plugin's claim on a type takes the place of its own `*` claim for that type.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{override, plugin}
+import std.bytes.{f32_le, put_f32_le}
+
+@plugin(id: "tough")
+pub struct Tough {
+    zombies: Zombies
+}
+
+// Zombies take half the damage vanilla leaves them.
+@override("combat", target: "minecraft:zombie", replace: true, ops: 1)
+pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let vanilla = try Zombies.call_vanilla(ctx, op, input)
+    var out = List<u8>()
+    put_f32_le(mut out, f32_le(vanilla, 0) / 2.0f32)
+    return out
+}
+```
+
+A hit asks two ops:
+
+- `invulnerability`, op 2, as the hit meets its victim's damage cooldown. It answers with a `CooldownOut`: the hit is ignored, counts for the damage past the last hit's, or counts whole and starts a new cooldown.
+- `damage`, op 0, once the hit counts. It answers with the damage left for absorption and health, as a little-endian `f32`.
+
+`attack_strength`, op 1, can be claimed but isn't called yet. The [provider reference](api/providers.md#combat) gives each op's input and output bytes.
+
+Each op runs the chain of the type hit: its wraps, on the type and on `*`, the highest `priority` first and then the plugin that loaded first; then one replacement, a claim on the type itself where one covers the op and else a `*` claim, picked as [Who wins](#who-wins) says; then vanilla. `[combat]` in `plugins/overrides.toml` pins the replacement for a type or for `*`, as `"minecraft:zombie" = "tough"`. A type's pin picks among the `*` claims where no plugin claims the type itself, and a `*` pin passes by a type its plugin claims on its own. A layer hands the op on once, with its part's `call_next` or its `call_vanilla` but not both, and with the op's whole input, changed or not. A second call gets `wrong_phase`. Vanilla's answer is worked out from that input alone, so a wrap can change a hit by changing what it hands on. `ops:` on `@override`, or `provider_claim_ops`, limits a claim to some ops, `1 << op` for each. For the others, the chain runs as if the claim weren't there.
+
+Ops run on the server's thread in the middle of the hit, and only read: functions that change something return `wrong_phase`, and `service_call` and `event_fire` return `denied`. The victim's `EntitySnapshot` and the `DamageSource` in the input are the hit's own, live. Other entity reads are not live. `entity_snapshot`, `entities_in_box` and the player reads see the victim's level as the tick began, before its packets, or, for a hit in a task between ticks such as an RCON command's, as that task began, or, for one that plugins' changes between ticks outside a task bring about, as those changes are applied. An attacker that moved earlier in the tick is read where it was then, and a projectile isn't found. An attacker who respawned, changed dimension or joined since is named in the `DamageSource` by the handle they have now, which `entity_snapshot` doesn't know yet, so it gives `stale_handle`. After a reload in the tick, entities are read as the reload ended. Block reads are live at the hit, as in [Mob goals](#mob-goals). `random_u64` draws from a stream of the plugin's own, apart from vanilla's randoms, so a recording replays the same.
+
+A call that faults, runs out of time, returns an error or answers out of range gets vanilla's answer for that hit, as does the op when its first layer's plugin was disabled during the tick. Where a later layer fails, the layer that handed it the op gets no answer and a status: `service_failed` where it faulted, answered out of range or ran past its own time, `budget_exceeded` where the handing layer's time ran out, `stale_handle` where its plugin was disabled during the tick, or else the error it returned. The handing layer then answers or fails on its own. Out of range is a `damage` answer that isn't 4 bytes, or is negative, NaN or infinite; or an `invulnerability` answer that isn't a `CooldownOut`, has an unknown outcome, is `full` with a cooldown outside 0 to 1200 ticks, or is `excess` for damage no more than `last_hurt`.
+
+A mob whose type a claim covers for `damage` or `invulnerability` ticks on the server's thread, never on a worker thread, as its hurts call into the plugin in the middle of its turn. A `*` claim covering those ops therefore keeps every living mob on the server's thread, but for the types its plugin claims on their own for neither op, and the server logs a line at load for each plugin that makes one. Claim the types you change instead, or limit a `*` claim with `ops:` to ops that don't keep mobs there. A `minecraft:player` claim keeps no mob there.
+
+Moving mobs to the server's thread can order their effects, such as the IDs and seeds of their drops, differently against mobs in other regions, so the packets can differ from a run with no plugin, even where every layer hands each op on unchanged and each hit gets vanilla's answer. They're the same on one worker or many and on a replay. `mob_ai` claims move mobs in the same way.
+
 ## Providers
 
 Each provider names the feature it needs. A plugin can check a feature with `has_feature` before relying on it.
@@ -303,7 +345,7 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | A mob type's AI, in a read-only phase and a changing phase, and the goals plugins add. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Path searches and node costs for mobs. |
 | `"spawning"` | `providers` | 0 `natural`, 1 `special` | Natural and special spawners. |
-| `"combat"` | `providers` | 0 `damage`, 1 `attack_strength` | Damage, armor, knockback and attack strength. |
+| `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability` | Damage, armor, enchantments, knockback, sweeps, shields and the damage cooldown. See [Combat](#combat). |
 | `"physics"` | `providers` | 0 `move` | Entity movement, gravity, drag and projectile flight. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | Block behavior, for custom and vanilla blocks. |
 | `"loot"` | `providers` | 0 `roll` | Loot table rolls. |
@@ -315,6 +357,6 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 
 The [provider reference](api/providers.md) gives each op's input and output bytes.
 
-Routed today: `"mob_ai"`, `"permissions"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage.
+Routed today: `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage. Of the `"combat"` ops only `damage` and `invulnerability` are called.
 
 Reference: [provider](api/provider.md), [providers](api/providers.md).

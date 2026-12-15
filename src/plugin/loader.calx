@@ -74,7 +74,11 @@ import plugin.wasm.{EXPORT_ON_CALL, WasmCompiler, WasmConfig, WasmError, WasmIns
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_TERRAIN}
 import plugin.worldgen.{Generation}
-import plugin.worldgen_selection.{Claimant, Selection}
+import plugin.worldgen_selection.{Claim, Claimant, Selection}
+import plugin.combat.{COMBAT_OPS, COMBAT_RUNS}
+import plugin.abi_v1.{PROVIDER_COMBAT, PROVIDER_COMBAT_OP_DAMAGE}
+import plugin.stats.{SLOT_COMBAT_COOLDOWN, SLOT_COMBAT_DAMAGE}
+import world.living.{WORKER_COMBAT_OPS}
 import plugin.hooks.{ActiveHooks}
 import std.toml.{Toml}
 import protocol.ids.{PROTOCOL_VERSION}
@@ -286,6 +290,14 @@ pub enum Notice {
     MobAiConflict(String, String, List<String>)
     /// `[mob_ai]` in `plugins/overrides.toml` is invalid or names a plugin without that claim.
     InvalidMobAiOverride
+    /// Plugins replaced one type's combat: the type, the plugin chosen and the others (CAL-2186).
+    CombatConflict(String, String, List<String>)
+    /// `[combat]` in `plugins/overrides.toml` is invalid or names a plugin without that claim.
+    InvalidCombatOverride
+    /// A plugin, by ID, claimed combat for every type with an op that keeps mobs off the entity
+    /// workers, so every mob of a type it doesn't claim apart for those ops ticks on the tick
+    /// thread.
+    CombatEveryMob(String)
     RestoreFailed(String)
     /// A line a plugin logged: its ID, level and text.
     Log(String, u32, String)
@@ -354,6 +366,8 @@ pub struct Plugin {
     worldgen: bool = false
     // Whether it claimed a mob type's AI (CAL-1568).
     mob_ai: bool = false
+    // Whether it claimed combat for a type (CAL-2186).
+    combat: bool = false
     terrain_stops: List<TerrainLease> = []
     terrain_worlds: List<u64> = []
     pool: TerrainPool? = none
@@ -1389,8 +1403,15 @@ impl ServiceRouter for Router {
         inner.seed = next.seed
         inner.at = at
         inner.used = 0
-        let handler = String(if call.acting { "mob_ai.act" } else { "mob_ai.sense" })
-        let lending = Lending { handler: handler, budget: Budget.Tick, kind: CALL_KIND_PROVIDER, subject: next.claim, stat: if call.acting { SLOT_MOB_ACT } else { SLOT_MOB_SENSE }, mob: some(inner) }
+        var handler = String(if call.acting { "mob_ai.act" } else { "mob_ai.sense" })
+        var stat = if call.acting { SLOT_MOB_ACT } else { SLOT_MOB_SENSE }
+        if call.provider == PROVIDER_COMBAT {
+            // A `combat` op's next layer, its own op (CAL-2186).
+            let damage = call.op == PROVIDER_COMBAT_OP_DAMAGE
+            handler = String(if damage { "combat.damage" } else { "combat.invulnerability" })
+            stat = if damage { SLOT_COMBAT_DAMAGE } else { SLOT_COMBAT_COOLDOWN }
+        }
+        let lending = Lending { handler: handler, budget: Budget.Tick, kind: CALL_KIND_PROVIDER, subject: next.claim, stat: stat, mob: some(inner) }
         return self.run_lent(frame, found!, scope, lending, input, parent, owner)
     }
 
@@ -1955,6 +1976,11 @@ pub struct PluginHost {
     // Which plugin runs each claimed mob type's AI, and how many claims it last chose among.
     mob_policy: Selection = Selection()
     mob_resolved: usize = 0
+    pub combat_conflicts: List<Notice> = []
+    // Which plugins' `combat` claims run for each type, and how many claims it last chose among
+    // (CAL-2186).
+    combat_policy: Selection = Selection()
+    combat_resolved: usize = 0
     /// How many times the enabled plugins' goal edits have changed, as a plugin with some loads
     /// or is disabled, which the server reads between ticks to edit its mobs' goals again
     /// (CAL-1853).
@@ -2153,6 +2179,7 @@ impl PluginHost {
                 }
                 host.select_worldgen()
                 host.select_mob_ai()
+                host.select_combat()
                 let took = unsafe { Instant.now() }.nanos_since(began) / 1000
                 host.notices.push(Notice.Summary(0, refused, took))
                 return host
@@ -2188,6 +2215,7 @@ impl PluginHost {
         host.select_permissions()
         host.select_worldgen()
         host.select_mob_ai()
+        host.select_combat()
         host.deferred.push(Work.PruneCache)
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         host.notices.push(Notice.Summary(host.load_order.len(), refused, took))
@@ -2451,6 +2479,11 @@ impl PluginHost {
                 if p.mob_ai {
                     self.mob_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.mob_ai.copy() })
                 }
+                p.combat = not registration.combat.is_empty()
+                if p.combat {
+                    self.combat_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.combat.copy() })
+                    if every_mob(registration.combat) { self.notices.push(Notice.CombatEveryMob(id.copy())) }
+                }
                 for (event, mask) in registration.events {
                     let slot = self.plugins.len()
                     self.subscribe_at(slot, event, mask)
@@ -2588,6 +2621,86 @@ impl PluginHost {
             current.push(notice)
         }
         self.mob_ai_conflicts = current
+    }
+
+    // Picks which plugin replaces each claimed type's combat, as `[combat]` in
+    // `plugins/overrides.toml` pins it, else by priority (CAL-2186).
+    fn select_combat(mut self) {
+        let valid = match provider_override(self.settings.dir, "combat") {
+            ok(some(value)) => self.combat_policy.configure(value),
+            ok(none) => true,
+            err(_) => false,
+        }
+        self.resolve_combat(valid)
+    }
+
+    // Says which `[combat]` pins name no plugin that claims what they pin, and where more than
+    // one plugin's claims could replace an op this server runs, which does, as `op_conflicts`
+    // finds among the claims the loaded plugins hold (CAL-2186).
+    fn resolve_combat(mut self, valid: bool) {
+        let (_, found) = self.combat_policy.resolve()
+        self.combat_resolved = self.combat_policy.claims.len()
+        if (not valid or not found) and not self.combat_policy.warned_invalid {
+            self.notices.push(Notice.InvalidCombatOverride)
+            self.combat_policy.warned_invalid = true
+        }
+        var claiming = Set<usize>()
+        for c in self.combat_policy.claims { claiming.insert(c.index) }
+        let conflicts = self.combat_policy.op_conflicts(self.combat_targets(claiming), COMBAT_RUNS, claiming)
+        var current = List<Notice>()
+        for c in conflicts {
+            let notice = Notice.CombatConflict(c.target.copy(), c.winner.copy(), c.others.copy())
+            if not self.combat_conflicts.contains(notice.copy()) { self.notices.push(notice.copy()) }
+            current.push(notice)
+        }
+        self.combat_conflicts = current
+    }
+
+    /// Whether any enabled plugin claims combat for a type (CAL-2186).
+    pub fn has_combat(self) -> bool {
+        for p in self.plugins {
+            if p.combat and p.enabled { return true }
+        }
+        return false
+    }
+
+    // Each target the `combat` claims of the plugins `enabled` name or `[combat]` pins, `*`
+    // among them, in name order (CAL-2186).
+    fn combat_targets(self, enabled: Set<usize>) -> List<String> {
+        var keys = Set<String>()
+        for c in self.combat_policy.claims {
+            if not enabled.contains(c.index) { continue }
+            for (key, _) in c.targets { keys.insert(key.copy()) }
+        }
+        for key in self.combat_policy.pinned() { keys.insert(key.copy()) }
+        var ordered = List<String>()
+        for key in keys { ordered.push(key.copy()) }
+        ordered.sort()
+        return ordered
+    }
+
+    /// Each type enabled plugins' `combat` claims name or `[combat]` pins, `*` among them, in
+    /// name order, with each op's chain by its ID (CAL-2186): the claims that run for a subject
+    /// of that type, each with its plugin's index, empty for an op none covers or this server
+    /// doesn't run. A type no claim names and no pin pins runs `*`'s.
+    pub fn combat_chains(self) -> List<(String, List<List<(usize, AbiHandle)>>)> {
+        var enabled = Set<usize>()
+        for i in 0..self.plugins.len() {
+            if self.plugins[i].enabled and self.plugins[i].combat { enabled.insert(i) }
+        }
+        var out = List<(String, List<List<(usize, AbiHandle)>>)>()
+        for key in self.combat_targets(enabled) {
+            var ops = List<List<(usize, AbiHandle)>>()
+            for op in 0u32..COMBAT_OPS {
+                if (COMBAT_RUNS >> op) & 1 == 0 {
+                    ops.push(List<(usize, AbiHandle)>())
+                } else {
+                    ops.push(self.combat_policy.op_chain(key.copy(), op, enabled))
+                }
+            }
+            out.push((key.copy(), ops))
+        }
+        return out
     }
 
     /// What the enabled plugins change of mob types' goals, by type and selector, as each mob
@@ -3062,6 +3175,8 @@ impl PluginHost {
         }
         // Its mob types fall to the next claim, or back to their goals (CAL-1568).
         if self.plugins[i].mob_ai { self.mob_policy.remove(i) }
+        // Its types' combat falls to the next claim, or back to vanilla's (CAL-2186).
+        if self.plugins[i].combat { self.combat_policy.remove(i) }
         // Its goal edits end, which the server undoes in its mobs between ticks, never under a
         // goal selector's pass (CAL-1853).
         if self.bindings.drop_goal_edits(u32.wrap(i)) { self.goal_version += 1 }
@@ -3093,6 +3208,7 @@ impl PluginHost {
     fn resolve_after_disables(mut self, previous_claims: usize) {
         if self.generation_policy.claims.len() != previous_claims { self.resolve_worldgen(true) }
         if self.mob_policy.claims.len() != self.mob_resolved { self.resolve_mob_ai(true) }
+        if self.combat_policy.claims.len() != self.combat_resolved { self.resolve_combat(true) }
     }
 
     // Queue accepted stacks for the server and show them to subsequent callbacks.
@@ -3603,6 +3719,9 @@ impl PluginHost {
         self.mob_policy = Selection()
         self.mob_ai_conflicts.clear()
         self.mob_resolved = 0
+        self.combat_policy = Selection()
+        self.combat_conflicts.clear()
+        self.combat_resolved = 0
         self.events.clear()
         self.plugin_subs = Shared(Map<u32, List<(usize, u32)>>())
         self.hooks = ActiveHooks()
@@ -5415,9 +5534,11 @@ impl PluginHost {
         fresh.enabled = true
         let to = "{fresh.manifest.version}"
         let was_mob = old.mob_ai
+        let was_combat = old.combat
         let was_provider = self.bindings.permissions == some(u32.wrap(i))
         let claimed = old.permission_priority != none
         if was_mob { self.mob_policy.remove(i) }
+        if was_combat { self.combat_policy.remove(i) }
         if let reg = registration {
             fresh.permission_priority = reg.permission_priority
             fresh.mob_ai = not reg.mob_ai.is_empty()
@@ -5427,6 +5548,15 @@ impl PluginHost {
                     place += 1
                 }
                 self.mob_policy.claims.insert(place, Claimant { index: i, id: id.copy(), targets: reg.mob_ai.copy() })
+            }
+            fresh.combat = not reg.combat.is_empty()
+            if fresh.combat {
+                var place = 0usize
+                while place < self.combat_policy.claims.len() and self.combat_policy.claims[place].index < i {
+                    place += 1
+                }
+                self.combat_policy.claims.insert(place, Claimant { index: i, id: id.copy(), targets: reg.combat.copy() })
+                if every_mob(reg.combat) { self.notices.push(Notice.CombatEveryMob(id.copy())) }
             }
             for (event, mask) in reg.events {
                 self.subscribe_at(i, event, mask)
@@ -5443,6 +5573,7 @@ impl PluginHost {
         }
         self.posts.extend(out.effects.posts)
         let is_mob = fresh.mob_ai
+        let is_combat = fresh.combat
         let claims_now = fresh.permission_priority != none
         old.enabled = false
         old.guard.disable()
@@ -5455,6 +5586,7 @@ impl PluginHost {
         if was_provider and not claims_now { self.drop_permissions() }
         if claimed or claims_now { self.select_permissions() }
         if was_mob or is_mob { self.resolve_mob_ai(true) }
+        if was_combat or is_combat { self.resolve_combat(true) }
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         self.notices.push(Notice.Reloaded(id.copy(), from.copy(), to, runtime, took))
         _ = self.call(i, String("on_reload"), SCOPE_GLOBAL, Budget.Load, CALL_KIND_RELOAD, 0, from.to_bytes())
@@ -5696,6 +5828,14 @@ impl NetPlugins for Driver {
         }
         return out.effects.actions
     }
+}
+
+// Whether a plugin's `combat` claims `targets` claim every type for an op this server runs that
+// keeps mobs off the entity workers, so every mob of a type the plugin doesn't claim apart for
+// those ops ticks on the tick thread (CAL-2186).
+fn every_mob(targets: Map<String, Claim>) -> bool {
+    let c = targets.get("*") else return false
+    return c.ops & WORKER_COMBAT_OPS & COMBAT_RUNS != 0
 }
 
 // The goal edit `r` of the mob type `species` added to what `edits` holds for that type and

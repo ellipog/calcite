@@ -32,7 +32,7 @@ Result: [`handle:provider`](README.md#handles). The claim.
 
 ## provider_call_next
 
-Runs the next provider in the chain for the current operation: another plugin's wrap, a replacement, or vanilla's. Once per operation.
+Runs the next provider in the chain for the current operation: another plugin's wrap, a replacement, or vanilla's. Once per operation, and in a `combat` op only where `provider_call_vanilla` hasn't run.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ Result: `bytes`. The operation's output.
 
 ## provider_call_vanilla
 
-Runs vanilla's implementation of the current operation, skipping the rest of the chain. Once per operation.
+Runs vanilla's implementation of the current operation, skipping the rest of the chain. Once per operation, and in a `combat` op only where `provider_call_next` hasn't run.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -183,5 +183,24 @@ int32_t calcite_v1_path_block_type_set(uint64_t ctx, uint32_t state, uint32_t pa
 | --- | --- | --- |
 | `state` | `u32` | The runtime block-state ID, such as `block_states_register` gives. |
 | `path_type` | [`enum:PathType`](types.md#pathtype) | The path type. |
+
+Returns 0 on success.
+
+## provider_claim_ops
+
+Limits one of this plugin's `combat` claims to some of the provider's ops. Its plugin isn't called for the others, which run the rest of the chain as if it weren't there. Without it a claim covers every op. Another provider's claim returns `unsupported`, and one that isn't this plugin's returns `stale_handle`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 161 | 1.0 | global, load phase only | `providers` | `providers` | version-resilient |
+
+```c
+int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t ops);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `provider` | [`handle:provider`](README.md#handles) | The claim. |
+| `ops` | `u32` | The ops it covers, `1 << op` for each. Zero, or a bit for an op the provider doesn't have, returns `bad_argument`. |
 
 Returns 0 on success.

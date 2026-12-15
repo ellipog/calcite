@@ -21,7 +21,7 @@ pub const ABI_VERSION: u32 = 0x10000
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 161
+pub const FN_COUNT: u32 = 162
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 52
 /// How many providers the ABI defines.
@@ -662,6 +662,13 @@ pub const PATH_TYPE_DAMAGE_CAUTIOUS: u32 = 24
 pub const PATH_TYPE_ON_TOP_OF_DROP_DOWN: u32 = 25
 /// `PathType.big_mobs_close_to_danger`: `BIG_MOBS_CLOSE_TO_DANGER` (4).
 pub const PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER: u32 = 26
+/// `HitCooldown.ignore`: Nothing: the hit is dropped.
+pub const HIT_COOLDOWN_IGNORE: u32 = 0
+/// `HitCooldown.excess`: Only the damage past the hit that began the cooldown, with no knockback,
+/// hurt animation or new cooldown.
+pub const HIT_COOLDOWN_EXCESS: u32 = 1
+/// `HitCooldown.full`: All of it, with knockback and the hurt animation, starting a new cooldown.
+pub const HIT_COOLDOWN_FULL: u32 = 2
 
 /// The `status_ping` event. A client pinged the server list. Changing the fields changes the reply.
 pub const EVENT_STATUS_PING: u32 = 0
@@ -871,12 +878,51 @@ pub const PROVIDER_SPAWNING_OP_NATURAL: u32 = 0
 /// The `spawning` provider's `special` op. Runs a special spawner.
 pub const PROVIDER_SPAWNING_OP_SPECIAL: u32 = 1
 /// The `combat` provider. Damage, armor, enchantment, knockback, sweep, shield and invulnerability
-/// formulas.
+/// formulas. A claim's target is the type of the op's subject, `minecraft:player` included, or `*`
+/// for every type; a type claim takes the place of the same plugin's `*` claim for that type. Each
+/// op runs the subject's chain: the wraps on its type and on `*`, the highest priority first, then
+/// the first loaded; then the replacement, among the claims on the type itself that cover the op or
+/// else among the `*` claims, which `[combat]` in `plugins/overrides.toml` picks among plugins, a
+/// type's pin among the `*` claims where no plugin claims the type itself; then vanilla. A layer
+/// hands the op on once, with `provider_call_next` or `provider_call_vanilla` but not both.
+/// `provider_claim_ops` limits a claim to some ops. Ops run on the tick thread in the middle of the
+/// hit, so they only read: functions that change something return `wrong_phase`, and `service_call`
+/// and `event_fire` return `denied`. Entity reads see the subject's level's entities and the online
+/// players as the tick began, before its packets, or for a hit in a task between ticks, as an RCON
+/// command's, as the task began, or for one that plugins' changes between ticks outside a task
+/// bring about, as those changes are applied; not live values: an attacker or direct entity that
+/// moved earlier in the tick is read where it was then, and one that isn't a mob or a player, as a
+/// projectile, isn't found; an attacker who respawned, changed dimension or joined since is named
+/// in the `DamageSource` by the handle they have now, which `entity_snapshot` doesn't know yet and
+/// answers `stale_handle` for; and after a reload in the tick, entities are read as the reload
+/// ended. Block reads are live at the hit, as goal ops read them. The subject's own
+/// `EntitySnapshot` and the `DamageSource` fields are the hit's live inputs. `random_u64` and
+/// `random_bytes` draw from a stream seeded from the world seed, the plugin, the op, the subject,
+/// the game time and how many `combat` calls came before it at that game time, apart from every
+/// vanilla random. Vanilla's own inputs come drawn already, so a chain that hands every op on
+/// unchanged gives vanilla's answer for each hit. A call that faults, runs out of time, returns an
+/// error or answers out of range gets vanilla's answer for that hit, as does the op where its first
+/// plugin was disabled during the tick; where a later layer fails, the layer that handed it the op
+/// gets no answer and a status: `service_failed` where it faulted, answered out of range or ran
+/// past its own time, `budget_exceeded` where the handing layer's time ran out, `stale_handle`
+/// where its plugin was disabled during the tick, or else the error it returned. A mob whose type a
+/// claim covers for `damage` or `invulnerability` ticks on the tick thread, never on a worker, so a
+/// `*` claim of those keeps every mob there but those of the types its plugin claims apart for
+/// neither op. Moving mobs there can order their effects, as the IDs and seeds of drops,
+/// differently against mobs in other regions, so packets can differ from a run with no plugin;
+/// they're the same on one worker or many and on a replay.
 pub const PROVIDER_COMBAT: u32 = 5
-/// The `combat` provider's `damage` op. Works out the damage a hit does.
+/// The `combat` provider's `damage` op. Works out what armor, Resistance, enchantments and a
+/// witch's resistance leave of a hit, after the armor's wear. Absorption, health, the combat
+/// tracker and statistics follow the answer as vanilla's.
 pub const PROVIDER_COMBAT_OP_DAMAGE: u32 = 0
 /// The `combat` provider's `attack_strength` op. Works out a melee attack's strength.
 pub const PROVIDER_COMBAT_OP_ATTACK_STRENGTH: u32 = 1
+/// The `combat` provider's `invulnerability` op. Decides what a hit does against its victim's
+/// damage cooldown, before `damage`. `excess` sets `last_hurt` to the hit's damage; `full` sets it
+/// too. Spawn protection and other invulnerability that isn't the damage cooldown stay vanilla's
+/// and come first.
+pub const PROVIDER_COMBAT_OP_INVULNERABILITY: u32 = 2
 /// The `physics` provider. Entity movement, gravity, drag, fluid pushing and projectile flight.
 pub const PROVIDER_PHYSICS: u32 = 6
 /// The `physics` provider's `move` op. Moves an entity for a tick.
@@ -1243,6 +1289,8 @@ pub const FN_PATH_MALUS_SET: u32 = 158
 pub const FN_PATH_BLOCK_TYPE_SET: u32 = 159
 /// The `packet_intercept_for` function's ID.
 pub const FN_PACKET_INTERCEPT_FOR: u32 = 160
+/// The `provider_claim_ops` function's ID.
+pub const FN_PROVIDER_CLAIM_OPS: u32 = 161
 
 /// The size of a `Uuid` record, in bytes.
 pub const UUID_SIZE: usize = 16
@@ -2815,6 +2863,303 @@ impl EntityHurtCall {
     }
 }
 
+/// The size of a `DamageSource` record, in bytes.
+pub const DAMAGE_SOURCE_SIZE: usize = 56
+
+/// What a hit's damage came from, as `combat` ops get it.
+pub struct DamageSource {
+    /// The damage type's `registry_entry` handle.
+    pub damage_type: u64 = 0
+    /// The entity it's credited to, `getEntity`, as an entity handle; 0 for none.
+    pub attacker: u64 = 0
+    /// The entity that dealt it, `getDirectEntity`, such as an arrow, as an entity handle; 0 for
+    /// none.
+    pub direct: u64 = 0
+    /// X of where it came from, `getSourcePosition`, where `flags` has 512.
+    pub x: f64 = 0.0
+    /// Y of where it came from.
+    pub y: f64 = 0.0
+    /// Z of where it came from.
+    pub z: f64 = 0.0
+    /// Bits, from its damage type's tags: 1 bypasses armor, 2 bypasses effects, 4 bypasses
+    /// resistance, 8 bypasses enchantments, 16 bypasses the damage cooldown, 32 a projectile, 64 an
+    /// explosion, 128 no knockback, 256 scales with difficulty; and 512 it has a source position.
+    pub flags: u32 = 0
+    /// Zero.
+    pub reserved: u32 = 0
+}
+
+impl DamageSource {
+    /// The record as its little-endian bytes.
+    pub fn encode(self) -> List<u8> {
+        var out: List<u8> = []
+        self.put(mut out)
+        return out
+    }
+
+    /// Adds the record's bytes to the end of `out`.
+    pub fn put(self, out: mut List<u8>) {
+        bytes.put_u64_le(mut out, self.damage_type)
+        bytes.put_u64_le(mut out, self.attacker)
+        bytes.put_u64_le(mut out, self.direct)
+        bytes.put_f64_le(mut out, self.x)
+        bytes.put_f64_le(mut out, self.y)
+        bytes.put_f64_le(mut out, self.z)
+        bytes.put_u32_le(mut out, self.flags)
+        bytes.put_u32_le(mut out, self.reserved)
+    }
+
+    /// The record at byte `at` of `b`, which must hold all 56 of its bytes.
+    pub fn read(b: List<u8>, at: usize) -> DamageSource {
+        return DamageSource { damage_type: bytes.u64_le(b, at + 0), attacker: bytes.u64_le(b, at + 8), direct: bytes.u64_le(b, at + 16), x: bytes.f64_le(b, at + 24), y: bytes.f64_le(b, at + 32), z: bytes.f64_le(b, at + 40), flags: bytes.u32_le(b, at + 48), reserved: bytes.u32_le(b, at + 52) }
+    }
+
+    /// The record `b` holds, or none if `b` isn't exactly one record long.
+    pub fn decode(b: List<u8>) -> DamageSource? {
+        if b.len() != DAMAGE_SOURCE_SIZE {
+            return none
+        }
+        return some(DamageSource.read(b, 0))
+    }
+
+    /// Every record `b` holds, or none if its length isn't a whole number of records.
+    pub fn decode_all(b: List<u8>) -> List<DamageSource>? {
+        if b.len() % DAMAGE_SOURCE_SIZE != 0 {
+            return none
+        }
+        var out: List<DamageSource> = []
+        var at: usize = 0
+        while at < b.len() {
+            out.push(DamageSource.read(b, at))
+            at += DAMAGE_SOURCE_SIZE
+        }
+        return some(out)
+    }
+
+    /// The records as their bytes, one after another.
+    pub fn encode_all(records: List<DamageSource>) -> List<u8> {
+        var out: List<u8> = []
+        out.reserve(records.len() * DAMAGE_SOURCE_SIZE)
+        for r in records {
+            r.put(mut out)
+        }
+        return out
+    }
+}
+
+/// The size of a `DamageIn` record, in bytes.
+pub const DAMAGE_IN_SIZE: usize = 28
+
+/// What `combat`'s `damage` op works from: vanilla's inputs to its armor, Resistance, protection
+/// and witch reductions, with what vanilla draws for them already drawn.
+pub struct DamageIn {
+    /// The damage reaching armor, after the hurt's own changes and the damage cooldown.
+    pub amount: f32 = 0.0f32
+    /// The victim's armor after the hit's wear, its `armor` attribute rounded down, also where the
+    /// damage bypasses armor.
+    pub armor: f32 = 0.0f32
+    /// Its `armor_toughness` attribute after the hit's wear.
+    pub toughness: f32 = 0.0f32
+    /// Where `flags` has 1, the share of the damage armor takes after the weapon's
+    /// `armor_effectiveness` effects, from 0 to 1, as drawn; vanilla's armor formula applies
+    /// otherwise.
+    pub armor_share: f32 = 0.0f32
+    /// The protection its enchanted equipment gives against the damage, as drawn; 0 where vanilla
+    /// draws none, as where Resistance took all of it.
+    pub protection: f32 = 0.0f32
+    /// The amplifier of its Resistance effect, -1 for none.
+    pub resistance: i32 = 0
+    /// Bits: 1 `armor_share` holds the weapon's armor effectiveness, 2 the victim is a witch, 4 it
+    /// hurt itself, 8 the damage type is in `#witch_resistant_to`.
+    pub flags: u32 = 0
+}
+
+impl DamageIn {
+    /// The record as its little-endian bytes.
+    pub fn encode(self) -> List<u8> {
+        var out: List<u8> = []
+        self.put(mut out)
+        return out
+    }
+
+    /// Adds the record's bytes to the end of `out`.
+    pub fn put(self, out: mut List<u8>) {
+        bytes.put_f32_le(mut out, self.amount)
+        bytes.put_f32_le(mut out, self.armor)
+        bytes.put_f32_le(mut out, self.toughness)
+        bytes.put_f32_le(mut out, self.armor_share)
+        bytes.put_f32_le(mut out, self.protection)
+        bytes.put_i32_le(mut out, self.resistance)
+        bytes.put_u32_le(mut out, self.flags)
+    }
+
+    /// The record at byte `at` of `b`, which must hold all 28 of its bytes.
+    pub fn read(b: List<u8>, at: usize) -> DamageIn {
+        return DamageIn { amount: bytes.f32_le(b, at + 0), armor: bytes.f32_le(b, at + 4), toughness: bytes.f32_le(b, at + 8), armor_share: bytes.f32_le(b, at + 12), protection: bytes.f32_le(b, at + 16), resistance: bytes.i32_le(b, at + 20), flags: bytes.u32_le(b, at + 24) }
+    }
+
+    /// The record `b` holds, or none if `b` isn't exactly one record long.
+    pub fn decode(b: List<u8>) -> DamageIn? {
+        if b.len() != DAMAGE_IN_SIZE {
+            return none
+        }
+        return some(DamageIn.read(b, 0))
+    }
+
+    /// Every record `b` holds, or none if its length isn't a whole number of records.
+    pub fn decode_all(b: List<u8>) -> List<DamageIn>? {
+        if b.len() % DAMAGE_IN_SIZE != 0 {
+            return none
+        }
+        var out: List<DamageIn> = []
+        var at: usize = 0
+        while at < b.len() {
+            out.push(DamageIn.read(b, at))
+            at += DAMAGE_IN_SIZE
+        }
+        return some(out)
+    }
+
+    /// The records as their bytes, one after another.
+    pub fn encode_all(records: List<DamageIn>) -> List<u8> {
+        var out: List<u8> = []
+        out.reserve(records.len() * DAMAGE_IN_SIZE)
+        for r in records {
+            r.put(mut out)
+        }
+        return out
+    }
+}
+
+/// The size of a `CooldownIn` record, in bytes.
+pub const COOLDOWN_IN_SIZE: usize = 12
+
+/// What `combat`'s `invulnerability` op works from: a hit and its victim's damage cooldown.
+pub struct CooldownIn {
+    /// The hit's damage, after the hurt's own changes.
+    pub amount: f32 = 0.0f32
+    /// The damage of the hit that began the cooldown, `lastHurt`.
+    pub last_hurt: f32 = 0.0f32
+    /// The ticks of cooldown left, `invulnerableTime`.
+    pub cooldown: i32 = 0
+}
+
+impl CooldownIn {
+    /// The record as its little-endian bytes.
+    pub fn encode(self) -> List<u8> {
+        var out: List<u8> = []
+        self.put(mut out)
+        return out
+    }
+
+    /// Adds the record's bytes to the end of `out`.
+    pub fn put(self, out: mut List<u8>) {
+        bytes.put_f32_le(mut out, self.amount)
+        bytes.put_f32_le(mut out, self.last_hurt)
+        bytes.put_i32_le(mut out, self.cooldown)
+    }
+
+    /// The record at byte `at` of `b`, which must hold all 12 of its bytes.
+    pub fn read(b: List<u8>, at: usize) -> CooldownIn {
+        return CooldownIn { amount: bytes.f32_le(b, at + 0), last_hurt: bytes.f32_le(b, at + 4), cooldown: bytes.i32_le(b, at + 8) }
+    }
+
+    /// The record `b` holds, or none if `b` isn't exactly one record long.
+    pub fn decode(b: List<u8>) -> CooldownIn? {
+        if b.len() != COOLDOWN_IN_SIZE {
+            return none
+        }
+        return some(CooldownIn.read(b, 0))
+    }
+
+    /// Every record `b` holds, or none if its length isn't a whole number of records.
+    pub fn decode_all(b: List<u8>) -> List<CooldownIn>? {
+        if b.len() % COOLDOWN_IN_SIZE != 0 {
+            return none
+        }
+        var out: List<CooldownIn> = []
+        var at: usize = 0
+        while at < b.len() {
+            out.push(CooldownIn.read(b, at))
+            at += COOLDOWN_IN_SIZE
+        }
+        return some(out)
+    }
+
+    /// The records as their bytes, one after another.
+    pub fn encode_all(records: List<CooldownIn>) -> List<u8> {
+        var out: List<u8> = []
+        out.reserve(records.len() * COOLDOWN_IN_SIZE)
+        for r in records {
+            r.put(mut out)
+        }
+        return out
+    }
+}
+
+/// The size of a `CooldownOut` record, in bytes.
+pub const COOLDOWN_OUT_SIZE: usize = 8
+
+/// What `combat`'s `invulnerability` op answers.
+pub struct CooldownOut {
+    /// The `HitCooldown`.
+    pub outcome: u32 = 0
+    /// For `full`, the cooldown to start, from 0 to 1200 ticks; vanilla's is 20. Ignored otherwise.
+    pub cooldown: i32 = 0
+}
+
+impl CooldownOut {
+    /// The record as its little-endian bytes.
+    pub fn encode(self) -> List<u8> {
+        var out: List<u8> = []
+        self.put(mut out)
+        return out
+    }
+
+    /// Adds the record's bytes to the end of `out`.
+    pub fn put(self, out: mut List<u8>) {
+        bytes.put_u32_le(mut out, self.outcome)
+        bytes.put_i32_le(mut out, self.cooldown)
+    }
+
+    /// The record at byte `at` of `b`, which must hold all 8 of its bytes.
+    pub fn read(b: List<u8>, at: usize) -> CooldownOut {
+        return CooldownOut { outcome: bytes.u32_le(b, at + 0), cooldown: bytes.i32_le(b, at + 4) }
+    }
+
+    /// The record `b` holds, or none if `b` isn't exactly one record long.
+    pub fn decode(b: List<u8>) -> CooldownOut? {
+        if b.len() != COOLDOWN_OUT_SIZE {
+            return none
+        }
+        return some(CooldownOut.read(b, 0))
+    }
+
+    /// Every record `b` holds, or none if its length isn't a whole number of records.
+    pub fn decode_all(b: List<u8>) -> List<CooldownOut>? {
+        if b.len() % COOLDOWN_OUT_SIZE != 0 {
+            return none
+        }
+        var out: List<CooldownOut> = []
+        var at: usize = 0
+        while at < b.len() {
+            out.push(CooldownOut.read(b, at))
+            at += COOLDOWN_OUT_SIZE
+        }
+        return some(out)
+    }
+
+    /// The records as their bytes, one after another.
+    pub fn encode_all(records: List<CooldownOut>) -> List<u8> {
+        var out: List<u8> = []
+        out.reserve(records.len() * COOLDOWN_OUT_SIZE)
+        for r in records {
+            r.put(mut out)
+        }
+        return out
+    }
+}
+
 /// A status code's name, such as `stale_handle`, or `unknown` for one this version doesn't define.
 pub fn status_name(code: i32) -> str {
     if code == 0 {
@@ -3130,6 +3475,11 @@ pub fn valid_path_type(v: u64) -> bool {
     return v == 0 or v == 1 or v == 2 or v == 3 or v == 4 or v == 5 or v == 6 or v == 7 or v == 8 or v == 9 or v == 10 or v == 11 or v == 12 or v == 13 or v == 14 or v == 15 or v == 16 or v == 17 or v == 18 or v == 19 or v == 20 or v == 21 or v == 22 or v == 23 or v == 24 or v == 25 or v == 26
 }
 
+/// Whether `v` is a `HitCooldown` value this version defines.
+pub fn valid_hit_cooldown(v: u64) -> bool {
+    return v == 0 or v == 1 or v == 2
+}
+
 /// Whether `v` is an event this version defines or a plugin event's ID.
 pub fn valid_event(v: u64) -> bool {
     return v < u64(EVENT_COUNT) or (v >= u64(PLUGIN_EVENT_BASE) and v <= 0xFFFFFFFF)
@@ -3331,6 +3681,7 @@ pub fn fn_info(id: u32) -> FnInfo? {
         158 => some(FnInfo { id: 158, name: "path_malus_set", group: "provider", scopes: 2, load_only: true, feature: 4, capability: 10, since_minor: 0, protocol: false, arity: 4, wire: "u64 cptr len u32 f32" }),
         159 => some(FnInfo { id: 159, name: "path_block_type_set", group: "provider", scopes: 2, load_only: true, feature: 4, capability: 10, since_minor: 0, protocol: false, arity: 2, wire: "u64 u32 u32" }),
         160 => some(FnInfo { id: 160, name: "packet_intercept_for", group: "net", scopes: 11, load_only: false, feature: 7, capability: 15, since_minor: 0, protocol: true, arity: 3, wire: "u64 u64 u64 u32" }),
+        161 => some(FnInfo { id: 161, name: "provider_claim_ops", group: "provider", scopes: 2, load_only: true, feature: 4, capability: 10, since_minor: 0, protocol: false, arity: 2, wire: "u64 u64 u32" }),
         _ => none,
     }
 }
@@ -3499,6 +3850,7 @@ pub fn fn_by_name(name: String) -> u32? {
         "path_malus_set" => some(158),
         "path_block_type_set" => some(159),
         "packet_intercept_for" => some(160),
+        "provider_claim_ops" => some(161),
         _ => none,
     }
 }
@@ -3916,7 +4268,7 @@ pub fn provider_info(id: u32) -> ProviderInfo? {
         2 => some(ProviderInfo { id: 2, name: "mob_ai", scope: 1, feature: 4, exclusive: true, ops: 3 }),
         3 => some(ProviderInfo { id: 3, name: "pathfinding", scope: 1, feature: 4, exclusive: false, ops: 2 }),
         4 => some(ProviderInfo { id: 4, name: "spawning", scope: 1, feature: 4, exclusive: false, ops: 2 }),
-        5 => some(ProviderInfo { id: 5, name: "combat", scope: 1, feature: 4, exclusive: false, ops: 2 }),
+        5 => some(ProviderInfo { id: 5, name: "combat", scope: 1, feature: 4, exclusive: false, ops: 3 }),
         6 => some(ProviderInfo { id: 6, name: "physics", scope: 1, feature: 4, exclusive: false, ops: 1 }),
         7 => some(ProviderInfo { id: 7, name: "block_rules", scope: 1, feature: 4, exclusive: false, ops: 3 }),
         8 => some(ProviderInfo { id: 8, name: "loot", scope: 1, feature: 4, exclusive: false, ops: 1 }),
@@ -4208,7 +4560,8 @@ pub interface HostV1 {
 
     /// An entity's position, motion, health and flags. Players are served everywhere. Mobs are
     /// served in `mob_ai` calls: the acting mob as it is now, others as they were when the tick's
-    /// `sense` calls began. A mob's handle outside them returns `unsupported`.
+    /// `sense` calls began; and in `combat` calls, as the `combat` provider says. A mob's handle
+    /// outside those returns `unsupported`.
     fn entity_snapshot(mut self, ctx: CtxToken, entity: AbiHandle, out: mut EntitySnapshot) -> i32 {
         return STATUS_UNSUPPORTED
     }
@@ -4278,7 +4631,8 @@ pub interface HostV1 {
 
     /// Snapshots of every entity whose position is in a box, in one call. Served in `mob_ai` calls:
     /// players first, then mobs in tick order, as they were before any entity moved this tick, when
-    /// the `sense` calls began. Elsewhere it returns `unsupported`.
+    /// the `sense` calls began; and in `combat` calls, as the `combat` provider says. Elsewhere it
+    /// returns `unsupported`.
     fn entities_in_box(mut self, ctx: CtxToken, world: AbiHandle, box: BlockBox, out: mut List<EntitySnapshot>) -> i32 {
         return STATUS_UNSUPPORTED
     }
@@ -4303,12 +4657,12 @@ pub interface HostV1 {
         return STATUS_UNSUPPORTED
     }
 
-    /// The top of a column by one of vanilla's heightmaps. Served in `mob_ai` calls and custom
-    /// blocks' and entities' callbacks, from the world as it is while the call runs, as `block_get`
-    /// reads it. A chunk keeps four heightmaps, so `world_surface_wg` and `ocean_floor_wg`, which
-    /// only a generating chunk has, return `bad_argument`. Returns `out_of_region` for another
-    /// world or a column outside the calling region, `not_found` where the column's chunk isn't
-    /// fully loaded, and `unsupported` in other calls.
+    /// The top of a column by one of vanilla's heightmaps. Served in `mob_ai` and `combat` calls
+    /// and custom blocks' and entities' callbacks, from the world as it is while the call runs, as
+    /// `block_get` reads it. A chunk keeps four heightmaps, so `world_surface_wg` and
+    /// `ocean_floor_wg`, which only a generating chunk has, return `bad_argument`. Returns
+    /// `out_of_region` for another world or a column outside the calling region, `not_found` where
+    /// the column's chunk isn't fully loaded, and `unsupported` in other calls.
     fn world_top_y(mut self, ctx: CtxToken, world: AbiHandle, x: i32, z: i32, heightmap: u32, out: mut i32) -> i32 {
         return STATUS_UNSUPPORTED
     }
@@ -4323,13 +4677,14 @@ pub interface HostV1 {
         return STATUS_UNSUPPORTED
     }
 
-    /// The block state at a position. Served in `mob_ai` calls, from the world as it is while the
-    /// call runs: in `sense` as it is before any entity moves this tick, in `act` as it is when the
-    /// mob's turn begins, with what the turns before it changed, and in `goal` as it is at that
-    /// point of the mob's turn. Served too in custom blocks' and entities' callbacks, as the world
-    /// is when the callback runs. Above and below the world it's `minecraft:void_air`, as in
-    /// vanilla. Returns `out_of_region` for another world or a position outside the calling region,
-    /// `not_found` where its chunk isn't fully loaded, and `unsupported` in other calls.
+    /// The block state at a position. Served in `mob_ai` and `combat` calls, from the world as it
+    /// is while the call runs: in `sense` as it is before any entity moves this tick, in `act` as
+    /// it is when the mob's turn begins, with what the turns before it changed, in `goal` as it is
+    /// at that point of the mob's turn, and in `combat` as it is at the hit. Served too in custom
+    /// blocks' and entities' callbacks, as the world is when the callback runs. Above and below the
+    /// world it's `minecraft:void_air`, as in vanilla. Returns `out_of_region` for another world or
+    /// a position outside the calling region, `not_found` where its chunk isn't fully loaded, and
+    /// `unsupported` in other calls.
     fn block_get(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, out: mut u32) -> i32 {
         return STATUS_UNSUPPORTED
     }
@@ -4339,12 +4694,12 @@ pub interface HostV1 {
         return STATUS_UNSUPPORTED
     }
 
-    /// Every block state in a box, in one call. Served in `mob_ai` calls and custom blocks' and
-    /// entities' callbacks, each block as `block_get` reads it. A box holds at most 4,096 blocks,
-    /// such as a 16 by 16 by 16 cube; a bigger one, or one with a side the wrong way round, returns
-    /// `bad_argument`. Returns `out_of_region` for another world or where a chunk the box is in is
-    /// outside the calling region, `not_found`, with nothing read, where one isn't fully loaded,
-    /// and `unsupported` in other calls.
+    /// Every block state in a box, in one call. Served in `mob_ai` and `combat` calls and custom
+    /// blocks' and entities' callbacks, each block as `block_get` reads it. A box holds at most
+    /// 4,096 blocks, such as a 16 by 16 by 16 cube; a bigger one, or one with a side the wrong way
+    /// round, returns `bad_argument`. Returns `out_of_region` for another world or where a chunk
+    /// the box is in is outside the calling region, `not_found`, with nothing read, where one isn't
+    /// fully loaded, and `unsupported` in other calls.
     fn blocks_read(mut self, ctx: CtxToken, world: AbiHandle, box: BlockBox, out: mut List<u8>) -> i32 {
         return STATUS_UNSUPPORTED
     }
@@ -4575,13 +4930,14 @@ pub interface HostV1 {
     }
 
     /// Runs the next provider in the chain for the current operation: another plugin's wrap, a
-    /// replacement, or vanilla's. Once per operation.
+    /// replacement, or vanilla's. Once per operation, and in a `combat` op only where
+    /// `provider_call_vanilla` hasn't run.
     fn provider_call_next(mut self, ctx: CtxToken, provider: AbiHandle, input: List<u8>, out: mut List<u8>) -> i32 {
         return STATUS_UNSUPPORTED
     }
 
     /// Runs vanilla's implementation of the current operation, skipping the rest of the chain. Once
-    /// per operation.
+    /// per operation, and in a `combat` op only where `provider_call_next` hasn't run.
     fn provider_call_vanilla(mut self, ctx: CtxToken, provider: AbiHandle, input: List<u8>, out: mut List<u8>) -> i32 {
         return STATUS_UNSUPPORTED
     }
@@ -4991,6 +5347,14 @@ pub interface HostV1 {
     fn packet_intercept_for(mut self, ctx: CtxToken, subscription: AbiHandle, connection: u64, on: bool) -> i32 {
         return STATUS_UNSUPPORTED
     }
+
+    /// Limits one of this plugin's `combat` claims to some of the provider's ops. Its plugin isn't
+    /// called for the others, which run the rest of the chain as if it weren't there. Without it a
+    /// claim covers every op. Another provider's claim returns `unsupported`, and one that isn't
+    /// this plugin's returns `stale_handle`.
+    fn provider_claim_ops(mut self, ctx: CtxToken, provider: AbiHandle, ops: u32) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
 }
 
 fn wire_bool(v: u64) -> bool? {
@@ -5225,6 +5589,7 @@ pub fn dispatch(host: mut dyn HostV1, mem: mut dyn Memory, id: u32, ctx: CtxToke
         158 => call_path_malus_set(mut host, mem, ctx, args),
         159 => call_path_block_type_set(mut host, ctx, args),
         160 => call_packet_intercept_for(mut host, ctx, args),
+        161 => call_provider_claim_ops(mut host, ctx, args),
         _ => STATUS_UNSUPPORTED,
     }
 }
@@ -7375,4 +7740,13 @@ fn call_packet_intercept_for(host: mut dyn HostV1, ctx: CtxToken, args: List<u64
     let connection = args[1]
     let on = wire_bool(args[2]) else return STATUS_BAD_ARGUMENT
     return host.packet_intercept_for(ctx, subscription, connection, on)
+}
+
+fn call_provider_claim_ops(host: mut dyn HostV1, ctx: CtxToken, args: List<u64>) -> i32 {
+    let provider = AbiHandle { raw: args[0] }
+    if not provider.is(HANDLE_PROVIDER) {
+        return STATUS_BAD_HANDLE
+    }
+    let ops = u32.wrap(args[1])
+    return host.provider_claim_ops(ctx, provider, ops)
 }

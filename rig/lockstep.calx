@@ -5,7 +5,7 @@ module rig.lockstep
 //
 //     calx rig/lockstep.calx [--bots 4] [--seconds 20] [--workers 8] [--sessions 2]
 //                            [--world DIR] [--server EXE] [--swarm EXE]
-//                            [--terrain | --mob-ai | --hooks | --virtual]
+//                            [--terrain | --mob-ai | --hooks | --virtual | --combat]
 //
 // The server is Calcite's release build, recording its inputs, in a new world of a fixed seed in
 // build/lockstep/<platform>/, with `chunk-workers` threads generating, reading and lighting chunks
@@ -50,6 +50,15 @@ module rig.lockstep
 // fake entities and a hologram and moves, retypes, renames, hides and remakes them as the bot
 // walks (CAL-2075). The replay runs the plugin again, and has to send each fake entity's packets
 // with the same network IDs on the same ticks.
+//
+// --combat runs three sessions with combat providers loaded instead, each in a new world on
+// `--workers` (CAL-2186), beside a mob AI wrap that hurts its own mob in about one `act` in 512,
+// so there are hits whatever the bots meet: a `*` wrap handing each op on with
+// `provider_call_next`, one handing it to vanilla with `provider_call_vanilla`, and a wrap and a
+// replacement on a few types, which leave the rest on worker threads. The replacement scales
+// vanilla's damage by a draw and reads the mobs around the one hit, from the tick's frame, and the
+// block under it, live. As with --mob-ai, the layers' lines are only read from the recording; none
+// may be disabled, and each has to have logged that it was called.
 
 import rig.runner.servers.{players_json}
 import std.cli.{cli}
@@ -81,6 +90,18 @@ const VANILLA_ID: str = "lockstep_vanilla"
 // 64, then the tick; else at random.
 const TICKED: str = " handed an act on in tick "
 const ACTED: str = " handed an act on: "
+
+// The combat check's plugins (CAL-2186), each built from COMBAT_LAYERS, which says what each does,
+// and what they log after their IDs: the hurter as it hurts its mob, the rest as they hand a hit's
+// op on.
+const HURTER_ID: str = "lockstep_hurter"
+const CNEXT_ID: str = "lockstep_cnext"
+const CVANILLA_ID: str = "lockstep_cvanilla"
+const COUTER_ID: str = "lockstep_couter"
+const CTYPES_ID: str = "lockstep_ctypes"
+const COMBAT_IDS: [str; 5] = [HURTER_ID, CNEXT_ID, CVANILLA_ID, COUTER_ID, CTYPES_ID]
+const HURT: str = " hurt its mob: "
+const HIT: str = " handed a hit on: "
 
 // The mob AI layers. Each wraps the goal-driven mob types a new overworld has most of, one by
 // one, as a wrap can't claim them all with `*`: `lockstep_outer` at priority 5 and
@@ -139,6 +160,123 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
     if tick % 64 == 0 { return abi.log(ctx, LOG_LEVEL_INFO, "{id} handed an act on in tick {tick}: {status}") }
     if draw % 512 != 0 { return 0 }
     return abi.log(ctx, LOG_LEVEL_INFO, "{id} handed an act on: {status}")
+}
+"#
+
+// The combat check's plugins. `lockstep_hurter` wraps the mob AI of the types LAYERS wraps, hands
+// each call on, and in about one `act` in 512, by a draw from the call's own random stream, has
+// its mob take 1 generic damage, unless that would leave it at 1 health or less, and logs whether
+// the damage was done. `lockstep_cnext` wraps every type's combat at priority 0 and hands each op
+// on; `lockstep_cvanilla` wraps it at -5 and hands each op to vanilla. `lockstep_couter` wraps a few
+// types at 5 and hands each op on, and `lockstep_ctypes` replaces those, hands each op to vanilla,
+// and scales the damage left by a half, one or one and a half, by a draw; both limit their claims
+// to the two ops a hit asks. Before it hands an op on, `lockstep_ctypes` reads the entities within
+// 4 blocks of the one hit and the block under it. Each passes on what comes back as its own output,
+// and logs each op it handed on, with what it read, so a session that called a layer at all has
+// its line. An op that couldn't be handed on gets no output, which the host answers with
+// vanilla's, so the host disables none.
+const COMBAT_LAYERS: str = #"
+import calcite.abi
+import calcite.{BlockBox, BlockPos, CALL_KIND_PROVIDER, ENTITY_SNAPSHOT_SIZE, EntitySnapshot, LOG_LEVEL_INFO, PROVIDER_COMBAT, PROVIDER_COMBAT_OP_DAMAGE, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, REGISTRY_DAMAGE_TYPE, STATUS_OK}
+import std.bytes.{f32_le, put_f32_le, u32_le}
+
+fn own_id(ctx: u64) -> String {
+    var out = List<u8>()
+    if abi.plugin_id(ctx, mut out) < 0 { return String() }
+    return String.from_utf8(out) ?? String()
+}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    let id = own_id(ctx)
+    var claim = 0u64
+    if id == "lockstep_hurter" {
+        let types = [
+            "minecraft:pig", "minecraft:cow", "minecraft:sheep", "minecraft:chicken", "minecraft:horse", "minecraft:donkey", "minecraft:rabbit",
+            "minecraft:wolf", "minecraft:fox", "minecraft:cat", "minecraft:ocelot", "minecraft:parrot", "minecraft:panda", "minecraft:llama",
+            "minecraft:polar_bear", "minecraft:turtle", "minecraft:bee", "minecraft:bat", "minecraft:squid", "minecraft:glow_squid", "minecraft:cod",
+            "minecraft:salmon", "minecraft:tropical_fish", "minecraft:pufferfish", "minecraft:dolphin", "minecraft:zombie", "minecraft:husk",
+            "minecraft:drowned", "minecraft:zombie_villager", "minecraft:skeleton", "minecraft:stray", "minecraft:creeper", "minecraft:spider",
+            "minecraft:enderman", "minecraft:witch", "minecraft:slime", "minecraft:silverfish",
+        ]
+        for t in types {
+            let status = abi.provider_claim(ctx, PROVIDER_MOB_AI, String(t), PROVIDER_MODE_WRAP, 0, mut claim)
+            if status != STATUS_OK { return status }
+        }
+        return STATUS_OK
+    }
+    if id == "lockstep_cnext" or id == "lockstep_cvanilla" {
+        let priority = if id == "lockstep_cvanilla" { -5 } else { 0 }
+        return abi.provider_claim(ctx, PROVIDER_COMBAT, String("*"), PROVIDER_MODE_WRAP, priority, mut claim)
+    }
+    let mode = if id == "lockstep_ctypes" { PROVIDER_MODE_REPLACE } else { PROVIDER_MODE_WRAP }
+    let priority = if id == "lockstep_couter" { 5 } else { 0 }
+    for t in ["minecraft:pig", "minecraft:cow", "minecraft:sheep", "minecraft:chicken", "minecraft:zombie", "minecraft:skeleton", "minecraft:creeper", "minecraft:spider"] {
+        let status = abi.provider_claim(ctx, PROVIDER_COMBAT, String(t), mode, priority, mut claim)
+        if status != STATUS_OK { return status }
+        let limited = abi.provider_claim_ops(ctx, claim, 5)
+        if limited != STATUS_OK { return limited }
+    }
+    return STATUS_OK
+}
+
+fn hurt(ctx: u64, target: u64, input: List<u8>, id: String) -> i32 {
+    var out = List<u8>()
+    if abi.provider_call_next(ctx, target, input, mut out) < 0 { return 0 }
+    if abi.invocation_output(ctx, out) != STATUS_OK { return -1 }
+    if u32_le(input, 0) != PROVIDER_MOB_AI_OP_ACT { return 0 }
+    var draw = 0u64
+    if abi.random_u64(ctx, mut draw) != STATUS_OK { return -1 }
+    let me = EntitySnapshot.read(input, 4)
+    if draw % 512 != 0 or me.health <= 2.0f32 { return 0 }
+    var generic = 0u64
+    if abi.id_resolve(ctx, REGISTRY_DAMAGE_TYPE, String("minecraft:generic"), mut generic) != STATUS_OK { return -1 }
+    let status = abi.entity_damage(ctx, me.entity, 1.0f32, generic, 0)
+    if status != STATUS_OK { return abi.log(ctx, LOG_LEVEL_INFO, "{id} couldn't damage its mob: {status}") }
+    return abi.log(ctx, LOG_LEVEL_INFO, "{id} hurt its mob: {status}")
+}
+
+fn hit(ctx: u64, target: u64, input: List<u8>, id: String) -> i32 {
+    let op = u32_le(input, 0)
+    let replaces = id == "lockstep_ctypes"
+    var read = String("-")
+    if replaces {
+        let me = EntitySnapshot.read(input, 4)
+        var world = 0u64
+        if abi.world_by_name(ctx, String("minecraft:overworld"), mut world) != STATUS_OK { return -1 }
+        let (x, y, z) = (i32.saturate(me.x.floor()), i32.saturate(me.y.floor()), i32.saturate(me.z.floor()))
+        let box = BlockBox { min_x: x - 4, min_y: y - 4, min_z: z - 4, max_x: x + 4, max_y: y + 4, max_z: z + 4 }
+        var found = List<u8>()
+        let near = abi.entities_in_box(ctx, world, box.encode(), mut found)
+        var state = 0u32
+        let block = abi.block_get(ctx, world, BlockPos { x: x, y: y - 1, z: z }.encode(), mut state)
+        read = "{near} {found.len() / ENTITY_SNAPSHOT_SIZE} {block} {state}"
+    }
+    var out = List<u8>()
+    let vanilla = replaces or id == "lockstep_cvanilla"
+    let status = if vanilla { abi.provider_call_vanilla(ctx, target, input, mut out) } else { abi.provider_call_next(ctx, target, input, mut out) }
+    if status < 0 { return 0 }
+    var draw = 0u64
+    if abi.random_u64(ctx, mut draw) != STATUS_OK { return -1 }
+    if replaces and op == PROVIDER_COMBAT_OP_DAMAGE and out.len() == 4 {
+        let k = draw % 3
+        let scale = if k == 0 { 0.5f32 } else if k == 1 { 1.0f32 } else { 1.5f32 }
+        let left = f32_le(out, 0) * scale
+        out = List<u8>()
+        put_f32_le(mut out, left)
+    }
+    if abi.invocation_output(ctx, out) != STATUS_OK { return -1 }
+    return abi.log(ctx, LOG_LEVEL_INFO, "{id} handed a hit on: {op} {status} {read}")
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
+    if kind != CALL_KIND_PROVIDER { return -1 }
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or input.len() < 4 + ENTITY_SNAPSHOT_SIZE { return -1 }
+    let id = own_id(ctx)
+    if id == "lockstep_hurter" { return hurt(ctx, target, input, id) }
+    return hit(ctx, target, input, id)
 }
 "#
 
@@ -479,11 +617,11 @@ fn made(dir: String) {
 }
 
 /// Puts a source plugin of each of `ids` in the world folder's plugins, built from `source`, with
-/// the SDK they build against, granted `capability`, the manifest's lines `extra` after its own,
-/// and makes the bots, `bots` of them, operators, so the host tells them when it disables one. A
-/// provider runs only as a source plugin the server builds itself, with --safe-only, not as a
-/// prebuilt library.
-fn plugin_world(world: String, bots: i64, ids: List<String>, source: str, capability: str = "providers", extra: str = "") {
+/// the SDK they build against, granted the capabilities `caps` lists, quoted, the manifest's lines
+/// `extra` after its own, and makes the bots, `bots` of them, operators, so the host tells them
+/// when it disables one. A provider runs only as a source plugin the server builds itself, with
+/// --safe-only, not as a prebuilt library.
+fn plugin_world(world: String, bots: i64, ids: List<String>, source: str, caps: str = "\"providers\"", extra: str = "") {
     let plugins = path.join(world, "plugins")
     let sdk = path.join(root(), "plugins/sdk")
     if let err(e) = copy_dir_all(sdk.copy(), path.join(plugins, "sdk")) {
@@ -493,10 +631,10 @@ fn plugin_world(world: String, bots: i64, ids: List<String>, source: str, capabi
     for id in ids {
         let folder = path.join(plugins, id)
         made(folder.copy())
-        put(path.join(folder, "plugin.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"{capability}\"]\n{extra}")
+        put(path.join(folder, "plugin.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [{caps}]\n{extra}")
         put(path.join(folder, "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")
         put(path.join(folder, "{id}.calx"), String(source))
-        grants.push_str("[plugins.{id}]\ngrant = [\"{capability}\"]\n")
+        grants.push_str("[plugins.{id}]\ngrant = [{caps}]\n")
     }
     put(path.join(plugins, "capabilities.toml"), grants)
     var names = List<String>()
@@ -572,7 +710,7 @@ fn settings(world: String, workers: i64, view: i64, port: i64, loaded: Loaded?) 
     // kick itself against vanilla.
     put(path.join(world, "server.properties"), "online-mode=false\nwhite-list=false\nserver-ip=127.0.0.1\nserver-port={port}\nmax-players=100\nview-distance={view}\nsimulation-distance={view}\nlevel-seed={SEED}\nallow-flight=true\nmotd=Calcite lockstep check\n")
     // Five faults in the session disable the terrain provider however slowly the bots get out to
-    // them. The mob AI layers keep the host's own limit, as none of theirs is meant. The
+    // them. The mob AI and combat layers keep the host's own limit, as none of theirs is meant. The
     // interceptions plugin has the most a tick allows, so a busy machine doesn't fault it out
     // before the bots have walked.
     var plugin = String()
@@ -649,27 +787,40 @@ fn plugin_lines(lines: List<String>) -> String {
     return named.join("\n")
 }
 
+/// What a combat check's layer logs as it shows it was called: its ID, then what it did
+/// (CAL-2186).
+fn said(id: String) -> String {
+    if id == HURTER_ID { return "{id}{HURT}" }
+    return "{id}{HIT}"
+}
+
 /// Whether a line of the server's is one a session checks for, or one saying why it failed: a
-/// player leaving, or joining, the host disabling a plugin (CAL-1696), a mob AI layer saying it was
-/// called (CAL-1800), the interceptions plugin's head turns, which come as bots see each other
-/// (CAL-2072), or any line naming the fake entity plugin (CAL-2075).
+/// player leaving, or joining, the host disabling a plugin (CAL-1696), a mob AI or combat layer
+/// saying it was called (CAL-1800, CAL-2186), the interceptions plugin's head turns, which come as
+/// bots see each other (CAL-2072), or any line naming the fake entity plugin (CAL-2075).
 fn checked(line: String) -> bool {
-    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED) or line.contains(TICKED) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD)
+    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD)
 }
 
 /// Keeps a line of the server's, so a failure can show the last of them, and every one a session
 /// checks for, so a bot that left early shows why (CAL-1958): all but the newest of those once the
 /// 200 kept are all such lines, which four bots never come near.
 fn keep(lines: mut List<String>, line: own String) {
-    // A mob AI layer says it was called again and again, so only the first of each layer's lines
-    // of each kind is kept (CAL-1800, CAL-2147).
+    // A mob AI or combat layer says it was called again and again, so only the first of each
+    // layer's lines of each kind is kept (CAL-1800, CAL-2147, CAL-2186).
+    var marks = List<String>()
     for id in [OUTER_ID, NEXT_ID, VANILLA_ID] {
         for kind in [TICKED, ACTED] {
-            let said = "{id}{kind}"
-            if line.contains(said) {
-                for l in lines {
-                    if l.contains(said) { return }
-                }
+            marks.push("{id}{kind}")
+        }
+    }
+    for id in COMBAT_IDS {
+        marks.push(said(String(id)))
+    }
+    for mark in marks {
+        if line.contains(mark) {
+            for l in lines {
+                if l.contains(mark) { return }
             }
         }
     }
@@ -869,6 +1020,10 @@ struct Args {
     hooks: bool = false
     /// Runs the sessions with a plugin loaded that shows the bots fake entities and holograms.
     virtual: bool = false
+    /// Runs the sessions with combat providers loaded beside a mob AI wrap that hurts its mobs: a
+    /// wrap of every type handing each op on, one handing it to vanilla, and a wrap and a
+    /// replacement of a few types.
+    combat: bool = false
 }
 
 /// Makes the world folder new, holding a copy of the saved world `--world` names, if it names one.
@@ -914,11 +1069,12 @@ pub fn main() {
         die("lockstep: there must be at least one session")
     }
     let world = path.join(build_dir(), "world")
-    if (args.terrain and args.mob_ai) or (args.hooks and (args.terrain or args.mob_ai)) {
-        die("lockstep: --terrain, --mob-ai and --hooks are separate checks; run them one at a time")
+    var modes = 0
+    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat] {
+        if on { modes += 1 }
     }
-    if args.virtual and (args.terrain or args.mob_ai or args.hooks) {
-        die("lockstep: --virtual is a check of its own; run it without --terrain, --mob-ai or --hooks")
+    if modes > 1 {
+        die("lockstep: --terrain, --mob-ai, --hooks, --virtual and --combat are separate checks; run them one at a time")
     }
     if args.terrain {
         let calx = find_calx()
@@ -949,7 +1105,7 @@ pub fn main() {
     if args.hooks {
         fresh(world.copy(), args)
         let loaded = Loaded { calx: find_calx(), ids: [String(HOOKS_ID)], terrain: false, hooks: true }
-        plugin_world(world.copy(), args.bots, loaded.ids, HOOKS, capability: "raw_packets", extra: "protocol = [778]\n")
+        plugin_world(world.copy(), args.bots, loaded.ids, HOOKS, caps: "\"raw_packets\"", extra: "protocol = [778]\n")
         check(server.copy(), swarm.copy(), world.copy(), args, 1, args.workers, VIEW, ci_role, some(loaded))
         println("same: packets a plugin rewrote and dropped replayed as recorded on {args.workers} chunk workers")
         return
@@ -963,6 +1119,20 @@ pub fn main() {
             check(server.copy(), swarm.copy(), world.copy(), args, session, args.workers, VIEW + 2 * (session - 1), ci_role, some(loaded))
         }
         println("same: one thread and many gave the same packets and lines with the bots shown fake entities")
+        return
+    }
+    if args.combat {
+        let calx = find_calx()
+        let runs: List<List<String>> = [[String(HURTER_ID), String(CNEXT_ID)], [String(HURTER_ID), String(CVANILLA_ID)], [String(HURTER_ID), String(COUTER_ID), String(CTYPES_ID)]]
+        var session: i64 = 0
+        for ids in runs {
+            session += 1
+            fresh(world.copy(), args)
+            let loaded = Loaded { calx: calx.copy(), ids: ids.copy(), terrain: false }
+            plugin_world(world.copy(), args.bots, loaded.ids, COMBAT_LAYERS, caps: "\"providers\", \"world_write\"")
+            check(server.copy(), swarm.copy(), world.copy(), args, session, args.workers, VIEW, ci_role, some(loaded))
+        }
+        println("same: combat wraps of every type handing each op on and handing it to vanilla, and a wrap and a replacement of a few types, replayed as recorded on {args.workers} chunk workers")
         return
     }
     fresh(world.copy(), args)
@@ -982,7 +1152,8 @@ pub fn main() {
 /// `loaded` has its server build them. A terrain session fails too unless the host disabled the
 /// provider with a bot online, in the recording, and in the replay on its own (CAL-1696). A mob AI
 /// session fails if the host disabled a layer, in either, or a layer never said it was called
-/// (CAL-1800). A hooks session fails unless the interceptions plugin turned a head and was never
+/// (CAL-1800). A combat session fails if the host disabled a layer, in either, or a layer never
+/// logged that it was called (CAL-2186). A hooks session fails unless the interceptions plugin turned a head and was never
 /// disabled, in either (CAL-2072). A virtual session fails unless the fake entity plugin
 /// loaded, showed every bot its fake entities, and wasn't disabled (CAL-2075).
 fn check(server: String, swarm: String, world: String, args: Args, session: i64, workers: i64, view: i64, ci_role: bool, loaded: Loaded?) {
@@ -997,6 +1168,10 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         virtual = l.virtual
         if not l.terrain and not l.hooks and not l.virtual { layers = l.ids.copy() }
         calx = some(l.calx.copy())
+    }
+    var combat = false
+    for id in layers {
+        if id == HURTER_ID { combat = true }
     }
     // A port of its own each session, which its replay listens on too (CAL-1235).
     let port = free_port()
@@ -1063,16 +1238,21 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
             die("lockstep: session {session}: the fake entity plugin showed {showed} of {started} bots their fake entities:\n{last(server_lines, 40)}")
         }
     }
-    // Each mob AI layer ran, handing calls on, and none was disabled (CAL-1800).
+    // Each mob AI or combat layer ran, and none was disabled (CAL-1800, CAL-2186).
+    let kind = if combat { "combat" } else { "mob AI" }
     for line in server_lines {
         if not layers.is_empty() and line.contains(DISABLED) {
-            die("lockstep: session {session}: the host disabled a mob AI layer:\n{line}\n{last(server_lines, 40)}")
+            die("lockstep: session {session}: the host disabled a {kind} layer:\n{line}\n{last(server_lines, 40)}")
         }
     }
     for id in layers {
+        let mark = if combat { said(id.copy()) } else { "{id}{TICKED}" }
         var acted = false
         for line in server_lines {
-            if line.contains("{id}{TICKED}") { acted = true }
+            if line.contains(mark) { acted = true }
+        }
+        if not acted and combat {
+            die("lockstep: session {session}: the combat layer {id} never logged \"{mark}\", so the session may not have called it:\n{last(server_lines, 40)}")
         }
         if not acted {
             die("lockstep: session {session}: the mob AI layer {id} never said it handed an act on in a tick a multiple of 64, so the session may not have called it:\n{last(server_lines, 40)}")
@@ -1102,7 +1282,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         ok(m) => f64.nearest(m.size) / 1048576.0,
         err(e) => die("lockstep: {e}"),
     }
-    let with = if terrain { String(" and the terrain provider") } else if hooks { String(" and the interceptions plugin") } else if virtual { String(" and the fake entity plugin") } else if layers.is_empty() { String() } else { " and the mob AI layers {layers.join(", ")}" }
+    let with = if terrain { String(" and the terrain provider") } else if hooks { String(" and the interceptions plugin") } else if virtual { String(" and the fake entity plugin") } else if layers.is_empty() { String() } else { " and the {kind} layers {layers.join(", ")}" }
     println("session {session}: recorded {path.file_name(log) ?? ""}, {size:.1} MiB, with {workers} chunk workers{with} and {args.bots} bots seeing {view} chunks in {recorded:.0} s")
     println("bots: {bots}")
     println("replayed on one thread in {replayed:.0} s:")
@@ -1137,7 +1317,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         die("lockstep: session {session}'s replay didn't disable the terrain provider itself")
     }
     if not layers.is_empty() and replay_disabled {
-        die("lockstep: session {session}'s replay disabled a mob AI layer")
+        die("lockstep: session {session}'s replay disabled a {kind} layer")
     }
     if hooks and replay_disabled {
         die("lockstep: session {session}'s replay disabled the interceptions plugin")

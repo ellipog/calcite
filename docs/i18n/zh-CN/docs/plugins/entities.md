@@ -28,7 +28,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-宿主通过 `player_entity` 找到玩家的实体，而生物只能在[生物 AI 提供者](providers.md#mob-ai)的调用中找到。在这些调用中，除了 `entity_snapshot`，还能用 `entities_in_box`；`act` 还能对自己的生物用 `entity_set_velocity`、`entity_damage`、`entity_heal`、`entity_add_effect` 和 `entity_remove_effect`。命令的调用中还能用 `entity_spawn`。其余实体调用都返回 `unsupported`。
+宿主通过 `player_entity` 找到玩家的实体，而生物只能在[生物 AI 提供者](providers.md#mob-ai)和[战斗提供者](providers.md#combat)的调用中找到，战斗提供者的调用按该节所述看到它们。在这些调用中，除了 `entity_snapshot`，还能用 `entities_in_box`；`act` 还能对自己的生物用 `entity_set_velocity`、`entity_damage`、`entity_heal`、`entity_add_effect` 和 `entity_remove_effect`。命令的调用中还能用 `entity_spawn`。其余实体调用都返回 `unsupported`。
 
 ## 快照 {#snapshots}
 
@@ -52,7 +52,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | 读取实体，如上所述。 | `stale_handle`、`out_of_region`。 |
-| `entities_in_box(world, box)` | 位置在某个 `BlockBox` 内的每个实体的快照，顺序固定：先是玩家，再是本游戏刻 `sense` 调用开始时的生物。只在生物 AI 调用中可用。 | 其他情况下返回 `unsupported`。 |
+| `entities_in_box(world, box)` | 位置在某个 `BlockBox` 内的每个实体的快照，顺序固定：先是玩家，再是本游戏刻 `sense` 调用开始时的生物；在战斗调用中按[战斗](providers.md#combat)所述。只在生物 AI 和战斗调用中可用。 | 其他情况下返回 `unsupported`。 |
 | `entity_spawn(world, kind, at, nbt)` | 在调用返回时生成一个原版或[自定义](#custom-entity-types)类型的实体，与 `/summon` 相同，并返回该实体。它在调用中按 `/summon` 的顺序取得 ID 和 UUID，末影龙的各个部位取得紧随其后的 ID 和 UUID。`/summon` 随之添加的坐骑或骑手（例如蜘蛛骑士的）在该调用的其他生成之后取得自己的 ID 和 UUID。`nbt` 是额外的实体 NBT，或为空。需要 `world_write`。只能在命令的调用中使用。出现故障的调用不会生成任何实体。 | 位置在其他世界或调用的区域之外时为 `out_of_region`；在全局命令的调用中为 `wrong_scope`；类型不能被召唤，或在和平难度下 `/summon` 会拒绝时为 `denied`；位置在世界之外，或 NBT 不是复合标签或含有 `Passengers` 时为 `bad_argument`；`nbt` 无法读取时为 `bad_layout`；在命令的调用之外为 `wrong_phase`。 |
 | `entity_remove(entity)` | 移除实体但不杀死它，因此它不会掉落任何东西。需要 `world_write`。 | `unsupported`。 |
 | `entity_teleport(entity, to)` | 将实体移动到某个 `Location`，如果目标位于另一个区域，则将实体移交给该区域。需要 `world_write`。 | `unsupported`。 |
