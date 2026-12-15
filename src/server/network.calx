@@ -78,7 +78,10 @@ import plugin.isolation.{Clocked}
 import plugin.stats.{NO_PLUGIN, PluginRow, PluginTick, SLOT_COMMAND, SLOT_MOB_ACT, SLOT_MOB_GOAL, SLOT_MOB_SENSE, SLOT_RPC, SLOT_SUGGEST, slot_name as plugin_slot_name}
 import plugin.rpc_methods.{RpcMethod, error_data as rpc_error_data}
 import plugin.services.{mix as seed_mix}
-import plugin.virtual.{Spec, VirtualOp, is_fake_id}
+import plugin.virtual.{Spec, VirtualOp, is_fake_id, object_handle}
+import plugin.virtual_dialog.{Dialog, action_path, wire_dialog}
+import plugin.abi_v1.{CALL_KIND_DIALOG}
+import protocol.common.{ServerboundCustomClickAction}
 import plugin.virtual_hud.{HudView}
 import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
 import server.fake_entities.{FakeEntities, ShownEntity}
@@ -812,6 +815,7 @@ struct Connection {
     // (CAL-2075).
     fake_entities: FakeEntities = FakeEntities {}
     virtual_camera: i32? = none
+    virtual_dialog: (u64, u64, Dialog)? = none
     virtual_borders: SortedMap<u64, ClientboundInitializeBorder> = SortedMap<u64, ClientboundInitializeBorder>()
     virtual_hud: SortedMap<u64, HudView> = SortedMap<u64, HudView>()
 }
@@ -5570,6 +5574,7 @@ pub struct Network {
     // Whether a connection may be shown a plugin's fake entity, so a server where none is looks
     // at none (CAL-2075).
     fake_entities_shown: bool = false
+    dialog_sequence: u64 = 0
     // How far the mobs riding each vehicle of the groups read together since the trackers were
     // last looked at are seen, by the vehicle's ID, `group_rider_ranges`, counted as it's added
     // before they are (CAL-742).
@@ -6809,6 +6814,9 @@ impl Network {
         self.close_screens_for_restart()
         for slot in 0..self.connections.len() {
             var con = self.connections[slot].take() else continue
+            if con.virtual_dialog.take() != none and con.outbound == State.Play {
+                self.send(mut con, ClientboundClearDialog {}, State.Play)
+            }
             if not in_world(con) and not con.closing and not con.gone {
                 if con.phase == Phase.Login or con.phase == Phase.Configuration {
                     let loc = if con.phase == Phase.Configuration { self.player_locale(con) } else { self.locale }
@@ -77251,6 +77259,7 @@ impl Network {
             } else if action == "show_dialog" {
                 let dialog = event.find("dialog") else continue
                 let holder = dialog_holder(dialog, self.world.registries)
+                con.virtual_dialog = none
                 self.send(mut con, ClientboundShowDialog { dialog: holder }, State.Play)
             }
         }
@@ -85032,7 +85041,10 @@ impl Network {
                 }
                 return true
             },
-            PlayIn.CustomClickAction(_) => return true,
+            PlayIn.CustomClickAction(reply) => {
+                self.answer_virtual_dialog(mut con, reply)
+                return true
+            },
             // `handleClientCommand` (D428): to respawn, a player who's dead, `PlayerList.respawn`,
             // once; their statistics, which come with statistics; and the game rules' values,
             // which a player under the game masters' level is warned for asking, and which come
@@ -102015,6 +102027,7 @@ impl Network {
         }
         for slot in who {
             var con = self.connections[slot].take() else continue
+            con.virtual_dialog = none
             if shown != none {
                 self.send(mut con, ClientboundShowDialog { dialog: holder.copy() }, State.Play)
             } else {
@@ -129591,7 +129604,9 @@ impl Network {
         for op in ops {
             match op {
                 VirtualOp.Show(id, who, spec) => {
-                    if let h = spec.hud {
+                    if let dialog = spec.dialog {
+                        self.change_virtual_dialog(id, some([who]), some(dialog.copy()), false)
+                    } else if let h = spec.hud {
                         self.set_hud(id, some([who]), some(h.display.copy()), false)
                     } else if let border = spec.border {
                         self.change_virtual_border(id, some([who]), some(border), false)
@@ -129602,6 +129617,7 @@ impl Network {
                     }
                 },
                 VirtualOp.Hide(id, who) => {
+                    self.change_virtual_dialog(id, some([who]), none, true)
                     self.change_virtual_border(id, some([who]), none, true)
                     self.set_hud(id, some([who]), none, true)
                     self.hide_fakes(id, some([who]))
@@ -129611,7 +129627,9 @@ impl Network {
                 // connection that shows it, whoever the table counts as its viewers: a player back
                 // before their old session's quit settles isn't one.
                 VirtualOp.Change(id, spec, viewers) => {
-                    if let h = spec.hud {
+                    if let dialog = spec.dialog {
+                        self.change_virtual_dialog(id, some(viewers.copy()), some(dialog.copy()), true)
+                    } else if let h = spec.hud {
                         self.set_hud(id, some(viewers.copy()), some(h.display.copy()), true)
                     } else if let border = spec.border {
                         self.change_virtual_border(id, some(viewers.copy()), some(border), true)
@@ -129622,6 +129640,7 @@ impl Network {
                     }
                 },
                 VirtualOp.Gone(id, _) => {
+                    self.change_virtual_dialog(id, none, none, true)
                     self.change_virtual_border(id, none, none, true)
                     self.set_hud(id, none, none, true)
                     self.hide_fakes(id, none)
@@ -129640,6 +129659,64 @@ impl Network {
             self.connections[slot] = some(con)
         }
         self.fake_entities_shown = any
+    }
+
+    fn change_virtual_dialog(mut self, id: u64, viewers: List<Uuid>?, dialog: Dialog?, shown_only: bool) {
+        for slot in 0..self.connections.len() {
+            let sees = if let c = self.connections[slot] {
+                let current = if let (object, _, _) = c.virtual_dialog { object == id } else { false }
+                in_world(c) and c.outbound == State.Play and not c.gone and not c.closing and (not shown_only or current) and (if let v = viewers { viewer_of(c, v) } else { true })
+            } else { false }
+            if not sees { continue }
+            var con = self.connections[slot].take() else continue
+            if let d = dialog {
+                self.dialog_sequence += 1
+                let sequence = self.dialog_sequence
+                let holder = dialog_holder(wire_dialog(d, id, sequence), self.world.registries)
+                con.virtual_dialog = some((id, sequence, d.copy()))
+                self.send(mut con, ClientboundShowDialog { dialog: holder }, State.Play)
+            } else {
+                con.virtual_dialog = none
+                self.send(mut con, ClientboundClearDialog {}, State.Play)
+            }
+            self.connections[slot] = some(con)
+        }
+    }
+
+    fn answer_virtual_dialog(mut self, con: mut Connection, reply: ServerboundCustomClickAction) {
+        if reply.action.namespace != "calcite" { return }
+        let (id, seq, dialog) = con.virtual_dialog.copy() else return
+        var fields = LinkedMap<String, PluginTag>()
+        if dialog.fields.is_empty() {
+            if reply.payload.tag != none { return }
+        } else {
+            let Tag.Compound(given) = reply.payload.tag else return
+            if given.len() != dialog.fields.len() { return }
+            for (key, _) in dialog.fields {
+                let Tag.Str(value) = given.find(key.copy()) else return
+                if units_of(value).len() > 32 { return }
+                fields.insert(key.copy(), PluginTag.String(value.copy()))
+            }
+        }
+        for index in 0..dialog.buttons.len() {
+            if reply.action.path != action_path(id, seq, index) { continue }
+            let player = plugin_player(con)
+            let who = player_id(con)
+            let owner = (if let host = self.driver.value { host.host.dialog_owner(id, who) } else { none }) else return
+            con.virtual_dialog = none
+            var values = LinkedMap<String, PluginTag>()
+            values.insert("player", PluginTag.Long(i64.wrap(player)))
+            values.insert("button", PluginTag.Int(i32.wrap(index)))
+            values.insert("fields", PluginTag.Compound(fields))
+            var input = List<u8>()
+            encode_plugin_tag(PluginTag.Compound(values), mut input)
+            if let d = mut self.driver.value {
+                d.host.client = player
+                _ = d.host.call(owner, "dialog", SCOPE_GLOBAL, PluginBudget.Client, CALL_KIND_DIALOG, object_handle(id).raw, input)
+                d.host.client = 0
+            }
+            return
+        }
     }
 
     fn change_virtual_border(mut self, id: u64, viewers: List<Uuid>?, border: ClientboundInitializeBorder?, shown_only: bool) {
