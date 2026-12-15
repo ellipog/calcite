@@ -34,7 +34,8 @@ import nbt.pretty.{pretty, pretty_plain as pretty_plain_nbt}
 import nbt.tag.{Accounter, Tag, flight_duration, merge_compound, read_any}
 import server.game_tests.{GameTests, NONE, TestBatch, TestBlock, TestDef, TestGrid, TestRun, environment_name, rotated, start_corner, structure_box, structure_pos, test_def, turned_about}
 import protocol.chat.{ChatSession, ChatTypeBound, ClientboundDisguisedChat, ClientboundPlayerChat, FilterMask, MessageSignature, PackedSignature, ServerboundChat, ServerboundChatCommandSigned, SignedBody}
-import protocol.codec.{Decoder, preframe_plain}
+import protocol.codec.{Decoder, preframe_body, preframe_compressed, preframe_plain}
+import protocol.compression.{DeflatedTail, compress_spliced, deflate_tail}
 import protocol.common.{ChatVisibility, ClientInformation, ClientboundClearDialog, ClientboundCustomPayload, ServerboundCustomPayload, ClientboundDisconnect, ClientboundShowDialog, ClientboundStoreCookie, ClientboundTransfer, DialogHolder, HumanoidArm, ClientboundKeepAlive, ClientboundPostEffects, ClientboundResourcePackPop, ClientboundResourcePackPush, ResourcePackAction, ServerboundKeepAlive}
 import protocol.configuration.{ClientboundCodeOfConduct, ClientboundFinishConfiguration, ConfigurationIn}
 import protocol.handshake.{ClientIntent, ClientIntention, ConnectionDetails, HandshakeIn}
@@ -664,6 +665,31 @@ struct Mining {
 }
 
 struct Connection {
+    // Whether its listener's been told it's gone, `onDisconnect`, as vanilla's connection keeps
+    // `disconnectionHandled`: the player's out of the world, and it waits only for its `Closed`
+    // event. One the server closed is handled in the tick's connections after, as vanilla's
+    // `handleDisconnection` waits for its channel to close (D445).
+    handled: bool = false
+    // Whether its player's out of the player list already, as a management client's kick takes
+    // them out before it disconnects them: they're out of the world, and wait only to be told
+    // they're gone (CAL-509).
+    listed_out: bool = false
+    phase: Phase
+    // Whether the client closed it, which the tick's connections find, as vanilla's
+    // `ServerConnectionListener.tick` finds a connection that isn't connected and hands it to its
+    // listener's `onDisconnect`: till then the player's still in the world, and is sent nothing
+    // (CAL-151).
+    gone: bool = false
+    // Whether the server has closed it, and waits for its `Closed` event.
+    closing: bool
+    listed: bool
+    // The state of what the server sends, which is play's once configuration is done.
+    outbound: State
+    // What a hot restart carries of it: the boss bars its client shows, and, as a new process
+    // adopts it, the join run without a word to the client (CAL-909).
+    carried: Carried = Carried()
+    // In play: the player in the world.
+    player: Player
     command_access: CommandAccess? = none
     command_sync: Resync? = none
     command_grants: Set<String> = Set<String>()
@@ -671,8 +697,6 @@ struct Connection {
     codec: Decoder
     // What it's to send, and whether it's on the list of connections to flush.
     out: Outbox
-    listed: bool
-    phase: Phase
     // Whether anything has arrived yet, since only the first read can be an old ping.
     started: bool
     status_requested: bool
@@ -683,8 +707,6 @@ struct Connection {
     // How many connections the server accepted before it, as its place in
     // `ServerConnectionListener`'s list (CAL-302).
     accepted: u64 = 0
-    // Whether the server has closed it, and waits for its `Closed` event.
-    closing: bool
     // The address the connection is from, and as vanilla logs it, such as `/127.0.0.1:50412`,
     // or `IP hidden`.
     peer: Address?
@@ -700,9 +722,6 @@ struct Connection {
     transferred: bool
     // What a restart by transfer keeps of it (CAL-910).
     rejoin: Rejoin = Rejoin()
-    // What a hot restart carries of it: the boss bars its client shows, and, as a new process
-    // adopts it, the join run without a word to the client (CAL-909).
-    carried: Carried = Carried()
     // X25519 key exchange state for online login (26.4).
     login_salt: i64 = 0
     login_server_key: X25519Key? = none
@@ -741,14 +760,10 @@ struct Connection {
     // on it sends no keep-alive, and times the client out 15 seconds after, `checkIfClosed`
     // (CAL-1151). Play's listener is a new one, which isn't closed.
     closed_at: i64? = none
-    // The state of what the server sends, which is play's once configuration is done.
-    outbound: State
     // The last packet sent it and the last it sent, each its state and ID, -1 for none, which a
     // client's close is logged with, as nothing else says why it went (#10).
     last_sent: (State, i32) = (State.Handshake, -1)
     last_received: (State, i32) = (State.Handshake, -1)
-    // In play: the player in the world.
-    player: Player
     // The ticks it's had, the packets it was handled since its last second, and their average
     // a second, as vanilla's `Connection` counts them for `rate-limit`.
     ticks: i32 = 0
@@ -760,22 +775,8 @@ struct Connection {
     // isn't read until it's run, as vanilla's `ProtocolSwapHandler` stops reading till the play
     // protocol is set up (CAL-150).
     held: bool = false
-    // Whether the client closed it, which the tick's connections find, as vanilla's
-    // `ServerConnectionListener.tick` finds a connection that isn't connected and hands it to its
-    // listener's `onDisconnect`: till then the player's still in the world, and is sent nothing
-    // (CAL-151).
-    gone: bool = false
     // Raw wire bytes read from this connection so far, for loopback test synchronization.
     bytes_in: u64 = 0
-    // Whether its listener's been told it's gone, `onDisconnect`, as vanilla's connection keeps
-    // `disconnectionHandled`: the player's out of the world, and it waits only for its `Closed`
-    // event. One the server closed is handled in the tick's connections after, as vanilla's
-    // `handleDisconnection` waits for its channel to close (D445).
-    handled: bool = false
-    // Whether its player's out of the player list already, as a management client's kick takes
-    // them out before it disconnects them: they're out of the world, and wait only to be told
-    // they're gone (CAL-509).
-    listed_out: bool = false
     // With `rig-gate`, the time packets and chunk batches' ends it's been sent in play, and how
     // many its client's said it's read, `calcite:ack/N`, which the next tick waits for (CAL-539,
     // CAL-501).
@@ -1443,6 +1444,20 @@ fn player_event(key: own String, value: i64) -> List<u8> {
 }
 
 struct Player {
+    entity_id: i32 = 0
+    // The dimension they're in, by its place in the world's (CAL-69), and when they came into
+    // its level, which orders its players as `ServerLevel.players()` has them (D314).
+    dim: usize = 0
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    // The chunk the player's view is around, and how many chunks it reaches.
+    center_x: i32 = 0
+    center_z: i32 = 0
+    view: i32 = 0
+    // Their game mode and the one before it, as `ServerPlayerGameMode` keeps them, and what they
+    // may do, as their `Abilities` (D239).
+    mode: GameType = GameType.Survival
     // A refused placement still runs vanilla's play disconnect, but has no plugin session to quit.
     join_refused: bool = false
     join_sent: bool = false
@@ -1455,7 +1470,6 @@ struct Player {
     plugin_entity: u64 = 0
     rank: Rank? = none
     session_level: (usize, i32)? = none
-    entity_id: i32 = 0
     // The debug views they asked for, by their IDs in `debug_subscription`,
     // `requestDebugSubscriptions`, which only an op is sent.
     debug_subscriptions: List<i32> = List<i32>()
@@ -1464,9 +1478,6 @@ struct Player {
     scale: f32 = 1.0f32
     // What they ride, by its entity ID, `getVehicle` (CAL-179).
     vehicle: i32? = none
-    x: f64 = 0.0
-    y: f64 = 0.0
-    z: f64 = 0.0
     y_rot: f32 = 0.0
     x_rot: f32 = 0.0
     // The ticks the listener has run, as its `tickCount`, which go on as they respawn.
@@ -1530,10 +1541,6 @@ struct Player {
     // but kept where another's went, `gone_hooks`, as vanilla's link keeps the removed hook
     // (CAL-1363).
     fishing: i32? = none
-    // The chunk the player's view is around, and how many chunks it reaches.
-    center_x: i32 = 0
-    center_z: i32 = 0
-    view: i32 = 0
     // The section the player's tickets were last put in, `lastSectionPos`.
     section_x: i32 = 0
     section_y: i32 = 0
@@ -1572,18 +1579,12 @@ struct Player {
     // Their data as it was read as they joined, which their saves keep what Calcite doesn't know
     // of in, or `none` for a player new to the world.
     data: JavaHashMap<String, Tag>? = none
-    // Their game mode and the one before it, as `ServerPlayerGameMode` keeps them, and what they
-    // may do, as their `Abilities` (D239).
-    mode: GameType = GameType.Survival
     previous_mode: GameType? = none
     abilities: Abilities = Abilities()
     // Their permission level, from ops.json as they joined, and when they joined, which orders
     // the players as vanilla's player list does.
     level: i32 = 0
     joined: u64 = 0
-    // The dimension they're in, by its place in the world's (CAL-69), and when they came into
-    // its level, which orders its players as `ServerLevel.players()` has them (D314).
-    dim: usize = 0
     uuid: (i64, i64)? = none
     entered: u64 = 0
     // The hotbar slot they hold, and the inventory menu's state, which goes up each time its
@@ -4506,6 +4507,8 @@ pub struct Network {
     plugin_hosts: u64 = 0
     permission_paths: Paths? = none
     plugin_commands: Merged? = none
+    commands_cache: List<(i32, u32, Shared<List<u8>>)> = []
+    command_fanout_cache: List<(i32, u32, i32, Shared<List<u8>>, List<u8>)> = []
     command_version: u64 = 0
     permission_cursor: usize = 0
     permission_restore: usize = 0
@@ -4517,6 +4520,8 @@ pub struct Network {
     link: Link
     connections: List<Connection?>
     entity_slot: Map<i32, usize> = Map<i32, usize>()
+    // Direct O(1) lookup for small player entity IDs (`0 <= id < 8192`), storing `slot + 1` (0 = absent).
+    entity_slot_fast: List<usize> = List<usize>()
     cond_reqs_epoch: i64 = -1
     cond_reqs_cache: Map<String, CondReqs> = Map<String, CondReqs>()
     status: StatusInfo
@@ -5501,10 +5506,14 @@ enum Swept {
 /// being run without a word to the client, with what it would have been sent, and the keep-alive
 /// the client may yet answer from before the restart.
 struct Carried {
+    // In the new process, whether it's been asked back to configuration, as what the client was
+    // told at login changed, and hasn't said it's gone yet: out of the world meanwhile, and what
+    // it sends but that dropped.
+    reconfiguring: bool = false
+    adopting: bool = false
     record_plain: bool = false
     bars: List<Uuid> = List<Uuid>()
     entity_id: i32? = none
-    adopting: bool = false
     captured: List<List<u8>> = List<List<u8>>()
     challenge: i64? = none
     // The chunks the client had at the restart, which this process sends no more as it loads them:
@@ -5522,10 +5531,6 @@ struct Carried {
     // In the old process, whether the connection was handed over, which closes if the new process
     // fails after it took the players, whose streams went on there.
     handed: bool = false
-    // In the new process, whether it's been asked back to configuration, as what the client was
-    // told at login changed, and hasn't said it's gone yet: out of the world meanwhile, and what
-    // it sends but that dropped.
-    reconfiguring: bool = false
     // Whether secure chat was said to be enforced as the client logged in, which a carried
     // connection keeps, `secure`, whatever this process would say now.
     told_secure: bool = false
@@ -22246,6 +22251,8 @@ impl Network {
         self.permission_paths = none
         self.permission_restore = self.connections.len()
         self.plugin_commands = none
+        self.commands_cache.clear()
+        self.command_fanout_cache.clear()
         if version != 0 {
             let registry = self.driver.value!.host.registered_commands()!
             self.plugin_commands = some(registry.merge(full_tree_for(self.world_features())))
@@ -22308,8 +22315,44 @@ impl Network {
                 con.command_sync = none
                 con.command_grants.clear()
                 con.command_access = none
-                let commands = tree(level, self.world_features())
-                self.send(mut con, commands, State.Play)
+                let features = self.world_features()
+                if self.dry != none {
+                    let commands = tree(level, features)
+                    self.send(mut con, commands, State.Play)
+                } else {
+                    let registries = self.world.registries.copy()
+                    let bytes = cached_commands_packet(mut self.commands_cache, level, features, registries)
+                    let packet = bytes.value.copy()
+                    var fan = self.fanout_of(packet)
+                    if not self.sending.contain_test and fan.threshold >= 0 {
+                        for (cached_level, cached_features, cached_threshold, compressed, framed) in self.command_fanout_cache {
+                            if cached_level == level and cached_features == features and cached_threshold == fan.threshold {
+                                fan.compressed = some(compressed.copy())
+                                fan.framed = some(framed.copy())
+                                break
+                            }
+                        }
+                    }
+                    if self.sending.contain_test {
+                        self.send_bytes(mut con, packet.copy())
+                    } else {
+                        self.send_fanout_con(mut con, mut fan, packet)
+                    }
+                    if let compressed = fan.compressed {
+                        if let framed = fan.framed {
+                            var found = false
+                            for (cached_level, cached_features, cached_threshold, _, _) in self.command_fanout_cache {
+                                if cached_level == level and cached_features == features and cached_threshold == fan.threshold {
+                                    found = true
+                                    break
+                                }
+                            }
+                            if not found {
+                                self.command_fanout_cache.push((level, features, fan.threshold, compressed.copy(), framed.copy()))
+                            }
+                        }
+                    }
+                }
             }
             return
         }
@@ -24368,8 +24411,28 @@ impl Network {
                 self.configuration.ensure_full(r.value)
             }
         }
+        let threshold = self.settings.compression_threshold
+        let can_fast = self.dry == none and not self.sending.contain_test and threshold >= 0 and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored()
+        if can_fast {
+            self.configuration.ensure_compressed(known, threshold)
+        }
+        let link_live = not self.link.recording() and not self.link.replaying()
         let n = if known { self.configuration.synced.len() } else { self.configuration.full.len() }
         for i in 0..n {
+            if can_fast {
+                if let body = self.configuration.compressed_at(known, i, threshold) {
+                    let pid = if known { leading_varint(self.configuration.synced[i]) } else { leading_varint(self.configuration.full[i]) }
+                    if not link_live {
+                        let raw = if known { self.configuration.synced[i].copy() } else { self.configuration.full[i].copy() }
+                        self.link.sent(con.conn, raw)
+                    }
+                    con.last_sent = (con.outbound, pid)
+                    con.out.shared_compressed(body, threshold)
+                    Network.gate_records(mut con)
+                    self.list(mut con)
+                    continue
+                }
+            }
             let p = if known { self.configuration.synced[i].copy() } else { self.configuration.full[i].copy() }
             self.send_bytes(mut con, p)
         }
@@ -24472,7 +24535,7 @@ impl Network {
         }
         kept.update(mode)
         self.joins += 1
-        self.entity_slot.insert(id, con.conn.slot())
+        self.set_entity_slot(id, con.conn.slot())
         con.player = Player { entity_id: id, x: con.prepare.x, y: con.prepare.y, z: con.prepare.z, y_rot: y_rot, x_rot: x_rot, last_seen: LastSeenValidator.new(), chat_spam: chat_spam, command_spam: command_spam, data: saved_data, mode: mode, previous_mode: previous, abilities: kept, level: self.access.level(profile.id), joined: self.joins, sender: ChunkSender.with_rate(self.world.settings.chunk_send_cap, self.world.settings.chunk_send_multiplier, self.world.settings.chunk_send_boost).in_batches(self.world.settings.chunk_send_batches), dim: con.prepare.dim, selected: selected, inventory: inventory, ender: ender, attributes: attributes, worn: unworn(), entity_data: player_data(), random: some(random) }
         if let items = self.items {
             con.player.pending_returns = saved_returns(con.player.data, items)
@@ -60053,12 +60116,14 @@ impl Network {
     fn fanout_of(self, packet: List<u8>) -> Fanout {
         let pid = leading_varint(packet)
         let is_boss = pid == ClientboundBossEvent.id(State.Play)
+        let is_gate_transition = pid == ClientboundStartConfiguration.id(State.Play)
         let is_bad = unwritable(packet) != none
         let global_slow = not self.rider_pending.is_empty() or is_bad or self.world.settings.rig_gate or filter_metadata(self.packet_items, State.Play, pid)
         let link_live = not self.link.recording() and not self.link.replaying()
+        let hooks_active = self.net_hooks.active()
         let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
         let framed = if not global_slow and not self.sending.contain_test { preframe_plain(packet, threshold) } else { none }
-        return Fanout { pid: pid, is_boss: is_boss, global_slow: global_slow, link_live: link_live, threshold: threshold, framed: framed, shared: none }
+        return Fanout { pid: pid, is_boss: is_boss, is_gate_transition: is_gate_transition, global_slow: global_slow, link_live: link_live, hooks_active: hooks_active, threshold: threshold, framed: framed, compressed: none, shared: none }
     }
 
     fn send_fanout_slot(mut self, slot: usize, fan: mut Fanout, packet: List<u8>) {
@@ -60088,7 +60153,7 @@ impl Network {
                     return
                 }
                 // So are fake blocks, laid over in `send_bytes` (CAL-2074).
-                if do_slow or con.carried.adopting or con.player.stats.has_scored() or (con.outbound == State.Play and fan.is_boss) or faked_packet(con, fan.pid) {
+                if do_slow or (fan.hooks_active and mapped(con.hooks, self.net_hooks)) or con.carried.adopting or con.player.stats.has_scored() or (con.outbound == State.Play and fan.is_boss) or faked_packet(con, fan.pid) {
                     do_slow = true
                 } else if only_view and fan.view == VIEW_SKIPPED {
                     // A packet such a client isn't sent at all.
@@ -60136,8 +60201,20 @@ impl Network {
                     }
                     con.last_sent = (con.outbound, fan.pid)
                     var pushed = false
+                    if fan.framed == none and fan.compressed == none and not self.sending.contain_test and fan.threshold >= 0 and packet.len() >= usize.wrap(fan.threshold) {
+                        if let (wire, body) = preframe_compressed(packet, fan.threshold) {
+                            fan.framed = some(wire)
+                            fan.compressed = some(Shared(body))
+                        }
+                    }
                     if let f = fan.framed {
-                        pushed = con.out.push_preframed(f, packet.len(), fan.threshold)
+                        pushed = con.out.push_preframed_wire(f, fan.threshold)
+                    }
+                    if not pushed {
+                        if let c = fan.compressed {
+                            con.out.shared_compressed(c.copy(), fan.threshold)
+                            pushed = true
+                        }
                     }
                     if not pushed {
                         if fan.shared == none {
@@ -60147,7 +60224,9 @@ impl Network {
                             con.out.shared_packet(s.copy())
                         }
                     }
-                    Network.gate_records(mut con)
+                    if fan.is_gate_transition or con.outbound != State.Play {
+                        Network.gate_records(mut con)
+                    }
                     if not con.listed {
                         con.listed = true
                         list_conn = some(con.conn)
@@ -60311,6 +60390,51 @@ impl Network {
             return
         }
         var fan = self.fanout_of(packet)
+        if self.dry == none and not fan.global_slow and fan.link_live and not fan.hooks_active and not fan.is_boss and not fan.is_gate_transition {
+            if let f = fan.framed.take() {
+                let threshold = fan.threshold
+                let pid = fan.pid
+                let n = tr.seen_by.len()
+                let conns_len = self.connections.len()
+                var fallbacks = List<i32>()
+                for i in 0..n {
+                    let id = tr.seen_by[i]
+                    let cached = tr.seen_slots[i]
+                    var handled = false
+                    var list_conn: Conn? = none
+                    if cached < conns_len {
+                        if let c = mut self.connections[cached] {
+                            if c.player.entity_id == id and in_world(c) {
+                                if c.gone or c.closing {
+                                    handled = true
+                                } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play {
+                                    c.last_sent = (State.Play, pid)
+                                    if c.out.push_preframed_wire(f, threshold) {
+                                        if not c.listed {
+                                            c.listed = true
+                                            list_conn = some(c.conn)
+                                        }
+                                        handled = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let fc = list_conn {
+                        self.to_flush.push(fc)
+                    }
+                    if not handled {
+                        fallbacks.push(id)
+                    }
+                }
+                fan.framed = some(f)
+                for id in fallbacks {
+                    let slot = self.slot_of_entity(id) else continue
+                    self.send_fanout_slot(slot, mut fan, packet)
+                }
+                return
+            }
+        }
         for i in 0..tr.seen_by.len() {
             let id = tr.seen_by[i]
             let cached = tr.seen_slots[i]
@@ -60329,6 +60453,58 @@ impl Network {
             return
         }
         var fan = self.fanout_of(packet)
+        if self.dry == none and not fan.global_slow and fan.link_live and not fan.hooks_active and not fan.is_boss and not fan.is_gate_transition {
+            if let f = fan.framed.take() {
+                let threshold = fan.threshold
+                let pid = fan.pid
+                let fast_len = self.entity_slot_fast.len()
+                let conns_len = self.connections.len()
+                var fallbacks = List<i32>()
+                for p in seen {
+                    var handled = false
+                    var list_conn: Conn? = none
+                    if p >= 0 {
+                        let idx = usize.wrap(p)
+                        if idx < fast_len {
+                            let s1 = self.entity_slot_fast[idx]
+                            if s1 > 0usize {
+                                let slot = s1 - 1usize
+                                if slot < conns_len {
+                                    if let c = mut self.connections[slot] {
+                                        if c.player.entity_id == p and in_world(c) {
+                                            if c.gone or c.closing {
+                                                handled = true
+                                            } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play and not faked_packet(c, pid) {
+                                                c.last_sent = (State.Play, pid)
+                                                if c.out.push_preframed_wire(f, threshold) {
+                                                    if not c.listed {
+                                                        c.listed = true
+                                                        list_conn = some(c.conn)
+                                                    }
+                                                    handled = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let fc = list_conn {
+                        self.to_flush.push(fc)
+                    }
+                    if not handled {
+                        fallbacks.push(p)
+                    }
+                }
+                fan.framed = some(f)
+                for p in fallbacks {
+                    let slot = self.slot_of_entity(p) else continue
+                    self.send_fanout_slot(slot, mut fan, packet)
+                }
+                return
+            }
+        }
         for p in seen {
             let slot = self.slot_of_entity(p) else continue
             self.send_fanout_slot(slot, mut fan, packet)
@@ -60345,8 +60521,24 @@ impl Network {
             }
             con.last_sent = (con.outbound, fan.pid)
             var pushed = false
+            if fan.framed == none and fan.compressed == none and not self.sending.contain_test and fan.threshold >= 0 and packet.len() >= usize.wrap(fan.threshold) {
+                if let (wire, body) = preframe_compressed(packet, fan.threshold) {
+                    fan.framed = some(wire)
+                    fan.compressed = some(Shared(body))
+                }
+            }
             if let f = fan.framed {
-                pushed = con.out.push_preframed(f, packet.len(), fan.threshold)
+                if fan.compressed != none {
+                    pushed = con.out.push_preframed_wire(f, fan.threshold)
+                } else {
+                    pushed = con.out.push_preframed(f, packet.len(), fan.threshold)
+                }
+            }
+            if not pushed {
+                if let c = fan.compressed {
+                    con.out.shared_compressed(c.copy(), fan.threshold)
+                    pushed = true
+                }
             }
             if not pushed {
                 if fan.shared == none {
@@ -60374,6 +60566,73 @@ impl Network {
 
     fn send_to_seen_with_fanout(mut self, seen: List<i32>, fan: mut Fanout, packet: List<u8>, con: mut Connection) {
         let me = con.player.entity_id
+        if self.dry == none and not fan.global_slow and fan.link_live and not fan.hooks_active and not fan.is_boss and not fan.is_gate_transition {
+            if let f = fan.framed.take() {
+                let threshold = fan.threshold
+                let pid = fan.pid
+                let fast_len = self.entity_slot_fast.len()
+                let conns_len = self.connections.len()
+                var fallbacks = List<i32>()
+                for p in seen {
+                    if p == me {
+                        if not con.gone and not con.closing and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play {
+                            con.last_sent = (State.Play, pid)
+                            if con.out.push_preframed_wire(f, threshold) {
+                                self.list(mut con)
+                                continue
+                            }
+                        }
+                        fallbacks.push(p)
+                        continue
+                    }
+                    var handled = false
+                    var list_conn: Conn? = none
+                    if p >= 0 {
+                        let idx = usize.wrap(p)
+                        if idx < fast_len {
+                            let s1 = self.entity_slot_fast[idx]
+                            if s1 > 0usize {
+                                let slot = s1 - 1usize
+                                if slot < conns_len {
+                                    if let c = mut self.connections[slot] {
+                                        if c.player.entity_id == p and in_world(c) {
+                                            if c.gone or c.closing {
+                                                handled = true
+                                            } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play {
+                                                c.last_sent = (State.Play, pid)
+                                                if c.out.push_preframed_wire(f, threshold) {
+                                                    if not c.listed {
+                                                        c.listed = true
+                                                        list_conn = some(c.conn)
+                                                    }
+                                                    handled = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let fc = list_conn {
+                        self.to_flush.push(fc)
+                    }
+                    if not handled {
+                        fallbacks.push(p)
+                    }
+                }
+                fan.framed = some(f)
+                for p in fallbacks {
+                    if p == me {
+                        self.send_fanout_con(mut con, mut fan, packet)
+                    } else {
+                        let slot = self.slot_of_entity(p) else continue
+                        self.send_fanout_slot(slot, mut fan, packet)
+                    }
+                }
+                return
+            }
+        }
         for p in seen {
             if p == me {
                 self.send_fanout_con(mut con, mut fan, packet)
@@ -60384,8 +60643,47 @@ impl Network {
         }
     }
 
+    fn set_entity_slot(mut self, id: i32, slot: usize) {
+        self.entity_slot.insert(id, slot)
+        if id >= 0 {
+            let idx = usize.wrap(id)
+            if idx < 8192usize {
+                while self.entity_slot_fast.len() <= idx {
+                    self.entity_slot_fast.push(0usize)
+                }
+                self.entity_slot_fast[idx] = slot + 1usize
+            }
+        }
+    }
+
+    fn clear_entity_slot(mut self, id: i32) {
+        _ = self.entity_slot.remove(id)
+        if id >= 0 {
+            let idx = usize.wrap(id)
+            if idx < self.entity_slot_fast.len() {
+                self.entity_slot_fast[idx] = 0usize
+            }
+        }
+    }
+
     // The slot of the player in play whose entity is `id`.
     fn slot_of_entity(self, id: i32) -> usize? {
+        if id >= 0 {
+            let idx = usize.wrap(id)
+            if idx < self.entity_slot_fast.len() {
+                let s1 = self.entity_slot_fast[idx]
+                if s1 > 0usize {
+                    let slot = s1 - 1usize
+                    if slot < self.connections.len() {
+                        if let c = self.connections[slot] {
+                            if in_world(c) and c.player.entity_id == id {
+                                return some(slot)
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let slot = self.entity_slot.get(id) {
             if slot < self.connections.len() {
                 if let c = self.connections[slot] {
@@ -111534,6 +111832,11 @@ impl Network {
             let pass_sample = encode_play_with(ClientboundPlayerChat { global_index: 0, sender: message.sender, index: message.index, signature: none, body: SignedBody { content: message.body.content.copy(), time_stamp: message.body.time_stamp, salt: message.body.salt, last_seen: List<PackedSignature>() }, unsigned_content: none, filter_mask: FilterMask.PassThrough, chat_type: chat.copy() }, self.world.registries)
             let pass_tail = chat_tail(pid_len, pass_sample)
             var filt_tail: List<u8>? = none
+            var pass_z: DeflatedTail? = none
+            var filt_z: DeflatedTail? = none
+            // Share pre-compressed frames across recipients with the same `(filtered, chat_index)`.
+            var chat_keys = List<(bool, i32, List<u8>)>()
+            var chat_fans = List<Fanout>()
             for i in 0..self.connections.len() {
                 if not self.playing(i) {
                     continue
@@ -111560,21 +111863,83 @@ impl Network {
                     let fs = encode_play_with(ClientboundPlayerChat { global_index: 0, sender: message.sender, index: message.index, signature: none, body: SignedBody { content: message.body.content.copy(), time_stamp: message.body.time_stamp, salt: message.body.salt, last_seen: List<PackedSignature>() }, unsigned_content: none, filter_mask: message.filter_mask.copy(), chat_type: chat.copy() }, self.world.registries)
                     filt_tail = some(chat_tail(pid_len, fs))
                 }
-                let pkt = if want_filtered {
-                    if let ft = filt_tail {
-                        with_chat_index(pid, chat_index, ft)
+                var cached_idx: usize? = none
+                for c in 0..chat_keys.len() {
+                    if chat_keys[c].0 == want_filtered and chat_keys[c].1 == chat_index {
+                        cached_idx = some(c)
+                        break
+                    }
+                }
+                if let idx = cached_idx {
+                    self.send_fanout_slot(i, mut chat_fans[idx], chat_keys[idx].2)
+                } else {
+                    let pkt = if want_filtered {
+                        if let ft = filt_tail {
+                            with_chat_index(pid, chat_index, ft)
+                        } else {
+                            with_chat_index(pid, chat_index, pass_tail)
+                        }
                     } else {
                         with_chat_index(pid, chat_index, pass_tail)
                     }
-                } else {
-                    with_chat_index(pid, chat_index, pass_tail)
+                    var fan = self.fanout_of(pkt)
+                    if not self.sending.contain_test and fan.threshold >= 0 and pkt.len() >= usize.wrap(fan.threshold) {
+                        if want_filtered {
+                            if filt_z == none {
+                                if let ft = filt_tail {
+                                    filt_z = deflate_tail(ft)
+                                }
+                            }
+                            if let ft = filt_tail {
+                                if let z = filt_z {
+                                    let prefix_len = pkt.len() - ft.len()
+                                    let spliced = compress_spliced(pkt[..prefix_len].copy(), z, fan.threshold)
+                                    if let spliced_body = spliced {
+                                        if let (wire, compressed_body) = preframe_body(spliced_body) {
+                                            fan.compressed = some(Shared(compressed_body))
+                                            fan.framed = some(wire)
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            if pass_z == none {
+                                pass_z = deflate_tail(pass_tail)
+                            }
+                            if let z = pass_z {
+                                let prefix_len = pkt.len() - pass_tail.len()
+                                let spliced = compress_spliced(pkt[..prefix_len].copy(), z, fan.threshold)
+                                if let spliced_body = spliced {
+                                    if let (wire, compressed_body) = preframe_body(spliced_body) {
+                                        fan.compressed = some(Shared(compressed_body))
+                                        fan.framed = some(wire)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.send_fanout_slot(i, mut fan, pkt)
+                    if chat_keys.len() < 16 {
+                        chat_keys.push((want_filtered, chat_index, pkt))
+                        chat_fans.push(fan)
+                    }
                 }
-                self.send_bytes_slot(i, pkt)
             }
             if con.information.chat_visibility == ChatVisibility.Full {
                 let index = con.player.next_chat_index
                 con.player.next_chat_index += 1
-                self.send_bytes(mut con, with_chat_index(pid, index, pass_tail))
+                var cached_idx: usize? = none
+                for c in 0..chat_keys.len() {
+                    if not chat_keys[c].0 and chat_keys[c].1 == index {
+                        cached_idx = some(c)
+                        break
+                    }
+                }
+                if let idx = cached_idx {
+                    self.send_fanout_con(mut con, mut chat_fans[idx], chat_keys[idx].2)
+                } else {
+                    self.send_bytes(mut con, with_chat_index(pid, index, pass_tail))
+                }
             }
         } else {
             for i in 0..self.connections.len() {
@@ -126671,6 +127036,19 @@ impl Network {
         }
         self.logs.push(Entry.info("System chat: {message.get_string(self.lang)}").calcite(look))
         let packet = self.system_chat_bytes(message)
+        if packet.problem == none {
+            var fan = self.fanout_of(packet.bytes)
+            for i in 0..self.connections.len() {
+                let want = match self.connections[i] {
+                    some(c) => in_world(c) and (before_join == none or c.player.joined < before_join!) and c.information.chat_visibility != ChatVisibility.Hidden,
+                    none => false,
+                }
+                if want {
+                    self.send_fanout_slot(i, mut fan, packet.bytes)
+                }
+            }
+            return
+        }
         for i in 0..self.connections.len() {
             if not self.playing(i) {
                 continue
@@ -126823,7 +127201,7 @@ impl Network {
     // One a management client's kick took out already is taken out again, `leave_again`
     // (CAL-509).
     fn leave_with(mut self, con: mut Connection, journal_fresh: bool) -> bool {
-        _ = self.entity_slot.remove(con.player.entity_id)
+        self.clear_entity_slot(con.player.entity_id)
         // Nothing kept for them of what they rode is sent now (CAL-734).
         if not self.rider_pending.is_empty() {
             let me = con.player.entity_id
@@ -129733,6 +130111,17 @@ pub fn encode_play_with<T: Wire + Packet>(p: T, registries: Shared<Registries>?)
         return failed.into_bytes()
     }
     return w.into_bytes()
+}
+
+pub fn cached_commands_packet(cache: mut List<(i32, u32, Shared<List<u8>>)>, level: i32, features: u32, registries: Shared<Registries>?) -> Shared<List<u8>> {
+    for (cached_level, cached_features, packet) in cache {
+        if cached_level == level and cached_features == features {
+            return packet.copy()
+        }
+    }
+    let packet = Shared(encode_play_with(tree(level, features), registries))
+    cache.push((level, features, packet.copy()))
+    return packet
 }
 
 // The ID and the problem of a play packet `encode_play` couldn't write, or none for a packet
@@ -134885,10 +135274,13 @@ fn viewer_of(con: Connection, viewers: List<Uuid>) -> bool {
 struct Fanout {
     pid: i32
     is_boss: bool
+    is_gate_transition: bool
     global_slow: bool
     link_live: bool
+    hooks_active: bool
     threshold: i32
     framed: List<u8>?
+    compressed: Shared<List<u8>>?
     shared: Shared<List<u8>>?
     // What the packet is to a client sent custom blocks as vanilla ones with no IDs of its own,
     // once the first such client's worked it out, with its bytes where they're translated
