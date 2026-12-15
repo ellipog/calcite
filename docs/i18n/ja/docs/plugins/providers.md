@@ -28,7 +28,7 @@ pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 }
 ```
 
-`@override("name", target:, replace:, priority:)` は `fn(ctx, op: u32, input: List<u8>) -> List<u8>` に付けます。この関数は `AbiError` で失敗してもかまいません。`op` は下の表にある操作の ID で、`input` は入力の残りの部分です。`target` は `minecraft:overworld` などの取得の対象で、既定値はすべてを表す `*` です。`replace: true` はシステムを置き換えます。これがない場合の取得はラップとなり、システムより先に実行され、各操作を `provider_call_next` で次に渡します。[ラップ](#wraps)と[戦闘](#combat)のとおり、ラップを受け付けるのは `"mob_ai"` と `"combat"` だけです。ほかのプロバイダーのラップは失敗するため、プラグインは読み込まれません。
+`@override("name", target:, replace:, priority:)` は `fn(ctx, op: u32, input: List<u8>) -> List<u8>` に付けます。この関数は `AbiError` で失敗してもかまいません。`op` は下の表にある操作の ID で、`input` は入力の残りの部分です。`target` は `minecraft:overworld` などの取得の対象で、既定値はすべてを表す `*` です。`replace: true` はシステムを置き換えます。これがない場合の取得はラップとなり、システムより先に実行され、各操作を `provider_call_next` で次に渡します。[ラップ](#wraps)、[戦闘](#combat)、[ブロックのルール](#block-rules)のとおり、ラップを受け付けるのは `"mob_ai"`、`"combat"`、`"block_rules"` だけです。ほかのプロバイダーのラップは失敗するため、プラグインは読み込まれません。
 
 プロバイダーの取得には `providers` 権限が必要です。この権限はサーバー管理者だけが付与できます。
 
@@ -56,8 +56,8 @@ permissions = "ranks"
 
 | 呼び出し | 戻り値 | 失敗するステータス |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | 取得。プラグインの読み込み中に `@override` が代わりに行います。 | `providers` がなければ `missing_capability`。ホストがルーティングしないプロバイダー、`worldgen` 機能なしの `"worldgen"`、`*` かゴールで動くモブでない種類に対する `"mob_ai"` の取得、または `*`、`minecraft:player`、モブの種類のいずれでもない対象に対する `"combat"` の取得は `unsupported`。`"permissions"` または `"worldgen"` のラップ、すべて以外を対象とする `"permissions"`、対象が `*` でも名前空間付き ID でもない `"worldgen"` または `"combat"`、対象が名前空間付き ID でない `"mob_ai"` は `bad_argument`。同じ対象への 2 回目の取得は `conflict`。読み込み後は `wrong_phase`。 |
-| `provider_call_next(provider, input)` | `input` で実行した、現在の操作に対する次のレイヤーの出力。`provider` はその呼び出しの対象の取得です。[ラップ](#wraps)を参照してください。 | 取得自身の呼び出し（その `sense` と `act`、または `"combat"` の操作）の外、または 1 回の中での 2 回目の呼び出しは `wrong_phase`（`"combat"` の操作では、このあとの `provider_call_vanilla` も含みます）。自分の取得以外を指定した呼び出しや、プラグインが無効になった次のレイヤーは `stale_handle`。`"mob_ai"` または `"combat"` の呼び出しの外での、ほかのプロバイダーの取得は `unsupported`。`"combat"` の操作で、その操作の入力全体ではない入力は `bad_layout`。深さの上限を超えると `denied`。[ラップ](#wraps)のとおり `budget_exceeded` または `service_failed`、および次のレイヤー自身のエラー。 |
+| `provider_claim(provider, target, mode, priority)` | 取得。プラグインの読み込み中に `@override` が代わりに行います。 | `providers` がなければ `missing_capability`。ホストがルーティングしないプロバイダー、`worldgen` 機能なしの `"worldgen"`、`*` かゴールで動くモブでない種類に対する `"mob_ai"` の取得、`*`、`minecraft:player`、モブの種類のいずれでもない対象に対する `"combat"` の取得、または `*` に対する `"block_rules"` の取得は `unsupported`。`"permissions"` または `"worldgen"` のラップ、すべて以外を対象とする `"permissions"`、対象が `*` でも名前空間付き ID でもない `"worldgen"` または `"combat"`、対象が名前空間付き ID でない `"mob_ai"` または `"block_rules"` は `bad_argument`。同じ対象への 2 回目の取得は `conflict`。読み込み後は `wrong_phase`。 |
+| `provider_call_next(provider, input)` | `input` で実行した、現在の操作に対する次のレイヤーの出力。`provider` はその呼び出しの対象の取得です。[ラップ](#wraps)を参照してください。 | 取得自身の呼び出し（その `sense` と `act`、または `"combat"` か `"block_rules"` の操作）の外、または 1 回の中での 2 回目の呼び出しは `wrong_phase`（`"combat"` の操作では、このあとの `provider_call_vanilla` も含みます）。自分の取得以外を指定した呼び出しや、プラグインが無効になった次のレイヤーは `stale_handle`。`"mob_ai"`、`"combat"`、`"block_rules"` の呼び出しの外での、ほかのプロバイダーの取得は `unsupported`。`"combat"` または `"block_rules"` の操作で、その操作の入力全体ではない入力は `bad_layout`。深さの上限を超えると `denied`。[ラップ](#wraps)のとおり `budget_exceeded` または `service_failed`、および次のレイヤー自身のエラー。 |
 | `provider_call_vanilla(provider, input)` | 連鎖の残りを飛ばした、現在の操作に対するバニラの出力。 | 次のレイヤーによるエラーを除いて `provider_call_next` と同じ。 |
 | `provider_claim_ops(provider, ops)` | なし。[戦闘](#combat)のとおり、`"combat"` または `"block_rules"` の取得を `ops` が示す操作（それぞれ `1 << op`）に限定します。`"combat"` の取得では、`@override` の `ops:` が代わりにこの呼び出しを行います。 | ほかのプロバイダーの取得は `unsupported`。取得でないハンドルは `bad_handle`。0 またはプロバイダーにない操作のビットは `bad_argument`。ほかのプラグインの取得は `stale_handle`。読み込み後は `wrong_phase`。 |
 | `permission_invalidate()` | なし。キャッシュされたパーミッションの応答がすべて失効し、オンラインのプレイヤーに新しいコマンドツリーが送られます。プレイヤーのランクが変わった後に呼び出してください。 | このプラグインが使用中のパーミッションプロバイダーでない場合、またはパーミッションチェック中に呼び出した場合は `denied`。 |
@@ -364,7 +364,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 各操作は、ブロックの連鎖を実行します。まずラップが `priority` の高い順に、同じなら先に読み込まれたプラグインから実行され、次に[優先されるプラグイン](#who-wins)のとおりに選ばれた置き換えが 1 つ、最後にバニラが続きます。`plugins/overrides.toml` の `[block_rules]` は、`"minecraft:redstone_lamp" = "steady"` のように、ブロックに置き換えを指定します。レイヤーは、部品の `call_next` または `call_vanilla` で、操作を最大 1 回だけ次に渡します。バニラの答えは常に `vanilla` で、バニラのコードは連鎖が戻った後に実行されるので、すべての操作を次に渡す連鎖は何も変えません。ティックでは、その開始時点で有効なプラグインの取得が実行されます。
 
-操作は更新の途中にサーバーのスレッドで実行され、読み取りだけを行います。何かを変更する関数は `wrong_phase` を返し、`service_call` と `event_fire` は `denied` を返します。ブロックの読み取りは、更新の時点のワールドのライブの値です。`random_u64` はバニラの乱数とは別の、プラグイン専用のストリームから値を引くので、記録は同じように再生されます。
+操作は更新の途中にサーバーのスレッドで実行され、読み取りだけを行います。何かを変更する関数は `wrong_phase` を返し、`service_call` と `event_fire` は `denied` を返します。ホストにまだない `block_set` は `unsupported` を返します。ブロックの読み取りは、更新の時点のワールドのライブの値です。`random_u64` はバニラの乱数とは別の、プラグイン専用のストリームから値を引くので、記録は同じように再生されます。
 
 呼び出しがフォールトした、時間切れになった、エラーを返した、または範囲外の答えを返した場合、その更新にはバニラの答えが使われます。範囲外とは、`BlockRuleAnswer` でない、未知のアクションを持つ、またはサーバーにない状態への `set` である答えです。
 
