@@ -1,18 +1,22 @@
 /// Chains of plugins' `mob_ai` claims on a mob type (CAL-1800): its wraps, highest priority first,
 /// then its replacement, then vanilla, each layer handing its `sense` and `act` on with
 /// `provider_call_next` or to vanilla with `provider_call_vanilla`. Layers that only hand calls on
-/// leave every mob as vanilla has it, through freezes too; orders before vanilla's `act` apply before the goals run and
-/// orders after it after them; what a layer may not call; a failing layer, one past the depth limit,
-/// and an outer layer over its time; the permissions provider as a layer; and three layers' clocks
-/// replayed as recorded.
+/// leave every mob as vanilla has it, through freezes too; orders before vanilla's `act` apply
+/// before the goals run and orders after it after them; what a layer may not call; a failing layer,
+/// one past the depth limit, an outer layer over its time, and layers held to their backstops; the
+/// permissions provider as a layer; and three layers' clocks replayed as recorded.
 module test.plugin_mob_ai_layers
 
-import plugin.isolation.{FaultKind}
+import plugin.abi_v1.{CALL_KIND_PROVIDER, EntitySnapshot, PROVIDER_MOB_AI_OP_SENSE, SCOPE_REGION}
+import plugin.host.{MobCall, MobLayer, MobView}
+import plugin.isolation.{Budget, FaultKind}
 import plugin.loader.{Notice}
 import plugin.notices.{why}
+import plugin.stats.{SLOT_MOB_SENSE}
 import server.i18n.{Locale}
 import server.link.{Link}
 import server.network.{Network}
+import std.bytes.{put_u32_le}
 import std.env.{variable}
 import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
 import std.net.{Net}
@@ -371,6 +375,47 @@ fn slow(v: Vanilla, dir: String, plugins: String) {
     assert(acts.len() > 10 and all_are(acts, String("inner act 0 30")), "inner: {acts}")
 }
 
+// A layer is held to its backstop as a service is, and its wait never counts toward its caller's
+// (CAL-1800, CAL-1967). On a set clock, at 20 ms a tick, a zombie's `sense` goes down `next`,
+// `nexts` and `core`, whose backstops come to 76 ms and 72 ms, `nexts` taking 10 ms of its own as
+// it ends. With `core` held up 70 ms as it ends, nobody faults, though `core`'s wait and `nexts`'s
+// 10 ms would be past `nexts`'s backstop. Held up 75 ms, `core` alone faults, past its backstop.
+fn held_layers(dir: String, plugins: String) {
+    for (stall_ms, held) in [(70u64, false), (75u64, true)] {
+        var host = mob_host(dir.copy(), join(plugins.copy(), "pass-stack"), "held-{stall_ms}", 20, 1000, false, false)
+        refused(host.take_notices(), "held")
+        host.use_set_clock()
+        assert(host.set_call_stall("core", stall_ms * 1000000), "no core")
+        assert(host.set_call_time("nexts", 0, 10000000), "no nexts")
+        var layers = List<MobLayer>()
+        for (target, claims, _) in host.mob_ai_chains() {
+            if target == "minecraft:zombie" {
+                for (i, handle) in claims { layers.push(MobLayer { slot: i, claim: handle.raw, seed: 0 }) }
+            }
+        }
+        assert(layers.len() == 3, "the zombie's chain has {layers.len()} layers")
+        let slot = layers[0].slot
+        let claim = layers[0].claim
+        var input = List<u8>()
+        put_u32_le(mut input, PROVIDER_MOB_AI_OP_SENSE)
+        input.extend(EntitySnapshot {}.encode())
+        host.new_tick()
+        host.bindings.mob = some(MobCall { entity: 0, acting: false, seed: 0, mobs: Shared(List<MobView>()), index: Shared(Map<u64, usize>()), claim: claim, chain: some(Shared(layers)) })
+        let out = host.call(slot, String("mob_ai.sense"), SCOPE_REGION, Budget.Tick, CALL_KIND_PROVIDER, claim, input, slot: SLOT_MOB_SENSE)
+        host.bindings.mob = none
+        let notices = host.take_notices()
+        host.shutdown()
+        let all = faults(notices)
+        assert(out.fault == none and out.code() == 0, "next's sense with core held up {stall_ms} ms: {all}")
+        if held {
+            let core = faults_of(notices, String("core"))
+            assert(all.len() == 1 and core.len() == 1 and core[0].contains("past its backstop"), "core held up {stall_ms} ms: {all}")
+        } else {
+            assert(all.is_empty(), "core held up {stall_ms} ms: {all}")
+        }
+    }
+}
+
 // What the layers of the folder `folder` logged with Fighter, in creative mode, beside their
 // zombie for 20 ticks.
 fn asked(v: Vanilla, dir: String, plugins: String, folder: str) -> List<Notice> {
@@ -455,6 +500,7 @@ fn exercise(root: String) {
     deep(v, dir.copy(), plugins.copy(), plain)
     orders(v, dir.copy(), plugins.copy())
     slow(v, dir.copy(), plugins.copy())
+    held_layers(dir.copy(), plugins.copy())
     permissions(v, dir.copy(), plugins.copy())
     // The libraries it loaded stay mapped until it exits, which on Windows keeps their files, so
     // the parent removes `dir` with the rest.
