@@ -692,53 +692,87 @@ impl World {
         if self.natural != none {
             return true
         }
+        let regs = self.registries.copy() else return false
+        let bi = regs.value.find_builtin(String("block")) else return false
+        let fi = regs.value.find_builtin(String("fluid")) else return false
         let source = self.natural_source.take() else return false
-        var facts = match Facts.new(source.blocks, source.fluids, source.table.copy()) {
+        var facts = match Facts.new(regs.value.builtin[bi], regs.value.builtin[fi], source.table.copy()) {
             ok(f) => f,
-            err(_) => return false,
+            err(_) => {
+                self.natural_source = some(source)
+                return false
+            },
         }
-        if let custom = self.custom_blocks.take() {
-            let codec = if let context = self.dims[0].context { context.format.states.copy() } else { return false }
+        if let custom = self.custom_blocks.copy() {
+            let codec = if let context = self.dims[0].context { context.format.states.copy() } else {
+                self.natural_source = some(source)
+                return false
+            }
             self.spawn_templates = custom.value.spawn_templates(codec)
-            facts = custom.value.world_facts(facts, codec, source.table)
+            facts = custom.value.world_facts(facts, codec, source.table.copy())
         }
         let ticks = match RandomTicks.new(facts) {
             ok(t) => t,
-            err(_) => return false,
+            err(_) => {
+                self.natural_source = some(source)
+                return false
+            },
         }
         let precipitation = match Precipitation.new(facts) {
             ok(p) => p,
-            err(_) => return false,
+            err(_) => {
+                self.natural_source = some(source)
+                return false
+            },
         }
         let natural = match Natural.new(facts, self.spawn_templates) {
             ok(n) => n,
-            err(_) => return false,
+            err(_) => {
+                self.natural_source = some(source)
+                return false
+            },
         }
-        let name = natural_mob_spawns()
-        self.mobs.clear()
-        // Each entry read numbered, `Spawner.serial` (CAL-1179).
-        var serials = 0i64
-        for d in 0..self.dims.len() {
-            let type_entry = match self.dims[d].type_attributes {
-                some(a) => tag_field(a, name.copy()),
-                none => Tag.End,
+        if self.mobs.is_empty() {
+            let name = natural_mob_spawns()
+            let shared_biomes = source.biomes.copy()
+            // Each entry read numbered, `Spawner.serial` (CAL-1179).
+            var serials = 0i64
+            for d in 0..self.dims.len() {
+                let type_entry = match self.dims[d].type_attributes {
+                    some(a) => tag_field(a, name.copy()),
+                    none => Tag.End,
+                }
+                let base = MobSettings.empty().applied_counted(type_entry, source.entity_types, mut serials)
+                var by_biome = List<MobSettings>()
+                for attributes in shared_biomes.value {
+                    by_biome.push(base.applied_counted(tag_field(attributes, name.copy()), source.entity_types, mut serials))
+                }
+                // The chance of a pack of creatures as a chunk generates, its static layers (CAL-1093).
+                let (creature_base, creature_chance) = creature_chances(self.dims[d].type_attributes.copy() ?? Tag.End, shared_biomes.value)
+                var mobs = Mobs { by_biome: by_biome, fixed: List<MobSettings>(), entity_types: source.entity_types.copy(), attributes: shared_biomes.copy(), reduced_water: source.reduced_water.copy(), surface_slimes: source.surface_slimes.copy(), frequent_drowned: source.frequent_drowned.copy(), polar_alternate: source.polar_alternate.copy(), tropical_anywhere: source.tropical_anywhere.copy(), cold_variants_underground: source.cold_variants_underground.copy(), structures: source.structures.copy(), fortress: source.fortress.copy(), creature_base: creature_base, creature_chance: creature_chance }
+                mobs.settle_costs()
+                self.mobs.push(mobs)
             }
-            let base = MobSettings.empty().applied_counted(type_entry, source.entity_types, mut serials)
-            var by_biome = List<MobSettings>()
-            for attributes in source.biomes {
-                by_biome.push(base.applied_counted(tag_field(attributes, name.copy()), source.entity_types, mut serials))
-            }
-            // The chance of a pack of creatures as a chunk generates, its static layers (CAL-1093).
-            let (creature_base, creature_chance) = creature_chances(self.dims[d].type_attributes.copy() ?? Tag.End, source.biomes.copy())
-            var mobs = Mobs { by_biome: by_biome.copy(), fixed: by_biome, entity_types: source.entity_types.copy(), attributes: source.biomes.copy(), reduced_water: source.reduced_water.copy(), surface_slimes: source.surface_slimes.copy(), frequent_drowned: source.frequent_drowned.copy(), polar_alternate: source.polar_alternate.copy(), tropical_anywhere: source.tropical_anywhere.copy(), cold_variants_underground: source.cold_variants_underground.copy(), structures: source.structures.copy(), fortress: source.fortress.copy(), creature_base: creature_base, creature_chance: creature_chance }
-            mobs.settle_costs()
-            self.mobs.push(mobs)
         }
         self.climate = some(Shared(Temperatures.of(source.temperatures.copy(), source.frozen.copy(), source.precipitation.copy())))
+        self.natural_source = some(source)
         self.natural = some(natural)
         self.random_ticks = some(ticks)
         self.precipitation = some(precipitation)
         return true
+    }
+
+    /// Drops rebuildable natural-spawning / random-tick / precipitation tables when no chunks are
+    /// loaded at idle; `natural_ready()` rebuilds them on demand from `natural_source`.
+    pub fn release_natural_idle(mut self) {
+        if self.natural_source == none {
+            return
+        }
+        self.natural = none
+        self.random_ticks = none
+        self.precipitation = none
+        self.climate = none
+        self.mobs.clear()
     }
 
     /// What natural spawning, random ticks and precipitation read of the block, fluid, biome and
@@ -1283,11 +1317,9 @@ fn type_data(registries: Registries, type_id: i32) -> TypeData ! String {
 /// map, by its ID, and whether it's in `#reduce_water_ambient_spawns` and
 /// `#allows_surface_slime_spawns`.
 pub struct NaturalSource {
-    pub blocks: Registry
-    pub fluids: Registry
     pub table: BlockStates
     pub entity_types: List<Identifier>
-    pub biomes: List<Tag>
+    pub biomes: Shared<List<Tag>>
     pub reduced_water: List<bool>
     pub surface_slimes: List<bool>
     /// Whether each biome's in `#more_frequent_drowned_spawns`, which a drowned's rule reads
@@ -1320,8 +1352,12 @@ fn natural_mob_spawns() -> String {
 // What natural spawning reads of the registries, if they have the blocks, fluids, entity types
 // and biomes, as the server's do.
 pub fn natural_source(registries: Registries, table: BlockStates) -> NaturalSource? ! String {
-    let b = registries.find_builtin(String("block")) else return none
-    let f = registries.find_builtin(String("fluid")) else return none
+    if registries.find_builtin(String("block")) == none {
+        return none
+    }
+    if registries.find_builtin(String("fluid")) == none {
+        return none
+    }
     let e = registries.find_builtin(String("entity_type")) else return none
     let r = registries.find(String("worldgen/biome")) else return none
     var attributes = List<Tag>()
@@ -1377,7 +1413,7 @@ pub fn natural_source(registries: Registries, table: BlockStates) -> NaturalSour
         }
     }
     let fortress = spawners_of(fortress_enemies(), registries.builtin[e].entries)
-    return some(NaturalSource { blocks: registries.builtin[b].copy(), fluids: registries.builtin[f].copy(), table: table.copy(), entity_types: registries.builtin[e].entries.copy(), biomes: attributes, reduced_water: reduced_water, surface_slimes: surface_slimes, frequent_drowned: frequent_drowned, polar_alternate: polar_alternate, tropical_anywhere: tropical_anywhere, cold_variants_underground: cold_variants_underground, structures: structures, fortress: fortress, temperatures: temperatures, frozen: frozen, precipitation: precipitation })
+    return some(NaturalSource { table: table.copy(), entity_types: registries.builtin[e].entries.copy(), biomes: Shared(attributes), reduced_water: reduced_water, surface_slimes: surface_slimes, frequent_drowned: frequent_drowned, polar_alternate: polar_alternate, tropical_anywhere: tropical_anywhere, cold_variants_underground: cold_variants_underground, structures: structures, fortress: fortress, temperatures: temperatures, frozen: frozen, precipitation: precipitation })
 }
 
 // The entry `i` of a registry Calcite keeps the contents of, as its NBT.

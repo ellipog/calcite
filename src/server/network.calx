@@ -151,6 +151,7 @@ import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, d
 import server.saving.{Save, Saving}
 import storage.rescue.{JournalSetup, remove_journals}
 import server.waypoints.{Beacon, DimBounds, PeerLookup, PeerView, Told, ToldBatch, Waypoints, receives, transmits}
+import std.c.{CLibrary}
 import std.io.{is_terminal}
 import std.crypto.{RsaPublicKey, X25519Key, compare_digest}
 import std.bytes.{hex as bytes_hex, put_u32_le, u64_le}
@@ -350,6 +351,21 @@ import world.spawn.{BORDER_HALF, Candidate, DEFAULT_RESPAWN_RADIUS, SpawnSearch,
 import world.stats.{PlayerStats, stat_ids}
 
 extern "C" fn cx_alloc_idle()
+
+fn trim_system_malloc() {
+    unsafe {
+        match CLibrary.open(String("libc.so.6")) {
+            ok(lib) => {
+                let sym = lib.symbol(String("malloc_trim"))
+                if not sym.is_null() {
+                    let f = sym.to_fn<extern "C" fn(usize) -> i32>()
+                    _ = f(0)
+                }
+            },
+            err(_) => {},
+        }
+    }
+}
 
 /// Quiet ticks with no active players and no pending async IO before the main thread runs
 /// `cx_alloc_idle()` (CAL-1575, CAL-1766).
@@ -4332,6 +4348,7 @@ pub struct Network {
     last_tick_took: u64 = 0
     alloc_trim: AllocTrimGate = AllocTrimGate()
     alloc_trims: u32 = 0
+    post_trim_idle: u32 = 0
     // With `rig-gate`, when the next tick began to wait for the players' acks, on the caller's
     // clock, and what the loop's to log of the last wait (CAL-539).
     gate_since: u64? = none
@@ -6548,9 +6565,29 @@ impl Network {
         if self.recording_adoption() { self.record_starts() }
     }
 
+    fn ensure_advancements(mut self) {
+        if self.world.advancements != none {
+            return
+        }
+        if let r = self.world.registries.copy() {
+            self.world.advancements = some(Shared(Advancements.of_unchecked(r.value)))
+        }
+    }
+
+    fn ensure_recipes(mut self) {
+        if self.world.recipes != none {
+            return
+        }
+        if let r = self.world.registries.copy() {
+            var ignored = List<Entry>()
+            self.world.recipes = some(Shared(Recipes.of(r.value, Streams.new(), mut ignored)))
+        }
+    }
+
     // A player's advancements, as `getPlayerAdvancements` makes them with the player: their file
     // read, then each criterion listened for (CAL-164); with what reading them logged.
     fn advancements_of(mut self, id: Uuid) -> (PlayerAdvancements, List<Entry>)? {
+        self.ensure_advancements()
         let a = self.world.advancements.copy() else return none
         let (path, json, logged) = self.progress_file(id)
         var lines = logged
@@ -6575,6 +6612,7 @@ impl Network {
     // A staged player's advancements, their file read here and made from it on a thread of their
     // own, which `progress_in` takes as it comes (CAL-909).
     fn load_progress(mut self, id: Uuid) {
+        self.ensure_advancements()
         let a = self.world.advancements.copy() else return
         let (path, json, lines) = self.progress_file(id)
         let inbox = match self.hot.progress.take() {
@@ -10469,14 +10507,47 @@ impl Network {
             }
         }
         if self.alloc_trim.step(self.link.replaying(), self.alloc_busy(), self.has_active_players()) {
+            var any_chunks = false
+            for d in 0..self.levels.len() {
+                if self.levels[d].chunk_count().0 > 0 {
+                    any_chunks = true
+                    break
+                }
+            }
+            if not any_chunks {
+                self.world.advancements = none
+                self.world.recipes = none
+                self.commands = none
+                self.living_facts = none
+                self.kept_living_facts = none
+                self.world.release_natural_idle()
+                for d in 0..self.levels.len() {
+                    self.levels[d].recipes = none
+                    self.levels[d].clear_env()
+                }
+            }
             unsafe { cx_alloc_idle() }
+            trim_system_malloc()
             self.alloc_trims += 1
+            self.post_trim_idle = 1
+        } else if self.post_trim_idle > 0 {
+            if self.link.replaying() or self.alloc_busy() or self.has_active_players() {
+                self.post_trim_idle = 0
+            } else {
+                self.post_trim_idle += 1
+                if self.post_trim_idle == 40 {
+                    unsafe { cx_alloc_idle() }
+                    trim_system_malloc()
+                    self.post_trim_idle = 0
+                }
+            }
         }
     }
 
     fn trim_alloc_now(mut self) {
         if self.alloc_trim.try_trim_now(self.link.replaying(), self.alloc_busy(), self.has_active_players()) {
             unsafe { cx_alloc_idle() }
+            trim_system_malloc()
             self.alloc_trims += 1
         }
     }
@@ -12600,9 +12671,14 @@ impl Network {
         // What a block set tells the blocks around reads, once natural spawning's block facts
         // are made (D326), given before the time moves on, so the spawn's chunks, which came to
         // tick at the server's start, are post-processed at the game time vanilla does it (D329).
-        self.give_env(d)
+        if self.levels[d].chunk_count().0 > 0 or self.has_active_players() {
+            self.give_env(d)
+        }
         // The recipes a removed furnace's experience reads, as they are since any reload
         // (CAL-197).
+        if self.world.recipes == none and not self.choosing_spawn and self.levels[d].chunk_count().0 > 0 {
+            self.ensure_recipes()
+        }
         self.levels[d].recipes = self.world.recipes.copy()
         if runs {
             self.world.dims[d].border.tick()
@@ -18284,8 +18360,8 @@ impl Network {
         for _ in 0..n {
             list.push(MobSettings { lists: settings.lists.copy(), costs: settings.costs.copy() })
         }
-        self.world.mobs[d].by_biome = list.copy()
-        self.world.mobs[d].fixed = list
+        self.world.mobs[d].by_biome = list
+        self.world.mobs[d].fixed = List<MobSettings>()
         self.world.mobs[d].timed = List<Tag>()
         self.world.mobs[d].settle_costs()
     }
@@ -18996,25 +19072,25 @@ impl Network {
             while self.tick_attr_masks.len() <= d {
                 self.tick_attr_masks.push(List<(usize, u32)>())
             }
-            if self.tick_attr_masks[d].is_empty() and not self.world.mobs[d].attributes.is_empty() {
+            if self.tick_attr_masks[d].is_empty() and not self.world.mobs[d].attributes.value.is_empty() {
                 var built = List<(usize, u32)>()
-                for b in 0..self.world.mobs[d].attributes.len() {
+                for b in 0..self.world.mobs[d].attributes.value.len() {
                     var mask = 0u32
-                    if self.world.dims[d].environment.sets(evaporating, self.world.mobs[d].attributes[b]) { mask |= 1u32 }
-                    if self.world.dims[d].environment.sets(at, self.world.mobs[d].attributes[b]) { mask |= 2u32 }
-                    if self.world.dims[d].environment.sets(piglin, self.world.mobs[d].attributes[b]) { mask |= 4u32 }
-                    if self.world.dims[d].environment.sets(zombifying, self.world.mobs[d].attributes[b]) { mask |= 8u32 }
-                    if self.world.dims[d].environment.sets(melting, self.world.mobs[d].attributes[b]) { mask |= 16u32 }
-                    if self.world.dims[d].environment.sets(staying, self.world.mobs[d].attributes[b]) { mask |= 32u32 }
-                    if self.world.dims[d].environment.sets(creaking_at, self.world.mobs[d].attributes[b]) { mask |= 64u32 }
-                    if self.world.dims[d].environment.sets(hatching, self.world.mobs[d].attributes[b]) { mask |= 128u32 }
-                    if self.world.dims[d].environment.sets(gifting, self.world.mobs[d].attributes[b]) { mask |= 256u32 }
-                    if self.world.dims[d].environment.sets(c_alpha, self.world.mobs[d].attributes[b]) or self.world.dims[d].environment.sets(c_height, self.world.mobs[d].attributes[b]) { mask |= 512u32 }
-                    if self.world.dims[d].environment.sets(sun, self.world.mobs[d].attributes[b]) { mask |= 1024u32 }
-                    if self.world.dims[d].environment.sets(v_act, self.world.mobs[d].attributes[b]) or self.world.dims[d].environment.sets(bv_act, self.world.mobs[d].attributes[b]) { mask |= 2048u32 }
-                    if self.world.dims[d].environment.sets(surface_slime_spawn_chance(), self.world.mobs[d].attributes[b]) { mask |= 4096u32 }
-                    if self.world.dims[d].environment.sets(moon_phase(), self.world.mobs[d].attributes[b]) { mask |= 8192u32 }
-                    if self.world.dims[d].environment.sets(eyeblossom_at, self.world.mobs[d].attributes[b]) { mask |= 16384u32 }
+                    if self.world.dims[d].environment.sets(evaporating, self.world.mobs[d].attributes.value[b]) { mask |= 1u32 }
+                    if self.world.dims[d].environment.sets(at, self.world.mobs[d].attributes.value[b]) { mask |= 2u32 }
+                    if self.world.dims[d].environment.sets(piglin, self.world.mobs[d].attributes.value[b]) { mask |= 4u32 }
+                    if self.world.dims[d].environment.sets(zombifying, self.world.mobs[d].attributes.value[b]) { mask |= 8u32 }
+                    if self.world.dims[d].environment.sets(melting, self.world.mobs[d].attributes.value[b]) { mask |= 16u32 }
+                    if self.world.dims[d].environment.sets(staying, self.world.mobs[d].attributes.value[b]) { mask |= 32u32 }
+                    if self.world.dims[d].environment.sets(creaking_at, self.world.mobs[d].attributes.value[b]) { mask |= 64u32 }
+                    if self.world.dims[d].environment.sets(hatching, self.world.mobs[d].attributes.value[b]) { mask |= 128u32 }
+                    if self.world.dims[d].environment.sets(gifting, self.world.mobs[d].attributes.value[b]) { mask |= 256u32 }
+                    if self.world.dims[d].environment.sets(c_alpha, self.world.mobs[d].attributes.value[b]) or self.world.dims[d].environment.sets(c_height, self.world.mobs[d].attributes.value[b]) { mask |= 512u32 }
+                    if self.world.dims[d].environment.sets(sun, self.world.mobs[d].attributes.value[b]) { mask |= 1024u32 }
+                    if self.world.dims[d].environment.sets(v_act, self.world.mobs[d].attributes.value[b]) or self.world.dims[d].environment.sets(bv_act, self.world.mobs[d].attributes.value[b]) { mask |= 2048u32 }
+                    if self.world.dims[d].environment.sets(surface_slime_spawn_chance(), self.world.mobs[d].attributes.value[b]) { mask |= 4096u32 }
+                    if self.world.dims[d].environment.sets(moon_phase(), self.world.mobs[d].attributes.value[b]) { mask |= 8192u32 }
+                    if self.world.dims[d].environment.sets(eyeblossom_at, self.world.mobs[d].attributes.value[b]) { mask |= 16384u32 }
                     if mask != 0u32 {
                         built.push((b, mask))
                     }
@@ -19026,52 +19102,52 @@ impl Network {
                 self.tick_attr_masks[d] = built
             }
             for (b, mask) in self.tick_attr_masks[d] {
-                if mask == 0u32 or b >= self.world.mobs[d].attributes.len() {
+                if mask == 0u32 or b >= self.world.mobs[d].attributes.value.len() {
                     continue
                 }
                 let bi = i32.wrap(b)
                 if (mask & 1u32) != 0u32 {
-                    evaporates_biomes.push((bi, self.world.dims[d].environment.value_at(evaporating, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).flag))
+                    evaporates_biomes.push((bi, self.world.dims[d].environment.value_at(evaporating, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).flag))
                 }
                 if (mask & 2u32) != 0u32 {
-                    burnout_biomes.push((bi, self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).flag))
+                    burnout_biomes.push((bi, self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).flag))
                 }
                 if (mask & 4u32) != 0u32 {
-                    piglin_biomes.push((bi, self.world.dims[d].environment.value_at(piglin, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).flag))
+                    piglin_biomes.push((bi, self.world.dims[d].environment.value_at(piglin, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).flag))
                 }
                 if (mask & 8u32) != 0u32 {
-                    zombify_biomes.push((bi, self.world.dims[d].environment.value_at(zombifying, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).flag))
+                    zombify_biomes.push((bi, self.world.dims[d].environment.value_at(zombifying, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).flag))
                 }
                 if (mask & 16u32) != 0u32 {
-                    melts_biomes.push((bi, self.world.dims[d].environment.value_at(melting, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).flag))
+                    melts_biomes.push((bi, self.world.dims[d].environment.value_at(melting, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).flag))
                 }
                 if (mask & 32u32) != 0u32 {
-                    bees_biomes.push((bi, self.world.dims[d].environment.value_at(staying, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).flag))
+                    bees_biomes.push((bi, self.world.dims[d].environment.value_at(staying, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).flag))
                 }
                 if (mask & 64u32) != 0u32 {
-                    creaking_biomes.push((bi, self.world.dims[d].environment.value_at(creaking_at, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).flag))
+                    creaking_biomes.push((bi, self.world.dims[d].environment.value_at(creaking_at, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).flag))
                 }
                 if (mask & 128u32) != 0u32 {
-                    hatch_biomes.push((bi, self.world.dims[d].environment.value_at(hatching, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number))
+                    hatch_biomes.push((bi, self.world.dims[d].environment.value_at(hatching, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number))
                 }
                 if (mask & 256u32) != 0u32 {
-                    gift_biomes.push((bi, self.world.dims[d].environment.value_at(gifting, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number))
+                    gift_biomes.push((bi, self.world.dims[d].environment.value_at(gifting, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number))
                 }
                 if (mask & 512u32) != 0u32 {
-                    let alpha = self.world.dims[d].environment.value_at(c_alpha, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
-                    let height = self.world.dims[d].environment.value_at(c_height, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
+                    let alpha = self.world.dims[d].environment.value_at(c_alpha, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number
+                    let height = self.world.dims[d].environment.value_at(c_height, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number
                     cloud_biomes.push((bi, alpha, height))
                 }
                 if (mask & 1024u32) != 0u32 {
-                    sun_biomes.push((bi, self.world.dims[d].environment.value_at(sun, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number))
+                    sun_biomes.push((bi, self.world.dims[d].environment.value_at(sun, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number))
                 }
                 if (mask & 2048u32) != 0u32 {
-                    let adult = self.world.dims[d].environment.value_at(v_act, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
-                    let baby = self.world.dims[d].environment.value_at(bv_act, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
+                    let adult = self.world.dims[d].environment.value_at(v_act, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number
+                    let baby = self.world.dims[d].environment.value_at(bv_act, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number
                     villager_biomes.push((bi, i32.saturate(f64(adult)), i32.saturate(f64(baby))))
                 }
                 if (mask & 16384u32) != 0u32 {
-                    eyeblossom_biomes.push((bi, i32.saturate(self.world.dims[d].environment.value_at(eyeblossom_at, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number)))
+                    eyeblossom_biomes.push((bi, i32.saturate(self.world.dims[d].environment.value_at(eyeblossom_at, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number)))
                 }
             }
         }
@@ -19196,19 +19272,19 @@ impl Network {
             let at = surface_slime_spawn_chance()
             let rain = self.world.dims[d].weather.rain_level()
             let thunder = self.world.dims[d].weather.thunder_level()
-            let nb = self.world.mobs[d].attributes.len()
+            let nb = self.world.mobs[d].attributes.value.len()
             let base = self.world.dims[d].environment.number(at, self.world.clocks, rain, thunder)
             chances = [base; nb]
             if d < self.tick_attr_masks.len() and not self.tick_attr_masks[d].is_empty() {
                 for (b, mask) in self.tick_attr_masks[d] {
                     if (mask & 4096u32) != 0u32 and b < nb {
-                        chances[b] = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
+                        chances[b] = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number
                     }
                 }
             } else {
                 for b in 0..nb {
-                    if self.world.dims[d].environment.sets(at, self.world.mobs[d].attributes[b]) {
-                        chances[b] = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
+                    if self.world.dims[d].environment.sets(at, self.world.mobs[d].attributes.value[b]) {
+                        chances[b] = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number
                     }
                 }
             }
@@ -19269,16 +19345,16 @@ impl Network {
         let thunder = self.world.dims[d].weather.thunder_level()
         if d < self.tick_attr_masks.len() and not self.tick_attr_masks[d].is_empty() {
             for (b, mask) in self.tick_attr_masks[d] {
-                if (mask & 8192u32) != 0u32 and b < self.world.mobs[d].attributes.len() {
-                    let phase = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
+                if (mask & 8192u32) != 0u32 and b < self.world.mobs[d].attributes.value.len() {
+                    let phase = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number
                     moon.biomes.push((i32.wrap(b), moon_brightness(i32.saturate(f64(phase)))))
                 }
             }
             return moon
         }
-        for b in 0..self.world.mobs[d].attributes.len() {
-            if self.world.dims[d].environment.sets(at, self.world.mobs[d].attributes[b]) {
-                let phase = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
+        for b in 0..self.world.mobs[d].attributes.value.len() {
+            if self.world.dims[d].environment.sets(at, self.world.mobs[d].attributes.value[b]) {
+                let phase = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number
                 moon.biomes.push((i32.wrap(b), moon_brightness(i32.saturate(f64(phase)))))
             }
         }
@@ -23764,6 +23840,7 @@ impl Network {
             }
         }
         // Their recipe book, as `readAdditionalSaveData` reads it from their data (CAL-164).
+        self.ensure_recipes()
         if let shared = self.world.recipes.copy() {
             if let data = con.player.data.copy() {
                 if data.contains(String("recipeBook")) {
@@ -34540,17 +34617,17 @@ impl Network {
         }
         let by_biomes = self.biomes_set(d, villager_activity()) or self.biomes_set(d, baby_villager_activity())
         let b = self.levels[d].attribute_biome_sourced(by_biomes, x, y, z)
-        if b < 0 or usize.wrap(b) >= self.world.mobs[d].attributes.len() {
+        if b < 0 or usize.wrap(b) >= self.world.mobs[d].attributes.value.len() {
             return none
         }
         let bi = usize.wrap(b)
-        if not self.world.dims[d].environment.sets(villager_activity(), self.world.mobs[d].attributes[bi]) and not self.world.dims[d].environment.sets(baby_villager_activity(), self.world.mobs[d].attributes[bi]) {
+        if not self.world.dims[d].environment.sets(villager_activity(), self.world.mobs[d].attributes.value[bi]) and not self.world.dims[d].environment.sets(baby_villager_activity(), self.world.mobs[d].attributes.value[bi]) {
             return none
         }
         let rain = self.world.dims[d].weather.rain_level()
         let thunder = self.world.dims[d].weather.thunder_level()
-        let adult = self.world.dims[d].environment.value_at(villager_activity(), self.world.mobs[d].attributes[bi], self.world.clocks, rain, thunder).number
-        let baby = self.world.dims[d].environment.value_at(baby_villager_activity(), self.world.mobs[d].attributes[bi], self.world.clocks, rain, thunder).number
+        let adult = self.world.dims[d].environment.value_at(villager_activity(), self.world.mobs[d].attributes.value[bi], self.world.clocks, rain, thunder).number
+        let baby = self.world.dims[d].environment.value_at(baby_villager_activity(), self.world.mobs[d].attributes.value[bi], self.world.clocks, rain, thunder).number
         return some((i32.saturate(f64(adult)), i32.saturate(f64(baby))))
     }
 
@@ -72882,7 +72959,7 @@ impl Network {
         if d >= self.world.mobs.len() {
             return false
         }
-        for biome in self.world.mobs[d].attributes {
+        for biome in self.world.mobs[d].attributes.value {
             if self.world.dims[d].environment.sets(at, biome) {
                 return true
             }
@@ -72900,8 +72977,8 @@ impl Network {
         if d < self.world.mobs.len() {
             let by_biomes = self.biomes_set(d, at)
             let b = self.levels[d].attribute_biome_sourced(by_biomes, x, y, z)
-            if b >= 0 and usize.wrap(b) < self.world.mobs[d].attributes.len() {
-                let biome = self.world.mobs[d].attributes[usize.wrap(b)].copy()
+            if b >= 0 and usize.wrap(b) < self.world.mobs[d].attributes.value.len() {
+                let biome = self.world.mobs[d].attributes.value[usize.wrap(b)].copy()
                 if self.world.dims[d].environment.sets(at, biome) {
                     v = self.world.dims[d].environment.value_at(at, biome, self.world.clocks, rain, thunder)
                 }
@@ -76317,8 +76394,8 @@ impl Network {
         if positional {
             let by_biomes = self.biomes_set(d, at)
             let b = self.levels[d].attribute_biome_sourced(by_biomes, i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
-            if b >= 0 and d < self.world.mobs.len() and usize.wrap(b) < self.world.mobs[d].attributes.len() {
-                biome = some(self.world.mobs[d].attributes[usize.wrap(b)].copy())
+            if b >= 0 and d < self.world.mobs.len() and usize.wrap(b) < self.world.mobs[d].attributes.value.len() {
+                biome = some(self.world.mobs[d].attributes.value[usize.wrap(b)].copy())
             }
         }
         return some(self.world.dims[d].environment.reading(at, biome, self.world.clocks, rain, thunder))
@@ -91829,6 +91906,8 @@ impl Network {
     // Every command and the entity types a selector may name, made the first time a command's
     // read (CAL-165).
     fn ready_commands(mut self) {
+        self.ensure_advancements()
+        self.ensure_recipes()
         self.sync_command_registry()
         let missing = match self.commands {
             some(_) => false,
@@ -91910,29 +91989,31 @@ impl Network {
         // each loot table and item modifier they give whole (CAL-665).
         self.adventure_kept.forget_stamps()
         let reading = self.adventure_kept.fresh()
-        self.ready_commands()
-        let set = self.commands.take() else return
-        var texts = JavaHashMap<Identifier, String>()
-        for (id, text) in self.world.functions.files {
-            texts.insert(id.copy(), text.copy())
-        }
         var names = Registry.new(Identifier { namespace: String("minecraft"), path: String("function") }, false)
-        for (id, text) in texts {
-            match read_function(id.copy(), text.copy(), set.tree, set.types, self.function_level, self.lang, reading) {
-                ok(f) => {
-                    names.add(id.copy(), none)
-                    self.functions.push(f)
-                },
-                err(message) => {
-                    // Calcite's words leave out the class where it's the usual one.
-                    let usual = "java.lang.IllegalArgumentException: "
-                    let words = if message.starts_with(usual) { message[usual.len()..] } else { message.copy() }
-                    let look = Look.Words(console_function_load_error(self.locale, id.to_string(), words))
-                    self.logs.push(Entry.error("Failed to load function {id.to_string()}\njava.util.concurrent.CompletionException: {message}").calcite(look))
-                },
+        if not self.world.functions.files.is_empty() {
+            self.ready_commands()
+            let set = self.commands.take() else return
+            var texts = JavaHashMap<Identifier, String>()
+            for (id, text) in self.world.functions.files {
+                texts.insert(id.copy(), text.copy())
             }
+            for (id, text) in texts {
+                match read_function(id.copy(), text.copy(), set.tree, set.types, self.function_level, self.lang, reading) {
+                    ok(f) => {
+                        names.add(id.copy(), none)
+                        self.functions.push(f)
+                    },
+                    err(message) => {
+                        // Calcite's words leave out the class where it's the usual one.
+                        let usual = "java.lang.IllegalArgumentException: "
+                        let words = if message.starts_with(usual) { message[usual.len()..] } else { message.copy() }
+                        let look = Look.Words(console_function_load_error(self.locale, id.to_string(), words))
+                        self.logs.push(Entry.error("Failed to load function {id.to_string()}\njava.util.concurrent.CompletionException: {message}").calcite(look))
+                    },
+                }
+            }
+            self.commands = some(set)
         }
-        self.commands = some(set)
         self.functions_loaded = self.functions.len()
         _ = build_tags(self.world.functions.tags, mut names, mut self.logs)
         self.ticking.clear()
@@ -100463,10 +100544,10 @@ impl Network {
             made = some((env.copy(), biomes.copy()))
         }
         let (env, biomes) = made ?? {
-            let biomes = if d < self.world.mobs.len() { self.world.mobs[d].attributes.copy() } else { List<Tag>() }
+            let biomes = if d < self.world.mobs.len() { self.world.mobs[d].attributes.copy() } else { Shared(List<Tag>()) }
             var e = self.world.dims[d].environment.copy()
             e.invalidate()
-            let fresh = (Shared(e), Shared(biomes))
+            let fresh = (Shared(e), biomes)
             self.envs_lent[d] = some((fresh.0.copy(), fresh.1.copy()))
             fresh
         }
@@ -100613,8 +100694,8 @@ impl Network {
         let dimension = self.world.dims[d].environment.reading(at, none, self.world.clocks, rain, thunder)
         var lent = LentAttribute { dimension: dimension, positional: positional, by_biomes: positional and self.biomes_set(d, at) }
         if positional and d < self.world.mobs.len() {
-            for b in 0..self.world.mobs[d].attributes.len() {
-                let biome = self.world.mobs[d].attributes[b].copy()
+            for b in 0..self.world.mobs[d].attributes.value.len() {
+                let biome = self.world.mobs[d].attributes.value[b].copy()
                 lent.biomes.push(self.world.dims[d].environment.reading(at, some(biome), self.world.clocks, rain, thunder))
             }
         }

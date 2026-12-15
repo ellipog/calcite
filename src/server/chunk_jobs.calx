@@ -5209,10 +5209,8 @@ impl Task for GenThread {
         let shared_ctx = Shared(context)
         var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: count.max(1), init_tx: some(init_tx), began: unsafe { Instant.now() }, stage_file: stage_file, stage_nanos: [0, 0, 0, 0, 0, 0], record_looks: record_looks, context: some(shared_ctx.copy()) }
         s.live_terrain = setup.terrain_hook != none
-        let saved_setup = setup.copy()
+        let saved_setup = setup
         let saved_templates: Sender<TemplateAsk>? = if let st = shared_templates { some(st.share()) } else { none }
-        var pending_setup: GenSetup? = some(setup)
-        var pending_templates: Sender<TemplateAsk>? = shared_templates
         var dispatch_out = dispatch_tx
         if let held = start_hold {
             var hold = held
@@ -5226,11 +5224,10 @@ impl Task for GenThread {
                     GenIn.Close => true,
                     _ => false,
                 }
-                if gen_in_needs_init(m) {
-                    if let ps = pending_setup.take() {
-                        s.init_pending = false
-                        init_gen_state(mut s, ps, pending_templates.take(), to_inbox.share())
-                    }
+                if gen_in_needs_init(m) and s.init_pending {
+                    s.init_pending = false
+                    let tmpl = if let st = saved_templates { some(st.share()) } else { none }
+                    init_gen_state(mut s, saved_setup.copy(), tmpl, to_inbox.share())
                 }
                 out.take_in(mut s, m)
                 if is_close {
@@ -5240,7 +5237,7 @@ impl Task for GenThread {
                 }
                 progressed = true
             }
-            if pending_setup == none and out.step(mut s) {
+            if not s.init_pending and out.step(mut s) {
                 s.busy()
                 progressed = true
             }
@@ -5253,7 +5250,7 @@ impl Task for GenThread {
                 // isn't work, such as the IO thread's notes of what it wrote, which come as the
                 // server saves, doesn't put that off (D260).
                 var next: GenIn? = none
-                if pending_setup == none {
+                if not s.init_pending {
                     let now = unsafe { Instant.now() }.nanos_since(s.began)
                     var wait_ns: u64? = none
                     if not s.settled {
@@ -5287,10 +5284,8 @@ impl Task for GenThread {
                         }
                     }
                 }
-                if next == none and pending_setup == none and s.settled and can_release_gen(s) {
+                if next == none and not s.init_pending and s.settled and can_release_gen(s) {
                     release_gen_state(mut s)
-                    pending_setup = some(saved_setup.copy())
-                    pending_templates = if let st = saved_templates { some(st.share()) } else { none }
                     s.init_pending = true
                     release_thread_mem()
                 }
@@ -5305,11 +5300,10 @@ impl Task for GenThread {
                     GenIn.Close => true,
                     _ => false,
                 }
-                if gen_in_needs_init(m) {
-                    if let ps = pending_setup.take() {
-                        s.init_pending = false
-                        init_gen_state(mut s, ps, pending_templates.take(), to_inbox.share())
-                    }
+                if gen_in_needs_init(m) and s.init_pending {
+                    s.init_pending = false
+                    let tmpl = if let st = saved_templates { some(st.share()) } else { none }
+                    init_gen_state(mut s, saved_setup.copy(), tmpl, to_inbox.share())
                 }
                 out.take_in(mut s, m)
                 if is_close {
@@ -6129,7 +6123,7 @@ impl GenOut {
                 }
                 tasks.send(GenGiven { task: GenTask.Jobs(s.epoch, jobs), changes: s.changes.copy() })
                 s.tasks_out += 1
-                let need_workers = s.tasks_out
+                let need_workers = if not s.join_urgent and s.want_queue.len() <= 1 and s.waiting_peeks.is_empty() { 1usize } else { s.tasks_out }
                 ensure_gen_workers(mut s, need_workers)
                 progressed = true
             }
@@ -6957,6 +6951,7 @@ fn release_gen_state(s: mut GenState) {
         var to = t.share()
         to.send(TemplateAsk.Forget)
     }
+    s.to_io.send(Ask.Trim)
     s.sched = none
     s.made = none
     s.to_tasks = none
@@ -7735,7 +7730,7 @@ impl ChunkJobs {
         if starts {
             self.start_gen()
         }
-        let io_limit = if self.bulk { MAX_IO_WORKERS_BULK } else { MAX_IO_WORKERS.min(4usize) }
+        let io_limit = if self.bulk { MAX_IO_WORKERS_BULK } else { MAX_IO_WORKERS.min(2usize) }
         let reader_cap = self.most.min(io_limit)
         if self.chunks_away >= self.started and self.started < reader_cap {
             self.add_worker()
@@ -7749,7 +7744,7 @@ impl ChunkJobs {
     pub fn read_starts_now(mut self, pos: ChunkPos) -> Proto {
         self.start()
         self.start_gen()
-        let io_limit = if self.bulk { MAX_IO_WORKERS_BULK } else { MAX_IO_WORKERS.min(4usize) }
+        let io_limit = if self.bulk { MAX_IO_WORKERS_BULK } else { MAX_IO_WORKERS.min(2usize) }
         let reader_cap = self.most.min(io_limit)
         if self.started == 0 or (self.chunks_away >= self.started and self.started < reader_cap) {
             self.add_worker()
@@ -7785,7 +7780,7 @@ impl ChunkJobs {
         self.begin_wave()
         self.start()
         self.start_gen()
-        let io_limit = if self.bulk { MAX_IO_WORKERS_BULK } else { MAX_IO_WORKERS.min(4usize) }
+        let io_limit = if self.bulk { MAX_IO_WORKERS_BULK } else { MAX_IO_WORKERS.min(2usize) }
         let reader_cap = self.most.min(io_limit)
         if self.chunks_away >= self.started and self.started < reader_cap {
             self.add_worker()
@@ -7806,7 +7801,7 @@ impl ChunkJobs {
     pub fn save_chunk(mut self, pos: ChunkPos, whole: own Whole, light: own LightData?) {
         self.start()
         self.saves_sent += 1
-        let io_limit = if self.bulk { MAX_IO_WORKERS_BULK } else { 2usize }
+        let io_limit = if self.bulk { MAX_IO_WORKERS_BULK } else { 1usize }
         let saver_cap = self.most.min(io_limit)
         if self.savers < saver_cap and (self.savers == 0 or self.saves_sent >= self.savers * 8 or self.save_pressured_flag) {
             _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker, saver: true }) }
@@ -8065,10 +8060,9 @@ impl ChunkJobs {
         return unsafe { reply.wait_for(5000000000) } ?? List<Entry>()
     }
 
-    /// Has the IO thread, started now if it hasn't, write no chunk ahead of the rescue journal, and
+    /// Has the IO thread, once it starts, write no chunk ahead of the rescue journal, and
     /// what the journal's saver tells it with (CAL-1040).
     pub fn gate(mut self) -> ChunkGate {
-        self.start()
         self.to_asks.send(Ask.Gate)
         return ChunkGate { to: self.to_asks.copy() }
     }
