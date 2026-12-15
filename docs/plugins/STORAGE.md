@@ -122,6 +122,8 @@ Move an item from a player to a chest in one batch. Delay or fail the player wri
 
 Unmentioned sections and fields stay unchanged. A metadata-only edit needs no section payload. On a conflict the P0 retry uses a full snapshot of sections and metadata. The negotiated path builds no whole-chunk NBT, even for that retry.
 
+**Rescue codec (D2379).** Format 3 uses the existing checksummed batch framing with distinct section snapshot and delta record kinds. A record carries its base and new revisions, followed by ordered section slots and named metadata edits. Values are opaque bytes; a clear is distinct from an empty value, and section slots preserve order even when two sections have the same height. Format-2 readers refuse the new header. Anvil and whole-NBT journals still write format 2. The section codec is not wired to the production writer or recovery yet.
+
 **Bounded I/O.** The storage context offers, for the provider's own store only:
 
 - scoped random and vectored reads and writes, through handles that are closed at drain;
