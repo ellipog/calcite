@@ -24,6 +24,7 @@ import std.bytes.{put_u32_le, u32_le}
 import std.env.{variable}
 import std.fs.{copy, copy_dir_all, is_dir, is_file, make_dir_all, metadata, remove_dir_all, remove_file, temp_dir, write_text}
 import std.net.{Net}
+import std.panic.{isolate}
 import std.path.{join}
 import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe, which}
@@ -43,7 +44,7 @@ import worldgen.facts.{Facts}
 // Claims the zombie's AI, and walks each zombie to 9.5, 2.5, looking there, with a hop now and
 // then, checking on the way what `sense` and `act` may and may not do; a check that fails
 // returns its own negative number. Each call draws one random number that decides, then @DRAWS@
-// more that decide nothing; with @STALL@, about one `act` in four stalls a while first.
+// more that decide nothing.
 const HERD: str = #"
 import calcite.abi
 import calcite.{BlockBox, CALL_KIND_PROVIDER, ENTITY_SNAPSHOT_SIZE, EntitySnapshot, LOG_LEVEL_INFO, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_OK, STATUS_WRONG_PHASE, Vec3}
@@ -51,7 +52,6 @@ import std.bytes.{put_u32_le, put_u64_le, u32_le, u64_le}
 import std.registration
 
 const DRAWS: i32 = @DRAWS@
-const STALL: bool = @STALL@
 const GOAL_X: f64 = 9.5
 const GOAL_Z: f64 = 2.5
 
@@ -72,20 +72,6 @@ fn load(ctx: u64) -> i32 {
     let (again, _) = claim(ctx, "minecraft:zombie", PROVIDER_MODE_REPLACE)
     if not registration.set(1, i64.wrap(handle)) { return -1 }
     return abi.log(ctx, LOG_LEVEL_INFO, "claims {bad} {wrap} {all} {brain} {item} {claimed} {again}")
-}
-
-// Asks the host for the mobs around `me` 5000 times: milliseconds by the clock, but little fuel,
-// since the host's own work burns none, so a short budget ends it over budget, not out of fuel.
-fn stall(ctx: u64, me: EntitySnapshot) -> i32 {
-    var world = 0u64
-    if abi.world_by_name(ctx, String("minecraft:overworld"), mut world) != STATUS_OK { return -1 }
-    let (x, z) = (i32.saturate(me.x.floor()), i32.saturate(me.z.floor()))
-    let box = BlockBox { min_x: x - 32, min_y: -64, min_z: z - 32, max_x: x + 32, max_y: 64, max_z: z + 32 }.encode()
-    var found = List<u8>()
-    for _ in 0..5000 {
-        if abi.entities_in_box(ctx, world, box, mut found) < 0 { return -1 }
-    }
-    return 0
 }
 
 fn sense(ctx: u64, me: EntitySnapshot) -> i32 {
@@ -153,9 +139,6 @@ fn act(ctx: u64, me: EntitySnapshot, input: List<u8>, decide: u64) -> i32 {
         if abi.mob_navigate(ctx, other, goal.encode(), 1.0) != STATUS_DENIED { return -36 }
         if abi.mob_stop(ctx, other) != STATUS_DENIED { return -37 }
         if abi.entity_set_velocity(ctx, other, Vec3 {}.encode()) != STATUS_DENIED { return -38 }
-    }
-    if STALL and decide % 4 == 1 {
-        if stall(ctx, me) != 0 { return -43 }
     }
     let (dx, dz) = (GOAL_X - me.x, GOAL_Z - me.z)
     if dx * dx + dz * dz < 1.0 {
@@ -901,9 +884,9 @@ fn manifest(id: String, events: bool) -> String {
 
 // The fixtures' folders under `plugins`, each a server's plugins.
 fn build_all(dir: String, calx: String, plugins: String) {
-    let herd = source(HERD, [("@DRAWS@", "16"), ("@STALL@", "true")])
+    let herd = source(HERD, [("@DRAWS@", "16")])
     build(dir.copy(), calx.copy(), "herd", "herd", herd, join(plugins.copy(), "herd"))
-    let calm = source(HERD, [("@DRAWS@", "0"), ("@STALL@", "false")])
+    let calm = source(HERD, [("@DRAWS@", "0")])
     build(dir.copy(), calx.copy(), "calm", "herd", calm, join(plugins.copy(), "calm"))
     build(dir.copy(), calx.copy(), "idle", "idle", String(IDLE), join(plugins.copy(), "idle"))
     let rivals = join(plugins.copy(), "rivals")
@@ -1181,12 +1164,13 @@ fn live_scene(v: Vanilla, dir: String, plugins: String?, name: str, threads: usi
 }
 
 // The scene recorded with the plugins in `plugins`, `tick_ms` a tick, their host bound to vanilla's
-// registries with `registries`.
-pub fn recorded_scene(v: Vanilla, dir: String, plugins: String, name: str, tick_ms: i32, registries: bool = false) -> Scene {
+// registries with `registries`, each call into the herd taking `herd_ns` where that isn't 0.
+pub fn recorded_scene(v: Vanilla, dir: String, plugins: String, name: str, tick_ms: i32, registries: bool = false, herd_ns: u64 = 0) -> Scene {
     let net = Net.new()!
     var server = mob_server(v, Link.record(net), join(dir.copy(), "world-{name}"))
     var host = mob_host(dir, plugins, name, tick_ms, 1000, true, false)
     if registries { host.bind_registries(v.registries.copy()) }
+    time_herd(mut host, herd_ns)
     _ = host.take_notices()
     server.install_plugins(host)
     var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
@@ -1199,16 +1183,26 @@ pub fn recorded_scene(v: Vanilla, dir: String, plugins: String, name: str, tick_
 }
 
 // The recording `log` replayed with the plugins in `plugins`, `tick_ms` a tick, their host bound to
-// vanilla's registries with `registries`: it must send and log what the recording did.
-pub fn replayed_scene(v: Vanilla, dir: String, plugins: String, name: str, tick_ms: i32, log: List<u8>, registries: bool = false) -> Scene {
+// vanilla's registries with `registries`, each call into the herd taking `herd_ns` where that isn't
+// 0: it must send and log what the recording did.
+pub fn replayed_scene(v: Vanilla, dir: String, plugins: String, name: str, tick_ms: i32, log: List<u8>, registries: bool = false, herd_ns: u64 = 0) -> Scene {
     var server = mob_server(v, Link.replay(log.copy())!, join(dir.copy(), "world-{name}"))
     var host = mob_host(dir, plugins, name, tick_ms, 1000, true, true)
     if registries { host.bind_registries(v.registries.copy()) }
+    time_herd(mut host, herd_ns)
     _ = host.take_notices()
     server.install_plugins(host)
     let report = server.replay_all()
     assert(report.same(), "{name}: the replay differs: {report.to_string()}")
     return scene_of(mut server)
+}
+
+// Times `host`'s calls on a set clock, each call into the herd taking `herd_ns`, so whether they
+// go over a budget doesn't depend on the machine; with 0, leaves them on the CPU clock.
+fn time_herd(host: mut PluginHost, herd_ns: u64) {
+    if herd_ns == 0 { return }
+    host.use_set_clock()
+    assert(host.set_call_time("herd", 0, herd_ns), "the host has no herd")
 }
 
 pub fn same_lines(a: List<String>, b: List<String>, what: String) {
@@ -2298,24 +2292,32 @@ fn conflicts(dir: String, plugins: String) {
     remove_file(overrides)!
 }
 
+// How long each call into the herd takes in `clocks`: a zombie's `sense` and `act` come to 1.2 ms
+// in a tick, so its `act` is over a 1 ms budget, its `sense` isn't, and neither is over 5 seconds.
+const HERD_CALL_NS: u64 = 600000
+
 // A recording whose `act` calls went over a 1 ms tick budget replays the same where the budget is
 // 5 seconds, and one with none over replays the same where the budget is 1 ms and the calls go
-// over it: each call ends as its recording's clock said.
+// over it: each call ends as its recording's clock said. The calls are timed on a set clock, so
+// which go over is the same on any machine (CAL-2215).
 fn clocks(v: Vanilla, dir: String, plugins: String) {
     let herd = join(plugins, "herd")
-    let tight = recorded_scene(v, dir.copy(), herd.copy(), "tight", 1)
+    let tight = recorded_scene(v, dir.copy(), herd.copy(), "tight", 1, herd_ns: HERD_CALL_NS)
     let tight_faults = faults_of(tight.notices, "herd")
     assert(tight.over > 0 and tight_faults.len() == tight.over, "the faults with a 1 ms budget, {tight.over} of them over it: {tight_faults}")
-    let loose = replayed_scene(v, dir.copy(), herd.copy(), "tight-back", 5000, tight.log)
+    for f in tight_faults {
+        assert(f.starts_with("mob_ai.act "), "a call other than an `act` went over 1 ms: {f}")
+    }
+    let loose = replayed_scene(v, dir.copy(), herd.copy(), "tight-back", 5000, tight.log, herd_ns: HERD_CALL_NS)
     assert(loose.over == tight.over and loose.plugins == tight.plugins, "replayed with time to spare: {loose.plugins}, {loose.over} over, against {tight.plugins}, {tight.over} over")
     same_lines(tight.zombie, loose.zombie, "the zombie replayed with time to spare")
     same_lines(tight.pig, loose.pig, "the pig replayed with time to spare")
     assert(tight.tape == loose.tape, "the levels' draws replayed otherwise with time to spare")
 
-    let easy = recorded_scene(v, dir.copy(), herd.copy(), "easy", 5000)
+    let easy = recorded_scene(v, dir.copy(), herd.copy(), "easy", 5000, herd_ns: HERD_CALL_NS)
     let easy_faults = faults_of(easy.notices, "herd")
     assert(easy.over == 0 and easy_faults.is_empty(), "the herd faulted with 5 seconds a tick: {easy_faults}")
-    let hurried = replayed_scene(v, dir, herd, "easy-back", 1, easy.log)
+    let hurried = replayed_scene(v, dir, herd, "easy-back", 1, easy.log, herd_ns: HERD_CALL_NS)
     assert(hurried.over == 0 and hurried.plugins == easy.plugins, "replayed in a hurry: {hurried.plugins}, {hurried.over} over, against {easy.plugins}")
     same_lines(easy.zombie, hurried.zombie, "the zombie replayed in a hurry")
     assert(easy.tape == hurried.tape, "the levels' draws replayed otherwise in a hurry")
@@ -2715,6 +2717,22 @@ pub fn main() {
     }
     // Release workers receive the suite and its fixtures, not the compiler.
     let dir = temp_dir()!
+    // The fixtures go whether the suite passes or panics, so a failed run leaves nothing in the
+    // temp folder (CAL-2215).
+    let published = match isolate(|| suite_in(dir.copy())) {
+        ok(published) => published,
+        err(p) => {
+            remove_dir_all(dir.copy())!
+            panic("{p}")
+        },
+    }
+    remove_dir_all(dir)!
+    if not published { println("ok") }
+}
+
+// Builds the fixtures in `dir`, or copies the published ones there, and runs the suite on them in a
+// child: true if it only published what it built.
+fn suite_in(dir: String) -> bool {
     let plugins = join(dir.copy(), "plugins")
     if let root = variable("CALCITE_MOB_AI_FIXTURES") {
         copy_dir_all(root, plugins.copy())!
@@ -2726,14 +2744,12 @@ pub fn main() {
         build_all(dir.copy(), calx, plugins.copy())
         if let root = variable("CALCITE_BUILD_MOB_AI_FIXTURES") {
             copy_dir_all(plugins, root)!
-            remove_dir_all(dir)!
-            return
+            return true
         }
     }
     if not is_dir(join(plugins.copy(), "reader-wasm")) { println("no wasm-ld, skipped the reader on Wasmtime") }
     // The child releases the mapped libraries before the parent removes the fixtures.
-    let child = Command.new(current_exe()).arg("plugin_mob_ai").env("CALCITE_MOB_AI_DIR", dir.copy()).output()!
+    let child = Command.new(current_exe()).arg("plugin_mob_ai").env("CALCITE_MOB_AI_DIR", dir).output()!
     assert(child.status.success(), "{child.text()}{child.error_text()}")
-    remove_dir_all(dir)!
-    println("ok")
+    return false
 }
