@@ -14,6 +14,7 @@ import nbt.tag.{Accounter, Tag}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.ids.{packet_names}
+import protocol.play.{ServerboundInteract, ServerboundUseItemOn}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader, Writer}
 import registry.codec.{Codecs}
@@ -28,13 +29,14 @@ import std.fs.{copy_dir_all, remove_dir_all, temp_dir, write_text}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe}
-import test.support.hostile.{Rig, answer, load_vanilla_data, named, open_server, stopped, use_item, with_registries}
+import test.support.hostile.{Rig, answer, load_vanilla_data, named, open_server, packet, stopped, use_item, with_registries}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.advancements.{Advancement, Advancements, Progress, SentAdvancements}
 import world.states.{StateCodec}
+import world.pos.{BlockPos}
 
 const GEMS: str = #"
-import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_ITEM, RegionCtx}
+import calcite.{AbiError, Entity, GlobalCtx, Inventory, LOG_LEVEL_INFO, REGISTRY_ITEM, RegionCtx}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, Part}
 import std.nbt.{Tag, encode_any, parse_snbt}
@@ -44,6 +46,9 @@ pub struct Gems {
     content: Content
     join: Join
     consumed: Consumed
+    use_block: UseBlock
+    use_entity: UseEntity
+    inventory_click: InventoryClick
 }
 
 pub struct Content {}
@@ -116,6 +121,53 @@ pub fn consumed(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.Int(count) = stack["count"] else fail AbiError { code: -1 }
     if count == 2 { try Event.cancel(ctx, true) }
     try ctx.log(LOG_LEVEL_INFO, "consumed {id} {count}")
+}
+
+@on("player_interact_block")
+pub fn use_block(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    _ = try ctx.player_location(player)
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    let Tag.Int(face) = e.fields["face"] else fail AbiError { code: -1 }
+    let Tag.Int(hand) = e.fields["hand"] else fail AbiError { code: -1 }
+    if pos[2] == 2 { try Event.cancel(ctx, true) }
+    let held = e.fields.contains("item")
+    try ctx.log(LOG_LEVEL_INFO, "use block {pos[0]} {pos[1]} {pos[2]} {face} {hand} {held}")
+}
+
+@on("player_interact_entity")
+pub fn use_entity(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    _ = try ctx.player_location(player)
+    let Tag.Long(raw) = e.fields["entity"] else fail AbiError { code: -1 }
+    if raw == 0 { fail AbiError { code: -1 } }
+    let Tag.Int(hand) = e.fields["hand"] else fail AbiError { code: -1 }
+    let snapshot = match ctx.entity_snapshot(Entity { raw: u64.wrap(raw) }) {
+        ok(_) => String("ok"),
+        err(failure) => String(failure.name()),
+    }
+    try Event.cancel(ctx, true)
+    try ctx.log(LOG_LEVEL_INFO, "use entity {hand} {snapshot}")
+}
+
+@on("inventory_click")
+pub fn inventory_click(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    _ = try ctx.player_location(player)
+    let Tag.Long(raw) = e.fields["inventory"] else fail AbiError { code: -1 }
+    let Tag.Int(slot) = e.fields["slot"] else fail AbiError { code: -1 }
+    let Tag.Int(button) = e.fields["button"] else fail AbiError { code: -1 }
+    let Tag.Int(action) = e.fields["action"] else fail AbiError { code: -1 }
+    let inventory = Inventory { raw: u64.wrap(raw) }
+    let size = try ctx.inventory_size(inventory)
+    if slot != 44 and not (size == 63 and slot == 0) { return }
+    let item = try ctx.inventory_get(inventory, u32.wrap(slot))
+    let read_only = match ctx.inventory_set(inventory, u32.wrap(slot), []) {
+        ok => String("ok"),
+        err(failure) => String(failure.name()),
+    }
+    try Event.cancel(ctx, true)
+    try ctx.log(LOG_LEVEL_INFO, "inventory click {size} {slot} {button} {action} {not item.is_empty()} {read_only}")
 }
 "#
 
@@ -331,9 +383,9 @@ fn hashed(c: Vanilla, stack: Tag?, w: mut Writer, count: i32? = none) {
 // A click on the inventory menu's `slot` with the left button, picking up or putting down, that
 // says the slot now holds `left`, or `left_count` of it, and the cursor `carried`, as the vanilla
 // client hashes them.
-fn click(c: Vanilla, state_id: i32, slot: i16, left: Tag?, carried: Tag?, left_count: i32? = none) -> List<u8> {
+fn click(c: Vanilla, state_id: i32, slot: i16, left: Tag?, carried: Tag?, left_count: i32? = none, menu: i32 = 0) -> List<u8> {
     var w = Writer.new()
-    w.varint(0)
+    w.varint(menu)
     w.varint(state_id)
     w.i16(slot)
     w.i8(0i8)
@@ -435,6 +487,77 @@ fn consume(rig: mut Rig, at: usize, runtime: String) {
                 assert(after != before and stack.contains("minecraft:glass_bottle"), "{runtime}: allowed {seconds}s use did not heal and leave a bottle: {before}, {after}, {stack}")
             }
         }
+    }
+}
+
+fn use_block_at(z: i32, sequence: i32) -> List<u8> {
+    return packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 1, y: -60, z: z }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: sequence }, State.Play)
+}
+
+fn expected_client_event(rig: mut Rig, expected: own String) {
+    let heard = lines(mut rig)
+    assert(heard == [expected], "event notices: {heard}")
+    let d = mut rig.server.driver.value else panic("no plugins")
+    assert(d.host.plugins[0].guard.client != 0 and d.host.client == 0, "event did not use and clear the client budget")
+    d.host.plugins[0].guard.client = 0
+}
+
+fn interaction_checks(c: mut Vanilla, rig: mut Rig, at: usize) {
+    rig.clients[at].listening = true
+    _ = answer(mut rig, String("item replace entity Steve hotbar.0 with minecraft:stone"))
+    _ = answer(mut rig, String("item replace entity Steve hotbar.8 with minecraft:stone"))
+    _ = answer(mut rig, String("setblock 1 -60 2 minecraft:lever[face=floor,facing=north]"))
+    _ = answer(mut rig, String(#"setblock 1 -60 3 minecraft:chest{Items:[{Slot:0b,id:"minecraft:stone",count:1}]}"#))
+    _ = answer(mut rig, String("tp Steve 1.5 -60 1.5"))
+    rig.accept_pending(at)
+    _ = lines(mut rig)
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.client = 0 }
+    rig.send(at, use_block_at(2, 11))
+    rig.tick()
+    expected_client_event(mut rig, String("use block 1 -60 2 1 0 true"))
+    let unpowered = answer(mut rig, String("execute if block 1 -60 2 minecraft:lever[powered=false]"))
+    assert(unpowered.contains("Test passed"), "cancelled use powered the lever")
+
+    let player_state = rig.clients[at].state_id
+    let from = kept_count(rig, at)
+    rig.send(at, click(c, player_state, 44i16, none, none))
+    rig.tick()
+    expected_client_event(mut rig, String("inventory click 46 44 0 0 true denied"))
+    let inventory = seen(mut c, rig, at, from, "cancelled inventory click")
+    assert(inventory.packets.contains("container_set_content"), "cancelled inventory click did not resync")
+    assert(field(inventory.slots[44].copy()!, "id") == some(Tag.Str(String("minecraft:stone"))), "cancelled click moved the stack")
+
+    _ = answer(mut rig, String("clear Steve minecraft:stone"))
+    rig.send(at, use_block_at(3, 12))
+    rig.tick()
+    expected_client_event(mut rig, String("use block 1 -60 3 1 0 false"))
+    let menu = rig.clients[at].container
+    assert(menu != 0, "allowed use did not open the chest")
+    let menu_state = rig.clients[at].state_id
+    rig.send(at, click(c, menu_state, 0i16, none, none, none, menu))
+    rig.tick()
+    expected_client_event(mut rig, String("inventory click 63 0 0 0 true denied"))
+    let kept = answer(mut rig, String("data get block 1 -60 3 Items[0].id"))
+    assert(kept.contains("minecraft:stone"), "cancelled chest click moved the stack")
+    var close = Writer.new()
+    close.varint(menu)
+    rig.send(at, named(String("container_close"), close))
+    rig.tick()
+
+    let seen_before = rig.clients[at].seen.len()
+    _ = answer(mut rig, String("summon chest_minecart 1.5 -60 1.5"))
+    rig.tick()
+    let ids = rig.clients[at].seen.copy()
+    assert(ids.len() > seen_before, "chest minecart not tracked")
+    let from_entity = kept_count(rig, at)
+    rig.send(at, packet(ServerboundInteract { entity_id: ids[ids.len() - 1], hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    expected_client_event(mut rig, String("use entity 0 unsupported"))
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let packets = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
+    for i in from_entity..packets.len() {
+        let (kind, _) = packets[i].copy()
+        assert(names[usize.wrap(kind)] != "open_screen", "cancelled use opened the minecart")
     }
 }
 
@@ -662,6 +785,7 @@ fn exercise(dir: String, runtime: String) {
     let box_picked = seen(mut c, rig, at, from, "box pick up")
     assert(box_picked.packets.is_empty(), "{runtime}: a box whose ruby is hashed as shown was resynced: {box_picked.packets}")
     consume(mut rig, at, runtime)
+    interaction_checks(mut c, mut rig, at)
     stopped(mut rig)
 }
 
