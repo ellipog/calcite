@@ -2,6 +2,7 @@ module test.plugin_worldgen
 
 import plugin.abi_v1.{AbiHandle, CHUNK_SECTION_SIZE, ChunkSection, CtxToken, FEATURES_ALL, FN_WORLDGEN_SECTION_READ, FN_WORLDGEN_SECTION_WRITE, FN_WORLDGEN_STAGE, HANDLE_PROVIDER, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, SCOPE_REGION, SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE, StageInfo, WORLDGEN_STAGE_TERRAIN}
 import plugin.abi_v1.{FN_RANDOM_BYTES, FN_RANDOM_U64, STATUS_UNSUPPORTED}
+import plugin.abi_v1.{FN_WORLDGEN_SECTIONS_READ, FN_WORLDGEN_SECTIONS_WRITE}
 import plugin.host.{Bindings, HostBox, collect_effects}
 import plugin.loader.{PluginHost}
 import plugin.registries.{PluginRegistries, entry_handle}
@@ -121,15 +122,31 @@ pub fn main() {
         data.reserved = 1
         check(write(mut host, ctx, -2, data) == STATUS_BAD_LAYOUT, "reserved field")
         check(read(mut host, ctx, -2).encode() == expected, "failed writes leave the previous edit intact")
+        let bulk: List<u8> = [0; 2 * CHUNK_SECTION_SIZE]
+        check(host.dispatch(FN_WORLDGEN_SECTIONS_READ, ctx, [address(bulk), u64(bulk.len())]) == i32.wrap(bulk.len()), "bulk read")
+        var sections = ChunkSection.decode_all(bulk)!
+        check(sections[0].encode() == expected and sections[1].biomes[63] == 3, "bulk order and read-your-writes")
+        sections[0].states[0] = 1
+        sections[1].reserved = 1
+        let malformed = ChunkSection.encode_all(sections)
+        check(host.dispatch(FN_WORLDGEN_SECTIONS_WRITE, ctx, [address(malformed), u64(malformed.len())]) == STATUS_BAD_LAYOUT, "bulk rejects a late invalid section")
+        check(read(mut host, ctx, -2).encode() == expected, "bulk validation is atomic")
+        sections[0].states[0] = 0
+        sections[1].reserved = 0
+        sections[1].states[0] = 1
+        let changed = ChunkSection.encode_all(sections)
+        check(host.dispatch(FN_WORLDGEN_SECTIONS_WRITE, ctx, [address(changed), u64(changed.len())]) == STATUS_OK, "stage every section")
         check(chunk.block(15, -17, 15) == 0, "unpublished while running")
         let effects = collect_effects(state, keep)
         host.end()
         gen.value.commit(effects.sections, mut chunk)
         if not keep {
             check(chunk.sections_definitely_equal(original, 0), "failed invocation rolls back")
+            check(chunk.block(0, -16, 0) == 0, "failed invocation rolls back the bulk write")
             continue
         }
         check(chunk.section_hash(0) == none and chunk.block(15, -17, 15) == 1 and chunk.block(3, -27, 7) == 0, "commit")
+        check(chunk.block(0, -16, 0) == 1, "committed bulk write reaches top section")
         check(chunk.height(WORLD_SURFACE, 3, 7) == -32 and chunk.height(WORLD_SURFACE_WG, 15, 15) == -16, "rebuild heights")
         check(chunk.biome_at(1, -31, 1) == 2 and chunk.biome_at(7, -17, 11) == 2 and chunk.noise_biome(1, -5, 2) == 2, "preserve detail and update both biome grids")
         b.generation = some(Shared(Generation.bind(info, b.worlds, b.custom.value, table, chunk)!))

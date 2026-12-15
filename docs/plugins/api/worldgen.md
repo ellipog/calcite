@@ -152,3 +152,35 @@ int32_t calcite_v1_worldgen_density(uint64_t ctx, uint64_t function, int32_t x, 
 | `z` | `i32` | Block Z. |
 
 Result: `f64`. The density.
+
+## worldgen_sections_read
+
+Reads every section of the chunk stage in one call, including the stage's pending writes.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 162 | 1.0 | worldgen | none | `worldgen` | version-resilient |
+
+```c
+int32_t calcite_v1_worldgen_sections_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. Consecutive little-endian `ChunkSection` records, from the world's lowest section to its highest.
+
+## worldgen_sections_write
+
+Stages a replacement for every section in one call. An invalid record leaves all pending writes unchanged.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 163 | 1.0 | worldgen | none | `worldgen` | version-resilient |
+
+```c
+int32_t calcite_v1_worldgen_sections_write(uint64_t ctx, const uint8_t* sections_ptr, size_t sections_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `sections` | `bytes` | Exactly `height / 16` consecutive little-endian `ChunkSection` records, lowest section first. |
+
+Returns 0 on success.
