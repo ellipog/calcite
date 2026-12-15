@@ -1,12 +1,13 @@
-// The nightly builds' release lines, five targets, archive metadata, requirements, start commands
-// and browser platform detection. Shared between the download page, its archive proxy routes, and
-// the interactive setup builder.
+// The nightly builds' release lines, five Standard targets and two Legacy x86-64-v2 ones, archive
+// metadata, requirements, start commands and browser platform detection. Shared between the
+// download page, its archive proxy routes, and the interactive setup builder. Detection only ever
+// picks a Standard target: a browser can't tell whether the processor has AVX2.
 
 import { SITE } from '@/lib/site';
 
 export type Os = 'windows' | 'linux' | 'macos';
 export type Arch = 'x64' | 'arm64';
-export type TargetId = 'windows-x64' | 'windows-arm64' | 'linux-x64' | 'linux-arm64' | 'macos-arm64';
+export type TargetId = 'windows-x64' | 'windows-arm64' | 'linux-x64' | 'linux-arm64' | 'macos-arm64' | 'windows-x64-v2' | 'linux-x64-v2';
 
 export interface ReleaseLine {
 	version: string;
@@ -113,6 +114,22 @@ export interface ReleaseBuild {
 	committedDate: string;
 	htmlUrl: string;
 	nightly: Nightly | null;
+	// The release's GitHub asset names, when the GitHub API listed them.
+	assets?: string[];
+}
+
+// The archive names a release publishes: its GitHub assets, else its nightly.json's, else null.
+export function releaseArchives(build: ReleaseBuild | null): ReadonlySet<string> | null {
+	const names = build?.assets ?? build?.nightly?.assets.map((a) => a.name);
+	return names ? new Set(names) : null;
+}
+
+// Whether a release offers `target`'s archive. With no list, only the Standard and Arm archives
+// are taken as published: a Legacy one is linked only when the release lists it, and never
+// replaced with the Standard one, which needs AVX2 (CAL-2107).
+export function offersTarget(target: BuildTarget, archives: ReadonlySet<string> | null): boolean {
+	if (archives) return archives.has(target.file);
+	return target.cpu !== 'legacy';
 }
 
 export function buildPluginApi(build: ReleaseBuild): string | undefined {
@@ -144,6 +161,8 @@ export interface BuildTarget {
 	arch: Arch;
 	archLabel: string;
 	label: string;
+	// x86-64 only: Standard builds count on AVX2 (x86-64-v3), Legacy ones on x86-64-v2 (CAL-2107).
+	cpu?: 'standard' | 'legacy';
 	file: string;
 	ext: 'zip' | 'tar.gz';
 	mime: 'application/zip' | 'application/gzip';
@@ -176,6 +195,7 @@ export const TARGET_LIST: readonly BuildTarget[] = [
 		arch: 'x64',
 		archLabel: 'x86-64',
 		label: 'Windows (x86-64)',
+		cpu: 'standard',
 		file: 'calcite-windows-x64.zip',
 		ext: 'zip',
 		mime: 'application/zip',
@@ -200,6 +220,7 @@ export const TARGET_LIST: readonly BuildTarget[] = [
 		arch: 'x64',
 		archLabel: 'x86-64',
 		label: 'Linux (x86-64)',
+		cpu: 'standard',
 		file: 'calcite-linux-x64.tar.gz',
 		ext: 'tar.gz',
 		mime: 'application/gzip',
@@ -229,6 +250,32 @@ export const TARGET_LIST: readonly BuildTarget[] = [
 		mime: 'application/gzip',
 		lang: 'sh',
 	},
+	{
+		id: 'windows-x64-v2',
+		os: 'windows',
+		osLabel: 'Windows',
+		arch: 'x64',
+		archLabel: 'x86-64-v2',
+		label: 'Windows (x86-64, Legacy)',
+		cpu: 'legacy',
+		file: 'calcite-windows-x64-v2.zip',
+		ext: 'zip',
+		mime: 'application/zip',
+		lang: 'powershell',
+	},
+	{
+		id: 'linux-x64-v2',
+		os: 'linux',
+		osLabel: 'Linux',
+		arch: 'x64',
+		archLabel: 'x86-64-v2',
+		label: 'Linux (x86-64, Legacy)',
+		cpu: 'legacy',
+		file: 'calcite-linux-x64-v2.tar.gz',
+		ext: 'tar.gz',
+		mime: 'application/gzip',
+		lang: 'sh',
+	},
 ] as const;
 
 export const TARGETS: Record<TargetId, BuildTarget> = Object.fromEntries(TARGET_LIST.map((t) => [t.id, t])) as Record<TargetId, BuildTarget>;
@@ -242,12 +289,17 @@ export function targetFor(os: Os, arch: Arch): TargetId {
 
 export const mb = (bytes: number) => `${(bytes / 1048576).toFixed(1)} MB`;
 
+const CPU_NOTE = {
+	standard: ' Needs AVX2 (x86-64-v3).',
+	legacy: ' For processors without AVX2 (x86-64-v2).',
+} as const;
+
 export function requirements(target: BuildTarget, n: Nightly | null): string {
-	if (target.id === 'windows-x64') return 'Windows 10 or 11, on x86-64.';
-	if (target.id === 'windows-arm64') return 'Windows 11, on ARM64.';
+	const cpu = target.cpu ? CPU_NOTE[target.cpu] : '';
+	if (target.os === 'windows') return target.arch === 'x64' ? `Windows 10 or 11, on x86-64.${cpu}` : 'Windows 11, on ARM64.';
 	if (target.id === 'macos-arm64') return 'macOS 11 or later, on Apple Silicon.';
 	const glibc = n?.glibc_by_arch?.[target.arch] ?? n?.glibc;
-	return `Linux on ${target.archLabel}, with ${glibc ? `glibc ${glibc} or later, ` : ''}libcurl and CA certificates.`;
+	return `Linux on ${target.archLabel}, with ${glibc ? `glibc ${glibc} or later, ` : ''}libcurl and CA certificates.${cpu}`;
 }
 
 export function startCommand(target: BuildTarget, archive = target.file, folder = 'calcite'): string {
