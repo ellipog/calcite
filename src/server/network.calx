@@ -71,7 +71,7 @@ import plugin.host.{NetCall, NetSubject, Post}
 import plugin.host.{InventoryChange, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, player_slot_id}
 import plugin.host.{BlockWrite, EntityDraws, LentWorlds, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, mob_handle}
 import plugin.abi_v1.{BlockBox}
-import plugin.abi_v1.{CALL_KIND_PROVIDER, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
+import plugin.abi_v1.{CALL_KIND_PROVIDER, HANDLE_PROVIDER, PROVIDER_AUTH_OP_LOGIN, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
 import plugin.isolation.{Clocked}
 import plugin.stats.{NO_PLUGIN, PluginRow, PluginTick, SLOT_COMMAND, SLOT_MOB_ACT, SLOT_MOB_GOAL, SLOT_MOB_SENSE, SLOT_RPC, SLOT_SUGGEST, slot_name as plugin_slot_name}
 import plugin.rpc_methods.{RpcMethod, error_data as rpc_error_data}
@@ -82,7 +82,7 @@ import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
 import world.entities.{MobClaims, MobSight, sight_of}
 import plugin.abi_v1.{Abilities as PluginAbilities}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
-import plugin.host.{Bindings, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects, frame_event}
+import plugin.host.{AUTH_CLAIM, AuthDecision, Bindings, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects, frame_event}
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
 import plugin.registries.{Def as PluginDef, entry_handle}
 import plugin.combat.{cooldown_answer, cooldown_input, damage_answer, damage_input, knockback_answer, knockback_input, op_handler, source_of, victim_snapshot}
@@ -22019,8 +22019,51 @@ impl Network {
             self.send(mut con, key_pkt, State.Login)
             return
         }
+        let owner = if let d = self.driver.value { d.host.bindings.auth_owner } else { none }
+        if let plugin = owner {
+            self.offline_auth(mut con, plugin)
+            return
+        }
         con.profile = some(GameProfile.offline(con.name.copy() ?? String()))
         con.login = LoginState.Verifying
+    }
+
+    fn offline_auth(mut self, con: mut Connection, plugin: u32) {
+        let handle = connection_handle(con.conn.slot(), con.accepted).raw
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("connection"), Tag.Long(i64.wrap(handle)))
+        fields.insert(String("name"), Tag.Str(con.name.copy() ?? String()))
+        fields.insert(String("address"), Tag.Str(con.ip.copy()))
+        var decision: AuthDecision? = none
+        if let ok(bytes) = frame_event(fields) {
+            var input = List<u8>()
+            put_u32_le(mut input, PROVIDER_AUTH_OP_LOGIN)
+            input.extend(bytes)
+            let client = plugin_client(con, PROTOCOL_STATE_LOGIN)
+            if let d = mut self.driver.value {
+                let claim = AbiHandle.make(HANDLE_PROVIDER, plugin, AUTH_CLAIM)
+                d.host.bindings.net = NetCall { connection: handle, state: PROTOCOL_STATE_LOGIN, kind: CALL_KIND_PROVIDER, target: claim.raw, auth: true }
+                d.host.client = client
+                let out = d.host.call(usize(plugin), "auth.login", SCOPE_NET, PluginBudget.Client, CALL_KIND_PROVIDER, claim.raw, input)
+                d.host.client = 0
+                d.host.bindings.net = NetCall()
+                if let fault = out.fault {
+                    if fault.disabled { d.disabled_during_dispatch = true }
+                } else if out.status != none and out.code() >= 0 {
+                    decision = out.effects.auth.copy()
+                }
+            }
+        }
+        match decision {
+            some(AuthDecision.Accept(profile)) => {
+                con.profile = some(profile)
+                con.login = LoginState.Verifying
+                return
+            },
+            some(AuthDecision.Refuse(reason)) => self.disconnect(mut con, reason),
+            none => self.disconnect(mut con, Component.translatable("multiplayer.disconnect.unverified_username", [])),
+        }
+        self.close(mut con)
     }
 
     // The client's X25519 public key and integrity HMAC signature, as `handleKey`. Encryption is

@@ -67,7 +67,7 @@ La fijación de una dimensión tiene preferencia sobre la fijación `*`. Una fij
 | `path_malus_set(target, path_type, malus)` | Nada. Fija el malus de un tipo de mob para un tipo de ruta, como dice [Costes de rutas](#path-costs). | `missing_capability` sin `providers`. `unsupported` para un tipo que no sea un mob. `bad_argument` para `*` o un objetivo que no sea un ID con espacio de nombres, un tipo de ruta que no exista, o un malus que no sea finito o sea menor que -1. `conflict` para un malus que fijó un cambio anterior. `wrong_phase` después de la carga. |
 | `path_block_type_set(state, path_type)` | Nada. Da un tipo de ruta a un estado de bloque. | `missing_capability` sin `providers`. `bad_argument` para un estado que ningún bloque tenga, o un tipo de ruta que un bloque no pueda tener por sí mismo. `conflict` para un estado al que un cambio anterior dio tipo. `wrong_phase` después de la carga. |
 
-Aún no están en el host: `auth_complete`. Devuelve `unsupported`.
+Un plugin con `providers` y `auth` puede reclamar `auth` en modo de reemplazo con el objetivo vacío. La operación `login` solo se ejecuta en conexiones directas en modo sin conexión, no con la autenticación de Mojang ni con el reenvío de Velocity. Llama a `auth_complete` antes de retornar. Un rechazo envía el motivo indicado; sin decisión o si el plugin falla, se deniega el acceso. Un perfil aceptado pasa por las comprobaciones de bloqueos, lista blanca, aforo y duplicados. No se admite completar más tarde.
 
 ## Comprobaciones de permisos {#permission-checks}
 
@@ -386,7 +386,7 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 | `"loot"` | `providers` | 0 `roll` | Tiradas de tablas de botín. |
 | `"recipes"` | `providers` | 0 `match` | Coincidencia de recetas y sus resultados. |
 | `"trades"` | `providers` | 0 `offers` | Ofertas de los aldeanos y del comerciante errante. |
-| `"auth"` | `providers` | 0 `login` | Decisiones de inicio de sesión en lugar de los servidores de sesión de Mojang. El proveedor decide con `auth_complete`. |
+| `"auth"` | `providers`, `auth` | 0 `login` | Identidad personalizada para conexiones directas en modo sin conexión. |
 | `"permissions"` | `providers` | 0 `check` | Comprobaciones de permisos. |
 | `"view"` | `providers` | 0 `chunk`, 1 `entity` | Lo que se envía a cada jugador, para bloques por jugador y disfraces. |
 
