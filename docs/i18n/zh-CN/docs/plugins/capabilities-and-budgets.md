@@ -38,7 +38,7 @@ ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`sessio
 | 针对客户端发送内容的调用，例如 `"player_move"` 处理函数 | 每次调用一个 tick 预算，每个客户端的调用限制在另一个 tick 预算中的一份之内（[洪泛](events.md#floods)） |
 | 世界生成阶段 | 世界生成预算，默认 500 ms，每个区块阶段一份 |
 | 其他插件对它的[服务](services.md#time)的调用 | 每次调用一个 tick 预算，与它自己在该 tick 中的调用分开计算，且不超过调用方剩余量减去 1 ms |
-| `on_load` 和 `on_unload` | 5 秒，WebAssembly 插件为 500 ms |
+| `on_load` 和 `on_unload` | 5 秒 |
 
 插件在某个 tick 中的调用用完 tick 预算后，它在该 tick 中之后的调用会被跳过，不算故障。
 

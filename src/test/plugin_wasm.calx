@@ -16,7 +16,7 @@ import plugin.abi_v1.{
     STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED, status_name,
 }
 import plugin.host.{HostBox}
-import plugin.isolation.{native_heap}
+import plugin.isolation.{LOAD_BUDGET_MS, native_heap}
 import plugin.wasm.{EXPORT_ON_LOAD, PluginRouter, WasmConfig, WasmError, WasmInstance, WasmLimits, WasmPlugin, WasmRuntime, WasmStores, event_call, wasmtime_version}
 import plugin.wasm_bridge.{EndpointCall, FaultKind, PluginEndpoint, PluginFault, PluginRuntime}
 import plugin.wasm_sidecar.{SidecarError, WASMTIME_VERSION, pin_for, pins}
@@ -359,6 +359,7 @@ extern "C" fn calx_random(ptr: *u8, len: usize)
 
 const VERSION: i32 = @VERSION@
 const ABI: u32 = @ABI@
+const LOAD_CHURN: u64 = 120000000
 const PLAYER: u64 = 0x0100000100000007
 const SERVICE: u64 = 0x0D00000100000001
 
@@ -403,6 +404,9 @@ fn on_load(ctx: u64) -> i32 {
     if VERSION == 3 {
         return -10
     }
+    if VERSION == 5 and churn(LOAD_CHURN) == 0 {
+        return -11
+    }
     if VERSION == 4 {
         panic("load boom")
     }
@@ -422,6 +426,17 @@ fn spin(seed: u64) -> i32 {
         x = x * 6364136223846793005 + 1442695040888963407
     }
     return i32.wrap(x)
+}
+
+// Steps an LCG `steps` times, which no compiler can fold away.
+fn churn(steps: u64) -> u64 {
+    var x = 1u64
+    var i = 0u64
+    while i < steps {
+        x = x * 6364136223846793005 + 1442695040888963407
+        i += 1
+    }
+    return x
 }
 
 fn recurse(depth: u32) -> i32 {
@@ -713,6 +728,31 @@ fn guest_stack(rt: WasmRuntime, bytes: List<u8>) {
     check(stack.pooled(SCOPE_REGION) == 0, "a worker with an exhausted stack isn't pooled")
     var replacement = worker(mut stack, SCOPE_REGION, 0)
     same(recursive_call(mut replacement, mut host, mut slot, 5)!, 100, "a fresh worker can recurse")
+}
+
+// A WebAssembly plugin's on_load gets a native plugin's 5 s (CAL-2153). This one burns about
+// 2,900,000,000 fuel, more than twice the 500 ms it used to get, so the old budget stops it on every
+// machine, and making its instance still gets 500 ms.
+fn load_budget(rt: WasmRuntime, calx: String, dir: String) {
+    let limits = WasmLimits {}
+    check(limits.load_ms == u32.wrap(LOAD_BUDGET_MS) and limits.setup_ms == 500, "a load's budget and an instance's setup: {limits.load_ms} {limits.setup_ms}")
+    let slow = build(calx, dir, "slow", plugin_source(5, 0x10000))
+    var slot: (dyn HostV1)? = some(mock(tokens()))
+    var p = load(rt, "slow", slow.copy(), CAPS_GRANTED, WasmLimits {})
+    let started = unsafe { Instant.now() }
+    match p.on_load(mut slot, load_ctx()) {
+        ok(n) => same(n, 0, "a load past 500 ms of fuel"),
+        err(f) => panic("a load past 500 ms of fuel faulted: {f.alert(Locale.En)}"),
+    }
+    let ms = unsafe { Instant.now() }.nanos_since(started) / 1000000
+    let burned = p.global_fuel()
+    let old_cap = 500u64 * limits.fuel_per_ms
+    check(burned > 2 * old_cap, "the load burned {burned} fuel in {ms} ms, more than twice the old 500 ms")
+    var short = load(rt, "short", slow, CAPS_GRANTED, WasmLimits { load_ms: 500 })
+    match short.on_load(mut slot, load_ctx()) {
+        ok(n) => panic("the same load on the old 500 ms returned {n}"),
+        err(f) => check(f.kind == FaultKind.Fuel(500) or f.kind == FaultKind.Time(500), "the same load on the old 500 ms: {f.alert(Locale.En)}"),
+    }
 }
 
 fn faults_and_budgets(rt: WasmRuntime, bytes: List<u8>) {
@@ -1180,6 +1220,7 @@ fn with_wasmtime(calx: String, root: String) {
     exhausted_rollback(rt, calx.copy(), dir.copy(), basic.copy())
     hot_reload(rt, calx.copy(), dir.copy(), basic.copy())
     cross_runtime(rt, basic)
+    load_budget(rt, calx.copy(), dir.copy())
     load_errors(rt, calx, dir.copy())
     remove_dir_all(dir)!
 }
