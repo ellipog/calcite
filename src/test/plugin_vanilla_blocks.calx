@@ -5,24 +5,28 @@
 /// stone shown as glass, and either way a `shown` that isn't a vanilla state; a plugin with
 /// `modded_clients` keeps its own light. The lit lamp lights the world as a lit redstone lamp
 /// does, and a vanilla client is sent only vanilla states for the custom ones, in the chunks it
-/// joins to and in block updates, one copy for every such client watching. A chunk that can't be
-/// translated for one fails its connection as vanilla's encoder fails a packet it can't write.
+/// joins to and in block updates, one copy for every such client watching, and as a fake falling
+/// block's state. A chunk that can't be translated for one fails its connection as vanilla's
+/// encoder fails a packet it can't write.
 module test.plugin_vanilla_blocks
 
-import plugin.abi_v1.{REGISTRY_BLOCK}
+import java.uuid.{Uuid}
+import plugin.abi_v1.{REGISTRY_BLOCK, VIRTUAL_KIND_FAKE_ENTITY}
 import plugin.block_views.{BlockView}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.registries.{Def, PluginRegistries, state_values}
+import plugin.virtual.{FAKE_FIRST, read_spec}
 import plugin.wasm.{WasmConfig}
 import protocol.configuration.{ServerboundFinishConfiguration}
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundLevelChunkWithLight}
+import protocol.play.{ClientboundAddEntity, ClientboundLevelChunkWithLight}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader, Writer}
 import nbt.snbt.{parse}
 import std.crypto.{RsaKey}
 import std.env.{variable}
 import std.fs.{copy_dir_all, remove_dir_all, temp_dir, write_text}
+import std.nbt.{encode_any, parse_snbt}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe}
@@ -449,6 +453,15 @@ fn exercise(dir: String, runtime: String) {
     let second_got = updates(rig, second, second_from, names.copy())
     assert(first_got == [lit_lamp] and second_got == [lit_lamp], "{runtime}: the block set while both watch was sent as {first_got} and {second_got}, not {lit_lamp}")
 
+    // A plugin's fake falling block of a custom state is sent as its shown state, as a real one is.
+    let shown_from = kept_count(rig, first)
+    var fake = read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_nbt("\{world: \"overworld\", type: \"falling_block\", pos: [4.5d, 200.0d, 4.5d], data: {lit}\}"), STATE_COUNT, none)!
+    if let e = mut fake.entity { e.eid = FAKE_FIRST }
+    rig.server.show_fake_entity_for_test(1, Uuid.name_based("OfflinePlayer:Steve".to_bytes()), fake)
+    rig.tick()
+    let falling = falling_states(rig, first, shown_from, names.copy())
+    assert(falling == [lit_lamp], "{runtime}: the fake falling block was sent as {falling}, not {lit_lamp}")
+
     // A chunk translated and compressed once is kept for the next such client while another is
     // still to be sent it: here Wes, who never says it got its first batch, so is sent no more.
     // Wes goes away and back, and waits for chunk 0 0 again.
@@ -568,6 +581,36 @@ fn updates(rig: Rig, at: usize, from: usize, names: List<String>) -> List<u32> {
         var rd = Reader.new(payload)
         _ = rd.i64()!
         out.push(u32.wrap(rd.varint()!))
+    }
+    return out
+}
+
+// A plugin's spec, `snbt`, as the bytes a plugin passes.
+fn spec_nbt(snbt: String) -> List<u8> {
+    var out = List<u8>()
+    encode_any(parse_snbt(snbt)!, mut out)
+    return out
+}
+
+// The data, a falling block's state, of each entity the client `at` was spawned from its packet
+// `from` on.
+fn falling_states(rig: Rig, at: usize, from: usize, names: List<String>) -> List<u32> {
+    let watched = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
+    var out: List<u32> = []
+    for i in from..watched.len() {
+        let (id, payload) = watched[i].copy()
+        if names[usize.wrap(id)] != "add_entity" { continue }
+        var rd = Reader.new(payload)
+        let p = ClientboundAddEntity.read(mut rd)!
+        var body = Reader.new(p.body)
+        // Its UUID, type, where it is, its still movement, which way it faces, then its data.
+        _ = body.i64()!
+        _ = body.i64()!
+        _ = body.varint()!
+        for _ in 0..3 { _ = body.f64()! }
+        assert(body.u8()! == 0u8, "a fake entity sent moving")
+        for _ in 0..3 { _ = body.i8()! }
+        out.push(u32.wrap(body.varint()!))
     }
     return out
 }

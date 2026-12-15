@@ -7,7 +7,7 @@ description: ホログラム、ボスバー、偽のブロックなど、パケ�
 
 仮想オブジェクトは、一部のプレイヤーに送られるパケットの中だけに存在します：本物の代わりに表示されるブロック、エンティティ、浮かぶテキスト、ボスバーなどです。サーバーはそのためのブロックやエンティティを保持せず、表示されたプレイヤーだけがそれを見ます。
 
-偽のブロックは動作します。ほかの種類はまだ作られておらず、`virtual_create` はそれらに `unsupported` を返します。どれが動作するかは[種類](#kinds)の表にあります。どれかを使う前に `has_feature(FEATURE_VIRTUAL)` で確認してください。
+偽のブロック、偽のエンティティ、ホログラムは動作します。ほかの種類はまだ作られておらず、`virtual_create` はそれらに `unsupported` を返します。どれが動作するかは[種類](#kinds)の表にあります。どれかを使う前に `has_feature(FEATURE_VIRTUAL)` で確認してください。
 
 ## 呼び出し {#calls}
 
@@ -34,8 +34,8 @@ description: ホログラム、ボスバー、偽のブロックなど、パケ�
 | 種類 | 内容 | 動作 |
 | --- | --- | --- |
 | `VIRTUAL_KIND_FAKE_BLOCK` | 本物の代わりに表示されるブロック。 | はい |
-| `VIRTUAL_KIND_FAKE_ENTITY` | エンティティ。ディスプレイエンティティを含みます。 | いいえ |
-| `VIRTUAL_KIND_HOLOGRAM` | ある位置に浮かぶ数行のテキスト。 | いいえ |
+| `VIRTUAL_KIND_FAKE_ENTITY` | エンティティ。ディスプレイエンティティを含みます。 | はい |
+| `VIRTUAL_KIND_HOLOGRAM` | ある位置に浮かぶ数行のテキスト。 | はい |
 | `VIRTUAL_KIND_BOSS_BAR` | ボスバー。 | いいえ |
 | `VIRTUAL_KIND_SCOREBOARD` | サイドバー、名前の下、またはリストの目的。 | いいえ |
 | `VIRTUAL_KIND_TAB_LIST` | タブリストのヘッダー、フッター、項目。 | いいえ |
@@ -86,11 +86,54 @@ fn row_for(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> V
 - クライアントは偽のブロックと衝突しますが、サーバーは衝突しません。空中の偽の床に立つプレイヤーはサーバーから見ると浮いていて、クライアントにしかないブロックの上に立つプレイヤーと同じく、80 tick 後に飛行としてキックされます。クライアントが地面にいると言うのに足元に何もないとき、サーバーはプレイヤーの足元のブロックを送り直し、それには偽の床が表示されます。
 - 偽のブロックは本物のブロックのブロックエンティティを隠します：偽のブロックが表示されている間はそのデータが送られず、隠すと再び送られます。偽のチェストや看板にはブロックエンティティがないので、空や白紙で表示されます。
 
+## 偽のエンティティとホログラム {#fake-entities-and-holograms}
+
+偽のエンティティのオブジェクトは、クライアントに送れる種類のエンティティ 1 体です。プレイヤーとエンダードラゴンは除きます。ホログラムは、見ている人のほうを向くテキストディスプレイで、そのテキストは行から作られます。
+
+| フィールド | 型 | 内容 |
+| --- | --- | --- |
+| `world` | String | ワールド。作成時に必須。 |
+| `pos` | 3 つの double のリスト | 位置：x、y、z。作成時に必須。 |
+| `rotation` | 2 つの float のリスト | ヨーとピッチ（度）。省略時は 0 と 0。 |
+| `range` | Int | プレイヤーが水平に何ブロック離れたところから見えるか。1 からその種類自身の範囲までで、既定値もその範囲です。 |
+| `type` | String | 偽のエンティティのみ。エンティティの種類。`"zombie"` や `"minecraft:block_display"` など。作成時に必須。 |
+| `data` | Int | 偽のエンティティのみ。スポーンパケットのデータ。落下するブロックの状態 ID など。本物の落下するブロックと同じく、各クライアントにはそのクライアントでのその状態の番号で送られます。省略時は 0。 |
+| `invisible` | Byte | 偽のエンティティのみ。透明なら 1、そうでなければ 0。 |
+| `pose` | String | 偽のエンティティのみ。姿勢を小文字の名前で。`"crouching"` や `"sleeping"` など。 |
+| `lines` | リスト | ホログラムのみ。各行は文字列かテキストコンポーネントで、最大 256 行。 |
+| `nbt` | コンパウンド | エンティティのセーブデータにある形の値。下の一覧から。 |
+
+`nbt` では、どの種類でも `CustomName`、`CustomNameVisible`、`Silent`、`NoGravity`、`Glowing`、`TicksFrozen` を渡せます。ブロック、アイテム、テキストのディスプレイは、さらにディスプレイのフィールド（`transformation`、`billboard`、`brightness`、`view_range`、`shadow_radius`、`shadow_strength`、`width`、`height`、`glow_color_override`、`interpolation_duration`、`start_interpolation`、`teleport_duration`）と、それぞれ自身のもの（`block_state`、`item` と `item_display`、または `text`、`line_width`、`text_opacity`、`background`、`shadow`、`see_through`、`default_background`、`alignment`）を渡せます。インタラクションは `width`、`height`、`response` を渡せます。値はエンティティ自身の読み込みと同じように読まれるので、読めない値は既定値のままになります。ホログラムのテキストは `nbt` ではなく `lines` から作られます。
+
+更新ではこれらのどのフィールドも渡せ、残りはそのまま保たれます。`nbt` の値は以前に渡したものに追加されます。新しい `type` は、`range` を渡さない限りその種類の範囲を取り、`nbt` の値はどの種類でも持てるものだけを残します。各プレイヤーはすべてのプラグインのオブジェクトを合わせて最大 4096 体の偽のエンティティを見ます。オブジェクトのフィールドは、行とすべての更新の `nbt` の値を含めて最大 256 KiB で、文字列はそれぞれ Modified UTF-8 で最大 65535 バイト、リストと複合タグはホットリスタートが引き継ぐ形で最大 512 階層です。その形では行は 4 階層、`nbt` の値は 2 階層の内側にあります。また、呼び出しの 1048576 個の偽のブロックに対して 1 個と、16 バイトごとにさらに 1 個として数えられます。1 つのプラグインの偽のエンティティとホログラムは合わせて最大 32 MiB で、それを超える作成や更新は `denied` になります。
+
+```calx
+import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
+import calcite.kit.{Source, to_bytes}
+import std.nbt.{Tag}
+
+// Shows the player who ran the command two lines of text only they see.
+fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
+    let player = src.player() else fail AbiError { code: -1 }
+    var spec = LinkedMap<String, Tag>()
+    spec.insert(String("world"), Tag.String(String("overworld")))
+    spec.insert(String("pos"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+    spec.insert(String("lines"), Tag.List([Tag.String(String("Welcome")), Tag.String(String("to the shop"))]))
+    let o = try ctx.virtual_create(VIRTUAL_KIND_HOLOGRAM, to_bytes(Tag.Compound(spec)))
+    try ctx.virtual_show(o, player)
+    return o
+}
+```
+
+表示されたプレイヤーには、偽のエンティティがそのクライアントの持つチャンクの中にあり、水平距離がその範囲と視界距離の小さいほう以内になったときに送られます。本物のエンティティと同じです。その外に出ると取り除かれ、戻ってくると再び送られます。移動や値の変更はそのまま送られ、種類やワールドが変わると取り除かれてから再び送られます。
+
+偽のエンティティを見るのはクライアントだけです。ひとりでに動いたり、落ちたり、音を立てたりはせず、サーバーはそれへのプレイヤーの攻撃や使用を無視します。そのネットワーク ID は負の値なので、本物のエンティティの ID を取ったり共有したりすることはありません。プラグインの生のパケットが、あるクライアントで偽のエンティティの ID を持つ本物のエンティティをスポーンさせた場合、そのクライアントでは偽のほうが別の ID に移されます。
+
 ## リロードと再起動 {#reloads-and-restarts}
 
 リロードでは、新しいバージョンの読み込みが終わると古いバージョンのオブジェクトがすべてのプレイヤーから取り除かれ、古いハンドルはそれ以降無効になります。リロードが失敗した場合、古いバージョンは自分のオブジェクトを持ち続けます。プラグインをアンロードするか、フォールトの後に無効にすると、そのオブジェクトは取り除かれます。
 
-ホットリスタートは、すべてのオブジェクトとそのハンドル、それを見ているプレイヤーを引き継ぎます。プレイ中のまま残ったプレイヤーは見ていたものを見続け、構成をもう一度通ったプレイヤーには偽のブロックが入ったチャンクが送られます。新しいプロセスでプラグインが読み込まれなかった場合、そのオブジェクトは取り除かれ、本物のブロックが送り直されます。
+ホットリスタートは、すべてのオブジェクトとそのハンドル、それを見ているプレイヤーを引き継ぎます。プレイ中のまま残ったプレイヤーは見ていたものを見続け、構成をもう一度通ったプレイヤーには偽のブロックが入ったチャンクが送られます。偽のエンティティは、プレイヤーが引き継がれるときに取り除かれてから再び送られます。新しいプロセスでプラグインが読み込まれなかった場合、そのオブジェクトは取り除かれ、本物のブロックが送り直されます。
 
 退出したプレイヤーは、再参加したときに何も見えません。オブジェクトをもう一度表示してください。
 
