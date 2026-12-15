@@ -156,6 +156,7 @@ import world.bone_meal.{Meal, grow_crop, grow_water_plant}
 import world.level_writer.{LevelWriter, UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UPDATE_LIMIT, UPDATE_MOVE_BY_PISTON, UPDATE_NEIGHBORS, UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, UPDATE_SKIP_ON_PLACE, UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE}
 import world.light.{CompactLayer, CompactLight, SkySources, expand_compact_layer}
 import world.mob.{ChestAt, GoalAnswer, GoalCalls, Mob, MobLight, bed_wake, held_name}
+import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RULE_NEIGHBOR, RuleAction, RuleSkips}
 import world.goals.{Grazed, PluginGoal}
 import world.navigation.{NavLevel, SentBlock, SentLog}
 import world.entity_facts.{MONSTER}
@@ -2557,6 +2558,17 @@ pub struct Level {
     /// may hurt an entity a claim covers on the server's thread and takes away after; none
     /// otherwise, and always on a worker's view of it, whose mobs no such claim covers (CAL-2186).
     pub plugin_combat: dyn CombatCalls? = none
+    /// The blocks plugins claim for `block_rules` ops, as the network last set them; a worker's
+    /// view has the live level's (CAL-2201).
+    pub block_rules: BlockRules = BlockRules {}
+    /// What calls the claimed ops, which the network sets on a live level with claims; none
+    /// otherwise, and always on a worker's view of it (CAL-2203).
+    pub rule_calls: dyn BlockRuleCalls? = none
+    /// The claimed ops reached where no plugin could be asked, each answering vanilla.
+    pub rule_skips: RuleSkips = RuleSkips {}
+    /// Whether a claimed op reached with no caller panics, as tests have it, rather than
+    /// answering vanilla and counting it.
+    pub strict_rules: bool = false
 }
 
 /// How many ticks a level may go without a ticket that keeps it ticking before its fight,
@@ -3220,6 +3232,11 @@ impl Level {
         v.value.ahead_pass = self.ahead_pass
         v.value.shapes_revision = self.shapes_revision
         v.value.block_entity_made = self.block_entity_made.copy()
+        // The claims, never their caller, so a claimed op a view reaches is counted (CAL-2203).
+        if self.block_rules.on or v.value.block_rules.on {
+            v.value.block_rules = self.block_rules.copy()
+        }
+        v.value.strict_rules = self.strict_rules
         // A command between waves can move the border without editing terrain.
         v.value.place.border_min_x = self.place.border_min_x
         v.value.place.border_min_z = self.place.border_min_z
@@ -3251,6 +3268,16 @@ impl Level {
     pub fn accept_mob_reads(self, view: Level) {
         self.asked_chunks.collect(view.asked_chunks)
         view.asked_chunks.taken()
+    }
+
+    /// Takes the claimed ops a worker's view `view` reached with no plugin to ask into the
+    /// level's own counts, which stay 0 (CAL-2203).
+    pub fn accept_rule_skips(mut self, view: mut Level) {
+        if view.rule_skips.no_caller != 0 or view.rule_skips.mid_call != 0 {
+            self.rule_skips.no_caller += view.rule_skips.no_caller
+            self.rule_skips.mid_call += view.rule_skips.mid_call
+            view.rule_skips = RuleSkips {}
+        }
     }
 
     /// Gives the level `random` as its own, as the server seeds it.
@@ -11066,10 +11093,22 @@ impl Level {
     }
 
     // `NeighborUpdater.executeUpdate`: the block `state` at x, y, z told `source` beside it
-    // changed, with the orientation `o` (CAL-704).
+    // changed, with the orientation `o` (CAL-704). A block plugins claim for `neighbor_changed`
+    // runs its chain here, in its `neighborChanged`'s place, and vanilla's code only where the
+    // chain hands it on (CAL-2203).
     fn neighbour_update(mut self, state: u32, x: i32, y: i32, z: i32, source: u32, moved: bool, o: Orientation?) {
         let some_env = self.env.copy()
         let shared = some_env else return
+        if self.block_rules.on and self.block_rules.claims(shared.value.facts.block(state), RULE_NEIGHBOR) {
+            match self.rule_neighbor(NeighborAsk { state: state, x: x, y: y, z: z, source: source, moved: moved, o: o }) {
+                RuleAction.Vanilla => {},
+                RuleAction.Keep => return,
+                RuleAction.Set(s) => {
+                    _ = self.set_block_limited(x, y, z, s, 3, UPDATE_LIMIT)
+                    return
+                },
+            }
+        }
         let orientation = if let told = o { u32.wrap(told.index()) } else { NO_ORIENTATION }
         match on_neighbour_changed(shared.value, mut self, state, x, y, z, source, moved, o) {
             ok => {},
@@ -11090,6 +11129,24 @@ impl Level {
         self.queue.push(QueueEntry.Callback(BlockAsk { bit: bit, x: x, y: y, z: z, state: state, other: other, moved: moved, orientation: orientation }))
     }
 
+    // What the chain for `ask`'s claimed block answers to `neighbor_changed`: vanilla where no
+    // plugin can be asked, with no caller, as on a worker's view, which panics with
+    // `strict_rules`, or while the host is in another plugin's call; each counted.
+    fn rule_neighbor(mut self, ask: NeighborAsk) -> RuleAction {
+        if let calls = mut self.rule_calls {
+            if let answer = calls.neighbor_changed(ask) {
+                return answer
+            }
+            self.rule_skips.mid_call += 1
+            return RuleAction.Vanilla
+        }
+        if self.strict_rules {
+            panic("a claimed block's neighbor_changed was reached at {ask.x}, {ask.y}, {ask.z} with no plugin caller")
+        }
+        self.rule_skips.no_caller += 1
+        return RuleAction.Vanilla
+    }
+
     // `ServerLevel.updateNeighborsAt(pos, block)`: the six around the block at x, y, z told
     // `source` there changed, as one `MultiNeighborUpdate`, with the orientation
     // `initialOrientation(this, null, null)` draws from the level's random first where the world
@@ -11102,6 +11159,8 @@ impl Level {
     fn update_neighbours_at_fast(mut self, f: Facts, x: i32, y: i32, z: i32, source: u32, li: usize, k: i64) {
         if self.update_count == 0 and not self.debug_views.neighbors and not self.experimental_redstone and self.max_chained != 0 {
             let same_chunk = (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.region == none and not self.peeking and self.post_center == none and self.asked_chunks.hit(k, READ_FULL, true)
+            // A plain block plugins claim for `neighbor_changed` is told too (CAL-2203).
+            let ruled = self.block_rules.on
             var i = 0
             while i < 6 {
                 let d = update_order(i)
@@ -11114,7 +11173,8 @@ impl Level {
                     self.state_or_report(f, nx, ny, nz)
                 }
                 if let s = s_opt {
-                    if not f.is_plain_neighbour(f.block(s)) {
+                    let b = f.block(s)
+                    if not f.is_plain_neighbour(b) or (ruled and self.block_rules.claims(b, RULE_NEIGHBOR)) {
                         self.add_and_run(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, skip: -1, next: i, o: none })
                         return
                     }
@@ -11195,7 +11255,9 @@ impl Level {
                 let bu = f.block(su)
                 let bn = f.block(sn)
                 let bs = f.block(ss)
-                if f.is_plain_neighbour(bw) and f.is_plain_neighbour(be) and f.is_plain_neighbour(bd) and f.is_plain_neighbour(bu) and f.is_plain_neighbour(bn) and f.is_plain_neighbour(bs) {
+                // A plain block plugins claim for `neighbor_changed` is told too (CAL-2203).
+                let ruled = self.block_rules.on and (self.block_rules.claims(bw, RULE_NEIGHBOR) or self.block_rules.claims(be, RULE_NEIGHBOR) or self.block_rules.claims(bd, RULE_NEIGHBOR) or self.block_rules.claims(bu, RULE_NEIGHBOR) or self.block_rules.claims(bn, RULE_NEIGHBOR) or self.block_rules.claims(bs, RULE_NEIGHBOR))
+                if not ruled and f.is_plain_neighbour(bw) and f.is_plain_neighbour(be) and f.is_plain_neighbour(bd) and f.is_plain_neighbour(bu) and f.is_plain_neighbour(bn) and f.is_plain_neighbour(bs) {
                     if f.is_plain_shape(bw) and f.is_plain_shape(be) and f.is_plain_shape(bn) and f.is_plain_shape(bs) and f.is_plain_shape(bd) and f.is_plain_shape(bu) {
                         return
                     }
