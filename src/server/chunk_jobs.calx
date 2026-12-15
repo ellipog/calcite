@@ -7275,6 +7275,8 @@ pub fn check_diag_read_only(waker: Waker) -> String {
 /// disk, so it writes no chunk ahead of them (CAL-1040).
 pub struct ChunkGate {
     to: Sender<Ask>
+    started: Receiver<bool>? = none
+    is_started: bool = true
 }
 
 impl ChunkGate {
@@ -7302,6 +7304,21 @@ impl ChunkGate {
     /// Asks the IO thread to flush held chunks with `need <= limit` after a frozen-tick atomic
     /// snapshot has durably synced, without advancing `ChunkGate.durable` (CAL-1761, CAL-1945).
     pub fn flush_up_to(mut self, limit: u64, to: own Sender<bool>) {
+        if not self.is_started {
+            if let rx = self.started.take() {
+                var r = rx
+                if r.next() != none {
+                    self.is_started = true
+                } else {
+                    self.started = some(r)
+                }
+            }
+        }
+        if not self.is_started {
+            var reply = to
+            reply.send(true)
+            return
+        }
         self.to.send(Ask.FlushUpTo(limit, to))
     }
 }
@@ -7365,6 +7382,7 @@ pub struct ChunkJobs {
     context: ChunkContext
     // The region files, until the IO thread takes them, and what wakes the poll.
     storage: RecordStore?
+    gate_notify: List<Sender<bool>> = List<Sender<bool>>()
     waker: Waker
     // What the generator's made from, until its thread takes it, and the queue to that thread.
     gen: GenSetup?
@@ -8064,6 +8082,11 @@ impl ChunkJobs {
     /// what the journal's saver tells it with (CAL-1040).
     pub fn gate(mut self) -> ChunkGate {
         self.to_asks.send(Ask.Gate)
+        if self.storage != none {
+            let rx = Receiver<bool>()
+            self.gate_notify.push(rx.sender())
+            return ChunkGate { to: self.to_asks.copy(), started: some(rx), is_started: false }
+        }
         return ChunkGate { to: self.to_asks.copy() }
     }
 
@@ -8229,6 +8252,10 @@ impl ChunkJobs {
     // generator or worker threads.
     fn start(mut self) {
         let storage = self.storage.take() else return
+        for i in 0..self.gate_notify.len() {
+            self.gate_notify[i].send(true)
+        }
+        self.gate_notify.clear()
         let cache_recent = not self.record_looks and self.context.contain_test.decode == none
         var empty_chunk: Shared<Chunk>? = none
         if cache_recent and self.context.sections > 0 {
