@@ -28,7 +28,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-The host finds players' entities through `player_entity`, and mobs only in a [mob AI provider's](providers.md#mob-ai) calls. Besides `entity_snapshot`, those calls also have `entities_in_box`, and `act` has `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect` and `entity_remove_effect` for its own mob. The rest return `unsupported`.
+The host finds players' entities through `player_entity`, and mobs only in a [mob AI provider's](providers.md#mob-ai) calls. Besides `entity_snapshot`, those calls also have `entities_in_box`, and `act` has `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect` and `entity_remove_effect` for its own mob. A command's call has `entity_spawn`. The rest return `unsupported`.
 
 ## Snapshots
 
@@ -53,7 +53,7 @@ It fails with `stale_handle` for an entity it can't find, and `out_of_region` fo
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Reads the entity, as above. | `stale_handle`, `out_of_region`. |
 | `entities_in_box(world, box)` | A snapshot of every entity whose position is in a `BlockBox`, in a fixed order: players, then mobs as they were when the tick's `sense` calls began. Only in mob AI calls. | `unsupported` elsewhere. |
-| `entity_spawn(world, kind, at, nbt)` | Spawns an entity, as `/summon` does, and returns it. `nbt` is extra entity NBT, or empty. Needs `world_write`. | `unsupported`. |
+| `entity_spawn(world, kind, at, nbt)` | Spawns an entity of a vanilla or [custom](#custom-entity-types) type, as `/summon` does, once the call returns, and returns it. It takes its ID and UUID in the call, in the order `/summon` would, and an ender dragon's parts take the next ones. A mount or rider `/summon` adds with it, such as a spider jockey's, takes its own after the call's other spawns. `nbt` is extra entity NBT, or empty. Needs `world_write`. Only in a command's call. A call that faults spawns nothing. | `out_of_region` for a position in another world or outside the call's region; `wrong_scope` in a global command's call; `denied` for a type that can't be summoned, or on peaceful one `/summon` refuses there; `bad_argument` for a position outside the world or NBT that isn't a compound or has `Passengers`; `bad_layout` for `nbt` that doesn't read; `wrong_phase` outside a command's call. |
 | `entity_remove(entity)` | Removes the entity without killing it, so it drops nothing. Needs `world_write`. | `unsupported`. |
 | `entity_teleport(entity, to)` | Moves the entity to a `Location`, handing it over to another region if the destination is there. Needs `world_write`. | `unsupported`. |
 | `entity_set_velocity(entity, velocity)` | Sets the motion, in blocks per tick. Needs `world_write`. Only for the acting mob in a mob AI provider's `act`, applied with its other orders. | `wrong_phase` in `sense`, `denied` for another entity and `unsupported` outside mob AI calls. |
@@ -64,6 +64,12 @@ It fails with `stale_handle` for an entity it can't find, and `out_of_region` fo
 | `entity_nbt_read(entity)` | The entity's NBT, as `/data get entity` shows it. | `unsupported`. |
 | `entity_nbt_merge(entity, nbt)` | Merges NBT into the entity, as `/data merge entity` does. Needs `world_write`. | `unsupported`. |
 
-Not in the host yet: `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_nbt_read`, `entity_nbt_merge`. They return `unsupported`.
+Not in the host yet: `entity_remove`, `entity_teleport`, `entity_nbt_read`, `entity_nbt_merge`. They return `unsupported`.
+
+## Custom entity types
+
+An entity type a plugin [registers](registries.md) is spawned by `entity_spawn`, and by `/summon` where it's `summonable`. Its entity has a position, a rotation, tags and the rest every entity has, at the type's size, which can be 0 by 0. It doesn't move by itself yet. Saved, it keeps every key the server doesn't read, such as the plugin's own. A saved one whose plugin isn't loaded is dropped as its chunk loads, as vanilla drops an entity of a type it doesn't know.
+
+A client is sent the entity only if its connection's [remap](raw-packets.md#registry-remapping) gives the type an ID, which a vanilla client's doesn't. Its name in messages, such as `/summon`'s, has no tooltip, which a client that doesn't know the type can't read.
 
 Reference: [entity](api/entity.md).

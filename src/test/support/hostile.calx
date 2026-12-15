@@ -11,6 +11,7 @@ import nbt.tag.{Accounter, Tag, read_any}
 import pack.data.{Data}
 import pack.resources.{KnownPack, Resources}
 import pack.vanilla.{vanilla_jar, vanilla_only}
+import plugin.registries.{PluginRegistries}
 import protocol.codec.{Codec}
 import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
 import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
@@ -65,6 +66,21 @@ pub struct Vanilla {
     pub world: World
 }
 
+const RIG_SEED: i64 = 20261207
+
+// The rig's server properties: a flat world with no spawn protection, so a player who isn't an
+// operator uses the scene's blocks too, and a small view and simulation distance (5x5 = 25
+// chunks, blocks -32..47), which covers every scene and regression test without generating 441
+// chunks per server.
+fn rig_properties() -> ServerProperties {
+    var props = ServerProperties.defaults()
+    props.level_type = String("minecraft:flat")
+    props.spawn_protection = 0
+    props.view_distance = 2
+    props.simulation_distance = 2
+    return props
+}
+
 pub fn load_vanilla_data() -> Vanilla {
     var logs = List<Entry>()
     let zip = vanilla_jar(String("oracle/jars/server-26.4.jar"))!
@@ -79,17 +95,8 @@ pub fn load_vanilla_data() -> Vanilla {
     let recipes = Shared(Recipes.of(shared_reg.value, Streams.new(), mut logs))
     let packs: List<KnownPack?> = [some(core())]
     let configuration = Configuration.new("calcite", [], feature_ids(VANILLA_FEATURES), shared_reg.value, packs)
-    var props = ServerProperties.defaults()
-    props.level_type = String("minecraft:flat")
-    // No spawn protection, so a player who isn't an operator uses the scene's blocks too.
-    props.spawn_protection = 0
-    // Small view/simulation distance (5x5 = 25 chunks, blocks -32..47) covers every scene and
-    // regression test without generating 441 chunks per server.
-    props.view_distance = 2
-    props.simulation_distance = 2
-    let seed = 20261207i64
-    let gen = WorldGenSettings.new_world(seed, false, String("minecraft:flat"))
-    var world = World.load(props, seed, shared_reg.copy(), chat_types.copy(), gen.dimensions, some(data.copy()), shared_lang.copy())!
+    let gen = WorldGenSettings.new_world(RIG_SEED, false, String("minecraft:flat"))
+    var world = World.load(rig_properties(), RIG_SEED, shared_reg.copy(), chat_types.copy(), gen.dimensions, some(data.copy()), shared_lang.copy())!
     world.set_data(data)
     world.advancements = some(advancements.copy())
     world.recipes = some(recipes.copy())
@@ -120,6 +127,27 @@ pub fn with_registries(v: Vanilla, registries: own Registries) -> Vanilla {
     }
     return Vanilla {
         registries: shared,
+        lang: v.lang.copy(),
+        resources: v.resources.copy(),
+        chat_types: v.chat_types.copy(),
+        advancements: v.advancements.copy(),
+        recipes: v.recipes.copy(),
+        configuration: v.configuration.copy(),
+        world: world,
+    }
+}
+
+/// Vanilla's data with its world loaded with the plugins' `custom` blocks, as a server that loads
+/// plugins first loads it, so its levels hold their states.
+pub fn with_plugin_blocks(v: Vanilla, custom: Shared<PluginRegistries>) -> Vanilla {
+    let data = Shared(Data.of_zip(vanilla_jar(String("oracle/jars/server-26.4.jar"))!))
+    let gen = WorldGenSettings.new_world(RIG_SEED, false, String("minecraft:flat"))
+    var world = World.load_with_plugins(rig_properties(), RIG_SEED, v.registries.copy(), v.chat_types.copy(), gen.dimensions, some(data.copy()), v.lang.copy(), some(custom.copy()))!
+    world.set_data(data)
+    world.advancements = some(v.advancements.copy())
+    world.recipes = some(v.recipes.copy())
+    return Vanilla {
+        registries: v.registries.copy(),
         lang: v.lang.copy(),
         resources: v.resources.copy(),
         chat_types: v.chat_types.copy(),
@@ -234,21 +262,22 @@ pub fn new_server(v: Vanilla, net: Net, rsa: RsaKey, folder: String) -> Network 
     return open_server(v, net, rsa, folder, true)
 }
 
-pub fn open_server(v: Vanilla, net: Net, rsa: RsaKey, folder: String, wipe: bool) -> Network {
+/// With `compression` 0 or more, it compresses packets of that many bytes or more.
+pub fn open_server(v: Vanilla, net: Net, rsa: RsaKey, folder: String, wipe: bool, compression: i32 = -1) -> Network {
     _ = rsa
-    return open_server_on(v, Link.live(net), folder, wipe)
+    return open_server_on(v, Link.live(net), folder, wipe, true, none, compression)
 }
 
 /// `open_server` on `link`, which can record or replay what the server is handed, its world kept
 /// in `folder` where `stores`. A replay has no folders: what the recording read comes from its log.
 /// With `velocity`, it's behind a Velocity proxy with that secret.
-pub fn open_server_on(v: Vanilla, link: own Link, folder: String, wipe: bool, stores: bool = true, velocity: String? = none) -> Network {
-    return open_server_with(v, link, folder, wipe, stores, none, velocity)
+pub fn open_server_on(v: Vanilla, link: own Link, folder: String, wipe: bool, stores: bool = true, velocity: String? = none, compression: i32 = -1) -> Network {
+    return open_server_with(v, link, folder, wipe, stores, none, velocity, compression)
 }
 
 /// `open_server_on` with the random sequences `sequences`, as a restart reads them from the save,
 /// where given.
-pub fn open_server_with(v: Vanilla, link: own Link, folder: String, wipe: bool, stores: bool, sequences: RandomSequences?, velocity: String? = none) -> Network {
+pub fn open_server_with(v: Vanilla, link: own Link, folder: String, wipe: bool, stores: bool, sequences: RandomSequences?, velocity: String? = none, compression: i32 = -1) -> Network {
     if wipe and is_dir(folder.copy()) {
         remove_dir_all(folder.copy())!
     }
@@ -257,7 +286,7 @@ pub fn open_server_with(v: Vanilla, link: own Link, folder: String, wipe: bool, 
     // it (CAL-1386).
     world.sequences = some(if let s = sequences { s.copy() } else { RandomSequences() })
     let configuration = v.configuration.copy()
-    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: velocity.copy(), rate_limit: 0, login_throttle: 0 }
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: compression, log_ips: true, prevent_proxy_connections: false, velocity_secret: velocity.copy(), rate_limit: 0, login_throttle: 0 }
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
     var network = Network.new(link, status, settings, v.lang.value.copy(), Services.offline(), configuration, world)
     network.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
@@ -337,6 +366,9 @@ pub struct Client {
     // The boss bar operations it's been sent, by their ordinals: shown 0, taken away 1, its
     // progress 2, name 3, style 4 and properties 5.
     pub boss: List<i32> = List<i32>()
+    // The threshold the server's `setup_compression` gave, which it compresses with from the
+    // login's acknowledgement on; -1 where it gave none.
+    pub compression: i32 = -1
 }
 
 // What a client's shown once the fuzz is past the door: menus and their contents, trades, sign
@@ -386,6 +418,10 @@ impl Peer for Client {
         self.server_conn = none
     }
 
+    fn compressing(self) -> bool {
+        return self.codec.compressing()
+    }
+
     // Reads all that's come, noting what the fuzz draws on.
     fn receive(mut self, net: Net) -> bool {
         _ = self.codec.read_from(net, self.conn)
@@ -408,6 +444,8 @@ impl Peer for Client {
                 if id < before.len() {
                     if before[id] == "login_finished" or before[id] == "finish_configuration" {
                         self.finished = true
+                    } else if self.state == State.Login and before[id] == "setup_compression" {
+                        self.compression = r.varint()!
                     }
                 }
                 continue
@@ -658,7 +696,14 @@ impl Rig {
     pub fn configure(mut self, name: String) -> usize {
         let at = self.hello(name)
         self.until_finished(at)
-        self.send(at, packet(ServerboundLoginAcknowledged {}, State.Login))
+        // Compression the server set up starts both ways once the login's acknowledged.
+        let net = self.net
+        self.clients[at].send(net, packet(ServerboundLoginAcknowledged {}, State.Login))
+        let threshold = self.clients[at].compression
+        if threshold >= 0 {
+            self.clients[at].codec.start_compression(threshold)
+        }
+        self.settle()
         self.clients[at].state = State.Configuration
         self.clients[at].finished = false
         self.send(at, packet(ServerboundClientInformation { information: information() }, State.Configuration))

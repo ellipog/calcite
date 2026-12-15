@@ -37,7 +37,7 @@ pub struct LampItem {
 | `@item(id, base:)` | フィールドとその既定値を定義のキーとするアイテム：`max_stack`（`i32`）、`components`（コンパウンドの SNBT を書いた `String`。例：`#"{'minecraft:rarity': 'rare'}"#`）、`block` と `base`（`String`）、`creative`（`bool`）。`base` はフィールドの代わりに引数でも指定できます。ほかの名前や型のフィールド、または 1 から 99 の範囲外の `max_stack` や ID ではない `block` や `base` のようにサーバーが受け付けない値があると、ビルドに失敗します。 |
 | `@entity(id)` | 同じようにして作るエンティティの種類。キーは `width`、`height`、`eye_height`（`f32`）、`category`（`String`）、`tracking_range`、`update_interval`（`i32`）、`fire_immune`、`summonable`（`bool`）、`data`（スロットのコンパウンドのリストの SNBT を書いた `String`）、`callbacks`（`List<String>`）。`data` のスロットの `codec` と、その `default` が合っているかどうかは、サーバーがプラグインを読み込むときに確かめます。 |
 
-ブロックの `hardness` や一部のステートでの明るさなど、フィールドでは指定できないキーは、専用のパーツで `registry_register` と `block_states_register` を使って登録します。同じランプを、点灯時にレベル 12 の明るさで光るようにしたものです：
+ブロックの `resistance` や一部のステートでのレッドストーン信号など、フィールドでは指定できないキーは、専用のパーツで `registry_register` と `block_states_register` を使って登録します。同じランプを、石と同じ爆発耐性にし、点灯時に強さ 15 のレッドストーン信号を出すようにしたものです：
 
 ```calx
 import calcite.{AbiError, GlobalCtx, REGISTRY_BLOCK, REGISTRY_ITEM, STATUS_BAD_ARGUMENT}
@@ -54,8 +54,8 @@ pub struct Content {}
 
 impl Part for Content {
     fn part_load(ctx: GlobalCtx) ! AbiError {
-        let lamp = try ctx.registry_register(REGISTRY_BLOCK, String("lamp"), try nbt(#"{template: "minecraft:redstone_lamp", hardness: 0.3f, item: "lamps:lamp"}"#))
-        _ = try ctx.block_states_register(lamp, try nbt(#"{properties: {lit: ["false", "true"]}, states: [{when: {lit: "true"}, light: 12}]}"#))
+        let lamp = try ctx.registry_register(REGISTRY_BLOCK, String("lamp"), try nbt(#"{template: "minecraft:redstone_lamp", resistance: 6.0f, item: "lamps:lamp"}"#))
+        _ = try ctx.block_states_register(lamp, try nbt(#"{properties: {lit: ["false", "true"]}, states: [{when: {lit: "true"}, weak: 15}]}"#))
         _ = try ctx.registry_register(REGISTRY_ITEM, String("lamp"), try nbt(#"{block: "lamps:lamp", base: "minecraft:redstone_lamp"}"#))
     }
 }
@@ -80,8 +80,8 @@ grant = ["registries"]
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `registry_register(registry, name, definition)` | `REGISTRY_*` のレジストリにエントリを追加し、そのハンドルを返します。`name` はプラグインの名前空間（プラグインの ID）に入ります：`lamp` と `lamps:lamp` は同じです。`definition` は下のキーからなる NBT コンパウンドです。 | `registries` がなければ `missing_capability`。読み込み後は `wrong_phase`。レジストリでないレジストリ、ID でないか別の名前空間にある名前、NBT コンパウンドでないか読み取れない定義、または `modded_clients` がないときの `base` のないアイテムは `bad_argument`。使用済みの名前は `conflict`。呼び出しに対して大きすぎる定義は `budget_exceeded`。 |
-| `block_states_register(block, properties)` | カスタムブロックにステートを与え、最初のステートの ID を返します。残りのステートは混合基数の順で続きます。プロパティは名前順で、最後のプロパティが最も速く変わります。 | `missing_capability`。読み込み後、ステートがすでに与えられたブロック、または次のブロックが登録された後は `wrong_phase`。カスタムブロックでないハンドルは `bad_handle`。ほかのプラグインのブロックは `denied`。読み取れないプロパティは `bad_argument`。`budget_exceeded`。 |
+| `registry_register(registry, name, definition)` | `REGISTRY_*` のレジストリにエントリを追加し、そのハンドルを返します。`name` はプラグインの名前空間（プラグインの ID）に入ります：`lamp` と `lamps:lamp` は同じです。`definition` は下のキーからなる NBT コンパウンドです。 | `registries` がなければ `missing_capability`。読み込み後は `wrong_phase`。レジストリでないレジストリ、ID でないか別の名前空間にある名前、NBT コンパウンドでないか読み取れない定義、`modded_clients` がないときの `base` のないアイテム、`shown` がバニラのブロックステートでないブロック、または `modded_clients` がないときに、バニラのクライアントがサーバーの持つものと違うように予測するブロックは `bad_argument`。使用済みの名前は `conflict`。呼び出しに対して大きすぎる定義は `budget_exceeded`。 |
+| `block_states_register(block, properties)` | カスタムブロックにステートを与え、最初のステートの ID を返します。残りのステートは混合基数の順で続きます。プロパティは名前順で、最後のプロパティが最も速く変わります。 | `missing_capability`。読み込み後、ステートがすでに与えられたブロック、または次のブロックが登録された後は `wrong_phase`。カスタムブロックでないハンドルは `bad_handle`。ほかのプラグインのブロックは `denied`。読み取れないプロパティ、バニラのブロックステートでない `shown`、または `modded_clients` がないときに、バニラのクライアントがサーバーの持つものと違うように予測するステートは `bad_argument`。`budget_exceeded`。 |
 
 `properties` は次の要素からなるコンパウンドです：各プロパティの値のリストである `properties`、既定のステートの値である `default`、コンパウンドのリストである `states`。`states` の各コンパウンドは、一致するプロパティの値である `when` と、それらのステートが独自に持つ明るさ、形状、信号のブロックキーを持ちます。ブロックは 65,536 個までステートを持てます。`0`、`1`、`2` のように `i32` から 1 ずつ増える値は整数プロパティになり、`i32` に収まる必要があるため、2,147,483,647 以下から始まってそれを超える値は `bad_argument` で拒否されます。ブロックのステートは、同じキーで定義の中に書くこともできます。次のブロックが登録される前に与えてください：何も与えられなかったブロックのステートは 1 つです。
 
@@ -91,7 +91,7 @@ grant = ["registries"]
 
 | レジストリ | 定義のキー |
 | --- | --- |
-| `REGISTRY_BLOCK` | `template`（動作を受け継ぐバニラのブロック、既定値 `minecraft:stone`）、`hardness`、`resistance`、`sound`、`light` と `opacity`（0 から 15）、`collision` と `outline`（ブロックの 16 分の 1 単位の箱 `[x0, y0, z0, x1, y1, z1]` のリスト）、`weak`、`strong`、`conductor`（レッドストーン信号）、`replaceable`、`random_ticks`、`block_entity`、`item`、およびステート。 |
+| `REGISTRY_BLOCK` | `template`（動作を受け継ぐバニラのブロック、既定値 `minecraft:stone`）、`shown`（バニラのクライアントに代わりに表示するバニラのステート、例えば `minecraft:oak_slab[type=top]`）、`hardness`、`resistance`、`sound`、`light` と `opacity`（0 から 15）、`collision` と `outline`（ブロックの 16 分の 1 単位の箱 `[x0, y0, z0, x1, y1, z1]` のリスト）、`weak`、`strong`、`conductor`（レッドストーン信号）、`replaceable`、`random_ticks`、`block_entity`、`item`、およびステート。 |
 | `REGISTRY_ITEM` | `max_stack`（1 から 99、既定値 64）、`components`（スタックが別の指定をしない限りすべてのスタックが持つデータコンポーネント）、`block`（設置するブロック）、`base`（バニラのクライアントに代わりに見せるバニラのアイテム）、`creative`（クリエイティブのプレイヤーが作れるかどうか、既定値 true）。 |
 | `REGISTRY_DATA_COMPONENT_TYPE` | `codec`、`persistent`、`synced`。 |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`（置かれうるブロック）、`ticks`、`sync`（変更をチャンクのプレイヤーに送るかどうか）。 |
@@ -110,7 +110,17 @@ grant = ["registries"]
 
 バイオーム、ディメンションの種類、エンチャント、ダメージの種類は同期されるレジストリです：サーバーは各クライアントのコンフィグレーション中にそれらを送り、カスタムエントリは送る内容に追加されます。
 
-ほかのレジストリは送られません。クライアントはそれらのエントリを自身の Mod から知っており、サーバーはカスタムのブロックやエンティティを数値 ID で送るため、同じエントリを追加する Mod のないクライアントはそれを表示できません。例外は `base` を持つアイテム（下記）と、コマンドツリーです。コマンドツリーはカスタムの引数の種類の代わりにその `fallback` を指定します。Mod がエントリに異なる番号を付けている Mod 入りクライアントには、その接続用のリマップを通してクライアント自身の ID が送られます。これは[生のパケットと Mod 入りクライアント](raw-packets.md)で説明しています。
+ほかのレジストリは送られません。クライアントはそれらのエントリを自身の Mod から知っており、サーバーはカスタムのエンティティを数値 ID で送るため、同じエントリを追加する Mod のないクライアントはそれを表示できません。例外はブロックと `base` を持つアイテム（下記）と、コマンドツリーです。コマンドツリーはカスタムの引数の種類の代わりにその `fallback` を指定します。Mod がエントリに異なる番号を付けている Mod 入りクライアントには、その接続用のリマップを通してクライアント自身の ID が送られます。これは[生のパケットと Mod 入りクライアント](raw-packets.md)で説明しています。
+
+### バニラのクライアントでのブロック {#blocks-on-vanilla-clients}
+
+カスタムブロックの各ステートは、バニラのステートとして送られます。`shown` が指定するステート、または既定では、両方が持つプロパティについて同じ値を持つテンプレートのステートです。`shown` が省いたプロパティは、表示されるブロックがそのプロパティを持つ場合、カスタムのステートの値になります。カスタムの種類のブロックエンティティは、そのブロックがすべて同じブロックとして表示される場合はそのブロックのバニラの種類として送られ、そうでなければ送られません。
+
+テンプレートのプロパティと同じ名前のプロパティは、各ステートにテンプレートの対応するステートの動作を与えます。`minecraft:redstone_lamp` をテンプレートとし `lit` プロパティを持つブロックは点灯時に明るさ 15 になり、`minecraft:oak_door` をテンプレートとしドアのプロパティを持つブロックは各ステートでドアの形になります。テンプレートのプロパティにない値は、テンプレートの既定値になります。定義で指定したキーはテンプレートのものより優先されます。
+
+バニラのクライアントはブロックの動作の一部を予測します。衝突判定とアウトラインの形、明るさと不透明度、流体、置き換え可能かどうか、硬さ、そして使ったときの動作です。これらのどれかでステートが表示されるステートと異なるブロックは、プラグインが `modded_clients` を持たない限りサーバーが拒否します。バニラのクライアントがサーバーとは違うように衝突し、照らし、採掘し、使ってしまうからです。`use` コールバックを持つブロックは、チェストやドアのように、クライアントが使ったときの動作を予測するブロックとして表示することはできません。テンプレートの使ったときの動作をそのまま使うブロックには、テンプレートのすべてのプロパティが、テンプレートと同じ値で同じ順に必要です。花、竹、足場、粉雪のように、置かれた場所や上に乗っているものによってクライアントが形を動かすブロックとして表示するブロックも拒否されます。サーバーはカスタムブロックの形を動かさないからです。音、レッドストーン信号、爆発耐性、ランダムティックは予測されないので、異なっていてもかまいません。バニラのブロックステートでない `shown` は、`modded_clients` の有無にかかわらず拒否されます。
+
+バニラのクライアントに送られるブロックのタグと統計には、カスタムブロックは含まれません。ブロックの独自のリマップを持つ接続と、プラグインがサーバーのためにブロックをリマップしている間のすべての接続には、代わりにリマップされた ID が送られます。ワールドはカスタムブロックを ID で保存し、プラグインのないサーバーはそれを空気として読み込みます。
 
 ### バニラのクライアントでのアイテム {#items-on-vanilla-clients}
 
