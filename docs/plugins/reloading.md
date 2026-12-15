@@ -60,7 +60,7 @@ The server refuses a reload, and the old version runs on, where:
 - another reload is being made ready;
 - the plugin isn't running, its file is gone, or two files have its ID;
 - the new version fails the checks a start makes: its API or protocol version, its trust, or its build;
-- the plugin generates terrain, or registers content or network hooks that clients get when they join;
+- the plugin generates terrain, or the new version adds, removes or changes custom registry entries or network hooks that clients get when they join;
 - the new version is granted other capabilities or is trusted differently, or ships other data or resource packs;
 - a plugin that depends on it needs a version the new one isn't, and isn't reloaded after it with a new version that takes it, or the new one needs a plugin that isn't running at the version it asks for;
 - the new version breaks a plugin that calls one of its services, and that plugin isn't reloaded after it;
@@ -68,7 +68,7 @@ The server refuses a reload, and the old version runs on, where:
 
 Each refusal that needs a restart says to use `/restart`, and each that `--cascade` would let through says so.
 
-Most refusals come before anything of the old version is touched. Content or network hooks the new version registers, and the services it exports, show only once its `on_load` has run, so the old version's `on_unload` has run by then, as when its `on_load` fails. A version that breaks a caller is refused at that point, and the old version runs on with its services and their handles.
+Most refusals come before anything of the old version is touched. The server checks the new version's registrations and service exports after its `on_load`, so the old version's `on_unload` has already run. If the new version registers the same custom entries and network hooks, the server keeps the existing registrations, IDs and handles. If they differ or the new version breaks a service caller, the old version runs on with its registrations and services.
 
 ## Native libraries
 

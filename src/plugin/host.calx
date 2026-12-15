@@ -509,6 +509,7 @@ pub struct Effects {
     pub break_frame: Shared<Tag>? = none
     pub touched: List<String> = []
     pub load: Registration? = none
+    pub reload_registration_rejected: bool = false
     pub actions: NetActions = NetActions()
     pub posts: List<Post> = List<Post>()
     /// The effect bytes the call reserved, the services it called included: what a service's
@@ -825,6 +826,7 @@ pub struct Bindings {
     pub subject: PermissionSubject? = none
     pub permission_version: u64 = 0
     pub before_packs: bool = false
+    pub check_reload: bool = false
     pub vanilla: Shared<Registries>?
     text_codecs: Shared<ItemCodecs>? = none
     /// Vanilla's block states and the custom blocks', which `block_state_resolve` and
@@ -965,9 +967,11 @@ impl Bindings {
         self.states = some(Shared(vanilla_states(self.vanilla).with_blocks(blocks)))
     }
 
-    pub fn commit(mut self, registration: own Registration) {
-        self.custom = Shared(registration.custom)
-        self.hooks = Shared(registration.hooks)
+    pub fn commit(mut self, registration: own Registration, keeping_contract: bool = false) {
+        if not keeping_contract {
+            self.custom = Shared(registration.custom)
+            self.hooks = Shared(registration.hooks)
+        }
         self.next_subscription = registration.next_subscription
         self.goal_edits = Shared(registration.goals)
         self.path_edits = Shared(registration.paths)
@@ -1112,7 +1116,12 @@ impl CoreState {
         var e = self.changes()
         if e.value.load == none {
             let b = self.bindings else panic("registration outside plugin dispatch")
-            e.value.load = some(Registration { custom: b.custom.value.copy(), hooks: b.hooks.value.copy(), next_subscription: b.next_subscription, goals: b.goal_edits.value.copy(), paths: b.path_edits.value.copy() })
+            var reg = Registration { custom: b.custom.value.copy(), hooks: b.hooks.value.copy(), next_subscription: b.next_subscription, goals: b.goal_edits.value.copy(), paths: b.path_edits.value.copy() }
+            if b.check_reload {
+                reg.custom.check_reload()
+                reg.hooks.check_reload()
+            }
+            e.value.load = some(reg)
         }
         return e
     }
@@ -1299,6 +1308,7 @@ pub fn collect_effects(addr: u64, keep: bool) -> Effects {
         let e = s.value.changes()
         s.value.effects = 0
         if keep { result = e.value.copy() }
+        else { result.reload_registration_rejected = e.value.reload_registration_rejected }
     }
     if keep { result.reserved = EFFECT_BYTES - s.value.effect_left }
     unsafe { _ = s.into_ptr() }
@@ -1316,6 +1326,12 @@ fn leave(s: own Box<CoreState>, e: own Box<Effects>, status: i32) -> i32 {
         _ = s.into_ptr()
     }
     return status
+}
+
+fn leave_registration(s: own Box<CoreState>, e: own Box<Effects>, status: i32) -> i32 {
+    var changes = e
+    if status != STATUS_OK and s.value.bindings!.check_reload { changes.value.reload_registration_rejected = true }
+    return leave(s, changes, status)
 }
 
 // What a service's effects cost the call that takes them on, in effect bytes: what the service
@@ -2939,7 +2955,7 @@ impl HostV1 for CoreHost {
         if status == STATUS_OK {
             out = s.value.bindings!.handle(registry, h.index())
         }
-        return leave(s, e, status)
+        return leave_registration(s, e, status)
     }
 
     fn block_states_register(mut self, ctx: CtxToken, block: AbiHandle, properties: List<u8>, out: mut u32) -> i32 {
@@ -2955,7 +2971,7 @@ impl HostV1 for CoreHost {
             }
         } else { panic("no load") }
         out = first
-        return leave(s, e, status)
+        return leave_registration(s, e, status)
     }
 
     fn channel_register(mut self, ctx: CtxToken, channel: String, states: u32) -> i32 {
@@ -2965,7 +2981,7 @@ impl HostV1 for CoreHost {
         let status = if let reg = mut e.value.load {
             reg.hooks.register_channel(s.value.bindings!.plugin, channel, states)
         } else { panic("no load") }
-        return leave(s, e, status)
+        return leave_registration(s, e, status)
     }
 
     fn config_task_register(mut self, ctx: CtxToken, name: String, out: mut AbiHandle) -> i32 {
@@ -2976,7 +2992,7 @@ impl HostV1 for CoreHost {
             reg.hooks.register_task(s.value.bindings!.plugin, self.id, name)
         } else { panic("no load") }
         out = h
-        return leave(s, e, status)
+        return leave_registration(s, e, status)
     }
 
     fn event_subscribe(mut self, ctx: CtxToken, event: u32, priority: u32, out: mut AbiHandle) -> i32 {
@@ -3065,12 +3081,20 @@ impl HostV1 for CoreHost {
         if not s.value.reserve(0) { return exhausted(s) }
         var e = s.value.registration()
         let status = if let reg = mut e.value.load {
-            out = AbiHandle.make(HANDLE_SUBSCRIPTION, reg.next_subscription, 1)
-            let result = reg.hooks.register_intercept(s.value.bindings!.plugin, out, state, direction, packet, priority)
-            if result == STATUS_OK { reg.next_subscription += 1 }
-            result
+            let plugin = s.value.bindings!.plugin
+            if s.value.bindings!.check_reload {
+                if let existing = reg.hooks.redeclare_intercept(plugin, state, direction, packet, priority) {
+                    out = existing
+                    STATUS_OK
+                } else { STATUS_WRONG_PHASE }
+            } else {
+                out = AbiHandle.make(HANDLE_SUBSCRIPTION, reg.next_subscription, 1)
+                let result = reg.hooks.register_intercept(plugin, out, state, direction, packet, priority)
+                if result == STATUS_OK { reg.next_subscription += 1 }
+                result
+            }
         } else { panic("no load") }
-        return leave(s, e, status)
+        return leave_registration(s, e, status)
     }
 
     // While loading, how a clientbound interception starts. In a net call, for the call's own
@@ -3084,7 +3108,7 @@ impl HostV1 for CoreHost {
             var e = s.value.registration()
             let plugin = s.value.bindings!.plugin
             let status = if let reg = mut e.value.load { reg.hooks.start_on(plugin, subscription, connection, on) } else { panic("no load") }
-            return leave(s, e, status)
+            return leave_registration(s, e, status)
         }
         let (mob, _) = self.mob_phase()
         if mob { return STATUS_WRONG_PHASE }
