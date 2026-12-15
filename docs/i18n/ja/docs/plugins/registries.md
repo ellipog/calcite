@@ -80,7 +80,7 @@ grant = ["registries"]
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `registry_register(registry, name, definition)` | `REGISTRY_*` のレジストリにエントリを追加し、そのハンドルを返します。`name` はプラグインの名前空間（プラグインの ID）に入ります：`lamp` と `lamps:lamp` は同じです。`definition` は下のキーからなる NBT コンパウンドです。 | `registries` がなければ `missing_capability`。読み込み後は `wrong_phase`。レジストリでないレジストリ、ID でないか別の名前空間にある名前、NBT コンパウンドでないか読み取れない定義、または `modded_clients` がないときの `base` のないアイテムは `bad_argument`。使用済みの名前は `conflict`。呼び出しに対して大きすぎる定義は `budget_exceeded`。 |
+| `registry_register(registry, name, definition)` | `REGISTRY_*` のレジストリにエントリを追加し、そのハンドルを返します。`name` はプラグインの名前空間（プラグインの ID）に入ります：`lamp` と `lamps:lamp` は同じです。`definition` は下のキーからなる NBT コンパウンドです。 | `registries` がなければ `missing_capability`。読み込み後は `wrong_phase`。レジストリでないレジストリ、ID でない名前、別の名前空間にある名前、バニラの名前（`minecraft` にあるもの、またはバニラにあるエントリ）、NBT コンパウンドでないか読み取れない定義、または `modded_clients` がないときの `base` のないアイテムは `bad_argument`。使用済みの名前は `conflict`。呼び出しに対して大きすぎる定義は `budget_exceeded`。 |
 | `block_states_register(block, properties)` | カスタムブロックにステートを与え、最初のステートの ID を返します。残りのステートは混合基数の順で続きます。プロパティは名前順で、最後のプロパティが最も速く変わります。 | `missing_capability`。読み込み後、ステートがすでに与えられたブロック、または次のブロックが登録された後は `wrong_phase`。カスタムブロックでないハンドルは `bad_handle`。ほかのプラグインのブロックは `denied`。読み取れないプロパティは `bad_argument`。`budget_exceeded`。 |
 
 `properties` は次の要素からなるコンパウンドです：各プロパティの値のリストである `properties`、既定のステートの値である `default`、コンパウンドのリストである `states`。`states` の各コンパウンドは、一致するプロパティの値である `when` と、それらのステートが独自に持つ明るさ、形状、信号のブロックキーを持ちます。ブロックは 65,536 個までステートを持てます。ブロックのステートは、同じキーで定義の中に書くこともできます。次のブロックが登録される前に与えてください：何も与えられなかったブロックのステートは 1 つです。

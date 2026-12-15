@@ -46,7 +46,7 @@ version = "0.1.0"
 calcite = { path = "../sdk" }
 ```
 
-プラグイン ID が `hello` なので、Calcite は既定で `hello.calx` を探します。読み込み時に SDK の `abi.log` でレベル 2（情報）のログを出力します。呼び出しを処理しないプラグインでも、ローダーは `on_call` を必要とします。
+プラグイン ID が `hello` なので、Calcite は既定で `hello.calx` を探します。プラグイン ID は英小文字、数字、`_`、`-` からなる 1〜64 文字で、英字で始まります。プラグインが登録するエントリの名前空間でもあるため、Calcite はバニラの名前空間である `minecraft` を ID とするプラグインを読み込みません。読み込み時に SDK の `abi.log` でレベル 2（情報）のログを出力します。呼び出しを処理しないプラグインでも、ローダーは `on_call` を必要とします。
 
 `plugins/hello/hello.calx`
 

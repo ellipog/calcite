@@ -46,7 +46,7 @@ version = "0.1.0"
 calcite = { path = "../sdk" }
 ```
 
-Como o ID do plugin é `hello`, o Calcite procura `hello.calx` por padrão. Durante o carregamento, a função `abi.log` do SDK registra uma mensagem de nível 2 (informação). O carregador também exige `on_call`, mesmo que o plugin não trate nenhuma chamada.
+Como o ID do plugin é `hello`, o Calcite procura `hello.calx` por padrão. Um ID de plugin tem de 1 a 64 letras minúsculas, dígitos, `_` e `-`, e começa com uma letra. Ele também é o namespace das entradas que o plugin registra, então o Calcite não carrega um plugin com o ID `minecraft`, o namespace do vanilla. Durante o carregamento, a função `abi.log` do SDK registra uma mensagem de nível 2 (informação). O carregador também exige `on_call`, mesmo que o plugin não trate nenhuma chamada.
 
 `plugins/hello/hello.calx`
 
