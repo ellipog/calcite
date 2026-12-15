@@ -72,7 +72,7 @@ import world.omen_spawner.{OmenDue, OminousItemSpawner}
 import world.display.{INTERACTION, ITEM_DISPLAY, MARKER, Prop, prop_type}
 import world.entity_classes.{entity_class_place, entity_type_index}
 import world.leash.{Held, Holding, Leash, lead_stack, leash_area}
-import world.goals.{Kin, TEMPT_PANDA_GROUND, TEMPT_SULFUR_SWALLOWABLE}
+import world.goals.{GoalTable, Kin, TEMPT_PANDA_GROUND, TEMPT_SULFUR_SWALLOWABLE}
 import world.inside.{Acted, PortalProcess, Rain, box_clip, Gateways}
 import world.item_entity.{ItemEntity}
 import world.item_tracker.{Sent, Tracker as ItemTracker}
@@ -1086,7 +1086,38 @@ pub struct MobSight {
     pub strikes: bool
 }
 
-fn sight_of(m: Mob) -> MobSight {
+/// A mob type's `mob_ai` claims this tick (CAL-1800): the handle of each, in the order its chain
+/// runs them, the wraps and then the replacement, where one is chosen, `replaced`.
+pub struct MobClaims {
+    pub handles: List<u64> = []
+    pub replaced: bool = false
+}
+
+impl MobClaims {
+    /// The replacement's handle, 0 for none.
+    pub fn replacement(self) -> u64 {
+        if not self.replaced or self.handles.is_empty() { return 0 }
+        return self.handles[self.handles.len() - 1]
+    }
+
+    /// Whether any claim wraps the type.
+    pub fn wrapped(self) -> bool {
+        return self.handles.len() > (if self.replaced { 1usize } else { 0usize })
+    }
+}
+
+/// Whether the mob `a` may have its turn on a worker, its chunk ticking its entities: not one
+/// riding or ridden, nor a creaking. Nor one whose AI plugins' `mob_ai` claim, whose `act` runs
+/// on the server's thread (CAL-1568), nor one of a type plugins add goals to, whose `goal` ops do
+/// (CAL-1853); one of a type plugins only take goals out of or move stays on workers.
+pub fn worker_mob(a: Mob) -> bool {
+    if a.ai_claimed or a.ai_wrapped or a.asks_plugins {
+        return false
+    }
+    return a.living.body.vehicle == none and a.living.body.passengers.is_empty() and a.species != CREAKING
+}
+
+pub fn sight_of(m: Mob) -> MobSight {
     return MobSight {
         id: m.living.body.id, species: m.species, kind: m.living.kind, uuid: m.living.body.uuid,
         x: m.living.body.x, y: m.living.body.y, z: m.living.body.z,
@@ -1276,11 +1307,12 @@ pub struct Entities {
     /// Whether the game's frozen this tick, `!runsNormally`, so only players and what carries one
     /// tick. Set by the server before each tick (CAL-360).
     pub frozen: bool = false
-    /// The species whose AI a plugin's `mob_ai` replaces this tick, none mostly. Their mobs tick
-    /// on the server's thread, where its `act` runs as each turn begins, and follow its orders in
-    /// place of their goals. Set by the server before each tick (CAL-1568). Each with the handle
-    /// of its claim, which another plugin taking the type over changes (CAL-1799).
-    pub mob_claims: Map<i32, u64> = Map<i32, u64>()
+    /// The species whose AI plugins' `mob_ai` wrap or replace this tick, none mostly. Their mobs
+    /// tick on the server's thread, where the claims' `act` runs as each turn begins, and follow
+    /// its orders, with their goals only where those say. Set by the server before each tick
+    /// (CAL-1568). Each with its claims, which another plugin taking the type over changes
+    /// (CAL-1799, CAL-1800).
+    pub mob_claims: Map<i32, MobClaims> = Map<i32, MobClaims>()
     /// The plugin host whose claims `mob_claims` are, by the server's count of hosts, as a
     /// claim's handle names a plugin only in its own host (CAL-1799).
     pub mob_claims_host: u64 = 0
@@ -1619,8 +1651,9 @@ pub struct Entities {
     // sounds of `said` before it, `take_synced` (CAL-977).
     synced: List<GhastSync> = List<GhastSync>()
     // The level's path types, `PathTypeCache`, and how many of the blocks it sent again it's read
-    // (CAL-157).
-    path_types: PathTypeCache = PathTypeCache()
+    // (CAL-157). Searches found ahead of the mobs' turns read it as a pass of them begins and
+    // after each, while nothing changes it (CAL-2060).
+    pub path_types: PathTypeCache = PathTypeCache()
     sent_seen: u64 = 0
     // The mobs given searches found ahead of their turns, which let go of them as the next are
     // given (CAL-2038).
@@ -2202,12 +2235,8 @@ impl Entities {
         let i = self.at[id]
         let row = self.stores[self.home[i]].rows[self.offset[i]] else return false
         let Entity.Mob(a) = row.value else return false
-        // A plugin's `act` for a claimed mob runs on the server's thread (CAL-1568).
-        if a.ai_claimed {
-            return false
-        }
         let pos = ChunkPos.containing(a.living.body.x, a.living.body.z)
-        return a.living.body.vehicle == none and a.living.body.passengers.is_empty() and a.species != CREAKING and blocks.ticks_entities(pos.x, pos.z)
+        return worker_mob(a) and blocks.ticks_entities(pos.x, pos.z)
     }
 
     // Resolve neighbors against the one cut, with this owner's latest rows
@@ -4440,28 +4469,34 @@ impl Entities {
         return given
     }
 
-    /// Sets the species plugins' `mob_ai` claim from now, `claims`, each with its claim's handle
-    /// in the plugin host `host`, between ticks (CAL-1799). Each mob of a species claimed before
-    /// and not now, or now by another claim or host, lets go of the target its plugin gave it.
-    /// Each mob of a species whose claim began, ended or passed on is marked claimed or not,
-    /// `ai_claimed`, so it's right before the tick reads anything of it.
-    pub fn claim_mobs(mut self, claims: List<(i32, u64)>, host: u64) {
+    /// Sets the species plugins' `mob_ai` claims from now, `claims`, each with its claims' handles
+    /// in the plugin host `host`, between ticks (CAL-1799, CAL-1800). Each mob of a species
+    /// replaced before and not now, or now by another claim or host, lets go of the target its
+    /// plugin gave it. Each mob of a species whose claims began, ended or changed is marked
+    /// replaced or not, `ai_claimed`, and wrapped or not, `ai_wrapped`, so it's right before the
+    /// tick reads anything of it.
+    pub fn claim_mobs(mut self, claims: List<(i32, MobClaims)>, host: u64) {
         let rehosted = host != self.mob_claims_host
         var same = not rehosted and claims.len() == self.mob_claims.len()
-        for (s, handle) in claims {
-            if self.mob_claims.get(s) != some(handle) { same = false }
+        for (s, held) in claims {
+            let mine = self.mob_claims.find(s) else {
+                same = false
+                continue
+            }
+            if mine != held { same = false }
         }
         if same {
             return
         }
-        var next = Map<i32, u64>()
-        for (s, handle) in claims {
-            next.insert(s, handle)
+        var next = Map<i32, MobClaims>()
+        for (s, held) in claims {
+            next.insert(s, held.copy())
         }
-        // Each species whose claim changed, and whether its claim ended or passed on.
+        // Each species whose claims changed, and whether its replacement ended or passed on.
         var changed = Map<i32, bool>()
-        for (s, handle) in self.mob_claims {
-            if rehosted or next.get(s) != some(handle) { changed.insert(s, true) }
+        for (s, held) in self.mob_claims {
+            let now = if let n = next.find(s) { n.copy() } else { MobClaims() }
+            if rehosted or now != held { changed.insert(s, held.replaced and (rehosted or now.replacement() != held.replacement())) }
         }
         for (s, _) in next {
             if not self.mob_claims.contains(s) { changed.insert(s, false) }
@@ -4480,26 +4515,98 @@ impl Entities {
                 if changed.get(m.species) == some(true) {
                     m.unclaim()
                 }
-                m.ai_claimed = self.mob_claims.contains(m.species)
+                m.ai_claimed = false
+                m.ai_wrapped = false
+                if let held = self.mob_claims.find(m.species) {
+                    m.ai_claimed = held.replaced
+                    m.ai_wrapped = held.wrapped()
+                }
                 self.give_back_mob(m)
             }
         }
     }
 
-    /// Whether the claim of `handle` on the species `s` is the one the level holds this tick
-    /// (CAL-1799).
-    pub fn holds_claim(self, s: i32, handle: u64) -> bool {
-        return self.mob_claims.get(s) == some(handle)
+    /// Its mobs' goals edited in place between ticks as `table` says from now on, where their
+    /// types' edits are among `species`, the types whose edits plugins changed (CAL-1853),
+    /// `Mob.re_edit_goals`.
+    pub fn edit_mob_goals(mut self, table: GoalTable, species: Set<i32>) {
+        if species.is_empty() {
+            return
+        }
+        var ids = List<i32>()
+        for row in 0..self.home.len() {
+            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let Entity.Mob(m) = e.value else continue
+            if species.contains(m.species) { ids.push(m.living.body.id) }
+        }
+        for id in ids {
+            if let lent = self.lend_mob(id) {
+                var m = lent
+                m.re_edit_goals(table)
+                self.give_back_mob(m)
+            }
+        }
     }
 
-    /// Whether `id` is a mob of a species a plugin's `mob_ai` claims this tick (CAL-1568).
-    pub fn ai_claimed(self, id: i32) -> bool {
+    /// Whether `held` are the claims on the species `s` the level holds this tick (CAL-1799,
+    /// CAL-1800).
+    pub fn holds_claims(self, s: i32, held: MobClaims) -> bool {
+        let mine = self.mob_claims.find(s) else return false
+        return mine == held
+    }
+
+    /// Whether `id` is a mob of a species plugins' `mob_ai` claim this tick, to wrap or replace
+    /// its AI, so its turn calls them (CAL-1568, CAL-1800).
+    pub fn ai_called(self, id: i32) -> bool {
         if self.mob_claims.is_empty() or not self.at.contains(id) {
             return false
         }
         let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return false
         let Entity.Mob(m) = slot.value else return false
-        return m.ai_claimed
+        return m.ai_claimed or m.ai_wrapped
+    }
+
+    /// Whether `id` is a mob of a type plugins add goals to, whose turn may call them (CAL-1853).
+    pub fn asks_plugins(self, id: i32) -> bool {
+        if not self.at.contains(id) {
+            return false
+        }
+        let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return false
+        let Entity.Mob(m) = slot.value else return false
+        return m.asks_plugins
+    }
+
+    /// Whether any of its mobs is of a type plugins add goals to (CAL-1853).
+    pub fn any_asks_plugins(self) -> bool {
+        for row in 0..self.home.len() {
+            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let Entity.Mob(m) = e.value else continue
+            if m.asks_plugins { return true }
+        }
+        return false
+    }
+
+    /// Each of its mobs by ID as a mob that targets or hits it sees it, with what it wears that
+    /// hides it, as `prey_near` makes them (CAL-1853): those a plugin goal's `Target` and `Attack`
+    /// orders may name, made once as its entities begin their ticks, where a mob of a type plugins
+    /// add goals to is among them, `Mob.ordered`.
+    pub fn goal_followers(self, lf: LivingFacts) -> Map<i32, Follower> {
+        let codecs = lf.loot.copy()
+        var out = Map<i32, Follower>()
+        for row in 0..self.home.len() {
+            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let Entity.Mob(m) = e.value else continue
+            let id = m.living.body.id
+            let found = self.living_follower(id) else continue
+            var p = found
+            if let l = codecs.copy() {
+                if self.has_worn(id) {
+                    p.masks = worn_masks(l.value.items, self.worn_of(id))
+                }
+            }
+            out.insert(id, p)
+        }
+        return out
     }
 
     /// What the mob `id` wears and holds, in `EquipmentSlot`'s order, copied without the rest of
@@ -4922,7 +5029,12 @@ impl Entities {
         }
         // A plugin's claim on its type holds from the moment it's here, before its first turn, for
         // what it deals and what it's dealt too (CAL-1799).
-        mob.ai_claimed = not self.mob_claims.is_empty() and self.mob_claims.contains(mob.species)
+        if not self.mob_claims.is_empty() {
+            if let held = self.mob_claims.find(mob.species) {
+                mob.ai_claimed = held.replaced
+                mob.ai_wrapped = held.wrapped()
+            }
+        }
         let id = mob.living.body.id
         let key = section_key(mob.living.body.x, mob.living.body.y, mob.living.body.z)
         self.put_new(id, key, Entity.Mob(mob))
@@ -18227,8 +18339,8 @@ impl Entities {
     /// The UUIDs of the owners of its tame animals and arrows/tridents that aren't a mob or armor
     /// stand here, for the server to look for among the other levels' living entities, as
     /// `getOwner` finds an owner in any level, `getEntityInAnyDimension` (CAL-1251, CAL-1419); and
-    /// of its horses whose type a plugin's `mob_ai` claims, which `owner_found_for` finds the same
-    /// way (CAL-1799).
+    /// of its horses whose type a plugin's `mob_ai` claims or wraps, which `owner_found_for` finds
+    /// the same way (CAL-1799, CAL-1800).
     pub fn owners_away(mut self) -> List<(i64, i64)> {
         var out = List<(i64, i64)>()
         self.dependency_rows += self.home.len()
@@ -18240,7 +18352,7 @@ impl Entities {
             }
             match e.value! {
                 Entity.Mob(o) => {
-                    let owner = if o.tamable() { o.living.data.uuid(OWN + 1) } else if o.ai_claimed and o.equine() { o.owner_reference() } else { none }
+                    let owner = if o.tamable() { o.living.data.uuid(OWN + 1) } else if (o.ai_claimed or o.ai_wrapped) and o.equine() { o.owner_reference() } else { none }
                     if let u = owner {
                         if not out.contains(u) and self.living_by_uuid(u) == none {
                             out.push(u)
@@ -18286,10 +18398,10 @@ impl Entities {
     // `getEntityInAnyDimension` finds it in its own level first, with what a mob's owner-hurt
     // goals and its sitting read of them; else the player or living entity of it in another
     // level, `away`. A horse's the same way, `OwnableEntity.getOwner`, where a plugin's `mob_ai`
-    // claims its type, whose orders ask what it wants (CAL-1799); nothing else reads it, so a
-    // horse no plugin claims reads its flag and looks up no one.
+    // claims or wraps its type, whose orders ask what it wants (CAL-1799, CAL-1800); nothing else
+    // reads it, so a horse no plugin claims or wraps reads its flag and looks up no one.
     fn owner_found_for(self, a: Mob, players: List<Follower>) -> Follower? {
-        if a.equine() and not a.ai_claimed {
+        if a.equine() and not a.ai_claimed and not a.ai_wrapped {
             return none
         }
         let u = a.pet_owner() else return none

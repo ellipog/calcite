@@ -25,7 +25,7 @@ pub struct Lamp {
     pub lit: bool = false
 }
 
-@item("lamps:lamp")
+@item("lamps:lamp", base: "minecraft:redstone_lamp")
 pub struct LampItem {
     pub block: String = "lamps:lamp"
 }
@@ -34,7 +34,7 @@ pub struct LampItem {
 | Attribute | Registers |
 | --- | --- |
 | `@block(id, template:)` | A block that behaves as `template` (default `minecraft:stone`). Each field is one of its properties: a `bool` has the values `false` and `true`, an integer the values of `@range(min, max)`, which fit in its type, and a `String` those of `@values("a", "b")`, written in lowercase letters, digits and `_`. Each field's default is a literal, and the defaults are its default state. A block has at most 65,536 states. |
-| `@item(id)` | An item whose definition keys are its fields at their defaults: `max_stack` (`i32`), `components` (a `String` of SNBT for a compound, such as `#"{'minecraft:rarity': 'rare'}"#`) and `block` (`String`). A field with another name or type, or a value the server refuses, such as a `max_stack` outside 1 to 99 or a `block` that isn't an ID, fails the build. |
+| `@item(id, base:)` | An item whose definition keys are its fields at their defaults: `max_stack` (`i32`), `components` (a `String` of SNBT for a compound, such as `#"{'minecraft:rarity': 'rare'}"#`), `block` and `base` (`String`) and `creative` (`bool`). `base` can be the argument instead of a field. A field with another name or type, or a value the server refuses, such as a `max_stack` outside 1 to 99 or a `block` or `base` that isn't an ID, fails the build. |
 | `@entity(id)` | An entity type, in the same way, with `width`, `height` and `eye_height` (`f32`), `category` (`String`), `tracking_range` and `update_interval` (`i32`), `fire_immune` and `summonable` (`bool`), `data` (a `String` of SNBT for a list of slot compounds) and `callbacks` (`List<String>`). The server checks a `data` slot's `codec`, and that its `default` fits it, when it loads the plugin. |
 
 Keys a field can't give, such as a block's `hardness` or its light in some states, go through `registry_register` and `block_states_register` in a part of their own. The same lamp, glowing at level 12 when lit:
@@ -56,7 +56,7 @@ impl Part for Content {
     fn part_load(ctx: GlobalCtx) ! AbiError {
         let lamp = try ctx.registry_register(REGISTRY_BLOCK, String("lamp"), try nbt(#"{template: "minecraft:redstone_lamp", hardness: 0.3f, item: "lamps:lamp"}"#))
         _ = try ctx.block_states_register(lamp, try nbt(#"{properties: {lit: ["false", "true"]}, states: [{when: {lit: "true"}, light: 12}]}"#))
-        _ = try ctx.registry_register(REGISTRY_ITEM, String("lamp"), try nbt(#"{block: "lamps:lamp"}"#))
+        _ = try ctx.registry_register(REGISTRY_ITEM, String("lamp"), try nbt(#"{block: "lamps:lamp", base: "minecraft:redstone_lamp"}"#))
     }
 }
 
@@ -80,7 +80,7 @@ Both calls work only in the global instance while the plugin loads.
 
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `registry_register(registry, name, definition)` | Adds an entry to a `REGISTRY_*` registry and returns its handle. `name` is in the plugin's namespace, its ID: `lamp` and `lamps:lamp` are the same. `definition` is an NBT compound of the keys below. | `missing_capability` without `registries`. `wrong_phase` after load. `bad_argument` for a registry that isn't one, a name that isn't an ID or is in another namespace, or a definition that isn't an NBT compound or doesn't read. `conflict` for a name that's taken. `budget_exceeded` for a definition too large for the call. |
+| `registry_register(registry, name, definition)` | Adds an entry to a `REGISTRY_*` registry and returns its handle. `name` is in the plugin's namespace, its ID: `lamp` and `lamps:lamp` are the same. `definition` is an NBT compound of the keys below. | `missing_capability` without `registries`. `wrong_phase` after load. `bad_argument` for a registry that isn't one, a name that isn't an ID or is in another namespace, or a definition that isn't an NBT compound or doesn't read, and for an item with no `base` without `modded_clients`. `conflict` for a name that's taken. `budget_exceeded` for a definition too large for the call. |
 | `block_states_register(block, properties)` | Gives a custom block its states and returns the first state's ID. The rest follow in mixed-radix order, properties in name order, the last changing fastest. | `missing_capability`, `wrong_phase` after load, for a block whose states are already given, or once the next block is registered. `bad_handle` for a handle that isn't a custom block. `denied` for another plugin's block. `bad_argument` for properties that don't read. `budget_exceeded`. |
 
 `properties` is a compound of `properties`, each property's list of values; `default`, the default state's values; and `states`, a list of compounds, each with `when`, the property values it matches, and the block keys for light, shape and signals that those states have of their own. A block can have up to 65,536 states. A block's states can also go in its definition under the same keys. Give them before the next block is registered: a block given none has one state.
@@ -92,7 +92,7 @@ Both calls work only in the global instance while the plugin loads.
 | Registry | Definition keys |
 | --- | --- |
 | `REGISTRY_BLOCK` | `template`, the vanilla block whose behavior it has (default `minecraft:stone`); `hardness`, `resistance`, `sound`; `light` and `opacity`, 0 to 15; `collision` and `outline`, lists of boxes `[x0, y0, z0, x1, y1, z1]` in sixteenths of a block; `weak`, `strong` and `conductor`, its redstone signal; `replaceable`, `random_ticks`; `block_entity`; `item`; and its states. |
-| `REGISTRY_ITEM` | `max_stack`, 1 to 99 (default 64); `components`, the data components every stack has unless it says otherwise; `block`, the block it places. |
+| `REGISTRY_ITEM` | `max_stack`, 1 to 99 (default 64); `components`, the data components every stack has unless it says otherwise; `block`, the block it places; `base`, the vanilla item vanilla clients are shown in its place; `creative`, whether a creative player can make it (default true). |
 | `REGISTRY_DATA_COMPONENT_TYPE` | `codec`, `persistent`, `synced`. |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`, the blocks it can be at; `ticks`; `sync`, whether changes are sent to the chunk's players. |
 | `REGISTRY_ENTITY_TYPE` | `width` and `height`, each finite and 0 or more (0 by 0 as vanilla's `marker` is), and `eye_height`; `category`; `tracking_range` in chunks and `update_interval` in ticks; `fire_immune`, `summonable`; `data`, its own synced data slots. |
@@ -110,6 +110,16 @@ Keys an entry doesn't have take their defaults, and keys the host doesn't know a
 
 Biomes, dimension types, enchantments and damage types are synchronized registries: the server sends them to each client as it configures, and custom entries are added to what it sends.
 
-The other registries aren't sent. A client knows their entries from its own mods, and the server sends a custom block, item or entity by its numeric ID, so a client without a mod that adds the same entries can't show it. The host doesn't show a vanilla client a vanilla block, item or entity in place of a custom one. Command trees are the exception: they name a custom argument type's `fallback` in its place. A modded client whose mods number entries differently is sent its own IDs through a remap for its connection, which [Raw packets and modded clients](raw-packets.md) covers.
+The other registries aren't sent. A client knows their entries from its own mods, and the server sends a custom block or entity by its numeric ID, so a client without a mod that adds the same entries can't show it. Items with a `base` are the exception, below, and so are command trees: they name a custom argument type's `fallback` in its place. A modded client whose mods number entries differently is sent its own IDs through a remap for its connection, which [Raw packets and modded clients](raw-packets.md) covers.
+
+### Items on vanilla clients
+
+An item's `base` is a vanilla item other than air, and every client is sent a stack of the item as a stack of its base: the item's own components over the base's, with `custom_data` holding `"calcite:item"` set to the item's ID. So the stack has the item's name, stack size and other components, and looks like its base. An item with no `item_name` of its own is named by its translation key, `item.<namespace>.<path>`, which a resource pack can give, and otherwise by its path in title case: `lamps:lamp` is `Lamp`. Recipes, the recipe book and components that list items, such as `repairable`, give the base where they would give the item. Item tags leave the item out, and its statistics aren't sent.
+
+The server refuses an item with no `base` unless the plugin has the `modded_clients` capability, since only a client with a mod that adds the item can show it.
+
+`custom_data` is the client's to write in creative mode, as it is in vanilla, so a creative player can make a stack of any custom item by giving a stack of its base the marker. The server makes it the custom item, without the plugin's own components, which the client is never sent. An item with `creative` set to false (default true) can't be made that way. The server ignores a creative slot it would fill, and in creative a stack that is or holds one can't be moved or taken away: the client is sent the slot again.
+
+`"calcite:item"` in `custom_data` is the server's: `registry_register` refuses an item definition whose components set it, and `item_make` refuses components that set it.
 
 Reference: [registry](api/registry.md).

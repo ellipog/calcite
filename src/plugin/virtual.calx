@@ -1,0 +1,591 @@
+/// Packet-only objects that plugins show to chosen players (CAL-2074): what a spec holds, the
+/// changes a call stages, and the objects the plugins have, with who sees each.
+///
+/// A call's changes are staged with it and kept only if it succeeds, in the order it made them.
+/// The table keeps every object and its viewers by UUID, which a hot restart carries. The server
+/// takes the kept changes in order as `VirtualOp`s and keeps only what each player sees, so a
+/// server with no plugin has no object and sends nothing different.
+module plugin.virtual
+
+import java.uuid.{Uuid}
+import plugin.abi_v1.{AbiHandle, HANDLE_VIRTUAL_OBJECT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK}
+import protocol.wire.{DecodeError, Reader, Writer}
+import std.nbt.{Tag, decode_any}
+
+/// The most bytes a spec may take.
+pub const MAX_SPEC: usize = 262144
+/// The most blocks one fake block object holds.
+pub const MAX_BLOCKS: usize = 4096
+/// The most objects one plugin may have at once.
+pub const MAX_OBJECTS: usize = 4096
+/// The most fake blocks one player may be shown at once, each object's counted.
+pub const MAX_SEEN: usize = 65536
+/// The most changes one call may make to the objects.
+pub const MAX_STAGED: usize = 16384
+/// The most fake blocks one call's changes may touch in all: a spec's blocks count once, and
+/// again for each player who's sent them. A call's first change goes through whatever it touches,
+/// so an object shown to many players can always be changed or destroyed.
+pub const MAX_STAGED_BLOCKS: usize = 1048576
+
+// The world's horizontal edge and the build limits any dimension may have, as vanilla's
+// `Level.isInWorldBounds` and `DimensionType` bound them.
+const EDGE: i32 = 30000000
+const LOWEST: i32 = -2032
+const HIGHEST: i32 = 2031
+const MOST_TEXT: usize = 65536
+
+/// A block shown in place of the real one, with its state's ID as `block_get` gives it.
+pub struct FakeBlock {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub state: u32
+}
+
+/// What an object shows: for a fake block object, its world and its blocks.
+pub struct Spec {
+    pub world: String
+    pub blocks: List<FakeBlock>
+}
+
+/// One of the plugins' objects: whose it is, its kind, what it shows and who sees it.
+pub struct Live {
+    pub plugin: String
+    pub kind: u32
+    pub spec: Spec
+    pub viewers: List<Uuid>
+}
+
+/// A change a call made, staged with it.
+pub enum Staged {
+    Create(u64, u32, Spec)
+    Update(u64, Spec)
+    Show(u64, Uuid)
+    Hide(u64, Uuid)
+    Destroy(u64)
+}
+
+/// A kept change, as the server shows it: by the object's handle, with what it shows and the
+/// players it changes for.
+pub enum VirtualOp {
+    Show(u64, Uuid, Spec)
+    Hide(u64, Uuid)
+    Change(u64, Spec, List<Uuid>)
+    Gone(u64, List<Uuid>)
+}
+
+/// The handle of the object `id`.
+pub fn object_handle(id: u64) -> AbiHandle {
+    return AbiHandle.make(HANDLE_VIRTUAL_OBJECT, u32.wrap(id), u32.wrap(id >> 32) + 1)
+}
+
+/// The object `handle` names, if it could name one.
+pub fn object_id(handle: AbiHandle) -> u64? {
+    if not handle.is(HANDLE_VIRTUAL_OBJECT) or handle.generation() == 0 { return none }
+    return some((u64(handle.generation() - 1) << 32) | u64(handle.index()))
+}
+
+fn tag_at(m: LinkedMap<String, Tag>, key: str) -> Tag? {
+    if let v = m.find(String(key)) { return some(v.copy()) }
+    return none
+}
+
+// A world's name as the server names it: `minecraft:` where it gives no namespace.
+fn world_name(given: String) -> String ! i32 {
+    if given.is_empty() or given.len() > 256 { fail STATUS_BAD_ARGUMENT }
+    var colons = 0
+    for i in 0..given.len() {
+        let b = given.byte_at(i)
+        let fine = (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95 or b == 45 or b == 46 or b == 47 or b == 58
+        if not fine { fail STATUS_BAD_ARGUMENT }
+        if b == 58 { colons += 1 }
+    }
+    if colons > 1 { fail STATUS_BAD_ARGUMENT }
+    if colons == 0 { return "minecraft:{given}" }
+    if given.starts_with(":") or given.ends_with(":") { fail STATUS_BAD_ARGUMENT }
+    return given.copy()
+}
+
+fn read_blocks(items: List<Tag>, states: u32) -> List<FakeBlock> ! i32 {
+    if items.len() > MAX_BLOCKS { fail STATUS_BAD_ARGUMENT }
+    var blocks = List<FakeBlock>()
+    var seen = Set<(i32, i32, i32)>()
+    for item in items {
+        let Tag.Compound(m) = item else fail STATUS_BAD_ARGUMENT
+        for (key, _) in m {
+            if key != "pos" and key != "state" { fail STATUS_BAD_ARGUMENT }
+        }
+        let Tag.IntArray(pos) = tag_at(m, "pos") else fail STATUS_BAD_ARGUMENT
+        let Tag.Int(state) = tag_at(m, "state") else fail STATUS_BAD_ARGUMENT
+        if pos.len() != 3 or state < 0 or u32.wrap(state) >= states { fail STATUS_BAD_ARGUMENT }
+        let (x, y, z) = (pos[0], pos[1], pos[2])
+        if x < -EDGE or x >= EDGE or z < -EDGE or z >= EDGE or y < LOWEST or y > HIGHEST { fail STATUS_BAD_ARGUMENT }
+        if seen.contains((x, y, z)) { fail STATUS_BAD_ARGUMENT }
+        seen.insert((x, y, z))
+        blocks.push(FakeBlock { x: x, y: y, z: z, state: u32.wrap(state) })
+    }
+    return blocks
+}
+
+/// What the spec `bytes` of an object of `kind` holds, over `before` where it's an update, with
+/// `states` block states: `unsupported` for a kind not built yet, `bad_layout` for bytes that
+/// aren't one NBT compound, `bad_argument` for anything else wrong with it.
+pub fn read_spec(kind: u32, bytes: List<u8>, states: u32, before: Spec?) -> Spec ! i32 {
+    if kind != VIRTUAL_KIND_FAKE_BLOCK { fail STATUS_UNSUPPORTED }
+    if bytes.len() > MAX_SPEC { fail STATUS_BAD_ARGUMENT }
+    var at: usize = 0
+    let tag = match decode_any(bytes, mut at) {
+        ok(t) => t,
+        err(_) => fail STATUS_BAD_LAYOUT,
+    }
+    if at != bytes.len() { fail STATUS_BAD_LAYOUT }
+    let Tag.Compound(m) = tag else fail STATUS_BAD_ARGUMENT
+    for (key, _) in m {
+        if key != "world" and key != "blocks" { fail STATUS_BAD_ARGUMENT }
+    }
+    var spec = before.copy() ?? Spec { world: String(), blocks: [] }
+    match tag_at(m, "world") {
+        some(Tag.String(w)) => spec.world = try world_name(w),
+        some(_) => fail STATUS_BAD_ARGUMENT,
+        none => {
+            if before == none { fail STATUS_BAD_ARGUMENT }
+        },
+    }
+    match tag_at(m, "blocks") {
+        some(Tag.List(items)) => spec.blocks = try read_blocks(items, states),
+        some(_) => fail STATUS_BAD_ARGUMENT,
+        none => {},
+    }
+    return spec
+}
+
+/// Writes `spec` as a hot restart carries it.
+pub fn write_spec(w: mut Writer, spec: Spec) {
+    w.raw_string(spec.world)
+    w.count(spec.blocks.len())
+    for b in spec.blocks {
+        w.i32(b.x)
+        w.i32(b.y)
+        w.i32(b.z)
+        w.i32(i32.wrap(b.state))
+    }
+}
+
+/// Reads a spec `write_spec` wrote.
+pub fn read_carried_spec(r: mut Reader) -> Spec ! DecodeError {
+    let world = try r.raw_string(MOST_TEXT)
+    match world_name(world.copy()) {
+        ok(w) => {
+            if w != world { fail DecodeError { message: "a fake block object in world {world}" } }
+        },
+        err(_) => fail DecodeError { message: "a fake block object in world {world}" },
+    }
+    let n = try r.count(MAX_BLOCKS)
+    var blocks = List<FakeBlock>()
+    var seen = Set<(i32, i32, i32)>()
+    for _ in 0..n {
+        let x = try r.i32()
+        let y = try r.i32()
+        let z = try r.i32()
+        let state = try r.i32()
+        if state < 0 { fail DecodeError { message: "a fake block of state {state}" } }
+        if x < -EDGE or x >= EDGE or z < -EDGE or z >= EDGE or y < LOWEST or y > HIGHEST or seen.contains((x, y, z)) {
+            fail DecodeError { message: "a fake block at {x} {y} {z}" }
+        }
+        seen.insert((x, y, z))
+        blocks.push(FakeBlock { x: x, y: y, z: z, state: u32.wrap(state) })
+    }
+    return Spec { world: world, blocks: blocks }
+}
+
+/// One call's changes, staged with it, and what they made of the objects it touched, so each
+/// change is checked without going over the ones before it.
+pub struct Draft {
+    changes: List<Staged> = []
+    // The spec of each object it made or changed, and the kind of each it made.
+    specs: Map<u64, Spec> = Map<u64, Spec>()
+    kinds: Map<u64, u32> = Map<u64, u32>()
+    // Who sees each object it showed or hid, or made.
+    viewers: Map<u64, List<Uuid>> = Map<u64, List<Uuid>>()
+    gone: Set<u64> = Set<u64>()
+    // How many fake blocks more each player is shown with its changes, fewer where less.
+    seen: Map<Uuid, i64> = Map<Uuid, i64>()
+    // How many objects its plugin has with its changes, from its first create or destroy.
+    count: usize? = none
+    // How many fake blocks its changes touch, as `MAX_STAGED_BLOCKS` counts them.
+    blocks: usize = 0
+}
+
+impl Draft {
+    /// A draft of `changes` alone, unchecked, as a test makes one.
+    pub fn of(changes: own List<Staged>) -> Draft {
+        return Draft { changes: changes }
+    }
+
+    /// Whether it changes nothing.
+    pub fn is_empty(self) -> bool {
+        return self.changes.is_empty()
+    }
+
+    // Counts one more change, touching `blocks` fake blocks: `denied` past a call's limits.
+    fn room(mut self, blocks: usize) ! i32 {
+        if self.changes.len() >= MAX_STAGED { fail STATUS_DENIED }
+        if not self.changes.is_empty() and blocks > MAX_STAGED_BLOCKS - self.blocks { fail STATUS_DENIED }
+        self.blocks = if blocks > MAX_STAGED_BLOCKS - self.blocks { MAX_STAGED_BLOCKS } else { self.blocks + blocks }
+    }
+
+    fn more_seen(mut self, who: Uuid, n: i64) {
+        self.seen.insert(who, (self.seen.get(who) ?? 0i64) + n)
+    }
+}
+
+/// The plugins' objects.
+pub struct VirtualTable {
+    // The next object's ID: IDs are never given again, so a destroyed object's handle stays
+    // stale, and a replay gives each the same ID.
+    next: u64 = 1
+    live: SortedMap<u64, Live> = SortedMap<u64, Live>()
+    // How many fake blocks each player is shown.
+    seen: Map<Uuid, usize> = Map<Uuid, usize>()
+    // The objects of the version a live reload replaces, while the new one loads.
+    aside: Map<String, List<(u64, Live)>> = Map<String, List<(u64, Live)>>()
+    // What a hot restart carried of plugins that didn't load again, till its players settle:
+    // their clients still show it.
+    orphans: List<(u64, Live)> = []
+    ops: List<VirtualOp> = []
+}
+
+impl VirtualTable {
+    /// Whether there's nothing in it, as with no plugin.
+    pub fn is_empty(self) -> bool {
+        return self.live.is_empty() and self.ops.is_empty() and self.aside.is_empty() and self.orphans.is_empty()
+    }
+
+    /// A new object's ID.
+    pub fn allocate(mut self) -> u64 {
+        let id = self.next
+        self.next += 1
+        return id
+    }
+
+    // How many objects `plugin` has.
+    fn count_of(self, plugin: String) -> usize {
+        var n: usize = 0
+        for (_, o) in self.live {
+            if o.plugin == plugin { n += 1 }
+        }
+        return n
+    }
+
+    // `bad_handle` for an ID never given or another plugin's object, `stale_handle` for one
+    // destroyed, as `plugin`'s call with `draft` sees it.
+    fn check(self, plugin: String, draft: Draft, id: u64) ! i32 {
+        if id == 0 or id >= self.next { fail STATUS_BAD_HANDLE }
+        if let o = self.live.find(id) {
+            if o.plugin != plugin { fail STATUS_BAD_HANDLE }
+        } else if not draft.specs.contains(id) {
+            fail STATUS_STALE_HANDLE
+        }
+        if draft.gone.contains(id) { fail STATUS_STALE_HANDLE }
+    }
+
+    fn blocks_of(self, draft: Draft, id: u64) -> usize {
+        if let s = draft.specs.find(id) { return s.blocks.len() }
+        if let o = self.live.find(id) { return o.spec.blocks.len() }
+        return 0
+    }
+
+    /// Who sees object `id` as `plugin`'s call with `draft` sees it: `bad_handle` or
+    /// `stale_handle` as for any call on it.
+    pub fn viewers(self, plugin: String, draft: Draft, id: u64) -> List<Uuid> ! i32 {
+        try self.check(plugin, draft, id)
+        return self.viewers_of(draft, id)
+    }
+
+    fn viewers_of(self, draft: Draft, id: u64) -> List<Uuid> {
+        if let v = draft.viewers.find(id) { return v.copy() }
+        if let o = self.live.find(id) { return o.viewers.copy() }
+        return []
+    }
+
+    /// How many fake blocks `who` is shown with `draft`'s changes.
+    pub fn seen_by(self, draft: Draft, who: Uuid) -> i64 {
+        return i64.wrap(self.seen.get(who) ?? 0usize) + (draft.seen.get(who) ?? 0i64)
+    }
+
+    /// Stages `plugin`'s new object of `kind`, showing `spec`, in `draft`: its ID, or `denied`
+    /// past the plugin's or the call's limits.
+    pub fn stage_create(mut self, plugin: String, draft: mut Draft, kind: u32, spec: own Spec) -> u64 ! i32 {
+        let count = draft.count ?? self.count_of(plugin)
+        if count >= MAX_OBJECTS { fail STATUS_DENIED }
+        try draft.room(spec.blocks.len())
+        let id = self.allocate()
+        draft.count = some(count + 1)
+        draft.kinds.insert(id, kind)
+        draft.viewers.insert(id, [])
+        draft.specs.insert(id, spec.copy())
+        draft.changes.push(Staged.Create(id, kind, spec))
+        return id
+    }
+
+    /// The kind and spec of object `id` as `plugin`'s call with `draft` sees it, which an
+    /// update starts from: `bad_handle` or `stale_handle` as for any call on it.
+    pub fn before_update(self, plugin: String, draft: Draft, id: u64) -> (u32, Spec) ! i32 {
+        try self.check(plugin, draft, id)
+        let live_kind = if let o = self.live.find(id) { o.kind } else { 0u32 }
+        let kind = draft.kinds.get(id) ?? live_kind
+        if let s = draft.specs.find(id) { return (kind, s.copy()) }
+        let o = self.live.find(id) else fail STATUS_STALE_HANDLE
+        return (kind, o.spec.copy())
+    }
+
+    /// Stages object `id`'s change to `spec` in `draft`, which `before_update` checked: `denied`
+    /// where a player who sees it would be shown too many fake blocks, or past the call's limits.
+    pub fn stage_update(self, draft: mut Draft, id: u64, spec: own Spec) ! i32 {
+        let old = self.blocks_of(draft, id)
+        let was = i64.wrap(old)
+        let now = i64.wrap(spec.blocks.len())
+        let viewers = self.viewers_of(draft, id)
+        for who in viewers {
+            if self.seen_by(draft, who) - was + now > i64.wrap(MAX_SEEN) { fail STATUS_DENIED }
+        }
+        // Its blocks, and for each viewer the blocks it showed and those it shows now.
+        try draft.room(spec.blocks.len() + viewers.len() * (old + spec.blocks.len()))
+        for who in viewers { draft.more_seen(who, now - was) }
+        draft.specs.insert(id, spec.copy())
+        draft.changes.push(Staged.Update(id, spec))
+    }
+
+    /// Stages showing object `id` to `who` in `draft`, or hiding it where not `shown`: `denied`
+    /// where they'd be shown too many fake blocks, or past the call's limits.
+    pub fn stage_show(self, plugin: String, draft: mut Draft, id: u64, who: Uuid, shown: bool) ! i32 {
+        try self.check(plugin, draft, id)
+        var viewers = self.viewers_of(draft, id)
+        if viewers.contains(who) == shown { return }
+        let blocks = self.blocks_of(draft, id)
+        let n = i64.wrap(blocks)
+        if shown and self.seen_by(draft, who) + n > i64.wrap(MAX_SEEN) { fail STATUS_DENIED }
+        try draft.room(blocks)
+        if shown {
+            viewers.push(who)
+            draft.more_seen(who, n)
+            draft.changes.push(Staged.Show(id, who))
+        } else {
+            viewers.retain(|v| v != who)
+            draft.more_seen(who, 0 - n)
+            draft.changes.push(Staged.Hide(id, who))
+        }
+        draft.viewers.insert(id, viewers)
+    }
+
+    /// Stages destroying `plugin`'s object `id` in `draft`.
+    pub fn stage_destroy(self, plugin: String, draft: mut Draft, id: u64) ! i32 {
+        try self.check(plugin, draft, id)
+        let blocks = self.blocks_of(draft, id)
+        let viewers = self.viewers_of(draft, id)
+        try draft.room(blocks * viewers.len())
+        let count = draft.count ?? self.count_of(plugin)
+        draft.count = some(count - 1)
+        let n = i64.wrap(blocks)
+        for who in viewers { draft.more_seen(who, 0 - n) }
+        draft.gone.insert(id)
+        _ = draft.specs.remove(id)
+        _ = draft.viewers.remove(id)
+        draft.changes.push(Staged.Destroy(id))
+    }
+
+    /// Keeps a call's changes, `plugin`'s, in the order it made them.
+    pub fn commit(mut self, plugin: String, draft: own Draft) {
+        for p in draft.changes {
+            match p {
+                Staged.Create(id, kind, spec) => self.live.insert(id, Live { plugin: plugin.copy(), kind: kind, spec: spec.copy(), viewers: [] }),
+                Staged.Update(id, spec) => {
+                    var o = self.live.remove(id) else continue
+                    for v in o.viewers {
+                        self.unsee(v, o.spec.blocks.len())
+                        self.seen.insert(v, (self.seen.get(v) ?? 0usize) + spec.blocks.len())
+                    }
+                    o.spec = spec.copy()
+                    self.ops.push(VirtualOp.Change(id, spec.copy(), o.viewers.copy()))
+                    self.live.insert(id, o)
+                },
+                Staged.Show(id, who) => {
+                    var o = self.live.remove(id) else continue
+                    if not o.viewers.contains(who) {
+                        o.viewers.push(who)
+                        self.seen.insert(who, (self.seen.get(who) ?? 0usize) + o.spec.blocks.len())
+                        self.ops.push(VirtualOp.Show(id, who, o.spec.copy()))
+                    }
+                    self.live.insert(id, o)
+                },
+                Staged.Hide(id, who) => {
+                    var o = self.live.remove(id) else continue
+                    if o.viewers.contains(who) {
+                        o.viewers.retain(|v| v != who)
+                        self.unsee(who, o.spec.blocks.len())
+                        self.ops.push(VirtualOp.Hide(id, who))
+                    }
+                    self.live.insert(id, o)
+                },
+                Staged.Destroy(id) => self.destroy(id),
+            }
+        }
+    }
+
+    fn unsee(mut self, who: Uuid, n: usize) {
+        let had = self.seen.get(who) ?? 0usize
+        if had <= n {
+            _ = self.seen.remove(who)
+        } else {
+            self.seen.insert(who, had - n)
+        }
+    }
+
+    fn destroy(mut self, id: u64) {
+        let o = self.live.remove(id) else return
+        for v in o.viewers { self.unsee(v, o.spec.blocks.len()) }
+        self.ops.push(VirtualOp.Gone(id, o.viewers))
+    }
+
+    fn ids_of(self, plugin: String) -> List<u64> {
+        var ids = List<u64>()
+        for (id, o) in self.live {
+            if o.plugin == plugin { ids.push(id) }
+        }
+        return ids
+    }
+
+    /// Destroys every object of `plugin`, as it unloads or is disabled, and what a reload set
+    /// aside of it.
+    pub fn drop_plugin(mut self, plugin: String) {
+        for id in self.ids_of(plugin) { self.destroy(id) }
+        if let old = self.aside.remove(plugin) {
+            for (id, o) in old {
+                self.live.insert(id, o.copy())
+                self.destroy(id)
+            }
+        }
+    }
+
+    /// Sets `plugin`'s objects aside as a live reload loads its new version, which can't reach
+    /// them: they stay shown till the reload ends.
+    pub fn set_aside(mut self, plugin: String) {
+        var old = List<(u64, Live)>()
+        for id in self.ids_of(plugin) {
+            if let o = self.live.remove(id) { old.push((id, o)) }
+        }
+        self.aside.insert(plugin.copy(), old)
+    }
+
+    /// Puts `plugin`'s objects back as its reload fails: the new version's go.
+    pub fn put_back(mut self, plugin: String) {
+        for id in self.ids_of(plugin) { self.destroy(id) }
+        let old = self.aside.remove(plugin) else return
+        for (id, o) in old { self.live.insert(id, o.copy()) }
+    }
+
+    /// Destroys what the version a reload replaced had, as the new one takes over.
+    pub fn let_go(mut self, plugin: String) {
+        let old = self.aside.remove(plugin) else return
+        for (id, o) in old {
+            self.live.insert(id, o.copy())
+            self.destroy(id)
+        }
+    }
+
+    /// Lets go of `who` as they leave: they see nothing now, and a connection of theirs still
+    /// open, as one back before the old one's quit settled, is told so.
+    pub fn left(mut self, who: Uuid) {
+        var hidden = List<u64>()
+        for (id, o) in self.live {
+            if o.viewers.contains(who) { hidden.push(id) }
+        }
+        for o in mut self.live.values() {
+            o.viewers.retain(|v| v != who)
+        }
+        for old in mut self.aside.values() {
+            for entry in mut old {
+                if entry.1.viewers.contains(who) {
+                    entry.1.viewers.retain(|v| v != who)
+                    hidden.push(entry.0)
+                }
+            }
+        }
+        for id in hidden { self.ops.push(VirtualOp.Hide(id, who)) }
+        for entry in mut self.orphans { entry.1.viewers.retain(|v| v != who) }
+        _ = self.seen.remove(who)
+    }
+
+    /// The changes kept since the last time, in order.
+    pub fn take_ops(mut self) -> List<VirtualOp> {
+        var out = List<VirtualOp>()
+        if self.ops.is_empty() { return out }
+        while let op = self.ops.pop() { out.push(op) }
+        out.reverse()
+        return out
+    }
+
+    /// What `who`, a player a hot restart carried, was shown as the old process let go: the
+    /// objects still kept, and the blocks of those whose plugins didn't load again, which their
+    /// client shows till they're sent the real ones.
+    pub fn carried_view(self, who: Uuid) -> (List<(u64, Spec)>, List<Spec>) {
+        var kept = List<(u64, Spec)>()
+        for (id, o) in self.live {
+            if o.viewers.contains(who) { kept.push((id, o.spec.copy())) }
+        }
+        var stale = List<Spec>()
+        for (_, o) in self.orphans {
+            if o.viewers.contains(who) { stale.push(o.spec.copy()) }
+        }
+        return (kept, stale)
+    }
+
+    /// Moves what was carried of plugins not in `loaded` aside, as a hot restart's new process
+    /// loads without them.
+    pub fn drop_unloaded(mut self, loaded: List<String>) {
+        var gone = List<u64>()
+        for (id, o) in self.live {
+            if not loaded.contains(o.plugin) { gone.push(id) }
+        }
+        for id in gone {
+            if let o = self.live.remove(id) {
+                for v in o.viewers { self.unsee(v, o.spec.blocks.len()) }
+                self.orphans.push((id, o))
+            }
+        }
+    }
+
+    /// Settles a hot restart's players: those not `present` weren't carried, so they see nothing.
+    pub fn settle(mut self, present: List<Uuid>) {
+        self.orphans.clear()
+        var gone = List<Uuid>()
+        for (_, o) in self.live {
+            for v in o.viewers {
+                if not present.contains(v) and not gone.contains(v) { gone.push(v) }
+            }
+        }
+        for v in gone { self.left(v) }
+    }
+
+    /// What a hot restart carries: the next ID and every object.
+    pub fn snapshot(self) -> (u64, List<(u64, Live)>) {
+        var objects = List<(u64, Live)>()
+        for (id, o) in self.live { objects.push((id, o.copy())) }
+        return (self.next, objects)
+    }
+
+    /// Starts from what a hot restart carried: `objects`, and `trimmed`, what was let go as over a
+    /// limit, whose viewers' clients are sent the real blocks as orphans' are.
+    pub fn restore(mut self, next: u64, objects: own List<(u64, Live)>, trimmed: own List<(u64, Live)>) {
+        if next > self.next { self.next = next }
+        for (id, o) in objects {
+            if id >= self.next { self.next = id + 1 }
+            for v in o.viewers { self.seen.insert(v, (self.seen.get(v) ?? 0usize) + o.spec.blocks.len()) }
+            self.live.insert(id, o.copy())
+        }
+        for (id, o) in trimmed {
+            if id >= self.next { self.next = id + 1 }
+            self.orphans.push((id, o.copy()))
+        }
+    }
+}

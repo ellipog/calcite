@@ -112,4 +112,6 @@ The pages describe the current 1.0 schema, which can still take additions before
 16. [Raw packets and modded clients](../../docs/plugins/raw-packets.md)
 17. [Async I/O](../../docs/plugins/async-io.md)
 18. [Packaging a native plugin](../../docs/plugins/packaging.md)
-19. [Reloading](../../docs/plugins/reloading.md)
+19. [Building a WASM plugin](../../docs/plugins/wasm.md)
+20. [Reloading](../../docs/plugins/reloading.md)
+21. [Capabilities and budgets](../../docs/plugins/capabilities-and-budgets.md)

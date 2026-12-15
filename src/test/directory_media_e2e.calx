@@ -1,0 +1,253 @@
+module test.directory_media_e2e
+
+// Listing images through the directory service (CAL-1954), once with storage on disk and once on
+// a fake WebDAV store behind the cache. The service runs on this machine with a fake sign-in
+// provider, a throwaway root and its media host on a port of its own. An ID's owner uploads an
+// icon and a gallery image, sees them on unguessable preview addresses that are never cached, and
+// an admin reviews them; an approved image is public on the media host once the ID has a
+// published release, with HEAD, ranges and ETags, and the listing names it. Refused: an image
+// for an ID the uploader doesn't own, one that isn't an image, one too large, and a gallery image
+// with no alt text. A takedown removes the image everywhere and blocks it. A service without a
+// media host has no image routes.
+
+import directory.settings.{MediaSettings}
+import std.bytes.{hex}
+import std.fs.{exists, remove_dir_all, temp_dir}
+import std.hash.{sha256}
+import std.http
+import std.http.{Header}
+import std.image.{Color, Image, Kind}
+import std.json.{Json}
+import test.support.directory_uploads.{upload}
+import test.support.directory_web.{ADMIN, DISK_BLOBS, h, header, json_of, refused, send, service_settings, signed_in, started, write_headers}
+import test.support.fake_dav.{finish, start}
+import test.support.fake_github.{FakeGitHub}
+
+const PUBLISHER: str = "8999999999990001"
+const OTHER: str = "88"
+// Where the media host is served, which is never the directory's own host.
+const MEDIA: str = "https://media.example.net/"
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn digest(bytes: List<u8>) -> String {
+    return hex(sha256(bytes))
+}
+
+fn png(width: usize, height: usize, shade: u8) -> List<u8> {
+    return Image.new(width, height, Kind.Rgb, Color.rgb(shade, 120, 200)).encode_png()
+}
+
+fn jpeg(width: usize, height: usize, shade: u8) -> List<u8> {
+    return Image.new(width, height, Kind.Rgb, Color.rgb(200, shade, 40)).encode_jpeg(80)
+}
+
+fn text_of(resp: http.Response) -> String {
+    return String.from_utf8(resp.body.copy()) ?? String()
+}
+
+fn items(j: Json?) -> List<Json> {
+    return match j {
+        some(Json.Array(a)) => a.copy(),
+        _ => List<Json>(),
+    }
+}
+
+fn str_at(j: Json, path: str) -> String {
+    return j.pointer(String(path))?.as_str() ?? String()
+}
+
+// The image an upload's answer gives, after checking its status.
+fn media_in(resp: http.Response, status: u32, what: str) -> Json {
+    check(resp.status == status, "{what}: HTTP {resp.status}, {text_of(resp.copy())}")
+    return json_of(resp).get(String("media")) ?? panic("{what}: no media")
+}
+
+// An upload of `bytes` as `sample`'s image, with `query` naming its kind and alt text.
+fn post_image(port: u16, headers: List<Header>, query: str, bytes: List<u8>) -> http.Response {
+    return send("POST", port, "/api/v1/ids/sample/media?{query}", headers, bytes)
+}
+
+// A write that must change something.
+fn changed(port: u16, headers: List<Header>, method: str, path: String, body: String, what: str) {
+    let resp = send(method, port, path, headers, body.to_bytes())
+    check(resp.status == 200 and json_of(resp.copy()).get(String("changed")) == some(Json.Bool(true)), "{what}: HTTP {resp.status}, {text_of(resp)}")
+}
+
+// The media host's answer to `method` at the address `url` names, with `headers`.
+fn at_media(method: str, port: u16, url: String, headers: List<Header>) -> http.Response {
+    check(url.starts_with(MEDIA), "an address on the media host: {url}")
+    return send(method, port, url[MEDIA.len() - 1..].copy(), headers, [])
+}
+
+// The listing of `sample`, which must be the only one.
+fn listing(port: u16) -> Json {
+    let listed = items(json_of(send("GET", port, String("/api/v1/listings"), [], [])).get(String("listings")))
+    check(listed.len() == 1, "one listing: {listed.len()}")
+    return listed[0].copy()
+}
+
+// Checks an image answer's headers: never sniffed, run or framed, with its type and tag.
+fn image_headers(resp: http.Response, ty: str, d: String, cache: str, what: str) {
+    let hs = resp.headers.copy()
+    check(header(hs.copy(), "Content-Type") == some(String(ty)), "{what}: Content-Type {header(hs.copy(), "Content-Type") ?? String()}")
+    check(header(hs.copy(), "X-Content-Type-Options") == some(String("nosniff")), "{what}: nosniff")
+    check((header(hs.copy(), "Content-Security-Policy") ?? String()).contains("sandbox"), "{what}: sandboxed")
+    check(header(hs.copy(), "Cache-Control") == some(String(cache)), "{what}: Cache-Control {header(hs.copy(), "Cache-Control") ?? String()}")
+    check(header(hs, "ETag") == some("\"{d}\""), "{what}: its ETag")
+}
+
+// The whole way, with storage where `tables` says and public images under `media_dir`.
+fn served(dir: String, tables: String, media_dir: String) {
+    let gh = FakeGitHub.start("kid-1")
+    var settings = service_settings(dir.copy(), gh, false, tables)
+    settings.media = some(MediaSettings { listen_host: String("127.0.0.1"), listen_port: 0, public_url: String(MEDIA) })
+    var svc = started(settings.copy())
+    let port = svc.port
+    let mport = svc.media_port
+    check(mport != 0 and mport != port, "the media host on a port of its own")
+    let (admin_session, admin_form) = signed_in(port, ADMIN)
+    let (me, my_form) = signed_in(port, PUBLISHER)
+    let (other, other_form) = signed_in(port, OTHER)
+    let admin = write_headers(admin_session.copy(), admin_form.copy())
+    let mine = write_headers(me.copy(), my_form.copy())
+    let theirs = write_headers(other.copy(), other_form.copy())
+    let icon_in = png(256, 256, 1)
+
+    // No images for an ID nobody owns yet. The first approval makes its uploader the owner.
+    refused(post_image(port, mine.copy(), "kind=icon", icon_in.copy()), 403, "not_owner", "an icon for an ID nobody owns")
+    let release = upload("sample", "1.0.0", "media")
+    let staged = send("POST", port, String("/api/v1/uploads"), mine.copy(), release.copy())
+    check(staged.status == 202, "the release staged: {staged.status}")
+    let release_sha = digest(release)
+    changed(port, admin.copy(), "POST", "/api/v1/admin/reviews/{release_sha}", String(#"{"decision":"approve"}"#), "the release approved")
+
+    // Refused before anything's stored.
+    refused(post_image(port, mine.copy(), "kind=banner", icon_in.copy()), 400, "bad_request", "an unknown kind")
+    refused(post_image(port, mine.copy(), "kind=gallery", jpeg(640, 360, 2)), 400, "bad_alt", "a gallery image with no alt text")
+    refused(post_image(port, mine.copy(), "kind=gallery&alt=two%0Alines", jpeg(640, 360, 2)), 400, "bad_alt", "alt text on two lines")
+    let big = String("x").repeat(8 * 1048576 + 1).to_bytes()
+    refused(post_image(port, mine.copy(), "kind=gallery&alt=Big", big), 413, "too_large", "an image over 8 MiB")
+    refused(post_image(port, mine.copy(), "kind=gallery&alt=Text", String("hello, not an image").to_bytes()), 400, "bad_image", "text")
+    refused(post_image(port, mine.copy(), "kind=icon", png(256, 200, 3)), 400, "bad_image", "an icon not square")
+    refused(post_image(port, theirs.copy(), "kind=icon", icon_in.copy()), 403, "not_owner", "another account's icon")
+    refused(post_image(port, [h("Cookie", "calcite_directory_session={me}")], "kind=icon", icon_in.copy()), 403, "cross_site", "an upload without the form token")
+
+    // Staged: its owner sees it at its preview address, which is never cached.
+    let icon = media_in(post_image(port, mine.copy(), "kind=icon", icon_in.copy()), 202, "the icon")
+    let icon_sha = str_at(icon.copy(), "/sha256")
+    check(str_at(icon.copy(), "/state") == "pending" and str_at(icon.copy(), "/type") == "png", "pending: {icon}")
+    let preview_url = str_at(icon.copy(), "/url")
+    check(preview_url.starts_with("{MEDIA}preview/") and preview_url.ends_with("/{icon_sha}.png"), "a preview address: {preview_url}")
+    let preview = at_media("GET", mport, preview_url.copy(), [])
+    check(preview.status == 200 and digest(preview.body.copy()) == icon_sha, "previewed: HTTP {preview.status}")
+    image_headers(preview, "image/png", icon_sha.copy(), "private, no-store", "the preview")
+    let public_url = "{MEDIA}media/{icon_sha}.png"
+    let unknown = at_media("GET", mport, public_url.copy(), [])
+    check(unknown.status == 404 and header(unknown.headers.copy(), "Cache-Control") == some(String("public, max-age=60")), "not public while pending: HTTP {unknown.status}")
+    let guessed = at_media("GET", mport, "{MEDIA}preview/{"0".repeat(32)}/{icon_sha}.png", [])
+    check(guessed.status == 404, "not by another token: HTTP {guessed.status}")
+
+    let photo = media_in(post_image(port, mine.copy(), "kind=gallery&alt=The%20world%20map", jpeg(640, 360, 4)), 202, "a gallery image")
+    let photo_sha = str_at(photo.copy(), "/sha256")
+    check(str_at(photo.copy(), "/alt") == "The world map" and str_at(photo.copy(), "/type") == "jpg", "with its alt text: {photo}")
+    let again = media_in(post_image(port, mine.copy(), "kind=gallery&alt=The%20world%20map", jpeg(640, 360, 4)), 202, "the same image again")
+    check(str_at(again, "/url") == str_at(photo.copy(), "/url"), "is the one staged")
+
+    let view = send("GET", port, String("/api/v1/ids/sample/media"), [h("Cookie", "calcite_directory_session={me}")], [])
+    let owned = items(json_of(view.copy()).get(String("media")))
+    check(view.status == 200 and owned.len() == 2 and str_at(owned[0].copy(), "/kind") == "icon" and str_at(owned[1].copy(), "/kind") == "gallery", "its owner's view: {text_of(view)}")
+    check((owned[0].get(String("uploader")) ?? Json.Null) == Json.Null, "without the uploader")
+    refused(send("GET", port, String("/api/v1/ids/sample/media"), [h("Cookie", "calcite_directory_session={other}")], []), 403, "not_owner", "another account's view")
+    let pending = send("GET", port, String("/api/v1/admin/media"), [h("Cookie", "calcite_directory_session={admin_session}")], [])
+    let waiting = items(json_of(pending.copy()).get(String("pending")))
+    check(pending.status == 200 and waiting.len() == 2 and str_at(waiting[0].copy(), "/uploader/account_id") == PUBLISHER, "pending review: {text_of(pending)}")
+    refused(send("GET", port, String("/api/v1/admin/media"), [h("Cookie", "calcite_directory_session={me}")], []), 403, "admins_only", "pending images for a publisher")
+
+    // Reviewed. Approved is public once the ID has a published release, and the listing shows it.
+    refused(send("POST", port, "/api/v1/admin/media/{photo_sha}", admin.copy(), String(#"{"id":"sample","decision":"reject"}"#).to_bytes()), 400, "bad_request", "a rejection with no reason")
+    changed(port, admin.copy(), "POST", "/api/v1/admin/media/{icon_sha}", String(#"{"id":"sample","decision":"approve"}"#), "the icon approved")
+    check(exists("{media_dir}/{icon_sha}.png"), "in storage")
+    check(at_media("GET", mport, preview_url.copy(), []).status == 404, "no preview once decided")
+    check(at_media("GET", mport, public_url.copy(), []).status == 404, "not public before a release is")
+    changed(port, admin.copy(), "POST", "/api/v1/admin/publish/{release_sha}", String(), "the release published")
+    let got = at_media("GET", mport, public_url.copy(), [])
+    check(got.status == 200 and digest(got.body.copy()) == icon_sha, "public: HTTP {got.status}")
+    image_headers(got.copy(), "image/png", icon_sha.copy(), "public, max-age=31536000, immutable", "the public icon")
+    check(header(got.headers.copy(), "Cross-Origin-Resource-Policy") == some(String("cross-origin")), "for any site to show")
+    let size = got.body.len()
+    let head = at_media("HEAD", mport, public_url.copy(), [])
+    check(head.status == 200 and head.body.is_empty() and header(head.headers.copy(), "Content-Length") == some("{size}"), "HEAD: HTTP {head.status}")
+    let part = at_media("GET", mport, public_url.copy(), [h("Range", String("bytes=0-9"))])
+    check(part.status == 206 and part.body == got.body[..10].copy() and header(part.headers.copy(), "Content-Range") == some("bytes 0-9/{size}"), "a range: HTTP {part.status}")
+    let same = at_media("GET", mport, public_url.copy(), [h("If-None-Match", "\"{icon_sha}\"")])
+    check(same.status == 304 and same.body.is_empty(), "unchanged: HTTP {same.status}")
+    let posted = at_media("POST", mport, public_url.copy(), [])
+    check(posted.status == 405 and header(posted.headers.copy(), "Allow") == some(String("GET, HEAD")), "only read: HTTP {posted.status}")
+    check(at_media("GET", mport, "{MEDIA}media/{icon_sha}.jpg", []).status == 404 and at_media("GET", mport, "{MEDIA}blobs/{release_sha}.calcite", []).status == 404, "nothing else there")
+    check(send("GET", port, "/media/{icon_sha}.png", [], []).status == 404, "and no image on the directory's own host")
+    let shown = listing(port)
+    check(str_at(shown.copy(), "/icon/url") == public_url and str_at(shown.copy(), "/icon/alt") == "", "the listing's icon: {shown}")
+    check(items(shown.get(String("gallery"))).is_empty(), "no gallery while it waits")
+    changed(port, admin.copy(), "POST", "/api/v1/admin/media/{photo_sha}", String(#"{"id":"sample","decision":"approve"}"#), "the photo approved")
+    let gallery = items(listing(port).get(String("gallery")))
+    check(gallery.len() == 1 and str_at(gallery[0].copy(), "/url") == "{MEDIA}media/{photo_sha}.jpg" and str_at(gallery[0].copy(), "/alt") == "The world map", "the gallery: {gallery.len()}")
+    check(at_media("GET", mport, "{MEDIA}media/{photo_sha}.jpg", []).status == 200, "the photo public")
+
+    // Its owner orders the gallery and removes from it.
+    refused(send("PUT", port, String("/api/v1/ids/sample/media"), mine.copy(), String(#"{"gallery":["x"]}"#).to_bytes()), 400, "bad_request", "an order of no image")
+    refused(send("PUT", port, String("/api/v1/ids/sample/media"), mine.copy(), "\{\"gallery\":[\"{photo_sha}\"]\}".to_bytes()), 409, "unchanged", "the order it has")
+    let second = media_in(post_image(port, mine.copy(), "kind=gallery&alt=A%20cave", jpeg(640, 360, 160)), 202, "a second gallery image")
+    let second_sha = str_at(second, "/sha256")
+    changed(port, mine.copy(), "PUT", String("/api/v1/ids/sample/media"), "\{\"gallery\":[\"{second_sha}\",\"{photo_sha}\"]\}", "reordered")
+    refused(send("DELETE", port, "/api/v1/ids/sample/media/{second_sha}", theirs.copy(), []), 409, "unchanged", "a removal by another account")
+    changed(port, mine.copy(), "DELETE", "/api/v1/ids/sample/media/{second_sha}", String(), "removed")
+    check(not exists("{media_dir}/{second_sha}.jpg"), "a pending image removed was never public")
+
+    // Taken down: gone from the media host, storage and the listing, and blocked.
+    refused(send("POST", port, "/api/v1/admin/media/{icon_sha}/takedown", admin.copy(), String(#"{"reason":""}"#).to_bytes()), 400, "bad_request", "a takedown with no reason")
+    refused(send("POST", port, "/api/v1/admin/media/{icon_sha}/takedown", mine.copy(), String(#"{"reason":"mine"}"#).to_bytes()), 403, "admins_only", "a takedown by a publisher")
+    changed(port, admin.copy(), "POST", "/api/v1/admin/media/{icon_sha}/takedown", String(#"{"reason":"not theirs to post"}"#), "taken down")
+    check(at_media("GET", mport, public_url.copy(), []).status == 404 and not exists("{media_dir}/{icon_sha}.png"), "gone")
+    check(listing(port).get(String("icon")) == some(Json.Null), "the listing has no icon")
+    refused(post_image(port, mine.copy(), "kind=icon", icon_in.copy()), 403, "blocked", "the icon uploaded again")
+    svc.stop()
+
+    // Without a media host: no image routes, and no images in the listing.
+    var plain = settings.copy()
+    plain.media = none
+    svc = started(plain)
+    check(svc.media_port == 0, "no media host")
+    refused(send("GET", svc.port, String("/api/v1/ids/sample/media"), [h("Cookie", "calcite_directory_session={me}")], []), 404, "media_off", "images with no media host")
+    let bare = listing(svc.port)
+    check(bare.get(String("icon")) == some(Json.Null) and items(bare.get(String("gallery"))).is_empty(), "a listing with no images: {bare}")
+    svc.stop()
+    gh.stop()
+}
+
+fn on_disk() {
+    let dir = temp_dir()!
+    served(dir.copy(), String(DISK_BLOBS), "{dir}/blobs/media")
+    remove_dir_all(dir)!
+    println("ok on_disk")
+}
+
+fn on_remote() {
+    let fake = start("", String())
+    let dir = temp_dir()!
+    let tables = "[blobs]\nbackend = \"remote\"\nurl = \"{fake.base}\"\ncache = \"cache\"\ncache_bytes = 1048576\n"
+    served(dir.copy(), tables, "{fake.root}/media")
+    _ = finish(fake)
+    remove_dir_all(dir)!
+    println("ok on_remote")
+}
+
+pub fn main() {
+    on_disk()
+    on_remote()
+    println("ok")
+}

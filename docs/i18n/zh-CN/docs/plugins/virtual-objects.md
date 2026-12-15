@@ -7,7 +7,7 @@ description: 只存在于数据包中的对象，如全息图、Boss 栏和假�
 
 虚拟对象只存在于发送给部分玩家的数据包中：代替真实方块显示的方块、实体、浮动文字、Boss 栏等。服务器不为其保留任何方块或实体，只有向其显示的玩家才能看到它。
 
-这些目前都还不可用。这些调用需要 `virtual` 功能，而宿主尚未提供该功能，每个调用都返回 `unsupported`。因此本页没有示例。依赖它之前，请先检查 `has_feature(FEATURE_VIRTUAL)`。
+假方块已经可用。其他类型尚未实现，`virtual_create` 对它们返回 `unsupported`。[类型](#kinds)表列出了哪些可用。依赖其中任何功能之前，请先检查 `has_feature(FEATURE_VIRTUAL)`。
 
 ## 调用 {#calls}
 
@@ -15,30 +15,85 @@ description: 只存在于数据包中的对象，如全息图、Boss 栏和假�
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `virtual_create(kind, spec)` | 根据一个 NBT 复合标签创建一个 `VIRTUAL_KIND_*` 类型的对象，此时尚不向任何人显示。区域或全局实例。 | `unsupported`。 |
-| `virtual_update(object, spec)` | 更改对象的部分字段，并重新发送给能看到它的玩家。区域或全局实例。 | `unsupported`。 |
-| `virtual_show(object, player)` | 向调用方区域中的一名玩家显示对象。 | `unsupported`。 |
-| `virtual_hide(object, player)` | 对调用方区域中的一名玩家隐藏对象。 | `unsupported`。 |
-| `virtual_destroy(object)` | 对所有能看到对象的玩家移除该对象。区域或全局实例。 | `unsupported`。 |
+| `virtual_create(kind, spec)` | 根据一个 NBT 复合标签创建一个 `VIRTUAL_KIND_*` 类型的对象，此时尚不向任何人显示。区域或全局实例。 | 类型尚未实现时为 `unsupported`，`spec` 无法解码时为 `bad_layout`，违反该类型的规则时为 `bad_argument`，超过插件的 4096 个对象时为 `denied`。 |
+| `virtual_update(object, spec)` | 更改 `spec` 给出的字段，并重新发送给能看到它的玩家。区域或全局实例。 | `bad_layout`、`bad_argument`，超过玩家的上限时为 `denied`。 |
+| `virtual_show(object, player)` | 向调用方区域中的一名玩家显示对象。再次显示不会有任何效果。 | 玩家已离开时为 `stale_handle`，超过其上限时为 `denied`。 |
+| `virtual_hide(object, player)` | 对调用方区域中的一名玩家隐藏对象。再次隐藏不会有任何效果。 | 玩家已离开时为 `stale_handle`。 |
+| `virtual_destroy(object)` | 对所有能看到对象的玩家移除该对象。区域或全局实例。 | |
 
-宿主尚未实现：`virtual_create`、`virtual_update`、`virtual_show`、`virtual_hide`、`virtual_destroy`、`inventory_open_virtual`。它们返回 `unsupported`。
+对于不属于该插件对象的句柄，每个调用都会以 `bad_handle` 失败；对于已销毁的对象，则以 `stale_handle` 失败。
+
+一次插件调用（一个处理器、任务或命令）最多可以对其对象做 16384 次更改，这些更改总共最多涉及 1048576 个假方块：spec 中的方块计一次，对象被显示、隐藏、更改或销毁时，每发送给一个玩家再计一次。超过任一限制的更改以 `denied` 失败，但一次调用的第一个更改无论涉及多少方块都会执行，因此显示给许多玩家的对象总能被更改或销毁。
+
+宿主尚未实现：`inventory_open_virtual`。它返回 `unsupported`。
+
+调用返回时其更改生效，并在本 tick 结束时发送给玩家。同一次调用中后续的调用已经能看到这些更改，因此可以在一条命令中创建、显示并销毁一个对象。如果这次调用出错，它的所有更改都不会保留。
 
 ## 类型 {#kinds}
 
-| 类型 | 说明 |
-| --- | --- |
-| `VIRTUAL_KIND_FAKE_BLOCK` | 代替真实方块显示的方块。 |
-| `VIRTUAL_KIND_FAKE_ENTITY` | 一个实体，包括展示实体。 |
-| `VIRTUAL_KIND_HOLOGRAM` | 浮在某个位置的几行文字。 |
-| `VIRTUAL_KIND_BOSS_BAR` | 一个 Boss 栏。 |
-| `VIRTUAL_KIND_SCOREBOARD` | 侧边栏、名称下方或列表记分项。 |
-| `VIRTUAL_KIND_TAB_LIST` | 玩家列表的页眉、页脚和条目。 |
-| `VIRTUAL_KIND_DIALOG` | 一个对话框界面。 |
-| `VIRTUAL_KIND_CAMERA` | 玩家观看所用的相机位置。 |
-| `VIRTUAL_KIND_WORLD_BORDER` | 只有该玩家能看到的世界边界。 |
+| 类型 | 说明 | 已实现 |
+| --- | --- | --- |
+| `VIRTUAL_KIND_FAKE_BLOCK` | 代替真实方块显示的方块。 | 是 |
+| `VIRTUAL_KIND_FAKE_ENTITY` | 一个实体，包括展示实体。 | 否 |
+| `VIRTUAL_KIND_HOLOGRAM` | 浮在某个位置的几行文字。 | 否 |
+| `VIRTUAL_KIND_BOSS_BAR` | 一个 Boss 栏。 | 否 |
+| `VIRTUAL_KIND_SCOREBOARD` | 侧边栏、名称下方或列表记分项。 | 否 |
+| `VIRTUAL_KIND_TAB_LIST` | 玩家列表的页眉、页脚和条目。 | 否 |
+| `VIRTUAL_KIND_DIALOG` | 一个对话框界面。 | 否 |
+| `VIRTUAL_KIND_CAMERA` | 玩家观看所用的相机位置。 | 否 |
+| `VIRTUAL_KIND_WORLD_BORDER` | 只有该玩家能看到的世界边界。 | 否 |
 
-参考文档尚未给出每种类型的 `spec` 字段。
+## 假方块 {#fake-blocks}
 
-背后没有方块的容器界面是[物品栏](inventories.md)中的 `inventory_open_virtual`。[玩家](players.md)中的 `player_set_prefix` 也使用 `virtual` 能力，并且目前可用。
+一个假方块对象是同一世界中的一组方块状态：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | String | 世界，如 `"overworld"` 或 `"minecraft:the_nether"`。创建时必须提供。 |
+| `blocks` | 复合标签列表 | 每项包含 `pos`（x、y、z 组成的 `IntArray`）和 `state`（`Int` 类型的方块状态 ID）。 |
+
+更新时可以只给出其中一个字段，未给出的字段保持不变。不允许其他字段，每个位置只能出现一次，状态必须是服务器拥有的。一个对象最多包含 4096 个方块，一个 spec 最多 256 KiB，每个玩家在所有插件的对象中最多看到 65536 个假方块。
+
+```calx
+import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_FAKE_BLOCK, VirtualObject}
+import calcite.kit.{Source, to_bytes}
+import std.nbt.{Tag}
+
+// Shows the player who ran the command a row of `state` blocks only they see.
+fn row_for(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> VirtualObject ! AbiError {
+    let player = src.player() else fail AbiError { code: -1 }
+    var blocks = List<Tag>()
+    for i in 0..5 {
+        var b = LinkedMap<String, Tag>()
+        b.insert(String("pos"), Tag.IntArray([x + i, y, z]))
+        b.insert(String("state"), Tag.Int(state))
+        blocks.push(Tag.Compound(b))
+    }
+    var spec = LinkedMap<String, Tag>()
+    spec.insert(String("world"), Tag.String(String("overworld")))
+    spec.insert(String("blocks"), Tag.List(blocks))
+    let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_BLOCK, to_bytes(Tag.Compound(spec)))
+    try ctx.virtual_show(o, player)
+    return o
+}
+```
+
+当显示给某个玩家的两个对象覆盖同一位置时，最后创建的那个优先。隐藏或销毁它后，会重新显示另一个；如果没有其他对象，则显示真实方块。
+
+只有客户端能看到假方块。服务器做出的所有判断仍然使用真实方块：
+
+- 光照来自真实方块。客户端会像对待收到的任何方块一样为假方块计算光照。
+- 客户端会与假方块发生碰撞，服务器则不会。站在悬空假地板上的玩家在服务器看来是在漂浮，服务器会在 80 tick 后以飞行为由将其踢出，就像对待站在只有其客户端才有的方块上的玩家一样。当客户端声称自己站在地面上而脚下什么都没有时，服务器会重新发送玩家脚下的方块，而这些方块会显示假地板。
+- 假方块会隐藏真实方块的方块实体：假方块显示期间不发送其数据，隐藏后会重新发送。假箱子或假告示牌没有方块实体，因此显示为空的箱子或空白的告示牌。
+
+## 重载和重启 {#reloads-and-restarts}
+
+重载时，新版本加载完成后，旧版本的对象会从每个玩家那里移除，旧句柄从此失效。如果重载失败，旧版本保留它的对象。卸载插件，或在出错后禁用插件，都会移除它的对象。
+
+热重启会保留每个对象、它的句柄以及能看到它的玩家。仍在游戏中的玩家继续看到原来看到的内容；重新经过配置阶段的玩家会收到包含假方块的区块。如果某个插件在新进程中没有加载，它的对象会被移除，并重新发送真实方块。
+
+离开的玩家重新加入后什么都看不到。请重新向他们显示这些对象。
+
+背后没有方块的容器界面是[物品栏](inventories.md)中的 `inventory_open_virtual`。[玩家](players.md)中的 `player_set_prefix` 也使用 `virtual` 能力。
 
 参考文档（英文）：[virtual](../../../../../docs/plugins/api/virtual.md)。
