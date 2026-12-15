@@ -2657,6 +2657,16 @@ impl Living {
     /// `missing`. Freezing hurts a kind in `#freeze_hurts_extra_types` five times as much, and what
     /// damages a helmet a quarter less where it wears one on its head. Blocking is a player's,
     /// `shield_block`, as no mob blocks (CAL-1107).
+    /// It as plugins' `combat` ops see it when it's hurt (CAL-2186).
+    pub fn victim(self) -> Victim {
+        return Victim {
+            id: self.body.id, kind: self.kind, uuid: self.body.uuid,
+            x: self.body.x, y: self.body.y, z: self.body.z, vx: self.body.vx, vy: self.body.vy, vz: self.body.vz,
+            yaw: self.body.y_rot, pitch: self.body.x_rot, health: self.health(),
+            on_ground: self.body.on_ground, on_fire: self.on_fire(), shared: i32(self.data.byte(SHARED_FLAGS)),
+        }
+    }
+
     pub fn hurt_server<B: Warding, R: RandomSource>(mut self, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32, now: i64, fire_resistant: bool, fire_immune: bool, ward: Ward, blocks: B, random: mut R, sounds: mut List<EntitySound>, missing: mut List<String>) -> Hurt {
         self.wolf_armor_broke = false
         self.sync_tags(lf)
@@ -2684,8 +2694,14 @@ impl Living {
         }
         out.taken = damage
         out.full = true
-        if f32.nearest(f64(self.damage_cooldown)) > 10.0f32 and not types.is(d.kind, BYPASSES_COOLDOWN) {
-            if damage <= self.last_hurt {
+        // Vanilla's cooldown rule, or plugins' `combat` `invulnerability` op's answer where a claim
+        // on its type asks it (CAL-2186).
+        var hit = cooldown_rule(damage, self.last_hurt, self.damage_cooldown, types.is(d.kind, BYPASSES_COOLDOWN))
+        if blocks.combat_asks(self.kind, COMBAT_COOLDOWN) {
+            if let answer = blocks.combat_cooldown(self.victim(), d, types, damage, self.last_hurt, self.damage_cooldown) { hit = answer }
+        }
+        if hit.0 != HIT_FULL {
+            if hit.0 == HIT_IGNORE {
                 return Hurt()
             }
             let more = damage - self.last_hurt
@@ -2697,7 +2713,7 @@ impl Living {
             out.full = false
         } else {
             self.last_hurt = damage
-            self.damage_cooldown = 20
+            self.damage_cooldown = hit.1
             let (resisted, absorbed, ran) = self.actually_hurt(lf, types, d, damage, fire_immune, ward, blocks, mut random, sounds.len(), mut missing)
             out.resisted = resisted
             out.absorbed = absorbed
@@ -2929,9 +2945,13 @@ impl Living {
         if self.invulnerable_to(types, d, fire_immune, immune) {
             return (0.0f32, 0.0f32, true)
         }
-        var resisted = 0.0f32
+        // Its reductions, worked out in vanilla's order with what they draw drawn as they go, so
+        // plugins' `combat` `damage` op gets them as vanilla's inputs (CAL-2186).
+        var r = Reductions.of(amount, types, d.kind)
+        r.witch = self.magic_resistant
+        r.itself = d.cause == self.body.id
         var damage = amount
-        if not types.is(d.kind, BYPASSES_ARMOR) {
+        if not r.bypasses_armor {
             // A wolf's and a horse's body armor worn first, `hurtArmor`'s `doHurtEquipment`, by
             // `(int) max(1, damage / 4)` where it's hurt by any, where it's worn by hurts and not
             // resistant to the type, its unbreaking drawn now, `hurt_wear` (CAL-807); where its
@@ -2957,8 +2977,12 @@ impl Living {
                     }
                 }
             }
-            let armor = f32.nearest(f64(floor(self.attributes.value(lf.armor))))
-            let toughness = f32.nearest(self.attributes.value(lf.armor_toughness))
+        }
+        // Its armor after that wear, read where the damage bypasses armor too, as the op's input
+        // says (CAL-2186).
+        r.armor = f32.nearest(f64(floor(self.attributes.value(lf.armor))))
+        r.toughness = f32.nearest(self.attributes.value(lf.armor_toughness))
+        if not r.bypasses_armor {
             var effects = List<(Tag, i32)>()
             if let (weapon, params) = ward.weapon.copy() {
                 let (found, why) = blocks.armor_effects(weapon, params, mut random)
@@ -2967,49 +2991,38 @@ impl Living {
                 }
                 effects = found
             }
-            if effects.is_empty() {
-                damage = after_absorb(damage, armor, toughness)
-            } else {
-                var share = armor_share(damage, armor, toughness)
+            if not effects.is_empty() {
+                var share = armor_share(damage, r.armor, r.toughness)
                 for (effect, lv) in effects {
                     share = value_effect(effect.copy(), lv, share, mut self.body.random)
                 }
                 // `Mth.clamp`.
-                share = if share < 0.0f32 { 0.0f32 } else { share.min(1.0f32) }
-                damage = damage * (1.0f32 - share)
+                r.share = some(if share < 0.0f32 { 0.0f32 } else { share.min(1.0f32) })
             }
         }
-        if not types.is(d.kind, BYPASSES_EFFECTS) {
-            if let at = self.effect_at(RESISTANCE) {
-                if not types.is(d.kind, BYPASSES_RESISTANCE) {
-                    let absorb = 25 - (self.effects[at].amplifier() + 1) * 5
-                    let v = damage * f32.nearest(absorb)
-                    let before = damage
-                    damage = (v / 25.0f32).max(0.0f32)
-                    resisted = before - damage
-                }
-            }
-            if damage <= 0.0f32 {
-                damage = 0.0f32
-            } else if not types.is(d.kind, BYPASSES_ENCHANTMENTS) {
+        damage = armor_step(r)
+        var resisted = 0.0f32
+        if let at = self.effect_at(RESISTANCE) { r.resistance = self.effects[at].amplifier() }
+        if not r.bypasses_effects {
+            let (left, took) = resistance_step(r, damage)
+            damage = left
+            resisted = took
+            if draws_protection(r, damage) {
                 if let params = ward.params.copy() {
                     let (protection, why) = blocks.protection(self.equipment.copy(), params, mut random, mut self.body.random)
                     for m in why {
                         missing.push(m.copy())
                     }
-                    if protection > 0.0f32 {
-                        damage = after_magic_absorb(damage, protection)
-                    }
+                    r.protection = protection
                 }
             }
+            damage = protection_step(r, damage)
         }
-        if self.magic_resistant {
-            if d.cause == self.body.id {
-                damage = 0.0f32
-            }
-            if types.is(d.kind, WITCH_RESISTANT_TO) {
-                damage = damage * 0.15f32
-            }
+        damage = witch_step(r, damage)
+        // What plugins' `combat` `damage` op makes of it where a claim on its type asks it, after
+        // its armor's wear and before absorption (CAL-2186).
+        if blocks.combat_asks(self.kind, COMBAT_DAMAGE) {
+            if let answer = blocks.combat_damage(self.victim(), d, types, r) { damage = answer }
         }
         let original = damage
         damage = (damage - self.absorption).max(0.0f32)
@@ -7386,6 +7399,178 @@ pub fn after_magic_absorb(damage: f32, protection: f32) -> f32 {
     return damage * (1.0f32 - real / 25.0f32)
 }
 
+/// The ops of plugins' `combat` claims a hurt asks, by the ABI's numbers (CAL-2186): `damage`,
+/// what the reductions leave of a hit, `invulnerability`, what a hit does against its victim's
+/// damage cooldown, and `knockback`, which the server doesn't run yet.
+pub const COMBAT_DAMAGE: u32 = 0
+pub const COMBAT_COOLDOWN: u32 = 2
+pub const COMBAT_KNOCKBACK: u32 = 3
+/// The ops a hurt on a worker's turn can ask, as bits: a mob of a type claims ask one of them of
+/// ticks on the server's thread (CAL-2186). Claims ask only the ops the server runs.
+pub const WORKER_COMBAT_OPS: u32 = (1u32 << COMBAT_DAMAGE) | (1u32 << COMBAT_COOLDOWN) | (1u32 << COMBAT_KNOCKBACK)
+
+/// What a hit does against its victim's damage cooldown, the ABI's `HitCooldown` (CAL-2186):
+/// nothing, only its damage past the hit that began the cooldown, or all of it, starting a new
+/// cooldown.
+pub const HIT_IGNORE: u32 = 0
+pub const HIT_EXCESS: u32 = 1
+pub const HIT_FULL: u32 = 2
+
+/// Vanilla's damage cooldown rule, `hurtServer`'s `invulnerableTime > 10.0F` (CAL-2186): what a hit
+/// of `damage` does where `cooldown` ticks are left of the cooldown the hit of `last_hurt` began,
+/// unless its damage type bypasses it, `bypasses`, a `HIT_*`; and for a full hit the cooldown it
+/// starts, 0 otherwise.
+pub fn cooldown_rule(damage: f32, last_hurt: f32, cooldown: i32, bypasses: bool) -> (u32, i32) {
+    if cooldown > 10 and not bypasses {
+        return (if damage <= last_hurt { HIT_IGNORE } else { HIT_EXCESS }, 0)
+    }
+    return (HIT_FULL, 20)
+}
+
+/// What `actuallyHurt` reduces a hit's damage by, with what vanilla draws for it already drawn
+/// (CAL-2186): the damage reaching armor, `amount`; the armor and its toughness, and the share
+/// of the damage armor takes after the weapon's armor effectiveness, where it has any; the
+/// amplifier of Resistance, -1 for none; the protection drawn, 0 where none was; which of them
+/// the damage type bypasses; and whether the victim is a witch, `magic_resistant`, that hurt
+/// itself, and whether the type is one a witch resists.
+pub struct Reductions {
+    pub amount: f32
+    pub armor: f32 = 0.0f32
+    pub toughness: f32 = 0.0f32
+    pub share: f32? = none
+    pub resistance: i32 = -1
+    pub protection: f32 = 0.0f32
+    pub bypasses_armor: bool = false
+    pub bypasses_effects: bool = false
+    pub bypasses_resistance: bool = false
+    pub bypasses_enchantments: bool = false
+    pub witch: bool = false
+    pub itself: bool = false
+    pub witch_resistant: bool = false
+}
+
+impl Reductions {
+    /// The reductions of `amount` of the damage type `kind`, with the bypasses `types` gives it,
+    /// before any is worked out.
+    pub fn of(amount: f32, types: DamageTypes, kind: i32) -> Reductions {
+        return Reductions {
+            amount: amount,
+            bypasses_armor: types.is(kind, BYPASSES_ARMOR),
+            bypasses_effects: types.is(kind, BYPASSES_EFFECTS),
+            bypasses_resistance: types.is(kind, BYPASSES_RESISTANCE),
+            bypasses_enchantments: types.is(kind, BYPASSES_ENCHANTMENTS),
+            witch_resistant: types.is(kind, WITCH_RESISTANT_TO),
+        }
+    }
+}
+
+/// What armor leaves of `r`'s damage, `getDamageAfterAbsorb`: the weapon's share where it has one
+/// (D443), else `CombatRules`' (CAL-2186).
+pub fn armor_step(r: Reductions) -> f32 {
+    if r.bypasses_armor { return r.amount }
+    if let share = r.share { return r.amount * (1.0f32 - share) }
+    return after_absorb(r.amount, r.armor, r.toughness)
+}
+
+/// What Resistance leaves of `damage`, and what it took, `getDamageAfterMagicAbsorb` (CAL-2186).
+pub fn resistance_step(r: Reductions, damage: f32) -> (f32, f32) {
+    if r.bypasses_effects or r.resistance < 0 or r.bypasses_resistance { return (damage, 0.0f32) }
+    let absorb = 25 - (r.resistance + 1) * 5
+    let v = damage * f32.nearest(absorb)
+    let left = (v / 25.0f32).max(0.0f32)
+    return (left, damage - left)
+}
+
+/// Whether vanilla draws the protection against `damage`, what Resistance left: not where it's
+/// none, nor for a damage type that bypasses effects or enchantments (CAL-2186).
+pub fn draws_protection(r: Reductions, damage: f32) -> bool {
+    return not r.bypasses_effects and not (damage <= 0.0f32) and not r.bypasses_enchantments
+}
+
+/// What protection leaves of `damage`, what Resistance left, none where that's none (CAL-2186).
+pub fn protection_step(r: Reductions, damage: f32) -> f32 {
+    if r.bypasses_effects { return damage }
+    if damage <= 0.0f32 { return 0.0f32 }
+    if r.bypasses_enchantments or not (r.protection > 0.0f32) { return damage }
+    return after_magic_absorb(damage, r.protection)
+}
+
+/// What a witch's resistance leaves of `damage`, `Witch.getDamageAfterMagicAbsorb`: none of its
+/// own, and 15% of a type it resists (CAL-2186).
+pub fn witch_step(r: Reductions, damage: f32) -> f32 {
+    if not r.witch { return damage }
+    var left = damage
+    if r.itself { left = 0.0f32 }
+    if r.witch_resistant { left = left * 0.15f32 }
+    return left
+}
+
+/// All of `r`'s reductions in vanilla's order, armor, Resistance, protection and a witch's: the
+/// damage left for absorption, and what Resistance took (CAL-2186). Where a hurt draws its
+/// protection, it's only after Resistance, `draws_protection`.
+pub fn reduced_damage(r: Reductions) -> (f32, f32) {
+    let armored = armor_step(r)
+    let (resisted, took) = resistance_step(r, armored)
+    return (witch_step(r, protection_step(r, resisted)), took)
+}
+
+/// A living entity hurt, as plugins' `combat` ops see it (CAL-2186): its entity ID and type, its
+/// UUID, place and motion, its turn, its health, and its shared flags.
+pub struct Victim {
+    pub id: i32
+    pub kind: u32
+    pub uuid: (i64, i64)
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vx: f64
+    pub vy: f64
+    pub vz: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub health: f32
+    pub on_ground: bool
+    pub on_fire: bool
+    pub shared: i32
+    pub player: bool = false
+}
+
+/// What calls plugins' `combat` ops for a level's hurts on the server's thread, as `Warding`'s
+/// `combat_damage` and `combat_cooldown` ask (CAL-2186): none where the op's plugins can't answer,
+/// for vanilla's own.
+pub interface CombatCalls {
+    fn damage(self, victim: Victim, d: Damage, types: DamageTypes, r: Reductions) -> f32?
+    fn cooldown(self, victim: Victim, d: Damage, types: DamageTypes, damage: f32, last_hurt: f32, cooldown: i32) -> (u32, i32)?
+}
+
+/// The ops plugins' `combat` claims ask of hurts in a level this tick, by the victim's entity type
+/// (CAL-2186), set as the tick starts: as bits `1 << op`, those `*` claims ask of every type,
+/// `any`, and each claimed type's, with them.
+pub struct CombatAsks {
+    pub any: u32 = 0
+    pub kinds: Map<u32, u32> = Map<u32, u32>()
+}
+
+impl CombatAsks {
+    /// Whether a hurt to an entity of the type `kind` asks the op `op`.
+    pub fn asks(self, kind: u32, op: u32) -> bool {
+        if self.any == 0 and self.kinds.is_empty() { return false }
+        let mask = self.kinds.get(kind) ?? self.any
+        return (mask >> op) & 1 != 0
+    }
+
+    /// Whether a hurt to an entity of the type `kind` asks any of the ops `ops`, as bits.
+    pub fn asks_any(self, kind: u32, ops: u32) -> bool {
+        if self.any == 0 and self.kinds.is_empty() { return false }
+        let mask = self.kinds.get(kind) ?? self.any
+        return mask & ops != 0
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.any == 0 and self.kinds.is_empty()
+    }
+}
+
 /// What a living entity's enchanted equipment does against a damage, as its level works it out
 /// with its loot (D439): the protection it gives, `EnchantmentHelper.getDamageProtection`, and
 /// whether it makes the entity immune, `isImmuneToDamage`, against the damage whose context is
@@ -7456,6 +7641,23 @@ pub interface Warding {
     /// up within the border `border`, `LivingEntity.stopSleeping` (CAL-701); none where the level
     /// can't tell.
     fn wake_from(self, x: i32, y: i32, z: i32, yaw: f32, width: f32, height: f32, border: (f64, f64, f64, f64)) -> Wake? {
+        return none
+    }
+    /// Whether plugins' `combat` claims ask their op `op` of a hurt to a living entity of the
+    /// entity type `kind` this tick (CAL-2186); never where the level has none, as on a worker's
+    /// view of it, whose mobs no such claim covers.
+    fn combat_asks(self, kind: u32, op: u32) -> bool {
+        return false
+    }
+    /// What plugins' `combat` `damage` op makes of the reductions `r` of a hurt to `victim` by `d`
+    /// of `types`: the damage left for absorption; none for vanilla's own (CAL-2186).
+    fn combat_damage(self, victim: Victim, d: Damage, types: DamageTypes, r: Reductions) -> f32? {
+        return none
+    }
+    /// What plugins' `combat` `invulnerability` op makes of a hit of `damage` to `victim` by `d` of
+    /// `types`, where `cooldown` ticks are left of the cooldown the hit of `last_hurt` began: a
+    /// `HIT_*` and the cooldown a full one starts; none for vanilla's own (CAL-2186).
+    fn combat_cooldown(self, victim: Victim, d: Damage, types: DamageTypes, damage: f32, last_hurt: f32, cooldown: i32) -> (u32, i32)? {
         return none
     }
 }

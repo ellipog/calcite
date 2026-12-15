@@ -28,7 +28,7 @@ pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 }
 ```
 
-`@override("name", target:, replace:, priority:)` は `fn(ctx, op: u32, input: List<u8>) -> List<u8>` に付けます。この関数は `AbiError` で失敗してもかまいません。`op` は下の表にある操作の ID で、`input` は入力の残りの部分です。`target` は `minecraft:overworld` などの取得の対象で、既定値はすべてを表す `*` です。`replace: true` はシステムを置き換えます。これがない場合の取得はラップとなり、システムより先に実行され、各操作を `provider_call_next` で次に渡します。[ラップ](#wraps)のとおり、ラップを受け付けるのは `"mob_ai"` だけです。ほかのプロバイダーのラップは失敗するため、プラグインは読み込まれません。
+`@override("name", target:, replace:, priority:)` は `fn(ctx, op: u32, input: List<u8>) -> List<u8>` に付けます。この関数は `AbiError` で失敗してもかまいません。`op` は下の表にある操作の ID で、`input` は入力の残りの部分です。`target` は `minecraft:overworld` などの取得の対象で、既定値はすべてを表す `*` です。`replace: true` はシステムを置き換えます。これがない場合の取得はラップとなり、システムより先に実行され、各操作を `provider_call_next` で次に渡します。[ラップ](#wraps)と[戦闘](#combat)のとおり、ラップを受け付けるのは `"mob_ai"` と `"combat"` だけです。ほかのプロバイダーのラップは失敗するため、プラグインは読み込まれません。
 
 プロバイダーの取得には `providers` 権限が必要です。この権限はサーバー管理者だけが付与できます。
 
@@ -56,9 +56,10 @@ permissions = "ranks"
 
 | 呼び出し | 戻り値 | 失敗するステータス |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | 取得。プラグインの読み込み中に `@override` が代わりに行います。 | `providers` がなければ `missing_capability`。ホストがルーティングしないプロバイダー、`worldgen` 機能なしの `"worldgen"`、または `*` かゴールで動くモブでない種類に対する `"mob_ai"` の取得は `unsupported`。`"permissions"` または `"worldgen"` のラップ、すべて以外を対象とする `"permissions"`、対象が `*` でも名前空間付き ID でもない `"worldgen"`、対象が名前空間付き ID でない `"mob_ai"` は `bad_argument`。同じ対象への 2 回目の取得は `conflict`。読み込み後は `wrong_phase`。 |
-| `provider_call_next(provider, input)` | `input` で実行した、現在の操作に対する次のレイヤーの出力。`provider` はその呼び出しの対象の取得です。[ラップ](#wraps)を参照してください。 | 取得の `sense` と `act` の外、または 1 回の中での 2 回目の呼び出しは `wrong_phase`。自分の取得以外を指定した呼び出しや、プラグインが無効になった次のレイヤーは `stale_handle`。`"mob_ai"` の呼び出しの外での、ほかのプロバイダーの取得は `unsupported`。深さの上限を超えると `denied`。[ラップ](#wraps)のとおり `budget_exceeded` または `service_failed`、および次のレイヤー自身のエラー。 |
+| `provider_claim(provider, target, mode, priority)` | 取得。プラグインの読み込み中に `@override` が代わりに行います。 | `providers` がなければ `missing_capability`。ホストがルーティングしないプロバイダー、`worldgen` 機能なしの `"worldgen"`、`*` かゴールで動くモブでない種類に対する `"mob_ai"` の取得、または `*`、`minecraft:player`、モブの種類のいずれでもない対象に対する `"combat"` の取得は `unsupported`。`"permissions"` または `"worldgen"` のラップ、すべて以外を対象とする `"permissions"`、対象が `*` でも名前空間付き ID でもない `"worldgen"` または `"combat"`、対象が名前空間付き ID でない `"mob_ai"` は `bad_argument`。同じ対象への 2 回目の取得は `conflict`。読み込み後は `wrong_phase`。 |
+| `provider_call_next(provider, input)` | `input` で実行した、現在の操作に対する次のレイヤーの出力。`provider` はその呼び出しの対象の取得です。[ラップ](#wraps)を参照してください。 | 取得自身の呼び出し（その `sense` と `act`、または `"combat"` の操作）の外、または 1 回の中での 2 回目の呼び出しは `wrong_phase`（`"combat"` の操作では、このあとの `provider_call_vanilla` も含みます）。自分の取得以外を指定した呼び出しや、プラグインが無効になった次のレイヤーは `stale_handle`。`"mob_ai"` または `"combat"` の呼び出しの外での、ほかのプロバイダーの取得は `unsupported`。`"combat"` の操作で、その操作の入力全体ではない入力は `bad_layout`。深さの上限を超えると `denied`。[ラップ](#wraps)のとおり `budget_exceeded` または `service_failed`、および次のレイヤー自身のエラー。 |
 | `provider_call_vanilla(provider, input)` | 連鎖の残りを飛ばした、現在の操作に対するバニラの出力。 | 次のレイヤーによるエラーを除いて `provider_call_next` と同じ。 |
+| `provider_claim_ops(provider, ops)` | なし。[戦闘](#combat)のとおり、`"combat"` の取得を `ops` が示す操作（それぞれ `1 << op`）に限定します。`@override` の `ops:` が代わりにこの呼び出しを行います。 | ほかのプロバイダーの取得は `unsupported`。取得でないハンドルは `bad_handle`。0 またはプロバイダーにない操作のビットは `bad_argument`。ほかのプラグインの取得は `stale_handle`。読み込み後は `wrong_phase`。 |
 | `permission_invalidate()` | なし。キャッシュされたパーミッションの応答がすべて失効し、オンラインのプレイヤーに新しいコマンドツリーが送られます。プレイヤーのランクが変わった後に呼び出してください。 | このプラグインが使用中のパーミッションプロバイダーでない場合、またはパーミッションチェック中に呼び出した場合は `denied`。 |
 | `goal_remove(target, selector, goal, priority)` | なし。[モブのゴール](#mob-goals)のとおり、モブの種類のゴールからゴールを取り除きます。 | `providers` がなければ `missing_capability`。どのバニラのゴールにもない名前は `not_found`。村人など、ゴールで動くモブでない種類は `unsupported`。0 と 1 以外のセレクター、`*` や名前空間付き ID でない対象、-1 より小さい優先度は `bad_argument`。以前の変更が扱っているゴールは `conflict`。読み込み後は `wrong_phase`。 |
 | `goal_move(target, selector, goal, priority, to)` | なし。ゴールに優先度 `to` を与えます。 | `goal_remove` と同じで、0 より小さい `to` は `bad_argument`。 |
@@ -292,6 +293,47 @@ fn nbt(snbt: str) -> List<u8> ! AbiError {
 
 プラグインが無効になるか、その変更を行わなくなったバージョンにリロードされると、変更は次のティックで元に戻ります。モブは、ゴールが加えた変更を含めて種類のマルスに戻り、ステートは本来の経路タイプに戻ります。
 
+## 戦闘 {#combat}
+
+`"combat"` プロバイダーは攻撃の数値を計算します。防具、耐性、エンチャント、ウィッチ自身の耐性がダメージをどれだけ残すか、そして攻撃を受けたエンティティのダメージクールダウンに対して攻撃がどう扱われるかです。対象は攻撃を受けたエンティティの種類で、`minecraft:zombie` や `minecraft:player` のように指定するか、すべての種類なら `*` です。ある種類に対するプラグインの取得は、その種類について、同じプラグインの `*` の取得の代わりになります。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{override, plugin}
+import std.bytes.{f32_le, put_f32_le}
+
+@plugin(id: "tough")
+pub struct Tough {
+    zombies: Zombies
+}
+
+// Zombies take half the damage vanilla leaves them.
+@override("combat", target: "minecraft:zombie", replace: true, ops: 1)
+pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let vanilla = try Zombies.call_vanilla(ctx, op, input)
+    var out = List<u8>()
+    put_f32_le(mut out, f32_le(vanilla, 0) / 2.0f32)
+    return out
+}
+```
+
+攻撃は 2 つの操作を呼び出します。
+
+- `invulnerability`（操作 2）は、攻撃が攻撃を受けたエンティティのダメージクールダウンに当たったときに呼ばれます。`CooldownOut` で答えます。攻撃を無視するか、前回の攻撃を超えた分のダメージとして数えるか、全体として数えて新しいクールダウンを始めるかのいずれかです。
+- `damage`（操作 0）は、攻撃が数えられたときに呼ばれます。衝撃吸収と体力に向かうダメージを、リトルエンディアンの `f32` で答えます。
+
+`attack_strength`（操作 1）は取得できますが、まだ呼び出されません。各操作の入力と出力のバイト列は[プロバイダーリファレンス](../../../../../docs/plugins/api/providers.md#combat)にあります。
+
+各操作は、攻撃を受けた種類の連鎖を実行します。まず種類と `*` に対するラップが `priority` の高い順に、同じなら先に読み込まれたプラグインから実行され、次に[優先されるプラグイン](#who-wins)のとおりに選ばれた置き換えが 1 つ（その操作を含む種類そのものへの取得があればその中から、なければ `*` への取得から）、最後にバニラが続きます。`plugins/overrides.toml` の `[combat]` は、`"minecraft:zombie" = "tough"` のように、種類または `*` に置き換えを指定します。種類への指定は、その種類そのものを取得しているプラグインがなければ `*` への取得の中から選び、`*` への指定は、そのプラグインが別に取得している種類には適用されません。レイヤーは、部品の `call_next` か `call_vanilla` のどちらか一方で、変更の有無にかかわらず操作の入力全体を渡して、操作を 1 回だけ次に渡します。2 回目の呼び出しは `wrong_phase` になります。バニラの答えはその入力だけから計算されるので、ラップは次に渡す内容を変えることで攻撃を変えられます。`@override` の `ops:`、または `provider_claim_ops` は、取得を一部の操作（それぞれ `1 << op`）に限定します。それ以外の操作では、連鎖はその取得がないものとして実行されます。
+
+操作は攻撃の途中にサーバーのスレッドで実行され、読み取りだけを行います。何かを変更する関数は `wrong_phase` を返し、`service_call` と `event_fire` は `denied` を返します。入力にある、攻撃を受けたエンティティの `EntitySnapshot` と `DamageSource` は、その攻撃自身のライブの値です。それ以外のエンティティの読み取りはライブではありません。`entity_snapshot`、`entities_in_box`、プレイヤーの読み取りからは、攻撃を受けたエンティティのワールドが、ティックの開始時点、つまりそのパケットより前の状態で見えます。RCON コマンドのようなティックの間のタスクでの攻撃なら、そのタスクの開始時点の状態です。ティックの間にタスクの外でプラグインが行った変更によって起きた攻撃なら、その変更が適用される時点の状態です。ティックの中で先に動いた攻撃者は、その時点にいた場所で読まれ、投射物は見つかりません。その後にリスポーン、ディメンションの移動、参加をした攻撃者は、`DamageSource` では今のハンドルで示されます。`entity_snapshot` はそのハンドルをまだ知らないため、`stale_handle` を返します。ティックの中でリロードがあった後は、エンティティはリロードが終わった時点の状態で読まれます。ブロックの読み取りは、[モブのゴール](#mob-goals)と同じく、攻撃の時点のライブの値です。`random_u64` はバニラの乱数とは別の、プラグイン専用のストリームから値を引くので、記録は同じように再生されます。
+
+呼び出しがフォールトした、時間切れになった、エラーを返した、または範囲外の答えを返した場合、その攻撃にはバニラの答えが使われます。最初のレイヤーのプラグインがティック中に無効になった操作も同じです。後のレイヤーが失敗した場合、そのレイヤーに操作を渡したレイヤーは答えを受け取らず、状態を受け取ります。フォールトした、範囲外の答えを返した、自分の時間を超えた場合は `service_failed`、渡したレイヤーの時間が尽きた場合は `budget_exceeded`、そのプラグインがティック中に無効になった場合は `stale_handle`、それ以外は返したエラーです。その後、渡したレイヤーが自分で答えるか失敗します。範囲外とは、4 バイトでない、または負、NaN、無限大の `damage` の答え、あるいは `CooldownOut` でない、未知の結果を持つ、クールダウンが 0 から 1200 ティックの範囲外の `full` である、または `last_hurt` 以下のダメージに対する `excess` である `invulnerability` の答えです。
+
+`damage` または `invulnerability` について取得が対象とする種類のモブは、ダメージを受けると番の途中でプラグインを呼び出すため、ワーカースレッドでは動かず、サーバーのスレッドだけで動きます。そのため、これらの操作を対象とする `*` の取得は、そのプラグインがどちらの操作も含めずに別に取得している種類を除き、生きているモブをすべてサーバーのスレッドにとどめます。サーバーは、そのような取得をするプラグインごとに、読み込み時にログを 1 行記録します。代わりに変更する種類を取得するか、`*` の取得を `ops:` で、モブをとどめない操作に限定してください。`minecraft:player` の取得はどのモブもとどめません。
+
+モブをサーバーのスレッドに移すと、ドロップの ID やシードなど、その効果の順序がほかのリージョンのモブに対して変わることがあります。そのため、どのレイヤーも各操作を変えずに渡し、どの攻撃もバニラの答えになる場合でも、パケットはプラグインなしで動かした場合と異なることがあります。ワーカーが 1 つでも複数でも、また再生でも同じです。`mob_ai` の取得も同じようにモブを移します。
+
 ## プロバイダー {#providers}
 
 各プロバイダーには、必要な機能が示されています。プラグインは機能に依存する前に `has_feature` で確認できます。
@@ -303,7 +345,7 @@ fn nbt(snbt: str) -> List<u8> ! AbiError {
 | `"mob_ai"` | `providers` | 0 `sense`、1 `act`、2 `goal` | モブの種類ごとの AI。読み取り専用のフェーズと、変更を行うフェーズに分かれます。プラグインが追加するゴールも含みます。 |
 | `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | モブの経路探索とノードのコスト。 |
 | `"spawning"` | `providers` | 0 `natural`、1 `special` | 自然スポーンと特殊スポーン。 |
-| `"combat"` | `providers` | 0 `damage`、1 `attack_strength` | ダメージ、防具、ノックバック、攻撃力。 |
+| `"combat"` | `providers` | 0 `damage`、1 `attack_strength`、2 `invulnerability` | ダメージ、防具、エンチャント、ノックバック、なぎ払い攻撃、盾、ダメージクールダウン。[戦闘](#combat)を参照してください。 |
 | `"physics"` | `providers` | 0 `move` | エンティティの移動、重力、抗力、投射物の飛行。 |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | カスタムブロックとバニラのブロックの挙動。 |
 | `"loot"` | `providers` | 0 `roll` | ルートテーブルの抽選。 |
@@ -315,6 +357,6 @@ fn nbt(snbt: str) -> List<u8> ! AbiError {
 
 各操作の入力と出力のバイト列は[プロバイダーリファレンス](../../../../../docs/plugins/api/providers.md)にあります。
 
-現在ルーティングされるもの：`"mob_ai"`、`"permissions"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。`"worldgen"` の操作のうち呼び出されるのは `stage` だけで、それも `terrain` ステージに対してのみです。
+現在ルーティングされるもの：`"combat"`、`"mob_ai"`、`"permissions"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。`"worldgen"` の操作のうち呼び出されるのは `stage` だけで、それも `terrain` ステージに対してのみです。`"combat"` の操作のうち呼び出されるのは `damage` と `invulnerability` だけです。
 
 リファレンス（英語）：[プロバイダー](../../../../../docs/plugins/api/provider.md)、[プロバイダー一覧](../../../../../docs/plugins/api/providers.md)。

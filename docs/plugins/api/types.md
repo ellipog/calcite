@@ -415,6 +415,16 @@ What pathfinding makes of a block, vanilla's `PathType`, in its order. Each valu
 | `on_top_of_drop_down` | 25 | `ON_TOP_OF_DROP_DOWN`, an open block over a drop-down one (0). |
 | `big_mobs_close_to_danger` | 26 | `BIG_MOBS_CLOSE_TO_DANGER` (4). |
 
+### HitCooldown
+
+What a hit does against its victim's damage cooldown, the answer of `combat`'s `invulnerability` op.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `ignore` | 0 | Nothing: the hit is dropped. |
+| `excess` | 1 | Only the damage past the hit that began the cooldown, with no knockback, hurt animation or new cooldown. |
+| `full` | 2 | All of it, with knockback and the hurt animation, starting a new cooldown. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.
@@ -693,3 +703,51 @@ A custom entity's `hurt` callback, after the 4-byte callback bit. Not called yet
 | `attacker` | `u64` | 24 | The attacker's handle, or 0 for none. |
 | `amount` | `f32` | 32 | The damage. |
 | `reserved` | `u32` | 36 | Zero. |
+
+### DamageSource
+
+What a hit's damage came from, as `combat` ops get it. 56 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `damage_type` | `u64` | 0 | The damage type's `registry_entry` handle. |
+| `attacker` | `u64` | 8 | The entity it's credited to, `getEntity`, as an entity handle; 0 for none. |
+| `direct` | `u64` | 16 | The entity that dealt it, `getDirectEntity`, such as an arrow, as an entity handle; 0 for none. |
+| `x` | `f64` | 24 | X of where it came from, `getSourcePosition`, where `flags` has 512. |
+| `y` | `f64` | 32 | Y of where it came from. |
+| `z` | `f64` | 40 | Z of where it came from. |
+| `flags` | `u32` | 48 | Bits, from its damage type's tags: 1 bypasses armor, 2 bypasses effects, 4 bypasses resistance, 8 bypasses enchantments, 16 bypasses the damage cooldown, 32 a projectile, 64 an explosion, 128 no knockback, 256 scales with difficulty; and 512 it has a source position. |
+| `reserved` | `u32` | 52 | Zero. |
+
+### DamageIn
+
+What `combat`'s `damage` op works from: vanilla's inputs to its armor, Resistance, protection and witch reductions, with what vanilla draws for them already drawn. 28 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `amount` | `f32` | 0 | The damage reaching armor, after the hurt's own changes and the damage cooldown. |
+| `armor` | `f32` | 4 | The victim's armor after the hit's wear, its `armor` attribute rounded down, also where the damage bypasses armor. |
+| `toughness` | `f32` | 8 | Its `armor_toughness` attribute after the hit's wear. |
+| `armor_share` | `f32` | 12 | Where `flags` has 1, the share of the damage armor takes after the weapon's `armor_effectiveness` effects, from 0 to 1, as drawn; vanilla's armor formula applies otherwise. |
+| `protection` | `f32` | 16 | The protection its enchanted equipment gives against the damage, as drawn; 0 where vanilla draws none, as where Resistance took all of it. |
+| `resistance` | `i32` | 20 | The amplifier of its Resistance effect, -1 for none. |
+| `flags` | `u32` | 24 | Bits: 1 `armor_share` holds the weapon's armor effectiveness, 2 the victim is a witch, 4 it hurt itself, 8 the damage type is in `#witch_resistant_to`. |
+
+### CooldownIn
+
+What `combat`'s `invulnerability` op works from: a hit and its victim's damage cooldown. 12 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `amount` | `f32` | 0 | The hit's damage, after the hurt's own changes. |
+| `last_hurt` | `f32` | 4 | The damage of the hit that began the cooldown, `lastHurt`. |
+| `cooldown` | `i32` | 8 | The ticks of cooldown left, `invulnerableTime`. |
+
+### CooldownOut
+
+What `combat`'s `invulnerability` op answers. 8 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `outcome` | `u32` | 0 | The `HitCooldown`. |
+| `cooldown` | `i32` | 4 | For `full`, the cooldown to start, from 0 to 1200 ticks; vanilla's is 20. Ignored otherwise. |

@@ -1,0 +1,220 @@
+/// The plugins of `test.plugin_combat` (CAL-2186), built with the `mob_ai` fixtures so CI publishes
+/// them together.
+module test.support.plugin_combat_fixtures
+
+/// The IDs `COMBAT` takes, a plugin each, and so a role each.
+pub const COMBAT_IDS: [str; 7] = ["cwatch", "cpass", "cvan", "cbad", "chalf", "cops", "cpig"]
+
+/// Each server's plugins: a folder, then the IDs of `COMBAT` in it.
+pub const COMBAT_FOLDERS: [str; 8] = [
+    "combat-watch cwatch", "combat-pass cpass", "combat-vanilla cvan", "combat-bad cbad", "combat-wrapped cbad cwatch", "combat-half chalf cwatch",
+    "combat-ops cops", "combat-pig cpig",
+]
+
+// One library for every plugin of `test.plugin_combat`, a plugin of each ID in `COMBAT_IDS`, which
+// says what it does. Where it hands a call on, it passes on what comes back as its own output.
+//
+// - `cwatch` wraps the zombie, the skeleton, the wolf, the pig and the player at priority 5. Each
+//   call reads the hit's attacker, the block at 6, -60, 2, its random stream and tries a write,
+//   then hands the call on, tries to hand it to vanilla too, and logs a line of all of it with the
+//   op's input, what came back and what the second try got.
+// - `cpass` wraps the same at 0 and hands each call on; `cvan` wraps `*` at 0 and hands each call
+//   to vanilla.
+// - `cbad` replaces the zombie and fails the `invulnerability` of a victim's first hit, and
+//   answers every other call out of range, a way a draw from the call's random stream picks.
+// - `chalf` replaces the zombie and the player and answers half the damage vanilla leaves, logging
+//   both, and a whole hit that starts no cooldown, so every hit counts.
+// - `cops` claims `*` for `attack_strength` alone, which this server doesn't run, and logs what its
+//   other claims and limits at its load give, a `mob_ai` claim's limit among them.
+// - `cpig` wraps `*` at 0, and the pig for `attack_strength` alone, so no op this server runs asks
+//   of a pig, and hands each call to vanilla.
+pub const COMBAT: str = #"
+import calcite.abi
+import calcite.{BlockPos, CooldownIn, CooldownOut, DAMAGE_SOURCE_SIZE, DamageIn, DamageSource, ENTITY_SNAPSHOT_SIZE, EntitySnapshot, HIT_COOLDOWN_EXCESS, HIT_COOLDOWN_FULL, LOG_LEVEL_INFO, PROVIDER_COMBAT, PROVIDER_COMBAT_OP_DAMAGE, PROVIDER_MOB_AI, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, STATUS_OK}
+import std.bytes.{f32_le, i32_le, put_f32_le, put_u32_le, u32_le}
+
+const BLOCK_X: i32 = 6
+const BLOCK_Y: i32 = -60
+const BLOCK_Z: i32 = 2
+
+fn own_id(ctx: u64) -> String {
+    var out = List<u8>()
+    if abi.plugin_id(ctx, mut out) < 0 { return String() }
+    return String.from_utf8(out) ?? String()
+}
+
+fn claim(ctx: u64, target: str, mode: u32, priority: i32) -> (i32, u64) {
+    var h = 0u64
+    let status = abi.provider_claim(ctx, PROVIDER_COMBAT, String(target), mode, priority, mut h)
+    return (status, h)
+}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    let id = own_id(ctx)
+    if id == "cwatch" or id == "cpass" {
+        let p = if id == "cwatch" { 5 } else { 0 }
+        for t in ["minecraft:zombie", "minecraft:skeleton", "minecraft:wolf", "minecraft:pig", "minecraft:player"] {
+            let (status, _) = claim(ctx, t, PROVIDER_MODE_WRAP, p)
+            if status != STATUS_OK { return status }
+        }
+        return STATUS_OK
+    }
+    if id == "cvan" {
+        let (status, _) = claim(ctx, "*", PROVIDER_MODE_WRAP, 0)
+        return status
+    }
+    if id == "cpig" {
+        let (all, _) = claim(ctx, "*", PROVIDER_MODE_WRAP, 0)
+        if all != STATUS_OK { return all }
+        let (pig, h) = claim(ctx, "minecraft:pig", PROVIDER_MODE_WRAP, 0)
+        if pig != STATUS_OK { return pig }
+        return abi.provider_claim_ops(ctx, h, 2)
+    }
+    if id == "cbad" or id == "chalf" {
+        let (status, _) = claim(ctx, "minecraft:zombie", PROVIDER_MODE_REPLACE, 0)
+        if status != STATUS_OK or id == "cbad" { return status }
+        let (player, _) = claim(ctx, "minecraft:player", PROVIDER_MODE_REPLACE, 0)
+        return player
+    }
+    if id == "cops" {
+        let (all, h) = claim(ctx, "*", PROVIDER_MODE_WRAP, 0)
+        if all != STATUS_OK { return all }
+        let (again, _) = claim(ctx, "*", PROVIDER_MODE_REPLACE, 0)
+        let (stone, _) = claim(ctx, "minecraft:stone", PROVIDER_MODE_WRAP, 0)
+        let (named, _) = claim(ctx, "Not A Type", PROVIDER_MODE_WRAP, 0)
+        let (mode, _) = claim(ctx, "minecraft:player", 7, 0)
+        let nothing = abi.provider_claim_ops(ctx, 0, 2)
+        let zero = abi.provider_claim_ops(ctx, h, 0)
+        let unnamed = abi.provider_claim_ops(ctx, h, 8)
+        let limited = abi.provider_claim_ops(ctx, h, 2)
+        var mob = 0u64
+        let wrapped = abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:zombie"), PROVIDER_MODE_WRAP, 0, mut mob)
+        let kind = if wrapped == STATUS_OK { abi.provider_claim_ops(ctx, mob, 1) } else { wrapped }
+        return abi.log(ctx, LOG_LEVEL_INFO, "load {again} {stone} {named} {mode} {nothing} {zero} {unnamed} {limited} {kind}")
+    }
+    return -1
+}
+
+// Hands `input` on down the chain of claims from `held`, or to vanilla with `vanilla`: the call's
+// status, with what came back in `out`.
+fn handed(ctx: u64, held: u64, input: List<u8>, vanilla: bool, out: mut List<u8>) -> i32 {
+    if vanilla { return abi.provider_call_vanilla(ctx, held, input, mut out) }
+    return abi.provider_call_next(ctx, held, input, mut out)
+}
+
+fn answer(ctx: u64, out: List<u8>) -> i32 {
+    if abi.invocation_output(ctx, out) != STATUS_OK { return -110 }
+    return STATUS_OK
+}
+
+// Hands `input` on and passes on what comes back as its own output.
+fn down(ctx: u64, held: u64, input: List<u8>, vanilla: bool) -> i32 {
+    var out = List<u8>()
+    let status = handed(ctx, held, input, vanilla, mut out)
+    if status < 0 { return status }
+    return answer(ctx, out)
+}
+
+// `cbad`'s answers: a failure for the `invulnerability` of a victim's first hit, and otherwise
+// out of range a way a draw from the call's random stream picks, which it logs.
+fn bad(ctx: u64, input: List<u8>, op: u32) -> i32 {
+    let c = CooldownIn.read(input, 4 + ENTITY_SNAPSHOT_SIZE + DAMAGE_SOURCE_SIZE)
+    if op != PROVIDER_COMBAT_OP_DAMAGE and c.last_hurt == 0.0f32 { return -1 }
+    var draw = 0u64
+    if abi.random_u64(ctx, mut draw) != STATUS_OK { return -120 }
+    let k = draw % 5
+    if abi.log(ctx, LOG_LEVEL_INFO, "bad {op} {k}") != STATUS_OK { return -121 }
+    var out = List<u8>()
+    if op == PROVIDER_COMBAT_OP_DAMAGE {
+        if k == 0 { put_f32_le(mut out, -1.0f32) }
+        if k == 1 { put_u32_le(mut out, 0x7fc00000u32) }
+        if k == 2 { out = [1u8, 2, 3] }
+        if k == 4 { put_u32_le(mut out, 0x7f800000u32) }
+        return answer(ctx, out)
+    }
+    if k == 0 { out = CooldownOut { outcome: 7, cooldown: 0 }.encode() }
+    if k == 1 { out = CooldownOut { outcome: HIT_COOLDOWN_FULL, cooldown: 5000 }.encode() }
+    if k == 2 { out = CooldownOut { outcome: HIT_COOLDOWN_FULL, cooldown: -1 }.encode() }
+    if k == 3 {
+        let outcome = if c.amount <= c.last_hurt { HIT_COOLDOWN_EXCESS } else { 9u32 }
+        out = CooldownOut { outcome: outcome, cooldown: 0 }.encode()
+    }
+    if k == 4 { out = [1u8, 2, 3, 4, 5, 6, 7] }
+    return answer(ctx, out)
+}
+
+// `chalf`'s answers: half the damage vanilla leaves, and a whole hit that starts no cooldown.
+fn half(ctx: u64, held: u64, input: List<u8>, op: u32) -> i32 {
+    if op != PROVIDER_COMBAT_OP_DAMAGE { return answer(ctx, CooldownOut { outcome: HIT_COOLDOWN_FULL, cooldown: 0 }.encode()) }
+    var out = List<u8>()
+    let status = handed(ctx, held, input, true, mut out)
+    if status < 0 { return status }
+    if out.len() != 4 { return -130 }
+    let left = f32_le(out, 0)
+    let halved = left / 2.0f32
+    let me = EntitySnapshot.read(input, 4)
+    if abi.log(ctx, LOG_LEVEL_INFO, "half {me.entity} {left} {halved}") != STATUS_OK { return -131 }
+    var mine = List<u8>()
+    put_f32_le(mut mine, halved)
+    return answer(ctx, mine)
+}
+
+// `cwatch`'s call: what it reads and tries, the call handed on, and a line of it all.
+fn watch(ctx: u64, held: u64, input: List<u8>, op: u32) -> i32 {
+    let head = 4 + ENTITY_SNAPSHOT_SIZE + DAMAGE_SOURCE_SIZE
+    let me = EntitySnapshot.read(input, 4)
+    let src = DamageSource.read(input, 4 + ENTITY_SNAPSHOT_SIZE)
+    var rest = String()
+    if op == PROVIDER_COMBAT_OP_DAMAGE {
+        let d = DamageIn.read(input, head)
+        rest = "{d.amount} {d.armor} {d.toughness} {d.armor_share} {d.protection} {d.resistance} {d.flags}"
+    } else {
+        let c = CooldownIn.read(input, head)
+        rest = "{c.amount} {c.last_hurt} {c.cooldown}"
+    }
+    var who = String("-")
+    if src.attacker != 0 {
+        var seen = List<u8>()
+        let read = abi.entity_snapshot(ctx, src.attacker, mut seen)
+        who = "{read}"
+        if read >= 0 and seen.len() == ENTITY_SNAPSHOT_SIZE {
+            let a = EntitySnapshot.read(seen, 0)
+            who = "{a.x} {a.y} {a.z}"
+        }
+    }
+    var world = 0u64
+    let found = abi.world_by_name(ctx, String("minecraft:overworld"), mut world)
+    var state = 0u32
+    let block = abi.block_get(ctx, world, BlockPos { x: BLOCK_X, y: BLOCK_Y, z: BLOCK_Z }.encode(), mut state)
+    var drawn = 0u64
+    let random = abi.random_u64(ctx, mut drawn)
+    let write = abi.mob_stop(ctx, me.entity)
+    var out = List<u8>()
+    let status = handed(ctx, held, input, false, mut out)
+    var spare = List<u8>()
+    let again = handed(ctx, held, input, true, mut spare)
+    var got = "{out.len()} bytes"
+    if op == PROVIDER_COMBAT_OP_DAMAGE and out.len() == 4 { got = "{f32_le(out, 0)}" }
+    if op != PROVIDER_COMBAT_OP_DAMAGE and out.len() == 8 { got = "{u32_le(out, 0)} {i32_le(out, 4)}" }
+    let line = "{op} {me.entity} {me.kind} {me.x} {me.y} {me.z} {me.health} {me.flags} | {src.damage_type} {src.attacker} {src.direct} {src.x} {src.y} {src.z} {src.flags} | {rest} | {who} | {found} {block} {state} | {random} {drawn} | {write} | {status} {got} | {again}"
+    if abi.log(ctx, LOG_LEVEL_INFO, line) != STATUS_OK { return -140 }
+    if status < 0 { return status }
+    return answer(ctx, out)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, _kind: u32, target: u64, len: u32) -> i32 {
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) { return -2 }
+    if input.len() < 4 + ENTITY_SNAPSHOT_SIZE + DAMAGE_SOURCE_SIZE { return -3 }
+    let op = u32_le(input, 0)
+    let id = own_id(ctx)
+    if id == "cpass" { return down(ctx, target, input, false) }
+    if id == "cvan" or id == "cpig" { return down(ctx, target, input, true) }
+    if id == "cbad" { return bad(ctx, input, op) }
+    if id == "chalf" { return half(ctx, target, input, op) }
+    if id == "cwatch" { return watch(ctx, target, input, op) }
+    return -4
+}
+"#

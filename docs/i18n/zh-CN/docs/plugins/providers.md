@@ -28,7 +28,7 @@ pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 }
 ```
 
-`@override("name", target:, replace:, priority:)` 用于 `fn(ctx, op: u32, input: List<u8>) -> List<u8>`，该函数也可以以 `AbiError` 失败。`op` 是下表中的操作 ID，`input` 是其余的输入。`target` 是声明覆盖的范围，如 `minecraft:overworld`，默认为 `*`，即全部。`replace: true` 表示替换该系统。不带它的声明是包装，包装在该系统之前运行，并用 `provider_call_next` 把每项操作传下去。按[包装](#wraps)所述，只有 `"mob_ai"` 接受包装。其他提供者的包装会失败，插件因此无法加载。
+`@override("name", target:, replace:, priority:)` 用于 `fn(ctx, op: u32, input: List<u8>) -> List<u8>`，该函数也可以以 `AbiError` 失败。`op` 是下表中的操作 ID，`input` 是其余的输入。`target` 是声明覆盖的范围，如 `minecraft:overworld`，默认为 `*`，即全部。`replace: true` 表示替换该系统。不带它的声明是包装，包装在该系统之前运行，并用 `provider_call_next` 把每项操作传下去。按[包装](#wraps)和[战斗](#combat)所述，只有 `"mob_ai"` 和 `"combat"` 接受包装。其他提供者的包装会失败，插件因此无法加载。
 
 声明提供者需要 `providers` 能力，该能力只能由管理员授予：
 
@@ -56,9 +56,10 @@ permissions = "ranks"
 
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | 声明。`@override` 会在插件加载时替你完成。 | 没有 `providers` 时返回 `missing_capability`。宿主不路由的提供者、没有 `worldgen` 功能时的 `"worldgen"`，或对 `*` 或不由 goal 驱动的生物类型的 `"mob_ai"` 声明，返回 `unsupported`。`"permissions"` 或 `"worldgen"` 的包装、目标不是全部的 `"permissions"`、目标既不是 `*` 也不是命名空间 ID 的 `"worldgen"`，或目标不是命名空间 ID 的 `"mob_ai"`，返回 `bad_argument`。对同一目标的第二个声明返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
-| `provider_call_next(provider, input)` | 下一层以 `input` 运行当前操作的输出。`provider` 是本次调用所针对的声明。见[包装](#wraps)。 | 在该声明的 `sense` 和 `act` 之外调用，或在其中一次里第二次调用，返回 `wrong_phase`。在调用中指定的不是它自己的声明，或下一层的插件已被禁用，返回 `stale_handle`。在 `"mob_ai"` 调用之外指定其他提供者的声明，返回 `unsupported`。超过深度上限返回 `denied`。按[包装](#wraps)所述返回 `budget_exceeded` 或 `service_failed`，以及下一层自己的错误。 |
+| `provider_claim(provider, target, mode, priority)` | 声明。`@override` 会在插件加载时替你完成。 | 没有 `providers` 时返回 `missing_capability`。宿主不路由的提供者、没有 `worldgen` 功能时的 `"worldgen"`，对 `*` 或不由 goal 驱动的生物类型的 `"mob_ai"` 声明，或目标不是 `*`、`minecraft:player` 或生物类型的 `"combat"` 声明，返回 `unsupported`。`"permissions"` 或 `"worldgen"` 的包装、目标不是全部的 `"permissions"`、目标既不是 `*` 也不是命名空间 ID 的 `"worldgen"` 或 `"combat"`，或目标不是命名空间 ID 的 `"mob_ai"`，返回 `bad_argument`。对同一目标的第二个声明返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
+| `provider_call_next(provider, input)` | 下一层以 `input` 运行当前操作的输出。`provider` 是本次调用所针对的声明。见[包装](#wraps)。 | 在该声明自己的调用（它的 `sense` 和 `act`，或 `"combat"` 操作）之外调用，或在其中一次里第二次调用（在 `"combat"` 操作中包括之后的 `provider_call_vanilla`），返回 `wrong_phase`。在调用中指定的不是它自己的声明，或下一层的插件已被禁用，返回 `stale_handle`。在 `"mob_ai"` 或 `"combat"` 调用之外指定其他提供者的声明，返回 `unsupported`。在 `"combat"` 操作中，输入不是该操作的完整输入时返回 `bad_layout`。超过深度上限返回 `denied`。按[包装](#wraps)所述返回 `budget_exceeded` 或 `service_failed`，以及下一层自己的错误。 |
 | `provider_call_vanilla(provider, input)` | 原版对当前操作的输出，跳过链中其余的层。 | 与 `provider_call_next` 相同，但没有来自下一层的错误。 |
+| `provider_claim_ops(provider, ops)` | 无。按[战斗](#combat)所述，把 `"combat"` 声明限制在 `ops` 指定的操作上，每个操作为 `1 << op`。`@override` 上的 `ops:` 会替你调用它。 | 其他提供者的声明返回 `unsupported`。不是声明的句柄返回 `bad_handle`。0 或该提供者没有的操作位返回 `bad_argument`。其他插件的声明返回 `stale_handle`。加载之后调用返回 `wrong_phase`。 |
 | `permission_invalidate()` | 无。所有缓存的权限答复失效，在线玩家会收到新的命令树。在玩家的等级变化后调用。 | 除非本插件是正在使用的权限提供者，否则返回 `denied`；在权限检查期间调用也返回 `denied`。 |
 | `goal_remove(target, selector, goal, priority)` | 无。按[生物 goal](#mob-goals) 所述，从某种生物的 goal 中移除一个 goal。 | 没有 `providers` 时返回 `missing_capability`。没有任何原版 goal 使用的名字返回 `not_found`。不由 goal 驱动的生物类型（如村民）返回 `unsupported`。0 和 1 以外的选择器、`*` 或不是命名空间 ID 的目标、小于 -1 的优先级，返回 `bad_argument`。已被之前的修改覆盖的 goal 返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `goal_move(target, selector, goal, priority, to)` | 无。把该 goal 的优先级改为 `to`。 | 与 `goal_remove` 相同，另外小于 0 的 `to` 返回 `bad_argument`。 |
@@ -292,6 +293,47 @@ fn nbt(snbt: str) -> List<u8> ! AbiError {
 
 插件被禁用，或重新加载为不再做某项修改的版本时，该修改会在下一个游戏刻撤销：生物恢复为其类型的惩罚值（包括其 goal 所做的修改），状态恢复为自己的路径类型。
 
+## 战斗 {#combat}
+
+`"combat"` 提供者计算一次攻击的数值：护甲、抗性提升、附魔和女巫自身的抗性让它的伤害剩下多少，以及它在受击者的伤害冷却面前如何处理。目标是被击中实体的类型，如 `minecraft:zombie` 或 `minecraft:player`，或用 `*` 表示所有类型。插件对某个类型的声明，会在该类型上取代它自己的 `*` 声明。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{override, plugin}
+import std.bytes.{f32_le, put_f32_le}
+
+@plugin(id: "tough")
+pub struct Tough {
+    zombies: Zombies
+}
+
+// Zombies take half the damage vanilla leaves them.
+@override("combat", target: "minecraft:zombie", replace: true, ops: 1)
+pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let vanilla = try Zombies.call_vanilla(ctx, op, input)
+    var out = List<u8>()
+    put_f32_le(mut out, f32_le(vanilla, 0) / 2.0f32)
+    return out
+}
+```
+
+一次攻击会询问两个操作：
+
+- `invulnerability`，操作 2，在攻击遇到受击者的伤害冷却时调用。它用 `CooldownOut` 回答：攻击被忽略、只按超出上次攻击的伤害计算，或者完整计算并开始新的冷却。
+- `damage`，操作 0，在攻击生效后调用。它用小端序 `f32` 回答留给伤害吸收和生命值的伤害。
+
+`attack_strength`，即操作 1，可以声明，但目前还不会被调用。[提供者参考](../../../../../docs/plugins/api/providers.md#combat)给出了每个操作的输入和输出字节。
+
+每个操作运行被击中类型的链：先是它的包装，包括类型上的和 `*` 上的，`priority` 最高者在前，其次是先加载的插件；然后是一个替换：有覆盖该操作的、对该类型本身的声明时从中选出，没有则从 `*` 的声明中选出，按[谁胜出](#who-wins)所述；最后是原版。`plugins/overrides.toml` 中的 `[combat]` 为某个类型或 `*` 指定替换，如 `"minecraft:zombie" = "tough"`。没有插件声明该类型本身时，对该类型的指定从 `*` 的声明中选择；`*` 的指定不适用于其插件另行声明的类型。一层只把操作传下去一次，用它的部件的 `call_next` 或 `call_vanilla` 二者之一，并传入该操作的完整输入，无论是否修改过。第二次调用返回 `wrong_phase`。原版的回答只根据这份输入算出，因此包装可以通过改变传下去的内容来改变一次攻击。`@override` 上的 `ops:` 或 `provider_claim_ops` 会把声明限制在部分操作上，每个操作为 `1 << op`。对于其他操作，链的运行就像该声明不存在一样。
+
+操作在攻击中途于服务器线程上运行，并且只读取：会改变内容的函数返回 `wrong_phase`，`service_call` 和 `event_fire` 返回 `denied`。输入中受击者的 `EntitySnapshot` 和 `DamageSource` 是这次攻击自己的实时值。其他实体读取都不是实时的。`entity_snapshot`、`entities_in_box` 和玩家读取看到的是受击者所在世界在游戏刻开始时、处理其数据包之前的样子；如果攻击发生在游戏刻之间的任务中，例如 RCON 命令，则是该任务开始时的样子；如果攻击由插件在游戏刻之间、任务之外所做的更改引起，则是这些更改被应用时的样子。在本游戏刻早些时候移动过的攻击者按它当时的位置读取，弹射物则找不到。此后重生、切换维度或加入的攻击者在 `DamageSource` 中以其现在的句柄出现，而 `entity_snapshot` 还不认识这个句柄，因此返回 `stale_handle`。本游戏刻中发生重载之后，实体按重载结束时的样子读取。方块读取是攻击时的实时值，与[生物 goal](#mob-goals) 中相同。`random_u64` 从插件自己的随机流取值，与原版的随机数分开，因此录制会以相同方式重放。
+
+调用出错、超时、返回错误或回答超出范围时，这次攻击使用原版的回答；操作第一层的插件在本游戏刻中被禁用时，该操作也是如此。如果是后面的层失败，把操作传给它的那一层收不到回答，而是收到一个状态：它出错、回答超出范围或超出自己的时间时为 `service_failed`，传出操作的那一层的时间用完时为 `budget_exceeded`，它的插件在本游戏刻中被禁用时为 `stale_handle`，否则为它返回的错误。然后传出操作的那一层自己回答或失败。超出范围指：`damage` 的回答不是 4 字节，或为负数、NaN 或无穷大；或者 `invulnerability` 的回答不是 `CooldownOut`、结果未知、为 `full` 但冷却不在 0 到 1200 个游戏刻之间，或为 `excess` 但伤害不大于 `last_hurt`。
+
+如果某个声明为 `damage` 或 `invulnerability` 覆盖了某种生物的类型，这种生物只在服务器线程上运行，从不在工作线程上运行，因为它受到伤害时会在它的回合中途调用插件。因此，覆盖这些操作的 `*` 声明会让所有活着的生物都留在服务器线程上，但其插件单独声明且不含这两个操作的类型除外，服务器会在加载时为每个这样声明的插件记录一行日志。请改为声明你要改变的类型，或用 `ops:` 把 `*` 声明限制在不会让生物留在那里的操作上。`minecraft:player` 声明不会让任何生物留在那里。
+
+把生物移到服务器线程上，可能会让它们的效果（例如掉落物的 ID 和种子）相对于其他区域的生物以不同的顺序发生，因此即使每一层都原样传递每个操作、每次攻击都得到原版的回答，数据包也可能与没有插件时不同。无论一个还是多个工作线程，以及重放时，它们都相同。`mob_ai` 声明也以同样方式移动生物。
+
 ## 提供者 {#providers}
 
 每个提供者都注明了所需的功能。插件可以在依赖某项功能之前用 `has_feature` 检查。
@@ -303,7 +345,7 @@ fn nbt(snbt: str) -> List<u8> ! AbiError {
 | `"mob_ai"` | `providers` | 0 `sense`、1 `act`、2 `goal` | 某种生物的 AI，分为只读阶段和修改阶段，以及插件添加的 goal。 |
 | `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | 生物的路径搜索和节点代价。 |
 | `"spawning"` | `providers` | 0 `natural`、1 `special` | 自然生成器和特殊生成器。 |
-| `"combat"` | `providers` | 0 `damage`、1 `attack_strength` | 伤害、护甲、击退和攻击强度。 |
+| `"combat"` | `providers` | 0 `damage`、1 `attack_strength`、2 `invulnerability` | 伤害、护甲、附魔、击退、横扫攻击、盾牌和伤害冷却。见[战斗](#combat)。 |
 | `"physics"` | `providers` | 0 `move` | 实体移动、重力、阻力和弹射物飞行。 |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | 方块行为，适用于自定义方块和原版方块。 |
 | `"loot"` | `providers` | 0 `roll` | 战利品表抽取。 |
@@ -315,6 +357,6 @@ fn nbt(snbt: str) -> List<u8> ! AbiError {
 
 [提供者参考](../../../../../docs/plugins/api/providers.md)给出了每个操作的输入和输出字节。
 
-当前已路由：`"mob_ai"`、`"permissions"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。
+当前已路由：`"combat"`、`"mob_ai"`、`"permissions"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage` 和 `invulnerability` 会被调用。
 
 参考文档（英文）：[provider](../../../../../docs/plugins/api/provider.md)、[providers](../../../../../docs/plugins/api/providers.md)。

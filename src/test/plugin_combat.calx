@@ -1,0 +1,801 @@
+/// Plugins' `combat` claims (CAL-2186, D2374): the ops' IDs, outcomes and layouts as the ABI has
+/// them; vanilla's answer worked out from an op's input alone, as worked out by hand; which
+/// answers are out of range, a later layer's as the first's; each op's chain of claims, a type's
+/// own ahead of `*`'s, a pin on a type no plugin claims, and the conflicts only in the ops both
+/// claims cover; what plugins' claims and limits at their load give, and the line a `*` claim of
+/// the ops that keep mobs off the workers logs; mobs in two areas running on workers side by side
+/// with no plugin or a `*` claim limited to an op no worker reaches, and not with a claim of every
+/// op on their type or on `*`; then a fight, with hits by console commands, mobs, a projectile's
+/// type, a fall and its share to a rider, and a player hit: plugins that hand every op on leave it
+/// as it is with none, on one worker or four; a replacement answering out of range or failing gets
+/// vanilla's answers, and a wrap over it a failed call; one answering otherwise changes it, the
+/// same replayed; and what an op reads: the attacker as the tick began, or as a task between ticks
+/// began, blocks live, armor where the damage bypasses it, the same on one worker and four, no
+/// writes, a draw of its own for each call, and one handoff.
+module test.plugin_combat
+
+import plugin.abi_v1.{AbiHandle, COOLDOWN_IN_SIZE, COOLDOWN_OUT_SIZE, CooldownOut, DAMAGE_IN_SIZE, DAMAGE_SOURCE_SIZE, DamageSource, ENTITY_SNAPSHOT_SIZE, EntitySnapshot, HANDLE_PROVIDER}
+import plugin.abi_v1.{HIT_COOLDOWN_EXCESS, HIT_COOLDOWN_FULL, HIT_COOLDOWN_IGNORE, PROVIDER_COMBAT, PROVIDER_COUNT, PROVIDER_COMBAT_OP_ATTACK_STRENGTH, PROVIDER_COMBAT_OP_DAMAGE, PROVIDER_COMBAT_OP_INVULNERABILITY}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_SERVICE_FAILED, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
+import plugin.combat.{COMBAT_NAMED, COMBAT_RUNS, SOURCE_BYPASSES_ARMOR, SOURCE_BYPASSES_COOLDOWN, SOURCE_BYPASSES_EFFECTS, SOURCE_BYPASSES_ENCHANTMENTS, SOURCE_BYPASSES_RESISTANCE}
+import plugin.combat.{answer_in_range, cooldown_answer, cooldown_input, damage_answer, damage_input, vanilla_answer}
+import plugin.host.{CLAIM_OPS, mob_handle, named_claim_ops}
+import plugin.loader.{Notice}
+import plugin.notices.{entries, why}
+import plugin.worldgen_selection.{Claim, Claimant, Selection}
+import protocol.play.{ON_GROUND, ServerboundAttack, ServerboundMovePlayerPos, ServerboundPlayerAction}
+import protocol.state.{State}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.log.{Level, Look}
+import std.bytes.{put_f32_le, put_u32_le}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe, which}
+import std.toml
+import test.plugin_mob_ai.{build_combat, faults_of, logs_of, mob_host, mob_server, same_lines, tagged_id}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server_on, packet, stopped}
+import world.digging.{START_DESTROY_BLOCK}
+import world.living.{COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, HIT_EXCESS, HIT_FULL, HIT_IGNORE, Reductions, WORKER_COMBAT_OPS, cooldown_rule, reduced_damage}
+import world.pos.{BlockPos}
+
+// How many steps the fight runs once its mobs are summoned, a tick each.
+const STEPS: i32 = 100
+
+fn f32_bytes(v: f32) -> List<u8> {
+    var out = List<u8>()
+    put_f32_le(mut out, v)
+    return out
+}
+
+fn u32_bytes(v: u32) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, v)
+    return out
+}
+
+// The server's op IDs and outcomes are the ABI's, the ops a worker's turn can reach are the three
+// a hurt asks, the ops a `combat` claim can be limited to are the three the ABI names and no
+// other kind names any, and the layouts and inputs are the sizes the ABI says.
+fn ids() {
+    assert(COMBAT_DAMAGE == PROVIDER_COMBAT_OP_DAMAGE and COMBAT_COOLDOWN == PROVIDER_COMBAT_OP_INVULNERABILITY and COMBAT_KNOCKBACK == 3, "op IDs")
+    assert(COMBAT_NAMED == 7 and named_claim_ops(PROVIDER_COMBAT) == some(7u32) and CLAIM_OPS.len() == 1, "the ops a claim can be limited to")
+    for kind in 0..PROVIDER_COUNT {
+        assert(kind == PROVIDER_COMBAT or named_claim_ops(kind) == none, "provider kind {kind} names ops")
+    }
+    assert(HIT_IGNORE == HIT_COOLDOWN_IGNORE and HIT_EXCESS == HIT_COOLDOWN_EXCESS and HIT_FULL == HIT_COOLDOWN_FULL, "outcomes")
+    assert(WORKER_COMBAT_OPS == 13 and COMBAT_RUNS == 5, "the worker ops {WORKER_COMBAT_OPS} and the ops run {COMBAT_RUNS}")
+    assert(DAMAGE_SOURCE_SIZE == 56 and DAMAGE_IN_SIZE == 28 and COOLDOWN_IN_SIZE == 12 and COOLDOWN_OUT_SIZE == 8, "layout sizes")
+    let victim = EntitySnapshot { entity: 1, health: 20.0f32 }
+    let damage = damage_input(victim, DamageSource {}, Reductions { amount: 4.0f32 })
+    let cooldown = cooldown_input(victim, DamageSource {}, 4.0f32, 2.0f32, 15)
+    assert(damage.len() == 4 + ENTITY_SNAPSHOT_SIZE + 56 + 28 and cooldown.len() == 4 + ENTITY_SNAPSHOT_SIZE + 56 + 12, "input sizes {damage.len()} and {cooldown.len()}")
+}
+
+// `r`'s bypasses as a source's flags.
+fn source_for(r: Reductions, cooldown: bool) -> DamageSource {
+    var flags = 0u32
+    if r.bypasses_armor { flags |= SOURCE_BYPASSES_ARMOR }
+    if r.bypasses_effects { flags |= SOURCE_BYPASSES_EFFECTS }
+    if r.bypasses_resistance { flags |= SOURCE_BYPASSES_RESISTANCE }
+    if r.bypasses_enchantments { flags |= SOURCE_BYPASSES_ENCHANTMENTS }
+    if cooldown { flags |= SOURCE_BYPASSES_COOLDOWN }
+    return DamageSource { damage_type: 9, attacker: 3, flags: flags }
+}
+
+// Vanilla's answer from an op's input alone is what the server works out of the same hit, each
+// worked out by hand from vanilla's rules, and there's none for an input that isn't the op's
+// whole input.
+fn vanilla_answers() {
+    let victim = EntitySnapshot { entity: 1, health: 20.0f32 }
+    let hits: List<(Reductions, f32)> = [
+        (Reductions { amount: 10.0f32 }, 10.0f32),
+        (Reductions { amount: 10.0f32, armor: 8.0f32, toughness: 2.0f32 }, 8.4f32),
+        (Reductions { amount: 7.0f32, armor: 20.0f32, toughness: 8.0f32, protection: 12.0f32 }, 0.9828f32),
+        (Reductions { amount: 7.0f32, armor: 30.0f32, protection: 25.0f32 }, 0.28f32),
+        (Reductions { amount: 10.0f32, resistance: 1 }, 6.0f32),
+        (Reductions { amount: 10.0f32, resistance: 4, protection: 8.0f32 }, 0.0f32),
+        (Reductions { amount: 5.0f32, armor: 10.0f32, share: some(0.5f32) }, 2.5f32),
+        (Reductions { amount: 6.0f32, witch: true, witch_resistant: true }, 0.9f32),
+        (Reductions { amount: 6.0f32, witch: true, itself: true, witch_resistant: true }, 0.0f32),
+        (Reductions { amount: 9.0f32, armor: 15.0f32, resistance: 2, protection: 6.0f32, bypasses_armor: true, bypasses_resistance: true }, 6.84f32),
+        (Reductions { amount: 9.0f32, armor: 15.0f32, resistance: 2, protection: 6.0f32, bypasses_effects: true, bypasses_enchantments: true }, 5.22f32),
+    ]
+    for (r, expected) in hits {
+        let input = damage_input(victim, source_for(r, false), r)
+        let (left, _) = reduced_damage(r)
+        let answer = vanilla_answer(PROVIDER_COMBAT_OP_DAMAGE, input.copy())
+        assert(answer == some(f32_bytes(left)), "vanilla's damage of {r.amount} left {left}, but its answer was {answer}")
+        let got = damage_answer(answer ?? []) ?? -1.0f32
+        assert((got - expected).abs() < 0.0001f32, "vanilla's damage of {r.amount} left {got}, not {expected}")
+        assert(vanilla_answer(PROVIDER_COMBAT_OP_INVULNERABILITY, input.copy()) == none, "a damage input as invulnerability's")
+        assert(vanilla_answer(PROVIDER_COMBAT_OP_ATTACK_STRENGTH, input.copy()) == none, "an op the server doesn't run")
+        assert(vanilla_answer(PROVIDER_COMBAT_OP_DAMAGE, input[0..input.len() - 1]) == none, "a short input")
+    }
+    // A hit while more than 10 ticks of the cooldown are left counts only past the last hurt's
+    // damage, unless it bypasses the cooldown; otherwise it's whole and starts 20 ticks.
+    let cooldowns: List<(f32, f32, i32, bool, u32, i32)> = [
+        (3.0f32, 5.0f32, 15, false, HIT_IGNORE, 0), (5.0f32, 5.0f32, 15, false, HIT_IGNORE, 0), (6.0f32, 5.0f32, 15, false, HIT_EXCESS, 0),
+        (3.0f32, 5.0f32, 11, false, HIT_IGNORE, 0), (6.0f32, 5.0f32, 11, false, HIT_EXCESS, 0), (3.0f32, 5.0f32, 10, false, HIT_FULL, 20),
+        (6.0f32, 5.0f32, 10, false, HIT_FULL, 20), (3.0f32, 5.0f32, 15, true, HIT_FULL, 20), (0.0f32, 0.0f32, 0, false, HIT_FULL, 20),
+    ]
+    for (amount, last, left, bypasses, outcome, ticks) in cooldowns {
+        let input = cooldown_input(victim, source_for(Reductions { amount: amount }, bypasses), amount, last, left)
+        let rule = cooldown_rule(amount, last, left, bypasses)
+        assert(rule == (outcome, ticks), "the cooldown of {amount} after {last} with {left} left came to {rule}")
+        let answer = vanilla_answer(PROVIDER_COMBAT_OP_INVULNERABILITY, input.copy())
+        assert(answer == some(CooldownOut { outcome: outcome, cooldown: ticks }.encode()), "the cooldown of {amount} after {last} with {left} left: {answer}")
+        assert(vanilla_answer(PROVIDER_COMBAT_OP_DAMAGE, input) == none, "an invulnerability input as damage's")
+    }
+}
+
+// Which answers are out of range, and what the others come to.
+fn answers() {
+    let nan = u32_bytes(0x7fc00000u32)
+    let inf = u32_bytes(0x7f800000u32)
+    let damages: List<(List<u8>, f32?)> = [
+        ([], none), ([1u8, 2, 3], none), ([0u8, 0, 0, 0, 0], none), (f32_bytes(-1.0f32), none), (nan, none), (inf, none),
+        (f32_bytes(0.0f32), some(0.0f32)), (f32_bytes(2.5f32), some(2.5f32)), (f32_bytes(1000.0f32), some(1000.0f32)),
+    ]
+    for (out, expected) in damages {
+        assert(damage_answer(out.copy()) == expected, "damage answer {out}: {damage_answer(out.copy())}")
+    }
+    let cooldowns: List<(u32, i32, f32, f32, (u32, i32)?)> = [
+        (7u32, 0, 3.0f32, 2.0f32, none), (HIT_COOLDOWN_FULL, 1201, 3.0f32, 2.0f32, none), (HIT_COOLDOWN_FULL, -1, 3.0f32, 2.0f32, none),
+        (HIT_COOLDOWN_FULL, 0, 3.0f32, 2.0f32, some((HIT_FULL, 0))), (HIT_COOLDOWN_FULL, 1200, 3.0f32, 2.0f32, some((HIT_FULL, 1200))),
+        (HIT_COOLDOWN_EXCESS, 5, 2.0f32, 3.0f32, none), (HIT_COOLDOWN_EXCESS, 5, 3.0f32, 3.0f32, none), (HIT_COOLDOWN_EXCESS, 5, 4.0f32, 3.0f32, some((HIT_EXCESS, 0))),
+        (HIT_COOLDOWN_IGNORE, 9, 4.0f32, 3.0f32, some((HIT_IGNORE, 0))),
+    ]
+    for (outcome, ticks, amount, last, expected) in cooldowns {
+        let got = cooldown_answer(CooldownOut { outcome: outcome, cooldown: ticks }.encode(), amount, last)
+        assert(got == expected, "cooldown answer {outcome} {ticks} for {amount} after {last}: {got}")
+    }
+    assert(cooldown_answer([0u8, 0, 0, 0, 0, 0, 0], 3.0f32, 2.0f32) == none, "a short cooldown answer")
+    // A layer's answer is held to the same as the first layer's, read against the op's whole
+    // input, and an op this server doesn't run has none in range.
+    let victim = EntitySnapshot { entity: 1, health: 20.0f32 }
+    let hurt = damage_input(victim, DamageSource {}, Reductions { amount: 4.0f32 })
+    for (out, expected) in damages {
+        assert(answer_in_range(PROVIDER_COMBAT_OP_DAMAGE, hurt.copy(), out.copy()) == (expected != none), "damage answer {out} in range")
+    }
+    assert(not answer_in_range(PROVIDER_COMBAT_OP_ATTACK_STRENGTH, hurt.copy(), f32_bytes(1.0f32)), "an answer to an op not run")
+    for (outcome, ticks, amount, last, expected) in cooldowns {
+        let input = cooldown_input(victim, DamageSource {}, amount, last, 15)
+        let out = CooldownOut { outcome: outcome, cooldown: ticks }.encode()
+        assert(answer_in_range(PROVIDER_COMBAT_OP_INVULNERABILITY, input.copy(), out.copy()) == (expected != none), "cooldown answer {outcome} {ticks} for {amount} after {last} in range")
+        assert(not answer_in_range(PROVIDER_COMBAT_OP_INVULNERABILITY, input[0..input.len() - 1], out), "a cooldown answer to a short input")
+    }
+}
+
+// The ops a level's hurts ask: none with no claim, a type's, which holds what `*` claims ask of
+// it, in place of `*`'s, and `*`'s for every other type.
+fn asks() {
+    var a = CombatAsks()
+    assert(a.is_empty() and not a.asks(5, COMBAT_DAMAGE) and not a.asks_any(5, WORKER_COMBAT_OPS), "no claim")
+    a.kinds.insert(5, 1u32 << COMBAT_COOLDOWN)
+    assert(a.asks(5, COMBAT_COOLDOWN) and not a.asks(5, COMBAT_DAMAGE) and not a.asks(6, COMBAT_COOLDOWN), "a type's claim")
+    a.any = 1u32 << COMBAT_DAMAGE
+    assert(a.asks(6, COMBAT_DAMAGE) and a.asks_any(6, WORKER_COMBAT_OPS) and not a.asks(5, COMBAT_DAMAGE), "`*` beside a type's")
+    assert(not a.asks_any(6, 1u32 << PROVIDER_COMBAT_OP_ATTACK_STRENGTH), "an op no claim asks")
+}
+
+fn handle(n: u32) -> AbiHandle {
+    return AbiHandle.make(HANDLE_PROVIDER, n, 0x500000 + n)
+}
+
+fn targets(pairs: List<(str, Claim)>) -> Map<String, Claim> {
+    var out = Map<String, Claim>()
+    for (key, c) in pairs {
+        out.insert(String(key), c)
+    }
+    return out
+}
+
+fn set_of(enabled: List<usize>) -> Set<usize> {
+    var on = Set<usize>()
+    for i in enabled {
+        on.insert(i)
+    }
+    return on
+}
+
+fn chain_of(s: Selection, key: str, op: u32, enabled: List<usize>) -> List<u32> {
+    var out = List<u32>()
+    for (_, h) in s.op_chain(String(key), op, set_of(enabled.copy())) {
+        out.push(h.index())
+    }
+    return out
+}
+
+// Each op's chain: the wraps, the highest priority first, then the first loaded; then one
+// replacement, pinned for the type, else pinned for `*` where that plugin claims `*`, else the
+// highest priority; a plugin's type claim in place of its `*` claim; and only the claims that
+// cover the op, of the plugins enabled.
+fn chains() {
+    var s = Selection()
+    s.claims = [
+        Claimant { index: 0, id: "a", targets: targets([("*", Claim { handle: handle(0), priority: 0, wrap: true })]) },
+        Claimant { index: 1, id: "b", targets: targets([("minecraft:zombie", Claim { handle: handle(1), priority: 0 })]) },
+        Claimant { index: 2, id: "c", targets: targets([("minecraft:zombie", Claim { handle: handle(2), priority: 5, wrap: true, ops: 1u32 << COMBAT_COOLDOWN })]) },
+        Claimant { index: 3, id: "d", targets: targets([("*", Claim { handle: handle(3), priority: 9 }), ("minecraft:zombie", Claim { handle: handle(4), priority: -1 })]) },
+        Claimant { index: 4, id: "e", targets: targets([("*", Claim { handle: handle(5), priority: -5 }), ("minecraft:pig", Claim { handle: handle(6), priority: 1, wrap: true })]) },
+    ]
+    let all: List<usize> = [0, 1, 2, 3, 4]
+    let zombie = chain_of(s, "minecraft:zombie", COMBAT_DAMAGE, all.copy())
+    assert(zombie == [0u32, 1], "the zombie's damage: {zombie}")
+    let cooled = chain_of(s, "minecraft:zombie", COMBAT_COOLDOWN, all.copy())
+    assert(cooled == [2u32, 0, 1], "the zombie's cooldown: {cooled}")
+    let pig = chain_of(s, "minecraft:pig", COMBAT_DAMAGE, all.copy())
+    assert(pig == [6u32, 0, 3], "the pig's damage: {pig}")
+    let without = chain_of(s, "minecraft:zombie", COMBAT_COOLDOWN, [1usize, 2, 3])
+    assert(without == [2u32, 1], "the zombie's cooldown without the first plugin: {without}")
+    let pinned = toml.parse(String("\"minecraft:zombie\" = \"d\"\n\"*\" = \"e\"\n"))!
+    assert(s.configure(pinned), "the pins")
+    let zombie_pinned = chain_of(s, "minecraft:zombie", COMBAT_DAMAGE, all.copy())
+    assert(zombie_pinned == [0u32, 4], "the zombie's damage pinned: {zombie_pinned}")
+    // The `*` pin's plugin claims the pig apart, a wrap in place of its `*` replacement there,
+    // so the pin passes the pig by and the replacement is the highest priority's.
+    let pig_pinned = chain_of(s, "minecraft:pig", COMBAT_DAMAGE, all.copy())
+    assert(pig_pinned == [6u32, 0, 3], "the pig's damage with `*` pinned: {pig_pinned}")
+    let husk = chain_of(s, "minecraft:husk", COMBAT_DAMAGE, all.copy())
+    assert(husk == [0u32, 5], "the husk's damage with `*` pinned: {husk}")
+    let husk_without = chain_of(s, "minecraft:husk", COMBAT_DAMAGE, [0usize, 1, 2, 3])
+    assert(husk_without == [0u32, 3], "the husk's damage with the `*` pin's plugin disabled: {husk_without}")
+    let two: List<usize> = [0, 1]
+    let zombie_only: List<String> = [String("minecraft:zombie")]
+    // A plugin's claim on a type replaces it ahead of another's `*` claim of a higher priority,
+    // which replaces the rest, and the two don't conflict.
+    var typed = Selection()
+    typed.claims = [
+        Claimant { index: 0, id: "a", targets: targets([("minecraft:zombie", Claim { handle: handle(10), priority: 1 })]) },
+        Claimant { index: 1, id: "b", targets: targets([("*", Claim { handle: handle(11), priority: 10 })]) },
+    ]
+    let typed_zombie = chain_of(typed, "minecraft:zombie", COMBAT_DAMAGE, two.copy())
+    let typed_husk = chain_of(typed, "minecraft:husk", COMBAT_DAMAGE, two.copy())
+    assert(typed_zombie == [10u32] and typed_husk == [11u32], "a type's claim beside a higher `*` claim: the zombie {typed_zombie}, the husk {typed_husk}")
+    let none_found = typed.op_conflicts([String("*"), String("minecraft:zombie")], COMBAT_RUNS, set_of(two.copy()))
+    assert(none_found.is_empty(), "a type's claim beside a `*` claim conflicts: {none_found.len()}")
+    // A pin on a type no plugin claims of its own picks among the `*` claims for it, and only it.
+    var stars = Selection()
+    stars.claims = [
+        Claimant { index: 0, id: "a", targets: targets([("*", Claim { handle: handle(20), priority: 5 })]) },
+        Claimant { index: 1, id: "b", targets: targets([("*", Claim { handle: handle(21), priority: 0 })]) },
+    ]
+    assert(stars.configure(toml.parse(String("\"minecraft:zombie\" = \"b\"\n"))!), "the zombie's pin")
+    let star_zombie = chain_of(stars, "minecraft:zombie", COMBAT_DAMAGE, two.copy())
+    let star_husk = chain_of(stars, "minecraft:husk", COMBAT_DAMAGE, two.copy())
+    assert(star_zombie == [21u32] and star_husk == [20u32], "a type pinned to a `*` claim: the zombie {star_zombie}, the husk {star_husk}")
+    assert(stars.pinned() == zombie_only, "the pinned types: {stars.pinned()}")
+    // Two claims on a type conflict only in the ops both cover, once for an outcome the ops share.
+    var masks = Selection()
+    masks.claims = [
+        Claimant { index: 0, id: "a", targets: targets([("minecraft:zombie", Claim { handle: handle(30), priority: 0, ops: 1u32 << COMBAT_COOLDOWN })]) },
+        Claimant { index: 1, id: "b", targets: targets([("minecraft:zombie", Claim { handle: handle(31), priority: 0 })]) },
+    ]
+    let damage_only = masks.op_conflicts(zombie_only.copy(), 1u32 << COMBAT_DAMAGE, set_of(two.copy()))
+    assert(damage_only.is_empty(), "a claim limited to the cooldown conflicts in the damage: {damage_only.len()}")
+    let run = masks.op_conflicts(zombie_only.copy(), COMBAT_RUNS, set_of(two.copy()))
+    assert(run.len() == 1 and run[0].target == "minecraft:zombie" and run[0].winner == "a" and run[0].others == ["b"], "the conflicts in the ops run: {run.len()}")
+}
+
+// Fails where loading the plugins refused one.
+fn refused(notices: List<Notice>, name: str) {
+    for n in notices {
+        if let Notice.Refused(id, problem) = n { panic("{name}: {id}: {why(problem, Locale.En)}") }
+    }
+}
+
+// What claims and limits give at a plugin's load, a limit on a `mob_ai` claim, whose kind names
+// no ops, `unsupported`; no line for a `*` claim limited to an op the server doesn't run, which
+// no type's chains call; and for one that keeps every mob off the workers, a line in each
+// language, its chains calling it.
+fn loads(dir: String, plugins: String) {
+    var ops = mob_host(dir.copy(), join(plugins.copy(), "combat-ops"), String("ops"), 5000, 1000, false, false)
+    let said = ops.take_notices()
+    refused(said, "ops")
+    let logs = logs_of(said, String("cops"))
+    let expected = "load {STATUS_CONFLICT} {STATUS_UNSUPPORTED} {STATUS_BAD_ARGUMENT} {STATUS_BAD_ARGUMENT} {STATUS_BAD_HANDLE} {STATUS_BAD_ARGUMENT} {STATUS_BAD_ARGUMENT} {STATUS_OK} {STATUS_UNSUPPORTED}"
+    assert(logs == [expected], "cops's load: {logs}")
+    for n in said {
+        if let Notice.CombatEveryMob(id) = n { panic("a `*` claim of an op not run said every mob ticks on the tick thread: {id}") }
+    }
+    let limited = ops.combat_chains()
+    assert(limited.len() == 1 and limited[0].0 == "*", "cops's chains: {limited.len()}")
+    for op in 0..limited[0].1.len() {
+        assert(limited[0].1[op].is_empty(), "cops's claim is in op {op}'s chain")
+    }
+    var every = mob_host(dir, join(plugins, "combat-vanilla"), String("every"), 5000, 1000, false, false)
+    let told = every.take_notices()
+    refused(told, "every")
+    let notice = Notice.CombatEveryMob(String("cvan"))
+    assert(told.contains(notice.copy()), "no line for a `*` claim of every op")
+    var lines = List<String>()
+    for loc in Locale.all() {
+        let e = entries(notice.copy(), loc, 60, 60)
+        assert(e.len() == 1 and e[0].level == Level.Warn and e[0].message.contains("cvan"), "the line in {loc}: {e.len()}")
+        let Look.Words(words) = e[0].look else panic("the line in {loc} isn't words")
+        assert(words.contains("cvan") and not lines.contains(words.copy()), "a language repeats another's line: {words}")
+        lines.push(words.copy())
+    }
+    assert(lines.len() == 5, "the line in {lines.len()} languages")
+    let all = every.combat_chains()
+    assert(all.len() == 1 and all[0].0 == "*", "cvan's chains")
+    for op in 0..all[0].1.len() {
+        let runs = (COMBAT_RUNS >> u32.wrap(op)) & 1 != 0
+        assert(all[0].1[op].len() == (if runs { 1usize } else { 0usize }), "cvan's op {op} chain: {all[0].1[op].len()}")
+    }
+}
+
+// What a fight came to: every mob's trace lines, the levels' draws, each plugin's log lines as
+// "{step} {id} {text}", the other notices, the tagged mobs' health and place at the end and the
+// player's, the player's ID, the zombie's and the rider's, where the player was after the step
+// they moved in, the player's health after their hits, the zombie's health before its first hit
+// and at the end, each plugin's state, and the recording.
+struct Fight {
+    trace: List<String> = []
+    tape: String = String()
+    logs: List<String> = []
+    notices: List<Notice> = []
+    health: List<String> = []
+    fighter: i32 = -1
+    zombie: i32 = -1
+    rider: i32 = -1
+    moved: f64 = 0.0
+    fighter_hit: f32 = 0.0f32
+    zombie_start: f32 = 0.0f32
+    zombie_end: f32 = 0.0f32
+    plugins: String = String()
+    log: List<u8> = []
+}
+
+fn split_lines(text: String) -> List<String> {
+    var out = List<String>()
+    for line in text.split("\n") {
+        if not line.is_empty() { out.push(line.copy()) }
+    }
+    return out
+}
+
+// The host's notices since, its plugins' log lines put down for the step `step`.
+fn heard(rig: mut Rig, f: mut Fight, step: i32) {
+    let d = mut rig.server.driver.value else return
+    for n in d.host.take_notices() {
+        if let Notice.Log(from, _, text) = n {
+            f.logs.push("{step} {from} {text}")
+            continue
+        }
+        f.notices.push(n.copy())
+    }
+}
+
+fn health_of(rig: Rig, id: i32) -> f32 {
+    let (_, health, _, _) = rig.server.living_turn(0, id) ?? panic("entity {id} is gone")
+    return health
+}
+
+// The console commands of the step `step`.
+fn commands(step: i32) -> List<String> {
+    if step == 4 { return [String("damage @e[tag=zombie,limit=1] 3 minecraft:generic")] }
+    if step == 5 {
+        let hit = String("damage @e[tag=zombie,limit=1] 2 minecraft:generic")
+        return [hit.copy(), hit]
+    }
+    if step == 6 { return [String("tp @e[tag=skeleton] 12.5 -60 20.5"), String("damage @e[tag=zombie,limit=1] 5 minecraft:mob_attack by @e[tag=skeleton,limit=1]")] }
+    if step == 10 { return [String("gamemode survival Fighter")] }
+    if step == 12 {
+        let hit = String("damage Fighter 2 minecraft:generic")
+        return [hit.copy(), hit.copy(), hit]
+    }
+    if step == 13 { return [String("gamemode creative Fighter")] }
+    if step == 30 { return [String("effect give @e[tag=zombie] minecraft:resistance 60 1"), String("damage @e[tag=zombie,limit=1] 4 minecraft:generic")] }
+    if step == 34 { return [String("damage @e[tag=wolf,limit=1] 1 minecraft:arrow by @e[tag=skeleton,limit=1]")] }
+    if step == 60 { return [String("damage @e[tag=zombie,limit=1] 3 minecraft:magic")] }
+    return []
+}
+
+// The fight: a zombie with no AI, in armor with a protection helmet, a skeleton and a wolf, a pig
+// that falls ten blocks with a pig riding it, and a player beside the zombie, in creative but for
+// steps 10 to 12. The zombie's hit by commands at step 4, twice at 5, and at 6, the last by the
+// skeleton, moved just before in a command of its own; at step 7 the player moves, breaks the
+// stone at 6, -60, 2 and hits the zombie, all in the tick; then the player's three hits in one
+// tick, the zombie with Resistance, the wolf by an arrow's type from the skeleton, which it
+// fights, and the zombie by magic.
+fn play_fight(rig: mut Rig, f: mut Fight) {
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "difficulty normal", "forceload add -16 -16 31 31"] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 {
+        rig.tick()
+    }
+    let now = rig.game_time()
+    let c = rig.join(String("Fighter"), some(now + 20))
+    f.fighter = rig.clients[c].id
+    rig.console(String("gamemode creative Fighter"))
+    rig.console(String("tp Fighter 4.5 -60 2.5 90 0"))
+    rig.accept_pending(c)
+    rig.console(String("setblock 6 -60 2 minecraft:stone"))
+    let summons = [
+        #"summon zombie 2.5 -60 2.5 {NoAI:1b,PersistenceRequired:1b,Tags:["zombie"],equipment:{chest:{id:"minecraft:iron_chestplate",count:1},head:{id:"minecraft:diamond_helmet",count:1,components:{"minecraft:enchantments":{"minecraft:protection":4}}}}}"#,
+        #"summon skeleton 12.5 -60 12.5 {PersistenceRequired:1b,Tags:["skeleton"]}"#,
+        #"summon wolf 8.5 -60 12.5 {PersistenceRequired:1b,Tags:["wolf"]}"#,
+        #"summon pig 8.5 -50 2.5 {PersistenceRequired:1b,Tags:["faller"],Passengers:[{id:"minecraft:pig",PersistenceRequired:1b,Tags:["rider"]}]}"#,
+    ]
+    for s in summons {
+        rig.console(String(s))
+    }
+    f.zombie = tagged_id(rig.server, "zombie")
+    assert(f.zombie >= 0, "no zombie")
+    f.rider = tagged_id(rig.server, "rider")
+    heard(mut rig, mut f, 0)
+    for step in 1..=STEPS {
+        for line in commands(step) {
+            rig.console(line)
+        }
+        if step == 7 {
+            rig.send(c, packet(ServerboundMovePlayerPos { x: 5.25, y: -60.0, z: 2.5, flags: ON_GROUND }, State.Play))
+            rig.send(c, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 6, y: -60, z: 2 }, direction: 1, sequence: 1 }, State.Play))
+            rig.send(c, packet(ServerboundAttack { entity_id: f.zombie }, State.Play))
+        }
+        rig.tick()
+        if step == 3 { f.zombie_start = health_of(rig, f.zombie) }
+        if step == 12 { f.fighter_hit = health_of(rig, f.fighter) }
+        if step == 7 {
+            let (_, _, x, _) = rig.server.living_turn(0, f.fighter) ?? panic("Fighter is gone")
+            f.moved = x
+        }
+        heard(mut rig, mut f, step)
+    }
+}
+
+// The fight with the plugins in `plugins`, if any, on `threads` workers, recorded with `record`.
+fn fight(v: Vanilla, dir: String, plugins: String?, name: str, threads: usize, record: bool = false) -> Fight {
+    let original = unsafe { workers() }
+    set_workers(threads)
+    let net = Net.new()!
+    let link = if record { Link.record(net) } else { Link.live(net) }
+    var server = mob_server(v, link, join(dir.copy(), "world-{name}"))
+    let port = server.listen("127.0.0.1", 0)!
+    var f = Fight {}
+    if let folder = plugins {
+        var host = mob_host(dir.copy(), folder, String(name), 5000, 1000, record, false)
+        f.notices = host.take_notices()
+        refused(f.notices, name)
+        host.bind_registries(v.registries.copy())
+        server.install_plugins(host)
+    }
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    play_fight(mut rig, mut f)
+    f.trace = split_lines(rig.server.take_trace())
+    f.tape = rig.server.take_tape(false)
+    for tag in ["zombie", "skeleton", "wolf", "faller", "rider"] {
+        let id = tagged_id(rig.server, tag)
+        if id < 0 {
+            f.health.push("{tag} gone")
+            continue
+        }
+        let (_, health, x, _) = rig.server.living_turn(0, id) ?? panic("{name}: the {tag} is gone")
+        f.health.push("{tag} {health} {x}")
+    }
+    let (_, health, x, _) = rig.server.living_turn(0, f.fighter) ?? panic("{name}: Fighter is gone")
+    f.health.push("Fighter {health} {x}")
+    f.zombie_end = health_of(rig, f.zombie)
+    if let d = rig.server.driver.value {
+        for p in d.host.plugins {
+            f.plugins.push_str("{p.manifest.id} {p.enabled} {p.guard.calls} {p.guard.faults}; ")
+        }
+    }
+    if record {
+        _ = rig.server.take_logs()
+        f.log = rig.server.take_log()
+    }
+    stopped(mut rig)
+    set_workers(original)
+    return f
+}
+
+// `log` replayed with the plugins in `plugins`: it must send and log what the recording did. Its
+// mobs' trace lines.
+fn replayed(v: Vanilla, dir: String, plugins: String, name: str, log: own List<u8>) -> List<String> {
+    var server = mob_server(v, Link.replay(log)!, join(dir.copy(), "world-{name}"))
+    var host = mob_host(dir, plugins, String(name), 5000, 1000, true, true)
+    host.bind_registries(v.registries.copy())
+    _ = host.take_notices()
+    server.install_plugins(host)
+    let report = server.replay_all()
+    assert(report.same(), "{name}: the replay differs: {report.to_string()}")
+    return split_lines(server.take_trace())
+}
+
+// `other` went as `plain` did.
+fn same_fight(plain: Fight, other: Fight, what: str) {
+    same_lines(plain.trace, other.trace, "the fight beside {what}")
+    assert(plain.tape == other.tape, "{what} changed the levels' draws")
+    assert(plain.health == other.health, "{what}: {other.health} against {plain.health}")
+}
+
+// The lines `id` logged in the step `step`, each split at " | ".
+fn logged(f: Fight, step: i32, id: str) -> List<List<String>> {
+    var out = List<List<String>>()
+    let head = "{step} {id} "
+    for line in f.logs {
+        if not line.starts_with(head.copy()) { continue }
+        out.push(line[head.len()..].split(" | "))
+    }
+    return out
+}
+
+fn word(part: String, n: usize) -> String {
+    let words = part.split_whitespace()
+    return if n < words.len() { words[n].copy() } else { String() }
+}
+
+// What `cwatch` read and answered: the zombie's hits at steps 4 to 6, the attacker moved by a
+// command of its own before the hit's read where it went, as the hit's task began; at step 7 the
+// player, who moved earlier in the tick, read where the tick began, and the block they broke
+// earlier in it read live; the player's own hits, the first starting the cooldown the other two
+// are ignored in; the zombie's armor, magic's that bypasses it too; no write in any op, every
+// random drawn, each call of an op on one subject in one tick drawing apart, and no second
+// handoff; and the rider's share of its mount's fall.
+fn reads(f: Fight) {
+    let four = logged(f, 4, "cwatch")
+    assert(four.len() == 2 and word(four[0][0], 0) == "2" and word(four[1][0], 0) == "0", "step 4's calls: {four}")
+    assert(four[0][3] == "-" and four[0][7] == "8 {HIT_FULL} 20", "step 4's cooldown: {four[0]}")
+    let stone = word(four[0][4], 2)
+    assert(four[0][4] == "0 0 {stone}" and stone != "0", "the stone before it's broken: {four[0][4]}")
+    let five = logged(f, 5, "cwatch")
+    assert(five.len() == 2 and five[0][7] == "8 {HIT_IGNORE} 0" and five[1][7] == "8 {HIT_IGNORE} 0", "step 5's calls: {five}")
+    // The same op on the same mob at the same game time draws from a stream of its own each call.
+    assert(word(five[0][5], 1) != word(five[1][5], 1), "the zombie's two cooldowns at step 5 drew {word(five[0][5], 1)}")
+    let six = logged(f, 6, "cwatch")
+    let moved = "{12.5f64} {-60.0f64} {20.5f64}"
+    assert(six.len() == 2 and six[0][7] == "8 {HIT_EXCESS} 0", "step 6's calls: {six}")
+    assert(six[0][3] == moved and six[1][3] == moved, "the skeleton, moved before the hit's task, read at {six[0][3]}")
+    assert(word(six[1][2], 0) == "{2.0f32}", "the damage past the cooldown's: {six[1][2]}")
+    let seven = logged(f, 7, "cwatch")
+    assert(seven.len() == 1 and seven[0][7] == "8 {HIT_IGNORE} 0", "step 7's calls: {seven}")
+    assert(f.moved == 5.25, "Fighter ended step 7 at {f.moved}")
+    assert(word(seven[0][1], 1) != "0" and seven[0][3] == "{4.5f64} {-60.0f64} {2.5f64}", "the player read at {seven[0][3]}, not where the tick began")
+    assert(seven[0][4] == "0 0 0", "the stone broken earlier in the tick read {seven[0][4]}")
+    let twelve = logged(f, 12, "cwatch")
+    var ops = List<String>()
+    for line in twelve {
+        ops.push(word(line[0], 0))
+        let flags = u32.parse(word(line[0], 7)) ?? 0
+        assert(flags & 128 != 0, "the player's snapshot: {line[0]}")
+    }
+    assert(ops == ["2", "0", "2", "2"], "the player's hits' calls: {twelve}")
+    assert(twelve[0][7] == "8 {HIT_FULL} 20" and twelve[2][7] == "8 {HIT_IGNORE} 0" and twelve[3][7] == "8 {HIT_IGNORE} 0", "the player's cooldowns: {twelve}")
+    // The same op on the same subject at the same game time draws from a stream of its own each
+    // call.
+    let draws = [word(twelve[0][5], 1), word(twelve[2][5], 1), word(twelve[3][5], 1)]
+    assert(draws[0] != draws[1] and draws[1] != draws[2] and draws[0] != draws[2], "the player's cooldowns drew {draws}")
+    // The zombie's armor as each hit reads it, magic's that bypasses it too: its own 2, an iron
+    // chestplate's 6 and a diamond helmet's 3, and the helmet's toughness.
+    var armors = List<String>()
+    for step in [4, 60] {
+        for line in logged(f, step, "cwatch") {
+            if word(line[0], 0) == "0" { armors.push("{word(line[2], 1)} {word(line[2], 2)}") }
+        }
+    }
+    let worn = "{11.0f32} {2.0f32}"
+    assert(armors == [worn.copy(), worn], "the zombie's armor and toughness at steps 4 and 60: {armors}")
+    var victims = Set<String>()
+    for line in f.logs {
+        let parts = line.split(" | ")
+        assert(parts.len() == 9, "a line: {line}")
+        assert(word(parts[5], 0) == "0", "a draw: {line}")
+        // "{step} {id} {op} {entity} ...": the victim is the fourth word.
+        victims.insert(word(parts[0], 3))
+        assert(parts[6] == "{STATUS_WRONG_PHASE}", "a write in an op: {line}")
+        // A layer hands an op on once, to the next layer or to vanilla.
+        assert(parts[8] == "{STATUS_WRONG_PHASE}", "an op handed on twice: {line}")
+    }
+    assert(victims.len() >= 4, "{victims.len()} victims")
+    // The pig riding the one that fell took a share of its fall, which its type's claims answered.
+    let rider = "{mob_handle(f.rider)}"
+    var ridden = 0
+    for line in f.logs {
+        if word(line, 1) == "cwatch" and word(line, 3) == rider { ridden += 1 }
+    }
+    assert(f.rider >= 0 and ridden >= 2, "the rider's fall made {ridden} calls")
+}
+
+// `chalf`'s answers, half what vanilla left, each "{step} {entity} {answer}": what `cwatch`,
+// wrapping it, got back.
+fn halves(f: Fight) -> List<String> {
+    var halved = List<String>()
+    var victims = Set<String>()
+    for line in f.logs {
+        let words = line.split_whitespace()
+        if words.len() == 6 and words[1] == "chalf" and words[2] == "half" {
+            victims.insert(words[3].copy())
+            halved.push("{words[0]} {words[3]} {words[5]}")
+        }
+    }
+    var got = List<String>()
+    for line in f.logs {
+        let parts = line.split(" | ")
+        if parts.len() != 9 or word(parts[0], 1) != "cwatch" or word(parts[0], 2) != "0" or not victims.contains(word(parts[0], 3)) { continue }
+        got.push("{word(parts[0], 0)} {word(parts[0], 3)} {word(parts[7], 1)}")
+    }
+    assert(not halved.is_empty() and halved == got, "chalf's answers {halved} and what cwatch got {got}")
+    return halved
+}
+
+fn fights(v: Vanilla, dir: String, plugins: String) {
+    let plain = fight(v, dir.copy(), none, "plain", 1)
+    assert(plain.zombie_end < plain.zombie_start, "the zombie was never hurt: {plain.zombie_end}")
+    let passed = fight(v, dir.copy(), some(join(plugins.copy(), "combat-pass")), "pass", 1)
+    same_fight(plain, passed, "a plugin handing every op on")
+    let vanilla = fight(v, dir.copy(), some(join(plugins.copy(), "combat-vanilla")), "vanilla", 1)
+    same_fight(plain, vanilla, "a `*` plugin handing every op to vanilla")
+    let watched = fight(v, dir.copy(), some(join(plugins.copy(), "combat-watch")), "watch", 1)
+    same_fight(plain, watched, "the watcher")
+    reads(watched)
+    let crowd = fight(v, dir.copy(), some(join(plugins.copy(), "combat-watch")), "watch-workers", 4)
+    same_fight(plain, crowd, "the watcher on four workers")
+    same_lines(watched.logs, crowd.logs, "what the watcher read and got on four workers")
+    for f in [passed, vanilla, watched] {
+        assert(not f.plugins.contains(" false "), "a plugin was disabled: {f.plugins}")
+    }
+    // Out of range or failing, the replacement's answers are vanilla's, and only the failure, the
+    // zombie's first hit's, is a fault.
+    let bad = fight(v, dir.copy(), some(join(plugins.copy(), "combat-bad")), "bad", 1)
+    same_fight(plain, bad, "a replacement answering out of range")
+    let faults = faults_of(bad.notices, String("cbad"))
+    assert(faults == [String("combat.invulnerability returned -1 (bad_argument)")] and bad.plugins.starts_with("cbad true "), "cbad: {bad.plugins}, faults {faults}")
+    var ways = Set<String>()
+    for line in bad.logs {
+        let words = line.split_whitespace()
+        if words.len() == 5 and words[1] == "cbad" and words[2] == "bad" { ways.insert("{words[3]} {words[4]}") }
+    }
+    assert(ways.len() >= 4, "cbad answered out of range {ways.len()} ways: {bad.logs}")
+    // A wrap over that replacement gets a failed call where it answers out of range or fails,
+    // never the answer, and can't hand the op to vanilla after it; the hits are vanilla's.
+    let wrapped = fight(v, dir.copy(), some(join(plugins.copy(), "combat-wrapped")), "wrapped", 1)
+    same_fight(plain, wrapped, "a wrap over a replacement answering out of range")
+    for step in [4, 5, 6] {
+        let calls = logged(wrapped, step, "cwatch")
+        assert(not calls.is_empty(), "the wrap wasn't called at step {step}")
+        for parts in calls {
+            let status = i32.parse(word(parts[7], 0)) ?? 0
+            assert(status < 0 and parts[7].ends_with(" 0 bytes") and parts[8] == "{STATUS_WRONG_PHASE}", "the wrap got {parts[7]}, then {parts[8]}, at step {step}")
+        }
+    }
+    for parts in logged(wrapped, 5, "cwatch") {
+        assert(parts[7] == "{STATUS_SERVICE_FAILED} 0 bytes", "the wrap got {parts[7]} for an answer out of range")
+    }
+    // A whole hit with no cooldown for every hit, the player's too, and half the damage vanilla
+    // leaves: every hit on the zombie and the player is called and takes what was answered, and
+    // the fight replays as recorded.
+    let halved = fight(v, dir.copy(), some(join(plugins.copy(), "combat-half")), "half", 1, true)
+    let answered = halves(halved)
+    // The player's hits are step 12's; the zombie's, the others. The plugin names each by its
+    // handle, not its ID.
+    var steps = List<String>()
+    var half_lost = 0.0f32
+    var zombie = String()
+    var fighter = String()
+    for answer in answered {
+        let words = answer.split_whitespace()
+        steps.push(words[0].copy())
+        let player = words[0] == "12"
+        let seen = if player { fighter.copy() } else { zombie.copy() }
+        assert(seen.is_empty() or seen == words[1], "two victims for one: {answered}")
+        if player {
+            fighter = words[1].copy()
+        } else {
+            zombie = words[1].copy()
+            half_lost += f32.parse(words[2].copy()) ?? 0.0f32
+        }
+    }
+    assert(steps == ["4", "5", "5", "6", "7", "12", "12", "12", "30", "60"] and zombie != fighter, "the hits chalf answered: {answered}")
+    let lost = halved.zombie_start - halved.zombie_end
+    assert(halved.zombie_start == plain.zombie_start and (lost - half_lost).abs() < 0.001f32, "the zombie lost {lost} against the answers' {half_lost}")
+    assert(halved.fighter_hit == plain.fighter_hit - 1.0f32, "the player's three hits left {halved.fighter_hit} against vanilla's one's {plain.fighter_hit}")
+    let again = replayed(v, dir, join(plugins, "combat-half"), "half-replayed", halved.log.copy())
+    same_lines(halved.trace, again, String("the halved fight replayed"))
+}
+
+// The widest wave of mob turns the overworld ran side by side in 40 ticks, on four workers, with
+// pigs in two areas far apart, each around a spectator of its own, and the plugins in `plugins`,
+// if any. Both spectators join before any pig, as the tick list runs what came into the level
+// before a player ahead of that player's tick, apart from what came after.
+fn waves(v: Vanilla, dir: String, plugins: String?, name: str) -> usize {
+    let original = unsafe { workers() }
+    set_workers(4)
+    let net = Net.new()!
+    var server = open_server_on(v, Link.live(net), join(dir.copy(), "world-{name}"), true)
+    let port = server.listen("127.0.0.1", 0)!
+    if let folder = plugins {
+        var host = mob_host(dir, folder, String(name), 5000, 1000, false, false)
+        refused(host.take_notices(), name)
+        host.bind_registries(v.registries.copy())
+        server.install_plugins(host)
+    }
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "forceload add -32 -32 47 47", "forceload add 736 -32 815 47"] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 {
+        rig.tick()
+    }
+    for a in 0..2 {
+        let watcher = "Watcher{a}"
+        let c = rig.join(watcher.copy())
+        rig.console("gamemode spectator {watcher}")
+        rig.console("tp {watcher} {a * 768 + 8} -58 8")
+        rig.accept_pending(c)
+    }
+    for a in 0..2 {
+        for i in 0..6 {
+            rig.console("summon pig {a * 768 + i * 2}.5 -60 4.5")
+        }
+    }
+    var widest = 0usize
+    for _ in 0..40 {
+        rig.tick()
+        widest = widest.max(rig.server.mob_turn_width(0))
+    }
+    stopped(mut rig)
+    set_workers(original)
+    return widest
+}
+
+// Pigs in two areas run on workers side by side with no plugin, with a `*` claim limited to an op
+// no worker's turn reaches, and with a claim of every op on `*` whose plugin's pig claim asks
+// none this server runs, but a claim of every op on pigs, or on `*` alone, keeps them on the
+// server's thread.
+fn worker_waves(v: Vanilla, dir: String, plugins: String) {
+    let plain = waves(v, dir.copy(), none, "waves")
+    assert(plain >= 2, "pigs in two areas ran {plain} turns side by side with no plugin")
+    let limited = waves(v, dir.copy(), some(join(plugins.copy(), "combat-ops")), "waves-ops")
+    assert(limited >= 2, "a `*` claim of an op no worker reaches kept the pigs off the workers: {limited}")
+    let pig = waves(v, dir.copy(), some(join(plugins.copy(), "combat-pig")), "waves-pig")
+    assert(pig >= 2, "a `*` claim of every op kept the pigs off the workers though its plugin's pig claim asks none run: {pig}")
+    let pigs = waves(v, dir.copy(), some(join(plugins.copy(), "combat-watch")), "waves-watch")
+    assert(pigs <= 1, "a claim of every op on pigs let {pigs} pigs' turns run side by side")
+    let every = waves(v, dir, some(join(plugins, "combat-vanilla")), "waves-vanilla")
+    assert(every <= 1, "a `*` claim of every op let {every} pigs' turns run side by side")
+}
+
+fn exercise(root: String) {
+    ids()
+    vanilla_answers()
+    answers()
+    asks()
+    chains()
+    let v = load_vanilla_data()
+    let dir = join(root.copy(), "run")
+    make_dir_all(dir.copy())!
+    let plugins = join(root, "plugins")
+    loads(dir.copy(), plugins.copy())
+    worker_waves(v, dir.copy(), plugins.copy())
+    // The libraries it loaded stay mapped until it exits, which on Windows keeps their files, so
+    // the parent removes `dir` with the rest.
+    fights(v, dir, plugins)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_COMBAT_DIR") {
+        exercise(dir)
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    if let root = variable("CALCITE_MOB_AI_FIXTURES") {
+        copy_dir_all(root, plugins.copy())!
+    } else {
+        let calx = variable("CALX") ?? which("calx") else panic("the combat fixtures need calx")
+        copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+        build_combat(dir.copy(), calx, plugins.copy())
+    }
+    // The child releases the mapped libraries before the parent removes the fixtures.
+    let child = Command.new(current_exe()).arg("plugin_combat").env("CALCITE_COMBAT_DIR", dir.copy()).output()!
+    assert(child.status.success(), "{child.text()}{child.error_text()}")
+    remove_dir_all(dir)!
+    println("ok")
+}
