@@ -1,0 +1,608 @@
+/// Typed service calls (CAL-2084): a bank exports a service of `@export_fn` functions and a teller
+/// calls them through the `@service_fn` structs both declare, with ints, strings, an optional, a
+/// list and an `@nbt` struct going each way, a function that answers nothing, and an `AbiError`
+/// that reaches the caller as its status. A teller a minor version ahead sends a field the bank
+/// doesn't know, which the bank ignores, and calls a function it hasn't, which answers
+/// `not_found`; a bank a minor version ahead gives the field a teller didn't send its default. A
+/// lookup at another major, an unknown index, arguments that don't read and an answer that
+/// doesn't are refused, as is a raw service's index other than 0, and a service with two
+/// functions at one index, or one from another major, doesn't load. Checked with a native bank
+/// and native and WebAssembly tellers, and a WebAssembly bank with a native teller.
+module test.plugin_typed_services
+
+import plugin.abi_v1.{CALL_KIND_TASK, SCOPE_GLOBAL}
+import plugin.bundle.{native_ext}
+import plugin.isolation.{Budget}
+import plugin.loader.{Notice, PluginHost, Problem, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import server.i18n.{Locale}
+import std.env.{variable}
+import std.fs.{copy, copy_dir_all, is_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.process.{which}
+import test.support.plugin_fixture.{build_plugin, run_child}
+
+const RUNTIMES: [str; 2] = ["native", "wasm"]
+
+// The plugins, in the order their log lines are compared.
+const ORDER: [str; 4] = ["bank", "teller", "twin", "stray"]
+
+// The bank's service at @V@, as both sides declare it. 1.3 adds `bonus` to `Deposit` (@BONUS@)
+// and the function `Audit` (@AUDIT@).
+const SHARED: str = #"
+@nbt
+pub struct Totals {
+    pub coins: i32 = 0
+    pub notes: List<String> = []
+}
+
+@service_fn(service: "bank", version: "@V@", index: 0, answer: "i32")
+pub struct Deposit {
+    pub coins: i32
+    pub note: String = ""
+    pub tip: i32? = none
+@BONUS@}
+
+@service_fn(service: "bank", version: "@V@", index: 1, answer: "Totals")
+pub struct Balance {}
+
+@service_fn(service: "bank", version: "@V@", index: 2, answer: "String")
+pub struct Echo {
+    pub big: i64 = 0
+    pub tags: List<String> = []
+    pub flag: bool = false
+}
+
+@service_fn(service: "bank", version: "@V@", index: 3)
+pub struct Reset {}
+@AUDIT@
+"#
+
+const AUDIT: str = #"
+
+@service_fn(service: "bank", version: "@V@", index: 4, answer: "i32")
+pub struct Audit {}
+"#
+
+// The exporter: the bank's service, whose functions log what they were given, and the raw
+// service `vault`. @AUDIT_PART@, @AUDIT_FN@, @BONUS_LOG@ and @BONUS_ADD@ are what 1.3 adds.
+const BANK: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, STATUS_DENIED}
+import calcite.attrs.{export_fn, export_service, nbt, plugin, service_fn}
+
+@plugin(id: "bank", version: "@V@")
+pub struct Bank {
+    service: BankService
+    vault: Vault
+    blank: Blank
+}
+
+// Not in index order: a call goes to the function with its index, wherever it's listed.
+@export_service("bank", version: "@V@")
+pub struct BankService {
+    balance: ServeBalance
+    reset: ServeReset
+    deposit: ServeDeposit
+    echo: ServeEcho
+@AUDIT_PART@}
+
+@export_fn
+pub fn serve_deposit(ctx: GlobalCtx, caller: String, d: Deposit) -> i32 ! AbiError {
+    if d.coins < 0 {
+        fail AbiError { code: STATUS_DENIED }
+    }
+    let tip = d.tip ?? -1
+    try ctx.log(LOG_LEVEL_INFO, "deposit {d.coins} note '{d.note}' tip {tip}@BONUS_LOG@ from {caller}")
+    return d.coins + (d.tip ?? 0)@BONUS_ADD@
+}
+
+@export_fn
+pub fn serve_balance(_: GlobalCtx, b: Balance) -> Totals {
+    _ = b
+    return Totals { coins: 12, notes: [String("rent"), String("tip")] }
+}
+
+@export_fn
+pub fn serve_echo(_: GlobalCtx, e: Echo) -> String {
+    return "{e.big} {e.tags.join("+")} {e.flag}"
+}
+
+@export_fn
+pub fn serve_reset(ctx: GlobalCtx, _: Reset) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "reset")
+}
+@AUDIT_FN@
+// The raw form: one function, at index 0, with bytes in and out.
+@export_service("vault", version: "1.0.0")
+pub fn vault(_: GlobalCtx, input: List<u8>) -> List<u8> {
+    var out = input.copy()
+    out.push(7)
+    return out
+}
+
+// Answers a lone end tag, which isn't how no answer goes: that's no bytes.
+@export_service("blank", version: "1.0.0")
+pub fn blank(_: GlobalCtx, input: List<u8>) -> List<u8> {
+    _ = input
+    return [0u8]
+}
+@SHARED@
+"#
+
+const AUDIT_FN: str = #"
+
+@export_fn
+pub fn serve_audit(_: GlobalCtx, a: Audit) -> i32 {
+    _ = a
+    return 13
+}
+"#
+
+// The caller, built against the bank's service at @V@. Task 1 calls each function, task 2 the one
+// 1.3 adds (@AUDITED@), and task 3 makes the calls the bank refuses. @BONUS_SET@ is the field 1.3
+// adds.
+const TELLER: str = #"
+import calcite.{AbiError, CALL_KIND_TASK, GlobalCtx, LOG_LEVEL_INFO, Service}
+import calcite.attrs.{nbt, plugin, service_fn}
+import calcite.kit.{Part, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "teller", version: "@V@")
+pub struct Teller {
+    tasks: Tasks
+}
+
+// Major version 2 of the bank's service, which no bank exports.
+@service_fn(service: "bank", version: "2.0.0", index: 0, answer: "i32")
+pub struct Future {}
+
+// Index 1 read as answering a string, which `Balance` doesn't.
+@service_fn(service: "bank", version: "1.0.0", index: 1, answer: "String")
+pub struct Misread {}
+
+// Index 2 read as answering nothing, where `Echo` answers a string.
+@service_fn(service: "bank", version: "1.0.0", index: 2)
+pub struct Silent {}
+
+// The bank's `blank`, read as answering nothing, which it doesn't quite.
+@service_fn(service: "blank", version: "1.0.0", index: 0)
+pub struct Lone {}
+
+fn status(e: AbiError) -> String {
+    return "{e.name()}"
+}
+
+fn bytes_text(b: List<u8>) -> String {
+    var parts = List<String>()
+    for x in b {
+        parts.push("{x}")
+    }
+    return parts.join(",")
+}
+
+// What `service` answers to a call to `function` with `args`, bytes as they are.
+fn raw(ctx: GlobalCtx, service: Service, function: u32, args: List<u8>) -> String {
+    return match ctx.service_call(service, function, args) {
+        ok(out) => bytes_text(out),
+        err(e) => status(e),
+    }
+}
+
+fn typed(ctx: GlobalCtx) -> String ! AbiError {
+    let bank = try Deposit.lookup(ctx, String("bank"))
+    let paid = try Deposit { coins: 5, note: String("rent"), tip: some(2)@BONUS_SET@ }.call(ctx, bank)
+    let bare = try Deposit { coins: 1 }.call(ctx, bank)
+    let totals = try Balance {}.call(ctx, bank)
+    let echo = try Echo { big: 1099511627776, tags: [String("a"), String("b")], flag: true }.call(ctx, bank)
+    try Reset {}.call(ctx, bank)
+    let overdrawn = Deposit { coins: -1 }
+    let denied = match overdrawn.call(ctx, bank) {
+        ok(n) => "{n}",
+        err(e) => status(e),
+    }
+    return "paid {paid} {bare} totals {totals.coins} {totals.notes.join("+")} echo {echo} denied {denied}"
+}
+@AUDITED@
+fn refused(ctx: GlobalCtx) -> String ! AbiError {
+    let future = match Future.lookup(ctx, String("bank")) {
+        ok(_) => String("found"),
+        err(e) => status(e),
+    }
+    let bank = try Deposit.lookup(ctx, String("bank"))
+    let m = Misread {}
+    let misread = match m.call(ctx, bank) {
+        ok(s) => s,
+        err(e) => status(e),
+    }
+    let s = Silent {}
+    let silent = match s.call(ctx, bank) {
+        ok => String("ok"),
+        err(e) => status(e),
+    }
+    let blank = try Lone.lookup(ctx, String("bank"))
+    let l = Lone {}
+    let lone = match l.call(ctx, blank) {
+        ok => String("ok"),
+        err(e) => status(e),
+    }
+    // `Echo`'s arguments and answer as bytes: `flag` as a byte, then `big` as an int, which an
+    // `i64` reads, and `flag` as an int, which a `bool` doesn't. Its answers are strings: kind 8,
+    // then the length in 2 bytes, big-endian.
+    let wire = raw(ctx, bank, 2, [10u8, 1, 0, 4, 102, 108, 97, 103, 1, 0])
+    let wide = raw(ctx, bank, 2, [10u8, 3, 0, 3, 98, 105, 103, 0, 0, 0, 5, 0])
+    let narrow = raw(ctx, bank, 2, [10u8, 3, 0, 4, 102, 108, 97, 103, 0, 0, 0, 1, 0])
+    let empty = to_bytes(Tag.Compound(LinkedMap<String, Tag>()))
+    var mistyped = LinkedMap<String, Tag>()
+    mistyped.insert(String("coins"), Tag.String(String("five")))
+    var after = empty.copy()
+    after.push(0)
+    let calls = [
+        // An index the service hasn't.
+        raw(ctx, bank, 9, empty.copy()),
+        // `coins` missing, then a string.
+        raw(ctx, bank, 0, empty.copy()),
+        raw(ctx, bank, 0, to_bytes(Tag.Compound(mistyped))),
+        // No compound, no NBT, a byte after the tag, and nothing.
+        raw(ctx, bank, 1, to_bytes(Tag.Int(5))),
+        raw(ctx, bank, 1, [1u8, 2, 3]),
+        raw(ctx, bank, 1, after),
+        raw(ctx, bank, 1, []),
+    ]
+    let vault = try ctx.service_lookup(String("bank"), String("vault"), String("^1"))
+    return "future {future} misread {misread} silent {silent} lone {lone} calls {calls.join(" ")} vault {raw(ctx, vault, 0, [1u8, 2])} {raw(ctx, vault, 1, [1u8, 2])} wire {wire} wide {wide} narrow {narrow}"
+}
+
+pub struct Tasks {}
+
+impl Part for Tasks {
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_TASK {
+            return none
+        }
+        _ = data
+        let ctx = GlobalCtx { token: token }
+        let line = if target == 1 {
+            match typed(ctx) {
+                ok(s) => s,
+                err(e) => "calls failed {status(e)}",
+            }
+        } else if target == 2 {
+            audited(ctx)
+        } else {
+            match refused(ctx) {
+                ok(s) => s,
+                err(e) => "refusals failed {status(e)}",
+            }
+        }
+        ctx.log(LOG_LEVEL_INFO, line)!
+        return some(0)
+    }
+}
+@SHARED@
+"#
+
+const AUDITED_12: str = #"
+
+fn audited(_: GlobalCtx) -> String {
+    return String("audit -")
+}
+"#
+
+const AUDITED_13: str = #"
+
+fn audited(ctx: GlobalCtx) -> String {
+    let bank = match Audit.lookup(ctx, String("bank")) {
+        ok(s) => s,
+        err(e) => return "audit lookup {status(e)}",
+    }
+    let audit = Audit {}
+    return match audit.call(ctx, bank) {
+        ok(n) => "audit {n}",
+        err(e) => "audit {status(e)}",
+    }
+}
+"#
+
+// Two functions at one index: refused as it loads.
+const TWIN: str = #"
+import calcite.{GlobalCtx}
+import calcite.attrs.{export_fn, export_service, plugin, service_fn}
+
+@plugin(id: "twin", version: "1.0.0")
+pub struct Twin {
+    service: Twins
+}
+
+@service_fn(service: "twin", version: "1.0.0", index: 0, answer: "i32")
+pub struct One {}
+
+@service_fn(service: "twin", version: "1.0.0", index: 0, answer: "i32")
+pub struct Two {}
+
+@export_service("twin", version: "1.0.0")
+pub struct Twins {
+    one: ServeOne
+    two: ServeTwo
+}
+
+@export_fn
+pub fn serve_one(_: GlobalCtx, o: One) -> i32 {
+    _ = o
+    return 1
+}
+
+@export_fn
+pub fn serve_two(_: GlobalCtx, t: Two) -> i32 {
+    _ = t
+    return 2
+}
+"#
+
+// A function from major version 1 in a service at 2.1.0: refused as it loads.
+const STRAY: str = #"
+import calcite.{GlobalCtx}
+import calcite.attrs.{export_fn, export_service, plugin, service_fn}
+
+@plugin(id: "stray", version: "2.1.0")
+pub struct Stray {
+    service: Strays
+}
+
+@service_fn(service: "stray", version: "1.4.0", index: 0)
+pub struct Old {}
+
+@export_service("stray", version: "2.1.0")
+pub struct Strays {
+    old: ServeOld
+}
+
+@export_fn
+pub fn serve_old(_: GlobalCtx, o: Old) {
+    _ = o
+}
+"#
+
+fn ext_of(runtime: str) -> String {
+    return String(if runtime == "wasm" { "wasm" } else { native_ext() })
+}
+
+fn version_of(v13: bool) -> str {
+    return if v13 { "1.3.0" } else { "1.2.0" }
+}
+
+fn manifest(id: str, version: str) -> String {
+    return "id = \"{id}\"\nversion = \"{version}\"\napi_version = \"1.0\"\ncapabilities = [\"messaging\"]\n"
+}
+
+// The service's declarations at 1.2 or 1.3.
+fn shared(v13: bool) -> String {
+    let bonus = if v13 { "    pub bonus: i32 = 0\n" } else { "" }
+    let audit = if v13 { AUDIT } else { "" }
+    return String(SHARED).replace("@BONUS@", bonus).replace("@AUDIT@", audit)
+}
+
+fn bank_source(v13: bool) -> String {
+    let part = if v13 { "    audit: ServeAudit\n" } else { "" }
+    let audit = if v13 { AUDIT_FN } else { "" }
+    let logged = if v13 { " bonus \{d.bonus\}" } else { "" }
+    let added = if v13 { " + d.bonus" } else { "" }
+    let code = String(BANK).replace("@AUDIT_PART@", part).replace("@AUDIT_FN@", audit).replace("@BONUS_LOG@", logged).replace("@BONUS_ADD@", added)
+    return code.replace("@SHARED@", shared(v13)).replace("@V@", version_of(v13))
+}
+
+fn teller_source(v13: bool) -> String {
+    let set = if v13 { ", bonus: 3" } else { "" }
+    let audited = if v13 { AUDITED_13 } else { AUDITED_12 }
+    let code = String(TELLER).replace("@BONUS_SET@", set).replace("@AUDITED@", audited)
+    return code.replace("@SHARED@", shared(v13)).replace("@V@", version_of(v13))
+}
+
+// Each plugin's source by stage: `v12` and `v13` hold the bank and the teller built against 1.2
+// and 1.3 of the service, and `v12` the twin and the stray too.
+fn sources() -> List<(str, str, String, String)> {
+    return [
+        ("v12", "bank", bank_source(false), manifest("bank", "1.2.0")),
+        ("v13", "bank", bank_source(true), manifest("bank", "1.3.0")),
+        ("v12", "teller", teller_source(false), manifest("teller", "1.2.0")),
+        ("v13", "teller", teller_source(true), manifest("teller", "1.3.0")),
+        ("v12", "twin", String(TWIN), manifest("twin", "1.0.0")),
+        ("v12", "stray", String(STRAY), manifest("stray", "2.1.0")),
+    ]
+}
+
+// Builds every stage for `runtime` under `fixtures/<runtime>/<stage>`.
+fn build_fixtures(work: String, fixtures: String, runtime: str) {
+    let ext = ext_of(runtime)
+    for (stage, id, code, toml) in sources() {
+        let at = join(join(work.copy(), String(runtime)), "{stage}-{id}")
+        assert(build_plugin(at.copy(), id, code, "", runtime == "wasm"), "building the fixtures needs calx")
+        let out = join(join(fixtures.copy(), String(runtime)), String(stage))
+        make_dir_all(out.copy())!
+        copy(join(join(at, "plugins"), "{id}.{ext}"), join(out.copy(), "{id}.{ext}"))!
+        write_text(join(out, "{id}.toml"), toml)!
+    }
+}
+
+// Puts plugin `id` from `fixtures/<runtime>/<stage>` in the plugins folder `plugins`.
+fn put(fixtures: String, runtime: str, stage: String, id: str, plugins: String) {
+    let from = join(join(fixtures, String(runtime)), stage)
+    let ext = ext_of(runtime)
+    make_dir_all(plugins.copy())!
+    copy(join(from.copy(), "{id}.{ext}"), join(plugins.copy(), "{id}.{ext}"))!
+    write_text(join(plugins, "{id}.toml"), read_text(join(from, "{id}.toml"))!!)!
+}
+
+// A run's folder: the bank, the twin and the stray on the exporter's runtime, the bank from
+// `v<bank_at>`, and the teller on the caller's, from `v<teller_at>`, with `layout.txt` naming
+// the four.
+fn lay_out(fixtures: String, run: String, exporter: str, caller: str, bank_at: str, teller_at: str) {
+    let plugins = join(run.copy(), "plugins")
+    put(fixtures.copy(), exporter, "v{bank_at}", "bank", plugins.copy())
+    put(fixtures.copy(), exporter, String("v12"), "twin", plugins.copy())
+    put(fixtures.copy(), exporter, String("v12"), "stray", plugins.copy())
+    put(fixtures, caller, "v{teller_at}", "teller", plugins)
+    write_text(join(run, "layout.txt"), "{exporter} {caller} {bank_at} {teller_at}")!
+}
+
+fn settings(run: String) -> Settings {
+    var trusted = List<String>()
+    for id in ORDER {
+        trusted.push(String(id))
+    }
+    var s = Settings { dir: join(run.copy(), "plugins"), cache: join(run.copy(), "cache"), reports: join(run.copy(), "reports"), universe: run.copy(), trusted: trusted, fault_limit: 100, replays: false }
+    // Far past what any call takes, so a slow machine changes nothing.
+    s.budgets.tick_ms = 60000
+    s.fault_window_seconds = 3600
+    s.wasm = some(WasmConfig { allow_download: true })
+    return s
+}
+
+// What each plugin logged in `notices`, as `id: line`, a plugin's lines in the order it logged
+// them and the plugins in `ORDER`, then each fault, `id faulted`.
+fn lines_of(notices: List<Notice>) -> List<String> {
+    var by = List<List<String>>()
+    for _ in ORDER {
+        by.push([])
+    }
+    var faults = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(id, _, text) => {
+                for k in 0..ORDER.len() {
+                    if id == ORDER[k] {
+                        by[k].push("{id}: {text}")
+                    }
+                }
+            },
+            Notice.Faulted(f) => faults.push("{f.plugin} faulted"),
+            _ => {},
+        }
+    }
+    var out = List<String>()
+    for lines in by {
+        out.extend(lines)
+    }
+    out.extend(faults)
+    return out
+}
+
+// The plugins refused in `notices`, by ID, with the status their load failed with.
+fn refusals(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        if let Notice.Refused(id, problem) = n {
+            match problem {
+                Problem.OnLoad(code) => out.push("{id} refused {code}"),
+                _ => out.push("{id}: {why(problem, Locale.En)}"),
+            }
+        }
+    }
+    out.sort()
+    return out
+}
+
+// Runs the teller's task `target` in a tick of its own: what each plugin logged.
+fn task(host: mut PluginHost, target: u64) -> List<String> {
+    host.new_tick()
+    let p = host.find(String("teller"))!
+    let out = host.call(p, String("task"), SCOPE_GLOBAL, Budget.Tick, CALL_KIND_TASK, target, [])
+    var lines = lines_of(host.take_notices())
+    if out.fault != none or out.status != some(0) {
+        lines.push("the teller's task {target} ended {out.status} {out.fault}")
+    }
+    return lines
+}
+
+// Adds to `fails` where `got` isn't `want`, so one run shows every check that failed.
+fn same(got: List<String>, want: List<String>, what: str, layout: String, fails: mut List<String>) {
+    if got != want {
+        fails.push("{layout}, {what}:\n  got  {got.join("\n       ")}\n  want {want.join("\n       ")}")
+    }
+}
+
+// What task 1 logs. A 1.2 bank ignores the bonus a 1.3 teller sends, and a 1.3 bank gives the
+// bonus a 1.2 teller didn't send its default.
+fn calls_want(bank13: bool, teller13: bool) -> List<String> {
+    let sent = if not bank13 { "" } else if teller13 { " bonus 3" } else { " bonus 0" }
+    let bare = if bank13 { " bonus 0" } else { "" }
+    let paid = if bank13 and teller13 { 10 } else { 7 }
+    return [
+        "bank: deposit 5 note 'rent' tip 2{sent} from teller",
+        "bank: deposit 1 note '' tip -1{bare} from teller",
+        "bank: reset",
+        "teller: paid {paid} 1 totals 12 rent+tip echo 1099511627776 a+b true denied denied",
+    ]
+}
+
+// The checks on the plugins laid out in `run`, in a process of their own.
+fn checks(run: String) {
+    let layout = read_text(join(run.copy(), "layout.txt"))!!
+    let parts = layout.split(" ")
+    let bank13 = parts[2] == "13"
+    let teller13 = parts[3] == "13"
+    var host = PluginHost.start(settings(run), [])
+    let notices = host.take_notices()
+    var fails = List<String>()
+    // Each says why as it fails.
+    same(refusals(notices.copy()), ["stray refused -1", "twin refused -12"], "the refusals", layout.copy(), mut fails)
+    same(lines_of(notices), [
+        "twin: the service twin 1.0.0 has two functions at index 0",
+        "stray: the service stray 2.1.0 lists `old`, a function of stray at major version 1",
+    ], "the load", layout.copy(), mut fails)
+    same(task(mut host, 1), calls_want(bank13, teller13), "the calls", layout.copy(), mut fails)
+    // A 1.2 bank hasn't the function 1.3 adds.
+    let audit = if not teller13 { "teller: audit -" } else if bank13 { "teller: audit 13" } else { "teller: audit not_found" }
+    same(task(mut host, 2), [String(audit)], "the function 1.3 adds", layout.copy(), mut fails)
+    same(task(mut host, 3), [
+        "teller: future not_found misread bad_layout silent bad_layout lone bad_layout calls not_found bad_argument bad_argument bad_argument bad_argument bad_argument bad_argument vault 1,2,7 not_found wire 8,0,7,48,32,32,116,114,117,101 wide 8,0,8,53,32,32,102,97,108,115,101 narrow bad_argument",
+    ], "the refused calls", layout.copy(), mut fails)
+    host.shutdown()
+    assert(fails.is_empty(), "{fails.len()} checks failed:\n{fails.join("\n")}")
+    println("{layout} ok")
+}
+
+pub fn main() {
+    if let run = variable("CALCITE_TYPED_SERVICES_DIR") {
+        checks(run)
+        return
+    }
+    // Release workers get the suite and its fixtures, not the compiler.
+    let dir = temp_dir()!
+    let fixtures = join(dir.copy(), "fixtures")
+    var runtimes: List<str> = ["native"]
+    if let root = variable("CALCITE_TYPED_SERVICE_FIXTURES") {
+        for runtime in RUNTIMES {
+            assert(is_dir(join(root.copy(), String(runtime))), "missing {runtime} fixtures in {root}")
+        }
+        copy_dir_all(root, fixtures.copy())!
+        runtimes.push("wasm")
+    } else {
+        if which("wasm-ld") != none {
+            runtimes.push("wasm")
+        } else {
+            assert(variable("CALCITE_BUILD_TYPED_SERVICE_FIXTURES") == none, "building the fixtures needs wasm-ld")
+            println("no wasm-ld, skipped plugin_typed_services on Wasmtime")
+        }
+        for runtime in runtimes {
+            build_fixtures(join(dir.copy(), "build"), fixtures.copy(), runtime)
+        }
+        if let root = variable("CALCITE_BUILD_TYPED_SERVICE_FIXTURES") {
+            copy_dir_all(fixtures, root)!
+            remove_dir_all(dir)!
+            return
+        }
+    }
+    // The exporter's runtime, the caller's, and the minor version each side was built against.
+    var layouts: List<(str, str, str, str)> = [("native", "native", "12", "12"), ("native", "native", "13", "13"), ("native", "native", "12", "13"), ("native", "native", "13", "12")]
+    if runtimes.len() == 2 {
+        layouts.extend([("native", "wasm", "12", "13"), ("native", "wasm", "13", "13"), ("wasm", "native", "13", "12"), ("wasm", "native", "12", "12")])
+    }
+    for (exporter, caller, bank_at, teller_at) in layouts {
+        let run = join(dir.copy(), "{exporter}-{caller}-{bank_at}-{teller_at}")
+        lay_out(fixtures.copy(), run.copy(), exporter, caller, bank_at, teller_at)
+        run_child("plugin_typed_services", "CALCITE_TYPED_SERVICES_DIR", run)
+    }
+    remove_dir_all(dir)!
+    println("ok")
+}
