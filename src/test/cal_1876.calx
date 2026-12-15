@@ -35,7 +35,7 @@ import std.hash.{sha256}
 import std.path
 import std.fs.{append_text, is_dir, is_file, list, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, temp_dir, walk, write}
 import std.process.{Command, current_exe, exit}
-import storage.region.{Compression}
+import storage.region.{Compression, External}
 import storage.regions.{ChunkRead, encode_tag}
 import storage.rescue.{ATTEMPT, Attempt, CHANGING, Header, Journal, JournalSetup, KEPT_PART, LiveJournal, PART, RECOVERING, Recovery, RecoveryStores, StoreFor, dimension_of, file_start, find_attempt, journal_files, parse_attempt, read_journal, recover_in, recover_through, spatial_key}
 import storage.store.{DimensionStores, InstanceFactory, InstanceRead, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners}
@@ -241,6 +241,7 @@ struct InstanceStores {
     batch: bool
     named: String
     region_files: bool = false
+    anvil_entities: bool = false
     fail_at: u32 = 0
     flush_fail_at: u32 = 0
     refuses: bool = false
@@ -280,6 +281,9 @@ impl RecoveryStores for InstanceStores {
         }
         if self.errs {
             fail "the provider's registry can't be read"
+        }
+        if self.anvil_entities and kind == RecordKind.Entities {
+            return StoreFor.Anvil
         }
         let dimension = dimension_of(folder.copy())
         if self.region_files {
@@ -1562,6 +1566,47 @@ fn unread_record(dir: String, want: Recovered) {
     remove_dir_all(case)!
 }
 
+fn unread_record_with_bytes(dir: String, external: bool) {
+    let what = if external { String("an unreadable external record") } else { String("an unreadable inline record") }
+    let case = "{dir}/unread-with-bytes-{external}"
+    cut_world(case.copy())
+    let id = StoreId { world: String("world"), dimension: String("minecraft:overworld") }
+    let folder = "{case}/world/entities"
+    let pos = pos_at(0)
+    var lines = List<Entry>()
+    var broken = entities(pos, "a1")
+    broken[4] = 0u8
+    if external {
+        broken.extend([0xABu8; 1 << 20])
+    }
+    var anvil = RecordStore.anvil(id.copy(), RecordKind.Entities, folder.copy(), true)
+    check(anvil.write([(pos, some(broken))], 1, mut lines).all_written(), "{what}: could not plant the unreadable record")
+    let ChunkRead.Stored(stored) = anvil.read_chunk(pos, mut lines) else panic("the unreadable record returned no bytes")
+    let raw = match stored.external {
+        External.Bytes(b) => {
+            check(external, "{what}: unexpectedly stored externally")
+            b.copy()
+        },
+        _ => {
+            check(not external, "{what}: the external stream was missing")
+            stored.sectors
+        },
+    }
+    check(anvil.close() == none, "{what}: the Anvil store did not close")
+    var stores = stores_for(case.copy(), true)
+    stores.anvil_entities = true
+    let r = recover_case(case.copy(), mut stores, "2026-12-14_18-50-01", mut lines)
+    stores.let_go()
+    let Recovery.Done(_) = r else panic("cal_1876: {what}: not applied: {lines}")
+    check(lines.any(|l| l.message.contains("what it holds doesn't unpack")), "{what}: the line: {lines}")
+    let applied = applied_tree(case.copy(), what.copy())
+    check(applied.contains((String("replaced/entities/c.0.0.nbt"), raw)), "{what}: the archived bytes differ")
+    var restored = RecordStore.anvil(id, RecordKind.Entities, folder, true)
+    check(restored.read(pos, mut lines)! == some(entities_tag(pos, "a2")), "{what}: the journal's record wasn't restored")
+    check(restored.close() == none, "{what}: the restored store did not close")
+    remove_dir_all(case)!
+}
+
 // A world and store that hold what the journals write already, whose instance's last flush, as its
 // stores close, fails: the start stops, the journals kept, and nothing changes; the next, with the
 // instance well, finds them matched. The flushes are counted in a start where none fails.
@@ -1811,6 +1856,8 @@ pub fn main() {
     unreadable_rescue(dir.copy())
     unflagged_refused(dir.copy())
     unread_record(dir.copy(), want)
+    unread_record_with_bytes(dir.copy(), false)
+    unread_record_with_bytes(dir.copy(), true)
     matched_unclosed(dir.copy(), want)
     live_replacement(dir.copy())
     remove_dir_all(dir)!
