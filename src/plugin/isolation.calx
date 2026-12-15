@@ -192,13 +192,16 @@ impl FaultWindow {
     }
 }
 
-/// Lifetime counters for one guard and its current native heap usage.
+/// Lifetime counters for one guard, and the most its native heaps have held.
 pub struct GuardMetrics {
     pub calls: u64
     pub faults: u64
     pub busy_ns: u64
     pub budget_hits: u64
-    pub heap_bytes: usize
+    /// The most bytes its native heap has held at once since it was made, or one of its worldgen
+    /// stages' scratch heaps did; 0 once it's disabled (CAL-2089). Each call's reset empties the
+    /// heap, so what it holds between calls is always 0.
+    pub heap_peak: usize
     /// Of those, the worldgen stages the chunk workers ran, their time, budget hits and faults,
     /// counted as the server thread settled them (CAL-1733).
     pub stage_calls: u64 = 0
@@ -256,6 +259,8 @@ struct StageState {
     fault_time_ns: u64? = none
     tripped: bool = false
     totals: StageTotals = StageTotals {}
+    // The most a native stage's scratch heap held, which a settle doesn't take (CAL-2089).
+    heap_peak: usize = 0
 }
 
 /// Exactly one token, held only for accounting, never while calling a plugin.
@@ -372,8 +377,18 @@ impl StageAccount {
         self.put(state)
     }
 
-    pub fn publish(self, out: Outcome, report: own StageReport) {
+    /// The most a native stage's scratch heap has held at once, of the stages published.
+    pub fn heap_peak(self) -> usize {
+        let state = self.take()
+        let peak = state.heap_peak
+        self.put(state)
+        return peak
+    }
+
+    /// Counts a stage call, with `heap`, the most its scratch heap held, 0 for a WASM stage's.
+    pub fn publish(self, out: Outcome, report: own StageReport, heap: usize = 0) {
         var state = self.take()
+        state.heap_peak = state.heap_peak.max(heap)
         state.totals.calls += 1
         state.totals.micros += out.micros
         state.totals.nanos += out.nanos
@@ -910,14 +925,27 @@ impl Guard {
         }
     }
 
+    /// The most bytes its heap has held at once since it was made, which no call's reset
+    /// lowers; 0 once it's disabled.
+    pub fn heap_peak(self) -> usize {
+        return match self.heap {
+            some(h) => h.peak(),
+            none => 0,
+        }
+    }
+
     /// Unlike `busy_micros`, the total here includes each call's fractional microsecond.
     pub fn metrics(self) -> GuardMetrics {
+        let staged = match self.stages {
+            some(s) => s.heap_peak(),
+            none => 0,
+        }
         return GuardMetrics {
             calls: self.calls,
             faults: self.faults,
             busy_ns: self.busy_ns,
             budget_hits: self.budget_hits,
-            heap_bytes: self.heap_used(),
+            heap_peak: if self.disabled { 0 } else { self.heap_peak().max(staged) },
             stage_calls: self.stages_ran.value.calls,
             stage_ns: self.stages_ran.value.ns,
             stage_hits: self.stages_ran.value.hits,

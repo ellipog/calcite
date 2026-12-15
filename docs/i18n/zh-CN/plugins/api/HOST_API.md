@@ -112,4 +112,5 @@ grant = ["net_http"]
 16. [原始数据包和模组客户端](../../docs/plugins/raw-packets.md)
 17. [异步 I/O](../../docs/plugins/async-io.md)
 18. [打包原生插件](../../docs/plugins/packaging.md)
-19. [热重载](../../docs/plugins/reloading.md)
+19. [构建 WASM 插件](../../docs/plugins/wasm.md)
+20. [热重载](../../docs/plugins/reloading.md)

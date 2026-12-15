@@ -35,6 +35,10 @@
 /// [limits]
 /// uploads_per_hour = 10
 ///
+/// [media]
+/// listen = "127.0.0.1:8641"
+/// public_url = "https://media.example.net/"
+///
 /// [ci]
 /// audience = "plugins.example.org"
 /// workflow = "example-org/directory-ci/.github/workflows/publish.yml"
@@ -42,7 +46,9 @@
 /// workflow_shas = ["0123456789abcdef0123456789abcdef01234567"]
 /// ```
 ///
-/// Without `[ci]`, CI uploads aren't taken.
+/// Without `[ci]`, CI uploads aren't taken. Without `[media]`, listing images aren't (CAL-1954):
+/// it's where the media host listens, on a host of its own, so nothing it serves runs as the
+/// directory's pages or gets their cookies.
 module directory.settings
 
 import directory.ci_token.{OfficialWorkflow}
@@ -111,6 +117,14 @@ const GITHUB_USER: str = "https://api.github.com/user"
 // Where GitHub Actions publishes the keys its OIDC tokens are signed with.
 const GITHUB_CI_KEYS: str = "https://token.actions.githubusercontent.com/.well-known/jwks"
 
+/// The media host, which serves listing images (CAL-1954): where it listens behind the proxy,
+/// and the base URL browsers reach it at, ending in `/`, on another host than the directory's.
+pub struct MediaSettings {
+    pub listen_host: String
+    pub listen_port: u16
+    pub public_url: String
+}
+
 /// How CI uploads are checked: the audience their tokens must name, where the token signing keys
 /// are fetched from (GitHub's unless set, so a test can point it at a fake), and the official
 /// workflow that earns the `Verified CI Build` badge.
@@ -145,6 +159,8 @@ pub struct Settings {
     pub limits: Limits
     /// None: CI uploads aren't taken.
     pub ci: CiSettings?
+    /// None: listing images aren't taken.
+    pub media: MediaSettings?
 }
 
 impl Settings {
@@ -185,7 +201,7 @@ pub fn parse_settings(text: String, base: String) -> Settings ! String {
         ok(d) => d,
         err(e) => fail "{e}",
     }
-    try only(doc.copy(), "", ["directory", "listen", "public_url", "store", "admins", "keys", "blobs", "sign_in", "limits", "ci"])
+    try only(doc.copy(), "", ["directory", "listen", "public_url", "store", "admins", "keys", "blobs", "sign_in", "limits", "ci", "media"])
     let directory = try text_of(doc.copy(), "", "directory")
     if not printable(directory.copy()) or directory.len() > 64 {
         fail "directory must be printable ASCII, at most 64 characters"
@@ -242,13 +258,15 @@ pub fn parse_settings(text: String, base: String) -> Settings ! String {
     var limits = Limits {}
     if doc.get(String("limits")) != none {
         let l = try table_of(doc.copy(), "limits")
-        try only(l.copy(), "limits", ["upload_bytes", "uploads_per_hour", "uploads_per_day", "account_bytes", "inspections", "account_inspections"])
+        try only(l.copy(), "limits", ["upload_bytes", "uploads_per_hour", "uploads_per_day", "account_bytes", "inspections", "account_inspections", "media_per_hour", "media_per_day"])
         limits.upload_bytes = u64.wrap(try int_of(l.copy(), "limits", "upload_bytes", i64.wrap(limits.upload_bytes), 1, i64.wrap(limits.upload_bytes)))
         limits.uploads_per_hour = u32.wrap(try int_of(l.copy(), "limits", "uploads_per_hour", i64(limits.uploads_per_hour), 1, 100000))
         limits.uploads_per_day = u32.wrap(try int_of(l.copy(), "limits", "uploads_per_day", i64(limits.uploads_per_day), 1, 100000))
         limits.account_bytes = u64.wrap(try int_of(l.copy(), "limits", "account_bytes", i64.wrap(limits.account_bytes), 1, 9007199254740991))
         limits.inspections = u32.wrap(try int_of(l.copy(), "limits", "inspections", i64(limits.inspections), 1, 64))
         limits.account_inspections = u32.wrap(try int_of(l.copy(), "limits", "account_inspections", i64(limits.account_inspections), 1, 64))
+        limits.media_per_hour = u32.wrap(try int_of(l.copy(), "limits", "media_per_hour", i64(limits.media_per_hour), 1, 100000))
+        limits.media_per_day = u32.wrap(try int_of(l.copy(), "limits", "media_per_day", i64(limits.media_per_day), 1, 100000))
     }
     if let why = limits.problem() {
         fail "limits: {why}"
@@ -257,6 +275,11 @@ pub fn parse_settings(text: String, base: String) -> Settings ! String {
     var ci: CiSettings? = none
     if doc.get(String("ci")) != none {
         ci = some(try ci_of(try table_of(doc.copy(), "ci")))
+    }
+
+    var media: MediaSettings? = none
+    if doc.get(String("media")) != none {
+        media = some(try media_of(try table_of(doc.copy(), "media"), public_url.copy()))
     }
 
     return Settings {
@@ -274,7 +297,36 @@ pub fn parse_settings(text: String, base: String) -> Settings ! String {
         admins: try admins_of(doc),
         limits: limits,
         ci: ci,
+        media: media,
     }
+}
+
+fn media_of(t: Toml, directory_url: String) -> MediaSettings ! String {
+    try only(t.copy(), "media", ["listen", "public_url"])
+    let (host, port) = try listen_of(try text_of(t.copy(), "media", "listen"))
+    let url = try url_of(t.copy(), "media", "public_url")
+    // Its own host, so an image never runs as the directory's pages or gets their cookies.
+    if host_of(url.copy()) == host_of(directory_url) {
+        fail "media.public_url must be on another host than public_url"
+    }
+    return MediaSettings { listen_host: host, listen_port: port, public_url: url }
+}
+
+// The host of `url`, without a port, in lowercase.
+fn host_of(url: String) -> String {
+    let scheme = url.find("://") else return url.to_lower_root()
+    let rest = url[scheme + 3..].copy()
+    let end = rest.find("/") ?? rest.len()
+    var host = rest[..end].copy()
+    if let at = host.find_last("@") {
+        host = host[at + 1..].copy()
+    }
+    if host.starts_with("[") {
+        let close = host.find("]") ?? host.len()
+        return host[..close].to_lower_root()
+    }
+    let colon = host.find(":") ?? host.len()
+    return host[..colon].to_lower_root()
 }
 
 fn ci_of(t: Toml) -> CiSettings ! String {

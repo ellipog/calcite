@@ -248,6 +248,7 @@ import world.loot.{Attacked, context_float_exact, context_int_exact, provider_st
 import world.item_tracker.{PathStep, Tracker, Sent, cart_steps_bytes, delta_bytes, delta_rot_bytes, lp_vec3_bytes, path_sync_bytes, section_of, steps_properties}
 import world.movement.{AXIS_Y, MovementStates, Mover, collide_along, lit_campfire, meets}
 import world.path_ahead.{PathAhead, PathAsk, find_ahead, parse_paths_ahead}
+import world.paths.{PathTypeCache}
 import math.mth.{RAD_TO_DEG, floor as mth_floor, round_double, round_float, table_atan2, table_cos, table_sin}
 import std.java.math.{acos as strict_acos, cos as strict_cos, sin as strict_sin}
 import random.xoroshiro.{mix_stafford13}
@@ -2018,6 +2019,14 @@ struct AheadSearch {
     id: i32
     ask: PathAsk?
     found: PathAhead? = none
+}
+
+// A lane of the searches found ahead of the mobs' turns, which run one after another, on one
+// worker, through a cache of path types of its own, `PathTypeCache.lane`, frozen from the level's
+// as the pass begins and left so after each (CAL-2060).
+struct AheadLane {
+    cache: PathTypeCache
+    searches: List<AheadSearch> = List<AheadSearch>()
 }
 
 const SEE_BAND: f64 = 12.0
@@ -5136,6 +5145,8 @@ pub struct Network {
     ahead_passes: u64 = 0
     paths_ahead_env: bool = false
     pub paths_ahead: bool? = none
+    // The lanes the searches of a pass run in, kept for the next (CAL-2060).
+    ahead_lanes: List<AheadLane> = List<AheadLane>()
     movement: MovementStates? = none
     cached_watery: List<i32>? = none
     map_loans_active: usize = 0
@@ -22408,12 +22419,13 @@ impl Network {
     // Finds ahead the searches the mobs of the level `d` will likely ask for in their turns this
     // tick, before any of them moves (CAL-2038): each mob's, `Entities.path_asks`, in the order
     // they came, all found at once in parallel, each reading the level with its chunk cache set
-    // aside and a cache of path types of its own, `find_ahead`, so the level's left as it was;
+    // aside and its path types through its lane's cache, frozen from the level's (CAL-2060),
+    // `find_ahead`, so the level's left as it was;
     // then given to their mobs, whose navigations take one where it's the very search asked for,
     // reading the same, and else find their own, as they always did. A pass runs where
     // `CALCITE_PATHS_AHEAD` turns them on and there's more than one thread to run its searches on,
-    // or where `paths_ahead` says so. They're off by default: in a crowd they cost CPU for no tick
-    // gain yet (D2339).
+    // or where `paths_ahead` says so. They're off by default: in a crowd they cost CPU for a tick
+    // gain only where its players move (D2339, D2351).
     fn find_paths_ahead(mut self, d: usize) {
         if d >= self.entities.len() or self.entities[d] == none {
             return
@@ -22448,25 +22460,48 @@ impl Network {
                 }
             }
         }
-        if not searches.is_empty() {
-            parallel for s in mut searches {
-                let ask = s.ask.take()!
-                s.found = find_ahead(lf.paths, self.movement!, f, self.levels[d], ask, at)
+        // Dealt to twice as many lanes as there are workers, or one each where there are fewer,
+        // the `j`th to lane `j % lanes`, so a worker that runs out of lanes takes another's. A
+        // lane's cache is as the level's was before and after each search, so what each finds
+        // doesn't hang on the lane it's in or what that ran before it.
+        let total = searches.len()
+        let lanes = total.min(2 * unsafe { workers() }.max(1))
+        while self.ahead_lanes.len() < lanes {
+            self.ahead_lanes.push(AheadLane { cache: PathTypeCache.lane() })
+        }
+        searches.reverse()
+        var j: usize = 0
+        while let s = searches.pop() {
+            self.ahead_lanes[j % lanes].searches.push(s)
+            j += 1
+        }
+        if lanes > 0 {
+            parallel for k in 0usize..lanes {
+                self.ahead_lanes[k].cache.freeze(self.entities[d]!.list.path_types)
+                for i in 0usize..self.ahead_lanes[k].searches.len() {
+                    let ask = self.ahead_lanes[k].searches[i].ask.take()!
+                    let a = find_ahead(lf.paths, self.movement!, f, self.levels[d], mut self.ahead_lanes[k].cache, self.entities[d]!.list.path_types, ask, at)
+                    self.ahead_lanes[k].searches[i].found = a
+                }
             }
         }
         self.levels[d].set_reads_aside(false)
         self.living_facts = some(lf)
         var found = List<(i32, List<PathAhead>)>()
-        searches.reverse()
-        while let done = searches.pop() {
-            var s = done
-            let a = s.found.take() else continue
+        for i in 0usize..total {
+            let lane = i % lanes
+            let at_lane = i / lanes
+            let id = self.ahead_lanes[lane].searches[at_lane].id
+            let a = self.ahead_lanes[lane].searches[at_lane].found.take() else continue
             let n = found.len()
-            if n > 0 and found[n - 1].0 == s.id {
+            if n > 0 and found[n - 1].0 == id {
                 found[n - 1].1.push(a)
             } else {
-                found.push((s.id, [a]))
+                found.push((id, [a]))
             }
+        }
+        for k in 0usize..lanes {
+            self.ahead_lanes[k].searches.clear()
         }
         if let es = mut self.entities[d] {
             es.list.give_paths_ahead(found)
