@@ -1297,7 +1297,8 @@ CALCITE_V1_IMPORT("block_get") int32_t calcite_v1_block_get(uint64_t ctx, uint64
  * for another world or a position outside the calling region, `bad_argument` for a position above
  * or below the world, a state that isn't one or an unknown flag, `not_found` where its chunk isn't
  * fully loaded, `budget_exceeded` past 32,768 blocks in one call, its services' included, and
- * `wrong_phase` in a `mob_ai` or `combat` call or a permission provider's call. (ID 59)
+ * `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call or a permission provider's call. (ID
+ * 59)
  */
 CALCITE_V1_IMPORT("block_set") int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
 /* Every block state in a box, in one call, each block as `block_get` reads it. A box holds at most

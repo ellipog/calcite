@@ -365,7 +365,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 每个操作运行该方块的链：先是它的包装，`priority` 最高者在前，其次是先加载的插件；然后是一个替换，按[谁胜出](#who-wins)所述选出；最后是原版。`plugins/overrides.toml` 中的 `[block_rules]` 为某个方块指定替换，如 `"minecraft:redstone_lamp" = "steady"`。一层最多可以调用它的部件的 `call_next` 和 `call_vanilla` 各一次。原版的回答总是 `vanilla`，原版的代码在链返回后运行，因此把每个操作都传下去的链不会改变任何东西。一个游戏刻运行的是在它开始时已启用的插件的声明。
 
-操作在更新中途于服务器线程上运行，并且只读取：会改变内容的函数返回 `wrong_phase`，`service_call` 和 `event_fire` 返回 `denied`。宿主尚未提供方块写入，它们返回 `unsupported`。方块读取是实时的，即更新发生时世界的样子。`random_u64` 从插件自己的随机流取值，与原版的随机数分开，因此录制会以相同方式重放。
+操作在更新中途于服务器线程上运行，并且只读取：会改变内容的函数返回 `wrong_phase`，`service_call` 和 `event_fire` 返回 `denied`。方块读取是实时的，即更新发生时世界的样子。`random_u64` 从插件自己的随机流取值，与原版的随机数分开，因此录制会以相同方式重放。
 
 调用出错、超时、返回错误或回答超出范围时，这次更新使用原版的回答。超出范围指：回答不是 `BlockRuleAnswer`、动作未知，或为 `set` 但状态是服务器没有的。
 
