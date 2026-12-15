@@ -1787,6 +1787,7 @@ pub struct Level {
     lighting: bool = false
     light_to: Sender<Deque<LightAsk>>? = none
     light_back: Receiver<LightDone>? = none
+    light_pending: LightThread? = none
     light_here: LightService? = none
     light_asks: Deque<LightAsk>? = none
     light_eager: bool = false
@@ -3532,7 +3533,7 @@ impl Level {
                 let asks = Receiver<Deque<LightAsk>>()
                 let back = Receiver<LightDone>()
                 self.light_to = some(asks.sender())
-                _ = unsafe { Thread.spawn(LightThread { setup: setup, asks: asks, back: back.sender(), waker: j.poll_waker() }) }
+                self.light_pending = some(LightThread { setup: setup, asks: asks, back: back.sender(), waker: j.poll_waker() })
                 self.light_back = some(back)
             } else {
                 self.light_here = some(setup.service(0))
@@ -9085,6 +9086,12 @@ impl Level {
         }
     }
 
+    /// Drops the cached block/fluid environment when the level is completely empty at idle;
+    /// `give_env` restores it before the next chunk ticks.
+    pub fn clear_env(mut self) {
+        self.env = none
+    }
+
     /// The items and orbs dropped since this was last asked, in the order they were popped
     /// (CAL-153, CAL-154).
     pub fn take_dropped(mut self) -> List<Dropped> {
@@ -13020,11 +13027,25 @@ impl Level {
         if not self.packets.contains(key) or self.packets[key].version != version or self.packets[key].body != none {
             return
         }
-        self.packets[key].body = some(Shared(frame_body))
+        var compact = frame_body
+        if compact.capacity() > compact.len() + 1024usize {
+            var exact = List<u8>()
+            exact.reserve(compact.len())
+            exact.extend(compact)
+            compact = exact
+        }
+        self.packets[key].body = some(Shared(compact))
         self.packets[key].threshold = threshold
         if not whole {
             self.packets[key].packet = none
             self.packets[key].pending = none
+        }
+    }
+
+    /// Releases cached shared chunk packets once no player in this dimension is waiting for them.
+    pub fn clear_packets(mut self) {
+        if not self.packets.is_empty() {
+            self.packets = OpenHashMap<i64, Kept>()
         }
     }
 
@@ -18285,6 +18306,9 @@ impl Level {
         var to = self.light_to.take() else return
         if let asks = self.light_asks.take() {
             if not asks.is_empty() {
+                if let pending = self.light_pending.take() {
+                    _ = unsafe { Thread.spawn(pending) }
+                }
                 to.send(asks)
             }
         }
