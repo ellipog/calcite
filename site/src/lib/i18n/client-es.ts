@@ -1,6 +1,18 @@
 import type { ClientDict } from './client-en';
 
 export const CLIENT_ES: ClientDict = {
+	profilePlugins: {
+		plugin: 'Plugin',
+		time: 'Tiempo de plugins en los ticks',
+		share: 'Proporción del trabajo de los ticks',
+		handler: 'Manejador',
+		total: 'Total',
+		calls: 'Llamadas',
+		selfTime: 'Tiempo propio',
+		longestCall: 'Llamada más larga',
+		budgetHits: 'Excesos de presupuesto',
+		faults: 'Fallos',
+	},
 	tools: {
 		plan: 'Tiempo de pregeneración', radius: 'Radio del cuadrado en bloques', estimate: 'Estimación basada en las mediciones seleccionadas. El disco, el terreno y los jugadores conectados pueden cambiar el resultado.',
 		search: 'Buscar redstone, proxies, locate…', tests: 'Escenarios de prueba', differences: 'Diferencias', empty: 'Sin resultados. Esto no significa que la función no sea compatible.',
@@ -144,6 +156,10 @@ export const CLIENT_ES: ClientDict = {
 		reqMac: 'macOS 11 o posterior, en Apple Silicon.',
 		reqLinuxGlibc: 'Linux en {arch}, con glibc {glibc} o posterior, libcurl y certificados CA.',
 		reqLinuxNoGlibc: 'Linux en {arch}, con libcurl y certificados CA.',
+		cpuStandard: 'Compilación estándar: requiere AVX2 (x86-64-v3). Para un procesador más antiguo, elige la compilación Legacy.',
+		cpuLegacy: 'Compilación Legacy: para procesadores sin AVX2 (x86-64-v2). Las actualizaciones siguen en compilaciones Legacy.',
+		legacyUnavailable: 'Esta versión no publicó una compilación Legacy.',
+		legacyUnavailableTag: '(no está en esta versión)',
 		recentBuilds: 'Compilaciones recientes',
 		releaseNotes: 'Lanzamiento en GitHub',
 		compareDiff: 'cambios',

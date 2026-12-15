@@ -1,0 +1,308 @@
+module test.directory_webhooks
+
+// The directory's webhooks (CAL-1955): which destinations are taken, the secret shown once and
+// rotated, signed attempts, the retry schedule and Retry, pausing and deleting, and pruning.
+
+import directory.webhooks.{ATTEMPTS_MAX, Attempt, Delivery, EventKind, HOOKS_MAX, HookProblem, KEPT_SECONDS, NAME_MAX, Saved, URL_MAX, WebhookDb, event_kinds, project_data, review_data, signature, url_ok}
+import plugin.directory_canonical.{parse_strict}
+import plugin.directory_handover.{Owner}
+import plugin.directory_review.{Decision, Review}
+import server.i18n.{Locale}
+import std.bytes.{from_hex}
+import std.env.{os}
+import std.fs.{metadata, remove_dir_all, set_mode, temp_dir}
+import std.hash.{hmac_sha256}
+import std.json.{Json}
+
+const NOW: i64 = 1797206400
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn says(got: String, want: str, what: String) {
+    check(not got.is_empty() and got.contains(want), "{what}: got `{got}`, wanted `{want}`")
+}
+
+fn alice() -> Owner {
+    return Owner { provider: String("github"), account: String("583231") }
+}
+
+fn review() -> Review {
+    return Review { id: String("sample"), version: String("1.0.0"), sha256: "ab".repeat(32), decision: Decision.Pending }
+}
+
+// Saves a webhook that must be taken, and gives its ID and secret.
+fn added(db: WebhookDb, name: str, events: List<EventKind>) -> (i64, String) {
+    return match db.add(String(name), "https://hooks.example.org/{name}", events, NOW)! {
+        Saved.Added(h, secret) => (h.id, secret),
+        Saved.Refused(p) => panic("{name}: {p.describe(Locale.En)}"),
+    }
+}
+
+fn refused(db: WebhookDb, name: String, url: String, events: List<EventKind>) -> HookProblem? {
+    return match db.add(name, url, events, NOW)! {
+        Saved.Added(_, _) => none,
+        Saved.Refused(p) => some(p),
+    }
+}
+
+fn delivery(db: WebhookDb, hook: i64, event: String) -> Delivery {
+    for d in db.deliveries(100)! {
+        if d.hook == hook and d.event == event {
+            return d.copy()
+        }
+    }
+    panic("no delivery of {event} to {hook}")
+}
+
+// Destinations are https URLs whose host is a public name or address.
+fn destinations() {
+    for good in [
+        "https://hooks.example.org/notify",
+        "https://hooks.example.org:8443/a/b?c=d&e=f",
+        "https://HOOKS.Example.ORG./",
+        "https://xn--bcher-kva.example.com/",
+        "https://8.8.8.8/hook",
+        "https://[2606:4700:4700::1111]/hook",
+    ] {
+        check(url_ok(String(good)), "takes {good}")
+    }
+    let long = "https://hooks.example.org/{"a".repeat(URL_MAX)}"
+    check(not url_ok(long), "a URL over {URL_MAX} bytes")
+    for bad in [
+        "http://hooks.example.org/",
+        "ftp://hooks.example.org/",
+        "hooks.example.org/notify",
+        "https://user@hooks.example.org/",
+        "https://user:pass@hooks.example.org/",
+        "https://hooks.example.org/#part",
+        "https://hooks.example.org/a b",
+        "https://hooks.example.org\\@8.8.8.8/",
+        "https://localhost/",
+        "https://LOCALHOST./",
+        "https://api.localhost/",
+        "https://printer.local/",
+        "https://router/",
+        "https://db.internal/",
+        "https://nas.home.arpa/",
+        "https://-bad.example.org/",
+        "https://bad..example.org/",
+        "https://127.0.0.1/",
+        "https://127.1/",
+        "https://2130706433/",
+        "https://0x7f000001/",
+        "https://0.0.0.0/",
+        "https://10.1.2.3/",
+        "https://100.64.0.1/",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://172.16.0.1/",
+        "https://172.31.255.255/",
+        "https://192.168.1.1/",
+        "https://192.0.2.1/",
+        "https://198.18.0.1/",
+        "https://224.0.0.1/",
+        "https://255.255.255.255/",
+        "https://[::1]/",
+        "https://[::]/",
+        "https://[fe80::1]/",
+        "https://[fd00::1]/",
+        "https://[ff02::1]/",
+        "https://[::ffff:127.0.0.1]/",
+        "https://[::ffff:8.8.8.8]/",
+        "https://[64:ff9b::7f00:1]/",
+        "https://[2002:7f00:1::]/",
+        "https://[2001:db8::1]/",
+        "https://[2001::1]/",
+        "https://[::7f00:1]/",
+        "https://[4000::1]/",
+    ] {
+        check(not url_ok(String(bad)), "refuses {bad}")
+    }
+    check(url_ok(String("https://172.32.0.1/")) and url_ok(String("https://100.128.0.1/")), "the addresses just past private ranges")
+}
+
+// A webhook is saved with a new secret, shown once; the list never gives it, and rotating gives
+// a new one.
+fn saving() {
+    let dir = temp_dir()!
+    let path = "{dir}/webhooks.sqlite"
+    let db = WebhookDb.open(path.copy())!
+    if os() != "windows" {
+        check((metadata(path.copy())!.mode & 0o777) == 0o600, "only its owner reads the database")
+    }
+    let every = event_kinds()
+    check(every.len() == 7 and every[0].name() == "project.created" and every[6].name() == "review.rejected", "seven kinds")
+    for k in every {
+        check(EventKind.named(String(k.name())) == some(k), "{k.name()} reads back")
+    }
+    check(EventKind.named(String("review.Approved")) == none, "kinds are named exactly")
+
+    let (id, secret) = added(db, "releases", [EventKind.ReleaseCreated, EventKind.ReleaseUpdated].to_list())
+    check(secret.len() == 64 and from_hex(secret.copy()) != none, "a 64-digit hex secret")
+    let hooks = db.hooks()!
+    check(hooks.len() == 1 and hooks[0].id == id and hooks[0].name == "releases" and not hooks[0].paused, "the webhook")
+    check(hooks[0].events == [EventKind.ReleaseCreated, EventKind.ReleaseUpdated].to_list(), "its events")
+    let (_, other) = added(db, "reviews", [EventKind.ReviewRequested].to_list())
+    check(other != secret, "each webhook has its own secret")
+    let rotated = db.rotate(id)! ?? panic("rotate")
+    check(rotated != secret and rotated.len() == 64, "a new secret")
+    check(db.rotate(999)! == none, "no secret for a webhook that isn't there")
+
+    let names = [String(""), String("   "), "x".repeat(NAME_MAX + 1)].to_list()
+    for name in names {
+        check(refused(db, name.copy(), String("https://hooks.example.org/"), event_kinds()) == some(HookProblem.Name), "the name `{name}`")
+    }
+    check(refused(db, "é".repeat(NAME_MAX), String("https://hooks.example.org/"), event_kinds()) == none, "a name of {NAME_MAX} characters")
+    check(refused(db, String("local"), String("https://localhost/"), event_kinds()) == some(HookProblem.Url), "a local destination")
+    check(refused(db, String("none"), String("https://hooks.example.org/"), List<EventKind>()) == some(HookProblem.Events), "no events")
+    var count = db.hooks()!.len()
+    while count < HOOKS_MAX {
+        _ = added(db, "more", [EventKind.ProjectCreated].to_list())
+        count += 1
+    }
+    check(refused(db, String("one more"), String("https://hooks.example.org/"), event_kinds()) == some(HookProblem.TooMany), "at most {HOOKS_MAX}")
+    says(HookProblem.TooMany.describe(Locale.Zh), "20", "too many, in Chinese")
+    says(HookProblem.Url.describe(Locale.Ja), "https://", "the destination, in Japanese")
+    db.close()!
+    if os() != "windows" {
+        // One restored from a copy others could read is narrowed again when it opens.
+        set_mode(path.copy(), 0o644)!
+        let again = WebhookDb.open(path.copy())!
+        check((metadata(path.copy())!.mode & 0o777) == 0o600, "narrowed again when it opens")
+        check(again.hooks()!.len() == HOOKS_MAX, "and its webhooks kept")
+        again.close()!
+    }
+    remove_dir_all(dir)!
+}
+
+fn verify(a: Attempt, secret: String) {
+    check(a.signature == signature(secret.copy(), a.event.copy(), a.timestamp, a.body.copy()), "the signature")
+    let mac = hmac_sha256(secret.to_bytes(), "{a.event}.{a.timestamp}.{a.body}".to_bytes())
+    check(a.signature.starts_with("v1=") and from_hex(a.signature[3..].copy()) == some(mac), "the signature is v1= and the HMAC in hex")
+    var named = 0
+    for hd in a.headers() {
+        if hd.name == "Calcite-Webhook-Id" and hd.value == a.event { named += 1 }
+        if hd.name == "Calcite-Webhook-Timestamp" and hd.value == "{a.timestamp}" { named += 1 }
+        if hd.name == "Calcite-Webhook-Signature" and hd.value == a.signature { named += 1 }
+        if hd.name == "Content-Type" and hd.value == "application/json" { named += 1 }
+    }
+    check(named == 4, "the attempt's headers")
+}
+
+// Events go to the webhooks that are sent their kind, signed, and are tried again on the
+// schedule until an answer delivers them or the attempts run out.
+fn delivering() {
+    let dir = temp_dir()!
+    let db = WebhookDb.open("{dir}/webhooks.sqlite")!
+    let (reviews, secret) = added(db, "reviews", [EventKind.ReviewRequested, EventKind.ReviewApproved].to_list())
+    let (projects, _) = added(db, "projects", [EventKind.ProjectCreated].to_list())
+    check(db.next_due()! == none and db.take_due(NOW, 10)!.is_empty(), "nothing to send")
+
+    let event = db.emit(EventKind.ReviewRequested, review_data(review(), alice()), NOW)!
+    check(event.starts_with("evt_") and event.len() == 36, "an event ID: {event}")
+    check(db.next_due()! == some(NOW), "due at once")
+    let first = db.take_due(NOW, 10)!
+    check(first.len() == 1 and first[0].hook == reviews and first[0].event == event and first[0].url == "https://hooks.example.org/reviews", "one attempt, to the webhook sent reviews")
+    verify(first[0], secret.copy())
+    let body = parse_strict(first[0].body.copy())!
+    check((body.get(String("id")) ?? Json.Null).as_str() == some(event.copy()), "the body's event ID")
+    check((body.get(String("type")) ?? Json.Null).as_str() == some(String("review.requested")), "the body's type")
+    check(body.get(String("created")) == some(Json.Int(NOW)), "the body's time")
+    let data = body.get(String("data")) ?? Json.Null
+    check((data.get(String("plugin")) ?? Json.Null).as_str() == some(String("sample")) and (data.get(String("publisher")) ?? Json.Null).as_str() == some(String("github:583231")), "the body's data")
+    check(db.take_due(NOW + 59, 10)!.is_empty(), "an attempt that's out isn't given again")
+
+    // Failed attempts wait 1, 5, 30, 120 and 360 minutes.
+    var at = NOW
+    let waits: List<i64> = [60i64, 300i64, 1800i64, 7200i64, 21600i64].to_list()
+    var n: usize = 0
+    for wait in waits {
+        db.finish(reviews, event.copy(), if n % 2 == 0 { some(500u32) } else { none }, at)!
+        let d = delivery(db, reviews, event.copy())
+        check(d.due == some(at + wait) and not d.retryable(), "attempt {n + 1} failed: next after {wait}s")
+        check(d.status == some(if n % 2 == 0 { 500 } else { 0 }), "its status")
+        check(db.take_due(at + wait - 1, 10)!.is_empty(), "not before")
+        at += wait
+        let again = db.take_due(at, 10)!
+        check(again.len() == 1 and again[0].timestamp == at, "tried again at {at}")
+        verify(again[0], secret.copy())
+        n += 1
+    }
+    db.finish(reviews, event.copy(), some(404u32), at)!
+    let spent = delivery(db, reviews, event.copy())
+    check(spent.attempts == ATTEMPTS_MAX and spent.due == none and spent.status == some(404) and spent.retryable(), "after {ATTEMPTS_MAX} attempts it waits for a Retry")
+    check(db.next_due()! == none, "nothing is due")
+    check(not db.retry(projects, event.copy(), at)!, "no Retry of a delivery that isn't there")
+    check(db.retry(reviews, event.copy(), at + 10)!, "Retry")
+    check(not db.retry(reviews, event.copy(), at + 10)!, "a second Retry while it's due")
+    let retried = db.take_due(at + 10, 10)!
+    check(retried.len() == 1, "Retry makes one more attempt")
+    db.finish(reviews, event.copy(), some(204u32), at + 11)!
+    let done = delivery(db, reviews, event.copy())
+    check(done.attempts == ATTEMPTS_MAX + 1 and done.status == some(204) and done.due == none and not done.retryable(), "delivered")
+    check(not db.retry(reviews, event.copy(), at + 12)!, "no Retry of a delivered one")
+
+    // An attempt the service stopped during is made again once its lease is out.
+    let next = db.emit(EventKind.ProjectCreated, project_data(String("sample"), alice(), none), NOW + 100)!
+    check(db.take_due(NOW + 100, 10)!.len() == 1, "the project event")
+    let resent = db.take_due(NOW + 160, 10)!
+    check(resent.len() == 1 and resent[0].hook == projects and delivery(db, projects, next.copy()).attempts == 2, "made again after an attempt that never finished")
+    db.finish(projects, next.copy(), some(200u32), NOW + 161)!
+
+    // A paused webhook's deliveries wait; Delete drops them.
+    check(db.set_paused(reviews, true)! and not db.set_paused(999, true)!, "pause")
+    let held = db.emit(EventKind.ReviewApproved, review_data(review(), alice()), NOW + 200)!
+    check(db.take_due(NOW + 200, 10)!.is_empty() and db.next_due()! == none, "nothing goes to a paused webhook")
+    check(delivery(db, reviews, held.copy()).due == some(NOW + 200), "its delivery is kept")
+    check(db.set_paused(reviews, false)!, "resume")
+    check(db.next_due()! == some(NOW + 200), "it's due again")
+    let rotated = db.rotate(reviews)! ?? panic("rotate")
+    let resumed = db.take_due(NOW + 300, 10)!
+    check(resumed.len() == 1 and resumed[0].event == held, "sent once it's resumed")
+    verify(resumed[0], rotated)
+    check(db.delete(reviews)! and not db.delete(reviews)!, "delete")
+    for d in db.deliveries(100)! {
+        check(d.hook != reviews, "a deleted webhook's deliveries are dropped")
+    }
+    check(db.next_due()! == none, "its retries are dropped")
+    check(db.emit(EventKind.ReviewRequested, review_data(review(), alice()), NOW + 400)!.starts_with("evt_") and db.take_due(NOW + 400, 10)!.is_empty(), "no webhook is sent reviews now")
+
+    let events = db.events(10)!
+    check(events.len() == 4 and events[0].kind == EventKind.ReviewRequested and events[3].id == event, "every event, newest first")
+    db.close()!
+    remove_dir_all(dir)!
+}
+
+// Events and finished deliveries go after 30 days; ones still due stay.
+fn pruning() {
+    let dir = temp_dir()!
+    let db = WebhookDb.open("{dir}/webhooks.sqlite")!
+    let (hook, _) = added(db, "projects", [EventKind.ProjectCreated].to_list())
+    let sent = db.emit(EventKind.ProjectCreated, project_data(String("a"), alice(), none), NOW)!
+    _ = db.take_due(NOW, 10)!
+    db.finish(hook, sent.copy(), some(200u32), NOW)!
+    let waiting = db.emit(EventKind.ProjectCreated, project_data(String("b"), alice(), none), NOW)!
+    db.prune(NOW + KEPT_SECONDS)!
+    check(db.events(10)!.len() == 2, "nothing goes before 30 days")
+    db.prune(NOW + KEPT_SECONDS + 1)!
+    let left = db.events(10)!
+    check(left.len() == 1 and left[0].id == waiting, "a delivered event goes; one still due stays")
+    check(db.deliveries(10)!.len() == 1, "and so do their deliveries")
+    db.close()!
+    // It opens again as it was.
+    let again = WebhookDb.open("{dir}/webhooks.sqlite")!
+    check(again.hooks()!.len() == 1 and again.events(10)!.len() == 1, "kept across opens")
+    again.close()!
+    remove_dir_all(dir)!
+}
+
+pub fn main() {
+    destinations()
+    saving()
+    delivering()
+    pruning()
+    println("ok")
+}

@@ -242,7 +242,7 @@ export function Setup({
 			<Button busy={busy} disabled={busy || unavailable} onClick={() => build(target)}>
 				{tpl(sd.preview.configured, { label: current.label })}
 			</Button>
-			{unavailable && <p className="font-mono text-xs text-soft">{dl.publishedNextNightly}</p>}
+			{unavailable && <p className="font-mono text-xs text-soft">{current.cpu === 'legacy' ? dl.legacyUnavailable : dl.publishedNextNightly}</p>}
 		</div>
 	);
 

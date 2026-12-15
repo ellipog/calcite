@@ -11,7 +11,7 @@ Entities by handle, and entity snapshots in bulk.
 
 ## entity_snapshot
 
-An entity's position, motion, health and flags. Players are served everywhere. Mobs are served in `mob_ai` calls: the acting mob as it is now, others as they were when the tick's `sense` calls began. A mob's handle outside them returns `unsupported`.
+An entity's position, motion, health and flags. Players are served everywhere. Mobs are served in `mob_ai` calls: the acting mob as it is now, others as they were when the tick's `sense` calls began; and in `combat` calls, as the `combat` provider says. A mob's handle outside those returns `unsupported`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -29,7 +29,7 @@ Result: [`layout:EntitySnapshot`](types.md#entitysnapshot). The snapshot.
 
 ## entity_spawn
 
-Spawns an entity, as `/summon` does.
+Spawns an entity, as `/summon` does, once the call returns. It takes its ID and UUID in the call, in the order `/summon` would, and an ender dragon's parts take the next ones; a mount or rider `/summon` adds with it, such as a spider jockey's, takes its own after the call's other spawns. Only in a command's call: elsewhere it returns `wrong_phase`. Returns `out_of_region` for another world or a position outside the calling region, `wrong_scope` in a global command's call, and `denied` for a type that can't be summoned or, on peaceful, one `/summon` refuses there. A call that faults spawns nothing.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -42,7 +42,7 @@ int32_t calcite_v1_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, con
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The world. |
-| `kind` | [`handle:registry_entry`](README.md#handles) | The entity type. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | The entity type, vanilla or custom, one that can be summoned. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Where, in this region. |
 | `nbt` | `bytes` | Extra entity NBT, or empty. |
 
@@ -87,7 +87,7 @@ Returns 0 on success.
 
 ## entity_set_velocity
 
-Sets an entity's velocity. Served in `mob_ai`'s `act` for the acting mob, applied with its other orders before it moves. Returns `wrong_phase` in `sense`, `denied` for another entity and `unsupported` elsewhere.
+Sets an entity's velocity. Served in `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`, for the acting mob, applied with its other orders before it moves. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, `denied` for another entity and `unsupported` elsewhere.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -106,7 +106,7 @@ Returns 0 on success.
 
 ## entity_damage
 
-Damages an entity, running vanilla's damage rules and any combat provider. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns, as `/damage` deals it. No player is credited with the damage, so an attacker that is a player, or a tame animal or horse with an owner, returns `bad_argument`. A mob a player hurt in the last 100 ticks still counts as that player's kill, as with `/damage` in vanilla. Returns `wrong_phase` in `sense`, `denied` for another entity and `unsupported` elsewhere.
+Damages an entity, running vanilla's damage rules and any combat provider. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns, as `/damage` deals it. No player is credited with the damage, so an attacker that is a player, or a tame animal or horse with an owner, returns `bad_argument`. A mob a player hurt in the last 100 ticks still counts as that player's kill, as with `/damage` in vanilla. Returns `wrong_phase` in `sense` and in `goal`, `denied` for another entity and `unsupported` elsewhere.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -127,7 +127,7 @@ Returns 0 on success.
 
 ## entity_heal
 
-Heals a living entity, capped at its maximum health. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns. Returns `wrong_phase` in `sense`, `denied` for another entity and `unsupported` elsewhere.
+Heals a living entity, capped at its maximum health. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns. Returns `wrong_phase` in `sense` and in `goal`, `denied` for another entity and `unsupported` elsewhere.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -146,7 +146,7 @@ Returns 0 on success.
 
 ## entity_add_effect
 
-Gives a living entity a mob effect. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns, as `/effect give` gives it. Returns `wrong_phase` in `sense`, `denied` for another entity and `unsupported` elsewhere.
+Gives a living entity a mob effect. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns, as `/effect give` gives it. Returns `wrong_phase` in `sense` and in `goal`, `denied` for another entity and `unsupported` elsewhere.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -205,7 +205,7 @@ Returns 0 on success.
 
 ## entities_in_box
 
-Snapshots of every entity whose position is in a box, in one call. Served in `mob_ai` calls: players first, then mobs in tick order, as they were when the tick's `sense` calls began. Elsewhere it returns `unsupported`.
+Snapshots of every entity whose position is in a box, in one call. Served in `mob_ai` calls: players first, then mobs in tick order, as they were before any entity moved this tick, when the `sense` calls began; and in `combat` calls, as the `combat` provider says. Elsewhere it returns `unsupported`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -224,7 +224,7 @@ Result: [`layouts:EntitySnapshot`](types.md#entitysnapshot). One snapshot per en
 
 ## mob_navigate
 
-Orders the acting mob in `mob_ai`'s `act` to walk to a point, as a goal's `moveTo` does: its navigation finds the path and moves it. Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
+Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to walk to a point, as a goal's `moveTo` does: its navigation finds the path and moves it. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -244,7 +244,7 @@ Returns 0 on success.
 
 ## mob_stop
 
-Orders the acting mob in `mob_ai`'s `act` to drop its path. Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
+Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to drop its path. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -262,7 +262,7 @@ Returns 0 on success.
 
 ## mob_look_at
 
-Orders the acting mob in `mob_ai`'s `act` to turn its head toward a point at its usual speed. Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
+Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to turn its head toward a point at its usual speed. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -281,7 +281,7 @@ Returns 0 on success.
 
 ## mob_set_target
 
-Orders the acting mob in `mob_ai`'s `act` to take up a target, as a target goal does, or to drop the one it has. A target it can't attack leaves it with none: a dead entity, a player in creative or spectator mode, a ghast, one an iron golem won't attack, or a tame mob's owner. A mob with an owner takes up only what a tame wolf would for its owner: not its owner, a creeper, a ghast, a tame wolf with the same owner, any other tame animal or tamed horse, or a player its owner can't harm, and no player while its owner is offline. A target it may not take still returns `ok`, and leaves it with no target. A creeper ordered to take a goat keeps the target it had, as in vanilla. Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
+Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to take up a target, as a target goal does, or to drop the one it has. A target it can't attack leaves it with none: a dead entity, a player in creative or spectator mode, a ghast, one an iron golem won't attack, or a tame mob's owner. A mob with an owner takes up only what a tame wolf would for its owner: not its owner, a creeper, a ghast, a tame wolf with the same owner, any other tame animal or tamed horse, or a player its owner can't harm, and no player while its owner is offline. A target it may not take still returns `ok`, and leaves it with no target. A creeper ordered to take a goat keeps the target it had, as in vanilla. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -300,7 +300,7 @@ Returns 0 on success.
 
 ## mob_attack
 
-Orders the acting mob in `mob_ai`'s `act` to hit an entity, as a melee goal does: when it thinks, if the entity is within its reach and in its sight, it swings and deals its attack. An entity `mob_set_target` would leave it without, such as a dead one or a player in creative mode, isn't hit, nor is one out of reach or sight, and the call still returns `ok`. Nothing paces the hits, so the plugin sets the cooldown. A mob with an owner hits only what `mob_set_target` would let it take up, and a tame wolf whose type a plugin claims gives its owner nothing for what it deals. A mob with an attack damage but no melee attack in vanilla, such as a guardian, an evoker, an illusioner, a witch, a wither, a parrot or a rabbit, strikes for that damage, and a slime or magma cube for its size; a creeper swings and deals nothing. Returns `unsupported` for a mob whose type has no attack damage, such as a cow or a horse, and for a tiny slime, which hurts nothing, `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
+Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to hit an entity, as a melee goal does: when it thinks, if the entity is within its reach and in its sight, it swings and deals its attack. An entity `mob_set_target` would leave it without, such as a dead one or a player in creative mode, isn't hit, nor is one out of reach or sight, and the call still returns `ok`. Nothing paces the hits, so the plugin sets the cooldown. A mob with an owner hits only what `mob_set_target` would let it take up, and a tame wolf whose type a plugin claims gives its owner nothing for what it deals. A mob with an attack damage but no melee attack in vanilla, such as a guardian, an evoker, an illusioner, a witch, a wither, a parrot or a rabbit, strikes for that damage, and a slime or magma cube for its size; a creeper swings and deals nothing. Returns `unsupported` for a mob whose type has no attack damage, such as a cow or a horse, and for a tiny slime, which hurts nothing, `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -319,7 +319,7 @@ Returns 0 on success.
 
 ## entity_remove_effect
 
-Takes a mob effect off a living entity. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns. Returns `wrong_phase` in `sense`, `denied` for another entity and `unsupported` elsewhere.
+Takes a mob effect off a living entity. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns. Returns `wrong_phase` in `sense` and in `goal`, `denied` for another entity and `unsupported` elsewhere.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

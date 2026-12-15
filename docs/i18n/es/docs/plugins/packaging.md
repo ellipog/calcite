@@ -5,6 +5,12 @@ description: Cómo crear, comprobar e instalar un archivo .calcite a partir de u
 
 # Empaquetar un plugin nativo
 
+## Publicar mediante MCP
+
+Emite una clave de creador desde una cuenta con sesión iniciada en el directorio. Los clientes HTTP la envían como token Bearer a `POST /mcp`. Para stdio, compila el agente con `calx build src/directory/agent.calx -o build/directory-agent`. Configura la URL completa, la ruta absoluta de la clave y la ruta absoluta de un directorio de paquetes dedicado y de confianza. Usa HTTPS salvo en conexiones de bucle local.
+
+Crea un borrador privado con `create_project` y consulta su revisión actual con `get_project` antes de editarlo o subir un archivo. Usa `upload_release` con un archivo en Base64 o `upload_file` en stdio con el nombre de un archivo `.calcite`. El borrador no reserva el ID del plugin ni modifica la ficha firmada.
+
 Fuera de `plugins/`, coloca en una misma carpeta el plugin de Calx ya compilado para Linux x86-64 (`libhello.so`) y su `plugin.toml` en UTF-8. Este es el manifiesto del ejemplo. Conserva el ID, la versión, la versión de la API, las dependencias y las capacidades de tu plugin.
 
 ```toml
@@ -101,7 +107,7 @@ El directorio de plugins solo acepta archivos con la forma que escribe `--pack-p
 
 Con el servidor detenido, copia solo `package.calcite` a `plugins/hello.calcite` en la carpeta del servidor. No lo descomprimas. Deja fuera de `plugins/` las bibliotecas sueltas, las carpetas de código fuente y los paquetes anteriores con el mismo ID para evitar duplicados.
 
-Si Calcite rechaza la biblioteca precompilada, busca el ID del manifiesto en [calcite.properties](../guide/configuration.md). `trusted-source-plugins` permite compilar localmente con `--safe-only` si la compilación desde el código fuente está activada. No autoriza bibliotecas precompiladas, ni siquiera con `--dev`.
+Si Calcite rechaza la biblioteca precompilada, busca el ID del manifiesto en [calcite.properties](../guide/configuration.md). `trusted-source-plugins` permite compilar localmente con `--safe-only` si la compilación desde el código fuente está activada. No autoriza bibliotecas precompiladas, ni siquiera con `--dev`. Un paquete que también tenga `plugin.wasm` puede ejecutarlo en su lugar, sin confianza, si `wasm-plugins` nombra su ID.
 
 El código nativo puede ejecutarse al abrir la biblioteca. `trusted-plugins` concede todas las capacidades solicitadas salvo `session_op` y confía en el ID, no en un archivo concreto. Solo si confías en este binario, añade su ID a la lista separada por comas (`trusted-plugins=hello` si estaba vacía). Verifica cada nueva copia antes de reiniciar. Comprueba en el registro de inicio que `hello` se haya cargado con el entorno de ejecución nativo.
 

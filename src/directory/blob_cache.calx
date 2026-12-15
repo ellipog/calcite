@@ -8,8 +8,10 @@
 ///
 /// The folder is the cache's alone, and one process at a time has it open:
 ///
-/// - `blobs/<sha256>.calcite` are the entries, and `cache.sqlite` lists each with its size and
-///   when it was last used.
+/// - `blobs/<sha256>.calcite` and `media/<sha256>.<png|jpg>` are the entries, and `cache.sqlite`
+///   lists each with its size and when it was last used, a blob by its SHA-256 and an image by
+///   its file name. An image is checked against its SHA-256 on the way in, and by its length
+///   each time it's served, since it's streamed from its file (CAL-1954).
 /// - An entry is listed before its file is moved into place, and its file is removed before it's
 ///   unlisted. A fill writes to `incoming/`, syncs, then renames into `blobs/`, so a fill that
 ///   stops partway leaves nothing under a blob's name. A fill that fails leaves nothing, and the
@@ -18,7 +20,7 @@
 ///   whose file is gone or has the wrong length, and listed bytes stay within the bound.
 module directory.blob_cache
 
-import directory.blobs.{BlobBackend, BlobError, blob_path, read_checked, temp_suffix, write_whole}
+import directory.blobs.{BlobBackend, BlobError, MediaCopy, MediaOrigin, MediaType, blob_path, media_key, media_path, read_checked, temp_suffix, write_whole}
 import std.bytes.{hex}
 import std.fs.{FileLock, FsError, Kind, kind, list, make_dir_all, metadata, remove_file, try_lock}
 import std.hash.{sha256}
@@ -41,12 +43,17 @@ pub struct CachedBlobs<B> {
 
 // The names the cache makes in its folder. SQLite adds the journal files beside its database.
 fn ours(name: String) -> bool {
-    for n in ["blobs", "incoming", "cache.lock", "cache.sqlite", "cache.sqlite-journal", "cache.sqlite-wal", "cache.sqlite-shm"] {
+    for n in ["blobs", "media", "incoming", "cache.lock", "cache.sqlite", "cache.sqlite-journal", "cache.sqlite-wal", "cache.sqlite-shm"] {
         if name == n {
             return true
         }
     }
     return false
+}
+
+// Whether `key` names a blob or an image.
+fn entry_key(key: String) -> bool {
+    return blob_path(key.copy()) != none or media_key(key) != none
 }
 
 fn open_index(path: String) -> Database ! BlobError {
@@ -104,7 +111,7 @@ impl<B: BlobBackend> CachedBlobs<B> {
     }
 
     fn prepare(root: String, max_bytes: u64, origin: own B, lock: own FileLock) -> CachedBlobs<B> ! BlobError {
-        for name in ["blobs", "incoming"] {
+        for name in ["blobs", "media", "incoming"] {
             let dir = "{root}/{name}"
             if let err(e) = make_dir_all(dir.copy()) {
                 if let err(_) = lock.release() {}
@@ -153,8 +160,9 @@ impl<B: BlobBackend> CachedBlobs<B> {
         return try self.db.query_one("SELECT 1 FROM entries WHERE sha256=?", [Value.Text(digest.copy())]) != none
     }
 
-    fn file(self, digest: String) -> String {
-        return "{self.root}/blobs/{digest}.calcite"
+    // The file of the entry `key`: a blob's SHA-256, or an image's file name.
+    fn file(self, key: String) -> String {
+        return if key.contains(".") { "{self.root}/media/{key}" } else { "{self.root}/blobs/{key}.calcite" }
     }
 
     // After a stop partway: nothing in incoming/ is a blob, an entry whose file is gone or has
@@ -170,35 +178,40 @@ impl<B: BlobBackend> CachedBlobs<B> {
         for row in try self.db.query("SELECT sha256,size FROM entries") {
             let digest = row[0].as_text() else fail BlobError.NotACache
             let size = row[1].as_int() else fail BlobError.NotACache
-            let name = blob_path(digest) else {
+            if not entry_key(digest.copy()) {
                 _ = try self.db.execute("DELETE FROM entries WHERE sha256=?", [Value.Text(digest.copy())])
                 continue
             }
-            let path = "{self.root}/{name}"
-            let whole = if try kind(path.copy()) == some(Kind.File) {
-                (try metadata(path.copy())).size == u64.wrap(size)
-            } else {
-                false
-            }
-            if not whole {
+            if not try self.whole(digest.copy(), size) {
                 try self.evict(digest)
             }
         }
         // A power cut can lose a row whose file was already moved into place.
-        let blobs = "{self.root}/blobs"
-        for name in try list(blobs.copy()) {
-            let path = "{blobs}/{name}"
-            let found = try kind(path.copy()) else continue
-            if found == Kind.Dir {
-                continue
-            }
-            let digest = name.trim_suffix(".calcite").copy()
-            let listed = blob_path(digest.copy()) == some("blobs/{name}") and try self.holds(digest)
-            if not listed {
-                try remove_file(path)
+        for folder in ["blobs", "media"] {
+            let dir = "{self.root}/{folder}"
+            for name in try list(dir.copy()) {
+                let path = "{dir}/{name}"
+                let found = try kind(path.copy()) else continue
+                if found == Kind.Dir {
+                    continue
+                }
+                let key = if folder == "blobs" { name.trim_suffix(".calcite").copy() } else { name.copy() }
+                let named = if folder == "blobs" { blob_path(key.copy()) == some("blobs/{name}") } else { media_key(key.copy()) != none }
+                if not named or not try self.holds(key) {
+                    try remove_file(path)
+                }
             }
         }
         try self.make_room(0)
+    }
+
+    // Whether the entry `key`'s file is there with the `size` it's listed with.
+    fn whole(self, key: String, size: i64) -> bool ! BlobError {
+        let path = self.file(key)
+        if try kind(path.copy()) != some(Kind.File) {
+            return false
+        }
+        return (try metadata(path)).size == u64.wrap(size)
     }
 
     // Removes an entry's file, then unlists it.
@@ -274,5 +287,57 @@ impl<B: BlobBackend> BlobBackend for CachedBlobs<B> {
 
     fn take(self, digest: String, from: String) ! BlobError {
         try self.origin.take(digest, from)
+    }
+}
+
+impl<B: BlobBackend + MediaOrigin> CachedBlobs<B> {
+    /// Where the image can be served from: its entry's file, filled from the origin when it
+    /// isn't listed or its file isn't whole, or its checked bytes when the cache couldn't keep
+    /// them. None when the origin has nothing under its name.
+    pub fn media_copy(self, digest: String, ty: MediaType, limit: u64) -> MediaCopy? ! BlobError {
+        if media_path(digest.copy(), ty) == none {
+            fail BlobError.BadDigest
+        }
+        let key = "{digest}.{ty.ext()}"
+        if let row = try self.db.query_one("SELECT size FROM entries WHERE sha256=?", [Value.Text(key.copy())]) {
+            let size = row[0].as_int() else fail BlobError.NotACache
+            if try self.whole(key.copy(), size) {
+                try self.touch(key.copy())
+                return some(MediaCopy.File(self.file(key)))
+            }
+            try self.evict(key.copy())
+        }
+        let bytes = try self.origin.get_media(digest.copy(), ty, limit) else return none
+        if u64(bytes.len()) > limit {
+            fail BlobError.TooLarge
+        }
+        if hex(sha256(bytes)) != digest {
+            fail BlobError.Mismatch
+        }
+        if let err(_) = self.fill(key.copy(), bytes.copy()) {}
+        if try self.holds(key.copy()) {
+            return some(MediaCopy.File(self.file(key)))
+        }
+        return some(MediaCopy.Bytes(bytes))
+    }
+}
+
+impl<B: BlobBackend + MediaOrigin> MediaOrigin for CachedBlobs<B> {
+    fn get_media(self, digest: String, ty: MediaType, limit: u64) -> List<u8>? ! BlobError {
+        return try self.origin.get_media(digest, ty, limit)
+    }
+
+    fn take_media(self, digest: String, ty: MediaType, from: String) ! BlobError {
+        try self.origin.take_media(digest, ty, from)
+    }
+
+    // The cached copy goes first, so a removal that fails at the origin is tried again from
+    // the start and no copy outlives it here.
+    fn remove_media(self, digest: String, ty: MediaType) ! BlobError {
+        if media_path(digest.copy(), ty) == none {
+            fail BlobError.BadDigest
+        }
+        try self.evict("{digest}.{ty.ext()}")
+        try self.origin.remove_media(digest, ty)
     }
 }

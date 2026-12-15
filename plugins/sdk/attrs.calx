@@ -7,10 +7,12 @@
 // - `@plugin` on a struct whose fields' types are the plugin's parts writes the plugin's exports:
 //   `calcite_v1_on_load` registers each part, and `calcite_v1_on_call` hands each call to the part
 //   it's for.
-// - `@config`, `@save`, `@session`, `@nbt`, `@message`, `@event`, `@item`, `@entity`, `@block` and
-//   `@permission` go on structs; `@command`, `@on`, `@override`, `@every`, `@task`, `@io`,
-//   `@export_service` and `@migrate` on functions. Each attributed declaration is a part, and a
-//   function's part is a struct named after it in UpperCamelCase, `sethome` making `Sethome`.
+// - `@config`, `@save`, `@session`, `@nbt`, `@message`, `@event`, `@item`, `@entity`, `@block`,
+//   `@permission` and `@service_fn` go on structs; `@command`, `@on`, `@override`, `@goal`,
+//   `@every`, `@task`, `@io`, `@export_fn`, `@rpc_method` and `@migrate` on functions; and
+//   `@export_service` on either. Each attributed declaration but a `@service_fn` is a part, and a
+//   function's part is a struct named after it in UpperCamelCase, `sethome` making `Sethome`. An
+//   `@export_fn`'s part is a field of its `@export_service` struct, not of the `@plugin` struct.
 // - On fields: `@was("old")` reads a stored field under an older name, `@derived` keeps a
 //   config field out of its TOML, set by the config's own `derive(mut self)`, and `@range(min, max)`
 //   and `@values("a", "b")` give a `@block` property's values.
@@ -19,7 +21,7 @@
 // struct. The host retains the load result for later calls to match their targets.
 module attrs
 
-import std.meta.{Field, FnDecl, Generated, StructDecl, TypeKind, TypeRef}
+import std.meta.{Decl, Field, FnDecl, Generated, StructDecl, TypeKind, TypeRef}
 import std.nbt.{Tag, parse_snbt}
 
 /// What a `@save` or `@session` record belongs to.
@@ -62,6 +64,12 @@ fn camel(snake: String) -> String {
         up = false
     }
     return String.from_utf8(out) ?? snake.copy()
+}
+
+// What the build says when no `@plugin` struct lists `part`, the part of the function `name`,
+// which is `what`, such as "an `@on` handler", so that `then`, such as "it never runs".
+fn unlisted(name: String, part: String, what: str, then: str) -> String {
+    return "`{name}` is {what} that no `@plugin` struct lists, so {then}: add `{name}: {part}` to the plugin's `@plugin` struct"
 }
 
 // `name` in SCREAMING_SNAKE_CASE, for a constant: `player_join` is `PLAYER_JOIN`.
@@ -955,6 +963,7 @@ pub fn command(decl: FnDecl, name: String, requires: String = "", aliases: Strin
         "#
     }
     var out = Generated.new()
+    out.require_use(part.copy(), unlisted(decl.name, part, "an `@command`", "it never runs"))
     out.add(g.imports())
     out.add(#"
         /// The part of the command `#{name}`.
@@ -1015,24 +1024,34 @@ pub fn command(decl: FnDecl, name: String, requires: String = "", aliases: Strin
     return out
 }
 
-// --- @on, @every, @task, @io, @override, @export_service -----------------------------------------
+// --- @on, @every, @task, @io, @override, @goal, @export_service, @rpc_method ----------------
 
 /// Handles a built-in event by its name, such as `player_join`, as `fn(ctx, e: Event)` with the
-/// context of the event's scope, at `priority`. Ties run in plugin field order.
+/// context of the event's scope, at `priority`. Ties run in plugin field order. Another plugin's
+/// event is named with its plugin's ID, such as `homes:teleport`, and its handler runs in the
+/// firer's scope where that's its context's. The plugin that defines it must load first, so the
+/// plugin depends on it; where it isn't loaded or defines no such event, the plugin doesn't load,
+/// or with `optional`, the handler isn't subscribed.
 @attribute
-pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal) -> Generated ! String {
+pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal, optional: bool = false) -> Generated ! String {
     let scope = try scope_of(decl, "@on")
     if decl.params.len() != 2 or type_name(decl.params[1].ty) != "Event" {
         fail "`@on` goes on `fn {decl.name}(ctx: {scope}, e: Event)`"
     }
-    let part = camel(decl.name)
-    let constant = "EVENT_{upper(name)}"
     let prio = match priority {
         Priority.Early => "PRIORITY_EARLY",
         Priority.Normal => "PRIORITY_NORMAL",
         Priority.Late => "PRIORITY_LATE",
         Priority.Observe => "PRIORITY_OBSERVE",
     }
+    if name.contains(":") {
+        return try on_plugin_event(decl, name, scope, String(prio), optional)
+    }
+    if optional {
+        fail "`optional` is for another plugin's event, such as `homes:teleport`; `{name}` is built in"
+    }
+    let part = camel(decl.name)
+    let constant = "EVENT_{upper(name)}"
     var g = Gen.new(part)
     g.use_kit("Event")
     g.use_kit("Part")
@@ -1044,6 +1063,7 @@ pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal) -> G
         g.use_sdk(scope.copy())
     }
     var out = Generated.new()
+    out.require_use(part.copy(), unlisted(decl.name, part, "an `@on` handler", "it never runs"))
     out.add(g.imports())
     out.add(#"
         /// The part of the `#{name}` handler `#{decl.name}`.
@@ -1076,6 +1096,114 @@ pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal) -> G
     return out
 }
 
+// Whether `w` is 1 to `max` of `a-z`, `0-9`, `_` and `-`, and `.` where `dot`, as the host takes a
+// plugin's ID, which starts with a letter, or an event's name, whose dots each sit between two
+// parts.
+fn event_word(w: String, max: usize, dot: bool) -> bool {
+    if w.is_empty() or w.len() > max {
+        return false
+    }
+    if dot and (w.starts_with(".") or w.ends_with(".") or w.contains("..")) {
+        return false
+    }
+    let lead = w.to_bytes()[0]
+    if not dot and not (lead >= b'a' and lead <= b'z') {
+        return false
+    }
+    for c in w.chars() {
+        let fine = (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_' or c == '-' or (dot and c == '.')
+        if not fine {
+            return false
+        }
+    }
+    return true
+}
+
+// `@on` for another plugin's event, `plugin:event`: the part looks it up and subscribes as the
+// plugin loads, and keeps its ID among the load's targets to know its calls by.
+fn on_plugin_event(decl: FnDecl, name: String, scope: String, prio: String, optional: bool) -> Generated ! String {
+    let colon = name.find(":") ?? 0
+    let owner = name[..colon].copy()
+    let event_name = name[colon + 1..].copy()
+    if not event_word(owner.copy(), 64, false) or not event_word(event_name.copy(), 128, true) {
+        fail "another plugin's event is its plugin's ID, `:` and the event's name, such as `homes:teleport`, not `{name}`"
+    }
+    // Plugin events are fired in a region or the global phase.
+    var want = String()
+    if scope == "RegionCtx" {
+        want = String("SCOPE_REGION")
+    } else if scope == "GlobalCtx" {
+        want = String("SCOPE_GLOBAL")
+    } else if scope != "u64" {
+        fail "another plugin's event is fired in a region or the global phase, so `{decl.name}` takes `RegionCtx`, `GlobalCtx` or `u64`, not `{scope}`"
+    }
+    let part = camel(decl.name)
+    let key = quote("calcite:on:{name}")
+    let (p, e) = (quote(owner), quote(event_name))
+    var g = Gen.new(part)
+    g.use_kit("Event")
+    g.use_kit("Part")
+    g.use_kit("registered_target")
+    for s in ["AbiError", "CALL_KIND_EVENT", "GlobalCtx", "STATUS_NOT_FOUND"] {
+        g.use_sdk(String(s))
+    }
+    g.use_sdk(prio.copy())
+    if scope != "u64" {
+        g.use_sdk(scope.copy())
+        g.use_sdk(want.copy())
+    }
+    let missing = if optional { "if e.code == STATUS_NOT_FOUND \{\n                            return\n                        \}\n                        " } else { "" }
+    // A handler whose context isn't the firer's scope's isn't run.
+    let in_scope = if want.is_empty() { String() } else { "if ((token >> 56) & 15) != u64({want}) \{\n                    return some(0)\n                \}\n                " }
+    var out = Generated.new()
+    out.require_use(part.copy(), unlisted(decl.name, part, "an `@on` handler", "it never runs"))
+    out.add(g.imports())
+    out.add(#"
+        /// The part of the `#{name}` handler `#{decl.name}`.
+        pub struct #{part} {}
+
+        impl Part for #{part} {
+            fn part_subscribe(ctx: GlobalCtx, events: mut Map<u32, u32>) ! AbiError {
+                let id = match ctx.event_lookup(String(#{p}), String(#{e})) {
+                    ok(v) => v,
+                    err(e) => {
+                        #{missing}fail e
+                    },
+                }
+                let registered = events.get(id) ?? 0
+                let bit = 1u32 << #{prio}
+                if registered & bit != 0 {
+                    return
+                }
+                _ = try ctx.event_subscribe(id, #{prio})
+                events.insert(id, registered | bit)
+            }
+
+            fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {
+                if let ok(id) = ctx.event_lookup(String(#{p}), String(#{e})) {
+                    targets.insert(String(#{key}), u64(id))
+                }
+            }
+
+            fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+                if kind != CALL_KIND_EVENT {
+                    return none
+                }
+                let subscribed = registered_target(token, String(#{key})) else return none
+                if target != subscribed and target != (subscribed | ((u64(#{prio}) + 1) << 32)) {
+                    return none
+                }
+                #{in_scope}let ev = match Event.read(u32.wrap(subscribed), data) {
+                    ok(v) => v,
+                    err(_) => return some(-14),
+                }
+                #{status_call(decl, "{decl.name}({ctx_of(scope)}, ev)")}
+            }
+        }
+        "#)
+    return out
+}
+
 /// Runs the function, `fn(ctx: GlobalCtx)`, every `ticks` ticks in the global phase, the first
 /// time after `delay` ticks, from when the plugin loads.
 @attribute
@@ -1097,6 +1225,7 @@ pub fn every(decl: FnDecl, ticks: u32, delay: u32 = 0) -> Generated ! String {
         g.use_sdk(String(s))
     }
     var out = Generated.new()
+    out.require_use(part.copy(), unlisted(decl.name, part, "an `@every` timer", "it never runs"))
     out.add(g.imports())
     out.add(#"
         /// The part of the timer `#{decl.name}`.
@@ -1145,6 +1274,7 @@ pub fn task(decl: FnDecl) -> Generated ! String {
     }
     g.use_sdk(scope.copy())
     var out = Generated.new()
+    out.require_use(part.copy(), unlisted(decl.name, part, "an `@task`", "it never runs"))
     out.add(g.imports())
     out.add(#"
         /// The part of the task `#{decl.name}`.
@@ -1192,6 +1322,7 @@ pub fn on_reload(decl: FnDecl) -> Generated ! String {
         g.use_sdk(String(s))
     }
     var out = Generated.new()
+    out.require_use(part.copy(), unlisted(decl.name, part, "an `@on_reload` handler", "it never runs"))
     out.add(g.imports())
     out.add(#"
         /// The part of the reload handler `#{decl.name}`.
@@ -1229,6 +1360,7 @@ pub fn io(decl: FnDecl) -> Generated ! String {
     }
     g.use_sdk(scope.copy())
     var out = Generated.new()
+    out.require_use(part.copy(), unlisted(decl.name, part, "an `@io` handler", "it never runs"))
     out.add(g.imports())
     out.add(#"
         /// The part of the async completion handler `#{decl.name}`.
@@ -1260,19 +1392,28 @@ pub fn io(decl: FnDecl) -> Generated ! String {
 
 /// Claims a game system as its provider: `provider` by name, such as `mob_ai` or `permissions`,
 /// for `target`, such as `minecraft:zombie` or `*`, wrapping the next provider or replacing it
-/// (`replace: true`), at `priority`. The function, `fn(ctx, op: u32, input: List<u8>) -> List<u8>`,
-/// answers each operation.
+/// (`replace: true`), at `priority`, and for a `combat` claim with `ops`, for only the ops it
+/// names, `1 << op` for each; left out, or -1, for every op. The function,
+/// `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, answers each operation, and can hand it on
+/// down the chain with its part's `call_next` and `call_vanilla`.
 @attribute
-pub fn override(decl: FnDecl, provider: String, target: String = "*", replace: bool = false, priority: i32 = 0) -> Generated ! String {
+pub fn override(decl: FnDecl, provider: String, target: String = "*", replace: bool = false, priority: i32 = 0, ops: i32 = -1) -> Generated ! String {
     let scope = try scope_of(decl, "@override")
     if decl.params.len() != 3 or decl.params[1].ty.text != "u32" or decl.params[2].ty.text != "List<u8>" or decl.result.text != "List<u8>" {
         fail "`@override` goes on `fn {decl.name}(ctx: {scope}, op: u32, input: List<u8>) -> List<u8>`"
+    }
+    if ops != -1 and provider != "combat" {
+        fail "`ops` in `@override` limits a `combat` claim, not a `{provider}` one"
+    }
+    // 0 names no op, which the host refuses, so it isn't taken for the default (CAL-2186).
+    if ops != -1 and (ops < 1 or ops > 15) {
+        fail "`ops` in `@override` is `1 << op` for each of `combat`'s ops 0 to 3, added together, not {ops}"
     }
     let part = camel(decl.name)
     let constant = "PROVIDER_{upper(provider)}"
     let mode = if replace { "PROVIDER_MODE_REPLACE" } else { "PROVIDER_MODE_WRAP" }
     var g = Gen.new(part)
-    for k in ["Part", "matches_target", "output", "u64_le"] {
+    for k in ["Part", "matches_target", "output", "provider_layer", "u64_le"] {
         g.use_kit(String(k))
     }
     for s in ["AbiError", "CALL_KIND_PROVIDER", "GlobalCtx", mode] {
@@ -1283,6 +1424,8 @@ pub fn override(decl: FnDecl, provider: String, target: String = "*", replace: b
         g.use_sdk(scope.copy())
     }
     let key = quote("calcite:provider:{decl.name}")
+    let token = if scope == "u64" { "ctx" } else { "ctx.token" }
+    let limit = if ops != -1 { "try ctx.provider_claim_ops(claimed, {ops})" } else { "" }
     let result = if decl.can_fail {
         #"
                 let answer = match #{decl.name}(ctx, op, rest) {
@@ -1294,14 +1437,30 @@ pub fn override(decl: FnDecl, provider: String, target: String = "*", replace: b
         "        let answer = {decl.name}(ctx, op, rest)\n"
     }
     var out = Generated.new()
+    out.require_use(part.copy(), unlisted(decl.name, part, "an `@override` provider", "it never runs"))
     out.add(g.imports())
     out.add(#"
         /// The part of the `#{provider}` provider `#{decl.name}`.
         pub struct #{part} {}
 
+        impl #{part} {
+            /// Runs the next layer of the claim's chain on the operation `op` its call runs, with
+            /// `rest` after the op: what that layer returned.
+            pub fn call_next(ctx: #{scope}, op: u32, rest: List<u8>) -> List<u8> ! AbiError {
+                return try provider_layer(#{token}, String(#{key}), op, rest, false)
+            }
+
+            /// Runs vanilla's implementation of the operation `op` the claim's call runs, with
+            /// `rest` after the op, skipping the rest of the chain: what it returned.
+            pub fn call_vanilla(ctx: #{scope}, op: u32, rest: List<u8>) -> List<u8> ! AbiError {
+                return try provider_layer(#{token}, String(#{key}), op, rest, true)
+            }
+        }
+
         impl Part for #{part} {
             fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {
                 let claimed = try ctx.provider_claim(#{constant}, String(#{quote(target)}), #{mode}, #{priority})
+                #{limit}
                 targets.insert(String(#{key}), claimed.raw)
             }
 
@@ -1323,23 +1482,443 @@ pub fn override(decl: FnDecl, provider: String, target: String = "*", replace: b
     return out
 }
 
-/// Exports the function as a service other plugins call by `name` and a semantic `version`:
-/// `fn(ctx, input: List<u8>) -> List<u8>`, or `fn(ctx, caller: String, input: List<u8>) -> List<u8>`
-/// to be told the calling plugin's ID, in the caller's scope.
+/// Adds a goal of the plugin's own to the goal-driven mob type `target`, such as
+/// `minecraft:zombie`, with `goal_add`: one of its goals, or of its target goals with
+/// `targets: true`, at `priority`, taking the controls `flags` names (1 move, 2 look, 4 jump,
+/// 8 target), and ticked every tick with `every_tick`. The function,
+/// `fn(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool`, runs each `GoalPhase` of the goal
+/// for one mob, `me` as it is then. What it returns is the answer in `can_use` and `can_continue`
+/// and is left unread in `start`, `stop` and `tick`.
 @attribute
-pub fn export_service(decl: FnDecl, name: String, version: String = "1.0.0") -> Generated ! String {
+pub fn goal(decl: FnDecl, target: String, priority: i32, flags: u32 = 0, targets: bool = false, every_tick: bool = false) -> Generated ! String {
+    let scope = try scope_of(decl, "@goal")
+    if scope != "RegionCtx" or decl.params.len() != 3 or decl.params[1].ty.text != "u32" or type_name(decl.params[2].ty) != "EntitySnapshot" or decl.result.text != "bool" {
+        fail "`@goal` goes on `fn {decl.name}(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool`"
+    }
+    if priority < 0 {
+        fail "`@goal`'s priority is 0 or more, not {priority}"
+    }
+    if flags > 15 {
+        fail "`@goal`'s flags are 1 move, 2 look, 4 jump and 8 target, added together, not {flags}"
+    }
+    let part = camel(decl.name)
+    let selector = if targets { "GOAL_SELECTOR_TARGETS" } else { "GOAL_SELECTOR_GOALS" }
+    var g = Gen.new(part)
+    for k in ["Part", "matches_target", "output", "u64_le"] {
+        g.use_kit(String(k))
+    }
+    for s in ["AbiError", "CALL_KIND_PROVIDER", "ENTITY_SNAPSHOT_SIZE", "EntitySnapshot", "GOAL_PHASE_CAN_CONTINUE", "GlobalCtx", "PROVIDER_MOB_AI_OP_GOAL", "RegionCtx", selector] {
+        g.use_sdk(String(s))
+    }
+    let key = quote("calcite:goal:{decl.name}")
+    let answer = if decl.can_fail {
+        #"
+                let yes = match #{decl.name}(ctx, phase, EntitySnapshot.read(data, 8)) {
+                    ok(a) => a,
+                    err(e) => return some(e.code),
+                }
+        "#
+    } else {
+        "        let yes = {decl.name}(ctx, phase, EntitySnapshot.read(data, 8))\n"
+    }
+    var out = Generated.new()
+    out.require_use(part.copy(), unlisted(decl.name, part, "an `@goal`", "it never runs"))
+    out.add(g.imports())
+    out.add(#"
+        /// The part of the goal `#{decl.name}`.
+        pub struct #{part} {}
+
+        impl Part for #{part} {
+            fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {
+                let added = try ctx.goal_add(String(#{quote(target)}), #{selector}, #{priority}, #{flags}, #{every_tick})
+                targets.insert(String(#{key}), added.raw)
+            }
+
+            fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+                if kind != CALL_KIND_PROVIDER or not matches_target(token, String(#{key}), target) or data.len() != 8 + ENTITY_SNAPSHOT_SIZE or u32.wrap(u64_le(data[0..4])) != PROVIDER_MOB_AI_OP_GOAL {
+                    return none
+                }
+                let phase = u32.wrap(u64_le(data[4..8]))
+                let ctx = RegionCtx { token: token }
+        #{answer}
+                if phase > GOAL_PHASE_CAN_CONTINUE {
+                    return some(0)
+                }
+                let said: List<u8> = if yes { [1u8] } else { [0u8] }
+                return match output(ctx, said) {
+                    ok => some(0),
+                    err(fault) => some(fault.code),
+                }
+            }
+        }
+        "#)
+    return out
+}
+
+/// Exports a service other plugins call by `name` and a semantic `version`, in the caller's scope.
+///
+/// On a struct, the service's functions are its fields, each the part of an `@export_fn`, and a
+/// call reaches the one whose `@service_fn` has the call's index, or answers `not_found`. The
+/// plugin doesn't load where two have one index, or where one's `@service_fn` is of another
+/// service or another major version. `version` is then a release version, such as `1.2.0`.
+///
+/// On a function, the service has that one function, at index 0, with bytes in and out:
+/// `fn(ctx, input: List<u8>) -> List<u8>`, or `fn(ctx, caller: String, input: List<u8>) ->
+/// List<u8>` to be told the calling plugin's ID. A call to another index answers `not_found`.
+@attribute
+pub fn export_service(decl: Decl, name: String, version: String = "1.0.0") -> Generated ! String {
+    return match decl {
+        Decl.Fn(f) => try raw_service(f, name, version),
+        Decl.Struct(s) => try typed_service(s, name, version),
+        Decl.Enum(e) => fail "`@export_service` goes on a function or on a struct of `@export_fn` parts, not on the enum `{e.name}`",
+    }
+}
+
+// The major version of `version`, which `what` takes as a release version such as `1.2.0`.
+fn major_of(version: String, what: str) -> u32 ! String {
+    let parts = version.split(".")
+    if parts.len() == 3 and release_number(parts[1]) != none and release_number(parts[2]) != none {
+        if let major = release_number(parts[0]) {
+            return major
+        }
+    }
+    fail "`{what}`'s version is a release version, three numbers such as `1.2.0`, not \"{version}\": a lookup by major version finds no prerelease"
+}
+
+// `part` as one of a release version's numbers: digits, with no leading zero.
+fn release_number(part: String) -> u32? {
+    let bytes = part.to_bytes()
+    if bytes.is_empty() or (bytes.len() > 1 and bytes[0] == 48) {
+        return none
+    }
+    for b in bytes {
+        if b < 48 or b > 57 {
+            return none
+        }
+    }
+    return u32.parse(part)
+}
+
+// A service of typed functions: `decl`'s fields are their `@export_fn` parts.
+fn typed_service(decl: StructDecl, name: String, version: String) -> Generated ! String {
+    if not decl.generics.is_empty() {
+        fail "`@export_service` can't go on a generic struct"
+    }
+    if decl.fields.is_empty() {
+        fail "`@export_service` on `{decl.name}` lists the service's functions as its fields, each the part of an `@export_fn`, and it has none"
+    }
+    let major = try major_of(version, "@export_service")
+    var g = Gen.new(decl.name)
+    for k in ["Part", "log", "matches_target", "service_input"] {
+        g.use_kit(String(k))
+    }
+    for s in ["AbiError", "CALL_KIND_SERVICE", "GlobalCtx", "LOG_LEVEL_ERROR", "STATUS_BAD_ARGUMENT", "STATUS_CONFLICT", "STATUS_NOT_FOUND"] {
+        g.use_sdk(String(s))
+    }
+    let key = quote("calcite:service:{name}")
+    var fns = String()
+    var dispatch = String()
+    for f in decl.fields {
+        let t = f.ty.text.copy()
+        if not fns.is_empty() {
+            fns.push_str(", ")
+        }
+        fns.push_str("({quote(f.name)}, {t}.service(), {t}.major(), {t}.index())")
+        if not dispatch.is_empty() {
+            dispatch.push('\n')
+        }
+        dispatch.push_str(#"
+                if given.function == #{t}.index() {
+                    return some(#{t}.serve(token, given.caller, given.args))
+                }
+        "#)
+    }
+    let n = decl.name.copy()
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(#"
+        impl #{n} {
+            /// The service's name.
+            pub fn service() -> str {
+                return #{quote(name)}
+            }
+        }
+
+        impl Part for #{n} {
+            fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {
+                // Each function is of this service at this major version, and has an index of its own.
+                let label = #{quote("{name} {version}")}
+                let fns: List<(str, str, u32, u32)> = [#{fns}]
+                var taken = List<u32>()
+                for (field, of, major, index) in fns {
+                    if of != #{quote(name)} or major != #{major} {
+                        try log(ctx, LOG_LEVEL_ERROR, "the service {label} lists `{field}`, a function of {of} at major version {major}")
+                        fail AbiError { code: STATUS_BAD_ARGUMENT }
+                    }
+                    if taken.contains(index) {
+                        try log(ctx, LOG_LEVEL_ERROR, "the service {label} has two functions at index {index}")
+                        fail AbiError { code: STATUS_CONFLICT }
+                    }
+                    taken.push(index)
+                }
+                let s = try ctx.service_export(String(#{quote(name)}), String(#{quote(version)}))
+                targets.insert(String(#{key}), s.raw)
+            }
+
+            fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+                if kind != CALL_KIND_SERVICE or not matches_target(token, String(#{key}), target) {
+                    return none
+                }
+                let given = service_input(data) else return some(STATUS_BAD_ARGUMENT)
+        #{dispatch}
+                return some(STATUS_NOT_FOUND)
+            }
+        }
+        "#)
+    return out
+}
+
+/// Declares a function of a service as the struct of its arguments, for the plugin that exports
+/// the service and the plugins that call it alike: `service` is the service's name, `version` the
+/// release version of the service this declaration is from, such as `1.2.0`, `index` the
+/// function's number in the service, and `answer` the type it answers with, as written: `String`,
+/// a number, `bool`, or a type with `Nbt` such as an `@nbt` struct, or `""` for none.
+///
+/// The arguments go as an NBT compound, a key per field. The function's side ignores a key it
+/// doesn't know, and gives a field that's missing its default, or `none` where it's optional; a
+/// field with neither must be there, or the call fails with `bad_argument`. The answer goes as one
+/// tag, and none as no bytes. `lookup(ctx, plugin)` finds the service in `plugin` at any version
+/// with the same major, and `call(self, ctx, service)` calls the function: `bad_layout` where the
+/// answer doesn't read as `answer`, or where it declares none and gets one. `@export_fn`
+/// implements it.
+@attribute
+pub fn service_fn(decl: StructDecl, service: String, version: String, index: u32, answer: String = "") -> Generated ! String {
+    try check_fields(decl, "@service_fn", true)
+    let major = try major_of(version, "@service_fn")
+    for b in answer.to_bytes() {
+        if not ((b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95) {
+            fail "`@service_fn`'s answer is one type's name, such as `i32`, `String` or an `@nbt` struct, not `{answer}`; put a list, a map or an optional in an `@nbt` struct"
+        }
+    }
+    var g = Gen.new(decl.name)
+    let body = try nbt_impl(mut g, decl)
+    for k in ["LiveCtx", "call_service", "lookup_service"] {
+        g.use_kit(String(k))
+    }
+    for s in ["AbiError", "Service"] {
+        g.use_sdk(String(s))
+    }
+    g.use_sdk(String("STATUS_BAD_LAYOUT"))
+    let n = decl.name.copy()
+    var answers = String()
+    var call = String()
+    if answer.is_empty() {
+        answers = String(#"
+            /// Says the function answers nothing, which `@export_fn` checks.
+            pub fn answers_nothing() {}
+        "#)
+        call = #"
+            /// Calls the function with these arguments in `service`: `bad_layout` where it answers
+            /// anything.
+            pub fn call<C: LiveCtx>(self, c: C, service: Service) ! AbiError {
+                let tag = try call_service(c, service, #{index}, self.to_nbt())
+                match tag {
+                    Tag.End => {},
+                    _ => fail AbiError { code: STATUS_BAD_LAYOUT },
+                }
+            }
+        "#
+    } else {
+        var to_tag = String("a.to_nbt()")
+        var from_tag = "{answer}.from_nbt(tag)"
+        if answer == "String" {
+            g.use_kit(String("nbt_str"))
+            to_tag = String("Tag.String(a.copy())")
+            from_tag = String("nbt_str(tag)")
+        }
+        answers = #"
+            /// The answer as the tag it goes as.
+            pub fn answer_tag(a: #{answer}) -> Tag {
+                return #{to_tag}
+            }
+
+            /// The answer `tag` holds.
+            pub fn answer_from(tag: Tag) -> #{answer} ! String {
+                return try #{from_tag}
+            }
+        "#
+        call = #"
+            /// Calls the function with these arguments in `service`, and gives its answer:
+            /// `bad_layout` where it doesn't read as `#{answer}`.
+            pub fn call<C: LiveCtx>(self, c: C, service: Service) -> #{answer} ! AbiError {
+                let tag = try call_service(c, service, #{index}, self.to_nbt())
+                return match #{n}.answer_from(tag) {
+                    ok(a) => a,
+                    err(_) => fail AbiError { code: STATUS_BAD_LAYOUT },
+                }
+            }
+        "#
+    }
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(body)
+    out.add(#"
+        impl #{n} {
+            /// The service the function is in.
+            pub fn service() -> str {
+                return #{quote(service)}
+            }
+
+            /// The major version of the service this declaration is from.
+            pub fn major() -> u32 {
+                return #{major}
+            }
+
+            /// The function's index in the service.
+            pub fn index() -> u32 {
+                return #{index}
+            }
+
+            /// Finds the service in the plugin `plugin`, at any version with this major.
+            pub fn lookup<C: LiveCtx>(c: C, plugin: String) -> Service ! AbiError {
+                return try lookup_service(c, plugin, String(#{quote(service)}), String("^#{major}"))
+            }
+
+        #{call}
+
+        #{answers}
+        }
+        "#)
+    out.add(g.helpers.copy())
+    return out
+}
+
+/// Implements a function a `@service_fn` struct declares: `fn(ctx, args: T) -> A`, or `fn(ctx,
+/// caller: String, args: T) -> A` to be told the calling plugin's ID, where `T` is the struct and
+/// `A` its answer, or no result where it answers nothing. It runs in the caller's scope, and may
+/// fail with `AbiError`, whose status the caller gets. Its part is a field of the service's
+/// `@export_service` struct.
+@attribute
+pub fn export_fn(decl: FnDecl) -> Generated ! String {
+    let scope = try scope_of(decl, "@export_fn")
+    let n = decl.params.len()
+    let told = n == 3 and decl.params[1].ty.text == "String"
+    let shape = "`@export_fn` goes on `fn {decl.name}(ctx: GlobalCtx, args: T) -> A` or `fn {decl.name}(ctx: GlobalCtx, caller: String, args: T) -> A`, where `T` is a `@service_fn` struct and `A` its answer, and the context is a `RegionCtx`, `GlobalCtx` or `NetCtx`"
+    if scope == "u64" or scope == "WorldgenCtx" or (n != 2 and not told) {
+        fail shape
+    }
+    let t = decl.params[n - 1].ty.copy()
+    if t.kind != TypeKind.Named or not t.args.is_empty() {
+        fail shape
+    }
+    if decl.can_fail and type_name(decl.error) != "AbiError" {
+        fail "`@export_fn` on `{decl.name}` fails with `AbiError`, whose status its caller gets, not `{decl.error.text}`"
+    }
+    let part = camel(decl.name)
+    let args = t.text.copy()
+    if part == type_name(t) {
+        fail "`@export_fn` names its part `{part}` after `{decl.name}`, as its arguments' struct is named; rename the function, such as to `serve_{decl.name}`"
+    }
+    var g = Gen.new(part)
+    for k in ["one_tag", "output", "to_bytes"] {
+        g.use_kit(String(k))
+    }
+    g.use_sdk(String("STATUS_BAD_ARGUMENT"))
+    g.use_sdk(scope.copy())
+    let call = if told { "{decl.name}(ctx, caller, given)" } else { "{decl.name}(ctx, given)" }
+    let caller = if told { "caller" } else { "_" }
+    let unit = decl.result.kind == TypeKind.Tuple
+    let run = if unit and decl.can_fail {
+        #"
+                #{args}.answers_nothing()
+                return match #{call} {
+                    ok => 0,
+                    err(e) => e.code,
+                }
+        "#
+    } else if unit {
+        #"
+                #{args}.answers_nothing()
+                #{call}
+                return 0
+        "#
+    } else if decl.can_fail {
+        #"
+                let answer = match #{call} {
+                    ok(a) => a,
+                    err(e) => return e.code,
+                }
+                return match output(ctx, to_bytes(#{args}.answer_tag(answer))) {
+                    ok => 0,
+                    err(fault) => fault.code,
+                }
+        "#
+    } else {
+        #"
+                let answer = #{call}
+                return match output(ctx, to_bytes(#{args}.answer_tag(answer))) {
+                    ok => 0,
+                    err(fault) => fault.code,
+                }
+        "#
+    }
+    var out = Generated.new()
+    out.require_use(part.copy(), "`{decl.name}` is an `@export_fn` that no `@export_service` struct lists, so its calls answer not_found: add `{decl.name}: {part}` to the service's `@export_service` struct")
+    out.add(g.imports())
+    out.add(#"
+        /// The part serving `#{decl.name}`, a function of `#{args}`'s service.
+        pub struct #{part} {}
+
+        impl #{part} {
+            /// The service the function is in.
+            pub fn service() -> str {
+                return #{args}.service()
+            }
+
+            /// The major version of the service its `@service_fn` is from.
+            pub fn major() -> u32 {
+                return #{args}.major()
+            }
+
+            /// The function's index in the service.
+            pub fn index() -> u32 {
+                return #{args}.index()
+            }
+
+            /// Runs the function for a call to its index from the plugin `caller`, with `data` its
+            /// arguments: `bad_argument` where they don't read as a `#{args}`, else the function's
+            /// status.
+            pub fn serve(token: u64, #{caller}: String, data: List<u8>) -> i32 {
+                let tag = match one_tag(data) {
+                    ok(t) => t,
+                    err(_) => return STATUS_BAD_ARGUMENT,
+                }
+                let given = match #{args}.from_nbt(tag) {
+                    ok(a) => a,
+                    err(_) => return STATUS_BAD_ARGUMENT,
+                }
+                let ctx = #{scope} { token: token }
+        #{run}
+            }
+        }
+        "#)
+    return out
+}
+
+// The service of one function, `decl`, with bytes in and out.
+fn raw_service(decl: FnDecl, name: String, version: String) -> Generated ! String {
     let scope = try scope_of(decl, "@export_service")
     let n = decl.params.len()
     let told = n == 3 and decl.params[1].ty.text == "String"
     if (n != 2 and not told) or decl.params[n - 1].ty.text != "List<u8>" or decl.result.text != "List<u8>" {
-        fail "`@export_service` goes on `fn {decl.name}(ctx: {scope}, input: List<u8>) -> List<u8>` or `fn {decl.name}(ctx: {scope}, caller: String, input: List<u8>) -> List<u8>`"
+        fail "`@export_service` goes on `fn {decl.name}(ctx: {scope}, input: List<u8>) -> List<u8>` or `fn {decl.name}(ctx: {scope}, caller: String, input: List<u8>) -> List<u8>`, or on a struct of `@export_fn` parts"
     }
     let part = camel(decl.name)
     var g = Gen.new(part)
     for k in ["Part", "matches_target", "output", "service_input"] {
         g.use_kit(String(k))
     }
-    for s in ["AbiError", "CALL_KIND_SERVICE", "GlobalCtx"] {
+    for s in ["AbiError", "CALL_KIND_SERVICE", "GlobalCtx", "STATUS_NOT_FOUND"] {
         g.use_sdk(String(s))
     }
     if scope != "u64" {
@@ -1358,6 +1937,7 @@ pub fn export_service(decl: FnDecl, name: String, version: String = "1.0.0") -> 
         "        let answer = {decl.name}({args})\n"
     }
     var out = Generated.new()
+    out.require_use(part.copy(), unlisted(decl.name, part, "an `@export_service`", "a lookup of it answers not_found"))
     out.add(g.imports())
     out.add(#"
         /// The part of the service `#{name}`.
@@ -1381,9 +1961,100 @@ pub fn export_service(decl: FnDecl, name: String, version: String = "1.0.0") -> 
                     return none
                 }
                 let given = service_input(data) else return none
+                // The service's one function is at index 0.
+                if given.function != 0 {
+                    return some(STATUS_NOT_FOUND)
+                }
                 let ctx = #{ctx_of(scope)}
         #{answer}
                 return match output(ctx, answer) {
+                    ok => some(0),
+                    err(fault) => some(fault.code),
+                }
+            }
+        }
+        "#)
+    return out
+}
+
+/// A method on the management server's JSON-RPC API, `plugin:<id>/<name>`, which its clients call
+/// with the management secret. It needs the `management_rpc` capability, which only the server's
+/// operator grants. The function, `fn(ctx: GlobalCtx, params: String) -> String`, gets the
+/// request's `params` as JSON text, empty when it has none, and returns the result as JSON text,
+/// empty for `null`. A failure with `String` answers error -32603 with the text, at most 1 KiB, as
+/// its `data`, and one with `AbiError` the same error without it.
+@attribute
+pub fn rpc_method(decl: FnDecl, name: String, description: String = "") -> Generated ! String {
+    let scope = try scope_of(decl, "@rpc_method")
+    if scope != "GlobalCtx" or decl.params.len() != 2 or decl.params[1].ty.text != "String" or decl.result.text != "String" {
+        fail "`@rpc_method` goes on `fn {decl.name}(ctx: GlobalCtx, params: String) -> String`"
+    }
+    let told = decl.can_fail and type_name(decl.error) == "String"
+    if decl.can_fail and not told and type_name(decl.error) != "AbiError" {
+        fail "`@rpc_method` on `{decl.name}` fails with `String`, the error's text, or `AbiError`, not `{decl.error.text}`"
+    }
+    let part = camel(decl.name)
+    var g = Gen.new(part)
+    for k in ["Part", "matches_target", "output"] {
+        g.use_kit(String(k))
+    }
+    for s in ["AbiError", "CALL_KIND_RPC", "GlobalCtx"] {
+        g.use_sdk(String(s))
+    }
+    if told {
+        g.use_sdk(String("STATUS_BAD_ARGUMENT"))
+    }
+    let key = quote("calcite:rpc:{name}")
+    let answer = if told {
+        #"
+                let answer = match #{decl.name}(ctx, params) {
+                    ok(a) => a,
+                    err(text) => {
+                        if let err(e) = output(ctx, text.to_bytes()) {
+                            return some(e.code)
+                        }
+                        return some(STATUS_BAD_ARGUMENT)
+                    },
+                }
+        "#
+    } else if decl.can_fail {
+        #"
+                let answer = match #{decl.name}(ctx, params) {
+                    ok(a) => a,
+                    err(e) => return some(e.code),
+                }
+        "#
+    } else {
+        "        let answer = {decl.name}(ctx, params)\n"
+    }
+    var out = Generated.new()
+    out.require_use(part.copy(), unlisted(decl.name, part, "an `@rpc_method`", "it never runs"))
+    out.add(g.imports())
+    out.add(#"
+        /// The part of the management RPC method `#{name}`.
+        pub struct #{part} {}
+
+        impl #{part} {
+            /// The method's name after the plugin's `plugin:<id>/`.
+            pub fn method() -> str {
+                return #{quote(name)}
+            }
+        }
+
+        impl Part for #{part} {
+            fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {
+                let m = try ctx.rpc_register(String(#{quote(name)}), String(#{quote(description)}))
+                targets.insert(String(#{key}), m.raw)
+            }
+
+            fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+                if kind != CALL_KIND_RPC or not matches_target(token, String(#{key}), target) {
+                    return none
+                }
+                let ctx = GlobalCtx { token: token }
+                let params = String.from_utf8(data.copy()) ?? String()
+        #{answer}
+                return match output(ctx, answer.to_bytes()) {
                     ok => some(0),
                     err(fault) => some(fault.code),
                 }
@@ -1471,21 +2142,33 @@ pub fn message(decl: StructDecl, channel: u32 = 0, region: String = "", global: 
 }
 
 /// An event of the plugin's own, `name` in its namespace, with the struct's fields, which other
-/// plugins can subscribe to. `fire` runs its subscribers in the caller's scope.
-@attribute("was")
+/// plugins can subscribe to. `fire` runs its subscribers in the caller's scope and gives back
+/// whether they cancelled it and the event as they left it. Subscribers can change a field marked
+/// `@mutable`; the rest are read-only.
+@attribute("was", "mutable")
 pub fn event(decl: StructDecl, name: String) -> Generated ! String {
     try check_fields(decl, "@event", true)
+    if not event_word(name, 128, true) {
+        fail "`@event` takes the event's name in the plugin's namespace, 1 to 128 of `a-z`, `0-9`, `_`, `-` and `.`, each `.` between two parts, such as `home_set`, not `{name}`; subscribers name it with the plugin's ID, as `homes:home_set`"
+    }
+    for f in decl.fields {
+        if f.ty.kind == TypeKind.Optional {
+            fail "`@event` sends each of its fields, so `{f.name}` can't be optional"
+        }
+    }
     var g = Gen.new(decl.name)
     let body = try nbt_impl(mut g, decl)
-    for k in ["Nbt", "Part", "TickCtx", "fire_event", "registered_target", "to_bytes"] {
+    for k in ["Fired", "Nbt", "Part", "TickCtx", "event_field", "fire_event", "registered_target", "to_bytes"] {
         g.use_kit(String(k))
     }
     g.use_sdk("AbiError")
     g.use_sdk("GlobalCtx")
+    g.use_sdk("STATUS_BAD_LAYOUT")
     g.use_sdk("STATUS_NOT_FOUND")
     var schema = String()
     for f in decl.fields {
-        schema.push_str("        s.insert(String({quote(f.name)}), Tag.String(String({quote(f.ty.text)})))\n")
+        let mutable = if has_attr(f, "mutable") { "true" } else { "false" }
+        schema.push_str("        s.insert(String({quote(f.name)}), event_field(String({quote(f.ty.text)}), {mutable}))\n")
     }
     let key = quote("calcite:event:{name}")
     let n = decl.name.copy()
@@ -1499,10 +2182,16 @@ pub fn event(decl: StructDecl, name: String) -> Generated ! String {
                 return #{quote(name)}
             }
 
-            /// Fires the event, running its subscribers in this scope.
-            pub fn fire<C: TickCtx>(self, c: C) ! AbiError {
+            /// Fires the event, running its subscribers in this scope, and gives back whether they
+            /// cancelled it and the event as they left it.
+            pub fn fire<C: TickCtx>(self, c: C) -> Fired<#{n}> ! AbiError {
                 let id = registered_target(c.tick_token(), String(#{key})) else fail AbiError { code: STATUS_NOT_FOUND }
-                try fire_event(c, u32.wrap(id), to_bytes(self.to_nbt()))
+                let (cancelled, tag) = try fire_event(c, u32.wrap(id), to_bytes(self.to_nbt()))
+                let event = match #{n}.from_nbt(tag) {
+                    ok(v) => v,
+                    err(_) => fail AbiError { code: STATUS_BAD_LAYOUT },
+                }
+                return Fired { cancelled: cancelled, event: event }
             }
         }
 
@@ -1529,6 +2218,8 @@ fn item_keys() -> List<(str, str, str)> {
         ("max_stack", "i32", ""),
         ("components", "String", "compound"),
         ("block", "String", ""),
+        ("base", "String", ""),
+        ("creative", "bool", ""),
     ]
 }
 
@@ -1898,10 +2589,10 @@ fn check_values(decl: StructDecl, what: str) ! String {
             if not (v >= 0.0f32 and v.is_finite()) {
                 fail "`{f.name}` in `{what}` is 0 or more and finite, not {d}"
             }
-        } else if f.name == "block" {
-            let named = try string_text(d.copy(), "`block` in `{what}`")
+        } else if f.name == "block" or f.name == "base" {
+            let named = try string_text(d.copy(), "`{f.name}` in `{what}`")
             if not valid_id(named) {
-                fail "`block` in `{what}` is an ID such as `minecraft:stone`, `[a-z0-9_.-]` before the `:` and `[a-z0-9/._-]` after it, not {d}"
+                fail "`{f.name}` in `{what}` is an ID such as `minecraft:stone`, `[a-z0-9_.-]` before the `:` and `[a-z0-9/._-]` after it, not {d}"
             }
         } else if f.name == "callbacks" {
             if not d.starts_with("[") or not d.ends_with("]") {
@@ -1929,13 +2620,43 @@ fn check_values(decl: StructDecl, what: str) ! String {
 }
 
 // An item or entity type whose definition is the struct's fields at their defaults.
-fn content(decl: StructDecl, what: str, registry: str, id: String, base: String, keys: List<(str, str, str)>) -> Generated ! String {
-    if not base.is_empty() {
-        fail "`{what}` has no `base`: the host shows vanilla clients no stand-in for custom content, so remove it"
+fn content(decl: StructDecl, what: str, registry: str, id: String, base: String, keys: List<(str, str, str)>, handlers: List<(CallbackKind, String)> = []) -> Generated ! String {
+    if not base.is_empty() and registry != "REGISTRY_ITEM" {
+        fail "`{what}` has no `base`: the host shows vanilla clients no stand-in for a custom entity type, so remove it"
     }
     try check_content(decl, what, id)
-    let snbt = try check_keys(decl, what, keys)
+    var snbt = try check_keys(decl, what, keys)
     try check_values(decl, what)
+    // The callbacks its handlers handle are in its `callbacks`: those its field lists, or else
+    // those it's sent with.
+    if not handlers.is_empty() {
+        var listed = false
+        for f in decl.fields {
+            if f.name == "callbacks" {
+                listed = true
+                for (k, handler) in handlers {
+                    if not f.default.contains("\"{k.name}\"") {
+                        fail "`{what}` handles `{k.name}` with `{handler}`, so its `callbacks` lists \"{k.name}\""
+                    }
+                }
+            }
+        }
+        if not listed {
+            snbt.push((String("callbacks"), callbacks_snbt(handlers)))
+        }
+    }
+    // An item's base can be the attribute's argument rather than a field, sent as the field is.
+    if not base.is_empty() {
+        if not valid_id(base) {
+            fail "`base` in `{what}` is an ID such as `minecraft:stone`, `[a-z0-9_.-]` before the `:` and `[a-z0-9/._-]` after it, not \"{base}\""
+        }
+        for f in decl.fields {
+            if f.name == "base" {
+                fail "`{what}` names its `base` both as an argument and as a field, so keep one"
+            }
+        }
+        snbt.push((String("base"), "\"{base}\""))
+    }
     var g = Gen.new(decl.name)
     let body = try nbt_impl(mut g, decl)
     for k in ["Nbt", "Part", "to_bytes"] {
@@ -1951,6 +2672,26 @@ fn content(decl: StructDecl, what: str, registry: str, id: String, base: String,
     for (key, text) in snbt {
         parsed.push_str("\n_ = def.insert(String({quote(key)}), parse_snbt(String({quote(text)}))!)")
     }
+    // One with handlers registers as its target is kept, for its calls to find it (CAL-2160).
+    let key = content_key(registry, id)
+    let part = if handlers.is_empty() {
+        #"
+            fn part_load(ctx: GlobalCtx) ! AbiError {
+                #{binding} def = #{n}().to_nbt()#{parsed}
+                _ = try ctx.registry_register(#{registry}, String(#{quote(id)}), to_bytes(def))
+            }
+        "#
+    } else {
+        let call = callback_call(mut g, key.copy(), handlers)
+        #"
+            fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {
+                #{binding} def = #{n}().to_nbt()#{parsed}
+                let entry = try ctx.registry_register(#{registry}, String(#{quote(id)}), to_bytes(def))
+                targets.insert(String(#{quote(key)}), entry.raw)
+            }
+        #{call}
+        "#
+    }
     var out = Generated.new()
     out.add(g.imports())
     if not snbt.is_empty() {
@@ -1960,10 +2701,7 @@ fn content(decl: StructDecl, what: str, registry: str, id: String, base: String,
     out.add(content_id(n.copy(), id.copy()))
     out.add(#"
         impl Part for #{n} {
-            fn part_load(ctx: GlobalCtx) ! AbiError {
-                #{binding} def = #{n}().to_nbt()#{parsed}
-                _ = try ctx.registry_register(#{registry}, String(#{quote(id)}), to_bytes(def))
-            }
+        #{part}
         }
         "#)
     out.add(g.helpers.copy())
@@ -2098,6 +2836,15 @@ fn int_after(bits: u64, other: u64, t: IntType) -> bool {
     return if t.signed { i64.wrap(bits) > i64.wrap(other) } else { bits > other }
 }
 
+// Whether `bits`, as a value of `t`, fits in an `i32`.
+fn fits_i32(bits: u64, t: IntType) -> bool {
+    if t.signed {
+        let v = i64.wrap(bits)
+        return v >= -2147483648 and v <= 2147483647
+    }
+    return bits <= 2147483647
+}
+
 // Whether `text` is a name vanilla takes for a property or a value: lowercase letters, digits
 // and `_`.
 fn state_name(text: String) -> bool {
@@ -2174,6 +2921,11 @@ fn block_property(g: mut Gen, f: Field) -> (String, u64) ! String {
         if span >= MAX_BLOCK_STATES {
             fail "`@range({range[0]}, {range[1]})` on `{f.name}` has more than 65,536 values"
         }
+        // Values that count up from an `i32` make an integer property, which the host refuses past
+        // the largest `i32` (CAL-2198).
+        if fits_i32(low, t) and not fits_i32(high, t) {
+            fail "`@range({range[0]}, {range[1]})` on `{f.name}` goes past 2147483647, the largest an integer property holds"
+        }
         let at = try int_bits(f.default, t, "`{f.name}`'s default")
         if int_after(low, at, t) or int_after(at, high, t) {
             fail "`{f.name}` defaults to {f.default}, outside `@range({range[0]}, {range[1]})`"
@@ -2234,15 +2986,152 @@ fn block_property(g: mut Gen, f: Field) -> (String, u64) ! String {
     return (line, count)
 }
 
+// A callback of a custom block or entity type: its name in a definition's `callbacks`, its bit,
+// the layout its call holds after the bit, that layout's size, and what its handler gives back:
+// `delay`, the ticks after which the block ticks again, 0 for none; `handled`, whether it took
+// the use over from the template's; or `none`.
+struct CallbackKind {
+    name: str
+    bit: str
+    layout: str
+    size: str
+    answer: str
+}
+
+fn block_callback_kinds() -> List<CallbackKind> {
+    return [
+        CallbackKind { name: "neighbor", bit: "BLOCK_CALLBACK_NEIGHBOR", layout: "BlockNeighborCall", size: "BLOCK_NEIGHBOR_CALL_SIZE", answer: "delay" },
+        CallbackKind { name: "tick", bit: "BLOCK_CALLBACK_TICK", layout: "BlockTickCall", size: "BLOCK_TICK_CALL_SIZE", answer: "delay" },
+        CallbackKind { name: "random_tick", bit: "BLOCK_CALLBACK_RANDOM_TICK", layout: "BlockTickCall", size: "BLOCK_TICK_CALL_SIZE", answer: "delay" },
+        CallbackKind { name: "use", bit: "BLOCK_CALLBACK_USE", layout: "BlockUseCall", size: "BLOCK_USE_CALL_SIZE", answer: "handled" },
+        CallbackKind { name: "break", bit: "BLOCK_CALLBACK_BREAK", layout: "BlockBreakCall", size: "BLOCK_BREAK_CALL_SIZE", answer: "none" },
+        CallbackKind { name: "place", bit: "BLOCK_CALLBACK_PLACE", layout: "BlockPlaceCall", size: "BLOCK_PLACE_CALL_SIZE", answer: "delay" },
+    ]
+}
+
+fn entity_callback_kinds() -> List<CallbackKind> {
+    return [
+        CallbackKind { name: "tick", bit: "ENTITY_CALLBACK_TICK", layout: "EntityTickCall", size: "ENTITY_TICK_CALL_SIZE", answer: "none" },
+        CallbackKind { name: "interact", bit: "ENTITY_CALLBACK_INTERACT", layout: "EntityInteractCall", size: "ENTITY_INTERACT_CALL_SIZE", answer: "handled" },
+    ]
+}
+
+// The handlers `given` names, each (a callback's name, its function, empty for none), with their
+// kinds from `kinds`, in the kinds' order.
+fn callback_handlers(kinds: List<CallbackKind>, given: List<(str, String)>) -> List<(CallbackKind, String)> {
+    var out = List<(CallbackKind, String)>()
+    for k in kinds {
+        for (name, handler) in given {
+            if name == k.name and not handler.is_empty() {
+                out.push((k, handler.copy()))
+            }
+        }
+    }
+    return out
+}
+
+// The SNBT list of the callbacks `handlers` handle, for a definition's `callbacks`.
+fn callbacks_snbt(handlers: List<(CallbackKind, String)>) -> String {
+    var names = List<String>()
+    for (k, _) in handlers {
+        names.push("\"{k.name}\"")
+    }
+    return "[{names.join(", ")}]"
+}
+
+// The key a custom content `id`'s target is kept under, its registry's `registry` with it, so a
+// block and an entity type with the same ID keep a target each (CAL-2160).
+fn content_key(registry: str, id: String) -> String {
+    return "calcite:content:{registry}:{id}"
+}
+
+// `part_call` for the callbacks `handlers` route, each (its kind, the function that handles it),
+// for the target the part kept under `key`: the call's layout read, handed to its function, and
+// what that gives back answered as the host takes it.
+fn callback_call(g: mut Gen, key: String, handlers: List<(CallbackKind, String)>) -> String {
+    for k in ["matches_target", "output"] {
+        g.use_kit(String(k))
+    }
+    for s in ["CALL_KIND_CALLBACK", "RegionCtx"] {
+        g.use_sdk(String(s))
+    }
+    var arms = String()
+    for (k, handler) in handlers {
+        for s in [k.bit, k.layout, k.size] {
+            g.use_sdk(String(s))
+        }
+        let body = if k.answer == "delay" {
+            #"
+                    let delay = match #{handler}(ctx, call) {
+                        ok(n) => n,
+                        err(e) => return some(e.code),
+                    }
+                    if delay == 0 {
+                        return some(0)
+                    }
+                    var out = List<u8>()
+                    for k in 0u32..4 {
+                        out.push(u8.wrap(delay >> (8 * k)))
+                    }
+                    return match output(ctx, out) {
+                        ok => some(0),
+                        err(fault) => some(fault.code),
+                    }
+            "#
+        } else if k.answer == "handled" {
+            #"
+                    let took = match #{handler}(ctx, call) {
+                        ok(t) => t,
+                        err(e) => return some(e.code),
+                    }
+                    if not took {
+                        return some(0)
+                    }
+                    return match output(ctx, [1u8]) {
+                        ok => some(0),
+                        err(fault) => some(fault.code),
+                    }
+            "#
+        } else {
+            #"
+                    return match #{handler}(ctx, call) {
+                        ok => some(0),
+                        err(e) => some(e.code),
+                    }
+            "#
+        }
+        arms.push_str(#"
+                if bit == #{k.bit} and data.len() == 4 + #{k.size} {
+                    let call = #{k.layout}.read(data, 4)
+        #{body}
+                }
+        "#)
+        arms.push('\n')
+    }
+    return #"
+            fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+                if kind != CALL_KIND_CALLBACK or data.len() < 4 or not matches_target(token, String(#{quote(key)}), target) {
+                    return none
+                }
+                let ctx = RegionCtx { token: token }
+                let bit = u32(data[0]) | (u32(data[1]) << 8) | (u32(data[2]) << 16) | (u32(data[3]) << 24)
+        #{arms}
+                return some(0)
+            }
+    "#
+}
+
 /// A custom item, `id`, registered with the struct's fields at their defaults as its definition's
 /// keys: `max_stack`, an `i32` literal from 1 to 99; `components`, a `String` of SNBT for a
-/// compound of data components, such as `#"{'minecraft:rarity': 'rare'}"#`; and `block`, a
-/// `String` literal, the ID of the block it places. Each may be optional. A field with another
-/// name or type, a `max_stack` outside 1 to 99, a `block` that isn't an ID, or SNBT that doesn't
-/// parse to a compound, is refused. The struct's
-/// own `to_nbt` keeps `components` as its text; only the registered definition holds the parsed
-/// tag, and no call reads a definition back. Vanilla clients don't know custom items, so only
-/// clients with a mod that adds `id` can show it; `base` is refused for that reason.
+/// compound of data components, such as `#"{'minecraft:rarity': 'rare'}"#`; `block`, a
+/// `String` literal, the ID of the block it places; `base`, a `String` literal, the vanilla item
+/// a vanilla client is shown in its place; and `creative`, a `bool`, whether a creative player can
+/// make it. Each may be optional. `base` can be the attribute's argument instead of a field. A
+/// field with another name or type, a `max_stack` outside 1 to 99, a `block` or `base` that isn't
+/// an ID, or SNBT that doesn't parse to a compound, is refused. The struct's own `to_nbt` keeps
+/// `components` as its text; only the registered definition holds the parsed tag, and no call
+/// reads a definition back. The host refuses an item with no `base` unless the plugin has
+/// `modded_clients`, as only a client with a mod that adds `id` can show it.
 @attribute("was")
 pub fn item(decl: StructDecl, id: String, base: String = "") -> Generated ! String {
     return try content(decl, "@item", "REGISTRY_ITEM", id, base, item_keys())
@@ -2261,9 +3150,15 @@ pub fn item(decl: StructDecl, id: String, base: String = "") -> Generated ! Stri
 /// `data` as its text, as `@item` keeps `components`.
 /// Vanilla clients don't know custom entity types, so only clients with a mod that adds `id` can
 /// show it; `base` is refused for that reason.
+/// `on_tick` names the function its `tick` calls, `fn(ctx: RegionCtx, call: EntityTickCall) !
+/// AbiError`, after its own tick each tick, and `on_interact` the one a player's use of it calls,
+/// `fn(ctx: RegionCtx, call: EntityInteractCall) -> bool ! AbiError`, before the default: true
+/// means it handled the use, so the default doesn't run. Each is in its `callbacks`: a `callbacks`
+/// field lists it, or without one, it's sent with those its handlers handle.
 @attribute("was")
-pub fn entity(decl: StructDecl, id: String, base: String = "") -> Generated ! String {
-    return try content(decl, "@entity", "REGISTRY_ENTITY_TYPE", id, base, entity_keys())
+pub fn entity(decl: StructDecl, id: String, base: String = "", on_tick: String = "", on_interact: String = "") -> Generated ! String {
+    let handlers = callback_handlers(entity_callback_kinds(), [("tick", on_tick.copy()), ("interact", on_interact.copy())])
+    return try content(decl, "@entity", "REGISTRY_ENTITY_TYPE", id, base, entity_keys(), handlers)
 }
 
 /// A custom block, `id`, that behaves as the vanilla block `template`, with a state for each
@@ -2273,8 +3168,19 @@ pub fn entity(decl: StructDecl, id: String, base: String = "") -> Generated ! St
 /// default is a literal among its values, and together they're its default state. It has at most
 /// 65,536 states. Vanilla clients don't know custom blocks, so only clients with a mod that adds
 /// `id` can show it. `base` was this attribute's old name for `template`, and is refused.
+/// The `on_` arguments name the functions its callbacks call, each after its template's own:
+/// `on_neighbor` as a block next to it changes, `fn(ctx: RegionCtx, call: BlockNeighborCall) ->
+/// u32 ! AbiError`; `on_tick` as a tick scheduled for it comes, and `on_random_tick` as it ticks
+/// randomly, which makes each of its states tick randomly, both `fn(ctx: RegionCtx, call:
+/// BlockTickCall) -> u32 ! AbiError`; `on_place` as it's placed, `fn(ctx: RegionCtx, call:
+/// BlockPlaceCall) -> u32 ! AbiError`; and `on_break` as a player breaks it where vanilla's
+/// `playerDestroy` runs, outside creative mode with something that harvests it, `fn(ctx:
+/// RegionCtx, call: BlockBreakCall) ! AbiError`. Those that give a `u32` give the ticks after which the block
+/// ticks again, from 1 to 72000, or 0 for none. `on_use` runs before its template's use instead,
+/// `fn(ctx: RegionCtx, call: BlockUseCall) -> bool ! AbiError`: true means it handled the use, so
+/// the template's doesn't run.
 @attribute("was", "range", "values")
-pub fn block(decl: StructDecl, id: String, template: String = "minecraft:stone", base: String = "") -> Generated ! String {
+pub fn block(decl: StructDecl, id: String, template: String = "minecraft:stone", base: String = "", on_neighbor: String = "", on_tick: String = "", on_random_tick: String = "", on_use: String = "", on_break: String = "", on_place: String = "") -> Generated ! String {
     if not base.is_empty() {
         fail "`@block` takes the vanilla block it behaves as as `template`: write `template: {quote(base)}`"
     }
@@ -2321,18 +3227,44 @@ pub fn block(decl: StructDecl, id: String, template: String = "minecraft:stone",
             d.insert(String("default"), Tag.Compound(defaults))
             "#
     }
-    var out = Generated.new()
-    out.add(g.imports())
-    out.add(body)
-    out.add(content_id(n.copy(), id.copy()))
-    out.add(#"
-        impl Part for #{n} {
+    let given: List<(str, String)> = [("neighbor", on_neighbor.copy()), ("tick", on_tick.copy()), ("random_tick", on_random_tick.copy()), ("use", on_use.copy()), ("break", on_break.copy()), ("place", on_place.copy())]
+    let handlers = callback_handlers(block_callback_kinds(), given)
+    // One with handlers registers as its target is kept, for its calls to find it (CAL-2160).
+    let part = if handlers.is_empty() {
+        #"
             fn part_load(ctx: GlobalCtx) ! AbiError {
                 var d = LinkedMap<String, Tag>()
                 d.insert(String("template"), Tag.String(String(#{quote(template)})))
         #{states}
                 _ = try ctx.registry_register(REGISTRY_BLOCK, String(#{quote(id)}), to_bytes(Tag.Compound(d)))
             }
+        "#
+    } else {
+        let key = content_key("REGISTRY_BLOCK", id)
+        var names = String()
+        for (k, _) in handlers {
+            names.push_str("Tag.String(String({quote(k.name)})), ")
+        }
+        let call = callback_call(mut g, key.copy(), handlers)
+        #"
+            fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {
+                var d = LinkedMap<String, Tag>()
+                d.insert(String("template"), Tag.String(String(#{quote(template)})))
+                d.insert(String("callbacks"), Tag.List([#{names}]))
+        #{states}
+                let entry = try ctx.registry_register(REGISTRY_BLOCK, String(#{quote(id)}), to_bytes(Tag.Compound(d)))
+                targets.insert(String(#{quote(key)}), entry.raw)
+            }
+        #{call}
+        "#
+    }
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(body)
+    out.add(content_id(n.copy(), id.copy()))
+    out.add(#"
+        impl Part for #{n} {
+        #{part}
         }
         "#)
     out.add(g.helpers.copy())

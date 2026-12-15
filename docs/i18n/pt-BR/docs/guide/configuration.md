@@ -94,12 +94,16 @@ O heartbeat roda numa thread em segundo plano com timeouts curtos, falha em sil�
 
 O Calcite separa atualizações dentro da mesma versão de upgrades para versões mais novas do Minecraft:
 
-- `update` baixa a build mais recente para a sua versão atual do Minecraft, verifica o SHA-256 diretamente em `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`, salva o binário atual e a biblioteca Wasmtime ao lado dele como `calcite.prev` e `libwasmtime.so.prev` (`wasmtime.dll.prev`, `libwasmtime.dylib.prev`), troca os dois pelos novos juntos e faz um reinício sem queda sem desconectar jogadores (no Linux e macOS; no Windows renomeia o `.exe` em execução e reinicia de forma limpa). Uma build sem biblioteca Wasmtime, como as da 26.3, deixa a biblioteca ao lado do servidor como está. Use `update check` para só consultar, `update <tag>` para uma build específica e `update rollback` para restaurar o binário e a biblioteca anteriores. Depois de uma atualização interrompida e desfeita, o binário e a biblioteca em execução já são os de antes dela, então `update rollback` avisa que não há atualização para reverter e os deixa como estão. Se a última atualização de plugins deixou um ponto de restauração, `update rollback` também devolve `plugins/` e `plugins-data/` no reinício (veja [Plugins em upgrades e rollbacks](../hosting.md#plugins-across-upgrades-and-rollbacks)). `update --plugins` ainda não está disponível: atualiza só o Calcite e avisa.
+- `update` baixa a build mais recente para a sua versão atual do Minecraft, verifica o SHA-256 diretamente em `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`, salva o binário atual e a biblioteca Wasmtime ao lado dele como `calcite.prev` e `libwasmtime.so.prev` (`wasmtime.dll.prev`, `libwasmtime.dylib.prev`), troca os dois pelos novos juntos e faz um reinício sem queda sem desconectar jogadores (no Linux e macOS; no Windows renomeia o `.exe` em execução e reinicia de forma limpa). Uma build sem biblioteca Wasmtime, como as da 26.3, deixa a biblioteca ao lado do servidor como está. Use `update check` para só consultar, `update <tag>` para uma build específica e `update rollback` para restaurar o binário e a biblioteca anteriores. Depois de uma atualização interrompida e desfeita, o binário e a biblioteca em execução já são os de antes dela, então `update rollback` avisa que não há atualização para reverter e os deixa como estão. Se a última atualização de plugins deixou um ponto de restauração, `update rollback` também devolve `plugins/` e `plugins-data/` no reinício (veja [Plugins em upgrades e rollbacks](../hosting.md#plugins-across-upgrades-and-rollbacks)). `update --plugins` verifica primeiro o diretório de plugins que o `calcite.properties` escolhe (veja [O diretório de plugins](#the-plugin-directory)) e interrompe a atualização se essa verificação falhar. Instalar atualizações de plugins ainda não está disponível, e as chaves raiz do diretório oficial ainda não estão embutidas, então com ele atualiza só o Calcite e avisa.
 - `upgrade` (ou `upgrade <version>`) faz upgrade para uma versão mais nova do Minecraft (recusando downgrades). Antes de fazer backup ou baixar qualquer coisa, verifica cada plugin em `plugins/` contra o destino: a versão principal da API de plugins em `api_version`, um `mc_version` fixado e números de `protocol` fixados. Lista cada plugin que não é compatível e o motivo e, em uma linha separada, cada plugin que não dá para verificar porque a versão da API de plugins ou o protocolo do destino não é conhecido, e para. Releases de antes de o `releases.json` informar o protocolo não o têm, então, contra uma delas, um plugin que fixa `protocol` sempre para o upgrade. `upgrade <version> --force` continua mesmo assim; `--no-plugins` não pula a verificação. Por padrão faz backup da pasta do mundo em `backups/pre-upgrade-<from>-<timestamp>/` e, se houver plugins, de `plugins/` e `plugins-data/` em `backups/pre-upgrade-<from>-<timestamp>-plugins/` (`--no-backup` pula os dois), desconecta os jogadores com o aviso da nova versão e inicia o binário atualizado. Atualizações de plugins ainda não fazem parte de um upgrade. Use `upgrade check` para listar versões mais novas do Minecraft.
+
+Uma build Legacy x86-64-v2 (veja [Baixar uma build nightly](start.md#download-a-nightly)) só faz update e upgrade para builds Legacy. Quando a release que ela instalaria não tem arquivo Legacy, o `update` e o `upgrade` param com uma mensagem antes de fazer backup ou baixar qualquer coisa, e nunca instalam a build Standard x86-64-v3, que precisa de AVX2.
 
 A descoberta de releases lê `https://calcitemc.com/api/releases.json` para evitar limite de API do GitHub em IPs compartilhados de hospedagem, enquanto os arquivos e checksums são baixados diretamente do GitHub Releases. Configure `auto-update=off|check|apply` (`check` por padrão), `auto-update-when=anytime|empty` e `auto-upgrade=false` no `calcite.properties`.
 
 ## Plugins {#plugins}
+
+O padrão `plugin-reload-registry-policy=refuse` exige `/restart` quando recarregar um plugin alteraria registros sincronizados. A reconfiguração com jogadores conectados ainda não está disponível. Se você definir `reconfigure`, o servidor não inicia.
 
 Os plugins ficam em `plugins/`, ao lado de `server.properties`:
 
@@ -112,13 +116,26 @@ Os plugins ficam em `plugins/`, ao lado de `server.properties`:
 
 Para instalar um plugin WASM, escolha **uma só opção**: coloque `plugins/hello.calcite` com apenas `plugin.toml` e `plugin.wasm` na raiz do zip ou coloque `plugins/hello.wasm` e `plugins/hello.toml` lado a lado.
 
-O Calcite dá preferência à biblioteca nativa que corresponde ao sistema operacional e à CPU do servidor (por exemplo, `native/linux-x64.so`). Nesse caso, se o ID do plugin não estiver em `trusted-plugins`, o Calcite recusa o pacote em vez de usar WASM. Se não houver correspondência, usa `plugin.wasm` quando disponível.
+O Calcite dá preferência à biblioteca nativa que corresponde ao sistema operacional e à CPU do servidor (por exemplo, `native/linux-x64.so`). Nesse caso, se o ID do plugin não estiver em `trusted-plugins`, o Calcite recusa o pacote em vez de usar WASM, a menos que `wasm-plugins` o cite. Se não houver correspondência, usa `plugin.wasm` quando disponível.
+
+Para usar o `plugin.wasm` de um plugin no lugar, adicione o ID dele a `wasm-plugins` (separados por vírgula). Ele passa a rodar em WASM mesmo que tenha um build nativo ou não esteja em `trusted-plugins`, e um plugin listado sem `plugin.wasm` não é carregado. `wasm-plugins=*` faz o mesmo com todos os plugins que têm `plugin.wasm`. Um que não tenha é carregado como seria sem a opção, e o console o cita uma vez ("roda de forma nativa: ele não tem build WASM para wasm-plugins=*"). É possível combinar `*` e IDs: um ID listado sem `plugin.wasm` continua sendo recusado.
+
+Um plugin forçado a WASM mantém suas capacidades: um confiável continua recebendo todas as que pede, exceto `session_op`, como no nativo, e todas funcionam em WASM. O pacote `data/` dele não é carregado, porque só plugins nativos confiáveis carregam um. Ele também roda de outro jeito:
+
+- `usize` e `isize` têm 32 bits, não 64.
+- `plugin-heap-mb` limita a memória de cada uma das instâncias dele, e não o que uma única chamada ocupa, e essa memória dura entre chamadas e nunca diminui. As chamadas dele compartilham uma instância, e um plugin de terreno tem até 16 a mais para as etapas de geração do mundo.
+- Uma chamada que passa do orçamento de tempo é interrompida onde estiver, cerca de 1 ms depois (16 ms no Windows). Uma chamada nativa só é interrompida quando o combustível acaba, se foi compilada com ele, e uma que termina atrasada conta como falha.
+- Depois de um pânico, uma trap ou uma chamada interrompida por passar do orçamento, todas as chamadas seguintes falham até o plugin ser recarregado, embora as etapas de geração do mundo recebam uma instância nova. Num plugin nativo, a próxima chamada roda normalmente.
+
+Um replay roda os plugins de `plugins/` com o `calcite.properties` atual, seja qual for o que a gravação rodou. Fazer o replay de uma gravação com outro `wasm-plugins` só bate se os dois builds se comportarem igual.
 
 O Wasmtime é uma biblioteca compartilhada, separada do manifesto do plugin. Ao carregar o primeiro plugin WASM, o servidor procura primeiro o arquivo indicado por `CALCITE_WASMTIME` e depois `libwasmtime.so`, `wasmtime.dll` ou `libwasmtime.dylib` ao lado do executável do servidor. Ele não baixa o Wasmtime automaticamente.
 
 Os nomes das entradas do pacote não podem se repetir. O limite é de 512 MiB tanto em disco quanto após a descompactação, com no máximo 128 MiB por entrada e 1 MiB para `plugin.toml`. Um plugin nativo pode registrar até 128 linhas e 64 KiB por chamada, contando as quebras de linha dentro das mensagens.
 
 Eles são lidos em paralelo quando o servidor inicia e carregados na ordem que suas dependências exigem, e o console mostra quanto tempo cada um levou. Um plugin que entra em pânico ou estoura `plugin-tick-budget-ms` é interrompido sem parar o servidor e grava `crash-reports/plugin-<hora>-<id>.txt`. Depois de `plugin-fault-limit` falhas assim em `plugin-fault-window-seconds`, ele é desativado e os operadores são avisados no chat.
+
+Os orçamentos contam o tempo de CPU que as chamadas de um plugin usam na thread delas, então o tempo que a máquina gasta com outras coisas, como quando está sobrecarregada ou usando swap, não conta contra o plugin. Passado o quádruplo de um orçamento em tempo real, e nunca menos de 50 ms, um plugin estoura o orçamento seja qual for o tempo de CPU, o que pega um que dorme ou espera um lock ou E/S.
 
 Capacidades que um plugin não recebe só por pedir são concedidas em `plugins/capabilities.toml`, que também pode dar orçamentos próprios a um plugin (se o arquivo existir mas não puder ser lido ou analisado, nenhum plugin carrega até que seja corrigido):
 
@@ -130,13 +147,46 @@ tick-budget-ms = 20
 heap-mb = 512
 ```
 
-Um plugin que exporta serviços roda nas chamadas de outros plugins, e qualquer plugin pode chamá-lo. Cada chamada a um serviço para no teto, o menor entre o orçamento por tick do serviço e o que sobra para quem chama menos 1 ms, e quem chama é cobrado no máximo por isso. Um serviço que termina mais de 2 ms depois do teto tem culpa, não quem o chama (18 ms para um serviço WebAssembly no Windows). Ainda assim, o tick espera o serviço parar: um WebAssembly para no máximo cerca de 1 ms depois do teto, ou 16 ms no Windows, onde o temporizador do sistema anda em passos de 15,6 ms, e um nativo quando o combustível acaba, mais tarde quanto mais devagar o código dele roda para o combustível. Um serviço que tem uma falha grave por passar ainda mais do teto, como um nativo que dorme, segura o tick por mais tempo a cada vez, até que as falhas graves o desativem: com os padrões, depois de 5 em um minuto.
+Um plugin que exporta serviços roda nas chamadas de outros plugins, e qualquer plugin pode chamá-lo. Cada chamada a um serviço para no teto, o menor entre o orçamento por tick do serviço e o que sobra para quem chama menos 1 ms, e quem chama é cobrado no máximo por isso. Um serviço cujo tempo de CPU termina mais de 2 ms depois do teto tem culpa, não quem o chama (18 ms para um serviço WebAssembly no Windows), assim como um que leva em tempo real mais que o quádruplo do teto, e pelo menos 50 ms. Esse limite em tempo real conta também o tempo real dos serviços que o próprio serviço chama, e nunca é maior que o que sobra para quem chama do seu próprio quádruplo do orçamento, para o qual conta o tempo real dos serviços que ele chamou antes, nem menor que 2 ms depois do teto, e quem chama sem nada disso sobrando tem as chamadas a serviços recusadas. Ainda assim, o tick espera o serviço parar: um WebAssembly para no máximo cerca de 1 ms depois do teto, ou 16 ms no Windows, onde o temporizador do sistema anda em passos de 15,6 ms, e um nativo quando o combustível acaba, mais tarde quanto mais devagar o código dele roda para o combustível. Um serviço que tem uma falha grave por passar ainda mais do teto, como um nativo que dorme, segura o tick por mais tempo a cada vez, até que as falhas graves o desativem: com os padrões, depois de 5 em um minuto.
 
 Abrir uma biblioteca nativa pré-compilada pode executar código antes que o Calcite a inspecione. Só adicione o ID do plugin a `trusted-plugins` se confiar no binário, seja ele avulso ou parte de um pacote `.calcite`. Use o ID do manifesto ou, para uma biblioteca avulsa sem manifesto, o ID da mensagem de recusa. Plugins de confiança recebem todas as capacidades que solicitam, exceto `session_op`, que você precisa conceder explicitamente em `plugins/capabilities.toml`.
 
 Durante o desenvolvimento, adicione a `trusted-source-plugins` apenas os IDs dos plugins em cujo código-fonte você confia, separados por vírgulas. Isso permite compilar com `--safe-only` sem conceder permissões extras nem autorizar bibliotecas pré-compiladas. Não há isolamento do sistema: até um módulo auxiliar pode gravar arquivos ou parar o servidor. Se o código usar `unsafe`, `extern`, C (`[c]`) ou dependências extras, use `trusted-plugins` em vez disso.
 
 Nem `--dev` nem `compile-source-plugins` alteram a lista de confiança. O Calcite verifica a lista para pastas, código-fonte em pacotes e compilações em cache, e confere as bibliotecas em cache com o registro de compilação. Mantenha `plugins/` e `cache/plugins/` sob controle do servidor. Se um plugin derrubar o servidor, ele fica em quarentena até você executar `quarantine release <id>`.
+
+### O diretório de plugins {#the-plugin-directory}
+
+`update --plugins` baixa uma lista de chaves e um índice assinados de um diretório de plugins. Três configurações do `calcite.properties` escolhem qual:
+
+| Configuração | Padrão | O que define |
+| --- | --- | --- |
+| `plugin-directory-url` | `https://plugins.calcitemc.com/` | De onde `keys.json`, `index.json` e `blobs/` são baixados: `https://` e terminando em `/`, ou `http://` só nesta máquina |
+| `plugin-directory-id` | `official` | O ID que as assinaturas do diretório citam |
+| `plugin-directory-root-keys` | vazio | As chaves raiz de um diretório que não seja o oficial: cada uma um ID de chave, um espaço e a chave pública em 64 dígitos hexadecimais minúsculos, separadas por vírgulas |
+
+O diretório oficial, `official`, só é verificado pelas chaves raiz embutidas no Calcite. Nenhuma configuração adiciona uma: chaves raiz definidas junto com ele interrompem o `update --plugins`. Com outro endereço ele é um espelho, verificado com essas mesmas chaves.
+
+Um diretório próprio precisa do seu próprio ID, do seu endereço e de pelo menos uma chave raiz. `calx src/directory/keys.calx public ROOT.pem` mostra a chave pública de uma chave raiz. Um ID que seja `official` com outras maiúsculas, como `Official`, é recusado.
+
+Configurações que não podem ser usadas não impedem o servidor de iniciar: ao iniciar, ele registra o que está errado, e o `update --plugins` para com esse motivo, sem atualizar o Calcite, até que sejam corrigidas. O que foi visto de cada diretório fica em `plugin-directory/` ao lado do mundo, pelo ID.
+
+#### Assinar um diretório estático {#signing-a-static-directory}
+
+Um diretório próprio pode ser arquivos simples em uma hospedagem estática, assinados a partir de uma pasta de pacotes `.calcite` com `keys.calx sign-index`:
+
+1. Crie as chaves. `calx src/directory/keys.calx dev --dir DIR` cria chaves descartáveis para testes em `DIR` (uma chave raiz, uma chave online e uma lista de chaves) e mostra o ID do diretório, `dev`, e a chave raiz para `plugin-directory-root-keys`. Para um diretório de verdade, crie as duas chaves com `keys.calx new`, guarde a chave raiz offline e assine a lista de chaves com `keys.calx sign-keys`. As opções desses comandos estão no início de `src/directory/keys.calx`.
+2. Assine o índice:
+
+   ```sh
+   calx src/directory/keys.calx sign-index --online ONLINE.pem --online-id ID --keys keys.json \
+       --directory ID --bundles BUNDLES --state STATE --out OUT
+   ```
+
+   Cada pacote novo em `BUNDLES` é verificado como o diretório oficial verifica um envio, e listado. `OUT` recebe `keys.json`, `index.json` e `blobs/`.
+3. Envie `OUT` como está e defina `plugin-directory-url` com o endereço dele, `plugin-directory-id` com o ID e `plugin-directory-root-keys` com a chave raiz.
+
+Guarde `STATE` e não o sirva: cada índice é numerado a partir do último que ele assinou, e o Calcite recusa um índice mais antigo, ou outro com o mesmo número. Se `STATE` se perder, faça a raiz assinar uma lista de chaves com `--index-floor` acima do último índice. Um índice vale por 7 dias, ou menos com `--days`, e nunca além do fim da chave online na lista de chaves, então assine de novo antes que ele expire. Os pacotes novos são listados pela ordem do nome do arquivo, e o Calcite considera o último listado de um plugin como a release mais recente dele. Uma release continua listada depois que o pacote dela sai de `BUNDLES`, até que `--withdraw SHA256` a retire para sempre. `sign-index` não escreve nada em `OUT` quando um pacote é recusado ou foi retirado pelo índice de lá, a lista de chaves é mais antiga que a que está lá, o índice teria número igual ou menor que o de lá, ou `OUT` contém algo além dos arquivos do diretório.
 
 ### Migração de arquivos de plugins {#migrating-plugin-files}
 

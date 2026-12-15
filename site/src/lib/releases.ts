@@ -146,6 +146,7 @@ export async function fetchReleaseCatalog(formatDate: (iso: string) => string = 
 			committedDate: formatDate(meta?.committed ?? publishedAt),
 			htmlUrl: rel.html_url || releasePageUrl(rel.tag_name),
 			nightly: meta,
+			assets: rel.assets.map((a) => a.name),
 		};
 		const list = byVersion.get(version);
 		if (list) list.push(build);

@@ -1,0 +1,132 @@
+module test.plugin_tpa
+
+import plugin.bundle.{native_ext}
+import plugin.loader.{PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{make_dir_all, read, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, which}
+import test.support.hostile.{Rig, load_vanilla_data, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{closed, fixture_runtimes, run_child}
+
+const SAMPLE: str = "plugins/samples/tpa"
+
+fn build(dir: String, runtime: str) {
+    let calx = variable("CALX") ?? which("calx") else panic("TPA needs calx")
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    write(join(plugins.copy(), "tpa.toml"), read("{SAMPLE}/tpa.toml")!)!
+    let wasm = runtime == "wasm"
+    let ext = if wasm { "wasm" } else { native_ext() }
+    var args: List<String> = if wasm { ["build", "--target", "wasm32"] } else { ["build", "--plugin"] }
+    args.extend(["tpa.calx", "-o", join(plugins, "tpa.{ext}")])
+    let built = Command.new(calx).args(args).dir(String(SAMPLE)).env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").output()!
+    assert(built.status.success(), "{built.text()}{built.error_text()}")
+}
+
+fn start(dir: String, wasm: bool) -> Rig {
+    let plugins = join(dir.copy(), "plugins")
+    let config = join(plugins.copy(), "tpa")
+    make_dir_all(config.copy())!
+    write_text(join(config, "config.toml"), "expire_ticks = 20\n")!
+    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy() }
+    settings.budgets.tick_ms = 5000
+    if wasm {
+        settings.wasm = some(WasmConfig { allow_download: variable("CI") != none })
+    } else {
+        settings.trusted = ["tpa"]
+    }
+    var host = PluginHost.start(settings, [])
+    let startup = host.take_notices()
+    let runtime = if wasm { "wasm" } else { "native" }
+    assert(host.load_order == [String("tpa")] and host.plugins[0].runtime == runtime, "{runtime}: {startup}")
+    let net = Net.new()!
+    var server = open_server_on(load_vanilla_data(), Link.live(net), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+fn expect(rig: mut Rig, c: usize, text: str) -> String {
+    let packets = rig.clients[c].command_packets.take()!
+    rig.clients[c].command_packets = some([])
+    var seen = List<String>()
+    for (kind, body) in packets {
+        if kind != "system_chat" { continue }
+        var r = Reader.new(body.copy())
+        let json = ClientboundSystemChat.read(mut r)!.content.to_json()
+        if json.contains(text) { return json }
+        seen.push(json)
+    }
+    let notices = if let d = mut rig.server.driver.value { d.host.take_notices() } else { [] }
+    panic("missing {text}: {seen}; {notices}")
+}
+
+fn command(rig: mut Rig, c: usize, line: String, reply: str) {
+    rig.clients[c].command_packets = some([])
+    rig.send(c, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    rig.tick_n(3)
+    _ = expect(mut rig, c, reply)
+}
+
+fn exercise(dir: String, wasm: bool) {
+    var rig = start(dir, wasm)
+    var sam = rig.join("Sam")
+    let alex = rig.join("Alex")
+    rig.clients[alex].command_packets = some([])
+    command(mut rig, sam, "tpa Sam", "yourself")
+    command(mut rig, sam, "tpa Alex", "Request sent to Alex")
+    let prompt = expect(mut rig, alex, "Sam wants to teleport to you")
+    assert(prompt.contains("/tpaccept Sam") and prompt.contains("/tpdeny Sam"), prompt)
+
+    command(mut rig, alex, "tpdeny Sam", "Denied Sam")
+    _ = expect(mut rig, sam, "Alex denied your request")
+    command(mut rig, alex, "tpaccept", "No request to accept")
+
+    command(mut rig, sam, "tpa Alex", "Request sent to Alex")
+    rig.tick_n(22)
+    _ = expect(mut rig, sam, "Your request to Alex expired")
+    command(mut rig, alex, "tpaccept", "No request to accept")
+
+    command(mut rig, sam, "tpa Alex", "Request sent to Alex")
+    closed(mut rig, sam)
+    sam = rig.join("Sam")
+    command(mut rig, alex, "tpaccept Sam", "Sam logged out")
+
+    command(mut rig, sam, "tpa Alex", "Request sent to Alex")
+    rig.console("tp Alex 320.5 -60 0.5")
+    rig.accept_pending(alex)
+    assert(rig.clients[alex].at == (320.5, -60.0, 0.5))
+    command(mut rig, alex, "tpaccept", "Accepted Sam")
+    rig.accept_pending(sam)
+    assert(rig.clients[sam].at == (320.5, -60.0, 0.5))
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_TPA_DIR") {
+        exercise(dir, false)
+        return
+    }
+    if let dir = variable("CALCITE_TPA_WASM_DIR") {
+        exercise(dir, true)
+        return
+    }
+    let runtimes = fixture_runtimes(none, "CALCITE_BUILD_TPA_FIXTURES", ["tpa"])
+    assert(variable("CI") == none or runtimes.len() == 2, "CI needs both TPA runtimes")
+    for runtime in runtimes {
+        let dir = temp_dir()!
+        build(dir, runtime)
+        run_child("plugin_tpa", if runtime == "wasm" { "CALCITE_TPA_WASM_DIR" } else { "CALCITE_TPA_DIR" }, dir)
+        println("tpa-{runtime} ok")
+    }
+    println("ok")
+}

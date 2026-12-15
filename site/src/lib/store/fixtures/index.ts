@@ -146,12 +146,40 @@ const PROJECTS: Project[] = [
 	},
 ];
 
+// Each project's [directory] table: its category, summary and tags.
+const ABOUT: Record<string, [string, string, string[]]> = {
+	pillowferry: ['utility', 'Fall asleep with a ticket under your pillow. Wake up at a distant inn.', ['travel', 'inns', 'commands']],
+	mothmail: ['chat', 'Send a whisper by moth. It waits in the nearest lantern until dusk.', ['mail', 'lanterns', 'multiplayer']],
+	pulseplum: ['gameplay', 'Plant a spare heart. The fruit beats faster when its grower is in trouble.', ['farming', 'healing', 'survival']],
+	puddleswap: ['utility', 'Jump into two puddles at the same time to trade places in the rain.', ['multiplayer', 'commands', 'travel']],
+	cloudcustoms: ['gameplay', 'Intercept lost luggage from passing clouds and track down its owners.', ['loot', 'events', 'villagers']],
+	hatsenate: ['admin', 'Elect a mayor by passing a very tall hat around town.', ['permissions', 'voting', 'roleplay']],
+	stormsocket: ['utility', 'Turn a server storm into a light show on your desk.', ['lighting', 'weather', 'web']],
+	snailpress: ['world', 'A team of snails prints your world map, one slime trail at a time.', ['maps', 'snails', 'web']],
+	hedgejury: ['protection', 'Grow a living fence that votes on who can enter your garden.', ['gardens', 'anti-grief', 'permissions']],
+	whalefall: ['world', 'Build on the backs of sleeping sky whales. Every spring they migrate.', ['world-generation', 'sky-whales', 'seasons']],
+	moonballot: ['utility', 'Let spectators vote on the shape of tonight’s moon.', ['voting', 'streaming', 'events']],
+	quartzchoir: ['protection', 'Lock a mountain vault with a chord that takes three players to sing.', ['vaults', 'music', 'multiplayer']],
+	benchgossip: ['gameplay', 'Sit down to hear a secret left by the last person on the bench.', ['roleplay', 'furniture', 'social']],
+	foldling: ['library', 'A paper theatre library for tiny moving scenes inside books.', ['models', 'books', 'developer-tools']],
+	frostfolio: ['gameplay', 'Catch snowflakes in a book and replay the places they fell.', ['books', 'weather', 'collecting']],
+	brothclock: ['gameplay', 'Simmer a season in a soup pot and serve summer in December.', ['cooking', 'farming', 'seasons']],
+	sparetuesday: ['admin', 'Slip an extra day into the week for village fairs and crop contests.', ['calendar', 'farming', 'events']],
+	napline: ['utility', 'Ride a railway that only exists while the conductor is asleep.', ['railways', 'dreams', 'travel']],
+};
+
 function entry(p: Project, [version, , size, targets, compatibility]: Project['releases'][number]): Entry {
 	return {
 		schema_version: 1,
 		free: true,
 		approval: { decision: 'manually_approved', id: p.id, version, sha256: sha(`${p.id}@${version}`), size },
 		name: p.name,
+		summary: ABOUT[p.id][1],
+		category: ABOUT[p.id][0],
+		tags: ABOUT[p.id][2],
+		links: { source: `https://example.invalid/${p.id}`, issues: `https://example.invalid/${p.id}/issues` },
+		...(p.port ? {} : { license: 'MIT' }),
+		notes: `Release ${version}.`,
 		submission: p.submission,
 		...(p.submission === 'byo_ci' ? { provenance_badge: 'Verified CI Build' as const } : {}),
 		api_version: '1.0',

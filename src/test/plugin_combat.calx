@@ -1,0 +1,1440 @@
+/// Plugins' `combat` claims (CAL-2186, D2374): the ops' IDs, outcomes and layouts as the ABI has
+/// them; vanilla's answer worked out from an op's input alone, as worked out by hand; which
+/// answers are out of range, a later layer's as the first's; each op's chain of claims, a type's
+/// own ahead of `*`'s, a pin on a type no plugin claims, and the conflicts only in the ops both
+/// claims cover; what plugins' claims and limits at their load give, and the line a `*` claim of
+/// the ops that keep mobs off the workers logs; mobs in two areas running on workers side by side
+/// with no plugin or a `*` claim limited to an op no worker reaches, and not with a claim of every
+/// op on their type or on `*`; then a fight, with hits by console commands, mobs, a projectile's
+/// type, a fall and its share to a rider, and a player hit: plugins that hand every op on leave it
+/// as it is with none, on one worker or four; a replacement answering out of range or failing gets
+/// vanilla's answers, and a wrap over it a failed call; one answering otherwise changes it, the
+/// same replayed; and what an op reads: the attacker as the tick began, or as a task between ticks
+/// began, blocks live, armor where the damage bypasses it, the same on one worker and four, no
+/// writes, a draw of its own for each call, and one handoff. Then the `knockback` op (CAL-2187):
+/// vanilla's push worked out from its input alone, which answers are out of range, a mob's pushes
+/// with a claim asking and without, and a fight of pushes of every kind, of mobs and a player: a
+/// plugin handing each on leaves it as it is, on one worker or four, and reads each push's kind; a
+/// replacement answering out of range gets vanilla's; one answering otherwise moves each victim as
+/// it says.
+module test.plugin_combat
+
+import nbt.tag.{Tag}
+import plugin.abi_v1.{AbiHandle, COOLDOWN_IN_SIZE, COOLDOWN_OUT_SIZE, CooldownOut, DAMAGE_IN_SIZE, DAMAGE_SOURCE_SIZE, DamageSource, ENTITY_SNAPSHOT_SIZE, EntitySnapshot, HANDLE_PROVIDER}
+import plugin.abi_v1.{HIT_COOLDOWN_EXCESS, HIT_COOLDOWN_FULL, HIT_COOLDOWN_IGNORE, KNOCKBACK_IN_SIZE, KNOCKBACK_KIND_ATTACK, KNOCKBACK_KIND_EXPLOSION, KNOCKBACK_KIND_HURT, KNOCKBACK_KIND_PROJECTILE}
+import plugin.abi_v1.{KNOCKBACK_KIND_SHIELD, KNOCKBACK_KIND_SWEEP, PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_COUNT, PROVIDER_COMBAT_OP_ATTACK_STRENGTH, PROVIDER_COMBAT_OP_DAMAGE, PROVIDER_COMBAT_OP_INVULNERABILITY}
+import plugin.abi_v1.{PROVIDER_COMBAT_OP_KNOCKBACK, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_SERVICE_FAILED, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, VEC3_SIZE, Vec3}
+import plugin.block_rules.{RULE_OPS}
+import plugin.combat.{COMBAT_NAMED, COMBAT_RUNS, SOURCE_BYPASSES_ARMOR, SOURCE_BYPASSES_COOLDOWN, SOURCE_BYPASSES_EFFECTS, SOURCE_BYPASSES_ENCHANTMENTS, SOURCE_BYPASSES_RESISTANCE}
+import plugin.combat.{answer_in_range, cooldown_answer, cooldown_input, damage_answer, damage_input, knockback_answer, knockback_input, vanilla_answer}
+import plugin.host.{CLAIM_OPS, mob_handle, named_claim_ops}
+import plugin.loader.{Notice}
+import plugin.notices.{entries, why}
+import plugin.worldgen_selection.{Claim, Claimant, Selection}
+import protocol.ids.{packet_names}
+import protocol.play.{ON_GROUND, ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundPlayerAction, ServerboundUseItem}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import random.source.{RandomSource}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.log.{Level, Look}
+import std.bytes.{put_f32_le, put_f64_le, put_u32_le, put_u64_le}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe, which}
+import std.toml
+import test.plugin_mob_ai.{build_combat, faults_of, logs_of, mob_host, mob_server, same_lines, tagged_id}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server_on, packet, stopped}
+import world.chunk.{BlockStates}
+import world.damage.{Damage, DamageTypes}
+import world.digging.{RELEASE_USE_ITEM, STAB, START_DESTROY_BLOCK}
+import world.item_tracker.{lp_vec3_bytes}
+import world.living.{COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, HIT_EXCESS, HIT_FULL, HIT_IGNORE, KNOCK_ATTACK, KNOCK_EXPLOSION, KNOCK_HURT, KNOCK_PROJECTILE, KNOCK_SHIELD}
+import world.living.{KNOCK_SWEEP, Knock, LivingFacts, Reductions, Victim, WORKER_COMBAT_OPS, Warding, cooldown_rule, knock_motion, reduced_damage}
+import world.loot.{LootParams}
+import world.mob.{Mob, ZOMBIE}
+import world.pos.{BlockPos}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+// How many steps the fight runs once its mobs are summoned, a tick each.
+const STEPS: i32 = 100
+
+fn f32_bytes(v: f32) -> List<u8> {
+    var out = List<u8>()
+    put_f32_le(mut out, v)
+    return out
+}
+
+fn u32_bytes(v: u32) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, v)
+    return out
+}
+
+// The server's op IDs, outcomes and push kinds are the ABI's, the ops a worker's turn can reach
+// are the three a hurt or a push asks, which are the ops the server runs, the ops a `combat` claim
+// can be limited to are the four the ABI names and no other kind but `block_rules` names any, and
+// the layouts and inputs are the sizes the ABI says.
+fn ids() {
+    assert(COMBAT_DAMAGE == PROVIDER_COMBAT_OP_DAMAGE and COMBAT_COOLDOWN == PROVIDER_COMBAT_OP_INVULNERABILITY and COMBAT_KNOCKBACK == PROVIDER_COMBAT_OP_KNOCKBACK, "op IDs")
+    assert(COMBAT_NAMED == 15 and named_claim_ops(PROVIDER_COMBAT) == some(15u32) and CLAIM_OPS.len() == 2, "the ops a claim can be limited to")
+    for kind in 0..PROVIDER_COUNT {
+        assert(kind == PROVIDER_COMBAT or kind == PROVIDER_BLOCK_RULES or named_claim_ops(kind) == none, "provider kind {kind} names ops")
+    }
+    assert(HIT_IGNORE == HIT_COOLDOWN_IGNORE and HIT_EXCESS == HIT_COOLDOWN_EXCESS and HIT_FULL == HIT_COOLDOWN_FULL, "outcomes")
+    assert(KNOCK_HURT == KNOCKBACK_KIND_HURT and KNOCK_ATTACK == KNOCKBACK_KIND_ATTACK and KNOCK_SWEEP == KNOCKBACK_KIND_SWEEP, "push kinds")
+    assert(KNOCK_SHIELD == KNOCKBACK_KIND_SHIELD and KNOCK_PROJECTILE == KNOCKBACK_KIND_PROJECTILE and KNOCK_EXPLOSION == KNOCKBACK_KIND_EXPLOSION, "push kinds")
+    assert(WORKER_COMBAT_OPS == 13 and COMBAT_RUNS == 13, "the worker ops {WORKER_COMBAT_OPS} and the ops run {COMBAT_RUNS}")
+    assert(DAMAGE_SOURCE_SIZE == 56 and DAMAGE_IN_SIZE == 28 and COOLDOWN_IN_SIZE == 12 and COOLDOWN_OUT_SIZE == 8, "layout sizes")
+    assert(KNOCKBACK_IN_SIZE == 48 and VEC3_SIZE == 24, "push layout sizes")
+    let victim = EntitySnapshot { entity: 1, health: 20.0f32 }
+    let damage = damage_input(victim, DamageSource {}, Reductions { amount: 4.0f32 })
+    let cooldown = cooldown_input(victim, DamageSource {}, 4.0f32, 2.0f32, 15)
+    assert(damage.len() == 4 + ENTITY_SNAPSHOT_SIZE + 56 + 28 and cooldown.len() == 4 + ENTITY_SNAPSHOT_SIZE + 56 + 12, "input sizes {damage.len()} and {cooldown.len()}")
+    let push = knockback_input(victim, DamageSource {}, Knock { kind: KNOCK_HURT, strength: 0.4, resistance: 0.0, x: 1.0, z: 0.0 })
+    assert(push.len() == 4 + ENTITY_SNAPSHOT_SIZE + 56 + 48, "the push's input size {push.len()}")
+}
+
+// `r`'s bypasses as a source's flags.
+fn source_for(r: Reductions, cooldown: bool) -> DamageSource {
+    var flags = 0u32
+    if r.bypasses_armor { flags |= SOURCE_BYPASSES_ARMOR }
+    if r.bypasses_effects { flags |= SOURCE_BYPASSES_EFFECTS }
+    if r.bypasses_resistance { flags |= SOURCE_BYPASSES_RESISTANCE }
+    if r.bypasses_enchantments { flags |= SOURCE_BYPASSES_ENCHANTMENTS }
+    if cooldown { flags |= SOURCE_BYPASSES_COOLDOWN }
+    return DamageSource { damage_type: 9, attacker: 3, flags: flags }
+}
+
+// Vanilla's answer from an op's input alone is what the server works out of the same hit, each
+// worked out by hand from vanilla's rules, and there's none for an input that isn't the op's
+// whole input.
+fn vanilla_answers() {
+    let victim = EntitySnapshot { entity: 1, health: 20.0f32 }
+    let hits: List<(Reductions, f32)> = [
+        (Reductions { amount: 10.0f32 }, 10.0f32),
+        (Reductions { amount: 10.0f32, armor: 8.0f32, toughness: 2.0f32 }, 8.4f32),
+        (Reductions { amount: 7.0f32, armor: 20.0f32, toughness: 8.0f32, protection: 12.0f32 }, 0.9828f32),
+        (Reductions { amount: 7.0f32, armor: 30.0f32, protection: 25.0f32 }, 0.28f32),
+        (Reductions { amount: 10.0f32, resistance: 1 }, 6.0f32),
+        (Reductions { amount: 10.0f32, resistance: 4, protection: 8.0f32 }, 0.0f32),
+        (Reductions { amount: 5.0f32, armor: 10.0f32, share: some(0.5f32) }, 2.5f32),
+        (Reductions { amount: 6.0f32, witch: true, witch_resistant: true }, 0.9f32),
+        (Reductions { amount: 6.0f32, witch: true, itself: true, witch_resistant: true }, 0.0f32),
+        (Reductions { amount: 9.0f32, armor: 15.0f32, resistance: 2, protection: 6.0f32, bypasses_armor: true, bypasses_resistance: true }, 6.84f32),
+        (Reductions { amount: 9.0f32, armor: 15.0f32, resistance: 2, protection: 6.0f32, bypasses_effects: true, bypasses_enchantments: true }, 5.22f32),
+    ]
+    for (r, expected) in hits {
+        let input = damage_input(victim, source_for(r, false), r)
+        let (left, _) = reduced_damage(r)
+        let answer = vanilla_answer(PROVIDER_COMBAT_OP_DAMAGE, input.copy())
+        assert(answer == some(f32_bytes(left)), "vanilla's damage of {r.amount} left {left}, but its answer was {answer}")
+        let got = damage_answer(answer ?? []) ?? -1.0f32
+        assert((got - expected).abs() < 0.0001f32, "vanilla's damage of {r.amount} left {got}, not {expected}")
+        assert(vanilla_answer(PROVIDER_COMBAT_OP_INVULNERABILITY, input.copy()) == none, "a damage input as invulnerability's")
+        assert(vanilla_answer(PROVIDER_COMBAT_OP_ATTACK_STRENGTH, input.copy()) == none, "an op the server doesn't run")
+        assert(vanilla_answer(PROVIDER_COMBAT_OP_DAMAGE, input[0..input.len() - 1]) == none, "a short input")
+    }
+    // A hit while more than 10 ticks of the cooldown are left counts only past the last hurt's
+    // damage, unless it bypasses the cooldown; otherwise it's whole and starts 20 ticks.
+    let cooldowns: List<(f32, f32, i32, bool, u32, i32)> = [
+        (3.0f32, 5.0f32, 15, false, HIT_IGNORE, 0), (5.0f32, 5.0f32, 15, false, HIT_IGNORE, 0), (6.0f32, 5.0f32, 15, false, HIT_EXCESS, 0),
+        (3.0f32, 5.0f32, 11, false, HIT_IGNORE, 0), (6.0f32, 5.0f32, 11, false, HIT_EXCESS, 0), (3.0f32, 5.0f32, 10, false, HIT_FULL, 20),
+        (6.0f32, 5.0f32, 10, false, HIT_FULL, 20), (3.0f32, 5.0f32, 15, true, HIT_FULL, 20), (0.0f32, 0.0f32, 0, false, HIT_FULL, 20),
+    ]
+    for (amount, last, left, bypasses, outcome, ticks) in cooldowns {
+        let input = cooldown_input(victim, source_for(Reductions { amount: amount }, bypasses), amount, last, left)
+        let rule = cooldown_rule(amount, last, left, bypasses)
+        assert(rule == (outcome, ticks), "the cooldown of {amount} after {last} with {left} left came to {rule}")
+        let answer = vanilla_answer(PROVIDER_COMBAT_OP_INVULNERABILITY, input.copy())
+        assert(answer == some(CooldownOut { outcome: outcome, cooldown: ticks }.encode()), "the cooldown of {amount} after {last} with {left} left: {answer}")
+        assert(vanilla_answer(PROVIDER_COMBAT_OP_DAMAGE, input) == none, "an invulnerability input as damage's")
+    }
+    // Pushes of a victim moving 0.5 east, 0.25 down and 0.25 south, or still, and vanilla's motion
+    // after each, by hand: half across less the push along the way, on the ground half up and the
+    // push more, 0.4 at most; a projectile's along the way, a tenth up; an explosion's along the
+    // way up too; and the motion as it was where the push leaves none.
+    let moving = (0.5, -0.25, 0.25)
+    let still = (0.0, 0.0, 0.0)
+    let pushes: List<(Knock, (f64, f64, f64), bool, (f64, f64, f64))> = [
+        (Knock { kind: KNOCK_HURT, strength: 0.5, resistance: 0.5, x: 2.0, z: 0.0 }, moving, true, (0.0, 0.125, 0.125)),
+        (Knock { kind: KNOCK_HURT, strength: 0.5, resistance: 0.5, x: 2.0, z: 0.0 }, moving, false, (0.0, -0.25, 0.125)),
+        (Knock { kind: KNOCK_ATTACK, strength: 1.0, resistance: 0.0, x: 0.0, z: -4.0 }, still, true, (0.0, 0.4, 1.0)),
+        (Knock { kind: KNOCK_SWEEP, strength: 0.4, resistance: 1.0, x: 1.0, z: 0.0 }, moving, true, moving),
+        (Knock { kind: KNOCK_SHIELD, strength: 0.5, resistance: 0.0, x: 3.0, z: 4.0 }, still, true, (-0.3, 0.4, -0.4)),
+        (Knock { kind: KNOCK_PROJECTILE, strength: 1.2, resistance: 0.5, x: 0.0, z: 2.0 }, moving, true, (0.5, -0.25 + 0.1, 0.25 + 0.6)),
+        (Knock { kind: KNOCK_PROJECTILE, strength: 1.2, resistance: 1.5, x: 0.0, z: 2.0 }, moving, true, moving),
+        (Knock { kind: KNOCK_PROJECTILE, strength: 1.2, resistance: 0.0, x: 0.0, z: 0.0 }, moving, true, moving),
+        (Knock { kind: KNOCK_EXPLOSION, strength: 0.5, resistance: 0.5, x: 1.0, y: 2.0, z: -4.0 }, moving, false, (0.75, 0.25, -0.75)),
+        (Knock { kind: KNOCK_EXPLOSION, strength: 0.5, resistance: 1.0, x: 1.0, y: 2.0, z: -4.0 }, moving, true, moving),
+    ]
+    for (k, was, ground, expected) in pushes {
+        let (vx, vy, vz) = was
+        let flags = if ground { 1u32 } else { 0u32 }
+        let input = knockback_input(EntitySnapshot { entity: 1, health: 20.0f32, vx: vx, vy: vy, vz: vz, flags: flags }, DamageSource {}, k)
+        let answer = vanilla_answer(PROVIDER_COMBAT_OP_KNOCKBACK, input.copy())
+        let (ex, ey, ez) = expected
+        assert(answer == some(Vec3 { x: ex, y: ey, z: ez }.encode()), "vanilla's push of kind {k.kind}, {k.strength} less {k.resistance}, on the ground {ground}: {answer}")
+        assert((knock_motion(k, vx, vy, vz, ground) ?? was) == expected, "the server's push of kind {k.kind}")
+        assert(vanilla_answer(PROVIDER_COMBAT_OP_DAMAGE, input.copy()) == none, "a push input as damage's")
+        assert(vanilla_answer(PROVIDER_COMBAT_OP_KNOCKBACK, input[0..input.len() - 1]) == none, "a short push input")
+    }
+}
+
+// Which answers are out of range, and what the others come to.
+fn answers() {
+    let nan = u32_bytes(0x7fc00000u32)
+    let inf = u32_bytes(0x7f800000u32)
+    let damages: List<(List<u8>, f32?)> = [
+        ([], none), ([1u8, 2, 3], none), ([0u8, 0, 0, 0, 0], none), (f32_bytes(-1.0f32), none), (nan, none), (inf, none),
+        (f32_bytes(0.0f32), some(0.0f32)), (f32_bytes(2.5f32), some(2.5f32)), (f32_bytes(1000.0f32), some(1000.0f32)),
+    ]
+    for (out, expected) in damages {
+        assert(damage_answer(out.copy()) == expected, "damage answer {out}: {damage_answer(out.copy())}")
+    }
+    let cooldowns: List<(u32, i32, f32, f32, (u32, i32)?)> = [
+        (7u32, 0, 3.0f32, 2.0f32, none), (HIT_COOLDOWN_FULL, 1201, 3.0f32, 2.0f32, none), (HIT_COOLDOWN_FULL, -1, 3.0f32, 2.0f32, none),
+        (HIT_COOLDOWN_FULL, 0, 3.0f32, 2.0f32, some((HIT_FULL, 0))), (HIT_COOLDOWN_FULL, 1200, 3.0f32, 2.0f32, some((HIT_FULL, 1200))),
+        (HIT_COOLDOWN_EXCESS, 5, 2.0f32, 3.0f32, none), (HIT_COOLDOWN_EXCESS, 5, 3.0f32, 3.0f32, none), (HIT_COOLDOWN_EXCESS, 5, 4.0f32, 3.0f32, some((HIT_EXCESS, 0))),
+        (HIT_COOLDOWN_IGNORE, 9, 4.0f32, 3.0f32, some((HIT_IGNORE, 0))),
+    ]
+    for (outcome, ticks, amount, last, expected) in cooldowns {
+        let got = cooldown_answer(CooldownOut { outcome: outcome, cooldown: ticks }.encode(), amount, last)
+        assert(got == expected, "cooldown answer {outcome} {ticks} for {amount} after {last}: {got}")
+    }
+    assert(cooldown_answer([0u8, 0, 0, 0, 0, 0, 0], 3.0f32, 2.0f32) == none, "a short cooldown answer")
+    var short = Vec3 { x: 1.0 }.encode()
+    _ = short.pop()
+    var long = Vec3 { x: 1.0 }.encode()
+    long.push(0)
+    let pushes: List<(List<u8>, (f64, f64, f64)?)> = [
+        ([], none), (short, none), (long, none), (vec3_bits(0x7ff8000000000000u64, 0.0, 0.0), none), (vec3_bits(0xfff0000000000000u64, 0.0, 0.0), none),
+        (Vec3 { x: 10.5 }.encode(), none), (Vec3 { y: -10.000001 }.encode(), none), (Vec3 { z: 11.0 }.encode(), none),
+        (Vec3 { x: 10.0, y: -10.0, z: 0.0 }.encode(), some((10.0, -10.0, 0.0))), (Vec3 { x: 0.125, y: 0.25, z: -0.125 }.encode(), some((0.125, 0.25, -0.125))),
+    ]
+    for (out, expected) in pushes {
+        assert(knockback_answer(out.copy()) == expected, "push answer {out}: {knockback_answer(out.copy())}")
+    }
+    // A layer's answer is held to the same as the first layer's, read against the op's whole
+    // input, and an op this server doesn't run has none in range.
+    let victim = EntitySnapshot { entity: 1, health: 20.0f32 }
+    let hurt = damage_input(victim, DamageSource {}, Reductions { amount: 4.0f32 })
+    for (out, expected) in damages {
+        assert(answer_in_range(PROVIDER_COMBAT_OP_DAMAGE, hurt.copy(), out.copy()) == (expected != none), "damage answer {out} in range")
+    }
+    assert(not answer_in_range(PROVIDER_COMBAT_OP_ATTACK_STRENGTH, hurt.copy(), f32_bytes(1.0f32)), "an answer to an op not run")
+    for (outcome, ticks, amount, last, expected) in cooldowns {
+        let input = cooldown_input(victim, DamageSource {}, amount, last, 15)
+        let out = CooldownOut { outcome: outcome, cooldown: ticks }.encode()
+        assert(answer_in_range(PROVIDER_COMBAT_OP_INVULNERABILITY, input.copy(), out.copy()) == (expected != none), "cooldown answer {outcome} {ticks} for {amount} after {last} in range")
+        assert(not answer_in_range(PROVIDER_COMBAT_OP_INVULNERABILITY, input[0..input.len() - 1], out), "a cooldown answer to a short input")
+    }
+    let push = knockback_input(victim, DamageSource {}, Knock { kind: KNOCK_HURT, strength: 0.4, resistance: 0.0, x: 1.0, z: 0.0 })
+    for (out, expected) in pushes {
+        assert(answer_in_range(PROVIDER_COMBAT_OP_KNOCKBACK, push.copy(), out.copy()) == (expected != none), "push answer {out} in range")
+    }
+}
+
+// A `Vec3`'s bytes, its x from its bits.
+fn vec3_bits(x: u64, y: f64, z: f64) -> List<u8> {
+    var out = List<u8>()
+    put_u64_le(mut out, x)
+    put_f64_le(mut out, y)
+    put_f64_le(mut out, z)
+    return out
+}
+
+// The ops a level's hurts ask: none with no claim, a type's, which holds what `*` claims ask of
+// it, in place of `*`'s, and `*`'s for every other type.
+fn asks() {
+    var a = CombatAsks()
+    assert(a.is_empty() and not a.asks(5, COMBAT_DAMAGE) and not a.asks_any(5, WORKER_COMBAT_OPS), "no claim")
+    a.kinds.insert(5, 1u32 << COMBAT_COOLDOWN)
+    assert(a.asks(5, COMBAT_COOLDOWN) and not a.asks(5, COMBAT_DAMAGE) and not a.asks(6, COMBAT_COOLDOWN), "a type's claim")
+    a.any = 1u32 << COMBAT_DAMAGE
+    assert(a.asks(6, COMBAT_DAMAGE) and a.asks_any(6, WORKER_COMBAT_OPS) and not a.asks(5, COMBAT_DAMAGE), "`*` beside a type's")
+    assert(not a.asks_any(6, 1u32 << PROVIDER_COMBAT_OP_ATTACK_STRENGTH), "an op no claim asks")
+}
+
+// A level whose `combat` claims ask `knockback` of every type where `asks`, answering a push with
+// what was asked: its kind, a half more where its way was drawn; its strength; and the victim's
+// motion east with the way east added; or vanilla's motion where `vanilla`; or, where `way`, the
+// way east, the kind as before and the way south.
+struct Pushes {
+    asks: bool = true
+    vanilla: bool = false
+    way: bool = false
+}
+
+impl Warding for Pushes {
+    fn protection<R: RandomSource, V: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R, theirs: mut V) -> (f32, List<String>) {
+        _ = worn
+        _ = params
+        _ = random
+        _ = theirs
+        return (0.0f32, List<String>())
+    }
+    fn immune<R: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R) -> (bool, List<String>) {
+        _ = worn
+        _ = params
+        _ = random
+        return (false, List<String>())
+    }
+    fn combat_asks(self, kind: u32, op: u32) -> bool {
+        _ = kind
+        return self.asks and op == COMBAT_KNOCKBACK
+    }
+    fn combat_knockback(self, victim: Victim, d: Damage, types: DamageTypes, k: Knock) -> (f64, f64, f64)? {
+        _ = d
+        _ = types
+        if self.vanilla { return knock_motion(k, victim.vx, victim.vy, victim.vz, victim.on_ground) }
+        let drawn = if k.drawn { 0.5 } else { 0.0 }
+        if self.way { return some((k.x, f64(k.kind) + drawn, k.z)) }
+        return some((f64(k.kind) + drawn, k.strength, victim.vx + k.x))
+    }
+}
+
+// A zombie, the `n`th, in the air moving a quarter block east a tick.
+fn moving_zombie(lf: LivingFacts, kinds: MobFacts, n: i32) -> Mob {
+    var m = Mob.made(lf, kinds, ZOMBIE, 7u32, n, i64(n), 0.5, -50.0, 0.5)
+    m.living.body.on_ground = false
+    m.living.body.vx = 0.25
+    m.living.body.vy = 0.0
+    m.living.body.vz = 0.0
+    return m
+}
+
+fn velocity(m: Mob) -> (f64, f64, f64) {
+    return (m.living.body.vx, m.living.body.vy, m.living.body.vz)
+}
+
+// A mob's pushes: where a claim asks, the answer, asked with the push's kind, strength and way,
+// one drawn where it's too short to tell, as vanilla draws it, and asked of a push of nothing too; where none asks,
+// vanilla's; an armor stand's never asked, and one that takes no knockback never pushed; a
+// projectile's moving none that can't be pushed; and the answer to a push the server makes
+// itself, an explosion's, none where it's vanilla's own, none's asked, or it's an armor stand or
+// one that can't be pushed.
+fn asked_pushes(v: Vanilla) {
+    let regs = v.registries.value.copy()
+    let blocks = regs.find_builtin(String("block")) ?? panic("no block registry")
+    let fluids = regs.find_builtin(String("fluid")) ?? panic("no fluid registry")
+    let f = Facts.new(regs.builtin[blocks].copy(), regs.builtin[fluids].copy(), BlockStates.new([1], [1], 1))!
+    let lf = LivingFacts.new(f)
+    let kinds = MobFacts.vanilla(4, [1], [2])
+    let d = Damage.of(lf.damage, "mob_attack")
+    let asked = Pushes {}
+    let unasked = Pushes { asks: false }
+    var hit = moving_zombie(lf, kinds, 1)
+    hit.living.knockback_by(lf, 0.5, 2.0, 0.0, KNOCK_ATTACK, d, asked)
+    assert(velocity(hit) == (1.0, 0.5, 2.25), "an attack's push asked: {velocity(hit)}")
+    var plain = moving_zombie(lf, kinds, 2)
+    plain.living.knockback_by(lf, 0.5, 2.0, 0.0, KNOCK_ATTACK, d, unasked)
+    assert(velocity(plain) == (-0.375, 0.0, 0.0), "an attack's push unasked: {velocity(plain)}")
+    var drawn = moving_zombie(lf, kinds, 3)
+    drawn.living.knockback_by(lf, 0.4, 0.0, 0.0, KNOCK_HURT, d, asked)
+    let (kind, strength, _) = velocity(drawn)
+    assert(kind == 0.5 and strength == 0.4, "a hurt's push, its way drawn: {velocity(drawn)}")
+    // A way 0.002 across, whose square is under vanilla's 1.0E-5F, drawn as `knockback` draws it
+    // from the victim's random: a hundredth of one draw less the next, east and then south, again
+    // till its square isn't under it.
+    var aimless = moving_zombie(lf, kinds, 11)
+    var r = aimless.living.body.random
+    var (ex, ez) = (0.0, 0.0)
+    while ex * ex + ez * ez < 9.999999747378752e-6 {
+        ex = (r.next_double() - r.next_double()) * 0.01
+        ez = (r.next_double() - r.next_double()) * 0.01
+    }
+    aimless.living.knockback_by(lf, 0.4, 0.002, 0.0, KNOCK_HURT, d, Pushes { way: true })
+    assert(velocity(aimless) == (ex, 0.5, ez), "a short way drawn: {velocity(aimless)} against {ex}, {ez}")
+    var nothing = moving_zombie(lf, kinds, 4)
+    nothing.living.knockback_by(lf, 0.0, 1.0, 0.0, KNOCK_SWEEP, d, asked)
+    assert(velocity(nothing) == (2.0, 0.0, 1.25), "a sweep's push of nothing asked: {velocity(nothing)}")
+    var stand = moving_zombie(lf, kinds, 5)
+    stand.living.stand = true
+    stand.living.knockback_by(lf, 0.5, 2.0, 0.0, KNOCK_ATTACK, d, asked)
+    assert(velocity(stand) == (-0.375, 0.0, 0.0), "an armor stand's push: {velocity(stand)}")
+    var proof = moving_zombie(lf, kinds, 6)
+    proof.living.knock_proof = true
+    proof.living.knockback_by(lf, 0.5, 2.0, 0.0, KNOCK_ATTACK, d, asked)
+    assert(velocity(proof) == (0.25, 0.0, 0.0), "a push of one that takes none: {velocity(proof)}")
+    var shot = moving_zombie(lf, kinds, 7)
+    shot.living.arrow_pushed(lf, 1.2, 3.0, 0.0, d, asked)
+    assert(velocity(shot) == (4.0, 1.2, 3.25), "a projectile's push asked: {velocity(shot)}")
+    var shot_plain = moving_zombie(lf, kinds, 8)
+    shot_plain.living.arrow_pushed(lf, 1.2, 3.0, 0.0, d, unasked)
+    assert(velocity(shot_plain) == (0.25 + 1.2, 0.1, 0.0), "a projectile's push unasked: {velocity(shot_plain)}")
+    var fixed = moving_zombie(lf, kinds, 9)
+    fixed.living.body.unpushed = true
+    fixed.living.arrow_pushed(lf, 1.2, 3.0, 0.0, d, asked)
+    assert(velocity(fixed) == (0.25, 0.0, 0.0), "a projectile's push of one nothing pushes: {velocity(fixed)}")
+    let blast = Knock { kind: KNOCK_EXPLOSION, strength: 0.5, resistance: 0.0, x: 1.0, y: 0.0, z: 0.0 }
+    let blasted = moving_zombie(lf, kinds, 10)
+    assert(blasted.living.knock_answer(lf, blast, d, asked) == some((5.0, 0.5, 1.25)), "an explosion's push asked")
+    assert(blasted.living.knock_answer(lf, blast, d, unasked) == none, "an explosion's push unasked")
+    assert(blasted.living.knock_answer(lf, blast, d, Pushes { vanilla: true }) == none, "an explosion's push answered as vanilla's")
+    assert(stand.living.knock_answer(lf, blast, d, asked) == none and fixed.living.knock_answer(lf, blast, d, asked) == none, "an explosion's push of a stand or one nothing pushes")
+}
+
+fn handle(n: u32) -> AbiHandle {
+    return AbiHandle.make(HANDLE_PROVIDER, n, 0x500000 + n)
+}
+
+fn targets(pairs: List<(str, Claim)>) -> Map<String, Claim> {
+    var out = Map<String, Claim>()
+    for (key, c) in pairs {
+        out.insert(String(key), c)
+    }
+    return out
+}
+
+fn set_of(enabled: List<usize>) -> Set<usize> {
+    var on = Set<usize>()
+    for i in enabled {
+        on.insert(i)
+    }
+    return on
+}
+
+fn chain_of(s: Selection, key: str, op: u32, enabled: List<usize>) -> List<u32> {
+    var out = List<u32>()
+    for (_, h) in s.op_chain(String(key), op, set_of(enabled.copy())) {
+        out.push(h.index())
+    }
+    return out
+}
+
+// Each op's chain: the wraps, the highest priority first, then the first loaded; then one
+// replacement, pinned for the type, else pinned for `*` where that plugin claims `*`, else the
+// highest priority; a plugin's type claim in place of its `*` claim; and only the claims that
+// cover the op, of the plugins enabled.
+fn chains() {
+    var s = Selection()
+    s.claims = [
+        Claimant { index: 0, id: "a", targets: targets([("*", Claim { handle: handle(0), priority: 0, wrap: true })]) },
+        Claimant { index: 1, id: "b", targets: targets([("minecraft:zombie", Claim { handle: handle(1), priority: 0 })]) },
+        Claimant { index: 2, id: "c", targets: targets([("minecraft:zombie", Claim { handle: handle(2), priority: 5, wrap: true, ops: 1u32 << COMBAT_COOLDOWN })]) },
+        Claimant { index: 3, id: "d", targets: targets([("*", Claim { handle: handle(3), priority: 9 }), ("minecraft:zombie", Claim { handle: handle(4), priority: -1 })]) },
+        Claimant { index: 4, id: "e", targets: targets([("*", Claim { handle: handle(5), priority: -5 }), ("minecraft:pig", Claim { handle: handle(6), priority: 1, wrap: true })]) },
+    ]
+    let all: List<usize> = [0, 1, 2, 3, 4]
+    let zombie = chain_of(s, "minecraft:zombie", COMBAT_DAMAGE, all.copy())
+    assert(zombie == [0u32, 1], "the zombie's damage: {zombie}")
+    let cooled = chain_of(s, "minecraft:zombie", COMBAT_COOLDOWN, all.copy())
+    assert(cooled == [2u32, 0, 1], "the zombie's cooldown: {cooled}")
+    let pig = chain_of(s, "minecraft:pig", COMBAT_DAMAGE, all.copy())
+    assert(pig == [6u32, 0, 3], "the pig's damage: {pig}")
+    let without = chain_of(s, "minecraft:zombie", COMBAT_COOLDOWN, [1usize, 2, 3])
+    assert(without == [2u32, 1], "the zombie's cooldown without the first plugin: {without}")
+    let pinned = toml.parse(String("\"minecraft:zombie\" = \"d\"\n\"*\" = \"e\"\n"))!
+    assert(s.configure(pinned), "the pins")
+    let zombie_pinned = chain_of(s, "minecraft:zombie", COMBAT_DAMAGE, all.copy())
+    assert(zombie_pinned == [0u32, 4], "the zombie's damage pinned: {zombie_pinned}")
+    // The `*` pin's plugin claims the pig apart, a wrap in place of its `*` replacement there,
+    // so the pin passes the pig by and the replacement is the highest priority's.
+    let pig_pinned = chain_of(s, "minecraft:pig", COMBAT_DAMAGE, all.copy())
+    assert(pig_pinned == [6u32, 0, 3], "the pig's damage with `*` pinned: {pig_pinned}")
+    let husk = chain_of(s, "minecraft:husk", COMBAT_DAMAGE, all.copy())
+    assert(husk == [0u32, 5], "the husk's damage with `*` pinned: {husk}")
+    let husk_without = chain_of(s, "minecraft:husk", COMBAT_DAMAGE, [0usize, 1, 2, 3])
+    assert(husk_without == [0u32, 3], "the husk's damage with the `*` pin's plugin disabled: {husk_without}")
+    let two: List<usize> = [0, 1]
+    let zombie_only: List<String> = [String("minecraft:zombie")]
+    // A plugin's claim on a type replaces it ahead of another's `*` claim of a higher priority,
+    // which replaces the rest, and the two don't conflict.
+    var typed = Selection()
+    typed.claims = [
+        Claimant { index: 0, id: "a", targets: targets([("minecraft:zombie", Claim { handle: handle(10), priority: 1 })]) },
+        Claimant { index: 1, id: "b", targets: targets([("*", Claim { handle: handle(11), priority: 10 })]) },
+    ]
+    let typed_zombie = chain_of(typed, "minecraft:zombie", COMBAT_DAMAGE, two.copy())
+    let typed_husk = chain_of(typed, "minecraft:husk", COMBAT_DAMAGE, two.copy())
+    assert(typed_zombie == [10u32] and typed_husk == [11u32], "a type's claim beside a higher `*` claim: the zombie {typed_zombie}, the husk {typed_husk}")
+    let none_found = typed.op_conflicts([String("*"), String("minecraft:zombie")], COMBAT_RUNS, set_of(two.copy()))
+    assert(none_found.is_empty(), "a type's claim beside a `*` claim conflicts: {none_found.len()}")
+    // A pin on a type no plugin claims of its own picks among the `*` claims for it, and only it.
+    var stars = Selection()
+    stars.claims = [
+        Claimant { index: 0, id: "a", targets: targets([("*", Claim { handle: handle(20), priority: 5 })]) },
+        Claimant { index: 1, id: "b", targets: targets([("*", Claim { handle: handle(21), priority: 0 })]) },
+    ]
+    assert(stars.configure(toml.parse(String("\"minecraft:zombie\" = \"b\"\n"))!), "the zombie's pin")
+    let star_zombie = chain_of(stars, "minecraft:zombie", COMBAT_DAMAGE, two.copy())
+    let star_husk = chain_of(stars, "minecraft:husk", COMBAT_DAMAGE, two.copy())
+    assert(star_zombie == [21u32] and star_husk == [20u32], "a type pinned to a `*` claim: the zombie {star_zombie}, the husk {star_husk}")
+    assert(stars.pinned() == zombie_only, "the pinned types: {stars.pinned()}")
+    // Two claims on a type conflict only in the ops both cover, once for an outcome the ops share.
+    var masks = Selection()
+    masks.claims = [
+        Claimant { index: 0, id: "a", targets: targets([("minecraft:zombie", Claim { handle: handle(30), priority: 0, ops: 1u32 << COMBAT_COOLDOWN })]) },
+        Claimant { index: 1, id: "b", targets: targets([("minecraft:zombie", Claim { handle: handle(31), priority: 0 })]) },
+    ]
+    let damage_only = masks.op_conflicts(zombie_only.copy(), 1u32 << COMBAT_DAMAGE, set_of(two.copy()))
+    assert(damage_only.is_empty(), "a claim limited to the cooldown conflicts in the damage: {damage_only.len()}")
+    let run = masks.op_conflicts(zombie_only.copy(), COMBAT_RUNS, set_of(two.copy()))
+    assert(run.len() == 1 and run[0].target == "minecraft:zombie" and run[0].winner == "a" and run[0].others == ["b"], "the conflicts in the ops run: {run.len()}")
+}
+
+// Fails where loading the plugins refused one.
+fn refused(notices: List<Notice>, name: str) {
+    for n in notices {
+        if let Notice.Refused(id, problem) = n { panic("{name}: {id}: {why(problem, Locale.En)}") }
+    }
+}
+
+// What claims and limits give at a plugin's load, a limit on a `mob_ai` claim, whose kind names
+// no ops, `unsupported`, and on a `block_rules` claim, whose kind names ops 0 to 2, `ok`, but
+// `bad_argument` for op 3 (CAL-2203); no line for a `*` claim limited to an op the server doesn't
+// run, which no type's chains call, nor a block's for the `block_rules` claim limited so; and
+// for one that keeps every mob off the workers, a line in each language, its chains calling it.
+fn loads(dir: String, plugins: String) {
+    var ops = mob_host(dir.copy(), join(plugins.copy(), "combat-ops"), String("ops"), 5000, 1000, false, false)
+    let said = ops.take_notices()
+    refused(said, "ops")
+    let logs = logs_of(said, String("cops"))
+    let expected = "load {STATUS_CONFLICT} {STATUS_UNSUPPORTED} {STATUS_BAD_ARGUMENT} {STATUS_BAD_ARGUMENT} {STATUS_BAD_HANDLE} {STATUS_BAD_ARGUMENT} {STATUS_BAD_ARGUMENT} {STATUS_OK} {STATUS_UNSUPPORTED} {STATUS_BAD_ARGUMENT} {STATUS_OK}"
+    assert(logs == [expected], "cops's load: {logs}")
+    let lamp = ops.block_rule_chains()
+    assert(lamp.len() == 1 and lamp[0].0 == "minecraft:redstone_lamp" and lamp[0].1.len() == usize(RULE_OPS), "cops's block chains: {lamp.len()}")
+    for op in 0..lamp[0].1.len() {
+        assert(lamp[0].1[op].is_empty(), "cops's lamp claim is in op {op}'s chain")
+    }
+    for n in said {
+        if let Notice.CombatEveryMob(id) = n { panic("a `*` claim of an op not run said every mob ticks on the tick thread: {id}") }
+    }
+    let limited = ops.combat_chains()
+    assert(limited.len() == 1 and limited[0].0 == "*", "cops's chains: {limited.len()}")
+    for op in 0..limited[0].1.len() {
+        assert(limited[0].1[op].is_empty(), "cops's claim is in op {op}'s chain")
+    }
+    var every = mob_host(dir, join(plugins, "combat-vanilla"), String("every"), 5000, 1000, false, false)
+    let told = every.take_notices()
+    refused(told, "every")
+    let notice = Notice.CombatEveryMob(String("cvan"))
+    assert(told.contains(notice.copy()), "no line for a `*` claim of every op")
+    var lines = List<String>()
+    for loc in Locale.all() {
+        let e = entries(notice.copy(), loc, 60, 60)
+        assert(e.len() == 1 and e[0].level == Level.Warn and e[0].message.contains("cvan"), "the line in {loc}: {e.len()}")
+        let Look.Words(words) = e[0].look else panic("the line in {loc} isn't words")
+        assert(words.contains("cvan") and not lines.contains(words.copy()), "a language repeats another's line: {words}")
+        lines.push(words.copy())
+    }
+    assert(lines.len() == 5, "the line in {lines.len()} languages")
+    let all = every.combat_chains()
+    assert(all.len() == 1 and all[0].0 == "*", "cvan's chains")
+    for op in 0..all[0].1.len() {
+        let runs = (COMBAT_RUNS >> u32.wrap(op)) & 1 != 0
+        assert(all[0].1[op].len() == (if runs { 1usize } else { 0usize }), "cvan's op {op} chain: {all[0].1[op].len()}")
+    }
+}
+
+// What a fight came to: every mob's trace lines, the levels' draws, each plugin's log lines as
+// "{step} {id} {text}", the other notices, the tagged mobs' health and place at the end and the
+// player's, or in the knock fight where its victims were and how they moved at each of `LOOKS`,
+// the player's ID, the zombie's and the rider's, where the player was after the step they moved
+// in, the player's health after their hits, the zombie's health before its first hit and at the
+// end, each plugin's state, and the recording; in the knock fight, Mate's ID, the victims' tags
+// and IDs, and the motions Mate was sent of itself, each with its step, as `LpVec3` writes them.
+struct Fight {
+    trace: List<String> = []
+    tape: String = String()
+    logs: List<String> = []
+    notices: List<Notice> = []
+    health: List<String> = []
+    fighter: i32 = -1
+    zombie: i32 = -1
+    rider: i32 = -1
+    moved: f64 = 0.0
+    fighter_hit: f32 = 0.0f32
+    zombie_start: f32 = 0.0f32
+    zombie_end: f32 = 0.0f32
+    plugins: String = String()
+    log: List<u8> = []
+    mate: i32 = -1
+    victims: List<(String, i32)> = []
+    motions: List<(i32, List<u8>)> = []
+    impulses: List<(i32, List<u8>)> = []
+}
+
+fn split_lines(text: String) -> List<String> {
+    var out = List<String>()
+    for line in text.split("\n") {
+        if not line.is_empty() { out.push(line.copy()) }
+    }
+    return out
+}
+
+// The host's notices since, its plugins' log lines put down for the step `step`.
+fn heard(rig: mut Rig, f: mut Fight, step: i32) {
+    let d = mut rig.server.driver.value else return
+    for n in d.host.take_notices() {
+        if let Notice.Log(from, _, text) = n {
+            f.logs.push("{step} {from} {text}")
+            continue
+        }
+        f.notices.push(n.copy())
+    }
+}
+
+fn health_of(rig: Rig, id: i32) -> f32 {
+    let (_, health, _, _) = rig.server.living_turn(0, id) ?? panic("entity {id} is gone")
+    return health
+}
+
+// The console commands of the step `step`.
+fn commands(step: i32) -> List<String> {
+    if step == 4 { return [String("damage @e[tag=zombie,limit=1] 3 minecraft:generic")] }
+    if step == 5 {
+        let hit = String("damage @e[tag=zombie,limit=1] 2 minecraft:generic")
+        return [hit.copy(), hit]
+    }
+    if step == 6 { return [String("tp @e[tag=skeleton] 12.5 -60 20.5"), String("damage @e[tag=zombie,limit=1] 5 minecraft:mob_attack by @e[tag=skeleton,limit=1]")] }
+    if step == 10 { return [String("gamemode survival Fighter")] }
+    if step == 12 {
+        let hit = String("damage Fighter 2 minecraft:generic")
+        return [hit.copy(), hit.copy(), hit]
+    }
+    if step == 13 { return [String("gamemode creative Fighter")] }
+    if step == 30 { return [String("effect give @e[tag=zombie] minecraft:resistance 60 1"), String("damage @e[tag=zombie,limit=1] 4 minecraft:generic")] }
+    if step == 34 { return [String("damage @e[tag=wolf,limit=1] 1 minecraft:arrow by @e[tag=skeleton,limit=1]")] }
+    if step == 60 { return [String("damage @e[tag=zombie,limit=1] 3 minecraft:magic")] }
+    return []
+}
+
+// The fight: a zombie with no AI, in armor with a protection helmet, a skeleton and a wolf, a pig
+// that falls ten blocks with a pig riding it, and a player beside the zombie, in creative but for
+// steps 10 to 12. The zombie's hit by commands at step 4, twice at 5, and at 6, the last by the
+// skeleton, moved just before in a command of its own; at step 7 the player moves, breaks the
+// stone at 6, -60, 2 and hits the zombie, all in the tick; then the player's three hits in one
+// tick, the zombie with Resistance, the wolf by an arrow's type from the skeleton, which it
+// fights, and the zombie by magic.
+fn play_fight(rig: mut Rig, f: mut Fight) {
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "difficulty normal", "forceload add -16 -16 31 31"] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 {
+        rig.tick()
+    }
+    let now = rig.game_time()
+    let c = rig.join(String("Fighter"), some(now + 20))
+    f.fighter = rig.clients[c].id
+    rig.console(String("gamemode creative Fighter"))
+    rig.console(String("tp Fighter 4.5 -60 2.5 90 0"))
+    rig.accept_pending(c)
+    rig.console(String("setblock 6 -60 2 minecraft:stone"))
+    let summons = [
+        #"summon zombie 2.5 -60 2.5 {NoAI:1b,PersistenceRequired:1b,Tags:["zombie"],equipment:{chest:{id:"minecraft:iron_chestplate",count:1},head:{id:"minecraft:diamond_helmet",count:1,components:{"minecraft:enchantments":{"minecraft:protection":4}}}}}"#,
+        #"summon skeleton 12.5 -60 12.5 {PersistenceRequired:1b,Tags:["skeleton"]}"#,
+        #"summon wolf 8.5 -60 12.5 {PersistenceRequired:1b,Tags:["wolf"]}"#,
+        #"summon pig 8.5 -50 2.5 {PersistenceRequired:1b,Tags:["faller"],Passengers:[{id:"minecraft:pig",PersistenceRequired:1b,Tags:["rider"]}]}"#,
+    ]
+    for s in summons {
+        rig.console(String(s))
+    }
+    f.zombie = tagged_id(rig.server, "zombie")
+    assert(f.zombie >= 0, "no zombie")
+    f.rider = tagged_id(rig.server, "rider")
+    heard(mut rig, mut f, 0)
+    for step in 1..=STEPS {
+        for line in commands(step) {
+            rig.console(line)
+        }
+        if step == 7 {
+            rig.send(c, packet(ServerboundMovePlayerPos { x: 5.25, y: -60.0, z: 2.5, flags: ON_GROUND }, State.Play))
+            rig.send(c, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 6, y: -60, z: 2 }, direction: 1, sequence: 1 }, State.Play))
+            rig.send(c, packet(ServerboundAttack { entity_id: f.zombie }, State.Play))
+        }
+        rig.tick()
+        if step == 3 { f.zombie_start = health_of(rig, f.zombie) }
+        if step == 12 { f.fighter_hit = health_of(rig, f.fighter) }
+        if step == 7 {
+            let (_, _, x, _) = rig.server.living_turn(0, f.fighter) ?? panic("Fighter is gone")
+            f.moved = x
+        }
+        heard(mut rig, mut f, step)
+    }
+}
+
+// How many steps the knock fight runs once its victims are in place, a tick each.
+const KNOCK_STEPS: i32 = 176
+
+// The steps after which the knock fight puts down where its victims are and how they move: a few
+// ticks after each push, but for an arrow's, its flight's, and the explosion's own.
+const LOOKS: [i32; 9] = [6, 29, 53, 66, 79, 85, 88, 115, 175]
+
+// The step of the knock fight's explosion.
+const BLAST: i32 = 85
+
+// The step the knock fight's goats are summoned, each to ram what's nearest it.
+const RAMS: i32 = 116
+
+// Mate's motion where `cknock` answers its pushes.
+const MATE_PUSHED: (f64, f64, f64) = (0.125, 0.25, -0.125)
+
+// The knock fight's zombies, each with no AI: its tag, where it stands and the step it's looked at
+// after its push.
+fn knocked_zombies() -> List<(str, f64, f64, i32)> {
+    return [("khurt", 0.5, 0.5, 6), ("kattack", 8.5, 0.5, 29), ("ksweep", 16.5, 0.5, 53), ("kswept", 16.5, 1.7, 53), ("karrow", 24.5, 0.5, 66), ("kblast", 40.5, 0.5, 88), ("kjab", 52.0, 0.5, 115), ("kram", 69.5, 0.5, 175)]
+}
+
+// The console commands of the knock fight's step `step`: a zombie and Mate hurt by a skeleton's
+// hit at 3; Fighter with a knockback stick at 5; Fighter with a sword at 30; arrows from a bow
+// with Punch at 60, one at a zombie and one at Mate; Mate with a shield that blocks half of each
+// hit at 68, the skeleton beside it hitting them at 76, the shield gone at 78; Mate in a
+// chestplate with Blast Protection IV one point from breaking at 80, and primed TNT between a
+// zombie and Mate at 85; Fighter with a spear at 89; and at `RAMS`, a goat five blocks from a
+// zombie and one five blocks from Mate, each with nothing nearer to ram, and Mate on the team
+// nothing collides with, so the goat against them after the ram leaves their motion as it did.
+// Mate's moved beside each in a step before, or with the goats.
+fn knock_commands(step: i32) -> List<String> {
+    if step == 1 { return [String("tp Mate 2.5 -60 0.5")] }
+    if step == 3 { return [String("damage @e[tag=khurt,limit=1] 1 minecraft:mob_attack by @e[tag=ks,limit=1]"), String("damage Mate 1 minecraft:mob_attack by @e[tag=ks,limit=1]")] }
+    if step == 5 {
+        let stick = #"item replace entity Fighter weapon.mainhand with minecraft:stick[minecraft:enchantments={"minecraft:knockback":2}]"#
+        return [String("tp Fighter 10.5 -60 0.5 90 0"), String(stick), String("tp Mate 8.5 -60 2.5")]
+    }
+    if step == 30 { return [String("tp Fighter 18.5 -60 0.5 90 0"), String("item replace entity Fighter weapon.mainhand with minecraft:diamond_sword"), String("tp Mate 16.5 -60 -0.7")] }
+    if step == 55 { return [String("tp Mate 26.5 -60 0.5")] }
+    if step == 60 {
+        let bow = #"weapon:{id:"minecraft:bow",count:1,components:{"minecraft:enchantments":{"minecraft:punch":2}}}"#
+        return ["summon arrow 24.5 -59 -1.5 \{Motion:[0.0d,0.0d,1.0d],{bow}\}", "summon arrow 26.5 -59 -1.5 \{Motion:[0.0d,0.0d,1.0d],{bow}\}"]
+    }
+    if step == 68 {
+        let shield = #"item replace entity Mate weapon.mainhand with shield[blocks_attacks={block_delay_seconds:0.25f,damage_reductions:[{base:0.0f,factor:0.5f}],block_sound:"minecraft:item.shield.block"}]"#
+        return [String("tp Mate 32.5 -60 0.5 -90 0"), String(shield)]
+    }
+    if step == 76 { return [String("damage Mate 4 minecraft:mob_attack by @e[tag=ks2,limit=1]")] }
+    if step == 78 { return [String("item replace entity Mate weapon.mainhand with minecraft:air")] }
+    if step == 80 {
+        let worn = #"item replace entity Mate armor.chest with minecraft:iron_chestplate[minecraft:enchantments={"minecraft:blast_protection":4},minecraft:damage=239]"#
+        return [String("tp Mate 40.5 -60 3.5"), String(worn)]
+    }
+    if step == BLAST { return [String(#"summon tnt 40.5 -60 2.0 {fuse:0,explosion_power:2.0f}"#)] }
+    if step == 89 { return [String("tp Fighter 54.5 -60 0.5 90 0"), String("item replace entity Fighter weapon.mainhand with minecraft:wooden_spear")] }
+    if step == RAMS {
+        let goat = #"Brain:{memories:{"minecraft:long_jump_cooldown_ticks":{value:6000}}}"#
+        return ["summon goat 64.5 -60 0.5 \{{goat}\}", "summon goat 69.5 -60 -10.5 \{{goat}\}", String("tp Mate 64.5 -60 -10.5"), String("team join knocked Mate")]
+    }
+    return []
+}
+
+// A client's teleport accepted, then its standing on the ground where it was put, turned `yaw`
+// where that's given, and its tick's end, as the server takes one place a client tick.
+fn stood(rig: mut Rig, at: usize, x: f64, z: f64, yaw: f32? = none) {
+    rig.accept_pending(at)
+    if let y = yaw {
+        rig.send(at, packet(ServerboundMovePlayerPosRot { x: x, y: -60.0, z: z, y_rot: y, x_rot: 0.0f32, flags: ON_GROUND }, State.Play))
+    } else {
+        rig.send(at, packet(ServerboundMovePlayerPos { x: x, y: -60.0, z: z, flags: ON_GROUND }, State.Play))
+    }
+    rig.send(at, packet(ServerboundClientTickEnd {}, State.Play))
+}
+
+// What Fighter and Mate send in the knock fight's step `step`: each standing where they were put,
+// Fighter's hits on the zombie with the stick at 25 and on Mate at 26, and with the sword on the
+// zombie between another and Mate at 50; Mate raising the shield at 70 and lowering it at 77; and
+// Fighter's jab with the spear at 112, its attack charged again since it took the spear.
+fn knock_packets(rig: mut Rig, f: Fight, fighter: usize, mate: usize, step: i32) {
+    if step == 1 { stood(mut rig, mate, 2.5, 0.5) }
+    if step == 5 {
+        stood(mut rig, fighter, 10.5, 0.5)
+        stood(mut rig, mate, 8.5, 2.5)
+    }
+    if step == 25 { rig.send(fighter, packet(ServerboundAttack { entity_id: tagged(f, "kattack") }, State.Play)) }
+    if step == 26 { rig.send(fighter, packet(ServerboundAttack { entity_id: f.mate }, State.Play)) }
+    if step == 30 {
+        stood(mut rig, fighter, 18.5, 0.5)
+        stood(mut rig, mate, 16.5, -0.7)
+    }
+    if step == 50 { rig.send(fighter, packet(ServerboundAttack { entity_id: tagged(f, "ksweep") }, State.Play)) }
+    if step == 55 { stood(mut rig, mate, 26.5, 0.5) }
+    if step == 68 { stood(mut rig, mate, 32.5, 0.5, some(-90.0f32)) }
+    if step == 70 { rig.send(mate, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: -90.0f32, x_rot: 0.0f32 }, State.Play)) }
+    if step == 77 { rig.send(mate, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0, sequence: 0 }, State.Play)) }
+    if step == 80 { stood(mut rig, mate, 40.5, 3.5) }
+    if step == 89 { stood(mut rig, fighter, 54.5, 0.5, some(90.0f32)) }
+    if step == 112 { rig.send(fighter, packet(ServerboundPlayerAction { action: STAB, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0, sequence: 0 }, State.Play)) }
+    if step == RAMS { stood(mut rig, mate, 64.5, -10.5) }
+}
+
+// The ID of the knock fight's victim tagged `tag`.
+fn tagged(f: Fight, tag: str) -> i32 {
+    for (name, id) in f.victims {
+        if name == tag { return id }
+    }
+    panic("no victim tagged {tag}")
+}
+
+// The play packet ID of `name`.
+fn play_packet(name: str) -> i32 {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    for i in 0..names.len() {
+        if names[i] == name { return i32.wrap(i) }
+    }
+    panic("no play packet {name}")
+}
+
+// The motions Mate, the client `at`, was sent of itself in the step `step`, the packet `motion`,
+// and the impulses, `impulse`, and none of the others kept.
+fn self_motions(rig: mut Rig, f: mut Fight, at: usize, step: i32, motion: i32, impulse: i32) {
+    let raw = rig.clients[at].play_bytes.take() else return
+    for (id, payload) in raw {
+        if id != motion and id != impulse { continue }
+        var r = Reader.new(payload.copy())
+        let entity = match r.varint() {
+            ok(e) => e,
+            err(_) => continue,
+        }
+        if entity != f.mate { continue }
+        if id == motion { f.motions.push((step, r.rest())) } else { f.impulses.push((step, r.rest())) }
+    }
+    rig.clients[at].play_bytes = some([])
+}
+
+// Where each victim of the knock fight is after the step `step`, and how it's moving, Mate's as
+// the server holds them.
+fn look(rig: Rig, f: mut Fight, step: i32) {
+    for (name, id) in f.victims {
+        let (x, y, z, vx, vy, vz) = rig.server.living_motion(0, id) ?? panic("the {name} is gone after step {step}")
+        f.health.push("{step} {name} {x} {y} {z} {vx} {vy} {vz}")
+    }
+}
+
+// The knock fight: Fighter, in creative, and Mate, in survival with Resistance V, join apart from
+// the zombies, two skeletons and Mate's places, all with no AI, the zombie a goat rams on a team
+// nothing collides with, so the goat against it after leaves it as the ram did; then after the
+// ticks a player can't be hurt in once they join, each push of `knock_commands` and
+// `knock_packets` in turn.
+fn play_knocks(rig: mut Rig, f: mut Fight) {
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "difficulty normal", "forceload add -16 -16 79 15"] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 {
+        rig.tick()
+    }
+    let now = rig.game_time()
+    let fighter = rig.join(String("Fighter"), some(now + 20))
+    let mate = rig.join(String("Mate"), some(now + 40))
+    f.fighter = rig.clients[fighter].id
+    f.mate = rig.clients[mate].id
+    for c in ["gamemode creative Fighter", "gamemode survival Mate", "effect give Mate minecraft:resistance 1000 4 true", "tp Fighter 4.5 -60 -8.5", "tp Mate 6.5 -60 -8.5"] {
+        rig.console(String(c))
+    }
+    rig.accept_pending(fighter)
+    rig.accept_pending(mate)
+    for (tag, x, z, _) in knocked_zombies() {
+        rig.console("summon zombie {x} -60 {z} \{NoAI:1b,PersistenceRequired:1b,Tags:[\"{tag}\"]\}")
+    }
+    rig.console(String(#"summon skeleton 0.5 -60 4.5 {NoAI:1b,PersistenceRequired:1b,Tags:["ks"]}"#))
+    rig.console(String(#"summon skeleton 35.5 -60 0.5 {NoAI:1b,PersistenceRequired:1b,Tags:["ks2"]}"#))
+    rig.console(String("effect give @e[type=zombie] minecraft:resistance 1000 4 true"))
+    for c in ["team add knocked", "team modify knocked collisionRule never", "team join knocked @e[tag=kram]"] {
+        rig.console(String(c))
+    }
+    for (tag, _, _, _) in knocked_zombies() {
+        let id = tagged_id(rig.server, tag)
+        assert(id >= 0, "no {tag}")
+        f.victims.push((String(tag), id))
+    }
+    f.victims.push((String("Mate"), f.mate))
+    for _ in 0..80 {
+        rig.tick()
+    }
+    let motion = play_packet("set_entity_motion")
+    let impulse = play_packet("add_entity_motion")
+    rig.clients[mate].play_bytes = some([])
+    heard(mut rig, mut f, 0)
+    for step in 1..=KNOCK_STEPS {
+        for line in knock_commands(step) {
+            rig.console(line)
+        }
+        knock_packets(mut rig, f, fighter, mate, step)
+        rig.tick()
+        self_motions(mut rig, mut f, mate, step, motion, impulse)
+        if LOOKS.contains(step) { look(rig, mut f, step) }
+        heard(mut rig, mut f, step)
+    }
+}
+
+// The fight, or the knock fight with `knocking`, with the plugins in `plugins`, if any, on `threads`
+// workers, recorded with `record`.
+fn fight(v: Vanilla, dir: String, plugins: String?, name: str, threads: usize, record: bool = false, knocking: bool = false) -> Fight {
+    let original = unsafe { workers() }
+    set_workers(threads)
+    let net = Net.new()!
+    let link = if record { Link.record(net) } else { Link.live(net) }
+    var server = mob_server(v, link, join(dir.copy(), "world-{name}"))
+    let port = server.listen("127.0.0.1", 0)!
+    var f = Fight {}
+    if let folder = plugins {
+        var host = mob_host(dir.copy(), folder, String(name), 5000, 1000, record, false)
+        f.notices = host.take_notices()
+        refused(f.notices, name)
+        host.bind_registries(v.registries.copy())
+        server.install_plugins(host)
+    }
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    if knocking {
+        play_knocks(mut rig, mut f)
+    } else {
+        play_fight(mut rig, mut f)
+    }
+    f.trace = split_lines(rig.server.take_trace())
+    f.tape = rig.server.take_tape(false)
+    if not knocking {
+        for tag in ["zombie", "skeleton", "wolf", "faller", "rider"] {
+            let id = tagged_id(rig.server, tag)
+            if id < 0 {
+                f.health.push("{tag} gone")
+                continue
+            }
+            let (_, health, x, _) = rig.server.living_turn(0, id) ?? panic("{name}: the {tag} is gone")
+            f.health.push("{tag} {health} {x}")
+        }
+        let (_, health, x, _) = rig.server.living_turn(0, f.fighter) ?? panic("{name}: Fighter is gone")
+        f.health.push("Fighter {health} {x}")
+        f.zombie_end = health_of(rig, f.zombie)
+    }
+    if let d = rig.server.driver.value {
+        for p in d.host.plugins {
+            f.plugins.push_str("{p.manifest.id} {p.enabled} {p.guard.calls} {p.guard.faults}; ")
+        }
+    }
+    if record {
+        _ = rig.server.take_logs()
+        f.log = rig.server.take_log()
+    }
+    stopped(mut rig)
+    set_workers(original)
+    return f
+}
+
+// `log` replayed with the plugins in `plugins`: it must send and log what the recording did. Its
+// mobs' trace lines.
+fn replayed(v: Vanilla, dir: String, plugins: String, name: str, log: own List<u8>) -> List<String> {
+    var server = mob_server(v, Link.replay(log)!, join(dir.copy(), "world-{name}"))
+    var host = mob_host(dir, plugins, String(name), 5000, 1000, true, true)
+    host.bind_registries(v.registries.copy())
+    _ = host.take_notices()
+    server.install_plugins(host)
+    let report = server.replay_all()
+    assert(report.same(), "{name}: the replay differs: {report.to_string()}")
+    return split_lines(server.take_trace())
+}
+
+// `other` went as `plain` did, the motions and impulses Mate was sent of itself too.
+fn same_fight(plain: Fight, other: Fight, what: str) {
+    same_lines(plain.trace, other.trace, "the fight beside {what}")
+    assert(plain.tape == other.tape, "{what} changed the levels' draws")
+    assert(plain.health == other.health, "{what}: {other.health} against {plain.health}")
+    assert(plain.motions == other.motions, "{what} changed the motions Mate was sent: {other.motions} against {plain.motions}")
+    assert(plain.impulses == other.impulses, "{what} changed the impulses Mate was sent: {other.impulses} against {plain.impulses}")
+}
+
+// The lines `id` logged in the step `step`, each split at " | ".
+fn logged(f: Fight, step: i32, id: str) -> List<List<String>> {
+    var out = List<List<String>>()
+    let head = "{step} {id} "
+    for line in f.logs {
+        if not line.starts_with(head.copy()) { continue }
+        out.push(line[head.len()..].split(" | "))
+    }
+    return out
+}
+
+fn word(part: String, n: usize) -> String {
+    let words = part.split_whitespace()
+    return if n < words.len() { words[n].copy() } else { String() }
+}
+
+// What `cwatch` read and answered: the zombie's hits at steps 4 to 6, the attacker moved by a
+// command of its own before the hit's read where it went, as the hit's task began; at step 7 the
+// player, who moved earlier in the tick, read where the tick began, and the block they broke
+// earlier in it read live; the player's own hits, the first starting the cooldown the other two
+// are ignored in; the zombie's armor, magic's that bypasses it too; no write in any op, every
+// random drawn, each call of an op on one subject in one tick drawing apart, and no second
+// handoff; and the rider's share of its mount's fall.
+fn reads(f: Fight) {
+    let four = logged(f, 4, "cwatch")
+    assert(four.len() == 2 and word(four[0][0], 0) == "2" and word(four[1][0], 0) == "0", "step 4's calls: {four}")
+    assert(four[0][3] == "-" and four[0][7] == "8 {HIT_FULL} 20", "step 4's cooldown: {four[0]}")
+    let stone = word(four[0][4], 2)
+    assert(four[0][4] == "0 0 {stone}" and stone != "0", "the stone before it's broken: {four[0][4]}")
+    let five = logged(f, 5, "cwatch")
+    assert(five.len() == 2 and five[0][7] == "8 {HIT_IGNORE} 0" and five[1][7] == "8 {HIT_IGNORE} 0", "step 5's calls: {five}")
+    // The same op on the same mob at the same game time draws from a stream of its own each call.
+    assert(word(five[0][5], 1) != word(five[1][5], 1), "the zombie's two cooldowns at step 5 drew {word(five[0][5], 1)}")
+    let six = logged(f, 6, "cwatch")
+    let moved = "{12.5f64} {-60.0f64} {20.5f64}"
+    assert(six.len() == 2 and six[0][7] == "8 {HIT_EXCESS} 0", "step 6's calls: {six}")
+    assert(six[0][3] == moved and six[1][3] == moved, "the skeleton, moved before the hit's task, read at {six[0][3]}")
+    assert(word(six[1][2], 0) == "{2.0f32}", "the damage past the cooldown's: {six[1][2]}")
+    let seven = logged(f, 7, "cwatch")
+    assert(seven.len() == 1 and seven[0][7] == "8 {HIT_IGNORE} 0", "step 7's calls: {seven}")
+    assert(f.moved == 5.25, "Fighter ended step 7 at {f.moved}")
+    assert(word(seven[0][1], 1) != "0" and seven[0][3] == "{4.5f64} {-60.0f64} {2.5f64}", "the player read at {seven[0][3]}, not where the tick began")
+    assert(seven[0][4] == "0 0 0", "the stone broken earlier in the tick read {seven[0][4]}")
+    let twelve = logged(f, 12, "cwatch")
+    var ops = List<String>()
+    for line in twelve {
+        ops.push(word(line[0], 0))
+        let flags = u32.parse(word(line[0], 7)) ?? 0
+        assert(flags & 128 != 0, "the player's snapshot: {line[0]}")
+    }
+    assert(ops == ["2", "0", "2", "2"], "the player's hits' calls: {twelve}")
+    assert(twelve[0][7] == "8 {HIT_FULL} 20" and twelve[2][7] == "8 {HIT_IGNORE} 0" and twelve[3][7] == "8 {HIT_IGNORE} 0", "the player's cooldowns: {twelve}")
+    // The same op on the same subject at the same game time draws from a stream of its own each
+    // call.
+    let draws = [word(twelve[0][5], 1), word(twelve[2][5], 1), word(twelve[3][5], 1)]
+    assert(draws[0] != draws[1] and draws[1] != draws[2] and draws[0] != draws[2], "the player's cooldowns drew {draws}")
+    // The zombie's armor as each hit reads it, magic's that bypasses it too: its own 2, an iron
+    // chestplate's 6 and a diamond helmet's 3, and the helmet's toughness.
+    var armors = List<String>()
+    for step in [4, 60] {
+        for line in logged(f, step, "cwatch") {
+            if word(line[0], 0) == "0" { armors.push("{word(line[2], 1)} {word(line[2], 2)}") }
+        }
+    }
+    let worn = "{11.0f32} {2.0f32}"
+    assert(armors == [worn.copy(), worn], "the zombie's armor and toughness at steps 4 and 60: {armors}")
+    var victims = Set<String>()
+    for line in f.logs {
+        let parts = line.split(" | ")
+        assert(parts.len() == 9, "a line: {line}")
+        assert(word(parts[5], 0) == "0", "a draw: {line}")
+        // "{step} {id} {op} {entity} ...": the victim is the fourth word.
+        victims.insert(word(parts[0], 3))
+        assert(parts[6] == "{STATUS_WRONG_PHASE}", "a write in an op: {line}")
+        // A layer hands an op on once, to the next layer or to vanilla.
+        assert(parts[8] == "{STATUS_WRONG_PHASE}", "an op handed on twice: {line}")
+    }
+    assert(victims.len() >= 4, "{victims.len()} victims")
+    // The pig riding the one that fell took a share of its fall, which its type's claims answered.
+    let rider = "{mob_handle(f.rider)}"
+    var ridden = 0
+    for line in f.logs {
+        if word(line, 1) == "cwatch" and word(line, 3) == rider { ridden += 1 }
+    }
+    assert(f.rider >= 0 and ridden >= 2, "the rider's fall made {ridden} calls")
+}
+
+// `chalf`'s answers, half what vanilla left, each "{step} {entity} {answer}": what `cwatch`,
+// wrapping it, got back.
+fn halves(f: Fight) -> List<String> {
+    var halved = List<String>()
+    var victims = Set<String>()
+    for line in f.logs {
+        let words = line.split_whitespace()
+        if words.len() == 6 and words[1] == "chalf" and words[2] == "half" {
+            victims.insert(words[3].copy())
+            halved.push("{words[0]} {words[3]} {words[5]}")
+        }
+    }
+    var got = List<String>()
+    for line in f.logs {
+        let parts = line.split(" | ")
+        if parts.len() != 9 or word(parts[0], 1) != "cwatch" or word(parts[0], 2) != "0" or not victims.contains(word(parts[0], 3)) { continue }
+        got.push("{word(parts[0], 0)} {word(parts[0], 3)} {word(parts[7], 1)}")
+    }
+    assert(not halved.is_empty() and halved == got, "chalf's answers {halved} and what cwatch got {got}")
+    return halved
+}
+
+fn fights(v: Vanilla, dir: String, plugins: String) {
+    let plain = fight(v, dir.copy(), none, "plain", 1)
+    assert(plain.zombie_end < plain.zombie_start, "the zombie was never hurt: {plain.zombie_end}")
+    let passed = fight(v, dir.copy(), some(join(plugins.copy(), "combat-pass")), "pass", 1)
+    same_fight(plain, passed, "a plugin handing every op on")
+    let vanilla = fight(v, dir.copy(), some(join(plugins.copy(), "combat-vanilla")), "vanilla", 1)
+    same_fight(plain, vanilla, "a `*` plugin handing every op to vanilla")
+    let watched = fight(v, dir.copy(), some(join(plugins.copy(), "combat-watch")), "watch", 1)
+    same_fight(plain, watched, "the watcher")
+    reads(watched)
+    let crowd = fight(v, dir.copy(), some(join(plugins.copy(), "combat-watch")), "watch-workers", 4)
+    same_fight(plain, crowd, "the watcher on four workers")
+    same_lines(watched.logs, crowd.logs, "what the watcher read and got on four workers")
+    for f in [passed, vanilla, watched] {
+        assert(not f.plugins.contains(" false "), "a plugin was disabled: {f.plugins}")
+    }
+    // Out of range or failing, the replacement's answers are vanilla's, and only the failure, the
+    // zombie's first hit's, is a fault.
+    let bad = fight(v, dir.copy(), some(join(plugins.copy(), "combat-bad")), "bad", 1)
+    same_fight(plain, bad, "a replacement answering out of range")
+    let faults = faults_of(bad.notices, String("cbad"))
+    assert(faults == [String("combat.invulnerability returned -1 (bad_argument)")] and bad.plugins.starts_with("cbad true "), "cbad: {bad.plugins}, faults {faults}")
+    var ways = Set<String>()
+    for line in bad.logs {
+        let words = line.split_whitespace()
+        if words.len() == 5 and words[1] == "cbad" and words[2] == "bad" { ways.insert("{words[3]} {words[4]}") }
+    }
+    assert(ways.len() >= 4, "cbad answered out of range {ways.len()} ways: {bad.logs}")
+    // A wrap over that replacement gets a failed call where it answers out of range or fails,
+    // never the answer, and can't hand the op to vanilla after it; the hits are vanilla's.
+    let wrapped = fight(v, dir.copy(), some(join(plugins.copy(), "combat-wrapped")), "wrapped", 1)
+    same_fight(plain, wrapped, "a wrap over a replacement answering out of range")
+    for step in [4, 5, 6] {
+        let calls = logged(wrapped, step, "cwatch")
+        assert(not calls.is_empty(), "the wrap wasn't called at step {step}")
+        for parts in calls {
+            let status = i32.parse(word(parts[7], 0)) ?? 0
+            assert(status < 0 and parts[7].ends_with(" 0 bytes") and parts[8] == "{STATUS_WRONG_PHASE}", "the wrap got {parts[7]}, then {parts[8]}, at step {step}")
+        }
+    }
+    for parts in logged(wrapped, 5, "cwatch") {
+        assert(parts[7] == "{STATUS_SERVICE_FAILED} 0 bytes", "the wrap got {parts[7]} for an answer out of range")
+    }
+    // A whole hit with no cooldown for every hit, the player's too, and half the damage vanilla
+    // leaves: every hit on the zombie and the player is called and takes what was answered, and
+    // the fight replays as recorded.
+    let halved = fight(v, dir.copy(), some(join(plugins.copy(), "combat-half")), "half", 1, true)
+    let answered = halves(halved)
+    // The player's hits are step 12's; the zombie's, the others. The plugin names each by its
+    // handle, not its ID.
+    var steps = List<String>()
+    var half_lost = 0.0f32
+    var zombie = String()
+    var fighter = String()
+    for answer in answered {
+        let words = answer.split_whitespace()
+        steps.push(words[0].copy())
+        let player = words[0] == "12"
+        let seen = if player { fighter.copy() } else { zombie.copy() }
+        assert(seen.is_empty() or seen == words[1], "two victims for one: {answered}")
+        if player {
+            fighter = words[1].copy()
+        } else {
+            zombie = words[1].copy()
+            half_lost += f32.parse(words[2].copy()) ?? 0.0f32
+        }
+    }
+    assert(steps == ["4", "5", "5", "6", "7", "12", "12", "12", "30", "60"] and zombie != fighter, "the hits chalf answered: {answered}")
+    let lost = halved.zombie_start - halved.zombie_end
+    assert(halved.zombie_start == plain.zombie_start and (lost - half_lost).abs() < 0.001f32, "the zombie lost {lost} against the answers' {half_lost}")
+    assert(halved.fighter_hit == plain.fighter_hit - 1.0f32, "the player's three hits left {halved.fighter_hit} against vanilla's one's {plain.fighter_hit}")
+    let again = replayed(v, dir, join(plugins, "combat-half"), "half-replayed", halved.log.copy())
+    same_lines(halved.trace, again, String("the halved fight replayed"))
+}
+
+// Where in the knock fight a victim at x stood: A for the skeleton's hits, B for the stick's, C
+// for the sword's, D for the arrows', E for the shield's, F for the TNT's, G for the spear's and
+// H for the goats'.
+fn station(x: f64) -> String {
+    if x < 4.0 { return String("A") }
+    if x < 12.0 { return String("B") }
+    if x < 20.0 { return String("C") }
+    if x < 28.0 { return String("D") }
+    if x < 36.0 { return String("E") }
+    if x < 48.0 { return String("F") }
+    if x < 60.0 { return String("G") }
+    return String("H")
+}
+
+// A push `cwatch` was asked of in the knock fight: its step; the victim, as where it stood and
+// whether it's the zombie, the zombie swept beside it or Mate; the damage type it came with; the
+// push's words; the victim's velocity when it was asked; and the velocity that came back, if one
+// did.
+struct Push {
+    step: String
+    key: String
+    source: String
+    words: List<String>
+    was: (f64, f64, f64)
+    got: (f64, f64, f64)?
+}
+
+// The push of a line of `cwatch`'s in the knock fight, none for its other lines.
+fn push_line(line: String) -> Push? {
+    let parts = line.split(" | ")
+    let words = parts[0].split_whitespace()
+    if parts.len() != 9 or words.len() != 13 or words[1] != "cwatch" or words[2] != "3" { return none }
+    var at = List<f64>()
+    for i in [5usize, 7, 10, 11, 12] {
+        at.push(f64.parse(words[i].copy()) ?? panic("a victim's place or velocity: {line}"))
+    }
+    let back = parts[7].split_whitespace()
+    var got: (f64, f64, f64)? = none
+    if back.len() == 4 {
+        let x = f64.parse(back[1].copy()) ?? panic("an answer: {line}")
+        let y = f64.parse(back[2].copy()) ?? panic("an answer: {line}")
+        let z = f64.parse(back[3].copy()) ?? panic("an answer: {line}")
+        got = some((x, y, z))
+    }
+    let flags = u32.parse(words[9].copy()) ?? panic("a victim's flags: {line}")
+    let who = if flags & 128 != 0 { "Mate" } else if at[1] > 1.0 { "swept" } else { "zombie" }
+    let source = parts[1].split_whitespace()[0].copy()
+    return some(Push { step: words[0].copy(), key: "{station(at[0])} {who}", source: source, words: parts[2].split_whitespace(), was: (at[2], at[3], at[4]), got: got })
+}
+
+// The kinds of the pushes `cwatch` was asked of in the knock fight, in order, by victim. Each
+// push's strength is its kind's: 0.4 as a float for a hurt's and a sweep's, half the stick's
+// Knockback II for the stick's, 0.5 for the shield's, and some for the arrow's, the explosion's
+// and the goats' rams; none resisted more than nothing, Mate's Blast Protection broken by the
+// explosion's hurt before its push is asked, and none's way drawn.
+fn pushed(f: Fight) -> Map<String, String> {
+    var out = Map<String, String>()
+    for line in f.logs {
+        let p = push_line(line) else { continue }
+        let kind = p.words[0].copy()
+        let strength = f64.parse(p.words[1].copy()) ?? panic("a push's strength: {line}")
+        let resistance = f64.parse(p.words[2].copy()) ?? panic("a push's resistance: {line}")
+        if kind == "0" or kind == "2" {
+            assert(strength == f64(0.4f32), "a hurt's or a sweep's push of {strength}: {line}")
+        } else if kind == "1" and not p.key.starts_with("H") {
+            assert(strength == 1.0, "the stick's push of {strength}: {line}")
+        } else if kind == "3" {
+            assert(strength == 0.5, "the shield's push of {strength}: {line}")
+        } else {
+            assert(strength > 0.0, "a push of {strength}: {line}")
+        }
+        assert(resistance == 0.0 and p.words[6] == "0", "a push resisted or its way drawn: {line}")
+        let had = if let h = out.find(p.key.copy()) { h.copy() } else { String() }
+        out.insert(p.key.copy(), if had.is_empty() { kind } else { "{had} {kind}" })
+    }
+    return out
+}
+
+// The damage type of the first push `cwatch` was asked of in `f` of the victim `key` of the kind
+// `kind`.
+fn push_source(f: Fight, key: str, kind: str) -> String {
+    for line in f.logs {
+        let p = push_line(line) else { continue }
+        if p.key == key and p.words[0] == kind { return p.source }
+    }
+    panic("no push of the {key} of kind {kind}")
+}
+
+// Where the knock fight's victim `name` was after the step `step` and how it moved: x, y, z and
+// its motion along each.
+fn looked(f: Fight, step: i32, name: str) -> List<f64> {
+    let head = "{step} {name} "
+    for line in f.health {
+        if not line.starts_with(head.copy()) { continue }
+        var out = List<f64>()
+        for w in line[head.len()..].split_whitespace() {
+            out.push(f64.parse(w.copy()) ?? panic("a look: {line}"))
+        }
+        return out
+    }
+    panic("no look at the {name} after step {step}")
+}
+
+// The knock fight: a plugin handing each push on leaves it as it is, on one worker or four, and
+// is asked each kind, of the zombies and of Mate, as the fight has them; a replacement answering
+// out of range gets vanilla's pushes, its only faults the zombies' first hits' failures; and one
+// answering otherwise leaves every zombie still, which vanilla pushes, as a mob with no AI keeps
+// what it's pushed and never moves, and Mate moving as it says, each motion they're sent of
+// themselves its answer and the explosion's impulse the change it makes, and each answer the
+// victim's before its next push is asked.
+fn knocks(v: Vanilla, dir: String, plugins: String) {
+    let plain = fight(v, dir.copy(), none, "knock-plain", 1, false, true)
+    let watched = fight(v, dir.copy(), some(join(plugins.copy(), "combat-watch")), "knock-watch", 1, false, true)
+    same_fight(plain, watched, "the watcher of pushes")
+    let kinds = pushed(watched)
+    let expected: List<(str, str)> = [
+        ("A zombie", "0"), ("A Mate", "0"), ("B zombie", "0 1"), ("B Mate", "0 1"), ("C zombie", "0"), ("C swept", "0 2"), ("C Mate", "0 2"),
+        ("D zombie", "0 4"), ("D Mate", "0 4"), ("E Mate", "3 0"), ("F zombie", "5"), ("F Mate", "5"), ("G zombie", "0"),
+        ("H zombie", "0 1"), ("H Mate", "0 1"),
+    ]
+    for (key, k) in expected {
+        let got: String? = if let g = kinds.find(String(key)) { some(g.copy()) } else { none }
+        assert(got == some(String(k)), "the {key}'s pushes: {got}, of {kinds.len()} victims")
+    }
+    assert(kinds.len() == expected.len(), "pushes of {kinds.len()} victims")
+    // A goat's ram pushes with a source of its own, `mob_attack` as the skeleton's hit is, where its
+    // hurt, and the hurt's push, are `mob_attack_no_aggro`.
+    let attack = push_source(watched, "A zombie", "0")
+    for key in ["H zombie", "H Mate"] {
+        let (hurt, ram) = (push_source(watched, key, "0"), push_source(watched, key, "1"))
+        assert(ram == attack and hurt != attack, "the {key}'s ram pushed by damage type {ram} after its hurt's {hurt}, not the skeleton's {attack}")
+    }
+    let crowd = fight(v, dir.copy(), some(join(plugins.copy(), "combat-watch")), "knock-watch-workers", 4, false, true)
+    same_fight(plain, crowd, "the watcher of pushes on four workers")
+    same_lines(watched.logs, crowd.logs, "what the watcher read of pushes on four workers")
+    let bad = fight(v, dir.copy(), some(join(plugins.copy(), "combat-bad")), "knock-bad", 1, false, true)
+    same_fight(plain, bad, "a replacement pushing out of range")
+    var ways = Set<String>()
+    for line in bad.logs {
+        let words = line.split_whitespace()
+        if words.len() == 5 and words[1] == "cbad" and words[2] == "bad" and words[3] == "3" { ways.insert(words[4].copy()) }
+    }
+    assert(ways.len() >= 3, "cbad pushed out of range {ways.len()} ways: {bad.logs}")
+    let faults = faults_of(bad.notices, String("cbad"))
+    assert(faults.len() == knocked_zombies().len(), "cbad's faults: {faults}")
+    for fault in faults {
+        assert(fault == "combat.invulnerability returned -1 (bad_argument)", "cbad's fault: {fault}")
+    }
+    let answered = fight(v, dir, some(join(plugins, "combat-knock")), "knock-answered", 1, false, true)
+    assert(not answered.plugins.contains(" false "), "a plugin was disabled: {answered.plugins}")
+    for (tag, _, _, after) in knocked_zombies() {
+        let vanilla_push = looked(plain, after, tag)
+        assert(vanilla_push[3] != 0.0 or vanilla_push[4] != 0.0 or vanilla_push[5] != 0.0, "vanilla left the {tag} still: {vanilla_push}")
+        for step in LOOKS {
+            let still = looked(answered, step, tag)
+            assert(still[3] == 0.0 and still[4] == 0.0 and still[5] == 0.0, "the {tag}, its pushes answered still, moving after step {step}: {still}")
+        }
+    }
+    let (px, py, pz) = MATE_PUSHED
+    // A tick of Mate's own movement follows the explosion in its tick, which keeps the answer's way
+    // across, east as far as north, and up, where vanilla's push is south alone.
+    let blasted = looked(answered, BLAST, "Mate")
+    assert(blasted[3] > 0.0 and blasted[3] == -blasted[5] and blasted[4] > 0.0, "Mate's motion after the explosion, its push answered: {blasted}")
+    let blasted_plain = looked(plain, BLAST, "Mate")
+    assert(blasted_plain[3] == 0.0 and blasted_plain[5] > 0.0, "Mate's motion after the explosion with no plugin: {blasted_plain}")
+    // Each push's answer moves its victim before the next push of it in the same step is asked.
+    var last_answers = Map<String, (f64, f64, f64)>()
+    var chained = List<String>()
+    for line in answered.logs {
+        let p = push_line(line.copy()) else { continue }
+        let at = "{p.step} {p.key}"
+        if let before = last_answers.find(at.copy()) {
+            assert(p.was == before, "the {p.key}'s velocity as its next push at step {p.step} was asked: {p.was}, not the last answer, {before}")
+            chained.push(p.key.copy())
+        }
+        let got = p.got else panic("no answer: {line}")
+        last_answers.insert(at, got)
+    }
+    var twice = List<String>()
+    for k in ["B zombie", "B Mate", "C swept", "C Mate", "D zombie", "D Mate", "E Mate", "H zombie", "H Mate"] { twice.push(String(k)) }
+    assert(chained == twice, "the victims pushed again in a step: {chained}")
+    // The explosion sends Mate how much the answer changes their velocity, and with no plugin,
+    // vanilla's push, as its input has it.
+    var blast_was: (f64, f64, f64)? = none
+    for line in answered.logs {
+        let p = push_line(line) else { continue }
+        if p.key == "F Mate" { blast_was = some(p.was) }
+    }
+    let (wx, wy, wz) = blast_was else panic("no push of Mate at the explosion")
+    let change = lp_vec3_bytes(px - wx, py - wy, pz - wz)
+    assert(answered.impulses.len() == 1 and answered.impulses[0].0 == BLAST and answered.impulses[0].1 == change, "Mate's impulses with the explosion's push answered: {answered.impulses}, not {change}")
+    var vanilla_impulse = List<u8>()
+    for line in watched.logs {
+        let p = push_line(line) else { continue }
+        if p.key != "F Mate" { continue }
+        var n = List<f64>()
+        for w in p.words {
+            n.push(f64.parse(w.copy()) ?? panic("a push's word: {line}"))
+        }
+        let power = n[1] * (1.0 - n[2])
+        vanilla_impulse = lp_vec3_bytes(n[3] * power, n[4] * power, n[5] * power)
+    }
+    assert(plain.impulses.len() == 1 and plain.impulses[0].0 == BLAST and plain.impulses[0].1 == vanilla_impulse and vanilla_impulse != change, "Mate's impulses with no plugin: {plain.impulses}, not {vanilla_impulse}")
+    let sent = lp_vec3_bytes(px, py, pz)
+    var steps = List<i32>()
+    for (step, bytes) in answered.motions {
+        assert(bytes == sent, "Mate was sent {bytes} of themselves at step {step}, not {sent}")
+        steps.push(step)
+    }
+    var vanilla = List<i32>()
+    for (step, bytes) in plain.motions {
+        assert(bytes != sent, "vanilla sent Mate the answer at step {step}")
+        vanilla.push(step)
+    }
+    assert(steps == vanilla and steps.contains(26) and steps.len() >= 5, "Mate was sent their motion at {steps}, and with no plugin at {vanilla}")
+}
+
+// The widest wave of mob turns the overworld ran side by side in 40 ticks, on four workers, with
+// pigs in two areas far apart, each around a spectator of its own, and the plugins in `plugins`,
+// if any. Both spectators join before any pig, as the tick list runs what came into the level
+// before a player ahead of that player's tick, apart from what came after.
+fn waves(v: Vanilla, dir: String, plugins: String?, name: str) -> usize {
+    let original = unsafe { workers() }
+    set_workers(4)
+    let net = Net.new()!
+    var server = open_server_on(v, Link.live(net), join(dir.copy(), "world-{name}"), true)
+    let port = server.listen("127.0.0.1", 0)!
+    if let folder = plugins {
+        var host = mob_host(dir, folder, String(name), 5000, 1000, false, false)
+        refused(host.take_notices(), name)
+        host.bind_registries(v.registries.copy())
+        server.install_plugins(host)
+    }
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "forceload add -32 -32 47 47", "forceload add 736 -32 815 47"] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 {
+        rig.tick()
+    }
+    for a in 0..2 {
+        let watcher = "Watcher{a}"
+        let c = rig.join(watcher.copy())
+        rig.console("gamemode spectator {watcher}")
+        rig.console("tp {watcher} {a * 768 + 8} -58 8")
+        rig.accept_pending(c)
+    }
+    for a in 0..2 {
+        for i in 0..6 {
+            rig.console("summon pig {a * 768 + i * 2}.5 -60 4.5")
+        }
+    }
+    var widest = 0usize
+    for _ in 0..40 {
+        rig.tick()
+        widest = widest.max(rig.server.mob_turn_width(0))
+    }
+    stopped(mut rig)
+    set_workers(original)
+    return widest
+}
+
+// Pigs in two areas run on workers side by side with no plugin, with a `*` claim limited to an op
+// no worker's turn reaches, and with a claim of every op on `*` whose plugin's pig claim asks
+// none this server runs, but a claim of every op on pigs, or on `*` alone, keeps them on the
+// server's thread.
+fn worker_waves(v: Vanilla, dir: String, plugins: String) {
+    let plain = waves(v, dir.copy(), none, "waves")
+    assert(plain >= 2, "pigs in two areas ran {plain} turns side by side with no plugin")
+    let limited = waves(v, dir.copy(), some(join(plugins.copy(), "combat-ops")), "waves-ops")
+    assert(limited >= 2, "a `*` claim of an op no worker reaches kept the pigs off the workers: {limited}")
+    let pig = waves(v, dir.copy(), some(join(plugins.copy(), "combat-pig")), "waves-pig")
+    assert(pig >= 2, "a `*` claim of every op kept the pigs off the workers though its plugin's pig claim asks none run: {pig}")
+    let pigs = waves(v, dir.copy(), some(join(plugins.copy(), "combat-watch")), "waves-watch")
+    assert(pigs <= 1, "a claim of every op on pigs let {pigs} pigs' turns run side by side")
+    let every = waves(v, dir, some(join(plugins, "combat-vanilla")), "waves-vanilla")
+    assert(every <= 1, "a `*` claim of every op let {every} pigs' turns run side by side")
+}
+
+fn exercise(root: String) {
+    ids()
+    vanilla_answers()
+    answers()
+    asks()
+    chains()
+    let v = load_vanilla_data()
+    asked_pushes(v)
+    let dir = join(root.copy(), "run")
+    make_dir_all(dir.copy())!
+    let plugins = join(root, "plugins")
+    loads(dir.copy(), plugins.copy())
+    worker_waves(v, dir.copy(), plugins.copy())
+    knocks(v, dir.copy(), plugins.copy())
+    // The libraries it loaded stay mapped until it exits, which on Windows keeps their files, so
+    // the parent removes `dir` with the rest.
+    fights(v, dir, plugins)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_COMBAT_DIR") {
+        exercise(dir)
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    if let root = variable("CALCITE_MOB_AI_FIXTURES") {
+        copy_dir_all(root, plugins.copy())!
+    } else {
+        let calx = variable("CALX") ?? which("calx") else panic("the combat fixtures need calx")
+        copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+        build_combat(dir.copy(), calx, plugins.copy())
+    }
+    // The child releases the mapped libraries before the parent removes the fixtures.
+    let child = Command.new(current_exe()).arg("plugin_combat").env("CALCITE_COMBAT_DIR", dir.copy()).output()!
+    assert(child.status.success(), "{child.text()}{child.error_text()}")
+    remove_dir_all(dir)!
+    println("ok")
+}

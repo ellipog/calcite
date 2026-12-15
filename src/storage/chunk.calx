@@ -17,6 +17,7 @@ import protocol.ids.{DATA_VERSION}
 import registry.names.{Names}
 import registry.registries.{Registries}
 import server.log.{Entry}
+import std.lz4.{compress_into as lz4_compress, decompress_into as lz4_decompress}
 import std.palette.{BitStorage, Error, Packed, PalettedContainer, Strategy}
 import std.text.mutf8.{decode as mutf8_decode}
 import world.beacon.{loaded_beacon}
@@ -51,11 +52,7 @@ pub struct SaveCache {
 
 impl SaveCache {
     pub fn new() -> SaveCache {
-        var payload = List<u8>()
-        payload.reserve(65536)
-        var encoded = List<u8>()
-        encoded.reserve(65536)
-        return SaveCache { payload: some(payload), encoded: some(encoded) }
+        return SaveCache {}
     }
 
     pub fn take_payload(mut self) -> List<u8> {
@@ -935,8 +932,41 @@ pub struct RestStore {
 
 // The least that moves the rests up, so a small store isn't copied over and over.
 const LOOSE_AT_LEAST: usize = 65536
+const SPAN_COMPRESSED: u64 = 0x80000000
+const SPAN_LEN_MASK: u64 = 0x7FFFFFFF
+const REST_COMPRESS_MIN: usize = 192
+const REST_DECOMPRESS_LIMIT: usize = 33554432
 
 impl RestStore {
+    fn raw_span(self, span: u64) -> List<u8> {
+        let start = usize.wrap(span >> 32)
+        let len = usize.wrap(span & SPAN_LEN_MASK)
+        if span & SPAN_COMPRESSED == 0 {
+            return self.bytes[start..start + len]
+        }
+        var out = List<u8>()
+        match lz4_decompress(self.bytes, start, start + len, REST_DECOMPRESS_LIMIT, mut out) {
+            ok(_) => return out,
+            err(_) => return List<u8>(),
+        }
+    }
+
+    fn append_rest(mut self, k: i64, raw: List<u8>) {
+        let start = self.bytes.len()
+        if raw.len() >= REST_COMPRESS_MIN and raw.len() <= REST_DECOMPRESS_LIMIT {
+            var comp = List<u8>()
+            lz4_compress(raw, 0, raw.len(), mut comp)
+            if comp.len() + 16 < raw.len() {
+                let len = comp.len()
+                self.bytes.extend(comp)
+                self.spans.insert(k, (u64(start) << 32) | SPAN_COMPRESSED | u64(len))
+                return
+            }
+        }
+        let len = raw.len()
+        self.bytes.extend(raw)
+        self.spans.insert(k, (u64(start) << 32) | u64(len))
+    }
     /// The chunks it keeps rests for, by their packed positions (CAL-449).
     pub fn keys(self) -> List<i64> {
         var out = List<i64>()
@@ -983,10 +1013,7 @@ impl RestStore {
                 self.marked_keys.insert(k)
             }
         }
-        let start = self.bytes.len()
-        let len = r.bytes.len()
-        self.bytes.extend(r.bytes)
-        self.spans.insert(k, (u64(start) << 32) | u64(len))
+        self.append_rest(k, r.bytes)
         self.next_serial += 1
         self.serials.insert(k, self.next_serial)
     }
@@ -1005,8 +1032,16 @@ impl RestStore {
         self.no_be_keys.remove(k)
         _ = self.index.remove(k)
         let start = usize.wrap(span >> 32)
-        let len = usize.wrap(span & 0xFFFFFFFF)
-        let out = if self.taken.contains(k) {
+        let len = usize.wrap(span & SPAN_LEN_MASK)
+        let out = if span & SPAN_COMPRESSED != 0 {
+            let raw = self.raw_span(span)
+            if self.taken.contains(k) {
+                self.taken.remove(k)
+                unmarked(raw, 0, raw.len())
+            } else {
+                raw
+            }
+        } else if self.taken.contains(k) {
             self.taken.remove(k)
             unmarked(self.bytes, start, start + len)
         } else {
@@ -1022,7 +1057,14 @@ impl RestStore {
     pub fn copied(self, k: i64) -> PackedRest? {
         let span = self.spans.get(k) else return none
         let start = usize.wrap(span >> 32)
-        let len = usize.wrap(span & 0xFFFFFFFF)
+        let len = usize.wrap(span & SPAN_LEN_MASK)
+        if span & SPAN_COMPRESSED != 0 {
+            let raw = self.raw_span(span)
+            if self.taken.contains(k) {
+                return some(PackedRest { bytes: unmarked(raw, 0, raw.len()) })
+            }
+            return some(PackedRest { bytes: raw })
+        }
         if self.taken.contains(k) {
             return some(PackedRest { bytes: unmarked(self.bytes, start, start + len) })
         }
@@ -1040,7 +1082,18 @@ impl RestStore {
     pub fn take_entities(mut self, k: i64) -> List<Tag> {
         let span = self.spans.get(k) else return List<Tag>()
         let start = usize.wrap(span >> 32)
-        let len = usize.wrap(span & 0xFFFFFFFF)
+        let len = usize.wrap(span & SPAN_LEN_MASK)
+        if span & SPAN_COMPRESSED != 0 {
+            var raw = self.raw_span(span)
+            let (from, _) = entities_span(raw, 0, raw.len()) else return List<Tag>()
+            let out = entities_in(raw, 0, raw.len())
+            raw[from] = 0
+            let trimmed = raw[..from + 1]
+            self.loose += len
+            self.append_rest(k, trimmed)
+            self.tidy()
+            return out
+        }
         let (from, taken) = entities_span(self.bytes, start, start + len) else return List<Tag>()
         let out = entities_in(self.bytes, start, start + len)
         self.bytes[from] = 0
@@ -1055,6 +1108,13 @@ impl RestStore {
     /// it (D322).
     pub fn ticks(self, k: i64) -> (List<SavedTick>, List<SavedTick>)? {
         let span = self.spans.get(k) else return none
+        if span & SPAN_COMPRESSED != 0 {
+            let raw = self.raw_span(span)
+            var at = 0usize
+            let block = ticks_at(raw, mut at)
+            let fluid = ticks_at(raw, mut at)
+            return some((block, fluid))
+        }
         var at = usize.wrap(span >> 32)
         let block = ticks_at(self.bytes, mut at)
         let fluid = ticks_at(self.bytes, mut at)
@@ -1075,6 +1135,11 @@ impl RestStore {
             return none
         }
         let span = self.spans.get(k) else return none
+        if span & SPAN_COMPRESSED != 0 {
+            let raw = self.raw_span(span)
+            let from = if let off = self.be_offs.get(k) { usize(off) } else { entities_start(raw, 0) }
+            return block_entity_in(raw, from, x, y, z)
+        }
         let start = usize.wrap(span >> 32)
         let from = if let off = self.be_offs.get(k) { start + usize(off) } else { entities_start(self.bytes, start) }
         return block_entity_in(self.bytes, from, x, y, z)
@@ -1087,6 +1152,13 @@ impl RestStore {
             return List<Tag>()
         }
         let span = self.spans.get(k) else return List<Tag>()
+        if span & SPAN_COMPRESSED != 0 {
+            let raw = self.raw_span(span)
+            if let off = self.be_offs.get(k) {
+                return read_block_entities_from(raw, usize(off))
+            }
+            return block_entities_at(raw, 0)
+        }
         let start = usize.wrap(span >> 32)
         if let off = self.be_offs.get(k) {
             return read_block_entities_from(self.bytes, start + usize(off))
@@ -1098,6 +1170,10 @@ impl RestStore {
     /// which come after its block entities, none if it has no rest (CAL-221).
     pub fn structures(self, k: i64) -> Tag? {
         let span = self.spans.get(k) else return none
+        if span & SPAN_COMPRESSED != 0 {
+            let raw = self.raw_span(span)
+            return some(structures_at(raw, 0))
+        }
         return some(structures_at(self.bytes, usize.wrap(span >> 32)))
     }
 
@@ -1120,13 +1196,20 @@ impl RestStore {
             return out
         }
         let span = self.spans.get(k) else return out
-        var at = usize.wrap(span >> 32)
-        skip_ticks(self.bytes, mut at)
-        skip_ticks(self.bytes, mut at)
-        let sections = var_at(self.bytes, mut at)
+        let compressed = span & SPAN_COMPRESSED != 0
+        let raw_buf = if compressed { self.raw_span(span) } else { List<u8>() }
+        var at = if compressed { 0usize } else { usize.wrap(span >> 32) }
+        if compressed {
+            skip_ticks(raw_buf, mut at)
+            skip_ticks(raw_buf, mut at)
+        } else {
+            skip_ticks(self.bytes, mut at)
+            skip_ticks(self.bytes, mut at)
+        }
+        let sections = if compressed { var_at(raw_buf, mut at) } else { var_at(self.bytes, mut at) }
         var any = false
         for _ in 0..sections {
-            let n = var_at(self.bytes, mut at)
+            let n = if compressed { var_at(raw_buf, mut at) } else { var_at(self.bytes, mut at) }
             if n == 0 {
                 out.push(none)
                 continue
@@ -1135,7 +1218,7 @@ impl RestStore {
             var marks = List<i16>()
             marks.reserve(usize(n - 1))
             for _ in 0..n - 1 {
-                marks.push(i16.wrap(var_at(self.bytes, mut at)))
+                marks.push(i16.wrap(if compressed { var_at(raw_buf, mut at) } else { var_at(self.bytes, mut at) }))
             }
             out.push(some(marks))
         }
@@ -1160,7 +1243,7 @@ impl RestStore {
         _ = self.index.remove(k)
         _ = self.serials.remove(k)
         let span = self.spans.remove(k) else return
-        self.loose += usize.wrap(span & 0xFFFFFFFF)
+        self.loose += usize.wrap(span & SPAN_LEN_MASK)
         self.tidy()
     }
 
@@ -1187,6 +1270,21 @@ impl RestStore {
             return none
         }
         let span = self.spans.get(k) else return none
+        if span & SPAN_COMPRESSED != 0 {
+            let raw = self.raw_span(span)
+            let from = if let off = self.be_offs.get(k) { usize(off) } else { entities_start(raw, 0) }
+            var at = from
+            let count = usize(var_at(raw, mut at))
+            for _ in 0..count {
+                skip_unnamed(raw, mut at)
+            }
+            var out = List<u8>()
+            out.reserve(at - from)
+            for i in from..at {
+                out.push(raw[i])
+            }
+            return some(out)
+        }
         let start = usize.wrap(span >> 32)
         let from = if let off = self.be_offs.get(k) { start + usize(off) } else { entities_start(self.bytes, start) }
         var at = from
@@ -1219,8 +1317,9 @@ impl RestStore {
         var spans = OpenHashMap<i64, u64>()
         for (k, span) in self.spans {
             let start = usize.wrap(span >> 32)
-            let len = usize.wrap(span & 0xFFFFFFFF)
-            spans.insert(k, (u64(out.len()) << 32) | u64(len))
+            let len = usize.wrap(span & SPAN_LEN_MASK)
+            let flag = span & SPAN_COMPRESSED
+            spans.insert(k, (u64(out.len()) << 32) | flag | u64(len))
             out.extend(self.bytes[start..start + len])
         }
         self.bytes = out

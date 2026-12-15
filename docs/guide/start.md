@@ -17,6 +17,13 @@ Each night the newest commit on `main` whose tests passed is built for Windows, 
 - Linux (ARM64): <https://calcitemc.com/download/archive/calcite-linux-arm64.tar.gz>
 - macOS (Apple Silicon): <https://calcitemc.com/download/archive/calcite-macos-arm64.tar.gz>
 
+The x86-64 builds above need a processor with AVX2 (x86-64-v3: Intel Haswell from 2013, AMD Excavator from 2015, and newer). On an older processor, such as an Ivy Bridge laptop, they stop at once with an illegal instruction. Use the Legacy x86-64-v2 build there:
+
+- Windows (x86-64, Legacy): <https://calcitemc.com/download/archive/calcite-windows-x64-v2.zip>
+- Linux (x86-64, Legacy): <https://calcitemc.com/download/archive/calcite-linux-x64-v2.tar.gz>
+
+On Linux, `grep -c avx2 /proc/cpuinfo` prints `0` on a processor without AVX2. A Legacy server's `update` and `upgrade` install only Legacy builds.
+
 A nightly has passed Calcite's tests and nothing more, so back up a world before you open it with one. Each archive unpacks to a folder, `calcite`, with the server, its `LICENSE`, `NOTICE` and a short readme. Start the server in that folder, or copy it to the folder you want the server's files in, and go on at [Start it](#start-it).
 
 The download page can also [set the server up first](https://calcitemc.com/download#setup). Pick a preset, such as survival with friends or a flat creative world, change what you like, list the players who may join, and the archive comes with `server.properties`, `whitelist.json`, `ops.json`, `calcite.properties` and a `server-icon.png` in it, unpacking to a folder named after the server. It's put together in your browser.

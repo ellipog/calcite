@@ -17,6 +17,13 @@ Calcite 尚未发布正式版本。你可以下载每夜构建，或从源码自
 - Linux (ARM64): <https://calcitemc.com/download/archive/calcite-linux-arm64.tar.gz>
 - macOS (Apple Silicon): <https://calcitemc.com/download/archive/calcite-macos-arm64.tar.gz>
 
+上面的 x86-64 构建需要支持 AVX2 的处理器（x86-64-v3：2013 年起的 Intel Haswell、2015 年起的 AMD Excavator 及更新的型号）。在更老的处理器上（例如 Ivy Bridge 笔记本），它们会因非法指令（illegal instruction）立即停止。这种情况下请使用 Legacy x86-64-v2 构建：
+
+- Windows (x86-64, Legacy): <https://calcitemc.com/download/archive/calcite-windows-x64-v2.zip>
+- Linux (x86-64, Legacy): <https://calcitemc.com/download/archive/calcite-linux-x64-v2.tar.gz>
+
+在 Linux 上，处理器不支持 AVX2 时 `grep -c avx2 /proc/cpuinfo` 会输出 `0`。Legacy 服务端的 `update` 和 `upgrade` 只会安装 Legacy 构建。
+
 每夜构建仅保证通过了 Calcite 的自动化测试，因此使用它打开已有世界前请先做好备份。每个压缩包解压后会得到一个 `calcite` 目录，内含服务端可执行文件、`LICENSE`、`NOTICE` 及简短说明。可直接在该目录中启动，或将其复制到你希望存放服务端文件的目录，然后继续阅读[启动服务端](#start-it)。
 
 你也可以在下载页[预先配置服务端](/zh/download#setup)。选择预设（如好友生存服或超平坦创造世界），按需调整配置项并列出允许加入的玩家，生成的压缩包会自动包含 `server.properties`、`whitelist.json`、`ops.json`、`calcite.properties` 和 `server-icon.png`，解压后的目录名即为你设定的服务器名称。整个打包过程均在浏览器本地完成。

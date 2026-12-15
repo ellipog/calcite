@@ -77,11 +77,11 @@ Registries are named by `REGISTRY_*` constants. A handle from `id_resolve` stays
 | `id_resolve` | A handle for a namespaced ID, such as `minecraft:stone`, in a registry. | `not_found` |
 | `id_name` | The namespaced ID of a handle. | `bad_handle` |
 | `id_in_tag` | Whether an entry is in a tag, as data packs define it now. | |
-| `block_state_resolve` | The runtime ID of a block state written as commands write one, such as `minecraft:oak_stairs[facing=east]`. | |
-| `block_state_name` | A block state written out with every property. | |
+| `block_state_resolve` | The runtime ID of a block state written as commands write one, such as `minecraft:oak_stairs[facing=east]`. Properties left out take their defaults. | `not_found` for a block there isn't. `bad_argument` for text that doesn't read. `wrong_phase` at load for a custom block whose states aren't given yet. |
+| `block_state_name` | A block state written out with every property, such as `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` past the last state. |
 | `text_parse` | A text component, as NBT, from markup such as `<green>Hi <bold>{name}`. `kit.Text.parse` wraps it. | `unsupported` on worldgen workers. |
 | `text_plain` | A component's plain text. | `bad_argument` if the bytes aren't a text component. `unsupported` on worldgen workers. |
 
-Not in the host yet: `scratch_free`, `server_broadcast`, `server_protocol`, `server_game_version`, `id_in_tag`, `block_state_resolve`, `block_state_name`. They return `unsupported`.
+Not in the host yet: `scratch_free`, `server_broadcast`, `server_protocol`, `server_game_version`, `id_in_tag`. They return `unsupported`.
 
 Signatures, scopes and layouts are in the reference: [Core](api/core.md), [Server, time and randomness](api/server.md), [Namespaced IDs](api/id.md) and [Text](api/text.md).

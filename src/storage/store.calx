@@ -30,12 +30,21 @@
 /// - An instance's calls hold no key twice and a delete is a call of its own, so whichever way a
 ///   batch with a repeated key would be taken, it isn't asked.
 /// - One world and dimension has one store open at a time, `StoreOwners`.
+/// - A world's stores name it by its folder, unless it's a provider world, whose stores name its
+///   `WorldId` (CAL-1890).
+/// - An instance's call that isn't answered within `CALL_BOUND_NS` faults the instance for
+///   every kind. A late answer is never taken. The dimension stays held in `StoreOwners` while
+///   the call may still be running (CAL-1886). A recoverable instance then closes and is
+///   replaced only if its synced journal can be replayed within the replacement bound.
 module storage.store
 
 import nbt.tag.{Tag}
-import server.i18n.{Locale, StoreEvent, StoreLine}
+import server.i18n.{Locale, StoreEvent, StoreLine, log_store_name, log_store_open_again, log_store_world_copy}
 import server.log.{Entry, Look}
+import std.bytes.{hex}
+import std.crypto.{random_bytes}
 import std.thread.{Task, set_name as thread_name}
+import std.time.{Instant}
 import storage.region.{Compression, External, ReadError, Stored, encode, unpack}
 import storage.regions.{ChunkRead, RegionStorage, unpack_root}
 import storage.world.{join}
@@ -82,10 +91,18 @@ const ALL_KINDS: u8 = 7
 // Why a call failed whose instance thread has ended.
 const GONE: str = "the store's thread is gone"
 
-/// Which world and dimension a store is: their names, saved with the world, never a runtime
-/// handle, so two worlds or two dimensions with the same coordinates never share a key.
+/// How long an instance's call may take, in nanoseconds of wall time, before its store gives up
+/// on it and the instance is faulted (CAL-1886): 30 seconds, as long as a hot restart's freeze
+/// waits for a flush (D2333), so a flush that hangs fails both at once. It's wall time, not a
+/// budget of CPU time, since a store's call waits on its disk or its network by design. A budget
+/// of CPU time a provider's calls are given later sits inside it.
+pub const CALL_BOUND_NS: u64 = 30000000000
+
+/// Which world and dimension a store is: their names, never a runtime handle, so two worlds or two
+/// dimensions with the same coordinates never share a key.
 pub struct StoreId {
-    /// The world's name, its level's.
+    /// The world's name: a provider world's ID, as its pin record keeps it, or else its folder's
+    /// name, its level's, which a copy of the world in another folder doesn't share (CAL-1890).
     pub world: String
     /// The dimension's ID, such as `minecraft:the_nether`.
     pub dimension: String
@@ -100,6 +117,43 @@ impl StoreId {
     /// A key no other world and dimension has.
     pub fn key(self) -> String {
         return "{self.world.len()}:{self.world}{self.dimension}"
+    }
+}
+
+/// How many hex digits a `WorldId` is written in.
+pub const WORLD_ID_DIGITS: usize = 32
+
+/// A provider world's ID: 16 bytes from the system's secure random source, written as 32
+/// lowercase hex digits, as a rescue attempt's ID is. It's minted when the world first selects a
+/// storage provider and kept in its pin record (`storage.pin`), and the world's stores name it as
+/// their world, so its provider keys the world's records by it, not by a folder name another world
+/// may have. An Anvil world has none (CAL-1890).
+pub struct WorldId {
+    text: String
+}
+
+impl WorldId {
+    /// A new ID.
+    pub fn mint() -> WorldId {
+        return WorldId { text: hex(random_bytes(WORLD_ID_DIGITS / 2)) }
+    }
+
+    /// The ID `text` writes, or none where it's anything but 32 lowercase hex digits.
+    pub fn parse(text: String) -> WorldId? {
+        if text.len() != WORLD_ID_DIGITS {
+            return none
+        }
+        for b in text.to_bytes() {
+            if not ((b >= b'0' and b <= b'9') or (b >= b'a' and b <= b'f')) {
+                return none
+            }
+        }
+        return some(WorldId { text: text.copy() })
+    }
+
+    /// Its 32 digits.
+    pub fn to_string(self) -> String {
+        return self.text.copy()
     }
 }
 
@@ -138,19 +192,213 @@ pub interface StorageInstance {
     fn close(mut self)
 }
 
-// The trait object erases Send. Only `StoreOwners.open_instance` makes one, from a type that's
-// Send, and only its service thread calls it.
+// The trait object erases Send. StoreOwners boxes only Send instances for the thread; the
+// factory makes recoverable instances on that thread.
 struct InstanceBox {
     inner: dyn StorageInstance
 }
 
 unsafe impl Send for InstanceBox {}
 
+/// Order of a record within the synced journal view. This is not a provider revision or a
+/// value recorded on disk.
+pub struct JournalRevision {
+    pub tick: u64
+    pub saver: bool
+    pub prefix: String
+    pub file: u64
+    pub batch: u64
+    pub index: usize
+}
+
+impl JournalRevision {
+    pub fn precedes(self, other: JournalRevision) -> bool {
+        if self.tick != other.tick { return self.tick < other.tick }
+        if self.saver != other.saver { return other.saver }
+        if self.prefix != other.prefix { return self.prefix < other.prefix }
+        if self.file != other.file { return self.file < other.file }
+        if self.batch != other.batch { return self.batch < other.batch }
+        return self.index < other.index
+    }
+}
+
+/// An already synced record, uncompressed. Only an entity record may be deleted.
+pub struct JournalWrite {
+    pub id: StoreId
+    pub kind: RecordKind
+    pub pos: ChunkPos
+    pub nbt: List<u8>?
+    pub revision: JournalRevision
+}
+
+pub interface InstanceFactory {
+    fn make(mut self) -> dyn StorageInstance
+}
+
+pub interface JournalReplay {
+    fn snapshot(self, id: StoreId) -> List<JournalWrite> ! String
+}
+
+struct Repair {
+    factory: dyn InstanceFactory
+    journal: dyn JournalReplay
+    health: Receiver<Health>
+    bound: u64
+    accepted: Map<(u8, i64), JournalRevision> = Map<(u8, i64), JournalRevision>()
+}
+
+unsafe impl Send for Repair {}
+
+struct Health {
+    epoch: u64 = 0
+    fault: (Instant, String)? = none
+    terminal: bool = false
+}
+
+fn health_now(health: mut Receiver<Health>, bound: u64) -> Health {
+    var current = health.wait() ?? panic("store health queue closed")
+    if let (began, _) = current.fault {
+        current.terminal = current.terminal or unsafe { Instant.now() }.nanos_since(began) >= bound
+    }
+    var put = health.sender()
+    put.send(current.copy())
+    return current
+}
+
+impl Repair {
+    fn ready(mut self, epoch: u64) -> String? {
+        let current = health_now(mut self.health, self.bound)
+        if let (_, why) = current.fault { return some(why.copy()) }
+        return if epoch == current.epoch { none } else { some(String("the store instance was replaced")) }
+    }
+
+    fn after_timeout(mut self, id: StoreId, instance: mut InstanceBox, open: mut bool) {
+        let current = health_now(mut self.health, self.bound)
+        let (began, _) = current.fault else return
+        if not current.terminal {
+            var problem = self.replace(id, began, mut instance, mut open)
+            var state = self.health.wait() ?? panic("store health queue closed")
+            if problem == none { problem = self.expired(began) }
+            if let p = problem {
+                state.fault = some((began, p.copy()))
+                state.terminal = true
+            } else if not state.terminal {
+                state.epoch += 1
+                state.fault = none
+            }
+            let restored = state.fault == none
+            var put = self.health.sender()
+            put.send(state)
+            if restored { return }
+        }
+        if open {
+            instance.inner.close()
+            open = false
+        }
+    }
+
+    fn replace(mut self, id: StoreId, began: Instant, instance: mut InstanceBox, open: mut bool) -> String? {
+        // The service is back from the timed-out call. Close without flushing its volatile state.
+        if open {
+            instance.inner.close()
+            open = false
+        }
+        if let why = self.expired(began) { return some(why) }
+        let snapshot = match self.journal.snapshot(id) {
+            ok(writes) => writes,
+            err(why) => return some(why),
+        }
+        if let why = self.expired(began) { return some(why) }
+        instance.inner = self.factory.make()
+        if let why = self.expired(began) { return some(why) }
+        let refused = instance.inner.open(id.copy())
+        open = refused == none
+        if let why = refused { return some(why) }
+        var replayed = List<usize>()
+        for i in 0..snapshot.len() {
+            if let why = self.expired(began) { return some(why) }
+            let write = snapshot[i].copy()
+            if let why = validate_journal(id, write.kind, write) { return some(why) }
+            let key = (write.kind.bit(), write.pos.pack())
+            if let latest = self.accepted.find(key) {
+                if write.revision.precedes(latest) { continue }
+            }
+            let already = record_matches(instance.inner.load(write.kind, write.pos), write.nbt)
+            if let why = self.expired(began) { return some(why) }
+            if not already {
+                if let why = apply_journal(mut instance, write) { return some(why) }
+            }
+            replayed.push(i)
+        }
+        if let why = self.expired(began) { return some(why) }
+        if let why = instance.inner.flush() { return some(why) }
+        for i in replayed {
+            if let why = self.expired(began) { return some(why) }
+            let write = snapshot[i].copy()
+            if not record_matches(instance.inner.load(write.kind, write.pos), write.nbt) {
+                return some(String("a journal record did not read back from the replacement store"))
+            }
+            self.accepted.insert((write.kind.bit(), write.pos.pack()), write.revision.copy())
+        }
+        return self.expired(began)
+    }
+
+    fn expired(self, began: Instant) -> String? {
+        if unsafe { Instant.now() }.nanos_since(began) >= self.bound {
+            return some(String("the storage replacement exceeded its time limit"))
+        }
+        return none
+    }
+
+    fn write(mut self, id: StoreId, kind: RecordKind, instance: mut InstanceBox, write: JournalWrite) -> String? {
+        if let why = validate_journal(id, kind, write) { return some(why) }
+        let key = (kind.bit(), write.pos.pack())
+        if let latest = self.accepted.find(key) {
+            if write.revision.precedes(latest) { return some(String("the journal revision has been superseded")) }
+            if not latest.precedes(write.revision) { return none }
+        }
+        let why = apply_journal(mut instance, write)
+        if why == none {
+            self.accepted.insert(key, write.revision.copy())
+        }
+        return why
+    }
+}
+
+fn validate_journal(id: StoreId, kind: RecordKind, write: JournalWrite) -> String? {
+    if write.id.world != id.world or write.id.dimension != id.dimension or write.kind != kind {
+        return some(String("the journal record belongs to a different store"))
+    }
+    if let nbt = write.nbt {
+        if nbt.is_empty() { return some(String("the journal record is empty")) }
+    } else if kind != RecordKind.Entities {
+        return some(String("only an entity record may be deleted"))
+    }
+    return none
+}
+
+fn record_matches(read: InstanceRead, nbt: List<u8>?) -> bool {
+    return match read {
+        InstanceRead.Absent => nbt == none,
+        InstanceRead.Present(bytes) => nbt == some(bytes.copy()),
+        InstanceRead.Corrupt(_) => false,
+    }
+}
+
+fn apply_journal(instance: mut InstanceBox, write: JournalWrite) -> String? {
+    if let nbt = write.nbt {
+        let each = instance.inner.save(write.kind, [(write.pos, nbt.copy())])
+        return if each.len() == 1 { each[0].copy() } else { some(String("no answer")) }
+    }
+    return instance.inner.delete(write.kind, write.pos)
+}
+
 // A call to an instance, from a kind's store.
 enum Call {
     Load(ChunkPos)
     Save(List<(ChunkPos, List<u8>)>)
     Delete(ChunkPos)
+    Journaled(JournalWrite)
     Presence(ChunkPos)
     Regions
     Flush
@@ -160,6 +408,23 @@ enum Call {
     Release
 }
 
+impl Call {
+    // The instance's method it calls, as a late call's line names it: a drain or a release that
+    // lets go of the instance flushes and closes it.
+    fn method(self) -> String {
+        return String(match self {
+            Call.Load(_) => "load",
+            Call.Save(_) => "save",
+            Call.Delete(_) => "delete",
+            Call.Journaled(write) => if write.nbt == none { "delete" } else { "save" },
+            Call.Presence(_) => "presence",
+            Call.Regions => "regions",
+            Call.Flush => "flush",
+            Call.Drain | Call.Release => "close",
+        })
+    }
+}
+
 // What an instance answers.
 enum Answer {
     Read(InstanceRead)
@@ -167,28 +432,46 @@ enum Answer {
     Done(String?)
     Bits(List<u64>)
     Regions(List<ChunkPos>)
+    // The instance is faulted, and why, in English: the call was never made of it (CAL-1886).
+    Faulted(String)
 }
 
 struct Request {
     kind: RecordKind
     call: Call
     reply: Sender<Answer>
+    // The call's one token, which the instance's thread takes before it answers and the kind as
+    // it gives up on the call: whichever takes it first decides (CAL-1886).
+    gate: Receiver<bool>
+    epoch: u64 = 0
 }
 
 /// The thread a world and dimension's instance lives on.
 struct StoreService {
     id: StoreId
-    instance: InstanceBox
+    // The key `StoreOwners` holds it open by, which it tells of each kind's release with.
+    owner: String
+    instance: InstanceBox?
     asks: Receiver<Request>
     released: Sender<Released>
+    // Where it hears that a kind gave up on a call, so the instance is faulted (CAL-1886).
+    faults: Receiver<String>
+    repair: Repair? = none
 }
 
 impl Task for StoreService {
     fn run(own self) {
         thread_name("World store")
         var asks = self.asks
-        var instance = self.instance
         var released = self.released
+        var faults = self.faults
+        var repair = self.repair
+        var instance = if let live = mut repair {
+            InstanceBox { inner: live.factory.make() }
+        } else {
+            self.instance ?? panic("no storage instance")
+        }
+        var faulted: String? = none
         var held: u8 = ALL_KINDS
         var drained: u8 = 0
         var open = false
@@ -197,6 +480,21 @@ impl Task for StoreService {
             let req = asks.wait() else break
             let kind = req.kind
             var reply = req.reply
+            var gate = req.gate
+            // Only the service, once back from its current call, can close and replace it.
+            if let live = mut repair {
+                live.after_timeout(self.id, mut instance, mut open)
+                if let why = live.ready(req.epoch) {
+                    if gate.next() != none {
+                        reply.send(Answer.Faulted(why))
+                    }
+                    continue
+                }
+                if open { opened = none }
+            } else if heard(mut faults, mut faulted) {
+                reply_faulted(mut reply, mut gate, mut faults, mut faulted)
+                continue
+            }
             // A kind drained or released lets go of the instance; once none holds it, it's
             // flushed and closed.
             var letting_go = false
@@ -216,13 +514,35 @@ impl Task for StoreService {
                 var why: String? = none
                 if open and (drained | (ALL_KINDS ^ held)) == ALL_KINDS {
                     why = instance.inner.flush()
+                    if let live = mut repair {
+                        if health_now(mut live.health, live.bound).fault != none {
+                            live.after_timeout(self.id, mut instance, mut open)
+                            continue
+                        }
+                    }
+                    if heard(mut faults, mut faulted) {
+                        reply_faulted(mut reply, mut gate, mut faults, mut faulted)
+                        continue
+                    }
                     instance.inner.close()
                     open = false
+                    // A close given up on doesn't let go of the dimension either.
+                    if heard(mut faults, mut faulted) {
+                        reply_faulted(mut reply, mut gate, mut faults, mut faulted)
+                        continue
+                    }
+                }
+                // Nor does one given up on as it returns, its token taken.
+                if not answer_gate(mut gate, mut faults, mut faulted, repair != none) {
+                    if let live = mut repair {
+                        live.after_timeout(self.id, mut instance, mut open)
+                    }
+                    continue
                 }
                 // Told before it's answered, so the kind's owner, once `close` returns, finds it
                 // released.
                 if (held & kind.bit()) == 0 {
-                    released.send(Released { key: self.id.key(), kind: kind })
+                    released.send(Released { key: self.owner.copy(), kind: kind })
                 }
                 reply.send(Answer.Done(why))
                 if held == 0 {
@@ -234,19 +554,37 @@ impl Task for StoreService {
             if not open {
                 opened = instance.inner.open(self.id.copy())
                 open = opened == none
+                if let live = mut repair {
+                    if health_now(mut live.health, live.bound).fault != none {
+                        live.after_timeout(self.id, mut instance, mut open)
+                        continue
+                    }
+                }
+                if heard(mut faults, mut faulted) {
+                    reply_faulted(mut reply, mut gate, mut faults, mut faulted)
+                    continue
+                }
             }
             if let why = opened {
-                reply.send(unopened(req.call, why.copy()))
+                if answer_gate(mut gate, mut faults, mut faulted, repair != none) {
+                    reply.send(unopened(req.call, why.copy()))
+                }
                 continue
             }
-            reply.send(match req.call {
+            let answered = match req.call {
                 Call.Load(pos) => Answer.Read(instance.inner.load(kind, pos)),
                 Call.Save(records) => {
-                    if instance.inner.batches() or records.len() <= 1 {
+                    // Asked whether it batches, a call too, before it's handed them.
+                    if (instance.inner.batches() or records.len() <= 1) and not heard(mut faults, mut faulted) {
                         Answer.Saved(instance.inner.save(kind, records))
                     } else {
                         var each = List<String?>()
                         for r in records {
+                            // Given one at a time, each a call the kind may give up on.
+                            if heard(mut faults, mut faulted) {
+                                each.push(faulted.copy())
+                                continue
+                            }
                             let one = instance.inner.save(kind, [r.copy()])
                             each.push(if one.is_empty() { some(String("no answer")) } else { one[0].copy() })
                         }
@@ -254,13 +592,66 @@ impl Task for StoreService {
                     }
                 },
                 Call.Delete(pos) => Answer.Done(instance.inner.delete(kind, pos)),
+                Call.Journaled(write) => {
+                    if let live = mut repair {
+                        Answer.Done(live.write(self.id, kind, mut instance, write))
+                    } else {
+                        Answer.Done(some(String("the store does not take journal revisions")))
+                    }
+                },
                 Call.Presence(region) => Answer.Bits(instance.inner.presence(kind, region)),
                 Call.Regions => Answer.Regions(instance.inner.regions(kind)),
                 Call.Flush => Answer.Done(instance.inner.flush()),
                 Call.Drain | Call.Release => Answer.Done(none),
-            })
+            }
+            if answer_gate(mut gate, mut faults, mut faulted, repair != none) {
+                reply.send(answered)
+            } else if let live = mut repair {
+                live.after_timeout(self.id, mut instance, mut open)
+            }
         }
     }
+}
+
+fn answer_gate(gate: mut Receiver<bool>, faults: mut Receiver<String>, faulted: mut String?, live: bool) -> bool {
+    if live { return gate.next() != none }
+    return taken(mut gate, mut faults, mut faulted)
+}
+
+// `a` sent as the answer to a call, unless its kind gave up on the call first (CAL-1886).
+fn reply_to(reply: mut Sender<Answer>, gate: mut Receiver<bool>, faults: mut Receiver<String>, faulted: mut String?, a: own Answer) {
+    if taken(mut gate, mut faults, mut faulted) {
+        reply.send(a)
+    }
+}
+
+// A call answered as the instance is faulted, `faulted` saying why, as `reply_to` answers it.
+fn reply_faulted(reply: mut Sender<Answer>, gate: mut Receiver<bool>, faults: mut Receiver<String>, faulted: mut String?) {
+    let why = faulted.copy() ?? String()
+    reply_to(mut reply, mut gate, mut faults, mut faulted, Answer.Faulted(why))
+}
+
+// Whether the instance's thread may answer a call: whether it takes the call's token, `gate`,
+// before the kind that asked gives up on the call, taking it. Where the kind took it, the instance
+// is faulted from then on, `faulted` saying why once a kind that gave up tells it, as one always
+// does at once (CAL-1886).
+fn taken(gate: mut Receiver<bool>, faults: mut Receiver<String>, faulted: mut String?) -> bool {
+    if gate.next() != none {
+        return true
+    }
+    if faulted == none {
+        faulted = some(faults.wait() ?? String("no answer"))
+    }
+    return false
+}
+
+// Whether the instance is faulted, `faulted` saying why once it's heard from `faults` that a kind
+// gave up on a call (CAL-1886).
+fn heard(faults: mut Receiver<String>, faulted: mut String?) -> bool {
+    if faulted == none {
+        faulted = faults.next()
+    }
+    return faulted != none
 }
 
 // What a call gets from an instance that wouldn't open, `why`.
@@ -282,15 +673,153 @@ fn unopened(call: Call, why: own String) -> Answer {
 
 // A kind's way to its instance's thread.
 struct InstanceLink {
+    // The store's, for its late call's line.
+    id: StoreId
     to: Sender<Request>
     back: Receiver<Answer>
+    // Where it hears that another kind gave up on a call, so the instance is faulted.
+    faults: Receiver<String>
+    // Who it tells when it gives up on one itself: the instance's thread, then the other kinds.
+    tell: List<Sender<String>>
+    // The kinds' one token: of kinds whose calls pass the bound at once, the one that takes it
+    // tells of the fault, with its line, so it's told once.
+    token: Receiver<bool>
+    // How long a call may take, in nanoseconds: `CALL_BOUND_NS`, unless a test set it.
+    bound_ns: u64
+    health: Receiver<Health>? = none
+    // Why the instance is faulted, once it is.
+    faulted: String? = none
+    // The line of the call it gave up on, till it's logged.
+    untold: StoreLine? = none
 }
 
 impl InstanceLink {
+    // The instance's answer to `call` of `kind`: none where its thread is gone, and
+    // `Answer.Faulted` where the instance is faulted or the call isn't answered within the bound,
+    // which faults it (CAL-1886). The call's token decides between the two: an answer is taken,
+    // however late, where the thread took the token first, and never sent where this kind did,
+    // giving up on the call.
     fn ask(mut self, kind: RecordKind, call: own Call) -> Answer? {
-        self.to.send(Request { kind: kind, call: call, reply: self.back.sender() })
-        return self.back.wait()
+        if let live = mut self.health {
+            return ask_live(mut live, mut self.to, mut self.untold, self.id, kind, self.bound_ns, call)
+        }
+        if heard(mut self.faults, mut self.faulted) {
+            return some(Answer.Faulted(self.faulted.copy() ?? String()))
+        }
+        let method = call.method()
+        var gate = Receiver<bool>()
+        var put = gate.sender()
+        put.send(true)
+        let began = unsafe { Instant.now() }
+        self.to.send(Request { kind: kind, call: call, reply: self.back.sender(), gate: gate.share() })
+        var got = unsafe { self.back.wait_for(self.bound_ns) }
+        if got == none {
+            // None before the bound: every end that answers is gone, so the thread is.
+            if unsafe { Instant.now() }.nanos_since(began) < self.bound_ns {
+                return none
+            }
+            // The thread took the token: its answer's sent, or on its way.
+            if gate.next() == none {
+                got = self.back.wait()
+                if got == none {
+                    return none
+                }
+            }
+        }
+        if let answer = got {
+            if let Answer.Faulted(why) = answer {
+                self.faulted = some(why.copy())
+            }
+            return some(answer)
+        }
+        // Given up on. Another kind gave up on a call before this one, its line already made.
+        if heard(mut self.faults, mut self.faulted) {
+            return some(Answer.Faulted(self.faulted.copy() ?? String()))
+        }
+        let line = store_line(StoreEvent.Late(method, seconds_of(self.bound_ns)), kind, self.id)
+        let why = line.words(Locale.En)
+        self.faulted = some(why.copy())
+        // Or is giving up as this one is, and took the kinds' token: it tells of the fault, so
+        // this one fails its call with its own words, and no line.
+        if self.token.next() == none {
+            return some(Answer.Faulted(why))
+        }
+        for to in mut self.tell {
+            to.send(why.copy())
+        }
+        self.untold = some(line)
+        return some(Answer.Faulted(why))
     }
+}
+
+fn ask_live(health: mut Receiver<Health>, to: mut Sender<Request>, untold: mut StoreLine?, id: StoreId, kind: RecordKind, bound: u64, call: own Call) -> Answer? {
+    let current = health_now(mut health, bound)
+    let stopping = match call {
+        Call.Drain | Call.Release => true,
+        _ => false,
+    }
+    var epoch = current.epoch
+    var wait_ns = bound
+    if let (began, why) = current.fault {
+        if stopping or current.terminal { return some(Answer.Faulted(why.copy())) }
+        let elapsed = unsafe { Instant.now() }.nanos_since(began)
+        if elapsed >= bound { return some(Answer.Faulted(why.copy())) }
+        epoch += 1
+        wait_ns += bound - elapsed
+    }
+    let method = call.method()
+    var back = Receiver<Answer>()
+    var gate = Receiver<bool>()
+    var give = gate.sender()
+    give.send(true)
+    let began = unsafe { Instant.now() }
+    to.send(Request { kind: kind, call: call, reply: back.sender(), gate: gate.share(), epoch: epoch })
+    if let answer = unsafe { back.wait_for(wait_ns) } { return some(answer) }
+    if unsafe { Instant.now() }.nanos_since(began) < wait_ns { return none }
+    var state = health.wait() ?? panic("store health queue closed")
+    var put = health.sender()
+    if gate.next() == none {
+        put.send(state)
+        return back.wait()
+    }
+    var why = String("the store instance was replaced")
+    if let (_, fault) = state.fault.copy() {
+        why = fault.copy()
+        if epoch > state.epoch { state.terminal = true }
+    } else if state.epoch == epoch {
+        let line = store_line(StoreEvent.LiveLate(method, seconds_of(bound)), kind, id)
+        why = line.words(Locale.En)
+        state.fault = some((unsafe { Instant.now() }, why.copy()))
+        state.terminal = stopping
+        untold = some(line)
+    }
+    put.send(state)
+    return some(Answer.Faulted(why))
+}
+
+impl InstanceLink {
+    // Logs the line of the call it gave up on in `lines`, if it hasn't been.
+    fn tell_in(mut self, lines: mut List<Entry>) {
+        if let line = self.untold.take() {
+            lines.push(store_error(line))
+        }
+    }
+}
+
+// `ns` in seconds, as a late call's line gives the bound: whole, or to the millisecond.
+fn seconds_of(ns: u64) -> String {
+    let whole = ns / 1000000000
+    let ms = (ns % 1000000000) / 1000000
+    if ms == 0 {
+        return "{whole}"
+    }
+    // Three digits, a 1 in front kept off them, without the zeros at their end.
+    let padded = "{1000 + ms}"
+    var end = padded.len()
+    while padded.byte_at(end - 1) == b'0' {
+        end -= 1
+    }
+    return "{whole}.{padded[1..end]}"
 }
 
 enum Backend {
@@ -359,23 +888,58 @@ impl RecordStore {
         return self.life == Life.Closed
     }
 
+    /// Why its instance is faulted, a call to it not answered within the bound, or none if it
+    /// isn't: a failed read, then, is the store's, not the record's (CAL-1886).
+    pub fn faulted(mut self) -> String? {
+        if let Backend.Instance(link) = mut self.backend {
+            if let live = mut link.health {
+                let current = health_now(mut live, link.bound_ns)
+                if let (_, why) = current.fault { return some(why.copy()) }
+                return none
+            }
+            if heard(mut link.faults, mut link.faulted) {
+                return link.faulted.copy()
+            }
+        }
+        return none
+    }
+
+    /// The line of a call it gave up on, its instance not answering within the bound, if that
+    /// line isn't logged yet: `sync`, `drain`, `close` and `regions` take no lines, so their
+    /// callers log it with what failed. A read, presence or write logs it with its own lines.
+    /// Each such line is given once (CAL-1886).
+    pub fn untold(mut self) -> List<Entry> {
+        var lines = List<Entry>()
+        if let Backend.Instance(link) = mut self.backend {
+            link.tell_in(mut lines)
+        }
+        return lines
+    }
+
     /// The record at `pos` as `RegionStorage.read_chunk` gives it: an instance's NBT as Anvil
     /// stores it uncompressed, and what doesn't read as a failed read.
     pub fn read_chunk(mut self, pos: ChunkPos, lines: mut List<Entry>) -> ChunkRead {
         if let why = self.after_close() {
             lines.push(store_error(self.line_of(StoreEvent.Closed)))
+            if not self.is_anvil() { return ChunkRead.Failed(ReadError.provider(why)) }
             return ChunkRead.Failed(ReadError { exception: String("IOException"), message: why })
         }
         let kind = self.kind
         return match mut self.backend {
             Backend.Anvil(storage) => storage.read_chunk(pos, mut lines),
             Backend.Instance(link) => {
-                match link.ask(kind, Call.Load(pos)) {
+                let read = match link.ask(kind, Call.Load(pos)) {
                     some(Answer.Read(InstanceRead.Absent)) => ChunkRead.Absent,
                     some(Answer.Read(InstanceRead.Present(nbt))) => ChunkRead.Stored(stored_of(nbt)),
-                    some(Answer.Read(InstanceRead.Corrupt(why))) => ChunkRead.Failed(ReadError { exception: String("IOException"), message: why }),
-                    _ => ChunkRead.Failed(ReadError { exception: String("IOException"), message: String(GONE) }),
+                    some(Answer.Read(InstanceRead.Corrupt(why))) => {
+                        lines.push(store_error(store_line(StoreEvent.LoadUnavailable(pos.x, pos.z, why.copy()), kind, self.id.copy())))
+                        ChunkRead.Failed(ReadError.provider(why))
+                    },
+                    some(Answer.Faulted(why)) => ChunkRead.Failed(ReadError.provider(why)),
+                    _ => ChunkRead.Failed(ReadError.provider(String(GONE))),
                 }
+                link.tell_in(mut lines)
+                read
             },
         }
     }
@@ -404,10 +968,12 @@ impl RecordStore {
         return match mut self.backend {
             Backend.Anvil(storage) => storage.presence(region, mut lines),
             Backend.Instance(link) => {
-                match link.ask(kind, Call.Presence(region)) {
+                let bits = match link.ask(kind, Call.Presence(region)) {
                     some(Answer.Bits(bits)) => bits,
                     _ => [0xFFFFFFFFFFFFFFFFu64; 16],
                 }
+                link.tell_in(mut lines)
+                bits
             },
         }
     }
@@ -443,6 +1009,14 @@ impl RecordStore {
             }
             return out
         }
+        if let Backend.Instance(link) = self.backend {
+            if link.health != none {
+                for (pos, _) in records {
+                    out.failed.push((pos, String("the store requires a synced journal revision")))
+                }
+                return out
+            }
+        }
         var any_refused = false
         for (pos, bytes) in records {
             if self.refusal(pos, bytes) != none {
@@ -465,6 +1039,17 @@ impl RecordStore {
         }
         self.write_checked(kept, now, mut lines, mut out)
         return out
+    }
+
+    /// Writes a synced journal record to a recoverable instance.
+    pub fn write_journaled(mut self, write: own JournalWrite, lines: mut List<Entry>) -> String? {
+        if let why = self.after_close() { return some(why) }
+        if let Backend.Instance(link) = mut self.backend {
+            let why = done_of(link.ask(self.kind, Call.Journaled(write)))
+            link.tell_in(mut lines)
+            return why
+        }
+        return some(String("the store does not take journal revisions"))
     }
 
     /// Forces what's written to the disk, as `RegionStorage.sync_all` does, or has the instance
@@ -582,7 +1167,10 @@ impl RecordStore {
                     },
                 }
             },
-            Backend.Instance(link) => write_instance(mut link, kind, records, id, mut lines, mut out),
+            Backend.Instance(link) => {
+                write_instance(mut link, kind, records, id, mut lines, mut out)
+                link.tell_in(mut lines)
+            },
         }
     }
 
@@ -600,6 +1188,44 @@ impl RecordStore {
 /// The line of `event` in the `kind` store `id` (CAL-1828).
 pub fn store_line(event: own StoreEvent, kind: RecordKind, id: StoreId) -> StoreLine {
     return StoreLine { event: event, kind: String(kind.folder()), dimension: id.dimension.copy(), world: id.world.copy() }
+}
+
+/// Moves the late calls' lines in `from` to `to`: for a caller that drops a call's other lines, as
+/// recovery does, so a call it gives up on is still told of (CAL-1886).
+pub fn keep_late(from: List<Entry>, to: mut List<Entry>) {
+    for e in from {
+        if is_late(e) {
+            to.push(e.copy())
+        }
+    }
+}
+
+/// Takes the late calls' lines out of `lines`, in their order: for a caller whose other lines wait
+/// to be handed on, as a chunk write's wait for the next chunk the generator hands back, so a late
+/// call is told of at once (CAL-1886).
+pub fn take_late(lines: mut List<Entry>) -> List<Entry> {
+    var late = List<Entry>()
+    var rest = List<Entry>()
+    for e in lines {
+        if is_late(e) {
+            late.push(e.copy())
+        } else {
+            rest.push(e.copy())
+        }
+    }
+    lines = rest
+    return late
+}
+
+// Whether `e` reports a late call or an unavailable provider read.
+fn is_late(e: Entry) -> bool {
+    if let Look.Store(s) = e.look {
+        return match s.event {
+            StoreEvent.Late(_, _) | StoreEvent.LiveLate(_, _) | StoreEvent.LoadUnavailable(_, _, _) => true,
+            _ => false,
+        }
+    }
+    return false
 }
 
 /// The error entry for `line`: in English in logs/latest.log and the console's vanilla style, and
@@ -690,6 +1316,11 @@ fn save_batch(link: mut InstanceLink, kind: RecordKind, batch: mut List<(ChunkPo
                 }
             }
         },
+        some(Answer.Faulted(why)) => {
+            for pos in positions {
+                out.failed.push((pos, why.copy()))
+            }
+        },
         _ => {
             for pos in positions {
                 out.failed.push((pos, String(GONE)))
@@ -701,6 +1332,7 @@ fn save_batch(link: mut InstanceLink, kind: RecordKind, batch: mut List<(ChunkPo
 fn done_of(answer: own Answer?) -> String? {
     return match answer {
         some(Answer.Done(why)) => why,
+        some(Answer.Faulted(why)) => some(why),
         _ => some(String(GONE)),
     }
 }
@@ -735,6 +1367,21 @@ impl DimensionStores {
         }
     }
 
+    /// Whether its records are kept in an instance rather than in Anvil's region files, as every
+    /// kind's are kept the same way, asked before any is taken (CAL-1867).
+    pub fn in_instance(self) -> bool {
+        if let s = self.chunk {
+            return not s.is_anvil()
+        }
+        if let s = self.entities {
+            return not s.is_anvil()
+        }
+        if let s = self.poi {
+            return not s.is_anvil()
+        }
+        return false
+    }
+
     /// Drains each store no IO thread took, as a hot restart's seal and a stop have the threads
     /// drain theirs, so an instance the dimension's kinds share is flushed and closed with the
     /// rest rather than held open by a kind nothing uses: each that failed, with why and whether
@@ -746,6 +1393,21 @@ impl DimensionStores {
         drain_held(mut self.poi, RecordKind.Poi, mut failed)
         return failed
     }
+
+    /// The lines of the calls that stores no IO thread took gave up on, `RecordStore.untold`'s.
+    pub fn untold(mut self) -> List<Entry> {
+        var lines = List<Entry>()
+        untold_of(mut self.chunk, mut lines)
+        untold_of(mut self.entities, mut lines)
+        untold_of(mut self.poi, mut lines)
+        return lines
+    }
+}
+
+fn untold_of(store: mut RecordStore?, lines: mut List<Entry>) {
+    if let s = mut store {
+        lines.extend(s.untold())
+    }
 }
 
 fn drain_held(store: mut RecordStore?, kind: RecordKind, failed: mut List<(RecordKind, String, bool)>) {
@@ -756,13 +1418,48 @@ fn drain_held(store: mut RecordStore?, kind: RecordKind, failed: mut List<(Recor
     }
 }
 
-/// Which worlds' and dimensions' stores are open, so each has one at a time: one opened again
-/// before each of its kinds' stores is closed is refused.
+/// Which worlds' and dimensions' stores are open, by the world's folder, so each has one at a time:
+/// one opened again before each of its kinds' stores is closed is refused. And which provider
+/// worlds' IDs are, so a copy of one, opened in another folder while it's open, is refused too:
+/// its provider keys their records by the ID they share, so the two would write the same records
+/// (CAL-1890). Only the stores opened through this one are seen, which is why the server makes one
+/// and opens every world's stores through it. A provider whose records another process or machine
+/// may open as well holds its own lock.
 pub struct StoreOwners {
-    // By `StoreId.key`, the kinds whose stores aren't closed yet.
+    // By the folder's and dimension's key, `StoreId.key` of the folder's name, the kinds whose
+    // stores aren't closed yet.
     open: Map<String, u8> = Map<String, u8>()
+    // By the same key, a provider world's ID and folder.
+    pinned: Map<String, Pinned> = Map<String, Pinned>()
     released: Receiver<Released>
     to_released: Sender<Released>
+    // How long an instance's call may take, in nanoseconds, in the stores it opens from now on.
+    bound_ns: u64 = CALL_BOUND_NS
+}
+
+// A provider world's stores held open: its ID and its folder.
+struct Pinned {
+    id: String
+    folder: String
+}
+
+/// Why `StoreOwners.open_pinned` didn't open a provider world's stores (CAL-1890).
+pub enum Refused {
+    /// The folder's stores of the dimension are open already: the folder and the dimension.
+    Open(String, String)
+    /// The world's ID is open already for the world in another folder, so this one is a copy of
+    /// that one: the ID, this world's folder and the other's.
+    Copy(String, String, String)
+}
+
+impl Refused {
+    /// Its words in `loc`.
+    pub fn words(self, loc: Locale) -> String {
+        return match self {
+            Refused.Open(folder, dimension) => log_store_open_again(loc, log_store_name(loc, dimension.copy(), folder.copy())),
+            Refused.Copy(id, folder, other) => log_store_world_copy(loc, folder.copy(), id.copy(), other.copy()),
+        }
+    }
 }
 
 impl StoreOwners {
@@ -770,6 +1467,13 @@ impl StoreOwners {
         let released = Receiver<Released>()
         let to_released = released.sender()
         return StoreOwners { released: released, to_released: to_released }
+    }
+
+    /// Has the instance stores it opens from now on give up on a call after `ns` nanoseconds,
+    /// not `CALL_BOUND_NS`: a test's, so a call past it needn't take 30 seconds. Only the bound
+    /// changes, not the way to it (CAL-1886).
+    pub fn set_call_bound_for_test(mut self, ns: u64) {
+        self.bound_ns = ns
     }
 
     /// Whether `id`'s stores are open, any of its kinds' not closed yet.
@@ -792,18 +1496,77 @@ impl StoreOwners {
     }
 
     /// Opens `id`'s stores kept by `instance`, on a thread of its own, or says why it can't. The
-    /// instance opens with the first call made of it.
+    /// instance opens with the first call made of it. `id` names the world by its folder: a
+    /// tool's or a test's, or a world with no pin record.
     pub fn open_instance<T: StorageInstance + Send>(mut self, id: StoreId, instance: own T) -> DimensionStores ! String {
         try self.claim(id)
+        return self.spawn(id.key(), id, some(InstanceBox { inner: instance }), none)
+    }
+
+    /// Opens an internal instance whose journal stays active while its stores are in play.
+    pub fn open_recoverable<F: InstanceFactory + Send, J: JournalReplay + Send>(mut self, id: StoreId, factory: own F, journal: own J) -> DimensionStores ! String {
+        try self.claim(id)
+        let health = Receiver<Health>()
+        var put = health.sender()
+        put.send(Health {})
+        let repair = Repair { factory: factory, journal: journal, health: health, bound: self.bound_ns }
+        return self.spawn(id.key(), id, none, some(repair))
+    }
+
+    /// Opens the `dimension` stores of the provider world in `folder`, its ID `world`, kept by
+    /// `instance`, on a thread of its own, or says why it can't: the folder's are open already,
+    /// or `world` is open for a world in another folder, of which this one is a copy. Its stores
+    /// name `world` as their world, which the instance opens with, and are held open by the
+    /// folder, as an Anvil world's are (CAL-1890).
+    pub fn open_pinned<T: StorageInstance + Send>(mut self, folder: String, world: WorldId, dimension: String, instance: own T) -> DimensionStores ! Refused {
+        self.settle()
+        let key = StoreId { world: folder.copy(), dimension: dimension.copy() }.key()
+        if self.open.contains(key) {
+            fail Refused.Open(folder.copy(), dimension.copy())
+        }
+        for (_, p) in self.pinned {
+            if p.id == world.text and p.folder != folder {
+                fail Refused.Copy(world.to_string(), folder.copy(), p.folder.copy())
+            }
+        }
+        self.open.insert(key.copy(), ALL_KINDS)
+        self.pinned.insert(key.copy(), Pinned { id: world.to_string(), folder: folder.copy() })
+        return self.spawn(key, StoreId { world: world.to_string(), dimension: dimension.copy() }, some(InstanceBox { inner: instance }), none)
+    }
+
+    // `id`'s stores kept by `instance`, on a thread of its own, held open by `owner`.
+    fn spawn(self, owner: own String, id: StoreId, instance: own InstanceBox?, repair: own Repair?) -> DimensionStores {
         let asks = Receiver<Request>()
         let to = asks.sender()
-        _ = unsafe { Thread.spawn(StoreService { id: id.copy(), instance: InstanceBox { inner: instance }, asks: asks, released: self.to_released.copy() }) }
+        // Where each kind and the service hear that a kind gave up on a call (CAL-1886).
+        let service_faults = Receiver<String>()
+        let chunk_faults = Receiver<String>()
+        let entity_faults = Receiver<String>()
+        let poi_faults = Receiver<String>()
+        let to_service = service_faults.sender()
+        let to_chunk = chunk_faults.sender()
+        let to_entities = entity_faults.sender()
+        let to_poi = poi_faults.sender()
+        let token = Receiver<bool>()
+        var put_token = token.sender()
+        put_token.send(true)
+        let chunk_health = if let live = repair { some(live.health.share()) } else { none }
+        let entity_health = if let live = repair { some(live.health.share()) } else { none }
+        let poi_health = if let live = repair { some(live.health.share()) } else { none }
+        _ = unsafe { Thread.spawn(StoreService { id: id.copy(), owner: owner, instance: instance, asks: asks, released: self.to_released.copy(), faults: service_faults, repair: repair }) }
+        // The service tells of each kind's release itself, after it's let go of the instance.
         var stores = DimensionStores { chunk: none, entities: none, poi: none }
-        for kind in kinds() {
-            // The service tells of each kind's release itself, after it's let go of the instance.
-            stores.put(kind, RecordStore { id: id.copy(), kind: kind, backend: Backend.Instance(InstanceLink { to: to.copy(), back: Receiver<Answer>() }) })
-        }
+        stores.put(RecordKind.Chunk, self.instance_store(id, RecordKind.Chunk, to.copy(), chunk_faults, [to_service.copy(), to_entities.copy(), to_poi.copy()], token.share(), chunk_health))
+        stores.put(RecordKind.Entities, self.instance_store(id, RecordKind.Entities, to.copy(), entity_faults, [to_service.copy(), to_chunk.copy(), to_poi.copy()], token.share(), entity_health))
+        stores.put(RecordKind.Poi, self.instance_store(id, RecordKind.Poi, to.copy(), poi_faults, [to_service.copy(), to_chunk.copy(), to_entities.copy()], token.share(), poi_health))
         return stores
+    }
+
+    // `id`'s store of `kind` kept by the instance `to` asks: it hears of faults on `faults`, tells
+    // those of `tell` of its own, and shares the kinds' `token`.
+    fn instance_store(self, id: StoreId, kind: RecordKind, to: own Sender<Request>, faults: own Receiver<String>, tell: own List<Sender<String>>, token: own Receiver<bool>, health: own Receiver<Health>?) -> RecordStore {
+        let link = InstanceLink { id: id.copy(), to: to, back: Receiver<Answer>(), faults: faults, tell: tell, token: token, bound_ns: self.bound_ns, health: health }
+        return RecordStore { id: id.copy(), kind: kind, backend: Backend.Instance(link) }
     }
 
     // Takes `id` as open, unless it is.
@@ -825,6 +1588,7 @@ impl StoreOwners {
             let left = self.open[r.key] & (ALL_KINDS ^ r.kind.bit())
             if left == 0 {
                 _ = self.open.remove(r.key)
+                _ = self.pinned.remove(r.key)
             } else {
                 self.open.insert(r.key.copy(), left)
             }

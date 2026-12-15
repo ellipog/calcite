@@ -5,6 +5,18 @@ import nbt.tag.{Accounter, Tag as NbtTag, read_any}
 import pack.resources.{order}
 import resources.identifier.{Identifier}
 
+fn id_hash(ns: String, path: String) -> u64 {
+    var h = 14695981039346656037u64
+    for i in 0..ns.len() {
+        h = (h ^ u64(ns.byte_at(i))) * 1099511628211u64
+    }
+    h = (h ^ 58u64) * 1099511628211u64
+    for i in 0..path.len() {
+        h = (h ^ u64(path.byte_at(i))) * 1099511628211u64
+    }
+    return h
+}
+
 // Synchronized plugin entries follow the selected packs on the wire. Keep them out of
 // the pack lists: configuration writes their definitions separately, even on reoffer.
 struct NetworkTail {
@@ -35,7 +47,8 @@ pub struct Registry {
     /// mob variants with their spawn conditions (CAL-156). Entries needing ordered maps
     /// also have a server copy, with empty slots for preceding entries that need none.
     pub full: List<List<u8>> = List<List<u8>>()
-    ids: Map<String, i32>
+    ids: OpenHashMap<u64, i32>
+    collisions: List<(String, i32)> = List<(String, i32)>()
     tail: Shared<NetworkTail>? = none
 }
 
@@ -57,7 +70,7 @@ impl Registry {
 
     /// An empty registry.
     pub fn new(name: own Identifier, synced: bool) -> Registry {
-        return Registry { name: name, synced: synced, entries: List<Identifier>(), packs: List<usize?>(), tags: List<Tag>(), contents: List<List<u8>>(), ids: Map<String, i32>() }
+        return Registry { name: name, synced: synced, entries: List<Identifier>(), packs: List<usize?>(), tags: List<Tag>(), contents: List<List<u8>>(), ids: OpenHashMap<u64, i32>() }
     }
 
     /// Reserves room for `entries` entries before bulk insertion.
@@ -66,22 +79,62 @@ impl Registry {
         self.packs.reserve(entries)
     }
 
+    fn lookup_parts(self, ns: String, path: String) -> i32? {
+        let h = id_hash(ns, path)
+        if let id = self.ids.get(h) {
+            let idx = usize.wrap(id)
+            if self.entries[idx].namespace == ns and self.entries[idx].path == path {
+                return some(id)
+            }
+        }
+        if not self.collisions.is_empty() {
+            var i = self.collisions.len()
+            while i > 0 {
+                i -= 1
+                if self.collisions[i].0.len() == ns.len() + 1 + path.len() and self.collisions[i].0.starts_with(ns) and self.collisions[i].0.ends_with(path) and self.collisions[i].0.byte_at(ns.len()) == 58u8 {
+                    return some(self.collisions[i].1)
+                }
+            }
+        }
+        return none
+    }
+
     /// Adds `entry`, from the pack at `pack`, with the next ID.
     pub fn add(mut self, entry: own Identifier, pack: usize?) {
-        self.ids.insert(entry.to_string(), i32.wrap(self.entries.len()))
+        let h = id_hash(entry.namespace, entry.path)
+        let id = i32.wrap(self.entries.len())
+        if let prev = self.ids.get(h) {
+            let pidx = usize.wrap(prev)
+            if self.entries[pidx].namespace == entry.namespace and self.entries[pidx].path == entry.path {
+                self.ids.insert(h, id)
+            } else {
+                self.collisions.push((entry.to_string(), id))
+            }
+        } else {
+            self.ids.insert(h, id)
+        }
         self.entries.push(entry)
         self.packs.push(pack)
     }
 
     /// The ID of `entry`, or `none` if it isn't in the registry.
     pub fn id(self, entry: Identifier) -> i32? {
-        return self.ids.get(entry.to_string())
+        return self.lookup_parts(entry.namespace, entry.path)
     }
 
     pub fn bind_network_tail(mut self, names: own List<String>) ! String {
         var ids = Map<String, i32>()
         for i in 0..names.len() {
-            if self.ids.contains(names[i]) or ids.contains(names[i]) {
+            let exists = if let colon = names[i].find(":") {
+                if colon > 0 {
+                    self.lookup_parts(names[i][0..colon], names[i][colon + 1..names[i].len()]) != none
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if exists or ids.contains(names[i]) {
                 fail "duplicate {self.name.to_string()} entry {names[i]} in selected packs and plugin registry"
             }
             ids.insert(names[i].copy(), i32.wrap(self.entries.len() + i))
@@ -90,12 +143,11 @@ impl Registry {
     }
 
     pub fn network_id(self, entry: Identifier) -> i32? {
-        let name = entry.to_string()
-        if let id = self.ids.get(name) {
+        if let id = self.lookup_parts(entry.namespace, entry.path) {
             return some(id)
         }
         let tail = self.tail else return none
-        return tail.value.ids.get(name)
+        return tail.value.ids.get(entry.to_string())
     }
 
     pub fn network_name(self, i: usize) -> String? {
@@ -114,11 +166,13 @@ impl Registry {
     /// `Identifier.parse(name)`; `none` where there's none, a name that doesn't parse among
     /// them (CAL-227).
     pub fn id_named(self, name: String) -> i32? {
-        if name.contains(":") and not name.starts_with(":") {
-            return self.ids.get(name)
+        if let colon = name.find(":") {
+            if colon > 0 {
+                return self.lookup_parts(name[0..colon], name[colon + 1..name.len()])
+            }
+            return self.lookup_parts(String("minecraft"), name[1..name.len()])
         }
-        let bare = name.trim_prefix(":")
-        return self.ids.get("minecraft:{bare}")
+        return self.lookup_parts(String("minecraft"), name)
     }
 
     /// Whether the tag named `name`, whole or without `minecraft:`, has the entry `entry`, as

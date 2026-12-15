@@ -16,6 +16,12 @@ pub fn valid_target(target: String) -> bool {
 pub struct Claim {
     pub handle: AbiHandle
     pub priority: i32
+    /// Whether it wraps the target, running around the claims after it, not replacing it
+    /// (CAL-1800). Only `mob_ai`, `combat` and `block_rules` claims wrap.
+    pub wrap: bool = false
+    /// The ops it covers, as bits `1 << op`, every op unless `provider_claim_ops` limits a
+    /// `combat` or `block_rules` claim (CAL-2186, CAL-2203).
+    pub ops: u32 = u32.MAX
 }
 
 pub struct Claimant {
@@ -25,8 +31,10 @@ pub struct Claimant {
 }
 
 impl Claimant {
+    // Its replacement of `key`, none where it only wraps it.
     fn claim(self, key: String) -> Claim? {
-        return self.targets.get(key) ?? self.targets.get("*")
+        let c = self.targets.get(key) ?? self.targets.get("*") else return none
+        return if c.wrap { none } else { some(c) }
     }
 }
 
@@ -68,6 +76,134 @@ impl Selection {
             out.push((key.copy(), self.winner_index[key], handle))
         }
         out.sort_by(|a, b| a.0.cmp(b.0))
+        return out
+    }
+
+    /// The claims that wrap `key`, in the order they run: the highest priority first, then the
+    /// first loaded, each with its loader index (CAL-1800).
+    pub fn wraps(self, key: String) -> List<(usize, AbiHandle)> {
+        var found = List<(i32, usize, AbiHandle)>()
+        for c in self.claims {
+            let claim = c.targets.get(key) else continue
+            if claim.wrap { found.push((claim.priority, c.index, claim.handle)) }
+        }
+        found.sort_by(|a, b| if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) })
+        var out = List<(usize, AbiHandle)>()
+        for (_, index, handle) in found { out.push((index, handle)) }
+        return out
+    }
+
+    /// Each target any claim wraps, in name order (CAL-1800).
+    pub fn wrapped(self) -> List<String> {
+        var keys = Set<String>()
+        for c in self.claims {
+            for (key, claim) in c.targets {
+                if claim.wrap { keys.insert(key.copy()) }
+            }
+        }
+        var out = List<String>()
+        for key in keys { out.push(key.copy()) }
+        out.sort()
+        return out
+    }
+
+    /// The chain of the claims on `key` that cover the op `op`, among the claims of the plugins
+    /// `enabled`, by loader index (CAL-2186): each plugin's claim on `key`, else its `*` claim;
+    /// the wraps, the highest priority first, then the first loaded; then the one replacement
+    /// `replacing` picks.
+    pub fn op_chain(self, key: String, op: u32, enabled: Set<usize>) -> List<(usize, AbiHandle)> {
+        var wraps = List<(i32, usize, AbiHandle)>()
+        for c in self.claims {
+            if not enabled.contains(c.index) { continue }
+            let claim = c.targets.get(key) ?? c.targets.get("*") else continue
+            if not claim.wrap or (claim.ops >> op) & 1 == 0 { continue }
+            wraps.push((claim.priority, c.index, claim.handle))
+        }
+        wraps.sort_by(|a, b| if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) })
+        var out = List<(usize, AbiHandle)>()
+        for (_, index, handle) in wraps { out.push((index, handle)) }
+        let (found, chosen, _) = self.replacing(key, op, enabled)
+        if let i = chosen { out.push((found[i].1, found[i].2)) }
+        return out
+    }
+
+    // The claims that could replace `key` for the op `op` among the plugins `enabled`, each as
+    // its priority, loader index, handle and plugin ID; which of them replaces it; and whether
+    // they're claims on `key` itself (CAL-2186). They're the plugins' own claims on `key` that
+    // cover the op, else, where there are none, their `*` claims that do, a plugin's claim on
+    // `key` taking the place of its `*` claim. The one that replaces it is the one pinned for
+    // `key`, else, among `*` claims, the one pinned for `*`, else the highest priority, the first
+    // loaded.
+    fn replacing(self, key: String, op: u32, enabled: Set<usize>) -> (List<(i32, usize, AbiHandle, String)>, usize?, bool) {
+        var typed = List<(i32, usize, AbiHandle, String)>()
+        var starred = List<(i32, usize, AbiHandle, String)>()
+        for c in self.claims {
+            if not enabled.contains(c.index) { continue }
+            let typed_claim = c.targets.contains(key)
+            let claim = c.targets.get(key) ?? c.targets.get("*") else continue
+            if claim.wrap or (claim.ops >> op) & 1 == 0 { continue }
+            if typed_claim {
+                typed.push((claim.priority, c.index, claim.handle, c.id.copy()))
+            } else {
+                starred.push((claim.priority, c.index, claim.handle, c.id.copy()))
+            }
+        }
+        let on_key = not typed.is_empty()
+        let found = if on_key { typed } else { starred }
+        var chosen: usize? = none
+        var priority = 0
+        for i in 0..found.len() {
+            if chosen == none or found[i].0 > priority {
+                chosen = some(i)
+                priority = found[i].0
+            }
+        }
+        if not on_key {
+            if let id = self.pins.find("*") {
+                for i in 0..found.len() {
+                    if found[i].3 == id { chosen = some(i) }
+                }
+            }
+        }
+        if let id = self.pins.find(key) {
+            for i in 0..found.len() {
+                if found[i].3 == id { chosen = some(i) }
+            }
+        }
+        return (found, chosen, on_key)
+    }
+
+    /// Each target `[combat]` in `plugins/overrides.toml` pins, in name order (CAL-2186).
+    pub fn pinned(self) -> List<String> {
+        var out = List<String>()
+        for (key, _) in self.pins { out.push(key.copy()) }
+        out.sort()
+        return out
+    }
+
+    /// Where more than one plugin's claims could replace one of `keys` for an op whose bit
+    /// `ops` sets, among the plugins `enabled`, which replaces it and which don't (CAL-2186):
+    /// once for each different outcome, and for a type with no claim of its own that replaces it,
+    /// not at all, as `*`'s outcome says it.
+    pub fn op_conflicts(self, keys: List<String>, ops: u32, enabled: Set<usize>) -> List<Choice> {
+        var out = List<Choice>()
+        for key in keys {
+            for op in 0u32..32u32 {
+                if (ops >> op) & 1 == 0 { continue }
+                let (found, chosen, on_key) = self.replacing(key.copy(), op, enabled)
+                let i = chosen else continue
+                if found.len() < 2 or (key != "*" and not on_key) { continue }
+                var others = List<String>()
+                for j in 0..found.len() {
+                    if j != i { others.push(found[j].3.copy()) }
+                }
+                var seen = false
+                for c in out {
+                    if c.target == key and c.winner == found[i].3 and c.others == others { seen = true }
+                }
+                if not seen { out.push(Choice { target: key.copy(), winner: found[i].3.copy(), others: others }) }
+            }
+        }
         return out
     }
 

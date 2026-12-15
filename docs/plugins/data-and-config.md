@@ -102,7 +102,7 @@ These work in a region and the global instance, and need `persistence`.
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `data_read(owner, key, lifetime, name)` | The record as an NBT compound, or empty bytes if there's none. | `bad_argument` for an unknown owner, or a `global` key other than 0. `bad_handle` for a key that isn't the owner's kind of handle. `stale_handle` for a player or world the server doesn't know, and for every entity and chunk. |
-| `data_write(owner, key, lifetime, name, nbt)` | Stores the record. | As `data_read`, and `bad_argument` for a name that's empty or over 256 bytes, a record over 1 MiB or an unknown lifetime. `bad_layout` if `nbt` isn't one NBT compound, or a saved one nests too deep to save. `io_error` if the owner's saved file is there but can't be read. |
+| `data_write(owner, key, lifetime, name, nbt)` | Stores the record. | As `data_read`, and `bad_argument` for a name that's empty or over 256 bytes, a record over 1 MiB or an unknown lifetime. `bad_layout` if `nbt` isn't one NBT compound, if writing it out again would make a key or string over 65535 bytes or the record over 1 MiB, or if a saved one nests too deep to save. `io_error` if the owner's saved file is there but can't be read. |
 | `data_remove(owner, key, lifetime, name)` | Removes the record. | As `data_read`, and `bad_argument` for an unknown lifetime. `io_error` as for `data_write`. From the global instance, `not_found` if there's no record. In a region, removing a missing record succeeds. |
 
 ## Config

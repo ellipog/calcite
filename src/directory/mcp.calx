@@ -1,0 +1,100 @@
+module directory.mcp
+
+import directory.routes.{answer, details_json}
+import plugin.directory_canonical.{parse_strict}
+import plugin.directory_mcp.{Result, Tool, field, tool, tools}
+import plugin.directory_store.{ReviewDetails}
+import std.http.server.{Response}
+import std.json.{Json, parse}
+
+pub const BUNDLE_MAX: usize = 16777216
+pub const BODY_MAX: usize = 4 * ((BUNDLE_MAX + 2) / 3) + 16384
+pub const PROJECTS: str = "calcite://studio/projects"
+pub const RELEASES: str = "calcite://studio/releases"
+
+pub enum Request {
+    Reply(Response)
+    Work(Json, Tool, String?)
+}
+
+pub fn failure(id: Json, code: i64, message: str) -> Response {
+    return answer(200, parse(#"{"jsonrpc":"2.0","id":#{id},"error":{"code":#{code},"message":"#{message}"}}"#)!)
+}
+
+pub fn tool_error(id: Json, message: str) -> Response {
+    return success(id, parse(#"{"isError":true,"content":[{"type":"text","text":"#{message}"}]}"#)!)
+}
+
+pub fn success(id: Json, value: Json) -> Response {
+    return answer(200, parse(#"{"jsonrpc":"2.0","id":#{id},"result":#{value}}"#)!)
+}
+
+pub fn result(id: Json, value: Result, uri: String? = none) -> Response {
+    match value {
+        Result.Error(message) => return tool_error(id, message),
+        Result.Data(data) => {
+            let text = Json.Str("{data}")
+            let body = if let resource = uri {
+                parse(#"{"contents":[{"uri":#{Json.Str(resource.copy())},"mimeType":"application/json","text":#{text}}]}"#)!
+            } else {
+                parse(#"{"content":[{"type":"text","text":#{text}}],"structuredContent":{"data":#{data}}}"#)!
+            }
+            return success(id, body)
+        },
+    }
+}
+
+pub fn release_json(d: ReviewDetails, submission: Json?) -> Json {
+    let Json.Object(fields) = details_json(d) else return Json.Null
+    var out = fields.copy()
+    _ = out.remove(String("decided_by"))
+    if let source = submission {
+        out.insert(String("submission"), source.copy())
+    }
+    return Json.Object(out)
+}
+
+pub fn read(bytes: own List<u8>) -> Request {
+    let text = String.from_utf8(bytes) else return Request.Reply(failure(Json.Null, -32700, "Parse error"))
+    let doc = match parse_strict(text) {
+        ok(doc) => doc,
+        err(_) => return Request.Reply(failure(Json.Null, -32700, "Parse error")),
+    }
+    let method = field(doc, "method")
+    if field(doc, "jsonrpc") != "2.0" or method.is_empty() {
+        return Request.Reply(failure(Json.Null, -32600, "Invalid request"))
+    }
+    let id = doc.get(String("id")) else return Request.Reply(Response.text("", 202).with_header(String("Cache-Control"), String("no-store")))
+    if id.as_i64() == none and id.as_str() == none {
+        return Request.Reply(failure(Json.Null, -32600, "Invalid request ID"))
+    }
+    let params = doc.get(String("params")) ?? Json.Null
+    let value = match method {
+        "initialize" => {
+            let requested = field(params, "protocolVersion")
+            let version = if requested == "2025-03-26" or requested == "2025-06-18" { requested } else { String("2025-11-25") }
+            parse(#"{"protocolVersion":"#{version}","capabilities":{"tools":{},"resources":{}},"serverInfo":{"name":"calcite-directory","version":"1"}}"#)!
+        },
+        "ping" => parse(#"{}"#)!,
+        "tools/list" => parse(#"{"tools":#{tools()}}"#)!,
+        "resources/list" => parse(#"{"resources":[{"uri":"#{PROJECTS}","name":"Projects","mimeType":"application/json"},{"uri":"#{RELEASES}","name":"Releases","mimeType":"application/json"}]}"#)!,
+        "resources/templates/list" => parse(#"{"resourceTemplates":[]}"#)!,
+        "resources/read" => {
+            let uri = field(params, "uri")
+            let query = match uri {
+                PROJECTS => Tool.Projects,
+                RELEASES => Tool.Releases(String()),
+                _ => return Request.Reply(failure(id, -32002, "Unknown resource")),
+            }
+            return Request.Work(id, query, some(uri))
+        },
+        "tools/call" => {
+            let name = field(params, "name")
+            let args = params.get(String("arguments")) ?? parse(#"{}"#)!
+            let call = tool(name, args) else return Request.Reply(tool_error(id, "invalid_tool_or_arguments"))
+            return Request.Work(id, call, none)
+        },
+        _ => return Request.Reply(failure(id, -32601, "Method not found")),
+    }
+    return Request.Reply(success(id, value))
+}

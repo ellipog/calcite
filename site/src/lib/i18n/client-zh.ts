@@ -1,6 +1,18 @@
 import type { ClientDict } from './client-en';
 
 export const CLIENT_ZH: ClientDict = {
+	profilePlugins: {
+		plugin: '插件',
+		time: '刻内插件耗时',
+		share: '占刻处理时间的比例',
+		handler: '处理器',
+		total: '合计',
+		calls: '调用次数',
+		selfTime: '自身耗时',
+		longestCall: '最长调用',
+		budgetHits: '超出预算次数',
+		faults: '故障',
+	},
 	tools: {
 		plan: '预生成耗时', radius: '正方形半径（方块）', estimate: '按所选基准测试的实测速率估算。磁盘速度、地形和在线玩家都会影响实际耗时。',
 		search: '搜索 redstone、代理、locate 等', tests: '测试场景', differences: '差异', empty: '未找到匹配项。这并不代表该功能不受支持。',
@@ -144,6 +156,10 @@ export const CLIENT_ZH: ClientDict = {
 		reqMac: 'macOS 11 或更高版本（Apple Silicon）。',
 		reqLinuxGlibc: 'Linux（{arch}），需 glibc {glibc} 或更高版本、libcurl 与 CA 证书。',
 		reqLinuxNoGlibc: 'Linux（{arch}），需 libcurl 与 CA 证书。',
+		cpuStandard: '标准构建：需要 AVX2（x86-64-v3）。较旧的处理器请选择 Legacy 构建。',
+		cpuLegacy: 'Legacy 构建：适用于不支持 AVX2 的处理器（x86-64-v2）。更新后仍使用 Legacy 构建。',
+		legacyUnavailable: '此版本没有发布 Legacy 构建。',
+		legacyUnavailableTag: '（此版本没有）',
 		recentBuilds: '近期构建',
 		releaseNotes: 'GitHub 发布页',
 		compareDiff: '差异',

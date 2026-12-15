@@ -228,6 +228,13 @@ pub fn setup_data(setup: GenSetup, lines: mut List<Entry>) -> Data ! String {
     return Data.of_zip(try vanilla_data(data_path(), mut lines))
 }
 
+pub fn setup_shared_data(setup: GenSetup, lines: mut List<Entry>) -> Shared<Data> ! String {
+    if let d = setup.data {
+        return d.copy()
+    }
+    return Shared(Data.of_zip(try vanilla_data(data_path(), mut lines)))
+}
+
 // The noise settings' fields, and whether they use the legacy random source: those `setup`
 // has written inline, or those its ID names (CAL-499).
 fn noise_settings(zip: Data, setup: GenSetup) -> (List<Member>, bool) ! String {
@@ -251,13 +258,17 @@ fn noise_settings(zip: Data, setup: GenSetup) -> (List<Member>, bool) ! String {
 /// normal world's Overworld has it.
 pub fn overworld_source(zip: Data, biomes: Registry) -> BiomeSource ! String {
     let members: List<Member> = [Member { key: String("type"), value: Json.Str(String("minecraft:multi_noise")) }, Member { key: String("preset"), value: Json.Str(String("minecraft:overworld")) }]
-    return try read_source(zip, biomes, Json.Object(members))
+    var src = try read_source(zip, biomes, Json.Object(members))
+    src.drop_points()
+    return src
 }
 
 /// The biome source `setup` names, the Overworld's if it names none.
 pub fn source_of(zip: Data, setup: GenSetup) -> BiomeSource ! String {
     let value = setup.source else return try overworld_source(zip, setup.biomes)
-    return try read_source(zip, setup.biomes, value)
+    var src = try read_source(zip, setup.biomes, value)
+    src.drop_points()
+    return src
 }
 
 /// `createState`: the structure sets whose structures the biome source may give, `possible`, of
@@ -982,9 +993,14 @@ pub struct Worker {
 impl Worker {
     /// The worker `setup` says, from vanilla's data in `zip`.
     pub fn new(zip: own Data, setup: GenSetup) -> Worker ! String {
-        let terrain = try Terrain.new(zip, setup)
-        let (members, legacy) = try noise_settings(zip, setup)
-        let source = try source_of(zip, setup)
+        return try Worker.new_shared(Shared(zip), setup)
+    }
+
+    /// The worker `setup` says, sharing `shared_zip` without copying its archive.
+    pub fn new_shared(shared_zip: Shared<Data>, setup: GenSetup) -> Worker ! String {
+        let terrain = try Terrain.new(shared_zip.value, setup)
+        let (members, legacy) = try noise_settings(shared_zip.value, setup)
+        let source = terrain.biomes.source.copy()
         let facts = try setup.block_facts()
         let rd = Readers { blocks: setup.blocks.copy(), fluids: setup.fluids.copy(), biomes: setup.biomes.copy() }
         var catalog = Catalog.new()
@@ -998,8 +1014,8 @@ impl Worker {
             biome_is_void = rd.biomes.entries[usize.wrap(b)].to_string() == "minecraft:the_void"
         }
         let decoration = match setup.flat {
-            some(f) => try Decoration.of_flat(mut catalog, zip, facts, rd, source.possible(), f.lakes, f.decorates(biome_is_void), f.fill_layers(facts.table)),
-            none => try Decoration.of_biomes(mut catalog, zip, facts, rd, source.possible()),
+            some(f) => try Decoration.of_flat(mut catalog, shared_zip.value, facts, rd, source.possible(), f.lakes, f.decorates(biome_is_void), f.fill_layers(facts.table)),
+            none => try Decoration.of_biomes(mut catalog, shared_zip.value, facts, rd, source.possible()),
         }
         // Structures sample the noise through functions of their own, as terrain does through
         // its own, so neither's caches are the other's.
@@ -1008,15 +1024,15 @@ impl Worker {
             some(Json.Object(m)) => m,
             _ => fail "the noise settings {setup.settings} have no router",
         }
-        let climate = try climate_of(mut functions, zip, router)
-        let shape = try read_shape(mut functions, zip, members, facts.codec, facts.table)
+        let climate = try climate_of(mut functions, shared_zip.value, router)
+        let shape = try read_shape(mut functions, shared_zip.value, members, facts.codec, facts.table)
         var targets = List<List<TargetParameter>>()
         if let Json.Array(points) = get(members, "spawn_target") {
             for point in points {
                 let Json.Object(entries) = point else fail "a spawn target isn't a map"
                 var parameters = List<TargetParameter>()
                 for e in entries {
-                    let f = try functions.read(zip, Json.Str(e.key.copy()))
+                    let f = try functions.read(shared_zip.value, Json.Str(e.key.copy()))
                     let s = match functions.sampler(f) {
                         ok(s) => s,
                         err(t) => fail "the spawn target's `{e.key}` doesn't compile: {t.exception}: {t.message}",
@@ -1026,8 +1042,8 @@ impl Worker {
                 targets.push(parameters)
             }
         }
-        let structures = try Structures.read(zip, setup.biomes)
-        let state = structure_state(zip, structures, source.possible(), setup)
+        let structures = try Structures.read(shared_zip.value, setup.biomes)
+        let state = structure_state(shared_zip.value, structures, source.possible(), setup)
         let order = registry_order(structures)
         let blocking = try holder_set(setup.biomes, Json.Str(String("#minecraft:mineshaft_blocking")))
         let placer = Placer { structures: Shared(structures), pools: Pools.new(), order: order, elements: ElementCache.new(), mineshaft_blocking: blocking }
@@ -1069,7 +1085,7 @@ impl Worker {
             some(m) => m.copy(),
             none => MobFacts.vanilla(0, List<i32>(), List<i32>()),
         }
-        var mobs = WorldgenMobs.new(LivingFacts.new(w.facts), with_structure_tags(mob_facts, zip, placer.structures.value, setup.registries), occasion)
+        var mobs = WorldgenMobs.new(LivingFacts.new(w.facts), with_structure_tags(mob_facts, shared_zip.value, placer.structures.value, setup.registries), occasion)
         mobs.loot = loot
         mobs.dimension = setup.dimension.copy()
         // Its mobs seeded by where a chunk's decoration places them, from `level-random-seed` as
@@ -1077,7 +1093,7 @@ impl Worker {
         // world's seed (CAL-1299).
         mobs.seeding = some(Seeding.new(setup.entity_base ?? setup.seed))
         mobs.keeps_uuids = setup.entity_base != none
-        var worker = Worker { zip: Shared(zip), rd: Shared(rd), g: g, w: w, placer: placer, state: state, terrain: terrain, kernel: beard_kernel(), seed: setup.seed, targets: targets, mob_generation: spawns_mobs, legacy: legacy, mobs: mobs, flat_layers: flat_layers, flat_adjusted: flat_adjusted, debug: setup.debug, setup: Shared(setup.copy()) }
+        var worker = Worker { zip: shared_zip.copy(), rd: Shared(rd), g: g, w: w, placer: placer, state: state, terrain: terrain, kernel: beard_kernel(), seed: setup.seed, targets: targets, mob_generation: spawns_mobs, legacy: legacy, mobs: mobs, flat_layers: flat_layers, flat_adjusted: flat_adjusted, debug: setup.debug, setup: Shared(setup.copy()) }
         // `createState` takes the generator's origin, which only a `dimension_origin` placement
         // reads, so it's only looked for where one may place (CAL-501).
         if worker.state.needs_origin(worker.placer.structures.value) {
@@ -1142,7 +1158,7 @@ impl Worker {
     /// and saves since are taken into as before, and the structures' state, the rings' places
     /// among it, which vanilla's `ChunkGeneratorStructureState` makes once.
     pub fn retagged(self, registries: Shared<Registries>, mob_facts: MobFacts?) -> Worker ! String {
-        var made = try Worker.new(self.zip.value.copy(), self.setup.value.retagged(registries, mob_facts))
+        var made = try Worker.new_shared(self.zip.copy(), self.setup.value.retagged(registries, mob_facts))
         made.w.templates = self.w.templates.copy()
         var cat = made.g.catalog.value.copy()
         cat.templates = self.g.catalog.value.templates.copy()
@@ -1317,7 +1333,7 @@ impl Worker {
                 var lines = List<Entry>()
                 var rest = rest_of(self.g.env.facts, self.placer.structures.value, made, refs, starts, x, z, mut lines)
                 rest.blending = blending
-                Made.Finished(x, z, to_chunk_with_lut_pool(self.g.env.facts.table, made, biomes.value, true, mut self.pack_lut, mut self.terrain.free_states), rest, lines)
+                Made.Finished(x, z, to_chunk_with_lut_pool(self.g.env.facts.table, made, biomes.value, false, mut self.pack_lut, mut self.terrain.free_states), rest, lines)
             },
         }
     }
@@ -2376,7 +2392,7 @@ pub fn parked_data(format: ChunkFormat, table: BlockStates, p: Parked) -> ChunkD
     let floor = packed_heights(p.made.filled.ocean_floor, min_y, height)
     var rest = rest_with(p.made, p.made.part_way_block_entities(), p.structures.copy())
     rest.blending = p.blending.copy()
-    var data = ChunkData.generated(format, ChunkPos { x: p.x, z: p.z }, to_chunk(table, p.made, p.biomes, true), rest)
+    var data = ChunkData.generated(format, ChunkPos { x: p.x, z: p.z }, to_chunk(table, p.made, p.biomes, false), rest)
     data.status = format.part_way_status(p.decorated)
     data.preserve_biome_palette = true
     data.heightmaps[usize.wrap(WORLD_SURFACE_WG)] = some(surface)
@@ -2402,7 +2418,7 @@ pub fn decorated_chunk_with_lut(table: BlockStates, p: own Parked, lut: mut List
     var rest = rest_with(made, made.part_way_block_entities(), structures)
     rest.blending = blending
     rest.entities = with_own_uuids(rest.entities, x, z)
-    var chunk = to_chunk_with_lut(table, made, biomes, true, mut lut)
+    var chunk = to_chunk_with_lut(table, made, biomes, false, mut lut)
     chunk.hold_heights(WORLD_SURFACE_WG, ws)
     chunk.hold_heights(OCEAN_FLOOR_WG, of)
     return (chunk, rest)
@@ -2695,7 +2711,7 @@ fn to_chunk_view(table: BlockStates, f: Filled, non_air: List<i32>, upscaled: Li
                 sections.push(none)
                 empty_biomes.push(b.get_at(0))
             } else {
-                sections.push(some(Section.from_counted(PalettedContainer.new(AIR_STATE, strategy), b, 0, 0, 0, 0, 0, 0)))
+                sections.push(some(Section.from_counted(strategy, PalettedContainer.new(AIR_STATE, strategy), b, 0, 0, 0, 0, 0, 0)))
                 empty_biomes.push(0u32)
             }
             if cache_disk {
@@ -2732,12 +2748,12 @@ fn to_chunk_view(table: BlockStates, f: Filled, non_air: List<i32>, upscaled: Li
                     sections.push(none)
                     empty_biomes.push(b.get_at(0))
                 } else {
-                    sections.push(some(Section.from_counted(PalettedContainer.new(AIR_STATE, strategy), b, 0, 0, 0, 0, 0, 0)))
+                    sections.push(some(Section.from_counted(strategy, PalettedContainer.new(AIR_STATE, strategy), b, 0, 0, 0, 0, 0, 0)))
                     empty_biomes.push(0u32)
                 }
             } else {
                 let (ne, tk, fl, tfl, li, po) = table.count_palette([u32(v0)], [4096])
-                sections.push(some(Section.from_counted(PalettedContainer.new(u32(v0), strategy), b, ne, tk, fl, tfl, li, po)))
+                sections.push(some(Section.from_counted(strategy, PalettedContainer.new(u32(v0), strategy), b, ne, tk, fl, tfl, li, po)))
                 empty_biomes.push(0u32)
             }
             if cache_disk {
@@ -2972,7 +2988,7 @@ fn to_chunk_view(table: BlockStates, f: Filled, non_air: List<i32>, upscaled: Li
                     sections.push(none)
                     empty_biomes.push(b.get_at(0))
                 } else {
-                    sections.push(some(Section.from_counted(PalettedContainer.new(AIR_STATE, strategy), b, 0, 0, 0, 0, 0, 0)))
+                    sections.push(some(Section.from_counted(strategy, PalettedContainer.new(AIR_STATE, strategy), b, 0, 0, 0, 0, 0, 0)))
                     empty_biomes.push(0u32)
                 }
                 if cache_disk {
@@ -3017,7 +3033,7 @@ fn to_chunk_view(table: BlockStates, f: Filled, non_air: List<i32>, upscaled: Li
             }
             match PalettedContainer.unpack(strategy, Packed { palette: entries, data: some(longs) }) {
                 ok(states) => {
-                    sections.push(some(Section.from_counted(states, b, ne, tk, fl, tfl, li, po)))
+                    sections.push(some(Section.from_counted(strategy, states, b, ne, tk, fl, tfl, li, po)))
                     empty_biomes.push(0u32)
                     if cache_disk {
                         packed_list.push(cached_disk)
@@ -3200,7 +3216,7 @@ fn pack_section_wide(table: BlockStates, states_flat: List<u16>, base: usize, v0
             none
         }
         match PalettedContainer.unpack(strategy, Packed { palette: entries, data: some(longs2) }) {
-            ok(states) => return (Section.from_counted(states, b, ne, tk, fl, tfl, li, po), cached_disk2),
+            ok(states) => return (Section.from_counted(strategy, states, b, ne, tk, fl, tfl, li, po), cached_disk2),
             err(_) => {},
         }
     }

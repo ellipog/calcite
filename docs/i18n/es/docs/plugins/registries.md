@@ -25,7 +25,7 @@ pub struct Lamp {
     pub lit: bool = false
 }
 
-@item("lamps:lamp")
+@item("lamps:lamp", base: "minecraft:redstone_lamp")
 pub struct LampItem {
     pub block: String = "lamps:lamp"
 }
@@ -33,11 +33,11 @@ pub struct LampItem {
 
 | Atributo | Registra |
 | --- | --- |
-| `@block(id, template:)` | Un bloque que se comporta como `template` (por defecto `minecraft:stone`). Cada campo es una de sus propiedades: un `bool` tiene los valores `false` y `true`, un entero los de `@range(min, max)`, que caben en su tipo, y un `String` los de `@values("a", "b")`, escritos con minúsculas, dígitos y `_`. El valor por defecto de cada campo es un literal, y esos valores forman su estado por defecto. Un bloque tiene como máximo 65.536 estados. |
-| `@item(id)` | Un objeto cuyas claves de definición son sus campos con sus valores por defecto: `max_stack` (`i32`), `components` (un `String` con el SNBT de un compuesto, como `#"{'minecraft:rarity': 'rare'}"#`) y `block` (`String`). Un campo con otro nombre u otro tipo, o un valor que el servidor rechaza, como un `max_stack` fuera de 1 a 99 o un `block` que no es un ID, hace fallar la compilación. |
+| `@block(id, template:)` | Un bloque que se comporta como `template` (por defecto `minecraft:stone`). Cada campo es una de sus propiedades: un `bool` tiene los valores `false` y `true`, un entero los de `@range(min, max)`, que caben en su tipo y, si empiezan dentro de un `i32`, no pasan de 2.147.483.647, y un `String` los de `@values("a", "b")`, escritos con minúsculas, dígitos y `_`. El valor por defecto de cada campo es un literal, y esos valores forman su estado por defecto. Un bloque tiene como máximo 65.536 estados. |
+| `@item(id, base:)` | Un objeto cuyas claves de definición son sus campos con sus valores por defecto: `max_stack` (`i32`), `components` (un `String` con el SNBT de un compuesto, como `#"{'minecraft:rarity': 'rare'}"#`), `block` y `base` (`String`) y `creative` (`bool`). `base` puede ser el argumento en lugar de un campo. Un campo con otro nombre u otro tipo, o un valor que el servidor rechaza, como un `max_stack` fuera de 1 a 99 o un `block` o `base` que no es un ID, hace fallar la compilación. |
 | `@entity(id)` | Un tipo de entidad, de la misma forma, con `width`, `height` y `eye_height` (`f32`), `category` (`String`), `tracking_range` y `update_interval` (`i32`), `fire_immune` y `summonable` (`bool`), `data` (un `String` con el SNBT de una lista de compuestos de ranuras) y `callbacks` (`List<String>`). El servidor comprueba el `codec` de una ranura de `data`, y que su `default` encaje en él, al cargar el plugin. |
 
-Las claves que un campo no puede dar, como la `hardness` de un bloque o su luz en algunos estados, se registran con `registry_register` y `block_states_register` en una parte propia. La misma lámpara, que brilla con nivel 12 cuando está encendida:
+Las claves que un campo no puede dar, como la `resistance` de un bloque o su señal de redstone en algunos estados, se registran con `registry_register` y `block_states_register` en una parte propia. La misma lámpara, tan resistente a las explosiones como la piedra y con una señal de redstone de 15 cuando está encendida:
 
 ```calx
 import calcite.{AbiError, GlobalCtx, REGISTRY_BLOCK, REGISTRY_ITEM, STATUS_BAD_ARGUMENT}
@@ -54,9 +54,9 @@ pub struct Content {}
 
 impl Part for Content {
     fn part_load(ctx: GlobalCtx) ! AbiError {
-        let lamp = try ctx.registry_register(REGISTRY_BLOCK, String("lamp"), try nbt(#"{template: "minecraft:redstone_lamp", hardness: 0.3f, item: "lamps:lamp"}"#))
-        _ = try ctx.block_states_register(lamp, try nbt(#"{properties: {lit: ["false", "true"]}, states: [{when: {lit: "true"}, light: 12}]}"#))
-        _ = try ctx.registry_register(REGISTRY_ITEM, String("lamp"), try nbt(#"{block: "lamps:lamp"}"#))
+        let lamp = try ctx.registry_register(REGISTRY_BLOCK, String("lamp"), try nbt(#"{template: "minecraft:redstone_lamp", resistance: 6.0f, item: "lamps:lamp"}"#))
+        _ = try ctx.block_states_register(lamp, try nbt(#"{properties: {lit: ["false", "true"]}, states: [{when: {lit: "true"}, weak: 15}]}"#))
+        _ = try ctx.registry_register(REGISTRY_ITEM, String("lamp"), try nbt(#"{block: "lamps:lamp", base: "minecraft:redstone_lamp"}"#))
     }
 }
 
@@ -80,10 +80,10 @@ Las dos llamadas solo funcionan en la instancia global mientras se carga el plug
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
-| `registry_register(registry, name, definition)` | Añade una entrada a un registro `REGISTRY_*` y devuelve su handle. `name` está en el espacio de nombres del plugin, su ID: `lamp` y `lamps:lamp` son lo mismo. `definition` es un compuesto NBT con las claves de abajo. | `missing_capability` sin `registries`. `wrong_phase` después de la carga. `bad_argument` para un registro que no existe, un nombre que no es un ID o está en otro espacio de nombres, o una definición que no es un compuesto NBT o no se puede leer. `conflict` para un nombre que ya está ocupado. `budget_exceeded` para una definición demasiado grande para la llamada. |
-| `block_states_register(block, properties)` | Da a un bloque personalizado sus estados y devuelve el ID del primer estado. Los demás siguen en orden de base mixta, con las propiedades en orden de nombre y la última cambiando más rápido. | `missing_capability`. `wrong_phase` después de la carga, para un bloque cuyos estados ya se dieron, o cuando ya se registró el bloque siguiente. `bad_handle` para un handle que no es un bloque personalizado. `denied` para el bloque de otro plugin. `bad_argument` para propiedades que no se pueden leer. `budget_exceeded`. |
+| `registry_register(registry, name, definition)` | Añade una entrada a un registro `REGISTRY_*` y devuelve su handle. `name` está en el espacio de nombres del plugin, su ID: `lamp` y `lamps:lamp` son lo mismo. `definition` es un compuesto NBT con las claves de abajo. | `missing_capability` sin `registries`. `wrong_phase` después de la carga. `bad_argument` para un registro que no existe, un nombre que no es un ID, está en otro espacio de nombres o está reservado (en `minecraft` o `calcite`, o una entrada que vanilla tiene), o una definición que no es un compuesto NBT o no se puede leer, para un objeto sin `base` sin `modded_clients`, para un bloque con un `shown` que no es un estado de bloque de vanilla, y para un bloque que un cliente de vanilla predeciría de otra forma de como lo tiene el servidor sin `modded_clients`. `conflict` para un nombre que ya está ocupado. `budget_exceeded` para una definición demasiado grande para la llamada. |
+| `block_states_register(block, properties)` | Da a un bloque personalizado sus estados y devuelve el ID del primer estado. Los demás siguen en orden de base mixta, con las propiedades en orden de nombre y la última cambiando más rápido. | `missing_capability`. `wrong_phase` después de la carga, para un bloque cuyos estados ya se dieron, o cuando ya se registró el bloque siguiente. `bad_handle` para un handle que no es un bloque personalizado. `denied` para el bloque de otro plugin. `bad_argument` para propiedades que no se pueden leer, un `shown` que no es un estado de bloque de vanilla o, sin `modded_clients`, un estado que un cliente de vanilla predeciría de otra forma de como lo tiene el servidor. `budget_exceeded`. |
 
-`properties` es un compuesto con `properties`, la lista de valores de cada propiedad; `default`, los valores del estado predeterminado; y `states`, una lista de compuestos, cada uno con `when`, los valores de propiedad con los que coincide, y las claves de bloque de luz, forma y señales que esos estados tienen propias. Un bloque puede tener hasta 65.536 estados. Los estados de un bloque también pueden ir en su definición con las mismas claves. Dalos antes de que se registre el bloque siguiente: un bloque al que no se le dan tiene un solo estado.
+`properties` es un compuesto con `properties`, la lista de valores de cada propiedad; `default`, los valores del estado predeterminado; y `states`, una lista de compuestos, cada uno con `when`, los valores de propiedad con los que coincide, y las claves de bloque de luz, forma y señales que esos estados tienen propias. Los nombres y valores de las propiedades son letras ASCII, dígitos, `_`, `-`, `.` y `+`, que un comando lee sin comillas. Un bloque puede tener hasta 65.536 estados. Los valores que suben de uno en uno desde un `i32`, como `0`, `1` y `2`, forman una propiedad entera, que guarda un `i32`, así que los valores que empiezan en 2.147.483.647 o antes y lo pasan se rechazan con `bad_argument`. Los estados de un bloque también pueden ir en su definición con las mismas claves. Dalos antes de que se registre el bloque siguiente: un bloque al que no se le dan tiene un solo estado.
 
 `id_resolve` encuentra las entradas personalizadas por nombre, igual que encuentra las de vanilla.
 
@@ -91,8 +91,8 @@ Las dos llamadas solo funcionan en la instancia global mientras se carga el plug
 
 | Registro | Claves de la definición |
 | --- | --- |
-| `REGISTRY_BLOCK` | `template`, el bloque de vanilla cuyo comportamiento tiene (por defecto `minecraft:stone`); `hardness`, `resistance`, `sound`; `light` y `opacity`, de 0 a 15; `collision` y `outline`, listas de cajas `[x0, y0, z0, x1, y1, z1]` en dieciseisavos de bloque; `weak`, `strong` y `conductor`, su señal de redstone; `replaceable`, `random_ticks`; `block_entity`; `item`; y sus estados. |
-| `REGISTRY_ITEM` | `max_stack`, de 1 a 99 (por defecto 64); `components`, los componentes de datos que tiene cada pila salvo que indique otra cosa; `block`, el bloque que coloca. |
+| `REGISTRY_BLOCK` | `template`, el bloque de vanilla cuyo comportamiento tiene (por defecto `minecraft:stone`); `shown`, el estado de vanilla que ven en su lugar los clientes de vanilla, como `minecraft:oak_slab[type=top]`; `hardness`, `resistance`, `sound`; `light` y `opacity`, de 0 a 15; `collision` y `outline`, listas de cajas `[x0, y0, z0, x1, y1, z1]` en dieciseisavos de bloque; `weak`, `strong` y `conductor`, su señal de redstone; `replaceable`, `random_ticks`; `block_entity`; `item`; y sus estados. |
+| `REGISTRY_ITEM` | `max_stack`, de 1 a 99 (por defecto 64); `components`, los componentes de datos que tiene cada pila salvo que indique otra cosa; `block`, el bloque que coloca; `base`, el objeto de vanilla que ven en su lugar los clientes de vanilla; `creative`, si un jugador en creativo puede crearlo (por defecto true). |
 | `REGISTRY_DATA_COMPONENT_TYPE` | `codec`, `persistent`, `synced`. |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`, los bloques en los que puede estar; `ticks`; `sync`, si los cambios se envían a los jugadores del chunk. |
 | `REGISTRY_ENTITY_TYPE` | `width` y `height`, cada uno finito y de 0 o más (0 por 0 como el `marker` de vanilla), y `eye_height`; `category`; `tracking_range` en chunks y `update_interval` en ticks; `fire_immune`, `summonable`; `data`, sus propias ranuras de datos sincronizados. |
@@ -104,12 +104,86 @@ Las dos llamadas solo funcionan en la instancia global mientras se carga el plug
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`; `fallback`, un tipo de argumento de vanilla (por defecto `brigadier:string`). |
 | `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` o `neutral`; `color`, `0xRRGGBB`; `instant`. |
 
-Las claves que una entrada no tiene toman su valor predeterminado, y las que el host no conoce se conservan. Los bloques y los tipos de entidad también aceptan `callbacks`, pero el host aún no llama a los plugins por ellos. Todos los demás registros, como los biomas, los encantamientos y los tipos de daño, guardan la definición tal como se da, que es el contenido de la entrada en el paquete de datos; el host no la comprueba.
+Las claves que una entrada no tiene toman su valor predeterminado, y las que el host no conoce se conservan. Los bloques y los tipos de entidad también aceptan `callbacks`, los métodos que su plugin maneja por ellos, más abajo. Todos los demás registros, como los biomas, los encantamientos y los tipos de daño, guardan la definición tal como se da, que es el contenido de la entrada en el paquete de datos; el host no la comprueba.
+
+## Callbacks {#callbacks}
+
+El host llama al plugin que registró un bloque o un tipo de entidad personalizado por cada callback que lista su `callbacks`, con el tipo de llamada `callback`. El destino es el handle de la entrada de registro del tipo, y la entrada es el bit del callback como `u32` little-endian, seguido de su layout.
+
+| Callback | Cuándo se llama | Respuesta |
+| --- | --- | --- |
+| `neighbor` de bloque | Después del de la plantilla, cuando cambia un bloque vecino. | Un retardo, o nada. |
+| `tick` de bloque | Después del de la plantilla, cuando llega un tick programado para él. | Un retardo, o nada. |
+| `random_tick` de bloque | Después del de la plantilla, cuando recibe un tick aleatorio. Sus estados reciben ticks aleatorios salvo que un estado diga lo contrario. | Un retardo, o nada. |
+| `place` de bloque | Después del de la plantilla, cuando se coloca. | Un retardo, o nada. |
+| `use` de bloque | Antes del de la plantilla, cuando un jugador lo usa. | 1 si el plugin lo manejó, y entonces el uso de la plantilla no se ejecuta, o nada. |
+| `break` de bloque | Después del de la plantilla, cuando un jugador lo rompe fuera del modo creativo con algo que lo recoge, donde se ejecuta el `playerDestroy` de vanilla. | Nada. |
+| `tick` de entidad | Después de su propio tick, al terminar su turno. | Nada. |
+| `interact` de entidad | Antes del predeterminado, cuando un jugador la usa. | 1 si el plugin lo manejó, y entonces el predeterminado no se ejecuta, o nada. |
+
+`physics`, `collide` y `hurt` se aceptan, pero aún no se llaman.
+
+Un retardo es un `u32` little-endian de 1 a 72000 ticks, tras los cuales el bloque vuelve a recibir un tick si sigue en el mismo estado. Cualquier otra respuesta hace fallar la llamada, y una llamada que falla no cambia nada.
+
+Las llamadas se ejecutan en el hilo de ticks, en la región del bloque o de la entidad, con el presupuesto de tick, y pueden leer los bloques de su región con `block_get`, `blocks_read` y `world_top_y`. `use`, `break` e `interact` se ejecutan cuando el jugador actúa. Los demás callbacks de un bloque se ponen en la cola de su nivel y se llaman al terminar el paso que los provocó, como un tick programado o un paquete de un jugador, en el orden en que llegaron, y las llamadas que estos provocan se ponen en la cola detrás de ellos. Una cadena de más de 512 llamadas se detiene ahí, y el servidor registra lo que omitió.
+
+Con el SDK, `@block` y `@entity` aceptan un argumento `on_` por cada callback, con el nombre de la función que llama, y añaden el callback a `callbacks`:
+
+```calx
+import calcite.{BlockPlaceCall, BlockTickCall, BlockUseCall, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{block}
+
+@block("lamps:lamp", template: "minecraft:redstone_lamp", on_use: "lamp_use", on_place: "lamp_place", on_tick: "lamp_tick")
+pub struct Lamp {
+    pub lit: bool = false
+}
+
+// A use on the lamp's top face is the plugin's; any other is the redstone lamp's.
+fn lamp_use(ctx: RegionCtx, call: BlockUseCall) -> bool ! AbiError {
+    if call.face != 1 {
+        return false
+    }
+    try ctx.log(LOG_LEVEL_INFO, "lamp used at {call.x} {call.y} {call.z}")
+    return true
+}
+
+// A placed lamp ticks a second later, and each tick schedules the next.
+fn lamp_place(_ctx: RegionCtx, _call: BlockPlaceCall) -> u32 ! AbiError {
+    return 20
+}
+
+fn lamp_tick(ctx: RegionCtx, call: BlockTickCall) -> u32 ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "lamp ticked at {call.x} {call.y} {call.z}")
+    return 20
+}
+```
+
+Las funciones `on_neighbor`, `on_tick`, `on_random_tick` y `on_place` de un bloque devuelven un retardo, 0 para ninguno; `on_use` y el `on_interact` de una entidad devuelven si manejaron el uso; `on_break` y el `on_tick` de una entidad no devuelven nada.
 
 ## Clientes {#clients}
 
 Los biomas, los tipos de dimensión, los encantamientos y los tipos de daño son registros sincronizados: el servidor los envía a cada cliente mientras se configura, y las entradas personalizadas se añaden a lo que envía.
 
-Los demás registros no se envían. Un cliente conoce sus entradas por sus propios mods, y el servidor envía un bloque, un objeto o una entidad personalizados por su ID numérico, así que un cliente sin un mod que añada las mismas entradas no puede mostrarlo. El host no muestra a un cliente de vanilla un bloque, un objeto o una entidad de vanilla en lugar de uno personalizado. Los árboles de comandos son la excepción: nombran el `fallback` de un tipo de argumento personalizado en su lugar. A un cliente con mods que numeran las entradas de otra forma se le envían sus propios IDs mediante una reasignación para su conexión, que se explica en [Paquetes sin procesar y clientes con mods](raw-packets.md).
+Los demás registros no se envían. Un cliente conoce sus entradas por sus propios mods, y el servidor envía una entidad personalizada por su ID numérico, así que un cliente sin un mod que añada las mismas entradas no puede mostrarla. Los bloques y los objetos con `base` son las excepciones, abajo, y también los árboles de comandos: nombran el `fallback` de un tipo de argumento personalizado en su lugar. A un cliente con mods que numeran las entradas de otra forma se le envían sus propios IDs mediante una reasignación para su conexión, que se explica en [Paquetes sin procesar y clientes con mods](raw-packets.md).
+
+### Bloques en clientes de vanilla {#blocks-on-vanilla-clients}
+
+Cada estado de un bloque personalizado se envía como un estado de vanilla: el que nombra su `shown` o, por defecto, el estado de su plantilla con los mismos valores en las propiedades que tienen ambos. Las propiedades que un `shown` omite toman los valores del estado personalizado donde el bloque mostrado las tiene. Una entidad de bloque de un tipo personalizado se envía como el tipo de vanilla del bloque con que se muestran sus bloques, si todos se muestran con el mismo, y si no, no se envía.
+
+Una propiedad con el mismo nombre que una de la plantilla da a cada estado el comportamiento del estado correspondiente de la plantilla: un bloque con plantilla `minecraft:redstone_lamp` y una propiedad `lit` da luz 15 cuando está encendido, y uno con plantilla `minecraft:oak_door` y las propiedades de la puerta tiene la forma de la puerta en cada estado. Un valor que la propiedad de la plantilla no tiene toma el valor predeterminado de la plantilla. Las claves que da la definición se imponen a las de la plantilla.
+
+Un cliente de vanilla predice parte de lo que hace un bloque: sus formas de colisión y de contorno, su luz y opacidad, su fluido, si es reemplazable, su dureza y lo que hace al usarlo. El servidor rechaza un bloque cuyo estado difiere de su estado mostrado en alguno de estos puntos salvo que el plugin tenga `modded_clients`, ya que un cliente de vanilla chocaría con él, lo iluminaría, lo minaría o lo usaría de otra forma que el servidor. Un bloque con un callback `use` no puede mostrarse como un bloque cuyo uso predice el cliente, como un cofre o una puerta. Un bloque que conserva el uso de su plantilla necesita todas las propiedades de la plantilla, con los valores de la plantilla en el mismo orden. También se rechaza un bloque mostrado como uno cuya forma el cliente mueve según dónde está o qué tiene encima, como una flor, el bambú, el andamio o la nieve en polvo, ya que el servidor no mueve la forma de un bloque personalizado. Los sonidos, las señales de redstone, la resistencia a explosiones y los ticks aleatorios no se predicen y pueden diferir. Un `shown` que no es un estado de bloque de vanilla se rechaza con o sin `modded_clients`.
+
+Las etiquetas de bloques y las estadísticas que se envían a un cliente de vanilla dejan fuera los bloques personalizados. A una conexión con su propia reasignación de bloques, y a todas las conexiones mientras un plugin reasigna bloques para el servidor, se le envían en su lugar los IDs reasignados. Un mundo guarda los bloques personalizados por ID, y un servidor sin el plugin los lee como aire.
+
+### Objetos en clientes de vanilla {#items-on-vanilla-clients}
+
+La `base` de un objeto es un objeto de vanilla que no es aire, y a cada cliente se le envía un stack del objeto como un stack de su base: los componentes propios del objeto sobre los de la base, con `custom_data` que tiene `"calcite:item"` con el ID del objeto. Así el stack tiene el nombre, el tamaño de stack y los demás componentes del objeto, y se ve como su base. Un objeto sin `item_name` propio se llama por su clave de traducción, `item.<namespace>.<path>`, que un paquete de recursos puede dar, y si no por su ruta con mayúscula inicial en cada palabra: `lamps:lamp` es `Lamp`. Las recetas, el libro de recetas y los componentes que enumeran objetos, como `repairable`, dan la base donde darían el objeto. Las etiquetas de objetos dejan fuera el objeto, y sus estadísticas no se envían.
+
+El servidor rechaza un objeto sin `base` salvo que el plugin tenga la capacidad `modded_clients`, ya que solo un cliente con un mod que añada el objeto puede mostrarlo.
+
+En el modo creativo `custom_data` lo escribe el cliente, como en vanilla, así que un jugador en creativo puede crear un stack de cualquier objeto personalizado dando la marca a un stack de su base. El servidor lo convierte en el objeto personalizado, sin los componentes propios del plugin, que nunca se envían al cliente. Un objeto con `creative` en false (por defecto true) no se puede crear así. El servidor ignora un slot de creativo que lo llenaría, y en creativo un stack que lo es o lo contiene no se puede mover ni quitar: al cliente se le vuelve a enviar el slot.
+
+`"calcite:item"` en `custom_data` es del servidor: `registry_register` rechaza una definición de objeto cuyos componentes lo ponen, y `item_make` rechaza componentes que lo ponen.
 
 Referencia (en inglés): [registro](../../../../../docs/plugins/api/registry.md).

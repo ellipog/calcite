@@ -1,11 +1,12 @@
 /// Checks NBT as nbt.tag reads, writes and prints it: each type in binary, lists of mixed types
 /// wrapped and unwrapped, a compound's order, the accounter's limits, the exceptions vanilla
 /// throws, SNBT's quotes and keys, each type's class, and JSON as `JsonOps.convertTo` makes it
-/// with `NbtOps`. The rig's `nbt` probe checks the same against vanilla.
+/// with `NbtOps`, and a compound scanned a key at a time as a plugin event's payload is checked. The
+/// rig's `nbt` probe checks the rest against vanilla.
 module test.nbt
 
 import json.tree.{parse}
-import nbt.tag.{Accounter, HIDDEN, Tag, calcite_mark, read_any}
+import nbt.tag.{Accounter, CompoundScan, HIDDEN, Tag, calcite_mark, read_any}
 
 fn check(got: String, want: String) {
     if got != want {
@@ -206,7 +207,127 @@ fn marks() {
     check("{made_bytes.len() > plain_bytes.len()}", String("true"))
 }
 
+// The keys a compound scanned a key at a time finds in `bytes`, as hex, or `fails`.
+fn scanned(bytes: List<u8>, quota: i64) -> String {
+    var scan = match CompoundScan.open(bytes, quota) {
+        ok(s) => s,
+        err(_) => return String("fails"),
+    }
+    var keys = List<String>()
+    loop {
+        let entry = match scan.next(bytes) {
+            ok(e) => e,
+            err(_) => return String("fails"),
+        }
+        let (from, to) = entry else break
+        keys.push(hex(bytes[from..to].copy()))
+    }
+    return keys.join(" ")
+}
+
+// Panics unless what a scan of `bytes` passes reads back as a compound with the keys it found,
+// with nothing after it, and is no longer written again: whether it passed.
+fn holds(bytes: List<u8>, quota: i64) -> bool {
+    let keys = scanned(bytes, quota)
+    if keys == "fails" { return false }
+    var at: usize = 0
+    var acc = Accounter.with_quota(quota)
+    let tag = match read_any(bytes, mut at, mut acc) {
+        ok(t) => t,
+        err(e) => panic("{hex(bytes)}: scanned {keys}, but reading it fails: {e.exception}: {e.message}"),
+    }
+    let Tag.Compound(m) = tag else panic("{hex(bytes)}: scanned {keys}, but read {tag.to_snbt()}")
+    assert(at == bytes.len(), "{hex(bytes)}: scanned, but bytes are left after {at}")
+    for (key, _) in m {
+        var written = List<u8>()
+        Tag.Str(key.copy()).write_any(mut written)!
+        assert(keys.split(" ").contains(hex(written[3..].copy())), "{hex(bytes)}: read key {key}, not among {keys}")
+    }
+    var out = List<u8>()
+    tag.write_any(mut out)!
+    assert(out.len() <= bytes.len(), "{hex(bytes)}: written again as {hex(out)}, longer")
+    var again: usize = 0
+    var fresh = Accounter.with_quota(quota)
+    match read_any(out, mut again, mut fresh) {
+        ok(_) => {},
+        err(e) => panic("{hex(out)}, written again, doesn't read: {e}"),
+    }
+    return true
+}
+
+fn next_random(state: mut u64) -> u64 {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    return state
+}
+
+// A compound scanned a key at a time, as a plugin event's payload is checked: it fails wherever
+// reading fails, so what it passes reads back with the keys it found and is never longer written
+// again; and it fails on a zero byte in a string, which writing again would make two. Checked on
+// compounds made by hand and on thousands of them changed at random.
+fn scans() {
+    let q = 2097152i64
+    check(scanned(unhex("0a 00"), q), String(""))
+    check(scanned(unhex("0a 01000162 05 03000161 00000007 00"), q), String("62 61"))
+    // A key twice is found twice; reading keeps the second.
+    check(scanned(unhex("0a 010001610503000161 0000000700"), q), String("61 61"))
+    // A key in a longer form than it needs is found as it is.
+    check(scanned(unhex("0a 03 0002 c1a1 00000001 00"), q), String("c1a1"))
+    check(scanned(unhex("0a 09 0001 6c 0a 00000002 0100006100 0300000000000700 00"), q), String("6c"))
+    check(scanned(unhex("0a 0b 0001 61 00000002 00000001 00000002 07 0001 62 00000001 7f 0c 0001 63 00000000 00"), q), String("61 62 63"))
+    let fails = String("fails")
+    for text in [
+        "", "00", "03 00000001", "0a", "0a 00 00", "0a 0300016100", "0a 08 0001 73 0002 ff41 00",
+        "0a 0d 0001 61 00", "0a 09 0001 6c 01 ffffffff 00", "0a 09 0001 6c 00 00000003 00", "0a 0b 0001 61 ffffffff 00",
+        "0a 07 0001 61 00000005 0102 00",
+    ] {
+        check(scanned(unhex(text), q), fails.copy())
+    }
+    // Reading takes a zero byte in a string; the scan doesn't, in a value or a key.
+    check(round("08 0002 6100"), String("\"a\\x00\" 08000361c080"))
+    check(scanned(unhex("0a 08 0001 73 0002 6100 00"), q), fails.copy())
+    check(scanned(unhex("0a 03 0002 6100 00000001 00"), q), fails.copy())
+    // The accounter's limits, as reading has them: 48 + 28 + 2 + 24 + 16 + 36 bytes.
+    let arrays = unhex("0a 0b 0001 61 00000004 00000001 00000002 00000003 00000004 00")
+    check(scanned(arrays, 154), String("61"))
+    check(scanned(arrays, 153), fails.copy())
+    var deep = List<u8>()
+    for _ in 0..512 { deep.extend([10u8, 10, 0, 0]) }
+    for _ in 0..513 { deep.push(0) }
+    check(scanned(deep, q), fails.copy())
+    var passed = 0
+    for text in [
+        "0a 01000162 05 03000161 00000007 00", "0a 09 0001 6c 0a 00000002 0100006100 0300000000000700 00",
+        "0a 08 0001 73 0004 c080 c3a9 00", "0a 0a 0001 6e 08 0001 73 0003 eda0bd 09 0001 6c 08 00000001 0001 7a 00 00",
+        "0a 0b 0001 61 00000002 00000001 00000002 07 0001 62 00000001 7f 0c 0001 63 00000000 06 0001 64 7ff8000000000001 00",
+        "0a 010001610503000161 0000000700",
+    ] {
+        let seed = unhex(text)
+        assert(holds(seed, q), "{text} doesn't scan")
+        var state = 0x9e3779b97f4a7c15u64 ^ u64(seed.len())
+        for _ in 0..3000 {
+            var bytes = seed.copy()
+            for _ in 0..1 + next_random(mut state) % 3 {
+                let r = next_random(mut state)
+                let at = usize.wrap(r >> 8) % (bytes.len() + 1)
+                let value = u8.wrap(r)
+                match r % 4 {
+                    0 => if at < bytes.len() { bytes[at] = value },
+                    1 => bytes.insert(at, value),
+                    2 => if at < bytes.len() { _ = bytes.remove(at) },
+                    _ => bytes.truncate(at),
+                }
+            }
+            if holds(bytes, q) { passed += 1 }
+        }
+    }
+    // Enough of the changed ones scan that the check means something.
+    assert(passed > 500, "only {passed} changed compounds scanned")
+}
+
 pub fn main() {
+    scans()
     binary()
     marks()
     errors()

@@ -5,7 +5,7 @@ import { resolveReleaseTag } from '@/lib/releases';
 // sends no CORS headers) and so scripts/Dockerfiles have a stable latest URL at
 // /download/archive/<file>. Both /download/archive/<tag>/<file> and /download/archive/<file>
 // share one catch-all handler because Next.js forbids sibling dynamic segments with different
-// slug names at runtime. Only valid release tags (or `latest`/`nightly` aliases) and the five
+// slug names at runtime. Only valid release tags (or `latest`/`nightly` aliases) and the release
 // archive filenames are served; a CDN may keep each for an hour.
 
 export async function GET(_req: Request, { params }: { params: Promise<{ path: string[] }> }) {

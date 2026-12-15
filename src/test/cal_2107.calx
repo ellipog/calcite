@@ -1,0 +1,466 @@
+/// Legacy x86-64-v2 release archives (CAL-2107): the build's CPU level picks its release target,
+/// a Standard x86-64-v3 install keeps updating from the Standard archive, a Legacy install
+/// updates and upgrades only from the Legacy one, and a release without a Legacy archive is
+/// refused in the server's language with nothing downloaded, backed up or swapped.
+module test.cal_2107
+
+import server.build_info.{LEGACY_CPU, is_legacy_target, target_for}
+import server.i18n.{Locale, updater_no_legacy_archive}
+import server.log.{Level}
+import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup, archive_name, prev_binary_path}
+import std.bytes.{hex}
+import std.env.{os}
+import std.fs.{is_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.hash.{sha256}
+import std.http.server.{Response, Server}
+import std.path
+import std.tar.{Writer as TarWriter}
+import std.zip.{Writer as ZipWriter}
+
+const OLD_TAG: str = "nightly-2026-12-10"
+const NEW_TAG: str = "nightly-2026-12-11"
+const UPGRADE_TAG: str = "nightly-2026-12-12"
+// A tag asked for by name, not the manifest's choice.
+const NAMED_TAG: str = "nightly-2026-12-09"
+
+fn check(got: String, want: str, what: str) {
+    if got != want {
+        panic("cal_2107 {what}: got {got}, want {want}")
+    }
+}
+
+fn check_bool(got: bool, want: bool, what: String) {
+    if got != want {
+        panic("cal_2107 {what}: got {got}, want {want}")
+    }
+}
+
+fn targets() {
+    let linux = String("linux")
+    let windows = String("windows")
+    let macos = String("macos")
+    let x86 = String("x86_64")
+    let arm = String("aarch64")
+    // Standard builds keep the names they had: stamped, or found from the system.
+    check(target_for("linux-x64", "", linux.copy(), x86.copy()) ?? String(), "linux-x64", "stamped standard linux")
+    check(target_for("windows-x64", "", windows.copy(), x86.copy()) ?? String(), "windows-x64", "stamped standard windows")
+    check(target_for("", "", linux.copy(), x86.copy()) ?? String(), "linux-x64", "unstamped standard linux")
+    check(target_for("", "", windows.copy(), x86.copy()) ?? String(), "windows-x64", "unstamped standard windows")
+    check(target_for("", "", linux.copy(), arm.copy()) ?? String(), "linux-arm64", "unstamped linux arm64")
+    check(target_for("", "", macos.copy(), arm.copy()) ?? String(), "macos-arm64", "unstamped macos")
+    check_bool(target_for("", "", macos.copy(), x86.copy()) == none, true, String("intel mac has no archive"))
+    // Legacy builds always name a Legacy target, stamped or not.
+    check(target_for("linux-x64-v2", LEGACY_CPU, linux.copy(), x86.copy()) ?? String(), "linux-x64-v2", "stamped legacy linux")
+    check(target_for("windows-x64-v2", LEGACY_CPU, windows.copy(), x86.copy()) ?? String(), "windows-x64-v2", "stamped legacy windows")
+    check(target_for("linux-x64", LEGACY_CPU, linux.copy(), x86.copy()) ?? String(), "linux-x64-v2", "legacy cpu on a standard stamp")
+    check(target_for("windows-x64", LEGACY_CPU, windows.copy(), x86.copy()) ?? String(), "windows-x64-v2", "legacy cpu on a standard windows stamp")
+    check(target_for("", LEGACY_CPU, linux.copy(), x86.copy()) ?? String(), "linux-x64-v2", "unstamped legacy linux")
+    check(target_for("", LEGACY_CPU, windows.copy(), x86.copy()) ?? String(), "windows-x64-v2", "unstamped legacy windows")
+    // x86-64-v2 is an x86 level only, so Arm targets keep their names.
+    check(target_for("linux-arm64", LEGACY_CPU, linux.copy(), arm.copy()) ?? String(), "linux-arm64", "legacy cpu on arm")
+
+    check(archive_name(String("linux-x64")) ?? String(), "calcite-linux-x64.tar.gz", "standard linux archive")
+    check(archive_name(String("windows-x64")) ?? String(), "calcite-windows-x64.zip", "standard windows archive")
+    check(archive_name(String("linux-x64-v2")) ?? String(), "calcite-linux-x64-v2.tar.gz", "legacy linux archive")
+    check(archive_name(String("windows-x64-v2")) ?? String(), "calcite-windows-x64-v2.zip", "legacy windows archive")
+    check_bool(archive_name(String("linux-arm64-v2")) == none, true, String("no legacy arm archive"))
+    for t in ["linux-x64-v2", "windows-x64-v2"] {
+        check_bool(is_legacy_target(String(t)), true, t)
+    }
+    for t in ["linux-x64", "windows-x64", "linux-arm64", "windows-arm64", "macos-arm64", ""] {
+        check_bool(is_legacy_target(String(t)), false, t)
+    }
+    println("ok targets")
+}
+
+fn archive(file: String, program: String) -> List<u8> {
+    if file.ends_with(".zip") {
+        var z = ZipWriter.new()
+        z.add(String("calcite/calcite.exe"), program.to_bytes(), level: 6, mode: 0o755)
+        return z.finish()
+    }
+    var t = TarWriter.new()
+    t.add(String("calcite/calcite"), program.to_bytes(), mode: 0o755)
+    return t.finish_gz(6)
+}
+
+// What a run of the worker against the loopback release server saw.
+struct Outcome {
+    // Paths the worker asked the server for, in order, with `HEAD ` before a HEAD's.
+    asked: List<String>
+    logs: List<String>
+    ready: bool
+    ready_tag: String
+}
+
+// The release server: per tag, the archives its SHA256SUMS lists and their bytes, and those of
+// them it doesn't serve.
+struct Release {
+    tag: String
+    files: List<(String, List<u8>)>
+    unserved: List<String>
+}
+
+fn sums_of(r: Release) -> String {
+    var lines = List<String>()
+    for f in r.files {
+        lines.push("{hex(sha256(f.1))}  {f.0}")
+    }
+    return "{lines.join("\n")}\n"
+}
+
+fn serve(up: own Updater, server: own Server, releases: List<Release>, index: String) -> Outcome {
+    var updater = up
+    var srv = server
+    var asked = List<String>()
+    var logs = List<String>()
+    var ready = false
+    var ready_tag = String()
+    var errored = false
+    var guard = 0
+    while not ready and not errored and guard < 400 {
+        if let req = srv.next(25) {
+            if req.method == "HEAD" {
+                asked.push("HEAD {req.path}")
+            } else {
+                asked.push(req.path.copy())
+            }
+            var answered = false
+            if req.path == "/api/releases.json" {
+                srv.respond(req, Response.json(index.copy()))
+                answered = true
+            } else {
+                for r in releases {
+                    if answered {
+                        break
+                    }
+                    if req.path == "/releases/download/{r.tag}/SHA256SUMS" {
+                        srv.respond(req, Response.text(sums_of(r.copy())))
+                        answered = true
+                    } else {
+                        for f in r.files {
+                            if req.path == "/releases/download/{r.tag}/{f.0}" and not r.unserved.contains(f.0) {
+                                srv.respond(req, Response.new(200, String("application/octet-stream"), f.1.copy()))
+                                answered = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if not answered {
+                srv.respond(req, Response.text(String("not found"), 404))
+            }
+        }
+        while let ev = updater.next_event() {
+            match ev {
+                UpdateEvent.ReadyHotRestart { tag, commit: _, auto: _ } => {
+                    ready = true
+                    ready_tag = tag
+                },
+                UpdateEvent.ReadyColdUpgrade { target_version: _, tag, reason: _ } => {
+                    ready = true
+                    ready_tag = tag
+                },
+                UpdateEvent.Log(level, msg) => {
+                    if level == Level.Error {
+                        errored = true
+                    }
+                    logs.push(msg)
+                },
+            }
+        }
+        guard += 1
+    }
+    updater.stop()
+    srv.shutdown(1000)
+    return Outcome { asked: asked, logs: logs, ready: ready, ready_tag: ready_tag }
+}
+
+fn has_path(o: Outcome, p: String) -> bool {
+    for a in o.asked {
+        if a == p {
+            return true
+        }
+    }
+    return false
+}
+
+fn has_log(o: Outcome, line: String) -> bool {
+    for l in o.logs {
+        if l == line {
+            return true
+        }
+    }
+    return false
+}
+
+struct Case {
+    root: String
+    exe: String
+    world: String
+    backups: String
+}
+
+fn fresh_case(name: str) -> Case {
+    let root = path.join(temp_dir()!, "calcite-cal2107-{name}")
+    if is_dir(root.copy()) {
+        remove_dir_all(root.copy())!
+    }
+    let world = path.join(root.copy(), "world")
+    make_dir_all(world.copy())!
+    write_text(path.join(world.copy(), "level.dat"), String("LEVEL"))!
+    let exe_name = if os() == "windows" { "calcite.exe" } else { "calcite" }
+    let exe = path.join(root.copy(), exe_name)
+    write_text(exe.copy(), String("INSTALLED"))!
+    return Case { root: root.copy(), exe: exe, world: world, backups: path.join(root, "upgrade-backups") }
+}
+
+fn start(c: Case, target: String, base: String, locale: Locale) -> Updater {
+    return Updater.start_with(UpdaterSetup {
+        manifest_url: "{base}api/releases.json",
+        release_base: "{base}releases/download",
+        exe_path: c.exe.copy(),
+        world_dir: c.world.copy(),
+        backups_dir: c.backups.copy(),
+        auto_update: String("off"),
+        auto_upgrade: false,
+        initial_delay_ms: 60000,
+        check_interval_ms: 60000,
+        current_version: String("26.4"),
+        current_commit: String("0000000old"),
+        current_tag: String(OLD_TAG),
+        target: target.copy(),
+        locale: locale,
+    })
+}
+
+fn manifest() -> String {
+    return "\{\"latest_version\":\"26.5\",\"lines\":[\{\"version\":\"26.5\",\"kind\":\"nightly\",\"tag\":\"{UPGRADE_TAG}\",\"commit\":\"ccccccc1234567\",\"built\":\"2026-12-12T04:00:00Z\",\"changes\":3,\"builds\":[]\},\{\"version\":\"26.4\",\"kind\":\"nightly\",\"tag\":\"{NEW_TAG}\",\"commit\":\"bbbbbbb1234567\",\"built\":\"2026-12-11T04:00:00Z\",\"changes\":2,\"builds\":[]\}]\}"
+}
+
+fn text_of(p: String) -> String {
+    return read_text(p)! ?? String()
+}
+
+// The Standard and Legacy targets of this system, whose archive kinds the worker unpacks.
+fn standard_target() -> String {
+    return if os() == "windows" { String("windows-x64") } else { String("linux-x64") }
+}
+
+fn legacy_target() -> String {
+    return "{standard_target()}-v2"
+}
+
+// A release publishing both archives, each holding a program that says which it is.
+fn both(tag: str, label: str) -> Release {
+    let std_file = archive_name(standard_target())!
+    let legacy_file = archive_name(legacy_target())!
+    return Release {
+        tag: String(tag),
+        files: [
+            (std_file.copy(), archive(std_file, "{label}_V3")),
+            (legacy_file.copy(), archive(legacy_file, "{label}_V2")),
+        ],
+        unserved: [],
+    }
+}
+
+// A release from before Legacy archives, with only the Standard one.
+fn standard_only(tag: str, label: str) -> Release {
+    let std_file = archive_name(standard_target())!
+    return Release { tag: String(tag), files: [(std_file.copy(), archive(std_file, "{label}_V3"))], unserved: [] }
+}
+
+// A release whose SHA256SUMS lists the Legacy archive, but which answers 404 for it.
+fn legacy_listed_not_served(tag: str, label: str) -> Release {
+    var r = both(tag, label)
+    r.unserved.push(archive_name(legacy_target())!)
+    return r
+}
+
+fn archive_path(tag: str, target: String) -> String {
+    return "/releases/download/{tag}/{archive_name(target)!}"
+}
+
+fn standard_update_takes_standard() {
+    let c = fresh_case("v3")
+    var srv = Server.listen(0)!
+    srv.log = false
+    var up = start(c.copy(), standard_target(), srv.url(), Locale.En)
+    up.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: false, force: false })
+    let o = serve(up, srv, [both(NEW_TAG, "NEW")], manifest())
+    check_bool(o.ready, true, String("standard update is ready"))
+    check(o.ready_tag.copy(), NEW_TAG, "standard update tag")
+    check(text_of(c.exe.copy()), "NEW_V3", "standard install got the standard program")
+    check(text_of(prev_binary_path(c.exe.copy())), "INSTALLED", "standard install kept the old program")
+    check_bool(has_path(o.copy(), archive_path(NEW_TAG, standard_target())), true, String("standard archive fetched"))
+    check_bool(has_path(o.copy(), archive_path(NEW_TAG, legacy_target())), false, String("legacy archive left alone"))
+    remove_dir_all(c.root)!
+    println("ok standard update")
+}
+
+fn legacy_update_takes_legacy() {
+    let c = fresh_case("v2")
+    var srv = Server.listen(0)!
+    srv.log = false
+    var up = start(c.copy(), legacy_target(), srv.url(), Locale.En)
+    up.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: false, force: false })
+    let o = serve(up, srv, [both(NEW_TAG, "NEW")], manifest())
+    check_bool(o.ready, true, String("legacy update is ready"))
+    check(o.ready_tag.copy(), NEW_TAG, "legacy update tag")
+    check(text_of(c.exe.copy()), "NEW_V2", "legacy install got the legacy program")
+    check_bool(has_path(o.copy(), archive_path(NEW_TAG, legacy_target())), true, String("legacy archive fetched"))
+    check_bool(has_path(o.copy(), archive_path(NEW_TAG, standard_target())), false, String("standard archive left alone"))
+    remove_dir_all(c.root)!
+    println("ok legacy update")
+}
+
+fn legacy_upgrade_takes_legacy() {
+    let c = fresh_case("v2-upgrade")
+    var srv = Server.listen(0)!
+    srv.log = false
+    var up = start(c.copy(), legacy_target(), srv.url(), Locale.En)
+    up.send(UpdateMsg.ApplyUpgrade { target_version: String("26.5"), backup: true, include_plugins: false, force: false })
+    let o = serve(up, srv, [both(UPGRADE_TAG, "UP")], manifest())
+    check_bool(o.ready, true, String("legacy upgrade is ready"))
+    check(o.ready_tag.copy(), UPGRADE_TAG, "legacy upgrade tag")
+    check(text_of(c.exe.copy()), "UP_V2", "legacy upgrade got the legacy program")
+    check_bool(is_dir(c.backups.copy()), true, String("legacy upgrade backed the world up"))
+    check_bool(has_path(o.copy(), archive_path(UPGRADE_TAG, standard_target())), false, String("standard upgrade archive left alone"))
+    remove_dir_all(c.root)!
+    println("ok legacy upgrade")
+}
+
+// A Legacy install never takes a Standard archive: with the release's Legacy archive missing, the
+// update stops in the server's language before any archive is asked for, and the program stays.
+fn legacy_update_refuses_without_legacy_archive() {
+    let c = fresh_case("v2-missing")
+    var srv = Server.listen(0)!
+    srv.log = false
+    var up = start(c.copy(), legacy_target(), srv.url(), Locale.Ja)
+    up.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: false, force: false })
+    let o = serve(up, srv, [standard_only(NEW_TAG, "NEW")], manifest())
+    let refusal = updater_no_legacy_archive(Locale.Ja, String(NEW_TAG), archive_name(legacy_target())!, false)
+    check_bool(has_log(o.copy(), refusal.copy()), true, "translated refusal for update: {o.logs.join(" | ")}")
+    check_bool(refusal.contains("x86-64-v2") and refusal.contains("AVX2"), true, String("refusal names the levels"))
+    check_bool(o.ready, false, String("refused update restarts"))
+    check(text_of(c.exe.copy()), "INSTALLED", "refused update left the program")
+    check_bool(has_path(o.copy(), archive_path(NEW_TAG, standard_target())), false, String("refused update fetched the standard archive"))
+    check_bool(has_path(o.copy(), archive_path(NEW_TAG, legacy_target())), false, String("refused update fetched a missing archive"))
+    remove_dir_all(c.root)!
+    println("ok legacy update refused")
+}
+
+// The same for a tag asked for by name with `--force`, which skips the manifest's choice: the
+// manifest's tag has both archives, the named one only the Standard archive, and only the named
+// tag's SHA256SUMS is read.
+fn legacy_forced_update_refuses_without_legacy_archive() {
+    let c = fresh_case("v2-forced")
+    var srv = Server.listen(0)!
+    srv.log = false
+    var up = start(c.copy(), legacy_target(), srv.url(), Locale.En)
+    up.send(UpdateMsg.ApplyUpdate { tag: String(NAMED_TAG), include_plugins: false, force: true })
+    let o = serve(up, srv, [both(NEW_TAG, "NEW"), standard_only(NAMED_TAG, "NAMED")], manifest())
+    let refusal = updater_no_legacy_archive(Locale.En, String(NAMED_TAG), archive_name(legacy_target())!, false)
+    check_bool(has_log(o.copy(), refusal), true, "refusal for a forced update: {o.logs.join(" | ")}")
+    check_bool(o.ready, false, String("refused forced update restarts"))
+    check(text_of(c.exe.copy()), "INSTALLED", "refused forced update left the program")
+    check_bool(has_path(o.copy(), "/releases/download/{NAMED_TAG}/SHA256SUMS"), true, "named tag's checksums read: {o.asked}")
+    check_bool(has_path(o.copy(), "/releases/download/{NEW_TAG}/SHA256SUMS"), false, "manifest tag's checksums left alone: {o.asked}")
+    for tag in [NAMED_TAG, NEW_TAG] {
+        for target in [standard_target(), legacy_target()] {
+            let p = archive_path(tag, target.copy())
+            check_bool(has_path(o.copy(), p.copy()), false, "refused forced update fetched {p}")
+            check_bool(has_path(o.copy(), "HEAD {p}"), false, "refused forced update asked after {p}")
+        }
+    }
+    remove_dir_all(c.root)!
+    println("ok legacy forced update refused")
+}
+
+// SHA256SUMS lists the Legacy archive, but the release has none to give: the update is refused
+// at the HEAD for it, and neither archive is downloaded.
+fn legacy_update_refuses_listed_but_missing() {
+    let c = fresh_case("v2-listed")
+    var srv = Server.listen(0)!
+    srv.log = false
+    var up = start(c.copy(), legacy_target(), srv.url(), Locale.Es)
+    up.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: false, force: false })
+    let o = serve(up, srv, [legacy_listed_not_served(NEW_TAG, "NEW")], manifest())
+    let refusal = updater_no_legacy_archive(Locale.Es, String(NEW_TAG), archive_name(legacy_target())!, false)
+    check_bool(has_log(o.copy(), refusal), true, "refusal for a listed missing archive: {o.logs.join(" | ")}")
+    check_bool(o.ready, false, String("listed missing archive restarts"))
+    check(text_of(c.exe.copy()), "INSTALLED", "listed missing archive left the program")
+    check_bool(has_path(o.copy(), "HEAD {archive_path(NEW_TAG, legacy_target())}"), true, "legacy archive asked after: {o.asked}")
+    check_bool(has_path(o.copy(), archive_path(NEW_TAG, legacy_target())), false, String("listed missing archive downloaded"))
+    check_bool(has_path(o.copy(), archive_path(NEW_TAG, standard_target())), false, String("listed missing archive took the standard one"))
+    remove_dir_all(c.root)!
+    println("ok legacy update refused at a missing archive")
+}
+
+// The same for an upgrade, before the world is backed up.
+fn legacy_upgrade_refuses_listed_but_missing() {
+    let c = fresh_case("v2-upgrade-listed")
+    var srv = Server.listen(0)!
+    srv.log = false
+    var up = start(c.copy(), legacy_target(), srv.url(), Locale.Zh)
+    up.send(UpdateMsg.ApplyUpgrade { target_version: String("26.5"), backup: true, include_plugins: false, force: false })
+    let o = serve(up, srv, [legacy_listed_not_served(UPGRADE_TAG, "UP")], manifest())
+    let refusal = updater_no_legacy_archive(Locale.Zh, String(UPGRADE_TAG), archive_name(legacy_target())!, true)
+    check_bool(has_log(o.copy(), refusal), true, "refusal for an upgrade's listed missing archive: {o.logs.join(" | ")}")
+    check_bool(o.ready, false, String("upgrade's listed missing archive restarts"))
+    check(text_of(c.exe.copy()), "INSTALLED", "upgrade's listed missing archive left the program")
+    check_bool(is_dir(c.backups.copy()), false, String("upgrade's listed missing archive backed the world up"))
+    check_bool(has_path(o.copy(), archive_path(UPGRADE_TAG, legacy_target())), false, String("upgrade's listed missing archive downloaded"))
+    check_bool(has_path(o.copy(), archive_path(UPGRADE_TAG, standard_target())), false, String("upgrade's listed missing archive took the standard one"))
+    remove_dir_all(c.root)!
+    println("ok legacy upgrade refused at a missing archive")
+}
+
+// An upgrade is refused the same way, before the world is backed up.
+fn legacy_upgrade_refuses_without_legacy_archive() {
+    let c = fresh_case("v2-upgrade-missing")
+    var srv = Server.listen(0)!
+    srv.log = false
+    var up = start(c.copy(), legacy_target(), srv.url(), Locale.Pt)
+    up.send(UpdateMsg.ApplyUpgrade { target_version: String("26.5"), backup: true, include_plugins: false, force: false })
+    let o = serve(up, srv, [standard_only(UPGRADE_TAG, "UP")], manifest())
+    let refusal = updater_no_legacy_archive(Locale.Pt, String(UPGRADE_TAG), archive_name(legacy_target())!, true)
+    check_bool(has_log(o.copy(), refusal), true, "translated refusal for upgrade: {o.logs.join(" | ")}")
+    check_bool(o.ready, false, String("refused upgrade restarts"))
+    check(text_of(c.exe.copy()), "INSTALLED", "refused upgrade left the program")
+    check_bool(is_dir(c.backups.copy()), false, String("refused upgrade backed the world up"))
+    check_bool(has_path(o.copy(), archive_path(UPGRADE_TAG, standard_target())), false, String("refused upgrade fetched the standard archive"))
+    check_bool(has_path(o.copy(), archive_path(UPGRADE_TAG, legacy_target())), false, String("refused upgrade fetched a missing archive"))
+    remove_dir_all(c.root)!
+    println("ok legacy upgrade refused")
+}
+
+// A Standard install still updates from a release that has no Legacy archive.
+fn standard_update_without_legacy_archive() {
+    let c = fresh_case("v3-only")
+    var srv = Server.listen(0)!
+    srv.log = false
+    var up = start(c.copy(), standard_target(), srv.url(), Locale.En)
+    up.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: false, force: false })
+    let o = serve(up, srv, [standard_only(NEW_TAG, "NEW")], manifest())
+    check_bool(o.ready, true, String("standard update from a standard-only release"))
+    check(text_of(c.exe.copy()), "NEW_V3", "standard-only release program")
+    remove_dir_all(c.root)!
+    println("ok standard update without legacy")
+}
+
+pub fn main() {
+    targets()
+    standard_update_takes_standard()
+    standard_update_without_legacy_archive()
+    legacy_update_takes_legacy()
+    legacy_upgrade_takes_legacy()
+    legacy_update_refuses_without_legacy_archive()
+    legacy_forced_update_refuses_without_legacy_archive()
+    legacy_upgrade_refuses_without_legacy_archive()
+    legacy_update_refuses_listed_but_missing()
+    legacy_upgrade_refuses_listed_but_missing()
+    println("ok")
+}

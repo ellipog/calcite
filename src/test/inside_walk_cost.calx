@@ -24,6 +24,36 @@ impl CollisionBlocks for RecordingWorld {
     }
 }
 
+// A world that answers `read_air` from its blocks, telling each box it says is all air.
+struct AirBoxWorld {
+    states: Map<(i32, i32, i32), u32>
+    tx: Sender<(i32, i32, i32)>
+    boxes: Sender<(i32, i32, i32, i32, i32, i32)>
+}
+
+impl CollisionBlocks for AirBoxWorld {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        var tx = self.tx.share()
+        tx.send((x, y, z))
+        return some(self.states.get((x, y, z)) ?? AIR_STATE)
+    }
+
+    fn read_air(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                for z in z0..=z1 {
+                    if self.states.get((x, y, z)) != none {
+                        return false
+                    }
+                }
+            }
+        }
+        var boxes = self.boxes.share()
+        boxes.send((x0, y0, z0, x1, y1, z1))
+        return true
+    }
+}
+
 fn drain(rx: mut Receiver<(i32, i32, i32)>) -> List<(i32, i32, i32)> {
     var out = List<(i32, i32, i32)>()
     while let p = rx.next() {
@@ -179,6 +209,62 @@ fn check_case(name: str, f: Facts, states: Map<(i32, i32, i32), u32>, moves: Lis
     }
 }
 
+fn check_air_boxes(f: Facts, states: Map<(i32, i32, i32), u32>) {
+    var seed: i64 = 1675
+    var told_air = 0
+    for i in 0..4000 {
+        var coords = List<f64>()
+        for _ in 0..9 {
+            seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+            coords.push(f64.nearest(seed >> 17) / 2147483648.0)
+        }
+        let scale = if i % 4 == 0 { 0.05 } else if i % 4 == 1 { 0.6 } else if i % 4 == 2 { 2.5 } else { 9.0 }
+        let from = (coords[0] * 12.0 - 2.0, coords[1] * 6.0 - 2.0, coords[2] * 6.0 - 3.0)
+        let (fx, fy, fz) = from
+        let to = (fx + (coords[3] - 0.5) * scale, fy + (coords[4] - 0.5) * scale, fz + (coords[5] - 0.5) * scale)
+        let asked: (f64, f64, f64)? = if i % 3 == 0 { none } else { some(((coords[6] - 0.5) * scale, (coords[7] - 0.5) * scale, (coords[8] - 0.5) * scale)) }
+        let width = if i % 5 == 0 { 0.25f32 } else if i % 5 == 1 { 0.98f32 } else if i % 5 == 2 { 0.6f32 } else if i % 5 == 3 { 1.4f32 } else { 0.0f32 }
+        let high = if i % 7 < 3 { 0.98f32 } else if i % 7 < 5 { 1.8f32 } else { 0.25f32 }
+        var moves: List<Movement> = [Movement { from: from, to: to, asked: asked }]
+        if i % 6 == 0 {
+            let (tx, ty, tz) = to
+            moves.push(Movement { from: to, to: (tx + coords[0] - 0.5, ty - coords[1], tz + coords[2] - 0.5), asked: some((0.1, -0.2, 0.3)) })
+        }
+
+        var rx1 = Receiver<(i32, i32, i32)>()
+        var bx = Receiver<(i32, i32, i32, i32, i32, i32)>()
+        let w1 = AirBoxWorld { states: states.copy(), tx: rx1.sender(), boxes: bx.sender() }
+        let (got_inside, _) = inside_told_by(f, w1, moves.copy(), width, high, none, 0.0, false)
+        _ = drain(mut rx1)
+        var boxes = List<(i32, i32, i32, i32, i32, i32)>()
+        while let b = bx.next() {
+            boxes.push(b)
+        }
+
+        var rx2 = Receiver<(i32, i32, i32)>()
+        let w2 = RecordingWorld { states: states.copy(), tx: rx2.sender() }
+        let (want_inside, _) = ref_inside_walk(f, w2, moves.copy(), width, high, none, 0.0, false)
+        let want_reads = drain(mut rx2)
+
+        if got_inside.len() != want_inside.len() {
+            panic("air box {i}: inside len differs: got {got_inside.len()} vs want {want_inside.len()}")
+        }
+        if boxes.is_empty() {
+            continue
+        }
+        told_air += 1
+        let (x0, y0, z0, x1, y1, z1) = boxes[0]
+        for (x, y, z) in want_reads {
+            if x < x0 or x > x1 or y < y0 or y > y1 or z < z0 or z > z1 {
+                panic("air box {i}: read {x} {y} {z} is outside {x0} {y0} {z0} to {x1} {y1} {z1}")
+            }
+        }
+    }
+    if told_air < 1000 {
+        panic("air boxes: only {told_air} walks were told their box is air")
+    }
+}
+
 pub fn main() {
     let r = Registries { synced: [], builtin: builtin_registries() }
     let blocks = r.builtin[r.find_builtin(String("block"))!].copy()
@@ -249,6 +335,10 @@ pub fn main() {
     check_case("multi_move_dedup", f, states, [Movement { from: (0.5, 0.1, 0.5), to: (0.5, 0.1, 0.5) }, Movement { from: (0.4, 0.1, 0.4), to: (0.6, 0.2, 0.6), asked: some((0.2, 0.1, 0.2)) }], 0.25f32, 0.25f32, none, 0.0)
     check_case("budget_exhausted", f, states, [Movement { from: (0.5, 0.1, 0.5), to: (20.5, 0.1, 2.5), asked: some((20.0, 0.0, 2.0)) }], 0.25f32, 0.25f32, none, 0.0)
     check_case("empty_moves", f, states, List<Movement>(), 0.25f32, 0.25f32, none, 0.0)
+
+    // 8. A walk told its box is all air meets nothing, and every block it would have read is in
+    // that box: moves of every size and direction, near blocks and not, asked or not.
+    check_air_boxes(f, states)
 
     println("ok")
 }

@@ -1,29 +1,26 @@
-// What the store shows that the signed index doesn't carry, behind this one module until the
-// directory service's API exists (slice D, CAL-1870). Everything comes from the fixture beside it.
-//
-// `directory` matches the [directory] table of plugin.toml (CAL-1927) by name and limits. Every
-// other field is provisional: its shape is a stand-in for the card named beside it, and
-// PROVISIONAL lists them all. Like the index, all of it is publisher text: the pages render it as
-// text, never as HTML, and link https addresses only.
+// What the store shows of each listing, as the directory service's public API gives it (CAL-1990):
+// the signed entry, the publishing account, when the release was published, and its approved
+// images. All of it is publisher text: the pages render it as text, never as HTML, link https
+// addresses only, and show images only from https or this site.
 
-import type { Locale } from '@/lib/i18n/config';
-import { AS_OF, CATEGORIES, LISTINGS, SHELVES } from './fixtures/listings';
-import type { Media } from './media';
+import { LOCALES, type Locale } from '@/lib/i18n/config';
+import type { Entry } from './directory';
+import { httpsUrl, imageSrc } from './safe';
 
 export const SUMMARY_MAX = 256;
 export const TAGS_MAX = 5;
 /** A tag: lowercase letters, digits and hyphens, 1 to 24 bytes. */
 export const TAG = /^[a-z0-9-]{1,24}$/;
-/** Provisional cap on a description's length, in characters. */
+/** Cap on a description's length, in characters. */
 export const DESCRIPTION_MAX = 20000;
+/** A plugin ID, as the directory accepts it. */
+export const PLUGIN_ID = /^[a-z][a-z0-9_-]{0,63}$/;
 
-/** The [directory] table (CAL-1927). */
+/** The [directory] table (CAL-1927), from the entry. */
 export interface DirectoryTable {
-	/** 1 to SUMMARY_MAX characters. */
 	summary: string;
-	/** A category ID. The list isn't final, so categories are data (CATEGORIES), never code. */
+	/** One of CATEGORIES, or `other` for one this site doesn't know. */
 	category: string;
-	/** At most TAGS_MAX, each matching TAG. */
 	tags?: string[];
 	/** https only. */
 	homepage?: string;
@@ -35,32 +32,48 @@ export interface DirectoryTable {
 export const BANNER_ART = ['Summit', 'Mesa', 'Pines', 'Moonrise', 'Orchard', 'Aurora', 'Seabreeze', 'Dunes', 'Embers', 'Cobalt'] as const;
 export type BannerArt = (typeof BANNER_ART)[number];
 
-export interface Listing {
-	/** The approval ID the listing belongs to. */
-	id: string;
-	directory: DirectoryTable;
-	/** Provisional. Markdown in the site's subset, at most DESCRIPTION_MAX characters. Raw HTML
-	 *  stays text, and it has no images or embeds, so a description can't load anything. */
-	description: string;
-	/** Provisional (CAL-1930): the publishing account, not a bare name. */
-	publisher: { provider: 'github'; account_id: number; display_name: string };
-	/** Provisional (CAL-1954). */
-	icon?: Media;
-	gallery: { media: Media; alt: string }[];
-	trailer?: Media;
-	/** Provisional (CAL-1954): the built-in art shown when there are no screenshots. */
-	banner: BannerArt;
-	/** Provisional (CAL-1957): downloads per day, totals only, oldest first, ending today. */
-	downloads: number[];
-	/** Provisional: when each published version was approved, and its notes. */
-	releases: Record<string, { published: string; notes?: string }>;
-	/** Provisional: the plugin's own license as an SPDX expression. A port's is in its index entry. */
-	license?: string;
-	/** Provisional: the commands it adds, as typed in chat. */
-	commands?: string[];
+/** The built-in art for an ID, the same on every page. */
+export const bannerOf = (id: string): BannerArt => BANNER_ART[[...id].reduce((n, c) => (31 * n + c.charCodeAt(0)) >>> 0, 0) % BANNER_ART.length];
+
+/** A publishing account. Profiles with display names come later (CAL-1930). */
+export interface Account {
+	provider: string;
+	account_id: string;
 }
 
-/** Provisional (CAL-1955): a featured list an admin sets, titled in every language. */
+/** An approved image on the directory's media host. */
+export interface Image {
+	url: string;
+	alt: string;
+	width: number;
+	height: number;
+}
+
+/** One release as /api/v1/listings and /api/v1/listings/<id> send it (LISTING). */
+export interface ApiListing {
+	id: string;
+	entry: Entry;
+	publisher: Account;
+	order: number;
+	/** Its version, to when it was published in Unix seconds. */
+	published: Record<string, number>;
+	icon: Image | null;
+	gallery: Image[];
+}
+
+export interface Listing {
+	id: string;
+	directory: DirectoryTable;
+	publisher: Account;
+	icon?: Image;
+	gallery: Image[];
+	banner: BannerArt;
+	/** The plugin's own license as an SPDX expression. A port's is in its port table. */
+	license?: string;
+}
+
+/** A featured list an admin sets, titled in every language: the shape the directory service's
+ *  /api/v1/featured sends and /api/v1/admin/featured takes. */
 export interface Shelf {
 	id: string;
 	tab: 'plugins' | 'ports';
@@ -77,41 +90,93 @@ export interface Category {
 	name: Record<Locale, string>;
 }
 
-/** Every field above that the [directory] table doesn't define, and the card it waits on. */
-export const PROVISIONAL = [
-	['description', 'slice D'],
-	['publisher.provider, publisher.account_id, publisher.display_name', 'CAL-1930'],
-	['icon, gallery, trailer, banner (media by sha256, type, size)', 'CAL-1954'],
-	['gallery[].alt (publisher text in the listing language)', 'CAL-1954'],
-	['downloads (per-day totals)', 'CAL-1957'],
-	['shelves (id, tab, title in five languages, items, ranked)', 'CAL-1955'],
-	['category names in five languages', 'CAL-1927'],
-	['releases[version].published, releases[version].notes', 'slice D'],
-	['license', 'slice D'],
-	['commands', 'slice D'],
-	['install command', 'slice D'],
-	['as of: the date the response is from, which downloads end on and release ages count from', 'slice D'],
-] as const;
+/** The categories a [directory] table accepts, in src/server/i18n.calx's order. */
+export const CATEGORIES: Category[] = [
+	{ id: 'admin', name: { en: 'Admin', zh: '管理', ja: '管理', es: 'Administración', pt: 'Administração' } },
+	{ id: 'chat', name: { en: 'Chat', zh: '聊天', ja: 'チャット', es: 'Chat', pt: 'Chat' } },
+	{ id: 'economy', name: { en: 'Economy', zh: '经济', ja: '経済', es: 'Economía', pt: 'Economia' } },
+	{ id: 'gameplay', name: { en: 'Gameplay', zh: '玩法', ja: 'ゲームプレイ', es: 'Jugabilidad', pt: 'Jogabilidade' } },
+	{ id: 'library', name: { en: 'Libraries', zh: '库', ja: 'ライブラリ', es: 'Bibliotecas', pt: 'Bibliotecas' } },
+	{ id: 'minigames', name: { en: 'Minigames', zh: '小游戏', ja: 'ミニゲーム', es: 'Minijuegos', pt: 'Minijogos' } },
+	{ id: 'protection', name: { en: 'Protection', zh: '保护', ja: '保護', es: 'Protección', pt: 'Proteção' } },
+	{ id: 'utility', name: { en: 'Utilities', zh: '实用工具', ja: 'ユーティリティ', es: 'Utilidades', pt: 'Utilitários' } },
+	{ id: 'world', name: { en: 'World', zh: '世界', ja: 'ワールド', es: 'Mundo', pt: 'Mundo' } },
+	{ id: 'other', name: { en: 'Other', zh: '其他', ja: 'その他', es: 'Otros', pt: 'Outros' } },
+];
 
-/** What's wrong with a listing against the limits above, or nothing. */
-export function problems(l: Listing): string[] {
-	const out: string[] = [];
-	const d = l.directory;
-	if (d.summary.length < 1 || d.summary.length > SUMMARY_MAX) out.push('summary length');
-	if (!CATEGORIES.some((c) => c.id === d.category)) out.push(`unknown category ${d.category}`);
-	if ((d.tags?.length ?? 0) > TAGS_MAX) out.push('too many tags');
-	for (const t of d.tags ?? []) if (!TAG.test(t) || new TextEncoder().encode(t).length > 24) out.push(`bad tag ${t}`);
-	for (const key of ['homepage', 'source', 'issues'] as const) {
-		const v = d[key];
-		if (v !== undefined && !v.startsWith('https://')) out.push(`${key} not https`);
-	}
-	if (l.description.length > DESCRIPTION_MAX) out.push('description too long');
-	return out;
+type Json = Record<string, unknown>;
+const isObject = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
+const text = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+const count = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
+
+/** An image the service sent, or null when it isn't one a page may show. */
+export function imageOf(v: unknown): Image | null {
+	if (!isObject(v) || !count(v.width) || !count(v.height)) return null;
+	const url = imageSrc(text(v.url) ?? null);
+	return url ? { url, alt: text(v.alt) ?? '', width: v.width, height: v.height } : null;
 }
 
-export const listingOf = (id: string): Listing | undefined => LISTINGS.find((l) => l.id === id);
-export const shelves = (tab: Shelf['tab']): Shelf[] => SHELVES.filter((s) => s.tab === tab);
-export const categories = (): Category[] => CATEGORIES;
-export const allListings = (): Listing[] => LISTINGS;
-/** Provisional: the day the data is as of, YYYY-MM-DD. */
-export const asOf = (): string => AS_OF;
+/** A LISTING from the service, or null when it is malformed. Only what the pages read is checked;
+ *  the entry itself the directory signed after checking it against entry-v1.schema.json. */
+export function apiListingOf(v: unknown): ApiListing | null {
+	if (!isObject(v) || !isObject(v.entry) || !isObject(v.publisher) || !isObject(v.published)) return null;
+	const id = text(v.id);
+	const e = v.entry;
+	if (!id || !PLUGIN_ID.test(id) || !isObject(e.approval) || e.approval.id !== id || typeof e.approval.version !== 'string') return null;
+	if (typeof e.name !== 'string' || typeof e.summary !== 'string' || typeof e.category !== 'string') return null;
+	if (!isObject(e.targets) || !Array.isArray(e.capabilities) || !Array.isArray(e.compatibility)) return null;
+	const provider = text(v.publisher.provider);
+	const account = text(v.publisher.account_id);
+	if (!provider || !account) return null;
+	const published: Record<string, number> = {};
+	for (const [version, at] of Object.entries(v.published)) if (count(at)) published[version] = at;
+	return {
+		id,
+		entry: e as unknown as Entry,
+		publisher: { provider, account_id: account },
+		order: typeof v.order === 'number' ? v.order : 0,
+		published,
+		icon: imageOf(v.icon),
+		gallery: Array.isArray(v.gallery) ? v.gallery.map(imageOf).filter((g): g is Image => g !== null) : [],
+	};
+}
+
+/** A shelf from the service, or null when it is malformed. */
+export function shelfOf(v: unknown): Shelf | null {
+	if (!isObject(v) || !isObject(v.title) || !Array.isArray(v.items)) return null;
+	const id = text(v.id);
+	const title = v.title;
+	if (!id || (v.tab !== 'plugins' && v.tab !== 'ports') || !LOCALES.every((l) => typeof title[l] === 'string')) return null;
+	return {
+		id,
+		tab: v.tab,
+		title: Object.fromEntries(LOCALES.map((l) => [l, title[l]])) as Record<Locale, string>,
+		items: v.items.filter((i): i is string => typeof i === 'string'),
+		ranked: v.ranked === true,
+	};
+}
+
+const linkOf = (v: unknown) => httpsUrl(text(v)) ?? undefined;
+
+/** What a project's page shows from its newest release. */
+export function listingOf(l: ApiListing): Listing {
+	const e = l.entry;
+	const links = isObject(e.links) ? e.links : {};
+	const tags = Array.isArray(e.tags) ? e.tags.filter((t): t is string => typeof t === 'string') : [];
+	return {
+		id: l.id,
+		directory: {
+			summary: e.summary,
+			category: CATEGORIES.some((c) => c.id === e.category) ? e.category : 'other',
+			...(tags.length ? { tags } : {}),
+			...(linkOf(links.homepage) ? { homepage: linkOf(links.homepage) } : {}),
+			...(linkOf(links.source) ? { source: linkOf(links.source) } : {}),
+			...(linkOf(links.issues) ? { issues: linkOf(links.issues) } : {}),
+		},
+		publisher: l.publisher,
+		...(l.icon ? { icon: l.icon } : {}),
+		gallery: l.gallery,
+		banner: bannerOf(l.id),
+		...(e.license ? { license: e.license } : {}),
+	};
+}

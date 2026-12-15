@@ -24,7 +24,7 @@ int32_t calcite_v1_virtual_create(uint64_t ctx, uint32_t kind, const uint8_t* sp
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `kind` | [`enum:VirtualKind`](types.md#virtualkind) | What it is. |
-| `spec` | `bytes` | Its contents as an NBT compound, in the shape its kind's reference page gives. |
+| `spec` | `bytes` | Its contents as an NBT compound, in the shape the virtual objects guide gives for its kind. |
 
 Result: [`handle:virtual_object`](README.md#handles). The object.
 

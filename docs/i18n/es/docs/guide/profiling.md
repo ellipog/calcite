@@ -51,13 +51,15 @@ Cada llamada a un plugin se mide siempre, haya o no un perfil en marcha. El tiem
 
 Cada plugin guarda una fila por handler (`on_load`, `command`, `task`, cada evento y el resto) con sus llamadas, su tiempo, su llamada más larga, sus excesos de presupuesto y sus fallos. Su tiempo por tick es una media móvil de más o menos el último minuto.
 
+El heap de un plugin, que muestran `/health`, `/profile plugins`, el informe de un perfil y `calcite:plugins`, es la mayor cantidad de memoria que ha ocupado a la vez. El heap de un plugin nativo se vacía al volver cada llamada, así que es lo máximo que ocupó una sola llamada desde que se cargó el plugin, incluidos los heaps temporales de sus etapas de generación del mundo. La memoria de un plugin WASM solo crece, así que su tamaño es la misma medida. `/health` suma los heaps de los plugins, así que su total puede ser mayor que lo que ocuparon al mismo tiempo.
+
 - `/tps`, `/mspt` y `/health` muestran el tiempo por tick de los plugins cuando hay alguno cargado, y `/profile plugins` lista las filas de cada plugin y los handlers que más tiempo tomaron; mientras corre un perfil, lo que hizo cada uno desde que empezó.
 - Un pico de lag o una línea de `/profile monitor` nombra el plugin que más tiempo tomó en ese tick y su handler más lento, si los plugins tomaron algo de él.
 - El informe de un perfil incluye una lista `plugins` con las filas de cada plugin durante la grabación, entre ellas el tiempo, los excesos de presupuesto y los fallos de sus etapas en hilos de trabajo, y el tiempo de plugins de cada tick y de cada pico. En su resumen, `plugin_ns` es el tiempo de plugins dentro de los ticks y `plugin_between_ns` el de entre ticks, como los eventos de los paquetes de los jugadores; los dos suman el tiempo de las filas.
 - Una [recarga en vivo](../plugins/reloading.md) conserva las filas de un plugin, así que su tiempo cuenta en ambas versiones, y `on_reload` tiene su propia fila.
 - La barra de la consola muestra cuántos plugins están activos y su tiempo por tick.
 - Con `enable-query`, la consulta completa incluye los plugins activos y sus versiones, como hace Bukkit. `query-plugins=false` en `calcite.properties` no incluye ninguno, igual que vanilla.
-- El servidor de gestión responde a `calcite:plugins` con las filas de cada plugin en JSON, etapas en hilos de trabajo incluidas. `rpc.discover` no lo lista, así que su documento sigue siendo el de vanilla.
+- El servidor de gestión responde a `calcite:plugins` con las filas de cada plugin en JSON, etapas en hilos de trabajo y métodos RPC de gestión que registró incluidos. `rpc.discover` no lo lista, así que su documento sigue siendo el de vanilla.
 
 ## Avisos de sobrecarga {#overload-warnings}
 

@@ -12,6 +12,7 @@ import nbt.snbt.{parse as parse_snbt}
 import nbt.tag.{Accounter, DEFAULT_QUOTA, FLIGHT, Tag, flight_duration, is_calcite_mark}
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.codec.{Codec, Codecs, Read, Refs, Then}
+import registry.item_views.{CUSTOM_DATA, MARKER, has_views, marked_item, restored_patch, shown_patch, view_of}
 import registry.registries.{Registries}
 import resources.identifier.{Identifier}
 
@@ -993,6 +994,20 @@ impl Streams {
                         return
                     },
                 }
+                // A custom item shown as its base is named by the base, once (CAL-2079).
+                if registry == "minecraft:item" and has_views(r) {
+                    var shown = List<String>()
+                    for name in entries {
+                        var item = name.copy()
+                        if let v = view_of(r, whole_key(name.copy())) {
+                            item = v.value.base.copy()
+                        }
+                        if not shown.contains(item) {
+                            shown.push(item)
+                        }
+                    }
+                    entries = shown
+                }
                 w.varint(i32.wrap(entries.len()) + 1)
                 for name in entries {
                     match network_id(r, registry.copy(), name.copy()) {
@@ -1178,6 +1193,15 @@ impl Streams {
                         components_hint = member_of(hint, String("components"))
                     },
                     _ => {},
+                }
+                if has_views(r) {
+                    if let v = view_of(r, item.copy()) {
+                        if let ext = r.item_extensions {
+                            components = Tag.Compound(patch_compound(shown_patch(v.value, item.copy(), patch_list(compound_of(components)), ext.value)))
+                            components_hint = Json.Null
+                            item = v.value.base.copy()
+                        }
+                    }
                 }
                 match network_id(r, String("minecraft:item"), item.copy()) {
                     some(id) => w.varint(id),
@@ -1771,7 +1795,21 @@ impl Streams {
     // then each's type and value, in the order they were read in.
     fn write_cost(self, cost: Tag, r: Registries, w: mut Writer) {
         let m = compound_of(cost)
-        let item = text_of(if m.contains(String("id")) { m[String("id")].copy() } else { Tag.End })
+        var item = text_of(if m.contains(String("id")) { m[String("id")].copy() } else { Tag.End })
+        var wanted = if m.contains(String("components")) { compound_of(m[String("components")]) } else { JavaHashMap<String, Tag>() }
+        // A custom item with a base is asked for as the base marked as it, which is what a vanilla
+        // client holds of it (CAL-2079).
+        if let v = view_of(r, item.copy()) {
+            if not wanted.contains(CUSTOM_DATA) {
+                var data = JavaHashMap<String, Tag>()
+                if let Tag.Compound(own_data) = v.value.shown.find(CUSTOM_DATA) {
+                    data = own_data.copy()
+                }
+                data.insert(String(MARKER), Tag.Str(item.copy()))
+                wanted.insert(String(CUSTOM_DATA), Tag.Compound(data))
+            }
+            item = v.value.base.copy()
+        }
         match network_id(r, String("minecraft:item"), item.copy()) {
             some(id) => w.varint(id),
             none => {
@@ -1780,7 +1818,6 @@ impl Streams {
             },
         }
         w.varint(offer_int(m, "count", 1))
-        let wanted = if m.contains(String("components")) { compound_of(m[String("components")]) } else { JavaHashMap<String, Tag>() }
         self.write_exact(wanted, Json.Null, r, mut w)
     }
 
@@ -1790,6 +1827,15 @@ impl Streams {
         if count <= 0 or item == "minecraft:air" {
             w.varint(0)
             return
+        }
+        // A custom item with a base is sent as the base, with what its components are over the
+        // base's (CAL-2079).
+        if has_views(r) {
+            if let parts = shown_parts(item.copy(), components, r) {
+                let (base, shown) = parts
+                self.write_parts(base, count, shown, r, mut w)
+                return
+            }
         }
         w.varint(count)
         match network_id(r, String("minecraft:item"), item.copy()) {
@@ -1971,7 +2017,7 @@ pub fn has_components(r: Registries) -> bool {
 }
 
 pub fn write_filtered(value: Tag, part: WirePart, r: Registries, w: mut Writer) {
-    if not has_components(r) {
+    if not has_filters(r) {
         w.nbt(value)
         return
     }
@@ -1983,7 +2029,7 @@ pub fn write_filtered(value: Tag, part: WirePart, r: Registries, w: mut Writer) 
 /// Filter an outgoing copy, never the server's definition or saved value.
 pub fn for_wire(value: own Tag, part: WirePart, r: Registries) -> Tag {
     var wire = value
-    if has_components(r) {
+    if has_filters(r) {
         _ = filter_wire(mut wire, part, r)
     }
     return wire
@@ -2000,9 +2046,32 @@ pub fn filter_wire(value: mut Tag, part: WirePart, r: Registries) -> bool {
         }
         return changed
     }
+    // A template can be only its item's ID.
+    if part == WirePart.Template and has_views(r) {
+        var bare: String? = none
+        if let Tag.Str(id) = value {
+            bare = some(id.copy())
+        }
+        if let id = bare {
+            var whole = JavaHashMap<String, Tag>()
+            whole.insert(String("id"), Tag.Str(id))
+            if not show_fields(mut whole, r) {
+                return false
+            }
+            value = Tag.Compound(whole)
+            return true
+        }
+    }
     let Tag.Compound(fields) = mut value else return false
     if part == WirePart.Hover and not fields.contains("action") {
         return false
+    }
+    // A custom item with a base is shown as the base, in a stack or a template or a hover event
+    // that shows one (CAL-2079). Its patch is then filtered as any other.
+    if has_views(r) and (part == WirePart.Template or (part == WirePart.Hover and fields.contains("id") and text_of(fields["action"]) == "show_item")) {
+        if show_fields(mut fields, r) {
+            changed = true
+        }
     }
     // Compact pages and item descriptions are text components in their own right.
     let shape = match part {
@@ -2562,4 +2631,305 @@ pub fn entry_of(r: Registries, registry: String, id: i32) -> String? {
         }
     }
     return none
+}
+
+/// Whether what's written for a client is filtered: a plugin registered component types, which
+/// only the ones that are synced are sent of, or a custom item is shown as its base (CAL-2079).
+pub fn has_filters(r: Registries) -> bool {
+    return has_components(r) or has_views(r)
+}
+
+// `components`, a stack's patch, each type's whole ID or `!` and one, as a list.
+fn patch_list(components: JavaHashMap<String, Tag>) -> List<(String, Tag)> {
+    var out = List<(String, Tag)>()
+    for (k, value) in components {
+        out.push((whole_key(k.copy()), value.copy()))
+    }
+    return out
+}
+
+// The patch `shown`, as a compound: each it sets, and `!` and each it takes away with an empty
+// compound, as `DataComponentPatch.CODEC` writes it.
+fn patch_compound(shown: List<(String, Tag)>) -> JavaHashMap<String, Tag> {
+    var out = JavaHashMap<String, Tag>()
+    for (k, value) in shown {
+        out.insert(k.copy(), value.copy())
+    }
+    return out
+}
+
+/// A stack of the custom item `item` with the patch `components` as a vanilla client is shown it:
+/// its base, and its patch over the base's defaults, each part keeping the hint it came with where
+/// it's sent as it was. `none` for an item that isn't shown as a base.
+pub fn shown_parts(item: String, components: List<(String, Tag, Json)>, r: Registries) -> (String, List<(String, Tag, Json)>)? {
+    // A template written from NBT can name its item without a namespace.
+    let whole = if item.find(":") == none { whole_key(item.copy()) } else { item.copy() }
+    let v = view_of(r, whole.copy()) else return none
+    let ext = r.item_extensions.copy() else return none
+    var patch = List<(String, Tag)>()
+    for (k, value, _) in components {
+        patch.push((whole_key(k.copy()), value.copy()))
+    }
+    var out = List<(String, Tag, Json)>()
+    for (k, value) in shown_patch(v.value, whole, patch, ext.value) {
+        var hint = Json.Null
+        for (given, was, h) in components {
+            if whole_key(given.copy()) == k and was == value {
+                hint = h.copy()
+            }
+        }
+        out.push((k.copy(), value.copy(), hint))
+    }
+    return some((v.value.base.copy(), out))
+}
+
+/// The stack in `fields`, an item stack or a template as its codec writes it to NBT or a
+/// `show_item` hover event, as a vanilla client is shown it where its item is shown as a base:
+/// the base's ID, and the patch over the base's defaults. Whether it was one.
+pub fn show_fields(fields: mut JavaHashMap<String, Tag>, r: Registries) -> bool {
+    var item = String()
+    if let Tag.Str(id) = fields.find("id") {
+        item = whole_key(id.copy())
+    }
+    let v = view_of(r, item.copy()) else return false
+    let ext = r.item_extensions.copy() else return false
+    var components = JavaHashMap<String, Tag>()
+    if let Tag.Compound(m) = fields.find("components") {
+        components = m.copy()
+    }
+    let shown = patch_compound(shown_patch(v.value, item, patch_list(components), ext.value))
+    fields.insert(String("id"), Tag.Str(v.value.base.copy()))
+    if shown.is_empty() {
+        _ = fields.remove(String("components"))
+    } else {
+        fields.insert(String("components"), Tag.Compound(shown))
+    }
+    return true
+}
+
+/// The fields of a stack a client sent, `fields`, with it and each stack it holds as the custom
+/// item its marker names, where the client was shown that item as its base: `(true, restored)`,
+/// or `(true, none)` where one can't be made in creative. `(false, none)` for a stack that has
+/// none (CAL-2079).
+pub fn restored_fields(fields: JavaHashMap<String, Tag>, r: Registries) -> (bool, JavaHashMap<String, Tag>?) {
+    var value = Tag.Compound(fields.copy())
+    let (changed, refused) = restore_in(mut value, WirePart.Template, r)
+    if refused {
+        return (true, none)
+    }
+    if not changed {
+        return (false, none)
+    }
+    let Tag.Compound(out) = value else return (false, none)
+    return (true, some(out.copy()))
+}
+
+// The part the field `key` of `part`, a part of a stack, is where it is or holds a stack: a
+// stack's patch, a component that holds stacks, a container's slot, or a pot's decorations.
+fn stack_child(part: WirePart, key: String) -> WirePart? {
+    return match part {
+        WirePart.Template => if key == "components" { some(WirePart.Components) } else { none },
+        WirePart.Components => match whole_key(key) {
+            "minecraft:use_remainder" | "minecraft:sulfur_cube_content" | "minecraft:bundle_contents" | "minecraft:charged_projectiles" => some(WirePart.Template),
+            "minecraft:container" => some(WirePart.Slot),
+            "minecraft:pot_decorations" => some(WirePart.Decorations),
+            _ => none,
+        },
+        WirePart.Slot => if key == "item" { some(WirePart.Template) } else { none },
+        WirePart.Decorations => match key {
+            "back" | "left" | "right" | "front" => some(WirePart.Template),
+            _ => none,
+        },
+        _ => none,
+    }
+}
+
+// The fields of `fields` that `stack_child` of `part` takes in.
+fn stack_keys(fields: JavaHashMap<String, Tag>, part: WirePart) -> List<String> {
+    var keys = List<String>()
+    for (key, _) in fields {
+        if stack_child(part, key.copy()) != none {
+            keys.push(key.copy())
+        }
+    }
+    return keys
+}
+
+// Restores each stack in `value`, the part `part` of a stack a client sent, what it holds before
+// it, as it was shown in the other order. Whether any was, and whether one can't be made in
+// creative.
+fn restore_in(value: mut Tag, part: WirePart, r: Registries) -> (bool, bool) {
+    var changed = false
+    if let Tag.List(entries) = mut value {
+        for entry in mut entries {
+            let (c, refused) = restore_in(mut entry, part, r)
+            if refused {
+                return (true, true)
+            }
+            if c {
+                changed = true
+            }
+        }
+        return (changed, false)
+    }
+    var restored: JavaHashMap<String, Tag>? = none
+    if let Tag.Compound(fields) = mut value {
+        for key in stack_keys(fields, part) {
+            let child = stack_child(part, key.copy()) else continue
+            let (c, refused) = restore_in(mut fields[key], child, r)
+            if refused {
+                return (true, true)
+            }
+            if c {
+                changed = true
+            }
+        }
+        if part == WirePart.Template {
+            let (marked, back) = restore_one(fields.copy(), r)
+            if marked {
+                let out = back else return (true, true)
+                restored = some(out)
+            }
+        }
+    }
+    if let out = restored {
+        value = Tag.Compound(out)
+        return (true, false)
+    }
+    return (changed, false)
+}
+
+// `value`, the part `part` of a stack, with it and each stack it holds as a vanilla client is
+// shown it, a stack before what it holds, as it's written. Whether any was shown.
+fn show_in(value: mut Tag, part: WirePart, r: Registries) -> bool {
+    var changed = false
+    if let Tag.List(entries) = mut value {
+        for entry in mut entries {
+            if show_in(mut entry, part, r) {
+                changed = true
+            }
+        }
+        return changed
+    }
+    // A template can be only its item's ID.
+    if part == WirePart.Template {
+        var bare: String? = none
+        if let Tag.Str(id) = value {
+            bare = some(id.copy())
+        }
+        if let id = bare {
+            var whole = JavaHashMap<String, Tag>()
+            whole.insert(String("id"), Tag.Str(id))
+            if not show_fields(mut whole, r) {
+                return false
+            }
+            value = Tag.Compound(whole)
+            return true
+        }
+    }
+    let Tag.Compound(fields) = mut value else return false
+    if part == WirePart.Template and show_fields(mut fields, r) {
+        changed = true
+    }
+    for key in stack_keys(fields, part) {
+        let child = stack_child(part, key.copy()) else continue
+        if show_in(mut fields[key], child, r) {
+            changed = true
+        }
+    }
+    return changed
+}
+
+/// `stack` with it and each stack it holds as a vanilla client is shown it, where any is a custom
+/// item shown as its base (CAL-2079), or `none` where none is.
+pub fn shown_in(stack: Tag, r: Registries) -> Tag? {
+    if not has_views(r) {
+        return none
+    }
+    var t = stack.copy()
+    if not show_in(mut t, WirePart.Template, r) {
+        return none
+    }
+    return some(t)
+}
+
+/// Whether `stack` is or holds a custom item shown as its base that can't be made in creative,
+/// which a creative client can't move or take away (CAL-2079).
+pub fn uncreative_stack(stack: Tag, r: Registries) -> bool {
+    let ext = r.item_extensions else return false
+    if ext.value.uncreative.is_empty() {
+        return false
+    }
+    return uncreative_in(stack, WirePart.Template, r)
+}
+
+// Whether `value`, the part `part` of a stack, is or holds a custom item that can't be made in
+// creative.
+fn uncreative_in(value: Tag, part: WirePart, r: Registries) -> bool {
+    match value {
+        Tag.List(entries) => {
+            for entry in entries {
+                if uncreative_in(entry, part, r) {
+                    return true
+                }
+            }
+        },
+        Tag.Str(id) => {
+            if part == WirePart.Template {
+                return uncreative_item(r, id.copy())
+            }
+        },
+        Tag.Compound(fields) => {
+            if part == WirePart.Template {
+                if let Tag.Str(id) = fields.find("id") {
+                    if uncreative_item(r, id.copy()) {
+                        return true
+                    }
+                }
+            }
+            for (key, child_value) in fields {
+                if let child = stack_child(part, key.copy()) {
+                    if uncreative_in(child_value, child, r) {
+                        return true
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    return false
+}
+
+// Whether the item `id` is a custom item shown as its base that can't be made in creative.
+fn uncreative_item(r: Registries, id: String) -> bool {
+    let v = view_of(r, whole_key(id)) else return false
+    return not v.value.creative
+}
+
+// `restored_fields` of the stack `fields` alone, not what it holds.
+fn restore_one(fields: JavaHashMap<String, Tag>, r: Registries) -> (bool, JavaHashMap<String, Tag>?) {
+    var item = String()
+    if let Tag.Str(id) = fields.find("id") {
+        item = whole_key(id.copy())
+    }
+    var components = JavaHashMap<String, Tag>()
+    if let Tag.Compound(m) = fields.find("components") {
+        components = m.copy()
+    }
+    let patch = patch_list(components)
+    let custom = marked_item(r, item, patch.copy()) else return (false, none)
+    let v = view_of(r, custom.copy()) else return (false, none)
+    let ext = r.item_extensions.copy() else return (false, none)
+    if not v.value.creative {
+        return (true, none)
+    }
+    let restored = patch_compound(restored_patch(v.value, custom.copy(), patch, ext.value))
+    var out = fields.copy()
+    out.insert(String("id"), Tag.Str(custom))
+    if restored.is_empty() {
+        _ = out.remove(String("components"))
+    } else {
+        out.insert(String("components"), Tag.Compound(restored))
+    }
+    return (true, some(out))
 }

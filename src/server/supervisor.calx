@@ -691,7 +691,7 @@ impl Supervisor {
         var trim_sched = TrimSchedule.new()
         var trim_disp = TrimDispatcher.new()
         loop {
-            self.net.poll(250, mut events)
+            self.net.poll(self.watch_poll_ms(trim_sched), mut events)
             var ended = false
             var gate_active = false
             var gate_closed = false
@@ -1044,12 +1044,8 @@ impl Supervisor {
         if not self.has_libc() {
             return
         }
-        // A process seen writing its core dump, after a fatal signal or the SIGQUIT here, is
-        // ending: it's left to finish, so the dump is kept, and killed only `DUMP_MS` after it was
-        // first seen at it. Once the dump's written it's still ending, so it isn't taken for hung.
-        if self.dump_seen == none and core_dumping(self.pid) {
-            self.dump_seen = some(unsafe { Instant.now() })
-        }
+        // A process already seen writing its core dump is ending: leave it to finish, killing
+        // only `DUMP_MS` after it was first seen at it.
         if let seen = self.dump_seen {
             if ms_since(seen) >= DUMP_MS {
                 self.kill(9)
@@ -1058,17 +1054,35 @@ impl Supervisor {
             return
         }
         if let quit = self.quit_at {
+            if core_dumping(self.pid) {
+                self.dump_seen = some(unsafe { Instant.now() })
+                return
+            }
             if ms_since(quit) >= QUIT_MS {
                 self.kill(9)
                 self.killed = true
             }
             return
         }
+        // An empty server isn't watched, unless a stop was typed it hasn't run: a panel waits for
+        // it to end.
+        if self.players <= 0 and not self.stop_typed {
+            return
+        }
         // A server that hasn't ticked yet isn't watched, unless a stop was typed as it started: it
         // may be stuck starting, and it's watched from the stop, or from the last step its start
         // went on after, so a slow start that goes on finishes and runs the stop (CAL-1937).
+        // When empty, beats are suppressed while idle, so a stop typed later anchors from
+        // `stop_typed_at` if it is newer than the last beat.
         let at = match self.beat_at {
-            some(b) => b,
+            some(b) => if self.players <= 0 {
+                match self.stop_typed_at {
+                    some(s) => if ms_since(s) < ms_since(b) { s } else { b },
+                    none => b,
+                }
+            } else {
+                b
+            },
             none => match self.stop_typed_at {
                 some(s) => match self.start_note_at {
                     some(p) => if ms_since(p) < ms_since(s) { p } else { s },
@@ -1076,11 +1090,6 @@ impl Supervisor {
                 },
                 none => return,
             },
-        }
-        // An empty server isn't watched, unless a stop was typed it hasn't run: a panel waits for
-        // it to end.
-        if self.players <= 0 and not self.stop_typed {
-            return
         }
         if let busy = self.busy_from {
             if ms_since(busy) < u64.wrap(self.busy_s) * 1000 {
@@ -1096,6 +1105,10 @@ impl Supervisor {
             self.probe(since >= limit_ms)
         }
         if since < limit_ms {
+            return
+        }
+        if core_dumping(self.pid) {
+            self.dump_seen = some(unsafe { Instant.now() })
             return
         }
         // Asked only as it fell due, as the guard began watching a server already that long
@@ -1387,12 +1400,35 @@ impl Supervisor {
         unsafe { cx_alloc_idle() }
     }
 
+    // Adaptive poll timeout for `watch()`: stay responsive when connections, trim timers,
+    // probes, or shutdown are active, and sleep longer when the supervised server is idle.
+    fn watch_poll_ms(mut self, trim_sched: TrimSchedule) -> i64 {
+        if self.quit_at != none or self.dump_seen != none or self.probing != 0 or self.stop_typed or trim_sched.alloc_dirty or self.gate_has_connections() {
+            return 250
+        }
+        if self.players > 0 {
+            return 1000
+        }
+        return 30000
+    }
+
     // A server writing its core dump, after a fatal signal or the hang guard's SIGQUIT, has had
     // its threads stopped, and writes nothing more: the gate holds its players then, rather than
-    // after the dump, which can take longer than a client waits (CAL-1042). Looked at every 200 ms.
+    // after the dump, which can take longer than a client waits (CAL-1042). Looked at every 200 ms
+    // only when clients are connected and beats have gone quiet (or a SIGQUIT was sent).
     fn gate_on_dump(mut self) {
         if self.proxy == none or self.gate_held or self.stopping or self.stop_asked or self.stop_typed {
             return
+        }
+        if self.players <= 0 and not self.gate_has_connections() {
+            return
+        }
+        if self.quit_at == none {
+            if let beat = self.beat_at {
+                if ms_since(beat) < 1500 {
+                    return
+                }
+            }
         }
         if let at = self.dump_looked {
             if ms_since(at) < 200 {

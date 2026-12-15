@@ -35,6 +35,12 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 }
 ```
 
+Un componente que la struct no enumera nunca se ejecuta. Salvo que el plugin lo nombre en otro sitio, como nombra el componente de una tarea para programarla, la compilación falla en su atributo:
+
+```text
+`count` is an `@every` timer that no `@plugin` struct lists, so it never runs: add `count: Count` to the plugin's `@plugin` struct
+```
+
 [Tu primer plugin nativo en Calx](../../docs/plugins/first-plugin.md) compila y carga uno.
 
 ## Contextos y ámbitos {#contexts-and-scopes}
@@ -112,4 +118,6 @@ Las páginas describen el esquema 1.0 actual, que aún puede recibir adiciones a
 16. [Paquetes sin procesar y clientes con mods](../../docs/plugins/raw-packets.md)
 17. [E/S asíncrona](../../docs/plugins/async-io.md)
 18. [Empaquetar un plugin nativo](../../docs/plugins/packaging.md)
-19. [Recargar en vivo](../../docs/plugins/reloading.md)
+19. [Compilar un plugin WASM](../../docs/plugins/wasm.md)
+20. [Recargar en vivo](../../docs/plugins/reloading.md)
+21. [Capacidades y presupuestos](../../docs/plugins/capabilities-and-budgets.md)

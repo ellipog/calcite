@@ -1,14 +1,16 @@
 /// Checks plugins' async I/O (P7.14, D21, CAL-1564), `plugin.async_io`: files in the plugin's own
-/// folder, its SQLite database, HTTP, and TCP, UDP and WebSocket connections run off the tick
-/// against local servers, each cut's completions recorded on a tape; then the same plugin calls
-/// replayed from the tape with no network, disk or database give the same completions and results
-/// at the same cuts. Also the sandbox, requests the host refuses, a region's I/O started at the
-/// barrier in region order, and the link's record of it.
+/// folder, its SQLite database, HTTP and HTTPS, and TCP, UDP and WebSocket connections run off the
+/// tick against local servers, each cut's completions recorded on a tape; then the same plugin
+/// calls replayed from the tape with no network, disk or database give the same completions and
+/// results at the same cuts. Also HTTPS requests an untrusted certificate stops, with the test's
+/// roots and with the system's, the sandbox, requests the host refuses, the capability
+/// `async_socket` needs, a region's I/O started at the barrier in region order, and the link's
+/// record of it.
 module test.plugin_io
 
 import plugin.abi_v1.{
-    CAPS_GRANTED, CAP_FILES, CAP_SQLITE, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_LIST, FILE_OP_READ, FILE_OP_WRITE,
-    FN_ASYNC_FILE, FN_ASYNC_SQL, SCOPE_GLOBAL, SCOPE_REGION, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT,
+    CAPS_GRANTED, CAP_FILES, CAP_NET_HTTP, CAP_SOCKETS, CAP_SQLITE, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_LIST, FILE_OP_READ, FILE_OP_WRITE,
+    FN_ASYNC_FILE, FN_ASYNC_HTTP, FN_ASYNC_SOCKET, FN_ASYNC_SQL, SCOPE_GLOBAL, SCOPE_REGION, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT,
     STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, TASK_OWNER_GLOBAL, AbiHandle,
     CtxToken, check_call,
 }
@@ -17,17 +19,18 @@ import plugin.service_host.{ServiceHost, World}
 import plugin.services.{Finder, Place, Target}
 import java.uuid.{Uuid}
 import server.link.{Link}
+import std.crypto.{P256Key, X509Builder, X509Name}
 import std.env.{os}
 import std.fs.{Kind, exists, kind, make_dir_all, make_link, read, remove_dir_all, temp_dir, write, write_parts}
 import std.http.{Header}
 import std.http.server.{Response, Server, ServerEvent}
 import std.http.websocket.{Message as WsMessage}
 import std.nbt.{Tag, decode_any, encode_any}
-import std.net.{Conn, Event, Net, resolve}
+import std.net.{Certificate, Conn, Event, Ip, Net, resolve}
 import std.path
 import std.process.{Command, which}
 import std.thread.{sleep}
-import std.time.{Instant}
+import std.time.{Instant, Timestamp}
 
 fn check(good: bool, what: String) {
     if not good {
@@ -558,9 +561,73 @@ fn confined_sql(dir: String) {
     }
 }
 
+// `async_socket` needs the `sockets` capability. A plugin with `net_http`, which `async_http`
+// takes, is refused it; one with `sockets` alone may call it but not `async_http`. Both functions
+// have the same feature and scopes, so the capability is all that differs.
+fn sockets_gate(dir: String) {
+    let plugins = "{dir}/gate"
+    var host = ServiceHost.new(dir.copy(), plugins.copy(), 1, false, OneWorld {})
+    _ = host.add_plugin(String("web"), "{plugins}/web", CAPS_GRANTED | (1u64 << u64(CAP_NET_HTTP)))
+    let web = host.begin(String("web"), SCOPE_GLOBAL, none, false, [])
+    let web_now = host.invocation(web) ?? panic("missing context for web")
+    same(check_call(FN_ASYNC_HTTP, web, web_now), STATUS_OK, "HTTP with net_http")
+    same(check_call(FN_ASYNC_SOCKET, web, web_now), STATUS_MISSING_CAPABILITY, "no socket without sockets")
+    _ = host.end(web)
+    _ = host.add_plugin(String("chat"), "{plugins}/chat", 1u64 << u64(CAP_SOCKETS))
+    let chat = host.begin(String("chat"), SCOPE_GLOBAL, none, false, [])
+    let chat_now = host.invocation(chat) ?? panic("missing context for chat")
+    same(check_call(FN_ASYNC_SOCKET, chat, chat_now), STATUS_OK, "a socket with sockets")
+    same(check_call(FN_ASYNC_HTTP, chat, chat_now), STATUS_MISSING_CAPABILITY, "no HTTP without net_http")
+    _ = host.end(chat)
+    host.stop()
+}
+
+// A self-signed P-256 certificate for 127.0.0.1, valid from an hour ago for a day: its PEM, which
+// a client would trust, and the certificate with its key, which a server serves.
+fn self_signed() -> (String, Certificate) {
+    let now = unsafe { Timestamp.now() }
+    let key = P256Key.generate()
+    let cert = X509Builder {
+        subject: X509Name { common_name: "localhost" },
+        not_before: Timestamp { unix_ms: now.unix_ms - 3600000 },
+        not_after: Timestamp { unix_ms: now.unix_ms + 86400000 },
+        dns: ["localhost"],
+        ips: [Ip.parse("127.0.0.1") ?? panic("the loopback address")],
+    }.sign(key)
+    return (cert.pem(), Certificate.from_pem(cert.pem(), key.pem())!)
+}
+
+// Has `r` send a GET to `srv`'s /secure and cuts till it completes: the server never gets it, and
+// it fails in the TLS handshake.
+fn refused_handshake(r: mut Runner, srv: mut Server, what: str) {
+    let op = r.ops.len()
+    r.live(Act.Http(request("GET", "https://127.0.0.1:{srv.port}/secure", [], [])))
+    let before = r.seen.len()
+    var got = String()
+    for _ in 0..10000 {
+        if let sent = srv.next(1) {
+            panic("{what}: the server got a request: {sent.method} {sent.path}")
+        }
+        r.live(Act.Cut)
+        for i in before..r.seen.len() {
+            if r.seen[i].starts_with("op {op} cb 11: ") {
+                got = r.seen[i].copy()
+            }
+        }
+        if not got.is_empty() {
+            break
+        }
+    }
+    check(got.contains("ok:0b") and got.contains("the TLS handshake failed"), "{what}: the HTTPS request failed in the TLS handshake: {r.seen}")
+}
+
 fn recorded_and_replayed(dir: String) {
     let plugins = path.join(dir.copy(), "plugins")
     var r = Runner { io: AsyncIo.new(plugins.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
+    // HTTPS requests trust `root_pem`, `served`'s certificate, in place of the system's roots.
+    let (root_pem, served) = self_signed()
+    let (_, stranger) = self_signed()
+    r.io.set_trust_for_test([root_pem])
 
     // Files: written whole, appended, read, listed, removed, and read once gone.
     r.live(Act.File(FILE_OP_WRITE, String("notes/a.txt"), "hello".to_bytes()))
@@ -723,6 +790,35 @@ fn recorded_and_replayed(dir: String) {
     r.live(Act.Cancel(12))
     r.until(1, "file while WebSocket closes")
     check(unsafe { Instant.now() }.nanos_since(start) < 3000000000 and r.seen[r.seen.len() - 1].contains("cb 22: \{ok:1b"), "file completed without waiting for close: {r.seen}")
+
+    // HTTPS to a local server whose certificate is self-signed and isn't the trusted one. The
+    // request fails in the TLS handshake, the server never gets it, and the failure is recorded as
+    // any result is. std.http calls every TLS failure `Tls`, so only that is checked.
+    var tls_srv = Server.listen_https(0, stranger)!
+    tls_srv.log = false
+    refused_handshake(mut r, mut tls_srv, "the untrusted server")
+    tls_srv.shutdown(1000)
+
+    // HTTPS to a local server whose certificate is the trusted one: it gets the request, and the
+    // response is recorded as any is.
+    var trusted_srv = Server.listen_https(0, served)!
+    trusted_srv.log = false
+    let trusted_op = r.ops.len()
+    r.live(Act.Http(request("GET", "https://127.0.0.1:{trusted_srv.port}/secure", [], [])))
+    let asked = trusted_srv.next(10000) ?? panic("the trusted server got no request")
+    check(asked.method == "GET" and asked.path == "/secure", String("the HTTPS request as sent"))
+    trusted_srv.respond(asked, Response.text(String("secure")))
+    r.until(1, "the HTTPS response")
+    let reply = r.seen[r.seen.len() - 1].copy()
+    check(reply.starts_with("op {trusted_op} cb 11: ") and reply.contains("status:200") and reply.contains("body:[B;115B,101B,99B,117B,114B,101B]"), "the HTTPS response: {r.seen}")
+
+    // The same server through a driver that wasn't given the roots, as every plugin's is: it
+    // trusts the system's roots only, so the request fails in the handshake. This runner keeps its
+    // own tape, so the replay below doesn't see it.
+    var plain = Runner { io: AsyncIo.new(plugins.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
+    refused_handshake(mut plain, mut trusted_srv, "a driver without the roots")
+    plain.io.stop()
+    trusted_srv.shutdown(1000)
     ws_srv.shutdown(1000)
     r.io.stop()
     srv.shutdown(1000)
@@ -1254,6 +1350,7 @@ pub fn main() {
     task_clock(dir)
     guarded_requests(dir)
     confined_sql(dir)
+    sockets_gate(dir)
     canceled_results(dir)
     worker_failures(dir)
     checks(dir.copy())

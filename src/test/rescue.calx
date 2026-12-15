@@ -388,6 +388,7 @@ pub fn main() {
     refuses(dir.copy())
     writing(dir.copy())
     spatial_records(dir.copy())
+    restarted_log(dir.copy())
     remove_dir_all(dir)!
     println("ok")
 }
@@ -430,8 +431,8 @@ fn name_of(folder: String, pos: ChunkPos) -> String {
 
 // Chunks and entity chunks (CAL-1040): a chunk's last record applied, one saved after it put back; an entity chunk's newest record, by tick, from the saver's journal or the
 // entity thread's log, the saver's where they're of a tick, one with no entities clearing it; a
-// base keeps the chunks' records and a prune lets go of those of a tick and before; a chunk that
-// isn't where its key says is refused.
+// base keeps the chunks' records and a prune lets go of those taken before a full save's base; a
+// chunk that isn't where its key says is refused.
 fn spatial_records(dir: String) {
     let w = "{dir}/spatial/world"
     let rescue = "{dir}/spatial/rescue/world"
@@ -493,16 +494,78 @@ fn spatial_records(dir: String) {
         _ => panic("not applied: {lines[lines.len() - 1].message}"),
     }
     check(i64(n_of("{w}/{region}", a)), 2, String("a chunk left to its saves, as saved"))
-    // A prune lets go of the chunks' records of its tick and before.
+    // A prune lets go of the chunks' records taken before the base of the full save it's given
+    // (CAL-1976).
     var p = Journal.open(setup(rescue.copy()), w.copy(), mut lines)
     p.add(300, [(spatial_key(region, a), 300u64, chunk(a, 300, 3)), (String("level.dat"), 300u64, level("world", 300))], mut lines)
+    p.since_base(1)
     p.add(400, [(spatial_key(region, b), 400u64, chunk(b, 400, 3))], mut lines)
-    p.base(mut lines)
-    p.prune(300, mut lines)
+    p.base(mut lines, 2)
+    p.prune(1, mut lines)
     let kept = read_journal(bytes_of(journal_files(rescue.copy(), String("journal"))[0].1.copy()))
     check_bool(kept.batches.len() == 1 and kept.batches[0].records.len() == 1 and kept.batches[0].records[0].key == spatial_key(region, b), true, String("a prune keeps what's newer"))
     p.clean()
     log.clean()
     remove_journals(rescue.copy(), Locale.En, mut lines)
     check(i64.wrap(journal_files(rescue.copy(), String("entities-minecraft_overworld")).len()), 0, String("every journal removed"))
+}
+
+// An entity thread's log in `rescue`, of the server started at `started_ms`.
+fn log_setup(rescue: own String, started_ms: i64) -> JournalSetup {
+    return JournalSetup { folder: rescue, level: String("world"), max_bytes: 1 << 30, id: String("66"), started_ms: started_ms, prefix: String("entities-minecraft_overworld") }
+}
+
+// The keys of the records in the journal file at `path`, in the order they're written.
+fn keys_in(path: String) -> List<String> {
+    var out = List<String>()
+    for b in read_journal(bytes_of(path)).batches {
+        for r in b.records {
+            out.push(r.key.copy())
+        }
+    }
+    return out
+}
+
+// A hot restart (CAL-1976): the new server's log numbers the full saves' bases from 0 again, and
+// the old server's log file stays where it is, its records' numbers, which the file doesn't hold,
+// gone with that server. The new log doesn't leave out a write as the same as the old server's,
+// whose records it doesn't read; its prune lets go of only its own records taken before the base
+// it's given, and removes the old server's file with its own file before, as on any new file.
+fn restarted_log(dir: String) {
+    let rescue = "{dir}/restarted/rescue/world"
+    let ents = String("dimensions/minecraft/overworld/entities")
+    let e1 = ChunkPos { x: 1, z: 1 }
+    let e2 = ChunkPos { x: 2, z: 2 }
+    let e3 = ChunkPos { x: 3, z: 3 }
+    var lines = List<Entry>()
+    // The old server's log, told of its seventh full save's base before its writes.
+    var old = Journal.open(log_setup(rescue.copy(), 1), String(), mut lines)
+    old.since_base(7)
+    old.add(500, [(spatial_key(ents.copy(), e1), 500u64, entities(e1, "old")), (spatial_key(ents.copy(), e2), 500u64, entities(e2, "old"))], mut lines)
+    old.close()
+    // The new server's, which opens beside it: e1 written with the same bytes before its first
+    // full save's base, e3 after it.
+    var after = Journal.open(log_setup(rescue.copy(), 2), String(), mut lines)
+    after.add(520, [(spatial_key(ents.copy(), e1), 520u64, entities(e1, "old"))], mut lines)
+    after.since_base(1)
+    after.add(530, [(spatial_key(ents.copy(), e3), 530u64, entities(e3, "new"))], mut lines)
+    let files = journal_files(rescue.copy(), String("entities-minecraft_overworld"))
+    check(i64.wrap(files.len()), 2, String("the old server's log left beside the new one's"))
+    let old_keys = keys_in(files[0].1.copy())
+    check_bool(old_keys.len() == 2 and old_keys.contains(spatial_key(ents.copy(), e2)), true, "the old server's log, read back: {old_keys}")
+    let new_keys = keys_in(files[1].1.copy())
+    check_bool(new_keys.len() == 2 and new_keys[0] == spatial_key(ents.copy(), e1), true, "the new server's log, its write of e1 the same as the old server's not left out: {new_keys}")
+    // Its first full save's records let go of: its own e1, taken before the base; e3 kept; the
+    // old server's file removed with its own before, though its numbers were higher.
+    after.prune(1, mut lines)
+    let left = journal_files(rescue.copy(), String("entities-minecraft_overworld"))
+    check(i64.wrap(left.len()), 1, String("the prune's new file, the old server's removed"))
+    let kept = keys_in(left[0].1.copy())
+    check_bool(kept.len() == 1 and kept[0] == spatial_key(ents.copy(), e3), true, "a prune after a restart keeps only what was taken after the base: {kept}")
+    // Another by the same number starts no new file: nothing's before it.
+    after.prune(1, mut lines)
+    let again = journal_files(rescue.copy(), String("entities-minecraft_overworld"))
+    check_bool(again.len() == 1 and again[0].0 == left[0].0, true, String("a prune with nothing before its base starts no file"))
+    check(i64.wrap(lines.len()), 0, String("nothing logged across the restart"))
+    after.clean()
 }

@@ -70,16 +70,18 @@ import world.fangs.{EvokerFangs}
 import world.lightning.{BoltDue, LightningBolt, thunder_fire}
 import world.omen_spawner.{OmenDue, OminousItemSpawner}
 import world.display.{INTERACTION, ITEM_DISPLAY, MARKER, Prop, prop_type}
+import world.callbacks.{ENTITY_TICK, EntityAsk}
+import world.custom_entity.{CustomEntity}
 import world.entity_classes.{entity_class_place, entity_type_index}
 import world.leash.{Held, Holding, Leash, lead_stack, leash_area}
-import world.goals.{Kin, TEMPT_PANDA_GROUND, TEMPT_SULFUR_SWALLOWABLE}
+import world.goals.{GoalTable, Kin, TEMPT_PANDA_GROUND, TEMPT_SULFUR_SWALLOWABLE}
 import world.inside.{Acted, PortalProcess, Rain, box_clip, Gateways}
 import world.item_entity.{ItemEntity}
 import world.item_tracker.{Sent, Tracker as ItemTracker}
 import world.living.{BODY_SLOT, ArmorStand, Beat, Blast, DragonStrike, Fanged, LivingFacts, Shown, Spilled, Spread, Stab, StabDue, any_worn_enchanted, same_worn, stabbed_lately_in}
 import world.hopper.{container_block}
 import world.menu.{count_of, same_components, same_held_components, with_count}
-import world.living.{Living, RiderTold, Warding, aim_of, climbable_read, open_trapdoor}
+import world.living.{CombatAsks, Living, RiderTold, WORKER_COMBAT_OPS, Warding, aim_of, climbable_read, open_trapdoor}
 import world.raids.{RaidView, raid_at}
 import world.gossip.{Gossips}
 import world.mob.{ALLAY, MobOrder, OMINOUS_LAYERS, OWN, box_follower, horse_coat, TRADER_LLAMA, WANDERING_TRADER, illager_kind, squid_kind, SHULKER, ENDERMAN, GOAT, FROG, charge_speed_modifier, ILLUSIONER, MANNEQUIN, RAVAGER, TADPOLE, WARDEN, CREAKING, COPPER_GOLEM, BREEZE, CAMEL, camel_kind, SNIFFER, STRIDER, HAPPY_GHAST, GHAST, nautilus_kind, happy_ghast_seat, llama_kind, is_ominous_banner, MULE, ARMADILLO, MONSTER_OWN, WITHER_BOSS, SULFUR_CUBE, enemy_kind, raider_kind, raiders_tagged, iron_golem_gift_acceptor, schooling_kind, PUFFERFISH, DOLPHIN, ELDER_GUARDIAN, COD, SALMON, TROPICAL_FISH, SQUID, GLOW_SQUID, parrot_mimic_of, CAT, POLAR_BEAR, FOX, PANDA, PARROT, TURTLE, BAT, WOLF, CaravanLlama, VILLAGER, CREEPER, IRON_GOLEM, held_name, tag_item_name, cube_kind, CHICKEN, DROWNED, HOGLIN, PIGLIN, EVOKER, DONKEY, ENDER_DRAGON, HORSE, Mob, MobLight, PIG, PILLAGER, SPIDER, Steering, VEX, ZOMBIE, ZOMBIE_HORSE, ZOMBIFIED_PIGLIN, type_name, unpack_tropical, tropical_pattern_name}
@@ -87,7 +89,7 @@ import world.crafting.{dye_name}
 import world.movement.{MovementStates, Mover, meets}
 import world.navigation.{MoveControl, NavLevel}
 import world.path_ahead.{PathAhead, PathAsk}
-import world.paths.{PathTypeCache, state_at}
+import world.paths.{PathTable, PathTypeCache, state_at}
 import world.poi.{Pois}
 import world.portal.{free_center}
 import world.pos.{BlockPos, ChunkPos}
@@ -231,6 +233,8 @@ pub enum Entity {
     Hanging(Hanging)
     /// A marker, an interaction or a display (CAL-484).
     Prop(Prop)
+    /// An entity of a type a plugin registers (CAL-1592).
+    Custom(CustomEntity)
 }
 
 /// What a relation of `execute on` finds of an entity (CAL-165), as `createRelationOperations`'
@@ -464,6 +468,10 @@ pub const PEARL_TICKET_TICKS: i64 = 40
 /// How long what a removed projectile or thrown item made of game events is kept, `gone_sources`:
 /// longer than any vibration it made, or a sensor's clicking it made, takes to arrive (CAL-781).
 const GONE_SOURCE_TICKS: i64 = 100
+// `find_blast_candidates` splits the entities it looks at into this many parts at once where
+// there are at least `BLAST_PAR_MIN` of them.
+const BLAST_PARTS: usize = 8
+const BLAST_PAR_MIN: usize = 256
 
 /// An entity a nether portal's to take as its next tick handles it, as its level's tick begins
 /// (D578): its ID, where it is, how big, how far it's fallen, and its portal.
@@ -715,6 +723,7 @@ fn saved_entity_for_check(e: Entity) -> Tag {
         Entity.Bolt(a) => a.saved(),
         Entity.Omen(a) => a.saved(),
         Entity.Prop(a) => a.saved(),
+        Entity.Custom(a) => a.saved(),
     }
 }
 
@@ -858,6 +867,10 @@ fn entity_fields_equal_for_check(lazy: Entity, oracle: Entity) -> String? {
         },
         Entity.Prop(a) => {
             let Entity.Prop(b) = oracle else return some(String("entity variant mismatch"))
+            return body_equal_for_check(a.body, b.body)
+        },
+        Entity.Custom(a) => {
+            let Entity.Custom(b) = oracle else return some(String("entity variant mismatch"))
             return body_equal_for_check(a.body, b.body)
         },
     }
@@ -1086,7 +1099,38 @@ pub struct MobSight {
     pub strikes: bool
 }
 
-fn sight_of(m: Mob) -> MobSight {
+/// A mob type's `mob_ai` claims this tick (CAL-1800): the handle of each, in the order its chain
+/// runs them, the wraps and then the replacement, where one is chosen, `replaced`.
+pub struct MobClaims {
+    pub handles: List<u64> = []
+    pub replaced: bool = false
+}
+
+impl MobClaims {
+    /// The replacement's handle, 0 for none.
+    pub fn replacement(self) -> u64 {
+        if not self.replaced or self.handles.is_empty() { return 0 }
+        return self.handles[self.handles.len() - 1]
+    }
+
+    /// Whether any claim wraps the type.
+    pub fn wrapped(self) -> bool {
+        return self.handles.len() > (if self.replaced { 1usize } else { 0usize })
+    }
+}
+
+/// Whether the mob `a` may have its turn on a worker, its chunk ticking its entities: not one
+/// riding or ridden, nor a creaking. Nor one whose AI plugins' `mob_ai` claim, whose `act` runs
+/// on the server's thread (CAL-1568), nor one of a type plugins add goals to, whose `goal` ops do
+/// (CAL-1853); one of a type plugins only take goals out of or move stays on workers.
+pub fn worker_mob(a: Mob) -> bool {
+    if a.ai_claimed or a.ai_wrapped or a.asks_plugins {
+        return false
+    }
+    return a.living.body.vehicle == none and a.living.body.passengers.is_empty() and a.species != CREAKING
+}
+
+pub fn sight_of(m: Mob) -> MobSight {
     return MobSight {
         id: m.living.body.id, species: m.species, kind: m.living.kind, uuid: m.living.body.uuid,
         x: m.living.body.x, y: m.living.body.y, z: m.living.body.z,
@@ -1278,14 +1322,20 @@ pub struct Entities {
     /// Whether the game's frozen this tick, `!runsNormally`, so only players and what carries one
     /// tick. Set by the server before each tick (CAL-360).
     pub frozen: bool = false
-    /// The species whose AI a plugin's `mob_ai` replaces this tick, none mostly. Their mobs tick
-    /// on the server's thread, where its `act` runs as each turn begins, and follow its orders in
-    /// place of their goals. Set by the server before each tick (CAL-1568). Each with the handle
-    /// of its claim, which another plugin taking the type over changes (CAL-1799).
-    pub mob_claims: Map<i32, u64> = Map<i32, u64>()
+    /// The species whose AI plugins' `mob_ai` wrap or replace this tick, none mostly. Their mobs
+    /// tick on the server's thread, where the claims' `act` runs as each turn begins, and follow
+    /// its orders, with their goals only where those say. Set by the server before each tick
+    /// (CAL-1568). Each with its claims, which another plugin taking the type over changes
+    /// (CAL-1799, CAL-1800).
+    pub mob_claims: Map<i32, MobClaims> = Map<i32, MobClaims>()
     /// The plugin host whose claims `mob_claims` are, by the server's count of hosts, as a
     /// claim's handle names a plugin only in its own host (CAL-1799).
     pub mob_claims_host: u64 = 0
+    /// The ops plugins' `combat` claims ask of hurts this tick, by the victim's type; a mob of a
+    /// type whose claims ask an op a worker's turn can reach, `WORKER_COMBAT_OPS`, ticks on the
+    /// server's thread, where the claims are called. Set by the server before each tick
+    /// (CAL-2186).
+    pub combat_claims: CombatAsks = CombatAsks()
     /// With `--crash-test entity=NAME`, the custom name of an entity that panics as its tick
     /// begins, for the crash rig (CAL-1045).
     pub crash_test: String? = none
@@ -1555,6 +1605,9 @@ pub struct Entities {
     cursor: usize = 0
     end: usize = 0
     heard: usize = 0
+    /// The custom entities' `tick` callbacks their turns asked for, which the network makes as
+    /// each turn ends, in order (CAL-2160).
+    pub entity_asks: List<EntityAsk> = List<EntityAsk>()
     // The mob that last let its leash go boarding and where what that showed begins in `shown`,
     // which a boat's or a minecart's `boarded` puts its `ENTITY_MOUNT` before (CAL-1136).
     lead_dropped_at: (i32, usize)? = none
@@ -1621,9 +1674,13 @@ pub struct Entities {
     // sounds of `said` before it, `take_synced` (CAL-977).
     synced: List<GhastSync> = List<GhastSync>()
     // The level's path types, `PathTypeCache`, and how many of the blocks it sent again it's read
-    // (CAL-157).
-    path_types: PathTypeCache = PathTypeCache()
+    // (CAL-157). Searches found ahead of the mobs' turns read it as a pass of them begins and
+    // after each, while nothing changes it (CAL-2060).
+    pub path_types: PathTypeCache = PathTypeCache()
     sent_seen: u64 = 0
+    // How many times plugins have changed the path types of block states, after which every path
+    // type the level and its workers kept is read again (CAL-2138).
+    path_epoch: u64 = 0
     // The mobs given searches found ahead of their turns, which let go of them as the next are
     // given (CAL-2038).
     ahead_given: List<i32> = List<i32>()
@@ -2204,12 +2261,8 @@ impl Entities {
         let i = self.at[id]
         let row = self.stores[self.home[i]].rows[self.offset[i]] else return false
         let Entity.Mob(a) = row.value else return false
-        // A plugin's `act` for a claimed mob runs on the server's thread (CAL-1568).
-        if a.ai_claimed {
-            return false
-        }
         let pos = ChunkPos.containing(a.living.body.x, a.living.body.z)
-        return a.living.body.vehicle == none and a.living.body.passengers.is_empty() and a.species != CREAKING and blocks.ticks_entities(pos.x, pos.z)
+        return worker_mob(a) and not self.combat_claims.asks_any(a.living.kind, WORKER_COMBAT_OPS) and blocks.ticks_entities(pos.x, pos.z)
     }
 
     // Resolve neighbors against the one cut, with this owner's latest rows
@@ -2247,8 +2300,9 @@ impl Entities {
         ctx.shown.clear()
         ctx.shown_after.clear()
         ctx.shown_by.clear()
-        if ctx.sent_seen != self.sent_seen {
+        if ctx.sent_seen != self.sent_seen or ctx.path_epoch != self.path_epoch {
             ctx.sent_seen = self.sent_seen
+            ctx.path_epoch = self.path_epoch
             ctx.path_types = PathTypeCache()
         }
         return i
@@ -4638,28 +4692,34 @@ impl Entities {
         return given
     }
 
-    /// Sets the species plugins' `mob_ai` claim from now, `claims`, each with its claim's handle
-    /// in the plugin host `host`, between ticks (CAL-1799). Each mob of a species claimed before
-    /// and not now, or now by another claim or host, lets go of the target its plugin gave it.
-    /// Each mob of a species whose claim began, ended or passed on is marked claimed or not,
-    /// `ai_claimed`, so it's right before the tick reads anything of it.
-    pub fn claim_mobs(mut self, claims: List<(i32, u64)>, host: u64) {
+    /// Sets the species plugins' `mob_ai` claims from now, `claims`, each with its claims' handles
+    /// in the plugin host `host`, between ticks (CAL-1799, CAL-1800). Each mob of a species
+    /// replaced before and not now, or now by another claim or host, lets go of the target its
+    /// plugin gave it. Each mob of a species whose claims began, ended or changed is marked
+    /// replaced or not, `ai_claimed`, and wrapped or not, `ai_wrapped`, so it's right before the
+    /// tick reads anything of it.
+    pub fn claim_mobs(mut self, claims: List<(i32, MobClaims)>, host: u64) {
         let rehosted = host != self.mob_claims_host
         var same = not rehosted and claims.len() == self.mob_claims.len()
-        for (s, handle) in claims {
-            if self.mob_claims.get(s) != some(handle) { same = false }
+        for (s, held) in claims {
+            let mine = self.mob_claims.find(s) else {
+                same = false
+                continue
+            }
+            if mine != held { same = false }
         }
         if same {
             return
         }
-        var next = Map<i32, u64>()
-        for (s, handle) in claims {
-            next.insert(s, handle)
+        var next = Map<i32, MobClaims>()
+        for (s, held) in claims {
+            next.insert(s, held.copy())
         }
-        // Each species whose claim changed, and whether its claim ended or passed on.
+        // Each species whose claims changed, and whether its replacement ended or passed on.
         var changed = Map<i32, bool>()
-        for (s, handle) in self.mob_claims {
-            if rehosted or next.get(s) != some(handle) { changed.insert(s, true) }
+        for (s, held) in self.mob_claims {
+            let now = if let n = next.find(s) { n.copy() } else { MobClaims() }
+            if rehosted or now != held { changed.insert(s, held.replaced and (rehosted or now.replacement() != held.replacement())) }
         }
         for (s, _) in next {
             if not self.mob_claims.contains(s) { changed.insert(s, false) }
@@ -4678,26 +4738,120 @@ impl Entities {
                 if changed.get(m.species) == some(true) {
                     m.unclaim()
                 }
-                m.ai_claimed = self.mob_claims.contains(m.species)
+                m.ai_claimed = false
+                m.ai_wrapped = false
+                if let held = self.mob_claims.find(m.species) {
+                    m.ai_claimed = held.replaced
+                    m.ai_wrapped = held.wrapped()
+                }
                 self.give_back_mob(m)
             }
         }
     }
 
-    /// Whether the claim of `handle` on the species `s` is the one the level holds this tick
-    /// (CAL-1799).
-    pub fn holds_claim(self, s: i32, handle: u64) -> bool {
-        return self.mob_claims.get(s) == some(handle)
+    /// Its mobs' goals edited in place between ticks as `table` says from now on, where their
+    /// types' edits are among `species`, the types whose edits plugins changed (CAL-1853),
+    /// `Mob.re_edit_goals`.
+    pub fn edit_mob_goals(mut self, table: GoalTable, species: Set<i32>) {
+        if species.is_empty() {
+            return
+        }
+        var ids = List<i32>()
+        for row in 0..self.home.len() {
+            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let Entity.Mob(m) = e.value else continue
+            if species.contains(m.species) { ids.push(m.living.body.id) }
+        }
+        for id in ids {
+            if let lent = self.lend_mob(id) {
+                var m = lent
+                m.re_edit_goals(table)
+                self.give_back_mob(m)
+            }
+        }
     }
 
-    /// Whether `id` is a mob of a species a plugin's `mob_ai` claims this tick (CAL-1568).
-    pub fn ai_claimed(self, id: i32) -> bool {
+    /// The maluses plugins pin, `table`'s, in every mob of the types `species`, as the next tick
+    /// starts (CAL-2138): none where the table has none for its type.
+    pub fn pin_mob_maluses(mut self, table: PathTable, species: Set<i32>) {
+        if species.is_empty() {
+            return
+        }
+        var ids = List<i32>()
+        for row in 0..self.home.len() {
+            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let Entity.Mob(m) = e.value else continue
+            if species.contains(m.species) { ids.push(m.living.body.id) }
+        }
+        for id in ids {
+            if let lent = self.lend_mob(id) {
+                var m = lent
+                let pins = table.pins_of(m.species)
+                m.pin_maluses(pins)
+                self.give_back_mob(m)
+            }
+        }
+    }
+
+    /// Forgets every path type the level and its workers kept, as plugins give block states other
+    /// types between ticks (CAL-2138).
+    pub fn forget_path_types(mut self) {
+        self.path_types = PathTypeCache()
+        self.path_epoch += 1
+    }
+
+    /// Whether `id` is a mob of a species plugins' `mob_ai` claim this tick, to wrap or replace
+    /// its AI, so its turn calls them (CAL-1568, CAL-1800).
+    pub fn ai_called(self, id: i32) -> bool {
         if self.mob_claims.is_empty() or not self.at.contains(id) {
             return false
         }
         let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return false
         let Entity.Mob(m) = slot.value else return false
-        return m.ai_claimed
+        return m.ai_claimed or m.ai_wrapped
+    }
+
+    /// Whether `id` is a mob of a type plugins add goals to, whose turn may call them (CAL-1853).
+    pub fn asks_plugins(self, id: i32) -> bool {
+        if not self.at.contains(id) {
+            return false
+        }
+        let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return false
+        let Entity.Mob(m) = slot.value else return false
+        return m.asks_plugins
+    }
+
+    /// Whether any of its mobs is of a type plugins add goals to (CAL-1853).
+    pub fn any_asks_plugins(self) -> bool {
+        for row in 0..self.home.len() {
+            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let Entity.Mob(m) = e.value else continue
+            if m.asks_plugins { return true }
+        }
+        return false
+    }
+
+    /// Each of its mobs by ID as a mob that targets or hits it sees it, with what it wears that
+    /// hides it, as `prey_near` makes them (CAL-1853): those a plugin goal's `Target` and `Attack`
+    /// orders may name, made once as its entities begin their ticks, where a mob of a type plugins
+    /// add goals to is among them, `Mob.ordered`.
+    pub fn goal_followers(self, lf: LivingFacts) -> Map<i32, Follower> {
+        let codecs = lf.loot.copy()
+        var out = Map<i32, Follower>()
+        for row in 0..self.home.len() {
+            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            let Entity.Mob(m) = e.value else continue
+            let id = m.living.body.id
+            let found = self.living_follower(id) else continue
+            var p = found
+            if let l = codecs.copy() {
+                if self.has_worn(id) {
+                    p.masks = worn_masks(l.value.items, self.worn_of(id))
+                }
+            }
+            out.insert(id, p)
+        }
+        return out
     }
 
     /// What the mob `id` wears and holds, in `EquipmentSlot`'s order, copied without the rest of
@@ -5057,6 +5211,7 @@ impl Entities {
             Entity.Bolt(p) => p.saved(),
             Entity.Omen(p) => p.saved(),
             Entity.Prop(p) => p.saved(),
+            Entity.Custom(p) => p.saved(),
         }
     }
 
@@ -5120,7 +5275,12 @@ impl Entities {
         }
         // A plugin's claim on its type holds from the moment it's here, before its first turn, for
         // what it deals and what it's dealt too (CAL-1799).
-        mob.ai_claimed = not self.mob_claims.is_empty() and self.mob_claims.contains(mob.species)
+        if not self.mob_claims.is_empty() {
+            if let held = self.mob_claims.find(mob.species) {
+                mob.ai_claimed = held.replaced
+                mob.ai_wrapped = held.wrapped()
+            }
+        }
         let id = mob.living.body.id
         let key = section_key(mob.living.body.x, mob.living.body.y, mob.living.body.z)
         self.put_new(id, key, Entity.Mob(mob))
@@ -5446,6 +5606,48 @@ impl Entities {
         }
         let i = self.at[id]
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Prop(p)))
+    }
+
+    /// Adds the custom entity `c`, as `add` adds an item (CAL-1592).
+    pub fn add_custom(mut self, c: own CustomEntity) {
+        let id = c.body.id
+        let key = section_key(c.body.x, c.body.y, c.body.z)
+        self.put_new(id, key, Entity.Custom(c))
+    }
+
+    /// Takes the custom entity `id` out to be worked on, as `lend` takes an item (CAL-1592).
+    pub fn lend_custom(mut self, id: i32) -> CustomEntity? {
+        if not self.at.contains(id) {
+            return none
+        }
+        let i = self.at[id]
+        let taken_bx = self.take_live_row(i) else return none
+        let taken = unbox_entity(taken_bx)
+        match taken {
+            Entity.Custom(c) => return some(c),
+            other => {
+                self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(other))
+                return none
+            },
+        }
+    }
+
+    /// The type and the callbacks of the custom entity `id`, none for any other (CAL-2160).
+    pub fn custom_callbacks(mut self, id: i32) -> (i32, u32)? {
+        let c = self.lend_custom(id) else return none
+        let out = (c.kind, c.facts.callbacks)
+        self.give_back_custom(c)
+        return some(out)
+    }
+
+    /// Puts the custom entity `c` back where it was lent from (CAL-1592).
+    pub fn give_back_custom(mut self, c: own CustomEntity) {
+        let id = c.body.id
+        if not self.at.contains(id) {
+            return
+        }
+        let i = self.at[id]
+        self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Custom(c)))
     }
 
     /// The lightning bolt `id` put at x, y, z turned `y_rot`, `snapTo`, in the section it's in then
@@ -6025,7 +6227,7 @@ impl Entities {
                     Entity.Item(_) | Entity.Orb(_) | Entity.Prop(_) => {},
                     _ => {
                         let b = body_of(e.value!)
-                        gone = some(GoneName { kind: String(type_of(e.value!)), uuid: b.uuid, name: custom_name_tag(b), type_key: none, hand: none, at: self.ticks })
+                        gone = some(GoneName { kind: type_name_of(e.value!), uuid: b.uuid, name: custom_name_tag(b), type_key: none, hand: none, at: self.ticks })
                     },
                 }
             }
@@ -7195,7 +7397,7 @@ impl Entities {
                 continue
             }
             n += 1
-            let tk = "{dim}|{type_of(e.value!)}"
+            let tk = "{dim}|{type_name_of(e.value!)}"
             by_type.insert(tk.copy(), (by_type.get(tk) ?? 0) + 1)
             let (x, _, z) = place_of(e.value!)
             let ck = "{dim}|{i32.saturate(x.floor()) >> 4},{i32.saturate(z.floor()) >> 4}"
@@ -7236,6 +7438,7 @@ impl Entities {
                 Entity.Bolt(p) => if p.body.passengers.is_empty() { List<i32>() } else { p.body.passengers.copy() },
                 Entity.Omen(p) => if p.body.passengers.is_empty() { List<i32>() } else { p.body.passengers.copy() },
                 Entity.Prop(p) => if p.body.passengers.is_empty() { List<i32>() } else { p.body.passengers.copy() },
+                Entity.Custom(p) => if p.body.passengers.is_empty() { List<i32>() } else { p.body.passengers.copy() },
             }
         }
         let b = self.part_body(id) else return List<i32>()
@@ -7282,6 +7485,7 @@ impl Entities {
                 Entity.Bolt(p) => not p.body.passengers.is_empty(),
                 Entity.Omen(p) => not p.body.passengers.is_empty(),
                 Entity.Prop(p) => not p.body.passengers.is_empty(),
+                Entity.Custom(p) => not p.body.passengers.is_empty(),
             }
         }
         let b = self.part_body(id) else return false
@@ -7312,6 +7516,7 @@ impl Entities {
             Entity.Bolt(p) => p.body.portal_process != none,
             Entity.Omen(p) => p.body.portal_process != none,
             Entity.Prop(p) => p.body.portal_process != none,
+            Entity.Custom(p) => p.body.portal_process != none,
         }
     }
 
@@ -7341,6 +7546,7 @@ impl Entities {
             Entity.Bolt(p) => (p.body.x, p.body.y, p.body.z, p.body.needs_sync),
             Entity.Omen(p) => (p.body.x, p.body.y, p.body.z, p.body.needs_sync),
             Entity.Prop(p) => (p.body.x, p.body.y, p.body.z, p.body.needs_sync),
+            Entity.Custom(p) => (p.body.x, p.body.y, p.body.z, p.body.needs_sync),
         }
         return some((i32.saturate(x.floor()) >> 4, i32.saturate(y.floor()) >> 4, i32.saturate(z.floor()) >> 4, dirty))
     }
@@ -7669,6 +7875,7 @@ impl Entities {
             Entity.Bolt(_) => 18u8,
             Entity.Omen(_) => 19u8,
             Entity.Prop(_) => 20u8,
+            Entity.Custom(_) => 21u8,
         }
     }
 
@@ -8138,6 +8345,7 @@ impl Entities {
             Entity.Bolt(p) => p.body.uuid,
             Entity.Omen(p) => p.body.uuid,
             Entity.Prop(p) => p.body.uuid,
+            Entity.Custom(p) => p.body.uuid,
         })
     }
 
@@ -8167,6 +8375,7 @@ impl Entities {
             Entity.Bolt(p) => (p.body.x, p.body.y, p.body.z, f64(p.body.height)),
             Entity.Omen(p) => (p.body.x, p.body.y, p.body.z, f64(p.body.height)),
             Entity.Prop(p) => (p.body.x, p.body.y, p.body.z, f64(p.body.height)),
+            Entity.Custom(p) => (p.body.x, p.body.y, p.body.z, f64(p.body.height)),
         })
     }
 
@@ -9103,6 +9312,9 @@ impl Entities {
             Entity.Knot(_) => false,
             Entity.Bolt(_) => false,
             Entity.Thrown(t) => not t.bobber,
+            // A plugin's type, which has no riding of its own yet and which a client that doesn't
+            // map it never sees (CAL-1592).
+            Entity.Custom(_) => false,
             _ => true,
         }
     }
@@ -9494,6 +9706,7 @@ impl Entities {
                 Entity.Bolt(p) => not p.body.removed and p.body.passengers.contains(player),
                 Entity.Omen(p) => not p.body.removed and p.body.passengers.contains(player),
                 Entity.Prop(p) => not p.body.removed and p.body.passengers.contains(player),
+                Entity.Custom(p) => not p.body.removed and p.body.passengers.contains(player),
             }
         }
         let b = self.part_body(vehicle) else return false
@@ -10764,6 +10977,13 @@ impl Entities {
                 }
                 Entity.Prop(t)
             },
+            Entity.Custom(p) => {
+                var t = p
+                if not t.body.removed {
+                    taken = some(pearl_set(mut t.body, x, y, z, false))
+                }
+                Entity.Custom(t)
+            },
         }
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(back))
         if taken != none {
@@ -11248,6 +11468,7 @@ impl Entities {
             Entity.Bolt(p) => p.body.moved_away,
             Entity.Omen(p) => p.body.moved_away,
             Entity.Prop(p) => p.body.moved_away,
+            Entity.Custom(p) => p.body.moved_away,
         }
     }
 
@@ -11997,6 +12218,7 @@ impl Entities {
             Entity.Bolt(k) => reached_body(k.body, 32768, false, 0.0),
             Entity.Omen(k) => reached_body(k.body, OMENS, false, 0.0),
             Entity.Prop(k) => reached_body(k.body, PROPS, false, 0.0),
+            Entity.Custom(k) => reached_body(k.body, PROPS, false, 0.0),
         }
     }
 
@@ -12112,11 +12334,10 @@ impl Entities {
         let x1 = section(b.max_x + 2.0)
         let y1 = section(b.max_y + 0.0)
         let z1 = section(b.max_z + 2.0)
-        let has_thrown = not self.thrown_off.is_empty()
-        let has_players = not self.players_in.is_empty()
         let pos_z0 = if z0 < 0 { 0 } else { z0 }
         let neg_z1 = if z1 >= 0 { -1 } else { z1 }
-        let kinds = 2047 | FALLING | BOATS | CARTS | PLAYERS | PROPS | KNOTS | HANGING
+        var keys = List<i64>()
+        var total: usize = 0
         for sx in x0..=x1 {
             for pass in 0..2 {
                 let zs = if pass == 0 { pos_z0 } else { z0 }
@@ -12136,143 +12357,185 @@ impl Entities {
                             continue
                         }
                         let sec = self.sections.find(key) else continue
-                        for id in sec {
-                            if id == except or (has_thrown and self.thrown_off.contains(id)) {
-                                continue
-                            }
-                            if has_players and self.players_in.contains(id) {
-                                out.push(Reached {
-                                    id: id,
-                                    bounds: Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 },
-                                    x: 0.0,
-                                    y: 0.0,
-                                    z: 0.0,
-                                    eyes: 0.0,
-                                    mover: Mover { y: 0.0, fall: 0.0 },
-                                    kind: 0,
-                                    invisible: false,
-                                    resistance: 0.0,
-                                    idx: 0,
-                                    is_player: true,
-                                })
-                                continue
-                            }
-                            let idx = self.at.get(id) else continue
-                            let e = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
-                            match e.value! {
-                                Entity.Tnt(p) => {
-                                    let bounds = p.body.bounding_box()
-                                    if not bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
-                                        continue
-                                    }
-                                    let dx = p.body.x - ex
-                                    let dy = p.body.y - ey
-                                    let dz = p.body.z - ez
-                                    if (dx * dx + dy * dy + dz * dz).sqrt() / reach > 1.0 {
-                                        continue
-                                    }
-                                    out.push(Reached { id: p.body.id, bounds: bounds, x: p.body.x, y: p.body.y, z: p.body.z, eyes: 0.0, mover: p.body.mover(), kind: 1024, invisible: false, resistance: 0.0, idx: idx, is_player: false })
-                                },
-                                Entity.Item(i) => {
-                                    if not affects_blocklike {
-                                        continue
-                                    }
-                                    let bounds = i.body.bounding_box()
-                                    if not bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
-                                        continue
-                                    }
-                                    let dx = i.body.x - ex
-                                    let dy = i.body.y - ey
-                                    let dz = i.body.z - ez
-                                    if (dx * dx + dy * dy + dz * dz).sqrt() / reach > 1.0 {
-                                        continue
-                                    }
-                                    out.push(Reached { id: i.body.id, bounds: bounds, x: i.body.x, y: i.body.y, z: i.body.z, eyes: f64(i.body.eyes), mover: i.body.mover(), kind: 1, invisible: false, resistance: 0.0, idx: idx, is_player: false })
-                                },
-                                Entity.Mob(m) => {
-                                    if not body_intersects(m.living.body, b) or m.ignores_explosion() {
-                                        continue
-                                    }
-                                    let dx = m.living.body.x - ex
-                                    let dy = m.living.body.y - ey
-                                    let dz = m.living.body.z - ez
-                                    if (dx * dx + dy * dy + dz * dz).sqrt() / reach > 1.0 {
-                                        continue
-                                    }
-                                    var r = reached_body(m.living.body, 8, false, m.living.attributes.value(resistance))
-                                    r.idx = idx
-                                    out.push(r)
-                                },
-                                _ => {
-                                    let kind = match e.value! {
-                                        Entity.Orb(_) => 2,
-                                        Entity.Stand(_) => 4,
-                                        Entity.Arrow(_) => 16,
-                                        Entity.Thrown(_) => 32,
-                                        Entity.Cloud(_) => 64,
-                                        Entity.Crystal(_) => 128,
-                                        Entity.Eye(_) => 256,
-                                        Entity.Fireball(_) => 512,
-                                        Entity.Falling(_) => FALLING,
-                                        Entity.Boat(_) => BOATS,
-                                        Entity.Cart(_) => CARTS,
-                                        Entity.Knot(_) => 2048,
-                                        Entity.Hanging(_) => HANGING,
-                                        Entity.Fangs(_) => 8192,
-                                        Entity.Bolt(_) => 32768,
-                                        Entity.Omen(_) => OMENS,
-                                        Entity.Prop(_) => PROPS,
-                                        _ => 0,
-                                    }
-                                    if kind & kinds == 0 {
-                                        continue
-                                    }
-                                    let other = box_of(e.value!)
-                                    if not other.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
-                                        continue
-                                    }
-                                    var r = match e.value! {
-                                        Entity.Orb(o) => reached_body(o.body, 2, false, 0.0),
-                                        Entity.Stand(a) => reached_body(a.living.body, 4, a.invisible, a.living.attributes.value(resistance)),
-                                        Entity.Arrow(a) => reached_body(a.body, 16, false, 0.0),
-                                        Entity.Thrown(p) => reached_body(p.body, 32, false, 0.0),
-                                        Entity.Cloud(c) => reached_body(c.body, 64, false, 0.0),
-                                        Entity.Crystal(c) => reached_body(c.body, 128, false, 0.0),
-                                        Entity.Eye(eye) => reached_body(eye.body, 256, false, 0.0),
-                                        Entity.Fireball(fb) => reached_body(fb.body, 512, false, 0.0),
-                                        Entity.Falling(p) => reached_body(p.body, FALLING, false, 0.0),
-                                        Entity.Boat(p) => reached_body(p.body, BOATS, false, 0.0),
-                                        Entity.Cart(p) => reached_body(p.body, CARTS, false, 0.0),
-                                        Entity.Knot(k) => reached_body(k.body, 2048, false, 0.0),
-                                        Entity.Hanging(k) => reached_body(k.body, HANGING, false, 0.0),
-                                        Entity.Prop(k) => reached_body(k.body, PROPS, false, 0.0),
-                                        _ => continue,
-                                    }
-                                    if (r.kind == 4 or r.kind == 2048 or r.kind == HANGING) and not affects_blocklike {
-                                        continue
-                                    }
-                                    if r.kind == 4 and r.invisible {
-                                        continue
-                                    }
-                                    if (r.kind == 2048 or r.kind == HANGING) and source_wet {
-                                        continue
-                                    }
-                                    let dx = r.x - ex
-                                    let dy = r.y - ey
-                                    let dz = r.z - ez
-                                    if (dx * dx + dy * dy + dz * dz).sqrt() / reach > 1.0 {
-                                        continue
-                                    }
-                                    r.idx = idx
-                                    out.push(r)
-                                },
-                            }
-                        }
+                        keys.push(key)
+                        total += sec.len()
                     }
                 }
             }
         }
+        if total < BLAST_PAR_MIN {
+            self.blast_range(mut out, keys, 0, total, b, except, ex, ey, ez, reach, affects_blocklike, source_wet, resistance)
+            return out
+        }
+        var parts = List<List<Reached>>()
+        for _ in 0usize..BLAST_PARTS {
+            parts.push(List<Reached>())
+        }
+        parallel for k in 0usize..BLAST_PARTS {
+            self.blast_range(mut parts[k], keys, k * total / BLAST_PARTS, (k + 1) * total / BLAST_PARTS, b, except, ex, ey, ez, reach, affects_blocklike, source_wet, resistance)
+        }
+        for p in parts {
+            out.extend(p)
+        }
         return out
+    }
+
+    // `find_blast_candidates`'s finds among the `start`th to the `end`th of the entities in the
+    // sections `keys`, in their order.
+    fn blast_range(self, out: mut List<Reached>, keys: List<i64>, start: usize, end: usize, b: Aabb, except: i32, ex: f64, ey: f64, ez: f64, reach: f64, affects_blocklike: bool, source_wet: bool, resistance: u32) {
+        let has_thrown = not self.thrown_off.is_empty()
+        let has_players = not self.players_in.is_empty()
+        let kinds = 2047 | FALLING | BOATS | CARTS | PLAYERS | PROPS | KNOTS | HANGING
+        var at: usize = 0
+        for key in keys {
+            if at >= end {
+                break
+            }
+            let sec = self.sections.find(key) else continue
+            let n = sec.len()
+            if at + n <= start {
+                at += n
+                continue
+            }
+            let lo = if start > at { start - at } else { 0usize }
+            let hi = if end - at < n { end - at } else { n }
+            at += n
+            for j in lo..hi {
+                let id = sec[j]
+                if id == except or (has_thrown and self.thrown_off.contains(id)) {
+                    continue
+                }
+                if has_players and self.players_in.contains(id) {
+                    out.push(Reached {
+                        id: id,
+                        bounds: Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 },
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                        eyes: 0.0,
+                        mover: Mover { y: 0.0, fall: 0.0 },
+                        kind: 0,
+                        invisible: false,
+                        resistance: 0.0,
+                        idx: 0,
+                        is_player: true,
+                    })
+                    continue
+                }
+                let idx = self.at.get(id) else continue
+                let e = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
+                match e.value! {
+                    Entity.Tnt(p) => {
+                        let bounds = p.body.bounding_box()
+                        if not bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                            continue
+                        }
+                        let dx = p.body.x - ex
+                        let dy = p.body.y - ey
+                        let dz = p.body.z - ez
+                        if (dx * dx + dy * dy + dz * dz).sqrt() / reach > 1.0 {
+                            continue
+                        }
+                        out.push(Reached { id: p.body.id, bounds: bounds, x: p.body.x, y: p.body.y, z: p.body.z, eyes: 0.0, mover: p.body.mover(), kind: 1024, invisible: false, resistance: 0.0, idx: idx, is_player: false })
+                    },
+                    Entity.Item(i) => {
+                        if not affects_blocklike {
+                            continue
+                        }
+                        let bounds = i.body.bounding_box()
+                        if not bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                            continue
+                        }
+                        let dx = i.body.x - ex
+                        let dy = i.body.y - ey
+                        let dz = i.body.z - ez
+                        if (dx * dx + dy * dy + dz * dz).sqrt() / reach > 1.0 {
+                            continue
+                        }
+                        out.push(Reached { id: i.body.id, bounds: bounds, x: i.body.x, y: i.body.y, z: i.body.z, eyes: f64(i.body.eyes), mover: i.body.mover(), kind: 1, invisible: false, resistance: 0.0, idx: idx, is_player: false })
+                    },
+                    Entity.Mob(m) => {
+                        if not body_intersects(m.living.body, b) or m.ignores_explosion() {
+                            continue
+                        }
+                        let dx = m.living.body.x - ex
+                        let dy = m.living.body.y - ey
+                        let dz = m.living.body.z - ez
+                        if (dx * dx + dy * dy + dz * dz).sqrt() / reach > 1.0 {
+                            continue
+                        }
+                        var r = reached_body(m.living.body, 8, false, m.living.attributes.value(resistance))
+                        r.idx = idx
+                        out.push(r)
+                    },
+                    _ => {
+                        let kind = match e.value! {
+                            Entity.Orb(_) => 2,
+                            Entity.Stand(_) => 4,
+                            Entity.Arrow(_) => 16,
+                            Entity.Thrown(_) => 32,
+                            Entity.Cloud(_) => 64,
+                            Entity.Crystal(_) => 128,
+                            Entity.Eye(_) => 256,
+                            Entity.Fireball(_) => 512,
+                            Entity.Falling(_) => FALLING,
+                            Entity.Boat(_) => BOATS,
+                            Entity.Cart(_) => CARTS,
+                            Entity.Knot(_) => 2048,
+                            Entity.Hanging(_) => HANGING,
+                            Entity.Fangs(_) => 8192,
+                            Entity.Bolt(_) => 32768,
+                            Entity.Omen(_) => OMENS,
+                            Entity.Prop(_) => PROPS,
+                            Entity.Custom(_) => PROPS,
+                            _ => 0,
+                        }
+                        if kind & kinds == 0 {
+                            continue
+                        }
+                        let other = box_of(e.value!)
+                        if not other.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                            continue
+                        }
+                        var r = match e.value! {
+                            Entity.Orb(o) => reached_body(o.body, 2, false, 0.0),
+                            Entity.Stand(a) => reached_body(a.living.body, 4, a.invisible, a.living.attributes.value(resistance)),
+                            Entity.Arrow(a) => reached_body(a.body, 16, false, 0.0),
+                            Entity.Thrown(p) => reached_body(p.body, 32, false, 0.0),
+                            Entity.Cloud(c) => reached_body(c.body, 64, false, 0.0),
+                            Entity.Crystal(c) => reached_body(c.body, 128, false, 0.0),
+                            Entity.Eye(eye) => reached_body(eye.body, 256, false, 0.0),
+                            Entity.Fireball(fb) => reached_body(fb.body, 512, false, 0.0),
+                            Entity.Falling(p) => reached_body(p.body, FALLING, false, 0.0),
+                            Entity.Boat(p) => reached_body(p.body, BOATS, false, 0.0),
+                            Entity.Cart(p) => reached_body(p.body, CARTS, false, 0.0),
+                            Entity.Knot(k) => reached_body(k.body, 2048, false, 0.0),
+                            Entity.Hanging(k) => reached_body(k.body, HANGING, false, 0.0),
+                            Entity.Prop(k) => reached_body(k.body, PROPS, false, 0.0),
+                            Entity.Custom(k) => reached_body(k.body, PROPS, false, 0.0),
+                            _ => continue,
+                        }
+                        if (r.kind == 4 or r.kind == 2048 or r.kind == HANGING) and not affects_blocklike {
+                            continue
+                        }
+                        if r.kind == 4 and r.invisible {
+                            continue
+                        }
+                        if (r.kind == 2048 or r.kind == HANGING) and source_wet {
+                            continue
+                        }
+                        let dx = r.x - ex
+                        let dy = r.y - ey
+                        let dz = r.z - ez
+                        if (dx * dx + dy * dy + dz * dz).sqrt() / reach > 1.0 {
+                            continue
+                        }
+                        r.idx = idx
+                        out.push(r)
+                    },
+                }
+            }
+        }
     }
 
     pub fn hurt_item_in_place<W: Wearing>(mut self, id: i32, types: DamageTypes, items: W, kind: i32, amount: f32, creative: bool, by: EventSource, heard: usize) -> (bool, List<((f64, f64, f64), EventSource)>, List<((f64, f64, f64), List<Tag>)>)? {
@@ -12342,7 +12605,7 @@ impl Entities {
                 _ => {},
             }
             if let list = not_affected {
-                geyser_immune = list.contains(String(type_of(e)))
+                geyser_immune = list.contains(type_name_of(e))
             }
             if not alive {
                 self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(e))
@@ -13175,6 +13438,11 @@ impl Entities {
                 },
                 Entity.Prop(prop) => {
                     if kinds & PROPS != 0 and body_intersects(prop.body, b) {
+                        out.push(id)
+                    }
+                },
+                Entity.Custom(custom) => {
+                    if kinds & PROPS != 0 and body_intersects(custom.body, b) {
                         out.push(id)
                     }
                 },
@@ -14420,7 +14688,7 @@ impl Entities {
         }
         let ve = self.stores[self.source(self.at[vehicle])].rows[self.offset[self.at[vehicle]]] else return false
         if let names = lf.dismounts_underwater {
-            return names.contains(String(type_of(ve.value!)))
+            return names.contains(type_name_of(ve.value!))
         }
         let Entity.Mob(v) = ve.value else return false
         return dismounts_underwater(v.species)
@@ -14744,6 +15012,7 @@ impl Entities {
             Entity.Bolt(p) => self.tick_bolt(i, p, f, t, blocks, min_y, fast_lava, mut sounds),
             Entity.Omen(p) => self.tick_omen(i, p, f, t, blocks, min_y, fast_lava, mut sounds),
             Entity.Prop(p) => self.tick_prop(i, p, ticks, sounds),
+            Entity.Custom(c) => self.tick_custom(i, c, ticks, sounds),
         }
     }
 
@@ -14792,6 +15061,20 @@ impl Entities {
             it.tick()
         }
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Prop(it)))
+        self.heard = sounds.len()
+    }
+
+    // A custom entity's tick, which only counts, as a marker's (CAL-1592), then its plugin's
+    // `tick` where it handles that, which the network calls as the turn ends (CAL-2160).
+    fn tick_custom(mut self, i: usize, c: own CustomEntity, ticks: bool, sounds: List<EntitySound>) {
+        var it = c
+        if ticks {
+            it.tick()
+            if it.facts.callbacks & ENTITY_TICK != 0 {
+                self.entity_asks.push(EntityAsk { id: it.body.id, kind: it.kind, x: it.body.x, y: it.body.y, z: it.body.z, ticks: u32.wrap(it.body.tick_count.max(0)) })
+            }
+        }
+        self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Custom(it)))
         self.heard = sounds.len()
     }
 
@@ -15294,8 +15577,12 @@ impl Entities {
         var c = cart
         self.place_dirty = true
         self.hopper_gen += 1
-        c.body.others.clear()
-        c.near.clear()
+        if not c.body.others.is_empty() {
+            c.body.others.clear()
+        }
+        if not c.near.is_empty() {
+            c.near.clear()
+        }
         if not ticked.paused and not c.body.removed and c.picked == none and c.body.farmland_fall == none and c.blast_before == none and c.acted.is_empty() and c.ejected.is_empty() and c.blasts.is_empty() {
             let id = c.body.id
             let can_skip_push = not ticked.push or (not self.carts_experimental and not c.rideable() and no_others and c.body.passengers.is_empty() and c.body.vehicle == none and (c.body.x - ox).abs() < 0.25 and (c.body.y - oy).abs() < 0.25 and (c.body.z - oz).abs() < 0.25)
@@ -15346,8 +15633,12 @@ impl Entities {
         var end_key = key
         if let ent = mut bx.value {
             if let Entity.Cart(c) = mut ent {
-                c.body.others.clear()
-                c.near.clear()
+                if not c.body.others.is_empty() {
+                    c.body.others.clear()
+                }
+                if not c.near.is_empty() {
+                    c.near.clear()
+                }
                 if not ticked.paused and not c.body.removed and c.picked == none and c.body.farmland_fall == none and c.blast_before == none and c.acted.is_empty() and c.ejected.is_empty() and c.blasts.is_empty() {
                     id = c.body.id
                     let can_skip_push = not ticked.push or (not self.carts_experimental and not c.rideable() and no_others and c.body.passengers.is_empty() and c.body.vehicle == none and (c.body.x - ox).abs() < 0.25 and (c.body.y - oy).abs() < 0.25 and (c.body.z - oz).abs() < 0.25)
@@ -18953,8 +19244,8 @@ impl Entities {
     /// The UUIDs of the owners of its tame animals and arrows/tridents that aren't a mob or armor
     /// stand here, for the server to look for among the other levels' living entities, as
     /// `getOwner` finds an owner in any level, `getEntityInAnyDimension` (CAL-1251, CAL-1419); and
-    /// of its horses whose type a plugin's `mob_ai` claims, which `owner_found_for` finds the same
-    /// way (CAL-1799).
+    /// of its horses whose type a plugin's `mob_ai` claims or wraps, which `owner_found_for` finds
+    /// the same way (CAL-1799, CAL-1800).
     pub fn owners_away(mut self) -> List<(i64, i64)> {
         var out = List<(i64, i64)>()
         self.dependency_rows += self.home.len()
@@ -18966,7 +19257,7 @@ impl Entities {
             }
             match e.value! {
                 Entity.Mob(o) => {
-                    let owner = if o.tamable() { o.living.data.uuid(OWN + 1) } else if o.ai_claimed and o.equine() { o.owner_reference() } else { none }
+                    let owner = if o.tamable() { o.living.data.uuid(OWN + 1) } else if (o.ai_claimed or o.ai_wrapped) and o.equine() { o.owner_reference() } else { none }
                     if let u = owner {
                         if not out.contains(u) and self.living_by_uuid(u) == none {
                             out.push(u)
@@ -19012,10 +19303,10 @@ impl Entities {
     // `getEntityInAnyDimension` finds it in its own level first, with what a mob's owner-hurt
     // goals and its sitting read of them; else the player or living entity of it in another
     // level, `away`. A horse's the same way, `OwnableEntity.getOwner`, where a plugin's `mob_ai`
-    // claims its type, whose orders ask what it wants (CAL-1799); nothing else reads it, so a
-    // horse no plugin claims reads its flag and looks up no one.
+    // claims or wraps its type, whose orders ask what it wants (CAL-1799, CAL-1800); nothing else
+    // reads it, so a horse no plugin claims or wraps reads its flag and looks up no one.
     fn owner_found_for(self, a: Mob, players: List<Follower>) -> Follower? {
-        if a.equine() and not a.ai_claimed {
+        if a.equine() and not a.ai_claimed and not a.ai_wrapped {
             return none
         }
         let u = a.pet_owner() else return none
@@ -20606,6 +20897,10 @@ impl Entities {
     fn tick_mob_rest_in<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, a: mut Mob, entered: bool, bred_before: bool, after_squid: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) -> MobPause {
         let id = a.living.body.id
         let brained = a.has_brain()
+        // Its points of interest, which a brain reads here, as do goals that look for them and
+        // waited for an ordered hit or stopped for its level, as they would have as it thought
+        // (CAL-2147).
+        let lends = brained or (a.goes_through_villages() and (a.goals_waiting() or a.goals_stopped()))
         let crossbows = a.species == PIGLIN
         if not after_squid and brained and a.brain_held() {
             for k in 0..a.near.len() {
@@ -20649,7 +20944,7 @@ impl Entities {
         }
         a.level_random = self.level_random.take()
         if not after_squid {
-            if brained {
+            if lends {
                 a.pois = self.pois.take()
             }
             if crossbows {
@@ -20667,7 +20962,7 @@ impl Entities {
             if crossbows {
                 self.crossbow_sounds = a.crossbow_sounds
             }
-            if brained {
+            if lends {
                 self.pois = a.pois.take()
             }
             return MobPause.SquidPush((id, entered, bred_before))
@@ -20676,7 +20971,7 @@ impl Entities {
             if crossbows {
                 self.crossbow_sounds = a.crossbow_sounds
             }
-            if brained {
+            if lends {
                 self.pois = a.pois.take()
             }
         }
@@ -23411,6 +23706,7 @@ impl Entities {
                 Entity.Omen(p) => due_of(mut out, p.body, not p.body.removed),
                 // Its tick has none of `baseTick`'s portals (CAL-484).
                 Entity.Prop(_) => {},
+                Entity.Custom(_) => {},
             }
         }
         return out
@@ -23801,18 +24097,24 @@ impl Entities {
                 }
                 // The boats about it, which it collides with as it moves and is stuck in, `canBeCollidedWith`
                 // (CAL-315).
-                e.body.others = self.boat_boxes_near(e.body)
+                if self.any_boats {
+                    e.body.others = self.boat_boxes_near(e.body)
+                }
                 e.tick_moving(f, m, t, types, codecs, blocks, min_y, fast_lava, mut sounds)
-                e.body.others.clear()
+                if not e.body.others.is_empty() {
+                    e.body.others.clear()
+                }
                 if let landed = e.body.farmland_fall.take() {
                     let (fell, _, _, _) = landed
                     _ = self.farmland_draw(fell)
                 }
                 id = e.body.id
                 into_hopper = went_into_hopper(e.acted)
-                self.keep_acted(id, e.body.bounding_box(), e.acted, e.acted_after)
-                e.acted.clear()
-                e.acted_after.clear()
+                if not e.acted.is_empty() {
+                    self.keep_acted(id, e.body.bounding_box(), e.acted, e.acted_after)
+                    e.acted.clear()
+                    e.acted_after.clear()
+                }
                 key = section_key(e.body.x, e.body.y, e.body.z)
                 due = e.merge_due and e.mergable(codecs.stack_most(e.stack))
                 removed = e.body.removed
@@ -25021,6 +25323,11 @@ impl Entities {
                 lift_body(mut it.body, shape)
                 Entity.Prop(it)
             },
+            Entity.Custom(p) => {
+                var it = p
+                lift_body(mut it.body, shape)
+                Entity.Custom(it)
+            },
         }
         let (x, y, z) = place_of(lifted)
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(lifted))
@@ -25182,6 +25489,13 @@ impl Entities {
             self.give_back_orb(from)
             self.remove(other)
         }
+    }
+
+    /// The `tick` callbacks the turns asked for since they were last taken, in order (CAL-2160).
+    pub fn take_entity_asks(mut self) -> List<EntityAsk> {
+        let asks = self.entity_asks.copy()
+        self.entity_asks.clear()
+        return asks
     }
 
     /// Ends a tick: the empty places go once there are as many as entities.
@@ -25810,6 +26124,7 @@ fn id_of(e: Entity) -> i32 {
         Entity.Bolt(p) => p.body.id,
         Entity.Omen(p) => p.body.id,
         Entity.Prop(p) => p.body.id,
+        Entity.Custom(p) => p.body.id,
     }
 }
 
@@ -25875,6 +26190,7 @@ fn frame_of(e: Entity) -> (i64, i64, i64) {
         Entity.Bolt(p) => (p.body.uuid, (p.body.x, p.body.y, p.body.z)),
         Entity.Omen(p) => (p.body.uuid, (p.body.x, p.body.y, p.body.z)),
         Entity.Prop(p) => (p.body.uuid, (p.body.x, p.body.y, p.body.z)),
+        Entity.Custom(p) => (p.body.uuid, (p.body.x, p.body.y, p.body.z)),
     }
     let pos = BlockPos { x: i32.saturate(x.floor()), y: i32.saturate(y.floor()), z: i32.saturate(z.floor()) }
     return (most, least, pos.pack())
@@ -25903,7 +26219,17 @@ fn type_of(e: Entity) -> str {
         Entity.Bolt(_) => "minecraft:lightning_bolt",
         Entity.Omen(_) => "minecraft:ominous_item_spawner",
         Entity.Prop(p) => prop_type(p.kind),
+        // A custom type's name isn't a `str`; `type_name_of` gives it (CAL-1592).
+        Entity.Custom(_) => "",
     }
+}
+
+// The name of `e`'s type, a custom type's included (CAL-1592).
+fn type_name_of(e: Entity) -> String {
+    if let Entity.Custom(c) = e {
+        return c.name.copy()
+    }
+    return String(type_of(e))
 }
 
 // The place of the type `id` in `ENTITY_CLASSES`, or -1 (CAL-1048).
@@ -25936,6 +26262,7 @@ fn place_of(e: Entity) -> (f64, f64, f64) {
         Entity.Bolt(p) => (p.body.x, p.body.y, p.body.z),
         Entity.Omen(p) => (p.body.x, p.body.y, p.body.z),
         Entity.Prop(p) => (p.body.x, p.body.y, p.body.z),
+        Entity.Custom(p) => (p.body.x, p.body.y, p.body.z),
     }
 }
 
@@ -26096,6 +26423,12 @@ fn thawed(e: own Entity) -> Entity {
             t.data.set(TICKS_FROZEN, Value.Number(0))
             Entity.Prop(t)
         },
+        Entity.Custom(x) => {
+            var t = x
+            _ = t.body.set_frozen(0)
+            t.data.set(TICKS_FROZEN, Value.Number(0))
+            Entity.Custom(t)
+        },
     }
 }
 
@@ -26146,6 +26479,7 @@ fn body_of(e: Entity) -> Body {
         Entity.Bolt(p) => p.body.copy(),
         Entity.Omen(p) => p.body.copy(),
         Entity.Prop(p) => p.body.copy(),
+        Entity.Custom(p) => p.body.copy(),
     }
 }
 
@@ -26173,6 +26507,7 @@ fn settled_place(e: Entity) -> (f64, f64, f64, bool)? {
         Entity.Bolt(p) => some((p.body.x, p.body.y, p.body.z, p.body.removed)),
         Entity.Omen(p) => some((p.body.x, p.body.y, p.body.z, p.body.removed)),
         Entity.Prop(p) => some((p.body.x, p.body.y, p.body.z, p.body.removed)),
+        Entity.Custom(p) => some((p.body.x, p.body.y, p.body.z, p.body.removed)),
     }
 }
 
@@ -26206,6 +26541,7 @@ fn set_body_in_place(e: mut Entity, b: own Body) {
         Entity.Bolt(t) => t.body = b,
         Entity.Omen(t) => t.body = b,
         Entity.Prop(t) => t.body = b,
+        Entity.Custom(t) => t.body = b,
     }
 }
 
@@ -26231,6 +26567,7 @@ fn body_y_rot_of(e: Entity) -> f32 {
         Entity.Bolt(t) => t.body.y_rot,
         Entity.Omen(t) => t.body.y_rot,
         Entity.Prop(t) => t.body.y_rot,
+        Entity.Custom(t) => t.body.y_rot,
     }
 }
 
@@ -26267,6 +26604,7 @@ fn set_pos_in_place(e: mut Entity, x: f64, y: f64, z: f64, snap: bool) {
         Entity.Bolt(t) => set_body_pos(mut t.body, x, y, z, snap),
         Entity.Omen(t) => set_body_pos(mut t.body, x, y, z, snap),
         Entity.Prop(t) => set_body_pos(mut t.body, x, y, z, snap),
+        Entity.Custom(t) => set_body_pos(mut t.body, x, y, z, snap),
     }
 }
 
@@ -26298,6 +26636,7 @@ fn still_in_place(e: mut Entity) {
         Entity.Bolt(t) => still_body(mut t.body),
         Entity.Omen(t) => still_body(mut t.body),
         Entity.Prop(t) => still_body(mut t.body),
+        Entity.Custom(t) => still_body(mut t.body),
     }
 }
 
@@ -26335,6 +26674,7 @@ fn open_in_place(e: mut Entity, open: bool, end: bool, kept: List<(i64, i64)>) {
         Entity.Bolt(t) => open_body(mut t.body, open, end),
         Entity.Omen(t) => open_body(mut t.body, open, end),
         Entity.Prop(t) => open_body(mut t.body, open, end),
+        Entity.Custom(t) => open_body(mut t.body, open, end),
     }
 }
 
@@ -26386,6 +26726,7 @@ fn set_boat_top_in_place(e: mut Entity, top: f64?) {
         Entity.Bolt(t) => t.body.boat_top = top,
         Entity.Omen(t) => t.body.boat_top = top,
         Entity.Prop(t) => t.body.boat_top = top,
+        Entity.Custom(t) => t.body.boat_top = top,
     }
 }
 
@@ -26491,6 +26832,11 @@ fn with_body(e: own Entity, b: own Body) -> Entity {
             t.body = b
             Entity.Prop(t)
         },
+        Entity.Custom(p) => {
+            var t = p
+            t.body = b
+            Entity.Custom(t)
+        },
     }
 }
 
@@ -26517,6 +26863,7 @@ fn riding_of(e: Entity) -> (i32, i32?, bool) {
         Entity.Bolt(p) => (p.body.id, p.body.vehicle, not p.body.passengers.is_empty()),
         Entity.Omen(p) => (p.body.id, p.body.vehicle, not p.body.passengers.is_empty()),
         Entity.Prop(p) => (p.body.id, p.body.vehicle, not p.body.passengers.is_empty()),
+        Entity.Custom(p) => (p.body.id, p.body.vehicle, not p.body.passengers.is_empty()),
     }
 }
 
@@ -26716,6 +27063,7 @@ fn seat_base_of(e: Entity, rider: i32) -> (SeatBase, f32) {
         Entity.Bolt(p) => seat_base_of_body(p.body, rider),
         Entity.Omen(p) => seat_base_of_body(p.body, rider),
         Entity.Prop(p) => seat_base_of_body(p.body, rider),
+        Entity.Custom(p) => seat_base_of_body(p.body, rider),
     }
 }
 
@@ -26957,6 +27305,7 @@ fn uuid_of_entity(e: Entity) -> (i64, i64) {
         Entity.Bolt(p) => p.body.uuid,
         Entity.Omen(p) => p.body.uuid,
         Entity.Prop(p) => p.body.uuid,
+        Entity.Custom(p) => p.body.uuid,
     }
 }
 
@@ -27112,6 +27461,7 @@ fn box_of(e: Entity) -> Aabb {
         Entity.Bolt(p) => p.body.bounding_box(),
         Entity.Omen(p) => p.body.bounding_box(),
         Entity.Prop(p) => p.body.bounding_box(),
+        Entity.Custom(p) => p.body.bounding_box(),
     }
 }
 
@@ -27155,6 +27505,7 @@ fn needs_opened(e: Entity, open: bool, end: bool) -> bool {
         Entity.Bolt(p) => p.body.portal_open != open or p.body.end_open != end,
         Entity.Omen(_) => false,
         Entity.Prop(p) => p.body.portal_open != open or p.body.end_open != end,
+        Entity.Custom(p) => p.body.portal_open != open or p.body.end_open != end,
     }
 }
 
@@ -27205,6 +27556,7 @@ fn push_in_place(e: mut Entity, x: f64, y: f64, z: f64) {
         Entity.Bolt(it) => it.body.push(x, y, z),
         Entity.Omen(it) => it.body.push(x, y, z),
         Entity.Prop(it) => it.body.push(x, y, z),
+        Entity.Custom(it) => it.body.push(x, y, z),
     }
 }
 
@@ -27231,6 +27583,7 @@ fn entered_of(e: Entity) -> u64 {
         Entity.Bolt(p) => p.body.entered,
         Entity.Omen(p) => p.body.entered,
         Entity.Prop(p) => p.body.entered,
+        Entity.Custom(p) => p.body.entered,
     }
 }
 
@@ -27336,6 +27689,11 @@ fn with_entered(e: own Entity, entered: u64) -> Entity {
             var x = p
             x.body.entered = entered
             return Entity.Prop(x)
+        },
+        Entity.Custom(p) => {
+            var x = p
+            x.body.entered = entered
+            return Entity.Custom(x)
         },
     }
 }

@@ -17,6 +17,13 @@ Toda noite, o commit mais recente da `main` cujos testes passaram é compilado p
 - Linux (ARM64): <https://calcitemc.com/download/archive/calcite-linux-arm64.tar.gz>
 - macOS (Apple Silicon): <https://calcitemc.com/download/archive/calcite-macos-arm64.tar.gz>
 
+As builds x86-64 acima precisam de um processador com AVX2 (x86-64-v3: Intel Haswell de 2013, AMD Excavator de 2015 e mais novos). Em um processador mais antigo, como um notebook Ivy Bridge, elas param na hora com uma instrução ilegal (illegal instruction). Nesse caso, use a build Legacy x86-64-v2:
+
+- Windows (x86-64, Legacy): <https://calcitemc.com/download/archive/calcite-windows-x64-v2.zip>
+- Linux (x86-64, Legacy): <https://calcitemc.com/download/archive/calcite-linux-x64-v2.tar.gz>
+
+No Linux, `grep -c avx2 /proc/cpuinfo` mostra `0` em um processador sem AVX2. O `update` e o `upgrade` de um servidor Legacy instalam só builds Legacy.
+
 Uma build nightly só passou nos testes do Calcite e mais nada, então faça backup do mundo antes de abrir com uma. Cada arquivo se descompacta em uma pasta, `calcite`, com o servidor, o `LICENSE`, o `NOTICE` e um readme curto. Inicie o servidor nessa pasta, ou copie-o para a pasta onde você quer os arquivos do servidor, e siga para [Iniciar](#start-it).
 
 A página de download também pode [configurar o servidor antes](/pt/download#setup). Escolha um preset, como survival com amigos ou um mundo superplano no criativo, mude o que quiser, liste os jogadores que podem entrar, e o arquivo já vem com `server.properties`, `whitelist.json`, `ops.json`, `calcite.properties` e um `server-icon.png`, descompactando em uma pasta com o nome do servidor. Tudo é montado no seu navegador.

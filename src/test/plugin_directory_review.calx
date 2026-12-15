@@ -5,7 +5,8 @@ import plugin.directory_review.{Decision, ReleaseVersion, Review, eligible}
 import plugin.directory_store.{DirectoryStore, ReleasePin, Staged}
 import server.i18n.{Locale}
 import std.bytes.{hex}
-import std.fs.{exists, list, read, remove_dir_all, remove_file, temp_dir, write}
+import std.env.{os}
+import std.fs.{exists, list, read, remove_dir_all, remove_file, set_mode, temp_dir, write}
 import std.hash.{sha256}
 import std.sqlite.{Database}
 import std.zip.{Writer}
@@ -97,6 +98,11 @@ fn exact(key: Review) -> ReleasePin {
     return ReleasePin.Exact(ReleaseVersion.parse(key.version.copy()) ?? panic("stored version"), key.sha256.copy())
 }
 
+// The uploads in `dir`'s staging/, beside the folder of staged listing images.
+fn staged_uploads(dir: String) -> usize {
+    return list("{dir}/staging")!.count(|n| n != "media")
+}
+
 fn served(store: DirectoryStore, key: Review, bytes: List<u8>) -> bool {
     let got = store.download(key.sha256)! else return false
     return got.release.matches(key) and got.release.decision == Decision.ManuallyApproved and got.bytes == bytes
@@ -128,7 +134,7 @@ fn publication() {
         Staged.Accepted(_) => false,
         Staged.Refused(_) => true,
     }
-    check(junk and list("{dir}/blobs")!.is_empty() and list("{dir}/staging")!.len() == 1, "nothing public yet")
+    check(junk and list("{dir}/blobs")!.is_empty() and staged_uploads(dir.copy()) == 1, "nothing public yet")
     store.close()!
 
     let reopened = DirectoryStore.open(dir)!
@@ -151,13 +157,32 @@ fn publication() {
     check(served(reopened, first, bytes), "download published bytes")
     check(reopened.download("../blobs/{digest}")! == none and reopened.download(digest.to_upper_root())! == none, "only canonical download paths")
     check(staged(reopened, bytes).decision == Decision.ManuallyApproved, "resubmission")
-    check(reopened.publish(digest, signer, NOW)! and list("{dir}/staging")!.is_empty(), "idempotent promotion")
+    check(reopened.publish(digest, signer, NOW)! and staged_uploads(dir.copy()) == 0, "idempotent promotion")
     let held = upload("sample", "2.0.0", "held")
     let pending = staged(reopened, held)
     unavailable(reopened, first, pending)
     check(not reopened.publish(pending.sha256, signer, NOW)! and reopened.lookup("sample")!!.matches(first), "pending replacement")
     check(reopened.decide(pending, Decision.Rejected, false, admin(), NOW)!, "reject")
+    check(not exists("{dir}/staging/{pending.sha256}.calcite") and staged_uploads(dir.copy()) == 0, "a rejected upload leaves no staged file")
     check(staged(reopened, held).decision == Decision.Rejected, "resubmitted rejection")
+    check(not exists("{dir}/staging/{pending.sha256}.calcite") and staged_uploads(dir.copy()) == 0, "resubmitting a rejection leaves no staged file")
+    // A rejection stands when its staged bytes can't be removed, outside Windows because
+    // staging/ can't be changed then, and staging the bytes again removes them, as it does bytes
+    // a stop left there.
+    let stuck_bytes = upload("sample", "2.0.1", "stuck")
+    let stuck = staged(reopened, stuck_bytes)
+    let stuck_path = "{dir}/staging/{stuck.sha256}.calcite"
+    let locked = os() != "windows"
+    if locked { set_mode("{dir}/staging", 0o555)! }
+    let rejected = match reopened.decide(stuck, Decision.Rejected, false, admin(), NOW) {
+        ok(done) => done,
+        err(e) => panic("a rejection whose staged bytes can't be removed: {e}"),
+    }
+    if locked { set_mode("{dir}/staging", 0o755)! }
+    check(rejected and reopened.review(stuck.sha256)!!.decision == Decision.Rejected, "a rejection stands when its staged bytes can't be removed")
+    if not exists(stuck_path.copy()) { write(stuck_path.copy(), stuck_bytes.copy())! }
+    check(staged(reopened, stuck_bytes).decision == Decision.Rejected, "rejected bytes staged again")
+    check(not exists(stuck_path) and staged_uploads(dir.copy()) == 0, "staging rejected bytes again removes them")
     check(not reopened.decide(pending, Decision.ManuallyApproved, false, admin(), NOW)! and not reopened.publish(pending.sha256, signer, NOW)!, "final rejection")
     check(reopened.lookup("sample")!!.matches(first), "rejected replacement")
     unavailable(reopened, first, pending)

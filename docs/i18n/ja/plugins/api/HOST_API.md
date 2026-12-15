@@ -35,6 +35,12 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 }
 ```
 
+構造体に列挙されていない部品は実行されません。タスクを予約するときにタスクの部品名を使うように、プラグインがほかの場所でその名前を使っていない限り、ビルドはその属性の位置で失敗します。
+
+```text
+`count` is an `@every` timer that no `@plugin` struct lists, so it never runs: add `count: Count` to the plugin's `@plugin` struct
+```
+
 [初めての Calx ネイティブプラグイン](../../docs/plugins/first-plugin.md)で、プラグインを 1 つビルドして読み込みます。
 
 ## コンテキストとスコープ {#contexts-and-scopes}
@@ -112,4 +118,6 @@ grant = ["net_http"]
 16. [生のパケットと Mod 入りクライアント](../../docs/plugins/raw-packets.md)
 17. [非同期 I/O](../../docs/plugins/async-io.md)
 18. [ネイティブプラグインのパッケージ化](../../docs/plugins/packaging.md)
-19. [ライブリロード](../../docs/plugins/reloading.md)
+19. [WASM プラグインのビルド](../../docs/plugins/wasm.md)
+20. [ライブリロード](../../docs/plugins/reloading.md)
+21. [権限と予算](../../docs/plugins/capabilities-and-budgets.md)

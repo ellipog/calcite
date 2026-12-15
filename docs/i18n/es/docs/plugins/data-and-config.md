@@ -102,7 +102,7 @@ Funcionan en una región y en la instancia global, y requieren `persistence`.
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
 | `data_read(owner, key, lifetime, name)` | El registro como un compuesto NBT, o bytes vacíos si no hay ninguno. | `bad_argument` para un dueño desconocido, o una clave `global` distinta de 0. `bad_handle` para una clave que no es un handle del tipo del dueño. `stale_handle` para un jugador o un mundo que el servidor no conoce, y para toda entidad y todo chunk. |
-| `data_write(owner, key, lifetime, name, nbt)` | Guarda el registro. | Como `data_read`, y `bad_argument` para un nombre vacío o de más de 256 bytes, un registro de más de 1 MiB o una duración desconocida. `bad_layout` si `nbt` no es un único compuesto NBT, o si uno guardado está anidado demasiado para guardarlo. `io_error` si el archivo guardado del dueño existe pero no se puede leer. |
+| `data_write(owner, key, lifetime, name, nbt)` | Guarda el registro. | Como `data_read`, y `bad_argument` para un nombre vacío o de más de 256 bytes, un registro de más de 1 MiB o una duración desconocida. `bad_layout` si `nbt` no es un único compuesto NBT, si al volver a escribirlo una clave o un texto pasaría de 65535 bytes o el registro de 1 MiB, o si uno guardado está anidado demasiado para guardarlo. `io_error` si el archivo guardado del dueño existe pero no se puede leer. |
 | `data_remove(owner, key, lifetime, name)` | Elimina el registro. | Como `data_read`, y `bad_argument` para una duración desconocida. `io_error` como en `data_write`. Desde la instancia global, `not_found` si no hay registro. En una región, eliminar un registro que no existe tiene éxito. |
 
 ## Configuración {#config}

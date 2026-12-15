@@ -35,6 +35,12 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 }
 ```
 
+A part the struct leaves out never runs. Unless the plugin names it somewhere else, as it names a task's part to schedule it, the build fails at its attribute:
+
+```text
+`count` is an `@every` timer that no `@plugin` struct lists, so it never runs: add `count: Count` to the plugin's `@plugin` struct
+```
+
 [Your first native Calx plugin](../../docs/plugins/first-plugin.md) builds and loads one.
 
 ## Contexts and scopes
@@ -112,4 +118,6 @@ The pages describe the current 1.0 schema, which can still take additions before
 16. [Raw packets and modded clients](../../docs/plugins/raw-packets.md)
 17. [Async I/O](../../docs/plugins/async-io.md)
 18. [Packaging a native plugin](../../docs/plugins/packaging.md)
-19. [Reloading](../../docs/plugins/reloading.md)
+19. [Building a WASM plugin](../../docs/plugins/wasm.md)
+20. [Reloading](../../docs/plugins/reloading.md)
+21. [Capabilities and budgets](../../docs/plugins/capabilities-and-budgets.md)

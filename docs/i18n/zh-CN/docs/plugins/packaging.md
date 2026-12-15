@@ -5,6 +5,12 @@ description: 用 Calx 原生库及其清单创建、检查和安装 .calcite 压
 
 # 打包原生插件
 
+## 通过 MCP 发布
+
+登录目录账号后签发创作者密钥。HTTP 客户端向 `POST /mcp` 发送 Bearer 令牌。若使用 stdio，运行 `calx build src/directory/agent.calx -o build/directory-agent`。提供完整的 MCP URL、密钥文件的绝对路径和专用可信包目录的绝对路径。除本机环回外，请使用 HTTPS。
+
+用 `create_project` 创建私有草稿，编辑或上传前用 `get_project` 读取当前修订号。用 `upload_release` 发送 Base64 归档，或用 stdio 的 `upload_file` 指定 `.calcite` 文件名。草稿不会保留插件 ID，也不会更改签名后的目录条目。
+
 在 `plugins/` 之外新建一个目录，放入已为 Linux x86-64 编译好的 Calx 插件（`libhello.so`）和对应的 UTF-8 清单 `plugin.toml`。下面是示例清单。打包自己的插件时，请保留原有的 ID、版本、API 版本、依赖项和能力声明。
 
 ```toml
@@ -101,7 +107,7 @@ Calcite 根据服务器的操作系统和 CPU 精确匹配路径。要在同一�
 
 停止服务器后，只将 `package.calcite` 复制到服务器目录下的 `plugins/hello.calcite`，不要解压。为免重复发现同一插件，请将相同 ID 的独立库文件、源码目录和旧版插件包放在 `plugins/` 之外。
 
-如果 Calcite 拒绝加载预编译库，请在 [calcite.properties](../guide/configuration.md) 中核对清单里的 ID。启用源码编译后，`trusted-source-plugins` 允许在本地使用 `--safe-only` 编译，但不允许加载预编译库，即使使用 `--dev` 也不例外。
+如果 Calcite 拒绝加载预编译库，请在 [calcite.properties](../guide/configuration.md) 中核对清单里的 ID。启用源码编译后，`trusted-source-plugins` 允许在本地使用 `--safe-only` 编译，但不允许加载预编译库，即使使用 `--dev` 也不例外。同时带有 `plugin.wasm` 的包，在 `wasm-plugins` 列出其 ID 时，可以改为运行它，无需信任。
 
 打开库文件时就可能执行原生代码。`trusted-plugins` 会授予插件请求的除 `session_op` 外的全部能力，且信任的是 ID，而非特定文件。只有确认该二进制文件可信时，才将其 ID 加入以逗号分隔的列表（列表为空时写作 `trusted-plugins=hello`）。每次替换文件后，请先验证新文件再重启。查看启动日志，确认 `hello` 使用原生运行时加载。
 

@@ -217,6 +217,146 @@ pub fn read_payload(kind: u8, bytes: List<u8>, at: mut usize, accounter: mut Acc
     }
 }
 
+/// A compound in network form, read a key at a time without building it, for a reader that only
+/// checks the keys, as a plugin event's payload is checked (CAL-2085). It fails wherever
+/// `read_any` fails, and in two places more, so that what it passes is never longer written
+/// again: a string with a zero byte in it, which Modified UTF-8 writes as `C0 80`, and a key it
+/// has more than once, which counts toward the quota each time.
+pub struct CompoundScan {
+    at: usize
+    accounter: Accounter
+}
+
+impl CompoundScan {
+    /// Starts at the beginning of `bytes`, which must hold a compound, counted against `quota`.
+    pub fn open(bytes: List<u8>, quota: i64) -> CompoundScan ! NbtError {
+        var scan = CompoundScan { at: 0, accounter: Accounter.with_quota(quota) }
+        let kind = try byte(bytes, mut scan.at)
+        if kind != 10 {
+            fail runtime("IOException", String("not a compound"))
+        }
+        try scan.accounter.push()
+        try scan.accounter.account(48)
+        return scan
+    }
+
+    /// Where the compound's next key is in `bytes`, from and to, with its value skipped, or none
+    /// past its end, which must be the end of `bytes`.
+    pub fn next(mut self, bytes: List<u8>) -> (usize, usize)? ! NbtError {
+        let kind = try byte(bytes, mut self.at)
+        if kind == 0 {
+            self.accounter.pop()
+            if self.at != bytes.len() {
+                fail runtime("IOException", String("trailing bytes"))
+            }
+            return none
+        }
+        let from = self.at + 2
+        let units = try skip_utf(bytes, mut self.at)
+        try self.accounter.account(28)
+        try self.accounter.account(2 * i64.wrap(units))
+        let to = self.at
+        try skip(kind, bytes, mut self.at, mut self.accounter)
+        try self.accounter.account(36)
+        return some((from, to))
+    }
+}
+
+// Moves `at` past a payload of type `kind` as `load` reads it, without building it, counting
+// what `load` counts and every key as new.
+fn skip(kind: u8, bytes: List<u8>, at: mut usize, accounter: mut Accounter) ! NbtError {
+    if kind == 0 {
+        try accounter.account(8)
+    } else if kind == 1 {
+        try accounter.account(9)
+        _ = try byte(bytes, mut at)
+    } else if kind == 2 {
+        try accounter.account(10)
+        _ = try short(bytes, mut at)
+    } else if kind == 3 or kind == 5 {
+        try accounter.account(12)
+        _ = try int(bytes, mut at)
+    } else if kind == 4 or kind == 6 {
+        try accounter.account(16)
+        _ = try long(bytes, mut at)
+    } else if kind == 7 or kind == 11 or kind == 12 {
+        let width: usize = if kind == 7 { 1 } else if kind == 11 { 4 } else { 8 }
+        try accounter.account(24)
+        let n = try int(bytes, mut at)
+        try accounter.account(i64.wrap(width) * i64(n))
+        let count = usize.wrap(n)
+        if (bytes.len() - at) / width < count {
+            fail eof()
+        }
+        at += count * width
+    } else if kind == 8 {
+        try accounter.account(36)
+        let units = try skip_utf(bytes, mut at)
+        try accounter.account(2 * i64.wrap(units))
+    } else if kind == 9 {
+        try accounter.push()
+        try accounter.account(36)
+        let each = try byte(bytes, mut at)
+        let count = try int(bytes, mut at)
+        if count < 0 {
+            fail runtime("NbtFormatException", "ListTag length cannot be negative: {count}")
+        }
+        if each == 0 and count > 0 {
+            fail runtime("NbtFormatException", String("Missing type on ListTag"))
+        }
+        try accounter.account(4 * i64(count))
+        for _ in 0..usize.wrap(count) {
+            try skip(each, bytes, mut at, mut accounter)
+        }
+        accounter.pop()
+    } else if kind == 10 {
+        try accounter.push()
+        try accounter.account(48)
+        loop {
+            let inner = try byte(bytes, mut at)
+            if inner == 0 {
+                break
+            }
+            let units = try skip_utf(bytes, mut at)
+            try accounter.account(28)
+            try accounter.account(2 * i64.wrap(units))
+            try skip(inner, bytes, mut at, mut accounter)
+            try accounter.account(36)
+        }
+        accounter.pop()
+    } else {
+        fail runtime("IOException", "Invalid tag id: {i8.wrap(kind)}")
+    }
+}
+
+// Moves `at` past a string as `utf` reads it, without decoding it: the UTF-16 units it holds,
+// one for each of its characters' forms. Fails where `utf` does, and on a zero byte.
+fn skip_utf(bytes: List<u8>, at: mut usize) -> usize ! NbtError {
+    let n = usize(try short(bytes, mut at))
+    if bytes.len() - at < n {
+        fail eof()
+    }
+    let to = at + n
+    var i = at
+    var units = 0usize
+    while i < to {
+        let b = u32(bytes[i])
+        let width: usize = if b != 0 and b < 0x80 { 1 } else if b >> 5 == 0x6 { 2 } else if b >> 4 == 0xE { 3 } else { 0 }
+        if width == 0 or to - i < width {
+            fail runtime("UTFDataFormatException", String("malformed input"))
+        }
+        for k in 1..width {
+            if bytes[i + k] & 0xC0 != 0x80 {
+                fail runtime("UTFDataFormatException", String("malformed input"))
+            }
+        }
+        i += width
+        units += 1
+    }
+    at = to
+    return units
+}
+
 // A payload of type `kind`, as that type's `TagType.load` reads it.
 fn load(kind: u8, bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> Tag ! NbtError {
     if kind == 0 {

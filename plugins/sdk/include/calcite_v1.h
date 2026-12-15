@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 153u
+#define CALCITE_V1_FN_COUNT 162u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -59,7 +59,7 @@ extern "C" {
 #define CALCITE_V1_STATUS_WRONG_SCOPE (-5)
 /* The function isn't valid at this point: it's only valid while the plugin loads, before the world
  * does, and the load has finished; or it changes something and the call only reads, as `mob_ai`'s
- * `sense` does.
+ * `sense` does; or it hands a provider's call on outside that call, or a second time in one.
  */
 #define CALCITE_V1_STATUS_WRONG_PHASE (-6)
 /* The plugin wasn't granted the capability the function needs. */
@@ -96,8 +96,8 @@ extern "C" {
 #define CALCITE_V1_STATUS_PENDING (-18)
 /* The host failed in a way the plugin can't fix. The host logs the details. */
 #define CALCITE_V1_STATUS_INTERNAL (-19)
-/* The service a `service_call` reached panicked, trapped, ran past its own budget or answered over
- * 1 MiB. Nothing it did stands.
+/* The service a `service_call` reached, or the provider `provider_call_next` reached, panicked,
+ * trapped, ran past its own budget or answered over 1 MiB. Nothing it did stands.
  */
 #define CALCITE_V1_STATUS_SERVICE_FAILED (-20)
 
@@ -117,6 +117,7 @@ extern "C" {
 #define CALCITE_V1_FEATURE_MODDED_CLIENTS 8u
 #define CALCITE_V1_FEATURE_SERVICES 9u
 #define CALCITE_V1_FEATURE_PLUGIN_EVENTS 10u
+#define CALCITE_V1_FEATURE_MANAGEMENT_RPC 11u
 
 #define CALCITE_V1_CAP_EVENTS 0u
 #define CALCITE_V1_CAP_COMMANDS 1u
@@ -137,6 +138,7 @@ extern "C" {
 #define CALCITE_V1_CAP_AUTH 16u
 #define CALCITE_V1_CAP_MODDED_CLIENTS 17u
 #define CALCITE_V1_CAP_SESSION_OP 18u
+#define CALCITE_V1_CAP_MANAGEMENT_RPC 19u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -154,6 +156,7 @@ extern "C" {
 #define CALCITE_V1_HANDLE_SUBSCRIPTION 14u
 #define CALCITE_V1_HANDLE_PROVIDER 15u
 #define CALCITE_V1_HANDLE_COMMAND 16u
+#define CALCITE_V1_HANDLE_RPC_METHOD 17u
 
 #define CALCITE_V1_LOG_LEVEL_TRACE 0u
 #define CALCITE_V1_LOG_LEVEL_DEBUG 1u
@@ -202,6 +205,9 @@ extern "C" {
 #define CALCITE_V1_BLOCK_UPDATE_KNOWN_SHAPE 16u
 #define CALCITE_V1_BLOCK_UPDATE_SUPPRESS_DROPS 32u
 #define CALCITE_V1_BLOCK_UPDATE_MOVE_BY_PISTON 64u
+#define CALCITE_V1_BLOCK_UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE 128u
+#define CALCITE_V1_BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS 256u
+#define CALCITE_V1_BLOCK_UPDATE_SKIP_ON_PLACE 512u
 #define CALCITE_V1_PRIORITY_EARLY 0u
 #define CALCITE_V1_PRIORITY_NORMAL 1u
 #define CALCITE_V1_PRIORITY_LATE 2u
@@ -263,6 +269,26 @@ extern "C" {
 #define CALCITE_V1_CALL_KIND_PACKET 7u
 #define CALCITE_V1_CALL_KIND_CONFIG_TASK 8u
 #define CALCITE_V1_CALL_KIND_RELOAD 9u
+#define CALCITE_V1_CALL_KIND_RPC 10u
+#define CALCITE_V1_CALL_KIND_CALLBACK 11u
+#define CALCITE_V1_BLOCK_CALLBACK_NEIGHBOR 1u
+#define CALCITE_V1_BLOCK_CALLBACK_TICK 2u
+#define CALCITE_V1_BLOCK_CALLBACK_RANDOM_TICK 4u
+#define CALCITE_V1_BLOCK_CALLBACK_USE 8u
+#define CALCITE_V1_BLOCK_CALLBACK_BREAK 16u
+#define CALCITE_V1_BLOCK_CALLBACK_PLACE 32u
+#define CALCITE_V1_ENTITY_CALLBACK_TICK 1u
+#define CALCITE_V1_ENTITY_CALLBACK_PHYSICS 2u
+#define CALCITE_V1_ENTITY_CALLBACK_COLLIDE 4u
+#define CALCITE_V1_ENTITY_CALLBACK_INTERACT 8u
+#define CALCITE_V1_ENTITY_CALLBACK_HURT 16u
+#define CALCITE_V1_GOAL_SELECTOR_GOALS 0u
+#define CALCITE_V1_GOAL_SELECTOR_TARGETS 1u
+#define CALCITE_V1_GOAL_PHASE_CAN_USE 0u
+#define CALCITE_V1_GOAL_PHASE_CAN_CONTINUE 1u
+#define CALCITE_V1_GOAL_PHASE_START 2u
+#define CALCITE_V1_GOAL_PHASE_STOP 3u
+#define CALCITE_V1_GOAL_PHASE_TICK 4u
 #define CALCITE_V1_MOVE_CAUSE_WALK 0u
 #define CALCITE_V1_MOVE_CAUSE_TELEPORT 1u
 #define CALCITE_V1_MOVE_CAUSE_VEHICLE 2u
@@ -302,6 +328,45 @@ extern "C" {
 #define CALCITE_V1_WORLDGEN_STAGE_CARVERS 4u
 #define CALCITE_V1_WORLDGEN_STAGE_FEATURES 5u
 #define CALCITE_V1_WORLDGEN_STAGE_INITIAL_MOBS 6u
+#define CALCITE_V1_PATH_TYPE_BLOCKED 0u
+#define CALCITE_V1_PATH_TYPE_OPEN 1u
+#define CALCITE_V1_PATH_TYPE_WALKABLE 2u
+#define CALCITE_V1_PATH_TYPE_WALKABLE_DOOR 3u
+#define CALCITE_V1_PATH_TYPE_DROP_DOWN 4u
+#define CALCITE_V1_PATH_TYPE_POWDER_SNOW 5u
+#define CALCITE_V1_PATH_TYPE_ON_TOP_OF_POWDER_SNOW 6u
+#define CALCITE_V1_PATH_TYPE_FENCE 7u
+#define CALCITE_V1_PATH_TYPE_LAVA 8u
+#define CALCITE_V1_PATH_TYPE_WATER 9u
+#define CALCITE_V1_PATH_TYPE_WATER_BORDER 10u
+#define CALCITE_V1_PATH_TYPE_RAIL 11u
+#define CALCITE_V1_PATH_TYPE_UNPASSABLE_RAIL 12u
+#define CALCITE_V1_PATH_TYPE_FIRE_IN_NEIGHBOR 13u
+#define CALCITE_V1_PATH_TYPE_FIRE 14u
+#define CALCITE_V1_PATH_TYPE_DAMAGING_IN_NEIGHBOR 15u
+#define CALCITE_V1_PATH_TYPE_DAMAGING 16u
+#define CALCITE_V1_PATH_TYPE_DOOR_OPEN 17u
+#define CALCITE_V1_PATH_TYPE_DOOR_WOOD_CLOSED 18u
+#define CALCITE_V1_PATH_TYPE_DOOR_IRON_CLOSED 19u
+#define CALCITE_V1_PATH_TYPE_BREACH 20u
+#define CALCITE_V1_PATH_TYPE_LEAVES 21u
+#define CALCITE_V1_PATH_TYPE_STICKY 22u
+#define CALCITE_V1_PATH_TYPE_AVOID_IN_AIR 23u
+#define CALCITE_V1_PATH_TYPE_DAMAGE_CAUTIOUS 24u
+#define CALCITE_V1_PATH_TYPE_ON_TOP_OF_DROP_DOWN 25u
+#define CALCITE_V1_PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER 26u
+#define CALCITE_V1_HIT_COOLDOWN_IGNORE 0u
+#define CALCITE_V1_HIT_COOLDOWN_EXCESS 1u
+#define CALCITE_V1_HIT_COOLDOWN_FULL 2u
+#define CALCITE_V1_KNOCKBACK_KIND_HURT 0u
+#define CALCITE_V1_KNOCKBACK_KIND_ATTACK 1u
+#define CALCITE_V1_KNOCKBACK_KIND_SWEEP 2u
+#define CALCITE_V1_KNOCKBACK_KIND_SHIELD 3u
+#define CALCITE_V1_KNOCKBACK_KIND_PROJECTILE 4u
+#define CALCITE_V1_KNOCKBACK_KIND_EXPLOSION 5u
+#define CALCITE_V1_BLOCK_RULE_ACTION_VANILLA 0u
+#define CALCITE_V1_BLOCK_RULE_ACTION_KEEP 1u
+#define CALCITE_V1_BLOCK_RULE_ACTION_SET 2u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -367,6 +432,7 @@ extern "C" {
 #define CALCITE_V1_PROVIDER_MOB_AI 2u
 #define CALCITE_V1_PROVIDER_MOB_AI_OP_SENSE 0u
 #define CALCITE_V1_PROVIDER_MOB_AI_OP_ACT 1u
+#define CALCITE_V1_PROVIDER_MOB_AI_OP_GOAL 2u
 #define CALCITE_V1_PROVIDER_PATHFINDING 3u
 #define CALCITE_V1_PROVIDER_PATHFINDING_OP_FIND_PATH 0u
 #define CALCITE_V1_PROVIDER_PATHFINDING_OP_NODE_COST 1u
@@ -376,6 +442,8 @@ extern "C" {
 #define CALCITE_V1_PROVIDER_COMBAT 5u
 #define CALCITE_V1_PROVIDER_COMBAT_OP_DAMAGE 0u
 #define CALCITE_V1_PROVIDER_COMBAT_OP_ATTACK_STRENGTH 1u
+#define CALCITE_V1_PROVIDER_COMBAT_OP_INVULNERABILITY 2u
+#define CALCITE_V1_PROVIDER_COMBAT_OP_KNOCKBACK 3u
 #define CALCITE_V1_PROVIDER_PHYSICS 6u
 #define CALCITE_V1_PROVIDER_PHYSICS_OP_MOVE 0u
 #define CALCITE_V1_PROVIDER_BLOCK_RULES 7u
@@ -572,6 +640,296 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Abilities, flags) == 0, "CalciteV1Abi
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Abilities, fly_speed) == 4, "CalciteV1Abilities.fly_speed is at 4");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Abilities, walk_speed) == 8, "CalciteV1Abilities.walk_speed is at 8");
 
+/* A custom block's `tick` or `random_tick` callback, after the 4-byte callback bit. */
+typedef struct CalciteV1BlockTickCall {
+    uint64_t world;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t state;
+} CalciteV1BlockTickCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockTickCall) == 24, "CalciteV1BlockTickCall is 24 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockTickCall, world) == 0, "CalciteV1BlockTickCall.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockTickCall, x) == 8, "CalciteV1BlockTickCall.x is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockTickCall, y) == 12, "CalciteV1BlockTickCall.y is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockTickCall, z) == 16, "CalciteV1BlockTickCall.z is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockTickCall, state) == 20, "CalciteV1BlockTickCall.state is at 20");
+
+/* A custom block's `neighbor` callback, after the 4-byte callback bit. */
+typedef struct CalciteV1BlockNeighborCall {
+    uint64_t world;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t state;
+    uint64_t source;
+    uint32_t moved;
+    uint32_t orientation;
+} CalciteV1BlockNeighborCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockNeighborCall) == 40, "CalciteV1BlockNeighborCall is 40 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, world) == 0, "CalciteV1BlockNeighborCall.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, x) == 8, "CalciteV1BlockNeighborCall.x is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, y) == 12, "CalciteV1BlockNeighborCall.y is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, z) == 16, "CalciteV1BlockNeighborCall.z is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, state) == 20, "CalciteV1BlockNeighborCall.state is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, source) == 24, "CalciteV1BlockNeighborCall.source is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, moved) == 32, "CalciteV1BlockNeighborCall.moved is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, orientation) == 36, "CalciteV1BlockNeighborCall.orientation is at 36");
+
+/* A custom block's `use` callback, after the 4-byte callback bit. */
+typedef struct CalciteV1BlockUseCall {
+    uint64_t world;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t state;
+    uint64_t player;
+    uint32_t hand;
+    uint32_t face;
+    uint32_t flags;
+    uint32_t reserved;
+    double hit_x;
+    double hit_y;
+    double hit_z;
+} CalciteV1BlockUseCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockUseCall) == 72, "CalciteV1BlockUseCall is 72 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, world) == 0, "CalciteV1BlockUseCall.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, x) == 8, "CalciteV1BlockUseCall.x is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, y) == 12, "CalciteV1BlockUseCall.y is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, z) == 16, "CalciteV1BlockUseCall.z is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, state) == 20, "CalciteV1BlockUseCall.state is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, player) == 24, "CalciteV1BlockUseCall.player is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, hand) == 32, "CalciteV1BlockUseCall.hand is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, face) == 36, "CalciteV1BlockUseCall.face is at 36");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, flags) == 40, "CalciteV1BlockUseCall.flags is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, reserved) == 44, "CalciteV1BlockUseCall.reserved is at 44");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, hit_x) == 48, "CalciteV1BlockUseCall.hit_x is at 48");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, hit_y) == 56, "CalciteV1BlockUseCall.hit_y is at 56");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, hit_z) == 64, "CalciteV1BlockUseCall.hit_z is at 64");
+
+/* A custom block's `break` callback, after the 4-byte callback bit. */
+typedef struct CalciteV1BlockBreakCall {
+    uint64_t world;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t state;
+    uint64_t player;
+} CalciteV1BlockBreakCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockBreakCall) == 32, "CalciteV1BlockBreakCall is 32 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockBreakCall, world) == 0, "CalciteV1BlockBreakCall.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockBreakCall, x) == 8, "CalciteV1BlockBreakCall.x is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockBreakCall, y) == 12, "CalciteV1BlockBreakCall.y is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockBreakCall, z) == 16, "CalciteV1BlockBreakCall.z is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockBreakCall, state) == 20, "CalciteV1BlockBreakCall.state is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockBreakCall, player) == 24, "CalciteV1BlockBreakCall.player is at 24");
+
+/* A custom block's `place` callback, after the 4-byte callback bit. */
+typedef struct CalciteV1BlockPlaceCall {
+    uint64_t world;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t state;
+    uint32_t old;
+    uint32_t moved;
+} CalciteV1BlockPlaceCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockPlaceCall) == 32, "CalciteV1BlockPlaceCall is 32 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPlaceCall, world) == 0, "CalciteV1BlockPlaceCall.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPlaceCall, x) == 8, "CalciteV1BlockPlaceCall.x is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPlaceCall, y) == 12, "CalciteV1BlockPlaceCall.y is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPlaceCall, z) == 16, "CalciteV1BlockPlaceCall.z is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPlaceCall, state) == 20, "CalciteV1BlockPlaceCall.state is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPlaceCall, old) == 24, "CalciteV1BlockPlaceCall.old is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPlaceCall, moved) == 28, "CalciteV1BlockPlaceCall.moved is at 28");
+
+/* A custom entity's `tick` callback, after the 4-byte callback bit. */
+typedef struct CalciteV1EntityTickCall {
+    uint64_t entity;
+    uint64_t world;
+    double x;
+    double y;
+    double z;
+    uint32_t ticks;
+    uint32_t reserved;
+} CalciteV1EntityTickCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1EntityTickCall) == 48, "CalciteV1EntityTickCall is 48 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityTickCall, entity) == 0, "CalciteV1EntityTickCall.entity is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityTickCall, world) == 8, "CalciteV1EntityTickCall.world is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityTickCall, x) == 16, "CalciteV1EntityTickCall.x is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityTickCall, y) == 24, "CalciteV1EntityTickCall.y is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityTickCall, z) == 32, "CalciteV1EntityTickCall.z is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityTickCall, ticks) == 40, "CalciteV1EntityTickCall.ticks is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityTickCall, reserved) == 44, "CalciteV1EntityTickCall.reserved is at 44");
+
+/* A custom entity's `interact` callback, after the 4-byte callback bit. */
+typedef struct CalciteV1EntityInteractCall {
+    uint64_t entity;
+    uint64_t world;
+    uint64_t player;
+    uint32_t hand;
+    uint32_t flags;
+    double x;
+    double y;
+    double z;
+} CalciteV1EntityInteractCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1EntityInteractCall) == 56, "CalciteV1EntityInteractCall is 56 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, entity) == 0, "CalciteV1EntityInteractCall.entity is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, world) == 8, "CalciteV1EntityInteractCall.world is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, player) == 16, "CalciteV1EntityInteractCall.player is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, hand) == 24, "CalciteV1EntityInteractCall.hand is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, flags) == 28, "CalciteV1EntityInteractCall.flags is at 28");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, x) == 32, "CalciteV1EntityInteractCall.x is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, y) == 40, "CalciteV1EntityInteractCall.y is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, z) == 48, "CalciteV1EntityInteractCall.z is at 48");
+
+/* A custom entity's `physics` callback, after the 4-byte callback bit. Not called yet. */
+typedef struct CalciteV1EntityPhysicsCall {
+    uint64_t entity;
+    uint64_t world;
+    double x;
+    double y;
+    double z;
+    double vx;
+    double vy;
+    double vz;
+    uint32_t flags;
+    uint32_t reserved;
+} CalciteV1EntityPhysicsCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1EntityPhysicsCall) == 72, "CalciteV1EntityPhysicsCall is 72 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, entity) == 0, "CalciteV1EntityPhysicsCall.entity is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, world) == 8, "CalciteV1EntityPhysicsCall.world is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, x) == 16, "CalciteV1EntityPhysicsCall.x is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, y) == 24, "CalciteV1EntityPhysicsCall.y is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, z) == 32, "CalciteV1EntityPhysicsCall.z is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, vx) == 40, "CalciteV1EntityPhysicsCall.vx is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, vy) == 48, "CalciteV1EntityPhysicsCall.vy is at 48");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, vz) == 56, "CalciteV1EntityPhysicsCall.vz is at 56");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, flags) == 64, "CalciteV1EntityPhysicsCall.flags is at 64");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, reserved) == 68, "CalciteV1EntityPhysicsCall.reserved is at 68");
+
+/* A custom entity's `collide` callback, after the 4-byte callback bit. Not called yet. */
+typedef struct CalciteV1EntityCollideCall {
+    uint64_t entity;
+    uint64_t world;
+    uint64_t other;
+    uint64_t other_kind;
+} CalciteV1EntityCollideCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1EntityCollideCall) == 32, "CalciteV1EntityCollideCall is 32 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityCollideCall, entity) == 0, "CalciteV1EntityCollideCall.entity is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityCollideCall, world) == 8, "CalciteV1EntityCollideCall.world is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityCollideCall, other) == 16, "CalciteV1EntityCollideCall.other is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityCollideCall, other_kind) == 24, "CalciteV1EntityCollideCall.other_kind is at 24");
+
+/* A custom entity's `hurt` callback, after the 4-byte callback bit. Not called yet. */
+typedef struct CalciteV1EntityHurtCall {
+    uint64_t entity;
+    uint64_t world;
+    uint64_t damage_type;
+    uint64_t attacker;
+    float amount;
+    uint32_t reserved;
+} CalciteV1EntityHurtCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1EntityHurtCall) == 40, "CalciteV1EntityHurtCall is 40 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, entity) == 0, "CalciteV1EntityHurtCall.entity is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, world) == 8, "CalciteV1EntityHurtCall.world is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, damage_type) == 16, "CalciteV1EntityHurtCall.damage_type is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, attacker) == 24, "CalciteV1EntityHurtCall.attacker is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, amount) == 32, "CalciteV1EntityHurtCall.amount is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, reserved) == 36, "CalciteV1EntityHurtCall.reserved is at 36");
+
+/* What a hit's damage came from, as `combat` ops get it. */
+typedef struct CalciteV1DamageSource {
+    uint64_t damage_type;
+    uint64_t attacker;
+    uint64_t direct;
+    double x;
+    double y;
+    double z;
+    uint32_t flags;
+    uint32_t reserved;
+} CalciteV1DamageSource;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1DamageSource) == 56, "CalciteV1DamageSource is 56 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageSource, damage_type) == 0, "CalciteV1DamageSource.damage_type is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageSource, attacker) == 8, "CalciteV1DamageSource.attacker is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageSource, direct) == 16, "CalciteV1DamageSource.direct is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageSource, x) == 24, "CalciteV1DamageSource.x is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageSource, y) == 32, "CalciteV1DamageSource.y is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageSource, z) == 40, "CalciteV1DamageSource.z is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageSource, flags) == 48, "CalciteV1DamageSource.flags is at 48");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageSource, reserved) == 52, "CalciteV1DamageSource.reserved is at 52");
+
+/* What `combat`'s `damage` op works from: vanilla's inputs to its armor, Resistance, protection
+ * and witch reductions, with what vanilla draws for them already drawn.
+ */
+typedef struct CalciteV1DamageIn {
+    float amount;
+    float armor;
+    float toughness;
+    float armor_share;
+    float protection;
+    int32_t resistance;
+    uint32_t flags;
+} CalciteV1DamageIn;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1DamageIn) == 28, "CalciteV1DamageIn is 28 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageIn, amount) == 0, "CalciteV1DamageIn.amount is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageIn, armor) == 4, "CalciteV1DamageIn.armor is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageIn, toughness) == 8, "CalciteV1DamageIn.toughness is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageIn, armor_share) == 12, "CalciteV1DamageIn.armor_share is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageIn, protection) == 16, "CalciteV1DamageIn.protection is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageIn, resistance) == 20, "CalciteV1DamageIn.resistance is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DamageIn, flags) == 24, "CalciteV1DamageIn.flags is at 24");
+
+/* What `combat`'s `invulnerability` op works from: a hit and its victim's damage cooldown. */
+typedef struct CalciteV1CooldownIn {
+    float amount;
+    float last_hurt;
+    int32_t cooldown;
+} CalciteV1CooldownIn;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1CooldownIn) == 12, "CalciteV1CooldownIn is 12 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1CooldownIn, amount) == 0, "CalciteV1CooldownIn.amount is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1CooldownIn, last_hurt) == 4, "CalciteV1CooldownIn.last_hurt is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1CooldownIn, cooldown) == 8, "CalciteV1CooldownIn.cooldown is at 8");
+
+/* What `combat`'s `invulnerability` op answers. */
+typedef struct CalciteV1CooldownOut {
+    uint32_t outcome;
+    int32_t cooldown;
+} CalciteV1CooldownOut;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1CooldownOut) == 8, "CalciteV1CooldownOut is 8 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1CooldownOut, outcome) == 0, "CalciteV1CooldownOut.outcome is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1CooldownOut, cooldown) == 4, "CalciteV1CooldownOut.cooldown is at 4");
+
+/* What `combat`'s `knockback` op works from: vanilla's inputs to its push, with the way vanilla
+ * draws for it already drawn.
+ */
+typedef struct CalciteV1KnockbackIn {
+    double strength;
+    double resistance;
+    double x;
+    double y;
+    double z;
+    uint32_t kind;
+    uint32_t flags;
+} CalciteV1KnockbackIn;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1KnockbackIn) == 48, "CalciteV1KnockbackIn is 48 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, strength) == 0, "CalciteV1KnockbackIn.strength is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, resistance) == 8, "CalciteV1KnockbackIn.resistance is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, x) == 16, "CalciteV1KnockbackIn.x is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, y) == 24, "CalciteV1KnockbackIn.y is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, z) == 32, "CalciteV1KnockbackIn.z is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, kind) == 40, "CalciteV1KnockbackIn.kind is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, flags) == 44, "CalciteV1KnockbackIn.flags is at 44");
+
+/* What `block_rules`' `neighbor_changed` op answers. */
+typedef struct CalciteV1BlockRuleAnswer {
+    uint32_t action;
+    uint32_t state;
+} CalciteV1BlockRuleAnswer;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockRuleAnswer) == 8, "CalciteV1BlockRuleAnswer is 8 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockRuleAnswer, action) == 0, "CalciteV1BlockRuleAnswer.action is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockRuleAnswer, state) == 4, "CalciteV1BlockRuleAnswer.state is at 4");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -662,7 +1020,7 @@ typedef struct CalciteHostV1 {
     int32_t (*event_cancelled)(void* host, uint64_t ctx);
     int32_t (*event_set_field)(void* host, uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
     int32_t (*event_define)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* schema_ptr, size_t schema_len, uint32_t* out);
-    int32_t (*event_fire)(void* host, uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len);
+    int32_t (*event_fire)(void* host, uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*command_register)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*command_reply)(void* host, uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint32_t failure);
     int32_t (*command_run_console)(void* host, uint64_t ctx, const uint8_t* line_ptr, size_t line_len);
@@ -736,6 +1094,15 @@ typedef struct CalciteHostV1 {
     int32_t (*mob_set_target)(void* host, uint64_t ctx, uint64_t entity, uint64_t target);
     int32_t (*mob_attack)(void* host, uint64_t ctx, uint64_t entity, uint64_t target);
     int32_t (*entity_remove_effect)(void* host, uint64_t ctx, uint64_t entity, uint64_t effect);
+    int32_t (*goal_remove)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, const uint8_t* goal_ptr, size_t goal_len, int32_t priority);
+    int32_t (*goal_move)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, const uint8_t* goal_ptr, size_t goal_len, int32_t priority, int32_t to);
+    int32_t (*goal_add)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, int32_t priority, uint32_t flags, uint32_t every_tick, uint64_t* out);
+    int32_t (*event_lookup)(void* host, uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, uint32_t* out);
+    int32_t (*rpc_register)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* description_ptr, size_t description_len, uint64_t* out);
+    int32_t (*path_malus_set)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t path_type, float malus);
+    int32_t (*path_block_type_set)(void* host, uint64_t ctx, uint32_t state, uint32_t path_type);
+    int32_t (*packet_intercept_for)(void* host, uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
+    int32_t (*provider_claim_ops)(void* host, uint64_t ctx, uint64_t provider, uint32_t ops);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -843,36 +1210,45 @@ CALCITE_V1_IMPORT("player_connection") int32_t calcite_v1_player_connection(uint
 CALCITE_V1_IMPORT("player_transfer") int32_t calcite_v1_player_transfer(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len, uint32_t port);
 /* An entity's position, motion, health and flags. Players are served everywhere. Mobs are served
  * in `mob_ai` calls: the acting mob as it is now, others as they were when the tick's `sense`
- * calls began. A mob's handle outside them returns `unsupported`. (ID 40)
+ * calls began; and in `combat` calls, as the `combat` provider says. A mob's handle outside those
+ * returns `unsupported`. (ID 40)
  */
 CALCITE_V1_IMPORT("entity_snapshot") int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
-/* Spawns an entity, as `/summon` does. (ID 41) */
+/* Spawns an entity, as `/summon` does, once the call returns. It takes its ID and UUID in the
+ * call, in the order `/summon` would, and an ender dragon's parts take the next ones; a mount or
+ * rider `/summon` adds with it, such as a spider jockey's, takes its own after the call's other
+ * spawns. Only in a command's call: elsewhere it returns `wrong_phase`. Returns `out_of_region`
+ * for another world or a position outside the calling region, `wrong_scope` in a global command's
+ * call, and `denied` for a type that can't be summoned or, on peaceful, one `/summon` refuses
+ * there. A call that faults spawns nothing. (ID 41)
+ */
 CALCITE_V1_IMPORT("entity_spawn") int32_t calcite_v1_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
 /* Removes an entity without killing it, dropping nothing. (ID 42) */
 CALCITE_V1_IMPORT("entity_remove") int32_t calcite_v1_entity_remove(uint64_t ctx, uint64_t entity);
 /* Asks to teleport an entity, handed over at the barrier when it leaves the region. (ID 43) */
 CALCITE_V1_IMPORT("entity_teleport") int32_t calcite_v1_entity_teleport(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len);
-/* Sets an entity's velocity. Served in `mob_ai`'s `act` for the acting mob, applied with its other
- * orders before it moves. Returns `wrong_phase` in `sense`, `denied` for another entity and
- * `unsupported` elsewhere. (ID 44)
+/* Sets an entity's velocity. Served in `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`,
+ * for the acting mob, applied with its other orders before it moves. Returns `wrong_phase` in
+ * `sense`, `can_use` and `can_continue`, `denied` for another entity and `unsupported` elsewhere.
+ * (ID 44)
  */
 CALCITE_V1_IMPORT("entity_set_velocity") int32_t calcite_v1_entity_set_velocity(uint64_t ctx, uint64_t entity, const uint8_t* velocity_ptr, size_t velocity_len);
 /* Damages an entity, running vanilla's damage rules and any combat provider. Served in `mob_ai`'s
  * `act` for the acting mob, applied as the call returns, as `/damage` deals it. No player is
  * credited with the damage, so an attacker that is a player, or a tame animal or horse with an
  * owner, returns `bad_argument`. A mob a player hurt in the last 100 ticks still counts as that
- * player's kill, as with `/damage` in vanilla. Returns `wrong_phase` in `sense`, `denied` for
- * another entity and `unsupported` elsewhere. (ID 45)
+ * player's kill, as with `/damage` in vanilla. Returns `wrong_phase` in `sense` and in `goal`,
+ * `denied` for another entity and `unsupported` elsewhere. (ID 45)
  */
 CALCITE_V1_IMPORT("entity_damage") int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, uint64_t source, uint64_t attacker);
 /* Heals a living entity, capped at its maximum health. Served in `mob_ai`'s `act` for the acting
- * mob, applied as the call returns. Returns `wrong_phase` in `sense`, `denied` for another entity
- * and `unsupported` elsewhere. (ID 46)
+ * mob, applied as the call returns. Returns `wrong_phase` in `sense` and in `goal`, `denied` for
+ * another entity and `unsupported` elsewhere. (ID 46)
  */
 CALCITE_V1_IMPORT("entity_heal") int32_t calcite_v1_entity_heal(uint64_t ctx, uint64_t entity, float amount);
 /* Gives a living entity a mob effect. Served in `mob_ai`'s `act` for the acting mob, applied as
- * the call returns, as `/effect give` gives it. Returns `wrong_phase` in `sense`, `denied` for
- * another entity and `unsupported` elsewhere. (ID 47)
+ * the call returns, as `/effect give` gives it. Returns `wrong_phase` in `sense` and in `goal`,
+ * `denied` for another entity and `unsupported` elsewhere. (ID 47)
  */
 CALCITE_V1_IMPORT("entity_add_effect") int32_t calcite_v1_entity_add_effect(uint64_t ctx, uint64_t entity, uint64_t effect, int32_t duration, int32_t amplifier, uint32_t flags);
 /* An entity's full NBT, as `/data get entity` shows it. (ID 48) */
@@ -880,8 +1256,9 @@ CALCITE_V1_IMPORT("entity_nbt_read") int32_t calcite_v1_entity_nbt_read(uint64_t
 /* Merges NBT into an entity, as `/data merge entity` does. (ID 49) */
 CALCITE_V1_IMPORT("entity_nbt_merge") int32_t calcite_v1_entity_nbt_merge(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
 /* Snapshots of every entity whose position is in a box, in one call. Served in `mob_ai` calls:
- * players first, then mobs in tick order, as they were when the tick's `sense` calls began.
- * Elsewhere it returns `unsupported`. (ID 50)
+ * players first, then mobs in tick order, as they were before any entity moved this tick, when the
+ * `sense` calls began; and in `combat` calls, as the `combat` provider says. Elsewhere it returns
+ * `unsupported`. (ID 50)
  */
 CALCITE_V1_IMPORT("entities_in_box") int32_t calcite_v1_entities_in_box(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
 /* A loaded world by its dimension's ID. (ID 51) */
@@ -892,36 +1269,50 @@ CALCITE_V1_IMPORT("world_name") int32_t calcite_v1_world_name(uint64_t ctx, uint
 CALCITE_V1_IMPORT("world_create") int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
 /* Unloads a world the plugin created, moving its players to the overworld's spawn first. (ID 54) */
 CALCITE_V1_IMPORT("world_unload") int32_t calcite_v1_world_unload(uint64_t ctx, uint64_t world, uint32_t save);
-/* The top of a column by one of vanilla's heightmaps. Served in `mob_ai` calls, from the world as
- * it is while the call runs, as `block_get` reads it. A chunk keeps four heightmaps, so
- * `world_surface_wg` and `ocean_floor_wg`, which only a generating chunk has, return
- * `bad_argument`. Returns `out_of_region` for another world or a column outside the calling
- * region, `not_found` where the column's chunk isn't fully loaded, and `unsupported` outside
- * `mob_ai`. (ID 55)
+/* The top of a column by one of vanilla's heightmaps, from the world as it is while the call runs,
+ * as `block_get` reads it. A chunk keeps four heightmaps, so `world_surface_wg` and
+ * `ocean_floor_wg`, which only a generating chunk has, return `bad_argument`. Returns
+ * `out_of_region` for another world or a column outside the calling region, `not_found` where the
+ * column's chunk isn't fully loaded, and `wrong_phase` in a permission provider's call. (ID 55)
  */
 CALCITE_V1_IMPORT("world_top_y") int32_t calcite_v1_world_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
 /* Plays a sound to the players in range, as vanilla does. (ID 56) */
 CALCITE_V1_IMPORT("world_play_sound") int32_t calcite_v1_world_play_sound(uint64_t ctx, uint64_t world, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
 /* Shows particles to the players in range, as `/particle` does. (ID 57) */
 CALCITE_V1_IMPORT("world_particles") int32_t calcite_v1_world_particles(uint64_t ctx, uint64_t world, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
-/* The block state at a position. Served in `mob_ai` calls, from the world as it is while the call
- * runs: in `sense` as it is before any entity moves this tick, and in `act` as it is when the
- * mob's turn begins, with what the turns before it changed. Above and below the world it's
+/* The block state at a position, from the world as it is while the call runs. In `mob_ai`'s
+ * `sense` that's as it is before any entity moves this tick, in `act` as it is when the mob's turn
+ * begins, with what the turns before it changed, in `goal` as it is at that point of the mob's
+ * turn, and in `combat` as it is at the hit. What `block_set` and `blocks_write` set isn't there
+ * yet: it's set when the step that made the call ends. Above and below the world it's
  * `minecraft:void_air`, as in vanilla. Returns `out_of_region` for another world or a position
- * outside the calling region, `not_found` where its chunk isn't fully loaded, and `unsupported`
- * outside `mob_ai`. (ID 58)
+ * outside the calling region, `not_found` where its chunk isn't fully loaded, and `wrong_phase` in
+ * a permission provider's call. (ID 58)
  */
 CALCITE_V1_IMPORT("block_get") int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
-/* Sets the block state at a position, as vanilla's `setBlock` does. (ID 59) */
+/* Sets the block state at a position, as vanilla's `setBlock` does with `flags`, when the step
+ * that made the call ends, and only if the call succeeds: one that returns an error, faults or
+ * runs out of time sets nothing. A step's calls set their blocks in the order they made them, so
+ * neither the call nor the handlers after it in the step read them back. Returns `out_of_region`
+ * for another world or a position outside the calling region, `bad_argument` for a position above
+ * or below the world, a state that isn't one or an unknown flag, `not_found` where its chunk isn't
+ * fully loaded, `budget_exceeded` past 32,768 blocks in one call, its services' included, and
+ * `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call or a permission provider's call. (ID
+ * 59)
+ */
 CALCITE_V1_IMPORT("block_set") int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
-/* Every block state in a box, in one call. Served in `mob_ai` calls, each block as `block_get`
- * reads it. A box holds at most 4,096 blocks, such as a 16 by 16 by 16 cube; a bigger one, or one
- * with a side the wrong way round, returns `bad_argument`. Returns `out_of_region` for another
- * world or where a chunk the box is in is outside the calling region, `not_found`, with nothing
- * read, where one isn't fully loaded, and `unsupported` outside `mob_ai`. (ID 60)
+/* Every block state in a box, in one call, each block as `block_get` reads it. A box holds at most
+ * 4,096 blocks, such as a 16 by 16 by 16 cube; a bigger one, or one with a side the wrong way
+ * round, returns `bad_argument`. Returns `out_of_region` for another world or where a chunk the
+ * box is in is outside the calling region, `not_found`, with nothing read, where one isn't fully
+ * loaded, and `wrong_phase` in a permission provider's call. (ID 60)
  */
 CALCITE_V1_IMPORT("blocks_read") int32_t calcite_v1_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
-/* Sets every block state in a box, in one call. (ID 61) */
+/* Sets every block state in a box, in one call, each as `block_set` sets it, in Y, then Z, then X
+ * order. A box holds at most 4,096 blocks, as `blocks_read` reads; a bigger one, one with a side
+ * the wrong way round, or states that aren't 4 bytes a block return `bad_argument`. Any refusal
+ * `block_set` gives a block refuses the whole box, and nothing is set. (ID 61)
+ */
 CALCITE_V1_IMPORT("blocks_write") int32_t calcite_v1_blocks_write(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t flags);
 /* A block entity's NBT, as `/data get block` shows it. (ID 62) */
 CALCITE_V1_IMPORT("block_entity_nbt_read") int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
@@ -965,15 +1356,31 @@ CALCITE_V1_IMPORT("event_subscribe") int32_t calcite_v1_event_subscribe(uint64_t
 CALCITE_V1_IMPORT("event_cancel") int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
 /* Whether the current event is cancelled so far. (ID 76) */
 CALCITE_V1_IMPORT("event_cancelled") int32_t calcite_v1_event_cancelled(uint64_t ctx);
-/* Changes one of the current event's mutable fields, which later handlers see. Returns `denied` in
- * an `observe` handler, or for a field that can't be changed any more, such as a `block_break`'s
- * `drops` once some have spawned. (ID 77)
+/* Changes one of the current event's mutable fields, which later handlers see, and for a plugin
+ * event its firer too. Returns `denied` in an `observe` handler, for a plugin event's read-only
+ * field, or for a field that can't be changed any more, such as a `block_break`'s `drops` once
+ * some have spawned. For a plugin event, returns `not_found` for a field its schema doesn't name
+ * and `bad_argument` for a value whose NBT tag differs from the field's. (ID 77)
  */
 CALCITE_V1_IMPORT("event_set_field") int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
-/* Defines a plugin event other plugins can subscribe to. (ID 78) */
+/* Defines a plugin event other plugins can subscribe to. An event keeps its ID across the plugin's
+ * live reloads: a new version that defines it again may add fields, and one that drops a field or
+ * changes a field's type or whether it's mutable isn't reloaded. Returns `bad_argument` for a bad
+ * name or schema, `conflict` for a name the plugin already defined in this load and
+ * `budget_exceeded` past 256 events a plugin defined in this run. (ID 78)
+ */
 CALCITE_V1_IMPORT("event_define") int32_t calcite_v1_event_define(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* schema_ptr, size_t schema_len, uint32_t* out);
-/* Fires a plugin event the plugin defined, running its subscribers in this scope. (ID 79) */
-CALCITE_V1_IMPORT("event_fire") int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len);
+/* Fires a plugin event the plugin defined, running its subscribers in this scope before it
+ * returns, in the order and with the cancelling built-in events have. Each handler runs as a
+ * service call does: capped at the firer's time left, at most 4 calls deep counting service calls
+ * and fires, and kept only if the firer's call succeeds. A handler refused for time, or whose
+ * plugin is in the chain already, is skipped. Returns `denied` for another plugin's event and in a
+ * `mob_ai` call, `on_unload` or a permission provider's call, `not_found` for an unknown one,
+ * `bad_argument` for a payload without exactly the schema's fields, by name, each once and in its
+ * shortest form, or with a raw zero byte in a string, whether or not anyone subscribes, and
+ * `wrong_phase` in `on_load`. The fields' types aren't checked. (ID 79)
+ */
+CALCITE_V1_IMPORT("event_fire") int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap);
 /* Registers a command tree. The host sends it to clients inside vanilla's tree, filtered by
  * permission, so it completes and checks arguments as vanilla's do. (ID 80)
  */
@@ -1033,10 +1440,13 @@ CALCITE_V1_IMPORT("block_states_register") int32_t calcite_v1_block_states_regis
 /* Claims a game system for a target, to wrap or replace it. (ID 99) */
 CALCITE_V1_IMPORT("provider_claim") int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint64_t* out);
 /* Runs the next provider in the chain for the current operation: another plugin's wrap, a
- * replacement, or vanilla's. (ID 100)
+ * replacement, or vanilla's. Once per operation, and in a `combat` op only where
+ * `provider_call_vanilla` hasn't run. (ID 100)
  */
 CALCITE_V1_IMPORT("provider_call_next") int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
-/* Runs vanilla's implementation of the current operation, skipping the rest of the chain. (ID 101) */
+/* Runs vanilla's implementation of the current operation, skipping the rest of the chain. Once per
+ * operation, and in a `combat` op only where `provider_call_next` hasn't run. (ID 101)
+ */
 CALCITE_V1_IMPORT("provider_call_vanilla") int32_t calcite_v1_provider_call_vanilla(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
 /* The chunk and stage this worldgen invocation works on. (ID 102) */
 CALCITE_V1_IMPORT("worldgen_stage") int32_t calcite_v1_worldgen_stage(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1084,13 +1494,20 @@ CALCITE_V1_IMPORT("async_send") int32_t calcite_v1_async_send(uint64_t ctx, uint
 CALCITE_V1_IMPORT("async_result") int32_t calcite_v1_async_result(uint64_t ctx, uint64_t op, uint8_t* out_ptr, size_t out_cap);
 /* Cancels an operation, or closes a socket. (ID 121) */
 CALCITE_V1_IMPORT("async_cancel") int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
-/* Intercepts a packet type. Its packets arrive as `packet` calls in a net context. (ID 122) */
+/* Intercepts a packet type a client sends or is sent. Its packets arrive as `packet` calls in a
+ * net context. Returns `unsupported` in login, and `denied` for the packets Calcite keeps to
+ * itself. (ID 122)
+ */
 CALCITE_V1_IMPORT("packet_intercept") int32_t calcite_v1_packet_intercept(uint64_t ctx, uint32_t state, uint32_t direction, uint32_t packet, uint32_t priority, uint64_t* out);
 /* The intercepted packet's body, without its length and ID. (ID 123) */
 CALCITE_V1_IMPORT("packet_read") int32_t calcite_v1_packet_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
-/* Replaces the intercepted packet's body. (ID 124) */
+/* Replaces the intercepted packet's body. For a packet the server sends, returns `denied` where
+ * its client answers by places in its lists, and `bad_argument` for a body over 1 MiB. (ID 124)
+ */
 CALCITE_V1_IMPORT("packet_replace") int32_t calcite_v1_packet_replace(uint64_t ctx, const uint8_t* data_ptr, size_t data_len);
-/* Drops the intercepted packet. (ID 125) */
+/* Drops the intercepted packet. Returns `denied` for the handshake, and for a packet the server
+ * sends whose content Calcite keeps for the connection or waits on the client to answer. (ID 125)
+ */
 CALCITE_V1_IMPORT("packet_cancel") int32_t calcite_v1_packet_cancel(uint64_t ctx);
 /* Sends a packet the plugin built to a connection. (ID 126) */
 CALCITE_V1_IMPORT("packet_send") int32_t calcite_v1_packet_send(uint64_t ctx, uint64_t connection, uint32_t state, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
@@ -1170,48 +1587,139 @@ CALCITE_V1_IMPORT("player_abilities") int32_t calcite_v1_player_abilities(uint64
  * 146)
  */
 CALCITE_V1_IMPORT("player_set_abilities") int32_t calcite_v1_player_set_abilities(uint64_t ctx, uint64_t player, const uint8_t* abilities_ptr, size_t abilities_len);
-/* Orders the acting mob in `mob_ai`'s `act` to walk to a point, as a goal's `moveTo` does: its
- * navigation finds the path and moves it. Returns `wrong_phase` in `sense` and `denied` elsewhere
- * or for another mob. (ID 147)
+/* Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to walk to a
+ * point, as a goal's `moveTo` does: its navigation finds the path and moves it. Returns
+ * `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another
+ * mob. (ID 147)
  */
 CALCITE_V1_IMPORT("mob_navigate") int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len, double speed);
-/* Orders the acting mob in `mob_ai`'s `act` to drop its path. Returns `wrong_phase` in `sense` and
- * `denied` elsewhere or for another mob. (ID 148)
+/* Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to drop its
+ * path. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or
+ * for another mob. (ID 148)
  */
 CALCITE_V1_IMPORT("mob_stop") int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
-/* Orders the acting mob in `mob_ai`'s `act` to turn its head toward a point at its usual speed.
- * Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob. (ID 149)
+/* Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to turn its
+ * head toward a point at its usual speed. Returns `wrong_phase` in `sense`, `can_use` and
+ * `can_continue`, and `denied` elsewhere or for another mob. (ID 149)
  */
 CALCITE_V1_IMPORT("mob_look_at") int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len);
-/* Orders the acting mob in `mob_ai`'s `act` to take up a target, as a target goal does, or to drop
- * the one it has. A target it can't attack leaves it with none: a dead entity, a player in
- * creative or spectator mode, a ghast, one an iron golem won't attack, or a tame mob's owner. A
- * mob with an owner takes up only what a tame wolf would for its owner: not its owner, a creeper,
- * a ghast, a tame wolf with the same owner, any other tame animal or tamed horse, or a player its
- * owner can't harm, and no player while its owner is offline. A target it may not take still
- * returns `ok`, and leaves it with no target. A creeper ordered to take a goat keeps the target it
- * had, as in vanilla. Returns `wrong_phase` in `sense` and `denied` elsewhere or for another mob.
- * (ID 150)
+/* Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to take up a
+ * target, as a target goal does, or to drop the one it has. A target it can't attack leaves it
+ * with none: a dead entity, a player in creative or spectator mode, a ghast, one an iron golem
+ * won't attack, or a tame mob's owner. A mob with an owner takes up only what a tame wolf would
+ * for its owner: not its owner, a creeper, a ghast, a tame wolf with the same owner, any other
+ * tame animal or tamed horse, or a player its owner can't harm, and no player while its owner is
+ * offline. A target it may not take still returns `ok`, and leaves it with no target. A creeper
+ * ordered to take a goat keeps the target it had, as in vanilla. Returns `wrong_phase` in `sense`,
+ * `can_use` and `can_continue`, and `denied` elsewhere or for another mob. (ID 150)
  */
 CALCITE_V1_IMPORT("mob_set_target") int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target);
-/* Orders the acting mob in `mob_ai`'s `act` to hit an entity, as a melee goal does: when it
- * thinks, if the entity is within its reach and in its sight, it swings and deals its attack. An
- * entity `mob_set_target` would leave it without, such as a dead one or a player in creative mode,
- * isn't hit, nor is one out of reach or sight, and the call still returns `ok`. Nothing paces the
- * hits, so the plugin sets the cooldown. A mob with an owner hits only what `mob_set_target` would
- * let it take up, and a tame wolf whose type a plugin claims gives its owner nothing for what it
- * deals. A mob with an attack damage but no melee attack in vanilla, such as a guardian, an
- * evoker, an illusioner, a witch, a wither, a parrot or a rabbit, strikes for that damage, and a
- * slime or magma cube for its size; a creeper swings and deals nothing. Returns `unsupported` for
- * a mob whose type has no attack damage, such as a cow or a horse, and for a tiny slime, which
- * hurts nothing, `wrong_phase` in `sense` and `denied` elsewhere or for another mob. (ID 151)
+/* Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to hit an
+ * entity, as a melee goal does: when it thinks, if the entity is within its reach and in its
+ * sight, it swings and deals its attack. An entity `mob_set_target` would leave it without, such
+ * as a dead one or a player in creative mode, isn't hit, nor is one out of reach or sight, and the
+ * call still returns `ok`. Nothing paces the hits, so the plugin sets the cooldown. A mob with an
+ * owner hits only what `mob_set_target` would let it take up, and a tame wolf whose type a plugin
+ * claims gives its owner nothing for what it deals. A mob with an attack damage but no melee
+ * attack in vanilla, such as a guardian, an evoker, an illusioner, a witch, a wither, a parrot or
+ * a rabbit, strikes for that damage, and a slime or magma cube for its size; a creeper swings and
+ * deals nothing. Returns `unsupported` for a mob whose type has no attack damage, such as a cow or
+ * a horse, and for a tiny slime, which hurts nothing, `wrong_phase` in `sense`, `can_use` and
+ * `can_continue`, and `denied` elsewhere or for another mob. (ID 151)
  */
 CALCITE_V1_IMPORT("mob_attack") int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
 /* Takes a mob effect off a living entity. Served in `mob_ai`'s `act` for the acting mob, applied
- * as the call returns. Returns `wrong_phase` in `sense`, `denied` for another entity and
- * `unsupported` elsewhere. (ID 152)
+ * as the call returns. Returns `wrong_phase` in `sense` and in `goal`, `denied` for another entity
+ * and `unsupported` elsewhere. (ID 152)
  */
 CALCITE_V1_IMPORT("entity_remove_effect") int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t effect);
+/* Takes a goal out of a goal-driven mob type's goals or target goals, by its vanilla class name,
+ * in every mob of the type: those made from now on, and those already loaded from the next tick.
+ * The goal keeps its place but never starts, and one running stops at the mob's next full goal
+ * tick through its own `stop`. A name no vanilla goal has returns `not_found`. A name the type
+ * doesn't add, or adds only in some states, such as `BreakDoorGoal`, which a zombie adds only when
+ * it can break doors, is accepted and applies wherever the type adds it, including later, as a
+ * weapon or difficulty changes. An edit of a goal that an earlier edit of this plugin or another
+ * enabled plugin already covers, at the same priority or with either at -1, returns `conflict`.
+ * When the plugin is disabled, its mobs get the goal back at the next tick. A brain-driven type,
+ * such as a villager, and a type that isn't a mob return `unsupported`. (ID 153)
+ */
+CALCITE_V1_IMPORT("goal_remove") int32_t calcite_v1_goal_remove(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, const uint8_t* goal_ptr, size_t goal_len, int32_t priority);
+/* Gives a goal of a goal-driven mob type's goals or target goals another priority, by its vanilla
+ * class name, in every mob of the type, as `goal_remove` applies. The goal keeps its place in the
+ * order the type adds its goals, which is the order the selector asks them in, so moving it onto a
+ * priority another goal holds puts it before or after that goal as the type added them. As in
+ * vanilla, a goal only takes the controls of a running goal with a greater priority number, so
+ * goals of equal priority don't replace each other. Names, conflicts and the result of a disable
+ * are as for `goal_remove`. (ID 154)
+ */
+CALCITE_V1_IMPORT("goal_move") int32_t calcite_v1_goal_move(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, const uint8_t* goal_ptr, size_t goal_len, int32_t priority, int32_t to);
+/* Adds a goal of the plugin's own to a goal-driven mob type's goals or target goals, after those
+ * the type adds, in every mob of the type, as `goal_remove` applies. Its selector runs it through
+ * `mob_ai`'s `goal` op, with the returned handle as the target; no `mob_ai` claim is needed. Goals
+ * that several plugins add to one type come in load order. A type with a plugin goal ticks on the
+ * server's thread only, never on worker threads, which costs a server with many of its mobs some
+ * tick time. Removing or moving goals doesn't. When the plugin is disabled, the goal is taken out
+ * of its mobs at the next tick without a `stop` call; a mob it was running in drops its path and
+ * target where the goal held those controls. A brain-driven type, such as a villager, and a type
+ * that isn't a mob return `unsupported`. (ID 155)
+ */
+CALCITE_V1_IMPORT("goal_add") int32_t calcite_v1_goal_add(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, int32_t priority, uint32_t flags, uint32_t every_tick, uint64_t* out);
+/* Finds another plugin's event by its name, to subscribe to with `event_subscribe`. The plugin
+ * that defines it loads first where the caller depends on it, hard or soft. Returns `not_found`
+ * where that plugin isn't loaded or defines no such event. (ID 156)
+ */
+CALCITE_V1_IMPORT("event_lookup") int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, uint32_t* out);
+/* Registers a method on the management server's JSON-RPC API as `plugin:<id>/<name>`, `<id>` being
+ * this plugin's ID. Its calls arrive as `rpc` calls in the global scope, on the server's thread on
+ * the budget for clients, as a player's command does, and are recorded for `--replay` with the
+ * requests. `rpc.discover` doesn't list it; `calcite:plugins` lists each plugin's methods with
+ * their descriptions. The method is gone once the plugin is disabled or unloaded, and a live
+ * reload's new version registers its own. (ID 157)
+ */
+CALCITE_V1_IMPORT("rpc_register") int32_t calcite_v1_rpc_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* description_ptr, size_t description_len, uint64_t* out);
+/* Sets a mob type's malus for a path type, vanilla's `setPathfindingMalus`, in every mob of the
+ * type: those made from now on, and those already loaded from the next tick. The malus holds over
+ * the type's own and over any change the mob's goals or navigation make to it later, such as a
+ * wolf's water malus while it follows its owner. -1 keeps the mob's paths out of blocks of that
+ * type, 0 makes them cost nothing extra, and a greater value adds that much to each step into one.
+ * As in vanilla, a place a mob may stand in starts as `blocked` and takes each type in the mob's
+ * box whose malus is at least as great, so with a `blocked` malus over 0, places whose types cost
+ * less stay `blocked`. A mob keeps a path it has already found until it looks for another. No path
+ * search calls the plugin, so searches still run on worker threads. A second malus for the same
+ * type and path type, from this plugin or another enabled one, returns `conflict`. When the plugin
+ * is disabled, its mobs go back to their type's own maluses at the next tick. A type that isn't a
+ * mob returns `unsupported`, as do the mannequin and the ender dragon, which no path search moves.
+ * (ID 158)
+ */
+CALCITE_V1_IMPORT("path_malus_set") int32_t calcite_v1_path_malus_set(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t path_type, float malus);
+/* Gives a block state, a custom block's included, the path type pathfinding gives it in place of
+ * the one its block and the world's `pathfinding` block tags give it, for every mob, from the next
+ * tick. A mob keeps a path it has already found until it looks for another. The blocks around it
+ * take their types from it as in vanilla, so the open blocks beside a state given `damaging` are
+ * `damaging_in_neighbor`. Only the types a block can have of itself are taken: `blocked`, `open`,
+ * `drop_down`, `powder_snow`, `fence`, `lava`, `water`, `rail`, `fire`, `damaging`, `door_open`,
+ * `door_wood_closed`, `door_iron_closed`, `leaves`, `sticky`, `avoid_in_air` and
+ * `damage_cautious`. Another type, or a state no block has, returns `bad_argument`. A second type
+ * for the same state, from this plugin or another enabled one, returns `conflict`. When the plugin
+ * is disabled, the states go back to their own types at the next tick. (ID 159)
+ */
+CALCITE_V1_IMPORT("path_block_type_set") int32_t calcite_v1_path_block_type_set(uint64_t ctx, uint32_t state, uint32_t path_type);
+/* Turns one of the plugin's clientbound interceptions on or off for one connection, or for every
+ * connection, those that connect later too, which also clears what was set for single connections.
+ * A clientbound interception starts on for every connection. Called while loading, only for every
+ * connection, it sets how the interception starts. In a net call it applies to the packets sent
+ * after the call returns, and elsewhere from the start of the next tick. Returns `bad_handle` for
+ * a subscription that isn't one of the plugin's clientbound interceptions or a key that isn't a
+ * connection handle, and `stale_handle` for a connection that has gone. (ID 160)
+ */
+CALCITE_V1_IMPORT("packet_intercept_for") int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
+/* Limits one of this plugin's `combat` or `block_rules` claims to some of the provider's ops. Its
+ * plugin isn't called for the others, which run the rest of the chain as if it weren't there.
+ * Without it a claim covers every op. Another provider's claim returns `unsupported`, and one that
+ * isn't this plugin's returns `stale_handle`. (ID 161)
+ */
+CALCITE_V1_IMPORT("provider_claim_ops") int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t ops);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

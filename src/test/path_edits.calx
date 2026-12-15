@@ -1,0 +1,297 @@
+/// Tests of plugins' path edits (CAL-2138), without a plugin: a block state given another path type,
+/// a custom block's, as the evaluator reads it and the blocks around it follow, typed as danger,
+/// water and a door; a mob type's maluses pinned over what its kind and goals set, and over what an
+/// amphibious mob's evaluator sets for its search; and every edit undone back to vanilla's path
+/// types and maluses byte for byte.
+module test.path_edits
+
+import nbt.snbt.{parse}
+import plugin.abi_v1.{REGISTRY_BLOCK, STATUS_OK}
+import plugin.registries.{PluginRegistries}
+import random.legacy.{LegacyRandom}
+import registry.builtin.{builtin_entries}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry, Tag}
+import resources.identifier.{Identifier}
+import world.chunk.{AIR_STATE, BlockStates}
+import world.collision.{Aabb, CollisionBlocks}
+import world.entity_facts.{PATH_DAMAGING, PATH_DAMAGING_IN_NEIGHBOR, PATH_DOOR_WOOD_CLOSED, PATH_LAVA, PATH_OPEN, PATH_TYPE_COUNT, PATH_WALKABLE, PATH_WATER, PATH_WATER_BORDER, path_block_tag_blocks, path_block_tag_names, path_fluid_tag_fluids, path_fluid_tag_names}
+import world.living.{LivingFacts}
+import world.mob.{DROWNED, Mob, STRIDER, ZOMBIE}
+import world.movement.{MovementStates}
+import world.navigation.{Navigation}
+import world.path_finder.{Path, Seeker, find_path}
+import world.paths.{PathStates, PathTable, PathTypeCache}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+fn same(got: String, want: str, what: str) {
+    if got != String(want) {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+// The block facts, from the built-in block and fluid registries (5 and 2), with the tags
+// `getPathTypeFromState` reads and `#entity_floatable`, as vanilla's data has them, and a custom
+// block, `testmod:goo`, made as short grass is: the facts and the goo's state.
+fn facts() -> (Facts, u32) {
+    var blocks = Registry.new(full("block"), false)
+    for e in builtin_entries(5) {
+        blocks.add(full(e), none)
+    }
+    let names = path_block_tag_names()
+    let held = path_block_tag_blocks()
+    for i in 0..names.len() {
+        blocks.tags.push(Tag { name: full(names[i].copy()), values: held[i].copy() })
+    }
+    var fluids = Registry.new(full("fluid"), false)
+    for e in builtin_entries(2) {
+        fluids.add(full(e), none)
+    }
+    let fluid_names = path_fluid_tag_names()
+    let fluid_held = path_fluid_tag_fluids()
+    for i in 0..fluid_names.len() {
+        fluids.tags.push(Tag { name: full(fluid_names[i].copy()), values: fluid_held[i].copy() })
+    }
+    fluids.tags.push(Tag { name: full("entity_floatable"), values: [1] })
+    let vanilla = match Facts.new(blocks, fluids, BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+    let first = vanilla.table.len()
+    var plugins = PluginRegistries.of(Registries { synced: [], builtin: builtin_registries() }, first)
+    var bytes = List<u8>()
+    parse(String("\{template: \"minecraft:short_grass\"\}"))!.write_any(mut bytes)!
+    let (status, _) = plugins.register(7, "testmod", REGISTRY_BLOCK, String("goo"), bytes)
+    assert(status == STATUS_OK, "register the goo")
+    plugins.freeze()
+    let codec = plugins.states_codec(vanilla.codec)
+    let f = plugins.world_facts(vanilla, codec, plugins.states_table(vanilla.table, codec))
+    return (f, first)
+}
+
+fn default_of(f: Facts, name: str) -> u32 {
+    let b = f.block_named(String(name)) else panic("no block {name}")
+    return f.default_state(b)
+}
+
+// The entity type `name`'s ID.
+fn kind_of(name: str) -> u32 {
+    let kinds = builtin_entries(7)
+    for i in 0..kinds.len() {
+        if kinds[i] == String(name) {
+            return u32.wrap(i)
+        }
+    }
+    panic("no entity type {name}")
+}
+
+// A mob of the kind `species`, of the entity type `name`, made with the path edits `table`.
+fn made(f: Facts, table: PathTable, species: i32, name: str) -> Mob {
+    var lf = LivingFacts.new(f)
+    lf.take_path_edits(table)
+    return Mob.made(lf, MobFacts.vanilla(4, [1], [2]), species, kind_of(name), 7, 155, 0.5, 1.0, 0.5)
+}
+
+// The maluses' bits, so 0.0 and -0.0 differ.
+fn bits(maluses: List<f32>) -> List<u32> {
+    var out = List<u32>()
+    for m in maluses {
+        out.push(m.to_bits())
+    }
+    return out
+}
+
+// A level of grass below y 0 and air above, but for the blocks set.
+struct Level {
+    set: List<(i32, i32, i32, u32)>
+    grass: u32
+}
+
+impl CollisionBlocks for Level {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        for (bx, by, bz, s) in self.set {
+            if bx == x and by == y and bz == z {
+                return some(s)
+            }
+        }
+        return some(if y < 0 { self.grass } else { AIR_STATE })
+    }
+}
+
+// A zombie's size of mob standing at x, y, z with the maluses `maluses`.
+fn seeker(x: f64, y: f64, z: f64, maluses: own List<f32>) -> Seeker {
+    let half = f64(0.6f32) / 2.0
+    let bounds = Aabb { min_x: x - half, min_y: y, min_z: z - half, max_x: x + half, max_y: y + f64(1.95f32), max_z: z + half }
+    return Seeker { x: x, y: y, z: z, bounds: bounds, width: 0.6f32, height: 1.95f32, on_ground: true, maluses: maluses, can_float: true }
+}
+
+// The path's nodes, as x,y,z each.
+fn nodes_of(p: Path) -> String {
+    var out = String("")
+    for n in p.nodes {
+        if not out.is_empty() {
+            out.push_str(" ")
+        }
+        out.push_str("{n.x},{n.y},{n.z}")
+    }
+    return out
+}
+
+fn search(f: Facts, p: PathStates, level: Level, mob: own Seeker, target: (i32, i32, i32)) -> Path {
+    var cache = PathTypeCache.new()
+    var random = LegacyRandom.new(0)
+    let found = find_path(p, MovementStates.new(f), f, level, mut cache, mut random, mob, -64, [target], 16.0f32, 1, 256, 1.0f32) else panic("no path")
+    return found
+}
+
+// Whether the path goes through x, y, z.
+fn through(p: Path, x: i32, y: i32, z: i32) -> bool {
+    for n in p.nodes {
+        if n.x == x and n.y == y and n.z == z {
+            return true
+        }
+    }
+    return false
+}
+
+const STRAIGHT: str = "0,0,0 1,0,0 2,0,0 3,0,0 4,0,0 5,0,0"
+
+// The goo, open as short grass is, on a zombie's straight way; given other types, the zombie keeps
+// out of it as danger, the blocks beside it border it as water, and as a wooden door only a mob
+// that opens doors goes through it. Each set of types undone gives back vanilla's tables byte for
+// byte, and a second set starts from vanilla's, not the first's.
+fn typed_blocks(f: Facts, goo: u32, grass: u32) {
+    let plain = PathStates.new(f)
+    let zombie = Navigation.new(35.0).costs()
+    assert(plain.of(goo) == PATH_OPEN, "the goo is open, as short grass is")
+    let level = Level { set: [(3, 0, 0, goo)], grass: grass }
+    same(nodes_of(search(f, plain, level, seeker(0.5, 0.0, 0.5, zombie.copy()), (6, 0, 0))), STRAIGHT, "straight through the goo")
+
+    let danger = plain.with_types([(goo, PATH_DAMAGING)])
+    assert(danger.of(goo) == PATH_DAMAGING and plain.of(goo) == PATH_OPEN, "the goo damaging, and in the vanilla types still open")
+    var cache = PathTypeCache.new()
+    assert(danger.at(level, mut cache, -64, 3, 0, 0) == PATH_DAMAGING, "the goo, damaging")
+    assert(danger.at(level, mut cache, -64, 3, 0, 1) == PATH_DAMAGING_IN_NEIGHBOR, "beside the damaging goo")
+    let round = search(f, danger, level, seeker(0.5, 0.0, 0.5, zombie.copy()), (6, 0, 0))
+    assert(round.reached and not through(round, 3, 0, 0), "the zombie went through the damaging goo: {nodes_of(round)}")
+
+    let wet = plain.with_types([(goo, PATH_WATER)])
+    cache = PathTypeCache.new()
+    assert(wet.at(level, mut cache, -64, 3, 0, 0) == PATH_WATER, "the goo, water")
+    assert(wet.at(level, mut cache, -64, 3, 0, 1) == PATH_WATER_BORDER, "beside the goo as water")
+
+    let door = plain.with_types([(goo, PATH_DOOR_WOOD_CLOSED)])
+    var opener = seeker(0.5, 0.0, 0.5, zombie.copy())
+    opener.can_open_doors = true
+    same(nodes_of(search(f, door, level, opener, (6, 0, 0))), STRAIGHT, "through the goo as a door it opens")
+    let shut = search(f, door, level, seeker(0.5, 0.0, 0.5, zombie.copy()), (6, 0, 0))
+    assert(not through(shut, 3, 0, 0), "the zombie went through the goo as a door it can't open: {nodes_of(shut)}")
+
+    let vanilla = plain.tables_for_test()
+    for p in [danger.copy(), wet.copy(), door.copy()] {
+        assert(p.with_types([]).tables_for_test() == vanilla, "a set of types undone")
+    }
+    let again = danger.with_types([(grass, PATH_WATER)])
+    assert(again.of(goo) == PATH_OPEN and again.of(grass) == PATH_WATER, "a second set of types on the first")
+    assert(again.with_types([]).tables_for_test() == vanilla, "a second set of types undone")
+}
+
+// A zombie's water and walking maluses pinned: what its decisions read, over its own, which stay
+// as its kind set them and as a goal sets them after; a strider's lava over its kind's 0; other
+// types' as their own; and the pins dropped, its maluses as a zombie's made with none.
+fn pinned_maluses(f: Facts) {
+    let plain = made(f, PathTable(), ZOMBIE, "zombie").live_navigation()
+    assert(bits(plain.costs()) == bits(plain.maluses), "no pins, its own")
+    var table = PathTable()
+    table.maluses.insert(ZOMBIE, [(PATH_WATER, -1.0f32), (PATH_WALKABLE, 3.0f32)])
+    table.maluses.insert(STRIDER, [(PATH_LAVA, -1.0f32)])
+    var zombie = made(f, table.copy(), ZOMBIE, "zombie")
+    let nav = zombie.live_navigation()
+    assert(bits(nav.maluses) == bits(plain.maluses), "pins left its own maluses")
+    let costs = nav.costs()
+    let vanilla = plain.costs()
+    for t in 0..PATH_TYPE_COUNT {
+        let want = if t == usize(PATH_WATER) { -1.0f32 } else if t == usize(PATH_WALKABLE) { 3.0f32 } else { vanilla[t] }
+        assert(costs[t].to_bits() == want.to_bits() and nav.cost(u8.wrap(t)).to_bits() == want.to_bits(), "the zombie's pinned malus of path type {t}")
+    }
+    // As `FollowOwnerGoal` sets its mob's water malus while it runs.
+    var following = nav.copy()
+    following.maluses[usize(PATH_WATER)] = 0.0f32
+    assert(following.cost(PATH_WATER) == -1.0f32, "a goal's water malus under a pin")
+
+    let strider = made(f, table.copy(), STRIDER, "strider").live_navigation()
+    let unpinned_strider = made(f, PathTable(), STRIDER, "strider").live_navigation()
+    assert(strider.maluses[usize(PATH_LAVA)] == 0.0f32 and strider.cost(PATH_LAVA) == -1.0f32, "the strider's lava pinned over its kind's")
+    let drowned = made(f, table.copy(), DROWNED, "drowned").live_navigation()
+    assert(bits(drowned.costs()) == bits(made(f, PathTable(), DROWNED, "drowned").live_navigation().costs()), "a type with no pins")
+
+    zombie.pin_maluses([])
+    let undone = zombie.live_navigation()
+    assert(bits(undone.costs()) == bits(vanilla) and bits(undone.maluses) == bits(plain.maluses), "the zombie's pins dropped")
+    assert(bits(unpinned_strider.costs()) == bits(unpinned_strider.maluses), "the strider made with none")
+}
+
+// A drowned's search sets walking 6 for its own, `AmphibiousNodeEvaluator.prepare`. A drowned made
+// with walking pinned at 2 gives its searches that malus and its pin, which hold over the 6; the
+// same malus set unpinned, as a goal would set it, doesn't.
+fn amphibious_pin(f: Facts, grass: u32) {
+    let p = PathStates.new(f)
+    let level = Level { set: List<(i32, i32, i32, u32)>(), grass: grass }
+    let unedited = made(f, PathTable(), DROWNED, "drowned").live_navigation()
+    var table = PathTable()
+    table.maluses.insert(DROWNED, [(PATH_WALKABLE, 2.0f32)])
+    let edited = made(f, table, DROWNED, "drowned").live_navigation()
+    assert(unedited.amphibious and edited.amphibious, "a drowned's navigation is amphibious")
+    let (own_maluses, own_pinned) = unedited.search_maluses(false)
+    assert(own_pinned == 0u32 and own_maluses[usize(PATH_WALKABLE)] == 0.0f32, "a drowned made with no pins")
+    var plain = seeker(0.5, 0.0, 0.5, own_maluses.copy())
+    plain.amphibious = true
+    plain.can_float = false
+    let walked = search(f, p, level, plain.copy(), (6, 0, 0))
+    assert(walked.nodes[1].kind == PATH_WALKABLE and walked.nodes[1].cost_malus == 6.0f32, "a drowned's walking, as its evaluator sets it: {walked.nodes[1].cost_malus}")
+    var unpinned = plain.copy()
+    unpinned.maluses[usize(PATH_WALKABLE)] = 2.0f32
+    assert(search(f, p, level, unpinned, (6, 0, 0)).nodes[1].cost_malus == 6.0f32, "a drowned's walking unpinned")
+    let (maluses, pinned_types) = edited.search_maluses(false)
+    assert(pinned_types == 1u32 << u32(PATH_WALKABLE), "the drowned's pinned types: {pinned_types}")
+    var pinned = plain.copy()
+    pinned.maluses = maluses
+    pinned.pinned = pinned_types
+    let free = search(f, p, level, pinned, (6, 0, 0))
+    assert(free.nodes[1].cost_malus == 2.0f32 and nodes_of(free) == nodes_of(walked), "a drowned's walking pinned at 2: {free.nodes[1].cost_malus}")
+}
+
+// The living facts given a table and then none: their types and the maluses their mobs take as
+// those of living facts given none, byte for byte.
+fn living_undo(f: Facts, goo: u32) {
+    let fresh = LivingFacts.new(f)
+    var lf = LivingFacts.new(f)
+    var table = PathTable()
+    table.blocks = [(goo, PATH_DAMAGING)]
+    table.maluses.insert(ZOMBIE, [(PATH_WATER, -1.0f32)])
+    lf.take_path_edits(table)
+    assert(lf.paths.of(goo) == PATH_DAMAGING and not lf.path_edits.is_empty(), "the living facts edited")
+    lf.take_path_edits(PathTable())
+    assert(lf.paths.tables_for_test() == fresh.paths.tables_for_test() and lf.path_edits.is_empty(), "the living facts' edits undone")
+    let zombie = Mob.made(lf, MobFacts.vanilla(4, [1], [2]), ZOMBIE, kind_of("zombie"), 7, 155, 0.5, 1.0, 0.5).live_navigation()
+    let plain = Mob.made(fresh, MobFacts.vanilla(4, [1], [2]), ZOMBIE, kind_of("zombie"), 7, 155, 0.5, 1.0, 0.5).live_navigation()
+    assert(bits(zombie.costs()) == bits(plain.costs()) and zombie.pins.is_empty(), "a zombie made after the edits were undone")
+}
+
+pub fn main() {
+    let (f, goo) = facts()
+    let grass = default_of(f, "minecraft:grass_block")
+    typed_blocks(f, goo, grass)
+    pinned_maluses(f)
+    amphibious_pin(f, grass)
+    living_undo(f, goo)
+    println("ok")
+}

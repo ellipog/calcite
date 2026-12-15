@@ -1,0 +1,232 @@
+/// The featured shelves an admin sets for the store's pages (CAL-1955): rows of listed plugin
+/// IDs, each on one store tab, titled in the five languages the site speaks, and numbered when
+/// ranked. This module checks a shelf list's shape; the store checks each item is listed on its
+/// shelf's tab when an admin sets them.
+module plugin.directory_featured
+
+import plugin.directory_canonical.{canonical}
+import plugin.directory_listing.{text_problem}
+import plugin.escape.{clipped, escaped}
+import plugin.manifest.{id_problem}
+import server.i18n.{Locale, directory_featured_field, directory_featured_same_id, directory_featured_shape, directory_featured_unlisted}
+import std.json.{Json}
+
+/// The most shelves an admin sets, across both tabs.
+pub const SHELVES_MAX: usize = 12
+/// The most plugin IDs on one shelf.
+pub const SHELF_ITEMS_MAX: usize = 24
+/// The longest shelf ID, in bytes: ASCII lowercase letters, digits and `-`, from a letter.
+pub const SHELF_ID_MAX: usize = 40
+/// The longest shelf title in one language, in characters.
+pub const SHELF_TITLE_MAX: usize = 80
+/// The languages every shelf title is given in, as the site names them.
+pub const TITLE_LANGUAGES: [str; 5] = ["en", "zh", "ja", "es", "pt"]
+
+/// Which store tab a shelf is on: plugins, or Mod Ports.
+pub enum Tab {
+    Plugins
+    Ports
+}
+
+impl Tab {
+    pub fn name(self) -> str {
+        return match self {
+            Tab.Plugins => "plugins",
+            Tab.Ports => "ports",
+        }
+    }
+}
+
+/// One featured shelf.
+pub struct Shelf {
+    pub id: String
+    pub tab: Tab
+    /// The title in each of `TITLE_LANGUAGES`, in that order.
+    pub titles: List<String>
+    /// Plugin IDs, in the order the shelf shows them.
+    pub items: List<String>
+    /// Whether the shelf numbers its items.
+    pub ranked: bool
+}
+
+/// Why a shelf list can't be set.
+pub enum ShelfProblem {
+    /// It isn't `{"shelves": [...]}` with at most `SHELVES_MAX` shelves.
+    Shape
+    /// Shelf `n`, from 1, has a member that's missing, unknown or not valid: its name, such as
+    /// `title.ja`.
+    Field(usize, String)
+    /// Shelf `n` has an earlier shelf's ID.
+    SameId(usize)
+    /// Shelf `n` names a plugin ID that isn't listed on the shelf's tab: that ID.
+    Unlisted(usize, String)
+}
+
+impl ShelfProblem {
+    /// What's wrong, in `loc`'s language.
+    pub fn describe(self, loc: Locale) -> String {
+        return match self {
+            ShelfProblem.Shape => directory_featured_shape(loc, SHELVES_MAX),
+            ShelfProblem.Field(n, name) => directory_featured_field(loc, n, name.copy()),
+            ShelfProblem.SameId(n) => directory_featured_same_id(loc, n),
+            ShelfProblem.Unlisted(n, id) => directory_featured_unlisted(loc, n, id.copy()),
+        }
+    }
+}
+
+/// The shelves `doc` gives, or the first thing wrong with it. Every member is required and no
+/// other is taken, so a misspelt one is refused rather than dropped.
+pub fn shelves_of(doc: Json) -> List<Shelf> ! ShelfProblem {
+    let Json.Object(top) = doc else fail ShelfProblem.Shape
+    if top.len() != 1 {
+        fail ShelfProblem.Shape
+    }
+    let Json.Array(items) = member(top, "shelves") else fail ShelfProblem.Shape
+    if items.len() > SHELVES_MAX {
+        fail ShelfProblem.Shape
+    }
+    var out = List<Shelf>()
+    var ids = Set<String>()
+    var n: usize = 0
+    for item in items {
+        n += 1
+        let shelf = try shelf_of(item.copy(), n)
+        if ids.contains(shelf.id.copy()) {
+            fail ShelfProblem.SameId(n)
+        }
+        ids.insert(shelf.id.copy())
+        out.push(shelf)
+    }
+    return out
+}
+
+fn shelf_of(value: Json, n: usize) -> Shelf ! ShelfProblem {
+    let Json.Object(m) = value else fail ShelfProblem.Field(n, String())
+    for (name, _) in m {
+        if name != "id" and name != "tab" and name != "title" and name != "items" and name != "ranked" {
+            fail ShelfProblem.Field(n, escaped(clipped(name.copy())))
+        }
+    }
+    let Json.Str(id) = member(m, "id") else fail ShelfProblem.Field(n, String("id"))
+    if not shelf_id_ok(id.copy()) {
+        fail ShelfProblem.Field(n, String("id"))
+    }
+    let Json.Str(tab_name) = member(m, "tab") else fail ShelfProblem.Field(n, String("tab"))
+    var tab = Tab.Plugins
+    if tab_name == "ports" {
+        tab = Tab.Ports
+    } else if tab_name != "plugins" {
+        fail ShelfProblem.Field(n, String("tab"))
+    }
+    let titles = try titles_of(member(m, "title"), n)
+    let Json.Array(given) = member(m, "items") else fail ShelfProblem.Field(n, String("items"))
+    if given.is_empty() or given.len() > SHELF_ITEMS_MAX {
+        fail ShelfProblem.Field(n, String("items"))
+    }
+    var items = List<String>()
+    var seen = Set<String>()
+    for g in given {
+        let Json.Str(plugin) = g else fail ShelfProblem.Field(n, String("items"))
+        if id_problem(plugin.copy()) != none or seen.contains(plugin.copy()) {
+            fail ShelfProblem.Field(n, String("items"))
+        }
+        seen.insert(plugin.copy())
+        items.push(plugin.copy())
+    }
+    let Json.Bool(ranked) = member(m, "ranked") else fail ShelfProblem.Field(n, String("ranked"))
+    return Shelf { id: id, tab: tab, titles: titles, items: items, ranked: ranked }
+}
+
+fn titles_of(value: Json, n: usize) -> List<String> ! ShelfProblem {
+    let Json.Object(m) = value else fail ShelfProblem.Field(n, String("title"))
+    for (name, _) in m {
+        var known = false
+        for lang in TITLE_LANGUAGES {
+            known = known or name == lang
+        }
+        if not known {
+            fail ShelfProblem.Field(n, "title.{escaped(clipped(name.copy()))}")
+        }
+    }
+    var out = List<String>()
+    for lang in TITLE_LANGUAGES {
+        let Json.Str(title) = member(m, lang) else fail ShelfProblem.Field(n, "title.{lang}")
+        if text_problem(title.copy()) != none or characters(title.copy()) > SHELF_TITLE_MAX {
+            fail ShelfProblem.Field(n, "title.{lang}")
+        }
+        out.push(title)
+    }
+    return out
+}
+
+// A copy of the member `name` of `m`, or null when it has none.
+fn member(m: LinkedMap<String, Json>, name: str) -> Json {
+    if let v = m.find(name) {
+        return v.copy()
+    }
+    return Json.Null
+}
+
+fn characters(text: String) -> usize {
+    var n: usize = 0
+    for _ in text.runes() {
+        n += 1
+    }
+    return n
+}
+
+// 1 to SHELF_ID_MAX bytes of ASCII lowercase letters, digits and `-`, from a letter.
+fn shelf_id_ok(id: String) -> bool {
+    if id.is_empty() or id.len() > SHELF_ID_MAX {
+        return false
+    }
+    var first = true
+    for b in id.to_bytes() {
+        let letter = b >= 0x61u8 and b <= 0x7Au8
+        let digit = b >= 0x30u8 and b <= 0x39u8
+        if first and not letter {
+            return false
+        }
+        if not (letter or digit or b == 0x2Du8) {
+            return false
+        }
+        first = false
+    }
+    return true
+}
+
+/// `shelves` as the JSON document `shelves_of` reads, in canonical form.
+pub fn shelves_json(shelves: List<Shelf>) -> Json {
+    var list = List<Json>()
+    for s in shelves {
+        var title = LinkedMap<String, Json>()
+        var i: usize = 0
+        for lang in TITLE_LANGUAGES {
+            title.insert(String(lang), Json.Str(s.titles[i].copy()))
+            i += 1
+        }
+        var items = List<Json>()
+        for p in s.items {
+            items.push(Json.Str(p.copy()))
+        }
+        var m = LinkedMap<String, Json>()
+        m.insert(String("id"), Json.Str(s.id.copy()))
+        m.insert(String("tab"), Json.Str(String(s.tab.name())))
+        m.insert(String("title"), Json.Object(title))
+        m.insert(String("items"), Json.Array(items))
+        m.insert(String("ranked"), Json.Bool(s.ranked))
+        list.push(Json.Object(m))
+    }
+    var top = LinkedMap<String, Json>()
+    top.insert(String("shelves"), Json.Array(list))
+    return Json.Object(top)
+}
+
+/// `shelves` as canonical text, as the store keeps them.
+pub fn shelves_text(shelves: List<Shelf>) -> String {
+    return match canonical(shelves_json(shelves)) {
+        ok(t) => t,
+        // Every string came through `shelves_of`, so there's nothing canonical form refuses.
+        err(e) => panic("featured shelves: {e}"),
+    }
+}

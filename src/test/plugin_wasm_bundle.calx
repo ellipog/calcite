@@ -1,16 +1,20 @@
-/// Discover packaged SDK guests with no native or source trust.
+/// Discover packaged SDK guests with no native or source trust, and run a bundle's `plugin.wasm`
+/// where `wasm-plugins` asks for it (CAL-2091).
 module test.plugin_wasm_bundle
 
 import plugin.abi_v1.{LOG_LEVEL_INFO, SCOPE_GLOBAL}
 import plugin.bundle.{Kind, native_ext, target}
+import plugin.datapacks.{find_packs}
 import plugin.isolation.{Budget}
-import plugin.loader.{Notice, PluginHost, Problem, Settings}
+import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{SidecarPin, WASMTIME_VERSION, locate, pin_for, this_target}
-import std.env.{variable}
+import std.env.{os, variable}
 import std.fs.{copy_dir_all, make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
 import std.path.{join}
 import std.process.{Command, which}
+import std.thread.{sleep}
+import std.time.{Instant}
 import std.zip.{Writer}
 
 const GUEST: str = #"
@@ -23,6 +27,10 @@ fn on_load(ctx: u64) -> i32 {
 
 @export_c("calcite_v1_on_call")
 fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    // Whether it's granted `console`, bit 12, which it asks for and isn't given by default.
+    if kind == 2 and target == 41 {
+        return abi.invocation_output(ctx, [u8.wrap(abi.has_capability(ctx, 12))])
+    }
     var input = List<u8>()
     if kind != 2 or target != 40 or input_len != 2 or abi.invocation_input(ctx, mut input) != 2 {
         return -1
@@ -36,7 +44,13 @@ fn on_unload(ctx: u64) -> i32 {
 }
 "#
 
-fn build(dir: String, calx: String) -> List<u8> {
+// The guest built as `plugin.wasm` and as a native library for this system.
+struct Builds {
+    wasm: List<u8>
+    native: List<u8>
+}
+
+fn build(dir: String, calx: String) -> Builds {
     copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
     let src = join(dir.copy(), "guest")
     make_dir_all(src.copy())!
@@ -49,10 +63,15 @@ allow_unsafe_modules = ["calcite.abi"]
 calcite = { path = "../sdk" }
 "#)!
     write_text(join(src.copy(), "guest.calx"), String(GUEST))!
-    // Stack instrumentation belongs to the host, not the wasm32 guest.
-    let result = Command.new(calx).args(["build", "--target", "wasm32", "guest.calx", "-o", "plugin.wasm"]).dir(src.copy()).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).timeout(600000).output()!
-    if not result.status.success() { panic("{result.text()}{result.error_text()}") }
-    return read(join(src, "plugin.wasm"))!
+    let lib = "guest.{native_ext()}"
+    let wasm_args: List<String> = ["build", "--target", "wasm32", "guest.calx", "-o", "plugin.wasm"]
+    let native_args: List<String> = ["build", "--plugin", "guest.calx", "-o", lib.copy()]
+    for args in [wasm_args, native_args] {
+        // Stack instrumentation belongs to the host, not the guest.
+        let result = Command.new(calx.copy()).args(args).dir(src.copy()).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).timeout(600000).output()!
+        if not result.status.success() { panic("{result.text()}{result.error_text()}") }
+    }
+    return Builds { wasm: read(join(src.copy(), "plugin.wasm"))!, native: read(join(src, lib))! }
 }
 
 fn bundle(dir: String, id: str, wasm: List<u8>, native: String?) {
@@ -62,6 +81,17 @@ fn bundle(dir: String, id: str, wasm: List<u8>, native: String?) {
     if let name = native {
         zip.add("native/{name}", [1u8])
     }
+    write(join(dir, "{id}.calcite"), zip.finish())!
+}
+
+// A bundle of the plugin `id`, asking for `console`, in `dir`: with `wasm` as its `plugin.wasm`
+// and `native` as its library for this system where given, and a data pack.
+fn package(dir: String, id: str, wasm: List<u8>?, native: List<u8>?) {
+    var zip = Writer.new()
+    zip.add("plugin.toml", "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"console\"]\n".to_bytes())
+    if let w = wasm { zip.add("plugin.wasm", w.copy()) }
+    if let n = native { zip.add("native/{target()}.{native_ext()}", n.copy()) }
+    zip.add("data/{id}/recipe/stick.json", "\{\}".to_bytes())
     write(join(dir, "{id}.calcite"), zip.finish())!
 }
 
@@ -103,7 +133,7 @@ fn test_library() -> String? {
     }
 }
 
-fn exercise(dir: String, wasm: List<u8>) {
+fn exercise(dir: String, wasm: List<u8>) -> String? {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports") }
     make_dir_all(settings.dir.copy())!
     bundle(settings.dir, "portable", wasm, none)
@@ -113,11 +143,11 @@ fn exercise(dir: String, wasm: List<u8>) {
     check(disabled.load_order.is_empty() and notices.contains(Notice.Refused("portable", Problem.NoRuntime(""))), "no bundle runtime: {notices}")
     disabled.shutdown()
 
-    let library = test_library() else return
+    let library = test_library() else return none
     let other = if target() == "windows-arm64" { "windows-x64" } else { "windows-arm64" }
     bundle(settings.dir, "foreign", wasm, some("{other}.dll"))
     bundle(settings.dir, "matching", wasm, some("{target()}.{native_ext()}"))
-    settings.wasm = some(WasmConfig { library: some(library) })
+    settings.wasm = some(WasmConfig { library: some(library.copy()) })
     settings.budgets.tick_ms = 500
     var host = PluginHost.start(settings, [])
     let startup = host.take_notices()
@@ -137,6 +167,116 @@ fn exercise(dir: String, wasm: List<u8>) {
     for id in ids {
         check(shutdown.contains(Notice.Log(id.copy(), LOG_LEVEL_INFO, "stopped")), "{id} on_unload")
     }
+    return some(library)
+}
+
+// A host's settings in a folder of its own, `name` in `dir`, on the Wasmtime library `library`.
+fn settings_at(dir: String, name: str, library: String) -> Settings {
+    let home = join(dir, String(name))
+    var s = Settings { dir: join(home.copy(), "plugins"), cache: join(home.copy(), "cache"), reports: join(home, "reports") }
+    make_dir_all(s.dir.copy())!
+    s.wasm = some(WasmConfig { library: some(library.copy()) })
+    s.budgets.tick_ms = 500
+    return s
+}
+
+// Plugin `id` of `host` runs on `runtime`, trusted or not, reverses its input, and is granted
+// `console` where `console` is 1.
+fn runs(host: mut PluginHost, id: str, runtime: str, trusted: bool, console: u8) {
+    let i = host.find(String(id)) else panic("{id} isn't loaded: {host.load_order}")
+    let on = host.plugins[i].runtime.copy()
+    let was = host.plugins[i].trusted
+    check(on == runtime and was == trusted, "{id} runs on {on}, trusted {was}, not {runtime}, {trusted}")
+    let out = host.call(i, "reverse", SCOPE_GLOBAL, Budget.Tick, 2, 40, [7u8, 9])
+    check(out.status == some(0) and host.output(i) == [9u8, 7], "{id} on {runtime} reversed the input: {out.status} {host.output(i)}")
+    let asked = host.call(i, "console", SCOPE_GLOBAL, Budget.Tick, 2, 41, [])
+    check(asked.status == some(0) and host.output(i) == [console], "{id} on {runtime}: granted console {host.output(i)}, not {console}")
+}
+
+fn packs_of(host: PluginHost) -> List<String> {
+    var out = List<String>()
+    for p in find_packs(host).packs { out.push(p.plugin.copy()) }
+    return out
+}
+
+fn count_native(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        if let Notice.RunsNative(id) = n { out.push(id.copy()) }
+    }
+    return out
+}
+
+// `wasm-plugins` (CAL-2091). Without it, a bundle with this system's native library runs it,
+// trusted, with its data pack, and is refused untrusted. Naming it runs its `plugin.wasm`
+// instead, trusted or not, its grants as they were, and a reload agrees. `*` runs every bundle
+// with a `plugin.wasm` so; one without loads as it would, said once, and an ID named beside `*`
+// with no `plugin.wasm` is refused.
+fn forced(dir: String, builds: Builds, library: String) {
+    let wasm = some(builds.wasm.copy())
+    let native = some(builds.native.copy())
+
+    var plain = settings_at(dir.copy(), "plain", library.copy())
+    package(plain.dir.copy(), "matching", wasm.copy(), native.copy())
+    package(plain.dir.copy(), "kept", wasm.copy(), native.copy())
+    plain.trusted = ["kept"]
+    var host = PluginHost.start(plain, [])
+    let first = host.take_notices()
+    check(first.contains(Notice.Refused("matching", Problem.UntrustedBinary)) and host.load_order == [String("kept")], "untrusted native with no wasm-plugins: {first}")
+    runs(mut host, "kept", "native", true, 1)
+    check(packs_of(host) == [String("kept")], "a trusted native bundle's data pack: {packs_of(host)}")
+    check(count_native(first).is_empty(), "runs native with no wasm-plugins: {first}")
+    host.shutdown()
+
+    var named = settings_at(dir.copy(), "named", library.copy())
+    package(named.dir.copy(), "matching", wasm.copy(), native.copy())
+    package(named.dir.copy(), "kept", wasm.copy(), native.copy())
+    named.trusted = ["kept"]
+    named.wasm_only = ["matching", "kept"]
+    host = PluginHost.start(named, [])
+    let second = host.take_notices()
+    check(host.load_order.len() == 2 and count_native(second).is_empty(), "both named bundles load: {second}")
+    // The untrusted one isn't granted `console`; the trusted one keeps its grants on WASM.
+    check(second.contains(Notice.Denied("matching", ["console"], [])), "matching's grants: {second}")
+    runs(mut host, "matching", "wasm", false, 0)
+    runs(mut host, "kept", "wasm", true, 1)
+    // Only a trusted bundle running its native library loads its data pack.
+    check(packs_of(host).is_empty(), "a bundle run as WASM loaded a data pack: {packs_of(host)}")
+    let ReloadAsked.Readying(_) = host.ask_reload(some([String("kept")]), false) else panic("kept's reload wasn't made ready")
+    let asked = unsafe { Instant.now() }
+    while host.reloading() {
+        check(unsafe { Instant.now() }.secs_since(asked) < 60.0, "kept's reload was never made ready")
+        _ = host.finish_reloads()
+        if host.reloading() { unsafe { sleep(5000000) } }
+    }
+    var reloaded = false
+    for n in host.take_notices() {
+        if let Notice.Reloaded(id, _, _, runtime, _) = n { reloaded = id == "kept" and runtime == "wasm" }
+        if let Notice.NotReloaded(id, _, p) = n { panic("{id} wasn't reloaded: {p}") }
+    }
+    check(reloaded, "kept wasn't reloaded on WASM")
+    runs(mut host, "kept", "wasm", true, 1)
+    host.shutdown()
+
+    var all = settings_at(dir.copy(), "all", library.copy())
+    package(all.dir.copy(), "matching", wasm.copy(), native.copy())
+    package(all.dir.copy(), "nativeonly", none, native.copy())
+    // `*` lends no trust to a plugin it can't run on WASM.
+    package(all.dir.copy(), "closed", none, native.copy())
+    write(join(all.dir.copy(), "loose.{native_ext()}"), builds.native.copy())!
+    write_text(join(all.dir.copy(), "loose.toml"), "id = \"loose\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n")!
+    all.trusted = ["nativeonly", "loose"]
+    all.wasm_all = true
+    all.wasm_only = ["loose"]
+    host = PluginHost.start(all, [])
+    let third = host.take_notices()
+    check(third.contains(Notice.Refused("loose", Problem.NoWasmBuild)), "a named plugin with no plugin.wasm: {third}")
+    check(third.contains(Notice.Refused("closed", Problem.UntrustedBinary)), "an untrusted plugin with no plugin.wasm: {third}")
+    check(count_native(third) == [String("nativeonly")], "* says once of each plugin it runs native: {count_native(third)}")
+    check(host.load_order.len() == 2, "* loads matching and nativeonly: {host.load_order}, {third}")
+    runs(mut host, "matching", "wasm", false, 0)
+    runs(mut host, "nativeonly", "native", true, 1)
+    host.shutdown()
 }
 
 pub fn main() {
@@ -149,9 +289,14 @@ pub fn main() {
         println("no calx or wasm-ld, skipping WASM bundle checks")
     } else {
         let dir = temp_dir()!
-        let wasm = build(dir, compiler!)
-        exercise(dir, wasm)
-        remove_dir_all(dir)!
+        let builds = build(dir.copy(), compiler!)
+        if let library = exercise(dir.copy(), builds.wasm.copy()) {
+            forced(dir.copy(), builds, library)
+        }
+        // Native libraries stay mapped till the process ends, which on Windows keeps their files.
+        if let err(e) = remove_dir_all(dir) {
+            if os() != "windows" { panic("{e}") }
+        }
     }
     println("ok")
 }

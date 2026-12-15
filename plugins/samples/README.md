@@ -1,11 +1,11 @@
 ---
 title: Sample addons
-description: Five small plugins used to design Calx and the host API. Homes is ported to the plugin SDK (API 1.0) and builds; the other four are drafts in imagined Calx.
+description: Homes, Chat filter, and Teleport requests build with the plugin SDK (API 1.0); the other two are drafts in imagined Calx.
 ---
 
 # Sample addons
 
-These five plugins were written first, in imagined Calx syntax, before the language or the host API existed (`P0.1`). Writing them showed what both need. Homes is now ported to the plugin SDK (API 1.0): it builds as a native library or as WebAssembly, and Calcite's tests run both builds on a test server. The other four are still drafts. Phase 7 ports them too, and all five are part of the plugin host's acceptance gate (G7.1), which hasn't passed yet. In Phase 9 they become tutorials.
+These five plugins were written first, in imagined Calx syntax, before the language or the host API existed (`P0.1`). Writing them showed what both need. Homes, Chat filter, and Teleport requests now build as native libraries or as WebAssembly with the plugin SDK (API 1.0). Calcite tests both builds on a test server. The other two are still drafts. Phase 7 ports them too, and all five are part of the plugin host's acceptance gate (G7.1), which hasn't passed yet. In Phase 9 they become tutorials.
 
 | Addon | Stresses | File |
 | --- | --- | --- |
@@ -15,7 +15,15 @@ These five plugins were written first, in imagined Calx syntax, before the langu
 | Teleport requests (cross-region teleport) | Messages between region instances, handing a player to another region | [`tpa/tpa.calx`](tpa/tpa.calx) |
 | Supply drops (timed world event) | Scheduler, the global instance, broadcasting to every region | [`supplydrop/supplydrop.calx`](supplydrop/supplydrop.calx) |
 
-Homes builds against the SDK, with its manifest in [`homes/homes.toml`](homes/homes.toml) and its package in [`homes/calx.toml`](homes/calx.toml). The other four don't compile: their syntax is a draft for `CALX_SPEC.md` v0 to settle, and their calls are a draft for the host API sketch ([`../api/HOST_API.md`](../api/HOST_API.md)). The rest of this page is about the drafts and what writing them showed.
+Homes builds against the SDK, with its manifest in [`homes/homes.toml`](homes/homes.toml) and its package in [`homes/calx.toml`](homes/calx.toml).
+
+Chat filter uses [`chatfilter/chatfilter.toml`](chatfilter/chatfilter.toml) and [`chatfilter/calx.toml`](chatfilter/calx.toml). Build from `chatfilter/` with `calx build --plugin chatfilter.calx` or `calx build --target wasm32 chatfilter.calx`. Install the binary beside `chatfilter.toml`, then set `words`, `action` (`mask`, `block`, or `strike`), `strikes_to_mute`, and `mute_minutes` in `plugins/chatfilter/config.toml`. The word list is empty by default. A mask changes what recipients see, not the signed text they receive. Operators can run `/chatfilter mute <player> [minutes]` and `/chatfilter unmute <player>`.
+
+## Teleport requests
+
+`/tpa <player>` asks to teleport to another player. The recipient can click Accept or Deny, or use `/tpaccept [player]` and `/tpdeny [player]`. Without a name, these commands use the newest pending request. All three use `tpa.use`. Requests expire after `expire_ticks` (default: 1200 server ticks, about 60 seconds). Teleport uses the recipient's latest position when acceptance is delivered. If either player has left, no teleport occurs.
+
+[Manifest](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
 
 ## How a plugin is laid out
 

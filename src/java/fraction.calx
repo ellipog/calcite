@@ -1,8 +1,10 @@
-/// Apache Commons Lang's `Fraction`, 3.20.0's, the int fraction vanilla weighs a bundle's contents
+/// Apache Commons Lang's `Fraction`, 3.22.0's, the int fraction vanilla weighs a bundle's contents
 /// in (CAL-711): a numerator and a denominator over 0, each an `int`, the operations bundles use
 /// reduced as Commons reduces them, and failing with the message of the `ArithmeticException`
 /// Commons throws where a numerator or a denominator, or a product on the way, won't fit in an
-/// `int`. Read from the bytecode of the commons-lang3 jar the 26.3 server bundles.
+/// `int`. Read from the bytecode of the commons-lang3 jar the 26.4 server bundles, which 26.4
+/// moved from 3.20.0 to 3.22.0: sums, differences and products reduce both operands first, and a
+/// sum's cross products are widened to a long before they're narrowed back to an `int`.
 module java.fraction
 
 /// A fraction as Commons keeps it: its denominator over 0.
@@ -41,8 +43,8 @@ impl Fraction {
         }
         var n = numerator
         var d = denominator
-        // 2^k over -2^31 is allowed, halved first.
-        if d == i32.MIN and (n & 1) == 0 {
+        // Common powers of two go before the sign moves, so `MIN` never has to be negated.
+        while (n & 1) == 0 and (d & 1) == 0 {
             n /= 2
             d /= 2
         }
@@ -57,6 +59,18 @@ impl Fraction {
         return Fraction { numerator: n / g, denominator: d / g }
     }
 
+    /// `reduce`: the fraction in lowest terms, or itself where it is.
+    pub fn reduce(self) -> Fraction ! String {
+        if self.numerator == 0 {
+            return if self.denominator == 1 { self } else { ZERO }
+        }
+        let g = try gcd(java_abs(self.numerator), self.denominator)
+        if g == 1 {
+            return self
+        }
+        return try Fraction.of(self.numerator / g, self.denominator / g)
+    }
+
     /// `add`.
     pub fn add(self, other: Fraction) -> Fraction ! String {
         return try self.add_sub(other, true)
@@ -67,16 +81,22 @@ impl Fraction {
         return try self.add_sub(other, false)
     }
 
-    /// `multiplyBy`: each numerator's common factor with the other's denominator taken out first,
-    /// then reduced.
+    /// `multiplyBy`: both operands reduced first, then each numerator's common factor with the
+    /// other's denominator taken out.
     pub fn multiply_by(self, other: Fraction) -> Fraction ! String {
         if self.numerator == 0 or other.numerator == 0 {
             return ZERO
         }
-        let d1 = try gcd(self.numerator, other.denominator)
-        let d2 = try gcd(other.numerator, self.denominator)
-        let n = try mul_check(self.numerator / d1, other.numerator / d2)
-        let d = try mul_pos_check(self.denominator / d2, other.denominator / d1)
+        let this_gcd = try gcd(self.numerator, self.denominator)
+        let that_gcd = try gcd(other.numerator, other.denominator)
+        let u = self.numerator / this_gcd
+        let ud = self.denominator / this_gcd
+        let v = other.numerator / that_gcd
+        let vd = other.denominator / that_gcd
+        let d1 = try gcd(u, vd)
+        let d2 = try gcd(v, ud)
+        let n = try mul_check(u / d1, v / d2)
+        let d = try mul_pos_check(ud / d2, vd / d1)
         return try Fraction.reduced(n, d)
     }
 
@@ -125,25 +145,37 @@ impl Fraction {
         return if first < second { -1 } else if first > second { 1 } else { 0 }
     }
 
-    // `addSub`: where the denominators share no factor, the cross products and the denominators'
-    // product, each checked; else Knuth's way, its 65-bit numerator in a long here, which holds
-    // it, as no product of two ints divided down passes 2^62.
+    // `addSub`: both operands reduced first, since Knuth 4.5.1 assumes it and a fraction isn't
+    // reduced as it's made; where the denominators share no factor, the cross products widened to
+    // a long, summed exactly and narrowed back with Java's message; else Knuth's way, its 65-bit
+    // numerator in a long, which holds it, as no product of two ints divided down passes 2^62.
     fn add_sub(self, other: Fraction, adding: bool) -> Fraction ! String {
         if self.numerator == 0 {
-            return if adding { other } else { try other.negate() }
+            let r = try other.reduce()
+            return if adding { r } else { try r.negate() }
         }
         if other.numerator == 0 {
-            return self
+            return try self.reduce()
         }
-        let d1 = try gcd(self.denominator, other.denominator)
+        let this_gcd = try gcd(self.numerator, self.denominator)
+        let that_gcd = try gcd(other.numerator, other.denominator)
+        let u = self.numerator / this_gcd
+        let ud = self.denominator / this_gcd
+        let v = other.numerator / that_gcd
+        let vd = other.denominator / that_gcd
+        let d1 = try gcd(ud, vd)
         if d1 == 1 {
-            let uvp = try mul_check(self.numerator, other.denominator)
-            let upv = try mul_check(other.numerator, self.denominator)
-            let n = if adding { try add_check(uvp, upv) } else { try sub_check(uvp, upv) }
-            return Fraction { numerator: n, denominator: try mul_pos_check(self.denominator, other.denominator) }
+            let uvp = i64(u) * i64(vd)
+            let upv = i64(v) * i64(ud)
+            let t = if adding { try add_exact64(uvp, upv) } else { try sub_exact64(uvp, upv) }
+            // `Math.toIntExact`.
+            if t < i64(i32.MIN) or t > i64(i32.MAX) {
+                fail String("integer overflow")
+            }
+            return Fraction { numerator: i32.wrap(t), denominator: try mul_pos_check(ud, vd) }
         }
-        let uvp = i64(self.numerator) * i64(other.denominator / d1)
-        let upv = i64(other.numerator) * i64(self.denominator / d1)
+        let uvp = i64(u) * i64(vd / d1)
+        let upv = i64(v) * i64(ud / d1)
         let t = if adding { uvp + upv } else { uvp - upv }
         // `BigInteger.mod`, never below 0.
         var tmodd1 = t % i64(d1)
@@ -156,7 +188,7 @@ impl Fraction {
         if w < i64(i32.MIN) or w > i64(i32.MAX) {
             fail String("overflow: numerator too large after multiply")
         }
-        return Fraction { numerator: i32.wrap(w), denominator: try mul_pos_check(self.denominator / d1, other.denominator / d2) }
+        return Fraction { numerator: i32.wrap(w), denominator: try mul_pos_check(ud / d1, vd / d2) }
     }
 }
 
@@ -230,20 +262,24 @@ fn mul_pos_check(x: i32, y: i32) -> i32 ! String {
     return i32.wrap(m)
 }
 
-// `addAndCheck`.
-fn add_check(x: i32, y: i32) -> i32 ! String {
-    let s = i64(x) + i64(y)
-    if s < i64(i32.MIN) or s > i64(i32.MAX) {
-        fail String("overflow: add")
+// `Math.addExact` of longs, with its message.
+fn add_exact64(x: i64, y: i64) -> i64 ! String {
+    if y > 0 and x > i64.MAX - y {
+        fail String("long overflow")
     }
-    return i32.wrap(s)
+    if y < 0 and x < i64.MIN - y {
+        fail String("long overflow")
+    }
+    return x + y
 }
 
-// `subAndCheck`, whose message is `addAndCheck`'s.
-fn sub_check(x: i32, y: i32) -> i32 ! String {
-    let s = i64(x) - i64(y)
-    if s < i64(i32.MIN) or s > i64(i32.MAX) {
-        fail String("overflow: add")
+// `Math.subtractExact` of longs, with its message.
+fn sub_exact64(x: i64, y: i64) -> i64 ! String {
+    if y > 0 and x < i64.MIN + y {
+        fail String("long overflow")
     }
-    return i32.wrap(s)
+    if y < 0 and x > i64.MAX + y {
+        fail String("long overflow")
+    }
+    return x - y
 }

@@ -1,0 +1,377 @@
+/// Tests of plugins' goal edits (CAL-1853), without a plugin: goals taken out, moved and added as
+/// a mob's type adds them and in place on a loaded mob, each edit undone back to its type's own
+/// goals entry for entry; goals its type adds again later following the edits; a plugin goal taken
+/// out as it ran giving back its controls; none added to a mob whose goals are all taken out; which
+/// mobs may have their turns on workers; and that a worker's view of a level calls no plugin goal.
+module test.goal_edits
+
+import registry.builtin.{builtin_entries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import world.chunk.{BlockStates}
+import world.entities.{worker_mob}
+import world.experience_orb.{Follower}
+import world.goal_names.{debug_goals, edit_name}
+import world.goals.{FLAG_LOOK, FLAG_MOVE, FLAG_REMOVED, FLAG_TARGET, GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
+import world.living.{BODY_SLOT, LivingFacts}
+import server.level.{Level}
+import world.mob.{COW, GoalAnswer, GoalCalls, HAPPY_GHAST, Mob, MobLight, PIG, SKELETON, SKELETON_HORSE, SULFUR_CUBE, ZOMBIE, stack_of}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+fn same(got: String, want: String, what: str) {
+    if got != want {
+        panic("{what}:\n got {got}\nwant {want}")
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(full(String(name)), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+fn facts() -> Facts {
+    return match Facts.new(registry(5, "block"), registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+// The entity type `name`'s ID.
+fn kind_of(name: str) -> u32 {
+    let kinds = builtin_entries(7)
+    for i in 0..kinds.len() {
+        if kinds[i] == String(name) {
+            return u32.wrap(i)
+        }
+    }
+    panic("no entity type {name}")
+}
+
+// A mob of the kind `species`, of the entity type `name`, made with the goal edits `table`.
+fn made(f: Facts, edited: own GoalTable, species: i32, name: str) -> Mob {
+    var lf = LivingFacts.new(f)
+    lf.goal_edits = edited
+    return Mob.made(lf, MobFacts.vanilla(4, [1], [2]), species, kind_of(name), 7, 155, 0.5, 1.0, 0.5)
+}
+
+// The goals of `mb`, or its target goals with `targets`, as the `goal_selectors` debug view sends
+// them: `priority Name` each, "-" for an anonymous class's, none a plugin took out.
+fn listed(mb: Mob, targets: bool) -> String {
+    var out = String()
+    let selector = if targets { mb.live_targets() } else { mb.live_goals() }
+    for (priority, running, class) in debug_goals(mb.species, selector) {
+        if out.len() > 0 {
+            out.push_str(", ")
+        }
+        let shown = if class.len() == 0 { String("-") } else { class.copy() }
+        out.push_str("{priority} {shown}")
+        if running {
+            out.push('*')
+        }
+    }
+    return out
+}
+
+// Both of `mb`'s selectors whole, every entry's priority, controls and state in their order.
+fn whole(mb: Mob) -> String {
+    return "{mb.live_goals().signature()}\n{mb.live_targets().signature()}"
+}
+
+fn removal(name: str, priority: i32) -> GoalRemoval {
+    return GoalRemoval { name: String(name), priority: priority }
+}
+
+fn moved(name: str, priority: i32, to: i32) -> GoalMove {
+    return GoalMove { name: String(name), priority: priority, to: to }
+}
+
+// The plugin 0's goal `n`, as `goal_add` hands them out, at `priority`, taking `flags`.
+fn added(n: u64, priority: i32, flags: u32) -> GoalAdded {
+    return GoalAdded { goal: PluginGoal { plugin: 0u32, handle: 0x600000u64 + n }, priority: priority, flags: flags, every_tick: false }
+}
+
+// What plugins change of the type `species`'s goals, and of its target goals.
+fn table(species: i32, goals: GoalEdits?, targets: GoalEdits?) -> GoalTable {
+    var t = GoalTable()
+    if let g = goals {
+        t.goals.insert(species, Shared(g.copy()))
+    }
+    if let g = targets {
+        t.targets.insert(species, Shared(g.copy()))
+    }
+    return t
+}
+
+fn edits(species: i32, removals: own List<GoalRemoval>, moves: own List<GoalMove>, adds: own List<GoalAdded>) -> GoalEdits {
+    return GoalEdits { species: species, namer: edit_name, removals: removals, moves: moves, added: adds }
+}
+
+const ZOMBIE_GOALS: str = "4 ZombieAttackTurtleEggGoal, 8 LookAtPlayerGoal, 8 RandomLookAroundGoal, 2 SpearUseGoal, 3 ZombieAttackGoal, 6 MoveThroughVillageGoal, 7 WaterAvoidingRandomStrollGoal"
+// The zombie's goals with its `RandomLookAroundGoal` taken out, its `LookAtPlayerGoal` moved to 1,
+// each where its type adds it, and a plugin's goal at 5 after them.
+const ZOMBIE_EDITED: str = "4 ZombieAttackTurtleEggGoal, 1 LookAtPlayerGoal, 2 SpearUseGoal, 3 ZombieAttackGoal, 6 MoveThroughVillageGoal, 7 WaterAvoidingRandomStrollGoal, 5 PluginGoal"
+
+// The zombie's edits: its goals as `ZOMBIE_EDITED`, and its `HurtByTargetGoal` taken out.
+fn zombie_table() -> GoalTable {
+    let goals = edits(ZOMBIE, [removal("RandomLookAroundGoal", -1)], [moved("LookAtPlayerGoal", 8, 1)], [added(0, 5, FLAG_MOVE)])
+    let targets = edits(ZOMBIE, [removal("HurtByTargetGoal", -1)], [], [])
+    return table(ZOMBIE, some(goals), some(targets))
+}
+
+// Edits as a mob is made: taken out, moved and added; a removal at a priority its type adds the
+// goal at no longer, or of a goal its type doesn't add, changes nothing. A type plugins add goals to
+// has its mobs' turns on the server's thread; one they only take goals out of or move doesn't.
+fn as_made(f: Facts) {
+    let plain = made(f, GoalTable(), ZOMBIE, "zombie")
+    same(listed(plain, false), String(ZOMBIE_GOALS), "a zombie's")
+    assert(not plain.asks_plugins and worker_mob(plain), "a zombie with no edits stays on workers")
+    let zombie = made(f, zombie_table(), ZOMBIE, "zombie")
+    same(listed(zombie, false), String(ZOMBIE_EDITED), "a zombie's edited")
+    assert(not listed(zombie, true).contains("HurtByTargetGoal") and listed(plain, true).contains("HurtByTargetGoal"), "a zombie's target goals edited: {listed(zombie, true)}")
+    assert(zombie.asks_plugins and not worker_mob(zombie), "a zombie with a plugin goal ticks on the server's thread")
+    // Taken out and moved alone, it stays on workers.
+    let only = edits(ZOMBIE, [removal("RandomLookAroundGoal", -1)], [moved("LookAtPlayerGoal", 8, 1)], [])
+    let still = made(f, table(ZOMBIE, some(only), none), ZOMBIE, "zombie")
+    same(listed(still, false), String("4 ZombieAttackTurtleEggGoal, 1 LookAtPlayerGoal, 2 SpearUseGoal, 3 ZombieAttackGoal, 6 MoveThroughVillageGoal, 7 WaterAvoidingRandomStrollGoal"), "a zombie's goals taken out and moved")
+    assert(not still.asks_plugins and worker_mob(still), "a zombie whose goals are only taken out and moved stays on workers")
+    // `LookAtPlayerGoal` at 9, where the zombie adds none, and a door goal it doesn't add.
+    let elsewhere = edits(ZOMBIE, [removal("LookAtPlayerGoal", 9), removal("SkeletonTrapGoal", -1)], [], [])
+    let untouched = made(f, table(ZOMBIE, some(elsewhere), none), ZOMBIE, "zombie")
+    same(listed(untouched, false), String(ZOMBIE_GOALS), "a zombie's edited where it adds no such goal")
+    let skeleton = made(f, GoalTable(), SKELETON, "skeleton")
+    let other = made(f, table(SKELETON, some(edits(SKELETON, [removal("BreakDoorGoal", -1)], [], [])), none), SKELETON, "skeleton")
+    same(listed(other, false), listed(skeleton, false), "a skeleton edited by a goal it doesn't add")
+}
+
+// A loaded mob edited in place, edited again the same, and its edits undone: every entry back as
+// its type added it, entry for entry, its controls as they were; a plugin goal added once however
+// often the same edits come.
+fn in_place(f: Facts) {
+    var zombie = made(f, GoalTable(), ZOMBIE, "zombie")
+    let before = whole(zombie)
+    let t = zombie_table()
+    zombie.re_edit_goals(t)
+    same(listed(zombie, false), String(ZOMBIE_EDITED), "a loaded zombie edited")
+    assert(zombie.asks_plugins, "a loaded zombie given a plugin goal asks plugins")
+    zombie.re_edit_goals(t)
+    same(listed(zombie, false), String(ZOMBIE_EDITED), "a loaded zombie edited twice the same")
+    zombie.re_edit_goals(GoalTable())
+    same(whole(zombie), before.copy(), "a loaded zombie's edits undone")
+    same(listed(zombie, false), String(ZOMBIE_GOALS), "a loaded zombie's goals with its edits undone")
+    assert(not zombie.asks_plugins, "a zombie with its edits undone asks no plugin")
+    // One its edits change while it's made with others: back to its type's own once they go.
+    var other = made(f, zombie_table(), ZOMBIE, "zombie")
+    let only = edits(ZOMBIE, [], [moved("RandomLookAroundGoal", -1, 0)], [added(1, 9, FLAG_LOOK)])
+    other.re_edit_goals(table(ZOMBIE, some(only), none))
+    same(listed(other, false), String("4 ZombieAttackTurtleEggGoal, 8 LookAtPlayerGoal, 0 RandomLookAroundGoal, 2 SpearUseGoal, 3 ZombieAttackGoal, 6 MoveThroughVillageGoal, 7 WaterAvoidingRandomStrollGoal, 9 PluginGoal"), "a zombie's edits changed")
+    other.re_edit_goals(GoalTable())
+    same(whole(other), before, "a zombie made edited, its edits undone")
+}
+
+// A goal its type takes out and adds again later, a zombie's door goal, a skeleton's weapon goal
+// and a skeleton horse's trap goal, follows the edits: taken out, or at its new priority.
+fn added_again(f: Facts) {
+    let out = edits(ZOMBIE, [removal("BreakDoorGoal", -1)], [], [])
+    var door = made(f, table(ZOMBIE, some(out), none), ZOMBIE, "zombie")
+    door.set_can_break_doors(true)
+    same(listed(door, false), String(ZOMBIE_GOALS), "a zombie's door goal taken out")
+    let g = door.live_goals()
+    assert(g.flags(g.len() - 1) & FLAG_REMOVED != 0 and g.disabled_for(g.len() - 1), "a zombie's door goal taken out isn't kept from starting")
+    door.set_can_break_doors(false)
+    door.set_can_break_doors(true)
+    assert(door.live_goals().len() == g.len(), "a zombie's door goal taken out, added twice")
+    let later = edits(ZOMBIE, [], [moved("BreakDoorGoal", 1, 9)], [])
+    var moved_door = made(f, table(ZOMBIE, some(later), none), ZOMBIE, "zombie")
+    moved_door.set_can_break_doors(true)
+    same(listed(moved_door, false), "{ZOMBIE_GOALS}, 9 BreakDoorGoal", "a zombie's door goal moved")
+    // A skeleton's melee goal, an anonymous class, by `MeleeAttackGoal`, taken out and added again
+    // as it reassesses its weapon, holding none.
+    let weapon = edits(SKELETON, [], [moved("MeleeAttackGoal", -1, 1)], [])
+    var skeleton = made(f, table(SKELETON, some(weapon), none), SKELETON, "skeleton")
+    let first = listed(skeleton, false)
+    assert(first.ends_with("1 -"), "a skeleton's melee goal moved: {first}")
+    skeleton.reassess_weapon(false, 0)
+    same(listed(skeleton, false), first, "a skeleton's melee goal moved, added again")
+    let trap = edits(SKELETON_HORSE, [], [moved("SkeletonTrapGoal", -1, 3)], [])
+    var horse = made(f, table(SKELETON_HORSE, some(trap), none), SKELETON_HORSE, "skeleton_horse")
+    let plain = listed(horse, false)
+    horse.set_trap(true)
+    same(listed(horse, false), "{plain}, 3 SkeletonTrapGoal", "a skeleton horse trap's goal moved")
+}
+
+// A plugin goal taken out as it runs gives back the controls it took, which its mob lets go of as
+// its `stop` would; one that doesn't run gives back none. A control turned off stays off through
+// edits coming and going.
+fn taken_out_running(f: Facts) {
+    let zombie = made(f, zombie_table(), ZOMBIE, "zombie")
+    var g = zombie.live_goals()
+    let entries = g.plugin_entries()
+    assert(entries.len() == 1, "a zombie's plugin goals: {entries.len()}")
+    let (at, _, _, flags) = entries[0]
+    assert(flags == FLAG_MOVE, "a plugin goal's controls: {flags}")
+    var idle = g.copy()
+    assert(idle.re_edit(none) == 0, "a plugin goal taken out idle gave back controls")
+    g.set_running(at, true)
+    g.set_control(FLAG_LOOK, false)
+    assert(g.re_edit(none) == FLAG_MOVE, "a plugin goal taken out as it ran gave back other controls")
+    assert(g.plugin_entries().is_empty(), "a plugin goal taken out is still there")
+    var looking = -1
+    for i in 0..g.len() {
+        if g.disabled_for(i) and g.flags(i) & FLAG_LOOK != 0 { looking = i32.wrap(i) }
+        assert(g.flags(i) & FLAG_REMOVED == 0, "goal {i} still taken out with no edits")
+    }
+    assert(looking >= 0, "the look control turned off came back on with the edits undone")
+}
+
+// A plugin goal added again as it stands, as a reloaded plugin's new version adds it, keeps its
+// place and runs on. One of the same handle added at another priority, with other controls or
+// every tick is another goal: the old one is taken out, giving back the controls it ran with, and
+// the new one comes after the rest, idle.
+fn added_otherwise(f: Facts) {
+    let zombie = made(f, zombie_table(), ZOMBIE, "zombie")
+    var g = zombie.live_goals()
+    let (at, _, _, _) = g.plugin_entries()[0]
+    g.set_running(at, true)
+    var kept = g.copy()
+    assert(kept.re_edit(zombie_table().of(ZOMBIE, false)) == 0, "a plugin goal added as it stands gave back its controls")
+    let entries = kept.plugin_entries()
+    assert(entries.len() == 1 and entries[0].0 == at and entries[0].2, "a plugin goal added as it stands: {entries.len()} entries")
+    for (priority, flags, every) in [(4, FLAG_MOVE, false), (5, FLAG_MOVE | FLAG_LOOK, false), (5, FLAG_MOVE, true)] {
+        var other = g.copy()
+        var a = added(0, priority, flags)
+        a.every_tick = every
+        let t = table(ZOMBIE, some(edits(ZOMBIE, [removal("RandomLookAroundGoal", -1)], [moved("LookAtPlayerGoal", 8, 1)], [a])), none)
+        assert(other.re_edit(t.of(ZOMBIE, false)) == FLAG_MOVE, "a plugin goal added at {priority} with {flags}, every tick {every}, kept the old one")
+        let now = other.plugin_entries()
+        assert(now.len() == 1 and not now[0].2 and now[0].3 == flags and now[0].0 == g.len() - 1, "a plugin goal added at {priority} with {flags}, every tick {every}: {now.len()} entries")
+    }
+}
+
+// A sulfur cube holding a block and a ghastling have all their goals taken out, `removeAllGoals`:
+// plugins' edits coming add none of their goals to them, and their type's goals made again come
+// with plugins' after them, once each. A plugin goal running as a sulfur cube's goals are taken
+// out, which may come out of its turn, lets go of its target without its plugin.
+fn emptied(f: Facts) {
+    let lf = LivingFacts.new(f)
+    let cube_adds = table(SULFUR_CUBE, some(edits(SULFUR_CUBE, [], [], [added(0, 5, FLAG_MOVE)])), none)
+    var cube = made(f, GoalTable(), SULFUR_CUBE, "sulfur_cube")
+    let plain = listed(cube, false)
+    assert(plain.len() > 0, "a sulfur cube has no goals")
+    cube.swallow(stack_of(String("minecraft:stone")))
+    cube.sulfur_sync_body(none, lf)
+    same(listed(cube, false), String(), "a sulfur cube's goals holding a block")
+    cube.re_edit_goals(cube_adds)
+    same(listed(cube, false), String(), "a sulfur cube holding a block given a plugin goal")
+    let block = cube.living.equipment[BODY_SLOT].copy()
+    cube.living.equipment[BODY_SLOT] = none
+    cube.sulfur_sync_body(block, lf)
+    same(listed(cube, false), "{plain}, 5 PluginGoal", "a sulfur cube's goals made again with a plugin goal")
+    var ghast = made(f, GoalTable(), HAPPY_GHAST, "happy_ghast")
+    let grown = listed(ghast, false)
+    ghast.set_age(-24000)
+    same(listed(ghast, false), String(), "a ghastling's goals")
+    ghast.re_edit_goals(table(HAPPY_GHAST, some(edits(HAPPY_GHAST, [], [], [added(0, 5, FLAG_MOVE)])), none))
+    same(listed(ghast, false), String(), "a ghastling given a plugin goal")
+    ghast.set_age(0)
+    same(listed(ghast, false), "{grown}, 5 PluginGoal", "a happy ghast grown with a plugin goal")
+    // A plugin goal taking the target control, running as the cube swallows a block.
+    var taking = made(f, table(SULFUR_CUBE, some(edits(SULFUR_CUBE, [], [], [added(1, 5, FLAG_TARGET)])), none), SULFUR_CUBE, "sulfur_cube")
+    var g = taking.take_live_goals()
+    let (at, _, _, _) = g.plugin_entries()[0]
+    g.set_running(at, true)
+    taking.put_live_goals(g)
+    taking.target = some(42)
+    taking.swallow(stack_of(String("minecraft:stone")))
+    taking.sulfur_sync_body(none, lf)
+    assert(taking.target == none and listed(taking, false).len() == 0, "a plugin goal running as a sulfur cube's goals were taken out kept its target")
+}
+
+// A plugin goal's `Target` and `Attack` orders name any mob within its mob's follow range: one it
+// follows, else one the level made once as its entities began their ticks, so a mob with plugin
+// goals, target goals among them, looks only among its own type's prey each tick, as without.
+fn naming_targets(f: Facts) {
+    let taking = table(COW, some(edits(COW, [], [], [added(0, 5, FLAG_MOVE | FLAG_TARGET)])), none)
+    let cow = made(f, taking, COW, "cow")
+    assert(cow.asks_plugins and not cow.wants_prey(), "a cow with a plugin goal taking the target control looks for prey")
+    let picker = made(f, table(ZOMBIE, none, some(edits(ZOMBIE, [], [], [added(1, 1, 0)]))), ZOMBIE, "zombie")
+    assert(picker.asks_plugins and picker.wants_prey() and not picker.prey_wants_species(PIG), "a zombie with a plugin target goal looks among pigs each tick")
+    let lf = LivingFacts.new(f)
+    let near = Follower { id: 40, x: 6.5, y: 1.0, z: 0.5, eyes: 0.6f32, spectator: false, dead: false, species: PIG }
+    let far = Follower { id: 41, x: 100.5, y: 1.0, z: 0.5, eyes: 0.6f32, spectator: false, dead: false, species: PIG }
+    let named: List<Follower> = [near.copy(), far.copy()]
+    let followed: List<Follower> = [far.copy()]
+    let nobody = List<Follower>()
+    for (mb, what) in [(cow, "cow"), (picker, "zombie")] {
+        let got = named_id(mb, nobody, named, 40, lf)
+        assert(got == 40, "a {what}'s plugin goal names a pig near it: {got}")
+        assert(named_id(mb, nobody, named, 41, lf) == -1, "a {what}'s plugin goal names a pig beyond its follow range")
+        assert(named_id(mb, nobody, named, 42, lf) == -1, "a {what}'s plugin goal names a mob the level didn't make")
+        assert(named_id(mb, nobody, nobody, 40, lf) == -1, "a {what}'s plugin goal names a pig with none named")
+        let kept = named_id(mb, followed, named, 41, lf)
+        assert(kept == 41, "a {what} doesn't find a pig it follows: {kept}")
+    }
+}
+
+// The ID of the mob `id` that `mb`'s plugin goal's orders find, `Mob.ordered`, -1 for none.
+fn named_id(mb: Mob, players: List<Follower>, named: List<Follower>, id: i32, lf: LivingFacts) -> i32 {
+    if let p = mb.ordered_for_test(players, named, id, lf) {
+        return p.id
+    }
+    return -1
+}
+
+// A goal caller that answers yes to every call.
+struct Answering {}
+
+impl GoalCalls for Answering {
+    fn call(self, mob: Mob, goal: PluginGoal, phase: i32) -> GoalAnswer? {
+        _ = mob.species + phase
+        _ = goal.handle
+        return some(GoalAnswer { yes: true })
+    }
+}
+
+// Whether `level` answers yes for the plugin goal `goal` of `mb`, as its `can_use`.
+fn answers<L: MobLight>(level: L, mb: Mob, goal: PluginGoal) -> bool {
+    if let a = level.plugin_goal(mb, goal, 0) { return a.yes }
+    return false
+}
+
+// A worker's view of a level, `Level.mob_view`, calls no plugin goal: made from a level whose
+// caller answers, it answers none, as a level without one does, which a goal takes as no.
+fn worker_view(f: Facts) {
+    let mb = made(f, zombie_table(), ZOMBIE, "zombie")
+    let goal = PluginGoal { plugin: 0u32, handle: 0x600000u64 }
+    var level = Level.new(0, 0)
+    assert(not answers(level, mb, goal), "a level without a goal caller called a plugin goal")
+    level.plugin_goals = some(Answering {})
+    let terrain = level.mob_terrain(none)
+    var view = Box(Level.new(0, 0))
+    level.mob_view(mut view, terrain)
+    assert(answers(level, mb, goal), "the level's goal caller didn't answer")
+    assert(not answers(view.value, mb, goal), "a worker's view of the level called a plugin goal")
+}
+
+pub fn main() {
+    let f = facts()
+    worker_view(f)
+    as_made(f)
+    naming_targets(f)
+    in_place(f)
+    added_again(f)
+    taken_out_running(f)
+    added_otherwise(f)
+    emptied(f)
+    println("ok")
+}

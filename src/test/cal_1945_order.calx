@@ -21,9 +21,25 @@
 ///   older snapshot's, 1.
 /// - `kept_where_time_stands`: with the game's time frozen, a full save's write of E after the
 ///   threads were asked at the tick that stands is kept by the next prune, which lets go of only
-///   the ticks before it.
+///   the records taken before the base of the full save they were asked about.
 /// - `kept_where_time_stood`: the same with E unloading at the tick that stands, and the time
 ///   running again before the next full save, which writes E no more.
+/// - `repeated_by_the_saver`: the saver's snapshot of E of the tick the threads were asked at,
+///   taken after the full save while the game's time stands there, which the next full save's
+///   prune keeps, is written again once E's back to it after the log's newer write of the count 2,
+///   so a crash brings back the count 3, not 2.
+/// - `repeated_by_the_log`: the same with the log's write of that tick, the saver's newer snapshot
+///   and a later full save's write of E.
+/// - `repeated_where_a_save_prunes`: the same with that later full save the one that prunes, whose
+///   own write of E is handed the log before the log's told the repeat.
+/// - `dropped_before_the_save`: the saver's snapshot of E of a full save's tick, taken before it,
+///   and the full save's write of E to the log at that tick: the next full save's prune lets go of
+///   the snapshot, so a crash brings back the log's count 2, not the snapshot's 1, which recovery
+///   would take as the saver's of the same tick.
+/// - `written_again_after_the_base`: with the game's time frozen, the saver's snapshot of E taken
+///   after a full save's base, the same as its one from before it, is written again, not left out,
+///   so the next full save's prune, which lets go of that one, leaves the saver's count 3 over the
+///   log's write of the count 2 at that tick.
 module test.cal_1945_order
 
 import server.log.{Entry}
@@ -73,6 +89,23 @@ pub fn e_records(rescue: String, prefix: str) -> List<(u64, List<u8>)> {
     return out
 }
 
+// Whether the journal files of `prefix` in `rescue` hold a record of E that isn't among `before`,
+// by its tick and bytes.
+fn holds_new(rescue: String, prefix: str, before: List<(u64, List<u8>)>) -> bool {
+    for (t, bytes) in e_records(rescue, prefix) {
+        var seen = false
+        for (bt, bb) in before {
+            if bt == t and bb == bytes {
+                seen = true
+            }
+        }
+        if not seen {
+            return true
+        }
+    }
+    return false
+}
+
 /// Whether the entity log holds a record of E of the tick `at` or before.
 pub fn log_holds(rescue: String, at: u64) -> bool {
     for (t, _) in e_records(rescue, LOG) {
@@ -110,8 +143,8 @@ pub fn drain_io(rig: mut Rig) {
 }
 
 /// Ticks till the chunk and entity threads are asked to say they've written the last full save,
-/// then steps the loop till they all have: the full save's tick, which the next full save's prune
-/// lets go of the records of and before.
+/// then steps the loop till they all have: the full save's tick, whose records taken before its
+/// base the next full save's prune lets go of (CAL-1976).
 pub fn probes_answered(rig: mut Rig) -> u64 {
     var ticks = 0
     loop {
@@ -129,11 +162,10 @@ pub fn probes_answered(rig: mut Rig) -> u64 {
     }
 }
 
-/// A server whose journal's in `<case>-rescue`, its first full save done and the chunk and entity
-/// threads having said they've written it: the saver's journal holding E with the item's count 1,
-/// the entity log, and the world, with its count 2. The rig, the world's folder, the rescue folder
-/// and the first full save's tick.
-pub fn start(v: Vanilla, rsa: RsaKey, name: String) -> (Rig, String, String, u64) {
+/// A server whose journal's in `<case>-rescue`, with no full save yet, and the saver's journal
+/// holding E with the item's count 1, of the tick the game's time is at. The rig, the world's
+/// folder and the rescue folder.
+pub fn opened(v: Vanilla, rsa: RsaKey, name: String) -> (Rig, String, String) {
     let folder = "{WORLDS}/cal-1945-{name}"
     let rescue = "{WORLDS}/cal-1945-{name}-rescue"
     fresh(rescue.copy())
@@ -159,6 +191,16 @@ pub fn start(v: Vanilla, rsa: RsaKey, name: String) -> (Rig, String, String, u64
         wait_saves(mut rig)
         ticks += 1
     }
+    return (rig, folder, rescue)
+}
+
+/// A server whose journal's in `<case>-rescue`, its first full save done and the chunk and entity
+/// threads having said they've written it: the saver's journal holding E with the item's count 1,
+/// the entity log, and the world, with its count 2. The rig, the world's folder, the rescue folder
+/// and the first full save's tick.
+pub fn start(v: Vanilla, rsa: RsaKey, name: String) -> (Rig, String, String, u64) {
+    let (opened_rig, folder, rescue) = opened(v, rsa, name.copy())
+    var rig = opened_rig
     // The item changed since, the saver's next snapshot of E 40 batches away; the first full save
     // writes E to the entity thread with count 2 without snapshotting E into the saver's journal,
     // so the saver's snapshot with count 1 stays older than the log's write with count 2.
@@ -288,14 +330,14 @@ fn kept_where_a_file_stays(v: Vanilla, rsa: RsaKey, failures: mut List<String>) 
         if let p = repeat_written(mut rig, rescue.copy(), at) {
             failures.push("kept_where_a_file_stays: {p}")
         }
-        // Once it's gone, each full save's prune goes through to the log. E's write again is newer
-        // than the second full save, whose records the third lets go of, and the log's prune
-        // starts no new file while each key's newest record is newer, so the write of `at` stays
-        // behind it in the file till the fourth full save's prune lets go of the write again too.
+        // Once it's gone, each full save's prune goes through to the log, each with a new file, as
+        // the log's holds a record taken before that save's base, E's write of `at` or the ones
+        // after it, though newer, superseded or not (CAL-1976).
         remove_dir_all(stays)!
         _ = rig.server.take_logs()
         for n in 3..5 {
             let before = probes_answered(mut rig)
+            let file = newest_file(rescue.copy(), LOG)
             if not second_save(mut rig, before) {
                 failures.push("kept_where_a_file_stays: full save {n} didn't have the logs wait on tick {before}")
             }
@@ -304,6 +346,9 @@ fn kept_where_a_file_stays(v: Vanilla, rsa: RsaKey, failures: mut List<String>) 
             drain_io(mut rig)
             if let w = rig.server.journal_logs_waiting() {
                 failures.push("kept_where_a_file_stays: after full save {n}, the logs still wait on {w} after a tick read the saver's reply")
+            }
+            if newest_file(rescue.copy(), LOG) <= file {
+                failures.push("kept_where_a_file_stays: full save {n}'s prune started no new file of the entity log, its newest still {file}")
             }
         }
         if logged(mut rig, "is still there") {
@@ -316,10 +361,11 @@ fn kept_where_a_file_stays(v: Vanilla, rsa: RsaKey, failures: mut List<String>) 
     finish(mut rig, folder, rescue)
 }
 
-// The saver's journal files' numbers in `rescue`, the newest last.
-fn saver_newest(rescue: String) -> u64 {
+// The number of the newest of the journal files of `prefix` in `rescue`, the saver's with
+// "journal".
+fn newest_file(rescue: String, prefix: str) -> u64 {
     var n: u64 = 0
-    for (k, _) in journal_files(rescue, String("journal")) {
+    for (k, _) in journal_files(rescue, String(prefix)) {
         if k > n {
             n = k
         }
@@ -337,21 +383,9 @@ fn e_snbt(folder: String) -> String {
     return t.to_snbt()
 }
 
-fn kept_where_the_saver_fails(v: Vanilla, rsa: RsaKey, failures: mut List<String>) {
-    let (started, folder, rescue, at) = start(v, rsa, String("fails"))
-    var rig = started
-    // The full save's base starts the saver's next file, and its prune the one after, which
-    // can't be: a folder where it's written first.
-    let blocked = "{rescue}/journal-{saver_newest(rescue.copy()) + 2}.bin.tmp"
-    make_dir_all(blocked.copy())!
-    _ = rig.server.take_logs()
-    if not second_save(mut rig, at) {
-        failures.push("kept_where_the_saver_fails: the second full save didn't have the logs wait on tick {at}")
-    }
-    wait_saves(mut rig)
-    drain_io(mut rig)
-    let before_tick = log_holds(rescue.copy(), at)
-    // A crash now, before the saver's next batch: what the next start brings back of E.
+// What a crash now brings back of E, as SNBT: a recovery of a copy of the files in `rescue` into a
+// world folder beside `folder` with only its level.dat. Or why it couldn't.
+fn after_a_crash(rescue: String, folder: String) -> String {
     let crashed = "{rescue}-crashed"
     let restored = "{folder}-restored"
     fresh(crashed.copy())
@@ -368,6 +402,27 @@ fn kept_where_the_saver_fails(v: Vanilla, rsa: RsaKey, failures: mut List<String
         Recovery.Refused(why) => "refused: {why}",
         Recovery.Retry(why) => "retry: {why}",
     }
+    remove_dir_all(crashed)!
+    remove_dir_all(restored)!
+    return back
+}
+
+fn kept_where_the_saver_fails(v: Vanilla, rsa: RsaKey, failures: mut List<String>) {
+    let (started, folder, rescue, at) = start(v, rsa, String("fails"))
+    var rig = started
+    // The full save's base starts the saver's next file, and its prune the one after, which
+    // can't be: a folder where it's written first.
+    let blocked = "{rescue}/journal-{newest_file(rescue.copy(), "journal") + 2}.bin.tmp"
+    make_dir_all(blocked.copy())!
+    _ = rig.server.take_logs()
+    if not second_save(mut rig, at) {
+        failures.push("kept_where_the_saver_fails: the second full save didn't have the logs wait on tick {at}")
+    }
+    wait_saves(mut rig)
+    drain_io(mut rig)
+    let before_tick = log_holds(rescue.copy(), at)
+    // A crash now, before the saver's next batch: what the next start brings back of E.
+    let back = after_a_crash(rescue.copy(), folder.copy())
     if not back.contains("count:2") {
         failures.push("kept_where_the_saver_fails: a crash after the saver's prune failed brings E back as {back}, not with the count 2 the world has")
     }
@@ -386,16 +441,15 @@ fn kept_where_the_saver_fails(v: Vanilla, rsa: RsaKey, failures: mut List<String
         failures.push("kept_where_the_saver_fails: no warning that the saver's file before is still there")
     }
     remove_dir_all(blocked)!
-    remove_dir_all(crashed)!
-    remove_dir_all(restored)!
     finish(mut rig, folder, rescue)
 }
 
 // With the game's time frozen, E loaded, a full save asks the threads to say they've written it at
 // the end of the tick that stands; E's item's count is then set to 3, and the next full save writes
-// E, of that tick but after the threads were asked. Its prune lets go of only the ticks before, so
-// the log keeps that write once the saver's reply is read, where letting go of that tick too would
-// leave nothing of it a recovery could read while a store that buffers hasn't written it.
+// E, of that tick but after the threads were asked. Its prune lets go of only the records taken
+// before the base of the full save they were asked about (CAL-1976), so the log keeps that write
+// once the saver's reply is read, where letting go of that tick would leave nothing of it a
+// recovery could read while a store that buffers hasn't written it.
 fn kept_where_time_stands(v: Vanilla, rsa: RsaKey, failures: mut List<String>) {
     let (started, folder, rescue, _) = start(v, rsa, String("frozen"))
     var rig = started
@@ -410,24 +464,26 @@ fn kept_where_time_stands(v: Vanilla, rsa: RsaKey, failures: mut List<String>) {
     drain_io(mut rig)
     rig.console(String("data modify entity @e[tag=e,limit=1] Item.count set value 3"))
     rig.tick_n(1)
-    let before = e_records(rescue.copy(), LOG).len()
+    let before = e_records(rescue.copy(), LOG)
     rig.server.save_everything()
     let waiting = rig.server.journal_logs_waiting()
     wait_saves(mut rig)
-    if waiting != some(at - 1) {
-        failures.push("kept_where_time_stands: the logs wait on {waiting}, not tick {at - 1}, the one before the tick the threads were asked at, which stands")
+    if waiting != some(at) {
+        failures.push("kept_where_time_stands: the logs wait on {waiting}, not the full save of tick {at}, the one the threads were asked at, which stands")
     }
-    // The saver's reply read, the logs' prune done, and the gated entity write committed to the log.
+    // The saver's reply read, the logs' prune done, and the gated entity write committed to the
+    // log. The prune lets go of the full save before's write of E, taken before its base, so the
+    // log may hold no more records of E than before, only another.
     var ticks = 0
-    while (rig.server.journal_logs_waiting() != none or e_records(rescue.copy(), LOG).len() <= before) and ticks < 400 {
+    while (rig.server.journal_logs_waiting() != none or not holds_new(rescue.copy(), LOG, before.copy())) and ticks < 400 {
         rig.tick_step()
         wait_saves(mut rig)
         drain_io(mut rig)
         ticks += 1
     }
     let writes = e_records(rescue.copy(), LOG)
-    if writes.len() <= before or writes[writes.len() - 1].0 != at {
-        failures.push("kept_where_time_stands: the full save didn't write E to the log at tick {at}: {writes.len()} records, {before} before")
+    if not holds_new(rescue.copy(), LOG, before.copy()) or writes[writes.len() - 1].0 != at {
+        failures.push("kept_where_time_stands: the full save didn't write E to the log at tick {at}: {writes.len()} records, {before.len()} before")
         finish(mut rig, folder, rescue)
         return
     }
@@ -446,7 +502,8 @@ fn kept_where_time_stands(v: Vanilla, rsa: RsaKey, failures: mut List<String>) {
 
 // The game's time frozen at the tick the threads were asked at, E unloads, its write of that tick
 // after them, and the time runs again before the next full save: its prune still lets go of only
-// the ticks before, as no full save writes E again.
+// the records taken before the base of the full save they were asked about, as no full save writes
+// E again.
 fn kept_where_time_stood(v: Vanilla, rsa: RsaKey, failures: mut List<String>) {
     let (started, folder, rescue, _) = start(v, rsa, String("stood"))
     var rig = started
@@ -491,8 +548,8 @@ fn kept_where_time_stood(v: Vanilla, rsa: RsaKey, failures: mut List<String>) {
     let waiting = rig.server.journal_logs_waiting()
     wait_saves(mut rig)
     drain_io(mut rig)
-    if waiting != some(at - 1) {
-        failures.push("kept_where_time_stood: the logs wait on {waiting}, not tick {at - 1}, the one before the tick the threads were asked at, which stood after")
+    if waiting != some(at) {
+        failures.push("kept_where_time_stood: the logs wait on {waiting}, not the full save of tick {at}, the one the threads were asked at, which stood after")
     }
     ticks = 0
     while rig.server.journal_logs_waiting() != none and ticks < 400 {
@@ -513,6 +570,317 @@ fn kept_where_time_stood(v: Vanilla, rsa: RsaKey, failures: mut List<String>) {
     finish(mut rig, folder, rescue)
 }
 
+// Whether the journal files of `prefix` in `rescue` hold a record of E of a tick after `after`.
+fn holds_after(rescue: String, prefix: str, after: u64) -> bool {
+    for (t, _) in e_records(rescue, prefix) {
+        if t > after {
+            return true
+        }
+    }
+    return false
+}
+
+// With the game's time frozen, a full save, then the item's count set to 3: the saver's next
+// snapshot of E is of the tick the threads are asked at, taken after the full save, which the next
+// full save's prune keeps (CAL-1976). The time running again and the count set to 2, that full save
+// writes E to the log; with it set back to 3, the saver's next snapshot of E is the same as the one
+// it kept, and it writes it again, not left out, as it would with that one let go of: a crash brings
+// E back with the count 3 the world has, not the log's 2, newer than the snapshot kept.
+fn repeated_by_the_saver(v: Vanilla, rsa: RsaKey, failures: mut List<String>) {
+    let (opened_rig, folder, rescue) = opened(v, rsa, String("saver"))
+    var rig = opened_rig
+    rig.console(String("tick freeze"))
+    rig.tick_n(1)
+    rig.server.save_everything()
+    wait_saves(mut rig)
+    let at = probes_answered(mut rig)
+    wait_saves(mut rig)
+    drain_io(mut rig)
+    let before = e_records(rescue.copy(), "journal").len()
+    rig.console(String("data modify entity @e[tag=e,limit=1] Item.count set value 3"))
+    // The saver's next snapshot of E, within the 40 batches of its share, at the tick that stands.
+    var ticks = 0
+    while e_records(rescue.copy(), "journal").len() <= before and ticks < 400 {
+        rig.tick_step()
+        wait_saves(mut rig)
+        ticks += 1
+    }
+    let snapshots = e_records(rescue.copy(), "journal")
+    if snapshots.len() <= before or snapshots[snapshots.len() - 1].0 != at {
+        failures.push("repeated_by_the_saver: the saver didn't snapshot E with the count 3 at tick {at}, which stands")
+        finish(mut rig, folder, rescue)
+        return
+    }
+    rig.console(String("tick unfreeze"))
+    rig.console(String("data modify entity @e[tag=e,limit=1] Item.count set value 2"))
+    rig.tick_n(1)
+    rig.server.save_everything()
+    let waiting = rig.server.journal_logs_waiting()
+    rig.console(String("data modify entity @e[tag=e,limit=1] Item.count set value 3"))
+    if waiting != some(at) {
+        failures.push("repeated_by_the_saver: the logs wait on {waiting}, not tick {at}")
+    }
+    // The log's write of E with the count 2, and the saver's next snapshot of it, within the 40
+    // batches of its share.
+    ticks = 0
+    while not (holds_after(rescue.copy(), LOG, at) and holds_after(rescue.copy(), "journal", at)) and ticks < 400 {
+        rig.tick_step()
+        wait_saves(mut rig)
+        drain_io(mut rig)
+        ticks += 1
+    }
+    if not holds_after(rescue.copy(), LOG, at) {
+        failures.push("repeated_by_the_saver: the second full save's write of E never reached the log")
+    }
+    let back = after_a_crash(rescue.copy(), folder.copy())
+    if not back.contains("count:3") {
+        failures.push("repeated_by_the_saver: a crash brings E back as {back}, not with the count 3 the world has: the saver left its snapshot out as the same as its one of tick {at}, older than the log's write of the count 2")
+    }
+    finish(mut rig, folder, rescue)
+}
+
+// The tick of the newest of E's records in the journal files of `prefix` in `rescue`, 0 with none.
+fn newest(rescue: String, prefix: str) -> u64 {
+    var most: u64 = 0
+    for (t, _) in e_records(rescue, prefix) {
+        if t > most {
+            most = t
+        }
+    }
+    return most
+}
+
+// The same with the journals' parts swapped: the first full save's write of E to the log is of the
+// tick the threads are asked at. The second full save writes E again, the same, as the first's
+// write was taken before the first's base, and its prune lets go of the first's write and keeps its
+// own (CAL-1976). With the item's count set to 2, the saver snapshots E; with it set back to 1, a
+// third full save's write of E is the same as the one the log kept, and it writes it again, as that
+// one was taken before the second's base: a crash brings E back with the count 1, not the saver's
+// 2, newer than the write kept. The third is made with saving off, so it prunes nothing.
+fn repeated_by_the_log(v: Vanilla, rsa: RsaKey, failures: mut List<String>) {
+    let (opened_rig, folder, rescue) = opened(v, rsa, String("log"))
+    var rig = opened_rig
+    rig.server.save_everything()
+    wait_saves(mut rig)
+    let at = probes_answered(mut rig)
+    wait_saves(mut rig)
+    drain_io(mut rig)
+    if newest(rescue.copy(), LOG) != at {
+        failures.push("repeated_by_the_log: the log's newest write of E is of tick {newest(rescue.copy(), LOG)}, not {at}, the first full save's")
+        finish(mut rig, folder, rescue)
+        return
+    }
+    rig.tick_n(1)
+    rig.server.save_everything()
+    let waiting = rig.server.journal_logs_waiting()
+    if waiting != some(at) {
+        failures.push("repeated_by_the_log: the logs wait on {waiting}, not tick {at}")
+    }
+    // The saver's reply read and the logs' prune done, which lets go of the first full save's
+    // write of E and keeps the second's.
+    var ticks = 0
+    while rig.server.journal_logs_waiting() != none and ticks < 400 {
+        rig.tick_step()
+        wait_saves(mut rig)
+        ticks += 1
+    }
+    drain_io(mut rig)
+    rig.console(String("data modify entity @e[tag=e,limit=1] Item.count set value 2"))
+    let second = u64.wrap(rig.game_time())
+    ticks = 0
+    while not holds_after(rescue.copy(), "journal", second) and ticks < 400 {
+        rig.tick_step()
+        wait_saves(mut rig)
+        ticks += 1
+    }
+    let snapshot = newest(rescue.copy(), "journal")
+    if snapshot <= second {
+        failures.push("repeated_by_the_log: the saver never snapshotted E with the count 2")
+        finish(mut rig, folder, rescue)
+        return
+    }
+    rig.console(String("data modify entity @e[tag=e,limit=1] Item.count set value 1"))
+    rig.tick_n(1)
+    rig.console(String("save-off"))
+    rig.server.save_everything()
+    rig.console(String("save-on"))
+    // The third full save's write of E on the disk, which waits for the saver's batch after it,
+    // well before the saver's next snapshot of E, 40 batches from the last.
+    ticks = 0
+    while not holds_after(rescue.copy(), LOG, snapshot) and ticks < 40 {
+        rig.tick_step()
+        wait_saves(mut rig)
+        drain_io(mut rig)
+        ticks += 1
+    }
+    if newest(rescue.copy(), "journal") != snapshot {
+        failures.push("repeated_by_the_log: the saver snapshotted E again, at tick {newest(rescue.copy(), "journal")}, before the crash")
+    }
+    let back = after_a_crash(rescue.copy(), folder.copy())
+    if not back.contains("count:1") {
+        failures.push("repeated_by_the_log: a crash brings E back as {back}, not with the count 1 the world has: the log left the third full save's write out as the same as the second's, older than the saver's snapshot of the count 2 at {snapshot}")
+    }
+    finish(mut rig, folder, rescue)
+}
+
+// The same with the later full save the one that prunes: the first full save's write of E is of
+// the tick the threads are asked at; with the item's count set to 2, the saver snapshots E; with it
+// set back to 1, the second full save's write of E, handed the log before the log's told the repeat
+// of that tick, is the same as the first's, and it's still written again, as the first's was taken
+// before the first full save's base, and the second's prune lets go of it: a crash brings E back
+// with the count 1, not the saver's 2, newer than the first's write (CAL-1976).
+fn repeated_where_a_save_prunes(v: Vanilla, rsa: RsaKey, failures: mut List<String>) {
+    let (opened_rig, folder, rescue) = opened(v, rsa, String("prunes"))
+    var rig = opened_rig
+    rig.server.save_everything()
+    wait_saves(mut rig)
+    let at = probes_answered(mut rig)
+    wait_saves(mut rig)
+    drain_io(mut rig)
+    if newest(rescue.copy(), LOG) != at {
+        failures.push("repeated_where_a_save_prunes: the log's newest write of E is of tick {newest(rescue.copy(), LOG)}, not {at}, the first full save's")
+        finish(mut rig, folder, rescue)
+        return
+    }
+    rig.console(String("data modify entity @e[tag=e,limit=1] Item.count set value 2"))
+    let changed = u64.wrap(rig.game_time())
+    var ticks = 0
+    while not holds_after(rescue.copy(), "journal", changed) and ticks < 400 {
+        rig.tick_step()
+        wait_saves(mut rig)
+        ticks += 1
+    }
+    let snapshot = newest(rescue.copy(), "journal")
+    if snapshot <= changed {
+        failures.push("repeated_where_a_save_prunes: the saver never snapshotted E with the count 2")
+        finish(mut rig, folder, rescue)
+        return
+    }
+    rig.console(String("data modify entity @e[tag=e,limit=1] Item.count set value 1"))
+    rig.tick_n(1)
+    rig.server.save_everything()
+    let waiting = rig.server.journal_logs_waiting()
+    if waiting != some(at) {
+        failures.push("repeated_where_a_save_prunes: the logs wait on {waiting}, not tick {at}")
+    }
+    // The second full save's write of E on the disk, which waits for the saver's batch after it,
+    // well before the saver's next snapshot of E, 40 batches from the last.
+    ticks = 0
+    while not holds_after(rescue.copy(), LOG, snapshot) and ticks < 40 {
+        rig.tick_step()
+        wait_saves(mut rig)
+        drain_io(mut rig)
+        ticks += 1
+    }
+    if newest(rescue.copy(), "journal") != snapshot {
+        failures.push("repeated_where_a_save_prunes: the saver snapshotted E again, at tick {newest(rescue.copy(), "journal")}, before the crash")
+    }
+    let back = after_a_crash(rescue.copy(), folder.copy())
+    if not back.contains("count:1") {
+        failures.push("repeated_where_a_save_prunes: a crash brings E back as {back}, not with the count 1 the world has: the log left the second full save's write out as the same as its one of tick {at}, older than the saver's snapshot of the count 2 at {snapshot}")
+    }
+    finish(mut rig, folder, rescue)
+}
+
+// The saver's snapshot of E is of the tick the game's time is at; the item's count is set to 2,
+// and a full save at that tick writes E to the log, after the snapshot but of the same tick, which
+// recovery would take as the saver's. The next full save's prune lets go of the saver's records of
+// the tick the threads were asked at that were taken before the base of the full save they were
+// asked about, though not those taken after: a crash once the saver's done brings E back with the
+// count 2, the log's, not the snapshot's 1 (CAL-1976).
+fn dropped_before_the_save(v: Vanilla, rsa: RsaKey, failures: mut List<String>) {
+    let (opened_rig, folder, rescue) = opened(v, rsa, String("before"))
+    var rig = opened_rig
+    let s = newest(rescue.copy(), "journal")
+    rig.console(String("data modify entity @e[tag=e,limit=1] Item.count set value 2"))
+    rig.server.save_everything()
+    wait_saves(mut rig)
+    let at = probes_answered(mut rig)
+    wait_saves(mut rig)
+    drain_io(mut rig)
+    let written = newest(rescue.copy(), LOG)
+    if s != at or written != at or newest(rescue.copy(), "journal") != s {
+        failures.push("dropped_before_the_save: the saver's snapshot of E is of tick {s}, its newest of {newest(rescue.copy(), "journal")}, and the log's newest write of {written}, not all of {at}, the one the threads were asked at")
+        finish(mut rig, folder, rescue)
+        return
+    }
+    rig.server.save_everything()
+    let waiting = rig.server.journal_logs_waiting()
+    wait_saves(mut rig)
+    drain_io(mut rig)
+    if waiting != some(at) {
+        failures.push("dropped_before_the_save: the logs wait on {waiting}, not tick {at}")
+    }
+    // A crash now, the saver's prune done, before a tick reads its reply.
+    let back = after_a_crash(rescue.copy(), folder.copy())
+    if not back.contains("count:2") {
+        failures.push("dropped_before_the_save: a crash brings E back as {back}, not with the count 2 the world has: the prune kept the saver's snapshot of the count 1 of tick {at}, taken before the full save whose write of the count 2 the log holds at that tick")
+    }
+    finish(mut rig, folder, rescue)
+}
+
+// With the game's time frozen, the item's count set to 3 and the saver's snapshot of E taken; the
+// count set to 2, a full save writing E to the log at that tick, and the count set back to 3 right
+// after it: the saver's next snapshot of E, taken after that full save's base, is the same as its
+// one from before, and it writes it again, not left out. The next full save, still at that tick,
+// prunes what the threads said they'd written of the first, the snapshot from before its base
+// among it: a crash right after, before the log takes the second's write, brings E back with the
+// count 3 the world has, not the log's 2 (CAL-1976).
+fn written_again_after_the_base(v: Vanilla, rsa: RsaKey, failures: mut List<String>) {
+    let (opened_rig, folder, rescue) = opened(v, rsa, String("again"))
+    var rig = opened_rig
+    rig.console(String("tick freeze"))
+    rig.tick_n(1)
+    let before = e_records(rescue.copy(), "journal").len()
+    rig.console(String("data modify entity @e[tag=e,limit=1] Item.count set value 3"))
+    var ticks = 0
+    while e_records(rescue.copy(), "journal").len() <= before and ticks < 400 {
+        rig.tick_step()
+        wait_saves(mut rig)
+        ticks += 1
+    }
+    let at = u64.wrap(rig.game_time())
+    if newest(rescue.copy(), "journal") != at {
+        failures.push("written_again_after_the_base: the saver didn't snapshot E with the count 3 at tick {at}, which stands")
+        finish(mut rig, folder, rescue)
+        return
+    }
+    rig.console(String("data modify entity @e[tag=e,limit=1] Item.count set value 2"))
+    rig.server.save_everything()
+    rig.console(String("data modify entity @e[tag=e,limit=1] Item.count set value 3"))
+    wait_saves(mut rig)
+    let shares = e_records(rescue.copy(), "journal").len()
+    // The saver's next share of E, within the 40 batches of its share, at the tick that stands.
+    ticks = 0
+    while e_records(rescue.copy(), "journal").len() <= shares and ticks < 400 {
+        rig.tick_step()
+        wait_saves(mut rig)
+        ticks += 1
+    }
+    let asked = probes_answered(mut rig)
+    wait_saves(mut rig)
+    drain_io(mut rig)
+    if asked != at or newest(rescue.copy(), LOG) != at {
+        failures.push("written_again_after_the_base: the threads were asked at tick {asked} and the log's newest write of E is of tick {newest(rescue.copy(), LOG)}, not both of {at}, which stands")
+        finish(mut rig, folder, rescue)
+        return
+    }
+    let writes = e_records(rescue.copy(), LOG).len()
+    rig.server.save_everything()
+    wait_saves(mut rig)
+    drain_io(mut rig)
+    // A crash now, the saver's prune done, before a tick reads its reply or the log takes the
+    // second full save's write of E, which waits for the saver's next batch.
+    if e_records(rescue.copy(), LOG).len() != writes {
+        failures.push("written_again_after_the_base: the second full save's write of E reached the log before the crash")
+    }
+    let back = after_a_crash(rescue.copy(), folder.copy())
+    if not back.contains("count:3") {
+        failures.push("written_again_after_the_base: a crash brings E back as {back}, not with the count 3 the world has: the saver left its snapshot taken after the first full save's base out as the same as its one from before, which the second's prune let go of, so the log's write of the count 2 of tick {at} is all that's left")
+    }
+    finish(mut rig, folder, rescue)
+}
+
 pub fn main() {
     let v = load_vanilla_data()
     let rsa = RsaKey.generate(1024)
@@ -522,6 +890,11 @@ pub fn main() {
     kept_where_the_saver_fails(v, rsa, mut failures)
     kept_where_time_stands(v, rsa, mut failures)
     kept_where_time_stood(v, rsa, mut failures)
+    repeated_by_the_saver(v, rsa, mut failures)
+    repeated_by_the_log(v, rsa, mut failures)
+    repeated_where_a_save_prunes(v, rsa, mut failures)
+    dropped_before_the_save(v, rsa, mut failures)
+    written_again_after_the_base(v, rsa, mut failures)
     for f in failures {
         eprintln("cal_1945_order: {f}")
     }

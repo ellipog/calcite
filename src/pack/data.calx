@@ -8,8 +8,9 @@ module pack.data
 
 import pack.meta.{Block, blocks_namespace, blocks_path}
 import server.log.{Entry}
-import std.fs.{FsError, is_dir, is_file, read as read_path}
+import std.fs.{FsError, is_dir, is_file, read as read_path, read_part}
 import std.zip.{Zip}
+import std.zlib.{Format, decompress}
 import storage.world.{exception}
 
 /// Where a file's bytes are: an entry of one of the archives, read already, from a folder, or a
@@ -17,9 +18,18 @@ import storage.world.{exception}
 /// (CAL-958).
 pub enum Place {
     Archive(usize, usize)
+    DiskArchive(usize)
     Bytes(List<u8>)
     SharedBytes(Shared<List<u8>>)
     File(String)
+}
+
+struct DiskEntry {
+    name_off: u32
+    name_len: u16
+    method: u16
+    data_off: u32
+    comp_size: u32
 }
 
 /// A pack as a lookup of a file walks the packs, `FallbackResourceManager.getResource`
@@ -51,22 +61,155 @@ pub struct Data {
     packs: List<DataPack> = List<DataPack>()
     live: bool = false
     archived: Map<String, List<(usize, Place)>> = Map<String, List<(usize, Place)>>()
+    zip_only: bool = false
+    zip_order: List<usize> = List<usize>()
+    disk_only: bool = false
+    disk_path: String = String()
+    disk_names: List<u8> = List<u8>()
+    disk_entries: List<DiskEntry> = List<DiskEntry>()
 }
 
 impl Data {
     /// Every file of `zip`, as vanilla's own data is one archive, its one pack vanilla's,
     /// `minecraft`'s.
     pub fn of_zip(zip: own Zip) -> Data {
-        var files = List<(String, Place)>()
+        var pairs = List<(String, usize)>()
+        pairs.reserve(zip.len())
         for i in 0..zip.len() {
             let name = zip.name(i)
             if not name.ends_with("/") {
-                files.push((name, Place.Archive(0, i)))
+                pairs.push((name, i))
             }
         }
-        var data = Data.new([zip], files)
-        data.packs = [DataPack { id: String("vanilla"), namespaces: [String("minecraft")], decomposes: true, filter: none }]
-        return data
+        pairs.sort()
+        var order = List<usize>()
+        order.reserve(pairs.len())
+        for (_, idx) in pairs {
+            order.push(idx)
+        }
+        return Data {
+            zips: [zip],
+            paths: List<String>(),
+            places: List<Place>(),
+            found: Map<String, usize>(),
+            packs: [DataPack { id: String("vanilla"), namespaces: [String("minecraft")], decomposes: true, filter: none }],
+            zip_only: true,
+            zip_order: order,
+        }
+    }
+
+    /// Disk-backed view of a local-header zip stretch at `path` (already verified on disk):
+    /// keeps only a compact sorted index in RAM and reads entry bytes on demand with `read_part`.
+    pub fn of_disk_zip(path: String, bytes: own List<u8>) -> Data ! String {
+        var pairs = List<(String, u16, u32, u32)>()
+        var pos: usize = 0
+        let n = bytes.len()
+        while pos + 30 <= n {
+            let sig = u32(bytes[pos]) | (u32(bytes[pos + 1]) << 8) | (u32(bytes[pos + 2]) << 16) | (u32(bytes[pos + 3]) << 24)
+            if sig != 0x04034b50u32 {
+                break
+            }
+            let flags = u32(bytes[pos + 6]) | (u32(bytes[pos + 7]) << 8)
+            let method = u16.wrap(u32(bytes[pos + 8]) | (u32(bytes[pos + 9]) << 8))
+            if method != 0u16 and method != 8u16 {
+                return Data.of_zip(try Zip.walk(bytes))
+            }
+            let name_len = usize(u32(bytes[pos + 26]) | (u32(bytes[pos + 27]) << 8))
+            let extra_len = usize(u32(bytes[pos + 28]) | (u32(bytes[pos + 29]) << 8))
+            let data_off = pos + 30 + name_len + extra_len
+            var comp: u32 = u32(bytes[pos + 18]) | (u32(bytes[pos + 19]) << 8) | (u32(bytes[pos + 20]) << 16) | (u32(bytes[pos + 21]) << 24)
+            var next_pos: usize = data_off + usize(comp)
+            if (flags & 8u32) != 0u32 {
+                // Streaming data descriptor: scan for PK\x07\x08 where descriptor's comp_size matches distance from data_off
+                // and the byte after the 16-byte descriptor is EOF or the next PK\x03\x04 local header.
+                var scan = data_off
+                var found_dd = false
+                while scan + 16 <= n {
+                    if bytes[scan] == 0x50u8 and bytes[scan + 1] == 0x4bu8 and bytes[scan + 2] == 0x07u8 and bytes[scan + 3] == 0x08u8 {
+                        let dd_comp = u32(bytes[scan + 8]) | (u32(bytes[scan + 9]) << 8) | (u32(bytes[scan + 10]) << 16) | (u32(bytes[scan + 11]) << 24)
+                        if usize(dd_comp) == scan - data_off {
+                            let after = scan + 16
+                            let at_next = after == n or (after + 4 <= n and bytes[after] == 0x50u8 and bytes[after + 1] == 0x4bu8 and bytes[after + 2] == 0x03u8 and bytes[after + 3] == 0x04u8)
+                            if at_next {
+                                comp = dd_comp
+                                next_pos = after
+                                found_dd = true
+                                break
+                            }
+                        }
+                    }
+                    scan += 1
+                }
+                if not found_dd {
+                    return Data.of_zip(try Zip.walk(bytes))
+                }
+            }
+            if next_pos > n {
+                return Data.of_zip(try Zip.walk(bytes))
+            }
+            let name_bytes = bytes[pos + 30..pos + 30 + name_len].copy()
+            let name = String.from_utf8(name_bytes) else return Data.of_zip(try Zip.walk(bytes))
+            if not name.ends_with("/") {
+                pairs.push((name, method, u32.wrap(data_off), comp))
+            }
+            pos = next_pos
+        }
+        if pairs.is_empty() {
+            return Data.of_zip(try Zip.walk(bytes))
+        }
+        pairs.sort()
+        var total_name_bytes: usize = 0
+        for (nm, _, _, _) in pairs {
+            total_name_bytes += nm.len()
+        }
+        var arena = List<u8>()
+        arena.reserve(total_name_bytes)
+        var entries = List<DiskEntry>()
+        entries.reserve(pairs.len())
+        for (nm, method, data_off, comp) in pairs {
+            let off = u32.wrap(arena.len())
+            let raw = nm.to_bytes()
+            for b in raw {
+                arena.push(b)
+            }
+            entries.push(DiskEntry { name_off: off, name_len: u16.wrap(raw.len()), method: method, data_off: data_off, comp_size: comp })
+        }
+        return Data {
+            zips: List<Zip>(),
+            paths: List<String>(),
+            places: List<Place>(),
+            found: Map<String, usize>(),
+            packs: [DataPack { id: String("vanilla"), namespaces: [String("minecraft")], decomposes: true, filter: none }],
+            disk_only: true,
+            disk_path: path.copy(),
+            disk_names: arena,
+            disk_entries: entries,
+        }
+    }
+
+    fn disk_name(self, i: usize) -> String {
+        let e = self.disk_entries[i]
+        let off = usize(e.name_off)
+        let len = usize(e.name_len)
+        return String.from_utf8(self.disk_names[off..off + len].copy()) ?? String()
+    }
+
+    fn disk_read(self, i: usize) -> List<u8> ! String {
+        let e = self.disk_entries[i]
+        if e.comp_size == 0u32 {
+            return List<u8>()
+        }
+        let raw = match read_part(self.disk_path, u64(e.data_off), usize(e.comp_size)) {
+            ok(b) => b,
+            err(er) => fail "couldn't read {self.disk_path}: {er}",
+        }
+        if e.method == 0u16 {
+            return raw
+        }
+        return match decompress(raw, Format.Raw, 64 * 1024 * 1024) {
+            ok(out) => out,
+            err(er) => fail "couldn't decompress entry in {self.disk_path}: {er}",
+        }
     }
 
     /// The packs the files are from, the bottom one first.
@@ -124,6 +267,17 @@ impl Data {
     /// packs, the file listed.
     pub fn find_template(self, path: String) -> Place? {
         if not self.live {
+            if self.disk_only {
+                let i = self.find(path) else return none
+                return some(Place.DiskArchive(i))
+            }
+            if self.zip_only {
+                let zi = self.zips[0].find(path) else return none
+                if self.zips[0].name(zi).ends_with("/") {
+                    return none
+                }
+                return some(Place.Archive(0, zi))
+            }
             let i = self.find(path) else return none
             return some(self.places[i].copy())
         }
@@ -194,6 +348,7 @@ impl Data {
     pub fn read_place(self, place: Place) -> List<u8> ! String {
         return match place {
             Place.Archive(z, entry) => try self.zips[z].read(entry),
+            Place.DiskArchive(i) => try self.disk_read(i),
             Place.Bytes(b) => b.copy(),
             Place.SharedBytes(b) => b.value.copy(),
             Place.File(on_disk) => match read_path(on_disk) {
@@ -278,6 +433,17 @@ impl Data {
     /// All layered places for `path` in bottom-to-top pack order (for multi-pack tag merging,
     /// CAL-1441); empty when `path` is absent.
     pub fn find_layers(self, path: String) -> List<Place> {
+        if self.disk_only {
+            let i = self.find(path) else return List<Place>()
+            return [Place.DiskArchive(i)]
+        }
+        if self.zip_only {
+            let zi = self.zips[0].find(path) else return List<Place>()
+            if self.zips[0].name(zi).ends_with("/") {
+                return List<Place>()
+            }
+            return [Place.Archive(0, zi)]
+        }
         if self.layers.contains(path) {
             var out = List<Place>()
             for pl in self.layers[path] {
@@ -296,11 +462,23 @@ impl Data {
 
     /// How many files there are.
     pub fn len(self) -> usize {
+        if self.disk_only {
+            return self.disk_entries.len()
+        }
+        if self.zip_only {
+            return self.zip_order.len()
+        }
         return self.paths.len()
     }
 
     /// The path of the file at `i`, in order of the paths.
     pub fn name(self, i: usize) -> String {
+        if self.disk_only {
+            return self.disk_name(i)
+        }
+        if self.zip_only {
+            return self.zips[0].name(self.zip_order[i])
+        }
         return self.paths[i].copy()
     }
 
@@ -308,6 +486,43 @@ impl Data {
     /// for that's no longer there, as `PathPackResources.getResource` checks `Files.exists`
     /// (CAL-958).
     pub fn find(self, path: String) -> usize? {
+        if self.disk_only {
+            var lo: usize = 0
+            var hi: usize = self.disk_entries.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                let nm = self.disk_name(mid)
+                if nm == path {
+                    return some(mid)
+                }
+                if nm < path {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            return none
+        }
+        if self.zip_only {
+            if self.zips[0].find(path) == none {
+                return none
+            }
+            var lo: usize = 0
+            var hi: usize = self.zip_order.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                let nm = self.zips[0].name(self.zip_order[mid])
+                if nm == path {
+                    return some(mid)
+                }
+                if nm < path {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            return none
+        }
         let i = self.found.get(path) else return none
         if let Place.File(on_disk) = self.places[i] {
             if not is_file(on_disk) {
@@ -319,11 +534,28 @@ impl Data {
 
     /// The bytes of the file at `i`.
     pub fn read(self, i: usize) -> List<u8> ! String {
+        if self.disk_only {
+            return try self.disk_read(i)
+        }
+        if self.zip_only {
+            return try self.zips[0].read(self.zip_order[i])
+        }
         return try self.read_place(self.places[i])
     }
 
     /// The bytes of the file at `path`, or why there aren't any.
     pub fn read_named(self, path: String) -> List<u8> ! String {
+        if self.disk_only {
+            let i = self.find(path) else fail "there's no {path}"
+            return try self.disk_read(i)
+        }
+        if self.zip_only {
+            let zi = self.zips[0].find(path) else fail "there's no {path}"
+            if self.zips[0].name(zi).ends_with("/") {
+                fail "there's no {path}"
+            }
+            return try self.zips[0].read(zi)
+        }
         let i = self.find(path) else fail "there's no {path}"
         return try self.read(i)
     }

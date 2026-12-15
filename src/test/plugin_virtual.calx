@@ -1,0 +1,1235 @@
+/// Checks fake blocks on a live server with two real clients (CAL-2074), native and on Wasmtime,
+/// on one worker and on four: a plugin's object shows only to the players it's shown to, in block
+/// updates, section updates and chunks, and the real blocks come back as it's hidden, moved,
+/// reloaded or unloaded and after its viewer quits; a block entity at a fake block isn't sent, and
+/// is sent again as the fake goes; the server checks a player on a fake floor as it checks one
+/// over air, as vanilla checks one on a ghost block, kicking them on the same tick and sending the
+/// same packets; and the API's refusals: an unbuilt kind, bytes that aren't NBT, a stale handle.
+/// Then a hot restart: a player kept in play keeps what they're shown, sent nothing again but the
+/// real blocks of a plugin the new process didn't load, and its handles still work; a player sent
+/// through configuration again is sent their chunks with the fake blocks in.
+/// And fake entities and a hologram (CAL-2075): spawned only to the players shown them and in
+/// range, moved, renamed, retyped, hidden and destroyed as packets to those clients alone, taking
+/// no ID from the server's entities, their clicks ignored, and moved to an ID of their own where
+/// a real entity is sent with theirs.
+module test.plugin_virtual
+
+import java.uuid.{Uuid}
+import plugin.abi_v1.{VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY}
+import plugin.carry.{Carried}
+import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
+import plugin.notices.{why}
+import plugin.virtual.{FAKE_LAST, FakeBlock, FakeEntity, Live, MOVED_FIRST, Spec, fake_entity_type, is_fake_id}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.codec.{Codec}
+import protocol.play.{ClientboundAddEntity, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundEntityPositionSync, ClientboundLevelChunkWithLight, ClientboundRemoveEntities, ClientboundSectionBlocksUpdate, ClientboundSetEntityData, ClientboundSystemChat, ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPos}
+import protocol.ids.{PROTOCOL_VERSION, packet_names}
+import protocol.state.{Bound, State}
+import protocol.wire.{DecodeError, Reader, Writer}
+import server.handoff.{Received, from_blob}
+import server.i18n.{Locale}
+import server.log.{Entry}
+import server.restart.{plugins_carried}
+import std.crypto.{RsaKey}
+import std.env.{os, variable}
+import std.fs.{copy_dir_all, current_dir, glob, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.palette.{BitStorage}
+import std.path.{file_name, join}
+import std.pool.{set_workers}
+import std.process.{Command, current_exe}
+import std.time.{Instant}
+import storage.region.{RegionFile}
+import test.support.hostile.{Client, Rig, answer, chunks_received, load_vanilla_data, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes}
+import world.biome_palette.{BIOME_ENTRIES}
+import world.pos.{ChunkPos}
+
+const ID: str = "mirage"
+const MIN_Y: i32 = -64
+const STONE: u32 = 1
+
+const MIRAGE: str = #"
+import calcite.{AbiError, FEATURE_VIRTUAL, PROTOCOL_STATE_PLAY, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "mirage")
+pub struct Mirage {
+    make: Make
+    show: Show
+    hide: Hide
+    move: Move
+    probe: Probe
+    crash: Crash
+    fake: Fake
+    holo: Holo
+    place: Place
+    rename: Rename
+    retype: Retype
+    destroy: Destroy
+    clash: Clash
+}
+
+fn spec_of(m: LinkedMap<String, Tag>) -> List<u8> {
+    return to_bytes(Tag.Compound(m.copy()))
+}
+
+fn pos(x: i32, y: i32, z: i32) -> Tag {
+    return Tag.List([Tag.Double(f64(x) + 0.5), Tag.Double(f64(y)), Tag.Double(f64(z) + 0.5)])
+}
+
+// A fake entity of type `kind` at the middle of block `x`, `y`, `z`, in the overworld.
+fn entity_at(kind: String, x: i32, y: i32, z: i32) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("world"), Tag.String(String("overworld")))
+    m.insert(String("type"), Tag.String(kind.copy()))
+    m.insert(String("pos"), pos(x, y, z))
+    return spec_of(m)
+}
+
+
+
+// The bytes `hex` spells, two lowercase hex digits each.
+fn unhex(hex: String) -> List<u8> {
+    var out = List<u8>()
+    var i: usize = 0
+    while i + 1 < hex.len() {
+        out.push(nibble(hex.byte_at(i)) * 16u8 + nibble(hex.byte_at(i + 1)))
+        i += 2
+    }
+    return out
+}
+
+fn nibble(b: u8) -> u8 {
+    if b >= 97u8 { return b - 87u8 }
+    return b - 48u8
+}
+
+@command("vfake")
+pub fn fake(ctx: RegionCtx, kind: String, x: i32, y: i32, z: i32) -> Text {
+    return match ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, entity_at(kind, x, y, z)) {
+        ok(o) => Text.plain("made {o.raw}."),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+@command("vholo")
+pub fn holo(ctx: RegionCtx, x: i32, y: i32, z: i32) -> Text {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("world"), Tag.String(String("overworld")))
+    m.insert(String("pos"), pos(x, y, z))
+    m.insert(String("lines"), Tag.List([Tag.String(String("Hello")), Tag.String(String("World"))]))
+    return match ctx.virtual_create(VIRTUAL_KIND_HOLOGRAM, spec_of(m)) {
+        ok(o) => Text.plain("made {o.raw}."),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+@command("vplace")
+pub fn place(ctx: RegionCtx, h: String, x: i32, y: i32, z: i32) -> Text {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("pos"), pos(x, y, z))
+    return match ctx.virtual_update(object(h), spec_of(m)) {
+        ok => Text.plain("done"),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+@command("vrename")
+pub fn rename(ctx: RegionCtx, h: String, name: String) -> Text {
+    var nbt = LinkedMap<String, Tag>()
+    nbt.insert(String("CustomName"), Tag.String(name.copy()))
+    nbt.insert(String("CustomNameVisible"), Tag.Byte(1i8))
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("nbt"), Tag.Compound(nbt))
+    return match ctx.virtual_update(object(h), spec_of(m)) {
+        ok => Text.plain("done"),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+@command("vretype")
+pub fn retype(ctx: RegionCtx, h: String, kind: String) -> Text {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("type"), Tag.String(kind.copy()))
+    return match ctx.virtual_update(object(h), spec_of(m)) {
+        ok => Text.plain("done"),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+@command("vdestroy")
+pub fn destroy(ctx: RegionCtx, h: String) -> Text {
+    return match ctx.virtual_destroy(object(h)) {
+        ok => Text.plain("done"),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+// Sends the player who ran it the play packet `packet`, its body spelled in `hex`.
+@command("vclash")
+pub fn clash(ctx: RegionCtx, src: Source, packet: i32, hex: String) -> Text {
+    let p = src.player() else return Text.plain("no player")
+    let connection = match ctx.player_connection(p) {
+        ok(c) => c,
+        err(e) => return Text.plain("error {e.code}"),
+    }
+    return match ctx.packet_send(connection, PROTOCOL_STATE_PLAY, u32.wrap(packet), unhex(hex)) {
+        ok => Text.plain("done"),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+// `n` blocks of `state` from `x`, `y`, `z` east, in the overworld.
+fn row(x: i32, y: i32, z: i32, state: i32, n: i32) -> List<u8> {
+    var blocks = List<Tag>()
+    for i in 0..n {
+        var b = LinkedMap<String, Tag>()
+        b.insert(String("pos"), Tag.IntArray([x + i, y, z]))
+        b.insert(String("state"), Tag.Int(state))
+        blocks.push(Tag.Compound(b))
+    }
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("world"), Tag.String(String("overworld")))
+    m.insert(String("blocks"), Tag.List(blocks))
+    return to_bytes(Tag.Compound(m))
+}
+
+fn object(h: String) -> VirtualObject {
+    return VirtualObject { raw: u64.parse(h) ?? 0 }
+}
+
+fn made(ctx: RegionCtx, x: i32, y: i32, z: i32, state: i32, n: i32) -> String ! AbiError {
+    let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_BLOCK, row(x, y, z, state, n))
+    return "made {o.raw}."
+}
+
+fn shown(ctx: RegionCtx, src: Source, h: String, visible: bool) -> String ! AbiError {
+    let p = src.player() else fail AbiError { code: -1 }
+    if visible { try ctx.virtual_show(object(h), p) } else { try ctx.virtual_hide(object(h), p) }
+    return String("done")
+}
+
+fn moved(ctx: RegionCtx, h: String, x: i32, y: i32, z: i32, state: i32, n: i32) -> String ! AbiError {
+    try ctx.virtual_update(object(h), row(x, y, z, state, n))
+    return String("done")
+}
+
+fn code(ctx: RegionCtx, kind: u32, spec: List<u8>) -> i32 {
+    return match ctx.virtual_create(kind, spec) {
+        ok(_) => 0,
+        err(e) => e.code,
+    }
+}
+
+fn probed(ctx: RegionCtx, src: Source) -> String ! AbiError {
+    let p = src.player() else fail AbiError { code: -1 }
+    if not (try ctx.has_feature(FEATURE_VIRTUAL)) { return String("no feature") }
+    let unbuilt = code(ctx, 3u32, row(0, 0, 0, 1, 1))
+    if unbuilt != STATUS_UNSUPPORTED { return "unbuilt {unbuilt}" }
+    let garbled = code(ctx, VIRTUAL_KIND_FAKE_BLOCK, [1, 2, 3])
+    if garbled != STATUS_BAD_LAYOUT { return "garbled {garbled}" }
+    let player_type = code(ctx, VIRTUAL_KIND_FAKE_ENTITY, entity_at(String("player"), 0, 0, 0))
+    if player_type != STATUS_BAD_ARGUMENT { return "fake player {player_type}" }
+    let typed = code(ctx, VIRTUAL_KIND_HOLOGRAM, entity_at(String("zombie"), 0, 0, 0))
+    if typed != STATUS_BAD_ARGUMENT { return "typed hologram {typed}" }
+    // A call sees what it made and destroyed before it ends.
+    let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_BLOCK, row(0, 0, 0, 1, 1))
+    try ctx.virtual_show(o, p)
+    try ctx.virtual_destroy(o)
+    if let err(e) = ctx.virtual_destroy(o) {
+        if e.code != STATUS_STALE_HANDLE { return "twice {e.code}" }
+    } else {
+        return String("destroyed twice")
+    }
+    if let err(e) = ctx.virtual_show(VirtualObject { raw: 77 }, p) {
+        if e.code != STATUS_BAD_HANDLE { return "forged {e.code}" }
+    } else {
+        return String("showed a forged handle")
+    }
+    return String("probe ok")
+}
+
+@command("vmake")
+pub fn make(ctx: RegionCtx, x: i32, y: i32, z: i32, state: i32, n: i32) -> Text {
+    return match made(ctx, x, y, z, state, n) {
+        ok(s) => Text.plain(s),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+@command("vshow")
+pub fn show(ctx: RegionCtx, src: Source, h: String) -> Text {
+    return match shown(ctx, src, h, true) {
+        ok(s) => Text.plain(s),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+@command("vhide")
+pub fn hide(ctx: RegionCtx, src: Source, h: String) -> Text {
+    return match shown(ctx, src, h, false) {
+        ok(s) => Text.plain(s),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+@command("vmove")
+pub fn move(ctx: RegionCtx, h: String, x: i32, y: i32, z: i32, state: i32, n: i32) -> Text {
+    return match moved(ctx, h, x, y, z, state, n) {
+        ok(s) => Text.plain(s),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+@command("vprobe")
+pub fn probe(ctx: RegionCtx, src: Source) -> Text {
+    return match probed(ctx, src) {
+        ok(s) => Text.plain(s),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+@command("vcrash")
+pub fn crash(ctx: RegionCtx) {
+    _ = ctx
+    panic("mirage crash")
+}
+"#
+
+fn check(okay: bool, reason: String) {
+    if not okay {
+        panic(reason)
+    }
+}
+
+// The server, its plugins in `dir`, on a world of its own, Wasmtime on where `wasm`.
+fn host_for(dir: String, wasm: bool, carried: own Carried?) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID)], fault_limit: 1 }
+    settings.carried = carried
+    settings.budgets.tick_ms = 5000
+    if wasm {
+        settings.wasm = some(WasmConfig { allow_download: true })
+    }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+fn started(dir: String, world: String, wasm: bool) -> Rig {
+    let host = host_for(dir.copy(), wasm, none)
+    let net = Net.new()!
+    var srv = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir, world), true)
+    srv.install_plugins(host)
+    let port = srv.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+}
+
+// `name` joined, every play packet they're sent kept, from their first chunks on.
+fn joined(rig: mut Rig, name: str) -> usize {
+    let at = rig.configure(String(name))
+    rig.clients[at].play_bytes = some([])
+    rig.finish_join(at)
+    return at
+}
+
+// What player `at` is told after running `line`.
+fn said(rig: mut Rig, at: usize, line: String) -> String {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    rig.tick()
+    var reply: String? = none
+    for _ in 0..400 {
+        if let packets = mut rig.clients[at].command_packets {
+            while let (name, body) = packets.pop() {
+                if name == "system_chat" {
+                    var r = Reader.new(body)
+                    reply = some(ClientboundSystemChat.read(mut r)!.content.to_json())
+                }
+            }
+        }
+        if reply != none { break }
+        rig.wait_step()
+    }
+    let got = reply else panic("no answer to {line}, closed {rig.clients[at].closed}")
+    // What the call changed goes out as the tick's packets are sent; and a command counts 20
+    // towards the spam kick, which falls one a tick.
+    rig.tick_n(20)
+    rig.settle()
+    return got
+}
+
+// The handle `vmake` gave in its answer.
+fn made(rig: mut Rig, at: usize, line: String) -> String {
+    let got = said(mut rig, at, line)
+    let from = got.find("made ") else panic("{line}: {got}")
+    var end = from + 5
+    while end < got.len() and got.byte_at(end) >= 48u8 and got.byte_at(end) <= 57u8 {
+        end += 1
+    }
+    return got[from + 5..end].copy()
+}
+
+fn done(rig: mut Rig, at: usize, line: String) {
+    let got = said(mut rig, at, line)
+    check(got.contains("done"), "{line}: {got}")
+}
+
+// What a client was last shown at a block, and how many block entity packets it's been sent
+// there since packet `since`.
+struct View {
+    state: u32? = none
+    entity_packets: i32 = 0
+    chunk_entity: bool = false
+}
+
+fn index_in(x: i32, y: i32, z: i32) -> usize {
+    return usize.wrap(((((y - MIN_Y) & 15) << 4 | (z & 15)) << 4) | (x & 15))
+}
+
+fn view(rig: Rig, at: usize, x: i32, y: i32, z: i32, since: usize) -> View {
+    var v = View {}
+    let play = State.Play
+    let packets = rig.clients[at].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    for i in 0..packets.len() {
+        let (id, body) = packets[i].copy()
+        var r = Reader.new(body)
+        if id == ClientboundBlockUpdate.id(play) {
+            let p = ClientboundBlockUpdate.read(mut r)!
+            if p.pos.x == x and p.pos.y == y and p.pos.z == z { v.state = some(u32.wrap(p.state)) }
+        } else if id == ClientboundSectionBlocksUpdate.id(play) {
+            let p = ClientboundSectionBlocksUpdate.read(mut r)!
+            let sx = i32.wrap(p.section >> 42)
+            let sz = i32.wrap((p.section << 22) >> 42)
+            let sy = i32.wrap((p.section << 44) >> 44)
+            for packed in p.blocks {
+                let local = i32.wrap(packed & 4095)
+                if (sx << 4) | ((local >> 8) & 15) == x and (sz << 4) | ((local >> 4) & 15) == z and (sy << 4) | (local & 15) == y {
+                    v.state = some(u32.wrap(packed >> 12))
+                }
+            }
+        } else if id == ClientboundBlockEntityData.id(play) {
+            let p = ClientboundBlockEntityData.read(mut r)!
+            if p.pos.x == x and p.pos.y == y and p.pos.z == z and i >= since { v.entity_packets += 1 }
+        } else if id == ClientboundLevelChunkWithLight.id(play) {
+            let p = ClientboundLevelChunkWithLight.read(mut r)!
+            if p.x != x >> 4 or p.z != z >> 4 { continue }
+            let sections = sections_of(p.chunk.sections.copy())!
+            v.state = some(sections[usize.wrap((y - MIN_Y) >> 4)][index_in(x, y, z)])
+            v.chunk_entity = false
+            for e in p.chunk.block_entities {
+                if (p.x << 4) | ((i32(e.packed_xz) >> 4) & 15) == x and (p.z << 4) | (i32(e.packed_xz) & 15) == z and i32(e.y) == y {
+                    v.chunk_entity = true
+                }
+            }
+        }
+    }
+    return v
+}
+
+fn state_at(rig: Rig, at: usize, x: i32, y: i32, z: i32) -> u32? {
+    return view(rig, at, x, y, z, 0).state
+}
+
+fn mark(rig: Rig, at: usize) -> usize {
+    return (rig.clients[at].play_bytes.copy() ?? List<(i32, List<u8>)>()).len()
+}
+// connection's own.
+// The IDs of the packets client `at` was sent from `since` but those of what each sees about it:
+// keep-alives, whose time is each connection's own, and the entities near each.
+fn ids_since(rig: Rig, at: usize, since: usize) -> List<i32> {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let skipped: List<String> = ["keep_alive", "waypoint", "bundle_delimiter", "add_entity", "remove_entities", "set_entity_data", "update_attributes", "set_entity_motion", "move_entity_pos", "move_entity_pos_rot", "move_entity_rot", "rotate_head", "entity_position_sync", "set_equipment", "teleport_entity", "entity_event"]
+    var out = List<i32>()
+    let packets = rig.clients[at].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    for i in since..packets.len() {
+        let name = names[usize.wrap(packets[i].0)].copy()
+        if not skipped.contains(name) { out.push(packets[i].0) }
+    }
+    return out
+}
+
+// The chunk packet client `at` was last sent for chunk `cx`, `cz`.
+fn chunk_of(rig: Rig, at: usize, cx: i32, cz: i32) -> ClientboundLevelChunkWithLight? {
+    var found: ClientboundLevelChunkWithLight? = none
+    for (id, body) in rig.clients[at].play_bytes.copy() ?? List<(i32, List<u8>)>() {
+        if id != ClientboundLevelChunkWithLight.id(State.Play) { continue }
+        var r = Reader.new(body.copy())
+        let p = ClientboundLevelChunkWithLight.read(mut r)!
+        if p.x == cx and p.z == cz { found = some(p) }
+    }
+    return found
+}
+
+fn sections_of(data: own List<u8>) -> List<List<u32>> ! DecodeError {
+    var r = Reader.new(data)
+    var out = List<List<u32>>()
+    while r.left() != 0 {
+        _ = try r.i32()
+        out.push(try container(mut r, 4096))
+        _ = try container(mut r, BIOME_ENTRIES)
+    }
+    return out
+}
+
+fn container(r: mut Reader, size: usize) -> List<u32> ! DecodeError {
+    let bits = i32(try r.u8())
+    if bits == 0 {
+        return [u32.wrap(try r.varint()); size]
+    }
+    var palette = List<u32>()
+    if bits <= 8 {
+        let n = try r.varint()
+        for _ in 0..n { palette.push(u32.wrap(try r.varint())) }
+    }
+    let per = usize.wrap(64 / bits)
+    var longs = List<i64>()
+    for _ in 0..(size + per - 1) / per { longs.push(try r.i64()) }
+    let storage = match BitStorage.from_longs(bits, size, longs) {
+        ok(s) => s,
+        err(_) => fail DecodeError { message: "the storage doesn't unpack" },
+    }
+    var values = storage.values()
+    if bits <= 8 {
+        for i in 0..values.len() { values[i] = palette[usize(values[i])] }
+    }
+    return values
+}
+
+fn moved_to(rig: mut Rig, at: usize, x: f64, y: f64, z: f64) {
+    let name = rig.clients[at].name.copy()
+    rig.console("tp {name} {x} {y} {z}")
+    rig.accept_pending(at)
+    // As a client does, acks each batch of chunks, so the server goes on sending them.
+    for _ in 0..10 {
+        rig.send(at, chunks_received())
+        rig.tick()
+        rig.settle()
+    }
+}
+
+fn hover(rig: mut Rig, at: usize, x: f64, y: f64, z: f64) {
+    if rig.clients[at].closed { return }
+    rig.send(at, packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: 1u8 }, State.Play))
+    rig.send(at, packet(ServerboundClientTickEnd {}, State.Play))
+}
+
+fn kicked(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    for e in rig.server.take_logs() {
+        if e.message.ends_with("was kicked for floating too long!") { out.push(e.message.copy()) }
+    }
+    return out
+}
+
+// Steve is shown fake blocks, Alex isn't, on one spot after another.
+fn shows(rig: mut Rig, steve: usize, alex: usize) -> String {
+    check(said(mut rig, steve, "mirage:vprobe").contains("probe ok"), "the probe failed")
+    // Fake stone over air, Steve's alone.
+    let one = made(mut rig, steve, "mirage:vmake 2 -60 2 1 1")
+    check(state_at(rig, steve, 2, -60, 2) == some(0u32), "Steve was shown a fake block before it was shown")
+    done(mut rig, steve, "mirage:vshow {one}")
+    check(state_at(rig, steve, 2, -60, 2) == some(STONE), "Steve isn't shown the fake block")
+    check(state_at(rig, alex, 2, -60, 2) == some(0u32), "Alex is shown Steve's fake block")
+    // The server's own world keeps the real block.
+    let real = answer(mut rig, String("execute if block 2 -60 2 minecraft:air"))
+    check(real.contains("passed"), "the server's world has the fake block: {real}")
+    rig.console(String("setblock 2 -61 2 minecraft:stone"))
+    rig.tick()
+    rig.settle()
+    let landing_since = mark(rig, steve)
+    rig.console(String("summon minecraft:falling_block 2.5 -59.0 2.5 \{BlockState:\{Name:\"minecraft:sand\"\},Time:1\}"))
+    for _ in 0..8 {
+        rig.tick()
+    }
+    rig.settle()
+    let landed = answer(mut rig, String("execute if block 2 -60 2 minecraft:sand"))
+    check(landed.contains("passed"), "the falling block didn't land under the fake block: {landed}")
+    let packets = rig.clients[steve].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    var shown: u32? = none
+    for i in landing_since..packets.len() {
+        let (id, body) = packets[i].copy()
+        if id == ClientboundBlockUpdate.id(State.Play) {
+            var r = Reader.new(body)
+            let update = ClientboundBlockUpdate.read(mut r)!
+            if update.pos.x == 2 and update.pos.y == -60 and update.pos.z == 2 {
+                shown = some(u32.wrap(update.state))
+            }
+        }
+    }
+    check(shown == some(STONE), "the send_to_seen fast path bypassed the fake block overlay: {shown}")
+    check(state_at(rig, alex, 2, -60, 2) != some(STONE), "Alex was sent Steve's fake block")
+    rig.console(String("setblock 2 -60 2 minecraft:air"))
+    rig.console(String("setblock 2 -61 2 minecraft:air"))
+    rig.tick()
+    rig.settle()
+    // A sign, real, under fake stone: its block entity's changes aren't sent to Steve.
+    rig.console(String("setblock 4 -60 4 minecraft:oak_sign"))
+    rig.tick()
+    rig.settle()
+    let sign = state_at(rig, alex, 4, -60, 4) ?? 0
+    check(sign != 0 and state_at(rig, steve, 4, -60, 4) == some(sign), "the sign wasn't placed")
+    let over = made(mut rig, steve, "mirage:vmake 4 -60 4 1 1")
+    done(mut rig, steve, "mirage:vshow {over}")
+    check(state_at(rig, steve, 4, -60, 4) == some(STONE), "Steve isn't shown stone over the sign")
+    let (from_steve, from_alex) = (mark(rig, steve), mark(rig, alex))
+    rig.console(String("data merge block 4 -60 4 \{front_text:\{messages:['\"a\"','\"\"','\"\"','\"\"']\}\}"))
+    rig.tick()
+    rig.settle()
+    check(view(rig, alex, 4, -60, 4, from_alex).entity_packets == 1, "Alex wasn't sent the sign's change")
+    check(view(rig, steve, 4, -60, 4, from_steve).entity_packets == 0, "Steve was sent the block entity under a fake block")
+    // Hidden, the sign comes back with its block entity.
+    let hidden = mark(rig, steve)
+    done(mut rig, steve, "mirage:vhide {over}")
+    let back = view(rig, steve, 4, -60, 4, hidden)
+    check(back.state == some(sign) and back.entity_packets == 1, "hiding didn't send the sign back with its block entity: {back.state} {back.entity_packets}")
+    // A fake sign over air has no block entity.
+    let bare = mark(rig, steve)
+    let fake_sign = made(mut rig, steve, "mirage:vmake 6 -60 6 {sign} 1")
+    done(mut rig, steve, "mirage:vshow {fake_sign}")
+    let sole = view(rig, steve, 6, -60, 6, bare)
+    check(sole.state == some(sign) and sole.entity_packets == 0, "a fake sign over air: {sole.state} {sole.entity_packets}")
+    // Moved, its old spot goes back to air and its new spots show, in one section update.
+    let moving = mark(rig, steve)
+    done(mut rig, steve, "mirage:vmove {one} 8 -60 8 1 4")
+    check(state_at(rig, steve, 2, -60, 2) == some(0u32), "the old spot wasn't sent back")
+    for x in 8..12 {
+        check(state_at(rig, steve, x, -60, 8) == some(STONE), "the moved block at {x} isn't shown")
+        check(state_at(rig, alex, x, -60, 8) == some(0u32), "Alex is shown the moved block at {x}")
+    }
+    check(ids_since(rig, steve, moving).contains(ClientboundSectionBlocksUpdate.id(State.Play)), "a move in one section wasn't one section update")
+    return one
+}
+
+// A fake block in a chunk the player hasn't yet is in the chunk they're sent, the chunk Alex is
+// sent with the real block.
+fn chunks(rig: mut Rig, steve: usize, alex: usize) {
+    let floor = made(mut rig, steve, "mirage:vmake 99 -51 99 1 3")
+    let floor_south = made(mut rig, steve, "mirage:vmake 99 -51 100 1 3")
+    let floor_far = made(mut rig, steve, "mirage:vmake 99 -51 101 1 3")
+    for h in [floor, floor_south, floor_far] { done(mut rig, steve, "mirage:vshow {h}") }
+    check(chunk_of(rig, steve, 6, 6) == none, "Steve had chunk 6, 6 already")
+    moved_to(mut rig, steve, 100.5, -50.0, 100.5)
+    moved_to(mut rig, alex, 103.5, -50.0, 100.5)
+    let mine = chunk_of(rig, steve, 6, 6) else panic("Steve wasn't sent chunk 6, 6")
+    let theirs = chunk_of(rig, alex, 6, 6) else panic("Alex wasn't sent chunk 6, 6")
+    let a = sections_of(mine.chunk.sections.copy())!
+    let b = sections_of(theirs.chunk.sections.copy())!
+    check(a.len() == b.len(), "the chunks have different sections")
+    for s in 0..a.len() {
+        for i in 0usize..4096 {
+            let y = MIN_Y + i32.wrap(s) * 16 + i32.wrap(i >> 8usize)
+            let x = 96 + i32.wrap(i & 15)
+            let z = 96 + i32.wrap((i >> 4) & 15)
+            let fake = y == -51 and x >= 99 and x <= 101 and z >= 99 and z <= 101
+            if fake {
+                check(a[s][i] == STONE and b[s][i] == 0, "the fake floor at {x} {y} {z}: {a[s][i]} for Steve, {b[s][i]} for Alex")
+            } else {
+                check(a[s][i] == b[s][i], "the chunks differ at {x} {y} {z}")
+            }
+        }
+    }
+    check(mine.chunk.heightmaps == theirs.chunk.heightmaps and mine.light == theirs.light and mine.chunk.block_entities == theirs.chunk.block_entities, "the chunks differ past their blocks")
+}
+
+// Steve on the fake floor and Alex over air, hovering, are kicked on the same tick, each sent
+// the same packets: the server has air under both.
+fn floating(rig: mut Rig, steve: usize, alex: usize) {
+    rig.console(String("gamemode survival Steve"))
+    rig.console(String("gamemode survival Alex"))
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("kill @e[type=!minecraft:player]"))
+    rig.tick_n(2)
+    rig.settle()
+    _ = kicked(mut rig)
+    let (from_steve, from_alex) = (mark(rig, steve), mark(rig, alex))
+    var ticks = 0
+    while not (rig.clients[steve].closed and rig.clients[alex].closed) {
+        check(ticks < 400, "no kick for floating after 400 ticks")
+        hover(mut rig, steve, 100.5, -50.0, 100.5)
+        hover(mut rig, alex, 103.5, -50.0, 100.5)
+        rig.tick()
+        rig.settle()
+        ticks += 1
+        let gone = kicked(mut rig)
+        if not gone.is_empty() {
+            check(gone.len() == 2, "only one was kicked on tick {ticks}: {gone}")
+            rig.settle()
+            break
+        }
+    }
+    let (sent_steve, sent_alex) = (ids_since(rig, steve, from_steve), ids_since(rig, alex, from_alex))
+    check(sent_steve == sent_alex, "Steve on the fake floor wasn't sent what Alex over air was: {names_of(sent_steve)} against {names_of(sent_alex)}")
+    // The server sent each the blocks under them again, as vanilla does where a client has a player
+    // on the ground the server found nothing under: air for Alex, and the fake floor for Steve, who
+    // goes on seeing it where vanilla's resend would clear a ghost block.
+    check(names_of(sent_steve).contains("block_update"), "the blocks under the floating players weren't sent again")
+    check(state_at(rig, steve, 100, -51, 100) == some(STONE) and state_at(rig, alex, 103, -51, 100) == some(0u32), "the blocks sent again under them are wrong")
+}
+
+fn waited_reload(rig: mut Rig) {
+    if let d = mut rig.server.driver.value {
+        let ReloadAsked.Readying(_) = d.host.ask_reload(some([String(ID)]), false) else panic("the reload wasn't made ready")
+    }
+    let start = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        check(unsafe { Instant.now() }.secs_since(start) < 60.0, "the reload never finished")
+        rig.tick()
+        rig.wait_step()
+    }
+    rig.tick()
+    rig.settle()
+    var reloaded = false
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Reloaded(_, _, _, _, _) = n { reloaded = true }
+        }
+    }
+    check(reloaded, "mirage didn't reload")
+}
+
+// A viewer who quits and comes back sees the real blocks; a reload and an unload take the
+// plugin's blocks away.
+fn goings(rig: mut Rig) {
+    let steve = joined(mut rig, "Steve")
+    let alex = joined(mut rig, "Alex")
+    // Back by the floor, Steve is sent its chunk with none: what Steve was shown went on quitting.
+    moved_to(mut rig, steve, 100.5, -50.0, 100.5)
+    let chunk = chunk_of(rig, steve, 6, 6) else panic("Steve wasn't sent chunk 6, 6 again")
+    let blocks = sections_of(chunk.chunk.sections.copy())!
+    check(blocks[0][index_in(100, -51, 100)] == 0, "Steve sees the fake floor after quitting")
+    moved_to(mut rig, steve, 0.5, -60.0, 0.5)
+    moved_to(mut rig, alex, 0.5, -60.0, 0.5)
+    // A reload drops the old version's objects.
+    let h = made(mut rig, steve, "mirage:vmake 3 -60 3 1 1")
+    done(mut rig, steve, "mirage:vshow {h}")
+    check(state_at(rig, steve, 3, -60, 3) == some(STONE), "the block before the reload isn't shown")
+    waited_reload(mut rig)
+    check(state_at(rig, steve, 3, -60, 3) == some(0u32), "the reload left the old version's block")
+    let stale = said(mut rig, steve, "mirage:vshow {h}")
+    check(stale.contains("error"), "the old version's handle still works: {stale}")
+    // Unloading, here by a crash, drops them too.
+    let k = made(mut rig, steve, "mirage:vmake 5 -60 3 1 1")
+    done(mut rig, steve, "mirage:vshow {k}")
+    check(state_at(rig, steve, 5, -60, 3) == some(STONE), "the block before the crash isn't shown")
+    rig.send(steve, packet(ServerboundChatCommand { command: String("mirage:vcrash") }, State.Play))
+    rig.tick_n(3)
+    rig.settle()
+    check(not rig.server.driver.value!.host.plugins[0].enabled, "the crash didn't disable mirage")
+    check(state_at(rig, steve, 5, -60, 3) == some(0u32), "unloading left the plugin's block")
+    check(state_at(rig, alex, 5, -60, 3) == some(0u32), "Alex saw the plugin's block")
+}
+
+fn wasmtime() -> bool {
+    var notes = List<String>()
+    return match locate(none, true, join(current_dir()!, "cache"), mut notes) {
+        ok(_) => true,
+        err(_) => {
+            if variable("CI") != none { panic("missing Wasmtime") }
+            false
+        },
+    }
+}
+
+fn exercise(dir: String, runtime: String) {
+    let wasm = runtime == "wasm"
+    if wasm and not wasmtime() {
+        println("no Wasmtime sidecar, skipping live WASM")
+        return
+    }
+    let workers = case_workers()
+    set_workers(workers)
+    var rig = started(dir.copy(), "world-{runtime}-{workers}", wasm)
+    check(rig.server.driver.value!.host.plugins[0].runtime == runtime, "mirage isn't on {runtime}")
+    let steve = joined(mut rig, "Steve")
+    let alex = joined(mut rig, "Alex")
+    _ = shows(mut rig, steve, alex)
+    fakes(mut rig, steve, alex, join(dir.copy(), "world-{runtime}-{workers}"))
+    chunks(mut rig, steve, alex)
+    floating(mut rig, steve, alex)
+    goings(mut rig)
+    stopped(mut rig)
+}
+
+// A hot restart's old server: Steve is shown a block at 3 -60 3 and one at 5 -60 3, each its own
+// object, and a fake zombie at 4 -60 5, then the server freezes and writes what it hands on, the
+// first object's handle, and the zombie's handle and network ID.
+fn froze(dir: String, runtime: String) {
+    set_workers(case_workers())
+    var rig = started(dir.copy(), String("world-restart"), runtime == "wasm")
+    let steve = joined(mut rig, "Steve")
+    let kept = made(mut rig, steve, "mirage:vmake 3 -60 3 1 1")
+    done(mut rig, steve, "mirage:vshow {kept}")
+    let other = made(mut rig, steve, "mirage:vmake 5 -60 3 1 1")
+    done(mut rig, steve, "mirage:vshow {other}")
+    check(state_at(rig, steve, 3, -60, 3) == some(STONE) and state_at(rig, steve, 5, -60, 3) == some(STONE), "the blocks before the restart aren't shown")
+    let zombie_h = made(mut rig, steve, "mirage:vfake zombie 4 -60 5")
+    let since = mark(rig, steve)
+    done(mut rig, steve, "mirage:vshow {zombie_h}")
+    let z = fake_only(spawns(rig, steve, since))
+    check(z.len() == 1, "Steve was spawned {z.len()} fake zombies before the restart")
+    rig.server.freeze_for_restart(rig.now)
+    for _ in 0..2000 {
+        if rig.server.restart_settled() { break }
+        rig.wait_step()
+    }
+    check(rig.server.restart_settled(), "the freeze didn't settle")
+    let handed = rig.server.handed(rig.net, -1, rig.port, none, 0, rig.now)
+    write(join(dir.copy(), "restart.blob"), handed.to_blob())!
+    write_text(join(dir.copy(), "restart.handle"), kept)!
+    write_text(join(dir, "restart.zombie"), "{zombie_h} {z[0].id}")!
+}
+
+// A hot restart's new process taking Steve over from `froze`, sent through configuration again
+// where `reconfigured`. What it carries also has a fake block and a fake zombie of a plugin it
+// doesn't load, which Steve was shown at 7 -60 3 and 6 -60 5.
+fn resumed(dir: String, runtime: String, reconfigured: bool) {
+    set_workers(case_workers())
+    let Received.Handed(handoff) = from_blob(read(join(dir.copy(), "restart.blob"))!) else panic("not a handoff")
+    var handed = handoff
+    var carried = plugins_carried(handed)! ?? panic("the old server carried nothing")
+    check(carried.virtuals.len() == 3, "the old server carried {carried.virtuals.len()} objects")
+    let steve_id = Uuid.name_based("OfflinePlayer:Steve".to_bytes())
+    let ghost = Spec { world: String("minecraft:overworld"), blocks: [FakeBlock { x: 7, y: -60, z: 3, state: STONE }] }
+    carried.virtuals.push((carried.virtual_next, Live { plugin: String("ghost"), kind: VIRTUAL_KIND_FAKE_BLOCK, spec: ghost, viewers: [steve_id] }))
+    carried.virtual_next += 1
+    // And a fake entity of that plugin's, which Steve's client shows still.
+    let (type_name, type_id, range) = fake_entity_type(String("minecraft:zombie")) ?? panic("no zombie")
+    let ghost_eid = carried.virtual_eids.next
+    carried.virtual_eids.next += 1
+    let haunt = FakeEntity { type_name: type_name, type_id: type_id, x: 6.5, y: -60.0, z: 5.5, range: range, eid: ghost_eid }
+    let ghost_zombie = Spec { world: String("minecraft:overworld"), blocks: [], entity: some(haunt) }
+    carried.virtuals.push((carried.virtual_next, Live { plugin: String("ghost"), kind: VIRTUAL_KIND_FAKE_ENTITY, spec: ghost_zombie, viewers: [steve_id] }))
+    carried.virtual_next += 1
+    let net = Net.new()!
+    let srv = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir.copy(), "world-restart"), false)
+    let port = srv.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+    // Stands in for the socket the new process inherits.
+    check(handed.players.len() == 1, "the old server handed {handed.players.len()} players")
+    let (conn, socket) = rig.net.pair()!
+    handed.players[0].socket = socket
+    // The old server handed over the ID Steve's client knows its fake zombie by, and would have
+    // the ghost's, had it spawned it.
+    let zombie_line = read_text(join(dir.copy(), "restart.zombie"))! ?? panic("no zombie from the old server")
+    let zombie_parts = zombie_line.split(" ")
+    let zombie_h = zombie_parts[0].copy()
+    let zombie = i32.parse(zombie_parts[1].copy()) ?? panic("bad zombie ID: {zombie_line}")
+    check(handed.players[0].entities.contains(zombie), "the old server didn't hand over the fake zombie's ID: {handed.players[0].entities}")
+    handed.players[0].entities.push(ghost_eid)
+    rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, name: String("Steve") })
+    rig.clients[0].play_bytes = some([])
+    rig.server.continue_counts(handed)
+    rig.server.stage_handed(handed.players, rig.now)
+    for _ in 0..100 {
+        if rig.server.staged_ready() { break }
+        rig.tick()
+    }
+    check(rig.server.staged_ready(), "Steve wasn't staged")
+    rig.server.install_plugins(host_for(dir.copy(), runtime == "wasm", some(carried)))
+    let changed: List<String> = if reconfigured { [String("registries")] } else { [] }
+    check(rig.server.adopt_handed(rig.net, handed.players, changed, rig.now) == 1, "Steve wasn't taken over")
+    rig.server.settle_carried_plugins()
+    rig.settle()
+    let kept = read_text(join(dir, "restart.handle"))! ?? panic("no handle from the old server")
+    let pair: List<i32> = [zombie, ghost_eid]
+    // The world the old server saved has the real blocks.
+    let saved = answer(mut rig, String("execute if block 3 -60 3 minecraft:air"))
+    check(saved.contains("passed"), "the saved world has the fake block: {saved}")
+    if reconfigured {
+        rig.reconfigure(0)
+        for _ in 0..10 {
+            rig.send(0, chunks_received())
+            rig.tick()
+            rig.settle()
+        }
+        check(chunk_of(rig, 0, 0, 0) != none, "Steve wasn't sent their chunks again")
+        check(state_at(rig, 0, 3, -60, 3) == some(STONE) and state_at(rig, 0, 5, -60, 3) == some(STONE), "the chunks sent again lack the carried blocks")
+        check(state_at(rig, 0, 7, -60, 3) == some(0u32), "the chunks sent again show the unloaded plugin's block")
+        // Its client let every entity go: the carried zombie is spawned again, the unloaded
+        // plugin's isn't, and neither is removed.
+        let got = spawned_or_gone(told(rig, 0, 0, pair.copy()))
+        check(got == ["add {zombie}"], "Steve, sent through configuration again, was told of the fake zombies: {got}")
+    } else {
+        rig.tick_n(3)
+        rig.settle()
+        let sent = names_of(ids_since(rig, 0, 0))
+        check(not sent.contains("level_chunk_with_light"), "Steve, kept in play, was sent chunks again: {sent}")
+        check(state_at(rig, 0, 7, -60, 3) == some(0u32), "the unloaded plugin's block wasn't sent as it really is: {sent}")
+        check(state_at(rig, 0, 3, -60, 3) == none and state_at(rig, 0, 5, -60, 3) == none, "the carried blocks were sent again: {sent}")
+        // Its client shows both still: both are removed by the IDs handed over, and the carried
+        // one spawned again.
+        let got = spawned_or_gone(told(rig, 0, 0, pair.copy()))
+        check(got == ["remove {zombie}", "remove {ghost_eid}", "add {zombie}"], "Steve, kept in play, was told of the fake zombies: {got}")
+    }
+    let before = mark(rig, 0)
+    done(mut rig, 0, "mirage:vhide {zombie_h}")
+    let hid = told(rig, 0, before, pair)
+    check(hid == ["remove {zombie}"], "hiding the fake zombie by its carried handle sent {hid}")
+    // The old process's handle reaches the same object.
+    done(mut rig, 0, "mirage:vhide {kept}")
+    check(state_at(rig, 0, 3, -60, 3) == some(0u32), "hiding by the carried handle left the block")
+    if not reconfigured { check(state_at(rig, 0, 5, -60, 3) == none, "the other object was sent again") }
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_VIRTUAL_DIR") {
+        let runtime = variable("CALCITE_VIRTUAL_RUNTIME") ?? String("native")
+        match variable("CALCITE_VIRTUAL_RESTART") {
+            some(step) => {
+                if step == "freeze" { froze(dir, runtime) } else { resumed(dir, runtime, step == "reconfigured") }
+            },
+            none => exercise(dir, runtime),
+        }
+        return
+    }
+    let prebuilt = variable("CALCITE_VIRTUAL_FIXTURES")
+    let publish = "CALCITE_BUILD_VIRTUAL_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            check(build_plugin(dir.copy(), ID, String(MIRAGE), "\"commands\", \"virtual\", \"raw_packets\"", runtime == "wasm"), "building mirage needs calx")
+            // `vclash` sends a raw packet, which a plugin pinned to this protocol may.
+            let manifest = join(plugins.copy(), "{ID}.toml")
+            write_text(manifest.copy(), "{read_text(manifest)! ?? String()}protocol = [{PROTOCOL_VERSION}]\n")!
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+            remove_dir_all(dir)!
+            continue
+        }
+        // Native libraries stay mapped till the process that loaded them exits, which on Windows
+        // keeps their files; and a worker count is set once a process.
+        for workers in [1, 4] {
+            let child = Command.new(current_exe()).arg("plugin_virtual").env("CALCITE_VIRTUAL_DIR", dir.copy()).env("CALCITE_VIRTUAL_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").output()!
+            check(child.status.success(), "{runtime} on {workers} workers: {child.text()}{child.error_text()}")
+            print(child.text())
+            println("{runtime} on {workers} workers ok")
+            // Net.pair, which stands in for the sockets a restart hands on, is Unix-only.
+            if os() == "windows" { continue }
+            for step in ["freeze", "kept", "reconfigured"] {
+                let restart = Command.new(current_exe()).arg("plugin_virtual").env("CALCITE_VIRTUAL_DIR", dir.copy()).env("CALCITE_VIRTUAL_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").env("CALCITE_VIRTUAL_RESTART", String(step)).output()!
+                check(restart.status.success(), "{runtime} restart {step} on {workers} workers: {restart.text()}{restart.error_text()}")
+            }
+            println("{runtime} restart on {workers} workers ok")
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}
+
+fn names_of(ids: List<i32>) -> List<String> {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var out = List<String>()
+    for id in ids { out.push(names[usize.wrap(id)].copy()) }
+    return out
+}
+
+// An entity a client was sent the spawn of: its ID, its UUID's halves, its type, how far east it
+// is, and the spawn packet's body after the ID.
+struct Spawn {
+    id: i32
+    hi: i64
+    lo: i64
+    kind: i32
+    x: f64
+    body: List<u8>
+}
+
+// The entities client `at` was sent the spawns of from packet `since`.
+fn spawns(rig: Rig, at: usize, since: usize) -> List<Spawn> {
+    var out = List<Spawn>()
+    let packets = rig.clients[at].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    for i in since..packets.len() {
+        let (id, body) = packets[i].copy()
+        if id != ClientboundAddEntity.id(State.Play) { continue }
+        var r = Reader.new(body)
+        let p = ClientboundAddEntity.read(mut r)!
+        var b = Reader.new(p.body.copy())
+        let hi = b.i64()!
+        let lo = b.i64()!
+        let kind = b.varint()!
+        let x = b.f64()!
+        out.push(Spawn { id: p.entity_id, hi: hi, lo: lo, kind: kind, x: x, body: p.body.copy() })
+    }
+    return out
+}
+
+// The fake entities among `all`, by their IDs.
+fn fake_only(all: List<Spawn>) -> List<Spawn> {
+    var out = List<Spawn>()
+    for s in all {
+        if is_fake_id(s.id) { out.push(s.copy()) }
+    }
+    return out
+}
+
+// The real entities among `all`, as their IDs are the server's own.
+fn server_owned(all: List<Spawn>) -> List<Spawn> {
+    var out = List<Spawn>()
+    for s in all {
+        if s.id > 0 { out.push(s.copy()) }
+    }
+    return out
+}
+
+// What client `at` was told from packet `since` of the entities `ids`, in order: "add ID",
+// "remove ID", "data ID" and "sync ID X".
+fn told(rig: Rig, at: usize, since: usize, ids: List<i32>) -> List<String> {
+    var out = List<String>()
+    let play = State.Play
+    let packets = rig.clients[at].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    for i in since..packets.len() {
+        let (id, body) = packets[i].copy()
+        var r = Reader.new(body)
+        if id == ClientboundAddEntity.id(play) {
+            let p = ClientboundAddEntity.read(mut r)!
+            if ids.contains(p.entity_id) { out.push("add {p.entity_id}") }
+        } else if id == ClientboundRemoveEntities.id(play) {
+            for e in ClientboundRemoveEntities.read(mut r)!.entity_ids {
+                if ids.contains(e) { out.push("remove {e}") }
+            }
+        } else if id == ClientboundSetEntityData.id(play) {
+            let p = ClientboundSetEntityData.read(mut r)!
+            if ids.contains(p.entity_id) { out.push("data {p.entity_id}") }
+        } else if id == ClientboundEntityPositionSync.id(play) {
+            let p = ClientboundEntityPositionSync.read(mut r)!
+            if ids.contains(p.entity_id) { out.push("sync {p.entity_id} {p.x}") }
+        }
+    }
+    return out
+}
+
+// `told` without the values sent with each spawn.
+fn spawned_or_gone(lines: List<String>) -> List<String> {
+    var out = List<String>()
+    for l in lines {
+        if not l.starts_with("data ") { out.push(l.copy()) }
+    }
+    return out
+}
+
+fn hex_of(bytes: List<u8>) -> String {
+    let digits: List<str> = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    var out = String()
+    for b in bytes {
+        let v = usize(b)
+        out.push_str(digits[v >> 4])
+        out.push_str(digits[v & 15])
+    }
+    return out
+}
+
+fn summoned(rig: mut Rig, at: usize, line: str) -> Spawn {
+    let since = mark(rig, at)
+    rig.console(String(line))
+    rig.tick()
+    rig.settle()
+    let got = server_owned(spawns(rig, at, since))
+    check(got.len() == 1, "{line} spawned {got.len()} entities")
+    return got[0].copy()
+}
+
+// Fake entities and a hologram (CAL-2075), shown to Steve, to Alex, or to both: spawned only to
+// those they're shown to and in range, moved, renamed, retyped, hidden and destroyed as packets
+// to those clients alone; taking no ID from the server's entities; their clicks ignored; and a
+// real entity sent with a fake one's ID moving the fake one to an ID of its own.
+fn fakes(rig: mut Rig, steve: usize, alex: usize, world: String) {
+    moved_to(mut rig, steve, 0.5, -60.0, 0.5)
+    moved_to(mut rig, alex, 0.5, -60.0, 0.5)
+    // No mob to hurt either player, or to lay an egg that takes an ID in test (a); and the
+    // experience the dead drop as they finish dying, 20 ticks on, dropped before it.
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("kill @e[type=!minecraft:player]"))
+    rig.tick_n(40)
+    rig.settle()
+    // Test (a): a pig summoned before the fake entities and one after are numbered one apart,
+    // as on a server without them.
+    let pig = summoned(mut rig, steve, "summon minecraft:pig 1 -60 -4")
+    let zombie_h = made(mut rig, steve, "mirage:vfake zombie 3 -60 3")
+    let (s0, a0) = (mark(rig, steve), mark(rig, alex))
+    done(mut rig, steve, "mirage:vshow {zombie_h}")
+    let z = fake_only(spawns(rig, steve, s0))
+    check(z.len() == 1 and is_fake_id(z[0].id) and z[0].hi == 0 and z[0].lo == i64(z[0].id) and z[0].x == 3.5, "Steve wasn't spawned the fake zombie as it is: {z.len()}")
+    check(fake_only(spawns(rig, alex, a0)).is_empty(), "Alex was spawned Steve's fake zombie")
+    let zombie = z[0].id
+    let holo_h = made(mut rig, steve, "mirage:vholo 2 -59 -2")
+    let (s1, a1) = (mark(rig, steve), mark(rig, alex))
+    done(mut rig, steve, "mirage:vshow {holo_h}")
+    done(mut rig, alex, "mirage:vshow {holo_h}")
+    let hs = fake_only(spawns(rig, steve, s1))
+    let ha = fake_only(spawns(rig, alex, a1))
+    check(hs.len() == 1 and ha.len() == 1 and hs[0].id == ha[0].id and hs[0].id == zombie + 1 and hs[0].kind != z[0].kind, "the hologram wasn't spawned to both with the next fake ID")
+    let holo = hs[0].id
+    check(told(rig, steve, s1, [holo]) == ["add {holo}", "data {holo}"], "the hologram's text wasn't sent with it: {told(rig, steve, s1, [holo])}")
+    let next_pig = summoned(mut rig, steve, "summon minecraft:pig 1 -60 -6")
+    check(next_pig.id == pig.id + 1, "the fake entities took IDs from the server's: {pig.id} then {next_pig.id}")
+
+    // Moved, renamed, then made a pig, which is spawned again as one.
+    let m0 = mark(rig, steve)
+    done(mut rig, steve, "mirage:vplace {zombie_h} 5 -60 3")
+    check(told(rig, steve, m0, [zombie]) == ["sync {zombie} 5.5"], "the moved fake zombie: {told(rig, steve, m0, [zombie])}")
+    let n0 = mark(rig, steve)
+    done(mut rig, steve, "mirage:vrename {zombie_h} Bob")
+    check(told(rig, steve, n0, [zombie]) == ["data {zombie}"], "the renamed fake zombie: {told(rig, steve, n0, [zombie])}")
+    let t0 = mark(rig, steve)
+    done(mut rig, steve, "mirage:vretype {zombie_h} pig")
+    check(spawned_or_gone(told(rig, steve, t0, [zombie])) == ["remove {zombie}", "add {zombie}"], "the retyped fake entity: {told(rig, steve, t0, [zombie])}")
+    let retyped = fake_only(spawns(rig, steve, t0))
+    check(retyped.len() == 1 and retyped[0].kind == pig.kind, "the retyped fake entity isn't a pig")
+    // Out of range and back.
+    let r0 = mark(rig, steve)
+    done(mut rig, steve, "mirage:vplace {zombie_h} 40 -60 3")
+    check(told(rig, steve, r0, [zombie]) == ["sync {zombie} 40.5", "remove {zombie}"], "the fake entity out of range: {told(rig, steve, r0, [zombie])}")
+    let r1 = mark(rig, steve)
+    done(mut rig, steve, "mirage:vplace {zombie_h} 5 -60 3")
+    check(spawned_or_gone(told(rig, steve, r1, [zombie])) == ["add {zombie}"], "the fake entity back in range: {told(rig, steve, r1, [zombie])}")
+
+    // A click on a fake entity is ignored.
+    rig.send(steve, packet(ServerboundAttack { entity_id: zombie }, State.Play))
+    rig.tick_n(2)
+    rig.settle()
+    check(not rig.clients[steve].closed, "Steve was kicked for hitting a fake entity")
+
+    // Test (c): a real entity sent to Steve with the hologram's ID, here by the plugin, as only a
+    // plugin's packets can. The hologram is removed first, and spawned again with a moved ID;
+    // Alex goes on seeing it as it was.
+    var body = hs[0].body.copy()
+    for i in 0usize..16 { body[i] = 7u8 }
+    var w = Writer.new()
+    w.varint(holo)
+    w.raw(body)
+    let (c0, ca) = (mark(rig, steve), mark(rig, alex))
+    done(mut rig, steve, "mirage:vclash {ClientboundAddEntity.id(State.Play)} {hex_of(w.into_bytes())}")
+    check(told(rig, steve, c0, [holo, MOVED_FIRST]) == ["remove {holo}", "add {holo}", "add {MOVED_FIRST}", "data {MOVED_FIRST}"], "the real entity sent with the hologram's ID: {told(rig, steve, c0, [holo, MOVED_FIRST])}")
+    let moved = fake_only(spawns(rig, steve, c0))
+    check(moved.len() == 2 and moved[0].hi != 0 and moved[0].hi == moved[0].lo and moved[1].hi == 0 and moved[1].lo == i64(holo), "the hologram moved off isn't the one it was")
+    check(told(rig, alex, ca, [holo, MOVED_FIRST]).is_empty(), "Alex was told of Steve's clash")
+    let p0 = (mark(rig, steve), mark(rig, alex))
+    done(mut rig, steve, "mirage:vplace {holo_h} 2 -59 -1")
+    check(told(rig, steve, p0.0, [holo, MOVED_FIRST]) == ["sync {MOVED_FIRST} 2.5"] and told(rig, alex, p0.1, [holo, MOVED_FIRST]) == ["sync {holo} 2.5"], "the moved hologram wasn't sent by each client's ID")
+
+    // Hidden and destroyed.
+    let h0 = (mark(rig, steve), mark(rig, alex))
+    done(mut rig, steve, "mirage:vhide {zombie_h}")
+    check(told(rig, steve, h0.0, [zombie]) == ["remove {zombie}"], "hiding the fake entity didn't remove it")
+    done(mut rig, steve, "mirage:vdestroy {holo_h}")
+    check(told(rig, steve, h0.0, [holo, MOVED_FIRST]) == ["remove {MOVED_FIRST}"] and told(rig, alex, h0.1, [holo, MOVED_FIRST]) == ["remove {holo}"], "destroying the hologram didn't remove it from both")
+    // The other order: the real entity has the hologram's ID on Steve's client still, and the
+    // next fake entity made is given that ID back, so Steve's client is sent it with a moved one,
+    // and Alex's, which no real entity took the ID on, with its own.
+    let g0 = (mark(rig, steve), mark(rig, alex))
+    let next_h = made(mut rig, steve, "mirage:vfake pig 1 -60 1")
+    done(mut rig, steve, "mirage:vshow {next_h}")
+    done(mut rig, alex, "mirage:vshow {next_h}")
+    let after_clash: List<i32> = [holo, MOVED_FIRST + 1]
+    check(spawned_or_gone(told(rig, alex, g0.1, after_clash.copy())) == ["add {holo}"], "the next fake entity wasn't given the hologram's ID back: {told(rig, alex, g0.1, after_clash.copy())}")
+    check(spawned_or_gone(told(rig, steve, g0.0, after_clash.copy())) == ["add {MOVED_FIRST + 1}"], "a fake entity was spawned with the ID a real one has: {told(rig, steve, g0.0, after_clash)}")
+    done(mut rig, steve, "mirage:vdestroy {next_h}")
+    done(mut rig, steve, "mirage:vdestroy {zombie_h}")
+    // Test (d): a real entity sent with a fake entity's ID to a client shown none yet, as one
+    // with an ID past 2^31 or a plugin's own packet may be. The fake entity is spawned there with
+    // a moved ID when it's shown (CAL-2156).
+    let late_h = made(mut rig, steve, "mirage:vfake pig 1 -60 1")
+    let d0 = mark(rig, steve)
+    done(mut rig, steve, "mirage:vshow {late_h}")
+    let late = fake_only(spawns(rig, steve, d0))
+    check(late.len() == 1, "Steve wasn't spawned the fake pig: {late.len()}")
+    let late_id = late[0].id
+    check(late_id <= FAKE_LAST, "the fake pig was spawned to Steve with a moved ID: {late_id}")
+    var lw = Writer.new()
+    lw.varint(late_id)
+    lw.raw(body)
+    let d1 = mark(rig, alex)
+    done(mut rig, alex, "mirage:vclash {ClientboundAddEntity.id(State.Play)} {hex_of(lw.into_bytes())}")
+    check(spawned_or_gone(told(rig, alex, d1, [late_id])) == ["add {late_id}"], "the real entity wasn't sent to Alex: {told(rig, alex, d1, [late_id])}")
+    let d2 = mark(rig, alex)
+    done(mut rig, alex, "mirage:vshow {late_h}")
+    let late_ids: List<i32> = [late_id, MOVED_FIRST]
+    check(spawned_or_gone(told(rig, alex, d2, late_ids.copy())) == ["add {MOVED_FIRST}"], "a fake entity was spawned with the ID a real one was sent with first: {told(rig, alex, d2, late_ids)}")
+    done(mut rig, steve, "mirage:vdestroy {late_h}")
+    // The server's world never had them.
+    for kind in ["minecraft:text_display", "minecraft:zombie"] {
+        let found = answer(mut rig, "execute if entity @e[type={kind}]")
+        check(not found.contains("passed"), "the server's world has a {kind}: {found}")
+    }
+    // Nor its save: with ticks frozen so real entities hold still, every entity chunk saved before
+    // fake entities are made, shown, moved and destroyed holds the same data after. A control
+    // save between shows the data is steady without them. A region file itself isn't the same
+    // bytes from one save to the next even with nothing changed, as each save writes its chunks
+    // again, so the decoded chunks are compared.
+    rig.console(String("kill @e[type=!minecraft:player]"))
+    rig.tick_n(40)
+    rig.console(String("tick freeze"))
+    rig.tick()
+    let (names, before) = saved_entities(mut rig, world.copy())
+    check(not names.is_empty(), "no entity chunk was saved")
+    let (names_ctl, ctl) = saved_entities(mut rig, world.copy())
+    check(names_ctl == names and unequal(names, before, ctl).is_empty(), "a control save differs: {unequal(names, before, ctl)}")
+    let pig_h = made(mut rig, steve, "mirage:vfake pig 1 -60 1")
+    done(mut rig, steve, "mirage:vshow {pig_h}")
+    let sign_h = made(mut rig, alex, "mirage:vholo 1 -58 1")
+    done(mut rig, alex, "mirage:vshow {sign_h}")
+    done(mut rig, steve, "mirage:vplace {pig_h} 2 -60 2")
+    rig.tick_n(20)
+    done(mut rig, steve, "mirage:vdestroy {pig_h}")
+    done(mut rig, alex, "mirage:vdestroy {sign_h}")
+    let (names_after, after) = saved_entities(mut rig, world)
+    check(names_after == names, "the saved entity chunks moved with only fake entities about: {names} then {names_after}")
+    check(unequal(names, before, after).is_empty(), "the saved entity chunks changed with only fake entities about: {unequal(names, before, after)}")
+    rig.console(String("tick unfreeze"))
+    rig.tick()
+}
+
+// The chunks whose data differs between two saves of the same chunks.
+fn unequal(names: List<String>, before: List<List<u8>>, after: List<List<u8>>) -> List<String> {
+    var out = List<String>()
+    for i in 0usize..names.len() {
+        if before[i] != after[i] {
+            out.push("{names[i]} {before[i].len()} then {after[i].len()} bytes")
+        }
+    }
+    return out
+}
+
+// The overworld's entity chunks once it's saved: where each is, its region file and its place in
+// it, in order, and its data.
+fn saved_entities(rig: mut Rig, world: String) -> (List<String>, List<List<u8>>) {
+    rig.console(String("save-all flush"))
+    rig.tick_n(3)
+    rig.settle()
+    let folder = join(world, "dim0/entities")
+    var files = glob(join(folder.copy(), "*.mca"))!
+    files.sort()
+    var places = List<String>()
+    var datas = List<List<u8>>()
+    var lines = List<Entry>()
+    for f in files {
+        let base = file_name(f.copy()) ?? String()
+        let parts = base.split(".")
+        let rx = i32.parse(parts[1].copy()) ?? panic("not a region file: {base}")
+        let rz = i32.parse(parts[2].copy()) ?? panic("not a region file: {base}")
+        var region = RegionFile.open(f.copy(), folder.copy(), mut lines)!
+        for i in 0i32..1024i32 {
+            let pos = ChunkPos { x: rx * 32 + i % 32, z: rz * 32 + i / 32 }
+            if not region.has_chunk(pos) { continue }
+            if let data = region.read(pos, mut lines)! {
+                places.push("{base} {i}")
+                datas.push(data)
+            }
+        }
+        region.close()!
+    }
+    return (places, datas)
+}
