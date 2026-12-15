@@ -31,32 +31,29 @@ fn paren_balance(word: String) -> i64 {
     return balance
 }
 
-/// The names of the `@test` functions in `text` that a native build has, in order. Comments and
+/// The `@test` functions in `text`, in order, each with whether it has a `@target`. Comments and
 /// strings, raw block strings among them, are stripped first, so only a real annotation counts:
-/// `@test` among a function's annotations, then an optional `pub`, `fn` and the name. A test
-/// marked `@target("wasm32")` isn't in a native build, so it doesn't count.
-fn test_names(text: String) -> List<String> {
-    // Stripping drops the target's name, so mark it first; in a comment or string it's stripped
-    // with the rest.
-    let source = strip_strings_and_comments(text.replace(#"@target("wasm32")"#, "@target_wasm32 "))
-    var names = List<String>()
-    // In a run of annotations: whether one is `@test`, and whether one keeps the function out of
-    // native builds.
+/// `@test` among a function's annotations, then an optional `pub`, `fn` and the name. Stripping
+/// drops a target's argument, and a library attribute may be named `target` too, so whether a
+/// native build has a test with a target is left open.
+fn find_tests(text: String) -> List<(String, bool)> {
+    var found = List<(String, bool)>()
+    // In a run of annotations: whether one is `@test`, and whether one is `@target`.
     var in_attrs = false
     var test = false
-    var wasm = false
+    var targeted = false
     var after_fn = false
     // Just after an annotation's name, where its arguments may follow apart from it.
     var after_name = false
     // Open parentheses in an annotation's arguments, which are skipped.
     var depth = 0i64
-    for word in source.split_whitespace() {
+    for word in strip_strings_and_comments(text).split_whitespace() {
         if after_fn {
             let end = (word.find("(") ?? word.len()).min(word.find("<") ?? word.len())
-            if test and not wasm { names.push(word[..end].copy()) }
+            if test { found.push((word[..end].copy(), targeted)) }
             in_attrs = false
             test = false
-            wasm = false
+            targeted = false
             after_fn = false
         } else if depth > 0 {
             depth += paren_balance(word.copy())
@@ -66,7 +63,7 @@ fn test_names(text: String) -> List<String> {
         } else if word.starts_with("@") {
             in_attrs = true
             if word == "@test" or word.starts_with("@test(") { test = true }
-            if word == "@target_wasm32" { wasm = true }
+            if word == "@target" or word.starts_with("@target(") { targeted = true }
             depth = paren_balance(word.copy())
             after_name = not word.contains("(")
         } else if in_attrs and word == "pub" {
@@ -77,11 +74,28 @@ fn test_names(text: String) -> List<String> {
         } else {
             in_attrs = false
             test = false
-            wasm = false
+            targeted = false
             after_name = false
         }
     }
+    return found
+}
+
+/// The names of `found`'s tests.
+fn names_of(found: List<(String, bool)>) -> List<String> {
+    var names = List<String>()
+    for (name, _) in found { names.push(name.copy()) }
     return names
+}
+
+/// The fewest and most of `found`'s tests a run of them all may run: one with a target may not
+/// be in the build.
+fn count_range(found: List<(String, bool)>) -> (usize, usize) {
+    var targeted = 0usize
+    for (_, t) in found {
+        if t { targeted += 1 }
+    }
+    return (found.len() - targeted, found.len())
 }
 
 /// How many tests `calx test`'s output says ran, from its "N passed, M failed" line.
@@ -97,9 +111,9 @@ fn ran_count(output: String) -> usize? {
     return none
 }
 
-/// Runs `calx test` on `file` with `names`, all its tests where empty, which must run `expected`
-/// tests; true when they did and passed.
-fn run(calx: String, file: String, release: bool, names: List<String>, expected: usize) -> bool {
+/// Runs `calx test` on `file` with `names`, all its tests where empty, which must run from `least`
+/// to `most` tests; true when they did and passed.
+fn run(calx: String, file: String, release: bool, names: List<String>, least: usize, most: usize) -> bool {
     var args = List<String>()
     args.push(String("test"))
     if release { args.push(String("--release")) }
@@ -115,12 +129,13 @@ fn run(calx: String, file: String, release: bool, names: List<String>, expected:
     let secs = unsafe { Instant.now() }.secs_since(began)
     let what = if names.is_empty() { file.copy() } else { "{file} ({names.len()} named)" }
     let ran = ran_count(out.text())
-    if out.status.success() and ran == some(expected) {
-        println("ok   {what}: ran {expected} [{secs:.1}s]")
+    let count = if let r = ran { "{r}" } else { String("no count") }
+    if out.status.success() and ran != none and ran! >= least and ran! <= most {
+        println("ok   {what}: ran {count} [{secs:.1}s]")
         flush()
         return true
     }
-    let count = if let r = ran { "{r}" } else { String("no count") }
+    let expected = if least == most { "{most}" } else { "{least} to {most}" }
     println("FAIL {what} [{secs:.1}s]: {out.status}, ran {count} of {expected}\n{out.text()}{out.error_text()}")
     flush()
     return false
@@ -137,29 +152,31 @@ pub fn main() {
     let args = Args.parse()
     let base = root()
     let calx = find_calx()
-    var files = List<(String, List<String>)>()
+    var files = List<(String, List<(String, bool)>)>()
     for path in glob("{base}/src/**/*.calx")! {
         let rel = path[base.len() + 1..].replace("\\", "/")
         if rel.starts_with("src/test/") { continue }
         let text = read_text(path.copy())! ?? die("run_inline_tests: {rel} isn't UTF-8")
-        let names = test_names(text)
-        if not names.is_empty() { files.push((rel, names)) }
+        let found = find_tests(text)
+        if not found.is_empty() { files.push((rel, found)) }
     }
     files.sort_by(|a, b| a.0.cmp(b.0))
     if files.is_empty() { die("run_inline_tests: no file under src/ outside src/test/ has a @test") }
     var failed = 0u32
     // Each test that runs alone must still be there, whether or not its file is.
     for (f, name) in ALONE {
-        var found = false
-        for (file, all) in files {
-            if file == f and all.contains(String(name)) { found = true }
+        var there = false
+        for (file, found) in files {
+            if file == f and names_of(found.copy()).contains(String(name)) { there = true }
         }
-        if not found {
+        if not there {
             println("FAIL {f}: {name} runs alone, but {f} has no test of that name")
             failed += 1
         }
     }
-    for (file, all) in files {
+    for (file, found) in files {
+        let all = names_of(found.copy())
+        let (least, most) = count_range(found.copy())
         var alone = List<String>()
         if not args.release {
             for (f, name) in ALONE {
@@ -167,9 +184,12 @@ pub fn main() {
             }
         }
         if alone.is_empty() {
-            if not run(calx.copy(), file.copy(), args.release, [], all.len()) { failed += 1 }
+            // A test with a target may not be in this build.
+            if not run(calx.copy(), file.copy(), args.release, [], least, most) { failed += 1 }
             continue
         }
+        // Naming a test the build doesn't have fails the run, so every one named must be there.
+        if least != most { die("run_inline_tests: {file} has a test with a @target, so its others can't be named apart from those in ALONE") }
         // `calx test` runs every test whose name holds one given, so a name given must pick out
         // only the tests meant for its run.
         for a in alone {
@@ -184,11 +204,11 @@ pub fn main() {
             if not alone.contains(n) { rest.push(n.copy()) }
         }
         if not rest.is_empty() {
-            if not run(calx.copy(), file.copy(), false, rest.copy(), rest.len()) { failed += 1 }
+            if not run(calx.copy(), file.copy(), false, rest.copy(), rest.len(), rest.len()) { failed += 1 }
         }
         // Each must run exactly one test, so a name that's gone or misspelled fails here too.
         for a in alone {
-            if not run(calx.copy(), file.copy(), false, [a.copy()], 1) { failed += 1 }
+            if not run(calx.copy(), file.copy(), false, [a.copy()], 1, 1) { failed += 1 }
         }
     }
     if failed > 0 {
@@ -200,7 +220,7 @@ pub fn main() {
 @test
 fn finds_test_names() {
     let text = String("@test\nfn alpha() \{\}\n\n@test fn beta() \{\}\n@test\n// note\nfn gamma<T>() \{\}\nfn helper() \{\}\n")
-    assert(test_names(text) == [String("alpha"), String("beta"), String("gamma")])
+    assert(names_of(find_tests(text)) == [String("alpha"), String("beta"), String("gamma")])
 }
 
 @test
@@ -208,24 +228,26 @@ fn finds_any_layout_of_a_test() {
     // Public, indented, a tab after `fn`, a space before the parenthesis, and another annotation
     // with arguments in between.
     let text = String("@test pub fn alpha() \{\}\n    @test\n    fn beta() \{\}\n@test\nfn\tgamma() \{\}\n@test fn delta () \{\}\n@test\n@inline(always, \"x y\")\npub fn epsilon() \{\}\n@test(x)\nfn zeta() \{\}\n")
-    assert(test_names(text) == [String("alpha"), String("beta"), String("gamma"), String("delta"), String("epsilon"), String("zeta")])
+    assert(names_of(find_tests(text)) == [String("alpha"), String("beta"), String("gamma"), String("delta"), String("epsilon"), String("zeta")])
 }
 
 @test
-fn counts_only_tests_a_native_build_has() {
-    // A test for WebAssembly only, its target before or after `@test`, isn't in a native build; one
-    // for native builds is, with its arguments written apart from the annotation's name or not.
+fn marks_tests_with_a_target() {
+    // A target before or after `@test`, with its argument attached to its name or apart, in a raw
+    // string or not; and one in a comment, which isn't a target.
     let text = String(##"
         @test @target("wasm32") fn wasm_after() {}
         @target("wasm32")
         @test
         pub fn wasm_before() {}
         @test @target ("native") fn native_apart() {}
-        @target("native") @test fn native_before() {}
+        @test @target(#"wasm32"#) fn raw_target() {}
         // @target("wasm32")
         @test fn plain() {}
         "##)
-    assert(test_names(text) == [String("native_apart"), String("native_before"), String("plain")])
+    let want: List<(String, bool)> = [(String("wasm_after"), true), (String("wasm_before"), true), (String("native_apart"), true), (String("raw_target"), true), (String("plain"), false)]
+    assert(find_tests(text.copy()) == want)
+    assert(count_range(find_tests(text)) == (1usize, 5usize))
 }
 
 @test
@@ -256,7 +278,7 @@ fn skips_tests_in_comments_and_strings() {
         @test
         pub fn also_real() {}
         "###)
-    assert(test_names(text) == [String("real"), String("also_real")])
+    assert(names_of(find_tests(text)) == [String("real"), String("also_real")])
 }
 
 @test
