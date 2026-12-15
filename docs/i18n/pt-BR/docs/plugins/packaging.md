@@ -101,7 +101,7 @@ O diretório de plugins só aceita arquivos na forma que `--pack-plugin` grava. 
 
 Com o servidor parado, copie apenas `package.calcite` para `plugins/hello.calcite` na pasta do servidor. Não descompacte o arquivo. Para evitar duplicatas, deixe fora de `plugins/` as bibliotecas avulsas, as pastas de código-fonte e os pacotes antigos com o mesmo ID.
 
-Se o Calcite recusar a biblioteca pré-compilada, procure o ID do manifesto em [calcite.properties](../guide/configuration.md). `trusted-source-plugins` permite compilar localmente com `--safe-only` quando a compilação a partir do código-fonte está habilitada. Essa opção não autoriza bibliotecas pré-compiladas, nem com `--dev`.
+Se o Calcite recusar a biblioteca pré-compilada, procure o ID do manifesto em [calcite.properties](../guide/configuration.md). `trusted-source-plugins` permite compilar localmente com `--safe-only` quando a compilação a partir do código-fonte está habilitada. Essa opção não autoriza bibliotecas pré-compiladas, nem com `--dev`. Um pacote que também tenha `plugin.wasm` pode rodá-lo no lugar, sem confiança, quando `wasm-plugins` cita o ID dele.
 
 O código nativo pode ser executado assim que a biblioteca é aberta. `trusted-plugins` concede todas as capacidades solicitadas exceto `session_op` e confia no ID, não em um arquivo específico. Só adicione o ID à lista separada por vírgulas se confiar no binário (`trusted-plugins=hello` se a lista estiver vazia). Verifique cada substituição antes de reiniciar. Confira no log de inicialização se `hello` foi carregado no ambiente de execução nativo.
 
