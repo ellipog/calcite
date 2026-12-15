@@ -29,6 +29,7 @@ import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache,
 import plugin.services.{Clock, Delivery, Finder, Firing, Follows, Message, Place, Post, Randoms, Scheduler, Target, TaskBatch}
 import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, RegionalWrites, SetAside, Store}
 import plugin.text.{checked_wire, component_bytes, component_tag, markup as parse_markup, plain, read_component}
+import plugin.virtual.{Draft, VirtualTable, object_handle, object_id, read_spec}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import server.saving.{Save, Saving}
@@ -262,6 +263,8 @@ pub struct Call {
     commands: List<String> = []
     // For a service's call (CAL-1760), the slot of the outermost call it ran in.
     root: u32? = none
+    // Its changes to packet-only objects, kept as it ends well.
+    virtuals: Draft? = none
 }
 
 /// A field of a plugin's own event (CAL-2085): its name, the type its plugin names it to
@@ -460,6 +463,14 @@ pub struct ServiceHost {
     // The events a reload's new version defined again with a field dropped, or a field's type
     // or whether it's mutable changed: the plugin and the event's name.
     changed_events: List<(String, String)> = []
+    /// The plugins' packet-only objects and who sees them.
+    pub virtuals: VirtualTable = VirtualTable {}
+}
+
+// Whether `world` is one of `worlds`, or the call knows no worlds to check it against.
+fn known_world(world: String, worlds: List<String>?) -> bool {
+    let names = worlds else return true
+    return names.contains(world)
 }
 
 // The region key the global phase's permission answers are cached under.
@@ -471,6 +482,83 @@ impl ServiceHost {
             c.replies.push((checked, failure))
         }
         return STATUS_OK
+    }
+
+    /// Stages call `ctx`'s new packet-only object of `kind`, read from `bytes` with `states`
+    /// block states, in one of `worlds` where the call knows them.
+    pub fn stage_virtual_create(mut self, ctx: CtxToken, kind: u32, bytes: List<u8>, states: u32, worlds: List<String>?, out: mut AbiHandle) -> i32 {
+        if not self.calls.contains(ctx.slot()) { return STATUS_INTERNAL }
+        let spec = match read_spec(kind, bytes, states, none) {
+            ok(s) => s,
+            err(s) => return s,
+        }
+        if not known_world(spec.world, worlds) { return STATUS_NOT_FOUND }
+        let plugin = self.plugin_of(ctx)
+        var draft = self.calls[ctx.slot()].virtuals.take() ?? Draft {}
+        let made = match self.virtuals.stage_create(plugin, mut draft, kind, spec) {
+            ok(id) => some(id),
+            err(_) => none,
+        }
+        self.calls[ctx.slot()].virtuals = some(draft)
+        let id = made else return STATUS_DENIED
+        out = object_handle(id)
+        return STATUS_OK
+    }
+
+    /// Stages call `ctx`'s change to `object` from `bytes`, as `stage_virtual_create` reads them.
+    pub fn stage_virtual_update(mut self, ctx: CtxToken, object: AbiHandle, bytes: List<u8>, states: u32, worlds: List<String>?) -> i32 {
+        let id = object_id(object) else return STATUS_BAD_HANDLE
+        if not self.calls.contains(ctx.slot()) { return STATUS_INTERNAL }
+        let plugin = self.plugin_of(ctx)
+        var draft = self.calls[ctx.slot()].virtuals.take() ?? Draft {}
+        let status = self.update_virtual(plugin, mut draft, id, bytes, states, worlds)
+        self.calls[ctx.slot()].virtuals = some(draft)
+        return status
+    }
+
+    fn update_virtual(self, plugin: String, draft: mut Draft, id: u64, bytes: List<u8>, states: u32, worlds: List<String>?) -> i32 {
+        let (kind, before) = match self.virtuals.before_update(plugin, draft, id) {
+            ok(b) => b,
+            err(s) => return s,
+        }
+        let spec = match read_spec(kind, bytes, states, some(before)) {
+            ok(s) => s,
+            err(s) => return s,
+        }
+        if not known_world(spec.world, worlds) { return STATUS_NOT_FOUND }
+        return match self.virtuals.stage_update(mut draft, id, spec) {
+            ok => STATUS_OK,
+            err(s) => s,
+        }
+    }
+
+    /// Stages call `ctx` showing `object` to the player `player`, or hiding it where not `shown`.
+    pub fn stage_virtual_show(mut self, ctx: CtxToken, object: AbiHandle, player: u64, shown: bool) -> i32 {
+        let id = object_id(object) else return STATUS_BAD_HANDLE
+        if not self.calls.contains(ctx.slot()) { return STATUS_INTERNAL }
+        let who = self.world.player_uuid(player) else return STATUS_STALE_HANDLE
+        let plugin = self.plugin_of(ctx)
+        var draft = self.calls[ctx.slot()].virtuals.take() ?? Draft {}
+        let status = match self.virtuals.stage_show(plugin, mut draft, id, who, shown) {
+            ok => STATUS_OK,
+            err(s) => s,
+        }
+        self.calls[ctx.slot()].virtuals = some(draft)
+        return status
+    }
+
+    /// Stages call `ctx` destroying `object`.
+    pub fn stage_virtual_destroy(mut self, ctx: CtxToken, object: AbiHandle) -> i32 {
+        let id = object_id(object) else return STATUS_BAD_HANDLE
+        if not self.calls.contains(ctx.slot()) { return STATUS_INTERNAL }
+        let plugin = self.plugin_of(ctx)
+        var draft = self.calls[ctx.slot()].virtuals.take() ?? Draft {}
+        let status = match self.virtuals.stage_destroy(plugin, mut draft, id) {
+            ok => STATUS_OK,
+            err(s) => s,
+        }
+        self.calls[ctx.slot()].virtuals = some(draft)
+        return status
     }
 
     pub fn register_command<T: ArgumentParsers>(mut self, ctx: CtxToken, spec: List<u8>, out: mut AbiHandle, definitions: T) -> i32 {
@@ -574,6 +662,7 @@ impl ServiceHost {
         self.io.drop_plugin(id)
         self.randoms.forget(id)
         self.drop_events(id)
+        self.virtuals.drop_plugin(id)
     }
 
     // Takes plugin `id`'s lookups off the services of every other plugin: each service's owner and
@@ -689,6 +778,7 @@ impl ServiceHost {
         self.commands.unregister(id)
         self.permissions.unregister(id)
         self.scheduler.drop_plugin(id)
+        self.virtuals.set_aside(id)
         return some(aside)
     }
 
@@ -706,6 +796,7 @@ impl ServiceHost {
         self.post.drop_sent_since(id.copy(), aside.post)
         self.randoms.restore_plugin(id.copy(), aside.randoms)
         self.store.put_back(id, aside.store)
+        self.virtuals.put_back(id)
         let old = self.swapping.remove(id.copy()) ?? List<Service>()
         if let p = mut self.plugins.find(id) {
             if let c = aside.config { p.config = c.copy() }
@@ -740,6 +831,7 @@ impl ServiceHost {
         for queue in mut self.queues.values() {
             queue.drop_plugin(id)
         }
+        self.virtuals.let_go(id.copy())
         _ = self.swapping.remove(id.copy())
         // An event the new version didn't define again stays, as the old one defined it.
         self.changed_events.retain(|c| c.0 != id)
@@ -835,6 +927,7 @@ impl ServiceHost {
         if let f = follows {
             self.scheduler.drop_owner(f)
         }
+        if let Owner.Player(who) = owner { self.virtuals.left(who) }
         var ids = List<String>()
         for (id, _) in self.plugins {
             ids.push(id.copy())
@@ -1069,6 +1162,7 @@ impl ServiceHost {
                 }
             }
             self.scheduler.accept(call.tasks, call.plugin, call.region, call.guarded_player)
+            if let draft = call.virtuals.take() { self.virtuals.commit(call.plugin, draft) }
             if call.root != none {
                 // A kept service's messages wait for its outermost call, to go out in the order
                 // they were sent (CAL-1760).
