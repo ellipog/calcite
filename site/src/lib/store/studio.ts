@@ -5,8 +5,8 @@
 
 import { api, type ReviewState, type Route } from './admin';
 import type { Entry } from './directory';
-import { DESCRIPTION_MAX, SUMMARY_MAX, TAG, TAGS_MAX, type Category } from './listing';
-import { httpsUrl } from './safe';
+import { DESCRIPTION_MAX, SUMMARY_MAX, TAG, TAGS_MAX } from './listing';
+import { httpsUrl, imageSrc } from './safe';
 
 /** One of the signed-in publisher's uploads, as GET /api/v1/uploads sends it. */
 export interface Upload {
@@ -81,12 +81,8 @@ export const uploadMedia = (token: string, id: string, kind: MediaKind, alt: str
 export const orderGallery = (token: string, id: string, gallery: string[]) => api<{ changed: true }>('PUT', `/ids/${enc(id)}/media`, token, { gallery });
 export const removeMedia = (token: string, id: string, sha256: string) => api<{ changed: true }>('DELETE', `/ids/${enc(id)}/media/${enc(sha256)}`, token);
 
-/** A media address the service gave, as an <img> may load it: a path on this site, or https. */
-export function mediaSrc(url: string | null): string | null {
-	if (!url) return null;
-	if (url.startsWith('/') && !url.startsWith('//') && !url.includes('\\')) return url;
-	return httpsUrl(url);
-}
+/** A media address the service gave, as an <img> may load it. */
+export const mediaSrc = imageSrc;
 
 /** The gallery in its order, without what was rejected. */
 export function galleryOf(media: MediaItem[]): MediaItem[] {
@@ -222,20 +218,6 @@ export const NAME_MAX = 100;
 export const DESCRIPTION_FILE = 'assets/description.md';
 /** The Minecraft version this Calcite serves, and its protocol. */
 export const MINECRAFT = { version: '26.4', protocol: 778 } as const;
-
-/** The categories a [directory] table accepts, in src/server/i18n.calx's order. */
-export const DIRECTORY_CATEGORIES: Category[] = [
-	{ id: 'admin', name: { en: 'Admin', zh: '管理', ja: '管理', es: 'Administración', pt: 'Administração' } },
-	{ id: 'chat', name: { en: 'Chat', zh: '聊天', ja: 'チャット', es: 'Chat', pt: 'Chat' } },
-	{ id: 'economy', name: { en: 'Economy', zh: '经济', ja: '経済', es: 'Economía', pt: 'Economia' } },
-	{ id: 'gameplay', name: { en: 'Gameplay', zh: '玩法', ja: 'ゲームプレイ', es: 'Jugabilidad', pt: 'Jogabilidade' } },
-	{ id: 'library', name: { en: 'Libraries', zh: '库', ja: 'ライブラリ', es: 'Bibliotecas', pt: 'Bibliotecas' } },
-	{ id: 'minigames', name: { en: 'Minigames', zh: '小游戏', ja: 'ミニゲーム', es: 'Minijuegos', pt: 'Minijogos' } },
-	{ id: 'protection', name: { en: 'Protection', zh: '保护', ja: '保護', es: 'Protección', pt: 'Proteção' } },
-	{ id: 'utility', name: { en: 'Utilities', zh: '实用工具', ja: 'ユーティリティ', es: 'Utilidades', pt: 'Utilitários' } },
-	{ id: 'world', name: { en: 'World', zh: '世界', ja: 'ワールド', es: 'Mundo', pt: 'Mundo' } },
-	{ id: 'other', name: { en: 'Other', zh: '其他', ja: 'その他', es: 'Otros', pt: 'Outros' } },
-];
 
 /** A comma-separated list as its distinct, trimmed items. */
 export const listOf = (text: string) => [...new Set(text.split(',').map((t) => t.trim()).filter(Boolean))];

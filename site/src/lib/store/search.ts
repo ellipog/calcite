@@ -14,8 +14,8 @@ export interface Filters {
 export type FacetKey = Exclude<keyof Filters, 'saved'>;
 export const FACETS: FacetKey[] = ['category', 'tag', 'mc', 'trust', 'target'];
 
-export type Sort = 'auto' | 'popular' | 'updated' | 'name';
-export const SORTS: Sort[] = ['auto', 'popular', 'updated', 'name'];
+export type Sort = 'auto' | 'updated' | 'name';
+export const SORTS: Sort[] = ['auto', 'updated', 'name'];
 
 /** The client a project's players need, from its latest release: `client:vanilla` when none. */
 export function clientTags(p: Project): string[] {
@@ -54,13 +54,12 @@ export const normalize = (text: string) =>
 export function relevance(p: Project, query: string, words: (p: Project) => string[]): number {
 	const names = [p.name, p.id].map(normalize);
 	if (names.includes(query)) return 100;
-	const people = [p.listing.publisher.display_name, ...(p.releases[0].entry.port?.authors ?? [])];
+	const people = p.releases[0].entry.port?.authors ?? [];
 	const fields: [string[], number][] = [
 		[names, 8],
 		[people.map(normalize), 6],
 		[words(p).map(normalize), 5],
 		[[normalize(p.listing.directory.summary)], 2],
-		[[normalize(p.listing.description)], 1],
 	];
 	const terms = query.split(' ');
 	let score = names.some((n) => n.startsWith(query)) ? 20 : 0;
@@ -75,12 +74,11 @@ export function relevance(p: Project, query: string, words: (p: Project) => stri
 }
 
 const ORDER: Record<Exclude<Sort, 'auto'>, (a: Project, b: Project) => number> = {
-	popular: (a, b) => b.downloads - a.downloads,
 	updated: (a, b) => b.releases[0].published.localeCompare(a.releases[0].published),
 	name: (a, b) => a.name.localeCompare(b.name),
 };
 
-/** The projects that match the query, in order: by relevance then trend for `auto`, else by
+/** The projects that match the query, in order: by relevance then newest release for `auto`, else by
  *  `sort`. */
 export function rank(list: Project[], text: string, sort: Sort, words: (p: Project) => string[]): Project[] {
 	const query = normalize(text);
@@ -88,7 +86,7 @@ export function rank(list: Project[], text: string, sort: Sort, words: (p: Proje
 	if (query) for (const p of list) scores.set(p, relevance(p, query, words));
 	const compare =
 		sort === 'auto'
-			? (a: Project, b: Project) => (scores.get(b) ?? 0) - (scores.get(a) ?? 0) || b.trend - a.trend || a.id.localeCompare(b.id)
+			? (a: Project, b: Project) => (scores.get(b) ?? 0) - (scores.get(a) ?? 0) || ORDER.updated(a, b) || a.id.localeCompare(b.id)
 			: ORDER[sort];
 	return list.filter((p) => !query || scores.get(p)).sort(compare);
 }

@@ -10,7 +10,6 @@ import { STORE_ZH } from '@/lib/i18n/store-zh';
 import { change, csv, daily, dates, DOWNLOADS, split, timesOf, total } from './analytics';
 import { mcpUrl, serverTools, sessionTools, TOOLS, Unavailable, PublishingError } from './publishing';
 import {
-	DIRECTORY_CATEGORIES,
 	directoryToml,
 	draftProblems,
 	emptyDraft,
@@ -29,6 +28,7 @@ import {
 	type Upload,
 } from './studio';
 import { studioPath } from './config';
+import { CATEGORIES } from './listing';
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -279,7 +279,7 @@ test('directory categories match the server list', () => {
 	const block = calx.slice(calx.indexOf('pub const DIRECTORY_CATEGORIES'));
 	const rows = [...block.slice(0, block.indexOf('\n]')).matchAll(/^\s*\(("[^)]*)\),$/gm)].map((m) => JSON.parse(`[${m[1]}]`) as string[]);
 	assert.deepEqual(
-		DIRECTORY_CATEGORIES.map((c) => [c.id, c.name.en, c.name.zh, c.name.ja, c.name.es, c.name.pt]),
+		CATEGORIES.map((c) => [c.id, c.name.en, c.name.zh, c.name.ja, c.name.es, c.name.pt]),
 		rows,
 	);
 });
