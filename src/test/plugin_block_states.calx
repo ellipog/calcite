@@ -1,0 +1,307 @@
+/// `block_state_resolve` and `block_state_name` (CAL-2140): every vanilla state named as
+/// `BlockStateParser.serialize` names it, as the rig's probe named it before the codec did, and
+/// resolved back from that name; properties left out taking their defaults, and each status for
+/// text that doesn't read; custom blocks' states while loading, before and after they're numbered,
+/// and once loading is over, with the shared codec and without it; then a plugin calling both at
+/// load, natively and on Wasmtime.
+module test.plugin_block_states
+
+import nbt.snbt.{parse}
+import plugin.abi_v1.{AbiHandle, CAP_REGISTRIES, CtxToken, FEATURES_ALL, HostV1, REGISTRY_BLOCK, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_OK, STATUS_WRONG_PHASE}
+import plugin.host.{Bindings, HostBox, collect_effects}
+import plugin.loader.{Notice}
+import plugin.notices.{why}
+import registry.registries.{Registries, builtin_registries}
+import server.i18n.{Locale}
+import std.env.{variable}
+import std.fs.{copy_dir_all, is_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.path.{join}
+import std.process.{Command, current_exe, which}
+import test.plugin_mob_ai.{build_states, faults_of, logs_of, mob_host, same_lines}
+import test.support.plugin_state_fixtures.{LONG_NAME, SIGN_PROPERTIES}
+import world.blocks.{STATE_COUNT}
+import world.states.{StateCodec}
+
+const CHEST_NORTH: str = "minecraft:chest[facing=north,type=single,waterlogged=false]"
+
+// `BlockStateParser.serialize` as `rig.block_state` wrote it before `StateCodec.command_text`
+// took its place, kept to check the two agree.
+fn old_serialize(states: StateCodec, state: u32) -> String {
+    let block = states.block_of(state)
+    var out = states.blocks.name(block)
+    let props = states.props(block)
+    if props.is_empty() {
+        return out
+    }
+    out.push_str("[")
+    for k in 0..props.len() {
+        if k > 0 {
+            out.push_str(",")
+        }
+        out.push_str("{states.prop_name(props[k])}={states.value_name(props[k], props[k].get(state))}")
+    }
+    out.push_str("]")
+    return out
+}
+
+// The built-in registries, the block registry among them.
+fn vanilla() -> Shared<Registries> {
+    return Shared(Registries { builtin: builtin_registries(), synced: [] })
+}
+
+fn codec_of(regs: Shared<Registries>) -> StateCodec {
+    let b = regs.value.find_builtin(String("block"))!
+    return StateCodec.new(regs.value.builtin[b])
+}
+
+// A definition, from SNBT, in network form.
+fn def(snbt: str) -> List<u8> {
+    var out = List<u8>()
+    parse(String(snbt))!.write_any(mut out)!
+    return out
+}
+
+// The status `text` resolves with through `host`, and the state.
+fn resolve(host: mut dyn HostV1, ctx: CtxToken, text: String) -> (i32, u32) {
+    var state = 0u32
+    let status = host.block_state_resolve(ctx, text, mut state)
+    return (status, state)
+}
+
+// The status naming `state` through `host` gives, and the name.
+fn name(host: mut dyn HostV1, ctx: CtxToken, state: u32) -> (i32, String) {
+    var out = String()
+    let status = host.block_state_name(ctx, state, mut out)
+    return (status, out)
+}
+
+fn resolves(host: mut dyn HostV1, ctx: CtxToken, text: String, want: u32) {
+    let (status, got) = resolve(mut host, ctx, text.copy())
+    assert(status == STATUS_OK and got == want, "{text}: {status} {got}, not {want}")
+}
+
+fn fails(host: mut dyn HostV1, ctx: CtxToken, text: String, want: i32) {
+    let (status, _) = resolve(mut host, ctx, text.copy())
+    assert(status == want, "{text}: {status}, not {want}")
+}
+
+fn named(host: mut dyn HostV1, ctx: CtxToken, state: u32, want: String) {
+    let (status, got) = name(mut host, ctx, state)
+    assert(status == STATUS_OK and got == want, "{state}: {status} {got}, not {want}")
+}
+
+// Every vanilla state named by `command_text` as the rig's probe named it.
+fn serialize_moved(states: StateCodec) {
+    for s in 0..STATE_COUNT {
+        let old = old_serialize(states, s)
+        let moved = states.command_text(s)
+        assert(old == moved, "state {s}: {moved}, not {old}")
+    }
+}
+
+// Every vanilla state named and resolved back from its name, once loading is over; properties
+// left out taking their defaults; and each status for text that doesn't read.
+fn vanilla_states(regs: Shared<Registries>, states: StateCodec) {
+    var h = HostBox.new(String("demo"), 0, FEATURES_ALL)
+    var bindings = Bindings.empty(some(regs.copy()))
+    bindings.prepare_states()
+    _ = h.attach(bindings)
+    let ctx = h.begin(SCOPE_REGION, false, [])
+    var host = h.wasm_host()
+    for s in 0..STATE_COUNT {
+        let (status, text) = name(mut host, ctx, s)
+        assert(status == STATUS_OK and text == states.command_text(s), "state {s}: {status} {text}")
+        let (back, got) = resolve(mut host, ctx, text.copy())
+        assert(back == STATUS_OK and got == s, "{text}: {back} {got}, not {s}")
+    }
+    let chest = states.blocks.parse(String("minecraft:chest"))!
+    let (status, north) = resolve(mut host, ctx, String("minecraft:chest[facing=north]"))
+    assert(status == STATUS_OK and north == states.default_state(chest), "a chest facing north is {status} {north}")
+    named(mut host, ctx, north, CHEST_NORTH)
+    resolves(mut host, ctx, "chest", north)
+    resolves(mut host, ctx, "minecraft:chest[]", north)
+    let (left, west) = resolve(mut host, ctx, String("minecraft:chest[type=left,facing=west]"))
+    assert(left == STATUS_OK, "a left chest facing west: {left}")
+    named(mut host, ctx, west, "minecraft:chest[facing=west,type=left,waterlogged=false]")
+    resolves(mut host, ctx, "minecraft:stone", states.default_state(states.blocks.parse(String("minecraft:stone"))!))
+    for text in ["", " minecraft:stone", "#minecraft:logs", "minecraft:chest[facing=up]", "minecraft:chest[color=red]", "minecraft:chest[facing=north,facing=south]", "minecraft:chest[facing=north", "minecraft:chest[facing]", "minecraft:chest[facing=north]]", "minecraft:chest\{\}", "minecraft:chest extra", "Minecraft:Chest", "minecraft:"] {
+        fails(mut host, ctx, text, STATUS_BAD_ARGUMENT)
+    }
+    for text in ["minecraft:nope", "lamp", "demo:lamp", "minecraft:nope[facing=north]"] {
+        fails(mut host, ctx, text, STATUS_NOT_FOUND)
+    }
+    for past in [STATE_COUNT, STATE_COUNT + 1, u32.MAX] {
+        let (bad, _) = name(mut host, ctx, past)
+        assert(bad == STATUS_BAD_ARGUMENT, "{past} named with {bad}")
+    }
+    h.end()
+
+    // Without the shared codec, as a call before the plugins are frozen has it.
+    var plain = HostBox.new(String("demo"), 0, FEATURES_ALL)
+    _ = plain.attach(Bindings.empty(some(regs.copy())))
+    let c = plain.begin(SCOPE_REGION, false, [])
+    var unshared = plain.wasm_host()
+    var s = 0u32
+    while s < STATE_COUNT {
+        named(mut unshared, c, s, states.command_text(s))
+        resolves(mut unshared, c, states.command_text(s), s)
+        s += 997
+    }
+    plain.end()
+}
+
+// A custom block's states while loading: none before its states are given, then its own, a name
+// past the last numbered failing; and once loading is over, every custom state as the codec saves
+// read with names it, with the shared codec and without it.
+fn custom_states(regs: Shared<Registries>, states: StateCodec) {
+    var h = HostBox.new(String("demo"), 1u64 << u64(CAP_REGISTRIES), FEATURES_ALL)
+    let state = h.attach(Bindings.empty(some(regs.copy())))
+    let ctx = h.begin_load()
+    var host = h.wasm_host()
+    let stone = states.default_state(states.blocks.parse(String("minecraft:stone"))!)
+    resolves(mut host, ctx, "minecraft:stone", stone)
+    var lamp = AbiHandle { raw: 0 }
+    assert(host.registry_register(ctx, REGISTRY_BLOCK, String("lamp"), def("\{\}"), mut lamp) == STATUS_OK, "registering the lamp")
+    fails(mut host, ctx, "demo:lamp", STATUS_WRONG_PHASE)
+    fails(mut host, ctx, "demo:lamp[lit=true]", STATUS_WRONG_PHASE)
+    fails(mut host, ctx, "lamp", STATUS_NOT_FOUND)
+    let (early, _) = name(mut host, ctx, STATE_COUNT)
+    assert(early == STATUS_BAD_ARGUMENT, "the lamp's first state named before it's numbered: {early}")
+    var first = 0u32
+    let given = host.block_states_register(ctx, lamp, def("\{properties:\{lit:[\"false\",\"true\"],level:[\"0\",\"1\",\"2\"]\},default:\{level:\"1\"\}\}"), mut first)
+    assert(given == STATUS_OK and first == STATE_COUNT, "the lamp's states: {given} {first}")
+    resolves(mut host, ctx, "demo:lamp", first + 2)
+    named(mut host, ctx, first + 2, "demo:lamp[level=1,lit=false]")
+    resolves(mut host, ctx, "demo:lamp[lit=true,level=2]", first + 5)
+    named(mut host, ctx, first + 5, "demo:lamp[level=2,lit=true]")
+    resolves(mut host, ctx, "demo:lamp[lit=true]", first + 3)
+    fails(mut host, ctx, "demo:lamp[level=3]", STATUS_BAD_ARGUMENT)
+    fails(mut host, ctx, "demo:lamp[on=true]", STATUS_BAD_ARGUMENT)
+    resolves(mut host, ctx, "minecraft:stone", stone)
+    var plain = AbiHandle { raw: 0 }
+    assert(host.registry_register(ctx, REGISTRY_BLOCK, String("plain"), def("\{\}"), mut plain) == STATUS_OK, "registering the plain block")
+    fails(mut host, ctx, "demo:plain", STATUS_WRONG_PHASE)
+    let (past, _) = name(mut host, ctx, first + 6)
+    assert(past == STATUS_BAD_ARGUMENT, "the plain block's state named before it's numbered: {past}")
+    resolves(mut host, ctx, "demo:lamp[lit=true]", first + 3)
+    let effects = collect_effects(state, true)
+    h.end()
+    var custom = effects.load!.custom.copy()
+    custom.freeze()
+    let saved = custom.states_codec(states)
+    assert(saved.total() == STATE_COUNT + 7, "{saved.total()} states once frozen")
+
+    for shared in [false, true] {
+        var bindings = Bindings.empty(some(regs.copy()))
+        bindings.custom = Shared(custom.copy())
+        if shared { bindings.prepare_states() }
+        var after = HostBox.new(String("demo"), 0, FEATURES_ALL)
+        _ = after.attach(bindings)
+        let c = after.begin(SCOPE_REGION, false, [])
+        var frozen = after.wasm_host()
+        resolves(mut frozen, c, "demo:plain", first + 6)
+        named(mut frozen, c, first + 6, "demo:plain")
+        resolves(mut frozen, c, "demo:lamp[lit=true]", first + 3)
+        resolves(mut frozen, c, "minecraft:stone", stone)
+        for s in STATE_COUNT..saved.total() {
+            named(mut frozen, c, s, saved.command_text(s))
+            resolves(mut frozen, c, saved.command_text(s), s)
+        }
+        let (beyond, _) = name(mut frozen, c, first + 7)
+        assert(beyond == STATUS_BAD_ARGUMENT, "past the last custom state named with {beyond}")
+        after.end()
+    }
+}
+
+// What the states plugin logs loading, as `plugin_state_fixtures.STATES` says.
+fn expected_lines() -> List<String> {
+    let bad = STATUS_BAD_ARGUMENT
+    let missing = STATUS_NOT_FOUND
+    let waiting = STATUS_WRONG_PHASE
+    var sign = String("states:sign[")
+    for i in 1..SIGN_PROPERTIES + 1 {
+        if i > 1 { sign.push_str(",") }
+        sign.push_str("{LONG_NAME}{i}=x")
+    }
+    sign.push_str("]")
+    assert(sign.len() > 256, "the sign's name fits the SDK's first buffer")
+    return [
+        "minecraft:chest[facing=north] 0 {CHEST_NORTH}",
+        "chest 0 {CHEST_NORTH}",
+        String("minecraft:short_grass 0 minecraft:short_grass"),
+        String("minecraft:redstone_wire[power=15] 0 minecraft:redstone_wire[east=none,north=none,power=15,south=none,west=none]"),
+        String("minecraft:stone[] 0 minecraft:stone"),
+        " {bad}",
+        "#minecraft:logs {bad}",
+        "minecraft:nope {missing}",
+        "lamp {missing}",
+        "minecraft:chest[facing=up] {bad}",
+        "minecraft:chest[color=red] {bad}",
+        "minecraft:chest[facing=north,facing=south] {bad}",
+        "minecraft:chest[facing=north {bad}",
+        "minecraft:chest[facing] {bad}",
+        "minecraft:chest\{\} {bad}",
+        "minecraft:chest extra {bad}",
+        "Minecraft:Chest {bad}",
+        "states:lamp {waiting}",
+        String("states:lamp 0 +2 states:lamp[level=1,lit=false]"),
+        String("states:lamp[lit=true,level=2] 0 +5 states:lamp[level=2,lit=true]"),
+        String("states:lamp[lit=true] 0 +3 states:lamp[level=1,lit=true]"),
+        "states:lamp[level=5] {bad}",
+        "states:sign 0 +6 {sign}",
+        "states:plain {waiting}",
+        "name +7 {bad}",
+    ]
+}
+
+// The states plugin loaded natively, and on Wasmtime where it was built, each logging what
+// `expected_lines` says.
+fn plugin_runs(dir: String, plugins: String) {
+    let expected = expected_lines()
+    var folders: List<String> = ["states"]
+    if is_dir(join(plugins.copy(), "states-wasm")) { folders.push("states-wasm") }
+    for folder in folders {
+        let wasm = folder == "states-wasm"
+        var host = mob_host(dir.copy(), join(plugins.copy(), folder.copy()), folder.copy(), 5000, 1000, false, false, wasm)
+        let notices = host.take_notices()
+        for n in notices {
+            if let Notice.Refused(id, problem) = n { panic("{folder}: {id}: {why(problem, Locale.En)}") }
+        }
+        let faults = faults_of(notices, String("states"))
+        assert(faults.is_empty(), "{folder}: {faults.len()} faults, the first {faults[0]}")
+        same_lines(logs_of(notices, String("states")), expected.copy(), "the states plugin from {folder}")
+    }
+}
+
+fn exercise(root: String) {
+    let regs = vanilla()
+    let states = codec_of(regs.copy())
+    serialize_moved(states.copy())
+    vanilla_states(regs.copy(), states.copy())
+    custom_states(regs, states)
+    let dir = join(root.copy(), "run")
+    make_dir_all(dir.copy())!
+    plugin_runs(dir, join(root, "plugins"))
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_BLOCK_STATES_DIR") {
+        exercise(dir)
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    if let root = variable("CALCITE_MOB_AI_FIXTURES") {
+        copy_dir_all(root, plugins.copy())!
+    } else {
+        let calx = variable("CALX") ?? which("calx") else panic("the states plugin needs calx")
+        copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+        build_states(dir.copy(), calx, plugins.copy())
+    }
+    if not is_dir(join(plugins.copy(), "states-wasm")) { println("no wasm-ld, skipped the states plugin on Wasmtime") }
+    // The child releases the mapped libraries before the parent removes the fixtures.
+    let child = Command.new(current_exe()).arg("plugin_block_states").env("CALCITE_BLOCK_STATES_DIR", dir.copy()).output()!
+    assert(child.status.success(), "{child.text()}{child.error_text()}")
+    remove_dir_all(dir)!
+    println("ok")
+}

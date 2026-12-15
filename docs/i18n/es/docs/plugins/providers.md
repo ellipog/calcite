@@ -66,7 +66,7 @@ La fijación de una dimensión tiene preferencia sobre la fijación `*`. Una fij
 | `path_malus_set(target, path_type, malus)` | Nada. Fija el malus de un tipo de mob para un tipo de ruta, como dice [Costes de rutas](#path-costs). | `missing_capability` sin `providers`. `unsupported` para un tipo que no sea un mob. `bad_argument` para `*` o un objetivo que no sea un ID con espacio de nombres, un tipo de ruta que no exista, o un malus que no sea finito o sea menor que -1. `conflict` para un malus que fijó un cambio anterior. `wrong_phase` después de la carga. |
 | `path_block_type_set(state, path_type)` | Nada. Da un tipo de ruta a un estado de bloque. | `missing_capability` sin `providers`. `bad_argument` para un estado que ningún bloque tenga, o un tipo de ruta que un bloque no pueda tener por sí mismo. `conflict` para un estado al que un cambio anterior dio tipo. `wrong_phase` después de la carga. |
 
-Aún no están en el host: `auth_complete`, `block_state_resolve`. Devuelven `unsupported`.
+Aún no están en el host: `auth_complete`. Devuelve `unsupported`.
 
 ## Comprobaciones de permisos {#permission-checks}
 
@@ -285,7 +285,7 @@ Registrar el bloque también necesita la capacidad `registries`.
 
 - Un malus se aplica a todos los mobs del tipo: a los creados desde entonces, y a los ya cargados desde el siguiente tick. Prevalece sobre el malus propio del tipo y sobre cualquier cambio que las metas o la navegación del mob le hagan después, como el malus de agua de un lobo mientras sigue a su dueño. -1 mantiene las rutas fuera de los bloques de ese tipo de ruta, 0 no añade nada, y un valor mayor añade eso a cada paso hacia uno de ellos.
 - El tipo de ruta de un estado de bloque se aplica a todos los mobs desde el siguiente tick. Los bloques abiertos de alrededor toman su tipo de él como en vanilla: junto a un estado `damaging` son `damaging_in_neighbor`, que cuesta 8 salvo que un malus lo cambie. A un estado solo se le puede dar un tipo que un bloque pueda tener por sí mismo: `blocked`, `open`, `drop_down`, `powder_snow`, `fence`, `lava`, `water`, `rail`, `fire`, `damaging`, `door_open`, `door_wood_closed`, `door_iron_closed`, `leaves`, `sticky`, `avoid_in_air` o `damage_cautious`.
-- El ID de un estado de vanilla no se puede buscar por nombre hasta que `block_state_resolve` esté en el host, así que por ahora da tipos a los estados de los bloques propios del plugin, que devuelve `block_states_register`.
+- El ID de un estado de vanilla se obtiene con `block_state_resolve`, como `minecraft:short_grass`, y los ID de los estados de los bloques propios del plugin, con `block_states_register`.
 - Un segundo malus para el mismo tipo y tipo de ruta, o un segundo tipo de ruta para el mismo estado, de este plugin o de otro, devuelve `conflict`, así que lo conserva el plugin que se cargó primero.
 - Ninguna búsqueda de rutas llama al plugin, así que los mobs siguen buscando en hilos de trabajo, y una grabación se reproduce igual.
 - Un mob conserva la ruta que ya encontró hasta que busca otra, así que un cambio, y también deshacerlo, solo afecta a las rutas que los mobs encuentran desde entonces.

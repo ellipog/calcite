@@ -66,7 +66,7 @@ permissions = "ranks"
 | `path_malus_set(target, path_type, malus)` | 无。按[路径代价](#path-costs)所述，设置某种生物对某个路径类型的惩罚值。 | 没有 `providers` 时返回 `missing_capability`。不是生物的类型返回 `unsupported`。`*` 或不是命名空间 ID 的目标、不存在的路径类型、非有限或小于 -1 的惩罚值，返回 `bad_argument`。已被之前的修改设置的惩罚值返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `path_block_type_set(state, path_type)` | 无。给一个方块状态指定路径类型。 | 没有 `providers` 时返回 `missing_capability`。没有任何方块拥有的状态，或方块自身不可能有的路径类型，返回 `bad_argument`。已被之前的修改指定类型的状态返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 
-宿主尚未实现：`auth_complete`、`block_state_resolve`。它们返回 `unsupported`。
+宿主尚未实现：`auth_complete`。它返回 `unsupported`。
 
 ## 权限检查 {#permission-checks}
 
@@ -285,7 +285,7 @@ fn nbt(snbt: str) -> List<u8> ! AbiError {
 
 - 惩罚值作用于该类型的所有生物：此后创建的生物立即生效，已加载的生物从下一个游戏刻起生效。它优先于该类型自己的惩罚值，也优先于生物的 goal 或导航之后对它做的任何修改，例如狼跟随主人时的水惩罚值。-1 让路径不经过该路径类型的方块，0 不增加任何代价，更大的值则在每走进一个这样的方块时增加相应的代价。
 - 方块状态的路径类型从下一个游戏刻起作用于所有生物。周围的开放方块与原版一样从它得到类型：`damaging` 状态旁边的方块是 `damaging_in_neighbor`，除非惩罚值修改，否则代价为 8。只能给状态指定方块自身可能有的类型：`blocked`、`open`、`drop_down`、`powder_snow`、`fence`、`lava`、`water`、`rail`、`fire`、`damaging`、`door_open`、`door_wood_closed`、`door_iron_closed`、`leaves`、`sticky`、`avoid_in_air` 或 `damage_cautious`。
-- 在 `block_state_resolve` 进入宿主之前，无法按名字查到原版状态的 ID，所以目前请给插件自己的方块的状态指定类型，这些状态由 `block_states_register` 返回。
+- 原版状态的 ID 由 `block_state_resolve` 得到（如 `minecraft:short_grass`），插件自己的方块的状态 ID 由 `block_states_register` 得到。
 - 对同一生物类型和路径类型的第二个惩罚值，或对同一状态的第二个路径类型，无论来自本插件还是其他插件，都返回 `conflict`，因此先加载的插件保留它的设置。
 - 寻路搜索不会调用插件，所以生物仍在工作线程上搜索，录制也会以相同方式重放。
 - 生物会沿用已找到的路径，直到它寻找新的路径，因此修改及其撤销只影响此后生物找到的路径。

@@ -66,7 +66,7 @@ Uma fixação para uma dimensão tem precedência sobre a fixação `*`. Uma fix
 | `path_malus_set(target, path_type, malus)` | Nada. Define o malus de um tipo de mob para um tipo de caminho, como diz [Custos de caminhos](#path-costs). | `missing_capability` sem `providers`. `unsupported` para um tipo que não seja um mob. `bad_argument` para `*` ou um alvo que não seja um ID com namespace, um tipo de caminho que não exista, ou um malus que não seja finito ou seja menor que -1. `conflict` para um malus que uma mudança anterior definiu. `wrong_phase` depois da carga. |
 | `path_block_type_set(state, path_type)` | Nada. Dá um tipo de caminho a um estado de bloco. | `missing_capability` sem `providers`. `bad_argument` para um estado que nenhum bloco tenha, ou um tipo de caminho que um bloco não possa ter por si mesmo. `conflict` para um estado a que uma mudança anterior deu tipo. `wrong_phase` depois da carga. |
 
-Ainda não estão no host: `auth_complete`, `block_state_resolve`. Elas retornam `unsupported`.
+Ainda não estão no host: `auth_complete`. Ela retorna `unsupported`.
 
 ## Verificações de permissão {#permission-checks}
 
@@ -285,7 +285,7 @@ Registrar o bloco também precisa da capacidade `registries`.
 
 - Um malus vale para todos os mobs do tipo: os criados a partir de então, e os já carregados a partir do próximo tick. Ele prevalece sobre o malus próprio do tipo e sobre qualquer mudança que as metas ou a navegação do mob façam nele depois, como o malus de água de um lobo enquanto segue o dono. -1 mantém os caminhos fora dos blocos desse tipo de caminho, 0 não acrescenta nada, e um valor maior acrescenta isso a cada passo para um deles.
 - O tipo de caminho de um estado de bloco vale para todos os mobs a partir do próximo tick. Os blocos abertos em volta tiram o tipo dele como no vanilla: ao lado de um estado `damaging` eles são `damaging_in_neighbor`, que custa 8 a menos que um malus mude isso. Um estado só pode receber um tipo que um bloco possa ter por si mesmo: `blocked`, `open`, `drop_down`, `powder_snow`, `fence`, `lava`, `water`, `rail`, `fire`, `damaging`, `door_open`, `door_wood_closed`, `door_iron_closed`, `leaves`, `sticky`, `avoid_in_air` ou `damage_cautious`.
-- O ID de um estado do vanilla não pode ser buscado pelo nome até que `block_state_resolve` esteja no host, então por enquanto dê tipos aos estados dos blocos do próprio plugin, que `block_states_register` retorna.
+- O ID de um estado do vanilla vem de `block_state_resolve`, como `minecraft:short_grass`, e os IDs dos estados dos blocos do próprio plugin, de `block_states_register`.
 - Um segundo malus para o mesmo tipo e tipo de caminho, ou um segundo tipo de caminho para o mesmo estado, deste plugin ou de outro, retorna `conflict`, então o plugin que carregou primeiro fica com ele.
 - Nenhuma busca de caminho chama o plugin, então os mobs continuam buscando em threads de trabalho, e uma gravação é reproduzida igual.
 - Um mob mantém o caminho que já encontrou até buscar outro, então uma mudança, e também desfazê-la, só afeta os caminhos que os mobs encontram a partir daí.
