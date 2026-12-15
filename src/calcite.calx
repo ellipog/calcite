@@ -3246,11 +3246,14 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // A hot restart's program starts it once the old server's gone, as it reads the console then:
     // till then the old server answers on the same channel.
     var hang_diag: Sender<HangDiagCmd>? = none
+    var hang_diag_waker_rx: Receiver<Waker>? = none
     var responder: HangResponder? = none
     if restarter.hang_diag >= 0 {
         let cmds = Receiver<HangDiagCmd>()
+        let wrx = Receiver<Waker>()
         hang_diag = some(cmds.sender())
-        let r = HangResponder { channel: restarter.hang_diag, cmds: cmds }
+        let r = HangResponder { channel: restarter.hang_diag, cmds: cmds, waker_out: some(wrx.sender()) }
+        hang_diag_waker_rx = some(wrx)
         if handoff_flag == none {
             _ = unsafe { Thread.spawn(r) }
         } else {
@@ -3278,7 +3281,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     let auto_update_mode = if config.rig_gate or not config.level_random_seed.is_empty() or heartbeat_suppressed_by_env() { String("off") } else { config.auto_update.copy() }
     var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, config.auto_upgrade, server_locale, config.plugin_directory()))
     var cold_exec = false
-    run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, hang_diag, responder, mut restarter, mut updater, update_exe.copy(), config.auto_update_when.copy(), mut cold_exec, mut out)
+    run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, hang_diag, hang_diag_waker_rx, responder, mut restarter, mut updater, update_exe.copy(), config.auto_update_when.copy(), mut cold_exec, mut out)
     if let d = mut network.driver.value { d.host.shutdown() }
     network.clear_plugin_players()
     plugin_notices(mut network, mut out)
@@ -3550,7 +3553,7 @@ const DRAIN_NS: u64 = 3000000000
 // for the bar and the benchmark alone: nothing the server does depends on them. With
 // `--rng-tape FILE`, what the levels' randoms drew is written to the file as it ends (D312), and
 // with `--entity-trace FILE`, each mob's state as each of its ticks was done (CAL-159).
-fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<ConsoleInput>, jobs: own Receiver<Job>?, recorder: mut Sender<List<u8>>?, rcon: mut Rcon?, query: mut Query?, dashboard: own Sender<ToConsole>?, tick_times: own String?, rng_tape: own String?, entity_trace: own String?, watchdog: own Sender<Watch>?, hang_diag_in: own Sender<HangDiagCmd>?, responder_in: own HangResponder?, restarter: mut Restarter, updater: mut Updater?, update_exe: String, auto_update_when: String, cold_exec: mut bool, out: mut Log) {
+fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<ConsoleInput>, jobs: own Receiver<Job>?, recorder: mut Sender<List<u8>>?, rcon: mut Rcon?, query: mut Query?, dashboard: own Sender<ToConsole>?, tick_times: own String?, rng_tape: own String?, entity_trace: own String?, watchdog: own Sender<Watch>?, hang_diag_in: own Sender<HangDiagCmd>?, hang_diag_waker_in: own Receiver<Waker>?, responder_in: own HangResponder?, restarter: mut Restarter, updater: mut Updater?, update_exe: String, auto_update_when: String, cold_exec: mut bool, out: mut Log) {
     var console = typed
     var rpc_jobs = jobs
     var bar = dashboard
@@ -3577,10 +3580,14 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
     // Where the watchdog's told the next tick's time, and when it's next told the server's
     // details (CAL-507).
     var watch = watchdog
+    var last_watch_details = String()
     var hang_diag = hang_diag_in
+    var hang_diag_waker_rx = hang_diag_waker_in
+    var hang_diag_waker: Waker? = none
     var responder = responder_in
     var diag_probes_sent: usize = 0
     var next_details: u64 = 0
+    var deep_idle = false
     // With `rig-unpaced`, whether the last tick's next was due as soon as the gate opened, so the
     // tick it starts is on time, its next a tick's time after it (CAL-1229).
     var unpaced = false
@@ -3595,14 +3602,39 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             if let hd = hang_diag.take() {
                 var h = hd
                 h.send(HangDiagCmd.Stop)
+                if hang_diag_waker == none {
+                    if let rx = hang_diag_waker_rx.take() {
+                        var r = rx
+                        hang_diag_waker = r.next()
+                        hang_diag_waker_rx = some(r)
+                    }
+                }
+                if let hw = hang_diag_waker {
+                    hw.wake()
+                }
             }
             restarter.stopping(net)
         }
         // A stop tells the supervisor itself as it begins, before its saves (CAL-1756).
         network.supervised_on(restarter.supervisor())
         let before = unsafe { Instant.now() }.nanos_since(start)
+        let idle_now = not network.stopping() and rcon == none and bar == none and not restarter.prewarming() and waiting_empty_update == none and waiting_restart_update == none and network.can_deep_idle()
+        if idle_now and not deep_idle {
+            deep_idle = true
+            if let w = watch.take() {
+                var s = w
+                s.send(Watch.Pause)
+                watch = some(s)
+            }
+        }
         let until = if network.stopping() { deadline } else { next }
-        var wait = if until > before { i64.wrap((until - before + 999999) / 1000000) } else { 0 }
+        var wait: i64 = if deep_idle {
+            30000i64
+        } else if until > before {
+            i64.wrap((until - before + 999999) / 1000000)
+        } else {
+            0i64
+        }
         // Past the deadline, a stopping server waits only for its saves, which wake the poll as
         // each is written.
         if network.stopping() and wait == 0 and network.saves_away() > 0 {
@@ -3610,7 +3642,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
         }
         // A tick that's due but held for the players' acks, or for the levels' chunk work, waits
         // for what comes, which wakes the poll (CAL-539, CAL-501).
-        if wait == 0 and not network.stopping() and network.gate_shut(before) {
+        if not deep_idle and wait == 0 and not network.stopping() and network.gate_shut(before) {
             wait = 10
         }
         if restarter.prewarming() and wait > 5 {
@@ -3906,6 +3938,17 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 next = reset_now + network.tick_nanos()
                 overload.reset(next, next)
             }
+            // When deep-idle (paused-when-empty with no active work) and no events woke us,
+            // skip the 50ms tick and return to `net.poll`.
+            if deep_idle {
+                let still_idle = events.is_empty() and not signalled and handed_input.is_empty() and not network.stopping() and rcon == none and bar == none and not restarter.prewarming() and waiting_empty_update == none and waiting_restart_update == none and network.can_deep_idle()
+                if still_idle {
+                    continue
+                }
+                deep_idle = false
+                next = now
+                overload.reset(next, now)
+            }
             // With `rig-gate`, a due tick waits till the levels' chunk work is done, up to a cap,
             // and each player's client has said it's read the time packets and chunk batches' ends
             // it was sent (CAL-501, CAL-539).
@@ -3936,13 +3979,20 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     }
                 }
                 next += step
-                // The watchdog's told when the next tick's due, `getNextTickTime`, and each second
-                // what its report would say of the server (CAL-507).
+                // `Watch.Next` is sent every tick, and `Watch.Details` only when its details
+                // change (CAL-507).
                 if let w = watch.take() {
                     var s = w
                     s.send(Watch.Next(next, f32.nearest(network.tick_nanos()) / 1000000.0f32))
                     if now >= next_details {
-                        s.send(Watch.Details(network.watchdog_details()))
+                        let d = network.watchdog_details()
+                        let packs = d.packs.copy() ?? String()
+                        let avail = d.available.copy() ?? String()
+                        let dkey = "{d.players}\u{1F}{d.tick_speed}\u{1F}{packs}\u{1F}{avail}\u{1F}{d.suppressed.encode()}"
+                        if dkey != last_watch_details {
+                            last_watch_details = dkey
+                            s.send(Watch.Details(d))
+                        }
                     }
                     watch = some(s)
                 }
@@ -3963,6 +4013,16 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                                 var h = hd
                                 h.send(HangDiagCmd.Probes(diags))
                                 hang_diag = some(h)
+                                if hang_diag_waker == none {
+                                    if let rx = hang_diag_waker_rx.take() {
+                                        var r = rx
+                                        hang_diag_waker = r.next()
+                                        hang_diag_waker_rx = some(r)
+                                    }
+                                }
+                                if let hw = hang_diag_waker {
+                                    hw.wake()
+                                }
                             }
                         }
                     }
