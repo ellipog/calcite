@@ -1,0 +1,632 @@
+/// A plugin's items with a `base` on a vanilla client (CAL-2079), native and on Wasmtime, on a live
+/// server: each stack the client is sent reads with vanilla's registries alone as a stack of the
+/// base, with the item's components and the `calcite:item` marker; the server keeps and saves the
+/// custom item; `/give` makes one; a creative client's stack of the base with the marker is the
+/// custom item again, unless the item can't be made in creative; a click whose hashes are of the
+/// stack as shown needs no resync, and one with a stale hash is resynced without losing the
+/// item; item tags hold no custom ID; and the host refuses an item with no base without
+/// `modded_clients`, a base that isn't a vanilla item, and the marker in a plugin's components.
+module test.plugin_vanilla_items
+
+import json.tree.{Json}
+import nbt.snbt.{parse}
+import nbt.tag.{Accounter, Tag}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import protocol.ids.{packet_names}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader, Writer}
+import registry.codec.{Codecs}
+import registry.components.{ItemCodecs, apply_wire, item_stack, read_item_defaults}
+import registry.registries.{Registries}
+import registry.streams.{Decoded, Streams, network_id}
+import server.log.{Entry}
+import server.configuration.{update_tags}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, remove_dir_all, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, answer, load_vanilla_data, named, open_server, stopped, with_registries}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.advancements.{Advancement, Advancements, Progress, SentAdvancements}
+import world.states.{StateCodec}
+
+const GEMS: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_ITEM, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Part}
+import std.nbt.{encode_any, parse_snbt}
+
+@plugin(id: "gems")
+pub struct Gems {
+    content: Content
+    join: Join
+}
+
+pub struct Content {}
+
+fn nbt(snbt: str) -> List<u8> {
+    var out = List<u8>()
+    match parse_snbt(String(snbt)) {
+        ok(t) => encode_any(t, mut out),
+        err(_) => {},
+    }
+    return out
+}
+
+fn status(ctx: GlobalCtx, name: str, definition: str) -> String {
+    return match ctx.registry_register(REGISTRY_ITEM, String(name), nbt(definition)) {
+        ok(_) => String("ok"),
+        err(x) => String(x.name()),
+    }
+}
+
+impl Part for Content {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.registry_register(REGISTRY_ITEM, String("ruby"), nbt("\{base: 'minecraft:emerald', max_stack: 16, components: \{'minecraft:rarity': 'epic'\}\}"))
+        _ = try ctx.registry_register(REGISTRY_ITEM, String("cursed"), nbt("\{base: 'minecraft:coal', creative: false\}"))
+        let plain = status(ctx, "plain", "\{\}")
+        let marked = status(ctx, "marked", "\{base: 'minecraft:stone', components: \{'minecraft:custom_data': \{'calcite:item': 'gems:ruby'\}\}\}")
+        let airy = status(ctx, "airy", "\{base: 'minecraft:air'\}")
+        let nowhere = status(ctx, "nowhere", "\{base: 'minecraft:nope'\}")
+        let text = status(ctx, "text", "\{base: 'minecraft:stone', components: \{'minecraft:custom_data': \"\{'calcite:item': 'gems:ruby'\}\"\}\}")
+        let short = status(ctx, "short", "\{base: 'minecraft:stone', components: \{custom_data: \{'calcite:item': 'gems:ruby'\}\}\}")
+        let twice = status(ctx, "twice", "\{base: 'minecraft:stone', components: \{rarity: 'epic', 'minecraft:rarity': 'rare'\}\}")
+        try ctx.log(LOG_LEVEL_INFO, "refused {plain} {marked} {airy} {nowhere} {text} {short} {twice}")
+    }
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let ruby = try ctx.id_resolve(REGISTRY_ITEM, String("gems:ruby"))
+    let cursed = try ctx.id_resolve(REGISTRY_ITEM, String("gems:cursed"))
+    let shiny = try ctx.item_make(ruby, 3, nbt("\{'minecraft:custom_name': 'Shiny'\}"))
+    let marker = match ctx.item_make(ruby, 1, nbt("\{'minecraft:custom_data': \{'calcite:item': 'gems:cursed'\}\}")) {
+        ok(_) => String("ok"),
+        err(x) => String(x.name()),
+    }
+    let as_text = match ctx.item_make(ruby, 1, nbt("\{'minecraft:custom_data': \"\{'calcite:item': 'gems:cursed'\}\"\}")) {
+        ok(_) => String("ok"),
+        err(x) => String(x.name()),
+    }
+    let short_key = match ctx.item_make(ruby, 1, nbt("\{custom_data: \{'calcite:item': 'gems:cursed'\}\}")) {
+        ok(_) => String("ok"),
+        err(x) => String(x.name()),
+    }
+    try ctx.log(LOG_LEVEL_INFO, "marker {marker} {as_text} {short_key}")
+    let none_given: List<u8> = []
+    let coal = try ctx.item_make(cursed, 1, none_given)
+    let bag = try ctx.player_inventory(player)
+    try ctx.inventory_set(bag, 0, shiny)
+    try ctx.inventory_set(bag, 1, coal)
+}
+"#
+
+// What a vanilla client knows: vanilla's registries alone, and the codecs it reads stacks with.
+struct Vanilla {
+    r: Registries
+    codecs: Codecs
+    items: ItemCodecs
+    streams: Streams
+}
+
+fn vanilla_client() -> Vanilla {
+    let v = load_vanilla_data()
+    let r = v.registries.value.copy()
+    var codecs = Codecs.new()
+    if let b = r.find_builtin(String("block")) {
+        codecs.states = some(StateCodec.new(r.builtin[b]))
+    }
+    codecs.frozen = true
+    _ = item_stack(mut codecs)
+    codecs.item_defaults = Shared(read_item_defaults(codecs, r)!)
+    var items = ItemCodecs.new(Shared(r.copy()))
+    items.bind_defaults()
+    return Vanilla { r: r, codecs: codecs, items: items, streams: Streams.new() }
+}
+
+// A stack off the network as the vanilla client reads it, as NBT, or `none` for nothing.
+fn read_sent(c: mut Vanilla, rd: mut Reader, what: String) -> Tag? {
+    return match c.streams.read_stack(mut rd, c.codecs, c.r) {
+        Decoded.Empty => none,
+        Decoded.Stack(s) => {
+            let applied = apply_wire(mut c.codecs, s, c.r)
+            assert(applied.error == none, "{what}: a vanilla client can't read the stack: {applied.error}")
+            some(applied.nbt ?? panic("{what}: the stack has no NBT"))
+        },
+        Decoded.Missing(m) => panic("{what}: a vanilla client can't read the stack: {m}"),
+        Decoded.Bad(m) => panic("{what}: a vanilla client can't read the stack: {m}"),
+    }
+}
+
+// What the client's been sent since `from` of the inventory menu's slots and its cursor, read
+// as a vanilla client reads them: each slot's last stack, the cursor's, and the menu's state ID.
+struct Seen {
+    slots: Map<i32, Tag?> = Map<i32, Tag?>()
+    cursor: Tag? = none
+    state_id: i32? = none
+    packets: List<String> = List<String>()
+}
+
+fn seen(c: mut Vanilla, rig: Rig, at: usize, from: usize, what: str) -> Seen {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
+    var out = Seen()
+    for i in from..raw.len() {
+        let (id, payload) = raw[i].copy()
+        let name = names[usize.wrap(id)].copy()
+        var rd = Reader.new(payload)
+        if name == "container_set_content" {
+            let menu = rd.varint()!
+            let state = rd.varint()!
+            if menu != 0 { continue }
+            out.state_id = some(state)
+            let n = rd.varint()!
+            for slot in 0..n {
+                out.slots.insert(slot, read_sent(mut c, mut rd, "{what}: slot {slot}"))
+            }
+            out.cursor = read_sent(mut c, mut rd, "{what}: the cursor")
+            out.packets.push(name)
+        } else if name == "container_set_slot" {
+            let menu = rd.varint()!
+            let state = rd.varint()!
+            let slot = i32(rd.i16()!)
+            if menu != 0 { continue }
+            out.state_id = some(state)
+            out.slots.insert(slot, read_sent(mut c, mut rd, "{what}: slot {slot}"))
+            out.packets.push("{name} {slot}")
+        } else if name == "set_player_inventory" {
+            let index = rd.varint()!
+            let slot = if index < 9 { index + 36 } else { index }
+            out.slots.insert(slot, read_sent(mut c, mut rd, "{what}: inventory {index}"))
+            out.packets.push("{name} {index}")
+        } else if name == "set_cursor_item" {
+            out.cursor = read_sent(mut c, mut rd, "{what}: the cursor")
+            out.packets.push(name)
+        }
+    }
+    return out
+}
+
+fn field(t: Tag, key: str) -> Tag? {
+    let Tag.Compound(m) = t else return none
+    if let v = m.find(String(key)) {
+        return some(v.copy())
+    }
+    return none
+}
+
+fn component(t: Tag, key: str) -> Tag? {
+    let c = field(t, "components") else return none
+    return field(c, key)
+}
+
+// A stack of `gems:ruby` as a vanilla client is shown it: an emerald of `count`, with the ruby's
+// components and the marker.
+fn check_ruby(t: Tag?, count: i32, renamed: bool, what: String) {
+    let s = t else panic("{what}: no stack")
+    let snbt = s.to_snbt()
+    assert(field(s, "id") == some(Tag.Str(String("minecraft:emerald"))) and field(s, "count") == some(Tag.Int(count)), "{what}: {snbt}")
+    assert(component(s, "minecraft:custom_data") == some(parse("\{'calcite:item': 'gems:ruby'\}")!), "{what}: the marker: {snbt}")
+    assert(component(s, "minecraft:rarity") == some(Tag.Str(String("epic"))) and component(s, "minecraft:max_stack_size") == some(Tag.Int(16)), "{what}: the ruby's components: {snbt}")
+    let name = component(s, "minecraft:item_name") ?? panic("{what}: no item_name: {snbt}")
+    assert(field(name, "translate") == some(Tag.Str(String("item.gems.ruby"))) and field(name, "fallback") == some(Tag.Str(String("Ruby"))), "{what}: the item's name: {snbt}")
+    // A name it's given is kept over its item's, as the client shows custom_name first.
+    if renamed {
+        assert(component(s, "minecraft:custom_name") == some(Tag.Str(String("Shiny"))), "{what}: its custom name: {snbt}")
+    } else {
+        assert(component(s, "minecraft:custom_name") == none, "{what}: a custom name it wasn't given: {snbt}")
+    }
+}
+
+// A stack as a creative vanilla client sends it, `OPTIONAL_UNTRUSTED_STREAM_CODEC`: each
+// component's value after its length.
+fn untrusted(c: Vanilla, stack: Tag) -> List<u8> {
+    let Tag.Compound(m) = stack else panic("not a stack")
+    let Tag.Str(id) = m["id"].copy() else panic("no id")
+    let Tag.Int(count) = m["count"].copy() else panic("no count")
+    var added = List<(String, Tag)>()
+    var removed = List<String>()
+    if let Tag.Compound(p) = m.find("components") {
+        for (k, v) in p {
+            if k.starts_with("!") {
+                removed.push(k[1..].copy())
+            } else {
+                added.push((k.copy(), v.copy()))
+            }
+        }
+    }
+    var w = Writer.new()
+    w.varint(count)
+    w.varint(network_id(c.r, String("minecraft:item"), id) ?? panic("no item"))
+    w.varint(i32.wrap(added.len()))
+    w.varint(i32.wrap(removed.len()))
+    for (k, v) in added {
+        let kind = network_id(c.r, String("minecraft:data_component_type"), k.copy()) ?? panic("no type {k}")
+        var one = Writer.new()
+        c.streams.write_patch([(k.copy(), v.copy(), Json.Null)], c.r, mut one)
+        var head = Writer.new()
+        head.varint(1)
+        head.varint(0)
+        head.varint(kind)
+        let bytes = one.into_bytes()
+        let value = bytes[head.into_bytes().len()..].copy()
+        w.varint(kind)
+        w.varint(i32.wrap(value.len()))
+        w.raw(value)
+    }
+    for k in removed {
+        w.varint(network_id(c.r, String("minecraft:data_component_type"), k.copy()) ?? panic("no type {k}"))
+    }
+    return w.into_bytes()
+}
+
+// A creative client's slot set empty, as it picks a stack up.
+fn creative_empty(slot: i16) -> List<u8> {
+    var w = Writer.new()
+    w.i16(slot)
+    w.varint(0)
+    return named(String("set_creative_mode_slot"), w)
+}
+
+fn creative_slot(c: Vanilla, slot: i16, stack: Tag) -> List<u8> {
+    var w = Writer.new()
+    w.i16(slot)
+    w.raw(untrusted(c, stack))
+    return named(String("set_creative_mode_slot"), w)
+}
+
+// `HashedStack.STREAM_CODEC` of `stack` as the vanilla client hashes what it holds, or of a count
+// `count` in place of its own where it's given.
+fn hashed(c: Vanilla, stack: Tag?, w: mut Writer, count: i32? = none) {
+    let s = stack else {
+        w.bool(false)
+        return
+    }
+    let Tag.Compound(m) = s else panic("not a stack")
+    let Tag.Str(id) = m["id"].copy() else panic("no id")
+    let Tag.Int(own_count) = m["count"].copy() else panic("no count")
+    w.bool(true)
+    w.varint(c.items.builtin_id("item", id) ?? panic("no item"))
+    w.varint(count ?? own_count)
+    var added = List<(i32, i32)>()
+    var removed = List<i32>()
+    if let Tag.Compound(p) = m.find("components") {
+        for (k, v) in p {
+            if k.starts_with("!") {
+                removed.push(c.items.builtin_id("data_component_type", k[1..].copy()) ?? panic("no type {k}"))
+            } else {
+                added.push((c.items.builtin_id("data_component_type", k.copy()) ?? panic("no type {k}"), c.items.component_hash(k.copy(), v)))
+            }
+        }
+    }
+    w.varint(i32.wrap(added.len()))
+    for (t, h) in added {
+        w.varint(t)
+        w.i32(h)
+    }
+    w.varint(i32.wrap(removed.len()))
+    for t in removed {
+        w.varint(t)
+    }
+}
+
+// A click on the inventory menu's `slot` with the left button, picking up or putting down, that
+// says the slot now holds `left`, or `left_count` of it, and the cursor `carried`, as the vanilla
+// client hashes them.
+fn click(c: Vanilla, state_id: i32, slot: i16, left: Tag?, carried: Tag?, left_count: i32? = none) -> List<u8> {
+    var w = Writer.new()
+    w.varint(0)
+    w.varint(state_id)
+    w.i16(slot)
+    w.i8(0i8)
+    w.varint(0)
+    w.varint(1)
+    w.i16(slot)
+    hashed(c, left, mut w, left_count)
+    hashed(c, carried, mut w)
+    return named(String("container_click"), w)
+}
+
+// The server, with the plugin's items in its registries as a server that loads plugins first has
+// them, those registries, and what the plugin logged as it loaded.
+fn start(dir: String, runtime: String) -> (Rig, Shared<Registries>, List<String>) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), universe: dir.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports") }
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" {
+        settings.wasm = some(WasmConfig { allow_download: true })
+    } else {
+        settings.trusted = ["gems"]
+    }
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.gems]\ngrant = [\"registries\"]\n")!
+    let vanilla = load_vanilla_data()
+    var host = PluginHost.boot(settings, [], some(vanilla.registries.copy()))
+    let startup = host.take_notices()
+    assert(host.load_order == [String("gems")] and host.plugins[0].runtime == runtime, "{runtime}: {startup}")
+    let extended = host.bindings.custom.value.with_items(vanilla.registries.copy())!
+    let v = with_registries(vanilla, extended.value.copy())
+    let net = Net.new()!
+    var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    let rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    return (rig, extended, texts(startup))
+}
+
+fn texts(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => out.push("fault {f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn lines(rig: mut Rig) -> List<String> {
+    if let d = mut rig.server.driver {
+        return texts(d.host.take_notices())
+    }
+    return []
+}
+
+fn line(all: List<String>, head: str) -> String {
+    for l in all {
+        if l.starts_with("{head} ") { return l["{head} ".len()..].copy() }
+    }
+    panic("no {head} line in {all}")
+}
+
+// The saved stack in the inventory slot `slot`, as `data get` gives it.
+fn saved(rig: mut Rig, slot: i32) -> String {
+    return answer(mut rig, "data get entity Steve Inventory[\{Slot:{slot}b\}]")
+}
+
+// Item tags hold no custom item shown as its base, even where a pack puts it in one.
+fn check_tags(r: Registries, ruby: i32, runtime: String) {
+    var tagged = r.copy()
+    let at = tagged.find_builtin(String("item")) ?? panic("no item registry")
+    assert(not tagged.builtin[at].tags.is_empty(), "{runtime}: no item tags")
+    tagged.builtin[at].tags[0].values.push(ruby)
+    let sent = update_tags(tagged)
+    var checked = false
+    for rt in sent.registries {
+        if rt.registry.path != "item" { continue }
+        for t in rt.tags {
+            assert(not t.ids.contains(ruby), "{runtime}: the ruby's ID is in item tag {t.name}")
+            checked = true
+        }
+    }
+    assert(checked, "{runtime}: no item tags sent")
+}
+
+// Each stack as a vanilla client is shown it is the stack again as the client sends it back.
+fn check_round_trips(r: Registries, runtime: String) {
+    let items = ItemCodecs.new(Shared(r.copy()))
+    for snbt in ["\{id:'gems:ruby',count:2\}", "\{id:'gems:ruby',count:1,components:\{'minecraft:custom_name':'Shiny','!minecraft:rarity':\{\}\}\}", "\{id:'gems:ruby',count:5,components:\{'minecraft:custom_data':\{kept:1b\},'minecraft:max_stack_size':32\}\}"] {
+        let stack = items.stack(parse(String(snbt))!, false) ?? panic("{runtime}: {snbt} doesn't read")
+        let shown = items.shown_stack(stack.copy()) ?? panic("{runtime}: {snbt} isn't shown as its base")
+        let (marked, back) = items.restored_stack(shown.copy())
+        assert(marked, "{runtime}: {shown.to_snbt()} has no marker")
+        let restored = back ?? panic("{runtime}: {shown.to_snbt()} isn't restored")
+        assert(restored == stack, "{runtime}: {snbt} came back as {restored.to_snbt()} from {shown.to_snbt()}")
+    }
+    // A vanilla emerald, and one whose marker names an item shown as another base, are themselves.
+    for snbt in ["\{id:'minecraft:emerald',count:1\}", "\{id:'minecraft:emerald',count:1,components:\{'minecraft:custom_data':\{'calcite:item':'gems:cursed'\}\}\}"] {
+        let (marked, _) = items.restored_stack(parse(String(snbt))!)
+        assert(not marked, "{runtime}: {snbt} was taken as a custom item")
+    }
+    let (cursed, none_back) = items.restored_stack(parse("\{id:'minecraft:coal',count:1,components:\{'minecraft:custom_data':\{'calcite:item':'gems:cursed'\}\}\}")!)
+    assert(cursed and none_back == none, "{runtime}: a creative stack of an item that can't be made in creative")
+    // A stack held in a stack is shown, and comes back, as its holder does.
+    for snbt in ["\{id:'minecraft:shulker_box',count:1,components:\{'minecraft:container':[\{slot:0,item:\{id:'gems:ruby',count:2\}\}]\}\}", "\{id:'minecraft:bundle',count:1,components:\{'minecraft:bundle_contents':[\{id:'gems:ruby',count:1,components:\{'minecraft:custom_name':'Shiny'\}\}]\}\}"] {
+        let stack = items.stack(parse(String(snbt))!, false) ?? panic("{runtime}: {snbt} doesn't read")
+        let shown = items.shown_stack(stack.copy()) ?? panic("{runtime}: what {snbt} holds isn't shown as its base")
+        let text = shown.to_snbt()
+        assert(text.contains("minecraft:emerald") and text.contains("calcite:item"), "{runtime}: {snbt} shown as {text}")
+        let (marked, back) = items.restored_stack(shown.copy())
+        assert(marked, "{runtime}: what {text} holds has no marker")
+        let restored = back ?? panic("{runtime}: {text} isn't restored")
+        assert(restored == stack, "{runtime}: {snbt} came back as {restored.to_snbt()} from {text}")
+        assert(not items.holds_uncreative(stack), "{runtime}: {snbt} holds an item that can't be made in creative")
+    }
+    // One that holds an item that can't be made in creative can't be made, nor moved.
+    let box = items.stack(parse("\{id:'minecraft:shulker_box',count:1,components:\{'minecraft:container':[\{slot:0,item:\{id:'gems:cursed',count:1\}\}]\}\}")!, false) ?? panic("{runtime}: the cursed box doesn't read")
+    assert(items.holds_uncreative(box.copy()), "{runtime}: a box holding cursed coal")
+    let shown_box = items.shown_stack(box) ?? panic("{runtime}: the cursed coal in a box isn't shown as coal")
+    let (box_marked, box_back) = items.restored_stack(shown_box)
+    assert(box_marked and box_back == none, "{runtime}: a creative box holding cursed coal")
+}
+
+// An advancement whose icon is a custom item shows its base, which a vanilla client reads.
+fn check_icon(c: Vanilla, r: Registries, runtime: String) {
+    let a = Advancement.of(String("gems:shiny"), parse("\{display:\{title:'Shiny',description:'Find a ruby',icon:\{id:'gems:ruby',count:1\}\},criteria:\{\},requirements:[]\}")!)
+    var logs = List<Entry>()
+    let all = Advancements.made([a], mut logs)
+    let sent = SentAdvancements.of(all, true, [0usize], List<String>(), List<(usize, Progress)>(), false, Streams.new(), r)
+    var w = Writer.new()
+    sent.write(mut w)
+    assert(w.problem() == none, "{runtime}: the icon isn't written: {w.problem()}")
+    var rd = Reader.new(w.into_bytes())
+    _ = rd.bool()!
+    assert(rd.varint()! == 1, "{runtime}: not one advancement")
+    _ = rd.string(32767)!
+    assert(not rd.bool()!, "{runtime}: a parent")
+    assert(rd.bool()!, "{runtime}: no display")
+    _ = rd.nbt(Accounter.unlimited())!
+    _ = rd.nbt(Accounter.unlimited())!
+    let item = rd.varint()!
+    let emerald = network_id(c.r, String("minecraft:item"), String("minecraft:emerald")) ?? panic("no emerald")
+    assert(item == emerald, "{runtime}: the icon is item {item}, not the emerald {emerald}")
+    _ = rd.varint()!
+    if let err(e) = c.streams.read_patch(mut rd, c.codecs, c.r) {
+        panic("{runtime}: a vanilla client can't read the icon's components: {e.message}")
+    }
+}
+
+fn exercise(dir: String, runtime: String) {
+    var c = vanilla_client()
+    let (started, r, boot) = start(dir, runtime)
+    var rig = started
+    // No base without `modded_clients`, the marker in its components, air, and an item that isn't.
+    // Nor the marker as SNBT text or under a short key, nor a component given twice.
+    assert(line(boot, "refused") == "bad_argument bad_argument bad_argument bad_argument bad_argument bad_argument bad_argument", "{runtime}: {boot}")
+    let ruby = network_id(r.value, String("minecraft:item"), String("gems:ruby")) ?? panic("{runtime}: no gems:ruby")
+    check_tags(r.value, ruby, runtime)
+    check_round_trips(r.value, runtime)
+    check_icon(c, r.value, runtime)
+
+    let at = rig.configure(String("Steve"))
+    rig.clients[at].play_bytes = some([])
+    rig.finish_join(at)
+    rig.tick()
+    let joined = lines(mut rig)
+    assert(line(joined, "marker") == "bad_argument bad_argument bad_argument", "{runtime}: the marker in item_make: {joined}")
+    let first = seen(mut c, rig, at, 0, "join")
+    check_ruby(first.slots[36].copy(), 3, true, "{runtime}: the plugin's ruby")
+    let coal = first.slots[37].copy() ?? panic("{runtime}: no cursed coal")
+    assert(field(coal, "id") == some(Tag.Str(String("minecraft:coal"))) and component(coal, "minecraft:custom_data") == some(parse("\{'calcite:item': 'gems:cursed'\}")!), "{runtime}: the cursed coal: {coal.to_snbt()}")
+    // The server keeps the custom item, and saves it without the marker.
+    let kept = saved(mut rig, 0)
+    assert(kept.contains("\"gems:ruby\"") and kept.contains("Shiny") and not kept.contains("calcite:item") and not kept.contains("emerald"), "{runtime}: saved {kept}")
+
+    // `/give` makes one, shown as an emerald.
+    var from = kept_count(rig, at)
+    rig.console(String("give Steve gems:ruby 2"))
+    rig.tick()
+    let given = seen(mut c, rig, at, from, "give")
+    check_ruby(given.slots[38].copy(), 2, false, "{runtime}: the given ruby")
+    let give_saved = saved(mut rig, 2)
+    assert(give_saved.contains("\"gems:ruby\"") and not give_saved.contains("calcite:item"), "{runtime}: the given ruby saved {give_saved}")
+
+    // A creative client's stack of the base with the marker is the custom item again.
+    rig.console(String("gamemode creative Steve"))
+    rig.tick()
+    rig.send(at, creative_slot(c, 39i16, first.slots[36].copy() ?? panic("no ruby")))
+    rig.tick()
+    let made = saved(mut rig, 3)
+    assert(made.contains("\"gems:ruby\"") and made.contains("Shiny") and not made.contains("calcite:item") and not made.contains("emerald"), "{runtime}: a creative ruby saved {made}")
+    // One of an item that can't be made in creative isn't put in the slot, which is sent again.
+    from = kept_count(rig, at)
+    rig.send(at, creative_slot(c, 40i16, coal.copy()))
+    rig.tick()
+    let ignored = saved(mut rig, 4)
+    assert(not ignored.contains("gems:cursed") and not ignored.contains("coal"), "{runtime}: a creative cursed coal: {ignored}")
+    let emptied = seen(mut c, rig, at, from, "cursed put")
+    var cleared = false
+    if let back = emptied.slots.find(40) {
+        assert(back == none, "{runtime}: the cursed coal's slot was sent with {emptied.packets}")
+        cleared = true
+    }
+    assert(cleared, "{runtime}: the slot the cursed coal was put in wasn't sent again: {emptied.packets}")
+    // Nor is one taken from its slot, as a creative client picks a stack up, which would lose it.
+    from = kept_count(rig, at)
+    rig.send(at, creative_empty(37i16))
+    rig.tick()
+    let still_cursed = saved(mut rig, 1)
+    assert(still_cursed.contains("\"gems:cursed\""), "{runtime}: the cursed coal picked up in creative: {still_cursed}")
+    let resent = seen(mut c, rig, at, from, "cursed pick up")
+    var coal_back = false
+    if let back = resent.slots.find(37) {
+        let s = back.copy() ?? panic("{runtime}: the cursed coal's slot was sent empty")
+        assert(field(s, "id") == some(Tag.Str(String("minecraft:coal"))), "{runtime}: the cursed coal's slot was sent as {s.to_snbt()}")
+        coal_back = true
+    }
+    assert(coal_back, "{runtime}: the cursed coal's slot wasn't sent again: {resent.packets}")
+    rig.console(String("gamemode survival Steve"))
+    rig.tick()
+
+    // Picking the ruby up, hashed as the client was shown it, needs no resync.
+    from = kept_count(rig, at)
+    let state = seen(mut c, rig, at, 0, "state").state_id ?? panic("no state ID")
+    let shown_ruby = first.slots[36].copy()
+    rig.send(at, click(c, state, 36i16, none, shown_ruby.copy()))
+    rig.tick()
+    let picked = seen(mut c, rig, at, from, "pick up")
+    assert(picked.packets.is_empty(), "{runtime}: a click hashed as shown was resynced: {picked.packets}")
+    // Putting it down with a stale count in the slot's hash is resynced, and the ruby isn't lost.
+    from = kept_count(rig, at)
+    rig.send(at, click(c, state, 36i16, shown_ruby.copy(), none, some(2)))
+    rig.tick()
+    let put = seen(mut c, rig, at, from, "put down")
+    assert(not put.packets.is_empty(), "{runtime}: a stale hash wasn't resynced")
+    if let back = put.slots.find(36) {
+        check_ruby(back.copy(), 3, true, "{runtime}: the ruby resynced")
+    }
+    let still = saved(mut rig, 0)
+    assert(still.contains("\"gems:ruby\"") and still.contains("Shiny") and still.contains("count: 3"), "{runtime}: after the stale click {still}")
+
+    // A list of items in a component names the base, once.
+    from = kept_count(rig, at)
+    rig.console(String("give Steve minecraft:diamond_sword[minecraft:repairable=\{items:['gems:ruby','minecraft:emerald']\}]"))
+    rig.tick()
+    let sword_seen = seen(mut c, rig, at, from, "sword")
+    let sword = sword_seen.slots.find(40) else panic("{runtime}: no sword: {sword_seen.packets}")
+    let sword_stack = sword.copy() ?? panic("{runtime}: the sword's slot is empty")
+    let repairable = component(sword_stack, "minecraft:repairable") ?? panic("{runtime}: the sword isn't repairable: {sword_stack.to_snbt()}")
+    let listed = repairable.to_snbt()
+    assert(listed.contains("minecraft:emerald") and not listed.contains("gems:") and listed.split("emerald").len() == 2, "{runtime}: the sword is repaired with {listed}")
+
+    // A stack held in a stack is hashed as it was shown, so picking up its holder needs no resync.
+    from = kept_count(rig, at)
+    rig.console(String("give Steve minecraft:shulker_box[minecraft:container=[\{slot:0,item:\{id:'gems:ruby',count:2\}\}]]"))
+    rig.tick()
+    let box_seen = seen(mut c, rig, at, from, "box")
+    let box_slot = box_seen.slots.find(41) else panic("{runtime}: no box: {box_seen.packets}")
+    let box = box_slot.copy()
+    let box_text = (box.copy() ?? panic("{runtime}: the box's slot is empty")).to_snbt()
+    assert(box_text.contains("minecraft:emerald") and box_text.contains("calcite:item"), "{runtime}: the box holds {box_text}")
+    let box_state = seen(mut c, rig, at, 0, "box state").state_id ?? panic("no state ID")
+    from = kept_count(rig, at)
+    rig.send(at, click(c, box_state, 41i16, none, box))
+    rig.tick()
+    let box_picked = seen(mut c, rig, at, from, "box pick up")
+    assert(box_picked.packets.is_empty(), "{runtime}: a box whose ruby is hashed as shown was resynced: {box_picked.packets}")
+    stopped(mut rig)
+}
+
+fn build(dir: String, wasm: bool) {
+    assert(build_plugin(dir, "gems", String(GEMS), "\"events\", \"world_write\", \"registries\"", wasm), "gems: building the fixture needs calx")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_VANILLA_ITEMS_DIR") {
+        exercise(dir, variable("CALCITE_VANILLA_ITEMS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_VANILLA_ITEMS_FIXTURES")
+    let publish = "CALCITE_BUILD_VANILLA_ITEMS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["gems"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            build(dir.copy(), runtime == "wasm")
+        }
+        if let root = variable(publish) {
+            copy_dir_all(join(dir.copy(), "plugins"), join(root, String(runtime)))!
+            remove_dir_all(dir)!
+            continue
+        }
+        // Native libraries stay mapped till the process that loaded them exits, which on Windows
+        // keeps their files.
+        let child = Command.new(current_exe()).arg("plugin_vanilla_items").env("CALCITE_VANILLA_ITEMS_DIR", dir.copy()).env("CALCITE_VANILLA_ITEMS_RUNTIME", String(runtime)).output()!
+        assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        remove_dir_all(dir)!
+        println("{runtime} ok")
+    }
+    println("ok")
+}
+
+// How many play packets the client's been sent while they're kept.
+fn kept_count(rig: Rig, at: usize) -> usize {
+    if let raw = rig.clients[at].play_bytes {
+        return raw.len()
+    }
+    return 0
+}
