@@ -105,7 +105,7 @@ fn row_for(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> V
 
 任何类型都可以在 `nbt` 中给出 `CustomName`、`CustomNameVisible`、`Silent`、`NoGravity`、`Glowing` 和 `TicksFrozen`。方块、物品或文本展示实体还可以给出展示字段（`transformation`、`billboard`、`brightness`、`view_range`、`shadow_radius`、`shadow_strength`、`width`、`height`、`glow_color_override`、`interpolation_duration`、`start_interpolation`、`teleport_duration`）以及各自的字段：`block_state`；`item` 和 `item_display`；或 `text`、`line_width`、`text_opacity`、`background`、`shadow`、`see_through`、`default_background` 和 `alignment`。交互实体可以给出 `width`、`height` 和 `response`。值按实体自身的加载方式读取，因此无法读取的值保持默认。全息图的文字来自其 `lines`，而不是 `nbt`。
 
-更新时可以给出其中任意字段，其余保持不变。`nbt` 中的值会加到之前给出的值上。新的 `type` 会采用该类型的范围，除非给出了 `range`，并且只保留任何类型都能有的 `nbt` 值。每个玩家在所有插件的对象中最多看到 4096 个假实体。一个对象的字段，连同其各行和所有更新的 `nbt` 值，最多占 256 KiB，并在一次调用的 1048576 个假方块中计为 1 个，每 16 字节再计 1 个。
+更新时可以给出其中任意字段，其余保持不变。`nbt` 中的值会加到之前给出的值上。新的 `type` 会采用该类型的范围，除非给出了 `range`，并且只保留任何类型都能有的 `nbt` 值。每个玩家在所有插件的对象中最多看到 4096 个假实体。一个对象的字段，连同其各行和所有更新的 `nbt` 值，最多占 256 KiB，并在一次调用的 1048576 个假方块中计为 1 个，每 16 字节再计 1 个。一个插件的假实体和全息图合计最多占 32 MiB，超出的创建或更新返回 `denied`。
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}

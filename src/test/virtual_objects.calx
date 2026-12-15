@@ -11,7 +11,7 @@ module test.virtual_objects
 import java.uuid.{Uuid}
 import nbt.tag.{Tag as WireTag}
 import plugin.abi_v1.{AbiHandle, HANDLE_ENTITY, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM}
-import plugin.virtual.{Draft, FAKE_FIRST, FAKE_LAST, FakeBlock, FakeEntity, Live, MAX_BLOCKS, MAX_OBJECTS, MAX_SEEN, MAX_SEEN_ENTITIES, MAX_SPEC, MAX_STAGED, MAX_STAGED_BLOCKS, MOVED_FIRST, MOVED_LAST, Spec, Staged, VirtualOp, VirtualTable, is_fake_id, object_handle, object_id, read_carried_entity_spec, read_spec, write_entity_spec}
+import plugin.virtual.{Draft, FAKE_FIRST, FAKE_LAST, FakeBlock, FakeEntity, Live, MAX_BLOCKS, MAX_ENTITY_BYTES, MAX_OBJECTS, MAX_SEEN, MAX_SEEN_ENTITIES, MAX_SPEC, MAX_STAGED, MAX_STAGED_BLOCKS, MOVED_FIRST, MOVED_LAST, Spec, Staged, VirtualOp, VirtualTable, is_fake_id, object_handle, object_id, read_carried_entity_spec, read_spec, write_entity_spec}
 import protocol.play.{BlockEntityInfo, ChunkData, ClientboundAddTransientBlock, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundLevelChunkWithLight, ClientboundSectionBlocksUpdate, ClientboundSetTime, Heightmap, LightData, LightLayer}
 import protocol.state.{State}
 import protocol.wire.{DecodeError, Reader, Writer}
@@ -224,7 +224,7 @@ fn limits() {
     for i in 0..300i64 { shows.push(Staged.Show(sign, Uuid.new(7, i))) }
     crowd.commit("p", Draft.of(shows))
     var change = Draft {}
-    crowd.stage_update(mut change, sign, row(MAX_BLOCKS, 1))!
+    crowd.stage_update("p", mut change, sign, row(MAX_BLOCKS, 1))!
     check(match crowd.stage_destroy("p", mut change, sign) { ok => false, err(s) => s == STATUS_DENIED }, "a second change past a call's limit was staged")
     var end = Draft {}
     crowd.stage_destroy("p", mut end, sign)!
@@ -247,12 +247,12 @@ fn limits() {
     let last = u.stage_create("p", mut g, VIRTUAL_KIND_FAKE_BLOCK, row(1, 101))!
     u.stage_show("p", mut g, last, steve, true)!
     check(u.seen_by(g, steve) == i64.wrap(MAX_SEEN), "a player isn't shown the most fake blocks")
-    check(match u.stage_update(mut g, last, row(2, 101)) { ok => false, err(s) => s == STATUS_DENIED }, "an update past what a player may be shown was staged")
+    check(match u.stage_update("p", mut g, last, row(2, 101)) { ok => false, err(s) => s == STATUS_DENIED }, "an update past what a player may be shown was staged")
     let more = u.stage_create("p", mut g, VIRTUAL_KIND_FAKE_BLOCK, row(1, 102))!
     check(match u.stage_show("p", mut g, more, steve, true) { ok => false, err(s) => s == STATUS_DENIED }, "a show past what a player may be shown was staged")
     // Hiding gives the room back.
     u.stage_show("p", mut g, almost, steve, false)!
-    u.stage_update(mut g, last, row(2, 101))!
+    u.stage_update("p", mut g, last, row(2, 101))!
     check(u.seen_by(g, steve) == i64.wrap(MAX_SEEN - MAX_BLOCKS + 2), "hiding and updating are miscounted")
     // A call making the most objects, each shown, stages and lays them out at once.
     var many = VirtualTable {}
@@ -871,6 +871,42 @@ fn entity_caps() {
         }
     }
     check(staged > 1 and staged < 100 and staged * (1 + entity_of(heavy).bytes / 16) <= MAX_STAGED_BLOCKS + 1 + entity_of(heavy).bytes / 16, "a call staged {staged} creates of 200 KB fake entities")
+    // A plugin's fake entities take at most `MAX_ENTITY_BYTES` in all, over many calls, so a hot
+    // restart can hand them on.
+    let light = read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes("\{world:\"overworld\",type:\"text_display\",pos:[0.0d,0.0d,0.0d],nbt:\{text:{component(1)}\}\}"), 100, none)!
+    let size = entity_of(light).bytes
+    var b = VirtualTable {}
+    var made_ids = List<u64>()
+    var full = false
+    while not full {
+        var call = Draft {}
+        for _ in 0..50 {
+            match b.stage_create("p", mut call, VIRTUAL_KIND_FAKE_ENTITY, light.copy()) {
+                ok(id) => made_ids.push(id),
+                err(s) => {
+                    check(s == STATUS_DENIED, "a create past a plugin's bytes failed with {s}")
+                    full = true
+                    break
+                },
+            }
+        }
+        b.commit("p", call)
+    }
+    check(made_ids.len() == MAX_ENTITY_BYTES / size, "a plugin kept {made_ids.len()} fake entities of {size} bytes")
+    // Another plugin's are its own.
+    var other = Draft {}
+    _ = b.stage_create("q", mut other, VIRTUAL_KIND_FAKE_ENTITY, heavy.copy())!
+    // What's left is less than one light one, so none can grow into a heavy one.
+    var grow = Draft {}
+    check(match b.stage_update("p", mut grow, made_ids[0], heavy.copy()) { ok => false, err(s) => s == STATUS_DENIED }, "an update past a plugin's bytes was staged")
+    // Destroying gives the bytes back, in the same call: four light ones are more than a heavy
+    // one takes.
+    for i in 1usize..5 { b.stage_destroy("p", mut grow, made_ids[i])! }
+    b.stage_update("p", mut grow, made_ids[0], heavy.copy())!
+    b.commit("p", grow)
+    var after = Draft {}
+    b.stage_destroy("p", mut after, made_ids[0])!
+    _ = b.stage_create("p", mut after, VIRTUAL_KIND_FAKE_ENTITY, light.copy())!
 }
 
 fn shown_zombie(eid: i32, x: f64, z: f64) -> ShownEntity {
@@ -932,6 +968,16 @@ fn entity_view() {
     check(w.any_taken(), "removing one taken ID freed the others")
     w.forget_all()
     check(not w.any_taken() and w.spawned_wires().is_empty(), "a respawn left IDs taken or fake entities spawned")
+    // A plugin's packets spawning real entities with every moved ID: at most 4096 are noted, so
+    // a free moved ID is always found, past those taken.
+    var flood = FakeEntities {}
+    flood.put(5, shown_zombie(FAKE_FIRST + 5, 0.0, 0.0))
+    flood.take(FAKE_FIRST + 5)
+    for i in 0..(MOVED_LAST - MOVED_FIRST + 1) { flood.take(MOVED_FIRST + i) }
+    let free = flood.to_spawn(5)!
+    check(free.wire == MOVED_FIRST + 4095, "a fake entity was spawned with {free.wire} past the moved IDs taken")
+    flood.set_spawned(5, true)
+    check(flood.move_off(MOVED_FIRST + 4095) == some(5u64) and flood.get(5)!.wire == MOVED_FIRST + 4096, "a fake entity met again didn't move past those taken")
 }
 
 // The pool ID of `plugin`'s fake entity `id`.

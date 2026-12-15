@@ -105,7 +105,7 @@ fn row_for(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> V
 
 `nbt` では、どの種類でも `CustomName`、`CustomNameVisible`、`Silent`、`NoGravity`、`Glowing`、`TicksFrozen` を渡せます。ブロック、アイテム、テキストのディスプレイは、さらにディスプレイのフィールド（`transformation`、`billboard`、`brightness`、`view_range`、`shadow_radius`、`shadow_strength`、`width`、`height`、`glow_color_override`、`interpolation_duration`、`start_interpolation`、`teleport_duration`）と、それぞれ自身のもの（`block_state`、`item` と `item_display`、または `text`、`line_width`、`text_opacity`、`background`、`shadow`、`see_through`、`default_background`、`alignment`）を渡せます。インタラクションは `width`、`height`、`response` を渡せます。値はエンティティ自身の読み込みと同じように読まれるので、読めない値は既定値のままになります。ホログラムのテキストは `nbt` ではなく `lines` から作られます。
 
-更新ではこれらのどのフィールドも渡せ、残りはそのまま保たれます。`nbt` の値は以前に渡したものに追加されます。新しい `type` は、`range` を渡さない限りその種類の範囲を取り、`nbt` の値はどの種類でも持てるものだけを残します。各プレイヤーはすべてのプラグインのオブジェクトを合わせて最大 4096 体の偽のエンティティを見ます。オブジェクトのフィールドは、行とすべての更新の `nbt` の値を含めて最大 256 KiB で、呼び出しの 1048576 個の偽のブロックに対して 1 個と、16 バイトごとにさらに 1 個として数えられます。
+更新ではこれらのどのフィールドも渡せ、残りはそのまま保たれます。`nbt` の値は以前に渡したものに追加されます。新しい `type` は、`range` を渡さない限りその種類の範囲を取り、`nbt` の値はどの種類でも持てるものだけを残します。各プレイヤーはすべてのプラグインのオブジェクトを合わせて最大 4096 体の偽のエンティティを見ます。オブジェクトのフィールドは、行とすべての更新の `nbt` の値を含めて最大 256 KiB で、呼び出しの 1048576 個の偽のブロックに対して 1 個と、16 バイトごとにさらに 1 個として数えられます。1 つのプラグインの偽のエンティティとホログラムは合わせて最大 32 MiB で、それを超える作成や更新は `denied` になります。
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}

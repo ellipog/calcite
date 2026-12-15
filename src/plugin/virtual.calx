@@ -39,6 +39,9 @@ pub const MAX_SEEN_ENTITIES: usize = 4096
 /// How many bytes of a fake entity's count as one fake block toward `MAX_STAGED_BLOCKS`, about
 /// what a fake block takes.
 pub const BLOCK_BYTES: usize = 16
+/// The most bytes one plugin's fake entities and holograms may take in all, as a hot restart
+/// carries them, so what it hands on stays well under what its new process reads.
+pub const MAX_ENTITY_BYTES: usize = 33554432
 
 /// The fake entities' network IDs: the pool's, from `FAKE_FIRST` up to `FAKE_LAST`, then the
 /// `MOVED_*` ones a connection gives a fake entity whose ID a real entity's came to share. All
@@ -165,6 +168,12 @@ impl Spec {
     fn entity_weight(self) -> usize {
         let e = self.entity else return 0
         return 1 + e.bytes / BLOCK_BYTES
+    }
+
+    // What it counts toward `MAX_ENTITY_BYTES`.
+    fn entity_bytes(self) -> usize {
+        let e = self.entity else return 0
+        return e.bytes
     }
 }
 
@@ -593,6 +602,9 @@ pub struct Draft {
     seen_entities: Map<Uuid, i64> = Map<Uuid, i64>()
     // How many objects its plugin has with its changes, from its first create or destroy.
     count: usize? = none
+    // How many bytes its plugin's fake entities take with its changes, as `MAX_ENTITY_BYTES`
+    // counts them, from its first change to one.
+    entity_bytes: usize? = none
     // How many fake blocks its changes touch, as `MAX_STAGED_BLOCKS` counts them.
     blocks: usize = 0
 }
@@ -687,6 +699,16 @@ impl VirtualTable {
         return n
     }
 
+    // How many bytes `plugin`'s fake entities take, as `draft` sees them.
+    fn entity_bytes_of(self, plugin: String, draft: Draft) -> usize {
+        if let n = draft.entity_bytes { return n }
+        var n: usize = 0
+        for (_, o) in self.live {
+            if o.plugin == plugin { n += o.spec.entity_bytes() }
+        }
+        return n
+    }
+
     // `bad_handle` for an ID never given or another plugin's object, `stale_handle` for one
     // destroyed, as `plugin`'s call with `draft` sees it.
     fn check(self, plugin: String, draft: Draft, id: u64) ! i32 {
@@ -703,6 +725,13 @@ impl VirtualTable {
     fn weight_of(self, draft: Draft, id: u64) -> usize {
         if let s = draft.specs.find(id) { return s.weight() }
         if let o = self.live.find(id) { return o.spec.weight() }
+        return 0
+    }
+
+    // How many bytes object `id` counts toward `MAX_ENTITY_BYTES` as `draft` sees it.
+    fn entity_bytes_in(self, draft: Draft, id: u64) -> usize {
+        if let s = draft.specs.find(id) { return s.entity_bytes() }
+        if let o = self.live.find(id) { return o.spec.entity_bytes() }
         return 0
     }
 
@@ -746,9 +775,12 @@ impl VirtualTable {
     pub fn stage_create(mut self, plugin: String, draft: mut Draft, kind: u32, spec: own Spec) -> u64 ! i32 {
         let count = draft.count ?? self.count_of(plugin)
         if count >= MAX_OBJECTS { fail STATUS_DENIED }
+        let bytes = self.entity_bytes_of(plugin, draft)
+        if spec.entity_bytes() > MAX_ENTITY_BYTES - bytes { fail STATUS_DENIED }
         try draft.room(spec.weight())
         let id = self.allocate()
         draft.count = some(count + 1)
+        draft.entity_bytes = some(bytes + spec.entity_bytes())
         draft.kinds.insert(id, kind)
         draft.viewers.insert(id, [])
         draft.specs.insert(id, spec.copy())
@@ -767,11 +799,13 @@ impl VirtualTable {
         return (kind, o.spec.copy())
     }
 
-    /// Stages object `id`'s change to `spec` in `draft`, which `before_update` checked: `denied`
-    /// where a player who sees it would be shown too many fake blocks or entities, or past the
-    /// call's limits.
-    pub fn stage_update(self, draft: mut Draft, id: u64, spec: own Spec) ! i32 {
+    /// Stages `plugin`'s object `id`'s change to `spec` in `draft`, which `before_update`
+    /// checked: `denied` where a player who sees it would be shown too many fake blocks or
+    /// entities, past the bytes the plugin's fake entities may take, or past the call's limits.
+    pub fn stage_update(self, plugin: String, draft: mut Draft, id: u64, spec: own Spec) ! i32 {
         let (old_blocks, old_entities) = self.shown_of(draft, id)
+        let bytes = self.entity_bytes_of(plugin, draft) - self.entity_bytes_in(draft, id)
+        if spec.entity_bytes() > MAX_ENTITY_BYTES - bytes { fail STATUS_DENIED }
         let blocks = i64.wrap(spec.blocks_shown()) - i64.wrap(old_blocks)
         let entities = i64.wrap(spec.entities_shown()) - i64.wrap(old_entities)
         let viewers = self.viewers_of(draft, id)
@@ -783,6 +817,7 @@ impl VirtualTable {
         let entity: usize = if spec.entities_shown() > 0 { spec.entity_weight() } else if old_entities > 0 { 1 } else { 0 }
         try draft.room(spec.weight() + viewers.len() * (old_blocks + spec.blocks_shown() + entity))
         for who in viewers { draft.more_seen(who, blocks, entities) }
+        draft.entity_bytes = some(bytes + spec.entity_bytes())
         draft.specs.insert(id, spec.copy())
         draft.changes.push(Staged.Update(id, spec))
     }
@@ -820,6 +855,7 @@ impl VirtualTable {
         try draft.room((blocks + entities) * viewers.len())
         let count = draft.count ?? self.count_of(plugin)
         draft.count = some(count - 1)
+        draft.entity_bytes = some(self.entity_bytes_of(plugin, draft) - self.entity_bytes_in(draft, id))
         let n = i64.wrap(blocks)
         let m = i64.wrap(entities)
         for who in viewers { draft.more_seen(who, 0 - n, 0 - m) }

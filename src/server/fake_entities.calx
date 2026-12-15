@@ -15,6 +15,12 @@ import protocol.wire.{Writer}
 import world.entity_data.{EntityData}
 import world.item_tracker.{lp_vec3, pack_degrees}
 
+// The most fake entities' IDs one connection notes as a real entity's. Only a plugin's own packets
+// spawn more real entities with them at once, and past this they're not noted, so a fake entity
+// may be spawned over one. With the at most `MAX_SEEN_ENTITIES` spawned, it keeps most of the
+// moved IDs free.
+const MOST_TAKEN: usize = 4096
+
 /// One fake entity as a connection's shown it.
 pub struct ShownEntity {
     /// The index of its world among the server's, none for a world the server doesn't have.
@@ -83,8 +89,8 @@ pub struct FakeEntities {
     // The next moved ID to try.
     next_moved: i32 = MOVED_FIRST
     // The fake entities' IDs a real entity's spawned with on its client, till it's removed, which
-    // none is spawned with.
-    taken: List<i32> = []
+    // none is spawned with: at most `MOST_TAKEN`, so with those spawned some moved ID is free.
+    taken: Set<i32> = Set<i32>()
     /// The ID a fake entity's being spawned with, whose spawn isn't a real entity's.
     pub spawning: i32? = none
     /// Where the player was, and what their client had, as the objects were last checked: none
@@ -168,27 +174,41 @@ impl FakeEntities {
     /// Notes a real entity spawned with `wire`, one of the fake entities' IDs, which none may be
     /// spawned with till it's removed.
     pub fn take(mut self, wire: i32) {
-        if not self.taken.contains(wire) { self.taken.push(wire) }
+        if self.taken.len() < MOST_TAKEN { self.taken.insert(wire) }
     }
 
     /// Notes the entities `wires` removed: those a real entity took are free again.
     pub fn removed(mut self, wires: List<i32>) {
         if self.taken.is_empty() { return }
-        self.taken.retain(|w| not wires.contains(w))
+        for w in wires { self.taken.remove(w) }
+    }
+
+    // A moved ID neither spawned nor taken, nor `but`, from the next to try, or none after every
+    // one's been tried, as can't be while `taken` holds at most `MOST_TAKEN`.
+    fn free_moved(mut self, but: i32) -> i32? {
+        var moved = self.next_moved
+        for _ in 0..(MOVED_LAST - MOVED_FIRST + 1) {
+            let next = if moved >= MOVED_LAST { MOVED_FIRST } else { moved + 1 }
+            if moved != but and not self.spawned.contains(moved) and not self.taken.contains(moved) {
+                self.next_moved = next
+                return some(moved)
+            }
+            moved = next
+        }
+        return none
     }
 
     /// Object `id`, not spawned, given a moved ID where a real entity has its own, as one that
     /// came to share it while it wasn't spawned: as it is to be spawned.
     pub fn to_spawn(mut self, id: u64) -> ShownEntity? {
-        let s = mut self.objects.find(id) else return none
-        if self.taken.contains(s.wire) {
-            var moved = self.next_moved
-            while self.taken.contains(moved) or self.spawned.contains(moved) {
-                moved = if moved >= MOVED_LAST { MOVED_FIRST } else { moved + 1 }
-            }
-            self.next_moved = if moved >= MOVED_LAST { MOVED_FIRST } else { moved + 1 }
+        var wire: i32 = 0
+        if let s = self.objects.find(id) { wire = s.wire } else { return none }
+        if self.taken.contains(wire) {
+            let moved = self.free_moved(wire) else return none
+            let s = mut self.objects.find(id) else return none
             s.wire = moved
         }
+        let s = self.objects.find(id) else return none
         return some(s.copy())
     }
 
@@ -221,11 +241,8 @@ impl FakeEntities {
     /// none spawned has, marked unspawned: its ID, where one was.
     pub fn move_off(mut self, wire: i32) -> u64? {
         let id = self.spawned.remove(wire) else return none
-        var moved = self.next_moved
-        while moved == wire or self.spawned.contains(moved) or self.taken.contains(moved) {
-            moved = if moved >= MOVED_LAST { MOVED_FIRST } else { moved + 1 }
-        }
-        self.next_moved = if moved >= MOVED_LAST { MOVED_FIRST } else { moved + 1 }
+        // Where none's free, it keeps its ID, which `to_spawn` moves when it's spawned again.
+        let moved = self.free_moved(wire) ?? wire
         let s = mut self.objects.find(id) else return none
         s.wire = moved
         s.spawned = false
