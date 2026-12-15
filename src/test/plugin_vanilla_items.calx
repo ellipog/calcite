@@ -24,6 +24,7 @@ import registry.registries.{Registries}
 import registry.streams.{Decoded, Streams, network_id}
 import server.log.{Entry}
 import server.configuration.{update_tags}
+import server.link.{Link}
 import server.plugin_resource_pack.{pack_id, settings as pack_settings}
 import std.bytes.{hex}
 import std.crypto.{RsaKey}
@@ -36,7 +37,7 @@ import std.path.{join}
 import std.process.{Command, current_exe}
 import std.time.{Instant}
 import std.zip.{Writer as ZipWriter, Zip}
-import test.support.hostile.{Rig, answer, load_vanilla_data, named, open_server, stopped, use_item, with_registries}
+import test.support.hostile.{Rig, answer, load_vanilla_data, named, open_server, open_server_on, stopped, use_item, with_registries}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.advancements.{Advancement, Advancements, Progress, SentAdvancements}
 import world.states.{StateCodec}
@@ -759,17 +760,60 @@ fn reloaded(n: Notice) -> bool {
     return false
 }
 
-fn resource_pack_case(dir: String, runtime: String, again: bool) {
-    pack_bundle(dir.copy(), runtime.copy(), "first", "original", 0)
+fn resource_pack_host(dir: String, runtime: String, registries: own Shared<Registries>) -> PluginHost {
     let folder = join(dir.copy(), "asset-plugins")
     var config = Settings { dir: folder, cache: join(dir.copy(), "asset-cache"), universe: dir.copy(), resource_assets: true }
     config.budgets.tick_ms = 5000
     if runtime == "wasm" { config.wasm = some(WasmConfig { allow_download: true }) }
     else { config.trusted = ["pictures"] }
-    let vanilla = load_vanilla_data()
-    var host = PluginHost.boot(config, [], some(vanilla.registries.copy()))
+    var host = PluginHost.boot(config, [], some(registries))
     let startup = host.take_notices()
     assert(host.load_order == [String("pictures")] and host.plugins[0].runtime == runtime, "{runtime}: {startup}")
+    return host
+}
+
+fn record_pack_bind_failure(dir: String, runtime: String) {
+    pack_bundle(dir.copy(), runtime.copy(), "first", "original", 0)
+    let vanilla = load_vanilla_data()
+    let net = Net.new()!
+    var server = open_server_on(vanilla, Link.record(net), join(dir.copy(), "asset-world"), true)
+    server.install_plugins(resource_pack_host(dir.copy(), runtime.copy(), vanilla.registries.copy()))
+    let port = server.listen("127.0.0.1", 0)!
+    let reserved = Net.new()!
+    let http = reserved.listen("127.0.0.1", 0)!
+    let settings = pack_settings("127.0.0.1:{http}", "http://127.0.0.1:{http}/packs/")!!
+    server.start_plugin_resource_pack(settings.copy())
+    let startup = server.take_logs()
+    assert(startup.any(|e| e.message.contains("127.0.0.1:{http}:")), "{startup}")
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let at = rig.configure(String("Steve"))
+    rig.clients[at].play_bytes = some([])
+    rig.finish_join(at)
+    assert(rig.server.players_online() == 1 and offers(rig, at, 0) == ([], []))
+    _ = rig.server.take_logs()
+    write(join(dir.copy(), "bind-failure.inputs"), rig.server.take_log())!
+    write_text(join(dir, "bind-failure.port"), "{http}")!
+    stopped(mut rig)
+    reserved.free()
+}
+
+fn replay_pack_bind_failure(dir: String, runtime: String) {
+    let vanilla = load_vanilla_data()
+    let log = read(join(dir.copy(), "bind-failure.inputs"))!
+    let http = read_text(join(dir.copy(), "bind-failure.port"))!!
+    var replay = open_server_on(vanilla, Link.replay(log)!, join(dir.copy(), "asset-replay"), true, false)
+    replay.install_plugins(resource_pack_host(dir, runtime.copy(), vanilla.registries.copy()))
+    replay.start_plugin_resource_pack(pack_settings("127.0.0.1:{http}", "http://127.0.0.1:{http}/packs/")!!)
+    _ = replay.take_logs()
+    let report = replay.replay_all()
+    assert(report.same() and replay.players_online() == 1, report.to_string())
+    println("{runtime} plugin resource pack bind failure replay: {report.to_string()}")
+}
+
+fn resource_pack_case(dir: String, runtime: String, again: bool) {
+    pack_bundle(dir.copy(), runtime.copy(), "first", "original", 0)
+    let vanilla = load_vanilla_data()
+    let host = resource_pack_host(dir.copy(), runtime.copy(), vanilla.registries.copy())
     let net = Net.new()!
     var server = open_server(vanilla, net, RsaKey.generate(1024), join(dir.copy(), "asset-world"), true)
     server.install_plugins(host)
@@ -823,7 +867,11 @@ fn resource_pack_case(dir: String, runtime: String, again: bool) {
 pub fn main() {
     if let dir = variable("CALCITE_VANILLA_ITEMS_DIR") {
         let runtime = variable("CALCITE_VANILLA_ITEMS_RUNTIME") ?? String("native")
-        if let step = variable("CALCITE_VANILLA_ITEMS_PACK") { resource_pack_case(dir, runtime, step == "again") }
+        if let step = variable("CALCITE_VANILLA_ITEMS_PACK") {
+            if step == "bind-record" { record_pack_bind_failure(dir, runtime) }
+            else if step == "bind-replay" { replay_pack_bind_failure(dir, runtime) }
+            else { resource_pack_case(dir, runtime, step == "again") }
+        }
         else { exercise(dir, runtime) }
         return
     }
@@ -849,7 +897,7 @@ pub fn main() {
         // keeps their files.
         let child = Command.new(current_exe()).arg("plugin_vanilla_items").env("CALCITE_VANILLA_ITEMS_DIR", dir.copy()).env("CALCITE_VANILLA_ITEMS_RUNTIME", String(runtime)).output()!
         assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
-        for step in ["first", "again"] {
+        for step in ["first", "again", "bind-record", "bind-replay"] {
             let pack = Command.new(current_exe()).arg("plugin_vanilla_items").env("CALCITE_VANILLA_ITEMS_DIR", dir.copy()).env("CALCITE_VANILLA_ITEMS_RUNTIME", String(runtime)).env("CALCITE_VANILLA_ITEMS_PACK", String(step)).output()!
             assert(pack.status.success(), "{runtime} resource pack: {pack.text()}{pack.error_text()}")
             print(pack.text())
