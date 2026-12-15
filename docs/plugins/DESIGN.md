@@ -300,6 +300,16 @@ The **Mod Ports** tab lists community-submitted server-side Calcite plugins main
 
 Link to the original project's Modrinth, CurseForge or official page, never to a client download. Do not rehost client JARs or assets. Credit the original authors and port maintainers separately. Show the license or permission basis, with supporting evidence for admin review kept out of the public entry. Label ports **unofficial** unless the original project confirms official status. Store approval and build provenance do not imply upstream endorsement.
 
+### Creator publishing
+
+`GET /api/v1/creator-keys` returns `{"keys":[{"id","created"}]}` for the signed-in account. `POST /api/v1/creator-keys` takes no body and returns 201 with `{"key":{"id","created"},"token"}`. Only this response contains the bearer token. An account can hold at most ten keys. `DELETE /api/v1/creator-keys/<id>` returns 204 for a key the account owns, otherwise 404. Both writes require the existing browser session, same-site checks and form token. Revocation denies subsequent MCP requests.
+
+`POST /mcp` takes an authenticated JSON-RPC request and returns JSON, or 202 with no body for a notification. It accepts only creator bearer keys, not browser or CI credentials, and exposes no admin action. Tools list and edit private drafts, submit archives, and read the caller's review feedback and activity. The projects and releases resources expose the same caller-scoped lists. `list_events` returns up to 100 retained events after the exclusive numeric `cursor` of the last event read. Webhook event bodies and signing are unchanged.
+
+A draft starts at revision 1. Editing or submitting requires the current revision. Drafts are private to the account and do not reserve an ID. The catalog checks the revision again after inspecting the archive, and the archive must name the requested plugin ID. The draft snapshot and creator notes do not affect the signed entry. First approval still establishes ownership, and the existing upload, review, publication and handover rules apply. MCP accepts archives up to 16 MiB or the operator's lower upload limit. The directory's archive expansion limit and upload quotas still apply.
+
+Set the reverse proxy's `POST /mcp` body limit to `4 * ceil(min(upload_bytes, 16 MiB) / 3) + 16 KiB` to allow for base64 and JSON framing. Keep the existing limits for the other routes.
+
 ### Admin review and release checks (G7.8)
 
 One admin panel covers **all plugins**, including Mod Ports. Admins inspect the submitted version, artifact hash, compatibility, capabilities, provenance and rights information, then **approve** or **reject** that submission. Every new digest, whether an initial release, an update or replacement bytes, starts **pending**. Restaging bytes already on file keeps their decision. Approval applies only to the reviewed plugin ID, release version and SHA-256, and each digest gets one decision. Changing the version or the bytes needs a new decision, even for a previously approved author. At most one digest of an ID and release version is ever approved, revoked later or not, so a replacement build takes a higher version.
