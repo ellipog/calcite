@@ -269,4 +269,6 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 
 `"tick_start"` e `"tick_end"` são definidos para cada região e para a instância global. Os demais rodam na instância global.
 
-Disparados hoje: `"block_break"`, `"configuration_start"`, `"hot_restart_adopt"`, `"item_consumed"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
+Disparados hoje: `"block_break"`, `"configuration_start"`, `"container_open"`, `"hot_restart_adopt"`, `"item_consumed"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
+
+O evento `"container_open"` é disparado depois de gerar os itens da tabela de saque, se houver, e antes de abrir o menu. O campo `inventory` é uma cópia somente para leitura, válida apenas durante esse manipulador. Leia com `inventory_size` e `inventory_get`. Cancelar impede a abertura do menu e sincroniza novamente o inventário do jogador sem desfazer a geração dos itens.

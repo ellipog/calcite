@@ -63,7 +63,7 @@ import plugin.service_host.{Snapshot as PluginSnapshot}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ITEM_CONSUMED, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_CONTAINER_OPEN, EVENT_ITEM_CONSUMED, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.loader.{EventOutcome}
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
@@ -24247,6 +24247,10 @@ impl Network {
     // done (D2336). Where the player's client `sent` what it's for, it runs on the plugins'
     // budget for clients (CAL-2019).
     fn slot_event(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, sent: bool = false) -> EventOutcome {
+        return self.slot_event_with_inventory(slot, event, fields, sent, none)
+    }
+
+    fn slot_event_with_inventory(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, sent: bool, inventory: own List<Tag?>?) -> EventOutcome {
         let raw = match self.connections[slot] {
             some(c) => plugin_player(c),
             none => return EventOutcome(),
@@ -24273,7 +24277,11 @@ impl Network {
                 d.host.bindings.region = p.region
                 d.host.bindings.region_world = p.info.world
                 if sent { d.host.client = p.info.player }
-                outcome = d.host.dispatch_fields(event, SCOPE_REGION, input)
+                outcome = if let contents = inventory {
+                    d.host.dispatch_container_open(input, Shared(contents.copy()))
+                } else {
+                    d.host.dispatch_fields(event, SCOPE_REGION, input)
+                }
                 d.host.clear_region()
                 d.host.bindings.online = none
                 d.host.bindings.profiles = none
@@ -29692,7 +29700,7 @@ impl Network {
     // (CAL-295); the menu made, whose `startOpen` counts them, unless they're a spectator, its
     // sounds sent at once; then `ClientboundOpenScreenPacket` with its type and title, and the
     // whole menu sent, `setSynchronizer`.
-    // Only a rejected loot fill cancels the interaction. A lock still consumes the click.
+    // A rejected loot fill or plugin cancellation cancels the interaction. A lock still consumes the click.
     fn open_made(mut self, con: mut Connection, o: Opening) -> bool {
         let d = con.player.dim
         let shared = self.levels[d].shared_env() else return true
@@ -29717,6 +29725,24 @@ impl Network {
                 if not self.unpack_for(mut con, p.x, p.y, p.z) {
                     return false
                 }
+            }
+        }
+        if self.plugins_listen(EVENT_CONTAINER_OPEN) {
+            let pos = if o.parts.is_empty() { o.at } else {
+                let p = o.parts[0]
+                some((p.x, p.y, p.z))
+            }
+            var inventory = if o.ender { con.player.ender.items.copy() } else if let vehicle = o.vehicle {
+                self.boat_items(d, vehicle)
+            } else {
+                items_of(self.levels[d], o)
+            }
+            while inventory.len() < o.slots() { inventory.push(none) }
+            if not self.allow_container_open(mut con, pos, inventory) {
+                if let trader = o.trader {
+                    self.stop_trading(d, trader)
+                }
+                return false
             }
         }
         var opened = o.copy()
@@ -29776,6 +29802,21 @@ impl Network {
         self.listening(mut con, not crafter)
         self.send_container(mut con)
         return true
+    }
+
+    fn allow_container_open(mut self, con: mut Connection, pos: (i32, i32, i32)?, inventory: own List<Tag?>) -> bool {
+        let lent = self.lend_player(con)
+        if not lent { return true }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+        if let (x, y, z) = pos {
+            fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+        }
+        let outcome = self.slot_event_with_inventory(con.conn.slot(), EVENT_CONTAINER_OPEN, fields, true, some(inventory))
+        self.take_lent(mut con, lent)
+        if not outcome.cancelled { return true }
+        self.send_inventory(mut con)
+        return false
     }
 
     // Whether any of the blocks the opening `o` in the level `d` opens has a loot table it's yet to
@@ -29840,13 +29881,14 @@ impl Network {
         }
         con.player.container_counter = con.player.container_counter % 100 + 1
         let id = con.player.container_counter
-        // Its columns, a donkey's chest's 5, each of 3 slots after its saddle's and armour's.
-        self.send(mut con, ClientboundMountScreenOpen { container_id: id, columns: columns, entity_id: horse }, State.Play)
         let o = Opening { kind: HORSE_MENU, menu_type: String(), title: Component.empty(), parts: List<Part>(), mount: some(horse), mount_slots: chested.len(), mount_made: made }
         var held: List<Tag?> = [saddle, body]
         for s in chested {
             held.push(s.copy())
         }
+        if self.plugins_listen(EVENT_CONTAINER_OPEN) and not self.allow_container_open(mut con, none, held.copy()) { return }
+        // Its columns, a donkey's chest's 5, each of 3 slots after its saddle's and armour's.
+        self.send(mut con, ClientboundMountScreenOpen { container_id: id, columns: columns, entity_id: horse }, State.Play)
         con.player.container = some(OpenContainer { id: id, opening: o, menu: Menu.of(38 + chested.len()), held: held })
         self.listen_container(mut con)
         self.send_container(mut con)
@@ -87575,7 +87617,9 @@ impl Network {
         if hopper {
             return self.open_made(mut con, Opening { kind: HOPPER_MENU, menu_type: String("minecraft:hopper"), title: title, parts: List<Part>(), vehicle: some(id) })
         }
-        _ = self.open_made(mut con, Opening { kind: CHEST_MENU, menu_type: String("minecraft:generic_9x3"), title: title, parts: List<Part>(), vehicle: some(id) })
+        if not self.open_made(mut con, Opening { kind: CHEST_MENU, menu_type: String("minecraft:generic_9x3"), title: title, parts: List<Part>(), vehicle: some(id) }) {
+            return false
+        }
         // A spectator reaches `openMenu` only through `Player.interactOn`, which posts nothing and
         // angers no piglins (CAL-730). Anyone else's open is the vehicle's `interact`:
         // `CONTAINER_OPEN` where it is, made by them (CAL-275), then the piglins about them that
@@ -91878,8 +91922,9 @@ impl Network {
             }
         }
         if let (o, offers, level, xp, villager) = trade {
-            _ = self.open_container(mut con, o)
-            self.send_offers(mut con, offers, level, xp, villager)
+            if self.open_container(mut con, o) {
+                self.send_offers(mut con, offers, level, xp, villager)
+            }
         }
         // Its particles, before its sounds, as a brown mooshroom's fed a flower, `sendParticles`
         // with the speeds of one each way and `ALTERNATIVE_WITH_SPEED` (CAL-179).

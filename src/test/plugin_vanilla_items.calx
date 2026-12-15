@@ -14,6 +14,7 @@ import nbt.tag.{Accounter, Tag}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.ids.{packet_names}
+import protocol.play.{ServerboundInteract}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader, Writer}
 import registry.codec.{Codecs}
@@ -28,15 +29,16 @@ import std.fs.{copy_dir_all, remove_dir_all, temp_dir, write_text}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe}
-import test.support.hostile.{Rig, answer, load_vanilla_data, named, open_server, stopped, use_item, with_registries}
+import test.support.hostile.{Rig, answer, load_vanilla_data, named, open_server, packet, stopped, use_item, use_on, with_registries}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.advancements.{Advancement, Advancements, Progress, SentAdvancements}
+import world.pos.{BlockPos}
 import world.states.{StateCodec}
 
 const GEMS: str = #"
-import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_ITEM, RegionCtx}
+import calcite.{AbiError, DATA_OWNER_PLAYER, GlobalCtx, Inventory, LIFETIME_SESSION, LOG_LEVEL_INFO, REGISTRY_ITEM, RegionCtx, STATUS_STALE_HANDLE}
 import calcite.attrs.{on, plugin}
-import calcite.kit.{Event, Part}
+import calcite.kit.{Event, Part, from_bytes}
 import std.nbt.{Tag, encode_any, parse_snbt}
 
 @plugin(id: "gems")
@@ -44,13 +46,14 @@ pub struct Gems {
     content: Content
     join: Join
     consumed: Consumed
+    opened: Opened
 }
 
 pub struct Content {}
 
-fn nbt(snbt: str) -> List<u8> {
+fn nbt(snbt: String) -> List<u8> {
     var out = List<u8>()
-    match parse_snbt(String(snbt)) {
+    match parse_snbt(snbt) {
         ok(t) => encode_any(t, mut out),
         err(_) => {},
     }
@@ -58,7 +61,7 @@ fn nbt(snbt: str) -> List<u8> {
 }
 
 fn status(ctx: GlobalCtx, name: str, definition: str) -> String {
-    return match ctx.registry_register(REGISTRY_ITEM, String(name), nbt(definition)) {
+    return match ctx.registry_register(REGISTRY_ITEM, String(name), nbt(String(definition))) {
         ok(_) => String("ok"),
         err(x) => String(x.name()),
     }
@@ -116,6 +119,43 @@ pub fn consumed(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.Int(count) = stack["count"] else fail AbiError { code: -1 }
     if count == 2 { try Event.cancel(ctx, true) }
     try ctx.log(LOG_LEVEL_INFO, "consumed {id} {count}")
+}
+
+@on("container_open")
+pub fn opened(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    _ = try ctx.player_location(player)
+    let raw = e.get<u64>("inventory") else fail AbiError { code: -1 }
+    let bag = Inventory { raw: raw }
+    let previous = try ctx.data_read(DATA_OWNER_PLAYER, player.raw, LIFETIME_SESSION, "PreviousContainer")
+    if not previous.is_empty() {
+        let Tag.Compound(kept) = try from_bytes(previous) else fail AbiError { code: -1 }
+        let Tag.Long(handle) = kept["handle"] else fail AbiError { code: -1 }
+        let err(fault) = ctx.inventory_size(Inventory { raw: u64.wrap(handle) }) else fail AbiError { code: -1 }
+        if fault.code != STATUS_STALE_HANDLE { fail AbiError { code: -1 } }
+    } else if not e.fields.contains(String("pos")) {
+        fail AbiError { code: -1 }
+    }
+    try ctx.data_write(DATA_OWNER_PLAYER, player.raw, LIFETIME_SESSION, "PreviousContainer", nbt("\{handle:{raw}L\}"))
+    let size = try ctx.inventory_size(bag)
+    let write = match ctx.inventory_set(bag, 0, []) {
+        ok => String("ok"),
+        err(x) => String(x.name()),
+    }
+    var filled = 0
+    for i in 0..size {
+        let bytes = try ctx.inventory_get(bag, u32.wrap(i))
+        if bytes.is_empty() { continue }
+        let Tag.Compound(stack) = try from_bytes(bytes) else fail AbiError { code: -1 }
+        let Tag.String(id) = stack["id"] else fail AbiError { code: -1 }
+        if id != "minecraft:air" { filled += 1 }
+    }
+    if let Tag.IntArray(pos) = e.fields.find(String("pos")) {
+        try Event.cancel(ctx, true)
+        try ctx.log(LOG_LEVEL_INFO, "opened {pos[0]} {pos[1]} {pos[2]} {size} {filled} {write}")
+    } else {
+        try ctx.log(LOG_LEVEL_INFO, "opened entity {size} {filled} {write}")
+    }
 }
 "#
 
@@ -355,7 +395,7 @@ fn start(dir: String, runtime: String) -> (Rig, Shared<Registries>, List<String>
     } else {
         settings.trusted = ["gems"]
     }
-    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.gems]\ngrant = [\"registries\"]\n")!
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.gems]\ngrant = [\"registries\", \"persistence\"]\n")!
     let vanilla = load_vanilla_data()
     var host = PluginHost.boot(settings, [], some(vanilla.registries.copy()))
     let startup = host.take_notices()
@@ -436,6 +476,61 @@ fn consume(rig: mut Rig, at: usize, runtime: String) {
             }
         }
     }
+}
+
+fn open_containers(rig: mut Rig, at: usize, runtime: String) {
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.tick()
+    rig.accept_pending(at)
+    rig.console(#"setblock 2 -60 0 minecraft:chest{LootTable:"minecraft:chests/abandoned_mineshaft",LootTableSeed:42L}"#)
+    rig.tick()
+    _ = lines(mut rig)
+    let table = answer(mut rig, "data get block 2 -60 0 LootTable")
+    assert(table.contains("abandoned_mineshaft"), "{runtime}: the chest starts without a loot table: {table}")
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.client = 0 }
+    let before = kept_count(rig, at)
+    rig.send(at, use_on(BlockPos { x: 2, y: -60, z: 0 }, 5))
+    rig.tick()
+    let heard = lines(mut rig)
+    assert(heard.len() == 1, "{runtime}: block container notices: {heard}")
+    let words = heard[0].split(" ")
+    assert(words.len() == 7 and heard[0].starts_with("opened 2 -60 0 27 ") and words[5] != "0" and words[6] == "denied", "{runtime}: block snapshot: {heard}")
+    if let d = rig.server.driver.value {
+        assert(d.host.plugins[0].guard.client != 0 and d.host.client == 0, "{runtime}: container opening did not use and clear the client budget")
+    } else {
+        panic("{runtime}: no plugins")
+    }
+    let saved_items = answer(mut rig, "data get block 2 -60 0 Items")
+    assert(saved_items.contains("id:"), "{runtime}: loot did not remain after cancellation: {saved_items}")
+    let after = answer(mut rig, "data get block 2 -60 0 LootTable")
+    assert(not after.contains("abandoned_mineshaft"), "{runtime}: the chest kept its loot table")
+    check_open_packets(rig, at, before, false, runtime)
+
+    rig.console(#"summon minecraft:chest_minecart 0.5 -60 2.5 {Items:[{Slot:0b,id:"minecraft:diamond",count:1}]}"#)
+    rig.tick()
+    let cart = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
+    let before_cart = kept_count(rig, at)
+    rig.send(at, packet(ServerboundInteract { entity_id: cart, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    assert(lines(mut rig) == ["opened entity 27 1 denied"], "{runtime}: did not read the entity snapshot")
+    check_open_packets(rig, at, before_cart, true, runtime)
+}
+
+fn check_open_packets(rig: Rig, at: usize, from: usize, allowed: bool, runtime: String) {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
+    var opened = false
+    var synced = false
+    for i in from..raw.len() {
+        let (id, payload) = raw[i].copy()
+        let name = names[usize.wrap(id)].copy()
+        if name == "open_screen" { opened = true }
+        if name == "container_set_content" {
+            var rd = Reader.new(payload)
+            if (rd.varint()! != 0) == allowed { synced = true }
+        }
+    }
+    assert(opened == allowed and synced, "{runtime}: allowed {allowed}, menu sent {opened}, contents sent {synced}")
 }
 
 // Item tags hold no custom item shown as its base, even where a pack puts it in one.
@@ -662,11 +757,12 @@ fn exercise(dir: String, runtime: String) {
     let box_picked = seen(mut c, rig, at, from, "box pick up")
     assert(box_picked.packets.is_empty(), "{runtime}: a box whose ruby is hashed as shown was resynced: {box_picked.packets}")
     consume(mut rig, at, runtime)
+    open_containers(mut rig, at, runtime)
     stopped(mut rig)
 }
 
 fn build(dir: String, wasm: bool) {
-    assert(build_plugin(dir, "gems", String(GEMS), "\"events\", \"world_write\", \"registries\"", wasm), "gems: building the fixture needs calx")
+    assert(build_plugin(dir, "gems", String(GEMS), "\"events\", \"world_write\", \"registries\", \"persistence\"", wasm), "gems: building the fixture needs calx")
 }
 
 pub fn main() {
