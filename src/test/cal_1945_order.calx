@@ -4,10 +4,12 @@
 /// without the log's newer write of it.
 ///
 /// Each case forces one chunk, E, with an item in it, waits for the saver's journal to snapshot
-/// E, then sets the item's count to 2 and lets E unload, which the entity thread writes and its
-/// log holds; a full save follows, and the second full save then lets go of the first's records.
-/// Each waits for what it reads: the chunk and entity threads to say they've written the first
-/// full save before the second, the saver's handed-over work to be written, and the chunk and
+/// E, then sets the item's count to 2, which a full save writes to the entity thread and its log
+/// holds; one more full save, with saving off, lets go of nothing, and the next then lets go of
+/// the records of the ticks before that one's, the saver's snapshot and the log's write among
+/// them, as a full save lets go of only the ticks before the one the threads were asked at
+/// (CAL-1976). Each waits for what it reads: the chunk and entity threads to say they've written
+/// the full save before the next, the saver's handed-over work to be written, and the chunk and
 /// entity threads to do all they were asked before the log is read.
 ///
 /// - `pruned_after_the_reply`: the entity log is left as it is till a tick reads the saver's
@@ -129,10 +131,11 @@ pub fn probes_answered(rig: mut Rig) -> u64 {
     }
 }
 
-/// A server whose journal's in `<case>-rescue`, its first full save done and the chunk and entity
-/// threads having said they've written it: the saver's journal holding E with the item's count 1,
-/// the entity log, and the world, with its count 2. The rig, the world's folder, the rescue folder
-/// and the first full save's tick.
+/// A server whose journal's in `<case>-rescue`, its first full save done, then a second with
+/// saving off, and the chunk and entity threads having said they've written the second: the
+/// saver's journal holding E with the item's count 1, the entity log, and the world, with its
+/// count 2. The rig, the world's folder, the rescue folder and the second full save's tick, which
+/// the next full save lets go of the records of the ticks before.
 pub fn start(v: Vanilla, rsa: RsaKey, name: String) -> (Rig, String, String, u64) {
     let folder = "{WORLDS}/cal-1945-{name}"
     let rescue = "{WORLDS}/cal-1945-{name}-rescue"
@@ -166,17 +169,30 @@ pub fn start(v: Vanilla, rsa: RsaKey, name: String) -> (Rig, String, String, u64
     rig.tick_n(1)
     rig.server.save_everything()
     wait_saves(mut rig)
+    let first = probes_answered(mut rig)
+    wait_saves(mut rig)
+    drain_io(mut rig)
+    // The log's write of E is of the first full save's tick, which the next full save's prune
+    // keeps, while it lets go of the saver's older snapshot (CAL-1976). So the next full save is
+    // made with saving off, which lets go of nothing and has the threads asked about its own
+    // tick, after the log's write: the cases' full save lets go of both.
+    rig.tick_n(1)
+    rig.console(String("save-off"))
+    rig.server.save_everything()
+    rig.console(String("save-on"))
+    wait_saves(mut rig)
     let at = probes_answered(mut rig)
     wait_saves(mut rig)
     drain_io(mut rig)
     // What the cases rely on: the saver's snapshot of E older than the log's write of it, which
-    // is of the full save's tick or before, and their bytes not the same.
+    // is of the first full save's tick or before, before the second's, and their bytes not the
+    // same.
     let snapshots = e_records(rescue.copy(), "journal")
     let writes = e_records(rescue.copy(), LOG)
     assert(snapshots.len() == 1 and writes.len() == 1, "cal_1945_order: {name}: the saver's journal holds {snapshots.len()} records of E and the log {writes.len()}, not one each")
     let (s, snapshot) = snapshots[0].copy()
     let (u, written) = writes[0].copy()
-    assert(s < u and u <= at, "cal_1945_order: {name}: the saver's snapshot of E is of tick {s} and the log's write of {u}, with the full save at {at}")
+    assert(s < u and u <= first and first < at, "cal_1945_order: {name}: the saver's snapshot of E is of tick {s} and the log's write of {u}, with the full saves at {first} and {at}")
     assert(snapshot != written, "cal_1945_order: {name}: the saver's snapshot of E and the log's write of it are the same")
     return (rig, folder, rescue, at)
 }
@@ -205,18 +221,18 @@ fn logged(rig: mut Rig, words: str) -> bool {
     return found
 }
 
-// The second full save, its prune of the first's records asked: whether the logs then wait on
-// the first's tick, `at`.
+// The next full save, its prune of the records before the last's asked: whether the logs then wait
+// on the tick before the last's, `at` (CAL-1976).
 fn second_save(rig: mut Rig, at: u64) -> bool {
     rig.server.save_everything()
-    return rig.server.journal_logs_waiting() == some(at)
+    return rig.server.journal_logs_waiting() == some(at - 1)
 }
 
 fn pruned_after_the_reply(v: Vanilla, rsa: RsaKey, failures: mut List<String>) {
     let (started, folder, rescue, at) = start(v, rsa, String("reply"))
     var rig = started
     if not second_save(mut rig, at) {
-        failures.push("pruned_after_the_reply: the second full save didn't have the logs wait on tick {at}")
+        failures.push("pruned_after_the_reply: the second full save didn't have the logs wait on tick {at - 1}")
     }
     // The saver's replied; without a tick to read it, the entity log's as it was.
     wait_saves(mut rig)
@@ -272,7 +288,7 @@ fn kept_where_a_file_stays(v: Vanilla, rsa: RsaKey, failures: mut List<String>) 
     make_dir_all(stays.copy())!
     _ = rig.server.take_logs()
     if not second_save(mut rig, at) {
-        failures.push("kept_where_a_file_stays: the second full save didn't have the logs wait on tick {at}")
+        failures.push("kept_where_a_file_stays: the second full save didn't have the logs wait on tick {at - 1}")
     }
     wait_saves(mut rig)
     rig.tick_n(1)
@@ -297,7 +313,7 @@ fn kept_where_a_file_stays(v: Vanilla, rsa: RsaKey, failures: mut List<String>) 
         for n in 3..5 {
             let before = probes_answered(mut rig)
             if not second_save(mut rig, before) {
-                failures.push("kept_where_a_file_stays: full save {n} didn't have the logs wait on tick {before}")
+                failures.push("kept_where_a_file_stays: full save {n} didn't have the logs wait on tick {before - 1}")
             }
             wait_saves(mut rig)
             rig.tick_n(1)
@@ -346,7 +362,7 @@ fn kept_where_the_saver_fails(v: Vanilla, rsa: RsaKey, failures: mut List<String
     make_dir_all(blocked.copy())!
     _ = rig.server.take_logs()
     if not second_save(mut rig, at) {
-        failures.push("kept_where_the_saver_fails: the second full save didn't have the logs wait on tick {at}")
+        failures.push("kept_where_the_saver_fails: the second full save didn't have the logs wait on tick {at - 1}")
     }
     wait_saves(mut rig)
     drain_io(mut rig)

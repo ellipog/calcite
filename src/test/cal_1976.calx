@@ -9,6 +9,13 @@
 ///   gone on, hands the chunk with the block to the instance and lets go of the first's records,
 ///   and the process ends there, as a crash would end it. The journal still holds the chunk with
 ///   the block, and recovery through the store finds it.
+/// - `frozen`: the same with the game's time frozen before the first full save, as `/tick freeze`
+///   holds it, so the second is at the first's tick too (CAL-1945).
+/// - `zero`: the same with the game's time frozen from the start, at 0: the second full save asks
+///   no prune, as no tick comes before 0. What recovery finds isn't checked, as each full save's
+///   base keeps no record of tick 0 either (CAL-2209).
+/// - `restart`: the same as `kicked` up to the second full save, which a hot restart's freeze
+///   takes the place of: it saves everything and takes a journal batch, and lets go of nothing.
 module test.cal_1976
 
 import std.env.{variable}
@@ -53,73 +60,100 @@ fn chunk_ticks(rescue: String) -> List<u64> {
     return out
 }
 
-// The server of `kicked`, in the child.
-fn serve_kicked(case: String) {
-    let (started, owners) = journaled_server(case.copy(), false)
+// The server of the case `way`, in the child.
+fn serve(case: String, way: String) {
+    let stands = way == "frozen" or way == "zero"
+    let (started, owners) = journaled_server(case.copy(), false, way == "zero")
     var rig = started
     let rescue = "{case}/rescue"
     let dave = rig.join(String("Dave"))
+    if way == "frozen" {
+        rig.console(String("tick freeze"))
+    }
     rig.tick_n(2)
     saves_taken(mut rig)
     // A full save between ticks, at the game's time `at`.
     let at = u64.wrap(rig.game_time())
+    check((at == 0) == (way == "zero"), "{way}: the first full save is at tick {at}")
     rig.server.save_everything()
     // The time still there: a block placed, then a player kicked through the management API,
     // whose save takes a journal batch first, as `PlayerList.remove` saves them.
     rig.console("setblock 3 -55 0 {LAST}")
     rpc(mut rig, "\{\"id\":1,\"method\":\"players/kick\",\"params\":[[\{\"player\":\{\"name\":\"Dave\"\},\"message\":\{\"literal\":\"bye\"\}\}]]\}")
     saves_taken(mut rig)
-    check(journal_chunk_holds(rescue.copy(), LAST), "the kick's batch didn't record the chunk with the block: the journal holds {journal_keys(rescue.copy())}")
-    check(chunk_ticks(rescue.copy()).contains(at), "the kick's batch recorded the chunk at ticks {chunk_ticks(rescue.copy())}, not at the full save's, {at}")
+    check(journal_chunk_holds(rescue.copy(), LAST), "{way}: the kick's batch didn't record the chunk with the block: the journal holds {journal_keys(rescue.copy())}")
+    check(chunk_ticks(rescue.copy()).contains(at), "{way}: the kick's batch recorded the chunk at ticks {chunk_ticks(rescue.copy())}, not at the full save's, {at}")
     // The threads asked about the full save, by the kick's batch or one after it, and their
-    // answers in, which wait for a batch of a later tick to reach the disk: ticked till they are,
-    // fewer ticks than the chunk's next save in play is away, 200 after the full save's.
+    // answers in, which wait for a batch of a later tick to reach the disk, or, the time standing,
+    // the saver's batch after the one that asked: ticked till they are, fewer ticks than the
+    // chunk's next save in play is away, 200 after the full save's.
     let (asked, _) = tick_till_asked(mut rig)
-    check(asked == at, "the batches after the full save of tick {at} asked about tick {asked}")
+    check(asked == at, "{way}: the batches after the full save of tick {at} asked about tick {asked}")
     var ticks = 0
     loop {
-        let (now, left) = rig.server.journal_probes_left() ?? panic("cal_1976: the answers about tick {at} went before a full save took them")
-        check(now == at, "the answers about tick {at} were put over by those about tick {now}")
+        let (now, left) = rig.server.journal_probes_left() ?? panic("cal_1976: {way}: the answers about tick {at} went before a full save took them")
+        check(now == at, "{way}: the answers about tick {at} were put over by those about tick {now}")
         if left == 0 {
             break
         }
-        check(ticks < MOST_TICKS, "the threads didn't answer about tick {at} within {MOST_TICKS} ticks: {left} not in")
+        check(ticks < MOST_TICKS, "{way}: the threads didn't answer about tick {at} within {MOST_TICKS} ticks: {left} not in")
         rig.tick()
         saves_taken(mut rig)
         ticks += 1
     }
-    // The second full save hands the chunk with the block to the instance, which keeps it in its
-    // memory, and lets go of the first's records: not the record of the block, taken after it.
-    rig.server.save_everything()
+    let then = u64.wrap(rig.game_time())
+    check(if stands { then == at } else { then > at }, "{way}: the game's time is at {then} after the threads answered about tick {at}")
+    if way == "restart" {
+        // The freeze saves everything, the chunk with the block handed to the instance, which
+        // keeps it in its memory, and lets go of none of the journal's records.
+        rig.server.freeze_for_restart(rig.now)
+    } else {
+        // The second full save hands the chunk with the block to the instance, which keeps it in
+        // its memory, and lets go of the first's records: not the record of the block, taken
+        // after it.
+        rig.server.save_everything()
+        // At 0 there's no tick before the one the threads were asked at, so no prune is asked of
+        // the saver, and the entity logs wait on none.
+        if way == "zero" {
+            if let w = rig.server.journal_logs_waiting() {
+                panic("cal_1976: zero: the second full save, at tick 0, asked a prune through tick {w}")
+            }
+        }
+    }
     saves_taken(mut rig)
     _ = dave
     _ = owners
     exit(KILLED)
 }
 
-fn kicked(dir: String) {
-    let case = "{dir}/kicked"
+fn run(dir: String, way: str) {
+    let case = "{dir}/{way}"
     make_dir_all(case.copy())!
-    let out = Command.new(current_exe()).arg("cal_1976").env("CAL_1976_CHILD", case.copy()).output()!
-    check(out.status.code == some(i32(KILLED)), "kicked: the server wasn't cut off: {out.status}: {out.text()}{out.error_text()}")
+    let out = Command.new(current_exe()).arg("cal_1976").env("CAL_1976_CHILD", case.copy()).env("CAL_1976_WAY", String(way)).output()!
+    check(out.status.code == some(i32(KILLED)), "{way}: the server wasn't cut off: {out.status}: {out.text()}{out.error_text()}")
+    if way == "zero" {
+        return
+    }
     // What the second full save left of the chunk in the journal, which recovery puts back.
     let rescue = "{case}/rescue"
     let kept = journal_chunk_holds(rescue.copy(), LAST)
     let ticks = chunk_ticks(rescue)
-    recover_case(case.copy(), String("cal_1976: kicked"))
+    recover_case(case.copy(), "cal_1976: {way}")
     let file = file_in("{case}/store", RecordKind.Chunk, origin())
-    check(is_file(file.copy()), "kicked: the chunk is lost: the instance was told {calls_in(case.copy())}")
-    check(holds_text(read(file)!, LAST), "kicked: the chunk in the store is from before the block placed after the first full save: the second let go of its record of the first's tick, taken after it (the journal's records of the chunk were of ticks {ticks}), before the instance flushed the block; the instance was told {calls_in(case.copy())}")
-    check(kept, "kicked: the journal didn't hold the chunk with the block after the second full save, its records of the chunk of ticks {ticks}")
+    check(is_file(file.copy()), "{way}: the chunk is lost: the instance was told {calls_in(case.copy())}")
+    check(holds_text(read(file)!, LAST), "{way}: the chunk in the store is from before the block placed after the first full save: the second let go of its record of the first's tick, taken after it (the journal's records of the chunk were of ticks {ticks}), before the instance flushed the block; the instance was told {calls_in(case.copy())}")
+    check(kept, "{way}: the journal didn't hold the chunk with the block after the second full save, its records of the chunk of ticks {ticks}")
 }
 
 pub fn main() {
     if let case = variable("CAL_1976_CHILD") {
-        serve_kicked(case)
+        serve(case, variable("CAL_1976_WAY") ?? String("kicked"))
         return
     }
     let dir = temp_dir()!
-    kicked(dir.copy())
+    for way in ["kicked", "frozen", "zero", "restart"] {
+        run(dir.copy(), way)
+    }
     remove_dir_all(dir)!
     println("ok")
 }
