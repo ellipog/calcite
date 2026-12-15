@@ -6,14 +6,22 @@ module tools.box_network_driver
 //
 //     calx tools/box_network_driver.calx            # rewrites src/ in place
 //     calx tools/box_network_driver.calx --check    # says what it would change, changes nothing
+//     calx test tools/box_network_driver.calx       # its own tests
 //
-// It rewrites each `x.driver` whose `x` is a network to `x.driver.value`, and the field's
+// It rewrites `x.driver` to `x.driver.value` where `x` is known to be a network, and the field's
 // declaration. A rewritten use stays as it is when run again, so a branch made before the box
-// can run it after a rebase instead of resolving each use by hand. A network and a goal turn
-// are the only things with a `driver`, so every `.driver` after a name is a network's except
-// `turn.driver` and `turn.value.driver`, a goal turn's own driver, which isn't boxed, and
-// `self.driver` outside an `impl` of `Network`. A `.driver` after `]`, `)` or `!` is listed and
-// left as it is; `calx check` then says whether it's a network's.
+// can run it after a rebase instead of resolving each use by hand.
+//
+// A network goes by `self` inside an `impl` of `Network`, by `server` or `network` (also after
+// other names, as in `rig.server.driver`), and by `replaying`. `turn.driver` and
+// `turn.value.driver` are a goal turn's own driver, which isn't boxed, and `x.driver(...)` is a
+// method; those stay as they are. Any other `.driver`, such as one after another name or after
+// `)`, `]`, `!` or `?`, is listed and left as it is, for a person to check: `calx check` then says
+// whether it's a network's. Text in comments and strings is never changed, but an interpolation
+// inside a string (`{x}`, or `#{x}` in a raw string) is code and is.
+//
+// It exits with 1 if `--check` finds something to rewrite, with 3 if a use is listed for a person
+// to check, and else with 0.
 
 import std.cli.{cli}
 import std.fs.{glob, read_text, write_text}
@@ -37,8 +45,182 @@ struct Rewrite {
     unplaced: List<String> = []
 }
 
+// What the scanner is in: code (the file's own, or an interpolation's), an ordinary string, or a
+// raw string.
+const CODE: u8 = 0
+const STR: u8 = 1
+const RAW: u8 = 2
+
+struct Frame {
+    kind: u8
+    // CODE: the `{` open inside an interpolation. RAW: its number of `#`s.
+    n: usize = 0
+    // CODE: whether it's an interpolation. RAW: whether it's a block, whose text is the lines
+    // after its opening line.
+    flag: bool = false
+}
+
 fn ident_byte(b: u8) -> bool {
-    return (b >= u8.wrap('a') and b <= u8.wrap('z')) or (b >= u8.wrap('A') and b <= u8.wrap('Z')) or (b >= u8.wrap('0') and b <= u8.wrap('9')) or b == u8.wrap('_')
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_'
+}
+
+// Whether `text` has `n` `#`s at `at`.
+fn hashes_at(text: String, at: usize, n: usize) -> bool {
+    if at + n > text.len() { return false }
+    for k in 0..n {
+        if text.byte_at(at + k) != b'#' { return false }
+    }
+    return true
+}
+
+fn push_n(mask: mut List<bool>, n: usize, code: bool) {
+    for _ in 0..n {
+        mask.push(code)
+    }
+}
+
+// For each byte of `text`, whether it's code: not in a comment, nor in a string's or a character's
+// text. An interpolation inside a string is code.
+fn code_mask(text: String) -> List<bool> {
+    let len = text.len()
+    var mask = List<bool>()
+    var frames = List<Frame>()
+    frames.push(Frame { kind: CODE })
+    var i: usize = 0
+    while i < len {
+        let b = text.byte_at(i)
+        let top = frames.len() - 1
+        let kind = frames[top].kind
+        if kind == CODE {
+            if b == b'/' and i + 1 < len and text.byte_at(i + 1) == b'/' {
+                while i < len and text.byte_at(i) != b'\n' {
+                    mask.push(false)
+                    i += 1
+                }
+                continue
+            }
+            if b == b'"' {
+                frames.push(Frame { kind: STR })
+                mask.push(false)
+                i += 1
+                continue
+            }
+            if b == b'#' {
+                var h = i
+                while h < len and text.byte_at(h) == b'#' { h += 1 }
+                if h < len and text.byte_at(h) == b'"' {
+                    var e = h + 1
+                    while e < len and (text.byte_at(e) == b' ' or text.byte_at(e) == b'\t' or text.byte_at(e) == b'\r') { e += 1 }
+                    frames.push(Frame { kind: RAW, n: h - i, flag: e >= len or text.byte_at(e) == b'\n' })
+                    push_n(mut mask, h + 1 - i, false)
+                    i = h + 1
+                    continue
+                }
+                push_n(mut mask, h - i, true)
+                i = h
+                continue
+            }
+            if b == b'\'' {
+                mask.push(false)
+                i += 1
+                while i < len and text.byte_at(i) != b'\'' and text.byte_at(i) != b'\n' {
+                    if text.byte_at(i) == b'\\' and i + 1 < len {
+                        mask.push(false)
+                        i += 1
+                    }
+                    mask.push(false)
+                    i += 1
+                }
+                if i < len and text.byte_at(i) == b'\'' {
+                    mask.push(false)
+                    i += 1
+                }
+                continue
+            }
+            if frames[top].flag {
+                if b == b'{' {
+                    frames[top].n += 1
+                } else if b == b'}' {
+                    if frames[top].n == 0 {
+                        _ = frames.pop()
+                        mask.push(false)
+                        i += 1
+                        continue
+                    }
+                    frames[top].n -= 1
+                }
+            }
+            mask.push(true)
+            i += 1
+            continue
+        }
+        if kind == STR {
+            if b == b'\\' {
+                mask.push(false)
+                i += 1
+                if i + 1 < len and text.byte_at(i) == b'u' and text.byte_at(i + 1) == b'{' {
+                    while i < len and text.byte_at(i) != b'}' and text.byte_at(i) != b'\n' {
+                        mask.push(false)
+                        i += 1
+                    }
+                }
+                if i < len and text.byte_at(i) != b'\n' {
+                    mask.push(false)
+                    i += 1
+                }
+                continue
+            }
+            if b == b'\n' {
+                // A string stays on its line; one left open ends there.
+                _ = frames.pop()
+                continue
+            }
+            if b == b'"' {
+                _ = frames.pop()
+            } else if b == b'{' {
+                frames.push(Frame { kind: CODE, flag: true })
+            }
+            mask.push(false)
+            i += 1
+            continue
+        }
+        // A raw string.
+        let n = frames[top].n
+        if frames[top].flag {
+            // A line that starts with the closing quote and its `#`s ends it, and code can
+            // follow, as in `"#)`.
+            if i > 0 and text.byte_at(i - 1) == b'\n' {
+                var s = i
+                while s < len and (text.byte_at(s) == b' ' or text.byte_at(s) == b'\t') { s += 1 }
+                if s < len and text.byte_at(s) == b'"' and hashes_at(text, s + 1, n) {
+                    push_n(mut mask, s + 1 + n - i, false)
+                    i = s + 1 + n
+                    _ = frames.pop()
+                    continue
+                }
+            }
+        } else {
+            if b == b'\n' {
+                _ = frames.pop()
+                continue
+            }
+            if b == b'"' and hashes_at(text, i + 1, n) and not (i + 1 + n < len and text.byte_at(i + 1 + n) == b'{') {
+                push_n(mut mask, n + 1, false)
+                i += n + 1
+                _ = frames.pop()
+                continue
+            }
+        }
+        if hashes_at(text, i, n) and i + n < len and text.byte_at(i + n) == b'{' {
+            push_n(mut mask, n + 1, false)
+            i += n + 1
+            frames.push(Frame { kind: CODE, flag: true })
+            continue
+        }
+        mask.push(false)
+        i += 1
+    }
+    return mask
 }
 
 // Whether the top-level `impl` header `line` is one of `Network`'s: `impl Network {` or
@@ -50,8 +232,9 @@ fn network_impl(line: String) -> bool {
 }
 
 // `line` with each network's `x.driver` made `x.driver.value`, how many it made, and the uses it
-// couldn't place. `in_network` says whether the line is inside an `impl` of `Network`.
-fn rewrite_line(line: String, in_network: bool, unplaced: mut List<String>, at: usize) -> (String, usize) {
+// couldn't place. `in_network` says whether the line is inside an `impl` of `Network`, and
+// `mask[base + k]` whether the line's byte `k` is code.
+fn rewrite_line(line: String, mask: List<bool>, base: usize, in_network: bool, unplaced: mut List<String>, at: usize) -> (String, usize) {
     let word = ".driver"
     var out = String()
     var from: usize = 0
@@ -63,21 +246,28 @@ fn rewrite_line(line: String, in_network: bool, unplaced: mut List<String>, at: 
         let end = dot + word.len()
         out.push_str(line[from..end])
         from = end
+        // In a comment or a string.
+        if not mask[base + dot] { continue }
         // A longer name, such as `.drivers`, isn't the field.
         if end < line.len() and ident_byte(line.byte_at(end)) { continue }
+        var next = end
+        while next < line.len() and line.byte_at(next) == b' ' { next += 1 }
+        // A method.
+        if next < line.len() and line.byte_at(next) == b'(' { continue }
         // Already rewritten.
-        if line[end..].starts_with(".value") and (end + 6 == line.len() or not ident_byte(line.byte_at(end + 6))) { continue }
+        if line[next..].starts_with(".value") and (next + 6 == line.len() or not ident_byte(line.byte_at(next + 6))) { continue }
         var start = dot
         while start > 0 and ident_byte(line.byte_at(start - 1)) { start -= 1 }
         let receiver = line[start..dot]
-        let chained = start > 0 and line.byte_at(start - 1) == u8.wrap('.')
+        let chained = start > 0 and line.byte_at(start - 1) == b'.'
+        // A goal turn's own driver.
         if receiver == "turn" and not chained { continue }
         if receiver == "value" and chained and line[..start].ends_with("turn.") { continue }
-        if receiver.is_empty() {
+        let network = (receiver == "self" and not chained and in_network) or receiver == "server" or receiver == "network" or (receiver == "replaying" and not chained)
+        if not network {
             unplaced.push("{at}: {line.trim()}")
             continue
         }
-        if receiver == "self" and not chained and not in_network { continue }
         out.push_str(".value")
         changed += 1
     }
@@ -86,31 +276,32 @@ fn rewrite_line(line: String, in_network: bool, unplaced: mut List<String>, at: 
 }
 
 fn rewrite(text: String) -> Rewrite {
+    let mask = code_mask(text)
     var lines = List<String>()
     var changed: usize = 0
     var unplaced = List<String>()
     var in_network = false
     var n: usize = 0
+    var base: usize = 0
     for line in text.split("\n") {
         n += 1
-        if line.starts_with("impl ") {
+        let code = base < mask.len() and mask[base]
+        if code and line.starts_with("impl ") {
             in_network = network_impl(line)
-        } else if line.starts_with("\}") {
+        } else if code and line.starts_with("\}") {
             in_network = false
         }
-        let trimmed = line.trim()
-        if trimmed.starts_with("//") or trimmed.starts_with("import ") {
+        if code and line.trim().starts_with("import ") {
             lines.push(line.copy())
-            continue
-        }
-        if line == FIELD_BEFORE {
+        } else if code and line == FIELD_BEFORE {
             lines.push(String(FIELD_AFTER))
             changed += 1
-            continue
+        } else {
+            let (out, k) = rewrite_line(line, mask, base, in_network, mut unplaced, n)
+            changed += k
+            lines.push(out)
         }
-        let (out, k) = rewrite_line(line, in_network, mut unplaced, n)
-        changed += k
-        lines.push(out)
+        base += line.len() + 1
     }
     return Rewrite { text: lines.join("\n"), changed: changed, unplaced: unplaced }
 }
@@ -139,7 +330,7 @@ pub fn main() {
         let r = rewrite(text)
         let rel = path[repo.len() + 1..]
         for u in r.unplaced {
-            println("{rel}:{u}: left as it is")
+            println("{rel}:{u}: left as it is, check it by hand")
             unplaced += 1
         }
         if r.changed == 0 { continue }
@@ -159,4 +350,125 @@ pub fn main() {
     let verb = if args.check { "would rewrite" } else { "rewrote" }
     println("{verb} {total} uses in {files} files; {unplaced} left as they are")
     if args.check and total > 0 { exit(1) }
+    if unplaced > 0 { exit(3) }
+}
+
+// Rewrites `text` and checks that a second run changes nothing.
+fn twice(text: String) -> Rewrite {
+    let first = rewrite(text)
+    let again = rewrite(first.text.copy())
+    assert(again.changed == 0, "a second run rewrote {again.changed}:\n{again.text}")
+    assert(again.text == first.text, "a second run changed the text:\n{again.text}")
+    return first
+}
+
+@test
+fn rewrites_networks_only() {
+    let r = twice(String(##"
+struct Network {
+    pub driver: Driver? = none
+}
+
+impl Network {
+    fn a(mut self) {
+        if let d = mut self.driver { d.go() }
+        rig.server.driver = none
+        _ = network.driver.take()
+        _ = replaying.driver!
+    }
+}
+
+fn b(turn: GoalTurn, t: GoalTurn?) {
+    turn.driver.go()
+    t.value.driver.go()
+    turn.value.driver.go()
+}
+"##))
+    assert(r.changed == 5, "rewrote {r.changed}:\n{r.text}")
+    assert(r.text.contains("    pub driver: Box<Driver?> = Box<Driver?>(none)"), r.text)
+    assert(r.text.contains("if let d = mut self.driver.value \{ d.go() \}"), r.text)
+    assert(r.text.contains("rig.server.driver.value = none"), r.text)
+    assert(r.text.contains("network.driver.value.take()"), r.text)
+    assert(r.text.contains("replaying.driver.value!"), r.text)
+    assert(r.text.contains("    turn.driver.go()"), r.text)
+    assert(r.text.contains("    turn.value.driver.go()"), r.text)
+    // `t.value.driver` is neither a network's nor `turn`'s, so it's listed.
+    assert(r.unplaced.len() == 1 and r.unplaced[0].contains("t.value.driver"), "unplaced: {r.unplaced.join(", ")}")
+}
+
+@test
+fn leaves_strings_and_comments() {
+    let r = twice(String(###"
+fn a(server: Network) {
+    let key = "plugin.driver"   // server.driver here is a comment
+    /// server.driver in a doc comment
+    let quoted = "a \" server.driver \{server.driver\}"
+    let shown = "{server.driver} and {f("x", server.driver)}"
+    let raw = #"server.driver "x" #{server.driver}"#
+    let more = ##"#{server.driver} ##{server.driver}"##
+    let block = String(#"
+        impl Network {
+        server.driver "#
+        "#) + network.driver.name()
+    let byte = b'"'; server.driver.go()
+    let escaped = "\u{7b}server.driver"
+}
+"###))
+    assert(r.changed == 6, "rewrote {r.changed}:\n{r.text}")
+    assert(r.unplaced.is_empty(), "unplaced: {r.unplaced.join(", ")}")
+    assert(r.text.contains("\"#) + network.driver.value.name()"), r.text)
+    assert(r.text.contains(#"let key = "plugin.driver"   // server.driver here is a comment"#), r.text)
+    assert(r.text.contains("/// server.driver in a doc comment"), r.text)
+    assert(r.text.contains(#"let quoted = "a \" server.driver \{server.driver\}""#), r.text)
+    assert(r.text.contains(#"let shown = "{server.driver.value} and {f("x", server.driver.value)}""#), r.text)
+    assert(r.text.contains(##"let raw = #"server.driver "x" #{server.driver.value}"#"##), r.text)
+    assert(r.text.contains(###"let more = ##"#{server.driver} ##{server.driver.value}"##"###), r.text)
+    assert(r.text.contains("        server.driver \"#\n"), r.text)
+    assert(r.text.contains("server.driver.value.go()"), r.text)
+    assert(r.text.contains(#""\u{7b}server.driver""#), r.text)
+}
+
+@test
+fn lists_what_it_cant_place() {
+    let r = twice(String(##"
+impl Other {
+    fn a(self) {
+        _ = self.driver
+        _ = config.driver
+        _ = current.driver
+        _ = f().driver
+        _ = x?.driver
+        _ = list[0].driver
+        _ = factory.driver()
+        _ = server.driver ()
+        _ = server.drivers
+        _ = server.driver .value
+    }
+}
+"##))
+    assert(r.changed == 0, "rewrote {r.changed}:\n{r.text}")
+    assert(r.unplaced.len() == 6, "unplaced: {r.unplaced.join(", ")}")
+    for what in ["self.driver", "config.driver", "current.driver", "f().driver", "x?.driver", "list[0].driver"] {
+        var seen = false
+        for u in r.unplaced {
+            if u.contains(what) { seen = true }
+        }
+        assert(seen, "{what} isn't listed: {r.unplaced.join(", ")}")
+    }
+}
+
+@test
+fn knows_network_impls() {
+    let r = twice(String(##"
+impl Admin for Network {
+    fn a(self) { _ = self.driver }
+}
+
+impl Other {
+    fn b(self) { _ = self.driver }
+}
+"##))
+    assert(r.changed == 1, "rewrote {r.changed}:\n{r.text}")
+    assert(r.text.contains("fn a(self) \{ _ = self.driver.value \}"), r.text)
+    assert(r.unplaced.len() == 1 and r.unplaced[0].contains("fn b"), "unplaced: {r.unplaced.join(", ")}")
 }
