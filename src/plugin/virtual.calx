@@ -701,6 +701,9 @@ pub struct VirtualTable {
     // The network IDs of fake entities destroyed since the server last took the changes, given
     // back once it has, so none is given again before its removal is sent.
     releasing: List<i32> = []
+    // How many bytes the objects in `live` take, as `MAX_TOTAL_BYTES` counts them, kept as `live`
+    // changes, so a call doesn't count every plugin's objects again.
+    total: usize = 0
 }
 
 impl VirtualTable {
@@ -753,10 +756,33 @@ impl VirtualTable {
     // How many bytes every plugin's objects take, as `draft` sees them. A reload's objects set
     // aside count as their plugin's do, not at all: a hot restart doesn't carry them.
     fn total_of(self, draft: Draft) -> usize {
-        if let n = draft.total { return n }
+        return draft.total ?? self.total
+    }
+
+    /// How many bytes every plugin's live objects take, as `MAX_TOTAL_BYTES` counts them, as the
+    /// table keeps it.
+    pub fn total_bytes(self) -> usize {
+        return self.total
+    }
+
+    /// The same, counted again from every live object, as a test checks the kept one by.
+    pub fn recount(self) -> usize {
         var n: usize = 0
         for (_, o) in self.live { n += carried_bytes(o.plugin, o.spec, o.viewers.len()) }
         return n
+    }
+
+    // Keeps `o` as object `id`, its bytes in the total.
+    fn put(mut self, id: u64, o: own Live) {
+        self.total += carried_bytes(o.plugin, o.spec, o.viewers.len())
+        self.live.insert(id, o)
+    }
+
+    // Takes object `id` out, its bytes out of the total.
+    fn take(mut self, id: u64) -> Live? {
+        let o = self.live.remove(id) else return none
+        self.total = less(self.total, carried_bytes(o.plugin, o.spec, o.viewers.len()))
+        return some(o)
     }
 
     // How many bytes `plugin`'s object `id` counts toward `MAX_TOTAL_BYTES` as `draft` sees it.
@@ -958,10 +984,10 @@ impl VirtualTable {
                 Staged.Create(id, kind, spec) => {
                     var s = spec.copy()
                     if let e = mut s.entity { e.eid = self.take_eid() }
-                    self.live.insert(id, Live { plugin: plugin.copy(), kind: kind, spec: s, viewers: [] })
+                    self.put(id, Live { plugin: plugin.copy(), kind: kind, spec: s, viewers: [] })
                 },
                 Staged.Update(id, spec) => {
-                    var o = self.live.remove(id) else continue
+                    var o = self.take(id) else continue
                     var s = spec.copy()
                     if let e = mut s.entity {
                         e.eid = if let was = o.spec.entity { was.eid } else { 0 }
@@ -972,25 +998,25 @@ impl VirtualTable {
                     }
                     o.spec = s.copy()
                     self.ops.push(VirtualOp.Change(id, s, o.viewers.copy()))
-                    self.live.insert(id, o)
+                    self.put(id, o)
                 },
                 Staged.Show(id, who) => {
-                    var o = self.live.remove(id) else continue
+                    var o = self.take(id) else continue
                     if not o.viewers.contains(who) {
                         o.viewers.push(who)
                         self.see(who, o.spec)
                         self.ops.push(VirtualOp.Show(id, who, o.spec.copy()))
                     }
-                    self.live.insert(id, o)
+                    self.put(id, o)
                 },
                 Staged.Hide(id, who) => {
-                    var o = self.live.remove(id) else continue
+                    var o = self.take(id) else continue
                     if o.viewers.contains(who) {
                         o.viewers.retain(|v| v != who)
                         self.unsee(who, o.spec)
                         self.ops.push(VirtualOp.Hide(id, who))
                     }
-                    self.live.insert(id, o)
+                    self.put(id, o)
                 },
                 Staged.Destroy(id) => self.destroy(id),
             }
@@ -1022,7 +1048,7 @@ impl VirtualTable {
     }
 
     fn destroy(mut self, id: u64) {
-        let o = self.live.remove(id) else return
+        let o = self.take(id) else return
         for v in o.viewers { self.unsee(v, o.spec) }
         self.give_back(o.spec)
         self.ops.push(VirtualOp.Gone(id, o.viewers))
@@ -1042,7 +1068,7 @@ impl VirtualTable {
         for id in self.ids_of(plugin) { self.destroy(id) }
         if let old = self.aside.remove(plugin) {
             for (id, o) in old {
-                self.live.insert(id, o.copy())
+                self.put(id, o.copy())
                 self.destroy(id)
             }
         }
@@ -1053,7 +1079,7 @@ impl VirtualTable {
     pub fn set_aside(mut self, plugin: String) {
         var old = List<(u64, Live)>()
         for id in self.ids_of(plugin) {
-            if let o = self.live.remove(id) { old.push((id, o)) }
+            if let o = self.take(id) { old.push((id, o)) }
         }
         self.aside.insert(plugin.copy(), old)
     }
@@ -1062,14 +1088,14 @@ impl VirtualTable {
     pub fn put_back(mut self, plugin: String) {
         for id in self.ids_of(plugin) { self.destroy(id) }
         let old = self.aside.remove(plugin) else return
-        for (id, o) in old { self.live.insert(id, o.copy()) }
+        for (id, o) in old { self.put(id, o.copy()) }
     }
 
     /// Destroys what the version a reload replaced had, as the new one takes over.
     pub fn let_go(mut self, plugin: String) {
         let old = self.aside.remove(plugin) else return
         for (id, o) in old {
-            self.live.insert(id, o.copy())
+            self.put(id, o.copy())
             self.destroy(id)
         }
     }
@@ -1081,9 +1107,13 @@ impl VirtualTable {
         for (id, o) in self.live {
             if o.viewers.contains(who) { hidden.push(id) }
         }
+        var let_go: usize = 0
         for o in mut self.live.values() {
+            let had = o.viewers.len()
             o.viewers.retain(|v| v != who)
+            let_go += had - o.viewers.len()
         }
+        self.total = less(self.total, let_go * VIEWER_BYTES)
         for old in mut self.aside.values() {
             for entry in mut old {
                 if entry.1.viewers.contains(who) {
@@ -1133,7 +1163,7 @@ impl VirtualTable {
             if not loaded.contains(o.plugin) { gone.push(id) }
         }
         for id in gone {
-            if let o = self.live.remove(id) {
+            if let o = self.take(id) {
                 for v in o.viewers { self.unsee(v, o.spec) }
                 self.orphans.push((id, o))
             }
@@ -1191,7 +1221,7 @@ impl VirtualTable {
         for (id, o) in objects {
             if id >= self.next { self.next = id + 1 }
             for v in o.viewers { self.see(v, o.spec) }
-            self.live.insert(id, o.copy())
+            self.put(id, o.copy())
         }
         for (id, o) in trimmed {
             if id >= self.next { self.next = id + 1 }
