@@ -14,10 +14,11 @@ import plugin.block_views.{BlockView}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.registries.{Def, PluginRegistries, state_values}
 import plugin.wasm.{WasmConfig}
+import protocol.configuration.{ServerboundFinishConfiguration}
 import protocol.ids.{packet_names}
 import protocol.play.{ClientboundLevelChunkWithLight}
 import protocol.state.{Bound, State}
-import protocol.wire.{Reader}
+import protocol.wire.{Reader, Writer}
 import nbt.snbt.{parse}
 import std.crypto.{RsaKey}
 import std.env.{variable}
@@ -25,7 +26,7 @@ import std.fs.{copy_dir_all, remove_dir_all, temp_dir, write_text}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe}
-import test.support.hostile.{Rig, load_vanilla_data, open_server, stopped, with_plugin_blocks, with_registries}
+import test.support.hostile.{Rig, chunks_received, load_vanilla_data, named, open_server, packet, stopped, with_plugin_blocks, with_registries}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
 import world.blocks.{STATE_COUNT}
@@ -138,7 +139,9 @@ fn start(dir: String, runtime: String) -> (Rig, Shared<PluginRegistries>, List<S
     let extended = plugins.value.with_items(data.registries.copy())!
     let v = with_plugin_blocks(with_registries(data, extended.value.copy()), plugins.copy())
     let net = Net.new()!
-    var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true)
+    // Compressed, as a real server is, so a chunk kept for several clients keeps the body a codec
+    // thread compressed it to.
+    var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true, 256)
     server.install_plugins(host)
     let port = server.listen("127.0.0.1", 0)!
     let rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
@@ -446,6 +449,67 @@ fn exercise(dir: String, runtime: String) {
     let second_got = updates(rig, second, second_from, names.copy())
     assert(first_got == [lit_lamp] and second_got == [lit_lamp], "{runtime}: the block set while both watch was sent as {first_got} and {second_got}, not {lit_lamp}")
 
+    // A chunk translated and compressed once is kept for the next such client while another is
+    // still to be sent it: here Wes, who never says it got its first batch, so is sent no more.
+    // Wes goes away and back, and waits for chunk 0 0 again.
+    let waiting = rig.configure(String("Wes"))
+    rig.clients[waiting].play_bytes = some([])
+    rig.clients[waiting].state = State.Play
+    rig.send(waiting, packet(ServerboundFinishConfiguration {}, State.Configuration))
+    rig.tick()
+    rig.accept_pending(waiting)
+    rig.send(waiting, named(String("player_loaded"), Writer.new()))
+    rig.tick()
+    away_and_back(mut rig, waiting, false)
+    // Steve, back, is sent chunk 0 0 as a codec thread translates it, and its body is kept.
+    let steve_from = kept_count(rig, first)
+    away_and_back(mut rig, first, true)
+    for _ in 0..3 {
+        rig.tick()
+    }
+    let before = spawn_chunk(rig, first, steve_from, names.copy()) ?? panic("{runtime}: Steve wasn't sent chunk 0 0 again")
+    assert(state_at(before, 1, 200, 1) == lit_lamp and state_at(before, 2, 200, 2) == door and state_at(before, 6, 200, 6) == 0, "{runtime}: Steve was sent {state_at(before, 1, 200, 1)} {state_at(before, 2, 200, 2)} {state_at(before, 6, 200, 6)} before the changes")
+    // The custom door shut, which changes no light, so only the block's change lets the kept
+    // body go: Alex, back after it, is sent the door shut.
+    let shut = custom(regs, "glow:door", "facing=east,half=upper,hinge=right,open=false,powered=false")
+    let shut_door = vanilla(codec, "minecraft:oak_door", "facing: \"east\", half: \"upper\", hinge: \"right\", open: \"false\", powered: \"false\"")
+    assert(rig.server.set_block_pending_for_test(0, 2, 200, 2, shut), "{runtime}: setting {shut} at 2 200 2")
+    for _ in 0..3 {
+        rig.tick()
+    }
+    let alex_from = kept_count(rig, second)
+    away_and_back(mut rig, second, true)
+    for _ in 0..3 {
+        rig.tick()
+    }
+    let alex_got = spawn_chunk(rig, second, alex_from, names.copy()) ?? panic("{runtime}: Alex wasn't sent chunk 0 0 after the door shut")
+    assert(state_at(alex_got, 2, 200, 2) == shut_door and state_at(alex_got, 1, 200, 1) == lit_lamp, "{runtime}: Alex was sent {state_at(alex_got, 2, 200, 2)} {state_at(alex_got, 1, 200, 1)} after the door shut, not {shut_door} {lit_lamp}")
+    same_as_server(runtime.copy(), view.copy(), alex_got, server_chunk(mut rig))
+    // A custom block taken away and one placed, then Steve back again, whose translated body's
+    // kept: Wes, sent the rest at last, is sent that body, with the blocks as they are now.
+    let unlit = custom(regs, "glow:lamp", "lit=false")
+    let unlit_lamp = vanilla(codec, "minecraft:redstone_lamp", "lit: \"false\"")
+    assert(rig.server.set_block_pending_for_test(0, 1, 200, 1, 0), "{runtime}: taking the lamp at 1 200 1")
+    assert(rig.server.set_block_pending_for_test(0, 6, 200, 6, unlit), "{runtime}: setting {unlit} at 6 200 6")
+    for _ in 0..3 {
+        rig.tick()
+    }
+    let steve_again = kept_count(rig, first)
+    away_and_back(mut rig, first, true)
+    for _ in 0..3 {
+        rig.tick()
+    }
+    let wes_from = kept_count(rig, waiting)
+    rig.send(waiting, chunks_received())
+    for _ in 0..5 {
+        rig.tick()
+    }
+    for (who, at, since) in [("Steve", first, steve_again), ("Wes", waiting, wes_from)] {
+        let after = spawn_chunk(rig, at, since, names.copy()) ?? panic("{runtime}: {who} wasn't sent chunk 0 0 after the lamps changed")
+        assert(state_at(after, 1, 200, 1) == 0 and state_at(after, 6, 200, 6) == unlit_lamp and state_at(after, 2, 200, 2) == shut_door, "{runtime}: {who} was sent {state_at(after, 1, 200, 1)} {state_at(after, 6, 200, 6)} {state_at(after, 2, 200, 2)} after the lamps changed, not 0 {unlit_lamp} {shut_door}")
+        same_as_server(runtime.copy(), view.copy(), after, server_chunk(mut rig))
+    }
+
     // A chunk a codec thread can't translate for a client, here a section of more states than a
     // local palette holds under a view too narrow for them, fails the connection as vanilla's
     // encoder fails one it can't write, and the client isn't sent the chunk.
@@ -491,6 +555,50 @@ fn updates(rig: Rig, at: usize, from: usize, names: List<String>) -> List<u32> {
         out.push(u32.wrap(rd.varint()!))
     }
     return out
+}
+
+// The client `at` taken out of chunk 0 0's view and back into it, saying it got each batch of
+// chunks it's sent where `acks`, as a client does, so it's sent more.
+fn away_and_back(rig: mut Rig, at: usize, acks: bool) {
+    let name = rig.clients[at].name.copy()
+    for x in [120, 8] {
+        rig.console("tp {name} {x} 220 8")
+        rig.accept_pending(at)
+        rig.tick()
+        if acks {
+            rig.send(at, chunks_received())
+        }
+    }
+}
+
+// The last chunk 0 0 the client `at` was sent from its packet `from` on.
+fn spawn_chunk(rig: Rig, at: usize, from: usize, names: List<String>) -> ClientboundLevelChunkWithLight? {
+    let raw = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
+    var last: ClientboundLevelChunkWithLight? = none
+    for i in from..raw.len() {
+        let (id, payload) = raw[i].copy()
+        if names[usize.wrap(id)] != "level_chunk_with_light" { continue }
+        var rd = Reader.new(payload)
+        let p = ClientboundLevelChunkWithLight.read(mut rd)!
+        if p.x == 0 and p.z == 0 {
+            last = some(p)
+        }
+    }
+    return last
+}
+
+// The server's own packet of chunk 0 0 now.
+fn server_chunk(rig: mut Rig) -> ClientboundLevelChunkWithLight {
+    var sr = Reader.new(rig.server.chunk_packet_for_test(0, 0, 0)!)
+    _ = sr.varint()!
+    return ClientboundLevelChunkWithLight.read(mut sr)!
+}
+
+// The state at `x` `y` `z` in the chunk `p`, its section read as `read_sections` reads it.
+fn state_at(p: ClientboundLevelChunkWithLight, x: i32, y: i32, z: i32) -> u32 {
+    let sections = read_sections(p.chunk.sections.copy())
+    let (_, blocks, _) = sections[usize.wrap((y + 64) / 16)].copy()
+    return blocks.values[usize.wrap(((y & 15) * 16 + (z & 15)) * 16 + (x & 15))]
 }
 
 fn contains(bytes: List<u8>, text: str) -> bool {
