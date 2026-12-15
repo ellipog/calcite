@@ -11,7 +11,6 @@
 module world.light
 
 import protocol.play.{LightData, LightLayer}
-import std.lz4.{compress_into as lz4_compress, decompress_into as lz4_decompress}
 import std.palette.{PalettedContainer}
 import world.block_flags.{CAN_OCCLUDE, LIGHT_DAMPENING_SHIFT, LIGHT_EMISSION_SHIFT, SHAPE_FOR_LIGHT_OCCLUSION, state_flags}
 import world.chunk.{BlockStates, Chunk}
@@ -743,33 +742,6 @@ fn state_at<C: LightChunks>(chunks: C, node: i64) -> u32 {
 pub enum CompactLayer {
     Uniform(u8)
     Data(Shared<List<u8>>)
-    Lz4(Shared<List<u8>>)
-}
-
-fn compress_light_2048(raw: List<u8>) -> List<u8>? {
-    if raw.len() != 2048usize {
-        return none
-    }
-    var comp = List<u8>()
-    lz4_compress(raw, 0usize, 2048usize, mut comp)
-    if comp.len() < 1536usize {
-        return some(comp)
-    }
-    return none
-}
-
-pub fn decompress_light_2048(comp: List<u8>) -> List<u8> {
-    var out = List<u8>()
-    out.reserve(2048usize)
-    match lz4_decompress(comp, 0usize, comp.len(), 2048usize, mut out) {
-        ok(_) => {
-            if out.len() == 2048usize {
-                return out
-            }
-        },
-        err(_) => {},
-    }
-    return [0u8; 2048]
 }
 
 /// Compact chunk light data matching `ClientboundLightUpdatePacketData` wire layout while storing
@@ -821,8 +793,6 @@ fn compact_wire_layers(layers: own List<LightLayer>) -> List<CompactLayer> {
     while let l = rev.pop() {
         if let b = uniform_light_byte(l.data) {
             out.push(CompactLayer.Uniform(b))
-        } else if let comp = compress_light_2048(l.data) {
-            out.push(CompactLayer.Lz4(Shared(comp)))
         } else {
             out.push(CompactLayer.Data(Shared(l.data)))
         }
@@ -833,7 +803,6 @@ fn compact_wire_layers(layers: own List<LightLayer>) -> List<CompactLayer> {
 pub fn expand_compact_layer(layer: CompactLayer) -> LightLayer {
     return match layer {
         CompactLayer.Data(s) => LightLayer { data: s.value.copy() },
-        CompactLayer.Lz4(s) => LightLayer { data: decompress_light_2048(s.value) },
         CompactLayer.Uniform(b) => LightLayer { data: [b; 2048] },
     }
 }
@@ -878,7 +847,6 @@ enum LayerKind {
     ZeroData
     Owned(List<u8>)
     Shared(Shared<List<u8>>)
-    Lz4(Shared<List<u8>>)
 }
 
 /// A section's light, vanilla's `DataLayer`: a nibble a block, two to a byte, the low one first,
@@ -902,16 +870,6 @@ impl Layer {
         }
         var l = Layer { kind: LayerKind.Owned(data) }
         l.compact()
-        var comp_opt: List<u8>? = none
-        match l.kind {
-            LayerKind.Owned(d) => {
-                comp_opt = compress_light_2048(d)
-            },
-            _ => {},
-        }
-        if let comp = comp_opt {
-            l.kind = LayerKind.Lz4(Shared(comp))
-        }
         return l
     }
 
@@ -919,7 +877,6 @@ impl Layer {
         let replacement: List<u8>? = match self.kind {
             LayerKind.Owned(_) => none,
             LayerKind.Shared(sh) => some(sh.value.copy()),
-            LayerKind.Lz4(sh) => some(decompress_light_2048(sh.value)),
             LayerKind.Fill(f) => some([u8.wrap(f * 17); 2048]),
             LayerKind.ZeroData => some([0u8; 2048]),
         }
@@ -931,7 +888,6 @@ impl Layer {
     unsafe fn raw_mut_ptr(mut self) -> *u8 {
         let copy_shared: List<u8>? = match self.kind {
             LayerKind.Shared(sh) => some(sh.value.copy()),
-            LayerKind.Lz4(sh) => some(decompress_light_2048(sh.value)),
             _ => none,
         }
         if let d = copy_shared {
@@ -959,10 +915,6 @@ impl Layer {
     pub fn get(self, index: i32) -> i32 {
         return match self.kind {
             LayerKind.Shared(sh) => (i32(sh.value[usize.wrap(index >> 1)]) >> ((index & 1) * 4)) & 15,
-            LayerKind.Lz4(sh) => {
-                let d = decompress_light_2048(sh.value)
-                (i32(d[usize.wrap(index >> 1)]) >> ((index & 1) * 4)) & 15
-            },
             LayerKind.Owned(d) => (i32(d[usize.wrap(index >> 1)]) >> ((index & 1) * 4)) & 15,
             LayerKind.Fill(f) => f,
             LayerKind.ZeroData => 0,
@@ -1036,7 +988,6 @@ impl Layer {
     fn to_compact(mut self) -> CompactLayer {
         match self.kind {
             LayerKind.Shared(sh) => return CompactLayer.Data(sh.copy()),
-            LayerKind.Lz4(sh) => return CompactLayer.Lz4(sh.copy()),
             LayerKind.Fill(f) => return CompactLayer.Uniform(u8.wrap(f * 17)),
             LayerKind.ZeroData => return CompactLayer.Uniform(0u8),
             LayerKind.Owned(_) => {},
@@ -1046,17 +997,11 @@ impl Layer {
             LayerKind.Fill(f) => return CompactLayer.Uniform(u8.wrap(f * 17)),
             LayerKind.ZeroData => return CompactLayer.Uniform(0u8),
             LayerKind.Shared(sh) => return CompactLayer.Data(sh.copy()),
-            LayerKind.Lz4(sh) => return CompactLayer.Lz4(sh.copy()),
             LayerKind.Owned(_) => {},
         }
         let d = match self.kind {
             LayerKind.Owned(buf) => buf.copy(),
             _ => List<u8>(),
-        }
-        if let comp = compress_light_2048(d) {
-            let sh = Shared(comp)
-            self.kind = LayerKind.Lz4(sh.copy())
-            return CompactLayer.Lz4(sh)
         }
         let sh = Shared(d)
         self.kind = LayerKind.Shared(sh.copy())
@@ -1066,15 +1011,11 @@ impl Layer {
     fn as_compact_view(self) -> CompactLayer {
         return match self.kind {
             LayerKind.Shared(sh) => CompactLayer.Data(sh.copy()),
-            LayerKind.Lz4(sh) => CompactLayer.Lz4(sh.copy()),
             LayerKind.Fill(f) => CompactLayer.Uniform(u8.wrap(f * 17)),
             LayerKind.ZeroData => CompactLayer.Uniform(0u8),
             LayerKind.Owned(d) => match uniform_light_byte(d) {
                 some(b) => CompactLayer.Uniform(b),
-                none => match compress_light_2048(d) {
-                    some(comp) => CompactLayer.Lz4(Shared(comp)),
-                    none => CompactLayer.Data(Shared(d.copy())),
-                },
+                none => CompactLayer.Data(Shared(d.copy())),
             },
         }
     }
@@ -1090,17 +1031,6 @@ impl Layer {
             LayerKind.Shared(sh) => {
                 var found = false
                 for x in sh.value {
-                    if x != 0 {
-                        found = true
-                        break
-                    }
-                }
-                found
-            },
-            LayerKind.Lz4(sh) => {
-                let d = decompress_light_2048(sh.value)
-                var found = false
-                for x in d {
                     if x != 0 {
                         found = true
                         break
@@ -1141,7 +1071,6 @@ impl Layer {
     pub fn bytes(self) -> List<u8> {
         return match self.kind {
             LayerKind.Shared(sh) => sh.value.copy(),
-            LayerKind.Lz4(sh) => decompress_light_2048(sh.value),
             LayerKind.Owned(d) => d.copy(),
             LayerKind.Fill(f) => [u8.wrap(f * 17); 2048],
             LayerKind.ZeroData => [0u8; 2048],
@@ -1158,17 +1087,6 @@ impl Layer {
                 for _ in 0..16 {
                     for i in 0..128usize {
                         out.push(sh.value[i])
-                    }
-                }
-                Layer { kind: LayerKind.Owned(out) }
-            },
-            LayerKind.Lz4(sh) => {
-                let d = decompress_light_2048(sh.value)
-                var out = List<u8>()
-                out.reserve(2048)
-                for _ in 0..16 {
-                    for i in 0..128usize {
-                        out.push(d[i])
                     }
                 }
                 Layer { kind: LayerKind.Owned(out) }
