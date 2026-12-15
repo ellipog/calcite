@@ -97,6 +97,8 @@ Calcite 将同版本更新与跨 Minecraft 大版本升级分开处理：
 - `update` 会下载当前 Minecraft 版本对应的最新构建，直接根据 `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS` 校验 SHA-256 哈希，将当前二进制及其旁边的 Wasmtime 库备份为 `calcite.prev` 和 `libwasmtime.so.prev`（`wasmtime.dll.prev`、`libwasmtime.dylib.prev`），一并替换为新文件并执行热重启而不踢出玩家（支持 Linux 和 macOS；Windows 会重命名正在运行的 `.exe` 并正常重启）。不带 Wasmtime 库的构建（例如 26.3 的构建）不会改动服务器旁边的库。使用 `update check` 仅检查不安装，`update <tag>` 指定构建，`update rollback` 恢复之前的二进制和库。如果某次更新被中断并已撤销，正在运行的二进制和库已经是更新前的版本，`update rollback` 会提示没有可回滚的更新并保持不变。如果上一次插件更新留下了回滚点，`update rollback` 还会在重启时恢复 `plugins/` 和 `plugins-data/`（见[升级与回滚中的插件](../hosting.md#plugins-across-upgrades-and-rollbacks)）。`update --plugins` 暂不可用：只更新 Calcite 本身，并会提示这一点。
 - `upgrade`（或 `upgrade <version>`）用于升级到更新的 Minecraft 版本（不允许降级）。在备份或下载任何内容之前，它会将 `plugins/` 中的每个插件与目标版本对照：`api_version` 中的插件 API 主版本、固定的 `mc_version` 以及固定的 `protocol` 编号。它会列出每个不兼容的插件及原因，并把因目标的插件 API 版本或协议未知而无法检查的插件单独列为一行，然后停止。在 `releases.json` 提供协议之前发布的版本没有协议，因此升级到这类版本时，固定了 `protocol` 的插件总会让升级停止。`upgrade <version> --force` 可强制继续；`--no-plugins` 不会跳过检查。默认会将世界目录备份至 `backups/pre-upgrade-<from>-<timestamp>/`，有插件时还会将 `plugins/` 和 `plugins-data/` 备份至 `backups/pre-upgrade-<from>-<timestamp>-plugins/`（`--no-backup` 可同时跳过两者），随后向玩家发送新版本提示并启动升级后的二进制。插件更新目前还不包含在升级中。执行 `upgrade check` 可列出更新的 Minecraft 版本。
 
+Legacy x86-64-v2 构建（见[下载每夜构建](start.md#download-a-nightly)）只会更新或升级到 Legacy 构建。若要安装的版本没有 Legacy 归档，`update` 和 `upgrade` 会在备份或下载任何内容之前停止并给出提示，绝不会安装需要 AVX2 的 Standard x86-64-v3 构建。
+
 版本发现通过 `https://calcitemc.com/api/releases.json` 读取，避免共享托管 IP 触发 GitHub API 速率限制；所有归档与校验文件仍直接从 GitHub Releases 下载。可在 `calcite.properties` 中配置 `auto-update=off|check|apply`（默认 `check`）、`auto-update-when=anytime|empty` 和 `auto-upgrade=false`。
 
 ## 插件 {#plugins}

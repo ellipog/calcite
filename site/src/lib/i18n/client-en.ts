@@ -129,6 +129,10 @@ export interface ClientDict {
 		reqMac: string;
 		reqLinuxGlibc: string;
 		reqLinuxNoGlibc: string;
+		cpuStandard: string;
+		cpuLegacy: string;
+		legacyUnavailable: string;
+		legacyUnavailableTag: string;
 		recentBuilds: string;
 		releaseNotes: string;
 		compareDiff: string;
@@ -416,6 +420,10 @@ export const CLIENT_EN: ClientDict = {
 		reqMac: 'macOS 11 or later, on Apple Silicon.',
 		reqLinuxGlibc: 'Linux on {arch}, with glibc {glibc} or later, libcurl and CA certificates.',
 		reqLinuxNoGlibc: 'Linux on {arch}, with libcurl and CA certificates.',
+		cpuStandard: 'Standard build: needs AVX2 (x86-64-v3). For an older processor, pick the Legacy build.',
+		cpuLegacy: 'Legacy build: for processors without AVX2 (x86-64-v2). Updates stay on Legacy builds.',
+		legacyUnavailable: 'No Legacy build was published for this release.',
+		legacyUnavailableTag: '(not in this release)',
 		recentBuilds: 'Recent builds',
 		releaseNotes: 'GitHub release',
 		compareDiff: 'diff',
