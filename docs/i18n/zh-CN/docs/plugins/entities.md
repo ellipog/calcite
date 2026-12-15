@@ -28,7 +28,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-宿主通过 `player_entity` 找到玩家的实体，而生物只能在[生物 AI 提供者](providers.md#mob-ai)的调用中找到。在这些调用中，除了 `entity_snapshot`，还能用 `entities_in_box`；`act` 还能对自己的生物用 `entity_set_velocity`、`entity_damage`、`entity_heal`、`entity_add_effect` 和 `entity_remove_effect`。其余实体调用都返回 `unsupported`。
+宿主通过 `player_entity` 找到玩家的实体，而生物只能在[生物 AI 提供者](providers.md#mob-ai)的调用中找到。在这些调用中，除了 `entity_snapshot`，还能用 `entities_in_box`；`act` 还能对自己的生物用 `entity_set_velocity`、`entity_damage`、`entity_heal`、`entity_add_effect` 和 `entity_remove_effect`。命令的调用中还能用 `entity_spawn`。其余实体调用都返回 `unsupported`。
 
 ## 快照 {#snapshots}
 
@@ -53,7 +53,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | --- | --- | --- |
 | `entity_snapshot(entity)` | 读取实体，如上所述。 | `stale_handle`、`out_of_region`。 |
 | `entities_in_box(world, box)` | 位置在某个 `BlockBox` 内的每个实体的快照，顺序固定：先是玩家，再是本游戏刻 `sense` 调用开始时的生物。只在生物 AI 调用中可用。 | 其他情况下返回 `unsupported`。 |
-| `entity_spawn(world, kind, at, nbt)` | 生成一个实体，与 `/summon` 相同，并返回该实体。`nbt` 是额外的实体 NBT，或为空。需要 `world_write`。 | `unsupported`。 |
+| `entity_spawn(world, kind, at, nbt)` | 在调用返回时生成一个原版或[自定义](#custom-entity-types)类型的实体，与 `/summon` 相同，并返回该实体。它在调用中按 `/summon` 的顺序取得 ID 和 UUID，末影龙的各个部位取得紧随其后的 ID 和 UUID。`/summon` 随之添加的坐骑或骑手（例如蜘蛛骑士的）在该调用的其他生成之后取得自己的 ID 和 UUID。`nbt` 是额外的实体 NBT，或为空。需要 `world_write`。只能在命令的调用中使用。出现故障的调用不会生成任何实体。 | 位置在其他世界或调用的区域之外，或在全局命令的调用中时为 `out_of_region`；类型不能被召唤，或在和平难度下 `/summon` 会拒绝时为 `denied`；位置在世界之外，或 NBT 不是复合标签或含有 `Passengers` 时为 `bad_argument`；`nbt` 无法读取时为 `bad_layout`；在命令的调用之外为 `wrong_phase`。 |
 | `entity_remove(entity)` | 移除实体但不杀死它，因此它不会掉落任何东西。需要 `world_write`。 | `unsupported`。 |
 | `entity_teleport(entity, to)` | 将实体移动到某个 `Location`，如果目标位于另一个区域，则将实体移交给该区域。需要 `world_write`。 | `unsupported`。 |
 | `entity_set_velocity(entity, velocity)` | 设置运动，单位为格每游戏刻。需要 `world_write`。只能在生物 AI 提供者的 `act` 中对正在行动的生物使用，与它的其他命令一起生效。 | 在 `sense` 中返回 `wrong_phase`，对其他实体返回 `denied`，在生物 AI 调用之外返回 `unsupported`。 |
@@ -64,6 +64,12 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | `entity_nbt_read(entity)` | 实体的 NBT，与 `/data get entity` 显示的相同。 | `unsupported`。 |
 | `entity_nbt_merge(entity, nbt)` | 将 NBT 合并到实体中，与 `/data merge entity` 相同。需要 `world_write`。 | `unsupported`。 |
 
-宿主尚未实现：`entity_spawn`、`entity_remove`、`entity_teleport`、`entity_nbt_read`、`entity_nbt_merge`。它们返回 `unsupported`。
+宿主尚未实现：`entity_remove`、`entity_teleport`、`entity_nbt_read`、`entity_nbt_merge`。它们返回 `unsupported`。
+
+## 自定义实体类型 {#custom-entity-types}
+
+插件[注册](registries.md)的实体类型由 `entity_spawn` 生成；如果它是 `summonable`，也可以由 `/summon` 生成。它的实体有位置、朝向、标签以及每个实体都有的其他内容，大小是该类型的大小，可以是 0 × 0。它目前还不会自己移动。保存时，它会保留服务器不读取的每个键，比如插件自己的键。
+
+只有当客户端连接的[重映射](raw-packets.md#registry-remapping)为该类型给出 ID 时，客户端才会收到这个实体，而原版客户端的连接不会这样做。它在消息中的名字（比如 `/summon` 的消息）没有提示框，因为不认识该类型的客户端无法读取它。
 
 参考文档（英文）：[entity](../../../../../docs/plugins/api/entity.md)。

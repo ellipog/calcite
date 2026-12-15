@@ -29,7 +29,7 @@ Result: [`layout:EntitySnapshot`](types.md#entitysnapshot). The snapshot.
 
 ## entity_spawn
 
-Spawns an entity, as `/summon` does.
+Spawns an entity, as `/summon` does, once the call returns. It takes its ID and UUID in the call, in the order `/summon` would, and an ender dragon's parts take the next ones; a mount or rider `/summon` adds with it, such as a spider jockey's, takes its own after the call's other spawns. Only in a command's call: elsewhere it returns `wrong_phase`. Returns `out_of_region` for another world or a position outside the calling region, or in a global command's call, and `denied` for a type that can't be summoned or, on peaceful, one `/summon` refuses there. A call that faults spawns nothing.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -42,7 +42,7 @@ int32_t calcite_v1_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, con
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The world. |
-| `kind` | [`handle:registry_entry`](README.md#handles) | The entity type. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | The entity type, vanilla or custom, one that can be summoned. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Where, in this region. |
 | `nbt` | `bytes` | Extra entity NBT, or empty. |
 

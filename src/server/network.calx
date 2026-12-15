@@ -67,7 +67,7 @@ import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
 import plugin.host.{NetCall, NetSubject, Post}
 import plugin.host.{InventoryChange, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, player_slot_id}
-import plugin.host.{MobBlocks, MobCall, MobLayer, MobView, mob_handle}
+import plugin.host.{EntityDraws, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, mob_handle}
 import plugin.abi_v1.{BlockBox}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
 import plugin.isolation.{Clocked}
@@ -80,7 +80,7 @@ import plugin.abi_v1.{Abilities as PluginAbilities}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
 import plugin.host.{Bindings, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects, frame_event}
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
-import plugin.registries.{entry_handle}
+import plugin.registries.{Def as PluginDef, entry_handle}
 import world.effects.{INVISIBILITY}
 import world.entity_data.{GLOWING_FLAG}
 import plugin.text.{markup as rank_text}
@@ -211,6 +211,7 @@ import world.fangs.{EvokerFangs}
 import world.lightning.{BoltDue, LightningBolt}
 import world.omen_spawner.{OmenDue, OminousItemSpawner}
 import world.display.{BLOCK_DISPLAY, DISPLAY_UPDATE_INTERVAL, INTERACTION, INTERACTION_UPDATE_INTERVAL, ITEM_DISPLAY, MARKER, PROP_TRACKING_RANGE, Prop as PropEntity, TEXT_DISPLAY, air_state, prop_kind, prop_type}
+import world.custom_entity.{CustomEntity, CustomFacts}
 import world.dispenser.{finish_tool, shot_of}
 import world.leash.{Held, LeashStep, center as box_middle, lead_stack, leash_area}
 import world.arrow.{ALLOWED, Arrow, ArrowAttack, ArrowHit, BlockStruck, CREATIVE_ONLY, DISALLOWED, trident_item}
@@ -2686,6 +2687,7 @@ fn read_body(e: ReadEntity) -> Body? {
         ReadEntity.Bolt(b) => some(b.body.copy()),
         ReadEntity.Omen(b) => some(b.body.copy()),
         ReadEntity.Prop(b) => some(b.body.copy()),
+        ReadEntity.Custom(c) => some(c.body.copy()),
         ReadEntity.Kept(_) => none,
     }
 }
@@ -2793,6 +2795,11 @@ fn read_with_body(e: own ReadEntity, b: own Body) -> ReadEntity {
             t.body = b
             ReadEntity.Prop(t)
         },
+        ReadEntity.Custom(c) => {
+            var t = c
+            t.body = b
+            ReadEntity.Custom(t)
+        },
         ReadEntity.Kept(k) => ReadEntity.Kept(k),
     }
 }
@@ -2801,8 +2808,8 @@ fn read_with_body(e: own ReadEntity, b: own Body) -> ReadEntity {
 // `startRiding(force)` has them, before any's added (D708): each rider's vehicle set, and each
 // vehicle's riders in order, which each rider's told of; and each rider stood up,
 // `setPose(STANDING)`, as a mannequin read crouching is (CAL-485). One whose vehicle takes
-// nothing, a marker, an ominous item spawner, a leash knot or a lightning bolt,
-// `couldAcceptPassenger`, rides nothing, and as it's added with what it rode,
+// nothing, a marker, an ominous item spawner, a leash knot, a lightning bolt or a plugin's
+// entity (CAL-1592), `couldAcceptPassenger`, rides nothing, and as it's added with what it rode,
 // `addFreshEntityWithPassengers`, it's left out, with what rides it (CAL-518).
 fn linked(group: own List<(ReadEntity, usize?)>) -> List<ReadEntity> {
     var ids = List<i32?>()
@@ -2815,6 +2822,7 @@ fn linked(group: own List<(ReadEntity, usize?)>) -> List<ReadEntity> {
         riders.push(List<i32>())
         refused.push(match e {
             ReadEntity.Prop(p) => p.kind == MARKER,
+            ReadEntity.Custom(_) => true,
             ReadEntity.Omen(_) => true,
             ReadEntity.Knot(_) => true,
             ReadEntity.Bolt(_) => true,
@@ -2902,6 +2910,7 @@ fn read_id(e: ReadEntity) -> i32? {
         ReadEntity.Bolt(b) => some(b.body.id),
         ReadEntity.Omen(b) => some(b.body.id),
         ReadEntity.Prop(b) => some(b.body.id),
+        ReadEntity.Custom(c) => some(c.body.id),
         ReadEntity.Kept(_) => none,
     }
 }
@@ -2930,6 +2939,8 @@ enum ReadEntity {
     Hanging(Hanging)
     /// A marker, an interaction or a display (CAL-484).
     Prop(PropEntity)
+    /// An entity of a type a plugin registers (CAL-1592).
+    Custom(CustomEntity)
     Kept(Tag)
 }
 
@@ -4855,6 +4866,11 @@ pub struct Network {
     pregen_touched: bool = false
     // The caller's clock at the last tick.
     now: u64 = 0
+    // The entity IDs and seeds a plugin's call drew for the entity it spawned, and for an ender
+    // dragon's parts after it, last first, which the entities made take in turn as that call's
+    // spawn is added (CAL-1592).
+    given_ids: List<i32> = List<i32>()
+    given_seeds: List<i64> = List<i64>()
     // The caller's clock as it last handed something over, a tick, a sweep or what came in,
     // which the stopwatches read as `Util.getMillis`, `Stopwatches.currentTime` (CAL-1086).
     handed_at: u64 = 0
@@ -16094,6 +16110,7 @@ impl Network {
             18u8 => { self.track_bolt(d, id, send_only); return },
             19u8 => { self.track_omen(d, id, send_only); return },
             20u8 => { self.track_prop(d, id, send_only); return },
+            21u8 => { self.track_custom(d, id, send_only); return },
             1u8 => {},
             _ => return,
         }
@@ -20118,6 +20135,33 @@ impl Network {
         return es.list.mob(id).living.has_effect(effect)
     }
 
+    /// For tests: starts the server's own seeds for new entities at `next`, with no
+    /// `level-random-seed`, so two servers draw the same run of them in the same order and a
+    /// seed drawn out of turn shows in the UUIDs (CAL-1592).
+    pub fn seed_entities_from(mut self, next: i64) {
+        self.regions.reseed(Seeds { base: none, next: next })
+    }
+
+    /// For tests: gives the client of the player named `name` the map of entity types `mapping`,
+    /// as a plugin's `registry_remap` gives one as the client configures (CAL-1592): its status,
+    /// or -1 where no player has the name.
+    pub fn remap_entity_types(mut self, name: String, mapping: List<u8>) -> i32 {
+        for slot in 0..self.connections.len() {
+            let named = match self.connections[slot] {
+                some(c) => match c.profile {
+                    some(p) => p.name == name,
+                    none => false,
+                },
+                none => false,
+            }
+            if not named { continue }
+            if let c = mut self.connections[slot] {
+                return c.hooks.remap.set(REGISTRY_ENTITY_TYPE, mapping)
+            }
+        }
+        return -1
+    }
+
     /// For lockstep comparisons: the live owner, tick count, vehicle and leash
     /// holder beside each entity, in stable arrival order.
     pub fn entity_turns(self, d: usize) -> List<(Picking, u32?, i32, i32?, i32?)> {
@@ -22299,6 +22343,10 @@ impl Network {
         }
         var result: CommandResult? = none
         var pending = List<(usize, PlayerChange)>()
+        // A command, but not its suggestions, may spawn entities (CAL-1592).
+        let lent: EntityDraws? = if suggesting { none } else { some(self.lend_draws()) }
+        var drawn: EntityDraws? = none
+        var spawns = List<SpawnOrder>()
         if let d = mut self.driver {
             d.host.bindings.worlds = some(Shared(view.worlds.copy()))
             d.host.bindings.owners = snapshot
@@ -22307,6 +22355,7 @@ impl Network {
             d.host.bindings.region = region
             d.host.bindings.region_world = world
             d.host.bindings.region_player = session
+            d.host.bindings.draws = lent
             let scope = if call.global { SCOPE_GLOBAL } else { SCOPE_REGION }
             // A player's command runs on the plugins' budget for clients (CAL-2019). Its sender is
             // whom its output goes to, `command_sender`'s, so one the console runs `as` a player
@@ -22326,10 +22375,15 @@ impl Network {
             d.host.bindings.profiles = none
             d.host.bindings.owners = none
             d.host.bindings.worlds = none
+            drawn = d.host.bindings.draws.take()
+            spawns = d.host.spawns.copy()
+            d.host.spawns.clear()
             pending = d.host.player_changes.copy()
             d.host.player_changes.clear()
         }
+        self.give_back_draws(drawn)
         self.apply_player_changes(pending, slots)
+        self.spawned(spawns)
         return result
     }
 
@@ -33564,10 +33618,9 @@ impl Network {
             },
             none => none,
         }
-        let path = if g.kind.starts_with("minecraft:") { g.kind[10..] } else { g.kind[0..] }
         let shown_type = match g.type_key {
             some(key) => Component.translatable(key, List<Component>()),
-            none => Component.translatable("entity.minecraft.{path}", List<Component>()),
+            none => Component.translatable(entity_type_key(g.kind.copy()), List<Component>()),
         }
         return some(self.shown_in_own_team(display_name_typed(g.kind.copy(), Uuid.new(g.uuid.0, g.uuid.1), custom, shown_type), g.uuid))
     }
@@ -58862,6 +58915,12 @@ impl Network {
                     es.list.give_back_prop(prop)
                 }
             },
+            21u8 => {
+                if let custom = es.list.lend_custom(id) {
+                    self.custom_seen(mut tr, custom, mut con)
+                    es.list.give_back_custom(custom)
+                }
+            },
             _ => {},
         }
     }
@@ -60093,10 +60152,59 @@ impl Network {
     }
 
     // The seed of a new entity's random: with `level-random-seed`, its ID mixed with it, as the
-    // rig's agent seeds vanilla's; otherwise the next of the server's own (CAL-148).
+    // rig's agent seeds vanilla's; otherwise the next of the server's own (CAL-148). A plugin's
+    // spawn, as it's added, takes the seed its call drew (CAL-1592).
     fn entity_seed(mut self, id: i32) -> i64 {
+        if let seed = self.given_seeds.pop() {
+            return seed
+        }
         let k = self.regions.drawer()
         return self.regions.actors[k].lent.seeds.take(id, self.now)
+    }
+
+    // The entity IDs and seeds lent to the plugins' calls that may spawn, as `lend_ids` and
+    // `lend_seeds` lend them, which `give_back_draws` gives back (CAL-1592).
+    fn lend_draws(self) -> EntityDraws {
+        return EntityDraws { ids: self.lend_ids(), seeds: self.lend_seeds(), now: self.now, peaceful: self.world.settings.difficulty == Difficulty.Peaceful }
+    }
+
+    // What the plugins' calls drew of the IDs and seeds `lend_draws` lent them given back, as soon
+    // as the calls return, before anything else draws (CAL-1592).
+    fn give_back_draws(mut self, draws: EntityDraws?) {
+        if let back = draws {
+            self.give_back_ids(back.ids)
+            self.give_back_seeds(back.seeds)
+        }
+    }
+
+    // The entities the plugins' calls spawned added, in the order they spawned them, each as
+    // `/summon` adds one at its place with the IDs and seeds its call drew, an ender dragon's
+    // parts' after its own (CAL-1592). What `/summon` makes besides it as it's added, a jockey's
+    // mount or rider, draws its own then. One the world refuses, as `/summon` refuses one of a
+    // UUID that's loaded, isn't added, and the IDs it drew stay drawn, as theirs.
+    fn spawned(mut self, spawns: List<SpawnOrder>) {
+        for order in spawns {
+            let d = usize(AbiHandle { raw: order.world }.index())
+            if d >= self.levels.len() {
+                continue
+            }
+            let kind = match Identifier.parse(order.kind.copy()) {
+                ok(k) => k,
+                err(_) => continue,
+            }
+            let source = Source { output: Output.Console, entity: none, x: order.x, y: order.y, z: order.z, x_rot: 0.0f32, y_rot: 0.0f32, dim: d, level: OWNERS, silent: true }
+            var k = order.parts.len()
+            while k > 0 {
+                k -= 1
+                self.given_ids.push(order.parts[k].0)
+                self.given_seeds.push(order.parts[k].1)
+            }
+            self.given_ids.push(order.id)
+            self.given_seeds.push(order.seed)
+            if let err(_) = self.summon_command(source, kind, none, order.nbt.copy(), true) {}
+            self.given_ids.clear()
+            self.given_seeds.clear()
+        }
     }
 
     // `level-random-seed`, which new entities' randoms are seeded from where it's set (CAL-148).
@@ -60114,8 +60222,11 @@ impl Network {
 
     // The next entity ID, `ENTITY_COUNTER.incrementAndGet`, from the lent state (D52): with one
     // region holding everything, every phase draws from it, as it holds the counter alone
-    // (CAL-1578).
+    // (CAL-1578). A plugin's spawn, as it's added, takes the IDs its call drew (CAL-1592).
     fn take_entity_id(mut self) -> i32 {
+        if let id = self.given_ids.pop() {
+            return id
+        }
         let k = self.regions.drawer()
         return self.regions.actors[k].lent.ids.take()
     }
@@ -61010,6 +61121,17 @@ impl Network {
         // no ID, as `EntityType.create` asks `canSpawn` (CAL-548).
         if not made_on_named(self.world.settings.difficulty, type_id.copy()) {
             lines.push(Entry.warn("Skipping Entity with id {saved_id}"))
+            return none
+        }
+        // A plugin's type (CAL-1592), made as `EntityType.create` makes any, its ID drawn, then
+        // its random, and loaded, what it doesn't read kept as it was.
+        if let found = self.custom_type(type_id.copy()) {
+            let (kind, name, facts) = found
+            let id = self.take_entity_id()
+            let seed = self.entity_seed(id)
+            if let c = CustomEntity.loaded(kind, name, facts, id, seed, tag, mut lines) {
+                return some(ReadEntity.Custom(c))
+            }
             return none
         }
         // Unknown types and `minecraft:player` (`createNothing`) are skipped by `EntityType.create`
@@ -62672,6 +62794,7 @@ impl Network {
             ReadEntity.Bolt(b) => self.add_bolt(d, b.copy()),
             ReadEntity.Omen(b) => self.add_omen(d, b.copy()),
             ReadEntity.Prop(b) => self.add_prop(d, b.copy()),
+            ReadEntity.Custom(c) => self.add_custom(d, c.copy()),
             ReadEntity.Kept(_) => {},
         }
     }
@@ -62687,7 +62810,8 @@ impl Network {
                 name = s.copy()
             }
         }
-        if name == "minecraft:player" or not self.entity_type_known(name) {
+        // A plugin's type is made as a known one is (CAL-1592).
+        if name == "minecraft:player" or (not self.entity_type_known(name) and self.custom_type(name.copy()) == none) {
             return 0
         }
         // Nor one of a type peaceful doesn't allow, on peaceful (CAL-548).
@@ -62720,6 +62844,18 @@ impl Network {
             ok(named) => entity_types().id(named) != none,
             err(_) => false,
         }
+    }
+
+    // The entity type `name` a plugin registers (CAL-1592): its ID, its name and what it is;
+    // none where no plugin registers it.
+    fn custom_type(self, name: String) -> (i32, String, CustomFacts)? {
+        if let r = self.world.custom_entities {
+            let e = r.value.named(REGISTRY_ENTITY_TYPE, name) else return none
+            let PluginDef.Entity(def) = e.def else return none
+            let facts = CustomFacts { width: def.width, height: def.height, eyes: def.eye_height, fire_immune: def.fire_immune, summonable: def.summonable, range: def.tracking_range, interval: def.update_interval }
+            return some((i32.wrap(e.id), e.name.copy(), facts))
+        }
+        return none
     }
 
     // The entities the chunk at `pos` of the level `d` had till it came to be full, those its
@@ -63711,6 +63847,11 @@ impl Network {
                 made = some(Tracker.of_prop(prop.body, prop.data.pack_non_default(), interval, PROP_TRACKING_RANGE))
             }
             es.list.give_back_prop(prop)
+            return made
+        }
+        if let custom = es.list.lend_custom(id) {
+            let made = self.custom_tracker(custom)
+            es.list.give_back_custom(custom)
             return made
         }
         return none
@@ -65980,6 +66121,158 @@ impl Network {
         var after = self.take_entities(d)
         after.trackers.insert(id, tr)
         after.list.give_back_prop(p)
+        self.put_entities(d, after)
+    }
+
+    // A custom entity's tracker (CAL-1592), as an interaction's or a display's, seen its type's
+    // range in chunks off and run every its type's interval in ticks; none where its range is 0,
+    // as a marker has none.
+    fn custom_tracker(self, c: CustomEntity) -> Tracker? {
+        if c.facts.range <= 0 {
+            return none
+        }
+        let interval = if c.facts.interval < 1 { 1 } else { c.facts.interval }
+        return some(Tracker.of_prop(c.body, self.custom_values(c), interval, c.facts.range))
+    }
+
+    // What a custom entity's tracker sends of its values as a player comes to see it (CAL-1592):
+    // `Entity`'s where they aren't their defaults, then each of its type's own slots, none where
+    // there are neither.
+    fn custom_values(self, c: CustomEntity) -> List<u8>? {
+        var out = c.data.non_default_entries()
+        if let r = self.world.custom_entities {
+            match r.value.entity_data(u32.wrap(c.kind), JavaHashMap<String, Tag>(), true) {
+                ok(slots) => {
+                    var given = slots
+                    _ = given.pop()
+                    out.extend(given)
+                },
+                err(_) => {},
+            }
+        }
+        if out.is_empty() {
+            return none
+        }
+        out.push(255u8)
+        return some(out)
+    }
+
+    // `addFreshEntity` of the custom entity `c` in the level `d` (CAL-1592), as `add_prop` adds an
+    // interaction or a display, its tracker its type's.
+    fn add_custom(mut self, d: usize, c: own CustomEntity) {
+        if self.uuid_refused(d, "Entity", c.body) {
+            return
+        }
+        self.entries += 1
+        var custom = c
+        custom.body.entered = self.entries
+        let id = custom.body.id
+        let made = self.custom_tracker(custom)
+        var tr = made else {
+            var es = self.take_entities(d)
+            es.list.add_custom(custom)
+            self.put_entities(d, es)
+            return
+        }
+        for slot in self.level_slots(d) {
+            var con = self.connections[slot].take() else continue
+            self.custom_seen(mut tr, custom, mut con)
+            self.connections[slot] = some(con)
+        }
+        var es = self.take_entities(d)
+        es.track_add(id, false)
+        es.trackers.insert(id, tr)
+        es.list.add_custom(custom)
+        self.put_entities(d, es)
+    }
+
+    // `updatePlayer` of a custom entity's tracker for the player `con` (CAL-1592): only a player
+    // whose client has its type comes to see it, as no other client can read it.
+    fn custom_seen(mut self, tr: mut Tracker, c: CustomEntity, con: mut Connection) {
+        let shown = self.reads_entity_type(con, c.kind)
+        if self.comes_to_see_if(mut tr, c.body, mut con, shown) {
+            self.pair_custom(mut con, tr, c)
+        }
+    }
+
+    // Whether the client of `con` has the plugin's entity type `kind` (CAL-1592): where its
+    // connection's map of entity types or, without one, the server's gives the type an ID.
+    fn reads_entity_type(self, con: Connection, kind: i32) -> bool {
+        let id = u32.wrap(kind)
+        if con.hooks.remap.has(REGISTRY_ENTITY_TYPE) {
+            return con.hooks.remap.gives(REGISTRY_ENTITY_TYPE, id)
+        }
+        return self.net_hooks.server_remap.gives(REGISTRY_ENTITY_TYPE, id)
+    }
+
+    // `addPairing` of a custom entity (CAL-1592), as an interaction's or a display's: its
+    // `add_entity` from its tracker, then its values as they were last sent.
+    fn pair_custom(mut self, con: mut Connection, tr: Tracker, c: CustomEntity) {
+        let body = tr.add_entity_body(c.body, c.kind)
+        self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
+        self.send(mut con, ClientboundAddEntity { entity_id: c.body.id, body: body }, State.Play)
+        if let values = tr.values {
+            self.send(mut con, ClientboundSetEntityData { entity_id: c.body.id, items: values.copy() }, State.Play)
+        }
+        self.send_riding(mut con, c.body)
+        self.send(mut con, ClientboundBundleDelimiter {}, State.Play)
+    }
+
+    // A custom entity's tracker (CAL-1592), as an interaction's or a display's runs.
+    fn track_custom(mut self, d: usize, id: i32, send_only: bool) {
+        var es = self.take_entities(d)
+        let lent = es.list.lend_custom(id)
+        let kept = es.trackers.remove(id)
+        self.put_entities(d, es)
+        var c = lent else {
+            self.keep_tracker(d, id, kept)
+            return
+        }
+        var tr = kept else {
+            var back = self.take_entities(d)
+            back.list.give_back_custom(c)
+            self.put_entities(d, back)
+            return
+        }
+        if not send_only {
+            let now = section_of(c.body)
+            let (sx, sy, sz) = now
+            let (ox, oy, oz) = tr.section
+            if sx != ox or sy != oy or sz != oz {
+                tr.section = now
+                tr.section_changed = true
+                for slot in self.level_slots(d) {
+                    var con = self.connections[slot].take() else continue
+                    self.custom_seen(mut tr, c, mut con)
+                    self.connections[slot] = some(con)
+                }
+            }
+        } else {
+            let (lx, _, lz) = tr.section
+            if tr.section_changed or c.body.needs_sync or self.levels[d].entity_ticking(ChunkPos { x: lx, z: lz }) {
+                var out = List<Sent>()
+                let dirty = c.data.is_dirty()
+                tr.send_thrown_changes(mut c.body, dirty, mut out)
+                tr.section_changed = false
+                for sent in out {
+                    match sent {
+                        Sent.Dirty => {
+                            if let packed = c.data.pack_dirty() {
+                                tr.values = self.custom_values(c)
+                                self.send_to_seen(tr.seen_by, encode_play(ClientboundSetEntityData { entity_id: id, items: packed }))
+                            }
+                        },
+                        _ => {
+                            let packet = self.sent_packet(id, sent)
+                            self.send_to_seen(tr.seen_by, packet)
+                        },
+                    }
+                }
+            }
+        }
+        var after = self.take_entities(d)
+        after.trackers.insert(id, tr)
+        after.list.give_back_custom(c)
         self.put_entities(d, after)
     }
 
@@ -72775,6 +73068,15 @@ impl Network {
                     it.body.portal_process = some(way.portal)
                 }
                 self.add_prop(to, it)
+            },
+            ReadEntity.Custom(c) => {
+                // A plugin's entity (CAL-1592).
+                var it = c
+                _ = portal_set(mut it.body, exit, way)
+                if portal {
+                    it.body.portal_process = some(way.portal)
+                }
+                self.add_custom(to, it)
             },
             ReadEntity.Kept(_) => {
                 self.levels[d].unimplemented(String("An entity taken to another dimension that can't be read again there"))
@@ -93311,7 +93613,16 @@ impl Network {
         for t in self.world.timelines {
             timelines.push(t.name.copy())
         }
-        var out: List<ResourceNames> = [ResourceNames { registry: String("minecraft:world_clock"), names: clocks }, ResourceNames { registry: String("minecraft:timeline"), names: timelines }, entity_type_names()]
+        // With the entity types plugins register, which `summon` summons (CAL-1592).
+        var types = entity_type_names()
+        if let custom = self.world.custom_entities {
+            for e in custom.value.custom(REGISTRY_ENTITY_TYPE) {
+                if let ok(id) = Identifier.parse(e.name.copy()) {
+                    types.names.push(id)
+                }
+            }
+        }
+        var out: List<ResourceNames> = [ResourceNames { registry: String("minecraft:world_clock"), names: clocks }, ResourceNames { registry: String("minecraft:timeline"), names: timelines }, types]
         if let r = self.world.registries {
             registry_resource_names(r.value, mut out)
         }
@@ -103888,8 +104199,7 @@ impl Network {
                 return item_name(items, es.list.item(p.id).stack.copy())
             }
         }
-        let path = if p.kind.starts_with("minecraft:") { p.kind[10..] } else { p.kind[0..] }
-        return Component.translatable("entity.minecraft.{path}", List<Component>())
+        return Component.translatable(entity_type_key(p.kind.copy()), List<Component>())
     }
 
     // The display being read, `pending_pick`, where it's `id` (CAL-515).
@@ -106893,9 +107203,19 @@ impl Network {
         if let set = self.commands {
             type_id = set.types.id(kind)
         }
-        let id = type_id else fail Failure.alone(Component.translatable("argument.resource.not_found", [Component.literal(name.copy()), Component.literal("minecraft:entity_type")]))
-        let facts = type_facts()
-        let flags = facts[usize.wrap(id)].flags
+        // A plugin's type is summoned where it says it may be, and on peaceful too (CAL-1592).
+        var flags = SUMMON | PEACEFUL
+        if type_id == none {
+            let found = self.custom_type(name.copy()) else fail Failure.alone(Component.translatable("argument.resource.not_found", [Component.literal(name.copy()), Component.literal("minecraft:entity_type")]))
+            let (_, _, custom) = found
+            if not custom.summonable {
+                flags = PEACEFUL
+            }
+        } else {
+            let id = type_id ?? 0
+            let facts = type_facts()
+            flags = if usize.wrap(id) < facts.len() { facts[usize.wrap(id)].flags } else { 0 }
+        }
         if flags & SUMMON == 0 {
             fail Failure.alone(Component.translatable("entity.not_summonable", [Component.literal(name.copy())]))
         }
@@ -107454,6 +107774,7 @@ impl Network {
             ReadEntity.Bolt(b) => uuid = b.body.uuid,
             ReadEntity.Omen(b) => uuid = b.body.uuid,
             ReadEntity.Prop(b) => uuid = b.body.uuid,
+            ReadEntity.Custom(c) => uuid = c.body.uuid,
             ReadEntity.Kept(_) => fail Failure.alone(Component.literal(cmd_cant_summon_yet(self.active_cmd_locale, name.copy()))),
         }
         if let ReadEntity.Item(_) = made {} else {
@@ -107477,6 +107798,7 @@ impl Network {
                 ReadEntity.Bolt(b) => custom = custom_name_in(b.body),
                 ReadEntity.Omen(b) => custom = custom_name_in(b.body),
                 ReadEntity.Prop(b) => custom = custom_name_in(b.body),
+                ReadEntity.Custom(c) => custom = custom_name_in(c.body),
                 ReadEntity.Kept(_) => {},
                 _ => {},
             }
@@ -107602,6 +107924,11 @@ impl Network {
                 var it = b
                 snap_body(mut it.body, x, y, z)
                 self.add_prop(d, it)
+            },
+            ReadEntity.Custom(c) => {
+                var it = c
+                snap_body(mut it.body, x, y, z)
+                self.add_custom(d, it)
             },
             // Kept to save again, as Calcite doesn't run it.
             ReadEntity.Kept(k) => self.add_read(d, ReadEntity.Kept(k)),
@@ -130297,6 +130624,16 @@ fn projectile_seen(es: mut LevelEntities, id: i32) -> (LootEntity, (f64, f64, f6
         return some(out)
     }
     return none
+}
+
+// The translation key of the entity type `kind`, `Util.makeDescriptionId`: `entity.`, its
+// namespace and its path, a plugin's type's in its own namespace (CAL-1592).
+fn entity_type_key(kind: String) -> String {
+    let id = match Identifier.parse(kind.copy()) {
+        ok(i) => i,
+        err(_) => Identifier { namespace: String("minecraft"), path: kind.copy() },
+    }
+    return "entity.{id.namespace}.{id.path}"
 }
 
 // Where `applyOnProjectileSpawned` of a projectile made of or thrown from `stack` starts

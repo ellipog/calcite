@@ -28,7 +28,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-ホストはプレイヤーのエンティティを `player_entity` を通じて見つけ、モブは [モブ AI プロバイダー](providers.md#mob-ai)の呼び出しの中でだけ見つけます。その呼び出しでは `entity_snapshot` のほかに `entities_in_box` が使え、`act` では自分のモブに対して `entity_set_velocity`、`entity_damage`、`entity_heal`、`entity_add_effect`、`entity_remove_effect` も使えます。残りはすべて `unsupported` を返します。
+ホストはプレイヤーのエンティティを `player_entity` を通じて見つけ、モブは [モブ AI プロバイダー](providers.md#mob-ai)の呼び出しの中でだけ見つけます。その呼び出しでは `entity_snapshot` のほかに `entities_in_box` が使え、`act` では自分のモブに対して `entity_set_velocity`、`entity_damage`、`entity_heal`、`entity_add_effect`、`entity_remove_effect` も使えます。コマンドの呼び出しでは `entity_spawn` が使えます。残りはすべて `unsupported` を返します。
 
 ## スナップショット {#snapshots}
 
@@ -53,7 +53,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | --- | --- | --- |
 | `entity_snapshot(entity)` | 上記のとおりエンティティを読み取ります。 | `stale_handle`、`out_of_region`。 |
 | `entities_in_box(world, box)` | 位置が `BlockBox` 内にあるすべてのエンティティのスナップショット。順序は固定で、プレイヤー、続いてそのティックの `sense` 呼び出しが始まった時点のモブです。モブ AI の呼び出しの中でだけ使えます。 | それ以外では `unsupported`。 |
-| `entity_spawn(world, kind, at, nbt)` | `/summon` と同じようにエンティティをスポーンさせ、それを返します。`nbt` は追加のエンティティ NBT、または空です。`world_write` が必要です。 | `unsupported`。 |
+| `entity_spawn(world, kind, at, nbt)` | バニラまたは[カスタム](#custom-entity-types)の種類のエンティティを、`/summon` と同じように、呼び出しが戻るときにスポーンさせ、それを返します。ID と UUID は呼び出しの中で、`/summon` と同じ順序で取り、エンダードラゴンの部位はその次の ID と UUID を取ります。`/summon` が一緒に追加する乗り物や乗り手（スパイダージョッキーのものなど）は、呼び出しのほかのスポーンの後で自分の ID と UUID を取ります。`nbt` は追加のエンティティ NBT、または空です。`world_write` が必要です。コマンドの呼び出しの中でだけ使えます。障害になった呼び出しは何もスポーンさせません。 | ほかのワールドの位置や呼び出しのリージョンの外の位置、またはグローバルなコマンドの呼び出しでは `out_of_region`。召喚できない種類、またはピースフルで `/summon` が拒む種類には `denied`。ワールドの外の位置、またはコンパウンドでないか `Passengers` を持つ NBT には `bad_argument`。読めない `nbt` には `bad_layout`。コマンドの呼び出しの外では `wrong_phase`。 |
 | `entity_remove(entity)` | エンティティを倒さずに削除します。そのため何もドロップしません。`world_write` が必要です。 | `unsupported`。 |
 | `entity_teleport(entity, to)` | エンティティを `Location` に移動します。移動先がほかのリージョンにあれば、そのリージョンに引き渡します。`world_write` が必要です。 | `unsupported`。 |
 | `entity_set_velocity(entity, velocity)` | 動きを 1 ティックあたりのブロック数で設定します。`world_write` が必要です。モブ AI プロバイダーの `act` で、行動中のモブに対してだけ使え、そのモブのほかの命令と一緒に適用されます。 | `sense` では `wrong_phase`、ほかのエンティティには `denied`、モブ AI の呼び出しの外では `unsupported`。 |
@@ -64,6 +64,12 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 | `entity_nbt_read(entity)` | `/data get entity` で表示されるエンティティの NBT。 | `unsupported`。 |
 | `entity_nbt_merge(entity, nbt)` | `/data merge entity` と同じように、NBT をエンティティにマージします。`world_write` が必要です。 | `unsupported`。 |
 
-まだホストにないもの：`entity_spawn`、`entity_remove`、`entity_teleport`、`entity_nbt_read`、`entity_nbt_merge`。これらは `unsupported` を返します。
+まだホストにないもの：`entity_remove`、`entity_teleport`、`entity_nbt_read`、`entity_nbt_merge`。これらは `unsupported` を返します。
+
+## カスタムのエンティティタイプ {#custom-entity-types}
+
+プラグインが[登録](registries.md)したエンティティタイプは、`entity_spawn` で、また `summonable` なら `/summon` でスポーンします。そのエンティティは、位置、回転、タグなど、どのエンティティにもあるものを持ち、大きさはその種類のもので、0 × 0 にもできます。まだ自分では動きません。保存するときは、プラグイン自身のキーなど、サーバーが読まないキーをすべて残します。
+
+エンティティがクライアントに送られるのは、その接続の[リマップ](raw-packets.md#registry-remapping)がその種類に ID を与えている場合だけで、バニラのクライアントの接続はそうしません。`/summon` のものなど、メッセージの中のその名前にはツールチップがありません。その種類を知らないクライアントはツールチップを読めないためです。
 
 リファレンス（英語）：[エンティティ](../../../../../docs/plugins/api/entity.md)。
