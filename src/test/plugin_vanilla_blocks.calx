@@ -5,7 +5,8 @@
 /// stone shown as glass, and either way a `shown` that isn't a vanilla state; a plugin with
 /// `modded_clients` keeps its own light. The lit lamp lights the world as a lit redstone lamp
 /// does, and a vanilla client is sent only vanilla states for the custom ones, in the chunks it
-/// joins to and in a block update.
+/// joins to and in block updates, one copy for every such client watching. A chunk that can't be
+/// translated for one fails its connection as vanilla's encoder fails a packet it can't write.
 module test.plugin_vanilla_blocks
 
 import plugin.abi_v1.{REGISTRY_BLOCK}
@@ -397,15 +398,7 @@ fn exercise(dir: String, runtime: String) {
     for _ in 0..5 {
         rig.tick()
     }
-    let watched = rig.clients[first].play_bytes.copy() ?? panic("no packets kept")
-    var updated: List<u32> = []
-    for i in from..watched.len() {
-        let (id, payload) = watched[i].copy()
-        if names[usize.wrap(id)] != "block_update" { continue }
-        var rd = Reader.new(payload)
-        _ = rd.i64()!
-        updated.push(u32.wrap(rd.varint()!))
-    }
+    let updated = updates(rig, first, from, names.copy())
     assert(updated == [lit_lamp, lit_lamp, top_slab, door], "{runtime}: the blocks were sent as {updated}, not {lit_lamp} {lit_lamp} {top_slab} {door}")
 
     // A player who joins after is sent them in the chunks it's sent, with the light they give.
@@ -440,7 +433,77 @@ fn exercise(dir: String, runtime: String) {
     let sections = section_states(p.chunk.sections.copy())
     assert(sections[16].contains(lit_lamp) and sections[16].contains(top_slab) and sections[16].contains(door), "{runtime}: the blocks are sent in the chunk as {sections[16]}")
     assert(block_light(p, 1, 200, 1) == 15 and block_light(p, 9, 200, 9) == 12, "{runtime}: the lamps' light is {block_light(p, 1, 200, 1)} {block_light(p, 9, 200, 9)}")
+
+    // A block set while both watch is sent to each as its shown state, from the one copy
+    // translated for every such client.
+    let first_from = kept_count(rig, first)
+    let second_from = kept_count(rig, second)
+    assert(rig.server.set_block_pending_for_test(0, 3, 200, 3, lit), "{runtime}: setting {lit} at 3 200 3")
+    for _ in 0..3 {
+        rig.tick()
+    }
+    let first_got = updates(rig, first, first_from, names.copy())
+    let second_got = updates(rig, second, second_from, names.copy())
+    assert(first_got == [lit_lamp] and second_got == [lit_lamp], "{runtime}: the block set while both watch was sent as {first_got} and {second_got}, not {lit_lamp}")
+
+    // A chunk a codec thread can't translate for a client, here a section of more states than a
+    // local palette holds under a view too narrow for them, fails the connection as vanilla's
+    // encoder fails one it can't write, and the client isn't sent the chunk.
+    for i in 0..400 {
+        _ = rig.server.set_block_pending_for_test(0, i % 16, 208 + i / 256, (i / 16) % 16, u32.wrap(i + 1))
+    }
+    for _ in 0..3 {
+        rig.tick()
+    }
+    rig.server.set_block_view_for_test(BlockView.of(4u32, [0u32], 1u32 << 20, [], 1u32 << 20, []))
+    let third = rig.configure(String("Pat"))
+    rig.clients[third].play_bytes = some([])
+    rig.finish_join(third)
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let failed = rig.clients[third].play_bytes.copy() ?? panic("no packets kept")
+    var told = false
+    for (id, payload) in failed {
+        let name = names[usize.wrap(id)].copy()
+        if name == "level_chunk_with_light" {
+            var rd = Reader.new(payload.copy())
+            let sent = ClientboundLevelChunkWithLight.read(mut rd)!
+            assert(sent.x != 0 or sent.z != 0, "{runtime}: the chunk that couldn't be translated was sent")
+        } else if name == "disconnect" {
+            told = contains(payload, "Failed to encode packet 'clientbound/minecraft:level_chunk_with_light'")
+        }
+    }
+    assert(told, "{runtime}: the client wasn't told the chunk couldn't be encoded")
+    assert(rig.clients[third].closed, "{runtime}: the connection wasn't closed")
     stopped(mut rig)
+}
+
+// The states the block updates the client `at` was sent from its packet `from` on have.
+fn updates(rig: Rig, at: usize, from: usize, names: List<String>) -> List<u32> {
+    let watched = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
+    var out: List<u32> = []
+    for i in from..watched.len() {
+        let (id, payload) = watched[i].copy()
+        if names[usize.wrap(id)] != "block_update" { continue }
+        var rd = Reader.new(payload)
+        _ = rd.i64()!
+        out.push(u32.wrap(rd.varint()!))
+    }
+    return out
+}
+
+fn contains(bytes: List<u8>, text: str) -> bool {
+    let needle = String(text).to_bytes()
+    if needle.len() > bytes.len() {
+        return false
+    }
+    for at in 0..bytes.len() - needle.len() + 1 {
+        if bytes[at..at + needle.len()] == needle[..] {
+            return true
+        }
+    }
+    return false
 }
 
 fn kept_count(rig: Rig, at: usize) -> usize {

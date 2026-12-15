@@ -7,9 +7,10 @@
 /// vanilla client is sent each custom state as its shown state, in block updates, block events,
 /// chunks and their global palettes; a custom block entity as the vanilla type its blocks are
 /// shown with, or not at all; and no custom block in a block tag or statistic. A connection with
-/// its own block IDs gets none of it, and the chunk translated for one such client is kept for
-/// the next only until a block in it changes. A world saves a custom block by name, and a server
-/// without the plugin reads air there, with vanilla's line.
+/// its own block IDs gets none of it, and the chunk translated for one such client, or the body a
+/// codec thread compressed it to, is kept for the next only until a block in it changes. A world
+/// saves a custom block by name, and a server without the plugin reads air there, with vanilla's
+/// line.
 module test.block_views
 
 import nbt.snbt.{parse, parse_compound}
@@ -28,6 +29,7 @@ import server.chunk_jobs.{ChunkContext, Loaded}
 import server.client_ids.{client_packet, mapped, shares_view}
 import server.level.{ChunkPacket, Level, SPAWN_RADIUS}
 import server.log.{Entry}
+import server.sending.{Compressed}
 import storage.chunk.{ChunkData, ChunkFormat}
 import world.biome_palette.{ceil_log2}
 import world.block_entity_updates.{block_entity_ids}
@@ -383,6 +385,7 @@ pub fn main() {
 
     tags_and_stats(hooks, block_id(r, "rock"), blocks.copy())
     kept(regs, hooks)
+    kept_body(regs)
     saved(regs, r)
     println("ok")
 }
@@ -523,4 +526,51 @@ fn kept(regs: Registries, hooks: NetHooks) {
     // The last client it's kept for takes it, and it's let go.
     yes(level.kept_view(pos, false) == some(after.copy()), "the last client wasn't sent the view kept")
     yes(level.kept_view(pos, true) == none, "the view was kept after the last client took it")
+}
+
+// The key and version of chunk (0, 0)'s packet kept to be encoded on a codec thread.
+fn deferred(level: mut Level) -> (i64, u64) {
+    return match level.packet_deferred(ChunkPos { x: 0, z: 0 }, flat_world(), true) {
+        ChunkPacket.PendingShared { key, version, .. } => (key, version),
+        _ => panic("the chunk's packet wasn't kept to be encoded"),
+    }
+}
+
+// The frame's body a codec thread translated and compressed a kept chunk to for one vanilla client
+// is sent the next as it is, apart from what the server's own packet is compressed to, and once a
+// block in it changes, it isn't; one for the packet kept before that comes back late is let go.
+fn kept_body(regs: Registries) {
+    let f = Facts.new(builtin(regs, "block"), builtin(regs, "fluid"), BlockStates.new([1], [1], 1))!
+    var level = flat_level(regs, f)
+    let pos = ChunkPos { x: 0, z: 0 }
+    let stone = f.default_state(f.named_block(String("stone"))!)
+    let glass = f.default_state(f.named_block(String("glass"))!)
+    yes(level.set_block(3, -60, 3, stone, UPDATE_ALL), "the stone wasn't set")
+    let (key, version) = deferred(mut level)
+    yes(level.kept_view_body(pos, true) == none, "a view's body was kept before one was compressed")
+    // The server's own body isn't the view's, nor the view's the server's.
+    level.compressed_back(Compressed { key: key, version: version, body: [1u8, 2, 3], threshold: 256 }, true)
+    yes(level.kept_view_body(pos, true) == none, "the server's compressed packet was kept as the view's")
+    level.compressed_back(Compressed { key: key, version: version, body: [7u8, 8, 9], threshold: 256, view: true }, true)
+    let (framed, threshold) = level.kept_view_body(pos, true) ?? panic("the view's body wasn't kept")
+    yes(framed.value == [7u8, 8, 9] and threshold == 256, "the view's body kept is {framed.value} with {threshold}")
+    match level.packet_deferred(pos, flat_world(), true) {
+        ChunkPacket.CompressedShared { body, .. } => yes(body.value == [1u8, 2, 3], "the server's body kept is {body.value}"),
+        _ => panic("the server's compressed packet wasn't kept"),
+    }
+    // Only the first body back is kept.
+    level.compressed_view(key, version, [4u8], 256)
+    let (again, _) = level.kept_view_body(pos, true) ?? panic("the view's body went")
+    yes(again.value == [7u8, 8, 9], "a second body replaced the first")
+    yes(level.set_block(3, -60, 3, glass, UPDATE_ALL), "the glass wasn't set")
+    yes(level.kept_view_body(pos, true) == none, "the view's body was kept after a block in it changed")
+    let (now_key, now_version) = deferred(mut level)
+    yes(now_key == key and now_version != version, "the chunk's packet wasn't made again")
+    level.compressed_view(key, version, [5u8], 256)
+    yes(level.kept_view_body(pos, true) == none, "a body for the packet kept before was kept")
+    level.compressed_view(now_key, now_version, [6u8], 256)
+    // The last client it's kept for takes it, and it's let go.
+    let (last, _) = level.kept_view_body(pos, false) ?? panic("the last client wasn't sent the view's body")
+    yes(last.value == [6u8], "the last client was sent {last.value}")
+    yes(level.kept_view_body(pos, true) == none, "the view's body was kept after the last client took it")
 }

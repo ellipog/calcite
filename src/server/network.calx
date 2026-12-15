@@ -56,6 +56,7 @@ import plugin.abi_v1.{AbiHandle, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION
 import plugin.net_hooks.{ConnHooks, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
 import plugin.loader.{Driver, Entry as PluginEntry, PluginHost, ReloadAsked, Runtime, Settings as PluginSettings}
 import plugin.bundle.{Artifact}
+import plugin.block_views.{BlockView}
 import plugin.capabilities.{Budgets}
 import plugin.service_host.{Snapshot as PluginSnapshot}
 import plugin.async_io.{Completion as PluginCompletion}
@@ -141,7 +142,7 @@ import server.regions.{Contents as RegionContents, GLOBAL, Owners, Regions, Whol
 import server.rpc.{Admin, Code as RpcCode, IpBan, Operator, RpcError, Run as RpcRun, Setting, UserBan, Value as SettingValue, ip_ban_json, notification, operator_json, player_json, rule_json, run_request, runs_of, runs_text, status_json, text as rpc_text_of, user_ban_json}
 import server.restart_transfer.{COOKIE_KEY, MOST_COOKIE, SECRET_FILE, answers as target_answers, REMOUNT_REACH, REMOUNT_TICKS, Place, Rejection, Rejoin, Restarts, Secret, from_unsigned, open as open_token, parse_address, read_secret, seal, secret_at, token_for, transfer_host, unsigned}
 import server.proxy.{INFO, Offer, PHASE, PROFILE, Resume, gate_hello, phase_byte}
-import server.sending.{INLINE_BYTES, Outbox, Sending, written as write_encoded}
+import server.sending.{INLINE_BYTES, Outbox, Sending, UNTRANSLATED_CHUNK, written as write_encoded}
 import server.status.{PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter}
 import server.play.{environment_with, World, WorldState, component_of as text_of, damage_types_of, entity_tag_kinds, poi_tag_bits, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
@@ -82123,6 +82124,15 @@ impl Network {
                         continue
                     }
                 }
+                // Or the frame's body a codec thread translated and compressed it to for one.
+                if defer and view != none {
+                    if let kept_body = self.levels[d].kept_view_body(c, keep) {
+                        let (body, threshold) = kept_body
+                        con.out.shared_compressed(body, threshold)
+                        self.debug_chunk_sent(d, mut con, c)
+                        continue
+                    }
+                }
                 let pkt = if defer and not faked {
                     self.levels[d].packet_deferred(c, self.world.dims[d].ground, keep)
                 } else {
@@ -82198,9 +82208,10 @@ impl Network {
                         }
                     },
                     ChunkPacket.PendingShared { pending, key, version } => {
-                        // What it's compressed to isn't kept for others where it's translated.
+                        // What it's translated and compressed to is kept for the next client sent
+                        // custom blocks as vanilla ones, apart from the server's.
                         if let v = view {
-                            con.out.chunk_viewed(pending, v.copy())
+                            con.out.chunk_viewed(pending, v.copy(), some((key, version)))
                         } else {
                             con.out.chunk_shared(pending, key, version)
                         }
@@ -107837,6 +107848,12 @@ impl Network {
         }
     }
 
+    /// For tests: what a client sent custom blocks as vanilla ones is sent for them, in place of
+    /// what the plugins' blocks give.
+    pub fn set_block_view_for_test(mut self, view: own BlockView) {
+        self.net_hooks.block_view = view
+    }
+
     /// The mob `id` of the level `d`: its goals and target goals, whole, and whether it walks a path
     /// (CAL-1853).
     pub fn mob_goals_for_test(mut self, d: usize, id: i32) -> (GoalSelector, GoalSelector, bool) {
@@ -126715,7 +126732,7 @@ impl Network {
             // Each dimension gives its packets versions of their own (`Level.set_dimension`).
             let d = usize.wrap(c.version >> VERSION_SHIFT)
             if d < self.levels.len() {
-                self.levels[d].compressed(c.key, c.version, c.body, c.threshold, whole)
+                self.levels[d].compressed_back(c, whole)
             }
         }
     }
@@ -126730,6 +126747,12 @@ impl Network {
             self.codec_panicked(mut con, p)
         }
         for p in problems {
+            // A chunk a codec thread couldn't translate fails the connection as one that couldn't
+            // be on the tick thread does.
+            if p.starts_with(UNTRANSLATED_CHUNK) {
+                self.unwritten(mut con, State.Play, ClientboundLevelChunkWithLight.id(State.Play), p.trim_prefix(UNTRANSLATED_CHUNK).copy())
+                continue
+            }
             if let exception = frame_exception(p) {
                 if not con.gone and not con.closing {
                     self.fault(mut con, exception)

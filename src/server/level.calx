@@ -70,7 +70,7 @@ import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_e
 import server.lent.{Sequences}
 import server.log.{Entry}
 import server.pregen.{Holds}
-import server.sending.{PendingChunk, encode_chunk_packet}
+import server.sending.{Compressed, PendingChunk, encode_chunk_packet}
 import server.entity_io.{EntityDone, EntityFlush, EntityJobs}
 import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, SavedTick, StructureIndex, Upgrade, held_start, packed_block_entities, packed_block_entity_at}
 import storage.level.{VANILLA_FEATURES}
@@ -1043,7 +1043,8 @@ pub enum ChunkPacket {
 // compressed with. Its version tells it from a packet kept for the chunk before, whose body may
 // come back late. What it sends of the chunk's block entities, written out, `entities`, tells
 // whether it's still the packet the chunk would make (CAL-1350). `view` is the packet as a
-// client sent custom blocks as vanilla ones has it, once one has been sent it.
+// client sent custom blocks as vanilla ones has it, once one has been sent it, and `view_body` its
+// frame's body once a codec thread translated and compressed it, with `view_threshold`.
 struct Kept {
     packet: List<u8>?
     pending: Shared<PendingChunk>? = none
@@ -1052,6 +1053,8 @@ struct Kept {
     version: u64
     entities: List<u8>
     view: List<u8>? = none
+    view_body: Shared<List<u8>>? = none
+    view_threshold: i32 = -1
 }
 
 impl Kept {
@@ -12958,6 +12961,56 @@ impl Level {
         if self.packets.contains(k) {
             self.packets[k].view = some(view)
         }
+    }
+
+    /// The frame's body, and the threshold it's compressed with, that a codec thread translated
+    /// and compressed the packet kept now for the chunk at `pos` to for a client sent custom blocks
+    /// as vanilla ones, as `kept_view` gives the packet: kept still where `keep`, and otherwise
+    /// let go. None where there's none, or the packet kept isn't the one the chunk would make now.
+    pub fn kept_view_body(mut self, pos: ChunkPos, keep: bool) -> (Shared<List<u8>>, i32)? {
+        let k = pos.pack()
+        if not self.packets.contains(k) or self.packets[k].view_body == none {
+            return none
+        }
+        if not self.far_lighting.is_empty() {
+            self.release_far_light(k)
+        }
+        if self.block_entity_ids.is_empty() {
+            self.block_entity_ids = block_entity_ids()
+        }
+        if self.packets[k].entities != infos_bytes(self.sent_infos(k)) {
+            return none
+        }
+        let threshold = self.packets[k].view_threshold
+        if keep {
+            let framed = self.packets[k].view_body.copy() else return none
+            return some((framed, threshold))
+        }
+        var kept = self.packets.remove(k) else return none
+        self.release(k)
+        let framed = kept.view_body.take() else return none
+        return some((framed, threshold))
+    }
+
+    /// Keeps a body an encoder compressed a kept packet to: the view's as the view's, for clients
+    /// sent custom blocks as vanilla ones, and the server's as `compressed` keeps it.
+    pub fn compressed_back(mut self, c: own Compressed, whole: bool) {
+        if c.view {
+            self.compressed_view(c.key, c.version, c.body, c.threshold)
+        } else {
+            self.compressed(c.key, c.version, c.body, c.threshold, whole)
+        }
+    }
+
+    /// Keeps the frame's body a codec thread translated and compressed a kept packet to for a
+    /// client sent custom blocks as vanilla ones, with `threshold`, for the next such client, if
+    /// it's still kept: the packet the level gave as `key` and `version`.
+    pub fn compressed_view(mut self, key: i64, version: u64, frame_body: own List<u8>, threshold: i32) {
+        if not self.packets.contains(key) or self.packets[key].version != version or self.packets[key].view_body != none {
+            return
+        }
+        self.packets[key].view_body = some(Shared(frame_body))
+        self.packets[key].view_threshold = threshold
     }
 
     /// Keeps the frame's body a player's encoder compressed a kept packet to, with `threshold`,
