@@ -4652,6 +4652,7 @@ pub struct Network {
     // The `fetchprofile` lookups waiting on Mojang's services (CAL-363).
     fetches: List<ProfileFetch> = List<ProfileFetch>()
     debug_any_active: bool = false
+    respawn_told_levels: usize = 0
     // The text filter players' chat, signs and books go to, `ServerTextFilter`, where
     // server.properties names one, with each player's stream of requests to it; what waits on it,
     // in the order it was sent; and the streams' keys given out (CAL-506).
@@ -12735,11 +12736,35 @@ impl Network {
         // gateways ask (D594).
         self.levels[d].the_end = self.dim_is(d, "the_end")
         self.levels[d].portals_closed = self.dim_is(d, "the_nether") and not self.world.nether_portals
+        // Inactive empty non-overworld dimension fast path: when no tickets keep it active,
+        // `empty_time >= EMPTY_TICKS`, no chunks are ticking, and no entities or players are in it,
+        // skip rebuilding `TickPlace`, loot/map loans, and empty chunk ticks while still running
+        // ticket/entity-chunk/unload maintenance so any new ticket or arrival wakes it immediately.
+        var dim_empty_entities = true
+        if d < self.entities.len() {
+            if let es_chk = self.entities[d] {
+                if es_chk.list.len() > 0 {
+                    dim_empty_entities = false
+                }
+            }
+        }
+        var dim_has_players = false
+        for slot in 0..self.connections.len() {
+            if let c = self.connections[slot] {
+                if in_world(c) and c.player.dim == d {
+                    dim_has_players = true
+                    break
+                }
+            }
+        }
+        let dim_inactive_empty = d > 0 and self.levels[d].empty_time >= EMPTY_TICKS and not self.levels[d].dm.tickets.keeps_dimension_active() and self.levels[d].dm.entity_ticking_chunk_count() == 0 and dim_empty_entities and not dim_has_players
         // What the level's block ticks read of it this tick, random and scheduled (D338, D339).
-        self.levels[d].place = self.tick_place(d)
-        if d < self.entities.len() and self.levels[d].shared_env() != none and self.levels[d].carts_unpacked.is_empty() {
-            if let es = mut self.entities[d] {
-                es.list.place_dirty = false
+        if not dim_inactive_empty {
+            self.levels[d].place = self.tick_place(d)
+            if d < self.entities.len() and self.levels[d].shared_env() != none and self.levels[d].carts_unpacked.is_empty() {
+                if let es = mut self.entities[d] {
+                    es.list.place_dirty = false
+                }
             }
         }
         // The block ticks due, then the fluid ticks, as `ServerLevel.tick` runs them once the
@@ -12894,7 +12919,7 @@ impl Network {
         // What stopped being full in that run stops being tracked there and then, before the
         // chunks tick and the chunk map's tick sends what changed (CAL-934).
         self.entity_drops(d)
-        if runs {
+        if runs and not dim_inactive_empty {
             self.lend_loot(d)
             let ch_watery = self.cached_watery_biomes()
             self.maps_to(d, ch_watery)
@@ -13013,7 +13038,11 @@ impl Network {
             }
             // Each spawner in its place among them, with what the hoppers did put back first and
             // given them again after (CAL-413).
-            self.lend_loot(d)
+            if self.levels[d].loot_loan == none {
+                self.lend_loot(d)
+            } else {
+                self.relend_world()
+            }
             // The world's maps, for a container's loot a hopper unpacks (CAL-899).
             let be_watery = self.cached_watery_biomes()
             self.maps_to(d, be_watery)
@@ -19030,25 +19059,27 @@ impl Network {
         }
         if d < self.entities.len() {
             if let es = self.entities[d] {
-                // The entities a player's behind, `tryGetPlayer`, as what makes game events, so a
-                // shrieker hears a sensor's clicking they made (CAL-710).
-                var steering = List<Follower>()
-                if es.list.players_ride() {
-                    if let lf = self.living_facts {
-                        if let shared = self.levels[d].shared_env() {
-                            steering = self.followers(d, lf, shared.value.facts)
+                if es.list.len() > 0 {
+                    // The entities a player's behind, `tryGetPlayer`, as what makes game events, so a
+                    // shrieker hears a sensor's clicking they made (CAL-710).
+                    var steering = List<Follower>()
+                    if es.list.players_ride() {
+                        if let lf = self.living_facts {
+                            if let shared = self.levels[d].shared_env() {
+                                steering = self.followers(d, lf, shared.value.facts)
+                            }
                         }
                     }
-                }
-                for s in es.list.responsible_sources(steering, online) {
-                    sources.push(s)
-                }
-                arrows = es.list.arrow_places()
-                touchers = es.list.touchers()
-                carts = es.list.cart_boxes()
-                sitting_cats = es.list.sitting_cats()
-                if let shared = self.levels[d].shared_env() {
-                    cart_outputs = es.list.cart_outputs(shared.value.facts)
+                    for s in es.list.responsible_sources(steering, online) {
+                        sources.push(s)
+                    }
+                    arrows = es.list.arrow_places()
+                    touchers = es.list.touchers()
+                    carts = es.list.cart_boxes()
+                    sitting_cats = es.list.sitting_cats()
+                    if let shared = self.levels[d].shared_env() {
+                        cart_outputs = es.list.cart_outputs(shared.value.facts)
+                    }
                 }
             }
         }
@@ -22270,6 +22301,9 @@ impl Network {
         if d >= self.entities.len() or self.entities[d] == none {
             return
         }
+        if self.entities[d]!.list.len() == 0 {
+            return
+        }
         self.ahead_passes += 1
         let on = self.paths_ahead ?? (self.paths_ahead_env and unsafe { workers() } > 1)
         let ready = on and self.tick_rate.runs and self.movement != none and self.living_facts != none
@@ -22301,9 +22335,16 @@ impl Network {
             }
         }
         if not searches.is_empty() {
-            parallel for s in mut searches {
-                let ask = s.ask.take()!
-                s.found = find_ahead(lf.paths, self.movement!, f, self.levels[d], ask, at)
+            if searches.len() <= 1 {
+                for s in mut searches {
+                    let ask = s.ask.take()!
+                    s.found = find_ahead(lf.paths, self.movement!, f, self.levels[d], ask, at)
+                }
+            } else {
+                parallel for s in mut searches {
+                    let ask = s.ask.take()!
+                    s.found = find_ahead(lf.paths, self.movement!, f, self.levels[d], ask, at)
+                }
             }
         }
         self.levels[d].set_reads_aside(false)
@@ -72015,10 +72056,14 @@ impl Network {
                 effective.pos = BlockPos { x: x, y: y, z: z }
             }
         }
+        let changed = self.respawn_told_levels != self.levels.len() or effective.dimension != self.effective_respawn.dimension or effective.pos.x != self.effective_respawn.pos.x or effective.pos.y != self.effective_respawn.pos.y or effective.pos.z != self.effective_respawn.pos.z or effective.yaw != self.effective_respawn.yaw or effective.pitch != self.effective_respawn.pitch
         self.effective_respawn = effective
         // And the levels told where it leads their end portals (CAL-687).
-        for l in 0..self.levels.len() {
-            self.end_within_told(l)
+        if changed {
+            for l in 0..self.levels.len() {
+                self.end_within_told(l)
+            }
+            self.respawn_told_levels = self.levels.len()
         }
     }
 
