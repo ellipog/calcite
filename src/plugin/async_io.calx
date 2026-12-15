@@ -462,6 +462,7 @@ impl Task for Worker {
 // anything but its commands, so a collect is answered at once.
 struct Driver {
     commands: Receiver<Command>
+    trust: List<String>
 }
 
 // WebSocket.close waits for the peer. Transfer sole ownership to a closer so
@@ -518,13 +519,15 @@ struct DriverState {
     job_results: Receiver<(u64, List<u8>)>?
     jobs_out: usize
     wanted: Set<u64> = Set<u64>()
+    // The roots HTTPS requests trust in place of the system's, empty for the system's.
+    trust: List<String>
 }
 
 impl Task for Driver {
     fn run(own self) {
         thread_name("Plugin IO")
         var me = self
-        var s = DriverState { live: SortedMap<u64, Live>(), resolved: Receiver<(u64, Ip?)>(), closing: Map<u64, Thread>(), closed: Receiver<u64>(), net: none, conns: Map<u32, u64>(), done: [], jobs: none, job_results: none, jobs_out: 0 }
+        var s = DriverState { live: SortedMap<u64, Live>(), resolved: Receiver<(u64, Ip?)>(), closing: Map<u64, Thread>(), closed: Receiver<u64>(), net: none, conns: Map<u32, u64>(), done: [], jobs: none, job_results: none, jobs_out: 0, trust: me.trust.copy() }
         loop {
             let busy = not s.live.is_empty() or s.jobs_out > 0 or not s.closing.is_empty() or not s.lookups.is_empty()
             let next = if busy { unsafe { me.commands.wait_for(POLL_NS) } } else { me.commands.wait() }
@@ -578,7 +581,7 @@ impl DriverState {
                     return
                 }
                 self.requests += 1
-                self.live.insert(h, Live.Http(request(ask.method, ask.url, ask.headers, ask.body, HTTP_TIMEOUT_MS, MAX_BYTES), false))
+                self.live.insert(h, Live.Http(request(ask.method, ask.url, ask.headers, ask.body, HTTP_TIMEOUT_MS, MAX_BYTES, trust: self.trust.copy()), false))
             },
             Command.Work(h, job) => {
                 self.wanted.insert(h)
@@ -1158,6 +1161,8 @@ pub struct AsyncIo {
     held: List<(u64, Submission)> = []
     // One budget per plugin, shared by guarded calls, regions and the held list.
     deferred: Map<String, (usize, usize)> = Map<String, (usize, usize)>()
+    // Tests only: the roots the driver's HTTPS requests trust in place of the system's.
+    trust: List<String> = []
 }
 
 impl AsyncIo {
@@ -1165,6 +1170,16 @@ impl AsyncIo {
     /// nothing outside: results come from the input log.
     pub fn new(plugins: own String, replays: bool) -> AsyncIo {
         return AsyncIo { plugins: plugins, ops: SortedMap<u64, Op>(), count: 0, replays: replays, to: none, finished: [] }
+    }
+
+    /// Tests only: HTTPS requests trust the PEM certificates in `roots` in place of the system's,
+    /// so a test can reach a local server with a certificate of its own. Set before the first
+    /// operation, which starts the driver.
+    pub fn set_trust_for_test(mut self, roots: own List<String>) {
+        if self.to != none {
+            panic("set_trust_for_test after the driver started")
+        }
+        self.trust = roots
     }
 
     /// How many operations are in flight or holding a result.
@@ -1250,7 +1265,7 @@ impl AsyncIo {
         if self.to == none {
             let commands = Receiver<Command>()
             self.to = some(commands.sender())
-            _ = unsafe { Thread.spawn(Driver { commands: commands }) }
+            _ = unsafe { Thread.spawn(Driver { commands: commands, trust: self.trust.copy() }) }
         }
         if let t = mut self.to {
             t.send(c)

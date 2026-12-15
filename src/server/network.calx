@@ -936,6 +936,16 @@ struct Projected {
     stop: DryStop? = none
 }
 
+// What each entity thread's log is told (CAL-1945, CAL-1976): to let go of its records taken
+// before the base of the full save numbered as given; to write a repeat of one of its records of
+// the tick given or before again, not leave it out; or that the full save numbered as given has
+// handed over its writes.
+enum LogTell {
+    Prune(u64)
+    Repeat(u64)
+    Base(u64)
+}
+
 /// What stopped a dry run (CAL-1685): something it would have done that it can't undo.
 pub enum DryStop {
     /// A plugin's command, which calls into its guest.
@@ -4794,16 +4804,14 @@ pub struct Network {
     journal_stage_started: u64? = none
     // The autosave whose chunks the chunk and entity threads are to be asked about at the next
     // batch, and once asked, its tick and their answers to come; and whether a clean stop's to
-    // remove the journal once everything's written (CAL-1040).
-    journal_probe_due: u64? = none
-    journal_probes: (u64, List<Receiver<bool>>)? = none
-    // Whether the game's time stood at the asked autosave's tick on a tick after they were
-    // asked, as `/tick freeze` holds it, so a write handed after them may be of that tick too
-    // (CAL-1945).
-    journal_probes_stood: bool = false
-    // The tick the entity threads' logs are to let go of the records of, and the saver's reply
-    // to come saying whether its journal let go of its own (CAL-1945).
-    journal_prune_logs: (u64, Receiver<bool>)? = none
+    // remove the journal once everything's written (CAL-1040). Each with the save's number among
+    // the saver's bases, `Saving.bases` (CAL-1976).
+    journal_probe_due: (u64, u64)? = none
+    journal_probes: (u64, u64, List<Receiver<bool>>)? = none
+    // The tick and number of the full save whose base the entity threads' logs are to let go of
+    // the records taken before (CAL-1976), and the saver's reply to come saying whether its
+    // journal let go of its own (CAL-1945).
+    journal_prune_logs: (u64, u64, Receiver<bool>)? = none
     journal_clean_due: bool = false
     // The stores whose last flush failed as the server stopped, by their folder and dimension,
     // which lost what they were handed: the stop keeps the journal for them (CAL-1882).
@@ -9824,6 +9832,10 @@ impl Network {
             if let held = es.jobs.take() {
                 var jobs = held
                 jobs.journal(s.copy(), "{self.dim_folder(d)}/entities")
+                // The full saves the saver's been handed so far, which a thread started since
+                // wasn't told of: its writes from here are marked as after the last's base, as the
+                // saver's records are (CAL-1976).
+                jobs.base(saving.bases())
                 let eg = jobs.gate()
                 saving.entity_gate(eg)
                 es.jobs = some(jobs)
@@ -10031,13 +10043,6 @@ impl Network {
             return
         }
         self.prune_entity_logs()
-        // A tick after the probes were asked, at the end of theirs, whose game time is still
-        // theirs: what it handed the threads is of their tick but after them (CAL-1945).
-        if let (at, _) = self.journal_probes {
-            if u64.wrap(self.world.game_time) <= at {
-                self.journal_probes_stood = true
-            }
-        }
         if self.journal_in > 0 {
             self.journal_in -= 1
             if self.journal_in > 0 {
@@ -10150,7 +10155,7 @@ impl Network {
         // it, the chunk and entity threads asked to say once they've written what it handed them
         // after durability arrives, so the journal can let go of its chunks of then without
         // bypassing ChunkGate or EntityGate (CAL-1040, CAL-1761, CAL-1975).
-        if let at = self.journal_probe_ready() {
+        if let (at, gen) = self.journal_probe_ready() {
             let min_probe = at + 1
             let probe_tick = if tick > min_probe { tick } else { min_probe }
             var probes = List<Receiver<bool>>()
@@ -10184,8 +10189,7 @@ impl Network {
                 }
                 self.put_entities(d, es)
             }
-            self.journal_probes = some((at, probes))
-            self.journal_probes_stood = false
+            self.journal_probes = some((at, gen, probes))
         }
     }
 
@@ -10226,14 +10230,15 @@ impl Network {
     // The tick of the full save whose chunks the chunk and entity threads are to be asked about,
     // taken, once every level's light has handed the chunk savers what that save gave it to light
     // first; none till then. Asked sooner, the chunk thread would answer for a queue without
-    // them, and the journal let go of their records on it (CAL-1975).
-    fn journal_probe_ready(mut self) -> u64? {
+    // them, and the journal let go of their records on it (CAL-1975). With the save's number
+    // among the saver's bases (CAL-1976).
+    fn journal_probe_ready(mut self) -> (u64, u64)? {
         if self.journal_probe_due == none {
             return none
         }
         // Answers a full save kept, not all in when it came, are taken by the next before this
         // save's are asked: one set waits at a time (CAL-2100).
-        if let (_, _) = self.journal_probes {
+        if let (_, _, _) = self.journal_probes {
             return none
         }
         for d in self.all_levels() {
@@ -10422,10 +10427,14 @@ impl Network {
         }
         var saving = self.saving.take() else return
         saving.base()
+        // The entity threads' logs told of it too, after the writes it handed them and before any
+        // handed after it, so a write's marked with the same full save a snapshot the saver took
+        // then is (CAL-1976).
+        self.tell_entity_logs(LogTell.Base(saving.bases()))
         // The chunks' records of the full save before let go of, where the chunk and entity
         // threads have said they've written it, and no level is kept from saving (CAL-1040).
         if let held = self.journal_probes.take() {
-            let (asked, waiting) = held
+            let (asked, gen, waiting) = held
             // Each answer read, and put back to be read again where they're kept.
             var probes = List<Receiver<bool>>()
             var missing = false
@@ -10454,29 +10463,25 @@ impl Network {
             // each answers only once the batch it was asked at is on the disk (CAL-1761), and
             // full saves closer together than that would each drop the last's, and the journal
             // would hold its chunks' records for as long as they came so (CAL-2100). Only once
-            // the game's time has gone on past `asked`: at a save while it stands there, what
-            // this save hands the threads is of that tick but after them, which the full save
-            // that took them would let go of, and one asked at that tick waits for the next,
-            // which a frozen game doesn't reach. Those are dropped and this save's asked, as
-            // before.
+            // the game's time has gone on past `asked`: one asked at a tick the game's time
+            // stands at waits for the next, which a frozen game doesn't reach. Those are dropped
+            // and this save's asked, as before.
             if missing and not refused and u64.wrap(self.world.game_time) > asked {
-                self.journal_probes = some((asked, probes))
+                self.journal_probes = some((asked, gen, probes))
                 self.saving = some(saving)
                 self.journal_probe_due_at_save()
                 return
             }
-            // What the threads' answers cover: each write handed them before they were asked, at
-            // the end of the tick `asked`, which is each of that tick and before, as a write is
-            // stamped with the tick it's handed on, unless the game's time stood at that tick on
-            // a tick after, or stands there now, as `/tick freeze` holds it: then a write of that
-            // tick may have come after them, and only those of the ticks before it are let go of,
-            // here and once the saver's said it has (CAL-1945).
-            let still = self.journal_probes_stood or u64.wrap(self.world.game_time) <= asked
-            self.journal_probes_stood = false
-            let at = if still and asked > 0 { asked - 1 } else { asked }
+            // What the threads' answers cover: each write handed them before they were asked, at a
+            // batch once light's handed on what the full save of the tick `asked` gave it
+            // (CAL-1975), so each handed before that save's base, numbered `gen`, whatever its
+            // tick. Those records, taken before it, are let go of, here and once the saver's said
+            // it has, and none taken after it: one of `asked` can be, at a batch between ticks, as
+            // a console command, a management call or a player leaving takes one, or at a tick
+            // while `/tick freeze` holds the game's time there (CAL-1945, CAL-1976).
             // One that answered it couldn't make them durable, an instance whose flush failed, or
             // hasn't answered, keeps the journal, and this save's are asked about (CAL-1877).
-            var all = (not still or asked > 0) and not refused and not missing
+            var all = not refused and not missing
             for d in self.all_levels() {
                 if self.levels[d].no_save {
                     all = false
@@ -10487,11 +10492,13 @@ impl Network {
                 // of it holds what it let go of (CAL-1945, D2322): a log's write of a chunk can be
                 // newer than the saver's snapshot of it, which a recovery reading the snapshot
                 // without the write would put back. Till then, from here, each log writes a
-                // repeat of a record of `at` or before again, as it would with that record let
-                // go of, so the repeat's tick is never behind a snapshot taken since.
-                self.tell_entity_logs(at, false)
-                if let reply = saving.prune(at) {
-                    self.journal_prune_logs = some((at, reply))
+                // repeat of a record of `asked` or before again, as it would with that record let
+                // go of, so the repeat's tick is never behind a snapshot taken since. Neither
+                // journal leaves a record out as the same as one taken before its last base
+                // anyway, which covers it (CAL-1976).
+                self.tell_entity_logs(LogTell.Repeat(asked))
+                if let reply = saving.prune(gen) {
+                    self.journal_prune_logs = some((asked, gen, reply))
                 }
             }
         }
@@ -10504,7 +10511,11 @@ impl Network {
     // each is asked about in turn however far behind light runs (CAL-1975).
     fn journal_probe_due_at_save(mut self) {
         if self.journal_probe_due == none {
-            self.journal_probe_due = some(u64.wrap(self.world.game_time))
+            let gen = match self.saving {
+                some(s) => s.bases(),
+                none => 0,
+            }
+            self.journal_probe_due = some((u64.wrap(self.world.game_time), gen))
             for d in self.all_levels() {
                 self.levels[d].mark_journal_light_target()
             }
@@ -10517,22 +10528,21 @@ impl Network {
     // restart's seal or the journal opened again drops what's waited for.
     fn prune_entity_logs(mut self) {
         let held = self.journal_prune_logs.take() else return
-        let (at, reply) = held
+        let (asked, gen, reply) = held
         var r = reply
         match r.next() {
             none => {
-                self.journal_prune_logs = some((at, r))
+                self.journal_prune_logs = some((asked, gen, r))
                 return
             },
             some(false) => return,
             some(true) => {},
         }
-        self.tell_entity_logs(at, true)
+        self.tell_entity_logs(LogTell.Prune(gen))
     }
 
-    // Each entity thread's log told to let go of its records of `at` and before, with `prune`, or
-    // else to write a repeat of one of them again (CAL-1945).
-    fn tell_entity_logs(mut self, at: u64, prune: bool) {
+    // Each entity thread's log told what `tell` says (CAL-1945, CAL-1976).
+    fn tell_entity_logs(mut self, tell: LogTell) {
         for d in 0..self.entities.len() {
             if self.entities[d] == none {
                 continue
@@ -10540,10 +10550,10 @@ impl Network {
             var es = self.take_entities(d)
             if let j = es.jobs.take() {
                 var jobs = j
-                if prune {
-                    jobs.prune(at)
-                } else {
-                    jobs.repeat_through(at)
+                match tell {
+                    LogTell.Prune(gen) => jobs.prune(gen),
+                    LogTell.Repeat(tick) => jobs.repeat_through(tick),
+                    LogTell.Base(gen) => jobs.base(gen),
                 }
                 es.jobs = some(jobs)
             }
@@ -10551,11 +10561,12 @@ impl Network {
         }
     }
 
-    /// The tick whose records the entity threads' logs wait to let go of till the saver says its
-    /// journal has, none where they wait for nothing: for tests (CAL-1945).
+    /// The tick of the full save whose base the entity threads' logs wait to let go of the records
+    /// taken before till the saver says its journal has, none where they wait for nothing: for
+    /// tests (CAL-1945, CAL-1976).
     pub fn journal_logs_waiting(self) -> u64? {
-        if let (at, _) = self.journal_prune_logs {
-            return some(at)
+        if let (asked, _, _) = self.journal_prune_logs {
+            return some(asked)
         }
         return none
     }
@@ -10566,7 +10577,7 @@ impl Network {
     /// last full save took their answers.
     pub fn journal_probes_left(mut self) -> (u64, usize)? {
         let held = self.journal_probes.take() else return none
-        let (at, probes) = held
+        let (at, gen, probes) = held
         var kept = List<Receiver<bool>>()
         var n = 0usize
         var all = probes
@@ -10585,7 +10596,7 @@ impl Network {
                 },
             }
         }
-        self.journal_probes = some((at, kept))
+        self.journal_probes = some((at, gen, kept))
         return some((at, n))
     }
 
