@@ -1,34 +1,27 @@
 'use client';
 
 // A listing's screenshots: a swipeable strip with thumbnails, each one opening a larger view that
-// the arrow keys step through, and its video behind a button.
+// the arrow keys step through.
 
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { fill } from '@/lib/i18n/store-en';
 import type { Project } from '@/lib/store/catalogue';
-import { mediaUrl } from '@/lib/store/media';
 import { useStore } from './context';
 import { Icon } from './icons';
-import { layer, Player, shut } from './player';
 
 const motion = (): ScrollBehavior => (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth');
 
-export function VideoButton({ project }: { project: Project }) {
-	const { d } = useStore();
-	const [open, setOpen] = useState(false);
-	const trailer = project.listing.trailer;
-	if (!trailer) return null;
-	return (
-		<>
-			<button type="button" className="play" aria-label={fill(d.gallery.play, { name: project.name })} onClick={() => setOpen(true)}>
-				<Icon name="play" size={16} />
-				{d.gallery.video}
-			</button>
-			{open && <Player name={project.name} src={mediaUrl(trailer)} onClose={() => setOpen(false)} />}
-		</>
-	);
-}
+/** The element dialogs mount in, so the store's styles reach them. */
+const layer = () => document.querySelector<HTMLElement>('.store') ?? document.body;
+
+/**
+ * Runs a dialog's close handler only when it is really shut. Strict Mode mounts effects twice, so
+ * the first cleanup's close event can arrive after the second mount has opened the dialog again.
+ */
+const shut = (dialog: HTMLDialogElement, then: () => void) => {
+	if (!dialog.open) then();
+};
 
 function Viewer({ project, start, onClose }: { project: Project; start: number; onClose: (at: number) => void }) {
 	const { d } = useStore();
@@ -56,7 +49,7 @@ function Viewer({ project, start, onClose }: { project: Project; start: number; 
 			}}
 		>
 			{/* eslint-disable-next-line @next/next/no-img-element */}
-			<img alt={shot.alt} src={mediaUrl(shot.media)} />
+			<img alt={shot.alt} src={shot.url} />
 			<footer>
 				<button type="button" className="btn" onClick={() => setI(wrap(i - 1))}>
 					{d.gallery.prev}
@@ -83,7 +76,7 @@ export function Gallery({ project }: { project: Project }) {
 	const strip = useRef<HTMLDivElement>(null);
 	const [current, setCurrent] = useState(0);
 	const [zoom, setZoom] = useState<number | null>(null);
-	if (!shots.length) return <VideoButton project={project} />;
+	if (!shots.length) return null;
 	const show = (n: number) => {
 		const el = track.current;
 		if (!el) return;
@@ -101,13 +94,12 @@ export function Gallery({ project }: { project: Project }) {
 		<div className="shots" aria-label={fill(d.gallery.label, { name: project.name })}>
 			<div className="frames" ref={track} onScroll={onScroll}>
 				{shots.map((s, i) => (
-					<button key={s.media.sha256} type="button" aria-label={fill(d.gallery.enlarge, { n: i + 1 })} onClick={() => setZoom(i)}>
+					<button key={s.url} type="button" aria-label={fill(d.gallery.enlarge, { n: i + 1 })} onClick={() => setZoom(i)}>
 						{/* eslint-disable-next-line @next/next/no-img-element */}
-						<img loading={i ? 'lazy' : undefined} src={mediaUrl(s.media)} alt={s.alt} />
+						<img loading={i ? 'lazy' : undefined} src={s.url} alt={s.alt} />
 					</button>
 				))}
 			</div>
-			<VideoButton project={project} />
 			{shots.length > 1 && (
 				<>
 					<span className="frame-count">
@@ -119,9 +111,9 @@ export function Gallery({ project }: { project: Project }) {
 						</button>
 						<div ref={strip}>
 							{shots.map((s, i) => (
-								<button key={s.media.sha256} type="button" data-frame aria-label={fill(d.gallery.shot, { n: i + 1 })} aria-pressed={i === current} onClick={() => show(i)}>
+								<button key={s.url} type="button" data-frame aria-label={fill(d.gallery.shot, { n: i + 1 })} aria-pressed={i === current} onClick={() => show(i)}>
 									{/* eslint-disable-next-line @next/next/no-img-element */}
-									<img loading="lazy" src={mediaUrl(s.media)} alt="" />
+									<img loading="lazy" src={s.url} alt="" />
 								</button>
 							))}
 						</div>

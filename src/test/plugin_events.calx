@@ -16,7 +16,7 @@ import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.net_hooks.{packet_bytes}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
-import protocol.chat.{ServerboundChatCommand}
+import protocol.chat.{ClientboundPlayerChat, FilterMask, LastSeenUpdate, ServerboundChat, ServerboundChatCommand}
 import protocol.common.{ClientboundTransfer, ServerboundCustomPayload}
 import protocol.frame.{FrameReader, frame}
 import protocol.handshake.{ClientIntent, ClientIntention}
@@ -928,6 +928,32 @@ pub fn fake(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> 
     return match faked(ctx, src, x, y, z, state) {
         ok(s) => Text.plain(s),
         err(e) => Text.plain("error {e.code}"),
+    }
+}
+"#
+
+const CHAT_WATCH: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, str_field, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "chatwatch")
+pub struct ChatWatch { chat: Chat }
+
+@on("player_chat")
+pub fn chat(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    let ok(some(message)) = str_field(e.fields, ["message"]) else return
+    if message == "block" {
+        try Event.cancel(ctx, true)
+    } else if message == "mask this" {
+        var fields = LinkedMap<String, Tag>()
+        fields.insert(String("type"), Tag.String(String("partially_filtered")))
+        fields.insert(String("mask"), Tag.LongArray([15i64]))
+        try ctx.event_set_field("filter_mask", to_bytes(Tag.Compound(fields)))
+    } else {
+        try ctx.log(LOG_LEVEL_INFO, "speaker {p.raw}")
     }
 }
 "#
@@ -2383,6 +2409,93 @@ fn bodies(rig: mut Rig, c: usize, id: i32) -> List<List<u8>> {
     return out
 }
 
+fn say(rig: mut Rig, c: usize, message: own String) {
+    rig.send(c, packet(ServerboundChat { message: message, time_stamp: 42, salt: 7, signature: none, last_seen: LastSeenUpdate.empty() }, State.Play))
+}
+
+fn chat_watch(dir: String) {
+    let plugins = join(dir.copy(), "plugins")
+    let wasm = is_file(join(plugins.copy(), "chatwatch.wasm"))
+    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["chatwatch"] }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: variable("CI") != none }) }
+    var host = PluginHost.start(settings, [])
+    let startup = host.take_notices()
+    let runtime = if wasm { "wasm" } else { "native" }
+    assert(host.load_order == [String("chatwatch")] and host.plugins[0].runtime == runtime, "{runtime}: {startup}")
+    let net = Net.new()!
+    var server = open_server_on(load_vanilla_data(), Link.live(net), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let sam = rig.join("Sam")
+    let alex = rig.join("Alex")
+    let id = ClientboundPlayerChat.id(State.Play)
+    for c in [sam, alex] { rig.clients[c].play_bytes = some([]) }
+    rig.tick()
+    say(mut rig, sam, "block")
+    rig.tick()
+    assert(bodies(mut rig, sam, id).is_empty() and bodies(mut rig, alex, id).is_empty())
+    say(mut rig, sam, "mask this")
+    rig.tick()
+    let sent = bodies(mut rig, sam, id)
+    let got = bodies(mut rig, alex, id)
+    assert(sent.len() == 1 and got.len() == 1, "sender and recipient should each get one chat")
+    var a = Reader.new(sent[0].copy())
+    var b = Reader.new(got[0].copy())
+    let sender = ClientboundPlayerChat.read(mut a)!
+    let recipient = ClientboundPlayerChat.read(mut b)!
+    assert(sender.filter_mask == FilterMask.PassThrough and recipient.filter_mask == FilterMask.PartiallyFiltered([15]))
+    assert(sender.body.content == "mask this" and sender.body.salt == 0)
+    assert(recipient.body == sender.body and recipient.signature == sender.signature and recipient.unsigned_content == none)
+    say(mut rig, sam, "ordinary")
+    rig.tick()
+    assert(bodies(mut rig, sam, id).len() == 1 and bodies(mut rig, alex, id).len() == 1)
+    var raw = 0u64
+    if let d = mut rig.server.driver.value {
+        for notice in d.host.take_notices() {
+            if let Notice.Log(_, _, line) = notice {
+                if line.starts_with("speaker ") { raw = u64.parse(line[8..].copy())! }
+            }
+        }
+        assert(raw != 0)
+        let i = d.host.find(String("chatwatch"))!
+        let ms = u64.wrap(d.host.plugins[i].guard.budgets.tick_ms)
+        assert(d.host.plugins[i].guard.left_ns(Budget.Tick) == ms * 1000000, "chat spent tick budget")
+        assert(client_call(mut d.host.plugins[i].guard, raw, ms * 750000) != none)
+    } else {
+        panic("chatwatch host missing")
+    }
+    say(mut rig, sam, "over budget")
+    assert(bodies(mut rig, sam, id).is_empty() and bodies(mut rig, alex, id).is_empty(), "an unchecked chat escaped")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn chat_watches(prebuilt: String?, publish: String?) {
+    for wasm in [false, true] {
+        let key = if wasm { "chatwatch-wasm" } else { "chatwatch-native" }
+        if wasm and prebuilt == none and ((variable("CALCITE_WASMTIME") == none and variable("CI") == none) or which("wasm-ld") == none) { continue }
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root.copy(), key), plugins.copy())!
+        } else {
+            let calx = variable("CALX") ?? which("calx") else panic("plugin event fixtures require calx")
+            make_dir_all(plugins.copy())!
+            copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+            build(dir.copy(), calx, "chatwatch", CHAT_WATCH, "", wasm)
+        }
+        if let root = publish {
+            copy_dir_all(plugins, join(root.copy(), key))!
+            remove_dir_all(dir)!
+        } else {
+            run_child("plugin_events", "CALCITE_EVENT_CHAT_DIR", dir)
+            println("{key} ok")
+        }
+    }
+}
+
 // What the crier logs for the completion of `command` the client at `c` asks for, two ticks on,
 // so what it sent has gone out as the second started.
 fn cry(rig: mut Rig, c: usize, command: own String) -> String {
@@ -3045,6 +3158,10 @@ fn gates(prebuilt: String?, publish: String?) {
 }
 
 pub fn main() {
+    if let dir = variable("CALCITE_EVENT_CHAT_DIR") {
+        chat_watch(dir)
+        return
+    }
     if let dir = variable("CALCITE_EVENT_NATIVE_DIR") {
         exercise(dir)
         return
@@ -3158,5 +3275,6 @@ pub fn main() {
     criers(prebuilt.copy(), publish.copy())
     censors(prebuilt.copy(), publish.copy())
     heralds(prebuilt.copy(), publish.copy())
+    chat_watches(prebuilt.copy(), publish.copy())
     println("ok")
 }

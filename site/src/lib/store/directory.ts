@@ -65,6 +65,13 @@ export interface Entry {
 	free: true;
 	approval: { decision: 'manually_approved'; id: string; version: string; sha256: string; size: number };
 	name: string;
+	summary: string;
+	category: string;
+	tags?: string[];
+	license?: string;
+	links?: { homepage?: string; source?: string; issues?: string };
+	/** The release's notes. */
+	notes?: string;
 	submission: 'manual' | 'byo_ci';
 	provenance_badge?: 'Verified CI Build';
 	api_version: string;
@@ -83,12 +90,6 @@ export interface DirectoryIndex {
 	releases: { order: number; entry: Entry }[];
 	withdrawn: { order: number; id: string; version: string; sha256: string }[];
 	signature: Signature;
-}
-
-/** One published release of a project, newest publication first within its project. */
-export interface Release {
-	order: number;
-	entry: Entry;
 }
 
 // Strongest isolation first. A listing shows the weakest badge any of its builds carries.
@@ -129,19 +130,3 @@ export function loadedBadges(entry: Entry): Badge[] {
 }
 
 export const mcVersions = (entry: Entry) => [...new Set(entry.compatibility.map((c) => c.mc_version))];
-
-/** Every project's published releases that aren't withdrawn, newest publication first, keyed by
- *  approval ID. */
-export function projects(index: DirectoryIndex): Map<string, Release[]> {
-	const gone = new Set(index.withdrawn.map((w) => `${w.id}@${w.version}@${w.sha256}`));
-	const out = new Map<string, Release[]>();
-	for (const r of [...index.releases].sort((a, b) => b.order - a.order)) {
-		const a = r.entry.approval;
-		if (gone.has(`${a.id}@${a.version}@${a.sha256}`)) continue;
-		const id = r.entry.approval.id;
-		const list = out.get(id);
-		if (list) list.push(r);
-		else out.set(id, [r]);
-	}
-	return out;
-}

@@ -1,0 +1,317 @@
+// The creator pages' side of the directory service (CAL-1931): a publisher's own uploads and
+// listing media, and what the pages work out from them. A listing's text is the [directory] table
+// of plugin.toml in each bundle (CAL-1927), so a draft listing stays in this browser until its
+// table goes into a bundle. Everything a publisher or the server wrote stays text.
+
+import { api, type ReviewState, type Route } from './admin';
+import type { Entry } from './directory';
+import { DESCRIPTION_MAX, SUMMARY_MAX, TAG, TAGS_MAX } from './listing';
+import { httpsUrl, imageSrc } from './safe';
+
+/** One of the signed-in publisher's uploads, as GET /api/v1/uploads sends it. */
+export interface Upload {
+	id: string;
+	version: string;
+	sha256: string;
+	state: ReviewState;
+	feedback: string | null;
+	size: number;
+	route: Route;
+	/** The draft index entry, unsigned until approval. */
+	entry: Omit<Entry, 'signature'>;
+	staged_at: number;
+	decided_at: number | null;
+	published_at: number | null;
+	revoked_at: number | null;
+}
+
+/** What POST /api/v1/uploads answers: the upload staged for review. */
+export interface Staged {
+	id: string;
+	version: string;
+	sha256: string;
+	state: ReviewState;
+}
+
+const enc = encodeURIComponent;
+
+/** Every upload of the signed-in publisher, following the pages to the end. */
+export async function uploads(): Promise<Upload[]> {
+	const out: Upload[] = [];
+	let after: string | null = '';
+	for (let page = 0; after !== null && page < 100; page++) {
+		const q: string = after ? `?after=${enc(after)}&limit=100` : '?limit=100';
+		const r: { uploads: Upload[]; next: string | null } = await api('GET', `/uploads${q}`);
+		out.push(...r.uploads);
+		after = r.next;
+	}
+	return out;
+}
+
+export const uploadBundle = (token: string, file: Blob) => api<{ upload: Staged }>('POST', '/uploads', token, file).then((r) => r.upload);
+
+export type MediaKind = 'icon' | 'gallery';
+export type MediaState = 'pending' | 'approved' | 'rejected';
+
+/** A listing's media file, as GET /api/v1/ids/<id>/media sends it to the ID's owner. */
+export interface MediaItem {
+	id: string;
+	sha256: string;
+	kind: MediaKind;
+	type: string;
+	width: number;
+	height: number;
+	size: number;
+	alt: string;
+	position: number;
+	state: MediaState;
+	reason: string | null;
+	/** Where it's served: the public file once approved, a private preview while pending. */
+	url: string | null;
+}
+
+/** The most gallery images a listing has, and the longest alt text, in characters. */
+export const GALLERY_IMAGES = 8;
+export const ALT_MAX = 200;
+export const MEDIA_TYPES = 'image/png,image/jpeg';
+
+export const mediaOf = (id: string) => api<{ id: string; media: MediaItem[] }>('GET', `/ids/${enc(id)}/media`).then((r) => r.media);
+export const uploadMedia = (token: string, id: string, kind: MediaKind, alt: string, file: Blob) =>
+	api<{ media: MediaItem }>('POST', `/ids/${enc(id)}/media?kind=${kind}&alt=${enc(alt)}`, token, file).then((r) => r.media);
+export const orderGallery = (token: string, id: string, gallery: string[]) => api<{ changed: true }>('PUT', `/ids/${enc(id)}/media`, token, { gallery });
+export const removeMedia = (token: string, id: string, sha256: string) => api<{ changed: true }>('DELETE', `/ids/${enc(id)}/media/${enc(sha256)}`, token);
+
+/** A media address the service gave, as an <img> may load it. */
+export const mediaSrc = imageSrc;
+
+/** The gallery in its order, without what was rejected. */
+export function galleryOf(media: MediaItem[]): MediaItem[] {
+	return media.filter((m) => m.kind === 'gallery' && m.state !== 'rejected').sort((a, b) => a.position - b.position);
+}
+
+/** The icon a listing shows next: a pending one over the approved one it replaces. */
+export function iconOf(media: MediaItem[]): MediaItem | null {
+	const icons = media.filter((m) => m.kind === 'icon');
+	return icons.find((m) => m.state === 'pending') ?? icons.find((m) => m.state === 'approved') ?? null;
+}
+
+/** The gallery's SHA-256s with the one at `from` moved by `by` places. */
+export function moved(gallery: MediaItem[], from: number, by: -1 | 1): string[] {
+	const order = gallery.map((m) => m.sha256);
+	const to = from + by;
+	if (from < 0 || from >= order.length || to < 0 || to >= order.length) return order;
+	[order[from], order[to]] = [order[to], order[from]];
+	return order;
+}
+
+// Projects: a publisher's uploads by ID, with the drafts kept in this browser.
+
+export const STATUSES = ['live', 'review', 'approved', 'rejected', 'revoked', 'draft'] as const;
+export type ProjectStatus = (typeof STATUSES)[number];
+
+export interface StudioProject {
+	id: string;
+	name: string;
+	port: boolean;
+	status: ProjectStatus;
+	/** Newest first. */
+	releases: Upload[];
+	/** The release the store serves, if one is. */
+	live: Upload | null;
+	draft: Draft | null;
+	/** When anything last happened to it, in Unix seconds. */
+	touched: number;
+}
+
+const isLive = (u: Upload) => u.state === 'approved' && u.published_at !== null && u.revoked_at === null;
+
+function statusOf(releases: Upload[], live: Upload | null): ProjectStatus {
+	if (releases.some((u) => u.state === 'pending')) return 'review';
+	if (live) return 'live';
+	const latest = releases[0];
+	if (latest.state === 'rejected') return 'rejected';
+	return latest.revoked_at !== null ? 'revoked' : 'approved';
+}
+
+const lastTime = (u: Upload) => Math.max(u.staged_at, u.decided_at ?? 0, u.published_at ?? 0, u.revoked_at ?? 0);
+
+/** The projects the uploads and drafts make, the most recently touched first. */
+export function projectsOf(list: Upload[], drafts: Draft[]): StudioProject[] {
+	const byId = new Map<string, Upload[]>();
+	for (const u of list) byId.set(u.id, [...(byId.get(u.id) ?? []), u]);
+	const draftOf = new Map(drafts.map((d) => [d.id, d]));
+	const out: StudioProject[] = [];
+	for (const [id, ups] of byId) {
+		const releases = [...ups].sort((a, b) => b.staged_at - a.staged_at || a.sha256.localeCompare(b.sha256));
+		const live = releases.find(isLive) ?? null;
+		const draft = draftOf.get(id) ?? null;
+		const shown = live ?? releases[0];
+		out.push({
+			id,
+			name: shown.entry.name || draft?.name || id,
+			port: !!shown.entry.port,
+			status: statusOf(releases, live),
+			releases,
+			live,
+			draft,
+			touched: Math.max(...releases.map(lastTime), draft ? Math.floor(draft.updated / 1000) : 0),
+		});
+	}
+	for (const d of drafts) {
+		if (byId.has(d.id)) continue;
+		out.push({ id: d.id, name: d.name || d.id, port: d.port, status: 'draft', releases: [], live: null, draft: d, touched: Math.floor(d.updated / 1000) });
+	}
+	return out.sort((a, b) => b.touched - a.touched || a.id.localeCompare(b.id));
+}
+
+// Draft listings.
+
+/** What plugin.toml's [directory] table and [directory.port] take, as the draft form edits them. */
+export interface Draft {
+	/** The plugin ID: plugin.toml's `id`, and the approval ID once approved. */
+	id: string;
+	name: string;
+	port: boolean;
+	category: string;
+	summary: string;
+	tags: string[];
+	source: string;
+	homepage: string;
+	issues: string;
+	license: string;
+	/** Markdown, written to description_file. */
+	description: string;
+	calcite: string;
+	upstream: string;
+	projectPage: string;
+	authors: string[];
+	permission: string;
+	/** When it was last saved, in milliseconds. */
+	updated: number;
+}
+
+export const emptyDraft = (): Draft => ({
+	id: '',
+	name: '',
+	port: false,
+	category: '',
+	summary: '',
+	tags: [],
+	source: '',
+	homepage: '',
+	issues: '',
+	license: '',
+	description: '',
+	calcite: '',
+	upstream: '',
+	projectPage: '',
+	authors: [],
+	permission: '',
+	updated: 0,
+});
+
+/** A plugin ID: 1 to 64 lowercase letters, digits, `_` and `-`, from a letter. */
+export const PLUGIN_ID = /^[a-z][a-z0-9_-]{0,63}$/;
+/** The longest text plugin.toml gives a listing, and the longest name and link. */
+export const TEXT_MAX = 256;
+export const NAME_MAX = 100;
+export const DESCRIPTION_FILE = 'assets/description.md';
+/** The Minecraft version this Calcite serves, and its protocol. */
+export const MINECRAFT = { version: '26.4', protocol: 778 } as const;
+
+/** A comma-separated list as its distinct, trimmed items. */
+export const listOf = (text: string) => [...new Set(text.split(',').map((t) => t.trim()).filter(Boolean))];
+
+export type DraftField = 'id' | 'name' | 'category' | 'summary' | 'tags' | 'source' | 'homepage' | 'issues' | 'license' | 'calcite' | 'upstream' | 'projectPage' | 'permission' | 'description';
+export type DraftProblem = { field: DraftField; kind: 'required' | 'format' | 'long' | 'taken' | 'tags'; max?: number };
+
+const chars = (s: string) => [...s].length;
+
+/** What stops a draft becoming a [directory] table, field by field. `taken` are IDs already in use. */
+export function draftProblems(d: Draft, categories: string[], taken: string[] = []): DraftProblem[] {
+	const out: DraftProblem[] = [];
+	if (!d.id) out.push({ field: 'id', kind: 'required' });
+	else if (!PLUGIN_ID.test(d.id)) out.push({ field: 'id', kind: 'format' });
+	else if (taken.includes(d.id)) out.push({ field: 'id', kind: 'taken' });
+	if (!d.name.trim()) out.push({ field: 'name', kind: 'required' });
+	else if (chars(d.name) > NAME_MAX) out.push({ field: 'name', kind: 'long', max: NAME_MAX });
+	if (!categories.includes(d.category)) out.push({ field: 'category', kind: 'required' });
+	if (!d.summary.trim()) out.push({ field: 'summary', kind: 'required' });
+	else if (chars(d.summary) > SUMMARY_MAX) out.push({ field: 'summary', kind: 'long', max: SUMMARY_MAX });
+	if (d.tags.length > TAGS_MAX) out.push({ field: 'tags', kind: 'tags', max: TAGS_MAX });
+	else if (d.tags.some((t) => !TAG.test(t))) out.push({ field: 'tags', kind: 'format' });
+	for (const field of ['source', 'homepage', 'issues'] as const) {
+		if (d[field] && (!httpsUrl(d[field]) || d[field].length > TEXT_MAX)) out.push({ field, kind: 'format' });
+	}
+	if (chars(d.license) > TEXT_MAX) out.push({ field: 'license', kind: 'long', max: TEXT_MAX });
+	if (chars(d.description) > DESCRIPTION_MAX) out.push({ field: 'description', kind: 'long', max: DESCRIPTION_MAX });
+	if (!/^\d+\.\d+\.\d+$/.test(d.calcite)) out.push({ field: 'calcite', kind: d.calcite ? 'format' : 'required' });
+	if (d.port) {
+		if (!d.upstream.trim()) out.push({ field: 'upstream', kind: 'required' });
+		if (!d.projectPage) out.push({ field: 'projectPage', kind: 'required' });
+		else if (!httpsUrl(d.projectPage)) out.push({ field: 'projectPage', kind: 'format' });
+		if (!d.permission.trim()) out.push({ field: 'permission', kind: 'required' });
+	}
+	return out;
+}
+
+/** A TOML basic string. */
+export function tomlString(s: string): string {
+	let out = '"';
+	for (const c of s) {
+		const n = c.codePointAt(0) ?? 0;
+		if (c === '"' || c === '\\') out += `\\${c}`;
+		else if (c === '\n') out += '\\n';
+		else if (c === '\t') out += '\\t';
+		else if (n < 0x20 || n === 0x7f) out += `\\u${n.toString(16).padStart(4, '0')}`;
+		else out += c;
+	}
+	return `${out}"`;
+}
+
+const tomlList = (items: string[]) => `[${items.map(tomlString).join(', ')}]`;
+
+/** The draft as plugin.toml's [directory] table, to paste into the plugin's plugin.toml. */
+export function directoryToml(d: Draft): string {
+	const lines = ['[directory]', `summary = ${tomlString(d.summary.trim())}`, `category = ${tomlString(d.category)}`];
+	if (d.tags.length) lines.push(`tags = ${tomlList(d.tags)}`);
+	for (const key of ['homepage', 'source', 'issues', 'license'] as const) {
+		if (d[key].trim()) lines.push(`${key} = ${tomlString(d[key].trim())}`);
+	}
+	if (d.description.trim()) lines.push(`description_file = ${tomlString(DESCRIPTION_FILE)}`);
+	if (d.port) {
+		lines.push('', '[directory.port]', `upstream = ${tomlString(d.upstream.trim())}`, `project_page = ${tomlString(d.projectPage)}`);
+		lines.push(`authors = ${tomlList(d.authors)}`, `maintainers = []`, `license_or_permission = ${tomlString(d.permission.trim())}`);
+	}
+	lines.push('', '[[directory.compatibility]]', `mc_version = ${tomlString(MINECRAFT.version)}`, `protocol = ${MINECRAFT.protocol}`);
+	lines.push(`calcite_version = ${tomlString(d.calcite)}`, `players = "no_client_install"`);
+	return `${lines.join('\n')}\n`;
+}
+
+// The publisher profile, kept in this browser until profiles exist on the service (CAL-1930).
+
+export interface Profile {
+	name: string;
+	bio: string;
+	website: string;
+	discord: string;
+	x: string;
+}
+
+export const BIO_MAX = 300;
+export const emptyProfile = (): Profile => ({ name: '', bio: '', website: '', discord: '', x: '' });
+export const X_HANDLE = /^@?[A-Za-z0-9_]{1,15}$/;
+
+export type ProfileField = keyof Profile;
+export type ProfileProblem = { field: ProfileField; kind: 'long' | 'format'; max?: number };
+
+export function profileProblems(p: Profile): ProfileProblem[] {
+	const out: ProfileProblem[] = [];
+	if (chars(p.name) > NAME_MAX) out.push({ field: 'name', kind: 'long', max: NAME_MAX });
+	if (chars(p.bio) > BIO_MAX) out.push({ field: 'bio', kind: 'long', max: BIO_MAX });
+	for (const field of ['website', 'discord'] as const) {
+		if (p[field] && !httpsUrl(p[field])) out.push({ field, kind: 'format' });
+	}
+	if (p.x && !X_HANDLE.test(p.x)) out.push({ field: 'x', kind: 'format' });
+	return out;
+}

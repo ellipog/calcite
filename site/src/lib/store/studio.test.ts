@@ -1,0 +1,285 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, test } from 'node:test';
+import { STORE_EN, type StoreDict } from '@/lib/i18n/store-en';
+import { STORE_ES } from '@/lib/i18n/store-es';
+import { STORE_JA } from '@/lib/i18n/store-ja';
+import { STORE_PT } from '@/lib/i18n/store-pt';
+import { STORE_ZH } from '@/lib/i18n/store-zh';
+import { change, csv, daily, dates, DOWNLOADS, split, timesOf, total } from './analytics';
+import { mcpUrl, serverTools, sessionTools, TOOLS, Unavailable, PublishingError } from './publishing';
+import {
+	directoryToml,
+	draftProblems,
+	emptyDraft,
+	galleryOf,
+	iconOf,
+	listOf,
+	mediaSrc,
+	moved,
+	profileProblems,
+	projectsOf,
+	STATUSES,
+	tomlString,
+	uploads,
+	type Draft,
+	type MediaItem,
+	type Upload,
+} from './studio';
+import { studioPath } from './config';
+import { CATEGORIES } from './listing';
+
+const realFetch = globalThis.fetch;
+afterEach(() => {
+	globalThis.fetch = realFetch;
+});
+
+type Sent = { url: string; init: RequestInit };
+function fake(answers: unknown[], status = 200): Sent[] {
+	const sent: Sent[] = [];
+	globalThis.fetch = (async (url: string, init: RequestInit) => {
+		sent.push({ url, init });
+		return new Response(JSON.stringify(answers[Math.min(sent.length - 1, answers.length - 1)]), { status, headers: { 'Content-Type': 'application/json' } });
+	}) as typeof fetch;
+	return sent;
+}
+
+const DAY = 86400;
+const NOW = 1797238800;
+
+function upload(over: Partial<Upload> = {}): Upload {
+	return {
+		id: 'teacup',
+		version: '1.0.0',
+		sha256: 'a'.repeat(64),
+		state: 'pending',
+		feedback: null,
+		size: 1024,
+		route: 'manual',
+		entry: { name: 'Teacup' } as unknown as Upload['entry'],
+		staged_at: NOW - DAY,
+		decided_at: null,
+		published_at: null,
+		revoked_at: null,
+		...over,
+	};
+}
+
+const draft = (over: Partial<Draft> = {}): Draft => ({ ...emptyDraft(), id: 'teacup', name: 'Teacup', category: 'utility', summary: 'Tea.', calcite: '0.1.0', ...over });
+
+function media(over: Partial<MediaItem>): MediaItem {
+	return { kind: 'gallery', sha256: 'b'.repeat(64), state: 'approved', position: 0, alt: '', url: null, width: 1920, height: 1080, reason: null, ...over } as MediaItem;
+}
+
+test('uploads follows the pages to the end', async () => {
+	const sent = fake([
+		{ uploads: [upload()], next: 'a'.repeat(64) },
+		{ uploads: [upload({ sha256: 'c'.repeat(64) })], next: null },
+	]);
+	const list = await uploads();
+	assert.equal(list.length, 2);
+	assert.deepEqual(
+		sent.map((s) => s.url),
+		['/api/v1/uploads?limit=100', `/api/v1/uploads?after=${'a'.repeat(64)}&limit=100`],
+	);
+	assert.equal(sent[0].init.credentials, 'same-origin');
+});
+
+test('a bundle goes up as its bytes, with the form token', async () => {
+	const sent = fake([{ upload: { id: 'teacup', version: '1.0.0', sha256: 'a'.repeat(64), state: 'pending' } }]);
+	const tools = sessionTools('tok');
+	const file = new Blob([new Uint8Array([1, 2, 3])]);
+	const r = (await tools({ name: 'upload_bundle', arguments: { bundle: file } })) as { upload: { id: string } };
+	assert.equal(r.upload.id, 'teacup');
+	assert.equal(sent[0].url, '/api/v1/uploads');
+	assert.equal(sent[0].init.method, 'POST');
+	assert.equal(sent[0].init.body, file);
+	const headers = sent[0].init.headers as Record<string, string>;
+	assert.equal(headers['Content-Type'], 'application/octet-stream');
+	assert.equal(headers['X-Form-Token'], 'tok');
+});
+
+test('session tools refuse what the directory has no route for', async () => {
+	fake([{}]);
+	const tools = sessionTools('tok');
+	for (const name of Object.keys(TOOLS).filter((n) => !TOOLS[n as keyof typeof TOOLS])) {
+		await assert.rejects(tools({ name: name as keyof typeof TOOLS, arguments: {} }), (e) => e instanceof Unavailable && e.tool === name);
+	}
+	await assert.rejects(tools({ name: 'upload_state', arguments: {} }), TypeError);
+});
+
+test('the publishing server is called in the prototype shape', async () => {
+	const sent = fake([{ uploads: [] }]);
+	await serverTools('https://publish.example/', 'publisher', 'key')({ name: 'list_uploads', arguments: {} });
+	assert.equal(sent[0].url, 'https://publish.example/publisher');
+	assert.equal((sent[0].init.headers as Record<string, string>).Authorization, 'Bearer key');
+	assert.deepEqual(JSON.parse(String(sent[0].init.body)), { name: 'list_uploads', arguments: {} });
+	fake([{ error: 'Wrong key' }], 401);
+	await assert.rejects(serverTools('https://publish.example', 'publisher', 'x')({ name: 'list_uploads', arguments: {} }), (e) => e instanceof PublishingError && e.status === 401 && e.message === 'Wrong key');
+	assert.equal(mcpUrl(null), null);
+	assert.equal(mcpUrl('https://publish.example/'), 'https://publish.example/mcp');
+	assert.equal(mcpUrl(), null, 'no server until CAL-1956 lands');
+});
+
+test('media sources are this site or https only', () => {
+	assert.equal(mediaSrc('/store-fixtures/x.png'), '/store-fixtures/x.png');
+	assert.equal(mediaSrc('https://media.example/x.png'), 'https://media.example/x.png');
+	for (const bad of ['//evil.example/x.png', 'javascript:alert(1)', 'http://media.example/x.png', '/\\evil', 'data:image/png;base64,AA', null]) assert.equal(mediaSrc(bad), null, String(bad));
+});
+
+test('the gallery is in order without refusals, and the icon in review shows first', () => {
+	const list = [
+		media({ sha256: '1', position: 2 }),
+		media({ sha256: '2', position: 0 }),
+		media({ sha256: '3', position: 1, state: 'rejected' }),
+		media({ sha256: 'i1', kind: 'icon', state: 'approved' }),
+		media({ sha256: 'i2', kind: 'icon', state: 'pending' }),
+	];
+	assert.deepEqual(
+		galleryOf(list).map((m) => m.sha256),
+		['2', '1'],
+	);
+	assert.equal(iconOf(list)?.sha256, 'i2');
+	assert.equal(iconOf(list.slice(0, 4))?.sha256, 'i1');
+	assert.equal(iconOf([]), null);
+	const g = galleryOf(list);
+	assert.deepEqual(moved(g, 0, 1), ['1', '2']);
+	assert.deepEqual(moved(g, 0, -1), ['2', '1']);
+	assert.deepEqual(moved(g, 1, 1), ['2', '1']);
+});
+
+test('projects group uploads by ID and take their state from them', () => {
+	const live = upload({ sha256: '1', state: 'approved', decided_at: NOW - 3 * DAY, published_at: NOW - 3 * DAY, staged_at: NOW - 4 * DAY });
+	const next = upload({ sha256: '2', version: '1.1.0', staged_at: NOW - DAY });
+	const other = upload({ id: 'kettle', sha256: '3', state: 'rejected', feedback: 'No.', staged_at: NOW - 2 * DAY, decided_at: NOW - 2 * DAY });
+	const gone = upload({ id: 'saucer', sha256: '4', state: 'approved', published_at: NOW - 9 * DAY, revoked_at: NOW - 8 * DAY, staged_at: NOW - 10 * DAY });
+	const projects = projectsOf([live, next, other, gone], [draft({ id: 'mug', name: 'Mug', updated: (NOW - 5 * DAY) * 1000 }), draft({ updated: (NOW - 7 * DAY) * 1000 })]);
+	assert.deepEqual(
+		projects.map((p) => [p.id, p.status]),
+		[
+			['teacup', 'review'],
+			['kettle', 'rejected'],
+			['mug', 'draft'],
+			['saucer', 'revoked'],
+		],
+	);
+	const teacup = projects[0];
+	assert.equal(teacup.live?.sha256, '1');
+	assert.deepEqual(
+		teacup.releases.map((u) => u.sha256),
+		['2', '1'],
+	);
+	assert.equal(teacup.draft?.summary, 'Tea.');
+	assert.equal(projectsOf([live], [])[0].status, 'live');
+	for (const p of projects) assert.ok(STATUSES.includes(p.status));
+});
+
+test('a draft is checked as the directory checks its table', () => {
+	const cats = ['utility'];
+	assert.deepEqual(draftProblems(draft(), cats), []);
+	assert.deepEqual(
+		draftProblems(emptyDraft(), cats).map((p) => p.field),
+		['id', 'name', 'category', 'summary', 'calcite'],
+	);
+	assert.deepEqual(draftProblems(draft({ id: '1teacup' }), cats), [{ field: 'id', kind: 'format' }]);
+	assert.deepEqual(draftProblems(draft(), cats, ['teacup']), [{ field: 'id', kind: 'taken' }]);
+	assert.deepEqual(draftProblems(draft({ summary: 'x'.repeat(257) }), cats), [{ field: 'summary', kind: 'long', max: 256 }]);
+	assert.deepEqual(draftProblems(draft({ summary: '字'.repeat(256) }), cats), [], 'characters, not bytes');
+	assert.deepEqual(draftProblems(draft({ tags: ['a', 'b', 'c', 'd', 'e', 'f'] }), cats), [{ field: 'tags', kind: 'tags', max: 5 }]);
+	assert.deepEqual(draftProblems(draft({ tags: ['Tea'] }), cats), [{ field: 'tags', kind: 'format' }]);
+	assert.deepEqual(draftProblems(draft({ source: 'http://example.org/x' }), cats), [{ field: 'source', kind: 'format' }]);
+	assert.deepEqual(draftProblems(draft({ calcite: '1.0' }), cats), [{ field: 'calcite', kind: 'format' }]);
+	assert.deepEqual(draftProblems(draft({ description: 'x'.repeat(20001) }), cats), [{ field: 'description', kind: 'long', max: 20000 }]);
+	assert.deepEqual(
+		draftProblems(draft({ port: true }), cats).map((p) => p.field),
+		['upstream', 'projectPage', 'permission'],
+	);
+});
+
+test('a draft makes the [directory] table packaging.md describes', () => {
+	assert.equal(tomlString('a "b"\\\n\u0001'), '"a \\"b\\"\\\\\\n\\u0001"');
+	assert.equal(
+		directoryToml(draft({ tags: ['tea', 'cups'], source: 'https://example.org/src', description: '# Tea', license: 'MIT' })),
+		[
+			'[directory]',
+			'summary = "Tea."',
+			'category = "utility"',
+			'tags = ["tea", "cups"]',
+			'source = "https://example.org/src"',
+			'license = "MIT"',
+			'description_file = "assets/description.md"',
+			'',
+			'[[directory.compatibility]]',
+			'mc_version = "26.4"',
+			'protocol = 778',
+			'calcite_version = "0.1.0"',
+			'players = "no_client_install"',
+			'',
+		].join('\n'),
+	);
+	const port = directoryToml(draft({ port: true, upstream: 'Teacup', projectPage: 'https://example.org/teacup', authors: ['Ann'], permission: 'MIT' }));
+	assert.match(port, /\n\[directory\.port\]\nupstream = "Teacup"\nproject_page = "https:\/\/example.org\/teacup"\nauthors = \["Ann"\]\nmaintainers = \[\]\nlicense_or_permission = "MIT"\n/);
+	assert.deepEqual(listOf(' a, b,,a , c '), ['a', 'b', 'c']);
+});
+
+test('a profile takes https links and an X handle', () => {
+	assert.deepEqual(profileProblems({ name: 'Ann', bio: '', website: 'https://example.org', discord: '', x: '@ann_1' }), []);
+	assert.deepEqual(
+		profileProblems({ name: 'x'.repeat(101), bio: 'x'.repeat(301), website: 'javascript:alert(1)', discord: 'http://discord.gg/x', x: 'no spaces' }).map((p) => p.field),
+		['name', 'bio', 'website', 'discord', 'x'],
+	);
+});
+
+test('performance counts by UTC day, beside the period before', () => {
+	const list = [
+		upload({ staged_at: NOW, state: 'approved', decided_at: NOW, published_at: NOW }),
+		upload({ staged_at: NOW - DAY }),
+		upload({ staged_at: NOW - 8 * DAY, state: 'rejected', decided_at: NOW - 8 * DAY }),
+		upload({ staged_at: NOW - 30 * DAY }),
+	];
+	const series = daily(timesOf('uploads', list), 14, NOW);
+	assert.equal(series.length, 14);
+	assert.deepEqual(series.slice(-2), [1, 1]);
+	const { current, previous } = split(series, 7);
+	assert.equal(total(current), 2);
+	assert.equal(total(previous), 1);
+	assert.equal(change(2, 1), 100);
+	assert.equal(change(1, 0), null);
+	assert.deepEqual(timesOf('approvals', list), [NOW]);
+	assert.deepEqual(timesOf('releases', list), [NOW]);
+	assert.deepEqual(dates(2, NOW), ['2026-12-13', '2026-12-14']);
+	assert.equal(DOWNLOADS, null, 'downloads wait for the directory to count them');
+});
+
+test('CSV cells are quoted and never formulas', () => {
+	assert.equal(csv(['a', 'b'], [['=1+1', 'x,y'], [3, '"q"']]), `a,b\r\n'=1+1,"x,y"\r\n3,"""q"""\r\n`);
+});
+
+test('a project page keeps its ID in the query', () => {
+	assert.equal(studioPath('tea cup'), '/store/studio/project?id=tea%20cup');
+	assert.equal(studioPath('teacup', 'media'), '/store/studio/project?id=teacup&tab=media');
+});
+
+test('every dictionary has the creator pages in full', () => {
+	const keys = (o: object, at = ''): string[] =>
+		Object.entries(o).flatMap(([k, v]) => (v && typeof v === 'object' ? keys(v, `${at}${k}.`) : [`${at}${k}`]));
+	const want = keys(STORE_EN.studio).sort();
+	for (const d of [STORE_ZH, STORE_JA, STORE_ES, STORE_PT] as StoreDict[]) {
+		assert.deepEqual(keys(d.studio).sort(), want);
+		for (const k of keys(d.studio)) {
+			const v = k.split('.').reduce<unknown>((o, p) => (o as Record<string, unknown>)[p], d.studio);
+			assert.ok(typeof v === 'string' && v.trim() && !v.includes('—'), k);
+		}
+	}
+});
+
+test('directory categories match the server list', () => {
+	const calx = readFileSync(join(process.cwd(), '..', 'src', 'server', 'i18n.calx'), 'utf8');
+	const block = calx.slice(calx.indexOf('pub const DIRECTORY_CATEGORIES'));
+	const rows = [...block.slice(0, block.indexOf('\n]')).matchAll(/^\s*\(("[^)]*)\),$/gm)].map((m) => JSON.parse(`[${m[1]}]`) as string[]);
+	assert.deepEqual(
+		CATEGORIES.map((c) => [c.id, c.name.en, c.name.zh, c.name.ja, c.name.es, c.name.pt]),
+		rows,
+	);
+});
