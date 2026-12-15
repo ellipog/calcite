@@ -1,7 +1,8 @@
 /// Boot real plugins through the loader, world tables, saved palettes and configuration.
 module test.plugin_boot
 
-import chat.chat_type.{load_chat_types}
+import chat.chat_type.{Decoration, load_chat_types}
+import chat.language.{Language}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
 import pack.vanilla.{vanilla_jar, vanilla_only}
@@ -49,6 +50,14 @@ fn on_load(ctx: u64) -> i32 {
     var subscription = 0u64
     var id = List<u8>()
     _ = abi.plugin_id(ctx, mut id)
+    if id == String("minecraft").to_bytes() {
+        // vanilla's own stone, and a lookup of it while loading
+        var stone = 0u64
+        let status = abi.registry_register(ctx, 0, "stone", [10, 0], mut stone)
+        var found = 0u64
+        _ = abi.id_resolve(ctx, 0, "minecraft:stone", mut found)
+        return if status == 0 or status == STATUS_BAD_ARGUMENT { 0 } else { -11 }
+    }
     if id == String("mover").to_bytes() {
         if abi.event_subscribe(ctx, EVENT_PLAYER_JOIN, PRIORITY_EARLY, mut subscription) != 0 { return -9 }
         return abi.event_subscribe(ctx, EVENT_PLAYER_JOIN, PRIORITY_NORMAL, mut subscription)
@@ -449,6 +458,35 @@ fn rollback(settings: own Settings, regs: Shared<Registries>, info: PlayerInfo) 
     check(changes.is_empty() and not is_dir(join(dir.copy(), "broken")), "neither a trapping load nor a negative return publishes service writes")
 }
 
+// The plugin IDs minecraft and calcite are refused as their manifests are read. Loaded, the
+// minecraft one would register vanilla's stone, which panicked when the world loaded.
+fn reserved_id(settings: own Settings, regs: Shared<Registries>, chat: own List<Decoration>, lang: Shared<Language>, wasm: bool) {
+    let dir = join(settings.cache.copy(), "reserved")
+    make_dir_all(dir.copy())!
+    let ext = if wasm { "wasm" } else { native_ext() }
+    for id in ["minecraft", "calcite"] {
+        copy(join(settings.dir.copy(), "testmod.{ext}"), join(dir.copy(), "{id}.{ext}"))!
+        write_text(join(dir.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nprotocol = [778]\ncapabilities = [\"registries\"]\n")!
+        settings.trusted.push(String(id))
+    }
+    settings.dir = dir
+    var host = PluginHost.before_packs(settings)
+    host.bind_registries(regs)
+    let gen = WorldGenSettings.new_world(1, false, "minecraft:flat")
+    var world = World.load_with_plugins(ServerProperties.defaults(), 1, regs, chat, gen.dimensions, none, lang, some(host.bindings.custom.copy()))!
+    check(world.natural_ready(), "a world loads beside the plugins minecraft and calcite")
+    var refused = 0
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n {
+            let reserved = (id == "minecraft" or id == "calcite") and problem == Problem.ReservedId(id.copy())
+            let reason = why(problem, Locale.En)
+            check(reserved and reason.contains("`{id}`"), "{id}: {reason}")
+            refused += 1
+        }
+    }
+    check(refused == 2 and host.load_order.is_empty() and host.bindings.custom.value.is_empty(), "the plugin IDs minecraft and calcite are refused")
+}
+
 fn exercise(dir: String, wasm: bool) {
     var logs = List<Entry>()
     let resources = vanilla_only(vanilla_jar("oracle/jars/server-26.4.jar")!)
@@ -461,6 +499,7 @@ fn exercise(dir: String, wasm: bool) {
     let player = AbiHandle.make(HANDLE_PLAYER, 4, 1).raw
     let info = PlayerInfo { player: player, world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw }
     rollback(settings.copy(), regs, info)
+    reserved_id(settings.copy(), regs, load_chat_types(resources, regs.value)!, Shared(lang.copy()), wasm)
     var host = PluginHost.before_packs(settings.copy())
     host.bind_registries(regs)
     var trapped = false

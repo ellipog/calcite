@@ -63,6 +63,8 @@ permissions = "ranks"
 | `goal_remove(target, selector, goal, priority)` | 无。按[生物 goal](#mob-goals) 所述，从某种生物的 goal 中移除一个 goal。 | 没有 `providers` 时返回 `missing_capability`。没有任何原版 goal 使用的名字返回 `not_found`。不由 goal 驱动的生物类型（如村民）返回 `unsupported`。0 和 1 以外的选择器、`*` 或不是命名空间 ID 的目标、小于 -1 的优先级，返回 `bad_argument`。已被之前的修改覆盖的 goal 返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `goal_move(target, selector, goal, priority, to)` | 无。把该 goal 的优先级改为 `to`。 | 与 `goal_remove` 相同，另外小于 0 的 `to` 返回 `bad_argument`。 |
 | `goal_add(target, selector, priority, flags, every_tick)` | goal 的句柄，即它的 `goal` 调用的目标。`@goal` 会在插件加载时替你完成。 | 与 `goal_remove` 相同但没有 `not_found`，另外小于 0 的优先级或不是 1、2、4、8 之和的 flags 返回 `bad_argument`。 |
+| `path_malus_set(target, path_type, malus)` | 无。按[路径代价](#path-costs)所述，设置某种生物对某个路径类型的惩罚值。 | 没有 `providers` 时返回 `missing_capability`。不是生物的类型返回 `unsupported`。`*` 或不是命名空间 ID 的目标、不存在的路径类型、非有限或小于 -1 的惩罚值，返回 `bad_argument`。已被之前的修改设置的惩罚值返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
+| `path_block_type_set(state, path_type)` | 无。给一个方块状态指定路径类型。 | 没有 `providers` 时返回 `missing_capability`。没有任何方块拥有的状态，或方块自身不可能有的路径类型，返回 `bad_argument`。已被之前的修改指定类型的状态返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 
 宿主尚未实现：`auth_complete`。它返回 `unsupported`。
 
@@ -245,6 +247,50 @@ goal 的选择器通过 `"mob_ai"` 的 op 2 `goal` 调用该函数，以 goal �
 出错、超时或返回错误的调用，在 `can_use` 和 `can_continue` 中答否，在其他阶段什么也不做。插件无法应答的 `stop`，在 goal 占用移动控制时丢弃生物的路径，在占用目标控制时丢弃它的目标。在游戏刻中途被禁用的插件不再被询问任何内容，直到下一个游戏刻都按答否处理。到那时它的修改会被撤销：被移除的 goal 恢复，被移动的 goal 回到原来的优先级，它自己的 goal 被移除且不调用 `stop`，正在运行其中某个 goal 的生物会像上面那样丢弃路径和目标。有 `"mob_ai"` 声明的类型，只有在它的声明链到达原版时才运行它的 goal，包括插件的 goal，见[包装](#wraps)，因此在不调用原版的替换之下从不运行。
 
 拥有插件 goal 的类型只在服务器线程上运行，从不在工作线程上运行，因为它的 goal 会在每个生物的回合中途调用插件。插件 goal 会花费游戏刻时间：给 200 只僵尸加上一个立即回答的 goal，旁边另有 400 个生物，在一个区域中每个游戏刻多用 3.7 ms，分在四个区域时多用 1.9 ms。只移除或移动 goal 不会让类型离开工作线程。
+
+## 路径代价 {#path-costs}
+
+插件可以在不接管寻路的情况下修改生物路径的代价。`path_malus_set` 设置某种生物对某个[路径类型](../../../../../docs/plugins/api/types.md#pathtype)的惩罚值，即原版的 `setPathfindingMalus`；`path_block_type_set` 指定寻路给某个方块状态的路径类型。这些调用需要 `providers` 权限，并且只在插件加载时有效。
+
+```calx
+import calcite.{AbiError, GlobalCtx, PATH_TYPE_DAMAGING, PATH_TYPE_WATER, REGISTRY_BLOCK, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "thorns")
+pub struct Thorns {
+    paths: Paths
+}
+
+// Zombies keep out of water, and every mob's paths keep a block away from thorns.
+pub struct Paths {}
+
+impl Part for Paths {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.path_malus_set(String("minecraft:zombie"), PATH_TYPE_WATER, -1.0f32)
+        let thorns = try ctx.registry_register(REGISTRY_BLOCK, String("thorns"), try nbt(#"{template: "minecraft:dead_bush"}"#))
+        let state = try ctx.block_states_register(thorns, try nbt(#"{}"#))
+        try ctx.path_block_type_set(state, PATH_TYPE_DAMAGING)
+    }
+}
+
+fn nbt(snbt: str) -> List<u8> ! AbiError {
+    let ok(tag) = parse_snbt(String(snbt)) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return to_bytes(tag)
+}
+```
+
+注册方块还需要 `registries` 权限。
+
+- 惩罚值作用于该类型的所有生物：此后创建的生物立即生效，已加载的生物从下一个游戏刻起生效。它优先于该类型自己的惩罚值，也优先于生物的 goal 或导航之后对它做的任何修改，例如狼跟随主人时的水惩罚值。-1 让路径不经过该路径类型的方块，0 不增加任何代价，更大的值则在每走进一个这样的方块时增加相应的代价。
+- 方块状态的路径类型从下一个游戏刻起作用于所有生物。周围的开放方块与原版一样从它得到类型：`damaging` 状态旁边的方块是 `damaging_in_neighbor`，除非惩罚值修改，否则代价为 8。只能给状态指定方块自身可能有的类型：`blocked`、`open`、`drop_down`、`powder_snow`、`fence`、`lava`、`water`、`rail`、`fire`、`damaging`、`door_open`、`door_wood_closed`、`door_iron_closed`、`leaves`、`sticky`、`avoid_in_air` 或 `damage_cautious`。
+- 原版状态的 ID 由 `block_state_resolve` 得到（如 `minecraft:short_grass`），插件自己的方块的状态 ID 由 `block_states_register` 得到。
+- 对同一生物类型和路径类型的第二个惩罚值，或对同一状态的第二个路径类型，无论来自本插件还是其他插件，都返回 `conflict`，因此先加载的插件保留它的设置。
+- 寻路搜索不会调用插件，所以生物仍在工作线程上搜索，录制也会以相同方式重放。
+- 生物会沿用已找到的路径，直到它寻找新的路径，因此修改及其撤销只影响此后生物找到的路径。
+
+插件被禁用，或重新加载为不再做某项修改的版本时，该修改会在下一个游戏刻撤销：生物恢复为其类型的惩罚值（包括其 goal 所做的修改），状态恢复为自己的路径类型。
 
 ## 提供者 {#providers}
 

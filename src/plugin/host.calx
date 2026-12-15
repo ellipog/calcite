@@ -8,6 +8,8 @@
 /// takes pending effects even after a trap and commits them only on success within budget.
 module plugin.host
 
+import command.block_state.{parse_for_block}
+import command.reader.{Reader}
 import java.uuid.{Uuid as ProfileId}
 import math.mth.{floor, wrap_degrees}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
@@ -20,12 +22,13 @@ import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, GOAL_SELECTOR_GOALS, GOAL_SEL
 import world.goal_names.{known_goal_name}
 import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG}
 import plugin.abi_v1.{FEATURE_PLUGIN_EVENTS, PLUGIN_EVENT_BASE}
-import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
+import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks, packet_bytes, sendable}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
+import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
 import plugin.permissions.{Answer, PermissionProvider}
 import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServiceHost}
-import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
+import plugin.registries.{Def, PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.text.{checked_message, checked_wire, component_tag}
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, StageInfo}
 import plugin.worldgen.{Generation, SectionEdits}
@@ -34,6 +37,8 @@ import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs}
 import registry.item_views.{CUSTOM_DATA, has_marker}
 import registry.registries.{Registries, builtin_registries}
 import protocol.play.{Abilities as PlayerAbilities}
+import registry.builtin.{builtin_entries}
+import server.counters.{IdBlock, Seeds}
 import server.regions.{Owners}
 import server.users.{Profiles}
 import std.bytes.{u64_le}
@@ -42,9 +47,11 @@ import std.random.{Random}
 import std.thread.{sleep}
 import world.attributes.{broken}
 import world.blocks.{STATE_COUNT}
+import world.entity_facts.{PEACEFUL, SUMMON, types as type_facts}
 import world.strict_stack.{strict_error}
 import world.modes.{GameType}
-import world.mob.{MobOrder, goal_driven, queue_order, species_named}
+import world.mob.{ENDER_DRAGON, MANNEQUIN, MobOrder, goal_driven, queue_order, species_named}
+import world.states.{ExtraBlock, StateCodec}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
 
@@ -155,6 +162,28 @@ impl GoalEditReg {
     }
 }
 
+/// A plugin's change to pathfinding, as `path_malus_set` or `path_block_type_set` made it at its
+/// load (CAL-2138): the plugin, by its place among the host's; and where `block`, the path type
+/// `path_type` the block state `state` is given, else the malus `malus` the mob type `target`, by
+/// its entity type ID, has for `path_type`.
+pub struct PathEditReg {
+    pub plugin: u32
+    pub block: bool = false
+    pub target: String = String()
+    pub state: u32 = 0
+    pub path_type: u8
+    pub malus: f32 = 0.0f32
+}
+
+impl PathEditReg {
+    // Whether it sets what `other` sets, so the later of the two is a conflict.
+    fn overlaps(self, other: PathEditReg) -> bool {
+        if self.block != other.block { return false }
+        if self.block { return self.state == other.state }
+        return self.target == other.target and self.path_type == other.path_type
+    }
+}
+
 pub struct Registration {
     pub worldgen: Map<String, Claim> = Map<String, Claim>()
     /// The mob types whose AI it replaces, by entity type ID (CAL-1568).
@@ -162,6 +191,8 @@ pub struct Registration {
     /// The goal edits of every plugin enabled before it, then its own, in the order they were
     /// made (CAL-1853).
     pub goals: List<GoalEditReg> = List<GoalEditReg>()
+    /// The path edits of every plugin enabled before it, then its own, as `goals` (CAL-2138).
+    pub paths: List<PathEditReg> = List<PathEditReg>()
     pub permission_priority: i32? = none
     pub events: Map<u32, u32> = Map<u32, u32>()
     pub custom: PluginRegistries
@@ -401,6 +432,31 @@ pub enum Post {
     Packet(u64, List<u8>)
 }
 
+/// The entity IDs and random seeds a call that may spawn entities draws from (CAL-1592): its
+/// world's, lent it for the call and given back after it, with the tick's recorded clock the seeds
+/// start from, and whether the world is on peaceful, where `/summon` refuses some types.
+pub struct EntityDraws {
+    pub ids: IdBlock
+    pub seeds: Seeds
+    pub now: u64
+    pub peaceful: bool
+}
+
+/// An entity a call spawned (CAL-1592), which its world adds right after the call as `/summon`
+/// adds one: its world's handle, its type's name, where, the NBT it was given, the ID and seed
+/// the call drew for it, and for an ender dragon the IDs and seeds it drew next for its parts.
+pub struct SpawnOrder {
+    pub world: u64
+    pub kind: String
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub nbt: Tag?
+    pub id: i32
+    pub seed: i64
+    pub parts: List<(i32, i64)>
+}
+
 pub struct Effects {
     pub sections: SectionEdits = SectionEdits()
     pub players: List<PlayerChange> = []
@@ -424,6 +480,11 @@ pub struct Effects {
     pub replies: List<(List<u8>, bool)> = List<(List<u8>, bool)>()
     /// The orders a `mob_ai` `act` gave its mob, in call order (CAL-1568).
     pub orders: List<MobOrder> = List<MobOrder>()
+    /// The entities the call spawned, in call order (CAL-1592).
+    pub spawns: List<SpawnOrder> = List<SpawnOrder>()
+    /// The IDs and seeds lent to the call as its last spawn left them, none where it spawned
+    /// nothing (CAL-1592).
+    pub draws: EntityDraws? = none
 }
 
 fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
@@ -728,12 +789,17 @@ pub struct Bindings {
     pub before_packs: bool = false
     pub vanilla: Shared<Registries>?
     text_codecs: Shared<ItemCodecs>? = none
+    /// Vanilla's block states and the custom blocks', which `block_state_resolve` and
+    /// `block_state_name` read once loading is over (CAL-2140).
+    pub states: Shared<StateCodec>? = none
     pub custom: Shared<PluginRegistries>
     pub hooks: Shared<Declarations>
     pub next_subscription: u32 = 0
     /// The enabled plugins' goal edits, in load order, then each plugin's in call order
     /// (CAL-1853).
     pub goal_edits: Shared<List<GoalEditReg>> = Shared(List<GoalEditReg>())
+    /// The enabled plugins' path edits, in the same order (CAL-2138).
+    pub path_edits: Shared<List<PathEditReg>> = Shared(List<PathEditReg>())
     pub plugin: u32
     pub net: NetCall = NetCall()
     pub event: EventCall? = none
@@ -749,6 +815,9 @@ pub struct Bindings {
     pub mob: MobCall? = none
     /// The blocks a `mob_ai` call reads, while it runs (CAL-1832).
     pub blocks: dyn MobBlocks? = none
+    /// The entity IDs and seeds the call's world lent it, in a call that may spawn entities
+    /// (CAL-1592).
+    pub draws: EntityDraws? = none
     /// The address of the loader's `ClockTape`, which records or forces what the clock decides of
     /// calls on the tick budget, or 0 for none (CAL-1737).
     pub clocks: u64 = 0
@@ -851,11 +920,35 @@ impl Bindings {
         self.text_codecs = some(Shared(ItemCodecs.new(regs)))
     }
 
+    /// Shares one codec of vanilla's block states and the custom blocks' across calls, once the
+    /// custom blocks are frozen (CAL-2140).
+    pub fn prepare_states(mut self) {
+        let (_, blocks, _) = self.custom.value.numbered_blocks(true)
+        self.states = some(Shared(vanilla_states(self.vanilla).with_blocks(blocks)))
+    }
+
     pub fn commit(mut self, registration: own Registration) {
         self.custom = Shared(registration.custom)
         self.hooks = Shared(registration.hooks)
         self.next_subscription = registration.next_subscription
         self.goal_edits = Shared(registration.goals)
+        self.path_edits = Shared(registration.paths)
+    }
+
+    /// The path edits of the plugin `plugin` let go, as it's disabled (CAL-2138): whether it had
+    /// any.
+    pub fn drop_path_edits(mut self, plugin: u32) -> bool {
+        var kept = List<PathEditReg>()
+        var dropped = false
+        for r in self.path_edits.value {
+            if r.plugin == plugin {
+                dropped = true
+            } else {
+                kept.push(r.copy())
+            }
+        }
+        if dropped { self.path_edits = Shared(kept) }
+        return dropped
     }
 
     /// The goal edits of the plugin `plugin` let go, as it's disabled (CAL-1853): whether it had
@@ -903,6 +996,9 @@ pub struct CoreState {
     logs: List<u8> = List<u8>()
     log_bytes: usize = 0
     log_lines: usize = 0
+    // The block states a load's calls read, with how many custom blocks were numbered when it
+    // was made, until the load ends (CAL-2140).
+    load_states: (usize, StateCodec)? = none
 }
 
 impl CoreState {
@@ -947,6 +1043,7 @@ impl CoreState {
         self.inventory_grants.clear()
         self.kept.clear()
         self.kept_set = false
+        self.load_states = none
     }
 
     fn reserve(mut self, bytes: usize) -> bool {
@@ -977,7 +1074,7 @@ impl CoreState {
         var e = self.changes()
         if e.value.load == none {
             let b = self.bindings else panic("registration outside plugin dispatch")
-            e.value.load = some(Registration { custom: b.custom.value.copy(), hooks: b.hooks.value.copy(), next_subscription: b.next_subscription, goals: b.goal_edits.value.copy() })
+            e.value.load = some(Registration { custom: b.custom.value.copy(), hooks: b.hooks.value.copy(), next_subscription: b.next_subscription, goals: b.goal_edits.value.copy(), paths: b.path_edits.value.copy() })
         }
         return e
     }
@@ -1014,6 +1111,43 @@ impl CoreState {
             2 => some(v.value.world[v.value.find_world(key)!].entries[n].to_string()),
             _ => none,
         }
+    }
+
+    // The block states `block_state_resolve` and `block_state_name` read (CAL-2140): while
+    // loading, vanilla's and the custom blocks numbered so far, with the name of one whose states
+    // aren't yet; else vanilla's and every custom block's.
+    fn block_states(mut self, ctx: CtxToken) -> (StateCodec, String?) {
+        if ctx.in_load() {
+            let (count, _, pending) = self.load_blocks(false)
+            if let kept = self.load_states {
+                if kept.0 == count { return (kept.1.copy(), pending) }
+            }
+            let (_, blocks, _) = self.load_blocks(true)
+            let vanilla = if let b = self.bindings { b.vanilla.copy() } else { none }
+            let codec = vanilla_states(vanilla).with_blocks(blocks)
+            self.load_states = some((count, codec.copy()))
+            return (codec, pending)
+        }
+        let b = self.bindings else return (vanilla_states(none), none)
+        if let shared = b.states {
+            if shared.value.total() == b.custom.value.state_total() { return (shared.value.copy(), none) }
+        }
+        let (_, blocks, _) = b.custom.value.numbered_blocks(true)
+        return (vanilla_states(b.vanilla).with_blocks(blocks), none)
+    }
+
+    // `PluginRegistries.numbered_blocks` of the custom blocks a load sees: its own registration,
+    // else what the plugins before it registered (CAL-2140).
+    fn load_blocks(mut self, list: bool) -> (usize, List<ExtraBlock>, String?) {
+        if self.effects != 0 {
+            let e = self.changes()
+            var found: (usize, List<ExtraBlock>, String?)? = none
+            if let reg = e.value.load { found = some(reg.custom.numbered_blocks(list)) }
+            unsafe { _ = e.into_ptr() }
+            if let f = found { return f }
+        }
+        let b = self.bindings else return (0, List<ExtraBlock>(), none)
+        return b.custom.value.numbered_blocks(list)
     }
 
     fn grant_inventory(mut self, player: u64) -> AbiHandle ! i32 {
@@ -1092,6 +1226,15 @@ impl CoreState {
         self.logs.clear()
         return lines
     }
+}
+
+// Vanilla's block states, from the block registry of `vanilla`, else the built-in one.
+fn vanilla_states(vanilla: Shared<Registries>?) -> StateCodec {
+    if let v = vanilla {
+        if let b = v.value.find_builtin(String("block")) { return StateCodec.new(v.value.builtin[b]) }
+    }
+    let builtin = Registries { builtin: builtin_registries(), synced: [] }
+    return StateCodec.new(builtin.builtin[builtin.find_builtin(String("block"))!])
 }
 
 // The state at `addr`, borrowed from its box, which the caller hands back with `into_ptr`.
@@ -1632,6 +1775,41 @@ impl CoreHost {
         if let reg = mut e.value.load { reg.goals.push(kept) }
         return (leave(s, e, STATUS_OK), given)
     }
+
+    // A path edit kept with the plugin's load registration, `edit` for its plugin's (CAL-2138), as
+    // a goal edit is: a block state's of a state some block has, custom blocks' as numbered so
+    // far.
+    fn path_edit(self, ctx: CtxToken, edit: own PathEditReg) -> i32 {
+        if self.features & (1u64 << FEATURE_PROVIDERS) == 0 { return STATUS_UNSUPPORTED }
+        var s = unsafe { state_at(self.state) }
+        if not ctx.in_load() or s.value.bindings == none {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        let plugin = s.value.bindings!.plugin
+        if not s.value.reserve(edit.target.len() + PATH_EDIT_BYTES) { return exhausted(s) }
+        var e = s.value.registration()
+        if edit.block and edit.state >= e.value.load!.custom.state_total() { return leave(s, e, STATUS_BAD_ARGUMENT) }
+        var clash = false
+        for r in e.value.load!.paths {
+            if r.overlaps(edit) { clash = true }
+        }
+        if clash { return leave(s, e, STATUS_CONFLICT) }
+        var kept = edit
+        kept.plugin = plugin
+        if let reg = mut e.value.load { reg.paths.push(kept) }
+        return leave(s, e, STATUS_OK)
+    }
+}
+
+// What a path edit counts against its load's effect budget, besides its type's name (CAL-2138).
+const PATH_EDIT_BYTES: usize = 24
+
+// Whether a block state can have the path type `t` of itself, `getPathTypeFromState`, so a plugin
+// may give it one (CAL-2138).
+fn block_path_type(t: u32) -> bool {
+    let types = [PATH_TYPE_BLOCKED, PATH_TYPE_OPEN, PATH_TYPE_DROP_DOWN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_FENCE, PATH_TYPE_LAVA, PATH_TYPE_WATER, PATH_TYPE_RAIL, PATH_TYPE_FIRE, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_LEAVES, PATH_TYPE_STICKY, PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_DAMAGE_CAUTIOUS]
+    return types.contains(t)
 }
 
 // What an order counts against a call's effect budget, kept or replaced.
@@ -1642,6 +1820,9 @@ const GOAL_EDIT_BYTES: usize = 48
 
 // The controls a plugin goal may take: move, look, jump and target, `Goal.Flag` (CAL-1853).
 const GOAL_CONTROLS: u32 = 15
+
+// The built-in entry list of entity types, `builtin_entries`'s (CAL-1592).
+const ENTITY_TYPE_ENTRIES: usize = 7
 
 // The first generation of plugin goals' handles (CAL-1853).
 const GOAL_HANDLES: u32 = 0x600000
@@ -1660,6 +1841,64 @@ fn in_world(v: Vec3) -> bool {
 fn in_box(box: BlockBox, x: f64, y: f64, z: f64) -> bool {
     let (bx, by, bz) = (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
     return bx >= box.min_x and bx <= box.max_x and by >= box.min_y and by <= box.max_y and bz >= box.min_z and bz <= box.max_z
+}
+
+// What a spawn of `kind` at `at` in `world` spawns, in a call with the bindings `b` (CAL-1592):
+// its type's name and the NBT it's given, none for no bytes. A call with nothing lent to draw
+// from, and a service's call, whose caller draws from the same IDs, get `wrong_phase` first.
+// Else `stale_handle` for a world that isn't one; `bad_argument` for a point outside the world's
+// bounds, as `/summon`'s; `out_of_region` in another world than the call's region's, where the
+// point's chunk is outside it, or in a call with no region; `bad_handle` for a handle that isn't
+// an entity type's; `denied` for a type that can't be summoned, or on peaceful one `/summon`
+// refuses there; `bad_layout` for bytes that aren't one tag and `bad_argument` for a tag that
+// isn't a compound or that has passengers, which a spawn doesn't take yet.
+fn spawn_checked(b: Bindings, world: AbiHandle, kind: AbiHandle, at: Vec3, nbt: List<u8>) -> (String, Tag?) ! i32 {
+    if b.subject != none or b.serving { fail STATUS_WRONG_PHASE }
+    var lent = false
+    var peaceful = false
+    if let d = b.draws {
+        lent = true
+        peaceful = d.peaceful
+    }
+    if not lent { fail STATUS_WRONG_PHASE }
+    let worlds = b.worlds.copy() else fail STATUS_WRONG_PHASE
+    let dim = usize(world.index())
+    if dim >= worlds.value.len() or worlds.value[dim].0 != world.raw { fail STATUS_STALE_HANDLE }
+    if not in_world(at) { fail STATUS_BAD_ARGUMENT }
+    if b.region == 0 or world.raw != b.region_world { fail STATUS_OUT_OF_REGION }
+    let owners = b.owners.copy() else fail STATUS_WRONG_PHASE
+    let (cx, cz) = (i32.saturate(at.x.floor()) >> 4, i32.saturate(at.z.floor()) >> 4)
+    if owners.value.of(dim, cx, cz) != b.region { fail STATUS_OUT_OF_REGION }
+    let (registry, id) = entry_of(kind) else fail STATUS_BAD_HANDLE
+    if registry != REGISTRY_ENTITY_TYPE { fail STATUS_BAD_HANDLE }
+    var name = String()
+    if id < b.custom.value.base(REGISTRY_ENTITY_TYPE) {
+        let names = builtin_entries(ENTITY_TYPE_ENTRIES)
+        let facts = type_facts()
+        if usize(id) >= names.len() { fail STATUS_BAD_HANDLE }
+        if usize(id) >= facts.len() or facts[usize(id)].flags & SUMMON == 0 { fail STATUS_DENIED }
+        if peaceful and facts[usize(id)].flags & PEACEFUL == 0 { fail STATUS_DENIED }
+        name = "minecraft:{names[usize(id)]}"
+    } else {
+        let e = b.custom.value.entry(REGISTRY_ENTITY_TYPE, id) else fail STATUS_BAD_HANDLE
+        let Def.Entity(def) = e.def else fail STATUS_BAD_HANDLE
+        if not def.summonable { fail STATUS_DENIED }
+        name = e.name.copy()
+    }
+    if nbt.is_empty() { return (name, none) }
+    var read: usize = 0
+    var accounter = Accounter.new(2097152, MAX_DEPTH - 2)
+    let tag = match read_any(nbt, mut read, mut accounter) {
+        ok(t) => t,
+        err(_) => fail STATUS_BAD_LAYOUT,
+    }
+    if read != nbt.len() { fail STATUS_BAD_LAYOUT }
+    let riders = match tag {
+        Tag.Compound(m) => m.contains("Passengers"),
+        _ => fail STATUS_BAD_ARGUMENT,
+    }
+    if riders { fail STATUS_BAD_ARGUMENT }
+    return (name, some(tag))
 }
 
 // What a read of the blocks of `box` in `world` gets before it reads them, in a call with the
@@ -2127,6 +2366,24 @@ impl HostV1 for CoreHost {
         return status
     }
 
+    // Pathfinding as plugins change it at their load (CAL-2138): a mob type's maluses, which hold
+    // over what its goals set, and the path types of block states, the same for every mob, as the
+    // level's path types are kept for all of them. A second change of the same malus or state is
+    // refused, `conflict`, as goal edits are. No search moves the mannequin, which has no AI, or the
+    // dragon, which its phases fly, so neither takes maluses.
+    fn path_malus_set(mut self, ctx: CtxToken, target: String, path_type: u32, malus: f32) -> i32 {
+        if path_type > PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER or not malus.is_finite() or malus < -1.0f32 { return STATUS_BAD_ARGUMENT }
+        if not valid_target(target) or target == "*" { return STATUS_BAD_ARGUMENT }
+        let species = species_named(target) else return STATUS_UNSUPPORTED
+        if species == MANNEQUIN or species == ENDER_DRAGON { return STATUS_UNSUPPORTED }
+        return self.path_edit(ctx, PathEditReg { plugin: 0, target: target.copy(), path_type: u8.wrap(path_type), malus: malus })
+    }
+
+    fn path_block_type_set(mut self, ctx: CtxToken, state: u32, path_type: u32) -> i32 {
+        if not block_path_type(path_type) { return STATUS_BAD_ARGUMENT }
+        return self.path_edit(ctx, PathEditReg { plugin: 0, block: true, state: state, path_type: u8.wrap(path_type) })
+    }
+
     fn permission_invalidate(mut self, ctx: CtxToken) -> i32 {
         if self.sensing() { return STATUS_WRONG_PHASE }
         var s = unsafe { state_at(self.state) }
@@ -2195,6 +2452,55 @@ impl HostV1 for CoreHost {
             return STATUS_OK
         }
         return STATUS_STALE_HANDLE
+    }
+
+    // A spawn as `/summon`'s (CAL-1592): checked here, its ID and then its seed drawn now from
+    // what the call's world lent it, and an ender dragon's eight parts' next, as `/summon` draws
+    // them, so the call's next spawn draws after them; and the entity added by the world right
+    // after the call. A `mob_ai` call, which runs inside its world's tick, lends nothing, so it
+    // may not spawn.
+    fn entity_spawn(mut self, ctx: CtxToken, world: AbiHandle, kind: AbiHandle, at: Vec3, nbt: List<u8>, out: mut AbiHandle) -> i32 {
+        let (mob, _) = self.mob_phase()
+        if mob { return STATUS_WRONG_PHASE }
+        var s = unsafe { state_at(self.state) }
+        var status = STATUS_WRONG_PHASE
+        var given: (String, Tag?)? = none
+        if let b = s.value.bindings {
+            match spawn_checked(b, world, kind, at, nbt) {
+                ok(v) => given = some(v),
+                err(e) => status = e,
+            }
+        }
+        let (name, tag) = given else {
+            unsafe { _ = s.into_ptr() }
+            return status
+        }
+        if not s.value.reserve(name.len() + nbt.len()) { return exhausted(s) }
+        let dragon = name == "minecraft:ender_dragon"
+        var drawn: (i32, i64, List<(i32, i64)>, EntityDraws)? = none
+        if let current = mut s.value.bindings {
+            if let draws = mut current.draws {
+                let id = draws.ids.take()
+                let seed = draws.seeds.take(id, draws.now)
+                var parts = List<(i32, i64)>()
+                if dragon {
+                    for _ in 0..8 {
+                        let part = draws.ids.take()
+                        parts.push((part, draws.seeds.take(part, draws.now)))
+                    }
+                }
+                drawn = some((id, seed, parts, draws))
+            }
+        }
+        let (id, seed, parts, left) = drawn else {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        var e = s.value.changes()
+        e.value.spawns.push(SpawnOrder { world: world.raw, kind: name, x: at.x, y: at.y, z: at.z, nbt: tag, id: id, seed: seed, parts: parts })
+        e.value.draws = some(left)
+        out = AbiHandle { raw: mob_handle(id) }
+        return leave(s, e, STATUS_OK)
     }
 
     // Only `mob_ai` calls read a box, its players first and then its mobs (CAL-1568).
@@ -2434,12 +2740,59 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    // `BlockStateParser.parseForBlock` of `state` with no NBT, which must read all of it, over
+    // vanilla's states and the custom blocks' (CAL-2140): `not_found` for a block there isn't,
+    // `wrong_phase` while loading for a custom block whose states aren't numbered yet, and
+    // `bad_argument` for anything else that doesn't read.
+    fn block_state_resolve(mut self, ctx: CtxToken, state: String, out: mut u32) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        let (codec, pending) = s.value.block_states(ctx)
+        unsafe { _ = s.into_ptr() }
+        var r = Reader.new(state.copy())
+        if r.can_read() and r.peek() == '#' { return STATUS_BAD_ARGUMENT }
+        let id = match r.read_identifier() {
+            ok(found) => found,
+            err(_) => return STATUS_BAD_ARGUMENT,
+        }
+        // A name stops at what can't be in one.
+        if r.can_read() and r.peek() != '[' { return STATUS_BAD_ARGUMENT }
+        let name = id.to_string()
+        if let err(_) = codec.blocks.parse(name.copy()) {
+            if let waiting = pending {
+                if waiting == name { return STATUS_WRONG_PHASE }
+            }
+            // An empty path reads only as a block a plugin registered with one, such as `demo:`;
+            // nothing else reads as `minecraft:`.
+            if id.path.is_empty() { return STATUS_BAD_ARGUMENT }
+            return STATUS_NOT_FOUND
+        }
+        var whole = Reader.new(state.copy())
+        let parsed = match parse_for_block(mut whole, codec, false) {
+            ok(b) => b,
+            err(_) => return STATUS_BAD_ARGUMENT,
+        }
+        if whole.can_read() { return STATUS_BAD_ARGUMENT }
+        out = parsed.state
+        return STATUS_OK
+    }
+
+    // `BlockStateParser.serialize` of `state`, `bad_argument` past the last state (CAL-2140).
+    fn block_state_name(mut self, ctx: CtxToken, state: u32, out: mut String) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        let (codec, _) = s.value.block_states(ctx)
+        unsafe { _ = s.into_ptr() }
+        if state >= codec.total() { return STATUS_BAD_ARGUMENT }
+        out.push_str(codec.command_text(state))
+        return STATUS_OK
+    }
+
     fn registry_register(mut self, ctx: CtxToken, registry: u32, name: String, definition: List<u8>, out: mut AbiHandle) -> i32 {
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(self.id.len() + name.len() * 2 + definition.len()) { return exhausted(s) }
         var e = s.value.registration()
         let plugin = s.value.bindings!.plugin
-        let (status, h) = if let reg = mut e.value.load { reg.custom.register_budgeted(plugin, self.id, registry, name, definition, mut s.value.effect_left, ((self.granted >> u64(CAP_MODDED_CLIENTS)) & 1) != 0) } else { panic("no load") }
+        let vanilla = s.value.bindings!.vanilla.copy()
+        let (status, h) = if let reg = mut e.value.load { reg.custom.register_budgeted(plugin, self.id, registry, name, definition, mut s.value.effect_left, vanilla, ((self.granted >> u64(CAP_MODDED_CLIENTS)) & 1) != 0) } else { panic("no load") }
         if status == STATUS_OK {
             out = s.value.bindings!.handle(registry, h.index())
         }

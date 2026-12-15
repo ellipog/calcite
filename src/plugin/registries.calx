@@ -23,9 +23,11 @@
 module plugin.registries
 
 import chat.component.{Component}
+import command.reader.{is_unquoted_unit}
 import nbt.snbt.{parse as parse_snbt}
 import nbt.tag.{Accounter, Tag, read_any}
 import plugin.abi_v1.{STATUS_BUDGET_EXCEEDED}
+import plugin.manifest.{reserved_namespace}
 import plugin.abi_v1.{AbiHandle, HANDLE_REGISTRY_ENTRY, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DENSITY_FUNCTION, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_GAME_EVENT, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_POTION, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, REGISTRY_STRUCTURE, REGISTRY_VILLAGER_PROFESSION, REGISTRY_ATTRIBUTE, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
 import protocol.play.{ClientboundBlockEntityData, ClientboundOpenScreen}
 import plugin.block_views.{BlockView, ClientFacts, box_keys, matched_state}
@@ -440,6 +442,17 @@ impl RemapTable {
     pub fn has(self, registry: u32) -> bool {
         return usize(registry) < self.maps.len() and self.maps[usize(registry)] != none
     }
+
+    /// Whether the registry's map maps the server's `id`, so the client has an entry for it.
+    pub fn gives(self, registry: u32, id: u32) -> bool {
+        if usize(registry) >= self.maps.len() {
+            return false
+        }
+        if let map = self.maps[usize(registry)] {
+            return map.contains(id)
+        }
+        return false
+    }
 }
 
 // Cycles reorder whole blocks. A sparse alias leaves the target's own ID in use,
@@ -789,18 +802,21 @@ impl PluginRegistries {
     /// `registry_register`: adds `name`, for the plugin numbered `plugin` whose namespace is
     /// `namespace`, to the registry, as `definition` says, giving its status and its handle. A
     /// name without a namespace is in the plugin's. Gives `wrong_phase` once loading is over,
-    /// `bad_argument` for a registry that isn't one, a name in another namespace or one that isn't
-    /// an ID, or a definition that doesn't read, and `conflict` for a name that's taken.
+    /// `bad_argument` for a registry that isn't one, a name in another namespace, in `minecraft`
+    /// or `calcite`, or one that isn't an ID, or a definition that doesn't read, and `conflict`
+    /// for a name that's taken.
     pub fn register(mut self, plugin: u32, namespace: String, registry: u32, name: String, definition: List<u8>) -> (i32, AbiHandle) {
         var left = usize.wrap(0xffffffffffffffffu64)
-        return self.register_budgeted(plugin, namespace, registry, name, definition, mut left)
+        return self.register_budgeted(plugin, namespace, registry, name, definition, mut left, none)
     }
 
     /// Registers `name` in `registry` for `plugin`, within the budget `left`. An item with no `base`
     /// is refused unless `modded`, a plugin with the `modded_clients` capability: a vanilla client
     /// can't be shown it. So is a block with a state a vanilla client would be shown otherwise
     /// than the server has it, and a block whose `shown` isn't a vanilla state is refused always.
-    pub fn register_budgeted(mut self, plugin: u32, namespace: String, registry: u32, name: String, definition: List<u8>, left: mut usize, modded: bool = true) -> (i32, AbiHandle) {
+    /// A name in `minecraft` or `calcite`, or one of `vanilla`'s entries, is refused: world loading
+    /// and lookups by name take each name to be one entry.
+    pub fn register_budgeted(mut self, plugin: u32, namespace: String, registry: u32, name: String, definition: List<u8>, left: mut usize, vanilla: Shared<Registries>?, modded: bool = true) -> (i32, AbiHandle) {
         if self.frozen {
             self.late += 1
             return self.failed(STATUS_WRONG_PHASE, String("custom entries are added while plugins load"))
@@ -816,9 +832,17 @@ impl PluginRegistries {
         if id.namespace != namespace {
             return self.failed(STATUS_BAD_ARGUMENT, "{full} isn't in the namespace {namespace}")
         }
+        if reserved_namespace(id.namespace.copy()) {
+            return self.failed(STATUS_BAD_ARGUMENT, "{full} is in {id.namespace}, a namespace reserved for vanilla and Calcite")
+        }
         let key = id.to_string()
         if key.utf16_len() > usize.wrap(MAX_STRING) {
             return self.failed(STATUS_BAD_ARGUMENT, "registry entry ID exceeds {MAX_STRING} characters")
+        }
+        if let v = vanilla {
+            if vanilla_has(v.value, registry, key.copy()) {
+                return self.failed(STATUS_BAD_ARGUMENT, "{key} is vanilla's entry of {registry_name(registry).0}")
+            }
         }
         if self.by_name[usize(registry)].contains(key) {
             return self.failed(STATUS_CONFLICT, "{key} is already registered")
@@ -975,6 +999,25 @@ impl PluginRegistries {
             out.push(ExtraBlock { name: e.name.copy(), properties: b.properties.copy(), default_offset: b.default_offset })
         }
         return out
+    }
+
+    /// How many custom blocks have their states numbered; those blocks as the state codec numbers
+    /// them, in ID order, when `list`, else none; and the name of the first whose states aren't
+    /// yet, the last block while loading: the states a name resolves to so far (CAL-2140).
+    pub fn numbered_blocks(self, list: bool) -> (usize, List<ExtraBlock>, String?) {
+        var count = 0usize
+        var out = List<ExtraBlock>()
+        for e in self.entries[usize(REGISTRY_BLOCK)] {
+            let Def.Block(b) = e.def else continue
+            if not b.numbered {
+                return (count, out, some(e.name.copy()))
+            }
+            count += 1
+            if list {
+                out.push(ExtraBlock { name: e.name.copy(), properties: b.properties.copy(), default_offset: b.default_offset })
+            }
+        }
+        return (count, out, none)
     }
 
     /// `codec` with the custom blocks' states after vanilla's, which every saved palette is read
@@ -1200,6 +1243,18 @@ fn vanilla_size(registries: Registries, r: u32) -> u32 {
         1 => u32.wrap(registries.synced[i].entries.len()),
         _ => u32.wrap(registries.world[i].entries.len()),
     }
+}
+
+// Whether `key` is one of the first vanilla_size entries of the registry `r` in `registries`.
+fn vanilla_has(registries: Registries, r: u32, key: String) -> bool {
+    let (name, kind) = registry_name(r)
+    let found: i32? = match kind {
+        0 => if let i = registries.find_builtin(name) { registries.builtin[i].id_named(key) } else { none },
+        1 => if let i = registries.find(name) { registries.synced[i].id_named(key) } else { none },
+        _ => if let i = registries.find_world(name) { registries.world[i].id_named(key) } else { none },
+    }
+    let id = found else return false
+    return id >= 0 and u32.wrap(id) < vanilla_size(registries, r)
 }
 
 // The registry `r` names, and whether it's built in (0), synchronized (1) or a world one (2).
@@ -1545,6 +1600,20 @@ fn read_def(registry: u32, tag: Tag) -> Def ! String {
 }
 
 // A block's states from `tag`'s `properties`, `default` and `states`, into `b`.
+// Whether a command reads `text` unquoted, as `StringReader.readString` does, which a property's
+// name and each of its values must be for a state's name to read back as that state (CAL-2140).
+fn command_word(text: String) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    for c in text.chars() {
+        if not is_unquoted_unit(c) {
+            return false
+        }
+    }
+    return true
+}
+
 fn read_states(b: mut BlockDef, tag: Tag, left: mut usize) -> bool ! String {
     let Tag.Compound(m) = tag else fail "not a compound"
     var props = List<(String, List<String>)>()
@@ -1557,6 +1626,9 @@ fn read_states(b: mut BlockDef, tag: Tag, left: mut usize) -> bool ! String {
         // In name order, as vanilla's are, the last changing fastest.
         names.sort()
         for name in names {
+            if not command_word(name) {
+                fail "the property {name} isn't ASCII letters, digits, `_`, `-`, `.` and `+`"
+            }
             let Tag.List(vs) = pm[name] else fail "the property {name} isn't a list of values"
             if vs.is_empty() {
                 fail "the property {name} has no values"
@@ -1572,6 +1644,9 @@ fn read_states(b: mut BlockDef, tag: Tag, left: mut usize) -> bool ! String {
                     Tag.Int(i) => "{i}",
                     Tag.Byte(i) => if i != 0 { String("true") } else { String("false") },
                     _ => fail "a value of {name} isn't a string",
+                }
+                if not command_word(text) {
+                    fail "the value {text} of {name} isn't ASCII letters, digits, `_`, `-`, `.` and `+`"
                 }
                 if seen.contains(text) {
                     fail "the property {name} has {text} twice"

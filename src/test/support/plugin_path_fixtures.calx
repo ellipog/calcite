@@ -1,0 +1,117 @@
+/// The plugins of `test.plugin_paths` (CAL-2138), built with the `mob_ai` fixtures so CI publishes
+/// them together.
+module test.support.plugin_path_fixtures
+
+/// The game time from which the paths plugin fails each tick's start.
+pub const FAULT_TIME: i64 = 1000000
+
+// Adds the block `paths:goo`, made as a dead bush is, which unlike short grass a vanilla client
+// doesn't move about its block, so a plugin without `modded_clients` may add it. Its load first
+// checks each status a path edit may return before it edits anything; a check that fails returns
+// its own number below -100. Then it types the goo as damaging, has the zombie keep out of what's
+// beside a damaging block and the skeleton out of water, checks a second edit of each clashes, and
+// logs the goo's state. Each tick's start checks a path edit is refused once loading is over, and
+// fails from @FAULT@ on.
+pub const PATHS: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_EVENT, EVENT_TICK_START, LOG_LEVEL_INFO, PATH_TYPE_DAMAGING, PATH_TYPE_DAMAGING_IN_NEIGHBOR, PATH_TYPE_WALKABLE, PATH_TYPE_WATER, REGISTRY_BLOCK, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_OK, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
+
+const FAULT_TIME: i64 = @FAULT@
+
+// `{template: "minecraft:dead_bush"}` in network NBT.
+fn bush_like() -> List<u8> {
+    var out: List<u8> = [10, 8, 0, 8]
+    out.extend(String("template").to_bytes())
+    let name = String("minecraft:dead_bush").to_bytes()
+    out.push(0)
+    out.push(u8.wrap(name.len()))
+    out.extend(name)
+    out.push(0)
+    return out
+}
+
+// Each status an edit returns before it edits anything, the goo's state being `goo`, the last.
+fn checks(ctx: u64, goo: u32) -> i32 {
+    let zombie = String("minecraft:zombie")
+    let all: List<(i32, i32)> = [
+        (abi.path_malus_set(ctx, zombie.copy(), 27, 1.0f32), STATUS_BAD_ARGUMENT),
+        (abi.path_malus_set(ctx, zombie.copy(), PATH_TYPE_WATER, f32.NAN), STATUS_BAD_ARGUMENT),
+        (abi.path_malus_set(ctx, zombie.copy(), PATH_TYPE_WATER, f32.INFINITY), STATUS_BAD_ARGUMENT),
+        (abi.path_malus_set(ctx, zombie.copy(), PATH_TYPE_WATER, -1.5f32), STATUS_BAD_ARGUMENT),
+        (abi.path_malus_set(ctx, String("*"), PATH_TYPE_WATER, 1.0f32), STATUS_BAD_ARGUMENT),
+        (abi.path_malus_set(ctx, String("not a name"), PATH_TYPE_WATER, 1.0f32), STATUS_BAD_ARGUMENT),
+        (abi.path_malus_set(ctx, String("minecraft:item"), PATH_TYPE_WATER, 1.0f32), STATUS_UNSUPPORTED),
+        (abi.path_malus_set(ctx, String("minecraft:mannequin"), PATH_TYPE_WATER, 1.0f32), STATUS_UNSUPPORTED),
+        (abi.path_malus_set(ctx, String("minecraft:ender_dragon"), PATH_TYPE_WATER, 1.0f32), STATUS_UNSUPPORTED),
+        (abi.path_block_type_set(ctx, goo, PATH_TYPE_WALKABLE), STATUS_BAD_ARGUMENT),
+        (abi.path_block_type_set(ctx, goo, 27), STATUS_BAD_ARGUMENT),
+        (abi.path_block_type_set(ctx, goo + 1, PATH_TYPE_DAMAGING), STATUS_BAD_ARGUMENT),
+    ]
+    for i in 0..all.len() {
+        let (got, want) = all[i]
+        if got != want { return -101 - i32.wrap(i) }
+    }
+    return 0
+}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var block = 0u64
+    var goo = 0u32
+    if abi.registry_register(ctx, REGISTRY_BLOCK, String("goo"), bush_like(), mut block) != STATUS_OK { return -1 }
+    if abi.block_states_register(ctx, block, [10, 0], mut goo) != STATUS_OK or goo == 0 { return -2 }
+    let checked = checks(ctx, goo)
+    if checked != 0 { return checked }
+    let zombie = String("minecraft:zombie")
+    if abi.path_block_type_set(ctx, goo, PATH_TYPE_DAMAGING) != STATUS_OK { return -3 }
+    if abi.path_block_type_set(ctx, goo, PATH_TYPE_WATER) != STATUS_CONFLICT { return -4 }
+    if abi.path_malus_set(ctx, zombie.copy(), PATH_TYPE_DAMAGING_IN_NEIGHBOR, -1.0f32) != STATUS_OK { return -5 }
+    if abi.path_malus_set(ctx, zombie.copy(), PATH_TYPE_DAMAGING_IN_NEIGHBOR, 2.0f32) != STATUS_CONFLICT { return -6 }
+    if abi.path_malus_set(ctx, String("minecraft:skeleton"), PATH_TYPE_WATER, -1.0f32) != STATUS_OK { return -7 }
+    var h = 0u64
+    if abi.event_subscribe(ctx, EVENT_TICK_START, 1, mut h) != STATUS_OK { return -8 }
+    if abi.log(ctx, LOG_LEVEL_INFO, "goo {goo}") < 0 { return -9 }
+    return STATUS_OK
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, _target: u64, len: u32) -> i32 {
+    if kind != CALL_KIND_EVENT { return -1 }
+    if abi.path_malus_set(ctx, String("minecraft:zombie"), PATH_TYPE_WATER, 1.0f32) != STATUS_WRONG_PHASE { return -2 }
+    if abi.path_block_type_set(ctx, 0, PATH_TYPE_WATER) != STATUS_WRONG_PHASE { return -3 }
+    // `{tick: <game time>}` in network NBT: the long is its 8th to 15th bytes.
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or input.len() != 17 { return -4 }
+    var tick = 0i64
+    for i in 8usize..16 {
+        tick = (tick << 8) | i64(input[i])
+    }
+    return if tick >= FAULT_TIME { -5 } else { 0 }
+}
+"#
+
+// Types short grass, its state resolved by name, as damaging and keeps the husk out of water with
+// @EDITS@, and else edits nothing; it logs which.
+pub const TUFTS: str = #"
+import calcite.abi
+import calcite.{LOG_LEVEL_INFO, PATH_TYPE_DAMAGING, PATH_TYPE_WATER, STATUS_OK}
+
+const EDITS: bool = @EDITS@
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    if EDITS {
+        var grass = 0u32
+        if abi.block_state_resolve(ctx, String("minecraft:short_grass"), mut grass) != STATUS_OK { return -4 }
+        if abi.path_block_type_set(ctx, grass, PATH_TYPE_DAMAGING) != STATUS_OK { return -1 }
+        if abi.path_malus_set(ctx, String("minecraft:husk"), PATH_TYPE_WATER, -1.0f32) != STATUS_OK { return -2 }
+    }
+    if abi.log(ctx, LOG_LEVEL_INFO, "edits {EDITS}") < 0 { return -3 }
+    return STATUS_OK
+}
+
+@export_c("calcite_v1_on_call")
+fn call(_ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
+    return -1
+}
+"#

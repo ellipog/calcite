@@ -80,10 +80,10 @@ grant = ["registries"]
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `registry_register(registry, name, definition)` | 向某个 `REGISTRY_*` 注册表添加一个条目并返回其句柄。`name` 位于插件的命名空间（即插件 ID）中：`lamp` 和 `lamps:lamp` 相同。`definition` 是由下列键组成的 NBT 复合标签。 | 没有 `registries` 时返回 `missing_capability`。加载之后调用返回 `wrong_phase`。注册表不存在、名称不是 ID 或位于其他命名空间，定义不是 NBT 复合标签或无法读取，没有 `modded_clients` 时物品没有 `base`，方块的 `shown` 不是原版方块状态，或没有 `modded_clients` 时原版客户端对方块的预测与服务器不同，返回 `bad_argument`。名称已被占用时返回 `conflict`。定义对本次调用而言过大时返回 `budget_exceeded`。 |
+| `registry_register(registry, name, definition)` | 向某个 `REGISTRY_*` 注册表添加一个条目并返回其句柄。`name` 位于插件的命名空间（即插件 ID）中：`lamp` 和 `lamps:lamp` 相同。`definition` 是由下列键组成的 NBT 复合标签。 | 没有 `registries` 时返回 `missing_capability`。加载之后调用返回 `wrong_phase`。注册表不存在、名称不是 ID、位于其他命名空间或是保留名称（位于 `minecraft` 或 `calcite` 中，或是原版已有的条目），定义不是 NBT 复合标签或无法读取，没有 `modded_clients` 时物品没有 `base`，方块的 `shown` 不是原版方块状态，或没有 `modded_clients` 时原版客户端对方块的预测与服务器不同，返回 `bad_argument`。名称已被占用时返回 `conflict`。定义对本次调用而言过大时返回 `budget_exceeded`。 |
 | `block_states_register(block, properties)` | 为自定义方块指定其状态，并返回第一个状态的 ID。其余状态按混合进制顺序排列，属性按名称排序，最后一个属性变化最快。 | `missing_capability`。加载之后、方块的状态已经指定过，或已注册下一个方块时返回 `wrong_phase`。句柄不是自定义方块时返回 `bad_handle`。方块属于其他插件时返回 `denied`。属性无法读取、`shown` 不是原版方块状态，或没有 `modded_clients` 时原版客户端对某个状态的预测与服务器不同，返回 `bad_argument`。`budget_exceeded`。 |
 
-`properties` 是一个复合标签，包含：`properties`，每个属性的取值列表；`default`，默认状态的取值；以及 `states`，一个复合标签列表，每项包含 `when`（所匹配的属性值）和这些状态自己的光照、形状和信号等方块键。一个方块最多可以有 65,536 个状态。从某个 `i32` 起逐一递增的取值（如 `0`、`1`、`2`）构成整数属性，其值为 `i32`，因此从 2,147,483,647 或更小的值开始并超过它的连续取值会以 `bad_argument` 被拒绝。方块的状态也可以用相同的键写在其定义中。请在注册下一个方块之前指定：没有指定状态的方块只有一个状态。
+`properties` 是一个复合标签，包含：`properties`，每个属性的取值列表；`default`，默认状态的取值；以及 `states`，一个复合标签列表，每项包含 `when`（所匹配的属性值）和这些状态自己的光照、形状和信号等方块键。属性名和取值只能是 ASCII 字母、数字、`_`、`-`、`.` 和 `+`，即命令不加引号就能读取的字符。一个方块最多可以有 65,536 个状态。从某个 `i32` 起逐一递增的取值（如 `0`、`1`、`2`）构成整数属性，其值为 `i32`，因此从 2,147,483,647 或更小的值开始并超过它的连续取值会以 `bad_argument` 被拒绝。方块的状态也可以用相同的键写在其定义中。请在注册下一个方块之前指定：没有指定状态的方块只有一个状态。
 
 `id_resolve` 按名称查找自定义条目，与查找原版条目相同。
 
