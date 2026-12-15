@@ -1,0 +1,84 @@
+---
+title: Capabilities and budgets
+description: The capabilities a plugin asks for, the time and memory each of its calls gets, and what happens when a call faults.
+---
+
+# Capabilities and budgets
+
+A plugin asks for capabilities in its `plugin.toml`, and the operator grants those that aren't granted on request. Each call into the plugin runs on a time budget and within a memory cap. A call that panics or runs past its budget faults, and a plugin that faults too often is disabled until the server restarts.
+
+## Capabilities
+
+A capability is something the plugin is allowed, such as `files` or `net_http`. The plugin lists the ones it needs in `plugin.toml`:
+
+```toml
+id = "notes"
+version = "0.1.0"
+api_version = "1.0"
+capabilities = ["files", "net_http"]
+```
+
+Of the 19 capabilities, 9 are granted on request. The other 10 also need the operator to grant them in `plugins/capabilities.toml`, where `deny` takes away one granted on request:
+
+```toml
+[plugins.notes]
+grant = ["net_http"]
+deny = ["files"]
+```
+
+A plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, which only `grant` gives. The [reference](api/README.md#capabilities) lists which capabilities are granted on request.
+
+A plugin that asks for a capability it isn't granted still loads. The console names what it wasn't granted, `has_capability` returns false for it, and each function that needs it returns `missing_capability`. A [reload](reloading.md) whose new version would be granted other capabilities is refused, so the change needs a restart.
+
+## Budgets
+
+| Call | Budget |
+|---|---|
+| Most calls in a tick: events, commands, tasks | The tick budget, 10 ms by default, shared by the plugin's calls in the tick. Each call gets what the tick has left of it. |
+| A call for what a client sent, such as a `"player_move"` handler | The tick budget for each call, with each client's calls held to a share of one more tick budget ([floods](events.md#floods)) |
+| A world generation stage | The worldgen budget, 500 ms by default, for each chunk stage |
+| Another plugin's call of one of its [services](services.md#time) | The tick budget for each call, apart from its own calls in the tick, and no more than its caller has left less 1 ms |
+| `on_load` and `on_unload` | 5 s, or 500 ms for a WebAssembly plugin |
+
+Once a plugin's calls in a tick have spent its tick budget, its later calls in that tick are skipped, with no fault.
+
+The operator sets the defaults with `plugin-tick-budget-ms` (1 to 1000) and `plugin-worldgen-budget-ms` (1 to 60000) in `calcite.properties`, and a plugin's own in `plugins/capabilities.toml`, where `tick-budget-ms` goes up to 60000 and `worldgen-budget-ms` up to 600000:
+
+```toml
+[plugins.notes]
+tick-budget-ms = 20
+worldgen-budget-ms = 1000
+heap-mb = 512
+```
+
+### What a budget measures
+
+A budget counts the CPU time the plugin's thread spends on the call, the host functions it calls included. Time the thread spends waiting to run, as when the machine is overloaded or swapping, doesn't count. A call that takes more than four times its budget in real time, and at least 50 ms, is over budget whatever its CPU time, so one that sleeps or waits on a lock or I/O still can't hold the tick up.
+
+### How a call is stopped
+
+- **Native.** Code built with `--plugin` counts fuel at loop back-edges and function entries, 1,000,000 for each millisecond of budget, and a call that runs out stops where it is. A call that runs past its budget without running out, such as one that spends its time in the host or sleeping, runs to its end and faults as it returns.
+- **WebAssembly.** Fuel counts instructions, 2,000,000 for each millisecond of budget, so a runaway loop stops at the same instruction on every machine. The engine also checks the time each millisecond and stops a call about 1 ms after it passes its whole budget or its real-time limit (16 ms on Windows). A call that ends over what its tick had left faults as it returns.
+
+## Memory
+
+`plugin-heap-mb` in `calcite.properties` (256 MiB by default, 1 to 1024) or a plugin's own `heap-mb` caps its memory.
+
+- **Native.** Each call runs in a heap of the plugin's own that holds up to the cap and is reset when the call returns. A call that fills it panics, which is a fault. What a plugin keeps between calls lives in the host, such as its [data and config](data-and-config.md), and in the registration handles it sets in `on_load`.
+- **WebAssembly.** The cap is on each instance's linear memory, which lasts between calls and never shrinks. The plugin's calls share one instance, and a terrain plugin has up to 16 more for its worldgen stages. The module can't grow its memory past the cap: a Calx plugin panics, which is a fault.
+
+## Faults
+
+A call faults when:
+
+- it panics, or a WebAssembly call traps,
+- it runs out of fuel or past its budget,
+- its `on_call` returns a negative status, except a service's or a handler's for another plugin's event, whose status goes back to its caller.
+
+All but a negative status write `crash-reports/plugin-<time>-<id>.txt`, laid out as vanilla's crash reports are. After a panic, a trap or a call stopped over its budget, a WebAssembly plugin's instance refuses every later call, which faults, until the plugin is reloaded, though its worldgen stages get a fresh instance. A native plugin's next call runs as usual.
+
+After `plugin-fault-limit` faults (5 by default) within `plugin-fault-window-seconds` (60 by default), the plugin is disabled: it's called no more, its heap is freed, and the terminal, the log and the operators in chat are told. It stays disabled until the server restarts, since `/calcite plugin reload` takes only a running plugin. A plugin with world generation in flight is disabled once that settles.
+
+## Quarantine
+
+Isolation can't contain everything a trusted native plugin does: a crash in its `unsafe` code, such as a segmentation fault, ends the server. Each call runs under the context `plugin:<id>:<handler>`, so the crash report names the plugin, and the server [quarantines](../hosting.md#the-crash-report-and-the-quarantine) it. It doesn't load at the next start until an operator takes its entry off with `quarantine release`, by the number `quarantine list` gives it.
