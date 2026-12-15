@@ -24,6 +24,7 @@
 module server.plugin_set
 
 import plugin.bundle.{BUNDLE_EXT, Kind as ArtifactKind, ReadError, discover, may_have_plugins, read_bundle_bytes}
+import plugin.directory_index.{VerifiedBlob}
 import plugin.directory_review.{submission}
 import plugin.manifest.{Manifest, id_problem}
 import server.i18n.{
@@ -49,6 +50,7 @@ pub const ROLLBACK_POINT: str = "plugin-rollback-point.txt"
 pub const RESTORE_PENDING: str = "plugin-restore-pending.txt"
 
 const RECORD_HEAD: str = "calcite plugin set 1"
+const PLUGINS_ONLY: str = "plugins-only\n"
 const PENDING_HEAD: str = "calcite plugin restore 1"
 const PLUGINS: str = "plugins"
 const DATA: str = "plugins-data"
@@ -227,7 +229,8 @@ fn read_checked(p: String) -> List<u8> ! SetProblem {
 
 // Writes `bytes` to `to` as a new file, synced, then reads it back: a copy is only ever taken as
 // one once its bytes read back the same.
-fn write_verified(to: String, bytes: List<u8>, run: mut Run) ! SetProblem {
+fn write_verified(to: String, bytes: own List<u8>, run: mut Run) ! SetProblem {
+    let digest = sha256(bytes)
     try run.hit("copy")
     if let p = path.parent_dir(to.copy()) {
         if let err(e) = make_dir_all(p.copy()) {
@@ -238,7 +241,7 @@ fn write_verified(to: String, bytes: List<u8>, run: mut Run) ! SetProblem {
         ok(f) => f,
         err(e) => fail SetProblem.Write(to.copy(), fs_words(e)),
     }
-    if let err(e) = file.write_parts([(0u64, bytes.copy())], true) {
+    if let err(e) = file.write_parts([(0u64, bytes)], true) {
         if let err(_) = file.close() {}
         fail SetProblem.Write(to.copy(), fs_words(e))
     }
@@ -247,7 +250,7 @@ fn write_verified(to: String, bytes: List<u8>, run: mut Run) ! SetProblem {
     }
     try run.hit("verify")
     let back = try read_checked(to.copy())
-    if hex(sha256(back)) != hex(sha256(bytes)) {
+    if sha256(back) != digest {
         fail SetProblem.Mismatch(to.copy())
     }
 }
@@ -418,9 +421,9 @@ fn build_tree(src: String, base: String, root: str, items: mut List<Item>, check
                 if check_list and (digest != items[i].sha256 or u64(bytes.len()) != items[i].size) {
                     fail SetProblem.Damaged(src.copy(), "{root}/{rel}")
                 }
-                try write_verified(to, bytes.copy(), mut run)
-                items[i].sha256 = digest
                 items[i].size = u64(bytes.len())
+                try write_verified(to, bytes, mut run)
+                items[i].sha256 = digest
             },
             Kind.Link => {
                 if let p = path.parent_dir(to.copy()) {
@@ -540,11 +543,16 @@ fn read_small(p: String) -> String? {
 /// The snapshot `/update rollback` would go back to, where there's one.
 pub fn rollback_point(backups: String) -> String? {
     let text = read_small(path.join(backups, String(ROLLBACK_POINT))) else return none
-    let dir = text.trim().copy()
+    let dir = if text.starts_with(PLUGINS_ONLY) { text[PLUGINS_ONLY.len()..].trim().copy() } else { text.trim().copy() }
     if dir.is_empty() or not is_dir(dir.copy()) {
         return none
     }
     return some(dir)
+}
+
+/// Whether restoring the plugin set should leave the current server binary alone.
+pub fn rollback_plugins_only(backups: String) -> bool {
+    return (read_small(path.join(backups, String(ROLLBACK_POINT))) ?? String()).starts_with(PLUGINS_ONLY)
 }
 
 /// Whether a rollback goes in at the next boot.
@@ -1080,14 +1088,32 @@ fn submission_id(text: String) -> String? {
 /// Installs `releases` into `paths.plugins`, as described above. `backups` is where its snapshot
 /// goes. It takes effect at the next restart. On a failure every change is put back, or
 /// `Stuck` says what to copy back by hand.
-pub fn install(paths: PluginPaths, backups: String, releases: List<Release>, fault: String = String()) -> Installed ! InstallProblem {
+pub fn install(paths: PluginPaths, backups: String, releases: own List<Release>, fault: String = String()) -> Installed ! InstallProblem {
+    for release in releases {
+        try check_release(release)
+    }
+    return try install_checked(paths, backups, releases, false, false, fault)
+}
+
+/// Installs only bytes checked against the signed directory index.
+pub fn install_verified(paths: PluginPaths, backups: String, blobs: own List<VerifiedBlob>, plugins_only: bool) -> Installed ! InstallProblem {
+    var pending = blobs
+    pending.reverse()
+    var releases = List<Release>()
+    while let blob = pending.pop() {
+        let release = blob.release()
+        releases.push(Release { id: release.id, version: release.version, sha256: release.sha256, bytes: blob.into_bytes() })
+    }
+    return try install_checked(paths, backups, releases, true, plugins_only, String())
+}
+
+fn install_checked(paths: PluginPaths, backups: String, releases: own List<Release>, verified_update: bool, plugins_only: bool, fault: String) -> Installed ! InstallProblem {
     var run = Run.new(fault)
     var ids = List<String>()
     for r in releases {
         if ids.contains(r.id.copy()) {
             fail InstallProblem.Twice(r.id.copy())
         }
-        try check_release(r.copy())
         ids.push(r.id.copy())
     }
     var places = List<Placed>()
@@ -1104,6 +1130,9 @@ pub fn install(paths: PluginPaths, backups: String, releases: List<Release>, fau
                 place.old_existed_at_to = at == to
             }
         }
+        if verified_update and exists_at(to.copy()) and not place.old_existed_at_to {
+            fail InstallProblem.Set(SetProblem.Exists(to.copy()))
+        }
         place.old_existed_at_to = place.old_existed_at_to or is_file(to.copy())
         places.push(place)
     }
@@ -1119,7 +1148,8 @@ pub fn install(paths: PluginPaths, backups: String, releases: List<Release>, fau
     // rollback` the set from before. Where the files all go back, so does the point before.
     let point = path.join(backups.copy(), String(ROLLBACK_POINT))
     let point_before = read_small(point.copy())
-    if let err(e) = write_small(point.copy(), "{snap.dir}\n", mut run, "point") {
+    let prefix = if plugins_only { PLUGINS_ONLY } else { "" }
+    if let err(e) = write_small(point.copy(), "{prefix}{snap.dir}\n", mut run, "point") {
         fail InstallProblem.Set(e)
     }
     match put_all(paths.copy(), releases, mut places, mut run) {
@@ -1152,13 +1182,15 @@ fn part_of(paths: PluginPaths, id: String) -> String {
     return path.join(paths.plugins.copy(), ".calcite-install-{id}.part")
 }
 
-fn put_all(paths: PluginPaths, releases: List<Release>, places: mut List<Placed>, run: mut Run) ! SetProblem {
+fn put_all(paths: PluginPaths, releases: own List<Release>, places: mut List<Placed>, run: mut Run) ! SetProblem {
+    var pending = releases
+    pending.reverse()
     var i: usize = 0
-    while i < releases.len() {
-        let part = part_of(paths.copy(), releases[i].id.copy())
+    while let r = pending.pop() {
+        let part = part_of(paths.copy(), r.id.copy())
         try remove_part(part.copy())
         try run.hit("write")
-        try write_verified(part.copy(), releases[i].bytes.copy(), mut run)
+        try write_verified(part.copy(), r.bytes, mut run)
         try run.hit("swap")
         if let err(e) = rename_synced(part.copy(), places[i].to.copy()) {
             fail SetProblem.Move(part.copy(), places[i].to.copy(), fs_words(e))
