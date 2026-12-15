@@ -15,15 +15,17 @@ Um objeto é criado oculto, mostrado aos jogadores um de cada vez e destruído p
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
-| `virtual_create(kind, spec)` | Cria um objeto de um tipo `VIRTUAL_KIND_*` a partir de um compound NBT, ainda sem mostrá-lo a ninguém. Região ou instância global. | `unsupported` para um tipo que não foi feito, `bad_layout` se `spec` não decodifica, `bad_argument` se quebra as regras do tipo, `denied` além dos 4096 objetos do plugin. |
-| `virtual_update(object, spec)` | Altera os campos que `spec` traz e reenvia o objeto aos jogadores que o veem. Região ou instância global. | `bad_layout`, `bad_argument`, `denied` além do limite de um jogador. |
-| `virtual_show(object, player)` | Mostra o objeto a um jogador na região que faz a chamada. Mostrar de novo não faz nada. | `stale_handle` se o jogador saiu, `denied` além do limite dele. |
+| `virtual_create(kind, spec)` | Cria um objeto de um tipo `VIRTUAL_KIND_*` a partir de um compound NBT, ainda sem mostrá-lo a ninguém. Região ou instância global. | `unsupported` para um tipo que não foi feito, `bad_layout` se `spec` não decodifica, `bad_argument` se quebra as regras do tipo, `denied` além dos 4096 objetos do plugin ou dos 128 MiB que os objetos de todos os plugins dividem. |
+| `virtual_update(object, spec)` | Altera os campos que `spec` traz e reenvia o objeto aos jogadores que o veem. Região ou instância global. | `bad_layout`, `bad_argument`, `denied` além do limite de um jogador ou dos 128 MiB que os objetos de todos os plugins dividem. |
+| `virtual_show(object, player)` | Mostra o objeto a um jogador na região que faz a chamada. Mostrar de novo não faz nada. | `stale_handle` se o jogador saiu, `denied` além do limite dele ou dos 128 MiB que os objetos de todos os plugins dividem. |
 | `virtual_hide(object, player)` | Oculta o objeto de um jogador na região que faz a chamada. Ocultar de novo não faz nada. | `stale_handle` se o jogador saiu. |
 | `virtual_destroy(object)` | Remove o objeto de todos os jogadores que o veem. Região ou instância global. | |
 
 Toda chamada também falha com `bad_handle` para um handle que não é um dos objetos do plugin, e com `stale_handle` para um já destruído.
 
 Uma chamada do plugin (um handler, uma tarefa ou um comando) pode fazer no máximo 16384 mudanças nos seus objetos, e juntas elas podem tocar no máximo 1048576 blocos falsos: os blocos de um spec contam uma vez, e de novo para cada jogador a quem são enviados quando um objeto é mostrado, escondido, mudado ou destruído. Uma mudança além de qualquer um dos dois limites falha com `denied`, exceto a primeira mudança de uma chamada, que é feita não importa quantos blocos toque, então um objeto mostrado a muitos jogadores sempre pode ser mudado ou destruído.
+
+Os objetos de todos os plugins dividem um total de 128 MiB, então os objetos de um plugin podem deixar sem espaço os de outro. Um objeto conta o que um reinício a quente leva dele: 16 bytes por bloco falso, os campos de uma entidade falsa ou holograma (os mesmos bytes que o limite de 256 KiB dele conta), 16 bytes por jogador a quem é mostrado, e 32 bytes mais os nomes do mundo e do plugin dele. Uma criação, uma exibição ou uma atualização que faça um objeto ocupar mais falha com `denied` se passar do total, e o servidor registra um aviso com o nome do plugin, no máximo uma vez por minuto para cada plugin. Destruir ou esconder um objeto, ou uma atualização que o faça ocupar menos, devolve o espaço.
 
 Ainda não estão no host: `inventory_open_virtual`. Ela retorna `unsupported`.
 
@@ -97,7 +99,7 @@ Um objeto de entidade falsa é uma entidade de qualquer tipo que possa ser envia
 | `rotation` | Lista de 2 floats | O giro horizontal e vertical, em graus. 0 e 0 se não for dado. |
 | `range` | Int | De quantos blocos de distância na horizontal um jogador o vê, de 1 até o alcance do próprio tipo, que também é o padrão. |
 | `type` | String | Só entidade falsa. O tipo de entidade, como `"zombie"` ou `"minecraft:block_display"`. Obrigatório ao criar. |
-| `data` | Int | Só entidade falsa. O dado do pacote de surgimento, como o ID de estado de um bloco que cai. 0 se não for dado. |
+| `data` | Int | Só entidade falsa. O dado do pacote de surgimento, como o ID de estado de um bloco que cai, que cada cliente recebe com o número que esse cliente dá a esse estado, como com um bloco que cai de verdade. 0 se não for dado. |
 | `invisible` | Byte | Só entidade falsa. 1 para invisível, 0 se não. |
 | `pose` | String | Só entidade falsa. A postura, pelo nome em minúsculas, como `"crouching"` ou `"sleeping"`. |
 | `lines` | Lista | Só holograma. Cada linha é uma string ou um componente de texto, no máximo 256. |
@@ -105,7 +107,7 @@ Um objeto de entidade falsa é uma entidade de qualquer tipo que possa ser envia
 
 `nbt` pode dar `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` e `TicksFrozen` para qualquer tipo. Uma entidade de exibição de bloco, item ou texto também pode dar os campos de exibição (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`) e os próprios: `block_state`; `item` e `item_display`; ou `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` e `alignment`. Uma interação pode dar `width`, `height` e `response`. Um valor é lido como o próprio carregamento da entidade o lê, então um que ele não consegue ler fica no padrão. O texto de um holograma vem das `lines`, não de `nbt`.
 
-Uma atualização pode trazer qualquer um desses campos e mantém o resto. Os valores em `nbt` são somados aos dados antes. Um `type` novo pega o alcance desse tipo, a menos que `range` seja dado, e mantém só os valores de `nbt` que qualquer tipo pode ter. Cada jogador vê no máximo 4096 entidades falsas somando os objetos de todos os plugins. Os campos de um objeto, com suas linhas e os valores de `nbt` de todas as atualizações, ocupam no máximo 256 KiB, e contam para os 1048576 blocos falsos de uma invocação como um, mais um a cada 16 bytes. As entidades falsas e os hologramas de um plugin ocupam no máximo 32 MiB no total, e uma criação ou atualização que passe disso dá `denied`.
+Uma atualização pode trazer qualquer um desses campos e mantém o resto. Os valores em `nbt` são somados aos dados antes. Um `type` novo pega o alcance desse tipo, a menos que `range` seja dado, e mantém só os valores de `nbt` que qualquer tipo pode ter. Cada jogador vê no máximo 4096 entidades falsas somando os objetos de todos os plugins. Os campos de um objeto, com suas linhas e os valores de `nbt` de todas as atualizações, ocupam no máximo 256 KiB, suas strings no máximo 65535 bytes cada em Modified UTF-8, e suas listas e compostos no máximo 512 níveis de profundidade como um reinício a quente os leva, onde uma linha fica quatro níveis dentro e um valor de `nbt` dois. Contam para os 1048576 blocos falsos de uma invocação como um, mais um a cada 16 bytes. As entidades falsas e os hologramas de um plugin ocupam no máximo 32 MiB no total, e uma criação ou atualização que passe disso dá `denied`.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -133,7 +135,7 @@ Só o cliente vê uma entidade falsa. Ela não se move, não cai nem faz sons po
 
 Uma recarga remove os objetos da versão antiga de todo jogador assim que a nova versão carrega, e daí em diante os handles antigos estão vencidos. Se a recarga falhar, a versão antiga mantém os objetos dela. Descarregar um plugin, ou desativá-lo após uma falha, remove os objetos dele.
 
-Um reinício a quente leva cada objeto, o handle dele e quem o vê. Um jogador mantido em jogo continua vendo o que via, e um que passa de novo pela configuração recebe os chunks com os blocos falsos dentro. As entidades falsas são removidas e enviadas de novo quando o jogador é assumido. Se um plugin não carregar no novo processo, os objetos dele são removidos e os blocos reais são enviados de novo.
+Um reinício a quente leva cada objeto, o handle dele e quem o vê. Um jogador mantido em jogo continua vendo o que via, e um que passa de novo pela configuração recebe os chunks com os blocos falsos dentro. As entidades falsas são removidas e enviadas de novo quando o jogador é assumido. Se um plugin não carregar no novo processo, os objetos dele são removidos e os blocos reais são enviados de novo. Se o que é levado passar de algum limite, como o total de 128 MiB, os objetos que não cabem, na ordem em que foram criados, são removidos do mesmo jeito.
 
 Um jogador que sai não vê nada ao voltar. Mostre os objetos a ele de novo.
 

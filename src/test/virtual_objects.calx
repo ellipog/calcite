@@ -10,13 +10,18 @@ module test.virtual_objects
 
 import java.uuid.{Uuid}
 import nbt.tag.{Tag as WireTag}
-import plugin.abi_v1.{AbiHandle, HANDLE_ENTITY, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM}
-import plugin.virtual.{Draft, FAKE_FIRST, FAKE_LAST, FakeBlock, FakeEntity, Live, MAX_BLOCKS, MAX_ENTITY_BYTES, MAX_OBJECTS, MAX_SEEN, MAX_SEEN_ENTITIES, MAX_SPEC, MAX_STAGED, MAX_STAGED_BLOCKS, MOVED_FIRST, MOVED_LAST, Spec, Staged, VirtualOp, VirtualTable, is_fake_id, object_handle, object_id, read_carried_entity_spec, read_spec, write_entity_spec}
+import plugin.abi_v1.{AbiHandle, HANDLE_ENTITY, SCOPE_GLOBAL, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM}
+import plugin.loader.{Notice}
+import plugin.notices.{entries}
+import plugin.service_host.{ServiceHost, World}
+import plugin.virtual.{Draft, EidPool, FAKE_FIRST, FAKE_LAST, FakeBlock, FakeEntity, Live, MAX_BLOCKS, MAX_ENTITY_BYTES, MAX_OBJECTS, MAX_SEEN, MAX_SEEN_ENTITIES, MAX_SPEC, MAX_STAGED, MAX_STAGED_BLOCKS, MAX_TOTAL_BYTES, MOVED_FIRST, MOVED_LAST, OBJECT_BYTES, Spec, Staged, VIEWER_BYTES, VirtualOp, VirtualTable, carried_bytes, fake_entity_type, is_fake_id, object_handle, object_id, read_carried_entity_spec, read_spec, write_entity_spec}
 import protocol.play.{BlockEntityInfo, ChunkData, ClientboundAddTransientBlock, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundLevelChunkWithLight, ClientboundSectionBlocksUpdate, ClientboundSetTime, Heightmap, LightData, LightLayer}
 import protocol.state.{State}
 import protocol.wire.{DecodeError, Reader, Writer}
 import server.fake_blocks.{FakeSpot, FakeView, overlaid}
 import server.fake_entities.{FakeEntities, ShownEntity}
+import server.i18n.{Locale}
+import server.log.{Level, Look}
 import std.nbt.{Tag as PluginTag, encode_any, parse_snbt}
 import std.palette.{BitStorage}
 import test.support.hostile.{packet}
@@ -596,7 +601,272 @@ pub fn main() {
     allocator()
     entity_caps()
     entity_view()
+    total_cap()
+    total_told()
+    total_kept()
     println("ok")
+}
+
+// A fake block object as full as one may be, its blocks in four layers of 64 by 16.
+fn full_wall() -> Spec {
+    var blocks = List<FakeBlock>()
+    for i in 0..MAX_BLOCKS {
+        let n = i32.wrap(i)
+        blocks.push(block(n % 64, MIN_Y + n / 1024, n / 64 % 16, STONE))
+    }
+    return Spec { world: String("overworld"), blocks: blocks }
+}
+
+// `wall` less its last `fewer` blocks.
+fn less(wall: Spec, fewer: usize) -> Spec {
+    var s = wall.copy()
+    for _ in 0..fewer { _ = s.blocks.pop() }
+    return s
+}
+
+// Whether `plugin`'s create of `shown` in `draft` is denied.
+fn denied(t: mut VirtualTable, plugin: str, draft: mut Draft, shown: Spec) -> bool {
+    return match t.stage_create(String(plugin), mut draft, VIRTUAL_KIND_FAKE_BLOCK, shown.copy()) {
+        ok(_) => false,
+        err(s) => s == STATUS_DENIED,
+    }
+}
+
+// Every plugin's objects take at most `MAX_TOTAL_BYTES` in all (CAL-2155), their specs, names
+// and viewers, so what a hot restart hands on stays under what its new process reads however
+// many plugins and players there are; and a denial for that total is told apart from one for a
+// plugin's own limits.
+fn total_cap() {
+    let wall = full_wall()
+    check(wall.total_bytes() == MAX_BLOCKS * 16, "a full fake block object counts {wall.total_bytes()} bytes")
+    let each = carried_bytes(String("a"), wall, 0)
+    check(each == wall.total_bytes() + OBJECT_BYTES + 1 + 9, "a full fake block object is carried in {each} bytes")
+    let fits = MAX_TOTAL_BYTES / each
+    var t = VirtualTable {}
+    var ids = Map<String, List<u64>>()
+    // One plugin takes half, and the other as much as is left.
+    for plugin in ["a", "b"] {
+        var mine = List<u64>()
+        var full = false
+        while not full {
+            // A call makes as many as its room lets it.
+            var call = Draft {}
+            while plugin == "b" or mine.len() < fits / 2 {
+                match t.stage_create(String(plugin), mut call, VIRTUAL_KIND_FAKE_BLOCK, wall.copy()) {
+                    ok(id) => mine.push(id),
+                    err(_) => break,
+                }
+            }
+            check(not call.is_empty() or plugin == "b", "{plugin}'s call under every plugin's total made nothing")
+            let over = call.take_over_total()
+            full = over or (plugin == "a" and mine.len() == fits / 2)
+            check(plugin == "b" or not over, "a's call under every plugin's total was told it was past it")
+            t.commit(String(plugin), call)
+        }
+        ids.insert(String(plugin), mine)
+    }
+    check(ids["b"].len() == fits - fits / 2, "the second plugin made {ids["b"].len()} of what was left")
+    // What's left takes an object of fewer blocks, to within a viewer.
+    let left = MAX_TOTAL_BYTES - fits * each
+    let blank = carried_bytes(String("a"), spec("overworld", []), 0)
+    let n = (left - blank) / 16
+    var fill = Draft {}
+    let rest = t.stage_create("a", mut fill, VIRTUAL_KIND_FAKE_BLOCK, less(wall, MAX_BLOCKS - n))!
+    t.commit("a", fill)
+    // At the total, neither may make more, however little, though each is well under its own
+    // limits; nor show an object to one more player, nor make one bigger.
+    let one = spec("overworld", [block(0, MIN_Y, 0, STONE)])
+    for plugin in ["a", "b"] {
+        var over = Draft {}
+        check(denied(mut t, plugin, mut over, one), "{plugin} made an object past every plugin's total")
+        check(over.take_over_total() and not over.take_over_total(), "{plugin}'s create wasn't told apart as past every plugin's total")
+    }
+    let steve = Uuid.new(1, 2)
+    let alex = Uuid.new(3, 4)
+    var seen = Draft {}
+    check(match t.stage_show("a", mut seen, rest, steve, true) { ok => false, err(s) => s == STATUS_DENIED }, "an object was shown past every plugin's total")
+    check(seen.take_over_total(), "a show past every plugin's total wasn't told apart")
+    var grow = Draft {}
+    check(match t.stage_update("a", mut grow, rest, less(wall, MAX_BLOCKS - n - 1)) { ok => false, err(s) => s == STATUS_DENIED }, "an update past every plugin's total was staged")
+    check(grow.take_over_total(), "an update past every plugin's total wasn't told apart")
+    // An update that takes less is kept, and the room it leaves takes a viewer, and no more.
+    t.stage_update("a", mut grow, rest, less(wall, MAX_BLOCKS - n + 1))!
+    t.stage_show("a", mut grow, rest, steve, true)!
+    check(not grow.take_over_total(), "a smaller update or a show to the total was told it was past it")
+    check(match t.stage_show("a", mut grow, rest, alex, true) { ok => false, err(s) => s == STATUS_DENIED }, "a second viewer was shown past every plugin's total")
+    check(grow.take_over_total(), "a second viewer past every plugin's total wasn't told apart")
+    t.commit("a", grow)
+    // A viewer let go makes room for another, in the same call.
+    var swap_viewer = Draft {}
+    t.stage_show("a", mut swap_viewer, rest, steve, false)!
+    t.stage_show("a", mut swap_viewer, rest, alex, true)!
+    t.commit("a", swap_viewer)
+    var shut = Draft {}
+    check(denied(mut t, "a", mut shut, one) and shut.take_over_total(), "a create past every plugin's total after the room was taken")
+    // A destroy gives the bytes back in the same call, and another plugin may take them.
+    var swap = Draft {}
+    t.stage_destroy("b", mut swap, ids["b"][0])!
+    _ = t.stage_create("b", mut swap, VIRTUAL_KIND_FAKE_BLOCK, wall.copy())!
+    check(denied(mut t, "b", mut swap, one) and swap.take_over_total(), "a create past every plugin's total in the call that made room")
+    var room = Draft {}
+    t.stage_destroy("b", mut room, ids["b"][1])!
+    t.commit("b", room)
+    var taken = Draft {}
+    _ = t.stage_create("a", mut taken, VIRTUAL_KIND_FAKE_BLOCK, wall.copy())!
+    check(denied(mut t, "a", mut taken, one) and taken.take_over_total(), "a create past every plugin's total after another plugin's room was taken")
+    // A plugin's own limits aren't every plugin's.
+    var alone = VirtualTable {}
+    var many = Draft {}
+    for _ in 0..MAX_OBJECTS { _ = alone.stage_create("c", mut many, VIRTUAL_KIND_FAKE_BLOCK, one.copy())! }
+    check(denied(mut alone, "c", mut many, one), "a plugin made more objects than it may have")
+    check(not many.take_over_total(), "a plugin past its own objects was told it was past every plugin's total")
+    // Past the total already, as calls running at once can go, an object may still take less,
+    // and not more again.
+    let (type_name, type_id, range) = fake_entity_type(String("minecraft:zombie")) ?? panic("no zombie")
+    let big = FakeEntity { type_name: type_name.copy(), type_id: type_id, x: 0.5, y: -60.0, z: 0.5, range: range, bytes: MAX_ENTITY_BYTES }
+    var past = List<(u64, Live)>()
+    for id in 1u64..6 {
+        var e = big.copy()
+        e.eid = FAKE_FIRST + i32.wrap(id)
+        past.push((id, Live { plugin: "h{id}", kind: VIRTUAL_KIND_FAKE_ENTITY, spec: Spec { world: String("overworld"), blocks: [], entity: some(e) }, viewers: [] }))
+    }
+    var crowded = VirtualTable {}
+    crowded.restore(6, EidPool { next: FAKE_FIRST + 6 }, past, [])
+    var small = big.copy()
+    small.bytes = 16
+    var shrink = Draft {}
+    crowded.stage_update("h1", mut shrink, 1, Spec { world: String("overworld"), blocks: [], entity: some(small) })!
+    check(not shrink.take_over_total(), "an object taking less past the total was told it was past it")
+    crowded.commit("h1", shrink)
+    var regrow = Draft {}
+    check(match crowded.stage_update("h1", mut regrow, 1, Spec { world: String("overworld"), blocks: [], entity: some(big.copy()) }) { ok => false, err(s) => s == STATUS_DENIED } and regrow.take_over_total(), "an object grew again past every plugin's total")
+}
+
+// The total the table keeps is what every live object takes, counted again, after each way the
+// objects change: restored, made, changed, shown, hidden, destroyed, a viewer leaving, set aside
+// and put back, not loaded again, settled, let go and unloaded.
+fn total_kept() {
+    let steve = Uuid.new(1, 2)
+    let alex = Uuid.new(3, 4)
+    // Shown an object but not carried, so settling lets them go.
+    let herobrine = Uuid.new(5, 6)
+    let (type_name, type_id, range) = fake_entity_type(String("minecraft:zombie")) ?? panic("no zombie")
+    let zombie = FakeEntity { type_name: type_name.copy(), type_id: type_id, x: 0.5, y: -60.0, z: 0.5, range: range, bytes: 300 }
+    var old_zombie = zombie.copy()
+    old_zombie.eid = FAKE_FIRST
+    var carried_over = List<(u64, Live)>()
+    carried_over.push((1u64, Live { plugin: String("old"), kind: VIRTUAL_KIND_FAKE_ENTITY, spec: Spec { world: String("overworld"), blocks: [], entity: some(old_zombie) }, viewers: [steve, alex] }))
+    carried_over.push((2u64, Live { plugin: String("a"), kind: VIRTUAL_KIND_FAKE_BLOCK, spec: spec("overworld", [block(0, MIN_Y, 0, STONE)]), viewers: [steve] }))
+    var t = VirtualTable {}
+    t.restore(3, EidPool { next: FAKE_FIRST + 1 }, carried_over, [])
+    total_matches(t, "a restore")
+    var born = Draft {}
+    let x = t.stage_create("a", mut born, VIRTUAL_KIND_FAKE_BLOCK, spec("overworld", [block(1, MIN_Y, 1, STONE), block(2, MIN_Y, 2, STONE)]))!
+    let y = t.stage_create("a", mut born, VIRTUAL_KIND_FAKE_ENTITY, Spec { world: String("overworld"), blocks: [], entity: some(zombie.copy()) })!
+    t.stage_show("a", mut born, x, steve, true)!
+    t.stage_show("a", mut born, y, alex, true)!
+    t.commit("a", born)
+    total_matches(t, "creates and shows")
+    var moved = Draft {}
+    t.stage_update("a", mut moved, x, spec("overworld", [block(1, MIN_Y, 1, STONE)]))!
+    t.stage_show("a", mut moved, x, alex, true)!
+    t.stage_show("a", mut moved, x, herobrine, true)!
+    t.stage_show("a", mut moved, 2, steve, false)!
+    t.stage_destroy("a", mut moved, y)!
+    t.commit("a", moved)
+    total_matches(t, "an update, a show, a hide and a destroy")
+    check(t.total_bytes() > 0, "the table keeps no bytes for its objects")
+    t.left(steve)
+    total_matches(t, "a viewer leaving")
+    t.set_aside(String("a"))
+    total_matches(t, "a reload setting objects aside")
+    t.put_back(String("a"))
+    total_matches(t, "a failed reload putting them back")
+    t.drop_unloaded([String("a")])
+    total_matches(t, "a plugin not loaded again")
+    let before = t.total_bytes()
+    t.settle([alex])
+    total_matches(t, "a restart settling")
+    check(t.total_bytes() + VIEWER_BYTES == before, "settling let one viewer go: {before} bytes before, {t.total_bytes()} after")
+    t.set_aside(String("a"))
+    t.let_go(String("a"))
+    total_matches(t, "a reload letting the old objects go")
+    var again = Draft {}
+    _ = t.stage_create("a", mut again, VIRTUAL_KIND_FAKE_BLOCK, spec("overworld", [block(3, MIN_Y, 3, STONE)]))!
+    t.commit("a", again)
+    total_matches(t, "a create after a reload")
+    t.drop_plugin(String("a"))
+    total_matches(t, "an unload")
+    check(t.total_bytes() == 0, "the table keeps {t.total_bytes()} bytes with no objects")
+}
+
+fn total_matches(t: VirtualTable, after: str) {
+    check(t.total_bytes() == t.recount(), "the total kept after {after}: {t.total_bytes()}, counted again {t.recount()}")
+}
+
+struct NoWorld {}
+
+impl World for NoWorld {
+    fn player_uuid(self, handle: u64) -> Uuid? {
+        return none
+    }
+
+    fn op_level(self, handle: u64) -> i32 {
+        return 0
+    }
+
+    fn entity_uuid(self, handle: u64) -> Uuid? {
+        return none
+    }
+
+    fn chunk_at(self, handle: u64) -> (String, i32, i32)? {
+        return none
+    }
+
+    fn world_name(self, handle: u64) -> String? {
+        return none
+    }
+}
+
+// Whether a call of `plugin`'s is denied a fake block, given as a plugin gives it.
+fn host_denied(h: mut ServiceHost, plugin: str) -> bool {
+    let ctx = h.begin(String(plugin), SCOPE_GLOBAL, none, false, [])
+    var out = AbiHandle { raw: 0 }
+    let s = h.stage_virtual_create(ctx, VIRTUAL_KIND_FAKE_BLOCK, spec_bytes("\{world:\"overworld\",blocks:[\{pos:[I;0,-64,0],state:1\}]\}"), 100, none, mut out)
+    h.abort(ctx)
+    return s == STATUS_DENIED
+}
+
+// A plugin denied for every plugin's total is told to the server's owner, by name and with the
+// total, at most once a minute for each plugin (CAL-2155).
+fn total_told() {
+    var h = ServiceHost.new(String("virtual-test"), String("virtual-test/plugins"), 1, false, NoWorld {})
+    // Another plugin's objects fill the total.
+    let (type_name, type_id, range) = fake_entity_type(String("minecraft:zombie")) ?? panic("no zombie")
+    var hoard = List<(u64, Live)>()
+    for id in 1u64..5 {
+        let e = FakeEntity { type_name: type_name.copy(), type_id: type_id, x: 0.5, y: -60.0, z: 0.5, range: range, eid: FAKE_FIRST + i32.wrap(id), bytes: MAX_TOTAL_BYTES / 4 }
+        hoard.push((id, Live { plugin: String("hoard"), kind: VIRTUAL_KIND_FAKE_ENTITY, spec: Spec { world: String("overworld"), blocks: [], entity: some(e) }, viewers: [] }))
+    }
+    h.virtuals.restore(5, EidPool { next: FAKE_FIRST + 5 }, hoard, [])
+    h.start_tick(1, 1, 1000)
+    check(host_denied(mut h, "a") and host_denied(mut h, "a") and host_denied(mut h, "b"), "a create past every plugin's total wasn't denied")
+    check(h.over_total == ["a", "b"], "the plugins denied for every plugin's total, each once a minute: {h.over_total}")
+    h.start_tick(2, 2, 60999)
+    check(host_denied(mut h, "a") and h.over_total.len() == 2, "a plugin denied again within a minute was told again")
+    h.start_tick(3, 3, 61000)
+    check(host_denied(mut h, "a") and h.over_total == ["a", "b", "a"], "a plugin denied again a minute on wasn't told again")
+    // A plugin unloaded and loaded again is told as a new one is.
+    h.remove_plugin(String("b"))
+    h.start_tick(4, 4, 61001)
+    check(host_denied(mut h, "b") and h.over_total == ["a", "b", "a", "b"], "a plugin loaded again wasn't told within the minute: {h.over_total}")
+    // The line names the plugin and the total, in English for the file and in the console's
+    // language.
+    let lines = entries(Notice.OverTotal(String("a")), Locale.Ja, 1, 60)
+    check(lines.len() == 1 and lines[0].level == Level.Warn, "the line past every plugin's total: {lines.len()}")
+    check(lines[0].message.contains("Plugin a ") and lines[0].message.contains("128 MiB"), "the line past every plugin's total: {lines[0].message}")
+    let Look.Words(words) = lines[0].look else panic("the line past every plugin's total has no words in the console's language")
+    check(words.contains("a") and words.contains("128 MiB") and words != lines[0].message, "the line past every plugin's total in Japanese: {words}")
 }
 
 // How a call refuses `id` to `plugin` with nothing staged, 0 where it doesn't.
@@ -715,6 +985,34 @@ fn entity_specs() {
     let long_text = read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes("\{world:\"overworld\",type:\"text_display\",pos:[0.0d,0.0d,0.0d],nbt:\{text:{component(4)}\}\}"), 100, none)!
     let renamed = spec_bytes("\{nbt:\{CustomName:{component(2)}\}\}")
     check(match read_spec(VIRTUAL_KIND_FAKE_ENTITY, renamed, 100, some(long_text)) { ok(_) => false, err(s) => s == STATUS_BAD_ARGUMENT }, "an update whose values with those before take more than a spec may was kept")
+    // A line whose 32768 zero bytes take 65536 in Modified UTF-8, one past what an NBT string
+    // holds, is refused, not carried.
+    var zeros = spec_bytes(hologram_of(1, 32768))
+    for i in 0..zeros.len() {
+        if zeros[i] == 0x61u8 { zeros[i] = 0u8 }
+    }
+    check(status(VIRTUAL_KIND_HOLOGRAM, zeros, 100) == STATUS_BAD_ARGUMENT, "a line too long for NBT once carried was made")
+    // A line nests two levels deeper carried than given, as the text's `extra`, and a hot restart
+    // reads 512 at most.
+    check(status(VIRTUAL_KIND_HOLOGRAM, nested_line(508), 100) == 0, "a line that fits 512 levels carried was refused")
+    check(status(VIRTUAL_KIND_HOLOGRAM, nested_line(509), 100) == STATUS_BAD_ARGUMENT, "a line too deep to read back carried was made")
+}
+
+// A hologram spec whose one line is `levels` compounds, one in the next.
+fn nested_line(levels: usize) -> List<u8> {
+    var line = PluginTag.Compound(LinkedMap<String, PluginTag>())
+    for _ in 1..levels {
+        var m = LinkedMap<String, PluginTag>()
+        m.insert(String("a"), line)
+        line = PluginTag.Compound(m)
+    }
+    var root = LinkedMap<String, PluginTag>()
+    root.insert(String("world"), PluginTag.String(String("overworld")))
+    root.insert(String("pos"), PluginTag.List([PluginTag.Double(0.0), PluginTag.Double(0.0), PluginTag.Double(0.0)]))
+    root.insert(String("lines"), PluginTag.List([line]))
+    var out = List<u8>()
+    encode_any(PluginTag.Compound(root), mut out)
+    return out
 }
 
 // A string of `n` letters.

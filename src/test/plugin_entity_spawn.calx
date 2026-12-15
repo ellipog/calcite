@@ -1,0 +1,445 @@
+/// Checks a plugin's `entity_spawn` on a live server (CAL-1592), natively and on Wasmtime, with
+/// a type the plugin registers, 0 by 0, and vanilla types. Beside a twin server that runs
+/// `/summon` where the plugin's commands spawn, every entity has the same ID and UUID, so a spawn
+/// draws its ID and its random's seed in the order `/summon` draws them: an ender dragon and a pig
+/// spawned in one call take the IDs and UUIDs of a dragon and a pig summoned in one tick, the
+/// dragon's eight parts' between them. A command that spawns nothing, one refused out of its
+/// region, a zombie refused on peaceful and one that faults after spawning draw none. A spawn in
+/// another region, or where no region is, is refused with `out_of_region`. A client with no ID
+/// for the plugin's type isn't shown it, and one whose map of entity types gives it one is, by
+/// that ID. Saved, the entity keeps the key the plugin gave it, and a server started on the save
+/// loads it again.
+module test.plugin_entity_spawn
+
+import nbt.tag.{Tag}
+import plugin.abi_v1.{AbiHandle, REGISTRY_ENTITY_TYPE, STATUS_DENIED, STATUS_OUT_OF_REGION}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import server.log.{Entry}
+import std.bytes.{put_u32_le}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, current_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import storage.region.{RegionFile}
+import storage.regions.{read_root}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.pos.{ChunkPos}
+
+const ID: str = "spawner"
+// Where both servers' new entities' seeds start.
+const SEEDS: i64 = 7919
+// The ID a mapped client knows the plugin's type by.
+const MAPPED: u32 = 7777
+
+const SPAWNER: str = #"
+import calcite.{RegionCtx, REGISTRY_ENTITY_TYPE, Vec3}
+import calcite.attrs.{command, entity, plugin}
+import calcite.kit.{Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "spawner", name: "Spawner", version: "1.0.0")
+pub struct Spawner {
+    wisp: Wisp
+    quiet: Quiet
+    spawn_wisp: SpawnWisp
+    spawn_pig: SpawnPig
+    spawn_zombie: SpawnZombie
+    spawn_dragon: SpawnDragon
+    far: Far
+    broken: Broken
+}
+
+@entity("spawner:wisp")
+pub struct Wisp {
+    pub width: f32 = 0.0f32
+    pub height: f32 = 0.0f32
+    pub tracking_range: i32 = 4
+    pub update_interval: i32 = 1
+    pub summonable: bool = true
+}
+
+// The wisp's NBT: a tag, and a key of the plugin's own.
+fn wisp_nbt() -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("Tags"), Tag.List([Tag.String(String("wisp"))]))
+    m.insert(String("spawner:charge"), Tag.Int(7))
+    return to_bytes(Tag.Compound(m))
+}
+
+// `kind` spawned at `at` in the overworld: the entity's handle, or the status it was refused with.
+fn spawn(ctx: RegionCtx, kind: str, at: Vec3, nbt: List<u8>) -> String {
+    let world = match ctx.world_by_name("minecraft:overworld") {
+        ok(w) => w,
+        err(e) => return "no world {e.code}",
+    }
+    let entry = match ctx.id_resolve(REGISTRY_ENTITY_TYPE, String(kind)) {
+        ok(r) => r,
+        err(e) => return "no type {e.code}",
+    }
+    return match ctx.entity_spawn(world, entry, at, nbt) {
+        ok(e) => "spawned {e.raw}",
+        err(e) => "refused {e.code}",
+    }
+}
+
+@command("quiet")
+pub fn quiet(ctx: RegionCtx) -> Text {
+    _ = ctx
+    return Text.plain(String("quiet"))
+}
+
+@command("wisp")
+pub fn spawn_wisp(ctx: RegionCtx, at: Vec3) -> Text {
+    return Text.plain(spawn(ctx, "spawner:wisp", at, wisp_nbt()))
+}
+
+@command("pig")
+pub fn spawn_pig(ctx: RegionCtx, at: Vec3) -> Text {
+    return Text.plain(spawn(ctx, "minecraft:pig", at, []))
+}
+
+@command("zombie")
+pub fn spawn_zombie(ctx: RegionCtx, at: Vec3) -> Text {
+    return Text.plain(spawn(ctx, "minecraft:zombie", at, []))
+}
+
+// An ender dragon with no AI, so it neither flies nor shoots, and then a pig beside it, in one call.
+@command("dragon")
+pub fn spawn_dragon(ctx: RegionCtx, at: Vec3) -> Text {
+    var still = LinkedMap<String, Tag>()
+    still.insert(String("NoAI"), Tag.Byte(1i8))
+    let dragon = spawn(ctx, "minecraft:ender_dragon", at, to_bytes(Tag.Compound(still)))
+    let pig = spawn(ctx, "minecraft:pig", Vec3 { x: at.x + 6.0, y: at.y, z: at.z }, [])
+    return Text.plain("{dragon}, {pig}")
+}
+
+@command("far")
+pub fn far(ctx: RegionCtx, at: Vec3) -> Text {
+    return Text.plain(spawn(ctx, "minecraft:pig", at, []))
+}
+
+@command("broken")
+pub fn broken(ctx: RegionCtx, at: Vec3) -> Text {
+    let got = spawn(ctx, "minecraft:pig", at, [])
+    if got.starts_with("spawned") {
+        panic("spawner broke")
+    }
+    return Text.plain(got)
+}
+"#
+
+fn check(okay: bool, reason: String) {
+    if not okay {
+        panic(reason)
+    }
+}
+
+fn wasmtime() -> bool {
+    var notes = List<String>()
+    return match locate(none, true, join(current_dir()!, "cache"), mut notes) {
+        ok(_) => true,
+        err(_) => {
+            if variable("CI") != none { panic("missing Wasmtime") }
+            false
+        },
+    }
+}
+
+// A host for a copy of the plugins in `dir` of its own, `name`, as a native library binds to one
+// host in a process.
+fn host_for(v: Vanilla, dir: String, name: str, wasm: bool) -> PluginHost {
+    let plugins = join(dir.copy(), "plugins-{name}")
+    copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
+    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache-{name}"), reports: join(dir.copy(), "reports-{name}"), universe: join(dir.copy(), "universe-{name}"), trusted: [String(ID)], fault_limit: 5 }
+    settings.budgets.tick_ms = 5000
+    if wasm {
+        settings.wasm = some(WasmConfig { allow_download: true })
+    }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    host.bind_registries(v.registries.copy())
+    return host
+}
+
+// A server on the world in `dir`'s `world`, made anew where `wipe`, with the host `name`'s plugins
+// and their entity types, its new entities' seeds from `SEEDS`.
+fn started(v: Vanilla, dir: String, name: str, world: str, wipe: bool, wasm: bool) -> Rig {
+    let host = host_for(v.copy(), dir.copy(), name, wasm)
+    var with_types = v.copy()
+    with_types.world.custom_entities = some(host.bindings.custom.copy())
+    let net = Net.new()!
+    var server = open_server(with_types, net, RsaKey.generate(1024), join(dir, String(world)), wipe)
+    server.seed_entities_from(SEEDS)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// The same start on both servers: a second region far off, then Steve, an operator, and Alex.
+fn prepared(rig: mut Rig) -> (usize, usize) {
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "forceload add 4096 4096"] {
+        rig.console(String(c))
+    }
+    rig.tick_n(20)
+    let steve = rig.join(String("Steve"))
+    let alex = rig.configure(String("Alex"))
+    rig.clients[alex].play_bytes = some([])
+    rig.finish_join(alex)
+    rig.console(String("op Steve"))
+    rig.tick_n(5)
+    return (steve, alex)
+}
+
+// What player `at` is told after running `line`.
+fn said(rig: mut Rig, at: usize, line: String) -> String {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    rig.tick()
+    var reply: String? = none
+    for _ in 0..400 {
+        if let packets = mut rig.clients[at].command_packets {
+            while let (name, body) = packets.pop() {
+                if name == "system_chat" {
+                    var r = Reader.new(body)
+                    reply = some(ClientboundSystemChat.read(mut r)!.content.to_json())
+                }
+            }
+        }
+        if reply != none { break }
+        rig.wait_step()
+    }
+    let got = reply else panic("no answer to {line}")
+    // A command counts 20 towards the spam kick, which falls one a tick.
+    rig.tick_n(20)
+    rig.settle()
+    return got
+}
+
+// The entity ID of the handle in a `spawned` answer.
+fn spawned_id(line: String, got: String) -> i32 {
+    let from = got.find("spawned ") else panic("{line}: {got}")
+    var end = from + 8
+    while end < got.len() and got.byte_at(end) >= 48u8 and got.byte_at(end) <= 57u8 {
+        end += 1
+    }
+    let raw = u64.parse(got[from + 8..end].copy()) ?? panic("{line}: {got}")
+    return i32.wrap(AbiHandle { raw: raw }.index())
+}
+
+// Each entity of the overworld but the players: its ID, type, UUID and tags, which a pig's
+// wandering leaves as they were.
+fn entities(rig: Rig) -> List<String> {
+    var out = List<String>()
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.kind == "minecraft:player" { continue }
+        let tags = p.tags.join(",")
+        out.push("{p.id} {p.kind} {p.uuid} {tags}")
+    }
+    return out
+}
+
+fn uuid_of(rig: Rig, id: i32) -> (i64, i64) {
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.id == id { return p.uuid }
+    }
+    panic("no entity {id}")
+}
+
+// The type the client at `at` was told entity `id` is by its `add_entity`, if it was.
+fn added_type(rig: Rig, at: usize, id: i32) -> i32? {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[at].play_bytes else return none
+    for (packet_id, body) in raw {
+        let i = usize.wrap(packet_id)
+        if i >= names.len() or names[i] != "add_entity" { continue }
+        var r = Reader.new(body.copy())
+        if r.varint()! != id { continue }
+        _ = r.uuid()!
+        return some(r.varint()!)
+    }
+    return none
+}
+
+// The map that gives the plugin's type `kind` the client ID `MAPPED`.
+fn mapping(kind: u32) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, kind)
+    put_u32_le(mut out, MAPPED)
+    return out
+}
+
+// The saved entity of type `kind` in the chunk at 0, 0 of the world in `folder`.
+fn saved(folder: String, kind: str) -> JavaHashMap<String, Tag> {
+    let stored = join(folder, "dim0/entities")
+    var lines = List<Entry>()
+    let region = RegionFile.open(join(stored.copy(), "r.0.0.mca"), stored, mut lines)!
+    let bytes = region.read(ChunkPos { x: 0, z: 0 }, mut lines)! ?? panic("no entity chunk at 0, 0")
+    let Tag.Compound(root) = read_root(bytes)! else panic("the entity chunk isn't a compound")
+    let Tag.List(list) = root["Entities"] else panic("no Entities")
+    for e in list {
+        if let Tag.Compound(m) = e {
+            if m["id"] == Tag.Str(String(kind)) { return m.copy() }
+        }
+    }
+    panic("no {kind} saved")
+}
+
+// Whether the plugin faulted since the host was last asked.
+fn faulted(rig: mut Rig) -> bool {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    var found = false
+    for n in d.host.take_notices() {
+        if let Notice.Faulted(f) = n {
+            if f.plugin == ID { found = true }
+        }
+    }
+    return found
+}
+
+fn exercise(dir: String, runtime: String) {
+    let wasm = runtime == "wasm"
+    if wasm and not wasmtime() {
+        println("no Wasmtime sidecar, skipping live WASM")
+        return
+    }
+    let v = load_vanilla_data()
+    var a = started(v.copy(), dir.copy(), "a", "world-a", true, wasm)
+    var b = started(v.copy(), dir.copy(), "b", "world-b", true, wasm)
+    check(a.server.driver.value!.host.plugins[0].runtime == runtime, "spawner isn't on {runtime}")
+    let kind = a.server.driver.value!.host.bindings.custom.value.resolve(REGISTRY_ENTITY_TYPE, String("spawner:wisp")) ?? panic("no spawner:wisp")
+    let (steve, alex) = prepared(mut a)
+    _ = prepared(mut b)
+    check(a.server.remap_entity_types(String("Alex"), mapping(kind)) == 0, String("Alex's map of entity types"))
+
+    // The plugin spawns where the twin summons; it also runs a command that spawns nothing, two
+    // refused out of the region, a zombie refused on peaceful, and last, as a WebAssembly plugin
+    // can't run again after a fault until it's reloaded, one that faults after its spawn.
+    check(said(mut a, steve, String("quiet")).contains("quiet"), String("quiet"))
+    let wisp_line = String("wisp 0.5 -60 3.5")
+    let wisp = spawned_id(wisp_line.copy(), said(mut a, steve, wisp_line))
+    for line in ["far 4096.5 -60 4096.5", "far 20000.5 -60 0.5"] {
+        let got = said(mut a, steve, String(line))
+        check(got.contains("refused {STATUS_OUT_OF_REGION}"), "{line}: {got}")
+    }
+    let pig_line = String("pig 2.5 -60 3.5")
+    let pig = spawned_id(pig_line.copy(), said(mut a, steve, pig_line))
+    // A dragon and a pig in one call.
+    let dragon_line = String("dragon 8.5 -60 10.5")
+    let both = said(mut a, steve, dragon_line.copy())
+    let comma = both.find(", ") else panic("{dragon_line}: {both}")
+    let dragon = spawned_id(dragon_line.copy(), both[0..comma].copy())
+    let beside = spawned_id(dragon_line, both[comma..].copy())
+    a.console(String("difficulty peaceful"))
+    a.tick_n(5)
+    let zombie = said(mut a, steve, String("zombie 4.5 -60 3.5"))
+    check(zombie.contains("refused {STATUS_DENIED}"), "a zombie on peaceful: {zombie}")
+    a.console(String("summon pig 4.5 -60 6.5"))
+    a.tick_n(5)
+    a.send(steve, packet(ServerboundChatCommand { command: String("broken 2.5 -60 5.5") }, State.Play))
+    a.tick_n(21)
+    a.settle()
+    check(faulted(mut a), String("broken didn't fault"))
+    a.console(String("summon pig 6.5 -60 3.5"))
+    a.tick_n(5)
+
+    var replies = List<String>()
+    for line in [#"summon spawner:wisp 0.5 -60 3.5 {Tags:["wisp"],"spawner:charge":7}"#, "summon pig 2.5 -60 3.5"] {
+        replies.push(said(mut b, 0, String(line)))
+    }
+    b.console(String(#"summon ender_dragon 8.5 -60 10.5 {NoAI:1b}"#))
+    b.console(String("summon pig 14.5 -60 10.5"))
+    b.tick_n(5)
+    b.console(String("difficulty peaceful"))
+    b.tick_n(5)
+    replies.push(said(mut b, 0, String("summon zombie 4.5 -60 3.5")))
+    b.console(String("summon pig 4.5 -60 6.5"))
+    b.tick_n(5)
+    b.console(String("summon pig 6.5 -60 3.5"))
+    b.tick_n(5)
+    // The wisp's name has no tooltip, which a client that doesn't know its type can't read.
+    check(replies[0].contains("commands.summon.success") and not replies[0].contains("show_entity") and replies[1].contains("show_entity"), "told {replies}")
+    check(replies[2].contains("commands.summon.failed.peaceful"), "a zombie summoned on peaceful: {replies[2]}")
+
+    let ours = entities(a)
+    let theirs = entities(b)
+    check(ours == theirs, "the plugin's spawns {ours}, the summons {theirs}, told {replies}")
+    check(ours.len() == 6, "six entities: {ours}")
+    check(ours[0].starts_with("{wisp} spawner:wisp ") and ours[0].ends_with(" wisp") and ours[1].starts_with("{pig} minecraft:pig "), "the wisp, then the pig: {ours}")
+    check(wisp + 1 == pig, "the wisp {wisp} and the pig {pig}")
+    check(ours[2].starts_with("{dragon} minecraft:ender_dragon ") and ours[3].starts_with("{beside} minecraft:pig "), "the dragon, then its pig: {ours}")
+    check(beside == dragon + 9, "the dragon {dragon} and the pig after its eight parts {beside}")
+    // The zombie on peaceful and the faulted call drew nothing.
+    check(ours[4].starts_with("{beside + 1} minecraft:pig ") and ours[5].starts_with("{beside + 2} minecraft:pig "), "the pigs after the zombie and the fault: {ours}")
+
+    // Steve's client has no ID for the wisp's type, so isn't shown it; Alex's is, by its own.
+    check(not a.clients[steve].seen.contains(wisp) and a.clients[steve].seen.contains(pig), "Steve saw {a.clients[steve].seen}")
+    check(a.clients[alex].seen.contains(wisp) and a.clients[alex].seen.contains(pig), "Alex saw {a.clients[alex].seen}")
+    check(added_type(a, alex, wisp) == some(i32.wrap(MAPPED)), "Alex was told the wisp is {added_type(a, alex, wisp)}")
+    check(added_type(a, steve, wisp) == none, String("Steve was told of the wisp"))
+    let wisp_uuid = uuid_of(a, wisp)
+    stopped(mut a)
+    stopped(mut b)
+
+    // Saved with the plugin's key, and loaded again by a server started on the save.
+    let folder = join(dir.copy(), "world-a")
+    let m = saved(folder, "spawner:wisp")
+    check(m["spawner:charge"] == Tag.Int(7) and m["Tags"] == Tag.List([Tag.Str(String("wisp"))]), "the wisp saved as {Tag.Compound(m.copy()).to_snbt()}")
+    var again = started(v, dir.copy(), "again", "world-a", false, wasm)
+    again.console(String("forceload add 0 0"))
+    var found = false
+    for _ in 0..200 {
+        again.tick()
+        for (p, _, _, _, _) in again.server.entity_turns(0) {
+            if p.uuid == wisp_uuid and p.kind == "spawner:wisp" and p.x == 0.5 and p.z == 3.5 { found = true }
+        }
+        if found { break }
+    }
+    check(found, "the wisp wasn't loaded again: {entities(again)}")
+    stopped(mut again)
+    println("{runtime}: spawned as summoned, a dragon's parts drawn in the call, refused out of the region and on peaceful, shown to the mapped client, saved and loaded")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_SPAWN_DIR") {
+        exercise(dir, variable("CALCITE_SPAWN_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_SPAWN_FIXTURES")
+    let publish = "CALCITE_BUILD_SPAWN_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            check(build_plugin(dir.copy(), ID, String(SPAWNER), "\"commands\", \"world_write\", \"registries\"", runtime == "wasm"), String("building spawner needs calx"))
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+            remove_dir_all(dir)!
+            continue
+        }
+        // Native libraries stay mapped till the process that loaded them exits, which on Windows
+        // keeps their files.
+        let child = Command.new(current_exe()).arg("plugin_entity_spawn").env("CALCITE_SPAWN_DIR", dir.copy()).env("CALCITE_SPAWN_RUNTIME", String(runtime)).output()!
+        check(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        print(child.text())
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

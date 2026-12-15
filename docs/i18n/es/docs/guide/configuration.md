@@ -169,6 +169,23 @@ Un directorio propio necesita su propio ID, su dirección y al menos una clave r
 
 Unos ajustes que no se pueden usar no detienen el servidor: al arrancar registra qué falla, y `update --plugins` se detiene con ese motivo, sin actualizar Calcite, hasta que se corrijan. Lo que se vio de cada directorio se guarda en `plugin-directory/` junto al mundo, por su ID.
 
+#### Firmar un directorio estático {#signing-a-static-directory}
+
+Un directorio propio puede ser archivos simples en un alojamiento estático, firmados a partir de una carpeta de paquetes `.calcite` con `keys.calx sign-index`:
+
+1. Crea las claves. `calx src/directory/keys.calx dev --dir DIR` crea unas desechables para pruebas en `DIR` (una clave raíz, una clave en línea y una lista de claves) y muestra el ID del directorio, `dev`, y la clave raíz para `plugin-directory-root-keys`. Para un directorio real, crea las dos claves con `keys.calx new`, guarda la clave raíz sin conexión y firma la lista de claves con `keys.calx sign-keys`. Sus opciones están al principio de `src/directory/keys.calx`.
+2. Firma el índice:
+
+   ```sh
+   calx src/directory/keys.calx sign-index --online ONLINE.pem --online-id ID --keys keys.json \
+       --directory ID --bundles BUNDLES --state STATE --out OUT
+   ```
+
+   Cada paquete nuevo de `BUNDLES` se comprueba como el directorio oficial comprueba una subida, y se lista. `OUT` recibe `keys.json`, `index.json` y `blobs/`.
+3. Sube `OUT` tal cual y pon en `plugin-directory-url` su dirección, en `plugin-directory-id` el ID y en `plugin-directory-root-keys` la clave raíz.
+
+Guarda `STATE` y no lo sirvas: cada índice se numera a partir del último que firmó, y Calcite rechaza un índice más antiguo, u otro con el mismo número. Si pierdes `STATE`, haz que la raíz firme una lista de claves con `--index-floor` por encima del último índice. Un índice vale 7 días, o menos con `--days`, y nunca más allá del fin de la clave en línea en la lista de claves, así que vuelve a firmar antes de que caduque. Los paquetes nuevos se listan por orden de nombre de archivo, y Calcite toma el último listado de un plugin como su versión más reciente. Una versión sigue listada después de que su paquete salga de `BUNDLES`, hasta que `--withdraw SHA256` la retira para siempre. `sign-index` no escribe nada en `OUT` cuando se rechaza un paquete o el índice de allí lo retiró, la lista de claves es más antigua que la que hay allí, el índice tendría un número igual o menor que el de allí, u `OUT` contiene algo que no sean los archivos del directorio.
+
 ### Migración de archivos de plugins {#migrating-plugin-files}
 
 Si actualizas desde una versión en la que la API de archivos de los plugins usaba directamente `plugins/<id>/`, Calcite no moverá los archivos existentes de forma automática.

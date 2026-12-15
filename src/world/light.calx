@@ -842,22 +842,24 @@ impl CompactLight {
     }
 }
 
+enum LayerKind {
+    Fill(i32)
+    ZeroData
+    Owned(List<u8>)
+    Shared(Shared<List<u8>>)
+}
+
 /// A section's light, vanilla's `DataLayer`: a nibble a block, two to a byte, the low one first,
 /// at `y << 8 | z << 4 | x`. A layer whose blocks were never set keeps no bytes, and has `fill`
 /// at every block.
 pub struct Layer {
-    data: List<u8>
-    shared: Shared<List<u8>>? = none
-    fill: i32
-    // True when `data` was explicitly allocated and compacted down from all-0x00 bytes so
-    // `is_empty()` remains false (matching vanilla `DataLayer(byte[2048])`, D247) at 0 bytes RAM.
-    zero_data: bool = false
+    kind: LayerKind
 }
 
 impl Layer {
     /// A layer with `level` at every block, `new DataLayer(level)`.
     pub fn filled(level: i32) -> Layer {
-        return Layer { data: [], fill: level }
+        return Layer { kind: LayerKind.Fill(level) }
     }
 
     /// A layer of the 2048 bytes a save or a packet holds. Panics unless there are 2048.
@@ -866,182 +868,242 @@ impl Layer {
         if data.len() != 2048 {
             panic("a layer of light is 2048 bytes, not {data.len()}")
         }
-        var l = Layer { data: data, fill: 0 }
+        var l = Layer { kind: LayerKind.Owned(data) }
         l.compact()
         return l
     }
 
     fn ensure_owned(mut self) {
-        if let sh = self.shared.take() {
-            self.data = sh.value.copy()
+        let replacement: List<u8>? = match self.kind {
+            LayerKind.Owned(_) => none,
+            LayerKind.Shared(sh) => some(sh.value.copy()),
+            LayerKind.Fill(f) => some([u8.wrap(f * 17); 2048]),
+            LayerKind.ZeroData => some([0u8; 2048]),
+        }
+        if let d = replacement {
+            self.kind = LayerKind.Owned(d)
+        }
+    }
+
+    unsafe fn raw_mut_ptr(mut self) -> *u8 {
+        let copy_shared: List<u8>? = match self.kind {
+            LayerKind.Shared(sh) => some(sh.value.copy()),
+            _ => none,
+        }
+        if let d = copy_shared {
+            self.kind = LayerKind.Owned(d)
+        }
+        unsafe {
+            return match mut self.kind {
+                LayerKind.Owned(d) => d.as_mut_ptr(),
+                _ => {
+                    var empty = List<u8>()
+                    empty.as_mut_ptr()
+                },
+            }
+        }
+    }
+
+    fn fill_level(self) -> i32 {
+        return match self.kind {
+            LayerKind.Fill(f) => f,
+            _ => 0,
         }
     }
 
     /// The light of the block at `index`.
     pub fn get(self, index: i32) -> i32 {
-        if let sh = self.shared {
-            return (i32(sh.value[usize.wrap(index >> 1)]) >> ((index & 1) * 4)) & 15
+        return match self.kind {
+            LayerKind.Shared(sh) => (i32(sh.value[usize.wrap(index >> 1)]) >> ((index & 1) * 4)) & 15,
+            LayerKind.Owned(d) => (i32(d[usize.wrap(index >> 1)]) >> ((index & 1) * 4)) & 15,
+            LayerKind.Fill(f) => f,
+            LayerKind.ZeroData => 0,
         }
-        if self.data.is_empty() {
-            return self.fill
-        }
-        return (i32(self.data[usize.wrap(index >> 1)]) >> ((index & 1) * 4)) & 15
     }
 
     /// Sets the light of the block at `index`, keeping bytes from then on.
     pub fn set(mut self, index: i32, level: i32) {
         self.ensure_owned()
-        if self.data.is_empty() {
-            self.data = [u8.wrap(self.fill * 17); 2048]
-            self.zero_data = false
-        }
         let i = usize.wrap(index >> 1)
         let shift = (index & 1) * 4
-        self.data[i] = u8.wrap((i32(self.data[i]) & ~(15 << shift)) | ((level & 15) << shift))
+        match mut self.kind {
+            LayerKind.Owned(d) => {
+                d[i] = u8.wrap((i32(d[i]) & ~(15 << shift)) | ((level & 15) << shift))
+            },
+            _ => {},
+        }
     }
 
     // Sets the light of the 256 blocks at `y`, as `set` on each of them would.
     fn set_level_at(mut self, y: i32, level: i32) {
         self.ensure_owned()
-        if self.data.is_empty() {
-            self.data = [u8.wrap(self.fill * 17); 2048]
-            self.zero_data = false
-        }
         let both = u8.wrap((level & 15) * 17)
         let start = usize.wrap(y & 15) * 128
-        for i in start..start + 128 {
-            self.data[i] = both
+        match mut self.kind {
+            LayerKind.Owned(d) => {
+                for i in start..start + 128 {
+                    d[i] = both
+                }
+            },
+            _ => {},
         }
     }
 
-    // A layer whose bytes are all one level keeps none and stores `fill` (with `zero_data` for
+    // A layer whose bytes are all one level keeps none and stores `Fill` (or `ZeroData` for
     // all-0 bytes so `is_empty()` stays false, preserving D247 parity at 0 bytes RAM).
     fn compact(mut self) {
-        if self.data.is_empty() {
-            return
-        }
-        let b = self.data[0]
-        if b != (b & 15) * 17 {
-            return
-        }
-        unsafe {
-            let p = self.data.as_ptr()
-            for i in 1..2048usize {
-                if p.add(i).read() != b {
-                    return
+        var uniform_byte: u8? = none
+        match self.kind {
+            LayerKind.Owned(d) => {
+                if d.len() == 2048 {
+                    let b = d[0]
+                    if b == (b & 15) * 17 {
+                        var all = true
+                        unsafe {
+                            let p = d.as_ptr()
+                            for i in 1..2048usize {
+                                if p.add(i).read() != b {
+                                    all = false
+                                    break
+                                }
+                            }
+                        }
+                        if all {
+                            uniform_byte = some(b)
+                        }
+                    }
                 }
+            },
+            _ => return,
+        }
+        if let b = uniform_byte {
+            if b == 0u8 {
+                self.kind = LayerKind.ZeroData
+            } else {
+                self.kind = LayerKind.Fill(i32(b & 15))
             }
         }
-        self.fill = i32(b & 15)
-        self.zero_data = b == 0u8
-        self.data = []
     }
 
     fn to_compact(mut self) -> CompactLayer {
-        if let sh = self.shared {
-            return CompactLayer.Data(sh.copy())
-        }
-        if self.data.is_empty() {
-            return CompactLayer.Uniform(u8.wrap(self.fill * 17))
+        match self.kind {
+            LayerKind.Shared(sh) => return CompactLayer.Data(sh.copy()),
+            LayerKind.Fill(f) => return CompactLayer.Uniform(u8.wrap(f * 17)),
+            LayerKind.ZeroData => return CompactLayer.Uniform(0u8),
+            LayerKind.Owned(_) => {},
         }
         self.compact()
-        if self.data.is_empty() {
-            return CompactLayer.Uniform(u8.wrap(self.fill * 17))
+        match self.kind {
+            LayerKind.Fill(f) => return CompactLayer.Uniform(u8.wrap(f * 17)),
+            LayerKind.ZeroData => return CompactLayer.Uniform(0u8),
+            LayerKind.Shared(sh) => return CompactLayer.Data(sh.copy()),
+            LayerKind.Owned(_) => {},
         }
-        let sh = Shared(self.data.copy())
-        self.data = []
-        self.shared = some(sh.copy())
+        let d = match self.kind {
+            LayerKind.Owned(buf) => buf.copy(),
+            _ => List<u8>(),
+        }
+        let sh = Shared(d)
+        self.kind = LayerKind.Shared(sh.copy())
         return CompactLayer.Data(sh)
     }
 
     fn as_compact_view(self) -> CompactLayer {
-        if let sh = self.shared {
-            return CompactLayer.Data(sh.copy())
+        return match self.kind {
+            LayerKind.Shared(sh) => CompactLayer.Data(sh.copy()),
+            LayerKind.Fill(f) => CompactLayer.Uniform(u8.wrap(f * 17)),
+            LayerKind.ZeroData => CompactLayer.Uniform(0u8),
+            LayerKind.Owned(d) => match uniform_light_byte(d) {
+                some(b) => CompactLayer.Uniform(b),
+                none => CompactLayer.Data(Shared(d.copy())),
+            },
         }
-        if self.data.is_empty() {
-            return CompactLayer.Uniform(u8.wrap(self.fill * 17))
-        }
-        if let b = uniform_light_byte(self.data) {
-            return CompactLayer.Uniform(b)
-        }
-        return CompactLayer.Data(Shared(self.data.copy()))
     }
 
     /// Every block `level`, and no bytes kept, vanilla's `fill`.
     pub fn fill_with(mut self, level: i32) {
-        self.fill = level
-        self.zero_data = false
-        self.shared = none
-        self.data = []
+        self.kind = LayerKind.Fill(level)
     }
 
     /// Whether any block of the layer has light (CAL-1029).
     pub fn any_light(self) -> bool {
-        if let sh = self.shared {
-            for x in sh.value {
-                if x != 0 {
-                    return true
+        return match self.kind {
+            LayerKind.Shared(sh) => {
+                var found = false
+                for x in sh.value {
+                    if x != 0 {
+                        found = true
+                        break
+                    }
                 }
-            }
-            return false
+                found
+            },
+            LayerKind.Owned(d) => {
+                var found = false
+                for x in d {
+                    if x != 0 {
+                        found = true
+                        break
+                    }
+                }
+                found
+            },
+            LayerKind.Fill(f) => f != 0,
+            LayerKind.ZeroData => false,
         }
-        if self.data.is_empty() {
-            return self.fill != 0
-        }
-        for x in self.data {
-            if x != 0 {
-                return true
-            }
-        }
-        return false
     }
 
     /// Whether the layer keeps no bytes and its blocks are 0, vanilla's `isEmpty`: a packet says
     /// such a section has no light rather than sending it. A layer of bytes that are all 0
     /// isn't empty.
     pub fn is_empty(self) -> bool {
-        return self.shared == none and self.data.is_empty() and self.fill == 0 and not self.zero_data
+        return match self.kind {
+            LayerKind.Fill(f) => f == 0,
+            _ => false,
+        }
     }
 
     fn copied(self) -> Layer {
-        return Layer { data: self.data.copy(), shared: self.shared.copy(), fill: self.fill, zero_data: self.zero_data }
+        return Layer { kind: self.kind.copy() }
     }
 
     /// Its 2048 bytes, as `copy().getData()` gives them for a packet.
     pub fn bytes(self) -> List<u8> {
-        if let sh = self.shared {
-            return sh.value.copy()
+        return match self.kind {
+            LayerKind.Shared(sh) => sh.value.copy(),
+            LayerKind.Owned(d) => d.copy(),
+            LayerKind.Fill(f) => [u8.wrap(f * 17); 2048],
+            LayerKind.ZeroData => [0u8; 2048],
         }
-        if self.data.is_empty() {
-            return [u8.wrap(self.fill * 17); 2048]
-        }
-        return self.data.copy()
     }
 
     // The layer a section below the top of the sky's data starts with, vanilla's
     // `repeatFirstLayer`: the bottom layer of blocks of `self`, at every height.
     pub fn repeat_first(self) -> Layer {
-        if let sh = self.shared {
-            var out = List<u8>()
-            out.reserve(2048)
-            for _ in 0..16 {
-                for i in 0..128usize {
-                    out.push(sh.value[i])
+        return match self.kind {
+            LayerKind.Shared(sh) => {
+                var out = List<u8>()
+                out.reserve(2048)
+                for _ in 0..16 {
+                    for i in 0..128usize {
+                        out.push(sh.value[i])
+                    }
                 }
-            }
-            return Layer { data: out, fill: 0 }
+                Layer { kind: LayerKind.Owned(out) }
+            },
+            LayerKind.Owned(d) => {
+                var out = List<u8>()
+                out.reserve(2048)
+                for _ in 0..16 {
+                    for i in 0..128usize {
+                        out.push(d[i])
+                    }
+                }
+                Layer { kind: LayerKind.Owned(out) }
+            },
+            LayerKind.Fill(f) => Layer { kind: LayerKind.Fill(f) },
+            LayerKind.ZeroData => Layer { kind: LayerKind.ZeroData },
         }
-        if self.data.is_empty() {
-            return Layer { data: [], shared: none, fill: self.fill, zero_data: self.zero_data }
-        }
-        var out = List<u8>()
-        out.reserve(2048)
-        for _ in 0..16 {
-            for i in 0..128usize {
-                out.push(self.data[i])
-            }
-        }
-        return Layer { data: out, fill: 0 }
     }
 }
 
@@ -2020,7 +2082,21 @@ impl Engine {
         self.kept = Map<i64, u32>()
         self.spare = List<u32>()
         self.hand = 0
+        if self.decreases.is_empty() {
+            self.decreases = Deque<i64>()
+        }
+        if self.increases.is_empty() {
+            self.increases = Deque<i64>()
+        }
+        if self.spreading.is_empty() {
+            self.spreading = Deque<i64>()
+        }
+        if self.checks.is_empty() {
+            self.checks = OpenHashSet<i64>(512, 0.5)
+        }
         if self.storage.slots.is_empty() and self.storage.rows.is_empty() and self.storage.queued.is_empty() {
+            self.storage.slots = Map<i64, u32>()
+            self.storage.rows = Map<i64, u32>()
             self.storage.layers = List<Layer>()
             self.storage.free = List<u32>()
             self.storage.touched = List<u32>()
@@ -2038,6 +2114,68 @@ impl Engine {
             self.bytes_of = List<u32>()
             self.next_at = List<u32>()
             self.next_slots = List<u32>()
+        } else if not self.storage.running and self.storage.queued.is_empty() {
+            if self.storage.slots.len() * 4 < self.storage.layers.len() and self.storage.layers.len() > 2048 {
+                var new_slots = Map<i64, u32>()
+                var new_layers = List<Layer>()
+                var new_section_at = List<i64>()
+                var new_touched = List<u32>()
+                var new_marks = List<u32>()
+                let had_marks = not self.storage.marks.is_empty()
+                new_layers.reserve(self.storage.slots.len())
+                new_section_at.reserve(self.storage.slots.len())
+                new_touched.reserve(self.storage.slots.len())
+                if had_marks {
+                    new_marks.reserve(self.storage.slots.len())
+                }
+                for (sec, old_slot) in self.storage.slots {
+                    let idx = u32.wrap(new_layers.len())
+                    let os = usize(old_slot)
+                    new_slots.insert(sec, idx)
+                    new_layers.push(self.storage.layers[os].copied())
+                    new_section_at.push(sec)
+                    new_touched.push(0)
+                    if had_marks {
+                        new_marks.push(if os < self.storage.marks.len() { self.storage.marks[os] } else { 0u32 })
+                    }
+                }
+                self.storage.slots = new_slots
+                self.storage.layers = new_layers
+                self.storage.touched = new_touched
+                self.storage.section_at = new_section_at
+                self.storage.free = List<u32>()
+                self.storage.marks = new_marks
+                self.storage.cache_key = List<i64>()
+                self.storage.cache_slot = List<u32>()
+                self.read_at = List<u32>()
+                self.read_index = List<u32>()
+                self.bytes_at = List<u32>()
+                self.bytes_of = List<u32>()
+                self.next_at = List<u32>()
+                self.next_slots = List<u32>()
+            }
+            if self.storage.rows.len() * 4 < self.storage.row_used.len() and self.storage.row_used.len() > 512 {
+                let h = usize.wrap(self.storage.rows_height)
+                var new_rows = Map<i64, u32>()
+                var new_cells = List<i32>()
+                var new_row_used = List<u32>()
+                new_cells.reserve(self.storage.rows.len() * h)
+                new_row_used.reserve(self.storage.rows.len())
+                for (col, old_row) in self.storage.rows {
+                    let idx = u32.wrap(new_row_used.len())
+                    new_rows.insert(col, idx)
+                    new_row_used.push(self.storage.row_used[usize(old_row)])
+                    let base = usize(old_row) * h
+                    for k in 0..h {
+                        new_cells.push(self.storage.cells[base + k])
+                    }
+                }
+                self.storage.rows = new_rows
+                self.storage.cells = new_cells
+                self.storage.row_used = new_row_used
+                self.storage.free_rows = List<u32>()
+                self.storage.near_rows = List<u32>()
+            }
         }
     }
 
@@ -2417,11 +2555,10 @@ impl Engine {
                 // The block's light, then which of its neighbours in its section are darker than
                 // `level - 1`, read from the layer at once; a layer with no bytes has its fill
                 // all through, so none of them is.
-                self.storage.layers[slot].ensure_owned()
-                let lp = self.storage.layers[slot].data.as_mut_ptr()
+                let lp = self.storage.layers[slot].raw_mut_ptr()
                 var inside = 0
                 if lp.is_null() {
-                    if self.storage.layers[slot].fill != level {
+                    if self.storage.layers[slot].fill_level() != level {
                         continue
                     }
                 } else {

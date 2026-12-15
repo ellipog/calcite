@@ -5,7 +5,7 @@
 module worldgen.carver
 
 import json.tree.{Json, as_string, get, parse}
-import math.mth.{SinTable}
+import math.mth.{SIN_SCALE, SinTable}
 import pack.data.{Data}
 import random.legacy.{LegacyRandom}
 import random.source.{RandomSource}
@@ -112,11 +112,11 @@ const PROTECTED_ON_TOP: i32 = 7
 const CORNER_SIDE: i32 = 32
 const CORNER_PLACES: usize = 1024
 // The side of the window of chunks whose simulated carver paths `Corners` keeps, and its places.
-// 32x32 = 1024 slots covers the full 17x17 (`RANGE = 8`) neighborhood without self-collisions,
-// while `CARVE_ELL_BUDGET` caps live retained memory per worker (0 bytes once idle).
+// 32x32 = 1024 slots cover the full 17x17 (`RANGE = 8`) neighborhood without self-collisions.
+// Once over budget, slots outside the chunk's 17x17 neighborhood are dropped instead of the whole cache.
 const CARVE_SIDE: i32 = 32
 const CARVE_PLACES: usize = 1024
-const CARVE_ELL_BUDGET: usize = 24576
+const CARVE_ELL_BUDGET: usize = 2048
 const NO_CARVE_KEY: i64 = i64(i32.MIN) << 32
 /// `(float) (Math.PI * 2)`, `(float) (Math.PI / 2)` and `(float) Math.PI`.
 const TURN: f32 = 6.2831855f32
@@ -451,22 +451,40 @@ impl Corners {
         return Corners {}
     }
 
-    /// Releases cached carver ellipsoid slots (called when a worker leaves Terrain jobs or exceeds
-    /// `CARVE_ELL_BUDGET`) so non-terrain workers pin 0 bytes of carver buffers.
+    /// Releases cached carver ellipsoid slots when a worker leaves Terrain jobs.
     pub fn clear_carve_cache(mut self) {
         if not self.carve_slots.is_empty() {
-            self.carve_slots.clear()
-            self.carve_keys.clear()
+            self.carve_slots = List<CarveSlot>()
+            self.carve_keys = List<i64>()
             self.carve_ready = false
             self.carve_ells = 0
         }
     }
 
-    fn ensure_carve_cache(mut self, seed: i64, min_y: i32, depth: i32) {
+    /// Drops slots outside this chunk's 17x17 neighborhood instead of clearing the whole cache when over budget.
+    fn ensure_carve_cache(mut self, seed: i64, min_y: i32, depth: i32, cx: i32, cz: i32) {
         if self.carve_ready and self.carve_seed == seed and self.carve_min_y == min_y and self.carve_depth == depth {
             if self.carve_ells <= CARVE_ELL_BUDGET {
                 return
             }
+            for i in 0..CARVE_PLACES {
+                let key = self.carve_keys[i]
+                if key != NO_CARVE_KEY {
+                    let sx = i32.wrap(key)
+                    let sz = i32.wrap(key >> 32)
+                    if (sx - cx).abs() > RANGE or (sz - cz).abs() > RANGE {
+                        let drop_ells = self.carve_slots[i].ells.len()
+                        if self.carve_ells >= drop_ells {
+                            self.carve_ells -= drop_ells
+                        } else {
+                            self.carve_ells = 0
+                        }
+                        self.carve_keys[i] = NO_CARVE_KEY
+                        self.carve_slots[i] = CarveSlot {}
+                    }
+                }
+            }
+            return
         }
         self.carve_seed = seed
         self.carve_min_y = min_y
@@ -585,7 +603,7 @@ pub fn generate_carving_mask(functions: Functions, mat: Materials, ctx: Context,
     }
     var random = WorldgenRandom.new(LegacyRandom.new(0))
     if not carvers.fixed {
-        corners.ensure_carve_cache(seed, gen.min_y, gen.depth)
+        corners.ensure_carve_cache(seed, gen.min_y, gen.depth, cx, cz)
     }
     for dx in -RANGE..RANGE + 1 {
         for dz in -RANGE..RANGE + 1 {
@@ -791,6 +809,29 @@ fn record_cave(cave: CaveCarver, sin: SinTable, r: mut WorldgenRandom<LegacyRand
     }
 }
 
+struct CarverTable {
+    values: *const f32
+}
+
+fn carver_sin_lookup(table: CarverTable, angle: f64) -> f32 {
+    if angle >= 0.0 {
+        let i = usize.wrap(i64.saturate(angle * SIN_SCALE + 0.5) & 65535)
+        return unsafe { table.values.add(i).read() }
+    }
+    let i = usize.wrap(i64.saturate(-angle * SIN_SCALE + 0.5) & 65535)
+    let value = unsafe { table.values.add(i).read() }
+    return -value
+}
+
+fn carver_cos_lookup(table: CarverTable, angle: f64) -> f32 {
+    if angle >= 0.0 {
+        let i = usize.wrap(i64.saturate(angle * SIN_SCALE + 16384.0 + 0.5) & 65535)
+        return unsafe { table.values.add(i).read() }
+    }
+    let i = usize.wrap(i64.saturate(-angle * SIN_SCALE + 16384.0 + 0.5) & 65535)
+    return unsafe { table.values.add(i).read() }
+}
+
 fn record_tunnel(sin: SinTable, seed: i64, t: Tunnel, floor_level: f64, is_root: bool, slot: mut CarveSlot) -> i32 {
     var r = LegacyRandom.new(seed)
     let split = r.next_int_below(t.distance / 2) + t.distance / 4
@@ -811,13 +852,14 @@ fn record_tunnel(sin: SinTable, seed: i64, t: Tunnel, floor_level: f64, is_root:
     var split_left: i32 = -1
     var split_right: i32 = -1
     var ell_count: usize = 0
+    let table = unsafe { CarverTable { values: sin.table_ptr() } }
     while step < t.distance {
-        let horizontal_radius = 1.5 + f64(sin.sin(f64(HALF_TURN * f32.nearest(step) / f32.nearest(t.distance))) * t.thickness)
+        let horizontal_radius = 1.5 + f64(carver_sin_lookup(table, f64(HALF_TURN * f32.nearest(step) / f32.nearest(t.distance))) * t.thickness)
         let vertical_radius = horizontal_radius * t.y_scale
-        let cos_x = sin.cos(f64(vertical_rotation))
-        x += f64(sin.cos(f64(horizontal_rotation)) * cos_x)
-        y += f64(sin.sin(f64(vertical_rotation)))
-        z += f64(sin.sin(f64(horizontal_rotation)) * cos_x)
+        let cos_x = carver_cos_lookup(table, f64(vertical_rotation))
+        x += f64(carver_cos_lookup(table, f64(horizontal_rotation)) * cos_x)
+        y += f64(carver_sin_lookup(table, f64(vertical_rotation)))
+        z += f64(carver_sin_lookup(table, f64(horizontal_rotation)) * cos_x)
         vertical_rotation *= if steep { 0.92f32 } else { 0.7f32 }
         vertical_rotation += x_rota * 0.1f32
         horizontal_rotation += y_rota * 0.1f32
@@ -921,19 +963,20 @@ fn record_canyon(canyon: CanyonCarver, sin: SinTable, r: mut WorldgenRandom<Lega
     var max_cx = i32.MIN
     var min_cz = i32.MAX
     var max_cz = i32.MIN
+    let table = unsafe { CarverTable { values: sin.table_ptr() } }
     while step < distance {
-        var horizontal_radius = 1.5 + f64(sin.sin(f64(f32.nearest(step) * HALF_TURN / f32.nearest(distance))) * thickness)
+        var horizontal_radius = 1.5 + f64(carver_sin_lookup(table, f64(f32.nearest(step) * HALF_TURN / f32.nearest(distance))) * thickness)
         var vertical_radius = horizontal_radius * y_scale
         horizontal_radius *= f64(canyon.horizontal_factor.sample(mut t))
         let multiplier = 1.0f32 - (0.5f32 - f32.nearest(step) / f32.nearest(distance)).abs() * 2.0f32
         let factor = canyon.vertical_default + canyon.vertical_center * multiplier
         let between = t.next_float() * (1.0f32 - 0.75f32) + 0.75f32
         vertical_radius = f64(factor) * vertical_radius * f64(between)
-        let xc = sin.cos(f64(vertical))
-        let xs = sin.sin(f64(vertical))
-        x_now += f64(sin.cos(f64(horizontal)) * xc)
+        let xc = carver_cos_lookup(table, f64(vertical))
+        let xs = carver_sin_lookup(table, f64(vertical))
+        x_now += f64(carver_cos_lookup(table, f64(horizontal)) * xc)
         y_now += f64(xs)
-        z_now += f64(sin.sin(f64(horizontal)) * xc)
+        z_now += f64(carver_sin_lookup(table, f64(horizontal)) * xc)
         vertical *= 0.7f32
         vertical += x_rota * 0.05f32
         horizontal += y_rota * 0.05f32

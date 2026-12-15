@@ -15,15 +15,17 @@ description: 只存在于数据包中的对象，如全息图、Boss 栏和假�
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `virtual_create(kind, spec)` | 根据一个 NBT 复合标签创建一个 `VIRTUAL_KIND_*` 类型的对象，此时尚不向任何人显示。区域或全局实例。 | 类型尚未实现时为 `unsupported`，`spec` 无法解码时为 `bad_layout`，违反该类型的规则时为 `bad_argument`，超过插件的 4096 个对象时为 `denied`。 |
-| `virtual_update(object, spec)` | 更改 `spec` 给出的字段，并重新发送给能看到它的玩家。区域或全局实例。 | `bad_layout`、`bad_argument`，超过玩家的上限时为 `denied`。 |
-| `virtual_show(object, player)` | 向调用方区域中的一名玩家显示对象。再次显示不会有任何效果。 | 玩家已离开时为 `stale_handle`，超过其上限时为 `denied`。 |
+| `virtual_create(kind, spec)` | 根据一个 NBT 复合标签创建一个 `VIRTUAL_KIND_*` 类型的对象，此时尚不向任何人显示。区域或全局实例。 | 类型尚未实现时为 `unsupported`，`spec` 无法解码时为 `bad_layout`，违反该类型的规则时为 `bad_argument`，超过插件的 4096 个对象或所有插件对象共用的 128 MiB 时为 `denied`。 |
+| `virtual_update(object, spec)` | 更改 `spec` 给出的字段，并重新发送给能看到它的玩家。区域或全局实例。 | `bad_layout`、`bad_argument`，超过玩家的上限或所有插件对象共用的 128 MiB 时为 `denied`。 |
+| `virtual_show(object, player)` | 向调用方区域中的一名玩家显示对象。再次显示不会有任何效果。 | 玩家已离开时为 `stale_handle`，超过其上限或所有插件对象共用的 128 MiB 时为 `denied`。 |
 | `virtual_hide(object, player)` | 对调用方区域中的一名玩家隐藏对象。再次隐藏不会有任何效果。 | 玩家已离开时为 `stale_handle`。 |
 | `virtual_destroy(object)` | 对所有能看到对象的玩家移除该对象。区域或全局实例。 | |
 
 对于不属于该插件对象的句柄，每个调用都会以 `bad_handle` 失败；对于已销毁的对象，则以 `stale_handle` 失败。
 
 一次插件调用（一个处理器、任务或命令）最多可以对其对象做 16384 次更改，这些更改总共最多涉及 1048576 个假方块：spec 中的方块计一次，对象被显示、隐藏、更改或销毁时，每发送给一个玩家再计一次。超过任一限制的更改以 `denied` 失败，但一次调用的第一个更改无论涉及多少方块都会执行，因此显示给许多玩家的对象总能被更改或销毁。
+
+所有插件的对象共用一个 128 MiB 的总量，因此一个插件的对象可能让其他插件没有空间。对象按热重启携带它的内容计算：每个假方块 16 字节，假实体或全息图的字段（与其 256 KiB 上限计的字节相同），每个能看到它的玩家 16 字节，再加 32 字节以及它的世界名和插件 ID。创建、显示，或让对象占用更多的更新，若超过总量都以 `denied` 失败，服务器会记录一条点名该插件的警告，每个插件每分钟最多一条。销毁、隐藏，或让对象占用更少的更新，会归还空间。
 
 宿主尚未实现：`inventory_open_virtual`。它返回 `unsupported`。
 
@@ -97,7 +99,7 @@ fn row_for(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> V
 | `rotation` | 2 个 float 的列表 | 偏航角和俯仰角，单位为度。未给出时为 0 和 0。 |
 | `range` | Int | 玩家在水平方向上多少格以内能看到它，从 1 到其类型自身的范围，默认值也是该范围。 |
 | `type` | String | 仅限假实体。实体类型，如 `"zombie"` 或 `"minecraft:block_display"`。创建时必须提供。 |
-| `data` | Int | 仅限假实体。生成数据包中的数据，如下落方块的状态 ID。未给出时为 0。 |
+| `data` | Int | 仅限假实体。生成数据包中的数据，如下落方块的状态 ID，和真实的下落方块一样，按每个客户端对该状态的编号发送给它。未给出时为 0。 |
 | `invisible` | Byte | 仅限假实体。1 表示隐形，否则为 0。 |
 | `pose` | String | 仅限假实体。姿势，用小写名称表示，如 `"crouching"` 或 `"sleeping"`。 |
 | `lines` | 列表 | 仅限全息图。每行是一个字符串或文本组件，最多 256 行。 |
@@ -105,7 +107,7 @@ fn row_for(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> V
 
 任何类型都可以在 `nbt` 中给出 `CustomName`、`CustomNameVisible`、`Silent`、`NoGravity`、`Glowing` 和 `TicksFrozen`。方块、物品或文本展示实体还可以给出展示字段（`transformation`、`billboard`、`brightness`、`view_range`、`shadow_radius`、`shadow_strength`、`width`、`height`、`glow_color_override`、`interpolation_duration`、`start_interpolation`、`teleport_duration`）以及各自的字段：`block_state`；`item` 和 `item_display`；或 `text`、`line_width`、`text_opacity`、`background`、`shadow`、`see_through`、`default_background` 和 `alignment`。交互实体可以给出 `width`、`height` 和 `response`。值按实体自身的加载方式读取，因此无法读取的值保持默认。全息图的文字来自其 `lines`，而不是 `nbt`。
 
-更新时可以给出其中任意字段，其余保持不变。`nbt` 中的值会加到之前给出的值上。新的 `type` 会采用该类型的范围，除非给出了 `range`，并且只保留任何类型都能有的 `nbt` 值。每个玩家在所有插件的对象中最多看到 4096 个假实体。一个对象的字段，连同其各行和所有更新的 `nbt` 值，最多占 256 KiB，并在一次调用的 1048576 个假方块中计为 1 个，每 16 字节再计 1 个。一个插件的假实体和全息图合计最多占 32 MiB，超出的创建或更新返回 `denied`。
+更新时可以给出其中任意字段，其余保持不变。`nbt` 中的值会加到之前给出的值上。新的 `type` 会采用该类型的范围，除非给出了 `range`，并且只保留任何类型都能有的 `nbt` 值。每个玩家在所有插件的对象中最多看到 4096 个假实体。一个对象的字段，连同其各行和所有更新的 `nbt` 值，最多占 256 KiB，其中每个字符串以 Modified UTF-8 计最多 65535 字节，列表和复合标签按热重启保留的形式最多嵌套 512 层，在这种形式中每行位于 4 层之内，`nbt` 的值位于 2 层之内。它们在一次调用的 1048576 个假方块中计为 1 个，每 16 字节再计 1 个。一个插件的假实体和全息图合计最多占 32 MiB，超出的创建或更新返回 `denied`。
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
@@ -133,7 +135,7 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 
 重载时，新版本加载完成后，旧版本的对象会从每个玩家那里移除，旧句柄从此失效。如果重载失败，旧版本保留它的对象。卸载插件，或在出错后禁用插件，都会移除它的对象。
 
-热重启会保留每个对象、它的句柄以及能看到它的玩家。仍在游戏中的玩家继续看到原来看到的内容；重新经过配置阶段的玩家会收到包含假方块的区块。接管玩家时，假实体会被移除并重新发送。如果某个插件在新进程中没有加载，它的对象会被移除，并重新发送真实方块。
+热重启会保留每个对象、它的句柄以及能看到它的玩家。仍在游戏中的玩家继续看到原来看到的内容；重新经过配置阶段的玩家会收到包含假方块的区块。接管玩家时，假实体会被移除并重新发送。如果某个插件在新进程中没有加载，它的对象会被移除，并重新发送真实方块。如果携带的内容超过某个上限（例如 128 MiB 的总量），放不下的对象会按创建顺序以同样方式被移除。
 
 离开的玩家重新加入后什么都看不到。请重新向他们显示这些对象。
 

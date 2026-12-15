@@ -169,6 +169,23 @@ A directory of your own needs its own ID, its address and at least one root key.
 
 Settings that can't be used don't stop the server: it logs what's wrong as it starts, and `update --plugins` stops with that reason, without updating Calcite, until they're fixed. What was seen of each directory is kept in `plugin-directory/` beside the world, by its ID.
 
+#### Signing a static directory
+
+A directory of your own can be plain files on a static host, signed from a folder of `.calcite` bundles with `keys.calx sign-index`:
+
+1. Make the keys. `calx src/directory/keys.calx dev --dir DIR` makes throwaway ones for testing in `DIR` (a root key, an online key and a key list) and prints the directory ID, `dev`, and the root key for `plugin-directory-root-keys`. For a real directory, make both keys with `keys.calx new`, keep the root key offline, and sign the key list with `keys.calx sign-keys`. Their options are at the top of `src/directory/keys.calx`.
+2. Sign the index:
+
+   ```sh
+   calx src/directory/keys.calx sign-index --online ONLINE.pem --online-id ID --keys keys.json \
+       --directory ID --bundles BUNDLES --state STATE --out OUT
+   ```
+
+   Each new bundle in `BUNDLES` is checked as the official directory checks an upload, and listed. `OUT` gets `keys.json`, `index.json` and `blobs/`.
+3. Upload `OUT` as it is, and set `plugin-directory-url` to its address, `plugin-directory-id` to the ID and `plugin-directory-root-keys` to the root key.
+
+Keep `STATE` and don't serve it: each index is numbered from the last one it signed, and Calcite refuses an older index, or another with the same number. If `STATE` is lost, have the root sign a key list with `--index-floor` above the last index. An index is good for 7 days, or fewer with `--days`, and never past the online key's end in the key list, so sign again before it ends. New bundles are listed in file name order, and Calcite takes the last one listed for a plugin as its latest release. A release stays listed after its bundle leaves `BUNDLES`, until `--withdraw SHA256` withdraws it for good. `sign-index` writes nothing to `OUT` when a bundle is refused or the index there withdrew it, the key list is older than the one there, the index would be numbered at or below the one there, or `OUT` holds anything but the directory's files.
+
 ### Migrating plugin files
 
 If you upgrade from a version where the plugin file API used `plugins/<id>/` directly, Calcite won't move existing files for you.
