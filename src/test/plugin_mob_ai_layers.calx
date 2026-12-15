@@ -3,14 +3,15 @@
 /// `provider_call_next` or to vanilla with `provider_call_vanilla`. Layers that only hand calls on
 /// leave every mob as vanilla has it, through freezes too; orders before vanilla's `act` apply
 /// before the goals run and orders after it after them; what a layer may not call; a failing layer,
-/// one past the depth limit, an outer layer over its time, and layers held to their backstops; the
-/// permissions provider as a layer; and three layers' clocks replayed as recorded.
+/// one disabled before a later level calls its chain, one past the depth limit, an outer layer over
+/// its time, a disabled wrap's target kept, layers held to their backstops, to their own budgets and to their callers' time,
+/// replayed; the permissions provider as a layer; and three layers' clocks replayed as recorded.
 module test.plugin_mob_ai_layers
 
 import plugin.abi_v1.{CALL_KIND_PROVIDER, EntitySnapshot, PROVIDER_MOB_AI_OP_SENSE, SCOPE_REGION}
 import plugin.host.{MobCall, MobLayer, MobView}
-import plugin.isolation.{Budget, FaultKind}
-import plugin.loader.{Notice}
+import plugin.isolation.{Budget, FaultKind, Outcome}
+import plugin.loader.{Notice, PluginHost}
 import plugin.notices.{why}
 import plugin.stats.{SLOT_MOB_SENSE}
 import server.i18n.{Locale}
@@ -300,6 +301,40 @@ fn flaky(v: Vanilla, dir: String, plugins: String, plain: Scene) {
     same_lines(plain.zombie, s.zombie, "the zombie under a failing layer")
 }
 
+// A layer disabled during a tick stays in the chain of its type's mobs in a later level that tick,
+// the router refusing it, so the layers before it still run there (CAL-2147). At a fault limit of
+// 1, `flaky`'s first `act`, the overworld zombie's, faults and disables it; the nether zombie's
+// `outer`, called after it that tick, gets `stale_handle` handing its `sense` and `act` on, and
+// hands the `act` to vanilla. From the next tick both zombies run `outer` alone.
+fn levels(v: Vanilla, dir: String, plugins: String) {
+    let net = Net.new()!
+    var server = mob_server(v, Link.live(net), join(dir.copy(), "world-levels"))
+    var host = mob_host(dir.copy(), join(plugins, "flaky"), String("levels"), 5000, 1, false, false)
+    var notices = host.take_notices()
+    refused(notices, "levels")
+    server.install_plugins(host)
+    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "forceload add -16 -16 31 31", "execute in minecraft:the_nether run forceload add 0 0"] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 {
+        rig.tick()
+    }
+    rig.console(String(#"summon zombie 2.5 -60 2.5 {PersistenceRequired:1b,Tags:["zombie"]}"#))
+    rig.console(String(#"execute in minecraft:the_nether run summon zombie 2.5 128 2.5 {PersistenceRequired:1b,Tags:["zombie"]}"#))
+    for _ in 0..20 {
+        rig.tick()
+    }
+    if let d = mut rig.server.driver { notices.extend(d.host.take_notices()) }
+    stopped(mut rig)
+    let outer = logs_of(notices, "outer")
+    let acts = starting(outer, String("outer act"))
+    assert(acts.len() > 20 and acts[0] == "outer act -1 -6 0" and acts[1] == "outer act -3 -6 0" and all_are(acts[2..], String("outer act 0 -6 0")), "outer: {outer}")
+    assert(starting(outer, String("outer sense -3 -3")).len() == 1, "outer: {outer}")
+    assert(kinds_of(notices, "flaky") == [FaultKind.Failed], "flaky's faults: {faults(notices)}")
+    assert(faults_of(notices, "outer").is_empty(), "outer faulted: {faults(notices)}")
+}
+
 // Layers and services share the depth limit, 4 calls inside the first: `d1`'s call reaches `d5`'s,
 // whose call on is `denied` and goes to vanilla, `d6` is called only to load, and nobody faults.
 fn deep(v: Vanilla, dir: String, plugins: String, plain: Scene) {
@@ -361,6 +396,76 @@ fn orders(v: Vanilla, dir: String, plugins: String) {
     }
 }
 
+// The ID of the overworld's entity tagged `tag`.
+fn tagged(server: Network, tag: str) -> i32 {
+    for (p, _, _, _, _) in server.entity_turns(0) {
+        if not p.tags.is_empty() and p.tags[0] == tag { return p.id }
+    }
+    panic("no entity tagged {tag}")
+}
+
+// A target a wrap gave stays once its plugin is disabled, and its mob's goals go on with it and
+// let it go as vanilla's do, which hold no target they didn't take up (CAL-2147). `quit` orders
+// its zombie to target a pig with no AI 4 blocks off until the zombie glows, when its calls fail
+// and it's disabled at a fault limit of 1. The zombie keeps the pig as its target and goes on to
+// hurt it, as vanilla's melee goal does with any target, until a player in survival mode stands
+// beside it, whom its target goal takes up instead.
+fn kept_target(v: Vanilla, dir: String, plugins: String) {
+    let net = Net.new()!
+    var server = mob_server(v, Link.live(net), join(dir.copy(), "world-quit"))
+    let port = server.listen("127.0.0.1", 0)!
+    var host = mob_host(dir, join(plugins, "quit"), String("quit"), 5000, 1, false, false)
+    var notices = host.take_notices()
+    refused(notices, "quit")
+    server.install_plugins(host)
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "difficulty normal", "forceload add -16 -16 31 31"] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 {
+        rig.tick()
+    }
+    let c = rig.join(String("Fighter"))
+    let fighter = rig.clients[c].id
+    rig.console(String("gamemode creative Fighter"))
+    rig.console(String("tp Fighter -6.5 -60 26.5"))
+    rig.console(String(#"summon zombie 2.5 -60 2.5 {PersistenceRequired:1b,Tags:["zombie"]}"#))
+    rig.console(String(#"summon pig 2.5 -60 6.5 {NoAI:1b,Tags:["pig"]}"#))
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let zombie = tagged(rig.server, "zombie")
+    let pig = tagged(rig.server, "pig")
+    assert(rig.server.mob_target(0, zombie) == some(pig), "quit's zombie didn't take the pig as its target: {rig.server.mob_target(0, zombie)}")
+    rig.console(String("effect give @e[tag=zombie,limit=1] minecraft:glowing 1000 0 true"))
+    for _ in 0..2 {
+        rig.tick()
+    }
+    if let d = mut rig.server.driver { notices.extend(d.host.take_notices()) }
+    assert(kinds_of(notices, "quit") == [FaultKind.Failed], "quit's faults: {faults(notices)}")
+    var hurt = false
+    var ticks = 0
+    while not hurt and ticks < 200 {
+        rig.tick()
+        ticks += 1
+        assert(rig.server.mob_target(0, zombie) == some(pig), "the zombie let go of the pig {ticks} ticks after quit was disabled: {rig.server.mob_target(0, zombie)}")
+        let (_, health, _, _) = rig.server.living_turn(0, pig) ?? panic("the pig is gone {ticks} ticks after quit was disabled")
+        hurt = health < 10.0f32
+    }
+    assert(hurt, "the zombie never hurt the pig after quit was disabled")
+    rig.console(String("gamemode survival Fighter"))
+    rig.console(String("tp Fighter 2.5 -60 0.5"))
+    var taken = false
+    ticks = 0
+    while not taken and ticks < 60 {
+        rig.tick()
+        ticks += 1
+        taken = rig.server.mob_target(0, zombie) == some(fighter)
+    }
+    stopped(mut rig)
+    assert(taken, "the zombie never took up the player beside it instead of the pig quit gave it")
+}
+
 // An outer layer that runs over its time after its call on faults alone: the inner layer it called,
 // which ended in its time, doesn't, and calls on its own once the outer one is disabled, its `act`
 // getting its `sense` state either way.
@@ -375,6 +480,96 @@ fn slow(v: Vanilla, dir: String, plugins: String) {
     assert(acts.len() > 10 and all_are(acts, String("inner act 0 30")), "inner: {acts}")
 }
 
+// The zombie's chain of the claims `host`'s plugins made, outermost first.
+fn zombie_layers(host: PluginHost) -> List<MobLayer> {
+    var layers = List<MobLayer>()
+    for (target, claims, _) in host.mob_ai_chains() {
+        if target == "minecraft:zombie" {
+            for (i, handle) in claims { layers.push(MobLayer { slot: i, claim: handle.raw, seed: 0 }) }
+        }
+    }
+    return layers
+}
+
+// The `sense` of the zombie `entity` down `layers`, as the server calls it.
+fn sense_down(host: mut PluginHost, layers: List<MobLayer>, entity: u64) -> Outcome {
+    let slot = layers[0].slot
+    let claim = layers[0].claim
+    var input = List<u8>()
+    put_u32_le(mut input, PROVIDER_MOB_AI_OP_SENSE)
+    input.extend(EntitySnapshot { entity: entity }.encode())
+    host.bindings.mob = some(MobCall { entity: entity, acting: false, seed: 0, mobs: Shared(List<MobView>()), index: Shared(Map<u64, usize>()), claim: claim, chain: some(Shared(layers.copy())) })
+    let out = host.call(slot, String("mob_ai.sense"), SCOPE_REGION, Budget.Tick, CALL_KIND_PROVIDER, claim, input, slot: SLOT_MOB_SENSE)
+    host.bindings.mob = none
+    return out
+}
+
+// The calls the plugin `id` of `host` has had, its load included.
+fn host_calls(host: PluginHost, id: str) -> u64 {
+    let i = host.find(String(id)) else panic("no {id}")
+    return host.plugins[i].guard.calls
+}
+
+// A layer stopped at its cap, its caller's time, replays as recorded at any tick budget
+// (CAL-2147). On a set clock at 5 ms a tick, `core-spin`'s `sense` under `next` spins until the
+// 4 ms `next` has left past its reserve stops it, which is no fault, and `next` hands the call to
+// vanilla. Replayed at 1 ms a tick and at 5 seconds, it stops on the milliseconds it ran on in
+// the recording, as it did there, with no fault and every verdict used.
+fn capped_replay(dir: String, plugins: String) {
+    var rec = mob_host(dir.copy(), join(plugins.copy(), "capped"), String("capped"), 5, 1000, false, false)
+    refused(rec.take_notices(), "capped")
+    rec.use_set_clock()
+    rec.record_clocks()
+    rec.record_routes()
+    let layers = zombie_layers(rec)
+    assert(layers.len() == 2, "the zombie's chain has {layers.len()} layers")
+    rec.new_tick()
+    let out = sense_down(mut rec, layers, 2)
+    let recorded = faults(rec.take_notices())
+    assert(out.fault == none and out.code() == 0 and recorded.is_empty() and host_calls(rec, "core-spin") == 2, "the recording, {out.code()}: {recorded}")
+    let clocks = rec.take_clocks()
+    let routes = rec.take_routes()
+    rec.shutdown()
+    assert(not routes.is_empty(), "core-spin's call isn't on the tape")
+    for tick_ms in [1, 5000] {
+        var back = mob_host(dir.copy(), join(plugins.copy(), "capped"), "capped-{tick_ms}", tick_ms, 1000, false, false)
+        refused(back.take_notices(), "capped")
+        back.use_set_clock()
+        assert(back.replay_clocks(clocks.copy()) and back.replay_routes(routes.copy()), "the tapes don't read")
+        let again = zombie_layers(back)
+        back.new_tick()
+        let replayed = sense_down(mut back, again, 2)
+        let all = faults(back.take_notices())
+        assert(replayed.fault == none and replayed.code() == 0 and all.is_empty() and host_calls(back, "core-spin") == 2, "replayed at {tick_ms} ms a tick, {replayed.code()}: {all}")
+        assert(back.clocks_unmatched() == (0u64, 0usize) and back.routes_unmatched() == (0u64, 0usize), "replayed at {tick_ms} ms a tick: {back.clocks_unmatched()} {back.routes_unmatched()}")
+        back.shutdown()
+    }
+}
+
+// A layer whose cap is its own budget, its caller having more left, is held to it to the
+// microsecond, and running out is its own fault (CAL-1800, CAL-2147). On a set clock at 5 ms a
+// tick, `core-spin`'s `sense` of the zombie 1 takes 2.6 ms, so in its `sense` of the zombie 2 it
+// has 2.4 ms left, less than the 4 ms `next` has past its reserve. It spins until those 2.4 ms of
+// fuel run out, short of the 3 ms its budget rounds up to, and faults rather than stopping
+// quietly; `next` gets `service_failed` and hands the call to vanilla.
+fn own_cap(dir: String, plugins: String) {
+    var host = mob_host(dir, join(plugins, "capped"), String("own-cap"), 5, 1000, false, false)
+    refused(host.take_notices(), "own-cap")
+    host.use_set_clock()
+    assert(host.set_call_time("core-spin", 0, 2600000), "no core-spin")
+    let layers = zombie_layers(host)
+    host.new_tick()
+    let first = sense_down(mut host, layers, 1)
+    let early = faults(host.take_notices())
+    assert(first.fault == none and first.code() == 0 and early.is_empty(), "the first sense, {first.code()}: {early}")
+    let second = sense_down(mut host, layers, 2)
+    let notices = host.take_notices()
+    host.shutdown()
+    let all = faults(notices)
+    assert(second.fault == none and second.code() == 0, "next's sense, {second.code()}: {all}")
+    assert(kinds_of(notices, "core-spin") == [FaultKind.OutOfFuel] and all.len() == 1 and all[0].contains("past its 3 ms budget"), "core-spin: {all}")
+}
+
 // A layer is held to its backstop as a service is, and its wait never counts toward its caller's
 // (CAL-1800, CAL-1967). On a set clock, at 20 ms a tick, a zombie's `sense` goes down `next`,
 // `nexts` and `core`, whose backstops come to 76 ms and 72 ms, `nexts` taking 10 ms of its own as
@@ -387,22 +582,10 @@ fn held_layers(dir: String, plugins: String) {
         host.use_set_clock()
         assert(host.set_call_stall("core", stall_ms * 1000000), "no core")
         assert(host.set_call_time("nexts", 0, 10000000), "no nexts")
-        var layers = List<MobLayer>()
-        for (target, claims, _) in host.mob_ai_chains() {
-            if target == "minecraft:zombie" {
-                for (i, handle) in claims { layers.push(MobLayer { slot: i, claim: handle.raw, seed: 0 }) }
-            }
-        }
+        let layers = zombie_layers(host)
         assert(layers.len() == 3, "the zombie's chain has {layers.len()} layers")
-        let slot = layers[0].slot
-        let claim = layers[0].claim
-        var input = List<u8>()
-        put_u32_le(mut input, PROVIDER_MOB_AI_OP_SENSE)
-        input.extend(EntitySnapshot {}.encode())
         host.new_tick()
-        host.bindings.mob = some(MobCall { entity: 0, acting: false, seed: 0, mobs: Shared(List<MobView>()), index: Shared(Map<u64, usize>()), claim: claim, chain: some(Shared(layers)) })
-        let out = host.call(slot, String("mob_ai.sense"), SCOPE_REGION, Budget.Tick, CALL_KIND_PROVIDER, claim, input, slot: SLOT_MOB_SENSE)
-        host.bindings.mob = none
+        let out = sense_down(mut host, layers, 0)
         let notices = host.take_notices()
         host.shutdown()
         let all = faults(notices)
@@ -497,10 +680,14 @@ fn exercise(root: String) {
     freezes(v, dir.copy(), plugins.copy())
     chain(v, dir.copy(), plugins.copy(), plain)
     flaky(v, dir.copy(), plugins.copy(), plain)
+    levels(v, dir.copy(), plugins.copy())
     deep(v, dir.copy(), plugins.copy(), plain)
     orders(v, dir.copy(), plugins.copy())
+    kept_target(v, dir.copy(), plugins.copy())
     slow(v, dir.copy(), plugins.copy())
     held_layers(dir.copy(), plugins.copy())
+    capped_replay(dir.copy(), plugins.copy())
+    own_cap(dir.copy(), plugins.copy())
     permissions(v, dir.copy(), plugins.copy())
     // The libraries it loaded stay mapped until it exits, which on Windows keeps their files, so
     // the parent removes `dir` with the rest.
