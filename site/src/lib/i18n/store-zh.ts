@@ -105,7 +105,7 @@ export const STORE_ZH: StoreDict = {
 		console: '执行控制台命令',
 		net_http: '向互联网发送 Web 请求',
 		sockets: '打开网络端口和连接',
-		raw_packets: '读取和修改网络数据包',
+		raw_packets: '读取、修改和丢弃玩家收发的数据包',
 		auth: '处理玩家登录',
 		modded_clients: '与模组客户端通信',
 	},

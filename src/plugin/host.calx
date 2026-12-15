@@ -23,7 +23,7 @@ import world.goal_names.{known_goal_name}
 import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG}
 import plugin.abi_v1.{FEATURE_PLUGIN_EVENTS, PLUGIN_EVENT_BASE}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
-import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks, packet_bytes, sendable}
+import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
 import plugin.permissions.{Answer, PermissionProvider}
@@ -205,6 +205,11 @@ pub struct NetCall {
     pub state: u32 = 0
     pub kind: u32 = 0
     pub target: u64 = 0
+    /// A packet call for a packet the server sends, and whether `packet_cancel` or
+    /// `packet_replace` gives `denied` for it (CAL-2072).
+    pub outbound: bool = false
+    pub no_cancel: bool = false
+    pub no_replace: bool = false
 }
 
 impl NetCall {
@@ -426,10 +431,13 @@ fn read_stack(item: List<u8>, codecs: Shared<ItemCodecs>?) -> (i32, Tag?) {
 
 /// What a region or global call sent a connection, by its `connection` handle, which the network
 /// sends as the next tick starts, in the order the calls made them: a custom payload on a channel,
-/// or a play packet `packet_send` built, its ID and then its body (CAL-2069).
+/// or a play packet `packet_send` built, its ID and then its body (CAL-2069). Or a
+/// `packet_intercept_for` the network applies then: the plugin by number, the subscription, the
+/// connection, 0 for every connection, and on (CAL-2072).
 pub enum Post {
     Payload(u64, String, List<u8>)
     Packet(u64, List<u8>)
+    Intercept(u32, u64, u64, bool)
 }
 
 /// The entity IDs and random seeds a call that may spawn entities draws from (CAL-1592): its
@@ -1289,6 +1297,7 @@ fn weigh(r: Routed) -> usize {
         bytes += EFFECT_OVERHEAD + match post {
             Post.Payload(_, channel, payload) => channel.len() + payload.len(),
             Post.Packet(_, packet) => packet.len(),
+            Post.Intercept(_, _, _, _) => 0,
         }
     }
     if r.effects.invalidate { bytes += EFFECT_OVERHEAD }
@@ -1331,6 +1340,17 @@ pub struct CoreHost {
 }
 
 impl CoreHost {
+    // Whether `connection`, a connection handle, is an online player's, as a region or the global
+    // instance reaches a connection (CAL-2069): `stale_handle` for the current-connection handle
+    // and a player who has left or is leaving.
+    fn connection_online(self, connection: AbiHandle) -> i32 {
+        if self.directory() == none { return STATUS_WRONG_PHASE }
+        if connection.generation() == 0 { return STATUS_STALE_HANDLE }
+        let p = self.lookup(AbiHandle.make(HANDLE_PLAYER, connection.index(), connection.generation())) else return STATUS_STALE_HANDLE
+        if p.departing { return STATUS_STALE_HANDLE }
+        return STATUS_OK
+    }
+
     // Whether the call is a packet call, for the handshake where `handshake` says so (CAL-2071).
     fn in_packet_call(self, handshake: bool) -> bool {
         let s = unsafe { state_at(self.state) }
@@ -1339,13 +1359,18 @@ impl CoreHost {
         return net.kind == CALL_KIND_PACKET and (not handshake or net.state == PROTOCOL_STATE_HANDSHAKE)
     }
 
-    // `packet_replace`, and `handshake_replace` where `handshake` says so.
+    // `packet_replace`, and `handshake_replace` where `handshake` says so. A packet the server sends
+    // takes a body no longer than one `packet_send` sends (CAL-2072).
     fn replace_packet(self, data: List<u8>, handshake: bool) -> i32 {
         let packet = self.in_packet_call(handshake)
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()
         let status = if not packet {
             STATUS_WRONG_PHASE
+        } else if s.value.bindings!.net.no_replace {
+            STATUS_DENIED
+        } else if s.value.bindings!.net.outbound and data.len() > MAX_PAYLOAD {
+            STATUS_BAD_ARGUMENT
         } else if not s.value.reserve(data.len()) {
             STATUS_BUDGET_EXCEEDED
         } else {
@@ -2930,6 +2955,50 @@ impl HostV1 for CoreHost {
         return leave(s, e, status)
     }
 
+    // While loading, how a clientbound interception starts. In a net call, for the call's own
+    // connection or every connection, from when the call returns; elsewhere, for an online
+    // player's connection or every connection, queued for the network to apply as the next tick
+    // starts (CAL-2072).
+    fn packet_intercept_for(mut self, ctx: CtxToken, subscription: AbiHandle, connection: u64, on: bool) -> i32 {
+        if ctx.in_load() {
+            var s = unsafe { state_at(self.state) }
+            if not s.value.reserve(0) { return exhausted(s) }
+            var e = s.value.registration()
+            let plugin = s.value.bindings!.plugin
+            let status = if let reg = mut e.value.load { reg.hooks.start_on(plugin, subscription, connection, on) } else { panic("no load") }
+            return leave(s, e, status)
+        }
+        let (mob, _) = self.mob_phase()
+        if mob { return STATUS_WRONG_PHASE }
+        let net = ctx.scope() == SCOPE_NET
+        let target = AbiHandle { raw: connection }
+        let reached = if net or connection == 0 or target.kind() != HANDLE_CONNECTION { STATUS_OK } else { self.connection_online(target) }
+        var s = unsafe { state_at(self.state) }
+        var e = s.value.changes()
+        var status = STATUS_WRONG_PHASE
+        var plugin = 0u32
+        if let b = s.value.bindings {
+            plugin = b.plugin
+            status = if b.hooks.value.out_hook(b.plugin, subscription) == none or (connection != 0 and target.kind() != HANDLE_CONNECTION) {
+                STATUS_BAD_HANDLE
+            } else if net and connection != 0 {
+                b.net.check(target)
+            } else {
+                reached
+            }
+        }
+        if status == STATUS_OK {
+            if not s.value.reserve(0) {
+                status = STATUS_BUDGET_EXCEEDED
+            } else if net {
+                e.value.actions.settings.push(OutSetting { subscription: subscription.raw, all: connection == 0, on: on })
+            } else {
+                e.value.posts.push(Post.Intercept(plugin, subscription.raw, connection, on))
+            }
+        }
+        return leave(s, e, status)
+    }
+
     // The handshake calls work only in a packet call for a handshake, the packet calls in any.
     fn handshake_read(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
         return if self.in_packet_call(true) { self.invocation_input(ctx, mut out) } else { STATUS_WRONG_PHASE }
@@ -2948,14 +3017,15 @@ impl HostV1 for CoreHost {
     }
 
     // Drops the packet a packet call is for (CAL-2071). The handshake can't be, as its connection
-    // would have no state to go on in.
+    // would have no state to go on in, nor a packet the server sends whose `OutRule` says Calcite
+    // keeps what it sent (CAL-2072).
     fn packet_cancel(mut self, ctx: CtxToken) -> i32 {
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()
         let net = s.value.bindings!.net
         let status = if net.kind != CALL_KIND_PACKET {
             STATUS_WRONG_PHASE
-        } else if net.state == PROTOCOL_STATE_HANDSHAKE {
+        } else if net.state == PROTOCOL_STATE_HANDSHAKE or net.no_cancel {
             STATUS_DENIED
         } else {
             e.value.actions.cancel()
@@ -3033,10 +3103,9 @@ impl HostV1 for CoreHost {
         if mob { return STATUS_WRONG_PHASE }
         let net = ctx.scope() == SCOPE_NET
         if not net {
-            if state != PROTOCOL_STATE_PLAY or self.directory() == none { return STATUS_WRONG_PHASE }
-            if connection.generation() == 0 { return STATUS_STALE_HANDLE }
-            let p = self.lookup(AbiHandle.make(HANDLE_PLAYER, connection.index(), connection.generation())) else return STATUS_STALE_HANDLE
-            if p.departing { return STATUS_STALE_HANDLE }
+            if state != PROTOCOL_STATE_PLAY { return STATUS_WRONG_PHASE }
+            let reached = self.connection_online(connection)
+            if reached != STATUS_OK { return reached }
         }
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()

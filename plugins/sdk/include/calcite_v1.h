@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 160u
+#define CALCITE_V1_FN_COUNT 161u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -782,6 +782,7 @@ typedef struct CalciteHostV1 {
     int32_t (*rpc_register)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* description_ptr, size_t description_len, uint64_t* out);
     int32_t (*path_malus_set)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t path_type, float malus);
     int32_t (*path_block_type_set)(void* host, uint64_t ctx, uint32_t state, uint32_t path_type);
+    int32_t (*packet_intercept_for)(void* host, uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1156,13 +1157,20 @@ CALCITE_V1_IMPORT("async_send") int32_t calcite_v1_async_send(uint64_t ctx, uint
 CALCITE_V1_IMPORT("async_result") int32_t calcite_v1_async_result(uint64_t ctx, uint64_t op, uint8_t* out_ptr, size_t out_cap);
 /* Cancels an operation, or closes a socket. (ID 121) */
 CALCITE_V1_IMPORT("async_cancel") int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
-/* Intercepts a packet type. Its packets arrive as `packet` calls in a net context. (ID 122) */
+/* Intercepts a packet type a client sends or is sent. Its packets arrive as `packet` calls in a
+ * net context. Returns `unsupported` in login, and `denied` for the packets Calcite keeps to
+ * itself. (ID 122)
+ */
 CALCITE_V1_IMPORT("packet_intercept") int32_t calcite_v1_packet_intercept(uint64_t ctx, uint32_t state, uint32_t direction, uint32_t packet, uint32_t priority, uint64_t* out);
 /* The intercepted packet's body, without its length and ID. (ID 123) */
 CALCITE_V1_IMPORT("packet_read") int32_t calcite_v1_packet_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
-/* Replaces the intercepted packet's body. (ID 124) */
+/* Replaces the intercepted packet's body. For a packet the server sends, returns `denied` where
+ * its client answers by places in its lists, and `bad_argument` for a body over 1 MiB. (ID 124)
+ */
 CALCITE_V1_IMPORT("packet_replace") int32_t calcite_v1_packet_replace(uint64_t ctx, const uint8_t* data_ptr, size_t data_len);
-/* Drops the intercepted packet. (ID 125) */
+/* Drops the intercepted packet. Returns `denied` for the handshake, and for a packet the server
+ * sends whose content Calcite keeps for the connection or waits on the client to answer. (ID 125)
+ */
 CALCITE_V1_IMPORT("packet_cancel") int32_t calcite_v1_packet_cancel(uint64_t ctx);
 /* Sends a packet the plugin built to a connection. (ID 126) */
 CALCITE_V1_IMPORT("packet_send") int32_t calcite_v1_packet_send(uint64_t ctx, uint64_t connection, uint32_t state, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
@@ -1360,6 +1368,15 @@ CALCITE_V1_IMPORT("path_malus_set") int32_t calcite_v1_path_malus_set(uint64_t c
  * is disabled, the states go back to their own types at the next tick. (ID 159)
  */
 CALCITE_V1_IMPORT("path_block_type_set") int32_t calcite_v1_path_block_type_set(uint64_t ctx, uint32_t state, uint32_t path_type);
+/* Turns one of the plugin's clientbound interceptions on or off for one connection, or for every
+ * connection, those that connect later too, which also clears what was set for single connections.
+ * A clientbound interception starts on for every connection. Called while loading, only for every
+ * connection, it sets how the interception starts. In a net call it applies to the packets sent
+ * after the call returns, and elsewhere from the start of the next tick. Returns `bad_handle` for
+ * a subscription that isn't one of the plugin's clientbound interceptions or a key that isn't a
+ * connection handle, and `stale_handle` for a connection that has gone. (ID 160)
+ */
+CALCITE_V1_IMPORT("packet_intercept_for") int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -110,7 +110,7 @@ export const STORE_ES: StoreDict = {
 		console: 'Ejecuta comandos de consola',
 		net_http: 'Hace peticiones web a internet',
 		sockets: 'Abre puertos y conexiones de red',
-		raw_packets: 'Lee y cambia paquetes de red',
+		raw_packets: 'Lee, cambia y descarta los paquetes que los jugadores envían y reciben',
 		auth: 'Gestiona los inicios de sesión de los jugadores',
 		modded_clients: 'Se comunica con clientes con mods',
 	},

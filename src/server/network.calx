@@ -4469,6 +4469,14 @@ pub struct Network {
     // Plugins' handshake interceptions, configuration tasks and custom payload channels, none
     // till the plugin loader sets them (CAL-1565).
     net_hooks: NetHooks = NetHooks()
+    // The next packet `send_bytes` queues is one a plugin built, which no interception sees
+    // (CAL-2072).
+    plugin_bytes: bool = false
+    // What `send_bytes` queues is sent live alone, as a replay doesn't send it: the tick-time
+    // monitor's alerts and the report of a profile that stops by itself, which `tick_took` sends.
+    // No interception sees it, a recording doesn't check it, and what's waiting to be sent before
+    // a player's next packet waits for the one after (CAL-2072).
+    unreplayed: bool = false
     net_tick_started: bool = false
     // The plugin driver, none until the loader starts one. It's in a box so a level's plugin hook
     // can reach it through its address while the network's methods hold `mut self`, which C
@@ -11335,6 +11343,7 @@ impl Network {
         }
         self.refresh_command_trees()
         self.flush_plugin_posts()
+        if self.net_hooks.out_version != 0 { self.refresh_out_all() }
         self.clock_handed(now)
         if self.logins_waiting { self.pre_auth_waiting(now) }
         self.work_gate.ticked()
@@ -11865,6 +11874,8 @@ impl Network {
             self.profiler.plugins_outside(plugin_ns + between)
             return
         }
+        // A replay doesn't say this, so the plugins' interceptions don't hear it (CAL-2072).
+        self.unreplayed = true
         if let (alert, skipped) = self.profiler.end_tick_with(took, plugin_ns, between, top) {
             if let (src, owner) = self.monitor_source {
                 if self.source_alive(src, owner) {
@@ -11880,6 +11891,7 @@ impl Network {
             let src = self.live_profile_source()
             self.finish_user_profile(src, none, none)
         }
+        self.unreplayed = false
         if not self.tallied {
             return
         }
@@ -21086,6 +21098,8 @@ impl Network {
                     return false
                 }
                 con.phase = Phase.Status
+                // What it's sent now is status's, which the plugins' interceptions see (CAL-2072).
+                con.outbound = State.Status
                 con.status_protocol = p.protocol_version
                 return true
             },
@@ -21195,6 +21209,7 @@ impl Network {
         if outcome.actions.is_empty() { return outcome }
         con.hooks.handle = handle
         for (plugin, actions) in outcome.actions {
+            self.net_hooks.apply_settings(mut con.hooks, u32.wrap(plugin), actions)
             _ = self.net_hooks.apply(mut con.hooks, u32.wrap(plugin), state, actions)
         }
         self.flush_hooks(mut con)
@@ -22319,9 +22334,11 @@ impl Network {
     }
 
     /// Sets plugins' network hooks, which the plugin loader makes as plugins load, before the
-    /// server listens (CAL-1565).
+    /// server listens (CAL-1565), or on a reload, when what the old hooks kept for each
+    /// connection's clientbound interceptions goes out of date (CAL-2072).
     pub fn set_net_hooks(mut self, hooks: own NetHooks) {
         var h = hooks
+        h.follow(self.net_hooks)
         h.freeze()
         self.net_hooks = h
     }
@@ -24288,6 +24305,35 @@ impl Network {
             match sent {
                 Post.Payload(connection, on, data) => { _ = self.plugin_send(connection, on, data) },
                 Post.Packet(connection, packet) => self.plugin_packet(connection, packet.copy()),
+                Post.Intercept(plugin, subscription, connection, on) => self.intercept_for(plugin, subscription, connection, on),
+            }
+        }
+    }
+
+    // Turns off the clientbound interceptions of plugins disabled since, and brings what each
+    // connection's sends test up to date, so the paths that send one packet to many test a bit
+    // (CAL-2072).
+    fn refresh_out_all(mut self) {
+        self.net_hooks.prune_out(self.driver.value)
+        for c in mut self.connections {
+            if let con = mut c { self.net_hooks.refresh_out(mut con.hooks) }
+        }
+    }
+
+    // `packet_intercept_for` from a region or the global scope: the plugin numbered `plugin`'s
+    // clientbound interception `subscription` on or off for every connection, where `connection`
+    // is 0, or for the connection `connection`, dropped where it has gone or its slot is another's
+    // (CAL-2072).
+    fn intercept_for(mut self, plugin: u32, subscription: u64, connection: u64, on: bool) {
+        if connection == 0 {
+            self.net_hooks.set_all(plugin, subscription, on)
+            return
+        }
+        let slot = usize(AbiHandle { raw: connection }.index())
+        if slot >= self.connections.len() { return }
+        if let con = mut self.connections[slot] {
+            if connection_handle(slot, con.accepted).raw == connection and not con.gone {
+                self.net_hooks.set_for(mut con.hooks, plugin, subscription, on)
             }
         }
     }
@@ -24301,7 +24347,9 @@ impl Network {
         var held = self.connections[slot].take()
         if let con = mut held {
             if connection_handle(slot, con.accepted).raw == connection and not con.closing and not con.gone and plugin_state(con) == some(PROTOCOL_STATE_PLAY) {
+                self.plugin_bytes = true
                 self.send_bytes(mut con, packet)
+                self.plugin_bytes = false
             }
         }
         self.connections[slot] = held
@@ -24405,7 +24453,8 @@ impl Network {
     }
 
     // Sends what plugins queued for `con` in its current protocol state, dropping entries for any
-    // other state or made during a protocol switch (CAL-1565).
+    // other state or made during a protocol switch (CAL-1565). No interception sees them, as
+    // they're the plugins' own (CAL-2072).
     fn flush_hooks(mut self, con: mut Connection) {
         let allowed = plugin_state(con)
         for o in con.hooks.take_outbox() {
@@ -24415,13 +24464,16 @@ impl Network {
             }
             // A packet `packet_send` built, its ID and body, as the plugin wrote it (CAL-2069).
             if o.packet {
+                self.plugin_bytes = true
                 self.send_bytes(mut con, o.payload.copy())
+                self.plugin_bytes = false
                 continue
             }
             let id = match Identifier.parse(o.channel) {
                 ok(i) => i,
                 err(_) => continue,
             }
+            self.plugin_bytes = true
             if o.state == PROTOCOL_STATE_LOGIN {
                 self.send(mut con, ClientboundCustomQuery { transaction_id: o.transaction, channel: id, payload: o.payload.copy() }, State.Login)
             } else if o.state == PROTOCOL_STATE_CONFIGURATION {
@@ -24429,6 +24481,7 @@ impl Network {
             } else if o.state == PROTOCOL_STATE_PLAY {
                 self.send(mut con, ClientboundCustomPayload { channel: id, payload: o.payload.copy() }, State.Play)
             }
+            self.plugin_bytes = false
         }
     }
 
@@ -24485,9 +24538,11 @@ impl Network {
         let link_live = not self.link.recording() and not self.link.replaying()
         let n = if known { self.configuration.synced.len() } else { self.configuration.full.len() }
         for i in 0..n {
-            if can_fast {
+            // A packet a plugin's interception is on for goes through `send_bytes`, which calls it
+            // with the server's packet, never from the copy compressed for every client (CAL-2072).
+            let pid = if known { leading_varint(self.configuration.synced[i]) } else { leading_varint(self.configuration.full[i]) }
+            if can_fast and not (self.net_hooks.out_version != 0 and self.hooked_now(mut con, pid)) {
                 if let body = self.configuration.compressed_at(known, i, threshold) {
-                    let pid = if known { leading_varint(self.configuration.synced[i]) } else { leading_varint(self.configuration.full[i]) }
                     if not link_live {
                         let raw = if known { self.configuration.synced[i].copy() } else { self.configuration.full[i].copy() }
                         self.link.sent(con.conn, raw)
@@ -60279,7 +60334,8 @@ impl Network {
                     return
                 }
                 // So are fake blocks, laid over in `send_bytes` (CAL-2074).
-                if do_slow or (fan.hooks_active and mapped(con.hooks, self.net_hooks)) or con.carried.adopting or con.player.stats.has_scored() or (con.outbound == State.Play and fan.is_boss) or faked_packet(con, fan.pid, fan.fake_add) {
+                // So are the packets a plugin intercepts (CAL-2072).
+                if do_slow or (fan.hooks_active and mapped(con.hooks, self.net_hooks)) or con.carried.adopting or con.player.stats.has_scored() or (con.outbound == State.Play and fan.is_boss) or faked_packet(con, fan.pid, fan.fake_add) or hooked_out(self.net_hooks, con, fan.pid) {
                     do_slow = true
                 } else if only_view and fan.view == VIEW_SKIPPED {
                     // A packet such a client isn't sent at all.
@@ -60402,7 +60458,7 @@ impl Network {
             none => return,
         }
         let needs_slow = not self.rider_pending.is_empty() or unwritable(packet) != none or match self.connections[slot] {
-            some(c) => c.player.stats.has_scored() or filter_metadata(self.packet_items, c.outbound, pid) or faked_packet(c, pid, spawns_fake_id(pid, packet)),
+            some(c) => c.player.stats.has_scored() or filter_metadata(self.packet_items, c.outbound, pid) or faked_packet(c, pid, spawns_fake_id(pid, packet)) or hooked_out(self.net_hooks, c, pid),
             none => return,
         }
         // A client with IDs of its own is sent the packet translated, still in its slot (CAL-2148).
@@ -60643,7 +60699,7 @@ impl Network {
         if con.gone or con.closing {
             return
         }
-        if not fan.global_slow and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored() and not (con.outbound == State.Play and fan.is_boss) and not faked_packet(con, fan.pid, fan.fake_add) {
+        if not fan.global_slow and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored() and not (con.outbound == State.Play and fan.is_boss) and not faked_packet(con, fan.pid, fan.fake_add) and not hooked_out(self.net_hooks, con, fan.pid) {
             if not fan.link_live {
                 self.link.sent(con.conn, packet)
             }
@@ -83231,10 +83287,15 @@ impl Network {
                 // A chunk with a plugin's fake block in it is laid over as it's sent, so it goes
                 // through `send_bytes`, never encoded off the thread (CAL-2074).
                 let faked = not con.fakes.is_empty() and con.fakes.in_chunk(d, c.x, c.z)
-                let private_chunk = private_chunks or faked
+                // A plugin's interception sees each chunk as it's sent, with the server's IDs, so
+                // they go through `send_bytes` as plain packets, never left to a codec thread to
+                // send nor taken from a copy translated for another client. Asked again for each
+                // chunk, as a call for what was sent before it may have turned one on (CAL-2072).
+                let hooked_chunks = self.net_hooks.out_version != 0 and self.hooked_now(mut con, ClientboundLevelChunkWithLight.id(State.Play))
+                let private_chunk = private_chunks or hooked_chunks or faked
                 // A client sent custom blocks as vanilla ones, with no IDs of its own, is sent the
                 // copy the first such client's packet was translated to, while it's kept.
-                let viewed = private_chunks and con.fakes.is_empty() and shares_view(con.hooks, self.net_hooks)
+                let viewed = private_chunks and con.fakes.is_empty() and not hooked_chunks and shares_view(con.hooks, self.net_hooks)
                 if viewed {
                     if let v = self.levels[d].kept_view(c, keep) {
                         self.send_bytes_as(mut con, v, true)
@@ -83243,7 +83304,7 @@ impl Network {
                     }
                 }
                 // Or the frame's body a codec thread translated and compressed it to for one.
-                if defer and view != none {
+                if defer and view != none and not hooked_chunks {
                     if let kept_body = self.levels[d].kept_view_body(c, keep) {
                         let (body, threshold) = kept_body
                         con.out.shared_compressed(body, threshold)
@@ -83251,7 +83312,7 @@ impl Network {
                         continue
                     }
                 }
-                let pkt = if defer and not faked {
+                let pkt = if defer and not hooked_chunks and not faked {
                     self.levels[d].packet_deferred(c, self.world.dims[d].ground, keep)
                 } else {
                     self.levels[d].packet(c, self.world.dims[d].ground, keep)
@@ -83295,7 +83356,7 @@ impl Network {
                     },
                     ChunkPacket.CompressedShared { body, threshold, packet } => {
                         // Another client's compressed packet has the server's IDs.
-                        if faked or viewed {
+                        if faked or viewed or hooked_chunks {
                             match plain_chunk(body.value.copy(), threshold, packet) {
                                 ok(p) => self.send_bytes(mut con, p),
                                 err(e) => {
@@ -127619,6 +127680,10 @@ impl Network {
 
     // `send_bytes`, of a packet that already has the client's IDs where `translated`.
     fn send_bytes_as(mut self, con: mut Connection, packet: own List<u8>, translated: bool) {
+        // A packet a plugin built, which no interception sees, is this one alone (CAL-2072).
+        let plugins_own = self.plugin_bytes
+        self.plugin_bytes = false
+        let unreplayed = self.unreplayed
         // A dry run sends nothing (CAL-1685).
         if self.dry != none {
             return
@@ -127664,8 +127729,9 @@ impl Network {
                 }
             }
         }
-        // What of the effects of what they ride changed while they were out, first (CAL-734).
-        if not self.rider_pending.is_empty() {
+        // What of the effects of what they ride changed while they were out, first (CAL-734). Not
+        // before what's `unreplayed`, which a replay sends them without.
+        if not unreplayed and not self.rider_pending.is_empty() {
             self.send_rider_pending(mut con)
         }
         if let (id, problem) = unwritable(packet) {
@@ -127674,7 +127740,7 @@ impl Network {
         }
         // What their statistics were awarded for the scoreboard since, sent first, as vanilla
         // sends each score as it's awarded (CAL-164).
-        if con.player.stats.has_scored() {
+        if not unreplayed and con.player.stats.has_scored() {
             self.stat_scores(mut con)
         }
         // With `rig-gate`, a time packet in play counts toward what the next tick waits for its
@@ -127711,25 +127777,104 @@ impl Network {
                 },
             }
         }
-        let outgoing = if not translated and (mapped(con.hooks, self.net_hooks) or filter_metadata(self.packet_items, sent_now.0, sent_now.1)) {
-            match client_packet(con.hooks, self.net_hooks, con.outbound, shown, self.packet_items, self.streams) {
-                // A custom block entity's that a vanilla client isn't sent.
-                ok(bytes) => if bytes.is_empty() { return } else { bytes },
-                err(e) => {
-                    self.unwritten(mut con, sent_now.0, sent_now.1, e.message)
+        // The plugins' interceptions of what the server sends, after the fake blocks and before
+        // the client's own IDs: every packet but a plugin's own, and what a replay doesn't send,
+        // the rig's tick ends and syncs and what's `unreplayed`. A packet already `translated`
+        // is a chunk no interception was on for. With none, one test (CAL-2072).
+        let client_ids = not translated and (mapped(con.hooks, self.net_hooks) or filter_metadata(self.packet_items, sent_now.0, sent_now.1))
+        let untouched: List<u8>? = none
+        let (hooked, unhooked) = if self.net_hooks.out_version == 0 or translated or plugins_own or unreplayed or not self.hooked_now(mut con, sent_now.1) or (self.world.settings.rig_gate and is_marker(shown)) {
+            (shown, untouched)
+        } else {
+            match self.intercept_out(mut con, sent_now.1, shown, client_ids) {
+                some(kept) => kept,
+                none => {
+                    // What the plugins sent goes in its place.
+                    self.flush_hooks(mut con)
                     return
                 },
             }
-        } else {
-            shown
         }
-        self.link.sent(con.conn, outgoing)
+        let outgoing = if client_ids {
+            match client_packet(con.hooks, self.net_hooks, con.outbound, hooked, self.packet_items, self.streams) {
+                // A custom block entity's that a vanilla client isn't sent, with what an
+                // interception sent in its place.
+                ok(bytes) => if bytes.is_empty() {
+                    if self.net_hooks.out_version != 0 and not plugins_own and not con.hooks.outbox.is_empty() {
+                        self.flush_hooks(mut con)
+                    }
+                    return
+                } else {
+                    bytes
+                },
+                err(e) => {
+                    // A plugin's replacement the client's IDs can't be put in: the packet as it
+                    // was, said once per interception.
+                    let original = unhooked else {
+                        self.unwritten(mut con, sent_now.0, sent_now.1, e.message)
+                        return
+                    }
+                    if let state = out_state(con) { self.net_hooks.unmapped(mut self.driver.value, state, u32.wrap(sent_now.1)) }
+                    match client_packet(con.hooks, self.net_hooks, con.outbound, original, self.packet_items, self.streams) {
+                        ok(bytes) => if bytes.is_empty() {
+                            if not con.hooks.outbox.is_empty() {
+                                self.flush_hooks(mut con)
+                            }
+                            return
+                        } else {
+                            bytes
+                        },
+                        err(again) => {
+                            self.unwritten(mut con, sent_now.0, sent_now.1, again.message)
+                            return
+                        },
+                    }
+                },
+            }
+        } else {
+            hooked
+        }
+        if not unreplayed {
+            self.link.sent(con.conn, outgoing)
+        }
         con.last_sent = sent_now
         if self.sending.contain_test or not con.out.push_plain(outgoing) {
             con.out.packet(outgoing)
             Network.gate_records(mut con)
         }
         self.list(mut con)
+        // What an interception sent, after the packet (CAL-2072).
+        if self.net_hooks.out_version != 0 and not plugins_own and not con.hooks.outbox.is_empty() {
+            self.flush_hooks(mut con)
+        }
+    }
+
+    // `hooked_out` for `con`, whose interceptions' bits are brought up to date first (CAL-2072).
+    fn hooked_now(self, con: mut Connection, pid: i32) -> bool {
+        self.net_hooks.refresh_out(mut con.hooks)
+        return hooked_out(self.net_hooks, con, pid)
+    }
+
+    // What the plugins' interceptions on for `con` leave of `packet`, ID first, which it's about
+    // to be sent, the play packet `pid` or its state's: none where one cancelled it (CAL-2072).
+    // With it, where one replaced it and `client_ids` says the client's own IDs are to be put in,
+    // the packet as it was, which goes in its place if they can't be. They run on `con`'s
+    // connection, and what they send goes in its outbox, for after the packet.
+    fn intercept_out(mut self, con: mut Connection, pid: i32, packet: own List<u8>, client_ids: bool) -> (List<u8>, List<u8>?)? {
+        let state = out_state(con) else return some((packet, none))
+        var r = Reader.new(packet.copy())
+        match r.varint() {
+            ok(_) => {},
+            err(_) => return some((packet, none)),
+        }
+        let body = r.rest()
+        con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+        let kept = self.net_hooks.intercept_out_with(mut self.driver.value, mut con.hooks, state, u32.wrap(pid), body) else return none
+        if not self.net_hooks.replaced_last() {
+            return some((packet, none))
+        }
+        let replaced = packet_bytes(u32.wrap(pid), kept)
+        return some((replaced, if client_ids { some(packet) } else { none }))
     }
 
     // The plugins' packet-only objects' changes kept since the last flush, sent to the players
@@ -135665,6 +135810,27 @@ fn removed_entity_ids(packet: List<u8>) -> List<i32> {
         }
     }
     return out
+}
+
+// Whether a plugin's interception on for `con` intercepts the packet `pid` it's sent now, which
+// `send_bytes` runs it on (CAL-2072). With no clientbound interception, one test.
+fn hooked_out(hooks: NetHooks, con: Connection, pid: i32) -> bool {
+    if hooks.out_version == 0 {
+        return false
+    }
+    let state = out_state(con) else return false
+    return hooks.sends_hooked(con.hooks, state, pid)
+}
+
+// The `ProtocolState` of what `con` is sent now, as the plugins' clientbound interceptions name
+// it: none in the handshake and login, which they don't intercept (CAL-2072).
+fn out_state(con: Connection) -> u32? {
+    return match con.outbound {
+        State.Status => some(PROTOCOL_STATE_STATUS),
+        State.Configuration => some(PROTOCOL_STATE_CONFIGURATION),
+        State.Play => some(PROTOCOL_STATE_PLAY),
+        _ => none,
+    }
 }
 
 // Whether `con` is the connection of one of `viewers`.

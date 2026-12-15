@@ -21,7 +21,7 @@ pub const ABI_VERSION: u32 = 0x10000
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 160
+pub const FN_COUNT: u32 = 161
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 52
 /// How many providers the ABI defines.
@@ -175,8 +175,8 @@ pub const CAP_CONSOLE: u32 = 12
 pub const CAP_NET_HTTP: u32 = 13
 /// The `sockets` capability's bit. Open TCP, UDP and WebSocket connections.
 pub const CAP_SOCKETS: u32 = 14
-/// The `raw_packets` capability's bit. Read, change, cancel and send raw packets, and change
-/// handshakes.
+/// The `raw_packets` capability's bit. Read, change and cancel the raw packets clients send and are
+/// sent, send raw packets, and change handshakes.
 pub const CAP_RAW_PACKETS: u32 = 15
 /// The `auth` capability's bit. Decide logins as the authentication provider.
 pub const CAP_AUTH: u32 = 16
@@ -1198,6 +1198,8 @@ pub const FN_RPC_REGISTER: u32 = 157
 pub const FN_PATH_MALUS_SET: u32 = 158
 /// The `path_block_type_set` function's ID.
 pub const FN_PATH_BLOCK_TYPE_SET: u32 = 159
+/// The `packet_intercept_for` function's ID.
+pub const FN_PACKET_INTERCEPT_FOR: u32 = 160
 
 /// The size of a `Uuid` record, in bytes.
 pub const UUID_SIZE: usize = 16
@@ -2481,6 +2483,7 @@ pub fn fn_info(id: u32) -> FnInfo? {
         157 => some(FnInfo { id: 157, name: "rpc_register", group: "rpc", scopes: 2, load_only: true, feature: 11, capability: 19, since_minor: 0, protocol: false, arity: 5, wire: "u64 cptr len cptr len out_u64" }),
         158 => some(FnInfo { id: 158, name: "path_malus_set", group: "provider", scopes: 2, load_only: true, feature: 4, capability: 10, since_minor: 0, protocol: false, arity: 4, wire: "u64 cptr len u32 f32" }),
         159 => some(FnInfo { id: 159, name: "path_block_type_set", group: "provider", scopes: 2, load_only: true, feature: 4, capability: 10, since_minor: 0, protocol: false, arity: 2, wire: "u64 u32 u32" }),
+        160 => some(FnInfo { id: 160, name: "packet_intercept_for", group: "net", scopes: 11, load_only: false, feature: 7, capability: 15, since_minor: 0, protocol: true, arity: 3, wire: "u64 u64 u64 u32" }),
         _ => none,
     }
 }
@@ -2648,6 +2651,7 @@ pub fn fn_by_name(name: String) -> u32? {
         "rpc_register" => some(157),
         "path_malus_set" => some(158),
         "path_block_type_set" => some(159),
+        "packet_intercept_for" => some(160),
         _ => none,
     }
 }
@@ -3836,7 +3840,9 @@ pub interface HostV1 {
         return STATUS_UNSUPPORTED
     }
 
-    /// Intercepts a packet type. Its packets arrive as `packet` calls in a net context.
+    /// Intercepts a packet type a client sends or is sent. Its packets arrive as `packet` calls in
+    /// a net context. Returns `unsupported` in login, and `denied` for the packets Calcite keeps to
+    /// itself.
     fn packet_intercept(mut self, ctx: CtxToken, state: u32, direction: u32, packet: u32, priority: u32, out: mut AbiHandle) -> i32 {
         return STATUS_UNSUPPORTED
     }
@@ -3846,12 +3852,15 @@ pub interface HostV1 {
         return STATUS_UNSUPPORTED
     }
 
-    /// Replaces the intercepted packet's body.
+    /// Replaces the intercepted packet's body. For a packet the server sends, returns `denied`
+    /// where its client answers by places in its lists, and `bad_argument` for a body over 1 MiB.
     fn packet_replace(mut self, ctx: CtxToken, data: List<u8>) -> i32 {
         return STATUS_UNSUPPORTED
     }
 
-    /// Drops the intercepted packet.
+    /// Drops the intercepted packet. Returns `denied` for the handshake, and for a packet the
+    /// server sends whose content Calcite keeps for the connection or waits on the client to
+    /// answer.
     fn packet_cancel(mut self, ctx: CtxToken) -> i32 {
         return STATUS_UNSUPPORTED
     }
@@ -4121,6 +4130,18 @@ pub interface HostV1 {
     fn path_block_type_set(mut self, ctx: CtxToken, state: u32, path_type: u32) -> i32 {
         return STATUS_UNSUPPORTED
     }
+
+    /// Turns one of the plugin's clientbound interceptions on or off for one connection, or for
+    /// every connection, those that connect later too, which also clears what was set for single
+    /// connections. A clientbound interception starts on for every connection. Called while
+    /// loading, only for every connection, it sets how the interception starts. In a net call it
+    /// applies to the packets sent after the call returns, and elsewhere from the start of the next
+    /// tick. Returns `bad_handle` for a subscription that isn't one of the plugin's clientbound
+    /// interceptions or a key that isn't a connection handle, and `stale_handle` for a connection
+    /// that has gone.
+    fn packet_intercept_for(mut self, ctx: CtxToken, subscription: AbiHandle, connection: u64, on: bool) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
 }
 
 fn wire_bool(v: u64) -> bool? {
@@ -4354,6 +4375,7 @@ pub fn dispatch(host: mut dyn HostV1, mem: mut dyn Memory, id: u32, ctx: CtxToke
         157 => call_rpc_register(mut host, mut mem, ctx, args),
         158 => call_path_malus_set(mut host, mem, ctx, args),
         159 => call_path_block_type_set(mut host, ctx, args),
+        160 => call_packet_intercept_for(mut host, ctx, args),
         _ => STATUS_UNSUPPORTED,
     }
 }
@@ -6494,4 +6516,14 @@ fn call_path_block_type_set(host: mut dyn HostV1, ctx: CtxToken, args: List<u64>
     }
     let path_type = u32.wrap(args[1])
     return host.path_block_type_set(ctx, state, path_type)
+}
+
+fn call_packet_intercept_for(host: mut dyn HostV1, ctx: CtxToken, args: List<u64>) -> i32 {
+    let subscription = AbiHandle { raw: args[0] }
+    if not subscription.is(HANDLE_SUBSCRIPTION) {
+        return STATUS_BAD_HANDLE
+    }
+    let connection = args[1]
+    let on = wire_bool(args[2]) else return STATUS_BAD_ARGUMENT
+    return host.packet_intercept_for(ctx, subscription, connection, on)
 }
