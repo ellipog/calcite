@@ -103,6 +103,8 @@ Legacy x86-64-v2 ビルド（[ナイトリービルドをダウンロード](sta
 
 ## プラグイン {#plugins}
 
+プラグインはスコアボードを変更せず、選んだプレイヤーに仮想 HUD を表示できます。
+
 既定の `plugin-reload-registry-policy=refuse` では、プラグインのリロードで同期されるレジストリが変わる場合は `/restart` が必要です。接続中のクライアントの再構成にはまだ対応していません。`reconfigure` を指定するとサーバーは起動しません。
 
 プラグインは `server.properties` と同じ場所の `plugins/` に置きます：

@@ -103,6 +103,8 @@ El descubrimiento de versiones consulta `https://calcitemc.com/api/releases.json
 
 ## Plugins {#plugins}
 
+Los plugins pueden mostrar elementos virtuales a jugadores concretos sin cambiar el marcador del mundo.
+
 El valor predeterminado `plugin-reload-registry-policy=refuse` exige `/restart` cuando recargar un plugin cambiaría los registros sincronizados. La reconfiguración en directo aún no está disponible. Si eliges `reconfigure`, el servidor no arranca.
 
 Los plugins van en `plugins/`, junto a `server.properties`:
