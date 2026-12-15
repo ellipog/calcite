@@ -112,7 +112,7 @@ pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
 
 ### Versões {#versions}
 
-`lookup` pede a versão maior da declaração, então quem chama, compilado com uma versão menor de um serviço, chama um exportador em qualquer versão menor da mesma maior. Dentro de uma versão maior, cada mudança continua funcionando nos dois sentidos:
+A versão de um serviço tipado, tanto em `@service_fn` quanto em `@export_service`, é uma versão de lançamento, três números como `1.2.0`, porque uma busca por versão maior não encontra nenhuma versão de pré-lançamento. `lookup` pede a versão maior da declaração, então quem chama, compilado com uma versão menor de um serviço, chama um exportador em qualquer versão menor da mesma maior. Dentro de uma versão maior, cada mudança continua funcionando nos dois sentidos:
 
 - O exportador ignora um campo que não conhece, então um campo que quem chama mais novo adiciona chega a um exportador mais antigo como se não tivesse sido enviado.
 - Um campo que falta recebe o seu valor padrão, ou `none` quando é opcional, então um exportador mais novo lê a chamada de quem chama mais antigo com o campo adicionado no seu valor padrão. Um campo sem nenhum dos dois tem que estar presente, ou a chamada recebe `bad_argument`.
@@ -123,7 +123,7 @@ Qualquer outra mudança quebra quem chama e exige uma nova versão maior: remove
 
 ### Respostas e erros {#answers-and-errors}
 
-Os argumentos viajam como um composto NBT com uma chave por campo, pelo nome do campo, e a resposta como uma tag NBT, cada um na forma em que a ABI passa NBT: o tipo da tag e depois o seu valor, sem nome. Uma função que não responde nada não envia bytes. Um plugin em outra linguagem chama um serviço tipado, ou o atende, com os mesmos bytes por meio de `service_call` e das suas próprias chamadas `service`.
+Os argumentos viajam como um composto NBT com uma chave por campo, pelo nome do campo, e a resposta como uma tag NBT, cada um na forma em que a ABI passa NBT: o tipo da tag e depois o seu valor, sem nome. Cada valor viaja como a tag que corresponde ao seu tipo, como um int para um `i32`, um byte para um `bool`, uma lista para uma `List` e um composto para uma struct `@nbt`, e é lido dessa tag ou, quando nada se perde, de uma mais estreita: um `i16`, `i32` ou `i64` de um inteiro mais estreito, como um byte, e um `f64` de um float. Qualquer outra tag é outro tipo. Uma função que não responde nada não envia bytes. Um plugin em outra linguagem chama um serviço tipado, ou o atende, com os mesmos bytes por meio de `service_call` e das suas próprias chamadas `service`.
 
 Uma chamada tipada falha com os status com que `service_call` falha, [abaixo](#calls), e com estes:
 
@@ -131,7 +131,7 @@ Uma chamada tipada falha com os status com que `service_call` falha, [abaixo](#c
 | --- | --- |
 | `not_found` | De `lookup`: o plugin não está carregado, ou não exporta nenhum serviço com esse nome na versão maior da declaração. De `call`: o exportador não tem nenhuma função nesse índice, como uma que uma versão menor posterior adicionou. |
 | `bad_argument` | O exportador não conseguiu ler os argumentos segundo a sua declaração: eles não são um único composto sem nada depois, falta um campo sem valor padrão, ou um campo tem outro tipo. A função não foi executada. |
-| `bad_layout` | A resposta não é uma única tag do tipo que a declaração de quem chama indica. A função foi executada, então o que ela fez permanece, a menos que a chamada de quem chama falhe. |
+| `bad_layout` | A resposta não é uma única tag do tipo que a declaração de quem chama indica, ou não está vazia quando ela não indica nenhum. A função foi executada, então o que ela fez permanece, a menos que a chamada de quem chama falhe. |
 | O status da função | A função falhou com `AbiError`, cujo status quem chama recebe sem mudança. Nada do que ela fez permanece. |
 
 ## Exportar {#exporting}

@@ -112,7 +112,7 @@ pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
 
 ### Versions
 
-`lookup` asks for the declaration's major version, so a caller built against one minor version of a service calls an exporter at any minor version of the same major. Within a major version, each change keeps working both ways:
+A typed service's version, in `@service_fn` and `@export_service` alike, is a release version, three numbers such as `1.2.0`, since a lookup by major version finds no prerelease. `lookup` asks for the declaration's major version, so a caller built against one minor version of a service calls an exporter at any minor version of the same major. Within a major version, each change keeps working both ways:
 
 - The exporter ignores a field it doesn't know, so a field a newer caller adds reaches an older exporter as if it hadn't been sent.
 - A field that's missing takes its default, or `none` where it's optional, so a newer exporter reads an older caller's call with the added field at its default. A field with neither must be there, or the call gets `bad_argument`.
@@ -123,7 +123,7 @@ Any other change breaks callers and takes a new major version: removing, renamin
 
 ### Answers and errors
 
-The arguments go as one NBT compound with a key per field, by the field's name, and the answer as one NBT tag, each in the form the ABI passes NBT: the tag's kind, then its value, with no name. A function that answers nothing sends no bytes. A plugin in another language calls a typed service, or serves one, with the same bytes through `service_call` and its own `service` calls.
+The arguments go as one NBT compound with a key per field, by the field's name, and the answer as one NBT tag, each in the form the ABI passes NBT: the tag's kind, then its value, with no name. Each value goes as the tag its type takes, such as an int for an `i32`, a byte for a `bool`, a list for a `List` and a compound for an `@nbt` struct, and is read from that tag or, where nothing is lost, a narrower one: an `i16`, `i32` or `i64` from a narrower integer, such as a byte, and an `f64` from a float. Any other tag is another type. A function that answers nothing sends no bytes. A plugin in another language calls a typed service, or serves one, with the same bytes through `service_call` and its own `service` calls.
 
 A typed call fails with the statuses `service_call` does, [below](#calls), and with these:
 
@@ -131,7 +131,7 @@ A typed call fails with the statuses `service_call` does, [below](#calls), and w
 | --- | --- |
 | `not_found` | From `lookup`: the plugin isn't loaded, or exports no service by that name at the declaration's major version. From `call`: the exporter has no function at the index, such as one a later minor version added. |
 | `bad_argument` | The exporter couldn't read the arguments as its declaration: they aren't one compound with nothing after it, a field without a default is missing, or a field holds another type. The function didn't run. |
-| `bad_layout` | The answer isn't one tag of the type the caller's declaration names. The function ran, so what it did stands unless the caller's own call fails. |
+| `bad_layout` | The answer isn't one tag of the type the caller's declaration names, or isn't empty where it names none. The function ran, so what it did stands unless the caller's own call fails. |
 | The function's status | The function failed with `AbiError`, whose status the caller gets unchanged. Nothing it did stands. |
 
 ## Exporting
