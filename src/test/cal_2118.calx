@@ -1,0 +1,157 @@
+module test.cal_2118
+
+import nbt.tag.{Tag}
+import pack.data.{Data, Place}
+import pack.vanilla.{data_path, vanilla_data}
+import server.light_service.{LightAsk, LightBody, LightService}
+import server.log.{Entry}
+import std.palette.{PalettedContainer, Strategy}
+import world.advancements.{decode_conditions_nbt, encode_conditions_nbt}
+import world.chunk.{BlockStates, Section}
+import world.flat.{FlatBlocks, FlatWorld}
+import world.pos.{ChunkPos}
+
+fn test_data_of_zip_parity() {
+    var lines = List<Entry>()
+    let zip = match vanilla_data(data_path(), mut lines) {
+        ok(z) => z,
+        err(e) => panic("vanilla_data failed: {e}"),
+    }
+    var files = List<(String, Place)>()
+    for i in 0..zip.len() {
+        let name = zip.name(i)
+        if not name.ends_with("/") {
+            files.push((name, Place.Archive(0, i)))
+        }
+    }
+    let slow = Data.new([zip.copy()], files)
+    let fast = Data.of_zip(zip)
+
+    assert(fast.len() == slow.len(), "len mismatch: {fast.len()} vs {slow.len()}")
+    assert(fast.len() > 1000, "expected vanilla data files")
+
+    let probes: List<usize> = [0, 1, 17, fast.len() / 2, fast.len() - 2, fast.len() - 1]
+    for idx in probes {
+        let fnm = fast.name(idx)
+        let snm = slow.name(idx)
+        assert(fnm == snm, "name({idx}) mismatch: {fnm} vs {snm}")
+        assert(fast.find(fnm.copy()) == some(idx), "find({fnm}) mismatch")
+        let fb = match fast.read(idx) { ok(b) => b, err(e) => panic("fast.read: {e}") }
+        let sb = match slow.read(idx) { ok(b) => b, err(e) => panic("slow.read: {e}") }
+        assert(fb == sb, "read({idx}) bytes mismatch")
+        let fn_bytes = match fast.read_named(fnm.copy()) { ok(b) => b, err(e) => panic("fast.read_named: {e}") }
+        assert(fn_bytes == sb, "read_named({fnm}) bytes mismatch")
+        assert(fast.find_layers(fnm.copy()).len() == 1, "find_layers({fnm}) len != 1")
+        assert(fast.find_template(fnm) != none, "find_template missing")
+    }
+    assert(fast.find(String("data/minecraft/does_not_exist.json")) == none, "missing find must be none")
+    assert(fast.find_layers(String("data/minecraft/does_not_exist.json")).is_empty(), "missing layers must be empty")
+    println("ok data_of_zip_parity")
+}
+
+fn test_section_boxed_noise_biomes() {
+    let table = BlockStates.new([0i32, 1i32], [0i32, 1i32], 16u32)
+    var sec = Section.new(table, 0u32)
+    assert(sec.noise_biomes() == none, "initial noise_biomes must be none")
+    let nb = PalettedContainer.new(3u32, Strategy.biomes(16u32))
+    sec.set_noise_biomes(some(nb))
+    let got = sec.noise_biomes() else panic("expected some noise_biomes")
+    assert(got.get(0, 0, 0) == 3u32, "noise_biome value mismatch")
+    sec.set_noise_biomes(none)
+    assert(sec.noise_biomes() == none, "cleared noise_biomes must be none")
+    println("ok section_boxed_noise_biomes")
+}
+
+fn test_light_sparse_compaction() {
+    var fw = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    let flat = fw.take_chunk() else panic("no flat chunk")
+    var svc = LightService.new(-4, 24, true, flat)
+    var asks = Deque<LightAsk>()
+
+    // Load a 26x26 grid of chunks (> 2048 sky layers)
+    for x in 0..26 {
+        for z in 0..26 {
+            let k = ChunkPos { x: x, z: z }.pack()
+            asks.push_last(LightAsk.Came { k: k, body: LightBody.Flat, sky: [], block: [], lighted: false })
+            if x >= 1 and x <= 24 and z >= 1 and z <= 24 {
+                asks.push_last(LightAsk.Full { k: k, full: true })
+            }
+        }
+    }
+    while not asks.is_empty() {
+        _ = svc.step(mut asks, 2048)
+    }
+    let peak = svc.pool_stats()
+    assert(peak.sky_layers > 2048, "expected > 2048 populated sky layers, got {peak.sky_layers}")
+
+    // Unload almost all chunks, leaving only a 3x3 island around (1, 1)
+    for x in 0..26 {
+        for z in 0..26 {
+            if x <= 2 and z <= 2 {
+                continue
+            }
+            let k = ChunkPos { x: x, z: z }.pack()
+            asks.push_last(LightAsk.Full { k: k, full: false })
+            asks.push_last(LightAsk.Went { k: k, save: false })
+        }
+    }
+    while not asks.is_empty() {
+        _ = svc.step(mut asks, 2048)
+    }
+    let before = svc.pool_stats()
+    assert(before.sky_free > 0, "expected free sky layers before quiet()")
+
+    // Quiet triggers sparse compaction even while 9 chunks remain loaded
+    svc.quiet()
+    let after = svc.pool_stats()
+    assert(after.sky_layers < before.sky_layers, "expected sparse sky layer compaction ({after.sky_layers} < {before.sky_layers})")
+    assert(after.sky_free == 0, "expected 0 free sky layers after compaction, got {after.sky_free}")
+
+    // Re-load previously unloaded coordinates and verify lighting still succeeds
+    for x in 5..8 {
+        for z in 5..8 {
+            let k = ChunkPos { x: x, z: z }.pack()
+            asks.push_last(LightAsk.Came { k: k, body: LightBody.Flat, sky: [], block: [], lighted: false })
+            if x == 6 and z == 6 {
+                asks.push_last(LightAsk.Full { k: k, full: true })
+            }
+        }
+    }
+    let done = svc.step(mut asks, 256) else panic("expected light output after reload")
+    assert(done.lit.contains(ChunkPos { x: 6, z: 6 }.pack()), "chunk (6, 6) not lit after sparse compaction")
+    println("ok light_sparse_compaction")
+}
+
+fn test_advancement_conditions_nbt_roundtrip() {
+    // Empty Tag.End and empty Tag.Compound encode to 0 bytes and decode to an empty Compound
+    assert(encode_conditions_nbt(Tag.End).is_empty(), "Tag.End must encode empty")
+    let empty_map = JavaHashMap<String, Tag>()
+    assert(encode_conditions_nbt(Tag.Compound(empty_map)).is_empty(), "empty Compound must encode empty")
+    let dec_empty = decode_conditions_nbt(List<u8>())
+    match dec_empty {
+        Tag.Compound(m) => assert(m.is_empty(), "decoded empty must be empty Compound"),
+        _ => panic("expected empty Compound"),
+    }
+
+    // Nested compound with string, int, and list round-trips identically
+    var inner = JavaHashMap<String, Tag>()
+    inner.insert(String("item"), Tag.Str(String("minecraft:diamond")))
+    inner.insert(String("count"), Tag.Int(3))
+    var root = JavaHashMap<String, Tag>()
+    root.insert(String("nested"), Tag.Compound(inner))
+    root.insert(String("flags"), Tag.List([Tag.Byte(1i8), Tag.Byte(0i8)]))
+    let orig = Tag.Compound(root)
+    let bytes = encode_conditions_nbt(orig.copy())
+    assert(not bytes.is_empty(), "non-empty Compound must encode non-empty bytes")
+    let round = decode_conditions_nbt(bytes)
+    assert(round == orig, "advancement conditions NBT round-trip mismatch")
+    println("ok advancement_conditions_nbt_roundtrip")
+}
+
+pub fn main() {
+    test_data_of_zip_parity()
+    test_section_boxed_noise_biomes()
+    test_light_sparse_compaction()
+    test_advancement_conditions_nbt_roundtrip()
+    println("ok")
+}
