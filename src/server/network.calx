@@ -34,7 +34,8 @@ import nbt.pretty.{pretty, pretty_plain as pretty_plain_nbt}
 import nbt.tag.{Accounter, Tag, flight_duration, merge_compound, read_any}
 import server.game_tests.{GameTests, NONE, TestBatch, TestBlock, TestDef, TestGrid, TestRun, environment_name, rotated, start_corner, structure_box, structure_pos, test_def, turned_about}
 import protocol.chat.{ChatSession, ChatTypeBound, ClientboundDisguisedChat, ClientboundPlayerChat, FilterMask, MessageSignature, PackedSignature, ServerboundChat, ServerboundChatCommandSigned, SignedBody}
-import protocol.codec.{Decoder, preframe_compressed, preframe_plain}
+import protocol.codec.{Decoder, preframe_body, preframe_compressed, preframe_plain}
+import protocol.compression.{DeflatedTail, compress_spliced, deflate_tail}
 import protocol.common.{ChatVisibility, ClientInformation, ClientboundClearDialog, ClientboundCustomPayload, ServerboundCustomPayload, ClientboundDisconnect, ClientboundShowDialog, ClientboundStoreCookie, ClientboundTransfer, DialogHolder, HumanoidArm, ClientboundKeepAlive, ClientboundPostEffects, ClientboundResourcePackPop, ClientboundResourcePackPush, ResourcePackAction, ServerboundKeepAlive}
 import protocol.configuration.{ClientboundCodeOfConduct, ClientboundFinishConfiguration, ConfigurationIn}
 import protocol.handshake.{ClientIntent, ClientIntention, ConnectionDetails, HandshakeIn}
@@ -110214,6 +110215,8 @@ impl Network {
             let pass_sample = encode_play_with(ClientboundPlayerChat { global_index: 0, sender: message.sender, index: message.index, signature: none, body: SignedBody { content: message.body.content.copy(), time_stamp: message.body.time_stamp, salt: message.body.salt, last_seen: List<PackedSignature>() }, unsigned_content: none, filter_mask: FilterMask.PassThrough, chat_type: chat.copy() }, self.world.registries)
             let pass_tail = chat_tail(pid_len, pass_sample)
             var filt_tail: List<u8>? = none
+            var pass_z: DeflatedTail? = none
+            var filt_z: DeflatedTail? = none
             // Share pre-compressed frames across recipients with the same `(filtered, chat_index)`.
             var chat_keys = List<(bool, i32, List<u8>)>()
             var chat_fans = List<Fanout>()
@@ -110263,6 +110266,41 @@ impl Network {
                         with_chat_index(pid, chat_index, pass_tail)
                     }
                     var fan = self.fanout_of(pkt)
+                    if not self.sending.contain_test and fan.threshold >= 0 and pkt.len() >= usize.wrap(fan.threshold) {
+                        if want_filtered {
+                            if filt_z == none {
+                                if let ft = filt_tail {
+                                    filt_z = deflate_tail(ft)
+                                }
+                            }
+                            if let ft = filt_tail {
+                                if let z = filt_z {
+                                    let prefix_len = pkt.len() - ft.len()
+                                    let spliced = compress_spliced(pkt[..prefix_len].copy(), z, fan.threshold)!
+                                    if let spliced_body = spliced {
+                                        if let (wire, compressed_body) = preframe_body(spliced_body) {
+                                            fan.compressed = some(Shared(compressed_body))
+                                            fan.framed = some(wire)
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            if pass_z == none {
+                                pass_z = deflate_tail(pass_tail)
+                            }
+                            if let z = pass_z {
+                                let prefix_len = pkt.len() - pass_tail.len()
+                                let spliced = compress_spliced(pkt[..prefix_len].copy(), z, fan.threshold)!
+                                if let spliced_body = spliced {
+                                    if let (wire, compressed_body) = preframe_body(spliced_body) {
+                                        fan.compressed = some(Shared(compressed_body))
+                                        fan.framed = some(wire)
+                                    }
+                                }
+                            }
+                        }
+                    }
                     self.send_fanout_slot(i, mut fan, pkt)
                     if chat_keys.len() < 16 {
                         chat_keys.push((want_filtered, chat_index, pkt))

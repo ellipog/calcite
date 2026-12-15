@@ -6,8 +6,10 @@ import auth.profile.{GameProfile, is_valid_name}
 import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
-import protocol.codec.{Codec, Encoder, preframe_compressed}
-import protocol.compression.{compress, compress_with_scratch, decompress}
+import protocol.codec.{Codec, Encoder, preframe_body, preframe_compressed}
+import protocol.compression.{adler32_combine, compress, compress_spliced, compress_with_scratch, decompress, deflate_tail}
+import protocol.wire.{Reader}
+import std.zlib.{adler32}
 
 fn check(got: String, want: String) {
     if got != want {
@@ -160,6 +162,61 @@ fn compression() {
     }
 }
 
+fn joined(first: List<u8>, second: List<u8>) -> List<u8> {
+    var out = first.copy()
+    out.extend(second)
+    return out
+}
+
+fn check_spliced(prefix: List<u8>, tail: List<u8>, threshold: i32) {
+    let z = deflate_tail(tail) else panic("tail did not deflate")
+    let spliced = compress_spliced(prefix, z, threshold)!
+    let body = spliced else panic("splice failed")
+    let (wire, framed) = preframe_body(body.copy())!
+    let total = prefix.len() + tail.len()
+    var reader = Reader.new(framed.copy())
+    check("{reader.varint()!}", "{total}")
+    let expected = joined(prefix, tail)
+    let end = framed.len()
+    let actual = (u32(framed[end - 4]) << 24) | (u32(framed[end - 3]) << 16) | (u32(framed[end - 2]) << 8) | u32(framed[end - 1])
+    check("{actual}", "{adler32(expected)}")
+    var decoder = Codec.new()
+    decoder.start_compression(threshold)
+    decoder.push(wire)
+    check(hex(decoder.next()!!), hex(expected))
+}
+
+fn spliced_compression() {
+    let empty: List<u8> = []
+    let tiny: List<u8> = [0x01]
+    check("{deflate_tail(empty) == none} {deflate_tail(tiny) == none}", "true true")
+
+    let prefix1: List<u8> = [0x02]
+    let prefix5: List<u8> = [0x80, 0x80, 0x80, 0x80, 0x01]
+    var tail_text = List<u8>()
+    for _ in 0..50 {
+        tail_text.extend("hello ".to_bytes())
+    }
+    check_spliced(prefix1, tail_text, i32.wrap(prefix1.len() + tail_text.len()))
+    check_spliced(prefix5, tail_text, i32.wrap(prefix5.len() + tail_text.len()))
+    let z = deflate_tail(tail_text)!
+    let below = compress_spliced(prefix1, z, i32.wrap(prefix1.len() + tail_text.len() + 1usize))!
+    check("{below == none}", "true")
+
+    var random = 17u32
+    var bytes = List<u8>()
+    for _ in 0..6000 {
+        random = random * 1664525u32 + 1013904223u32
+        bytes.push(u8.wrap(random >> 24))
+    }
+    check_spliced(prefix5, bytes, i32.wrap(prefix5.len() + bytes.len()))
+    for split in [0usize, 1, 100, 5551, 5552, 5553, 5999, 6000] {
+        let first = bytes[..split].copy()
+        let second = bytes[split..].copy()
+        check("{adler32_combine(adler32(first), adler32(second), second.len())}", "{adler32(bytes)}")
+    }
+}
+
 fn codecs() {
     // The server's codec and the client's, encrypted and compressed as a login leaves them.
     var server = Codec.new()
@@ -209,6 +266,7 @@ pub fn main() {
     components()
     profiles()
     compression()
+    spliced_compression()
     codecs()
     println("ok")
 }
