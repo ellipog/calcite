@@ -576,6 +576,9 @@ pub struct CallClock {
     /// On a set clock, how long the host's thread waits to run as each call into the plugin ends,
     /// which its time counts and its CPU time doesn't.
     pub stall_ns: u64 = 0
+    // Whether its CPU time is its time, so every call is charged its wall time, as a replay of a
+    // log made before calls were charged CPU time decides them.
+    wall: bool = false
 }
 
 /// When a call began on both of a `CallClock`'s clocks: its time, and a reading of the thread CPU
@@ -607,6 +610,18 @@ impl CallClock {
         return clock
     }
 
+    /// The clock with its time as its CPU time, which charges every call its wall time.
+    pub fn on_wall(self) -> CallClock {
+        var clock = self
+        clock.wall = true
+        return clock
+    }
+
+    /// Whether it charges every call its wall time, as `on_wall` makes one.
+    pub fn walled(self) -> bool {
+        return self.wall
+    }
+
     /// Whether it's a set clock.
     pub fn is_set(self) -> bool {
         return self.at != 0
@@ -626,8 +641,10 @@ impl CallClock {
         return if now < earlier { 0 } else { now - earlier }
     }
 
-    /// The thread's CPU time now: the set clock's, or the calling thread's, in nanoseconds.
+    /// The thread's CPU time now: the set clock's, or the calling thread's, in nanoseconds. On the
+    /// wall, its time now.
     pub fn cpu_now(self) -> u64 {
+        if self.wall { return self.now() }
         if self.at == 0 {
             return unsafe { cx_clock_thread_cpu_ns() }
         }
@@ -1088,6 +1105,15 @@ impl Guard {
         }
     }
 
+    /// The wall time a call on `budget` may take now before it's past the backstop, its own
+    /// calls' and the services' they route included: on the tick budget, what the tick's calls
+    /// have left of theirs (CAL-1967).
+    pub fn backstop_left_ns(self, budget: Budget) -> u64 {
+        if budget != Budget.Tick { return backstop_ns(self.left_ns(budget)) }
+        let all = backstop_ns(u64.wrap(self.budgets.tick_ms) * 1000000)
+        return if self.tick_wall_ns >= all { 0 } else { all - self.tick_wall_ns }
+    }
+
     /// The nanoseconds a call on `budget` may take now.
     pub fn left_ns(self, budget: Budget) -> u64 {
         if budget == Budget.Tick {
@@ -1269,10 +1295,10 @@ impl Guard {
     }
 
     /// The fault of a service call that took `wall_ns` nanoseconds on the wall clock, past
-    /// `limit_ns`, the backstop of the cap its caller's time set, whatever its CPU time: the
-    /// service's (CAL-1967).
+    /// `limit_ns`, its backstop (its cap's, or what its caller has left of its own where that's
+    /// less), whatever its CPU time: the service's (CAL-1967).
     pub fn held_up(mut self, handler: String, wall_ns: u64, limit_ns: u64) -> Fault {
-        let message = "{f64.nearest(wall_ns) / 1000000.0:.3} ms on the wall clock, past its cap's backstop of {limit_ns / 1000000} ms"
+        let message = "{f64.nearest(wall_ns) / 1000000.0:.3} ms on the wall clock, past its backstop of {f64.nearest(limit_ns) / 1000000.0:.3} ms"
         return self.fault(handler, FaultKind.OverBudget, message, wall_ns / 1000, none)
     }
 
@@ -1317,6 +1343,12 @@ impl Guard {
             none => natural,
         }
         self.last_clock = Clocked { ms: ms, fault: verdict }
+        // A call over the tick budget spends it, one past the backstop with CPU time to spare too,
+        // so the tick's later calls are skipped, not each a fault of the same time (CAL-1967).
+        if budget == Budget.Tick and verdict == CLOCK_OVER and self.tick_spent_ns < limit_ns {
+            self.tick_closed_ns = limit_ns
+            self.tick_spent_ns = limit_ns
+        }
         let status = returned ?? 0
         var out = if verdict == CLOCK_OVER {
             let message = if held and spent <= limit_ns { "{f64.nearest(wall) / 1000000.0:.6} ms on the wall clock / {backstop / 1000000} ms" } else { "{f64.nearest(spent) / 1000000.0:.6} ms / {limit} ms" }

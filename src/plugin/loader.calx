@@ -125,6 +125,10 @@ pub struct Settings {
     /// `--replay`, for the plugins' services.
     pub universe: String = "."
     pub replays: bool = false
+    /// Whether every call is charged its wall time, not its thread's CPU time: the replay of a log
+    /// made before calls were charged CPU time, whose tape has no `CPU_MARK`, decides its calls
+    /// as its recording did (CAL-1967).
+    pub wall_clock: bool = false
     pub game_time: i64 = 0
     /// What a hot restart's old server carried of the services, which they start from.
     pub carried: Carried? = none
@@ -1105,6 +1109,12 @@ struct ServiceFrame {
     call_clock: CallClock
     began: Stamp
     deadline_ns: u64
+    // The wall time since `began` the invocation may take before it's past its caller's backstop,
+    // which the time of the calls routed in it counts toward, less those that faulted (CAL-1967).
+    room_ns: u64
+    // What the service clock holds of calls routed here that ran past their caps with no fault,
+    // which their callers aren't charged but the backstop counts.
+    stalled_ns: u64 = 0
     // Whether a call routed in this invocation came back `budget_exceeded`, so no other runs.
     exhausted: bool = false
     // The address of the loader's `RouteTape`, 0 for none.
@@ -1122,6 +1132,15 @@ fn charged_ns(frame: ServiceFrame) -> u64 {
     // its last reading is that old: a later one and the time since bound the CPU time now.
     if mine < CPU_READ_NS { return mine }
     return clock.charge(frame.began, mine, read: clock.due(now))
+}
+
+// The wall time the call `frame` lends for has taken, less what the calls routed in it that
+// faulted took: what its backstop holds (CAL-1967).
+fn walled_ns(frame: ServiceFrame) -> u64 {
+    let wall = frame.call_clock.since(frame.began.wall)
+    let reports = clock_ns(frame.bindings.service_clock)
+    let faulted = if reports > frame.stalled_ns { reports - frame.stalled_ns } else { 0u64 }
+    return if faulted >= wall { 0 } else { wall - faulted }
 }
 
 // What became of a routed call, as the clock decided (CAL-1760). Its outcome stands as it came.
@@ -1274,6 +1293,13 @@ impl ServiceRouter for Router {
         let reserve_ns = u64.wrap(SERVICE_RESERVE_MS) * 1000000
         let deadline = frame.value.deadline_ns
         let begun_at = charged_ns(frame.value)
+        // Its wall time, and every service's it routes but those that faulted, is held to what
+        // its caller has left before its backstop: a service that stalls with CPU time to spare
+        // spends it too, so a chain of them ends (CAL-1967).
+        let room = frame.value.room_ns
+        let stalled = frame.value.stalled_ns
+        let walled = walled_ns(frame.value)
+        let room_left = if walled >= room { 0u64 } else { room - walled }
         // A WebAssembly caller's import wrote what its store has left; the runtime's fuel is a
         // native caller's.
         var fuel_left = unsafe { cx_fuel_left() }
@@ -1295,7 +1321,7 @@ impl ServiceRouter for Router {
         if fuel_left >= 0 and fuel_left - reserve_fuel < live_fuel { live_fuel = fuel_left - reserve_fuel }
         // The cap is the service's own budget when its caller has more left, in time and fuel.
         let own_cap = budget_ns <= room_ns and live_fuel == own_fuel
-        let live = RouteVerdict { refused: cap_ns == 0 or live_fuel <= 0, fuel: live_fuel, own_cap: own_cap }
+        let live = RouteVerdict { refused: cap_ns == 0 or live_fuel <= 0 or room_left == 0, fuel: live_fuel, own_cap: own_cap }
         let tape = frame.value.tape
         let (verdict, forced, slot) = tape_begin(tape, live)
         if verdict.refused {
@@ -1304,12 +1330,23 @@ impl ServiceRouter for Router {
             return Routed { status: STATUS_BUDGET_EXCEEDED }
         }
         var lent = frame.value.plugins.remove(k)
+        // Past its backstop it's held up, whatever its CPU time: its cap's, or the room its caller
+        // has left where that's less, though never short of its cap and the grace, so a fault on
+        // the wall clock is one on the CPU time too. Its own services get what it has left of it.
+        let grace_ns = service_grace_ns(lent.plugin)
+        let capped_at = backstop_ns(cap_ns)
+        let roomy = if room_left < capped_at { room_left } else { capped_at }
+        let backstop = if roomy < cap_ns + grace_ns { cap_ns + grace_ns } else { roomy }
+        var wasm = false
+        if let Backend.Wasm(_, _) = lent.plugin.backend { wasm = true }
         let timer = frame.value.call_clock
         frame.value.deadline_ns = begun_at + cap_ns
+        frame.value.room_ns = walled + backstop
         frame.value.depth += 1
         var b = frame.value.bindings.copy()
         b.service_fuel = verdict.fuel
         b.service_cap_ns = if forced { 0u64 } else { cap_ns }
+        b.service_backstop_ns = if forced { 0u64 } else { backstop }
         b.serving = true
         // Release the frame before the service runs: its own calls take it again.
         unsafe { _ = frame.into_ptr() }
@@ -1326,6 +1363,10 @@ impl ServiceRouter for Router {
         var routed = Routed { status: STATUS_STALE_CONTEXT }
         var fault: Fault? = none
         var ran: Outcome? = none
+        // What the service's end does to the stalls the clock holds: undone if it faulted, as the
+        // clock then holds all of its time, or added to with its own past its cap.
+        var unstalled = false
+        var stall_ns = 0u64
         if let token = begun {
             b.plugin = u32.wrap(lent.slot)
             b.event = none
@@ -1356,14 +1397,15 @@ impl ServiceRouter for Router {
             let inside = clock_ns(clock) - held
             let run_ns = if inside >= ran_ns { 0u64 } else { ran_ns - inside }
             // Past its cap on the wall clock, it's judged on the thread's CPU time, unless it's past
-            // the cap's backstop, where it's late whatever its CPU time (CAL-1967).
-            let backstop = backstop_ns(cap_ns)
+            // its backstop, where it's late whatever its CPU time (CAL-1967). A native service
+            // stopped on the capped fuel after that was held up first: its stop is no excuse. A
+            // WebAssembly one is stopped at its backstop, on its cap.
             let held_up = run_ns > backstop
             let spent = if run_ns <= cap_ns { run_ns } else { timer.charge(called, run_ns, read: true) }
-            let end = if forced { verdict.end } else if out.outer { ROUTE_CAPPED } else if out.fault != none or (spent <= cap_ns and not held_up) { ROUTE_RAN } else if held_up or spent > cap_ns + service_grace_ns(lent.plugin) { ROUTE_OVERRAN } else { ROUTE_LATE }
+            let end = if forced { verdict.end } else if out.outer and (wasm or not held_up) { ROUTE_CAPPED } else if out.fault != none or (spent <= cap_ns and not held_up) { ROUTE_RAN } else if held_up or spent > cap_ns + grace_ns { ROUTE_OVERRAN } else { ROUTE_LATE }
             var failed = out.fault.copy()
             if end == ROUTE_OVERRAN and failed == none {
-                failed = some(if held_up and spent <= cap_ns + service_grace_ns(lent.plugin) { lent.plugin.guard.held_up(String("service"), run_ns, backstop) } else { lent.plugin.guard.overran(String("service"), spent, cap_ns) })
+                failed = some(if held_up and spent <= cap_ns + grace_ns { lent.plugin.guard.held_up(String("service"), run_ns, backstop) } else { lent.plugin.guard.overran(String("service"), spent, cap_ns) })
             }
             // Stopping a WASM service poisons its instance: it gets a fresh one, as a pooled
             // worker does. A replay's gets one too, whether or not its own run was stopped.
@@ -1382,8 +1424,10 @@ impl ServiceRouter for Router {
             tape_end(tape, slot, end, clocked, billed)
             if failed != none {
                 set_clock(clock, held + took)
+                unstalled = true
             } else if charged > limit {
                 set_clock(clock, held + inside + (charged - limit))
+                stall_ns = charged - limit
             }
             // Every call's time, its own services' included once, which a calling service's own
             // time leaves out.
@@ -1422,6 +1466,8 @@ impl ServiceRouter for Router {
         var back = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
         back.value.depth -= 1
         back.value.deadline_ns = deadline
+        back.value.room_ns = room
+        back.value.stalled_ns = if unstalled { stalled } else { back.value.stalled_ns + stall_ns }
         if routed.status == STATUS_BUDGET_EXCEEDED { back.value.exhausted = true }
         if let f = fault { back.value.faults.push((lent.slot, f)) }
         if let out = ran {
@@ -1892,6 +1938,7 @@ impl PluginHost {
             host.call_clock = host.call_clock.marked(u64(m.addr()))
             host.cpu_mark = some(m.to_box())
         }
+        if host.settings.wall_clock { host.call_clock = host.call_clock.on_wall() }
         var refused = 0usize
         for u in unreadable {
             let problem = match u {
@@ -2409,7 +2456,10 @@ impl PluginHost {
     /// every plugin counts its faults at the tick's recorded time.
     pub fn record_clocks(mut self) {
         self.clock_tape()
-        if let t = mut self.clocks { t.value.record() }
+        // Its tape is marked as charging CPU time, so its replay does too. With no plugin, there's
+        // nothing to charge, and as before it keeps no tape.
+        let cpu = not self.call_clock.walled() and not self.plugins.is_empty()
+        if let t = mut self.clocks { t.value.record(cpu) }
         self.tick_times()
     }
 
@@ -3520,7 +3570,7 @@ impl PluginHost {
         var clock: [u64; 3] = [0, 0, 0]
         self.bindings.service_clock = unsafe { u64(clock.as_mut_ptr().addr()) }
         let left = caller.guard.left_ns(budget)
-        let lent = ServiceFrame { plugins: others, bindings: self.bindings.copy(), call_clock: self.call_clock, began: self.call_clock.stamp(), deadline_ns: left, tape: self.routes_at }
+        let lent = ServiceFrame { plugins: others, bindings: self.bindings.copy(), call_clock: self.call_clock, began: self.call_clock.stamp(), deadline_ns: left, room_ns: caller.guard.backstop_left_ns(budget), tape: self.routes_at }
         var lent_at = 0u64
         var frame = unsafe {
             let ptr = Box(lent).into_ptr()
@@ -4306,7 +4356,9 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             push_plugin_context(p.manifest.id, handler)
             let start = p.guard.begin_call(budget)
             let nested = clock_ns(clock)
-            wasm.limits.cpu_floor = start.cpu
+            // On the wall, the epoch charges it its wall time: no CPU reading is past `u64.MAX`.
+            wasm.limits.cpu_floor = if p.guard.call_clock.walled() { u64.MAX } else { start.cpu }
+            wasm.limits.backstop_ns = if serving { bindings.service_backstop_ns } else { 0u64 }
             wasm.limits.tick_ms = u32.wrap(ms)
             wasm.limits.clock = clock
             wasm.limits.cap_fuel = cap_fuel
@@ -4334,6 +4386,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
             // These limits are this call's only, not a new instance's or reload's after it.
             wasm.limits.cpu_floor = 0
+            wasm.limits.backstop_ns = 0
             wasm.limits.clock = 0
             wasm.limits.cap_fuel = 0
             wasm.limits.cap_ns = 0

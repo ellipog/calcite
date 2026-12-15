@@ -4,7 +4,8 @@
 /// thread held up in them and between them: a call the CPU charge faults, the wall charge faults
 /// at that call or before; a call that each call's exact CPU time faults, the CPU charge faults at
 /// that call or before; and with no host work between calls, the CPU charge faults just where
-/// exact CPU time or the backstop does, so a stall short of the backstop never faults a call.
+/// exact CPU time or the backstop does, so a stall short of the backstop never faults a call. On
+/// the wall, as the replay of an older log has it, each call is charged its wall time exactly.
 module test.plugin_cpu_clock
 
 import plugin.capabilities.{Budgets}
@@ -263,6 +264,9 @@ fn cases(g: mut Guard, cells: Cells) {
     let held = call(mut g, Budget.Tick, cpu_of(1), 58594 * GRAIN)
     let f = held.fault else panic("a 60 ms stall didn't fault")
     assert(f.message.contains("on the wall clock"), "a 60 ms stall: {f.message}")
+    // It spends the tick, so the tick's later calls are skipped: one stall is one fault.
+    let next = call(mut g, Budget.Tick, cpu_of(1), 0)
+    assert(not next.ran and next.fault == none, "a call after a 60 ms stall in its tick ran")
     // A worldgen call on 10 ms is judged on its own CPU time, and its wall time past the backstop.
     let gen_stall = call(mut g, Budget.Worldgen, cpu_of(1), 39062 * GRAIN)
     assert(gen_stall.fault == none, "a worldgen call held up 40 ms faulted")
@@ -294,6 +298,37 @@ fn random(g: mut Guard, cells: Cells) {
     }
 }
 
+// On the wall, as the replay of a log made before calls were charged CPU time has it, every call is
+// charged its wall time, as then: the 40 ms stall faults, and in random ticks the first fault is
+// the wall charge's, and a worldgen call faults just where its own wall time is past its budget.
+fn on_wall(g: mut Guard, cells: Cells) {
+    let cpu = g.call_clock
+    g.call_clock = cpu.on_wall()
+    let long: List<Step> = [Step.Tick(cpu_of(1), 39062 * GRAIN)]
+    let (stalled, _) = run_tick(mut g, cells, long, 10, String("a long stall on the wall"))
+    assert(stalled == some(0usize), "a 40 ms stall on the wall: the first fault is call {stalled}")
+    let budgets: List<i32> = [1, 2, 5]
+    let gen_limit = u64.wrap(GEN_MS) * 1000000
+    var r = Random.new(2352)
+    for t in 0..600 {
+        let ms = budgets[r.index(budgets.len())]
+        let calls = 1 + r.below(room(ms, 48))
+        let steps = random_tick(mut r, calls, t % 2 == 0)
+        let what = "tick {t} on {ms} ms on the wall"
+        let (first, gens) = run_tick(mut g, cells, steps, ms, what)
+        let want = first_over(steps, u64.wrap(ms) * 1000000, true)
+        assert(first == want, "{what}: the first fault is call {first}, not {want}")
+        var j = 0usize
+        for s in steps {
+            if let Step.Gen(c, stall) = s {
+                assert(gens[j] == (c + stall > gen_limit), "{what}: worldgen call {j} of {c + stall} ns faulted {gens[j]}")
+                j += 1
+            }
+        }
+    }
+    g.call_clock = cpu
+}
+
 pub fn main() {
     let scratch = temp_dir()!
     // Fault reports go under a file, so none is written.
@@ -304,6 +339,7 @@ pub fn main() {
     g.call_clock = CallClock.set_at(cells.at).marked(cells.mark)
     cases(mut g, cells)
     random(mut g, cells)
+    on_wall(mut g, cells)
     remove_dir_all(scratch)!
     println("ok")
 }
