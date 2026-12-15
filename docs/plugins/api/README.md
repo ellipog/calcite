@@ -55,6 +55,7 @@ The stable, flat ABI between Calcite and its plugins. Native plugins reach it th
 | [Virtual objects](virtual.md) | Packet-only objects shown to chosen players. |
 | [Async I/O](async.md) | Off-tick I/O whose completions enter the tick as recorded inputs, so `--replay` reproduces them without the outside world (D21). |
 | [Protocol and connections](net.md) | Raw packets, the handshake, custom payload channels, configuration tasks, registry remapping and login decisions. Raw packet functions are protocol-pinned. |
+| [Management RPC](rpc.md) | Methods a plugin adds to the management server's JSON-RPC API, which its clients call. |
 | [Events](events.md) | Every event, its scopes and its fields. |
 | [Providers](providers.md) | Every replaceable game system and its ops. |
 | [Types](types.md) | Enums and the layouts of bulk records. |
@@ -69,7 +70,7 @@ The stable, flat ABI between Calcite and its plugins. Native plugins reach it th
 | `stale_handle` | -3 | A handle's generation no longer matches its slot: the player left, the entity was removed, or the task ended. |
 | `unsupported` | -4 | This host doesn't provide the function or its feature, or a newer minor version added it. Check `has_feature` first. |
 | `wrong_scope` | -5 | The function can't be called from the scope of this context token, such as a region function from a worldgen worker. |
-| `wrong_phase` | -6 | The function isn't valid at this point: it's only valid while the plugin loads, before the world does, and the load has finished; or it changes something and the call only reads, as `mob_ai`'s `sense` does. |
+| `wrong_phase` | -6 | The function isn't valid at this point: it's only valid while the plugin loads, before the world does, and the load has finished; or it changes something and the call only reads, as `mob_ai`'s `sense` does; or it hands a provider's call on outside that call, or a second time in one. |
 | `missing_capability` | -7 | The plugin wasn't granted the capability the function needs. |
 | `stale_context` | -8 | The context token doesn't match a live invocation, or belongs to one that has ended, so its views are gone. |
 | `not_found` | -9 | The named thing doesn't exist: an ID, a world, a player, a service or a stored record. |
@@ -83,7 +84,7 @@ The stable, flat ABI between Calcite and its plugins. Native plugins reach it th
 | `io_error` | -17 | An async operation failed outside the plugin: the network, the disk or the database. |
 | `pending` | -18 | An async operation hasn't completed yet. |
 | `internal` | -19 | The host failed in a way the plugin can't fix. The host logs the details. |
-| `service_failed` | -20 | The service a `service_call` reached panicked, trapped, ran past its own budget or answered over 1 MiB. Nothing it did stands. |
+| `service_failed` | -20 | The service a `service_call` reached, or the provider `provider_call_next` reached, panicked, trapped, ran past its own budget or answered over 1 MiB. Nothing it did stands. |
 
 ## Scopes
 
@@ -120,6 +121,7 @@ A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bi
 | `subscription` | 14 | yes | An event or packet subscription. |
 | `provider` | 15 | yes | A claim on a game system. |
 | `command` | 16 | yes | A registered command. |
+| `rpc_method` | 17 | yes | A method registered on the management server's JSON-RPC API. |
 
 ## Features
 
@@ -136,6 +138,7 @@ A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bi
 | `modded_clients` | 8 | 1.0 | Configuration tasks, custom payload channels and per-connection registry remapping, for server-side ports of client mods. |
 | `services` | 9 | 1.0 | Services one plugin exports and others call, across native and WASM plugins. |
 | `plugin_events` | 10 | 1.0 | Events one plugin defines and fires, which other plugins subscribe to. Native and WebAssembly plugins have it; a plugin on another runtime doesn't. |
+| `management_rpc` | 11 | 1.0 | Methods a plugin adds to the management server's JSON-RPC API. |
 
 ## Capabilities
 
@@ -162,6 +165,7 @@ A plugin requests capabilities in `plugin.toml`. Those granted on request need n
 | `auth` | 16 | no | Decide logins as the authentication provider. |
 | `modded_clients` | 17 | no | Register custom payload channels and configuration tasks, send custom payloads, remap registry IDs per connection, and register items with no `base`, which only a modded client shows. |
 | `session_op` | 18 | no | Override online players' operator levels until disconnect. Requires an explicit grant, even for trusted plugins. |
+| `management_rpc` | 19 | no | Register methods on the management server's JSON-RPC API, which its clients call with the management secret. |
 
 ### Imports by capability
 
@@ -188,6 +192,7 @@ A `plugin.wasm` that imports one of these `calcite_v1` functions must ask for it
 | `auth` | `auth_complete` |
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |
+| `management_rpc` | `rpc_register` |
 
 ## Exports
 

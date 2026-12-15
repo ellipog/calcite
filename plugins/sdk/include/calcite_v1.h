@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 157u
+#define CALCITE_V1_FN_COUNT 158u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -59,7 +59,7 @@ extern "C" {
 #define CALCITE_V1_STATUS_WRONG_SCOPE (-5)
 /* The function isn't valid at this point: it's only valid while the plugin loads, before the world
  * does, and the load has finished; or it changes something and the call only reads, as `mob_ai`'s
- * `sense` does.
+ * `sense` does; or it hands a provider's call on outside that call, or a second time in one.
  */
 #define CALCITE_V1_STATUS_WRONG_PHASE (-6)
 /* The plugin wasn't granted the capability the function needs. */
@@ -96,8 +96,8 @@ extern "C" {
 #define CALCITE_V1_STATUS_PENDING (-18)
 /* The host failed in a way the plugin can't fix. The host logs the details. */
 #define CALCITE_V1_STATUS_INTERNAL (-19)
-/* The service a `service_call` reached panicked, trapped, ran past its own budget or answered over
- * 1 MiB. Nothing it did stands.
+/* The service a `service_call` reached, or the provider `provider_call_next` reached, panicked,
+ * trapped, ran past its own budget or answered over 1 MiB. Nothing it did stands.
  */
 #define CALCITE_V1_STATUS_SERVICE_FAILED (-20)
 
@@ -117,6 +117,7 @@ extern "C" {
 #define CALCITE_V1_FEATURE_MODDED_CLIENTS 8u
 #define CALCITE_V1_FEATURE_SERVICES 9u
 #define CALCITE_V1_FEATURE_PLUGIN_EVENTS 10u
+#define CALCITE_V1_FEATURE_MANAGEMENT_RPC 11u
 
 #define CALCITE_V1_CAP_EVENTS 0u
 #define CALCITE_V1_CAP_COMMANDS 1u
@@ -137,6 +138,7 @@ extern "C" {
 #define CALCITE_V1_CAP_AUTH 16u
 #define CALCITE_V1_CAP_MODDED_CLIENTS 17u
 #define CALCITE_V1_CAP_SESSION_OP 18u
+#define CALCITE_V1_CAP_MANAGEMENT_RPC 19u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -154,6 +156,7 @@ extern "C" {
 #define CALCITE_V1_HANDLE_SUBSCRIPTION 14u
 #define CALCITE_V1_HANDLE_PROVIDER 15u
 #define CALCITE_V1_HANDLE_COMMAND 16u
+#define CALCITE_V1_HANDLE_RPC_METHOD 17u
 
 #define CALCITE_V1_LOG_LEVEL_TRACE 0u
 #define CALCITE_V1_LOG_LEVEL_DEBUG 1u
@@ -263,6 +266,7 @@ extern "C" {
 #define CALCITE_V1_CALL_KIND_PACKET 7u
 #define CALCITE_V1_CALL_KIND_CONFIG_TASK 8u
 #define CALCITE_V1_CALL_KIND_RELOAD 9u
+#define CALCITE_V1_CALL_KIND_RPC 10u
 #define CALCITE_V1_GOAL_SELECTOR_GOALS 0u
 #define CALCITE_V1_GOAL_SELECTOR_TARGETS 1u
 #define CALCITE_V1_GOAL_PHASE_CAN_USE 0u
@@ -748,6 +752,7 @@ typedef struct CalciteHostV1 {
     int32_t (*goal_move)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, const uint8_t* goal_ptr, size_t goal_len, int32_t priority, int32_t to);
     int32_t (*goal_add)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, int32_t priority, uint32_t flags, uint32_t every_tick, uint64_t* out);
     int32_t (*event_lookup)(void* host, uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, uint32_t* out);
+    int32_t (*rpc_register)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* description_ptr, size_t description_len, uint64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1062,10 +1067,12 @@ CALCITE_V1_IMPORT("block_states_register") int32_t calcite_v1_block_states_regis
 /* Claims a game system for a target, to wrap or replace it. (ID 99) */
 CALCITE_V1_IMPORT("provider_claim") int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint64_t* out);
 /* Runs the next provider in the chain for the current operation: another plugin's wrap, a
- * replacement, or vanilla's. (ID 100)
+ * replacement, or vanilla's. Once per operation. (ID 100)
  */
 CALCITE_V1_IMPORT("provider_call_next") int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
-/* Runs vanilla's implementation of the current operation, skipping the rest of the chain. (ID 101) */
+/* Runs vanilla's implementation of the current operation, skipping the rest of the chain. Once per
+ * operation. (ID 101)
+ */
 CALCITE_V1_IMPORT("provider_call_vanilla") int32_t calcite_v1_provider_call_vanilla(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
 /* The chunk and stage this worldgen invocation works on. (ID 102) */
 CALCITE_V1_IMPORT("worldgen_stage") int32_t calcite_v1_worldgen_stage(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1282,6 +1289,14 @@ CALCITE_V1_IMPORT("goal_add") int32_t calcite_v1_goal_add(uint64_t ctx, const ui
  * where that plugin isn't loaded or defines no such event. (ID 156)
  */
 CALCITE_V1_IMPORT("event_lookup") int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, uint32_t* out);
+/* Registers a method on the management server's JSON-RPC API as `plugin:<id>/<name>`, `<id>` being
+ * this plugin's ID. Its calls arrive as `rpc` calls in the global scope, on the server's thread on
+ * the budget for clients, as a player's command does, and are recorded for `--replay` with the
+ * requests. `rpc.discover` doesn't list it; `calcite:plugins` lists each plugin's methods with
+ * their descriptions. The method is gone once the plugin is disabled or unloaded, and a live
+ * reload's new version registers its own. (ID 157)
+ */
+CALCITE_V1_IMPORT("rpc_register") int32_t calcite_v1_rpc_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* description_ptr, size_t description_len, uint64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

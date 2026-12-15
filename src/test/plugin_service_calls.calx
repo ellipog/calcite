@@ -8,14 +8,16 @@
 /// bytes and messages count and go out across the chain, and `plugin_events` is offered.
 module test.plugin_service_calls
 
-import plugin.abi_v1.{CALL_KIND_TASK, SCOPE_GLOBAL}
+import json.strict.{parse_lenient}
+import json.tree.{Json, get}
+import plugin.abi_v1.{CALL_KIND_TASK, SCOPE_GLOBAL, STATUS_MISSING_CAPABILITY}
 import plugin.bundle.{native_ext}
 import plugin.host.{OnlinePlayer, PlayerChange}
 import plugin.isolation.{Budget, FUEL_PER_MS, FaultKind}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.service_host.{Snapshot}
-import plugin.stats.{SLOT_SERVICE, SLOT_TASK}
+import plugin.stats.{SLOT_RPC, SLOT_SERVICE, SLOT_TASK}
 import plugin.wasm.{WasmConfig, WasmLimits}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.state.{State}
@@ -23,6 +25,9 @@ import server.access.{Access}
 import server.crash.{file_time}
 import server.i18n.{Locale}
 import server.link.{Link}
+import server.log.{Entry}
+import server.network.{Network}
+import server.rpc.{read_text as read_request, run_request}
 import std.crypto.{RsaKey}
 import std.env.{variable}
 import std.fs.{copy_dir_all, is_dir, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
@@ -174,11 +179,13 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
 }
 "#
 
-// The service `sleeper`, native only. Function 0 writes, then sleeps as many tenths of a
-// millisecond as its input's first argument says, which takes time but little fuel, well past what
-// decides, as sleeping goes by the system's timer, 15.6 ms on Windows. With `CALCITE_SLEEPER_FAST`
-// set, it doesn't sleep, as a faster machine's call would end in time. The others take no time of
-// their own: on the host's set clock, the test says how long each call takes (CAL-2049).
+// The service `sleeper`, native only. Function 0 writes, then sleeps as many milliseconds as its
+// input's first argument says, which takes wall time but no CPU time or fuel: 200 ms is past the
+// backstop of any cap a test gives it, where a call is over whatever its CPU time (CAL-1967), and
+// well past what decides, as sleeping goes by the system's timer, 15.6 ms on Windows. With
+// `CALCITE_SLEEPER_FAST` set, it doesn't sleep, as a faster machine's call would end in time. The
+// others take no time of their own: on the host's set clock, the test says how long each call
+// takes (CAL-2049).
 const SLEEPER: str = #"
 import calcite.{CALL_KIND_SERVICE, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SESSION}
 import std.env.{variable}
@@ -201,8 +208,8 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     if data[0] == 0 {
         // Writes, then sleeps.
         put(ctx, "s", count(ctx, "s") + 1)
-        let tenths = if args.is_empty() { 0u64 } else { u64(args[0]) }
-        if variable("CALCITE_SLEEPER_FAST") == none { unsafe { sleep(tenths * 100000) } }
+        let ms = if args.is_empty() { 0u64 } else { u64(args[0]) }
+        if variable("CALCITE_SLEEPER_FAST") == none { unsafe { sleep(ms * 1000000) } }
         ctx.invocation_output([1])!
     } else if data[0] == 1 {
         ctx.invocation_output([u8.wrap(count(ctx, "s"))])!
@@ -412,6 +419,11 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
             i += 1
         }
         "rested {got} {if x == 13 { 14 } else { 13 }}"
+    } else if target == 32 {
+        // Three writes through the sleeper, which the test holds up.
+        let first = ask(ctx, "sleeper", "sleeper", [], 3)
+        let second = ask(ctx, "sleeper", "sleeper", [], 3)
+        "stalled {first} {second} {ask(ctx, "sleeper", "sleeper", [], 3)}"
     } else {
         "after {vault(ctx, 1)}"
     }
@@ -553,6 +565,128 @@ pub fn crash(ctx: GlobalCtx) {
 }
 "#
 
+// The console plugin's management RPC methods (CAL-2090).
+const CONSOLE: str = #"
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin, rpc_method}
+
+@plugin(id: "console")
+pub struct Console {
+    echo: Echo
+    refuse: Refuse
+    garbled: Garbled
+    abi: Abi
+    boom: Boom
+}
+
+@rpc_method("echo", description: "Answers with its params")
+pub fn echo(ctx: GlobalCtx, params: String) -> String {
+    _ = ctx
+    return params.copy()
+}
+
+@rpc_method("refuse", description: "Refuses, its params in the error")
+pub fn refuse(ctx: GlobalCtx, params: String) -> String ! String {
+    _ = ctx
+    fail "refused: {params}"
+}
+
+@rpc_method("garbled")
+pub fn garbled(ctx: GlobalCtx, params: String) -> String {
+    _ = ctx
+    _ = params
+    return String("\{not json")
+}
+
+@rpc_method("abi")
+pub fn abi(ctx: GlobalCtx, params: String) -> String ! AbiError {
+    _ = ctx
+    _ = params
+    fail AbiError { code: -30 }
+}
+
+// Panics when it has no params.
+@rpc_method("boom")
+pub fn boom(ctx: GlobalCtx, params: String) -> String {
+    _ = ctx
+    if params.is_empty() { panic("console boom") }
+    return params.copy()
+}
+"#
+
+// The spinner plugin's management RPC method, which spins as many turns as the digits of its
+// params say (CAL-2090). A stop leaves a WASM plugin unusable until it's reloaded, so it's a
+// plugin of its own, apart from the console's checks.
+const SPINNER: str = #"
+import calcite.{GlobalCtx}
+import calcite.attrs.{plugin, rpc_method}
+
+@plugin(id: "spinner")
+pub struct Spinner {
+    spin: Spin
+}
+
+@rpc_method("spin")
+pub fn spin(ctx: GlobalCtx, params: String) -> String {
+    _ = ctx
+    var turns: u64 = 0
+    for b in params.to_bytes() {
+        if b >= 48 and b <= 57 { turns = turns * 10 + u64(b - 48) }
+    }
+    var x: u64 = 1
+    var i: u64 = 0
+    while i < turns {
+        x = x ^ (x >> 3) ^ i
+        i += 1
+    }
+    return "{x}"
+}
+"#
+
+// A raw plugin whose management RPC method answers bytes that aren't UTF-8 (CAL-2090).
+const RAWRPC: str = #"
+import calcite.{CALL_KIND_RPC, GlobalCtx}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    _ = GlobalCtx { token: token }.rpc_register(String("bytes"), String())!
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = target
+    _ = len
+    if kind == CALL_KIND_RPC { GlobalCtx { token: token }.invocation_output([255u8, 123u8, 125u8])! }
+    return 0
+}
+"#
+
+// A plugin that registers a method without the capability, and logs how that went (CAL-2090).
+const NOCAP: str = #"
+import calcite.{GlobalCtx, LOG_LEVEL_INFO}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    let said = match ctx.rpc_register(String("sneak"), String()) {
+        ok(_) => String("registered"),
+        err(e) => "refused {e.code}",
+    }
+    ctx.log(LOG_LEVEL_INFO, said)!
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = token
+    _ = kind
+    _ = target
+    _ = len
+    return 0
+}
+"#
+
 const HOPS: [str; 3] = ["hop1", "hop2", "hop3"]
 
 fn build(dir: String, calx: String, id: str, code: str, sdk_plugin: bool, wasm: bool, into: str = "plugins") {
@@ -564,7 +698,7 @@ fn build(dir: String, calx: String, id: str, code: str, sdk_plugin: bool, wasm: 
     // The helpers go after the plugin's own imports. Only bank, vault, sleeper and chat keep
     // counters.
     let counter = if id == "bank" or id == "vault" or id == "sleeper" or id == "chat" { COUNTER } else { "" }
-    let helpers = if id == "ranks" or id == "chat" { "" } else { ASK }
+    let helpers = if id == "ranks" or id == "chat" or id == "console" or id == "spinner" or id == "nocap" or id == "rawrpc" { "" } else { ASK }
     write_text(join(src.copy(), "{id}.calx"), "{code}\n{counter}\n{helpers}")!
     let ext = if wasm { "wasm" } else { native_ext() }
     var args: List<String> = ["build"]
@@ -578,7 +712,10 @@ fn build(dir: String, calx: String, id: str, code: str, sdk_plugin: bool, wasm: 
     let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     assert(result.status.success(), "{id}: {result.text()}{result.error_text()}")
     let caps = if id == "ranks" or id == "chat" { "\"events\", \"commands\", \"virtual\", " } else if sdk_plugin { "\"events\", " } else { "" }
-    write_text(join(dir.copy(), "{into}/{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [{caps}\"messaging\", \"persistence\", \"world_write\"]\n")!
+    // The console, spinner and rawrpc ask for management RPC. So does the WASM nocap, which isn't
+    // trusted, so it's refused; the native one, which is, never asks.
+    let asks_rpc = if id == "console" or id == "spinner" or id == "rawrpc" or (id == "nocap" and wasm) { "\"management_rpc\", " } else { "" }
+    write_text(join(dir.copy(), "{into}/{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [{caps}{asks_rpc}\"messaging\", \"persistence\", \"world_write\"]\n")!
 }
 
 // What each scenario logs, and the faults it leaves, in order. Byte lists are a call's output, or
@@ -901,27 +1038,61 @@ fn capped(dir: String) {
 // the grace, is dropped, its write with it, and nobody is at fault; the desk's later calls are
 // refused. One that ends 20 ms in, past the grace, is at fault, and nobody else. One that asks the
 // bank 8 ms in, when its caller's reserve is all its cap has left, has that call refused (`tight`).
+// One whose thread is held up 20 ms as it ends, a stall that takes no CPU time, ran within its cap,
+// its write kept, and nobody is at fault; held up 60 ms, past its backstop of 50 ms, it's at
+// fault and its write is dropped (CAL-1967).
 fn deadlines(dir: String) {
     var host = budgeted(dir.copy(), "deadlines", [("desk", 10), ("sleeper", 1000)], set_clock: true)
     var lines = List<String>()
     var faulted = List<String>()
-    // Each task, and what the sleeper's calls in it take as they begin and as they end.
-    let steps: List<(u64, u64, u64)> = [(23, 0, 9500000), (29, 0, 9500000), (25, 0, 0), (24, 0, 20000000), (25, 0, 0), (30, 8000000, 0)]
-    for (target, before, after) in steps {
+    // Each task, and what the sleeper's calls in it take as they begin and as they end, and how
+    // long its thread is held up as they end.
+    let steps: List<(u64, u64, u64, u64)> = [(23, 0, 9500000, 0), (29, 0, 9500000, 0), (25, 0, 0, 0), (24, 0, 20000000, 0), (25, 0, 0, 0), (30, 8000000, 0, 0), (29, 0, 0, 20000000), (25, 0, 0, 0), (29, 0, 0, 60000000), (25, 0, 0, 0)]
+    for (target, before, after, stall) in steps {
         takes(mut host, "sleeper", before, after)
+        assert(host.set_call_stall("sleeper", stall), "deadlines: no set clock")
         faulted.extend(task(mut host, target, [], mut lines))
     }
     var wrong = List<String>()
-    if lines != [String("late [15] [15]"), "wrote [15]", "slept [0] bank [0]", "past [15]", "slept [0] bank [0]", "tight [1, 15] [15]"] { wrong.push("answered: {lines}") }
-    if faulted != [String("sleeper OverBudget")] { wrong.push("faulted: {faulted}") }
+    if lines != [String("late [15] [15]"), "wrote [15]", "slept [0] bank [0]", "past [15]", "slept [0] bank [0]", "tight [1, 15] [15]", "wrote [3]", "slept [1] bank [0]", "wrote [15]", "slept [1] bank [0]"] { wrong.push("answered: {lines}") }
+    if faulted != [String("sleeper OverBudget"), "sleeper OverBudget"] { wrong.push("faulted: {faulted}") }
     let left = counts(host, ["desk", "sleeper", "bank"])
-    if left != "desk 0, sleeper 1, bank 0" { wrong.push(left) }
-    // The overrun is the sleeper's service row's, as running out of budget, and the desk's task
+    if left != "desk 0, sleeper 2, bank 0" { wrong.push(left) }
+    // The overruns are the sleeper's service row's, as running out of budget, and the desk's task
     // row has no fault (CAL-1733).
     let slept = host.plugins[host.find("sleeper")!].stats.value.handlers[SLOT_SERVICE]
     let asked = host.plugins[host.find("desk")!].stats.value.handlers[SLOT_TASK]
-    if slept.faults != 1 or slept.budget_hits != 1 or asked.faults != 0 { wrong.push("rows: sleeper {slept.faults} faults, {slept.budget_hits} over budget; desk {asked.faults} faults") }
+    if slept.faults != 2 or slept.budget_hits != 2 or asked.faults != 0 { wrong.push("rows: sleeper {slept.faults} faults, {slept.budget_hits} over budget; desk {asked.faults} faults") }
     assert(wrong.is_empty(), "deadlines: {wrong}")
+    host.shutdown()
+}
+
+// The desk's ten milliseconds again, native only, on the set clock, with its services' calls held
+// up as they end, a stall that takes no CPU time (CAL-1967). The desk asks the sleeper for three
+// writes, each held up 40 ms: the first ends within the backstop of 50 ms and its write is kept,
+// which leaves the desk 10 ms of it, so the second is held up past that and the grace and faults,
+// and the third is refused. Without that, all three would run, 120 ms on the wall clock in a call of
+// 10. Then the bank spins on the desk's cap and stops on its fuel as it's held up: past the backstop,
+// 60 ms, it was held up first and it's at fault; within it, 40 ms, nobody is. Last, hop1 asks the
+// bank, held up 40 ms, and is held up 40 ms itself: the bank's stall counts toward hop1's backstop
+// of 50 ms, so hop1 is held up past it and faults, and the desk hears it ran out of budget.
+fn held(dir: String) {
+    var host = budgeted(dir.copy(), "held", [("desk", 10), ("sleeper", 1000), ("bank", 1000), ("hop1", 1000)], set_clock: true)
+    var lines = List<String>()
+    assert(host.set_call_stall("sleeper", 40000000), "held: no set clock")
+    var faulted = task(mut host, 32, [], mut lines)
+    for stall in [60000000u64, 40000000] {
+        assert(host.set_call_stall("bank", stall), "held: no set clock")
+        faulted.extend(task(mut host, 22, "spin,500000000".to_bytes(), mut lines))
+    }
+    assert(host.set_call_stall("hop1", 40000000), "held: no set clock")
+    faulted.extend(task(mut host, 22, "hop1,spin,1".to_bytes(), mut lines))
+    var wrong = List<String>()
+    if lines != [String("stalled [3] [15] [15]"), "spun [1, 15]", "spun [1, 15]", "spun [1, 15]"] { wrong.push("answered: {lines}") }
+    if faulted != [String("sleeper OverBudget"), "bank OverBudget", "hop1 OverBudget"] { wrong.push("faulted: {faulted}") }
+    let left = counts(host, ["desk", "sleeper", "bank", "hop1"])
+    if left != "desk 0, sleeper 1, bank 1, hop1 1" { wrong.push(left) }
+    assert(wrong.is_empty(), "held: {wrong}")
     host.shutdown()
 }
 
@@ -998,13 +1169,13 @@ const WASM_ROUTE_PARTS: [str; 2] = ["routes-wasm-record", "routes-wasm-replay"]
 // The part `name` records what the clock decided of service calls, or replays the last recording,
 // which must end as it did whatever the services take now: the same answers, faults and counts,
 // every verdict used (CAL-1760). The plain pair has the desk ask a relay on five milliseconds for
-// the sleeper's write, which the sleeper's sleep takes past the relay's cap, or doesn't with
-// `CALCITE_SLEEPER_FAST`; then read it back. The tight pair has a desk on ten milliseconds ask
-// the sleeper, then spend a fifth of its time, recorded on the set clock, where that fifth is two
-// milliseconds exactly (CAL-2049): replayed slow on the real clock, the desk is charged what the
-// recording charged it, not the sleep. The WASM pair has the bank on five milliseconds of time,
-// with fuel to spare, spin far longer replayed than recorded: the replay's own clock doesn't stop
-// it, the recording's verdict decides.
+// the sleeper's write, which the sleeper's sleep takes past the backstop of the relay's cap, or
+// doesn't with `CALCITE_SLEEPER_FAST`; then read it back. The tight pair has a desk on ten
+// milliseconds ask the sleeper, then spend a fifth of its time, recorded on the set clock, where
+// that fifth is two milliseconds exactly (CAL-2049): replayed slow on the real clock, the desk is
+// charged what the recording charged it, not the sleep. The WASM pair has the bank on five
+// milliseconds of time, with fuel to spare, spin far longer replayed than recorded: the replay's
+// own clock doesn't stop it, the recording's verdict decides.
 fn routes(dir: String, name: str) {
     let replay = name.contains("-replay")
     let kind = if name.starts_with("routes-tight-") { "-tight" } else if name.starts_with("routes-wasm-") { "-wasm" } else { "" }
@@ -1055,7 +1226,7 @@ fn routes(dir: String, name: str) {
         let recorded = read_text(seen)! ?? String()
         assert(ran == recorded, "{name}: replayed {ran}, recorded {recorded}")
     } else {
-        // Slow, the sleeper is past the relay's cap and its grace: it faults and its write is
+        // Slow, the sleeper is past the backstop of the relay's cap: it faults and its write is
         // dropped. Fast, it ends in time.
         let want = if kind == "-tight" {
             "[rested [1] 13] [] desk 0, sleeper 0"
@@ -1109,10 +1280,10 @@ fn fuel_reserve(dir: String) {
 }
 
 // A service past its cap is at fault, and the report on its fault is its own time, not its
-// caller's: the desk on three milliseconds, whose sleeper sleeps far past the cap its two leave it,
-// is not at fault however long the report takes (CAL-1760). Every name the report could take in
-// the next six seconds is taken but past thousands of tries, which writing it makes one by one,
-// so it takes longer than the desk's whole budget.
+// caller's: the desk on three milliseconds, whose sleeper sleeps far past the backstop of the cap
+// its two leave it, is not at fault however long the report takes (CAL-1760). Every name the
+// report could take in the next six seconds is taken but past thousands of tries, which writing it
+// makes one by one, so it takes longer than the desk's whole budget.
 fn report_time(dir: String) {
     let plugins = join(dir.copy(), "report")
     copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
@@ -1290,6 +1461,205 @@ fn ranks(dir: String, chat_first: bool) {
     stopped(mut rig)
 }
 
+// A management server client's request `text`, answered as the server answers it once it's made.
+fn ask_server(server: mut Network, text: String) -> String {
+    var log = List<Entry>()
+    let m = read_request(text, true, mut log)
+    var ran = List<Json?>()
+    for r in m.runs() {
+        ran.push(run_request(mut server, r, 7))
+    }
+    return m.reply(ran) ?? String()
+}
+
+// The internal error with no data that the request `id` is answered.
+fn internal_error(id: i32) -> String {
+    return "\{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":\{\"code\":-32603,\"message\":\"Internal error\"\}\}"
+}
+
+// Has each call into the console take `ns` on the set clock, from a new tick.
+fn console_takes(server: mut Network, ns: u64) {
+    if let d = mut server.driver {
+        assert(d.host.set_call_time("console", 0, ns), "no set clock")
+        d.host.new_tick()
+    }
+}
+
+// The `data` of the error an answer is, if it has one.
+fn data_of(reply: String) -> String? {
+    if let ok(Json.Object(o)) = parse_lenient(reply) {
+        if let Json.Object(e) = get(o, String("error")) {
+            if let Json.Str(d) = get(e, String("data")) {
+                return some(d.copy())
+            }
+        }
+    }
+    return none
+}
+
+// Has each call into the console end with the host's thread held up `ns` on the set clock, a stall
+// that takes no CPU time, from a new tick (CAL-1967).
+fn console_stalls(server: mut Network, ns: u64) {
+    if let d = mut server.driver {
+        assert(d.host.set_call_stall("console", ns), "no set clock")
+        d.host.new_tick()
+    }
+}
+
+// The rpc plugins on a management server, its world in `world`, on the set clock, so calls take
+// no time unless a test says and none runs past a budget on a slow machine (CAL-2090). The
+// console, the spinner and rawrpc are granted the capability, the first two with ten milliseconds
+// a tick, and one fault disables a plugin. Natively the plugins are trusted; the WASM ones aren't,
+// and the operator grants the others the capability. What loading said goes in `said`.
+fn rpc_rig(dir: String, wasm: bool, world: str, said: mut List<String>) -> Rig {
+    let plugins = join(dir.copy(), "plugins/rpc")
+    var caps = String()
+    for id in ["console", "spinner", "rawrpc"] {
+        let tick = if id == "rawrpc" { "" } else { "tick-budget-ms = 10\n" }
+        caps = "{caps}[plugins.{id}]\ngrant = [\"management_rpc\"]\n{tick}\n"
+    }
+    write_text(join(plugins.copy(), "capabilities.toml"), caps)!
+    var settings = settings_for(dir.copy(), plugins)
+    settings.trusted = if wasm { List<String>() } else { [String("console"), String("spinner"), String("nocap"), String("rawrpc")] }
+    // The console's panic disables it, and a refusal would too if it were a fault.
+    settings.fault_limit = 1
+    var host = PluginHost.start(settings, [])
+    host.use_set_clock()
+    for n in host.take_notices() {
+        match n {
+            Notice.Refused(id, problem) => panic("{id}: {why(problem, Locale.En)}"),
+            Notice.Faulted(f) => panic("{f.plugin} faulted loading: {f.message}"),
+            Notice.Denied(id, denied, _) => said.push("{id} denied {denied.join(",")}"),
+            Notice.Log(_, _, text) => said.push(text.copy()),
+            _ => {},
+        }
+    }
+    let net = Net.new()!
+    var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir, world), false)
+    server.set_access(Access.empty(false))
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// What loading the rpc plugins says: the nocap plugin, without the capability, is refused its
+// method, and on WASM its request for the capability is denied first.
+fn rpc_loading(wasm: bool) -> List<String> {
+    let refused = "refused {STATUS_MISSING_CAPABILITY}"
+    return if wasm { ["nocap denied management_rpc", refused] } else { [refused] }
+}
+
+// The console plugin's methods, called as a management server client calls them: an answer, a
+// refusal with its text as the error's data, cut at 1 KiB on a character's edge, and output that
+// isn't JSON and a failed host call answered with no data, none of them a fault. On the set clock,
+// an answer that takes three milliseconds spends more than the client's quarter of the console's
+// ten, so the client's next call in that tick isn't run: it's answered with no data and a warning,
+// and isn't a fault. The rawrpc plugin's answer isn't UTF-8, so it isn't JSON either. The
+// spinner's spin past its ten milliseconds is stopped and answered with no data, a fault that
+// disables it. Then the console's panic, answered with no data, disables it and so takes its
+// methods away. The nocap plugin, without the capability, is refused its method (CAL-2090).
+fn rpc(dir: String, wasm: bool) {
+    var said = List<String>()
+    var rig = rpc_rig(dir, wasm, "rpc-world", mut said)
+    var wrong = List<String>()
+    if said != rpc_loading(wasm) { wrong.push("loading: {said}") }
+    let console = rig.server.driver!.host.find("console")!
+    let spinner = rig.server.driver!.host.find("spinner")!
+    let answers: List<(str, str)> = [
+        (#"{"jsonrpc":"2.0","id":1,"method":"plugin:console/echo","params":[1,"a"]}"#, #"{"jsonrpc":"2.0","id":1,"result":[1,"a"]}"#),
+        (#"{"jsonrpc":"2.0","id":2,"method":"plugin:console/echo"}"#, #"{"jsonrpc":"2.0","id":2,"result":null}"#),
+        (#"{"jsonrpc":"2.0","id":3,"method":"plugin:console/refuse","params":["why"]}"#, #"{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"Internal error","data":"refused: [\"why\"]"}}"#),
+        (#"{"jsonrpc":"2.0","id":4,"method":"plugin:console/garbled"}"#, #"{"jsonrpc":"2.0","id":4,"error":{"code":-32603,"message":"Internal error"}}"#),
+        (#"{"jsonrpc":"2.0","id":5,"method":"plugin:console/abi"}"#, #"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error"}}"#),
+        (#"{"jsonrpc":"2.0","id":6,"method":"plugin:nocap/sneak"}"#, #"{"jsonrpc":"2.0","id":6,"error":{"code":-32601,"message":"Method not found","data":"Method not found: plugin:nocap/sneak"}}"#),
+        (#"{"jsonrpc":"2.0","id":7,"method":"plugin:console/missing"}"#, #"{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"Method not found","data":"Method not found: plugin:console/missing"}}"#),
+    ]
+    for (asked, want) in answers {
+        let got = ask_server(mut rig.server, String(asked))
+        if got != want { wrong.push("{asked}: {got}") }
+    }
+    // 600 two-byte characters: the refusal's text is cut back to the last whole one in 1 KiB.
+    var long = String()
+    for _ in 0..600 { long.push_str("\u{e9}") }
+    var cut = String("refused: [\"")
+    for _ in 0..506 { cut.push_str("\u{e9}") }
+    let cut_got = data_of(ask_server(mut rig.server, "\{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"plugin:console/refuse\",\"params\":[\"{long}\"]\}"))
+    if cut_got != some(cut) { wrong.push("the long refusal's data: {cut_got}") }
+    let row = rig.server.driver!.host.plugins[console].stats.value.handlers[SLOT_RPC]
+    if row.calls != 6 or row.faults != 0 { wrong.push("the rpc row: {row.calls} calls, {row.faults} faults") }
+    let listed = ask_server(mut rig.server, String(#"{"jsonrpc":"2.0","id":9,"method":"calcite:plugins"}"#))
+    let methods = #""rpc_methods":[{"name":"plugin:console/echo","description":"Answers with its params"},{"name":"plugin:console/refuse","description":"Refuses, its params in the error"},{"name":"plugin:console/garbled","description":""},{"name":"plugin:console/abi","description":""},{"name":"plugin:console/boom","description":""}]"#
+    if not listed.contains(methods) or listed.split("\"rpc_methods\":[]").len() != 2 { wrong.push("listed: {listed}") }
+    var logged = List<String>()
+    for e in rig.server.take_logs() {
+        logged.push(e.message.copy())
+    }
+    if not logged.contains(String("Plugin console's method plugin:console/garbled answered with output that isn't JSON")) { wrong.push("no warning for the garbled answer: {logged}") }
+    console_takes(mut rig.server, 3000000)
+    let ran = ask_server(mut rig.server, String(#"{"jsonrpc":"2.0","id":13,"method":"plugin:console/echo","params":[13]}"#))
+    let skipped = ask_server(mut rig.server, String(#"{"jsonrpc":"2.0","id":14,"method":"plugin:console/echo","params":[14]}"#))
+    console_takes(mut rig.server, 0)
+    let next = ask_server(mut rig.server, String(#"{"jsonrpc":"2.0","id":15,"method":"plugin:console/echo","params":[15]}"#))
+    let paced = [ran, skipped, next]
+    if paced != [String(#"{"jsonrpc":"2.0","id":13,"result":[13]}"#), internal_error(14), String(#"{"jsonrpc":"2.0","id":15,"result":[15]}"#)] { wrong.push("paced: {paced}") }
+    let paced_row = rig.server.driver!.host.plugins[console].stats.value.handlers[SLOT_RPC]
+    if paced_row.faults != 0 or not rig.server.driver!.host.plugins[console].enabled { wrong.push("after the skip: {paced_row.faults} faults") }
+    let raw = ask_server(mut rig.server, String(#"{"jsonrpc":"2.0","id":16,"method":"plugin:rawrpc/bytes"}"#))
+    if raw != internal_error(16) { wrong.push("raw bytes: {raw}") }
+    let spun = ask_server(mut rig.server, String(#"{"jsonrpc":"2.0","id":17,"method":"plugin:spinner/spin","params":[100000000000]}"#))
+    if spun != internal_error(17) { wrong.push("spin: {spun}") }
+    let stopped_row = rig.server.driver!.host.plugins[spinner].stats.value.handlers[SLOT_RPC]
+    if stopped_row.faults != 1 or rig.server.driver!.host.plugins[spinner].enabled { wrong.push("after the spin: {stopped_row.faults} faults, still enabled") }
+    var warned = List<String>()
+    for e in rig.server.take_logs() {
+        warned.push(e.message.copy())
+    }
+    if not warned.contains(String("Plugin console's method plugin:console/echo wasn't run: calls for clients used up its budget for them this tick")) { wrong.push("no warning for the skip: {warned}") }
+    if not warned.contains(String("Plugin rawrpc's method plugin:rawrpc/bytes answered with output that isn't JSON")) { wrong.push("no warning for the raw bytes: {warned}") }
+    let boom = ask_server(mut rig.server, String(#"{"jsonrpc":"2.0","id":10,"method":"plugin:console/boom"}"#))
+    if boom != #"{"jsonrpc":"2.0","id":10,"error":{"code":-32603,"message":"Internal error"}}"# { wrong.push("boom: {boom}") }
+    if rig.server.driver!.host.plugins[console].enabled { wrong.push("the console is still enabled") }
+    let gone = ask_server(mut rig.server, String(#"{"jsonrpc":"2.0","id":11,"method":"plugin:console/echo","params":[1]}"#))
+    if gone != #"{"jsonrpc":"2.0","id":11,"error":{"code":-32601,"message":"Method not found","data":"Method not found: plugin:console/echo"}}"# { wrong.push("echo after the panic: {gone}") }
+    let after = ask_server(mut rig.server, String(#"{"jsonrpc":"2.0","id":12,"method":"calcite:plugins"}"#))
+    if after.contains("plugin:console/") or after.contains("plugin:spinner/") { wrong.push("listed after the panic and the stop: {after}") }
+    assert(wrong.is_empty(), "rpc, {if wasm { "WASM" } else { "native" }}: {wrong}")
+    stopped(mut rig)
+}
+
+// The console's echo with the host's thread held up as each call ends, a stall that takes no CPU
+// time, on the set clock (CAL-1967, CAL-2090). Held up 40 ms, past its ten milliseconds but within
+// its backstop of 50 ms, the call is charged its CPU time, none, and answered. Held up 60 ms, past
+// the backstop, it's over its budget whatever its CPU time: answered with no data, and a fault on
+// the wall clock that disables the console and takes its method away.
+fn rpc_held(dir: String, wasm: bool) {
+    var said = List<String>()
+    var rig = rpc_rig(dir, wasm, "rpc-held-world", mut said)
+    var wrong = List<String>()
+    if said != rpc_loading(wasm) { wrong.push("loading: {said}") }
+    let console = rig.server.driver!.host.find("console")!
+    let stalls: List<(i32, u64)> = [(1, 40000000), (2, 60000000), (3, 0)]
+    var answered = List<String>()
+    for (id, stall) in stalls {
+        console_stalls(mut rig.server, stall)
+        answered.push(ask_server(mut rig.server, "\{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"plugin:console/echo\",\"params\":[{id}]\}"))
+    }
+    let want: List<String> = [String(#"{"jsonrpc":"2.0","id":1,"result":[1]}"#), internal_error(2), String(#"{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"Method not found","data":"Method not found: plugin:console/echo"}}"#)]
+    if answered != want { wrong.push("answered: {answered}") }
+    let row = rig.server.driver!.host.plugins[console].stats.value.handlers[SLOT_RPC]
+    if row.calls != 2 or row.faults != 1 or row.budget_hits != 1 { wrong.push("the rpc row: {row.calls} calls, {row.faults} faults, {row.budget_hits} over budget") }
+    if rig.server.driver!.host.plugins[console].enabled { wrong.push("the console is still enabled") }
+    var faults = List<String>()
+    if let d = mut rig.server.driver {
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n { faults.push("{f.plugin} {kind_of(f.kind)}: {f.message}") }
+        }
+    }
+    if faults.len() != 1 or not faults[0].starts_with("console OverBudget") or not faults[0].contains("on the wall clock") { wrong.push("faults: {faults}") }
+    assert(wrong.is_empty(), "rpc-held, {if wasm { "WASM" } else { "native" }}: {wrong}")
+    stopped(mut rig)
+}
+
 // Runs the part `name` of the checks on the plugins in `dir`.
 fn run_part(dir: String, name: String, wasm: bool) {
     for p in ROUTE_PARTS {
@@ -1324,6 +1694,12 @@ fn run_part(dir: String, name: String, wasm: bool) {
         capped(dir)
     } else if name == "deadlines" {
         deadlines(dir)
+    } else if name == "rpc" {
+        rpc(dir, wasm)
+    } else if name == "rpc-held" {
+        rpc_held(dir, wasm)
+    } else if name == "held" {
+        held(dir)
     } else if name == "stops" {
         stops(dir)
     } else {
@@ -1336,7 +1712,7 @@ fn run_part(dir: String, name: String, wasm: bool) {
 fn native_part(dir: String, p: str) {
     var child = Command.new(current_exe()).arg("plugin_service_calls").env("CALCITE_SERVICE_NATIVE_DIR", dir).env("CALCITE_SERVICE_PART", String(p))
     // On the set clock the sleeper's sleep would only slow the test.
-    if p.ends_with("-fast") or p == "deadlines" { child = child.env("CALCITE_SLEEPER_FAST", String("1")) }
+    if p.ends_with("-fast") or p == "deadlines" or p == "held" { child = child.env("CALCITE_SLEEPER_FAST", String("1")) }
     let done = child.output()!
     assert(done.status.success(), "{p}: {done.text()}{done.error_text()}")
     print(done.text())
@@ -1379,14 +1755,19 @@ pub fn main() {
             }
             if not wasm { build(dir.copy(), calx.copy(), "sleeper", SLEEPER, false, wasm) }
             build(dir.copy(), calx.copy(), "ranks", RANKS, true, wasm, "plugins/ranks")
-            build(dir.copy(), calx, "chat", CHAT, true, wasm, "plugins/ranks")
+            build(dir.copy(), calx.copy(), "chat", CHAT, true, wasm, "plugins/ranks")
+            make_dir_all(join(plugins.copy(), "rpc"))!
+            build(dir.copy(), calx.copy(), "console", CONSOLE, true, wasm, "plugins/rpc")
+            build(dir.copy(), calx.copy(), "spinner", SPINNER, true, wasm, "plugins/rpc")
+            build(dir.copy(), calx.copy(), "nocap", NOCAP, false, wasm, "plugins/rpc")
+            build(dir.copy(), calx, "rawrpc", RAWRPC, false, wasm, "plugins/rpc")
         }
         if let root = publish {
             copy_dir_all(plugins, join(root.copy(), kind))!
             remove_dir_all(dir)!
             continue
         }
-        var parts: List<str> = ["calls", "calls", "budget50", "budget10", "equal", "relay", "timings", "capped", "ranks-chat", "ranks-ranks"]
+        var parts: List<str> = ["calls", "calls", "budget50", "budget10", "equal", "relay", "timings", "capped", "ranks-chat", "ranks-ranks", "rpc", "rpc-held"]
         // Waiting takes unsafe code, which a WASM plugin can't run, so the sleeper is native's.
         // So is the store's fuel, which only a WASM caller has.
         if wasm {
@@ -1394,7 +1775,7 @@ pub fn main() {
             parts.push("reserve")
             parts.extend(WASM_ROUTE_PARTS)
         } else {
-            parts.extend(["deadlines", "stops", "report"])
+            parts.extend(["deadlines", "held", "stops", "report"])
             parts.extend(ROUTE_PARTS)
         }
         if let names = only { parts.retain(|p| names.split(",").contains(String(p))) }

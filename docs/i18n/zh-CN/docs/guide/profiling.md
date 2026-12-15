@@ -59,7 +59,7 @@ Windows 构建不需要此选项：Windows 上的性能分析器会直接使用�
 - [热重载](../plugins/reloading.md)会保留插件的数据，其耗时跨两个版本累计；`on_reload` 单独记录为一个处理器。
 - 控制台状态栏显示已启用的插件数量及其每刻耗时。
 - 启用 `enable-query` 时，完整查询会像 Bukkit 一样列出已启用的插件及其版本；在 `calcite.properties` 中设置 `query-plugins=false` 则与原版一样不列出任何插件。
-- 管理服务器支持 `calcite:plugins` 方法，以 JSON 返回每个插件的数据（包括工作线程阶段）。`rpc.discover` 不会列出它，因此其文档与原版保持一致。
+- 管理服务器支持 `calcite:plugins` 方法，以 JSON 返回每个插件的数据（包括工作线程阶段）及其注册的管理 RPC 方法。`rpc.discover` 不会列出它，因此其文档与原版保持一致。
 
 ## 过载警告说明 {#overload-warnings}
 

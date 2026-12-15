@@ -1,0 +1,158 @@
+/// The plugin directory `update --plugins` checks, as calcite.properties picks it (CAL-2088).
+///
+/// `plugin-directory-url` is the address its files are fetched from, `plugin-directory-id` the ID
+/// its signatures name, and `plugin-directory-root-keys` the root keys that sign its key list.
+///
+/// - The ID `official` is the official directory, trusted only through the root keys built into
+///   Calcite (`official_directory`). No setting adds one: root keys set beside it are refused,
+///   and an address set beside it is a mirror those built-in keys verify.
+/// - Any other ID is a directory of the operator's own, trusted only through the root keys set,
+///   and it needs at least one, and an address other than the official one.
+/// - An ID that is `official` with other capitals is refused, so no other directory takes the
+///   official one's name. An ID that only looks like it, such as `0fficial`, is a directory of
+///   its own: it's trusted only through its own root keys and has its own seen state.
+///
+/// The properties parser drops white space before a value. Nothing else is trimmed or guessed:
+/// an ID or address with white space in it is refused, as is a root key that isn't exactly a key
+/// ID, white space and 64 lowercase hex digits. White space around each root key is allowed.
+module plugin.directory_setting
+
+import directory.remote_blobs.{base_problem}
+import plugin.directory_index.{Directory, official_directory}
+import plugin.directory_sign.{TrustedKey, key_id_ok, lower_hex, public_key}
+import server.i18n.{Locale, plugin_directory_setting_bad_key, plugin_directory_setting_duplicate_id, plugin_directory_setting_duplicate_key, plugin_directory_setting_id, plugin_directory_setting_looks_official, plugin_directory_setting_no_roots, plugin_directory_setting_no_url, plugin_directory_setting_official_roots, plugin_directory_setting_unusable_key, plugin_directory_setting_url}
+
+/// The official directory's address, `plugin-directory-url`'s default.
+pub const OFFICIAL_URL: str = "https://plugins.calcitemc.com/"
+
+/// The three settings as calcite.properties gives them.
+pub struct DirectorySettings {
+    /// `plugin-directory-url`. Empty is the official address.
+    pub url: String = OFFICIAL_URL
+    /// `plugin-directory-id`. Empty is the official directory.
+    pub id: String = "official"
+    /// `plugin-directory-root-keys`: `ID HEX` pairs separated by commas.
+    pub root_keys: String = String()
+}
+
+/// The directory the settings pick, and where it's fetched from.
+pub struct DirectoryChoice {
+    pub url: String
+    pub directory: Directory
+}
+
+/// Why the settings can't be used.
+pub enum SettingProblem {
+    /// `plugin-directory-url` isn't an address Calcite reads from: the English detail.
+    BadUrl(String)
+    /// `plugin-directory-id` can't name a directory: the ID.
+    BadId(String)
+    /// `plugin-directory-id` is `official` in other letters: the ID.
+    LooksOfficial(String)
+    /// Root keys are set beside the official directory's ID.
+    OfficialRoots
+    /// Another directory has no root key: its ID.
+    NoRoots(String)
+    /// Another directory has the official address: its ID.
+    NoUrl(String)
+    /// A root key entry isn't a key ID, white space and 64 lowercase hex digits: the entry.
+    BadKey(String)
+    /// A root key isn't one a directory may be trusted through: its ID and the English detail.
+    UnusableKey(String, String)
+    /// Two root keys have one key ID: the ID.
+    DuplicateId(String)
+    /// Two root keys have one public key: their IDs.
+    DuplicateKey(String, String)
+}
+
+impl SettingProblem {
+    /// In the operator's language.
+    pub fn words(self, loc: Locale) -> String {
+        return match self {
+            SettingProblem.BadUrl(detail) => plugin_directory_setting_url(loc, detail.copy()),
+            SettingProblem.BadId(id) => plugin_directory_setting_id(loc, shown(id.copy())),
+            SettingProblem.LooksOfficial(id) => plugin_directory_setting_looks_official(loc, id.copy()),
+            SettingProblem.OfficialRoots => plugin_directory_setting_official_roots(loc),
+            SettingProblem.NoRoots(id) => plugin_directory_setting_no_roots(loc, id.copy()),
+            SettingProblem.NoUrl(id) => plugin_directory_setting_no_url(loc, id.copy()),
+            SettingProblem.BadKey(entry) => plugin_directory_setting_bad_key(loc, shown(entry.copy())),
+            SettingProblem.UnusableKey(id, detail) => plugin_directory_setting_unusable_key(loc, id.copy(), detail.copy()),
+            SettingProblem.DuplicateId(id) => plugin_directory_setting_duplicate_id(loc, id.copy()),
+            SettingProblem.DuplicateKey(first, second) => plugin_directory_setting_duplicate_key(loc, first.copy(), second.copy()),
+        }
+    }
+}
+
+impl DirectorySettings {
+    /// The directory these settings pick, or the first thing wrong with them.
+    pub fn chosen(self) -> DirectoryChoice ! SettingProblem {
+        let official = official_directory()
+        let url = if self.url.is_empty() { String(OFFICIAL_URL) } else { self.url.copy() }
+        let id = if self.id.is_empty() { official.id.copy() } else { self.id.copy() }
+        if let why = base_problem(url.copy()) {
+            fail SettingProblem.BadUrl(why)
+        }
+        if not key_id_ok(id.copy()) {
+            fail SettingProblem.BadId(id)
+        }
+        let roots = try root_keys(self.root_keys.copy())
+        if id == official.id {
+            if not roots.is_empty() {
+                fail SettingProblem.OfficialRoots
+            }
+            return DirectoryChoice { url: url, directory: official }
+        }
+        if id.to_lower_root() == official.id.to_lower_root() {
+            fail SettingProblem.LooksOfficial(id)
+        }
+        if roots.is_empty() {
+            fail SettingProblem.NoRoots(id)
+        }
+        if url == OFFICIAL_URL {
+            fail SettingProblem.NoUrl(id)
+        }
+        return DirectoryChoice { url: url, directory: Directory { id: id, roots: roots } }
+    }
+}
+
+// `text` for a log line, with each control character as a `?`, so a value with an escaped line
+// break in it stays on one line.
+fn shown(text: String) -> String {
+    var out = String()
+    for c in text.runes() {
+        let code = u32(c)
+        out.push(if code < 0x20 or (code >= 0x7F and code < 0xA0) { '?' } else { c })
+    }
+    return out
+}
+
+// The root keys in `text`, `ID HEX` pairs separated by commas, white space around each pair and
+// between its two parts. An empty pair, as after a last comma, is skipped.
+fn root_keys(text: String) -> List<TrustedKey> ! SettingProblem {
+    var keys = List<TrustedKey>()
+    for part in text.split(",") {
+        let entry = part.trim().copy()
+        if entry.is_empty() {
+            continue
+        }
+        let fields = entry.split_whitespace()
+        if fields.len() != 2 or not key_id_ok(fields[0].copy()) {
+            fail SettingProblem.BadKey(entry)
+        }
+        let id = fields[0].copy()
+        let bytes = lower_hex(fields[1].copy(), 32) else fail SettingProblem.BadKey(entry)
+        if let err(why) = public_key(bytes.copy()) {
+            fail SettingProblem.UnusableKey(id, why)
+        }
+        for k in keys {
+            if k.key_id == id {
+                fail SettingProblem.DuplicateId(id)
+            }
+            if k.public == bytes {
+                fail SettingProblem.DuplicateKey(k.key_id.copy(), id)
+            }
+        }
+        keys.push(TrustedKey { key_id: id, public: bytes, not_after: none })
+    }
+    return keys
+}
