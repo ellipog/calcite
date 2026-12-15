@@ -141,7 +141,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 }
 ```
 
-Os handlers rodam no escopo de quem dispara o evento, e só aqueles cujo contexto combina com ele: `RegionCtx` numa região, `GlobalCtx` na fase global e `u64` em qualquer um dos dois. Cada um roda como uma chamada de serviço, com o que resta da chamada de quem dispara, e junto com os serviços que chamam chegam a no máximo 4 chamadas de profundidade. Um handler que falha ou fica sem tempo não altera nada, e um plugin não recebe os próprios eventos.
+Os handlers rodam no escopo de quem dispara o evento, e só aqueles cujo contexto combina com ele: `RegionCtx` numa região, `GlobalCtx` na fase global e `u64` em qualquer um dos dois. Cada um roda como uma chamada de serviço, com o que resta da chamada de quem dispara, e junto com os serviços que chamam chegam a no máximo 4 chamadas de profundidade. Um handler que falha não altera nada, e o seguinte roda. Um parado por falta de tempo também não altera nada e, como depois do `budget_exceeded` de uma chamada de serviço, nenhum handler posterior roda nesse disparo; sua próxima chamada roda como antes. Um plugin não recebe os próprios eventos.
 
 Uma recarga ao vivo mantém o ID do evento e seus inscritos. A nova versão pode adicionar campos, mas uma que remove um campo ou muda seu tipo ou se ele é mutável não é recarregada.
 
@@ -157,7 +157,7 @@ Os atributos fazem estas chamadas. Um plugin sem o SDK as faz por conta própria
 | `event_set_field` | Altera um dos campos mutáveis do evento atual, em NBT. Bytes vazios omitem um campo opcional. | `not_found` para um campo que o evento não tem, `denied` para um que não é mutável ou que já não pode ser alterado, ou em um handler `Observe`, `bad_argument` para um valor do tipo errado. |
 | `event_define` | Define um evento do próprio plugin, no carregamento, a partir de uma struct `@event`, e devolve seu ID. | `bad_argument` para um nome ou esquema inválido, `conflict` para um nome definido duas vezes num carregamento, `budget_exceeded` depois de 256 eventos. |
 | `event_lookup` | Procura um evento de outro plugin pelo ID do plugin e pelo nome do evento, no carregamento. `@on` a chama. | `not_found` quando o plugin não está carregado ou não tem esse evento. |
-| `event_fire` | Dispara um dos eventos do plugin, executando seus inscritos neste escopo, e devolve se ele terminou cancelado e seus campos. | `denied` para um evento de outro plugin, `not_found` para um desconhecido, `bad_argument` para uma carga sem exatamente os campos do evento, `wrong_phase` no carregamento. |
+| `event_fire` | Dispara um dos eventos do plugin, executando seus inscritos neste escopo, e devolve se ele terminou cancelado e seus campos. | `denied` para um evento de outro plugin, `not_found` para um desconhecido, `bad_argument` para uma carga sem exatamente os campos do evento, com uma chave repetida ou escrita de uma forma mais longa que o necessário, ou com um byte zero não codificado numa string, haja inscritos ou não, `wrong_phase` no carregamento. |
 
 ## Eventos {#events}
 
