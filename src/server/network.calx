@@ -53,7 +53,7 @@ import pack.vanilla.{data_path, vanilla_data}
 import pack.data.{Data}
 import pack.resources.{folder_ids, templates_now}
 import plugin.abi_v1.{AbiHandle, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
-import plugin.net_hooks.{ConnHooks, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle}
+import plugin.net_hooks.{ConnHooks, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
 import plugin.loader.{Driver, Entry as PluginEntry, PluginHost, ReloadAsked, Runtime, Settings as PluginSettings}
 import plugin.bundle.{Artifact}
 import plugin.capabilities.{Budgets}
@@ -96,12 +96,13 @@ import command.dispatcher.{ArgType, Kind as DispatchKind, Node as DispatchNode, 
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codecs.{environment_attributes}
 import registry.components.{BLOCK_ITEM_DEPTH, CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH}
+import registry.item_views.{shown_ids, shown_item_ids}
 import registry.load.{reload_registries}
 import registry.loot_tables.{LootCodecs}
 import registry.registries.{ItemExtensions, Registries, builtin_registries}
 import registry.registry.{Registry}
 import registry.tags.{TagFiles, build_tags, tag_entries}
-import registry.streams.{Streams, WirePart, filter_wire, for_wire, has_components}
+import registry.streams.{Streams, WirePart, filter_wire, for_wire, has_filters}
 import random.source.{RandomSource, shuffle}
 import random.taped.{RecordedRandom, TapedRandom}
 import resources.identifier.{Identifier}
@@ -3803,12 +3804,14 @@ enum Inbound {
 }
 
 // A creative slot's stack as it's read: nothing to read it by, a component whose stream Calcite
-// doesn't read yet, why it doesn't read, or the stack and whether its count is no more than its
-// item stacks to.
+// doesn't read yet, why it doesn't read, a custom item shown as its base that can't be made in
+// creative, as the client sent it (CAL-2079), or the stack and whether its count is no more than
+// its item stacks to.
 enum CreativeStack {
     Unready
     Unread(String)
     Fault(String)
+    Kept(Tag?)
     Read(Tag?, bool)
 }
 
@@ -20442,10 +20445,12 @@ impl Network {
     }
 
     // Handles one packet. False when the connection is to close. Each packet that decodes counts
-    // toward `rate-limit`, as vanilla counts those its `Connection` hands its listener.
+    // toward `rate-limit`, as vanilla counts those its `Connection` hands its listener. Plugins
+    // that intercept a packet see it before it's read (CAL-2071).
     fn packet(mut self, con: mut Connection, body: own List<u8>, now: u64) -> bool {
         var r = Reader.new(body)
-        con.last_received = (phase_state(con.phase), r.peek_varint() ?? -1)
+        let first = r.peek_varint() ?? -1
+        con.last_received = (phase_state(con.phase), first)
         match con.phase {
             Phase.Handshake => {
                 let decoded = match isolate_owned(r, decode_handshake) {
@@ -20472,6 +20477,9 @@ impl Network {
                 return self.intention(mut con, intention, now)
             },
             Phase.Status => {
+                if self.net_hooks.intercepted(PROTOCOL_STATE_STATUS, first) and not self.intercept(mut con, PROTOCOL_STATE_STATUS, mut r) {
+                    return true
+                }
                 let decoded = match isolate_owned(r, decode_status) {
                     ok(d) => d,
                     err(p) => return self.packet_panicked(mut con, p),
@@ -20511,6 +20519,9 @@ impl Network {
                 return self.login_packet(mut con, p, now)
             },
             Phase.Configuration => {
+                if self.net_hooks.intercepted(PROTOCOL_STATE_CONFIGURATION, first) and not self.intercept(mut con, PROTOCOL_STATE_CONFIGURATION, mut r) {
+                    return true
+                }
                 let decoded = match isolate_owned(r, decode_configuration) {
                     ok(d) => d,
                     err(p) => return self.packet_panicked(mut con, p),
@@ -20539,6 +20550,9 @@ impl Network {
                         con.phase = Phase.Configuration
                         self.configure(mut con, now)
                     }
+                    return true
+                }
+                if self.net_hooks.intercepted(PROTOCOL_STATE_PLAY, first) and not self.intercept(mut con, PROTOCOL_STATE_PLAY, mut r) {
                     return true
                 }
                 // A packet Calcite doesn't read yet is skipped whole. One whose ID doesn't read,
@@ -20589,6 +20603,35 @@ impl Network {
                 return true
             },
         }
+    }
+
+    // Runs the plugins that intercept the packet `r` holds, which `con` sent in `state`, before
+    // it's read (CAL-2071), leaving in `r` what they make of it. False where one cancelled it,
+    // which counts as a packet received. Their calls are for `con`'s client, on its part of their
+    // budget for clients, so a slow one defers what the client sends next, and what they send
+    // goes out before the packet is handled.
+    fn intercept(mut self, con: mut Connection, state: u32, r: mut Reader) -> bool {
+        let at = r.position()
+        let id = match r.varint() {
+            ok(v) => v,
+            err(_) => {
+                r.rewind(at)
+                return true
+            },
+        }
+        let data = r.rest()
+        // A connection a restart handed over starts in play, past where the handle is set.
+        con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+        self.plugins_client(plugin_client(con, state))
+        let kept = self.net_hooks.intercept_with(mut self.driver, mut con.hooks, state, u32.wrap(id), data)
+        self.plugins_client(0)
+        self.flush_hooks(mut con)
+        let body = kept else {
+            con.received += 1
+            return false
+        }
+        r = Reader.new(packet_bytes(u32.wrap(id), body))
+        return true
     }
 
     // Whether the connection's `_id` query property matches `allowed-connection-ids`, matching
@@ -21932,6 +21975,8 @@ impl Network {
         }
         let seed = self.world.seed
         if let d = mut self.driver { d.host.reseed_services(seed) }
+        // Any callback can make or read a stack, a player in it or not, a terrain worker's too.
+        if not self.driver!.host.plugins.is_empty() { self.bind_plugin_items() }
         if self.has_plugin_services() {
             let view = self.plugin_snapshot()
             self.publish_plugin_services(view)
@@ -23831,6 +23876,8 @@ impl Network {
 
     // A custom payload `con`'s client sent in `state`, for the plugins (CAL-1565).
     fn plugin_payload(mut self, con: mut Connection, state: u32, c: ServerboundCustomPayload, now_ms: i64) {
+        // A connection a restart handed over starts in play, past where the handle is set.
+        con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
         self.plugins_client(plugin_client(con, state))
         let result = self.net_hooks.payload_with(mut self.driver, mut con.hooks, state, c.channel, c.payload, now_ms)
         self.plugins_client(0)
@@ -31594,7 +31641,7 @@ impl Network {
 
     fn install_item_codecs(mut self, items: own ItemCodecs) {
         if let d = mut self.driver {
-            if d.host.bindings.items != none { d.host.bindings.items = some(Shared(items.copy())) }
+            if d.host.bindings.items != none or not d.host.plugins.is_empty() { d.host.bindings.items = some(Shared(items.copy())) }
         }
         self.packet_items = some(items.copy())
         self.items = some(items)
@@ -31677,11 +31724,29 @@ impl Network {
                 if rd.left() != 0 {
                     out = CreativeStack.Fault("Packet play/{packet} (ServerboundSetCreativeModeSlotPacket) was larger than I expected, found {rd.left()} bytes extra whilst reading packet {packet}")
                 } else {
-                    var valid = true
-                    if let s = t {
-                        valid = count_of(s) <= items.max_stack_size(s) and items.fits_creative_slot(s, i32(c.slot))
+                    var sent = t
+                    // A custom item a vanilla client was shown as its base is that item again, unless
+                    // it or one it holds can't be made in creative, when it's kept from the slot
+                    // (CAL-2079).
+                    var marked = false
+                    var restored: Tag? = none
+                    if let s = sent {
+                        let (m, back) = items.restored_stack(s)
+                        marked = m
+                        restored = back
                     }
-                    out = CreativeStack.Read(t, valid)
+                    if marked and restored == none {
+                        out = CreativeStack.Kept(sent)
+                    } else {
+                        if marked {
+                            sent = restored
+                        }
+                        var valid = true
+                        if let s = sent {
+                            valid = count_of(s) <= items.max_stack_size(s) and items.fits_creative_slot(s, i32(c.slot))
+                        }
+                        out = CreativeStack.Read(sent, valid)
+                    }
                 }
             },
             err(e) => {
@@ -31707,6 +31772,7 @@ impl Network {
     // all the same is let be, with a warning, where vanilla has no such case (CAL-709).
     fn creative_slot(mut self, con: mut Connection, c: ServerboundSetCreativeModeSlot) -> bool {
         var stack: Tag? = none
+        var kept = false
         match self.creative_stack(c) {
             CreativeStack.Unready => return true,
             CreativeStack.Unread(why) => {
@@ -31716,6 +31782,10 @@ impl Network {
             CreativeStack.Fault(f) => {
                 self.fault(mut con, decode_exception(f))
                 return false
+            },
+            CreativeStack.Kept(t) => {
+                kept = true
+                stack = t
             },
             CreativeStack.Read(t, valid) => {
                 if not valid {
@@ -31734,6 +31804,21 @@ impl Network {
             // the crafting grid tells the menu of; then the client has it, and what it hasn't is
             // sent (D374).
             let n = usize.wrap(slot)
+            // A custom item shown as its base that can't be made in creative isn't put in the
+            // slot, nor taken from it: the client is sent the slot again (CAL-2079).
+            var refused = kept
+            if not refused {
+                if let held = con.player.inventory.menu_slot(n) {
+                    let items = self.items.take() else return true
+                    refused = items.holds_uncreative(held)
+                    self.items = some(items)
+                }
+            }
+            if refused {
+                con.player.menu.set_remote(n, stack)
+                self.broadcast_inventory(mut con)
+                return true
+            }
             // A stack set in the slot held is another stack, the one there before left whole
             // (CAL-1308).
             if i32.wrap(n) == 36 + con.player.selected {
@@ -31751,7 +31836,7 @@ impl Network {
             self.send_level_events_with(d, mut con)
             con.player.menu.set_remote(n, stack)
             self.broadcast_inventory(mut con)
-        } else if slot < 0 {
+        } else if slot < 0 and not kept {
             if con.player.drop_spam.is_under_threshold() {
                 con.player.drop_spam.increment()
                 if let s = stack {
@@ -93037,8 +93122,13 @@ impl Network {
         var sets = List<ItemSet>()
         var stonecutter = Stonecutting()
         if let shared = self.world.recipes {
+            // A custom item shown as its base is in a set as its base (CAL-2079).
+            let shown = match self.world.registries {
+                some(r) => shown_item_ids(r.value),
+                none => Map<i32, i32>(),
+            }
             for (key, items) in shared.value.item_sets {
-                sets.push(ItemSet { key: key.copy(), items: items.copy() })
+                sets.push(ItemSet { key: key.copy(), items: shown_ids(items, shown) })
             }
             stonecutter = shared.value.stonecutter.copy()
         }
@@ -128611,7 +128701,7 @@ impl WireText for PacketText {
 fn packet_writer(registries: Shared<Registries>?) -> Writer {
     var w = Writer.new()
     if let r = registries {
-        if has_components(r.value) {
+        if has_filters(r.value) {
             w.text_filter = some(PacketText { registries: r.copy() })
         }
     }

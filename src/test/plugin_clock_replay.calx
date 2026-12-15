@@ -3,14 +3,15 @@
 /// time left to be asked, the fault window, and WASM calls the clock stopped, `mob_ai` ones too,
 /// native and WASM, on a machine of any speed. A recording with no plugin keeps no such record, and one made
 /// before there was one replays its calls on its own clock, as it did. What the clock decided of
-/// one call never carries over to the next, on the tape or in a `mob_ai` call's own record.
+/// one call never carries over to the next, on the tape or in a `mob_ai` call's own record. A
+/// call isn't charged for the host's thread held up inside it, up to the backstop (CAL-1967).
 module test.plugin_clock_replay
 
 import java.uuid.{Uuid as PlayerId}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_TASK, HANDLE_PLAYER, HANDLE_WORLD, Location, SCOPE_REGION, Uuid}
 import plugin.bundle.{native_ext}
 import plugin.capabilities.{MOST_TICK_BUDGET_MS}
-import plugin.clocks.{Decision, encode}
+import plugin.clocks.{CPU_MARK, Decision, encode}
 import plugin.host.{MobCall, MobView, PermissionSubject}
 import plugin.isolation.{Budget, CLOCK_FUEL, CLOCK_NONE, CLOCK_OVER, Clocked, FaultKind}
 import plugin.loader.{Notice, PluginHost, Settings}
@@ -368,14 +369,14 @@ fn same_scene(recording: Scene, replay: Scene, what: str) {
 
 // The plugins of the set `set` in `fixtures`, started in a folder of their own as `name`, as
 // native libraries, or on the Wasmtime library `wasm`.
-fn scene_host(run: String, fixtures: String, set: String, name: str, wasm: String?, tick_ms: i32, fault_limit: i32, window: i32, replays: bool) -> PluginHost {
+fn scene_host(run: String, fixtures: String, set: String, name: str, wasm: String?, tick_ms: i32, fault_limit: i32, window: i32, replays: bool, wall: bool = false) -> PluginHost {
     let folder = join(run.copy(), "plugins-{name}")
     assert(not is_dir(folder.copy()), "two hosts named {name}")
     copy_dir_all(join(fixtures, set), folder.copy())!
     write_text(join(folder.copy(), "capabilities.toml"), String(GRANTS))!
     var settings = Settings {
         dir: folder, cache: join(run.copy(), "cache-{name}"), reports: join(run.copy(), "reports-{name}"), universe: join(run, "universe-{name}"),
-        fault_limit: fault_limit, fault_window_seconds: window, terrain_inputs: true, replays: replays,
+        fault_limit: fault_limit, fault_window_seconds: window, terrain_inputs: true, replays: replays, wall_clock: wall,
     }
     settings.budgets.tick_ms = tick_ms
     if let lib = wasm {
@@ -423,19 +424,43 @@ fn recorded(v: Vanilla, run: String, fixtures: String, name: str, wasm: String?,
 
 // The recording `log` replayed on the plugins of `plan`, which must send and log as it did, and
 // profiled: the replay's ticks close the plugins' as the server's loop does, so its profile's
-// plugin time adds up to its rows (CAL-1733).
-fn replayed(v: Vanilla, run: String, fixtures: String, name: str, wasm: String?, plan: Plan, log: List<u8>) -> Scene {
-    var server = open_server_on(v, Link.replay(log.copy())!, join(run.copy(), "world-{name}"), true, false)
-    server.install_plugins(scene_host(run.copy(), fixtures, plan.set.copy(), name, wasm, plan.tick_ms, plan.fault_limit, plan.window, true))
+// plugin time adds up to its rows (CAL-1733). As the server does, it charges each call its wall
+// time where the log's tape has no CPU mark, made before calls were charged CPU time, `old`
+// (CAL-1967).
+fn replayed(v: Vanilla, run: String, fixtures: String, name: str, wasm: String?, plan: Plan, log: List<u8>, old: bool = false) -> Scene {
+    let link = Link.replay(log.copy())!
+    let wall = not link.clocks_begin_with(CPU_MARK)
+    assert(wall == old, "{name}: replayed on the wall clock {wall}")
+    var server = open_server_on(v, link, join(run.copy(), "world-{name}"), true, false)
+    server.install_plugins(scene_host(run.copy(), fixtures, plan.set.copy(), name, wasm, plan.tick_ms, plan.fault_limit, plan.window, true, wall))
+    if let d = server.driver {
+        for p in d.host.plugins { assert(p.guard.call_clock.walled() == wall, "{name}: {p.manifest.id} on the wall clock {not wall}") }
+    }
+    walled_floors(server, name, wall)
     server.start_cli_profile(join(run, "profile-{name}.json"))
     let report = server.replay_all()
     assert(report.same(), "{name}: the replay differs: {report.to_string()}")
+    walled_floors(server, name, wall)
     let saved = server.finish_cli_profile() else panic("{name}: the replay's profile wasn't saved")
     let (inside, _) = profile_adds_up(saved, name)
     assert(inside > 0, "{name}: the replay's ticks closed no plugin time")
     let (missing, left) = if let d = server.driver { d.host.clocks_unmatched() } else { (0u64, 0usize) }
     assert(missing == 0 and left == 0, "{name}: {missing} decisions the recording didn't have, {left} it had left")
     return scene_of(mut server)
+}
+
+// On the wall clock, a WebAssembly plugin's calls outside the host's, its stores' starts among
+// them, count their wall time, and otherwise read the CPU clock as they start (CAL-1967).
+fn walled_floors(server: Network, name: str, wall: bool) {
+    let want = if wall { u64.MAX } else { 0u64 }
+    if let d = server.driver {
+        for p in d.host.plugins {
+            if let f = p.wasm_floors() {
+                let (mine, global) = f
+                assert(mine == want and (global ?? want) == want, "{name}: {p.manifest.id}'s CPU floors {mine} and {global}, not {want}")
+            }
+        }
+    }
 }
 
 // The profile saved at `path`: its plugin time in the ticks and around them, which must add up
@@ -565,11 +590,12 @@ fn tight_and_easy(v: Vanilla, run: String, fixtures: String, wasm: String?) -> S
 }
 
 // A recording made before the clock's record was kept, the easy one without it, replays its
-// calls on the replay's own clock, as it did then, its faults counted at the recorded tick time
-// as every replay's are; and a server with no plugins keeps no such record.
+// calls on the replay's own clock, each charged its wall time as then (CAL-1967), its faults
+// counted at the recorded tick time as every replay's are; and a server with no plugins keeps no
+// such record.
 fn old_logs(v: Vanilla, run: String, fixtures: String, wasm: String?, easy: Scene) {
     let (_, old) = records(easy.log.copy(), PLUGIN_CLOCKS)
-    let again = replayed(v, run.copy(), fixtures.copy(), "old", wasm, Plan { tick_ms: EASY_MS }, old)
+    let again = replayed(v, run.copy(), fixtures.copy(), "old", wasm, Plan { tick_ms: EASY_MS }, old, true)
     same_scene(easy, again, "an old recording")
     if wasm != none { return }
     let plain = recorded(v, run, fixtures, "plain", none, Plan {}, false)
@@ -728,7 +754,10 @@ fn verdicts_never_carry_over(run: String, fixtures: String) {
         let tape = host.take_clocks()
         if taped {
             let want: List<Decision> = [Decision.Call(over), Decision.Call(skipped), Decision.Call(skipped), Decision.Call(over), Decision.Call(clean)]
-            assert(tape == encode(want), "{name}: the tape doesn't keep each call's own verdict")
+            // After the mark of a recording that charges CPU time (CAL-1967).
+            var marked: List<u8> = [CPU_MARK]
+            marked.extend(encode(want))
+            assert(tape == marked, "{name}: the tape doesn't keep each call's own verdict")
         } else {
             assert(tape.is_empty(), "{name}: a host with no tape kept verdicts")
         }
@@ -740,6 +769,43 @@ fn stall(host: mut PluginHost, staller: usize, name: str) {
     let slow = host.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, u64.wrap(rounds(false)), [])
     let f = slow.fault else panic("{name}: the slow task ran inside its 5 ms")
     assert(f.kind == FaultKind.OverBudget, "{name}: the slow task: {f.kind.name()} after {f.micros} us")
+}
+
+// The host's thread held up inside the staller's calls, as a loaded machine's waits to run, by a
+// sleep in each `server_tick` it asks for, on a tick budget of 20 ms: a call's CPU time leaves the
+// sleep out, so a stall its wall time is past the budget for isn't at fault, 30 ms of it in one
+// call or three 10 ms ones in a tick, where the wall clock would have faulted both. A stall past the
+// backstop of 80 ms is, whatever its CPU time, natively or on WASM, whose clock stops it once the
+// stall ends (CAL-1967). On the wall, as the replay of a log made before calls were charged CPU
+// time has it, the 30 ms stall is over the budget, as it was then.
+fn held_up(run: String, fixtures: String, wasm: String?) {
+    let name = if wasm == none { "held-native" } else { "held-wasm" }
+    var walled = scene_host(run.copy(), fixtures.copy(), String("stall"), if wasm == none { "held-native-wall" } else { "held-wasm-wall" }, wasm, 20, 1000, 60, true, true)
+    let walled_staller = walled.find("staller")!
+    walled.new_tick()
+    walled.bindings.stall_ns = 30000000
+    let late = walled.call(walled_staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
+    let lf = late.fault else panic("{name}: a 30 ms stall on the wall didn't fault")
+    assert(lf.kind == FaultKind.OverBudget or (wasm != none and lf.kind == FaultKind.OutOfFuel), "{name}: a 30 ms stall on the wall: {lf.kind.name()}, {lf.message}")
+    walled.shutdown()
+    var host = scene_host(run, fixtures, String("stall"), name, wasm, 20, 1000, 60, false)
+    let staller = host.find("staller")!
+    host.new_tick()
+    host.bindings.stall_ns = 30000000
+    let long = host.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
+    assert(long.status != none and long.fault == none, "{name}: a 30 ms stall in one call: {long.fault}")
+    host.new_tick()
+    host.bindings.stall_ns = 10000000
+    for i in 0..3 {
+        let short = host.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
+        assert(short.status != none and short.fault == none, "{name}: call {i} of three with 10 ms stalls in a tick: {short.fault}")
+    }
+    host.new_tick()
+    host.bindings.stall_ns = 200000000
+    let held = host.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
+    let f = held.fault else panic("{name}: a 200 ms stall, past the backstop, didn't fault")
+    assert(f.kind == FaultKind.OverBudget or (wasm != none and f.kind == FaultKind.OutOfFuel), "{name}: a 200 ms stall: {f.kind.name()}, {f.message}")
+    host.shutdown()
 }
 
 // A `mob_ai` call by `plugin`, and the verdict its own record takes, as the server's does. The
@@ -788,6 +854,7 @@ fn exercise(dir: String, runtime: String) {
     let easy = tight_and_easy(v, run.copy(), fixtures.copy(), wasm)
     old_logs(v, run.copy(), fixtures.copy(), wasm, easy)
     forced_gates(run.copy(), fixtures.copy(), wasm)
+    held_up(run.copy(), fixtures.copy(), wasm)
     if let lib = wasm {
         mob_ai_calls_stop_where_recorded(run.copy(), fixtures.copy(), lib.copy())
         forced_wasm_calls_end_by_fuel(run, fixtures, lib)

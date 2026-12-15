@@ -1109,9 +1109,11 @@ pub fn event_cancelled(ctx: u64) -> i32 {
 @import_module("calcite_v1", "event_set_field")
 extern "C" fn calcite_v1_event_set_field(ctx: u64, field_ptr: *const u8, field_len: usize, value_ptr: *const u8, value_len: usize) -> i32
 
-/// Changes one of the current event's mutable fields, which later handlers see. Returns `denied` in
-/// an `observe` handler, or for a field that can't be changed any more, such as a `block_break`'s
-/// `drops` once some have spawned.
+/// Changes one of the current event's mutable fields, which later handlers see, and for a plugin
+/// event its firer too. Returns `denied` in an `observe` handler, for a plugin event's read-only
+/// field, or for a field that can't be changed any more, such as a `block_break`'s `drops` once
+/// some have spawned. For a plugin event, returns `not_found` for a field its schema doesn't name
+/// and `bad_argument` for a value whose NBT tag differs from the field's.
 pub fn event_set_field(ctx: u64, field: String, value: List<u8>) -> i32 {
     return unsafe { calcite_v1_event_set_field(ctx, field.as_ptr(), field.len(), value.as_ptr(), value.len()) }
 }
@@ -1120,7 +1122,11 @@ pub fn event_set_field(ctx: u64, field: String, value: List<u8>) -> i32 {
 @import_module("calcite_v1", "event_define")
 extern "C" fn calcite_v1_event_define(ctx: u64, name_ptr: *const u8, name_len: usize, schema_ptr: *const u8, schema_len: usize, out: *u32) -> i32
 
-/// Defines a plugin event other plugins can subscribe to.
+/// Defines a plugin event other plugins can subscribe to. An event keeps its ID across the plugin's
+/// live reloads: a new version that defines it again may add fields, and one that drops a field or
+/// changes a field's type or whether it's mutable isn't reloaded. Returns `bad_argument` for a bad
+/// name or schema, `conflict` for a name the plugin already defined in this load and
+/// `budget_exceeded` past 256 events a plugin defined in this run.
 pub fn event_define(ctx: u64, name: String, schema: List<u8>, out: mut u32) -> i32 {
     var cell: [u32; 1] = [0]
     let status = unsafe { calcite_v1_event_define(ctx, name.as_ptr(), name.len(), schema.as_ptr(), schema.len(), cell.as_mut_ptr()) }
@@ -1132,11 +1138,28 @@ pub fn event_define(ctx: u64, name: String, schema: List<u8>, out: mut u32) -> i
 
 /// The raw import of `event_fire`.
 @import_module("calcite_v1", "event_fire")
-extern "C" fn calcite_v1_event_fire(ctx: u64, event: u32, payload_ptr: *const u8, payload_len: usize) -> i32
+extern "C" fn calcite_v1_event_fire(ctx: u64, event: u32, payload_ptr: *const u8, payload_len: usize, out_ptr: *u8, out_cap: usize) -> i32
 
-/// Fires a plugin event the plugin defined, running its subscribers in this scope.
-pub fn event_fire(ctx: u64, event: u32, payload: List<u8>) -> i32 {
-    return unsafe { calcite_v1_event_fire(ctx, event, payload.as_ptr(), payload.len()) }
+/// Fires a plugin event the plugin defined, running its subscribers in this scope before it
+/// returns, in the order and with the cancelling built-in events have. Each handler runs as a
+/// service call does: capped at the firer's time left, at most 4 calls deep counting service calls
+/// and fires, and kept only if the firer's call succeeds. A handler refused for time, or whose
+/// plugin is in the chain already, is skipped. Returns `denied` for another plugin's event and in a
+/// `mob_ai` call, `on_unload` or a permission provider's call, `not_found` for an unknown one,
+/// `bad_argument` for a payload without exactly the schema's fields, by name, each once and in its
+/// shortest form, or with a raw zero byte in a string, whether or not anyone subscribes, and
+/// `wrong_phase` in `on_load`. The fields' types aren't checked.
+pub fn event_fire(ctx: u64, event: u32, payload: List<u8>, out: mut List<u8>) -> i32 {
+    out.clear()
+    if out.capacity() < 256 {
+        out.reserve(256)
+    }
+    var n = unsafe { calcite_v1_event_fire(ctx, event, payload.as_ptr(), payload.len(), out.as_mut_ptr(), out.capacity()) }
+    if n > 0 and usize.wrap(n) > out.capacity() {
+        out.reserve(usize.wrap(n))
+        n = unsafe { calcite_v1_take_result(ctx, out.as_mut_ptr(), out.capacity()) }
+    }
+    return filled(mut out, n)
 }
 
 /// The raw import of `command_register`.
@@ -2097,6 +2120,22 @@ extern "C" fn calcite_v1_goal_add(ctx: u64, target_ptr: *const u8, target_len: u
 pub fn goal_add(ctx: u64, target: String, selector: u32, priority: i32, flags: u32, every_tick: bool, out: mut u64) -> i32 {
     var cell: [u64; 1] = [0]
     let status = unsafe { calcite_v1_goal_add(ctx, target.as_ptr(), target.len(), selector, priority, flags, wire_bool(every_tick), cell.as_mut_ptr()) }
+    if status >= 0 {
+        out = cell[0]
+    }
+    return status
+}
+
+/// The raw import of `event_lookup`.
+@import_module("calcite_v1", "event_lookup")
+extern "C" fn calcite_v1_event_lookup(ctx: u64, plugin_ptr: *const u8, plugin_len: usize, name_ptr: *const u8, name_len: usize, out: *u32) -> i32
+
+/// Finds another plugin's event by its name, to subscribe to with `event_subscribe`. The plugin
+/// that defines it loads first where the caller depends on it, hard or soft. Returns `not_found`
+/// where that plugin isn't loaded or defines no such event.
+pub fn event_lookup(ctx: u64, plugin: String, name: String, out: mut u32) -> i32 {
+    var cell: [u32; 1] = [0]
+    let status = unsafe { calcite_v1_event_lookup(ctx, plugin.as_ptr(), plugin.len(), name.as_ptr(), name.len(), cell.as_mut_ptr()) }
     if status >= 0 {
         out = cell[0]
     }

@@ -1,0 +1,294 @@
+/// How vanilla clients are shown custom items (CAL-2079). A custom item with a `base` is sent as
+/// that vanilla item, with the components a stack of it has where they differ from the base's,
+/// and its ID in its `custom_data` under `MARKER`, which is how a stack a client sends back is
+/// known again. The server's own stacks, saves and lookups keep the custom item: only what's
+/// written for a client changes, and only for items that have a base.
+module registry.item_views
+
+import nbt.tag.{Tag}
+import registry.codec.{same}
+import registry.registries.{ItemExtensions, ItemView, Registries}
+import resources.identifier.{Identifier}
+
+/// The `custom_data` key a custom item shown as its base is marked with, its whole ID. A
+/// plugin's own `custom_data` can't use it.
+pub const MARKER: str = "calcite:item"
+/// The component the marker is in.
+pub const CUSTOM_DATA: str = "minecraft:custom_data"
+const USE_COOLDOWN: str = "minecraft:use_cooldown"
+const ITEM_NAME: str = "minecraft:item_name"
+const ITEM_MODEL: str = "minecraft:item_model"
+
+/// Whether any custom item is shown as a base, which is when anything written for a client can
+/// change.
+pub fn has_views(r: Registries) -> bool {
+    let ext = r.item_extensions else return false
+    return not ext.value.views.is_empty()
+}
+
+/// How the custom item `item`, a whole ID, is shown, or `none` where it isn't one with a base.
+pub fn view_of(r: Registries, item: String) -> Shared<ItemView>? {
+    let ext = r.item_extensions else return none
+    if ext.value.views.is_empty() {
+        return none
+    }
+    if let v = ext.value.views.find(item) {
+        return some(v.copy())
+    }
+    return none
+}
+
+/// Whether `custom_data`, a `custom_data` component's value, has the marker, which a plugin's
+/// own is refused for.
+pub fn has_marker(custom_data: Tag) -> bool {
+    let Tag.Compound(m) = custom_data else return false
+    return m.contains(MARKER)
+}
+
+// Whether `key`, a whole ID, is a component type a plugin registered, which a vanilla client
+// can't read.
+fn plugin_component(ext: ItemExtensions, key: String) -> bool {
+    return ext.components.contains(key)
+}
+
+/// The components a stack of `item` whose patch is `patch` has as `v` shows it, each by its
+/// whole ID: what the view starts from, the patch's vanilla components set and taken away over
+/// it, the marker in `custom_data`, and a `use_cooldown` without a group given the item's own ID
+/// as its group, so the cooldown the server sends for it is the one the client shows.
+pub fn shown_components(v: ItemView, item: String, patch: List<(String, Tag)>, ext: ItemExtensions) -> JavaHashMap<String, Tag> {
+    var e = v.shown.copy()
+    for (k, value) in patch {
+        let taken = k.starts_with("!")
+        let name = if taken { k[1..].copy() } else { k.copy() }
+        if plugin_component(ext, name.copy()) {
+            continue
+        }
+        if taken {
+            _ = e.remove(name)
+        } else {
+            e.insert(name, value.copy())
+        }
+    }
+    var data = JavaHashMap<String, Tag>()
+    if let Tag.Compound(m) = e.find(CUSTOM_DATA) {
+        data = m.copy()
+    }
+    data.insert(String(MARKER), Tag.Str(item.copy()))
+    e.insert(String(CUSTOM_DATA), Tag.Compound(data))
+    if let taken = e.remove(String(USE_COOLDOWN)) {
+        var cooldown = taken
+        if let Tag.Compound(m) = mut cooldown {
+            if not m.contains("cooldown_group") {
+                m.insert(String("cooldown_group"), Tag.Str(item.copy()))
+            }
+        }
+        e.insert(String(USE_COOLDOWN), cooldown)
+    }
+    return e
+}
+
+/// The patch over `v.base`'s defaults that a stack of `item` whose patch is `patch` is sent
+/// with, as vanilla holds a stack of the base with the same components: each that differs from
+/// the base's, by whole ID, then `!` and each the base has that it doesn't.
+pub fn shown_patch(v: ItemView, item: String, patch: List<(String, Tag)>, ext: ItemExtensions) -> List<(String, Tag)> {
+    if patch.is_empty() {
+        return v.bare.copy()
+    }
+    return patch_over_base(v, item, patch, ext)
+}
+
+// `shown_patch`, worked out.
+fn patch_over_base(v: ItemView, item: String, patch: List<(String, Tag)>, ext: ItemExtensions) -> List<(String, Tag)> {
+    let e = shown_components(v, item, patch, ext)
+    var out = List<(String, Tag)>()
+    for (k, value) in e {
+        if let b = v.base_defaults.find(k.copy()) {
+            if same(b, value) {
+                continue
+            }
+        }
+        out.push((k.copy(), value.copy()))
+    }
+    for (k, _) in v.base_defaults {
+        if not e.contains(k.copy()) {
+            out.push(("!{k}", Tag.Compound(JavaHashMap<String, Tag>())))
+        }
+    }
+    return out
+}
+
+/// The custom item a stack of the vanilla item `item` a client sent, whose patch is `patch`,
+/// was shown as: the ID its marker names, where that item is shown as `item`. `none` for a
+/// vanilla stack, or one whose marker names something else.
+pub fn marked_item(r: Registries, item: String, patch: List<(String, Tag)>) -> String? {
+    if not has_views(r) {
+        return none
+    }
+    for (k, value) in patch {
+        if k != CUSTOM_DATA {
+            continue
+        }
+        let Tag.Compound(m) = value else return none
+        let marker = m.find(MARKER) else return none
+        let Tag.Str(id) = marker else return none
+        let v = view_of(r, id.copy()) else return none
+        if v.value.base != item {
+            return none
+        }
+        return some(id.copy())
+    }
+    return none
+}
+
+/// The patch a stack of the custom item `item` has on the server, from the patch `patch` a
+/// client sent over its base, as `shown_patch` would have sent it: the base's defaults with the
+/// client's patch over them, without the marker or the cooldown group the view gave it, then
+/// without what the view gives every stack of it that the item's own defaults don't have, as
+/// a patch over those defaults. A plugin's components, which the client wasn't sent, aren't
+/// taken away.
+pub fn restored_patch(v: ItemView, item: String, patch: List<(String, Tag)>, ext: ItemExtensions) -> List<(String, Tag)> {
+    var e = v.base_defaults.copy()
+    for (k, value) in patch {
+        if k.starts_with("!") {
+            _ = e.remove(k[1..].copy())
+        } else {
+            e.insert(k.copy(), value.copy())
+        }
+    }
+    if let taken = e.remove(String(CUSTOM_DATA)) {
+        var data = taken
+        var kept = true
+        if let Tag.Compound(m) = mut data {
+            _ = m.remove(String(MARKER))
+            kept = not m.is_empty()
+        }
+        if kept {
+            e.insert(String(CUSTOM_DATA), data)
+        }
+    }
+    if let taken = e.remove(String(USE_COOLDOWN)) {
+        var cooldown = taken
+        if let Tag.Compound(m) = mut cooldown {
+            var own_group = false
+            if let Tag.Str(group) = m.find("cooldown_group") {
+                own_group = group == item
+            }
+            if own_group {
+                _ = m.remove(String("cooldown_group"))
+            }
+        }
+        e.insert(String(USE_COOLDOWN), cooldown)
+    }
+    var defaults = JavaHashMap<String, Tag>()
+    if let Tag.Compound(m) = ext.defaults.find(item.copy()) {
+        defaults = m.copy()
+    }
+    var out = List<(String, Tag)>()
+    for (k, value) in e {
+        if let d = defaults.find(k.copy()) {
+            if same(d, value) {
+                continue
+            }
+        } else if let s = v.shown.find(k.copy()) {
+            if same(s, value) {
+                continue
+            }
+        }
+        out.push((k.copy(), value.copy()))
+    }
+    for (k, _) in defaults {
+        if not e.contains(k.copy()) and not plugin_component(ext, k.copy()) {
+            out.push(("!{k}", Tag.Compound(JavaHashMap<String, Tag>())))
+        }
+    }
+    return out
+}
+
+/// What a custom item without its own `item_name` is called: its translation key,
+/// `item.<namespace>.<path>`, which a pack can give, falling back to its path in title case.
+pub fn default_item_name(item: String) -> Tag {
+    let colon = item.find(":") ?? 0
+    let namespace = if colon == 0 { String("minecraft") } else { item[..colon].copy() }
+    let path = if colon == 0 { item.copy() } else { item[colon + 1..].copy() }
+    var fallback = String()
+    for word in path.replace("/", "_").replace(".", "_").split("_") {
+        if word.is_empty() {
+            continue
+        }
+        if not fallback.is_empty() {
+            fallback.push(' ')
+        }
+        fallback.push_str(word[..1].to_upper_root())
+        fallback.push_str(word[1..])
+    }
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("translate"), Tag.Str("item.{namespace}.{path.replace("/", ".")}"))
+    m.insert(String("fallback"), Tag.Str(fallback))
+    return Tag.Compound(m)
+}
+
+/// The view of a custom item whose own defaults are `item_own`, shown as `base`, whose defaults are
+/// `base_defaults`, where every item shares `shared`.
+pub fn make_view(item: String, base: String, item_own: JavaHashMap<String, Tag>, base_defaults: JavaHashMap<String, Tag>, shared: JavaHashMap<String, Tag>, ext: ItemExtensions) -> ItemView {
+    var shown = shared.copy()
+    for (k, value) in item_own {
+        if not plugin_component(ext, k.copy()) {
+            shown.insert(k.copy(), value.copy())
+        }
+    }
+    if not shown.contains(ITEM_NAME) {
+        shown.insert(String(ITEM_NAME), default_item_name(item.copy()))
+    }
+    if not shown.contains(ITEM_MODEL) {
+        if let model = base_defaults.find(ITEM_MODEL) {
+            shown.insert(String(ITEM_MODEL), model.copy())
+        }
+    }
+    var view = ItemView { base: base.copy(), base_defaults: base_defaults.copy(), shown: shown, creative: not ext.uncreative.contains(item.copy()) }
+    view.bare = patch_over_base(view, item, List<(String, Tag)>(), ext)
+    return view
+}
+
+/// The network ID each custom item shown as a base is sent as where only its ID is, its base's,
+/// by its own: in recipe ingredients, the recipes' item sets and the item tags. Empty where no
+/// item is shown as a base.
+pub fn shown_item_ids(r: Registries) -> Map<i32, i32> {
+    var out = Map<i32, i32>()
+    let ext = r.item_extensions else return out
+    if ext.value.views.is_empty() {
+        return out
+    }
+    let at = r.find_builtin(String("item")) else return out
+    for (item, v) in ext.value.views {
+        let from = parsed(item.copy()) else continue
+        let to = parsed(v.value.base.copy()) else continue
+        let a = r.builtin[at].id(from) else continue
+        let b = r.builtin[at].id(to) else continue
+        out.insert(a, b)
+    }
+    return out
+}
+
+/// `ids`, network IDs of items, each shown as a vanilla client is sent it by `shown`, from
+/// `shown_item_ids`, each once, in the order of the first of each. `ids` as they are where
+/// `shown` is empty.
+pub fn shown_ids(ids: List<i32>, shown: Map<i32, i32>) -> List<i32> {
+    if shown.is_empty() {
+        return ids.copy()
+    }
+    var out = List<i32>()
+    for n in ids {
+        let m = shown.get(n) ?? n
+        if not out.contains(m) {
+            out.push(m)
+        }
+    }
+    return out
+}
+
+fn parsed(id: String) -> Identifier? {
+    return match Identifier.parse(id) {
+        ok(i) => some(i),
+        err(_) => none,
+    }
+}
