@@ -27,7 +27,7 @@ import std.http.websocket.{Message as WsMessage}
 import std.nbt.{Tag, decode_any, encode_any}
 import std.net.{Certificate, Conn, Event, Ip, Net, resolve}
 import std.path
-import std.process.{Command, Stdio, which}
+import std.process.{Command, which}
 import std.thread.{sleep}
 import std.time.{Instant, Timestamp}
 
@@ -596,45 +596,13 @@ fn self_signed() -> (String, Certificate) {
     return (cert.pem(), Certificate.from_pem(cert.pem(), key.pem())!)
 }
 
-// What the system's libcurl, which std.http uses on Linux, makes of `srv`'s certificate, through
-// curl. Without the certificate curl exits 60, CURLE_PEER_FAILED_VERIFICATION: the server's
-// certificate isn't trusted. Given it with --cacert, curl gets the response. So the handshake
-// works and only the trust is missing, which std.http reports as no more than `Tls` (CLX-705).
-fn refused_issuer(srv: mut Server, root_pem: String, dir: String) {
-    if which(String("curl")) == none {
-        println("skipped: no curl, so the refused issuer isn't checked")
-        return
-    }
-    let root = path.join(dir, "https-root.pem")
-    write(root.copy(), root_pem.to_bytes())!
-    let url = "https://127.0.0.1:{srv.port}/secure"
-    for trusted in [false, true] {
-        // -q first, so no ~/.curlrc; and without CURL_CA_BUNDLE, which only curl reads, curl
-        // trusts what libcurl does.
-        var args: List<String> = [String("-q"), String("-sS"), String("--max-time"), String("20")]
-        if trusted {
-            args.push(String("--cacert"))
-            args.push(root.copy())
-        }
-        args.push(url.copy())
-        var child = Command.new(String("curl")).args(args).env_remove(String("CURL_CA_BUNDLE")).stdout(Stdio.Pipe).stderr(Stdio.Pipe).timeout(30000).spawn()!
-        while child.try_wait() == none {
-            if let got = srv.next(20) {
-                srv.respond(got, Response.text(String("secure")))
-            }
-        }
-        let out = child.wait()
-        if trusted {
-            check(out.status.success() and out.text() == "secure", "curl with the certificate: {out.status}: {out.error_text()}")
-        } else {
-            check(out.status.code == some(60), "curl without the certificate: {out.status}: {out.error_text()}")
-        }
-    }
-}
-
 fn recorded_and_replayed(dir: String) {
     let plugins = path.join(dir.copy(), "plugins")
     var r = Runner { io: AsyncIo.new(plugins.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
+    // HTTPS requests trust `root_pem`, `served`'s certificate, in place of the system's roots.
+    let (root_pem, served) = self_signed()
+    let (_, stranger) = self_signed()
+    r.io.set_trust_for_test([root_pem])
 
     // Files: written whole, appended, read, listed, removed, and read once gone.
     r.live(Act.File(FILE_OP_WRITE, String("notes/a.txt"), "hello".to_bytes()))
@@ -798,13 +766,10 @@ fn recorded_and_replayed(dir: String) {
     r.until(1, "file while WebSocket closes")
     check(unsafe { Instant.now() }.nanos_since(start) < 3000000000 and r.seen[r.seen.len() - 1].contains("cb 22: \{ok:1b"), "file completed without waiting for close: {r.seen}")
 
-    // HTTPS to a local server whose certificate is self-signed, which the system doesn't trust.
-    // The request fails in the TLS handshake, the server never gets it, and the failure is
-    // recorded as any result is. std.http calls every TLS failure `Tls`, so on Linux curl, on the
-    // system's libcurl, shows the issuer is what's refused (`refused_issuer`). Elsewhere, WinHTTP's
-    // or URLSession's reason doesn't reach Calx either, so only the TLS failure is checked.
-    let (root_pem, served) = self_signed()
-    var tls_srv = Server.listen_https(0, served)!
+    // HTTPS to a local server whose certificate is self-signed and isn't the trusted one. The
+    // request fails in the TLS handshake, the server never gets it, and the failure is recorded as
+    // any result is. std.http calls every TLS failure `Tls`, so only that is checked.
+    var tls_srv = Server.listen_https(0, stranger)!
     tls_srv.log = false
     let https_op = r.ops.len()
     r.live(Act.Http(request("GET", "https://127.0.0.1:{tls_srv.port}/secure", [], [])))
@@ -825,10 +790,21 @@ fn recorded_and_replayed(dir: String) {
         }
     }
     check(https.contains("ok:0b") and https.contains("the TLS handshake failed"), "the HTTPS request failed in the TLS handshake: {r.seen}")
-    if os() == "linux" {
-        refused_issuer(mut tls_srv, root_pem, dir.copy())
-    }
     tls_srv.shutdown(1000)
+
+    // HTTPS to a local server whose certificate is the trusted one: it gets the request, and the
+    // response is recorded as any is.
+    var trusted_srv = Server.listen_https(0, served)!
+    trusted_srv.log = false
+    let trusted_op = r.ops.len()
+    r.live(Act.Http(request("GET", "https://127.0.0.1:{trusted_srv.port}/secure", [], [])))
+    let asked = trusted_srv.next(10000) ?? panic("the trusted server got no request")
+    check(asked.method == "GET" and asked.path == "/secure", String("the HTTPS request as sent"))
+    trusted_srv.respond(asked, Response.text(String("secure")))
+    r.until(1, "the HTTPS response")
+    let reply = r.seen[r.seen.len() - 1].copy()
+    check(reply.starts_with("op {trusted_op} cb 11: ") and reply.contains("status:200") and reply.contains("body:[B;115B,101B,99B,117B,114B,101B]"), "the HTTPS response: {r.seen}")
+    trusted_srv.shutdown(1000)
     ws_srv.shutdown(1000)
     r.io.stop()
     srv.shutdown(1000)
