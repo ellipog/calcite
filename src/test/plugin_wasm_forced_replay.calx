@@ -1,0 +1,179 @@
+/// A recording made with a bundle's native library replays with its `plugin.wasm` named in
+/// `wasm-plugins` (CAL-2091). A replay runs the plugins' calls again, and only their async I/O and
+/// what the clock decided of them come from the log, so one source built both ways says and sends
+/// the same, with every verdict the recording kept used.
+module test.plugin_wasm_forced_replay
+
+import plugin.bundle.{native_ext, target}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.network.{Network}
+import std.env.{os, variable}
+import std.fs.{current_dir, make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, which}
+import std.zip.{Writer}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server_on, stopped}
+
+// Each tick from a player's join, tells them the tick and logs it.
+const TELLER: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, Player, RegionCtx}
+import calcite.attrs.{on, plugin, task}
+import calcite.kit.{Event, TaskOn, Text, schedule, tell}
+import std.bytes
+
+@plugin(id: "teller")
+pub struct Teller {
+    start: Start
+    each: Each
+}
+
+@on("player_join")
+pub fn start(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else fail AbiError { code: -1 }
+    var captures = List<u8>()
+    bytes.put_u64_le(mut captures, p.raw)
+    _ = try schedule(ctx, TaskOn.Player(p), 1, 1, Each.callback(), captures)
+}
+
+@task
+pub fn each(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let tick = try ctx.server_tick()
+    try tell(ctx, Player { raw: bytes.u64_le(captures, 0) }, Text.plain("tick {tick}"))
+    try ctx.log(LOG_LEVEL_INFO, "told {tick}")
+}
+"#
+
+// How many ticks each run has once Alex has joined.
+const TICKS: usize = 40
+
+fn check(okay: bool, detail: String) {
+    if not okay { panic(detail) }
+}
+
+// The teller built natively and as WASM in `dir`, packed in one bundle.
+fn bundle(dir: String, calx: String) -> List<u8> {
+    let src = join(dir, "teller")
+    make_dir_all(src.copy())!
+    let sdk = join(current_dir()!, "plugins/sdk").replace("\\", "/")
+    write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"teller\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n")!
+    write_text(join(src.copy(), "teller.calx"), String(TELLER))!
+    let lib = "teller.{native_ext()}"
+    let wasm_args: List<String> = ["build", "--target", "wasm32", "teller.calx", "-o", "plugin.wasm"]
+    let native_args: List<String> = ["build", "--plugin", "teller.calx", "-o", lib.copy()]
+    for args in [wasm_args, native_args] {
+        // Instrument the host, not the plugin's builds.
+        let built = Command.new(calx.copy()).args(args).dir(src.copy()).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).timeout(600000).output()!
+        check(built.status.success(), "{built.text()}{built.error_text()}")
+    }
+    var zip = Writer.new()
+    zip.add("plugin.toml", "id = \"teller\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"events\"]\n".to_bytes())
+    zip.add("plugin.wasm", read(join(src.copy(), "plugin.wasm"))!)
+    zip.add("native/{target()}.{native_ext()}", read(join(src, lib))!)
+    return zip.finish()
+}
+
+// The teller, trusted, in a folder of its own, `name` in `dir`: on its native library, or on
+// its `plugin.wasm` where `wasm-plugins` names it.
+fn host(dir: String, name: str, packed: List<u8>, library: String, forced: bool, replays: bool) -> PluginHost {
+    let home = join(dir, String(name))
+    var s = Settings {
+        dir: join(home.copy(), "plugins"), cache: join(home.copy(), "cache"), reports: join(home.copy(), "reports"), universe: join(home, "universe"),
+        terrain_inputs: true, replays: replays,
+    }
+    make_dir_all(s.dir.copy())!
+    write(join(s.dir.copy(), "teller.calcite"), packed)!
+    // No tick comes near it, however slow the machine.
+    s.budgets.tick_ms = 20000
+    s.trusted = ["teller"]
+    s.wasm = some(WasmConfig { library: some(library.copy()) })
+    if forced { s.wasm_only = ["teller"] }
+    var h = PluginHost.start(s, [])
+    for n in h.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{name}: {id}: {why(problem, Locale.En)}") }
+    }
+    let runtime = if forced { "wasm" } else { "native" }
+    check(h.load_order == [String("teller")] and h.plugins[0].runtime == runtime, "{name}: the teller didn't load on {runtime}: {h.load_order}")
+    return h
+}
+
+// The teller's log lines since the host started, and whether every verdict the recording kept
+// was used, where it's a replay.
+fn told(server: mut Network) -> (List<String>, u64, usize) {
+    var lines = List<String>()
+    var unmatched = (0u64, 0usize)
+    if let d = mut server.driver {
+        for n in d.host.take_notices() {
+            if let Notice.Log(from, _, text) = n { lines.push("{from}: {text}") }
+        }
+        unmatched = d.host.clocks_unmatched()
+    }
+    let (missing, left) = unmatched
+    return (lines, missing, left)
+}
+
+fn recorded(v: Vanilla, dir: String, packed: List<u8>, library: String) -> (List<String>, List<u8>) {
+    let net = Net.new()!
+    var server = open_server_on(v, Link.record(net), join(dir.copy(), "world-native"), true)
+    server.install_plugins(host(dir, "native", packed, library, false, false))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join("Alex")
+    for _ in 0..TICKS { rig.tick() }
+    let (lines, _, _) = told(mut rig.server)
+    _ = rig.server.take_logs()
+    let log = rig.server.take_log()
+    stopped(mut rig)
+    return (lines, log)
+}
+
+// The Wasmtime library, none where there's none here to use outside CI.
+fn wasmtime() -> String? {
+    var notes = List<String>()
+    return match locate(none, true, join(current_dir()!, "cache"), mut notes) {
+        ok(path) => some(path),
+        err(_) => {
+            if variable("CI") != none { panic("missing Wasmtime") }
+            none
+        },
+    }
+}
+
+pub fn main() {
+    let given = variable("CALX") ?? String("")
+    let calx = if given.is_empty() { which("calx") } else { some(given) }
+    if calx == none or which("wasm-ld") == none {
+        println("no calx or wasm-ld, skipping the replay of a native recording on WASM")
+        println("ok")
+        return
+    }
+    let library = wasmtime() else {
+        println("no Wasmtime sidecar, skipping the replay of a native recording on WASM")
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let packed = bundle(dir.copy(), calx!)
+    let v = load_vanilla_data()
+    let (lines, log) = recorded(v, dir.copy(), packed.copy(), library.copy())
+    check(lines.len() >= TICKS / 2, "the teller told little natively: {lines}")
+
+    var server = open_server_on(v, Link.replay(log)!, join(dir.copy(), "world-wasm"), true, false)
+    server.install_plugins(host(dir.copy(), "wasm", packed, library, true, true))
+    let report = server.replay_all()
+    check(report.same(), "the native recording replayed on WASM differs: {report.to_string()}")
+    let (back, missing, left) = told(mut server)
+    check(missing == 0 and left == 0, "{missing} verdicts the recording didn't have, {left} it had left")
+    check(back == lines, "the teller's lines on WASM differ:\n{back}\nnot\n{lines}")
+    println("{report.to_string()}")
+    // Native libraries stay mapped till the process ends, which on Windows keeps their files.
+    if let err(e) = remove_dir_all(dir) {
+        if os() != "windows" { panic("{e}") }
+    }
+    println("ok")
+}

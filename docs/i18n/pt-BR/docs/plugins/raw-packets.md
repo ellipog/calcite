@@ -1,11 +1,11 @@
 ---
 title: Pacotes brutos e clientes com mods
-description: Como ler e substituir o handshake, canais de payload personalizado, tarefas de configuração e o remapeamento de registros para clientes com mods.
+description: Como interceptar os pacotes que um cliente envia, canais de payload personalizado, tarefas de configuração e o remapeamento de registros para clientes com mods.
 ---
 
 # Pacotes brutos e clientes com mods
 
-Estas chamadas trabalham na conexão de um cliente antes do tick e fora dele: o handshake, os payloads personalizados, as tarefas de configuração que rodam antes de um jogador entrar e os IDs que um cliente recebe. Ports para o servidor de mods de cliente as usam para detectar um mod, verificar sua versão e sincronizar seus registros. As chamadas de pacotes brutos nomeiam os pacotes pelo número deles em uma versão de protocolo, então um plugin que as usa fica preso a essa versão. Sem nada registrado, a rede se comporta exatamente como a do vanilla.
+Estas chamadas trabalham na conexão de um cliente antes do tick e fora dele: os pacotes que o cliente envia, os payloads personalizados, as tarefas de configuração que rodam antes de um jogador entrar e os IDs que um cliente recebe. Ports para o servidor de mods de cliente as usam para detectar um mod, verificar sua versão e sincronizar seus registros. As chamadas de pacotes brutos nomeiam os pacotes pelo número deles em uma versão de protocolo, então um plugin que as usa fica preso a essa versão. Sem nada registrado, a rede se comporta exatamente como a do vanilla.
 
 ## Exemplo {#example}
 
@@ -64,7 +64,7 @@ O plugin solicita `modded_clients` em `plugin.toml`, que o operador concede em `
 
 ## O escopo net {#the-net-scope}
 
-As chamadas de handshake, de tarefa de configuração e de payload personalizado rodam no escopo net, com um `NetCtx`, na thread de rede enquanto ela trata a conexão. Elas ficam fora de todas as regiões: uma chamada cuja referência não lista o escopo net, como qualquer chamada de mundo, entidade ou inventário, falha com `wrong_scope`. As buscas de jogadores funcionam, sobre os jogadores online no início do tick.
+As chamadas de pacote, de tarefa de configuração e de payload personalizado rodam no escopo net, com um `NetCtx`, na thread de rede enquanto ela trata a conexão. Elas ficam fora de todas as regiões: uma chamada cuja referência não lista o escopo net, como qualquer chamada de mundo, entidade ou inventário, falha com `wrong_scope`. As buscas de jogadores funcionam, sobre os jogadores online no início do tick.
 
 Em uma chamada net, o handle `Connection { raw: 0x0900000000000000 }` nomeia a conexão a que a chamada se refere. O próprio handle ativo dela também funciona. Qualquer outra conexão falha com `stale_handle`.
 
@@ -93,18 +93,29 @@ O host verifica essa lista no carregamento: um plugin cuja lista não inclui 778
 
 ## Interceptar pacotes {#intercepting-packets}
 
-`packet_intercept(state, direction, packet, priority)` se inscreve, no carregamento, em um tipo de pacote em um estado de protocolo e uma direção. Por enquanto só o handshake funciona: `PROTOCOL_STATE_HANDSHAKE`, `DIRECTION_SERVERBOUND` e o pacote 0, cujo ID é o mesmo em todas as versões. Qualquer outro pacote falha com `unsupported`.
+`packet_intercept(state, direction, packet, priority)` se inscreve, no carregamento, em um tipo de pacote que o cliente envia, em um estado de protocolo: o handshake (`PROTOCOL_STATE_HANDSHAKE` e o pacote 0, cujo ID é o mesmo em todas as versões), ou um pacote para o servidor no status, na configuração ou no jogo, pelo ID dele nesta versão do protocolo. O login, onde ficam os pacotes da autenticação, e os pacotes para o cliente falham com `unsupported`. Alguns pacotes continuam sendo do Calcite:
 
-Cada handshake vai para toda interceptação como uma chamada `CALL_KIND_PACKET` no escopo net, cujo alvo é a inscrição. Elas rodam por prioridade e depois na ordem de carregamento dos plugins, e cada uma vê o handshake como a anterior o deixou. Em seguida, o Calcite lê o resultado e divide o nome do host nos bytes NUL, onde clientes Forge e NeoForge acrescentam marcadores como `FML3`. O encaminhamento moderno do Velocity vem depois, no login, e estas chamadas não mexem nele.
+| Pacotes | Interceptá-los |
+| --- | --- |
+| `finish_configuration` da configuração e `configuration_acknowledged` do jogo | Falha com `denied`. Eles levam o cliente a outro estado, o que muda como o resto do que ele envia é lido. |
+| `keep_alive` e `pong` na configuração e no jogo, e `ping_request` no status e no jogo | Só funciona em `PRIORITY_OBSERVE`, e falha com `denied` em qualquer outra prioridade. O servidor mede a conexão por eles. |
+
+Cada pacote vai para toda interceptação do tipo dele como uma chamada `CALL_KIND_PACKET` no escopo net, cujo alvo é a inscrição. As chamadas rodam na thread de rede, na ordem em que o cliente enviou os pacotes, antes de o Calcite ler o pacote, e na mesma ordem não importa quantos workers de região o servidor tenha. Elas rodam por prioridade e depois na ordem de carregamento dos plugins, e cada uma vê o pacote como a anterior o deixou. Um cancelamento descarta o pacote: o Calcite nunca o lê, e nenhuma interceptação seguinte o vê. Uma interceptação em `PRIORITY_OBSERVE` vê o pacote, mas não pode mudá-lo. O que uma chamada envia sai quando ela retorna, antes de o Calcite responder ao pacote.
+
+Uma substituição precisa ser lida como exatamente um pacote do tipo dela, como o Calcite o lê. Uma que não é lida assim é ignorada, o pacote segue como estava, e o log do servidor registra isso na primeira vez que cada interceptação faz isso. Um pacote do jogo que o Calcite ainda não lê aceita qualquer corpo.
+
+Para o handshake, o Calcite depois divide o nome do host nos bytes NUL, onde clientes Forge e NeoForge acrescentam marcadores como `FML3`. O encaminhamento moderno do Velocity vem depois, no login, e estas chamadas não mexem nele.
+
+As interceptações usam o orçamento para clientes do plugin, como toda chamada net. O tempo delas conta para o que o cliente delas pode levar no tick, então uma interceptação lenta faz os pacotes seguintes desse cliente esperarem por um tick posterior, ainda na ordem em que ele os enviou, e não afeta os pacotes dos outros clientes.
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
-| `packet_intercept(state, direction, packet, priority)` | Inscreve-se em um tipo de pacote, no carregamento. Retorna a inscrição. | `unsupported` para qualquer pacote que não seja o handshake. `bad_argument` para uma prioridade além de `PRIORITY_OBSERVE`. `wrong_phase` depois do carregamento. |
-| `handshake_read()` | O corpo do handshake, sem o comprimento e o ID: a versão do protocolo, o nome do host, a porta e a intenção, como o cliente os escreveu ou a última interceptação os deixou. | `wrong_phase` fora de uma chamada de pacote. |
-| `handshake_replace(data)` | Substitui o corpo do handshake, como faz o encaminhamento de um proxy. Um corpo que não pode ser lido como exatamente um handshake é ignorado, assim como qualquer substituição em `PRIORITY_OBSERVE`. | `wrong_phase` fora de uma chamada de pacote. `budget_exceeded` quando as alterações na fila da chamada passam de 8 MiB. |
-| `packet_read()` | O corpo do pacote interceptado. Para o handshake, é o que `handshake_read` dá. | `wrong_phase` fora de uma chamada de pacote. |
-| `packet_replace(data)` | Substitui o corpo do pacote interceptado. Para o handshake, é `handshake_replace`. | Como `handshake_replace`. |
-| `packet_cancel()` | Descarta o pacote interceptado. | `unsupported`. |
+| `packet_intercept(state, direction, packet, priority)` | Inscreve-se em um tipo de pacote, no carregamento. Retorna a inscrição. | `unsupported` para o login e os pacotes para o cliente. `bad_argument` para um estado ou uma direção que não existe, um ID além dos pacotes para o servidor do estado, ou uma prioridade além de `PRIORITY_OBSERVE`. `denied` para os pacotes acima. `wrong_phase` depois do carregamento. |
+| `handshake_read()` | O corpo do handshake, sem o comprimento e o ID: a versão do protocolo, o nome do host, a porta e a intenção, como o cliente os escreveu ou a última interceptação os deixou. | `wrong_phase` fora de uma chamada de pacote do handshake. |
+| `handshake_replace(data)` | Substitui o corpo do handshake, como faz o encaminhamento de um proxy. Um corpo que não pode ser lido como exatamente um handshake é ignorado, assim como qualquer substituição em `PRIORITY_OBSERVE`. | `wrong_phase` fora de uma chamada de pacote do handshake. `budget_exceeded` quando as alterações na fila da chamada passam de 8 MiB. |
+| `packet_read()` | O corpo do pacote interceptado, sem o comprimento e o ID, como o cliente o escreveu ou a última interceptação o deixou. | `wrong_phase` fora de uma chamada de pacote. |
+| `packet_replace(data)` | Substitui o corpo do pacote interceptado. Um corpo que não pode ser lido como exatamente um pacote do tipo dele é ignorado, assim como qualquer substituição em `PRIORITY_OBSERVE`. | `wrong_phase` fora de uma chamada de pacote. `budget_exceeded` quando as alterações na fila da chamada passam de 8 MiB. |
+| `packet_cancel()` | Descarta o pacote interceptado. É ignorada em `PRIORITY_OBSERVE`. | `wrong_phase` fora de uma chamada de pacote. `denied` para o handshake. |
 | `packet_send(connection, state, packet, data)` | Envia um pacote que o plugin montou: veja [Enviar pacotes](#sending-packets). | Veja abaixo. |
 
 ## Enviar pacotes {#sending-packets}
@@ -158,7 +169,5 @@ Um cliente cujos mods adicionam entradas de registro pode numerá-las de forma d
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | Remapeia os IDs de rede de um registro para uma conexão. Funciona em qualquer chamada net, menos em uma chamada de pacote. | `bad_argument` para um registro desconhecido, um comprimento que não é múltiplo de 8, um ID do servidor listado duas vezes, dois IDs do servidor mapeados para um mesmo ID do cliente, um ID do cliente fora do intervalo, ou um registro definido por dados cujos pares não trocam IDs apenas entre si. Para blocos, também `bad_argument` para um ID que não é um bloco, um bloco que não seja ar mapeado para ar (0), ou um bloco mapeado sobre outro com um número diferente de estados, a menos que os blocos troquem IDs em um ciclo. `wrong_phase` em uma chamada de pacote. `stale_handle` para outra conexão. |
-
-Ainda não estão no host: `packet_cancel`. Ela retorna `unsupported`.
 
 Referência (em inglês): [net](../../../../../docs/plugins/api/net.md).

@@ -25,7 +25,7 @@ pub struct Lamp {
     pub lit: bool = false
 }
 
-@item("lamps:lamp")
+@item("lamps:lamp", base: "minecraft:redstone_lamp")
 pub struct LampItem {
     pub block: String = "lamps:lamp"
 }
@@ -34,7 +34,7 @@ pub struct LampItem {
 | アトリビュート | 登録するもの |
 | --- | --- |
 | `@block(id, template:)` | `template`（既定は `minecraft:stone`）と同じように動作するブロック。各フィールドがそのプロパティになります：`bool` の値は `false` と `true`、整数の値はその型に収まる `@range(min, max)` から、`String` の値は小文字、数字、`_` で書いた `@values("a", "b")` から取ります。各フィールドの既定値はリテラルで、それらがデフォルトのステートになります。1 つのブロックのステートは最大 65,536 個です。 |
-| `@item(id)` | フィールドとその既定値を定義のキーとするアイテム：`max_stack`（`i32`）、`components`（コンパウンドの SNBT を書いた `String`。例：`#"{'minecraft:rarity': 'rare'}"#`）、`block`（`String`）。ほかの名前や型のフィールド、または 1 から 99 の範囲外の `max_stack` や ID ではない `block` のようにサーバーが受け付けない値があると、ビルドに失敗します。 |
+| `@item(id, base:)` | フィールドとその既定値を定義のキーとするアイテム：`max_stack`（`i32`）、`components`（コンパウンドの SNBT を書いた `String`。例：`#"{'minecraft:rarity': 'rare'}"#`）、`block` と `base`（`String`）、`creative`（`bool`）。`base` はフィールドの代わりに引数でも指定できます。ほかの名前や型のフィールド、または 1 から 99 の範囲外の `max_stack` や ID ではない `block` や `base` のようにサーバーが受け付けない値があると、ビルドに失敗します。 |
 | `@entity(id)` | 同じようにして作るエンティティの種類。キーは `width`、`height`、`eye_height`（`f32`）、`category`（`String`）、`tracking_range`、`update_interval`（`i32`）、`fire_immune`、`summonable`（`bool`）、`data`（スロットのコンパウンドのリストの SNBT を書いた `String`）、`callbacks`（`List<String>`）。`data` のスロットの `codec` と、その `default` が合っているかどうかは、サーバーがプラグインを読み込むときに確かめます。 |
 
 ブロックの `hardness` や一部のステートでの明るさなど、フィールドでは指定できないキーは、専用のパーツで `registry_register` と `block_states_register` を使って登録します。同じランプを、点灯時にレベル 12 の明るさで光るようにしたものです：
@@ -56,7 +56,7 @@ impl Part for Content {
     fn part_load(ctx: GlobalCtx) ! AbiError {
         let lamp = try ctx.registry_register(REGISTRY_BLOCK, String("lamp"), try nbt(#"{template: "minecraft:redstone_lamp", hardness: 0.3f, item: "lamps:lamp"}"#))
         _ = try ctx.block_states_register(lamp, try nbt(#"{properties: {lit: ["false", "true"]}, states: [{when: {lit: "true"}, light: 12}]}"#))
-        _ = try ctx.registry_register(REGISTRY_ITEM, String("lamp"), try nbt(#"{block: "lamps:lamp"}"#))
+        _ = try ctx.registry_register(REGISTRY_ITEM, String("lamp"), try nbt(#"{block: "lamps:lamp", base: "minecraft:redstone_lamp"}"#))
     }
 }
 
@@ -80,7 +80,7 @@ grant = ["registries"]
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `registry_register(registry, name, definition)` | `REGISTRY_*` のレジストリにエントリを追加し、そのハンドルを返します。`name` はプラグインの名前空間（プラグインの ID）に入ります：`lamp` と `lamps:lamp` は同じです。`definition` は下のキーからなる NBT コンパウンドです。 | `registries` がなければ `missing_capability`。読み込み後は `wrong_phase`。レジストリでないレジストリ、ID でないか別の名前空間にある名前、または NBT コンパウンドでないか読み取れない定義は `bad_argument`。使用済みの名前は `conflict`。呼び出しに対して大きすぎる定義は `budget_exceeded`。 |
+| `registry_register(registry, name, definition)` | `REGISTRY_*` のレジストリにエントリを追加し、そのハンドルを返します。`name` はプラグインの名前空間（プラグインの ID）に入ります：`lamp` と `lamps:lamp` は同じです。`definition` は下のキーからなる NBT コンパウンドです。 | `registries` がなければ `missing_capability`。読み込み後は `wrong_phase`。レジストリでないレジストリ、ID でないか別の名前空間にある名前、NBT コンパウンドでないか読み取れない定義、または `modded_clients` がないときの `base` のないアイテムは `bad_argument`。使用済みの名前は `conflict`。呼び出しに対して大きすぎる定義は `budget_exceeded`。 |
 | `block_states_register(block, properties)` | カスタムブロックにステートを与え、最初のステートの ID を返します。残りのステートは混合基数の順で続きます。プロパティは名前順で、最後のプロパティが最も速く変わります。 | `missing_capability`。読み込み後、ステートがすでに与えられたブロック、または次のブロックが登録された後は `wrong_phase`。カスタムブロックでないハンドルは `bad_handle`。ほかのプラグインのブロックは `denied`。読み取れないプロパティは `bad_argument`。`budget_exceeded`。 |
 
 `properties` は次の要素からなるコンパウンドです：各プロパティの値のリストである `properties`、既定のステートの値である `default`、コンパウンドのリストである `states`。`states` の各コンパウンドは、一致するプロパティの値である `when` と、それらのステートが独自に持つ明るさ、形状、信号のブロックキーを持ちます。ブロックは 65,536 個までステートを持てます。ブロックのステートは、同じキーで定義の中に書くこともできます。次のブロックが登録される前に与えてください：何も与えられなかったブロックのステートは 1 つです。
@@ -92,7 +92,7 @@ grant = ["registries"]
 | レジストリ | 定義のキー |
 | --- | --- |
 | `REGISTRY_BLOCK` | `template`（動作を受け継ぐバニラのブロック、既定値 `minecraft:stone`）、`hardness`、`resistance`、`sound`、`light` と `opacity`（0 から 15）、`collision` と `outline`（ブロックの 16 分の 1 単位の箱 `[x0, y0, z0, x1, y1, z1]` のリスト）、`weak`、`strong`、`conductor`（レッドストーン信号）、`replaceable`、`random_ticks`、`block_entity`、`item`、およびステート。 |
-| `REGISTRY_ITEM` | `max_stack`（1 から 99、既定値 64）、`components`（スタックが別の指定をしない限りすべてのスタックが持つデータコンポーネント）、`block`（設置するブロック）。 |
+| `REGISTRY_ITEM` | `max_stack`（1 から 99、既定値 64）、`components`（スタックが別の指定をしない限りすべてのスタックが持つデータコンポーネント）、`block`（設置するブロック）、`base`（バニラのクライアントに代わりに見せるバニラのアイテム）、`creative`（クリエイティブのプレイヤーが作れるかどうか、既定値 true）。 |
 | `REGISTRY_DATA_COMPONENT_TYPE` | `codec`、`persistent`、`synced`。 |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`（置かれうるブロック）、`ticks`、`sync`（変更をチャンクのプレイヤーに送るかどうか）。 |
 | `REGISTRY_ENTITY_TYPE` | `width` と `height`（どちらも有限で 0 以上。バニラの `marker` のように 0×0 も可）、`eye_height`、`category`、`tracking_range`（チャンク単位）と `update_interval`（ティック単位）、`fire_immune`、`summonable`、`data`（独自の同期データスロット）。 |
@@ -110,6 +110,16 @@ grant = ["registries"]
 
 バイオーム、ディメンションの種類、エンチャント、ダメージの種類は同期されるレジストリです：サーバーは各クライアントのコンフィグレーション中にそれらを送り、カスタムエントリは送る内容に追加されます。
 
-ほかのレジストリは送られません。クライアントはそれらのエントリを自身の Mod から知っており、サーバーはカスタムのブロック、アイテム、エンティティを数値 ID で送るため、同じエントリを追加する Mod のないクライアントはそれを表示できません。ホストは、バニラのクライアントにカスタムのものの代わりにバニラのブロック、アイテム、エンティティを見せることはしません。例外はコマンドツリーで、カスタムの引数の種類の代わりにその `fallback` を指定します。Mod がエントリに異なる番号を付けている Mod 入りクライアントには、その接続用のリマップを通してクライアント自身の ID が送られます。これは[生のパケットと Mod 入りクライアント](raw-packets.md)で説明しています。
+ほかのレジストリは送られません。クライアントはそれらのエントリを自身の Mod から知っており、サーバーはカスタムのブロックやエンティティを数値 ID で送るため、同じエントリを追加する Mod のないクライアントはそれを表示できません。例外は `base` を持つアイテム（下記）と、コマンドツリーです。コマンドツリーはカスタムの引数の種類の代わりにその `fallback` を指定します。Mod がエントリに異なる番号を付けている Mod 入りクライアントには、その接続用のリマップを通してクライアント自身の ID が送られます。これは[生のパケットと Mod 入りクライアント](raw-packets.md)で説明しています。
+
+### バニラのクライアントでのアイテム {#items-on-vanilla-clients}
+
+アイテムの `base` は空気以外のバニラのアイテムで、すべてのクライアントにはそのアイテムのスタックがベースのスタックとして送られます：ベースのコンポーネントの上にアイテム自身のコンポーネントを重ね、`custom_data` の `"calcite:item"` にアイテムの ID を入れたものです。そのためスタックはアイテムの名前、スタック数、その他のコンポーネントを持ち、見た目はベースのものになります。自身の `item_name` を持たないアイテムの名前は翻訳キー `item.<namespace>.<path>` で、リソースパックがこれを与えられます。与えられなければ、各単語の先頭を大文字にしたパスになります：`lamps:lamp` は `Lamp` です。レシピ、レシピ本、`repairable` のようにアイテムを並べるコンポーネントでは、アイテムを示すところでベースを示します。アイテムタグにはそのアイテムは含まれず、統計も送られません。
+
+サーバーは、プラグインが `modded_clients` 権限を持たない限り `base` のないアイテムを拒否します。そのアイテムを追加する Mod を持つクライアントしか表示できないからです。
+
+クリエイティブモードでは、バニラと同じく `custom_data` はクライアントが書けるものです。そのためクリエイティブのプレイヤーは、ベースのスタックにマーカーを付けて任意のカスタムアイテムのスタックを作れます。サーバーはそれをカスタムアイテムに戻しますが、クライアントに送られないプラグイン自身のコンポーネントは付きません。`creative` が false（既定値 true）のアイテムはこの方法では作れません。サーバーはそれが入るクリエイティブのスロット操作を無視し、クリエイティブではそのアイテムやそれを含むスタックを動かすことも消すこともできません：クライアントにはそのスロットが送り直されます。
+
+`custom_data` の `"calcite:item"` はサーバーのものです：`registry_register` はコンポーネントでこれを設定するアイテムの定義を拒否し、`item_make` はこれを設定するコンポーネントを拒否します。
 
 リファレンス（英語）：[レジストリ](../../../../../docs/plugins/api/registry.md)。

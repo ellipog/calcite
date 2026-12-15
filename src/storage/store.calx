@@ -30,11 +30,15 @@
 /// - An instance's calls hold no key twice and a delete is a call of its own, so whichever way a
 ///   batch with a repeated key would be taken, it isn't asked.
 /// - One world and dimension has one store open at a time, `StoreOwners`.
+/// - A world's stores name it by its folder, unless it's a provider world, whose stores name its
+///   `WorldId` (CAL-1890).
 module storage.store
 
 import nbt.tag.{Tag}
-import server.i18n.{Locale, StoreEvent, StoreLine}
+import server.i18n.{Locale, StoreEvent, StoreLine, log_store_name, log_store_open_again, log_store_world_copy}
 import server.log.{Entry, Look}
+import std.bytes.{hex}
+import std.crypto.{random_bytes}
 import std.thread.{Task, set_name as thread_name}
 import storage.region.{Compression, External, ReadError, Stored, encode, unpack}
 import storage.regions.{ChunkRead, RegionStorage, unpack_root}
@@ -82,10 +86,11 @@ const ALL_KINDS: u8 = 7
 // Why a call failed whose instance thread has ended.
 const GONE: str = "the store's thread is gone"
 
-/// Which world and dimension a store is: their names, saved with the world, never a runtime
-/// handle, so two worlds or two dimensions with the same coordinates never share a key.
+/// Which world and dimension a store is: their names, never a runtime handle, so two worlds or two
+/// dimensions with the same coordinates never share a key.
 pub struct StoreId {
-    /// The world's name, its level's.
+    /// The world's name: a provider world's ID, as its pin record keeps it, or else its folder's
+    /// name, its level's, which a copy of the world in another folder doesn't share (CAL-1890).
     pub world: String
     /// The dimension's ID, such as `minecraft:the_nether`.
     pub dimension: String
@@ -100,6 +105,43 @@ impl StoreId {
     /// A key no other world and dimension has.
     pub fn key(self) -> String {
         return "{self.world.len()}:{self.world}{self.dimension}"
+    }
+}
+
+/// How many hex digits a `WorldId` is written in.
+pub const WORLD_ID_DIGITS: usize = 32
+
+/// A provider world's ID: 16 bytes from the system's secure random source, written as 32
+/// lowercase hex digits, as a rescue attempt's ID is. It's minted when the world first selects a
+/// storage provider and kept in its pin record (`storage.pin`), and the world's stores name it as
+/// their world, so its provider keys the world's records by it, not by a folder name another world
+/// may have. An Anvil world has none (CAL-1890).
+pub struct WorldId {
+    text: String
+}
+
+impl WorldId {
+    /// A new ID.
+    pub fn mint() -> WorldId {
+        return WorldId { text: hex(random_bytes(WORLD_ID_DIGITS / 2)) }
+    }
+
+    /// The ID `text` writes, or none where it's anything but 32 lowercase hex digits.
+    pub fn parse(text: String) -> WorldId? {
+        if text.len() != WORLD_ID_DIGITS {
+            return none
+        }
+        for b in text.to_bytes() {
+            if not ((b >= b'0' and b <= b'9') or (b >= b'a' and b <= b'f')) {
+                return none
+            }
+        }
+        return some(WorldId { text: text.copy() })
+    }
+
+    /// Its 32 digits.
+    pub fn to_string(self) -> String {
+        return self.text.copy()
     }
 }
 
@@ -178,6 +220,8 @@ struct Request {
 /// The thread a world and dimension's instance lives on.
 struct StoreService {
     id: StoreId
+    // The key `StoreOwners` holds it open by, which it tells of each kind's release with.
+    owner: String
     instance: InstanceBox
     asks: Receiver<Request>
     released: Sender<Released>
@@ -222,7 +266,7 @@ impl Task for StoreService {
                 // Told before it's answered, so the kind's owner, once `close` returns, finds it
                 // released.
                 if (held & kind.bit()) == 0 {
-                    released.send(Released { key: self.id.key(), kind: kind })
+                    released.send(Released { key: self.owner.copy(), kind: kind })
                 }
                 reply.send(Answer.Done(why))
                 if held == 0 {
@@ -735,6 +779,21 @@ impl DimensionStores {
         }
     }
 
+    /// Whether its records are kept in an instance rather than in Anvil's region files, as every
+    /// kind's are kept the same way, asked before any is taken (CAL-1867).
+    pub fn in_instance(self) -> bool {
+        if let s = self.chunk {
+            return not s.is_anvil()
+        }
+        if let s = self.entities {
+            return not s.is_anvil()
+        }
+        if let s = self.poi {
+            return not s.is_anvil()
+        }
+        return false
+    }
+
     /// Drains each store no IO thread took, as a hot restart's seal and a stop have the threads
     /// drain theirs, so an instance the dimension's kinds share is flushed and closed with the
     /// rest rather than held open by a kind nothing uses: each that failed, with why and whether
@@ -756,13 +815,46 @@ fn drain_held(store: mut RecordStore?, kind: RecordKind, failed: mut List<(Recor
     }
 }
 
-/// Which worlds' and dimensions' stores are open, so each has one at a time: one opened again
-/// before each of its kinds' stores is closed is refused.
+/// Which worlds' and dimensions' stores are open, by the world's folder, so each has one at a time:
+/// one opened again before each of its kinds' stores is closed is refused. And which provider
+/// worlds' IDs are, so a copy of one, opened in another folder while it's open, is refused too:
+/// its provider keys their records by the ID they share, so the two would write the same records
+/// (CAL-1890). Only the stores opened through this one are seen, which is why the server makes one
+/// and opens every world's stores through it. A provider whose records another process or machine
+/// may open as well holds its own lock.
 pub struct StoreOwners {
-    // By `StoreId.key`, the kinds whose stores aren't closed yet.
+    // By the folder's and dimension's key, `StoreId.key` of the folder's name, the kinds whose
+    // stores aren't closed yet.
     open: Map<String, u8> = Map<String, u8>()
+    // By the same key, a provider world's ID and folder.
+    pinned: Map<String, Pinned> = Map<String, Pinned>()
     released: Receiver<Released>
     to_released: Sender<Released>
+}
+
+// A provider world's stores held open: its ID and its folder.
+struct Pinned {
+    id: String
+    folder: String
+}
+
+/// Why `StoreOwners.open_pinned` didn't open a provider world's stores (CAL-1890).
+pub enum Refused {
+    /// The folder's stores of the dimension are open already: the folder and the dimension.
+    Open(String, String)
+    /// The world's ID is open already for the world in another folder, so this one is a copy of
+    /// that one: the ID, this world's folder and the other's.
+    Copy(String, String, String)
+}
+
+impl Refused {
+    /// Its words in `loc`.
+    pub fn words(self, loc: Locale) -> String {
+        return match self {
+            Refused.Open(folder, dimension) => log_store_open_again(loc, log_store_name(loc, dimension.copy(), folder.copy())),
+            Refused.Copy(id, folder, other) => log_store_world_copy(loc, folder.copy(), id.copy(), other.copy()),
+        }
+    }
 }
 
 impl StoreOwners {
@@ -792,12 +884,39 @@ impl StoreOwners {
     }
 
     /// Opens `id`'s stores kept by `instance`, on a thread of its own, or says why it can't. The
-    /// instance opens with the first call made of it.
+    /// instance opens with the first call made of it. `id` names the world by its folder: a
+    /// tool's or a test's, or a world with no pin record.
     pub fn open_instance<T: StorageInstance + Send>(mut self, id: StoreId, instance: own T) -> DimensionStores ! String {
         try self.claim(id)
+        return self.spawn(id.key(), id, instance)
+    }
+
+    /// Opens the `dimension` stores of the provider world in `folder`, its ID `world`, kept by
+    /// `instance`, on a thread of its own, or says why it can't: the folder's are open already,
+    /// or `world` is open for a world in another folder, of which this one is a copy. Its stores
+    /// name `world` as their world, which the instance opens with, and are held open by the
+    /// folder, as an Anvil world's are (CAL-1890).
+    pub fn open_pinned<T: StorageInstance + Send>(mut self, folder: String, world: WorldId, dimension: String, instance: own T) -> DimensionStores ! Refused {
+        self.settle()
+        let key = StoreId { world: folder.copy(), dimension: dimension.copy() }.key()
+        if self.open.contains(key) {
+            fail Refused.Open(folder.copy(), dimension.copy())
+        }
+        for (_, p) in self.pinned {
+            if p.id == world.text and p.folder != folder {
+                fail Refused.Copy(world.to_string(), folder.copy(), p.folder.copy())
+            }
+        }
+        self.open.insert(key.copy(), ALL_KINDS)
+        self.pinned.insert(key.copy(), Pinned { id: world.to_string(), folder: folder.copy() })
+        return self.spawn(key, StoreId { world: world.to_string(), dimension: dimension.copy() }, instance)
+    }
+
+    // `id`'s stores kept by `instance`, on a thread of its own, held open by `owner`.
+    fn spawn<T: StorageInstance + Send>(self, owner: own String, id: StoreId, instance: own T) -> DimensionStores {
         let asks = Receiver<Request>()
         let to = asks.sender()
-        _ = unsafe { Thread.spawn(StoreService { id: id.copy(), instance: InstanceBox { inner: instance }, asks: asks, released: self.to_released.copy() }) }
+        _ = unsafe { Thread.spawn(StoreService { id: id.copy(), owner: owner, instance: InstanceBox { inner: instance }, asks: asks, released: self.to_released.copy() }) }
         var stores = DimensionStores { chunk: none, entities: none, poi: none }
         for kind in kinds() {
             // The service tells of each kind's release itself, after it's let go of the instance.
@@ -825,6 +944,7 @@ impl StoreOwners {
             let left = self.open[r.key] & (ALL_KINDS ^ r.kind.bit())
             if left == 0 {
                 _ = self.open.remove(r.key)
+                _ = self.pinned.remove(r.key)
             } else {
                 self.open.insert(r.key.copy(), left)
             }

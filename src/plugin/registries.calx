@@ -23,12 +23,16 @@
 module plugin.registries
 
 import chat.component.{Component}
+import nbt.snbt.{parse as parse_snbt}
 import nbt.tag.{Accounter, Tag, read_any}
 import plugin.abi_v1.{STATUS_BUDGET_EXCEEDED}
 import plugin.abi_v1.{AbiHandle, HANDLE_REGISTRY_ENTRY, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DENSITY_FUNCTION, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_GAME_EVENT, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_POTION, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, REGISTRY_STRUCTURE, REGISTRY_VILLAGER_PROFESSION, REGISTRY_ATTRIBUTE, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
 import protocol.play.{ClientboundBlockEntityData, ClientboundOpenScreen}
 import plugin.value_codec.{Codec, ComponentDef, str_key}
 import protocol.wire.{MAX_STRING, Writer}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.components.{bind_item_views}
+import registry.item_views.{CUSTOM_DATA, MARKER, has_marker}
 import registry.registries.{ItemExtensions, Registries}
 import resources.identifier.{Identifier}
 import world.biome_palette.{BIOME_MAX_BITS, ceil_log2}
@@ -106,11 +110,15 @@ pub struct StateSettings {
 }
 
 /// A custom item: `max_stack`, from 1 to 99 (default 64), `components`, the components every
-/// stack of it has unless it says otherwise, and `block`, the block it places.
+/// stack of it has unless it says otherwise, `block`, the block it places, `base`, the vanilla
+/// item a vanilla client is shown in its place, and `creative`, whether a creative client's stack
+/// can make it (default true).
 pub struct ItemDef {
     pub max_stack: i32 = 64
     pub components: Tag? = none
     pub block: String? = none
+    pub base: String? = none
+    pub creative: bool = true
 }
 
 /// A custom block entity type: `blocks`, the blocks it can be at; `ticks`, whether it ticks; and
@@ -486,7 +494,7 @@ impl PluginRegistries {
         }
         var r = vanilla.value.copy()
         try self.install_items(mut r)
-        return Shared(r)
+        return Shared(try bind_item_views(r))
     }
 
     pub fn has_synced(self) -> bool {
@@ -551,6 +559,12 @@ impl PluginRegistries {
                         }
                         defaults.insert(String("minecraft:max_stack_size"), Tag.Int(item.max_stack))
                         ext.defaults.insert(e.name.copy(), Tag.Compound(defaults))
+                        if let base = item.base {
+                            ext.bases.insert(e.name.copy(), base.copy())
+                            if not item.creative {
+                                ext.uncreative.push(e.name.copy())
+                            }
+                        }
                     },
                     Def.Component(part) => {
                         ext.components.insert(e.name.copy(), part.copy())
@@ -688,7 +702,10 @@ impl PluginRegistries {
         return self.register_budgeted(plugin, namespace, registry, name, definition, mut left)
     }
 
-    pub fn register_budgeted(mut self, plugin: u32, namespace: String, registry: u32, name: String, definition: List<u8>, left: mut usize) -> (i32, AbiHandle) {
+    /// Registers `name` in `registry` for `plugin`, within the budget `left`. An item with no `base`
+    /// is refused unless `modded`, a plugin with the `modded_clients` capability: a vanilla client
+    /// can't be shown it.
+    pub fn register_budgeted(mut self, plugin: u32, namespace: String, registry: u32, name: String, definition: List<u8>, left: mut usize, modded: bool = true) -> (i32, AbiHandle) {
         if self.frozen {
             self.late += 1
             return self.failed(STATUS_WRONG_PHASE, String("custom entries are added while plugins load"))
@@ -718,6 +735,11 @@ impl PluginRegistries {
         var def = match read_def(registry, tag) {
             ok(d) => d,
             err(e) => return self.failed(STATUS_BAD_ARGUMENT, "{key}'s definition: {e}"),
+        }
+        if let Def.Item(i) = def {
+            if i.base == none and not modded {
+                return self.failed(STATUS_BAD_ARGUMENT, "{key} has no base, the vanilla item a vanilla client is shown in its place, which only a plugin with modded_clients can leave out")
+            }
         }
         // Entry is 472 bytes on 64-bit Calx. Allow four slots (initial capacity,
         // then doubling), the name index and both copies of the qualified key.
@@ -1193,7 +1215,7 @@ fn typed_bytes(def: Def) -> usize {
     match def {
         Def.Block(b) => return text_bytes(b.template) + optional_bytes(b.sound) + optional_bytes(b.block_entity) + optional_bytes(b.item) + nested_bytes(b.base),
         Def.Item(i) => {
-            var bytes = optional_bytes(i.block)
+            var bytes = optional_bytes(i.block) + optional_bytes(i.base)
             if let components = i.components { bytes += tag_bytes(components) }
             return bytes
         },
@@ -1224,7 +1246,7 @@ fn typed_bytes(def: Def) -> usize {
 /// The keys `read_def` reads in an item's definition. The SDK's `@item` takes exactly these as
 /// fields. test.plugin_sdk_content checks both that list and `read_def`'s item branch against it,
 /// so a key read here and missing there fails that test.
-pub const ITEM_KEYS: [str; 3] = ["max_stack", "components", "block"]
+pub const ITEM_KEYS: [str; 5] = ["max_stack", "components", "block", "base", "creative"]
 
 /// The keys `read_def` reads in an entity type's definition, which the SDK's `@entity` takes as
 /// fields, checked against both as `ITEM_KEYS` is.
@@ -1260,10 +1282,49 @@ fn read_def(registry: u32, tag: Tag) -> Def ! String {
             fail "max_stack {i.max_stack} isn't from 1 to 99"
         }
         if m.contains("components") {
-            let Tag.Compound(_) = m["components"] else fail "components isn't a compound"
-            i.components = some(m["components"].copy())
+            let Tag.Compound(given) = m["components"] else fail "components isn't a compound"
+            // Each by its whole ID, as every lookup of an item's defaults is.
+            var whole = JavaHashMap<String, Tag>()
+            for (k, value) in given {
+                let name = match Identifier.parse(k.copy()) {
+                    ok(id) => id.to_string(),
+                    err(_) => k.copy(),
+                }
+                if whole.contains(name.copy()) {
+                    fail "component {name} is given twice"
+                }
+                // custom_data can also be given as SNBT, which is kept as the compound it reads as,
+                // as its codec reads a stack's: an item's defaults aren't read by the codec.
+                var kept = value.copy()
+                if name == CUSTOM_DATA {
+                    if let Tag.Str(text) = value {
+                        let read = match parse_snbt(text.copy()) {
+                            ok(t) => t,
+                            err(_) => fail "custom_data isn't SNBT for a compound",
+                        }
+                        let Tag.Compound(_) = read else fail "custom_data isn't SNBT for a compound"
+                        kept = read
+                    }
+                }
+                whole.insert(name, kept)
+            }
+            i.components = some(Tag.Compound(whole))
         }
         i.block = try opt_id(m, "block")
+        i.base = try opt_id(m, "base")
+        if let base = i.base {
+            if not vanilla_item(base) {
+                fail "base {base} isn't a vanilla item other than air"
+            }
+        }
+        i.creative = try bool_or(m, "creative", i.creative)
+        if let Tag.Compound(components) = i.components {
+            if let data = components.find(CUSTOM_DATA) {
+                if has_marker(data) {
+                    fail "custom_data can't have the key {MARKER}, which marks a stack a vanilla client is shown"
+                }
+            }
+        }
         return Def.Item(i)
     } else if registry == REGISTRY_DATA_COMPONENT_TYPE {
         var c = ComponentDef { codec: Codec.Nbt }
@@ -1829,4 +1890,14 @@ fn state_facts(template: u32, s: StateSettings, block_entity: bool) -> ExtraStat
         weak: s.weak.copy(),
         strong: s.strong.copy(),
     }
+}
+
+// Whether `id`, a whole ID, is a vanilla item other than air, which a custom item can be shown
+// as.
+fn vanilla_item(id: String) -> bool {
+    if not id.starts_with("minecraft:") or id == "minecraft:air" {
+        return false
+    }
+    let at = builtin_names().position(|n| n == "item") else return false
+    return builtin_entries(at).contains(id[10..].copy())
 }
