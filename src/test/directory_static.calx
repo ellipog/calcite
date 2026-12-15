@@ -1,0 +1,469 @@
+module test.directory_static
+
+// A static plugin directory signed by `keys.calx sign-index` from a folder of bundles (CAL-2152),
+// with throwaway development keys, served by a file server on this machine standing in for a
+// static host. `update --plugins` checks it under `plugin-directory-id` and
+// `plugin-directory-root-keys`, and a plugin is taken from it, checked against its index. Each
+// run numbers its index above the last, a release stays listed until it's withdrawn, and nothing
+// served names the account the tool publishes as. A run a server would refuse the output of, or
+// that can't publish every bundle, writes nothing.
+
+import directory.key_lists.{KEYS_DAYS_DEFAULT, signed_list}
+import directory.keys.{DEV_DIRECTORY, DEV_ONLINE_ID, DEV_ROOT_ID, dev_keys}
+import directory.static_index.{StaticIndex, StaticRun, publisher, sign_static}
+import java.properties.{Properties}
+import plugin.directory_client.{Source, check_directory, fetch_release}
+import plugin.directory_index.{Directory}
+import plugin.directory_sign.{TrustedKey}
+import plugin.directory_store.{ReleasePin}
+import server.config.{CalciteConfig}
+import server.i18n.{Locale, updater_no_target_archive, updater_plugins_checked}
+import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup, plugin_state_beside}
+import std.bytes.{from_hex, hex}
+import std.crypto.{Ed25519Key}
+import std.env.{os}
+import std.fs.{glob, is_file, make_dir, read, read_text, remove_dir_all, remove_file, set_mode, temp_dir, write}
+import std.hash.{sha256}
+import std.http.server.{Response, Server}
+import std.thread.{Task, sleep}
+import std.time.{Timestamp}
+import test.support.directory_uploads.{upload}
+
+const NOW: i64 = 1797206400
+const DAY: i64 = 86400
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// A file server on this machine for the folder `root`, as a static host serves it. It logs each
+// path asked for.
+struct Files {
+    root: String
+    ready: Sender<u16>
+    stop: Receiver<bool>
+    log: Sender<String>
+}
+
+impl Task for Files {
+    fn run(own self) {
+        var task = self
+        var server = Server.listen(0)!
+        server.log = false
+        task.ready.send(server.port)
+        loop {
+            if task.stop.next() != none {
+                break
+            }
+            if let req = server.next(20) {
+                task.log.send(req.path.copy())
+                let path = "{task.root}{req.path}"
+                if req.method == "GET" and not req.path.contains("..") and is_file(path.copy()) {
+                    server.respond(req, Response.new(200, String("application/octet-stream"), read(path)!))
+                } else {
+                    server.respond(req, Response.error(404))
+                }
+            }
+        }
+        server.shutdown(1000)
+    }
+}
+
+struct Host {
+    thread: Thread
+    stop: Sender<bool>
+    log: Receiver<String>
+    base: String
+}
+
+fn host(root: String) -> Host {
+    var ready = Receiver<u16>()
+    let stop = Receiver<bool>()
+    let stop_end = stop.sender()
+    let log = Receiver<String>()
+    let thread = unsafe { Thread.spawn(Files { root: root.copy(), ready: ready.sender(), stop: stop, log: log.sender() }) }
+    let port = ready.wait() ?? panic("the file server didn't start")
+    return Host { thread: thread, stop: stop_end, log: log, base: "http://127.0.0.1:{port}/" }
+}
+
+// The paths asked for since the last call.
+fn asked(h: mut Host) -> List<String> {
+    var paths = List<String>()
+    while let p = h.log.next() {
+        paths.push(p)
+    }
+    return paths
+}
+
+fn finish(h: own Host) {
+    var done = h
+    done.stop.send(true)
+    done.thread.join()
+}
+
+fn source(h: Host) -> Source {
+    return match Source.new(h.base.copy()) {
+        ok(s) => s,
+        err(p) => panic("source: {p.describe()}"),
+    }
+}
+
+// The updater's lines, until `n` have come or `polls` waits of 10 ms have passed.
+fn lines(up: mut Updater, n: usize, polls: u32) -> List<String> {
+    var out = List<String>()
+    var waited: u32 = 0
+    while out.len() < n and waited < polls {
+        while let ev = up.next_event() {
+            match ev {
+                UpdateEvent.Log(_, msg) => out.push(msg),
+                _ => {},
+            }
+        }
+        if out.len() < n {
+            unsafe { sleep(10000000) }
+            waited += 1
+        }
+    }
+    return out
+}
+
+// An updater with the plugin directory the calcite.properties text `properties` picks, as the server
+// starts it, that can't download a build for this machine, so a checked directory goes on to say
+// so and nothing is downloaded.
+fn config_updater(state: String, properties: String) -> Updater {
+    let config = match Properties.parse(properties) {
+        ok(p) => CalciteConfig.from(p),
+        err(e) => panic("properties: {e}"),
+    }
+    let setup = UpdaterSetup {
+        manifest_url: String("http://127.0.0.1:1/api/releases.json"),
+        release_base: String("http://127.0.0.1:1/releases/download"),
+        exe_path: "{state}/calcite",
+        world_dir: "{state}/world",
+        backups_dir: "{state}/backups",
+        auto_update: String("off"),
+        auto_upgrade: false,
+        initial_delay_ms: 600000,
+        check_interval_ms: 600000,
+        current_version: String("26.4"),
+        current_commit: String("0000000old"),
+        current_tag: String("nightly-2026-12-10"),
+        target: String(),
+        locale: Locale.En,
+        plugin_state_dir: plugin_state_beside("{state}/world"),
+    }
+    return Updater.start_with(setup.with_plugin_directory(config.plugin_directory()))
+}
+
+// What `update --plugins` says with the calcite.properties text `properties`.
+fn update_plugins(state: String, properties: String) -> List<String> {
+    var up = config_updater(state, properties)
+    up.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: true, force: false })
+    let said = lines(mut up, 2, 1000)
+    up.stop()
+    return said
+}
+
+// The folders a test signs with: the development keys, the bundles, the state and the output.
+struct Folders {
+    base: String
+    keys: String
+    bundles: String
+    state: String
+    out: String
+}
+
+fn folders() -> Folders {
+    let base = temp_dir()!
+    let f = Folders { base: base.copy(), keys: "{base}/keys", bundles: "{base}/bundles", state: "{base}/state", out: "{base}/out" }
+    make_dir(f.bundles.copy())!
+    make_dir(f.out.copy())!
+    return f
+}
+
+// A run with the development keys in `f`, signing at `now`.
+fn run_at(f: Folders, now: i64) -> StaticRun {
+    return StaticRun {
+        online: "{f.keys}/online.pem",
+        online_id: String(DEV_ONLINE_ID),
+        keys: "{f.keys}/keys.json",
+        directory: String(DEV_DIRECTORY),
+        bundles: f.bundles.copy(),
+        state: f.state.copy(),
+        out: f.out.copy(),
+        days: 7,
+        withdraw: List<String>(),
+        now: now,
+    }
+}
+
+fn signed(run: StaticRun) -> StaticIndex {
+    return match sign_static(run) {
+        ok(m) => m,
+        err(e) => panic("sign-index: {e}"),
+    }
+}
+
+// Why `run` was refused, or "signed".
+fn refused(run: StaticRun) -> String {
+    return match sign_static(run) {
+        ok(_) => String("signed"),
+        err(e) => e,
+    }
+}
+
+// Puts `bytes` in the bundles folder as `name`, and gives their SHA-256.
+fn put_bundle(f: Folders, name: str, bytes: List<u8>) -> String {
+    write("{f.bundles}/{name}", bytes.copy())!
+    return hex(sha256(bytes))
+}
+
+fn file_text(file: String) -> String {
+    return read_text(file.copy())! ?? panic("{file} isn't UTF-8")
+}
+
+// What the output folder serves: each file under it, by path, with its bytes.
+fn served_files(out: String) -> List<(String, List<u8>)> {
+    var files: List<(String, List<u8>)> = []
+    for path in glob("{out}/**")! {
+        if is_file(path.copy()) {
+            files.push((path.copy(), read(path)!))
+        }
+    }
+    return files
+}
+
+// Whether `bytes` hold `part` anywhere.
+fn holds(bytes: List<u8>, part: List<u8>) -> bool {
+    if part.len() > bytes.len() {
+        return false
+    }
+    for start in 0..bytes.len() - part.len() + 1 {
+        if bytes[start..start + part.len()] == part {
+            return true
+        }
+    }
+    return false
+}
+
+// The development directory as calcite.properties names it: its ID and root key.
+fn settings(base: String, root_public: String) -> String {
+    return "plugin-directory-url={base}\nplugin-directory-id={DEV_DIRECTORY}\nplugin-directory-root-keys={DEV_ROOT_ID} {root_public}\n"
+}
+
+// The development directory as a client trusts it.
+fn trusted(root_public: String) -> Directory {
+    let public = match from_hex(root_public.copy()) {
+        some(b) => b,
+        none => panic("root key {root_public}"),
+    }
+    return Directory { id: String(DEV_DIRECTORY), roots: [TrustedKey { key_id: String(DEV_ROOT_ID), public: public, not_after: none }] }
+}
+
+// Built, served and taken: `update --plugins` checks each index the tool signs, and a plugin is
+// taken from it. The updater reads the real clock, so the tool signs at it.
+fn served() {
+    let real = unsafe { Timestamp.now() }.unix_ms / 1000
+    let f = folders()
+    let dev = dev_keys(f.keys.copy(), real)!
+    let homes_bytes = upload("homes", "1.0.0", "first")
+    let homes = put_bundle(f, "homes-1.0.0.calcite", homes_bytes.copy())
+    let lanterns = put_bundle(f, "lanterns-1.0.0.calcite", upload("lanterns", "1.0.0", "first"))
+
+    let first = signed(run_at(f, real))
+    check(first.sequence == 1 and first.listed == 2 and first.withdrawn == 0, "the first index: {first.sequence}, {first.listed}, {first.withdrawn}")
+    check(first.expires == real + 7 * DAY, "good for 7 days: {first.expires}")
+    check(first.lines == ["published homes 1.0.0 ({homes})", "published lanterns 1.0.0 ({lanterns})"], "published: {first.lines}")
+    check(file_text("{f.out}/keys.json") == file_text("{f.keys}/keys.json"), "the key list as the root signed it")
+    let paths = served_files(f.out.copy()).map(|p| p.0.copy())
+    check(paths == ["{f.out}/blobs/{homes}.calcite", "{f.out}/blobs/{lanterns}.calcite", "{f.out}/index.json", "{f.out}/keys.json"], "the files served: {paths}")
+    check(read("{f.out}/blobs/{homes}.calcite")! == homes_bytes, "the bundle as it was built")
+
+    // The account the tool publishes as is in its own catalog only.
+    let account = publisher().account
+    for (path, bytes) in served_files(f.out.copy()) {
+        check(not holds(bytes, account.to_bytes()), "{path} names the publisher")
+    }
+
+    var h = host(f.out.copy())
+    let updates = temp_dir()!
+    let checked = update_plugins(updates.copy(), settings(h.base.copy(), dev.root_public.copy()))
+    check(checked == [updater_plugins_checked(Locale.En, String(DEV_DIRECTORY), 1, 2), updater_no_target_archive(Locale.En, false)], "update --plugins: {checked}")
+    check(asked(mut h) == [String("/keys.json"), String("/index.json")], "the two documents")
+
+    // A plugin is taken from it by its SHA-256, checked against the index.
+    let client = temp_dir()!
+    let index = check_directory(client.copy(), trusted(dev.root_public.copy()), source(h), real, 0)!
+    let release = index.install_candidate(String("homes"), ReleasePin.Latest) ?? panic("no release of homes")
+    check(release.version == "1.0.0" and release.sha256 == homes, "homes {release.version}")
+    let taken = fetch_release(source(h), index, release)!
+    check(taken.into_bytes() == homes_bytes, "the bundle as it was built")
+    let fetched = asked(mut h)
+    check(fetched == [String("/keys.json"), String("/index.json"), "/blobs/{homes}.calcite"], "the documents, then the bundle by its SHA-256: {fetched}")
+
+    // The next run publishes a new release under the next index.
+    let next_bytes = upload("homes", "1.1.0", "second")
+    let next = put_bundle(f, "homes-1.1.0.calcite", next_bytes.copy())
+    let second = signed(run_at(f, real))
+    check(second.sequence == 2 and second.listed == 3 and second.lines == ["published homes 1.1.0 ({next})"], "the second index: {second.sequence}, {second.listed}, {second.lines}")
+    let again = update_plugins(updates.copy(), settings(h.base.copy(), dev.root_public.copy()))
+    check(again == [updater_plugins_checked(Locale.En, String(DEV_DIRECTORY), 2, 3), updater_no_target_archive(Locale.En, false)], "update --plugins again: {again}")
+    let newer = check_directory(client.copy(), trusted(dev.root_public.copy()), source(h), real, 0)!
+    let latest = newer.install_candidate(String("homes"), ReleasePin.Latest) ?? panic("no release of homes")
+    check(latest.version == "1.1.0" and latest.sha256 == next, "the newest homes: {latest.version}")
+    check(fetch_release(source(h), newer, latest)!.into_bytes() == next_bytes, "the new bundle")
+    _ = asked(mut h)
+
+    // A bundle leaving the folder withdraws nothing: its release stays listed.
+    remove_file("{f.bundles}/homes-1.0.0.calcite")!
+    let third = signed(run_at(f, real))
+    check(third.sequence == 3 and third.listed == 3 and third.lines.is_empty(), "the third index: {third.sequence}, {third.listed}, {third.lines}")
+    check(is_file("{f.out}/blobs/{homes}.calcite"), "still served")
+
+    // `--withdraw` withdraws it for good: it's listed as withdrawn and its bundle isn't served.
+    var pull = run_at(f, real)
+    pull.withdraw = [homes.copy()]
+    let fourth = signed(pull)
+    check(fourth.sequence == 4 and fourth.listed == 2 and fourth.withdrawn == 1, "the fourth index: {fourth.sequence}, {fourth.listed}, {fourth.withdrawn}")
+    check(fourth.lines == ["withdrew homes 1.0.0 ({homes})"], "withdrawn: {fourth.lines}")
+    check(not is_file("{f.out}/blobs/{homes}.calcite"), "its bundle isn't served")
+    let pulled = check_directory(client.copy(), trusted(dev.root_public.copy()), source(h), real, 0)!
+    check(pulled.sequence == 4 and pulled.releases.len() == 2 and pulled.withdrawn.len() == 1 and pulled.withdrawn[0].sha256 == homes, "the client sees it withdrawn")
+
+    // Its bundle back in the folder doesn't bring it back, and withdrawing it again changes nothing.
+    _ = put_bundle(f, "homes-1.0.0.calcite", homes_bytes.copy())
+    var twice = run_at(f, real)
+    twice.withdraw = [homes.copy()]
+    let fifth = signed(twice)
+    check(fifth.lines == ["homes 1.0.0 ({homes}) was withdrawn already", "{f.bundles}/homes-1.0.0.calcite: homes 1.0.0 is withdrawn, so it isn't listed"], "again: {fifth.lines}")
+    check(fifth.sequence == 5 and fifth.listed == 2 and fifth.withdrawn == 1 and not is_file("{f.out}/blobs/{homes}.calcite"), "still withdrawn")
+    let last = update_plugins(updates.copy(), settings(h.base.copy(), dev.root_public.copy()))
+    check(last == [updater_plugins_checked(Locale.En, String(DEV_DIRECTORY), 5, 2), updater_no_target_archive(Locale.En, false)], "update --plugins last: {last}")
+
+    finish(h)
+    remove_dir_all(client)!
+    remove_dir_all(updates)!
+    remove_dir_all(f.base)!
+}
+
+// The key in `file`.
+fn key_in(file: String) -> Ed25519Key {
+    return Ed25519Key.from_pem(file_text(file.copy())) ?? panic("{file} isn't a key")
+}
+
+// A key list the development root signs, naming the development online key until `until`, in
+// a file in `f.base` named `name`.
+fn list_file(f: Folders, name: str, sequence: i64, issued: i64, floor: i64, until: i64) -> String {
+    let online = key_in("{f.keys}/online.pem")
+    let listed = [TrustedKey { key_id: String(DEV_ONLINE_ID), public: online.public_key().bytes(), not_after: some(until) }].to_list()
+    let list = match signed_list(key_in("{f.keys}/root.pem"), String(DEV_ROOT_ID), String(DEV_DIRECTORY), sequence, issued, KEYS_DAYS_DEFAULT, floor, listed) {
+        ok(t) => t,
+        err(e) => panic("key list: {e}"),
+    }
+    let file = "{f.base}/{name}"
+    write(file.copy(), list.to_bytes())!
+    return file
+}
+
+// Each refusal leaves the output folder as it was.
+fn refusals() {
+    let f = folders()
+    let dev = dev_keys(f.keys.copy(), NOW)!
+    _ = put_bundle(f, "homes-1.0.0.calcite", upload("homes", "1.0.0", "first"))
+    check(signed(run_at(f, NOW)).sequence == 1, "the first index")
+    let was = served_files(f.out.copy())
+
+    for days in [0i64, 8] {
+        var r = run_at(f, NOW)
+        r.days = days
+        check(refused(r) == "an index is good for 1 to 7 days, not {days}", "{days} days")
+    }
+    // The state folder is never served, as the output folder or inside it.
+    let served_state = "the state folder is the output folder or inside it, so its catalog would be served"
+    var same = run_at(f, NOW)
+    same.out = "{f.state}/"
+    check(refused(same) == served_state, "the state folder as the output")
+    var inside = run_at(f, NOW)
+    inside.out = "{f.base}/keys/.."
+    check(refused(inside) == served_state, "the state folder inside the output")
+    var nowhere = run_at(f, NOW)
+    nowhere.bundles = "{f.base}/none"
+    check(refused(nowhere) == "{f.base}/none isn't a folder", "no bundles folder")
+
+    // The online key is loaded as the service loads it: refused once the key list says it stops,
+    // and outside Windows from a file others can read.
+    check(refused(run_at(f, dev.online_until)) == "the key list says `{DEV_ONLINE_ID}` stopped signing at {dev.online_until}", "an online key past its end")
+    if os() != "windows" {
+        let open = "{f.base}/open.pem"
+        write(open.copy(), read("{f.keys}/online.pem")!)!
+        set_mode(open.copy(), 0o644)!
+        var r = run_at(f, NOW)
+        r.online = open.copy()
+        let said = refused(r)
+        check(said.contains("chmod 600"), "a key file others can read: {said}")
+    }
+
+    // A bundle inspection refuses, and other bytes under a release version already published,
+    // stop the run.
+    let junk = "{f.bundles}/junk.calcite"
+    write(junk.copy(), String("not a bundle").to_bytes())!
+    let said_junk = refused(run_at(f, NOW))
+    check(said_junk.starts_with("{junk}: "), "not a bundle: {said_junk}")
+    remove_file(junk)!
+    let other = "{f.bundles}/homes-other.calcite"
+    write(other.copy(), upload("homes", "1.0.0", "other bytes"))!
+    let said_other = refused(run_at(f, NOW))
+    check(said_other.starts_with("{other}: "), "other bytes under 1.0.0: {said_other}")
+    remove_file(other)!
+
+    // `--withdraw` takes the SHA-256 of a release the state folder has.
+    var bad = run_at(f, NOW)
+    bad.withdraw = [String("ABC")]
+    check(refused(bad) == "--withdraw ABC isn't a SHA-256 as 64 lowercase hex digits", "not a SHA-256")
+    let stranger = hex(sha256(String("no release").to_bytes()))
+    var unknown = run_at(f, NOW)
+    unknown.withdraw = [stranger.copy()]
+    check(refused(unknown) == "--withdraw {stranger}: {f.state} has no release with that SHA-256", "no such release")
+    check(served_files(f.out.copy()) == was, "nothing written")
+
+    // A key list the root signs later, with an index floor above every index signed before, is
+    // served with the next index, which is numbered from the floor.
+    let floored = list_file(f, "keys-2.json", 2, NOW, 10, dev.online_until)
+    var r2 = run_at(f, NOW)
+    r2.keys = floored.copy()
+    check(signed(r2).sequence == 10, "the index takes the floor")
+    check(file_text("{f.out}/keys.json") == file_text(floored.copy()), "the new key list is served")
+    let floor_was = served_files(f.out.copy())
+
+    // An older key list, another with the same number, and one with a lower floor are refused.
+    check(refused(run_at(f, NOW)) == "the key list is number 1, below 2 in {f.out}/keys.json, which servers that took it won't go back from", "an older key list")
+    var twin = run_at(f, NOW)
+    twin.keys = list_file(f, "keys-2b.json", 2, NOW + 1, 10, dev.online_until)
+    check(refused(twin) == "the key list is number 2, as {f.out}/keys.json is, with other contents, which servers that took that one refuse", "another list 2")
+    var lower = run_at(f, NOW)
+    lower.keys = list_file(f, "keys-3.json", 3, NOW, 5, dev.online_until)
+    check(refused(lower) == "the key list's index floor is 5, below 10 in {f.out}/keys.json", "a lower floor")
+
+    // A new state folder numbers its index from 1, or the floor, and a server that took index 10
+    // won't go back: refused. A key list with a floor above 10 lets it go on.
+    var fresh = run_at(f, NOW)
+    fresh.state = "{f.base}/fresh"
+    fresh.keys = floored.copy()
+    let said_fresh = refused(fresh)
+    check(said_fresh == "{f.base}/fresh signed index 10, and {f.out}/index.json is index 10, which servers that took it won't go back from. Sign with the state folder that signed it, or have the root sign a key list with --index-floor above 10", "a new state folder: {said_fresh}")
+    check(served_files(f.out.copy()) == floor_was, "nothing written")
+    var lifted = run_at(f, NOW)
+    lifted.state = "{f.base}/fresh"
+    lifted.keys = list_file(f, "keys-3b.json", 3, NOW, 11, dev.online_until)
+    let moved = signed(lifted)
+    check(moved.sequence == 11 and moved.listed == 1, "a new state folder above the floor: {moved.sequence}, {moved.listed}")
+    remove_dir_all(f.base)!
+}
+
+pub fn main() {
+    served()
+    refusals()
+    println("ok")
+}

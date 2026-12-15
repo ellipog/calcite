@@ -169,6 +169,23 @@ heap-mb = 512
 
 使えない設定があってもサーバーは起動します。起動時に問題がログに出て、修正するまで `update --plugins` は同じ理由で中止され、Calcite も更新しません。各ディレクトリについて確認済みの内容は、ID ごとにワールドの隣の `plugin-directory/` に保存されます。
 
+#### 静的ディレクトリへの署名 {#signing-a-static-directory}
+
+独自のディレクトリは、静的ホスティングに置いたただのファイルでも構いません。`.calcite` バンドルのフォルダーから `keys.calx sign-index` で署名します。
+
+1. 鍵を作ります。`calx src/directory/keys.calx dev --dir DIR` はテスト用の使い捨ての鍵（ルート鍵、オンライン鍵、鍵リスト）を `DIR` に作り、ディレクトリ ID の `dev` と、`plugin-directory-root-keys` に書くルート鍵を表示します。本番のディレクトリでは、`keys.calx new` で 2 つの鍵を作り、ルート鍵はオフラインで保管し、鍵リストに `keys.calx sign-keys` で署名します。各コマンドのオプションは `src/directory/keys.calx` の先頭にあります。
+2. インデックスに署名します。
+
+   ```sh
+   calx src/directory/keys.calx sign-index --online ONLINE.pem --online-id ID --keys keys.json \
+       --directory ID --bundles BUNDLES --state STATE --out OUT
+   ```
+
+   `BUNDLES` 内の新しいバンドルは、公式ディレクトリがアップロードを確認するのと同じように確認され、掲載されます。`OUT` には `keys.json`、`index.json`、`blobs/` が書き出されます。
+3. `OUT` をそのままアップロードし、`plugin-directory-url` にそのアドレス、`plugin-directory-id` に ID、`plugin-directory-root-keys` にルート鍵を設定します。
+
+`STATE` は保管し、公開しないでください。各インデックスは、そのフォルダーで最後に署名したものの次の番号になり、Calcite は確認済みのものと同じかそれより小さい番号のインデックスを拒否します。`STATE` を失った場合は、最後のインデックスより大きい `--index-floor` を付けた鍵リストにルート鍵で署名します。インデックスの有効期間は 7 日（`--days` で短くできます）なので、切れる前に署名し直してください。バンドルを `BUNDLES` から外しても、リリースは `--withdraw SHA256` で取り下げるまで掲載されたままです。取り下げは元に戻せません。バンドルが拒否されたとき、鍵リストが `OUT` にあるものより古いとき、インデックスの番号が `OUT` にあるもの以下になるときは、`sign-index` は `OUT` に何も書き込みません。
+
 ### プラグインファイルの移行 {#migrating-plugin-files}
 
 プラグインのファイル API が `plugins/<id>/` を直接使っていたバージョンからアップグレードしても、Calcite は既存のファイルを自動で移行しません。
