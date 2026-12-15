@@ -114,3 +114,4 @@ grant = ["net_http"]
 18. [ネイティブプラグインのパッケージ化](../../docs/plugins/packaging.md)
 19. [WASM プラグインのビルド](../../docs/plugins/wasm.md)
 20. [ライブリロード](../../docs/plugins/reloading.md)
+21. [権限と予算](../../docs/plugins/capabilities-and-budgets.md)
