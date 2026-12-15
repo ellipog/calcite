@@ -10,8 +10,10 @@
 /// release stays listed until it's withdrawn, which is for good, as an admin's revoke is.
 ///
 /// The output folder gets the key list, `keys.json`, the published bundles, `blobs/<sha256>.calcite`,
-/// and the index, `index.json`, last. Nothing is written there until every check passed: a key
-/// list older than the one there, and an index numbered at or below the one there, are refused.
+/// and the index, `index.json`, last. Nothing is written there until every check passed, with the
+/// store's writer lock held: a key list older than the one there, an index numbered at or below
+/// the one there, a release it lists as withdrawn, and an output folder holding anything else
+/// are refused.
 module directory.static_index
 
 import directory.blobs.{file_is, read_checked, temp_suffix, write_whole}
@@ -19,16 +21,16 @@ import directory.online_key.{OnlineKey}
 import plugin.bundle.{BUNDLE_MAX}
 import plugin.directory_canonical.{parse_strict}
 import plugin.directory_handover.{Owner}
-import plugin.directory_inspect.{inspect_upload}
+import plugin.directory_inspect.{UPLOAD_MAX, inspect_upload}
 import plugin.directory_review.{Decision}
 import plugin.directory_sign.{INDEX_LIFETIME_MAX}
 import plugin.directory_store.{DirectoryStore, Staged, StoreError}
 import server.i18n.{Locale}
 import std.bytes.{from_hex, hex}
-import std.fs.{Kind, absolute, glob, kind, make_dir_all, read, read_text, remove_file}
+import std.fs.{FsError, Kind, absolute, kind, list, make_dir_all, metadata, read_part, read_text, real_path, remove_file}
 import std.hash.{sha256}
 import std.json.{Json}
-import std.path.{parts}
+import std.path.{file_name, parent_dir, parts}
 
 /// The longest an index is good for, in days: `INDEX_LIFETIME_MAX` in days.
 pub const DAYS_MAX: i64 = 7
@@ -104,12 +106,15 @@ pub fn sign_static(run: StaticRun) -> StaticIndex ! String {
     if try within(run.state.copy(), run.out.copy()) {
         fail "the state folder is the output folder or inside it, so its catalog would be served"
     }
+    if try within(run.online.copy(), run.out.copy()) {
+        fail "the online key is in the output folder, so it would be served"
+    }
     let keys_text = try text_file(run.keys.copy())
-    try newer_keys(run.out.copy(), keys_text.copy())
     let signer = try OnlineKey.load(run.online.copy(), keys_text.copy(), run.online_id.copy(), run.directory.copy(), run.now)
     let bundles = try bundle_files(run.bundles.copy())
     let store = match DirectoryStore.open(run.state.copy()) {
         ok(s) => s,
+        err(StoreError.Files(FsError.Exists)) => fail "{run.state} is in use by another run",
         err(e) => fail "{run.state}: {problem(e, run.state.copy())}",
     }
     let made = match signed_in(store, signer, run, keys_text, bundles) {
@@ -125,15 +130,30 @@ pub fn sign_static(run: StaticRun) -> StaticIndex ! String {
     return made
 }
 
-// In the open store: the withdrawals, the bundles, the next index, its checks against the output
-// folder, and the output.
+// In the open store: the checks against the output folder, the withdrawals, the bundles, the next
+// index, and the output. The store's writer lock is held throughout, so another run with this
+// state folder can't change the output between the checks and the writes.
 fn signed_in(store: DirectoryStore, signer: OnlineKey, run: StaticRun, keys_text: String, bundles: List<String>) -> StaticIndex ! String {
+    try only_directory_files(run.out.copy())
+    try newer_keys(run.out.copy(), keys_text.copy())
+    let served = try served_index(run.out.copy())
+    var served_withdrawn: List<String> = []
+    if let s = served {
+        // Checked before anything changes, so a refused run doesn't take the sequence and a run
+        // after it isn't let through by it.
+        let next = match store.next_index_sequence(signer) {
+            ok(n) => n,
+            err(e) => fail "{run.state}: {problem(e, run.state.copy())}",
+        }
+        try ahead_of_out(next, s.sequence, run.out.copy(), run.state.copy())
+        served_withdrawn = s.withdrawn.copy()
+    }
     var lines: List<String> = []
     for digest in run.withdraw {
         lines.push(try withdraw_one(store, digest.copy(), run.now, run.state.copy()))
     }
     for file in bundles {
-        if let line = try publish_one(store, signer, file.copy(), run.now, run.state.copy()) {
+        if let line = try publish_one(store, signer, file.copy(), served_withdrawn, run.out.copy(), run.now, run.state.copy()) {
             lines.push(line)
         }
     }
@@ -147,8 +167,10 @@ fn signed_in(store: DirectoryStore, signer: OnlineKey, run: StaticRun, keys_text
         ok(t) => t,
         err(e) => fail "{run.state}: {problem(e, run.state.copy())}",
     }
-    let index = try listed_in(text.copy())
-    try ahead_of_out(run.out.copy(), run.state.copy(), index.sequence)
+    let index = try listed_in(text.copy(), String("the index the store signed"))
+    if let s = served {
+        try ahead_of_out(index.sequence, s.sequence, run.out.copy(), run.state.copy())
+    }
     try write_out(run.out.copy(), run.state.copy(), keys_text, text, index.releases.copy(), index.withdrawn.copy())
     return StaticIndex { sequence: index.sequence, expires: index.expires, listed: index.releases.len(), withdrawn: index.withdrawn.len(), lines: lines }
 }
@@ -181,22 +203,26 @@ fn withdraw_one(store: DirectoryStore, digest: String, now: i64, state: String) 
 }
 
 // Publishes the bundle in `file`, unless it's published already, and gives a line saying so, or
-// one saying it's withdrawn and isn't listed, or none when it's listed already.
-fn publish_one(store: DirectoryStore, signer: OnlineKey, file: String, now: i64, state: String) -> String? ! String {
-    let bytes = match read(file.copy()) {
-        ok(b) => b,
-        err(e) => fail "{file}: {e}",
-    }
+// one saying it's withdrawn and isn't listed, or none when it's listed already. Refused when the
+// index in `out` lists it as withdrawn and this store hasn't withdrawn it: a new state folder
+// doesn't know what an earlier one withdrew.
+fn publish_one(store: DirectoryStore, signer: OnlineKey, file: String, served_withdrawn: List<String>, out: String, now: i64, state: String) -> String? ! String {
+    let bytes = try bundle_bytes(file.copy())
     let digest = hex(sha256(bytes))
     let known = match store.details(digest.copy()) {
         ok(d) => d,
         err(e) => fail "{state}: {problem(e, state.copy())}",
     }
     if let d = known {
+        if d.review.decision == Decision.ManuallyApproved and d.revoked_at != none {
+            return some("{file}: {d.review.id} {d.review.version} is withdrawn, so it isn't listed")
+        }
+    }
+    if served_withdrawn.contains(digest.copy()) {
+        fail "{file} is withdrawn in {out}/index.json, so it can't be listed again: take it out of the folder"
+    }
+    if let d = known {
         if d.review.decision == Decision.ManuallyApproved {
-            if d.revoked_at != none {
-                return some("{file}: {d.review.id} {d.review.version} is withdrawn, so it isn't listed")
-            }
             // Published by an earlier run, or approved by one that stopped before it published.
             let done = match store.publish(digest.copy(), signer, now) {
                 ok(p) => p,
@@ -240,43 +266,63 @@ fn publish_one(store: DirectoryStore, signer: OnlineKey, file: String, now: i64,
     return some("published {review.id} {review.version} ({digest})")
 }
 
-// What the index `text`, which the store signed, lists.
-fn listed_in(text: String) -> Listed ! String {
+// The bytes of the bundle in `file`, read once, within the most an upload can be. It reads one
+// byte past the size it had, so a file that grew isn't taken cut short.
+fn bundle_bytes(file: String) -> List<u8> ! String {
+    let size = match metadata(file.copy()) {
+        ok(m) => m.size,
+        err(e) => fail "{file}: {e}",
+    }
+    if size > UPLOAD_MAX {
+        fail "{file} is over {UPLOAD_MAX} bytes, the most an upload can be"
+    }
+    let bytes = match read_part(file.copy(), 0, usize.wrap(size) + 1) {
+        ok(b) => b,
+        err(e) => fail "{file}: {e}",
+    }
+    if u64(bytes.len()) != size {
+        fail "{file} changed while it was read"
+    }
+    return bytes
+}
+
+// What the index `text` lists. `what` names it in a refusal.
+fn listed_in(text: String, what: String) -> Listed ! String {
     let doc = match parse_strict(text) {
         ok(d) => d,
-        err(e) => fail "the index the store signed: {e}",
+        err(e) => fail "{what} isn't an index: {e}",
     }
-    let Json.Int(sequence) = doc.get(String("sequence")) ?? Json.Null else fail String("the index the store signed has no sequence")
-    let Json.Int(expires) = doc.get(String("expires")) ?? Json.Null else fail String("the index the store signed has no expiry")
+    let Json.Int(sequence) = doc.get(String("sequence")) ?? Json.Null else fail "{what} isn't an index: it has no sequence"
+    let Json.Int(expires) = doc.get(String("expires")) ?? Json.Null else fail "{what} isn't an index: it has no expiry"
     var releases: List<String> = []
-    let Json.Array(listed) = doc.get(String("releases")) ?? Json.Null else fail String("the index the store signed has no releases")
+    let Json.Array(listed) = doc.get(String("releases")) ?? Json.Null else fail "{what} isn't an index: it has no releases"
     for item in listed {
         let entry = item.get(String("entry")) ?? Json.Null
         let approval = entry.get(String("approval")) ?? Json.Null
-        let digest = (approval.get(String("sha256")) ?? Json.Null).as_str() else fail String("a release in the index the store signed has no SHA-256")
+        let digest = (approval.get(String("sha256")) ?? Json.Null).as_str() else fail "{what} isn't an index: a release has no SHA-256"
         releases.push(digest)
     }
     var pulled_digests: List<String> = []
-    let Json.Array(pulled) = doc.get(String("withdrawn")) ?? Json.Null else fail String("the index the store signed has no withdrawn releases")
+    let Json.Array(pulled) = doc.get(String("withdrawn")) ?? Json.Null else fail "{what} isn't an index: it has no withdrawn releases"
     for item in pulled {
-        let digest = (item.get(String("sha256")) ?? Json.Null).as_str() else fail String("a withdrawn release in the index the store signed has no SHA-256")
+        let digest = (item.get(String("sha256")) ?? Json.Null).as_str() else fail "{what} isn't an index: a withdrawn release has no SHA-256"
         pulled_digests.push(digest)
     }
     return Listed { sequence: sequence, expires: expires, releases: releases, withdrawn: pulled_digests }
 }
 
-// Fails unless `sequence` is above the sequence of the index in `out`, if there's one: a server
-// that took that index refuses one numbered at or below it.
-fn ahead_of_out(out: String, state: String, sequence: i64) ! String {
+// What the index in `out` lists, or none when there's none.
+fn served_index(out: String) -> Listed? ! String {
     let file = "{out}/index.json"
-    let text = try existing_text(file.copy()) else return
-    let doc = match parse_strict(text) {
-        ok(d) => d,
-        err(e) => fail "{file} isn't an index: {e}",
-    }
-    let Json.Int(was) = doc.get(String("sequence")) ?? Json.Null else fail "{file} isn't an index: it has no sequence"
+    let text = try existing_text(file.copy()) else return none
+    return some(try listed_in(text, file))
+}
+
+// Fails unless `sequence` is above `was`, the sequence of the index in `out`: a server that took
+// that index refuses an older one.
+fn ahead_of_out(sequence: i64, was: i64, out: String, state: String) ! String {
     if sequence <= was {
-        fail "{state} signed index {sequence}, and {file} is index {was}, which servers that took it won't go back from. Sign with the state folder that signed it, or have the root sign a key list with --index-floor above {was}"
+        fail "{state} would sign index {sequence}, and {out}/index.json is index {was}, which servers that took it won't go back from. Sign with the state folder that signed it, or have the root sign a key list with --index-floor above {was}"
     }
 }
 
@@ -313,8 +359,60 @@ fn list_numbers(text: String, what: String) -> (i64, i64) ! String {
     return (sequence, floor)
 }
 
+// Fails unless `out` is missing or holds only what this tool writes there: keys.json, index.json,
+// blobs/ with the bundles, and the temporary files a stopped run leaves. Everything in it is
+// served, so anything else, such as a key, would be too.
+fn only_directory_files(out: String) ! String {
+    let found = match kind(out.copy()) {
+        ok(k) => k,
+        err(e) => fail "{out}: {e}",
+    }
+    if found == none {
+        return
+    }
+    if found != some(Kind.Dir) {
+        fail "{out} isn't a folder"
+    }
+    for name in try names_in(out.copy()) {
+        let path = "{out}/{name}"
+        let what = try kind_of(path.copy())
+        if name == "blobs" and what == some(Kind.Dir) {
+            for blob in try names_in(path.copy()) {
+                let inner = "{path}/{blob}"
+                if try kind_of(inner.copy()) != some(Kind.File) or not (blob.ends_with(".calcite") or blob.ends_with(".tmp")) {
+                    fail not_written(inner)
+                }
+            }
+            continue
+        }
+        let ours = name == "keys.json" or name == "index.json" or ((name.starts_with("keys.json.") or name.starts_with("index.json.")) and name.ends_with(".tmp"))
+        if not ours or what != some(Kind.File) {
+            fail not_written(path)
+        }
+    }
+}
+
+fn not_written(path: String) -> String {
+    return "{path} isn't a file sign-index writes, and everything in the output folder is served: use a folder that holds only the directory's files"
+}
+
+fn names_in(dir: String) -> List<String> ! String {
+    return match list(dir.copy()) {
+        ok(n) => n,
+        err(e) => fail "{dir}: {e}",
+    }
+}
+
+fn kind_of(path: String) -> Kind? ! String {
+    return match kind(path.copy()) {
+        ok(k) => k,
+        err(e) => fail "{path}: {e}",
+    }
+}
+
 // Writes the directory to `out`: each listed release's bundle from the store in `state`, the key
-// list, and then the index, each whole or not at all. A withdrawn release's bundle is removed.
+// list, and then the index, each whole or not at all. A withdrawn release's bundle is removed
+// after that, so the index served before still has each bundle it lists.
 fn write_out(out: String, state: String, keys_text: String, index_text: String, releases: List<String>, withdrawn: List<String>) ! String {
     let blobs = "{out}/blobs"
     if let err(e) = make_dir_all(blobs.copy()) {
@@ -337,23 +435,19 @@ fn write_out(out: String, state: String, keys_text: String, index_text: String, 
         let bytes = found else fail "{from} isn't there, and the index lists it"
         try whole(dest, bytes)
     }
-    for digest in withdrawn {
-        let dest = "{blobs}/{digest}.calcite"
-        let found = match kind(dest.copy()) {
-            ok(k) => k,
-            err(e) => fail "{dest}: {e}",
-        }
-        if found == some(Kind.File) {
-            if let err(e) = remove_file(dest.copy()) {
-                fail "{dest}: {e}"
-            }
-        }
-    }
     let keys = "{out}/keys.json"
     if try existing_text(keys.copy()) != some(keys_text.copy()) {
         try whole(keys, keys_text.to_bytes())
     }
     try whole("{out}/index.json", index_text.to_bytes())
+    for digest in withdrawn {
+        let dest = "{blobs}/{digest}.calcite"
+        if try kind_of(dest.copy()) == some(Kind.File) {
+            if let err(e) = remove_file(dest.copy()) {
+                fail "{dest}: {e}"
+            }
+        }
+    }
 }
 
 // Puts `bytes` at `dest` whole or not at all, through a temporary file beside it.
@@ -366,11 +460,7 @@ fn whole(dest: String, bytes: own List<u8>) ! String {
 
 // The text of the file at `file`, or none when nothing is there.
 fn existing_text(file: String) -> String? ! String {
-    let found = match kind(file.copy()) {
-        ok(k) => k,
-        err(e) => fail "{file}: {e}",
-    }
-    if found == none {
+    if try kind_of(file.copy()) == none {
         return none
     }
     return some(try text_file(file))
@@ -385,32 +475,31 @@ fn text_file(file: String) -> String ! String {
     return text
 }
 
-// The bundles in `dir`, by name.
+// The bundles in the folder `dir`, by name: each file in it whose name ends with `.calcite`, but
+// for hidden ones. The name is taken as it is, not as a pattern.
 fn bundle_files(dir: String) -> List<String> ! String {
-    let found = match kind(dir.copy()) {
-        ok(k) => k,
-        err(e) => fail "{dir}: {e}",
-    }
-    if found != some(Kind.Dir) {
+    if try kind_of(dir.copy()) != some(Kind.Dir) {
         fail "{dir} isn't a folder"
     }
-    return match glob("{dir}/*.calcite") {
-        ok(files) => files,
-        err(e) => fail "{dir}: {e}",
+    var files: List<String> = []
+    for name in try names_in(dir.copy()) {
+        if name.starts_with(".") or not name.ends_with(".calcite") {
+            continue
+        }
+        let file = "{dir}/{name}"
+        if try kind_of(file.copy()) != some(Kind.File) {
+            fail "{file} isn't a regular file"
+        }
+        files.push(file)
     }
+    return files
 }
 
-// Whether the folder `inner` is `outer` or inside it, by their absolute paths, without following
-// links.
+// Whether `inner` is the folder `outer` or inside it, where they are: each made absolute, with
+// the links in the part of it that's there followed.
 fn within(inner: String, outer: String) -> bool ! String {
-    let a = match absolute(inner.copy()) {
-        ok(p) => parts(p),
-        err(e) => fail "{inner}: {e}",
-    }
-    let b = match absolute(outer.copy()) {
-        ok(p) => parts(p),
-        err(e) => fail "{outer}: {e}",
-    }
+    let a = try resolved(inner)
+    let b = try resolved(outer)
     if a.len() < b.len() {
         return false
     }
@@ -420,6 +509,32 @@ fn within(inner: String, outer: String) -> bool ! String {
         }
     }
     return true
+}
+
+// The names in `path` made absolute, with the links in the part of it that's there followed, so a
+// path through a link names where it leads.
+fn resolved(path: String) -> List<String> ! String {
+    let full = match absolute(path.copy()) {
+        ok(p) => p,
+        err(e) => fail "{path}: {e}",
+    }
+    var at = full.copy()
+    var rest: List<String> = []
+    loop {
+        if let ok(real) = real_path(at.copy()) {
+            var names = parts(real)
+            var i = rest.len()
+            while i > 0 {
+                i -= 1
+                names.push(rest[i].copy())
+            }
+            return names
+        }
+        let up = parent_dir(at.copy()) else return parts(full)
+        let name = file_name(at.copy()) else return parts(full)
+        rest.push(name)
+        at = up
+    }
 }
 
 fn problem(e: StoreError, state: String) -> String {

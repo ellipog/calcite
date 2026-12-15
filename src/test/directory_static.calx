@@ -15,14 +15,14 @@ import java.properties.{Properties}
 import plugin.directory_client.{Source, check_directory, fetch_release}
 import plugin.directory_index.{Directory}
 import plugin.directory_sign.{TrustedKey}
-import plugin.directory_store.{ReleasePin}
+import plugin.directory_store.{DirectoryStore, ReleasePin}
 import server.config.{CalciteConfig}
 import server.i18n.{Locale, updater_no_target_archive, updater_plugins_checked}
 import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup, plugin_state_beside}
 import std.bytes.{from_hex, hex}
 import std.crypto.{Ed25519Key}
 import std.env.{os}
-import std.fs.{glob, is_file, make_dir, read, read_text, remove_dir_all, remove_file, set_mode, temp_dir, write}
+import std.fs.{glob, is_file, make_dir, make_link, read, read_text, remove_dir_all, remove_file, set_mode, temp_dir, write}
 import std.hash.{sha256}
 import std.http.server.{Response, Server}
 import std.thread.{Task, sleep}
@@ -342,6 +342,16 @@ fn served() {
     let last = update_plugins(updates.copy(), settings(h.base.copy(), dev.root_public.copy()))
     check(last == [updater_plugins_checked(Locale.En, String(DEV_DIRECTORY), 5, 2), updater_no_target_archive(Locale.En, false)], "update --plugins last: {last}")
 
+    // A new state folder doesn't know what the one before withdrew, so a bundle the served index
+    // lists as withdrawn is refused, even with a key list whose floor lets it sign.
+    var renewed = run_at(f, real)
+    renewed.state = "{f.base}/renewed"
+    renewed.keys = list_file(f, "keys-2.json", 2, real, 6, dev.online_until)
+    let before = served_files(f.out.copy())
+    let said = refused(renewed)
+    check(said == "{f.bundles}/homes-1.0.0.calcite is withdrawn in {f.out}/index.json, so it can't be listed again: take it out of the folder", "a withdrawn bundle in a new state folder: {said}")
+    check(served_files(f.out.copy()) == before, "nothing written")
+
     finish(h)
     remove_dir_all(client)!
     remove_dir_all(updates)!
@@ -391,6 +401,29 @@ fn refusals() {
     var nowhere = run_at(f, NOW)
     nowhere.bundles = "{f.base}/none"
     check(refused(nowhere) == "{f.base}/none isn't a folder", "no bundles folder")
+    if os() != "windows" {
+        // A state folder reached through a link into the output folder is inside it.
+        let link = "{f.base}/link"
+        make_link(f.out.copy(), link.copy())!
+        var linked = run_at(f, NOW)
+        linked.state = "{link}/state"
+        check(refused(linked) == served_state, "the state folder through a link")
+    }
+
+    // Everything in the output folder is served, so the development keys folder as the output is
+    // refused, and so is an output folder holding anything sign-index doesn't write there.
+    var keys_out = run_at(f, NOW)
+    keys_out.out = f.keys.copy()
+    check(refused(keys_out) == "the online key is in the output folder, so it would be served", "the keys folder as the output")
+    let stray = "{f.out}/notes.txt"
+    write(stray.copy(), String("notes").to_bytes())!
+    check(refused(run_at(f, NOW)) == "{stray} isn't a file sign-index writes, and everything in the output folder is served: use a folder that holds only the directory's files", "a stray file in the output")
+    remove_file(stray)!
+
+    // Another run with the same state folder holds its lock.
+    let held = DirectoryStore.open(f.state.copy())!
+    check(refused(run_at(f, NOW)) == "{f.state} is in use by another run", "the state folder in use")
+    held.close()!
 
     // The online key is loaded as the service loads it: refused once the key list says it stops,
     // and outside Windows from a file others can read.
@@ -428,6 +461,19 @@ fn refusals() {
     check(refused(unknown) == "--withdraw {stranger}: {f.state} has no release with that SHA-256", "no such release")
     check(served_files(f.out.copy()) == was, "nothing written")
 
+    // The bundles folder's name is taken as it is, not as a pattern, so `b[1]` isn't `b1`, and a
+    // hidden file in it is passed over.
+    let bracketed = "{f.base}/b[1]"
+    make_dir(bracketed.copy())!
+    make_dir("{f.base}/b1")!
+    write("{f.base}/b1/junk.calcite", String("not a bundle").to_bytes())!
+    write("{bracketed}/.junk.calcite", String("not a bundle").to_bytes())!
+    write("{bracketed}/homes.calcite", read("{f.bundles}/homes-1.0.0.calcite")!)!
+    var odd = run_at(f, NOW)
+    odd.bundles = bracketed.copy()
+    let from_odd = signed(odd)
+    check(from_odd.sequence == 2 and from_odd.listed == 1 and from_odd.lines.is_empty(), "the bracketed folder: {from_odd.sequence}, {from_odd.listed}, {from_odd.lines}")
+
     // A key list the root signs later, with an index floor above every index signed before, is
     // served with the next index, which is numbered from the floor.
     let floored = list_file(f, "keys-2.json", 2, NOW, 10, dev.online_until)
@@ -452,7 +498,9 @@ fn refusals() {
     fresh.state = "{f.base}/fresh"
     fresh.keys = floored.copy()
     let said_fresh = refused(fresh)
-    check(said_fresh == "{f.base}/fresh signed index 10, and {f.out}/index.json is index 10, which servers that took it won't go back from. Sign with the state folder that signed it, or have the root sign a key list with --index-floor above 10", "a new state folder: {said_fresh}")
+    check(said_fresh == "{f.base}/fresh would sign index 10, and {f.out}/index.json is index 10, which servers that took it won't go back from. Sign with the state folder that signed it, or have the root sign a key list with --index-floor above 10", "a new state folder: {said_fresh}")
+    // A refused run uses up no number, so the same run again is refused the same way.
+    check(refused(fresh) == said_fresh, "a new state folder again")
     check(served_files(f.out.copy()) == floor_was, "nothing written")
     var lifted = run_at(f, NOW)
     lifted.state = "{f.base}/fresh"

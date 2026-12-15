@@ -184,7 +184,7 @@ heap-mb = 512
    `BUNDLES` 中的每个新包都会像官方目录检查上传那样被检查，然后列入索引。`OUT` 中会生成 `keys.json`、`index.json` 和 `blobs/`。
 3. 原样上传 `OUT`，把 `plugin-directory-url` 设为它的地址，`plugin-directory-id` 设为 ID，`plugin-directory-root-keys` 设为根密钥。
 
-请保留 `STATE`，不要对外提供：每个索引都从它上次签名的编号往后编号，而 Calcite 会拒绝编号不大于已见过索引的索引。如果丢失了 `STATE`，请用根密钥签名一个 `--index-floor` 大于上一个索引编号的密钥列表。索引有效期为 7 天（可用 `--days` 缩短），请在到期前重新签名。包离开 `BUNDLES` 后，其版本仍会保留在索引中，直到用 `--withdraw SHA256` 永久撤下。当有包被拒绝、密钥列表比 `OUT` 中的旧，或索引编号不大于 `OUT` 中的编号时，`sign-index` 不会向 `OUT` 写入任何内容。
+请保留 `STATE`，不要对外提供：每个索引都从它上次签名的编号往后编号，而 Calcite 会拒绝比已见过的更旧的索引，以及编号相同的另一个索引。如果丢失了 `STATE`，请用根密钥签名一个 `--index-floor` 大于上一个索引编号的密钥列表。索引有效期为 7 天（可用 `--days` 缩短），且不会超过密钥列表中在线密钥的截止时间，请在到期前重新签名。新包按文件名顺序列入索引，Calcite 把每个插件最后列入的版本当作其最新版本。包离开 `BUNDLES` 后，其版本仍会保留在索引中，直到用 `--withdraw SHA256` 永久撤下。当有包被拒绝或已被 `OUT` 中的索引撤下、密钥列表比 `OUT` 中的旧、索引编号不大于 `OUT` 中的编号，或 `OUT` 中有目录文件以外的内容时，`sign-index` 不会向 `OUT` 写入任何内容。
 
 ### 迁移插件文件 {#migrating-plugin-files}
 
