@@ -31,6 +31,7 @@ import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_TASK, CtxToken, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.async_io.{Completion, IoTape}
 import plugin.carry.{Carried, rebase}
+import plugin.virtual.{Spec, VirtualOp}
 import plugin.service_host.{LiveInputs, ServiceHost, Snapshot}
 import plugin.services.{Delivery, Firing, Follows, Place, Scheduler, Target}
 import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
@@ -40,7 +41,7 @@ import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.host.{PermissionSubject, services_at}
 import plugin.host.{MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter}
-import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
+import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
 import std.bytes.{put_u32_le, put_u64_le, u64_le}
@@ -1942,7 +1943,7 @@ impl PluginHost {
     fn load<T: IoTape>(settings: own Settings, runtimes: own List<dyn Runtime>, vanilla: Shared<Registries>?, tape: mut T, before_packs: bool = false) -> PluginHost {
         let began = unsafe { Instant.now() }
         var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes, bindings: Bindings.empty(vanilla) }
-        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES)
+        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES) | (1u64 << FEATURE_VIRTUAL)
         let (found, unreadable) = discover(host.settings.dir.copy())
         if before_packs and not found.is_empty() {
             host.bindings = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
@@ -3422,8 +3423,9 @@ impl PluginHost {
                 }
                 scheduler.snapshot()
             }
+            let (virtual_next, virtuals) = s.value.virtuals.snapshot()
             let (retained, queued) = s.value.post.carry()
-            carried = some(Carried { elapsed: elapsed, sessions: s.value.store.session_records(), tasks: tasks, retained: retained, queued: queued, routed: routed, due: due, streams: s.value.randoms.snapshot(), global_io: s.value.io.serial(), regional_io: s.value.regional_serials() })
+            carried = some(Carried { elapsed: elapsed, sessions: s.value.store.session_records(), tasks: tasks, retained: retained, queued: queued, routed: routed, due: due, streams: s.value.randoms.snapshot(), global_io: s.value.io.serial(), regional_io: s.value.regional_serials(), virtual_next: virtual_next, virtuals: virtuals })
         }
         self.drain_service_logs()
         let c = carried else return none
@@ -3435,6 +3437,7 @@ impl PluginHost {
     fn restore_carried(mut self, services: mut ServiceHost, carried: own Carried) {
         var missed = List<String>()
         services.inherit_work(carried.global_io, carried.regional_io, self.settings.probation)
+        services.virtuals.restore(carried.virtual_next, carried.virtuals, carried.trimmed)
         self.carried_streams = carried.streams
         self.carried_due = carried.due
         if services.store.restore_session_records(carried.sessions) != STATUS_OK {
@@ -3534,6 +3537,7 @@ impl PluginHost {
                 s.value.scheduler.drop_plugin(p)
                 s.value.post.drop_plugin(p)
             }
+            s.value.virtuals.drop_unloaded(loaded)
         }
         for _ in 0..self.mail.len() {
             let d = self.mail.pop_first()!
@@ -3558,6 +3562,7 @@ impl PluginHost {
                     s.value.left(Owner.Player(id))
                 }
             }
+            s.value.virtuals.settle(present)
         }
     }
 
@@ -3719,6 +3724,21 @@ impl PluginHost {
 
     pub fn has_services(self) -> bool {
         return self.services != none and not self.load_order.is_empty()
+    }
+
+    /// The packet-only objects' changes kept since the last time, in order, for the server to
+    /// send (CAL-2074). Empty where no plugin made one.
+    pub fn take_virtual_ops(mut self) -> List<VirtualOp> {
+        let s = mut self.services else return []
+        if s.value.virtuals.is_empty() { return [] }
+        return s.value.virtuals.take_ops()
+    }
+
+    /// What `who`, a player a hot restart carried, was shown as the old process let go: the
+    /// objects still kept, and the blocks of those whose plugins didn't load again.
+    pub fn carried_virtuals(self, who: Uuid) -> (List<(u64, Spec)>, List<Spec>) {
+        let s = self.services else return ([], [])
+        return s.value.virtuals.carried_view(who)
     }
 
     pub fn awaiting_carried_players(self) -> bool {
