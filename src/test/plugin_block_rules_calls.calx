@@ -1,0 +1,469 @@
+/// Plugins' `block_rules` claims called from a live server's neighbour updates (CAL-2203): lamps
+/// beside blocks set by a task between ticks, by a console line at the barrier, by a player's
+/// packet and by sand falling in the level's tick, in two regions, and stone, which the fast
+/// neighbour updates call only while a claim hooks it. Plugins that hand every call on, to the
+/// next claim or to vanilla, leave the blocks as they are with none; the watcher reads each
+/// block's state and the block whose change it is by name, the block live, a draw of its own for
+/// each call and no writes, the same on one worker and four. A replacement keeps a lamp as it is
+/// and lights another, whose change calls again, the same on one worker and four, replayed and on
+/// Wasmtime, and a call of it that fails disables it and un-hooks the block only it claimed. No
+/// update in any of it went without a plugin to ask. Then the skips, each counted: an update
+/// between ticks, after a tick and after a task, has no caller, and with `strict_rules` panics;
+/// one while the host is in another plugin's call is counted apart; and one while a mob's turn
+/// has the driver calls through the turn, with `strict_rules` and no panic.
+module test.plugin_block_rules_calls
+
+import plugin.loader.{Notice}
+import plugin.notices.{why}
+import protocol.play.{ServerboundPlayerAction}
+import protocol.state.{State}
+import server.i18n.{Locale}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, is_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe, which}
+import test.plugin_mob_ai.{build_rules, faults_of, mob_host, mob_server, same_lines}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, packet, stopped}
+import world.block_rules.{RuleSkips}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+// How many steps the scene runs once it's set up, a tick each.
+const STEPS: i32 = 16
+
+// The status of a write in a call.
+const WRONG_PHASE: str = "-6"
+
+// What a scene came to: each plugin's log lines as "{step} {id} {text}", and as "{id} {text}",
+// the other notices, the blocks it reads at its end, its mobs' trace lines, the levels' draws,
+// each plugin's state, whether stone was plain as smooth stone's last claim ended, and smooth
+// stone before and after, the skips, and the recording.
+struct Run {
+    logs: List<String> = []
+    lines: List<String> = []
+    notices: List<Notice> = []
+    blocks: List<String> = []
+    trace: List<String> = []
+    tape: String = String()
+    plugins: String = String()
+    plain: List<bool> = []
+    skips: RuleSkips = RuleSkips {}
+    log: List<u8> = []
+}
+
+fn split_lines(text: String) -> List<String> {
+    var out = List<String>()
+    for line in text.split("\n") {
+        if not line.is_empty() { out.push(line.copy()) }
+    }
+    return out
+}
+
+fn refused(notices: List<Notice>, name: str) {
+    for n in notices {
+        if let Notice.Refused(id, problem) = n { panic("{name}: {id} was refused: {why(problem, Locale.En)}") }
+    }
+}
+
+// The host's notices since, its plugins' log lines put down for the step `step`.
+fn heard(rig: mut Rig, r: mut Run, step: i32) {
+    let d = mut rig.server.driver.value else return
+    for n in d.host.take_notices() {
+        if let Notice.Log(from, _, text) = n {
+            r.logs.push("{step} {from} {text}")
+            r.lines.push("{from} {text}")
+            continue
+        }
+        r.notices.push(n.copy())
+    }
+}
+
+// The blocks the scene reads at its end.
+fn spots() -> List<(i32, i32, i32)> {
+    return [
+        (2, -60, 2), (3, -60, 2), (20, -60, 2), (22, -60, 2), (20, -60, 3), (21, -60, 2), (40, -60, 2), (41, -60, 2), (61, -59, 2), (61, -60, 2),
+        (62, -60, 2), (62, -59, 2), (80, -60, 2), (81, -60, 2), (1030, -60, 1030), (1031, -60, 1030),
+    ]
+}
+
+// Where the scene's lamps that a replacement changes are, in `spots`.
+const CHANGED: [usize; 5] = [0, 2, 3, 6, 14]
+
+// The console commands of the step `step`, a task each.
+fn commands(step: i32) -> List<String> {
+    if step == 1 { return [String("setblock 3 -60 2 minecraft:redstone_block"), String("setblock 1031 -60 1030 minecraft:redstone_block")] }
+    if step == 4 { return [String("setblock 61 -59 2 minecraft:sand")] }
+    if step == 12 { return [String("setblock 81 -60 2 minecraft:obsidian")] }
+    return []
+}
+
+// The scene: lamps, and blocks beside them, in two regions far apart, each with cows that run on
+// the workers, and a player in creative. A command's update is of the block it set, and a block
+// broken's of what was there. A redstone block's set beside a lamp in each region in a task at
+// step 1; a console line at step 2's barrier sets glass where gold was between two lamps, one
+// beside a third; the player breaks gold beside a lamp at step 3; sand's set beside a lamp at
+// step 4, and falls in the level's tick a few steps on, landing beside stone; and obsidian's set
+// beside smooth stone at step 12. Each block's set before the lamps beside it, so they aren't told
+// of it.
+fn play(rig: mut Rig, r: mut Run) {
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 0", "forceload add -16 -16 95 31", "forceload add 1024 1024 1039 1039"] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 {
+        rig.tick()
+    }
+    let now = rig.game_time()
+    let c = rig.join(String("Builder"), some(now + 20))
+    rig.console(String("gamemode creative Builder"))
+    rig.console(String("tp Builder 41.5 -60 4.5 0 0"))
+    rig.accept_pending(c)
+    let setup = [
+        "setblock 2 -60 2 minecraft:redstone_lamp", "setblock 21 -60 2 minecraft:gold_block", "setblock 20 -60 2 minecraft:redstone_lamp",
+        "setblock 22 -60 2 minecraft:redstone_lamp", "setblock 20 -60 3 minecraft:redstone_lamp", "setblock 41 -60 2 minecraft:gold_block",
+        "setblock 40 -60 2 minecraft:redstone_lamp", "setblock 62 -60 2 minecraft:stone", "setblock 62 -59 2 minecraft:redstone_lamp",
+        "setblock 80 -60 2 minecraft:smooth_stone", "setblock 1030 -60 1030 minecraft:redstone_lamp",
+        "summon cow 6.5 -60 12.5", "summon cow 8.5 -60 12.5", "summon cow 1033.5 -60 1033.5", "summon cow 1035.5 -60 1033.5",
+    ]
+    for s in setup {
+        rig.console(String(s))
+    }
+    heard(mut rig, mut r, 0)
+    for step in 1..=STEPS {
+        for line in commands(step) {
+            rig.console(line)
+        }
+        if step == 2 { rig.server.command(String("setblock 21 -60 2 minecraft:glass")) }
+        if step == 3 { rig.send(c, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 41, y: -60, z: 2 }, direction: 1, sequence: 1 }, State.Play)) }
+        rig.tick()
+        if step == 11 {
+            r.plain.push(rig.server.plain_neighbour_for_test(0, "minecraft:smooth_stone"))
+        }
+        heard(mut rig, mut r, step)
+    }
+    r.plain.push(rig.server.plain_neighbour_for_test(0, "minecraft:smooth_stone"))
+    r.plain.push(rig.server.plain_neighbour_for_test(0, "minecraft:stone"))
+}
+
+// The scene with the plugins in `plugins`, if any, on `threads` workers, recorded with `record`,
+// on Wasmtime with `wasm`. A plugin's first fault disables it.
+fn scene(v: Vanilla, dir: String, plugins: String?, name: str, threads: usize, record: bool = false, wasm: bool = false) -> Run {
+    let original = unsafe { workers() }
+    set_workers(threads)
+    let net = Net.new()!
+    let link = if record { Link.record(net) } else { Link.live(net) }
+    var server = mob_server(v, link, join(dir.copy(), "world-{name}"))
+    let port = server.listen("127.0.0.1", 0)!
+    var r = Run {}
+    if let folder = plugins {
+        var host = mob_host(dir.copy(), folder, String(name), 5000, 1, record, false, wasm)
+        r.notices = host.take_notices()
+        refused(r.notices, name)
+        for p in host.plugins {
+            assert(p.runtime == (if wasm { "wasm" } else { "native" }), "{name}: {p.manifest.id} runs on {p.runtime}")
+        }
+        host.bind_registries(v.registries.copy())
+        server.install_plugins(host)
+    }
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    play(mut rig, mut r)
+    r.trace = split_lines(rig.server.take_trace())
+    r.tape = rig.server.take_tape(false)
+    for (x, y, z) in spots() {
+        r.blocks.push("{x} {y} {z} {rig.server.block_state_for_test(0, x, y, z)}")
+    }
+    r.skips = rig.server.rule_skips_for_test()
+    if let d = rig.server.driver.value {
+        for p in d.host.plugins {
+            r.plugins.push_str("{p.manifest.id} {p.enabled}; ")
+        }
+    }
+    if record {
+        _ = rig.server.take_logs()
+        r.log = rig.server.take_log()
+    }
+    stopped(mut rig)
+    set_workers(original)
+    return r
+}
+
+// `log` replayed with the plugins in `plugins`: it must send and log what the recording did. Its
+// plugins' log lines, each "{id} {text}".
+fn replayed(v: Vanilla, dir: String, plugins: String, name: str, log: own List<u8>) -> List<String> {
+    var server = mob_server(v, Link.replay(log)!, join(dir.copy(), "world-{name}"))
+    var host = mob_host(dir, plugins, String(name), 5000, 1, true, true)
+    host.bind_registries(v.registries.copy())
+    _ = host.take_notices()
+    server.install_plugins(host)
+    let report = server.replay_all()
+    assert(report.same(), "{name}: the replay differs: {report.to_string()}")
+    var lines = List<String>()
+    let d = mut server.driver.value else panic("{name}: no plugins")
+    for n in d.host.take_notices() {
+        if let Notice.Log(from, _, text) = n { lines.push("{from} {text}") }
+    }
+    return lines
+}
+
+fn no_skips(r: Run, what: str) {
+    assert(r.skips.no_caller == 0 and r.skips.mid_call == 0 and r.skips.lent == 0, "{what}: an update had no plugin to ask: {r.skips.no_caller} {r.skips.mid_call} {r.skips.lent}")
+}
+
+// `other` left the blocks, the mobs and the levels' draws as `plain` did.
+fn same_scene(plain: Run, other: Run, what: str) {
+    same_lines(plain.blocks, other.blocks, "the blocks beside {what}")
+    same_lines(plain.trace, other.trace, "the mobs beside {what}")
+    assert(plain.tape == other.tape, "{what} changed the levels' draws")
+    no_skips(other, what)
+}
+
+// The lines `id` logged in the step `step`, each split at " | ".
+fn logged(r: Run, step: i32, id: str) -> List<List<String>> {
+    var out = List<List<String>>()
+    let head = "{step} {id} "
+    for line in r.logs {
+        if not line.starts_with(head.copy()) { continue }
+        out.push(line[head.len()..].split(" | "))
+    }
+    return out
+}
+
+// The lines of `lines` for the block at `at`, "{op} {x} {y} {z}", whose change was of `source`.
+fn calls(lines: List<List<String>>, at: str, source: str) -> List<List<String>> {
+    var out = List<List<String>>()
+    for parts in lines {
+        if parts.len() == 6 and parts[0].starts_with("{at} ") and parts[1].starts_with("{source} ") { out.push(parts.copy()) }
+    }
+    return out
+}
+
+// The lines of the steps `from` to `to` that `id` logged.
+fn logged_in(r: Run, from: i32, to: i32, id: str) -> List<List<String>> {
+    var out = List<List<String>>()
+    for step in from..=to {
+        out.extend(logged(r, step, id))
+    }
+    return out
+}
+
+// What `rwatch` read and got: the lamps told of the redstone block set in the task, in both
+// regions, of the glass set at the barrier, of the gold the player broke, of the sand set and of
+// the sand gone as it fell in the level's tick, and stone of the sand that landed where there was
+// air; each the state as the update came, the block read live the same, no write, a draw of its
+// own each call, and vanilla's answer.
+fn reads(r: Run) {
+    let unlit = "minecraft:redstone_lamp[lit=false]"
+    let one = logged(r, 1, "rwatch")
+    for at in ["0 2 -60 2", "0 1030 -60 1030"] {
+        let c = calls(one, at, "minecraft:redstone_block")
+        assert(c.len() == 1 and c[0][0] == "{at} {unlit}" and c[0][2] == "0 {unlit}", "the lamp at {at} told of the redstone block: {one}")
+    }
+    let two = logged(r, 2, "rwatch")
+    for at in ["0 20 -60 2", "0 22 -60 2"] {
+        assert(calls(two, at, "minecraft:glass").len() == 1, "the lamp at {at} told of the glass set at the barrier: {two}")
+    }
+    let three = logged(r, 3, "rwatch")
+    assert(calls(three, "0 40 -60 2", "minecraft:gold_block").len() == 1, "the lamp told of the gold the player broke: {three}")
+    assert(calls(logged(r, 4, "rwatch"), "0 62 -59 2", "minecraft:sand").len() == 1, "the lamp told of the sand set beside it: {logged(r, 4, "rwatch")}")
+    let fell = logged_in(r, 5, 11, "rwatch")
+    assert(calls(fell, "0 62 -59 2", "minecraft:sand").len() == 1, "the lamp told of the sand falling: {fell}")
+    assert(calls(fell, "0 62 -60 2", "minecraft:air").len() == 1, "the stone told of the sand landing: {fell}")
+    var draws = Set<String>()
+    var n = 0usize
+    for line in r.logs {
+        let parts = line.split(" | ")
+        assert(parts.len() == 6, "a line: {line}")
+        let state = parts[0].split_whitespace()
+        assert(parts[2] == "0 {state[state.len() - 1]}", "a block read live: {line}")
+        let words = parts[3].split_whitespace()
+        assert(words.len() == 2 and words[0] == "0", "a draw: {line}")
+        draws.insert(words[1].copy())
+        n += 1
+        assert(parts[4] == WRONG_PHASE, "a write in a call: {line}")
+        assert(parts[5] == "0 0", "the answer handed back: {line}")
+    }
+    assert(n >= 8 and draws.len() == n, "{n} calls drew {draws.len()} numbers")
+}
+
+// What the replacement answered under the watcher: the lamps told of the redstone block kept as
+// they are, those told of the glass and the gold lit, and the lamp beside the first lit told in turn, as
+// vanilla; then its fault, which disables it, and smooth stone, which only it claimed, plain
+// again while stone stays hooked.
+fn kept(plain: Run, r: Run) {
+    for k in 0..spots().len() {
+        let changed = CHANGED.contains(k)
+        assert((plain.blocks[k] != r.blocks[k]) == changed, "the block {k}: {plain.blocks[k]} without the plugins, {r.blocks[k]} with")
+    }
+    let one = logged(r, 1, "rwatch")
+    for at in ["0 2 -60 2", "0 1030 -60 1030"] {
+        let c = calls(one, at, "minecraft:redstone_block")
+        assert(c.len() == 1 and c[0][5] == "0 1", "the lamp at {at} kept: {one}")
+    }
+    let lit = "0 2 minecraft:redstone_lamp[lit=true]"
+    let two = logged(r, 2, "rwatch")
+    for at in ["0 20 -60 2", "0 22 -60 2"] {
+        let c = calls(two, at, "minecraft:glass")
+        assert(c.len() == 1 and c[0][5] == lit, "the lamp at {at} lit: {two}")
+    }
+    let again = calls(two, "0 20 -60 3", "minecraft:redstone_lamp")
+    assert(again.len() == 1 and again[0][5] == "0 0", "the lamp beside the one lit, told of it: {two}")
+    let three = calls(logged(r, 3, "rwatch"), "0 40 -60 2", "minecraft:gold_block")
+    assert(three.len() == 1 and three[0][5] == lit, "the lamp lit by the gold the player broke: {three}")
+    let faults = faults_of(r.notices, String("rkeep"))
+    assert(faults.len() == 1 and faults[0].contains("returned -1"), "rkeep's faults: {faults}")
+    assert(r.plugins.contains("rkeep false;") and r.plugins.contains("rwatch true;"), "the plugins: {r.plugins}")
+    assert(r.plain == [false, true, false], "smooth stone hooked before rkeep's fault, smooth stone plain after, and stone hooked: {r.plain}")
+}
+
+// A server with `rwatch`, a lamp at 2, -60, 2 and gold set aside: the rig and the gold's state.
+fn counting(v: Vanilla, dir: String, plugins: String, name: str) -> (Rig, u32) {
+    let net = Net.new()!
+    var server = mob_server(v, Link.live(net), join(dir.copy(), "world-{name}"))
+    var host = mob_host(dir, join(plugins, "rules-watch"), String(name), 5000, 1000, false, false)
+    refused(host.take_notices(), name)
+    host.bind_registries(v.registries.copy())
+    server.install_plugins(host)
+    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule random_tick_speed 0", "forceload add -16 -16 31 31", "setblock 2 -60 2 minecraft:redstone_lamp", "setblock 0 -60 10 minecraft:gold_block"] {
+        rig.console(String(c))
+    }
+    rig.tick_n(5)
+    let gold = rig.server.block_state_for_test(0, 0, -60, 10)
+    assert(gold != 0, "{name}: no gold")
+    if let d = mut rig.server.driver.value { _ = d.host.take_notices() }
+    return (rig, gold)
+}
+
+fn watched(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    let d = mut rig.server.driver.value else return out
+    for n in d.host.take_notices() {
+        if let Notice.Log(_, _, text) = n { out.push(text.copy()) }
+    }
+    return out
+}
+
+fn skips_are(rig: Rig, no_caller: u64, mid_call: u64, lent: u64, what: str) {
+    let s = rig.server.rule_skips_for_test()
+    assert(s.no_caller == no_caller and s.mid_call == mid_call and s.lent == lent, "{what}: no caller {s.no_caller}, mid-call {s.mid_call}, lent {s.lent}")
+}
+
+// The skips, each counted where it happens and nowhere else: the lamp's updates between ticks,
+// after a tick's barrier and after a task, ask no plugin; one with the host in another plugin's
+// call asks none; and with `strict_rules`, one while a mob's turn has the driver and one in a
+// task call the plugin.
+fn counters(v: Vanilla, dir: String, plugins: String) {
+    let (rig_made, gold) = counting(v, dir, plugins, "counts")
+    var rig = rig_made
+    rig.tick()
+    assert(rig.server.set_block_for_test(0, 2, -60, 1, gold), "the gold after a tick")
+    skips_are(rig, 1, 0, 0, "after a tick")
+    rig.console(String("time query gametime"))
+    assert(rig.server.set_block_for_test(0, 2, -60, 3, gold), "the gold after a task")
+    skips_are(rig, 2, 0, 0, "after a task")
+    assert(watched(mut rig).is_empty(), "a plugin was called between ticks")
+    assert(rig.server.set_block_ruled_for_test(0, 1, -60, 2, gold, mid_call: true), "the gold in a call")
+    skips_are(rig, 2, 1, 0, "in another plugin's call")
+    assert(watched(mut rig).is_empty(), "a plugin was called in another's call")
+    rig.server.strict_rules_for_test(true)
+    assert(rig.server.set_block_ruled_for_test(0, 2, -59, 2, gold, lent: true), "the gold in a turn")
+    let turn = watched(mut rig)
+    assert(turn.len() == 1 and turn[0].starts_with("0 2 -60 2 "), "the lamp's update in a turn: {turn}")
+    assert(rig.server.set_block_ruled_for_test(0, 3, -60, 2, gold), "the gold in a task")
+    let task = watched(mut rig)
+    assert(task.len() == 1 and task[0].starts_with("0 2 -60 2 "), "the lamp's update in a task: {task}")
+    skips_are(rig, 2, 1, 0, "with strict_rules")
+    rig.server.strict_rules_for_test(false)
+    stopped(mut rig)
+}
+
+// The lamp's update between ticks with `strict_rules`, which must panic.
+fn strict_child(root: String) {
+    let v = load_vanilla_data()
+    let dir = join(root.copy(), "strict")
+    make_dir_all(dir.copy())!
+    let (rig_made, gold) = counting(v, dir, join(root, "plugins"), "strict")
+    var rig = rig_made
+    rig.tick()
+    rig.server.strict_rules_for_test(true)
+    _ = rig.server.set_block_for_test(0, 2, -60, 1, gold)
+    println("no panic")
+}
+
+fn exercise(root: String) {
+    let v = load_vanilla_data()
+    let dir = join(root.copy(), "run")
+    make_dir_all(dir.copy())!
+    let plugins = join(root, "plugins")
+    let plain = scene(v, dir.copy(), none, "plain", 1)
+    assert(plain.plain == [true, true, true], "stone or smooth stone hooked with no plugin: {plain.plain}")
+    no_skips(plain, "no plugin")
+    let passed = scene(v, dir.copy(), some(join(plugins.copy(), "rules-pass")), "pass", 1)
+    same_scene(plain, passed, "a plugin handing every call on")
+    let vanilla = scene(v, dir.copy(), some(join(plugins.copy(), "rules-vanilla")), "vanilla", 1)
+    same_scene(plain, vanilla, "a plugin handing every call to vanilla")
+    let watch = scene(v, dir.copy(), some(join(plugins.copy(), "rules-watch")), "watch", 1)
+    same_scene(plain, watch, "the watcher")
+    assert(watch.plain == [true, true, false], "the watcher hooks stone alone: {watch.plain}")
+    reads(watch)
+    let crowd = scene(v, dir.copy(), some(join(plugins.copy(), "rules-watch")), "watch-workers", 4)
+    same_scene(plain, crowd, "the watcher on four workers")
+    same_lines(watch.logs, crowd.logs, "what the watcher read and got on four workers")
+    for r in [passed, vanilla, watch, crowd] {
+        assert(not r.plugins.contains(" false;"), "a plugin was disabled: {r.plugins}")
+    }
+    let keep = join(plugins.copy(), "rules-keep")
+    let recorded = scene(v, dir.copy(), some(keep.copy()), "keep", 1, true)
+    kept(plain, recorded)
+    no_skips(recorded, "the replacement")
+    let four = scene(v, dir.copy(), some(keep.copy()), "keep-workers", 4)
+    same_lines(recorded.blocks, four.blocks, "the replacement's blocks on four workers")
+    same_lines(recorded.logs, four.logs, "the replacement's calls on four workers")
+    no_skips(four, "the replacement on four workers")
+    let again = replayed(v, dir.copy(), keep, "keep-replayed", recorded.log.copy())
+    same_lines(recorded.lines, again, String("the replacement's calls replayed"))
+    let wasm = join(plugins.copy(), "rules-keep-wasm")
+    if is_dir(wasm.copy()) {
+        let on = scene(v, dir.copy(), some(wasm), "keep-wasm", 1, false, true)
+        same_lines(recorded.blocks, on.blocks, "the replacement's blocks on Wasmtime")
+        same_lines(recorded.logs, on.logs, "the replacement's calls on Wasmtime")
+        no_skips(on, "the replacement on Wasmtime")
+    }
+    // The libraries it loaded stay mapped until it exits, which on Windows keeps their files, so
+    // the parent removes `dir` with the rest.
+    counters(v, dir, plugins)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_RULES_DIR") {
+        if variable("CALCITE_RULES_STRICT") != none {
+            strict_child(dir)
+        } else {
+            exercise(dir)
+        }
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    if let root = variable("CALCITE_MOB_AI_FIXTURES") {
+        copy_dir_all(root, plugins.copy())!
+    } else {
+        let calx = variable("CALX") ?? which("calx") else panic("the block_rules fixtures need calx")
+        copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+        build_rules(dir.copy(), calx, plugins.copy())
+    }
+    if not is_dir(join(plugins.copy(), "rules-keep-wasm")) {
+        assert(variable("CI") == none, "the fixtures have no rules for Wasmtime")
+        println("no wasm-ld, skipped the rules on Wasmtime")
+    }
+    // The child releases the mapped libraries before the parent removes the fixtures.
+    let child = Command.new(current_exe()).arg("plugin_block_rules_calls").env("CALCITE_RULES_DIR", dir.copy()).output()!
+    assert(child.status.success(), "{child.text()}{child.error_text()}")
+    let strict = Command.new(current_exe()).arg("plugin_block_rules_calls").env("CALCITE_RULES_DIR", dir.copy()).env("CALCITE_RULES_STRICT", "1").output()!
+    let said = "{strict.text()}{strict.error_text()}"
+    assert(not strict.status.success() and said.contains("with no plugin caller"), "strict_rules let an update between ticks by: {said}")
+    remove_dir_all(dir)!
+    println("ok")
+}
