@@ -59653,13 +59653,18 @@ impl Network {
         }
         if not fan.global_slow {
             // Both the preframed and shared forms carry server IDs, so a client with IDs of its
-            // own is sent the packet translated, still in its slot (CAL-2148).
-            let is_mapped = match self.connections[slot] {
-                some(c) => mapped(c.hooks, self.net_hooks),
+            // own is sent the packet translated, still in its slot (CAL-2148). Every client sent
+            // custom blocks as vanilla ones with no IDs of its own is sent the same bytes, worked
+            // out once for the packet.
+            let (is_mapped, only_view) = match self.connections[slot] {
+                some(c) => (mapped(c.hooks, self.net_hooks), c.outbound == State.Play and view_only(c.hooks, self.net_hooks)),
                 none => return,
             }
-            var translated = if is_mapped { self.translated_in_slot(slot, packet) } else { none }
-            var do_slow = is_mapped and translated == none
+            if only_view and fan.view == VIEW_UNKNOWN {
+                self.fan_view(slot, mut fan, packet)
+            }
+            var translated = if is_mapped and not only_view { self.translated_in_slot(slot, packet) } else { none }
+            var do_slow = (is_mapped and not only_view and translated == none) or (only_view and fan.view == VIEW_FAILED)
             var list_conn: Conn? = none
             var link_conn: Conn? = none
             var link_pkt: List<u8>? = none
@@ -59670,6 +59675,32 @@ impl Network {
                 // So are fake blocks, laid over in `send_bytes` (CAL-2074).
                 if do_slow or con.carried.adopting or con.player.stats.has_scored() or (con.outbound == State.Play and fan.is_boss) or faked_packet(con, fan.pid) {
                     do_slow = true
+                } else if only_view and fan.view == VIEW_SKIPPED {
+                    // A packet such a client isn't sent at all.
+                    return
+                } else if only_view and fan.view == VIEW_TRANSLATED {
+                    if not fan.link_live {
+                        link_conn = some(con.conn)
+                        link_pkt = some(fan.view_packet.copy())
+                    }
+                    con.last_sent = (con.outbound, fan.pid)
+                    var pushed = false
+                    if let f = fan.view_framed {
+                        pushed = con.out.push_preframed(f, fan.view_packet.len(), fan.threshold)
+                    }
+                    if not pushed {
+                        if fan.view_shared == none {
+                            fan.view_shared = some(Shared(fan.view_packet.copy()))
+                        }
+                        if let s = fan.view_shared {
+                            con.out.shared_packet(s.copy())
+                        }
+                    }
+                    Network.gate_records(mut con)
+                    if not con.listed {
+                        con.listed = true
+                        list_conn = some(con.conn)
+                    }
                 } else if let outgoing = translated.take() {
                     if not fan.link_live {
                         link_conn = some(con.conn)
@@ -59812,6 +59843,33 @@ impl Network {
         }
         if let fc = list_conn {
             self.to_flush.push(fc)
+        }
+    }
+
+    // Works out `packet` as every client sent custom blocks as vanilla ones with no IDs of its own
+    // is sent it, from the one in `slot`, for `fan`'s other such clients: as it is, not at all,
+    // or translated, and then framed once where the unshared packets are.
+    fn fan_view(self, slot: usize, fan: mut Fanout, packet: List<u8>) {
+        let result = match self.connections[slot] {
+            some(c) => match client_packet(c.hooks, self.net_hooks, c.outbound, packet.copy(), self.packet_items, self.streams) {
+                ok(bytes) => some(bytes),
+                err(_) => none,
+            },
+            none => return,
+        }
+        match result {
+            some(bytes) => {
+                if bytes.is_empty() {
+                    fan.view = VIEW_SKIPPED
+                } else if bytes == packet {
+                    fan.view = VIEW_SAME
+                } else {
+                    fan.view_framed = if self.sending.contain_test { none } else { preframe_plain(bytes, fan.threshold) }
+                    fan.view_packet = bytes
+                    fan.view = VIEW_TRANSLATED
+                }
+            },
+            none => fan.view = VIEW_FAILED,
         }
     }
 
@@ -133991,7 +134049,22 @@ struct Fanout {
     threshold: i32
     framed: List<u8>?
     shared: Shared<List<u8>>?
+    // What the packet is to a client sent custom blocks as vanilla ones with no IDs of its own,
+    // once the first such client's worked it out, with its bytes where they're translated
+    // (CAL-2148).
+    view: u8 = VIEW_UNKNOWN
+    view_packet: List<u8> = List<u8>()
+    view_framed: List<u8>? = none
+    view_shared: Shared<List<u8>>? = none
 }
+
+// What a packet fanned out is to a client sent custom blocks as vanilla ones: not worked out yet,
+// the packet as it is, not sent at all, translated, or not translatable, which `send_bytes` sees to.
+const VIEW_UNKNOWN: u8 = 0
+const VIEW_SAME: u8 = 1
+const VIEW_SKIPPED: u8 = 2
+const VIEW_TRANSLATED: u8 = 3
+const VIEW_FAILED: u8 = 4
 
 fn connected_server(net: Net) -> (Network, Conn, Conn) {
     let port = net.listen("127.0.0.1", 0)!
