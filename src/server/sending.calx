@@ -38,6 +38,8 @@ import std.thread.{Task, set_name as thread_name}
 import world.chunk.{Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, WORLD_SURFACE}
 import world.pos.{ChunkPos}
 
+extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+
 /// Immutable chunk data queued for off-thread wire serialization and compression on codec workers.
 pub struct PendingChunk {
     pub pos: ChunkPos
@@ -210,7 +212,7 @@ impl Outbox {
     /// connection's encoder compressed it.
     pub fn compressed(mut self, body: own List<u8>, threshold: i32) {
         let norm = if threshold < 0 { -1 } else { threshold }
-        if not self.ending and not self.ended and not self.effective_encrypted and self.effective_threshold == norm and body.len() <= INLINE_BYTES {
+        if not self.ending and not self.ended and not self.effective_encrypted and self.effective_threshold == norm and body.len() <= MAX_FRAME {
             self.ensure_raw_header()
             match frame_body_into(body, mut self.raw_buf) {
                 ok => return,
@@ -224,7 +226,7 @@ impl Outbox {
 
     pub fn shared_compressed(mut self, body: own Shared<List<u8>>, threshold: i32) {
         let norm = if threshold < 0 { -1 } else { threshold }
-        if not self.ending and not self.ended and not self.effective_encrypted and self.effective_threshold == norm and body.value.len() <= INLINE_BYTES {
+        if not self.ending and not self.ended and not self.effective_encrypted and self.effective_threshold == norm and body.value.len() <= MAX_FRAME {
             self.ensure_raw_header()
             match frame_body_into(body.value, mut self.raw_buf) {
                 ok => return,
@@ -377,7 +379,15 @@ impl Outbox {
             return false
         }
         self.ensure_raw_header()
-        self.raw_buf.extend(framed)
+        let n = framed.len()
+        if n > 0usize {
+            let cur = self.raw_buf.len()
+            self.raw_buf.reserve(cur + n)
+            unsafe {
+                _ = memcpy(self.raw_buf.as_mut_ptr().add(cur), framed.as_ptr(), n)
+                self.raw_buf.set_len(cur + n)
+            }
+        }
         return true
     }
 
@@ -396,7 +406,15 @@ impl Outbox {
             return false
         }
         self.ensure_raw_header()
-        self.raw_buf.extend(framed)
+        let n = framed.len()
+        if n > 0usize {
+            let cur = self.raw_buf.len()
+            self.raw_buf.reserve(cur + n)
+            unsafe {
+                _ = memcpy(self.raw_buf.as_mut_ptr().add(cur), framed.as_ptr(), n)
+                self.raw_buf.set_len(cur + n)
+            }
+        }
         return true
     }
 
@@ -412,7 +430,7 @@ impl Outbox {
 
     fn clear_raw_buf(mut self) {
         self.raw_gated = false
-        if self.raw_buf.capacity() > 32768usize {
+        if self.raw_buf.capacity() > 131072usize {
             self.raw_buf = List<u8>()
         } else {
             self.raw_buf.clear()
@@ -558,10 +576,15 @@ struct CodecThread {
     exited: Sender<bool>? = none
 }
 
+const WORKER_CHUNK_CACHE_SLOTS: usize = 512
+
 struct WorkerScratch {
     enc_buf: List<u8> = List<u8>()
     scratch: List<u8> = List<u8>()
     sec_buf: List<u8> = List<u8>()
+    // Direct-mapped cache of recently compressed `ChunkShared` bodies so concurrent joiners
+    // hitting the same codec worker do not re-serialize and re-compress identical `(key, version)`.
+    chunk_cache: List<(i64, u64, i32, List<u8>)?> = List<(i64, u64, i32, List<u8>)?>()
 }
 
 impl WorkerScratch {
@@ -569,6 +592,36 @@ impl WorkerScratch {
         self.enc_buf = List<u8>()
         self.scratch = List<u8>()
         self.sec_buf = List<u8>()
+        self.chunk_cache = List<(i64, u64, i32, List<u8>)?>()
+    }
+
+    fn cache_slot(key: i64) -> usize {
+        let u = u64.wrap(key)
+        return usize.wrap(u ^ (u >> 17) ^ (u >> 34)) & (WORKER_CHUNK_CACHE_SLOTS - 1usize)
+    }
+
+    fn cached_chunk_hit(self, key: i64, version: u64, threshold: i32) -> usize? {
+        if self.chunk_cache.is_empty() {
+            return none
+        }
+        let slot = WorkerScratch.cache_slot(key)
+        if let entry = self.chunk_cache[slot] {
+            if entry.0 == key and entry.1 == version and entry.2 == threshold {
+                return some(slot)
+            }
+        }
+        return none
+    }
+
+    fn put_cached_chunk(mut self, key: i64, version: u64, threshold: i32, body: List<u8>) {
+        if self.chunk_cache.is_empty() {
+            self.chunk_cache.reserve(WORKER_CHUNK_CACHE_SLOTS)
+            for _ in 0..WORKER_CHUNK_CACHE_SLOTS {
+                self.chunk_cache.push(none)
+            }
+        }
+        let slot = WorkerScratch.cache_slot(key)
+        self.chunk_cache[slot] = some((key, version, threshold, body.copy()))
     }
 }
 
@@ -859,11 +912,21 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
             },
             Step.ChunkShared { pending, key, version } => {
                 let threshold = encoder.compression()
+                if threshold >= 0 {
+                    if let slot = ws.cached_chunk_hit(key, version, threshold) {
+                        if let entry = ws.chunk_cache[slot].take() {
+                            encode_body_step(mut encoder, entry.3, gated, mut w, mut ws.enc_buf, mut problems)
+                            ws.chunk_cache[slot] = some(entry)
+                            continue
+                        }
+                    }
+                }
                 let packet = encode_chunk_packet_with_scratch(pending.value.pos, pending.value.chunk.value, pending.value.light, pending.value.block_entities, mut ws.sec_buf)
                 match encoder.body_with_scratch(packet, mut ws.scratch) {
                     ok(body) => {
                         encode_body_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut problems)
                         if threshold >= 0 {
+                            ws.put_cached_chunk(key, version, threshold, body)
                             compressed.push(Compressed { key: key, version: version, body: body, threshold: threshold })
                         }
                     },

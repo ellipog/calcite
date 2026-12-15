@@ -18,6 +18,7 @@ import nbt.tag.{Accounter, read_any}
 import pack.resources.{KnownPack}
 import plugin.registries.{PluginRegistries, REGISTRY_COUNT, registry_name}
 import protocol.common.{ClientboundCustomPayload, ClientboundServerLinks, ClientboundUpdateTags, LinkKind, RegistryTags, ServerLink, TagIds}
+import protocol.compression.{compress}
 import protocol.configuration.{ClientboundRegistryData, ClientboundSelectKnownPacks, ClientboundUpdateEnabledFeatures}
 import protocol.state.{State}
 import protocol.wire.{MAX_STRING, Packet, Reader, Wire, Writer, write_packet}
@@ -72,6 +73,10 @@ pub struct Configuration {
     // know it, by their place.
     started: List<KnownPack?> = List<KnownPack?>()
     custom: Shared<PluginRegistries>? = none
+    // Lazily cached compressed frame bodies for `synced` and `full` at a given compression
+    // threshold so every joining player reuses one zlib pass per registry/tags packet.
+    synced_comp: (i32, List<Shared<List<u8>>?>)? = none
+    full_comp: (i32, List<Shared<List<u8>>?>)? = none
 }
 
 impl Configuration {
@@ -147,6 +152,7 @@ impl Configuration {
         self.known = offered.copy()
         self.offer = packet(ClientboundSelectKnownPacks { packs: offered.copy() })
         self.synced = synced
+        self.synced_comp = none
     }
 
     /// The configuration with `registries`' tags in place of those it had, as those `/reload`
@@ -161,6 +167,79 @@ impl Configuration {
             let last = self.full.len() - 1
             self.full[last] = tags
         }
+        self.synced_comp = none
+        self.full_comp = none
+    }
+
+    /// Ensures compressed frame bodies for `synced` (when `known`) or `full` are cached for
+    /// `threshold`, compressing each packet at or above `threshold` once across all joins.
+    pub fn ensure_compressed(mut self, known: bool, threshold: i32) {
+        if threshold < 0 {
+            return
+        }
+        let has_hit = if known {
+            match self.synced_comp {
+                some((t, _)) => t == threshold,
+                none => false,
+            }
+        } else {
+            match self.full_comp {
+                some((t, _)) => t == threshold,
+                none => false,
+            }
+        }
+        if has_hit {
+            return
+        }
+        let n = if known { self.synced.len() } else { self.full.len() }
+        var out = List<Shared<List<u8>>?>()
+        out.reserve(n)
+        let min_len = usize.wrap(threshold)
+        for i in 0..n {
+            let p_len = if known { self.synced[i].len() } else { self.full[i].len() }
+            if p_len >= min_len {
+                if known {
+                    match compress(self.synced[i], threshold) {
+                        ok(b) => out.push(some(Shared(b))),
+                        err(_) => out.push(none),
+                    }
+                } else {
+                    match compress(self.full[i], threshold) {
+                        ok(b) => out.push(some(Shared(b))),
+                        err(_) => out.push(none),
+                    }
+                }
+            } else {
+                out.push(none)
+            }
+        }
+        if known {
+            self.synced_comp = some((threshold, out))
+        } else {
+            self.full_comp = some((threshold, out))
+        }
+    }
+
+    /// Returns the cached compressed body for packet `i` of `synced`/`full` at `threshold`, if any.
+    pub fn compressed_at(self, known: bool, i: usize, threshold: i32) -> Shared<List<u8>>? {
+        if known {
+            if let (t, items) = self.synced_comp {
+                if t == threshold and i < items.len() {
+                    if let body = items[i] {
+                        return some(body.copy())
+                    }
+                }
+            }
+        } else {
+            if let (t, items) = self.full_comp {
+                if t == threshold and i < items.len() {
+                    if let body = items[i] {
+                        return some(body.copy())
+                    }
+                }
+            }
+        }
+        return none
     }
 
     /// The tags, as `update_tags` in game tells a client them, as `/reload` does, for a player a

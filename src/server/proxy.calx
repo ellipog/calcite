@@ -44,6 +44,7 @@ import std.crypto.{random_bytes}
 import std.net.{Conn, Event, Net}
 import std.time.{Instant}
 
+extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
 extern "C" fn memmove(to: *u8, from: *const u8, n: usize) -> *u8
 
 /// A record's kinds.
@@ -230,6 +231,100 @@ impl Records {
             }
         }
         return some((kind, body))
+    }
+
+    /// Reads the next record's body into `out` without allocating a new `List<u8>`, returning its
+    /// kind. When `kind == DATA`, consecutive `DATA` records can be coalesced with `drain_data_into`.
+    pub fn next_into(mut self, out: mut List<u8>) -> u8? ! DecodeError {
+        let left = self.data.len() - self.at
+        if left < 4 {
+            self.compact()
+            return none
+        }
+        let n = usize(u32_be(self.data, self.at))
+        if n == 0 or n > MOST_RECORD {
+            fail DecodeError { message: "a record of {n} bytes" }
+        }
+        if left < 4 + n {
+            self.compact()
+            return none
+        }
+        let kind = self.data[self.at + 4]
+        let body_len = n - 1
+        out.clear()
+        if body_len > 0usize {
+            out.reserve(body_len)
+            unsafe {
+                _ = memcpy(out.as_mut_ptr(), self.data.as_ptr().add(self.at + 5), body_len)
+                out.set_len(body_len)
+            }
+        }
+        self.at += 4 + n
+        self.finish_if_drained()
+        return some(kind)
+    }
+
+    /// Appends any immediately following complete `DATA` records into `out` so the proxy writes
+    /// them to the client socket in a single coalesced write.
+    pub fn drain_data_into(mut self, out: mut List<u8>) ! DecodeError {
+        loop {
+            let left = self.data.len() - self.at
+            if left < 5 {
+                return
+            }
+            if self.data[self.at + 4] != DATA {
+                return
+            }
+            let n = usize(u32_be(self.data, self.at))
+            if n == 0 or n > MOST_RECORD {
+                fail DecodeError { message: "a record of {n} bytes" }
+            }
+            if left < 4 + n {
+                return
+            }
+            let body_len = n - 1
+            if body_len > 0usize {
+                let cur = out.len()
+                out.reserve(cur + body_len)
+                unsafe {
+                    _ = memcpy(out.as_mut_ptr().add(cur), self.data.as_ptr().add(self.at + 5), body_len)
+                    out.set_len(cur + body_len)
+                }
+            }
+            self.at += 4 + n
+            self.finish_if_drained()
+        }
+    }
+
+    fn finish_if_drained(mut self) {
+        if self.at == self.data.len() {
+            let used = self.data.len()
+            self.at = 0
+            if self.data.capacity() > RECORDS_KEEP_CAP {
+                if used > RECORDS_KEEP_CAP {
+                    self.data.clear()
+                    self.quiet_drains = 0
+                    self.last_large = some(unsafe { Instant.now() })
+                } else {
+                    self.quiet_drains += 1
+                    let stale = match self.last_large {
+                        some(at) => ms_since(at) >= RECORDS_SHRINK_MS,
+                        none => true,
+                    }
+                    if self.quiet_drains >= RECORDS_SHRINK_DRAINS or stale {
+                        self.data = List<u8>()
+                        self.quiet_drains = 0
+                        self.last_large = none
+                    } else {
+                        self.data.clear()
+                    }
+                }
+            } else {
+                self.data.clear()
+                self.quiet_drains = 0
+                self.last_large = none
+            }
+        }
     }
 
     // Drops what's been taken once it's most of the buffer.
@@ -798,6 +893,8 @@ pub struct Proxy {
     challenge: i64 = 1
     // Shared scratch buffer for client socket reads and its shrink-hysteresis state.
     read_buf: ScratchBuf = ScratchBuf()
+    // Shared scratch buffer for coalesced server->client DATA forwarding without per-record allocs.
+    data_buf: ScratchBuf = ScratchBuf()
     // Whether any local server connection may currently hold an oversized `Records` buffer,
     // and when `tick()` last scanned them for time-based shrink.
     has_oversized_records: bool = false
@@ -1075,8 +1172,8 @@ impl Proxy {
         let had_oversized = records.capacity() > RECORDS_KEEP_CAP
         var bound = id
         loop {
-            let (kind, body) = match records.next() {
-                ok(some(r)) => r,
+            let kind = match records.next_into(mut self.data_buf.buf) {
+                ok(some(k)) => k,
                 ok(none) => break,
                 err(_) => {
                     records.clear()
@@ -1086,21 +1183,39 @@ impl Proxy {
             }
             match bound {
                 none => {
-                    if kind != HELLO or body.len() != 20 {
+                    if kind != HELLO or self.data_buf.buf.len() != 20 {
                         records.clear()
                         self.net.close(conn)
                         break
                     }
-                    let client_id = u32_be(body, 0)
-                    if not self.bind(conn, client_id, body[4..]) {
+                    let client_id = u32_be(self.data_buf.buf, 0)
+                    let token = self.data_buf.buf[4..]
+                    if not self.bind(conn, client_id, token) {
                         records.clear()
                         self.net.close(conn)
                         break
                     }
                     bound = some(client_id)
                 },
-                some(cid) => self.apply(cid, kind, body),
+                some(cid) => {
+                    if kind == DATA {
+                        match records.drain_data_into(mut self.data_buf.buf) {
+                            ok => self.apply_data(cid),
+                            err(_) => {
+                                records.clear()
+                                self.net.close(conn)
+                                break
+                            },
+                        }
+                    } else {
+                        let body = self.data_buf.buf.copy()
+                        self.apply(cid, kind, body)
+                    }
+                },
             }
+        }
+        if self.data_buf.finish_read() {
+            self.large_burst = true
         }
         if records.capacity() > RECORDS_KEEP_CAP {
             self.has_oversized_records = true
@@ -1145,6 +1260,40 @@ impl Proxy {
         }
         self.gated[slot] = some(g)
         return taken
+    }
+
+    // Fast path for server->client DATA records: mutates `self.gated[slot]` in place and writes
+    // directly from `self.data_buf.buf` without moving `Gated` or allocating a per-record copy.
+    fn apply_data(mut self, id: u32) {
+        let client = Conn.from_id(id)
+        let slot = client.slot()
+        if slot >= self.gated.len() {
+            return
+        }
+        var keep_status = false
+        var write_client: Conn? = none
+        if let g = mut self.gated[slot] {
+            if g.client != client {
+                return
+            }
+            if g.inbound.state == State.Status {
+                keep_status = true
+            }
+            g.out.wrote(self.data_buf.buf)
+            write_client = some(g.client)
+            g.answered = true
+            if g.given.capacity() > 0 {
+                g.given = List<u8>()
+            }
+            g.clean = false
+        }
+        if keep_status {
+            let copy = self.data_buf.buf.copy()
+            self.keep_status(copy)
+        }
+        if let wc = write_client {
+            self.net.write(wc, self.data_buf.buf)
+        }
     }
 
     // A record from the server for the client `id`.
