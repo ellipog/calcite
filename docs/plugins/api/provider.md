@@ -81,3 +81,68 @@ int32_t calcite_v1_permission_invalidate(uint64_t ctx);
 ```
 
 Returns 0 on success.
+
+## goal_remove
+
+Takes a goal out of a goal-driven mob type's goals or target goals, by its vanilla class name, in every mob of the type: those made from now on, and those already loaded from the next tick. The goal keeps its place but never starts, and one running stops at the mob's next full goal tick through its own `stop`. A name no vanilla goal has returns `not_found`. A name the type doesn't add, or adds only in some states, such as `BreakDoorGoal`, which a zombie adds only when it can break doors, is accepted and applies wherever the type adds it, including later, as a weapon or difficulty changes. An edit of a goal that an earlier edit of this plugin or another enabled plugin already covers, at the same priority or with either at -1, returns `conflict`. When the plugin is disabled, its mobs get the goal back at the next tick. A brain-driven type, such as a villager, and a type that isn't a mob return `unsupported`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 153 | 1.0 | global, load phase only | `providers` | `providers` | version-resilient |
+
+```c
+int32_t calcite_v1_goal_remove(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, const uint8_t* goal_ptr, size_t goal_len, int32_t priority);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `target` | `str` | The mob type, such as `minecraft:zombie`. |
+| `selector` | [`enum:GoalSelector`](types.md#goalselector) | Its goals or its target goals. |
+| `goal` | `str` | The goal's class name without its package, such as `RandomStrollGoal`. The skeleton's melee goal is `MeleeAttackGoal`. |
+| `priority` | `i32` | The priority the type adds it at, or -1 for every priority. |
+
+Returns 0 on success.
+
+## goal_move
+
+Gives a goal of a goal-driven mob type's goals or target goals another priority, by its vanilla class name, in every mob of the type, as `goal_remove` applies. The goal keeps its place in the order the type adds its goals, which is the order the selector asks them in, so moving it onto a priority another goal holds puts it before or after that goal as the type added them. As in vanilla, a goal only takes the controls of a running goal with a greater priority number, so goals of equal priority don't replace each other. Names, conflicts and the result of a disable are as for `goal_remove`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 154 | 1.0 | global, load phase only | `providers` | `providers` | version-resilient |
+
+```c
+int32_t calcite_v1_goal_move(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, const uint8_t* goal_ptr, size_t goal_len, int32_t priority, int32_t to);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `target` | `str` | The mob type, such as `minecraft:zombie`. |
+| `selector` | [`enum:GoalSelector`](types.md#goalselector) | Its goals or its target goals. |
+| `goal` | `str` | The goal's class name without its package, such as `RandomStrollGoal`. |
+| `priority` | `i32` | The priority the type adds it at, or -1 for every priority. |
+| `to` | `i32` | Its new priority, 0 or more. |
+
+Returns 0 on success.
+
+## goal_add
+
+Adds a goal of the plugin's own to a goal-driven mob type's goals or target goals, after those the type adds, in every mob of the type, as `goal_remove` applies. Its selector runs it through `mob_ai`'s `goal` op, with the returned handle as the target; no `mob_ai` claim is needed. Goals that several plugins add to one type come in load order. A type with a plugin goal ticks on the server's thread only, never on worker threads, which costs a server with many of its mobs some tick time. Removing or moving goals doesn't. When the plugin is disabled, the goal is taken out of its mobs at the next tick without a `stop` call; a mob it was running in drops its path and target where the goal held those controls. A brain-driven type, such as a villager, and a type that isn't a mob return `unsupported`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 155 | 1.0 | global, load phase only | `providers` | `providers` | version-resilient |
+
+```c
+int32_t calcite_v1_goal_add(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, int32_t priority, uint32_t flags, uint32_t every_tick, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `target` | `str` | The mob type, such as `minecraft:zombie`. |
+| `selector` | [`enum:GoalSelector`](types.md#goalselector) | Its goals or its target goals. |
+| `priority` | `i32` | Its priority, 0 or more. A lower number runs first and takes the controls of a running goal with a greater one. |
+| `flags` | `u32` | The controls it takes: 1 move, 2 look, 4 jump, 8 target. Other bits return `bad_argument`. |
+| `every_tick` | `bool` | Whether it ticks every tick, `requiresUpdateEveryTick`, else every other tick, as most vanilla goals. |
+
+Result: [`handle:provider`](README.md#handles). The goal, the target of its `goal` calls.
