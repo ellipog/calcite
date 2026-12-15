@@ -1876,6 +1876,8 @@ struct Player {
     center_x: i32 = 0
     center_z: i32 = 0
     view: i32 = 0
+    forward_move_tick: i32? = none
+    forward_velocity: (f64, f64) = (0.0, 0.0)
     // Their game mode and the one before it, as `ServerPlayerGameMode` keeps them, and what they
     // may do, as their `Abilities` (D239).
     mode: GameType = GameType.Survival
@@ -3945,6 +3947,78 @@ const EMPTY_STATUS_LEVEL: i32 = 44
 // `getNoiseBiome`'s `getChunk` (CAL-1263).
 const BIOMES_STATUS_LEVEL: i32 = 44
 
+fn chunk_wait_keys(reads: List<ChunkPos>, radius: i32) -> List<i64> {
+    var keys = List<i64>()
+    var seen = OpenHashSet<i64>()
+    for pos in reads {
+        let k = pos.pack()
+        if not seen.contains(k) {
+            seen.insert(k)
+            keys.push(k)
+        }
+    }
+    for pos in reads {
+        for x in pos.x - radius..pos.x + radius + 1 {
+            for z in pos.z - radius..pos.z + radius + 1 {
+                let k = ChunkPos { x: x, z: z }.pack()
+                if not seen.contains(k) {
+                    seen.insert(k)
+                    keys.push(k)
+                }
+            }
+        }
+    }
+    return keys
+}
+
+fn forward_heading(vx: f64, vz: f64) -> (i32, i32)? {
+    let speed2 = vx * vx + vz * vz
+    if speed2 < 0.25 {
+        return none
+    }
+    let scale = 8.0 / speed2.sqrt()
+    return some((i32.saturate((vx * scale + 0.5).floor()), i32.saturate((vz * scale + 0.5).floor())))
+}
+
+fn forward_corridor(center: ChunkPos, view: i32, hx: i32, hz: i32, keys: mut OpenHashSet<i64>) {
+    let length = f64(hx * hx + hz * hz).sqrt()
+    let dx = f64(hx) / length
+    let dz = f64(hz) / length
+    for ahead in 0..view + 1 {
+        let cx = i32.saturate((f64(ahead) * dx + 0.5).floor())
+        let cz = i32.saturate((f64(ahead) * dz + 0.5).floor())
+        for x in cx - 2..cx + 3 {
+            for z in cz - 2..cz + 3 {
+                keys.insert(ChunkPos { x: center.x + x, z: center.z + z }.pack())
+            }
+        }
+    }
+}
+
+@test
+fn forward_chunk_corridor() {
+    assert(forward_heading(0.0, 0.0) == none)
+    assert(forward_heading(0.0, -0.49) == none)
+    assert(forward_heading(0.0, -0.5) == some((0, -8)))
+    let center = ChunkPos { x: -3, z: -7 }
+    var keys = OpenHashSet<i64>()
+    forward_corridor(center, 20, 0, -8, mut keys)
+    assert(keys.len() == 125)
+    assert(keys.contains(ChunkPos { x: -5, z: -29 }.pack()))
+    assert(not keys.contains(ChunkPos { x: -3, z: -4 }.pack()))
+}
+
+@test
+fn movement_wait_keys() {
+    assert(chunk_wait_keys([], 2).is_empty())
+    let a = ChunkPos { x: 0, z: 0 }
+    let b = ChunkPos { x: 0, z: -1 }
+    assert(chunk_wait_keys([a], 0) == [a.pack()])
+    let keys = chunk_wait_keys([a, b], 2)
+    assert(keys.len() == 30 and keys[0] == a.pack() and keys[1] == b.pack())
+    assert(keys.contains(ChunkPos { x: -2, z: -3 }.pack()))
+}
+
 // A main-thread pass inside the tick (CAL-478), `pass_open`: the level whose chunk source it
 // waits in, or none for the server's; whether it's a join on that level's points of interest'
 // IO, which runs no tasks as it waits (CAL-527); each level's `in_tick` and light parking as
@@ -3956,6 +4030,7 @@ struct Pass {
     parked: List<bool>
     start: Instant
     steps: u64
+    chunk_wait: (usize, List<i64>, List<i64>)? = none
 }
 
 impl Pass {
@@ -4897,6 +4972,7 @@ struct CondReqs {
 }
 
 pub struct Network {
+    forward_corridors: Map<usize, List<(ChunkPos, i32, i32, i32)>> = Map<usize, List<(ChunkPos, i32, i32, i32)>>()
     // Plugins' handshake interceptions, configuration tasks and custom payload channels, none
     // till the plugin loader sets them (CAL-1565).
     net_hooks: NetHooks = NetHooks()
@@ -13363,6 +13439,49 @@ impl PeerLookup for Network {
     }
 }
 
+impl Network {
+    fn prioritize_forward_terrain(mut self) {
+        var next = Map<usize, List<(ChunkPos, i32, i32, i32)>>()
+        if self.chunk_priority_allowed() {
+            for c in self.connections {
+                let p = c else continue
+                let moved = p.player.forward_move_tick else continue
+                if self.ticks - moved > 1 or not in_world(p) or p.closing or p.gone or p.player.removed or p.player.awaiting or p.player.vehicle != none or p.player.view <= 0 {
+                    continue
+                }
+                let (vx, vz) = p.player.forward_velocity
+                let (hx, hz) = forward_heading(vx, vz) else continue
+                let d = p.player.dim
+                let center = ChunkPos.containing(p.player.x, p.player.z)
+                if not next.contains(d) {
+                    next.insert(d, [])
+                }
+                next[d].push((center, p.player.view, hx, hz))
+            }
+        }
+        for (d, _) in self.forward_corridors {
+            if not next.contains(d) {
+                self.levels[d].prioritize_forward_chunks([])
+            }
+        }
+        for (d, corridors) in next {
+            if self.forward_corridors.contains(d) and self.forward_corridors[d] == corridors {
+                continue
+            }
+            var keys = OpenHashSet<i64>()
+            for (center, view, hx, hz) in corridors {
+                forward_corridor(center, view, hx, hz, mut keys)
+            }
+            var ordered = List<i64>()
+            for k in keys {
+                ordered.push(k)
+            }
+            self.levels[d].prioritize_forward_chunks(ordered)
+        }
+        self.forward_corridors = next
+    }
+}
+
 impl WholeTick for Network {
     // `processPacketsAndTick` runs the packets held for the tick first (CAL-150). Each phase is
     // a window of plugins' `block_rules` calls, where any level has claims (CAL-2203).
@@ -13370,6 +13489,7 @@ impl WholeTick for Network {
         self.open_rules()
         let p_sched_0 = self.profiler.clock_ns()
         self.run_scheduled(now)
+        self.prioritize_forward_terrain()
         // What a packet handled off the server's queue left for its sender once they're back
         // (CAL-412).
         self.kill_deferred()
@@ -113948,6 +114068,10 @@ impl Network {
         con.player.known_x = con.player.x - sx
         con.player.known_y = con.player.y - sy
         con.player.known_z = con.player.z - sz
+        if packet and walk and self.chunk_priority_allowed() {
+            con.player.forward_move_tick = some(self.ticks)
+            con.player.forward_velocity = (con.player.known_x, con.player.known_z)
+        }
         self.rider_known_told(con)
         con.player.moved_this_tick = true
         if moved_enough(con.player.known_x, con.player.known_y, con.player.known_z) {
@@ -114621,9 +114745,7 @@ impl Network {
         if con.player.mode == GameType.Spectator and con.player.based {
             return
         }
-        for pos in move_reads {
-            _ = self.read_now(d, pos)
-        }
+        self.finish_move_reads(d, move_reads)
     }
 
     // A move the server turns back (D420): the player put where they were, `at`, turned as the
@@ -127400,6 +127522,33 @@ impl Network {
         return self.read_at(d, pos, FULL_STATUS_LEVEL, false)
     }
 
+    fn chunk_priority_allowed(self) -> bool {
+        return not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying()
+    }
+
+    fn finish_move_reads(mut self, d: usize, reads: List<ChunkPos>) {
+        if reads.len() < 2 or self.dry != none or not self.chunk_priority_allowed() or not self.pass_allowed() {
+            for pos in reads {
+                _ = self.read_now(d, pos)
+            }
+            return
+        }
+        let keys = chunk_wait_keys(reads, 1)
+        let generation = chunk_wait_keys(reads, 2)
+        let (old_light, old_generation) = self.levels[d].prioritize_chunk_wait(keys, generation)
+        for pos in reads {
+            self.levels[d].load_now(pos)
+        }
+        self.level_lines()
+        self.levels[d].dispatch()
+        for pos in reads {
+            if not self.levels[d].reached(pos, FULL_STATUS_LEVEL, false) {
+                _ = self.main_pass(d, pos, FULL_STATUS_LEVEL, false, prepared: true)
+            }
+        }
+        _ = self.levels[d].prioritize_chunk_wait(old_light, old_generation)
+    }
+
     /// A block read of the server's own in the chunk `pos` of the level `d`, loading it where it
     /// isn't, for tests that compare other reads with one.
     pub fn read_chunk_now(mut self, d: usize, pos: ChunkPos) -> bool {
@@ -127467,9 +127616,16 @@ impl Network {
     // of the level `d` to be at the status whose level is `level`, with its starts where
     // `starts`, as vanilla's `getChunk` waits in its chunk source's `managedBlock` (CAL-478),
     // `pass_open`'s for that level alone. Whether it's there.
-    fn main_pass(mut self, d: usize, pos: ChunkPos, level: i32, starts: bool) -> bool {
+    fn main_pass(mut self, d: usize, pos: ChunkPos, level: i32, starts: bool, prepared: bool = false) -> bool {
         let opened = self.pass_open(some(d), false) else return false
         var p = opened
+        if not prepared and self.chunk_priority_allowed() {
+            let radius = if level == FULL_STATUS_LEVEL { 1 } else { 0 }
+            let keys = chunk_wait_keys([pos], radius)
+            let generation = chunk_wait_keys([pos], radius * 2)
+            let (old_light, old_generation) = self.levels[d].prioritize_chunk_wait(keys, generation)
+            p.chunk_wait = some((d, old_light, old_generation))
+        }
         loop {
             let there = self.levels[d].reached(pos, level, starts) or self.levels[d].terrain_blocked(some(pos))
             if not self.pass_more(mut p, there) {
@@ -127733,6 +127889,9 @@ impl Network {
 
     // Closes the pass `p` (CAL-478): its levels back in their tick as they were.
     fn pass_close(mut self, p: own Pass) {
+        if let (d, light, generation) = p.chunk_wait {
+            _ = self.levels[d].prioritize_chunk_wait(light.copy(), generation.copy())
+        }
         self.pass_resume(p)
         // Replaying, the reads of saved starts recorded after it, up to the next pass or what's
         // handed over next, for what the server reads after it (CAL-526).
