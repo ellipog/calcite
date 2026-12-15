@@ -328,7 +328,7 @@ import worldgen.shapes.{concrete_of, mossy_topper, touches_liquid, update_from_n
 import worldgen.generator.{JigsawPlacement, Placement as GenPlacement, StructurePlacement, TemplatePlacement}
 import worldgen.pieces.{Start}
 import worldgen.template.{Bounds, CLOCKWISE_180, CLOCKWISE_90, COUNTERCLOCKWISE_90, FRONT_BACK, LEFT_RIGHT, MIRROR_NONE, ROTATION_NONE, EntityInfo, Template, TemplateAsk, template_path_valid, template_tag}
-import worldgen.block_entities.{light_limit, trial_config as trial_config_read}
+import worldgen.block_entities.{light_limit, randomizable as loot_container_kind, trial_config as trial_config_read}
 import world.containers.{Opening, Part, items_of, keep_items, opening, put_items, start_open, stop_open}
 import world.container_loot.{vehicle_loot, loot_table_of, trade_exploring, unpack_loot, whole_id}
 import world.inventory.{EnderChest, Inventory, MENU_SLOTS, equipment_names, kept_pick}
@@ -1507,6 +1507,17 @@ impl LentWorlds for LentLevels {
         let total = level.value.state_total()
         unsafe { _ = level.into_ptr() }
         return total
+    }
+
+    fn loot_container(self, dim: usize, state: u32) -> bool {
+        let lent = self.level(dim) else return false
+        let level = unsafe { level_at(lent.at) }
+        let env = level.value.shared_env()
+        unsafe { _ = level.into_ptr() }
+        let shared = env else return false
+        let f = shared.value.facts.copy()
+        let kind = f.block_entity_kind(f.block(state)) else return false
+        return loot_container_kind(kind)
     }
 }
 
@@ -5495,6 +5506,7 @@ pub struct Network {
     // them out (CAL-63, D283), and the lent state, entity IDs, unique seeds, loot random
     // sequences and map IDs, which every phase draws from the one region, as it holds it alone.
     regions: Regions<Whole, i32>
+    lockstep_topology: (usize, usize)? = none
     // Pausing when empty (CAL-105): `pause-when-empty-seconds`, 0 for never, as a test's network
     // has it until it's set, and the ticks there have been no players, as `emptyTicks` counts
     // them; and the ticks since everyone was last told everyone's latency, as
@@ -11571,6 +11583,20 @@ impl Network {
     /// recorded, and where it first didn't.
     pub fn report(self) -> Report {
         return self.link.report()
+    }
+
+    pub fn lockstep_region_counts(self) -> (usize, usize) {
+        return (self.regions.entity_owners.total_regions(), self.regions.actors.len() - 1)
+    }
+
+    pub fn watch_lockstep_topology(mut self) {
+        self.lockstep_topology = some(self.lockstep_region_counts())
+    }
+
+    pub fn finish_lockstep_dump(mut self) ! String {
+        try self.link.finish_packet_dump()
+        let (logical, actors) = self.lockstep_topology ?? self.lockstep_region_counts()
+        println("lockstep topology: pool={unsafe { workers() }}, peak-logical-owners={logical}, peak-world-actors={actors}")
     }
 
     /// How many connections are open.
@@ -21320,6 +21346,10 @@ impl Network {
         let placed = self.placed_players()
         let tickets = collect_ticket_anchors(self.levels)
         _ = self.regions.barrier_with_tickets(placed, tickets)
+        if let prior = self.lockstep_topology {
+            let (logical, actors) = self.lockstep_region_counts()
+            self.lockstep_topology = some((prior.0.max(logical), prior.1.max(actors)))
+        }
         for d in 0..self.levels.len() {
             let ids = self.regions.entity_owners.regions_in(d)
             if ids.len() <= 1 {
@@ -25251,7 +25281,7 @@ impl Network {
         for w in writes {
             let dim = usize(AbiHandle { raw: w.world }.index())
             if dim >= self.levels.len() or AbiHandle.make(HANDLE_WORLD, u32.wrap(dim), 1).raw != w.world { continue }
-            self.levels[dim].queue.push(LevelEntry.Set(PluginBlock { x: w.x, y: w.y, z: w.z, state: w.state, flags: w.flags }))
+            self.levels[dim].queue.push(LevelEntry.Set(PluginBlock { x: w.x, y: w.y, z: w.z, state: w.state, flags: w.flags, loot: w.loot.copy() }))
         }
     }
 
@@ -25267,6 +25297,13 @@ impl Network {
     // Where it replaces a hopper whose tick yielded, the rest of that tick is dropped.
     fn plugin_set(mut self, d: usize, s: PluginBlock, generation: u32) {
         self.give_env(d)
+        if let (table, seed) = s.loot {
+            let outer = self.levels[d].queue.generation
+            self.levels[d].queue.generation = generation + 1
+            self.plugin_container_loot(d, s.x, s.y, s.z, table, seed)
+            self.levels[d].queue.generation = outer
+            return
+        }
         self.ensure_recipes()
         self.levels[d].recipes = self.world.recipes.copy()
         let outer = self.levels[d].queue.generation
@@ -25281,6 +25318,19 @@ impl Network {
         self.restore_sequences(previous)
         self.levels[d].queue.generation = outer
         self.heard_now(d)
+    }
+
+    fn plugin_container_loot(mut self, d: usize, x: i32, y: i32, z: i32, table: String, seed: i64) {
+        if not self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) { return }
+        let target = Accessor.Block(d, x, y, z)
+        let Tag.Compound(saved) = self.data_read(target) else return
+        if not saved.contains("id") { return }
+        let Tag.Str(kind) = saved["id"] else return
+        if not loot_container_kind(kind) { return }
+        var data = saved.copy()
+        data.insert(String("LootTable"), Tag.Str(table.copy()))
+        data.insert(String("LootTableSeed"), Tag.Long(seed))
+        if let err(_) = self.data_write(target, Tag.Compound(data)) { return }
     }
 
     fn plugin_enabled(self, owner: usize) -> bool {
@@ -25440,6 +25490,13 @@ impl Network {
             PlayerChange.Mode(raw, mode) => {
                 let slot = self.plugin_slot(raw, leaving) else return
                 _ = self.change_mode(slot, mode, leaving == some(raw))
+            },
+            PlayerChange.Heal(raw, amount) => {
+                let slot = self.plugin_slot(raw) else return
+                if let c = mut self.connections[slot] {
+                    let (max_health, _) = player_maxes(c.player.attributes)
+                    heal(mut c.player.entity_data, amount, max_health)
+                }
             },
             // `sendSystemMessage(message, overlay)`: hidden chat still shows a hotbar line.
             PlayerChange.Send(raw, text, overlay) => {

@@ -1,6 +1,7 @@
 module test.cal_1580
 
 import java.uuid.{Uuid}
+import nbt.tag.{Accounter, Tag}
 import nbt.snbt.{parse as snbt}
 import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerCommand, ServerboundPlayerLoaded, ServerboundSetCarriedItem, ServerboundUseItem}
 import protocol.state.{State}
@@ -14,11 +15,15 @@ import server.level.{Level}
 import server.log.{Entry}
 import server.regions.{Owners}
 import std.crypto.{RsaKey}
-import std.fs.{read_text}
+import std.fs.{Kind, read, read_text, walk}
 import std.json.{Json, parse}
 import std.net.{Net}
 import std.pool.{set_workers, workers}
+import std.path.{file_name, parent_dir}
+import storage.level.{DataPacks, LevelData}
+import storage.players.{PlayerFiles}
 import storage.regions.{RegionStorage}
+import storage.world.{WorldFolder, read_compressed}
 import test.cal_1448.{BrightPen, NoWear}
 import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, one_player, open_server, packet, stopped, with_enchantment_effect, with_registries}
 import world.advancements.{Advancements}
@@ -34,6 +39,7 @@ import world.experience_orb.{Follower}
 import world.leash.{Held}
 import world.living.{Kinetic, KineticCondition, LivingFacts, Reach, Shown, StabDue}
 import world.mob.{ENDER_DRAGON, Mob, PIG}
+import world.modes.{Difficulty, GameType}
 import world.movement.{MovementStates, Mover}
 import world.path_finder.{Seeker, default_maluses, find_path}
 import world.paths.{PathStates, PathTypeCache}
@@ -434,6 +440,70 @@ fn saved(folder: String, x: i32, tag: str) -> List<u8> {
     check(text.contains(tag), "missing {tag} in save: {text}")
     root.write_unnamed(mut bytes)
     return bytes
+}
+
+fn open_fixture_level(rig: mut Rig, folder: String) -> WorldFolder {
+    var lines = List<Entry>()
+    let files = WorldFolder.open(String(WORLDS), folder.copy(), mut lines)!
+    var data = LevelData.new_world(String("split fixture"), GameType.Survival, Difficulty.Normal, false, DataPacks { enabled: ["vanilla"], disabled: [] }, 0)
+    data.time = i64(rig.game_time())
+    rig.server.set_level(some(data), String("split fixture"), String("calcite"))
+    rig.server.open_saving(PlayerFiles.open(files), files.path.copy())
+    return files
+}
+
+fn fixture_files(folder: String) -> List<String> {
+    var paths = List<String>()
+    for entry in walk(folder.copy())! {
+        let name = file_name(entry.path) ?? String()
+        if entry.kind == Kind.File and (name.ends_with(".mca") or name.ends_with(".mcc") or name == "level.dat") {
+            paths.push(entry.path[folder.len() + 1..].copy())
+        }
+    }
+    return paths
+}
+
+fn fixture_level(path: String) -> List<u8> {
+    var accounter = Accounter.unlimited()
+    var root = read_compressed(path, mut accounter)!
+    if let Tag.Compound(data) = mut root.find("Data") {
+        // This in-process fixture does not record wall-clock time.
+        check(data.remove("LastPlayed") != none, "missing LastPlayed")
+    } else {
+        panic("missing level Data")
+    }
+    var bytes = List<u8>()
+    Tag.Compound(root).write_unnamed(mut bytes)
+    return bytes
+}
+
+fn fixture_world(folder: String) -> List<(String, List<u8>)> {
+    let paths = fixture_files(folder.copy())
+    check(paths.contains(String("level.dat")), "fixture saved no level.dat")
+    var files = List<(String, List<u8>)>()
+    var regions: usize = 0
+    var entities: usize = 0
+    for path in paths {
+        if path == "level.dat" {
+            files.push((path.copy(), fixture_level("{folder}/{path}")))
+            continue
+        }
+        let dir = parent_dir(path) ?? String()
+        let kind = file_name(dir) ?? String()
+        if kind == "region" { regions += 1 }
+        if kind == "entities" { entities += 1 }
+        var bytes = read("{folder}/{path}")!
+        if path.ends_with(".mca") {
+            // Anvil's second header sector contains per-chunk wall-clock write timestamps only.
+            check(bytes.len() >= 8192, "{path}: short region header")
+            for i in 4096usize..8192 {
+                bytes[i] = 0
+            }
+        }
+        files.push((path.copy(), bytes))
+    }
+    check(regions >= 2 and entities >= 2, "fixture did not save both populations")
+    return files
 }
 
 fn step(rig: mut Rig, results: mut List<String>) {
@@ -2564,12 +2634,13 @@ fn live_east(rig: mut Rig, threads: usize) -> usize {
     return east
 }
 
-fn live(v: Vanilla, rsa: RsaKey, threads: usize) -> (List<String>, List<u8>) {
+fn live(v: Vanilla, rsa: RsaKey, threads: usize) -> (List<String>, List<u8>, List<(String, List<u8>)>) {
     set_workers(threads)
     let folder = "cal1580-{threads}"
     // Natural spawns during login consume IDs before seed_entities runs.
     let (made, a) = one_player(v, rsa, folder.copy(), "West", true, some(100))
     var rig = made
+    let files = open_fixture_level(mut rig, folder.copy())
     let b = live_east(mut rig, threads)
     rig.server.seed_entities(123123)
     rig.server.reseed_levels(0, 5779)
@@ -2579,6 +2650,8 @@ fn live(v: Vanilla, rsa: RsaKey, threads: usize) -> (List<String>, List<u8>) {
     let west = rig.server.entity_region(0, rig.clients[a].id)
     let east = rig.server.entity_region(0, rig.clients[b].id)
     check(west != none and east != none and west != east, "no live split: {west}, {east}")
+    let (logical, actors) = rig.server.lockstep_region_counts()
+    println("split fixture: pool={unsafe { workers() }}, logical-owners={logical}, world-actors={actors}")
     var results = List<String>()
     rig.console(String("summon pig 1 -60 1 \{Age:-100,Tags:[\"first\"]\}"))
     rig.console(String("summon pig 1025 -60 1 \{Age:-200,Tags:[\"second\"]\}"))
@@ -2599,7 +2672,14 @@ fn live(v: Vanilla, rsa: RsaKey, threads: usize) -> (List<String>, List<u8>) {
     check(age(mut rig, "first").ends_with(": -96") and age(mut rig, "second").ends_with(": -196"), "pig turns")
     check(rig.server.spawn_masks(0).len() == 3, "missing live category masks")
     convoy(rig, east)
+    rig.console("setblock 1 -61 1 stone")
+    rig.console("setblock 1025 -61 1 stone")
     stopped(mut rig)
+    var lines = List<Entry>()
+    files.close(mut lines)
+    // Compare the split save before the reopened world's command minecarts record wall-clock
+    // times in LastOutput. The callback and merge checks below exercise that reopened world.
+    let world = fixture_world("{WORLDS}/{folder}")
     var bytes = saved(folder, 0, "first")
     bytes.extend(saved(folder, 64, "second"))
     let net = Net.new()!
@@ -2674,7 +2754,7 @@ fn live(v: Vanilla, rsa: RsaKey, threads: usize) -> (List<String>, List<u8>) {
     convoy(reopened, none)
     results.push(age(mut reopened, "second"))
     stopped(mut reopened)
-    return (results, bytes)
+    return (results, bytes, world)
 }
 
 fn diagnostics(v: Vanilla, rsa: RsaKey, threads: usize, trace: bool, tape: bool) -> (List<String>, String, String) {
@@ -2828,9 +2908,9 @@ pub fn main() {
     let hits = remote_hits(v, rsa, true)
     check(control == hits, "remote hit changed a shooter before delivery: {control}, {hits}")
     projectiles(v, rsa)
-    let (one, saved_one) = live(v, rsa, 1)
+    let (one, saved_one, world_one) = live(v, rsa, 1)
     markers()
-    let (many, saved_many) = live(v, rsa, 4)
+    let (many, saved_many, world_many) = live(v, rsa, 4)
     markers()
     set_workers(original)
     check(one.len() == many.len(), "different number of ticks")
@@ -2838,5 +2918,10 @@ pub fn main() {
         check(one[i] == many[i], "tick {i}: 1 worker {one[i]}, 4 workers {many[i]}")
     }
     check(saved_one == saved_many, "entity chunk NBT changed with the worker count")
+    check(world_one.len() == world_many.len(), "split fixture save file count changed with worker count")
+    for i in 0..world_one.len() {
+        check(world_one[i] == world_many[i], "split fixture: {world_one[i].0} differs from {world_many[i].0}")
+    }
+    println("split fixture: identical region, entity and level saves ({world_one.len()} files)")
     println("ok")
 }
