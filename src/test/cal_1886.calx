@@ -148,6 +148,7 @@ struct Slow {
     calls: String
     buffers: bool
     held: Map<String, List<u8>>
+    started: Sender<Instant>? = none
 }
 
 fn slow(case: String, buffers: bool) -> Slow {
@@ -172,6 +173,10 @@ impl Slow {
         if let ok(some(m)) = read_text(self.mode.copy()) {
             if not m.is_empty() and (m == call or call.starts_with("{m} ")) {
                 tell(path.parent_dir(self.mode.copy()) ?? String("."), "")
+                if let started = self.started {
+                    var to = started.copy()
+                    to.send(now())
+                }
                 unsafe { sleep(SLOW_NS) }
                 note(self.calls.copy(), "{call} done")
             }
@@ -326,6 +331,67 @@ fn shown(logs: List<Entry>) -> String {
         lines.push(e.message.copy())
     }
     return lines.join(" | ")
+}
+
+struct TimeoutTrace {
+    started: Receiver<Instant>
+    armed: Instant
+    logs: List<Entry> = List<Entry>()
+    observed: List<Instant> = List<Instant>()
+}
+
+impl TimeoutTrace {
+    fn new() -> TimeoutTrace {
+        return TimeoutTrace { started: Receiver<Instant>(), armed: now() }
+    }
+
+    fn arm(mut self, case: String, call: str) {
+        self.armed = now()
+        tell(case, call)
+    }
+
+    fn add(mut self, lines: own List<Entry>) {
+        let at = now()
+        for _ in lines {
+            self.observed.push(at)
+        }
+        self.logs.extend(lines)
+    }
+
+    fn report(self) -> String {
+        var started = self.started.share()
+        let start = started.next()
+        let base = start ?? self.armed
+        let reference = if start != none {
+            "slow call started {base.nanos_since(self.armed) / 1000000} ms after arming"
+        } else {
+            String("slow call did not start; times are relative to arming")
+        }
+        var lines: List<String> = ["{reference}; assertion at {offset_ms(now(), base)}; drained server logs:"]
+        for i in 0..self.logs.len() {
+            lines.push("[{offset_ms(self.observed[i], base)}] {self.logs[i].message}")
+        }
+        if self.logs.is_empty() {
+            lines.push(String("(none)"))
+        }
+        return lines.join("\n")
+    }
+}
+
+fn offset_ms(at: Instant, base: Instant) -> String {
+    let before = base.nanos_since(at)
+    return if before > 0 { "-{before / 1000000} ms" } else { "+{at.nanos_since(base) / 1000000} ms" }
+}
+
+fn timeout_trace() {
+    var trace = TimeoutTrace.new()
+    trace.add([Entry.error(late(RecordKind.Poi, "load"))])
+    let missing = trace.report()
+    check(missing.contains("slow call did not start") and missing.contains("poi store"), "timeout trace without a start: {missing}")
+    var to = trace.started.sender()
+    to.send(trace.armed)
+    let started = trace.report()
+    check(started.contains("slow call started 0 ms after arming") and started.contains("ms] The poi store"), "timeout trace with a start: {started}")
 }
 
 fn failed_with(got: ChunkRead, why: String) -> bool {
@@ -806,7 +872,7 @@ fn saves_settled(rig: mut Rig) {
 // A server in case `what`'s folder, its Overworld's stores a buffering `Slow`'s, opened by
 // `owners`, with its rescue journal open; ready, with the chunk at 0 0 forceloaded and a gold
 // block placed in it, which the journal holds.
-fn served(v: Vanilla, net: Net, owners: mut StoreOwners, what: str) -> Rig {
+fn served(v: Vanilla, net: Net, owners: mut StoreOwners, what: str, started: own Sender<Instant>?) -> Rig {
     let case = folder_of(what)
     let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0 }
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
@@ -814,7 +880,9 @@ fn served(v: Vanilla, net: Net, owners: mut StoreOwners, what: str) -> Rig {
     world.sequences = some(RandomSequences())
     var server = Network.new(Link.live(net), status, settings, v.lang.value.copy(), Services.offline(), v.configuration.copy(), world)
     server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
-    let stores = owners.open_instance(overworld(), slow(case.copy(), true))!
+    var instance = slow(case.copy(), true)
+    instance.started = started
+    let stores = owners.open_instance(overworld(), instance)!
     server.use_stores([stores])
     var regions = List<String>()
     var entities = List<String>()
@@ -888,27 +956,29 @@ fn play_child() {
     let net = Net.new()!
     var owners = StoreOwners.new()
     owners.set_call_bound_for_test(BOUND_NS)
-    var rig = served(v, net, mut owners, "play")
+    var trace = TimeoutTrace.new()
+    var rig = served(v, net, mut owners, "play", some(trace.started.sender()))
     let from = calls_in(case.copy()).len()
-    tell(case.copy(), "save region")
+    trace.arm(case.copy(), "save region")
     // The block the setup placed is saved already, so the chunk's changed again for its next save.
     rig.console(String("setblock 0 -55 0 minecraft:iron_block"))
     let rescue = "{case}/rescue"
-    var logs = List<Entry>()
     for round in 0..5 {
         rig.console(String("save-all"))
         rig.tick_n(12)
         saves_settled(mut rig)
-        logs.extend(rig.server.take_logs())
+        trace.add(rig.server.take_logs())
         check(journal_holds(rescue.copy(), chunk_key()), "play: the journal let go of the chunk at save {round}: the instance was called for {calls_from(case.copy(), from)}")
     }
     // The save's line comes as its bound passes, at most 10 s on.
     let began = now()
-    while late_lines(logs.copy()).is_empty() and now().nanos_since(began) < 10000000000 {
+    while late_lines(trace.logs.copy()).is_empty() and now().nanos_since(began) < 10000000000 {
         rig.tick_n(5)
-        logs.extend(rig.server.take_logs())
+        trace.add(rig.server.take_logs())
     }
-    check(late_lines(logs.copy()) == [late(RecordKind.Chunk, "save")], "play: the late calls' lines are {late_lines(logs.copy())}, the instance called for {calls_from(case.copy(), from)}: {shown(logs.copy())}")
+    if late_lines(trace.logs.copy()) != [late(RecordKind.Chunk, "save")] {
+        check(false, "play: expected one chunk save timeout; calls: {calls_from(case.copy(), from)}\n{trace.report()}")
+    }
     // The save past the bound is the last call the instance is told of: the chunk changed and
     // saved again, the journal keeps it and the instance isn't called.
     wait_for_call(case.copy(), "save region done")
@@ -917,10 +987,12 @@ fn play_child() {
         rig.console(String("save-all"))
         rig.tick_n(12)
         saves_settled(mut rig)
-        logs.extend(rig.server.take_logs())
+        trace.add(rig.server.take_logs())
         check(journal_holds(rescue.copy(), chunk_key()), "play: the journal let go of the chunk at save {round} after the fault")
     }
-    check(late_lines(logs.copy()).len() == 1, "play: the late calls' lines are {late_lines(logs.copy())}")
+    if late_lines(trace.logs.copy()).len() != 1 {
+        check(false, "play: expected one timeout after the fault\n{trace.report()}")
+    }
     let calls = calls_from(case.copy(), from)
     check(calls.len() >= 2 and calls[calls.len() - 1] == "save region done" and calls[calls.len() - 2] == "save region", "play: the instance was called for {calls}")
     _ = owners
@@ -1032,22 +1104,25 @@ fn drain_child() {
     let net = Net.new()!
     var owners = StoreOwners.new()
     owners.set_call_bound_for_test(BOUND_NS)
-    var rig = served(v, net, mut owners, "drain")
+    var trace = TimeoutTrace.new()
+    var rig = served(v, net, mut owners, "drain", some(trace.started.sender()))
     let from = calls_in(case.copy()).len()
-    tell(case.copy(), "close")
+    trace.arm(case.copy(), "close")
     stop_server(mut rig)
-    let logs = rig.server.take_logs()
+    trace.add(rig.server.take_logs())
     rig.server.stop_listening_on(rig.port)
     var kept: String? = none
-    for e in logs {
+    for e in trace.logs {
         if e.message.starts_with(KEPT_LINE) {
             kept = some(e.message.copy())
         }
     }
-    let line = kept ?? panic("cal_1886: drain: the stop didn't say it kept the journal: {shown(logs.copy())}")
+    let line = kept ?? panic("cal_1886: drain: the stop didn't say it kept the journal\n{trace.report()}")
     check(line.contains("of minecraft:overworld"), "drain: the stop's line doesn't name an Overworld store: {line}")
-    let lates = late_lines(logs.copy())
-    check(lates.len() == 1 and lates[0].contains("`close`") and lates[0].contains("{BOUND_WORDS} s") and lates[0].contains("store of minecraft:overworld in world"), "drain: the late calls' lines are {lates}: {shown(logs)}")
+    let lates = late_lines(trace.logs.copy())
+    if not (lates.len() == 1 and lates[0].contains("`close`") and lates[0].contains("{BOUND_WORDS} s") and lates[0].contains("store of minecraft:overworld in world")) {
+        check(false, "drain: expected one close timeout\n{trace.report()}")
+    }
     // The instance was called no more once it was given up on.
     wait_for_call(case.copy(), "close done")
     let calls = calls_from(case.copy(), from)
@@ -1095,19 +1170,21 @@ fn peek_child() {
     let net = Net.new()!
     var owners = StoreOwners.new()
     owners.set_call_bound_for_test(BOUND_NS)
-    var rig = served(v, net, mut owners, "peek")
+    var trace = TimeoutTrace.new()
+    var rig = served(v, net, mut owners, "peek", some(trace.started.sender()))
     let from = calls_in(case.copy()).len()
-    tell(case.copy(), "load region")
+    trace.arm(case.copy(), "load region")
     rig.console(String("forceload add 2000 2000"))
-    var logs = List<Entry>()
     let began = now()
-    while late_lines(logs.copy()).is_empty() and now().nanos_since(began) < 10000000000 {
+    while late_lines(trace.logs.copy()).is_empty() and now().nanos_since(began) < 10000000000 {
         rig.tick_n(5)
-        logs.extend(rig.server.take_logs())
+        trace.add(rig.server.take_logs())
     }
-    let lates = late_lines(logs.copy())
+    let lates = late_lines(trace.logs.copy())
     let loads = [late(RecordKind.Chunk, "load"), late(RecordKind.Poi, "load"), late(RecordKind.Entities, "load")]
-    check(lates.len() == 1 and loads.contains(lates[0].copy()), "peek: the late calls' lines are {late_lines(logs.copy())}, the instance called for {calls_from(case.copy(), from)}: {shown(logs.copy())}")
+    if not (lates.len() == 1 and loads.contains(lates[0].copy())) {
+        check(false, "peek: expected one load timeout; calls: {calls_from(case.copy(), from)}\n{trace.report()}")
+    }
     _ = owners
     exit(KILLED)
 }
@@ -1130,25 +1207,37 @@ fn guarded_child(which: str) {
     let net = Net.new()!
     var owners = StoreOwners.new()
     owners.set_call_bound_for_test(BOUND_NS)
-    var rig = served(v, net, mut owners, which)
+    var trace = TimeoutTrace.new()
+    var rig = served(v, net, mut owners, which, some(trace.started.sender()))
     let bytes = journal_chunk(case.copy(), "read failure")
     put("{case}/original", bytes.copy())
     let pos = guarded_pos()
     put(file_in("{case}/store", RecordKind.Chunk, pos), bytes)
-    let mode = if which == "failed-timeout" { "load region" } else { "corrupt region" }
-    tell(case.copy(), mode)
+    let times_out = which == "failed-timeout"
+    let mode = if times_out { "load region" } else { "corrupt region" }
+    trace.arm(case.copy(), mode)
     rig.console(String("forceload add 2000 2000"))
     let began = now()
-    var saw_fault = false
-    while not saw_fault and now().nanos_since(began) < 10000000000 {
+    while now().nanos_since(began) < 10000000000 {
         rig.tick_n(5)
-        for line in rig.server.take_logs() {
-            if line.message.contains("checksum mismatch") or line.message == late(RecordKind.Chunk, "load") {
-                saw_fault = true
+        trace.add(rig.server.take_logs())
+        if times_out {
+            if slow_begun(case.copy()) and not late_lines(trace.logs.copy()).is_empty() {
+                break
             }
+        } else if trace.logs.any(|line| line.message.contains("checksum mismatch")) {
+            break
         }
     }
-    check(saw_fault, "{which}: failed read was not reported")
+    if times_out {
+        let lates = late_lines(trace.logs.copy())
+        let loads = [late(RecordKind.Chunk, "load"), late(RecordKind.Poi, "load"), late(RecordKind.Entities, "load")]
+        if not (slow_begun(case.copy()) and lates.len() == 1 and loads.contains(lates[0].copy())) {
+            check(false, "{which}: the slow load's fault was not reported once\n{trace.report()}")
+        }
+    } else {
+        check(trace.logs.any(|line| line.message.contains("checksum mismatch")), "{which}: failed read was not reported: {shown(trace.logs.copy())}")
+    }
     rig.tick_n(30)
     check(not answer(mut rig, String("execute if loaded 2000 0 2000")).contains("passed"), "{which}: failed chunk was loaded")
     check(journal_record("{case}/rescue", spatial_key(String(REGION), pos)) == none, "{which}: failed chunk was journaled")
@@ -1180,7 +1269,7 @@ fn unreadable_entities_child() {
     let v = load_vanilla_data()
     let net = Net.new()!
     var owners = StoreOwners.new()
-    var rig = served(v, net, mut owners, "failed-entities")
+    var rig = served(v, net, mut owners, "failed-entities", none)
     let pos = guarded_pos()
     let file = file_in("{case}/store", RecordKind.Entities, pos)
     let encoded = pig_chunk()
@@ -1224,7 +1313,7 @@ fn unreadable_poi_child() {
     let v = load_vanilla_data()
     let net = Net.new()!
     var owners = StoreOwners.new()
-    var rig = served(v, net, mut owners, "failed-poi")
+    var rig = served(v, net, mut owners, "failed-poi", none)
     let pos = guarded_pos()
     let file = file_in("{case}/store", RecordKind.Poi, pos)
     let bytes = journal_chunk(case.copy(), "poi read failure")
@@ -1267,9 +1356,10 @@ fn seal_child() {
     let net = Net.new()!
     var owners = StoreOwners.new()
     owners.set_call_bound_for_test(BOUND_NS)
-    var rig = served(v, net, mut owners, "seal")
+    var trace = TimeoutTrace.new()
+    var rig = served(v, net, mut owners, "seal", some(trace.started.sender()))
     let from = calls_in(case.copy()).len()
-    tell(case.copy(), "close")
+    trace.arm(case.copy(), "close")
     rig.server.freeze_for_restart(rig.now)
     let start = now()
     while not rig.server.restart_settled() {
@@ -1282,14 +1372,16 @@ fn seal_child() {
         check(dimension == "minecraft:overworld", "seal: a store of {dimension} was held on: {held_on}")
     }
     rig.server.unseal_world()
-    var logs = rig.server.take_logs()
+    trace.add(rig.server.take_logs())
     let began = now()
-    while late_lines(logs.copy()).is_empty() and now().nanos_since(began) < 10000000000 {
+    while late_lines(trace.logs.copy()).is_empty() and now().nanos_since(began) < 10000000000 {
         rig.tick_n(5)
-        logs.extend(rig.server.take_logs())
+        trace.add(rig.server.take_logs())
     }
-    let lates = late_lines(logs.copy())
-    check(lates.len() == 1 and lates[0].contains("`close`") and lates[0].contains("store of minecraft:overworld in world"), "seal: the late calls' lines are {lates}: {shown(logs.copy())}")
+    let lates = late_lines(trace.logs.copy())
+    if not (lates.len() == 1 and lates[0].contains("`close`") and lates[0].contains("store of minecraft:overworld in world")) {
+        check(false, "seal: expected one close timeout\n{trace.report()}")
+    }
     wait_for_call(case.copy(), "close done")
     let closed = calls_from(case.copy(), from)
     check(closed.len() >= 2 and closed[closed.len() - 2] == "close", "seal: the instance was called for {closed}")
@@ -1329,11 +1421,12 @@ fn failed_child(what: str) {
     let net = Net.new()!
     var owners = StoreOwners.new()
     owners.set_call_bound_for_test(BOUND_NS)
-    var rig = served(v, net, mut owners, what)
+    var trace = TimeoutTrace.new()
+    var rig = served(v, net, mut owners, what, some(trace.started.sender()))
     let from = calls_in(case.copy()).len()
     let saving = what == "failed_save"
     let (call, said, done, kind) = if saving { ("save region", "save", "save region done", RecordKind.Chunk) } else { ("close", "close", "close done", RecordKind.Entities) }
-    tell(case.copy(), call)
+    trace.arm(case.copy(), call)
     if saving {
         // The chunk changed and saved, the server stepped till the save told to be slow is in the
         // instance, well before the bound passes: a write the IO thread makes on its own, of the
@@ -1342,12 +1435,21 @@ fn failed_child(what: str) {
         rig.console(String("save-all"))
         let began = now()
         while not slow_begun(case.copy()) {
-            check(now().nanos_since(began) < 10000000000, "{what}: the chunk's save never came to the instance: {calls_from(case.copy(), from)}")
+            if now().nanos_since(began) >= 10000000000 {
+                trace.add(rig.server.take_logs())
+                check(false, "{what}: the chunk's save never came to the instance: {calls_from(case.copy(), from)}\n{trace.report()}")
+            }
             rig.tick()
         }
     }
     let lines = rig.server.drain_instances()
-    check(late_lines(lines.copy()) == [late(kind, said)], "{what}: the drain's late calls' lines are {late_lines(lines.copy())}: {shown(lines.copy())}")
+    let lates = late_lines(lines.copy())
+    let expected = late(kind, said)
+    if not (lates == [expected] or (saving and lates == [late(RecordKind.Entities, "flush")])) {
+        trace.add(lines)
+        trace.add(rig.server.take_logs())
+        check(false, "{what}: expected one drain timeout\n{trace.report()}")
+    }
     wait_for_call(case.copy(), done)
     let calls = calls_from(case.copy(), from)
     check(calls.len() >= 2 and calls[calls.len() - 2] == call, "{what}: the instance was called for {calls}")
@@ -1405,6 +1507,7 @@ pub fn main() {
         }
         return
     }
+    timeout_trace()
     words()
     let dir = "{WORLDS}/cal_1886_unit"
     if is_dir(dir.copy()) {

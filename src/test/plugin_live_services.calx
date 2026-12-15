@@ -19,6 +19,7 @@ import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.service_host.{Snapshot}
 import plugin.services.{Firing, Follows, Scheduler}
+import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.play.{ServerboundClientTickEnd, ServerboundCommandSuggestion}
 import protocol.state.{State}
@@ -31,7 +32,7 @@ import server.link.{Link}
 import server.restart.{plugins_carried}
 import std.crypto.{RsaKey}
 import std.env.{os, variable}
-import std.fs.{copy_dir_all, glob, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.fs.{copy_dir_all, glob, is_file, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
@@ -646,13 +647,16 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
 }
 "#
 
-fn build(dir: String, calx: String, id: str, source: str, dest: String) {
+fn build(dir: String, calx: String, id: str, source: str, dest: String, wasm: bool = false) {
     let src = join(dir.copy(), String(id))
     make_dir_all(src.copy())!
     make_dir_all(dest.copy())!
     write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
     write_text(join(src.copy(), "{id}.calx"), String(source))!
-    let args: List<String> = ["build", String("--plugin"), "{id}.calx", String("-o"), join(dest.copy(), "{id}.{native_ext()}")]
+    var args: List<String> = ["build"]
+    if wasm { args.extend(["--target", "wasm32"]) } else { args.push("--plugin") }
+    let ext = if wasm { "wasm" } else { native_ext() }
+    args.extend(["{id}.calx", "-o", join(dest.copy(), "{id}.{ext}")])
     let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     assert(result.status.success(), "{result.text()}{result.error_text()}")
     let providers = if id == "live" or id == "carry" { ", \"providers\"" } else if id == "routes" { ", \"providers\", \"files\", \"net_http\"" } else if id == "notes" or id == "pending" { ", \"files\"" } else { "" }
@@ -685,11 +689,14 @@ fn lines(host: mut PluginHost) -> List<String> {
 // loads the plugin with what that carried and takes Steve over, but not Alex.
 fn carry(base: own Settings, dir: String, mode: String) {
     var settings = base
-    settings.dir = join(settings.dir.copy(), "carry-only")
+    let wasm = mode.starts_with("carry-wasm-")
+    let prewarm = mode.ends_with("-warm")
+    settings.dir = join(settings.dir.copy(), if wasm { "carry-wasm-only" } else { "carry-only" })
     settings.trusted = ["carry"]
-    settings.universe = join(dir.copy(), "carry")
-    let blob = join(dir.copy(), "carry.blob")
-    if mode == "carry-old" {
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    settings.universe = join(dir.copy(), if wasm { "carry-wasm" } else { "carry" })
+    let blob = join(dir.copy(), if wasm { "carry-wasm.blob" } else { "carry.blob" })
+    if mode == "carry-old" or mode == "carry-wasm-old" {
         let (host, handed) = plugin_carry_old(PluginHost.start(settings, []))
         var old = host
         let logs = lines(mut old)
@@ -701,6 +708,7 @@ fn carry(base: own Settings, dir: String, mode: String) {
         write(blob, handed.to_blob())!
         return
     }
+    let warm = if prewarm { some(PluginHost.prewarm(settings).0) } else { none }
     let bytes = read(blob)!
     let Received.Handed(handed) = from_blob(bytes) else panic("the handoff didn't read")
     settings.carried = plugins_carried(handed)!
@@ -784,7 +792,15 @@ fn carry(base: own Settings, dir: String, mode: String) {
         }
         return
     }
-    let (host, owners) = plugin_carry_new(PluginHost.start(settings, []), handed)
+    let loaded = if let staged = warm {
+        settings.probation = true
+        var tape = Link.live(Net.new()!)
+        PluginHost.after_prewarm(settings, mut tape, staged)
+    } else {
+        PluginHost.start(settings, [])
+    }
+    let (host, owners) = plugin_carry_new(loaded, handed)
+    assert(host.plugins[host.find("carry")!].runtime == (if wasm { "wasm" } else { "native" }))
     var new_host = host
     let logs = lines(mut new_host)
     // Alex wasn't taken over, so what the plugin kept for him went; Steve's stayed.
@@ -1604,6 +1620,9 @@ pub fn main() {
         build(dir, calx, "alpha", ALPHA, plans)
         build(dir, calx, "timers", TIMERS, join(plugins.copy(), "timers-only"))
         build(dir, calx, "carry", CARRY, join(plugins.copy(), "carry-only"))
+        if which("wasm-ld") != none {
+            build(dir, calx, "carry", CARRY, join(plugins.copy(), "carry-wasm-only"), true)
+        }
         build(dir, calx, "notes", NOTES, join(plugins.copy(), "notes-only"))
         build(dir, calx, "pending", PENDING, join(plugins.copy(), "pending-only"))
         if let root = variable("CALCITE_BUILD_LIVE_FIXTURES") {
@@ -1620,6 +1639,12 @@ pub fn main() {
     if os() != "windows" {
         modes.push("carry-old")
         modes.push("carry-new")
+        modes.push("carry-native-warm")
+        if variable("CI") != none or variable("CALCITE_WASMTIME") != none {
+            assert(is_file(join(plugins.copy(), "carry-wasm-only/carry.wasm")), "missing WASM carry fixture")
+            modes.push("carry-wasm-old")
+            modes.push("carry-wasm-warm")
+        }
         modes.push("carry-config")
         modes.push("carry-refreeze")
         modes.push("carry-disconnect")
@@ -1654,6 +1679,8 @@ pub fn main() {
         let run = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).env("CALCITE_LIVE_SESSION", String(mode)).output()!
         if not run.status.success() {
             failed.push("{mode}: {run.text()}{run.error_text()}")
+        } else if mode.ends_with("-warm") {
+            println("ok {mode}")
         }
     }
     remove_dir_all(dir)!

@@ -364,6 +364,9 @@ extern "C" {
 #define CALCITE_V1_KNOCKBACK_KIND_SHIELD 3u
 #define CALCITE_V1_KNOCKBACK_KIND_PROJECTILE 4u
 #define CALCITE_V1_KNOCKBACK_KIND_EXPLOSION 5u
+#define CALCITE_V1_BLOCK_RULE_ACTION_VANILLA 0u
+#define CALCITE_V1_BLOCK_RULE_ACTION_KEEP 1u
+#define CALCITE_V1_BLOCK_RULE_ACTION_SET 2u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -918,6 +921,15 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, z) == 32, "CalciteV1Knoc
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, kind) == 40, "CalciteV1KnockbackIn.kind is at 40");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, flags) == 44, "CalciteV1KnockbackIn.flags is at 44");
 
+/* What `block_rules`' `neighbor_changed` op answers. */
+typedef struct CalciteV1BlockRuleAnswer {
+    uint32_t action;
+    uint32_t state;
+} CalciteV1BlockRuleAnswer;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockRuleAnswer) == 8, "CalciteV1BlockRuleAnswer is 8 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockRuleAnswer, action) == 0, "CalciteV1BlockRuleAnswer.action is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockRuleAnswer, state) == 4, "CalciteV1BlockRuleAnswer.state is at 4");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -1285,7 +1297,8 @@ CALCITE_V1_IMPORT("block_get") int32_t calcite_v1_block_get(uint64_t ctx, uint64
  * for another world or a position outside the calling region, `bad_argument` for a position above
  * or below the world, a state that isn't one or an unknown flag, `not_found` where its chunk isn't
  * fully loaded, `budget_exceeded` past 32,768 blocks in one call, its services' included, and
- * `wrong_phase` in a `mob_ai` or `combat` call or a permission provider's call. (ID 59)
+ * `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call or a permission provider's call. (ID
+ * 59)
  */
 CALCITE_V1_IMPORT("block_set") int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
 /* Every block state in a box, in one call, each block as `block_get` reads it. A box holds at most
@@ -1701,10 +1714,10 @@ CALCITE_V1_IMPORT("path_block_type_set") int32_t calcite_v1_path_block_type_set(
  * connection handle, and `stale_handle` for a connection that has gone. (ID 160)
  */
 CALCITE_V1_IMPORT("packet_intercept_for") int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
-/* Limits one of this plugin's `combat` claims to some of the provider's ops. Its plugin isn't
- * called for the others, which run the rest of the chain as if it weren't there. Without it a
- * claim covers every op. Another provider's claim returns `unsupported`, and one that isn't this
- * plugin's returns `stale_handle`. (ID 161)
+/* Limits one of this plugin's `combat` or `block_rules` claims to some of the provider's ops. Its
+ * plugin isn't called for the others, which run the rest of the chain as if it weren't there.
+ * Without it a claim covers every op. Another provider's claim returns `unsupported`, and one that
+ * isn't this plugin's returns `stale_handle`. (ID 161)
  */
 CALCITE_V1_IMPORT("provider_claim_ops") int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t ops);
 

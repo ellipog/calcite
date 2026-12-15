@@ -70,8 +70,18 @@ Each refusal that needs a restart says to use `/restart`, and each that `--casca
 
 Most refusals come before anything of the old version is touched. The server checks the new version's registrations and service exports after its `on_load`, so the old version's `on_unload` has already run. If the new version registers the same custom entries and network hooks, the server keeps the existing registrations, IDs and handles. If they differ or the new version breaks a service caller, the old version runs on with its registrations and services.
 
+The default `plugin-reload-registry-policy=refuse` in `calcite.properties` requires `/restart` for changes to synced registries. Live reconfiguration is not available yet. Setting `reconfigure` prevents the server from starting.
+
 ## Native libraries
 
 A native library can't be unloaded, so each native reload maps a copy of its own, in `cache/plugins/reload/<run>/`. The copy is written beside its name and renamed into place, so a crash leaves no half-written library to map. Each copy is mapped at the end of a tick, as it's put in place, so the library's constructors run there and never off the tick. Old versions stay in memory until the server stops, which is why a native plugin can be reloaded at most 32 times in one run; a version refused once its copy is mapped counts too. A start removes the copies of servers that have stopped, and keeps those of a server still running that shares the cache folder. The host doesn't stop threads a native plugin starts itself: end them in `on_unload`, or they keep running the old version's code.
 
 At start, a loose native library (`plugins/<id>.so`, `.dylib` or `.dll`) is mapped from the plugins folder. Windows doesn't let a mapped file be replaced or removed, so rename it first, to a name that doesn't end in the library's extension, such as `<id>.dll.old`, then put the new version in its place. Bundles and source plugins are mapped from the cache and can be replaced as they are.
+
+## Hot restarts {#hot-restarts}
+
+During a pre-warmed `/restart`, the new process prepares native builds, compiles WASM modules and warms the data pack cache. It does not execute plugin code until the old process has saved the world and handed it over. The new process runs `on_load` with the restored session data and loads packs only from plugins that started successfully.
+
+- Saved data stays on disk. Session data, scheduled tasks, queued messages and gameplay random streams carry over for plugins that load and, for player-owned state, players whose connections are handed over. Plugin memory does not carry over.
+- In-flight async operations do not carry over. The new process starts its own operations and runs carried tasks only once the old process releases it.
+- If only commands change, clients can stay in play and receive the new command tree. Other contract changes can require reconfiguration or a transfer. If the new process fails during probation, the old process resumes with its plugins.

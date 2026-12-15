@@ -28,7 +28,7 @@ pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 }
 ```
 
-`@override("name", target:, replace:, priority:)` 用于 `fn(ctx, op: u32, input: List<u8>) -> List<u8>`，该函数也可以以 `AbiError` 失败。`op` 是下表中的操作 ID，`input` 是其余的输入。`target` 是声明覆盖的范围，如 `minecraft:overworld`，默认为 `*`，即全部。`replace: true` 表示替换该系统。不带它的声明是包装，包装在该系统之前运行，并用 `provider_call_next` 把每项操作传下去。按[包装](#wraps)和[战斗](#combat)所述，只有 `"mob_ai"` 和 `"combat"` 接受包装。其他提供者的包装会失败，插件因此无法加载。
+`@override("name", target:, replace:, priority:)` 用于 `fn(ctx, op: u32, input: List<u8>) -> List<u8>`，该函数也可以以 `AbiError` 失败。`op` 是下表中的操作 ID，`input` 是其余的输入。`target` 是声明覆盖的范围，如 `minecraft:overworld`，默认为 `*`，即全部。`replace: true` 表示替换该系统。不带它的声明是包装，包装在该系统之前运行，并用 `provider_call_next` 把每项操作传下去。按[包装](#wraps)、[战斗](#combat)和[方块规则](#block-rules)所述，只有 `"mob_ai"`、`"combat"` 和 `"block_rules"` 接受包装。其他提供者的包装会失败，插件因此无法加载。
 
 声明提供者需要 `providers` 能力，该能力只能由管理员授予：
 
@@ -56,10 +56,10 @@ permissions = "ranks"
 
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | 声明。`@override` 会在插件加载时替你完成。 | 没有 `providers` 时返回 `missing_capability`。宿主不路由的提供者、没有 `worldgen` 功能时的 `"worldgen"`，对 `*` 或不由 goal 驱动的生物类型的 `"mob_ai"` 声明，或目标不是 `*`、`minecraft:player` 或生物类型的 `"combat"` 声明，返回 `unsupported`。`"permissions"` 或 `"worldgen"` 的包装、目标不是全部的 `"permissions"`、目标既不是 `*` 也不是命名空间 ID 的 `"worldgen"` 或 `"combat"`，或目标不是命名空间 ID 的 `"mob_ai"`，返回 `bad_argument`。对同一目标的第二个声明返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
-| `provider_call_next(provider, input)` | 下一层以 `input` 运行当前操作的输出。`provider` 是本次调用所针对的声明。见[包装](#wraps)。 | 在该声明自己的调用（它的 `sense` 和 `act`，或 `"combat"` 操作）之外调用，或在其中一次里第二次调用（在 `"combat"` 操作中包括之后的 `provider_call_vanilla`），返回 `wrong_phase`。在调用中指定的不是它自己的声明，或下一层的插件已被禁用，返回 `stale_handle`。在 `"mob_ai"` 或 `"combat"` 调用之外指定其他提供者的声明，返回 `unsupported`。在 `"combat"` 操作中，输入不是该操作的完整输入时返回 `bad_layout`。超过深度上限返回 `denied`。按[包装](#wraps)所述返回 `budget_exceeded` 或 `service_failed`，以及下一层自己的错误。 |
+| `provider_claim(provider, target, mode, priority)` | 声明。`@override` 会在插件加载时替你完成。 | 没有 `providers` 时返回 `missing_capability`。宿主不路由的提供者、没有 `worldgen` 功能时的 `"worldgen"`，对 `*` 或不由 goal 驱动的生物类型的 `"mob_ai"` 声明，目标不是 `*`、`minecraft:player` 或生物类型的 `"combat"` 声明，或对 `*` 的 `"block_rules"` 声明，返回 `unsupported`。`"permissions"` 或 `"worldgen"` 的包装、目标不是全部的 `"permissions"`、目标既不是 `*` 也不是命名空间 ID 的 `"worldgen"` 或 `"combat"`，或目标不是命名空间 ID 的 `"mob_ai"` 或 `"block_rules"`，返回 `bad_argument`。对同一目标的第二个声明返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
+| `provider_call_next(provider, input)` | 下一层以 `input` 运行当前操作的输出。`provider` 是本次调用所针对的声明。见[包装](#wraps)。 | 在该声明自己的调用（它的 `sense` 和 `act`，或 `"combat"` 或 `"block_rules"` 操作）之外调用，或在其中一次里第二次调用（在 `"combat"` 操作中包括之后的 `provider_call_vanilla`），返回 `wrong_phase`。在调用中指定的不是它自己的声明，或下一层的插件已被禁用，返回 `stale_handle`。在 `"mob_ai"`、`"combat"` 或 `"block_rules"` 调用之外指定其他提供者的声明，返回 `unsupported`。在 `"combat"` 或 `"block_rules"` 操作中，输入不是该操作的完整输入时返回 `bad_layout`。超过深度上限返回 `denied`。按[包装](#wraps)所述返回 `budget_exceeded` 或 `service_failed`，以及下一层自己的错误。 |
 | `provider_call_vanilla(provider, input)` | 原版对当前操作的输出，跳过链中其余的层。 | 与 `provider_call_next` 相同，但没有来自下一层的错误。 |
-| `provider_claim_ops(provider, ops)` | 无。按[战斗](#combat)所述，把 `"combat"` 声明限制在 `ops` 指定的操作上，每个操作为 `1 << op`。`@override` 上的 `ops:` 会替你调用它。 | 其他提供者的声明返回 `unsupported`。不是声明的句柄返回 `bad_handle`。0 或该提供者没有的操作位返回 `bad_argument`。其他插件的声明返回 `stale_handle`。加载之后调用返回 `wrong_phase`。 |
+| `provider_claim_ops(provider, ops)` | 无。按[战斗](#combat)所述，把 `"combat"` 或 `"block_rules"` 声明限制在 `ops` 指定的操作上，每个操作为 `1 << op`。对 `"combat"` 声明，`@override` 上的 `ops:` 会替你调用它。 | 其他提供者的声明返回 `unsupported`。不是声明的句柄返回 `bad_handle`。0 或该提供者没有的操作位返回 `bad_argument`。其他插件的声明返回 `stale_handle`。加载之后调用返回 `wrong_phase`。 |
 | `permission_invalidate()` | 无。所有缓存的权限答复失效，在线玩家会收到新的命令树。在玩家的等级变化后调用。 | 除非本插件是正在使用的权限提供者，否则返回 `denied`；在权限检查期间调用也返回 `denied`。 |
 | `goal_remove(target, selector, goal, priority)` | 无。按[生物 goal](#mob-goals) 所述，从某种生物的 goal 中移除一个 goal。 | 没有 `providers` 时返回 `missing_capability`。没有任何原版 goal 使用的名字返回 `not_found`。不由 goal 驱动的生物类型（如村民）返回 `unsupported`。0 和 1 以外的选择器、`*` 或不是命名空间 ID 的目标、小于 -1 的优先级，返回 `bad_argument`。已被之前的修改覆盖的 goal 返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `goal_move(target, selector, goal, priority, to)` | 无。把该 goal 的优先级改为 `to`。 | 与 `goal_remove` 相同，另外小于 0 的 `to` 返回 `bad_argument`。 |
@@ -335,6 +335,40 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 
 把生物移到服务器线程上，可能会让它们的效果（例如掉落物的 ID 和种子）相对于其他区域的生物以不同的顺序发生，因此即使每一层都原样传递每个操作、每次攻击都得到原版的回答，数据包也可能与没有插件时不同。无论一个还是多个工作线程，以及重放时，它们都相同。`mob_ai` 声明也以同样方式移动生物。
 
+## 方块规则 {#block-rules}
+
+`"block_rules"` 提供者接管一个方块的行为，原版方块和自定义方块都可以。目标是方块的 ID，如 `minecraft:redstone_lamp`，或某个自定义方块的 ID。`*` 会以 `unsupported` 失败，因为对所有方块的声明会让每次邻居更新都变成一次插件调用。插件可以声明另一个插件添加的自定义方块，即使那个插件在它之后加载。所有插件加载完毕后仍不指向任何方块的目标，什么也不声明。
+
+```calx
+import calcite.{AbiError, BLOCK_RULE_ACTION_KEEP, BlockRuleAnswer, RegionCtx}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "steady")
+pub struct Steady {
+    lamps: Lamps
+}
+
+// Redstone lamps stay as they are when a block beside them changes.
+@override("block_rules", target: "minecraft:redstone_lamp", replace: true)
+pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    return BlockRuleAnswer { action: BLOCK_RULE_ACTION_KEEP }.encode()
+}
+```
+
+`neighbor_changed`，操作 0，在原版的 `neighborChanged` 会运行的地方运行：被声明方块旁边的方块改变时，各种邻居更新都会调用它，原版快速路径会跳过的方块（如石头）也一样。它的输入是 `BlockNeighborCall`，它用 `BlockRuleAnswer` 回答：
+
+- `vanilla`：方块自己的代码运行，与没有声明时相同。对于自定义方块，就是先运行它的模板的代码，再运行它的 `neighbor` 回调。
+- `keep`：什么都不运行，方块保持原样。自定义方块的 `neighbor` 回调也不运行。
+- `set`：方块变成回答中的状态，与 `setBlock` 使用标志 3 时相同，其他任何东西都不运行，包括回调。
+
+`random_tick`（操作 1）和 `redstone_power`（操作 2）可以声明，但目前还不会被调用。[提供者参考](../../../../../docs/plugins/api/providers.md#block_rules)给出了每个操作的输入和输出字节。
+
+每个操作运行该方块的链：先是它的包装，`priority` 最高者在前，其次是先加载的插件；然后是一个替换，按[谁胜出](#who-wins)所述选出；最后是原版。`plugins/overrides.toml` 中的 `[block_rules]` 为某个方块指定替换，如 `"minecraft:redstone_lamp" = "steady"`。一层最多可以调用它的部件的 `call_next` 和 `call_vanilla` 各一次。原版的回答总是 `vanilla`，原版的代码在链返回后运行，因此把每个操作都传下去的链不会改变任何东西。一个游戏刻运行的是在它开始时已启用的插件的声明。
+
+操作在更新中途于服务器线程上运行，并且只读取：会改变内容的函数返回 `wrong_phase`，`service_call` 和 `event_fire` 返回 `denied`。方块读取是实时的，即更新发生时世界的样子。`random_u64` 从插件自己的随机流取值，与原版的随机数分开，因此录制会以相同方式重放。
+
+调用出错、超时、返回错误或回答超出范围时，这次更新使用原版的回答。超出范围指：回答不是 `BlockRuleAnswer`、动作未知，或为 `set` 但状态是服务器没有的。
+
 ## 提供者 {#providers}
 
 每个提供者都注明了所需的功能。插件可以在依赖某项功能之前用 `has_feature` 检查。
@@ -348,7 +382,7 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 | `"spawning"` | `providers` | 0 `natural`、1 `special` | 自然生成器和特殊生成器。 |
 | `"combat"` | `providers` | 0 `damage`、1 `attack_strength`、2 `invulnerability`、3 `knockback` | 伤害、护甲、附魔、击退、横扫攻击、盾牌和伤害冷却。见[战斗](#combat)。 |
 | `"physics"` | `providers` | 0 `move` | 实体移动、重力、阻力和弹射物飞行。 |
-| `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | 方块行为，适用于自定义方块和原版方块。 |
+| `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | 方块行为，适用于自定义方块和原版方块。见[方块规则](#block-rules)。 |
 | `"loot"` | `providers` | 0 `roll` | 战利品表抽取。 |
 | `"recipes"` | `providers` | 0 `match` | 配方匹配和结果。 |
 | `"trades"` | `providers` | 0 `offers` | 村民和流浪商人的交易。 |
@@ -358,6 +392,6 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 
 [提供者参考](../../../../../docs/plugins/api/providers.md)给出了每个操作的输入和输出字节。
 
-当前已路由：`"combat"`、`"mob_ai"`、`"permissions"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage`、`invulnerability` 和 `knockback` 会被调用。
+当前已路由：`"block_rules"`、`"combat"`、`"mob_ai"`、`"permissions"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage`、`invulnerability` 和 `knockback` 会被调用。`"block_rules"` 的操作中只有 `neighbor_changed` 会被调用。
 
 参考文档（英文）：[provider](../../../../../docs/plugins/api/provider.md)、[providers](../../../../../docs/plugins/api/providers.md)。
