@@ -104,6 +104,11 @@ pub struct Settings {
     pub trusted_source: List<String> = List<String>()
     /// `trusted-plugins`.
     pub trusted: List<String> = List<String>()
+    /// `wasm-plugins` (CAL-2091): the plugins that run their `plugin.wasm` even where they have a
+    /// native build or aren't trusted, refused where they have none; and with `*`, `wasm_all`,
+    /// every other plugin that has one, the rest loading as they would without it.
+    pub wasm_only: List<String> = List<String>()
+    pub wasm_all: bool = false
     /// `plugin-tick-budget-ms`, `plugin-worldgen-budget-ms` and `plugin-heap-mb`.
     pub budgets: Budgets = Budgets {}
     /// `plugin-fault-limit` and `plugin-fault-window-seconds`.
@@ -188,6 +193,8 @@ pub enum Problem {
     /// A prebuilt native library isn't in `trusted-plugins`.
     UntrustedBinary
     UntrustedSource
+    /// `wasm-plugins` names it, and it has no `plugin.wasm` (CAL-2091).
+    NoWasmBuild
     /// It needs trust it hasn't, and why.
     Untrusted(String)
     /// Nothing here runs it: no library for this system, and no runtime for what it has.
@@ -255,6 +262,9 @@ pub enum Notice {
     Refused(String, Problem)
     /// Capabilities a plugin asked for and wasn't granted, and names that aren't capabilities.
     Denied(String, List<String>, List<String>)
+    /// A plugin, by ID, that `wasm-plugins=*` would run as WASM has no `plugin.wasm`, so it runs
+    /// its native build (CAL-2091).
+    RunsNative(String)
     PermissionConflict(String, List<String>)
     WorldgenConflict(String, String, List<String>)
     TerrainHeapUnavailable(String)
@@ -1481,6 +1491,8 @@ struct Candidate {
     cache_entry: String = String()
     problem: Problem? = none
     micros: u64 = 0
+    // `wasm-plugins=*` would have run it as WASM, but it has no `plugin.wasm` (CAL-2091).
+    wasm_missed: bool = false
 }
 
 /// Where each plugin goes in the load order: the order, as places in `ms`, and why each plugin
@@ -2030,14 +2042,21 @@ impl PluginHost {
                 refused += 1
                 continue
             }
+            var art = a.copy()
+            let pick = pick_wasm(mut art, m.id.copy(), self.settings)
+            if pick == WasmPick.Missing {
+                self.notices.push(Notice.Refused(m.id.copy(), Problem.NoWasmBuild))
+                refused += 1
+                continue
+            }
             let trusted = policy.is_trusted(m.id.copy())
-            if not trusted and (a.kind == Kind.Native or not a.native_entry.is_empty()) {
+            if not trusted and (art.kind == Kind.Native or not art.native_entry.is_empty()) {
                 self.notices.push(Notice.Refused(m.id.copy(), Problem.UntrustedBinary))
                 refused += 1
                 continue
             }
-            if a.kind == Kind.Native and a.manifest == none {
-                if let ok(some(d)) = peek(a.path.copy(), m.id.copy(), trusted) {
+            if art.kind == Kind.Native and art.manifest == none {
+                if let ok(some(d)) = peek(art.path.copy(), m.id.copy(), trusted) {
                     if let ok(v) = Version.parse(d.version.copy()) {
                         m.version = v
                     }
@@ -2047,7 +2066,7 @@ impl PluginHost {
             if not d.denied.is_empty() or not d.unknown.is_empty() {
                 self.notices.push(Notice.Denied(m.id.copy(), d.denied.copy(), d.unknown.copy()))
             }
-            out.push(Candidate { manifest: m.copy(), artifact: a.copy(), trusted: trusted, granted: d.granted })
+            out.push(Candidate { manifest: m.copy(), artifact: art, trusted: trusted, granted: d.granted, wasm_missed: pick == WasmPick.Native })
         }
         return out
     }
@@ -2242,6 +2261,9 @@ impl PluginHost {
             self.posts.extend(out.effects.posts)
             p.enabled = true
             let total = p.ready_micros + p.load_micros
+            if c.wasm_missed and runtime == "native" {
+                self.notices.push(Notice.RunsNative(id.copy()))
+            }
             self.notices.push(Notice.Loaded(id.copy(), "{p.manifest.version}", runtime, total))
             if total / 1000 > SLOW_LOAD_MS {
                 self.notices.push(Notice.Slow(id.copy(), total))
@@ -4071,8 +4093,40 @@ impl Candidate {
             cache_entry: self.cache_entry.copy(),
             problem: self.problem.copy(),
             micros: self.micros,
+            wasm_missed: self.wasm_missed,
         }
     }
+}
+
+/// What `wasm-plugins` makes of a plugin (CAL-2091).
+enum WasmPick {
+    /// It doesn't name the plugin, and `*` isn't set.
+    Unchanged
+    /// The plugin runs its `plugin.wasm`.
+    Wasm
+    /// It names the plugin, which has no `plugin.wasm`.
+    Missing
+    /// Only `*` takes the plugin, which has no `plugin.wasm`, so it loads as it would without it.
+    Native
+}
+
+// What `wasm-plugins` in `s` makes of plugin `id`, found as `a`, and `a` as it then loads: a
+// bundle made to run its `plugin.wasm` drops its native library and its source, so it's neither
+// refused as an untrusted binary nor mapped or built, at boot and on a reload alike.
+fn pick_wasm(a: mut Artifact, id: String, s: Settings) -> WasmPick {
+    let named = s.wasm_only.contains(id)
+    if not named and not s.wasm_all {
+        return WasmPick.Unchanged
+    }
+    if a.kind == Kind.Wasm {
+        return WasmPick.Wasm
+    }
+    if a.kind == Kind.Bundle and a.wasm {
+        a.native_entry = String()
+        a.source = false
+        return WasmPick.Wasm
+    }
+    return if named { WasmPick.Missing } else { WasmPick.Native }
 }
 
 // Whether candidate `c` is source to build, which `s` lets it be, or its problem where it isn't.
@@ -4578,6 +4632,10 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
         return (r, calx_text)
     }
     var c = chosen!
+    if pick_wasm(mut c.artifact, id.copy(), s) == WasmPick.Missing {
+        r.problem = some(Problem.NoWasmBuild)
+        return (r, calx_text)
+    }
     if not c.trusted and (c.artifact.kind == Kind.Native or not c.artifact.native_entry.is_empty()) {
         r.problem = some(Problem.UntrustedBinary)
         return (r, calx_text)
