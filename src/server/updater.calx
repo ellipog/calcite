@@ -12,6 +12,7 @@ module server.updater
 import plugin.bundle.{discover}
 import plugin.directory_client.{FetchProblem, Source, build_time, check_directory}
 import plugin.directory_index.{Directory, Index, official_directory}
+import plugin.directory_setting.{DirectorySettings, SettingProblem}
 import plugin.loader.{made_manifest}
 import plugin.manifest.{Manifest, UpgradeProblem, UpgradeTarget}
 import plugin.wasm_sidecar.{library_name}
@@ -27,7 +28,7 @@ import server.i18n.{
     updater_no_target_archive, updater_no_upgrade_releases, updater_plugin_not_ready, updater_plugin_skip,
     updater_plugins_backing_up, updater_plugins_backup_failed, updater_plugins_backup_saved, updater_plugins_checked,
     updater_plugins_rollback_failed, updater_plugins_rollback_marked, updater_plugins_rollback_restart,
-    updater_plugins_stopped, updater_refuse_downgrade, updater_rollback_failed, updater_rollback_ok, updater_rollback_undone,
+    updater_plugins_setting_stopped, updater_plugins_stopped, updater_refuse_downgrade, updater_rollback_failed, updater_rollback_ok, updater_rollback_undone,
     updater_same_mc_use_update,
     updater_staged, updater_staged_upgrade, updater_swap_finished, updater_swap_mixed_restart, updater_swap_mixed_stop,
     updater_swap_settle_failed, updater_swap_undone, updater_swap_unsettled, updater_up_to_date, updater_update_failed,
@@ -1441,6 +1442,29 @@ pub struct UpdaterSetup {
     /// The plugin directory's base URL, and the directory: none is the official one.
     pub plugin_source: String = String()
     pub plugin_directory: Directory? = none
+    /// Why calcite.properties' plugin directory settings can't be used, which stops
+    /// `update --plugins` before anything is fetched (CAL-2088).
+    pub plugin_setting_problem: SettingProblem? = none
+}
+
+impl UpdaterSetup {
+    /// This setup with the plugin directory `settings` pick, or with why they can't be used.
+    pub fn with_plugin_directory(own self, settings: DirectorySettings) -> UpdaterSetup {
+        var setup = self
+        match settings.chosen() {
+            ok(choice) => {
+                setup.plugin_source = choice.url
+                setup.plugin_directory = some(choice.directory)
+                setup.plugin_setting_problem = none
+            },
+            err(p) => {
+                setup.plugin_source = String()
+                setup.plugin_directory = none
+                setup.plugin_setting_problem = some(p)
+            },
+        }
+        return setup
+    }
 }
 
 struct UpdaterWorker {
@@ -1507,6 +1531,17 @@ impl UpdaterWorker {
 
     // The plugin directory's index, checked and its state saved, or why there's none to act on.
     // A directory with no root key or no address fails before anything is fetched or written.
+    // The plugin directory calcite.properties picks, or why its settings can't be used. Anything
+    // that checks the directory takes it from here, so settings that can't be used stop it and
+    // never read as a directory not set up yet.
+    fn plugin_directory(self) -> Directory ! SettingProblem {
+        if let p = self.setup.plugin_setting_problem {
+            fail p.copy()
+        }
+        return self.setup.plugin_directory.copy() ?? official_directory()
+    }
+
+    // The directory's index, checked. `directory` comes from `plugin_directory`.
     fn plugin_index(self, directory: Directory) -> Index ! FetchProblem {
         if directory.roots.is_empty() or self.setup.plugin_source.is_empty() or self.setup.plugin_state_dir.is_empty() {
             fail FetchProblem.NotSetUp
@@ -1524,7 +1559,13 @@ impl UpdaterWorker {
     // cause it, so the binary still updates. Installing plugin updates comes later (CAL-1917).
     fn check_plugins(self) -> bool {
         let loc = self.setup.locale
-        let directory = self.setup.plugin_directory.copy() ?? official_directory()
+        let directory = match self.plugin_directory() {
+            ok(d) => d,
+            err(p) => {
+                self.log(Level.Error, updater_plugins_setting_stopped(loc, p.words(loc)))
+                return false
+            },
+        }
         return match self.plugin_index(directory.copy()) {
             ok(index) => {
                 self.log(Level.Info, updater_plugins_checked(loc, directory.id.copy(), index.sequence, index.releases.len()))
@@ -1896,12 +1937,13 @@ pub struct Updater {
 impl Updater {
     /// Spawns the background updater thread with default endpoints for the running binary.
     pub fn start(exe_path: String, world_dir: String, auto_update: String, auto_upgrade: bool) -> Updater {
-        return Updater.start_in(exe_path, world_dir, auto_update, auto_upgrade, Locale.En)
+        return Updater.start_in(exe_path, world_dir, auto_update, auto_upgrade, Locale.En, DirectorySettings {})
     }
 
-    /// Spawns the background updater thread with default endpoints and `locale`.
-    pub fn start_in(exe_path: String, world_dir: String, auto_update: String, auto_upgrade: bool, locale: Locale) -> Updater {
-        return Updater.start_with(UpdaterSetup {
+    /// Spawns the background updater thread with default endpoints, `locale`, and the plugin
+    /// directory that calcite.properties' settings in `plugins` pick.
+    pub fn start_in(exe_path: String, world_dir: String, auto_update: String, auto_upgrade: bool, locale: Locale, plugins: DirectorySettings) -> Updater {
+        let setup = UpdaterSetup {
             manifest_url: String(DEFAULT_MANIFEST_URL),
             release_base: String(DEFAULT_RELEASE_BASE),
             exe_path: exe_path.copy(),
@@ -1916,10 +1958,11 @@ impl Updater {
             current_tag: String(BUILD_TAG),
             target: current_target() ?? String(),
             locale: locale,
-            // The official directory's address comes with its root keys; until then
-            // `update --plugins` updates the binary only.
+            // The official directory has no root keys built in yet, so with it `update --plugins`
+            // updates the binary only.
             plugin_state_dir: plugin_state_beside(world_dir),
-        })
+        }
+        return Updater.start_with(setup.with_plugin_directory(plugins))
     }
 
     /// Spawns the background updater thread with explicit setup (for tests).
