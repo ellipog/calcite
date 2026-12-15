@@ -123,7 +123,7 @@ Finds another plugin's event by its name, to subscribe to with `event_subscribe`
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 153 | 1.0 | global, load phase only | `events` | `plugin_events` | version-resilient |
+| 156 | 1.0 | global, load phase only | `events` | `plugin_events` | version-resilient |
 
 ```c
 int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, uint32_t* out);

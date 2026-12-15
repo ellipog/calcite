@@ -48,7 +48,10 @@ import std.hash.{sha256}
 import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
-import plugin.host.{Bindings, EventCall, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, log_lines, ordered_players}
+import plugin.host.{Bindings, EventCall, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, log_lines, ordered_players}
+import world.goal_names.{edit_name}
+import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
+import world.mob.{species_named}
 import plugin.isolation.{Budget, CLOCK_FUEL, CallClock, Clocked, FUEL_PER_MS, Fault, FaultKind, Guard, MAX_STAGE_REPORTS, Outcome, StageAccount, StageReport, StageSettled, WorkerScope, caller_fuel_cell, clock_ns, own_ns, routed_clock, set_clock, set_table}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate}
 import protocol.wire.{DecodeError, Reader, Writer}
@@ -1751,6 +1754,10 @@ pub struct PluginHost {
     // Which plugin runs each claimed mob type's AI, and how many claims it last chose among.
     mob_policy: Selection = Selection()
     mob_resolved: usize = 0
+    /// How many times the enabled plugins' goal edits have changed, as a plugin with some loads
+    /// or is disabled, which the server reads between ticks to edit its mobs' goals again
+    /// (CAL-1853).
+    pub goal_version: u64 = 0
     // Open replay dimensions have no ChunkJobs to hold their provider plans.
     replay_choices: List<TerrainChoice> = []
     terrain_scratch: TerrainScratch? = none
@@ -2225,6 +2232,7 @@ impl PluginHost {
                     self.subscribe_at(slot, event, mask)
                     if event < PLUGIN_EVENT_BASE { _ = self.hooks.add(event) }
                 }
+                if registration.goals.len() != self.bindings.goal_edits.value.len() { self.goal_version += 1 }
                 self.bindings.commit(registration)
             }
             self.posts.extend(out.effects.posts)
@@ -2351,6 +2359,27 @@ impl PluginHost {
             current.push(notice)
         }
         self.mob_ai_conflicts = current
+    }
+
+    /// What the enabled plugins change of mob types' goals, by type and selector, as each mob
+    /// takes it (CAL-1853): in load order, then each plugin's in the order it made them.
+    pub fn goal_table(self) -> GoalTable {
+        var goals = Map<i32, GoalEdits>()
+        var targets = Map<i32, GoalEdits>()
+        for r in self.bindings.goal_edits.value {
+            let i = usize(r.plugin)
+            if i >= self.plugins.len() or not self.plugins[i].enabled { continue }
+            let species = species_named(r.target) else continue
+            if r.targets {
+                put_goal_edit(mut targets, species, r)
+            } else {
+                put_goal_edit(mut goals, species, r)
+            }
+        }
+        var table = GoalTable()
+        for (s, e) in goals { table.goals.insert(s, Shared(e.copy())) }
+        for (s, e) in targets { table.targets.insert(s, Shared(e.copy())) }
+        return table
     }
 
     /// Whether any enabled plugin runs a mob type's AI.
@@ -2733,6 +2762,9 @@ impl PluginHost {
         }
         // Its mob types fall to the next claim, or back to their goals (CAL-1568).
         if self.plugins[i].mob_ai { self.mob_policy.remove(i) }
+        // Its goal edits end, which the server undoes in its mobs between ticks, never under a
+        // goal selector's pass (CAL-1853).
+        if self.bindings.drop_goal_edits(u32.wrap(i)) { self.goal_version += 1 }
         if let Backend.Wasm(_, _) = self.plugins[i].backend { self.plugins[i].backend = Backend.None }
         self.rebuild_hooks()
     }
@@ -4856,6 +4888,10 @@ impl PluginHost {
         let subscription = self.bindings.next_subscription
         let late = self.bindings.custom.value.late + self.bindings.hooks.value.late
         self.unsubscribe(i)
+        // The old version's goal edits are set aside, so the new one's edit the goals afresh, from
+        // the first handle, rather than clash with them (CAL-1853).
+        let goal_edits = self.bindings.goal_edits.copy()
+        let had_goals = self.bindings.drop_goal_edits(u32.wrap(i))
 
         // The new version loads at the old one's place.
         var old = self.plugins.remove(i)
@@ -4931,6 +4967,7 @@ impl PluginHost {
             self.bindings.custom = custom
             self.bindings.hooks = hooks
             self.bindings.next_subscription = subscription
+            self.bindings.goal_edits = goal_edits
             if let s = mut self.services { s.value.put_back(id.copy(), held) }
             self.notices.push(Notice.NotReloaded(id.copy(), from, why))
             if self.plugins[i].guard.disabled {
@@ -4961,7 +4998,12 @@ impl PluginHost {
             for (event, mask) in reg.events {
                 self.subscribe_at(i, event, mask)
             }
+            // Its mobs' goals are edited again between ticks: a goal the new version adds as the
+            // old one did keeps its place, running or not, and its calls go to the new version.
+            if had_goals or reg.goals.len() != self.bindings.goal_edits.value.len() { self.goal_version += 1 }
             self.bindings.commit(reg)
+        } else if had_goals {
+            self.goal_version += 1
         }
         self.posts.extend(out.effects.posts)
         let is_mob = fresh.mob_ai
@@ -5184,5 +5226,18 @@ impl NetPlugins for Driver {
             return NetActions { failed: true }
         }
         return out.effects.actions
+    }
+}
+
+// The goal edit `r` of the mob type `species` added to what `edits` holds for that type and
+// selector (CAL-1853).
+fn put_goal_edit(edits: mut Map<i32, GoalEdits>, species: i32, r: GoalEditReg) {
+    if not edits.contains(species) { edits.insert(species, GoalEdits { species: species, namer: edit_name }) }
+    if r.kind == GOAL_EDIT_REMOVE {
+        edits[species].removals.push(GoalRemoval { name: r.name.copy(), priority: r.priority })
+    } else if r.kind == GOAL_EDIT_MOVE {
+        edits[species].moves.push(GoalMove { name: r.name.copy(), priority: r.priority, to: r.to })
+    } else {
+        edits[species].added.push(GoalAdded { goal: PluginGoal { plugin: r.plugin, handle: r.handle }, priority: r.priority, flags: r.flags, every_tick: r.every_tick })
     }
 }

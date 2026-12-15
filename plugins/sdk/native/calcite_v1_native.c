@@ -1255,9 +1255,33 @@ int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t 
     return t->entity_remove_effect(t->host, ctx, entity, effect);
 }
 
+int32_t calcite_v1_goal_remove(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, const uint8_t* goal_ptr, size_t goal_len, int32_t priority) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 153u || (size_t)t->struct_size < offsetof(CalciteHostV1, goal_remove) + sizeof(t->goal_remove) || t->goal_remove == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->goal_remove(t->host, ctx, target_ptr, target_len, selector, goal_ptr, goal_len, priority);
+}
+
+int32_t calcite_v1_goal_move(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, const uint8_t* goal_ptr, size_t goal_len, int32_t priority, int32_t to) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 154u || (size_t)t->struct_size < offsetof(CalciteHostV1, goal_move) + sizeof(t->goal_move) || t->goal_move == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->goal_move(t->host, ctx, target_ptr, target_len, selector, goal_ptr, goal_len, priority, to);
+}
+
+int32_t calcite_v1_goal_add(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, int32_t priority, uint32_t flags, uint32_t every_tick, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 155u || (size_t)t->struct_size < offsetof(CalciteHostV1, goal_add) + sizeof(t->goal_add) || t->goal_add == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->goal_add(t->host, ctx, target_ptr, target_len, selector, priority, flags, every_tick, out);
+}
+
 int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, uint32_t* out) {
     const CalciteHostV1* t = calcite_v1_table;
-    if (t == NULL || t->fn_count <= 153u || (size_t)t->struct_size < offsetof(CalciteHostV1, event_lookup) + sizeof(t->event_lookup) || t->event_lookup == NULL) {
+    if (t == NULL || t->fn_count <= 156u || (size_t)t->struct_size < offsetof(CalciteHostV1, event_lookup) + sizeof(t->event_lookup) || t->event_lookup == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->event_lookup(t->host, ctx, plugin_ptr, plugin_len, name_ptr, name_len, out);

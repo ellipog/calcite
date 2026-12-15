@@ -57,8 +57,8 @@ fn run(calx: String, args: List<String>, dir: String) -> Output {
 // The plugin, using every attribute.
 fn plugin_source() -> String {
     return String(#"
-import calcite.{AbiError, GlobalCtx, Player, RegionCtx}
-import calcite.attrs.{Access, Owner, Priority, block, command, config, entity, every, event, export_service, io, item, message, migrate, nbt, on, override, permission, plugin, save, session, task}
+import calcite.{AbiError, EntitySnapshot, GOAL_PHASE_CAN_USE, GOAL_PHASE_TICK, GlobalCtx, Player, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{Access, Owner, Priority, block, command, config, entity, every, event, export_service, goal, io, item, message, migrate, nbt, on, override, permission, plugin, save, session, task}
 import calcite.kit.{Argument, Delivery, Event, IoResult, Place, Source, Text, To, reply, tell}
 import std.nbt.{Tag}
 
@@ -82,6 +82,8 @@ pub struct HomesPlugin {
     save_note: Save
     zombies: Zombies
     skeletons: Skeletons
+    guard: Guard
+    hunt: Hunt
     lookup: Lookup
     count: CountHomes
     set_event: HomeSet
@@ -268,6 +270,21 @@ pub fn skeletons(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
     _ = op
     _ = input
     return [1, 2, 3]
+}
+
+@goal("minecraft:zombie", priority: 2, flags: 3)
+pub fn guard(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool {
+    _ = ctx
+    return phase == GOAL_PHASE_CAN_USE and me.health > 10.0f32
+}
+
+@goal("minecraft:skeleton", priority: 1, flags: 8, targets: true, every_tick: true)
+pub fn hunt(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool ! AbiError {
+    _ = ctx
+    if phase == GOAL_PHASE_TICK and me.health < 1.0f32 {
+        fail AbiError { code: STATUS_BAD_ARGUMENT }
+    }
+    return true
 }
 
 @export_service("homes.count", version: "1.2.0")
@@ -460,6 +477,7 @@ uint32_t test_host_channel(void) { return sent_channel; }
 static int32_t h_service(void* h, uint64_t ctx, const uint8_t* n, size_t nl, const uint8_t* v, size_t vl, uint64_t* out) { note("service %.*s %.*s", (int)nl, n, (int)vl, v); *out = nl == 12 ? 99 : 100; return 0; }
 static int32_t h_registry(void* h, uint64_t ctx, uint32_t r, const uint8_t* n, size_t nl, const uint8_t* d, size_t dl, uint64_t* out) { note("registry %u %.*s", r, (int)nl, n); *out = next_handle++; return 0; }
 static int32_t h_provider(void* h, uint64_t ctx, uint32_t p, const uint8_t* t, size_t tl, uint32_t mode, int32_t prio, uint64_t* out) { note("provider %u %.*s %u", p, (int)tl, t, mode); *out = tl == 16 ? 0x0f00000100000007ull : 0x0f00000100000008ull; return 0; }
+static int32_t h_goal_add(void* h, uint64_t ctx, const uint8_t* t, size_t tl, uint32_t sel, int32_t prio, uint32_t flags, uint32_t every, uint64_t* out) { note("goal %.*s %u %d %u %u", (int)tl, t, sel, prio, flags, every); *out = tl == 16 ? 0x0f00000100000017ull : 0x0f00000100000018ull; return 0; }
 static int32_t h_take(void* h, uint64_t ctx, uint8_t* out, size_t cap) {
     if (kept_len > cap) { return (int32_t)kept_len; }
     memcpy(out, kept, kept_len);
@@ -495,6 +513,7 @@ void test_host_bind(void) {
     table.service_export = h_service;
     table.registry_register = h_registry;
     table.provider_claim = h_provider;
+    table.goal_add = h_goal_add;
     table.take_result = h_take;
     calcite_v1_bind(&table);
 }
@@ -510,7 +529,7 @@ size_t test_host_output(uint8_t* out, size_t cap) { size_t n = output_len < cap 
 // The program that runs the plugin's generated code against the C host, printing what happens.
 fn runner_source() -> String {
     return String(#"
-import calcite.{CALL_KIND_COMMAND, CALL_KIND_EVENT, CALL_KIND_MESSAGE, CALL_KIND_PROVIDER, CALL_KIND_SERVICE, CALL_KIND_TASK, EVENT_PLAYER_MOVE_BLOCK}
+import calcite.{CALL_KIND_COMMAND, CALL_KIND_EVENT, CALL_KIND_MESSAGE, CALL_KIND_PROVIDER, CALL_KIND_SERVICE, CALL_KIND_TASK, EVENT_PLAYER_MOVE_BLOCK, GOAL_PHASE_CAN_CONTINUE, GOAL_PHASE_START}
 import calcite.kit.{Configured, Nbt, Part, decode_record, encode_record, publish_targets, to_bytes}
 import std.nbt.{decode_any}
 
@@ -528,9 +547,26 @@ const WORLDGEN: u64 = 0x0300000000000001
 const LOAD: u64 = 0x1200000000000001
 const STEVE: u64 = 0x0100000100000001
 const PROVIDER_HANDLE: u64 = 0x0f00000100000007
+const GUARD_HANDLE: u64 = 0x0f00000100000017
+const HUNT_HANDLE: u64 = 0x0f00000100000018
 
 fn give(bytes: List<u8>) {
     unsafe { test_host_input(bytes.as_ptr(), bytes.len()) }
+}
+
+// A `mob_ai` `goal` op in `phase` for a mob with `health`.
+fn goal_input(phase: u32, health: f32) -> List<u8> {
+    var input: List<u8> = [2u8, 0, 0, 0, u8.wrap(phase), 0, 0, 0]
+    input.extend(EntitySnapshot { entity: 5, health: health }.encode())
+    return input
+}
+
+// What the plugin last wrote as its output, as bytes.
+fn answer() -> List<u8> {
+    var buf: List<u8> = [0u8; 16]
+    let n = unsafe { test_host_output(buf.as_mut_ptr(), buf.len()) }
+    buf.truncate(n)
+    return buf
 }
 
 fn grab(which: i32) -> String {
@@ -660,6 +696,19 @@ fn main() {
     println(grab(0))
     println("provider_wg {call(WORLDGEN, CALL_KIND_PROVIDER, PROVIDER_HANDLE, [1u8, 0, 0, 0, 7])}")
     println(grab(0))
+    // A goal's phases: one byte answering `can_use` and `can_continue`, nothing in the others, a
+    // failure's status, and a call that isn't a goal op left to the other parts.
+    println("guard can_use {call(REGION, CALL_KIND_PROVIDER, GUARD_HANDLE, goal_input(GOAL_PHASE_CAN_USE, 20.0f32))} {answer()}")
+    println(grab(0))
+    println("guard weak {call(REGION, CALL_KIND_PROVIDER, GUARD_HANDLE, goal_input(GOAL_PHASE_CAN_USE, 5.0f32))} {answer()}")
+    println(grab(0))
+    let started = call(REGION, CALL_KIND_PROVIDER, GUARD_HANDLE, goal_input(GOAL_PHASE_START, 20.0f32))
+    println("guard start {started} {grab(0).trim().is_empty()}")
+    println("hunt continue {call(REGION, CALL_KIND_PROVIDER, HUNT_HANDLE, goal_input(GOAL_PHASE_CAN_CONTINUE, 20.0f32))} {answer()}")
+    println(grab(0))
+    println("hunt dying {call(REGION, CALL_KIND_PROVIDER, HUNT_HANDLE, goal_input(GOAL_PHASE_TICK, 0.5f32))}")
+    let other = call(REGION, CALL_KIND_PROVIDER, GUARD_HANDLE, [1u8, 0, 0, 0, 0, 0, 0, 0])
+    println("guard other op {other} {grab(0).trim().is_empty()}")
     unsafe { test_host_persistence(0) }
     println("load_nopersist {calcite_v1_on_load(LOAD)}")
     _ = grab(0)
@@ -737,7 +786,7 @@ fn builds(calx: String, sdk: String, scratch: String) {
 
 fn refusals(calx: String, sdk: String, scratch: String) {
     let p = sdk_package(scratch.copy(), sdk, "wrong", false)
-    let head = String("import calcite.[[GlobalCtx, RegionCtx]]\nimport calcite.attrs.[[Access, block, command, config, entity, item, migrate, permission, plugin, save]]\nimport calcite.kit.[[Text]]\nimport std.nbt.[[Tag]]\n\n")
+    let head = String("import calcite.[[EntitySnapshot, GlobalCtx, RegionCtx]]\nimport calcite.attrs.[[Access, block, command, config, entity, goal, item, migrate, permission, plugin, save]]\nimport calcite.kit.[[Text]]\nimport std.nbt.[[Tag]]\n\n")
     let cases: List<(str, str)> = [
         ("@save\npub struct S [[\n    pub a: i32\n]]\n", "so `a` needs one"),
         ("@config\npub struct C [[\n    pub when: Tag = Tag.End\n]]\n", "mark it `@derived`"),
@@ -750,6 +799,10 @@ fn refusals(calx: String, sdk: String, scratch: String) {
         ("@command(\"go\")\npub fn go(n: i32) [[\n    _ = n\n]]\n", "a context"),
         ("@command(\"go\")\npub fn go(ctx: GlobalCtx) -> i32 [[\n    _ = ctx\n    return 1\n]]\n", "returns nothing or `Text`"),
         ("@migrate\nfn m(x: String) [[\n    _ = x\n]]\n", "goes on `fn m(from: i32"),
+        // A goal runs in a region with its mob, at a priority the host takes, with controls it has.
+        ("@goal(\"minecraft:zombie\", priority: 1)\npub fn g(ctx: GlobalCtx, phase: u32, me: EntitySnapshot) -> bool [[\n    _ = ctx\n    _ = phase\n    _ = me\n    return true\n]]\n", "`@goal` goes on `fn g(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool`"),
+        ("@goal(\"minecraft:zombie\", priority: -1)\npub fn g(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool [[\n    _ = ctx\n    _ = phase\n    _ = me\n    return true\n]]\n", "`@goal`'s priority is 0 or more, not -1"),
+        ("@goal(\"minecraft:zombie\", priority: 1, flags: 16)\npub fn g(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool [[\n    _ = ctx\n    _ = phase\n    _ = me\n    return true\n]]\n", "added together, not 16"),
         ("@block(\"a:b\")\npub struct B [[\n    pub n: i32 = 1\n]]\n", "needs its values as `@range(min, max)`"),
         ("@block(\"a:b\")\npub struct B [[\n    @range(0, 3)\n    pub n: i32 = 5\n]]\n", "outside `@range(0, 3)`"),
         ("@block(\"a:b\")\npub struct B [[\n    @values(\"x\")\n    pub s: String = \"y\"\n]]\n", "isn't one of its `@values`"),
@@ -843,6 +896,8 @@ fn runs(calx: String, sdk: String, scratch: String) {
         "subscribe 6 2",
         "task 0 0 20 ",
         "provider 2 minecraft:zombie 0",
+        "goal minecraft:zombie 0 2 3 0",
+        "goal minecraft:skeleton 1 1 8 1",
         "service homes.lookup 1.2.0",
         "define home_set",
         "registry 1 homes:scroll",
@@ -890,6 +945,12 @@ fn runs(calx: String, sdk: String, scratch: String) {
         "output 2",
         "provider_wg 0",
         "output 1",
+        "guard can_use 0 [1]\noutput 1",
+        "guard weak 0 [0]\noutput 1",
+        "guard start 0 true",
+        "hunt continue 0 [1]\noutput 1",
+        "hunt dying -1",
+        "guard other op 0 true",
         "load_nopersist 0",
         "fire 65536",
         "provider_nopersist 0\noutput 2",
