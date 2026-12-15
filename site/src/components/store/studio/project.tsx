@@ -1,0 +1,177 @@
+'use client';
+
+// One project's creator page: its overview, releases, media, store preview and draft listing.
+// The ID and tab are in the query, since IDs aren't known when the site is built.
+
+import Link from 'next/link';
+import { useSearchParams } from 'next/navigation';
+import { fill } from '@/lib/i18n/store-en';
+import { utc } from '@/lib/store/admin';
+import { projectPath, STUDIO_TABS, studioPath, type StudioTab } from '@/lib/store/config';
+import { size } from '@/lib/store/format';
+import { emptyDraft, uploadBundle, type StudioProject, type Upload } from '@/lib/store/studio';
+import { useStore } from '../context';
+import { Icon } from '../icons';
+import { DraftForm, TableOut } from './draft';
+import { MediaEditor, Preview } from './media';
+import { Mark, StatusMark, UploadForm } from './parts';
+import { useStudio } from './shell';
+
+export type ReleaseState = 'pending' | 'approved' | 'rejected' | 'published' | 'revoked';
+export const releaseState = (u: Upload): ReleaseState =>
+	u.state !== 'approved' ? u.state : u.revoked_at !== null ? 'revoked' : u.published_at !== null ? 'published' : 'approved';
+
+export function ReleaseRow({ u, id = false }: { u: Upload; id?: boolean }) {
+	const { d, intl } = useStore();
+	const s = d.studio;
+	const state = releaseState(u);
+	return (
+		<li className="release-row">
+			<div className="row-head">
+				<b>
+					{id && <code>{u.id} </code>}v{u.version}
+				</b>
+				<small className="state" data-state={state}>
+					{s.releaseStates[state]}
+				</small>
+				<small className="when">{utc(intl, u.published_at ?? u.decided_at ?? u.staged_at)}</small>
+			</div>
+			{u.feedback && (
+				<>
+					<h3>{d.admin.reviewFeedback}</h3>
+					<p className="feedback">{u.feedback}</p>
+				</>
+			)}
+			<small>
+				{size(intl, d, u.size)} · {d.admin.routes[u.route]} · <code>{u.sha256}</code>
+			</small>
+		</li>
+	);
+}
+
+function Overview({ p }: { p: StudioProject }) {
+	const { d, href } = useStore();
+	const s = d.studio;
+	const shown = p.live ?? p.releases[0];
+	const targets = d.targets as Record<string, string>;
+	return (
+		<div className="admin-columns">
+			<div>
+				<section>
+					<div className="section-head">
+						<h2>{s.releases}</h2>
+						<Link className="link" href={href(studioPath(p.id, 'releases'))}>
+							{s.uploadBundle}
+						</Link>
+					</div>
+					{p.releases.length ? (
+						<ul className="release-list">
+							{p.releases.slice(0, 3).map((u) => (
+								<ReleaseRow key={u.sha256} u={u} />
+							))}
+						</ul>
+					) : (
+						<p>{s.noReleases}</p>
+					)}
+				</section>
+				{shown && (
+					<section>
+						<h2>{s.build}</h2>
+						<dl>
+							<dt>{d.admin.targets}</dt>
+							<dd>{Object.keys(shown.entry.targets ?? {}).map((t) => targets[t] ?? t).join(', ') || s.none}</dd>
+							<dt>{s.minecraft}</dt>
+							<dd>{[...new Set((shown.entry.compatibility ?? []).map((r) => r.mc_version))].join(', ') || s.none}</dd>
+							<dt>Calcite</dt>
+							<dd>{[...new Set((shown.entry.compatibility ?? []).map((r) => r.server.calcite_version))].join(', ') || s.none}</dd>
+							<dt>{d.admin.capabilities}</dt>
+							<dd>{(shown.entry.capabilities ?? []).length}</dd>
+						</dl>
+					</section>
+				)}
+			</div>
+			<div>
+				<section>
+					<div className="section-head">
+						<h2>{s.storeCard}</h2>
+						<Link className="link" href={href(studioPath(p.id, 'preview'))}>
+							{s.tabs.preview}
+						</Link>
+					</div>
+					<Preview p={p} card />
+				</section>
+				{p.draft && p.draft.updated > 0 && <TableOut draft={p.draft} />}
+			</div>
+		</div>
+	);
+}
+
+function Releases({ p }: { p: StudioProject }) {
+	const { d } = useStore();
+	const s = d.studio;
+	const { token } = useStudio();
+	return (
+		<div className="admin-columns">
+			<section>
+				<h2>{s.uploadBundle}</h2>
+				<UploadForm send={(file) => uploadBundle(token, file)} />
+			</section>
+			<section>
+				<h2>{s.history}</h2>
+				{p.releases.length ? (
+					<ul className="release-list">
+						{p.releases.map((u) => (
+							<ReleaseRow key={u.sha256} u={u} />
+						))}
+					</ul>
+				) : (
+					<p>{s.noReleases}</p>
+				)}
+			</section>
+		</div>
+	);
+}
+
+export function ProjectStudio() {
+	const { d, href } = useStore();
+	const s = d.studio;
+	const query = useSearchParams();
+	const id = query.get('id') ?? '';
+	const given = query.get('tab') ?? 'overview';
+	const tab: StudioTab = (STUDIO_TABS as readonly string[]).includes(given) ? (given as StudioTab) : 'overview';
+	const { projects, uploads } = useStudio();
+	const p = projects.find((x) => x.id === id);
+	if (!p) return uploads === null ? null : <p className="empty">{s.noProject}</p>;
+	const owned = p.releases.some((u) => u.state === 'approved');
+	return (
+		<>
+			<div className="project-head">
+				<Mark id={p.id} />
+				<div>
+					<h2>{p.name}</h2>
+					<small>
+						{p.port ? d.tabs.ports : d.tabs.plugins} · <code>{p.id}</code>
+					</small>
+				</div>
+				<StatusMark status={p.status} />
+				{p.live && (
+					<Link className="link" href={href(projectPath(p.port ? 'ports' : 'plugins', p.id))}>
+						{s.viewInStore} <Icon name="arrow" />
+					</Link>
+				)}
+			</div>
+			<nav className="tabs sub-tabs" aria-label={fill(s.projectNav, { name: p.name })}>
+				{STUDIO_TABS.map((t) => (
+					<Link key={t} href={href(studioPath(p.id, t))} aria-current={t === tab ? 'page' : undefined}>
+						{s.tabs[t]}
+					</Link>
+				))}
+			</nav>
+			{tab === 'overview' && <Overview p={p} />}
+			{tab === 'releases' && <Releases p={p} />}
+			{tab === 'media' && (owned ? <MediaEditor id={p.id} /> : <p className="empty">{s.mediaAfterApproval}</p>)}
+			{tab === 'preview' && <Preview p={p} />}
+			{tab === 'listing' && <DraftForm key={p.id} fixedId initial={p.draft ?? { ...emptyDraft(), id: p.id, name: p.name, port: p.port }} />}
+		</>
+	);
+}

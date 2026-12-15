@@ -112,3 +112,9 @@ Calcite は、すべてのパスが次の規則に従うパッケージだけを
 - `virtual` があれば、`player_set_prefix(player, "[Mod] ")` で署名付きチャットの送信者名とタブ一覧の名前に接頭辞を付け、頭上の名前の上に別のラベルを表示できます。署名対象の本文やチームのルールは変わりません。`""` で解除します。
 - `world_write` で `team_create("blue")` と `team_format("blue", 9, "[B] ", "!")` を呼び、永続的なチームを作成、設定します。`player_set_team(player, "blue")` で所属を変更し、`""` で脱退します。`team_remove("blue")` はチームを削除します。色は 0 から 15、リセットは -1 です。
 - `ranks` プラグインでは `session_op` を要求し、`plugins/capabilities.toml` の `[plugins.ranks]` に `grant = ["session_op"]` を設定します。`player_admin` だけでは使えません。`player_set_op_level(player, 0)` は管理者権限を一時停止します。レベル 1 から 4 では永続的な変更を行うコマンドも実行できる場合があります。`player_clear_op_level(player)`、切断、アンロードで `ops.json` の現在のレベルに戻ります。一時的なレベルは保存されません。
+
+## MCP で公開する
+
+ディレクトリにサインインしてクリエイターキーを発行します。HTTP クライアントは `POST /mcp` に Bearer トークンを送ります。stdio を使う場合は `calx build src/directory/agent.calx -o build/directory-agent` でエージェントをビルドし、MCP の完全な URL、キーファイルの絶対パス、専用の信頼できるバンドルディレクトリの絶対パスを指定します。ループバック以外では HTTPS を使います。
+
+`create_project` で非公開の下書きを作成し、編集やアップロードの前に `get_project` で現在のリビジョンを取得します。Base64 のアーカイブは `upload_release` で送ります。stdio の `upload_file` には `.calcite` のファイル名だけを指定します。下書きはプラグイン ID を予約せず、署名済みの掲載情報も変更しません。

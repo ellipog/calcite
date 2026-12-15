@@ -1,18 +1,16 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
 import { test } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { Rich } from '@/components/store/rich';
 import { STORE_EN } from '@/lib/i18n/store-en';
-import { catalogue } from '@/lib/store/catalogue';
-import { buildFor, loadedBadges, projects, runsOn, weakestBadge, type DirectoryIndex, type Entry } from '@/lib/store/directory';
+import { catalogue, directory, featured, findProject, readListings, readReleases, readShelves, type Get } from '@/lib/store/api';
+import { catalogueOf, projectOf, ymd } from '@/lib/store/catalogue';
+import { buildFor, loadedBadges, runsOn, weakestBadge, type Entry } from '@/lib/store/directory';
 import { INDEX } from '@/lib/store/fixtures/index';
-import { allListings, problems, shelves } from '@/lib/store/listing';
-import { mediaUrl } from '@/lib/store/media';
-import { hostOf, httpsUrl } from '@/lib/store/safe';
+import { AS_OF, MEDIA_HOST, NEWEST, RELEASES, releasesOf, SHELVES } from '@/lib/store/fixtures/listings';
+import { apiListingOf, imageOf, listingOf, shelfOf } from '@/lib/store/listing';
+import { hostOf, httpsUrl, imageSrc } from '@/lib/store/safe';
 import { matches, rank } from '@/lib/store/search';
 import { tagLabel } from '@/lib/store/format';
 
@@ -52,7 +50,7 @@ test('WASM Sandboxed shows only for systems with no native build beside it', () 
 	assert.deepEqual(loadedBadges(everywhere), ['Safe Native Calx', 'Trusted Native']);
 	assert.deepEqual(runsOn(everywhere, 'WASM Sandboxed'), []);
 
-	const { plugins } = catalogue();
+	const { plugins } = catalogueOf(NEWEST);
 	const latest = plugins[0].releases[0];
 	const project = { ...plugins[0], releases: [{ ...latest, entry: everywhere }, ...plugins[0].releases.slice(1)] };
 	const none = new Set<string>();
@@ -66,32 +64,6 @@ test('WASM Sandboxed shows only for systems with no native build beside it', () 
 	assert.ok(!matches(mixed, { trust: 'WASM Sandboxed', target: 'linux-x64' }, none));
 	assert.ok(matches(mixed, { trust: 'WASM Sandboxed', target: 'plugin.wasm' }, none));
 	assert.ok(!matches({ ...project, releases: [{ ...latest, entry: entry('a', '1.0.0', { 'linux-x64': 'Safe Native Calx' }) }] }, { target: 'plugin.wasm' }, none));
-});
-
-test('withdrawn releases leave the catalogue, the rest stay newest first', () => {
-	const a1 = entry('a', '1.0.0', { 'plugin.wasm': 'WASM Sandboxed' });
-	const a2 = entry('a', '2.0.0', { 'plugin.wasm': 'WASM Sandboxed' });
-	const index: DirectoryIndex = {
-		...INDEX,
-		releases: [
-			{ order: 1, entry: a1 },
-			{ order: 2, entry: a2 },
-		],
-		withdrawn: [{ order: 3, id: 'a', version: '2.0.0', sha256: a2.approval.sha256 }],
-	};
-	assert.deepEqual(
-		projects(index)
-			.get('a')
-			?.map((r) => r.entry.approval.version),
-		['1.0.0'],
-	);
-	const kept: DirectoryIndex = { ...index, withdrawn: [] };
-	assert.deepEqual(
-		projects(kept)
-			.get('a')
-			?.map((r) => r.entry.approval.version),
-		['2.0.0', '1.0.0'],
-	);
 });
 
 test('only https addresses become links', () => {
@@ -128,35 +100,175 @@ test('descriptions render as text, never as HTML', () => {
 	assert.ok(!html.includes('directive'), html);
 });
 
-test('every fixture listing keeps to the [directory] limits', () => {
-	for (const l of allListings()) assert.deepEqual(problems(l), [], l.id);
+
+/** A fake directory answering from the fixture, which records each path it is asked for. */
+function fake(pageSize = 5) {
+	const asked: string[] = [];
+	const get: Get = async (path) => {
+		asked.push(path);
+		const url = new URL(path, 'https://directory.invalid/');
+		if (url.pathname === '/featured') return { shelves: SHELVES };
+		if (url.pathname === '/listings') {
+			const after = url.searchParams.get('after');
+			const from = after === null ? 0 : NEWEST.findIndex((l) => l.id === after) + 1;
+			const page = NEWEST.slice(from, from + pageSize);
+			return { as_of: AS_OF, listings: page, next: page.length === pageSize ? page[page.length - 1].id : null };
+		}
+		const id = url.pathname.slice('/listings/'.length);
+		const releases = releasesOf(id);
+		return releases.length ? { as_of: AS_OF, id, releases } : null;
+	};
+	return { get, asked };
+}
+
+test('reading the listings follows every page, and they are as of the signed index', async () => {
+	const { get, asked } = fake();
+	const { asOf, listings } = await readListings(get);
+	assert.deepEqual(
+		listings.map((l) => l.id),
+		NEWEST.map((l) => l.id),
+	);
+	assert.equal(asOf, ymd(AS_OF));
+	assert.equal(asked[0], '/listings');
+	assert.equal(asked[1], `/listings?after=${NEWEST[4].id}`);
+	assert.equal(asked.length, Math.ceil(NEWEST.length / 5) + (NEWEST.length % 5 ? 0 : 1));
+
+	const looping: Get = async () => ({ as_of: null, listings: [NEWEST[0]], next: NEWEST[0].id });
+	const once = await readListings(looping);
+	assert.equal(once.listings.length, 2, 'a cursor that repeats ends the list');
+	assert.equal(once.asOf, ymd(Date.now() / 1000), 'before the first index, today');
+	await assert.rejects(readListings(async () => ({ error: 'unavailable' })));
 });
 
-test('every project in the index has a listing, and every shelf names projects in its tab', () => {
-	const all = catalogue();
-	const ids = new Set(projects(INDEX).keys());
-	assert.equal(all.plugins.length + all.ports.length, ids.size);
-	for (const tab of ['plugins', 'ports'] as const) {
-		for (const shelf of shelves(tab)) {
-			for (const id of shelf.items) assert.ok(all[tab].some((p) => p.id === id), `${shelf.id} names ${id}`);
-		}
+test('each ID is one project, with ports under Mod Ports', async () => {
+	const { projects } = await catalogue(fake().get);
+	const ids = new Set(RELEASES.map((r) => r.id));
+	assert.equal(projects.plugins.length + projects.ports.length, ids.size);
+	assert.ok(projects.ports.length > 0);
+	assert.ok(projects.ports.every((p) => p.tab === 'ports' && p.releases[0].entry.port));
+	assert.ok(projects.plugins.every((p) => p.tab === 'plugins' && !p.releases[0].entry.port));
+	assert.deepEqual(catalogueOf([...NEWEST, ...NEWEST]), catalogueOf(NEWEST), 'an ID twice is still one project');
+	const ferry = projects.plugins.find((p) => p.id === 'pillowferry');
+	assert.ok(ferry);
+	const newest = NEWEST.find((l) => l.id === 'pillowferry');
+	assert.ok(newest);
+	assert.equal(ferry.releases[0].published, ymd(newest.published[newest.entry.approval.version]));
+});
+
+test('a project page has every release, newest first, with its date and notes', async () => {
+	const { get } = fake();
+	const p = await findProject('plugins', 'pillowferry', get);
+	assert.ok(p);
+	assert.deepEqual(
+		p.releases.map((r) => r.version),
+		['1.2.0', '1.1.0', '1.0.0'],
+	);
+	assert.ok(p.releases.every((r) => /^\d{4}-\d{2}-\d{2}$/.test(r.published) && r.notes === `Release ${r.version}.`));
+	assert.ok(p.releases[0].published > p.releases[2].published);
+	assert.equal(p.listing.license, 'MIT');
+	assert.equal(p.listing.directory.source, 'https://example.invalid/pillowferry');
+	assert.equal(await findProject('ports', 'pillowferry', get), undefined, 'a plugin is not under Mod Ports');
+	assert.ok(await findProject('ports', 'frostfolio', get));
+	assert.equal(await findProject('plugins', 'nosuchplugin', get), undefined);
+
+	const { get: counted, asked } = fake();
+	for (const bad of ['../admin', 'Upper', '', 'a/b', `a${'b'.repeat(64)}`]) assert.equal(await readReleases(counted, bad), null, bad);
+	assert.deepEqual(asked, [], 'an ID the directory cannot have is never asked for');
+});
+
+test('what the directory sends is checked before a page shows it', () => {
+	const good = releasesOf('pillowferry')[0];
+	const shown = listingOf(good);
+	assert.equal(shown.directory.summary, good.entry.summary);
+	assert.equal(shown.directory.category, 'utility');
+	assert.deepEqual(shown.directory.tags, good.entry.tags);
+	assert.ok(shown.icon?.url.startsWith(MEDIA_HOST) || !good.icon);
+
+	const odd = (patch: Record<string, unknown>, entry: Record<string, unknown> = {}) => apiListingOf({ ...good, ...patch, entry: { ...good.entry, ...entry } });
+	assert.equal(odd({ id: 'mothmail' }), null, 'an ID that is not the entry’s');
+	assert.equal(odd({}, { summary: undefined }), null);
+	assert.equal(odd({ publisher: { provider: 'github' } }), null);
+	assert.equal(apiListingOf({ ...good, entry: 'text' }), null);
+	assert.equal(apiListingOf(null), null);
+
+	const cleaned = odd(
+		{
+			icon: { url: 'javascript:alert(1)', alt: '', width: 512, height: 512 },
+			gallery: [
+				{ url: 'http://media.example.invalid/a.png', alt: '', width: 1, height: 1 },
+				{ url: '//evil.invalid/b.png', alt: '', width: 1, height: 1 },
+				{ url: 'https://media.example.invalid/c.png', alt: 'C', width: 0, height: 1 },
+				{ url: 'https://media.example.invalid/d.png', alt: 'D', width: 1920, height: 1080 },
+			],
+			published: { '1.2.0': 'yesterday' },
+		},
+		{ category: 'teleport', links: { homepage: 'http://example.invalid', source: 'javascript:alert(1)', issues: 'https://example.invalid/i' }, tags: ['ok', 3] },
+	);
+	assert.ok(cleaned);
+	assert.equal(cleaned.icon, null);
+	assert.deepEqual(
+		cleaned.gallery.map((g) => g.alt),
+		['D'],
+	);
+	assert.deepEqual(cleaned.published, {});
+	const view = listingOf(cleaned);
+	assert.equal(view.directory.category, 'other', 'a category this site does not know');
+	assert.equal(view.directory.homepage, undefined);
+	assert.equal(view.directory.source, undefined);
+	assert.equal(view.directory.issues, 'https://example.invalid/i');
+	assert.deepEqual(view.directory.tags, ['ok']);
+	assert.equal(projectOf([cleaned]).releases[0].published, '', 'no date rather than a wrong one');
+
+	assert.equal(imageOf({ url: '/media/x.png', alt: 7, width: 2, height: 2 })?.alt, '');
+	assert.equal(imageSrc('/media/x.png'), '/media/x.png');
+	for (const bad of ['//evil.invalid/x.png', '/\\evil', 'data:image/png;base64,AA', 'http://media.example.invalid/x.png', null]) assert.equal(imageSrc(bad), null, String(bad));
+});
+
+test('featured shelves come from the directory, by tab, without malformed ones', async () => {
+	const { get } = fake();
+	assert.deepEqual(await readShelves(get), SHELVES);
+	assert.deepEqual(
+		(await featured('ports', get)).map((s) => s.id),
+		['ports-top', 'ports-picks'],
+	);
+	const { ja: _ja, ...title } = SHELVES[0].title;
+	void _ja;
+	assert.equal(shelfOf({ ...SHELVES[0], title }), null, 'a title missing a language');
+	assert.equal(shelfOf({ ...SHELVES[0], tab: 'mods' }), null);
+	assert.deepEqual(shelfOf({ ...SHELVES[0], items: ['a', 1], ranked: 'yes' }), { ...SHELVES[0], items: ['a'], ranked: false });
+	assert.deepEqual(await readShelves(async () => null), []);
+});
+
+test('without a directory address the store is empty, and with one it reads /api/v1', async () => {
+	assert.equal(directory(undefined), null);
+	assert.equal(directory('  '), null);
+	assert.deepEqual((await catalogue(null)).projects, { plugins: [], ports: [] });
+	assert.deepEqual(await featured('plugins', null), []);
+	assert.equal(await findProject('plugins', 'pillowferry', null), undefined);
+
+	const real = globalThis.fetch;
+	const seen: string[] = [];
+	let status = 200;
+	globalThis.fetch = (async (url: string) => {
+		seen.push(url);
+		return new Response(JSON.stringify({ shelves: [] }), { status });
+	}) as typeof fetch;
+	try {
+		const get = directory('https://directory.example.invalid/');
+		assert.ok(get);
+		assert.deepEqual(await get('/featured'), { shelves: [] });
+		assert.deepEqual(seen, ['https://directory.example.invalid/api/v1/featured']);
+		status = 404;
+		assert.equal(await get('/listings/gone'), null);
+		status = 503;
+		await assert.rejects(get('/listings'), /HTTP 503/);
+	} finally {
+		globalThis.fetch = real;
 	}
 });
 
-test('fixture media are on disk at their hash and size', () => {
-	for (const l of allListings()) {
-		for (const m of [l.icon, l.trailer, ...l.gallery.map((g) => g.media)]) {
-			if (!m) continue;
-			const file = join(process.cwd(), 'public', mediaUrl(m));
-			assert.ok(existsSync(file), file);
-			assert.equal(statSync(file).size, m.size, file);
-			assert.equal(createHash('sha256').update(readFileSync(file)).digest('hex'), m.sha256, file);
-		}
-	}
-});
-
-test('filters and search', () => {
-	const { plugins, ports } = catalogue();
+test('filters, search and order', () => {
+	const { plugins, ports } = catalogueOf(NEWEST);
 	const none = new Set<string>();
 	const words = () => [];
 	assert.ok(plugins.every((p) => matches(p, {}, none)));
@@ -166,9 +278,15 @@ test('filters and search', () => {
 	);
 	const wasm = plugins.filter((p) => matches(p, { trust: 'WASM Sandboxed' }, none));
 	assert.ok(wasm.every((p) => Object.values(p.releases[0].entry.targets).includes('WASM Sandboxed')));
+	assert.deepEqual(
+		plugins.filter((p) => matches(p, { category: 'world' }, none)).map((p) => p.id),
+		['snailpress', 'whalefall'],
+	);
 	assert.equal(rank(plugins, 'snailpress', 'auto', words)[0].id, 'snailpress');
+	assert.equal(rank(ports, 'flakebinder', 'auto', words)[0].id, 'frostfolio', 'a port’s authors');
 	assert.deepEqual(rank(plugins, 'zzzz-nothing', 'auto', words), []);
-	assert.ok(ports.every((p) => p.releases[0].entry.port));
+	const updated = rank(plugins, '', 'auto', words).map((p) => p.releases[0].published);
+	assert.deepEqual(updated, [...updated].sort().reverse(), 'newest release first without a query');
 	assert.equal(tagLabel(STORE_EN, 'client:vanilla'), 'Vanilla client');
 	assert.equal(tagLabel(STORE_EN, 'client:Fabric'), 'Fabric');
 });

@@ -54,6 +54,11 @@ fn hashed(token: String) -> String {
     return hex(sha256(token.to_bytes()))
 }
 
+pub struct CreatorKey {
+    pub id: String
+    pub created: i64
+}
+
 impl ServiceDb {
     /// The database at `path`, made if nothing is there.
     pub fn open(path: String) -> ServiceDb ! SqliteError {
@@ -85,6 +90,14 @@ impl ServiceDb {
                 kept INTEGER NOT NULL DEFAULT 1 CHECK(kept IN (0, 1))
             );
             CREATE INDEX IF NOT EXISTS uploads_by_account ON uploads (provider, account, at);
+            CREATE TABLE IF NOT EXISTS creator_keys (
+                id TEXT PRIMARY KEY NOT NULL,
+                digest TEXT UNIQUE NOT NULL,
+                provider TEXT NOT NULL,
+                account TEXT NOT NULL,
+                created INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS creator_keys_by_account ON creator_keys (provider, account);
             CREATE TABLE IF NOT EXISTS media_uploads (
                 provider TEXT NOT NULL,
                 account TEXT NOT NULL,
@@ -190,9 +203,57 @@ impl ServiceDb {
         _ = try self.db.execute("DELETE FROM sessions WHERE token = ?", [Value.Text(hashed(token))])
     }
 
-    /// Ends every session `account` has, as when an admin bans it.
+    pub fn issue_creator_key(self, account: Account, now: i64) -> (CreatorKey, String)? ! SqliteError {
+        let id = random_token()
+        let token = "creator_{random_token()}"
+        let added = try self.db.execute(#"
+            INSERT INTO creator_keys (id,digest,provider,account,created)
+            SELECT ?,?,?,?,? WHERE (SELECT count(*) FROM creator_keys WHERE provider=? AND account=?) < 10
+            "#, [Value.Text(id.copy()), Value.Text(hashed(token.copy())), Value.Text(account.provider.copy()),
+            Value.Text(account.account.copy()), Value.Int(now), Value.Text(account.provider.copy()), Value.Text(account.account.copy())])
+        return if added == 1 { some((CreatorKey { id: id, created: now }, token)) } else { none }
+    }
+
+    pub fn creator_keys(self, account: Account) -> List<CreatorKey> ! SqliteError {
+        var keys: List<CreatorKey> = []
+        for row in try self.db.query("SELECT id,created FROM creator_keys WHERE provider=? AND account=? ORDER BY created,id",
+            [Value.Text(account.provider.copy()), Value.Text(account.account.copy())]) {
+            if let (Value.Text(id), Value.Int(at)) = (row[0].copy(), row[1].copy()) {
+                keys.push(CreatorKey { id: id, created: at })
+            }
+        }
+        return keys
+    }
+
+    pub fn revoke_creator_key(self, account: Account, id: String) -> bool ! SqliteError {
+        return (try self.db.execute("DELETE FROM creator_keys WHERE id=? AND provider=? AND account=?",
+            [Value.Text(id.copy()), Value.Text(account.provider.copy()), Value.Text(account.account.copy())])) == 1
+    }
+
+    pub fn creator_account(self, token: String) -> Account? ! SqliteError {
+        if token.len() != 51 or not token.starts_with("creator_") { return none }
+        let row = try self.db.query_one("SELECT provider,account FROM creator_keys WHERE digest=?",
+            [Value.Text(hashed(token))]) else return none
+        if let (Value.Text(provider), Value.Text(account)) = (row[0].copy(), row[1].copy()) {
+            return some(Account { provider: provider, account: account })
+        }
+        return none
+    }
+
+    /// Ends every session and revokes every creator key for `account`, as when an admin bans it.
     pub fn end_sessions_of(self, account: Account) ! SqliteError {
-        _ = try self.db.execute("DELETE FROM sessions WHERE provider = ? AND account = ?", [Value.Text(account.provider.copy()), Value.Text(account.account.copy())])
+        try self.db.begin()
+        if let err(e) = self.clear_credentials(account) {
+            if let err(_) = self.db.rollback() {}
+            fail e
+        }
+        try self.commit()
+    }
+
+    fn clear_credentials(self, account: Account) ! SqliteError {
+        let identity: List<Value> = [Value.Text(account.provider.copy()), Value.Text(account.account.copy())]
+        _ = try self.db.execute("DELETE FROM sessions WHERE provider = ? AND account = ?", identity)
+        _ = try self.db.execute("DELETE FROM creator_keys WHERE provider = ? AND account = ?", identity)
     }
 
     /// Drops ended sessions and sign-ins, and log rows too old to count for anything but storage.

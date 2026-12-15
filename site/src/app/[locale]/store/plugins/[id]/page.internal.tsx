@@ -1,6 +1,6 @@
-import { projectMetadata, projectPage, projectParams } from '@/components/store/routes';
+import { projectMetadata, projectPage } from '@/components/store/routes';
 
-export const dynamicParams = false;
-export const generateStaticParams = projectParams('plugins');
+// The locale layout says dynamicParams = false, so IDs from the directory render on each visit.
+export const dynamic = 'force-dynamic';
 export const generateMetadata = projectMetadata('plugins');
 export default projectPage('plugins');
