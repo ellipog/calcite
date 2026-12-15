@@ -1019,21 +1019,31 @@ pub fn command(decl: FnDecl, name: String, requires: String = "", aliases: Strin
 // --- @on, @every, @task, @io, @override, @goal, @export_service, @rpc_method ----------------
 
 /// Handles a built-in event by its name, such as `player_join`, as `fn(ctx, e: Event)` with the
-/// context of the event's scope, at `priority`. Ties run in plugin field order.
+/// context of the event's scope, at `priority`. Ties run in plugin field order. Another plugin's
+/// event is named with its plugin's ID, such as `homes:teleport`, and its handler runs in the
+/// firer's scope where that's its context's. The plugin that defines it must load first, so the
+/// plugin depends on it; where it isn't loaded or defines no such event, the plugin doesn't load,
+/// or with `optional`, the handler isn't subscribed.
 @attribute
-pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal) -> Generated ! String {
+pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal, optional: bool = false) -> Generated ! String {
     let scope = try scope_of(decl, "@on")
     if decl.params.len() != 2 or type_name(decl.params[1].ty) != "Event" {
         fail "`@on` goes on `fn {decl.name}(ctx: {scope}, e: Event)`"
     }
-    let part = camel(decl.name)
-    let constant = "EVENT_{upper(name)}"
     let prio = match priority {
         Priority.Early => "PRIORITY_EARLY",
         Priority.Normal => "PRIORITY_NORMAL",
         Priority.Late => "PRIORITY_LATE",
         Priority.Observe => "PRIORITY_OBSERVE",
     }
+    if name.contains(":") {
+        return try on_plugin_event(decl, name, scope, String(prio), optional)
+    }
+    if optional {
+        fail "`optional` is for another plugin's event, such as `homes:teleport`; `{name}` is built in"
+    }
+    let part = camel(decl.name)
+    let constant = "EVENT_{upper(name)}"
     var g = Gen.new(part)
     g.use_kit("Event")
     g.use_kit("Part")
@@ -1067,6 +1077,113 @@ pub fn on(decl: FnDecl, name: String, priority: Priority = Priority.Normal) -> G
                     return none
                 }
                 let ev = match Event.read(#{constant}, data) {
+                    ok(v) => v,
+                    err(_) => return some(-14),
+                }
+                #{status_call(decl, "{decl.name}({ctx_of(scope)}, ev)")}
+            }
+        }
+        "#)
+    return out
+}
+
+// Whether `w` is 1 to `max` of `a-z`, `0-9`, `_` and `-`, and `.` where `dot`, as the host takes a
+// plugin's ID, which starts with a letter, or an event's name, whose dots each sit between two
+// parts.
+fn event_word(w: String, max: usize, dot: bool) -> bool {
+    if w.is_empty() or w.len() > max {
+        return false
+    }
+    if dot and (w.starts_with(".") or w.ends_with(".") or w.contains("..")) {
+        return false
+    }
+    let lead = w.to_bytes()[0]
+    if not dot and not (lead >= b'a' and lead <= b'z') {
+        return false
+    }
+    for c in w.chars() {
+        let fine = (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_' or c == '-' or (dot and c == '.')
+        if not fine {
+            return false
+        }
+    }
+    return true
+}
+
+// `@on` for another plugin's event, `plugin:event`: the part looks it up and subscribes as the
+// plugin loads, and keeps its ID among the load's targets to know its calls by.
+fn on_plugin_event(decl: FnDecl, name: String, scope: String, prio: String, optional: bool) -> Generated ! String {
+    let colon = name.find(":") ?? 0
+    let owner = name[..colon].copy()
+    let event_name = name[colon + 1..].copy()
+    if not event_word(owner.copy(), 64, false) or not event_word(event_name.copy(), 128, true) {
+        fail "another plugin's event is its plugin's ID, `:` and the event's name, such as `homes:teleport`, not `{name}`"
+    }
+    // Plugin events are fired in a region or the global phase.
+    var want = String()
+    if scope == "RegionCtx" {
+        want = String("SCOPE_REGION")
+    } else if scope == "GlobalCtx" {
+        want = String("SCOPE_GLOBAL")
+    } else if scope != "u64" {
+        fail "another plugin's event is fired in a region or the global phase, so `{decl.name}` takes `RegionCtx`, `GlobalCtx` or `u64`, not `{scope}`"
+    }
+    let part = camel(decl.name)
+    let key = quote("calcite:on:{name}")
+    let (p, e) = (quote(owner), quote(event_name))
+    var g = Gen.new(part)
+    g.use_kit("Event")
+    g.use_kit("Part")
+    g.use_kit("registered_target")
+    for s in ["AbiError", "CALL_KIND_EVENT", "GlobalCtx", "STATUS_NOT_FOUND"] {
+        g.use_sdk(String(s))
+    }
+    g.use_sdk(prio.copy())
+    if scope != "u64" {
+        g.use_sdk(scope.copy())
+        g.use_sdk(want.copy())
+    }
+    let missing = if optional { "if e.code == STATUS_NOT_FOUND \{\n                            return\n                        \}\n                        " } else { "" }
+    // A handler whose context isn't the firer's scope's isn't run.
+    let in_scope = if want.is_empty() { String() } else { "if ((token >> 56) & 15) != u64({want}) \{\n                    return some(0)\n                \}\n                " }
+    var out = Generated.new()
+    out.add(g.imports())
+    out.add(#"
+        /// The part of the `#{name}` handler `#{decl.name}`.
+        pub struct #{part} {}
+
+        impl Part for #{part} {
+            fn part_subscribe(ctx: GlobalCtx, events: mut Map<u32, u32>) ! AbiError {
+                let id = match ctx.event_lookup(String(#{p}), String(#{e})) {
+                    ok(v) => v,
+                    err(e) => {
+                        #{missing}fail e
+                    },
+                }
+                let registered = events.get(id) ?? 0
+                let bit = 1u32 << #{prio}
+                if registered & bit != 0 {
+                    return
+                }
+                _ = try ctx.event_subscribe(id, #{prio})
+                events.insert(id, registered | bit)
+            }
+
+            fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {
+                if let ok(id) = ctx.event_lookup(String(#{p}), String(#{e})) {
+                    targets.insert(String(#{key}), u64(id))
+                }
+            }
+
+            fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+                if kind != CALL_KIND_EVENT {
+                    return none
+                }
+                let subscribed = registered_target(token, String(#{key})) else return none
+                if target != subscribed and target != (subscribed | ((u64(#{prio}) + 1) << 32)) {
+                    return none
+                }
+                #{in_scope}let ev = match Event.read(u32.wrap(subscribed), data) {
                     ok(v) => v,
                     err(_) => return some(-14),
                 }
@@ -1630,21 +1747,33 @@ pub fn message(decl: StructDecl, channel: u32 = 0, region: String = "", global: 
 }
 
 /// An event of the plugin's own, `name` in its namespace, with the struct's fields, which other
-/// plugins can subscribe to. `fire` runs its subscribers in the caller's scope.
-@attribute("was")
+/// plugins can subscribe to. `fire` runs its subscribers in the caller's scope and gives back
+/// whether they cancelled it and the event as they left it. Subscribers can change a field marked
+/// `@mutable`; the rest are read-only.
+@attribute("was", "mutable")
 pub fn event(decl: StructDecl, name: String) -> Generated ! String {
     try check_fields(decl, "@event", true)
+    if not event_word(name, 128, true) {
+        fail "`@event` takes the event's name in the plugin's namespace, 1 to 128 of `a-z`, `0-9`, `_`, `-` and `.`, each `.` between two parts, such as `home_set`, not `{name}`; subscribers name it with the plugin's ID, as `homes:home_set`"
+    }
+    for f in decl.fields {
+        if f.ty.kind == TypeKind.Optional {
+            fail "`@event` sends each of its fields, so `{f.name}` can't be optional"
+        }
+    }
     var g = Gen.new(decl.name)
     let body = try nbt_impl(mut g, decl)
-    for k in ["Nbt", "Part", "TickCtx", "fire_event", "registered_target", "to_bytes"] {
+    for k in ["Fired", "Nbt", "Part", "TickCtx", "event_field", "fire_event", "registered_target", "to_bytes"] {
         g.use_kit(String(k))
     }
     g.use_sdk("AbiError")
     g.use_sdk("GlobalCtx")
+    g.use_sdk("STATUS_BAD_LAYOUT")
     g.use_sdk("STATUS_NOT_FOUND")
     var schema = String()
     for f in decl.fields {
-        schema.push_str("        s.insert(String({quote(f.name)}), Tag.String(String({quote(f.ty.text)})))\n")
+        let mutable = if has_attr(f, "mutable") { "true" } else { "false" }
+        schema.push_str("        s.insert(String({quote(f.name)}), event_field(String({quote(f.ty.text)}), {mutable}))\n")
     }
     let key = quote("calcite:event:{name}")
     let n = decl.name.copy()
@@ -1658,10 +1787,16 @@ pub fn event(decl: StructDecl, name: String) -> Generated ! String {
                 return #{quote(name)}
             }
 
-            /// Fires the event, running its subscribers in this scope.
-            pub fn fire<C: TickCtx>(self, c: C) ! AbiError {
+            /// Fires the event, running its subscribers in this scope, and gives back whether they
+            /// cancelled it and the event as they left it.
+            pub fn fire<C: TickCtx>(self, c: C) -> Fired<#{n}> ! AbiError {
                 let id = registered_target(c.tick_token(), String(#{key})) else fail AbiError { code: STATUS_NOT_FOUND }
-                try fire_event(c, u32.wrap(id), to_bytes(self.to_nbt()))
+                let (cancelled, tag) = try fire_event(c, u32.wrap(id), to_bytes(self.to_nbt()))
+                let event = match #{n}.from_nbt(tag) {
+                    ok(v) => v,
+                    err(_) => fail AbiError { code: STATUS_BAD_LAYOUT },
+                }
+                return Fired { cancelled: cancelled, event: event }
             }
         }
 

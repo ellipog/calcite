@@ -82,9 +82,68 @@ A client can fire some events as often as it likes: `"status_ping"`, `"pre_auth"
 - In a tick, the calls other than raw network hooks' share one more tick budget, and one client's calls take at most a quarter of it. A client is a player once their connection is configuring, and before that the address its connections come from, as for logins that wait.
 - An event handler's call that would start past its client's quarter, or past the shared budget, doesn't run and isn't a fault. A ping gets the server's own status, a login waits for a later tick, suggestions stay as they were and a command fails. A move or a break is refused, as if cancelled, where a handler that could cancel it didn't run, so a flood can't get past a check: a refused move sends the player back.
 - What a client's calls run past its quarter comes off its quarters in the ticks after, so a client whose one call takes most of the budget waits several ticks before its next. A player's first call in a tick runs even when the shared budget is spent, unless they still owe time that way, so others' floods can't keep a player's first event in a tick from being heard. An address gets no such call.
-- A raw network hook's call, for a handshake, a configuration task, a custom payload or a login answer, always runs, since skipping it would refuse the client, stall it or let what it sent past the hook unchecked. Its time counts toward its client's quarter, so a client that floods a hook has its own event handlers' calls skipped, but not toward the shared budget, so it skips no other client's. Once a hook's calls take a client past its quarter, the server handles none of that client's other packets until the next tick, then goes on where it stopped: every packet still reaches the hooks, in order, a few ticks later in a flood, and the tick stays bounded. What the client sends meanwhile waits in the server's memory, so where untrusted clients can reach a plugin's channel, set `rate-limit` in `server.properties` too.
+- A raw network hook's call, for a packet a client sends, a configuration task, a custom payload or a login answer, always runs, since skipping it would refuse the client, stall it or let what it sent past the hook unchecked. Its time counts toward its client's quarter, so a client that floods a hook has its own event handlers' calls skipped, but not toward the shared budget, so it skips no other client's. Once a hook's calls take a client past its quarter, the server handles none of that client's other packets until the next tick, then goes on where it stopped: every packet still reaches the hooks, in order, a few ticks later in a flood, and the tick stays bounded. What the client sends meanwhile waits in the server's memory, so where untrusted clients can reach a plugin's channel, set `rate-limit` in `server.properties` too.
 
 A handler that must see every event of a client, such as an anti-cheat's move check, has to take well under a quarter of the tick budget for all of that client's events in a tick: past that, the client's moves are refused until a later tick. The server answers one request for suggestions per player a tick, as vanilla does.
+
+## A plugin's own events
+
+A struct with `@event` and a name is an event the plugin defines as it loads. Each field is sent to subscribers; one with `@mutable` can be changed by them, and the rest are read-only. A field can't be optional. `fire` runs the subscribers before it returns, in the order and with the cancelling above, and gives back whether the event ended cancelled and its fields as they left them.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{event, plugin}
+
+@plugin(id: "homes", name: "Homes", version: "1.0.0")
+pub struct Homes {
+    teleport: Teleport
+}
+
+@event("teleport")
+pub struct Teleport {
+    pub player: u64 = 0
+    pub home: String = ""
+    @mutable
+    pub delay: i32 = 0
+}
+
+// The ticks to wait before the teleport, or none where a subscriber cancelled it.
+pub fn delay(ctx: GlobalCtx, player: u64, home: own String) -> i32? ! AbiError {
+    let sent = Teleport { player: player, home: home, delay: 60 }
+    let fired = try sent.fire(ctx)
+    if fired.cancelled {
+        return none
+    }
+    return some(fired.event.delay)
+}
+```
+
+Another plugin subscribes with `@on` and the event's plugin and name, and depends on that plugin so it loads first. The load fails if the event isn't there; with `optional: true` the handler is left out instead.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "quick", name: "Quick", version: "1.0.0")
+pub struct Quick {
+    faster: Faster
+}
+
+// Nobody waits more than a second.
+@on("homes:teleport", priority: Priority.Early, optional: true)
+pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
+    let delay: i32? = e.get("delay")
+    if (delay ?? 0) > 20 {
+        try ctx.event_set_field(String("delay"), to_bytes(Tag.Int(20)))
+    }
+}
+```
+
+Handlers run in the firer's scope, and only those whose context fits it: `RegionCtx` in a region, `GlobalCtx` in the global phase and `u64` in either. Each runs as a service call does, on what the firer's call has left, and together with the services they call they are at most 4 calls deep. A handler that fails changes nothing, and the next one runs. One stopped for time changes nothing either, and as after a service call's `budget_exceeded`, no later handler runs in that fire; its next call runs as before. A plugin doesn't hear its own events. The host checks a fire's field names, not their types, so a handler that reads a field as another type gets none from `e.get`. Where no handler sets a field, the firer gets back the bytes it sent.
+
+A live reload keeps an event's ID and subscribers. The new version may add fields, but one that drops a field or changes its type or whether it's mutable isn't reloaded.
 
 ## Calls
 
@@ -92,14 +151,13 @@ The attributes make these calls; a plugin without the SDK makes them itself.
 
 | Call | Returns | Fails with |
 | --- | --- | --- |
-| `event_subscribe` | Subscribes to an event at a priority, at load. `@on` calls it. | `conflict` for a second subscription at the same priority, `wrong_phase` after the load. |
+| `event_subscribe` | Subscribes to an event at a priority, at load. `@on` calls it. | `conflict` for a second subscription at the same priority, `denied` for the plugin's own event, `wrong_phase` after the load. |
 | `event_cancel` | Cancels or uncancels the current event. | `denied` in an `Observe` handler or where the event can't be cancelled, `wrong_phase` outside an event handler. |
 | `event_cancelled` | Whether the current event is cancelled so far. | `wrong_phase` outside an event handler. |
 | `event_set_field` | Changes one of the current event's mutable fields, as NBT. Empty bytes leave an optional field out. | `not_found` for a field the event doesn't have, `denied` for one that isn't mutable or can't be changed any more, or in an `Observe` handler, `bad_argument` for a value of the wrong type. |
-| `event_define` | Defines an event of the plugin's own, at load, from an `@event` struct. | |
-| `event_fire` | Fires one of the plugin's events, running its subscribers in this scope. | |
-
-Not in the host yet: `event_define`, `event_fire`. A plugin with an `@event` part fails to load with `unsupported` until they are.
+| `event_define` | Defines an event of the plugin's own, at load, from an `@event` struct, and gives its ID. | `bad_argument` for a bad name or schema, `conflict` for a name defined twice in a load, `budget_exceeded` past 256 events. |
+| `event_lookup` | Finds another plugin's event by the plugin's ID and the event's name, at load. `@on` calls it. | `not_found` where the plugin isn't loaded or has no such event. |
+| `event_fire` | Fires one of the plugin's events, running its subscribers in this scope, and gives back whether it ended cancelled and its fields. | `denied` for another plugin's event and in `on_unload`, a permission provider's call or a `mob_ai` call, `not_found` for an unknown one, `bad_argument` for a payload without exactly the event's fields, with a field's name twice or in a longer form than needed, or with a raw zero byte in a string, whether or not anyone subscribes, `wrong_phase` at load. |
 
 ## Events
 

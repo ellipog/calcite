@@ -15,7 +15,7 @@ Registers a method on the management server's JSON-RPC API as `plugin:<id>/<name
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 156 | 1.0 | global, load phase only | `management_rpc` | `management_rpc` | version-resilient |
+| 157 | 1.0 | global, load phase only | `management_rpc` | `management_rpc` | version-resilient |
 
 ```c
 int32_t calcite_v1_rpc_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* description_ptr, size_t description_len, uint64_t* out);

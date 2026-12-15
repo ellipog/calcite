@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 157u
+#define CALCITE_V1_FN_COUNT 158u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -674,7 +674,7 @@ typedef struct CalciteHostV1 {
     int32_t (*event_cancelled)(void* host, uint64_t ctx);
     int32_t (*event_set_field)(void* host, uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
     int32_t (*event_define)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* schema_ptr, size_t schema_len, uint32_t* out);
-    int32_t (*event_fire)(void* host, uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len);
+    int32_t (*event_fire)(void* host, uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*command_register)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*command_reply)(void* host, uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint32_t failure);
     int32_t (*command_run_console)(void* host, uint64_t ctx, const uint8_t* line_ptr, size_t line_len);
@@ -751,6 +751,7 @@ typedef struct CalciteHostV1 {
     int32_t (*goal_remove)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, const uint8_t* goal_ptr, size_t goal_len, int32_t priority);
     int32_t (*goal_move)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, const uint8_t* goal_ptr, size_t goal_len, int32_t priority, int32_t to);
     int32_t (*goal_add)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, int32_t priority, uint32_t flags, uint32_t every_tick, uint64_t* out);
+    int32_t (*event_lookup)(void* host, uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, uint32_t* out);
     int32_t (*rpc_register)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* description_ptr, size_t description_len, uint64_t* out);
 } CalciteHostV1;
 
@@ -982,15 +983,31 @@ CALCITE_V1_IMPORT("event_subscribe") int32_t calcite_v1_event_subscribe(uint64_t
 CALCITE_V1_IMPORT("event_cancel") int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
 /* Whether the current event is cancelled so far. (ID 76) */
 CALCITE_V1_IMPORT("event_cancelled") int32_t calcite_v1_event_cancelled(uint64_t ctx);
-/* Changes one of the current event's mutable fields, which later handlers see. Returns `denied` in
- * an `observe` handler, or for a field that can't be changed any more, such as a `block_break`'s
- * `drops` once some have spawned. (ID 77)
+/* Changes one of the current event's mutable fields, which later handlers see, and for a plugin
+ * event its firer too. Returns `denied` in an `observe` handler, for a plugin event's read-only
+ * field, or for a field that can't be changed any more, such as a `block_break`'s `drops` once
+ * some have spawned. For a plugin event, returns `not_found` for a field its schema doesn't name
+ * and `bad_argument` for a value whose NBT tag differs from the field's. (ID 77)
  */
 CALCITE_V1_IMPORT("event_set_field") int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
-/* Defines a plugin event other plugins can subscribe to. (ID 78) */
+/* Defines a plugin event other plugins can subscribe to. An event keeps its ID across the plugin's
+ * live reloads: a new version that defines it again may add fields, and one that drops a field or
+ * changes a field's type or whether it's mutable isn't reloaded. Returns `bad_argument` for a bad
+ * name or schema, `conflict` for a name the plugin already defined in this load and
+ * `budget_exceeded` past 256 events a plugin defined in this run. (ID 78)
+ */
 CALCITE_V1_IMPORT("event_define") int32_t calcite_v1_event_define(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* schema_ptr, size_t schema_len, uint32_t* out);
-/* Fires a plugin event the plugin defined, running its subscribers in this scope. (ID 79) */
-CALCITE_V1_IMPORT("event_fire") int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len);
+/* Fires a plugin event the plugin defined, running its subscribers in this scope before it
+ * returns, in the order and with the cancelling built-in events have. Each handler runs as a
+ * service call does: capped at the firer's time left, at most 4 calls deep counting service calls
+ * and fires, and kept only if the firer's call succeeds. A handler refused for time, or whose
+ * plugin is in the chain already, is skipped. Returns `denied` for another plugin's event and in a
+ * `mob_ai` call, `on_unload` or a permission provider's call, `not_found` for an unknown one,
+ * `bad_argument` for a payload without exactly the schema's fields, by name, each once and in its
+ * shortest form, or with a raw zero byte in a string, whether or not anyone subscribes, and
+ * `wrong_phase` in `on_load`. The fields' types aren't checked. (ID 79)
+ */
+CALCITE_V1_IMPORT("event_fire") int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap);
 /* Registers a command tree. The host sends it to clients inside vanilla's tree, filtered by
  * permission, so it completes and checks arguments as vanilla's do. (ID 80)
  */
@@ -1265,12 +1282,17 @@ CALCITE_V1_IMPORT("goal_move") int32_t calcite_v1_goal_move(uint64_t ctx, const 
  * that isn't a mob return `unsupported`. (ID 155)
  */
 CALCITE_V1_IMPORT("goal_add") int32_t calcite_v1_goal_add(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, int32_t priority, uint32_t flags, uint32_t every_tick, uint64_t* out);
+/* Finds another plugin's event by its name, to subscribe to with `event_subscribe`. The plugin
+ * that defines it loads first where the caller depends on it, hard or soft. Returns `not_found`
+ * where that plugin isn't loaded or defines no such event. (ID 156)
+ */
+CALCITE_V1_IMPORT("event_lookup") int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, uint32_t* out);
 /* Registers a method on the management server's JSON-RPC API as `plugin:<id>/<name>`, `<id>` being
  * this plugin's ID. Its calls arrive as `rpc` calls in the global scope, on the server's thread on
  * the budget for clients, as a player's command does, and are recorded for `--replay` with the
  * requests. `rpc.discover` doesn't list it; `calcite:plugins` lists each plugin's methods with
  * their descriptions. The method is gone once the plugin is disabled or unloaded, and a live
- * reload's new version registers its own. (ID 156)
+ * reload's new version registers its own. (ID 157)
  */
 CALCITE_V1_IMPORT("rpc_register") int32_t calcite_v1_rpc_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* description_ptr, size_t description_len, uint64_t* out);
 
