@@ -4365,6 +4365,10 @@ pub struct Network {
     quarantine: Quarantine = Quarantine()
     keeper: Sender<Keep>? = none
     next_keep: i64 = 0
+    keeper_details_key: String = String()
+    keeper_levels_sent: usize = 0
+    keeper_functions_sent: usize = 0
+    keeper_flushers_sent: Set<String> = Set<String>()
     crash_test_entity: String? = none
     // The supervisor's channel, where one started the server, told the server's stopping as a
     // stop begins, before its saves, which its hang guard would otherwise take for a hang
@@ -8672,11 +8676,16 @@ impl Network {
     pub fn keep_crashes(mut self, to: own Sender<Keep>) {
         self.keeper = some(to)
         self.next_keep = 0
+        self.keeper_details_key = String()
+        self.keeper_levels_sent = 0
+        self.keeper_functions_sent = 0
+        self.keeper_flushers_sent.clear()
     }
 
     /// Tells the crash keeper, every 5 seconds, what its report would say of the server, the levels
     /// and functions its frames of context name by place, and how to ask each saving thread to
-    /// finish what it was handed, those started since too (CAL-1044).
+    /// finish what it was handed, those started since too (CAL-1044). Unchanged snapshots and
+    /// already-registered flushers are skipped so the keeper thread sleeps when idle.
     pub fn tell_keeper(mut self) {
         if self.clock.unix_ms < self.next_keep {
             return
@@ -8684,36 +8693,73 @@ impl Network {
         let held = self.keeper.take() else return
         var to = held
         self.next_keep = self.clock.unix_ms + 5000
-        to.send(Keep.Details(self.watchdog_details()))
-        var levels = List<LevelPlace>()
+        let details = self.watchdog_details()
+        let packs = details.packs.copy() ?? String()
+        let avail = details.available.copy() ?? String()
+        let dkey = "{details.players}\u{1F}{details.tick_speed}\u{1F}{packs}\u{1F}{avail}\u{1F}{details.suppressed.encode()}"
+        let details_changed = dkey != self.keeper_details_key
+        if details_changed {
+            self.keeper_details_key = dkey
+            to.send(Keep.Details(details))
+        }
+        var sent_names = List<String>()
         for d in 0..self.levels.len() {
             let dim = self.world.dims[d].copy()
-            levels.push(LevelPlace { name: dim.id.to_string(), min_y: dim.min_y, max_y: dim.min_y + dim.height - 1 })
             let (chunks, pois) = self.levels[d].flushers()
             if let c = chunks {
-                to.send(Keep.Flusher("chunks of {dim.id}", Flush.Chunks(c)))
+                let name = "chunks of {dim.id}"
+                if not self.keeper_flushers_sent.contains(name) {
+                    sent_names.push(name.copy())
+                    to.send(Keep.Flusher(name, Flush.Chunks(c)))
+                }
             }
             if let p = pois {
-                to.send(Keep.Flusher("points of interest of {dim.id}", Flush.Entities(p)))
+                let name = "points of interest of {dim.id}"
+                if not self.keeper_flushers_sent.contains(name) {
+                    sent_names.push(name.copy())
+                    to.send(Keep.Flusher(name, Flush.Entities(p)))
+                }
             }
             if d < self.entities.len() {
                 if let es = self.entities[d] {
                     if let j = es.jobs {
                         if let e = j.flusher() {
-                            to.send(Keep.Flusher("entities of {dim.id}", Flush.Entities(e)))
+                            let name = "entities of {dim.id}"
+                            if not self.keeper_flushers_sent.contains(name) {
+                                sent_names.push(name.copy())
+                                to.send(Keep.Flusher(name, Flush.Entities(e)))
+                            }
                         }
                     }
                 }
             }
         }
-        to.send(Keep.Levels(levels))
-        var functions = List<String>()
-        for f in self.functions {
-            functions.push(f.id.to_string())
+        if self.levels.len() != self.keeper_levels_sent {
+            var levels = List<LevelPlace>()
+            for d in 0..self.levels.len() {
+                let dim = self.world.dims[d].copy()
+                levels.push(LevelPlace { name: dim.id.to_string(), min_y: dim.min_y, max_y: dim.min_y + dim.height - 1 })
+            }
+            self.keeper_levels_sent = self.levels.len()
+            to.send(Keep.Levels(levels))
         }
-        to.send(Keep.Functions(functions))
+        if details_changed or self.functions.len() != self.keeper_functions_sent {
+            var functions = List<String>()
+            for f in self.functions {
+                functions.push(f.id.to_string())
+            }
+            self.keeper_functions_sent = self.functions.len()
+            to.send(Keep.Functions(functions))
+        }
         if let s = self.saving {
-            to.send(Keep.Flusher(String("the saver"), Flush.Saver(s.flusher())))
+            let name = String("the saver")
+            if not self.keeper_flushers_sent.contains(name) {
+                sent_names.push(name.copy())
+                to.send(Keep.Flusher(name, Flush.Saver(s.flusher())))
+            }
+        }
+        for name in sent_names {
+            self.keeper_flushers_sent.insert(name.copy())
         }
         self.keeper = some(to)
     }
@@ -10452,6 +10498,44 @@ impl Network {
     /// How many main-thread idle allocator trims have run.
     pub fn alloc_trim_count(self) -> u32 {
         return self.alloc_trims
+    }
+
+    /// Whether the server is already paused-when-empty with no active connections, pending
+    /// background IO/saves/fetches/profilers/plugins, or queued stop/restart, so the main loop
+    /// can sleep in `net.poll` instead of waking 20 times/sec.
+    pub fn can_deep_idle(self) -> bool {
+        let threshold = self.pause_when_empty.wrapping_mul(20)
+        if threshold <= 0 or self.empty_ticks <= threshold {
+            return false
+        }
+        if self.stopping() or self.stop_queued() or self.restart_in_progress() or self.link.replaying() {
+            return false
+        }
+        if self.players_online() > 0 or not self.pregens.is_empty() or self.tick_rate.sprinting() {
+            return false
+        }
+        for slot in self.connections {
+            if let con = slot {
+                if not con.gone {
+                    return false
+                }
+            }
+        }
+        if self.alloc_busy() or self.filter_requests() > 0 {
+            return false
+        }
+        if not self.fetches.is_empty() or self.profiler.active or not self.profile_uploads.is_empty() {
+            return false
+        }
+        if let d = self.driver {
+            if not d.host.plugins.is_empty() {
+                return false
+            }
+        }
+        if self.management != none {
+            return false
+        }
+        return true
     }
 
     // Waits for the saver to write what it's been handed, so a player's data is read once their

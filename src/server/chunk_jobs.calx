@@ -7339,6 +7339,9 @@ pub struct ChunkJobs {
     templates: Sender<TemplateAsk>? = none
     // Whether idle bulk pregeneration is active (CAL-1512).
     bulk: bool = false
+    // Latest level time held back while no generation work is in flight so idle Worldgen threads
+    // are not woken 20 times/sec; flushed before the next generation request.
+    pending_gen_time: GenTime? = none
     gen_init_rx: Receiver<bool>
     gen_init_count: usize = 0
     gen_dispatch_tx: Sender<u8>? = none
@@ -7467,6 +7470,7 @@ impl ChunkJobs {
     /// Asks the generator where a new world's spawn is.
     pub fn ask_spawn(mut self) {
         self.start()
+        self.flush_pending_gen_time()
         if let held = self.to_gen.take() {
             self.begin_wave()
             var g = held
@@ -7502,6 +7506,7 @@ impl ChunkJobs {
     /// and what it finds comes to what's given back. None where there's no generator.
     pub fn locate_later(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own Map<i64, KnownStarts>) -> Receiver<Nearest>? {
         self.start()
+        self.flush_pending_gen_time()
         let held = self.to_gen.take() else return none
         var g = held
         let back = Receiver<Nearest>()
@@ -7514,6 +7519,7 @@ impl ChunkJobs {
     /// map with `skipKnownStructures` claims what it finds (CAL-449).
     pub fn claim(mut self, x: i32, z: i32, id: own String) {
         self.start()
+        self.flush_pending_gen_time()
         let held = self.to_gen.take() else return
         self.next_ask_seq += 1
         let seq = self.next_ask_seq
@@ -7562,9 +7568,30 @@ impl ChunkJobs {
         self.to_gen = some(g)
     }
 
+    // Sends any deferred level time to the generator thread before dispatching new work.
+    fn flush_pending_gen_time(mut self) {
+        let t = self.pending_gen_time.take() else return
+        let held = self.to_gen.take() else {
+            self.pending_gen_time = some(t)
+            return
+        }
+        var g = held
+        g.send(GenIn.Time(t))
+        self.to_gen = some(g)
+    }
+
     /// Tells the generator's thread the running level's time, which the decorations it hands
-    /// out after carry (CAL-266). Nothing where it's not started.
+    /// out after carry (CAL-266). Nothing where it's not started. While no generation work is
+    /// in flight, holds the latest time locally instead of waking the idle generator thread.
     pub fn set_gen_time(mut self, time: GenTime) {
+        if self.to_gen == none {
+            return
+        }
+        if self.chunks_away == 0 and self.regions_away == 0 and self.spawn_away == 0 {
+            self.pending_gen_time = some(time.copy())
+            return
+        }
+        self.pending_gen_time = none
         let held = self.to_gen.take() else return
         var g = held
         g.send(GenIn.Time(time.copy()))
@@ -7603,6 +7630,7 @@ impl ChunkJobs {
     /// away.
     pub fn place(mut self, job: own PlaceJob) -> PlaceBack? {
         self.start()
+        self.flush_pending_gen_time()
         let held = self.to_gen.take() else return none
         var g = held
         var back = Receiver<PlaceBack>()
@@ -7655,6 +7683,7 @@ impl ChunkJobs {
         if self.chunks_away >= self.started and self.started < reader_cap {
             self.add_worker()
         }
+        self.flush_pending_gen_time()
         self.to_asks.send(Ask.Proto(pos, starts))
         self.chunks_away += 1
     }
@@ -7708,6 +7737,7 @@ impl ChunkJobs {
             self.next_ask_seq += 1
             seq = self.next_ask_seq
         }
+        self.flush_pending_gen_time()
         self.to_asks.send(Ask.Chunk(pos, seq))
         self.chunks_away += 1
     }
