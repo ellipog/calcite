@@ -29,7 +29,7 @@ import plugin.abi_v1.{
     FN_SERVICE_CALL, HostV1, Memory, SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_INTERNAL, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_STALE_CONTEXT,
     STATUS_UNSUPPORTED, check_call, dispatch, fn_by_name, fn_info,
 }
-import plugin.isolation.{clock_ns, native_heap, own_ns, set_clock}
+import plugin.isolation.{backstop_ns, clock_ns, native_heap, own_ns, set_clock}
 import plugin.wasm_bridge.{EndpointCall, FaultKind, PluginEndpoint, PluginFault, PluginRuntime}
 import plugin.wasm_capi.{
     Api, EXTERN_WORDS, INSTANCE_WORDS, Raw, TRAP_INTERRUPT, TRAP_OUT_OF_FUEL, Trapped, UPDATE_DEADLINE_CONTINUE,
@@ -107,6 +107,13 @@ pub struct WasmLimits {
     /// The address of the cell a service call from this call writes the store's fuel left to, for
     /// the router to cap the service with, or 0 (CAL-1760).
     pub fuel_cell: u64 = 0
+    /// The next call: a reading of the thread CPU clock no later than its start, which its time on
+    /// the epoch clock is counted from, 0 to read the clock as it starts, and `u64.MAX` to count
+    /// its wall time alone, as every call does on the wall clock, a store's start too (CAL-1967).
+    pub cpu_floor: u64 = 0
+    /// A service's call: the wall time past which the epoch stops it whatever its CPU time, 0 for
+    /// its cap's or its budget's backstop (CAL-1967).
+    pub backstop_ns: u64 = 0
 }
 
 impl WasmLimits {
@@ -204,6 +211,10 @@ struct StoreState {
     host_panicked: (String, String)?
     call_start: Instant
     call_budget_ns: u64
+    // The thread CPU clock's reading the call's time is counted from, and the wall time past which
+    // it's stopped whatever its CPU time (CAL-1967).
+    cpu_start: u64
+    backstop_ns: u64
     // The service clock and what it held as the call started.
     clock: u64
     clock_before: u64
@@ -542,19 +553,30 @@ fn import_callback(env: *u8, caller: *u8, raw: *u8, _count: usize) -> *u8 {
     }
 }
 
+// The calling thread's CPU time, in nanoseconds (calx_rt.h, CLX-687).
+extern "C" fn cx_clock_thread_cpu_ns() -> u64
+
 @export_c("calcite_wasm_epoch_deadline")
 fn epoch_callback(ctx: *u8, data: *u8, epoch_deadline_delta: *u64, update_kind: *u8) -> *u8 {
     let api = unsafe { data.cast<Api>().read() }
     let at_ctx = unsafe { Raw { p: ctx } }
     var state = unsafe { api.get_data(at_ctx).p.cast<StoreState>().to_box() }
     let wall = unsafe { Instant.now() }.nanos_since(state.value.call_start)
-    let elapsed = own_ns(wall, state.value.clock, state.value.clock_before)
+    // Its time is the thread's CPU time, never more than its own wall time, which the backstop
+    // holds to (CAL-1967).
+    let cpu = unsafe { cx_clock_thread_cpu_ns() }
+    let used = if cpu < state.value.cpu_start { u64.MAX } else { cpu - state.value.cpu_start }
+    let mine = own_ns(wall, state.value.clock, state.value.clock_before)
+    let elapsed = if used < mine { used } else { mine }
     // A service's cap counts its own service calls' time too, as its caller is charged it.
     let capped = state.value.cap_ns > 0
-    let charged = if capped { own_ns(wall, state.value.cap_clock, state.value.cap_before) } else { 0 }
-    if elapsed < state.value.call_budget_ns and (not capped or charged < state.value.cap_ns) {
+    let cap_wall = if capped { own_ns(wall, state.value.cap_clock, state.value.cap_before) } else { 0 }
+    let charged = if used < cap_wall { used } else { cap_wall }
+    let held = if capped { cap_wall } else { mine }
+    if elapsed < state.value.call_budget_ns and (not capped or charged < state.value.cap_ns) and held < state.value.backstop_ns {
         var rem_ns = state.value.call_budget_ns - elapsed
         if capped and state.value.cap_ns - charged < rem_ns { rem_ns = state.value.cap_ns - charged }
+        if state.value.backstop_ns - held < rem_ns { rem_ns = state.value.backstop_ns - held }
         let rem_ms = rem_ns / 1000000
         let delta = if rem_ms == 0 { 1u64 } else { rem_ms }
         unsafe {
@@ -1022,12 +1044,17 @@ impl WasmPlugin {
     }
 
     fn source(self) -> StoreSource {
+        // A reading of the CPU clock is its own call's and thread's, not a store's made in that
+        // call, which reads the clock as it starts; the wall clock's floor is every call's
+        // (CAL-1967).
+        var limits = self.limits
+        if limits.cpu_floor != u64.MAX { limits.cpu_floor = 0 }
         return StoreSource {
             code: self.code.copy(),
             engine: self.engine,
             id: self.id.copy(),
             granted: self.granted,
-            limits: self.limits,
+            limits: limits,
             uses_slots: self.uses_slots,
             slots: self.slots.copy(),
             generation: self.generation,
@@ -1124,10 +1151,16 @@ impl WasmPlugin {
         g.limits.untimed = self.limits.untimed
         g.limits.fuel = self.limits.fuel
         g.limits.fuel_cell = self.limits.fuel_cell
+        // Its own floor is the store's, for its calls outside this: 0, or the wall clock's.
+        let floor = g.limits.cpu_floor
+        g.limits.cpu_floor = self.limits.cpu_floor
+        g.limits.backstop_ns = self.limits.backstop_ns
         let got = match g.invoke(mut host, export, args, budget_ms) {
             ok(v) => Outcome.Done(v),
             err(f) => Outcome.Faulted(f),
         }
+        g.limits.cpu_floor = floor
+        g.limits.backstop_ns = 0
         g.limits.clock = 0
         g.limits.cap_ns = 0
         g.limits.cap_clock = 0
@@ -1230,6 +1263,14 @@ impl WasmPlugin {
         }
     }
 
+    /// The CPU floor of its next call outside a host's, and its global instance's, none without
+    /// one: 0, or `u64.MAX` on the wall clock, which a test checks (CAL-1967).
+    pub fn idle_floors(self) -> (u64, u64?) {
+        var g: u64? = none
+        if let i = self.global { g = some(i.limits.cpu_floor) }
+        return (self.limits.cpu_floor, g)
+    }
+
     fn drop(mut self) {
         // Its stores go before its module, which the last pool of worker stores may still hold.
         self.global = none
@@ -1309,6 +1350,8 @@ impl WasmInstance {
             host_panicked: none,
             call_start: unsafe { Instant.now() },
             call_budget_ns: 0,
+            cpu_start: 0,
+            backstop_ns: u64.MAX,
             clock: 0,
             clock_before: 0,
             cap_ns: 0,
@@ -1391,8 +1434,10 @@ impl WasmInstance {
         let cap = if not self.limits.untimed and self.limits.cap_ns > 0 and self.limits.cap_ns < ms * 1000000 { self.limits.cap_ns } else { 0u64 }
         var s = self.take_state()
         s.value.call_start = unsafe { Instant.now() }
+        s.value.cpu_start = if self.limits.cpu_floor != 0 { self.limits.cpu_floor } else { unsafe { cx_clock_thread_cpu_ns() } }
         // Untimed, the deadline only ever moves on: fuel stops the call.
         s.value.call_budget_ns = if self.limits.untimed { u64.MAX } else { ms * 1000000 }
+        s.value.backstop_ns = if self.limits.untimed { u64.MAX } else if self.limits.backstop_ns > 0 { self.limits.backstop_ns } else { backstop_ns(if cap > 0 { cap } else { ms * 1000000 }) }
         s.value.fuel_cell = self.limits.fuel_cell
         s.value.fuel_per_ms = self.limits.fuel_per_ms
         s.value.clock = self.limits.clock
