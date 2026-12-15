@@ -14,7 +14,7 @@ import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_PLAYER_TRANSFER, event_field}
 import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
-import plugin.abi_v1.{HANDLE_INVENTORY, STATUS_INTERNAL}
+import plugin.abi_v1.{CAP_MODDED_CLIENTS, HANDLE_INVENTORY, STATUS_INTERNAL}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, GOAL_SELECTOR_GOALS, GOAL_SELECTOR_TARGETS, HANDLE_ENTITY, PROVIDER_MOB_AI, Vec3}
 import world.goal_names.{known_goal_name}
@@ -31,6 +31,7 @@ import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVID
 import plugin.worldgen.{Generation, SectionEdits}
 import plugin.worldgen_selection.{Claim, valid_target}
 import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs}
+import registry.item_views.{CUSTOM_DATA, has_marker}
 import registry.registries.{Registries, builtin_registries}
 import protocol.play.{Abilities as PlayerAbilities}
 import server.regions.{Owners}
@@ -38,6 +39,7 @@ import server.users.{Profiles}
 import std.bytes.{u64_le}
 import std.crypto.{random_bytes}
 import std.random.{Random}
+import std.thread.{sleep}
 import world.attributes.{broken}
 import world.blocks.{STATE_COUNT}
 import world.strict_stack.{strict_error}
@@ -673,6 +675,9 @@ pub struct Bindings {
     /// The time a service's call may take at most, 0 for its own budget: its cap. A replay stops
     /// it on fuel alone, as its recording decided the rest.
     pub service_cap_ns: u64 = 0
+    /// The wall time past which a service's call is held up whatever its CPU time, 0 for its
+    /// cap's backstop: no more than its caller has left of its own (CAL-1967).
+    pub service_backstop_ns: u64 = 0
     /// The address of the loader's nesting cell, 0 for none: the wall time of the plugin calls
     /// made so far inside the call running, which `invoke` takes off its self time (CAL-1733).
     pub nest: u64 = 0
@@ -707,6 +712,10 @@ pub struct Bindings {
     /// The address of the loader's `ClockTape`, which records or forces what the clock decides of
     /// calls on the tick budget, or 0 for none (CAL-1737).
     pub clocks: u64 = 0
+    /// On a test's host, how long each `server_tick` call sleeps before it answers, 0 for none: the
+    /// host's thread held up inside a plugin's call, which the call's wall time counts and its CPU
+    /// time doesn't (CAL-1967).
+    pub stall_ns: u64 = 0
 }
 
 impl Bindings {
@@ -1753,6 +1762,11 @@ impl HostV1 for CoreHost {
         if status != STATUS_OK { return status }
         let stack = made else return STATUS_BAD_ARGUMENT
         if strict_error(codecs.value, stack.copy()) != none { return STATUS_BAD_ARGUMENT }
+        // Nor can a plugin's own custom_data hold the key a stack shown as its base is marked
+        // with, in whatever form it was given.
+        if let data = codecs.value.component(stack.copy(), String(CUSTOM_DATA)) {
+            if has_marker(data) { return STATUS_BAD_ARGUMENT }
+        }
         var bytes = List<u8>()
         if let err(_) = stack.write_any(mut bytes) { return STATUS_INTERNAL }
         // The codec can expand what it was given, and the stack must still read where every
@@ -2309,7 +2323,7 @@ impl HostV1 for CoreHost {
         if not s.value.reserve(self.id.len() + name.len() * 2 + definition.len()) { return exhausted(s) }
         var e = s.value.registration()
         let plugin = s.value.bindings!.plugin
-        let (status, h) = if let reg = mut e.value.load { reg.custom.register_budgeted(plugin, self.id, registry, name, definition, mut s.value.effect_left) } else { panic("no load") }
+        let (status, h) = if let reg = mut e.value.load { reg.custom.register_budgeted(plugin, self.id, registry, name, definition, mut s.value.effect_left, ((self.granted >> u64(CAP_MODDED_CLIENTS)) & 1) != 0) } else { panic("no load") }
         if status == STATUS_OK {
             out = s.value.bindings!.handle(registry, h.index())
         }
@@ -2578,6 +2592,10 @@ impl HostV1 for CoreHost {
     // Data, config, permission nodes, commands, text, randoms, the clock, tasks and messages are
     // the services' (D50), for the call's token there.
     fn server_tick(mut self, ctx: CtxToken, out: mut i64) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let stall = if let b = s.value.bindings { b.stall_ns } else { 0u64 }
+        unsafe { _ = s.into_ptr() }
+        if stall != 0 { unsafe { sleep(stall) } }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.server_tick(token, mut out)

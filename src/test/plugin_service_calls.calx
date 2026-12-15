@@ -174,11 +174,13 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
 }
 "#
 
-// The service `sleeper`, native only. Function 0 writes, then sleeps as many tenths of a
-// millisecond as its input's first argument says, which takes time but little fuel, well past what
-// decides, as sleeping goes by the system's timer, 15.6 ms on Windows. With `CALCITE_SLEEPER_FAST`
-// set, it doesn't sleep, as a faster machine's call would end in time. The others take no time of
-// their own: on the host's set clock, the test says how long each call takes (CAL-2049).
+// The service `sleeper`, native only. Function 0 writes, then sleeps as many milliseconds as its
+// input's first argument says, which takes wall time but no CPU time or fuel: 200 ms is past the
+// backstop of any cap a test gives it, where a call is over whatever its CPU time (CAL-1967), and
+// well past what decides, as sleeping goes by the system's timer, 15.6 ms on Windows. With
+// `CALCITE_SLEEPER_FAST` set, it doesn't sleep, as a faster machine's call would end in time. The
+// others take no time of their own: on the host's set clock, the test says how long each call
+// takes (CAL-2049).
 const SLEEPER: str = #"
 import calcite.{CALL_KIND_SERVICE, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SESSION}
 import std.env.{variable}
@@ -201,8 +203,8 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     if data[0] == 0 {
         // Writes, then sleeps.
         put(ctx, "s", count(ctx, "s") + 1)
-        let tenths = if args.is_empty() { 0u64 } else { u64(args[0]) }
-        if variable("CALCITE_SLEEPER_FAST") == none { unsafe { sleep(tenths * 100000) } }
+        let ms = if args.is_empty() { 0u64 } else { u64(args[0]) }
+        if variable("CALCITE_SLEEPER_FAST") == none { unsafe { sleep(ms * 1000000) } }
         ctx.invocation_output([1])!
     } else if data[0] == 1 {
         ctx.invocation_output([u8.wrap(count(ctx, "s"))])!
@@ -412,6 +414,11 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
             i += 1
         }
         "rested {got} {if x == 13 { 14 } else { 13 }}"
+    } else if target == 32 {
+        // Three writes through the sleeper, which the test holds up.
+        let first = ask(ctx, "sleeper", "sleeper", [], 3)
+        let second = ask(ctx, "sleeper", "sleeper", [], 3)
+        "stalled {first} {second} {ask(ctx, "sleeper", "sleeper", [], 3)}"
     } else {
         "after {vault(ctx, 1)}"
     }
@@ -901,27 +908,61 @@ fn capped(dir: String) {
 // the grace, is dropped, its write with it, and nobody is at fault; the desk's later calls are
 // refused. One that ends 20 ms in, past the grace, is at fault, and nobody else. One that asks the
 // bank 8 ms in, when its caller's reserve is all its cap has left, has that call refused (`tight`).
+// One whose thread is held up 20 ms as it ends, a stall that takes no CPU time, ran within its cap,
+// its write kept, and nobody is at fault; held up 60 ms, past its backstop of 50 ms, it's at
+// fault and its write is dropped (CAL-1967).
 fn deadlines(dir: String) {
     var host = budgeted(dir.copy(), "deadlines", [("desk", 10), ("sleeper", 1000)], set_clock: true)
     var lines = List<String>()
     var faulted = List<String>()
-    // Each task, and what the sleeper's calls in it take as they begin and as they end.
-    let steps: List<(u64, u64, u64)> = [(23, 0, 9500000), (29, 0, 9500000), (25, 0, 0), (24, 0, 20000000), (25, 0, 0), (30, 8000000, 0)]
-    for (target, before, after) in steps {
+    // Each task, and what the sleeper's calls in it take as they begin and as they end, and how
+    // long its thread is held up as they end.
+    let steps: List<(u64, u64, u64, u64)> = [(23, 0, 9500000, 0), (29, 0, 9500000, 0), (25, 0, 0, 0), (24, 0, 20000000, 0), (25, 0, 0, 0), (30, 8000000, 0, 0), (29, 0, 0, 20000000), (25, 0, 0, 0), (29, 0, 0, 60000000), (25, 0, 0, 0)]
+    for (target, before, after, stall) in steps {
         takes(mut host, "sleeper", before, after)
+        assert(host.set_call_stall("sleeper", stall), "deadlines: no set clock")
         faulted.extend(task(mut host, target, [], mut lines))
     }
     var wrong = List<String>()
-    if lines != [String("late [15] [15]"), "wrote [15]", "slept [0] bank [0]", "past [15]", "slept [0] bank [0]", "tight [1, 15] [15]"] { wrong.push("answered: {lines}") }
-    if faulted != [String("sleeper OverBudget")] { wrong.push("faulted: {faulted}") }
+    if lines != [String("late [15] [15]"), "wrote [15]", "slept [0] bank [0]", "past [15]", "slept [0] bank [0]", "tight [1, 15] [15]", "wrote [3]", "slept [1] bank [0]", "wrote [15]", "slept [1] bank [0]"] { wrong.push("answered: {lines}") }
+    if faulted != [String("sleeper OverBudget"), "sleeper OverBudget"] { wrong.push("faulted: {faulted}") }
     let left = counts(host, ["desk", "sleeper", "bank"])
-    if left != "desk 0, sleeper 1, bank 0" { wrong.push(left) }
-    // The overrun is the sleeper's service row's, as running out of budget, and the desk's task
+    if left != "desk 0, sleeper 2, bank 0" { wrong.push(left) }
+    // The overruns are the sleeper's service row's, as running out of budget, and the desk's task
     // row has no fault (CAL-1733).
     let slept = host.plugins[host.find("sleeper")!].stats.value.handlers[SLOT_SERVICE]
     let asked = host.plugins[host.find("desk")!].stats.value.handlers[SLOT_TASK]
-    if slept.faults != 1 or slept.budget_hits != 1 or asked.faults != 0 { wrong.push("rows: sleeper {slept.faults} faults, {slept.budget_hits} over budget; desk {asked.faults} faults") }
+    if slept.faults != 2 or slept.budget_hits != 2 or asked.faults != 0 { wrong.push("rows: sleeper {slept.faults} faults, {slept.budget_hits} over budget; desk {asked.faults} faults") }
     assert(wrong.is_empty(), "deadlines: {wrong}")
+    host.shutdown()
+}
+
+// The desk's ten milliseconds again, native only, on the set clock, with its services' calls held
+// up as they end, a stall that takes no CPU time (CAL-1967). The desk asks the sleeper for three
+// writes, each held up 40 ms: the first ends within the backstop of 50 ms and its write is kept,
+// which leaves the desk 10 ms of it, so the second is held up past that and the grace and faults,
+// and the third is refused. Without that, all three would run, 120 ms on the wall clock in a call of
+// 10. Then the bank spins on the desk's cap and stops on its fuel as it's held up: past the backstop,
+// 60 ms, it was held up first and it's at fault; within it, 40 ms, nobody is. Last, hop1 asks the
+// bank, held up 40 ms, and is held up 40 ms itself: the bank's stall counts toward hop1's backstop
+// of 50 ms, so hop1 is held up past it and faults, and the desk hears it ran out of budget.
+fn held(dir: String) {
+    var host = budgeted(dir.copy(), "held", [("desk", 10), ("sleeper", 1000), ("bank", 1000), ("hop1", 1000)], set_clock: true)
+    var lines = List<String>()
+    assert(host.set_call_stall("sleeper", 40000000), "held: no set clock")
+    var faulted = task(mut host, 32, [], mut lines)
+    for stall in [60000000u64, 40000000] {
+        assert(host.set_call_stall("bank", stall), "held: no set clock")
+        faulted.extend(task(mut host, 22, "spin,500000000".to_bytes(), mut lines))
+    }
+    assert(host.set_call_stall("hop1", 40000000), "held: no set clock")
+    faulted.extend(task(mut host, 22, "hop1,spin,1".to_bytes(), mut lines))
+    var wrong = List<String>()
+    if lines != [String("stalled [3] [15] [15]"), "spun [1, 15]", "spun [1, 15]", "spun [1, 15]"] { wrong.push("answered: {lines}") }
+    if faulted != [String("sleeper OverBudget"), "bank OverBudget", "hop1 OverBudget"] { wrong.push("faulted: {faulted}") }
+    let left = counts(host, ["desk", "sleeper", "bank", "hop1"])
+    if left != "desk 0, sleeper 1, bank 1, hop1 1" { wrong.push(left) }
+    assert(wrong.is_empty(), "held: {wrong}")
     host.shutdown()
 }
 
@@ -998,13 +1039,13 @@ const WASM_ROUTE_PARTS: [str; 2] = ["routes-wasm-record", "routes-wasm-replay"]
 // The part `name` records what the clock decided of service calls, or replays the last recording,
 // which must end as it did whatever the services take now: the same answers, faults and counts,
 // every verdict used (CAL-1760). The plain pair has the desk ask a relay on five milliseconds for
-// the sleeper's write, which the sleeper's sleep takes past the relay's cap, or doesn't with
-// `CALCITE_SLEEPER_FAST`; then read it back. The tight pair has a desk on ten milliseconds ask
-// the sleeper, then spend a fifth of its time, recorded on the set clock, where that fifth is two
-// milliseconds exactly (CAL-2049): replayed slow on the real clock, the desk is charged what the
-// recording charged it, not the sleep. The WASM pair has the bank on five milliseconds of time,
-// with fuel to spare, spin far longer replayed than recorded: the replay's own clock doesn't stop
-// it, the recording's verdict decides.
+// the sleeper's write, which the sleeper's sleep takes past the backstop of the relay's cap, or
+// doesn't with `CALCITE_SLEEPER_FAST`; then read it back. The tight pair has a desk on ten
+// milliseconds ask the sleeper, then spend a fifth of its time, recorded on the set clock, where
+// that fifth is two milliseconds exactly (CAL-2049): replayed slow on the real clock, the desk is
+// charged what the recording charged it, not the sleep. The WASM pair has the bank on five
+// milliseconds of time, with fuel to spare, spin far longer replayed than recorded: the replay's
+// own clock doesn't stop it, the recording's verdict decides.
 fn routes(dir: String, name: str) {
     let replay = name.contains("-replay")
     let kind = if name.starts_with("routes-tight-") { "-tight" } else if name.starts_with("routes-wasm-") { "-wasm" } else { "" }
@@ -1055,7 +1096,7 @@ fn routes(dir: String, name: str) {
         let recorded = read_text(seen)! ?? String()
         assert(ran == recorded, "{name}: replayed {ran}, recorded {recorded}")
     } else {
-        // Slow, the sleeper is past the relay's cap and its grace: it faults and its write is
+        // Slow, the sleeper is past the backstop of the relay's cap: it faults and its write is
         // dropped. Fast, it ends in time.
         let want = if kind == "-tight" {
             "[rested [1] 13] [] desk 0, sleeper 0"
@@ -1109,10 +1150,10 @@ fn fuel_reserve(dir: String) {
 }
 
 // A service past its cap is at fault, and the report on its fault is its own time, not its
-// caller's: the desk on three milliseconds, whose sleeper sleeps far past the cap its two leave it,
-// is not at fault however long the report takes (CAL-1760). Every name the report could take in
-// the next six seconds is taken but past thousands of tries, which writing it makes one by one,
-// so it takes longer than the desk's whole budget.
+// caller's: the desk on three milliseconds, whose sleeper sleeps far past the backstop of the cap
+// its two leave it, is not at fault however long the report takes (CAL-1760). Every name the
+// report could take in the next six seconds is taken but past thousands of tries, which writing it
+// makes one by one, so it takes longer than the desk's whole budget.
 fn report_time(dir: String) {
     let plugins = join(dir.copy(), "report")
     copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
@@ -1324,6 +1365,8 @@ fn run_part(dir: String, name: String, wasm: bool) {
         capped(dir)
     } else if name == "deadlines" {
         deadlines(dir)
+    } else if name == "held" {
+        held(dir)
     } else if name == "stops" {
         stops(dir)
     } else {
@@ -1336,7 +1379,7 @@ fn run_part(dir: String, name: String, wasm: bool) {
 fn native_part(dir: String, p: str) {
     var child = Command.new(current_exe()).arg("plugin_service_calls").env("CALCITE_SERVICE_NATIVE_DIR", dir).env("CALCITE_SERVICE_PART", String(p))
     // On the set clock the sleeper's sleep would only slow the test.
-    if p.ends_with("-fast") or p == "deadlines" { child = child.env("CALCITE_SLEEPER_FAST", String("1")) }
+    if p.ends_with("-fast") or p == "deadlines" or p == "held" { child = child.env("CALCITE_SLEEPER_FAST", String("1")) }
     let done = child.output()!
     assert(done.status.success(), "{p}: {done.text()}{done.error_text()}")
     print(done.text())
@@ -1394,7 +1437,7 @@ pub fn main() {
             parts.push("reserve")
             parts.extend(WASM_ROUTE_PARTS)
         } else {
-            parts.extend(["deadlines", "stops", "report"])
+            parts.extend(["deadlines", "held", "stops", "report"])
             parts.extend(ROUTE_PARTS)
         }
         if let names = only { parts.retain(|p| names.split(",").contains(String(p))) }
