@@ -62,6 +62,9 @@ export const SETTING_ABOUT: Record<Exclude<Locale, 'en'>, Record<string, string>
 		'plugin-fault-limit': '插件在 plugin-fault-window-seconds 秒内崩溃或超出预算达到此次数后将被停用，并通知管理员（1 至 1000，默认 5）。',
 		'plugin-fault-window-seconds': '配合 plugin-fault-limit 使用的统计时间窗口（秒，1 至 86400，默认 60）。',
 		'query-plugins': '启用 enable-query 时，完整查询会像 Bukkit 一样列出已启用的插件及其版本。设为 false 则与原版一样不列出任何插件。',
+		'plugin-directory-url': 'update --plugins 获取插件目录文件的地址。须为 https:// 并以 / 结尾，http:// 仅限本机。',
+		'plugin-directory-id': 'update --plugins 检查的插件目录 ID，即目录签名中写明的 ID。official 是官方目录，只信任 Calcite 内置的根密钥。',
+		'plugin-directory-root-keys': 'official 以外的目录的根密钥：每个写成密钥 ID、一个空格和小写十六进制公钥，用逗号分隔。官方目录不接受此项。',
 	},
 	ja: {
 		'velocity-forwarding': 'Velocity プロキシ（モダンフォワーディング）経由のプレイヤーのみを受け入れます。認証はプロキシ側で行うため online-mode は無視されます。',
@@ -122,6 +125,9 @@ export const SETTING_ABOUT: Record<Exclude<Locale, 'en'>, Record<string, string>
 		'plugin-fault-limit': 'plugin-fault-window-seconds 秒以内にパニックや予算超過がこの回数に達したプラグインは停止され、OP に通知されます（1〜1000、既定 5）。',
 		'plugin-fault-window-seconds': 'plugin-fault-limit が障害を数える期間（秒、1〜86400、既定 60）。',
 		'query-plugins': 'enable-query が有効なとき、Bukkit と同じようにフルクエリに有効なプラグインとそのバージョンを載せます。false にするとバニラと同じく何も載せません。',
+		'plugin-directory-url': 'update --plugins がプラグインディレクトリのファイルを取得するアドレス。https:// で / で終わること。http:// はこのマシン上のみ。',
+		'plugin-directory-id': 'update --plugins が確認するプラグインディレクトリの ID で、署名が示す ID です。official は公式ディレクトリで、Calcite に組み込まれたルート鍵だけで信頼されます。',
+		'plugin-directory-root-keys': 'official 以外のディレクトリのルート鍵。それぞれ鍵 ID、空白、小文字 16 進の公開鍵で、カンマ区切り。公式ディレクトリでは使えません。',
 	},
 	es: {
 		'velocity-forwarding': 'Permite entrar solo a través de un proxy Velocity con reenvío moderno. El proxy autentica a los jugadores, así que se ignora online-mode.',
@@ -182,6 +188,9 @@ export const SETTING_ABOUT: Record<Exclude<Locale, 'en'>, Record<string, string>
 		'plugin-fault-limit': 'Un plugin que entra en pánico o supera su presupuesto este número de veces en plugin-fault-window-seconds se desactiva y se avisa a los operadores (1 a 1000, por defecto 5).',
 		'plugin-fault-window-seconds': 'Segundos durante los que plugin-fault-limit cuenta los fallos (1 a 86400, por defecto 60).',
 		'query-plugins': 'Con enable-query, la consulta completa incluye los plugins activos y sus versiones, como hace Bukkit. Con false no incluye ninguno, igual que vanilla.',
+		'plugin-directory-url': 'De dónde descarga update --plugins los archivos del directorio de plugins. https:// y terminada en /, o http:// solo en esta máquina.',
+		'plugin-directory-id': 'El ID del directorio de plugins que comprueba update --plugins, el que nombran sus firmas. official es el directorio oficial, verificado solo con las claves raíz incluidas en Calcite.',
+		'plugin-directory-root-keys': 'Las claves raíz de un directorio que no sea official: cada una un ID de clave, un espacio y la clave pública en hexadecimal en minúsculas, separadas por comas. El directorio oficial no las acepta.',
 	},
 	pt: {
 		'velocity-forwarding': 'Só permite a entrada por um proxy Velocity com encaminhamento moderno. O proxy autentica os jogadores, então online-mode é ignorado.',
@@ -242,5 +251,8 @@ export const SETTING_ABOUT: Record<Exclude<Locale, 'en'>, Record<string, string>
 		'plugin-fault-limit': 'Um plugin que entra em pânico ou estoura seu orçamento esse número de vezes em plugin-fault-window-seconds é desativado e os operadores são avisados (1 a 1000, padrão 5).',
 		'plugin-fault-window-seconds': 'Segundos em que plugin-fault-limit conta as falhas (1 a 86400, padrão 60).',
 		'query-plugins': 'Com enable-query, a consulta completa lista os plugins ativos e suas versões, como o Bukkit faz. Com false não lista nenhum, como o vanilla.',
+		'plugin-directory-url': 'De onde o update --plugins baixa os arquivos do diretório de plugins. https:// e terminando em /, ou http:// só nesta máquina.',
+		'plugin-directory-id': 'O ID do diretório de plugins que o update --plugins verifica, o que as assinaturas dele citam. official é o diretório oficial, verificado só pelas chaves raiz embutidas no Calcite.',
+		'plugin-directory-root-keys': 'As chaves raiz de um diretório que não seja o official: cada uma um ID de chave, um espaço e a chave pública em hexadecimal minúsculo, separadas por vírgulas. O diretório oficial não as aceita.',
 	},
 };
