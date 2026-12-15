@@ -668,6 +668,20 @@ pub const HIT_COOLDOWN_IGNORE: u32 = 0
 pub const HIT_COOLDOWN_EXCESS: u32 = 1
 /// `HitCooldown.full`: All of it, with knockback and the hurt animation, starting a new cooldown.
 pub const HIT_COOLDOWN_FULL: u32 = 2
+/// `KnockbackKind.hurt`: A hurt's own knockback, 0.4 back from where the damage came from or along
+/// a projectile's way, as a spear's stab gives too.
+pub const KNOCKBACK_KIND_HURT: u32 = 0
+/// `KnockbackKind.attack`: A melee attack's extra knockback, from the attacker's
+/// `attack_knockback`, its weapon or its sprint, or a goat's ram or a nautilus's charge.
+pub const KNOCKBACK_KIND_ATTACK: u32 = 1
+/// `KnockbackKind.sweep`: A sweep attack's push of each entity it sweeps.
+pub const KNOCKBACK_KIND_SWEEP: u32 = 2
+/// `KnockbackKind.shield`: The push a player takes from a hit their shield blocks part of.
+pub const KNOCKBACK_KIND_SHIELD: u32 = 3
+/// `KnockbackKind.projectile`: An arrow's or trident's knockback from its weapon.
+pub const KNOCKBACK_KIND_PROJECTILE: u32 = 4
+/// `KnockbackKind.explosion`: An explosion's push.
+pub const KNOCKBACK_KIND_EXPLOSION: u32 = 5
 
 /// The `status_ping` event. A client pinged the server list. Changing the fields changes the reply.
 pub const EVENT_STATUS_PING: u32 = 0
@@ -905,11 +919,11 @@ pub const PROVIDER_SPAWNING_OP_SPECIAL: u32 = 1
 /// gets no answer and a status: `service_failed` where it faulted, answered out of range or ran
 /// past its own time, `budget_exceeded` where the handing layer's time ran out, `stale_handle`
 /// where its plugin was disabled during the tick, or else the error it returned. A mob whose type a
-/// claim covers for `damage` or `invulnerability` ticks on the tick thread, never on a worker, so a
-/// `*` claim of those keeps every mob there but those of the types its plugin claims apart for
-/// neither op. Moving mobs there can order their effects, as the IDs and seeds of drops,
-/// differently against mobs in other regions, so packets can differ from a run with no plugin;
-/// they're the same on one worker or many and on a replay.
+/// claim covers for `damage`, `invulnerability` or `knockback` ticks on the tick thread, never on a
+/// worker, so a `*` claim of those keeps every mob there but those of the types its plugin claims
+/// apart for none of them. Moving mobs there can order their effects, as the IDs and seeds of
+/// drops, differently against mobs in other regions, so packets can differ from a run with no
+/// plugin; they're the same on one worker or many and on a replay.
 pub const PROVIDER_COMBAT: u32 = 5
 /// The `combat` provider's `damage` op. Works out what armor, Resistance, enchantments and a
 /// witch's resistance leave of a hit, after the armor's wear. Absorption, health, the combat
@@ -922,6 +936,17 @@ pub const PROVIDER_COMBAT_OP_ATTACK_STRENGTH: u32 = 1
 /// too. Spawn protection and other invulnerability that isn't the damage cooldown stay vanilla's
 /// and come first.
 pub const PROVIDER_COMBAT_OP_INVULNERABILITY: u32 = 2
+/// The `combat` provider's `knockback` op. Works out how a hit or an explosion pushes a living
+/// victim, wherever vanilla pushes it, even where its resistance leaves nothing. A player, or a mob
+/// a player steers, that an explosion pushes is sent how much the answer changes its velocity, as
+/// their client moves them; a player a hit pushes is sent the answer where the hit's hurt sends
+/// them their motion, as vanilla's push is. The attacker's own slowdown after its attack stays
+/// vanilla's, as do armor stands, a hit's push of a sitting ender dragon, which takes none, or of a
+/// sulfur cube holding a block, which follows where it was aimed at, though an explosion pushes
+/// both and asks, as an arrow does the sulfur cube, a creaking that can't move, which nothing
+/// pushes, players an explosion doesn't push (riding, spectating, or flying in creative), and
+/// pushes that aren't knockback, such as a mace smash's push of those around it.
+pub const PROVIDER_COMBAT_OP_KNOCKBACK: u32 = 3
 /// The `physics` provider. Entity movement, gravity, drag, fluid pushing and projectile flight.
 pub const PROVIDER_PHYSICS: u32 = 6
 /// The `physics` provider's `move` op. Moves an entity for a tick.
@@ -3021,6 +3046,92 @@ impl CooldownOut {
     pub fn encode_all(records: List<CooldownOut>) -> List<u8> {
         var out: List<u8> = []
         out.reserve(records.len() * COOLDOWN_OUT_SIZE)
+        for r in records {
+            r.put(mut out)
+        }
+        return out
+    }
+}
+
+/// The size of a `KnockbackIn` record, in bytes.
+pub const KNOCKBACK_IN_SIZE: usize = 48
+
+/// What `combat`'s `knockback` op works from: vanilla's inputs to its push, with the way vanilla
+/// draws for it already drawn.
+pub struct KnockbackIn {
+    /// How hard vanilla pushes before the victim's resistance: 0.4 for `hurt` and `sweep`, the
+    /// attack's for `attack`, 0.5 for `shield`, six tenths of the weapon's knockback for
+    /// `projectile`, and for `explosion`, how near its middle the victim is, times how much of the
+    /// victim it sees, times its knockback multiplier, as a wind charge sets it.
+    pub strength: f64 = 0.0
+    /// What the victim resists of it: its `knockback_resistance` attribute, or for `explosion` its
+    /// `explosion_knockback_resistance` as the explosion's hurt left it.
+    pub resistance: f64 = 0.0
+    /// X of the way. For `hurt`, `attack`, `sweep` and `shield`, the way across it's pushed back
+    /// from, as vanilla's `knockback` takes it, not a unit long; for `projectile`, the arrow's
+    /// motion across; for `explosion`, a unit long away from the middle, or zero.
+    pub x: f64 = 0.0
+    /// Y of the way: for `explosion`, else 0.
+    pub y: f64 = 0.0
+    /// Z of the way.
+    pub z: f64 = 0.0
+    /// The `KnockbackKind`.
+    pub kind: u32 = 0
+    /// Bits: 1 vanilla drew the way from the victim's random, as it does where the way it was given
+    /// has `x * x + z * z` under 1.0E-5 and resistance leaves a push.
+    pub flags: u32 = 0
+}
+
+impl KnockbackIn {
+    /// The record as its little-endian bytes.
+    pub fn encode(self) -> List<u8> {
+        var out: List<u8> = []
+        self.put(mut out)
+        return out
+    }
+
+    /// Adds the record's bytes to the end of `out`.
+    pub fn put(self, out: mut List<u8>) {
+        bytes.put_f64_le(mut out, self.strength)
+        bytes.put_f64_le(mut out, self.resistance)
+        bytes.put_f64_le(mut out, self.x)
+        bytes.put_f64_le(mut out, self.y)
+        bytes.put_f64_le(mut out, self.z)
+        bytes.put_u32_le(mut out, self.kind)
+        bytes.put_u32_le(mut out, self.flags)
+    }
+
+    /// The record at byte `at` of `b`, which must hold all 48 of its bytes.
+    pub fn read(b: List<u8>, at: usize) -> KnockbackIn {
+        return KnockbackIn { strength: bytes.f64_le(b, at + 0), resistance: bytes.f64_le(b, at + 8), x: bytes.f64_le(b, at + 16), y: bytes.f64_le(b, at + 24), z: bytes.f64_le(b, at + 32), kind: bytes.u32_le(b, at + 40), flags: bytes.u32_le(b, at + 44) }
+    }
+
+    /// The record `b` holds, or none if `b` isn't exactly one record long.
+    pub fn decode(b: List<u8>) -> KnockbackIn? {
+        if b.len() != KNOCKBACK_IN_SIZE {
+            return none
+        }
+        return some(KnockbackIn.read(b, 0))
+    }
+
+    /// Every record `b` holds, or none if its length isn't a whole number of records.
+    pub fn decode_all(b: List<u8>) -> List<KnockbackIn>? {
+        if b.len() % KNOCKBACK_IN_SIZE != 0 {
+            return none
+        }
+        var out: List<KnockbackIn> = []
+        var at: usize = 0
+        while at < b.len() {
+            out.push(KnockbackIn.read(b, at))
+            at += KNOCKBACK_IN_SIZE
+        }
+        return some(out)
+    }
+
+    /// The records as their bytes, one after another.
+    pub fn encode_all(records: List<KnockbackIn>) -> List<u8> {
+        var out: List<u8> = []
+        out.reserve(records.len() * KNOCKBACK_IN_SIZE)
         for r in records {
             r.put(mut out)
         }
