@@ -4748,6 +4748,8 @@ pub struct Network {
     // Each dimension's stores, in the world's order, as `use_stores` gave them, until its threads
     // take them (CAL-1716).
     stores: List<DimensionStores> = List<DimensionStores>()
+    // Which of those keep their records in an instance, by dimension (CAL-1867).
+    in_instance: List<bool> = List<bool>()
     // Which dimensions' kinds' stores a thread has taken, by `store_taken`, so none is taken twice.
     stores_taken: Set<String> = Set<String>()
     saving: Saving? = none
@@ -60300,7 +60302,45 @@ impl Network {
     /// `stores`, in the world's order, by `open_world`, `open_entities` and `open_pois`, rather than
     /// in Anvil's region files in the folders they're given (CAL-1716).
     pub fn use_stores(mut self, stores: own List<DimensionStores>) {
+        self.in_instance = List<bool>()
+        for s in stores {
+            self.in_instance.push(s.in_instance())
+        }
         self.stores = stores
+    }
+
+    /// For a server that failed to start, so the process doesn't end with an instance open
+    /// (CAL-1867): each dimension whose records an instance keeps has its IO threads write what
+    /// they hold and let go of the instance, as a hot restart's seal has them, and its stores no
+    /// thread took let go of it too, so it's flushed and closed, and this waits till each has.
+    /// Anvil's region files are let go as they are, as before, and the rescue journal is left as
+    /// it is. What failed, as lines to log.
+    pub fn drain_instances(mut self) -> List<Entry> {
+        var lines = List<Entry>()
+        for d in self.all_levels() {
+            if d >= self.in_instance.len() or not self.in_instance[d] {
+                continue
+            }
+            for why in self.levels[d].seal_saves() {
+                lines.push(Entry.error(why.copy()))
+            }
+            var es = self.take_entities(d)
+            var failed: String? = none
+            if let held = es.jobs.take() {
+                var jobs = held
+                failed = jobs.seal()
+                es.jobs = some(jobs)
+            }
+            self.put_entities(d, es)
+            if let why = failed {
+                lines.push(Entry.error(why))
+            }
+            let id = StoreId { world: self.level_name.copy(), dimension: self.world.dims[d].id.to_string() }
+            for (kind, why, _) in self.stores[d].drain_rest() {
+                lines.push(store_error(store_line(StoreEvent.CloseFailed(why.copy()), kind, id)))
+            }
+        }
+        return lines
     }
 
     // Dimension `d`'s store of `kind`, for the thread that's to own it: the one `use_stores` gave,

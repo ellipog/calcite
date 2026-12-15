@@ -1,0 +1,219 @@
+module test.directory_setting
+
+// The plugin directory calcite.properties picks for `update --plugins` (CAL-2088), read from
+// properties text as the server reads calcite.properties. The ID `official` is trusted only
+// through the root keys built into Calcite: no setting adds one, and an address set beside it is a
+// mirror those keys verify. Any other ID needs root keys of its own and an address of its own. No
+// spelling of the ID, white space or repeated key makes another directory pass as the official
+// one.
+
+import java.properties.{Properties}
+import plugin.directory_index.{Directory, official_directory}
+import plugin.directory_setting.{OFFICIAL_URL, SettingProblem}
+import server.config.{CalciteConfig, default_text}
+import server.i18n.{Locale, config_plugin_directory_problem, plugin_directory_setting_official_roots}
+import std.bytes.{hex}
+import std.crypto.{Ed25519Key}
+
+const MINE: str = "https://plugins.example.org/"
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn key(seed_byte: u8) -> Ed25519Key {
+    var seed: List<u8> = []
+    for _ in 0..32 {
+        seed.push(seed_byte)
+    }
+    return Ed25519Key.from_seed(seed) ?? panic("seed")
+}
+
+// The public key from seed byte `seed`, as lowercase hex.
+fn public(seed: u8) -> String {
+    return hex(key(seed).public_key().bytes())
+}
+
+fn config(text: String) -> CalciteConfig {
+    return match Properties.parse(text) {
+        ok(p) => CalciteConfig.from(p),
+        err(e) => panic("properties: {e}"),
+    }
+}
+
+// The root keys' IDs and public keys, as `ID HEX` pairs.
+fn roots(d: Directory) -> String {
+    var out = List<String>()
+    for k in d.roots {
+        out.push("{k.key_id} {hex(k.public.copy())}")
+    }
+    return out.join(",")
+}
+
+fn problem(p: SettingProblem) -> String {
+    return match p {
+        SettingProblem.BadUrl(_) => String("bad url"),
+        SettingProblem.BadId(id) => "bad id [{id}]",
+        SettingProblem.LooksOfficial(id) => "looks official [{id}]",
+        SettingProblem.OfficialRoots => String("official roots"),
+        SettingProblem.NoRoots(id) => "no roots [{id}]",
+        SettingProblem.NoUrl(id) => "no url [{id}]",
+        SettingProblem.BadKey(entry) => "bad key [{entry}]",
+        SettingProblem.UnusableKey(id, _) => "unusable key [{id}]",
+        SettingProblem.DuplicateId(id) => "duplicate id [{id}]",
+        SettingProblem.DuplicateKey(first, second) => "duplicate key [{first}] [{second}]",
+    }
+}
+
+// What the settings in `text` pick: "ID at URL roots ID HEX,..." or the problem.
+fn picked(text: String) -> String {
+    return match config(text).plugin_directory().chosen() {
+        ok(c) => "{c.directory.id} at {c.url} roots {roots(c.directory)}",
+        err(p) => problem(p),
+    }
+}
+
+// What the official directory with address `url` is: the built-in root keys, whatever they are.
+fn official_at(url: str) -> String {
+    return "official at {url} roots {roots(official_directory())}"
+}
+
+// With nothing set, and as a new calcite.properties sets it, it's the official directory at its
+// own address, with only the root keys built in.
+fn defaults() {
+    check(picked(String()) == official_at(OFFICIAL_URL), "nothing set: {picked(String())}")
+    check(picked(default_text()) == official_at(OFFICIAL_URL), "a new file: {picked(default_text())}")
+    check(config(String()).plugin_directory_problem(Locale.En) == none, "no problem")
+    // Empty values are the defaults, not something else.
+    check(picked(String("plugin-directory-url=\nplugin-directory-id=\n")) == official_at(OFFICIAL_URL), "empty")
+}
+
+// The official ID never takes root keys from the settings, however they're given.
+fn official_takes_no_roots() {
+    let one = "plugin-directory-root-keys=r1 {public(1)}\n"
+    check(picked(one.copy()) == "official roots", "default ID: {picked(one.copy())}")
+    check(picked("plugin-directory-id=official\n{one}") == "official roots", "official named")
+    check(picked("plugin-directory-id=\n{one}") == "official roots", "an empty ID is the official one")
+    check(picked("plugin-directory-url={MINE}\n{one}") == "official roots", "a mirror with keys")
+    // A key given twice is still a key given.
+    check(picked("plugin-directory-root-keys=r1 {public(1)}, r1 {public(1)}\n") == "duplicate id [r1]", "twice")
+    check(config(one.copy()).plugin_directory_problem(Locale.En) == some(config_plugin_directory_problem(Locale.En, plugin_directory_setting_official_roots(Locale.En))), "said at start")
+}
+
+// An address set beside the official ID is a mirror, trusted only through the built-in root keys.
+fn mirror() {
+    check(picked("plugin-directory-url={MINE}\n") == official_at(MINE), "mirror: {picked("plugin-directory-url={MINE}\n")}")
+    check(picked(String("plugin-directory-url=http://127.0.0.1:8080/\n")) == official_at("http://127.0.0.1:8080/"), "a mirror on this machine")
+    let chosen = config("plugin-directory-url={MINE}\n").plugin_directory().chosen()!
+    check(roots(chosen.directory.copy()) == roots(official_directory()) and chosen.directory.id == official_directory().id, "the built-in directory")
+}
+
+// Any other ID needs root keys and an address of its own.
+fn other_needs_keys() {
+    let url = "plugin-directory-url={MINE}\n"
+    check(picked("{url}plugin-directory-id=mine\n") == "no roots [mine]", "no keys")
+    check(picked("{url}plugin-directory-id=mine\nplugin-directory-root-keys= , ,\n") == "no roots [mine]", "only commas")
+    let keys = "plugin-directory-root-keys=r1 {public(1)}, r2 {public(2)},\n"
+    check(picked("{url}plugin-directory-id=mine\n{keys}") == "mine at {MINE} roots r1 {public(1)},r2 {public(2)}", "two keys: {picked("{url}plugin-directory-id=mine\n{keys}")}")
+    check(picked("plugin-directory-id=mine\n{keys}") == "no url [mine]", "the official address")
+    check(picked("plugin-directory-url=\nplugin-directory-id=mine\n{keys}") == "no url [mine]", "an empty address")
+}
+
+// No spelling of `official` but the exact one is the official directory, with keys or without.
+fn id_spelling() {
+    let keys = "plugin-directory-url={MINE}\nplugin-directory-root-keys=r1 {public(1)}\n"
+    for id in ["Official", "OFFICIAL", "oFFICIAL"] {
+        check(picked("plugin-directory-id={id}\n") == "looks official [{id}]", "{id} alone")
+        check(picked("plugin-directory-id={id}\n{keys}") == "looks official [{id}]", "{id} with keys")
+    }
+    // White space isn't trimmed, and only ASCII letters, digits, _ and - name a directory. A
+    // properties file drops the white space before a value, as Java's does, and keeps the rest.
+    check(picked("plugin-directory-id=   official\n{keys}") == "official roots", "leading space is the file's")
+    check(picked("plugin-directory-id=official \n{keys}") == "bad id [official ]", "trailing space")
+    check(picked(String("plugin-directory-id=official \n")) == "bad id [official ]", "trailing space alone")
+    check(picked("plugin-directory-id=\\ official\n{keys}") == "bad id [ official]", "escaped space")
+    check(picked("plugin-directory-id=offi\\tcial\n{keys}") == "bad id [offi\tcial]", "a tab")
+    check(picked("plugin-directory-id=offic\\u0456al\n{keys}") == "bad id [offic\u{456}al]", "a Cyrillic i")
+    check(picked("plugin-directory-id=official\\u0000\n{keys}") == "bad id [official\u{0}]", "a NUL")
+    check(picked("plugin-directory-url={MINE} \nplugin-directory-id=mine\nplugin-directory-root-keys=r1 {public(1)}\n") == "bad url", "a space after the address")
+}
+
+// A key repeated by ID or by public key is refused, and a setting given twice in the file counts
+// only as its last value, as Java's properties do, with the settings judged together after.
+fn repeats() {
+    let url = "plugin-directory-url={MINE}\nplugin-directory-id=mine\n"
+    check(picked("{url}plugin-directory-root-keys=r1 {public(1)},r1 {public(2)}\n") == "duplicate id [r1]", "one ID")
+    check(picked("{url}plugin-directory-root-keys=r1 {public(1)},r2 {public(1)}\n") == "duplicate key [r1] [r2]", "one public key")
+    let switched = "plugin-directory-url={MINE}\nplugin-directory-id=mine\nplugin-directory-root-keys=r1 {public(1)}\nplugin-directory-id=official\n"
+    check(picked(switched.copy()) == "official roots", "an ID given again: {picked(switched.copy())}")
+    let dropped = "{url}plugin-directory-root-keys=r1 {public(1)}\nplugin-directory-root-keys=\n"
+    check(picked(dropped.copy()) == "no roots [mine]", "keys given again empty")
+}
+
+// A root key is exactly a key ID, white space and 32 bytes in lowercase hex, and a public key a
+// directory may be trusted through.
+fn key_forms() {
+    let url = "plugin-directory-url={MINE}\nplugin-directory-id=mine\nplugin-directory-root-keys="
+    let good = public(1)
+    check(picked("{url}r1 {good.to_upper_root()}\n") == "bad key [r1 {good.to_upper_root()}]", "upper case")
+    check(picked("{url}r1 {good[0..62]}\n") == "bad key [r1 {good[0..62]}]", "short")
+    check(picked("{url}r1 {good}00\n") == "bad key [r1 {good}00]", "long")
+    check(picked("{url}{good}\n") == "bad key [{good}]", "no ID")
+    check(picked("{url}r1 {good} r2\n") == "bad key [r1 {good} r2]", "three parts")
+    check(picked("{url}r! {good}\n") == "bad key [r! {good}]", "a bad ID")
+    check(picked("{url}r1\t{good}\n") == "mine at {MINE} roots r1 {good}", "a tab between")
+    let small = "0100000000000000000000000000000000000000000000000000000000000000"
+    check(picked("{url}r1 {small}\n") == "unusable key [r1]", "a point of small order")
+}
+
+// The address must be one Calcite reads from.
+fn addresses() {
+    let rest = "plugin-directory-id=mine\nplugin-directory-root-keys=r1 {public(1)}\n"
+    for url in ["ftp://plugins.example.org/", "https://plugins.example.org", "http://plugins.example.org/", "https://user@plugins.example.org/", "https:///"] {
+        check(picked("plugin-directory-url={url}\n{rest}") == "bad url", "{url}")
+        check(picked("plugin-directory-url={url}\n") == "bad url", "{url} for the official directory")
+    }
+    check(picked("plugin-directory-url=http://127.0.0.1:8080/\n{rest}") == "mine at http://127.0.0.1:8080/ roots r1 {public(1)}", "on this machine")
+}
+
+// Every problem reads in each language.
+fn words() {
+    let all: List<SettingProblem> = [
+        SettingProblem.BadUrl(String("why")),
+        SettingProblem.BadId(String("x y")),
+        SettingProblem.LooksOfficial(String("Official")),
+        SettingProblem.OfficialRoots,
+        SettingProblem.NoRoots(String("mine")),
+        SettingProblem.NoUrl(String("mine")),
+        SettingProblem.BadKey(String("r1")),
+        SettingProblem.UnusableKey(String("r1"), String("why")),
+        SettingProblem.DuplicateId(String("r1")),
+        SettingProblem.DuplicateKey(String("r1"), String("r2")),
+    ]
+    for p in all {
+        for loc in [Locale.En, Locale.Zh, Locale.Ja, Locale.Es, Locale.Pt] {
+            check(not p.words(loc).is_empty(), "{problem(p.copy())} has words")
+        }
+    }
+    check(SettingProblem.LooksOfficial(String("Official")).words(Locale.En).contains("Official"), "names the ID")
+    // An escaped line break or other control character in a value stays on one log line.
+    let entry = SettingProblem.BadKey(String("r1\nfake\u{85}x")).words(Locale.En)
+    check(entry.contains("r1?fake?x") and not entry.contains("\n"), "a key's line break: {entry}")
+    let id = SettingProblem.BadId(String("a\rb\u{7f}c\u{456}")).words(Locale.En)
+    check(id.contains("a?b?c\u{456}"), "an ID's control characters: {id}")
+}
+
+pub fn main() {
+    defaults()
+    official_takes_no_roots()
+    mirror()
+    other_needs_keys()
+    id_spelling()
+    repeats()
+    key_forms()
+    addresses()
+    words()
+    println("ok")
+}
