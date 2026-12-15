@@ -4,20 +4,26 @@
 /// answers `vanilla`, `keep` and `set` run vanilla's code, nothing, or `setBlock` with flags 3; a
 /// claim answering `vanilla` everywhere leaves the level as one with none, with and without
 /// `redstone_experiments`; with no caller, or a caller in another plugin's call, the update is
-/// vanilla's and counted; and a worker's view gets the claims but never the caller.
+/// vanilla's and counted; a worker's view gets the claims but never the caller; and a custom
+/// block's template and then its `neighbor` callback run only where the chain answers `vanilla`.
 module test.block_rules_level
 
+import nbt.snbt.{parse}
+import plugin.abi_v1.{REGISTRY_BLOCK, STATUS_OK}
+import plugin.registries.{PluginRegistries}
 import random.taped.{TapedRandom}
 import registry.builtin.{builtin_entries, builtin_names}
-import registry.registries.{Registries}
+import registry.registries.{Registries, builtin_registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.chunk_jobs.{ChunkContext, Loaded}
 import server.level.{Level, SPAWN_RADIUS}
 import storage.chunk.{ChunkFormat}
 import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RULE_NEIGHBOR, RULE_POWER, RuleAction, RuleSkips}
+import world.callbacks.{BLOCK_NEIGHBOR}
 import world.chunk.{AIR_STATE, BlockStates}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.level_queue.{QueueEntry}
 import world.level_writer.{UPDATE_ALL}
 import world.pos.{ChunkPos}
 import worldgen.facts.{Facts}
@@ -43,8 +49,9 @@ fn full(name: String) -> Identifier {
     return Identifier { namespace: "minecraft", path: name.copy() }
 }
 
-// The built-in registries, and plains as the one biome, in a world from y -64 to 320.
-fn context() -> ChunkContext {
+// The built-in registries, and plains as the one biome, in a world from y -64 to 320, with the
+// block states of `f`, custom ones among them.
+fn context(f: Facts) -> ChunkContext {
     var builtin = List<Registry>()
     let names = builtin_names()
     for i in 0..names.len() {
@@ -56,13 +63,15 @@ fn context() -> ChunkContext {
     }
     var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
     biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
-    let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
-    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+    var made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    made.states = f.codec.copy()
+    return ChunkContext { format: made, table: f.table.copy(), min_section: -4, sections: 24, sky_light: true }
 }
 
-// The flat world: bedrock, two dirt and grass, by vanilla's IDs, air from y -60.
-fn flat_chunk() -> FlatChunk {
-    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+// The flat world: bedrock, two dirt and grass, by vanilla's IDs, air from y -60, its sections
+// holding the states of `table`.
+fn flat_chunk(table: BlockStates) -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, table)
     let made = world.take_chunk() else panic("the flat world has no chunk")
     return made
 }
@@ -87,8 +96,8 @@ fn facts() -> Facts {
 // its chunks tick, its random seeded with `SEED`, and `redstone_experiments` on where `on`.
 fn flat_level(f: Facts, on: bool) -> Level {
     var level = Level.new(10, 10)
-    level.ground(flat_chunk())
-    level.open(none, context(), none)
+    level.ground(flat_chunk(f.table.copy()))
+    level.open(none, context(f), none)
     let spawn = ChunkPos { x: 0, z: 0 }
     level.load_spawn(spawn)
     let reach = SPAWN_RADIUS + 1
@@ -383,6 +392,96 @@ fn worker_view(f: Facts) {
     println("ok worker view")
 }
 
+// `v` with one custom block after vanilla's: `testmod:glow`, a redstone lamp, lit or not, whose
+// plugin handles its `neighbor` callback.
+fn with_glow(v: Facts) -> Facts {
+    var plugins = PluginRegistries.of(Registries { synced: [], builtin: builtin_registries() }, v.table.len())
+    var bytes = List<u8>()
+    parse(String(#"{template: "minecraft:redstone_lamp", callbacks: ["neighbor"], properties: {lit: ["false", "true"]}, default: {lit: "false"}}"#))!.write_any(mut bytes)!
+    let (status, _) = plugins.register(7, "testmod", REGISTRY_BLOCK, String("glow"), bytes)
+    check(status == STATUS_OK, "the glow wasn't registered: {status}")
+    plugins.freeze()
+    let codec = plugins.states_codec(v.codec)
+    return plugins.world_facts(v, codec, plugins.states_table(v.table, codec))
+}
+
+// The states the `neighbor` callbacks queued in `level` for the block at x, y, z asked with, in
+// the order queued, the queue emptied.
+fn neighbor_asks(level: mut Level, x: i32, y: i32, z: i32) -> List<u32> {
+    var out = List<u32>()
+    while let q = level.queue.pop() {
+        match q.entry {
+            QueueEntry.Callback(a) => {
+                if a.bit == BLOCK_NEIGHBOR and a.x == x and a.y == y and a.z == z {
+                    out.push(a.state)
+                }
+            },
+        }
+    }
+    return out
+}
+
+// A custom lamp whose plugin handles its `neighbor` callback, claimed, lit by a redstone block
+// beside it that's then taken away (D2374, D2371). Answering `vanilla`, its template's code runs,
+// putting it out 4 ticks on, and then its callback is queued, with the lamp still the state it
+// asked with, so the network makes the call as the step ends. Answering `keep` or `set`, neither
+// runs: nothing is queued, and the lamp stays lit, or is the block `set` named.
+fn callback_block(v: Facts) {
+    let f = with_glow(v)
+    let glow = f.block_named(String("testmod:glow")) else panic("no glow block")
+    let on = match f.with_bool(f.default_state(glow), "lit", true) {
+        ok(s) => s,
+        err(_) => panic("the glow has no lit"),
+    }
+    let out = match f.with_bool(on, "lit", false) {
+        ok(s) => s,
+        err(_) => panic("the glow has no lit"),
+    }
+    check(on != out, "the glow's lit and unlit states are the same")
+    let gold = named(f, "gold_block")
+    var ops = List<u8>()
+    while ops.len() <= usize(glow) {
+        ops.push(0u8)
+    }
+    ops[usize(glow)] = RULE_NEIGHBOR
+    for answer in [RuleAction.Vanilla, RuleAction.Keep, RuleAction.Set(gold)] {
+        var level = flat_level(f, false)
+        var r = Receiver<NeighborAsk>()
+        level.block_rules = BlockRules.of(ops.copy())
+        level.rule_calls = some(Calls { answer: answer, out: r.sender() })
+        set(mut level, 5, Y, 6, named(f, "redstone_block"), "the redstone block wasn't set")
+        set(mut level, 6, Y, 6, on, "the lit glow wasn't set")
+        _ = asked(mut r)
+        _ = neighbor_asks(mut level, 6, Y, 6)
+        set(mut level, 5, Y, 6, AIR_STATE, "the redstone block wasn't taken away")
+        let got = asked(mut r)
+        check(got.len() == 1, "the claimed glow was asked {got.len()} times, not once")
+        check(got[0].state == on, "the ask isn't the lit glow's")
+        let queued = neighbor_asks(mut level, 6, Y, 6)
+        let now = level.spawn_state(6, Y, 6)
+        run(mut level, 4)
+        let later = level.spawn_state(6, Y, 6)
+        match answer {
+            RuleAction.Vanilla => {
+                check(queued.len() == 1 and queued[0] == on, "vanilla: the callback was queued {queued.len()} times, not once with the lit glow")
+                check(now == on, "vanilla: the glow changed before its callback was made")
+                check(later == out, "vanilla: the template's code didn't put the glow out")
+            },
+            RuleAction.Keep => {
+                check(queued.is_empty(), "keep: the callback was queued")
+                check(now == on and later == on, "keep: the template's code ran")
+            },
+            RuleAction.Set(s) => {
+                check(queued.is_empty(), "set: the callback was queued")
+                check(now == s and later == s, "set: the glow isn't the block the answer named")
+            },
+        }
+        no_skips(level, "the glow")
+        quiet(mut level, "the glow")
+    }
+    println("ok callback block")
+}
+
 pub fn main() {
     let f = facts()
     stone_reached(f)
@@ -391,5 +490,6 @@ pub fn main() {
     same_as_vanilla(f, true)
     skips(f)
     worker_view(f)
+    callback_block(f)
     println("ok")
 }
