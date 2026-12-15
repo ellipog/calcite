@@ -1,0 +1,139 @@
+module tools.run_inline_tests
+
+// Runs the `@test` functions written inside the program's own source, the files under src/
+// outside src/test/, which the rig suites don't run (CAL-2207).
+//
+//     calx tools/run_inline_tests.calx [--release]
+//
+// Each file found runs with `calx test`, debug by default. In debug, the tests in `ALONE` run in
+// a `calx test` of their own: one with more tests runs them in batched workers, whose leak check
+// counts what a panic an `isolate` caught on a spawned thread left (CLX-716).
+
+import std.cli.{cli}
+import std.fs.{glob, read_text}
+import std.io.{flush}
+import std.process.{Command, exit}
+import std.time.{Instant}
+import tools.repo.{die, find_calx, root}
+
+/// Tests that run alone in debug, by file (CLX-716).
+const ALONE: [(str, str); 1] = [("src/server/network.calx", "worker_panic_on_wake")]
+
+/// The names of the `@test` functions in `text`, in order.
+fn test_names(text: String) -> List<String> {
+    var names = List<String>()
+    var marked = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        var rest = line.copy()
+        if line == "@test" {
+            marked = true
+            continue
+        }
+        if line.starts_with("@test ") {
+            marked = true
+            rest = line["@test ".len()..].trim()
+        }
+        if not marked { continue }
+        if rest.starts_with("fn ") {
+            let after = rest["fn ".len()..]
+            let end = (after.find("(") ?? after.len()).min(after.find("<") ?? after.len())
+            names.push(after[..end].trim())
+            marked = false
+        } else if not rest.is_empty() and not rest.starts_with("//") {
+            marked = false
+        }
+    }
+    return names
+}
+
+/// Runs `calx test` on `file` with `names`, all its tests where empty; true when they passed.
+fn run(calx: String, file: String, release: bool, names: List<String>) -> bool {
+    var args = List<String>()
+    args.push(String("test"))
+    if release { args.push(String("--release")) }
+    args.push(file.copy())
+    for n in names { args.push(n.copy()) }
+    let began = unsafe { Instant.now() }
+    let out = match Command.new(calx).args(args).dir(root()).output() {
+        ok(o) => o,
+        err(e) => die("run_inline_tests: starting calx test {file}: {e}"),
+    }
+    let secs = unsafe { Instant.now() }.secs_since(began)
+    let what = if names.is_empty() { file.copy() } else { "{file} ({names.len()} named)" }
+    let lines = out.text().trim().lines()
+    let summary = if lines.is_empty() { String("") } else { lines[lines.len() - 1].copy() }
+    if out.status.success() {
+        println("ok   {what}: {summary} [{secs:.1}s]")
+    } else {
+        println("FAIL {what} [{secs:.1}s]:\n{out.text()}{out.error_text()}")
+    }
+    flush()
+    return out.status.success()
+}
+
+/// Runs the tests written in the program's own source files.
+@cli(name: "run_inline_tests")
+struct Args {
+    /// Build the tests optimized.
+    release: bool = false
+}
+
+pub fn main() {
+    let args = Args.parse()
+    let base = root()
+    let calx = find_calx()
+    var files = List<String>()
+    for path in glob("{base}/src/**/*.calx")! {
+        let rel = path[base.len() + 1..].replace("\\", "/")
+        if rel.starts_with("src/test/") { continue }
+        let text = read_text(path.copy())! ?? die("run_inline_tests: {rel} isn't UTF-8")
+        if not test_names(text).is_empty() { files.push(rel) }
+    }
+    if files.is_empty() { die("run_inline_tests: no file under src/ outside src/test/ has a @test") }
+    var failed = 0u32
+    for file in files {
+        var alone = List<String>()
+        if not args.release {
+            for (f, name) in ALONE {
+                if file == f { alone.push(String(name)) }
+            }
+        }
+        if alone.is_empty() {
+            if not run(calx.copy(), file.copy(), args.release, []) { failed += 1 }
+            continue
+        }
+        let all = test_names(read_text("{base}/{file}")! ?? "")
+        var rest = List<String>()
+        for n in all {
+            var lone = false
+            for a in alone {
+                if n == a { lone = true }
+            }
+            if lone { continue }
+            // `calx test` runs every test whose name holds one given, so no name given may be
+            // part of a test meant to run alone.
+            for a in alone {
+                if a.contains(n) { die("run_inline_tests: {n} is part of {a}'s name, so it would run {a} batched") }
+            }
+            rest.push(n.copy())
+        }
+        for a in alone {
+            if not all.contains(a) { die("run_inline_tests: {file} has no test {a} to run alone") }
+        }
+        if not run(calx.copy(), file.copy(), false, rest) { failed += 1 }
+        for a in alone {
+            if not run(calx.copy(), file.copy(), false, [a.copy()]) { failed += 1 }
+        }
+    }
+    if failed > 0 {
+        println("{failed} inline test run(s) failed")
+        exit(1)
+    }
+}
+
+@test
+fn finds_test_names() {
+    let text = String("@test\nfn alpha() \{\}\n\n@test fn beta() \{\}\n@test\n// note\nfn gamma<T>() \{\}\nfn helper() \{\}\n")
+    assert(test_names(text) == [String("alpha"), String("beta"), String("gamma")])
+}
