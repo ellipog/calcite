@@ -88,9 +88,8 @@ import plugin.host.{Bindings, HostBox, OnlinePlayer, PermissionSubject, PlayerCh
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
 import plugin.registries.{Def as PluginDef, entry_handle}
 import plugin.combat.{cooldown_answer, cooldown_input, damage_answer, damage_input, knockback_answer, knockback_input, op_handler, source_of, victim_snapshot}
-import plugin.abi_v1.{DamageSource, PROVIDER_BLOCK_RULES, PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED, PROVIDER_COMBAT, REGISTRY_DAMAGE_TYPE}
-import plugin.stats.{SLOT_BLOCK_NEIGHBOR}
-import plugin.block_rules.{neighbor_input, rule_answer}
+import plugin.abi_v1.{DamageSource, PROVIDER_BLOCK_RULES, PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED, PROVIDER_BLOCK_RULES_OP_RANDOM_TICK, PROVIDER_COMBAT, REGISTRY_DAMAGE_TYPE}
+import plugin.block_rules.{neighbor_input, random_tick_input, rule_answer, rule_handler}
 import world.living.{COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HIT_FULL, HIT_IGNORE, KNOCK_ATTACK, KNOCK_EXPLOSION, KNOCK_HURT, KNOCK_PROJECTILE, KNOCK_SHIELD, KNOCK_SWEEP, Knock, Reductions, Victim, armor_step, cooldown_rule, draws_protection, knock_motion, protection_step, resistance_step}
 import world.effects.{INVISIBILITY}
 import world.entity_data.{GLOWING_FLAG}
@@ -218,7 +217,7 @@ import world.potent_sulfur.{SULFUR_LAUNCH, geyser_state_passable}
 import world.vault.{VAULT_ACTIVE, VAULT_EJECTING, VAULT_INACTIVE, VAULT_UNLOCKING, VaultConfig, VaultServer, VaultShared}
 import world.trial_spawner.{ACTIVE, COOLDOWN, EJECTING_REWARD, INACTIVE, TrialConfig, TrialData, TrialFull, WAITING_FOR_PLAYERS, WAITING_FOR_REWARD_EJECTION, empty_spawn, entity_of, full_numbers, names_entity}
 import world.block_entity_updates.{be_after_pre_remove}
-import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RuleAction, RuleCall, RuleSkips}
+import world.block_rules.{BlockRuleCalls, BlockRules, RuleAction, RuleAsk, RuleCall, RuleSkips}
 import world.currents.{InFluids, apply_impulses, current_impulse, fluids_seen_in, normalize}
 import world.damage.{damage_tag_names, Aim, BYPASSES_COOLDOWN, BYPASSES_INVULNERABILITY, DAMAGES_HELMET, Damage, DamageTypes, IS_FALL, IS_FIRE, IS_FREEZING, IS_EXPLOSION, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, ShotAim, resists}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, orb_values}
@@ -1758,7 +1757,7 @@ struct RuleCaller {
 }
 
 impl BlockRuleCalls for RuleCaller {
-    fn neighbor_changed(mut self, ask: NeighborAsk, here: u64, time: i64) -> RuleCall {
+    fn call_rule(mut self, ask: RuleAsk, here: u64, time: i64) -> RuleCall {
         // A caller a turn's start or end didn't point again points where the driver was, which
         // it never reads.
         if unsafe { count_at(self.loans) } != self.loan { return RuleCall.Lent }
@@ -1792,17 +1791,21 @@ unsafe fn count_at(addr: u64) -> u64 {
     return unsafe { cell.as_ptr().cast<*u64>().read().read() }
 }
 
-// What the chain of claims `c`'s frame has for `ask`'s block makes of `neighbor_changed`, called
+// What the chain of claims `c`'s frame has for `ask`'s block makes of its op, called
 // through `dr` (CAL-2203): `MidCall` where the host is in another plugin's call, whose bindings
 // the call would take over; else the chain's answer. That's `Vanilla` where the block has no
 // chain for the op, or its first plugin is disabled, as a fault earlier in the tick disables it,
 // and where the call faulted, ran out of time, was skipped, returned an error or answered out of
 // range. Its block reads read `lent`, the asking level, live; its entity reads `c`'s frame. It
 // only reads: no service, event or write. `time` is the asking level's game time.
-fn rule_call(dr: mut Driver, c: RuleCaller, ask: NeighborAsk, lent: LentLevel, time: i64) -> RuleCall {
+fn rule_call(dr: mut Driver, c: RuleCaller, ask: RuleAsk, lent: LentLevel, time: i64) -> RuleCall {
     if dr.host.bindings.service_ctx != 0 { return RuleCall.MidCall }
-    let op = PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED
-    let chain = rule_chain(dr.host, c.frame, ask.block, op) else return RuleCall.Answered(RuleAction.Vanilla)
+    let op = match ask {
+        RuleAsk.Neighbor(_) => PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED,
+        RuleAsk.RandomTick(_) => PROVIDER_BLOCK_RULES_OP_RANDOM_TICK,
+    }
+    let (block, x, y, z) = ask.target()
+    let chain = rule_chain(dr.host, c.frame, block, op) else return RuleCall.Answered(RuleAction.Vanilla)
     let (i, claim) = chain[0]
     // The calls at a game time are counted from 0, so each call's place among them is its own.
     if dr.rule_time != time {
@@ -1818,12 +1821,16 @@ fn rule_call(dr: mut Driver, c: RuleCaller, ask: NeighborAsk, lent: LentLevel, t
     dr.host.bindings.online = some(c.frame.directory.copy())
     dr.host.bindings.region_world = world
     dr.host.bindings.blocks = some(lent)
-    dr.host.bindings.region = if let o = c.frame.owners { o.value.of(c.d, ask.x >> 4, ask.z >> 4) } else { GLOBAL }
-    let key = "{op} {c.d} {ask.x} {ask.y} {ask.z} {time} {n}"
+    dr.host.bindings.region = if let o = c.frame.owners { o.value.of(c.d, x >> 4, z >> 4) } else { GLOBAL }
+    let key = "{op} {c.d} {x} {y} {z} {time} {n}"
     let (first, layers) = rule_layers(dr.host, chain, c.seed, key)
     dr.host.bindings.mob = some(MobCall { provider: PROVIDER_BLOCK_RULES, op: op, entity: 0, acting: false, seed: first, mobs: c.frame.mobs.copy(), index: c.frame.index.copy(), claim: claim, chain: layers })
-    let input = neighbor_input(world, ask, entry_handle(REGISTRY_BLOCK, ask.source).raw)
-    let out = dr.host.call(i, String("block_rules.neighbor_changed"), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, input, slot: SLOT_BLOCK_NEIGHBOR)
+    let input = match ask {
+        RuleAsk.Neighbor(a) => neighbor_input(world, a, entry_handle(REGISTRY_BLOCK, a.source).raw),
+        RuleAsk.RandomTick(a) => random_tick_input(world, a),
+    }
+    let (handler, slot) = rule_handler(op)
+    let out = dr.host.call(i, String(handler), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, input, slot: slot)
     _ = dr.host.take_clock(i)
     var action = RuleAction.Vanilla
     if out.fault == none and out.status != none and out.code() >= 0 {
