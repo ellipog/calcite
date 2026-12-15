@@ -18,3 +18,10 @@ export function hostOf(value: string | undefined): string | null {
 	const href = httpsUrl(value);
 	return href ? new URL(href).hostname : null;
 }
+
+/** An image address from the directory, as an <img> may load it: a path on this site, or https. */
+export function imageSrc(url: string | null): string | null {
+	if (!url) return null;
+	if (url.startsWith('/') && !url.startsWith('//') && !url.includes('\\')) return url;
+	return httpsUrl(url);
+}

@@ -194,11 +194,10 @@ export function Shop({ tab, projects, counts, shelves }: { tab: Tab; projects: P
 				</button>
 				<Select
 					label={d.browse.sortLabel}
-					value={sort}
+					value={sort === 'auto' && !searching ? 'updated' : sort}
 					onChange={(v) => setSort(v as Sort)}
 					options={[
-						['auto', searching ? d.browse.sort.best : d.browse.sort.trending],
-						['popular', d.browse.sort.popular],
+						...(searching ? [['auto', d.browse.sort.best] as [string, string]] : []),
 						['updated', d.browse.sort.updated],
 						['name', d.browse.sort.name],
 					]}

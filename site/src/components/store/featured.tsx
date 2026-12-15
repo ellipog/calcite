@@ -9,10 +9,8 @@ import { fill } from '@/lib/i18n/store-en';
 import type { Project } from '@/lib/store/catalogue';
 import { projectPath, type Tab } from '@/lib/store/config';
 import type { Shelf } from '@/lib/store/listing';
-import { mediaUrl } from '@/lib/store/media';
-import { Banner, Byline, Emblem } from './art';
+import { Banner, Emblem } from './art';
 import { useStore } from './context';
-import { VideoButton } from './gallery';
 import { Icon } from './icons';
 import { StatusText, Tags } from './parts';
 
@@ -28,13 +26,13 @@ function Slide({ project, active, onTag }: { project: Project; active: boolean; 
 		<div className="slide" inert={!active}>
 			<div className={peek ? 'stage alternate' : 'stage'}>
 				<Link className="open-feature" href={url} aria-label={project.name}>
-					<Banner listing={project.listing} scene={options[peek]?.media} />
+					<Banner listing={project.listing} scene={options[peek]} />
 				</Link>
 				{options.length > 1 && (
 					<div className="peek">
 						{options.map((s, j) => (
 							<button
-								key={s.media.sha256}
+								key={s.url}
 								type="button"
 								aria-label={fill(d.featured.preview, { n: j + 1 })}
 								aria-pressed={peek === j}
@@ -44,27 +42,22 @@ function Slide({ project, active, onTag }: { project: Project; active: boolean; 
 								}}
 							>
 								{/* eslint-disable-next-line @next/next/no-img-element */}
-								<img loading="lazy" src={mediaUrl(s.media)} alt="" />
+								<img loading="lazy" src={s.url} alt="" />
 							</button>
 						))}
 					</div>
 				)}
-				<VideoButton project={project} />
 			</div>
 			<div className="pitch">
 				<div>
 					<h2 title={project.name} data-long={project.name.length > 13 ? '' : undefined}>
 						{project.name}
 					</h2>
-					<small>
-						<Byline publisher={project.listing.publisher} />
-						{project.releases[0].entry.port && (
-							<>
-								{' · '}
-								<StatusText project={project} />
-							</>
-						)}
-					</small>
+					{project.releases[0].entry.port && (
+						<small>
+							<StatusText project={project} />
+						</small>
+					)}
 				</div>
 				<p>{project.listing.directory.summary}</p>
 				<Tags project={project} limit={3} onTag={onTag} />
