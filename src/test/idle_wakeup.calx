@@ -1,0 +1,73 @@
+/// Regression tests for idle wakeup reductions (CAL-2123):
+/// - Watchdog pauses hang checks while deep-idle (`Watch.Pause`) and resumes cleanly on `Watch.Next`.
+/// - HangResponder wakes immediately via its `Waker` on `HangDiagCmd.Stop` without periodic polling.
+/// - Updater with scheduled auto-checks stops immediately when `stop()` is called.
+module test.idle_wakeup
+
+import server.log.{Log}
+import server.updater.{Updater}
+import server.watchdog.{HangDiagCmd, HangResponder, Watch, Watchdog}
+import std.net.{Net, Waker}
+import std.thread.{sleep}
+import std.time.{Instant}
+
+fn check(cond: bool, label: str) {
+    if not cond {
+        panic("failed: {label}")
+    }
+}
+
+fn test_watchdog_pause_and_resume() {
+    let start = unsafe { Instant.now() }
+    let watch = Receiver<Watch>()
+    var tx = watch.sender()
+    let out = Log.console()
+    let t = unsafe { Thread.spawn(Watchdog { max_ms: 80, start: start, watch: watch, out: out, before_players: [], after_players: [], processors: 1 }) }
+
+    // Pause watchdog, sleep well beyond max_ms (80ms), and verify it does not fire a false crash.
+    tx.send(Watch.Pause)
+    unsafe { sleep(200000000) }
+
+    // Resume with a fresh deadline, then stop cleanly.
+    let now = unsafe { Instant.now() }.nanos_since(start)
+    tx.send(Watch.Next(now + 50000000, 50.0f32))
+    tx.send(Watch.Stop)
+    t.join()
+}
+
+fn test_hang_responder_waker_stop() {
+    let net = Net.new()!
+    let (ours, theirs) = net.pair()!
+    let cmds = Receiver<HangDiagCmd>()
+    var cmd_tx = cmds.sender()
+    var wrx = Receiver<Waker>()
+    let t = unsafe { Thread.spawn(HangResponder { channel: theirs, cmds: cmds, waker_out: some(wrx.sender()) }) }
+
+    let waker = unsafe { wrx.wait_for(2000000000) }
+    check(waker != none, "HangResponder publishes its Waker")
+
+    let before = unsafe { Instant.now() }
+    cmd_tx.send(HangDiagCmd.Stop)
+    waker!.wake()
+    t.join()
+    let elapsed_ms = unsafe { Instant.now() }.nanos_since(before) / 1000000
+    check(elapsed_ms < 500, "HangResponder exits promptly on waker wake instead of waiting for 1s poll")
+
+    net.close(ours, 0)
+    net.free()
+}
+
+fn test_updater_prompt_stop() {
+    let up = Updater.start(String("calcite"), String("world"), String("check"), false)
+    let before = unsafe { Instant.now() }
+    up.stop()
+    let elapsed_ms = unsafe { Instant.now() }.nanos_since(before) / 1000000
+    check(elapsed_ms < 1000, "Updater stops promptly without waiting for long auto-check sleep")
+}
+
+fn main() {
+    test_watchdog_pause_and_resume()
+    test_hang_responder_waker_stop()
+    test_updater_prompt_stop()
+    println("ok")
+}

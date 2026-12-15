@@ -1,0 +1,121 @@
+/// Checks entities of a plugin's type, `world.custom_entity` (CAL-1592): read from a save with a
+/// key the plugin wrote and a key it doesn't know, what every entity reads is read and every other
+/// key kept in the order the save had it; saved with its type's name and every kept key as it was;
+/// read back and saved again, the same to the byte; and a key every entity owns never kept twice.
+/// Its tick moves nothing and a body 0 by 0 keeps its size.
+module test.custom_entities
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import server.log.{Entry}
+import world.custom_entity.{CustomEntity, CustomFacts, body_key}
+import world.entity_data.{SILENT}
+
+fn check(got: bool, what: String) {
+    if not got {
+        panic(what)
+    }
+}
+
+fn snbt(text: str) -> Tag {
+    return match parse(String(text)) {
+        ok(t) => t,
+        err(e) => panic("the SNBT: {e}"),
+    }
+}
+
+fn compound(t: Tag) -> JavaHashMap<String, Tag> {
+    let Tag.Compound(m) = t else panic("not a compound")
+    return m.copy()
+}
+
+fn bytes(t: Tag) -> List<u8> {
+    var out = List<u8>()
+    t.write_unnamed(mut out)
+    return out
+}
+
+fn facts() -> CustomFacts {
+    return CustomFacts { width: 0.0f32, height: 0.0f32, eyes: 0.0f32, fire_immune: false, summonable: true, range: 0, interval: 1 }
+}
+
+fn load(kind: i32, tag: Tag, id: i32) -> CustomEntity {
+    var lines = List<Entry>()
+    let c = CustomEntity.loaded(kind, String("demo:wisp"), facts(), id, 99, compound(tag), mut lines) else panic("not loaded")
+    check(lines.is_empty(), String("nothing logged"))
+    return c
+}
+
+pub fn main() {
+    let first = snbt("\{id:\"demo:wisp\",Pos:[1.5d,64.0d,-2.5d],Motion:[0.0d,0.0d,0.0d],Rotation:[90.0f,0.0f],UUID:[I;1,2,3,4],Silent:1b,Tags:[\"t\"],\"demo:charge\":7,later_key:\{a:1b,b:[I;5,6]\},Passengers:[\{id:\"minecraft:pig\"\}]\}")
+    let source = compound(first)
+    let c = load(1500, first.copy(), 11)
+
+    // What every entity reads is read; the plugin's key and the one it doesn't know are kept, in
+    // the order the save had them, and the riders aren't.
+    check(c.body.x == 1.5 and c.body.y == 64.0 and c.body.z == -2.5 and c.body.y_rot == 90.0f32, String("its place and angle"))
+    check(c.body.uuid == (4294967298, 12884901892) and c.body.id == 11, String("its UUID and ID"))
+    check(c.body.no_physics and c.body.width == 0.0f32 and c.body.height == 0.0f32, String("no physics, 0 by 0"))
+    check(c.data.flag(SILENT), String("its silence a value"))
+    var order = List<String>()
+    for (k, _) in source {
+        if not body_key(k) {
+            order.push(k.copy())
+        }
+    }
+    var kept = List<String>()
+    for (k, _) in c.kept {
+        kept.push(k.copy())
+    }
+    check(order.len() == 2 and kept == order, "kept {kept}, the save's order {order}")
+    for (k, v) in c.kept {
+        check(source[k] == v, "{k} kept as it was")
+    }
+
+    // Saved, its type's name its ID and every kept key as it was.
+    let saved = c.saved()
+    let m = compound(saved)
+    check(m["id"] == Tag.Str(String("demo:wisp")), String("its type's name"))
+    check(m["demo:charge"] == Tag.Int(7) and m["later_key"] == source["later_key"], String("the plugin's key and the unknown one"))
+    check(m["Silent"] == Tag.Byte(1i8) and m["Tags"] == source["Tags"] and m["UUID"] == source["UUID"], String("what every entity saves"))
+    check(not m.contains("Passengers"), String("no riders of its own"))
+
+    // Read back and saved again: the same to the byte, twice over.
+    let again = load(1500, saved.copy(), 12)
+    let resaved = again.saved()
+    check(bytes(resaved) == bytes(saved), String("saved again the same to the byte"))
+    let third = load(1500, resaved.copy(), 13).saved()
+    check(bytes(third) == bytes(saved), String("and a third time"))
+
+    // A key every entity owns is its body's, never kept as well, so a load of a changed one
+    // saves the change.
+    var renamed = m.copy()
+    renamed.insert(String("Silent"), Tag.Byte(0i8))
+    renamed.insert(String("Glowing"), Tag.Byte(1i8))
+    let quiet = load(1500, Tag.Compound(renamed), 14)
+    for (k, _) in quiet.kept {
+        check(not body_key(k), "{k} kept though every entity owns it")
+    }
+    let q = compound(quiet.saved())
+    check(not q.contains("Silent") and q["Glowing"] == Tag.Byte(1i8) and not quiet.data.flag(SILENT), String("silent no more, and glowing"))
+
+    // Its team is joined as it loads and saved by no entity, so it isn't kept: a move to another
+    // team after isn't undone by the next load.
+    var teamed = m.copy()
+    teamed.insert(String("Team"), Tag.Str(String("red")))
+    let joined = load(1500, Tag.Compound(teamed), 16)
+    for (k, _) in joined.kept {
+        check(k != "Team", String("its team kept"))
+    }
+    check(not compound(joined.saved()).contains("Team"), String("its team saved again"))
+
+    // Its tick counts and moves nothing.
+    var t = load(1500, first, 15)
+    t.body.vy = -0.5
+    t.tick()
+    t.tick()
+    check(t.body.tick_count == 2 and t.body.y == 64.0 and t.body.yo == 64.0, String("its tick moved it"))
+    check(t.body.width == 0.0f32 and t.body.height == 0.0f32 and t.body.bounding_box().min_y == t.body.bounding_box().max_y, String("a point"))
+    println("custom: kept in order, saved the same to the byte, ticks in place")
+    println("ok")
+}

@@ -62,7 +62,7 @@ import world.loot.{Asks, LootEntity, LootParams}
 import world.lodestone.{with_component}
 import world.modes.{Difficulty}
 import world.dragon.{CHARGING_PLAYER, HOLDING_PATTERN, STRAFE_PLAYER}
-import world.goals.{Goal}
+import world.goals.{DoorGoal, Goal}
 import world.mob.{held_owner, MobOrder, WANDERING_TRADER, AXOLOTL, Hatch, HOGLIN, TURTLE, PANDA, DOLPHIN, BREEZE, FROG, CREAKING, PARROT, brain_targeted, BABY_START_AGE, GHAST, POLAR_BEAR, ZOMBIFIED_PIGLIN, PIGLIN, COPPER_GOLEM, ZOGLIN, PIGLIN_BRUTE, CAMEL, CAMEL_HUSK, CAT, FOX, CHICKEN, COW, CREEPER, DONKEY, DROWNED, ENDER_DRAGON, HAPPY_GHAST, HUSK, RAVAGER, STRIDER, WARDEN, SHULKER, ZOMBIE_NAUTILUS, ENDERMAN, HORSE, MONSTER_OWN, Making, Mob, MobLight, OWN, Occasion, PIG, SHEEP, SKELETON, SLIME, SPIDER, SpawnGroup, Unmade, VINDICATOR, WITCH, VILLAGER, ZOMBIE, ZOMBIE_HORSE, ZOMBIE_VILLAGER, type_name, brain_read, BLAZE, MAGMA_CUBE, ALLAY, BAT, BEE, PHANTOM, VEX, PILLAGER, OwnSlot, WOLF, ARMADILLO, GOAT, INTERACT_PASS, INTERACT_SERVER, INTERACT_SUCCESS, IRON_GOLEM, SULFUR_CUBE, TADPOLE, SQUID, SNIFFER, goat_horn_of, OMINOUS_LAYERS, is_ominous_banner, ominous_banner, kept_stack_item, raiders_tagged}
 import world.leash.{Held, Leash}
 import world.be_components.{no_lock}
@@ -76,7 +76,7 @@ import world.brain.{ACTIVITY_PLAY, ACTIVITY_REST, GlobalPos, MEMORY_ADMIRING_ITE
 import java.text.{string_hash}
 import world.fireball.{Fireball}
 import world.item_entity.{ItemEntity}
-import world.poi.{ARMORER as POI_ARMORER}
+import world.poi.{ARMORER as POI_ARMORER, HOME, Pois}
 import world.pos.{BlockPos, ChunkPos}
 import world.villager_brain.{profession_at}
 import world.movement.{MovementStates}
@@ -1090,6 +1090,341 @@ fn wrapped_vex_hit(s: Setup, look: bool) -> (i32, bool, (f64, f64, f64)) {
     }
     check(hit, "a wrapped vex next to a player never hit them")
     return (ticks, stopped_at_hit, wanted)
+}
+
+// A wrapped vex ordered to hit a player beside it before its goals' marker: its level deals the
+// hit before its goals run, so a lethal one leaves its look goal no player to look at, and one the
+// player lives through leaves them for it (CAL-2147).
+fn vex_ordered_hit_first(s: Setup) {
+    let (killed, looked_at_dead) = ordered_hit_first(s, true)
+    check(killed, "a wrapped vex ordered to hit a player beside it never did")
+    check(not looked_at_dead, "a wrapped vex's goals ran before its level dealt the lethal hit ordered before them")
+    let (struck, looked) = ordered_hit_first(s, false)
+    check(struck and looked, "a wrapped vex didn't look at the player its ordered hit left living")
+    println("vex_ordered_hit_first: a wrapped vex's goals ran after its ordered hit was dealt")
+}
+
+// A wrapped vex a block from a player, ordered in its first tick to hit them, then to run its
+// goals, the player dead from the hit on where `kill`: whether it hit them, and whether it wanted
+// to look at their eyes as that tick ended.
+fn ordered_hit_first(s: Setup, kill: bool) -> (bool, bool) {
+    let w = World { stone: f_state(s.f, "minecraft:stone") }
+    var store = Entities.new()
+    var vex = animal(s, VEX, "vex", 10, 155)
+    vex.living.body.y = 1.0
+    store.add_mob(vex)
+    store.claim_mobs([(VEX, MobClaims { handles: [7u64] })], 1)
+    var player = Follower { id: 1, x: 1.5, y: 1.0, z: 0.5, eyes: 1.62f32, spectator: false, dead: false }
+    player.enemy = true
+    player.uuid = some((1i64, 2i64))
+    player.bounds = some(Aabb { min_x: 1.2, min_y: 1.0, min_z: 0.2, max_x: 1.8, max_y: 2.8, max_z: 0.8 })
+    let alive: List<Follower> = [player.copy()]
+    player.dead = kill
+    let after: List<Follower> = [player.copy()]
+    var hit = false
+    store.begin_tick()
+    store.give_orders(10, [MobOrder.Attack(1), MobOrder.Goals])
+    var sounds = List<EntitySound>()
+    while store.tick_next(u64.MAX, s.f, s.m, s.t, s.lf, Sizes {}, w, -64, false, if hit { after.copy() } else { alive.copy() }, mut sounds) {
+        for shown in store.take_shown() {
+            if let Shown.Attack((who, _, _, _)) = shown {
+                if who == 1 { hit = true }
+            }
+        }
+    }
+    store.end_tick()
+    _ = store.take_shown()
+    return (hit, store.mob(10).look.wanted() == (1.5, 1.0 + f64(1.62f32), 0.5))
+}
+
+// A wrapped vex ordered to hit a player after its goals' marker the tick its charge hits them, as
+// `wrapped_vex_hit` has it: its charge's hit stops its goals' tick for its level to deal it, and
+// the ordered hit, after the rest of its goals, stops it again before it travels, for its level to
+// deal that one too. Where the charge killed them, the ordered hit finds them dead and isn't made
+// (CAL-2147).
+fn vex_ordered_hit_waits(s: Setup) {
+    let (at, _, _) = wrapped_vex_hit(s, false)
+    let (hits, ended) = charged_then_ordered(s, at, false)
+    assert(hits.len() == 2, "a wrapped vex's charge and its ordered hit after it made {hits.len()} hits")
+    let (first, charged) = hits[0]
+    let (second, ordered) = hits[1]
+    check(charged != ended, "a wrapped vex didn't move the tick its charge hit")
+    assert(second > first, "a wrapped vex's charge and its hit ordered after it were dealt at one stop, the {first}th")
+    assert(ordered == charged, "a wrapped vex's hit ordered after its charge's was dealt after it travelled: {ordered}, not {charged}")
+    let (killed, _) = charged_then_ordered(s, at, true)
+    assert(killed.len() == 1, "a wrapped vex's hit ordered after a charge that killed the player was made: {killed.len()} hits")
+    println("vex_ordered_hit_waits: a wrapped vex's hit ordered after its charge's waited for its level before it travelled, at tick {at}")
+}
+
+// A wrapped vex ordered each tick to run its goals, as `wrapped_vex_hit` has it, and at tick `at`
+// then to hit the player beside it, dead from the first hit on where `kill`: the stop at which
+// each hit was dealt, counting each time its level went on, with where it was then; and where it
+// was as tick `at` ended.
+fn charged_then_ordered(s: Setup, at: i32, kill: bool) -> (List<(i32, (f64, f64, f64))>, (f64, f64, f64)) {
+    let w = World { stone: f_state(s.f, "minecraft:stone") }
+    var store = Entities.new()
+    var vex = animal(s, VEX, "vex", 10, 155)
+    vex.living.body.y = 1.0
+    store.add_mob(vex)
+    store.claim_mobs([(VEX, MobClaims { handles: [7u64] })], 1)
+    var player = Follower { id: 1, x: 2.5, y: 1.0, z: 0.5, eyes: 1.62f32, spectator: false, dead: false }
+    player.enemy = true
+    player.uuid = some((1i64, 2i64))
+    player.bounds = some(Aabb { min_x: 2.2, min_y: 1.0, min_z: 0.2, max_x: 2.8, max_y: 2.8, max_z: 0.8 })
+    let alive: List<Follower> = [player.copy()]
+    player.dead = kill
+    let after: List<Follower> = [player.copy()]
+    var hits = List<(i32, (f64, f64, f64))>()
+    var ended = (0.0, 0.0, 0.0)
+    var stops = 0
+    for tick in 1..(at + 1) {
+        store.begin_tick()
+        var orders: List<MobOrder> = [MobOrder.Goals]
+        if tick == at { orders.push(MobOrder.Attack(1)) }
+        store.give_orders(10, orders)
+        var sounds = List<EntitySound>()
+        while store.tick_next(u64.MAX, s.f, s.m, s.t, s.lf, Sizes {}, w, -64, false, if hits.is_empty() { alive.copy() } else { after.copy() }, mut sounds) {
+            stops += 1
+            for shown in store.take_shown() {
+                if let Shown.Attack((who, _, _, _)) = shown {
+                    if who == 1 { hits.push((stops, (store.mob(10).living.body.x, store.mob(10).living.body.y, store.mob(10).living.body.z))) }
+                }
+            }
+        }
+        store.end_tick()
+        _ = store.take_shown()
+        ended = (store.mob(10).living.body.x, store.mob(10).living.body.y, store.mob(10).living.body.z)
+    }
+    return (hits, ended)
+}
+
+// A wrapped tame wolf ordered to bite a pig beside it before its goals' marker, or after it: its
+// owner answers for none of that bite, `wolf_owner`, but once its level has dealt it, what its
+// goals, the rest of its turn and what hurts it later in the tick hit is its owner's again, as the
+// providers guide has it (CAL-2147).
+fn wolf_ordered_bite_credit(s: Setup) {
+    wolf_ordered_bite(s, [MobOrder.Attack(2), MobOrder.Goals], "before")
+    wolf_ordered_bite(s, [MobOrder.Goals, MobOrder.Attack(2)], "after")
+    println("wolf_ordered_bite_credit: a wrapped tame wolf's ordered bite was no one's, the rest of its turn its owner's")
+}
+
+// A wrapped tame wolf's turn with the orders `orders`, its bite ordered `when` its goals' marker.
+fn wolf_ordered_bite(s: Setup, orders: List<MobOrder>, when: str) {
+    var lines = List<Entry>()
+    let pup = animal(s, WOLF, "wolf", 10, 155)
+    let Tag.Compound(wm) = pup.saved() else panic("a wolf's tag isn't a compound")
+    var owned = wm.copy()
+    owned.insert(String("Owner"), uuid_tag((15i64, 16i64)))
+    var wolf = Mob.loaded(s.lf, s.facts, pup.living.kind, 10, 10, owned, mut lines) ?? panic("a wolf didn't read")
+    wolf.living.snap_to(0.5, 1.0, 0.5, 0.0f32, 0.0f32)
+    let w = World { stone: f_state(s.f, "minecraft:stone") }
+    var store = Entities.new()
+    store.game_time = 100
+    store.add_mob(wolf)
+    store.claim_mobs([(WOLF, MobClaims { handles: [7u64] })], 1)
+    var pig = Follower { id: 2, x: 1.5, y: 1.0, z: 0.5, eyes: 0.765f32, spectator: false, dead: false }
+    pig.mob = true
+    pig.species = PIG
+    pig.enemy = true
+    pig.uuid = some((3i64, 4i64))
+    pig.bounds = some(Aabb { min_x: 1.05, min_y: 1.0, min_z: 0.05, max_x: 1.95, max_y: 1.9, max_z: 0.95 })
+    let near: List<Follower> = [pig]
+    var bitten = false
+    var unowned = false
+    store.game_time += 1
+    store.begin_tick()
+    store.give_orders(10, orders.copy())
+    var sounds = List<EntitySound>()
+    while store.tick_next(u64.MAX, s.f, s.m, s.t, s.lf, Sizes {}, w, -64, false, near.copy(), mut sounds) {
+        for shown in store.take_shown() {
+            if let Shown.Attack((who, _, _, _)) = shown {
+                if who == 2 and not bitten {
+                    bitten = true
+                    unowned = store.mob(10).wolf_owner() == none
+                }
+            }
+        }
+    }
+    store.end_tick()
+    _ = store.take_shown()
+    assert(bitten, "a wrapped tame wolf ordered to bite a pig beside it {when} its goals never did")
+    assert(unowned, "a wrapped tame wolf's owner answered for the bite its orders dealt {when} its goals")
+    assert(store.mob(10).wolf_owner() == some((15i64, 16i64)), "a wrapped tame wolf's owner answered for nothing it hit after the bite its orders dealt {when} its goals that turn")
+}
+
+// A wrapped zombie at night ordered to hit a pig beside it before its goals' marker, a village
+// about it: its goals, waiting for its level to deal the hit, have the level's points of interest
+// to look for the village by, `MoveThroughVillageGoal`, as they have where they run as it thinks,
+// so it draws other than it does with no village about (CAL-2147).
+fn zombie_ordered_hit_village(s: Setup) {
+    check(village_draws(s, true, false) != village_draws(s, false, false), "a wrapped zombie's goals at night didn't look for the village about it")
+    check(village_draws(s, true, true) != village_draws(s, false, true), "a wrapped zombie's goals that waited for its ordered hit didn't look for the village about it")
+    println("zombie_ordered_hit_village: a wrapped zombie's goals that waited for its ordered hit looked for the village about it")
+}
+
+// A wrapped zombie's own random as its fourth tick ends, ordered each tick to run its goals, with
+// `hit` first to hit a pig beside it; with `village`, a bed 3 blocks off claimed, which makes its
+// section a village's center.
+fn village_draws(s: Setup, village: bool, hit: bool) -> i64 {
+    let w = World { stone: f_state(s.f, "minecraft:stone") }
+    var store = Entities.new()
+    store.game_time = 100
+    var pois = Pois.new(-4, 24)
+    pois.load(ChunkPos { x: 0, z: 0 }, none)
+    if village {
+        var lines = List<Entry>()
+        let bed = BlockPos { x: 3, y: 1, z: 3 }
+        check(pois.add(bed, HOME, mut lines), "no bed for the village")
+        var homes = List<bool>()
+        for k in 0..21 { homes.push(k == HOME) }
+        check(pois.take(homes, none, bed, 4) == some(bed), "the village's bed wasn't claimed")
+    }
+    store.pois = some(pois)
+    var zombie = animal(s, ZOMBIE, "zombie", 10, 155)
+    zombie.living.snap_to(0.5, 1.0, 0.5, 0.0f32, 0.0f32)
+    store.add_mob(zombie)
+    store.claim_mobs([(ZOMBIE, MobClaims { handles: [7u64] })], 1)
+    var pig = Follower { id: 2, x: 1.5, y: 1.0, z: 0.5, eyes: 0.765f32, spectator: false, dead: false }
+    pig.mob = true
+    pig.species = PIG
+    pig.enemy = true
+    pig.uuid = some((3i64, 4i64))
+    pig.bounds = some(Aabb { min_x: 1.05, min_y: 1.0, min_z: 0.05, max_x: 1.95, max_y: 1.9, max_z: 0.95 })
+    let near: List<Follower> = [pig]
+    var struck = 0
+    for _ in 0..4 {
+        store.game_time += 1
+        store.begin_tick()
+        var orders = List<MobOrder>()
+        if hit { orders.push(MobOrder.Attack(2)) }
+        orders.push(MobOrder.Goals)
+        store.give_orders(10, orders)
+        var sounds = List<EntitySound>()
+        while store.tick_next(u64.MAX, s.f, s.m, s.t, s.lf, Sizes {}, w, -64, false, near.copy(), mut sounds) {
+            for shown in store.take_shown() {
+                if let Shown.Attack((who, _, _, _)) = shown {
+                    if who == 2 { struck += 1 }
+                }
+            }
+        }
+        store.end_tick()
+        _ = store.take_shown()
+    }
+    check(not hit or struck > 0, "a wrapped zombie ordered to hit a pig beside it never did")
+    var r = store.mob(10).living.body.random
+    return r.next_long()
+}
+
+// A vindicator in an active raid whose `RaiderOpenDoorGoal` opened the door beside it, a bed 3
+// blocks off claimed: as its goals' tick stops the goal, the door shut, they stop for its level to
+// shut it before any start; then they go on as the rest of its tick goes on with the level's
+// points of interest, as they would have as it thought, so its `RaiderMoveThroughVillageGoal`
+// finds the bed and starts, and its level has them back as its tick ends (CAL-2147).
+fn raider_door_village(s: Setup) {
+    let w = World { stone: f_state(s.f, "minecraft:stone"), head: some(f_state(s.f, "minecraft:oak_door")) }
+    var store = Entities.new()
+    store.difficulty = 2
+    store.raids = [RaidView { id: 9, active: true, over: false, loss: false, center: (0, 1, 0), groups_spawned: 1 }]
+    var pois = Pois.new(-4, 24)
+    pois.load(ChunkPos { x: 0, z: 0 }, none)
+    var lines = List<Entry>()
+    let bed = BlockPos { x: 3, y: 1, z: 3 }
+    check(pois.add(bed, HOME, mut lines), "no bed for the village")
+    var homes = List<bool>()
+    for k in 0..21 { homes.push(k == HOME) }
+    check(pois.take(homes, none, bed, 4) == some(bed), "the village's bed wasn't claimed")
+    store.pois = some(pois)
+    var v = animal(s, VINDICATOR, "vindicator", 91, 910)
+    v.living.snap_to(0.5, 1.0, 0.5, 0.0f32, 0.0f32)
+    v.living.body.on_ground = true
+    v.raid = some(9)
+    var door: usize? = none
+    var village: usize? = none
+    let entries = v.live_goals().debug_entries()
+    for i in 0..entries.len() {
+        let (_, _, held) = entries[i].copy()
+        let g = held else continue
+        if let Goal.Door(d) = g {
+            if not d.breaks { door = some(i) }
+        } else if let Goal.RaidVillage(_) = g {
+            village = some(i)
+        }
+    }
+    let at_door = door ?? panic("a vindicator with no `RaiderOpenDoorGoal`")
+    let at_village = village ?? panic("a vindicator with no `RaiderMoveThroughVillageGoal`")
+    v.set_goal_for_test(at_door, Goal.Door(DoorGoal { breaks: false, pos: BlockPos { x: 0, y: 2, z: 1 }, has_door: true }), true)
+    store.add_mob(v)
+    store.begin_tick()
+    var sounds = List<EntitySound>()
+    let paused = store.tick_next(u64.MAX, s.f, s.m, s.t, s.lf, Sizes {}, w, -64, false, List<Follower>(), mut sounds)
+    check(paused and store.mob(91).goals_stopped(), "a raider's goals didn't stop for its level to shut its door")
+    var shut = false
+    for shown in store.take_shown() {
+        if let Shown.Opened((x, y, z, open)) = shown {
+            shut = shut or (x == 0 and y == 2 and z == 1 and not open)
+        }
+    }
+    check(shut, "a raider's goals stopped with no door shut")
+    let (_, waiting, _) = store.mob(91).live_goals().debug_entries()[at_village].copy()
+    check(not waiting, "a raider's village goal started before its goals stopped for its door")
+    while store.tick_next(u64.MAX, s.f, s.m, s.t, s.lf, Sizes {}, w, -64, false, List<Follower>(), mut sounds) {}
+    store.end_tick()
+    check(store.pois != none, "a raider's level didn't have its points of interest back")
+    let (_, running, held) = store.mob(91).live_goals().debug_entries()[at_village].copy()
+    var poi: BlockPos? = none
+    if let g = held {
+        if let Goal.RaidVillage(r) = g { poi = some(r.poi) }
+    }
+    assert(running and poi == some(bed), "a raider's goals that went on after its door shut didn't find the bed about it: running {running}, {poi}")
+    println("raider_door_village: a raider's goals that went on after its door shut found the bed about it")
+}
+
+// A wrapped zombie beside a player, ordered each tick to run its goals, then to target them: its
+// melee goal's hit doesn't stop its goals' tick, but its level deals it before the orders after
+// the marker go on, so the target ordered after a lethal hit finds a dead player and it ends that
+// tick with none (CAL-2147).
+fn zombie_ordered_target_waits(s: Setup) {
+    let w = World { stone: f_state(s.f, "minecraft:stone") }
+    var store = Entities.new()
+    // Its melee goal may start only 20 game ticks after it last looked.
+    store.game_time = 100
+    var zombie = animal(s, ZOMBIE, "zombie", 10, 155)
+    zombie.living.snap_to(0.5, 1.0, 0.5, 0.0f32, 0.0f32)
+    store.add_mob(zombie)
+    store.claim_mobs([(ZOMBIE, MobClaims { handles: [7u64] })], 1)
+    var player = Follower { id: 1, x: 1.5, y: 1.0, z: 0.5, eyes: 1.62f32, spectator: false, dead: false }
+    player.enemy = true
+    player.uuid = some((1i64, 2i64))
+    player.bounds = some(Aabb { min_x: 1.2, min_y: 1.0, min_z: 0.2, max_x: 1.8, max_y: 2.8, max_z: 0.8 })
+    let alive: List<Follower> = [player.copy()]
+    player.dead = true
+    let dead: List<Follower> = [player.copy()]
+    var hit = false
+    var stopped = false
+    var ticks = 0
+    while not hit and ticks < 200 {
+        ticks += 1
+        store.game_time += 1
+        store.begin_tick()
+        store.give_orders(10, [MobOrder.Goals, MobOrder.Target(some(1))])
+        var sounds = List<EntitySound>()
+        while store.tick_next(u64.MAX, s.f, s.m, s.t, s.lf, Sizes {}, w, -64, false, if hit { dead.copy() } else { alive.copy() }, mut sounds) {
+            for shown in store.take_shown() {
+                if let Shown.Attack((who, _, _, _)) = shown {
+                    if who == 1 and not hit {
+                        hit = true
+                        stopped = store.mob(10).goals_stopped()
+                    }
+                }
+            }
+        }
+        store.end_tick()
+        _ = store.take_shown()
+    }
+    check(hit, "a wrapped zombie ordered to target a player beside it never hit them")
+    check(not stopped, "a zombie's melee hit stopped its goals' tick")
+    assert(store.mob(10).target == none, "a wrapped zombie's target ordered after its goals took up the player its goals' hit killed: {store.mob(10).target}")
+    println("zombie_ordered_target_waits: a wrapped zombie's target ordered after its goals waited for its level to deal their hit, at tick {ticks}")
 }
 
 // A horse's and a donkey's sizes and sounds; `finalizeSpawn` drawing a horse's variant for its
@@ -4022,6 +4357,12 @@ pub fn main() {
     wings(s)
     vex_hit_stops_goals(s)
     wrapped_vex_waits(s)
+    vex_ordered_hit_first(s)
+    vex_ordered_hit_waits(s)
+    zombie_ordered_target_waits(s)
+    wolf_ordered_bite_credit(s)
+    zombie_ordered_hit_village(s)
+    raider_door_village(s)
     golem_flower_kept(s)
     horses(s)
     grazing(s)

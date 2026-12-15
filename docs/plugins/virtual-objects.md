@@ -7,7 +7,7 @@ description: Objects that exist only in packets, such as holograms, boss bars an
 
 A virtual object exists only in the packets some players are sent: blocks shown in place of the real ones, entities, floating text, boss bars and so on. The server keeps no block or entity for it, and only the players it's shown to see it.
 
-Fake blocks work. The other kinds aren't built yet, and `virtual_create` returns `unsupported` for them. The [kinds](#kinds) table says which is which. Check `has_feature(FEATURE_VIRTUAL)` before relying on any of it.
+Fake blocks, fake entities and holograms work. The other kinds aren't built yet, and `virtual_create` returns `unsupported` for them. The [kinds](#kinds) table says which is which. Check `has_feature(FEATURE_VIRTUAL)` before relying on any of it.
 
 ## Calls
 
@@ -15,15 +15,17 @@ An object is created hidden, shown to players one at a time, and destroyed for e
 
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `virtual_create(kind, spec)` | Creates an object of a `VIRTUAL_KIND_*` kind from an NBT compound, shown to no one yet. Region or global instance. | `unsupported` for a kind that isn't built, `bad_layout` if `spec` doesn't decode, `bad_argument` if it breaks the kind's rules, `denied` past the plugin's 4096 objects. |
-| `virtual_update(object, spec)` | Changes the fields `spec` gives and resends the object to the players who see it. Region or global instance. | `bad_layout`, `bad_argument`, `denied` past a player's limit. |
-| `virtual_show(object, player)` | Shows the object to a player in the calling region. Showing it again does nothing. | `stale_handle` if the player left, `denied` past their limit. |
+| `virtual_create(kind, spec)` | Creates an object of a `VIRTUAL_KIND_*` kind from an NBT compound, shown to no one yet. Region or global instance. | `unsupported` for a kind that isn't built, `bad_layout` if `spec` doesn't decode, `bad_argument` if it breaks the kind's rules, `denied` past the plugin's 4096 objects or the 128 MiB every plugin's objects share. |
+| `virtual_update(object, spec)` | Changes the fields `spec` gives and resends the object to the players who see it. Region or global instance. | `bad_layout`, `bad_argument`, `denied` past a player's limit or the 128 MiB every plugin's objects share. |
+| `virtual_show(object, player)` | Shows the object to a player in the calling region. Showing it again does nothing. | `stale_handle` if the player left, `denied` past their limit or the 128 MiB every plugin's objects share. |
 | `virtual_hide(object, player)` | Hides the object from a player in the calling region. Hiding it again does nothing. | `stale_handle` if the player left. |
 | `virtual_destroy(object)` | Removes the object from every player who sees it. Region or global instance. | |
 
 Every call also fails with `bad_handle` for a handle that isn't one of the plugin's objects, and `stale_handle` for one already destroyed.
 
 One invocation (a handler, task or command) may make at most 16384 changes to its objects, and they may touch at most 1048576 fake blocks in all: a spec's blocks count once, and again for each player who's sent them as an object is shown, hidden, changed or destroyed. A change past either fails with `denied`, except an invocation's first change, which goes through however many blocks it touches, so an object shown to many players can always be changed or destroyed.
+
+Every plugin's objects share one total of 128 MiB, so one plugin's objects can leave no room for another's. An object counts what a hot restart carries of it: 16 bytes for each fake block, a fake entity's or hologram's fields (the same bytes its 256 KiB limit counts), 16 bytes for each player it's shown to, and 32 bytes with its world's and plugin's names. A create, a show, or an update that makes an object take more fails with `denied` past the total, and the server logs a warning naming the plugin, at most once a minute for each plugin. A destroy, a hide, or an update that makes an object take less gives the room back.
 
 Not in the host yet: `inventory_open_virtual`. It returns `unsupported`.
 
@@ -34,8 +36,8 @@ A call's changes take effect when it returns, and the players are sent them at t
 | Kind | Is | Built |
 | --- | --- | --- |
 | `VIRTUAL_KIND_FAKE_BLOCK` | Blocks shown in place of the real ones. | Yes |
-| `VIRTUAL_KIND_FAKE_ENTITY` | An entity, display entities included. | No |
-| `VIRTUAL_KIND_HOLOGRAM` | Lines of text floating at a position. | No |
+| `VIRTUAL_KIND_FAKE_ENTITY` | An entity, display entities included. | Yes |
+| `VIRTUAL_KIND_HOLOGRAM` | Lines of text floating at a position. | Yes |
 | `VIRTUAL_KIND_BOSS_BAR` | A boss bar. | No |
 | `VIRTUAL_KIND_SCOREBOARD` | A sidebar, below-name or list objective. | No |
 | `VIRTUAL_KIND_TAB_LIST` | The tab list's header, footer and entries. | No |
@@ -86,11 +88,54 @@ Only the client sees a fake block. The server goes on using the real one for eve
 - The client collides with the fake block and the server doesn't. A player standing on a fake floor over air is floating to the server, which kicks them for flying after 80 ticks as it would a player on a block only their client has. When the client says it's on the ground with nothing under it, the server sends the blocks under the player again, and those show the fake floor.
 - A fake block hides the real block's block entity: its data isn't sent while the fake block is shown, and is sent again when it's hidden. A fake chest or sign gets no block entity, so it's shown empty or blank.
 
+## Fake entities and holograms
+
+A fake entity object is one entity of any type a client can be sent, except a player or an ender dragon. A hologram is a text display that faces whoever looks at it, its text made from lines.
+
+| Field | Type | Is |
+| --- | --- | --- |
+| `world` | String | The world. Required on create. |
+| `pos` | List of 3 doubles | Where it is: x, y and z. Required on create. |
+| `rotation` | List of 2 floats | Its yaw and pitch, in degrees. 0 and 0 if not given. |
+| `range` | Int | How many blocks away, across, a player sees it from, 1 up to its type's own range, which is also the default. |
+| `type` | String | Fake entity only. Its entity type, such as `"zombie"` or `"minecraft:block_display"`. Required on create. |
+| `data` | Int | Fake entity only. The spawn packet's data, such as a falling block's state ID, which each client is sent as it numbers that state, as for a real falling block. 0 if not given. |
+| `invisible` | Byte | Fake entity only. 1 for invisible, 0 if not. |
+| `pose` | String | Fake entity only. Its pose, by its name in lowercase, such as `"crouching"` or `"sleeping"`. |
+| `lines` | List | Hologram only. Each line a string or a text component, at most 256. |
+| `nbt` | Compound | Values as the entity's save data has them, from the list below. |
+
+`nbt` may give `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` and `TicksFrozen` for any type. A block, item or text display may also give its display fields (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`), and its own: `block_state`; `item` and `item_display`; or `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` and `alignment`. An interaction may give `width`, `height` and `response`. A value is read as the entity's own load reads it, so one it can't read is left at its default. A hologram's text comes from its `lines`, not `nbt`.
+
+An update may give any of these fields and keeps the rest. Values in `nbt` are added to those given before. A new `type` takes that type's range unless `range` is given, and keeps only the `nbt` values any type may have. Each player sees at most 4096 fake entities across every plugin's objects. An object's fields, with its lines and every update's `nbt` values, take at most 256 KiB, its strings at most 65535 bytes each in Modified UTF-8, and its lists and compounds at most 512 levels deep as a hot restart carries them, where a line sits four levels in and an `nbt` value two. They count toward an invocation's 1048576 fake blocks as one, and one more for each 16 bytes. One plugin's fake entities and holograms take at most 32 MiB in all, and a create or update past that is `denied`.
+
+```calx
+import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
+import calcite.kit.{Source, to_bytes}
+import std.nbt.{Tag}
+
+// Shows the player who ran the command two lines of text only they see.
+fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObject ! AbiError {
+    let player = src.player() else fail AbiError { code: -1 }
+    var spec = LinkedMap<String, Tag>()
+    spec.insert(String("world"), Tag.String(String("overworld")))
+    spec.insert(String("pos"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+    spec.insert(String("lines"), Tag.List([Tag.String(String("Welcome")), Tag.String(String("to the shop"))]))
+    let o = try ctx.virtual_create(VIRTUAL_KIND_HOLOGRAM, to_bytes(Tag.Compound(spec)))
+    try ctx.virtual_show(o, player)
+    return o
+}
+```
+
+A player is sent a fake entity they're shown once it's in a chunk their client has, and no further away across than its range or their view distance, whichever is less, as for a real entity. It's removed when it goes out of that, and sent again when it comes back. A move or a change to its values is sent as that, and a change of type or world removes it and sends it again.
+
+Only the client sees a fake entity. It doesn't move, fall or make sounds by itself, and the server ignores a player's attacks and uses on it. Its network ID is negative, so it never takes or shares one with a real entity. If a plugin's raw packet spawns a real entity with a fake entity's ID on a client, the fake one is moved to another ID on that client.
+
 ## Reloads and restarts
 
 A reload removes the old version's objects from every player once the new version has loaded, and the old handles are stale from then. If the reload fails, the old version keeps its objects. Unloading a plugin, or disabling it after a fault, removes its objects.
 
-A hot restart carries every object, its handle and who sees it. A player kept in play goes on seeing what they saw, and one sent through configuration again is sent their chunks with the fake blocks in. If a plugin doesn't load in the new process, its objects are removed and the real blocks are sent again.
+A hot restart carries every object, its handle and who sees it. A player kept in play goes on seeing what they saw, and one sent through configuration again is sent their chunks with the fake blocks in. Fake entities are removed and sent again as the player is taken over. If a plugin doesn't load in the new process, its objects are removed and the real blocks are sent again. If what's carried is past a limit, such as the 128 MiB total, the objects that don't fit, in the order they were made, are removed the same way.
 
 A player who leaves sees nothing on rejoining. Show them the objects again.
 

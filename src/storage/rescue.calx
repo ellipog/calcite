@@ -35,7 +35,11 @@
 /// chunks' records until the chunk threads say it's on the disk; a clean stop removes them all.
 /// The entity threads' journals let go of a full save's records only once the saver's holds no file
 /// but the one it writes now, so none holds a chunk's newer write the saver's older snapshot would
-/// be recovered without (CAL-1945, D2322).
+/// be recovered without (CAL-1945, D2322). Each record is marked, in memory only, with the number
+/// of the last full save whose base came before it was taken: once the threads say they've written
+/// what a full save handed them, the records taken before its base are let go of, whatever their
+/// tick, and neither journal leaves a record out as the same as one taken before its last base, so
+/// what stands for a chunk is never a record a prune lets go of first (CAL-1976, D2373).
 ///
 /// **Recovery**, `recover`, on every start before the world's read: each journal read to its last
 /// whole batch, then refused whole, and moved aside to `refused-<time>/`, unless every batch
@@ -109,7 +113,7 @@ import json.tree.{Json, parse_object}
 import nbt.tag.{Accounter, Tag}
 import plugin.storage.{FOLDER as PLUGIN_FOLDER, file_problem as plugin_file_problem}
 import protocol.ids.{DATA_VERSION}
-import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log_rescue_empty, log_rescue_half_applied, log_rescue_matched, log_rescue_mkdir_failed, log_rescue_none, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_prune_unlisted, log_rescue_recovered, log_rescue_refused, log_rescue_removed_unmoved, log_rescue_retiring_changed, log_rescue_retiring_finished, log_rescue_retiring_unreadable, log_rescue_start_failed, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_write_failed, rescue_why_also, rescue_why_begun_anvil, rescue_why_begun_pinned, rescue_why_begun_unasked, rescue_why_begun_unnamed, rescue_why_begun_world, rescue_why_folder_unseen, rescue_why_move_unknown, rescue_why_not_file, rescue_why_not_retiring, rescue_why_other_world, rescue_why_pinned_anvil, rescue_why_record_kept, rescue_why_record_stuck, rescue_why_record_unknown, rescue_why_unread, rescue_why_unremovable, rescue_why_unsized}
+import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log_rescue_empty, log_rescue_half_applied, log_rescue_matched, log_rescue_recovering, log_rescue_mkdir_failed, log_rescue_none, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_prune_unlisted, log_rescue_recovered, log_rescue_refused, log_rescue_removed_unmoved, log_rescue_retiring_changed, log_rescue_retiring_finished, log_rescue_retiring_unreadable, log_rescue_start_failed, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_write_failed, rescue_why_also, rescue_why_begun_anvil, rescue_why_begun_pinned, rescue_why_begun_unasked, rescue_why_begun_unnamed, rescue_why_begun_world, rescue_why_folder_unseen, rescue_why_move_unknown, rescue_why_not_file, rescue_why_not_retiring, rescue_why_other_world, rescue_why_pinned_anvil, rescue_why_record_kept, rescue_why_record_stuck, rescue_why_record_unknown, rescue_why_unread, rescue_why_unremovable, rescue_why_unsized}
 import server.log.{Entry}
 import std.bytes.{from_hex, hex, put_u16_le, put_u32_le, put_u64_le, u16_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
@@ -120,7 +124,7 @@ import std.time.{Timestamp}
 import storage.check.{Checked, RegionKind, check_json, check_nbt, check_region}
 import storage.region.{External, Stored, file_name as region_file, index_of, region_of, stored_in, unpack}
 import storage.regions.{ChunkRead, unpack_root}
-import storage.store.{RecordKind, RecordStore, StoreId}
+import storage.store.{RecordKind, RecordStore, StoreId, keep_late}
 import storage.world.{join, read_gzipped, replace_file}
 import world.pos.{ChunkPos}
 
@@ -1304,6 +1308,14 @@ pub interface RecoveryStores {
     /// the rescue folder, and before each journal any recovery lets go of: the points a crash can
     /// come between.
     fn before_change(mut self)
+    /// Logs `line` at once, not with the lines recovery returns: the line before its first call
+    /// to a provider's store, which may take up to the store's bound to answer (CAL-1886).
+    fn tell(mut self, line: Entry)
+    /// Lets go of each store it opened and didn't give, once those it gave are closed, so a
+    /// provider's instance, which a dimension's kinds share, is flushed and closed before the
+    /// journal is let go: why it couldn't be, or none. A call given up on logs its line in
+    /// `lines` (CAL-1886).
+    fn finish(mut self, lines: mut List<Entry>) -> String?
 }
 
 /// The stores of a world with no storage provider: its own region files.
@@ -1315,6 +1327,14 @@ impl RecoveryStores for AnvilRecovery {
     }
 
     fn before_change(mut self) {}
+
+    // Never called: its stores are the world's own region files.
+    fn tell(mut self, line: Entry) {}
+
+    // It opens none.
+    fn finish(mut self, lines: mut List<Entry>) -> String? {
+        return none
+    }
 }
 
 /// The dimension a region folder `folder` of the world's is in: `minecraft:overworld` for the
@@ -1951,6 +1971,15 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
     var done = Applied()
     done.tick = tick
     var failed: String? = none
+    // Told before the first call to a provider's store, since recovery's lines are logged once it
+    // returns, and each call can take up to the store's bound (CAL-1886).
+    var through_provider = false
+    for f in folders {
+        through_provider = through_provider or not f.store.is_anvil()
+    }
+    if through_provider {
+        stores.tell(Entry.info(log_rescue_recovering(loc, rescue.copy())))
+    }
     // Each store opened before anything changes: one that can't be leaves the world and the
     // journal as they are.
     for f in mut folders {
@@ -1985,6 +2014,14 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
                 if closed == none {
                     closed = some("the store of {f.folder} can't be closed: {why}")
                 }
+            }
+            lines.extend(f.store.untold())
+        }
+        // And the stores it opened that recovery wasn't given, a provider's instance closed with
+        // them, as recovery's own close may only have let go of a kind (CAL-1886).
+        if let why = stores.finish(mut lines) {
+            if closed == none {
+                closed = some("a store of the world's provider can't be closed: {why}")
             }
         }
         if let why = closed {
@@ -2103,6 +2140,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
             stores.before_change()
             var logged = List<Entry>()
             let result = folders[p.at].store.write([(p.pos, p.bytes.copy())], now, mut logged)
+            keep_late(logged, mut lines)
             if not result.all_written() {
                 failed = some("{p.key} can't be written to its store: {result.failed[0].1}")
                 break
@@ -2123,7 +2161,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
         failed = read_back_files(world, planned_files)
     }
     if failed == none {
-        failed = read_back_records(mut folders, planned)
+        failed = read_back_records(mut folders, planned, mut lines)
     }
     for f in mut folders {
         if failed == none {
@@ -2133,6 +2171,16 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
             }
         } else {
             _ = f.store.close()
+        }
+        // A call given up on whose line no read or write logged (CAL-1886).
+        lines.extend(f.store.untold())
+    }
+    // And the stores it opened that recovery wasn't given, a provider's instance closed with them
+    // and its last flush checked, as recovery's own close may only have let go of a kind
+    // (CAL-1886).
+    if let why = stores.finish(mut lines) {
+        if failed == none {
+            failed = some("a store of the world's provider can't be closed: {why}")
         }
     }
     // Only then is the journal let go: each moved into the attempt's folder, read again from there if
@@ -2250,7 +2298,14 @@ fn plan_records(latest: Map<String, Latest>, order: List<String>, folders: mut L
         // read would never start a world whose store a crash left a record torn in.
         var old: List<u8>? = none
         var unreadable: String? = none
-        match folders[at].store.read_chunk(pos, mut ignored) {
+        let held = folders[at].store.read_chunk(pos, mut ignored)
+        keep_late(ignored, mut lines)
+        // But a store that gave up on the read, or on a call before it, changes nothing: the
+        // record may read well at the next start (CAL-1886).
+        if let why = folders[at].store.faulted() {
+            return some("{key} can't be read from its store: {why}")
+        }
+        match held {
             ChunkRead.Absent => {},
             ChunkRead.Stored(s) => {
                 match unpack(pos, s.copy(), mut ignored) {
@@ -2330,11 +2385,13 @@ fn read_back_files(world: String, planned: List<PlannedFile>) -> String? {
 }
 
 // Each record in `planned` read back through its store in `folders` as the journal's NBT, a
-// cleared one absent: none, or why one doesn't.
-fn read_back_records(folders: mut List<FolderStore>, planned: List<PlannedRecord>) -> String? {
+// cleared one absent: none, or why one doesn't. A read its store gives up on is told of in
+// `lines`.
+fn read_back_records(folders: mut List<FolderStore>, planned: List<PlannedRecord>, lines: mut List<Entry>) -> String? {
     for p in planned {
         var ignored = List<Entry>()
         let read_back = folders[p.at].store.read_chunk(p.pos, mut ignored)
+        keep_late(ignored, mut lines)
         let holds = match read_back {
             ChunkRead.Absent => p.nbt == none,
             ChunkRead.Stored(s) => {
@@ -2862,8 +2919,9 @@ pub struct JournalSetup {
     pub locale: Locale = Locale.En
 }
 
-// What a new journal file keeps of the one before: nothing; the chunks' records newer than a
-// tick; or every key's last record.
+// What a new journal file keeps of the one before: nothing; the chunks' records taken after the
+// base of the full save numbered as given, or every one of them with 0 (CAL-1976); or every key's
+// last record.
 enum Keep {
     Nothing
     Spatial(u64)
@@ -2871,11 +2929,23 @@ enum Keep {
 }
 
 // Metadata kept in memory per journal key instead of duplicating full compressed payloads in RAM:
-// tick, payload CRC32C, and payload byte length (16 bytes vs ~20 KB per chunk).
+// tick, payload CRC32C, payload byte length, and the number of the last full save whose base came
+// before it was taken (CAL-1976), 24 bytes vs ~20 KB per chunk. The number isn't in the file.
 struct LatestMeta {
     tick: u64
     sum: u32
     len: usize
+    gen: u64 = 0
+}
+
+// The lower of `a` and `b`, `b` where there's no `a`.
+fn lower(a: u64?, b: u64) -> u64? {
+    if let x = a {
+        if x < b {
+            return some(x)
+        }
+    }
+    return some(b)
 }
 
 /// The journal the saver, or an entity thread, writes, as the module's top says.
@@ -2903,6 +2973,12 @@ pub struct Journal {
     // The tick whose records and those before `add` writes again where the bytes repeat, as they
     // would be with those records let go of (CAL-1945).
     repeat_upto: u64? = none
+    // The number of the last full save's base it was told of, which each record `add` writes is
+    // marked with unless it's given one (CAL-1976).
+    gen: u64 = 0
+    // The lowest number a record its file holds is marked with, superseded ones too; none where
+    // it holds none. A prune by a higher number starts a new file (CAL-1976).
+    oldest: u64? = none
 }
 
 impl Journal {
@@ -2930,6 +3006,7 @@ impl Journal {
         var want = Map<String, LatestMeta>()
         var order = List<String>()
         var most: u64 = 0
+        var oldest: u64? = none
         for key in self.order {
             if not self.meta.contains(key) {
                 continue
@@ -2937,13 +3014,14 @@ impl Journal {
             let m = self.meta[key]
             let kept = match keep {
                 Keep.Nothing => false,
-                Keep.Spatial(above) => spatial(key) and m.tick > above,
+                Keep.Spatial(from) => spatial(key) and m.gen >= from,
                 Keep.All => true,
             }
             if kept {
                 if m.tick > most {
                     most = m.tick
                 }
+                oldest = lower(oldest, m.gen)
                 want.insert(key.copy(), m)
                 order.push(key.copy())
             }
@@ -3047,6 +3125,7 @@ impl Journal {
         self.current_path = some(name.copy())
         self.meta = want
         self.order = kept_order
+        self.oldest = oldest
         self.seq = new_seq
         if new_seq > 0 {
             self.batches += 1
@@ -3065,11 +3144,15 @@ impl Journal {
     }
 
     /// Adds `entries`, files and chunks of the world by their keys, ticks and bytes, as one batch
-    /// of the tick `tick`, with one write and one sync. A key whose bytes are what the journal last
-    /// has for it is left out, unless that record is of the tick `repeat_through` was last given
-    /// or before (or forced). If writing or rotating fails, the last valid journal file and its
-    /// recorded metadata are kept intact so a subsequent retry preserves prior committed records.
-    pub fn add(mut self, tick: u64, entries: List<(String, u64, List<u8>)>, lines: mut List<Entry>, force: List<bool> = []) {
+    /// of the tick `tick`, with one write and one sync, each marked with the number in `gens` at
+    /// its place, the last full save whose base came before it was taken, or with none there, the
+    /// last it was told of (CAL-1976). A key whose bytes are what the journal last has for it is
+    /// left out, unless that record was taken before the base of the entry's number (CAL-1976),
+    /// which a prune lets go of before the entry's, or is of the tick `repeat_through` was last
+    /// given or before, or the entry's forced. If writing or rotating fails, the last valid journal
+    /// file and its recorded metadata are kept intact so a subsequent retry preserves prior
+    /// committed records.
+    pub fn add(mut self, tick: u64, entries: List<(String, u64, List<u8>)>, lines: mut List<Entry>, force: List<bool> = [], gens: List<u64> = []) {
         if self.file == none {
             let keep = if self.current_path != none and not self.meta.is_empty() { Keep.All } else { Keep.Nothing }
             if not self.start_file(keep, true, mut lines) {
@@ -3081,11 +3164,13 @@ impl Journal {
         var batch_meta = Map<String, LatestMeta>()
         var batch_new = Set<String>()
         var batch_new_order = List<String>()
+        var batch_oldest: u64? = none
         for i in 0..entries.len() {
             let (key, t, bytes) = entries[i]
             let sum = crc32c(bytes.copy())
             let len = bytes.len()
             let forced = i < force.len() and force[i]
+            let gen = if i < gens.len() { gens[i] } else { self.gen }
             let prev: LatestMeta? = if batch_meta.contains(key) {
                 some(batch_meta[key])
             } else if self.meta.contains(key) {
@@ -3094,14 +3179,15 @@ impl Journal {
                 none
             }
             if let p = prev {
-                if not forced and p.sum == sum and p.len == len and not self.repeats(p.tick) {
+                if not forced and p.sum == sum and p.len == len and p.gen >= gen and not self.repeats(p.tick) {
                     continue
                 }
             } else if not batch_new.contains(key) {
                 batch_new.insert(key.copy())
                 batch_new_order.push(key.copy())
             }
-            batch_meta.insert(key.copy(), LatestMeta { tick: t, sum: sum, len: len })
+            batch_oldest = lower(batch_oldest, gen)
+            batch_meta.insert(key.copy(), LatestMeta { tick: t, sum: sum, len: len, gen: gen })
             records.push(Record { kind: KIND_FILE, tick: t, key: key.copy(), payload: bytes.copy() })
         }
         if records.is_empty() {
@@ -3136,6 +3222,9 @@ impl Journal {
         for (key, m) in batch_meta {
             self.meta.insert(key.copy(), m)
         }
+        if let b = batch_oldest {
+            self.oldest = lower(self.oldest, b)
+        }
         self.seq = next_seq
         self.size += u64(framed.len())
         self.bytes += u64(framed.len())
@@ -3148,23 +3237,31 @@ impl Journal {
     }
 
     /// A save of every file the journal holds reached the disk: a new journal, the old removed,
-    /// keeping the chunks' records, which the chunk threads may not have written yet.
-    pub fn base(mut self, lines: mut List<Entry>) {
+    /// keeping the chunks' records, which the chunk threads may not have written yet. With `gen`,
+    /// the full save's number, each record from here on is marked as taken after its base, as
+    /// `since_base` does.
+    pub fn base(mut self, lines: mut List<Entry>, gen: u64 = 0) {
         self.last_ok = self.start_file(Keep.Spatial(0), true, mut lines)
+        self.since_base(gen)
     }
 
-    /// The chunk threads have written every chunk saved at the tick `tick` and before: their
-    /// records of then and before let go of, in a new journal, where there are any.
-    pub fn prune(mut self, tick: u64, lines: mut List<Entry>) {
-        var any = false
-        for key in self.order {
-            if self.meta.contains(key) and self.meta[key].tick <= tick {
-                any = true
-                break
-            }
+    /// Each record from here on marked as taken after the base of the full save numbered `gen`,
+    /// or of a later one it was told of, for `prune` (CAL-1976).
+    pub fn since_base(mut self, gen: u64) {
+        if gen > self.gen {
+            self.gen = gen
         }
-        if any {
-            self.last_ok = self.start_file(Keep.Spatial(tick), true, mut lines)
+    }
+
+    /// The chunk threads have written every chunk handed them before the base of the full save
+    /// numbered `gen`: the records taken before it let go of, in a new journal, where its file
+    /// holds any, its last record of a key or one after it (CAL-1976). Whatever their tick: the
+    /// game's time can stand, and a batch can come between ticks.
+    pub fn prune(mut self, gen: u64, lines: mut List<Entry>) {
+        if let o = self.oldest {
+            if o < gen {
+                self.last_ok = self.start_file(Keep.Spatial(gen), true, mut lines)
+            }
         }
     }
 
@@ -3175,9 +3272,9 @@ impl Journal {
     }
 
     /// From now on a record of `tick` or before is written again where its key's bytes repeat, not
-    /// left out: as it is once `prune(tick)` lets those records go, though they stay till it does
+    /// left out, as if a prune had let those records go, though they stay till one does
     /// (CAL-1945). Another journal may hold a newer record of the key, which a recovery would put
-    /// over the repeat left out.
+    /// over the repeat left out. What `add` leaves out by the base number covers it (CAL-1976).
     pub fn repeat_through(mut self, tick: u64) {
         if let r = self.repeat_upto {
             if r >= tick {

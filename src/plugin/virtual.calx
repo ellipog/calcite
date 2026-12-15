@@ -5,12 +5,21 @@
 /// The table keeps every object and its viewers by UUID, which a hot restart carries. The server
 /// takes the kept changes in order as `VirtualOp`s and keeps only what each player sees, so a
 /// server with no plugin has no object and sends nothing different.
+///
+/// A fake entity or hologram (CAL-2075) gets its network ID from the table's own pool as its
+/// create is kept, never from the server's entity counter, so the real entities' IDs are what
+/// they'd be without it. The pool's IDs are negative and below those Calcite's rank labels take,
+/// `-player_id`, and a destroyed object's goes back to the pool only once the server has taken
+/// the change that sends its removal.
 module plugin.virtual
 
 import java.uuid.{Uuid}
-import plugin.abi_v1.{AbiHandle, HANDLE_VIRTUAL_OBJECT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK}
+import plugin.abi_v1.{AbiHandle, HANDLE_VIRTUAL_OBJECT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM}
+import plugin.storage.{fits_depth, fits_payload}
 import protocol.wire.{DecodeError, Reader, Writer}
-import std.nbt.{Tag, decode_any}
+import registry.builtin.{builtin_entries, builtin_names}
+import std.nbt.{Tag, decode_any, encode_any}
+import world.entity_facts.{types}
 
 /// The most bytes a spec may take.
 pub const MAX_SPEC: usize = 262144
@@ -26,6 +35,45 @@ pub const MAX_STAGED: usize = 16384
 /// again for each player who's sent them. A call's first change goes through whatever it touches,
 /// so an object shown to many players can always be changed or destroyed.
 pub const MAX_STAGED_BLOCKS: usize = 1048576
+/// The most fake entities and holograms one player may be shown at once, each object's counted.
+pub const MAX_SEEN_ENTITIES: usize = 4096
+/// How many bytes of a fake entity's count as one fake block toward `MAX_STAGED_BLOCKS`, about
+/// what a fake block takes.
+pub const BLOCK_BYTES: usize = 16
+/// The most bytes one plugin's fake entities and holograms may take in all, as a hot restart
+/// carries them, so what it hands on stays well under what its new process reads.
+pub const MAX_ENTITY_BYTES: usize = 33554432
+/// The most bytes every plugin's objects may take in all, as `carried_bytes` counts them, so what
+/// a hot restart hands on stays well under what its new process reads, whatever the plugins and
+/// players and how many.
+pub const MAX_TOTAL_BYTES: usize = 134217728
+/// What an object takes as a hot restart carries it besides its spec, its world's and plugin's
+/// names and its viewers: its ID, kind and counts, at most.
+pub const OBJECT_BYTES: usize = 32
+/// What each player an object is shown to takes as a hot restart carries it: their UUID.
+pub const VIEWER_BYTES: usize = 16
+
+/// What `plugin`'s object showing `spec` to `viewers` players counts toward `MAX_TOTAL_BYTES`:
+/// `BLOCK_BYTES` for each fake block, a fake entity's or hologram's bytes as a hot restart
+/// carries it, `VIEWER_BYTES` for each viewer, and `OBJECT_BYTES` with its world's and plugin's
+/// names.
+pub fn carried_bytes(plugin: String, spec: Spec, viewers: usize) -> usize {
+    return OBJECT_BYTES + plugin.len() + spec.world.len() + spec.total_bytes() + viewers * VIEWER_BYTES
+}
+
+/// The fake entities' network IDs: the pool's, from `FAKE_FIRST` up to `FAKE_LAST`, then the
+/// `MOVED_*` ones a connection gives a fake entity whose ID a real entity's came to share. All
+/// are below `-2^30`, which rank labels, `-player_id`, reach only after 2^30 real entities, and
+/// none is 0 or -1, which some packets read as no entity.
+pub const FAKE_FIRST: i32 = -2147483647
+pub const FAKE_LAST: i32 = -1073807361
+pub const MOVED_FIRST: i32 = -1073807360
+pub const MOVED_LAST: i32 = -1073741825
+
+/// Whether `id` is a fake entity's, the pool's or a moved one's.
+pub fn is_fake_id(id: i32) -> bool {
+    return id >= FAKE_FIRST and id <= MOVED_LAST
+}
 
 // The world's horizontal edge and the build limits any dimension may have, as vanilla's
 // `Level.isInWorldBounds` and `DimensionType` bound them.
@@ -33,6 +81,75 @@ const EDGE: i32 = 30000000
 const LOWEST: i32 = -2032
 const HIGHEST: i32 = 2031
 const MOST_TEXT: usize = 65536
+// How far up or down an entity may be, as `Entity.load` clamps it.
+const MOST_Y: f64 = 20000000.0
+// The most lines a hologram may have.
+const MOST_LINES: usize = 256
+
+/// The poses a fake entity may take, as `Pose`'s names, in its order.
+pub fn pose_names() -> List<str> {
+    return ["standing", "fall_flying", "sleeping", "swimming", "spin_attack", "crouching", "long_jumping", "dying", "croaking", "using_tongue", "sitting", "roaring", "sniffing", "emerging", "digging", "sliding", "shooting", "inhaling"]
+}
+
+fn listed(keys: List<str>, key: String) -> bool {
+    for k in keys {
+        if key == k { return true }
+    }
+    return false
+}
+
+// What any entity's `nbt` may give, as `Entity.load` reads it.
+fn base_keys() -> List<str> {
+    return ["CustomName", "CustomNameVisible", "Silent", "NoGravity", "Glowing", "TicksFrozen"]
+}
+
+// What a display's `nbt` may give besides, as `Display.readAdditionalSaveData` reads it.
+fn display_keys() -> List<str> {
+    return ["transformation", "interpolation_duration", "start_interpolation", "teleport_duration", "billboard", "view_range", "shadow_radius", "shadow_strength", "width", "height", "glow_color_override", "brightness"]
+}
+
+// What the entity type `type_name`'s `nbt` may give besides `base_keys`.
+fn type_keys(type_name: String) -> List<str> {
+    if type_name == "minecraft:interaction" { return ["width", "height", "response"] }
+    var keys = List<str>()
+    if type_name == "minecraft:block_display" {
+        keys = display_keys()
+        keys.push("block_state")
+    } else if type_name == "minecraft:item_display" {
+        keys = display_keys()
+        keys.push("item")
+        keys.push("item_display")
+    } else if type_name == "minecraft:text_display" {
+        keys = display_keys()
+        for k in ["text", "line_width", "text_opacity", "background", "shadow", "see_through", "default_background", "alignment"] { keys.push(k) }
+    }
+    return keys
+}
+
+/// A fake entity: its type, where it is and which way it faces, how far off players see it, and
+/// the values it's sent with, the `nbt` as vanilla saves them. A hologram is a text display.
+pub struct FakeEntity {
+    /// Its entity type's name, and its ID in the built-in registry.
+    pub type_name: String
+    pub type_id: i32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32 = 0.0f32
+    pub pitch: f32 = 0.0f32
+    /// How many blocks off, across, a player sees it from.
+    pub range: i32
+    /// What its spawn packet's data says, as a falling block's state.
+    pub data: i32 = 0
+    pub invisible: bool = false
+    /// Its pose's place in `pose_names`.
+    pub pose: i32 = 0
+    pub nbt: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
+    /// Its network ID, 0 till its create is kept.
+    pub eid: i32 = 0
+    /// How many bytes it takes as a hot restart carries it, at most `MAX_SPEC`.
+    pub bytes: usize = 0
+}
 
 /// A block shown in place of the real one, with its state's ID as `block_get` gives it.
 pub struct FakeBlock {
@@ -42,10 +159,45 @@ pub struct FakeBlock {
     pub state: u32
 }
 
-/// What an object shows: for a fake block object, its world and its blocks.
+/// What an object shows: its world, and for a fake block object its blocks, for a fake entity or
+/// a hologram its entity.
 pub struct Spec {
     pub world: String
     pub blocks: List<FakeBlock>
+    pub entity: FakeEntity? = none
+}
+
+impl Spec {
+    // How many fake blocks, and how many fake entities, it shows.
+    fn blocks_shown(self) -> usize {
+        return self.blocks.len()
+    }
+
+    fn entities_shown(self) -> usize {
+        return if self.entity == none { 0usize } else { 1usize }
+    }
+
+    // What it counts toward `MAX_STAGED_BLOCKS` each time it's sent: its blocks, and for an
+    // entity 1 and a block's worth for each `BLOCK_BYTES` of its own.
+    fn weight(self) -> usize {
+        return self.blocks.len() + self.entity_weight()
+    }
+
+    fn entity_weight(self) -> usize {
+        let e = self.entity else return 0
+        return 1 + e.bytes / BLOCK_BYTES
+    }
+
+    // What it counts toward `MAX_ENTITY_BYTES`.
+    fn entity_bytes(self) -> usize {
+        let e = self.entity else return 0
+        return e.bytes
+    }
+
+    /// What its blocks or entity count toward `MAX_TOTAL_BYTES`.
+    pub fn total_bytes(self) -> usize {
+        return self.blocks.len() * BLOCK_BYTES + self.entity_bytes()
+    }
 }
 
 /// One of the plugins' objects: whose it is, its kind, what it shows and who sees it.
@@ -131,7 +283,7 @@ fn read_blocks(items: List<Tag>, states: u32) -> List<FakeBlock> ! i32 {
 /// `states` block states: `unsupported` for a kind not built yet, `bad_layout` for bytes that
 /// aren't one NBT compound, `bad_argument` for anything else wrong with it.
 pub fn read_spec(kind: u32, bytes: List<u8>, states: u32, before: Spec?) -> Spec ! i32 {
-    if kind != VIRTUAL_KIND_FAKE_BLOCK { fail STATUS_UNSUPPORTED }
+    if kind != VIRTUAL_KIND_FAKE_BLOCK and kind != VIRTUAL_KIND_FAKE_ENTITY and kind != VIRTUAL_KIND_HOLOGRAM { fail STATUS_UNSUPPORTED }
     if bytes.len() > MAX_SPEC { fail STATUS_BAD_ARGUMENT }
     var at: usize = 0
     let tag = match decode_any(bytes, mut at) {
@@ -140,6 +292,7 @@ pub fn read_spec(kind: u32, bytes: List<u8>, states: u32, before: Spec?) -> Spec
     }
     if at != bytes.len() { fail STATUS_BAD_LAYOUT }
     let Tag.Compound(m) = tag else fail STATUS_BAD_ARGUMENT
+    if kind != VIRTUAL_KIND_FAKE_BLOCK { return try read_entity_spec(kind, m, before, false) }
     for (key, _) in m {
         if key != "world" and key != "blocks" { fail STATUS_BAD_ARGUMENT }
     }
@@ -157,6 +310,269 @@ pub fn read_spec(kind: u32, bytes: List<u8>, states: u32, before: Spec?) -> Spec
         none => {},
     }
     return spec
+}
+
+/// The entity type `name`, with or without `minecraft:`, as a fake entity may be one: its name
+/// with the namespace, its ID in the built-in registry and its tracking range in blocks. None
+/// for another namespace, a type the server hasn't, a player, whose client needs a tab list
+/// entry first, an ender dragon, whose client numbers its parts with the IDs after its own, which
+/// are other fake entities', and a type no client is ever sent, as a marker.
+pub fn fake_entity_type(name: String) -> (String, i32, i32)? {
+    let short = name.trim_prefix("minecraft:")
+    if short.contains(":") or short == "player" or short == "ender_dragon" { return none }
+    let names = builtin_names()
+    for r in 0..names.len() {
+        if names[r] != "entity_type" { continue }
+        let entries = builtin_entries(r)
+        for i in 0..entries.len() {
+            if entries[i] != short { continue }
+            let facts = types()
+            if i >= facts.len() or facts[i].tracking_range <= 0 { return none }
+            return some(("minecraft:{short}", i32.wrap(i), facts[i].tracking_range * 16))
+        }
+    }
+    return none
+}
+
+fn finite_doubles(t: Tag, n: usize) -> List<f64> ! i32 {
+    let Tag.List(items) = t else fail STATUS_BAD_ARGUMENT
+    if items.len() != n { fail STATUS_BAD_ARGUMENT }
+    var out = List<f64>()
+    for item in items {
+        let Tag.Double(v) = item else fail STATUS_BAD_ARGUMENT
+        if not v.is_finite() { fail STATUS_BAD_ARGUMENT }
+        out.push(v)
+    }
+    return out
+}
+
+fn finite_floats(t: Tag, n: usize) -> List<f32> ! i32 {
+    let Tag.List(items) = t else fail STATUS_BAD_ARGUMENT
+    if items.len() != n { fail STATUS_BAD_ARGUMENT }
+    var out = List<f32>()
+    for item in items {
+        let Tag.Float(v) = item else fail STATUS_BAD_ARGUMENT
+        if not v.is_finite() { fail STATUS_BAD_ARGUMENT }
+        out.push(v)
+    }
+    return out
+}
+
+fn flag_of(t: Tag) -> bool ! i32 {
+    let Tag.Byte(b) = t else fail STATUS_BAD_ARGUMENT
+    if b != 0i8 and b != 1i8 { fail STATUS_BAD_ARGUMENT }
+    return b == 1i8
+}
+
+// A hologram's lines as one text display's text: each a string or a text component, with a
+// line break between each and the next.
+fn hologram_text(items: List<Tag>) -> Tag ! i32 {
+    if items.len() > MOST_LINES { fail STATUS_BAD_ARGUMENT }
+    var extra = List<Tag>()
+    for i in 0..items.len() {
+        if i > 0 {
+            var br = LinkedMap<String, Tag>()
+            br.insert(String("text"), Tag.String(String("\n")))
+            extra.push(Tag.Compound(br))
+        }
+        match items[i] {
+            Tag.String(s) => {
+                var line = LinkedMap<String, Tag>()
+                line.insert(String("text"), Tag.String(s.copy()))
+                extra.push(Tag.Compound(line))
+            },
+            Tag.Compound(c) => extra.push(Tag.Compound(c.copy())),
+            _ => fail STATUS_BAD_ARGUMENT,
+        }
+    }
+    var text = LinkedMap<String, Tag>()
+    text.insert(String("text"), Tag.String(String("")))
+    if not extra.is_empty() { text.insert(String("extra"), Tag.List(extra)) }
+    return Tag.Compound(text)
+}
+
+// What a fake entity's or hologram's spec `m` holds, over `before` where it's an update; where
+// `carried`, as a hot restart carries it, which gives the type of either kind and the ID.
+fn read_entity_spec(kind: u32, m: LinkedMap<String, Tag>, before: Spec?, carried: bool) -> Spec ! i32 {
+    let hologram = kind == VIRTUAL_KIND_HOLOGRAM and not carried
+    for (key, _) in m {
+        let common = key == "world" or key == "pos" or key == "rotation" or key == "range" or key == "nbt"
+        let kind_key = if hologram { key == "lines" } else { key == "type" or key == "data" or key == "invisible" or key == "pose" }
+        if not common and not kind_key and not (carried and key == "eid") { fail STATUS_BAD_ARGUMENT }
+    }
+    let first = before == none
+    var spec = before.copy() ?? Spec { world: String(), blocks: [] }
+    match tag_at(m, "world") {
+        some(Tag.String(w)) => spec.world = try world_name(w),
+        some(_) => fail STATUS_BAD_ARGUMENT,
+        none => {
+            if first { fail STATUS_BAD_ARGUMENT }
+        },
+    }
+    var e = FakeEntity { type_name: String(), type_id: -1, x: 0.0, y: 0.0, z: 0.0, range: 0 }
+    if let was = spec.entity {
+        e = was.copy()
+    } else if hologram {
+        // A hologram is a text display that faces whoever looks at it.
+        let (name, id, range) = fake_entity_type(String("minecraft:text_display")) else fail STATUS_BAD_ARGUMENT
+        e.type_name = name
+        e.type_id = id
+        e.range = range
+        e.nbt.insert(String("billboard"), Tag.String(String("center")))
+    }
+    match tag_at(m, "type") {
+        some(Tag.String(t)) => {
+            let (name, id, range) = fake_entity_type(t) else fail STATUS_BAD_ARGUMENT
+            // A new type sees as far as its own does unless the spec says otherwise.
+            if name != e.type_name {
+                e.type_name = name
+                e.type_id = id
+                e.range = range
+                // What the old type's values were, which the new one may not have.
+                var kept = LinkedMap<String, Tag>()
+                for (k, v) in e.nbt {
+                    if listed(base_keys(), k) { kept.insert(k.copy(), v.copy()) }
+                }
+                e.nbt = kept
+            }
+        },
+        some(_) => fail STATUS_BAD_ARGUMENT,
+        none => {
+            if first and not hologram { fail STATUS_BAD_ARGUMENT }
+        },
+    }
+    match tag_at(m, "pos") {
+        some(t) => {
+            let p = try finite_doubles(t, 3)
+            if p[0] < f64(-EDGE) or p[0] >= f64(EDGE) or p[2] < f64(-EDGE) or p[2] >= f64(EDGE) or p[1] < 0.0 - MOST_Y or p[1] > MOST_Y { fail STATUS_BAD_ARGUMENT }
+            e.x = p[0]
+            e.y = p[1]
+            e.z = p[2]
+        },
+        none => {
+            if first { fail STATUS_BAD_ARGUMENT }
+        },
+    }
+    if let t = tag_at(m, "rotation") {
+        let r = try finite_floats(t, 2)
+        e.yaw = r[0]
+        e.pitch = r[1]
+    }
+    // The type's own range is the most a spec may give.
+    let (_, _, most) = fake_entity_type(e.type_name) else fail STATUS_BAD_ARGUMENT
+    match tag_at(m, "range") {
+        some(Tag.Int(r)) => {
+            if r < 1 or r > most { fail STATUS_BAD_ARGUMENT }
+            e.range = r
+        },
+        some(_) => fail STATUS_BAD_ARGUMENT,
+        none => {},
+    }
+    if e.range > most { e.range = most }
+    match tag_at(m, "data") {
+        some(Tag.Int(d)) => e.data = d,
+        some(_) => fail STATUS_BAD_ARGUMENT,
+        none => {},
+    }
+    if let t = tag_at(m, "invisible") { e.invisible = try flag_of(t) }
+    match tag_at(m, "pose") {
+        some(Tag.String(p)) => {
+            let names = pose_names()
+            var found: i32? = none
+            for i in 0..names.len() {
+                if names[i] == p { found = some(i32.wrap(i)) }
+            }
+            let pose = found else fail STATUS_BAD_ARGUMENT
+            e.pose = pose
+        },
+        some(_) => fail STATUS_BAD_ARGUMENT,
+        none => {},
+    }
+    match tag_at(m, "nbt") {
+        some(Tag.Compound(given)) => {
+            let type_only = type_keys(e.type_name)
+            for (k, v) in given {
+                let allowed = listed(base_keys(), k) or listed(type_only, k)
+                // A hologram's text is its lines.
+                if not allowed or (hologram and k == "text") { fail STATUS_BAD_ARGUMENT }
+                e.nbt.insert(k.copy(), v.copy())
+            }
+        },
+        some(_) => fail STATUS_BAD_ARGUMENT,
+        none => {},
+    }
+    match tag_at(m, "lines") {
+        some(Tag.List(items)) => e.nbt.insert(String("text"), try hologram_text(items)),
+        some(_) => fail STATUS_BAD_ARGUMENT,
+        none => {},
+    }
+    if carried {
+        match tag_at(m, "eid") {
+            some(Tag.Int(id)) => {
+                if id < FAKE_FIRST or id > FAKE_LAST { fail STATUS_BAD_ARGUMENT }
+                e.eid = id
+            },
+            _ => fail STATUS_BAD_ARGUMENT,
+        }
+    }
+    // What it takes as a hot restart carries it is what a spec may take at most, as a
+    // hologram's lines and an update's values added to those before take more than given.
+    // Its strings must fit NBT's 65535 bytes once written in Modified UTF-8, and its lines, two
+    // levels deeper there than given, the 512 levels a hot restart reads back.
+    let carry = entity_tag(e)
+    var size = 1usize
+    if not fits_payload(carry, mut size) or not fits_depth(carry, 512) { fail STATUS_BAD_ARGUMENT }
+    var stored = List<u8>()
+    encode_any(carry, mut stored)
+    if stored.len() > MAX_SPEC { fail STATUS_BAD_ARGUMENT }
+    e.bytes = stored.len()
+    spec.entity = some(e)
+    return spec
+}
+
+// A fake entity as its create's spec gives it, with its ID, as a hot restart carries it.
+fn entity_tag(e: FakeEntity) -> Tag {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("type"), Tag.String(e.type_name.copy()))
+    m.insert(String("pos"), Tag.List([Tag.Double(e.x), Tag.Double(e.y), Tag.Double(e.z)]))
+    m.insert(String("rotation"), Tag.List([Tag.Float(e.yaw), Tag.Float(e.pitch)]))
+    m.insert(String("range"), Tag.Int(e.range))
+    m.insert(String("data"), Tag.Int(e.data))
+    m.insert(String("invisible"), Tag.Byte(if e.invisible { 1i8 } else { 0i8 }))
+    m.insert(String("pose"), Tag.String(String(pose_names()[usize.wrap(e.pose)])))
+    m.insert(String("nbt"), Tag.Compound(e.nbt.copy()))
+    m.insert(String("eid"), Tag.Int(e.eid))
+    return Tag.Compound(m)
+}
+
+/// Writes `spec`, a fake entity's or a hologram's, as a hot restart carries it.
+pub fn write_entity_spec(w: mut Writer, spec: Spec) {
+    w.raw_string(spec.world)
+    var bytes = List<u8>()
+    if let e = spec.entity { encode_any(entity_tag(e), mut bytes) }
+    w.byte_array(bytes)
+}
+
+/// Reads a spec `write_entity_spec` wrote.
+pub fn read_carried_entity_spec(r: mut Reader) -> Spec ! DecodeError {
+    let world = try r.raw_string(MOST_TEXT)
+    let bytes = try r.byte_array(MAX_SPEC)
+    var at: usize = 0
+    let tag = match decode_any(bytes, mut at) {
+        ok(t) => t,
+        err(_) => fail DecodeError { message: "a fake entity that doesn't read" },
+    }
+    if at != bytes.len() { fail DecodeError { message: "a fake entity that doesn't read" } }
+    let Tag.Compound(m) = tag else fail DecodeError { message: "a fake entity that doesn't read" }
+    var with_world = m.copy()
+    with_world.insert(String("world"), Tag.String(world.copy()))
+    match read_entity_spec(VIRTUAL_KIND_FAKE_ENTITY, with_world, none, true) {
+        ok(spec) => {
+            if spec.world != world { fail DecodeError { message: "a fake entity in world {world}" } }
+            return spec
+        },
+        err(_) => fail DecodeError { message: "a fake entity in world {world} that doesn't read" },
+    }
 }
 
 /// Writes `spec` as a hot restart carries it.
@@ -198,6 +614,12 @@ pub fn read_carried_spec(r: mut Reader) -> Spec ! DecodeError {
     return Spec { world: world, blocks: blocks }
 }
 
+// `a` less `b`, or 0 where `b` is more: a draft's counts are from when it first needed them, and
+// a call kept since may have made one of its objects bigger.
+fn less(a: usize, b: usize) -> usize {
+    return if a > b { a - b } else { 0 }
+}
+
 /// One call's changes, staged with it, and what they made of the objects it touched, so each
 /// change is checked without going over the ones before it.
 pub struct Draft {
@@ -208,10 +630,20 @@ pub struct Draft {
     // Who sees each object it showed or hid, or made.
     viewers: Map<u64, List<Uuid>> = Map<u64, List<Uuid>>()
     gone: Set<u64> = Set<u64>()
-    // How many fake blocks more each player is shown with its changes, fewer where less.
+    // How many fake blocks, and fake entities, more each player is shown with its changes, fewer
+    // where less.
     seen: Map<Uuid, i64> = Map<Uuid, i64>()
+    seen_entities: Map<Uuid, i64> = Map<Uuid, i64>()
     // How many objects its plugin has with its changes, from its first create or destroy.
     count: usize? = none
+    // How many bytes its plugin's fake entities take with its changes, as `MAX_ENTITY_BYTES`
+    // counts them, from its first change to one.
+    entity_bytes: usize? = none
+    // How many bytes every plugin's objects take with its changes, as `MAX_TOTAL_BYTES` counts
+    // them, from its first change to one.
+    total: usize? = none
+    // Whether a change was denied as past `MAX_TOTAL_BYTES`, till `take_over_total`.
+    over_total: bool = false
     // How many fake blocks its changes touch, as `MAX_STAGED_BLOCKS` counts them.
     blocks: usize = 0
 }
@@ -227,6 +659,14 @@ impl Draft {
         return self.changes.is_empty()
     }
 
+    /// Whether a change was denied as past `MAX_TOTAL_BYTES`, every plugin's objects' limit
+    /// rather than its own plugin's, since this was last asked.
+    pub fn take_over_total(mut self) -> bool {
+        let over = self.over_total
+        self.over_total = false
+        return over
+    }
+
     // Counts one more change, touching `blocks` fake blocks: `denied` past a call's limits.
     fn room(mut self, blocks: usize) ! i32 {
         if self.changes.len() >= MAX_STAGED { fail STATUS_DENIED }
@@ -234,9 +674,18 @@ impl Draft {
         self.blocks = if blocks > MAX_STAGED_BLOCKS - self.blocks { MAX_STAGED_BLOCKS } else { self.blocks + blocks }
     }
 
-    fn more_seen(mut self, who: Uuid, n: i64) {
-        self.seen.insert(who, (self.seen.get(who) ?? 0i64) + n)
+    fn more_seen(mut self, who: Uuid, blocks: i64, entities: i64) {
+        if blocks != 0 { self.seen.insert(who, (self.seen.get(who) ?? 0i64) + blocks) }
+        if entities != 0 { self.seen_entities.insert(who, (self.seen_entities.get(who) ?? 0i64) + entities) }
     }
+}
+
+/// The fake entities' network IDs the table has given: the next never given, those given back,
+/// and those held till a hot restart's players settle, as clients may still show them.
+pub struct EidPool {
+    pub next: i32 = FAKE_FIRST
+    pub free: List<i32> = []
+    pub held: List<i32> = []
 }
 
 /// The plugins' objects.
@@ -245,20 +694,28 @@ pub struct VirtualTable {
     // stale, and a replay gives each the same ID.
     next: u64 = 1
     live: SortedMap<u64, Live> = SortedMap<u64, Live>()
-    // How many fake blocks each player is shown.
+    // How many fake blocks, and fake entities, each player is shown.
     seen: Map<Uuid, usize> = Map<Uuid, usize>()
+    seen_entities: Map<Uuid, usize> = Map<Uuid, usize>()
     // The objects of the version a live reload replaces, while the new one loads.
     aside: Map<String, List<(u64, Live)>> = Map<String, List<(u64, Live)>>()
     // What a hot restart carried of plugins that didn't load again, till its players settle:
     // their clients still show it.
     orphans: List<(u64, Live)> = []
     ops: List<VirtualOp> = []
+    eids: EidPool = EidPool {}
+    // The network IDs of fake entities destroyed since the server last took the changes, given
+    // back once it has, so none is given again before its removal is sent.
+    releasing: List<i32> = []
+    // How many bytes the objects in `live` take, as `MAX_TOTAL_BYTES` counts them, kept as `live`
+    // changes, so a call doesn't count every plugin's objects again.
+    total: usize = 0
 }
 
 impl VirtualTable {
     /// Whether there's nothing in it, as with no plugin.
     pub fn is_empty(self) -> bool {
-        return self.live.is_empty() and self.ops.is_empty() and self.aside.is_empty() and self.orphans.is_empty()
+        return self.live.is_empty() and self.ops.is_empty() and self.aside.is_empty() and self.orphans.is_empty() and self.releasing.is_empty()
     }
 
     /// A new object's ID.
@@ -268,6 +725,21 @@ impl VirtualTable {
         return id
     }
 
+    // A fake entity's network ID: the last given back, or the next never given. The pool holds
+    // a billion, and no more than every plugin's objects are given at once.
+    fn take_eid(mut self) -> i32 {
+        if let e = self.eids.free.pop() { return e }
+        let e = self.eids.next
+        if e < FAKE_LAST { self.eids.next = e + 1 }
+        return e
+    }
+
+    fn give_back(mut self, spec: Spec) {
+        if let e = spec.entity {
+            if e.eid != 0 { self.releasing.push(e.eid) }
+        }
+    }
+
     // How many objects `plugin` has.
     fn count_of(self, plugin: String) -> usize {
         var n: usize = 0
@@ -275,6 +747,56 @@ impl VirtualTable {
             if o.plugin == plugin { n += 1 }
         }
         return n
+    }
+
+    // How many bytes `plugin`'s fake entities take, as `draft` sees them.
+    fn entity_bytes_of(self, plugin: String, draft: Draft) -> usize {
+        if let n = draft.entity_bytes { return n }
+        var n: usize = 0
+        for (_, o) in self.live {
+            if o.plugin == plugin { n += o.spec.entity_bytes() }
+        }
+        return n
+    }
+
+    // How many bytes every plugin's objects take, as `draft` sees them. A reload's objects set
+    // aside count as their plugin's do, not at all: a hot restart doesn't carry them.
+    fn total_of(self, draft: Draft) -> usize {
+        return draft.total ?? self.total
+    }
+
+    /// How many bytes every plugin's live objects take, as `MAX_TOTAL_BYTES` counts them, as the
+    /// table keeps it.
+    pub fn total_bytes(self) -> usize {
+        return self.total
+    }
+
+    /// The same, counted again from every live object, as a test checks the kept one by.
+    pub fn recount(self) -> usize {
+        var n: usize = 0
+        for (_, o) in self.live { n += carried_bytes(o.plugin, o.spec, o.viewers.len()) }
+        return n
+    }
+
+    // Keeps `o` as object `id`, its bytes in the total.
+    fn put(mut self, id: u64, o: own Live) {
+        self.total += carried_bytes(o.plugin, o.spec, o.viewers.len())
+        self.live.insert(id, o)
+    }
+
+    // Takes object `id` out, its bytes out of the total.
+    fn take(mut self, id: u64) -> Live? {
+        let o = self.live.remove(id) else return none
+        self.total = less(self.total, carried_bytes(o.plugin, o.spec, o.viewers.len()))
+        return some(o)
+    }
+
+    // How many bytes `plugin`'s object `id` counts toward `MAX_TOTAL_BYTES` as `draft` sees it.
+    fn total_in(self, plugin: String, draft: Draft, id: u64) -> usize {
+        let viewers = self.viewers_of(draft, id).len()
+        if let s = draft.specs.find(id) { return carried_bytes(plugin, s, viewers) }
+        if let o = self.live.find(id) { return carried_bytes(plugin, o.spec, viewers) }
+        return 0
     }
 
     // `bad_handle` for an ID never given or another plugin's object, `stale_handle` for one
@@ -289,10 +811,25 @@ impl VirtualTable {
         if draft.gone.contains(id) { fail STATUS_STALE_HANDLE }
     }
 
-    fn blocks_of(self, draft: Draft, id: u64) -> usize {
-        if let s = draft.specs.find(id) { return s.blocks.len() }
-        if let o = self.live.find(id) { return o.spec.blocks.len() }
+    // What object `id` counts toward `MAX_STAGED_BLOCKS` as `draft` sees it, each time it's sent.
+    fn weight_of(self, draft: Draft, id: u64) -> usize {
+        if let s = draft.specs.find(id) { return s.weight() }
+        if let o = self.live.find(id) { return o.spec.weight() }
         return 0
+    }
+
+    // How many bytes object `id` counts toward `MAX_ENTITY_BYTES` as `draft` sees it.
+    fn entity_bytes_in(self, draft: Draft, id: u64) -> usize {
+        if let s = draft.specs.find(id) { return s.entity_bytes() }
+        if let o = self.live.find(id) { return o.spec.entity_bytes() }
+        return 0
+    }
+
+    // How many fake blocks, and fake entities, object `id` shows as `draft` sees it.
+    fn shown_of(self, draft: Draft, id: u64) -> (usize, usize) {
+        if let s = draft.specs.find(id) { return (s.blocks_shown(), s.entities_shown()) }
+        if let o = self.live.find(id) { return (o.spec.blocks_shown(), o.spec.entities_shown()) }
+        return (0, 0)
     }
 
     /// Who sees object `id` as `plugin`'s call with `draft` sees it: `bad_handle` or
@@ -313,14 +850,34 @@ impl VirtualTable {
         return i64.wrap(self.seen.get(who) ?? 0usize) + (draft.seen.get(who) ?? 0i64)
     }
 
+    /// How many fake entities and holograms `who` is shown with `draft`'s changes.
+    pub fn entities_seen_by(self, draft: Draft, who: Uuid) -> i64 {
+        return i64.wrap(self.seen_entities.get(who) ?? 0usize) + (draft.seen_entities.get(who) ?? 0i64)
+    }
+
+    // Whether `who` would be shown more than they may with `blocks` and `entities` more.
+    fn over(self, draft: Draft, who: Uuid, blocks: i64, entities: i64) -> bool {
+        return self.seen_by(draft, who) + blocks > i64.wrap(MAX_SEEN) or self.entities_seen_by(draft, who) + entities > i64.wrap(MAX_SEEN_ENTITIES)
+    }
+
     /// Stages `plugin`'s new object of `kind`, showing `spec`, in `draft`: its ID, or `denied`
-    /// past the plugin's or the call's limits.
+    /// past the plugin's, every plugin's or the call's limits.
     pub fn stage_create(mut self, plugin: String, draft: mut Draft, kind: u32, spec: own Spec) -> u64 ! i32 {
         let count = draft.count ?? self.count_of(plugin)
         if count >= MAX_OBJECTS { fail STATUS_DENIED }
-        try draft.room(spec.blocks.len())
+        let bytes = self.entity_bytes_of(plugin, draft)
+        if bytes + spec.entity_bytes() > MAX_ENTITY_BYTES { fail STATUS_DENIED }
+        let total = self.total_of(draft)
+        let takes = carried_bytes(plugin, spec, 0)
+        if total + takes > MAX_TOTAL_BYTES {
+            draft.over_total = true
+            fail STATUS_DENIED
+        }
+        try draft.room(spec.weight())
         let id = self.allocate()
         draft.count = some(count + 1)
+        draft.entity_bytes = some(bytes + spec.entity_bytes())
+        draft.total = some(total + takes)
         draft.kinds.insert(id, kind)
         draft.viewers.insert(id, [])
         draft.specs.insert(id, spec.copy())
@@ -339,40 +896,68 @@ impl VirtualTable {
         return (kind, o.spec.copy())
     }
 
-    /// Stages object `id`'s change to `spec` in `draft`, which `before_update` checked: `denied`
-    /// where a player who sees it would be shown too many fake blocks, or past the call's limits.
-    pub fn stage_update(self, draft: mut Draft, id: u64, spec: own Spec) ! i32 {
-        let old = self.blocks_of(draft, id)
-        let was = i64.wrap(old)
-        let now = i64.wrap(spec.blocks.len())
+    /// Stages `plugin`'s object `id`'s change to `spec` in `draft`, which `before_update`
+    /// checked: `denied` where a player who sees it would be shown too many fake blocks or
+    /// entities, past the bytes the plugin's or every plugin's objects may take, or past the
+    /// call's limits.
+    pub fn stage_update(self, plugin: String, draft: mut Draft, id: u64, spec: own Spec) ! i32 {
+        let (old_blocks, old_entities) = self.shown_of(draft, id)
+        let bytes = less(self.entity_bytes_of(plugin, draft), self.entity_bytes_in(draft, id))
+        if bytes + spec.entity_bytes() > MAX_ENTITY_BYTES { fail STATUS_DENIED }
+        // Calls running at once each see only their own changes, so together they may pass the
+        // total: a change that takes no more than before is kept.
         let viewers = self.viewers_of(draft, id)
-        for who in viewers {
-            if self.seen_by(draft, who) - was + now > i64.wrap(MAX_SEEN) { fail STATUS_DENIED }
+        let was = self.total_in(plugin, draft, id)
+        let total = less(self.total_of(draft), was)
+        let takes = carried_bytes(plugin, spec, viewers.len())
+        if takes > was and total + takes > MAX_TOTAL_BYTES {
+            draft.over_total = true
+            fail STATUS_DENIED
         }
-        // Its blocks, and for each viewer the blocks it showed and those it shows now.
-        try draft.room(spec.blocks.len() + viewers.len() * (old + spec.blocks.len()))
-        for who in viewers { draft.more_seen(who, now - was) }
+        let blocks = i64.wrap(spec.blocks_shown()) - i64.wrap(old_blocks)
+        let entities = i64.wrap(spec.entities_shown()) - i64.wrap(old_entities)
+        for who in viewers {
+            if self.over(draft, who, blocks, entities) { fail STATUS_DENIED }
+        }
+        // Its blocks, and for each viewer the blocks it showed and those it shows now, or its
+        // entity, which it sends again or removes.
+        let entity: usize = if spec.entities_shown() > 0 { spec.entity_weight() } else if old_entities > 0 { 1 } else { 0 }
+        try draft.room(spec.weight() + viewers.len() * (old_blocks + spec.blocks_shown() + entity))
+        for who in viewers { draft.more_seen(who, blocks, entities) }
+        draft.entity_bytes = some(bytes + spec.entity_bytes())
+        draft.total = some(total + takes)
         draft.specs.insert(id, spec.copy())
         draft.changes.push(Staged.Update(id, spec))
     }
 
     /// Stages showing object `id` to `who` in `draft`, or hiding it where not `shown`: `denied`
-    /// where they'd be shown too many fake blocks, or past the call's limits.
+    /// where they'd be shown too many fake blocks or entities, past the bytes every plugin's
+    /// objects may take, or past the call's limits.
     pub fn stage_show(self, plugin: String, draft: mut Draft, id: u64, who: Uuid, shown: bool) ! i32 {
         try self.check(plugin, draft, id)
         var viewers = self.viewers_of(draft, id)
         if viewers.contains(who) == shown { return }
-        let blocks = self.blocks_of(draft, id)
+        let (blocks, entities) = self.shown_of(draft, id)
         let n = i64.wrap(blocks)
-        if shown and self.seen_by(draft, who) + n > i64.wrap(MAX_SEEN) { fail STATUS_DENIED }
-        try draft.room(blocks)
+        let m = i64.wrap(entities)
+        if shown and self.over(draft, who, n, m) { fail STATUS_DENIED }
+        // Each viewer is carried too, so a hide makes room for a show in the same call.
+        let total = self.total_of(draft)
+        if shown and total + VIEWER_BYTES > MAX_TOTAL_BYTES {
+            draft.over_total = true
+            fail STATUS_DENIED
+        }
+        // Showing sends what it shows; hiding only removes it.
+        let weight = if shown { self.weight_of(draft, id) } else { blocks + entities }
+        try draft.room(weight)
+        draft.total = some(if shown { total + VIEWER_BYTES } else { less(total, VIEWER_BYTES) })
         if shown {
             viewers.push(who)
-            draft.more_seen(who, n)
+            draft.more_seen(who, n, m)
             draft.changes.push(Staged.Show(id, who))
         } else {
             viewers.retain(|v| v != who)
-            draft.more_seen(who, 0 - n)
+            draft.more_seen(who, 0 - n, 0 - m)
             draft.changes.push(Staged.Hide(id, who))
         }
         draft.viewers.insert(id, viewers)
@@ -381,69 +966,97 @@ impl VirtualTable {
     /// Stages destroying `plugin`'s object `id` in `draft`.
     pub fn stage_destroy(self, plugin: String, draft: mut Draft, id: u64) ! i32 {
         try self.check(plugin, draft, id)
-        let blocks = self.blocks_of(draft, id)
+        let (blocks, entities) = self.shown_of(draft, id)
         let viewers = self.viewers_of(draft, id)
-        try draft.room(blocks * viewers.len())
+        try draft.room((blocks + entities) * viewers.len())
         let count = draft.count ?? self.count_of(plugin)
-        draft.count = some(count - 1)
+        draft.count = some(less(count, 1))
+        draft.entity_bytes = some(less(self.entity_bytes_of(plugin, draft), self.entity_bytes_in(draft, id)))
+        draft.total = some(less(self.total_of(draft), self.total_in(plugin, draft, id)))
         let n = i64.wrap(blocks)
-        for who in viewers { draft.more_seen(who, 0 - n) }
+        let m = i64.wrap(entities)
+        for who in viewers { draft.more_seen(who, 0 - n, 0 - m) }
         draft.gone.insert(id)
         _ = draft.specs.remove(id)
         _ = draft.viewers.remove(id)
         draft.changes.push(Staged.Destroy(id))
     }
 
-    /// Keeps a call's changes, `plugin`'s, in the order it made them.
+    /// Keeps a call's changes, `plugin`'s, in the order it made them. A fake entity's create
+    /// takes its network ID here, so a call that fails takes none.
     pub fn commit(mut self, plugin: String, draft: own Draft) {
         for p in draft.changes {
             match p {
-                Staged.Create(id, kind, spec) => self.live.insert(id, Live { plugin: plugin.copy(), kind: kind, spec: spec.copy(), viewers: [] }),
+                Staged.Create(id, kind, spec) => {
+                    var s = spec.copy()
+                    if let e = mut s.entity { e.eid = self.take_eid() }
+                    self.put(id, Live { plugin: plugin.copy(), kind: kind, spec: s, viewers: [] })
+                },
                 Staged.Update(id, spec) => {
-                    var o = self.live.remove(id) else continue
-                    for v in o.viewers {
-                        self.unsee(v, o.spec.blocks.len())
-                        self.seen.insert(v, (self.seen.get(v) ?? 0usize) + spec.blocks.len())
+                    var o = self.take(id) else continue
+                    var s = spec.copy()
+                    if let e = mut s.entity {
+                        e.eid = if let was = o.spec.entity { was.eid } else { 0 }
                     }
-                    o.spec = spec.copy()
-                    self.ops.push(VirtualOp.Change(id, spec.copy(), o.viewers.copy()))
-                    self.live.insert(id, o)
+                    for v in o.viewers {
+                        self.unsee(v, o.spec)
+                        self.see(v, s)
+                    }
+                    o.spec = s.copy()
+                    self.ops.push(VirtualOp.Change(id, s, o.viewers.copy()))
+                    self.put(id, o)
                 },
                 Staged.Show(id, who) => {
-                    var o = self.live.remove(id) else continue
+                    var o = self.take(id) else continue
                     if not o.viewers.contains(who) {
                         o.viewers.push(who)
-                        self.seen.insert(who, (self.seen.get(who) ?? 0usize) + o.spec.blocks.len())
+                        self.see(who, o.spec)
                         self.ops.push(VirtualOp.Show(id, who, o.spec.copy()))
                     }
-                    self.live.insert(id, o)
+                    self.put(id, o)
                 },
                 Staged.Hide(id, who) => {
-                    var o = self.live.remove(id) else continue
+                    var o = self.take(id) else continue
                     if o.viewers.contains(who) {
                         o.viewers.retain(|v| v != who)
-                        self.unsee(who, o.spec.blocks.len())
+                        self.unsee(who, o.spec)
                         self.ops.push(VirtualOp.Hide(id, who))
                     }
-                    self.live.insert(id, o)
+                    self.put(id, o)
                 },
                 Staged.Destroy(id) => self.destroy(id),
             }
         }
     }
 
-    fn unsee(mut self, who: Uuid, n: usize) {
+    fn see(mut self, who: Uuid, spec: Spec) {
+        let blocks = spec.blocks_shown()
+        if blocks > 0 { self.seen.insert(who, (self.seen.get(who) ?? 0usize) + blocks) }
+        let entities = spec.entities_shown()
+        if entities > 0 { self.seen_entities.insert(who, (self.seen_entities.get(who) ?? 0usize) + entities) }
+    }
+
+    fn unsee(mut self, who: Uuid, spec: Spec) {
+        let blocks = spec.blocks_shown()
         let had = self.seen.get(who) ?? 0usize
-        if had <= n {
+        if had <= blocks {
             _ = self.seen.remove(who)
         } else {
-            self.seen.insert(who, had - n)
+            self.seen.insert(who, had - blocks)
+        }
+        let entities = spec.entities_shown()
+        let had_entities = self.seen_entities.get(who) ?? 0usize
+        if had_entities <= entities {
+            _ = self.seen_entities.remove(who)
+        } else {
+            self.seen_entities.insert(who, had_entities - entities)
         }
     }
 
     fn destroy(mut self, id: u64) {
-        let o = self.live.remove(id) else return
-        for v in o.viewers { self.unsee(v, o.spec.blocks.len()) }
+        let o = self.take(id) else return
+        for v in o.viewers { self.unsee(v, o.spec) }
+        self.give_back(o.spec)
         self.ops.push(VirtualOp.Gone(id, o.viewers))
     }
 
@@ -461,7 +1074,7 @@ impl VirtualTable {
         for id in self.ids_of(plugin) { self.destroy(id) }
         if let old = self.aside.remove(plugin) {
             for (id, o) in old {
-                self.live.insert(id, o.copy())
+                self.put(id, o.copy())
                 self.destroy(id)
             }
         }
@@ -472,7 +1085,7 @@ impl VirtualTable {
     pub fn set_aside(mut self, plugin: String) {
         var old = List<(u64, Live)>()
         for id in self.ids_of(plugin) {
-            if let o = self.live.remove(id) { old.push((id, o)) }
+            if let o = self.take(id) { old.push((id, o)) }
         }
         self.aside.insert(plugin.copy(), old)
     }
@@ -481,14 +1094,14 @@ impl VirtualTable {
     pub fn put_back(mut self, plugin: String) {
         for id in self.ids_of(plugin) { self.destroy(id) }
         let old = self.aside.remove(plugin) else return
-        for (id, o) in old { self.live.insert(id, o.copy()) }
+        for (id, o) in old { self.put(id, o.copy()) }
     }
 
     /// Destroys what the version a reload replaced had, as the new one takes over.
     pub fn let_go(mut self, plugin: String) {
         let old = self.aside.remove(plugin) else return
         for (id, o) in old {
-            self.live.insert(id, o.copy())
+            self.put(id, o.copy())
             self.destroy(id)
         }
     }
@@ -500,9 +1113,13 @@ impl VirtualTable {
         for (id, o) in self.live {
             if o.viewers.contains(who) { hidden.push(id) }
         }
+        var let_go: usize = 0
         for o in mut self.live.values() {
+            let had = o.viewers.len()
             o.viewers.retain(|v| v != who)
+            let_go += had - o.viewers.len()
         }
+        self.total = less(self.total, let_go * VIEWER_BYTES)
         for old in mut self.aside.values() {
             for entry in mut old {
                 if entry.1.viewers.contains(who) {
@@ -514,11 +1131,14 @@ impl VirtualTable {
         for id in hidden { self.ops.push(VirtualOp.Hide(id, who)) }
         for entry in mut self.orphans { entry.1.viewers.retain(|v| v != who) }
         _ = self.seen.remove(who)
+        _ = self.seen_entities.remove(who)
     }
 
-    /// The changes kept since the last time, in order.
+    /// The changes kept since the last time, in order. The network IDs of the fake entities they
+    /// destroy are given back, as the server sends their removal before any later spawn.
     pub fn take_ops(mut self) -> List<VirtualOp> {
         var out = List<VirtualOp>()
+        while let e = self.releasing.pop() { self.eids.free.push(e) }
         if self.ops.is_empty() { return out }
         while let op = self.ops.pop() { out.push(op) }
         out.reverse()
@@ -526,9 +1146,10 @@ impl VirtualTable {
     }
 
     /// What `who`, a player a hot restart carried, was shown as the old process let go: the
-    /// objects still kept, and the blocks of those whose plugins didn't load again, which their
-    /// client shows till they're sent the real ones.
-    pub fn carried_view(self, who: Uuid) -> (List<(u64, Spec)>, List<Spec>) {
+    /// objects still kept, those of plugins that didn't load again, whose blocks their client
+    /// shows till they're sent the real ones and whose entities till they're removed, and the
+    /// network IDs of fake entities the old process destroyed, which their client may still show.
+    pub fn carried_view(self, who: Uuid) -> (List<(u64, Spec)>, List<Spec>, List<i32>) {
         var kept = List<(u64, Spec)>()
         for (id, o) in self.live {
             if o.viewers.contains(who) { kept.push((id, o.spec.copy())) }
@@ -537,7 +1158,7 @@ impl VirtualTable {
         for (_, o) in self.orphans {
             if o.viewers.contains(who) { stale.push(o.spec.copy()) }
         }
-        return (kept, stale)
+        return (kept, stale, self.eids.held.copy())
     }
 
     /// Moves what was carried of plugins not in `loaded` aside, as a hot restart's new process
@@ -548,16 +1169,30 @@ impl VirtualTable {
             if not loaded.contains(o.plugin) { gone.push(id) }
         }
         for id in gone {
-            if let o = self.live.remove(id) {
-                for v in o.viewers { self.unsee(v, o.spec.blocks.len()) }
+            if let o = self.take(id) {
+                for v in o.viewers { self.unsee(v, o.spec) }
                 self.orphans.push((id, o))
             }
         }
     }
 
     /// Settles a hot restart's players: those not `present` weren't carried, so they see nothing.
+    /// The network IDs a carried client might still have shown are given back.
     pub fn settle(mut self, present: List<Uuid>) {
+        // An object trimmed of some viewers is kept for the rest, and its ID with it.
+        var given = Set<u64>()
+        var back = List<i32>()
+        for (id, o) in self.orphans {
+            if self.live.contains(id) or given.contains(id) { continue }
+            given.insert(id)
+            if let e = o.spec.entity {
+                if e.eid != 0 { back.push(e.eid) }
+            }
+        }
         self.orphans.clear()
+        for e in self.eids.held { back.push(e) }
+        self.eids.held.clear()
+        for e in back { self.releasing.push(e) }
         var gone = List<Uuid>()
         for (_, o) in self.live {
             for v in o.viewers {
@@ -567,21 +1202,32 @@ impl VirtualTable {
         for v in gone { self.left(v) }
     }
 
-    /// What a hot restart carries: the next ID and every object.
-    pub fn snapshot(self) -> (u64, List<(u64, Live)>) {
+    /// What a hot restart carries: the next ID, the network IDs, and every object. Those of fake
+    /// entities whose removal may not have been sent are held.
+    pub fn snapshot(self) -> (u64, EidPool, List<(u64, Live)>) {
         var objects = List<(u64, Live)>()
         for (id, o) in self.live { objects.push((id, o.copy())) }
-        return (self.next, objects)
+        var pool = self.eids.copy()
+        for e in self.releasing { pool.held.push(e) }
+        for (id, o) in self.orphans {
+            if self.live.contains(id) { continue }
+            if let e = o.spec.entity {
+                if e.eid != 0 and not pool.held.contains(e.eid) { pool.held.push(e.eid) }
+            }
+        }
+        return (self.next, pool, objects)
     }
 
-    /// Starts from what a hot restart carried: `objects`, and `trimmed`, what was let go as over a
-    /// limit, whose viewers' clients are sent the real blocks as orphans' are.
-    pub fn restore(mut self, next: u64, objects: own List<(u64, Live)>, trimmed: own List<(u64, Live)>) {
+    /// Starts from what a hot restart carried: `objects`, the network IDs `eids`, and `trimmed`,
+    /// what was let go as over a limit, whose viewers' clients are sent the real blocks and the
+    /// entities' removal as orphans' are.
+    pub fn restore(mut self, next: u64, eids: own EidPool, objects: own List<(u64, Live)>, trimmed: own List<(u64, Live)>) {
         if next > self.next { self.next = next }
+        self.eids = eids
         for (id, o) in objects {
             if id >= self.next { self.next = id + 1 }
-            for v in o.viewers { self.seen.insert(v, (self.seen.get(v) ?? 0usize) + o.spec.blocks.len()) }
-            self.live.insert(id, o.copy())
+            for v in o.viewers { self.see(v, o.spec) }
+            self.put(id, o.copy())
         }
         for (id, o) in trimmed {
             if id >= self.next { self.next = id + 1 }
