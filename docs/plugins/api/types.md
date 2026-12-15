@@ -425,6 +425,19 @@ What a hit does against its victim's damage cooldown, the answer of `combat`'s `
 | `excess` | 1 | Only the damage past the hit that began the cooldown, with no knockback, hurt animation or new cooldown. |
 | `full` | 2 | All of it, with knockback and the hurt animation, starting a new cooldown. |
 
+### KnockbackKind
+
+What pushes a victim, in `combat`'s `knockback` op.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `hurt` | 0 | A hurt's own knockback, 0.4 back from where the damage came from or along a projectile's way, as a spear's stab gives too. |
+| `attack` | 1 | A melee attack's extra knockback, from the attacker's `attack_knockback`, its weapon or its sprint, or a goat's ram or a nautilus's charge. |
+| `sweep` | 2 | A sweep attack's push of each entity it sweeps. |
+| `shield` | 3 | The push a player takes from a hit their shield blocks part of. |
+| `projectile` | 4 | An arrow's or trident's knockback from its weapon. |
+| `explosion` | 5 | An explosion's push. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.
@@ -751,3 +764,17 @@ What `combat`'s `invulnerability` op answers. 8 bytes, aligned to 4.
 | --- | --- | --- | --- |
 | `outcome` | `u32` | 0 | The `HitCooldown`. |
 | `cooldown` | `i32` | 4 | For `full`, the cooldown to start, from 0 to 1200 ticks; vanilla's is 20. Ignored otherwise. |
+
+### KnockbackIn
+
+What `combat`'s `knockback` op works from: vanilla's inputs to its push, with the way vanilla draws for it already drawn. 48 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `strength` | `f64` | 0 | How hard vanilla pushes before the victim's resistance: 0.4 for `hurt` and `sweep`, the attack's for `attack`, 0.5 for `shield`, six tenths of the weapon's knockback for `projectile`, and for `explosion`, how near its middle the victim is, times how much of the victim it sees, times its knockback multiplier, as a wind charge sets it. |
+| `resistance` | `f64` | 8 | What the victim resists of it: its `knockback_resistance` attribute, or for `explosion` its `explosion_knockback_resistance` as the explosion's hurt left it. |
+| `x` | `f64` | 16 | X of the way. For `hurt`, `attack`, `sweep` and `shield`, the way across it's pushed back from, as vanilla's `knockback` takes it, not a unit long; for `projectile`, the arrow's motion across; for `explosion`, a unit long away from the middle, or zero. |
+| `y` | `f64` | 24 | Y of the way: for `explosion`, else 0. |
+| `z` | `f64` | 32 | Z of the way. |
+| `kind` | `u32` | 40 | The `KnockbackKind`. |
+| `flags` | `u32` | 44 | Bits: 1 vanilla drew the way from the victim's random, as it does where the way it was given has `x * x + z * z` under 1.0E-5 and resistance leaves a push. |

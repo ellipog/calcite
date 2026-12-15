@@ -6,16 +6,19 @@ module plugin.combat
 // a plugin's answer.
 
 import plugin.abi_v1.{COOLDOWN_IN_SIZE, CooldownIn, CooldownOut, DAMAGE_IN_SIZE, DAMAGE_SOURCE_SIZE, DamageIn, DamageSource, ENTITY_SNAPSHOT_SIZE, EntitySnapshot}
-import plugin.abi_v1.{HIT_COOLDOWN_EXCESS, HIT_COOLDOWN_FULL, HIT_COOLDOWN_IGNORE, PROVIDER_COMBAT_OP_DAMAGE, PROVIDER_COMBAT_OP_INVULNERABILITY}
+import plugin.abi_v1.{HIT_COOLDOWN_EXCESS, HIT_COOLDOWN_FULL, HIT_COOLDOWN_IGNORE, KNOCKBACK_IN_SIZE, KnockbackIn, PROVIDER_COMBAT_OP_DAMAGE, PROVIDER_COMBAT_OP_INVULNERABILITY}
+import plugin.abi_v1.{PROVIDER_COMBAT_OP_KNOCKBACK, Vec3}
+import plugin.stats.{SLOT_COMBAT_COOLDOWN, SLOT_COMBAT_DAMAGE, SLOT_COMBAT_KNOCKBACK}
 import std.bytes.{f32_le, put_f32_le, put_u32_le, u32_le}
 import world.damage.{BYPASSES_ARMOR, BYPASSES_COOLDOWN, BYPASSES_EFFECTS, BYPASSES_ENCHANTMENTS, BYPASSES_RESISTANCE, Damage, DamageTypes, IS_EXPLOSION, IS_PROJECTILE, NO_KNOCKBACK}
 import world.entity_data.{CROUCHING_FLAG, GLOWING_FLAG, INVISIBLE_FLAG, SPRINTING_FLAG}
-import world.living.{Reductions, Victim, cooldown_rule, reduced_damage}
+import world.living.{Knock, Reductions, Victim, cooldown_rule, knock_motion, reduced_damage}
 
-/// The `combat` ops this server runs, as bits `1 << op`: `damage` and `invulnerability`.
-pub const COMBAT_RUNS: u32 = (1u32 << PROVIDER_COMBAT_OP_DAMAGE) | (1u32 << PROVIDER_COMBAT_OP_INVULNERABILITY)
+/// The `combat` ops this server runs, as bits `1 << op`: `damage`, `invulnerability` and
+/// `knockback` (CAL-2187).
+pub const COMBAT_RUNS: u32 = (1u32 << PROVIDER_COMBAT_OP_DAMAGE) | (1u32 << PROVIDER_COMBAT_OP_INVULNERABILITY) | (1u32 << PROVIDER_COMBAT_OP_KNOCKBACK)
 /// How many `combat` ops the ABI names, its last op's ID and one.
-pub const COMBAT_OPS: u32 = PROVIDER_COMBAT_OP_INVULNERABILITY + 1
+pub const COMBAT_OPS: u32 = PROVIDER_COMBAT_OP_KNOCKBACK + 1
 /// Every `combat` op the ABI names, as bits.
 pub const COMBAT_NAMED: u32 = (1u32 << COMBAT_OPS) - 1
 
@@ -39,6 +42,20 @@ pub const DAMAGE_IN_WITCH_RESISTANT: u32 = 8
 
 /// The longest damage cooldown a `full` answer may start, in ticks.
 pub const MAX_HIT_COOLDOWN: i32 = 1200
+
+/// `KnockbackIn.flags`' bits: the way was drawn from the victim's random.
+pub const KNOCKBACK_IN_DRAWN: u32 = 1
+/// The most a `knockback` answer's velocity may be along each axis, in blocks a tick, as a
+/// `mob_ai` move's.
+pub const MAX_KNOCK_SPEED: f64 = 10.0
+
+/// The handler that runs the `combat` op `op`, as fault reports name it, and the stats slot its
+/// calls count in.
+pub fn op_handler(op: u32) -> (str, usize) {
+    if op == PROVIDER_COMBAT_OP_DAMAGE { return ("combat.damage", SLOT_COMBAT_DAMAGE) }
+    if op == PROVIDER_COMBAT_OP_KNOCKBACK { return ("combat.knockback", SLOT_COMBAT_KNOCKBACK) }
+    return ("combat.invulnerability", SLOT_COMBAT_COOLDOWN)
+}
 
 /// The `DamageSource` of `d`, of the damage types `types`: its type's `registry_entry` handle
 /// `kind`, and the entity handles of what it's credited to and what dealt it, 0 for none.
@@ -130,6 +147,22 @@ pub fn cooldown_input(victim: EntitySnapshot, source: DamageSource, amount: f32,
     return input
 }
 
+/// The `knockback` op's input for the push `k` of `victim`, which came with `source`, the
+/// snapshot's motion and ground what the push started from (CAL-2187).
+pub fn knockback_input(victim: EntitySnapshot, source: DamageSource, k: Knock) -> List<u8> {
+    var input = List<u8>()
+    put_u32_le(mut input, PROVIDER_COMBAT_OP_KNOCKBACK)
+    victim.put(mut input)
+    source.put(mut input)
+    KnockbackIn { strength: k.strength, resistance: k.resistance, x: k.x, y: k.y, z: k.z, kind: k.kind, flags: if k.drawn { KNOCKBACK_IN_DRAWN } else { 0u32 } }.put(mut input)
+    return input
+}
+
+/// The push `k` names.
+pub fn knock_of(k: KnockbackIn) -> Knock {
+    return Knock { kind: k.kind, strength: k.strength, resistance: k.resistance, x: k.x, y: k.y, z: k.z, drawn: k.flags & KNOCKBACK_IN_DRAWN != 0 }
+}
+
 /// Vanilla's answer to the op `op` from `input` alone, as a plugin's `provider_call_vanilla`
 /// gets it; none where `input` isn't that op's whole input.
 pub fn vanilla_answer(op: u32, input: List<u8>) -> List<u8>? {
@@ -150,7 +183,25 @@ pub fn vanilla_answer(op: u32, input: List<u8>) -> List<u8>? {
         CooldownOut { outcome: outcome, cooldown: cooldown }.put(mut out)
         return some(out)
     }
+    if op == PROVIDER_COMBAT_OP_KNOCKBACK {
+        if input.len() != head + KNOCKBACK_IN_SIZE { return none }
+        let victim = EntitySnapshot.read(input, 4)
+        let was = (victim.vx, victim.vy, victim.vz)
+        let (vx, vy, vz) = knock_motion(knock_of(KnockbackIn.read(input, head)), was.0, was.1, was.2, victim.flags & 1 != 0) ?? was
+        Vec3 { x: vx, y: vy, z: vz }.put(mut out)
+        return some(out)
+    }
     return none
+}
+
+/// A plugin's answer to `knockback`, the victim's new motion, none where it's out of range: not
+/// a `Vec3` finite and at most 10 blocks a tick along each axis (CAL-2187).
+pub fn knockback_answer(out: List<u8>) -> (f64, f64, f64)? {
+    let v = Vec3.decode(out) else return none
+    for c in [v.x, v.y, v.z] {
+        if not c.is_finite() or c.abs() > MAX_KNOCK_SPEED { return none }
+    }
+    return some((v.x, v.y, v.z))
 }
 
 /// A plugin's answer to `damage`, none where it's out of range: not one finite `f32` of at least 0.
@@ -181,9 +232,10 @@ pub fn cooldown_answer(out: List<u8>, amount: f32, last_hurt: f32) -> (u32, i32)
 
 /// Whether `out` is an answer in range to the op `op` whose whole input is `input`, as the host
 /// holds the first layer's: a later layer's answer, which a wrap gets from `provider_call_next`,
-/// is held to the same (CAL-2186).
+/// is held to the same (CAL-2186, CAL-2187).
 pub fn answer_in_range(op: u32, input: List<u8>, out: List<u8>) -> bool {
     if op == PROVIDER_COMBAT_OP_DAMAGE { return damage_answer(out) != none }
+    if op == PROVIDER_COMBAT_OP_KNOCKBACK { return knockback_answer(out) != none }
     if op == PROVIDER_COMBAT_OP_INVULNERABILITY {
         let head = 4 + ENTITY_SNAPSHOT_SIZE + DAMAGE_SOURCE_SIZE
         if input.len() != head + COOLDOWN_IN_SIZE { return false }
