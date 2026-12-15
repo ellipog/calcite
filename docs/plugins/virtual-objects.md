@@ -7,7 +7,7 @@ description: Objects that exist only in packets, such as holograms, boss bars an
 
 A virtual object exists only in the packets some players are sent: blocks shown in place of the real ones, entities, floating text, boss bars and so on. The server keeps no block or entity for it, and only the players it's shown to see it.
 
-Fake blocks, fake entities and holograms work. The other kinds aren't built yet, and `virtual_create` returns `unsupported` for them. The [kinds](#kinds) table says which is which. Check `has_feature(FEATURE_VIRTUAL)` before relying on any of it.
+Fake blocks, fake entities, holograms, boss bars, sidebars, teams and tab entries work. The other kinds aren't built yet, and `virtual_create` returns `unsupported` for them. The [kinds](#kinds) table says which is which. Check `has_feature(FEATURE_VIRTUAL)` before relying on any of it.
 
 ## Calls
 
@@ -38,12 +38,22 @@ A call's changes take effect when it returns, and the players are sent them at t
 | `VIRTUAL_KIND_FAKE_BLOCK` | Blocks shown in place of the real ones. | Yes |
 | `VIRTUAL_KIND_FAKE_ENTITY` | An entity, display entities included. | Yes |
 | `VIRTUAL_KIND_HOLOGRAM` | Lines of text floating at a position. | Yes |
-| `VIRTUAL_KIND_BOSS_BAR` | A boss bar. | No |
-| `VIRTUAL_KIND_SCOREBOARD` | A sidebar, below-name or list objective. | No |
-| `VIRTUAL_KIND_TAB_LIST` | The tab list's header, footer and entries. | No |
+| `VIRTUAL_KIND_BOSS_BAR` | A boss bar. | Yes |
+| `VIRTUAL_KIND_SCOREBOARD` | A sidebar or team. | Yes |
+| `VIRTUAL_KIND_TAB_LIST` | One tab list entry. | Yes |
 | `VIRTUAL_KIND_DIALOG` | A dialog screen. | No |
 | `VIRTUAL_KIND_CAMERA` | A camera position the player sees from. | No |
 | `VIRTUAL_KIND_WORLD_BORDER` | A world border only that player sees. | No |
+
+## Virtual HUD
+
+Boss bars, sidebars, teams and tab entries are sent only to their viewers, in any dimension. Quitting drops that player's view; reloading removes the plugin's objects. Where sidebars or team memberships overlap, the highest object handle wins. Removing it restores the next overlay or the current world scoreboard.
+
+Text fields take strings or text components. Updates can omit unchanged fields but cannot switch scoreboard modes.
+
+- `VIRTUAL_KIND_BOSS_BAR`: `title` is required. `progress` is a float from 0 to 1 (default 1). Integers `color`, `overlay` and `flags` default to 0 and accept 0–6, 0–4 and 0–7 respectively.
+- `VIRTUAL_KIND_SCOREBOARD`: The default `mode: sidebar` takes `title` and up to 15 text `lines`. `mode: team` takes `title`, optional `prefix` and `suffix`, integer `color` (-1 for none, or 0–15), and up to 64 distinct score holder names in `members` (40 bytes each).
+- `VIRTUAL_KIND_TAB_LIST`: `label` is required. Integers `latency` (milliseconds) and `order` are nonnegative and default to 0.
 
 ## Fake blocks
 

@@ -51,6 +51,8 @@ Uma nova versão que não exporta um serviço de novo, ou o exporta numa versão
 
 `--cascade` recarrega, depois do plugin, cada plugin em execução que depende dele em `[dependencies]` ou buscou um dos serviços dele, e então os plugins que dependem desses, todos na ordem de carregamento. Cada um é colocado no lugar por vez, como um recarregamento próprio. Um dependente recarregado assim é verificado pelas `[dependencies]` da nova versão dele, então um plugin e os plugins que precisam dele podem passar juntos para uma nova versão maior. Um dependente cuja nova versão não carrega continua rodando como estava, e as chamadas dele a um serviço que a nova versão quebrou recebem `stale_handle`. `/calcite plugin reload all` recarrega todos os plugins de qualquer forma, então um plugin que chama e vem depois na ordem de carregamento não o impede.
 
+Se o recarregamento de um plugin que chama o serviço falhar depois da busca, o host restaura os requisitos de versão anteriores desse plugin. Esses requisitos continuam valendo nos próximos recarregamentos do provedor.
+
 ## Quando é recusado
 
 O servidor recusa um recarregamento, e a versão antiga continua rodando, quando:
