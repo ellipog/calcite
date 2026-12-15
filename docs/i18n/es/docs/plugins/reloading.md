@@ -26,6 +26,7 @@ Si la nueva versión no llega a estar lista, o su `on_load` falla o da un fallo,
 | Su lugar en el orden de carga, y los tipos de mob que vuelve a reclamar en `on_load`. | Los eventos a los que se suscribió. La nueva versión se suscribe en `on_load`. |
 | Las metas que vuelve a añadir en `on_load` como las añadió la versión antigua, con la misma prioridad y los mismos controles y en el mismo orden. Conservan su lugar en los mobs, estén en marcha o no, y la nueva versión responde a sus llamadas. | Los cambios de metas. La nueva versión hace los suyos en `on_load`. Una meta que ya no añade, o que añade de otra forma, se quita de sus mobs en el siguiente tick sin una llamada a `stop`. |
 | Los handles que otros plugins tienen de los servicios que vuelve a exportar, en una versión que pidieron. | Sus propias búsquedas de servicios de otros plugins. La nueva versión los vuelve a buscar. |
+| | Sus objetos virtuales. Se quitan a cada jugador en cuanto la nueva versión ha cargado. |
 
 La configuración se vuelve a leer antes del `on_load` de la nueva versión, así que `Config.get` devuelve lo que tiene ahora el archivo. Los valores por defecto que la nueva versión escribe en él se guardan cuando toma el relevo, así que una versión rechazada después de su `on_load` deja el archivo como estaba.
 

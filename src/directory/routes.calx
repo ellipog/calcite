@@ -21,35 +21,57 @@
 /// - `POST /api/v1/ids/<id>/handover`: `{"to": ACCOUNT}`.
 /// - `PUT /api/v1/ids/<id>/ci-repositories`: `{"repositories": [<repository ID>, ...]}`.
 /// - `POST /api/v1/admin/reviews/<sha256>`: `{"decision": "approve" | "reject", "official":
-///   BOOL}`, where `official` confirms a port official and is false when left out.
+///   BOOL, "feedback": TEXT}`, where `official` confirms a port official and is false when left
+///   out, and `feedback`, kept for the publisher and the admins, is none when left out or empty.
+///   It's refused with `bad_feedback` (400) when the store can't keep it.
 /// - `POST /api/v1/admin/ids/<id>/force-handover`: `{"to": ACCOUNT, "reason": "account_lost" |
 ///   "account_compromised" | "bad_faith"}`.
+/// - `PUT /api/v1/admin/featured`: `{"shelves": [SHELF, ...]}`, as `plugin.directory_featured`
+///   reads it, refused with `bad_shelves` (400) and what's wrong. `GET /api/v1/featured` gives
+///   the shelves set last, or none.
+/// - `POST /api/v1/admin/webhooks`: `{"name", "url", "events": [TYPE, ...]}`, which answers 201
+///   with `{"hook": HOOK, "secret"}`, the only time the secret is given, or is refused with
+///   `bad_webhook` (400) and what's wrong. `POST .../webhooks/<id>/rotate` gives a new secret as
+///   `{"secret"}`, `.../pause` and `.../resume` pause and resume it, `.../retry` takes
+///   `{"event": ID}` and tries a delivery that's waiting for a Retry once more, and `DELETE
+///   .../webhooks/<id>` deletes it and its deliveries.
 ///
-/// A write that changes something answers `{"changed": true}`, and one that changes nothing as
-/// the directory is now is refused with `unchanged` (409). Publishing a release that is
+/// Writes to the featured shelves and the decisions with feedback take up to `LONG_BODY_MAX`
+/// bytes. A write that changes something answers `{"changed": true}`, and one that changes
+/// nothing as the directory is now is refused with `unchanged` (409). Publishing a release that is
 /// published answers as the first publish did: it's how a publish that stopped halfway is
 /// finished. A publish or revoke whose new index couldn't be signed, or that comes while an
 /// earlier change waits for one, answers `{"changed": true, "served": false}`: the change is
 /// made, and the index served may not show it until a signing works, which the service tries
 /// every ten seconds meanwhile. An upload answers `{"upload": REVIEW}`, with 202 while it waits
 /// for review, and
-/// `GET /api/v1/uploads/<sha256>` gives the same to the publisher the store holds it for: the
-/// plugin ID's owner for an upload from one of the ID's CI repositories, or once the owner has
-/// sent the same bytes, and otherwise its uploader. An upload the store refuses gets `refused`
+/// `GET /api/v1/uploads/<sha256>` gives the same, with `"feedback"` (the text an admin gave with
+/// its decision, or null), to the publisher the store holds it for: the plugin ID's owner for an
+/// upload from one of the ID's CI repositories, or once the owner has sent the same bytes, and
+/// otherwise its uploader. An upload the store refuses gets `refused`
 /// (409) with `"reasons"`, the list of what keeps it out. `REVIEW` is `{"id", "version",
 /// "sha256", "state"}`, `state` being `pending`, `approved` or `rejected`. Pages take
 /// `?after=<key>&limit=<n>` and give `next`, the `after` of the next page, or null on the last:
 ///
-/// - `GET /api/v1/admin/pending`: `{"pending": [REVIEW, ...], "next"}`, by SHA-256.
+/// - `GET /api/v1/admin/pending`: `{"pending": [DETAILS, ...], "next"}`, by SHA-256.
 /// - `GET /api/v1/listings`: `{"as_of", "listings": [LISTING, ...], "next"}`, each plugin ID's
 ///   newest release, by ID. `as_of` is when the index served now was issued, or null before one
 ///   is signed.
 /// - `GET /api/v1/listings/<id>`: `{"as_of", "id", "releases": [LISTING, ...]}`, newest first.
 ///
+/// `GET /api/v1/admin/decisions` gives `{"decided": [DETAILS, ...]}`, the reviews decided last,
+/// newest first, and `GET /api/v1/admin/webhooks` gives `{"hooks": [HOOK, ...], "deliveries":
+/// [DELIVERY, ...], "events": [EVENT, ...]}`, as `directory.webhooks` words them.
+///
 /// `LISTING` is `{"id", "entry", "publisher": ACCOUNT, "order", "published": {VERSION: TIME},
 /// "icon", "gallery": [IMAGE, ...]}`, with the signed entry as the index lists it, and the
 /// plugin ID's approved images, `icon` being an `IMAGE` or null. `IMAGE` is `{"url", "alt",
-/// "width", "height"}`, its address on the media host.
+/// "width", "height"}`, its address on the media host. `DETAILS` is `REVIEW` with what an admin
+/// reviews it by: `{..., "size", "route", "ci", "entry", "notes", "publisher": ACCOUNT,
+/// "staged_at", "decided_by", "decided_at", "feedback", "official", "published_at",
+/// "revoked_at"}`, where `route` is `manual`, `byo_ci` or `verified_ci`, `ci` the CI run it came
+/// from or null, `entry` the inspection's unsigned entry, `notes` the inspection's notes, and the
+/// rest null until they apply.
 ///
 /// Images (CAL-1954) need the settings' `[media]`, and are refused with `media_off` (404)
 /// without it. Each is sent as its file's bytes, at most 2 MiB for an icon and 8 MiB for a
@@ -91,7 +113,8 @@ import directory.limits.{Over}
 import directory.media.{MediaKind}
 import plugin.directory_handover.{ForcedReason, Owner, forced_reason}
 import plugin.directory_review.{Decision, Review}
-import plugin.directory_store.{HandoverRecord, Listed, MediaRow}
+import directory.webhooks.{EventKind}
+import plugin.directory_store.{HandoverRecord, Listed, MediaRow, ReviewDetails, route_name}
 import plugin.escape.{hidden}
 import plugin.manifest.{id_problem}
 import server.i18n.{Locale, directory_account_busy, directory_busy, directory_daily, directory_hourly, directory_service_busy, directory_storage, directory_too_large}
@@ -104,6 +127,8 @@ import std.url.{form_decode}
 pub const DOCUMENT_MAX_AGE: i64 = 60
 /// The most bytes the JSON body of a route other than an upload may have.
 pub const BODY_MAX: usize = 16384
+/// The most bytes a decision with feedback, or the featured shelves, may have.
+pub const LONG_BODY_MAX: usize = 65536
 /// The most bytes the reason for an image's rejection or takedown may have.
 pub const REASON_MAX: usize = 1000
 /// The header that carries a session's form token.
@@ -146,6 +171,20 @@ pub enum Route {
     Publish(String)
     Revoke(String)
     ForceHandover(String)
+    /// `GET /api/v1/featured`; `GET /api/v1/admin/decisions`, `PUT /api/v1/admin/featured`.
+    Featured
+    Decisions
+    SetFeatured
+    /// `GET` and `POST /api/v1/admin/webhooks`, and for the webhook with this ID `DELETE
+    /// .../webhooks/<id>` and `POST .../webhooks/<id>/pause`, `.../resume`, `.../rotate`,
+    /// `.../retry`.
+    Webhooks
+    AddWebhook
+    DeleteWebhook(i64)
+    PauseWebhook(i64)
+    ResumeWebhook(i64)
+    RotateWebhook(i64)
+    RetryWebhook(i64)
     /// `GET`, `POST` and `PUT /api/v1/ids/<id>/media`: the ID's images, a new one, and the
     /// gallery's order; `DELETE /api/v1/ids/<id>/media/<sha256>` (CAL-1954).
     Media(String)
@@ -176,6 +215,13 @@ impl Route {
             Route.Publish(_) => true,
             Route.Revoke(_) => true,
             Route.ForceHandover(_) => true,
+            Route.SetFeatured => true,
+            Route.AddWebhook => true,
+            Route.DeleteWebhook(_) => true,
+            Route.PauseWebhook(_) => true,
+            Route.ResumeWebhook(_) => true,
+            Route.RotateWebhook(_) => true,
+            Route.RetryWebhook(_) => true,
             Route.MediaUpload(_) => true,
             Route.MediaOrder(_) => true,
             Route.MediaRemove(_, _) => true,
@@ -207,6 +253,15 @@ impl Route {
             Route.Publish(_) => true,
             Route.Revoke(_) => true,
             Route.ForceHandover(_) => true,
+            Route.Decisions => true,
+            Route.SetFeatured => true,
+            Route.Webhooks => true,
+            Route.AddWebhook => true,
+            Route.DeleteWebhook(_) => true,
+            Route.PauseWebhook(_) => true,
+            Route.ResumeWebhook(_) => true,
+            Route.RotateWebhook(_) => true,
+            Route.RetryWebhook(_) => true,
             Route.PendingMedia => true,
             Route.DecideMedia(_) => true,
             Route.Takedown(_) => true,
@@ -218,28 +273,28 @@ impl Route {
 /// The route `method` and `path` ask for. `path` is decoded, without the query, and `callback`
 /// is the path of the sign-in's redirect URL.
 pub fn route(method: String, path: String, callback: String) -> Route {
-    let (r, takes) = target(path, callback) else return Route.Unknown
-    let fits = match takes {
-        "GET, HEAD" => method == "GET" or method == "HEAD",
-        "GET, POST, PUT" => method == "GET" or method == "POST" or method == "PUT",
-        _ => method == takes,
-    }
-    if not fits {
-        return Route.WrongMethod(takes)
-    }
-    if let Route.Media(id) = r {
-        return match method {
-            "POST" => Route.MediaUpload(id),
-            "PUT" => Route.MediaOrder(id),
-            _ => Route.Media(id),
+    let (r, takes) = target(method.copy(), path, callback) else return Route.Unknown
+    for m in String(takes).split(", ") {
+        if m == method {
+            return r
         }
     }
-    return r
+    return Route.WrongMethod(takes)
 }
 
-// The route at `path`, and the methods it takes. Only the documents and blobs, which change
-// nothing, take HEAD: a GET that starts or ends a sign-in doesn't.
-fn target(path: String, callback: String) -> (Route, str)? {
+// `/api/v1/ids/<id>/media` by `method`: the ID's images, a new one, or the gallery's order.
+fn media_route(method: String, id: own String) -> Route {
+    return match method {
+        "POST" => Route.MediaUpload(id),
+        "PUT" => Route.MediaOrder(id),
+        _ => Route.Media(id),
+    }
+}
+
+// The route at `path`, and the methods it takes: by `method` where a path takes more than one.
+// Only the documents and blobs, which change nothing, take HEAD: a GET that starts or ends a
+// sign-in doesn't.
+fn target(method: String, path: String, callback: String) -> (Route, str)? {
     if path == callback {
         return some((Route.Callback, "GET"))
     }
@@ -262,6 +317,7 @@ fn target(path: String, callback: String) -> (Route, str)? {
     if n == 1 {
         return match p0.copy() {
             "listings" => some((Route.Listings, "GET")),
+            "featured" => some((Route.Featured, "GET")),
             "session" => some((Route.Session, "GET")),
             "sign-in" => some((Route.SignIn, "GET")),
             "sign-out" => some((Route.SignOut, "POST")),
@@ -289,18 +345,35 @@ fn target(path: String, callback: String) -> (Route, str)? {
             "handover/accept" => some((Route.HandoverAccept(p1), "POST")),
             "ci-repositories" => some((Route.CiRepositories(p1), "PUT")),
             "handovers" => some((Route.Handovers(p1), "GET")),
-            "media" => some((Route.Media(p1), "GET, POST, PUT")),
+            "media" => some((media_route(method, p1), "GET, POST, PUT")),
             _ => none,
         }
     }
     if p0 != "admin" {
         return none
     }
-    if n == 2 and p1 == "pending" {
-        return some((Route.Pending, "GET"))
+    if n == 2 {
+        return match p1.copy() {
+            "pending" => some((Route.Pending, "GET")),
+            "decisions" => some((Route.Decisions, "GET")),
+            "featured" => some((Route.SetFeatured, "PUT")),
+            "webhooks" => some((if method == "POST" { Route.AddWebhook } else { Route.Webhooks }, "GET, POST")),
+            "media" => some((Route.PendingMedia, "GET")),
+            _ => none,
+        }
     }
-    if n == 2 and p1 == "media" {
-        return some((Route.PendingMedia, "GET"))
+    if p1 == "webhooks" and (n == 3 or n == 4) {
+        let id = hook_id(parts[2].copy()) else return none
+        if n == 3 {
+            return some((Route.DeleteWebhook(id), "DELETE"))
+        }
+        return match parts[3].copy() {
+            "pause" => some((Route.PauseWebhook(id), "POST")),
+            "resume" => some((Route.ResumeWebhook(id), "POST")),
+            "rotate" => some((Route.RotateWebhook(id), "POST")),
+            "retry" => some((Route.RetryWebhook(id), "POST")),
+            _ => none,
+        }
     }
     if n == 3 and canonical_digest(parts[2].copy()) {
         let digest = parts[2].copy()
@@ -483,7 +556,12 @@ pub fn blob_head(size: i64) -> Response {
 
 /// The JSON object in a request's `body`, or none when it isn't one or is over `BODY_MAX` bytes.
 pub fn body_json(body: List<u8>) -> Json? {
-    if body.len() > BODY_MAX {
+    return long_body_json(body, BODY_MAX)
+}
+
+/// As `body_json`, with at most `max` bytes.
+pub fn long_body_json(body: List<u8>, max: usize) -> Json? {
+    if body.len() > max {
         return none
     }
     let text = String.from_utf8(body.copy()) else return none
@@ -506,8 +584,9 @@ pub fn owner_in(doc: Json, name: str) -> Owner? {
     return if owner.problem() == none { some(owner) } else { none }
 }
 
-/// The decision a review's body gives, and whether it confirms a port official.
-pub fn decision_in(doc: Json) -> (Decision, bool)? {
+/// The decision a review's body gives, whether it confirms a port official, and its feedback,
+/// empty for none.
+pub fn decision_in(doc: Json) -> (Decision, bool, String)? {
     let Json.Str(word) = doc.get(String("decision")) ?? Json.Null else return none
     let decision = match word {
         "approve" => Decision.ManuallyApproved,
@@ -518,7 +597,46 @@ pub fn decision_in(doc: Json) -> (Decision, bool)? {
         Json.Bool(b) => b,
         _ => return none,
     }
-    return some((decision, official))
+    let feedback = match doc.get(String("feedback")) ?? Json.Null {
+        Json.Str(s) => s,
+        Json.Null => String(),
+        _ => return none,
+    }
+    return some((decision, official, feedback))
+}
+
+/// The name, destination and event kinds a new webhook's body gives, or none when a member is
+/// missing or names an event kind there's none of.
+pub fn hook_in(doc: Json) -> (String, String, List<EventKind>)? {
+    let Json.Str(name) = doc.get(String("name")) ?? Json.Null else return none
+    let Json.Str(url) = doc.get(String("url")) ?? Json.Null else return none
+    let Json.Array(given) = doc.get(String("events")) ?? Json.Null else return none
+    var kinds: List<EventKind> = []
+    for item in given {
+        let Json.Str(n) = item else return none
+        let k = EventKind.named(n) else return none
+        kinds.push(k)
+    }
+    return some((name, url, kinds))
+}
+
+/// The event ID a Retry's body gives.
+pub fn event_in(doc: Json) -> String? {
+    let Json.Str(id) = doc.get(String("event")) ?? Json.Null else return none
+    return some(id)
+}
+
+// The webhook ID a path gives: a positive decimal, without leading zeros.
+fn hook_id(text: String) -> i64? {
+    if text.is_empty() or text.len() > 18 or text.starts_with("0") {
+        return none
+    }
+    for b in text.to_bytes() {
+        if b < 0x30u8 or b > 0x39u8 {
+            return none
+        }
+    }
+    return i64.parse(text)
 }
 
 /// The repository IDs a `ci-repositories` body lists.
@@ -620,6 +738,39 @@ pub fn review_json(r: Review) -> Json {
     m.insert(String("sha256"), Json.Str(r.sha256.copy()))
     m.insert(String("state"), Json.Str(String(state_name(r.decision))))
     return Json.Object(m)
+}
+
+/// An upload as its publisher reads it: `REVIEW` and `"feedback"`, the text an admin gave with
+/// its decision, or null.
+pub fn upload_json(r: Review, feedback: String?) -> Json {
+    let Json.Object(m) = review_json(r) else return Json.Null
+    var out = m.copy()
+    out.insert(String("feedback"), if let f = feedback { Json.Str(f.copy()) } else { Json.Null })
+    return Json.Object(out)
+}
+
+/// A review as `DETAILS`.
+pub fn details_json(d: ReviewDetails) -> Json {
+    let Json.Object(m) = review_json(d.review.copy()) else return Json.Null
+    var out = m.copy()
+    out.insert(String("size"), Json.Int(d.size))
+    out.insert(String("route"), Json.Str(String(route_name(d.route))))
+    out.insert(String("ci"), d.ci.copy() ?? Json.Null)
+    out.insert(String("entry"), d.draft.copy())
+    var notes: List<Json> = []
+    for n in d.notes {
+        notes.push(Json.Str(n.copy()))
+    }
+    out.insert(String("notes"), Json.Array(notes))
+    out.insert(String("publisher"), account_json(d.publisher.copy()))
+    out.insert(String("staged_at"), Json.Int(d.staged_at))
+    out.insert(String("decided_by"), if let o = d.decided_by { account_json(o.copy()) } else { Json.Null })
+    out.insert(String("decided_at"), if let t = d.decided_at { Json.Int(t) } else { Json.Null })
+    out.insert(String("feedback"), if let f = d.feedback { Json.Str(f.copy()) } else { Json.Null })
+    out.insert(String("official"), Json.Bool(d.official))
+    out.insert(String("published_at"), if let t = d.published_at { Json.Int(t) } else { Json.Null })
+    out.insert(String("revoked_at"), if let t = d.revoked_at { Json.Int(t) } else { Json.Null })
+    return Json.Object(out)
 }
 
 /// An account as `ACCOUNT`.
