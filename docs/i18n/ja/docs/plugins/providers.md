@@ -66,7 +66,7 @@ permissions = "ranks"
 | `path_malus_set(target, path_type, malus)` | なし。[経路のコスト](#path-costs)のとおり、モブの種類の経路タイプに対するマルスを設定します。 | `providers` がなければ `missing_capability`。モブでない種類は `unsupported`。`*` や名前空間付き ID でない対象、存在しない経路タイプ、有限でないか -1 より小さいマルスは `bad_argument`。以前の変更が設定したマルスは `conflict`。読み込み後は `wrong_phase`。 |
 | `path_block_type_set(state, path_type)` | なし。ブロックステートに経路タイプを与えます。 | `providers` がなければ `missing_capability`。どのブロックにもないステートや、ブロックがそれ自体では持てない経路タイプは `bad_argument`。以前の変更がタイプを与えたステートは `conflict`。読み込み後は `wrong_phase`。 |
 
-まだホストにないもの：`auth_complete`、`block_state_resolve`。これらは `unsupported` を返します。
+まだホストにないもの：`auth_complete`。これは `unsupported` を返します。
 
 ## パーミッションチェック {#permission-checks}
 
@@ -285,7 +285,7 @@ fn nbt(snbt: str) -> List<u8> ! AbiError {
 
 - マルスはその種類のすべてのモブに適用されます。それ以降に作られるモブには最初から、すでに読み込まれているモブには次のティックから適用されます。種類自体のマルスよりも、またモブのゴールやナビゲーションが後で加える変更（飼い主についていくオオカミの水のマルスなど）よりも優先されます。-1 はその経路タイプのブロックに経路を通さず、0 は何も加えず、それより大きい値はそのブロックに入る一歩ごとにその値を加えます。
 - ブロックステートの経路タイプは、次のティックからすべてのモブに適用されます。周りの開けたブロックはバニラと同じようにそのステートからタイプを受け取り、`damaging` のステートの隣は `damaging_in_neighbor` になります。そのコストは、マルスで変えない限り 8 です。ステートに与えられるのは、ブロックがそれ自体で持てるタイプだけです：`blocked`、`open`、`drop_down`、`powder_snow`、`fence`、`lava`、`water`、`rail`、`fire`、`damaging`、`door_open`、`door_wood_closed`、`door_iron_closed`、`leaves`、`sticky`、`avoid_in_air`、`damage_cautious`。
-- `block_state_resolve` がホストに入るまで、バニラのステートの ID を名前で調べる方法はありません。それまでは、`block_states_register` が返す、プラグイン自身のブロックのステートにタイプを与えてください。
+- バニラのステートの ID は `block_state_resolve` で（`minecraft:short_grass` など）、プラグイン自身のブロックのステートの ID は `block_states_register` で得られます。
 - 同じ種類と経路タイプに対する 2 つ目のマルスや、同じステートに対する 2 つ目の経路タイプは、このプラグインからでもほかのプラグインからでも `conflict` を返すので、先に読み込まれたプラグインの設定が残ります。
 - どの経路探索もプラグインを呼び出さないので、モブはワーカースレッドで探索を続け、記録は同じように再生されます。
 - モブはすでに見つけた経路を次の経路を探すまで使い続けるので、変更もその取り消しも、それ以降にモブが見つける経路にだけ影響します。

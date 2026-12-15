@@ -77,11 +77,11 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `id_resolve` | 注册表中某个命名空间 ID（如 `minecraft:stone`）的句柄。 | `not_found` |
 | `id_name` | 句柄对应的命名空间 ID。 | `bad_handle` |
 | `id_in_tag` | 某个条目是否属于某个标签（以数据包当前的定义为准）。 | |
-| `block_state_resolve` | 以命令写法表示的方块状态（如 `minecraft:oak_stairs[facing=east]`）的运行时 ID。 | |
-| `block_state_name` | 写出所有属性的方块状态。 | |
+| `block_state_resolve` | 以命令写法表示的方块状态（如 `minecraft:oak_stairs[facing=east]`）的运行时 ID。省略的属性取默认值。 | 方块不存在时返回 `not_found`。文本无法读取时返回 `bad_argument`。加载期间，状态尚未给出的自定义方块返回 `wrong_phase`。 |
+| `block_state_name` | 写出所有属性的方块状态（如 `minecraft:chest[facing=north,type=single,waterlogged=false]`）。 | 超出最后一个状态时返回 `bad_argument`。 |
 | `text_parse` | 由标记（如 `<green>Hi <bold>{name}`）生成的文本组件，格式为 NBT。`kit.Text.parse` 对其进行了封装。 | 在世界生成工作线程上返回 `unsupported`。 |
 | `text_plain` | 组件的纯文本。 | 字节不是文本组件时返回 `bad_argument`。在世界生成工作线程上返回 `unsupported`。 |
 
-宿主尚未实现：`scratch_free`、`server_broadcast`、`server_protocol`、`server_game_version`、`id_in_tag`、`block_state_resolve`、`block_state_name`。它们返回 `unsupported`。
+宿主尚未实现：`scratch_free`、`server_broadcast`、`server_protocol`、`server_game_version`、`id_in_tag`。它们返回 `unsupported`。
 
 签名、作用域和数据布局见参考文档（英文）：[核心](../../../../../docs/plugins/api/core.md)、[服务器、时间与随机数](../../../../../docs/plugins/api/server.md)、[命名空间 ID](../../../../../docs/plugins/api/id.md) 和[文本](../../../../../docs/plugins/api/text.md)。

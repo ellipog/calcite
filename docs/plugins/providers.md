@@ -66,7 +66,7 @@ A pin for a dimension beats the `*` pin. A pin naming a plugin that has no claim
 | `path_malus_set(target, path_type, malus)` | Nothing. Sets a mob type's malus for a path type, as [Path costs](#path-costs) says. | `missing_capability` without `providers`. `unsupported` for a type that isn't a mob. `bad_argument` for `*` or a target that isn't a namespaced ID, a path type that isn't one, or a malus that isn't finite or is under -1. `conflict` for a malus an earlier edit set. `wrong_phase` after load. |
 | `path_block_type_set(state, path_type)` | Nothing. Gives a block state a path type. | `missing_capability` without `providers`. `bad_argument` for a state no block has, or a path type a block can't have of itself. `conflict` for a state an earlier edit typed. `wrong_phase` after load. |
 
-Not in the host yet: `auth_complete`, `block_state_resolve`. They return `unsupported`.
+Not in the host yet: `auth_complete`. It returns `unsupported`.
 
 ## Permission checks
 
@@ -285,7 +285,7 @@ Registering the block also needs the `registries` capability.
 
 - A malus applies to every mob of the type: those made from then on, and those already loaded from the next tick. It holds over the type's own malus and over any change the mob's goals or navigation make to it later, such as a wolf's water malus while it follows its owner. -1 keeps paths out of blocks of that path type, 0 adds nothing, and a greater value adds that much to each step into one.
 - A block state's path type applies to every mob from the next tick. The open blocks around it take their types from it as in vanilla: beside a `damaging` state they're `damaging_in_neighbor`, which costs 8 unless a malus changes it. A state can only be given a type a block can have of itself: `blocked`, `open`, `drop_down`, `powder_snow`, `fence`, `lava`, `water`, `rail`, `fire`, `damaging`, `door_open`, `door_wood_closed`, `door_iron_closed`, `leaves`, `sticky`, `avoid_in_air` or `damage_cautious`.
-- A vanilla state's ID can't be looked up by name until `block_state_resolve` is in the host, so for now give types to the states of the plugin's own blocks, which `block_states_register` returns.
+- A vanilla state's ID comes from `block_state_resolve`, such as `minecraft:short_grass`, and the IDs of the plugin's own blocks' states from `block_states_register`.
 - A second malus for the same type and path type, or a second path type for the same state, from this plugin or another, returns `conflict`, so the plugin that loaded first keeps it.
 - No path search calls the plugin, so mobs keep searching on worker threads, and a recording replays the same.
 - A mob keeps a path it has already found until it looks for another, so an edit, and its undo, change only the paths mobs find from then on.

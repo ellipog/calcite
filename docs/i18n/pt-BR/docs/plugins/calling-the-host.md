@@ -77,11 +77,11 @@ Os registros são nomeados por constantes `REGISTRY_*`. Um handle de `id_resolve
 | `id_resolve` | Um handle para um ID com namespace, como `minecraft:stone`, em um registro. | `not_found` |
 | `id_name` | O ID com namespace de um handle. | `bad_handle` |
 | `id_in_tag` | Se uma entrada está em uma tag, conforme os data packs a definem no momento. | |
-| `block_state_resolve` | O ID de runtime de um estado de bloco escrito como nos comandos, como `minecraft:oak_stairs[facing=east]`. | |
-| `block_state_name` | Um estado de bloco escrito com todas as propriedades. | |
+| `block_state_resolve` | O ID de runtime de um estado de bloco escrito como nos comandos, como `minecraft:oak_stairs[facing=east]`. As propriedades omitidas ficam com o valor padrão. | `not_found` para um bloco que não existe. `bad_argument` para um texto que não pode ser lido. `wrong_phase` durante o carregamento para um bloco personalizado cujos estados ainda não foram dados. |
+| `block_state_name` | Um estado de bloco escrito com todas as propriedades, como `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` depois do último estado. |
 | `text_parse` | Um componente de texto, em NBT, a partir de marcação como `<green>Hi <bold>{name}`. `kit.Text.parse` a envolve. | `unsupported` nas threads de trabalho de worldgen. |
 | `text_plain` | O texto simples de um componente. | `bad_argument` se os bytes não forem um componente de texto. `unsupported` nas threads de trabalho de worldgen. |
 
-Ainda não estão no host: `scratch_free`, `server_broadcast`, `server_protocol`, `server_game_version`, `id_in_tag`, `block_state_resolve`, `block_state_name`. Elas retornam `unsupported`.
+Ainda não estão no host: `scratch_free`, `server_broadcast`, `server_protocol`, `server_game_version`, `id_in_tag`. Elas retornam `unsupported`.
 
 Assinaturas, escopos e layouts estão na referência (em inglês): [Núcleo](../../../../../docs/plugins/api/core.md), [Servidor, tempo e aleatoriedade](../../../../../docs/plugins/api/server.md), [IDs com namespace](../../../../../docs/plugins/api/id.md) e [Texto](../../../../../docs/plugins/api/text.md).
