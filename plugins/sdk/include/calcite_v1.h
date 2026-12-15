@@ -267,6 +267,18 @@ extern "C" {
 #define CALCITE_V1_CALL_KIND_CONFIG_TASK 8u
 #define CALCITE_V1_CALL_KIND_RELOAD 9u
 #define CALCITE_V1_CALL_KIND_RPC 10u
+#define CALCITE_V1_CALL_KIND_CALLBACK 11u
+#define CALCITE_V1_BLOCK_CALLBACK_NEIGHBOR 1u
+#define CALCITE_V1_BLOCK_CALLBACK_TICK 2u
+#define CALCITE_V1_BLOCK_CALLBACK_RANDOM_TICK 4u
+#define CALCITE_V1_BLOCK_CALLBACK_USE 8u
+#define CALCITE_V1_BLOCK_CALLBACK_BREAK 16u
+#define CALCITE_V1_BLOCK_CALLBACK_PLACE 32u
+#define CALCITE_V1_ENTITY_CALLBACK_TICK 1u
+#define CALCITE_V1_ENTITY_CALLBACK_PHYSICS 2u
+#define CALCITE_V1_ENTITY_CALLBACK_COLLIDE 4u
+#define CALCITE_V1_ENTITY_CALLBACK_INTERACT 8u
+#define CALCITE_V1_ENTITY_CALLBACK_HURT 16u
 #define CALCITE_V1_GOAL_SELECTOR_GOALS 0u
 #define CALCITE_V1_GOAL_SELECTOR_TARGETS 1u
 #define CALCITE_V1_GOAL_PHASE_CAN_USE 0u
@@ -583,6 +595,204 @@ CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1Abilities) == 12, "CalciteV1Abilities i
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Abilities, flags) == 0, "CalciteV1Abilities.flags is at 0");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Abilities, fly_speed) == 4, "CalciteV1Abilities.fly_speed is at 4");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Abilities, walk_speed) == 8, "CalciteV1Abilities.walk_speed is at 8");
+
+/* A custom block's `tick` or `random_tick` callback, after the 4-byte callback bit. */
+typedef struct CalciteV1BlockTickCall {
+    uint64_t world;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t state;
+} CalciteV1BlockTickCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockTickCall) == 24, "CalciteV1BlockTickCall is 24 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockTickCall, world) == 0, "CalciteV1BlockTickCall.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockTickCall, x) == 8, "CalciteV1BlockTickCall.x is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockTickCall, y) == 12, "CalciteV1BlockTickCall.y is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockTickCall, z) == 16, "CalciteV1BlockTickCall.z is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockTickCall, state) == 20, "CalciteV1BlockTickCall.state is at 20");
+
+/* A custom block's `neighbor` callback, after the 4-byte callback bit. */
+typedef struct CalciteV1BlockNeighborCall {
+    uint64_t world;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t state;
+    uint64_t source;
+    uint32_t moved;
+    uint32_t reserved;
+} CalciteV1BlockNeighborCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockNeighborCall) == 40, "CalciteV1BlockNeighborCall is 40 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, world) == 0, "CalciteV1BlockNeighborCall.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, x) == 8, "CalciteV1BlockNeighborCall.x is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, y) == 12, "CalciteV1BlockNeighborCall.y is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, z) == 16, "CalciteV1BlockNeighborCall.z is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, state) == 20, "CalciteV1BlockNeighborCall.state is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, source) == 24, "CalciteV1BlockNeighborCall.source is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, moved) == 32, "CalciteV1BlockNeighborCall.moved is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockNeighborCall, reserved) == 36, "CalciteV1BlockNeighborCall.reserved is at 36");
+
+/* A custom block's `use` callback, after the 4-byte callback bit. */
+typedef struct CalciteV1BlockUseCall {
+    uint64_t world;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t state;
+    uint64_t player;
+    uint32_t hand;
+    uint32_t face;
+    uint32_t flags;
+    uint32_t reserved;
+    double hit_x;
+    double hit_y;
+    double hit_z;
+} CalciteV1BlockUseCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockUseCall) == 72, "CalciteV1BlockUseCall is 72 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, world) == 0, "CalciteV1BlockUseCall.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, x) == 8, "CalciteV1BlockUseCall.x is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, y) == 12, "CalciteV1BlockUseCall.y is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, z) == 16, "CalciteV1BlockUseCall.z is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, state) == 20, "CalciteV1BlockUseCall.state is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, player) == 24, "CalciteV1BlockUseCall.player is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, hand) == 32, "CalciteV1BlockUseCall.hand is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, face) == 36, "CalciteV1BlockUseCall.face is at 36");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, flags) == 40, "CalciteV1BlockUseCall.flags is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, reserved) == 44, "CalciteV1BlockUseCall.reserved is at 44");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, hit_x) == 48, "CalciteV1BlockUseCall.hit_x is at 48");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, hit_y) == 56, "CalciteV1BlockUseCall.hit_y is at 56");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockUseCall, hit_z) == 64, "CalciteV1BlockUseCall.hit_z is at 64");
+
+/* A custom block's `break` callback, after the 4-byte callback bit. */
+typedef struct CalciteV1BlockBreakCall {
+    uint64_t world;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t state;
+    uint64_t player;
+} CalciteV1BlockBreakCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockBreakCall) == 32, "CalciteV1BlockBreakCall is 32 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockBreakCall, world) == 0, "CalciteV1BlockBreakCall.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockBreakCall, x) == 8, "CalciteV1BlockBreakCall.x is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockBreakCall, y) == 12, "CalciteV1BlockBreakCall.y is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockBreakCall, z) == 16, "CalciteV1BlockBreakCall.z is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockBreakCall, state) == 20, "CalciteV1BlockBreakCall.state is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockBreakCall, player) == 24, "CalciteV1BlockBreakCall.player is at 24");
+
+/* A custom block's `place` callback, after the 4-byte callback bit. */
+typedef struct CalciteV1BlockPlaceCall {
+    uint64_t world;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t state;
+    uint32_t old;
+    uint32_t moved;
+} CalciteV1BlockPlaceCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockPlaceCall) == 32, "CalciteV1BlockPlaceCall is 32 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPlaceCall, world) == 0, "CalciteV1BlockPlaceCall.world is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPlaceCall, x) == 8, "CalciteV1BlockPlaceCall.x is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPlaceCall, y) == 12, "CalciteV1BlockPlaceCall.y is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPlaceCall, z) == 16, "CalciteV1BlockPlaceCall.z is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPlaceCall, state) == 20, "CalciteV1BlockPlaceCall.state is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPlaceCall, old) == 24, "CalciteV1BlockPlaceCall.old is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockPlaceCall, moved) == 28, "CalciteV1BlockPlaceCall.moved is at 28");
+
+/* A custom entity's `tick` callback, after the 4-byte callback bit. */
+typedef struct CalciteV1EntityTickCall {
+    uint64_t entity;
+    uint64_t world;
+    double x;
+    double y;
+    double z;
+    uint32_t ticks;
+    uint32_t reserved;
+} CalciteV1EntityTickCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1EntityTickCall) == 48, "CalciteV1EntityTickCall is 48 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityTickCall, entity) == 0, "CalciteV1EntityTickCall.entity is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityTickCall, world) == 8, "CalciteV1EntityTickCall.world is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityTickCall, x) == 16, "CalciteV1EntityTickCall.x is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityTickCall, y) == 24, "CalciteV1EntityTickCall.y is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityTickCall, z) == 32, "CalciteV1EntityTickCall.z is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityTickCall, ticks) == 40, "CalciteV1EntityTickCall.ticks is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityTickCall, reserved) == 44, "CalciteV1EntityTickCall.reserved is at 44");
+
+/* A custom entity's `interact` callback, after the 4-byte callback bit. */
+typedef struct CalciteV1EntityInteractCall {
+    uint64_t entity;
+    uint64_t world;
+    uint64_t player;
+    uint32_t hand;
+    uint32_t flags;
+    double x;
+    double y;
+    double z;
+} CalciteV1EntityInteractCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1EntityInteractCall) == 56, "CalciteV1EntityInteractCall is 56 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, entity) == 0, "CalciteV1EntityInteractCall.entity is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, world) == 8, "CalciteV1EntityInteractCall.world is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, player) == 16, "CalciteV1EntityInteractCall.player is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, hand) == 24, "CalciteV1EntityInteractCall.hand is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, flags) == 28, "CalciteV1EntityInteractCall.flags is at 28");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, x) == 32, "CalciteV1EntityInteractCall.x is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, y) == 40, "CalciteV1EntityInteractCall.y is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityInteractCall, z) == 48, "CalciteV1EntityInteractCall.z is at 48");
+
+/* A custom entity's `physics` callback, after the 4-byte callback bit. Not called yet. */
+typedef struct CalciteV1EntityPhysicsCall {
+    uint64_t entity;
+    uint64_t world;
+    double x;
+    double y;
+    double z;
+    double vx;
+    double vy;
+    double vz;
+    uint32_t flags;
+    uint32_t reserved;
+} CalciteV1EntityPhysicsCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1EntityPhysicsCall) == 72, "CalciteV1EntityPhysicsCall is 72 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, entity) == 0, "CalciteV1EntityPhysicsCall.entity is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, world) == 8, "CalciteV1EntityPhysicsCall.world is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, x) == 16, "CalciteV1EntityPhysicsCall.x is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, y) == 24, "CalciteV1EntityPhysicsCall.y is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, z) == 32, "CalciteV1EntityPhysicsCall.z is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, vx) == 40, "CalciteV1EntityPhysicsCall.vx is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, vy) == 48, "CalciteV1EntityPhysicsCall.vy is at 48");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, vz) == 56, "CalciteV1EntityPhysicsCall.vz is at 56");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, flags) == 64, "CalciteV1EntityPhysicsCall.flags is at 64");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityPhysicsCall, reserved) == 68, "CalciteV1EntityPhysicsCall.reserved is at 68");
+
+/* A custom entity's `collide` callback, after the 4-byte callback bit. Not called yet. */
+typedef struct CalciteV1EntityCollideCall {
+    uint64_t entity;
+    uint64_t world;
+    uint64_t other;
+    uint64_t other_kind;
+} CalciteV1EntityCollideCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1EntityCollideCall) == 32, "CalciteV1EntityCollideCall is 32 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityCollideCall, entity) == 0, "CalciteV1EntityCollideCall.entity is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityCollideCall, world) == 8, "CalciteV1EntityCollideCall.world is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityCollideCall, other) == 16, "CalciteV1EntityCollideCall.other is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityCollideCall, other_kind) == 24, "CalciteV1EntityCollideCall.other_kind is at 24");
+
+/* A custom entity's `hurt` callback, after the 4-byte callback bit. Not called yet. */
+typedef struct CalciteV1EntityHurtCall {
+    uint64_t entity;
+    uint64_t world;
+    uint64_t damage_type;
+    uint64_t attacker;
+    float amount;
+    uint32_t reserved;
+} CalciteV1EntityHurtCall;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1EntityHurtCall) == 40, "CalciteV1EntityHurtCall is 40 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, entity) == 0, "CalciteV1EntityHurtCall.entity is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, world) == 8, "CalciteV1EntityHurtCall.world is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, damage_type) == 16, "CalciteV1EntityHurtCall.damage_type is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, attacker) == 24, "CalciteV1EntityHurtCall.attacker is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, amount) == 32, "CalciteV1EntityHurtCall.amount is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1EntityHurtCall, reserved) == 36, "CalciteV1EntityHurtCall.reserved is at 36");
 
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,

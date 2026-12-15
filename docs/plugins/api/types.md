@@ -245,6 +245,32 @@ Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read w
 | `config_task` | 8 | A configuration task step. The target is the task handle. At start, input is the client's NUL-separated channel list (possibly empty). On reply it is the channel as a protocol string followed by the payload. |
 | `reload` | 9 | The plugin was reloaded live, after its new version's `calcite_v1_on_load` succeeded and it took over. The target is 0 and the input the version it replaced, as UTF-8. |
 | `rpc` | 10 | A management server client called a method registered with `rpc_register`. The target is the method handle and the input the request's `params` as JSON text, empty when it has none. The result, set with `invocation_output`, is JSON text, and none answers `null`. A negative status answers error -32603, with the output text, at most 1 KiB, as its `data`, and isn't a fault, as a service's failure isn't; a panic or a budget stop answers it with no `data`. |
+| `callback` | 11 | A custom block's or entity type's callback, one its `callbacks` names, called on the plugin that registered the type. The target is the type's registry entry handle. The input is the callback's bit, a `BlockCallback` or `EntityCallback`, as a little-endian u32, then the layout that callback names. It runs on the tick thread at the block's or entity's own turn, in its region, on the tick budget, and can read blocks there as a region call can. The answer is empty, or for `use` and `interact` one byte, 1 when the plugin handled it and the template's own doesn't run, or for `neighbor`, `tick`, `random_tick` and `place` a little-endian u32 delay of 1 to 72000 ticks, which schedules a tick at the block's position when the block there is still that state. Any other answer is a failure, and a call that fails does nothing more. |
+
+### BlockCallback
+
+A custom block's callbacks, a bit each, as its definition's `callbacks` names them: which of vanilla's block methods its plugin handles for it.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `neighbor` | 1 | `neighborChanged`: a block beside it changed. After the template's own, while the block is still that state. Input `BlockNeighborCall`. |
+| `tick` | 2 | `tick`: a tick scheduled at its position ran. After the template's own. Input `BlockTickCall`. |
+| `random_tick` | 4 | `randomTick`: it got a random tick. Its states tick randomly. After the template's own. Input `BlockTickCall`. |
+| `use` | 8 | `useWithoutItem` and `useItemOn`: a player used it. Before the template's own. Input `BlockUseCall`. |
+| `break` | 16 | `playerDestroy`: a player broke it. After the template's own. Input `BlockBreakCall`. |
+| `place` | 32 | `onPlace`: it was placed. After the template's own. Input `BlockPlaceCall`. |
+
+### EntityCallback
+
+A custom entity type's callbacks, a bit each, as its definition's `callbacks` names them.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `tick` | 1 | Its tick, after the template's own. Input `EntityTickCall`. |
+| `physics` | 2 | Its movement and physics. Input `EntityPhysicsCall`. Not called yet. |
+| `collide` | 4 | Its collision with other entities. Input `EntityCollideCall`. Not called yet. |
+| `interact` | 8 | A player's interaction with it, before the template's own. Input `EntityInteractCall`. |
+| `hurt` | 16 | Its hurt. Input `EntityHurtCall`. Not called yet. |
 
 ### GoalSelector
 
@@ -489,3 +515,147 @@ A player's abilities, as vanilla keeps them and sends them in its player abiliti
 | `flags` | `u32` | 0 | Bits: 1 invulnerable, 2 flying, 4 may fly, 8 builds instantly (creative). |
 | `fly_speed` | `f32` | 4 | Flying speed; vanilla's default is 0.05. |
 | `walk_speed` | `f32` | 8 | Walking speed; vanilla's default is 0.1. |
+
+### BlockTickCall
+
+A custom block's `tick` or `random_tick` callback, after the 4-byte callback bit. 24 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world's handle. |
+| `x` | `i32` | 8 | X. |
+| `y` | `i32` | 12 | Y. |
+| `z` | `i32` | 16 | Z. |
+| `state` | `u32` | 20 | The block's runtime block-state ID. |
+
+### BlockNeighborCall
+
+A custom block's `neighbor` callback, after the 4-byte callback bit. 40 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world's handle. |
+| `x` | `i32` | 8 | X. |
+| `y` | `i32` | 12 | Y. |
+| `z` | `i32` | 16 | Z. |
+| `state` | `u32` | 20 | The block's runtime block-state ID. |
+| `source` | `u64` | 24 | The `registry_entry` handle of the block whose change this is, as vanilla's `neighborChanged` gets it. |
+| `moved` | `u32` | 32 | 1 where a piston moved it, else 0. |
+| `reserved` | `u32` | 36 | Zero. |
+
+### BlockUseCall
+
+A custom block's `use` callback, after the 4-byte callback bit. 72 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world's handle. |
+| `x` | `i32` | 8 | X. |
+| `y` | `i32` | 12 | Y. |
+| `z` | `i32` | 16 | Z. |
+| `state` | `u32` | 20 | The block's runtime block-state ID. |
+| `player` | `u64` | 24 | The player's handle. |
+| `hand` | `u32` | 32 | 0 for the main hand, 1 for the off hand. |
+| `face` | `u32` | 36 | The face clicked: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. |
+| `flags` | `u32` | 40 | Bits: 1 sneaking, 2 an item in that hand. |
+| `reserved` | `u32` | 44 | Zero. |
+| `hit_x` | `f64` | 48 | Where the click hit, X. |
+| `hit_y` | `f64` | 56 | Where the click hit, Y. |
+| `hit_z` | `f64` | 64 | Where the click hit, Z. |
+
+### BlockBreakCall
+
+A custom block's `break` callback, after the 4-byte callback bit. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world's handle. |
+| `x` | `i32` | 8 | X. |
+| `y` | `i32` | 12 | Y. |
+| `z` | `i32` | 16 | Z. |
+| `state` | `u32` | 20 | The runtime block-state ID it had. |
+| `player` | `u64` | 24 | The player's handle. |
+
+### BlockPlaceCall
+
+A custom block's `place` callback, after the 4-byte callback bit. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | The world's handle. |
+| `x` | `i32` | 8 | X. |
+| `y` | `i32` | 12 | Y. |
+| `z` | `i32` | 16 | Z. |
+| `state` | `u32` | 20 | The block's runtime block-state ID. |
+| `old` | `u32` | 24 | The runtime block-state ID it replaced. |
+| `moved` | `u32` | 28 | 1 where a piston moved it, else 0. |
+
+### EntityTickCall
+
+A custom entity's `tick` callback, after the 4-byte callback bit. 48 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `entity` | `u64` | 0 | The entity's handle. |
+| `world` | `u64` | 8 | The world's handle. |
+| `x` | `f64` | 16 | X. |
+| `y` | `f64` | 24 | Y. |
+| `z` | `f64` | 32 | Z. |
+| `ticks` | `u32` | 40 | How many ticks it has lived, this one included. |
+| `reserved` | `u32` | 44 | Zero. |
+
+### EntityInteractCall
+
+A custom entity's `interact` callback, after the 4-byte callback bit. 56 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `entity` | `u64` | 0 | The entity's handle. |
+| `world` | `u64` | 8 | The world's handle. |
+| `player` | `u64` | 16 | The player's handle. |
+| `hand` | `u32` | 24 | 0 for the main hand, 1 for the off hand. |
+| `flags` | `u32` | 28 | Bits: 1 the point below is set, 2 sneaking. |
+| `x` | `f64` | 32 | Where the player clicked on it, from its position, X. |
+| `y` | `f64` | 40 | Where the player clicked on it, from its position, Y. |
+| `z` | `f64` | 48 | Where the player clicked on it, from its position, Z. |
+
+### EntityPhysicsCall
+
+A custom entity's `physics` callback, after the 4-byte callback bit. Not called yet. 72 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `entity` | `u64` | 0 | The entity's handle. |
+| `world` | `u64` | 8 | The world's handle. |
+| `x` | `f64` | 16 | X. |
+| `y` | `f64` | 24 | Y. |
+| `z` | `f64` | 32 | Z. |
+| `vx` | `f64` | 40 | Motion along X, in blocks per tick. |
+| `vy` | `f64` | 48 | Motion along Y, in blocks per tick. |
+| `vz` | `f64` | 56 | Motion along Z, in blocks per tick. |
+| `flags` | `u32` | 64 | Bits: 1 on ground. |
+| `reserved` | `u32` | 68 | Zero. |
+
+### EntityCollideCall
+
+A custom entity's `collide` callback, after the 4-byte callback bit. Not called yet. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `entity` | `u64` | 0 | The entity's handle. |
+| `world` | `u64` | 8 | The world's handle. |
+| `other` | `u64` | 16 | The other entity's handle. |
+| `other_kind` | `u64` | 24 | The other entity's type, its `registry_entry` handle. |
+
+### EntityHurtCall
+
+A custom entity's `hurt` callback, after the 4-byte callback bit. Not called yet. 40 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `entity` | `u64` | 0 | The entity's handle. |
+| `world` | `u64` | 8 | The world's handle. |
+| `damage_type` | `u64` | 16 | The damage type's `registry_entry` handle. |
+| `attacker` | `u64` | 24 | The attacker's handle, or 0 for none. |
+| `amount` | `f32` | 32 | The damage. |
+| `reserved` | `u32` | 36 | Zero. |
