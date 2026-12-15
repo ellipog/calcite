@@ -54,12 +54,19 @@ El inventario de un jugador tiene 41 ranuras: de 0 a 8 la barra rápida, de 9 a 
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
-| `item_make(item, count, components)` | Crea un stack a partir de un objeto, una cantidad y parches de componentes de datos, y comprueba los componentes con sus codecs. | `unsupported`. |
-| `item_component(stack, component)` | Un componente de datos de un stack, o el predeterminado del objeto si el stack no lo cambia. | `unsupported`. |
+| `item_make(item, count, components)` | Crea un stack de `count` de `item`, la entrada de registro de un objeto, con `components`: un compuesto de parches de componentes de datos, como los guarda el `components` de un stack, donde `!` antes de un ID quita ese componente, o bytes vacíos para ninguno. Devuelve el stack como NBT, tal como lo acepta `inventory_set`. El stack se comprueba como vanilla comprueba uno creado a partir del argumento de objeto de un comando: cada componente con su codec, y la cantidad de 1 al tamaño máximo de stack del objeto. | `bad_handle` para una entrada que no es un objeto. `bad_argument` para el aire, una cantidad fuera de 1 al tamaño de stack, un tipo de componente que no existe, un valor que su codec no acepta, un componente de plugin que se envía pero nunca se guarda, un stack de más de 2 MiB de NBT o un `components` que no es un compuesto. `bad_layout` si `components` no es NBT. `wrong_phase` antes de que el mundo tenga sus registros, como en `on_load`. |
+| `item_component(stack, component)` | Un componente de datos de un stack como NBT, dada la entrada de registro del tipo de componente: el valor del propio stack, o si no, el predeterminado de su objeto. Bytes vacíos cuando ninguno lo tiene, o para un stack vacío. | `bad_handle` para una entrada que no es un tipo de componente. `bad_argument` para un stack que no se lee como tal. `bad_layout` si `stack` no es NBT. `wrong_phase` antes de que el mundo tenga sus registros. |
 | `inventory_open_virtual(player, menu, title)` | Abre una pantalla de contenedor sin ningún bloque detrás y devuelve su inventario. Requiere la característica y la capacidad `virtual`. | `unsupported`. |
 
-Aún no están en el host: `item_make`, `item_component`, `inventory_open_virtual`. Devuelven `unsupported`.
+Aún no están en el host: `inventory_open_virtual`, que devuelve `unsupported`.
 
-Hasta que `item_make` funcione, crea tú mismo el NBT de un stack con `std.nbt`, como hace el ejemplo de [Jugadores](players.md).
+```calx
+let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
+let damage = try ctx.id_resolve(REGISTRY_DATA_COMPONENT_TYPE, "minecraft:damage")
+var patch = List<u8>()
+encode_any(parse_snbt("\{'minecraft:damage': 5, 'minecraft:custom_name': 'Edge'\}")!, mut patch)
+let edge = try ctx.item_make(sword, 1, patch)
+let worn = try ctx.item_component(edge, damage)    // 5, as NBT
+```
 
 Referencia (en inglés): [inventario](../../../../../docs/plugins/api/inventory.md).
