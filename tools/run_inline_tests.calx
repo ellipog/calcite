@@ -15,112 +15,49 @@ import std.fs.{glob, read_text}
 import std.io.{flush}
 import std.process.{Command, exit}
 import std.time.{Instant}
+import tools.ci_suite_groups.{strip_strings_and_comments}
 import tools.repo.{die, find_calx, root}
 
 /// Tests that run alone in debug, by file. Remove an entry once CLX-716 is fixed.
 const ALONE: [(str, str); 1] = [("src/server/network.calx", "worker_panic_on_wake")]
 
-/// Where `line`, outside any string, opens a raw block string, the line that closes it: `"`
-/// and as many `#`s as opened it. A raw string is a block only where its `#"` ends the line.
-fn raw_block_closer(line: String) -> String? {
-    let b = line.trim_end().to_bytes()
-    let n = b.len()
-    // What the scan is inside: b's' an ordinary string, b'c' code in a string's `{}`.
-    var stack = List<u8>()
-    var i = 0usize
-    while i < n {
-        let c = b[i]
-        if not stack.is_empty() and stack[stack.len() - 1] == b's' {
-            if c == b'\\' {
-                i += 2
-            } else {
-                if c == b'"' { _ = stack.pop() }
-                if c == b'{' { stack.push(b'c') }
-                i += 1
-            }
-            continue
-        }
-        if c == b'/' and i + 1 < n and b[i + 1] == b'/' { return none }
-        if c == b'"' {
-            stack.push(b's')
-            i += 1
-            continue
-        }
-        if c == b'{' and not stack.is_empty() {
-            stack.push(b'c')
-            i += 1
-            continue
-        }
-        if c == b'}' and not stack.is_empty() {
-            _ = stack.pop()
-            i += 1
-            continue
-        }
-        // A byte literal, such as b'"'.
-        if c == b'b' and i + 1 < n and b[i + 1] == b'\'' {
-            i += 2
-            while i < n and b[i] != b'\'' {
-                if b[i] == b'\\' { i += 1 }
-                i += 1
-            }
-            i += 1
-            continue
-        }
-        if c == b'#' {
-            var hashes = 0usize
-            while i + hashes < n and b[i + hashes] == b'#' { hashes += 1 }
-            if i + hashes < n and b[i + hashes] == b'"' {
-                var closer = String("\"")
-                for _ in 0..hashes { closer.push_str("#") }
-                let start = i + hashes + 1
-                if start == n { return some(closer) }
-                // One on a single line ends at its closer, so skip to just past it.
-                let rest = line[start..]
-                i = n
-                if let at = rest.find(closer.copy()) { i = start + at + closer.len() }
-                continue
-            }
-            i += hashes
-            continue
-        }
-        i += 1
+/// How many more `(` than `)` `word` has.
+fn paren_balance(word: String) -> i64 {
+    var balance = 0i64
+    for c in word.to_bytes() {
+        if c == b'(' { balance += 1 }
+        if c == b')' { balance -= 1 }
     }
-    return none
+    return balance
 }
 
-/// The names of the `@test` functions in `text`, in order. Only an annotation at the start of a
-/// line counts: one in a comment or an ordinary string doesn't start a line, and a raw block
-/// string's lines are skipped.
+/// The names of the `@test` functions in `text`, in order. Comments and strings, raw block
+/// strings among them, are stripped first, so only a real annotation counts: `@test`, then any
+/// other annotations, an optional `pub`, `fn` and the name.
 fn test_names(text: String) -> List<String> {
     var names = List<String>()
     var marked = false
-    var closer: String? = none
-    for raw in text.lines() {
-        let line = raw.trim_end()
-        if closer != none {
-            if some(line.trim()) == closer { closer = none }
-            continue
-        }
-        var rest = line.copy()
-        if line == "@test" {
+    var after_fn = false
+    // Open parentheses in the annotations after `@test`, whose arguments are skipped.
+    var depth = 0i64
+    for word in strip_strings_and_comments(text).split_whitespace() {
+        if after_fn {
+            let end = (word.find("(") ?? word.len()).min(word.find("<") ?? word.len())
+            names.push(word[..end].copy())
+            marked = false
+            after_fn = false
+        } else if marked and depth > 0 {
+            depth += paren_balance(word.copy())
+        } else if word == "@test" or word.starts_with("@test(") {
             marked = true
-            continue
+            depth = paren_balance(word.copy())
+        } else if marked and word.starts_with("@") {
+            depth = paren_balance(word.copy())
+        } else if marked and word == "fn" {
+            after_fn = true
+        } else if marked and word != "pub" {
+            marked = false
         }
-        if line.starts_with("@test ") {
-            marked = true
-            rest = line["@test ".len()..].trim()
-        }
-        if marked {
-            if rest.starts_with("fn ") {
-                let after = rest["fn ".len()..]
-                let end = (after.find("(") ?? after.len()).min(after.find("<") ?? after.len())
-                names.push(after[..end].trim())
-                marked = false
-            } else if not rest.trim().is_empty() and not rest.trim().starts_with("//") {
-                marked = false
-            }
-        }
-        closer = raw_block_closer(line)
     }
     return names
 }
@@ -147,7 +84,9 @@ fn run(calx: String, file: String, release: bool, names: List<String>, expected:
     args.push(file.copy())
     for n in names { args.push(n.copy()) }
     let began = unsafe { Instant.now() }
-    let out = match Command.new(calx).args(args).dir(root()).output() {
+    // A forced colour tally has no "passed," to count.
+    let command = Command.new(calx).args(args).dir(root()).env_remove(String("FORCE_COLOR")).env_remove(String("CLICOLOR_FORCE")).env(String("NO_COLOR"), String("1"))
+    let out = match command.output() {
         ok(o) => o,
         err(e) => die("run_inline_tests: starting calx test {file}: {e}"),
     }
@@ -198,18 +137,27 @@ pub fn main() {
             if not run(calx.copy(), file.copy(), args.release, [], all.len()) { failed += 1 }
             continue
         }
+        // `calx test` runs every test whose name holds one given, so a name given must pick out
+        // only the tests meant for its run.
+        for a in alone {
+            if not all.contains(a) {
+                println("FAIL {file}: {a} runs alone, but {file} has no test of that name")
+                failed += 1
+            }
+            for n in all {
+                if n != a and (n.contains(a) or a.contains(n)) {
+                    die("run_inline_tests: {a} runs alone, and its name and {n}'s hold one another")
+                }
+            }
+        }
         var rest = List<String>()
         for n in all {
-            if alone.contains(n) { continue }
-            // `calx test` runs every test whose name holds one given, so no name given may be
-            // part of a test meant to run alone.
-            for a in alone {
-                if a.contains(n) { die("run_inline_tests: {n} is part of {a}'s name, so it would run {a} batched") }
-            }
-            rest.push(n.copy())
+            if not alone.contains(n) { rest.push(n.copy()) }
         }
-        if not run(calx.copy(), file.copy(), false, rest.copy(), rest.len()) { failed += 1 }
-        // Each must run exactly one test, so a name that's gone or misspelled fails here.
+        if not rest.is_empty() {
+            if not run(calx.copy(), file.copy(), false, rest.copy(), rest.len()) { failed += 1 }
+        }
+        // Each must run exactly one test, so a name that's gone or misspelled fails here too.
         for a in alone {
             if not run(calx.copy(), file.copy(), false, [a.copy()], 1) { failed += 1 }
         }
@@ -227,32 +175,42 @@ fn finds_test_names() {
 }
 
 @test
+fn finds_any_layout_of_a_test() {
+    // Public, indented, a tab after `fn`, a space before the parenthesis, and another annotation
+    // with arguments in between.
+    let text = String("@test pub fn alpha() \{\}\n    @test\n    fn beta() \{\}\n@test\nfn\tgamma() \{\}\n@test fn delta () \{\}\n@test\n@inline(always, \"x y\")\npub fn epsilon() \{\}\n@test(x)\nfn zeta() \{\}\n")
+    assert(test_names(text) == [String("alpha"), String("beta"), String("gamma"), String("delta"), String("epsilon"), String("zeta")])
+}
+
+@test
 fn skips_tests_in_comments_and_strings() {
-    // A comment, an ordinary string, a single-line raw string, a raw block string whose lines
-    // start at the margin, and a byte literal that looks like a quote before a real test.
+    // A comment, an ordinary string, a single-line raw string, raw block strings whose lines start
+    // at the margin, one closed with text after its delimiter, and a byte literal that looks like
+    // a quote, before real tests; and an annotation on something other than a function.
     let text = String(###"
         // @test
         // fn in_comment() {}
+        /* @test fn in_block_comment() {} */
         const A: str = "@test fn in_string() {}"
         const B: str = #"@test fn in_raw() {}"#
         const C: str = ##"
         @test
         fn in_block() {}
         "##
-        const D: u8 = b'"'
+        let d = f(#"
+        @test
+        fn in_call() {}
+        "#)
+        const E: u8 = b'"'
         @test
         fn real() {}
+        @test
+        const F: u8 = 1
+        fn not_a_test() {}
+        @test
+        pub fn also_real() {}
         "###)
-    assert(test_names(text) == [String("real")])
-}
-
-@test
-fn opens_raw_blocks_only_at_the_end_of_a_line() {
-    assert(raw_block_closer(##"    let s = #""##) == some(String("\"#")))
-    assert(raw_block_closer(##"    let s = ###""##) == some(String("\"###")))
-    assert(raw_block_closer(##"    let s = #"one line"#"##) == none)
-    assert(raw_block_closer(##"    let s = "a #""##) == none)
-    assert(raw_block_closer(##"    let s = 1 // #""##) == none)
+    assert(test_names(text) == [String("real"), String("also_real")])
 }
 
 @test
