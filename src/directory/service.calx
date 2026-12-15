@@ -5,8 +5,14 @@
 /// One thread runs the loop. It answers what it can at once and parks the rest until what it
 /// waits for comes back: the provider's answers to a sign-in, the CI key set, the store, or an
 /// upload's inspection. The store has a thread of its own, since its calls read files and the
-/// remote blob store. Each inspection runs on a thread of its own, as many at once as the limits
-/// allow. Nothing waits in a queue: what's over a limit is refused, with when to try again.
+/// remote blob store. Each inspection, and each listing image taken in, runs on a thread of its
+/// own, as many at once as the limits allow. Nothing waits in a queue: what's over a limit is
+/// refused, with when to try again.
+///
+/// With a `[media]` table, listing images are served by a second listener on a thread of its own
+/// (`directory.media_host`), at an origin apart from the directory's, so an image can never run
+/// as the directory's page. It asks the store's thread for each image and streams the file, and
+/// answers 503 once 32 requests wait.
 ///
 /// The store's thread holds the online key, loaded at start against the key list the service
 /// serves. It signs every published entry with it again, then the first index, and a new index
@@ -20,36 +26,44 @@
 /// who sent it, and has no cap on connections. The proxy should:
 ///
 /// - refuse a body over `upload_bytes` on `POST /api/v1/uploads` and `POST /api/v1/ci/uploads`,
-///   and over 16 KiB on every other route;
+///   over 8 MiB on `POST /api/v1/ids/<id>/media`, and over 16 KiB on every other route;
 /// - cap the connections it keeps open to the service so that one upload limit for each fits in
 ///   the service's memory: 16 at the default 128 MiB need 2 GiB;
 /// - time out clients that send slowly, and limit the connections and requests from one
 ///   address, to `GET /api/v1/sign-in` and `/blobs/` above all, since those need no account;
-/// - cache `/blobs/`, whose answers never change.
+/// - cache `/blobs/`, whose answers never change;
+/// - serve the media host at its own host name, take no body there, and cache `/media/` as its
+///   answers say: a year for an image, a minute for a 404, and never a `/preview/` address. A
+///   takedown or revoke doesn't reach an image a cache keeps: purge its `/media/` address.
 ///
 /// Run it with the settings file: `calx src/directory/service.calx directory.toml`.
 module directory.service
 
 import directory.blob_cache.{CachedBlobs}
-import directory.blobs.{DiskBlobs}
+import directory.blobs.{DiskBlobs, MediaCopy}
 import directory.ci_gate.{KEY_SET_BYTES_MAX, KeyRing, KeyStep, key_set, trigger_ok}
 import directory.ci_token.{CiKeys, CiToken, CiTokenProblem, official, verify_ci_token}
 import directory.limits.{Inspections}
+import directory.media.{Intake, MediaKind, MediaLimits, MediaRefusal, alt_text, take_image}
+import directory.media_host.{ImageRequest, ImageRoute, WAITING_MAX, busy as image_busy, image_bytes, image_headers, image_route, not_found as image_not_found, wrong_method as image_wrong_method}
 import directory.online_key.{OnlineKey}
 import directory.public_blobs.{PublicBlobs}
 import directory.remote_blobs.{Credentials, RemoteBlobs}
-import directory.routes.{FORM_TOKEN_HEADER, Route, SESSION_COOKIE, SIGN_IN_COOKIE, answer, bearer, blob, blob_head, body_json, decision_in, document, forced_in, handovers_json, listed_json, locale_of, over_limit, owner_in, page_of, path_of, refusal, refused_upload, repositories_in, review_json, route, same_site, too_busy, wrapped}
+import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, answer, bearer, blob, blob_head, body_json, decision_in, details_json, document, event_in, forced_in, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, order_in, over_limit, owner_in, page_of, path_of, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, too_busy, upload_json, wrapped}
 import directory.sessions.{SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, cookie, set_cookie}
-import directory.settings.{Account, Backend, CiSettings, Settings, read_credentials, read_settings}
+import directory.settings.{Account, Backend, CiSettings, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
 import directory.sign_in.{SignIn, account_of_user, token_of, unanswered}
+import directory.webhooks.{ANSWER_MAX, CONNECT_TIMEOUT_MS, EventKind, LIST_MAX, SEND_TIMEOUT_MS, Saved, WebhookDb, delivery_json, event_json, hook_json, project_data, review_data, revoked_data}
+import plugin.directory_featured.{Shelf, ShelfProblem, shelves_of}
 import plugin.directory_handover.{ForcedReason, Owner}
 import plugin.directory_inspect.{Inspection, inspect_upload}
 import plugin.directory_review.{Decision, Review}
-import plugin.directory_store.{CiSource, DirectoryStore, HandoverRecord, LISTINGS_MAX, Listed, PAGE_MAX, Staged, StoreError}
+import plugin.directory_store.{CiSource, DECIDED_MAX, DirectoryStore, FEEDBACK_MAX, HandoverRecord, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Staged, StoreError, feedback_problem}
 import plugin.escape.{escaped}
-import server.i18n.{Locale, directory_admins_only, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_listening, directory_log_ci_keys, directory_log_error, directory_log_sign_in, directory_not_found, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_unchanged, directory_wrong_method}
-import std.crypto.{compare_digest}
+import server.i18n.{Locale, directory_admins_only, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_keys, directory_log_error, directory_log_sign_in, directory_media_blocked, directory_media_full, directory_media_off, directory_media_owner, directory_not_found, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_unchanged, directory_wrong_method}
+import std.bytes.{hex}
+import std.crypto.{compare_digest, random_bytes}
 import std.env.{args}
 import std.fs.{read}
 import std.http
@@ -60,6 +74,7 @@ import std.json.{Json}
 import std.net.{Waker}
 import std.process.{exit}
 import std.signal.{handle, pending}
+import std.sqlite.{SqliteError}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Timestamp}
 import std.url.{form_decode}
@@ -84,6 +99,8 @@ const SIGN_IN_CALLS_MAX: usize = 32
 const PUBLIC_WAITING_MAX: usize = 32
 // How many reviews or listings a page gives unless it asks for another number.
 const PAGE_SIZE: usize = 100
+// The most webhook attempts on their way at once.
+const SENDS_MAX: usize = 8
 
 fn unix_now() -> i64 {
     return unsafe { Timestamp.now() }.unix_ms / 1000
@@ -100,9 +117,12 @@ enum StoreAsk {
     Stage(u64, Inspection, List<u8>, Owner, CiSource?, i64, Locale)
     // The review of this digest, for the publisher who uploaded it.
     UploadState(u64, String, Owner)
+    // The admins' queue, and the reviews decided last.
     Pending(u64, String?, usize)
-    // An admin's decision on the review of this digest, and whether it confirms a port official.
-    Decide(u64, String, Decision, bool, Owner, i64)
+    Decisions(u64)
+    // An admin's decision on the review of this digest, whether it confirms a port official, and
+    // its feedback.
+    Decide(u64, String, Decision, bool, String, Owner, i64)
     Publish(u64, String, i64)
     Revoke(u64, String, Owner, i64)
     // A hand-over of the plugin ID offered by its owner to another publisher, taken by the one
@@ -114,37 +134,70 @@ enum StoreAsk {
     CiRepositories(u64, String, Owner, List<i64>)
     Listings(u64, String?, usize)
     Listing(u64, String)
+    // The featured shelves, and new ones on an admin's say.
+    Featured(u64)
+    SetFeatured(u64, List<Shelf>, Owner, i64)
     // The plugin ID's hand-over records.
     Handovers(u64, String)
+    // An image taken in for the plugin ID as its icon or for its gallery, with its alt text,
+    // from this publisher, the most gallery images an ID has, and the image's preview token.
+    StageMedia(u64, String, MediaKind, Intake, String, Owner, usize, String, i64)
+    // The plugin ID's images, for its owner; its gallery put in an order, or an image of it
+    // removed, by its owner.
+    MediaOf(u64, String, Owner)
+    Arrange(u64, String, Owner, List<String>)
+    RemoveMedia(u64, String, String, Owner)
+    PendingMedia(u64, String?, usize)
+    // An admin's decision on the plugin ID's pending image of this digest, approving it or not,
+    // with a reason.
+    DecideMedia(u64, String, String, bool, String?, Owner, i64)
+    // An admin's takedown of the image of this digest, for this reason.
+    Takedown(u64, String, String, Owner, i64)
+    // An image the media host was asked for.
+    Image(u64, ImageRequest)
     // A new index, the one served being halfway to its end.
     Sign(i64)
     Stop
 }
 
-// What the store thread answers, each with the ticket it was asked with but `Index` and
-// `Unsigned`.
+// What the store thread answers, each with the ticket it was asked with but `Index`, `Unsigned`
+// and `Event`.
 enum StoreAnswer {
     // The blob's bytes, or its size, or none when nothing is published under its digest.
     Blob(u64, List<u8>?)
     Size(u64, i64?)
     Staged(u64, Staged)
-    // The review asked for, or none when there's none the asker may see.
-    Review(u64, Review?)
-    Reviews(u64, List<Review>)
+    // The review asked for, or none when there's none the asker may see, with the feedback its
+    // decision came with.
+    Review(u64, Review?, String?)
+    Details(u64, List<ReviewDetails>)
     // Whether the call changed anything, or none when nothing has the digest it named.
     Changed(u64, bool?)
     // A publish or revoke of this digest changed the store, and the index that lists it couldn't
     // be signed.
     Unserved(u64, String)
     Listed(u64, List<Listed>)
+    // The featured shelves' text, or none before an admin sets any; and whether new ones were
+    // set, or why not.
+    Featured(u64, String?)
+    Shelved(u64, ShelfProblem?)
     // The plugin ID's hand-over records, or none when no one owns it.
     Handovers(u64, List<HandoverRecord>?)
     // A new index: its text, and when it was issued and expires.
     Index(String, i64, i64)
     // Signing an index failed: why, in English, for the operator's log.
     Unsigned(String)
+    // Something the webhooks are sent happened: sent before the answer to the ask that did it.
+    Event(EventKind, Json)
     // The store failed: why, in English, for the operator's log.
     Failed(u64, String)
+    MediaStaged(u64, MediaStaged)
+    // The images asked for, or none when the asker doesn't own the plugin ID.
+    Media(u64, List<MediaRow>?)
+    // For the media host: where the image asked for is, or none when it isn't served, or why
+    // the store couldn't say, in English.
+    Image(u64, MediaCopy?)
+    ImageFailed(u64, String)
 }
 
 impl StoreAnswer {
@@ -154,14 +207,29 @@ impl StoreAnswer {
             StoreAnswer.Blob(t, _) => t,
             StoreAnswer.Size(t, _) => t,
             StoreAnswer.Staged(t, _) => t,
-            StoreAnswer.Review(t, _) => t,
-            StoreAnswer.Reviews(t, _) => t,
+            StoreAnswer.Review(t, _, _) => t,
+            StoreAnswer.Details(t, _) => t,
             StoreAnswer.Changed(t, _) => t,
             StoreAnswer.Unserved(t, _) => t,
             StoreAnswer.Listed(t, _) => t,
+            StoreAnswer.Featured(t, _) => t,
+            StoreAnswer.Shelved(t, _) => t,
             StoreAnswer.Handovers(t, _) => t,
             StoreAnswer.Failed(t, _) => t,
+            StoreAnswer.MediaStaged(t, _) => t,
+            StoreAnswer.Media(t, _) => t,
+            StoreAnswer.Image(t, _) => t,
+            StoreAnswer.ImageFailed(t, _) => t,
             _ => 0,
+        }
+    }
+
+    // Whether it's for the media host.
+    fn for_images(self) -> bool {
+        return match self {
+            StoreAnswer.Image(_, _) => true,
+            StoreAnswer.ImageFailed(_, _) => true,
+            _ => false,
         }
     }
 
@@ -185,6 +253,11 @@ struct StoreTask {
     // None once the store is open, or why it can't be.
     opened: Sender<String?>
     waker: Waker
+    // Where the answers for the media host go, how to wake it, and the most bytes an image
+    // served has.
+    images: Sender<StoreAnswer>
+    image_waker: Waker?
+    image_max: u64
 }
 
 impl Task for StoreTask {
@@ -193,6 +266,7 @@ impl Task for StoreTask {
         var opened = self.opened
         var answers = self.answers
         var asks = self.asks
+        var images = self.images
         let store = match open_store(self.root.copy(), self.blobs.copy()) {
             ok(s) => s,
             err(why) => {
@@ -208,11 +282,19 @@ impl Task for StoreTask {
             if let StoreAsk.Stop = ask {
                 break
             }
-            var out = answered(store, self.signer, self.lifetime, ask, mut resigned)
+            var out = answered(store, self.signer, self.lifetime, self.image_max, ask, mut resigned)
             while not out.is_empty() {
-                answers.send(out.remove(0))
+                let a = out.remove(0)
+                if a.for_images() {
+                    images.send(a)
+                    if let w = self.image_waker {
+                        w.wake()
+                    }
+                } else {
+                    answers.send(a)
+                    self.waker.wake()
+                }
             }
-            self.waker.wake()
         }
         if let err(e) = store.close() {
             answers.send(StoreAnswer.Failed(0, store_problem(e)))
@@ -250,7 +332,7 @@ fn signed_index(store: DirectoryStore, signer: OnlineKey, now: i64, lifetime: i6
 
 // What the store answers `ask`, which isn't `Stop`: after a publish or revoke that changed what
 // the index lists, a new index first, so the loop serves it before it answers.
-fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own StoreAsk, resigned: mut bool) -> List<StoreAnswer> {
+fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: u64, ask: own StoreAsk, resigned: mut bool) -> List<StoreAnswer> {
     return match ask {
         StoreAsk.Download(t, digest) => match store.download(digest) {
             ok(some(d)) => [StoreAnswer.Blob(t, some(d.bytes))],
@@ -261,55 +343,107 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own St
             ok(size) => [StoreAnswer.Size(t, size)],
             err(e) => [failed(t, e)],
         },
-        StoreAsk.Stage(t, inspection, bytes, uploader, ci, now, loc) => match store.stage(inspection, bytes, uploader, ci, now, loc) {
-            ok(s) => [StoreAnswer.Staged(t, s)],
-            err(e) => [failed(t, e)],
+        StoreAsk.Stage(t, inspection, bytes, uploader, ci, now, loc) => {
+            let digest = inspection.sha256.copy()
+            let before = match store.details(digest.copy()) {
+                ok(d) => d,
+                err(e) => return [failed(t, e)],
+            }
+            match store.stage(inspection, bytes, uploader, ci, now, loc) {
+                ok(s) => staged_answers(store, t, s, digest, before),
+                err(e) => [failed(t, e)],
+            }
         },
-        StoreAsk.UploadState(t, digest, asker) => match store.upload_state(digest, asker) {
-            ok(r) => [StoreAnswer.Review(t, r)],
-            err(e) => [failed(t, e)],
-        },
-        StoreAsk.Pending(t, after, limit) => match store.pending(after, limit) {
-            ok(list) => [StoreAnswer.Reviews(t, list)],
-            err(e) => [failed(t, e)],
-        },
-        StoreAsk.Decide(t, digest, decision, confirms, admin, now) => match store.review(digest) {
-            ok(some(key)) => match store.decide(key, decision, confirms, admin, now) {
-                ok(b) => [StoreAnswer.Changed(t, some(b))],
+        StoreAsk.UploadState(t, digest, asker) => match store.upload_state(digest.copy(), asker) {
+            ok(some(r)) => match store.details(digest) {
+                ok(d) => [StoreAnswer.Review(t, some(r), if let x = d { x.feedback.copy() } else { none })],
                 err(e) => [failed(t, e)],
             },
-            ok(none) => [StoreAnswer.Changed(t, none)],
+            ok(none) => [StoreAnswer.Review(t, none, none)],
             err(e) => [failed(t, e)],
+        },
+        StoreAsk.Pending(t, after, limit) => match store.queue(after, limit) {
+            ok(list) => [StoreAnswer.Details(t, list)],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.Decisions(t) => match store.decided(DECIDED_MAX) {
+            ok(list) => [StoreAnswer.Details(t, list)],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.Decide(t, digest, decision, confirms, feedback, admin, now) => {
+            let d = match store.details(digest) {
+                ok(some(d)) => d,
+                ok(none) => return [StoreAnswer.Changed(t, none)],
+                err(e) => return [failed(t, e)],
+            }
+            // An ID's first approval makes its owner.
+            let owned = match store.owner(d.review.id.copy()) {
+                ok(o) => o != none,
+                err(e) => return [failed(t, e)],
+            }
+            match store.decide_with_feedback(d.review.copy(), decision, confirms, feedback, admin, now) {
+                ok(true) => decided_answers(t, d, decision, owned),
+                ok(false) => [StoreAnswer.Changed(t, some(false))],
+                err(e) => [failed(t, e)],
+            }
         },
         // A publish changes what the index lists unless the release is listed already, as when
         // the publish is a retry; a revoke only when it was listed. One that failed may have
         // changed the store first, so a new index follows it too.
-        StoreAsk.Publish(t, digest, now) => match store.published_size(digest.copy()) {
-            ok(was) => match store.publish(digest.copy(), signer, now) {
-                ok(true) => changed(store, signer, lifetime, t, digest, now, was == none, mut resigned),
-                ok(false) => [StoreAnswer.Changed(t, some(false))],
-                err(e) => [next_index(store, signer, now, lifetime, mut resigned), failed(t, e)],
-            },
-            err(e) => [failed(t, e)],
+        StoreAsk.Publish(t, digest, now) => {
+            let event = match release_event(store, digest.copy()) {
+                ok(e) => e,
+                err(e) => return [failed(t, e)],
+            }
+            match store.published_size(digest.copy()) {
+                ok(was) => match store.publish(digest.copy(), signer, now) {
+                    ok(true) => changed(store, signer, lifetime, t, digest, now, was == none, event, mut resigned),
+                    ok(false) => [StoreAnswer.Changed(t, some(false))],
+                    err(e) => [next_index(store, signer, now, lifetime, mut resigned), failed(t, e)],
+                },
+                err(e) => [failed(t, e)],
+            }
         },
-        StoreAsk.Revoke(t, digest, admin, now) => match store.published_size(digest.copy()) {
-            ok(was) => match store.revoke(digest.copy(), admin, now) {
-                ok(true) => changed(store, signer, lifetime, t, digest, now, was != none, mut resigned),
-                ok(false) => [StoreAnswer.Changed(t, some(false))],
-                err(e) => [next_index(store, signer, now, lifetime, mut resigned), failed(t, e)],
-            },
-            err(e) => [failed(t, e)],
+        StoreAsk.Revoke(t, digest, admin, now) => {
+            let event = match revoke_event(store, digest.copy()) {
+                ok(e) => e,
+                err(e) => return [failed(t, e)],
+            }
+            match store.published_size(digest.copy()) {
+                ok(was) => match store.revoke(digest.copy(), admin, now) {
+                    ok(true) => changed(store, signer, lifetime, t, digest, now, was != none, event, mut resigned),
+                    ok(false) => [StoreAnswer.Changed(t, some(false))],
+                    err(e) => [next_index(store, signer, now, lifetime, mut resigned), failed(t, e)],
+                },
+                err(e) => [failed(t, e)],
+            }
         },
         StoreAsk.Offer(t, id, from, to, now) => match store.offer_handover(id, from, to, now) {
             ok(b) => [StoreAnswer.Changed(t, some(b))],
             err(e) => [failed(t, e)],
         },
-        StoreAsk.Accept(t, id, to, now) => match store.accept_handover(id, to, signer, now) {
-            ok(b) => [StoreAnswer.Changed(t, some(b))],
+        StoreAsk.Accept(t, id, to, now) => {
+            let event = StoreAnswer.Event(EventKind.ProjectUpdated, project_data(id.copy(), to.copy(), some("owner")))
+            match store.accept_handover(id, to, signer, now) {
+                ok(true) => changed_with(t, List<StoreAnswer>(), some(event)),
+                ok(false) => [StoreAnswer.Changed(t, some(false))],
+                err(e) => [failed(t, e)],
+            }
+        },
+        StoreAsk.Force(t, id, to, reason, admin, now) => {
+            let event = StoreAnswer.Event(EventKind.ProjectUpdated, project_data(id.copy(), to.copy(), some("owner")))
+            match store.force_handover(id, to, reason, admin, signer, now) {
+                ok(true) => changed_with(t, List<StoreAnswer>(), some(event)),
+                ok(false) => [StoreAnswer.Changed(t, some(false))],
+                err(e) => [failed(t, e)],
+            }
+        },
+        StoreAsk.Featured(t) => match store.featured() {
+            ok(text) => [StoreAnswer.Featured(t, text)],
             err(e) => [failed(t, e)],
         },
-        StoreAsk.Force(t, id, to, reason, admin, now) => match store.force_handover(id, to, reason, admin, signer, now) {
-            ok(b) => [StoreAnswer.Changed(t, some(b))],
+        StoreAsk.SetFeatured(t, shelves, admin, now) => match store.set_featured(shelves, admin, now) {
+            ok(problem) => [StoreAnswer.Shelved(t, problem)],
             err(e) => [failed(t, e)],
         },
         StoreAsk.CiRepositories(t, id, owner, repositories) => match store.set_ci_repositories(id, owner, repositories) {
@@ -328,27 +462,152 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own St
             ok(records) => [StoreAnswer.Handovers(t, records)],
             err(e) => [failed(t, e)],
         },
+        StoreAsk.StageMedia(t, id, what, intake, alt, uploader, gallery_max, token, now) => match store.stage_media(id, what, intake, alt, uploader, gallery_max, token, now) {
+            ok(s) => [StoreAnswer.MediaStaged(t, s)],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.MediaOf(t, id, owner) => match store.media_of(id, owner) {
+            ok(rows) => [StoreAnswer.Media(t, rows)],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.Arrange(t, id, owner, order) => match store.arrange_media(id, owner, order) {
+            ok(b) => [StoreAnswer.Changed(t, some(b))],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.RemoveMedia(t, id, digest, owner) => match store.remove_media(id, digest, owner) {
+            ok(b) => [StoreAnswer.Changed(t, some(b))],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.PendingMedia(t, after, limit) => match store.pending_media(after, limit) {
+            ok(rows) => [StoreAnswer.Media(t, some(rows))],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.DecideMedia(t, id, digest, approve, reason, admin, now) => match store.decide_media(id, digest, approve, reason, admin, now) {
+            ok(b) => [StoreAnswer.Changed(t, some(b))],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.Takedown(t, digest, reason, admin, now) => match store.takedown_media(digest, reason, admin, now) {
+            ok(b) => [StoreAnswer.Changed(t, some(b))],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.Image(t, asked) => [image_found(store, t, asked, image_max)],
         StoreAsk.Sign(now) => [next_index(store, signer, now, lifetime, mut resigned)],
         StoreAsk.Stop => List<StoreAnswer>(),
     }
 }
 
 // The answers to the publish or revoke with ticket `t` that changed the release `digest`: when
-// that changes what the index lists, a new index first, and `Unserved` in place of `Changed`
-// when it couldn't be signed.
-fn changed(store: DirectoryStore, signer: OnlineKey, lifetime: i64, t: u64, digest: String, now: i64, lists: bool, resigned: mut bool) -> List<StoreAnswer> {
+// that changes what the index lists, a new index first, then `event` when there's one, and
+// `Unserved` in place of `Changed` when the index couldn't be signed.
+fn changed(store: DirectoryStore, signer: OnlineKey, lifetime: i64, t: u64, digest: String, now: i64, lists: bool, event: own StoreAnswer?, resigned: mut bool) -> List<StoreAnswer> {
     if not lists {
-        return [StoreAnswer.Changed(t, some(true))]
+        return changed_with(t, List<StoreAnswer>(), event)
     }
     let index = next_index(store, signer, now, lifetime, mut resigned)
     if index.unsigned() {
-        return [index, StoreAnswer.Unserved(t, digest.copy())]
+        var out: List<StoreAnswer> = [index]
+        if let e = event {
+            out.push(e)
+        }
+        out.push(StoreAnswer.Unserved(t, digest.copy()))
+        return out
     }
-    return [index, StoreAnswer.Changed(t, some(true))]
+    return changed_with(t, [index].to_list(), event)
 }
 
 fn failed(t: u64, e: StoreError) -> StoreAnswer {
     return StoreAnswer.Failed(t, store_problem(e))
+}
+
+// The events below are found from what the catalog held before the change, so a change that
+// was made always has its event. Each comes before the answer it goes with.
+
+// `first`, then `event` when there's one, then that ask `t` changed something.
+fn changed_with(t: u64, first: own List<StoreAnswer>, event: own StoreAnswer?) -> List<StoreAnswer> {
+    var out = first
+    if let e = event {
+        out.push(e)
+    }
+    out.push(StoreAnswer.Changed(t, some(true)))
+    return out
+}
+
+// The answers to the staging of `digest`, which `before` describes as it was: an upload waiting
+// for an admin is news to them when nothing had its bytes, or they were staged for another
+// publisher, whose review it now is.
+fn staged_answers(store: DirectoryStore, t: u64, s: own Staged, digest: String, before: ReviewDetails?) -> List<StoreAnswer> {
+    var out: List<StoreAnswer> = []
+    if let Staged.Accepted(r) = s.copy() {
+        if r.decision == Decision.Pending {
+            match store.details(digest) {
+                ok(some(now)) => {
+                    let fresh = if let b = before { b.publisher != now.publisher } else { true }
+                    if fresh {
+                        out.push(StoreAnswer.Event(EventKind.ReviewRequested, review_data(now.review.copy(), now.publisher.copy())))
+                    }
+                },
+                ok(none) => {},
+                // It's staged: the uploader hears so, and the operator why admins didn't.
+                err(e) => out.push(failed(0, e)),
+            }
+        }
+    }
+    out.push(StoreAnswer.Staged(t, s))
+    return out
+}
+
+// The answers to a decision `d` was before it was made, when it changed something: approved
+// or rejected, and for an ID with no owner before, which the approval made its publisher, a
+// new project.
+fn decided_answers(t: u64, d: ReviewDetails, decision: Decision, owned: bool) -> List<StoreAnswer> {
+    var out: List<StoreAnswer> = []
+    let data = review_data(d.review.copy(), d.publisher.copy())
+    if decision == Decision.Rejected {
+        out.push(StoreAnswer.Event(EventKind.ReviewRejected, data))
+    } else {
+        out.push(StoreAnswer.Event(EventKind.ReviewApproved, data))
+        if not owned {
+            out.push(StoreAnswer.Event(EventKind.ProjectCreated, project_data(d.review.id.copy(), d.publisher.copy(), none)))
+        }
+    }
+    out.push(StoreAnswer.Changed(t, some(true)))
+    return out
+}
+
+// The event a publish of `digest` makes if it changes anything: none when it's published
+// already, a new release for an ID with none published before, else an update.
+fn release_event(store: DirectoryStore, digest: String) -> StoreAnswer? ! StoreError {
+    let d = try store.details(digest) else return none
+    if d.published_at != none {
+        return none
+    }
+    let earlier = try store.published_count(d.review.id.copy())
+    let kind = if earlier == 0 { EventKind.ReleaseCreated } else { EventKind.ReleaseUpdated }
+    return some(StoreAnswer.Event(kind, review_data(d.review.copy(), d.publisher.copy())))
+}
+
+// The event a revoke of `digest` makes if it changes anything: its project is updated.
+fn revoke_event(store: DirectoryStore, digest: String) -> StoreAnswer? ! StoreError {
+    let d = try store.details(digest) else return none
+    let owned = try store.owner(d.review.id.copy())
+    let owner = owned ?? d.publisher.copy()
+    return some(StoreAnswer.Event(EventKind.ProjectUpdated, revoked_data(d.review.id.copy(), owner, d.review.version.copy())))
+}
+
+// Where the image the media host was asked for with ticket `t` is: an approved one shown on a
+// published listing, or a pending one by its preview token.
+fn image_found(store: DirectoryStore, t: u64, asked: own ImageRequest, image_max: u64) -> StoreAnswer {
+    return match asked {
+        ImageRequest.Public(digest, ty) => match store.public_media(digest, ty, image_max) {
+            ok(copy) => StoreAnswer.Image(t, copy),
+            err(e) => StoreAnswer.ImageFailed(t, store_problem(e)),
+        },
+        ImageRequest.Preview(token, digest, ty) => match store.preview_media(token, digest, ty) {
+            ok(some(path)) => StoreAnswer.Image(t, some(MediaCopy.File(path))),
+            ok(none) => StoreAnswer.Image(t, none),
+            err(e) => StoreAnswer.ImageFailed(t, store_problem(e)),
+        },
+    }
 }
 
 // The store under `root`, with its public blobs where the settings put them.
@@ -421,6 +680,173 @@ impl Task for InspectTask {
     }
 }
 
+// An image upload's intake, from its thread.
+enum Taken {
+    Good(u64, Intake)
+    Bad(u64, MediaRefusal)
+}
+
+struct MediaTask {
+    ticket: u64
+    what: MediaKind
+    bytes: List<u8>
+    limits: MediaLimits
+    out: Sender<Taken>
+    waker: Waker
+}
+
+impl Task for MediaTask {
+    fn run(own self) {
+        thread_name("Dir media in")
+        var out = self.out
+        let result = match take_image(self.what, self.bytes, self.limits) {
+            ok(intake) => Taken.Good(self.ticket, intake),
+            err(why) => Taken.Bad(self.ticket, why),
+        }
+        out.send(result)
+        self.waker.wake()
+    }
+}
+
+// The media host: its own listener, on a thread of its own. Each image it's asked for goes to
+// the store's thread, which answers it there.
+struct ImageHostTask {
+    settings: MediaSettings
+    asks: Sender<StoreAsk>
+    answers: Receiver<StoreAnswer>
+    stop: Receiver<bool>
+    ready: Sender<Ready>
+}
+
+// A request to the media host waiting for the store.
+struct ImageWait {
+    ticket: u64
+    req: Request
+    asked: ImageRequest
+}
+
+impl Task for ImageHostTask {
+    fn run(own self) {
+        thread_name("Dir media")
+        var ready = self.ready
+        var server = match Server.listen(self.settings.listen_port, self.settings.listen_host.copy()) {
+            ok(s) => s,
+            err(e) => {
+                ready.send(Ready.Failed("{self.settings.listen_host}:{self.settings.listen_port}: {e}"))
+                return
+            },
+        }
+        server.log = false
+        // It takes no bodies.
+        server.max_body = 0
+        match server.waker() {
+            ok(w) => ready.send(Ready.Up(server.port, 0, w)),
+            err(e) => {
+                ready.send(Ready.Failed("{e}"))
+                return
+            },
+        }
+        let log = Locale.detect_system()
+        var asks = self.asks
+        var answers = self.answers
+        var told = self.stop
+        var waiting: List<ImageWait> = []
+        var tickets: u64 = 0
+        loop {
+            if let ServerEvent.Request(req) = server.next_event(TICK_MS) {
+                match image_route(req.method.copy(), req.path.copy()) {
+                    ImageRoute.Image(asked) => {
+                        if waiting.len() >= WAITING_MAX {
+                            server.respond(req, image_busy())
+                        } else {
+                            tickets += 1
+                            asks.send(StoreAsk.Image(tickets, asked.copy()))
+                            waiting.push(ImageWait { ticket: tickets, req: req, asked: asked })
+                        }
+                    },
+                    ImageRoute.WrongMethod => server.respond(req, image_wrong_method()),
+                    ImageRoute.Unknown => server.respond(req, image_not_found()),
+                }
+            }
+            if told.next() != none {
+                break
+            }
+            while let a = answers.next() {
+                let t = a.ticket()
+                var i: usize = 0
+                while i < waiting.len() and waiting[i].ticket != t {
+                    i += 1
+                }
+                if i == waiting.len() {
+                    continue
+                }
+                let w = waiting.remove(i)
+                let headers = image_headers(w.asked.ty(), w.asked.digest(), w.asked.public())
+                match a {
+                    StoreAnswer.Image(_, some(MediaCopy.File(path))) => {
+                        // The store found it, so a file that can't be read now is the host's
+                        // failure, which no cache should keep.
+                        if let err(e) = server.respond_file(w.req, path.copy(), headers) {
+                            eprintln(directory_log_error(log, "{path}: {e}"))
+                            server.respond(w.req, image_busy())
+                        }
+                    },
+                    StoreAnswer.Image(_, some(MediaCopy.Bytes(bytes))) => server.respond(w.req, image_bytes(w.req.method.copy(), w.asked.ty(), w.asked.digest(), w.asked.public(), bytes)),
+                    StoreAnswer.Image(_, none) => server.respond(w.req, image_not_found()),
+                    StoreAnswer.ImageFailed(_, why) => {
+                        eprintln(directory_log_error(log, why))
+                        server.respond(w.req, image_busy())
+                    },
+                    _ => server.respond(w.req, image_busy()),
+                }
+            }
+        }
+        while not waiting.is_empty() {
+            let w = waiting.remove(0)
+            server.respond(w.req, image_busy())
+        }
+        server.shutdown(SHUTDOWN_MS)
+    }
+}
+
+// The media host's thread, and how to stop it.
+struct ImageHost {
+    port: u16
+    stopping: Sender<bool>
+    waker: Waker
+    thread: Thread
+}
+
+impl ImageHost {
+    // The media host `m` describes, listening, asking the store with `asks` and taking its
+    // answers from `answers`, or why it can't start.
+    fn start(m: MediaSettings, asks: own Sender<StoreAsk>, answers: own Receiver<StoreAnswer>) -> ImageHost ! String {
+        var ready = Receiver<Ready>()
+        let stop = Receiver<bool>()
+        let stop_to = stop.sender()
+        let thread = unsafe { Thread.spawn(ImageHostTask { settings: m.copy(), asks: asks, answers: answers, stop: stop, ready: ready.sender() }) }
+        return match ready.wait() {
+            some(Ready.Up(port, _, waker)) => ImageHost { port: port, stopping: stop_to, waker: waker, thread: thread },
+            some(Ready.Failed(why)) => {
+                thread.join()
+                fail why
+            },
+            none => {
+                thread.join()
+                fail String("the media host's thread ended")
+            },
+        }
+    }
+
+    // Stops it, once what it's sending has gone.
+    fn stop(own self) {
+        var s = self.stopping
+        s.send(true)
+        self.waker.wake()
+        self.thread.join()
+    }
+}
+
 // Where a CI upload's token came from: what the store's CI source will hold.
 struct CiFacts {
     token: CiToken
@@ -459,6 +885,17 @@ struct Upload {
     thread: Thread
 }
 
+// An image upload being taken in: the plugin ID it's for, as what, and its alt text.
+struct MediaUpload {
+    ticket: u64
+    at: Parked
+    account: Account
+    id: String
+    what: MediaKind
+    alt: String
+    thread: Thread
+}
+
 // What a request parked on the store does with the answer.
 enum Then {
     // Sends it as it is.
@@ -473,12 +910,22 @@ enum Then {
     // A page of pending reviews or of listings, of at most this many.
     Pending(usize)
     Listings(usize)
+    // The reviews decided last.
+    Decisions
     // The releases of this plugin ID.
     Listing(String)
     // A blob or its size.
     Blob
     // The hand-over records of this plugin ID.
     Handovers(String)
+    // The featured shelves.
+    Featured
+    // An image for this plugin ID being staged.
+    MediaStaged(String)
+    // This plugin ID's images, for its owner, or a page of images pending review, of at most
+    // this many.
+    MediaOf(String)
+    PendingMedia(usize)
 }
 
 impl Then {
@@ -489,6 +936,7 @@ impl Then {
             Then.Listing(_) => true,
             Then.Blob => true,
             Then.Handovers(_) => true,
+            Then.Featured => true,
             _ => false,
         }
     }
@@ -500,6 +948,13 @@ impl Then {
             _ => false,
         }
     }
+}
+
+// A webhook attempt on its way: the webhook, the event, and the call.
+struct Outgoing {
+    hook: i64
+    event: String
+    call: http.Request
 }
 
 // A request waiting for the store's answer to the ask with its ticket.
@@ -547,6 +1002,15 @@ struct Loop {
     swept_max: i64 = 0
     // The operator's language, for the log.
     log: Locale
+    // The webhooks, and the attempts on their way.
+    hooks: WebhookDb
+    sends: List<Outgoing> = List<Outgoing>()
+    // Image uploads being taken in, and the media host, when the settings have one.
+    media_limits: MediaLimits
+    taken: Receiver<Taken>
+    taken_to: Sender<Taken>
+    media_uploads: List<MediaUpload> = List<MediaUpload>()
+    image_host: ImageHost?
 }
 
 impl Loop {
@@ -571,8 +1035,9 @@ impl Loop {
             err(e) => fail "{settings.listen_host}:{settings.listen_port}: {e}",
         }
         server.log = false
-        // The limits keep an upload under 4 GiB, so this loses nothing.
-        server.max_body = usize.wrap(settings.limits.upload_bytes)
+        // The limits keep an upload under 4 GiB, so this loses nothing. An admin's longest write
+        // fits too, however low the limit is set: the upload route checks its own.
+        server.max_body = usize.wrap(settings.limits.upload_bytes).max(LONG_BODY_MAX)
         let waker = match server.waker() {
             ok(w) => w,
             err(e) => fail "{e}",
@@ -581,24 +1046,68 @@ impl Loop {
             ok(d) => d,
             err(e) => fail "{settings.store}/service.sqlite: {e}",
         }
+        let hooks = match WebhookDb.open("{settings.store}/webhooks.sqlite") {
+            ok(w) => w,
+            err(e) => {
+                let why = "{settings.store}/webhooks.sqlite: {e}"
+                if let err(e2) = db.close() {
+                    fail "{why}; {e2}"
+                }
+                fail why
+            },
+        }
         let asks = Receiver<StoreAsk>()
         let store_asks = asks.sender()
         var store_answers = Receiver<StoreAnswer>()
         var opened = Receiver<String?>()
-        let store_thread = unsafe { Thread.spawn(StoreTask { root: settings.store.copy(), blobs: settings.blobs.copy(), signer: signer, lifetime: settings.index_lifetime, asks: asks, answers: store_answers.sender(), opened: opened.sender(), waker: waker }) }
+        let media_limits = MediaLimits {}
+        // The media host starts first, so the store's thread can wake it.
+        let image_answers = Receiver<StoreAnswer>()
+        let images = image_answers.sender()
+        var image_host: ImageHost? = none
+        if let m = settings.media {
+            image_host = some(match ImageHost.start(m.copy(), store_asks.copy(), image_answers) {
+                ok(h) => h,
+                err(why) => {
+                    var all = why
+                    if let err(e) = hooks.close() {
+                        all = "{all}; {e}"
+                    }
+                    if let err(e) = db.close() {
+                        all = "{all}; {e}"
+                    }
+                    fail all
+                },
+            })
+        }
+        let image_waker = if let h = image_host { some(h.waker) } else { none }
+        let store_thread = unsafe { Thread.spawn(StoreTask { root: settings.store.copy(), blobs: settings.blobs.copy(), signer: signer, lifetime: settings.index_lifetime, asks: asks, answers: store_answers.sender(), opened: opened.sender(), waker: waker, images: images, image_waker: image_waker, image_max: media_limits.output_bytes }) }
         if let why = opened.wait() ?? some(String("the store's thread ended")) {
             store_thread.join()
-            if let err(e) = db.close() {
-                fail "{why}; {e}"
+            if let h = image_host.take() {
+                h.stop()
             }
-            fail why
+            var all = why
+            if let err(e) = hooks.close() {
+                all = "{all}; {e}"
+            }
+            if let err(e) = db.close() {
+                all = "{all}; {e}"
+            }
+            fail all
         }
         // The first index, or why it couldn't be signed: the store's thread signs it before it
         // takes an ask, so the service serves one from its first request.
         let first = store_answers.wait() ?? StoreAnswer.Unsigned(String("the store's thread ended"))
         let inspected = Receiver<Inspected>()
         let inspected_to = inspected.sender()
+        let taken = Receiver<Taken>()
+        let taken_to = taken.sender()
         var l = Loop {
+            media_limits: media_limits,
+            taken: taken,
+            taken_to: taken_to,
+            image_host: image_host,
             callback: path_of(settings.sign_in.redirect_url.copy()),
             secure: settings.public_url.starts_with("https://"),
             inspections: Inspections.new(settings.limits),
@@ -617,6 +1126,7 @@ impl Loop {
             store_thread: store_thread,
             timer: SignTimer.new(),
             log: Locale.detect_system(),
+            hooks: hooks,
         }
         l.signed(first, unix_now())
         return l
@@ -635,8 +1145,11 @@ impl Loop {
             let now = unix_now()
             self.store_done(now)
             self.inspections_done(now)
+            self.media_done(now)
             self.calls_done(now)
             self.keys_done(now)
+            self.sends_done(now)
+            self.send_due(now)
             if self.timer.due(now) {
                 self.timer.ask()
                 self.store_asks.send(StoreAsk.Sign(now))
@@ -647,6 +1160,9 @@ impl Loop {
                 if let err(e) = self.db.sweep(now) {
                     self.note("{e}")
                 }
+                if let err(e) = self.hooks.prune(now) {
+                    self.note("{e}")
+                }
             }
         }
     }
@@ -654,9 +1170,18 @@ impl Loop {
     // Lets go of everything, answering what's parked with `unavailable`.
     fn close(own self) {
         var l = self
+        // The media host stops first, so it asks the store nothing more.
+        if let h = l.image_host.take() {
+            h.stop()
+        }
         l.store_asks.send(StoreAsk.Stop)
         while not l.uploads.is_empty() {
             let u = l.uploads.remove(0)
+            u.thread.join()
+            l.unavailable(u.at)
+        }
+        while not l.media_uploads.is_empty() {
+            let u = l.media_uploads.remove(0)
             u.thread.join()
             l.unavailable(u.at)
         }
@@ -674,10 +1199,23 @@ impl Loop {
         }
         l.server.shutdown(SHUTDOWN_MS)
         l.store_thread.join()
+        let now = unix_now()
         while let a = l.store_answers.next() {
-            if let StoreAnswer.Failed(_, why) = a {
-                eprintln(directory_log_error(l.log, why))
+            match a {
+                StoreAnswer.Failed(_, why) => eprintln(directory_log_error(l.log, why)),
+                // A change made as the service stopped still has its event.
+                StoreAnswer.Event(kind, data) => {
+                    if let err(e) = l.hooks.emit(kind, data, now) {
+                        eprintln(directory_log_error(l.log, "{e}"))
+                    }
+                },
+                _ => {},
             }
+        }
+        // An attempt on its way is made again after the next start, as it's still due then.
+        l.sends.clear()
+        if let err(e) = l.hooks.close() {
+            eprintln(directory_log_error(l.log, "{e}"))
         }
         if let err(e) = l.db.close() {
             eprintln(directory_log_error(l.log, "{e}"))
@@ -760,6 +1298,11 @@ impl Loop {
             Route.SignIn => self.start_sign_in(at, now),
             Route.Callback => self.finish_sign_in(at, now),
             Route.CiUpload => self.ci_upload(at, now),
+            Route.Featured => {
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.Featured(t))
+                self.park(t, at, Then.Featured)
+            },
             _ => self.signed_in_route(at, r, now),
         }
     }
@@ -805,6 +1348,10 @@ impl Loop {
         let admin = self.settings.is_admin(session.account.copy())
         if r.admins_only() and not admin {
             self.send(at, refusal(403, "admins_only", directory_admins_only(loc)))
+            return
+        }
+        if r.media() and self.settings.media == none {
+            self.send(at, refusal(404, "media_off", directory_media_off(loc)))
             return
         }
         match r {
@@ -859,17 +1406,21 @@ impl Loop {
                 self.park(t, at, Then.Pending(page.limit))
             },
             Route.Decide(digest) => {
-                let given = decision_in(body_json(at.req.body) ?? Json.Null) else {
+                let given = decision_in(long_body_json(at.req.body, LONG_BODY_MAX) ?? Json.Null) else {
                     self.bad_request(at)
                     return
                 }
-                let (decision, confirms) = given
+                let (decision, confirms, feedback) = given
+                if feedback_problem(feedback.copy()) != none {
+                    self.send(at, refusal(400, "bad_feedback", directory_feedback(loc, FEEDBACK_MAX)))
+                    return
+                }
                 let rejects = match decision {
                     Decision.Rejected => true,
                     _ => false,
                 }
                 let t = self.ticket()
-                self.store_asks.send(StoreAsk.Decide(t, digest.copy(), decision, confirms, owner_of(session.account), now))
+                self.store_asks.send(StoreAsk.Decide(t, digest.copy(), decision, confirms, feedback, owner_of(session.account), now))
                 self.park(t, at, Then.Decided(digest.copy(), rejects))
             },
             Route.Publish(digest) => {
@@ -892,8 +1443,257 @@ impl Loop {
                 self.store_asks.send(StoreAsk.Force(t, id.copy(), to, reason, owner_of(session.account), now))
                 self.park(t, at, Then.Plain)
             },
+            Route.Decisions => {
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.Decisions(t))
+                self.park(t, at, Then.Decisions)
+            },
+            Route.SetFeatured => {
+                let doc = long_body_json(at.req.body, LONG_BODY_MAX) else {
+                    self.bad_request(at)
+                    return
+                }
+                let shelves = match shelves_of(doc) {
+                    ok(s) => s,
+                    err(p) => {
+                        self.send(at, refusal(400, "bad_shelves", p.describe(loc)))
+                        return
+                    },
+                }
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.SetFeatured(t, shelves, owner_of(session.account), now))
+                self.park(t, at, Then.Plain)
+            },
+            Route.Webhooks => self.webhooks(at),
+            Route.AddWebhook => self.add_webhook(at, now),
+            Route.DeleteWebhook(id) => match self.hooks.delete(id) {
+                ok(true) => self.send(at, answer(200, wrapped("changed", Json.Bool(true)))),
+                ok(false) => self.send(at, refusal(404, "not_found", directory_not_found(loc))),
+                err(e) => {
+                    self.note("{e}")
+                    self.unavailable(at)
+                },
+            },
+            Route.PauseWebhook(id) => self.pause_webhook(at, id, true),
+            Route.ResumeWebhook(id) => self.pause_webhook(at, id, false),
+            Route.RotateWebhook(id) => match self.hooks.rotate(id) {
+                ok(some(secret)) => self.send(at, answer(200, wrapped("secret", Json.Str(secret)))),
+                ok(none) => self.send(at, refusal(404, "not_found", directory_not_found(loc))),
+                err(e) => {
+                    self.note("{e}")
+                    self.unavailable(at)
+                },
+            },
+            Route.RetryWebhook(id) => self.retry_webhook(at, id, now),
+            Route.Media(id) => {
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.MediaOf(t, id.copy(), owner_of(session.account)))
+                self.park(t, at, Then.MediaOf(id.copy()))
+            },
+            Route.MediaUpload(id) => self.media_upload(at, id, session.account.copy(), now),
+            Route.MediaOrder(id) => {
+                let order = order_in(body_json(at.req.body) ?? Json.Null) else {
+                    self.bad_request(at)
+                    return
+                }
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.Arrange(t, id.copy(), owner_of(session.account), order))
+                self.park(t, at, Then.Plain)
+            },
+            Route.MediaRemove(id, digest) => {
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.RemoveMedia(t, id.copy(), digest.copy(), owner_of(session.account)))
+                self.park(t, at, Then.Plain)
+            },
+            Route.PendingMedia => {
+                let page = media_page_of(at.req.query.copy(), PAGE_SIZE, PAGE_MAX) else {
+                    self.bad_request(at)
+                    return
+                }
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.PendingMedia(t, page.after.copy(), page.limit))
+                self.park(t, at, Then.PendingMedia(page.limit))
+            },
+            Route.DecideMedia(digest) => {
+                let given = media_decision_in(body_json(at.req.body) ?? Json.Null) else {
+                    self.bad_request(at)
+                    return
+                }
+                let (id, approve, reason) = given
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.DecideMedia(t, id, digest.copy(), approve, reason, owner_of(session.account), now))
+                self.park(t, at, Then.Plain)
+            },
+            Route.Takedown(digest) => {
+                let reason = reason_in(body_json(at.req.body) ?? Json.Null) else {
+                    self.bad_request(at)
+                    return
+                }
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.Takedown(t, digest.copy(), reason, owner_of(session.account), now))
+                self.park(t, at, Then.Plain)
+            },
             // The routes signing in isn't needed for were taken before.
             _ => self.send(at, refusal(404, "not_found", directory_not_found(loc))),
+        }
+    }
+
+    // `GET /api/v1/admin/webhooks`: every webhook, and the last deliveries and events.
+    fn webhooks(mut self, at: own Parked) {
+        match self.webhooks_json() {
+            ok(body) => self.send(at, answer(200, body)),
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+            },
+        }
+    }
+
+    fn webhooks_json(self) -> Json ! SqliteError {
+        var hooks: List<Json> = []
+        for h in try self.hooks.hooks() {
+            hooks.push(hook_json(h))
+        }
+        var deliveries: List<Json> = []
+        for d in try self.hooks.deliveries(LIST_MAX) {
+            deliveries.push(delivery_json(d))
+        }
+        var events: List<Json> = []
+        for e in try self.hooks.events(LIST_MAX) {
+            events.push(event_json(e))
+        }
+        var body = LinkedMap<String, Json>()
+        body.insert(String("hooks"), Json.Array(hooks))
+        body.insert(String("deliveries"), Json.Array(deliveries))
+        body.insert(String("events"), Json.Array(events))
+        return Json.Object(body)
+    }
+
+    // `POST /api/v1/admin/webhooks`: the webhook and its secret, which isn't given again.
+    fn add_webhook(mut self, at: own Parked, now: i64) {
+        let loc = at.loc
+        let given = hook_in(body_json(at.req.body) ?? Json.Null) else {
+            self.bad_request(at)
+            return
+        }
+        let (name, url, kinds) = given
+        match self.hooks.add(name, url, kinds, now) {
+            ok(Saved.Added(h, secret)) => {
+                var body = LinkedMap<String, Json>()
+                body.insert(String("hook"), hook_json(h))
+                body.insert(String("secret"), Json.Str(secret))
+                self.send(at, answer(201, Json.Object(body)))
+            },
+            ok(Saved.Refused(p)) => self.send(at, refusal(400, "bad_webhook", p.describe(loc))),
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+            },
+        }
+    }
+
+    // Pauses or resumes the webhook `id`: unchanged when it's that way already.
+    fn pause_webhook(mut self, at: own Parked, id: i64, pause: bool) {
+        let loc = at.loc
+        let found = match self.hooks.hook(id) {
+            ok(h) => h,
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+                return
+            },
+        }
+        let h = found else {
+            self.send(at, refusal(404, "not_found", directory_not_found(loc)))
+            return
+        }
+        if h.paused == pause {
+            self.send(at, refusal(409, "unchanged", directory_unchanged(loc)))
+            return
+        }
+        match self.hooks.set_paused(id, pause) {
+            ok(_) => self.send(at, answer(200, wrapped("changed", Json.Bool(true)))),
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+            },
+        }
+    }
+
+    // One more attempt of a delivery of the webhook `id` that's waiting for a Retry.
+    fn retry_webhook(mut self, at: own Parked, id: i64, now: i64) {
+        let loc = at.loc
+        let event = event_in(body_json(at.req.body) ?? Json.Null) else {
+            self.bad_request(at)
+            return
+        }
+        match self.hooks.hook(id) {
+            ok(some(_)) => {},
+            ok(none) => {
+                self.send(at, refusal(404, "not_found", directory_not_found(loc)))
+                return
+            },
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+                return
+            },
+        }
+        match self.hooks.retry(id, event, now) {
+            ok(true) => self.send(at, answer(200, wrapped("changed", Json.Bool(true)))),
+            ok(false) => self.send(at, refusal(409, "unchanged", directory_unchanged(loc))),
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+            },
+        }
+    }
+
+    // Keeps an event the store reported, for the webhooks sent its kind.
+    fn emit(self, kind: EventKind, data: own Json, now: i64) {
+        if let err(e) = self.hooks.emit(kind, data, now) {
+            self.note("{e}")
+        }
+    }
+
+    // Starts the webhook attempts that are due, up to `SENDS_MAX` on their way at once. Each
+    // goes to its destination with no redirect, and the HTTP client connects only to a public
+    // address, checked on the address it connects to, whatever the name resolved to. Where it
+    // can't check (Windows, CLX-695) the attempt fails without connecting.
+    fn send_due(mut self, now: i64) {
+        if self.sends.len() >= SENDS_MAX {
+            return
+        }
+        let due = match self.hooks.take_due(now, SENDS_MAX - self.sends.len()) {
+            ok(d) => d,
+            err(e) => {
+                self.note("{e}")
+                return
+            },
+        }
+        for a in due {
+            let call = http.post(a.url.copy(), a.headers(), a.body.to_bytes(), SEND_TIMEOUT_MS, ANSWER_MAX, http.Version.Http1, 0, CONNECT_TIMEOUT_MS, 0, true)
+            call.wake_on(self.waker)
+            self.sends.push(Outgoing { hook: a.hook, event: a.event.copy(), call: call })
+        }
+    }
+
+    // Keeps each answer that came back: its status, or none when none came.
+    fn sends_done(mut self, now: i64) {
+        var i: usize = 0
+        while i < self.sends.len() {
+            if not self.sends[i].call.done() {
+                i += 1
+                continue
+            }
+            var s = self.sends.remove(i)
+            let status: u32? = match s.call.wait() {
+                ok(r) => some(r.status),
+                err(_) => none,
+            }
+            if let err(e) = self.hooks.finish(s.hook, s.event, status, now) {
+                self.note("{e}")
+            }
         }
     }
 
@@ -1194,6 +1994,139 @@ impl Loop {
         }
     }
 
+    // An image for the plugin ID `id` from `account`, its kind and alt text in the query:
+    // refused over a limit, else read and encoded again on a thread of its own. It counts
+    // against the account's image limits once it's taken in, whatever comes of it.
+    fn media_upload(mut self, at: own Parked, id: String, account: Account, now: i64) {
+        let loc = at.loc
+        let q = form_decode(at.req.query.copy())
+        let what = MediaKind.of_name(param(q.copy(), "kind")) else {
+            self.bad_request(at)
+            return
+        }
+        let alt = match alt_text(param(q.copy(), "alt"), what, self.media_limits) {
+            ok(a) => a,
+            err(why) => {
+                self.send(at, refusal(400, why.code(), why.describe(loc)))
+                return
+            },
+        }
+        let usage = match self.db.media_usage(account.copy(), now) {
+            ok(u) => u,
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+                return
+            },
+        }
+        let size = u64(at.req.body.len())
+        if let over = self.settings.limits.media_over(size, self.media_limits.bytes_for(what), usage) {
+            self.send(at, over_limit(over, loc))
+            return
+        }
+        if let over = self.inspections.take(account.label()) {
+            self.send(at, over_limit(over, loc))
+            return
+        }
+        if let err(e) = self.db.log_media(account.copy(), size, now) {
+            self.inspections.give_back(account.label())
+            self.note("{e}")
+            self.unavailable(at)
+            return
+        }
+        var parked = at
+        let bytes = parked.req.body
+        parked.req.body = List<u8>()
+        let ticket = self.ticket()
+        let thread = unsafe { Thread.spawn(MediaTask { ticket: ticket, what: what, bytes: bytes, limits: self.media_limits, out: self.taken_to.copy(), waker: self.waker }) }
+        self.media_uploads.push(MediaUpload { ticket: ticket, at: parked, account: account.copy(), id: id.copy(), what: what, alt: alt, thread: thread })
+    }
+
+    fn media_done(mut self, now: i64) {
+        while let result = self.taken.next() {
+            let ticket = match result {
+                Taken.Good(t, _) => t,
+                Taken.Bad(t, _) => t,
+            }
+            var i: usize = 0
+            while i < self.media_uploads.len() and self.media_uploads[i].ticket != ticket {
+                i += 1
+            }
+            if i == self.media_uploads.len() {
+                continue
+            }
+            let u = self.media_uploads.remove(i)
+            u.thread.join()
+            self.inspections.give_back(u.account.label())
+            let loc = u.at.loc
+            match result {
+                Taken.Bad(_, why) => {
+                    let status: u16 = match why {
+                        MediaRefusal.TooLarge(_) => 413,
+                        _ => 400,
+                    }
+                    self.send(u.at, refusal(status, why.code(), why.describe(loc)))
+                },
+                // The store stages it, with the rules for who may add an image to the ID.
+                Taken.Good(_, intake) => {
+                    let t = self.ticket()
+                    let token = hex(random_bytes(16))
+                    self.store_asks.send(StoreAsk.StageMedia(t, u.id.copy(), u.what, intake, u.alt, owner_of(u.account), self.media_limits.gallery_images, token, now))
+                    self.park(t, u.at, Then.MediaStaged(u.id))
+                },
+            }
+        }
+    }
+
+    // The media host's public URL, ending in `/`, or none without one.
+    fn media_url(self) -> String? {
+        let m = self.settings.media else return none
+        return some(m.public_url.copy())
+    }
+
+    // The store's answer to an image upload for the plugin ID `id`.
+    fn media_staged(mut self, at: own Parked, id: String, s: own MediaStaged) {
+        let loc = at.loc
+        match s {
+            MediaStaged.Accepted(row) => {
+                let status: u16 = if row.state == "pending" { 202 } else { 200 }
+                let body = wrapped("media", media_json(row, self.media_url() ?? String(), false))
+                self.send(at, answer(status, body))
+            },
+            MediaStaged.NotOwner => self.send(at, refusal(403, "not_owner", directory_media_owner(loc, escaped(id)))),
+            MediaStaged.Blocked => self.send(at, refusal(403, "blocked", directory_media_blocked(loc))),
+            MediaStaged.Full(max) => self.send(at, refusal(409, "gallery_full", directory_media_full(loc, max))),
+        }
+    }
+
+    // The images the store found: the plugin ID's for its owner, or a page of those pending
+    // review for an admin.
+    fn media_answered(mut self, at: own Parked, then: own Then, rows: own List<MediaRow>?) {
+        let loc = at.loc
+        let base = self.media_url() ?? String()
+        match then {
+            Then.MediaOf(id) => {
+                let list = rows else {
+                    self.send(at, refusal(403, "not_owner", directory_media_owner(loc, escaped(id))))
+                    return
+                }
+                var body = LinkedMap<String, Json>()
+                body.insert(String("id"), Json.Str(id))
+                body.insert(String("media"), media_array(list, base, false))
+                self.send(at, answer(200, Json.Object(body)))
+            },
+            Then.PendingMedia(limit) => {
+                let list = rows ?? List<MediaRow>()
+                let next = if list.len() == limit { Json.Str("{list[limit - 1].sha256}/{list[limit - 1].id}") } else { Json.Null }
+                var body = LinkedMap<String, Json>()
+                body.insert(String("pending"), media_array(list, base, true))
+                body.insert(String("next"), next)
+                self.send(at, answer(200, Json.Object(body)))
+            },
+            _ => self.unavailable(at),
+        }
+    }
+
     // The index the store signed, or why it couldn't be: the loop serves a new one at once, and
     // the timer says when to ask for the next.
     fn signed(mut self, a: own StoreAnswer, now: i64) {
@@ -1208,6 +2141,7 @@ impl Loop {
                 self.timer.unsigned(now)
             },
             StoreAnswer.Failed(_, why) => self.note(why),
+            StoreAnswer.Event(kind, data) => self.emit(kind, data, now),
             _ => {},
         }
     }
@@ -1254,22 +2188,42 @@ impl Loop {
                 }
                 self.staged(at, account, size, s, now)
             },
-            StoreAnswer.Review(_, some(r)) => self.send(at, answer(200, wrapped("upload", review_json(r)))),
-            StoreAnswer.Reviews(_, list) => {
-                let limit = match then {
-                    Then.Pending(n) => n,
-                    _ => PAGE_MAX,
-                }
+            StoreAnswer.Review(_, some(r), feedback) => self.send(at, answer(200, wrapped("upload", upload_json(r, feedback)))),
+            StoreAnswer.Details(_, list) => {
                 var items: List<Json> = []
-                for r in list {
-                    items.push(review_json(r))
+                for d in list {
+                    items.push(details_json(d))
                 }
-                let next = if list.len() == limit { Json.Str(list[limit - 1].sha256.copy()) } else { Json.Null }
                 var body = LinkedMap<String, Json>()
-                body.insert(String("pending"), Json.Array(items))
-                body.insert(String("next"), next)
+                match then {
+                    Then.Pending(limit) => {
+                        let next = if list.len() == limit { Json.Str(list[limit - 1].review.sha256.copy()) } else { Json.Null }
+                        body.insert(String("pending"), Json.Array(items))
+                        body.insert(String("next"), next)
+                    },
+                    _ => {
+                        body.insert(String("decided"), Json.Array(items))
+                    },
+                }
                 self.send(at, answer(200, Json.Object(body)))
             },
+            StoreAnswer.Featured(_, text) => {
+                // The store keeps them as `{"shelves": [...]}`, in canonical form.
+                var shelves = Json.Array(List<Json>())
+                if let t = text {
+                    match json.parse(t.copy()) {
+                        ok(doc) => {
+                            if let s = doc.get(String("shelves")) {
+                                shelves = s
+                            }
+                        },
+                        err(e) => self.note("the featured shelves: {e}"),
+                    }
+                }
+                self.send(at, answer(200, wrapped("shelves", shelves)))
+            },
+            StoreAnswer.Shelved(_, none) => self.send(at, answer(200, wrapped("changed", Json.Bool(true)))),
+            StoreAnswer.Shelved(_, some(p)) => self.send(at, refusal(400, "bad_shelves", p.describe(loc))),
             StoreAnswer.Changed(_, some(true)) => {
                 if let Then.Decided(digest, true) = then {
                     // A rejected upload stops counting against its uploader's storage.
@@ -1296,10 +2250,19 @@ impl Loop {
                 }
                 self.send(at, answer(200, handovers_json(id, records)))
             },
+            StoreAnswer.MediaStaged(_, s) => {
+                let Then.MediaStaged(id) = then else {
+                    self.unavailable(at)
+                    return
+                }
+                self.media_staged(at, id, s)
+            },
+            StoreAnswer.Media(_, rows) => self.media_answered(at, then, rows),
             StoreAnswer.Listed(_, list) => {
+                let media_url = self.media_url()
                 var items: List<Json> = []
                 for l in list {
-                    items.push(listed_json(l))
+                    items.push(listed_json(l, media_url.copy()))
                 }
                 var body = LinkedMap<String, Json>()
                 // Before the first index is signed, the listings are as of no index.
@@ -1385,6 +2348,7 @@ fn public_wait(r: Route) -> bool {
         Route.Listings => true,
         Route.Listing(_) => true,
         Route.Handovers(_) => true,
+        Route.Featured => true,
         _ => false,
     }
 }
@@ -1452,8 +2416,10 @@ struct LoopTask {
     stop: Receiver<bool>
 }
 
+// A listener up: its port, the media host's port or 0 without one, and how to wake its loop; or
+// why it couldn't start.
 enum Ready {
-    Up(u16, Waker)
+    Up(u16, u16, Waker)
     Failed(String)
 }
 
@@ -1468,7 +2434,8 @@ impl Task for LoopTask {
                 return
             },
         }
-        ready.send(Ready.Up(l.server.port, l.waker))
+        let media_port = if let h = l.image_host { h.port } else { 0 }
+        ready.send(Ready.Up(l.server.port, media_port, l.waker))
         l.run(self.stop)
         l.close()
     }
@@ -1478,6 +2445,8 @@ impl Task for LoopTask {
 pub struct Service {
     /// The port it listens on, which the system picks when the settings give 0.
     pub port: u16
+    /// The media host's port, likewise, or 0 when the settings have none.
+    pub media_port: u16
     stopping: Sender<bool>
     waker: Waker
     thread: Thread
@@ -1491,7 +2460,7 @@ impl Service {
         let stop_to = stop.sender()
         let thread = unsafe { Thread.spawn(LoopTask { settings: settings, ready: ready.sender(), stop: stop }) }
         return match ready.wait() {
-            some(Ready.Up(port, waker)) => Service { port: port, stopping: stop_to, waker: waker, thread: thread },
+            some(Ready.Up(port, media_port, waker)) => Service { port: port, media_port: media_port, stopping: stop_to, waker: waker, thread: thread },
             some(Ready.Failed(why)) => {
                 thread.join()
                 fail why

@@ -13,6 +13,8 @@ import { Disclosure } from '@/components/ui/feedback';
 import {
 	DEFAULT_RELEASE_LINE,
 	mb,
+	offersTarget,
+	releaseArchives,
 	releaseDownloadBase,
 	TARGET_LIST,
 	TARGETS,
@@ -58,6 +60,7 @@ function BuildBody({ build, targetId }: { build: ReleaseBuild; targetId: TargetI
 	const n = build.nightly;
 	const target = TARGETS[targetId];
 	const asset = n?.assets.find((a) => a.name === target.file) ?? null;
+	const offered = offersTarget(target, releaseArchives(build));
 	const changes = n?.changes ?? [];
 	const perf = changes.filter((c) => c.category === 'performance');
 	const feat = changes.filter((c) => c.category === 'feature');
@@ -89,10 +92,16 @@ function BuildBody({ build, targetId }: { build: ReleaseBuild; targetId: TargetI
 						calx {n.calx.slice(0, 7)}
 					</a>
 				)}
-				<a href={releaseDownloadBase(build.tag) + target.file} className="link">
-					{target.file}
-					{asset ? ` (${mb(asset.size)})` : ''}
-				</a>
+				{offered ? (
+					<a href={releaseDownloadBase(build.tag) + target.file} className="link">
+						{target.file}
+						{asset ? ` (${mb(asset.size)})` : ''}
+					</a>
+				) : (
+					<span className="text-soft">
+						{target.file} {target.cpu === 'legacy' ? d.legacyUnavailableTag : d.nextNightlyTag}
+					</span>
+				)}
 				<a href={build.htmlUrl} className="link text-soft">
 					{d.releaseNotes}
 				</a>
@@ -175,18 +184,17 @@ export function DownloadSections({
 	const latestBuild = activeLine?.builds[0] ?? null;
 	const n = latestBuild?.nightly ?? null;
 
+	const archives = useMemo(() => releaseArchives(latestBuild), [latestBuild]);
 	const { sizes, available } = useMemo(() => {
 		const nextSizes: Partial<Record<TargetId, number>> = {};
-		const nextAvailable: TargetId[] | undefined = n ? [] : undefined;
+		const nextAvailable: TargetId[] = [];
 		for (const target of TARGET_LIST) {
 			const a = n?.assets.find((x) => x.name === target.file);
-			if (a) {
-				nextSizes[target.id] = a.size;
-				nextAvailable?.push(target.id);
-			}
+			if (a) nextSizes[target.id] = a.size;
+			if (offersTarget(target, archives)) nextAvailable.push(target.id);
 		}
 		return { sizes: nextSizes, available: nextAvailable };
-	}, [n]);
+	}, [n, archives]);
 
 	const builds = activeLine?.builds ?? [];
 
@@ -197,6 +205,7 @@ export function DownloadSections({
 					selected={selectedTarget}
 					setupTitle={setupTitle}
 					nightly={n}
+					archives={archives}
 					release={release}
 					releaseLines={releaseLines}
 					onReleaseChange={setReleaseTag}
