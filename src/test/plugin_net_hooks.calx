@@ -17,8 +17,8 @@ import nbt.tag.{Tag}
 import pack.resources.{KnownPack}
 import plugin.isolation.{Budget}
 import plugin.loader.{PluginHost, Settings}
-import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_TASK, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_EARLY, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, REGISTRY_BLOCK, REGISTRY_ITEM, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
-import plugin.net_hooks.{CLIENTBOUND_CONFIGURATION_PACKETS, CLIENTBOUND_PLAY_PACKETS, ConnHooks, Finish, MAX_CHANNEL_NAME, MAX_CLIENT_CHANNELS, MAX_PAYLOAD, NetActions, NetHooks, NetPlugins, Outgoing, PLUGIN_TASK_TIMEOUT_MS, TaskStep, body, connection_handle, packet_bytes, sendable, split_channels, split_host}
+import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_TASK, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_EARLY, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, PROTOCOL_STATE_STATUS, REGISTRY_BLOCK, REGISTRY_ITEM, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
+import plugin.net_hooks.{CLIENTBOUND_CONFIGURATION_PACKETS, CLIENTBOUND_PLAY_PACKETS, ConnHooks, Finish, MAX_CHANNEL_NAME, MAX_CLIENT_CHANNELS, MAX_PAYLOAD, NetActions, NetHooks, NetPlugins, Outgoing, PLUGIN_TASK_TIMEOUT_MS, TaskStep, body, connection_handle, interceptable, packet_bytes, packet_name, sendable, split_channels, split_host}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.codec.{Codec}
 import protocol.common.{ServerboundCustomPayload, ServerboundKeepAlive}
@@ -85,20 +85,36 @@ struct Scripted {
     remap: List<u8>? = none
     // Whether the task's first call also sends a packet it built, and a second payload after it.
     raw: bool = false
+    // The state of the connection it was called for.
+    state: u32 = 0
 }
 
 impl NetPlugins for Scripted {
     fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
         var out = NetActions()
         if kind == CALL_KIND_PACKET {
-            if let data = self.replacement {
-                _ = out.replace_handshake(data)
+            if self.state == PROTOCOL_STATE_CONFIGURATION {
+                // A payload the client sends in configuration, where `intercepting` hooks it:
+                // `hush` is cancelled and `rewrite` becomes `ok`.
+                var r = Reader.new(input.copy())
+                let channel = r.string(32767)!
+                let said = String.from_utf8(r.rest()) ?? String("?")
+                if said == "hush" {
+                    _ = out.cancel()
+                } else if said == "rewrite" {
+                    var w = Writer.new()
+                    w.string(channel, 32767)
+                    w.raw(bytes("ok"))
+                    _ = out.replace(w.into_bytes())
+                }
+            } else if let data = self.replacement {
+                _ = out.replace(data)
             } else {
                 var r = Reader.new(input.copy())
                 var p = ClientIntention.read(mut r)!
                 let (host, _) = split_host(p.host_name)
                 p.host_name = host
-                _ = out.replace_handshake(body(p))
+                _ = out.replace(body(p))
             }
         } else if kind == CALL_KIND_CONFIG_TASK {
             if input.is_empty() {
@@ -131,6 +147,10 @@ impl NetPlugins for Scripted {
         }
         _ = connection
         return out
+    }
+
+    fn in_state(mut self, state: u32) {
+        self.state = state
     }
 }
 
@@ -716,6 +736,19 @@ pub fn loaded_tcp(host: own PluginHost) {
         }
     }
     yes(changed and levels == [4, 0, 2, 4], "global ticks: gamemode changed {changed}, levels {levels}")
+    // testmod intercepts chat commands: it drops `cancel` and turns `rewrite` into `list`.
+    rig.send(packet(ServerboundChatCommand { command: "cancel" }, State.Play))
+    rig.tick(50)
+    rig.send(packet(ServerboundChatCommand { command: "rewrite" }, State.Play))
+    rig.tick(50)
+    var replies = List<String>()
+    while let bytes_in = rig.client.codec.next()! {
+        var reader = Reader.new(bytes_in)
+        if reader.varint()! == ClientboundSystemChat.id(State.Play) {
+            replies.push(ClientboundSystemChat.read(mut reader)!.content.get_string(Language.empty()))
+        }
+    }
+    check(replies.join(" "), "commands.list.players", "a cancelled command and a rewritten one")
     var driver = rig.server.driver.take()
     var h = driver!.host.bindings.net_hooks()
     var spent = ConnHooks { handle: connection_handle(0, 9).raw }
@@ -920,6 +953,191 @@ fn over_tcp() {
     check(silent.client.next(), "closed", "the timed-out client's closed")
 }
 
+// What a test plugin does with a packet it intercepts.
+enum Act {
+    Cancel
+    // A replacement that doesn't read as the packet.
+    Garble
+    // A failed call that asked for a replacement first.
+    Fail
+    // A packet it builds and sends.
+    Send
+    Replace(List<u8>)
+}
+
+// Plugins that intercept packets, as `acts` says for each by number. Each call is kept in `seen`
+// as the plugin, the state it was in and its input in hex, and each replacement reported as
+// rejected in `rejections`.
+struct Interceptor {
+    acts: List<(u32, Act)> = List<(u32, Act)>()
+    state: u32 = 0
+    seen: List<String> = List<String>()
+    rejections: List<String> = List<String>()
+}
+
+impl NetPlugins for Interceptor {
+    fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
+        _ = target
+        _ = connection
+        var out = NetActions()
+        if kind != CALL_KIND_PACKET {
+            return out
+        }
+        self.seen.push("{plugin}@{self.state}:{hex(input)}")
+        for (p, act) in self.acts {
+            if p != plugin {
+                continue
+            }
+            match act {
+                Act.Cancel => {
+                    _ = out.cancel()
+                },
+                Act.Garble => {
+                    _ = out.replace([200u8])
+                },
+                Act.Fail => {
+                    _ = out.replace(command_body("failed"))
+                    out.failed = true
+                },
+                Act.Send => {
+                    _ = out.send_packet(PROTOCOL_STATE_PLAY, u32.wrap(clientbound_id(State.Play, "system_chat")), [7u8])
+                },
+                Act.Replace(data) => {
+                    _ = out.replace(data)
+                },
+            }
+        }
+        return out
+    }
+
+    fn in_state(mut self, state: u32) {
+        self.state = state
+    }
+
+    fn rejected(mut self, plugin: u32, name: String) {
+        self.rejections.push("{plugin} {name}")
+    }
+}
+
+// A chat command's body, without its ID.
+fn command_body(text: str) -> List<u8> {
+    var w = Writer.new()
+    w.string(String(text), 32767)
+    return w.into_bytes()
+}
+
+fn shown(got: List<u8>?) -> String {
+    return match got {
+        some(data) => hex(data),
+        none => String("none"),
+    }
+}
+
+fn serverbound_id(state: State, name: String) -> u32 {
+    let names = packet_names(state, Bound.Serverbound)
+    var at: usize? = none
+    for i in 0..names.len() {
+        if names[i] == name {
+            at = some(i)
+        }
+    }
+    yes(at != none, "a serverbound {name}")
+    return u32.wrap(at ?? 0)
+}
+
+// Which packets a plugin may intercept, and what the interceptions do, in order, to a chat
+// command (CAL-2071).
+fn intercepts() {
+    let chat = serverbound_id(State.Play, "chat_command")
+    check("{chat}", "{ServerboundChatCommand.id(State.Play)}", "chat_command's ID")
+    let n = PRIORITY_NORMAL
+    let o = PRIORITY_OBSERVE
+    let play = PROTOCOL_STATE_PLAY
+    let config = PROTOCOL_STATE_CONFIGURATION
+    let status = PROTOCOL_STATE_STATUS
+    let sb = DIRECTION_SERVERBOUND
+    check("{interceptable(play, sb, chat, n)} {interceptable(play, DIRECTION_CLIENTBOUND, 0, n)} {interceptable(PROTOCOL_STATE_LOGIN, sb, 0, n)}", "{STATUS_OK} {STATUS_UNSUPPORTED} {STATUS_UNSUPPORTED}", "chat, clientbound and login")
+    check("{interceptable(PROTOCOL_STATE_HANDSHAKE, sb, 0, n)} {interceptable(PROTOCOL_STATE_HANDSHAKE, sb, 1, n)} {interceptable(status, sb, 2, n)}", "{STATUS_OK} {STATUS_BAD_ARGUMENT} {STATUS_BAD_ARGUMENT}", "IDs past the handshake's and status's")
+    let past = u32.wrap(packet_names(State.Play, Bound.Serverbound).len())
+    check("{interceptable(play, sb, past, n)} {interceptable(play, sb, past - 1, n)} {interceptable(play, sb, chat, o + 1)} {interceptable(5, sb, 0, n)} {interceptable(play, 2, chat, n)}", "{STATUS_BAD_ARGUMENT} {STATUS_OK} {STATUS_BAD_ARGUMENT} {STATUS_BAD_ARGUMENT} {STATUS_BAD_ARGUMENT}", "play's last ID and bad arguments")
+    // What moves the client to another state stays Calcite's, and what times the connection is
+    // only shown.
+    check("{interceptable(config, sb, serverbound_id(State.Configuration, "finish_configuration"), o)} {interceptable(play, sb, serverbound_id(State.Play, "configuration_acknowledged"), o)}", "{STATUS_DENIED} {STATUS_DENIED}", "state changes")
+    for (state, at, name) in [(config, State.Configuration, "keep_alive"), (config, State.Configuration, "pong"), (play, State.Play, "keep_alive"), (play, State.Play, "pong"), (play, State.Play, "ping_request"), (status, State.Status, "ping_request")] {
+        let timing = serverbound_id(at, String(name))
+        check("{interceptable(state, sb, timing, n)} {interceptable(state, sb, timing, o)}", "{STATUS_DENIED} {STATUS_OK}", "{name} in {state}")
+    }
+    check(packet_name(play, chat), "play/minecraft:chat_command", "a packet's name")
+
+    var h = NetHooks()
+    yes(not h.intercepted(play, i32.wrap(chat)), "nothing's intercepted with no plugin")
+    check("{h.register_intercept(1, AbiHandle { raw: 7 }, play, sb, chat, n)}", "{STATUS_BAD_HANDLE}", "an interception without a subscription")
+    check("{h.register_intercept(2, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), play, sb, chat, n)}", "{STATUS_OK}", "plugin 2's")
+    check("{h.register_intercept(5, AbiHandle.make(HANDLE_SUBSCRIPTION, 1, 1), play, sb, chat, o)}", "{STATUS_OK}", "plugin 5's observer")
+    check("{h.register_intercept(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 2, 1), play, sb, chat, n)}", "{STATUS_OK}", "plugin 1's")
+    check("{h.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 3, 1), n)}", "{STATUS_OK}", "a handshake interception")
+    yes(h.active() and not h.intercepted(play, i32.wrap(chat)), "active, with nothing intercepted till loading ends")
+    h.freeze()
+    yes(h.intercepted(play, i32.wrap(chat)) and not h.intercepted(play, i32.wrap(chat) + 1) and not h.intercepted(config, i32.wrap(chat)), "only chat commands in play")
+    yes(not h.intercepted(PROTOCOL_STATE_HANDSHAKE, 0) and not h.intercepted(play, -1) and not h.intercepted(play, 300), "the handshake goes its own way, and no ID is nothing")
+    check("{h.register_intercept(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 4, 1), play, sb, chat, n)}", "{STATUS_WRONG_PHASE}", "an interception after loading")
+
+    // Plugin 1 runs first at normal priority, then 2, then the observer, each handed the command
+    // as the one before left it. Plugin 1's replacement doesn't read, so it's reported once and 2
+    // sees the client's; the observer's cancel changes nothing.
+    let hello = command_body("hello")
+    let bye = command_body("bye")
+    var driver: Interceptor? = some(Interceptor { acts: [(1u32, Act.Garble), (2u32, Act.Replace(bye.copy())), (5u32, Act.Cancel)] })
+    var con = ConnHooks { handle: 42 }
+    let first = h.intercept_with(mut driver, mut con, play, chat, hello.copy())
+    let again = h.intercept_with(mut driver, mut con, play, chat, hello.copy())
+    check("{shown(first)} {shown(again)}", "{hex(bye)} {hex(bye)}", "the command as plugin 2 left it")
+    let d = driver.take()!
+    check(d.seen.join(" "), "1@4:{hex(hello)} 2@4:{hex(hello)} 5@4:{hex(bye)} 1@4:{hex(hello)} 2@4:{hex(hello)} 5@4:{hex(bye)}", "the calls, in order")
+    check(d.rejections.join(", "), "1 play/minecraft:chat_command", "one report of the replacement that didn't read")
+
+    // A cancel ends it: nothing after sees the command. A failed call changes nothing, and what a
+    // call sends goes in the outbox.
+    var cancelling: Interceptor? = some(Interceptor { acts: [(1u32, Act.Cancel), (2u32, Act.Replace(bye.copy()))] })
+    check(shown(h.intercept_with(mut cancelling, mut con, play, chat, hello.copy())), "none", "a cancelled command")
+    let stopped = cancelling.take()!
+    check(stopped.seen.join(" "), "1@4:{hex(hello)}", "nothing sees a cancelled command")
+    var failing: Interceptor? = some(Interceptor { acts: [(1u32, Act.Fail), (2u32, Act.Send), (5u32, Act.Replace(bye.copy()))] })
+    check(shown(h.intercept_with(mut failing, mut con, play, chat, hello.copy())), hex(hello), "a failed call's replacement and an observer's are ignored")
+    let sent = con.take_outbox()
+    yes(sent.len() == 1 and sent[0].packet and sent[0].payload == packet_bytes(u32.wrap(clientbound_id(State.Play, "system_chat")), [7u8]), "what a packet call sends")
+}
+
+// Hooks with the test plugin, as `hooks` makes them, but intercepting the payloads a client sends
+// in configuration in place of the handshake.
+fn intercepting(plugin: own Scripted) -> NetHooks {
+    var h = NetHooks()
+    let open = (1u32 << PROTOCOL_STATE_LOGIN) | (1u32 << PROTOCOL_STATE_CONFIGURATION) | (1u32 << PROTOCOL_STATE_PLAY)
+    check("{h.register_channel(3, String("testmod:handshake"), open)}", "{STATUS_OK}", "the channel")
+    let (status, _) = h.register_task(3, String("testmod"), String("detect"))
+    check("{status}", "{STATUS_OK}", "the task")
+    let payload_id = u32.wrap(ServerboundCustomPayload.id(State.Configuration))
+    check("{h.register_intercept(3, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PROTOCOL_STATE_CONFIGURATION, DIRECTION_SERVERBOUND, payload_id, PRIORITY_NORMAL)}", "{STATUS_OK}", "the interception")
+    h.plugins = plugin
+    h.freeze()
+    return h
+}
+
+fn intercepted_tcp() {
+    // A payload the plugin cancels never reaches its task, and one it rewrites reaches it as
+    // rewritten: the client's `rewrite` is the task's `ok`, and configuration goes on.
+    var rig = joined(some(intercepting(Scripted())))
+    opening(mut rig, some(String("testmod:handshake")))
+    check(rig.client.next(), payload(String("testmod:handshake"), String("hello")), "the task's question")
+    rig.send(packet(ServerboundCustomPayload { channel: Identifier { namespace: "testmod", path: "handshake" }, payload: bytes("hush") }, State.Configuration))
+    rig.tick(50)
+    check(rig.client.next(), "nothing", "a cancelled answer isn't one")
+    yes(not rig.client.closed, "the client stays")
+    rig.send(packet(ServerboundCustomPayload { channel: Identifier { namespace: "testmod", path: "handshake" }, payload: bytes("rewrite") }, State.Configuration))
+    rig.tick(50)
+    check(rig.client.next(), "3:", "configuration ends once the rewritten answer's in")
+}
+
 pub fn main() {
     registration()
     handshakes()
@@ -927,5 +1145,7 @@ pub fn main() {
     channels()
     raw_sends()
     over_tcp()
+    intercepts()
+    intercepted_tcp()
     println("ok")
 }
