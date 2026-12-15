@@ -1,36 +1,36 @@
 ---
-title: calcite_v1 reference
-description: The calcite_v1 plugin ABI, generated from its one definition, plugins/api/v1/calcite_v1.toml.
+title: calcite_v1 参考
+description: calcite_v1 插件 ABI，由唯一定义 plugins/api/v1/calcite_v1.toml 生成。
 ---
 
-# calcite_v1 reference
+# calcite_v1 参考
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-Version 1.0, from [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). The design is in [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+版本 1.0，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
 
-The stable, flat ABI between Calcite and its plugins. Native plugins reach it through the host table handed to `calcite_v1_bind`; WASM plugins import the same functions from the module `calcite_v1`. Arguments are plain C and WASM values only: integers, floats, 64-bit handles, a context token, and pointer and length pairs into the plugin's own memory.
+Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v1_bind` 的宿主表调用，WASM 插件从 `calcite_v1` 模块导入相同的函数。参数仅为普通 C 和 WASM 值：整数、浮点数、64 位句柄、上下文令牌，以及指向插件自身内存的指针与长度对。
 
-## Calling convention {#calling-convention}
+## 调用约定 {#calling-convention}
 
-- Every function takes the context token first and returns an `i32`. A negative value is a [status](#statuses). Zero or more is success: 0, a count, a bool, or the length of a result in bytes, as the function says.
-- A `bool` is a `u32` 0 or 1, an enum is a `u32`, and handles and context tokens are `u64`.
-- A `str`, `bytes` or layout argument is a pointer and a length into the plugin's own memory. A `str` is UTF-8. A layout is its record's little-endian bytes, and `layouts:` is several records one after another.
-- A scalar result is written to an out pointer passed last. A `str`, `bytes` or layout result is written to a buffer passed last as a pointer and a capacity: the function returns the result's whole length, and if that's more than the capacity it writes nothing and the host keeps the bytes for this invocation (dropping them when it ends), so the caller grows the buffer and reads them with `take_result` without running the call again. The SDK does this itself.
-- Native plugins call through the `CalciteHostV1` table handed to `calcite_v1_bind`, whose slots are in function ID order and take the table's `host` pointer first. WASM plugins import each function from the module `calcite_v1` under its name. The SDK's `calcite.abi` module calls `calcite_v1_<name>` either way: its native shim defines them over the table, and on `wasm32` they're the imports.
-- The host calls a plugin only through its [exports](#exports), and the plugin pulls each call's input with `invocation_input`, so the host never writes into plugin memory uninvited.
-- Every call is checked the same way for native and WASM plugins: the token matches the exact token the host minted for a live invocation, its scope is one the function accepts, the load phase if the function needs it, the function's feature, and the capability it needs.
+- 每个函数都先接收上下文令牌，并返回 `i32`。负值为[状态](#statuses)。零或正数表示成功，可按函数定义为 0、计数、布尔值或结果字节数。
+- `bool` 是值为 0 或 1 的 `u32`，枚举是 `u32`，句柄和上下文令牌是 `u64`。
+- `str`、`bytes` 或布局参数由指向插件自身内存的指针和长度组成。`str` 使用 UTF-8。布局使用记录的小端序字节，`layouts:` 则依次排列多条记录。
+- 标量结果写入最后传入的输出指针。`str`、`bytes` 或布局结果写入最后以指针和容量传入的缓冲区。函数返回结果的完整长度；若超过容量则不写入，宿主为本次调用保留字节（调用结束时丢弃）。调用方可以扩容并用 `take_result` 读取，不必重跑原调用。SDK 会自行处理。
+- 原生插件通过交给 `calcite_v1_bind` 的 `CalciteHostV1` 表调用。表的槽位按函数 ID 排列，并以表的 `host` 指针为第一个参数。WASM 插件从 `calcite_v1` 模块按名称导入每个函数。SDK 的 `calcite.abi` 模块在两种情况下都调用 `calcite_v1_<name>`：原生桥接层通过表定义这些函数，而在 `wasm32` 上它们是导入函数。
+- 宿主仅通过插件的[导出](#exports)调用它；插件用 `invocation_input` 读取每次调用的输入，因此宿主不会擅自写入插件内存。
+- 原生和 WASM 插件的每次调用都执行相同检查：令牌与宿主为有效调用生成的令牌完全一致、作用域符合函数要求、在需要时处于加载阶段、宿主支持函数特性且插件具有所需能力。
 
-## Versioning {#versioning}
+## 版本规则 {#versioning}
 
-- A plugin built against major version N loads on any host of major version N (D35). The host reads `calcite_v1_plugin_abi` first and refuses another major version with a clear message.
-- A minor version only appends: functions, events, providers, enum values, statuses, features and capabilities, each marked with the version that added it. Function IDs are dense and never reused.
-- A plugin checks `has_feature` before relying on any feature but `core`. A function from a newer minor version returns `unsupported` on an older host: the native shim checks the table's `fn_count`, `struct_size` and non-NULL slot pointers, and the host links an unknown WASM import to a stub that returns it.
-- Functions marked protocol-pinned read or write raw packets. A plugin using them declares its `protocol` range in `plugin.toml`, and when the server's protocol is outside it the host refuses to load it and `/upgrade` refuses to go on by default. Everything else is version-resilient: IDs are resolved by name at load, never baked into the plugin.
+- 针对主版本 N 构建的插件可以加载到任何主版本为 N 的宿主（D35）。宿主先读取 `calcite_v1_plugin_abi`，并以明确消息拒绝不同的主版本。
+- 次版本只新增函数、事件、提供器、枚举值、状态、特性和能力，每项都标记其引入版本。函数 ID 连续且不复用。
+- 除 `core` 外，插件依赖任何特性前都要检查 `has_feature`。较新次版本的函数在较旧宿主上返回 `unsupported`：原生桥接层检查表中的 `fn_count`、`struct_size` 和槽位指针是否非 NULL，宿主则将未知 WASM 导入链接到返回该状态的桩函数。
+- 标记为依赖协议版本的函数读写原始数据包。使用它们的插件在 `plugin.toml` 中声明 `protocol` 范围。服务端协议超出范围时，宿主拒绝加载插件，`/upgrade` 默认不继续。其余函数不依赖协议版本：加载时按名称解析 ID，不在插件中写死。
 
-## Pages {#pages}
+## 页面 {#pages}
 
-| Page | Covers |
+| 页面 | 内容 |
 | --- | --- |
 | [Core](core.md) | The ABI version, features, capabilities, errors, logging, and the input and output of the current invocation. |
 | [Server, time and randomness](server.md) | Game time, the tick's wall clock, the player directory, broadcasts and the plugin's own deterministic random streams (D44). |
@@ -56,122 +56,122 @@ The stable, flat ABI between Calcite and its plugins. Native plugins reach it th
 | [Async I/O](async.md) | Off-tick I/O whose completions enter the tick as recorded inputs, so `--replay` reproduces them without the outside world (D21). |
 | [Protocol and connections](net.md) | Raw packets, the handshake, custom payload channels, configuration tasks, registry remapping and login decisions. Raw packet functions are protocol-pinned. |
 | [Management RPC](rpc.md) | Methods a plugin adds to the management server's JSON-RPC API, which its clients call. |
-| [Events](events.md) | Every event, its scopes and its fields. |
-| [Providers](providers.md) | Every replaceable game system and its ops. |
-| [Types](types.md) | Enums and the layouts of bulk records. |
+| [事件](events.md) | 所有事件及其作用域和字段。 |
+| [提供器](providers.md) | 所有可替换的游戏系统及其操作。 |
+| [类型](types.md) | 枚举及批量记录的布局。 |
 
-## Statuses {#statuses}
+## 状态 {#statuses}
 
-| Status | Code | Means |
+| 状态 | 代码 | 含义 |
 | --- | --- | --- |
-| `ok` | 0 | The call succeeded. |
-| `bad_argument` | -1 | An argument is out of range, an enum value isn't defined, or a pointer and length don't fit in the plugin's memory. |
-| `bad_handle` | -2 | A handle is null where one is required, or of the wrong kind. |
-| `stale_handle` | -3 | A handle's generation no longer matches its slot: the player left, the entity was removed, or the task ended. |
-| `unsupported` | -4 | This host doesn't provide the function or its feature, or a newer minor version added it. Check `has_feature` first. |
-| `wrong_scope` | -5 | The function can't be called from the scope of this context token, such as a region function from a worldgen worker. |
-| `wrong_phase` | -6 | The function isn't valid at this point: it's only valid while the plugin loads, before the world does, and the load has finished; or it changes something and the call only reads, as `mob_ai`'s `sense` does; or it hands a provider's call on outside that call, or a second time in one. |
-| `missing_capability` | -7 | The plugin wasn't granted the capability the function needs. |
-| `stale_context` | -8 | The context token doesn't match a live invocation, or belongs to one that has ended, so its views are gone. |
-| `not_found` | -9 | The named thing doesn't exist: an ID, a world, a player, a service or a stored record. |
-| `denied` | -10 | The host refused the request, such as a teleport another plugin cancelled or a permission the player lacks. |
-| `out_of_region` | -11 | A position or entity is outside the chunks the calling region owns. Send a message to reach it instead. |
-| `conflict` | -12 | The name, ID or exclusive provider target is already taken by another plugin. |
-| `bad_utf8` | -13 | A string argument isn't valid UTF-8. |
-| `bad_layout` | -14 | A bulk buffer's length doesn't match its layout, or NBT bytes don't decode. |
-| `budget_exceeded` | -15 | The plugin ran past its tick or worldgen budget, and the host stopped the invocation. |
-| `protocol_mismatch` | -16 | A protocol-pinned call doesn't match the protocol version this server speaks, or the plugin's declared `protocol` range. |
-| `io_error` | -17 | An async operation failed outside the plugin: the network, the disk or the database. |
-| `pending` | -18 | An async operation hasn't completed yet. |
-| `internal` | -19 | The host failed in a way the plugin can't fix. The host logs the details. |
-| `service_failed` | -20 | The service a `service_call` reached, or the provider `provider_call_next` reached, panicked, trapped, ran past its own budget or answered over 1 MiB. Nothing it did stands. |
+| `ok` | 0 | 调用成功。 |
+| `bad_argument` | -1 | 参数超出范围，枚举值未定义，或指针和长度超出插件内存。 |
+| `bad_handle` | -2 | 需要句柄时收到空句柄，或句柄类型有误。 |
+| `stale_handle` | -3 | 句柄代数与槽位不再匹配，例如玩家离开、实体被移除或任务结束。 |
+| `unsupported` | -4 | 此宿主不提供该函数或其特性，或函数由较新的次版本添加。请先检查 `has_feature`。 |
+| `wrong_scope` | -5 | 当前上下文令牌的作用域不允许调用该函数，例如在世界生成工作线程上调用区域函数。 |
+| `wrong_phase` | -6 | 此时无法调用函数：它只允许在世界加载前的插件加载阶段调用，而该阶段已结束；或它会修改状态，但调用只允许读取，如 `mob_ai` 的 `sense`；或它在提供器调用之外转交操作，或在同一次调用中再次转交。 |
+| `missing_capability` | -7 | 插件未获得此函数所需的能力。 |
+| `stale_context` | -8 | 上下文令牌不匹配任何有效调用，或它所属的调用已结束，相关视图已失效。 |
+| `not_found` | -9 | 按名称指定的项不存在，例如 ID、世界、玩家、服务或存储记录。 |
+| `denied` | -10 | 宿主拒绝请求，例如传送被另一插件取消，或玩家缺少权限。 |
+| `out_of_region` | -11 | 位置或实体不在调用区域拥有的区块中。请改用消息访问。 |
+| `conflict` | -12 | 名称、ID 或独占提供器目标已被另一个插件占用。 |
+| `bad_utf8` | -13 | 字符串参数不是有效的 UTF-8。 |
+| `bad_layout` | -14 | 批量缓冲区的长度与布局不符，或 NBT 字节无法解码。 |
+| `budget_exceeded` | -15 | 插件超出游戏刻或世界生成预算，宿主已停止调用。 |
+| `protocol_mismatch` | -16 | 依赖协议版本的调用与服务端协议版本或插件声明的 `protocol` 范围不符。 |
+| `io_error` | -17 | 异步操作在插件之外失败，原因来自网络、磁盘或数据库。 |
+| `pending` | -18 | 异步操作尚未完成。 |
+| `internal` | -19 | 宿主发生了插件无法修复的故障。宿主会记录详细信息。 |
+| `service_failed` | -20 | `service_call` 调用的服务或 `provider_call_next` 调用的提供器发生恐慌、陷阱、超出其预算，或返回超过 1 MiB。其操作均不生效。 |
 
-## Scopes {#scopes}
+## 作用域 {#scopes}
 
-| Scope | Token value | SDK type | Covers |
+| 作用域 | 令牌值 | SDK 类型 | 范围 |
 | --- | --- | --- | --- |
-| `region` | 1 | `RegionCtx` | A region's tick: events, player commands, tasks on players, entities and chunks, and messages to a position. Views of anything in the region are valid until the handler returns (D16, D50). |
-| `global` | 2 | `GlobalCtx` | The global phase on one thread: loading and unloading, `@every` timers, messages to the global instance, and console commands. It reaches regions only through messages. |
-| `worldgen` | 3 | `WorldgenCtx` | A chunk worker thread: a generation stage or a chunk storage call. Stateless, and seeded per world seed, plugin, chunk and stage, so calls may run in any order and in parallel. |
-| `net` | 4 | `NetCtx` | A connection's network handling: status pings, login, configuration, raw packets and custom payloads, before or outside the region tick. |
+| `region` | 1 | `RegionCtx` | 区域的刻处理：事件、玩家命令、玩家、实体和区块上的任务，以及发往某位置的消息。区域内对象的视图在处理器返回前有效（D16、D50）。 |
+| `global` | 2 | `GlobalCtx` | 在单线程上执行的全局阶段：加载与卸载、`@every` 定时器、发送给全局实例的消息和控制台命令。只能通过消息访问区域。 |
+| `worldgen` | 3 | `WorldgenCtx` | 区块工作线程：区块生成阶段或区块存储调用。调用无状态，按世界种子、插件、区块和阶段派生随机种子，因而可任意排序和并行执行。 |
+| `net` | 4 | `NetCtx` | 连接的网络处理：区域刻之前或之外的状态探测、登录、配置、原始数据包和自定义载荷。 |
 
-## Context tokens {#context-tokens}
+## 上下文令牌 {#context-tokens}
 
-The context token is a `u64` minted by the host for each invocation: the invocation slot in bits 0 to 31, its serial in bits 32 to 55, the scope (1 region, 2 global, 3 worldgen, 4 net) in bits 56 to 59, and flags in bits 60 to 63, where bit 60 marks the load phase. Every function takes it first. A token that doesn't match the exact token the host minted for a live invocation gives `stale_context`.
+上下文令牌是宿主为每次调用生成的 `u64`：第 0 至 31 位是调用槽位，第 32 至 55 位为序列号，第 56 至 59 位为作用域（1 区域、2 全局、3 世界生成、4 网络），第 60 至 63 位为标志，其中第 60 位标记加载阶段。每个函数都首先接收该令牌。若令牌与宿主为仍有效的调用生成的令牌不完全一致，则返回 `stale_context`。
 
-## Handles {#handles}
+## 句柄 {#handles}
 
-A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bits 32 to 55 and the handle kind in bits 56 to 63. Zero is the null handle. A handle whose generation no longer matches its slot gives `stale_handle`. For a `registry_entry` handle the index is the entry's runtime numeric ID in its registry, which bulk buffers carry as a `u32`, except during pack discovery. A custom entry in a pack-backed registry then has bit 31 set in its index. Its handle remains valid for `id_name`; resolve the name again after load for the numeric ID.
+句柄是 `u64`：第 0 至 31 位为槽位索引，第 32 至 55 位为槽位代数，第 56 至 63 位为句柄类型。零为空句柄。代数与槽位不再匹配的句柄会得到 `stale_handle`。对 `registry_entry` 句柄，索引是条目在注册表中的运行时数字 ID，批量缓冲区以 `u32` 携带，数据包发现期间除外。此时由数据包提供的注册表中，自定义条目索引的第 31 位置位。其句柄仍可用于 `id_name`；加载后再次解析名称可取得数字 ID。
 
-| Kind | Code | Storable | Is |
+| 类型 | 代码 | 可保存 | 含义 |
 | --- | --- | --- | --- |
-| `player` | 1 | 是 | An online or known player. |
-| `entity` | 2 | 是 | An entity in a loaded chunk. |
-| `world` | 3 | 是 | A loaded world (a dimension). |
-| `chunk` | 4 | 是 | A chunk column, for chunk data and chunk tasks. |
-| `inventory` | 5 | 否 | A container's or player's inventory, or a virtual container. |
-| `registry_entry` | 6 | 是 | An entry valid for this server run. Its index is the runtime ID unless bit 31 is set during pack discovery. Resolve the name after load for the final ID. |
-| `task` | 7 | 是 | A scheduled task. |
-| `scratch` | 8 | 否 | A host-owned scratch buffer holding a large result, read in slices from an offset with `scratch_read` and released with `scratch_free` (or when the invocation ends). |
-| `connection` | 9 | 否 | A client connection, from the handshake on. In a net call, `0x0900000000000000` (kind 9, generation and slot zero) names the current connection. Region and global calls require a live handle. |
-| `config_task` | 10 | 是 | A configuration task the plugin registered. |
-| `virtual_object` | 11 | 是 | A packet-only object shown to chosen players. |
-| `async_op` | 12 | 是 | An async I/O operation in flight or completed. |
-| `service` | 13 | 是 | A service one plugin exports for others. |
-| `subscription` | 14 | 是 | An event or packet subscription. |
-| `provider` | 15 | 是 | A claim on a game system. |
-| `command` | 16 | 是 | A registered command. |
-| `rpc_method` | 17 | 是 | A method registered on the management server's JSON-RPC API. |
+| `player` | 1 | 是 | 在线或已知的玩家。 |
+| `entity` | 2 | 是 | 已加载区块中的实体。 |
+| `world` | 3 | 是 | 已加载的世界（维度）。 |
+| `chunk` | 4 | 是 | 用于区块数据和区块任务的区块列。 |
+| `inventory` | 5 | 否 | 容器或玩家的物品栏，或者虚拟容器。 |
+| `registry_entry` | 6 | 是 | 本次服务端运行中有效的条目。索引为运行时 ID，除非数据包发现期间第 31 位已置位。加载后通过名称解析最终 ID。 |
+| `task` | 7 | 是 | 已调度的任务。 |
+| `scratch` | 8 | 否 | 由宿主管理、保存大结果的临时缓冲区。用 `scratch_read` 从偏移处分段读取，用 `scratch_free` 释放（调用结束时也会释放）。 |
+| `connection` | 9 | 否 | 从握手开始的客户端连接。在网络调用中，`0x0900000000000000`（类型 9，代数和槽位为零）指当前连接。区域和全局调用需要有效句柄。 |
+| `config_task` | 10 | 是 | 插件注册的配置任务。 |
+| `virtual_object` | 11 | 是 | 仅通过数据包向指定玩家显示的对象。 |
+| `async_op` | 12 | 是 | 正在进行或已完成的异步 I/O 操作。 |
+| `service` | 13 | 是 | 一个插件为其他插件导出的服务。 |
+| `subscription` | 14 | 是 | 事件或数据包订阅。 |
+| `provider` | 15 | 是 | 对游戏系统的声明。 |
+| `command` | 16 | 是 | 已注册的命令。 |
+| `rpc_method` | 17 | 是 | 在管理服务器 JSON-RPC API 中注册的方法。 |
 
-## Features {#features}
+## 特性 {#features}
 
-| Feature | Bit | Since | Covers |
+| 特性 | 位 | 引入版本 | 范围 |
 | --- | --- | --- | --- |
-| `core` | 0 | 1.0 | Logging, time, IDs, text, players, entities, worlds, blocks, inventories, events, commands, permissions, data, config, tasks and messages. Every host has it. |
-| `worldgen` | 1 | 1.0 | Worldgen providers and the worldgen functions that read and write a chunk stage's sections. |
-| `dynamic_worlds` | 2 | 1.0 | Creating and unloading worlds at run time, with custom generators and chunk storage. |
-| `custom_registries` | 3 | 1.0 | Registering custom blocks, block states, items, data components, entities, block entities, fluids, menus, recipes, particles and sounds before the world loads. |
-| `providers` | 4 | 1.0 | Claiming replaceable game systems: mob AI, pathfinding, spawning, combat, physics, block rules, loot, recipes, trades, chunk storage, authentication, permissions and per-player views. |
+| `core` | 0 | 1.0 | 日志、时间、ID、文本、玩家、实体、世界、方块、物品栏、事件、命令、权限、数据、配置、任务和消息。所有宿主均支持。 |
+| `worldgen` | 1 | 1.0 | 世界生成提供器，以及在区块生成阶段读写区段的世界生成函数。 |
+| `dynamic_worlds` | 2 | 1.0 | 在运行时创建和卸载世界，可使用自定义生成器和区块存储。 |
+| `custom_registries` | 3 | 1.0 | 在世界加载前注册自定义方块、方块状态、物品、数据组件、实体、方块实体、流体、菜单、配方、粒子和声音。 |
+| `providers` | 4 | 1.0 | 声明可替换的游戏系统：生物 AI、寻路、生成、战斗、物理、方块规则、战利品、配方、交易、区块存储、身份验证、权限和玩家独立视图。 |
 | `virtual` | 5 | 1.0 | 仅通过数据包向指定玩家显示的对象：虚拟方块和实体、全息图、Boss 栏、侧栏计分板、队伍和 Tab 列表条目。其他类型及 `inventory_open_virtual` 返回 `unsupported`。 |
-| `async_io` | 6 | 1.0 | Off-tick HTTP, files in the plugin's folder, a per-plugin SQLite database and sockets, whose results enter the tick as recorded inputs (D21). |
-| `raw_packets` | 7 | 1.0 | Protocol-pinned access to raw packets and the handshake. A plugin using it declares its `protocol` range in `plugin.toml`. |
-| `modded_clients` | 8 | 1.0 | Configuration tasks, custom payload channels and per-connection registry remapping, for server-side ports of client mods. |
-| `services` | 9 | 1.0 | Services one plugin exports and others call, across native and WASM plugins. |
-| `plugin_events` | 10 | 1.0 | Events one plugin defines and fires, which other plugins subscribe to. Native and WebAssembly plugins have it; a plugin on another runtime doesn't. |
-| `management_rpc` | 11 | 1.0 | Methods a plugin adds to the management server's JSON-RPC API. |
+| `async_io` | 6 | 1.0 | 在刻处理之外执行的 HTTP、插件目录中的文件、每个插件的 SQLite 数据库和套接字，结果作为记录输入进入游戏刻（D21）。 |
+| `raw_packets` | 7 | 1.0 | 依赖特定协议版本的原始数据包与握手访问。使用此功能的插件在 `plugin.toml` 中声明 `protocol` 范围。 |
+| `modded_clients` | 8 | 1.0 | 用于客户端模组的服务端移植：配置任务、自定义载荷通道和按连接重新映射注册表。 |
+| `services` | 9 | 1.0 | 由一个插件导出、供其他插件调用的服务，可跨原生和 WASM 插件使用。 |
+| `plugin_events` | 10 | 1.0 | 由一个插件定义和触发、供其他插件订阅的事件。支持原生和 WebAssembly 插件；其他运行时的插件不支持。 |
+| `management_rpc` | 11 | 1.0 | 插件添加到管理服务器 JSON-RPC API 的方法。 |
 
-## Capabilities {#capabilities}
+## 能力 {#capabilities}
 
-A plugin requests capabilities in `plugin.toml`. Those granted on request need nothing more; the rest need the operator to grant them in `plugins/capabilities.toml` (D15).
+插件在 `plugin.toml` 中申请能力。申请即授予的能力不需额外处理，其余必须由管理员在 `plugins/capabilities.toml` 中授予（D15）。
 
-| Capability | Bit | Granted on request | Allows |
+| 能力 | 位 | 申请即授予 | 允许的操作 |
 | --- | --- | --- | --- |
-| `events` | 0 | 是 | Subscribe to events and change their outcome. |
-| `commands` | 1 | 是 | Register commands and reply to their senders. |
-| `world_write` | 2 | 是 | Change blocks, block entities, entities and inventories. |
-| `player_admin` | 3 | 是 | Kick and transfer players and change their game mode or abilities. |
-| `persistence` | 4 | 是 | Store saved and session data beside the world (D36). |
-| `messaging` | 5 | 是 | Send messages to other plugins, define plugin events, and export and call services. |
-| `virtual` | 6 | 是 | Show packet-only objects and virtual containers to players. |
-| `files` | 7 | 是 | Read and write files inside the plugin's own folder. |
-| `sqlite` | 8 | 是 | Use the plugin's own SQLite database. |
-| `registries` | 9 | 否 | Register custom content, which changes saved worlds and what clients must know. |
-| `providers` | 10 | 否 | Wrap or replace a game system. |
-| `dynamic_worlds` | 11 | 否 | Create and unload worlds. |
-| `console` | 12 | 否 | Run commands as the console. |
-| `net_http` | 13 | 否 | Make HTTP and HTTPS requests to other hosts. |
-| `sockets` | 14 | 否 | Open TCP, UDP and WebSocket connections. |
-| `raw_packets` | 15 | 否 | Read, change and cancel the raw packets clients send and are sent, send raw packets, and change handshakes. |
-| `auth` | 16 | 否 | Decide logins as the authentication provider. |
-| `modded_clients` | 17 | 否 | Register custom payload channels and configuration tasks, send custom payloads, remap registry IDs per connection, register items with no `base`, which only a modded client shows, and register blocks a vanilla client would be shown otherwise than the server has them. |
-| `session_op` | 18 | 否 | Override online players' operator levels until disconnect. Requires an explicit grant, even for trusted plugins. |
-| `management_rpc` | 19 | 否 | Register methods on the management server's JSON-RPC API, which its clients call with the management secret. |
+| `events` | 0 | 是 | 订阅事件并更改其结果。 |
+| `commands` | 1 | 是 | 注册命令并回复发送者。 |
+| `world_write` | 2 | 是 | 更改方块、方块实体、实体和物品栏。 |
+| `player_admin` | 3 | 是 | 踢出和转移玩家，更改其游戏模式或能力。 |
+| `persistence` | 4 | 是 | 在世界数据旁存储持久数据和会话数据（D36）。 |
+| `messaging` | 5 | 是 | 向其他插件发送消息、定义插件事件，以及导出和调用服务。 |
+| `virtual` | 6 | 是 | 向玩家显示仅通过数据包呈现的对象和虚拟容器。 |
+| `files` | 7 | 是 | 读写插件自身目录内的文件。 |
+| `sqlite` | 8 | 是 | 使用插件自身的 SQLite 数据库。 |
+| `registries` | 9 | 否 | 注册自定义内容，这会更改保存的世界及客户端需要掌握的信息。 |
+| `providers` | 10 | 否 | 包装或替换游戏系统。 |
+| `dynamic_worlds` | 11 | 否 | 创建和卸载世界。 |
+| `console` | 12 | 否 | 以控制台身份执行命令。 |
+| `net_http` | 13 | 否 | 向其他主机发出 HTTP 和 HTTPS 请求。 |
+| `sockets` | 14 | 否 | 打开 TCP、UDP 和 WebSocket 连接。 |
+| `raw_packets` | 15 | 否 | 读取、修改和取消客户端收发的原始数据包，发送原始数据包并更改握手。 |
+| `auth` | 16 | 否 | 作为身份验证提供器决定是否允许登录。 |
+| `modded_clients` | 17 | 否 | 注册自定义载荷通道和配置任务、发送自定义载荷、按连接重新映射注册表 ID、注册只有模组客户端才能显示的无 `base` 物品，以及注册原版客户端看到的外观与服务端不同的方块。 |
+| `session_op` | 18 | 否 | 覆盖在线玩家的管理员等级，直至断开连接。即使受信任的插件也必须得到明确授权。 |
+| `management_rpc` | 19 | 否 | 在管理服务器的 JSON-RPC API 中注册方法；客户端使用管理密钥调用它们。 |
 
-### Imports by capability {#imports-by-capability}
+### 按能力划分的导入 {#imports-by-capability}
 
-A `plugin.wasm` that imports one of these `calcite_v1` functions must ask for its capability in `plugin.toml`. The plugin directory checks an upload's imports against this table before review. Functions not listed need no capability.
+若 `plugin.wasm` 导入这些 `calcite_v1` 函数之一，必须在 `plugin.toml` 中申请相应能力。插件目录在审核前按此表检查上传文件的导入。未列出的函数无需能力。
 
-| Capability | Imports |
+| 能力 | 导入 |
 | --- | --- |
 | `events` | `event_subscribe`, `event_lookup` |
 | `commands` | `command_register` |
@@ -194,12 +194,12 @@ A `plugin.wasm` that imports one of these `calcite_v1` functions must ask for it
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |
 | `management_rpc` | `rpc_register` |
 
-## Exports {#exports}
+## 导出 {#exports}
 
-| Symbol | C signature | Returns | Does |
+| 符号 | C 签名 | 返回值 | 用途 |
 | --- | --- | --- | --- |
-| `calcite_v1_plugin_abi` | `uint32_t calcite_v1_plugin_abi(void)` | The ABI version the plugin was built against, as `major << 16 \| minor`. | Read before anything else. A plugin whose major version differs from the host's is refused with a clear message (D35). |
-| `calcite_v1_bind` | `uint32_t calcite_v1_bind(const CalciteHostV1* host)` | The plugin's ABI version on success, or 0 if the table is invalid or its major version differs. | Native plugins only. Hands the plugin the host table, which the SDK's native shim keeps and calls through. The host calls it once, after `calx_init` and before `on_load`. Native only. |
-| `calcite_v1_on_load` | `int32_t calcite_v1_on_load(uint64_t ctx)` | Zero or more on success; a negative status fails the load, and the host logs it. | The plugin's load, in a global context in the load phase: register commands, permissions, events, registries, providers and services here. |
-| `calcite_v1_on_unload` | `int32_t calcite_v1_on_unload(uint64_t ctx)` | Zero or more on success. | The plugin's unload, in a global context, before a reload, a hot restart's handoff or shutdown. Host-owned data stays with the host. |
-| `calcite_v1_on_call` | `int32_t calcite_v1_on_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t input_len)` | Zero or more on success; a negative status counts as a fault toward auto-disable (D25). | Every other call from the host to the plugin: events, commands, tasks, messages, provider operations, services, async completions, packets and configuration tasks. |
+| `calcite_v1_plugin_abi` | `uint32_t calcite_v1_plugin_abi(void)` | 构建插件时使用的 ABI 版本，格式为 `major << 16 \| minor`。 | 在其他操作之前读取。主版本与宿主不同的插件会被拒绝，并给出明确提示（D35）。 |
+| `calcite_v1_bind` | `uint32_t calcite_v1_bind(const CalciteHostV1* host)` | 成功时返回插件的 ABI 版本；表无效或主版本不同时返回 0。 | 仅限原生插件。将宿主表交给插件，由 SDK 的原生桥接层保存并通过它调用。宿主只调用一次，在 `calx_init` 之后、`on_load` 之前。 仅限原生。 |
+| `calcite_v1_on_load` | `int32_t calcite_v1_on_load(uint64_t ctx)` | 成功时为零或正数；负状态使加载失败，并由宿主记录。 | 插件加载，在加载阶段的全局上下文中执行。请在此注册命令、权限、事件、注册表内容、提供器和服务。 |
+| `calcite_v1_on_unload` | `int32_t calcite_v1_on_unload(uint64_t ctx)` | 成功时为零或正数。 | 在重载、热重启交接或关闭前，在全局上下文中卸载插件。宿主所有的数据保留在宿主中。 |
+| `calcite_v1_on_call` | `int32_t calcite_v1_on_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t input_len)` | 成功时为零或正数；负状态计为一次故障，计入自动禁用阈值（D25）。 | 宿主到插件的其余所有调用：事件、命令、任务、消息、提供器操作、服务、异步完成通知、数据包和配置任务。 |

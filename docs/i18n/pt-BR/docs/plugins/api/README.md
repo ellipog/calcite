@@ -1,36 +1,36 @@
 ---
-title: calcite_v1 reference
-description: The calcite_v1 plugin ABI, generated from its one definition, plugins/api/v1/calcite_v1.toml.
+title: Referência de calcite_v1
+description: A ABI de plugins calcite_v1, gerada a partir de sua única definição em plugins/api/v1/calcite_v1.toml.
 ---
 
-# calcite_v1 reference
+# Referência de calcite_v1
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Version 1.0, from [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). The design is in [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versão 1.0, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
-The stable, flat ABI between Calcite and its plugins. Native plugins reach it through the host table handed to `calcite_v1_bind`; WASM plugins import the same functions from the module `calcite_v1`. Arguments are plain C and WASM values only: integers, floats, 64-bit handles, a context token, and pointer and length pairs into the plugin's own memory.
+A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a tabela do host recebida em `calcite_v1_bind`; plugins WASM importam as mesmas funções do módulo `calcite_v1`. Os argumentos são valores simples de C e WASM: inteiros, valores de ponto flutuante, identificadores de 64 bits, um token de contexto e pares de ponteiro e comprimento na memória do próprio plugin.
 
-## Calling convention {#calling-convention}
+## Convenção de chamada {#calling-convention}
 
-- Every function takes the context token first and returns an `i32`. A negative value is a [status](#statuses). Zero or more is success: 0, a count, a bool, or the length of a result in bytes, as the function says.
-- A `bool` is a `u32` 0 or 1, an enum is a `u32`, and handles and context tokens are `u64`.
-- A `str`, `bytes` or layout argument is a pointer and a length into the plugin's own memory. A `str` is UTF-8. A layout is its record's little-endian bytes, and `layouts:` is several records one after another.
-- A scalar result is written to an out pointer passed last. A `str`, `bytes` or layout result is written to a buffer passed last as a pointer and a capacity: the function returns the result's whole length, and if that's more than the capacity it writes nothing and the host keeps the bytes for this invocation (dropping them when it ends), so the caller grows the buffer and reads them with `take_result` without running the call again. The SDK does this itself.
-- Native plugins call through the `CalciteHostV1` table handed to `calcite_v1_bind`, whose slots are in function ID order and take the table's `host` pointer first. WASM plugins import each function from the module `calcite_v1` under its name. The SDK's `calcite.abi` module calls `calcite_v1_<name>` either way: its native shim defines them over the table, and on `wasm32` they're the imports.
-- The host calls a plugin only through its [exports](#exports), and the plugin pulls each call's input with `invocation_input`, so the host never writes into plugin memory uninvited.
-- Every call is checked the same way for native and WASM plugins: the token matches the exact token the host minted for a live invocation, its scope is one the function accepts, the load phase if the function needs it, the function's feature, and the capability it needs.
+- Toda função recebe primeiro o token de contexto e retorna um `i32`. Um valor negativo é um [status](#statuses). Zero ou mais indica sucesso: 0, uma contagem, um booleano ou o comprimento do resultado em bytes, conforme a função.
+- Um `bool` é um `u32` de valor 0 ou 1, um enum é um `u32`, e identificadores e tokens de contexto são `u64`.
+- Um argumento `str`, `bytes` ou de layout é um ponteiro e um comprimento na memória do plugin. Um `str` usa UTF-8. Um layout contém os bytes little-endian do registro e `layouts:` concatena vários registros.
+- Um resultado escalar é escrito no ponteiro de saída passado por último. Um resultado `str`, `bytes` ou de layout é escrito no buffer passado por último como ponteiro e capacidade. A função retorna o comprimento total. Se exceder a capacidade, não escreve nada e o host guarda os bytes até o fim da invocação. Quem chamou aumenta o buffer e lê com `take_result` sem repetir a chamada. O SDK faz isso automaticamente.
+- Plugins nativos chamam pela tabela `CalciteHostV1` entregue a `calcite_v1_bind`. Seus slots seguem a ordem dos IDs das funções e recebem primeiro o ponteiro `host` da tabela. Plugins WASM importam cada função de `calcite_v1` pelo nome. O módulo `calcite.abi` do SDK chama `calcite_v1_<name>` nos dois casos: a camada nativa define as funções sobre a tabela; em `wasm32`, são as importações.
+- O host só chama o plugin por suas [exportações](#exports). O plugin obtém a entrada com `invocation_input`, então o host não escreve na memória dele sem solicitação.
+- As mesmas verificações valem para plugins nativos e WASM: o token coincide com o emitido para uma invocação ativa, o escopo é aceito pela função, a fase é de carregamento se exigida, o recurso está disponível e a capacidade necessária foi concedida.
 
-## Versioning {#versioning}
+## Versionamento {#versioning}
 
-- A plugin built against major version N loads on any host of major version N (D35). The host reads `calcite_v1_plugin_abi` first and refuses another major version with a clear message.
-- A minor version only appends: functions, events, providers, enum values, statuses, features and capabilities, each marked with the version that added it. Function IDs are dense and never reused.
-- A plugin checks `has_feature` before relying on any feature but `core`. A function from a newer minor version returns `unsupported` on an older host: the native shim checks the table's `fn_count`, `struct_size` and non-NULL slot pointers, and the host links an unknown WASM import to a stub that returns it.
-- Functions marked protocol-pinned read or write raw packets. A plugin using them declares its `protocol` range in `plugin.toml`, and when the server's protocol is outside it the host refuses to load it and `/upgrade` refuses to go on by default. Everything else is version-resilient: IDs are resolved by name at load, never baked into the plugin.
+- Um plugin compilado para a versão principal N carrega em qualquer host da mesma versão principal (D35). O host lê primeiro `calcite_v1_plugin_abi` e recusa outras versões principais com uma mensagem clara.
+- Uma versão secundária só acrescenta funções, eventos, provedores, valores de enum, status, recursos e capacidades. Cada item indica a versão que o acrescentou. Os IDs das funções são consecutivos e nunca são reutilizados.
+- O plugin verifica `has_feature` antes de depender de qualquer recurso além de `core`. Uma função de uma versão secundária mais nova retorna `unsupported` num host antigo: a camada nativa verifica `fn_count`, `struct_size` e se os ponteiros dos slots não são NULL. O host vincula uma importação WASM desconhecida a uma função auxiliar que retorna esse status.
+- Funções marcadas como vinculadas ao protocolo leem ou gravam pacotes brutos. O plugin que as usa declara seu intervalo de `protocol` em `plugin.toml`. Se o protocolo do servidor estiver fora do intervalo, o host não o carrega e `/upgrade` não prossegue por padrão. As demais toleram mudanças de versão: os IDs são resolvidos pelo nome no carregamento, nunca fixados no plugin.
 
-## Pages {#pages}
+## Páginas {#pages}
 
-| Page | Covers |
+| Página | Conteúdo |
 | --- | --- |
 | [Core](core.md) | The ABI version, features, capabilities, errors, logging, and the input and output of the current invocation. |
 | [Server, time and randomness](server.md) | Game time, the tick's wall clock, the player directory, broadcasts and the plugin's own deterministic random streams (D44). |
@@ -56,122 +56,122 @@ The stable, flat ABI between Calcite and its plugins. Native plugins reach it th
 | [Async I/O](async.md) | Off-tick I/O whose completions enter the tick as recorded inputs, so `--replay` reproduces them without the outside world (D21). |
 | [Protocol and connections](net.md) | Raw packets, the handshake, custom payload channels, configuration tasks, registry remapping and login decisions. Raw packet functions are protocol-pinned. |
 | [Management RPC](rpc.md) | Methods a plugin adds to the management server's JSON-RPC API, which its clients call. |
-| [Events](events.md) | Every event, its scopes and its fields. |
-| [Providers](providers.md) | Every replaceable game system and its ops. |
-| [Types](types.md) | Enums and the layouts of bulk records. |
+| [Eventos](events.md) | Todos os eventos, seus escopos e campos. |
+| [Provedores](providers.md) | Todos os sistemas de jogo substituíveis e suas operações. |
+| [Tipos](types.md) | Enums e layouts de registros em lote. |
 
-## Statuses {#statuses}
+## Status {#statuses}
 
-| Status | Code | Means |
+| Status | Código | Significado |
 | --- | --- | --- |
-| `ok` | 0 | The call succeeded. |
-| `bad_argument` | -1 | An argument is out of range, an enum value isn't defined, or a pointer and length don't fit in the plugin's memory. |
-| `bad_handle` | -2 | A handle is null where one is required, or of the wrong kind. |
-| `stale_handle` | -3 | A handle's generation no longer matches its slot: the player left, the entity was removed, or the task ended. |
-| `unsupported` | -4 | This host doesn't provide the function or its feature, or a newer minor version added it. Check `has_feature` first. |
-| `wrong_scope` | -5 | The function can't be called from the scope of this context token, such as a region function from a worldgen worker. |
-| `wrong_phase` | -6 | The function isn't valid at this point: it's only valid while the plugin loads, before the world does, and the load has finished; or it changes something and the call only reads, as `mob_ai`'s `sense` does; or it hands a provider's call on outside that call, or a second time in one. |
-| `missing_capability` | -7 | The plugin wasn't granted the capability the function needs. |
-| `stale_context` | -8 | The context token doesn't match a live invocation, or belongs to one that has ended, so its views are gone. |
-| `not_found` | -9 | The named thing doesn't exist: an ID, a world, a player, a service or a stored record. |
-| `denied` | -10 | The host refused the request, such as a teleport another plugin cancelled or a permission the player lacks. |
-| `out_of_region` | -11 | A position or entity is outside the chunks the calling region owns. Send a message to reach it instead. |
-| `conflict` | -12 | The name, ID or exclusive provider target is already taken by another plugin. |
-| `bad_utf8` | -13 | A string argument isn't valid UTF-8. |
-| `bad_layout` | -14 | A bulk buffer's length doesn't match its layout, or NBT bytes don't decode. |
-| `budget_exceeded` | -15 | The plugin ran past its tick or worldgen budget, and the host stopped the invocation. |
-| `protocol_mismatch` | -16 | A protocol-pinned call doesn't match the protocol version this server speaks, or the plugin's declared `protocol` range. |
-| `io_error` | -17 | An async operation failed outside the plugin: the network, the disk or the database. |
-| `pending` | -18 | An async operation hasn't completed yet. |
-| `internal` | -19 | The host failed in a way the plugin can't fix. The host logs the details. |
-| `service_failed` | -20 | The service a `service_call` reached, or the provider `provider_call_next` reached, panicked, trapped, ran past its own budget or answered over 1 MiB. Nothing it did stands. |
+| `ok` | 0 | A chamada teve sucesso. |
+| `bad_argument` | -1 | Um argumento está fora do intervalo, o valor de enum não está definido ou o ponteiro e o comprimento não cabem na memória do plugin. |
+| `bad_handle` | -2 | Um identificador é nulo onde se exige um, ou é do tipo incorreto. |
+| `stale_handle` | -3 | A geração do identificador não corresponde à do slot: o jogador saiu, a entidade foi removida ou a tarefa terminou. |
+| `unsupported` | -4 | Este host não oferece a função ou seu recurso, ou a função foi adicionada numa versão secundária mais recente. Verifique antes com `has_feature`. |
+| `wrong_scope` | -5 | Não se pode chamar a função a partir do escopo deste token de contexto, por exemplo uma função de região numa thread de geração de mundo. |
+| `wrong_phase` | -6 | A função não é válida neste momento: só vale durante o carregamento do plugin, antes do mundo, e a carga já terminou; ou altera algo numa chamada somente leitura, como `sense` de `mob_ai`; ou tenta delegar fora da chamada do provedor ou pela segunda vez na mesma chamada. |
+| `missing_capability` | -7 | O plugin não recebeu a capacidade exigida pela função. |
+| `stale_context` | -8 | O token não corresponde a uma invocação ativa ou pertence a uma que terminou e cujas visões já expiraram. |
+| `not_found` | -9 | O item indicado pelo nome não existe: um ID, mundo, jogador, serviço ou registro armazenado. |
+| `denied` | -10 | O host recusou o pedido, por exemplo porque outro plugin cancelou o teletransporte ou falta uma permissão ao jogador. |
+| `out_of_region` | -11 | A posição ou entidade está fora dos chunks da região que fez a chamada. Use uma mensagem para alcançá-la. |
+| `conflict` | -12 | Outro plugin já ocupa o nome, o ID ou o alvo do provedor exclusivo. |
+| `bad_utf8` | -13 | Um argumento de string não é UTF-8 válido. |
+| `bad_layout` | -14 | O comprimento do buffer em lote não corresponde ao layout ou não é possível decodificar os bytes NBT. |
+| `budget_exceeded` | -15 | O plugin excedeu seu orçamento de tick ou de geração de mundo, e o host interrompeu a invocação. |
+| `protocol_mismatch` | -16 | Uma chamada vinculada ao protocolo não corresponde à versão do servidor ou ao intervalo de `protocol` declarado pelo plugin. |
+| `io_error` | -17 | Uma operação assíncrona falhou fora do plugin: na rede, no disco ou no banco de dados. |
+| `pending` | -18 | Uma operação assíncrona ainda não terminou. |
+| `internal` | -19 | O host falhou de uma forma que o plugin não pode corrigir. O host registra os detalhes. |
+| `service_failed` | -20 | O serviço alcançado por `service_call` ou o provedor alcançado por `provider_call_next` entrou em pânico, causou um trap, excedeu o próprio orçamento ou respondeu com mais de 1 MiB. Nada do que fez tem efeito. |
 
-## Scopes {#scopes}
+## Escopos {#scopes}
 
-| Scope | Token value | SDK type | Covers |
+| Escopo | Valor do token | Tipo no SDK | Conteúdo |
 | --- | --- | --- | --- |
-| `region` | 1 | `RegionCtx` | A region's tick: events, player commands, tasks on players, entities and chunks, and messages to a position. Views of anything in the region are valid until the handler returns (D16, D50). |
-| `global` | 2 | `GlobalCtx` | The global phase on one thread: loading and unloading, `@every` timers, messages to the global instance, and console commands. It reaches regions only through messages. |
-| `worldgen` | 3 | `WorldgenCtx` | A chunk worker thread: a generation stage or a chunk storage call. Stateless, and seeded per world seed, plugin, chunk and stage, so calls may run in any order and in parallel. |
-| `net` | 4 | `NetCtx` | A connection's network handling: status pings, login, configuration, raw packets and custom payloads, before or outside the region tick. |
+| `region` | 1 | `RegionCtx` | O tick de uma região: eventos, comandos de jogadores, tarefas sobre jogadores, entidades e chunks, e mensagens a uma posição. As visões da região valem até o retorno do manipulador (D16, D50). |
+| `global` | 2 | `GlobalCtx` | A fase global em uma única thread: carregamento e descarregamento, temporizadores `@every`, mensagens à instância global e comandos do console. Só alcança regiões por mensagens. |
+| `worldgen` | 3 | `WorldgenCtx` | Uma thread de chunks: uma etapa de geração ou chamada de armazenamento. Não mantém estado e deriva a semente da do mundo, do plugin, do chunk e da etapa, então as chamadas podem rodar em qualquer ordem e em paralelo. |
+| `net` | 4 | `NetCtx` | Processamento de rede de uma conexão: consultas de estado, login, configuração, pacotes brutos e payloads personalizados, antes ou fora do tick da região. |
 
-## Context tokens {#context-tokens}
+## Tokens de contexto {#context-tokens}
 
-The context token is a `u64` minted by the host for each invocation: the invocation slot in bits 0 to 31, its serial in bits 32 to 55, the scope (1 region, 2 global, 3 worldgen, 4 net) in bits 56 to 59, and flags in bits 60 to 63, where bit 60 marks the load phase. Every function takes it first. A token that doesn't match the exact token the host minted for a live invocation gives `stale_context`.
+O token de contexto é um `u64` emitido pelo host a cada invocação: o slot nos bits 0 a 31, seu número de série nos bits 32 a 55, o escopo (1 região, 2 global, 3 geração de mundo, 4 rede) nos bits 56 a 59 e os sinalizadores nos bits 60 a 63, sendo o bit 60 a marca da fase de carregamento. Toda função o recebe primeiro. Um token diferente daquele emitido para uma invocação ativa resulta em `stale_context`.
 
-## Handles {#handles}
+## Identificadores {#handles}
 
-A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bits 32 to 55 and the handle kind in bits 56 to 63. Zero is the null handle. A handle whose generation no longer matches its slot gives `stale_handle`. For a `registry_entry` handle the index is the entry's runtime numeric ID in its registry, which bulk buffers carry as a `u32`, except during pack discovery. A custom entry in a pack-backed registry then has bit 31 set in its index. Its handle remains valid for `id_name`; resolve the name again after load for the numeric ID.
+Um identificador é um `u64`: o índice do slot nos bits 0 a 31, sua geração nos bits 32 a 55 e o tipo de identificador nos bits 56 a 63. Zero é o identificador nulo. Se a geração já não corresponder à do slot, retorna `stale_handle`. Para `registry_entry`, o índice é o ID numérico da entrada em tempo de execução em seu registro, que buffers em lote carregam como `u32`, exceto durante a descoberta de pacotes. Nesse caso, uma entrada personalizada em um registro baseado em pacotes tem o bit 31 do índice ativo. Seu identificador continua válido para `id_name`; resolva o nome novamente após carregar para obter o ID numérico.
 
-| Kind | Code | Storable | Is |
+| Tipo | Código | Pode ser guardado | Significado |
 | --- | --- | --- | --- |
-| `player` | 1 | sim | An online or known player. |
-| `entity` | 2 | sim | An entity in a loaded chunk. |
-| `world` | 3 | sim | A loaded world (a dimension). |
-| `chunk` | 4 | sim | A chunk column, for chunk data and chunk tasks. |
-| `inventory` | 5 | não | A container's or player's inventory, or a virtual container. |
-| `registry_entry` | 6 | sim | An entry valid for this server run. Its index is the runtime ID unless bit 31 is set during pack discovery. Resolve the name after load for the final ID. |
-| `task` | 7 | sim | A scheduled task. |
-| `scratch` | 8 | não | A host-owned scratch buffer holding a large result, read in slices from an offset with `scratch_read` and released with `scratch_free` (or when the invocation ends). |
-| `connection` | 9 | não | A client connection, from the handshake on. In a net call, `0x0900000000000000` (kind 9, generation and slot zero) names the current connection. Region and global calls require a live handle. |
-| `config_task` | 10 | sim | A configuration task the plugin registered. |
-| `virtual_object` | 11 | sim | A packet-only object shown to chosen players. |
-| `async_op` | 12 | sim | An async I/O operation in flight or completed. |
-| `service` | 13 | sim | A service one plugin exports for others. |
-| `subscription` | 14 | sim | An event or packet subscription. |
-| `provider` | 15 | sim | A claim on a game system. |
-| `command` | 16 | sim | A registered command. |
-| `rpc_method` | 17 | sim | A method registered on the management server's JSON-RPC API. |
+| `player` | 1 | sim | Um jogador conectado ou conhecido. |
+| `entity` | 2 | sim | Uma entidade em um chunk carregado. |
+| `world` | 3 | sim | Um mundo carregado (uma dimensão). |
+| `chunk` | 4 | sim | Uma coluna de chunk, para dados e tarefas de chunk. |
+| `inventory` | 5 | não | O inventário de um contêiner ou jogador, ou um contêiner virtual. |
+| `registry_entry` | 6 | sim | Uma entrada válida nesta execução do servidor. O índice é o ID em tempo de execução, a menos que o bit 31 esteja ativo durante a descoberta de pacotes. Resolva o nome após carregar para obter o ID final. |
+| `task` | 7 | sim | Uma tarefa agendada. |
+| `scratch` | 8 | não | Um buffer temporário do host com um resultado grande. Leia em partes a partir de um deslocamento com `scratch_read` e libere com `scratch_free` ou ao fim da invocação. |
+| `connection` | 9 | não | Uma conexão de cliente a partir do handshake. Em uma chamada de rede, `0x0900000000000000` (tipo 9, geração e slot zero) identifica a conexão atual. Chamadas de região e globais exigem um identificador ativo. |
+| `config_task` | 10 | sim | Uma tarefa de configuração registrada pelo plugin. |
+| `virtual_object` | 11 | sim | Um objeto exibido apenas por pacotes aos jogadores escolhidos. |
+| `async_op` | 12 | sim | Uma operação de E/S assíncrona em curso ou concluída. |
+| `service` | 13 | sim | Um serviço que um plugin exporta para outros. |
+| `subscription` | 14 | sim | Uma inscrição em eventos ou pacotes. |
+| `provider` | 15 | sim | Uma reivindicação de um sistema de jogo. |
+| `command` | 16 | sim | Um comando registrado. |
+| `rpc_method` | 17 | sim | Um método registrado na API JSON-RPC do servidor de gerenciamento. |
 
-## Features {#features}
+## Recursos {#features}
 
-| Feature | Bit | Since | Covers |
+| Recurso | Bit | Desde | Conteúdo |
 | --- | --- | --- | --- |
-| `core` | 0 | 1.0 | Logging, time, IDs, text, players, entities, worlds, blocks, inventories, events, commands, permissions, data, config, tasks and messages. Every host has it. |
-| `worldgen` | 1 | 1.0 | Worldgen providers and the worldgen functions that read and write a chunk stage's sections. |
-| `dynamic_worlds` | 2 | 1.0 | Creating and unloading worlds at run time, with custom generators and chunk storage. |
-| `custom_registries` | 3 | 1.0 | Registering custom blocks, block states, items, data components, entities, block entities, fluids, menus, recipes, particles and sounds before the world loads. |
-| `providers` | 4 | 1.0 | Claiming replaceable game systems: mob AI, pathfinding, spawning, combat, physics, block rules, loot, recipes, trades, chunk storage, authentication, permissions and per-player views. |
+| `core` | 0 | 1.0 | Logs, tempo, IDs, texto, jogadores, entidades, mundos, blocos, inventários, eventos, comandos, permissões, dados, configuração, tarefas e mensagens. Todo host oferece esse recurso. |
+| `worldgen` | 1 | 1.0 | Provedores de geração de mundo e funções que leem e gravam seções de uma etapa do chunk. |
+| `dynamic_worlds` | 2 | 1.0 | Cria e descarrega mundos em tempo de execução, com geradores e armazenamento de chunks personalizados. |
+| `custom_registries` | 3 | 1.0 | Registra blocos, estados de bloco, itens, componentes de dados, entidades, entidades de bloco, fluidos, menus, receitas, partículas e sons personalizados antes do carregamento do mundo. |
+| `providers` | 4 | 1.0 | Reivindica sistemas de jogo substituíveis: IA de criaturas, busca de caminhos, geração, combate, física, regras de blocos, saque, receitas, trocas, armazenamento de chunks, autenticação, permissões e visões por jogador. |
 | `virtual` | 5 | 1.0 | Objetos exibidos apenas por pacotes aos jogadores escolhidos: blocos e entidades virtuais, hologramas, barras de chefe, placares laterais, equipes e entradas da lista da tecla Tab. Os demais tipos e `inventory_open_virtual` retornam `unsupported`. |
-| `async_io` | 6 | 1.0 | Off-tick HTTP, files in the plugin's folder, a per-plugin SQLite database and sockets, whose results enter the tick as recorded inputs (D21). |
-| `raw_packets` | 7 | 1.0 | Protocol-pinned access to raw packets and the handshake. A plugin using it declares its `protocol` range in `plugin.toml`. |
-| `modded_clients` | 8 | 1.0 | Configuration tasks, custom payload channels and per-connection registry remapping, for server-side ports of client mods. |
-| `services` | 9 | 1.0 | Services one plugin exports and others call, across native and WASM plugins. |
-| `plugin_events` | 10 | 1.0 | Events one plugin defines and fires, which other plugins subscribe to. Native and WebAssembly plugins have it; a plugin on another runtime doesn't. |
-| `management_rpc` | 11 | 1.0 | Methods a plugin adds to the management server's JSON-RPC API. |
+| `async_io` | 6 | 1.0 | HTTP fora do tick, arquivos na pasta do plugin, um banco de dados SQLite por plugin e sockets. Os resultados entram no tick como entradas registradas (D21). |
+| `raw_packets` | 7 | 1.0 | Acesso a pacotes brutos e ao handshake vinculado à versão do protocolo. O plugin que usa o recurso declara seu intervalo de `protocol` em `plugin.toml`. |
+| `modded_clients` | 8 | 1.0 | Tarefas de configuração, canais de payload personalizado e remapeamento de registros por conexão para portar mods de cliente para o servidor. |
+| `services` | 9 | 1.0 | Serviços que um plugin exporta e outros chamam, entre plugins nativos e WASM. |
+| `plugin_events` | 10 | 1.0 | Eventos que um plugin define e dispara e que outros plugins assinam. Disponível para plugins nativos e WebAssembly, mas não para os de outros ambientes de execução. |
+| `management_rpc` | 11 | 1.0 | Métodos que um plugin adiciona à API JSON-RPC do servidor de gerenciamento. |
 
-## Capabilities {#capabilities}
+## Capacidades {#capabilities}
 
-A plugin requests capabilities in `plugin.toml`. Those granted on request need nothing more; the rest need the operator to grant them in `plugins/capabilities.toml` (D15).
+O plugin solicita capacidades em `plugin.toml`. As concedidas mediante solicitação não exigem mais nada. As demais precisam ser concedidas pelo operador em `plugins/capabilities.toml` (D15).
 
-| Capability | Bit | Granted on request | Allows |
+| Capacidade | Bit | Concedida mediante solicitação | Permite |
 | --- | --- | --- | --- |
-| `events` | 0 | sim | Subscribe to events and change their outcome. |
-| `commands` | 1 | sim | Register commands and reply to their senders. |
-| `world_write` | 2 | sim | Change blocks, block entities, entities and inventories. |
-| `player_admin` | 3 | sim | Kick and transfer players and change their game mode or abilities. |
-| `persistence` | 4 | sim | Store saved and session data beside the world (D36). |
-| `messaging` | 5 | sim | Send messages to other plugins, define plugin events, and export and call services. |
-| `virtual` | 6 | sim | Show packet-only objects and virtual containers to players. |
-| `files` | 7 | sim | Read and write files inside the plugin's own folder. |
-| `sqlite` | 8 | sim | Use the plugin's own SQLite database. |
-| `registries` | 9 | não | Register custom content, which changes saved worlds and what clients must know. |
-| `providers` | 10 | não | Wrap or replace a game system. |
-| `dynamic_worlds` | 11 | não | Create and unload worlds. |
-| `console` | 12 | não | Run commands as the console. |
-| `net_http` | 13 | não | Make HTTP and HTTPS requests to other hosts. |
-| `sockets` | 14 | não | Open TCP, UDP and WebSocket connections. |
-| `raw_packets` | 15 | não | Read, change and cancel the raw packets clients send and are sent, send raw packets, and change handshakes. |
-| `auth` | 16 | não | Decide logins as the authentication provider. |
-| `modded_clients` | 17 | não | Register custom payload channels and configuration tasks, send custom payloads, remap registry IDs per connection, register items with no `base`, which only a modded client shows, and register blocks a vanilla client would be shown otherwise than the server has them. |
-| `session_op` | 18 | não | Override online players' operator levels until disconnect. Requires an explicit grant, even for trusted plugins. |
-| `management_rpc` | 19 | não | Register methods on the management server's JSON-RPC API, which its clients call with the management secret. |
+| `events` | 0 | sim | Inscreve-se em eventos e altera seus resultados. |
+| `commands` | 1 | sim | Registra comandos e responde a quem os envia. |
+| `world_write` | 2 | sim | Altera blocos, entidades de bloco, entidades e inventários. |
+| `player_admin` | 3 | sim | Expulsa e transfere jogadores e altera seu modo de jogo ou suas habilidades. |
+| `persistence` | 4 | sim | Armazena dados persistentes e de sessão ao lado do mundo (D36). |
+| `messaging` | 5 | sim | Envia mensagens a outros plugins, define eventos de plugin e exporta e chama serviços. |
+| `virtual` | 6 | sim | Mostra aos jogadores objetos que só existem em pacotes e contêineres virtuais. |
+| `files` | 7 | sim | Lê e grava arquivos na pasta do próprio plugin. |
+| `sqlite` | 8 | sim | Usa o banco de dados SQLite do próprio plugin. |
+| `registries` | 9 | não | Registra conteúdo personalizado, o que altera os mundos salvos e o que os clientes precisam conhecer. |
+| `providers` | 10 | não | Encapsula ou substitui um sistema de jogo. |
+| `dynamic_worlds` | 11 | não | Cria e descarrega mundos. |
+| `console` | 12 | não | Executa comandos como o console. |
+| `net_http` | 13 | não | Envia requisições HTTP e HTTPS a outros hosts. |
+| `sockets` | 14 | não | Abre conexões TCP, UDP e WebSocket. |
+| `raw_packets` | 15 | não | Lê, altera e cancela os pacotes brutos enviados e recebidos pelos clientes, envia pacotes brutos e altera os handshakes. |
+| `auth` | 16 | não | Decide o login como provedor de autenticação. |
+| `modded_clients` | 17 | não | Registra canais de payload personalizado e tarefas de configuração, envia payloads personalizados, remapeia IDs de registros por conexão, registra itens sem `base` que só clientes com mods exibem e registra blocos que aparecem de outra forma para clientes vanilla. |
+| `session_op` | 18 | não | Sobrescreve os níveis de operador dos jogadores conectados até a desconexão. Requer concessão explícita, mesmo para plugins confiáveis. |
+| `management_rpc` | 19 | não | Registra métodos na API JSON-RPC do servidor de gerenciamento. Os clientes os chamam com o segredo de gerenciamento. |
 
-### Imports by capability {#imports-by-capability}
+### Importações por capacidade {#imports-by-capability}
 
-A `plugin.wasm` that imports one of these `calcite_v1` functions must ask for its capability in `plugin.toml`. The plugin directory checks an upload's imports against this table before review. Functions not listed need no capability.
+Um `plugin.wasm` que importe uma destas funções de `calcite_v1` precisa solicitar a capacidade em `plugin.toml`. O diretório de plugins confere as importações do envio nesta tabela antes da revisão. Funções não listadas não exigem capacidade.
 
-| Capability | Imports |
+| Capacidade | Importações |
 | --- | --- |
 | `events` | `event_subscribe`, `event_lookup` |
 | `commands` | `command_register` |
@@ -194,12 +194,12 @@ A `plugin.wasm` that imports one of these `calcite_v1` functions must ask for it
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |
 | `management_rpc` | `rpc_register` |
 
-## Exports {#exports}
+## Exportações {#exports}
 
-| Symbol | C signature | Returns | Does |
+| Símbolo | Assinatura C | Retorno | Finalidade |
 | --- | --- | --- | --- |
-| `calcite_v1_plugin_abi` | `uint32_t calcite_v1_plugin_abi(void)` | The ABI version the plugin was built against, as `major << 16 \| minor`. | Read before anything else. A plugin whose major version differs from the host's is refused with a clear message (D35). |
-| `calcite_v1_bind` | `uint32_t calcite_v1_bind(const CalciteHostV1* host)` | The plugin's ABI version on success, or 0 if the table is invalid or its major version differs. | Native plugins only. Hands the plugin the host table, which the SDK's native shim keeps and calls through. The host calls it once, after `calx_init` and before `on_load`. Native only. |
-| `calcite_v1_on_load` | `int32_t calcite_v1_on_load(uint64_t ctx)` | Zero or more on success; a negative status fails the load, and the host logs it. | The plugin's load, in a global context in the load phase: register commands, permissions, events, registries, providers and services here. |
-| `calcite_v1_on_unload` | `int32_t calcite_v1_on_unload(uint64_t ctx)` | Zero or more on success. | The plugin's unload, in a global context, before a reload, a hot restart's handoff or shutdown. Host-owned data stays with the host. |
-| `calcite_v1_on_call` | `int32_t calcite_v1_on_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t input_len)` | Zero or more on success; a negative status counts as a fault toward auto-disable (D25). | Every other call from the host to the plugin: events, commands, tasks, messages, provider operations, services, async completions, packets and configuration tasks. |
+| `calcite_v1_plugin_abi` | `uint32_t calcite_v1_plugin_abi(void)` | A versão da ABI usada para compilar o plugin, como `major << 16 \| minor`. | Lido antes de tudo. Um plugin com versão principal diferente da do host é recusado com uma mensagem clara (D35). |
+| `calcite_v1_bind` | `uint32_t calcite_v1_bind(const CalciteHostV1* host)` | A versão da ABI do plugin em caso de sucesso, ou 0 se a tabela for inválida ou sua versão principal for diferente. | Só para plugins nativos. Entrega a tabela do host ao plugin. A camada nativa do SDK a guarda e usa nas chamadas. O host chama uma vez, após `calx_init` e antes de `on_load`. Só nativo. |
+| `calcite_v1_on_load` | `int32_t calcite_v1_on_load(uint64_t ctx)` | Zero ou mais em caso de sucesso. Um status negativo faz o carregamento falhar e o host o registra. | Carrega o plugin em contexto global na fase de carregamento. Registre aqui comandos, permissões, eventos, registros, provedores e serviços. |
+| `calcite_v1_on_unload` | `int32_t calcite_v1_on_unload(uint64_t ctx)` | Zero ou mais em caso de sucesso. | Descarrega o plugin em contexto global, antes de recarregar, transferir numa reinicialização a quente ou encerrar. Os dados do host ficam com o host. |
+| `calcite_v1_on_call` | `int32_t calcite_v1_on_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t input_len)` | Zero ou mais em caso de sucesso. Um status negativo conta como falha para a desativação automática (D25). | Todas as outras chamadas do host ao plugin: eventos, comandos, tarefas, mensagens, operações de provedores, serviços, conclusões assíncronas, pacotes e tarefas de configuração. |

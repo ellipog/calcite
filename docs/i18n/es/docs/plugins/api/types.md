@@ -1,21 +1,21 @@
 ---
-title: Types
-description: The calcite_v1 enums and the layouts of its bulk records.
+title: Tipos
+description: Las enumeraciones de calcite_v1 y las disposiciones de sus registros en bloque.
 ---
 
-# Types
+# Tipos
 
 Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
 
-## Enums {#enums}
+## Enumeraciones {#enums}
 
-Enums cross the ABI as `u32`. A flags enum is a bit set of its values.
+Las enumeraciones cruzan la ABI como `u32`. Una enumeración de marcas es un conjunto de bits de sus valores.
 
 ### LogLevel
 
 How severe a log line is.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `trace` | 0 | Detail for tracing a problem. |
 | `debug` | 1 | Detail for debugging. |
@@ -27,7 +27,7 @@ How severe a log line is.
 
 A player's game mode.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `survival` | 0 | Survival. |
 | `creative` | 1 | Creative. |
@@ -38,7 +38,7 @@ A player's game mode.
 
 The registries a namespaced ID is resolved in or registered into.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `block` | 0 | Blocks. |
 | `item` | 1 | Items. |
@@ -70,7 +70,7 @@ The registries a namespaced ID is resolved in or registered into.
 
 Vanilla's heightmap types.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `world_surface_wg` | 0 | The highest non-air block, during generation. |
 | `world_surface` | 1 | The highest non-air block. |
@@ -81,9 +81,9 @@ Vanilla's heightmap types.
 
 ### BlockUpdate
 
-How a block change is applied, as vanilla's `setBlock` flags. The usual value is `neighbors` plus `clients`. A bit set.
+How a block change is applied, as vanilla's `setBlock` flags. The usual value is `neighbors` plus `clients`. Un conjunto de bits.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `neighbors` | 1 | Update neighboring blocks. |
 | `clients` | 2 | Send the change to clients. |
@@ -100,7 +100,7 @@ How a block change is applied, as vanilla's `setBlock` flags. The usual value is
 
 When a handler runs among others for the same event or packet. Within a priority, dependencies run first, then plugins in ID order.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `early` | 0 | First. Can change and cancel the outcome. |
 | `normal` | 1 | The default. Can change and cancel the outcome. |
@@ -111,7 +111,7 @@ When a handler runs among others for the same event or packet. Within a priority
 
 Who has a permission node when no permission provider says otherwise.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `everyone` | 0 | Every player. |
 | `op_level_1` | 1 | Operators of level 1 and up. |
@@ -124,7 +124,7 @@ Who has a permission node when no permission provider says otherwise.
 
 What a stored record belongs to and moves with (D36).
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `global` | 0 | The plugin's global instance. The key is 0. |
 | `player` | 1 | A player, by player handle, stored by UUID. |
@@ -136,7 +136,7 @@ What a stored record belongs to and moves with (D36).
 
 How long a stored record lasts.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `saved` | 0 | Saved beside the world with autosaves, at shutdown and in the rescue journal. |
 | `session` | 1 | Kept in memory until its owner goes away or the server stops, and carried through hot restarts. |
@@ -145,7 +145,7 @@ How long a stored record lasts.
 
 What a scheduled task follows. It runs in whichever region its owner is in when it fires.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `global` | 0 | The global instance. The key is 0. |
 | `player` | 1 | A player, dropped when they log out. |
@@ -156,7 +156,7 @@ What a scheduled task follows. It runs in whichever region its owner is in when 
 
 Where a message goes. Messages are delivered at the barrier, in ascending sender ID then send order (D50).
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `global` | 0 | The plugin's global instance. The key is 0. |
 | `player` | 1 | The region holding a player. |
@@ -167,7 +167,7 @@ Where a message goes. Messages are delivered at the barrier, in ascending sender
 
 How a provider claims a game system.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `wrap` | 0 | Runs around the next provider, which it can call with `provider_call_next`. Wraps compose in priority order. |
 | `replace` | 1 | Replaces the system for its target outright. One plugin wins each target, and a conflict is logged and told to operators in chat. |
@@ -176,7 +176,7 @@ How a provider claims a game system.
 
 The kinds of packet-only objects.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `fake_block` | 0 | Blocks shown in place of the real ones. |
 | `fake_entity` | 1 | An entity, including display entities, that exists only in packets. |
@@ -192,7 +192,7 @@ The kinds of packet-only objects.
 
 What an async file operation does, inside the plugin's own folder.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `read` | 0 | Reads the whole file. |
 | `write` | 1 | Replaces the file atomically. |
@@ -204,7 +204,7 @@ What an async file operation does, inside the plugin's own folder.
 
 The kinds of async sockets.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `tcp` | 0 | A TCP connection. |
 | `udp` | 1 | A UDP socket. |
@@ -214,7 +214,7 @@ The kinds of async sockets.
 
 The protocol's connection states.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `handshake` | 0 | The handshake. |
 | `status` | 1 | Status pings. |
@@ -226,7 +226,7 @@ The protocol's connection states.
 
 Which way a packet travels.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `serverbound` | 0 | From the client to the server. |
 | `clientbound` | 1 | From the server to the client. |
@@ -235,7 +235,7 @@ Which way a packet travels.
 
 Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read with `invocation_input`.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `event` | 0 | An event. The target is the event ID. Only when this plugin subscribes to the same event at multiple priorities, the high 32 bits hold the priority plus one. The input is an NBT compound of event fields. |
 | `command` | 1 | A command. The target is the command handle and the input its arguments as an NBT compound. |
@@ -254,7 +254,7 @@ Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read w
 
 A custom block's callbacks, a bit each, as its definition's `callbacks` names them: which of vanilla's block methods its plugin handles for it.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `neighbor` | 1 | `neighborChanged`: a block beside it changed. After the template's own, while the block is still that state. Input `BlockNeighborCall`. |
 | `tick` | 2 | `tick`: a tick scheduled at its position ran. After the template's own. Input `BlockTickCall`. |
@@ -267,7 +267,7 @@ A custom block's callbacks, a bit each, as its definition's `callbacks` names th
 
 A custom entity type's callbacks, a bit each, as its definition's `callbacks` names them.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `tick` | 1 | Its tick, after the template's own. Input `EntityTickCall`. |
 | `physics` | 2 | Its movement and physics. Input `EntityPhysicsCall`. Not called yet. |
@@ -279,7 +279,7 @@ A custom entity type's callbacks, a bit each, as its definition's `callbacks` na
 
 Which of a mob's goal selectors a goal edit is for.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `goals` | 0 | Its goals, `goalSelector`. |
 | `targets` | 1 | Its target goals, `targetSelector`. |
@@ -288,7 +288,7 @@ Which of a mob's goal selectors a goal edit is for.
 
 What a mob's goal selector asks a plugin goal in `mob_ai`'s `goal` op.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `can_use` | 0 | Whether it can start, `canUse`. |
 | `can_continue` | 1 | Whether it can go on running, `canContinueToUse`. |
@@ -300,7 +300,7 @@ What a mob's goal selector asks a plugin goal in `mob_ai`'s `goal` op.
 
 Why a player moved.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `walk` | 0 | The player's own movement. |
 | `teleport` | 1 | A teleport. |
@@ -311,7 +311,7 @@ Why a player moved.
 
 How a hot restart carried a player over.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `kept` | 0 | Kept in play on the same connection. |
 | `reconfigured` | 1 | Kept on the same connection, sent through configuration again. |
@@ -321,7 +321,7 @@ How a hot restart carried a player over.
 
 Which hand an interaction uses.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `main` | 0 | The main hand. |
 | `off` | 1 | The off hand. |
@@ -330,7 +330,7 @@ Which hand an interaction uses.
 
 A block face.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `down` | 0 | -Y. |
 | `up` | 1 | +Y. |
@@ -343,7 +343,7 @@ A block face.
 
 What an inventory click does, as vanilla's click types.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `pickup` | 0 | Pick up or put down. |
 | `quick_move` | 1 | Shift-click. |
@@ -357,7 +357,7 @@ What an inventory click does, as vanilla's click types.
 
 Why an entity spawned.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `natural` | 0 | Natural spawning. |
 | `spawner` | 1 | A spawner or trial spawner. |
@@ -374,7 +374,7 @@ Why an entity spawned.
 
 The chunk generation stages a worldgen provider can replace or wrap.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `structure_starts` | 0 | Places structure starts. |
 | `biomes` | 1 | Fills the biome buffers. |
@@ -388,7 +388,7 @@ The chunk generation stages a worldgen provider can replace or wrap.
 
 What pathfinding makes of a block, vanilla's `PathType`, in its order. Each value's default malus is given in brackets.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `blocked` | 0 | `BLOCKED`, a block a mob can't pass (-1). |
 | `open` | 1 | `OPEN`, air or a block it can pass through (0). |
@@ -422,7 +422,7 @@ What pathfinding makes of a block, vanilla's `PathType`, in its order. Each valu
 
 What a hit does against its victim's damage cooldown, the answer of `combat`'s `invulnerability` op.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `ignore` | 0 | Nothing: the hit is dropped. |
 | `excess` | 1 | Only the damage past the hit that began the cooldown, with no knockback, hurt animation or new cooldown. |
@@ -432,7 +432,7 @@ What a hit does against its victim's damage cooldown, the answer of `combat`'s `
 
 What pushes a victim, in `combat`'s `knockback` op.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `hurt` | 0 | A hurt's own knockback, 0.4 back from where the damage came from or along a projectile's way, as a spear's stab gives too. |
 | `attack` | 1 | A melee attack's extra knockback, from the attacker's `attack_knockback`, its weapon or its sprint, or a goat's ram or a nautilus's charge. |
@@ -445,30 +445,30 @@ What pushes a victim, in `combat`'s `knockback` op.
 
 What a block does in place of its own code, the `action` of a `BlockRuleAnswer`.
 
-| Value | Number | Means |
+| Valor | Número | Significado |
 | --- | --- | --- |
 | `vanilla` | 0 | Its own code runs, as with no claim. |
 | `keep` | 1 | Nothing runs, and the block stays as it is. |
 | `set` | 2 | The block becomes the answer's state, and nothing else runs. |
 
-## Layouts {#layouts}
+## Disposiciones {#layouts}
 
-Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.
+Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.
 
 ### Uuid
 
-A UUID as its two halves, as Java's `UUID` holds it. 16 bytes, aligned to 8.
+A UUID as its two halves, as Java's `UUID` holds it. 16 bytes, con alineación de 8.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `most` | `u64` | 0 | The most significant 64 bits. |
 | `least` | `u64` | 8 | The least significant 64 bits. |
 
 ### BlockPos
 
-A block position. 12 bytes, aligned to 4.
+A block position. 12 bytes, con alineación de 4.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `x` | `i32` | 0 | X. |
 | `y` | `i32` | 4 | Y. |
@@ -476,9 +476,9 @@ A block position. 12 bytes, aligned to 4.
 
 ### Vec3
 
-A position or vector. 24 bytes, aligned to 8.
+A position or vector. 24 bytes, con alineación de 8.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `x` | `f64` | 0 | X. |
 | `y` | `f64` | 8 | Y. |
@@ -486,9 +486,9 @@ A position or vector. 24 bytes, aligned to 8.
 
 ### Location
 
-A world, a position and a rotation. 40 bytes, aligned to 8.
+A world, a position and a rotation. 40 bytes, con alineación de 8.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `world` | `u64` | 0 | The world's handle. |
 | `x` | `f64` | 8 | X. |
@@ -499,9 +499,9 @@ A world, a position and a rotation. 40 bytes, aligned to 8.
 
 ### BlockBox
 
-A box of blocks, both corners inclusive. Bulk block buffers hold one `u32` state per block, in Y, then Z, then X order. 24 bytes, aligned to 4.
+A box of blocks, both corners inclusive. Bulk block buffers hold one `u32` state per block, in Y, then Z, then X order. 24 bytes, con alineación de 4.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `min_x` | `i32` | 0 | The lowest X. |
 | `min_y` | `i32` | 4 | The lowest Y. |
@@ -512,9 +512,9 @@ A box of blocks, both corners inclusive. Bulk block buffers hold one `u32` state
 
 ### EntitySnapshot
 
-An entity as it was when the call was made. 96 bytes, aligned to 8.
+An entity as it was when the call was made. 96 bytes, con alineación de 8.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `entity` | `u64` | 0 | The entity's handle. |
 | `kind` | `u64` | 8 | The entity type's `registry_entry` handle. |
@@ -533,9 +533,9 @@ An entity as it was when the call was made. 96 bytes, aligned to 8.
 
 ### PlayerInfo
 
-A player in the directory, as of the start of the tick. 88 bytes, aligned to 8.
+A player in the directory, as of the start of the tick. 88 bytes, con alineación de 8.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `player` | `u64` | 0 | The player's handle. |
 | `world` | `u64` | 8 | The world they're in. |
@@ -552,9 +552,9 @@ A player in the directory, as of the start of the tick. 88 bytes, aligned to 8.
 
 ### ChunkSection
 
-A 16x16x16 chunk section in bulk: runtime block-state IDs and biome indexes, as they cross the ABI once per section. 16648 bytes, aligned to 4.
+A 16x16x16 chunk section in bulk: runtime block-state IDs and biome indexes, as they cross the ABI once per section. 16648 bytes, con alineación de 4.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `states` | `u32[4096]` | 0 | Block-state IDs, at index `(y * 16 + z) * 16 + x`. |
 | `biomes` | `u32[64]` | 16384 | Biome runtime IDs per 4x4x4 cell, at index `(y * 4 + z) * 4 + x`. |
@@ -563,9 +563,9 @@ A 16x16x16 chunk section in bulk: runtime block-state IDs and biome indexes, as 
 
 ### StageInfo
 
-The chunk stage a worldgen invocation works on. 40 bytes, aligned to 8.
+The chunk stage a worldgen invocation works on. 40 bytes, con alineación de 8.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `world` | `u64` | 0 | The world's handle. |
 | `dimension` | `u64` | 8 | The dimension type's `registry_entry` handle. |
@@ -578,9 +578,9 @@ The chunk stage a worldgen invocation works on. 40 bytes, aligned to 8.
 
 ### Abilities
 
-A player's abilities, as vanilla keeps them and sends them in its player abilities packet. 12 bytes, aligned to 4.
+A player's abilities, as vanilla keeps them and sends them in its player abilities packet. 12 bytes, con alineación de 4.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `flags` | `u32` | 0 | Bits: 1 invulnerable, 2 flying, 4 may fly, 8 builds instantly (creative). |
 | `fly_speed` | `f32` | 4 | Flying speed; vanilla's default is 0.05. |
@@ -588,9 +588,9 @@ A player's abilities, as vanilla keeps them and sends them in its player abiliti
 
 ### BlockTickCall
 
-A custom block's `tick` or `random_tick` callback, after the 4-byte callback bit. 24 bytes, aligned to 8.
+A custom block's `tick` or `random_tick` callback, after the 4-byte callback bit. 24 bytes, con alineación de 8.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `world` | `u64` | 0 | The world's handle. |
 | `x` | `i32` | 8 | X. |
@@ -600,9 +600,9 @@ A custom block's `tick` or `random_tick` callback, after the 4-byte callback bit
 
 ### BlockNeighborCall
 
-A custom block's `neighbor` callback, after the 4-byte callback bit. 40 bytes, aligned to 8.
+A custom block's `neighbor` callback, after the 4-byte callback bit. 40 bytes, con alineación de 8.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `world` | `u64` | 0 | The world's handle. |
 | `x` | `i32` | 8 | X. |
@@ -615,9 +615,9 @@ A custom block's `neighbor` callback, after the 4-byte callback bit. 40 bytes, a
 
 ### BlockUseCall
 
-A custom block's `use` callback, after the 4-byte callback bit. 72 bytes, aligned to 8.
+A custom block's `use` callback, after the 4-byte callback bit. 72 bytes, con alineación de 8.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `world` | `u64` | 0 | The world's handle. |
 | `x` | `i32` | 8 | X. |
@@ -635,9 +635,9 @@ A custom block's `use` callback, after the 4-byte callback bit. 72 bytes, aligne
 
 ### BlockBreakCall
 
-A custom block's `break` callback, after the 4-byte callback bit. 32 bytes, aligned to 8.
+A custom block's `break` callback, after the 4-byte callback bit. 32 bytes, con alineación de 8.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `world` | `u64` | 0 | The world's handle. |
 | `x` | `i32` | 8 | X. |
@@ -648,9 +648,9 @@ A custom block's `break` callback, after the 4-byte callback bit. 32 bytes, alig
 
 ### BlockPlaceCall
 
-A custom block's `place` callback, after the 4-byte callback bit. 32 bytes, aligned to 8.
+A custom block's `place` callback, after the 4-byte callback bit. 32 bytes, con alineación de 8.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `world` | `u64` | 0 | The world's handle. |
 | `x` | `i32` | 8 | X. |
@@ -662,9 +662,9 @@ A custom block's `place` callback, after the 4-byte callback bit. 32 bytes, alig
 
 ### EntityTickCall
 
-A custom entity's `tick` callback, after the 4-byte callback bit. 48 bytes, aligned to 8.
+A custom entity's `tick` callback, after the 4-byte callback bit. 48 bytes, con alineación de 8.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `entity` | `u64` | 0 | The entity's handle. |
 | `world` | `u64` | 8 | The world's handle. |
@@ -676,9 +676,9 @@ A custom entity's `tick` callback, after the 4-byte callback bit. 48 bytes, alig
 
 ### EntityInteractCall
 
-A custom entity's `interact` callback, after the 4-byte callback bit. 56 bytes, aligned to 8.
+A custom entity's `interact` callback, after the 4-byte callback bit. 56 bytes, con alineación de 8.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `entity` | `u64` | 0 | The entity's handle. |
 | `world` | `u64` | 8 | The world's handle. |
@@ -691,9 +691,9 @@ A custom entity's `interact` callback, after the 4-byte callback bit. 56 bytes, 
 
 ### EntityPhysicsCall
 
-A custom entity's `physics` callback, after the 4-byte callback bit. Not called yet. 72 bytes, aligned to 8.
+A custom entity's `physics` callback, after the 4-byte callback bit. Not called yet. 72 bytes, con alineación de 8.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `entity` | `u64` | 0 | The entity's handle. |
 | `world` | `u64` | 8 | The world's handle. |
@@ -708,9 +708,9 @@ A custom entity's `physics` callback, after the 4-byte callback bit. Not called 
 
 ### EntityCollideCall
 
-A custom entity's `collide` callback, after the 4-byte callback bit. Not called yet. 32 bytes, aligned to 8.
+A custom entity's `collide` callback, after the 4-byte callback bit. Not called yet. 32 bytes, con alineación de 8.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `entity` | `u64` | 0 | The entity's handle. |
 | `world` | `u64` | 8 | The world's handle. |
@@ -719,9 +719,9 @@ A custom entity's `collide` callback, after the 4-byte callback bit. Not called 
 
 ### EntityHurtCall
 
-A custom entity's `hurt` callback, after the 4-byte callback bit. Not called yet. 40 bytes, aligned to 8.
+A custom entity's `hurt` callback, after the 4-byte callback bit. Not called yet. 40 bytes, con alineación de 8.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `entity` | `u64` | 0 | The entity's handle. |
 | `world` | `u64` | 8 | The world's handle. |
@@ -732,9 +732,9 @@ A custom entity's `hurt` callback, after the 4-byte callback bit. Not called yet
 
 ### DamageSource
 
-What a hit's damage came from, as `combat` ops get it. 56 bytes, aligned to 8.
+What a hit's damage came from, as `combat` ops get it. 56 bytes, con alineación de 8.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `damage_type` | `u64` | 0 | The damage type's `registry_entry` handle. |
 | `attacker` | `u64` | 8 | The entity it's credited to, `getEntity`, as an entity handle; 0 for none. |
@@ -747,9 +747,9 @@ What a hit's damage came from, as `combat` ops get it. 56 bytes, aligned to 8.
 
 ### DamageIn
 
-What `combat`'s `damage` op works from: vanilla's inputs to its armor, Resistance, protection and witch reductions, with what vanilla draws for them already drawn. 28 bytes, aligned to 4.
+What `combat`'s `damage` op works from: vanilla's inputs to its armor, Resistance, protection and witch reductions, with what vanilla draws for them already drawn. 28 bytes, con alineación de 4.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `amount` | `f32` | 0 | The damage reaching armor, after the hurt's own changes and the damage cooldown. |
 | `armor` | `f32` | 4 | The victim's armor after the hit's wear, its `armor` attribute rounded down, also where the damage bypasses armor. |
@@ -761,9 +761,9 @@ What `combat`'s `damage` op works from: vanilla's inputs to its armor, Resistanc
 
 ### CooldownIn
 
-What `combat`'s `invulnerability` op works from: a hit and its victim's damage cooldown. 12 bytes, aligned to 4.
+What `combat`'s `invulnerability` op works from: a hit and its victim's damage cooldown. 12 bytes, con alineación de 4.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `amount` | `f32` | 0 | The hit's damage, after the hurt's own changes. |
 | `last_hurt` | `f32` | 4 | The damage of the hit that began the cooldown, `lastHurt`. |
@@ -771,18 +771,18 @@ What `combat`'s `invulnerability` op works from: a hit and its victim's damage c
 
 ### CooldownOut
 
-What `combat`'s `invulnerability` op answers. 8 bytes, aligned to 4.
+What `combat`'s `invulnerability` op answers. 8 bytes, con alineación de 4.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `outcome` | `u32` | 0 | The `HitCooldown`. |
 | `cooldown` | `i32` | 4 | For `full`, the cooldown to start, from 0 to 1200 ticks; vanilla's is 20. Ignored otherwise. |
 
 ### KnockbackIn
 
-What `combat`'s `knockback` op works from: vanilla's inputs to its push, with the way vanilla draws for it already drawn. 48 bytes, aligned to 8.
+What `combat`'s `knockback` op works from: vanilla's inputs to its push, with the way vanilla draws for it already drawn. 48 bytes, con alineación de 8.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `strength` | `f64` | 0 | How hard vanilla pushes before the victim's resistance: 0.4 for `hurt` and `sweep`, the attack's for `attack`, 0.5 for `shield`, six tenths of the weapon's knockback for `projectile`, and for `explosion`, how near its middle the victim is, times how much of the victim it sees, times its knockback multiplier, as a wind charge sets it. |
 | `resistance` | `f64` | 8 | What the victim resists of it: its `knockback_resistance` attribute, or for `explosion` its `explosion_knockback_resistance` as the explosion's hurt left it. |
@@ -794,9 +794,9 @@ What `combat`'s `knockback` op works from: vanilla's inputs to its push, with th
 
 ### BlockRuleAnswer
 
-What `block_rules`' `neighbor_changed` op answers. 8 bytes, aligned to 4.
+What `block_rules`' `neighbor_changed` op answers. 8 bytes, con alineación de 4.
 
-| Field | Type | Offset | Means |
+| Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |
 | `action` | `u32` | 0 | The `BlockRuleAction`. |
 | `state` | `u32` | 4 | For `set`, the runtime block-state ID the block becomes. Ignored otherwise. |
