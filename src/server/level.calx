@@ -25508,6 +25508,7 @@ struct SeenJob {
     x_offset: f64
     z_offset: f64
     mover: Mover
+    wide: bool = false
 }
 
 // One part's clips: each of its jobs' clips that saw the centre and its count of clips, its
@@ -25534,6 +25535,7 @@ fn seen_part(w: mut SeenWorker, jobs: List<SeenJob>, c: ExplosionCache, cols: Co
         let zs = jobs[i].zs
         let x_offset = jobs[i].x_offset
         let z_offset = jobs[i].z_offset
+        let wide = jobs[i].wide
         var hits = 0
         var count = 0
         var bail = false
@@ -25545,7 +25547,7 @@ fn seen_part(w: mut SeenWorker, jobs: List<SeenJob>, c: ExplosionCache, cols: Co
                 while zz <= 1.0 {
                     if not bail {
                         let from = (bb.min_x + xx * (bb.max_x - bb.min_x) + x_offset, bb.min_y + yy * (bb.max_y - bb.min_y), bb.min_z + zz * (bb.max_z - bb.min_z) + z_offset)
-                        let r = l1_seen_ray(c, cols, f, m, from, center)
+                        let r = if wide { wide_seen_ray(c, cols, f, m, from, center) } else { l1_seen_ray(c, cols, f, m, from, center) }
                         if r < 0 {
                             bail = true
                         } else if r > 0 {
@@ -25668,6 +25670,102 @@ fn l1_seen_ray(c: ExplosionCache, cols: Columns, f: Facts, m: MovementStates, fr
         }
     }
     return 1
+}
+
+// `exp_ray_misses` without its writes, for a clip whose chunks were all asked for already: 1
+// where the clip misses, 0 where it hits, -1 where it leaves the cache or meets a block whose
+// shape needs the level.
+fn wide_seen_ray(c: ExplosionCache, cols: Columns, f: Facts, m: MovementStates, from: (f64, f64, f64), to: (f64, f64, f64)) -> i32 {
+    let (ax, ay, az) = from
+    let (bx, by, bz) = to
+    if from == to {
+        return 1
+    }
+    let to_x = exp_lerp(-1.0e-7, bx, ax)
+    let to_y = exp_lerp(-1.0e-7, by, ay)
+    let to_z = exp_lerp(-1.0e-7, bz, az)
+    let from_x = exp_lerp(-1.0e-7, ax, bx)
+    let from_y = exp_lerp(-1.0e-7, ay, by)
+    let from_z = exp_lerp(-1.0e-7, az, bz)
+    var x = i32.saturate(from_x.floor())
+    var y = i32.saturate(from_y.floor())
+    var z = i32.saturate(from_z.floor())
+    let h0 = wide_cell_hits(c, cols, f, m, x, y, z, from, to)
+    if h0 != 0 {
+        return if h0 > 0 { 0 } else { -1 }
+    }
+    let dx = to_x - from_x
+    let dy = to_y - from_y
+    let dz = to_z - from_z
+    let sx = exp_sign(dx)
+    let sy = exp_sign(dy)
+    let sz = exp_sign(dz)
+    let sx_step = if sx == 0 { f64.MAX } else { f64(sx) / dx }
+    let sy_step = if sy == 0 { f64.MAX } else { f64(sy) / dy }
+    let sz_step = if sz == 0 { f64.MAX } else { f64(sz) / dz }
+    var tx = sx_step * (if sx > 0 { 1.0 - exp_frac(from_x) } else { exp_frac(from_x) })
+    var ty = sy_step * (if sy > 0 { 1.0 - exp_frac(from_y) } else { exp_frac(from_y) })
+    var tz = sz_step * (if sz > 0 { 1.0 - exp_frac(from_z) } else { exp_frac(from_z) })
+    while tx <= 1.0 or ty <= 1.0 or tz <= 1.0 {
+        if tx < ty {
+            if tx < tz {
+                x += sx
+                tx = tx + sx_step
+            } else {
+                z += sz
+                tz = tz + sz_step
+            }
+        } else if ty < tz {
+            y += sy
+            ty = ty + sy_step
+        } else {
+            z += sz
+            tz = tz + sz_step
+        }
+        let h = wide_cell_hits(c, cols, f, m, x, y, z, from, to)
+        if h != 0 {
+            return if h > 0 { 0 } else { -1 }
+        }
+    }
+    return 1
+}
+
+// `exp_cell_hits` without its writes: 1 where the clip hits the block at `x`, `y`, `z`, 0 where
+// it doesn't, -1 where that's outside the cache or its shape needs the level.
+fn wide_cell_hits(c: ExplosionCache, cols: Columns, f: Facts, m: MovementStates, x: i32, y: i32, z: i32, from: (f64, f64, f64), to: (f64, f64, f64)) -> i32 {
+    let ux = x - c.min_x
+    let uy = y - c.min_y
+    let uz = z - c.min_z
+    if ux < 0 or ux >= EXP_SIDE or uy < 0 or uy >= EXP_SIDE or uz < 0 or uz >= EXP_SIDE {
+        return -1
+    }
+    let idx = (usize.wrap(uy) * EXP_SIDE_U + usize.wrap(uz)) * EXP_SIDE_U + usize.wrap(ux)
+    var bstate: u32 = AIR_STATE
+    if c.cell_stamp[idx] >= c.cur_stamp {
+        bstate = c.cell_state[idx]
+    } else {
+        var from_l1 = false
+        if c.l1_valid {
+            let llx = x - c.l1_min_x
+            let lly = y - c.l1_min_y
+            let llz = z - c.l1_min_z
+            if llx >= 0 and llx < EXP_L1_SIDE and lly >= 0 and lly < EXP_L1_SIDE and llz >= 0 and llz < EXP_L1_SIDE {
+                let lidx = (usize.wrap(lly) << 8) | (usize.wrap(llz) << 4) | usize.wrap(llx)
+                if c.l1_stamp[lidx] >= c.l1_cur_stamp {
+                    bstate = c.l1_state[lidx]
+                    from_l1 = true
+                }
+            }
+        }
+        if not from_l1 {
+            let ci = usize.wrap((z >> 4) - c.cz0) * 3 + usize.wrap((x >> 4) - c.cx0)
+            bstate = exp_block_at(cols, c.chunk_kind, c.chunk_live, c.chunk_saved, ci, x, y, z)
+        }
+    }
+    if bstate == AIR_STATE {
+        return 0
+    }
+    return m.clip_plain_state_hits(f, bstate, x, y, z, from, to)
 }
 
 fn exp_lerp(delta: f64, a: f64, b: f64) -> f64 {
@@ -27372,7 +27470,7 @@ impl Level {
             let hits = self.seen_w[wk].hits[at]
             if hits < 0 {
                 let job = self.seen_jobs[i]
-                let v = self.seen_rays_l1(f, m, job.mover, job.center, job.bb, job.xs, job.ys, job.zs, job.x_offset, job.z_offset)
+                let v = if job.wide { self.seen_rays_wide(f, m, job.mover, job.center, job.bb, job.xs, job.ys, job.zs, job.x_offset, job.z_offset) } else { self.seen_rays_l1(f, m, job.mover, job.center, job.bb, job.xs, job.ys, job.zs, job.x_offset, job.z_offset) }
                 self.seen_vals.push(v)
             } else {
                 self.seen_vals.push(f32.nearest(hits) / f32.nearest(self.seen_w[wk].counts[at]))
@@ -27402,6 +27500,32 @@ impl Level {
                 while zz <= 1.0 {
                     let from = (bb.min_x + xx * (bb.max_x - bb.min_x) + x_offset, bb.min_y + yy * (bb.max_y - bb.min_y), bb.min_z + zz * (bb.max_z - bb.min_z) + z_offset)
                     if self.exp_ray_misses_l1(f, m, mover, from, center) {
+                        hits += 1
+                    }
+                    count += 1
+                    zz += zs
+                }
+                yy += ys
+            }
+            xx += xs
+        }
+        return f32.nearest(hits) / f32.nearest(count)
+    }
+
+    // `seen_percent_fast`'s clips of a box whose chunks were all asked for as it was left, asking
+    // for none again.
+    fn seen_rays_wide(mut self, f: Facts, m: MovementStates, mover: Mover, center: (f64, f64, f64), bb: Aabb, xs: f64, ys: f64, zs: f64, x_offset: f64, z_offset: f64) -> f32 {
+        var hits = 0
+        var count = 0
+        var last_ci: usize = 99
+        var xx = 0.0
+        while xx <= 1.0 {
+            var yy = 0.0
+            while yy <= 1.0 {
+                var zz = 0.0
+                while zz <= 1.0 {
+                    let from = (bb.min_x + xx * (bb.max_x - bb.min_x) + x_offset, bb.min_y + yy * (bb.max_y - bb.min_y), bb.min_z + zz * (bb.max_z - bb.min_z) + z_offset)
+                    if self.exp_ray_misses(f, m, mover, from, center, mut last_ci, false) {
                         hits += 1
                     }
                     count += 1
@@ -27612,6 +27736,10 @@ impl Level {
                 self.seen_jobs.push(SeenJob { center: center, bb: bb, xs: xs, ys: ys, zs: zs, x_offset: x_offset, z_offset: z_offset, mover: mover })
                 return none
             }
+            if all_asked {
+                self.seen_jobs.push(SeenJob { center: center, bb: bb, xs: xs, ys: ys, zs: zs, x_offset: x_offset, z_offset: z_offset, mover: mover, wide: true })
+                return none
+            }
         }
         var hits = 0
         var count = 0
@@ -27627,7 +27755,7 @@ impl Level {
                         if self.exp_ray_misses_l1(f, m, mover, from, center) {
                             hits += 1
                         }
-                    } else if self.exp_ray_misses(f, m, mover, from, center, mut last_ci) {
+                    } else if self.exp_ray_misses(f, m, mover, from, center, mut last_ci, true) {
                         hits += 1
                     }
                     count += 1
@@ -27668,7 +27796,7 @@ impl Level {
             let uz0 = u32.wrap(z - l1_min_z)
             if ux0 >= 15u32 or uy0 >= 15u32 or uz0 >= 15u32 {
                 var last_ci: usize = 99
-                return self.exp_ray_misses(f, m, mover, from, to, mut last_ci)
+                return self.exp_ray_misses(f, m, mover, from, to, mut last_ci, true)
             }
             let ly0 = usize(uy0)
             if ((ne_y >> uy0) & 1u32) != 0u32 {
@@ -27719,7 +27847,7 @@ impl Level {
                 let uz = u32.wrap(z - l1_min_z)
                 if ux >= 15u32 or uy >= 15u32 or uz >= 15u32 {
                     var last_ci: usize = 99
-                    return self.exp_ray_misses(f, m, mover, from, to, mut last_ci)
+                    return self.exp_ray_misses(f, m, mover, from, to, mut last_ci, true)
                 }
                 let ly = usize(uy)
                 if ((ne_y >> uy) & 1u32) == 0u32 {
@@ -27743,7 +27871,7 @@ impl Level {
         return true
     }
 
-    fn exp_ray_misses(mut self, f: Facts, m: MovementStates, mover: Mover, from: (f64, f64, f64), to: (f64, f64, f64), last_ci: mut usize) -> bool {
+    fn exp_ray_misses(mut self, f: Facts, m: MovementStates, mover: Mover, from: (f64, f64, f64), to: (f64, f64, f64), last_ci: mut usize, touch: bool) -> bool {
         let (ax, ay, az) = from
         let (bx, by, bz) = to
         if from == to {
@@ -27758,7 +27886,7 @@ impl Level {
         var x = i32.saturate(from_x.floor())
         var y = i32.saturate(from_y.floor())
         var z = i32.saturate(from_z.floor())
-        if self.exp_cell_hits(f, m, mover, x, y, z, from, to, mut last_ci) {
+        if self.exp_cell_hits(f, m, mover, x, y, z, from, to, mut last_ci, touch) {
             return false
         }
         let dx = to_x - from_x
@@ -27789,16 +27917,16 @@ impl Level {
                 z += sz
                 tz = tz + sz_step
             }
-            if self.exp_cell_hits(f, m, mover, x, y, z, from, to, mut last_ci) {
+            if self.exp_cell_hits(f, m, mover, x, y, z, from, to, mut last_ci, touch) {
                 return false
             }
         }
         return true
     }
 
-    fn exp_cell_hits(mut self, f: Facts, m: MovementStates, mover: Mover, x: i32, y: i32, z: i32, from: (f64, f64, f64), to: (f64, f64, f64), last_ci: mut usize) -> bool {
+    fn exp_cell_hits(mut self, f: Facts, m: MovementStates, mover: Mover, x: i32, y: i32, z: i32, from: (f64, f64, f64), to: (f64, f64, f64), last_ci: mut usize, touch: bool) -> bool {
         let ci = usize.wrap((z >> 4) - self.exp_cache.cz0) * 3 + usize.wrap((x >> 4) - self.exp_cache.cx0)
-        if ci != last_ci {
+        if touch and ci != last_ci {
             self.touch_full_chunk(self.exp_cache.chunk_key[ci])
             last_ci = ci
         }
