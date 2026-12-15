@@ -13,8 +13,9 @@
 /// 4 calls, past which the next subscriber is skipped. A reload of the definer keeps its event's
 /// ID and subscribers, and one that drops a field or changes whether a field is mutable is
 /// refused; a subscriber's reload subscribes it again. A server's recording of a fire in a region
-/// replays the same on 1 and 4 workers. Last, it prints what a fire takes with nobody subscribed
-/// and with one handler, on each runtime.
+/// replays the same on 1 and 4 workers. Last, on each runtime, a handler that sets no field leaves
+/// the firer's bytes as they were, and it prints what a fire takes with nobody subscribed and with
+/// one handler.
 module test.plugin_defined_events
 
 import plugin.abi_v1.{CALL_KIND_TASK, SCOPE_GLOBAL}
@@ -421,7 +422,8 @@ impl Part for Checks {
 "#
 
 // The bench's definer. Its task fires the same payload as many times as the input's four bytes
-// say: target 1 `quiet`, which nobody hears, and 2 `ping`, which the ember does.
+// say: target 1 `quiet`, which nobody hears, and 2 `ping`, which the ember does. Target 3 fires
+// `pair` once and ends 1 unless it gets its own bytes back.
 const SPARK: str = #"
 import calcite.{CALL_KIND_TASK, GlobalCtx}
 import calcite.attrs.{event, plugin}
@@ -431,6 +433,7 @@ import calcite.kit.{Part, registered_target, to_bytes}
 pub struct Spark {
     quiet: Quiet
     ping: Ping
+    pair: Pair
     fires: Fires
 }
 
@@ -444,6 +447,13 @@ pub struct Ping {
     pub n: i32 = 0
 }
 
+// Its fields in an order the host's own map doesn't keep them in.
+@event("pair")
+pub struct Pair {
+    pub b: i32 = 0
+    pub a: i32 = 0
+}
+
 pub struct Fires {}
 
 impl Part for Fires {
@@ -452,6 +462,13 @@ impl Part for Fires {
             return none
         }
         let ctx = GlobalCtx { token: token }
+        if target == 3 {
+            let id = u32.wrap(registered_target(token, String("calcite:event:pair"))!)
+            let payload = to_bytes(Pair { b: 1, a: 2 }.to_nbt())
+            var sent: List<u8> = [0u8]
+            sent.extend(payload.copy())
+            return some(if ctx.event_fire(id, payload)! == sent { 0 } else { 1 })
+        }
         let name = if target == 1 { "calcite:event:quiet" } else { "calcite:event:ping" }
         let id = u32.wrap(registered_target(token, String(name))!)
         let payload = to_bytes(Quiet { n: 1 }.to_nbt())
@@ -464,7 +481,7 @@ impl Part for Fires {
 }
 "#
 
-// The bench's subscriber, with one handler, which does nothing.
+// The bench's subscriber, with a handler for `ping` and one for `pair`, which do nothing.
 const EMBER: str = #"
 import calcite.{AbiError, GlobalCtx}
 import calcite.attrs.{on, plugin}
@@ -473,10 +490,17 @@ import calcite.kit.{Event}
 @plugin(id: "ember", version: "1.0.0")
 pub struct Ember {
     heard: Heard
+    paired: Paired
 }
 
 @on("spark:ping")
 pub fn heard(ctx: GlobalCtx, e: Event) ! AbiError {
+    _ = ctx
+    _ = e
+}
+
+@on("spark:pair")
+pub fn paired(ctx: GlobalCtx, e: Event) ! AbiError {
     _ = ctx
     _ = e
 }
@@ -829,12 +853,14 @@ fn replayed(run: String) {
 
 // The time a fire from the spark's task takes, with nobody subscribed and with the ember's one
 // handler, its call into the plugin included, written to `bench.txt` in `run`. Not checked: no
-// bound holds on every machine.
+// bound holds on every machine. First, a handler that sets no field leaves the firer's bytes as
+// they were.
 fn bench(run: String) {
     let runtimes = read_text(join(run.copy(), "runtimes.txt"))!!
     let runtime = runtimes.split(" ")[0].copy()
     var loaded = List<String>()
     var host = started(run.copy(), false, mut loaded)
+    _ = fires(mut host, 3, 1)
     var said = List<String>()
     for (target, what, count) in [(1u64, "no subscribers", 20000u32), (2u64, "one subscriber", 5000u32)] {
         _ = fires(mut host, target, 100)

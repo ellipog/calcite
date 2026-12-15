@@ -141,7 +141,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 }
 ```
 
-Handlers run in the firer's scope, and only those whose context fits it: `RegionCtx` in a region, `GlobalCtx` in the global phase and `u64` in either. Each runs as a service call does, on what the firer's call has left, and together with the services they call they are at most 4 calls deep. A handler that fails changes nothing, and the next one runs. One stopped for time changes nothing either, and as after a service call's `budget_exceeded`, no later handler runs in that fire; its next call runs as before. A plugin doesn't hear its own events.
+Handlers run in the firer's scope, and only those whose context fits it: `RegionCtx` in a region, `GlobalCtx` in the global phase and `u64` in either. Each runs as a service call does, on what the firer's call has left, and together with the services they call they are at most 4 calls deep. A handler that fails changes nothing, and the next one runs. One stopped for time changes nothing either, and as after a service call's `budget_exceeded`, no later handler runs in that fire; its next call runs as before. A plugin doesn't hear its own events. The host checks a fire's field names, not their types, so a handler that reads a field as another type gets none from `e.get`. Where no handler sets a field, the firer gets back the bytes it sent.
 
 A live reload keeps an event's ID and subscribers. The new version may add fields, but one that drops a field or changes its type or whether it's mutable isn't reloaded.
 
@@ -157,7 +157,7 @@ The attributes make these calls; a plugin without the SDK makes them itself.
 | `event_set_field` | Changes one of the current event's mutable fields, as NBT. Empty bytes leave an optional field out. | `not_found` for a field the event doesn't have, `denied` for one that isn't mutable or can't be changed any more, or in an `Observe` handler, `bad_argument` for a value of the wrong type. |
 | `event_define` | Defines an event of the plugin's own, at load, from an `@event` struct, and gives its ID. | `bad_argument` for a bad name or schema, `conflict` for a name defined twice in a load, `budget_exceeded` past 256 events. |
 | `event_lookup` | Finds another plugin's event by the plugin's ID and the event's name, at load. `@on` calls it. | `not_found` where the plugin isn't loaded or has no such event. |
-| `event_fire` | Fires one of the plugin's events, running its subscribers in this scope, and gives back whether it ended cancelled and its fields. | `denied` for another plugin's event, `not_found` for an unknown one, `bad_argument` for a payload without exactly the event's fields, with a key twice or in a longer form than needed, or with a raw zero byte in a string, whether or not anyone subscribes, `wrong_phase` at load. |
+| `event_fire` | Fires one of the plugin's events, running its subscribers in this scope, and gives back whether it ended cancelled and its fields. | `denied` for another plugin's event and in `on_unload`, a permission provider's call or a `mob_ai` call, `not_found` for an unknown one, `bad_argument` for a payload without exactly the event's fields, with a field's name twice or in a longer form than needed, or with a raw zero byte in a string, whether or not anyone subscribes, `wrong_phase` at load. |
 
 ## Events
 

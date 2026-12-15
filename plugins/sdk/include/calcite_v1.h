@@ -997,8 +997,10 @@ CALCITE_V1_IMPORT("event_define") int32_t calcite_v1_event_define(uint64_t ctx, 
  * service call does: capped at the firer's time left, at most 4 calls deep counting service calls
  * and fires, and kept only if the firer's call succeeds. A handler refused for time, or whose
  * plugin is in the chain already, is skipped. Returns `denied` for another plugin's event and in a
- * `mob_ai` call, `not_found` for an unknown one, `bad_argument` for a payload without exactly the
- * schema's fields and `wrong_phase` in `on_load`. (ID 79)
+ * `mob_ai` call, `on_unload` or a permission provider's call, `not_found` for an unknown one,
+ * `bad_argument` for a payload without exactly the schema's fields, by name, each once and in its
+ * shortest form, or with a raw zero byte in a string, whether or not anyone subscribes, and
+ * `wrong_phase` in `on_load`. The fields' types aren't checked. (ID 79)
  */
 CALCITE_V1_IMPORT("event_fire") int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap);
 /* Registers a command tree. The host sends it to clients inside vanilla's tree, filtered by
