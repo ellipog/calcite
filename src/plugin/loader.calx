@@ -4911,7 +4911,11 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
                 if f.fault == CLOCK_FUEL and stop == none { wasm.poison_global() }
             }
             host.end(load and out.fault == none and out.code() >= 0)
-            if out.fault == none and out.code() >= 0 { out.effects = effects }
+            if out.fault == none and out.code() >= 0 {
+                out.effects = effects
+            } else {
+                out.effects.reload_registration_rejected = effects.reload_registration_rejected
+            }
             out.ran = true
             out.wall = wall
             out
@@ -5431,10 +5435,6 @@ impl PluginHost {
         }
         let events = self.events.copy()
         let subs = self.plugin_subs.copy()
-        let custom = self.bindings.custom.copy()
-        let hooks = self.bindings.hooks.copy()
-        let subscription = self.bindings.next_subscription
-        let late = self.bindings.custom.value.late + self.bindings.hooks.value.late
         self.unsubscribe(i)
         // The old version's goal edits are set aside, so the new one's edit the goals afresh, from
         // the first handle, rather than clash with them (CAL-1853).
@@ -5464,7 +5464,9 @@ impl PluginHost {
         })
         self.bindings.plugin = u32.wrap(i)
         let token = self.begin_service_call(id.copy(), SCOPE_GLOBAL, true, [])
-        var out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, String("on_load"), SLOT_LOAD, Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])
+        var checking = self.bindings.copy()
+        checking.check_reload = true
+        var out = invoke(mut self.plugins[i], mut self.runtimes, checking, String("on_load"), SLOT_LOAD, Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])
         self.end_service_call(token, mut out)
         var fresh = self.plugins.remove(i)
         fresh.load_micros = out.micros
@@ -5473,6 +5475,8 @@ impl PluginHost {
         if let f = out.fault {
             self.notices.push(Notice.Faulted(f.copy()))
             problem = some(Problem.OnLoadFault(f.message.copy()))
+        } else if out.effects.reload_registration_rejected {
+            problem = some(Problem.ReloadRegistries)
         } else if out.code() < 0 {
             problem = some(Problem.OnLoad(out.code()))
         }
@@ -5485,12 +5489,15 @@ impl PluginHost {
         }
         let registration = out.effects.load.take()
         if problem == none {
+            let owner = u32.wrap(i)
             if let reg = registration {
-                if reg.custom.late + reg.hooks.late != late {
+                if not reg.custom.reload_matches(owner) or not reg.hooks.reload_matches(owner) {
                     problem = some(Problem.ReloadRegistries)
                 } else if not reg.worldgen.is_empty() {
                     problem = some(Problem.ReloadWorldgen)
                 }
+            } else if self.bindings.custom.value.owns(owner) or self.bindings.hooks.value.owns(owner) {
+                problem = some(Problem.ReloadRegistries)
             }
         }
         // A caller of a service the new version breaks must be put in place after it, to look
@@ -5515,9 +5522,6 @@ impl PluginHost {
             self.events = events
             self.plugin_subs = subs
             self.rebuild_hooks()
-            self.bindings.custom = custom
-            self.bindings.hooks = hooks
-            self.bindings.next_subscription = subscription
             self.bindings.goal_edits = goal_edits
             self.bindings.path_edits = path_edits
             if let s = mut self.services { s.value.put_back(id.copy(), held) }
@@ -5566,7 +5570,7 @@ impl PluginHost {
             if had_goals or reg.goals.len() != self.bindings.goal_edits.value.len() { self.goal_version += 1 }
             // And its path edits are applied again, the same ones changing nothing (CAL-2138).
             if had_paths or reg.paths.len() != self.bindings.path_edits.value.len() { self.path_version += 1 }
-            self.bindings.commit(reg)
+            self.bindings.commit(reg, keeping_contract: true)
         } else {
             if had_goals { self.goal_version += 1 }
             if had_paths { self.path_version += 1 }
@@ -5656,9 +5660,6 @@ impl PluginHost {
         }
         if self.plugins[i].worldgen or self.plugins[i].pool != none {
             return some(Problem.ReloadWorldgen)
-        }
-        if self.bindings.custom.value.owns(u32.wrap(i)) or self.bindings.hooks.value.owns(u32.wrap(i)) {
-            return some(Problem.ReloadRegistries)
         }
         if r.granted != self.plugins[i].granted or r.trusted != self.plugins[i].trusted {
             return some(Problem.ReloadCapabilities)

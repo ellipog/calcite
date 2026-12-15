@@ -12,7 +12,7 @@
 /// the old one's in place; a recording's replay runs those calls as recorded (CAL-2090).
 module test.plugin_reload
 
-import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_PLAYER_JOIN, EVENT_PLAYER_LOGIN, EVENT_TICK_START}
+import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_PLAYER_JOIN, EVENT_PLAYER_LOGIN, EVENT_TICK_START, PROTOCOL_STATE_PLAY, REGISTRY_BLOCK}
 import plugin.bundle.{native_ext}
 import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
 import plugin.notices.{why}
@@ -41,6 +41,41 @@ import test.support.plugin_fixture.{build_plugin, closed, plugin_host, recorded_
 const ID: str = "keeper"
 const CAPABILITIES: str = "\"commands\", \"events\", \"files\", \"management_rpc\", \"modded_clients\", \"persistence\", \"providers\""
 const RUNTIMES: [str; 2] = ["native", "wasm"]
+
+const SYNCED: str = #"
+import calcite.{AbiError, GlobalCtx, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, REGISTRY_BLOCK}
+import calcite.attrs.{plugin, rpc_method}
+import calcite.kit.{Part}
+
+@plugin(id: "keeper", version: "@VERSION@")
+pub struct Keeper {
+    synced: Synced
+    current: Current
+}
+
+pub struct Synced {}
+
+impl Part for Synced {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        @DECLARE@
+    }
+}
+
+@rpc_method("@STAGE@")
+pub fn current(ctx: GlobalCtx, params: String) -> String {
+    _ = ctx
+    _ = params
+    return String("\"@STAGE@\"")
+}
+"#
+
+fn synced_source(stage: str, version: str, block: str = "[]", channel: str = "1u32 << PROTOCOL_STATE_PLAY") -> String {
+    let key = if stage == "synced-same" { "keeper:test" } else { "test" }
+    let declare = if stage == "synced-removed" { String("_ = ctx\n        _ = REGISTRY_BLOCK\n        _ = PROTOCOL_STATE_PLAY\n        _ = PROTOCOL_STATE_LOGIN") } else {
+        "let b = try ctx.registry_register(REGISTRY_BLOCK, String(\"{key}\"), {block})\n        _ = try ctx.block_states_register(b, [10, 0])\n        _ = PROTOCOL_STATE_LOGIN\n        try ctx.channel_register(String(\"keeper:test\"), {channel})"
+    }
+    return String(SYNCED).replace("@STAGE@", stage).replace("@VERSION@", version).replace("@DECLARE@", declare)
+}
 
 // The plugin each good version builds from: a count it saves for the server, the version it last
 // heard `@on_reload` replace, a claim on the zombie's AI, a handler of @EVENT@, which the first
@@ -291,8 +326,9 @@ fn source(word: str, version: str, stored: str, last: str) -> String {
     return String(KEEPER).replace("@LOGIN@", login).replace("@NET@", net).replace("@LOGIN_PART@", part).replace("@WORD@", word).replace("@VERSION@", version).replace("@RECORD@", stored).replace("@EVENT@", event).replace("@GREET@", greet).replace("@LAST@", last)
 }
 
-fn manifest(version: str, api: str) -> String {
-    return "id = \"{ID}\"\nversion = \"{version}\"\napi_version = \"{api}\"\ncapabilities = [{CAPABILITIES}]\n"
+fn manifest(version: str, api: str, synced: bool = false) -> String {
+    let capabilities = if synced { "{CAPABILITIES}, \"registries\"" } else { String(CAPABILITIES) }
+    return "id = \"{ID}\"\nversion = \"{version}\"\napi_version = \"{api}\"\ncapabilities = [{capabilities}]\n"
 }
 
 // Builds each version for `runtime` into `<fixtures>/<runtime>/<stage>`: the first, the second,
@@ -307,6 +343,11 @@ fn build_stages(work: String, fixtures: String, runtime: str) {
         ("v2", source("v2", "2.0.0", "2", "Wrote"), "2.0.0"),
         ("broken", source("broken", "1.5.0", "1", "Spoil"), "1.5.0"),
         ("grown", source("grown", "1.6.0", "1", "Grow"), "1.6.0"),
+        ("synced-old", synced_source("synced-old", "3.0.0"), "3.0.0"),
+        ("synced-same", synced_source("synced-same", "3.1.0", "[10, 0]"), "3.1.0"),
+        ("synced-block", synced_source("synced-block", "3.2.0", "[10, 3, 0, 5, 108, 105, 103, 104, 116, 0, 0, 0, 9, 0]"), "3.2.0"),
+        ("synced-hook", synced_source("synced-hook", "3.3.0", channel: "(1u32 << PROTOCOL_STATE_PLAY) | (1u32 << PROTOCOL_STATE_LOGIN)"), "3.3.0"),
+        ("synced-removed", synced_source("synced-removed", "3.4.0"), "3.4.0"),
     ]
     for (stage, code, version) in builds {
         let at = join(join(work.copy(), String(runtime)), String(stage))
@@ -314,7 +355,7 @@ fn build_stages(work: String, fixtures: String, runtime: str) {
         let out = join(from.copy(), String(stage))
         make_dir_all(out.copy())!
         copy(join(join(at, "plugins"), "{ID}.{ext}"), join(out.copy(), "{ID}.{ext}"))!
-        write_text(join(out, "{ID}.toml"), manifest(version, "1.0"))!
+        write_text(join(out, "{ID}.toml"), manifest(version, "1.0", synced: stage.starts_with("synced-")))!
     }
     let future = join(from.copy(), "future")
     make_dir_all(future.copy())!
@@ -500,6 +541,31 @@ fn reloaded(notices: List<Notice>, from_version: str, to_version: str, runtime: 
     assert(notices.len() == 1, "{notices}")
     let Notice.Reloaded(id, from, to, ran, _) = notices[0] else panic("expected a reload, got {notices}")
     assert(id == ID and from == from_version and to == to_version and ran == runtime, "{notices}")
+}
+
+fn synced_reload(dir: String, fixtures: String, runtime: str) {
+    let home = join(dir, "synced-{runtime}")
+    let plugins = join(home.copy(), "plugins")
+    let stages = join(fixtures, String(runtime))
+    var moved = 0u32
+    put(join(stages.copy(), "synced-old"), plugins.copy(), runtime, mut moved)
+    var rig = server(home, runtime)
+    runs_method(mut rig, "synced-old")
+    let block = rig.server.driver.value!.host.bindings.custom.value.resolve(REGISTRY_BLOCK, String("keeper:test"))!
+    put(join(stages.copy(), "synced-same"), plugins.copy(), runtime, mut moved)
+    reloaded(reload(mut rig, "calcite plugin reload keeper"), "3.0.0", "3.1.0", runtime)
+    runs_method(mut rig, "synced-same")
+    for stage in ["synced-block", "synced-hook", "synced-removed"] {
+        put(join(stages.copy(), stage), plugins.copy(), runtime, mut moved)
+        let refused = reload(mut rig, "calcite plugin reload keeper")
+        assert(refused == [Notice.NotReloaded(String(ID), String("3.1.0"), Problem.ReloadRegistries)], "{stage}: {refused}")
+        runs_method(mut rig, "synced-same")
+    }
+    let b = rig.server.driver.value!.host.bindings.copy()
+    assert(b.custom.value.resolve(REGISTRY_BLOCK, String("keeper:test")) == some(block))
+    assert(b.hooks.value.channel(String("keeper:test"))!.states == 1u32 << PROTOCOL_STATE_PLAY)
+    stopped(mut rig)
+    println("ok synced reload {runtime}")
 }
 
 // One runtime's reloads, with Alex online.
@@ -940,7 +1006,10 @@ pub fn main() {
     if let dir = variable("CALCITE_RELOAD_DIR") {
         let fixtures = join(dir.copy(), "fixtures")
         for runtime in RUNTIMES {
-            if is_dir(join(fixtures.copy(), String(runtime))) { live(dir.copy(), fixtures.copy(), runtime) }
+            if is_dir(join(fixtures.copy(), String(runtime))) {
+                live(dir.copy(), fixtures.copy(), runtime)
+                synced_reload(dir.copy(), fixtures.copy(), runtime)
+            }
         }
         // Each runtime's caller of the other's service, where both are built.
         if is_dir(join(fixtures.copy(), "wasm")) {
@@ -971,7 +1040,7 @@ pub fn main() {
     } else {
         let wasm = which("wasm-ld") != none
         if not wasm {
-            assert(variable("CALCITE_BUILD_RELOAD_FIXTURES") == none, "building the reload fixtures needs wasm-ld")
+            assert(variable("CALCITE_BUILD_RELOAD_FIXTURES") == none and variable("CI") == none, "building the reload fixtures needs wasm-ld")
             println("no wasm-ld, skipped plugin_reload on Wasmtime")
         }
         for runtime in RUNTIMES {
