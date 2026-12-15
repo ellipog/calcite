@@ -15,7 +15,7 @@ import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_PLAYER_TRANSFER, event_field}
 import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_MODDED_CLIENTS, HANDLE_INVENTORY, STATUS_INTERNAL}
-import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
+import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, GOAL_SELECTOR_GOALS, GOAL_SELECTOR_TARGETS, HANDLE_ENTITY, PROVIDER_MOB_AI, Vec3}
 import world.goal_names.{known_goal_name}
 import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG}
@@ -23,7 +23,7 @@ import plugin.abi_v1.{FEATURE_PLUGIN_EVENTS, PLUGIN_EVENT_BASE}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks, packet_bytes, sendable}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
-import plugin.permissions.{PermissionProvider}
+import plugin.permissions.{Answer, PermissionProvider}
 import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServiceHost}
 import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.text.{checked_message, checked_wire, component_tag}
@@ -235,9 +235,38 @@ pub struct MobCall {
     /// each is among them by its handle (CAL-1799).
     pub mobs: Shared<List<MobView>>
     pub index: Shared<Map<u64, usize>>
+    /// The claim of this call's plugin on its mob's type, in `sense` and `act`, 0 in a goal op
+    /// (CAL-1800).
+    pub claim: u64 = 0
+    /// The layers of its type's chain of claims, the wraps and then the replacement, where it
+    /// has more than one, and which of them this call is, `at`; vanilla's follows the last.
+    pub chain: Shared<List<MobLayer>>? = none
+    pub at: usize = 0
+    /// Which of `provider_call_next`, `MOB_CALLED_NEXT`, and `provider_call_vanilla`,
+    /// `MOB_CALLED_VANILLA`, this call has called.
+    pub used: u8 = 0
 }
 
+/// A layer of a mob type's chain of `mob_ai` claims (CAL-1800): the plugin's load-order slot, its
+/// claim, and the seed of its call's `random_u64`.
+pub struct MobLayer {
+    pub slot: usize
+    pub claim: u64
+    pub seed: u64
+}
+
+/// `MobCall.used` once a call has called `provider_call_next` (CAL-1800).
+pub const MOB_CALLED_NEXT: u8 = 1
+/// `MobCall.used` once a call has called `provider_call_vanilla`.
+pub const MOB_CALLED_VANILLA: u8 = 2
+
 impl MobCall {
+    /// Whether a later layer of its chain is a plugin's, not vanilla's (CAL-1800).
+    pub fn layered(self) -> bool {
+        let chain = self.chain else return false
+        return self.at + 1 < chain.value.len()
+    }
+
     /// The mob with the handle `entity` as the tick's `sense` calls began, none for one that
     /// wasn't there (CAL-1799).
     pub fn view(self, entity: u64) -> MobView? {
@@ -614,6 +643,11 @@ pub interface ServiceRouter {
     /// `caller`, from the call whose token with the services is `parent`.
     fn route(mut self, scope: u32, owner: String, service: AbiHandle, function: u32, input: List<u8>, caller: String, parent: CtxToken) -> Routed
 
+    /// Calls the next layer of the chain of `mob_ai` claims the `mob_ai` call `call` runs in, its
+    /// same op, with `input`, in `scope`, from the call whose token with the services is `parent`
+    /// (CAL-1800).
+    fn layer(mut self, scope: u32, call: MobCall, input: List<u8>, parent: CtxToken) -> Routed
+
     /// Runs plugin `owner`'s handler of the plugin event `call` describes, at `target`, handed
     /// `input`, as `route` runs a service's call (CAL-2085).
     fn route_event(mut self, scope: u32, owner: String, call: EventCall, target: u64, input: List<u8>, parent: CtxToken) -> Routed
@@ -675,6 +709,9 @@ pub struct Bindings {
     /// The time a service's call may take at most, 0 for its own budget: its cap. A replay stops
     /// it on fuel alone, as its recording decided the rest.
     pub service_cap_ns: u64 = 0
+    /// Whether that cap is a `mob_ai` layer's own budget, below what it was given only as it's
+    /// rounded: its running out is its own fault, not a stop its caller's time made (CAL-1800).
+    pub service_own: bool = false
     /// The wall time past which a service's call is held up whatever its CPU time, 0 for its
     /// cap's backstop: no more than its caller has left of its own (CAL-1967).
     pub service_backstop_ns: u64 = 0
@@ -683,6 +720,9 @@ pub struct Bindings {
     pub nest: u64 = 0
     /// Whether this is a service's call, in which `mob_ai` orders get `wrong_phase`.
     pub serving: bool = false
+    /// Whether a service frame lent this call its plugin, a service's or a `mob_ai` layer's
+    /// (CAL-1800), which `service_fuel` and `service_cap_ns` cap.
+    pub lent: bool = false
     pub subject: PermissionSubject? = none
     pub permission_version: u64 = 0
     pub before_packs: bool = false
@@ -1112,8 +1152,9 @@ fn weigh(r: Routed) -> usize {
     return bytes.max(r.effects.reserved)
 }
 
-// A service's effects, after the caller's own so far. Its player changes stay its plugin's. A
-// service gets no event, packet or command of its caller's, so it has none of those effects.
+// A service's or `mob_ai` layer's effects, after the caller's own so far. Its player changes stay
+// its plugin's. A service gets no event, packet or command of its caller's, so it has none of
+// those effects, and gives no mob orders; a layer's are queued as the caller's own (CAL-1800).
 fn absorb(into: mut Effects, from: Routed) {
     let at = into.players.len()
     for (slot, change) in from.players {
@@ -1122,6 +1163,16 @@ fn absorb(into: mut Effects, from: Routed) {
     into.inventory.extend(from.effects.inventory)
     into.posts.extend(from.effects.posts)
     if from.effects.invalidate { into.invalidate = true }
+    for o in from.effects.orders { queue_order(mut into.orders, o.copy()) }
+}
+
+// The first generation of `mob_ai` claims' handles, apart from worldgen's from 2 (CAL-1568).
+const MOB_AI_CLAIMS: u32 = 0x400000
+
+// Whether `provider` is a `mob_ai` claim's handle (CAL-1800).
+fn mob_claim(provider: AbiHandle) -> bool {
+    let generation = provider.generation()
+    return provider.kind() == HANDLE_PROVIDER and generation >= MOB_AI_CLAIMS and generation < GOAL_HANDLES
 }
 
 /// The core functions for one plugin: its ID, grants and features, and the address of its
@@ -1471,6 +1522,72 @@ impl CoreHost {
         var e = s.value.changes()
         queue_order(mut e.value.orders, order)
         return leave(s, e, STATUS_OK)
+    }
+
+    // Runs the rest of the chain of `mob_ai` claims on its mob's type from the claim `provider`
+    // this `sense` or `act` runs for (CAL-1800), with `input`: the next layer's same op, or with
+    // `vanilla`, or where no plugin's layer is next, vanilla's, which reads nothing in `sense` and
+    // in `act` runs the mob's goals where it stands among the orders. Each of the two runs once in
+    // an op: a second call gets `wrong_phase`, as one in a goal op, a service's call or a
+    // permission vote does, or one with a `mob_ai` claim outside its `sense` or `act`.
+    fn chain_call(self, ctx: CtxToken, provider: AbiHandle, input: List<u8>, out: mut List<u8>, vanilla: bool) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        var status = if mob_claim(provider) { STATUS_WRONG_PHASE } else { STATUS_UNSUPPORTED }
+        var running: MobCall? = none
+        var router: (dyn ServiceRouter)? = none
+        if let b = mut s.value.bindings {
+            let elsewhere = b.serving or b.subject != none
+            let called = if vanilla { MOB_CALLED_VANILLA } else { MOB_CALLED_NEXT }
+            if let m = mut b.mob {
+                status = if elsewhere or m.goal or m.claim == 0 { STATUS_WRONG_PHASE } else if provider.raw != m.claim { STATUS_STALE_HANDLE } else if m.used & called != 0 { STATUS_WRONG_PHASE } else { STATUS_OK }
+                if status == STATUS_OK {
+                    m.used |= called
+                    running = some(m.copy())
+                }
+            }
+            router = b.router.copy()
+        }
+        unsafe { _ = s.into_ptr() }
+        let call = running else return status
+        out = []
+        if vanilla or not call.layered() {
+            if not call.acting { return STATUS_OK }
+            return self.order(AbiHandle { raw: call.entity }, MobOrder.Goals, true, STATUS_WRONG_PHASE)
+        }
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let h = unsafe { services_at(at) }
+        let mark = h.value.service_mark(token)
+        unsafe { _ = h.into_ptr() }
+        var routed = Routed { status: STATUS_DENIED }
+        if let r = mut router { routed = r.layer(ctx.scope(), call, input, token) }
+        return self.take_routed(routed, at, token, mark, mut router, mut out)
+    }
+
+    // What a service's or layer's call that came back `routed` comes to in the call whose token
+    // with the services at `at` is `token`, which `mark` counted as it began (CAL-1760,
+    // CAL-1800): its status where it failed; else `ok`, its effects joined to this call's, after
+    // its own so far, and its output in `out`; or, where they'd pass this call's effect budget,
+    // `budget_exceeded`, with what it did dropped and every later routed call refused.
+    fn take_routed(self, routed: own Routed, at: u64, token: CtxToken, mark: usize, router: mut (dyn ServiceRouter)?, out: mut List<u8>) -> i32 {
+        if routed.status < 0 { return routed.status }
+        let cost = weigh(routed)
+        if cost > 0 {
+            var st = unsafe { state_at(self.state) }
+            if not st.value.reserve(cost) {
+                unsafe { _ = st.into_ptr() }
+                var back = unsafe { services_at(at) }
+                back.value.rewind(token, mark)
+                unsafe { _ = back.into_ptr() }
+                // `budget_exceeded` here refuses the rest as the router's does.
+                if let r = mut router { r.refuse_rest() }
+                return STATUS_BUDGET_EXCEEDED
+            }
+            var e = st.value.changes()
+            absorb(mut e.value, routed)
+            _ = leave(st, e, STATUS_OK)
+        }
+        out = routed.output
+        return STATUS_OK
     }
 
     fn owners(self) -> Shared<Owners>? {
@@ -1948,9 +2065,9 @@ impl HostV1 for CoreHost {
         if provider != PROVIDER_PERMISSIONS and not worldgen and not mob_ai { return STATUS_UNSUPPORTED }
         let key = if target.is_empty() { String("*") } else { target.copy() }
         if mob_ai {
-            // One goal-driven mob type, replaced whole (CAL-1568).
+            // One goal-driven mob type, replaced whole (CAL-1568) or wrapped (CAL-1800).
             if not valid_target(key) { return STATUS_BAD_ARGUMENT }
-            if mode != PROVIDER_MODE_REPLACE or key == "*" { return STATUS_UNSUPPORTED }
+            if (mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP) or key == "*" { return STATUS_UNSUPPORTED }
             let species = species_named(key) else return STATUS_UNSUPPORTED
             if not goal_driven(species) { return STATUS_UNSUPPORTED }
         } else if mode != PROVIDER_MODE_REPLACE or (if worldgen { not valid_target(key) } else { key != "*" }) {
@@ -1967,9 +2084,8 @@ impl HostV1 for CoreHost {
         var e = s.value.registration()
         if mob_ai {
             if e.value.load!.mob_ai.contains(key) { return leave(s, e, STATUS_CONFLICT) }
-            // Generations from 0x400000 are mob AI claims, apart from worldgen's from 2.
-            out = AbiHandle.make(HANDLE_PROVIDER, plugin, 0x400000 + u32.wrap(e.value.load!.mob_ai.len()))
-            if let reg = mut e.value.load { reg.mob_ai.insert(key, Claim { handle: out, priority: priority }) }
+            out = AbiHandle.make(HANDLE_PROVIDER, plugin, MOB_AI_CLAIMS + u32.wrap(e.value.load!.mob_ai.len()))
+            if let reg = mut e.value.load { reg.mob_ai.insert(key, Claim { handle: out, priority: priority, wrap: mode == PROVIDER_MODE_WRAP }) }
             return leave(s, e, STATUS_OK)
         }
         if worldgen {
@@ -2715,9 +2831,25 @@ impl HostV1 for CoreHost {
         let state = unsafe { state_at(self.state) }
         var voter = state.value.bindings!.voter.copy()
         let selected = state.value.bindings!.permissions != none
+        var mob = false
+        if let m = state.value.bindings!.mob { mob = not m.goal }
         unsafe { _ = state.into_ptr() }
-        if selected and voter == none { return STATUS_DENIED }
         var h = unsafe { services_at(at) }
+        if selected and voter == none {
+            // In a `mob_ai` `sense` or `act`, a provider that can't answer now, as one asking in
+            // its own call or one running up the call's chain of claims, leaves the node's default,
+            // as one running a service does; a goal op is refused as before (CAL-1800).
+            let status = if not mob {
+                STATUS_DENIED
+            } else {
+                match h.value.permission_query(token, player, node) {
+                    ok(_) => h.value.permission_vote(token, player, node, Answer.Default),
+                    err(known) => known,
+                }
+            }
+            unsafe { _ = h.into_ptr() }
+            return status
+        }
         if let provider = mut voter {
             let id = match h.value.permission_query(token, player, node) {
                 ok(uuid) => uuid,
@@ -3011,25 +3143,18 @@ impl HostV1 for CoreHost {
         if let r = mut router {
             routed = r.route(ctx.scope(), id, service, function, input, self.id.copy(), token)
         }
-        if routed.status < 0 { return routed.status }
-        let cost = weigh(routed)
-        if cost > 0 {
-            var st = unsafe { state_at(self.state) }
-            if not st.value.reserve(cost) {
-                unsafe { _ = st.into_ptr() }
-                var back = unsafe { services_at(at) }
-                back.value.rewind(token, mark)
-                unsafe { _ = back.into_ptr() }
-                // `budget_exceeded` here refuses the rest as the router's does.
-                if let r = mut router { r.refuse_rest() }
-                return STATUS_BUDGET_EXCEEDED
-            }
-            var e = st.value.changes()
-            absorb(mut e.value, routed)
-            _ = leave(st, e, STATUS_OK)
-        }
-        out = routed.output
-        return STATUS_OK
+        return self.take_routed(routed, at, token, mark, mut router, mut out)
+    }
+
+    // A layer runs as its plugin's own `mob_ai` call, with the loader's other plugins lent to the
+    // router, as a service does (CAL-1800). Its effects join this call's and stand only if this
+    // call does.
+    fn provider_call_next(mut self, ctx: CtxToken, provider: AbiHandle, input: List<u8>, out: mut List<u8>) -> i32 {
+        return self.chain_call(ctx, provider, input, mut out, false)
+    }
+
+    fn provider_call_vanilla(mut self, ctx: CtxToken, provider: AbiHandle, input: List<u8>, out: mut List<u8>) -> i32 {
+        return self.chain_call(ctx, provider, input, mut out, true)
     }
 
     fn async_http(mut self, ctx: CtxToken, request: List<u8>, callback: u32, out: mut AbiHandle) -> i32 {

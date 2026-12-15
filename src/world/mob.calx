@@ -682,8 +682,9 @@ pub fn camel_kind(species: i32) -> bool {
     return species == CAMEL or species == CAMEL_HUSK
 }
 
-/// What a plugin's `mob_ai` `act` told a mob whose type it claims to do, which it does in place
-/// of its goals, where they'd run: the last of each kind it gave (CAL-1568).
+/// What a plugin's `mob_ai` `act` told a mob whose type it claims to do, which it does where its
+/// goals would run, in their place unless the claims reached vanilla's AI: the last of each kind
+/// it gave (CAL-1568, CAL-1800).
 pub enum MobOrder {
     /// Walk to a point at a speed modifier, as a goal's `PathNavigation.moveTo` does.
     Navigate(f64, f64, f64, f64)
@@ -709,11 +710,17 @@ pub enum MobOrder {
     Effect(String, i32, i32, u32)
     /// Lose its effect of the kind named, `removeEffect` (CAL-1799).
     RemoveEffect(String)
+    /// Run its goals here, where its type's chain of `mob_ai` claims reached vanilla's AI in its
+    /// `act` (CAL-1800): the orders before it apply before its goals run, those after it after.
+    Goals
 }
+
+/// What `MobOrder.Goals` sets, `MobOrder.control`.
+const GOALS_CONTROL: i32 = 8
 
 impl MobOrder {
     // What it sets: 0 the mob's path, 1 where it looks, 2 its motion, 3 its target, 4 its hit,
-    // 5 its hurt, 6 its heal, 7 one of its effects, which `effect` names.
+    // 5 its hurt, 6 its heal, 7 one of its effects, which `effect` names, 8 where its goals run.
     fn control(self) -> i32 {
         return match self {
             MobOrder.Navigate(_, _, _, _) => 0,
@@ -726,6 +733,7 @@ impl MobOrder {
             MobOrder.Heal(_) => 6,
             MobOrder.Effect(_, _, _, _) => 7,
             MobOrder.RemoveEffect(_) => 7,
+            MobOrder.Goals => GOALS_CONTROL,
         }
     }
 
@@ -741,20 +749,30 @@ impl MobOrder {
     /// Whether it changes the mob as its `act` returns, its hurt, heal and effects, not where its
     /// goals would run (CAL-1799).
     pub fn at_once(self) -> bool {
-        return self.control() >= 5
+        let control = self.control()
+        return control >= 5 and control < GOALS_CONTROL
     }
 }
 
 /// Adds `order` to an `act`'s `orders` in place of the one there for the same thing, so each
 /// mob follows one of each kind a tick, one path search at most, however many calls its `act`
-/// made, and one change to each of its effects (CAL-1568, CAL-1799).
+/// made, and one change to each of its effects (CAL-1568, CAL-1799). Past the goals' marker,
+/// an order replaces only one given after it, as those before it apply before the goals run; its
+/// hurt, heal and effects apply as the `act` returns, wherever they came. The goals run once, at
+/// the first marker (CAL-1800).
 pub fn queue_order(orders: mut List<MobOrder>, order: own MobOrder) {
     let control = order.control()
+    var from: usize = 0
+    for k in 0..orders.len() {
+        if orders[k].control() != GOALS_CONTROL { continue }
+        if control == GOALS_CONTROL { return }
+        if not order.at_once() { from = k + 1 }
+    }
     let effect = order.effect()
     var kept = List<MobOrder>()
-    for o in orders {
-        if o.control() != control or o.effect() != effect {
-            kept.push(o.copy())
+    for k in 0..orders.len() {
+        if k < from or orders[k].control() != control or orders[k].effect() != effect {
+            kept.push(orders[k].copy())
         }
     }
     kept.push(order)
@@ -2228,6 +2246,19 @@ pub struct Mob {
     /// reads it, and doesn't change during a tick (CAL-1799).
     pub ai_claimed: bool = false
     pub ai_orders: List<MobOrder>? = none
+    /// Whether plugins' `mob_ai` wrap its type, so its `act` runs as its turn begins whether or not
+    /// one replaces its AI, and it follows `ai_orders`, its goals running where they say, as its
+    /// level sets `ai_claimed` (CAL-1800).
+    pub ai_wrapped: bool = false
+    /// Whether it hit anything by those orders this turn, a hit no player answers for, as with a
+    /// claimed type's (CAL-1800): set as it follows them, for its level to deal the hit by, and
+    /// cleared as its next turn thinks.
+    pub struck_by_order: bool = false
+    // Whether it's following those orders now, not a plugin goal's.
+    following: bool = false
+    // Those after its goals' marker, while its goals' tick has stopped for its level, to follow
+    // once they're done, `tick_rest` (CAL-1800).
+    ai_after: List<MobOrder>? = none
     /// Whether plugins add goals of their own to its type, which only its level's own tick on the
     /// server's thread can ask, so it never ticks on a worker (CAL-1853). Set as it's made and as
     /// its goals are edited again between ticks, `re_edit_goals`.
@@ -10224,8 +10255,9 @@ impl Mob {
             }
             self.think(lf, f, m, blocks, mut cache, players, min_y, mut sounds)
         } else {
-            // Orders it didn't think through this tick are stale by its next.
+            // Orders it didn't think through this tick are stale by its next, and so is a hit by them.
             self.ai_orders = none
+            self.struck_by_order = false
         }
         return true
     }
@@ -10912,6 +10944,9 @@ impl Mob {
                 if self.goals_on(lf, f, m, blocks, mut cache, players, min_y, mut sounds) or self.attacked() {
                     return true
                 }
+            }
+            if let after = self.ai_after.take() {
+                self.follow_given(after, lf, f, m, blocks, mut cache, players, min_y, mut sounds)
             }
             if self.think_after(lf, f, m, blocks, items, mut cache, players, min_y, mut sounds) {
                 return true
@@ -23969,19 +24004,51 @@ impl Mob {
         // Its target goals, then its goals (CAL-159), in full where its tick count and ID together
         // are even, or in its first two ticks; else only those that tick every tick,
         // `tickRunningGoals(false)`.
-        // A plugin's `mob_ai` that claims its type gave its orders in place of its goals, none
-        // where its `act` failed or didn't run (CAL-1568).
-        if self.ai_claimed {
+        // Plugins' `mob_ai` claims on its type gave its orders, none where its `act` failed or
+        // didn't run (CAL-1568), and its goals run where their marker is among them, where the
+        // claims reached vanilla's AI; where they never did, they don't (CAL-1800).
+        self.struck_by_order = false
+        if self.ai_claimed or self.ai_wrapped {
             let orders = self.ai_orders.take() ?? List<MobOrder>()
-            self.follow_orders(orders, lf, f, m, blocks, mut cache, players, List<Follower>(), min_y, mut sounds)
+            var marker: usize? = none
+            for k in 0..orders.len() {
+                if orders[k] == MobOrder.Goals { marker = some(k) }
+            }
+            let at = marker else {
+                self.follow_given(orders, lf, f, m, blocks, mut cache, players, min_y, mut sounds)
+                self.thought = true
+                return
+            }
+            self.follow_given(orders[..at], lf, f, m, blocks, mut cache, players, min_y, mut sounds)
+            self.goals_step(lf, f, m, blocks, mut cache, players, min_y, mut sounds)
+            // Those after wait for goals that stopped for its level, as a silverfish's waking of
+            // its friends does, to go on in `tick_rest`.
+            if self.goals_stopped() {
+                self.ai_after = some(orders[at + 1..])
+            } else {
+                self.follow_given(orders[at + 1..], lf, f, m, blocks, mut cache, players, min_y, mut sounds)
+            }
             self.thought = true
             return
         }
+        self.goals_step(lf, f, m, blocks, mut cache, players, min_y, mut sounds)
+        self.thought = true
+    }
+
+    // The orders a plugin's `act` gave it, `given`, all of them or those on one side of its goals'
+    // marker (CAL-1800).
+    fn follow_given<B: CollisionBlocks + MobLight + NavLevel>(mut self, given: List<MobOrder>, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) {
+        self.following = true
+        self.follow_orders(given, lf, f, m, blocks, mut cache, players, List<Follower>(), min_y, mut sounds)
+        self.following = false
+    }
+
+    // Its target goals, then its goals, as `think` runs them.
+    fn goals_step<B: CollisionBlocks + MobLight + NavLevel>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) {
         let ticks = self.living.body.tick_count
         let full = not ((ticks + self.living.body.id) % 2 != 0 and ticks > 1)
         self.run_goals(true, full, lf, f, m, blocks, mut cache, players, min_y, mut sounds)
         self.run_goals(false, full, lf, f, m, blocks, mut cache, players, min_y, mut sounds)
-        self.thought = true
     }
 
     // The orders a plugin's `act` gave it, the last of each kind, with the navigation, controls,
@@ -24026,6 +24093,7 @@ impl Mob {
                             if self.within_melee(p) and sees_player(m, f, blocks, mut self.sensing, me, p) {
                                 let heard = sounds.len()
                                 self.melee_strike(p, heard, mut sounds)
+                                if self.following { self.struck_by_order = true }
                             }
                         }
                     }
@@ -24034,6 +24102,8 @@ impl Mob {
                 MobOrder.Heal(_) => {},
                 MobOrder.Effect(_, _, _, _) => {},
                 MobOrder.RemoveEffect(_) => {},
+                // `think` runs its goals at the marker, never here.
+                MobOrder.Goals => {},
             }
         }
     }
@@ -24137,6 +24207,7 @@ impl Mob {
     pub fn unclaim(mut self) {
         self.ai_claimed = false
         self.ai_orders = none
+        self.ai_after = none
         if self.target != none {
             self.target_to(none)
         }
@@ -33650,9 +33721,10 @@ impl Mob {
     /// wolf's owner, and no other tame animal's (CAL-1121). A tame wolf always has one, as
     /// `TamableAnimal.readAdditionalSaveData` makes it tame only with an `Owner`. None while a
     /// plugin's `mob_ai` claims its type: its bites are then the plugin's orders, and what they set
-    /// off, whose damage no player answers for (CAL-1799).
+    /// off, whose damage no player answers for (CAL-1799); nor in a turn it hit by the orders of
+    /// plugins that wrap its type (CAL-1800).
     pub fn wolf_owner(self) -> (i64, i64)? {
-        return if self.species == WOLF and not self.ai_claimed { self.tame_owner() } else { none }
+        return if self.species == WOLF and not self.ai_claimed and not self.struck_by_order { self.tame_owner() } else { none }
     }
 
     /// Who owns it, `OwnableEntity.getOwnerReference` (CAL-165): a tame animal's owner, whether

@@ -70,7 +70,7 @@ The stable, flat ABI between Calcite and its plugins. Native plugins reach it th
 | `stale_handle` | -3 | A handle's generation no longer matches its slot: the player left, the entity was removed, or the task ended. |
 | `unsupported` | -4 | This host doesn't provide the function or its feature, or a newer minor version added it. Check `has_feature` first. |
 | `wrong_scope` | -5 | The function can't be called from the scope of this context token, such as a region function from a worldgen worker. |
-| `wrong_phase` | -6 | The function isn't valid at this point: it's only valid while the plugin loads, before the world does, and the load has finished; or it changes something and the call only reads, as `mob_ai`'s `sense` does. |
+| `wrong_phase` | -6 | The function isn't valid at this point: it's only valid while the plugin loads, before the world does, and the load has finished; or it changes something and the call only reads, as `mob_ai`'s `sense` does; or it hands a provider's call on outside that call, or a second time in one. |
 | `missing_capability` | -7 | The plugin wasn't granted the capability the function needs. |
 | `stale_context` | -8 | The context token doesn't match a live invocation, or belongs to one that has ended, so its views are gone. |
 | `not_found` | -9 | The named thing doesn't exist: an ID, a world, a player, a service or a stored record. |
@@ -84,7 +84,7 @@ The stable, flat ABI between Calcite and its plugins. Native plugins reach it th
 | `io_error` | -17 | An async operation failed outside the plugin: the network, the disk or the database. |
 | `pending` | -18 | An async operation hasn't completed yet. |
 | `internal` | -19 | The host failed in a way the plugin can't fix. The host logs the details. |
-| `service_failed` | -20 | The service a `service_call` reached panicked, trapped, ran past its own budget or answered over 1 MiB. Nothing it did stands. |
+| `service_failed` | -20 | The service a `service_call` reached, or the provider `provider_call_next` reached, panicked, trapped, ran past its own budget or answered over 1 MiB. Nothing it did stands. |
 
 ## Scopes
 
