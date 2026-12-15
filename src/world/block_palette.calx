@@ -4,6 +4,7 @@
 /// Uniform (0-bit) and >= 9-state (4+ bit) sections delegate directly to `std.palette.PalettedContainer`.
 module world.block_palette
 
+import std.lz4.{compress_into as lz4_compress, decompress_into as lz4_decompress}
 import std.palette.{Packed, PalettedContainer, Strategy}
 
 const ENTRIES: usize = 4096
@@ -293,33 +294,109 @@ impl Sub4Blocks {
     }
 }
 
-/// Compact block state container: 1..3 bits in memory for 2..8-state sections, delegating 0-bit
-/// and >= 4-bit sections to `std.palette.PalettedContainer`.
+fn words_to_bytes(words: List<i64>) -> List<u8> {
+    var out = List<u8>()
+    out.reserve(words.len() * 8usize)
+    for w in words {
+        let u = u64.wrap(w)
+        out.push(u8.wrap(u))
+        out.push(u8.wrap(u >> 8))
+        out.push(u8.wrap(u >> 16))
+        out.push(u8.wrap(u >> 24))
+        out.push(u8.wrap(u >> 32))
+        out.push(u8.wrap(u >> 40))
+        out.push(u8.wrap(u >> 48))
+        out.push(u8.wrap(u >> 56))
+    }
+    return out
+}
+
+fn bytes_to_words(bytes: List<u8>) -> List<i64> {
+    let n = bytes.len() >> 3
+    var out = List<i64>()
+    out.reserve(n)
+    var i = 0usize
+    while i < n {
+        let b = i << 3
+        var u = u64(bytes[b])
+        u |= u64(bytes[b + 1usize]) << 8
+        u |= u64(bytes[b + 2usize]) << 16
+        u |= u64(bytes[b + 3usize]) << 24
+        u |= u64(bytes[b + 4usize]) << 32
+        u |= u64(bytes[b + 5usize]) << 40
+        u |= u64(bytes[b + 6usize]) << 48
+        u |= u64(bytes[b + 7usize]) << 56
+        out.push(i64.wrap(u))
+        i += 1usize
+    }
+    return out
+}
+
+pub struct Lz4Blocks {
+    palette: List<u32>
+    bits: u8
+    raw_bytes: u16
+    comp: List<u8>
+    strategy: Strategy
+}
+
+impl Lz4Blocks {
+    fn decompress(self) -> BlockContainer {
+        var raw = List<u8>()
+        let expect = usize(self.raw_bytes)
+        raw.reserve(expect)
+        match lz4_decompress(self.comp, 0usize, self.comp.len(), expect, mut raw) {
+            ok(_) => {},
+            err(_) => panic("corrupt lz4 block section"),
+        }
+        let words = bytes_to_words(raw)
+        if self.bits >= 1u8 and self.bits <= 3u8 {
+            var pal: [u32; 8] = [0u32; 8]
+            let n = self.palette.len()
+            for j in 0usize..n {
+                pal[j] = self.palette[j]
+            }
+            return BlockContainer.Sub4(Sub4Blocks {
+                palette: pal,
+                len: u8.wrap(n),
+                bits: self.bits,
+                words: words,
+                strategy: self.strategy,
+            })
+        }
+        let packed = Packed { palette: self.palette.copy(), data: some(words) }
+        return BlockContainer.Full(PalettedContainer.unpack(self.strategy, packed)!, self.strategy)
+    }
+}
+
+/// Compact block state container: 1..3 bits in memory for 2..8-state sections, LZ4-compressed
+/// cold sections, and delegating 0-bit and >= 4-bit hot sections to `std.palette.PalettedContainer`.
 pub enum BlockContainer {
     Sub4(Sub4Blocks)
-    Full(PalettedContainer)
+    Full(PalettedContainer, Strategy)
+    Lz4(Lz4Blocks)
 }
 
 impl BlockContainer {
     pub fn new(value: u32, strategy: Strategy) -> BlockContainer {
-        return BlockContainer.Full(PalettedContainer.new(value, strategy))
+        return BlockContainer.Full(PalettedContainer.new(value, strategy), strategy)
     }
 
     pub fn from_paletted(states: own PalettedContainer, strategy: Strategy) -> BlockContainer {
         if states.bits() != 4 {
-            return BlockContainer.Full(states)
+            return BlockContainer.Full(states, strategy)
         }
         let packed = states.pack()
         let pal_len = packed.palette.len()
         if pal_len == 1usize {
-            return BlockContainer.Full(PalettedContainer.new(packed.palette[0], strategy))
+            return BlockContainer.Full(PalettedContainer.new(packed.palette[0], strategy), strategy)
         }
         if pal_len < 2usize or pal_len > 8usize {
-            return BlockContainer.Full(states)
+            return BlockContainer.Full(states, strategy)
         }
-        let longs4 = packed.data else return BlockContainer.Full(states)
+        let longs4 = packed.data else return BlockContainer.Full(states, strategy)
         if longs4.len() != 256usize {
-            return BlockContainer.Full(states)
+            return BlockContainer.Full(states, strategy)
         }
         var pal: [u32; 8] = [0u32; 8]
         for j in 0usize..pal_len {
@@ -380,10 +457,63 @@ impl BlockContainer {
         })
     }
 
+    pub fn compress(mut self) {
+        var next: BlockContainer? = none
+        match self {
+            BlockContainer.Lz4(_) => return,
+            BlockContainer.Sub4(s) => {
+                let raw = words_to_bytes(s.words)
+                var comp = List<u8>()
+                lz4_compress(raw, 0usize, raw.len(), mut comp)
+                if comp.len() + 64usize < raw.len() {
+                    var pal = List<u32>()
+                    let n = usize(s.len)
+                    pal.reserve(n)
+                    for j in 0usize..n {
+                        pal.push(s.palette[j])
+                    }
+                    next = some(BlockContainer.Lz4(Lz4Blocks {
+                        palette: pal,
+                        bits: s.bits,
+                        raw_bytes: u16.wrap(raw.len()),
+                        comp: comp,
+                        strategy: s.strategy,
+                    }))
+                }
+            },
+            BlockContainer.Full(c, strat) => {
+                let b = c.bits()
+                if b > 0 {
+                    let packed = c.pack()
+                    if let longs = packed.data {
+                        let raw = words_to_bytes(longs)
+                        if raw.len() <= 65535usize {
+                            var comp = List<u8>()
+                            lz4_compress(raw, 0usize, raw.len(), mut comp)
+                            if comp.len() + 64usize < raw.len() {
+                                next = some(BlockContainer.Lz4(Lz4Blocks {
+                                    palette: packed.palette.copy(),
+                                    bits: u8.wrap(b),
+                                    raw_bytes: u16.wrap(raw.len()),
+                                    comp: comp,
+                                    strategy: strat,
+                                }))
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        if let lz = next {
+            self = lz
+        }
+    }
+
     pub fn bits(self) -> i32 {
         return match self {
             BlockContainer.Sub4(s) => i32(s.bits),
-            BlockContainer.Full(c) => c.bits(),
+            BlockContainer.Full(c, _) => c.bits(),
+            BlockContainer.Lz4(z) => i32(z.bits),
         }
     }
 
@@ -396,27 +526,36 @@ impl BlockContainer {
                 }
                 s.get_at(usize.wrap((y << 8) | (z << 4) | x))
             },
-            BlockContainer.Full(c) => c.get(x, y, z),
+            BlockContainer.Full(c, _) => c.get(x, y, z),
+            BlockContainer.Lz4(lz) => lz.decompress().get(x, y, z),
         }
     }
 
     pub fn get_at(self, i: usize) -> u32 {
         return match self {
             BlockContainer.Sub4(s) => s.get_at(i),
-            BlockContainer.Full(c) => c.get_at(i),
+            BlockContainer.Full(c, _) => c.get_at(i),
+            BlockContainer.Lz4(lz) => lz.decompress().get_at(i),
         }
     }
 
     @track_caller
     pub fn get_and_set(mut self, x: i32, y: i32, z: i32, state: u32) -> u32 {
-        if let BlockContainer.Full(c) = mut self {
+        var expanded: BlockContainer? = none
+        if let BlockContainer.Lz4(lz) = self {
+            expanded = some(lz.decompress())
+        }
+        if let exp = expanded {
+            self = exp
+        }
+        if let BlockContainer.Full(c, _) = mut self {
             return c.get_and_set(x, y, z, state)
         }
         if (x | y | z) < 0 or x >= 16 or y >= 16 or z >= 16 {
             panic("({x}, {y}, {z}) is outside a 16x16x16 block container")
         }
         let i = usize.wrap((y << 8) | (z << 4) | x)
-        var promote: PalettedContainer? = none
+        var promote: (PalettedContainer, Strategy)? = none
         var result = 0u32
         if let BlockContainer.Sub4(s) = mut self {
             let old = s.get_at(i)
@@ -439,62 +578,76 @@ impl BlockContainer {
                 s.set_index(i, u64(cur_len))
                 return old
             }
-            promote = some(s.to_paletted())
+            promote = some((s.to_paletted(), s.strategy))
             result = old
         }
-        var full = promote!
+        let (f, strat) = promote!
+        var full = f.copy()
         _ = full.get_and_set(x, y, z, state)
-        self = BlockContainer.Full(full)
+        self = BlockContainer.Full(full, strat)
         return result
     }
 
     pub fn counts(self) -> List<(u32, usize)> {
         return match self {
             BlockContainer.Sub4(s) => s.counts(),
-            BlockContainer.Full(c) => c.counts(),
+            BlockContainer.Full(c, _) => c.counts(),
+            BlockContainer.Lz4(lz) => lz.decompress().counts(),
         }
     }
 
     pub fn map_into(self, table: List<u8>, out: mut List<u8>) {
         match self {
             BlockContainer.Sub4(s) => s.map_into(table, mut out),
-            BlockContainer.Full(c) => c.map_into(table, mut out),
+            BlockContainer.Full(c, _) => c.map_into(table, mut out),
+            BlockContainer.Lz4(lz) => lz.decompress().map_into(table, mut out),
         }
     }
 
     pub fn values_into(self, out: mut List<u32>) {
         match self {
             BlockContainer.Sub4(s) => s.values_into(mut out),
-            BlockContainer.Full(c) => c.values_into(mut out),
+            BlockContainer.Full(c, _) => c.values_into(mut out),
+            BlockContainer.Lz4(lz) => lz.decompress().values_into(mut out),
         }
     }
 
     pub fn to_paletted(self) -> PalettedContainer {
         return match self {
             BlockContainer.Sub4(s) => s.to_paletted(),
-            BlockContainer.Full(c) => c.copy(),
+            BlockContainer.Full(c, _) => c.copy(),
+            BlockContainer.Lz4(lz) => lz.decompress().to_paletted(),
         }
     }
 
     pub fn write(self, out: mut List<u8>) {
         match self {
             BlockContainer.Sub4(s) => s.write_wire(mut out),
-            BlockContainer.Full(c) => c.write(mut out),
+            BlockContainer.Full(c, _) => c.write(mut out),
+            BlockContainer.Lz4(lz) => lz.decompress().write(mut out),
         }
     }
 
     pub fn write_aligned(self, out: mut List<u8>) {
         match self {
             BlockContainer.Sub4(s) => s.write_wire(mut out),
-            BlockContainer.Full(c) => c.write_aligned(mut out),
+            BlockContainer.Full(c, _) => c.write_aligned(mut out),
+            BlockContainer.Lz4(lz) => lz.decompress().write_aligned(mut out),
         }
     }
 
     pub fn same_as(self, other: BlockContainer) -> bool {
+        if let BlockContainer.Lz4(a) = self {
+            return a.decompress().same_as(other)
+        }
+        if let BlockContainer.Lz4(b) = other {
+            return self.same_as(b.decompress())
+        }
         return match self {
-            BlockContainer.Full(a) => match other {
-                BlockContainer.Full(b) => a == b,
+            BlockContainer.Full(a, _) => match other {
+                BlockContainer.Full(b, _) => a == b,
                 BlockContainer.Sub4(b) => a == b.to_paletted(),
+                BlockContainer.Lz4(b) => a == b.decompress().to_paletted(),
             },
             BlockContainer.Sub4(a) => match other {
                 BlockContainer.Sub4(b) => {
@@ -512,8 +665,10 @@ impl BlockContainer {
                     }
                     a.to_paletted() == b.to_paletted()
                 },
-                BlockContainer.Full(b) => a.to_paletted() == b,
+                BlockContainer.Full(b, _) => a.to_paletted() == b,
+                BlockContainer.Lz4(b) => a.to_paletted() == b.decompress().to_paletted(),
             },
+            BlockContainer.Lz4(a) => a.decompress().same_as(other),
         }
     }
 }
