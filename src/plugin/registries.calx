@@ -36,6 +36,7 @@ import registry.item_views.{CUSTOM_DATA, MARKER, has_marker}
 import registry.registries.{ItemExtensions, Registries}
 import resources.identifier.{Identifier}
 import world.biome_palette.{BIOME_MAX_BITS, ceil_log2}
+import world.callbacks.{BLOCK_RANDOM_TICK}
 import world.blocks.{STATE_COUNT, first_states}
 import world.chunk.{BlockStates, OCEAN_FLOOR}
 import world.state_shapes.{StateRow}
@@ -45,24 +46,6 @@ import worldgen.facts.{ExtraBlockFacts, ExtraStateFacts, Facts, extra_state_flag
 
 /// How many registries `calcite_v1`'s `Registry` enum has.
 pub const REGISTRY_COUNT: u32 = 25
-
-/// A custom block's callbacks, a bit each in `BlockDef.callbacks`: which of vanilla's block
-/// methods its plugin handles for it, `neighborChanged`, `tick`, `randomTick`, `useWithoutItem`
-/// and `useItemOn`, `playerDestroy` and `onPlace`.
-pub const BLOCK_NEIGHBOR: u32 = 1
-pub const BLOCK_TICK: u32 = 2
-pub const BLOCK_RANDOM_TICK: u32 = 4
-pub const BLOCK_USE: u32 = 8
-pub const BLOCK_BREAK: u32 = 16
-pub const BLOCK_PLACE: u32 = 32
-
-/// A custom entity's callbacks, a bit each in `EntityDef.callbacks`: its tick, its movement and
-/// physics, its collision with other entities, a player's interaction with it and its hurt.
-pub const ENTITY_TICK: u32 = 1
-pub const ENTITY_PHYSICS: u32 = 2
-pub const ENTITY_COLLIDE: u32 = 4
-pub const ENTITY_INTERACT: u32 = 8
-pub const ENTITY_HURT: u32 = 16
 
 // The most states one custom block can have, as vanilla's state IDs fit in a `VarInt` and its
 // palettes in 31 bits.
@@ -872,6 +855,31 @@ impl PluginRegistries {
         return none
     }
 
+    /// Whom a custom block's or entity type's callbacks call (CAL-2160): the plugin that
+    /// registered the block whose state `state` is, for `REGISTRY_BLOCK`, or the entity type
+    /// `id`, for `REGISTRY_ENTITY_TYPE`, by the host's number for it, with its entry's handle and
+    /// the callbacks it handles; none for a vanilla one, or one that handles none.
+    pub fn caller(self, registry: u32, id: u32) -> (u32, u64, u32)? {
+        if registry == REGISTRY_BLOCK {
+            if id < self.vanilla_states { return none }
+            for e in self.entries[usize(REGISTRY_BLOCK)] {
+                let Def.Block(b) = e.def else continue
+                if b.numbered and id >= b.first_state and id < b.first_state + u32.wrap(b.states.len()) {
+                    return if b.callbacks == 0 { none } else { some((e.plugin, entry_handle(REGISTRY_BLOCK, e.id).raw, b.callbacks)) }
+                }
+            }
+            return none
+        }
+        if registry != REGISTRY_ENTITY_TYPE { return none }
+        let base = self.bases[usize(registry)]
+        if id < base { return none }
+        let at = usize(id - base)
+        if at >= self.entries[usize(registry)].len() { return none }
+        let (plugin, entry) = (self.entries[usize(registry)][at].plugin, self.entries[usize(registry)][at].id)
+        let Def.Entity(en) = self.entries[usize(registry)][at].def else return none
+        return if en.callbacks == 0 { none } else { some((plugin, entry_handle(REGISTRY_ENTITY_TYPE, entry).raw, en.callbacks)) }
+    }
+
     /// How many block states there are, vanilla's and every custom block's.
     pub fn state_total(self) -> u32 {
         return self.states
@@ -920,7 +928,7 @@ impl PluginRegistries {
             let template_blocks = table.counts_in(OCEAN_FLOOR, template)
             for s in b.states {
                 rows.push(StateRow { template: template, collision: s.collision.copy(), outline: s.outline.copy() })
-                flags.push(extra_state_flags(table.flags(template), state_facts(template, s, b.block_entity != none)))
+                flags.push(extra_state_flags(table.flags(template), state_facts(template, s, b.block_entity != none, b.callbacks)))
                 let blocks = match s.collision {
                     some(boxes) => not boxes.is_empty() and not (s.replaceable ?? false),
                     none => if s.replaceable ?? false { false } else { template_blocks },
@@ -940,9 +948,9 @@ impl PluginRegistries {
             let template = template_state(codec, b.template, self.vanilla_states)
             var states = List<ExtraStateFacts>()
             for s in b.states {
-                states.push(state_facts(template, s, b.block_entity != none))
+                states.push(state_facts(template, s, b.block_entity != none, b.callbacks))
             }
-            extra.push(ExtraBlockFacts { template: codec.block_of(template), block_entity: b.block_entity.copy(), states: states, hardness: b.hardness, resistance: b.resistance, sound: b.sound.copy() })
+            extra.push(ExtraBlockFacts { template: codec.block_of(template), block_entity: b.block_entity.copy(), states: states, hardness: b.hardness, resistance: b.resistance, sound: b.sound.copy(), callbacks: b.callbacks })
         }
         return facts.with_blocks(codec.copy(), table.copy(), extra)
     }
@@ -1886,14 +1894,15 @@ fn template_state(codec: StateCodec, name: String, vanilla: u32) -> u32 {
 }
 
 // The facts a custom state starts from: `template`'s, with its own settings, and a block entity
-// where its block has one.
-fn state_facts(template: u32, s: StateSettings, block_entity: bool) -> ExtraStateFacts {
+// where its block has one. A block whose plugin handles its `random_tick` ticks randomly in each
+// state that doesn't say otherwise (CAL-2160).
+fn state_facts(template: u32, s: StateSettings, block_entity: bool, callbacks: u32) -> ExtraStateFacts {
     return ExtraStateFacts {
         template: template,
         block_entity: some(block_entity),
         light: s.light,
         opacity: s.opacity,
-        random_ticks: s.random_ticks,
+        random_ticks: if s.random_ticks == none and callbacks & BLOCK_RANDOM_TICK != 0 { some(true) } else { s.random_ticks },
         replaceable: s.replaceable,
         conductor: s.conductor,
         collision: s.collision.copy(),

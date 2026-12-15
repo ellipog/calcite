@@ -1,0 +1,135 @@
+/// A level's queue of plugin calls (CAL-2160): first in first out, what a drained entry's call
+/// queues a generation on and behind the rest, so a drain runs breadth first, and nothing queued
+/// past generation 512, only counted for the one line a step logs. The callback bits are the
+/// ABI's, and a callback's answers are only those its kind takes.
+module test.level_queue
+
+import plugin.abi_v1.{BLOCK_CALLBACK_BREAK, BLOCK_CALLBACK_NEIGHBOR, BLOCK_CALLBACK_PLACE, BLOCK_CALLBACK_RANDOM_TICK, BLOCK_CALLBACK_TICK, BLOCK_CALLBACK_USE, ENTITY_CALLBACK_COLLIDE, ENTITY_CALLBACK_HURT, ENTITY_CALLBACK_INTERACT, ENTITY_CALLBACK_PHYSICS, ENTITY_CALLBACK_TICK, REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE}
+import plugin.callbacks.{MAX_CALLBACK_DELAY, answer_ok, delay_of, handled}
+import plugin.registries.{entry_handle}
+import std.bytes.{put_u32_le}
+import world.callbacks.{BLOCK_BREAK, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_TICK, BLOCK_USE, BlockAsk, ENTITY_COLLIDE, ENTITY_HURT, ENTITY_INTERACT, ENTITY_PHYSICS, ENTITY_TICK}
+import world.level_queue.{LevelQueue, MAX_GENERATION, QueueEntry}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn ask(x: i32) -> QueueEntry {
+    return QueueEntry.Callback(BlockAsk { bit: BLOCK_NEIGHBOR, x: x, y: 64, z: 0, state: 40000 })
+}
+
+fn x_of(entry: QueueEntry) -> i32 {
+    return match entry {
+        QueueEntry.Callback(a) => a.x,
+    }
+}
+
+// What a step queues comes out first in first out, at generation 0, and the queue's empty after.
+fn fifo() {
+    var q = LevelQueue()
+    check(q.is_empty() and q.len() == 0, "a new queue is empty")
+    for x in 0..5 { q.push(ask(x)) }
+    check(q.len() == 5, "five queued: {q.len()}")
+    var seen = List<i32>()
+    while let e = q.pop() {
+        check(e.generation == 0, "a step's entry is generation 0, not {e.generation}")
+        seen.push(x_of(e.entry))
+    }
+    check(seen == [0, 1, 2, 3, 4], "first in first out: {seen}")
+    check(q.is_empty() and q.pop() == none, "drained empty")
+    q.push(ask(9))
+    check(q.len() == 1 and x_of(q.pop()!.entry) == 9, "reused after draining")
+}
+
+// Each drained entry's call queues at its generation + 1 behind what's there: breadth first.
+fn breadth_first() {
+    var q = LevelQueue()
+    q.push(ask(1))
+    q.push(ask(2))
+    var order = List<(i32, u32)>()
+    while let e = q.pop() {
+        let x = x_of(e.entry)
+        order.push((x, e.generation))
+        q.generation = e.generation + 1
+        // 1 and 2 each queue two children, 10x and 10x + 1; those queue none.
+        if x < 10 {
+            q.push(ask(x * 10))
+            q.push(ask(x * 10 + 1))
+        }
+        q.generation = 0
+    }
+    check(order == [(1, 0), (2, 0), (10, 1), (11, 1), (20, 1), (21, 1)], "breadth first: {order}")
+}
+
+// A chain is queued through generation 512 and the next is skipped, counted once for the log.
+fn depth_limit() {
+    var q = LevelQueue()
+    q.push(ask(0))
+    var drained: u32 = 0
+    var last: u32 = 0
+    while let e = q.pop() {
+        drained += 1
+        last = e.generation
+        q.generation = e.generation + 1
+        q.push(ask(0))
+        q.generation = 0
+    }
+    check(drained == MAX_GENERATION + 1, "generations 0 to {MAX_GENERATION} drained, not {drained}")
+    check(last == MAX_GENERATION, "the last drained is generation {MAX_GENERATION}, not {last}")
+    check(q.skipped == 1 and q.take_skipped() == 1 and q.take_skipped() == 0, "one skip, counted once")
+    check(q.is_empty(), "empty after the chain")
+}
+
+// The level's bits are the ABI's.
+fn bits() {
+    check(BLOCK_NEIGHBOR == BLOCK_CALLBACK_NEIGHBOR and BLOCK_TICK == BLOCK_CALLBACK_TICK and BLOCK_RANDOM_TICK == BLOCK_CALLBACK_RANDOM_TICK, "block bits 1, 2, 4")
+    check(BLOCK_USE == BLOCK_CALLBACK_USE and BLOCK_BREAK == BLOCK_CALLBACK_BREAK and BLOCK_PLACE == BLOCK_CALLBACK_PLACE, "block bits 8, 16, 32")
+    check(ENTITY_TICK == ENTITY_CALLBACK_TICK and ENTITY_PHYSICS == ENTITY_CALLBACK_PHYSICS and ENTITY_COLLIDE == ENTITY_CALLBACK_COLLIDE, "entity bits 1, 2, 4")
+    check(ENTITY_INTERACT == ENTITY_CALLBACK_INTERACT and ENTITY_HURT == ENTITY_CALLBACK_HURT, "entity bits 8, 16")
+}
+
+fn input(bit: u32) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, bit)
+    return out
+}
+
+fn delay(n: u32) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, n)
+    return out
+}
+
+// What each callback may answer: nothing; a byte 0 or 1 for `use` and `interact`; a delay from 1
+// to 72000 ticks for `neighbor`, `tick`, `random_tick` and `place`; nothing else.
+fn answers() {
+    let block = entry_handle(REGISTRY_BLOCK, 3).raw
+    let entity = entry_handle(REGISTRY_ENTITY_TYPE, 3).raw
+    for bit in [BLOCK_NEIGHBOR, BLOCK_TICK, BLOCK_RANDOM_TICK, BLOCK_USE, BLOCK_BREAK, BLOCK_PLACE] {
+        check(answer_ok(block, input(bit), []), "block bit {bit} may answer nothing")
+    }
+    check(answer_ok(block, input(BLOCK_USE), [1]) and answer_ok(block, input(BLOCK_USE), [0]), "use answers a byte")
+    check(not answer_ok(block, input(BLOCK_USE), [2]) and not answer_ok(block, input(BLOCK_USE), [1, 0]), "use answers 0 or 1 alone")
+    check(answer_ok(entity, input(ENTITY_INTERACT), [1]) and not answer_ok(entity, input(ENTITY_TICK), [1]), "interact answers a byte, tick nothing")
+    for bit in [BLOCK_NEIGHBOR, BLOCK_TICK, BLOCK_RANDOM_TICK, BLOCK_PLACE] {
+        check(answer_ok(block, input(bit), delay(1)) and answer_ok(block, input(bit), delay(MAX_CALLBACK_DELAY)), "bit {bit} answers a delay")
+        check(not answer_ok(block, input(bit), delay(0)) and not answer_ok(block, input(bit), delay(MAX_CALLBACK_DELAY + 1)), "bit {bit}: 0 and over the cap are bad")
+        check(not answer_ok(block, input(bit), [1]), "bit {bit} answers no byte")
+    }
+    check(not answer_ok(block, input(BLOCK_BREAK), delay(5)) and not answer_ok(block, input(BLOCK_USE), delay(5)), "break and use answer no delay")
+    check(not answer_ok(entity, input(BLOCK_TICK), delay(5)), "an entity's tick answers no delay")
+    check(delay_of(delay(20)) == some(20u32) and delay_of(delay(72001)) == none and delay_of([1, 0]) == none, "delay_of")
+    check(handled([1]) and not handled([0]) and not handled([]) and not handled(delay(1)), "handled")
+}
+
+pub fn main() {
+    fifo()
+    breadth_first()
+    depth_limit()
+    bits()
+    answers()
+    println("ok")
+}

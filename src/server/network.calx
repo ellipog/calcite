@@ -149,6 +149,12 @@ import server.entity_io.{DecodedEntityChunk, EntityDone, EntityJobs, decode_enti
 import server.entity_regions.{EntityRegions}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{StoreEvent, journal_kept_unflushed, plugin_pack_source, restart_stores}
+import server.i18n.{log_queue_too_deep}
+import plugin.abi_v1.{BlockNeighborCall, BlockPlaceCall, BlockTickCall, CALL_KIND_CALLBACK, EntityTickCall, REGISTRY_BLOCK}
+import plugin.callbacks.{delay_of}
+import plugin.stats.{SLOT_CALLBACK}
+import world.callbacks.{BLOCK_NEIGHBOR, BLOCK_PLACE, BlockAsk, ENTITY_TICK, EntityAsk}
+import world.level_queue.{MAX_GENERATION, QueueEntry as LevelEntry}
 import server.suppressed.{Suppressed}
 import server.crash_keeper.{Flush, Keep}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
@@ -1216,6 +1222,15 @@ struct GoalFrame {
     worlds: Shared<List<(u64, String)>>
     profiles: Shared<Profiles>
     followers: Shared<Map<i32, Follower>>
+}
+
+/// What a tick's custom block and entity callbacks read (CAL-2160): made as the first of them is
+/// called in the tick, as a goal frame is, and dropped as the next tick starts.
+struct CallbackFrame {
+    directory: Shared<List<OnlinePlayer>>
+    owners: Shared<Owners>?
+    worlds: Shared<List<(u64, String)>>
+    profiles: Shared<Profiles>
 }
 
 /// One entity's turn whose plugin goals may be called (CAL-1853): the network's plugin driver,
@@ -4759,6 +4774,11 @@ pub struct Network {
     goal_frames: Map<usize, GoalFrame> = Map<usize, GoalFrame>()
     goal_turn: List<GoalTurn> = List<GoalTurn>()
     pub goal_turns_left: u64 = 0
+    // What this tick's custom block and entity callbacks read, once the first is called (CAL-2160).
+    tick_callbacks: CallbackFrame? = none
+    /// How many entries a level's queue still had as the tick ended, which a test checks never
+    /// happens: each step drains its own (CAL-2160).
+    pub queue_left: u64 = 0
     // How many times a player has come into a level, which orders each level's players.
     entries: u64 = 0
     level_name: String = "world"
@@ -11363,6 +11383,8 @@ impl Network {
         // What plugins change of mob types' goals from this tick, before any goal runs in it
         // (CAL-1853).
         self.set_goal_edits()
+        // The frame callbacks read is made afresh in each tick (CAL-2160).
+        self.tick_callbacks = none
         self.link.tick(now)
         self.settle_plugin_terrain()
         self.services.tick(now, mut self.logs, mut self.link)
@@ -11466,6 +11488,15 @@ impl Network {
     }
 
     fn finish_tick(mut self, now: u64) {
+        // Every step drains what it queued; any calls left as the tick ends are counted, which a
+        // test checks never happens, and made (CAL-2160, D2371).
+        for d in 0..self.levels.len() {
+            if not self.levels[d].queue.is_empty() {
+                self.queue_left += u64(self.levels[d].queue.len())
+                self.drain_queue(d)
+            }
+        }
+        self.tick_callbacks = none
         self.gen_times_out()
         // The status is rebuilt every 5 seconds, as `tickServer` rebuilds it after the tick.
         if now >= self.status_due {
@@ -12947,6 +12978,8 @@ impl Network {
                 } else if self.levels[d].has_events() {
                     self.send_level_events(d)
                 }
+                // What the block's tick queued, called back before the next ticks (CAL-2160, D2371).
+                self.drain_queue(d)
             }
             if lends {
                 self.hopper_world_back(d)
@@ -13229,6 +13262,8 @@ impl Network {
                         self.put_entities(d, es)
                     }
                 }
+                // What its tick queued, called back before the next block entity ticks (CAL-2160).
+                self.drain_queue(d)
             }
             self.maps_back(d)
             if hopping {
@@ -17085,7 +17120,8 @@ impl Network {
     }
 
     // Drains any drops and level events/sounds/block events produced by a single tick or event
-    // inline, preserving their interleaving (CAL-1421).
+    // inline, preserving their interleaving (CAL-1421); then the plugin calls it queued
+    // (CAL-2160, D2371).
     fn flush_level_work(mut self, d: usize) {
         if self.levels[d].has_drops() {
             self.make_drops(d)
@@ -17093,6 +17129,7 @@ impl Network {
         } else if self.levels[d].has_events() {
             self.send_level_events(d)
         }
+        self.drain_queue(d)
     }
 
     // `send_level_events` of what's `heard` in the level `d`, taken from it already (CAL-167).
@@ -18733,7 +18770,7 @@ impl Network {
                 if let p = precipitation {
                     needs_flush = self.levels[d].precipitate_resolved(p, shared_env, shared_climate, pos, k, x, z)
                 }
-                if needs_flush {
+                if needs_flush or not self.levels[d].queue.is_empty() {
                     self.flush_level_work(d)
                 }
             }
@@ -20660,6 +20697,7 @@ impl Network {
                     self.sequences_to(con.player.dim)
                     let open = self.play_packet(mut con, p, now)
                     self.make_drops_for(mut con)
+                    self.packet_callbacks(mut con)
                     return open
                 }
                 // What its codec checks as it's read stops the connection now, not as it'd run.
@@ -22548,6 +22586,159 @@ impl Network {
         self.levels[turn.d].plugin_goals = none
         self.link.keep_mob_ai_clocks(turn.clocks)
         self.driver = some(turn.driver)
+    }
+
+    // The frame this tick's custom block and entity callbacks read, made as the first of them is
+    // called in the tick, as a goal frame is (CAL-2160).
+    fn callback_frame(mut self) -> CallbackFrame {
+        if let kept = self.tick_callbacks { return kept.copy() }
+        let view = self.plugin_snapshot()
+        self.publish_plugin_services(view)
+        var joined = List<usize>()
+        let slots = self.by_joining()
+        let (directory, owners) = self.player_directory(slots, false, mut joined, true)
+        let frame = CallbackFrame { directory: directory, owners: owners, worlds: Shared(view.worlds.copy()), profiles: self.users.profiles_snapshot(self.clock.unix_ms) }
+        self.tick_callbacks = some(frame.copy())
+        return frame
+    }
+
+    // Who the callbacks of the custom block whose state is `id`, for `REGISTRY_BLOCK`, or of the
+    // custom entity type `id`, for `REGISTRY_ENTITY_TYPE`, call: its plugin, its entry's handle
+    // and the callbacks it handles; none where it handles none (CAL-2160).
+    fn callback_caller(self, registry: u32, id: u32) -> (u32, u64, u32)? {
+        if let dr = self.driver { return dr.host.bindings.custom.value.caller(registry, id) }
+        return none
+    }
+
+    // Calls the plugin `caller` names back for its callback `bit`, with `rest` after the bit, in
+    // the region of the chunk at `cx`, `cz` of the level `d`, on the tick budget, with the level
+    // lent to read (CAL-2160, D2371): what it answered, or none where the call failed, was
+    // skipped or its plugin is off. What the call brings about is queued in the level at
+    // `generation` + 1.
+    fn call_back(mut self, d: usize, caller: (u32, u64, u32), bit: u32, rest: List<u8>, cx: i32, cz: i32, generation: u32) -> List<u8>? {
+        if self.driver == none { return none }
+        let frame = self.callback_frame()
+        let (plugin, handle, _) = caller
+        var input = List<u8>()
+        put_u32_le(mut input, bit)
+        input.extend(rest)
+        let lent = LentLevel.of(self.levels, d)
+        let outer = self.levels[d].queue.generation
+        self.levels[d].queue.generation = generation + 1
+        var answer: List<u8>? = none
+        if let dr = mut self.driver {
+            dr.host.bindings.worlds = some(frame.worlds.copy())
+            dr.host.bindings.owners = frame.owners.copy()
+            dr.host.bindings.profiles = some(frame.profiles.copy())
+            dr.host.bindings.online = some(frame.directory.copy())
+            dr.host.bindings.region_world = AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw
+            dr.host.bindings.region = if let o = frame.owners { o.value.of(d, cx, cz) } else { GLOBAL }
+            dr.host.bindings.blocks = some(lent)
+            let out = dr.host.call(usize(plugin), String("callback"), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_CALLBACK, handle, input, slot: SLOT_CALLBACK)
+            if out.fault == none and out.status != none and out.code() >= 0 { answer = some(out.output.copy()) }
+            unbind_mob_ai(mut dr.host)
+        }
+        self.levels[d].queue.generation = outer
+        return answer
+    }
+
+    // Drains the level `d`'s queue as a step ends (CAL-2160, D2371): each entry in turn, first in
+    // first out, what each brings about queued behind the rest a generation on, until it's
+    // empty; then one line for what the generation limit skipped.
+    fn drain_queue(mut self, d: usize) {
+        if d >= self.levels.len() { return }
+        if self.levels[d].queue.is_empty() and self.levels[d].queue.skipped == 0 { return }
+        loop {
+            let q = self.levels[d].queue.pop() else break
+            match q.entry {
+                LevelEntry.Callback(ask) => self.block_callback(d, ask, q.generation),
+            }
+        }
+        let skipped = self.levels[d].queue.take_skipped()
+        if skipped > 0 {
+            let dim = self.world.dims[d].id.to_string()
+            self.logs.push(Entry.warn("Skipped {skipped} plugin callbacks in {dim}: each was set off by a chain of more than {MAX_GENERATION} callbacks").calcite(Look.Words(log_queue_too_deep(self.locale, skipped, MAX_GENERATION, dim.copy()))))
+        }
+    }
+
+    // Every level's queue drained, at a step's end that isn't one level's (CAL-2160).
+    fn drain_queues(mut self) {
+        for d in 0..self.levels.len() { self.drain_queue(d) }
+    }
+
+    // Whether a level's queue holds a call or a skip still to log (CAL-2160).
+    fn any_queued(self) -> bool {
+        for d in 0..self.levels.len() {
+            if not self.levels[d].queue.is_empty() or self.levels[d].queue.skipped > 0 { return true }
+        }
+        return false
+    }
+
+    // Every level's queue drained after a command or a packet, with a frame of its own, as a
+    // player may have come or gone since the tick's was made (CAL-2160).
+    fn drain_between(mut self) {
+        if not self.any_queued() { return }
+        self.tick_callbacks = none
+        self.drain_queues()
+        self.tick_callbacks = none
+    }
+
+    // `drain_between` after a packet `con` sent, with them lent back among the others so the
+    // calls find them (CAL-2160).
+    fn packet_callbacks(mut self, con: mut Connection) {
+        if not self.any_queued() { return }
+        let lent = self.lend_player(con)
+        self.drain_between()
+        self.take_lent(mut con, lent)
+    }
+
+    // The custom block callback `ask` the level `d` queued (CAL-2160, D2371), made while the block
+    // there is still the state it asked with; and a tick of that block scheduled after the delay
+    // it answered, as `scheduleTick` schedules one at its normal priority, where the block is
+    // still that state as the answer comes.
+    fn block_callback(mut self, d: usize, ask: BlockAsk, generation: u32) {
+        if self.levels[d].read_block(ask.x, ask.y, ask.z) != some(ask.state) { return }
+        let caller = self.callback_caller(REGISTRY_BLOCK, ask.state) else return
+        if caller.2 & ask.bit == 0 { return }
+        let world = AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw
+        let moved: u32 = if ask.moved { 1 } else { 0 }
+        let rest = if ask.bit == BLOCK_NEIGHBOR {
+            BlockNeighborCall { world: world, x: ask.x, y: ask.y, z: ask.z, state: ask.state, source: entry_handle(REGISTRY_BLOCK, ask.other).raw, moved: moved }.encode()
+        } else if ask.bit == BLOCK_PLACE {
+            BlockPlaceCall { world: world, x: ask.x, y: ask.y, z: ask.z, state: ask.state, old: ask.other, moved: moved }.encode()
+        } else {
+            BlockTickCall { world: world, x: ask.x, y: ask.y, z: ask.z, state: ask.state }.encode()
+        }
+        let answer = self.call_back(d, caller, ask.bit, rest, ask.x >> 4, ask.z >> 4, generation) else return
+        let delay = delay_of(answer) else return
+        if self.levels[d].read_block(ask.x, ask.y, ask.z) != some(ask.state) { return }
+        let shared = self.levels[d].shared_env() else return
+        let block = shared.value.facts.block(ask.state)
+        self.levels[d].schedule_block_tick(block, ask.x, ask.y, ask.z, i32.wrap(delay), 0)
+    }
+
+    // The custom entities' `tick` callbacks the turn that just ended in the level `d` asked for,
+    // in order, each as generation 0, then what the turn and they queued (CAL-2160, D2371).
+    fn entity_turn_callbacks(mut self, d: usize) {
+        if d >= self.entities.len() { return }
+        let asked = if let es = self.entities[d] { not es.list.entity_asks.is_empty() } else { false }
+        if not asked and self.levels[d].queue.is_empty() { return }
+        var asks = List<EntityAsk>()
+        if asked {
+            if let es = mut self.entities[d] { asks = es.list.take_entity_asks() }
+        }
+        self.entity_callbacks(d, asks)
+    }
+
+    fn entity_callbacks(mut self, d: usize, asks: List<EntityAsk>) {
+        for ask in asks {
+            let caller = self.callback_caller(REGISTRY_ENTITY_TYPE, u32.wrap(ask.kind)) else continue
+            if caller.2 & ENTITY_TICK == 0 { continue }
+            let world = AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw
+            let rest = EntityTickCall { entity: mob_handle(ask.id), world: world, x: ask.x, y: ask.y, z: ask.z, ticks: ask.ticks }.encode()
+            _ = self.call_back(d, caller, ENTITY_TICK, rest, i32.saturate(ask.x.floor()) >> 4, i32.saturate(ask.z.floor()) >> 4, 0)
+        }
+        self.drain_queue(d)
     }
 
     // Finds ahead the searches the mobs of the level `d` will likely ask for in their turns this
@@ -32786,6 +32977,8 @@ impl Network {
                 self.clear_tick_followers()
             }
             self.player_tick(d, slot)
+            // What the player's tick queued, as it ends (CAL-2160).
+            self.drain_queue(d)
         }
         self.tick_items(d, u64.MAX)
         self.end_items(d)
@@ -34470,6 +34663,7 @@ impl Network {
             }
             var heard = sounds
             _ = self.finish_tick_one(d, ticking, f, players, mut heard, syncs, mut pushed)
+            self.entity_turn_callbacks(d)
         }
         self.send_level_events(d)
     }
@@ -35038,6 +35232,13 @@ impl Network {
             self.goal_turns_left += 1
             self.end_goal_turn(d)
         }
+        // Every turn's callbacks are made as it ends; any left here are counted, which a test
+        // checks never happens, and made (CAL-2160).
+        let asks_left = if let es = self.entities[d] { es.list.entity_asks.len() } else { 0 }
+        if asks_left > 0 or not self.levels[d].queue.is_empty() {
+            self.queue_left += u64(asks_left + self.levels[d].queue.len())
+            self.entity_turn_callbacks(d)
+        }
         var es = self.take_entities(d)
         es.list.end_tick()
         let range = es.list.sensor_range
@@ -35300,6 +35501,8 @@ impl Network {
                 ghast_syncs_one = s_syncs
             }
             let attacked = self.finish_tick_one(d, ticking_one, f, players, mut sounds_one, ghast_syncs_one, mut pushed)
+            // Its `tick` callbacks and what it queued, as its turn ends (CAL-2160, D2371).
+            self.entity_turn_callbacks(d)
             if attacked {
                 players = self.owner_followers(d, f, owner)
                 var again = self.take_entities(d)
@@ -35771,7 +35974,8 @@ impl Network {
                 break
             }
             let ghast_sync = if let id = ticking { fast_es.list.ghast_tick_synced(id, pending_sounds.len()) } else { none }
-            if ghast_sync == none and pending_sounds.is_empty() and fast_es.list.is_quiet_after_tick(ticking) and not self.levels[d].has_events() and self.levels[d].entity_hearings.is_empty() {
+            // A turn that asked for a plugin call isn't quiet: it ends here, for its calls (CAL-2160).
+            if ghast_sync == none and pending_sounds.is_empty() and fast_es.list.is_quiet_after_tick(ticking) and not self.levels[d].has_events() and self.levels[d].entity_hearings.is_empty() and fast_es.list.entity_asks.is_empty() and self.levels[d].queue.is_empty() {
                 var listener_moved = false
                 if not self.levels[d].listening.is_empty() {
                     for l in self.levels[d].listening {
@@ -62852,7 +63056,7 @@ impl Network {
         if let r = self.world.custom_entities {
             let e = r.value.named(REGISTRY_ENTITY_TYPE, name) else return none
             let PluginDef.Entity(def) = e.def else return none
-            let facts = CustomFacts { width: def.width, height: def.height, eyes: def.eye_height, fire_immune: def.fire_immune, summonable: def.summonable, range: def.tracking_range, interval: def.update_interval }
+            let facts = CustomFacts { width: def.width, height: def.height, eyes: def.eye_height, fire_immune: def.fire_immune, summonable: def.summonable, range: def.tracking_range, interval: def.update_interval, callbacks: def.callbacks }
             return some((i32.wrap(e.id), e.name.copy(), facts))
         }
         return none
@@ -90842,6 +91046,8 @@ impl Network {
             }
             self.playing_slot = none
             self.make_drops_for(mut con)
+            // What the packet queued, as it ends (CAL-2160, D2371).
+            self.packet_callbacks(mut con)
             // A join lets what came after it be read; an end of configuration that failed leaves
             // the connection reading nothing, as vanilla's never gets its play protocol.
             if open and con.held and con.phase == Phase.Play {
@@ -91808,6 +92014,8 @@ impl Network {
         }
         push_context_values("command {input}", [kind])
         self.run_command_in(source, input, signed)
+        // What the command queued, as it ends (CAL-2160, D2371).
+        self.drain_between()
         pop_context()
     }
 
