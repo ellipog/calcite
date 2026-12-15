@@ -5,7 +5,7 @@ module rig.lockstep
 //
 //     calx rig/lockstep.calx [--bots 4] [--seconds 20] [--workers 8] [--sessions 2]
 //                            [--world DIR] [--server EXE] [--swarm EXE]
-//                            [--terrain]
+//                            [--terrain | --mob-ai]
 //
 // The server is Calcite's release build, recording its inputs, in a new world of a fixed seed in
 // build/lockstep/<platform>/, with `chunk-workers` threads generating, reading and lighting chunks
@@ -29,6 +29,14 @@ module rig.lockstep
 // out reach, so the host disables it with them, its operators, online. A replay sends the recorded
 // chunks from the input log, running no provider, and has to tell the operators on the same tick,
 // sweeping the plugin's notices in its own loop.
+//
+// --mob-ai runs three sessions with mob AI wraps on every goal-driven mob instead, each in a new
+// world on `--workers` (CAL-1800): one wrap handing each call on with `provider_call_next`, one
+// handing it to vanilla with `provider_call_vanilla`, and three wraps stacked, the outer two handing
+// each call on and the inner one handing it to vanilla. Both the recording and the replay run them,
+// the replay deciding each layer's call as the recording's clock did, so it has to give the same
+// packets and lines, each layer's own among them. None may be disabled, and each has to have been
+// called, which a line it logs at random in about one `act` in 512 shows.
 
 import rig.runner.servers.{players_json}
 import std.cli.{cli}
@@ -47,9 +55,59 @@ const SEED: str = "20261103"
 // The terrain provider's id, which its folder, trust and grant are named by (CAL-1696).
 const PROVIDER_ID: str = "lockstep_terrain"
 
-// What the server logs as its host disables the provider, and as a player joins.
-const DISABLED: str = "PLUGIN DISABLED: lockstep_terrain "
+// What the server logs as its host disables a plugin of the check's, and as a player joins.
+const DISABLED: str = "PLUGIN DISABLED: lockstep_"
 const JOINED: str = " logged in with entity id "
+
+// The mob AI layers' IDs (CAL-1800), each a plugin built from LAYERS, which says what each does.
+const OUTER_ID: str = "lockstep_outer"
+const NEXT_ID: str = "lockstep_next"
+const VANILLA_ID: str = "lockstep_vanilla"
+
+// What a mob AI layer logs, after its ID, when it handed an `act` on.
+const ACTED: str = " handed an act on: "
+
+// The mob AI layers. Each wraps every goal-driven mob type: `lockstep_outer` at priority 5 and
+// `lockstep_next` at 0 hand each call on down the chain with `provider_call_next`, and
+// `lockstep_vanilla` at -5 hands it to vanilla with `provider_call_vanilla`. Each passes on what
+// comes back as its own output, and in about one `act` in 512, by a draw from the call's own
+// random stream, which is no vanilla one, logs that it handed one on.
+const LAYERS: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, LOG_LEVEL_INFO, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MODE_WRAP, STATUS_OK}
+import std.bytes.{u32_le}
+
+fn own_id(ctx: u64) -> String {
+    var out = List<u8>()
+    if abi.plugin_id(ctx, mut out) < 0 { return String() }
+    return String.from_utf8(out) ?? String()
+}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    let id = own_id(ctx)
+    let priority = if id == "lockstep_outer" { 5 } else if id == "lockstep_vanilla" { -5 } else { 0 }
+    var claim = 0u64
+    return abi.provider_claim(ctx, PROVIDER_MOB_AI, String("*"), PROVIDER_MODE_WRAP, priority, mut claim)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
+    if kind != CALL_KIND_PROVIDER { return -1 }
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) or input.len() < 4 { return -1 }
+    let id = own_id(ctx)
+    var out = List<u8>()
+    let status = if id == "lockstep_vanilla" { abi.provider_call_vanilla(ctx, target, input, mut out) } else { abi.provider_call_next(ctx, target, input, mut out) }
+    if status < 0 { return status }
+    if abi.invocation_output(ctx, out) != STATUS_OK { return -1 }
+    if u32_le(input, 0) != PROVIDER_MOB_AI_OP_ACT { return 0 }
+    var draw = 0u64
+    if abi.random_u64(ctx, mut draw) != STATUS_OK { return -1 }
+    if draw % 512 != 0 { return 0 }
+    return abi.log(ctx, LOG_LEVEL_INFO, "{id} handed an act on: {status}")
+}
+"#
 
 // The terrain provider. It claims every dimension's terrain and fills a column of granite, state 2,
 // up section 8 of each chunk less than FAR chunks from the middle of the world along both axes.
@@ -99,6 +157,14 @@ const WAIT_MS: u64 = 300000
 // server slow to start on a busy machine still has its bots join, and a session checks what
 // they did (CAL-1359).
 const WAIT_FOR_VIEW: i64 = 40
+
+/// The plugins a session loads, those of `ids`, which its server builds with `calx`: the terrain
+/// provider (CAL-1696), or mob AI layers (CAL-1800).
+struct Loaded {
+    calx: String
+    ids: List<String>
+    terrain: bool
+}
 
 fn build_dir() -> String {
     return under("build/lockstep/{platform()}")
@@ -158,22 +224,26 @@ fn made(dir: String) {
     }
 }
 
-/// Puts the terrain provider's source in the world folder's plugins, with the SDK it builds
-/// against, granted terrain, and makes the bots, `bots` of them, operators, so the host tells them
-/// when it disables it. A terrain provider runs only as a source plugin the server builds itself,
-/// with --safe-only, not as a prebuilt library.
-fn plugin_world(world: String, bots: i64) {
+/// Puts a source plugin of each of `ids` in the world folder's plugins, built from `source`, with
+/// the SDK they build against, granted providers, and makes the bots, `bots` of them, operators, so
+/// the host tells them when it disables one. A provider runs only as a source plugin the server
+/// builds itself, with --safe-only, not as a prebuilt library.
+fn plugin_world(world: String, bots: i64, ids: List<String>, source: str) {
     let plugins = path.join(world, "plugins")
-    let folder = path.join(plugins, PROVIDER_ID)
-    made(folder.copy())
     let sdk = path.join(root(), "plugins/sdk")
     if let err(e) = copy_dir_all(sdk.copy(), path.join(plugins, "sdk")) {
         die("lockstep: copying {sdk}: {e}")
     }
-    put(path.join(folder, "plugin.toml"), "id = \"{PROVIDER_ID}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")
-    put(path.join(folder, "calx.toml"), "[package]\nname = \"{PROVIDER_ID}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")
-    put(path.join(folder, "{PROVIDER_ID}.calx"), String(PROVIDER))
-    put(path.join(plugins, "capabilities.toml"), "[plugins.{PROVIDER_ID}]\ngrant = [\"providers\"]\n")
+    var grants = String()
+    for id in ids {
+        let folder = path.join(plugins, id)
+        made(folder.copy())
+        put(path.join(folder, "plugin.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")
+        put(path.join(folder, "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")
+        put(path.join(folder, "{id}.calx"), String(source))
+        grants.push_str("[plugins.{id}]\ngrant = [\"providers\"]\n")
+    }
+    put(path.join(plugins, "capabilities.toml"), grants)
     var names = List<String>()
     for i in 0..bots {
         names.push("bot{i}")
@@ -217,9 +287,9 @@ fn free_port() -> i64 {
 }
 
 /// Writes the server's settings in the world folder, for a session whose players see `view`
-/// chunks, the server on `port`, building and trusting the terrain provider's source where it's a
-/// `terrain` session.
-fn settings(world: String, workers: i64, view: i64, port: i64, terrain: bool) {
+/// chunks, the server on `port`, building and trusting the source of the plugins `loaded` says
+/// where there are any.
+fn settings(world: String, workers: i64, view: i64, port: i64, loaded: Loaded?) {
     // Elliot accepted Mojang's EULA for the rig's own scratch servers (CAL-42), which Calcite reads
     // as vanilla does (CAL-507).
     put(path.join(world, "eula.txt"), String("eula=true\n"))
@@ -229,8 +299,15 @@ fn settings(world: String, workers: i64, view: i64, port: i64, terrain: bool) {
     // the server's timing from build to build (CAL-1958). The rig's `checks` sessions check the
     // kick itself against vanilla.
     put(path.join(world, "server.properties"), "online-mode=false\nwhite-list=false\nserver-ip=127.0.0.1\nserver-port={port}\nmax-players=100\nview-distance={view}\nsimulation-distance={view}\nlevel-seed={SEED}\nallow-flight=true\nmotd=Calcite lockstep check\n")
-    // Five faults in the session disable the provider however slowly the bots get out to them.
-    let plugin = if terrain { "compile-source-plugins=true\ntrusted-source-plugins={PROVIDER_ID}\nplugin-fault-limit=5\nplugin-fault-window-seconds=3600\n" } else { "" }
+    // Five faults in the session disable the terrain provider however slowly the bots get out to
+    // them. The mob AI layers keep the host's own limit, as none of theirs is meant.
+    var plugin = String()
+    if let l = loaded {
+        plugin = "compile-source-plugins=true\ntrusted-source-plugins={l.ids.join(",")}\n"
+        if l.terrain {
+            plugin.push_str("plugin-fault-limit=5\nplugin-fault-window-seconds=3600\n")
+        }
+    }
     put(path.join(world, "calcite.properties"), "console-dashboard=off\nrecord-inputs=true\ncrash-guard=false\nheartbeat=false\nchunk-workers={workers}\n{plugin}")
 }
 
@@ -284,16 +361,26 @@ fn left_lines(lines: List<String>) -> String {
     return left.join("\n")
 }
 
-/// Whether a line of the server's is one a session checks for: a player leaving, or joining, or the
-/// host disabling the terrain provider (CAL-1696).
+/// Whether a line of the server's is one a session checks for: a player leaving, or joining, the
+/// host disabling a plugin (CAL-1696), or a mob AI layer saying it was called (CAL-1800).
 fn checked(line: String) -> bool {
-    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED)
+    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED)
 }
 
 /// Keeps a line of the server's, so a failure can show the last of them, and every one a session
 /// checks for, so a bot that left early shows why (CAL-1958): all but the newest of those once the
 /// 200 kept are all such lines, which four bots never come near.
 fn keep(lines: mut List<String>, line: own String) {
+    // A mob AI layer says it was called again and again, so only the first of each layer's lines
+    // is kept (CAL-1800).
+    for id in [OUTER_ID, NEXT_ID, VANILLA_ID] {
+        let said = "{id}{ACTED}"
+        if line.contains(said) {
+            for l in lines {
+                if l.contains(said) { return }
+            }
+        }
+    }
     lines.push(line)
     if lines.len() > 200 {
         var oldest: usize = 0
@@ -482,6 +569,9 @@ struct Args {
     world: String?
     /// Runs the sessions with a terrain provider loaded: one on one chunk worker, one on `--workers`.
     terrain: bool = false
+    /// Runs the sessions with mob AI wraps loaded: one handing each call on, one handing it to
+    /// vanilla, and three stacked.
+    mob_ai: bool = false
 }
 
 /// Makes the world folder new, holding a copy of the saved world `--world` names, if it names one.
@@ -527,15 +617,33 @@ pub fn main() {
         die("lockstep: there must be at least one session")
     }
     let world = path.join(build_dir(), "world")
+    if args.terrain and args.mob_ai {
+        die("lockstep: --terrain and --mob-ai are two checks; run them one at a time")
+    }
     if args.terrain {
         let calx = find_calx()
         let runs: List<(i64, i64)> = [(1, 1), (2, args.workers)]
         for (session, workers) in runs {
             fresh(world.copy(), args)
-            plugin_world(world.copy(), args.bots)
-            check(server.copy(), swarm.copy(), world.copy(), args, session, workers, VIEW, ci_role, some(calx.copy()))
+            let loaded = Loaded { calx: calx.copy(), ids: [String(PROVIDER_ID)], terrain: true }
+            plugin_world(world.copy(), args.bots, loaded.ids, PROVIDER)
+            check(server.copy(), swarm.copy(), world.copy(), args, session, workers, VIEW, ci_role, some(loaded))
         }
         println("same: a terrain provider's chunks and notices replayed as recorded on one chunk worker and on {args.workers}")
+        return
+    }
+    if args.mob_ai {
+        let calx = find_calx()
+        let runs: List<List<String>> = [[String(NEXT_ID)], [String(VANILLA_ID)], [String(OUTER_ID), String(NEXT_ID), String(VANILLA_ID)]]
+        var session: i64 = 0
+        for ids in runs {
+            session += 1
+            fresh(world.copy(), args)
+            let loaded = Loaded { calx: calx.copy(), ids: ids.copy(), terrain: false }
+            plugin_world(world.copy(), args.bots, loaded.ids, LAYERS)
+            check(server.copy(), swarm.copy(), world.copy(), args, session, args.workers, VIEW, ci_role, some(loaded))
+        }
+        println("same: mob AI wraps handing each call on, handing it to vanilla, and three stacked replayed as recorded on {args.workers} chunk workers")
         return
     }
     fresh(world.copy(), args)
@@ -551,14 +659,23 @@ pub fn main() {
 /// walk far before they're moved back for moving too quickly. A session some of whose bots didn't
 /// join, having every chunk of their view, checks too little, so it fails before it's replayed,
 /// with the bots' report and the last of the server's lines (CAL-1347), as does one a bot of which
-/// left before the end, with the server's lines saying why (CAL-1958). A terrain session, whose
-/// server builds its provider with `calx`, fails too unless the host disabled the provider with a
-/// bot online, in the recording, and in the replay on its own (CAL-1696).
-fn check(server: String, swarm: String, world: String, args: Args, session: i64, workers: i64, view: i64, ci_role: bool, calx: String?) {
-    let terrain = calx != none
+/// left before the end, with the server's lines saying why (CAL-1958). A session with plugins
+/// `loaded` has its server build them. A terrain session fails too unless the host disabled the
+/// provider with a bot online, in the recording, and in the replay on its own (CAL-1696). A mob AI
+/// session fails if the host disabled a layer, in either, or a layer never said it was called
+/// (CAL-1800).
+fn check(server: String, swarm: String, world: String, args: Args, session: i64, workers: i64, view: i64, ci_role: bool, loaded: Loaded?) {
+    var terrain = false
+    var layers = List<String>()
+    var calx: String? = none
+    if let l = loaded {
+        terrain = l.terrain
+        if not l.terrain { layers = l.ids.copy() }
+        calx = some(l.calx.copy())
+    }
     // A port of its own each session, which its replay listens on too (CAL-1235).
     let port = free_port()
-    settings(world.copy(), workers, view, port, terrain)
+    settings(world.copy(), workers, view, port, loaded)
     var began = unsafe { Instant.now() }
     let (log, bots, server_lines) = record(server.copy(), swarm, world.copy(), args.bots, args.seconds, view, port, ci_role, calx.copy())
     let recorded = unsafe { Instant.now() }.secs_since(began)
@@ -599,6 +716,21 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
             die("lockstep: session {session}: the terrain provider was disabled before any bot joined, so no operator was told:\n{last(server_lines, 40)}")
         }
     }
+    // Each mob AI layer ran, handing calls on, and none was disabled (CAL-1800).
+    for line in server_lines {
+        if not layers.is_empty() and line.contains(DISABLED) {
+            die("lockstep: session {session}: the host disabled a mob AI layer:\n{line}\n{last(server_lines, 40)}")
+        }
+    }
+    for id in layers {
+        var acted = false
+        for line in server_lines {
+            if line.contains("{id}{ACTED}") { acted = true }
+        }
+        if not acted {
+            die("lockstep: session {session}: the mob AI layer {id} never said it handed an act on, so the session may not have called it:\n{last(server_lines, 40)}")
+        }
+    }
     began = unsafe { Instant.now() }
     let (same, tail, replay_disabled) = replay(server, world, log.copy(), ci_role, calx.copy())
     let replayed = unsafe { Instant.now() }.secs_since(began)
@@ -606,7 +738,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         ok(m) => f64.nearest(m.size) / 1048576.0,
         err(e) => die("lockstep: {e}"),
     }
-    let with = if terrain { " and the terrain provider" } else { "" }
+    let with = if terrain { String(" and the terrain provider") } else if layers.is_empty() { String() } else { " and the mob AI layers {layers.join(", ")}" }
     println("session {session}: recorded {path.file_name(log) ?? ""}, {size:.1} MiB, with {workers} chunk workers{with} and {args.bots} bots seeing {view} chunks in {recorded:.0} s")
     println("bots: {bots}")
     println("replayed on one thread in {replayed:.0} s:")
@@ -639,5 +771,8 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
     }
     if terrain and not replay_disabled {
         die("lockstep: session {session}'s replay didn't disable the terrain provider itself")
+    }
+    if not layers.is_empty() and replay_disabled {
+        die("lockstep: session {session}'s replay disabled a mob AI layer")
     }
 }
