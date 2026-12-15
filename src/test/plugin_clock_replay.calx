@@ -771,41 +771,63 @@ fn stall(host: mut PluginHost, staller: usize, name: str) {
     assert(f.kind == FaultKind.OverBudget, "{name}: the slow task: {f.kind.name()} after {f.micros} us")
 }
 
-// The host's thread held up inside the staller's calls, as a loaded machine's waits to run, by a
-// sleep in each `server_tick` it asks for, on a tick budget of 20 ms: a call's CPU time leaves the
-// sleep out, so a stall its wall time is past the budget for isn't at fault, 30 ms of it in one
-// call or three 10 ms ones in a tick, where the wall clock would have faulted both. A stall past the
-// backstop of 80 ms is, whatever its CPU time, natively or on WASM, whose clock stops it once the
-// stall ends (CAL-1967). On the wall, as the replay of a log made before calls were charged CPU
-// time has it, the 30 ms stall is over the budget, as it was then.
+// The host's thread held up inside the staller's calls, as a loaded machine's waits to run, on a
+// tick budget of 20 ms: a call's CPU time leaves the stall out, so a stall its wall time is past
+// the budget for isn't at fault, 30 ms of it in one call or three 10 ms ones in a tick, where the
+// wall clock would have faulted both. A stall past the backstop of 80 ms is, whatever its CPU time,
+// natively or on WASM (CAL-1967). On the wall, as the replay of a log made before calls were
+// charged CPU time has it, the 30 ms stall is over the budget, as it was then. Those hosts are on
+// the set clock, where each call is held up exactly its stall, so a loaded runner's late wakeups
+// can't take one past the backstop (CAL-2167). A set clock's CPU time is set as well, so last a
+// host on the monotonic clock sleeps 30 ms in `server_tick`, which the thread's CPU clock leaves
+// out: the call isn't at fault, or a loaded runner held it past the backstop and the wall clock
+// faults it, never its CPU time.
 fn held_up(run: String, fixtures: String, wasm: String?) {
     let name = if wasm == none { "held-native" } else { "held-wasm" }
     var walled = scene_host(run.copy(), fixtures.copy(), String("stall"), if wasm == none { "held-native-wall" } else { "held-wasm-wall" }, wasm, 20, 1000, 60, true, true)
+    walled.use_set_clock()
+    assert(walled.set_call_stall("staller", 30000000), "{name}: no set clock on the wall")
     let walled_staller = walled.find("staller")!
     walled.new_tick()
-    walled.bindings.stall_ns = 30000000
     let late = walled.call(walled_staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
     let lf = late.fault else panic("{name}: a 30 ms stall on the wall didn't fault")
-    assert(lf.kind == FaultKind.OverBudget or (wasm != none and lf.kind == FaultKind.OutOfFuel), "{name}: a 30 ms stall on the wall: {lf.kind.name()}, {lf.message}")
+    assert(lf.kind == FaultKind.OverBudget and lf.message == "30.000000 ms / 20 ms", "{name}: a 30 ms stall on the wall: {lf.kind.name()}, {lf.message}")
     walled.shutdown()
-    var host = scene_host(run, fixtures, String("stall"), name, wasm, 20, 1000, 60, false)
+    var host = scene_host(run.copy(), fixtures.copy(), String("stall"), name, wasm, 20, 1000, 60, false)
+    host.use_set_clock()
     let staller = host.find("staller")!
     host.new_tick()
-    host.bindings.stall_ns = 30000000
+    assert(host.set_call_stall("staller", 30000000), "{name}: no set clock")
     let long = host.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
     assert(long.status != none and long.fault == none, "{name}: a 30 ms stall in one call: {long.fault}")
     host.new_tick()
-    host.bindings.stall_ns = 10000000
+    _ = host.set_call_stall("staller", 10000000)
     for i in 0..3 {
         let short = host.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
         assert(short.status != none and short.fault == none, "{name}: call {i} of three with 10 ms stalls in a tick: {short.fault}")
     }
     host.new_tick()
-    host.bindings.stall_ns = 200000000
+    _ = host.set_call_stall("staller", 200000000)
     let held = host.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
     let f = held.fault else panic("{name}: a 200 ms stall, past the backstop, didn't fault")
-    assert(f.kind == FaultKind.OverBudget or (wasm != none and f.kind == FaultKind.OutOfFuel), "{name}: a 200 ms stall: {f.kind.name()}, {f.message}")
+    assert(f.kind == FaultKind.OverBudget and f.message == "200.000000 ms on the wall clock / 80 ms", "{name}: a 200 ms stall: {f.kind.name()}, {f.message}")
     host.shutdown()
+    var slept = scene_host(run, fixtures, String("stall"), if wasm == none { "held-native-sleep" } else { "held-wasm-sleep" }, wasm, 20, 1000, 60, false)
+    let sleeper = slept.find("staller")!
+    slept.new_tick()
+    slept.bindings.stall_ns = 30000000
+    let woke = slept.call(sleeper, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
+    if let wf = woke.fault {
+        // WASM's epoch deadline stops a call past its budget on the CPU clock or past the backstop
+        // on the wall clock, either as out of fuel; that stop leaves the tick what the call's CPU
+        // time didn't spend, so only one held up to the backstop leaves the tick any.
+        let left = slept.plugins[sleeper].guard.left_ns(Budget.Tick)
+        let walled_off = (wf.kind == FaultKind.OverBudget and wf.message.contains("on the wall clock")) or (wasm != none and wf.kind == FaultKind.OutOfFuel and wf.micros >= 80000 and left > 0)
+        assert(walled_off, "{name}: a 30 ms sleep was charged as CPU time: {wf.kind.name()} after {wf.micros} us, {left} ns of the tick left, {wf.message}")
+    } else {
+        assert(woke.status != none and woke.micros > 20000, "{name}: a 30 ms sleep didn't hold the call past its budget: {woke.micros} us")
+    }
+    slept.shutdown()
 }
 
 // A `mob_ai` call by `plugin`, and the verdict its own record takes, as the server's does. The
