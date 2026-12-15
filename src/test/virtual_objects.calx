@@ -10,13 +10,18 @@ module test.virtual_objects
 
 import java.uuid.{Uuid}
 import nbt.tag.{Tag as WireTag}
-import plugin.abi_v1.{AbiHandle, HANDLE_ENTITY, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM}
-import plugin.virtual.{Draft, FAKE_FIRST, FAKE_LAST, FakeBlock, FakeEntity, Live, MAX_BLOCKS, MAX_ENTITY_BYTES, MAX_OBJECTS, MAX_SEEN, MAX_SEEN_ENTITIES, MAX_SPEC, MAX_STAGED, MAX_STAGED_BLOCKS, MOVED_FIRST, MOVED_LAST, Spec, Staged, VirtualOp, VirtualTable, is_fake_id, object_handle, object_id, read_carried_entity_spec, read_spec, write_entity_spec}
+import plugin.abi_v1.{AbiHandle, HANDLE_ENTITY, SCOPE_GLOBAL, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM}
+import plugin.loader.{Notice}
+import plugin.notices.{entries}
+import plugin.service_host.{ServiceHost, World}
+import plugin.virtual.{Draft, EidPool, FAKE_FIRST, FAKE_LAST, FakeBlock, FakeEntity, Live, MAX_BLOCKS, MAX_ENTITY_BYTES, MAX_OBJECTS, MAX_SEEN, MAX_SEEN_ENTITIES, MAX_SPEC, MAX_STAGED, MAX_STAGED_BLOCKS, MAX_TOTAL_BYTES, MOVED_FIRST, MOVED_LAST, Spec, Staged, VirtualOp, VirtualTable, fake_entity_type, is_fake_id, object_handle, object_id, read_carried_entity_spec, read_spec, write_entity_spec}
 import protocol.play.{BlockEntityInfo, ChunkData, ClientboundAddTransientBlock, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundLevelChunkWithLight, ClientboundSectionBlocksUpdate, ClientboundSetTime, Heightmap, LightData, LightLayer}
 import protocol.state.{State}
 import protocol.wire.{DecodeError, Reader, Writer}
 import server.fake_blocks.{FakeSpot, FakeView, overlaid}
 import server.fake_entities.{FakeEntities, ShownEntity}
+import server.i18n.{Locale}
+import server.log.{Level, Look}
 import std.nbt.{Tag as PluginTag, encode_any, parse_snbt}
 import std.palette.{BitStorage}
 import test.support.hostile.{packet}
@@ -596,7 +601,160 @@ pub fn main() {
     allocator()
     entity_caps()
     entity_view()
+    total_cap()
+    total_told()
     println("ok")
+}
+
+// A fake block object as full as one may be, its blocks in four layers of 64 by 16.
+fn full_wall() -> Spec {
+    var blocks = List<FakeBlock>()
+    for i in 0..MAX_BLOCKS {
+        let n = i32.wrap(i)
+        blocks.push(block(n % 64, MIN_Y + n / 1024, n / 64 % 16, STONE))
+    }
+    return Spec { world: String("overworld"), blocks: blocks }
+}
+
+// `wall` less its last `fewer` blocks.
+fn less(wall: Spec, fewer: usize) -> Spec {
+    var s = wall.copy()
+    for _ in 0..fewer { _ = s.blocks.pop() }
+    return s
+}
+
+// Whether `plugin`'s create of `shown` in `draft` is denied.
+fn denied(t: mut VirtualTable, plugin: str, draft: mut Draft, shown: Spec) -> bool {
+    return match t.stage_create(String(plugin), mut draft, VIRTUAL_KIND_FAKE_BLOCK, shown.copy()) {
+        ok(_) => false,
+        err(s) => s == STATUS_DENIED,
+    }
+}
+
+// Every plugin's objects take at most `MAX_TOTAL_BYTES` in all (CAL-2155), so what a hot restart
+// hands on stays under what its new process reads however many plugins make them; and a denial
+// for that total is told apart from one for a plugin's own limits.
+fn total_cap() {
+    let wall = full_wall()
+    check(wall.total_bytes() == MAX_BLOCKS * 16, "a full fake block object counts {wall.total_bytes()} bytes")
+    let half = MAX_TOTAL_BYTES / wall.total_bytes() / 2
+    var t = VirtualTable {}
+    var ids = Map<String, List<u64>>()
+    for plugin in ["a", "b"] {
+        var mine = List<u64>()
+        while mine.len() < half {
+            // A call makes as many as its room lets it.
+            var call = Draft {}
+            while mine.len() < half {
+                match t.stage_create(String(plugin), mut call, VIRTUAL_KIND_FAKE_BLOCK, wall.copy()) {
+                    ok(id) => mine.push(id),
+                    err(_) => break,
+                }
+            }
+            check(not call.is_empty() and not call.take_over_total(), "{plugin}'s call under every plugin's total was denied, or told it was past it")
+            t.commit(String(plugin), call)
+        }
+        ids.insert(String(plugin), mine)
+    }
+    // At the total, neither may make more, however little, though each is well under its own
+    // limits.
+    let one = spec("overworld", [block(0, MIN_Y, 0, STONE)])
+    for plugin in ["a", "b"] {
+        var over = Draft {}
+        check(denied(mut t, plugin, mut over, one), "{plugin} made an object past every plugin's total")
+        check(over.take_over_total() and not over.take_over_total(), "{plugin}'s create wasn't told apart as past every plugin's total")
+    }
+    // One plugin's destroy makes room for another's, and an update may grow to the total and no
+    // further.
+    var room = Draft {}
+    t.stage_destroy("b", mut room, ids["b"][0])!
+    t.commit("b", room)
+    var fill = Draft {}
+    let grown = t.stage_create("a", mut fill, VIRTUAL_KIND_FAKE_BLOCK, less(wall, 2))!
+    t.commit("a", fill)
+    var tiny = Draft {}
+    _ = t.stage_create("b", mut tiny, VIRTUAL_KIND_FAKE_BLOCK, one.copy())!
+    t.commit("b", tiny)
+    var grow = Draft {}
+    check(match t.stage_update("a", mut grow, grown, wall.copy()) { ok => false, err(s) => s == STATUS_DENIED }, "an update past every plugin's total was staged")
+    check(grow.take_over_total(), "an update past every plugin's total wasn't told apart")
+    t.stage_update("a", mut grow, grown, less(wall, 1))!
+    check(not grow.take_over_total(), "an update to the total was told it was past it")
+    t.commit("a", grow)
+    var shut = Draft {}
+    check(denied(mut t, "a", mut shut, one), "a create past every plugin's total after an update to it")
+    // Destroying gives the bytes back in the same call.
+    var swap = Draft {}
+    t.stage_destroy("b", mut swap, ids["b"][1])!
+    _ = t.stage_create("b", mut swap, VIRTUAL_KIND_FAKE_BLOCK, wall.copy())!
+    check(denied(mut t, "b", mut swap, one), "a create past every plugin's total in the call that made room")
+    // A plugin's own limits aren't every plugin's.
+    var alone = VirtualTable {}
+    var many = Draft {}
+    for _ in 0..MAX_OBJECTS { _ = alone.stage_create("c", mut many, VIRTUAL_KIND_FAKE_BLOCK, one.copy())! }
+    check(denied(mut alone, "c", mut many, one), "a plugin made more objects than it may have")
+    check(not many.take_over_total(), "a plugin past its own objects was told it was past every plugin's total")
+}
+
+struct NoWorld {}
+
+impl World for NoWorld {
+    fn player_uuid(self, handle: u64) -> Uuid? {
+        return none
+    }
+
+    fn op_level(self, handle: u64) -> i32 {
+        return 0
+    }
+
+    fn entity_uuid(self, handle: u64) -> Uuid? {
+        return none
+    }
+
+    fn chunk_at(self, handle: u64) -> (String, i32, i32)? {
+        return none
+    }
+
+    fn world_name(self, handle: u64) -> String? {
+        return none
+    }
+}
+
+// Whether a call of `plugin`'s is denied a fake block, given as a plugin gives it.
+fn host_denied(h: mut ServiceHost, plugin: str) -> bool {
+    let ctx = h.begin(String(plugin), SCOPE_GLOBAL, none, false, [])
+    var out = AbiHandle { raw: 0 }
+    let s = h.stage_virtual_create(ctx, VIRTUAL_KIND_FAKE_BLOCK, spec_bytes("\{world:\"overworld\",blocks:[\{pos:[I;0,-64,0],state:1\}]\}"), 100, none, mut out)
+    h.abort(ctx)
+    return s == STATUS_DENIED
+}
+
+// A plugin denied for every plugin's total is told to the server's owner, by name and with the
+// total, at most once a minute for each plugin (CAL-2155).
+fn total_told() {
+    var h = ServiceHost.new(String("virtual-test"), String("virtual-test/plugins"), 1, false, NoWorld {})
+    // Another plugin's objects fill the total.
+    let (type_name, type_id, range) = fake_entity_type(String("minecraft:zombie")) ?? panic("no zombie")
+    var hoard = List<(u64, Live)>()
+    for id in 1u64..5 {
+        let e = FakeEntity { type_name: type_name.copy(), type_id: type_id, x: 0.5, y: -60.0, z: 0.5, range: range, eid: FAKE_FIRST + i32.wrap(id), bytes: MAX_TOTAL_BYTES / 4 }
+        hoard.push((id, Live { plugin: String("hoard"), kind: VIRTUAL_KIND_FAKE_ENTITY, spec: Spec { world: String("overworld"), blocks: [], entity: some(e) }, viewers: [] }))
+    }
+    h.virtuals.restore(5, EidPool { next: FAKE_FIRST + 5 }, hoard, [])
+    h.start_tick(1, 1, 1000)
+    check(host_denied(mut h, "a") and host_denied(mut h, "a") and host_denied(mut h, "b"), "a create past every plugin's total wasn't denied")
+    check(h.over_total == ["a", "b"], "the plugins denied for every plugin's total, each once a minute: {h.over_total}")
+    h.start_tick(2, 2, 60999)
+    check(host_denied(mut h, "a") and h.over_total.len() == 2, "a plugin denied again within a minute was told again")
+    h.start_tick(3, 3, 61000)
+    check(host_denied(mut h, "a") and h.over_total == ["a", "b", "a"], "a plugin denied again a minute on wasn't told again")
+    // The line names the plugin and the total, in English for the file and in the console's
+    // language.
+    let lines = entries(Notice.OverTotal(String("a")), Locale.Ja, 1, 60)
+    check(lines.len() == 1 and lines[0].level == Level.Warn, "the line past every plugin's total: {lines.len()}")
+    check(lines[0].message.contains("Plugin a ") and lines[0].message.contains("128 MiB"), "the line past every plugin's total: {lines[0].message}")
+    let Look.Words(words) = lines[0].look else panic("the line past every plugin's total has no words in the console's language")
+    check(words.contains("a") and words.contains("128 MiB") and words != lines[0].message, "the line past every plugin's total in Japanese: {words}")
 }
 
 // How a call refuses `id` to `plugin` with nothing staged, 0 where it doesn't.
