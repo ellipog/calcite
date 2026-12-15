@@ -1,0 +1,325 @@
+module tools.run_inline_tests
+
+// Runs the `@test` functions written inside the program's own source, the files under src/
+// outside src/test/, which the rig suites don't run (CAL-2207).
+//
+//     calx tools/run_inline_tests.calx [--release]
+//
+// Each file found runs with `calx test`, debug by default, and each run must pass and run as many
+// tests as the file was found to have. In debug, the tests in `ALONE` run in a `calx test` of
+// their own: one with more tests runs them in batched workers, whose leak check counts what a
+// panic an `isolate` caught on a spawned thread left (CLX-716).
+
+import std.cli.{cli}
+import std.fs.{glob, read_text}
+import std.io.{flush}
+import std.process.{Command, exit}
+import std.time.{Instant}
+import tools.ci_suite_groups.{strip_strings_and_comments}
+import tools.repo.{die, find_calx, root}
+
+/// Tests that run alone in debug, by file. Remove an entry once CLX-716 is fixed.
+const ALONE: [(str, str); 1] = [("src/server/network.calx", "worker_panic_on_wake")]
+
+/// How many more `(` than `)` `word` has.
+fn paren_balance(word: String) -> i64 {
+    var balance = 0i64
+    for c in word.to_bytes() {
+        if c == b'(' { balance += 1 }
+        if c == b')' { balance -= 1 }
+    }
+    return balance
+}
+
+/// The `@test` functions in `text`, in order, each with whether it has a `@target`. Comments and
+/// strings, raw block strings among them, are stripped first, so only a real annotation counts:
+/// `@test` among a function's annotations, then an optional `pub`, `fn` and the name. Stripping
+/// drops a target's argument, and a library attribute may be named `target` too, so whether a
+/// native build has a test with a target is left open.
+fn find_tests(text: String) -> List<(String, bool)> {
+    var found = List<(String, bool)>()
+    // In a run of annotations: whether one is `@test`, and whether one is `@target`.
+    var in_attrs = false
+    var test = false
+    var targeted = false
+    var after_fn = false
+    // Just after an annotation's name, where its arguments may follow apart from it.
+    var after_name = false
+    // Open parentheses in an annotation's arguments, which are skipped.
+    var depth = 0i64
+    // An annotation may follow the last with no space between.
+    for word in strip_strings_and_comments(text).replace("@", " @").split_whitespace() {
+        if after_fn {
+            let end = (word.find("(") ?? word.len()).min(word.find("<") ?? word.len())
+            if test { found.push((word[..end].copy(), targeted)) }
+            in_attrs = false
+            test = false
+            targeted = false
+            after_fn = false
+        } else if depth > 0 {
+            depth += paren_balance(word.copy())
+        } else if after_name and word.starts_with("(") {
+            depth = paren_balance(word.copy())
+            after_name = false
+        } else if word.starts_with("@") {
+            in_attrs = true
+            if word == "@test" or word.starts_with("@test(") { test = true }
+            if word == "@target" or word.starts_with("@target(") { targeted = true }
+            depth = paren_balance(word.copy())
+            after_name = not word.contains("(")
+        } else if in_attrs and word == "pub" {
+            after_name = false
+        } else if in_attrs and word == "fn" {
+            after_fn = true
+            after_name = false
+        } else {
+            in_attrs = false
+            test = false
+            targeted = false
+            after_name = false
+        }
+    }
+    return found
+}
+
+/// The names of `found`'s tests.
+fn names_of(found: List<(String, bool)>) -> List<String> {
+    var names = List<String>()
+    for (name, _) in found { names.push(name.copy()) }
+    return names
+}
+
+/// The fewest and most of `found`'s tests a run of them all may run: one with a target may not
+/// be in the build.
+fn count_range(found: List<(String, bool)>) -> (usize, usize) {
+    var targeted = 0usize
+    for (_, t) in found {
+        if t { targeted += 1 }
+    }
+    return (found.len() - targeted, found.len())
+}
+
+/// How many tests `calx test`'s output says ran, from its "N passed, M failed" line, the last one:
+/// a test can print a line like it first.
+fn ran_count(output: String) -> usize? {
+    var ran: usize? = none
+    for line in output.lines() {
+        let words = line.trim().split(" ")
+        if words.len() >= 4 and words[1] == "passed," and words[3].starts_with("failed") {
+            let passed = usize.parse(words[0]) else continue
+            let failed = usize.parse(words[2]) else continue
+            ran = some(passed + failed)
+        }
+    }
+    return ran
+}
+
+/// Whether `calx test` on `file` passed, given whether it exited 0 and its output and errors, and
+/// how many tests it ran. A file whose tests are all for another target has none in the build,
+/// which `calx test` says and fails on: that ran none.
+fn tally(exited_ok: bool, output: String, errors: String, file: String) -> (bool, usize?) {
+    let ran = ran_count(output)
+    // Its last line only: an attribute can print before it, and a compile error that quotes the
+    // line ends with its count of errors. Nothing ran, so nothing printed.
+    let lines = errors.trim().lines()
+    let last_line = if lines.is_empty() { String("") } else { lines[lines.len() - 1].copy() }
+    if not exited_ok and ran == none and output.trim().is_empty() and last_line == "calx: {file} has no tests; a test is a function marked `@test`" {
+        return (true, some(0usize))
+    }
+    return (exited_ok, ran)
+}
+
+/// Runs `calx test` on `file` with `names`, all its tests where empty, which must run from `least`
+/// to `most` tests; true when they did and passed.
+fn run(calx: String, file: String, release: bool, names: List<String>, least: usize, most: usize) -> bool {
+    var args = List<String>()
+    args.push(String("test"))
+    if release { args.push(String("--release")) }
+    args.push(file.copy())
+    for n in names { args.push(n.copy()) }
+    let began = unsafe { Instant.now() }
+    // A forced colour tally has no "passed," to count.
+    let command = Command.new(calx).args(args).dir(root()).env_remove(String("FORCE_COLOR")).env_remove(String("CLICOLOR_FORCE")).env(String("NO_COLOR"), String("1"))
+    let out = match command.output() {
+        ok(o) => o,
+        err(e) => die("run_inline_tests: starting calx test {file}: {e}"),
+    }
+    let secs = unsafe { Instant.now() }.secs_since(began)
+    let what = if names.is_empty() { file.copy() } else { "{file} ({names.len()} named)" }
+    let (passed, ran) = tally(out.status.success(), out.text(), out.error_text(), file.copy())
+    let count = if let r = ran { "{r}" } else { String("no count") }
+    if passed and ran != none and ran! >= least and ran! <= most {
+        println("ok   {what}: ran {count} [{secs:.1}s]")
+        flush()
+        return true
+    }
+    let expected = if least == most { "{most}" } else { "{least} to {most}" }
+    println("FAIL {what} [{secs:.1}s]: {out.status}, ran {count} of {expected}\n{out.text()}{out.error_text()}")
+    flush()
+    return false
+}
+
+/// Runs the tests written in the program's own source files.
+@cli(name: "run_inline_tests")
+struct Args {
+    /// Build the tests optimized.
+    release: bool = false
+}
+
+pub fn main() {
+    let args = Args.parse()
+    let base = root()
+    let calx = find_calx()
+    var files = List<(String, List<(String, bool)>)>()
+    for path in glob("{base}/src/**/*.calx")! {
+        let rel = path[base.len() + 1..].replace("\\", "/")
+        if rel.starts_with("src/test/") { continue }
+        let text = read_text(path.copy())! ?? die("run_inline_tests: {rel} isn't UTF-8")
+        let found = find_tests(text)
+        if not found.is_empty() { files.push((rel, found)) }
+    }
+    files.sort_by(|a, b| a.0.cmp(b.0))
+    if files.is_empty() { die("run_inline_tests: no file under src/ outside src/test/ has a @test") }
+    var failed = 0u32
+    // Each test that runs alone must still be there, whether or not its file is.
+    for (f, name) in ALONE {
+        var there = false
+        for (file, found) in files {
+            if file == f and names_of(found.copy()).contains(String(name)) { there = true }
+        }
+        if not there {
+            println("FAIL {f}: {name} runs alone, but {f} has no test of that name")
+            failed += 1
+        }
+    }
+    for (file, found) in files {
+        let all = names_of(found.copy())
+        let (least, most) = count_range(found.copy())
+        var alone = List<String>()
+        if not args.release {
+            for (f, name) in ALONE {
+                if file == f { alone.push(String(name)) }
+            }
+        }
+        if alone.is_empty() {
+            // A test with a target may not be in this build.
+            if not run(calx.copy(), file.copy(), args.release, [], least, most) { failed += 1 }
+            continue
+        }
+        // Naming a test the build doesn't have fails the run, so every one named must be there.
+        if least != most { die("run_inline_tests: {file} has a test with a @target, so its others can't be named apart from those in ALONE") }
+        // `calx test` runs every test whose name holds one given, so a name given must pick out
+        // only the tests meant for its run.
+        for a in alone {
+            for n in all {
+                if n != a and (n.contains(a) or a.contains(n)) {
+                    die("run_inline_tests: {a} runs alone, and its name and {n}'s hold one another")
+                }
+            }
+        }
+        var rest = List<String>()
+        for n in all {
+            if not alone.contains(n) { rest.push(n.copy()) }
+        }
+        if not rest.is_empty() {
+            if not run(calx.copy(), file.copy(), false, rest.copy(), rest.len(), rest.len()) { failed += 1 }
+        }
+        // Each must run exactly one test, so a name that's gone or misspelled fails here too.
+        for a in alone {
+            if not run(calx.copy(), file.copy(), false, [a.copy()], 1, 1) { failed += 1 }
+        }
+    }
+    if failed > 0 {
+        println("{failed} inline test run(s) failed")
+        exit(1)
+    }
+}
+
+@test
+fn finds_test_names() {
+    let text = String("@test\nfn alpha() \{\}\n\n@test fn beta() \{\}\n@test\n// note\nfn gamma<T>() \{\}\nfn helper() \{\}\n")
+    assert(names_of(find_tests(text)) == [String("alpha"), String("beta"), String("gamma")])
+}
+
+@test
+fn finds_any_layout_of_a_test() {
+    // Public, indented, a tab after `fn`, a space before the parenthesis, and another annotation
+    // with arguments in between.
+    let text = String("@test pub fn alpha() \{\}\n    @test\n    fn beta() \{\}\n@test\nfn\tgamma() \{\}\n@test fn delta () \{\}\n@test\n@inline(always, \"x y\")\npub fn epsilon() \{\}\n@test(x)\nfn zeta() \{\}\n")
+    assert(names_of(find_tests(text)) == [String("alpha"), String("beta"), String("gamma"), String("delta"), String("epsilon"), String("zeta")])
+}
+
+@test
+fn marks_tests_with_a_target() {
+    // A target before or after `@test`, with its argument attached to its name or apart, in a raw
+    // string or not; and one in a comment, which isn't a target.
+    let text = String(##"
+        @test @target("wasm32") fn wasm_after() {}
+        @target("wasm32")
+        @test
+        pub fn wasm_before() {}
+        @test @target ("native") fn native_apart() {}
+        @test @target(#"wasm32"#) fn raw_target() {}
+        // @target("wasm32")
+        @test fn plain() {}
+        @target("native")@test fn glued() {}
+        "##)
+    let want: List<(String, bool)> = [(String("wasm_after"), true), (String("wasm_before"), true), (String("native_apart"), true), (String("raw_target"), true), (String("plain"), false), (String("glued"), true)]
+    assert(find_tests(text.copy()) == want)
+    assert(count_range(find_tests(text)) == (1usize, 6usize))
+}
+
+@test
+fn skips_tests_in_comments_and_strings() {
+    // A comment, an ordinary string, a single-line raw string, raw block strings whose lines start
+    // at the margin, one closed with text after its delimiter, and a byte literal that looks like
+    // a quote, before real tests; and an annotation on something other than a function.
+    let text = String(###"
+        // @test
+        // fn in_comment() {}
+        /* @test fn in_block_comment() {} */
+        const A: str = "@test fn in_string() {}"
+        const B: str = #"@test fn in_raw() {}"#
+        const C: str = ##"
+        @test
+        fn in_block() {}
+        "##
+        let d = f(#"
+        @test
+        fn in_call() {}
+        "#)
+        const E: u8 = b'"'
+        @test
+        fn real() {}
+        @test
+        const F: u8 = 1
+        fn not_a_test() {}
+        @test
+        pub fn also_real() {}
+        "###)
+    assert(names_of(find_tests(text)) == [String("real"), String("also_real")])
+}
+
+@test
+fn counts_what_ran() {
+    assert(ran_count(String("ok    a\nok    b\n2 passed, 0 failed (0.01 s)\n")) == some(2usize))
+    assert(ran_count(String("FAIL  a: exit status 101\n0 passed, 1 failed (0.01 s)\n")) == some(1usize))
+    assert(ran_count(String("0 passed, 0 failed (0.00 s)\n")) == some(0usize))
+    assert(ran_count(String("error: no such file\n")) == none)
+    // A test can print a line like the tally's.
+    let echoed = String("N passed, M failed\n3 passed, 9 failed\nFAIL  report: exit status 101\n0 passed, 1 failed (0.01 s)\n")
+    assert(ran_count(echoed.copy()) == some(1usize))
+    // A file whose tests are all for another target ran none; another failure isn't that.
+    let none_here = String("calx: src/a.calx has no tests; a test is a function marked `@test`\n")
+    assert(tally(false, String(""), none_here.copy(), String("src/a.calx")) == (true, some(0usize)))
+    assert(tally(false, String(""), none_here, String("src/b.calx")) == (false, none))
+    assert(tally(false, String(""), String("src/a.calx:1:1: error: expected `fn`\n"), String("src/a.calx")) == (false, none))
+    let quoted = String("src/a.calx:2:12: error: `message` isn't defined\n      assert(message == \"calx: src/a.calx has no tests; a test is a function marked `@test`\")\n             ^\n1 error\n")
+    assert(tally(false, String(""), quoted, String("src/a.calx")) == (false, none))
+    let printed = String("`@noisy`, for `Example` at src/a.calx:3, printed:\nlooking at Example\ncalx: src/a.calx has no tests; a test is a function marked `@test`\n")
+    assert(tally(false, String(""), printed.copy(), String("src/a.calx")) == (true, some(0usize)))
+    // A test that ran and failed isn't that, whatever an attribute printed last.
+    assert(tally(false, echoed, printed.copy(), String("src/a.calx")) == (false, some(1usize)))
+    assert(tally(false, String("N passed, M failed\n"), printed, String("src/a.calx")) == (false, none))
+    assert(tally(true, String("2 passed, 0 failed (0.01 s)\n"), String(""), String("src/a.calx")) == (true, some(2usize)))
+}
