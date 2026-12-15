@@ -97,7 +97,7 @@ fn row_for(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> V
 | `rotation` | 2 个 float 的列表 | 偏航角和俯仰角，单位为度。未给出时为 0 和 0。 |
 | `range` | Int | 玩家在水平方向上多少格以内能看到它，从 1 到其类型自身的范围，默认值也是该范围。 |
 | `type` | String | 仅限假实体。实体类型，如 `"zombie"` 或 `"minecraft:block_display"`。创建时必须提供。 |
-| `data` | Int | 仅限假实体。生成数据包中的数据，如下落方块的状态 ID。未给出时为 0。 |
+| `data` | Int | 仅限假实体。生成数据包中的数据，如下落方块的状态 ID，和真实的下落方块一样，按每个客户端对该状态的编号发送给它。未给出时为 0。 |
 | `invisible` | Byte | 仅限假实体。1 表示隐形，否则为 0。 |
 | `pose` | String | 仅限假实体。姿势，用小写名称表示，如 `"crouching"` 或 `"sleeping"`。 |
 | `lines` | 列表 | 仅限全息图。每行是一个字符串或文本组件，最多 256 行。 |
@@ -105,7 +105,7 @@ fn row_for(ctx: RegionCtx, src: Source, x: i32, y: i32, z: i32, state: i32) -> V
 
 任何类型都可以在 `nbt` 中给出 `CustomName`、`CustomNameVisible`、`Silent`、`NoGravity`、`Glowing` 和 `TicksFrozen`。方块、物品或文本展示实体还可以给出展示字段（`transformation`、`billboard`、`brightness`、`view_range`、`shadow_radius`、`shadow_strength`、`width`、`height`、`glow_color_override`、`interpolation_duration`、`start_interpolation`、`teleport_duration`）以及各自的字段：`block_state`；`item` 和 `item_display`；或 `text`、`line_width`、`text_opacity`、`background`、`shadow`、`see_through`、`default_background` 和 `alignment`。交互实体可以给出 `width`、`height` 和 `response`。值按实体自身的加载方式读取，因此无法读取的值保持默认。全息图的文字来自其 `lines`，而不是 `nbt`。
 
-更新时可以给出其中任意字段，其余保持不变。`nbt` 中的值会加到之前给出的值上。新的 `type` 会采用该类型的范围，除非给出了 `range`，并且只保留任何类型都能有的 `nbt` 值。每个玩家在所有插件的对象中最多看到 4096 个假实体。一个对象的字段，连同其各行和所有更新的 `nbt` 值，最多占 256 KiB，并在一次调用的 1048576 个假方块中计为 1 个，每 16 字节再计 1 个。一个插件的假实体和全息图合计最多占 32 MiB，超出的创建或更新返回 `denied`。
+更新时可以给出其中任意字段，其余保持不变。`nbt` 中的值会加到之前给出的值上。新的 `type` 会采用该类型的范围，除非给出了 `range`，并且只保留任何类型都能有的 `nbt` 值。每个玩家在所有插件的对象中最多看到 4096 个假实体。一个对象的字段，连同其各行和所有更新的 `nbt` 值，最多占 256 KiB，其中每个字符串以 Modified UTF-8 计最多 65535 字节，列表和复合标签按热重启保留的形式最多嵌套 512 层，在这种形式中每行位于 4 层之内，`nbt` 的值位于 2 层之内。它们在一次调用的 1048576 个假方块中计为 1 个，每 16 字节再计 1 个。一个插件的假实体和全息图合计最多占 32 MiB，超出的创建或更新返回 `denied`。
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
