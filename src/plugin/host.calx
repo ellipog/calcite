@@ -2465,7 +2465,8 @@ impl HostV1 for CoreHost {
     // The subscribers run before this returns, each lent from the loader as a service's call is
     // (CAL-2085): in this scope, capped by what this call has left, and kept only if it is. Each
     // gets the fields as the ones before it left them; one that fails or is refused changes
-    // nothing.
+    // nothing. With nobody subscribed, the payload, once checked, comes back as it was given, and
+    // nothing but the answer is allocated.
     fn event_fire(mut self, ctx: CtxToken, event: u32, payload: List<u8>, out: mut List<u8>) -> i32 {
         if ctx.in_load() { return STATUS_WRONG_PHASE }
         if payload.len() > MAX_SERVICE_BYTES { return STATUS_BAD_ARGUMENT }
@@ -2473,19 +2474,38 @@ impl HostV1 for CoreHost {
         let (mob, _) = self.mob_phase()
         if mob { return STATUS_DENIED }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        // Whether it may, and exactly the schema's fields, which subscribers read without
+        // checking: the same check whether anyone subscribes or not.
+        let kept = unsafe { services_at(at) }
+        let checked = kept.value.fire_check(event, self.id, payload)
+        unsafe { _ = kept.into_ptr() }
+        if checked != STATUS_OK { return checked }
+        let bound = unsafe { state_at(self.state) }
+        var heard = false
+        if let b = bound.value.bindings {
+            if let r = b.router { heard = not r.subscribers(event).is_empty() }
+        }
+        unsafe { _ = bound.into_ptr() }
+        if not heard {
+            var answer = List<u8>()
+            answer.reserve(payload.len() + 2)
+            answer.push(0)
+            if payload.is_empty() {
+                answer.push(10)
+                answer.push(0)
+            } else {
+                answer.extend(payload)
+            }
+            out = answer
+            return STATUS_OK
+        }
         let defined = self.plugin_event(event) else return STATUS_NOT_FOUND
-        if defined.owner != self.id { return STATUS_DENIED }
         var fields = JavaHashMap<String, Tag>()
         if not payload.is_empty() {
             let ok(Tag.Compound(m)) = component_tag(payload) else return STATUS_BAD_ARGUMENT
             fields = m
         }
-        // Exactly the schema's fields, which subscribers read without checking.
-        if fields.len() != defined.fields.len() { return STATUS_BAD_ARGUMENT }
-        for (name, _) in fields {
-            let known: bool? = defined.mutable(name)
-            if known == none { return STATUS_BAD_ARGUMENT }
-        }
+        // The check passed, so this is never longer than the payload, and reads back.
         var current = match frame_event(fields) {
             ok(bytes) => bytes,
             err(status) => return status,

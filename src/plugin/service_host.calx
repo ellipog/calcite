@@ -12,13 +12,13 @@
 module plugin.service_host
 
 import java.uuid.{Uuid}
-import nbt.tag.{Tag}
+import nbt.tag.{CompoundScan, DEFAULT_QUOTA, Tag}
 import plugin.abi_v1.{
     ABI_VERSION, AbiHandle, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
     DATA_OWNER_WORLD, FEATURES_ALL, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_SERVICE, HANDLE_TASK,
     HANDLE_WORLD, HostV1, Invocation, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL,
     MESSAGE_TARGET_PLAYER, PLUGIN_EVENT_BASE, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT,
-    STATUS_INTERNAL, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, TASK_OWNER_CHUNK,
+    STATUS_DENIED, STATUS_INTERNAL, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, TASK_OWNER_CHUNK,
     TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER,
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape}
@@ -325,6 +325,58 @@ fn event_fields(schema: List<u8>) -> List<EventField>? {
     }
     fields.sort_by(|a, b| a.name.cmp(b.name))
     return some(fields)
+}
+
+// Whether `payload` is a compound in network form holding each of `fields` once and nothing else,
+// so subscribers can read it without checking. Empty, it holds no fields. Read with
+// `CompoundScan`, which builds nothing and fails wherever reading it fails, so the check is the
+// same whether anyone subscribes or not, and what subscribers are handed of it is never longer.
+fn payload_fits(fields: List<EventField>, payload: List<u8>) -> bool {
+    if payload.is_empty() { return fields.is_empty() }
+    var scan = match CompoundScan.open(payload, DEFAULT_QUOTA) {
+        ok(s) => s,
+        err(_) => return false,
+    }
+    // At most 64 fields, one bit each.
+    var seen = 0u64
+    var count = 0usize
+    loop {
+        let entry = match scan.next(payload) {
+            ok(e) => e,
+            err(_) => return false,
+        }
+        let (from, to) = entry else break
+        var found: usize? = none
+        for (k, f) in fields.enumerate() {
+            if written_as(f.name, payload, from, to) { found = some(k) }
+        }
+        let k = found else return false
+        let bit = 1u64 << u64(k)
+        if seen & bit != 0 { return false }
+        seen |= bit
+        count += 1
+    }
+    return count == fields.len()
+}
+
+// Whether `bytes[from..to]` are `name` in Modified UTF-8, as a plugin's SDK writes it. A key in
+// a longer form than it needs isn't.
+fn written_as(name: String, bytes: List<u8>, from: usize, to: usize) -> bool {
+    var at = from
+    for c in name.chars() {
+        let u = u32(c)
+        if u >= 1 and u < 0x80 {
+            if at >= to or bytes[at] != u8.wrap(u) { return false }
+            at += 1
+        } else if u < 0x800 {
+            if to - at < 2 or bytes[at] != u8.wrap(0xC0 | (u >> 6)) or bytes[at + 1] != u8.wrap(0x80 | (u & 0x3F)) { return false }
+            at += 2
+        } else {
+            if to - at < 3 or bytes[at] != u8.wrap(0xE0 | (u >> 12)) or bytes[at + 1] != u8.wrap(0x80 | ((u >> 6) & 0x3F)) or bytes[at + 2] != u8.wrap(0x80 | (u & 0x3F)) { return false }
+            at += 3
+        }
+    }
+    return at == to
 }
 
 // Whether a reload's `fields` keep every field of `old`, each with its type and whether it's
@@ -707,6 +759,17 @@ impl ServiceHost {
         let k = usize(id - PLUGIN_EVENT_BASE)
         if k >= self.events.len() { return none }
         return some(self.events[k].copy())
+    }
+
+    /// Whether plugin `owner` may fire plugin event `id` with `payload`, checked where the event
+    /// is kept, with nothing copied or built: `not_found` where it isn't live, `denied` where it
+    /// isn't `owner`'s, and `bad_argument` unless `payload` holds exactly its fields (CAL-2085).
+    pub fn fire_check(self, id: u32, owner: String, payload: List<u8>) -> i32 {
+        if id < PLUGIN_EVENT_BASE { return STATUS_NOT_FOUND }
+        let k = usize(id - PLUGIN_EVENT_BASE)
+        if k >= self.events.len() or not self.events[k].live { return STATUS_NOT_FOUND }
+        if self.events[k].owner != owner { return STATUS_DENIED }
+        return if payload_fits(self.events[k].fields, payload) { STATUS_OK } else { STATUS_BAD_ARGUMENT }
     }
 
     /// The first event a live reload's new version of plugin `id` defined again with a field

@@ -4,8 +4,9 @@
 /// Handlers run by priority, then in load order, dependencies first; a cancel carries to later
 /// handlers, which can uncancel it; a later handler sees the mutable fields an earlier one
 /// changed, and the firer gets them back, while a read-only field, an `observe` handler and
-/// another plugin's event are refused. A payload without exactly the schema's fields is refused, a
-/// plugin can't subscribe to its own event, and nothing fires during a load. A handler stopped at
+/// another plugin's event are refused. A payload without exactly the schema's fields, with a key
+/// twice or in an overlong form, or with a zero byte in a string is refused whether or not anyone
+/// subscribes, a plugin can't subscribe to its own event, and nothing fires during a load. A handler stopped at
 /// the cap its firer's time leaves it changes nothing, no later handler runs in that fire, as
 /// after a service's `budget_exceeded`, and its next call runs as before, on a fresh instance where
 /// it's WebAssembly. A subscriber that fires its own event counts toward the same chain of
@@ -43,7 +44,7 @@ const ORDER: [str; 8] = ["beacon", "moth", "lamp", "hop1", "hop2", "hop3", "hop4
 // The definer. Its `lit` event has a read-only `mode` and `source` and a mutable `power`; @NOTE@
 // is its `note` field, mutable in the first version, and @ADDED@ a field a later version adds.
 // Its checks part logs what its load was refused, and its tasks fire: 1 `lit` in the mode the
-// input's first byte gives, 2 payloads without the schema's fields, 3 `relay`, which the hops
+// input's first byte gives, 2 good and bad payloads at `lit` and `unheard`, 3 `relay`, which the hops
 // pass along. A player who joins fires `lit` in a region and is told what came of it.
 const BEACON: str = #"
 import calcite.{AbiError, CALL_KIND_TASK, GlobalCtx, LOG_LEVEL_INFO, PRIORITY_NORMAL, RegionCtx}
@@ -57,6 +58,7 @@ pub struct Beacon {
     relay: Relay
     checks: Checks
     joined: Joined
+    unheard: Unheard
 }
 
 @event("lit")
@@ -71,6 +73,13 @@ pub struct Lit {
 pub struct Relay {
     @mutable
     pub n: i32 = 0
+}
+
+// Nobody subscribes to it.
+@event("unheard")
+pub struct Unheard {
+    pub n: i32 = 0
+    pub s: String = ""
 }
 
 // A compound's entries, each `name=value`.
@@ -107,6 +116,40 @@ fn fired(ctx: GlobalCtx, id: u32, payload: List<u8>) -> String {
     }
 }
 
+// `whole` without `drop`, then a `kind` entry with the raw key `key` and `value`.
+fn by_hand(whole: LinkedMap<String, Tag>, drop: str, kind: u8, key: List<u8>, value: List<u8>) -> List<u8> {
+    var kept = whole.copy()
+    _ = kept.remove(String(drop))
+    var out = to_bytes(Tag.Compound(kept))
+    _ = out.pop()
+    out.push(kind)
+    out.push(0)
+    out.push(u8.wrap(key.len()))
+    out.extend(key)
+    out.extend(value)
+    out.push(0)
+    return out
+}
+
+// What firing `id` answers for `whole`, then for a field the schema hasn't, `number` missing,
+// `number` twice, `number`'s key written as `long`, an overlong form, and a zero byte in `text`.
+fn cases(ctx: GlobalCtx, id: u32, whole: LinkedMap<String, Tag>, number: str, long: List<u8>, text: str) -> List<String> {
+    var extra = whole.copy()
+    extra.insert(String("extra"), Tag.Int(1))
+    var short = whole.copy()
+    _ = short.remove(String(number))
+    let one: List<u8> = [0u8, 0, 0, 1]
+    let zero: List<u8> = [0u8, 2, 0x61, 0]
+    return [
+        fired(ctx, id, to_bytes(Tag.Compound(whole.copy()))),
+        fired(ctx, id, to_bytes(Tag.Compound(extra))),
+        fired(ctx, id, to_bytes(Tag.Compound(short))),
+        fired(ctx, id, by_hand(whole.copy(), "", 3, number.to_bytes(), one.copy())),
+        fired(ctx, id, by_hand(whole.copy(), number, 3, long, one)),
+        fired(ctx, id, by_hand(whole, text, 8, text.to_bytes(), zero)),
+    ]
+}
+
 pub struct Checks {}
 
 impl Part for Checks {
@@ -138,20 +181,22 @@ impl Part for Checks {
             let got = lit.fire(ctx)!
             ctx.log(LOG_LEVEL_INFO, "fired {got.cancelled} {show(got.event.to_nbt())}")!
         } else if target == 2 {
-            // A field the schema hasn't, one missing, no compound, and an event nobody defined.
-            let id = u32.wrap(registered_target(token, String("calcite:event:lit"))!)
-            let Tag.Compound(whole) = Lit().to_nbt() else return some(-1)
-            var extra = whole.copy()
-            extra.insert(String("extra"), Tag.Int(1))
-            var short = whole.copy()
-            _ = short.remove(String("power"))
-            let answers = [
-                fired(ctx, id, to_bytes(Tag.Compound(extra))),
-                fired(ctx, id, to_bytes(Tag.Compound(short))),
-                fired(ctx, id, to_bytes(Tag.Int(3))),
-                fired(ctx, id + 1000, to_bytes(Tag.Compound(whole))),
-            ]
-            ctx.log(LOG_LEVEL_INFO, "payloads {answers.join(" ")}")!
+            // Each event's cases, `lit` with subscribers and `unheard` without, then no compound
+            // and an event nobody defined.
+            let lit = u32.wrap(registered_target(token, String("calcite:event:lit"))!)
+            let unheard = u32.wrap(registered_target(token, String("calcite:event:unheard"))!)
+            let from_task = Lit { mode: 0, source: String("task"), power: 1 }
+            let Tag.Compound(control) = from_task.to_nbt() else return some(-1)
+            let Tag.Compound(blank) = Unheard().to_nbt() else return some(-1)
+            // `power` and `n` with their last letter in two bytes.
+            let long_power: List<u8> = [0x70u8, 0x6f, 0x77, 0x65, 0xc1, 0xb2]
+            let long_n: List<u8> = [0xc1u8, 0xae]
+            var lits = cases(ctx, lit, control.copy(), "power", long_power, "source")
+            lits.push(fired(ctx, lit, to_bytes(Tag.Int(3))))
+            lits.push(fired(ctx, lit + 1000, to_bytes(Tag.Compound(control))))
+            let unheards = cases(ctx, unheard, blank, "n", long_n, "s")
+            ctx.log(LOG_LEVEL_INFO, "lit payloads {lits.join(" ")}")!
+            ctx.log(LOG_LEVEL_INFO, "unheard payloads {unheards.join(" ")}")!
         } else {
             let relay = Relay { n: 0 }
             let got = relay.fire(ctx)!
@@ -689,7 +734,14 @@ fn checks(run: String) {
     ], "a stopped handler", runtimes, mut fails)
     // Its next call runs as before, on a fresh instance where it's WebAssembly.
     same(task(mut host, "beacon", 1, [0]), mode_zero(""), "after a stopped handler", runtimes, mut fails)
-    same(task(mut host, "beacon", 2, []), ["beacon: payloads bad_argument bad_argument bad_argument not_found"], "payloads", runtimes, mut fails)
+    // The same payloads are refused whether anyone subscribes or not; the whole `lit` one is
+    // heard as mode 0 is.
+    var payloads: List<String> = [
+        "beacon: lit payloads ok bad_argument bad_argument bad_argument bad_argument bad_argument bad_argument not_found",
+        "beacon: unheard payloads ok bad_argument bad_argument bad_argument bad_argument bad_argument",
+    ]
+    payloads.extend(mode_zero("")[1..].copy())
+    same(task(mut host, "beacon", 2, []), payloads, "payloads", runtimes, mut fails)
     same(task(mut host, "moth", 1, []), ["moth: fired beacon's denied"], "another's event", runtimes, mut fails)
     // Four calls deep the fourth hop fires, and the fifth isn't run; fired from the fourth, it is.
     same(task(mut host, "beacon", 3, []), [
@@ -737,10 +789,12 @@ fn record(run: String) {
     _ = rig.join("Alex")
     _ = rig.join("Bea")
     rig.tick()
+    // A plugin's log lines stay in the host's notices until the server's own loop logs them,
+    // which the rig doesn't run.
     var told = List<String>()
-    for e in rig.server.take_logs() {
-        for name in ["Alex", "Bea"] {
-            if e.message.contains("{name}: ") and e.message.contains(" mode=3 ") { told.push(e.message.copy()) }
+    if let d = mut rig.server.driver {
+        for line in heard(mut d.host) {
+            if line.contains(" mode=3 ") { told.push(line.copy()) }
         }
     }
     for name in ["Alex", "Bea"] {
