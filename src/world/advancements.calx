@@ -22,7 +22,7 @@ module world.advancements
 
 import java.object_set.{StringOpenHashSet}
 import json.tree.{Json, Member}
-import nbt.tag.{Accounter, Tag, read_any}
+import nbt.tag.{Accounter, Tag, read_any, read_unnamed}
 import protocol.wire.{DecodeError, Reader, Wire, Writer}
 import registry.registries.{Registries}
 import registry.validation.{check_advancements}
@@ -47,13 +47,40 @@ pub struct DisplayInfo {
     pub hidden: bool = false
 }
 
-/// A criterion, by its name: its trigger, a whole ID, and its trigger's conditions, as their codec
-/// wrote them, an empty compound where there are none.
+/// A criterion, by its name: its trigger, a whole ID, and its trigger's conditions stored as
+/// compact unnamed binary NBT bytes (empty slice for an empty compound), decoded on demand so
+/// ~27k tiny `JavaHashMap`s aren't kept resident in memory.
 pub struct Criterion {
     pub name: String
     pub trigger: String
-    pub conditions: Tag
-    pub shared_conditions: Shared<Tag>? = none
+    pub conditions_nbt: Shared<List<u8>>
+}
+
+pub fn encode_conditions_nbt(tag: Tag) -> List<u8> {
+    match tag {
+        Tag.End => return List<u8>(),
+        Tag.Compound(m) => {
+            if m.is_empty() {
+                return List<u8>()
+            }
+        },
+        _ => {},
+    }
+    var out = List<u8>()
+    tag.write_unnamed(mut out)
+    return out
+}
+
+pub fn decode_conditions_nbt(bytes: List<u8>) -> Tag {
+    if bytes.is_empty() {
+        return Tag.Compound(JavaHashMap<String, Tag>())
+    }
+    var at = 0usize
+    var acc = Accounter.unlimited()
+    return match read_unnamed(bytes, mut at, mut acc) {
+        ok(t) => t,
+        err(_) => Tag.Compound(JavaHashMap<String, Tag>()),
+    }
 }
 
 /// What an advancement gives once it's done, `AdvancementRewards`: experience, the loot of its
@@ -111,11 +138,11 @@ impl Advancement {
         a.rewards.function = text(field(rewards, "function"))
         match field(value, "criteria") {
             Tag.Compound(criteria) => {
+                let empty_cond = Shared(List<u8>())
                 for (name, c) in criteria {
-                    let conditions = field(c, "conditions")
-                    let given = if conditions == Tag.End { Tag.Compound(JavaHashMap<String, Tag>()) } else { conditions }
-                    let shared = some(Shared(given.copy()))
-                    a.criteria.push(Criterion { name: name.copy(), trigger: text(field(c, "trigger")) ?? String(), conditions: given, shared_conditions: shared })
+                    let encoded = encode_conditions_nbt(field(c, "conditions"))
+                    let shared = if encoded.is_empty() { empty_cond.copy() } else { Shared(encoded) }
+                    a.criteria.push(Criterion { name: name.copy(), trigger: text(field(c, "trigger")) ?? String(), conditions_nbt: shared })
                 }
             },
             _ => {},
@@ -160,7 +187,7 @@ pub struct Advancements {
     pub x: List<f32> = List<f32>()
     pub y: List<f32> = List<f32>()
     // Prebuilt listener table for a fresh player with no progress, shared Copy-on-Write.
-    default_listeners: Shared<JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<Tag>>>>>? = none
+    default_listeners: Shared<JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<List<u8>>>>>>? = none
     default_done: List<bool> = List<bool>()
 }
 
@@ -969,15 +996,12 @@ pub struct Awarded {
     pub finished: bool = false
 }
 
-fn criterion_shared_conditions(c: Criterion) -> Shared<Tag> {
-    if let s = c.shared_conditions {
-        return s.copy()
-    }
-    return Shared(c.conditions.copy())
+fn criterion_conditions_nbt(c: Criterion) -> Shared<List<u8>> {
+    return c.conditions_nbt.copy()
 }
 
-fn build_default_listeners(a: Advancements) -> Shared<JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<Tag>>>>> {
-    var by_trigger = JavaHashMap<String, JavaHashMap<Listener, Shared<Tag>>>()
+fn build_default_listeners(a: Advancements) -> Shared<JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<List<u8>>>>>> {
+    var by_trigger = JavaHashMap<String, JavaHashMap<Listener, Shared<List<u8>>>>()
     for i in 0..a.all.len() {
         var p = Progress()
         p.update(a.all[i])
@@ -988,13 +1012,13 @@ fn build_default_listeners(a: Advancements) -> Shared<JavaHashMap<String, Shared
         for c in a.all[i].criteria {
             if p.criteria.contains(c.name) and not p.has(c.name) {
                 let key = Listener { at: i, id: adv_id.copy(), criterion: c.name.copy() }
-                var map = by_trigger.remove(c.trigger) ?? JavaHashMap<Listener, Shared<Tag>>()
-                map.insert(key, criterion_shared_conditions(c))
+                var map = by_trigger.remove(c.trigger) ?? JavaHashMap<Listener, Shared<List<u8>>>()
+                map.insert(key, criterion_conditions_nbt(c))
                 by_trigger.insert(c.trigger.copy(), map)
             }
         }
     }
-    var shared_outer = JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<Tag>>>>()
+    var shared_outer = JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<List<u8>>>>>()
     for (trigger, map) in by_trigger {
         shared_outer.insert(trigger.copy(), Shared(map.copy()))
     }
@@ -1008,7 +1032,7 @@ fn build_default_listeners(a: Advancements) -> Shared<JavaHashMap<String, Shared
 pub struct PlayerAdvancements {
     /// The tab last opened, `lastSelectedTab`, by its root's ID (CAL-446).
     pub last_tab: String? = none
-    progress: List<Progress?> = List<Progress?>()
+    progress: List<Box<Progress>?> = List<Box<Progress>?>()
     /// The order each was started in, `progress`' `LinkedHashMap`'s.
     started: List<usize> = List<usize>()
     /// Order of advancements loaded from the player's save file, when `all_started` is true.
@@ -1018,7 +1042,7 @@ pub struct PlayerAdvancements {
     changed: JavaHashSet<Identifier> = JavaHashSet<Identifier>()
     roots: JavaHashSet<Identifier> = JavaHashSet<Identifier>()
     first: bool = true
-    listeners: Shared<JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<Tag>>>>>? = none
+    listeners: Shared<JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<List<u8>>>>>>? = none
     using_default: bool = false
     muted: JavaHashSet<Listener> = JavaHashSet<Listener>()
 }
@@ -1087,7 +1111,7 @@ impl PlayerAdvancements {
                         }
                         var started = p.copy()
                         started.update(a.all[at])
-                        out.progress[at] = some(started)
+                        out.progress[at] = some(Box(started))
                         out.started.push(at)
                         out.loaded_order.push(at)
                         out.changed.insert(identifier(a.all[at].id))
@@ -1107,10 +1131,10 @@ impl PlayerAdvancements {
                 return out
             }
         }
-        var by_trigger = JavaHashMap<String, JavaHashMap<Listener, Shared<Tag>>>()
+        var by_trigger = JavaHashMap<String, JavaHashMap<Listener, Shared<List<u8>>>>()
         for i in 0..a.all.len() {
             out.start(a, i)
-            let p = out.progress[i].copy() ?? Progress()
+            let p = if let b = out.progress[i] { b.value.copy() } else { Progress() }
             if p.is_done(a.all[i]) {
                 continue
             }
@@ -1118,13 +1142,13 @@ impl PlayerAdvancements {
             for c in a.all[i].criteria {
                 if p.criteria.contains(c.name) and not p.has(c.name) {
                     let key = Listener { at: i, id: adv_id.copy(), criterion: c.name.copy() }
-                    var map = by_trigger.remove(c.trigger) ?? JavaHashMap<Listener, Shared<Tag>>()
-                    map.insert(key, criterion_shared_conditions(c))
+                    var map = by_trigger.remove(c.trigger) ?? JavaHashMap<Listener, Shared<List<u8>>>()
+                    map.insert(key, criterion_conditions_nbt(c))
                     by_trigger.insert(c.trigger.copy(), map)
                 }
             }
         }
-        var shared_outer = JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<Tag>>>>()
+        var shared_outer = JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<List<u8>>>>>()
         for (trigger, map) in by_trigger {
             shared_outer.insert(trigger.copy(), Shared(map.copy()))
         }
@@ -1139,30 +1163,30 @@ impl PlayerAdvancements {
         var out = List<Member>()
         if not self.all_started {
             for i in self.started {
-                let p = self.progress[i] else continue
-                if p.has_progress() {
-                    out.push(Member { key: a.all[i].id.copy(), value: p.to_json(a.all[i], offsets) })
+                let b = self.progress[i] else continue
+                if b.value.has_progress() {
+                    out.push(Member { key: a.all[i].id.copy(), value: b.value.to_json(a.all[i], offsets) })
                 }
             }
             return out
         }
         var emitted = Map<usize, bool>()
         for i in self.loaded_order {
-            let p = self.progress[i] else continue
-            if p.has_progress() {
+            let b = self.progress[i] else continue
+            if b.value.has_progress() {
                 emitted.insert(i, true)
-                out.push(Member { key: a.all[i].id.copy(), value: p.to_json(a.all[i], offsets) })
+                out.push(Member { key: a.all[i].id.copy(), value: b.value.to_json(a.all[i], offsets) })
             }
         }
         for i in 0..self.progress.len() {
-            let p = self.progress[i] else continue
-            if not p.has_progress() {
+            let b = self.progress[i] else continue
+            if not b.value.has_progress() {
                 continue
             }
             if not emitted.is_empty() and emitted.contains(i) {
                 continue
             }
-            out.push(Member { key: a.all[i].id.copy(), value: p.to_json(a.all[i], offsets) })
+            out.push(Member { key: a.all[i].id.copy(), value: b.value.to_json(a.all[i], offsets) })
         }
         return out
     }
@@ -1174,7 +1198,7 @@ impl PlayerAdvancements {
         }
         var p = Progress()
         p.update(a.all[i])
-        self.progress[i] = some(p)
+        self.progress[i] = some(Box(p))
         self.started.push(i)
     }
 
@@ -1184,8 +1208,8 @@ impl PlayerAdvancements {
             return a.is_default_done(i)
         }
         self.start(a, i)
-        let p = self.progress[i] else return false
-        return p.is_done(a.all[i])
+        let b = self.progress[i] else return false
+        return b.value.is_done(a.all[i])
     }
     /// The criteria of the advancement `i` not yet obtained, `getRemainingCriteria`, or obtained,
     /// `getCompletedCriteria`, where `obtained`, in its progress' order, its progress started
@@ -1193,8 +1217,8 @@ impl PlayerAdvancements {
     pub fn criteria_where(mut self, a: Advancements, i: usize, obtained: bool) -> List<String> {
         self.start(a, i)
         var out = List<String>()
-        let p = self.progress[i] else return out
-        for (name, at) in p.criteria {
+        let b = self.progress[i] else return out
+        for (name, at) in b.value.criteria {
             if (at != none) == obtained {
                 out.push(name.copy())
             }
@@ -1206,23 +1230,23 @@ impl PlayerAdvancements {
     /// started where it wasn't (CAL-165).
     pub fn started_any(mut self, a: Advancements, i: usize) -> bool {
         self.start(a, i)
-        let p = self.progress[i] else return false
-        return p.has_progress()
+        let b = self.progress[i] else return false
+        return b.value.has_progress()
     }
 
     /// Whether the advancement `i` is done, `getOrStartProgress`'s `isDone`, without starting it,
     /// as one not started has nothing done (CAL-165).
     pub fn done_now(self, a: Advancements, i: usize) -> bool {
-        let p = self.progress[i] else return false
-        return p.is_done(a.all[i])
+        let b = self.progress[i] else return false
+        return b.value.is_done(a.all[i])
     }
 
     /// Whether the advancement `i`'s criterion `name` is obtained, `getCriterion`'s `isDone`,
     /// without starting it, or `none` where it has no such criterion (CAL-165).
     pub fn criterion_done(self, a: Advancements, i: usize, name: String) -> bool? {
-        if let p = self.progress[i] {
-            if p.criteria.contains(name) {
-                return some(p.has(name))
+        if let b = self.progress[i] {
+            if b.value.criteria.contains(name) {
+                return some(b.value.has(name))
             }
             return none
         }
@@ -1236,7 +1260,7 @@ impl PlayerAdvancements {
     // it isn't done.
     fn register(mut self, a: Advancements, i: usize) {
         self.start(a, i)
-        let p = self.progress[i].copy() ?? Progress()
+        let p = if let b = self.progress[i] { b.value.copy() } else { Progress() }
         if p.is_done(a.all[i]) {
             return
         }
@@ -1251,7 +1275,7 @@ impl PlayerAdvancements {
     // it's done, no longer listened for.
     fn unregister(mut self, a: Advancements, i: usize) {
         self.start(a, i)
-        let p = self.progress[i].copy() ?? Progress()
+        let p = if let b = self.progress[i] { b.value.copy() } else { Progress() }
         let done = p.is_done(a.all[i])
         for c in a.all[i].criteria {
             if p.criteria.contains(c.name) and (p.has(c.name) or done) {
@@ -1272,7 +1296,7 @@ impl PlayerAdvancements {
             self.muted = JavaHashSet<Listener>()
             return
         }
-        var outer = JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<Tag>>>>()
+        var outer = JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<List<u8>>>>>()
         for (trigger, shared_map) in cur.value {
             var any_muted = false
             for (k, _) in shared_map.value {
@@ -1305,14 +1329,14 @@ impl PlayerAdvancements {
         var outer = if let cur = self.listeners {
             cur.value.copy()
         } else {
-            JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<Tag>>>>()
+            JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<List<u8>>>>>()
         }
         var map = if let existing = outer.remove(c.trigger) {
             existing.value.copy()
         } else {
-            JavaHashMap<Listener, Shared<Tag>>()
+            JavaHashMap<Listener, Shared<List<u8>>>()
         }
-        map.insert(key, criterion_shared_conditions(c))
+        map.insert(key, criterion_conditions_nbt(c))
         outer.insert(c.trigger.copy(), Shared(map))
         self.listeners = some(Shared(outer))
     }
@@ -1362,13 +1386,13 @@ impl PlayerAdvancements {
             if has_muted and self.muted.contains(k) {
                 continue
             }
-            out.push((k.copy(), v.value.copy()))
+            out.push((k.copy(), decode_conditions_nbt(v.value)))
         }
         return out
     }
 
-    /// Zero-copy variant of `listening`: returns `Shared<Tag>` handles instead of deep-copying
-    /// each criterion's conditions compound.
+    /// Zero-copy variant of `listening`: decodes each criterion's compact NBT conditions into a
+    /// `Shared<Tag>` handle (sharing one empty compound for empty conditions).
     pub fn listening_shared(self, trigger: String) -> List<(Listener, Shared<Tag>)> {
         var out = List<(Listener, Shared<Tag>)>()
         let cur = self.listeners else return out
@@ -1376,12 +1400,14 @@ impl PlayerAdvancements {
             return out
         }
         let has_muted = not self.muted.is_empty()
+        let empty = Shared(Tag.Compound(JavaHashMap<String, Tag>()))
         out.reserve(cur.value[trigger].value.len())
         for (k, v) in cur.value[trigger].value {
             if has_muted and self.muted.contains(k) {
                 continue
             }
-            out.push((k.copy(), v.copy()))
+            let tag = if v.value.is_empty() { empty.copy() } else { Shared(decode_conditions_nbt(v.value)) }
+            out.push((k.copy(), tag))
         }
         return out
     }
@@ -1401,8 +1427,9 @@ impl PlayerAdvancements {
             if has_muted and self.muted.contains(k) {
                 continue
             }
-            if keep(v.value, arg) {
-                out.push((k.copy(), v.value.copy()))
+            let tag = decode_conditions_nbt(v.value)
+            if keep(tag, arg) {
+                out.push((k.copy(), tag))
             }
         }
         return out
@@ -1414,11 +1441,11 @@ impl PlayerAdvancements {
     pub fn award(mut self, a: Advancements, i: usize, criterion: String, now: i64) -> Awarded {
         var out = Awarded()
         self.start(a, i)
-        var p = self.progress[i].take() ?? Progress()
+        var p = if let b = self.progress[i].take() { b.value.copy() } else { Progress() }
         let was_done = p.is_done(a.all[i])
         let granted = p.grant(criterion, now)
         let done = p.is_done(a.all[i])
-        self.progress[i] = some(p)
+        self.progress[i] = some(Box(p))
         if granted {
             self.unregister(a, i)
             self.changed.insert(identifier(a.all[i].id))
@@ -1435,11 +1462,11 @@ impl PlayerAdvancements {
     /// listened for again, and its tree's showing looked at again once it's no longer done.
     pub fn revoke(mut self, a: Advancements, i: usize, criterion: String) -> bool {
         self.start(a, i)
-        var p = self.progress[i].take() ?? Progress()
+        var p = if let b = self.progress[i].take() { b.value.copy() } else { Progress() }
         let was_done = p.is_done(a.all[i])
         let revoked = p.revoke(criterion)
         let done = p.is_done(a.all[i])
-        self.progress[i] = some(p)
+        self.progress[i] = some(Box(p))
         if revoked {
             self.register(a, i)
             self.changed.insert(identifier(a.all[i].id))
@@ -1503,8 +1530,8 @@ impl PlayerAdvancements {
                 }
                 var progress_of = List<(usize, Progress)>()
                 for (_, at) in progress {
-                    let prog = if let p = self.progress[at] {
-                        p.copy()
+                    let prog = if let b = self.progress[at] {
+                        b.value.copy()
                     } else if self.all_started {
                         var ep = Progress()
                         ep.update(a.all[at])
