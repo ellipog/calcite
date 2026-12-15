@@ -42,7 +42,9 @@ import std.pool.{set_workers}
 import std.process.{Command, current_exe}
 import std.time.{Instant}
 import storage.region.{RegionFile}
-import test.support.hostile.{Client, Rig, answer, chunks_received, load_vanilla_data, open_server, packet, stopped}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Client, Rig, answer, chunks_received, leave_heard, load_vanilla_data, open_server, packet, stopped}
+import storage.world.{WorldFolder}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes}
 import world.biome_palette.{BIOME_ENTRIES}
 import world.pos.{ChunkPos}
@@ -52,7 +54,7 @@ const MIN_Y: i32 = -64
 const STONE: u32 = 1
 
 const MIRAGE: str = #"
-import calcite.{AbiError, FEATURE_VIRTUAL, PROTOCOL_STATE_PLAY, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
+import calcite.{AbiError, FEATURE_VIRTUAL, PROTOCOL_STATE_PLAY, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_DIALOG, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VirtualObject}
 import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text, to_bytes}
 import std.nbt.{Tag}
@@ -72,6 +74,35 @@ pub struct Mirage {
     retype: Retype
     destroy: Destroy
     clash: Clash
+    hud: Hud
+}
+
+fn hud_for(ctx: RegionCtx, src: Source, kind: String, label: String) -> String ! AbiError {
+    let p = src.player() else fail AbiError { code: -1 }
+    var m = LinkedMap<String, Tag>()
+    if kind == "tab" {
+        m.insert(String("label"), Tag.String(label.copy()))
+    } else {
+        m.insert(String("title"), Tag.String(label.copy()))
+        if kind == "team" {
+            m.insert(String("mode"), Tag.String(String("team")))
+            m.insert(String("members"), Tag.List([Tag.String(String("Steve"))]))
+        } else if kind == "sidebar" {
+            m.insert(String("lines"), Tag.List([Tag.String(label.copy())]))
+        }
+    }
+    let k = if kind == "boss" { VIRTUAL_KIND_BOSS_BAR } else if kind == "tab" { VIRTUAL_KIND_TAB_LIST } else { VIRTUAL_KIND_SCOREBOARD }
+    let o = try ctx.virtual_create(k, spec_of(m))
+    try ctx.virtual_show(o, p)
+    return "made {o.raw}"
+}
+
+@command("vhud")
+pub fn hud(ctx: RegionCtx, src: Source, kind: String, label: String) -> Text {
+    return match hud_for(ctx, src, kind, label) {
+        ok(s) => Text.plain(s),
+        err(e) => Text.plain("error {e.code}"),
+    }
 }
 
 fn spec_of(m: LinkedMap<String, Tag>) -> List<u8> {
@@ -229,7 +260,7 @@ fn code(ctx: RegionCtx, kind: u32, spec: List<u8>) -> i32 {
 fn probed(ctx: RegionCtx, src: Source) -> String ! AbiError {
     let p = src.player() else fail AbiError { code: -1 }
     if not (try ctx.has_feature(FEATURE_VIRTUAL)) { return String("no feature") }
-    let unbuilt = code(ctx, 3u32, row(0, 0, 0, 1, 1))
+    let unbuilt = code(ctx, VIRTUAL_KIND_DIALOG, row(0, 0, 0, 1, 1))
     if unbuilt != STATUS_UNSUPPORTED { return "unbuilt {unbuilt}" }
     let garbled = code(ctx, VIRTUAL_KIND_FAKE_BLOCK, [1, 2, 3])
     if garbled != STATUS_BAD_LAYOUT { return "garbled {garbled}" }
@@ -757,6 +788,98 @@ fn exercise(dir: String, runtime: String) {
     stopped(mut rig)
 }
 
+fn hud_packets(rig: Rig, at: usize, since: usize, label: String) -> List<String> {
+    let packets = rig.clients[at].play_bytes.copy()!
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var out = List<String>()
+    for i in since..packets.len() {
+        let (id, body) = packets[i]
+        let needle = label.to_bytes()
+        if body.len() < needle.len() { continue }
+        for offset in 0..(body.len() - needle.len() + 1) {
+            if body[offset..offset + needle.len()].copy() == needle {
+                out.push(names[usize.wrap(id)].copy())
+                break
+            }
+        }
+    }
+    return out
+}
+
+fn saved_board(rig: mut Rig, path: String) -> List<u8> {
+    rig.console(String("save-all flush"))
+    rig.tick_n(3)
+    rig.settle()
+    return read(path)!
+}
+
+fn hud_views(dir: String, runtime: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    let wasm = runtime == "wasm"
+    if wasm and not wasmtime() { return }
+    var rig = started(dir.copy(), "hud-world-{runtime}-{workers}", wasm)
+    check(rig.server.driver.value!.host.plugins[0].runtime == runtime, "mirage isn't on {runtime}")
+    let steve = joined(mut rig, "Steve")
+    let alex = joined(mut rig, "Alex")
+    var logs = List<Entry>()
+    let wf = WorldFolder.open(dir, "hud-{runtime}-{workers}", mut logs)!
+    rig.server.open_saving(PlayerFiles.open(wf), wf.path.copy())
+    let path = "{wf.path}/data/minecraft/scoreboard.dat"
+    for command in ["scoreboard objectives add real dummy", "scoreboard objectives setdisplay sidebar real", "scoreboard players set Steve real 7", "team add realteam", "team join realteam Steve"] {
+        rig.console(String(command))
+    }
+    rig.tick_n(3)
+    rig.settle()
+    let baseline = saved_board(mut rig, path.copy())
+    let (a, b) = (mark(rig, steve), mark(rig, alex))
+    var handles = List<String>()
+    for kind in ["boss", "sidebar", "team", "tab"] {
+        handles.push(made(mut rig, steve, "mirage:vhud {kind} OnlySteve"))
+        _ = made(mut rig, alex, "mirage:vhud {kind} OnlyAlex")
+    }
+    let expected: List<String> = ["boss_event", "set_objective", "set_score", "set_player_team", "player_info_update"]
+    check(hud_packets(rig, steve, a, String("OnlySteve")) == expected, "Steve's HUD packets are incomplete")
+    check(hud_packets(rig, alex, b, String("OnlyAlex")) == expected, "Alex's HUD packets are incomplete")
+    check(hud_packets(rig, steve, a, String("OnlyAlex")).is_empty() and hud_packets(rig, alex, b, String("OnlySteve")).is_empty(), "a HUD reached the wrong client")
+    check(saved_board(mut rig, path.copy()) == baseline, "showing HUDs changed the saved scoreboard")
+    _ = leave_heard(mut rig, alex, steve)
+    let rejoined = joined(mut rig, "Steve")
+    check(hud_packets(rig, rejoined, 0, String("OnlySteve")).is_empty(), "quitting left Steve's virtual HUD")
+    for h in handles {
+        done(mut rig, rejoined, "mirage:vshow {h}")
+    }
+    check(hud_packets(rig, rejoined, 0, String("OnlySteve")) == expected, "Steve's HUD could not be shown anew after quitting")
+    let (r, s) = (mark(rig, rejoined), mark(rig, alex))
+    waited_reload(mut rig)
+    for (at, since) in [(rejoined, r), (alex, s)] {
+        let got = names_of(ids_since(rig, at, since))
+        for name in ["boss_event", "set_objective", "set_display_objective", "set_player_team", "player_info_remove"] {
+            check(got.contains(name), "reload didn't send {name} to client {at}")
+        }
+    }
+    check(saved_board(mut rig, path) == baseline, "quitting and reloading changed the saved scoreboard")
+    if let capture = variable("CALCITE_VIRTUAL_HUD_CAPTURE") {
+        var out = Writer.new()
+        let names = packet_names(State.Play, Bound.Clientbound)
+        let hud_names: List<String> = ["boss_event", "set_objective", "set_score", "reset_score", "set_display_objective", "set_player_team", "player_info_update", "player_info_remove"]
+        for at in [steve, alex, rejoined] {
+            for (id, body) in rig.clients[at].play_bytes.copy()! {
+                if not hud_names.contains(names[usize.wrap(id)].copy()) { continue }
+                var wire = Writer.new()
+                wire.varint(id)
+                wire.raw(body)
+                let bytes = wire.into_bytes()
+                out.u8(4)
+                out.i32(i32.wrap(bytes.len()))
+                out.raw(bytes)
+            }
+        }
+        write(capture, out.into_bytes())!
+    }
+    stopped(mut rig)
+}
+
 // A hot restart's old server: Steve is shown a block at 3 -60 3 and one at 5 -60 3, each its own
 // object, and a fake zombie at 4 -60 5, then the server freezes and writes what it hands on, the
 // first object's handle, and the zombie's handle and network ID.
@@ -886,7 +1009,9 @@ pub fn main() {
             some(step) => {
                 if step == "freeze" { froze(dir, runtime) } else { resumed(dir, runtime, step == "reconfigured") }
             },
-            none => exercise(dir, runtime),
+            none => {
+                if variable("CALCITE_VIRTUAL_HUD") != none { hud_views(dir, runtime) } else { exercise(dir, runtime) }
+            },
         }
         return
     }
@@ -916,6 +1041,9 @@ pub fn main() {
             check(child.status.success(), "{runtime} on {workers} workers: {child.text()}{child.error_text()}")
             print(child.text())
             println("{runtime} on {workers} workers ok")
+            let hud = Command.new(current_exe()).arg("plugin_virtual").env("CALCITE_VIRTUAL_DIR", dir.copy()).env("CALCITE_VIRTUAL_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").env("CALCITE_VIRTUAL_HUD", "1").output()!
+            check(hud.status.success(), "{runtime} HUD on {workers} workers: {hud.text()}{hud.error_text()}")
+            println("{runtime} HUD on {workers} workers ok")
             // Net.pair, which stands in for the sockets a restart hands on, is Unix-only.
             if os() == "windows" { continue }
             for step in ["freeze", "kept", "reconfigured"] {
