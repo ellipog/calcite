@@ -47,6 +47,7 @@ pub fn column(center: ChunkPos, view: i32, x: i32) -> (i32, i32) {
 /// them: by `x`, then `z`, in the square one wider than the view.
 pub fn in_view_all(center: ChunkPos, view: i32) -> List<ChunkPos> {
     var out = List<ChunkPos>()
+    out.reserve(in_view_count(view))
     for x in center.x - view - 1..center.x + view + 2 {
         let (lo, hi) = column(center, view, x)
         for z in lo..hi + 1 {
@@ -479,13 +480,20 @@ impl ChunkSender {
         let meet = old_view >= 0 and old.x - old_view - 1 <= center.x + view + 1 and old.x + old_view + 1 >= center.x - view - 1 and old.z - old_view - 1 <= center.z + view + 1 and old.z + old_view + 1 >= center.z - view - 1
         if not meet {
             if old_view >= 0 {
-                for c in in_view_all(old, old_view) {
-                    self.leave(c)
+                for x in old.x - old_view - 1..old.x + old_view + 2 {
+                    let (lo, hi) = column(old, old_view, x)
+                    for z in lo..hi + 1 {
+                        self.leave(ChunkPos { x: x, z: z })
+                    }
                 }
             }
-            for c in in_view_all(center, view) {
-                if chunks.ready(c) {
-                    self.enter(c)
+            for x in center.x - view - 1..center.x + view + 2 {
+                let (lo, hi) = column(center, view, x)
+                for z in lo..hi + 1 {
+                    let c = ChunkPos { x: x, z: z }
+                    if chunks.ready(c) {
+                        self.enter(c)
+                    }
                 }
             }
             return
@@ -750,26 +758,36 @@ impl ChunkSender {
     // still has ready goes, and stops waiting, and one it hasn't waits on, `getChunkToSend` null.
     fn next_pending<C: Chunks>(mut self, chunks: mut C, at: ChunkPos) -> List<ChunkPos> {
         var out = List<ChunkPos>()
-        if self.batch_quota < 1.0 or self.pending.len() == 0 {
+        let plen = self.pending.len()
+        if self.batch_quota < 1.0 or plen == 0 {
             return out
         }
         let n = usize.wrap(i32.saturate(f64(self.batch_quota).floor()))
         var ranked = List<(i32, i64)>()
+        ranked.reserve(plen)
         for k in self.pending.stream() {
             let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
             ranked.push((pos.distance_squared(at), k))
         }
         let picked = if ranked.len() > n { least(ranked, n) } else { by_rank(ranked) }
+        out.reserve(picked.len())
+        let center = self.center()
         for (_, k) in picked {
             let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
-            if not self.waiting(pos) {
+            if self.count == 0 or self.width == 0 or not in_view(center, self.view, pos.x, pos.z) {
+                _ = self.pending.remove(k)
+                continue
+            }
+            let place = self.place(pos)
+            let word = place >> 6
+            let bit = 1u64 << (place & 63usize)
+            if (self.sent[word] & bit) != 0 {
                 _ = self.pending.remove(k)
                 continue
             }
             match chunks.next(pos, true) {
                 Next.Send => {
-                    let place = self.place(pos)
-                    self.sent[place / 64] |= 1u64 << (place % 64)
+                    self.sent[word] |= bit
                     self.count -= 1
                     _ = self.pending.remove(k)
                     out.push(pos)
