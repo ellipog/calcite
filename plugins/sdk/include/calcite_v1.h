@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 164u
+#define CALCITE_V1_FN_COUNT 165u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -324,8 +324,7 @@ extern "C" {
 #define CALCITE_V1_WORLDGEN_STAGE_STRUCTURE_STARTS 0u
 #define CALCITE_V1_WORLDGEN_STAGE_BIOMES 1u
 #define CALCITE_V1_WORLDGEN_STAGE_TERRAIN 2u
-#define CALCITE_V1_WORLDGEN_STAGE_SURFACE 3u
-#define CALCITE_V1_WORLDGEN_STAGE_CARVERS 4u
+#define CALCITE_V1_WORLDGEN_STAGE_SURFACE_AND_CARVERS 3u
 #define CALCITE_V1_WORLDGEN_STAGE_FEATURES 5u
 #define CALCITE_V1_WORLDGEN_STAGE_INITIAL_MOBS 6u
 #define CALCITE_V1_PATH_TYPE_BLOCKED 0u
@@ -1105,6 +1104,7 @@ typedef struct CalciteHostV1 {
     int32_t (*provider_claim_ops)(void* host, uint64_t ctx, uint64_t provider, uint32_t ops);
     int32_t (*worldgen_sections_read)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*worldgen_sections_write)(void* host, uint64_t ctx, const uint8_t* sections_ptr, size_t sections_len);
+    int32_t (*worldgen_claim)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint32_t stages, uint64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1730,6 +1730,11 @@ CALCITE_V1_IMPORT("worldgen_sections_read") int32_t calcite_v1_worldgen_sections
  * unchanged. (ID 163)
  */
 CALCITE_V1_IMPORT("worldgen_sections_write") int32_t calcite_v1_worldgen_sections_write(uint64_t ctx, const uint8_t* sections_ptr, size_t sections_len);
+/* Wraps or replaces selected stages or operations for a dimension. Use the same mask for a whole
+ * generator across dimensions, with an empty target or `*`. A legacy worldgen claim only covers
+ * terrain. (ID 164)
+ */
+CALCITE_V1_IMPORT("worldgen_claim") int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint32_t stages, uint64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

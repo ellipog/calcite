@@ -1343,4 +1343,12 @@ int32_t calcite_v1_worldgen_sections_write(uint64_t ctx, const uint8_t* sections
     return t->worldgen_sections_write(t->host, ctx, sections_ptr, sections_len);
 }
 
+int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint32_t stages, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 164u || (size_t)t->struct_size < offsetof(CalciteHostV1, worldgen_claim) + sizeof(t->worldgen_claim) || t->worldgen_claim == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->worldgen_claim(t->host, ctx, target_ptr, target_len, mode, priority, stages, out);
+}
+
 #endif

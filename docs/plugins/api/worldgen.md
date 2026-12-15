@@ -184,3 +184,24 @@ int32_t calcite_v1_worldgen_sections_write(uint64_t ctx, const uint8_t* sections
 | `sections` | `bytes` | Exactly `height / 16` consecutive little-endian `ChunkSection` records, lowest section first. |
 
 Returns 0 on success.
+
+## worldgen_claim
+
+Wraps or replaces selected stages or operations for a dimension. Use the same mask for a whole generator across dimensions, with an empty target or `*`. A legacy worldgen claim only covers terrain.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 164 | 1.0 | global, load phase only | `providers` | `worldgen` | version-resilient |
+
+```c
+int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint32_t stages, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `target` | `str` | Dimension identifier, or empty or `*` for every dimension. |
+| `mode` | [`enum:ProviderMode`](types.md#providermode) | Wrap or replace. |
+| `priority` | `i32` | Higher runs first among wraps and wins among replacements. |
+| `stages` | `u32` | One bit per `WorldgenStage`, bit 7 for spawn position, and bit 8 for structure lookup. Bit 4 is not a separate stage. Zero and unknown bits are invalid. A second claim by this plugin for an already claimed stage or operation on the same target conflicts. |
+
+Result: [`handle:provider`](README.md#handles). The claim.

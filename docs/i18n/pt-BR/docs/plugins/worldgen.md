@@ -42,6 +42,10 @@ Sem o recurso, `provider_claim` falha com `unsupported` e o plugin não carrega.
 
 O provedor substitui o estágio `terrain` do vanilla, que preenche os estados de bloco. O vanilla ainda executa os outros estágios: os biomas antes dele e, depois dele, as regras de superfície, os carvers, as features e os mobs. O host ainda não chama o provedor nesses estágios.
 
+O registro explícito com `worldgen_claim` usa uma máscara de estágios. Nessa máscara, as regras de superfície e a escavação formam um único estágio, `surface_and_carvers`. O vanilla intercala as duas operações, então elas não podem ser reivindicadas separadamente. Um wrapper que apenas delega ao vanilla deve gerar um chunk idêntico ao do vanilla.
+
+Para `structure_starts`, uma substituição retorna por `invocation_output` uma lista NBT de inícios de estruturas no formato de salvamento. Um início inválido descarta todo o resultado e gera um aviso. O vanilla só é usado se for solicitado explicitamente. A reprodução usa o resultado gravado sem chamar o provedor, e os inícios são recarregados sem alterações do mundo salvo.
+
 As chamadas rodam em várias threads de trabalho ao mesmo tempo, então o provedor não deve guardar estado entre elas. Tudo de que um chunk precisa vem do estágio, da seed e das próprias seções do chunk. Uma chamada que falha ou gera uma falha grave conta para o limite de falhas do plugin e, depois que ele é desativado, a próxima reivindicação ou o vanilla gera os chunks seguintes.
 
 ## Chamadas {#calls}

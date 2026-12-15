@@ -21,7 +21,7 @@ pub const ABI_VERSION: u32 = 0x10000
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 164
+pub const FN_COUNT: u32 = 165
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 52
 /// How many providers the ABI defines.
@@ -606,10 +606,9 @@ pub const WORLDGEN_STAGE_STRUCTURE_STARTS: u32 = 0
 pub const WORLDGEN_STAGE_BIOMES: u32 = 1
 /// `WorldgenStage.terrain`: Fills the block-state buffers with the base terrain.
 pub const WORLDGEN_STAGE_TERRAIN: u32 = 2
-/// `WorldgenStage.surface`: Applies surface rules.
-pub const WORLDGEN_STAGE_SURFACE: u32 = 3
-/// `WorldgenStage.carvers`: Carves caves and canyons.
-pub const WORLDGEN_STAGE_CARVERS: u32 = 4
+/// `WorldgenStage.surface_and_carvers`: Applies the fused surface rules and carves caves and
+/// canyons. Value 4 is not a separate stage.
+pub const WORLDGEN_STAGE_SURFACE_AND_CARVERS: u32 = 3
 /// `WorldgenStage.features`: Places features and structure pieces.
 pub const WORLDGEN_STAGE_FEATURES: u32 = 5
 /// `WorldgenStage.initial_mobs`: Spawns the chunk's first mobs.
@@ -1345,6 +1344,8 @@ pub const FN_PROVIDER_CLAIM_OPS: u32 = 161
 pub const FN_WORLDGEN_SECTIONS_READ: u32 = 162
 /// The `worldgen_sections_write` function's ID.
 pub const FN_WORLDGEN_SECTIONS_WRITE: u32 = 163
+/// The `worldgen_claim` function's ID.
+pub const FN_WORLDGEN_CLAIM: u32 = 164
 
 /// The size of a `Uuid` record, in bytes.
 pub const UUID_SIZE: usize = 16
@@ -3670,7 +3671,7 @@ pub fn valid_spawn_reason(v: u64) -> bool {
 
 /// Whether `v` is a `WorldgenStage` value this version defines.
 pub fn valid_worldgen_stage(v: u64) -> bool {
-    return v == 0 or v == 1 or v == 2 or v == 3 or v == 4 or v == 5 or v == 6
+    return v == 0 or v == 1 or v == 2 or v == 3 or v == 5 or v == 6
 }
 
 /// Whether `v` is a `PathType` value this version defines.
@@ -3897,6 +3898,7 @@ pub fn fn_info(id: u32) -> FnInfo? {
         161 => some(FnInfo { id: 161, name: "provider_claim_ops", group: "provider", scopes: 2, load_only: true, feature: 4, capability: 10, since_minor: 0, protocol: false, arity: 2, wire: "u64 u64 u32" }),
         162 => some(FnInfo { id: 162, name: "worldgen_sections_read", group: "worldgen", scopes: 4, load_only: false, feature: 1, capability: -1, since_minor: 0, protocol: false, arity: 2, wire: "u64 mptr len" }),
         163 => some(FnInfo { id: 163, name: "worldgen_sections_write", group: "worldgen", scopes: 4, load_only: false, feature: 1, capability: -1, since_minor: 0, protocol: false, arity: 2, wire: "u64 cptr len" }),
+        164 => some(FnInfo { id: 164, name: "worldgen_claim", group: "worldgen", scopes: 2, load_only: true, feature: 1, capability: 10, since_minor: 0, protocol: false, arity: 6, wire: "u64 cptr len u32 i32 u32 out_u64" }),
         _ => none,
     }
 }
@@ -4068,6 +4070,7 @@ pub fn fn_by_name(name: String) -> u32? {
         "provider_claim_ops" => some(161),
         "worldgen_sections_read" => some(162),
         "worldgen_sections_write" => some(163),
+        "worldgen_claim" => some(164),
         _ => none,
     }
 }
@@ -5593,6 +5596,13 @@ pub interface HostV1 {
     fn worldgen_sections_write(mut self, ctx: CtxToken, sections: List<u8>) -> i32 {
         return STATUS_UNSUPPORTED
     }
+
+    /// Wraps or replaces selected stages or operations for a dimension. Use the same mask for a
+    /// whole generator across dimensions, with an empty target or `*`. A legacy worldgen claim only
+    /// covers terrain.
+    fn worldgen_claim(mut self, ctx: CtxToken, target: String, mode: u32, priority: i32, stages: u32, out: mut AbiHandle) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
 }
 
 fn wire_bool(v: u64) -> bool? {
@@ -5830,6 +5840,7 @@ pub fn dispatch(host: mut dyn HostV1, mem: mut dyn Memory, id: u32, ctx: CtxToke
         161 => call_provider_claim_ops(mut host, ctx, args),
         162 => call_worldgen_sections_read(mut host, mut mem, ctx, args),
         163 => call_worldgen_sections_write(mut host, mem, ctx, args),
+        164 => call_worldgen_claim(mut host, mut mem, ctx, args),
         _ => STATUS_UNSUPPORTED,
     }
 }
@@ -8003,4 +8014,27 @@ fn call_worldgen_sections_read(host: mut dyn HostV1, mem: mut dyn Memory, ctx: C
 fn call_worldgen_sections_write(host: mut dyn HostV1, mem: dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
     let sections = mem.read(args[0], args[1]) else return STATUS_BAD_ARGUMENT
     return host.worldgen_sections_write(ctx, sections)
+}
+
+fn call_worldgen_claim(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
+    let target_bytes = mem.read(args[0], args[1]) else return STATUS_BAD_ARGUMENT
+    let target = String.from_utf8(target_bytes) else return STATUS_BAD_UTF8
+    if not valid_provider_mode(args[2]) {
+        return STATUS_BAD_ARGUMENT
+    }
+    let mode = u32.wrap(args[2])
+    let priority = i32.wrap(args[3])
+    let stages = u32.wrap(args[4])
+    if not mem.fits(args[5], 8) {
+        return STATUS_BAD_ARGUMENT
+    }
+    var out = AbiHandle { raw: 0 }
+    let status = host.worldgen_claim(ctx, target, mode, priority, stages, mut out)
+    if status < 0 {
+        return status
+    }
+    if not mem.write(args[5], le_u64(out.raw)) {
+        return STATUS_BAD_ARGUMENT
+    }
+    return status
 }

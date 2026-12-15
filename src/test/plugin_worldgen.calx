@@ -3,11 +3,13 @@ module test.plugin_worldgen
 import plugin.abi_v1.{AbiHandle, CHUNK_SECTION_SIZE, ChunkSection, CtxToken, FEATURES_ALL, FN_WORLDGEN_SECTION_READ, FN_WORLDGEN_SECTION_WRITE, FN_WORLDGEN_STAGE, HANDLE_PROVIDER, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, SCOPE_REGION, SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE, StageInfo, WORLDGEN_STAGE_TERRAIN}
 import plugin.abi_v1.{FN_RANDOM_BYTES, FN_RANDOM_U64, STATUS_UNSUPPORTED}
 import plugin.abi_v1.{FN_WORLDGEN_SECTIONS_READ, FN_WORLDGEN_SECTIONS_WRITE}
+import plugin.abi_v1.{CAP_PROVIDERS, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_WORLDGEN, STATUS_CONFLICT, WORLDGEN_STAGE_SURFACE_AND_CARVERS}
 import plugin.host.{Bindings, HostBox, collect_effects}
 import plugin.loader.{PluginHost}
 import plugin.registries.{PluginRegistries, entry_handle}
 import plugin.services.{Randoms}
 import plugin.worldgen.{Generation}
+import plugin.worldgen_selection.{Claim, Claimant, Selection, StageClaim, WORLDGEN_CHUNK_STAGES}
 import std.bytes.{u64_le}
 import std.palette.{PalettedContainer}
 import world.chunk.{BlockStates, Chunk, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
@@ -39,7 +41,58 @@ fn rejected(info: StageInfo, b: Bindings, table: BlockStates, chunk: Chunk, expe
     }
 }
 
+fn claims() {
+    var host = HostBox.new("terrain", 1u64 << CAP_PROVIDERS, FEATURES_ALL)
+    let state = host.attach(Bindings.empty(none))
+    let ctx = host.begin_load()
+    var api = host.wasm_host()
+    var legacy = AbiHandle { raw: 0 }
+    var combined = AbiHandle { raw: 0 }
+    var other = AbiHandle { raw: 0 }
+    let surface = 1u32 << WORLDGEN_STAGE_SURFACE_AND_CARVERS
+    check(api.worldgen_claim(ctx, "", PROVIDER_MODE_WRAP, 5, 1u32 << 4, mut combined) == STATUS_BAD_ARGUMENT, "carving alone isn't claimable")
+    check(api.worldgen_claim(ctx, "", PROVIDER_MODE_WRAP, 5, surface, mut combined) == STATUS_OK, "combined wrapper")
+    check(api.worldgen_claim(ctx, "*", PROVIDER_MODE_REPLACE, 5, surface, mut other) == STATUS_CONFLICT, "overlapping wildcard claim")
+    check(api.provider_claim(ctx, PROVIDER_WORLDGEN, "*", PROVIDER_MODE_REPLACE, 0, mut legacy) == STATUS_OK, "legacy claim overlaps only terrain")
+    check(api.worldgen_claim(ctx, "*", PROVIDER_MODE_WRAP, 0, WORLDGEN_CHUNK_STAGES, mut other) == STATUS_CONFLICT, "full generator conflicts with existing stages")
+    check(api.worldgen_claim(ctx, "minecraft:overworld", PROVIDER_MODE_REPLACE, 0, WORLDGEN_CHUNK_STAGES, mut other) == STATUS_OK, "whole generator")
+    check(combined.raw != legacy.raw and combined.raw != other.raw, "distinct handles")
+    let reg = collect_effects(state, true).load!
+    check(reg.worldgen.len() == 1 and reg.worldgen_stages.len() == 2 and reg.worldgen_stages[0].claim.wrap, "claim metadata")
+    host.end()
+}
+
+fn stage_selection() {
+    let terrain = AbiHandle.make(HANDLE_PROVIDER, 0, 2)
+    let wild = AbiHandle.make(HANDLE_PROVIDER, 0, 3)
+    let exact = AbiHandle.make(HANDLE_PROVIDER, 1, 2)
+    let outer = AbiHandle.make(HANDLE_PROVIDER, 2, 2)
+    let inner = AbiHandle.make(HANDLE_PROVIDER, 3, 2)
+    let dim = String("minecraft:overworld")
+    let stage = WORLDGEN_STAGE_SURFACE_AND_CARVERS
+    var legacy = Map<String, Claim>()
+    legacy.insert("*", Claim { handle: terrain, priority: 0 })
+    let policy = Selection { claims: [Claimant { index: 0, id: "legacy", targets: legacy }] }
+    let entries: List<(usize, String, StageClaim)> = [
+        (3usize, String("inner"), StageClaim { target: dim.copy(), stages: 1u32 << stage, claim: Claim { handle: inner, priority: 5, wrap: true } }),
+        (2usize, String("outer"), StageClaim { target: "*", stages: 1u32 << stage, claim: Claim { handle: outer, priority: 5, wrap: true } }),
+        (1usize, String("exact"), StageClaim { target: dim.copy(), stages: 1u32 << stage, claim: Claim { handle: exact, priority: 0 } }),
+        (0usize, String("legacy"), StageClaim { target: "*", stages: 1u32 << stage, claim: Claim { handle: wild, priority: 9 } }),
+    ]
+    var enabled = Set<usize>()
+    for i in 0usize..4usize { enabled.insert(i) }
+    let surface = policy.for_stage(stage, entries)
+    check(surface.op_chain(dim.copy(), 0, enabled) == [(2usize, outer), (3usize, inner), (1usize, exact)], "load order breaks wrap ties and a typed replacement beats a wildcard")
+    check(surface.op_chain("minecraft:the_nether", 0, enabled) == [(2usize, outer), (0usize, wild)], "wildcard stage fallback")
+    check(surface.op_replacement(dim, 0, enabled) == some(exact), "stage replacement matches the tail of the chain")
+    enabled.remove(1)
+    check(surface.op_replacement(dim, 0, enabled) == some(wild), "a disabled typed stage replacement falls to the wildcard")
+    check(policy.for_stage(WORLDGEN_STAGE_TERRAIN, entries).op_chain(dim, 0, enabled) == [(0usize, terrain)], "legacy terrain stays separate")
+}
+
 pub fn main() {
+    claims()
+    stage_selection()
     let table = BlockStates.new([1], [1], 4)
     var low = Section.new(table, 0)
     _ = low.set_block(table, 3, 5, 7, 1)

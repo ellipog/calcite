@@ -42,6 +42,10 @@ Sin la característica, `provider_claim` falla con `unsupported` y el plugin no 
 
 El proveedor reemplaza la etapa `terrain` de vanilla, que rellena los estados de bloque. Vanilla sigue ejecutando las demás etapas: los biomas antes que ella, y las reglas de superficie, los carvers, las features y los mobs después. El host aún no llama al proveedor para esas etapas.
 
+El registro explícito con `worldgen_claim` usa una máscara de etapas. En esa máscara, las reglas de superficie y el tallado forman una sola etapa, `surface_and_carvers`. Vanilla intercala ambas operaciones, por lo que no se pueden reclamar por separado. Una envoltura que solo delega en vanilla debe producir exactamente el mismo chunk que vanilla.
+
+Para `structure_starts`, un reemplazo devuelve mediante `invocation_output` una lista NBT de inicios de estructuras en el formato de guardado. Un inicio inválido descarta el resultado completo y genera una advertencia. Solo se usa vanilla si se solicita explícitamente. La reproducción usa el resultado grabado sin llamar al proveedor, y los inicios se recargan sin cambios desde el mundo guardado.
+
 Las llamadas se ejecutan en varios hilos de trabajo a la vez, así que el proveedor no debe conservar estado entre ellas. Todo lo que necesita un chunk sale de la etapa, la semilla y las propias secciones del chunk. Una llamada que falla o produce un fallo grave cuenta para el límite de fallos del plugin, y una vez que el plugin queda desactivado, la siguiente reclamación o vanilla generan los chunks posteriores.
 
 ## Llamadas {#calls}

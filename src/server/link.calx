@@ -43,6 +43,18 @@ pub enum Mode {
     Replaying
 }
 
+pub enum LocateAnswer {
+    Vanilla
+    Missing
+    Found(BlockPos)
+}
+
+pub struct LocateRequest {
+    pub dim: usize
+    pub structure: String
+    pub from: BlockPos
+}
+
 /// What a replay hands the server next, as the server's loop handed it over as it ran: an event
 /// of its `Net`, a tick or a sweep of stale connections, each at a time on the loop's clock, the
 /// wall clock's time, a line typed into the console, the console's request to stop, or what its
@@ -314,6 +326,7 @@ const PLUGIN_CLOCKS: u8 = 60
 // the log would be other blocks; a log without one was recorded with no provider live, and its
 // replay runs none either (CAL-1696). 61 is held for a recorded reload.
 const BLOCK_NUMBERING: u8 = 62
+const WORLDGEN_LOCATE: u8 = 63
 
 // Staging and joining ask for files and can be separated by ordinary
 // worker inputs. Keep the calls in the stream, not in a startup snapshot.
@@ -438,6 +451,7 @@ fn kind_name(tag: u8) -> String {
         ROUTES => String("settled what the clock decided of service calls"),
         PLUGIN_CLOCKS => String("settled what the clock decided of plugin calls"),
         BLOCK_NUMBERING => String("numbered plugins' block states"),
+        WORLDGEN_LOCATE => String("took a worldgen provider's locate answer"),
         _ => "did something this build doesn't know ({tag})",
     }
 }
@@ -1712,6 +1726,44 @@ impl Link {
         }
     }
 
+    pub fn worldgen_locate(mut self, request: LocateRequest, live: LocateAnswer?) -> LocateAnswer {
+        if self.replaying() {
+            if self.inputs.is_empty() or self.inputs[0].tag != WORLDGEN_LOCATE { return LocateAnswer.Vanilla }
+            var r = Reader.new(self.inputs[0].body.copy())
+            let key = match read_locate_request(mut r) {
+                ok(got) => got,
+                err(e) => {
+                    self.damaged(e)
+                    return LocateAnswer.Vanilla
+                },
+            }
+            if key.dim != request.dim or key.structure != request.structure or not same_block(key.from, request.from) { return LocateAnswer.Vanilla }
+            _ = self.inputs.pop_first()
+            match read_locate_answer(mut r) {
+                ok(answer) => return answer,
+                err(e) => self.damaged(e),
+            }
+            return LocateAnswer.Vanilla
+        }
+        let answer = live else return LocateAnswer.Vanilla
+        if self.recording() {
+            var w = Writer.new()
+            w.varint(i32.wrap(request.dim))
+            w.string(request.structure, 32767)
+            write_locate_pos(mut w, request.from)
+            match answer {
+                LocateAnswer.Vanilla => w.u8(0),
+                LocateAnswer.Missing => w.u8(1),
+                LocateAnswer.Found(pos) => {
+                    w.u8(2)
+                    write_locate_pos(mut w, pos)
+                },
+            }
+            self.put(WORLDGEN_LOCATE, w)
+        }
+        return answer
+    }
+
     /// Replaying, stops: what the recording kept of its plugins' clocks can't be read (CAL-1737).
     pub fn clocks_damaged(mut self) {
         self.stop("the log is damaged: what the clock decided of its plugins' calls can't be read")
@@ -2464,7 +2516,36 @@ fn read_fetched_starts(r: mut Reader) -> (usize, ChunkPos, Tag?) ! DecodeError {
 // Whether a record of the kind `tag` is something the server asked for as it handled what it
 // was handed, rather than what its loop hands it.
 fn asked(tag: u8) -> bool {
-    return tag == READ or tag == PEER or tag == RANDOM or tag == KEY or tag == DONE or tag == RESPONSE or tag == WORLD or tag == FILE or tag == ENTITY_FOLDERS or tag == JSON_FILE or tag == STARTS or tag == SAVED_POIS or tag == LIGHT_WAITED or tag == ANSWERS or tag == FETCHED_STARTS or tag == ADOPTED or tag == PLUGIN_IO or tag == TERRAIN_SETTLED or tag == MOB_AI_SETTLED
+    return tag == READ or tag == PEER or tag == RANDOM or tag == KEY or tag == DONE or tag == RESPONSE or tag == WORLD or tag == FILE or tag == ENTITY_FOLDERS or tag == JSON_FILE or tag == STARTS or tag == SAVED_POIS or tag == LIGHT_WAITED or tag == ANSWERS or tag == FETCHED_STARTS or tag == ADOPTED or tag == PLUGIN_IO or tag == TERRAIN_SETTLED or tag == MOB_AI_SETTLED or tag == WORLDGEN_LOCATE
+}
+
+fn read_locate_answer(r: mut Reader) -> LocateAnswer ! DecodeError {
+    let answer = match try r.u8() {
+        0 => LocateAnswer.Vanilla,
+        1 => LocateAnswer.Missing,
+        2 => LocateAnswer.Found(try read_locate_pos(mut r)),
+        _ => fail DecodeError { message: String("invalid worldgen locate answer") },
+    }
+    if r.left() != 0 { fail DecodeError { message: String("trailing worldgen locate answer data") } }
+    return answer
+}
+
+fn same_block(a: BlockPos, b: BlockPos) -> bool {
+    return a.x == b.x and a.y == b.y and a.z == b.z
+}
+
+fn write_locate_pos(w: mut Writer, pos: BlockPos) {
+    w.varint(pos.x)
+    w.varint(pos.y)
+    w.varint(pos.z)
+}
+
+fn read_locate_pos(r: mut Reader) -> BlockPos ! DecodeError {
+    return BlockPos { x: try r.varint(), y: try r.varint(), z: try r.varint() }
+}
+
+fn read_locate_request(r: mut Reader) -> LocateRequest ! DecodeError {
+    return LocateRequest { dim: try read_dim(mut r), structure: try r.string(32767), from: try read_locate_pos(mut r) }
 }
 
 // A JSON file's read, as `json_file` records it, its lines added to `lines`: its path and its

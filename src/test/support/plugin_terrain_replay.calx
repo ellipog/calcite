@@ -14,7 +14,7 @@ import registry.registries.{Registries}
 import rig.registries.{load_vanilla}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT, Loaded}
 import server.level.{Level}
-import server.link.{AdoptionStep, Input, Link, StreamOutcome}
+import server.link.{AdoptionStep, Input, Link, LocateAnswer, LocateRequest, StreamOutcome}
 import server.log.{Entry}
 import server.play.{block_states}
 import std.env.{variable}
@@ -31,10 +31,10 @@ import world.biome_palette.{BiomeContainer}
 import world.blocks.{STATE_COUNT}
 import world.chunk.{BlockStates, Chunk, Section, WORLD_SURFACE}
 import world.flat.{FlatWorld}
-import world.pos.{ChunkPos}
+import world.pos.{BlockPos, ChunkPos}
 import worldgen.flat_gen.{FlatGen}
 import worldgen.generator.{GenSetup, TerrainHook, TerrainProvider, TerrainResult}
-import worldgen.terrain_tape.{MAX_HELD, PendingTerrain, ReplayTerrain, TerrainTape, biome_snapshot, decode_terrain, encode_terrain}
+import worldgen.terrain_tape.{MAX_HELD, PendingTerrain, RecordedStarts, ReplayTerrain, TerrainTape, biome_snapshot, decode_terrain, encode_recorded_starts, encode_terrain}
 
 // Marks the first blocks of the section at Y 304, the second with two more than the dimension
 // type's ID, and sets a biome cell there, logs at the chunks the waves ask for, and fails:
@@ -765,6 +765,20 @@ fn codec(table: BlockStates, plains: u32) {
     assert(damaged.contains("damaged") and fresh.len() == 1, "a damaged record was held: {damaged}")
     let flat = fresh.take_in(3, 0, bytes, table, 23, ids) ?? String()
     assert(flat.contains("damaged"), "a record of another height was held")
+    let starts = RecordedStarts { id: "ridge", output: [9u8, 0u8, 0u8, 0u8, 0u8, 0u8] }
+    let recorded = encode_recorded_starts(starts)
+    assert(fresh.take_in(0, 0, recorded, table, 24, [String("valley")]) != none)
+    var extra = recorded.copy()
+    extra.push(0)
+    assert(fresh.take_in(0, 0, extra, table, 24, ids) != none)
+    assert(fresh.take_in(0, 0, recorded, table, 24, ids) == none)
+    assert(fresh.len() == 2, "starts replaced the terrain record")
+    fresh.looking(true)
+    assert(fresh.take_starts(0, 0) == none, "lookup consumed chunk generation's starts")
+    fresh.looking(false)
+    let got = fresh.take_starts(0, 0) else panic("structure-start record was lost")
+    assert(got.id == starts.id and got.output == starts.output)
+    assert(fresh.take_starts(0, 0) == none and fresh.take(0, 0) != none)
 
     // Terrain a lookup or placement makes takes no record, as the recording's lookups ran on a
     // generator with no provider; it's left for the chunk's own generation, and the replay stops
@@ -1067,6 +1081,7 @@ fn make_world(dir: String) -> (World, List<(str, String)>) {
 
 fn exercise_core(dir: String, builds: Builds) {
     tags()
+    locate_answers()
     let (world, _) = make_world(dir)
     let type_id = world.type_id
     let seed = world.setup.seed
@@ -1301,6 +1316,48 @@ fn replayed(log: own List<u8>) -> Link {
     return match Link.replay(log) {
         ok(l) => l,
         err(e) => panic("the log doesn't replay: {e}"),
+    }
+}
+
+fn locate_answers() {
+    var rec = Link.record(Net.new()!)
+    var log = rec.take_log()
+    let from = BlockPos { x: 12, y: -5, z: 20 }
+    let vanilla = LocateRequest { dim: 0, structure: String("minecraft:fortress"), from: from }
+    let custom = LocateRequest { dim: 1, structure: String("minecraft:fortress"), from: from }
+    _ = rec.worldgen_locate(vanilla, none)
+    assert(rec.take_log().is_empty(), "a vanilla lookup emitted a provider answer")
+    let pos = BlockPos { x: -42, y: 71, z: 17 }
+    _ = rec.worldgen_locate(custom, some(LocateAnswer.Found(pos)))
+    assert(take(mut rec, mut log) == 63u8, "wrong worldgen locate tag")
+    _ = rec.worldgen_locate(custom, some(LocateAnswer.Missing))
+    _ = rec.worldgen_locate(custom, some(LocateAnswer.Vanilla))
+    rec.halt()
+    _ = take(mut rec, mut log)
+    var back = replayed(log)
+    match back.worldgen_locate(vanilla, none) {
+        LocateAnswer.Vanilla => {},
+        _ => panic("lookup consumed another dimension's answer"),
+    }
+    match back.worldgen_locate(custom, none) {
+        LocateAnswer.Found(got) => assert(got.x == pos.x and got.y == pos.y and got.z == pos.z, "wrong position"),
+        _ => panic("missing recorded position"),
+    }
+    match back.worldgen_locate(custom, none) {
+        LocateAnswer.Missing => {},
+        _ => panic("missing recorded no-match"),
+    }
+    match back.worldgen_locate(custom, none) {
+        LocateAnswer.Vanilla => {},
+        _ => panic("missing recorded fallback"),
+    }
+    match back.worldgen_locate(custom, none) {
+        LocateAnswer.Vanilla => {},
+        _ => panic("lookup without a record didn't fall back"),
+    }
+    match back.next_input() {
+        some(Input.Halt) => {},
+        _ => panic("lookup without a record consumed another input"),
     }
 }
 
