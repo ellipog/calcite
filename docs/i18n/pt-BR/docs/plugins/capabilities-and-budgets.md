@@ -1,0 +1,84 @@
+---
+title: Capacidades e orçamentos
+description: As capacidades que um plugin pede, o tempo e a memória que cada chamada dele recebe, e o que acontece quando uma chamada falha.
+---
+
+# Capacidades e orçamentos
+
+Um plugin pede capacidades no `plugin.toml` dele, e o operador concede as que não vêm só por pedir. Cada chamada ao plugin roda com um orçamento de tempo e dentro de um limite de memória. Uma chamada que entra em pânico ou estoura o orçamento é uma falha, e um plugin que falha com frequência demais é desativado até o servidor reiniciar.
+
+## Capacidades {#capabilities}
+
+Uma capacidade é algo que o plugin tem permissão de fazer, como `files` ou `net_http`. O plugin lista as que precisa no `plugin.toml`:
+
+```toml
+id = "notes"
+version = "0.1.0"
+api_version = "1.0"
+capabilities = ["files", "net_http"]
+```
+
+Das 19 capacidades, 9 são concedidas só por pedir. As outras 10 também precisam que o operador as conceda em `plugins/capabilities.toml`, onde `deny` tira uma das que vêm por pedir:
+
+```toml
+[plugins.notes]
+grant = ["net_http"]
+deny = ["files"]
+```
+
+Um plugin cujo ID está em `trusted-plugins` recebe todas as capacidades que pede, exceto `session_op`, que só `grant` dá. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais capacidades são concedidas por pedir.
+
+Um plugin que pede uma capacidade que não recebe carrega mesmo assim. O console cita o que não foi concedido, `has_capability` retorna false para isso, e cada função que precisa disso retorna `missing_capability`. Uma [recarga](reloading.md) cuja nova versão receberia outras capacidades é recusada, então a mudança exige reiniciar.
+
+## Orçamentos {#budgets}
+
+| Chamada | Orçamento |
+|---|---|
+| A maioria das chamadas em um tick: eventos, comandos, tarefas | O orçamento de tick, 10 ms por padrão, dividido entre as chamadas do plugin no tick. Cada chamada recebe o que resta dele no tick. |
+| Uma chamada pelo que um cliente enviou, como um handler de `"player_move"` | O orçamento de tick para cada chamada, com as chamadas de cada cliente limitadas a uma parte de mais um orçamento de tick ([enxurradas](events.md#floods)) |
+| Uma etapa de geração do mundo | O orçamento de geração do mundo, 500 ms por padrão, para cada etapa de um chunk |
+| A chamada de outro plugin a um dos [serviços](services.md#time) dele | O orçamento de tick para cada chamada, à parte das chamadas próprias dele no tick, e nunca mais do que resta a quem chama menos 1 ms |
+| `on_load` e `on_unload` | 5 s, ou 500 ms para um plugin WebAssembly |
+
+Quando as chamadas de um plugin em um tick já gastaram o orçamento de tick dele, as chamadas seguintes nesse tick são puladas, sem falha.
+
+O operador define os padrões com `plugin-tick-budget-ms` (de 1 a 1000) e `plugin-worldgen-budget-ms` (de 1 a 60000) em `calcite.properties`, e os de um plugin em `plugins/capabilities.toml`, onde `tick-budget-ms` vai até 60000 e `worldgen-budget-ms` até 600000:
+
+```toml
+[plugins.notes]
+tick-budget-ms = 20
+worldgen-budget-ms = 1000
+heap-mb = 512
+```
+
+### O que um orçamento mede {#what-a-budget-measures}
+
+Um orçamento conta o tempo de CPU que a thread do plugin gasta na chamada, incluindo as funções do host que ela chama. O tempo que a thread passa esperando para rodar, como quando a máquina está sobrecarregada ou usando swap, não conta. Uma chamada que leva mais que o quádruplo do orçamento em tempo real, e pelo menos 50 ms, estoura o orçamento seja qual for o tempo de CPU, então uma que dorme ou espera um lock ou E/S também não consegue segurar o tick.
+
+### Como uma chamada é interrompida {#how-a-call-is-stopped}
+
+- **Nativo.** O código compilado com `--plugin` conta combustível nos saltos de volta dos laços e na entrada de cada função, 1.000.000 para cada milissegundo de orçamento, e uma chamada que fica sem ele para onde está. Uma chamada que estoura o orçamento sem ficar sem combustível, como uma que passa o tempo no host ou dormindo, roda até o fim e falha ao retornar.
+- **WebAssembly.** O combustível conta instruções, 2.000.000 para cada milissegundo de orçamento, então um laço infinito para na mesma instrução em qualquer máquina. O motor também confere o tempo a cada milissegundo e interrompe uma chamada cerca de 1 ms depois que ela passa do orçamento inteiro ou do limite em tempo real (16 ms no Windows). Uma chamada que termina acima do que restava ao tick dela falha ao retornar.
+
+## Memória {#memory}
+
+`plugin-heap-mb` em `calcite.properties` (256 MiB por padrão, de 1 a 1024) ou o `heap-mb` próprio de um plugin limita a memória dele.
+
+- **Nativo.** Cada chamada roda em um heap próprio do plugin que comporta até o limite e é esvaziado quando a chamada retorna. Uma chamada que o enche entra em pânico, o que é uma falha. O que um plugin guarda entre chamadas fica no host, como os [dados e a configuração](data-and-config.md) dele, e nos handles de registro que ele define em `on_load`.
+- **WebAssembly.** O limite vale para a memória linear de cada instância, que dura entre chamadas e nunca diminui. As chamadas do plugin compartilham uma instância, e um plugin de terreno tem até 16 a mais para as etapas de geração do mundo. O módulo não consegue aumentar a memória além do limite: um plugin em Calx entra em pânico, o que é uma falha.
+
+## Falhas {#faults}
+
+Uma chamada falha quando:
+
+- entra em pânico, ou uma chamada WebAssembly gera um trap,
+- fica sem combustível ou estoura o orçamento,
+- o `on_call` dela retorna um status negativo, exceto o de um serviço ou o de um handler de um evento de outro plugin, cujo status volta para quem chamou.
+
+Todas, menos um status negativo, gravam `crash-reports/plugin-<hora>-<id>.txt`, no formato dos crash reports do vanilla. Depois de um pânico, um trap ou uma chamada interrompida por estourar o orçamento, a instância de um plugin WebAssembly recusa todas as chamadas seguintes, que falham, até o plugin ser recarregado, embora as etapas de geração do mundo dele recebam uma instância nova. A próxima chamada de um plugin nativo roda normalmente.
+
+Depois de `plugin-fault-limit` falhas (5 por padrão) em `plugin-fault-window-seconds` (60 por padrão), o plugin é desativado: ele não é mais chamado, o heap dele é liberado, e o terminal, o log e os operadores no chat são avisados. Ele continua desativado até o servidor reiniciar, já que `/calcite plugin reload` só aceita um plugin em execução. Um plugin com geração do mundo em andamento é desativado quando ela termina.
+
+## Quarentena {#quarantine}
+
+O isolamento não consegue conter tudo o que um plugin nativo de confiança faz: uma falha no código `unsafe` dele, como uma falha de segmentação, encerra o servidor. Cada chamada roda sob o contexto `plugin:<id>:<handler>`, então o crash report cita o plugin, e o servidor o põe em [quarentena](../hosting.md#the-crash-report-and-the-quarantine). Ele não carrega na próxima inicialização até que um operador tire a entrada dele com `quarantine release`, pelo número que `quarantine list` dá a ela.

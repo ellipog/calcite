@@ -1,0 +1,84 @@
+---
+title: 能力与预算
+description: 插件申请的能力、每次调用获得的时间和内存，以及调用发生故障时会怎样。
+---
+
+# 能力与预算
+
+插件在 `plugin.toml` 中申请能力，申请后不会自动授予的能力由管理员授予。对插件的每次调用都在时间预算和内存上限之内运行。发生 panic 或超出预算的调用算作故障，故障过于频繁的插件会被禁用，直到服务器重启。
+
+## 能力 {#capabilities}
+
+能力是插件被允许做的事，例如 `files` 或 `net_http`。插件在 `plugin.toml` 中列出它需要的能力：
+
+```toml
+id = "notes"
+version = "0.1.0"
+api_version = "1.0"
+capabilities = ["files", "net_http"]
+```
+
+19 项能力中有 9 项申请即授予。其余 10 项还需要管理员在 `plugins/capabilities.toml` 中授予，在这里 `deny` 可以收回一项申请即授予的能力：
+
+```toml
+[plugins.notes]
+grant = ["net_http"]
+deny = ["files"]
+```
+
+ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op` 除外，它只能由 `grant` 授予。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。
+
+申请了未被授予的能力的插件仍会加载。控制台会列出它未获授予的能力，`has_capability` 对这些能力返回 false，每个需要它们的函数都返回 `missing_capability`。新版本会获得不同能力的[重新加载](reloading.md)会被拒绝，因此这种变更需要重启。
+
+## 预算 {#budgets}
+
+| 调用 | 预算 |
+|---|---|
+| tick 中的大多数调用：事件、命令、任务 | tick 预算，默认 10 ms，由插件在该 tick 中的调用共享。每次调用获得该 tick 剩下的预算。 |
+| 针对客户端发送内容的调用，例如 `"player_move"` 处理函数 | 每次调用一个 tick 预算，每个客户端的调用限制在另一个 tick 预算中的一份之内（[洪泛](events.md#floods)） |
+| 世界生成阶段 | 世界生成预算，默认 500 ms，每个区块阶段一份 |
+| 其他插件对它的[服务](services.md#time)的调用 | 每次调用一个 tick 预算，与它自己在该 tick 中的调用分开计算，且不超过调用方剩余量减去 1 ms |
+| `on_load` 和 `on_unload` | 5 秒，WebAssembly 插件为 500 ms |
+
+插件在某个 tick 中的调用用完 tick 预算后，它在该 tick 中之后的调用会被跳过，不算故障。
+
+管理员在 `calcite.properties` 中用 `plugin-tick-budget-ms`（1 到 1000）和 `plugin-worldgen-budget-ms`（1 到 60000）设置默认值，并在 `plugins/capabilities.toml` 中设置单个插件的值，其中 `tick-budget-ms` 最高为 60000，`worldgen-budget-ms` 最高为 600000：
+
+```toml
+[plugins.notes]
+tick-budget-ms = 20
+worldgen-budget-ms = 1000
+heap-mb = 512
+```
+
+### 预算计量的是什么 {#what-a-budget-measures}
+
+预算计量的是插件线程在这次调用上花费的 CPU 时间，包括它调用的主机函数。线程等待运行的时间不计入，例如机器过载或在交换内存时。实际耗时超过预算四倍且至少 50 ms 的调用，无论 CPU 时间多少都算超出预算，因此休眠或等待锁或 I/O 的调用也无法拖住 tick。
+
+### 调用如何被停止 {#how-a-call-is-stopped}
+
+- **原生。** 用 `--plugin` 构建的代码在循环回边和函数入口处计算燃料，每毫秒预算 1,000,000，燃料用完的调用会在当前位置停止。超出预算但燃料没有用完的调用，例如把时间花在主机中或在休眠的调用，会一直运行到结束，并在返回时算作故障。
+- **WebAssembly。** 燃料计算的是指令数，每毫秒预算 2,000,000，因此失控的循环在每台机器上都停在同一条指令。引擎还会每毫秒检查一次时间，在调用超过整个预算或实际耗时上限约 1 ms 后停止它（Windows 上为 16 ms）。结束时超出该 tick 剩余预算的调用，会在返回时算作故障。
+
+## 内存 {#memory}
+
+`calcite.properties` 中的 `plugin-heap-mb`（默认 256 MiB，1 到 1024）或单个插件的 `heap-mb` 限制它的内存。
+
+- **原生。** 每次调用都在插件自己的堆中运行，这个堆最多容纳到上限，并在调用返回时重置。把堆用满的调用会 panic，算作故障。插件在调用之间保留的内容存放在主机中，例如它的[数据和配置](data-and-config.md)，以及它在 `on_load` 中设置的注册句柄。
+- **WebAssembly。** 上限作用于每个实例的线性内存，这块内存在调用之间保留，并且不会缩小。插件的调用共用一个实例，地形插件还为世界生成阶段另有最多 16 个实例。模块无法让内存增长到超过上限：Calx 插件会 panic，算作故障。
+
+## 故障 {#faults}
+
+调用在以下情况算作故障：
+
+- 它发生 panic，或 WebAssembly 调用陷入 trap；
+- 它用完燃料或超出预算；
+- 它的 `on_call` 返回负状态码，但服务的调用和其他插件事件的处理函数除外，它们的状态码会返回给调用方。
+
+除负状态码外，其余情况都会写入 `crash-reports/plugin-<时间>-<id>.txt`，格式与原版的崩溃报告相同。在 panic、trap 或因超出预算被停止的调用之后，WebAssembly 插件的实例会拒绝之后的每次调用，这些调用都算作故障，直到插件被重新加载，不过它的世界生成阶段会使用新的实例。原生插件的下一次调用照常运行。
+
+在 `plugin-fault-window-seconds`（默认 60）之内发生 `plugin-fault-limit` 次故障（默认 5）后，插件会被禁用：它不再被调用，它的堆被释放，终端、日志和聊天中的管理员都会收到通知。由于 `/calcite plugin reload` 只接受正在运行的插件，它会一直处于禁用状态，直到服务器重启。有世界生成正在进行的插件会在其完成后被禁用。
+
+## 隔离 {#quarantine}
+
+沙箱无法拦住受信任的原生插件所做的一切：它的 `unsafe` 代码中的崩溃，例如段错误，会让服务器终止。每次调用都在上下文 `plugin:<id>:<handler>` 下运行，因此崩溃报告会写明插件，服务器会[隔离](../hosting.md#the-crash-report-and-the-quarantine)它。在管理员用 `quarantine release` 按 `quarantine list` 给出的编号移除它的条目之前，它在下次启动时不会加载。
