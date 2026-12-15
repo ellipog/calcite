@@ -15,7 +15,7 @@ description: あるプラグインが名前とバージョンを付けてエク�
 
 - `@service_fn(service:, version:, index:, answer:)` は関数の引数の構造体に付けます。`service` はサービスの名前、`version` は宣言がどのバージョンのサービスのものか、`index` はサービス内での関数の番号、`answer` は応答する型の名前です：`String`、数値型、`bool`、または `@nbt` 構造体。リスト、マップ、オプショナルの応答は `@nbt` 構造体に入れます。何も応答しない関数は `answer` を省きます。構造体には `lookup(ctx, plugin)` と `call(ctx, service)` が付きます。`lookup` はその ID のプラグインで、宣言と同じメジャーバージョンのどのバージョンのサービスでも見つけ、`call` は構造体のフィールドを引数として関数を呼び出し、その応答を返します。
 - `@export_fn` は関数を実装する関数に付けます：`fn(ctx, args: T) -> A`、または呼び出し元プラグインの ID を受け取る `fn(ctx, caller: String, args: T) -> A` で、`T` は `@service_fn` 構造体、`A` はその応答です。何も応答しない場合は結果を持ちません。コンテキストは呼び出し元が呼び出すコンテキスト（`RegionCtx`、`GlobalCtx`、`NetCtx`）で、関数は `AbiError` で失敗してもかまいません。結果が `T` の宣言する応答でなければビルドは失敗します。
-- `@export_service(name:, version:)` は、サービスの関数をフィールドとして並べる構造体に付けます。各フィールドは `@export_fn` のパート、つまり関数名を UpperCamelCase にした名前の構造体です（`serve_deposit` なら `ServeDeposit`）。`@plugin` 構造体には関数ではなく `@export_service` 構造体を入れます。呼び出しはフィールドの順序にかかわらず、そのインデックスの関数に届きます。
+- `@export_service(name:, version:)` は、サービスの関数をフィールドとして並べる構造体に付けます。各フィールドは `@export_fn` のパート、つまり関数名を UpperCamelCase にした名前の構造体です（`serve_deposit` なら `ServeDeposit`）。`@plugin` 構造体には関数ではなく `@export_service` 構造体を入れます。プラグインがほかの場所でそのパートの名前を使っていない限り、どの `@export_service` 構造体にも入っていない `@export_fn` があると、ビルドは失敗します。呼び出しはフィールドの順序にかかわらず、そのインデックスの関数に届きます。
 
 サービスに同じインデックスの関数が 2 つあるプラグインや、`@service_fn` が別のサービスや別のメジャーバージョンのものである関数を持つプラグインは読み込まれず、どれが原因かをログに記録します。
 

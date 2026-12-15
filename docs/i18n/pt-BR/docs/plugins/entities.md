@@ -28,7 +28,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-O host encontra entidades de jogadores por meio de `player_entity`, e mobs só nas chamadas de um [provedor de IA de mobs](providers.md#mob-ai). Além de `entity_snapshot`, essas chamadas têm `entities_in_box`, e `act` tem `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect` e `entity_remove_effect` para o próprio mob. As demais retornam `unsupported`.
+O host encontra entidades de jogadores por meio de `player_entity`, e mobs só nas chamadas de um [provedor de IA de mobs](providers.md#mob-ai). Além de `entity_snapshot`, essas chamadas têm `entities_in_box`, e `act` tem `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect` e `entity_remove_effect` para o próprio mob. A chamada de um comando tem `entity_spawn`. As demais retornam `unsupported`.
 
 ## Snapshots {#snapshots}
 
@@ -53,7 +53,7 @@ A chamada falha com `stale_handle` para uma entidade que não encontra e com `ou
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Lê a entidade, como acima. | `stale_handle`, `out_of_region`. |
 | `entities_in_box(world, box)` | Um snapshot de cada entidade cuja posição está em um `BlockBox`, em uma ordem fixa: os jogadores e depois os mobs como estavam quando as chamadas `sense` do tick começaram. Só nas chamadas de IA de mobs. | `unsupported` nos outros casos. |
-| `entity_spawn(world, kind, at, nbt)` | Cria uma entidade, como `/summon` faz, e a retorna. `nbt` é NBT extra da entidade, ou vazio. Exige `world_write`. | `unsupported`. |
+| `entity_spawn(world, kind, at, nbt)` | Cria uma entidade de um tipo vanilla ou [personalizado](#custom-entity-types), como `/summon` faz, quando a chamada retorna, e a retorna. Ela recebe o ID e o UUID na chamada, na ordem em que `/summon` os receberia, e as partes de um dragão do Ender recebem os seguintes. Uma montaria ou um cavaleiro que `/summon` adiciona com ela, como os de um jóquei-aranha, recebe os seus depois das outras entidades que a chamada cria. `nbt` é NBT extra da entidade, ou vazio. Exige `world_write`. Só na chamada de um comando. Uma chamada que falha não cria nada. | `out_of_region` para uma posição em outro mundo ou fora da região da chamada; `wrong_scope` na chamada de um comando global; `denied` para um tipo que não pode ser invocado, ou, no pacífico, um que `/summon` recusa ali; `bad_argument` para uma posição fora do mundo ou um NBT que não é um compound ou tem `Passengers`; `bad_layout` para um `nbt` que não pode ser lido; `wrong_phase` fora da chamada de um comando. |
 | `entity_remove(entity)` | Remove a entidade sem matá-la, então ela não deixa cair nada. Exige `world_write`. | `unsupported`. |
 | `entity_teleport(entity, to)` | Move a entidade para um `Location`, passando-a para outra região se o destino estiver lá. Exige `world_write`. | `unsupported`. |
 | `entity_set_velocity(entity, velocity)` | Define o movimento, em blocos por tick. Exige `world_write`. Só para o mob que age no `act` de um provedor de IA de mobs, aplicado com as outras ordens dele. | `wrong_phase` em `sense`, `denied` para outra entidade e `unsupported` fora das chamadas de IA de mobs. |
@@ -64,6 +64,12 @@ A chamada falha com `stale_handle` para uma entidade que não encontra e com `ou
 | `entity_nbt_read(entity)` | O NBT da entidade, como `/data get entity` o mostra. | `unsupported`. |
 | `entity_nbt_merge(entity, nbt)` | Mescla NBT na entidade, como `/data merge entity` faz. Exige `world_write`. | `unsupported`. |
 
-Ainda não estão no host: `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_nbt_read`, `entity_nbt_merge`. Elas retornam `unsupported`.
+Ainda não estão no host: `entity_remove`, `entity_teleport`, `entity_nbt_read`, `entity_nbt_merge`. Elas retornam `unsupported`.
+
+## Tipos de entidade personalizados {#custom-entity-types}
+
+Um tipo de entidade que um plugin [registra](registries.md) é criado por `entity_spawn`, e por `/summon` quando é `summonable`. A entidade dele tem uma posição, uma rotação, tags e o resto que toda entidade tem, no tamanho do tipo, que pode ser 0 por 0. Ela ainda não se move sozinha. Ao ser salva, ela mantém cada chave que o servidor não lê, como as do próprio plugin. Uma salva cujo plugin não está carregado é descartada quando o chunk dela carrega, como o vanilla descarta uma entidade de um tipo que não conhece.
+
+Um cliente só recebe a entidade se o [remapeamento](raw-packets.md#registry-remapping) da conexão dele der um ID ao tipo, o que o de um cliente vanilla não faz. O nome dela nas mensagens, como a de `/summon`, não tem tooltip, que um cliente que não conhece o tipo não consegue ler.
 
 Referência (em inglês): [entity](../../../../../docs/plugins/api/entity.md).
