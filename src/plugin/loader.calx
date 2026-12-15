@@ -26,9 +26,9 @@
 /// their budgets, faults, reports and auto-disable go through the same `Guard`.
 module plugin.loader
 
-import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
+import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
-import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_TASK, CtxToken, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
+import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.async_io.{Completion, IoTape}
 import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
@@ -58,6 +58,7 @@ import plugin.clocks.{ClockTape, call_begin, call_end, gate}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.registries.{PluginRegistries, entry_handle}
 import plugin.reload.{MOST_NATIVE_RELOADS, copy_library, forget_copy, lock_run, prune_copies, run_name}
+import plugin.rpc_methods.{RpcMethod}
 import plugin.abi_v1.{FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
 import worldgen.generator.{TerrainHook, TerrainProvider, TerrainResult}
 import plugin.native_v1.{table as native_table}
@@ -2089,7 +2090,7 @@ impl PluginHost {
     fn load<T: IoTape>(settings: own Settings, runtimes: own List<dyn Runtime>, vanilla: Shared<Registries>?, tape: mut T, before_packs: bool = false) -> PluginHost {
         let began = unsafe { Instant.now() }
         var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes, bindings: Bindings.empty(vanilla) }
-        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES) | (1u64 << FEATURE_PLUGIN_EVENTS) | (1u64 << FEATURE_VIRTUAL)
+        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES) | (1u64 << FEATURE_PLUGIN_EVENTS) | (1u64 << FEATURE_VIRTUAL) | (1u64 << FEATURE_MANAGEMENT_RPC)
         let (found, unreadable) = discover(host.settings.dir.copy())
         if before_packs and not found.is_empty() {
             host.bindings = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
@@ -2959,6 +2960,7 @@ impl PluginHost {
         if for_client { self.plugins[i].guard.client = self.client }
         let taped = if budget == Budget.Tick or budget == Budget.Outbound or for_client { call_begin(self.bindings.clocks, mut self.plugins[i].guard) } else { none }
         var out = self.invoke_call(i, handler, if slot == SLOT_BY_KIND { slot_of(kind, subject) } else { slot }, scope, budget, kind, subject, input)
+        if kind == CALL_KIND_RPC { out.output = plugin_output(self.plugins[i]) }
         call_end(self.bindings.clocks, taped, self.plugins[i].guard)
         // A raw hook's call that leaves its client past its part defers what else that client
         // sent until the next tick. Whether it did is taped, so a replay defers the same packets.
@@ -3049,16 +3051,19 @@ impl PluginHost {
     }
 
     fn invoke_call(mut self, i: usize, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>) -> Outcome {
+        // A management RPC method's negative status is its error answer, as a service's failure
+        // is, not a fault, so clients sending bad requests can't get its plugin disabled (CAL-2090).
+        let faults = kind != CALL_KIND_RPC
         let winner = self.bindings.permissions
         var voting = winner != none and winner != some(u32.wrap(i)) and self.services != none
         if voting {
             if let Backend.Foreign(_, _) = self.plugins[usize(winner!)].backend { voting = false }
         }
         if self.routes_services(i, scope) or self.layered() {
-            return self.invoke_routed(i, if voting { winner } else { none }, handler, slot, scope, budget, kind, subject, input)
+            return self.invoke_routed(i, if voting { winner } else { none }, handler, slot, scope, budget, kind, subject, input, faults)
         }
         if not voting {
-            return invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input)
+            return invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input, faults)
         }
         let owner = usize(winner!)
         var bindings = self.bindings.copy()
@@ -3070,7 +3075,7 @@ impl PluginHost {
             ptr.to_box()
         }
         let at = if owner < i { i - 1 } else { i }
-        let out = invoke(mut self.plugins[at], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input)
+        let out = invoke(mut self.plugins[at], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input, faults)
         self.bindings.voter = none
         var provider = returned.value.plugin.take()!
         self.drain_logs(mut provider)
@@ -3238,6 +3243,28 @@ impl PluginHost {
         let s = self.services else return (0, 0)
         if s.value.commands.len() == 0 { return (0, 0) }
         return (s.value.commands.version(), s.value.permissions.version())
+    }
+
+    /// The plugin and handle of the management RPC method clients call as `method`,
+    /// `plugin:<id>/<name>`, where its plugin's calls run (CAL-2090).
+    pub fn rpc_method(self, method: String) -> (usize, u64)? {
+        let s = self.services else return none
+        let m = s.value.rpc.find(method) else return none
+        let i = self.find(m.plugin) else return none
+        if not self.calls_run(i) { return none }
+        return some((i, m.handle))
+    }
+
+    /// The management RPC methods of the plugins whose calls run, in load order, each plugin's in
+    /// the order it registered them (CAL-2090).
+    pub fn rpc_methods(self) -> List<RpcMethod> {
+        var out = List<RpcMethod>()
+        let s = self.services else return out
+        if s.value.rpc.len() == 0 { return out }
+        for i in 0..self.plugins.len() {
+            if self.calls_run(i) { out.extend(s.value.rpc.of(self.plugins[i].manifest.id)) }
+        }
+        return out
     }
 
     pub fn command_default(self, node: String, level: i32) -> bool {
@@ -3783,7 +3810,7 @@ impl PluginHost {
     // Runs plugin `i`'s call with the other plugins lent to a service frame (CAL-1760), the
     // permission provider `voter` among them, voting from there. Its services' faults are
     // settled once the call has ended with the services.
-    fn invoke_routed(mut self, i: usize, voter: u32?, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>) -> Outcome {
+    fn invoke_routed(mut self, i: usize, voter: u32?, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool) -> Outcome {
         var caller = self.plugins.remove(i)
         var others = List<Lent>()
         while let p = self.plugins.pop() {
@@ -3819,7 +3846,7 @@ impl PluginHost {
             frame.value.bindings.voter = self.bindings.voter.copy()
         }
         self.bindings.router = some(Router { at: lent_at })
-        let out = invoke(mut caller, mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input)
+        let out = invoke(mut caller, mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input, statuses_fault)
         self.bindings.router = none
         self.bindings.voter = none
         self.bindings.service_clock = 0
