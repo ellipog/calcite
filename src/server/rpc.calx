@@ -9,8 +9,9 @@
 /// thread as vanilla's `MinecraftApi.submit` does.
 ///
 /// Calcite adds one method of its own, `calcite:plugins`: each plugin's time, calls, faults,
-/// and heap, as `/profile plugins` shows them (CAL-1733). `rpc.discover` doesn't list it, so
-/// the document stays vanilla's.
+/// and heap, as `/profile plugins` shows them (CAL-1733), and the methods it registered. Plugins
+/// add theirs as `plugin:<id>/<name>` (CAL-2090), run on the server's thread as a global plugin
+/// call. `rpc.discover` lists none of them, so the document stays vanilla's.
 module server.rpc
 
 import chat.component.{Component}
@@ -19,6 +20,7 @@ import java.uuid.{Uuid}
 import json.gson.{JsonWriter}
 import json.strict.{Unread, parse_lenient}
 import json.tree.{Json, Member, get}
+import plugin.rpc_methods.{RpcMethod}
 import plugin.stats.{PluginRow, slot_name}
 import protocol.ids.{PROTOCOL_VERSION, game_version}
 import resources.identifier.{escape_java}
@@ -580,6 +582,13 @@ fn incoming(id: Json?, name: String, params: Json?, ready: bool) -> Step {
             return refused(id, Code.InvalidRequest, "Method cannot be dispatched pre server initialization: {name}")
         }
         return Step.Run(Run { id: id.copy(), method: name.copy(), name: String(CALCITE_PLUGINS), params: params.copy() })
+    }
+    // A plugin's method (CAL-2090): only the server's thread knows which plugins registered what.
+    if namespace == PLUGIN_NAMESPACE {
+        if not ready {
+            return refused(id, Code.InvalidRequest, "Method cannot be dispatched pre server initialization: {name}")
+        }
+        return Step.Run(Run { id: id.copy(), method: name.copy(), name: "{PLUGIN_NAMESPACE}:{path}", params: params.copy() })
     }
     if namespace != "minecraft" {
         return refused(id, Code.MethodNotFound, "Method not found: {name}")
@@ -1723,17 +1732,31 @@ pub interface Admin {
     fn rpc_set_rule(mut self, name: String, value: i32)
     /// Each plugin's row, as `/profile plugins` shows it, for `calcite:plugins` (CAL-1733).
     fn rpc_plugins(self) -> List<PluginRow>
+    /// The methods the plugins whose calls run registered, for `calcite:plugins` (CAL-2090).
+    fn rpc_plugin_methods(self) -> List<RpcMethod> {
+        return []
+    }
+    /// Runs the plugin method `called`, `plugin:<id>/<name>`, with the request's `params`
+    /// (CAL-2090): its result, or why it failed.
+    fn rpc_plugin(mut self, called: String, params: Json?) -> Json ! RpcError {
+        _ = params
+        fail RpcError { code: Code.MethodNotFound, data: some("Method not found: {called}") }
+    }
 }
 
 /// The name a `calcite:plugins` request runs under. Vanilla's names have no namespace, so it
 /// can't be one of theirs.
 pub const CALCITE_PLUGINS: str = "calcite:plugins"
 
+/// The namespace plugins' methods are called under, `plugin:<id>/<name>` (CAL-2090).
+pub const PLUGIN_NAMESPACE: str = "plugin"
+
 /// What `calcite:plugins` answers: each plugin, the most time a tick first, with its ID,
 /// version, runtime, whether it's enabled, its time a tick over about the last minute, its
-/// calls and their time since it loaded, its longest call, budget hits, faults, and heap, and the
-/// same for each handler it ran.
-pub fn plugins_json(rows: List<PluginRow>) -> Json {
+/// calls and their time since it loaded, its longest call, budget hits, faults, and heap, the
+/// same for each handler it ran, and the management RPC methods it registered, from
+/// `registered`, each with its name and description.
+pub fn plugins_json(rows: List<PluginRow>, registered: List<RpcMethod> = []) -> Json {
     var sorted = rows.copy()
     sorted.sort_by(|a, b| b.recent_ns.cmp(a.recent_ns))
     var items = List<Json>()
@@ -1749,6 +1772,12 @@ pub fn plugins_json(rows: List<PluginRow>) -> Json {
                 member("budget_hits", long(h.budget_hits)),
                 member("faults", long(h.faults)),
             ]))
+        }
+        var own_methods = List<Json>()
+        for reg in registered {
+            if reg.plugin == r.id {
+                own_methods.push(Json.Object([member("name", string(reg.method())), member("description", string(reg.description))]))
+            }
         }
         items.push(Json.Object([
             member("id", string(r.id)),
@@ -1767,6 +1796,7 @@ pub fn plugins_json(rows: List<PluginRow>) -> Json {
             member("worker_budget_hits", long(r.stage_hits)),
             member("worker_faults", long(r.stage_faults)),
             member("handlers", Json.Array(handlers)),
+            member("rpc_methods", Json.Array(own_methods)),
         ]))
     }
     return Json.Array(items)
@@ -1784,7 +1814,11 @@ pub fn call<A: Admin>(api: mut A, name: String, params: Json?, client: i32) -> J
         if params != none and not empty_array(params) {
             fail invalid_params(String("Expected no params, or an empty array"))
         }
-        return plugins_json(api.rpc_plugins())
+        return plugins_json(api.rpc_plugins(), api.rpc_plugin_methods())
+    }
+    // Vanilla's names, without their namespace, never have a `:`.
+    if name.starts_with("{PLUGIN_NAMESPACE}:") {
+        return try api.rpc_plugin(name.copy(), params.copy())
     }
     let info = method(name) else fail RpcError { code: Code.MethodNotFound, data: some("Method not found: {name}") }
     var given: Json? = none

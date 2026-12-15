@@ -14,7 +14,7 @@ module plugin.service_host
 import java.uuid.{Uuid}
 import plugin.abi_v1.{
     ABI_VERSION, AbiHandle, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
-    DATA_OWNER_WORLD, FEATURES_ALL, FEATURE_PLUGIN_EVENTS, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_SERVICE, HANDLE_TASK,
+    DATA_OWNER_WORLD, FEATURES_ALL, FEATURE_PLUGIN_EVENTS, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_RPC_METHOD, HANDLE_SERVICE, HANDLE_TASK,
     HANDLE_WORLD, HostV1, Invocation, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL,
     MESSAGE_TARGET_PLAYER, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT,
     STATUS_INTERNAL, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, TASK_OWNER_CHUNK,
@@ -25,6 +25,7 @@ import plugin.commands.{ArgumentParsers, CommandRegistry, VanillaParsers}
 import plugin.config.{PluginConfig}
 import plugin.manifest.{ID_MAX, Version, VersionReq, id_problem}
 import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, valid_node}
+import plugin.rpc_methods.{RpcMethod, RpcMethods}
 import plugin.services.{Clock, Delivery, Finder, Firing, Follows, Message, Place, Post, Randoms, Scheduler, Target, TaskBatch}
 import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, RegionalWrites, SetAside, Store}
 import plugin.text.{checked_wire, component_bytes, markup as parse_markup, plain, read_component}
@@ -273,6 +274,8 @@ pub struct Aside {
     targets: List<u8> = []
     // Its lookups of other plugins' services: each service's owner and name, and the lookup.
     looked: List<(String, String, Caller)> = []
+    // Its management RPC methods (CAL-2090).
+    rpc: List<RpcMethod> = []
 }
 
 /// The services, behind `HostV1`.
@@ -280,6 +283,8 @@ pub struct ServiceHost {
     pub store: Store
     pub permissions: Permissions
     pub commands: CommandRegistry
+    /// Plugins' management RPC methods (CAL-2090).
+    pub rpc: RpcMethods = RpcMethods {}
     pub randoms: Randoms
     pub clock: Clock
     elapsed: i64 = 0
@@ -301,6 +306,7 @@ pub struct ServiceHost {
     serial: u32
     next_slot: u32
     next_command: u32
+    next_rpc: u32 = 1
     next_service: u64
     // Whether some plugin exports a service now, kept as exports land and leave.
     exporting: bool = false
@@ -342,6 +348,16 @@ impl ServiceHost {
             return status
         }
         self.next_command += 1
+        out = h
+        return STATUS_OK
+    }
+
+    /// `rpc_register` for the plugin `ctx` is a call of (CAL-2090).
+    pub fn register_rpc(mut self, ctx: CtxToken, name: String, description: String, out: mut AbiHandle) -> i32 {
+        let h = handle_of(HANDLE_RPC_METHOD, u64(self.next_rpc))
+        let status = self.rpc.register(self.plugin_of(ctx), h.raw, name, description)
+        if status != STATUS_OK { return status }
+        self.next_rpc += 1
         out = h
         return STATUS_OK
     }
@@ -415,8 +431,8 @@ impl ServiceHost {
         }
     }
 
-    /// Drops plugin `id` as it unloads: its exports, commands, nodes, tasks, mail, I/O and streams. Its
-    /// saved data stays with the host.
+    /// Drops plugin `id` as it unloads: its exports, commands, RPC methods, nodes, tasks, mail, I/O
+    /// and streams. Its saved data stays with the host.
     pub fn remove_plugin(mut self, id: String) {
         self.invalidate_calls(id)
         _ = self.plugins.remove(id.copy())
@@ -424,6 +440,7 @@ impl ServiceHost {
         _ = self.take_lookups(id)
         self.recount_exports()
         self.commands.unregister(id)
+        self.rpc.unregister(id)
         self.permissions.unregister(id)
         self.scheduler.drop_plugin(id)
         self.post.drop_plugin(id)
@@ -505,9 +522,9 @@ impl ServiceHost {
     }
 
     /// Sets plugin `id`'s registrations aside as a live reload swaps its versions, the old one's
-    /// `on_unload` done (CAL-1734): its commands, permission nodes and tasks go, its configuration
-    /// is read again, and what the new version starts of async I/O is held. Its data, sessions,
-    /// mail and random streams stay. Its services wait aside while the new version exports its
+    /// `on_unload` done (CAL-1734): its commands, RPC methods, permission nodes and tasks go, its
+    /// configuration is read again, and what the new version starts of async I/O is held. Its
+    /// data, sessions, mail and random streams stay. Its services wait aside while the new version exports its
     /// own, and its lookups of other plugins' services are forgotten, as the new version makes
     /// its own (CAL-2045). None where I/O is held already, as on a hot restart's probation.
     /// `put_back` sets it all back where the new version fails to load; `let_go` keeps the new
@@ -525,6 +542,7 @@ impl ServiceHost {
             io: self.io.handles_of(id),
         }
         aside.looked = self.take_lookups(id)
+        aside.rpc = self.rpc.of(id)
         var old = List<Service>()
         if let p = mut self.plugins.find(id) {
             aside.config = some(p.config.copy())
@@ -537,6 +555,7 @@ impl ServiceHost {
         self.swapping.insert(id.copy(), old)
         self.recount_exports()
         self.commands.unregister(id)
+        self.rpc.unregister(id)
         self.permissions.unregister(id)
         self.scheduler.drop_plugin(id)
         return some(aside)
@@ -551,6 +570,7 @@ impl ServiceHost {
         self.invalidate_calls(id)
         self.io.end_reload(id, aside.io, false)
         self.commands.restore_plugin(id.copy(), aside.commands)
+        self.rpc.restore_plugin(id.copy(), aside.rpc)
         self.permissions.restore_plugin(id.copy(), aside.permissions)
         self.scheduler.restore_plugin(id.copy(), aside.scheduler)
         self.post.drop_sent_since(id.copy(), aside.post)
@@ -1290,6 +1310,10 @@ impl HostV1 for ServiceHost {
 
     fn command_register(mut self, ctx: CtxToken, spec: List<u8>, out: mut AbiHandle) -> i32 {
         return self.register_command(ctx, spec, mut out, VanillaParsers {})
+    }
+
+    fn rpc_register(mut self, ctx: CtxToken, name: String, description: String, out: mut AbiHandle) -> i32 {
+        return self.register_rpc(ctx, name, description, mut out)
     }
 
     fn command_reply(mut self, ctx: CtxToken, text: List<u8>, failure: bool) -> i32 {

@@ -1,0 +1,199 @@
+/// Plugins' management RPC methods (CAL-2090): each method a plugin registers with `rpc_register`
+/// as it loads, which management server clients call as `plugin:<id>/<name>`. A call runs on the
+/// server's thread as a global `rpc` call, its input the request's `params` as JSON text and its
+/// output the result's. `rpc.discover` doesn't list them, so its document stays vanilla's;
+/// `calcite:plugins` lists each plugin's with their descriptions. A plugin's methods go when it's
+/// disabled or unloads, and a live reload sets them aside for the new version's own.
+module plugin.rpc_methods
+
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_OK}
+import std.text.utf8.{decode_lossy_unicode}
+
+/// The most bytes a method's name has.
+pub const MOST_NAME: usize = 64
+/// The most bytes a method's description has.
+pub const MOST_DESCRIPTION: usize = 256
+/// The most bytes of a plugin's output a failed call's error carries as its `data`.
+pub const MOST_ERROR_DATA: usize = 1024
+/// The namespace plugins' methods are called under.
+pub const NAMESPACE: str = "plugin"
+
+/// A method a plugin registered: the plugin's ID, its name, its description and its handle.
+pub struct RpcMethod {
+    pub plugin: String
+    pub name: String
+    pub description: String
+    pub handle: u64
+}
+
+impl RpcMethod {
+    /// Its name as clients call it, `plugin:<id>/<name>`.
+    pub fn method(self) -> String {
+        return "{NAMESPACE}:{self.plugin}/{self.name}"
+    }
+}
+
+/// Every plugin's methods, in the order they were registered.
+pub struct RpcMethods {
+    methods: List<RpcMethod> = []
+}
+
+impl RpcMethods {
+    pub fn new() -> RpcMethods {
+        return RpcMethods {}
+    }
+
+    /// `rpc_register` for `plugin`, the method `name` kept under `handle`: `bad_argument` for a
+    /// name or description out of bounds, `conflict` for a name `plugin` has already.
+    pub fn register(mut self, plugin: String, handle: u64, name: String, description: String) -> i32 {
+        if not name_ok(name) or description.len() > MOST_DESCRIPTION {
+            return STATUS_BAD_ARGUMENT
+        }
+        for m in self.methods {
+            if m.plugin == plugin and m.name == name {
+                return STATUS_CONFLICT
+            }
+        }
+        self.methods.push(RpcMethod { plugin: plugin.copy(), name: name.copy(), description: description.copy(), handle: handle })
+        return STATUS_OK
+    }
+
+    /// Drops `plugin`'s methods.
+    pub fn unregister(mut self, plugin: String) {
+        self.methods.retain(|m| m.plugin != plugin)
+    }
+
+    /// `plugin`'s methods, in the order it registered them.
+    pub fn of(self, plugin: String) -> List<RpcMethod> {
+        var out = List<RpcMethod>()
+        for m in self.methods {
+            if m.plugin == plugin {
+                out.push(m.copy())
+            }
+        }
+        return out
+    }
+
+    /// Sets `plugin`'s methods back to `saved`, as a failed live reload finds them, dropping those
+    /// its new version registered.
+    pub fn restore_plugin(mut self, plugin: String, saved: own List<RpcMethod>) {
+        self.unregister(plugin)
+        self.methods.extend(saved)
+    }
+
+    /// The method clients call as `method`, `plugin:<id>/<name>`.
+    pub fn find(self, method: String) -> RpcMethod? {
+        for m in self.methods {
+            if m.method() == method {
+                return some(m.copy())
+            }
+        }
+        return none
+    }
+
+    /// How many methods there are.
+    pub fn len(self) -> usize {
+        return self.methods.len()
+    }
+}
+
+/// Whether `name` can be a method's: 1 to `MOST_NAME` bytes of `a` to `z`, `0` to `9`, `_`, `-`,
+/// `.` and `/`, not starting or ending with `/`, so `plugin:<id>/<name>` reads as an identifier.
+pub fn name_ok(name: String) -> bool {
+    if name.is_empty() or name.len() > MOST_NAME {
+        return false
+    }
+    let bytes = name.to_bytes()
+    if bytes[0] == b'/' or bytes[bytes.len() - 1] == b'/' {
+        return false
+    }
+    for b in bytes {
+        let allowed = (b >= b'a' and b <= b'z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'-' or b == b'.' or b == b'/'
+        if not allowed {
+            return false
+        }
+    }
+    return true
+}
+
+/// The `data` of the error a call that returned a negative status answers: its output as text,
+/// what isn't UTF-8 read as U+FFFD, cut to at most `MOST_ERROR_DATA` bytes where a character
+/// starts; none where it set no output.
+pub fn error_data(output: List<u8>) -> String? {
+    if output.is_empty() {
+        return none
+    }
+    let text = decode_lossy_unicode(output, 0, output.len())
+    if text.len() <= MOST_ERROR_DATA {
+        return some(text)
+    }
+    let bytes = text.to_bytes()
+    var cut = MOST_ERROR_DATA
+    while cut > 0 and (bytes[cut] & 0xc0) == 0x80 {
+        cut -= 1
+    }
+    return String.from_utf8(bytes[..cut])
+}
+
+@test
+fn names() {
+    assert(name_ok(String("echo")))
+    assert(name_ok(String("players/kick.all-now_2")))
+    assert(not name_ok(String("")))
+    assert(not name_ok(String("/echo")))
+    assert(not name_ok(String("echo/")))
+    assert(not name_ok(String("Echo")))
+    assert(not name_ok(String("e:cho")))
+    assert(not name_ok(String("é")))
+    var long = String()
+    for _ in 0..MOST_NAME { long = "{long}a" }
+    assert(name_ok(long))
+    assert(not name_ok("{long}a"))
+}
+
+@test
+fn registry() {
+    var r = RpcMethods.new()
+    assert(r.register(String("a"), 1, String("echo"), String("Echoes")) == STATUS_OK)
+    assert(r.register(String("a"), 2, String("echo"), String("Again")) == STATUS_CONFLICT)
+    assert(r.register(String("b"), 3, String("echo"), String("")) == STATUS_OK)
+    assert(r.register(String("b"), 4, String("bad name"), String("")) == STATUS_BAD_ARGUMENT)
+    var long = String()
+    for _ in 0..MOST_DESCRIPTION + 1 { long = "{long}d" }
+    assert(r.register(String("b"), 5, String("long"), long) == STATUS_BAD_ARGUMENT)
+    assert(r.find(String("plugin:a/echo"))!.handle == 1)
+    assert(r.find(String("plugin:b/echo"))!.handle == 3)
+    assert(r.find(String("plugin:c/echo")) == none)
+    let saved = r.of(String("a"))
+    r.unregister(String("a"))
+    assert(r.find(String("plugin:a/echo")) == none)
+    assert(r.register(String("a"), 6, String("other"), String("")) == STATUS_OK)
+    r.restore_plugin(String("a"), saved)
+    assert(r.find(String("plugin:a/other")) == none)
+    assert(r.find(String("plugin:a/echo"))!.handle == 1)
+    assert(r.len() == 2)
+}
+
+@test
+fn error_text() {
+    assert(error_data([]) == none)
+    assert(error_data(String("no such home").to_bytes()) == some(String("no such home")))
+    assert(error_data([0x61, 0xff, 0x62]) == some(String("a\u{fffd}b")))
+    // 1023 ASCII bytes then a two-byte character, which would end past the limit, so it goes.
+    var bytes = List<u8>()
+    for _ in 0..MOST_ERROR_DATA - 1 { bytes.push(b'x') }
+    bytes.push(0xc3)
+    bytes.push(0xa9)
+    bytes.push(b'y')
+    let cut = error_data(bytes)!
+    assert(cut.len() == MOST_ERROR_DATA - 1)
+    // Exactly at the limit, a character that ends there stays.
+    var fits = List<u8>()
+    for _ in 0..MOST_ERROR_DATA - 2 { fits.push(b'x') }
+    fits.push(0xc3)
+    fits.push(0xa9)
+    fits.push(b'z')
+    let kept = error_data(fits)!
+    assert(kept.len() == MOST_ERROR_DATA)
+    assert(kept.ends_with("\u{e9}"))
+}
