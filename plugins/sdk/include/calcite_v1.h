@@ -863,7 +863,14 @@ CALCITE_V1_IMPORT("player_transfer") int32_t calcite_v1_player_transfer(uint64_t
  * calls began. A mob's handle outside them returns `unsupported`. (ID 40)
  */
 CALCITE_V1_IMPORT("entity_snapshot") int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
-/* Spawns an entity, as `/summon` does. (ID 41) */
+/* Spawns an entity, as `/summon` does, once the call returns. It takes its ID and UUID in the
+ * call, in the order `/summon` would, and an ender dragon's parts take the next ones; a mount or
+ * rider `/summon` adds with it, such as a spider jockey's, takes its own after the call's other
+ * spawns. Only in a command's call: elsewhere it returns `wrong_phase`. Returns `out_of_region`
+ * for another world or a position outside the calling region, `wrong_scope` in a global command's
+ * call, and `denied` for a type that can't be summoned or, on peaceful, one `/summon` refuses
+ * there. A call that faults spawns nothing. (ID 41)
+ */
 CALCITE_V1_IMPORT("entity_spawn") int32_t calcite_v1_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
 /* Removes an entity without killing it, dropping nothing. (ID 42) */
 CALCITE_V1_IMPORT("entity_remove") int32_t calcite_v1_entity_remove(uint64_t ctx, uint64_t entity);

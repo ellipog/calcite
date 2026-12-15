@@ -35,6 +35,12 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 }
 ```
 
+结构体没有列出的组件永远不会运行。除非插件在别处用到它的名字（例如安排任务时会用到任务组件的名字），否则构建会在它的属性处失败：
+
+```text
+`count` is an `@every` timer that no `@plugin` struct lists, so it never runs: add `count: Count` to the plugin's `@plugin` struct
+```
+
 [编写第一个原生 Calx 插件](../../docs/plugins/first-plugin.md)演示了如何构建并加载插件。
 
 ## 上下文与作用域 {#contexts-and-scopes}
