@@ -112,16 +112,16 @@ Plugins go in `plugins/`, beside `server.properties`:
 
 Install a WASM plugin **one way only**: put `plugins/hello.calcite` with just `plugin.toml` and `plugin.wasm` at the root of the zip, or place `plugins/hello.wasm` and `plugins/hello.toml` side by side.
 
-Calcite prefers a native library matching the server's OS and CPU (for example, `native/linux-x64.so`). If the plugin ID isn't in `trusted-plugins`, Calcite refuses that bundle rather than falling back to WASM. With no native match, it uses `plugin.wasm` if present.
+Calcite prefers a native library matching the server's OS and CPU (for example, `native/linux-x64.so`). If the plugin ID isn't in `trusted-plugins`, Calcite refuses that bundle rather than falling back to WASM, unless `wasm-plugins` names it. With no native match, it uses `plugin.wasm` if present.
 
-To run a plugin's `plugin.wasm` instead, add its ID to `wasm-plugins` (comma-separated). It then runs on WASM even where it has a native build or isn't in `trusted-plugins`, and a listed plugin with no `plugin.wasm` isn't loaded. `wasm-plugins=*` does the same for every plugin with a `plugin.wasm`. A plugin without one loads as it would without the setting, and the console names it once ("runs native: it has no WASM build"). `*` and IDs can be combined, and the listed IDs stay strict.
+To run a plugin's `plugin.wasm` instead, add its ID to `wasm-plugins` (comma-separated). It then runs on WASM even where it has a native build or isn't in `trusted-plugins`, and a listed plugin with no `plugin.wasm` isn't loaded. `wasm-plugins=*` does the same for every plugin with a `plugin.wasm`. A plugin without one loads as it would without the setting, and the console names it once ("runs native: it has no WASM build for wasm-plugins=*"). `*` and IDs can be combined: a listed ID with no `plugin.wasm` is still refused.
 
-A plugin forced to WASM keeps its capabilities: a trusted one still gets every capability it asks for, and each of them works on WASM. Its `data/` pack isn't loaded, because only trusted native plugins load one. It also runs differently:
+A plugin forced to WASM keeps its capabilities: a trusted one still gets every capability it asks for except `session_op`, as natively, and each of them works on WASM. Its `data/` pack isn't loaded, because only trusted native plugins load one. It also runs differently:
 
 - `usize` and `isize` are 32 bits, not 64.
-- `plugin-heap-mb` caps its whole memory, which lasts between calls and never shrinks, rather than what one call holds.
-- A call over its time budget is stopped where it is, about 1 ms past it (16 ms on Windows). A native call runs until its fuel runs out, and one that returns late counts as a fault.
-- After a panic, a trap or a call stopped over its budget, every later call faults until the plugin is reloaded. A native plugin's next call runs as usual.
+- `plugin-heap-mb` caps the memory of each of its instances rather than what one call holds, and that memory lasts between calls and never shrinks. Its calls share one instance, and a terrain plugin has up to 16 more for its worldgen stages.
+- A call over its time budget is stopped where it is, about 1 ms past it (16 ms on Windows). A native call is stopped only when its fuel runs out, where it was built with fuel, and one that returns late counts as a fault.
+- After a panic, a trap or a call stopped over its budget, every later call faults until the plugin is reloaded, though its worldgen stages get a fresh instance. A native plugin's next call runs as usual.
 
 A replay runs the plugins in `plugins/` with the current `calcite.properties`, whatever the recording ran. Replaying a recording with a different `wasm-plugins` matches only where both builds behave the same.
 
