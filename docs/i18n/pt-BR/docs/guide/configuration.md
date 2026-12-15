@@ -114,6 +114,17 @@ Para instalar um plugin WASM, escolha **uma só opção**: coloque `plugins/hell
 
 O Calcite dá preferência à biblioteca nativa que corresponde ao sistema operacional e à CPU do servidor (por exemplo, `native/linux-x64.so`). Nesse caso, se o ID do plugin não estiver em `trusted-plugins`, o Calcite recusa o pacote em vez de usar WASM. Se não houver correspondência, usa `plugin.wasm` quando disponível.
 
+Para usar o `plugin.wasm` de um plugin no lugar, adicione o ID dele a `wasm-plugins` (separados por vírgula). Ele passa a rodar em WASM mesmo que tenha um build nativo ou não esteja em `trusted-plugins`, e um plugin listado sem `plugin.wasm` não é carregado. `wasm-plugins=*` faz o mesmo com todos os plugins que têm `plugin.wasm`. Um que não tenha é carregado como seria sem a opção, e o console o cita uma vez ("roda de forma nativa: ele não tem build WASM"). É possível combinar `*` e IDs, e os IDs listados continuam estritos.
+
+Um plugin forçado a WASM mantém suas capacidades: um confiável continua recebendo todas as que pede, e todas funcionam em WASM. O pacote `data/` dele não é carregado, porque só plugins nativos confiáveis carregam um. Ele também roda de outro jeito:
+
+- `usize` e `isize` têm 32 bits, não 64.
+- `plugin-heap-mb` limita toda a memória dele, que dura entre chamadas e nunca diminui, e não o que uma única chamada ocupa.
+- Uma chamada que passa do orçamento de tempo é interrompida onde estiver, cerca de 1 ms depois (16 ms no Windows). Uma chamada nativa segue até o combustível acabar, e uma que termina atrasada conta como falha.
+- Depois de um pânico, uma trap ou uma chamada interrompida por passar do orçamento, todas as chamadas seguintes falham até o plugin ser recarregado. Num plugin nativo, a próxima chamada roda normalmente.
+
+Um replay roda os plugins de `plugins/` com o `calcite.properties` atual, seja qual for o que a gravação rodou. Repetir uma gravação com outro `wasm-plugins` só bate se os dois builds se comportarem igual.
+
 O Wasmtime é uma biblioteca compartilhada, separada do manifesto do plugin. Ao carregar o primeiro plugin WASM, o servidor procura primeiro o arquivo indicado por `CALCITE_WASMTIME` e depois `libwasmtime.so`, `wasmtime.dll` ou `libwasmtime.dylib` ao lado do executável do servidor. Ele não baixa o Wasmtime automaticamente.
 
 Os nomes das entradas do pacote não podem se repetir. O limite é de 512 MiB tanto em disco quanto após a descompactação, com no máximo 128 MiB por entrada e 1 MiB para `plugin.toml`. Um plugin nativo pode registrar até 128 linhas e 64 KiB por chamada, contando as quebras de linha dentro das mensagens.
