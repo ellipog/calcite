@@ -1,727 +1,727 @@
 ---
-title: Events
-description: Every calcite_v1 event, the scopes its handlers run in, and its fields.
+title: 事件
+description: calcite_v1 的所有事件，以及其处理器运行的作用域和事件字段。
 ---
 
-# Events
+# 事件
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-Subscribe once per event and priority with `event_subscribe`. For `CallKind.event`, the callback target is the event ID. If the plugin subscribes to that event at multiple priorities, the low 32 bits still hold the ID and the high 32 bits hold the priority plus one. Within a priority, plugins run in dependency order, then by ID. The SDK runs matching handlers in plugin field order.
+使用 `event_subscribe` 按事件和优先级订阅，每个组合只订阅一次。对于 `CallKind.event`，回调目标为事件 ID。如果插件以多个优先级订阅此事件，低 32 位仍为事件 ID，高 32 位为优先级加一。同一优先级内，插件先按依赖顺序执行，再按 ID 执行。SDK 按插件字段顺序调用匹配的处理器。
 
-The handler reads the fields with `invocation_input`, an NBT compound keyed by field name, changes mutable ones with `event_set_field`, and cancels a cancellable event with `event_cancel`. Cancellation does not stop dispatch. Later handlers can undo it until `observe`, which is read-only.
+处理器使用 `invocation_input` 读取字段，得到以字段名为键的 NBT 复合标签；使用 `event_set_field` 更改可变字段，使用 `event_cancel` 取消可取消的事件。取消不会停止分发。后续处理器可以撤销取消，直到只读的 `observe` 阶段。
 
-Field types map to NBT tags: integers, floats and bools to their tags (a bool as a byte), handles to longs, `str` to a string, `text` to a text component, `item` to an item stack compound, `nbt` to a compound, `block_pos` to an int array of 3, `vec3` to a list of 3 doubles, and `list:` to a list. An optional field is left out when it has no value.
+字段类型映射到 NBT 标签：整数、浮点数和布尔值使用各自的标签（布尔值用字节），句柄用长整数，`str` 用字符串，`text` 用文本组件，`item` 用物品堆叠复合标签，`nbt` 用复合标签，`block_pos` 用长度为 3 的整数数组，`vec3` 用包含 3 个双精度浮点数的列表，`list:` 用列表。可选字段没有值时会省略。
 
 ## status_ping
 
-A client pinged the server list. Changing the fields changes the reply.
+客户端向服务器列表发出了探测请求。更改字段会更改应答。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 0 | 1.0 | net | 否 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | 否 | The pinging connection. |
-| `protocol` | `u32` | 否 | The protocol version the client said it speaks. |
-| `motd` | `text` | 是 | The message of the day. |
-| `online` | `i32` | 是 | The player count shown. |
-| `max_players` | `i32` | 是 | The maximum shown. |
-| `version_name` | `str` | 是 | The version name shown. |
+| `connection` | [`handle:connection`](README.md#handles) | 否 | 发出探测请求的连接。 |
+| `protocol` | `u32` | 否 | 客户端声明使用的协议版本。 |
+| `motd` | `text` | 是 | 服务器的每日消息。 |
+| `online` | `i32` | 是 | 显示的玩家人数。 |
+| `max_players` | `i32` | 是 | 显示的人数上限。 |
+| `version_name` | `str` | 是 | 显示的版本名称。 |
 
 ## pre_auth
 
-A client started logging in, before authentication. Cancelling refuses it with the reason.
+客户端开始登录，尚未进行身份验证。取消会拒绝登录并告知原因。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 1 | 1.0 | net | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | 否 | The connection. |
-| `name` | `str` | 否 | The name the client gave. |
-| `address` | `str` | 否 | The client's address, or the forwarded one behind a proxy. |
-| `reason` | `text` | 是 | Why it's refused, if cancelled. |
+| `connection` | [`handle:connection`](README.md#handles) | 否 | 连接。 |
+| `name` | `str` | 否 | 客户端提供的名称。 |
+| `address` | `str` | 否 | 客户端地址；使用代理时为转发的地址。 |
+| `reason` | `text` | 是 | 取消时拒绝登录的原因。 |
 
 ## configuration_start
 
-A connection entered the configuration state, after login or when sent back to it.
+连接已进入配置状态，可能是在登录后首次进入，也可能是被送回该状态。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 2 | 1.0 | net | 否 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | 否 | The connection. |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
+| `connection` | [`handle:connection`](README.md#handles) | 否 | 连接。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 
 ## player_join
 
-A player joined and is in the world. A hot restart's carried players get `hot_restart_adopt` in its place.
+玩家已加入并进入世界。通过热重启交接的玩家会改为触发 `hot_restart_adopt`。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 3 | 1.0 | region | 否 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `message` | `text` | 是 | The join message, left out to send none. Optional. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `message` | `text` | 是 | 加入消息；省略则不发送。 可选。 |
 
 ## player_quit
 
-A player left.
+玩家已离开。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 4 | 1.0 | region | 否 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `message` | `text` | 是 | The quit message, left out to send none. Optional. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `message` | `text` | 是 | 离开消息；省略则不发送。 可选。 |
 
 ## player_kick
 
-A player is being kicked. Cancelling keeps them.
+玩家正在被踢出。取消会让玩家留在服务器中。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 5 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `reason` | `text` | 是 | The reason they see. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `reason` | `text` | 是 | 向玩家显示的原因。 |
 
 ## player_move_block
 
-A player moved into another block. Listeners are asked only about moves the server accepts. Cancelling makes the server reject the move the way it rejects one itself: the player is corrected back, velocity is zeroed, and what the move already caused before the rejection (support resend, step sounds, game events, jump, fall reset, chunks loaded to check it) stays, as for any rejected move.
+玩家移动到了另一个方块。监听器只会收到服务器接受的移动。取消会让服务器按正常流程拒绝移动：将玩家纠正回原位并将速度清零。拒绝前已产生的结果（重发支撑方块、脚步声、游戏事件、跳跃、重置下落状态、为检查移动而加载的区块）不撤销，与其他被拒绝的移动相同。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 6 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `from` | `block_pos` | 否 | The block they left. |
-| `to` | `block_pos` | 否 | The block they entered. |
-| `cause` | [`enum:MoveCause`](types.md#movecause) | 否 | Why they moved. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `from` | `block_pos` | 否 | 离开的方块。 |
+| `to` | `block_pos` | 否 | 进入的方块。 |
+| `cause` | [`enum:MoveCause`](types.md#movecause) | 否 | 玩家移动的原因。 |
 
 ## player_teleport
 
-A player is about to teleport.
+玩家即将传送。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 7 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `from` | `vec3` | 否 | Where they are. |
-| `to` | `vec3` | 是 | Where they're going. |
-| `to_world` | [`handle:world`](README.md#handles) | 是 | The world they're going to. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `from` | `vec3` | 否 | 玩家当前的位置。 |
+| `to` | `vec3` | 是 | 玩家要前往的位置。 |
+| `to_world` | [`handle:world`](README.md#handles) | 是 | 玩家即将前往的世界。 |
 
 ## player_change_world
 
-A player arrived in another world.
+玩家已到达另一个世界。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 8 | 1.0 | region | 否 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `from` | [`handle:world`](README.md#handles) | 否 | The world they left. |
-| `to` | [`handle:world`](README.md#handles) | 否 | The world they're in now. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `from` | [`handle:world`](README.md#handles) | 否 | 玩家离开的世界。 |
+| `to` | [`handle:world`](README.md#handles) | 否 | 玩家当前所在的世界。 |
 
 ## player_respawn
 
-A player is respawning.
+玩家正在重生。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 9 | 1.0 | region | 否 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `world` | [`handle:world`](README.md#handles) | 是 | The world they respawn in. |
-| `at` | `vec3` | 是 | Where they respawn. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 是 | 玩家重生的世界。 |
+| `at` | `vec3` | 是 | 玩家的重生位置。 |
 
 ## player_chat
 
-A player sent a signed chat message. It can be cancelled or masked with vanilla's filter mask, never altered, so its signature holds (D45).
+玩家发送了一条已签名的聊天消息。可以取消消息或使用原版过滤掩码遮盖内容，但不能修改原文，以保留签名有效性（D45）。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 10 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `message` | `str` | 否 | The message. |
-| `filter_mask` | `nbt` | 是 | Vanilla's filter mask: `type`, and `mask` as a long array for a partial mask. Optional. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `message` | `str` | 否 | 消息。 |
+| `filter_mask` | `nbt` | 是 | 原版过滤掩码：`type`；部分遮盖时还包含长整数数组 `mask`。 可选。 |
 
 ## command_preprocess
 
-A command is about to run, from a player in their region or from the console at the barrier.
+命令即将执行，由玩家在其区域内发出，或由控制台在同步屏障处发出。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 11 | 1.0 | region, global | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player who sent it, left out for the console. Optional. |
-| `command` | `str` | 是 | The command, without the `/`. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 发出命令的玩家；由控制台发出时省略。 可选。 |
+| `command` | `str` | 是 | 命令，不含开头的 `/`。 |
 
 ## player_interact_block
 
-A player used an item on a block, or clicked it with an empty hand.
+玩家对方块使用了物品，或空手点击了方块。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 12 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `pos` | `block_pos` | 否 | The block. |
-| `face` | [`enum:Face`](types.md#face) | 否 | The face clicked. |
-| `hand` | [`enum:Hand`](types.md#hand) | 否 | The hand used. |
-| `item` | `item` | 否 | The item in that hand, left out if empty. Optional. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 方块。 |
+| `face` | [`enum:Face`](types.md#face) | 否 | 被点击的方块面。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
+| `item` | `item` | 否 | 该手持有的物品；空手时省略。 可选。 |
 
 ## player_interact_entity
 
-A player used an item on an entity, or clicked it with an empty hand.
+玩家对实体使用了物品，或空手点击了实体。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 13 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `entity` | [`handle:entity`](README.md#handles) | 否 | The entity. |
-| `hand` | [`enum:Hand`](types.md#hand) | 否 | The hand used. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
 
 ## block_break
 
-A player broke a block. Cancelling restores it. A break can't be cancelled when the advancement rewards it sets off run something the server can't take back, such as a plugin command or a change to another player: by then the block is gone and the reward function has run, so `event_cancel` returns `denied`. Its `drops` and `xp` can still be changed, except a kind of which some has already spawned, such as a chest's contents or a furnace's XP: `event_set_field` returns `denied` for it.
+玩家破坏了方块。取消会恢复方块。如果破坏触发的进度奖励执行了服务器无法撤销的操作（例如插件命令或更改另一名玩家），则无法取消：此时方块已消失，奖励函数也已运行，`event_cancel` 会返回 `denied`。仍可更改 `drops` 和 `xp`，但已生成过的类别（例如箱子内的物品或熔炉的经验）除外；对该类别调用 `event_set_field` 会返回 `denied`。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 14 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `pos` | `block_pos` | 否 | The block. |
-| `state` | `u32` | 否 | Its runtime block-state ID. |
-| `drops` | `list:item` | 是 | What it drops. |
-| `xp` | `i32` | 是 | The experience it drops. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 方块。 |
+| `state` | `u32` | 否 | 其运行时方块状态 ID。 |
+| `drops` | `list:item` | 是 | 掉落的物品。 |
+| `xp` | `i32` | 是 | 掉落的经验值。 |
 
 ## block_place
 
-A player placed a block. Cancelling removes it and gives the item back.
+玩家放置了方块。取消会移除方块并归还物品。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 15 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `pos` | `block_pos` | 否 | Where it was placed. |
-| `state` | `u32` | 是 | Its runtime block-state ID. |
-| `against` | `block_pos` | 否 | The block it was placed against. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 放置位置。 |
+| `state` | `u32` | 是 | 其运行时方块状态 ID。 |
+| `against` | `block_pos` | 否 | 放置时所依附的方块。 |
 
 ## item_drop
 
-A player dropped an item. Cancelling keeps it in their inventory.
+玩家丢出了物品。取消会将物品留在其物品栏中。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 16 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `item` | `item` | 是 | The stack dropped. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 是 | 丢出的物品堆叠。 |
 
 ## item_pickup
 
-A player is about to pick up an item entity.
+玩家即将拾取物品实体。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 17 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `entity` | [`handle:entity`](README.md#handles) | 否 | The item entity. |
-| `item` | `item` | 否 | Its stack. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 物品实体。 |
+| `item` | `item` | 否 | 其物品堆叠。 |
 
 ## item_consumed
 
-A player finished eating or drinking an item. Cancelling keeps the item and gives no effect.
+玩家吃完或喝完了物品。取消会保留物品且不产生效果。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 18 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `item` | `item` | 否 | The stack. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 否 | 物品堆叠。 |
 
 ## inventory_click
 
-A player clicked in an open container or their inventory, a virtual container included.
+玩家点击了打开的容器或自己的物品栏，包括虚拟容器。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 19 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `inventory` | [`handle:inventory`](README.md#handles) | 否 | The open inventory. |
-| `slot` | `i32` | 否 | The slot, or -999 for outside the window. |
-| `button` | `i32` | 否 | The mouse button or hotbar key. |
-| `action` | [`enum:ClickAction`](types.md#clickaction) | 否 | What the click does. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | 否 | 打开的物品栏。 |
+| `slot` | `i32` | 否 | 槽位；点击窗口外时为 -999。 |
+| `button` | `i32` | 否 | 鼠标按键或快捷栏按键。 |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | 否 | 点击执行的操作。 |
 
 ## container_open
 
-A player is opening a container.
+玩家正在打开容器。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 20 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `pos` | `block_pos` | 否 | The container's block, left out for one without a block, such as an entity's. Optional. |
-| `inventory` | [`handle:inventory`](README.md#handles) | 否 | The container's inventory. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 容器所在的方块。如果容器没有对应方块（例如实体的容器），则省略。 可选。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | 否 | 容器的物品栏。 |
 
 ## container_close
 
-A player closed a container.
+玩家关闭了容器。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 21 | 1.0 | region | 否 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `inventory` | [`handle:inventory`](README.md#handles) | 否 | The container's inventory. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | 否 | 容器的物品栏。 |
 
 ## craft_item
 
-A player is taking a crafting result.
+玩家正在取出合成结果。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 22 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `recipe` | `str` | 否 | The recipe's ID. |
-| `result` | `item` | 是 | The result. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `recipe` | `str` | 否 | 配方 ID。 |
+| `result` | `item` | 是 | 结果。 |
 
 ## entity_spawn
 
-An entity is about to spawn. Cancelling stops it.
+实体即将生成。取消会阻止生成。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 23 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | 否 | The entity. |
-| `reason` | [`enum:SpawnReason`](types.md#spawnreason) | 否 | Why it spawns. |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `reason` | [`enum:SpawnReason`](types.md#spawnreason) | 否 | 实体生成的原因。 |
 
 ## entity_remove
 
-An entity was removed: killed, discarded or despawned.
+实体已被移除，可能是被杀死、被丢弃或自然消失。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 24 | 1.0 | region | 否 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | 否 | The entity. |
-| `reason` | `str` | 否 | Vanilla's removal reason, such as `killed` or `discarded`. |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `reason` | `str` | 否 | 原版移除原因，例如 `killed` 或 `discarded`。 |
 
 ## entity_damage
 
-An entity is about to take damage.
+实体即将受到伤害。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 25 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | 否 | The entity. |
-| `source` | [`handle:registry_entry`](README.md#handles) | 否 | The damage type. |
-| `attacker` | [`handle:entity`](README.md#handles) | 否 | The attacking entity, if any. Optional. |
-| `amount` | `f32` | 是 | The damage, before armor. |
-| `knockback` | `f64` | 是 | The knockback strength. |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | 否 | 伤害类型。 |
+| `attacker` | [`handle:entity`](README.md#handles) | 否 | 攻击实体（如有）。 可选。 |
+| `amount` | `f32` | 是 | 护甲减免前的伤害。 |
+| `knockback` | `f64` | 是 | 击退强度。 |
 
 ## entity_death
 
-A living entity died.
+生物实体已死亡。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 26 | 1.0 | region | 否 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | 否 | The entity. |
-| `killer` | [`handle:player`](README.md#handles) | 否 | The player who hurt it in the last 100 ticks, if any. Optional. |
-| `weapon` | `item` | 否 | What the killer held, as a snapshot. Optional. |
-| `drops` | `list:item` | 是 | What it drops. |
-| `xp` | `i32` | 是 | The experience it drops. |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `killer` | [`handle:player`](README.md#handles) | 否 | 最近 100 刻内伤害过该实体的玩家（如有）。 可选。 |
+| `weapon` | `item` | 否 | 击杀者手持物品的快照。 可选。 |
+| `drops` | `list:item` | 是 | 掉落的物品。 |
+| `xp` | `i32` | 是 | 掉落的经验值。 |
 
 ## entity_heal
 
-A living entity is about to heal.
+生物实体即将恢复生命值。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 27 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | 否 | The entity. |
-| `amount` | `f32` | 是 | Health points. |
-| `reason` | `str` | 否 | Why, such as `regen`, `eating` or `magic`. |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `amount` | `f32` | 是 | 生命值点数。 |
+| `reason` | `str` | 否 | 恢复生命值的原因，例如 `regen`、`eating` 或 `magic`。 |
 
 ## effect_apply
 
-A living entity is about to get a mob effect.
+生物实体即将获得状态效果。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 28 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | 否 | The entity. |
-| `effect` | [`handle:registry_entry`](README.md#handles) | 否 | The mob effect. |
-| `duration` | `i32` | 是 | Ticks, or -1 for infinite. |
-| `amplifier` | `i32` | 是 | The level minus one. |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | 否 | 状态效果。 |
+| `duration` | `i32` | 是 | 持续的游戏刻数；-1 表示无限。 |
+| `amplifier` | `i32` | 是 | 等级减一。 |
 
 ## projectile_hit
 
-A projectile hit an entity or a block. Cancelling lets it pass.
+弹射物击中了实体或方块。取消会让弹射物穿过目标。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 29 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `projectile` | [`handle:entity`](README.md#handles) | 否 | The projectile. |
-| `entity` | [`handle:entity`](README.md#handles) | 否 | The entity hit, if any. Optional. |
-| `pos` | `block_pos` | 否 | The block hit, if any. Optional. |
+| `projectile` | [`handle:entity`](README.md#handles) | 否 | 弹射物。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 被击中的实体（如有）。 可选。 |
+| `pos` | `block_pos` | 否 | 被击中的方块（如有）。 可选。 |
 
 ## explosion
 
-An explosion is about to break blocks and hurt entities.
+爆炸即将破坏方块并对实体造成伤害。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 30 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | 否 | The world. |
-| `center` | `vec3` | 否 | Its center. |
-| `power` | `f32` | 是 | Its power. |
-| `blocks` | `list:block_pos` | 是 | The blocks it breaks. |
-| `entities` | [`list:handle:entity`](README.md#handles) | 否 | The entities it reaches. |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `center` | `vec3` | 否 | 中心位置。 |
+| `power` | `f32` | 是 | 爆炸威力。 |
+| `blocks` | `list:block_pos` | 是 | 爆炸破坏的方块。 |
+| `entities` | [`list:handle:entity`](README.md#handles) | 否 | 爆炸波及的实体。 |
 
 ## entity_target
 
-A mob is choosing a new target.
+生物正在选择新目标。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 31 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | 否 | The mob. |
-| `target` | [`handle:entity`](README.md#handles) | 是 | The new target, left out for none. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 生物。 |
+| `target` | [`handle:entity`](README.md#handles) | 是 | 新目标；没有目标时省略。 可选。 |
 
 ## portal_use
 
-An entity is about to go through a portal.
+实体即将穿过传送门。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 32 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | 否 | The entity. |
-| `from` | [`handle:world`](README.md#handles) | 否 | The world it leaves. |
-| `to` | [`handle:world`](README.md#handles) | 是 | The world it goes to. |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `from` | [`handle:world`](README.md#handles) | 否 | 实体离开的世界。 |
+| `to` | [`handle:world`](README.md#handles) | 是 | 实体前往的世界。 |
 
 ## chunk_load
 
-A chunk loaded into the region.
+区块已加载到区域中。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 33 | 1.0 | region | 否 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | 否 | The world. |
-| `chunk` | [`handle:chunk`](README.md#handles) | 否 | The chunk. |
-| `generated` | `bool` | 否 | Whether it was generated just now. |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `chunk` | [`handle:chunk`](README.md#handles) | 否 | 区块。 |
+| `generated` | `bool` | 否 | 是否刚刚生成。 |
 
 ## chunk_unload
 
-A chunk is about to unload.
+区块即将卸载。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 34 | 1.0 | region | 否 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | 否 | The world. |
-| `chunk` | [`handle:chunk`](README.md#handles) | 否 | The chunk. |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `chunk` | [`handle:chunk`](README.md#handles) | 否 | 区块。 |
 
 ## block_physics
 
-A block is about to react to a neighbor's change. Cancelling skips the update.
+方块即将响应相邻方块的变化。取消会跳过此次更新。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 35 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | 否 | The world. |
-| `pos` | `block_pos` | 否 | The block updated. |
-| `state` | `u32` | 否 | Its runtime block-state ID. |
-| `source` | `block_pos` | 否 | The neighbor that changed. |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 更新的方块。 |
+| `state` | `u32` | 否 | 其运行时方块状态 ID。 |
+| `source` | `block_pos` | 否 | 发生变化的相邻方块。 |
 
 ## redstone_change
 
-A redstone component's power is changing.
+红石元件的信号强度正在变化。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 36 | 1.0 | region | 否 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | 否 | The world. |
-| `pos` | `block_pos` | 否 | The component. |
-| `old_power` | `i32` | 否 | Its power before. |
-| `new_power` | `i32` | 是 | Its power after. |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 红石元件。 |
+| `old_power` | `i32` | 否 | 变化前的信号强度。 |
+| `new_power` | `i32` | 是 | 变化后的信号强度。 |
 
 ## piston_move
 
-A piston is about to extend or retract.
+活塞即将伸出或缩回。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 37 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | 否 | The world. |
-| `pos` | `block_pos` | 否 | The piston. |
-| `extending` | `bool` | 否 | Whether it extends. |
-| `blocks` | `list:block_pos` | 否 | The blocks it moves. |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 活塞。 |
+| `extending` | `bool` | 否 | 活塞是否伸出。 |
+| `blocks` | `list:block_pos` | 否 | 活塞移动的方块。 |
 
 ## weather_change
 
-A world's weather is changing.
+世界的天气正在变化。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 38 | 1.0 | global | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | 否 | The world. |
-| `raining` | `bool` | 是 | Whether it rains. |
-| `thundering` | `bool` | 是 | Whether it thunders. |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `raining` | `bool` | 是 | 是否下雨。 |
+| `thundering` | `bool` | 是 | 是否打雷。 |
 
 ## tick_start
 
-A tick is starting, in each region and the global phase.
+一个游戏刻即将开始，在各区域及全局阶段触发。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 39 | 1.0 | region, global | 否 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `tick` | `i64` | 否 | The game time. |
+| `tick` | `i64` | 否 | 游戏时间。 |
 
 ## tick_end
 
-A tick's world phase has finished, in each region and the global phase.
+游戏刻的世界处理阶段已完成，在各区域及全局阶段触发。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 40 | 1.0 | region, global | 否 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `tick` | `i64` | 否 | The game time. |
+| `tick` | `i64` | 否 | 游戏时间。 |
 
 ## datapack_reload
 
-Data packs were reloaded with `/reload`. Resolved tags may have changed.
+数据包已通过 `/reload` 重载。标签解析结果可能已变化。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 41 | 1.0 | global | 否 | `core` |
 
 ## server_started
 
-The server finished starting and listens for players.
+服务器已完成启动，正在监听玩家连接。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 42 | 1.0 | global | 否 | `core` |
 
 ## server_stopping
 
-The server is stopping, before it saves.
+服务器即将停止，尚未执行保存。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 43 | 1.0 | global | 否 | `core` |
 
 ## autosave
 
-An autosave is starting. Plugin data is saved with it.
+自动保存即将开始。插件数据会一并保存。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 44 | 1.0 | global | 否 | `core` |
 
 ## plugin_enabled
 
-Another plugin finished loading.
+另一个插件已完成加载。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 45 | 1.0 | global | 否 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `plugin` | `str` | 否 | Its ID. |
+| `plugin` | `str` | 否 | 其 ID。 |
 
 ## plugin_disabled
 
-Another plugin was disabled or unloaded.
+另一个插件已被禁用或卸载。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 46 | 1.0 | global | 否 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `plugin` | `str` | 否 | Its ID. |
-| `reason` | `str` | 否 | Why: `unload`, `reload`, `faults` or `budget`. |
+| `plugin` | `str` | 否 | 其 ID。 |
+| `reason` | `str` | 否 | 原因：`unload`、`reload`、`faults` 或 `budget`。 |
 
 ## player_login
 
-A client logged in and the server checked its ban, the whitelist and room for it. It starts cancelled, with the server's reason, where the server refuses it. Cancelling refuses it with the reason; uncancelling lets it past the check that refused it, and the server's other checks still apply.
+客户端已登录，服务器已检查封禁、白名单和空余名额。如果服务器拒绝登录，事件初始为已取消，并附带服务器给出的原因。取消会拒绝登录并告知原因。撤销取消可通过拒绝登录的那项检查，但其他检查仍然有效。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 47 | 1.0 | net | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | 否 | The connection. |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `address` | `str` | 否 | The client's address, or the forwarded one behind a proxy. |
-| `transferred` | `bool` | 否 | Whether it came by a transfer. |
-| `reason` | `text` | 是 | Why it's refused, if cancelled. |
+| `connection` | [`handle:connection`](README.md#handles) | 否 | 连接。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `address` | `str` | 否 | 客户端地址；使用代理时为转发的地址。 |
+| `transferred` | `bool` | 否 | 连接是否来自服务器转移。 |
+| `reason` | `text` | 是 | 取消时拒绝登录的原因。 |
 
 ## player_transfer
 
-A player is about to be sent to another server, by `/transfer` or `player_transfer`. Cancelling keeps them here. A hot restart's own transfers don't fire it.
+玩家即将被 `/transfer` 或 `player_transfer` 送往另一台服务器。取消会让玩家留在此处。热重启自身的转移不会触发此事件。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 48 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `host` | `str` | 是 | The server's host name or address. An empty one keeps the one before. |
-| `port` | `i32` | 是 | The server's port. One outside 1 to 65535 keeps the one before. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `host` | `str` | 是 | 服务器的主机名或地址。为空时保留原值。 |
+| `port` | `i32` | 是 | 服务器端口。超出 1 至 65535 时保留原值。 |
 
 ## hot_restart_adopt
 
-A hot restart carried a player over into this process. It comes in place of `player_join`, with no join message.
+热重启将玩家交接到了当前进程。此事件代替 `player_join`，不发送加入消息。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 49 | 1.0 | region | 否 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `how` | [`enum:Adoption`](types.md#adoption) | 否 | How they came over. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `how` | [`enum:Adoption`](types.md#adoption) | 否 | 交接方式。 |
 
 ## player_move
 
-A player moved or turned on their own, before `player_move_block`. Cancelling sends them back, facing the way they did.
+玩家自行移动或转身，在 `player_move_block` 之前触发。取消会让玩家返回原位并恢复原先朝向。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 50 | 1.0 | region | 是 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `from` | `vec3` | 否 | Where they were. |
-| `to` | `vec3` | 否 | Where they're going. |
-| `from_yaw` | `f32` | 否 | Their yaw before. |
-| `from_pitch` | `f32` | 否 | Their pitch before. |
-| `to_yaw` | `f32` | 否 | Their yaw after. |
-| `to_pitch` | `f32` | 否 | Their pitch after. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `from` | `vec3` | 否 | 玩家之前的位置。 |
+| `to` | `vec3` | 否 | 玩家要前往的位置。 |
+| `from_yaw` | `f32` | 否 | 变化前的偏航角。 |
+| `from_pitch` | `f32` | 否 | 变化前的俯仰角。 |
+| `to_yaw` | `f32` | 否 | 变化后的偏航角。 |
+| `to_pitch` | `f32` | 否 | 变化后的俯仰角。 |
 
 ## tab_complete
 
-A player asked for a command's suggestions. The host sends the first 1000 left after the handlers.
+玩家请求了命令补全建议。处理器执行完毕后，宿主发送剩余建议中的前 1000 条。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
 | 51 | 1.0 | region | 否 | `core` |
 
-| Field | Type | Mutable | Description |
+| 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | The player. |
-| `command` | `str` | 否 | What they typed, without the slash. |
-| `suggestions` | `list:str` | 是 | The suggestions, each replacing the same range of the command. |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `command` | `str` | 否 | 玩家输入的内容，不含开头的斜杠。 |
+| `suggestions` | `list:str` | 是 | 命令补全建议，每条都替换命令中的同一段。 |
