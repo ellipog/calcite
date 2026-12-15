@@ -51,6 +51,8 @@ A new version that doesn't export a service again, or exports it at a version a 
 
 `--cascade` reloads, after the plugin, each running plugin that depends on it in `[dependencies]` or looked up one of its services, then the plugins that depend on those, all of them in load order. Each is put in place in turn, as a reload of its own. A dependent reloaded this way is checked against its new version's `[dependencies]`, so a plugin and the plugins that need it can move to a new major version together. A dependent whose new version fails to load runs on as it was, and its calls to a service the new version broke get `stale_handle`. `/calcite plugin reload all` reloads every plugin anyway, so a caller later in the load order doesn't stop it.
 
+If a caller's reload fails after looking up a service, the host restores the caller's old version requirements. Those requirements still apply to later reloads of the provider.
+
 ## When it's refused
 
 The server refuses a reload, and the old version runs on, where:

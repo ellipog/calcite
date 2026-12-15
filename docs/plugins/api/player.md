@@ -472,3 +472,22 @@ int32_t calcite_v1_player_set_abilities(uint64_t ctx, uint64_t player, const uin
 | `abilities` | [`layout:Abilities`](types.md#abilities) | Only bits 0 through 3 are valid. Flying requires may fly. Both speeds must be finite and between 0 and 1 inclusive. |
 
 Returns 0 on success.
+
+## player_heal
+
+Heals a living player in this region after a successful call, clamped to their current maximum health. The normal player tick sends any changed health to the client.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 164 | 1.0 | region | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_heal(uint64_t ctx, uint64_t player, float amount);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `amount` | `f32` | Finite, nonnegative health points to add. Does not revive a dead player. |
+
+Returns 0 on success.

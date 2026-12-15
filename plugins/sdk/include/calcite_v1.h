@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 162u
+#define CALCITE_V1_FN_COUNT 166u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1103,6 +1103,10 @@ typedef struct CalciteHostV1 {
     int32_t (*path_block_type_set)(void* host, uint64_t ctx, uint32_t state, uint32_t path_type);
     int32_t (*packet_intercept_for)(void* host, uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
     int32_t (*provider_claim_ops)(void* host, uint64_t ctx, uint64_t provider, uint32_t ops);
+    int32_t (*worldgen_sections_read)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*worldgen_sections_write)(void* host, uint64_t ctx, const uint8_t* sections_ptr, size_t sections_len);
+    int32_t (*player_heal)(void* host, uint64_t ctx, uint64_t player, float amount);
+    int32_t (*container_set_loot_table)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1720,6 +1724,24 @@ CALCITE_V1_IMPORT("packet_intercept_for") int32_t calcite_v1_packet_intercept_fo
  * isn't this plugin's returns `stale_handle`. (ID 161)
  */
 CALCITE_V1_IMPORT("provider_claim_ops") int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t ops);
+/* Reads every section of the chunk stage in one call, including the stage's pending writes. (ID
+ * 162)
+ */
+CALCITE_V1_IMPORT("worldgen_sections_read") int32_t calcite_v1_worldgen_sections_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Stages a replacement for every section in one call. An invalid record leaves all pending writes
+ * unchanged. (ID 163)
+ */
+CALCITE_V1_IMPORT("worldgen_sections_write") int32_t calcite_v1_worldgen_sections_write(uint64_t ctx, const uint8_t* sections_ptr, size_t sections_len);
+/* Heals a living player in this region after a successful call, clamped to their current maximum
+ * health. The normal player tick sends any changed health to the client. (ID 164)
+ */
+CALCITE_V1_IMPORT("player_heal") int32_t calcite_v1_player_heal(uint64_t ctx, uint64_t player, float amount);
+/* Sets the unrolled loot table and seed of a loaded block container in this region. Applies as a
+ * block entity data change in block write order after a successful call, replacing its stored
+ * items. Loot is rolled normally on first access. The same call may place the container first with
+ * block_set. (ID 165)
+ */
+CALCITE_V1_IMPORT("container_set_loot_table") int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

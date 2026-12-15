@@ -36,11 +36,7 @@ A reivindicação funciona como em [Provedores](providers.md): exige a capacidad
 
 ## Quando roda {#when-it-runs}
 
-Um plugin recebe o recurso `worldgen`, e sua reivindicação funciona, quando todas estas condições valem:
-
-- É um plugin nativo que o Calcite compila a partir do código-fonte com o SDK, que exporta a tabela de workers pela qual o host o chama.
-- Está em `trusted-source-plugins` e não em `trusted-plugins`. Um plugin em `trusted-plugins` não o recebe, mesmo compilado a partir do código-fonte, e bibliotecas pré-compiladas e plugins WASM também não.
-- O servidor não está gravando entradas nem reproduzindo uma gravação.
+Provedores nativos precisam ser compilados a partir do código-fonte com a tabela de workers do SDK e estar em `trusted-source-plugins`, não em `trusted-plugins`. Provedores WASM podem rodar quando o Wasmtime e a geração de terreno estão ativos. A gravação guarda o terreno aplicado; a reprodução lê esses resultados sem chamar o provedor.
 
 Sem o recurso, `provider_claim` falha com `unsupported` e o plugin não carrega. `@override` faz sua reivindicação enquanto o plugin carrega, com ou sem o recurso, então um provedor que deve ser opcional precisa de um registro próprio. Uma forma é colocar o provedor em um plugin à parte. Outra mantém um só plugin: implemente `Part` à mão, faça seu `part_target` chamar o `part_target` do provedor gerado só quando `has_feature(FEATURE_WORLDGEN)` for verdadeiro e encaminhe `part_call` para ele.
 
@@ -50,7 +46,7 @@ As chamadas rodam em várias threads de trabalho ao mesmo tempo, então o proved
 
 ## Chamadas {#calls}
 
-Só um `WorldgenCtx` as tem. Chamadas pela ABI a partir de outro escopo, falham com `wrong_scope`. Em uma chamada de worldgen que não é um estágio de chunk, como a operação `spawn_position` ou uma operação de armazenamento de chunks quando o host passar a fazer essas chamadas, `worldgen_stage`, `worldgen_seed` e as duas chamadas de seção falham com `wrong_phase`.
+Só um `WorldgenCtx` as tem. Chamadas pela ABI a partir de outro escopo, falham com `wrong_scope`. Em uma chamada de worldgen que não é um estágio de chunk, como a operação `spawn_position` ou uma operação de armazenamento de chunks quando o host passar a fazer essas chamadas, as chamadas do estágio de chunk falham com `wrong_phase`.
 
 | Chamada | Retorna | Falha com |
 | --- | --- | --- |
@@ -58,12 +54,16 @@ Só um `WorldgenCtx` as tem. Chamadas pela ABI a partir de outro escopo, falham 
 | `worldgen_seed()` | Uma seed `u64` feita a partir da seed do mundo, do ID do plugin, do chunk e do estágio, a mesma toda vez que o chunk é gerado. | |
 | `worldgen_section_read(section_y)` | Uma `ChunkSection`: 4096 IDs de estado de bloco no índice `(y * 16 + z) * 16 + x`, 64 IDs de bioma e a contagem de blocos que não são ar. `section_y` é o índice da seção, o Y do bloco dividido por 16. | `bad_argument` para uma seção fora do mundo. |
 | `worldgen_section_write(section_y, section)` | Nada. O host recalcula `non_air`. | `bad_argument` para uma seção fora do mundo ou um ID de estado ou de bioma desconhecido. `bad_layout` se `states` ou `biomes` tiver o tamanho errado ou `reserved` não for 0. |
-| `worldgen_heightmap_write(heightmap, heights)` | Nada. | `unsupported`. |
-| `worldgen_add_entity(kind, at, nbt)` | Nada. | `unsupported`. |
-| `worldgen_add_block_entity(pos, nbt)` | Nada. | `unsupported`. |
+| `worldgen_heightmap_write(heightmap, heights)` | Nada. | 256 alturas `i32` little-endian do primeiro bloco livre, na ordem `z * 16 + x`, de `min_y` a `min_y + height`, inclusive. |
+| `worldgen_add_entity(kind, at, nbt)` | Nada. | A posição deve ficar dentro do chunk. O NBT adicional é vazio ou um composto sem nome e sem passageiros. O host define o tipo e a posição. |
+| `worldgen_add_block_entity(pos, nbt)` | Nada. | Um composto sem nome com um `id` conhecido de entidade de bloco. O host usa a posição indicada e só mantém o resultado se o terreno final contiver ali um bloco compatível. |
 | `worldgen_density(function, x, y, z)` | A densidade em um bloco. | `unsupported`. |
 
-Ainda não estão no host: `worldgen_heightmap_write`, `worldgen_add_entity`, `worldgen_add_block_entity`, `worldgen_density`. Elas retornam `unsupported`.
+`worldgen_sections_read()` e `worldgen_sections_write(bytes)` transferem o estágio inteiro. O buffer contém exatamente `height / 16` registros `ChunkSection` consecutivos em ordem little-endian, de baixo para cima. Use `ChunkSection.decode_all` e `ChunkSection.encode_all` para convertê-lo. A leitura inclui as escritas pendentes; uma escrita em lote rejeitada não substitui nenhuma seção pendente.
+
+Seções, mapas de altura e entidades só são aplicados se a chamada tiver sucesso.
+
+Ainda não estão no host: `worldgen_density`. Retorna `unsupported`.
 
 `world_name` também funciona em uma chamada de worldgen, para o mundo em `StageInfo`.
 

@@ -32,7 +32,7 @@ import plugin.permissions.{Answer, PermissionProvider}
 import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServiceHost}
 import plugin.registries.{Def, PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.text.{checked_message, checked_wire, component_tag}
-import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, StageInfo}
+import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, StageInfo}
 import plugin.worldgen.{Generation, SectionEdits}
 import plugin.worldgen_selection.{Claim, valid_target}
 import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs}
@@ -40,10 +40,11 @@ import registry.item_views.{CUSTOM_DATA, has_marker}
 import registry.registries.{Registries, builtin_registries}
 import protocol.play.{Abilities as PlayerAbilities}
 import registry.builtin.{builtin_entries}
+import resources.identifier.{Identifier}
 import server.counters.{IdBlock, Seeds}
 import server.regions.{Owners}
 import server.users.{Profiles}
-import std.bytes.{u32_le, u64_le}
+import std.bytes.{i32_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
 import std.random.{Random}
 import std.thread.{sleep}
@@ -366,6 +367,7 @@ pub struct BlockWrite {
     pub z: i32
     pub state: u32
     pub flags: i32
+    pub loot: (String, i64)? = none
 }
 
 /// The levels of the server's worlds, by world index, which a region call reads where they are
@@ -385,6 +387,7 @@ pub interface LentWorlds {
     fn full(self, dim: usize, cx: i32, cz: i32) -> bool
     /// How many block states there are in world `dim`, vanilla's and any custom blocks'.
     fn states(self, dim: usize) -> u32
+    fn loot_container(self, dim: usize, state: u32) -> bool
 }
 
 /// What a `mob_ai` call reads of the blocks of its mob's world: the world's level itself, read
@@ -425,6 +428,7 @@ pub enum PlayerChange {
     Prefix(u64, String)
     Level(u64, i32?)
     Abilities(u64, Abilities)
+    Heal(u64, f32)
     // Where to, as `/tp` takes them, into another world too.
     Teleport(u64, Location)
     Handoff(u64, Location)
@@ -1561,6 +1565,21 @@ impl CoreHost {
         return gen
     }
 
+    fn stage_generation_tag(self, tag: own Tag, block: bool) -> i32 {
+        var bytes = List<u8>()
+        if let err(_) = tag.write_any(mut bytes) { return STATUS_BAD_LAYOUT }
+        if let err(status) = generation_nbt(bytes) { return status }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(bytes.len()) { return exhausted(s) }
+        var e = s.value.changes()
+        if block {
+            e.value.sections.terrain.block_entities.push(tag)
+        } else {
+            e.value.sections.terrain.entities.push(tag)
+        }
+        return leave(s, e, STATUS_OK)
+    }
+
     fn directory(self) -> Shared<List<OnlinePlayer>>? {
         let s = unsafe { state_at(self.state) }
         var online: Shared<List<OnlinePlayer>>? = none
@@ -2066,6 +2085,18 @@ const GOAL_HANDLES: u32 = 0x600000
 // search for the surface there stays a few thousand blocks at most.
 const MAX_NAVIGATE_Y: f64 = 4096.0
 
+fn generation_nbt(nbt: List<u8>) -> JavaHashMap<String, Tag> ! i32 {
+    var at: usize = 0
+    var limit = Accounter.new(2097152, MAX_DEPTH - 2)
+    let tag = match read_any(nbt, mut at, mut limit) {
+        ok(t) => t,
+        err(_) => fail STATUS_BAD_LAYOUT,
+    }
+    if at != nbt.len() { fail STATUS_BAD_LAYOUT }
+    let Tag.Compound(fields) = tag else fail STATUS_BAD_ARGUMENT
+    return fields.copy()
+}
+
 // Whether `v` is a point in the world's bounds, as `player_teleport` takes them.
 fn in_world(v: Vec3) -> bool {
     if not (v.x.is_finite() and v.y.is_finite() and v.z.is_finite()) { return false }
@@ -2482,6 +2513,12 @@ impl HostV1 for CoreHost {
         return self.queue_player(PlayerChange.Mode(player.raw, GameType.by_id(i32.wrap(mode))), 0)
     }
 
+    fn player_heal(mut self, ctx: CtxToken, player: AbiHandle, amount: f32) -> i32 {
+        if not amount.is_finite() or amount < 0.0f32 { return STATUS_BAD_ARGUMENT }
+        if let err(e) = self.local_player(player, true) { return e }
+        return self.queue_player(PlayerChange.Heal(player.raw, amount), 0, some(player))
+    }
+
     fn player_send(mut self, ctx: CtxToken, player: AbiHandle, text: List<u8>, overlay: bool) -> i32 {
         if text.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
@@ -2571,6 +2608,88 @@ impl HostV1 for CoreHost {
         var e = s.value.changes()
         let status = gen.value.write(mut e.value.sections, section_y, section)
         return leave(s, e, status)
+    }
+
+    fn worldgen_sections_read(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        var s = unsafe { state_at(self.state) }
+        let e = s.value.changes()
+        gen.value.read_sections(e.value.sections, mut out)
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn worldgen_sections_write(mut self, ctx: CtxToken, sections: List<u8>) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(sections.len()) { return exhausted(s) }
+        var e = s.value.changes()
+        let status = gen.value.write_sections(mut e.value.sections, sections)
+        return leave(s, e, status)
+    }
+
+    fn worldgen_heightmap_write(mut self, ctx: CtxToken, heightmap: u32, heights: List<u8>) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        if heightmap >= 6 { return STATUS_BAD_ARGUMENT }
+        if heights.len() != 1024 { return STATUS_BAD_LAYOUT }
+        var columns = List<i32>()
+        for i in 0..256usize {
+            let h = i32_le(heights, i * 4)
+            if h < gen.value.info.min_y or h > gen.value.info.min_y + gen.value.info.height { return STATUS_BAD_ARGUMENT }
+            columns.push(h)
+        }
+        let kind = i32.wrap(heightmap)
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(heights.len()) { return exhausted(s) }
+        var e = s.value.changes()
+        for i in 0..e.value.sections.terrain.heights.len() {
+            if e.value.sections.terrain.heights[i].0 == kind {
+                e.value.sections.terrain.heights[i] = (kind, columns)
+                return leave(s, e, STATUS_OK)
+            }
+        }
+        e.value.sections.terrain.heights.push((kind, columns))
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn worldgen_add_entity(mut self, ctx: CtxToken, kind: AbiHandle, at: Vec3, nbt: List<u8>) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        if not in_world(at) { return STATUS_BAD_ARGUMENT }
+        if not gen.value.contains(i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor())) { return STATUS_OUT_OF_REGION }
+        let name = self.entry_name(kind, REGISTRY_ENTITY_TYPE) else return STATUS_BAD_HANDLE
+        var fields = if nbt.is_empty() { JavaHashMap<String, Tag>() } else {
+            match generation_nbt(nbt) {
+                ok(f) => f,
+                err(status) => return status,
+            }
+        }
+        if fields.contains("Passengers") { return STATUS_BAD_ARGUMENT }
+        _ = fields.remove("UUID")
+        fields.insert("id", Tag.Str(name))
+        fields.insert("Pos", Tag.List([Tag.Double(at.x), Tag.Double(at.y), Tag.Double(at.z)]))
+        return self.stage_generation_tag(Tag.Compound(fields), false)
+    }
+
+    fn worldgen_add_block_entity(mut self, ctx: CtxToken, pos: BlockPos, nbt: List<u8>) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        if not gen.value.contains(pos.x, pos.y, pos.z) { return STATUS_OUT_OF_REGION }
+        var fields = match generation_nbt(nbt) {
+            ok(f) => f,
+            err(status) => return status,
+        }
+        if not fields.contains("id") { return STATUS_BAD_ARGUMENT }
+        let name = match fields["id"] {
+            Tag.Str(id) => if id.contains(":") { id.copy() } else { "minecraft:{id}" },
+            _ => return STATUS_BAD_ARGUMENT,
+        }
+        let s = unsafe { state_at(self.state) }
+        let known = s.value.resolve(REGISTRY_BLOCK_ENTITY_TYPE, name) != none
+        unsafe { _ = s.into_ptr() }
+        if not known { return STATUS_BAD_ARGUMENT }
+        fields.insert("id", Tag.Str(name))
+        fields.insert("x", Tag.Int(pos.x))
+        fields.insert("y", Tag.Int(pos.y))
+        fields.insert("z", Tag.Int(pos.z))
+        return self.stage_generation_tag(Tag.Compound(fields), true)
     }
 
     fn provider_claim(mut self, ctx: CtxToken, provider: u32, target: String, mode: u32, priority: i32, out: mut AbiHandle) -> i32 {
@@ -2912,6 +3031,43 @@ impl HostV1 for CoreHost {
     // set them (CAL-2200).
     fn block_set(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, state: u32, flags: u32) -> i32 {
         return self.keep_writes(world, BlockBox { min_x: pos.x, min_y: pos.y, min_z: pos.z, max_x: pos.x, max_y: pos.y, max_z: pos.z }, [state], flags)
+    }
+
+    fn container_set_loot_table(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, table: String, seed: i64) -> i32 {
+        let ok(id) = Identifier.parse(table) else return STATUS_BAD_ARGUMENT
+        if id.path.is_empty() { return STATUS_BAD_ARGUMENT }
+        let name = id.to_string()
+        if name.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        let b = match s.value.bindings {
+            some(bindings) => bindings.copy(),
+            none => { unsafe { _ = s.into_ptr() }; return STATUS_UNSUPPORTED },
+        }
+        let status = write_status(b, world, BlockBox { min_x: pos.x, min_y: pos.y, min_z: pos.z, max_x: pos.x, max_y: pos.y, max_z: pos.z }, [])
+        if status != STATUS_OK {
+            unsafe { _ = s.into_ptr() }
+            return status
+        }
+        let levels = b.levels!
+        let dim = usize(world.index())
+        var state = levels.state(dim, pos.x, pos.y, pos.z)
+        var e = s.value.changes()
+        var i = e.value.blocks.len()
+        while i > 0 {
+            i -= 1
+            if e.value.blocks[i].loot == none and e.value.blocks[i].world == world.raw and e.value.blocks[i].x == pos.x and e.value.blocks[i].y == pos.y and e.value.blocks[i].z == pos.z {
+                state = some(e.value.blocks[i].state)
+                break
+            }
+        }
+        let found = state else return leave(s, e, STATUS_NOT_FOUND)
+        if not levels.loot_container(dim, found) { return leave(s, e, STATUS_BAD_ARGUMENT) }
+        if e.value.blocks.len() >= MAX_BLOCK_WRITES { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        let bytes = BLOCK_WRITE_BYTES + name.len()
+        let reserved = if e.value.blocks.is_empty() { s.value.reserve(bytes) } else { s.value.reserve_more(bytes) }
+        if not reserved { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        e.value.blocks.push(BlockWrite { world: world.raw, x: pos.x, y: pos.y, z: pos.z, state: found, flags: 0, loot: some((name, seed)) })
+        return leave(s, e, STATUS_OK)
     }
 
     // A box's blocks are set as `block_set` sets each, in Y, then Z, then X order.
