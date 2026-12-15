@@ -67,14 +67,14 @@ import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
 import plugin.host.{NetCall, NetSubject, Post}
 import plugin.host.{InventoryChange, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, player_slot_id}
-import plugin.host.{MobBlocks, MobCall, MobView, mob_handle}
+import plugin.host.{MobBlocks, MobCall, MobLayer, MobView, mob_handle}
 import plugin.abi_v1.{BlockBox}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
 import plugin.isolation.{Clocked}
 import plugin.stats.{NO_PLUGIN, PluginRow, PluginTick, SLOT_COMMAND, SLOT_MOB_ACT, SLOT_MOB_GOAL, SLOT_MOB_SENSE, SLOT_SUGGEST, slot_name as plugin_slot_name}
 import plugin.services.{mix as seed_mix}
 import plugin.virtual.{Spec, VirtualOp}
-import world.entities.{MobSight, sight_of}
+import world.entities.{MobClaims, MobSight, sight_of}
 import plugin.abi_v1.{Abilities as PluginAbilities}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
 import plugin.host.{Bindings, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects, frame_event}
@@ -1132,12 +1132,13 @@ fn plugin_snapshot(player: mut Player, info: DirectoryInfo, sequence: mut u64, k
     }
 }
 
-/// A level's `mob_ai` tick (CAL-1568): which plugin runs each claimed type's AI, by species, with
-/// its claim's handle; what each claimed mob's `sense` gave its `act`; the mobs who've had their
-/// `act`; and what the calls read, as it was when the `sense` calls began, the mobs with where
-/// each is among them by its handle (CAL-1799).
+/// A level's `mob_ai` tick (CAL-1568): which plugins run each claimed type's AI, by species, each
+/// with its claim's handle, in the order its chain of claims runs them (CAL-1800); what each
+/// claimed mob's `sense` gave its `act`; the mobs who've had their `act`; and what the calls read,
+/// as it was when the `sense` calls began, the mobs with where each is among them by its handle
+/// (CAL-1799).
 struct MobAiFrame {
-    claims: Map<i32, (usize, u64)>
+    claims: Map<i32, List<(usize, u64)>>
     states: Map<i32, List<u8>>
     acted: Set<i32> = Set<i32>()
     mobs: Shared<List<MobView>>
@@ -1164,6 +1165,28 @@ fn mob_snapshot(s: MobSight, kind: u64) -> EntitySnapshot {
         entity: mob_handle(s.id), kind: kind, uuid_most: u64.wrap(s.uuid.0), uuid_least: u64.wrap(s.uuid.1),
         x: s.x, y: s.y, z: s.z, vx: s.vx, vy: s.vy, vz: s.vz, yaw: s.yaw, pitch: s.pitch, health: s.health, flags: flags,
     }
+}
+
+// A mob type's `mob_ai` claims as a level holds them, from its chain `chain`, which a replacement
+// ends where `replaced` (CAL-1800).
+fn claims_of(chain: List<(usize, AbiHandle)>, replaced: bool) -> MobClaims {
+    var handles = List<u64>()
+    for (_, handle) in chain { handles.push(handle.raw) }
+    return MobClaims { handles: handles, replaced: replaced }
+}
+
+// The seed of the first `mob_ai` call of the chain of claims `layers` on the mob `id`, in op `op`
+// on tick `time`, from the world's `seed`, keyed by its plugin's ID; and where the chain has more
+// layers than that one, each with its own seed so keyed (CAL-1800).
+fn mob_chain(host: PluginHost, layers: List<(usize, u64)>, seed: u64, id: i32, time: i64, op: u32) -> (u64, Shared<List<MobLayer>>?) {
+    let first = seed_mix(seed, "{host.plugins[layers[0].0].manifest.id}\0mob {id} {time} {op}")
+    if layers.len() == 1 { return (first, none) }
+    var all = List<MobLayer>()
+    for (i, claim) in layers {
+        let mixed = if all.is_empty() { first } else { seed_mix(seed, "{host.plugins[i].manifest.id}\0mob {id} {time} {op}") }
+        all.push(MobLayer { slot: i, claim: claim, seed: mixed })
+    }
+    return (first, some(Shared(all)))
 }
 
 // Gives a plugin's `mob_ai` calls in the world `world` what they read of `frame`.
@@ -4725,6 +4748,8 @@ pub struct Network {
     // Each dimension's stores, in the world's order, as `use_stores` gave them, until its threads
     // take them (CAL-1716).
     stores: List<DimensionStores> = List<DimensionStores>()
+    // Which of those keep their records in an instance, by dimension (CAL-1867).
+    in_instance: List<bool> = List<bool>()
     // Which dimensions' kinds' stores a thread has taken, by `store_taken`, so none is taken twice.
     stores_taken: Set<String> = Set<String>()
     saving: Saving? = none
@@ -22310,12 +22335,12 @@ impl Network {
     // claims. A mob whose type's claim ended lets go of the target its plugin gave it. With no
     // claim, it only clears what an earlier tick claimed.
     fn set_mob_claims(mut self) {
-        var claimed = List<(i32, u64)>()
+        var claimed = List<(i32, MobClaims)>()
         if let driver = self.driver {
             if driver.host.has_mob_ai() {
-                for (target, _, handle) in driver.host.mob_ai_claims() {
+                for (target, chain, replaced) in driver.host.mob_ai_chains() {
                     let s = species_named(target) else continue
-                    claimed.push((s, handle.raw))
+                    claimed.push((s, claims_of(chain, replaced)))
                 }
             }
         }
@@ -22564,25 +22589,31 @@ impl Network {
     fn sense_mobs(mut self, d: usize) {
         if d >= self.entities.len() or self.entities[d] == none { return }
         if self.entities[d]!.list.mob_claims.is_empty() { return }
-        var claims = List<(String, usize, AbiHandle)>()
+        var chains = List<(String, List<(usize, AbiHandle)>, bool)>()
         if let driver = self.driver {
-            if driver.host.has_mob_ai() { claims = driver.host.mob_ai_claims() }
+            if driver.host.has_mob_ai() { chains = driver.host.mob_ai_chains() }
         }
-        var species = Map<i32, (usize, u64)>()
-        for (target, i, handle) in claims {
+        var species = Map<i32, List<(usize, u64)>>()
+        for (target, chain, replaced) in chains {
             let s = species_named(target) else continue
-            if self.entities[d]!.list.holds_claim(s, handle.raw) { species.insert(s, (i, handle.raw)) }
+            if not self.entities[d]!.list.holds_claims(s, claims_of(chain, replaced)) { continue }
+            var layers = List<(usize, u64)>()
+            for (i, handle) in chain { layers.push((i, handle.raw)) }
+            species.insert(s, layers)
         }
         if species.is_empty() { return }
         let sights = self.entities[d]!.list.mob_sights()
-        let frozen = self.entities[d]!.list.frozen
-        // The mobs a claim covers that think this tick. With none, there's no call to bind, so no
-        // services to publish, directory to build or profiles to copy.
+        // This tick's, which the level's own flag takes only as its entities begin to tick, after
+        // this: on the tick a freeze begins or ends it still says the last tick's (CAL-1800).
+        let frozen = not self.tick_rate.runs
+        // The mobs a claim covers that think this tick, on a frozen one only those carrying a
+        // player, as `act_mob` takes them. With none, there's no call to bind, so no services to
+        // publish, directory to build or profiles to copy.
         var sensing = List<usize>()
         var n: usize = 0
         for s in sights {
             let (cx, cz) = (i32.saturate(s.x.floor()) >> 4, i32.saturate(s.z.floor()) >> 4)
-            if species.contains(s.species) and not s.no_ai and s.health > 0.0f32 and not frozen and self.levels[d].ticks_entities(cx, cz) {
+            if species.contains(s.species) and not s.no_ai and s.health > 0.0f32 and (not frozen or self.entities[d]!.list.carries_a_player(s.id)) and self.levels[d].ticks_entities(cx, cz) {
                 sensing.push(n)
             }
             n += 1
@@ -22618,11 +22649,12 @@ impl Network {
             dr.host.bindings.blocks = some(lent)
             for k in 0..sensing.len() {
                 let at = sensing[k]
-                let (i, claim) = frame.claims[sights[at].species]
+                let (i, claim) = frame.claims[sights[at].species][0]
                 let id = sights[at].id
                 let snapshot = shared.value[at].snapshot
+                let (first, chain) = mob_chain(dr.host, frame.claims[sights[at].species], seed, id, time, PROVIDER_MOB_AI_OP_SENSE)
                 dr.host.bindings.region = shared.value[at].region
-                dr.host.bindings.mob = some(MobCall { entity: snapshot.entity, acting: false, seed: seed_mix(seed, "{dr.host.plugins[i].manifest.id}\0mob {id} {time} {PROVIDER_MOB_AI_OP_SENSE}"), mobs: shared.copy(), index: indexed.copy() })
+                dr.host.bindings.mob = some(MobCall { entity: snapshot.entity, acting: false, seed: first, mobs: shared.copy(), index: indexed.copy(), claim: claim, chain: chain })
                 _ = dr.host.take_clock(i)
                 if let f = forced {
                     if k < f.len() { dr.host.force_clock(i, some(Clocked { ms: f[k].0, fault: f[k].1 })) }
@@ -22646,7 +22678,7 @@ impl Network {
     // or that has died since, gets none and idles. A mob no plugin claims is left be (CAL-1568).
     fn act_mob(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
         var all = es
-        if not all.list.ai_claimed(id) { return all }
+        if not all.list.ai_called(id) { return all }
         let unfrozen = not all.list.frozen or all.list.carries_a_player(id)
         let (x, _, z) = all.list.place(id) ?? (0.0, 0.0, 0.0)
         let (cx, cz) = (i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4)
@@ -22668,7 +22700,8 @@ impl Network {
         let state = if alive { frame.states.remove(id) } else { none }
         if let s = sight {
             if let kept = state {
-                if let (i, claim) = frame.claims.get(s.species) {
+                if let layers = frame.claims.find(s.species) {
+                    let (i, claim) = layers[0]
                     let live = mob_snapshot(s, entry_handle(REGISTRY_ENTITY_TYPE, s.kind).raw)
                     var input = mob_ai_input(PROVIDER_MOB_AI_OP_ACT, live.encode())
                     input.extend(kept)
@@ -22681,7 +22714,8 @@ impl Network {
                         bind_mob_ai(mut dr.host, frame, AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw)
                         dr.host.bindings.blocks = some(lent)
                         dr.host.bindings.region = if let o = frame.owners { o.value.of(d, cx, cz) } else { GLOBAL }
-                        dr.host.bindings.mob = some(MobCall { entity: live.entity, acting: true, live: live, owned: s.owned, strikes: s.strikes, seed: seed_mix(seed, "{dr.host.plugins[i].manifest.id}\0mob {id} {time} {PROVIDER_MOB_AI_OP_ACT}"), mobs: frame.mobs.copy(), index: frame.index.copy() })
+                        let (first, chain) = mob_chain(dr.host, layers, seed, id, time, PROVIDER_MOB_AI_OP_ACT)
+                        dr.host.bindings.mob = some(MobCall { entity: live.entity, acting: true, live: live, owned: s.owned, strikes: s.strikes, seed: first, mobs: frame.mobs.copy(), index: frame.index.copy(), claim: claim, chain: chain })
                         _ = dr.host.take_clock(i)
                         if let f = forced {
                             if not f.is_empty() { dr.host.force_clock(i, some(Clocked { ms: f[0].0, fault: f[0].1 })) }
@@ -35635,7 +35669,7 @@ impl Network {
             let ticking = fast_es.list.next_up(before)
             if let id = ticking {
                 // A mob a plugin's `mob_ai` claimed takes its orders in `tick_one` first (CAL-1568).
-                if fast_es.list.may_enter_portal(id) or fast_es.list.is_species(id, CREAKING) or fast_es.list.ai_claimed(id) {
+                if fast_es.list.may_enter_portal(id) or fast_es.list.is_species(id, CREAKING) or fast_es.list.ai_called(id) {
                     yielded_for_slow = true
                     break
                 }
@@ -60265,7 +60299,45 @@ impl Network {
     /// `stores`, in the world's order, by `open_world`, `open_entities` and `open_pois`, rather than
     /// in Anvil's region files in the folders they're given (CAL-1716).
     pub fn use_stores(mut self, stores: own List<DimensionStores>) {
+        self.in_instance = List<bool>()
+        for s in stores {
+            self.in_instance.push(s.in_instance())
+        }
         self.stores = stores
+    }
+
+    /// For a server that failed to start, so the process doesn't end with an instance open
+    /// (CAL-1867): each dimension whose records an instance keeps has its IO threads write what
+    /// they hold and let go of the instance, as a hot restart's seal has them, and its stores no
+    /// thread took let go of it too, so it's flushed and closed, and this waits till each has.
+    /// Anvil's region files are let go as they are, as before, and the rescue journal is left as
+    /// it is. What failed, as lines to log.
+    pub fn drain_instances(mut self) -> List<Entry> {
+        var lines = List<Entry>()
+        for d in self.all_levels() {
+            if d >= self.in_instance.len() or not self.in_instance[d] {
+                continue
+            }
+            for why in self.levels[d].seal_saves() {
+                lines.push(Entry.error(why.copy()))
+            }
+            var es = self.take_entities(d)
+            var failed: String? = none
+            if let held = es.jobs.take() {
+                var jobs = held
+                failed = jobs.seal()
+                es.jobs = some(jobs)
+            }
+            self.put_entities(d, es)
+            if let why = failed {
+                lines.push(Entry.error(why))
+            }
+            let id = StoreId { world: self.level_name.copy(), dimension: self.world.dims[d].id.to_string() }
+            for (kind, why, _) in self.stores[d].drain_rest() {
+                lines.push(store_error(store_line(StoreEvent.CloseFailed(why.copy()), kind, id)))
+            }
+        }
+        return lines
     }
 
     // Dimension `d`'s store of `kind`, for the thread that's to own it: the one `use_stores` gave,
