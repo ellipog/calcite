@@ -6473,9 +6473,15 @@ impl Network {
     /// and it journals nothing more (CAL-1039): the new process starts its own, from the files the
     /// freeze saved, and this one's, behind them, would put a chunk changed since its last batch
     /// back to that batch if the new one crashed before its first full save (CAL-1054).
-    pub fn seal_world(mut self) {
+    ///
+    /// What it gives is each store, by kind and dimension, an instance's, that didn't let go, its
+    /// drain failing, or its entities not sealed: a call it gave up on may still be running, so
+    /// the world isn't handed on, and the restart fails (CAL-1886). Anvil's stores are let go of
+    /// as they are, what failed logged, as before.
+    pub fn seal_world(mut self) -> List<(String, String)> {
+        var held_on = List<(String, String)>()
         if self.restart_io_failed {
-            return
+            return held_on
         }
         if self.journal_every > 0 {
             if let held = self.saving.take() {
@@ -6490,9 +6496,17 @@ impl Network {
             self.journal_prune_logs = none
         }
         for d in self.all_levels() {
+            let dim = self.world.dims[d].id.to_string()
+            let instance = d < self.in_instance.len() and self.in_instance[d]
             self.levels[d].confirm_preflushed()
-            for why in self.levels[d].seal_saves() {
+            let (whys, kinds) = self.levels[d].seal_saves()
+            for why in whys {
                 self.logs.push(Entry.error(why.copy()))
+            }
+            if instance {
+                for kind in kinds {
+                    held_on.push((kind.copy(), dim.copy()))
+                }
             }
             var es = self.take_entities(d)
             var failed: String? = none
@@ -6504,11 +6518,17 @@ impl Network {
             self.put_entities(d, es)
             if let why = failed {
                 self.logs.push(Entry.error(why))
+                if instance {
+                    held_on.push((String("entities"), dim.copy()))
+                }
             }
             // Those no thread took as well, so an instance the dimension's kinds share is flushed
             // and closed before the new process has the world (CAL-1716).
-            self.drain_untaken(d, false)
+            for kind in self.drain_untaken(d, false) {
+                held_on.push((kind.copy(), dim.copy()))
+            }
         }
+        return held_on
     }
 
     /// After a restart that failed, this server running on: its IO threads read and write again,
@@ -9260,7 +9280,7 @@ impl Network {
             self.put_entities(d, es)
             self.stop_entities(d)
             // And the stores no thread took, which the threads' closes don't reach (CAL-1716).
-            self.drain_untaken(d, true)
+            _ = self.drain_untaken(d, true)
         }
         self.save_level()
         if self.journal_every > 0 {
@@ -60435,7 +60455,11 @@ impl Network {
             if d >= self.in_instance.len() or not self.in_instance[d] {
                 continue
             }
-            for why in self.levels[d].seal_saves() {
+            let (whys, _) = self.levels[d].seal_saves()
+            // What the IO threads logged as they let go, a call they gave up on among it, which a
+            // server that runs on takes in as it goes, and this one, ending, won't (CAL-1886).
+            lines.extend(self.levels[d].take_io_lines())
+            for why in whys {
                 lines.push(Entry.error(why.copy()))
             }
             var es = self.take_entities(d)
@@ -60443,6 +60467,7 @@ impl Network {
             if let held = es.jobs.take() {
                 var jobs = held
                 failed = jobs.seal()
+                lines.extend(jobs.take_lines())
                 es.jobs = some(jobs)
             }
             self.put_entities(d, es)
@@ -60450,7 +60475,10 @@ impl Network {
                 lines.push(Entry.error(why))
             }
             let id = StoreId { world: self.level_name.copy(), dimension: self.world.dims[d].id.to_string() }
-            for (kind, why, _) in self.stores[d].drain_rest() {
+            let failed_stores = self.stores[d].drain_rest()
+            // A call an instance didn't answer in time, told of before what failed (CAL-1886).
+            lines.extend(self.stores[d].untold())
+            for (kind, why, _) in failed_stores {
                 lines.push(store_error(store_line(StoreEvent.CloseFailed(why.copy()), kind, id)))
             }
         }
@@ -60478,18 +60506,28 @@ impl Network {
     // Drains dimension `d`'s stores that `use_stores` gave and no thread took, as a seal or a stop
     // has the threads drain theirs, so an instance the dimension's kinds share is flushed and
     // closed with them (CAL-1716). With `stopping`, an instance's that failed keeps the journal
-    // (CAL-1882).
-    fn drain_untaken(mut self, d: usize, stopping: bool) {
+    // (CAL-1882). The kinds of the instance's that failed, by their folders' names, which a seal
+    // doesn't hand on (CAL-1886).
+    fn drain_untaken(mut self, d: usize, stopping: bool) -> List<String> {
+        var held_on = List<String>()
         if d >= self.stores.len() {
-            return
+            return held_on
         }
         let id = StoreId { world: self.level_name.copy(), dimension: self.world.dims[d].id.to_string() }
-        for (kind, why, anvil) in self.stores[d].drain_rest() {
-            if stopping and not anvil {
-                self.unflushed(kind.folder(), d)
+        let failed = self.stores[d].drain_rest()
+        // A call an instance didn't answer in time, told of before what failed (CAL-1886).
+        let told = self.stores[d].untold()
+        self.logs.extend(told)
+        for (kind, why, anvil) in failed {
+            if not anvil {
+                held_on.push(String(kind.folder()))
+                if stopping {
+                    self.unflushed(kind.folder(), d)
+                }
             }
             self.logs.push(store_error(store_line(StoreEvent.CloseFailed(why.copy()), kind, id)))
         }
+        return held_on
     }
 
     /// Reads and writes each dimension's entity chunks in its folder in `folders`, in the world's
@@ -125909,10 +125947,11 @@ impl Network {
                 Done.Blended(pos, blending) => self.levels[dim].blended(pos, blending.copy()),
                 // Not recorded for decode/encode panics (a replay's workers read and encode again,
                 // CAL-1046). Partial-save give-up warnings come from disk IO that a replay doesn't
-                // perform, so record them through `saved` like other save-failure logs.
+                // perform, so record them through `saved` like other save-failure logs, as is a
+                // store's line of a call it gave up on, which comes from its write (CAL-1886).
                 Done.Logged(e) => {
                     match e.look {
-                        Look.Park(_) => self.link.saved([e.copy()]),
+                        Look.Park(_) | Look.Store(_) => self.link.saved([e.copy()]),
                         _ => {},
                     }
                     self.logs.push(e.copy())
@@ -133708,7 +133747,7 @@ impl Network {
             self.put_entities(d, es)
             self.stop_entities(d)
             // And the stores no thread took, which the threads' closes don't reach (CAL-1716).
-            self.drain_untaken(d, true)
+            _ = self.drain_untaken(d, true)
         }
         self.save_level()
         if self.journal_every > 0 {
