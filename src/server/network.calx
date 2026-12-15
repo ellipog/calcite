@@ -4421,6 +4421,11 @@ pub struct Network {
     // The next packet `send_bytes` queues is one a plugin built, which no interception sees
     // (CAL-2072).
     plugin_bytes: bool = false
+    // What `send_bytes` queues is sent live alone, as a replay doesn't send it: the tick-time
+    // monitor's alerts and the report of a profile that stops by itself, which `tick_took` sends.
+    // No interception sees it, a recording doesn't check it, and what's waiting to be sent before
+    // a player's next packet waits for the one after (CAL-2072).
+    unreplayed: bool = false
     net_tick_started: bool = false
     pub driver: Driver? = none
     // The plugin host's set of events an enabled plugin subscribes to, as it was installed or a
@@ -11598,6 +11603,8 @@ impl Network {
             self.profiler.plugins_outside(plugin_ns + between)
             return
         }
+        // A replay doesn't say this, so the plugins' interceptions don't hear it (CAL-2072).
+        self.unreplayed = true
         if let (alert, skipped) = self.profiler.end_tick_with(took, plugin_ns, between, top) {
             if let (src, owner) = self.monitor_source {
                 if self.source_alive(src, owner) {
@@ -11613,6 +11620,7 @@ impl Network {
             let src = self.live_profile_source()
             self.finish_user_profile(src, none, none)
         }
+        self.unreplayed = false
         if not self.tallied {
             return
         }
@@ -126159,6 +126167,7 @@ impl Network {
         // A packet a plugin built, which no interception sees, is this one alone (CAL-2072).
         let plugins_own = self.plugin_bytes
         self.plugin_bytes = false
+        let unreplayed = self.unreplayed
         // A dry run sends nothing (CAL-1685).
         if self.dry != none {
             return
@@ -126179,8 +126188,9 @@ impl Network {
         if con.outbound == State.Play and leading_varint(packet) == ClientboundBossEvent.id(State.Play) {
             note_bar(mut con.carried.bars, packet)
         }
-        // What of the effects of what they ride changed while they were out, first (CAL-734).
-        if not self.rider_pending.is_empty() {
+        // What of the effects of what they ride changed while they were out, first (CAL-734). Not
+        // before what's `unreplayed`, which a replay sends them without.
+        if not unreplayed and not self.rider_pending.is_empty() {
             self.send_rider_pending(mut con)
         }
         if let (id, problem) = unwritable(packet) {
@@ -126189,7 +126199,7 @@ impl Network {
         }
         // What their statistics were awarded for the scoreboard since, sent first, as vanilla
         // sends each score as it's awarded (CAL-164).
-        if con.player.stats.has_scored() {
+        if not unreplayed and con.player.stats.has_scored() {
             self.stat_scores(mut con)
         }
         // With `rig-gate`, a time packet in play counts toward what the next tick waits for its
@@ -126227,11 +126237,11 @@ impl Network {
             }
         }
         // The plugins' interceptions of what the server sends, after the fake blocks and before
-        // the client's own IDs: every packet but a plugin's own, and the rig's tick ends and
-        // syncs, which a replay doesn't send. With none, one test (CAL-2072).
+        // the client's own IDs: every packet but a plugin's own, and what a replay doesn't send,
+        // the rig's tick ends and syncs and what's `unreplayed`. With none, one test (CAL-2072).
         let client_ids = mapped(con.hooks, self.net_hooks) or filter_metadata(self.packet_items, sent_now.0, sent_now.1)
         let untouched: List<u8>? = none
-        let (hooked, unhooked) = if self.net_hooks.out_version == 0 or plugins_own or not self.hooked_now(mut con, sent_now.1) or (self.world.settings.rig_gate and is_marker(shown)) {
+        let (hooked, unhooked) = if self.net_hooks.out_version == 0 or plugins_own or unreplayed or not self.hooked_now(mut con, sent_now.1) or (self.world.settings.rig_gate and is_marker(shown)) {
             (shown, untouched)
         } else {
             match self.intercept_out(mut con, sent_now.1, shown, client_ids) {
@@ -126266,7 +126276,9 @@ impl Network {
         } else {
             hooked
         }
-        self.link.sent(con.conn, outgoing)
+        if not unreplayed {
+            self.link.sent(con.conn, outgoing)
+        }
         con.last_sent = sent_now
         if self.sending.contain_test or not con.out.push_plain(outgoing) {
             con.out.packet(outgoing)
