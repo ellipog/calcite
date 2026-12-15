@@ -94,8 +94,10 @@ The heartbeat runs on a background thread with short timeouts, fails silently wh
 
 Calcite separates same-version updates from cross-version Minecraft upgrades:
 
-- `update` downloads the latest build for your current Minecraft version, verifies its SHA-256 checksum directly against `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`, saves the current binary and the Wasmtime library beside it as `calcite.prev` and `libwasmtime.so.prev` (`wasmtime.dll.prev`, `libwasmtime.dylib.prev`), swaps the new ones in together, and hot-restarts without kicking players (on Linux and macOS; Windows renames the running `.exe` and restarts cleanly). A build without a Wasmtime library, such as the 26.3 builds, leaves the library beside the server as it is. Use `update check` for a dry run, `update <tag>` for a specific build, and `update rollback` to put the previous binary and library back. After an update that was cut short and undone, the binary and library running are already the ones from before it, so `update rollback` says there is no update to roll back and leaves them. Where the last plugin update left a rollback point, `update rollback` also puts `plugins/` and `plugins-data/` back at the restart (see [Plugins across upgrades and rollbacks](../hosting.md#plugins-across-upgrades-and-rollbacks)). `update --plugins` isn't available yet: it updates Calcite alone and says so.
+- `update` downloads the latest build for your current Minecraft version, verifies its SHA-256 checksum directly against `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS`, saves the current binary and the Wasmtime library beside it as `calcite.prev` and `libwasmtime.so.prev` (`wasmtime.dll.prev`, `libwasmtime.dylib.prev`), swaps the new ones in together, and hot-restarts without kicking players (on Linux and macOS; Windows renames the running `.exe` and restarts cleanly). A build without a Wasmtime library, such as the 26.3 builds, leaves the library beside the server as it is. Use `update check` for a dry run, `update <tag>` for a specific build, and `update rollback` to put the previous binary and library back. After an update that was cut short and undone, the binary and library running are already the ones from before it, so `update rollback` says there is no update to roll back and leaves them. Where the last plugin update left a rollback point, `update rollback` also puts `plugins/` and `plugins-data/` back at the restart (see [Plugins across upgrades and rollbacks](../hosting.md#plugins-across-upgrades-and-rollbacks)). `update --plugins` first checks the plugin directory `calcite.properties` picks (see [The plugin directory](#the-plugin-directory)) and stops the update if that check fails. Installing plugin updates isn't available yet, and the official directory's root keys aren't built in yet, so with it Calcite updates alone and says so.
 - `upgrade` (or `upgrade <version>`) upgrades to a newer Minecraft version (refusing downgrades). Before it backs up or downloads anything, it checks each plugin in `plugins/` against the target: the plugin API major version in `api_version`, a pinned `mc_version` and pinned `protocol` numbers. It lists each plugin that doesn't fit and why, and, on a line of its own, each plugin it can't check because the target's plugin API version or protocol isn't known, then stops. Releases from before `releases.json` gave the protocol have none, so against one of them a plugin that pins `protocol` always stops it. `upgrade <version> --force` goes ahead anyway; `--no-plugins` doesn't skip the check. By default it snapshots the world folder into `backups/pre-upgrade-<from>-<timestamp>/` and, where there are plugins, `plugins/` and `plugins-data/` into `backups/pre-upgrade-<from>-<timestamp>-plugins/` (`--no-backup` skips both), disconnects players with the new version notice, and launches the upgraded binary. Plugin updates aren't part of an upgrade yet. Use `upgrade check` to list newer Minecraft versions.
+
+A Legacy x86-64-v2 build (see [Download a nightly](start.md#download-a-nightly)) updates and upgrades only to Legacy builds. When the release it would install has no Legacy archive, `update` and `upgrade` stop with a message before they back up or download anything, and never install the Standard x86-64-v3 build, which needs AVX2.
 
 Release discovery reads `https://calcitemc.com/api/releases.json` so servers on shared hosting IPs avoid GitHub's API rate limit, while all archives and checksums are downloaded directly from GitHub Releases. Set `auto-update=off|check|apply` (`check` by default), `auto-update-when=anytime|empty`, and `auto-upgrade=false` in `calcite.properties`.
 
@@ -112,13 +114,26 @@ Plugins go in `plugins/`, beside `server.properties`:
 
 Install a WASM plugin **one way only**: put `plugins/hello.calcite` with just `plugin.toml` and `plugin.wasm` at the root of the zip, or place `plugins/hello.wasm` and `plugins/hello.toml` side by side.
 
-Calcite prefers a native library matching the server's OS and CPU (for example, `native/linux-x64.so`). If the plugin ID isn't in `trusted-plugins`, Calcite refuses that bundle rather than falling back to WASM. With no native match, it uses `plugin.wasm` if present.
+Calcite prefers a native library matching the server's OS and CPU (for example, `native/linux-x64.so`). If the plugin ID isn't in `trusted-plugins`, Calcite refuses that bundle rather than falling back to WASM, unless `wasm-plugins` names it. With no native match, it uses `plugin.wasm` if present.
+
+To run a plugin's `plugin.wasm` instead, add its ID to `wasm-plugins` (comma-separated). It then runs on WASM even where it has a native build or isn't in `trusted-plugins`, and a listed plugin with no `plugin.wasm` isn't loaded. `wasm-plugins=*` does the same for every plugin with a `plugin.wasm`. A plugin without one loads as it would without the setting, and the console names it once ("runs native: it has no WASM build for wasm-plugins=*"). `*` and IDs can be combined: a listed ID with no `plugin.wasm` is still refused.
+
+A plugin forced to WASM keeps its capabilities: a trusted one still gets every capability it asks for except `session_op`, as natively, and each of them works on WASM. Its `data/` pack isn't loaded, because only trusted native plugins load one. It also runs differently:
+
+- `usize` and `isize` are 32 bits, not 64.
+- `plugin-heap-mb` caps the memory of each of its instances rather than what one call holds, and that memory lasts between calls and never shrinks. Its calls share one instance, and a terrain plugin has up to 16 more for its worldgen stages.
+- A call over its time budget is stopped where it is, about 1 ms past it (16 ms on Windows). A native call is stopped only when its fuel runs out, where it was built with fuel, and one that returns late counts as a fault.
+- After a panic, a trap or a call stopped over its budget, every later call faults until the plugin is reloaded, though its worldgen stages get a fresh instance. A native plugin's next call runs as usual.
+
+A replay runs the plugins in `plugins/` with the current `calcite.properties`, whatever the recording ran. Replaying a recording with a different `wasm-plugins` matches only where both builds behave the same.
 
 Wasmtime is a shared library, separate from the plugin manifest. When the first WASM plugin loads, the server checks the file named by `CALCITE_WASMTIME`, then looks beside the server executable for `libwasmtime.so`, `wasmtime.dll` or `libwasmtime.dylib`. It doesn't download Wasmtime automatically.
 
 Bundles must have unique entry names and fit within 512 MiB both on disk and unpacked. Each unpacked entry is limited to 128 MiB, or 1 MiB for `plugin.toml`. A native plugin can log up to 128 lines and 64 KiB per call, counting line breaks within messages.
 
 They're read in parallel as the server starts and load in the order their dependencies need, and the console says how long each took. A plugin that panics or runs over `plugin-tick-budget-ms` is stopped without stopping the server and writes `crash-reports/plugin-<time>-<id>.txt`. After `plugin-fault-limit` such faults within `plugin-fault-window-seconds` it's disabled, and operators are told in chat.
+
+Budgets count the CPU time a plugin's calls take on their thread, so time the machine spends on other work, as when it's overloaded or swapping, doesn't count against the plugin. Past four times a budget in real time, and never less than 50 ms, a plugin is over it whatever its CPU time, which catches one that sleeps or waits on a lock or I/O.
 
 Capabilities a plugin can't get on request are granted in `plugins/capabilities.toml`, which can also give a plugin its own budgets (if the file exists but can't be read or parsed, no plugins load until it's fixed):
 
@@ -130,13 +145,29 @@ tick-budget-ms = 20
 heap-mb = 512
 ```
 
-A plugin that exports services runs in other plugins' calls, and any plugin can call it. Each call to a service is stopped at its cap, the smaller of the service's tick budget and what its caller has left less 1 ms, and the caller is charged at most that. A service that ends more than 2 ms past its cap is at fault, not its caller (18 ms for a WebAssembly service on Windows). The tick waits for the service to stop, though: a WebAssembly one is stopped within about 1 ms past its cap, or 16 ms on Windows, where the system's timer runs in 15.6 ms steps, and a native one when its fuel runs out, later the slower its code runs for its fuel. A service that faults by running further past its cap, such as a native one that sleeps, holds the tick longer each time, until its faults disable it: with the defaults, after 5 in a minute.
+A plugin that exports services runs in other plugins' calls, and any plugin can call it. Each call to a service is stopped at its cap, the smaller of the service's tick budget and what its caller has left less 1 ms, and the caller is charged at most that. A service whose CPU time ends more than 2 ms past its cap is at fault, not its caller (18 ms for a WebAssembly service on Windows), and so is one that takes more than four times its cap in real time, and at least 50 ms. That real-time limit counts the service's own services' real time too, and is never more than what its caller has left of its own four times its budget, which the real time of the caller's earlier services counts toward, nor less than 2 ms past its cap, and a caller with none of it left has its service calls refused. The tick waits for the service to stop, though: a WebAssembly one is stopped within about 1 ms past its cap, or 16 ms on Windows, where the system's timer runs in 15.6 ms steps, and a native one when its fuel runs out, later the slower its code runs for its fuel. A service that faults by running further past its cap, such as a native one that sleeps, holds the tick longer each time, until its faults disable it: with the defaults, after 5 in a minute.
 
 Opening a prebuilt native library can run code before Calcite can inspect it. Only add a plugin ID to `trusted-plugins` if you trust its binary, whether loose or in a `.calcite` bundle. Use the manifest ID or, for a loose library without a manifest, the ID in the refusal message. Trusted plugins get every requested capability except `session_op`, which requires an explicit grant in `plugins/capabilities.toml`.
 
 For development, add only IDs whose source you trust to `trusted-source-plugins` (comma-separated). This permits `--safe-only` builds without granting extra host capabilities or allowing prebuilt libraries. It is not a sandbox: even a helper module can write files or stop the server. Source using `unsafe`, `extern`, C (`[c]`) or extra dependencies requires `trusted-plugins` instead.
 
 Neither `--dev` nor `compile-source-plugins` grants trust. Calcite checks trust for folders, bundled source and cached builds, and verifies cached libraries against the build record. Keep `plugins/` and `cache/plugins/` under server control. A plugin that crashes the server stays quarantined until `quarantine release <id>`.
+
+### The plugin directory
+
+`update --plugins` fetches a signed key list and index from a plugin directory. Three settings in `calcite.properties` pick which:
+
+| Setting | Default | What it sets |
+| --- | --- | --- |
+| `plugin-directory-url` | `https://plugins.calcitemc.com/` | Where `keys.json`, `index.json` and `blobs/` are fetched from: `https://` and ending in `/`, or `http://` only on this machine |
+| `plugin-directory-id` | `official` | The ID the directory's signatures name |
+| `plugin-directory-root-keys` | empty | The root keys of a directory other than the official one: each a key ID, a space and the public key as 64 lowercase hex digits, separated by commas |
+
+The official directory, `official`, is trusted only through the root keys built into Calcite. No setting adds one: root keys set beside it stop `update --plugins`. With another address it's a mirror, checked against those same keys.
+
+A directory of your own needs its own ID, its address and at least one root key. `calx src/directory/keys.calx public ROOT.pem` prints a root key's public key. An ID that is `official` with other capitals, such as `Official`, is refused.
+
+Settings that can't be used don't stop the server: it logs what's wrong as it starts, and `update --plugins` stops with that reason, without updating Calcite, until they're fixed. What was seen of each directory is kept in `plugin-directory/` beside the world, by its ID.
 
 ### Migrating plugin files
 

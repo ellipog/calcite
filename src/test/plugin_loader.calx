@@ -24,7 +24,7 @@ import server.users.{UserCache}
 import java.properties.{Properties}
 import plugin.abi_v1.{
     FN_COUNT, FN_PERMISSION_INVALIDATE, FN_SCRATCH_READ, HANDLE_SCRATCH, STATUS_BAD_HANDLE,
-    CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CAP_RAW_PACKETS, FN_CONFIG_TASK_FINISH, FN_HANDSHAKE_REPLACE, FN_PACKET_REPLACE, STATUS_WRONG_PHASE,
+    CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CAP_RAW_PACKETS, FN_CONFIG_TASK_FINISH, FN_HANDSHAKE_REPLACE, FN_PACKET_CANCEL, FN_PACKET_REPLACE, PROTOCOL_STATE_HANDSHAKE, STATUS_WRONG_PHASE,
     AbiHandle, FEATURES_ALL, FN_CUSTOM_PAYLOAD_SEND, HANDLE_CONNECTION, PROTOCOL_STATE_PLAY, SCOPE_NET,
     ABI_MAJOR, ABI_MINOR, CAPS_GRANTED, CAP_COMMANDS, CAP_CONSOLE, CAP_EVENTS, CAP_FILES, CAP_MODDED_CLIENTS,
     CAP_NET_HTTP, CAP_REGISTRIES, CtxToken, FN_INVOCATION_INPUT, FN_INVOCATION_OUTPUT, FN_LAST_ERROR, FN_LOG, FN_PLUGIN_ID,
@@ -32,7 +32,7 @@ import plugin.abi_v1.{
 }
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, may_have_plugins, native_ext, read_bundle, read_bundle_bytes, target}
 import plugin.capabilities.{Budgets, CAPABILITY_NAMES, Policy, capability_bit, capability_names, parse_trusted}
-import plugin.abi_v1.{CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE}
+import plugin.abi_v1.{CAP_MANAGEMENT_RPC, CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import std.bytes.{u64_le}
@@ -52,7 +52,7 @@ import plugin.host.{Bindings, EFFECT_BYTES, HostBox, InventoryChange, LOG_BYTES,
 import plugin.text.{component_bytes}
 import chat.component.{Component}
 import plugin.net_hooks.{CLIENTBOUND_PLAY_PACKETS, Declarations, MAX_PAYLOAD, packet_bytes}
-import plugin.abi_v1.{FEATURE_RAW_PACKETS, FN_PACKET_SEND, FN_PLAYER_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, STATUS_DENIED}
+import plugin.abi_v1.{FEATURE_RAW_PACKETS, FN_PACKET_INTERCEPT, FN_PACKET_SEND, FN_PLAYER_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, STATUS_DENIED}
 import plugin.host.{Post}
 import protocol.ids.{packet_names}
 import protocol.play.{ClientboundSetPlayerTeam}
@@ -180,10 +180,16 @@ fn capabilities() {
     check(capability_bit(String("events")) == some(CAP_EVENTS) and capability_bit(String("commands")) == some(CAP_COMMANDS), "the first capability bits")
     check(capability_bit(String("files")) == some(CAP_FILES) and capability_bit(String("registries")) == some(CAP_REGISTRIES), "the middle capability bits")
     check(capability_bit(String("console")) == some(CAP_CONSOLE) and capability_bit(String("net_http")) == some(CAP_NET_HTTP), "the operator's capability bits")
-    check(capability_bit(String("session_op")) == some(CAP_SESSION_OP) and CAPABILITY_NAMES.len() == 19, "the session capability bit")
-    let policy = Policy.parse("[plugins.staff]\ngrant = [\"session_op\"]", ["trusted"], Budgets {})!
+    check(capability_bit(String("session_op")) == some(CAP_SESSION_OP) and capability_bit(String("management_rpc")) == some(CAP_MANAGEMENT_RPC) and CAPABILITY_NAMES.len() == 20, "the session and management RPC capability bits")
+    let policy = Policy.parse("[plugins.staff]\ngrant = [\"session_op\", \"management_rpc\"]", ["trusted"], Budgets {})!
     check(policy.decide("trusted", ["session_op"]).granted == 0, "even trusted plugins must opt in")
     check(policy.decide("staff", ["session_op"]).granted == 1u64 << u64(CAP_SESSION_OP), "explicit session authority")
+    // Management RPC is the operator's to grant, in `capabilities.toml` or by trusting the plugin,
+    // never on request (CAL-2090).
+    let rpc = 1u64 << u64(CAP_MANAGEMENT_RPC)
+    let asked = policy.decide("asker", ["management_rpc"])
+    check(asked.granted == 0 and asked.denied == [String("management_rpc")], "management RPC isn't granted on request")
+    check(policy.decide("staff", ["management_rpc"]).granted == rpc and policy.decide("trusted", ["management_rpc"]).granted == rpc, "management RPC granted by the operator")
     player_effects()
     inventory_effects()
     player_lookups()
@@ -1387,6 +1393,17 @@ fn raw_packet_sends() {
     let unpinned = loose.begin(SCOPE_REGION, false, [])
     check(loose.dispatch(FN_PACKET_SEND, unpinned, [conn, play, team, ptr, 3]) == STATUS_UNSUPPORTED, "a plugin pinned to no protocol")
     loose.end()
+    // Intercepting a client's packets needs the same (CAL-2071).
+    var deaf = HostBox.new(String("deaf"), 0, FEATURES_ALL)
+    _ = deaf.attach(bindings)
+    let loading = deaf.begin(SCOPE_GLOBAL, true, [])
+    check(deaf.dispatch(FN_PACKET_INTERCEPT, loading, [play, 0, 7, 1, 0]) == STATUS_MISSING_CAPABILITY, "intercepting needs raw_packets")
+    deaf.end()
+    var drifting = HostBox.new(String("drifting"), 1u64 << u64(CAP_RAW_PACKETS), FEATURES_ALL & ~(1u64 << u64(FEATURE_RAW_PACKETS)))
+    _ = drifting.attach(bindings)
+    let pinless = drifting.begin(SCOPE_GLOBAL, true, [])
+    check(drifting.dispatch(FN_PACKET_INTERCEPT, pinless, [play, 0, 7, 1, 0]) == STATUS_UNSUPPORTED, "intercepting with no protocol pinned")
+    drifting.end()
 }
 
 fn effect_budget() {
@@ -1432,8 +1449,10 @@ fn effect_budget() {
         let finish: List<u64> = [connection, task.raw, 0, ptr, size]
         if kind == CALL_KIND_PACKET {
             check(h.dispatch(FN_CONFIG_TASK_FINISH, ctx, finish) == STATUS_WRONG_PHASE, "phase checked before reason size")
-            check(h.dispatch(FN_HANDSHAKE_REPLACE, ctx, [ptr, size]) == STATUS_BUDGET_EXCEEDED, "oversized handshake")
+            check(h.dispatch(FN_HANDSHAKE_REPLACE, ctx, [ptr, 1]) == STATUS_WRONG_PHASE, "the handshake's calls outside its packet call")
+            check(h.dispatch(FN_PACKET_REPLACE, ctx, [ptr, size]) == STATUS_BUDGET_EXCEEDED, "oversized packet")
             check(h.dispatch(FN_PACKET_REPLACE, ctx, [ptr, 1]) == STATUS_OK, "a small replacement fits")
+            check(h.dispatch(FN_PACKET_CANCEL, ctx, []) == STATUS_OK, "a cancel")
         } else {
             check(h.dispatch(FN_PACKET_REPLACE, ctx, [ptr, size]) == STATUS_WRONG_PHASE, "phase checked before packet size")
             check(h.dispatch(FN_CONFIG_TASK_FINISH, ctx, finish) == STATUS_BUDGET_EXCEEDED, "oversized reason")
@@ -1451,11 +1470,22 @@ fn effect_budget() {
         let effects = collect_effects(state, true)
         h.end()
         if kind == CALL_KIND_PACKET {
-            check(effects.actions.handshake!.len() == 1, "rejected replacement kept the previous packet")
+            check(effects.actions.replacement!.len() == 1 and effects.actions.cancelled, "rejected replacement kept the previous packet")
         } else {
             check(effects.actions.finished.len() == 1 and effects.actions.finished[0].reason.len() == 1, "only the accepted finish was staged")
         }
     }
+    // The handshake's own calls work in its packet call, which can't be cancelled (CAL-2071).
+    bindings.net.kind = CALL_KIND_PACKET
+    bindings.net.state = PROTOCOL_STATE_HANDSHAKE
+    let shaking = h.attach(bindings)
+    let hello = h.begin(SCOPE_NET, false, [])
+    check(h.dispatch(FN_HANDSHAKE_REPLACE, hello, [ptr, u64(large.len())]) == STATUS_BUDGET_EXCEEDED, "oversized handshake")
+    check(h.dispatch(FN_PACKET_CANCEL, hello, []) == STATUS_DENIED, "a cancelled handshake")
+    check(h.dispatch(FN_HANDSHAKE_REPLACE, hello, [ptr, 1]) == STATUS_OK, "a small handshake")
+    let shaken = collect_effects(shaking, true)
+    h.end()
+    check(shaken.actions.replacement!.len() == 1 and not shaken.actions.cancelled, "the handshake's replacement")
 }
 
 fn log_budget() {

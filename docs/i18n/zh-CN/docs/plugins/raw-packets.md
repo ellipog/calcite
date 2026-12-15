@@ -1,11 +1,11 @@
 ---
 title: 原始数据包和模组客户端
-description: 读取和替换握手、自定义负载通道、配置任务，以及为模组客户端重映射注册表。
+description: 拦截客户端发送的数据包、自定义负载通道、配置任务，以及为模组客户端重映射注册表。
 ---
 
 # 原始数据包和模组客户端
 
-这些调用在游戏刻之前和之外作用于客户端的连接：握手、自定义负载、玩家进入之前运行的配置任务，以及发送给客户端的 ID。客户端模组的服务端移植版用它们检测模组、检查其版本并同步其注册表。原始数据包调用按数据包在某一协议版本中的编号指定数据包，因此使用它们的插件会绑定到该版本。没有任何注册时，网络的行为与原版完全相同。
+这些调用在游戏刻之前和之外作用于客户端的连接：客户端发送的数据包、自定义负载、玩家进入之前运行的配置任务，以及发送给客户端的 ID。客户端模组的服务端移植版用它们检测模组、检查其版本并同步其注册表。原始数据包调用按数据包在某一协议版本中的编号指定数据包，因此使用它们的插件会绑定到该版本。没有任何注册时，网络的行为与原版完全相同。
 
 ## 示例 {#example}
 
@@ -64,7 +64,7 @@ fn announced(data: List<u8>, channel: str) -> bool {
 
 ## net 作用域 {#the-net-scope}
 
-握手、配置任务和自定义负载调用在 net 作用域中运行，使用 `NetCtx`，在网络线程处理连接时运行。它们位于所有区域之外：参考文档中未列出 net 作用域的调用（如任何世界、实体或物品栏调用）会以 `wrong_scope` 失败。玩家查找可用，针对的是游戏刻开始时在线的玩家。
+数据包、配置任务和自定义负载调用在 net 作用域中运行，使用 `NetCtx`，在网络线程处理连接时运行。它们位于所有区域之外：参考文档中未列出 net 作用域的调用（如任何世界、实体或物品栏调用）会以 `wrong_scope` 失败。玩家查找可用，针对的是游戏刻开始时在线的玩家。
 
 在 net 调用中，句柄 `Connection { raw: 0x0900000000000000 }` 指代本次调用所针对的连接。该连接自己的有效句柄也可以使用。其他任何连接都会以 `stale_handle` 失败。
 
@@ -93,18 +93,29 @@ protocol = [778]
 
 ## 拦截数据包 {#intercepting-packets}
 
-`packet_intercept(state, direction, packet, priority)` 在加载时订阅某个协议状态和方向上的一种数据包。目前只有握手可用：`PROTOCOL_STATE_HANDSHAKE`、`DIRECTION_SERVERBOUND` 和数据包 0，其 ID 在每个版本中都相同。其他任何数据包都会以 `unsupported` 失败。
+`packet_intercept(state, direction, packet, priority)` 在加载时订阅客户端在某个协议状态中发送的一种数据包：握手（`PROTOCOL_STATE_HANDSHAKE` 和数据包 0，其 ID 在每个版本中都相同），或状态（status）、配置、游戏状态中发往服务器的数据包，按其在此协议版本中的 ID 指定。登录（登录验证的数据包在其中）和发往客户端的数据包会以 `unsupported` 失败。有些数据包仍由 Calcite 处理：
 
-每次握手都会以 net 作用域中的 `CALL_KIND_PACKET` 调用交给每个拦截，调用的目标是该订阅。它们按优先级运行，其次按插件加载顺序，每个拦截看到的都是前一个拦截留下的握手。随后 Calcite 读取结果，并在 NUL 字节处拆分主机名，Forge 和 NeoForge 客户端会在那里添加 `FML3` 等标记。Velocity 的现代转发在之后的登录阶段进行，这些调用不会触及它。
+| 数据包 | 拦截它们 |
+| --- | --- |
+| 配置状态的 `finish_configuration` 和游戏状态的 `configuration_acknowledged` | 以 `denied` 失败。它们让客户端进入另一个状态，这会改变其之后发送内容的读取方式。 |
+| 配置和游戏状态的 `keep_alive` 与 `pong`，以及状态（status）和游戏状态的 `ping_request` | 仅在 `PRIORITY_OBSERVE` 可用，其他优先级以 `denied` 失败。服务器靠它们为连接计时。 |
+
+每个数据包都会以 net 作用域中的 `CALL_KIND_PACKET` 调用交给该类型的每个拦截，调用的目标是该订阅。这些调用在网络线程上运行，按客户端发送数据包的顺序、在 Calcite 读取数据包之前运行，并且无论服务器运行多少个区域工作线程，顺序都相同。它们按优先级运行，其次按插件加载顺序，每个拦截看到的都是前一个拦截留下的数据包。取消会丢弃数据包：Calcite 不会读取它，之后的拦截也看不到它。`PRIORITY_OBSERVE` 的拦截能看到数据包，但不能更改它。调用发送的内容在调用返回后发出，早于 Calcite 对该数据包的回应。
+
+替换必须能按 Calcite 的读取方式恰好读作一个该类型的数据包。不能这样读取的替换会被忽略，数据包保持原样，每个拦截第一次这样做时服务器日志会记录一次。Calcite 尚未读取的游戏状态数据包接受任何正文。
+
+对于握手，Calcite 随后在 NUL 字节处拆分主机名，Forge 和 NeoForge 客户端会在那里添加 `FML3` 等标记。Velocity 的现代转发在之后的登录阶段进行，这些调用不会触及它。
+
+拦截与所有 net 调用一样使用插件的客户端预算。它们的时间计入其客户端在这个游戏刻中可用的时间，因此缓慢的拦截会让该客户端之后的数据包等到之后的游戏刻，仍按其发送顺序处理，而其他客户端的数据包不受影响。
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `packet_intercept(state, direction, packet, priority)` | 在加载时订阅一种数据包。返回该订阅。 | 除握手外的任何数据包返回 `unsupported`。优先级超出 `PRIORITY_OBSERVE` 时返回 `bad_argument`。加载之后调用返回 `wrong_phase`。 |
-| `handshake_read()` | 握手的正文，不含长度和 ID：协议版本、主机名、端口和意图，为客户端写入的内容或上一个拦截留下的内容。 | 在数据包调用之外返回 `wrong_phase`。 |
-| `handshake_replace(data)` | 替换握手的正文，与代理的转发相同。无法恰好读作一次握手的正文会被忽略，在 `PRIORITY_OBSERVE` 中的任何替换也会被忽略。 | 在数据包调用之外返回 `wrong_phase`。调用排队的更改超过 8 MiB 后返回 `budget_exceeded`。 |
-| `packet_read()` | 被拦截数据包的正文。对于握手，即 `handshake_read` 给出的内容。 | 在数据包调用之外返回 `wrong_phase`。 |
-| `packet_replace(data)` | 替换被拦截数据包的正文。对于握手，即 `handshake_replace`。 | 同 `handshake_replace`。 |
-| `packet_cancel()` | 丢弃被拦截的数据包。 | `unsupported`。 |
+| `packet_intercept(state, direction, packet, priority)` | 在加载时订阅一种数据包。返回该订阅。 | 登录和发往客户端的数据包返回 `unsupported`。不存在的状态或方向、超出该状态发往服务器数据包范围的 ID，或超出 `PRIORITY_OBSERVE` 的优先级返回 `bad_argument`。上面列出的数据包返回 `denied`。加载之后调用返回 `wrong_phase`。 |
+| `handshake_read()` | 握手的正文，不含长度和 ID：协议版本、主机名、端口和意图，为客户端写入的内容或上一个拦截留下的内容。 | 在握手的数据包调用之外返回 `wrong_phase`。 |
+| `handshake_replace(data)` | 替换握手的正文，与代理的转发相同。无法恰好读作一次握手的正文会被忽略，在 `PRIORITY_OBSERVE` 中的任何替换也会被忽略。 | 在握手的数据包调用之外返回 `wrong_phase`。调用排队的更改超过 8 MiB 后返回 `budget_exceeded`。 |
+| `packet_read()` | 被拦截数据包的正文，不含长度和 ID，为客户端写入的内容或上一个拦截留下的内容。 | 在数据包调用之外返回 `wrong_phase`。 |
+| `packet_replace(data)` | 替换被拦截数据包的正文。无法恰好读作一个该类型数据包的正文会被忽略，在 `PRIORITY_OBSERVE` 中的任何替换也会被忽略。 | 在数据包调用之外返回 `wrong_phase`。调用排队的更改超过 8 MiB 后返回 `budget_exceeded`。 |
+| `packet_cancel()` | 丢弃被拦截的数据包。在 `PRIORITY_OBSERVE` 中会被忽略。 | 在数据包调用之外返回 `wrong_phase`。对握手返回 `denied`。 |
 | `packet_send(connection, state, packet, data)` | 发送插件构建的数据包：见[发送数据包](#sending-packets)。 | 见下文。 |
 
 ## 发送数据包 {#sending-packets}
@@ -158,7 +169,5 @@ protocol = [778]
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | 为一个连接重映射某个注册表的网络 ID。可在除数据包调用外的任何 net 调用中使用。 | 注册表未知、长度不是 8 的倍数、某个服务器 ID 出现两次、两个服务器 ID 映射到同一个客户端 ID、客户端 ID 超出范围，或数据驱动注册表的映射对不是在彼此之间交换 ID 时返回 `bad_argument`。对于方块，ID 不是方块、空气以外的方块映射到空气（0），或方块映射到状态数量不同的方块时，也返回 `bad_argument`，除非这些方块在一个循环中交换 ID。在数据包调用中返回 `wrong_phase`。其他连接返回 `stale_handle`。 |
-
-宿主尚未实现：`packet_cancel`。它返回 `unsupported`。
 
 参考文档（英文）：[net](../../../../../docs/plugins/api/net.md)。

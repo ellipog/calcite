@@ -101,7 +101,7 @@ Calcite 根据服务器的操作系统和 CPU 精确匹配路径。要在同一�
 
 停止服务器后，只将 `package.calcite` 复制到服务器目录下的 `plugins/hello.calcite`，不要解压。为免重复发现同一插件，请将相同 ID 的独立库文件、源码目录和旧版插件包放在 `plugins/` 之外。
 
-如果 Calcite 拒绝加载预编译库，请在 [calcite.properties](../guide/configuration.md) 中核对清单里的 ID。启用源码编译后，`trusted-source-plugins` 允许在本地使用 `--safe-only` 编译，但不允许加载预编译库，即使使用 `--dev` 也不例外。
+如果 Calcite 拒绝加载预编译库，请在 [calcite.properties](../guide/configuration.md) 中核对清单里的 ID。启用源码编译后，`trusted-source-plugins` 允许在本地使用 `--safe-only` 编译，但不允许加载预编译库，即使使用 `--dev` 也不例外。同时带有 `plugin.wasm` 的包，在 `wasm-plugins` 列出其 ID 时，可以改为运行它，无需信任。
 
 打开库文件时就可能执行原生代码。`trusted-plugins` 会授予插件请求的除 `session_op` 外的全部能力，且信任的是 ID，而非特定文件。只有确认该二进制文件可信时，才将其 ID 加入以逗号分隔的列表（列表为空时写作 `trusted-plugins=hello`）。每次替换文件后，请先验证新文件再重启。查看启动日志，确认 `hello` 使用原生运行时加载。
 
