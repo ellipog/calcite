@@ -6,8 +6,10 @@ import pack.vanilla.{data_path, vanilla_data}
 import server.light_service.{LightAsk, LightBody, LightService}
 import server.log.{Entry}
 import std.palette.{PalettedContainer, Strategy}
-import storage.chunk.{SavedTick}
+import storage.chunk.{ChunkRest, PackedRest, RestStore, SavedTick}
 import world.advancements.{decode_conditions_nbt, encode_conditions_nbt}
+import world.block_palette.{BlockContainer}
+import world.blocks.{STATE_COUNT}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, Section, WORLD_SURFACE}
 import world.flat.{FlatBlocks, FlatWorld}
 import world.pos.{ChunkPos}
@@ -212,6 +214,100 @@ fn test_chunk_ticks_lazy_places() {
     println("ok chunk_ticks_lazy_places")
 }
 
+fn test_block_container_sub4_parity() {
+    let strat = Strategy.block_states(STATE_COUNT)
+    // 2 states -> 1-bit Sub4
+    var ref_p = PalettedContainer.new(0u32, strat)
+    for y in 0..16 {
+        for z in 0..16 {
+            for x in 0..16 {
+                if ((x + y + z) & 1) != 0 {
+                    _ = ref_p.get_and_set(x, y, z, 1u32)
+                }
+            }
+        }
+    }
+    var bc = BlockContainer.from_paletted(ref_p.copy(), strat)
+    assert(bc.bits() == 1, "2-state section must pack at 1 bit")
+    var w_ref = List<u8>()
+    var w_bc = List<u8>()
+    ref_p.write(mut w_ref)
+    bc.write(mut w_bc)
+    assert(w_bc == w_ref, "1-bit Sub4 wire output must match PalettedContainer byte-for-byte")
+    assert(bc.to_paletted() == ref_p, "1-bit to_paletted parity")
+
+    // Widen 1-bit -> 2-bit (3rd & 4th states)
+    let old3 = bc.get_and_set(3, 5, 7, 10u32)
+    assert(old3 == ref_p.get_and_set(3, 5, 7, 10u32), "old value on 1->2 widen")
+    assert(bc.bits() == 2, "3-state section must widen to 2 bits")
+    _ = bc.get_and_set(15, 15, 15, 20u32)
+    _ = ref_p.get_and_set(15, 15, 15, 20u32)
+    assert(bc.bits() == 2, "4-state section stays at 2 bits")
+    w_ref.clear()
+    w_bc.clear()
+    ref_p.write(mut w_ref)
+    bc.write(mut w_bc)
+    assert(w_bc == w_ref, "2-bit Sub4 wire output must match PalettedContainer byte-for-byte")
+
+    // Widen 2-bit -> 3-bit (5..8 states)
+    for s in 0..4 {
+        let st = u32.wrap(30 + s)
+        _ = bc.get_and_set(s, s + 2, s + 4, st)
+        _ = ref_p.get_and_set(s, s + 2, s + 4, st)
+    }
+    assert(bc.bits() == 3, "8-state section must widen to 3 bits")
+    w_ref.clear()
+    w_bc.clear()
+    ref_p.write(mut w_ref)
+    bc.write(mut w_bc)
+    assert(w_bc == w_ref, "3-bit Sub4 wire output must match PalettedContainer byte-for-byte")
+    for i in 0usize..4096usize {
+        assert(bc.get_at(i) == ref_p.get_at(i), "3-bit get_at parity at {i}")
+    }
+    var vals_ref = List<u32>()
+    var vals_bc = List<u32>()
+    ref_p.values_into(mut vals_ref)
+    bc.values_into(mut vals_bc)
+    assert(vals_bc == vals_ref, "3-bit values_into parity")
+    assert(bc.counts() == ref_p.counts(), "3-bit counts parity")
+
+    // Promote 3-bit -> Full (9th state)
+    _ = bc.get_and_set(0, 15, 0, 99u32)
+    _ = ref_p.get_and_set(0, 15, 0, 99u32)
+    assert(bc.bits() == 4, "9-state section must promote to 4-bit Full")
+    assert(bc.to_paletted() == ref_p, "promoted Full parity")
+    println("ok block_container_sub4_parity")
+}
+
+fn test_rest_store_lz4_roundtrip() {
+    var store = RestStore {}
+    var rest = ChunkRest.empty(24)
+    for i in 0..32 {
+        rest.block_ticks.push(SavedTick { kind: 5u32, x: i, y: 64, z: -i, delay: 5, priority: 0 })
+    }
+    rest.post_processing[0] = some([i16.wrap(42)])
+    rest.post_processing[3] = some([i16.wrap(123)])
+    let k1: i64 = 1001
+    let k2: i64 = 1002
+    store.put(k1, PackedRest.of(rest.copy()))
+    store.put(k2, PackedRest.of(rest))
+    let (bt, _) = store.ticks(k1) else panic("expected ticks for k1")
+    assert(bt.len() == 32, "compressed RestStore ticks count")
+    assert(bt[7].x == 7 and bt[7].kind == 5u32, "compressed RestStore tick payload")
+    let marks = store.take_marks(k1)
+    assert(marks[0] == some([i16.wrap(42)]), "compressed RestStore take_marks[0]")
+    assert(marks[3] == some([i16.wrap(123)]), "compressed RestStore take_marks[3]")
+    let after_packed = store.copied(k1) else panic("expected k1 after take_marks")
+    let after = after_packed.unpack()
+    assert(after.post_processing[0] == none and after.post_processing[3] == none, "marks cleared after take_marks")
+    assert(after.block_ticks.len() == 32, "ticks preserved after take_marks")
+    let taken_packed = store.take(k2) else panic("expected k2")
+    let taken = taken_packed.unpack()
+    assert(taken.block_ticks.len() == 32, "take roundtrip ticks")
+    assert(taken.post_processing[0] == some([i16.wrap(42)]), "take roundtrip marks")
+    println("ok rest_store_lz4_roundtrip")
+}
+
 pub fn main() {
     test_data_of_zip_parity()
     test_section_boxed_noise_biomes()
@@ -219,5 +315,7 @@ pub fn main() {
     test_advancement_conditions_nbt_roundtrip()
     test_chunk_shared_heightmaps_cow()
     test_chunk_ticks_lazy_places()
+    test_block_container_sub4_parity()
+    test_rest_store_lz4_roundtrip()
     println("ok")
 }

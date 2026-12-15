@@ -204,6 +204,7 @@ import world.entity_classes.{entity_simple_name}
 import world.knot.{LeashKnot}
 import world.hanging.{FRAME, GLOW_FRAME, Hanging, PAINTING, TURNED_THROUGH, data_2d, step as hanging_step}
 import world.fangs.{EvokerFangs}
+import world.light.{LightStates}
 import world.lightning.{BoltDue, LightningBolt}
 import world.omen_spawner.{OmenDue, OminousItemSpawner}
 import world.display.{BLOCK_DISPLAY, DISPLAY_UPDATE_INTERVAL, INTERACTION, INTERACTION_UPDATE_INTERVAL, ITEM_DISPLAY, MARKER, PROP_TRACKING_RANGE, Prop as PropEntity, TEXT_DISPLAY, air_state, prop_kind, prop_type}
@@ -6371,9 +6372,16 @@ impl Network {
                 registries.extend(self.configuration.synced[i])
             }
         }
-        for i in 0..self.configuration.full.len() {
-            if i + 1 < self.configuration.full.len() {
-                registries.extend(self.configuration.full[i])
+        let full_pkts = if not self.configuration.full.is_empty() {
+            self.configuration.full.copy()
+        } else if let r = self.world.registries {
+            self.configuration.build_full(r.value)
+        } else {
+            List<List<u8>>()
+        }
+        for i in 0..full_pkts.len() {
+            if i + 1 < full_pkts.len() {
+                registries.extend(full_pkts[i])
             }
         }
         out.push_str("registries={hashed(registries)}\n")
@@ -7885,13 +7893,19 @@ impl Network {
         }
         // The dimensions whose chunk store a thread has already, from an earlier open: each keeps
         // its level as it is, its chunks read by the thread it has (CAL-1827).
+        var shared_light: LightStates? = none
         var kept = List<bool>()
         for d in 0..self.world.dims.len() {
             var jobs: ChunkJobs? = none
             var refused = false
             var context: ChunkContext? = none
             if let c = self.world.dims[d].context {
-                context = some(c.copy())
+                if shared_light == none {
+                    shared_light = some(LightStates.with_table(some(c.table.copy())))
+                }
+                var cc = c.copy()
+                cc.light = shared_light.copy()
+                context = some(cc)
             }
             if d < regions.len() {
                 if let made = context {
@@ -10436,6 +10450,24 @@ impl Network {
     }
 
     fn maybe_trim_alloc(mut self) {
+        if self.sending.away() == 0 {
+            for d in 0..self.levels.len() {
+                if self.levels[d].kept() > 0 {
+                    var any_waiting = false
+                    for i in 0..self.connections.len() {
+                        if let c = self.connections[i] {
+                            if in_world(c) and c.player.dim == d and not c.player.sender.all_sent() {
+                                any_waiting = true
+                                break
+                            }
+                        }
+                    }
+                    if not any_waiting {
+                        self.levels[d].clear_packets()
+                    }
+                }
+            }
+        }
         if self.alloc_trim.step(self.link.replaying(), self.alloc_busy(), self.has_active_players()) {
             unsafe { cx_alloc_idle() }
             self.alloc_trims += 1
@@ -23565,6 +23597,11 @@ impl Network {
     // packs a client knows by name alone if `known`, as it has every pack it was asked about, and
     // every entry with its contents if not.
     fn synchronize(mut self, con: mut Connection, known: bool) {
+        if not known and self.configuration.full.is_empty() {
+            if let r = self.world.registries.copy() {
+                self.configuration.ensure_full(r.value)
+            }
+        }
         let n = if known { self.configuration.synced.len() } else { self.configuration.full.len() }
         for i in 0..n {
             let p = if known { self.configuration.synced[i].copy() } else { self.configuration.full[i].copy() }
