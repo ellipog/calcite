@@ -21,7 +21,7 @@ import storage.entities.{EntityChunk}
 import storage.region.{Compression, External, Stored}
 import storage.regions.{ChunkRead, encode_tag, unpack_root}
 import storage.rescue.{Journal, JournalSetup, spatial_key}
-import storage.store.{RecordKind, RecordStore, StoreId}
+import storage.store.{RecordKind, RecordStore, StoreId, take_late}
 import world.poi.{PoiSource}
 import world.pos.{ChunkPos}
 import worldgen.references.{chunk_key}
@@ -803,7 +803,9 @@ impl EntityIoState {
                 some(e) => {
                     self.sync_failed = true
                     var lines = List<Entry>()
-                    on_io([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], mut lines)
+                    var logged = self.storage.untold()
+                    logged.push(Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}"))
+                    on_io(logged, mut lines)
                     self.done.send(EntityDone.Wrote(lines))
                     self.waker.wake()
                 },
@@ -880,7 +882,22 @@ impl EntityIoState {
                 _ => {},
             }
         }
+        self.tell_late(mut ignored)
         return out
+    }
+
+    // Hands the server the late calls' lines in `logged` at once, taking them out of it, where
+    // what they're logged with isn't logged: a call given up on isn't made again, so its line is
+    // the only one (CAL-1886).
+    fn tell_late(mut self, logged: mut List<Entry>) {
+        let late = take_late(mut logged)
+        if late.is_empty() {
+            return
+        }
+        var lines = List<Entry>()
+        on_io(late, mut lines)
+        self.done.send(EntityDone.Wrote(lines))
+        self.waker.wake()
     }
 
     fn while_sealed(mut self, ask: own Ask) {
@@ -1259,6 +1276,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             var logged = List<Entry>()
             var drain_ok = true
             if let e = s.storage.drain() {
+                logged.extend(s.storage.untold())
                 drain_ok = false
                 logged.push(Entry.error("Failed to close the entity region files: {e}"))
             }
@@ -1285,8 +1303,11 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
         },
         Ask.Recorded(to) => {
             _ = s.write_all()
+            var late = List<Entry>()
+            let found = recorded(mut s.storage, mut late)
+            s.tell_late(mut late)
             var reply = to
-            reply.send(recorded(mut s.storage))
+            reply.send(found)
         },
         Ask.ReadNow(chunks, to) => {
             var reply = to
@@ -1324,7 +1345,9 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                 some(e) => {
                     s.sync_failed = true
                     var lines = List<Entry>()
-                    on_io([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], mut lines)
+                    var logged = s.storage.untold()
+                    logged.push(Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}"))
+                    on_io(logged, mut lines)
                     s.done.send(EntityDone.Wrote(lines))
                     s.waker.wake()
                 },
@@ -1594,6 +1617,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             // system's once written (CAL-1882).
             var flushed = true
             if let e = s.storage.drain() {
+                logged.extend(s.storage.untold())
                 logged.push(Entry.error("Failed to close the entity region files: {e}"))
                 flushed = s.storage.is_anvil()
             }
@@ -1627,8 +1651,9 @@ impl Task for EntityIoThread {
 }
 
 // Every chunk saved in the folder's region files that has a record in a section, `Records`, as a
-// `poi` folder saves them, with its NBT, region by region; what can't be read is passed over.
-fn recorded(storage: mut RecordStore) -> List<(ChunkPos, Tag)> {
+// `poi` folder saves them, with its NBT, region by region; what can't be read is passed over. The
+// line of a call its store gave up on, which nothing else logs, is put in `late` (CAL-1886).
+fn recorded(storage: mut RecordStore, late: mut List<Entry>) -> List<(ChunkPos, Tag)> {
     var out = List<(ChunkPos, Tag)>()
     var ignored = List<Entry>()
     for region in storage.regions() {
@@ -1648,6 +1673,9 @@ fn recorded(storage: mut RecordStore) -> List<(ChunkPos, Tag)> {
             }
         }
     }
+    // `regions` takes no lines.
+    ignored.extend(storage.untold())
+    late = take_late(mut ignored)
     return out
 }
 
@@ -1795,6 +1823,8 @@ pub struct EntityJobs {
     // Reentrant producer-side write grouping so multi-chunk entity saves/moves publish atomically.
     write_group_depth: usize = 0
     grouped_writes: List<(ChunkPos, Tag?, u64, u64)>? = none
+    // What `take_lines` took that wasn't lines, which `take_done` gives first (CAL-1886).
+    held_done: Deque<EntityDone>? = none
 }
 
 impl EntityJobs {
@@ -2137,12 +2167,20 @@ impl EntityJobs {
         return none
     }
 
-    // Drains the store the thread would have had, had it started: none, or why it failed.
+    // Drains the store the thread would have had, had it started: none, or why it failed. A call
+    // it gave up on is told as the thread tells one, for the server to log (CAL-1886).
     fn drain_unstarted(mut self) -> String? {
         let held = self.storage.take() else return none
         var store = held
         let why = store.drain()
+        let late = store.untold()
         self.storage = some(store)
+        if not late.is_empty() {
+            var lines = List<Entry>()
+            on_io(late, mut lines)
+            self.to_done.send(EntityDone.Wrote(lines))
+            self.waker.wake()
+        }
         return why
     }
 
@@ -2178,7 +2216,7 @@ impl EntityJobs {
 
     /// What's come back since this was last asked, in the order it came.
     pub fn take_done(mut self) -> Deque<EntityDone> {
-        var back = Deque<EntityDone>()
+        var back = self.held_done.take() ?? Deque<EntityDone>()
         while let d = self.done.next() {
             match d {
                 EntityDone.Read(_, _, _) | EntityDone.Decoded(_, _, _, _) => self.away -= 1,
@@ -2188,6 +2226,30 @@ impl EntityJobs {
             back.push_last(d)
         }
         return back
+    }
+
+    /// The lines of what's come back since this was last asked, for a server that won't take in
+    /// the rest, as one that failed to start, which logs them as it ends (CAL-1886): a call the
+    /// thread or its store gave up on among them. The rest `take_done` gives as it would have.
+    pub fn take_lines(mut self) -> List<Entry> {
+        var lines = List<Entry>()
+        var rest = Deque<EntityDone>()
+        var done = self.take_done()
+        while let d = done.pop_first() {
+            let wrote: List<Entry>? = match d {
+                EntityDone.Wrote(got) => some(got.copy()),
+                _ => none,
+            }
+            if let got = wrote {
+                lines.extend(got)
+            } else {
+                rest.push_last(d)
+            }
+        }
+        if not rest.is_empty() {
+            self.held_done = some(rest)
+        }
+        return lines
     }
 
     // Starts the thread, if it hasn't.
