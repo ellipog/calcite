@@ -1,0 +1,176 @@
+/// A dimension's entity thread started only after a full save's base: its writes up to the next
+/// full save are to be marked as after that base, as the saver's snapshots taken then are, so the
+/// next full save's prune, which keeps the saver's, keeps them too (CAL-1976).
+///
+/// The Nether, with nothing loaded, through the journal's opening and its first full save; a
+/// chunk N forced there after, with an item in it, the saver's snapshot of it with the count 1,
+/// then the count set to 2 and `/save-all flush`, which writes N to the Nether's log and asks the
+/// saver to let go of what was taken before the first full save's base. Once a tick reads the
+/// saver's reply, the log's told the same: a crash then brings N back with the count 2, not the
+/// saver's older snapshot's 1.
+module test.cal_1976_late
+
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import std.fs.{copy, is_dir, list, make_dir_all, read, remove_dir_all, write}
+import std.net.{Net}
+import storage.players.{PlayerFiles}
+import storage.regions.{RegionStorage}
+import storage.rescue.{JournalSetup, Recovery, journal_files, read_journal, recover, spatial_key}
+import test.cal_1945_order.{drain_io, finish, probes_answered, wait_saves}
+import test.support.hostile.{Rig, Vanilla, WORLDS, load_vanilla_data, open_server}
+import world.pos.{ChunkPos}
+
+const ENTITIES: str = "dimensions/minecraft/the_nether/entities"
+const LOG: str = "entities-minecraft_the_nether"
+const N: ChunkPos = ChunkPos { x: 10, z: 10 }
+
+fn fresh(folder: String) {
+    if is_dir(folder.copy()) {
+        remove_dir_all(folder.copy())!
+    }
+    make_dir_all(folder)!
+}
+
+fn n_records(rescue: String, prefix: str) -> List<(u64, List<u8>)> {
+    let key = spatial_key(String(ENTITIES), N)
+    var out = List<(u64, List<u8>)>()
+    for (_, file) in journal_files(rescue, String(prefix)) {
+        let bytes = match read(file.copy()) {
+            ok(b) => b,
+            err(_) => continue,
+        }
+        for b in read_journal(bytes).batches {
+            for r in b.records {
+                if r.key == key {
+                    out.push((r.tick, r.payload.copy()))
+                }
+            }
+        }
+    }
+    return out
+}
+
+fn n_snbt(folder: String) -> String {
+    var storage = RegionStorage.new(folder, false)
+    var lines = List<Entry>()
+    let found = storage.read(N, mut lines)!
+    storage.close()!
+    let t = found else return String("none")
+    return t.to_snbt()
+}
+
+fn after_a_crash(rescue: String, folder: String) -> String {
+    let crashed = "{rescue}-crashed"
+    let restored = "{folder}-restored"
+    fresh(crashed.copy())
+    fresh(restored.copy())
+    for name in list(rescue.copy())! {
+        if not is_dir("{rescue}/{name}") {
+            copy("{rescue}/{name}", "{crashed}/{name}")!
+        }
+    }
+    copy("{folder}/level.dat", "{restored}/level.dat")!
+    var lines = List<Entry>()
+    let back = match recover(crashed.copy(), restored.copy(), String("world"), String("cal-1976"), none, mut lines) {
+        Recovery.Done(_) | Recovery.Matched | Recovery.Nothing => n_snbt("{restored}/{ENTITIES}"),
+        Recovery.Refused(why) => "refused: {why}",
+        Recovery.Retry(why) => "retry: {why}",
+    }
+    remove_dir_all(crashed)!
+    remove_dir_all(restored)!
+    return back
+}
+
+fn started_late(v: Vanilla, rsa: RsaKey, failures: mut List<String>) {
+    let folder = "{WORLDS}/cal-1976-late"
+    let rescue = "{WORLDS}/cal-1976-late-rescue"
+    fresh(rescue.copy())
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.tick_n(5)
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("1976"), started_ms: 0, prefix: String("journal") }, 5)
+    rig.tick_n(5)
+    // The first full save, the Nether's entity thread not started: nothing of it loaded.
+    rig.server.save_everything()
+    wait_saves(mut rig)
+    let first = probes_answered(mut rig)
+    wait_saves(mut rig)
+    drain_io(mut rig)
+    let early = journal_files(rescue.copy(), String(LOG)).len()
+    // N forced in the Nether, the item summoned, and the saver's snapshot of it waited for.
+    rig.console(String("execute in minecraft:the_nether run forceload add 160 160 175 175"))
+    rig.tick_n(40)
+    rig.console(String("execute in minecraft:the_nether run summon minecraft:item 168 200 168 \{Item:\{id:\"minecraft:stone\",count:1\},Age:-32768s,PickupDelay:32767s,NoGravity:1b,Motion:[0.0d,0.0d,0.0d],Tags:[\"n\"]\}"))
+    rig.tick_n(5)
+    var ticks = 0
+    while n_records(rescue.copy(), "journal").is_empty() {
+        assert(ticks < 400, "cal_1976_late: the saver's journal never snapshotted N")
+        rig.tick_step()
+        wait_saves(mut rig)
+        ticks += 1
+    }
+    let snapshots = n_records(rescue.copy(), "journal")
+    // The count changed since, the saver's next snapshot of N, with its share of the quiet
+    // chunks, well after this; `/save-all flush` writes N to the log with the count 2 and has the
+    // saver let go of what was taken before the first full save's base, its snapshot of N not
+    // among it.
+    rig.console(String("data modify entity @e[tag=n,limit=1] Item.count set value 2"))
+    rig.tick_n(1)
+    rig.console(String("save-all flush"))
+    let waiting = rig.server.journal_logs_waiting()
+    wait_saves(mut rig)
+    drain_io(mut rig)
+    let written = n_records(rescue.copy(), LOG)
+    let saver = n_records(rescue.copy(), "journal")
+    // What the case relies on: the Nether's log started only after the first full save, the
+    // flush's prune waiting on that save's tick, the saver holding only its snapshot of N from
+    // before the count changed, and the log a write of N with other bytes.
+    var setup = List<String>()
+    if early != 0 {
+        setup.push("the Nether's log had {early} files before N loaded, so its thread started before the first full save")
+    }
+    if waiting != some(first) {
+        setup.push("the logs wait on {waiting}, not the first full save's tick {first}")
+    }
+    if saver.len() != 1 or snapshots.len() != 1 or saver[0].1 != snapshots[0].1 {
+        setup.push("the saver holds {saver.len()} records of N, not only its snapshot from before the count changed")
+    }
+    if written.is_empty() {
+        setup.push("the Nether's log holds no write of N after /save-all flush")
+    } else if saver.len() == 1 and written[written.len() - 1].1 == saver[0].1 {
+        setup.push("the log's write of N is the same as the saver's snapshot")
+    }
+    if not setup.is_empty() {
+        failures.push("cal_1976_late: {setup.join("; ")}")
+        finish(mut rig, folder, rescue)
+        return
+    }
+    // A tick reads the saver's reply, and the log's told to let go of the same.
+    rig.tick_n(1)
+    drain_io(mut rig)
+    let kept = n_records(rescue.copy(), LOG)
+    let back = after_a_crash(rescue.copy(), folder.copy())
+    if not back.contains("count:2") {
+        failures.push("cal_1976_late: a crash after the prune brings N back as {back}, not with the count 2 /save-all flush wrote: the log holds {kept.len()} records of N, having let go of its write, marked as before the first full save's base, while the saver kept its older snapshot")
+    }
+    finish(mut rig, folder, rescue)
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    var failures = List<String>()
+    started_late(v, rsa, mut failures)
+    for f in failures {
+        eprintln("cal_1976_late: {f}")
+    }
+    if not failures.is_empty() {
+        panic("cal_1976_late: {failures.len()} failures: {failures.join("; ")}")
+    }
+    println("ok")
+}
