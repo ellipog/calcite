@@ -258,7 +258,7 @@ import world.loot.{Attacked, context_float_exact, context_int_exact, provider_st
 import world.item_tracker.{PathStep, Tracker, Sent, cart_steps_bytes, delta_bytes, delta_rot_bytes, lp_vec3_bytes, path_sync_bytes, section_of, steps_properties}
 import world.movement.{AXIS_Y, MovementStates, Mover, collide_along, lit_campfire, meets}
 import world.path_ahead.{PathAhead, PathAsk, find_ahead, parse_paths_ahead}
-import world.paths.{PathTypeCache}
+import world.paths.{PathTable, PathTypeCache}
 import math.mth.{RAD_TO_DEG, floor as mth_floor, round_double, round_float, table_atan2, table_cos, table_sin}
 import std.java.math.{acos as strict_acos, cos as strict_cos, sin as strict_sin}
 import random.xoroshiro.{mix_stafford13}
@@ -4805,6 +4805,11 @@ pub struct Network {
     goal_frames: Map<usize, GoalFrame> = Map<usize, GoalFrame>()
     goal_turn: List<GoalTurn> = List<GoalTurn>()
     pub goal_turns_left: u64 = 0
+    // What plugins change of pathfinding (CAL-2138): the table as it was read from the plugin
+    // host, the edits' version and the host it was read at.
+    path_table: PathTable = PathTable()
+    path_version: u64 = 0
+    path_host: u64 = 0
     // How many times a player has come into a level, which orders each level's players.
     entries: u64 = 0
     level_name: String = "world"
@@ -11603,6 +11608,8 @@ impl Network {
         // What plugins change of mob types' goals from this tick, before any goal runs in it
         // (CAL-1853).
         self.set_goal_edits()
+        // And of pathfinding, before any mob finds its way in it (CAL-2138).
+        self.set_path_edits()
         self.link.tick(now)
         self.settle_plugin_terrain()
         self.services.tick(now, mut self.logs, mut self.link)
@@ -22847,6 +22854,39 @@ impl Network {
             if self.entities[d] == none { continue }
             var es = self.take_entities(d)
             es.list.edit_mob_goals(self.goal_table, species)
+            self.put_entities(d, es)
+        }
+    }
+
+    // What plugins change of pathfinding from this tick (CAL-2138): the maluses of every mob of a
+    // type whose pins change pinned again, and where the types of block states change, the living
+    // facts' types made again and the path types every level kept forgotten. Nothing here is read
+    // by a search under way, as none runs between ticks.
+    fn set_path_edits(mut self) {
+        let version = if let driver = self.driver.value { driver.host.path_version } else { 0u64 }
+        if version == self.path_version and self.plugin_hosts == self.path_host { return }
+        let table = if let driver = self.driver.value { driver.host.path_table() } else { PathTable() }
+        var species = Set<i32>()
+        for (s, _) in self.path_table.maluses { species.insert(s) }
+        for (s, _) in table.maluses { species.insert(s) }
+        let blocks_changed = table.blocks != self.path_table.blocks
+        self.path_version = version
+        self.path_host = self.plugin_hosts
+        self.path_table = table
+        if let lf = mut self.living_facts { lf.take_path_edits(self.path_table) }
+        var fresh: LivingFacts? = none
+        if let kept = self.kept_living_facts { fresh = some(kept.value.copy()) }
+        if let held = fresh.take() {
+            var lf = held
+            lf.take_path_edits(self.path_table)
+            self.kept_living_facts = some(Shared(lf))
+        }
+        if species.is_empty() and not blocks_changed { return }
+        for d in 0..self.entities.len() {
+            if self.entities[d] == none { continue }
+            var es = self.take_entities(d)
+            es.list.pin_mob_maluses(self.path_table, species)
+            if blocks_changed { es.list.forget_path_types() }
             self.put_entities(d, es)
         }
     }
@@ -57607,6 +57647,8 @@ impl Network {
     fn read_living_tags(mut self, lf: mut LivingFacts, f: Facts) {
         // The goals plugins change, as the tick last read them (CAL-1853).
         lf.goal_edits = self.goal_table.copy()
+        // And pathfinding (CAL-2138).
+        lf.take_path_edits(self.path_table)
         if let items = self.items {
             lf.apply_sound_sets(items)
         }
@@ -60207,7 +60249,7 @@ impl Network {
         let hooks_active = self.net_hooks.active()
         let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
         let framed = if not global_slow and not self.sending.contain_test { preframe_plain(packet, threshold) } else { none }
-        return Fanout { pid: pid, is_boss: is_boss, is_gate_transition: is_gate_transition, global_slow: global_slow, link_live: link_live, hooks_active: hooks_active, threshold: threshold, framed: framed, compressed: none, shared: none }
+        return Fanout { pid: pid, is_boss: is_boss, is_gate_transition: is_gate_transition, fake_add: spawns_fake_id(pid, packet), global_slow: global_slow, link_live: link_live, hooks_active: hooks_active, threshold: threshold, framed: framed, compressed: none, shared: none }
     }
 
     fn send_fanout_slot(mut self, slot: usize, fan: mut Fanout, packet: List<u8>) {
@@ -60237,7 +60279,7 @@ impl Network {
                     return
                 }
                 // So are fake blocks, laid over in `send_bytes` (CAL-2074).
-                if do_slow or (fan.hooks_active and mapped(con.hooks, self.net_hooks)) or con.carried.adopting or con.player.stats.has_scored() or (con.outbound == State.Play and fan.is_boss) or faked_packet(con, fan.pid) {
+                if do_slow or (fan.hooks_active and mapped(con.hooks, self.net_hooks)) or con.carried.adopting or con.player.stats.has_scored() or (con.outbound == State.Play and fan.is_boss) or faked_packet(con, fan.pid, fan.fake_add) {
                     do_slow = true
                 } else if only_view and fan.view == VIEW_SKIPPED {
                     // A packet such a client isn't sent at all.
@@ -60360,7 +60402,7 @@ impl Network {
             none => return,
         }
         let needs_slow = not self.rider_pending.is_empty() or unwritable(packet) != none or match self.connections[slot] {
-            some(c) => c.player.stats.has_scored() or filter_metadata(self.packet_items, c.outbound, pid) or faked_packet(c, pid),
+            some(c) => c.player.stats.has_scored() or filter_metadata(self.packet_items, c.outbound, pid) or faked_packet(c, pid, spawns_fake_id(pid, packet)),
             none => return,
         }
         // A client with IDs of its own is sent the packet translated, still in its slot (CAL-2148).
@@ -60478,6 +60520,7 @@ impl Network {
             if let f = fan.framed.take() {
                 let threshold = fan.threshold
                 let pid = fan.pid
+                let fake_add = fan.fake_add
                 let n = tr.seen_by.len()
                 let conns_len = self.connections.len()
                 var fallbacks = List<i32>()
@@ -60491,7 +60534,7 @@ impl Network {
                             if c.player.entity_id == id and in_world(c) {
                                 if c.gone or c.closing {
                                     handled = true
-                                } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play {
+                                } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play and not faked_packet(c, pid, fake_add) {
                                     c.last_sent = (State.Play, pid)
                                     if c.out.push_preframed_wire(f, threshold) {
                                         if not c.listed {
@@ -60541,6 +60584,7 @@ impl Network {
             if let f = fan.framed.take() {
                 let threshold = fan.threshold
                 let pid = fan.pid
+                let fake_add = fan.fake_add
                 let fast_len = self.entity_slot_fast.len()
                 let conns_len = self.connections.len()
                 var fallbacks = List<i32>()
@@ -60558,7 +60602,7 @@ impl Network {
                                         if c.player.entity_id == p and in_world(c) {
                                             if c.gone or c.closing {
                                                 handled = true
-                                            } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play and not faked_packet(c, pid) {
+                                            } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play and not faked_packet(c, pid, fake_add) {
                                                 c.last_sent = (State.Play, pid)
                                                 if c.out.push_preframed_wire(f, threshold) {
                                                     if not c.listed {
@@ -60599,7 +60643,7 @@ impl Network {
         if con.gone or con.closing {
             return
         }
-        if not fan.global_slow and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored() and not (con.outbound == State.Play and fan.is_boss) and not faked_packet(con, fan.pid) {
+        if not fan.global_slow and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored() and not (con.outbound == State.Play and fan.is_boss) and not faked_packet(con, fan.pid, fan.fake_add) {
             if not fan.link_live {
                 self.link.sent(con.conn, packet)
             }
@@ -60654,12 +60698,13 @@ impl Network {
             if let f = fan.framed.take() {
                 let threshold = fan.threshold
                 let pid = fan.pid
+                let fake_add = fan.fake_add
                 let fast_len = self.entity_slot_fast.len()
                 let conns_len = self.connections.len()
                 var fallbacks = List<i32>()
                 for p in seen {
                     if p == me {
-                        if not con.gone and not con.closing and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play {
+                        if not con.gone and not con.closing and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored() and con.outbound == State.Play and not faked_packet(con, pid, fake_add) {
                             con.last_sent = (State.Play, pid)
                             if con.out.push_preframed_wire(f, threshold) {
                                 self.list(mut con)
@@ -60682,7 +60727,7 @@ impl Network {
                                         if c.player.entity_id == p and in_world(c) {
                                             if c.gone or c.closing {
                                                 handled = true
-                                            } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play {
+                                            } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and not c.player.stats.has_scored() and c.outbound == State.Play and not faked_packet(c, pid, fake_add) {
                                                 c.last_sent = (State.Play, pid)
                                                 if c.out.push_preframed_wire(f, threshold) {
                                                     if not c.listed {
@@ -108991,6 +109036,35 @@ impl Network {
         return out
     }
 
+    /// The mob `id` of the level `d`: its own maluses, those its searches read with what plugins
+    /// pinned over them, and its path's nodes (CAL-2138).
+    pub fn mob_costs_for_test(mut self, d: usize, id: i32) -> (List<f32>, List<f32>, List<(i32, i32, i32)>) {
+        let es = self.take_entities(d)
+        let nav = es.list.mob(id).live_navigation()
+        var nodes = List<(i32, i32, i32)>()
+        if let p = nav.path {
+            for n in p.nodes {
+                nodes.push((n.x, n.y, n.z))
+            }
+        }
+        let out = (nav.maluses.copy(), nav.costs(), nodes)
+        self.put_entities(d, es)
+        return out
+    }
+
+    /// The path types the living facts give each block state, and for which computations each is
+    /// pathfindable, then the same of the living facts kept for a reload (CAL-2138).
+    pub fn path_types_for_test(self) -> List<(List<u8>, List<u8>)> {
+        var out = List<(List<u8>, List<u8>)>()
+        if let lf = self.living_facts {
+            out.push(lf.paths.tables_for_test())
+        }
+        if let kept = self.kept_living_facts {
+            out.push(kept.value.paths.tables_for_test())
+        }
+        return out
+    }
+
     /// The goal of the mob `id` of the level `d` that edits name `name` deleted from its goals, as
     /// a build whose type never added it would have them; false where it has no such goal or its
     /// goals are edited (CAL-1853).
@@ -127561,29 +127635,33 @@ impl Network {
             con.carried.captured.push(packet)
             return
         }
-        // The boss bars the client shows, which a restart's new process takes away (CAL-909).
-        if con.outbound == State.Play and leading_varint(packet) == ClientboundBossEvent.id(State.Play) {
-            note_bar(mut con.carried.bars, packet)
-        }
-        // The plugins' fake entities (CAL-2075): a real entity sent with the ID a fake one's
-        // spawned with has the fake one removed first, to be spawned again with a moved ID, and
-        // holds the ID till it's removed, so none is spawned with it; and a client that lets its
-        // world go has none spawned.
-        if (not con.fake_entities.is_empty() or con.fake_entities.any_taken()) and con.outbound == State.Play {
+        if con.outbound == State.Play {
             let pid = leading_varint(packet)
+            // The boss bars the client shows, which a restart's new process takes away (CAL-909).
+            if pid == ClientboundBossEvent.id(State.Play) {
+                note_bar(mut con.carried.bars, packet)
+            }
+            // The plugins' fake entities (CAL-2075): a real entity sent with the ID a fake one's
+            // spawned with has the fake one removed first, to be spawned again with a moved ID,
+            // and holds the ID till it's removed, so none is spawned with it; and a client that
+            // lets its world go has none spawned. An entity sent with one of their IDs is noted
+            // on every connection, before any fake entity's shown on it, as one with an ID past
+            // 2^31 or a plugin's own packet may be (CAL-2156).
             if pid == ClientboundAddEntity.id(State.Play) {
                 let wire = second_varint(packet)
                 if is_fake_id(wire) and con.fake_entities.spawning != some(wire) {
                     if con.fake_entities.spawned_as(wire) {
                         self.send(mut con, ClientboundRemoveEntities { entity_ids: [wire] }, State.Play)
-                        _ = con.fake_entities.move_off(wire)
+                        _ = con.fake_entities.move_off(wire, con.player.entity_id)
                     }
                     con.fake_entities.take(wire)
                 }
-            } else if pid == ClientboundRemoveEntities.id(State.Play) {
-                if con.fake_entities.any_taken() { con.fake_entities.removed(removed_entity_ids(packet)) }
-            } else if pid == ClientboundRespawn.id(State.Play) or pid == ClientboundStartConfiguration.id(State.Play) {
-                con.fake_entities.forget_all()
+            } else if not con.fake_entities.is_empty() or con.fake_entities.any_taken() {
+                if pid == ClientboundRemoveEntities.id(State.Play) {
+                    if con.fake_entities.any_taken() { con.fake_entities.removed(removed_entity_ids(packet)) }
+                } else if pid == ClientboundRespawn.id(State.Play) or pid == ClientboundStartConfiguration.id(State.Play) {
+                    con.fake_entities.forget_all()
+                }
             }
         }
         // What of the effects of what they ride changed while they were out, first (CAL-734).
@@ -127881,7 +127959,7 @@ impl Network {
                     }
                 }
                 // With a moved ID where a real entity has its own.
-                let t = con.fake_entities.to_spawn(id) else continue
+                let t = con.fake_entities.to_spawn(id, con.player.entity_id) else continue
                 con.fake_entities.spawning = some(t.wire)
                 self.send(mut con, ClientboundAddEntity { entity_id: t.wire, body: t.add_body_as(data) }, State.Play)
                 con.fake_entities.spawning = none
@@ -135551,14 +135629,23 @@ pub fn with_chat_index(pid: i32, index: i32, tail: List<u8>) -> List<u8> {
 }
 
 // Whether `con` is shown fake blocks that a play packet of ID `pid` may need laid over, in
-// `send_bytes` (CAL-2074).
-fn faked_packet(con: Connection, pid: i32) -> bool {
+// `send_bytes` (CAL-2074), or the packet's one `send_bytes` checks against the fake entities:
+// `fake_add` where it spawns an entity with one of their IDs, noted on every connection
+// (CAL-2156).
+fn faked_packet(con: Connection, pid: i32, fake_add: bool) -> bool {
     if con.outbound != State.Play { return false }
+    if fake_add { return true }
     if not con.fakes.is_empty() and overlaid(pid) { return true }
     // What `send_bytes` checks against the plugins' fake entities (CAL-2075).
     let play = State.Play
     let shows = not con.fake_entities.is_empty() or con.fake_entities.any_taken()
     return shows and (pid == ClientboundAddEntity.id(play) or pid == ClientboundRemoveEntities.id(play) or pid == ClientboundRespawn.id(play) or pid == ClientboundStartConfiguration.id(play))
+}
+
+// Whether a play packet of ID `pid` spawns an entity with one of the plugins' fake entities'
+// IDs, which only an ID past 2^31 or a plugin's own packet does (CAL-2156).
+fn spawns_fake_id(pid: i32, packet: List<u8>) -> bool {
+    return pid == ClientboundAddEntity.id(State.Play) and is_fake_id(second_varint(packet))
 }
 
 // The entity IDs a `ClientboundRemoveEntities` packet, with its ID first, removes, as many as
@@ -135590,6 +135677,8 @@ struct Fanout {
     pid: i32
     is_boss: bool
     is_gate_transition: bool
+    // Whether it spawns an entity with one of the plugins' fake entities' IDs (CAL-2156).
+    fake_add: bool
     global_slow: bool
     link_live: bool
     hooks_active: bool
@@ -135696,6 +135785,69 @@ fn ticking_server(net: Net) -> (Network, usize) {
     con.player = Player { entity_id: 2, entered: 2, x: 8.0, y: 64.0, z: 8.0, inventory: Inventory.empty(), entity_data: player_data(), worn: unworn() }
     server.connections[conn.slot()] = some(con)
     return (server, conn.slot())
+}
+
+// A real entity's spawn with network ID `id`, as `send_bytes` and the paths around it read one.
+fn spawn_with(id: i32) -> List<u8> {
+    return encode_play(ClientboundAddEntity { entity_id: id, body: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] })
+}
+
+// CAL-2156: a real entity sent with one of the fake entities' IDs, the pool's first being
+// `i32.MIN + 1`, is noted on a connection shown no fake entity by each path a packet takes to it,
+// the preframed ones included, so one shown later with that ID is moved; and one sent with any
+// other ID is sent as before.
+@test
+fn fake_range_spawn_noted_on_every_path() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    let fake = i32.MIN + 1
+    // A second player, entity 3, for the paths that send to players by their entity IDs: those
+    // that see a tracked entity, or a player whose own connection is out of the list.
+    server.set_entity_slot(2, slot)
+    let (other, at) = ticking_server(net)
+    var second = other
+    var viewer = second.connections[at].take()!
+    viewer.player.entity_id = 3
+    // Compressing as login starts it, so the paths that send bytes framed once for every player
+    // send to them (CAL-2120).
+    let threshold = server.settings.compression_threshold
+    viewer.out.start_compression(threshold)
+    if let c = mut server.connections[slot] { c.out.start_compression(threshold) }
+    let watching = server.connections.len()
+    server.connections.push(some(viewer))
+    server.set_entity_slot(3, watching)
+    var tr = Tracker.of_player(tracked_body(server.connections[slot]!), 0.0f32, none)
+    tr.add_viewer(2, slot)
+    for id in [5i32, fake] {
+        server.send_bytes_slot(slot, spawn_with(id))
+        assert(server.connections[slot]!.fake_entities.any_taken() == (id == fake))
+        if let c = mut server.connections[slot] { c.fake_entities.forget_all() }
+        let packet = spawn_with(id)
+        var fan = server.fanout_of(packet)
+        server.send_fanout_slot(slot, mut fan, packet)
+        assert(server.connections[slot]!.fake_entities.any_taken() == (id == fake))
+        if let c = mut server.connections[slot] { c.fake_entities.forget_all() }
+        var con = server.connections[slot].take()!
+        var again = server.fanout_of(packet)
+        server.send_fanout_con(mut con, mut again, packet)
+        assert(con.fake_entities.any_taken() == (id == fake))
+        con.fake_entities.forget_all()
+        server.connections[slot] = some(con)
+        server.send_to_viewers(tr, spawn_with(id))
+        assert(server.connections[slot]!.fake_entities.any_taken() == (id == fake))
+        if let c = mut server.connections[slot] { c.fake_entities.forget_all() }
+        server.send_to_seen([2], spawn_with(id))
+        assert(server.connections[slot]!.fake_entities.any_taken() == (id == fake))
+        if let c = mut server.connections[slot] { c.fake_entities.forget_all() }
+        var out = server.connections[slot].take()!
+        server.send_to_seen_with([2, 3], spawn_with(id), mut out)
+        assert(out.fake_entities.any_taken() == (id == fake))
+        assert(server.connections[watching]!.fake_entities.any_taken() == (id == fake))
+        out.fake_entities.forget_all()
+        if let c = mut server.connections[watching] { c.fake_entities.forget_all() }
+        server.connections[slot] = some(out)
+    }
 }
 
 @test

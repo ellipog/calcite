@@ -24,7 +24,7 @@ If the new version fails to get ready, or its `on_load` fails or faults, the old
 | Messages waiting for it. | Scheduled tasks. The new version schedules its own. |
 | Its random streams. | Async I/O the old version started, which is cancelled as an unload cancels it. |
 | Its place in the load order, and the mob types it claims again in `on_load`. | Events it subscribed to. The new version subscribes in `on_load`. |
-| The goals it adds again in `on_load` as the old version added them, with the same priority and controls and in the same order. They keep their places in mobs, running or not, and the new version answers their calls. | Goal edits. The new version makes its own in `on_load`. A goal it no longer adds, or adds another way, is taken out of its mobs at the next tick without a `stop` call. |
+| The goals it adds again in `on_load` as the old version added them, with the same priority and controls and in the same order. They keep their places in mobs, running or not, and the new version answers their calls. | Goal and path edits. The new version makes its own in `on_load`. A goal it no longer adds, or adds another way, is taken out of its mobs at the next tick without a `stop` call, and a malus or path type it no longer sets goes back to vanilla's at the next tick. |
 | Other plugins' handles to the services it exports again, at a version they asked for. | Its own lookups of other plugins' services. The new version looks them up again. |
 | | Its virtual objects. They're removed from every player once the new version has loaded. |
 
