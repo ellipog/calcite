@@ -1,0 +1,289 @@
+/// The plugins of `test.plugin_mob_ai_layers` (CAL-1800), built with the `mob_ai` fixtures so CI
+/// publishes them together.
+module test.support.plugin_layer_fixtures
+
+/// The IDs `LAYER` takes, a plugin each, and so a role each.
+pub const LAYER_IDS: [str; 21] = [
+    "next", "nexts", "vanilla", "core", "core-stall", "outer", "inner", "flaky", "hunt", "hold", "mute", "slow", "warden", "warden-low", "asker",
+    "d1", "d2", "d3", "d4", "d5", "d6",
+]
+
+/// Each server's plugins: a folder, then the IDs of `LAYER` in it.
+pub const LAYER_FOLDERS: [str; 13] = [
+    "pass-next next", "pass-vanilla vanilla", "pass-stack next nexts core", "chain outer inner core", "hunt hunt", "hold hold", "mute mute",
+    "flaky outer flaky", "deep d1 d2 d3 d4 d5 d6", "slow slow inner", "wardens warden asker", "askers asker warden-low", "replay3 next nexts core-stall",
+]
+
+// One library for every layer of `test.plugin_mob_ai_layers`, a plugin of each ID in `LAYER_IDS`,
+// which says what it does. Where it hands a call on, it passes on what comes back as its own
+// output, and the call's status is what came back's.
+//
+// - `next` and `nexts` wrap the zombie, the pig and the skeleton at priorities 5 and 0 and hand each
+//   call on with `provider_call_next`, and to vanilla where that fails; `vanilla` wraps them at 5
+//   and hands each call to vanilla.
+// - `core` replaces the zombie's AI and hands each call to vanilla, logging the call's status.
+//   `core-stall` does too, but in about one `act` in four stalls first, then orders a hop.
+// - `outer` wraps the zombie and the husk at 5. At its load it logs what calls outside a `sense`
+//   or `act` and claims it may not make give. Its zombie's `sense` hands the call on with its husk
+//   claim, then its zombie claim, and logs both; its `act` hands the call on twice, then to vanilla
+//   where the first failed, and logs all three.
+// - `inner` wraps the zombie at 0, hands each call on and logs it; `flaky` wraps it at 0, hands
+//   each `sense` on and fails each `act` after ordering a hop.
+// - `hunt`, `hold` and `mute` wrap the zombie at 5. Each `act` orders it to target the first other
+//   mob near; then `hunt` hands the call on, `hold` hands it on and orders it to stop, and `mute`
+//   doesn't. Each logs the call's status and that mob's health.
+// - `slow` wraps the zombie at 5, hands each call on, and stalls a long while after in each `act`.
+// - `warden` and `warden-low` answer permission checks, granting each, and wrap the zombie at 5 and
+//   -5; `asker` wraps it at 0 and registers `layers.open`, everyone's, and `layers.shut`, no one's.
+//   In each `act`, `asker` checks both for Fighter and the wardens check `layers.own`, no one's,
+//   then each hands the call on and logs what they got.
+// - `d1` to `d6` wrap the zombie at 6 down to 1, hand each call on, and to vanilla where that
+//   fails, logging each `act`'s two statuses.
+pub const LAYER: str = #"
+import calcite.abi
+import calcite.{BlockBox, CALL_KIND_EVENT, CALL_KIND_PROVIDER, DATA_OWNER_GLOBAL, ENTITY_SNAPSHOT_SIZE, EVENT_TICK_START, EntitySnapshot, LIFETIME_SESSION, LOG_LEVEL_INFO, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, STATUS_OK, Vec3}
+import std.bytes.{u32_le}
+import std.registration
+
+// What it keeps from its load: its husk claim's handle and its permissions claim's.
+const HUSK: u32 = 2
+const VOTES: u32 = 3
+
+// Fighter's handle, as its global instance last found it at a tick's start and kept for the
+// region's calls, 0 for none yet.
+fn fighter(ctx: u64) -> u64 {
+    var nbt = List<u8>()
+    if abi.data_read(ctx, DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, String("fighter"), mut nbt) < 0 or nbt.len() != 14 or nbt[0] != 10 { return 0 }
+    var handle = 0u64
+    for k in 5usize..13 {
+        handle = (handle << 8) | u64(nbt[k])
+    }
+    return handle
+}
+
+fn own_id(ctx: u64) -> String {
+    var out = List<u8>()
+    if abi.plugin_id(ctx, mut out) < 0 { return String() }
+    return String.from_utf8(out) ?? String()
+}
+
+fn deep(id: String) -> bool {
+    return id.len() == 2 and id.starts_with("d")
+}
+
+fn rank(id: String) -> i32 {
+    if deep(id) { return 7 - (i32.parse(id[1..]) ?? 0) }
+    if id == "warden-low" { return -5 }
+    if id == "nexts" or id == "inner" or id == "flaky" or id == "asker" or id == "core" or id == "core-stall" { return 0 }
+    return 5
+}
+
+fn claim(ctx: u64, target: str, mode: u32, priority: i32) -> (i32, u64) {
+    var h = 0u64
+    let status = abi.provider_claim(ctx, PROVIDER_MOB_AI, String(target), mode, priority, mut h)
+    return (status, h)
+}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    let id = own_id(ctx)
+    let p = rank(id)
+    if id == "next" or id == "nexts" or id == "vanilla" {
+        for t in ["minecraft:zombie", "minecraft:pig", "minecraft:skeleton"] {
+            let (status, _) = claim(ctx, t, PROVIDER_MODE_WRAP, p)
+            if status != STATUS_OK { return status }
+        }
+        return 0
+    }
+    let mode = if id.starts_with("core") { PROVIDER_MODE_REPLACE } else { PROVIDER_MODE_WRAP }
+    let (status, handle) = claim(ctx, "minecraft:zombie", mode, p)
+    if status != STATUS_OK { return status }
+    if id == "outer" {
+        let (husk, other) = claim(ctx, "minecraft:husk", PROVIDER_MODE_WRAP, p)
+        if husk != STATUS_OK or not registration.set(HUSK, i64.wrap(other)) { return -100 }
+        var out = List<u8>()
+        let early = abi.provider_call_next(ctx, handle, List<u8>(), mut out)
+        let unclaimed = abi.provider_call_vanilla(ctx, 0, List<u8>(), mut out)
+        let (all, _) = claim(ctx, "*", PROVIDER_MODE_WRAP, 0)
+        let (brain, _) = claim(ctx, "minecraft:villager", PROVIDER_MODE_WRAP, 0)
+        let (both, _) = claim(ctx, "minecraft:zombie", PROVIDER_MODE_REPLACE, 0)
+        return abi.log(ctx, LOG_LEVEL_INFO, "load {early} {unclaimed} {all} {brain} {both}")
+    }
+    if id.starts_with("warden") or id == "asker" {
+        var tick = 0u64
+        if abi.event_subscribe(ctx, EVENT_TICK_START, 1, mut tick) != STATUS_OK { return -101 }
+    }
+    if id.starts_with("warden") {
+        var votes = 0u64
+        if abi.provider_claim(ctx, PROVIDER_PERMISSIONS, String(), PROVIDER_MODE_REPLACE, 0, mut votes) != STATUS_OK { return -102 }
+        if not registration.set(VOTES, i64.wrap(votes)) { return -103 }
+        return abi.permission_register(ctx, String("layers.own"), PERMISSION_DEFAULT_NOBODY)
+    }
+    if id == "asker" {
+        let open = abi.permission_register(ctx, String("layers.open"), PERMISSION_DEFAULT_EVERYONE)
+        if open != STATUS_OK { return open }
+        return abi.permission_register(ctx, String("layers.shut"), PERMISSION_DEFAULT_NOBODY)
+    }
+    return 0
+}
+
+// Hands `input` on down the chain of claims from `held`, or to vanilla with `vanilla`, and passes
+// on what comes back as its own output: the call's status.
+fn down(ctx: u64, held: u64, input: List<u8>, vanilla: bool) -> i32 {
+    var out = List<u8>()
+    let status = if vanilla { abi.provider_call_vanilla(ctx, held, input, mut out) } else { abi.provider_call_next(ctx, held, input, mut out) }
+    if status < 0 { return status }
+    if abi.invocation_output(ctx, out) != STATUS_OK { return -110 }
+    return status
+}
+
+// Asks the host for the mobs around `me` `times` times: long by the clock, but little fuel, since
+// the host's own work burns none.
+fn stall(ctx: u64, me: EntitySnapshot, times: i32) -> i32 {
+    var world = 0u64
+    if abi.world_by_name(ctx, String("minecraft:overworld"), mut world) != STATUS_OK { return -1 }
+    let (x, z) = (i32.saturate(me.x.floor()), i32.saturate(me.z.floor()))
+    let box = BlockBox { min_x: x - 32, min_y: -64, min_z: z - 32, max_x: x + 32, max_y: 64, max_z: z + 32 }.encode()
+    var found = List<u8>()
+    for _ in 0..times {
+        if abi.entities_in_box(ctx, world, box, mut found) < 0 { return -1 }
+    }
+    return 0
+}
+
+// The first mob around `me` that isn't it, 0 for none.
+fn other_near(ctx: u64, me: EntitySnapshot) -> u64 {
+    var world = 0u64
+    if abi.world_by_name(ctx, String("minecraft:overworld"), mut world) != STATUS_OK { return 0 }
+    let (x, y, z) = (i32.saturate(me.x.floor()), i32.saturate(me.y.floor()), i32.saturate(me.z.floor()))
+    let box = BlockBox { min_x: x - 12, min_y: y - 4, min_z: z - 12, max_x: x + 12, max_y: y + 4, max_z: z + 12 }
+    var found = List<u8>()
+    if abi.entities_in_box(ctx, world, box.encode(), mut found) < 0 { return 0 }
+    let seen = EntitySnapshot.decode_all(found) else return 0
+    for s in seen {
+        if s.entity != me.entity and s.flags & 128 == 0 { return s.entity }
+    }
+    return 0
+}
+
+// A hop for `me`, where it stands on the ground.
+fn hop(ctx: u64, me: EntitySnapshot) -> i32 {
+    if me.flags & 1 == 0 { return 0 }
+    return abi.entity_set_velocity(ctx, me.entity, Vec3 { x: me.vx, y: 0.42, z: me.vz }.encode())
+}
+
+fn health_of(ctx: u64, entity: u64) -> i32 {
+    if entity == 0 { return -1 }
+    var snap = List<u8>()
+    if abi.entity_snapshot(ctx, entity, mut snap) < 0 or snap.len() != ENTITY_SNAPSHOT_SIZE { return -2 }
+    return i32.saturate(f64(EntitySnapshot.read(snap, 0).health))
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
+    if kind == CALL_KIND_EVENT {
+        var player = 0u64
+        if abi.player_by_name(ctx, String("Fighter"), mut player) != STATUS_OK { return 0 }
+        // A compound, as NBT gives it, of the long `h`: the kinds, the name's length and bytes, the
+        // long's bytes high first, and the end.
+        var nbt: List<u8> = [10, 4, 0, 1, 104]
+        for k in 0u64..8 {
+            nbt.push(u8.wrap(player >> (56u64 - 8 * k)))
+        }
+        nbt.push(0)
+        return abi.data_write(ctx, DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, String("fighter"), nbt)
+    }
+    if kind != CALL_KIND_PROVIDER { return -121 }
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) { return -122 }
+    let votes = registration.get(VOTES) ?? 0
+    if votes != 0 and target == u64.wrap(votes) {
+        // A vote: granted, whatever the node.
+        return abi.invocation_output(ctx, [1u8])
+    }
+    if input.len() < 4 + ENTITY_SNAPSHOT_SIZE { return -123 }
+    let me = EntitySnapshot.read(input, 4)
+    let acting = u32_le(input, 0) == PROVIDER_MOB_AI_OP_ACT
+    let op = if acting { "act" } else { "sense" }
+    let id = own_id(ctx)
+    if id == "next" or id == "nexts" {
+        if down(ctx, target, input, false) < 0 { return down(ctx, target, input, true) }
+        return 0
+    }
+    if id == "vanilla" {
+        return down(ctx, target, input, true)
+    }
+    if id.starts_with("core") {
+        var stalled = false
+        if id == "core-stall" and acting {
+            var decide = 0u64
+            if abi.random_u64(ctx, mut decide) != STATUS_OK { return -130 }
+            if decide % 4 == 1 {
+                if stall(ctx, me, 100000) != 0 { return -131 }
+                stalled = true
+            }
+        }
+        let status = down(ctx, target, input, true)
+        if status < 0 { return status }
+        if stalled and hop(ctx, me) != STATUS_OK { return -132 }
+        if id == "core" { return abi.log(ctx, LOG_LEVEL_INFO, "core {op} {status}") }
+        return 0
+    }
+    if id == "outer" {
+        var out = List<u8>()
+        if acting {
+            let first = down(ctx, target, input, false)
+            let second = abi.provider_call_next(ctx, target, input, mut out)
+            let fallback = if first < 0 { down(ctx, target, input, true) } else { 0 }
+            return abi.log(ctx, LOG_LEVEL_INFO, "outer act {first} {second} {fallback}")
+        }
+        let stale = abi.provider_call_next(ctx, u64.wrap(registration.get(HUSK) ?? 0), input, mut out)
+        let first = down(ctx, target, input, false)
+        return abi.log(ctx, LOG_LEVEL_INFO, "outer sense {stale} {first}")
+    }
+    if id == "inner" {
+        let status = down(ctx, target, input, false)
+        return abi.log(ctx, LOG_LEVEL_INFO, "inner {op} {status}")
+    }
+    if id == "flaky" {
+        if not acting { return down(ctx, target, input, false) }
+        if hop(ctx, me) != STATUS_OK { return -140 }
+        return -1
+    }
+    if id == "hunt" or id == "hold" or id == "mute" {
+        if not acting {
+            return if id == "mute" { 0 } else { down(ctx, target, input, false) }
+        }
+        let other = other_near(ctx, me)
+        if other != 0 and abi.mob_set_target(ctx, me.entity, other) != STATUS_OK { return -150 }
+        let status = if id == "mute" { 0 } else { down(ctx, target, input, false) }
+        if id == "hold" and abi.mob_stop(ctx, me.entity) != STATUS_OK { return -151 }
+        return abi.log(ctx, LOG_LEVEL_INFO, "{id} {status} {health_of(ctx, other)}")
+    }
+    if id == "slow" {
+        let status = down(ctx, target, input, false)
+        if acting and stall(ctx, me, 400000) != 0 { return -160 }
+        return status
+    }
+    if id.starts_with("warden") or id == "asker" {
+        if not acting { return down(ctx, target, input, false) }
+        let player = fighter(ctx)
+        if id == "asker" {
+            let open = abi.permission_check(ctx, player, String("layers.open"))
+            let shut = abi.permission_check(ctx, player, String("layers.shut"))
+            let status = down(ctx, target, input, false)
+            return abi.log(ctx, LOG_LEVEL_INFO, "asker {open} {shut} {status}")
+        }
+        let mine = abi.permission_check(ctx, player, String("layers.own"))
+        let status = down(ctx, target, input, false)
+        return abi.log(ctx, LOG_LEVEL_INFO, "{id} {mine} {status}")
+    }
+    if deep(id) {
+        let status = down(ctx, target, input, false)
+        let fallback = if status < 0 { down(ctx, target, input, true) } else { 0 }
+        if acting { return abi.log(ctx, LOG_LEVEL_INFO, "{id} act {status} {fallback}") }
+        return 0
+    }
+    return -199
+}
+"#
