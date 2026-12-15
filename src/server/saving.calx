@@ -91,12 +91,13 @@ impl SaverFlush {
 
 // What the saver's handed: a save, with the tick it was handed on; the journal to open; a
 // snapshot for the journal alone, of a tick; a full save that's to reach the disk, after which
-// the journal starts again; and a clean stop's end, after which it's removed.
+// the journal starts again, with its number among them (CAL-1976); and a clean stop's end, after
+// which it's removed.
 enum Ask {
     Live(Save, u64)
     Open(JournalSetup)
     Snapshot(u64, u64, List<Save>, List<Save>)
-    Base
+    Base(u64)
     StopGate(u64)
     Clean
     // Nothing to save: `true` sent back once what came before is written, the journal's batch
@@ -110,10 +111,11 @@ enum Ask {
     FlushGates(u64, List<Sender<bool>>)
     // How the chunks of the region folder named are saved, for the journal's chunks; and the
     // chunks' records of the tick given and before to let go of, as they're on the disk, with
-    // whether the journal holds no file but its own after (CAL-1945), and the tick whose records
-    // and those before it writes a repeat of again from then, not left out (CAL-1976).
+    // whether the journal holds no file but its own after (CAL-1945), the tick whose records and
+    // those before it writes a repeat of again from then, not left out, and the full save whose
+    // base those of the tick after it taken before go too (CAL-1976).
     Context(String, ChunkContext)
-    Prune(u64, u64?, Sender<bool>)
+    Prune(u64, u64?, u64?, Sender<bool>)
     // A level's chunk IO thread, told after each batch how far the journal is on the disk.
     Gate(ChunkGate)
     // A level's entity IO thread, told after each atomic batch how far the journal is on the disk.
@@ -153,6 +155,9 @@ struct Saver {
     // Whether a save to a file the journal holds logged a failure since it opened: the journal
     // is then kept through full saves and stops, as it may hold what the file doesn't.
     failed: bool = false
+    // The number of the last full save it was handed the base of, which a journal opened again
+    // marks its records as taken after (CAL-1976).
+    bases: u64 = 0
     idle_nanos: u64 = SAVER_IDLE_NANOS
     flush_trim_nanos: u64 = SAVER_FLUSH_TRIM_INTERVAL_NANOS
     last_trim: Instant? = none
@@ -308,13 +313,15 @@ impl Saver {
                     self.told = 0
                     self.entity_gates = List<EntityGate>()
                     self.told_entity = 0
-                    self.journal = some(Journal.open(setup, self.world.copy(), mut lines))
+                    var opened = Journal.open(setup, self.world.copy(), mut lines)
+                    opened.since_base(self.bases)
+                    self.journal = some(opened)
                     if not lines.is_empty() {
                         self.failed = true
                     }
                     self.reply(lines)
                 },
-                Ask.Base => {
+                Ask.Base(gen) => {
                     _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
                     entries = []
                     held = Deque<(Ask, bool)>()
@@ -323,12 +330,17 @@ impl Saver {
                     entity_seq = 0
                     first_entity_seq = 0
                     var lines = List<Entry>()
-                    if not self.failed {
-                        if let j = self.journal.take() {
-                            var journal = j
-                            journal.base(mut lines)
-                            self.journal = some(journal)
+                    if gen > self.bases {
+                        self.bases = gen
+                    }
+                    if let j = self.journal.take() {
+                        var journal = j
+                        if self.failed {
+                            journal.since_base(gen)
+                        } else {
+                            journal.base(mut lines, gen)
                         }
+                        self.journal = some(journal)
                     }
                     self.reply(lines)
                 },
@@ -389,7 +401,7 @@ impl Saver {
                         held.push_last((Ask.Hold, false))
                     }
                 },
-                Ask.Prune(t, repeat, to) => {
+                Ask.Prune(t, repeat, since, to) => {
                     _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
                     entries = []
                     held = Deque<(Ask, bool)>()
@@ -403,7 +415,7 @@ impl Saver {
                         if let j = self.journal.take() {
                             var journal = j
                             if journal.active() {
-                                journal.prune(t, mut lines)
+                                journal.prune(t, mut lines, since)
                                 if let r = repeat {
                                     journal.repeat_through(r)
                                 }
@@ -973,6 +985,8 @@ pub struct Saving {
     holding: bool = false
     // Number of chunk gates registered via `gate(...)`.
     gate_count: usize = 0
+    // How many full saves `base` has handed over (CAL-1976).
+    based: u64 = 0
 }
 
 impl Saving {
@@ -1134,27 +1148,36 @@ impl Saving {
     /// writes now, so none of those records is left on the disk (CAL-1945); none where there's
     /// no journal. With `repeat`, from then on a record of that tick or before is written again
     /// where its key's bytes repeat, not left out, as it would be with it let go of, though it
-    /// stays (CAL-1976): another journal may hold a newer record of the key.
-    pub fn prune(mut self, tick: u64, repeat: u64? = none) -> Receiver<bool>? {
+    /// stays (CAL-1976): another journal may hold a newer record of the key. With `since`, a
+    /// number `bases` gave at a full save of the tick after `tick`, the records of that tick
+    /// taken before that save's base are let go of too: what it handed over is newer.
+    pub fn prune(mut self, tick: u64, repeat: u64? = none, since: u64? = none) -> Receiver<bool>? {
         if not self.journaling {
             return none
         }
         let reply = Receiver<bool>()
-        self.to.send(Ask.Prune(tick, repeat, reply.sender()))
+        self.to.send(Ask.Prune(tick, repeat, since, reply.sender()))
         self.issued += 1
         self.pending += 1
         return some(reply)
     }
 
     /// Everything the journal holds was handed over to save since it last started: once it's
-    /// written, the journal starts again.
+    /// written, the journal starts again. It's numbered, one more than the last, as `bases` says.
     pub fn base(mut self) {
         if not self.journaling {
             return
         }
-        self.to.send(Ask.Base)
+        self.based += 1
+        self.to.send(Ask.Base(self.based))
         self.issued += 1
         self.pending += 1
+    }
+
+    /// The number of the last full save `base` handed over, 0 before the first: a record the
+    /// journal takes after it is marked with it, or a later one (CAL-1976).
+    pub fn bases(self) -> u64 {
+        return self.based
     }
 
     /// Marks the clean stop's final snapshot batch at `tick` (after `level.dat`) so each level's

@@ -2863,19 +2863,35 @@ pub struct JournalSetup {
 }
 
 // What a new journal file keeps of the one before: nothing; the chunks' records newer than a
-// tick; or every key's last record.
+// tick, less, with a full save's number, those of the tick after it taken before that save's
+// base, as `stays` says; or every key's last record.
 enum Keep {
     Nothing
-    Spatial(u64)
+    Spatial(u64, u64?)
     All
 }
 
 // Metadata kept in memory per journal key instead of duplicating full compressed payloads in RAM:
-// tick, payload CRC32C, and payload byte length (16 bytes vs ~20 KB per chunk).
+// tick, payload CRC32C, payload byte length, and the number of the last full save's base before
+// it was taken (CAL-1976), 24 bytes vs ~20 KB per chunk.
 struct LatestMeta {
     tick: u64
     sum: u32
     len: usize
+    gen: u64 = 0
+}
+
+// Whether the record `m` stays where those of the tick `above` and before are let go of, and
+// with `since`, those of the tick after it taken before the base of the full save numbered
+// `since` too: that save, of that tick, came after them (CAL-1976).
+fn stays(m: LatestMeta, above: u64, since: u64?) -> bool {
+    if m.tick <= above {
+        return false
+    }
+    if let s = since {
+        return m.tick - 1 != above or m.gen >= s
+    }
+    return true
 }
 
 /// The journal the saver, or an entity thread, writes, as the module's top says.
@@ -2903,6 +2919,9 @@ pub struct Journal {
     // The tick whose records and those before `add` writes again where the bytes repeat, as they
     // would be with those records let go of (CAL-1945).
     repeat_upto: u64? = none
+    // The number of the last full save's base it was told of, which each record `add` writes is
+    // marked with (CAL-1976).
+    gen: u64 = 0
 }
 
 impl Journal {
@@ -2937,7 +2956,7 @@ impl Journal {
             let m = self.meta[key]
             let kept = match keep {
                 Keep.Nothing => false,
-                Keep.Spatial(above) => spatial(key) and m.tick > above,
+                Keep.Spatial(above, since) => spatial(key) and stays(m, above, since),
                 Keep.All => true,
             }
             if kept {
@@ -3101,7 +3120,7 @@ impl Journal {
                 batch_new.insert(key.copy())
                 batch_new_order.push(key.copy())
             }
-            batch_meta.insert(key.copy(), LatestMeta { tick: t, sum: sum, len: len })
+            batch_meta.insert(key.copy(), LatestMeta { tick: t, sum: sum, len: len, gen: self.gen })
             records.push(Record { kind: KIND_FILE, tick: t, key: key.copy(), payload: bytes.copy() })
         }
         if records.is_empty() {
@@ -3148,23 +3167,36 @@ impl Journal {
     }
 
     /// A save of every file the journal holds reached the disk: a new journal, the old removed,
-    /// keeping the chunks' records, which the chunk threads may not have written yet.
-    pub fn base(mut self, lines: mut List<Entry>) {
-        self.last_ok = self.start_file(Keep.Spatial(0), true, mut lines)
+    /// keeping the chunks' records, which the chunk threads may not have written yet. With `gen`,
+    /// the full save's number, each record from here on is marked as taken after its base, as
+    /// `since_base` does.
+    pub fn base(mut self, lines: mut List<Entry>, gen: u64 = 0) {
+        self.last_ok = self.start_file(Keep.Spatial(0, none), true, mut lines)
+        self.since_base(gen)
+    }
+
+    /// Each record from here on marked as taken after the base of the full save numbered `gen`,
+    /// or of a later one it was told of, for `prune`'s `since` (CAL-1976).
+    pub fn since_base(mut self, gen: u64) {
+        if gen > self.gen {
+            self.gen = gen
+        }
     }
 
     /// The chunk threads have written every chunk saved at the tick `tick` and before: their
-    /// records of then and before let go of, in a new journal, where there are any.
-    pub fn prune(mut self, tick: u64, lines: mut List<Entry>) {
+    /// records of then and before let go of, in a new journal, where there are any. With `since`,
+    /// those of the tick after it taken before the base of the full save numbered `since`, which
+    /// they've written too, go as well: that save, of that tick, came after them (CAL-1976).
+    pub fn prune(mut self, tick: u64, lines: mut List<Entry>, since: u64? = none) {
         var any = false
         for key in self.order {
-            if self.meta.contains(key) and self.meta[key].tick <= tick {
+            if self.meta.contains(key) and not stays(self.meta[key], tick, since) {
                 any = true
                 break
             }
         }
         if any {
-            self.last_ok = self.start_file(Keep.Spatial(tick), true, mut lines)
+            self.last_ok = self.start_file(Keep.Spatial(tick, since), true, mut lines)
         }
     }
 
