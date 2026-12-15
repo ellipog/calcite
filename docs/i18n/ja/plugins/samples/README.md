@@ -1,11 +1,11 @@
 ---
 title: サンプルアドオン
-description: ホームとチャットフィルターは SDK（API 1.0）でビルドでき、残りの 3 つはドラフトです。
+description: ホーム、チャットフィルター、テレポートリクエストは SDK（API 1.0）でビルドでき、残りの 2 つはドラフトです。
 ---
 
 # サンプルアドオン
 
-これら 5 つのプラグインは、言語仕様もホスト API もまだ存在しない段階で、構想段階の Calx 構文を使って最初に書かれました（`P0.1`）。実際に書いてみることで双方に必要な要件を洗い出しています。ホームとチャットフィルターは SDK（API 1.0）を使い、ネイティブライブラリまたは WebAssembly としてビルドできます。Calcite はテストサーバーで両方をテストします。残りの 3 つはドラフトです。 Phase 7 でこれらも移植され、5 つ全体がプラグインホストの受け入れ基準（G7.1）の一部になりますが、この基準はまだ達成されていません。Phase 9 でチュートリアルになります。
+これら 5 つのプラグインは、言語仕様もホスト API もまだ存在しない段階で、構想段階の Calx 構文を使って最初に書かれました（`P0.1`）。実際に書いてみることで双方に必要な要件を洗い出しています。ホーム、チャットフィルター、テレポートリクエストは SDK（API 1.0）を使い、ネイティブライブラリまたは WebAssembly としてビルドできます。Calcite はテストサーバーで両方をテストします。残りの 2 つはドラフトです。Phase 7 でこれらも移植され、5 つ全体がプラグインホストの受け入れ基準（G7.1）の一部になりますが、この基準はまだ達成されていません。Phase 9 でチュートリアルになります。
 
 | アドオン | 検証する要素 | ファイル |
 | --- | --- | --- |
@@ -19,7 +19,11 @@ description: ホームとチャットフィルターは SDK（API 1.0）でビ�
 
 チャットフィルターは [`chatfilter/chatfilter.toml`](chatfilter/chatfilter.toml) と [`chatfilter/calx.toml`](chatfilter/calx.toml) を使います。`chatfilter/` で `calx build --plugin chatfilter.calx` または `calx build --target wasm32 chatfilter.calx` を実行します。バイナリを `chatfilter.toml` と同じ場所に置き、`plugins/chatfilter/config.toml` で `words`、`action`（`mask`、`block`、`strike`）、`strikes_to_mute`、`mute_minutes` を設定します。単語リストは既定で空です。マスクは受信者の表示を変えますが、受信する署名付きテキストは変えません。オペレーターは `/chatfilter mute <player> [minutes]` と `/chatfilter unmute <player>` を使えます。
 
-このページの以降では、残りの 3 つのドラフトを説明します。
+## テレポートリクエスト {#teleport-requests}
+
+`/tpa <プレイヤー>` で別のプレイヤーへのテレポートを申請します。受信者は承認・拒否ボタン、または `/tpaccept [プレイヤー]` と `/tpdeny [プレイヤー]` を使えます。名前を省略すると最新の保留中のリクエストを処理します。3 つのコマンドには `tpa.use` が必要です。リクエストは `expire_ticks`（既定値は 1200 サーバーティック、約 60 秒）で期限切れになります。承認が届いたときの受信者の最新位置へ移動し、どちらかがログアウトしていれば移動しません。
+
+[マニフェスト](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
 
 ## プラグインの構造 {#how-a-plugin-is-laid-out}
 

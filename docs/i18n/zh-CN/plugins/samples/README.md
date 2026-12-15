@@ -1,11 +1,11 @@
 ---
 title: 示例扩展
-description: 家园传送和聊天过滤器可通过 SDK（API 1.0）构建，其余三个仍是草案。
+description: 家园传送、聊天过滤器和传送请求可通过 SDK（API 1.0）构建，其余两个仍是草案。
 ---
 
 # 示例扩展
 
-这五个插件在 Calx 语言与宿主 API 尚未存在时先行以设想语法编写（`P0.1`），借此摸清语言与 API 各自需要具备的能力。家园传送和聊天过滤器使用 SDK（API 1.0）构建为原生库或 WebAssembly。Calcite 在测试服务器上测试两种构建。其余三个仍是草案。第 7 阶段也会迁移它们，五个示例共同构成插件宿主验收标准（G7.1）的一部分，该标准尚未通过。第 9 阶段它们会转化为教程。
+这五个插件在 Calx 语言与宿主 API 尚未存在时先行以设想语法编写（`P0.1`），借此摸清语言与 API 各自需要具备的能力。家园传送、聊天过滤器和传送请求使用 SDK（API 1.0）构建为原生库或 WebAssembly。Calcite 在测试服务器上测试两种构建。其余两个仍是草案。第 7 阶段也会迁移它们，五个示例共同构成插件宿主验收标准（G7.1）的一部分，该标准尚未通过。第 9 阶段它们会转化为教程。
 
 | 扩展 | 重点验证 | 文件 |
 | --- | --- | --- |
@@ -19,7 +19,11 @@ description: 家园传送和聊天过滤器可通过 SDK（API 1.0）构建，�
 
 聊天过滤器使用 [`chatfilter/chatfilter.toml`](chatfilter/chatfilter.toml) 和 [`chatfilter/calx.toml`](chatfilter/calx.toml)。在 `chatfilter/` 中运行 `calx build --plugin chatfilter.calx` 或 `calx build --target wasm32 chatfilter.calx`。将二进制文件与 `chatfilter.toml` 一起安装，然后在 `plugins/chatfilter/config.toml` 中设置 `words`、`action`（`mask`、`block` 或 `strike`）、`strikes_to_mute` 和 `mute_minutes`。词表默认为空。掩码改变接收者看到的内容，不会改变其收到的签名文本。管理员可以使用 `/chatfilter mute <player> [minutes]` 和 `/chatfilter unmute <player>`。
 
-本页其余内容介绍这三个草案。
+## 传送请求 {#teleport-requests}
+
+`/tpa <玩家>` 请求传送到另一位玩家身边。接收者可以点击接受或拒绝按钮，也可以使用 `/tpaccept [玩家]` 和 `/tpdeny [玩家]`。省略名字时处理最新的待定请求。三个命令都需要 `tpa.use`。请求在 `expire_ticks` 后过期（默认为 1200 个服务器刻，约 60 秒）。传送使用接受消息送达时接收者的最新位置，任一玩家已离线则不传送。
+
+[清单](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
 
 ## 插件代码结构 {#how-a-plugin-is-laid-out}
 

@@ -1,11 +1,11 @@
 ---
 title: Complementos de ejemplo
-description: Hogares y Filtro de chat compilan con el SDK (API 1.0); los otros tres son borradores.
+description: Hogares, Filtro de chat y Solicitudes de teletransporte compilan con el SDK (API 1.0); los otros dos son borradores.
 ---
 
 # Complementos de ejemplo
 
-Estos cinco plugins se escribieron primero, en una sintaxis proyectada de Calx, antes de que existieran el lenguaje o la API del host (`P0.1`). Escribirlos mostró lo que ambos necesitan. Hogares y Filtro de chat compilan como bibliotecas nativas o WebAssembly con el SDK (API 1.0). Calcite prueba ambas versiones en un servidor de prueba. Los otros tres siguen siendo borradores. La Fase 7 también los porta, y los cinco forman parte del criterio de aceptación del host de plugins (G7.1), que todavía no se ha cumplido. En la Fase 9 se convierten en tutoriales.
+Estos cinco plugins se escribieron primero, en una sintaxis proyectada de Calx, antes de que existieran el lenguaje o la API del host (`P0.1`). Escribirlos mostró lo que ambos necesitan. Hogares, Filtro de chat y Solicitudes de teletransporte compilan como bibliotecas nativas o WebAssembly con el SDK (API 1.0). Calcite prueba ambas versiones en un servidor de prueba. Los otros dos siguen siendo borradores. La Fase 7 también los porta, y los cinco forman parte del criterio de aceptación del host de plugins (G7.1), que todavía no se ha cumplido. En la Fase 9 se convierten en tutoriales.
 
 | Complemento | Qué pone a prueba | Archivo |
 | --- | --- | --- |
@@ -19,7 +19,11 @@ Hogares compila con el SDK, con su manifiesto en [`homes/homes.toml`](homes/home
 
 Filtro de chat usa [`chatfilter/chatfilter.toml`](chatfilter/chatfilter.toml) y [`chatfilter/calx.toml`](chatfilter/calx.toml). Desde `chatfilter/`, ejecuta `calx build --plugin chatfilter.calx` o `calx build --target wasm32 chatfilter.calx`. Instala el binario junto a `chatfilter.toml` y configura `words`, `action` (`mask`, `block` o `strike`), `strikes_to_mute` y `mute_minutes` en `plugins/chatfilter/config.toml`. Por defecto, la lista de palabras está vacía. La máscara cambia lo que ven los destinatarios, no el texto firmado que reciben. Los operadores pueden usar `/chatfilter mute <player> [minutes]` y `/chatfilter unmute <player>`.
 
-El resto de esta página describe los tres borradores.
+## Solicitudes de teletransporte {#teleport-requests}
+
+`/tpa <jugador>` solicita teletransportarse hasta otro jugador. El destinatario puede pulsar Aceptar o Rechazar, o usar `/tpaccept [jugador]` y `/tpdeny [jugador]`. Sin nombre, se usa la solicitud pendiente más reciente. Los tres comandos usan `tpa.use`. Las solicitudes caducan tras `expire_ticks` (1200 ticks del servidor, unos 60 segundos, por defecto). El teletransporte usa la posición más reciente del destinatario al entregarse la aceptación. Si cualquiera de los jugadores se ha desconectado, no se realiza.
+
+[Manifiesto](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
 
 ## Cómo se estructura un plugin {#how-a-plugin-is-laid-out}
 

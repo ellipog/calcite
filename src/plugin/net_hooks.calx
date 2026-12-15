@@ -743,9 +743,14 @@ pub struct Declarations {
     /// loading ends; empty while none does, so a packet costs one test (CAL-2071).
     hooked: List<u64> = List<u64>()
     frozen: bool = false
-    /// How many calls asked to declare something once loading was over, which a live reload's
-    /// new version refuses (CAL-1734).
     pub late: u32 = 0
+    reload: ReloadDeclarations? = none
+}
+
+struct ReloadDeclarations {
+    channels: Set<String> = Set<String>()
+    tasks: Set<u64> = Set<u64>()
+    packets: Map<u64, bool> = Map<u64, bool>()
 }
 
 pub struct NetHooks {
@@ -935,12 +940,40 @@ impl Declarations {
         return false
     }
 
+    pub fn check_reload(mut self) {
+        self.reload = some(ReloadDeclarations())
+    }
+
+    pub fn reload_matches(self, plugin: u32) -> bool {
+        let seen = self.reload else return false
+        for c in self.channels {
+            if c.plugin == plugin and not seen.channels.contains(c.name) { return false }
+        }
+        for t in self.tasks {
+            if t.plugin == plugin and not seen.tasks.contains(t.handle.raw) { return false }
+        }
+        for h in self.packets {
+            if h.plugin == plugin and seen.packets.get(h.subscription.raw) != some(h.on) { return false }
+        }
+        return true
+    }
+
     /// `channel_register` for the plugin numbered `plugin`: the channel `name`, open in the
     /// states `states` says, a bit per `ProtocolState` value. Gives `wrong_phase` once loading
     /// is over, `bad_argument` for a name that isn't an ID or no state it can be open in, and
     /// `conflict` for a channel another plugin has, `minecraft:register` and its partner, and
     /// Velocity's.
     pub fn register_channel(mut self, plugin: u32, name: String, states: u32) -> i32 {
+        if let seen = mut self.reload {
+            let full = full_id(name) else return STATUS_BAD_ARGUMENT
+            for c in self.channels {
+                if c.name == full and c.plugin == plugin and c.states == states {
+                    seen.channels.insert(full.copy())
+                    return STATUS_OK
+                }
+            }
+            return STATUS_WRONG_PHASE
+        }
         if self.frozen {
             self.late += 1
             return STATUS_WRONG_PHASE
@@ -966,6 +999,18 @@ impl Declarations {
     /// the task `name`, with its handle. Gives `wrong_phase` once loading is over, `bad_argument`
     /// for a name in another namespace, and `conflict` for one that's taken.
     pub fn register_task(mut self, plugin: u32, namespace: String, name: String) -> (i32, AbiHandle) {
+        if let seen = mut self.reload {
+            let full = if name.find(":") == none { "{namespace}:{name}" } else { name.copy() }
+            if let key = full_id(full) {
+                for t in self.tasks {
+                    if t.name == key and t.plugin == plugin and not seen.tasks.contains(t.handle.raw) {
+                        seen.tasks.insert(t.handle.raw)
+                        return (STATUS_OK, t.handle)
+                    }
+                }
+            }
+            return (STATUS_WRONG_PHASE, AbiHandle { raw: 0 })
+        }
         if self.frozen {
             self.late += 1
             return (STATUS_WRONG_PHASE, AbiHandle { raw: 0 })
@@ -1006,11 +1051,31 @@ impl Declarations {
         return STATUS_OK
     }
 
+    // Repeated interceptions of the same packet at the same priority keep their dispatch order.
+    pub fn redeclare_intercept(mut self, plugin: u32, state: u32, direction: u32, packet: u32, priority: u32) -> AbiHandle? {
+        let seen = mut self.reload else return none
+        for h in self.packets {
+            if h.plugin != plugin or h.priority != priority or h.state != state or h.direction != direction or h.packet != packet or seen.packets.contains(h.subscription.raw) { continue }
+            seen.packets.insert(h.subscription.raw, true)
+            return some(h.subscription)
+        }
+        return none
+    }
+
     /// `packet_intercept_for` while the plugin numbered `plugin` loads (CAL-2072): its clientbound
     /// interception `subscription` starts on or off for every connection. Gives `bad_handle` for
     /// a subscription that isn't one of its clientbound interceptions, and `stale_handle` for a
     /// `connection` other than 0, as no connection is there yet.
     pub fn start_on(mut self, plugin: u32, subscription: AbiHandle, connection: u64, on: bool) -> i32 {
+        if self.reload != none {
+            if connection != 0 { return STATUS_STALE_HANDLE }
+            if self.out_hook(plugin, subscription) == none { return STATUS_BAD_HANDLE }
+            if let seen = mut self.reload {
+                if not seen.packets.contains(subscription.raw) { return STATUS_BAD_HANDLE }
+                seen.packets.insert(subscription.raw, on)
+                return STATUS_OK
+            }
+        }
         if self.frozen {
             self.late += 1
             return STATUS_WRONG_PHASE

@@ -1,11 +1,11 @@
 ---
 title: Sample addons
-description: Homes and Chat filter build with the plugin SDK (API 1.0); the other three are drafts in imagined Calx.
+description: Homes, Chat filter, and Teleport requests build with the plugin SDK (API 1.0); the other two are drafts in imagined Calx.
 ---
 
 # Sample addons
 
-These five plugins were written first, in imagined Calx syntax, before the language or the host API existed (`P0.1`). Writing them showed what both need. Homes and Chat filter now build as native libraries or as WebAssembly with the plugin SDK (API 1.0). Calcite tests both builds on a test server. The other three are still drafts. Phase 7 ports them too, and all five are part of the plugin host's acceptance gate (G7.1), which hasn't passed yet. In Phase 9 they become tutorials.
+These five plugins were written first, in imagined Calx syntax, before the language or the host API existed (`P0.1`). Writing them showed what both need. Homes, Chat filter, and Teleport requests now build as native libraries or as WebAssembly with the plugin SDK (API 1.0). Calcite tests both builds on a test server. The other two are still drafts. Phase 7 ports them too, and all five are part of the plugin host's acceptance gate (G7.1), which hasn't passed yet. In Phase 9 they become tutorials.
 
 | Addon | Stresses | File |
 | --- | --- | --- |
@@ -19,7 +19,11 @@ Homes builds against the SDK, with its manifest in [`homes/homes.toml`](homes/ho
 
 Chat filter uses [`chatfilter/chatfilter.toml`](chatfilter/chatfilter.toml) and [`chatfilter/calx.toml`](chatfilter/calx.toml). Build from `chatfilter/` with `calx build --plugin chatfilter.calx` or `calx build --target wasm32 chatfilter.calx`. Install the binary beside `chatfilter.toml`, then set `words`, `action` (`mask`, `block`, or `strike`), `strikes_to_mute`, and `mute_minutes` in `plugins/chatfilter/config.toml`. The word list is empty by default. A mask changes what recipients see, not the signed text they receive. Operators can run `/chatfilter mute <player> [minutes]` and `/chatfilter unmute <player>`.
 
-The rest of this page describes the three drafts.
+## Teleport requests
+
+`/tpa <player>` asks to teleport to another player. The recipient can click Accept or Deny, or use `/tpaccept [player]` and `/tpdeny [player]`. Without a name, these commands use the newest pending request. All three use `tpa.use`. Requests expire after `expire_ticks` (default: 1200 server ticks, about 60 seconds). Teleport uses the recipient's latest position when acceptance is delivered. If either player has left, no teleport occurs.
+
+[Manifest](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
 
 ## How a plugin is laid out
 

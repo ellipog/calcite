@@ -60,7 +60,7 @@ O servidor recusa um recarregamento, e a versão antiga continua rodando, quando
 - outro recarregamento já está sendo preparado;
 - o plugin não está rodando, o arquivo dele sumiu, ou dois arquivos têm o ID dele;
 - a nova versão não passa nas verificações de uma inicialização: a versão de API ou de protocolo, a confiança ou a compilação;
-- o plugin gera terreno, ou registra conteúdo ou hooks de rede que os clientes recebem ao entrar;
+- o plugin gera terreno, ou a nova versão adiciona, remove ou altera entradas de registros personalizados ou hooks de rede que os clientes recebem ao entrar;
 - a nova versão recebe outras capacidades ou não tem a mesma confiança, ou traz outros pacotes de dados ou de recursos;
 - um plugin que depende dele precisa de uma versão que a nova não é, e não é recarregado depois com uma nova versão que a aceite, ou a nova precisa de um plugin que não está rodando na versão que ela pede;
 - a nova versão quebra um plugin que chama um dos serviços dela, e esse plugin não é recarregado depois;
@@ -68,7 +68,7 @@ O servidor recusa um recarregamento, e a versão antiga continua rodando, quando
 
 Cada recusa que precisa de um reinício diz para usar `/restart`, e cada uma que `--cascade` deixaria passar diz isso.
 
-A maioria das recusas vem antes de qualquer coisa da versão antiga ser tocada. Conteúdo ou hooks de rede que a nova versão registra, e serviços que ela exporta, só aparecem depois que o `on_load` dela roda, então o `on_unload` da versão antiga já rodou a essa altura, como quando o `on_load` dela falha. Uma versão que quebra um plugin que a chama é recusada nesse ponto, e a versão antiga continua rodando com os serviços e os handles dela.
+A maioria das recusas vem antes de qualquer coisa da versão antiga ser tocada. O servidor verifica os registros e os serviços exportados depois do `on_load` da nova versão, quando o `on_unload` da versão antiga já rodou. Se a nova versão registrar as mesmas entradas personalizadas e os mesmos hooks de rede, o servidor mantém os registros, IDs e handles existentes. Se houver diferenças ou a nova versão quebrar um plugin que chama um dos serviços dela, a versão antiga continua rodando com seus registros e serviços.
 
 ## Bibliotecas nativas
 

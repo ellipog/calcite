@@ -1,0 +1,80 @@
+// The store's data, read on the server from the directory service's public API: every ID's
+// newest release, one ID's releases, and the featured shelves. CALCITE_DIRECTORY_URL is the
+// service's public address; without it the store has nothing in it. Answers are kept for
+// REVALIDATE seconds, and a failed read keeps the page as it was.
+
+import { catalogueOf, projectOf, ymd, type Project } from './catalogue';
+import type { Tab } from './config';
+import { apiListingOf, PLUGIN_ID, shelfOf, type ApiListing, type Shelf } from './listing';
+
+export const REVALIDATE = 60;
+/** Pages of listings read at most, so a service that never ends its list can't hold a render. */
+const PAGES_MAX = 1000;
+
+/** Reads a path under /api/v1: its JSON, or null for a 404. */
+export type Get = (path: string) => Promise<unknown>;
+
+export function directory(base: string | undefined = process.env.CALCITE_DIRECTORY_URL): Get | null {
+	const root = base?.trim().replace(/\/+$/, '');
+	if (!root) return null;
+	return async (path) => {
+		const r = await fetch(`${root}/api/v1${path}`, { headers: { accept: 'application/json' }, next: { revalidate: REVALIDATE } });
+		if (r.status === 404) return null;
+		if (!r.ok) throw new Error(`directory ${path}: HTTP ${r.status}`);
+		return r.json();
+	};
+}
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const listed = (list: unknown[]) => list.map(apiListingOf).filter((l): l is ApiListing => l !== null);
+/** The day the listings are as of: when the directory signed its index, else today. */
+const dayOf = (asOf: unknown) => ymd(typeof asOf === 'number' && asOf > 0 ? asOf : Date.now() / 1000);
+
+/** Every ID's newest release, across every page, and the day they are as of. */
+export async function readListings(get: Get | null): Promise<{ asOf: string; listings: ApiListing[] }> {
+	if (!get) return { asOf: dayOf(null), listings: [] };
+	const listings: ApiListing[] = [];
+	let asOf: unknown = null;
+	let after: string | null = null;
+	for (let page = 0; page < PAGES_MAX; page++) {
+		const body = await get(after === null ? '/listings' : `/listings?after=${encodeURIComponent(after)}`);
+		if (!isObject(body) || !Array.isArray(body.listings)) throw new Error('directory /listings: not a page of listings');
+		if (page === 0) asOf = body.as_of;
+		listings.push(...listed(body.listings));
+		if (typeof body.next !== 'string' || body.next === after) break;
+		after = body.next;
+	}
+	return { asOf: dayOf(asOf), listings };
+}
+
+/** One ID's releases, newest first, or null when it has none. */
+export async function readReleases(get: Get | null, id: string): Promise<ApiListing[] | null> {
+	if (!get || !PLUGIN_ID.test(id)) return null;
+	const body = await get(`/listings/${id}`);
+	if (!isObject(body) || !Array.isArray(body.releases)) return null;
+	const releases = listed(body.releases).filter((r) => r.id === id);
+	return releases.length ? releases : null;
+}
+
+export async function readShelves(get: Get | null): Promise<Shelf[]> {
+	if (!get) return [];
+	const body = await get('/featured');
+	if (!isObject(body) || !Array.isArray(body.shelves)) return [];
+	return body.shelves.map(shelfOf).filter((s): s is Shelf => s !== null);
+}
+
+export async function catalogue(get = directory()): Promise<{ asOf: string; projects: Record<Tab, Project[]> }> {
+	const { asOf, listings } = await readListings(get);
+	return { asOf, projects: catalogueOf(listings) };
+}
+
+/** The project with `id` under `tab`, with every release. */
+export async function findProject(tab: Tab, id: string, get = directory()): Promise<Project | undefined> {
+	const releases = await readReleases(get, id);
+	const p = releases ? projectOf(releases) : undefined;
+	return p?.tab === tab ? p : undefined;
+}
+
+export async function featured(tab: Tab, get = directory()): Promise<Shelf[]> {
+	return (await readShelves(get)).filter((s) => s.tab === tab);
+}

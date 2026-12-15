@@ -83,7 +83,7 @@ import std.time.{Instant}
 import storage.poi.{PoiChunk, PoiFormat, PoiRecord}
 import storage.problems.{Problems, Step}
 import storage.regions.{ChunkRead, StartsScan, region_of, unpack_root}
-import world.poi.{BEE_HOME_TYPES, LOCATE_RANGE, Occupancy, POI_TYPES, Pois, Scanned, VILLAGE_TYPES, scan}
+import world.poi.{BEE_HOME_TYPES, LOCATE_RANGE, Occupancy, POI_PROVIDER_READ_FAILED, POI_TYPES, Pois, Scanned, VILLAGE_TYPES, scan}
 import world.structure_mobs.{LiveMobs}
 import world.strict_stack.{warning_unmarked}
 import world.be_components.{no_lock}
@@ -1775,6 +1775,7 @@ pub struct Level {
     poi_loader_set: bool = false
     poi_format: PoiFormat? = none
     poi_asked: Set<i64> = Set<i64>()
+    poi_unavailable: Set<i64> = Set<i64>()
     // Portal searches and locate can read POIs without a chunk holder. Keep each answer
     // through the next poll, including while the rest of the square is still arriving.
     poi_search: Set<i64> = Set<i64>()
@@ -2334,6 +2335,10 @@ pub struct Level {
     // how many may, `max-chained-neighbor-updates`; what isn't in Calcite yet that's been
     // reported; and the level events for the network to send (D326).
     env: Shared<Env>? = none
+    // `minecraft:void_air`'s state, from the chunk format as the level opens and then from the
+    // facts it was last given, which a plugin's read above or below the world gets before the
+    // level has its facts and while the idle trim has left it without them (CAL-2200).
+    void_air_state: u32 = AIR_STATE
     update_stack: List<Update> = List<Update>()
     update_added: List<Update> = List<Update>()
     update_count: i32 = 0
@@ -2440,8 +2445,9 @@ pub struct Level {
     pub stopped_for_drops: bool = false
     /// Pending second phase (`suckInItems`) of a `HOPPER_TICKER` that yielded between `ejectItems`
     /// and `suckInItems` so synchronous drops/events from `ejectItems` flush into `hopper_world`
-    /// first (`HopperBlockEntity.tryMoveItems`, CAL-1475).
-    pub hopper_resume: (i32, i32, i32, u32, bool)? = none
+    /// first (`HopperBlockEntity.tryMoveItems`, CAL-1475), with its ticker's ID, for
+    /// `forget_replaced_hopper` (CAL-2200).
+    pub hopper_resume: (i32, i32, i32, u32, bool, u64)? = none
     motions: Map<i64, MovingPiston> = Map<i64, MovingPiston>()
     // What each container's block entity holds of who has it open, by its place, packed, which
     // goes with it, and the next number one's given (CAL-144).
@@ -2658,6 +2664,7 @@ impl Level {
         v.columns.flat = self.columns.flat.copy()
         v.table = self.table.copy()
         v.env = self.env.copy()
+        v.void_air_state = self.void_air_state
         v.place = self.place.copy()
         v.game_time = self.game_time
         v.clocks = self.clocks.copy()
@@ -2846,6 +2853,9 @@ impl Level {
     pub fn done_mined(mut self) {
         for (key, answer) in self.mined_starts {
             if not answer.0 { continue }
+            if let Tag.Str(word) = answer.1 {
+                if word == "StorageProviderException" { continue }
+            }
             if self.fetched_starts.len() >= 256usize { self.fetched_starts.clear() }
             self.fetched_starts.insert(key, answer.1.copy())
         }
@@ -3238,6 +3248,7 @@ impl Level {
         v.value.sea = self.sea
         v.value.game_time = self.game_time
         v.value.env = self.env.copy()
+        v.value.void_air_state = self.void_air_state
         v.value.loot = self.loot.copy()
         v.value.loot_loan = self.loot_loan.copy()
         v.value.shared_items = self.shared_items.copy()
@@ -3561,6 +3572,13 @@ impl Level {
         self.makes_terrain = gen != none
         self.gen = gen
         self.table = some(context.table.copy())
+        // Void air's state until the level is given its facts, for a plugin's read above or below
+        // the world in a join's callbacks before the level first ticks (CAL-2200).
+        if self.env == none {
+            if let ok(void_air) = context.format.states.blocks.parse(String("minecraft:void_air")) {
+                self.void_air_state = context.format.states.default_state(void_air)
+            }
+        }
         self.context = some(context)
     }
 
@@ -4461,8 +4479,20 @@ impl Level {
         if not self.proto_asked.contains(k) {
             return false
         }
+        if proto.unavailable {
+            self.proto_asked.remove(k)
+            self.lines.extend(io)
+            self.lines.extend(made)
+            return true
+        }
         if self.poi_asked.contains(k) {
             self.proto_held.insert(k, (io.copy(), proto, made.copy()))
+            return true
+        }
+        if self.poi_unavailable.contains(k) {
+            self.proto_asked.remove(k)
+            self.lines.extend(io)
+            self.lines.extend(made)
             return true
         }
         self.proto_asked.remove(k)
@@ -4499,6 +4529,7 @@ impl Level {
     /// made on this thread as a worker and the generator make it, with what that logs added to
     /// `lines`, for a replay (CAL-526).
     pub fn make_proto(mut self, pos: ChunkPos, read: ChunkRead, lines: mut List<Entry>) -> Proto {
+        if read.provider_error() != none { return Proto { unavailable: true } }
         var p = Proto()
         var checked: Tag? = none
         if let context = self.context {
@@ -4650,7 +4681,7 @@ impl Level {
                 }
                 self.no_starts_stored.insert(k)
             },
-            KnownStarts.Load => {},
+            KnownStarts.Load | KnownStarts.Unavailable => {},
         }
     }
 
@@ -4875,6 +4906,7 @@ impl Level {
         let saved = self.saved_poi_chunks(wanted.copy())
         var back = self.lend_pois()
         for pos in wanted {
+            if back.read_unavailable(pos) and not saved.contains(pos.pack()) { continue }
             let chunk = if saved.contains(pos.pack()) { saved[pos.pack()].copy() } else { none }
             back.load(pos, chunk)
         }
@@ -4886,11 +4918,17 @@ impl Level {
     fn saved_poi_chunks(mut self, chunks: List<ChunkPos>) -> Map<i64, PoiChunk?> {
         var out = Map<i64, PoiChunk?>()
         let format = self.poi_format.copy() else return out
-        for (at, t) in self.saved_pois(some(chunks.copy())) {
+        let got = self.saved_pois(some(chunks.copy()))
+        var pois = self.lend_pois()
+        for (at, t) in got {
+            if let Tag.Str(reason) = t {
+                if reason == POI_PROVIDER_READ_FAILED { pois.read_failed(at) }
+            }
             let Tag.Compound(m) = t else continue
             var ignored = List<Entry>()
             out.insert(at.pack(), some(PoiChunk.read(format, self.min_section, self.sections, m.copy(), mut ignored)))
         }
+        self.give_back_pois(pois)
         return out
     }
 
@@ -4923,6 +4961,10 @@ impl Level {
         for (at, was, is) in changes {
             let c = at.chunk()
             var held = self.lend_pois()
+            if held.read_unavailable(c) and not saved.contains(c.pack()) {
+                self.give_back_pois(held)
+                continue
+            }
             if not held.knows(c) {
                 let chunk = if saved.contains(c.pack()) { saved[c.pack()].copy() } else { none }
                 held.load(c, chunk)
@@ -6819,6 +6861,7 @@ impl Level {
     pub fn set_env(mut self, env: own Env) {
         self.flush_hoppers()
         self.cooking_examples.clear()
+        self.void_air_state = env.facts.ids.void_air_state
         self.env = some(Shared(env))
         // The points of interest of the chunks that came before, in the order they came.
         let came = self.poi_waiting.copy()
@@ -6857,6 +6900,7 @@ impl Level {
         self.cooking_examples.clear()
         var env = held.value.copy()
         env.facts = facts.copy()
+        self.void_air_state = env.facts.ids.void_air_state
         self.env = some(Shared(env))
         self.meal_ticks = none
     }
@@ -9704,6 +9748,18 @@ impl Level {
         return at
     }
 
+    /// Drops the rest of the tick of the hopper whose tick yielded, `hopper_resume`, where a
+    /// plugin's block set at x, y, z at the yield put another block entity, or none, in its
+    /// place: it would take items in where no hopper is (CAL-2200). Only a plugin's block set
+    /// drops it, so without plugins every hopper's tick runs as it did.
+    pub fn forget_replaced_hopper(mut self, x: i32, y: i32, z: i32) {
+        let resume = self.hopper_resume else return
+        let (hx, hy, hz, _, _, hid) = resume
+        if hx == x and hy == y and hz == z and self.ticker_id(BlockPos { x: x, y: y, z: z }.pack()) != hid {
+            self.hopper_resume = none
+        }
+    }
+
     /// The moving piston `resume_block_entities` stopped for given its progress, its push done
     /// (CAL-1108), where it's still there.
     pub fn pushes_moved(mut self) {
@@ -9961,7 +10017,7 @@ impl Level {
         let Env { facts: f, .. } = shared.value
         let runs = self.tickers_run
         var i = self.ticker_at
-        if let (hx, hy, hz, hstate, hejected) = self.hopper_resume.take() {
+        if let (hx, hy, hz, hstate, hejected, _) = self.hopper_resume.take() {
             let hp = BlockPos { x: hx, y: hy, z: hz }.pack()
             push_context_values("block_entity", [hp])
             self.ticker_framed = true
@@ -10055,7 +10111,7 @@ impl Level {
                 if let e = ejected {
                     if self.dropped.len() > had or self.hearing_waits() or self.events.len() > heard_before {
                         self.hoppers = some(hoppers)
-                        self.hopper_resume = some((t.pos.x, t.pos.y, t.pos.z, state, e))
+                        self.hopper_resume = some((t.pos.x, t.pos.y, t.pos.z, state, e, t.id))
                         self.stopped_for_drops = self.dropped.len() > had or self.events.len() > heard_before
                         self.be_done(be_t0, t.kind, t.pos)
                         self.ticker_at = i
@@ -13309,6 +13365,20 @@ impl Level {
         for e in io {
             self.lines.push(e.copy())
         }
+        if got.provider_error() != none {
+            self.poi_unavailable.insert(k)
+            var pois = self.lend_pois()
+            pois.read_failed(pos)
+            self.give_back_pois(pois)
+            if let held = self.poi_held.remove(k) {
+                for h in held { _ = self.provider_unavailable(h.pos, h.io, h.made) }
+            }
+            if let (read_io, proto, made) = self.proto_held.remove(k) {
+                _ = self.proto_read(pos, read_io, proto, made)
+            }
+            return true
+        }
+        self.poi_unavailable.remove(k)
         var chunk: PoiChunk? = none
         var failed: String? = none
         var lines = List<Entry>()
@@ -13376,6 +13446,10 @@ impl Level {
         let Env { facts: f, .. } = shared.value
         let pos = unpacked(k)
         var pois = self.lend_pois()
+        if pois.read_unavailable(pos) {
+            self.give_back_pois(pois)
+            return
+        }
         if not pois.knows(pos) {
             pois.load(pos, none)
         }
@@ -15560,6 +15634,9 @@ impl Level {
             self.poi_held.insert(k, held)
             return true
         }
+        if self.poi_unavailable.contains(k) {
+            return self.provider_unavailable(pos, io, made)
+        }
         if n == 1 {
             _ = self.asked.remove(k)
         } else {
@@ -15911,6 +15988,15 @@ impl Level {
     /// nothing too. The starts it saved are read now, what that logs logged now, as the
     /// recording's server logged it as it was handed the look, `look_logged` (CAL-1262).
     pub fn looked(mut self, pos: ChunkPos, read: ChunkRead) {
+        if let e = read.provider_error() {
+            var lines = List<Entry>()
+            self.make_generator(mut lines)
+            self.lines.extend(lines)
+            if let g = mut self.generator {
+                g.give_failed_read(pos.x, pos.z, e.provider_whole())
+            }
+            return
+        }
         var saved = Saved.Full
         var starts: Tag? = none
         var old: OldChunk? = none
@@ -15967,6 +16053,12 @@ impl Level {
 
     pub fn unavailable(mut self, pos: ChunkPos, io: List<Entry>, made: List<Entry>) -> bool {
         return self.unmade(pos, io, made, true)
+    }
+
+    pub fn provider_unavailable(mut self, pos: ChunkPos, io: List<Entry>, made: List<Entry>) -> bool {
+        let accepted = self.unmade(pos, io, made, true)
+        if accepted { self.reading.failed.remove(pos.pack()) }
+        return accepted
     }
 
     fn unmade(mut self, pos: ChunkPos, io: List<Entry>, made: List<Entry>, failed: bool) -> bool {
@@ -19756,6 +19848,12 @@ impl Level {
     fn drain_fetched_starts(mut self) {
         while let (pos, starts) = self.fetched_starts_rx.next() {
             let key = pos.pack()
+            if let Tag.Str(word) = starts {
+                if word == "StorageProviderException" {
+                    self.fetched_starts_read.push((pos, starts.copy()))
+                    continue
+                }
+            }
             if not self.fetched_starts.contains(key) {
                 self.fetched_starts_read.push((pos, starts.copy()))
                 if self.fetched_starts.len() >= 256usize {
@@ -20168,6 +20266,9 @@ impl Level {
             return (false, none)
         }
         let starts = self.load_starts_now(key)
+        if let Tag.Str(word) = starts {
+            if word == "StorageProviderException" { return (false, none) }
+        }
         if let Tag.Compound(m) = starts ?? Tag.End {
             if let s = m.find(id) {
                 return (true, some(held_start(id, s.copy())))
@@ -20210,7 +20311,10 @@ impl Level {
                 if entry.0 == pos { return (true, entry.1.copy()) }
             }
         } else if let jobs = self.jobs {
-            if let proto = jobs.read_starts_running(pos) { return (true, proto.starts) }
+            if let proto = jobs.read_starts_running(pos) {
+                if proto.unavailable { return (true, some(Tag.Str(String("StorageProviderException")))) }
+                return (true, proto.starts)
+            }
         }
         return (false, none)
     }
@@ -20259,6 +20363,11 @@ impl Level {
             var jobs = held
             let proto = jobs.read_starts_now(pos)
             self.jobs = some(jobs)
+            if proto.unavailable {
+                let failure = Tag.Str(String("StorageProviderException"))
+                self.fetched_starts_read.push((pos, some(failure.copy())))
+                return some(failure)
+            }
             self.fetched_starts_read.push((pos, proto.starts.copy()))
             if self.fetched_starts.len() >= 256usize {
                 self.fetched_starts.clear()
@@ -20283,6 +20392,9 @@ impl Level {
             }
             for entry in kept {
                 self.fetched_starts_answers.push_last(entry.copy())
+            }
+            if let Tag.Str(word) = found {
+                if word == "StorageProviderException" { return some(Tag.Str(word.copy())) }
             }
             self.fetched_starts.insert(key, found.copy())
             return found
@@ -24348,6 +24460,19 @@ impl Level {
         return self.own_state(pos.pack(), x, y, z)
     }
 
+    /// The lowest Y of the level's world and one above its highest, where a plugin's region call
+    /// may set blocks (CAL-2200).
+    pub fn build_height(self) -> (i32, i32) {
+        return (self.min_section * 16, (self.min_section + self.sections) * 16)
+    }
+
+    /// How many block states the level's chunks hold, vanilla's and any custom blocks', 0 before
+    /// the level has its table (CAL-2200).
+    pub fn state_total(self) -> u32 {
+        if let t = self.table { return t.len() }
+        return 0
+    }
+
     /// The blocks from `x0`, `y0`, `z0` to `x1`, `y1`, `z1` as `read_block` reads each, pushed
     /// onto `out` as little-endian `u32` states in Y, then Z, then X order. False, with nothing
     /// pushed, where the box reaches into the world in a chunk that isn't full (CAL-1832).
@@ -24390,10 +24515,7 @@ impl Level {
 
     // The state of `minecraft:void_air`, what a block above or below the world reads as.
     fn void_air(self) -> u32 {
-        if let e = self.env {
-            return e.value.facts.ids.void_air_state
-        }
-        return AIR_STATE
+        return self.void_air_state
     }
 
     // Pushes the blocks from `x0` to `x1` of the row at `y`, `z` of the chunk at `k`, each a
