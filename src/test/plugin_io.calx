@@ -2,9 +2,10 @@
 /// folder, its SQLite database, HTTP and HTTPS, and TCP, UDP and WebSocket connections run off the
 /// tick against local servers, each cut's completions recorded on a tape; then the same plugin
 /// calls replayed from the tape with no network, disk or database give the same completions and
-/// results at the same cuts. Also an HTTPS request an untrusted certificate stops, the sandbox,
-/// requests the host refuses, the capability `async_socket` needs, a region's I/O started at the
-/// barrier in region order, and the link's record of it.
+/// results at the same cuts. Also HTTPS requests an untrusted certificate stops, with the test's
+/// roots and with the system's, the sandbox, requests the host refuses, the capability
+/// `async_socket` needs, a region's I/O started at the barrier in region order, and the link's
+/// record of it.
 module test.plugin_io
 
 import plugin.abi_v1.{
@@ -596,6 +597,30 @@ fn self_signed() -> (String, Certificate) {
     return (cert.pem(), Certificate.from_pem(cert.pem(), key.pem())!)
 }
 
+// Has `r` send a GET to `srv`'s /secure and cuts till it completes: the server never gets it, and
+// it fails in the TLS handshake.
+fn refused_handshake(r: mut Runner, srv: mut Server, what: str) {
+    let op = r.ops.len()
+    r.live(Act.Http(request("GET", "https://127.0.0.1:{srv.port}/secure", [], [])))
+    let before = r.seen.len()
+    var got = String()
+    for _ in 0..10000 {
+        if let sent = srv.next(1) {
+            panic("{what}: the server got a request: {sent.method} {sent.path}")
+        }
+        r.live(Act.Cut)
+        for i in before..r.seen.len() {
+            if r.seen[i].starts_with("op {op} cb 11: ") {
+                got = r.seen[i].copy()
+            }
+        }
+        if not got.is_empty() {
+            break
+        }
+    }
+    check(got.contains("ok:0b") and got.contains("the TLS handshake failed"), "{what}: the HTTPS request failed in the TLS handshake: {r.seen}")
+}
+
 fn recorded_and_replayed(dir: String) {
     let plugins = path.join(dir.copy(), "plugins")
     var r = Runner { io: AsyncIo.new(plugins.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
@@ -771,25 +796,7 @@ fn recorded_and_replayed(dir: String) {
     // any result is. std.http calls every TLS failure `Tls`, so only that is checked.
     var tls_srv = Server.listen_https(0, stranger)!
     tls_srv.log = false
-    let https_op = r.ops.len()
-    r.live(Act.Http(request("GET", "https://127.0.0.1:{tls_srv.port}/secure", [], [])))
-    let before_https = r.seen.len()
-    var https = String()
-    for _ in 0..10000 {
-        if let sent = tls_srv.next(1) {
-            panic("the untrusted server got a request: {sent.method} {sent.path}")
-        }
-        r.live(Act.Cut)
-        for i in before_https..r.seen.len() {
-            if r.seen[i].starts_with("op {https_op} cb 11: ") {
-                https = r.seen[i].copy()
-            }
-        }
-        if not https.is_empty() {
-            break
-        }
-    }
-    check(https.contains("ok:0b") and https.contains("the TLS handshake failed"), "the HTTPS request failed in the TLS handshake: {r.seen}")
+    refused_handshake(mut r, mut tls_srv, "the untrusted server")
     tls_srv.shutdown(1000)
 
     // HTTPS to a local server whose certificate is the trusted one: it gets the request, and the
@@ -804,6 +811,13 @@ fn recorded_and_replayed(dir: String) {
     r.until(1, "the HTTPS response")
     let reply = r.seen[r.seen.len() - 1].copy()
     check(reply.starts_with("op {trusted_op} cb 11: ") and reply.contains("status:200") and reply.contains("body:[B;115B,101B,99B,117B,114B,101B]"), "the HTTPS response: {r.seen}")
+
+    // The same server through a driver that wasn't given the roots, as every plugin's is: it
+    // trusts the system's roots only, so the request fails in the handshake. This runner keeps its
+    // own tape, so the replay below doesn't see it.
+    var plain = Runner { io: AsyncIo.new(plugins.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
+    refused_handshake(mut plain, mut trusted_srv, "a driver without the roots")
+    plain.io.stop()
     trusted_srv.shutdown(1000)
     ws_srv.shutdown(1000)
     r.io.stop()
