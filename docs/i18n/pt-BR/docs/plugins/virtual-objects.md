@@ -88,7 +88,7 @@ Só o cliente vê um bloco falso. O servidor continua usando o real para tudo o 
 
 ## Entidades falsas e hologramas {#fake-entities-and-holograms}
 
-Um objeto de entidade falsa é uma entidade de qualquer tipo que possa ser enviado a um cliente, exceto um jogador. Um holograma é uma entidade de exibição de texto que se vira para quem olha para ela, com o texto feito de linhas.
+Um objeto de entidade falsa é uma entidade de qualquer tipo que possa ser enviado a um cliente, exceto um jogador ou um dragão do End. Um holograma é uma entidade de exibição de texto que se vira para quem olha para ela, com o texto feito de linhas.
 
 | Campo | Tipo | O que é |
 | --- | --- | --- |
@@ -105,7 +105,7 @@ Um objeto de entidade falsa é uma entidade de qualquer tipo que possa ser envia
 
 `nbt` pode dar `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` e `TicksFrozen` para qualquer tipo. Uma entidade de exibição de bloco, item ou texto também pode dar os campos de exibição (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`) e os próprios: `block_state`; `item` e `item_display`; ou `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` e `alignment`. Uma interação pode dar `width`, `height` e `response`. Um valor é lido como o próprio carregamento da entidade o lê, então um que ele não consegue ler fica no padrão. O texto de um holograma vem das `lines`, não de `nbt`.
 
-Uma atualização pode trazer qualquer um desses campos e mantém o resto. Os valores em `nbt` são somados aos dados antes. Um `type` novo pega o alcance desse tipo, a menos que `range` seja dado, e mantém só os valores de `nbt` que qualquer tipo pode ter. Cada jogador vê no máximo 4096 entidades falsas somando os objetos de todos os plugins.
+Uma atualização pode trazer qualquer um desses campos e mantém o resto. Os valores em `nbt` são somados aos dados antes. Um `type` novo pega o alcance desse tipo, a menos que `range` seja dado, e mantém só os valores de `nbt` que qualquer tipo pode ter. Cada jogador vê no máximo 4096 entidades falsas somando os objetos de todos os plugins. Os campos de um objeto, com suas linhas e os valores de `nbt` de todas as atualizações, ocupam no máximo 256 KiB, e contam para os 1048576 blocos falsos de uma invocação como um, mais um a cada 16 bytes.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}

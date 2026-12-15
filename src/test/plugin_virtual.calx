@@ -30,19 +30,22 @@ import protocol.state.{Bound, State}
 import protocol.wire.{DecodeError, Reader, Writer}
 import server.handoff.{Received, from_blob}
 import server.i18n.{Locale}
+import server.log.{Entry}
 import server.restart.{plugins_carried}
 import std.crypto.{RsaKey}
 import std.env.{os, variable}
-import std.fs.{copy_dir_all, current_dir, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.fs.{copy_dir_all, current_dir, glob, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.net.{Net}
 import std.palette.{BitStorage}
-import std.path.{join}
+import std.path.{file_name, join}
 import std.pool.{set_workers}
 import std.process.{Command, current_exe}
 import std.time.{Instant}
+import storage.region.{RegionFile}
 import test.support.hostile.{Client, Rig, answer, chunks_received, load_vanilla_data, open_server, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes}
 import world.biome_palette.{BIOME_ENTRIES}
+import world.pos.{ChunkPos}
 
 const ID: str = "mirage"
 const MIN_Y: i32 = -64
@@ -718,7 +721,7 @@ fn exercise(dir: String, runtime: String) {
     let steve = joined(mut rig, "Steve")
     let alex = joined(mut rig, "Alex")
     _ = shows(mut rig, steve, alex)
-    fakes(mut rig, steve, alex)
+    fakes(mut rig, steve, alex, join(dir.copy(), "world-{runtime}-{workers}"))
     chunks(mut rig, steve, alex)
     floating(mut rig, steve, alex)
     goings(mut rig)
@@ -783,6 +786,14 @@ fn resumed(dir: String, runtime: String, reconfigured: bool) {
     check(handed.players.len() == 1, "the old server handed {handed.players.len()} players")
     let (conn, socket) = rig.net.pair()!
     handed.players[0].socket = socket
+    // The old server handed over the ID Steve's client knows its fake zombie by, and would have
+    // the ghost's, had it spawned it.
+    let zombie_line = read_text(join(dir.copy(), "restart.zombie"))! ?? panic("no zombie from the old server")
+    let zombie_parts = zombie_line.split(" ")
+    let zombie_h = zombie_parts[0].copy()
+    let zombie = i32.parse(zombie_parts[1].copy()) ?? panic("bad zombie ID: {zombie_line}")
+    check(handed.players[0].entities.contains(zombie), "the old server didn't hand over the fake zombie's ID: {handed.players[0].entities}")
+    handed.players[0].entities.push(ghost_eid)
     rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, name: String("Steve") })
     rig.clients[0].play_bytes = some([])
     rig.server.continue_counts(handed)
@@ -797,11 +808,7 @@ fn resumed(dir: String, runtime: String, reconfigured: bool) {
     check(rig.server.adopt_handed(rig.net, handed.players, changed, rig.now) == 1, "Steve wasn't taken over")
     rig.server.settle_carried_plugins()
     rig.settle()
-    let kept = read_text(join(dir.copy(), "restart.handle"))! ?? panic("no handle from the old server")
-    let zombie_line = read_text(join(dir, "restart.zombie"))! ?? panic("no zombie from the old server")
-    let zombie_parts = zombie_line.split(" ")
-    let zombie_h = zombie_parts[0].copy()
-    let zombie = i32.parse(zombie_parts[1].copy()) ?? panic("bad zombie ID: {zombie_line}")
+    let kept = read_text(join(dir, "restart.handle"))! ?? panic("no handle from the old server")
     let pair: List<i32> = [zombie, ghost_eid]
     // The world the old server saved has the real blocks.
     let saved = answer(mut rig, String("execute if block 3 -60 3 minecraft:air"))
@@ -827,7 +834,8 @@ fn resumed(dir: String, runtime: String, reconfigured: bool) {
         check(not sent.contains("level_chunk_with_light"), "Steve, kept in play, was sent chunks again: {sent}")
         check(state_at(rig, 0, 7, -60, 3) == some(0u32), "the unloaded plugin's block wasn't sent as it really is: {sent}")
         check(state_at(rig, 0, 3, -60, 3) == none and state_at(rig, 0, 5, -60, 3) == none, "the carried blocks were sent again: {sent}")
-        // Its client shows both still: both are removed, and the carried one spawned again.
+        // Its client shows both still: both are removed by the IDs handed over, and the carried
+        // one spawned again.
         let got = spawned_or_gone(told(rig, 0, 0, pair.copy()))
         check(got == ["remove {zombie}", "remove {ghost_eid}", "add {zombie}"], "Steve, kept in play, was told of the fake zombies: {got}")
     }
@@ -1008,7 +1016,7 @@ fn summoned(rig: mut Rig, at: usize, line: str) -> Spawn {
 // those they're shown to and in range, moved, renamed, retyped, hidden and destroyed as packets
 // to those clients alone; taking no ID from the server's entities; their clicks ignored; and a
 // real entity sent with a fake one's ID moving the fake one to an ID of its own.
-fn fakes(rig: mut Rig, steve: usize, alex: usize) {
+fn fakes(rig: mut Rig, steve: usize, alex: usize, world: String) {
     moved_to(mut rig, steve, 0.5, -60.0, 0.5)
     moved_to(mut rig, alex, 0.5, -60.0, 0.5)
     // No mob to hurt either player, or to lay an egg that takes an ID in test (a); and the
@@ -1089,10 +1097,89 @@ fn fakes(rig: mut Rig, steve: usize, alex: usize) {
     check(told(rig, steve, h0.0, [zombie]) == ["remove {zombie}"], "hiding the fake entity didn't remove it")
     done(mut rig, steve, "mirage:vdestroy {holo_h}")
     check(told(rig, steve, h0.0, [holo, MOVED_FIRST]) == ["remove {MOVED_FIRST}"] and told(rig, alex, h0.1, [holo, MOVED_FIRST]) == ["remove {holo}"], "destroying the hologram didn't remove it from both")
+    // The other order: the real entity has the hologram's ID on Steve's client still, and the
+    // next fake entity made is given that ID back, so Steve's client is sent it with a moved one,
+    // and Alex's, which no real entity took the ID on, with its own.
+    let g0 = (mark(rig, steve), mark(rig, alex))
+    let next_h = made(mut rig, steve, "mirage:vfake pig 1 -60 1")
+    done(mut rig, steve, "mirage:vshow {next_h}")
+    done(mut rig, alex, "mirage:vshow {next_h}")
+    let after_clash: List<i32> = [holo, MOVED_FIRST + 1]
+    check(spawned_or_gone(told(rig, alex, g0.1, after_clash.copy())) == ["add {holo}"], "the next fake entity wasn't given the hologram's ID back: {told(rig, alex, g0.1, after_clash.copy())}")
+    check(spawned_or_gone(told(rig, steve, g0.0, after_clash.copy())) == ["add {MOVED_FIRST + 1}"], "a fake entity was spawned with the ID a real one has: {told(rig, steve, g0.0, after_clash)}")
+    done(mut rig, steve, "mirage:vdestroy {next_h}")
     done(mut rig, steve, "mirage:vdestroy {zombie_h}")
     // The server's world never had them.
     for kind in ["minecraft:text_display", "minecraft:zombie"] {
         let found = answer(mut rig, "execute if entity @e[type={kind}]")
         check(not found.contains("passed"), "the server's world has a {kind}: {found}")
     }
+    // Nor its save: with ticks frozen so real entities hold still, every entity chunk saved before
+    // fake entities are made, shown, moved and destroyed holds the same data after. A control
+    // save between shows the data is steady without them. A region file itself isn't the same
+    // bytes from one save to the next even with nothing changed, as each save writes its chunks
+    // again, so the decoded chunks are compared.
+    rig.console(String("kill @e[type=!minecraft:player]"))
+    rig.tick_n(40)
+    rig.console(String("tick freeze"))
+    rig.tick()
+    let (names, before) = saved_entities(mut rig, world.copy())
+    check(not names.is_empty(), "no entity chunk was saved")
+    let (names_ctl, ctl) = saved_entities(mut rig, world.copy())
+    check(names_ctl == names and unequal(names, before, ctl).is_empty(), "a control save differs: {unequal(names, before, ctl)}")
+    let pig_h = made(mut rig, steve, "mirage:vfake pig 1 -60 1")
+    done(mut rig, steve, "mirage:vshow {pig_h}")
+    let sign_h = made(mut rig, alex, "mirage:vholo 1 -58 1")
+    done(mut rig, alex, "mirage:vshow {sign_h}")
+    done(mut rig, steve, "mirage:vplace {pig_h} 2 -60 2")
+    rig.tick_n(20)
+    done(mut rig, steve, "mirage:vdestroy {pig_h}")
+    done(mut rig, alex, "mirage:vdestroy {sign_h}")
+    let (names_after, after) = saved_entities(mut rig, world)
+    check(names_after == names, "the saved entity chunks moved with only fake entities about: {names} then {names_after}")
+    check(unequal(names, before, after).is_empty(), "the saved entity chunks changed with only fake entities about: {unequal(names, before, after)}")
+    rig.console(String("tick unfreeze"))
+    rig.tick()
+}
+
+// The chunks whose data differs between two saves of the same chunks.
+fn unequal(names: List<String>, before: List<List<u8>>, after: List<List<u8>>) -> List<String> {
+    var out = List<String>()
+    for i in 0usize..names.len() {
+        if before[i] != after[i] {
+            out.push("{names[i]} {before[i].len()} then {after[i].len()} bytes")
+        }
+    }
+    return out
+}
+
+// The overworld's entity chunks once it's saved: where each is, its region file and its place in
+// it, in order, and its data.
+fn saved_entities(rig: mut Rig, world: String) -> (List<String>, List<List<u8>>) {
+    rig.console(String("save-all flush"))
+    rig.tick_n(3)
+    rig.settle()
+    let folder = join(world, "dim0/entities")
+    var files = glob(join(folder.copy(), "*.mca"))!
+    files.sort()
+    var places = List<String>()
+    var datas = List<List<u8>>()
+    var lines = List<Entry>()
+    for f in files {
+        let base = file_name(f.copy()) ?? String()
+        let parts = base.split(".")
+        let rx = i32.parse(parts[1].copy()) ?? panic("not a region file: {base}")
+        let rz = i32.parse(parts[2].copy()) ?? panic("not a region file: {base}")
+        var region = RegionFile.open(f.copy(), folder.copy(), mut lines)!
+        for i in 0i32..1024i32 {
+            let pos = ChunkPos { x: rx * 32 + i % 32, z: rz * 32 + i / 32 }
+            if not region.has_chunk(pos) { continue }
+            if let data = region.read(pos, mut lines)! {
+                places.push("{base} {i}")
+                datas.push(data)
+            }
+        }
+        region.close()!
+    }
+    return (places, datas)
 }

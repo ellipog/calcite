@@ -88,7 +88,7 @@ Only the client sees a fake block. The server goes on using the real one for eve
 
 ## Fake entities and holograms
 
-A fake entity object is one entity of any type a client can be sent, except a player. A hologram is a text display that faces whoever looks at it, its text made from lines.
+A fake entity object is one entity of any type a client can be sent, except a player or an ender dragon. A hologram is a text display that faces whoever looks at it, its text made from lines.
 
 | Field | Type | Is |
 | --- | --- | --- |
@@ -105,7 +105,7 @@ A fake entity object is one entity of any type a client can be sent, except a pl
 
 `nbt` may give `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` and `TicksFrozen` for any type. A block, item or text display may also give its display fields (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`), and its own: `block_state`; `item` and `item_display`; or `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` and `alignment`. An interaction may give `width`, `height` and `response`. A value is read as the entity's own load reads it, so one it can't read is left at its default. A hologram's text comes from its `lines`, not `nbt`.
 
-An update may give any of these fields and keeps the rest. Values in `nbt` are added to those given before. A new `type` takes that type's range unless `range` is given, and keeps only the `nbt` values any type may have. Each player sees at most 4096 fake entities across every plugin's objects.
+An update may give any of these fields and keeps the rest. Values in `nbt` are added to those given before. A new `type` takes that type's range unless `range` is given, and keeps only the `nbt` values any type may have. Each player sees at most 4096 fake entities across every plugin's objects. An object's fields, with its lines and every update's `nbt` values, take at most 256 KiB, and count toward an invocation's 1048576 fake blocks as one, and one more for each 16 bytes.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}

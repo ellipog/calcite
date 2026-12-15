@@ -6623,6 +6623,9 @@ impl Network {
                         }
                     }
                 }
+                // And the plugins' fake entities, by the IDs its client knows them by, moved ones
+                // too, which the new process can't know (CAL-2075).
+                for wire in con.fake_entities.spawned_wires() { entities.push(wire) }
                 let override_code = match self.player_locales.get(profile.id.to_string()) {
                     some(l) => String(l.code()),
                     none => String(),
@@ -126082,15 +126085,21 @@ impl Network {
         }
         // The plugins' fake entities (CAL-2075): a real entity sent with the ID a fake one's
         // spawned with has the fake one removed first, to be spawned again with a moved ID, and
-        // a client that lets its world go has none spawned.
-        if not con.fake_entities.is_empty() and con.outbound == State.Play {
+        // holds the ID till it's removed, so none is spawned with it; and a client that lets its
+        // world go has none spawned.
+        if (not con.fake_entities.is_empty() or con.fake_entities.any_taken()) and con.outbound == State.Play {
             let pid = leading_varint(packet)
             if pid == ClientboundAddEntity.id(State.Play) {
                 let wire = second_varint(packet)
-                if is_fake_id(wire) and con.fake_entities.spawned_as(wire) {
-                    self.send(mut con, ClientboundRemoveEntities { entity_ids: [wire] }, State.Play)
-                    _ = con.fake_entities.move_off(wire)
+                if is_fake_id(wire) and con.fake_entities.spawning != some(wire) {
+                    if con.fake_entities.spawned_as(wire) {
+                        self.send(mut con, ClientboundRemoveEntities { entity_ids: [wire] }, State.Play)
+                        _ = con.fake_entities.move_off(wire)
+                    }
+                    con.fake_entities.take(wire)
                 }
+            } else if pid == ClientboundRemoveEntities.id(State.Play) {
+                if con.fake_entities.any_taken() { con.fake_entities.removed(removed_entity_ids(packet)) }
             } else if pid == ClientboundRespawn.id(State.Play) or pid == ClientboundStartConfiguration.id(State.Play) {
                 con.fake_entities.forget_all()
             }
@@ -126215,16 +126224,15 @@ impl Network {
     // What `con`, a player a hot restart carried, was shown of the plugins' fake blocks as the old
     // process let go: each object still kept laid over what it's sent from now, which its client
     // shows already; and, where `resend`, as its client keeps its chunks, the blocks of objects
-    // whose plugins didn't load again sent as they really are. Its fake entities are removed
-    // where its client keeps them, and those still kept spawned again as they're in range
-    // (CAL-2075), as which it was shown, and as which IDs, the new process can't know.
+    // whose plugins didn't load again sent as they really are. Its fake entities are spawned
+    // again as they're in range (CAL-2075), as which it was shown the new process can't know:
+    // the old one handed over the IDs its client knows them by, which are removed with its real
+    // entities', and those its pool held, whose removal may not have reached it, are removed here.
     fn adopt_fakes(mut self, con: mut Connection, resend: bool) {
         let profile = con.profile.copy() else return
         let (kept, stale, held) = if let d = self.driver { d.host.carried_virtuals(profile.id) } else { return }
-        var removed = held
         for (id, spec) in kept {
-            if let e = spec.entity {
-                removed.push(e.eid)
+            if spec.entity != none {
                 let shown = self.fake_entity_shown(spec) else continue
                 con.fake_entities.put(id, shown)
                 self.fake_entities_shown = true
@@ -126235,12 +126243,11 @@ impl Network {
         if not resend { return }
         var touched = List<FakeSpot>()
         for spec in stale {
-            if let e = spec.entity { removed.push(e.eid) }
             let d = self.world_index(spec.world) else continue
             for b in spec.blocks { touched.push(FakeSpot { dim: d, x: b.x, y: b.y, z: b.z }) }
         }
-        if not removed.is_empty() {
-            self.send(mut con, ClientboundRemoveEntities { entity_ids: removed }, State.Play)
+        if not held.is_empty() {
+            self.send(mut con, ClientboundRemoveEntities { entity_ids: held }, State.Play)
         }
         if not touched.is_empty() { self.resend_touched(mut con, touched) }
     }
@@ -126296,7 +126303,7 @@ impl Network {
         p.data.set_flag(SHARED_FLAGS, INVISIBLE_FLAG, e.invisible)
         p.data.set(POSE_ID, Value.Number(e.pose))
         p.data.clear_dirty()
-        return some(ShownEntity { dim: self.world_index(spec.world), x: e.x, y: e.y, z: e.z, yaw: e.yaw, pitch: e.pitch, type_id: self.entity_type_of(e.type_name), spawn_data: e.data, range: e.range, eid: e.eid, wire: e.eid, data: p.data.copy(), display: p.display() })
+        return some(ShownEntity { dim: self.world_index(spec.world), x: e.x, y: e.y, z: e.z, yaw: e.yaw, pitch: e.pitch, type_id: e.type_id, spawn_data: e.data, range: e.range, eid: e.eid, wire: e.eid, data: p.data.copy(), display: p.display() })
     }
 
     // Shows object `id`'s fake entity, `spec`'s, to `viewers`, or, where `shown_only`, what it
@@ -126379,9 +126386,13 @@ impl Network {
             let (cx, cz) = s.chunk()
             let near = s.in_range(d, con.player.x, con.player.z, con.player.view) and con.player.sender.has(ChunkPos { x: cx, z: cz })
             if near and not s.spawned {
-                self.send(mut con, ClientboundAddEntity { entity_id: s.wire, body: s.add_body() }, State.Play)
-                if let items = s.data.pack_non_default() {
-                    self.send(mut con, ClientboundSetEntityData { entity_id: s.wire, items: items }, State.Play)
+                // With a moved ID where a real entity has its own.
+                let t = con.fake_entities.to_spawn(id) else continue
+                con.fake_entities.spawning = some(t.wire)
+                self.send(mut con, ClientboundAddEntity { entity_id: t.wire, body: t.add_body() }, State.Play)
+                con.fake_entities.spawning = none
+                if let items = t.data.pack_non_default() {
+                    self.send(mut con, ClientboundSetEntityData { entity_id: t.wire, items: items }, State.Play)
                 }
                 con.fake_entities.set_spawned(id, true)
             } else if not near and s.spawned {
@@ -133928,7 +133939,27 @@ fn faked_packet(con: Connection, pid: i32) -> bool {
     if not con.fakes.is_empty() and overlaid(pid) { return true }
     // What `send_bytes` checks against the plugins' fake entities (CAL-2075).
     let play = State.Play
-    return not con.fake_entities.is_empty() and (pid == ClientboundAddEntity.id(play) or pid == ClientboundRespawn.id(play) or pid == ClientboundStartConfiguration.id(play))
+    let shows = not con.fake_entities.is_empty() or con.fake_entities.any_taken()
+    return shows and (pid == ClientboundAddEntity.id(play) or pid == ClientboundRemoveEntities.id(play) or pid == ClientboundRespawn.id(play) or pid == ClientboundStartConfiguration.id(play))
+}
+
+// The entity IDs a `ClientboundRemoveEntities` packet, with its ID first, removes, as many as
+// read.
+fn removed_entity_ids(packet: List<u8>) -> List<i32> {
+    var r = Reader.new(packet.copy())
+    var out = List<i32>()
+    if let err(_) = r.varint() { return out }
+    let n = match r.varint() {
+        ok(v) => v,
+        err(_) => return out,
+    }
+    for _ in 0i32..n {
+        match r.varint() {
+            ok(id) => out.push(id),
+            err(_) => return out,
+        }
+    }
+    return out
 }
 
 // Whether `con` is the connection of one of `viewers`.

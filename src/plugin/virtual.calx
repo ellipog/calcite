@@ -36,6 +36,9 @@ pub const MAX_STAGED: usize = 16384
 pub const MAX_STAGED_BLOCKS: usize = 1048576
 /// The most fake entities and holograms one player may be shown at once, each object's counted.
 pub const MAX_SEEN_ENTITIES: usize = 4096
+/// How many bytes of a fake entity's count as one fake block toward `MAX_STAGED_BLOCKS`, about
+/// what a fake block takes.
+pub const BLOCK_BYTES: usize = 16
 
 /// The fake entities' network IDs: the pool's, from `FAKE_FIRST` up to `FAKE_LAST`, then the
 /// `MOVED_*` ones a connection gives a fake entity whose ID a real entity's came to share. All
@@ -123,6 +126,8 @@ pub struct FakeEntity {
     pub nbt: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
     /// Its network ID, 0 till its create is kept.
     pub eid: i32 = 0
+    /// How many bytes it takes as a hot restart carries it, at most `MAX_SPEC`.
+    pub bytes: usize = 0
 }
 
 /// A block shown in place of the real one, with its state's ID as `block_get` gives it.
@@ -151,10 +156,15 @@ impl Spec {
         return if self.entity == none { 0usize } else { 1usize }
     }
 
-    // What it counts toward `MAX_STAGED_BLOCKS` each time it's sent: its blocks, or 1 for an
-    // entity.
+    // What it counts toward `MAX_STAGED_BLOCKS` each time it's sent: its blocks, and for an
+    // entity 1 and a block's worth for each `BLOCK_BYTES` of its own.
     fn weight(self) -> usize {
-        return self.blocks.len() + self.entities_shown()
+        return self.blocks.len() + self.entity_weight()
+    }
+
+    fn entity_weight(self) -> usize {
+        let e = self.entity else return 0
+        return 1 + e.bytes / BLOCK_BYTES
     }
 }
 
@@ -273,10 +283,11 @@ pub fn read_spec(kind: u32, bytes: List<u8>, states: u32, before: Spec?) -> Spec
 /// The entity type `name`, with or without `minecraft:`, as a fake entity may be one: its name
 /// with the namespace, its ID in the built-in registry and its tracking range in blocks. None
 /// for another namespace, a type the server hasn't, a player, whose client needs a tab list
-/// entry first, and a type no client is ever sent, as a marker.
+/// entry first, an ender dragon, whose client numbers its parts with the IDs after its own, which
+/// are other fake entities', and a type no client is ever sent, as a marker.
 pub fn fake_entity_type(name: String) -> (String, i32, i32)? {
     let short = name.trim_prefix("minecraft:")
-    if short.contains(":") or short == "player" { return none }
+    if short.contains(":") or short == "player" or short == "ender_dragon" { return none }
     let names = builtin_names()
     for r in 0..names.len() {
         if names[r] != "entity_type" { continue }
@@ -472,6 +483,12 @@ fn read_entity_spec(kind: u32, m: LinkedMap<String, Tag>, before: Spec?, carried
             _ => fail STATUS_BAD_ARGUMENT,
         }
     }
+    // What it takes as a hot restart carries it is what a spec may take at most, as a
+    // hologram's lines and an update's values added to those before take more than given.
+    var stored = List<u8>()
+    encode_any(entity_tag(e), mut stored)
+    if stored.len() > MAX_SPEC { fail STATUS_BAD_ARGUMENT }
+    e.bytes = stored.len()
     spec.entity = some(e)
     return spec
 }
@@ -682,6 +699,13 @@ impl VirtualTable {
         if draft.gone.contains(id) { fail STATUS_STALE_HANDLE }
     }
 
+    // What object `id` counts toward `MAX_STAGED_BLOCKS` as `draft` sees it, each time it's sent.
+    fn weight_of(self, draft: Draft, id: u64) -> usize {
+        if let s = draft.specs.find(id) { return s.weight() }
+        if let o = self.live.find(id) { return o.spec.weight() }
+        return 0
+    }
+
     // How many fake blocks, and fake entities, object `id` shows as `draft` sees it.
     fn shown_of(self, draft: Draft, id: u64) -> (usize, usize) {
         if let s = draft.specs.find(id) { return (s.blocks_shown(), s.entities_shown()) }
@@ -754,9 +778,9 @@ impl VirtualTable {
         for who in viewers {
             if self.over(draft, who, blocks, entities) { fail STATUS_DENIED }
         }
-        // Its blocks, and for each viewer the blocks it showed and those it shows now, or 1 for
-        // its entity.
-        let entity: usize = if old_entities + spec.entities_shown() > 0 { 1 } else { 0 }
+        // Its blocks, and for each viewer the blocks it showed and those it shows now, or its
+        // entity, which it sends again or removes.
+        let entity: usize = if spec.entities_shown() > 0 { spec.entity_weight() } else if old_entities > 0 { 1 } else { 0 }
         try draft.room(spec.weight() + viewers.len() * (old_blocks + spec.blocks_shown() + entity))
         for who in viewers { draft.more_seen(who, blocks, entities) }
         draft.specs.insert(id, spec.copy())
@@ -773,7 +797,9 @@ impl VirtualTable {
         let n = i64.wrap(blocks)
         let m = i64.wrap(entities)
         if shown and self.over(draft, who, n, m) { fail STATUS_DENIED }
-        try draft.room(blocks + entities)
+        // Showing sends what it shows; hiding only removes it.
+        let weight = if shown { self.weight_of(draft, id) } else { blocks + entities }
+        try draft.room(weight)
         if shown {
             viewers.push(who)
             draft.more_seen(who, n, m)

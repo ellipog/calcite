@@ -11,7 +11,7 @@ module test.virtual_objects
 import java.uuid.{Uuid}
 import nbt.tag.{Tag as WireTag}
 import plugin.abi_v1.{AbiHandle, HANDLE_ENTITY, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM}
-import plugin.virtual.{Draft, FAKE_FIRST, FAKE_LAST, FakeBlock, FakeEntity, Live, MAX_BLOCKS, MAX_OBJECTS, MAX_SEEN, MAX_SEEN_ENTITIES, MAX_STAGED, MAX_STAGED_BLOCKS, MOVED_FIRST, MOVED_LAST, Spec, Staged, VirtualOp, VirtualTable, is_fake_id, object_handle, object_id, read_carried_entity_spec, read_spec, write_entity_spec}
+import plugin.virtual.{Draft, FAKE_FIRST, FAKE_LAST, FakeBlock, FakeEntity, Live, MAX_BLOCKS, MAX_OBJECTS, MAX_SEEN, MAX_SEEN_ENTITIES, MAX_SPEC, MAX_STAGED, MAX_STAGED_BLOCKS, MOVED_FIRST, MOVED_LAST, Spec, Staged, VirtualOp, VirtualTable, is_fake_id, object_handle, object_id, read_carried_entity_spec, read_spec, write_entity_spec}
 import protocol.play.{BlockEntityInfo, ChunkData, ClientboundAddTransientBlock, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundLevelChunkWithLight, ClientboundSectionBlocksUpdate, ClientboundSetTime, Heightmap, LightData, LightLayer}
 import protocol.state.{State}
 import protocol.wire.{DecodeError, Reader, Writer}
@@ -646,6 +646,7 @@ fn entity_specs() {
         "\{type:\"zombie\",pos:[0.0d,0.0d,0.0d]\}",
         "\{world:\"overworld\",type:\"zombie\"\}",
         "\{world:\"overworld\",type:\"player\",pos:[0.0d,0.0d,0.0d]\}",
+        "\{world:\"overworld\",type:\"ender_dragon\",pos:[0.0d,0.0d,0.0d]\}",
         "\{world:\"overworld\",type:\"marker\",pos:[0.0d,0.0d,0.0d]\}",
         "\{world:\"overworld\",type:\"calcite:ghost\",pos:[0.0d,0.0d,0.0d]\}",
         "\{world:\"overworld\",type:\"unicorn\",pos:[0.0d,0.0d,0.0d]\}",
@@ -699,6 +700,53 @@ fn entity_specs() {
     write_entity_spec(mut unnumbered, made(VIRTUAL_KIND_HOLOGRAM, "\{world:\"the_nether\",pos:[0.0d,70.0d,0.0d],lines:[\"one\"]\}"))
     var r2 = Reader.new(unnumbered.into_bytes())
     check(match read_carried_entity_spec(mut r2) { ok(_) => false, err(_) => true }, "a carried fake entity without an ID from the pool read")
+    // What a hot restart carries is what a spec may take at most, as a hologram's lines and an
+    // update's values added to those before take more than given.
+    let given = spec_bytes(hologram_of(256, 1020))
+    check(given.len() <= MAX_SPEC and status(VIRTUAL_KIND_HOLOGRAM, given, 100) == STATUS_BAD_ARGUMENT, "a hologram whose lines take more than a spec may as carried was made")
+    var big = read_spec(VIRTUAL_KIND_HOLOGRAM, spec_bytes(hologram_of(200, 1020)), 100, none)!
+    if let e = mut big.entity { e.eid = FAKE_FIRST }
+    let stored = entity_of(big).bytes
+    check(stored > 200 * 1020 and stored <= MAX_SPEC, "a hologram's carried size is {stored}")
+    var bw = Writer.new()
+    write_entity_spec(mut bw, big)
+    var br = Reader.new(bw.into_bytes())
+    check(read_carried_entity_spec(mut br)! == big, "a hologram near the most a spec takes doesn't read back")
+    let long_text = read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes("\{world:\"overworld\",type:\"text_display\",pos:[0.0d,0.0d,0.0d],nbt:\{text:{component(4)}\}\}"), 100, none)!
+    let renamed = spec_bytes("\{nbt:\{CustomName:{component(2)}\}\}")
+    check(match read_spec(VIRTUAL_KIND_FAKE_ENTITY, renamed, 100, some(long_text)) { ok(_) => false, err(s) => s == STATUS_BAD_ARGUMENT }, "an update whose values with those before take more than a spec may was kept")
+}
+
+// A string of `n` letters.
+fn filler(n: usize) -> String {
+    var out = String()
+    for _ in 0..n { out.push_str("a") }
+    return out
+}
+
+// A text component of `parts` parts of 50000 letters each, as one NBT string holds at most 65535
+// bytes.
+fn component(parts: usize) -> String {
+    let part = filler(50000)
+    var out = String("\{text:\"\",extra:[")
+    for i in 0..parts {
+        if i != 0 { out.push_str(",") }
+        out.push_str("\"{part}\"")
+    }
+    out.push_str("]\}")
+    return out
+}
+
+// A hologram spec of `n` lines of `width` letters each.
+fn hologram_of(n: usize, width: usize) -> String {
+    let line = filler(width)
+    var out = String("\{world:\"overworld\",pos:[0.0d,0.0d,0.0d],lines:[")
+    for i in 0..n {
+        if i != 0 { out.push_str(",") }
+        out.push_str("\"{line}\"")
+    }
+    out.push_str("]\}")
+    return out
 }
 
 // Test (b): the fake entities' network IDs. Each create a call keeps takes one from the pool,
@@ -807,6 +855,22 @@ fn entity_caps() {
     check(t.entities_seen_by(Draft {}, steve) == i64.wrap(MAX_SEEN_ENTITIES - 1) and t.seen_by(Draft {}, steve) == 10, "hiding and destroying fake entities are miscounted")
     t.left(steve)
     check(t.entities_seen_by(Draft {}, steve) == 0, "a player who left is still counted")
+    // A call's room counts a fake entity's bytes, as it does fake blocks: a block's worth for
+    // each 16, so one call can't stage gigabytes of them.
+    let heavy = read_spec(VIRTUAL_KIND_FAKE_ENTITY, spec_bytes("\{world:\"overworld\",type:\"text_display\",pos:[0.0d,0.0d,0.0d],nbt:\{text:{component(4)}\}\}"), 100, none)!
+    var h = VirtualTable {}
+    var hd = Draft {}
+    var staged: usize = 0
+    while staged < 100 {
+        match h.stage_create("h", mut hd, VIRTUAL_KIND_FAKE_ENTITY, heavy.copy()) {
+            ok(_) => staged += 1,
+            err(s) => {
+                check(s == STATUS_DENIED, "a heavy create past a call's room failed with {s}")
+                break
+            },
+        }
+    }
+    check(staged > 1 and staged < 100 and staged * (1 + entity_of(heavy).bytes / 16) <= MAX_STAGED_BLOCKS + 1 + entity_of(heavy).bytes / 16, "a call staged {staged} creates of 200 KB fake entities")
 }
 
 fn shown_zombie(eid: i32, x: f64, z: f64) -> ShownEntity {
@@ -850,6 +914,24 @@ fn entity_view() {
     check(not v.spawned_as(MOVED_FIRST + 1) and not v.spawned_as(FAKE_FIRST + 1) and v.has(1) and v.has(2), "a respawn left fake entities spawned")
     v.set_spawned(1, true)
     check(v.remove(1) == some(MOVED_FIRST + 1) and v.remove(2) == none and v.is_empty(), "removing gave the wrong IDs")
+    // The other order: one spawned while a real entity has its ID is spawned with a moved one,
+    // and the ID is free again once the real one's removed.
+    var w = FakeEntities {}
+    w.put(3, shown_zombie(FAKE_FIRST + 3, 0.0, 0.0))
+    w.put(4, shown_zombie(FAKE_FIRST + 4, 0.0, 0.0))
+    w.take(FAKE_FIRST + 3)
+    w.take(MOVED_FIRST)
+    let taken = w.to_spawn(3)!
+    check(w.any_taken() and taken.wire == MOVED_FIRST + 1 and taken.eid == FAKE_FIRST + 3, "a fake entity spawned with a real one's ID, or a taken moved one: {taken.wire}")
+    check(w.to_spawn(4)!.wire == FAKE_FIRST + 4, "a fake entity whose ID no real one has was moved")
+    w.set_spawned(3, true)
+    w.set_spawned(4, true)
+    // A hot restart's new process is told the IDs its client knows them by.
+    check(w.spawned_wires() == [MOVED_FIRST + 1, FAKE_FIRST + 4], "the spawned IDs handed over are {w.spawned_wires()}")
+    w.removed([FAKE_FIRST + 3, 77])
+    check(w.any_taken(), "removing one taken ID freed the others")
+    w.forget_all()
+    check(not w.any_taken() and w.spawned_wires().is_empty(), "a respawn left IDs taken or fake entities spawned")
 }
 
 // The pool ID of `plugin`'s fake entity `id`.
