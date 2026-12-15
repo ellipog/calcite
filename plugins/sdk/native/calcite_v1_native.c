@@ -1287,4 +1287,12 @@ int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t 
     return t->event_lookup(t->host, ctx, plugin_ptr, plugin_len, name_ptr, name_len, out);
 }
 
+int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 157u || (size_t)t->struct_size < offsetof(CalciteHostV1, packet_intercept_for) + sizeof(t->packet_intercept_for) || t->packet_intercept_for == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->packet_intercept_for(t->host, ctx, subscription, connection, on);
+}
+
 #endif

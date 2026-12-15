@@ -37,6 +37,7 @@ Un plugin que pide una capacidad que no se le concede se carga igualmente. La co
 | La mayoría de llamadas en un tick: eventos, comandos, tareas | El presupuesto de tick, 10 ms por defecto, compartido por las llamadas del plugin en el tick. Cada llamada recibe lo que le queda al tick. |
 | Una llamada por lo que envió un cliente, como un manejador de `"player_move"` | El presupuesto de tick para cada llamada, con las llamadas de cada cliente limitadas a una parte de otro presupuesto de tick ([avalanchas](events.md#floods)) |
 | Una etapa de generación del mundo | El presupuesto de generación del mundo, 500 ms por defecto, para cada etapa de un chunk |
+| La llamada de un hook de red en bruto por un paquete que envía el servidor | El presupuesto de tick, compartido por las llamadas del plugin por paquetes que envía el servidor en el tick, aparte de sus demás llamadas ([paquetes sin procesar](raw-packets.md#budget)) |
 | La llamada de otro plugin a uno de sus [servicios](services.md#time) | El presupuesto de tick para cada llamada, aparte de sus propias llamadas en el tick, y nunca más de lo que le queda a quien llama menos 1 ms |
 | `on_load` y `on_unload` | 5 s, o 500 ms para un plugin WebAssembly |
 

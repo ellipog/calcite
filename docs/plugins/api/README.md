@@ -158,7 +158,7 @@ A plugin requests capabilities in `plugin.toml`. Those granted on request need n
 | `console` | 12 | no | Run commands as the console. |
 | `net_http` | 13 | no | Make HTTP and HTTPS requests to other hosts. |
 | `sockets` | 14 | no | Open TCP, UDP and WebSocket connections. |
-| `raw_packets` | 15 | no | Read, change, cancel and send raw packets, and change handshakes. |
+| `raw_packets` | 15 | no | Read, change and cancel the raw packets clients send and are sent, send raw packets, and change handshakes. |
 | `auth` | 16 | no | Decide logins as the authentication provider. |
 | `modded_clients` | 17 | no | Register custom payload channels and configuration tasks, send custom payloads, remap registry IDs per connection, and register items with no `base`, which only a modded client shows. |
 | `session_op` | 18 | no | Override online players' operator levels until disconnect. Requires an explicit grant, even for trusted plugins. |
@@ -184,7 +184,7 @@ A `plugin.wasm` that imports one of these `calcite_v1` functions must ask for it
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |
-| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` |
+| `raw_packets` | `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace`, `packet_intercept_for` |
 | `auth` | `auth_complete` |
 | `modded_clients` | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` |
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |

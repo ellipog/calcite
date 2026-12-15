@@ -11,7 +11,7 @@ Raw packets, the handshake, custom payload channels, configuration tasks, regist
 
 ## packet_intercept
 
-Intercepts a packet type. Its packets arrive as `packet` calls in a net context.
+Intercepts a packet type a client sends or is sent. Its packets arrive as `packet` calls in a net context. Returns `unsupported` in login, and `denied` for the packets Calcite keeps to itself.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -46,7 +46,7 @@ Result: `bytes`. The body.
 
 ## packet_replace
 
-Replaces the intercepted packet's body.
+Replaces the intercepted packet's body. For a packet the server sends, returns `denied` where its client answers by places in its lists, and `bad_argument` for a body over 1 MiB.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -64,7 +64,7 @@ Returns 0 on success.
 
 ## packet_cancel
 
-Drops the intercepted packet.
+Drops the intercepted packet. Returns `denied` for the handshake, and for a packet the server sends whose content Calcite keeps for the connection or waits on the client to answer.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -244,5 +244,25 @@ int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t acc
 | `connection` | [`handle:connection`](README.md#handles) | The connection logging in. |
 | `accept` | `bool` | Let them in. |
 | `profile` | `bytes` | An NBT compound: `uuid`, `name` and `properties`, or the refusal's text component under `reason`. |
+
+Returns 0 on success.
+
+## packet_intercept_for
+
+Turns one of the plugin's clientbound interceptions on or off for one connection, or for every connection, those that connect later too, which also clears what was set for single connections. A clientbound interception starts on for every connection. Called while loading, only for every connection, it sets how the interception starts. In a net call it applies to the packets sent after the call returns, and elsewhere from the start of the next tick. Returns `bad_handle` for a subscription that isn't one of the plugin's clientbound interceptions or a key that isn't a connection handle, and `stale_handle` for a connection that has gone.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 157 | 1.0 | global, region, net | `raw_packets` | `raw_packets` | protocol-pinned |
+
+```c
+int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `subscription` | [`handle:subscription`](README.md#handles) | A clientbound interception from `packet_intercept`. |
+| `connection` | `u64` | The connection's handle, or 0 for every connection. |
+| `on` | `bool` | Whether its packets are intercepted. |
 
 Returns 0 on success.

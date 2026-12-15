@@ -14,7 +14,8 @@
 ///   default; a load or unload gets `LOAD_BUDGET_MS`. Milliseconds become fuel at `FUEL_PER_MS`.
 ///   Calls for what a client sent run on `Budget.Client`, or a raw network hook's on
 ///   `Budget.Packet` (CAL-2019), so a client sending as fast as it can never faults a plugin
-///   whose handlers are each quick.
+///   whose handlers are each quick. A raw hook's calls for what the server sends share a budget
+///   of their own in a tick, `Budget.Outbound` (CAL-2072).
 /// - **Faults.** A panic, running out of fuel, going over the clock, or an `on_call` that returns
 ///   a negative status (D25) is a fault. Each of the first three writes
 ///   `crash-reports/plugin-<time>-<id>.txt` in vanilla's crash report's layout.
@@ -103,6 +104,12 @@ pub enum Budget {
     /// for itself. It spends its client's part, so a flood of them skips that client's own calls
     /// on `Client`, but not the budget for clients, so it skips no other client's.
     Packet
+    /// A raw network hook's call for a packet the server sends (CAL-2072): the tick budget, shared
+    /// by its calls for what the server sends in one tick, apart from its other calls, so its tick
+    /// handlers can't use up the time of its hooks. The call that runs past it faults, and one
+    /// that would start after it is skipped, its packet going as it was, so however many packets a
+    /// tick sends, its hooks add at most a tick budget and one call to the tick.
+    Outbound
 }
 
 /// What went wrong in a call.
@@ -489,6 +496,10 @@ pub struct Guard {
     // The tick budget's time spent: what the closed groups of calls were charged, and the open
     // group's wall time (CAL-1967).
     tick_spent_ns: u64 = 0
+    // What its calls on `Budget.Outbound` were charged in this tick, and their own wall time, which
+    // the backstop holds to (CAL-2072).
+    outbound_spent_ns: u64 = 0
+    outbound_wall_ns: u64 = 0
     /// The client the next call on `Budget.Client` or `Budget.Packet` is for: a player's handle,
     /// or an address's key, as the network gives it.
     pub client: u64 = 0
@@ -995,6 +1006,8 @@ impl Guard {
         self.open = false
         self.open_wall = 0
         self.tick_wall_ns = 0
+        self.outbound_spent_ns = 0
+        self.outbound_wall_ns = 0
         self.client_spent_ns = 0
         if self.clients.is_empty() { return }
         let part = self.client_part_ns()
@@ -1096,6 +1109,19 @@ impl Guard {
             }
             return self.tick_spent_ns
         }
+        if budget == Budget.Outbound {
+            // Each call is charged on its own, as a client's is, and the tick's calls add up: one
+            // that can take them past the budget reads the CPU clock, so a fault is judged on a
+            // reading (CAL-2072).
+            self.outbound_wall_ns += ns
+            let limit = u64.wrap(self.budgets.tick_ms) * 1000000
+            let charge = match start {
+                some(s) => if ns < CPU_READ_NS and self.outbound_spent_ns + ns <= limit { ns } else { self.call_clock.charge(s, ns, read: true) },
+                none => ns,
+            }
+            self.outbound_spent_ns += charge
+            return self.outbound_spent_ns
+        }
         let s = start else return ns
         // Only a call whose wall time is past its budget can be over on the CPU clock, and under
         // `CPU_READ_NS` its wall time is near enough what a client's call spends.
@@ -1114,6 +1140,10 @@ impl Guard {
                 let left = i64(self.budgets.tick_ms) * 1000000 - i64.wrap(self.tick_spent_ns)
                 if left <= 0 { 0 } else { (left + 999999) / 1000000 }
             },
+            Budget.Outbound => {
+                let left = i64(self.budgets.tick_ms) * 1000000 - i64.wrap(self.outbound_spent_ns)
+                if left <= 0 { 0 } else { (left + 999999) / 1000000 }
+            },
             Budget.Worldgen => i64(self.budgets.worldgen_ms),
             Budget.Load => i64(LOAD_BUDGET_MS),
             Budget.Service => i64(self.budgets.tick_ms),
@@ -1129,18 +1159,21 @@ impl Guard {
 
     /// The wall time a call on `budget` may take now before it's past the backstop, its own
     /// calls' and the services' they route included: on the tick budget, what the tick's calls
-    /// have left of theirs (CAL-1967).
+    /// have left of theirs (CAL-1967), and on `Budget.Outbound` what its tick's calls have left
+    /// (CAL-2072).
     pub fn backstop_left_ns(self, budget: Budget) -> u64 {
-        if budget != Budget.Tick { return backstop_ns(self.left_ns(budget)) }
+        if budget != Budget.Tick and budget != Budget.Outbound { return backstop_ns(self.left_ns(budget)) }
         let all = backstop_ns(u64.wrap(self.budgets.tick_ms) * 1000000)
-        return if self.tick_wall_ns >= all { 0 } else { all - self.tick_wall_ns }
+        let wall = if budget == Budget.Tick { self.tick_wall_ns } else { self.outbound_wall_ns }
+        return if wall >= all { 0 } else { all - wall }
     }
 
     /// The nanoseconds a call on `budget` may take now.
     pub fn left_ns(self, budget: Budget) -> u64 {
-        if budget == Budget.Tick {
+        if budget == Budget.Tick or budget == Budget.Outbound {
             let total = u64.wrap(self.budgets.tick_ms) * 1000000
-            return if self.tick_spent_ns >= total { 0 } else { total - self.tick_spent_ns }
+            let spent = if budget == Budget.Tick { self.tick_spent_ns } else { self.outbound_spent_ns }
+            return if spent >= total { 0 } else { total - spent }
         }
         return u64.wrap(self.budget_ms(budget)) * 1000000
     }
@@ -1353,9 +1386,9 @@ impl Guard {
         self.busy_ns += ns
         let micros = ns / 1000
         self.busy_micros += micros
-        // Fuel is rounded up to milliseconds. The clock still enforces the exact tick total. A
-        // call on any other budget, `Budget.Client`'s and `Budget.Packet`'s too, is held to its own
-        // time alone.
+        // Fuel is rounded up to milliseconds. The clock still enforces the exact tick total, and
+        // `Budget.Outbound`'s. A call on any other budget, `Budget.Client`'s and `Budget.Packet`'s
+        // too, is held to its own time alone.
         let spent = self.charged_ns(budget, ms, ns, start)
         if budget == Budget.Client or budget == Budget.Packet {
             // A raw hook's call spends only its client's part: a flood of them skips no other
@@ -1366,9 +1399,10 @@ impl Guard {
             let theirs = self.clients.get(self.client) ?? 0
             self.clients.insert(self.client, theirs + (if spent == 0 { 1u64 } else { spent }))
         }
-        let limit = if budget == Budget.Tick { i64(self.budgets.tick_ms) } else { ms }
+        let shared = budget == Budget.Tick or budget == Budget.Outbound
+        let limit = if shared { i64(self.budgets.tick_ms) } else { ms }
         let limit_ns = u64.wrap(limit) * 1000000
-        let wall = if budget == Budget.Tick { self.tick_wall_ns } else { ns }
+        let wall = if budget == Budget.Tick { self.tick_wall_ns } else if budget == Budget.Outbound { self.outbound_wall_ns } else { ns }
         let backstop = backstop_ns(limit_ns)
         let held = wall > backstop
         let over = spent > limit_ns or held
@@ -1388,6 +1422,11 @@ impl Guard {
         if budget == Budget.Tick and verdict == CLOCK_OVER and self.tick_spent_ns < limit_ns {
             self.tick_closed_ns = limit_ns
             self.tick_spent_ns = limit_ns
+        }
+        // So does one over the budget for what the server sends, whose later packets in the tick go
+        // as they are (CAL-2072).
+        if budget == Budget.Outbound and verdict == CLOCK_OVER and self.outbound_spent_ns < limit_ns {
+            self.outbound_spent_ns = limit_ns
         }
         let status = returned ?? 0
         var out = if verdict == CLOCK_OVER {

@@ -5,7 +5,7 @@ module rig.lockstep
 //
 //     calx rig/lockstep.calx [--bots 4] [--seconds 20] [--workers 8] [--sessions 2]
 //                            [--world DIR] [--server EXE] [--swarm EXE]
-//                            [--terrain | --mob-ai]
+//                            [--terrain | --mob-ai | --hooks]
 //
 // The server is Calcite's release build, recording its inputs, in a new world of a fixed seed in
 // build/lockstep/<platform>/, with `chunk-workers` threads generating, reading and lighting chunks
@@ -37,6 +37,12 @@ module rig.lockstep
 // the replay deciding each layer's call as the recording's clock did, so it has to give the same
 // packets and lines, each layer's own among them. None may be disabled, and each has to have been
 // called, which a line it logs at random in about one `act` in 512 shows.
+//
+// --hooks runs one session with a plugin that intercepts packets the server sends, recorded on
+// `--workers` (CAL-2072). The plugin, a source plugin from HOOKS below, turns each head the bots see
+// the other way and logs it, drops some moves, and watches every chunk, so the chunks for a hooked
+// connection leave the workers' fast path for the network's own. The replay calls it again for
+// each packet, and has to send and log the same.
 
 import rig.runner.servers.{players_json}
 import std.cli.{cli}
@@ -165,6 +171,64 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
 }
 "#
 
+// The interceptions plugin's id, which its folder, trust and grant are named by (CAL-2072).
+const HOOKS_ID: str = "lockstep_hooks"
+
+// What the server logs for each head turn the interceptions plugin rewrites.
+const HEARD: str = "[lockstep_hooks] head "
+
+// The interceptions plugin. Of what the server sends in play, it turns each head the other way and
+// logs the entity's ID, drops each move with rotation of an entity whose ID is even, and watches
+// each chunk. Its subscriptions are its first, so their indices are the order it makes them in.
+const HOOKS: str = #"
+import calcite.abi
+
+// Play's clientbound packets in protocol 778.
+const ROTATE_HEAD: u32 = 86
+const MOVE_ENTITY_POS_ROT: u32 = 56
+const LEVEL_CHUNK: u32 = 47
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    if abi.has_feature(ctx, 7) != 1 { return -1 }
+    var s = 0u64
+    if abi.packet_intercept(ctx, 4, 1, ROTATE_HEAD, 1, mut s) != 0 { return -1 }
+    if abi.packet_intercept(ctx, 4, 1, MOVE_ENTITY_POS_ROT, 1, mut s) != 0 { return -1 }
+    return abi.packet_intercept(ctx, 4, 1, LEVEL_CHUNK, 3, mut s)
+}
+
+// The entity ID a packet starts with, a varint.
+fn entity(body: List<u8>) -> u32 {
+    var id = 0u32
+    var shift = 0u32
+    for b in body {
+        id = id | (u32(b & 0x7F) << shift)
+        if (b & 0x80) == 0 or shift >= 28 { break }
+        shift += 7
+    }
+    return id
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = len
+    if kind != 7 { return -1 }
+    var body = List<u8>()
+    if abi.packet_read(ctx, mut body) < 0 or body.is_empty() { return -1 }
+    let index = target & 0xFFFFFFFF
+    if index == 2 { return 0 }
+    let id = entity(body)
+    if index == 0 {
+        let last = body.len() - 1
+        body[last] = body[last] ^ 0x80
+        if abi.packet_replace(ctx, body) != 0 { return -1 }
+        return abi.log(ctx, 2, "head {id}")
+    }
+    if id % 2 == 0 { return abi.packet_cancel(ctx) }
+    return 0
+}
+"#
+
 // How long the server has to say it's ready, and to stop once told to.
 const WAIT_MS: u64 = 300000
 
@@ -174,11 +238,12 @@ const WAIT_MS: u64 = 300000
 const WAIT_FOR_VIEW: i64 = 40
 
 /// The plugins a session loads, those of `ids`, which its server builds with `calx`: the terrain
-/// provider (CAL-1696), or mob AI layers (CAL-1800).
+/// provider (CAL-1696), mob AI layers (CAL-1800), or the interceptions plugin (CAL-2072).
 struct Loaded {
     calx: String
     ids: List<String>
     terrain: bool
+    hooks: bool = false
 }
 
 fn build_dir() -> String {
@@ -240,10 +305,11 @@ fn made(dir: String) {
 }
 
 /// Puts a source plugin of each of `ids` in the world folder's plugins, built from `source`, with
-/// the SDK they build against, granted providers, and makes the bots, `bots` of them, operators, so
-/// the host tells them when it disables one. A provider runs only as a source plugin the server
-/// builds itself, with --safe-only, not as a prebuilt library.
-fn plugin_world(world: String, bots: i64, ids: List<String>, source: str) {
+/// the SDK they build against, granted `capability`, the manifest's lines `extra` after its own,
+/// and makes the bots, `bots` of them, operators, so the host tells them when it disables one. A
+/// provider runs only as a source plugin the server builds itself, with --safe-only, not as a
+/// prebuilt library.
+fn plugin_world(world: String, bots: i64, ids: List<String>, source: str, capability: str = "providers", extra: str = "") {
     let plugins = path.join(world, "plugins")
     let sdk = path.join(root(), "plugins/sdk")
     if let err(e) = copy_dir_all(sdk.copy(), path.join(plugins, "sdk")) {
@@ -253,10 +319,10 @@ fn plugin_world(world: String, bots: i64, ids: List<String>, source: str) {
     for id in ids {
         let folder = path.join(plugins, id)
         made(folder.copy())
-        put(path.join(folder, "plugin.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")
+        put(path.join(folder, "plugin.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"{capability}\"]\n{extra}")
         put(path.join(folder, "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")
         put(path.join(folder, "{id}.calx"), String(source))
-        grants.push_str("[plugins.{id}]\ngrant = [\"providers\"]\n")
+        grants.push_str("[plugins.{id}]\ngrant = [\"{capability}\"]\n")
     }
     put(path.join(plugins, "capabilities.toml"), grants)
     var names = List<String>()
@@ -315,12 +381,17 @@ fn settings(world: String, workers: i64, view: i64, port: i64, loaded: Loaded?) 
     // kick itself against vanilla.
     put(path.join(world, "server.properties"), "online-mode=false\nwhite-list=false\nserver-ip=127.0.0.1\nserver-port={port}\nmax-players=100\nview-distance={view}\nsimulation-distance={view}\nlevel-seed={SEED}\nallow-flight=true\nmotd=Calcite lockstep check\n")
     // Five faults in the session disable the terrain provider however slowly the bots get out to
-    // them. The mob AI layers keep the host's own limit, as none of theirs is meant.
+    // them. The mob AI layers keep the host's own limit, as none of theirs is meant. The
+    // interceptions plugin has the most a tick allows, so a busy machine doesn't fault it out
+    // before the bots have walked.
     var plugin = String()
     if let l = loaded {
         plugin = "compile-source-plugins=true\ntrusted-source-plugins={l.ids.join(",")}\n"
         if l.terrain {
             plugin.push_str("plugin-fault-limit=5\nplugin-fault-window-seconds=3600\n")
+        }
+        if l.hooks {
+            plugin.push_str("plugin-tick-budget-ms=1000\n")
         }
     }
     put(path.join(world, "calcite.properties"), "console-dashboard=off\nrecord-inputs=true\ncrash-guard=false\nheartbeat=false\nchunk-workers={workers}\n{plugin}")
@@ -377,9 +448,10 @@ fn left_lines(lines: List<String>) -> String {
 }
 
 /// Whether a line of the server's is one a session checks for: a player leaving, or joining, the
-/// host disabling a plugin (CAL-1696), or a mob AI layer saying it was called (CAL-1800).
+/// host disabling a plugin (CAL-1696), a mob AI layer saying it was called (CAL-1800), or the
+/// interceptions plugin's head turns, which come as bots see each other (CAL-2072).
 fn checked(line: String) -> bool {
-    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED)
+    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED) or line.contains(HEARD)
 }
 
 /// Keeps a line of the server's, so a failure can show the last of them, and every one a session
@@ -587,6 +659,9 @@ struct Args {
     /// Runs the sessions with mob AI wraps loaded: one handing each call on, one handing it to
     /// vanilla, and three stacked.
     mob_ai: bool = false
+    /// Runs one session on `--workers` with a plugin loaded that rewrites and drops packets the
+    /// server sends.
+    hooks: bool = false
 }
 
 /// Makes the world folder new, holding a copy of the saved world `--world` names, if it names one.
@@ -632,8 +707,8 @@ pub fn main() {
         die("lockstep: there must be at least one session")
     }
     let world = path.join(build_dir(), "world")
-    if args.terrain and args.mob_ai {
-        die("lockstep: --terrain and --mob-ai are two checks; run them one at a time")
+    if (args.terrain and args.mob_ai) or (args.hooks and (args.terrain or args.mob_ai)) {
+        die("lockstep: --terrain, --mob-ai and --hooks are separate checks; run them one at a time")
     }
     if args.terrain {
         let calx = find_calx()
@@ -661,6 +736,14 @@ pub fn main() {
         println("same: mob AI wraps handing each call on, handing it to vanilla, and three stacked replayed as recorded on {args.workers} chunk workers")
         return
     }
+    if args.hooks {
+        fresh(world.copy(), args)
+        let loaded = Loaded { calx: find_calx(), ids: [String(HOOKS_ID)], terrain: false, hooks: true }
+        plugin_world(world.copy(), args.bots, loaded.ids, HOOKS, capability: "raw_packets", extra: "protocol = [778]\n")
+        check(server.copy(), swarm.copy(), world.copy(), args, 1, args.workers, VIEW, ci_role, some(loaded))
+        println("same: packets a plugin rewrote and dropped replayed as recorded on {args.workers} chunk workers")
+        return
+    }
     fresh(world.copy(), args)
     for session in 1..args.sessions + 1 {
         check(server.copy(), swarm.copy(), world.copy(), args, session, args.workers, VIEW + 2 * (session - 1), ci_role, none)
@@ -678,14 +761,17 @@ pub fn main() {
 /// `loaded` has its server build them. A terrain session fails too unless the host disabled the
 /// provider with a bot online, in the recording, and in the replay on its own (CAL-1696). A mob AI
 /// session fails if the host disabled a layer, in either, or a layer never said it was called
-/// (CAL-1800).
+/// (CAL-1800). A hooks session fails unless the interceptions plugin turned a head and was never
+/// disabled, in either (CAL-2072).
 fn check(server: String, swarm: String, world: String, args: Args, session: i64, workers: i64, view: i64, ci_role: bool, loaded: Loaded?) {
     var terrain = false
+    var hooks = false
     var layers = List<String>()
     var calx: String? = none
     if let l = loaded {
         terrain = l.terrain
-        if not l.terrain { layers = l.ids.copy() }
+        hooks = l.hooks
+        if not l.terrain and not l.hooks { layers = l.ids.copy() }
         calx = some(l.calx.copy())
     }
     // A port of its own each session, which its replay listens on too (CAL-1235).
@@ -746,6 +832,23 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
             die("lockstep: session {session}: the mob AI layer {id} never said it handed an act on, so the session may not have called it:\n{last(server_lines, 40)}")
         }
     }
+    // The interceptions plugin heard the bots' heads turn, and kept on to the end, so the replay
+    // has its rewrites and drops to make again.
+    if hooks {
+        var heard = 0
+        for line in server_lines {
+            if line.contains(DISABLED) {
+                die("lockstep: session {session}: the interceptions plugin was disabled:\n{line}\n{last(server_lines, 40)}")
+            }
+            if line.contains(HEARD) {
+                heard += 1
+            }
+        }
+        if heard == 0 {
+            die("lockstep: session {session}: the interceptions plugin turned no head, so it checks too little:\n{last(server_lines, 40)}")
+        }
+        println("session {session}: the interceptions plugin turned {heard} heads")
+    }
     began = unsafe { Instant.now() }
     let (same, tail, replay_disabled) = replay(server, world, log.copy(), ci_role, calx.copy())
     let replayed = unsafe { Instant.now() }.secs_since(began)
@@ -753,7 +856,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         ok(m) => f64.nearest(m.size) / 1048576.0,
         err(e) => die("lockstep: {e}"),
     }
-    let with = if terrain { String(" and the terrain provider") } else if layers.is_empty() { String() } else { " and the mob AI layers {layers.join(", ")}" }
+    let with = if terrain { String(" and the terrain provider") } else if hooks { String(" and the interceptions plugin") } else if layers.is_empty() { String() } else { " and the mob AI layers {layers.join(", ")}" }
     println("session {session}: recorded {path.file_name(log) ?? ""}, {size:.1} MiB, with {workers} chunk workers{with} and {args.bots} bots seeing {view} chunks in {recorded:.0} s")
     println("bots: {bots}")
     println("replayed on one thread in {replayed:.0} s:")
@@ -789,5 +892,8 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
     }
     if not layers.is_empty() and replay_disabled {
         die("lockstep: session {session}'s replay disabled a mob AI layer")
+    }
+    if hooks and replay_disabled {
+        die("lockstep: session {session}'s replay disabled the interceptions plugin")
     }
 }

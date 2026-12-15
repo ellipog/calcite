@@ -63,7 +63,7 @@ import worldgen.generator.{TerrainHook, TerrainProvider, TerrainResult}
 import plugin.native_v1.{table as native_table}
 import plugin.manifest.{Manifest, Version, id_problem}
 import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
-import plugin.net_hooks.{NetActions, NetPlugins}
+import plugin.net_hooks.{NetActions, NetPlugins, OutCall}
 import plugin.source_compiler.{Request, calx_version, compile}
 import nbt.tag.{Accounter, Tag, read_any}
 import plugin.wasm.{EXPORT_ON_CALL, WasmCompiler, WasmConfig, WasmError, WasmInstance, WasmLimits, WasmModule, WasmPlugin, WasmRuntime, WasmStores}
@@ -291,6 +291,14 @@ pub enum Notice {
     /// packet was kept (CAL-2071): its ID and the packet, as `packet_name` names it. Once per
     /// interception.
     Unread(String, String)
+    /// A plugin replaced a packet the server sends with bytes that couldn't go in its place, and
+    /// the packet went as it was (CAL-2072): its ID, the packet, as `out_packet_name` names it,
+    /// and whether the bytes changed an ID the client sends back, or else couldn't have the
+    /// client's own registry IDs put in them. Once per interception.
+    Unsent(String, String, bool)
+    /// A plugin's calls for packets the server sends ran past its budget for them in a tick, and
+    /// the packets after went as they were (CAL-2072): its ID. Once per plugin.
+    Spent(String)
     /// A live reload put a plugin's new version in place (CAL-1734): its ID, the version before,
     /// the version now, its runtime and the microseconds the swap took.
     Reloaded(String, String, String, String, u64)
@@ -2944,10 +2952,12 @@ impl PluginHost {
         // What the clock decides of a call on the tick budget is recorded, and a replay forces it,
         // a `mob_ai` call's too: its own record keeps no fuel, which a replay needs to stop one the
         // clock stopped where the recording's did (CAL-1737). A call for a client is taped the same,
-        // and spends that client's part of the budget for clients, a raw hook's too (CAL-2019).
+        // and spends that client's part of the budget for clients, a raw hook's too (CAL-2019). A
+        // raw hook's call for what the server sends is taped as a tick's is, a skip included, so a
+        // replay sends what the recording did (CAL-2072).
         let for_client = budget == Budget.Client or budget == Budget.Packet
         if for_client { self.plugins[i].guard.client = self.client }
-        let taped = if budget == Budget.Tick or for_client { call_begin(self.bindings.clocks, mut self.plugins[i].guard) } else { none }
+        let taped = if budget == Budget.Tick or budget == Budget.Outbound or for_client { call_begin(self.bindings.clocks, mut self.plugins[i].guard) } else { none }
         var out = self.invoke_call(i, handler, if slot == SLOT_BY_KIND { slot_of(kind, subject) } else { slot }, scope, budget, kind, subject, input)
         call_end(self.bindings.clocks, taped, self.plugins[i].guard)
         // A raw hook's call that leaves its client past its part defers what else that client
@@ -5532,6 +5542,9 @@ pub struct Driver {
     pub handoffs: List<(usize, u64, Location)> = []
     pub disabled_during_dispatch: bool = false
     state: u32 = 0
+    // The packet the server sends that the calls are for, or none for what a client sends
+    // (CAL-2072).
+    out: OutCall? = none
 }
 
 impl NetPlugins for Driver {
@@ -5549,18 +5562,41 @@ impl NetPlugins for Driver {
         }
     }
 
+    fn outbound(mut self, out: OutCall?) {
+        self.out = out
+    }
+
+    fn unsent(mut self, plugin: u32, name: String, echoed: bool) {
+        if usize(plugin) < self.host.plugins.len() {
+            self.host.notices.push(Notice.Unsent(self.host.plugins[usize(plugin)].manifest.id.copy(), name.copy(), echoed))
+        }
+    }
+
+    fn spent(mut self, plugin: u32) {
+        if usize(plugin) < self.host.plugins.len() {
+            self.host.notices.push(Notice.Spent(self.host.plugins[usize(plugin)].manifest.id.copy()))
+        }
+    }
+
     fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
-        self.host.bindings.net = NetCall { connection: connection, state: self.state, kind: kind, target: target }
+        let outbound = self.out != none
+        let (no_cancel, no_replace) = if let o = self.out { (o.no_cancel, o.no_replace) } else { (false, false) }
+        self.host.bindings.net = NetCall { connection: connection, state: self.state, kind: kind, target: target, outbound: outbound, no_cancel: no_cancel, no_replace: no_replace }
         // A net call is for the connection the network set as the host's client, and always
-        // starts: a skipped one would refuse the client or lose what it sent (CAL-2019).
-        let budget = if self.host.client != 0 { Budget.Packet } else { Budget.Tick }
+        // starts: a skipped one would refuse the client or lose what it sent (CAL-2019). One for a
+        // packet the server sends is on the plugin's budget for those, which a skip leaves the
+        // packet as it is on (CAL-2072).
+        let budget = if outbound { Budget.Outbound } else if self.host.client != 0 { Budget.Packet } else { Budget.Tick }
         let out = self.host.call(usize(plugin), String("net"), SCOPE_NET, budget, kind, target, input)
         self.host.bindings.net = NetCall()
         if let fault = out.fault {
             if fault.disabled { self.disabled_during_dispatch = true }
         }
         if out.fault != none or out.status == none or out.code() < 0 {
-            return NetActions { failed: true }
+            // The clock gave a call it ran some time; one it gave none, as the recording's did
+            // replaying, was skipped.
+            let skipped = outbound and out.fault == none and out.status == none and self.enabled(plugin) and self.host.plugins[usize(plugin)].guard.clock().ms <= 0
+            return NetActions { failed: true, skipped: skipped }
         }
         return out.effects.actions
     }

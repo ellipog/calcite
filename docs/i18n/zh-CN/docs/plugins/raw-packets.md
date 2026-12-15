@@ -1,11 +1,11 @@
 ---
 title: 原始数据包和模组客户端
-description: 拦截客户端发送的数据包、自定义负载通道、配置任务，以及为模组客户端重映射注册表。
+description: 拦截客户端发送和接收的数据包、自定义负载通道、配置任务，以及为模组客户端重映射注册表。
 ---
 
 # 原始数据包和模组客户端
 
-这些调用在游戏刻之前和之外作用于客户端的连接：客户端发送的数据包、自定义负载、玩家进入之前运行的配置任务，以及发送给客户端的 ID。客户端模组的服务端移植版用它们检测模组、检查其版本并同步其注册表。原始数据包调用按数据包在某一协议版本中的编号指定数据包，因此使用它们的插件会绑定到该版本。没有任何注册时，网络的行为与原版完全相同。
+这些调用在游戏刻之前和之外作用于客户端的连接：客户端发送的数据包和发送给它的数据包、自定义负载、玩家进入之前运行的配置任务，以及发送给客户端的 ID。客户端模组的服务端移植版用它们检测模组、检查其版本并同步其注册表。原始数据包调用按数据包在某一协议版本中的编号指定数据包，因此使用它们的插件会绑定到该版本。没有任何注册时，网络的行为与原版完全相同。
 
 ## 示例 {#example}
 
@@ -70,13 +70,13 @@ fn announced(data: List<u8>, channel: str) -> bool {
 
 替换、发送、完成的任务和重映射在调用期间收集，在调用返回时应用到连接上。如果调用返回负数状态或出错，这些都不会应用，配置任务对应的客户端会被拒绝。
 
-客户端发送的每个数据包都会触发 net 调用。它使用插件的客户端预算而不是游戏刻预算，只有它自己超出游戏刻预算时才算出错。它的时间计入该客户端在这个游戏刻中可用的时间，一旦该客户端的调用超出这部分，它的其他数据包会按顺序等到之后的游戏刻：见[洪泛](events.md#floods)。
+客户端发送的每个数据包都会触发 net 调用。它使用插件的客户端预算而不是游戏刻预算，只有它自己超出游戏刻预算时才算出错。它的时间计入该客户端在这个游戏刻中可用的时间，一旦该客户端的调用超出这部分，它的其他数据包会按顺序等到之后的游戏刻：见[洪泛](events.md#floods)。针对服务器发送的数据包的调用有自己的[预算](#budget)。
 
 ## 能力和功能 {#capabilities-and-features}
 
 | 调用 | 能力 | 功能 |
 | --- | --- | --- |
-| `packet_intercept`、`packet_read`、`packet_replace`、`packet_cancel`、`packet_send`、`handshake_read`、`handshake_replace` | `raw_packets` | `raw_packets` |
+| `packet_intercept`、`packet_intercept_for`、`packet_read`、`packet_replace`、`packet_cancel`、`packet_send`、`handshake_read`、`handshake_replace` | `raw_packets` | `raw_packets` |
 | `channel_register`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap` | `modded_clients` | `modded_clients` |
 
 这两种能力都不会在申请后授予。缺少相应能力的调用以 `missing_capability` 失败。宿主只向在 `plugin.toml` 中列出其所针对协议的插件提供 `raw_packets` 功能，因此没有该列表时，原始数据包调用会以 `unsupported` 失败。
@@ -93,30 +93,67 @@ protocol = [778]
 
 ## 拦截数据包 {#intercepting-packets}
 
-`packet_intercept(state, direction, packet, priority)` 在加载时订阅客户端在某个协议状态中发送的一种数据包：握手（`PROTOCOL_STATE_HANDSHAKE` 和数据包 0，其 ID 在每个版本中都相同），或状态（status）、配置、游戏状态中发往服务器的数据包，按其在此协议版本中的 ID 指定。登录（登录验证的数据包在其中）和发往客户端的数据包会以 `unsupported` 失败。有些数据包仍由 Calcite 处理：
+`packet_intercept(state, direction, packet, priority)` 在加载时订阅某个协议状态中的一种数据包：握手（`PROTOCOL_STATE_HANDSHAKE` 和数据包 0，其 ID 在每个版本中都相同），或状态（status）、配置、游戏状态中客户端发送或接收的数据包，按其在此协议版本中的 ID 指定。登录（登录验证的数据包在其中）会以 `unsupported` 失败。服务器发送的数据包见[服务器发送的数据包](#packets-the-server-sends)。客户端发送的有些数据包仍由 Calcite 处理：
 
 | 数据包 | 拦截它们 |
 | --- | --- |
 | 配置状态的 `finish_configuration` 和游戏状态的 `configuration_acknowledged` | 以 `denied` 失败。它们让客户端进入另一个状态，这会改变其之后发送内容的读取方式。 |
 | 配置和游戏状态的 `keep_alive` 与 `pong`，以及状态（status）和游戏状态的 `ping_request` | 仅在 `PRIORITY_OBSERVE` 可用，其他优先级以 `denied` 失败。服务器靠它们为连接计时。 |
 
-每个数据包都会以 net 作用域中的 `CALL_KIND_PACKET` 调用交给该类型的每个拦截，调用的目标是该订阅。这些调用在网络线程上运行，按客户端发送数据包的顺序、在 Calcite 读取数据包之前运行，并且无论服务器运行多少个区域工作线程，顺序都相同。它们按优先级运行，其次按插件加载顺序，每个拦截看到的都是前一个拦截留下的数据包。取消会丢弃数据包：Calcite 不会读取它，之后的拦截也看不到它。`PRIORITY_OBSERVE` 的拦截能看到数据包，但不能更改它。调用发送的内容在调用返回后发出，早于 Calcite 对该数据包的回应。
+客户端发送的每个数据包都会以 net 作用域中的 `CALL_KIND_PACKET` 调用交给该类型的每个拦截，调用的目标是该订阅。这些调用在网络线程上运行，按客户端发送数据包的顺序、在 Calcite 读取数据包之前运行，并且无论服务器运行多少个区域工作线程，顺序都相同。它们按优先级运行，其次按插件加载顺序，每个拦截看到的都是前一个拦截留下的数据包。取消会丢弃数据包：Calcite 不会读取它，之后的拦截也看不到它。`PRIORITY_OBSERVE` 的拦截能看到数据包，但不能更改它。调用发送的内容在调用返回后发出，早于 Calcite 对该数据包的回应。
 
-替换必须能按 Calcite 的读取方式恰好读作一个该类型的数据包。不能这样读取的替换会被忽略，数据包保持原样，每个拦截第一次这样做时服务器日志会记录一次。Calcite 尚未读取的游戏状态数据包接受任何正文。
+对客户端发送的数据包的替换必须能按 Calcite 的读取方式恰好读作一个该类型的数据包。不能这样读取的替换会被忽略，数据包保持原样，每个拦截第一次这样做时服务器日志会记录一次。Calcite 尚未读取的游戏状态数据包接受任何正文。
 
 对于握手，Calcite 随后在 NUL 字节处拆分主机名，Forge 和 NeoForge 客户端会在那里添加 `FML3` 等标记。Velocity 的现代转发在之后的登录阶段进行，这些调用不会触及它。
 
-拦截与所有 net 调用一样使用插件的客户端预算。它们的时间计入其客户端在这个游戏刻中可用的时间，因此缓慢的拦截会让该客户端之后的数据包等到之后的游戏刻，仍按其发送顺序处理，而其他客户端的数据包不受影响。
+对客户端发送内容的拦截与所有针对客户端的 net 调用一样使用插件的客户端预算。它们的时间计入其客户端在这个游戏刻中可用的时间，因此缓慢的拦截会让该客户端之后的数据包等到之后的游戏刻，仍按其发送顺序处理，而其他客户端的数据包不受影响。
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `packet_intercept(state, direction, packet, priority)` | 在加载时订阅一种数据包。返回该订阅。 | 登录和发往客户端的数据包返回 `unsupported`。不存在的状态或方向、超出该状态发往服务器数据包范围的 ID，或超出 `PRIORITY_OBSERVE` 的优先级返回 `bad_argument`。上面列出的数据包返回 `denied`。加载之后调用返回 `wrong_phase`。 |
+| `packet_intercept(state, direction, packet, priority)` | 在加载时订阅一种数据包。返回该订阅。 | 在登录中返回 `unsupported`。不存在的状态或方向、超出该状态在该方向上的数据包范围的 ID，或超出 `PRIORITY_OBSERVE` 的优先级返回 `bad_argument`。上面列出的数据包，以及[仍由 Calcite 处理](#what-an-interception-may-change)的服务器发送的数据包返回 `denied`。加载之后调用返回 `wrong_phase`。 |
+| `packet_intercept_for(subscription, connection, on)` | 为一个连接开启或关闭对某种服务器发送的数据包的拦截；`connection` 为 0 时为所有连接开启或关闭，这也会清除为单个连接所做的设置。加载时只能针对所有连接。 | 订阅不是该插件对服务器发送的数据包的拦截，或键不是连接句柄时返回 `bad_handle`。加载时针对单个连接、在 net 调用中针对其他连接，以及在区域或全局实例中针对不属于在线玩家的连接时返回 `stale_handle`。在生物 AI 提供者的调用中返回 `wrong_phase`。 |
 | `handshake_read()` | 握手的正文，不含长度和 ID：协议版本、主机名、端口和意图，为客户端写入的内容或上一个拦截留下的内容。 | 在握手的数据包调用之外返回 `wrong_phase`。 |
 | `handshake_replace(data)` | 替换握手的正文，与代理的转发相同。无法恰好读作一次握手的正文会被忽略，在 `PRIORITY_OBSERVE` 中的任何替换也会被忽略。 | 在握手的数据包调用之外返回 `wrong_phase`。调用排队的更改超过 8 MiB 后返回 `budget_exceeded`。 |
-| `packet_read()` | 被拦截数据包的正文，不含长度和 ID，为客户端写入的内容或上一个拦截留下的内容。 | 在数据包调用之外返回 `wrong_phase`。 |
-| `packet_replace(data)` | 替换被拦截数据包的正文。无法恰好读作一个该类型数据包的正文会被忽略，在 `PRIORITY_OBSERVE` 中的任何替换也会被忽略。 | 在数据包调用之外返回 `wrong_phase`。调用排队的更改超过 8 MiB 后返回 `budget_exceeded`。 |
-| `packet_cancel()` | 丢弃被拦截的数据包。在 `PRIORITY_OBSERVE` 中会被忽略。 | 在数据包调用之外返回 `wrong_phase`。对握手返回 `denied`。 |
+| `packet_read()` | 被拦截数据包的正文，不含长度和 ID，为客户端写入或 Calcite 构建的内容，或上一个拦截留下的内容。 | 在数据包调用之外返回 `wrong_phase`。 |
+| `packet_replace(data)` | 替换被拦截数据包的正文。对于客户端发送的数据包，无法恰好读作一个该类型数据包的正文会被忽略。在 `PRIORITY_OBSERVE` 中的任何替换都会被忽略。 | 在数据包调用之外返回 `wrong_phase`。调用排队的更改超过 8 MiB 后返回 `budget_exceeded`。对于服务器发送的数据包，正文超过 1 MiB 时返回 `bad_argument`，在[不接受替换](#what-an-interception-may-change)的地方返回 `denied`。 |
+| `packet_cancel()` | 丢弃被拦截的数据包。在 `PRIORITY_OBSERVE` 中会被忽略。 | 在数据包调用之外返回 `wrong_phase`。对握手，以及[不能丢弃](#what-an-interception-may-change)的服务器发送的数据包返回 `denied`。 |
 | `packet_send(connection, state, packet, data)` | 发送插件构建的数据包：见[发送数据包](#sending-packets)。 | 见下文。 |
+
+## 服务器发送的数据包 {#packets-the-server-sends}
+
+对服务器发送的数据包的拦截，会看到 Calcite 在状态（status）、配置或游戏状态中发送给连接的每个该类型数据包：回应、世界及其区块、实体、假方块，以及某样东西被隐藏或显示时 Calcite 重新发送的内容。只有插件自己用 `packet_send` 或 `custom_payload_send` 发送的内容会跳过拦截。
+
+每个数据包都会以该连接的 net 作用域中的 `CALL_KIND_PACKET` 调用，交给该类型中对该连接开启的每个拦截，调用的目标是该订阅。这些调用在数据包发送时于网络线程上运行，按 Calcite 向该连接发送数据包的顺序进行，并且无论服务器运行多少个区域工作线程，顺序都相同。它们按优先级运行，其次按插件加载顺序，每个拦截看到的都是前一个拦截留下的数据包。取消会丢弃数据包，之后的拦截也看不到它。`PRIORITY_OBSERVE` 的拦截能看到数据包，但不能更改它。调用发送的内容紧跟在该数据包之后发出；如果调用丢弃了该数据包，则代替它发出。
+
+插件的假方块先叠加到数据包上，然后运行拦截，再由连接的[注册表重映射](#registry-remapping)填入客户端的 ID，因此拦截读写的是服务器的 ID。替换按给出的内容原样发出，最多 1 MiB。Calcite 不读取它，所以客户端读不了的正文会让该客户端断开连接，与 `packet_send` 相同。在有注册表重映射的连接上，重映射无法读取的替换不会发出，而是发出替换之前的数据包，每个拦截第一次这样做时服务器日志会记录一次。
+
+对服务器发送的数据包的每个拦截一开始都对所有连接开启。`packet_intercept_for` 为所有连接或某一个连接关闭或开启它，因此插件可以只拦截它需要的连接。在 net 调用中，更改作用于调用返回后发送的数据包；在区域或全局实例中，则从下一个游戏刻开始时生效。重载会按新版本加载时的设置，为所有连接重新开始每个拦截。
+
+Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with_light` 拦截的连接，其区块会在发送时于网络线程上准备，因此发送成本更高。
+
+### 拦截可以更改什么 {#what-an-interception-may-change}
+
+服务器发送的一些数据包仍由 Calcite 处理，或保留 Calcite 和客户端都依赖的字段：
+
+| 数据包 | 拦截 |
+| --- | --- |
+| 游戏状态的 `bundle_delimiter`、`start_configuration`、`chunk_batch_start` 和 `chunk_batch_finished`，以及配置状态的 `finish_configuration` | `packet_intercept` 以 `denied` 失败。它们为前后的数据包划定边界，或让客户端进入另一个状态。 |
+| 状态（status）的 `pong_response`。配置状态的 `keep_alive`、`ping`、`registry_data`、`update_tags` 和 `update_enabled_features`。游戏状态的 `keep_alive`、`ping`、`pong_response`、`login`、`respawn`、`player_position`、`set_chunk_cache_center`、`set_chunk_cache_radius`、`forget_level_chunk`、`block_changed_ack`、`set_held_slot`、`player_abilities`、`set_camera`、`commands`、`update_tags`、`game_event`、`player_chat`、`mount_screen_open`、`container_close`、`open_sign_editor`、`set_passengers` 和 `move_vehicle` | 仅在 `PRIORITY_OBSERVE` 可用。在其他优先级中 `packet_intercept` 以 `denied` 失败。服务器靠它们为连接计时、等待客户端回应它们，或保留它们告诉客户端的内容的副本，取消或更改会让两者不一致：世界和维度、玩家的位置、视野、选中的槽位、能力和视角、方块确认、命令树、Calcite 自己的界面以及载具。注册表、标签和功能决定客户端如何读取之后发送的每个注册表 ID，而更改会破坏 `player_chat` 的签名链。 |
+| 配置状态的 `select_known_packs` 和 `code_of_conduct`。游戏状态的 `level_chunk_with_light`、`set_cursor_item`、`player_info_update` 和 `set_time` | `packet_cancel` 以 `denied` 失败。服务器等待客户端回应它们，或保留它们告诉客户端的内容。 |
+| 配置状态的 `resource_pack_push` | 不能取消，替换会保留资源包的 UUID，客户端用它来回应。 |
+| 游戏状态的 `open_screen` 和 `container_set_content` | 不能取消，替换会保留前两个字段：容器 ID，然后是菜单类型或状态 ID。客户端每次点击时都会把它们发回。 |
+| 游戏状态的 `container_set_slot` | 不能取消，替换会保留容器 ID、状态 ID 和槽位。 |
+| 游戏状态的 `set_player_inventory` 和 `player_combat_kill` | 不能取消，替换会保留槽位，或玩家的实体 ID。 |
+| 游戏状态的 `boss_event` | 不能取消，替换会保留 Boss 栏的 UUID 和操作。 |
+| 游戏状态的 `set_player_team` 和 `set_objective` | 不能取消，替换会保留名称和方法。 |
+| 游戏状态的 `add_entity` | 替换会保留实体 ID、其 UUID 和其类型。 |
+| 游戏状态的 `merchant_offers`、`update_recipes`、`recipe_book_add` 和 `recipe_book_remove` | `packet_replace` 以 `denied` 失败。客户端用在它们列表中的位置来回应，服务器按自己的列表读取这些位置。 |
+
+更改了必须保留的字段的替换会被忽略，数据包保持原样，每个拦截第一次这样做时服务器日志会记录一次。
+
+### 预算 {#budget}
+
+插件针对服务器发送的数据包的调用，在每个游戏刻中共享一份自己的预算，长度与其游戏刻预算（`plugin-tick-budget-ms`）相同，并与其他调用分开，因此它们不会用尽其游戏刻处理函数的时间。它计量 CPU 时间，并与所有预算一样有实际时间上限（[预算计量的是什么](capabilities-and-budgets.md#what-a-budget-measures)）。超出该预算的调用算作出错，该插件的拦截在本游戏刻余下的时间里会被跳过，其数据包按原样发出。服务器日志会在第一次时记录。无论一个游戏刻发送多少数据包，一个插件的拦截最多为该游戏刻增加其游戏刻预算（或实际时间上限）加一次调用的时间，足够多次出错（`plugin-fault-limit`，默认为 60 秒内 5 次）会禁用该插件，从而结束其拦截。把时间花在宿主调用中的原生调用，要到返回时才会被发现超出了预算（[调用如何被停止](capabilities-and-budgets.md#how-a-call-is-stopped)）。
 
 ## 发送数据包 {#sending-packets}
 

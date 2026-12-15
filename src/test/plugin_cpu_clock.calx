@@ -285,6 +285,47 @@ fn cases(g: mut Guard, cells: Cells) {
     assert(busy.fault == none and g.client_over(7), "a client's call of {cpu_of(2442)} ns of CPU time left its client within its part")
 }
 
+// A raw hook's calls for what the server sends share a budget of their own in a tick (CAL-2072),
+// each charged as a client's is: its CPU time where it took `CPU_READ_NS` or more. A call held up
+// 5 ms spends little of it, the call that takes the tick's calls past it faults, the later ones are
+// skipped, and one held up past the backstop faults and spends it too. Neither of the tick's
+// budgets skips the other's calls.
+fn outbound(g: mut Guard) {
+    new_tick(mut g, 10)
+    let held = call(mut g, Budget.Outbound, cpu_of(1), 4883 * GRAIN)
+    assert(held.ran and held.fault == none, "a call for a sent packet held up 5 ms faulted")
+    let after_held = 10000000 - g.left_ns(Budget.Outbound)
+    assert(after_held <= 2 * CPU_READ_NS, "a call for a sent packet held up 5 ms spent {after_held} ns")
+    // 2 ms of CPU time a call: the fifth takes them past 10 ms.
+    var first: usize? = none
+    for i in 0usize..8 {
+        let out = call(mut g, Budget.Outbound, cpu_of(1954), 0)
+        if first == none {
+            assert(out.ran, "call {i} for a sent packet didn't run, and none before it faulted")
+            if out.fault != none { first = some(i) }
+        } else {
+            assert(not out.ran and out.fault == none, "call {i} for a sent packet after the fault ran")
+        }
+    }
+    assert(first == some(4usize), "calls for sent packets: the first fault is call {first}")
+    // The tick's own budget is untouched.
+    let ticked = call(mut g, Budget.Tick, cpu_of(1), 0)
+    assert(ticked.ran and ticked.fault == none, "a tick's call after the budget for sent packets was spent")
+    // A new tick gives it back; one held up 60 ms faults on the wall clock and spends it.
+    new_tick(mut g, 10)
+    let stalled = call(mut g, Budget.Outbound, cpu_of(1), 58594 * GRAIN)
+    let f = stalled.fault else panic("a call for a sent packet held up 60 ms didn't fault")
+    assert(f.message.contains("on the wall clock"), "a call for a sent packet held up 60 ms: {f.message}")
+    let next = call(mut g, Budget.Outbound, cpu_of(1), 0)
+    assert(not next.ran and next.fault == none, "a call for a sent packet after a 60 ms stall in its tick ran")
+    // A spent tick budget skips no call for a sent packet.
+    new_tick(mut g, 10)
+    let busy = call(mut g, Budget.Tick, cpu_of(9766), 0)
+    assert(busy.fault != none, "a tick's call of {cpu_of(9766)} ns of CPU time didn't fault")
+    let sent = call(mut g, Budget.Outbound, cpu_of(1), 0)
+    assert(sent.ran and sent.fault == none, "a call for a sent packet after the tick's budget was spent")
+}
+
 // Random ticks on budgets of 1, 2 and 5 ms, from fixed seeds, with host work and without.
 fn random(g: mut Guard, cells: Cells) {
     let budgets: List<i32> = [1, 2, 5]
@@ -340,6 +381,7 @@ pub fn main() {
     cases(mut g, cells)
     random(mut g, cells)
     on_wall(mut g, cells)
+    outbound(mut g)
     remove_dir_all(scratch)!
     println("ok")
 }

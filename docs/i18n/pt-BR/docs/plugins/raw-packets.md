@@ -1,11 +1,11 @@
 ---
 title: Pacotes brutos e clientes com mods
-description: Como interceptar os pacotes que um cliente envia, canais de payload personalizado, tarefas de configuração e o remapeamento de registros para clientes com mods.
+description: Como interceptar os pacotes que um cliente envia e recebe, canais de payload personalizado, tarefas de configuração e o remapeamento de registros para clientes com mods.
 ---
 
 # Pacotes brutos e clientes com mods
 
-Estas chamadas trabalham na conexão de um cliente antes do tick e fora dele: os pacotes que o cliente envia, os payloads personalizados, as tarefas de configuração que rodam antes de um jogador entrar e os IDs que um cliente recebe. Ports para o servidor de mods de cliente as usam para detectar um mod, verificar sua versão e sincronizar seus registros. As chamadas de pacotes brutos nomeiam os pacotes pelo número deles em uma versão de protocolo, então um plugin que as usa fica preso a essa versão. Sem nada registrado, a rede se comporta exatamente como a do vanilla.
+Estas chamadas trabalham na conexão de um cliente antes do tick e fora dele: os pacotes que o cliente envia e os que ele recebe, os payloads personalizados, as tarefas de configuração que rodam antes de um jogador entrar e os IDs que um cliente recebe. Ports para o servidor de mods de cliente as usam para detectar um mod, verificar sua versão e sincronizar seus registros. As chamadas de pacotes brutos nomeiam os pacotes pelo número deles em uma versão de protocolo, então um plugin que as usa fica preso a essa versão. Sem nada registrado, a rede se comporta exatamente como a do vanilla.
 
 ## Exemplo {#example}
 
@@ -70,13 +70,13 @@ Em uma chamada net, o handle `Connection { raw: 0x0900000000000000 }` nomeia a c
 
 Substituições, envios, tarefas concluídas e remapeamentos são reunidos durante a chamada e aplicados à conexão quando ela retorna. Se a chamada retornar um status negativo ou parar com uma falha (fault), nada disso é aplicado, e o cliente de uma tarefa de configuração é recusado.
 
-Uma chamada net roda para cada pacote que o cliente dela envia. Ela usa o orçamento para clientes do plugin em vez do orçamento do tick, e só é uma falha se ela sozinha passar do orçamento do tick. O tempo dela conta para o que esse cliente pode levar no tick, e assim que as chamadas dele passam disso, os outros pacotes do cliente esperam, em ordem, por um tick posterior: veja [Enxurradas](events.md#floods).
+Uma chamada net roda para cada pacote que o cliente dela envia. Ela usa o orçamento para clientes do plugin em vez do orçamento do tick, e só é uma falha se ela sozinha passar do orçamento do tick. O tempo dela conta para o que esse cliente pode levar no tick, e assim que as chamadas dele passam disso, os outros pacotes do cliente esperam, em ordem, por um tick posterior: veja [Enxurradas](events.md#floods). Uma chamada para um pacote que o servidor envia tem um [orçamento](#budget) próprio.
 
 ## Capacidades e recursos {#capabilities-and-features}
 
 | Chamadas | Capacidade | Recurso |
 | --- | --- | --- |
-| `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
+| `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
 | `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
 
 Nenhuma das duas capacidades é concedida mediante solicitação. Uma chamada sem sua capacidade falha com `missing_capability`. O host só oferece o recurso `raw_packets` a um plugin cujo `plugin.toml` liste os protocolos para os quais ele foi feito, então, sem essa lista, as chamadas de pacotes brutos falham com `unsupported`.
@@ -93,30 +93,67 @@ O host verifica essa lista no carregamento: um plugin cuja lista não inclui 778
 
 ## Interceptar pacotes {#intercepting-packets}
 
-`packet_intercept(state, direction, packet, priority)` se inscreve, no carregamento, em um tipo de pacote que o cliente envia, em um estado de protocolo: o handshake (`PROTOCOL_STATE_HANDSHAKE` e o pacote 0, cujo ID é o mesmo em todas as versões), ou um pacote para o servidor no status, na configuração ou no jogo, pelo ID dele nesta versão do protocolo. O login, onde ficam os pacotes da autenticação, e os pacotes para o cliente falham com `unsupported`. Alguns pacotes continuam sendo do Calcite:
+`packet_intercept(state, direction, packet, priority)` se inscreve, no carregamento, em um tipo de pacote, em um estado de protocolo: o handshake (`PROTOCOL_STATE_HANDSHAKE` e o pacote 0, cujo ID é o mesmo em todas as versões), ou um pacote que um cliente envia ou recebe no status, na configuração ou no jogo, pelo ID dele nesta versão do protocolo. O login, onde ficam os pacotes da autenticação, falha com `unsupported`. Os pacotes que o servidor envia ficam em [Pacotes que o servidor envia](#packets-the-server-sends). Alguns pacotes que o cliente envia continuam sendo do Calcite:
 
 | Pacotes | Interceptá-los |
 | --- | --- |
 | `finish_configuration` da configuração e `configuration_acknowledged` do jogo | Falha com `denied`. Eles levam o cliente a outro estado, o que muda como o resto do que ele envia é lido. |
 | `keep_alive` e `pong` na configuração e no jogo, e `ping_request` no status e no jogo | Só funciona em `PRIORITY_OBSERVE`, e falha com `denied` em qualquer outra prioridade. O servidor mede a conexão por eles. |
 
-Cada pacote vai para toda interceptação do tipo dele como uma chamada `CALL_KIND_PACKET` no escopo net, cujo alvo é a inscrição. As chamadas rodam na thread de rede, na ordem em que o cliente enviou os pacotes, antes de o Calcite ler o pacote, e na mesma ordem não importa quantos workers de região o servidor tenha. Elas rodam por prioridade e depois na ordem de carregamento dos plugins, e cada uma vê o pacote como a anterior o deixou. Um cancelamento descarta o pacote: o Calcite nunca o lê, e nenhuma interceptação seguinte o vê. Uma interceptação em `PRIORITY_OBSERVE` vê o pacote, mas não pode mudá-lo. O que uma chamada envia sai quando ela retorna, antes de o Calcite responder ao pacote.
+Cada pacote que um cliente envia vai para toda interceptação do tipo dele como uma chamada `CALL_KIND_PACKET` no escopo net, cujo alvo é a inscrição. As chamadas rodam na thread de rede, na ordem em que o cliente enviou os pacotes, antes de o Calcite ler o pacote, e na mesma ordem não importa quantos workers de região o servidor tenha. Elas rodam por prioridade e depois na ordem de carregamento dos plugins, e cada uma vê o pacote como a anterior o deixou. Um cancelamento descarta o pacote: o Calcite nunca o lê, e nenhuma interceptação seguinte o vê. Uma interceptação em `PRIORITY_OBSERVE` vê o pacote, mas não pode mudá-lo. O que uma chamada envia sai quando ela retorna, antes de o Calcite responder ao pacote.
 
-Uma substituição precisa ser lida como exatamente um pacote do tipo dela, como o Calcite o lê. Uma que não é lida assim é ignorada, o pacote segue como estava, e o log do servidor registra isso na primeira vez que cada interceptação faz isso. Um pacote do jogo que o Calcite ainda não lê aceita qualquer corpo.
+Uma substituição de um pacote que um cliente envia precisa ser lida como exatamente um pacote do tipo dela, como o Calcite o lê. Uma que não é lida assim é ignorada, o pacote segue como estava, e o log do servidor registra isso na primeira vez que cada interceptação faz isso. Um pacote do jogo que o Calcite ainda não lê aceita qualquer corpo.
 
 Para o handshake, o Calcite depois divide o nome do host nos bytes NUL, onde clientes Forge e NeoForge acrescentam marcadores como `FML3`. O encaminhamento moderno do Velocity vem depois, no login, e estas chamadas não mexem nele.
 
-As interceptações usam o orçamento para clientes do plugin, como toda chamada net. O tempo delas conta para o que o cliente delas pode levar no tick, então uma interceptação lenta faz os pacotes seguintes desse cliente esperarem por um tick posterior, ainda na ordem em que ele os enviou, e não afeta os pacotes dos outros clientes.
+As interceptações do que um cliente envia usam o orçamento para clientes do plugin, como toda chamada net para um cliente. O tempo delas conta para o que o cliente delas pode levar no tick, então uma interceptação lenta faz os pacotes seguintes desse cliente esperarem por um tick posterior, ainda na ordem em que ele os enviou, e não afeta os pacotes dos outros clientes.
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
-| `packet_intercept(state, direction, packet, priority)` | Inscreve-se em um tipo de pacote, no carregamento. Retorna a inscrição. | `unsupported` para o login e os pacotes para o cliente. `bad_argument` para um estado ou uma direção que não existe, um ID além dos pacotes para o servidor do estado, ou uma prioridade além de `PRIORITY_OBSERVE`. `denied` para os pacotes acima. `wrong_phase` depois do carregamento. |
+| `packet_intercept(state, direction, packet, priority)` | Inscreve-se em um tipo de pacote, no carregamento. Retorna a inscrição. | `unsupported` no login. `bad_argument` para um estado ou uma direção que não existe, um ID além dos pacotes do estado nessa direção, ou uma prioridade além de `PRIORITY_OBSERVE`. `denied` para os pacotes acima, e para os pacotes que o servidor envia que [continuam sendo do Calcite](#what-an-interception-may-change). `wrong_phase` depois do carregamento. |
+| `packet_intercept_for(subscription, connection, on)` | Liga ou desliga uma interceptação de um pacote que o servidor envia para uma conexão ou, com `connection` 0, para todas as conexões, o que também limpa o que foi definido para conexões específicas. No carregamento, só para todas as conexões. | `bad_handle` para uma inscrição que não é uma das interceptações do plugin de um pacote que o servidor envia, ou uma chave que não é um handle de conexão. `stale_handle` para uma conexão específica no carregamento, outra conexão em uma chamada net, e, em uma região ou na instância global, uma conexão que não é a de um jogador online. `wrong_phase` em uma chamada de um provedor de IA de mobs. |
 | `handshake_read()` | O corpo do handshake, sem o comprimento e o ID: a versão do protocolo, o nome do host, a porta e a intenção, como o cliente os escreveu ou a última interceptação os deixou. | `wrong_phase` fora de uma chamada de pacote do handshake. |
 | `handshake_replace(data)` | Substitui o corpo do handshake, como faz o encaminhamento de um proxy. Um corpo que não pode ser lido como exatamente um handshake é ignorado, assim como qualquer substituição em `PRIORITY_OBSERVE`. | `wrong_phase` fora de uma chamada de pacote do handshake. `budget_exceeded` quando as alterações na fila da chamada passam de 8 MiB. |
-| `packet_read()` | O corpo do pacote interceptado, sem o comprimento e o ID, como o cliente o escreveu ou a última interceptação o deixou. | `wrong_phase` fora de uma chamada de pacote. |
-| `packet_replace(data)` | Substitui o corpo do pacote interceptado. Um corpo que não pode ser lido como exatamente um pacote do tipo dele é ignorado, assim como qualquer substituição em `PRIORITY_OBSERVE`. | `wrong_phase` fora de uma chamada de pacote. `budget_exceeded` quando as alterações na fila da chamada passam de 8 MiB. |
-| `packet_cancel()` | Descarta o pacote interceptado. É ignorada em `PRIORITY_OBSERVE`. | `wrong_phase` fora de uma chamada de pacote. `denied` para o handshake. |
+| `packet_read()` | O corpo do pacote interceptado, sem o comprimento e o ID, como o cliente o escreveu ou o Calcite o montou, ou como a última interceptação o deixou. | `wrong_phase` fora de uma chamada de pacote. |
+| `packet_replace(data)` | Substitui o corpo do pacote interceptado. Para um pacote que um cliente envia, um corpo que não pode ser lido como exatamente um pacote do tipo dele é ignorado. Qualquer substituição em `PRIORITY_OBSERVE` é ignorada. | `wrong_phase` fora de uma chamada de pacote. `budget_exceeded` quando as alterações na fila da chamada passam de 8 MiB. Para um pacote que o servidor envia, `bad_argument` para um corpo acima de 1 MiB, e `denied` onde ele [não aceita substituição](#what-an-interception-may-change). |
+| `packet_cancel()` | Descarta o pacote interceptado. É ignorada em `PRIORITY_OBSERVE`. | `wrong_phase` fora de uma chamada de pacote. `denied` para o handshake, e para um pacote que o servidor envia que [não pode ser descartado](#what-an-interception-may-change). |
 | `packet_send(connection, state, packet, data)` | Envia um pacote que o plugin montou: veja [Enviar pacotes](#sending-packets). | Veja abaixo. |
+
+## Pacotes que o servidor envia {#packets-the-server-sends}
+
+Uma interceptação de um pacote que o servidor envia vê cada pacote do tipo dela que o Calcite envia a uma conexão no status, na configuração ou no jogo: respostas, o mundo e os chunks dele, entidades, blocos falsos e o que o Calcite envia de novo quando algo é ocultado ou mostrado. Só o que um plugin envia ele mesmo, com `packet_send` ou `custom_payload_send`, pula as interceptações.
+
+Cada pacote vai para toda interceptação do tipo dele que está ligada para a conexão, como uma chamada `CALL_KIND_PACKET` no escopo net dessa conexão, cujo alvo é a inscrição. As chamadas rodam na thread de rede enquanto o pacote é enviado, na ordem em que o Calcite envia os pacotes a essa conexão, e na mesma ordem não importa quantos workers de região o servidor tenha. Elas rodam por prioridade e depois na ordem de carregamento dos plugins, e cada uma vê o pacote como a anterior o deixou. Um cancelamento descarta o pacote, e nenhuma interceptação seguinte o vê. Uma interceptação em `PRIORITY_OBSERVE` vê o pacote, mas não pode mudá-lo. O que uma chamada envia sai logo depois do pacote, ou no lugar dele se a chamada o descartou.
+
+Os blocos falsos dos plugins são aplicados sobre um pacote primeiro, depois as interceptações rodam, e então o [remapeamento de registros](#registry-remapping) da conexão coloca os IDs do cliente, então uma interceptação lê e escreve os IDs do servidor. Uma substituição sai como foi dada, até 1 MiB. O Calcite não a lê, então um corpo que o cliente não consegue ler desconecta esse cliente, como com `packet_send`. Em uma conexão com remapeamento de registros, no lugar de uma substituição que o remapeamento não consegue ler sai o pacote como estava antes dela, e o log do servidor registra isso na primeira vez que cada interceptação faz isso.
+
+Toda interceptação de um pacote que o servidor envia começa ligada para todas as conexões. `packet_intercept_for` a desliga ou liga para todas as conexões ou para uma, então um plugin pode interceptar só as conexões de que precisa. Em uma chamada net, a mudança vale para os pacotes enviados depois que a chamada retorna, e em uma região ou na instância global, a partir do início do próximo tick. Um recarregamento recomeça cada interceptação como o carregamento da nova versão a define, para todas as conexões.
+
+O Calcite prepara os chunks em outras threads com antecedência, mas uma conexão com uma interceptação de `level_chunk_with_light` ligada tem os chunks preparados na thread de rede à medida que são enviados, então eles custam mais para enviar.
+
+### O que uma interceptação pode mudar {#what-an-interception-may-change}
+
+Alguns pacotes que o servidor envia continuam sendo do Calcite, ou mantêm os campos dos quais o Calcite e o cliente dependem:
+
+| Pacotes | Interceptação |
+| --- | --- |
+| `bundle_delimiter`, `start_configuration`, `chunk_batch_start` e `chunk_batch_finished` do jogo, e `finish_configuration` da configuração | `packet_intercept` falha com `denied`. Eles delimitam os pacotes ao redor deles, ou levam o cliente a outro estado. |
+| `pong_response` do status. `keep_alive`, `ping`, `registry_data`, `update_tags` e `update_enabled_features` da configuração. `keep_alive`, `ping`, `pong_response`, `login`, `respawn`, `player_position`, `set_chunk_cache_center`, `set_chunk_cache_radius`, `forget_level_chunk`, `block_changed_ack`, `set_held_slot`, `player_abilities`, `set_camera`, `commands`, `update_tags`, `game_event`, `player_chat`, `mount_screen_open`, `container_close`, `open_sign_editor`, `set_passengers` e `move_vehicle` do jogo | Só em `PRIORITY_OBSERVE`. `packet_intercept` falha com `denied` em qualquer outra prioridade. O servidor mede a conexão por eles, espera o cliente respondê-los, ou guarda uma cópia do que eles dizem ao cliente, que um cancelamento ou uma mudança deixaria fora de sincronia: o mundo e a dimensão, o lugar do jogador, a visão, o slot selecionado, as habilidades e a câmera dele, as confirmações de blocos, a árvore de comandos, as telas do próprio Calcite e o veículo. Os registros, as tags e os recursos dizem como o cliente lê cada ID de registro enviado depois deles, e uma mudança quebra a cadeia de assinaturas de `player_chat`. |
+| `select_known_packs` e `code_of_conduct` da configuração. `level_chunk_with_light`, `set_cursor_item`, `player_info_update` e `set_time` do jogo | `packet_cancel` falha com `denied`. O servidor espera o cliente respondê-los, ou guarda o que eles dizem a ele. |
+| `resource_pack_push` da configuração | Sem cancelamento, e uma substituição mantém o UUID do pacote de recursos, com o qual o cliente responde. |
+| `open_screen` e `container_set_content` do jogo | Sem cancelamento, e uma substituição mantém os dois primeiros campos: o ID do contêiner e depois o tipo de menu ou o ID de estado. O cliente os devolve a cada clique. |
+| `container_set_slot` do jogo | Sem cancelamento, e uma substituição mantém o ID do contêiner, o ID de estado e o slot. |
+| `set_player_inventory` e `player_combat_kill` do jogo | Sem cancelamento, e uma substituição mantém o slot, ou o ID de entidade do jogador. |
+| `boss_event` do jogo | Sem cancelamento, e uma substituição mantém o UUID da barra e a operação. |
+| `set_player_team` e `set_objective` do jogo | Sem cancelamento, e uma substituição mantém o nome e o método. |
+| `add_entity` do jogo | Uma substituição mantém o ID da entidade, o UUID e o tipo dela. |
+| `merchant_offers`, `update_recipes`, `recipe_book_add` e `recipe_book_remove` do jogo | `packet_replace` falha com `denied`. O cliente responde com posições nas listas deles, que o servidor lê com base nas próprias listas. |
+
+Uma substituição que muda um campo que precisa manter é ignorada, o pacote segue como estava, e o log do servidor registra isso na primeira vez que cada interceptação faz isso.
+
+### Orçamento {#budget}
+
+As chamadas de um plugin para pacotes que o servidor envia dividem um orçamento próprio em cada tick, do tamanho do orçamento do tick dele (`plugin-tick-budget-ms`), separado das outras chamadas dele, então elas não podem consumir o tempo dos handlers de tick dele. Ele conta o tempo de CPU, com o mesmo limite de tempo real de todo orçamento ([o que um orçamento mede](capabilities-and-budgets.md#what-a-budget-measures)). A chamada que passa dele é uma falha, e as interceptações do plugin são puladas pelo resto do tick, com os pacotes delas saindo como estavam. O log do servidor registra isso na primeira vez. Não importa quantos pacotes um tick envie, as interceptações de um plugin acrescentam no máximo o orçamento do tick dele, ou o limite de tempo real, e uma chamada ao tick, e falhas suficientes (`plugin-fault-limit`, 5 em 60 segundos por padrão) desabilitam o plugin, o que encerra as interceptações dele. Só se descobre que uma chamada nativa que passa o tempo nas chamadas do host passou dele quando ela retorna ([como uma chamada é interrompida](capabilities-and-budgets.md#how-a-call-is-stopped)).
 
 ## Enviar pacotes {#sending-packets}
 

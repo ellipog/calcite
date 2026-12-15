@@ -105,7 +105,7 @@ export const STORE_JA: StoreDict = {
 		console: 'コンソールコマンドを実行する',
 		net_http: 'インターネットに Web リクエストを送る',
 		sockets: 'ネットワークのポートと接続を開く',
-		raw_packets: 'ネットワークのパケットを読み、変更する',
+		raw_packets: 'プレイヤーが送受信するパケットを読み、変更し、破棄する',
 		auth: 'プレイヤーのログインを処理する',
 		modded_clients: 'Mod 入りのクライアントと通信する',
 	},
