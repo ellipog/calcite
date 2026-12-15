@@ -571,6 +571,7 @@ struct CodecThread {
     jobs: Receiver<Batch>
     done: Sender<Encoded>
     waker: Waker
+    dedup: SharedChunkDedup
     idle_nanos: u64 = CODEC_IDLE_NANOS
     trimmed: Sender<u32>? = none
     exited: Sender<bool>? = none
@@ -578,21 +579,26 @@ struct CodecThread {
 
 const WORKER_CHUNK_CACHE_SLOTS: usize = 512
 
-struct WorkerScratch {
-    enc_buf: List<u8> = List<u8>()
-    scratch: List<u8> = List<u8>()
-    sec_buf: List<u8> = List<u8>()
-    // Direct-mapped cache of recently compressed `ChunkShared` bodies so concurrent joiners
-    // hitting the same codec worker do not re-serialize and re-compress identical `(key, version)`.
-    chunk_cache: List<(i64, u64, i32, List<u8>)?> = List<(i64, u64, i32, List<u8>)?>()
+struct ChunkDedupTable {
+    slots: List<(i64, u64, i32, Shared<List<u8>>)?> = List<(i64, u64, i32, Shared<List<u8>>)?>()
 }
 
-impl WorkerScratch {
-    fn reset(mut self) {
-        self.enc_buf = List<u8>()
-        self.scratch = List<u8>()
-        self.sec_buf = List<u8>()
-        self.chunk_cache = List<(i64, u64, i32, List<u8>)?>()
+/// Cross-worker direct-mapped cache of recently compressed `ChunkShared` bodies so concurrent
+/// joiners on different codec threads do not re-serialize and re-compress identical `(key, version)`.
+struct SharedChunkDedup {
+    inner: Shared<Receiver<ChunkDedupTable>>
+}
+
+impl SharedChunkDedup {
+    fn new() -> SharedChunkDedup {
+        let rx = Receiver<ChunkDedupTable>()
+        var tx = rx.sender()
+        tx.send(ChunkDedupTable {})
+        return SharedChunkDedup { inner: Shared(rx) }
+    }
+
+    fn share(self) -> SharedChunkDedup {
+        return SharedChunkDedup { inner: self.inner.copy() }
     }
 
     fn cache_slot(key: i64) -> usize {
@@ -600,28 +606,65 @@ impl WorkerScratch {
         return usize.wrap(u ^ (u >> 17) ^ (u >> 34)) & (WORKER_CHUNK_CACHE_SLOTS - 1usize)
     }
 
-    fn cached_chunk_hit(self, key: i64, version: u64, threshold: i32) -> usize? {
-        if self.chunk_cache.is_empty() {
-            return none
-        }
-        let slot = WorkerScratch.cache_slot(key)
-        if let entry = self.chunk_cache[slot] {
-            if entry.0 == key and entry.1 == version and entry.2 == threshold {
-                return some(slot)
+    fn get(self, key: i64, version: u64, threshold: i32) -> Shared<List<u8>>? {
+        var rx = self.inner.value.share()
+        let hold = rx.sender()
+        let table = rx.wait() else return none
+        var hit: Shared<List<u8>>? = none
+        if not table.slots.is_empty() {
+            let slot = SharedChunkDedup.cache_slot(key)
+            if let entry = table.slots[slot] {
+                if entry.0 == key and entry.1 == version and entry.2 == threshold {
+                    hit = some(entry.3.copy())
+                }
             }
         }
-        return none
+        var back = hold
+        back.send(table)
+        return hit
     }
 
-    fn put_cached_chunk(mut self, key: i64, version: u64, threshold: i32, body: List<u8>) {
-        if self.chunk_cache.is_empty() {
-            self.chunk_cache.reserve(WORKER_CHUNK_CACHE_SLOTS)
+    fn put(self, key: i64, version: u64, threshold: i32, body: own Shared<List<u8>>) {
+        var rx = self.inner.value.share()
+        let hold = rx.sender()
+        var table = rx.wait() else return
+        if table.slots.is_empty() {
+            table.slots.reserve(WORKER_CHUNK_CACHE_SLOTS)
             for _ in 0..WORKER_CHUNK_CACHE_SLOTS {
-                self.chunk_cache.push(none)
+                table.slots.push(none)
             }
         }
-        let slot = WorkerScratch.cache_slot(key)
-        self.chunk_cache[slot] = some((key, version, threshold, body.copy()))
+        let slot = SharedChunkDedup.cache_slot(key)
+        table.slots[slot] = some((key, version, threshold, body))
+        var back = hold
+        back.send(table)
+    }
+
+    fn clear(self) {
+        var rx = self.inner.value.share()
+        let hold = rx.sender()
+        var table = rx.wait() else return
+        table.slots = List<(i64, u64, i32, Shared<List<u8>>)?>()
+        var back = hold
+        back.send(table)
+    }
+}
+
+struct WorkerScratch {
+    enc_buf: List<u8> = List<u8>()
+    scratch: List<u8> = List<u8>()
+    sec_buf: List<u8> = List<u8>()
+    dedup: SharedChunkDedup? = none
+}
+
+impl WorkerScratch {
+    fn reset(mut self) {
+        self.enc_buf = List<u8>()
+        self.scratch = List<u8>()
+        self.sec_buf = List<u8>()
+        if let d = self.dedup {
+            d.clear()
+        }
     }
 }
 
@@ -651,7 +694,8 @@ impl Task for CodecThread {
         var exited = self.exited
         var trims: u32 = 0
         var dirty_mem = false
-        var ws = WorkerScratch {}
+        let dedup = self.dedup
+        var ws = WorkerScratch { dedup: some(dedup.share()) }
         loop {
             var first: Batch? = none
             if dirty_mem {
@@ -691,7 +735,7 @@ impl Task for CodecThread {
                         done.send(e)
                     },
                     err(p) => {
-                        ws = WorkerScratch {}
+                        ws = WorkerScratch { dedup: some(dedup.share()) }
                         done.send(Encoded { conn: conn, encoder: none, bytes: List<u8>(), problems: List<String>(), compressed: List<Compressed>(), size: size, panic: some(p) })
                     },
                 }
@@ -913,12 +957,10 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
             Step.ChunkShared { pending, key, version } => {
                 let threshold = encoder.compression()
                 if threshold >= 0 {
-                    if let slot = ws.cached_chunk_hit(key, version, threshold) {
-                        if let entry = ws.chunk_cache[slot].take() {
-                            encode_body_step(mut encoder, entry.3, gated, mut w, mut ws.enc_buf, mut problems)
-                            ws.chunk_cache[slot] = some(entry)
-                            continue
-                        }
+                    let cached: Shared<List<u8>>? = if let d = ws.dedup { d.get(key, version, threshold) } else { none }
+                    if let hit = cached {
+                        encode_body_step(mut encoder, hit.value, gated, mut w, mut ws.enc_buf, mut problems)
+                        continue
                     }
                 }
                 let packet = encode_chunk_packet_with_scratch(pending.value.pos, pending.value.chunk.value, pending.value.light, pending.value.block_entities, mut ws.sec_buf)
@@ -926,7 +968,9 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                     ok(body) => {
                         encode_body_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut problems)
                         if threshold >= 0 {
-                            ws.put_cached_chunk(key, version, threshold, body)
+                            if let d = ws.dedup {
+                                d.put(key, version, threshold, Shared(body.copy()))
+                            }
                             compressed.push(Compressed { key: key, version: version, body: body, threshold: threshold })
                         }
                     },
@@ -964,6 +1008,7 @@ pub struct Sending {
     big_bytes: usize = 0
     // The shared packets compressed since they were last taken.
     compressed: List<Compressed>
+    chunk_dedup: SharedChunkDedup
     inline_buf: List<u8> = List<u8>()
     /// Whether `--contain-test codec` is on, for the crash rig (CAL-1046).
     pub contain_test: bool = false
@@ -988,7 +1033,7 @@ impl Sending {
         let to_small = small_jobs.sender()
         let done = Receiver<Encoded>()
         let to_done = done.sender()
-        return Sending { waker: none, no_waker: false, jobs: jobs, to_jobs: to_jobs, small_jobs: small_jobs, to_small: to_small, done: done, to_done: to_done, started: 0, most: most.max(1), batches_away: 0, compressed: List<Compressed>(), idle_nanos: idle_nanos, trimmed: trimmed, exited: exited }
+        return Sending { waker: none, no_waker: false, jobs: jobs, to_jobs: to_jobs, small_jobs: small_jobs, to_small: to_small, done: done, to_done: to_done, started: 0, most: most.max(1), batches_away: 0, compressed: List<Compressed>(), chunk_dedup: SharedChunkDedup.new(), idle_nanos: idle_nanos, trimmed: trimmed, exited: exited }
     }
 
     /// Sending, with no codec thread started yet.
@@ -1290,7 +1335,7 @@ impl Sending {
                 let waker = self.waker!
                 let trim_tx: Sender<u32>? = if let tx = self.trimmed { some(tx.share()) } else { none }
                 let exit_tx: Sender<bool>? = if let tx = self.exited { some(tx.share()) } else { none }
-                _ = unsafe { Thread.spawn(CodecThread { jobs: self.small_jobs.share(), done: self.to_done.share(), waker: waker, idle_nanos: self.idle_nanos, trimmed: trim_tx, exited: exit_tx }) }
+                _ = unsafe { Thread.spawn(CodecThread { jobs: self.small_jobs.share(), done: self.to_done.share(), waker: waker, dedup: self.chunk_dedup.share(), idle_nanos: self.idle_nanos, trimmed: trim_tx, exited: exit_tx }) }
                 self.small_started = true
             }
             return true
@@ -1301,7 +1346,7 @@ impl Sending {
             let waker = self.waker!
             let trim_tx: Sender<u32>? = if let tx = self.trimmed { some(tx.share()) } else { none }
             let exit_tx: Sender<bool>? = if let tx = self.exited { some(tx.share()) } else { none }
-            _ = unsafe { Thread.spawn(CodecThread { jobs: self.jobs.share(), done: self.to_done.share(), waker: waker, idle_nanos: self.idle_nanos, trimmed: trim_tx, exited: exit_tx }) }
+            _ = unsafe { Thread.spawn(CodecThread { jobs: self.jobs.share(), done: self.to_done.share(), waker: waker, dedup: self.chunk_dedup.share(), idle_nanos: self.idle_nanos, trimmed: trim_tx, exited: exit_tx }) }
             self.started += 1
         }
         return true
