@@ -5,9 +5,10 @@ module tools.run_inline_tests
 //
 //     calx tools/run_inline_tests.calx [--release]
 //
-// Each file found runs with `calx test`, debug by default. In debug, the tests in `ALONE` run in
-// a `calx test` of their own: one with more tests runs them in batched workers, whose leak check
-// counts what a panic an `isolate` caught on a spawned thread left (CLX-716).
+// Each file found runs with `calx test`, debug by default, and each run must pass and run as many
+// tests as the file was found to have. In debug, the tests in `ALONE` run in a `calx test` of
+// their own: one with more tests runs them in batched workers, whose leak check counts what a
+// panic an `isolate` caught on a spawned thread left (CLX-716).
 
 import std.cli.{cli}
 import std.fs.{glob, read_text}
@@ -16,15 +17,90 @@ import std.process.{Command, exit}
 import std.time.{Instant}
 import tools.repo.{die, find_calx, root}
 
-/// Tests that run alone in debug, by file (CLX-716).
+/// Tests that run alone in debug, by file. Remove an entry once CLX-716 is fixed.
 const ALONE: [(str, str); 1] = [("src/server/network.calx", "worker_panic_on_wake")]
 
-/// The names of the `@test` functions in `text`, in order.
+/// Where `line`, outside any string, opens a raw block string, the line that closes it: `"`
+/// and as many `#`s as opened it. A raw string is a block only where its `#"` ends the line.
+fn raw_block_closer(line: String) -> String? {
+    let b = line.trim_end().to_bytes()
+    let n = b.len()
+    // What the scan is inside: b's' an ordinary string, b'c' code in a string's `{}`.
+    var stack = List<u8>()
+    var i = 0usize
+    while i < n {
+        let c = b[i]
+        if not stack.is_empty() and stack[stack.len() - 1] == b's' {
+            if c == b'\\' {
+                i += 2
+            } else {
+                if c == b'"' { _ = stack.pop() }
+                if c == b'{' { stack.push(b'c') }
+                i += 1
+            }
+            continue
+        }
+        if c == b'/' and i + 1 < n and b[i + 1] == b'/' { return none }
+        if c == b'"' {
+            stack.push(b's')
+            i += 1
+            continue
+        }
+        if c == b'{' and not stack.is_empty() {
+            stack.push(b'c')
+            i += 1
+            continue
+        }
+        if c == b'}' and not stack.is_empty() {
+            _ = stack.pop()
+            i += 1
+            continue
+        }
+        // A byte literal, such as b'"'.
+        if c == b'b' and i + 1 < n and b[i + 1] == b'\'' {
+            i += 2
+            while i < n and b[i] != b'\'' {
+                if b[i] == b'\\' { i += 1 }
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        if c == b'#' {
+            var hashes = 0usize
+            while i + hashes < n and b[i + hashes] == b'#' { hashes += 1 }
+            if i + hashes < n and b[i + hashes] == b'"' {
+                var closer = String("\"")
+                for _ in 0..hashes { closer.push_str("#") }
+                let start = i + hashes + 1
+                if start == n { return some(closer) }
+                // One on a single line ends at its closer, so skip to just past it.
+                let rest = line[start..]
+                i = n
+                if let at = rest.find(closer.copy()) { i = start + at + closer.len() }
+                continue
+            }
+            i += hashes
+            continue
+        }
+        i += 1
+    }
+    return none
+}
+
+/// The names of the `@test` functions in `text`, in order. Only an annotation at the start of a
+/// line counts: one in a comment or an ordinary string doesn't start a line, and a raw block
+/// string's lines are skipped.
 fn test_names(text: String) -> List<String> {
     var names = List<String>()
     var marked = false
+    var closer: String? = none
     for raw in text.lines() {
-        let line = raw.trim()
+        let line = raw.trim_end()
+        if closer != none {
+            if some(line.trim()) == closer { closer = none }
+            continue
+        }
         var rest = line.copy()
         if line == "@test" {
             marked = true
@@ -34,21 +110,37 @@ fn test_names(text: String) -> List<String> {
             marked = true
             rest = line["@test ".len()..].trim()
         }
-        if not marked { continue }
-        if rest.starts_with("fn ") {
-            let after = rest["fn ".len()..]
-            let end = (after.find("(") ?? after.len()).min(after.find("<") ?? after.len())
-            names.push(after[..end].trim())
-            marked = false
-        } else if not rest.is_empty() and not rest.starts_with("//") {
-            marked = false
+        if marked {
+            if rest.starts_with("fn ") {
+                let after = rest["fn ".len()..]
+                let end = (after.find("(") ?? after.len()).min(after.find("<") ?? after.len())
+                names.push(after[..end].trim())
+                marked = false
+            } else if not rest.trim().is_empty() and not rest.trim().starts_with("//") {
+                marked = false
+            }
         }
+        closer = raw_block_closer(line)
     }
     return names
 }
 
-/// Runs `calx test` on `file` with `names`, all its tests where empty; true when they passed.
-fn run(calx: String, file: String, release: bool, names: List<String>) -> bool {
+/// How many tests `calx test`'s output says ran, from its "N passed, M failed" line.
+fn ran_count(output: String) -> usize? {
+    for line in output.lines() {
+        let words = line.trim().split(" ")
+        if words.len() >= 4 and words[1] == "passed," and words[3].starts_with("failed") {
+            let passed = usize.parse(words[0]) else return none
+            let failed = usize.parse(words[2]) else return none
+            return some(passed + failed)
+        }
+    }
+    return none
+}
+
+/// Runs `calx test` on `file` with `names`, all its tests where empty, which must run `expected`
+/// tests; true when they did and passed.
+fn run(calx: String, file: String, release: bool, names: List<String>, expected: usize) -> bool {
     var args = List<String>()
     args.push(String("test"))
     if release { args.push(String("--release")) }
@@ -61,15 +153,16 @@ fn run(calx: String, file: String, release: bool, names: List<String>) -> bool {
     }
     let secs = unsafe { Instant.now() }.secs_since(began)
     let what = if names.is_empty() { file.copy() } else { "{file} ({names.len()} named)" }
-    let lines = out.text().trim().lines()
-    let summary = if lines.is_empty() { String("") } else { lines[lines.len() - 1].copy() }
-    if out.status.success() {
-        println("ok   {what}: {summary} [{secs:.1}s]")
-    } else {
-        println("FAIL {what} [{secs:.1}s]:\n{out.text()}{out.error_text()}")
+    let ran = ran_count(out.text())
+    if out.status.success() and ran == some(expected) {
+        println("ok   {what}: ran {expected} [{secs:.1}s]")
+        flush()
+        return true
     }
+    let count = if let r = ran { "{r}" } else { String("no count") }
+    println("FAIL {what} [{secs:.1}s]: {out.status}, ran {count} of {expected}\n{out.text()}{out.error_text()}")
     flush()
-    return out.status.success()
+    return false
 }
 
 /// Runs the tests written in the program's own source files.
@@ -83,16 +176,18 @@ pub fn main() {
     let args = Args.parse()
     let base = root()
     let calx = find_calx()
-    var files = List<String>()
+    var files = List<(String, List<String>)>()
     for path in glob("{base}/src/**/*.calx")! {
         let rel = path[base.len() + 1..].replace("\\", "/")
         if rel.starts_with("src/test/") { continue }
         let text = read_text(path.copy())! ?? die("run_inline_tests: {rel} isn't UTF-8")
-        if not test_names(text).is_empty() { files.push(rel) }
+        let names = test_names(text)
+        if not names.is_empty() { files.push((rel, names)) }
     }
+    files.sort_by(|a, b| a.0.cmp(b.0))
     if files.is_empty() { die("run_inline_tests: no file under src/ outside src/test/ has a @test") }
     var failed = 0u32
-    for file in files {
+    for (file, all) in files {
         var alone = List<String>()
         if not args.release {
             for (f, name) in ALONE {
@@ -100,17 +195,12 @@ pub fn main() {
             }
         }
         if alone.is_empty() {
-            if not run(calx.copy(), file.copy(), args.release, []) { failed += 1 }
+            if not run(calx.copy(), file.copy(), args.release, [], all.len()) { failed += 1 }
             continue
         }
-        let all = test_names(read_text("{base}/{file}")! ?? "")
         var rest = List<String>()
         for n in all {
-            var lone = false
-            for a in alone {
-                if n == a { lone = true }
-            }
-            if lone { continue }
+            if alone.contains(n) { continue }
             // `calx test` runs every test whose name holds one given, so no name given may be
             // part of a test meant to run alone.
             for a in alone {
@@ -118,12 +208,10 @@ pub fn main() {
             }
             rest.push(n.copy())
         }
+        if not run(calx.copy(), file.copy(), false, rest.copy(), rest.len()) { failed += 1 }
+        // Each must run exactly one test, so a name that's gone or misspelled fails here.
         for a in alone {
-            if not all.contains(a) { die("run_inline_tests: {file} has no test {a} to run alone") }
-        }
-        if not run(calx.copy(), file.copy(), false, rest) { failed += 1 }
-        for a in alone {
-            if not run(calx.copy(), file.copy(), false, [a.copy()]) { failed += 1 }
+            if not run(calx.copy(), file.copy(), false, [a.copy()], 1) { failed += 1 }
         }
     }
     if failed > 0 {
@@ -136,4 +224,41 @@ pub fn main() {
 fn finds_test_names() {
     let text = String("@test\nfn alpha() \{\}\n\n@test fn beta() \{\}\n@test\n// note\nfn gamma<T>() \{\}\nfn helper() \{\}\n")
     assert(test_names(text) == [String("alpha"), String("beta"), String("gamma")])
+}
+
+@test
+fn skips_tests_in_comments_and_strings() {
+    // A comment, an ordinary string, a single-line raw string, a raw block string whose lines
+    // start at the margin, and a byte literal that looks like a quote before a real test.
+    let text = String(###"
+        // @test
+        // fn in_comment() {}
+        const A: str = "@test fn in_string() {}"
+        const B: str = #"@test fn in_raw() {}"#
+        const C: str = ##"
+        @test
+        fn in_block() {}
+        "##
+        const D: u8 = b'"'
+        @test
+        fn real() {}
+        "###)
+    assert(test_names(text) == [String("real")])
+}
+
+@test
+fn opens_raw_blocks_only_at_the_end_of_a_line() {
+    assert(raw_block_closer(##"    let s = #""##) == some(String("\"#")))
+    assert(raw_block_closer(##"    let s = ###""##) == some(String("\"###")))
+    assert(raw_block_closer(##"    let s = #"one line"#"##) == none)
+    assert(raw_block_closer(##"    let s = "a #""##) == none)
+    assert(raw_block_closer(##"    let s = 1 // #""##) == none)
+}
+
+@test
+fn counts_what_ran() {
+    assert(ran_count(String("ok    a\nok    b\n2 passed, 0 failed (0.01 s)\n")) == some(2usize))
+    assert(ran_count(String("FAIL  a: exit status 101\n0 passed, 1 failed (0.01 s)\n")) == some(1usize))
+    assert(ran_count(String("0 passed, 0 failed (0.00 s)\n")) == some(0usize))
+    assert(ran_count(String("error: no such file\n")) == none)
 }
