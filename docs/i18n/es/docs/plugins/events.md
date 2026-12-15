@@ -86,20 +86,78 @@ Un cliente puede disparar algunos eventos tan a menudo como quiera: `"status_pin
 
 Un manejador que debe ver cada evento de un cliente, como la comprobación de movimiento de un anticheat, tiene que tardar bastante menos de una cuarta parte del presupuesto del tick con todos los eventos de ese cliente en un tick: pasado eso, los movimientos del cliente se rechazan hasta un tick posterior. El servidor responde una petición de sugerencias por jugador y tick, como vanilla.
 
+## Eventos propios de un plugin {#a-plugins-own-events}
+
+Una struct con `@event` y un nombre es un evento que el plugin define al cargar. Cada campo se envía a los suscriptores; uno con `@mutable` lo pueden cambiar ellos, y el resto es de solo lectura. Un campo no puede ser opcional. `fire` ejecuta los suscriptores antes de volver, con el orden y la cancelación de arriba, y devuelve si el evento terminó cancelado y sus campos tal como los dejaron.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{event, plugin}
+
+@plugin(id: "homes", name: "Homes", version: "1.0.0")
+pub struct Homes {
+    teleport: Teleport
+}
+
+@event("teleport")
+pub struct Teleport {
+    pub player: u64 = 0
+    pub home: String = ""
+    @mutable
+    pub delay: i32 = 0
+}
+
+// The ticks to wait before the teleport, or none where a subscriber cancelled it.
+pub fn delay(ctx: GlobalCtx, player: u64, home: own String) -> i32? ! AbiError {
+    let sent = Teleport { player: player, home: home, delay: 60 }
+    let fired = try sent.fire(ctx)
+    if fired.cancelled {
+        return none
+    }
+    return some(fired.event.delay)
+}
+```
+
+Otro plugin se suscribe con `@on` y el plugin y el nombre del evento, y depende de ese plugin para que cargue antes. La carga falla si el evento no está; con `optional: true`, en cambio, el manejador se deja fuera.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "quick", name: "Quick", version: "1.0.0")
+pub struct Quick {
+    faster: Faster
+}
+
+// Nobody waits more than a second.
+@on("homes:teleport", priority: Priority.Early, optional: true)
+pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
+    let delay: i32? = e.get("delay")
+    if (delay ?? 0) > 20 {
+        try ctx.event_set_field(String("delay"), to_bytes(Tag.Int(20)))
+    }
+}
+```
+
+Los manejadores se ejecutan en el ámbito de quien dispara el evento, y solo los que tienen un contexto que encaja: `RegionCtx` en una región, `GlobalCtx` en la fase global y `u64` en cualquiera de los dos. Cada uno se ejecuta como una llamada a un servicio, con lo que le queda a la llamada de quien dispara, y junto con los servicios a los que llaman llegan como mucho a 4 llamadas de profundidad. Un manejador que falla no cambia nada, y el siguiente se ejecuta. Uno detenido por falta de tiempo tampoco cambia nada y, como tras el `budget_exceeded` de una llamada a un servicio, ningún manejador posterior se ejecuta en ese disparo; su siguiente llamada se ejecuta como antes. Un plugin no recibe sus propios eventos. El host comprueba los nombres de los campos de un disparo, no sus tipos, así que un manejador que lee un campo como otro tipo obtiene none de `e.get`. Si ningún manejador asigna un campo, quien dispara recibe los mismos bytes que envió.
+
+Una recarga en vivo mantiene el ID del evento y sus suscriptores. La nueva versión puede añadir campos, pero una que quita un campo o cambia su tipo o si es modificable no se recarga.
+
 ## Llamadas {#calls}
 
 Los atributos hacen estas llamadas; un plugin sin el SDK las hace por su cuenta.
 
 | Llamada | Devuelve | Falla con |
 | --- | --- | --- |
-| `event_subscribe` | Suscribe a un evento con una prioridad, al cargar. `@on` la llama. | `conflict` para una segunda suscripción con la misma prioridad, `wrong_phase` después de la carga. |
+| `event_subscribe` | Suscribe a un evento con una prioridad, al cargar. `@on` la llama. | `conflict` para una segunda suscripción con la misma prioridad, `denied` para un evento del propio plugin, `wrong_phase` después de la carga. |
 | `event_cancel` | Cancela el evento actual o anula su cancelación. | `denied` en un manejador `Observe` o donde el evento no se puede cancelar, `wrong_phase` fuera de un manejador de eventos. |
 | `event_cancelled` | Si el evento actual está cancelado hasta el momento. | `wrong_phase` fuera de un manejador de eventos. |
 | `event_set_field` | Cambia uno de los campos modificables del evento actual, como NBT. Con bytes vacíos se omite un campo opcional. | `not_found` para un campo que el evento no tiene, `denied` para uno que no es modificable o que ya no se puede cambiar, o en un manejador `Observe`, `bad_argument` para un valor de tipo incorrecto. |
-| `event_define` | Define un evento propio del plugin, al cargar, a partir de una struct `@event`. | |
-| `event_fire` | Dispara uno de los eventos del plugin y ejecuta sus suscriptores en este ámbito. | |
-
-Aún no están en el host: `event_define`, `event_fire`. Un plugin con un componente `@event` no carga y da `unsupported` hasta que lo estén.
+| `event_define` | Define un evento propio del plugin, al cargar, a partir de una struct `@event`, y devuelve su ID. | `bad_argument` para un nombre o un esquema incorrecto, `conflict` para un nombre definido dos veces en una carga, `budget_exceeded` pasados 256 eventos. |
+| `event_lookup` | Busca un evento de otro plugin por el ID del plugin y el nombre del evento, al cargar. `@on` la llama. | `not_found` si el plugin no está cargado o no tiene ese evento. |
+| `event_fire` | Dispara uno de los eventos del plugin, ejecuta sus suscriptores en este ámbito y devuelve si terminó cancelado y sus campos. | `denied` para un evento de otro plugin y en `on_unload`, la llamada de un proveedor de permisos o una llamada `mob_ai`, `not_found` para uno desconocido, `bad_argument` para una carga útil sin exactamente los campos del evento, con el nombre de un campo repetido o escrito de una forma más larga de lo necesario, o con un byte cero sin codificar en una cadena, haya suscriptores o no, `wrong_phase` al cargar. |
 
 ## Eventos {#events}
 
