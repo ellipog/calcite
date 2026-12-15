@@ -219,6 +219,25 @@ test('what the directory sends is checked before a page shows it', () => {
 	assert.deepEqual(view.directory.tags, ['ok']);
 	assert.equal(projectOf([cleaned]).releases[0].published, '', 'no date rather than a wrong one');
 
+	const page = odd({
+		description: 7,
+		commands: ['/ferry', 'ferry', '/ferry', 3, `/${'x'.repeat(128)}`],
+		trailer: 'javascript:alert(1)',
+		downloads: -4,
+		trend: 'up',
+	});
+	assert.ok(page);
+	assert.equal(page.description, null);
+	assert.deepEqual(page.commands, ['/ferry'], 'commands start with /, at most 128 characters, none twice');
+	assert.equal(page.trailer, null, 'an https trailer only');
+	assert.equal(page.downloads, 0);
+	assert.equal(page.trend, 0);
+	const described = listingOf(good);
+	assert.ok(described.description?.startsWith('# '));
+	assert.deepEqual(described.commands, ['/ferry', '/ferry list']);
+	assert.equal(described.trailer, 'https://example.invalid/pillowferry/video');
+	assert.equal(listingOf(NEWEST[0]).description, undefined);
+
 	assert.equal(imageOf({ url: '/media/x.png', alt: 7, width: 2, height: 2 })?.alt, '');
 	assert.equal(imageSrc('/media/x.png'), '/media/x.png');
 	for (const bad of ['//evil.invalid/x.png', '/\\evil', 'data:image/png;base64,AA', 'http://media.example.invalid/x.png', null]) assert.equal(imageSrc(bad), null, String(bad));
@@ -285,8 +304,13 @@ test('filters, search and order', () => {
 	assert.equal(rank(plugins, 'snailpress', 'auto', words)[0].id, 'snailpress');
 	assert.equal(rank(ports, 'flakebinder', 'auto', words)[0].id, 'frostfolio', 'a port’s authors');
 	assert.deepEqual(rank(plugins, 'zzzz-nothing', 'auto', words), []);
-	const updated = rank(plugins, '', 'auto', words).map((p) => p.releases[0].published);
-	assert.deepEqual(updated, [...updated].sort().reverse(), 'newest release first without a query');
+	const trending = rank(plugins, '', 'auto', words).map((p) => p.trend);
+	assert.deepEqual(trending, [...trending].sort((a, b) => b - a), 'rising fastest first without a query');
+	const popular = rank(plugins, '', 'popular', words).map((p) => p.downloads);
+	assert.deepEqual(popular, [...popular].sort((a, b) => b - a), 'most downloaded first');
+	assert.equal(plugins.find((p) => p.id === 'pillowferry')?.downloads, NEWEST.find((l) => l.id === 'pillowferry')?.downloads);
+	const updated = rank(plugins, '', 'updated', words).map((p) => p.releases[0].published);
+	assert.deepEqual(updated, [...updated].sort().reverse(), 'newest release first');
 	assert.equal(tagLabel(STORE_EN, 'client:vanilla'), 'Vanilla client');
 	assert.equal(tagLabel(STORE_EN, 'client:Fabric'), 'Fabric');
 });
