@@ -4282,6 +4282,8 @@ pub struct Network {
     plugin_hosts: u64 = 0
     permission_paths: Paths? = none
     plugin_commands: Merged? = none
+    commands_cache: List<(i32, u32, Shared<List<u8>>)> = []
+    command_fanout_cache: List<(i32, u32, i32, Shared<List<u8>>, List<u8>)> = []
     command_version: u64 = 0
     permission_cursor: usize = 0
     permission_restore: usize = 0
@@ -21789,6 +21791,8 @@ impl Network {
         self.permission_paths = none
         self.permission_restore = self.connections.len()
         self.plugin_commands = none
+        self.commands_cache.clear()
+        self.command_fanout_cache.clear()
         if version != 0 {
             let registry = self.driver!.host.registered_commands()!
             self.plugin_commands = some(registry.merge(full_tree_for(self.world_features())))
@@ -21851,8 +21855,44 @@ impl Network {
                 con.command_sync = none
                 con.command_grants.clear()
                 con.command_access = none
-                let commands = tree(level, self.world_features())
-                self.send(mut con, commands, State.Play)
+                let features = self.world_features()
+                if self.dry != none {
+                    let commands = tree(level, features)
+                    self.send(mut con, commands, State.Play)
+                } else {
+                    let registries = self.world.registries.copy()
+                    let bytes = cached_commands_packet(mut self.commands_cache, level, features, registries)
+                    let packet = bytes.value.copy()
+                    var fan = self.fanout_of(packet)
+                    if not self.sending.contain_test and fan.threshold >= 0 {
+                        for (cached_level, cached_features, cached_threshold, compressed, framed) in self.command_fanout_cache {
+                            if cached_level == level and cached_features == features and cached_threshold == fan.threshold {
+                                fan.compressed = some(compressed.copy())
+                                fan.framed = some(framed.copy())
+                                break
+                            }
+                        }
+                    }
+                    if self.sending.contain_test {
+                        self.send_bytes(mut con, packet.copy())
+                    } else {
+                        self.send_fanout_con(mut con, mut fan, packet)
+                    }
+                    if let compressed = fan.compressed {
+                        if let framed = fan.framed {
+                            var found = false
+                            for (cached_level, cached_features, cached_threshold, _, _) in self.command_fanout_cache {
+                                if cached_level == level and cached_features == features and cached_threshold == fan.threshold {
+                                    found = true
+                                    break
+                                }
+                            }
+                            if not found {
+                                self.command_fanout_cache.push((level, features, fan.threshold, compressed.copy(), framed.copy()))
+                            }
+                        }
+                    }
+                }
             }
             return
         }
@@ -128337,6 +128377,17 @@ pub fn encode_play_with<T: Wire + Packet>(p: T, registries: Shared<Registries>?)
         return failed.into_bytes()
     }
     return w.into_bytes()
+}
+
+pub fn cached_commands_packet(cache: mut List<(i32, u32, Shared<List<u8>>)>, level: i32, features: u32, registries: Shared<Registries>?) -> Shared<List<u8>> {
+    for (cached_level, cached_features, packet) in cache {
+        if cached_level == level and cached_features == features {
+            return packet.copy()
+        }
+    }
+    let packet = Shared(encode_play_with(tree(level, features), registries))
+    cache.push((level, features, packet.copy()))
+    return packet
 }
 
 // The ID and the problem of a play packet `encode_play` couldn't write, or none for a packet
