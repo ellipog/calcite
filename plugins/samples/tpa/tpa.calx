@@ -1,129 +1,202 @@
-// Sample addon 4 of 5: teleport requests.
-// Stresses messages between region instances, and handing a player from one region to another.
-// /tpa <player> asks to teleport to someone. They can /tpaccept or /tpdeny, and the request expires.
-// The two players are usually in different regions, so every step is a message.
-// Imagined Calx syntax from Phase 0. Nothing here compiles yet. ../README.md explains the conventions.
+import calcite.{AbiError, Location, Player, PlayerInfo, RegionCtx, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, Task}
+import calcite.attrs.{Owner, command, config, message, nbt, permission, plugin, session, task}
+import calcite.kit.{Delivery, Nbt, Source, TaskOn, Text, To, from_bytes, tell, to_bytes}
+import std.nbt.{Tag}
 
-@plugin(id: "tpa", name: "Teleport requests", version: "0.1.0", api: 1)
-module tpa
-
-import calcite.{Player, PlayerRef, Task, Text, Permission, Ticks, TeleportError, everyone}
+@plugin(id: "tpa", name: "Teleport requests", version: "0.2.0")
+pub struct TeleportRequests {
+    config: Config
+    use_tpa: UseTpa
+    incoming: Incoming
+    request: Request
+    accepted: Accepted
+    refused: Refused
+    expire: Expire
+    tpa: Tpa
+    tpaccept: Tpaccept
+    tpdeny: Tpdeny
+}
 
 @config
-struct Config {
-    expire_after: Ticks = Ticks.seconds(60)
+pub struct Config {
+    pub expire_ticks: i32 = 1200
 }
 
-@permission("tpa.use", default: everyone)
-const USE: Permission
+@permission("tpa.use")
+pub struct UseTpa {}
 
-// Messages hold plain values only: no views, no closures. A PlayerRef is a handle (D24), so it can go in one.
-@message
-struct Request {
-    from: PlayerRef
+@nbt
+pub struct Pending {
+    pub sender: u64
+    pub name: String
+    pub expiry: u64
+    pub sequence: u64
 }
 
-@message
-struct Accepted {
-    by: PlayerRef
+@session(per: Owner.Player)
+pub struct Incoming {
+    pub requests: List<Pending> = []
+    pub sequence: u64 = 0
 }
 
-@message
-struct Refused {
-    by_name: String
-    reason: Reason
+@message(region: "receive_request")
+pub struct Request {
+    pub sender: u64
+    pub target: u64
+    pub name: String
 }
 
-enum Reason {
-    Denied
-    Expired
+@message(region: "receive_accepted")
+pub struct Accepted {
+    pub sender: u64
+    pub target: u64
+    pub name: String
 }
 
-// Requests waiting for this player's answer, oldest first, each with the task that expires it.
-@session(per: Player)
-struct Incoming {
-    requests: LinkedMap<PlayerRef, Task> = {}
+@message(region: "receive_refused")
+pub struct Refused {
+    pub sender: u64
+    pub name: String
+    pub expired: bool
 }
 
-region {
-    // A PlayerRef argument completes from online players in every region, using the player directory
-    // the host snapshots at the start of each tick. Any region can read the directory.
-    @command("tpa", permission: USE)
-    fn tpa(p: Player, target: PlayerRef) ! Text {
-        if target == p.ref() {
-            fail t"<red>You can't send a request to yourself."
+@nbt
+pub struct Deadline {
+    pub target: u64
+    pub sender: u64
+    pub sequence: u64
+}
+
+fn online(ctx: RegionCtx, raw: u64) -> PlayerInfo? ! AbiError {
+    for info in try ctx.server_players() {
+        if info.player == raw { return some(info.copy()) }
+    }
+    return none
+}
+
+@command("tpa", requires: "tpa.use")
+pub fn tpa(ctx: RegionCtx, src: Source, target: Player) -> Text ! Text {
+    let p = src.player() else fail Text.plain("Only players can make teleport requests.")
+    if p.raw == target.raw { fail Text.plain("You can't send a request to yourself.") }
+    let name = try ctx.player_name(p)
+    let target_name = try ctx.player_name(target)
+    if (try online(ctx, target.raw)) == none { fail Text.plain("{target_name} isn't online.") }
+    try Request { sender: p.raw, target: target.raw, name: name }.send(ctx, To.Player(target), Delivery {})
+    return Text.plain("Request sent to {target_name}.")
+}
+
+fn button(label: String, color: String, line: String) -> Tag {
+    var click = LinkedMap<String, Tag>()
+    click.insert(String("action"), Tag.String(String("run_command")))
+    click.insert(String("command"), Tag.String(line.copy()))
+    var fields = LinkedMap<String, Tag>()
+    fields.insert(String("text"), Tag.String(label.copy()))
+    fields.insert(String("color"), Tag.String(color.copy()))
+    fields.insert(String("click_event"), Tag.Compound(click))
+    return Tag.Compound(fields)
+}
+
+fn cancel_expiry(ctx: RegionCtx, raw: u64) ! AbiError {
+    if let err(e) = ctx.task_cancel(Task { raw: raw }) {
+        if e.code != STATUS_STALE_HANDLE { fail e }
+    }
+}
+
+fn receive_request(ctx: RegionCtx, m: Request) ! AbiError {
+    if (try online(ctx, m.sender)) == none { return }
+    if (try online(ctx, m.target)) == none { return }
+    let p = Player { raw: m.target }
+    var incoming = try Incoming.of(ctx, p)
+    if let at = incoming.requests.position(|r| r.sender == m.sender) {
+        let old = incoming.requests.remove(at)
+        try cancel_expiry(ctx, old.expiry)
+    }
+    incoming.sequence += 1
+    let delay = u32.wrap((try Config.get(ctx)).expire_ticks.max(1))
+    let data = Deadline { target: p.raw, sender: m.sender, sequence: incoming.sequence }
+    let expiry = try Expire.after(ctx, TaskOn.Player(p), delay, 0, to_bytes(data.to_nbt()))
+    incoming.requests.push(Pending { sender: m.sender, name: m.name.copy(), expiry: expiry.raw, sequence: incoming.sequence })
+    try incoming.put(ctx, p)
+    let notice = Tag.List([
+        Tag.String("{m.name} wants to teleport to you. "),
+        button("[Accept]", "green", "/tpaccept {m.name}"),
+        Tag.String(String(" ")),
+        button("[Deny]", "red", "/tpdeny {m.name}"),
+    ])
+    try ctx.player_send(p, to_bytes(notice), false)
+}
+
+fn refused(ctx: RegionCtx, p: Player, sender: u64, expired: bool) ! AbiError {
+    if (try online(ctx, sender)) == none { return }
+    let name = try ctx.player_name(p)
+    try Refused { sender: sender, name: name, expired: expired }.send(ctx, To.Player(Player { raw: sender }), Delivery {})
+}
+
+@task
+pub fn expire(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let ok(data) = Deadline.from_nbt(try from_bytes(captures)) else fail AbiError { code: STATUS_BAD_LAYOUT }
+    if (try online(ctx, data.target)) == none { return }
+    let p = Player { raw: data.target }
+    var incoming = try Incoming.of(ctx, p)
+    let at = incoming.requests.position(|r| r.sender == data.sender and r.sequence == data.sequence) else return
+    _ = incoming.requests.remove(at)
+    try incoming.put(ctx, p)
+    try refused(ctx, p, data.sender, true)
+}
+
+fn take_request(ctx: RegionCtx, p: Player, name: String?) -> Pending? ! AbiError {
+    var incoming = try Incoming.of(ctx, p)
+    var at = incoming.requests.len()
+    while at > 0 {
+        at -= 1
+        let request = incoming.requests[at].copy()
+        if let given = name {
+            if given.to_lower_root() != request.name.to_lower_root() { continue }
         }
-        if not target.online() {
-            fail t"<red>{target.name()} isn't online."
-        }
-        // Delivered at the end of this tick and handled in target's region at the start of the next (D50).
-        // If target logs out first, it's dropped.
-        send target Request { from: p.ref() }
-        p.send(t"<green>Request sent to <white>{target.name()}</white>.")
+        _ = incoming.requests.remove(at)
+        try cancel_expiry(ctx, request.expiry)
+        try incoming.put(ctx, p)
+        return some(request)
     }
+    return none
+}
 
-    // Messages to a player run in the player's region, with a view of them.
-    @receive
-    fn request(p: Player, m: Request) {
-        let incoming = p.data(Incoming)
-        if let old = incoming.requests.remove(m.from) {
-            old.cancel()
-        }
-        let from = m.from
-        let expiry = p.after(ticks: config.expire_after) |p| {
-            if p.data(Incoming).requests.remove(from) != none {
-                send from Refused { by_name: p.name(), reason: Reason.Expired }
-            }
-        }
-        incoming.requests.put(from, expiry)
-        let accept = t"<green>[Accept]".on_click(run: "/tpaccept " + from.name())
-        let deny = t"<red>[Deny]".on_click(run: "/tpdeny " + from.name())
-        p.send(t"<white>{from.name()}</white> <gray>wants to teleport to you. " + accept + t" " + deny)
+@command("tpaccept", requires: "tpa.use")
+pub fn tpaccept(ctx: RegionCtx, src: Source, from: String?) -> Text ! Text {
+    let p = src.player() else fail Text.plain("Only players can accept teleport requests.")
+    let req = (try take_request(ctx, p, from)) else fail Text.plain("No request to accept.")
+    if (try online(ctx, req.sender)) == none { return Text.plain("{req.name} logged out.") }
+    let name = try ctx.player_name(p)
+    try Accepted { sender: req.sender, target: p.raw, name: name }.send(ctx, To.Player(Player { raw: req.sender }), Delivery {})
+    return Text.plain("Accepted {req.name}'s request.")
+}
+
+@command("tpdeny", requires: "tpa.use")
+pub fn tpdeny(ctx: RegionCtx, src: Source, from: String?) -> Text ! Text {
+    let p = src.player() else fail Text.plain("Only players can deny teleport requests.")
+    let req = (try take_request(ctx, p, from)) else fail Text.plain("No request to deny.")
+    try refused(ctx, p, req.sender, false)
+    return Text.plain("Denied {req.name}'s request.")
+}
+
+fn receive_accepted(ctx: RegionCtx, m: Accepted) ! AbiError {
+    if (try online(ctx, m.sender)) == none { return }
+    let p = Player { raw: m.sender }
+    let target = (try online(ctx, m.target)) else {
+        try tell(ctx, p, Text.plain("{m.name} logged out."))
+        return
     }
-
-    // With no name, answers the newest request.
-    @command("tpaccept", permission: USE)
-    fn tpaccept(p: Player, from: PlayerRef? = none) ! Text {
-        let who = take_request(p, from) else fail t"<red>No request to accept."
-        send who Accepted { by: p.ref() }
-        p.send(t"<green>Accepted. <white>{who.name()}</white> is on the way.")
-    }
-
-    @command("tpdeny", permission: USE)
-    fn tpdeny(p: Player, from: PlayerRef? = none) ! Text {
-        let who = take_request(p, from) else fail t"<red>No request to deny."
-        send who Refused { by_name: p.name(), reason: Reason.Denied }
-        p.send(t"<gray>Denied.")
-    }
-
-    @receive
-    fn accepted(p: Player, m: Accepted) {
-        // The host works out where m.by is at the tick barrier, so p lands on their position at that
-        // moment, not where they were when they accepted. If m.by is in another region or dimension,
-        // p is handed over there, chunks loading first. If it can't happen, on_fail runs in p's region.
-        p.teleport_to(m.by, on_fail: |p, why| {
-            match why {
-                TeleportError.TargetOffline => p.send(t"<red>{m.by.name()} logged out."),
-                _ => p.send(t"<red>The teleport didn't work."),
-            }
-        })
-        p.send(t"<green>Teleporting to <white>{m.by.name()}</white>.")
-    }
-
-    @receive
-    fn refused(p: Player, m: Refused) {
-        match m.reason {
-            Reason.Denied => p.send(t"<red>{m.by_name} denied your request."),
-            Reason.Expired => p.send(t"<gray>Your request to {m.by_name} expired."),
-        }
+    let current = try ctx.player_location(p)
+    let destination = Location { world: target.world, x: target.x, y: target.y, z: target.z, yaw: current.yaw, pitch: current.pitch }
+    if let err(_) = ctx.player_teleport(p, destination) {
+        try tell(ctx, p, Text.plain("The teleport didn't work."))
+    } else {
+        try tell(ctx, p, Text.plain("Teleporting to {m.name}."))
     }
 }
 
-// Removes a waiting request and cancels its expiry. With no name, takes the newest.
-fn take_request(p: Player, from: PlayerRef?) -> PlayerRef? {
-    let incoming = p.data(Incoming)
-    let who = from ?? incoming.requests.last_key() else return none
-    let expiry = incoming.requests.remove(who) else return none
-    expiry.cancel()
-    return who
+fn receive_refused(ctx: RegionCtx, m: Refused) ! AbiError {
+    if (try online(ctx, m.sender)) == none { return }
+    let text = if m.expired { "Your request to {m.name} expired." } else { "{m.name} denied your request." }
+    try tell(ctx, Player { raw: m.sender }, Text.plain(text))
 }
