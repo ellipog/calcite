@@ -53,9 +53,40 @@ fn folded_faults() {
     check(replay.disabled and replay.faults == 76, "the folded fault disables at the recorded limit")
 }
 
+// A native call's heap is emptied when it returns, so what it holds between calls is 0; the most
+// it held stays, and so does the most a native stage's scratch heap held, on its owner's guard
+// (CAL-2089).
+fn heap_peaks() {
+    var g = Guard.new("heapy", Budgets { heap_mb: 8 }, 5, 60)!
+    let out = g.run("grow", Budget.Tick, false, || {
+        var xs = List<u64>()
+        for i in 0u64..65536 {
+            xs.push(i)
+        }
+        i32.wrap(xs.len() % 7)
+    })
+    let peak = g.metrics().heap_peak
+    check(out.fault == none and g.heap_used() == 0, "the call's heap is emptied: {g.heap_used()} bytes, {out.fault}")
+    check(peak >= 524288 and peak == g.heap_peak(), "the most the call held: {peak} bytes")
+    let account = g.share_stages()
+    var worker = Guard.new("heapy", Budgets {}, 5, 60, native: false)!
+    worker.stages = some(account.copy())
+    let first = worker.settle("worldgen", Budget.Worldgen, true, 500, some(0), none, 600)
+    account.publish(first, StageReport { world: 0, x: 0, z: 0, logs: [], fault: none }, heap: peak * 2)
+    check(g.metrics().heap_peak == peak * 2, "a stage's scratch heap counts: {g.metrics().heap_peak}")
+    let second = worker.settle("worldgen", Budget.Worldgen, true, 500, some(0), none, 600)
+    account.publish(second, StageReport { world: 0, x: 1, z: 0, logs: [], fault: none }, heap: 1)
+    _ = g.stage_reports(false)
+    check(g.metrics().heap_peak == peak * 2 and g.metrics().stage_calls == 2, "a settle keeps the most: {g.metrics().heap_peak}")
+    check(worker.metrics().heap_peak == peak * 2 and worker.heap_peak() == 0, "a WASM stage's guard has no heap of its own")
+    g.disable()
+    check(g.metrics().heap_peak == 0, "a disabled plugin holds nothing")
+}
+
 pub fn main() {
     mixed_window()
     folded_faults()
+    heap_peaks()
     let scratch = temp_dir()!
     var guard = Guard.new("clock", Budgets { tick_ms: 1 }, 5, 60, native: false)!
     guard.reports = "{scratch}/clock"
@@ -66,7 +97,7 @@ pub fn main() {
     _ = guard.settle("b", Budget.Tick, false, 1, some(0), none, 700)
     let small = guard.metrics()
     check(small.calls == 2 and small.busy_ns == 1300 and guard.busy_micros == 0, "only the legacy counter truncates each call")
-    check(small.heap_bytes == 0 and other.metrics().calls == 0, "guards do not share calls or heaps")
+    check(small.heap_peak == 0 and other.metrics().calls == 0, "guards do not share calls or heaps")
 
     let exact = guard.settle("exact", Budget.Tick, false, 1, some(0), none, 998700)
     check(exact.fault == none and guard.budget_ms(Budget.Tick) == 0, "the exact limit exhausts the tick without a fault")
@@ -87,13 +118,13 @@ pub fn main() {
     _ = guard.settle("early", Budget.Worldgen, false, 1, none, some(Stop.OutOfFuel(detail)), 1)
     check(guard.metrics().budget_hits == 3, "fuel alone counts even before the clock limit")
 
-    check(other.metrics().heap_bytes == other.heap_used(), "the snapshot reads the native heap")
+    check(other.metrics().heap_peak == other.heap_peak(), "the snapshot reads the native heap")
     let failed = other.settle("failed", Budget.Load, true, 1, some(-1), none, 42)
     check(failed.fault!.kind == FaultKind.Failed and other.disabled, "a failed status can disable a plugin")
     let disabled = other.run("disabled", Budget.Load, false, || 1i32)
     let final = other.metrics()
     check(disabled.status == none and final.calls == 1 and final.busy_ns == 42, "disabled calls are not counted")
-    check(final.faults == 1 and final.budget_hits == 0 and final.heap_bytes == 0, "a failed status is not a budget hit")
+    check(final.faults == 1 and final.budget_hits == 0 and final.heap_peak == 0, "a failed status is not a budget hit")
 
     // Terrain workers settle on scratch guards and publish to the owner's
     // shared account. The owner keeps each call's exact nanoseconds.
