@@ -29,6 +29,11 @@ pub const FLAG_MOVE: u32 = 1
 pub const FLAG_LOOK: u32 = 2
 pub const FLAG_JUMP: u32 = 4
 pub const FLAG_TARGET: u32 = 8
+/// A goal a plugin took out of its type's (CAL-1853): it stays in its place, never to start, as
+/// the selector keeps the same bit among its turned-off controls while it has one.
+pub const FLAG_REMOVED: u32 = 16
+/// A goal a plugin moved to another priority, `Wrapped.registered` the one its type gave it.
+pub const FLAG_MOVED: u32 = 32
 
 /// The goals whose workings come later, by kind (CAL-159): `ClimbOnTopOfPowderSnowGoal`, an
 /// endermite's, a silverfish's, a rabbit's and a fox's, used in powder snow (D583, CAL-489).
@@ -649,19 +654,21 @@ pub enum Goal {
     /// An iron golem's (CAL-201): `MoveTowardsTargetGoal`, toward its target; `OfferFlowerGoal`,
     /// with its ticks left offering and the one it offers to; and the target goal
     /// `DefendVillageTargetGoal`, with the player it found, `potentialTarget`, as it last saw them,
-    /// which it holds for ever, as vanilla holds their object (CAL-697).
+    /// which it holds for ever, as vanilla holds their object (CAL-697). Boxed, as a `Follower` is
+    /// four times the size of any other goal's state and each call of a goal moves it whole.
     Towards(Towards)
     Flower(Flower)
-    Defend(Follower?)
+    Defend(Box<Follower?>)
     /// A fish's (CAL-178): `AvoidEntityGoal` of players, and a schooling fish's
     /// `FollowFlockLeaderGoal`.
     Avoid(Avoid)
     Flock(Flock)
     /// A wolf's `BegGoal` (CAL-201).
     Beg(Beg)
-    /// A tame animal's `SitWhenOrderedToGoal` and `FollowOwnerGoal`, a wolf's (CAL-201).
+    /// A tame animal's `SitWhenOrderedToGoal` and `FollowOwnerGoal`, a wolf's (CAL-201), boxed
+    /// as `Defend` is, for the `Follower` it holds.
     Sit
-    FollowOwner(FollowOwner)
+    FollowOwner(Box<FollowOwner>)
     /// A tame animal's `OwnerHurtByTargetGoal` and `OwnerHurtTargetGoal`, a wolf's (CAL-201).
     OwnerHurt(OwnerHurt)
     /// A cat's `OcelotAttackGoal` (CAL-201).
@@ -687,6 +694,154 @@ pub enum Goal {
     Turtle(TurtleGoal)
     /// One whose workings come later, by its `LATER_` kind.
     Later(i32)
+    /// A plugin's, which its plugin's `mob_ai` `goal` op runs (CAL-1853).
+    Plugin(PluginGoal)
+}
+
+/// A plugin's goal: the plugin, by its place among the host's, and the goal's handle, which
+/// `goal_add` gave it (CAL-1853).
+pub struct PluginGoal {
+    pub plugin: u32
+    pub handle: u64
+}
+
+/// A goal plugins take out of a mob type's, by its class's name, where its type adds it at
+/// `priority`, or anywhere for -1 (CAL-1853).
+pub struct GoalRemoval {
+    pub name: String
+    pub priority: i32
+}
+
+/// A goal plugins move to the priority `to`, by its class's name, where its type adds it at
+/// `priority`, or anywhere for -1 (CAL-1853).
+pub struct GoalMove {
+    pub name: String
+    pub priority: i32
+    pub to: i32
+}
+
+/// A goal a plugin adds to a mob type's, after those its type adds as it's made, with its
+/// priority, the controls it takes and whether it ticks every tick (CAL-1853).
+pub struct GoalAdded {
+    pub goal: PluginGoal
+    pub priority: i32
+    pub flags: u32
+    pub every_tick: bool
+}
+
+/// What plugins change of one of a mob type's selectors as its goals are added (CAL-1853): the
+/// goals they take out, those they move, and their own. `namer` names a goal of the type
+/// `species` as edits name it, its class's simple name.
+pub struct GoalEdits {
+    pub species: i32
+    pub namer: fn(i32, Goal) -> str
+    pub removals: List<GoalRemoval> = []
+    pub moves: List<GoalMove> = []
+    pub added: List<GoalAdded> = []
+}
+
+impl GoalEdits {
+    /// What they do to the goal `goal` its type adds at `priority`: whether they take it out,
+    /// else the priority they move it to, none for its own.
+    pub fn decide(self, goal: Goal, priority: i32) -> (bool, i32?) {
+        if self.removals.is_empty() and self.moves.is_empty() {
+            return (false, none)
+        }
+        let name = (self.namer)(self.species, goal)
+        for r in self.removals {
+            if r.name == name and (r.priority == -1 or r.priority == priority) {
+                return (true, none)
+            }
+        }
+        for m in self.moves {
+            if m.name == name and (m.priority == -1 or m.priority == priority) {
+                return (false, some(m.to))
+            }
+        }
+        return (false, none)
+    }
+
+    /// Whether they change nothing.
+    pub fn is_empty(self) -> bool {
+        return self.removals.is_empty() and self.moves.is_empty() and self.added.is_empty()
+    }
+
+    /// Whether they add the plugin goal `goal` as the entry `w` holds it: at its priority, with
+    /// its controls and its every-tick flag. A plugin reloaded live numbers its goals from the
+    /// start again, so its new version's goal of the same handle may be another one.
+    pub fn adds(self, goal: PluginGoal, w: Wrapped) -> bool {
+        for a in self.added {
+            if a.goal.plugin == goal.plugin and a.goal.handle == goal.handle {
+                return a.priority == w.priority and a.flags == w.flags and a.every_tick == w.every_tick
+            }
+        }
+        return false
+    }
+}
+
+/// What plugins change of mob types' goals, by type, its goals' and its target goals', a type
+/// they leave be in neither (CAL-1853).
+pub struct GoalTable {
+    pub goals: Map<i32, Shared<GoalEdits>> = Map<i32, Shared<GoalEdits>>()
+    pub targets: Map<i32, Shared<GoalEdits>> = Map<i32, Shared<GoalEdits>>()
+}
+
+impl GoalTable {
+    /// Whether plugins change no type's goals.
+    pub fn is_empty(self) -> bool {
+        return self.goals.is_empty() and self.targets.is_empty()
+    }
+
+    /// What they change of the type `species`'s target goals where `targets`, else its goals.
+    pub fn of(self, species: i32, targets: bool) -> Shared<GoalEdits>? {
+        if targets {
+            if let e = self.targets.find(species) {
+                return some(e.copy())
+            }
+        } else if let e = self.goals.find(species) {
+            return some(e.copy())
+        }
+        return none
+    }
+
+    /// Whether they add a goal of their own to any type.
+    pub fn adds_any(self) -> bool {
+        for (_, e) in self.goals {
+            if not e.value.added.is_empty() {
+                return true
+            }
+        }
+        for (_, e) in self.targets {
+            if not e.value.added.is_empty() {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Whether they add a goal of their own to the type `species`.
+    pub fn adds_to(self, species: i32) -> bool {
+        if let e = self.goals.find(species) {
+            if not e.value.added.is_empty() {
+                return true
+            }
+        }
+        if let e = self.targets.find(species) {
+            if not e.value.added.is_empty() {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+// What `edits` do to the goal `goal` its type adds at `priority`, `GoalEdits.decide`; nothing
+// where there are none (CAL-1853).
+fn edit_of(edits: Shared<GoalEdits>?, goal: Goal, priority: i32) -> (bool, i32?) {
+    if let e = edits {
+        return e.value.decide(goal, priority)
+    }
+    return (false, none)
 }
 
 /// `MoveTowardsRestrictionGoal`'s (CAL-200): where it's going, and how fast.
@@ -1404,11 +1559,14 @@ pub struct Wrapped {
     /// Whether a goal of a lower priority number may take its controls, `isInterruptable`, all
     /// but a fox's pounce (CAL-201).
     pub interruptable: bool = true
+    /// The priority its type added it at, where a plugin moved it, `FLAG_MOVED` (CAL-1853).
+    pub registered: i32 = 0
     pub goal: Goal?
 }
 
 /// A mob's `GoalSelector`: its goals in the order they were added, which goal holds each control,
-/// by the goal's place, and the controls turned off, `disabledFlags`.
+/// by the goal's place, and the controls turned off, `disabledFlags`; and what plugins change of
+/// its type's goals, none for nothing (CAL-1853).
 pub struct GoalSelector {
     entries: List<Wrapped> = List<Wrapped>()
     move_holder: i32 = -1
@@ -1416,6 +1574,10 @@ pub struct GoalSelector {
     jump_holder: i32 = -1
     target_holder: i32 = -1
     disabled: u32 = 0
+    edits: Shared<GoalEdits>? = none
+    // Whether `removeAllGoals` took all its goals out and its type hasn't added them again since,
+    // so plugins' edits coming add none of their goals (CAL-1853).
+    emptied: bool = false
 }
 
 /// `Goal.reducedTickDelay`: half, rounded up, as a goal that doesn't tick every tick counts.
@@ -1541,12 +1703,12 @@ fn goal_sig(g: Goal) -> String {
             }
             "Flower({x.tick},{opt_i32_sig(x.entity)},{seen_s})"
         },
-        Goal.Defend(x) => "Defend({follower_sig(x)})",
+        Goal.Defend(x) => "Defend({follower_sig(x.value)})",
         Goal.Avoid(x) => "Avoid({x.panda},{x.llama},{x.max_dist},{x.walk},{x.sprint},{x.species},{x.unscared},{x.rabbit},{opt_i32_sig(x.to_avoid)},{x.last.0},{x.last.1},{x.last.2},{path_sig(x.path)})",
         Goal.Flock(x) => "Flock({x.recalc},{x.next_start})",
         Goal.Beg(x) => "Beg({opt_i32_sig(x.player)},{x.look_time})",
         Goal.Sit => String("Sit"),
-        Goal.FollowOwner(x) => "FollowOwner({x.recalc},{x.water},{x.start},{x.stop},{follower_sig(x.owner)})",
+        Goal.FollowOwner(x) => "FollowOwner({x.value.recalc},{x.value.water},{x.value.start},{x.value.stop},{follower_sig(x.value.owner)})",
         Goal.OwnerHurt(x) => "OwnerHurt({x.by},{x.trader},{opt_i32_sig(x.chosen)},{x.timestamp},{targeting_sig(x.targeting)})",
         Goal.OcelotAttack(x) => "OcelotAttack({opt_i32_sig(x.target)},{x.attack_time})",
         Goal.CatBlock(x) => "CatBlock({x.lie},{x.speed},{x.vertical},{x.vertical_start},{x.next_start},{x.try_ticks},{x.max_stay},{x.x},{x.y},{x.z},{x.reached})",
@@ -1565,6 +1727,7 @@ fn goal_sig(g: Goal) -> String {
         Goal.Shoulder(v) => "Shoulder({v})",
         Goal.Turtle(x) => "Turtle({x.kind},{x.speed},{x.range},{x.next_start},{x.try_ticks},{x.max_stay},{x.x},{x.y},{x.z},{x.reached},{x.stuck},{x.near_home})",
         Goal.Later(v) => "Later({v})",
+        Goal.Plugin(p) => "Plugin({p.plugin},{p.handle})",
     }
 }
 
@@ -1658,7 +1821,7 @@ impl GoalSelector {
         for e in self.entries {
             if let g = e.goal {
                 if let Goal.Defend(found) = g {
-                    if let k = found {
+                    if let k = found.value {
                         return some(k.id)
                     }
                 }
@@ -1732,7 +1895,142 @@ impl GoalSelector {
     /// `addGoal`, its flags and whether it ticks every tick, `requiresUpdateEveryTick`, as its
     /// kind sets them.
     pub fn add(mut self, priority: i32, flags: u32, every_tick: bool, goal: own Goal) {
+        // What plugins change of its type's goals, for a type they change only (CAL-1853).
+        if self.edits != none {
+            self.add_edited(priority, flags, every_tick, goal)
+            return
+        }
         self.entries.push(Wrapped { priority: priority, flags: flags, every_tick: every_tick, goal: some(goal) })
+    }
+
+    // `add` of a goal of a type plugins change (CAL-1853): one they take out kept in its place
+    // never to start, one they move added at its new priority in its place.
+    fn add_edited(mut self, priority: i32, flags: u32, every_tick: bool, goal: own Goal) {
+        let (removed, moved) = edit_of(self.edits, goal, priority)
+        var w = Wrapped { priority: priority, flags: flags, every_tick: every_tick, goal: some(goal) }
+        if removed {
+            w.flags |= FLAG_REMOVED
+            self.disabled |= FLAG_REMOVED
+        } else if let to = moved {
+            w.flags |= FLAG_MOVED
+            w.registered = priority
+            w.priority = to
+        }
+        self.entries.push(w)
+    }
+
+    /// What plugins change of its type's goals from now on, as its type's goals are added
+    /// (CAL-1853).
+    pub fn set_edits(mut self, edits: own Shared<GoalEdits>?) {
+        self.edits = edits
+    }
+
+    /// Whether plugins change its type's goals.
+    pub fn edited(self) -> bool {
+        return self.edits != none
+    }
+
+    /// The goals plugins add to its type's, after those its type added (CAL-1853): whether there
+    /// are any.
+    pub fn add_plugin_goals(mut self) -> bool {
+        var added = List<GoalAdded>()
+        if let e = self.edits {
+            added = e.value.added.copy()
+        }
+        for a in added {
+            self.entries.push(Wrapped { priority: a.priority, flags: a.flags, every_tick: a.every_tick, goal: some(Goal.Plugin(a.goal)) })
+        }
+        return not added.is_empty()
+    }
+
+    /// Whether a plugin's goal is among its goals.
+    pub fn has_plugin_goals(self) -> bool {
+        for e in self.entries {
+            if let Goal.Plugin(_) = e.goal {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Its goals edited in place as `edits` says from now on, as plugins' edits come or go
+    /// between ticks (CAL-1853): a goal they no longer take out or move back as its type added it,
+    /// where it was; one they take out now kept from starting, and where it runs, stopped by its
+    /// own `stop` at its next full tick, as a control turned off stops it; one they move now at
+    /// its new priority; a plugin's goal they no longer add as it stands, `GoalEdits.adds`, taken
+    /// out, running or not, without its plugin, its controls let go; and those they add now after
+    /// the rest, none while `removeAllGoals` keeps its goals out, as its type adds them again
+    /// later with plugins' after them. The controls those taken out held as they ran, whose path
+    /// and target its mob drops as their `stop` would.
+    pub fn re_edit(mut self, edits: own Shared<GoalEdits>?) -> u32 {
+        var held: u32 = 0
+        var i: usize = 0
+        while i < self.entries.len() {
+            var plugin: PluginGoal? = none
+            if let Goal.Plugin(p) = self.entries[i].goal {
+                plugin = some(p)
+            }
+            if let p = plugin {
+                let kept = if let e = edits { e.value.adds(p, self.entries[i]) } else { false }
+                if not kept {
+                    if self.entries[i].running {
+                        held |= self.entries[i].flags
+                    }
+                    _ = self.take_entry(i)
+                    continue
+                }
+                i += 1
+                continue
+            }
+            let registered = if self.entries[i].flags & FLAG_MOVED != 0 { self.entries[i].registered } else { self.entries[i].priority }
+            var removed = false
+            var moved: i32? = none
+            if let g = self.entries[i].goal {
+                let (r, to) = edit_of(edits, g, registered)
+                removed = r
+                moved = to
+            }
+            self.entries[i].flags = self.entries[i].flags & ~(FLAG_REMOVED | FLAG_MOVED)
+            self.entries[i].priority = registered
+            self.entries[i].registered = 0
+            if removed {
+                self.entries[i].flags |= FLAG_REMOVED
+            } else if let to = moved {
+                self.entries[i].flags |= FLAG_MOVED
+                self.entries[i].registered = registered
+                self.entries[i].priority = to
+            }
+            i += 1
+        }
+        self.disabled = self.disabled & ~FLAG_REMOVED
+        for e in self.entries {
+            if e.flags & FLAG_REMOVED != 0 {
+                self.disabled |= FLAG_REMOVED
+            }
+        }
+        var fresh = List<GoalAdded>()
+        if self.emptied {
+            // None till its type adds its goals again, `refilled`.
+        } else if let e = edits {
+            for a in e.value.added {
+                var there = false
+                for w in self.entries {
+                    if let Goal.Plugin(p) = w.goal {
+                        if p.plugin == a.goal.plugin and p.handle == a.goal.handle {
+                            there = true
+                        }
+                    }
+                }
+                if not there {
+                    fresh.push(a)
+                }
+            }
+        }
+        self.edits = edits
+        for a in fresh {
+            self.entries.push(Wrapped { priority: a.priority, flags: a.flags, every_tick: a.every_tick, goal: some(Goal.Plugin(a.goal)) })
+        }
+        return held
     }
 
     /// `removeGoal` of a zombie's `BreakDoorGoal` (CAL-489): where it ran, the door it was at, whose
@@ -1806,11 +2104,37 @@ impl GoalSelector {
     }
 
     /// Its goals in their order, each its priority, whether it runs and its state, none while it's
-    /// lent out, `take`, as the `goal_selectors` debug view reads them (CAL-505).
+    /// lent out, `take`, as the `goal_selectors` debug view reads them (CAL-505); none a plugin
+    /// took out (CAL-1853).
     pub fn debug_entries(self) -> List<(i32, bool, Goal?)> {
         var out = List<(i32, bool, Goal?)>()
         for e in self.entries {
+            if e.flags & FLAG_REMOVED != 0 {
+                continue
+            }
             out.push((e.priority, e.running, e.goal.copy()))
+        }
+        return out
+    }
+
+    /// The plugin goals among its goals, by place, whether each runs and the controls it takes
+    /// (CAL-1853).
+    pub fn plugin_entries(self) -> List<(usize, PluginGoal, bool, u32)> {
+        var out = List<(usize, PluginGoal, bool, u32)>()
+        for i in 0..self.entries.len() {
+            if let Goal.Plugin(p) = self.entries[i].goal {
+                out.push((i, p, self.entries[i].running, self.entries[i].flags))
+            }
+        }
+        return out
+    }
+
+    /// Each of its goals in their order, those plugins took out too: its priority, its controls
+    /// with the edit marks, and its goal, none while it's lent out (CAL-1853).
+    pub fn entries_for_test(self) -> List<(i32, u32, Goal?)> {
+        var out = List<(i32, u32, Goal?)>()
+        for e in self.entries {
+            out.push((e.priority, e.flags, e.goal.copy()))
         }
         return out
     }
@@ -1988,6 +2312,31 @@ impl GoalSelector {
         self.look_holder = -1
         self.jump_holder = -1
         self.target_holder = -1
+        // None left that a plugin took out, and none that plugins add till its type adds its
+        // goals again (CAL-1853).
+        self.disabled = self.disabled & ~FLAG_REMOVED
+        self.emptied = true
+    }
+
+    /// Its type's goals added again, `registerGoals`, after `removeAllGoals` took them all out:
+    /// those plugins add come with their edits again (CAL-1853).
+    pub fn refilled(mut self) {
+        self.emptied = false
+    }
+
+    /// The controls its plugins' goals hold as they run, which a mob whose goals are all taken
+    /// out where it can't call a plugin lets go of without it (CAL-1853).
+    pub fn plugin_held(self) -> u32 {
+        var held: u32 = 0
+        for e in self.entries {
+            if not e.running {
+                continue
+            }
+            if let Goal.Plugin(_) = e.goal {
+                held |= e.flags
+            }
+        }
+        return held
     }
 
     // The goal at `i` taken out, the holds of the goals after it a place down and its own let go;
