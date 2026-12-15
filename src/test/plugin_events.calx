@@ -2,6 +2,7 @@
 module test.plugin_events
 
 import chat.component.{Component}
+import chat.language.{Language}
 import java.uuid.{Uuid}
 import nbt.tag.{Tag}
 import plugin.abi_v1.{AbiHandle, EVENT_COUNT, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_LOGIN, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, SCOPE_GLOBAL, SCOPE_REGION, STATUS_DENIED, STATUS_STALE_HANDLE}
@@ -619,6 +620,62 @@ pub fn completed(ctx: RegionCtx, e: Event) ! AbiError {
 }
 "#
 
+const CENSOR: str = #"
+import calcite.{AbiError, CALL_KIND_PACKET, DIRECTION_SERVERBOUND, GlobalCtx, LOG_LEVEL_INFO, NetCtx, PRIORITY_NORMAL, PROTOCOL_STATE_PLAY}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "censor")
+pub struct Censor {
+    commands: Commands
+}
+
+// Play's serverbound `chat_command` in protocol 778.
+const CHAT_COMMAND: u32 = 7
+const ROUNDS: i32 = 100000
+
+// Each chat command a client sends, before the server reads it, logged as `heard` and its text:
+// `hush` is dropped, `shout` is read as `list`, `garble` is replaced with bytes that don't read
+// as a command, and `tally` and a number is dropped after a slow wait.
+pub struct Commands {}
+
+impl Part for Commands {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.packet_intercept(PROTOCOL_STATE_PLAY, DIRECTION_SERVERBOUND, CHAT_COMMAND, PRIORITY_NORMAL)
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        // The censor has one interception, so whichever the call names is it.
+        _ = target
+        if kind != CALL_KIND_PACKET { return none }
+        return match censor(NetCtx { token: token }, data) {
+            ok => some(0),
+            err(e) => some(e.code),
+        }
+    }
+}
+
+fn censor(ctx: NetCtx, data: List<u8>) ! AbiError {
+    let body = try ctx.packet_read()
+    if body != data { try ctx.log(LOG_LEVEL_INFO, "read differs") }
+    let command = String.from_utf8(body[1..]) ?? String("?")
+    if command.starts_with("tally ") {
+        for _ in 0..ROUNDS {
+            _ = try ctx.server_tick()
+        }
+    }
+    try ctx.log(LOG_LEVEL_INFO, "heard {command}")
+    if command == "hush" or command.starts_with("tally ") {
+        try ctx.packet_cancel()
+    } else if command == "shout" {
+        var list: List<u8> = [4]
+        list.extend(String("list").to_bytes())
+        try ctx.packet_replace(list)
+    } else if command == "garble" {
+        try ctx.packet_replace([200])
+    }
+}
+"#
 fn build(dir: String, calx: String, id: str, code: str, deps: str, wasm: bool, caps: str = "\"events\"") {
     let src = join(dir.copy(), String(id))
     make_dir_all(src.copy())!
@@ -2149,6 +2206,187 @@ fn criers(prebuilt: String?, publish: String?) {
     println("raw packet sends ok")
 }
 
+fn censor_host(dir: String, replays: bool) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["censor"], replays: replays }
+    settings.budgets.tick_ms = 5000
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+// What the censor logged since it was last asked, a line each, a line for each fault, and one for
+// each replacement that didn't read.
+fn censor_lines(rig: mut Rig) -> List<String> {
+    var lines = List<String>()
+    if let d = mut rig.server.driver {
+        for n in d.host.take_notices() {
+            if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
+            if let Notice.Faulted(f) = n { lines.push("faulted {f.plugin}") }
+            if let Notice.Unread(id, name) = n { lines.push("unread {id} {name}") }
+        }
+    }
+    return lines
+}
+
+// The system chats the client at `c` was sent since it was last asked, as their text reads with
+// no language: a translation's key.
+fn chats(rig: mut Rig, c: usize) -> List<String> {
+    var out = List<String>()
+    for body in bodies(mut rig, c, ClientboundSystemChat.id(State.Play)) {
+        var r = Reader.new(body.copy())
+        out.push(ClientboundSystemChat.read(mut r)!.content.get_string(Language.empty()))
+    }
+    return out
+}
+
+// The chat command `command` from the client at `c`, a tick on.
+fn ask(rig: mut Rig, c: usize, text: own String) {
+    rig.send(c, packet(ServerboundChatCommand { command: text }, State.Play))
+    rig.tick()
+}
+
+// The censor's calls so far, the nanoseconds they took, whether it's enabled, its faults, and
+// what's left of its own budget in the tick and the whole of it.
+fn censor_guard(rig: Rig) -> (u64, u64, bool, u64, u64, u64) {
+    let d = rig.server.driver else panic("no plugins")
+    let i = d.host.find(String("censor"))!
+    let m = d.host.plugins[i].guard.metrics()
+    let whole = u64.wrap(d.host.plugins[i].guard.budgets.tick_ms) * 1000000
+    return (m.calls, m.busy_ns, d.host.plugins[i].enabled, d.host.plugins[i].guard.faults, d.host.plugins[i].guard.left_ns(Budget.Tick), whole)
+}
+
+// The censor on a live server, recorded in `censor.log` for `censor_replayed` (CAL-2071). Each
+// chat command reaches it before the server reads it: one it cancels gets no reply, one it
+// rewrites is answered as rewritten, and one it replaces with bytes that don't read is answered as
+// sent, logged once however often. Its calls are on Steve's part of its budget for clients: a
+// flood of slow ones makes the rest of what he sends wait for later ticks, in order, with no
+// fault and its own budget untouched.
+fn censored(dir: String) {
+    let net = Net.new()!
+    var server = open_server_on(load_vanilla_data(), Link.record(net), join(dir.copy(), "world"), true)
+    server.install_plugins(censor_host(dir.copy(), false))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join("Steve")
+    // An operator's chat commands are never too many for the server.
+    rig.console("op Steve")
+    rig.tick()
+    _ = censor_lines(mut rig)
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+    ask(mut rig, steve, String("hush"))
+    let hushed = chats(mut rig, steve)
+    assert(hushed.is_empty() and censor_lines(mut rig) == ["heard hush"], "a cancelled command: {hushed}")
+    ask(mut rig, steve, String("shout"))
+    let shouted = chats(mut rig, steve)
+    assert(shouted == ["commands.list.players"] and censor_lines(mut rig) == ["heard shout"], "a rewritten command: {shouted}")
+    ask(mut rig, steve, String("garble"))
+    ask(mut rig, steve, String("garble"))
+    let garbled = chats(mut rig, steve)
+    var unknown = 0
+    for c in garbled {
+        if c == "command.unknown.command" { unknown += 1 }
+    }
+    let lines = censor_lines(mut rig)
+    assert(unknown == 2 and lines == ["heard garble", "unread censor play/minecraft:chat_command", "heard garble"], "a replacement that doesn't read: {garbled}, {lines}")
+    // A slow call's time, the middle of five a tick apart, and a tick budget of 32 of them, so a
+    // quarter for Steve's calls is 8.
+    var took = List<u64>()
+    for i in 0..5 {
+        let (calls, busy, _, _, _, _) = censor_guard(rig)
+        ask(mut rig, steve, "tally probe{i}")
+        let (after, busy_after, _, _, _, _) = censor_guard(rig)
+        assert(after == calls + 1, "a tally wasn't heard")
+        took.push(busy_after - busy)
+    }
+    took.sort()
+    if let d = mut rig.server.driver {
+        let i = d.host.find(String("censor"))!
+        d.host.plugins[i].guard.budgets.tick_ms = budget_of(took[2])
+    }
+    repaid(mut rig)
+    _ = censor_lines(mut rig)
+    _ = chats(mut rig, steve)
+    let many = 60usize
+    let link = rig.net
+    for i in 0..many {
+        rig.clients[steve].send(link, packet(ServerboundChatCommand { command: "tally {i}" }, State.Play))
+    }
+    rig.clients[steve].send(link, packet(ServerboundChatCommand { command: String("shout") }, State.Play))
+    rig.settle()
+    var heard = List<String>()
+    for line in censor_lines(mut rig) {
+        if line.starts_with("heard tally ") { heard.push(line.copy()) }
+    }
+    assert(heard.len() >= 1 and heard.len() < many, "a flood of slow commands, {heard.len()} of {many} heard at once")
+    var ticks = 0
+    var answered = false
+    while not answered {
+        assert(ticks < 400, "{heard.len()} of {many} tallies heard in {ticks} ticks")
+        rig.tick()
+        for line in censor_lines(mut rig) {
+            if line.starts_with("heard tally ") { heard.push(line.copy()) }
+        }
+        let replies = chats(mut rig, steve)
+        answered = replies.contains(String("commands.list.players"))
+        assert(not answered or heard.len() == many, "the shout was answered with {heard.len()} of {many} tallies heard")
+        ticks += 1
+    }
+    var sent = List<String>()
+    for i in 0..many {
+        sent.push("heard tally {i}")
+    }
+    assert(heard == sent, "Steve's tallies, in {ticks} ticks: {heard}")
+    let (_, _, enabled, faults, left, whole) = censor_guard(rig)
+    assert(enabled and faults == 0 and left == whole, "after the flood: enabled {enabled}, {faults} faults, {left} of {whole} ns of its own budget left")
+    rig.tick()
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir.copy(), "censor.log"), rig.server.take_log())!
+    if let d = mut rig.server.driver { d.host.shutdown() }
+}
+
+// The recording `censored` made, replayed on `case_workers()` workers: the censor decides the same,
+// each call the clock skipped or stopped as the recording had it.
+fn censor_replayed(dir: String) {
+    let threads = case_workers()
+    let prior = unsafe { workers() }
+    set_workers(threads)
+    let log = read(join(dir.copy(), "censor.log"))!
+    var server = open_server_on(load_vanilla_data(), Link.replay(log)!, join(dir.copy(), "replay-{threads}"), true, false)
+    server.install_plugins(censor_host(dir.copy(), true))
+    let report = server.replay_all()
+    assert(report.same(), "{threads} workers: {report.to_string()}")
+    if let d = mut server.driver { d.host.shutdown() }
+    set_workers(prior)
+}
+
+// The censor in a folder of its own, native. Recorded once, then replayed on one worker and on
+// four.
+fn censors(prebuilt: String?, publish: String?) {
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    if let root = prebuilt {
+        copy_dir_all(join(root.copy(), "censor"), plugins.copy())!
+    } else {
+        let calx = variable("CALX") ?? which("calx") else panic("plugin event fixtures require calx")
+        make_dir_all(plugins.copy())!
+        copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+        build(dir.copy(), calx, "censor", CENSOR, "protocol = [778]", false, caps: "\"raw_packets\"")
+    }
+    if let root = publish {
+        copy_dir_all(plugins, join(root.copy(), "censor"))!
+        remove_dir_all(dir)!
+        return
+    }
+    run_child("plugin_events", "CALCITE_EVENT_CENSOR_DIR", dir.copy(), true)
+    for threads in [1usize, 4] {
+        run_child_on("plugin_events", "CALCITE_EVENT_CENSOR_REPLAY_DIR", dir.copy(), threads, true)
+    }
+    remove_dir_all(dir)!
+    println("packet interceptions ok")
+}
 // The live run's plugins in a folder of their own: the porter native, the keeper on Wasmtime
 // where it runs here, else native. Recorded once, then replayed on one worker and on four, and
 // a login behind Velocity.
@@ -2226,6 +2464,14 @@ pub fn main() {
         crier_replayed(dir)
         return
     }
+    if let dir = variable("CALCITE_EVENT_CENSOR_DIR") {
+        censored(dir)
+        return
+    }
+    if let dir = variable("CALCITE_EVENT_CENSOR_REPLAY_DIR") {
+        censor_replayed(dir)
+        return
+    }
     hook_sets()
     origins()
     client_budget()
@@ -2273,5 +2519,6 @@ pub fn main() {
     ushers(prebuilt.copy(), publish.copy())
     wardens(prebuilt.copy(), publish.copy())
     criers(prebuilt.copy(), publish.copy())
+    censors(prebuilt.copy(), publish.copy())
     println("ok")
 }

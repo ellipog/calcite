@@ -13,7 +13,7 @@ import math.mth.{floor, wrap_degrees}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_PLAYER_TRANSFER, event_field}
 import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
-import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, DIRECTION_SERVERBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
+import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{HANDLE_INVENTORY, STATUS_INTERNAL}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, GOAL_SELECTOR_GOALS, GOAL_SELECTOR_TARGETS, HANDLE_ENTITY, PROVIDER_MOB_AI, Vec3}
@@ -1120,6 +1120,29 @@ pub struct CoreHost {
 }
 
 impl CoreHost {
+    // Whether the call is a packet call, for the handshake where `handshake` says so (CAL-2071).
+    fn in_packet_call(self, handshake: bool) -> bool {
+        let s = unsafe { state_at(self.state) }
+        let net = s.value.bindings!.net
+        unsafe { _ = s.into_ptr() }
+        return net.kind == CALL_KIND_PACKET and (not handshake or net.state == PROTOCOL_STATE_HANDSHAKE)
+    }
+
+    // `packet_replace`, and `handshake_replace` where `handshake` says so.
+    fn replace_packet(self, data: List<u8>, handshake: bool) -> i32 {
+        let packet = self.in_packet_call(handshake)
+        var s = unsafe { state_at(self.state) }
+        var e = s.value.changes()
+        let status = if not packet {
+            STATUS_WRONG_PHASE
+        } else if not s.value.reserve(data.len()) {
+            STATUS_BUDGET_EXCEEDED
+        } else {
+            e.value.actions.replace(data)
+        }
+        return leave(s, e, status)
+    }
+
     fn worlds(self) -> Shared<List<(u64, String)>>? {
         let s = unsafe { state_at(self.state) }
         var worlds: Shared<List<(u64, String)>>? = none
@@ -2378,47 +2401,49 @@ impl HostV1 for CoreHost {
     }
 
     fn packet_intercept(mut self, ctx: CtxToken, state: u32, direction: u32, packet: u32, priority: u32, out: mut AbiHandle) -> i32 {
-        if state != PROTOCOL_STATE_HANDSHAKE or direction != DIRECTION_SERVERBOUND or packet != 0 {
-            return STATUS_UNSUPPORTED
-        }
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(0) { return exhausted(s) }
         var e = s.value.registration()
         let status = if let reg = mut e.value.load {
             out = AbiHandle.make(HANDLE_SUBSCRIPTION, reg.next_subscription, 1)
-            let result = reg.hooks.intercept_handshake(s.value.bindings!.plugin, out, priority)
+            let result = reg.hooks.register_intercept(s.value.bindings!.plugin, out, state, direction, packet, priority)
             if result == STATUS_OK { reg.next_subscription += 1 }
             result
         } else { panic("no load") }
         return leave(s, e, status)
     }
 
+    // The handshake calls work only in a packet call for a handshake, the packet calls in any.
     fn handshake_read(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
-        let s = unsafe { state_at(self.state) }
-        let packet = s.value.bindings!.net.kind == CALL_KIND_PACKET
-        unsafe { _ = s.into_ptr() }
-        return if packet { self.invocation_input(ctx, mut out) } else { STATUS_WRONG_PHASE }
+        return if self.in_packet_call(true) { self.invocation_input(ctx, mut out) } else { STATUS_WRONG_PHASE }
     }
 
     fn packet_read(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
-        return self.handshake_read(ctx, mut out)
+        return if self.in_packet_call(false) { self.invocation_input(ctx, mut out) } else { STATUS_WRONG_PHASE }
     }
 
     fn handshake_replace(mut self, ctx: CtxToken, data: List<u8>) -> i32 {
-        var s = unsafe { state_at(self.state) }
-        var e = s.value.changes()
-        let status = if s.value.bindings!.net.kind != CALL_KIND_PACKET {
-            STATUS_WRONG_PHASE
-        } else if not s.value.reserve(data.len()) {
-            STATUS_BUDGET_EXCEEDED
-        } else {
-            e.value.actions.replace_handshake(data)
-        }
-        return leave(s, e, status)
+        return self.replace_packet(data, true)
     }
 
     fn packet_replace(mut self, ctx: CtxToken, data: List<u8>) -> i32 {
-        return self.handshake_replace(ctx, data)
+        return self.replace_packet(data, false)
+    }
+
+    // Drops the packet a packet call is for (CAL-2071). The handshake can't be, as its connection
+    // would have no state to go on in.
+    fn packet_cancel(mut self, ctx: CtxToken) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        var e = s.value.changes()
+        let net = s.value.bindings!.net
+        let status = if net.kind != CALL_KIND_PACKET {
+            STATUS_WRONG_PHASE
+        } else if net.state == PROTOCOL_STATE_HANDSHAKE {
+            STATUS_DENIED
+        } else {
+            e.value.actions.cancel()
+        }
+        return leave(s, e, status)
     }
 
     fn config_task_finish(mut self, ctx: CtxToken, connection: AbiHandle, task: AbiHandle, accept: bool, reason: List<u8>) -> i32 {
