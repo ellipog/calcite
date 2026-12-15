@@ -109,7 +109,7 @@ import json.tree.{Json, parse_object}
 import nbt.tag.{Accounter, Tag}
 import plugin.storage.{FOLDER as PLUGIN_FOLDER, file_problem as plugin_file_problem}
 import protocol.ids.{DATA_VERSION}
-import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log_rescue_empty, log_rescue_half_applied, log_rescue_matched, log_rescue_mkdir_failed, log_rescue_none, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_prune_unlisted, log_rescue_recovered, log_rescue_refused, log_rescue_removed_unmoved, log_rescue_retiring_changed, log_rescue_retiring_finished, log_rescue_retiring_unreadable, log_rescue_start_failed, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_write_failed, rescue_why_also, rescue_why_begun_anvil, rescue_why_begun_pinned, rescue_why_begun_unasked, rescue_why_begun_unnamed, rescue_why_begun_world, rescue_why_folder_unseen, rescue_why_move_unknown, rescue_why_not_file, rescue_why_not_retiring, rescue_why_other_world, rescue_why_pinned_anvil, rescue_why_record_kept, rescue_why_record_stuck, rescue_why_record_unknown, rescue_why_unread, rescue_why_unremovable, rescue_why_unsized}
+import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log_rescue_empty, log_rescue_half_applied, log_rescue_matched, log_rescue_recovering, log_rescue_mkdir_failed, log_rescue_none, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_prune_unlisted, log_rescue_recovered, log_rescue_refused, log_rescue_removed_unmoved, log_rescue_retiring_changed, log_rescue_retiring_finished, log_rescue_retiring_unreadable, log_rescue_start_failed, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_write_failed, rescue_why_also, rescue_why_begun_anvil, rescue_why_begun_pinned, rescue_why_begun_unasked, rescue_why_begun_unnamed, rescue_why_begun_world, rescue_why_folder_unseen, rescue_why_move_unknown, rescue_why_not_file, rescue_why_not_retiring, rescue_why_other_world, rescue_why_pinned_anvil, rescue_why_record_kept, rescue_why_record_stuck, rescue_why_record_unknown, rescue_why_unread, rescue_why_unremovable, rescue_why_unsized}
 import server.log.{Entry}
 import std.bytes.{from_hex, hex, put_u16_le, put_u32_le, put_u64_le, u16_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
@@ -120,7 +120,7 @@ import std.time.{Timestamp}
 import storage.check.{Checked, RegionKind, check_json, check_nbt, check_region}
 import storage.region.{External, Stored, file_name as region_file, index_of, region_of, stored_in, unpack}
 import storage.regions.{ChunkRead, unpack_root}
-import storage.store.{RecordKind, RecordStore, StoreId}
+import storage.store.{RecordKind, RecordStore, StoreId, keep_late}
 import storage.world.{join, read_gzipped, replace_file}
 import world.pos.{ChunkPos}
 
@@ -1304,6 +1304,14 @@ pub interface RecoveryStores {
     /// the rescue folder, and before each journal any recovery lets go of: the points a crash can
     /// come between.
     fn before_change(mut self)
+    /// Logs `line` at once, not with the lines recovery returns: the line before its first call
+    /// to a provider's store, which may take up to the store's bound to answer (CAL-1886).
+    fn tell(mut self, line: Entry)
+    /// Lets go of each store it opened and didn't give, once those it gave are closed, so a
+    /// provider's instance, which a dimension's kinds share, is flushed and closed before the
+    /// journal is let go: why it couldn't be, or none. A call given up on logs its line in
+    /// `lines` (CAL-1886).
+    fn finish(mut self, lines: mut List<Entry>) -> String?
 }
 
 /// The stores of a world with no storage provider: its own region files.
@@ -1315,6 +1323,14 @@ impl RecoveryStores for AnvilRecovery {
     }
 
     fn before_change(mut self) {}
+
+    // Never called: its stores are the world's own region files.
+    fn tell(mut self, line: Entry) {}
+
+    // It opens none.
+    fn finish(mut self, lines: mut List<Entry>) -> String? {
+        return none
+    }
 }
 
 /// The dimension a region folder `folder` of the world's is in: `minecraft:overworld` for the
@@ -1951,6 +1967,15 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
     var done = Applied()
     done.tick = tick
     var failed: String? = none
+    // Told before the first call to a provider's store, since recovery's lines are logged once it
+    // returns, and each call can take up to the store's bound (CAL-1886).
+    var through_provider = false
+    for f in folders {
+        through_provider = through_provider or not f.store.is_anvil()
+    }
+    if through_provider {
+        stores.tell(Entry.info(log_rescue_recovering(loc, rescue.copy())))
+    }
     // Each store opened before anything changes: one that can't be leaves the world and the
     // journal as they are.
     for f in mut folders {
@@ -1985,6 +2010,14 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
                 if closed == none {
                     closed = some("the store of {f.folder} can't be closed: {why}")
                 }
+            }
+            lines.extend(f.store.untold())
+        }
+        // And the stores it opened that recovery wasn't given, a provider's instance closed with
+        // them, as recovery's own close may only have let go of a kind (CAL-1886).
+        if let why = stores.finish(mut lines) {
+            if closed == none {
+                closed = some("a store of the world's provider can't be closed: {why}")
             }
         }
         if let why = closed {
@@ -2103,6 +2136,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
             stores.before_change()
             var logged = List<Entry>()
             let result = folders[p.at].store.write([(p.pos, p.bytes.copy())], now, mut logged)
+            keep_late(logged, mut lines)
             if not result.all_written() {
                 failed = some("{p.key} can't be written to its store: {result.failed[0].1}")
                 break
@@ -2123,7 +2157,7 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
         failed = read_back_files(world, planned_files)
     }
     if failed == none {
-        failed = read_back_records(mut folders, planned)
+        failed = read_back_records(mut folders, planned, mut lines)
     }
     for f in mut folders {
         if failed == none {
@@ -2133,6 +2167,16 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
             }
         } else {
             _ = f.store.close()
+        }
+        // A call given up on whose line no read or write logged (CAL-1886).
+        lines.extend(f.store.untold())
+    }
+    // And the stores it opened that recovery wasn't given, a provider's instance closed with them
+    // and its last flush checked, as recovery's own close may only have let go of a kind
+    // (CAL-1886).
+    if let why = stores.finish(mut lines) {
+        if failed == none {
+            failed = some("a store of the world's provider can't be closed: {why}")
         }
     }
     // Only then is the journal let go: each moved into the attempt's folder, read again from there if
@@ -2250,7 +2294,14 @@ fn plan_records(latest: Map<String, Latest>, order: List<String>, folders: mut L
         // read would never start a world whose store a crash left a record torn in.
         var old: List<u8>? = none
         var unreadable: String? = none
-        match folders[at].store.read_chunk(pos, mut ignored) {
+        let held = folders[at].store.read_chunk(pos, mut ignored)
+        keep_late(ignored, mut lines)
+        // But a store that gave up on the read, or on a call before it, changes nothing: the
+        // record may read well at the next start (CAL-1886).
+        if let why = folders[at].store.faulted() {
+            return some("{key} can't be read from its store: {why}")
+        }
+        match held {
             ChunkRead.Absent => {},
             ChunkRead.Stored(s) => {
                 match unpack(pos, s.copy(), mut ignored) {
@@ -2330,11 +2381,13 @@ fn read_back_files(world: String, planned: List<PlannedFile>) -> String? {
 }
 
 // Each record in `planned` read back through its store in `folders` as the journal's NBT, a
-// cleared one absent: none, or why one doesn't.
-fn read_back_records(folders: mut List<FolderStore>, planned: List<PlannedRecord>) -> String? {
+// cleared one absent: none, or why one doesn't. A read its store gives up on is told of in
+// `lines`.
+fn read_back_records(folders: mut List<FolderStore>, planned: List<PlannedRecord>, lines: mut List<Entry>) -> String? {
     for p in planned {
         var ignored = List<Entry>()
         let read_back = folders[p.at].store.read_chunk(p.pos, mut ignored)
+        keep_late(ignored, mut lines)
         let holds = match read_back {
             ChunkRead.Absent => p.nbt == none,
             ChunkRead.Stored(s) => {
