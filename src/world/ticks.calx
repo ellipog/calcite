@@ -87,6 +87,9 @@ pub struct ChunkTicks {
     pending: List<SavedTick>? = none
     // The place and kind of each, those saved too, `ticksPerPosition`.
     places: Set<(i64, u32)> = Set<(i64, u32)>()
+    // Whether `pending` entries have been inserted into `places`. Deferred until
+    // first mutation or `unpack()` so non-ticking chunks don't allocate a hash set.
+    places_indexed: bool = true
 }
 
 impl ChunkTicks {
@@ -98,12 +101,23 @@ impl ChunkTicks {
     /// A chunk's ticks as it was saved with `saved`, as `LevelChunkTicks(List)` keeps them: as
     /// they are until `unpack`, with their places taken.
     pub fn saved(saved: own List<SavedTick>) -> ChunkTicks {
-        var out = ChunkTicks {}
-        for t in saved {
-            out.places.insert(place_of(t.kind, t.x, t.y, t.z))
+        if saved.is_empty() {
+            return ChunkTicks {}
         }
-        out.pending = some(saved)
-        return out
+        return ChunkTicks { pending: some(saved), places_indexed: false }
+    }
+
+    fn ensure_places(mut self) {
+        if self.places_indexed {
+            return
+        }
+        self.places_indexed = true
+        if let p = self.pending.take() {
+            for t in p {
+                self.places.insert(place_of(t.kind, t.x, t.y, t.z))
+            }
+            self.pending = some(p)
+        }
     }
 
     /// Its first tick, `peek`.
@@ -115,13 +129,29 @@ impl ChunkTicks {
     pub fn poll(mut self) -> ScheduledTick? {
         let t = self.queue.pop() else return none
         self.places.remove(place_of(t.kind, t.x, t.y, t.z))
+        if self.queue.is_empty() and self.pending == none {
+            self.places = Set<(i64, u32)>()
+            self.queue = PriorityQueue<ScheduledTick>()
+        }
         return some(t)
     }
 
     /// Whether it has a tick of `kind` at `x`, `y`, `z`, scheduled or saved,
     /// `hasScheduledTick`.
     pub fn has(self, kind: u32, x: i32, y: i32, z: i32) -> bool {
-        return self.places.contains(place_of(kind, x, y, z))
+        if self.places.contains(place_of(kind, x, y, z)) {
+            return true
+        }
+        if not self.places_indexed {
+            if let p = self.pending {
+                for t in p {
+                    if t.kind == kind and t.x == x and t.y == y and t.z == z {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
     }
 
     /// How many ticks it has, scheduled and saved, `count`.
@@ -159,6 +189,7 @@ impl ChunkTicks {
     // Schedules `tick` if its place doesn't have one of its kind, `schedule`, and whether it's
     // the first now, as the level's told then.
     fn schedule(mut self, tick: ScheduledTick) -> bool {
+        self.ensure_places()
         let place = place_of(tick.kind, tick.x, tick.y, tick.z)
         if self.places.contains(place) {
             return false
@@ -279,7 +310,15 @@ impl LevelTicks {
     /// more, but never runs the queue. Copy only this chunk's membership.
     pub fn membership(self, chunk: i64) -> ChunkTicks? {
         let ticks = self.containers.find(chunk) else return none
-        return some(ChunkTicks { places: ticks.places.copy() })
+        var places = ticks.places.copy()
+        if not ticks.places_indexed {
+            if let p = ticks.pending {
+                for t in p {
+                    places.insert(place_of(t.kind, t.x, t.y, t.z))
+                }
+            }
+        }
+        return some(ChunkTicks { places: places })
     }
 
     /// Schedules `tick` in its chunk, `schedule`, unless its place has one of its kind; `false`
@@ -304,8 +343,13 @@ impl LevelTicks {
             return
         }
         let saved = self.containers[chunk].pending.take() else return
+        let need_index = not self.containers[chunk].places_indexed
+        self.containers[chunk].places_indexed = true
         var sub = -i64.wrap(saved.len())
         for s in saved {
+            if need_index {
+                self.containers[chunk].places.insert(place_of(s.kind, s.x, s.y, s.z))
+            }
             let tick = ScheduledTick { kind: s.kind, x: s.x, y: s.y, z: s.z, trigger: game_time + i64(s.delay), priority: s.priority, sub: sub }
             sub += 1
             self.containers[chunk].queue.push(tick)
