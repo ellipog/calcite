@@ -7,7 +7,7 @@ description: Objetos que existem só em pacotes, como hologramas, barras de chef
 
 Um objeto virtual existe só nos pacotes enviados a alguns jogadores: blocos mostrados no lugar dos reais, entidades, texto flutuante, barras de chefe e assim por diante. O servidor não mantém nenhum bloco ou entidade para ele, e só os jogadores a quem ele é mostrado o veem.
 
-Os blocos falsos, as entidades falsas e os hologramas funcionam. Os outros tipos ainda não foram feitos, e `virtual_create` retorna `unsupported` para eles. A tabela de [tipos](#kinds) diz qual é qual. Verifique `has_feature(FEATURE_VIRTUAL)` antes de contar com qualquer um deles.
+Blocos e entidades falsos, hologramas, barras de chefe, barras laterais, equipes e entradas da lista funcionam. Os outros tipos ainda não foram feitos, e `virtual_create` retorna `unsupported` para eles. A tabela de [tipos](#kinds) diz qual é qual. Verifique `has_feature(FEATURE_VIRTUAL)` antes de contar com qualquer um deles.
 
 ## Chamadas {#calls}
 
@@ -38,12 +38,22 @@ As mudanças de uma chamada valem quando ela retorna, e são enviadas aos jogado
 | `VIRTUAL_KIND_FAKE_BLOCK` | Blocos mostrados no lugar dos reais. | Sim |
 | `VIRTUAL_KIND_FAKE_ENTITY` | Uma entidade, incluindo entidades de exibição. | Sim |
 | `VIRTUAL_KIND_HOLOGRAM` | Linhas de texto flutuando numa posição. | Sim |
-| `VIRTUAL_KIND_BOSS_BAR` | Uma barra de chefe. | Não |
-| `VIRTUAL_KIND_SCOREBOARD` | Um objetivo de barra lateral, abaixo do nome ou de lista. | Não |
-| `VIRTUAL_KIND_TAB_LIST` | O cabeçalho, o rodapé e as entradas da lista de jogadores. | Não |
+| `VIRTUAL_KIND_BOSS_BAR` | Uma barra de chefe. | Sim |
+| `VIRTUAL_KIND_SCOREBOARD` | Uma barra lateral ou equipe. | Sim |
+| `VIRTUAL_KIND_TAB_LIST` | Uma entrada na lista de jogadores. | Sim |
 | `VIRTUAL_KIND_DIALOG` | Uma tela de diálogo. | Não |
 | `VIRTUAL_KIND_CAMERA` | Uma posição de câmera de onde o jogador vê. | Não |
 | `VIRTUAL_KIND_WORLD_BORDER` | Uma borda do mundo que só aquele jogador vê. | Não |
+
+## Interface virtual {#virtual-hud}
+
+As visualizações só são enviadas aos jogadores selecionados. Sair apaga a visualização do jogador; recarregar remove os objetos do plugin. Se houver sobreposição de barras laterais ou membros de equipes, o maior identificador prevalece. Ao removê-lo, volta a aparecer a próxima visualização ou o placar do mundo.
+
+Os textos aceitam strings ou componentes. Campos inalterados podem ser omitidos, mas o modo do placar não pode mudar.
+
+- `VIRTUAL_KIND_BOSS_BAR`: `title` é obrigatório. `progress` é um ponto flutuante de 0 a 1 (padrão 1). Os inteiros `color`, `overlay` e `flags` valem 0 por padrão e aceitam 0–6, 0–4 e 0–7.
+- `VIRTUAL_KIND_SCOREBOARD`: `mode: sidebar` (padrão) aceita `title` e até 15 `lines`. `mode: team` aceita `title`, `prefix` e `suffix` opcionais, `color` inteiro (-1 para nenhuma cor, ou 0–15) e até 64 nomes distintos em `members` (40 bytes cada).
+- `VIRTUAL_KIND_TAB_LIST`: `label` é obrigatório. Os inteiros `latency` (milissegundos) e `order` são não negativos e valem 0 por padrão.
 
 ## Blocos falsos {#fake-blocks}
 
