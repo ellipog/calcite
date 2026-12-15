@@ -59,7 +59,7 @@ extern "C" {
 #define CALCITE_V1_STATUS_WRONG_SCOPE (-5)
 /* The function isn't valid at this point: it's only valid while the plugin loads, before the world
  * does, and the load has finished; or it changes something and the call only reads, as `mob_ai`'s
- * `sense` does.
+ * `sense` does; or it hands a provider's call on outside that call, or a second time in one.
  */
 #define CALCITE_V1_STATUS_WRONG_PHASE (-6)
 /* The plugin wasn't granted the capability the function needs. */
@@ -96,8 +96,8 @@ extern "C" {
 #define CALCITE_V1_STATUS_PENDING (-18)
 /* The host failed in a way the plugin can't fix. The host logs the details. */
 #define CALCITE_V1_STATUS_INTERNAL (-19)
-/* The service a `service_call` reached panicked, trapped, ran past its own budget or answered over
- * 1 MiB. Nothing it did stands.
+/* The service a `service_call` reached, or the provider `provider_call_next` reached, panicked,
+ * trapped, ran past its own budget or answered over 1 MiB. Nothing it did stands.
  */
 #define CALCITE_V1_STATUS_SERVICE_FAILED (-20)
 
@@ -1062,10 +1062,12 @@ CALCITE_V1_IMPORT("block_states_register") int32_t calcite_v1_block_states_regis
 /* Claims a game system for a target, to wrap or replace it. (ID 99) */
 CALCITE_V1_IMPORT("provider_claim") int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint64_t* out);
 /* Runs the next provider in the chain for the current operation: another plugin's wrap, a
- * replacement, or vanilla's. (ID 100)
+ * replacement, or vanilla's. Once per operation. (ID 100)
  */
 CALCITE_V1_IMPORT("provider_call_next") int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
-/* Runs vanilla's implementation of the current operation, skipping the rest of the chain. (ID 101) */
+/* Runs vanilla's implementation of the current operation, skipping the rest of the chain. Once per
+ * operation. (ID 101)
+ */
 CALCITE_V1_IMPORT("provider_call_vanilla") int32_t calcite_v1_provider_call_vanilla(uint64_t ctx, uint64_t provider, const uint8_t* input_ptr, size_t input_len, uint8_t* out_ptr, size_t out_cap);
 /* The chunk and stage this worldgen invocation works on. (ID 102) */
 CALCITE_V1_IMPORT("worldgen_stage") int32_t calcite_v1_worldgen_stage(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

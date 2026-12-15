@@ -38,6 +38,7 @@ Un plugin que pide una capacidad que no se le concede se carga igualmente. La co
 | Una llamada por lo que envió un cliente, como un manejador de `"player_move"` | El presupuesto de tick para cada llamada, con las llamadas de cada cliente limitadas a una parte de otro presupuesto de tick ([avalanchas](events.md#floods)) |
 | Una etapa de generación del mundo | El presupuesto de generación del mundo, 500 ms por defecto, para cada etapa de un chunk |
 | La llamada de otro plugin a uno de sus [servicios](services.md#time) | El presupuesto de tick para cada llamada, aparte de sus propias llamadas en el tick, y nunca más de lo que le queda a quien llama menos 1 ms |
+| Una [capa](providers.md#wraps) de `"mob_ai"` a la que la capa anterior le pasa una llamada | Lo que le queda al presupuesto de tick del plugin, como en sus otras llamadas del tick, y nunca más de lo que le queda a quien llama menos 1 ms. Su tiempo no se cobra a quien llama. |
 | `on_load` y `on_unload` | 5 s, o 500 ms para un plugin WebAssembly |
 
 Cuando las llamadas de un plugin en un tick han gastado su presupuesto de tick, sus llamadas siguientes en ese tick se omiten, sin fallo.
