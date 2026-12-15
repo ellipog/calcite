@@ -1,0 +1,181 @@
+module directory.agent
+
+import directory.mcp.{BODY_MAX, BUNDLE_MAX, failure, success, tool_error}
+import plugin.directory_mcp.{field}
+import std.bytes.{base64}
+import std.env.{args}
+import std.fs.{File, Kind, kind, metadata, open_read, real_path}
+import std.http.{Header, post}
+import std.io.{flush, read}
+import std.json.{Json, parse}
+import std.path.{is_absolute, join}
+import std.process.{exit}
+import std.url.{Url}
+
+fn has_kind(path: String, expected: Kind) -> bool {
+    if let ok(found) = kind(path.copy()) { return found == some(expected) }
+    return false
+}
+
+fn load_file(path: String, max: usize) -> List<u8>? {
+    if not has_kind(path.copy(), Kind.File) { return none }
+    let before = match metadata(path.copy()) { ok(m) => m, err(_) => return none }
+    if before.kind != Kind.File or before.size == 0 or before.size > u64(max) { return none }
+    let file = match open_read(path.copy()) { ok(f) => f, err(_) => return none }
+    let opened = match file.metadata() {
+        ok(m) => m,
+        err(_) => return closed(file),
+    }
+    if opened.kind != Kind.File or opened.size != before.size or opened.modified.unix_ms != before.modified.unix_ms { return closed(file) }
+    let data = match file.read_part(0, usize.wrap(before.size) + 1) {
+        ok(b) => b,
+        err(_) => return closed(file),
+    }
+    let after = match file.metadata() {
+        ok(m) => m,
+        err(_) => return closed(file),
+    }
+    if let err(_) = file.close() { return none }
+    if not has_kind(path.copy(), Kind.File) { return none }
+    if let ok(end) = metadata(path.copy()) {
+        if (after.kind == Kind.File and end.kind == Kind.File and after.size == before.size and end.size == before.size
+            and after.modified.unix_ms == before.modified.unix_ms and end.modified.unix_ms == before.modified.unix_ms and u64(data.len()) == before.size) {
+            return some(data)
+        }
+    }
+    return none
+}
+
+fn closed(file: own File) -> List<u8>? {
+    if let err(_) = file.close() {}
+    return none
+}
+
+fn bundle_name(name: String) -> bool {
+    if name.len() > 180 or name.starts_with(".") or not name.ends_with(".calcite") or name.find("..") != none { return false }
+    for c in name.runes() {
+        if not ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '-' or c == '_' or c == '.') { return false }
+    }
+    let stem = name.split(".")[0].to_upper_root()
+    if stem == "CON" or stem == "PRN" or stem == "AUX" or stem == "NUL" { return false }
+    if stem.len() == 4 and (stem.starts_with("COM") or stem.starts_with("LPT")) { return false }
+    return true
+}
+
+fn endpoint(value: String) -> String? {
+    let url = match Url.parse(value) { ok(u) => u, err(_) => return none }
+    let host = url.host.copy() ?? String()
+    if host.is_empty() or url.user != none or url.password != none or url.query != none or url.fragment != none or url.path != "/mcp" { return none }
+    if url.scheme == "https" or (url.scheme == "http" and (host == "127.0.0.1" or host == "::1")) { return some("{url}") }
+    return none
+}
+
+fn body_text(bytes: own List<u8>) -> String? {
+    return String.from_utf8(bytes)
+}
+
+fn proxy(line: own List<u8>, folder: String, address: String, token: String) -> String? {
+    let bad = failure(Json.Null, -32700, "Parse error")
+    let text = String.from_utf8(line) else return body_text(bad.body)
+    let doc = match parse(text.copy()) { ok(value) => value, err(_) => return body_text(bad.body) }
+    let id = doc.get(String("id"))
+    let method = field(doc, "method")
+    let params = doc.get(String("params")) ?? Json.Null
+    var payload = text
+    if field(doc, "jsonrpc") == "2.0" and method == "tools/call" and field(params, "name") == "upload_file" {
+        let request_id = id else return none
+        if request_id.as_i64() == none and request_id.as_str() == none { return body_text(failure(Json.Null, -32600, "Invalid request ID").body) }
+        let arguments = params.get(String("arguments")) ?? Json.Null
+        let Json.Object(fields) = arguments else return body_text(tool_error(request_id, "invalid_tool_or_arguments").body)
+        let name = field(arguments, "file")
+        let project = arguments.get(String("project")) ?? Json.Null
+        let revision = arguments.get(String("revision")) ?? Json.Null
+        let notes = arguments.get(String("notes"))
+        if fields.len() != (if notes == none { 3 } else { 4 }) or project.as_str() == none or revision.as_i64() == none or not bundle_name(name.copy()) {
+            return body_text(tool_error(request_id, "invalid_tool_or_arguments").body)
+        }
+        if not has_kind(folder.copy(), Kind.Dir) { return body_text(tool_error(request_id, "invalid_bundle_file").body) }
+        let bytes = load_file(join(folder.copy(), name), BUNDLE_MAX) else return body_text(tool_error(request_id, "invalid_bundle_file").body)
+        if not has_kind(folder.copy(), Kind.Dir) { return body_text(tool_error(request_id, "invalid_bundle_file").body) }
+        payload = #"{"jsonrpc":"2.0","id":#{request_id},"method":"tools/call","params":{"name":"upload_release","arguments":{"project":#{project},"revision":#{revision},"notes":#{notes ?? Json.Str(String())},"bundle":"#{base64(bytes)}"}}}"#
+    }
+    let headers: List<Header> = [
+        Header { name: "Content-Type", value: "application/json" },
+        Header { name: "Accept", value: "application/json, text/event-stream" },
+        Header { name: "Authorization", value: "Bearer {token}" },
+    ]
+    var pending = post(address, headers, payload.to_bytes(), 30000, BODY_MAX, redirects: 0)
+    if let ok(reply) = pending.wait() {
+        if reply.status == 202 { return none }
+        if reply.status == 200 {
+            let body = body_text(reply.body) else return none
+            if method != "tools/list" { return some(body) }
+            if let ok(doc_reply) = parse(body.copy()) {
+                if let Json.Array(entries) = doc_reply.pointer("/result/tools") {
+                    var tools = entries.copy()
+                    tools.push(parse(#"{"name":"upload_file","description":"Submit a built archive from the configured bundle directory.","inputSchema":{"type":"object","additionalProperties":false,"required":["project","revision","file"],"properties":{"project":{"type":"string"},"revision":{"type":"integer"},"file":{"type":"string","maxLength":180},"notes":{"type":"string","maxLength":2000}}}}"#)!)
+                    return body_text(success(id ?? Json.Null, parse(#"{"tools":#{Json.Array(tools)}}"#)!).body)
+                }
+            }
+            return some(body)
+        }
+    }
+    let request_id = id else return none
+    return body_text(failure(request_id, -32000, "Directory request failed").body)
+}
+
+pub fn main() {
+    let options = args()
+    if options.len() != 3 or not is_absolute(options[1].copy()) or not is_absolute(options[2].copy()) {
+        eprintln("usage: agent <mcp-url> <absolute-key-file> <absolute-bundle-directory>")
+        exit(2)
+    }
+    let address = endpoint(options[0].copy()) else {
+        eprintln("Invalid directory MCP URL.")
+        exit(2)
+    }
+    let folder = match real_path(options[2].copy()) {
+        ok(path) => path,
+        err(_) => { eprintln("Invalid bundle directory."); exit(2) },
+    }
+    if not has_kind(options[2].copy(), Kind.Dir) {
+        eprintln("Invalid bundle directory.")
+        exit(2)
+    }
+    let key = String.from_utf8(load_file(options[1].copy(), 128) ?? []) ?? String()
+    let token = key.trim().copy()
+    if token.len() != 51 or not token.starts_with("creator_") {
+        eprintln("Invalid creator key file.")
+        exit(2)
+    }
+    for c in token.runes() {
+        if not ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '-' or c == '_') {
+            eprintln("Invalid creator key file.")
+            exit(2)
+        }
+    }
+
+    var line: List<u8> = []
+    var bytes: List<u8> = []
+    var over = false
+    while read(mut bytes, 8192) != 0 {
+        for byte in bytes {
+            if byte == 10 {
+                if over {
+                    let reply = failure(Json.Null, -32600, "Request line too large")
+                    if let text = body_text(reply.body) { println(text) }
+                } else if let reply = proxy(line, folder.copy(), address.copy(), token.copy()) {
+                    println(reply)
+                }
+                flush()
+                line = []
+                over = false
+            } else if line.len() < BODY_MAX {
+                line.push(byte)
+            } else {
+                over = true
+            }
+        }
+        bytes = []
+    }
+}

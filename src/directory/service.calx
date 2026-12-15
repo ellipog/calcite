@@ -26,6 +26,7 @@
 /// who sent it, and has no cap on connections. The proxy should:
 ///
 /// - refuse a body over `upload_bytes` on `POST /api/v1/uploads` and `POST /api/v1/ci/uploads`,
+///   over `4 * ceil(min(upload_bytes, 16 MiB) / 3) + 16 KiB` on `POST /mcp`,
 ///   over 8 MiB on `POST /api/v1/ids/<id>/media`, and over 16 KiB on every other route;
 /// - cap the connections it keeps open to the service so that one upload limit for each fits in
 ///   the service's memory: 16 at the default 128 MiB need 2 GiB;
@@ -48,9 +49,10 @@ import directory.media.{Intake, MediaKind, MediaLimits, MediaRefusal, alt_text, 
 import directory.media_host.{ImageRequest, ImageRoute, WAITING_MAX, busy as image_busy, image_bytes, image_headers, image_route, not_found as image_not_found, wrong_method as image_wrong_method}
 import directory.online_key.{OnlineKey}
 import directory.public_blobs.{PublicBlobs}
+import directory.mcp
 import directory.remote_blobs.{Credentials, RemoteBlobs}
 import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, answer, bearer, blob, blob_head, body_json, decision_in, details_json, document, event_in, forced_in, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, order_in, over_limit, owner_in, page_of, path_of, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, too_busy, upload_json, wrapped}
-import directory.sessions.{SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, cookie, set_cookie}
+import directory.sessions.{CreatorKey, SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, cookie, set_cookie}
 import directory.settings.{Account, Backend, CiSettings, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
 import directory.sign_in.{SignIn, account_of_user, token_of, unanswered}
@@ -58,11 +60,12 @@ import directory.webhooks.{ANSWER_MAX, CONNECT_TIMEOUT_MS, EventKind, LIST_MAX, 
 import plugin.directory_featured.{Shelf, ShelfProblem, shelves_of}
 import plugin.directory_handover.{ForcedReason, Owner}
 import plugin.directory_inspect.{Inspection, inspect_upload}
+import plugin.directory_mcp.{Result as McpResult, Tool, projects}
 import plugin.directory_review.{Decision, Review}
-import plugin.directory_store.{CiSource, DECIDED_MAX, DirectoryStore, FEEDBACK_MAX, HandoverRecord, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Staged, StoreError, feedback_problem}
+import plugin.directory_store.{CiSource, DECIDED_MAX, DirectoryStore, FEEDBACK_MAX, HandoverRecord, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Staged, StoreError, UploadDraft, feedback_problem}
 import plugin.escape.{escaped}
 import server.i18n.{Locale, directory_admins_only, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_keys, directory_log_error, directory_log_sign_in, directory_media_blocked, directory_media_full, directory_media_off, directory_media_owner, directory_not_found, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_unchanged, directory_wrong_method}
-import std.bytes.{hex}
+import std.bytes.{from_base64, hex}
 import std.crypto.{compare_digest, random_bytes}
 import std.env.{args}
 import std.fs.{read}
@@ -106,6 +109,31 @@ fn unix_now() -> i64 {
     return unsafe { Timestamp.now() }.unix_ms / 1000
 }
 
+fn creator_key_json(key: CreatorKey) -> Json {
+    return json.parse(#"{"id":#{Json.Str(key.id.copy())},"created":#{key.created}}"#)!
+}
+
+fn mcp_store(store: DirectoryStore, owner: Owner, tool: Tool) -> McpResult ! StoreError {
+    match tool {
+        Tool.Releases(project) => {
+            var out: List<Json> = []
+            for (review, submission) in try store.creator_releases(owner, project, String()) {
+                out.push(mcp.release_json(review, submission))
+            }
+            return McpResult.Data(Json.Array(out))
+        },
+        Tool.Release(digest) => {
+            let rows = try store.creator_releases(owner, String(), digest)
+            if not rows.is_empty() {
+                let (review, submission) = rows[0]
+                return McpResult.Data(mcp.release_json(review.copy(), submission.copy()))
+            }
+            return McpResult.Error("release_not_found")
+        },
+        _ => return try projects(store, owner, tool),
+    }
+}
+
 // What the loop asks the store thread, each with its ticket but `Sign` and `Stop`. The times
 // are the loop's clock, read when the request came.
 enum StoreAsk {
@@ -114,7 +142,8 @@ enum StoreAsk {
     Head(u64, String)
     // An inspected upload, its bytes, the publisher it's from, the CI run it came from if it
     // did, and the uploader's language.
-    Stage(u64, Inspection, List<u8>, Owner, CiSource?, i64, Locale)
+    Stage(u64, Inspection, List<u8>, Owner, CiSource?, i64, Locale, UploadDraft?)
+    Mcp(u64, Tool, Owner)
     // The review of this digest, for the publisher who uploaded it.
     UploadState(u64, String, Owner)
     // The admins' queue, and the reviews decided last.
@@ -167,6 +196,7 @@ enum StoreAnswer {
     Blob(u64, List<u8>?)
     Size(u64, i64?)
     Staged(u64, Staged)
+    Mcp(u64, McpResult)
     // The review asked for, or none when there's none the asker may see, with the feedback its
     // decision came with.
     Review(u64, Review?, String?)
@@ -207,6 +237,7 @@ impl StoreAnswer {
             StoreAnswer.Blob(t, _) => t,
             StoreAnswer.Size(t, _) => t,
             StoreAnswer.Staged(t, _) => t,
+            StoreAnswer.Mcp(t, _) => t,
             StoreAnswer.Review(t, _, _) => t,
             StoreAnswer.Details(t, _) => t,
             StoreAnswer.Changed(t, _) => t,
@@ -343,16 +374,37 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
             ok(size) => [StoreAnswer.Size(t, size)],
             err(e) => [failed(t, e)],
         },
-        StoreAsk.Stage(t, inspection, bytes, uploader, ci, now, loc) => {
+        StoreAsk.Stage(t, inspection, bytes, uploader, ci, now, loc, draft) => {
+            var submission: Json? = none
+            if let d = draft {
+                if d.project != inspection.id {
+                    return [StoreAnswer.Mcp(t, McpResult.Error("manifest_project_mismatch"))]
+                }
+                match store.creator_upload_snapshot(uploader.copy(), d.project.copy(), d.revision) {
+                    ok(some(listing)) => submission = some(wrapped("listing", listing)),
+                    ok(none) => return [StoreAnswer.Mcp(t, McpResult.Error("revision_conflict"))],
+                    err(e) => return [failed(t, e)],
+                }
+                if let Json.Object(fields) = submission.copy() {
+                    var out = fields.copy()
+                    out.insert(String("notes"), Json.Str(d.notes.copy()))
+                    submission = some(Json.Object(out))
+                }
+            }
             let digest = inspection.sha256.copy()
             let before = match store.details(digest.copy()) {
                 ok(d) => d,
                 err(e) => return [failed(t, e)],
             }
-            match store.stage(inspection, bytes, uploader, ci, now, loc) {
+            let source = if let value = submission { some("{value}") } else { none }
+            match store.stage(inspection, bytes, uploader, ci, now, loc, source) {
                 ok(s) => staged_answers(store, t, s, digest, before),
                 err(e) => [failed(t, e)],
             }
+        },
+        StoreAsk.Mcp(t, tool, owner) => match mcp_store(store, owner, tool) {
+            ok(value) => [StoreAnswer.Mcp(t, value)],
+            err(e) => [failed(t, e)],
         },
         StoreAsk.UploadState(t, digest, asker) => match store.upload_state(digest.copy(), asker) {
             ok(some(r)) => match store.details(digest) {
@@ -880,9 +932,15 @@ struct Upload {
     at: Parked
     account: Account
     ci: CiFacts?
+    mcp: McpUpload?
     // Its body's length in bytes.
     size: u64
     thread: Thread
+}
+
+struct McpUpload {
+    id: Json
+    draft: UploadDraft
 }
 
 // An image upload being taken in: the plugin ID it's for, as what, and its alt text.
@@ -904,6 +962,8 @@ enum Then {
     Change
     // An upload by this account, of this many bytes, being staged: it's logged.
     Staged(Account, u64)
+    Mcp(Json, String?)
+    McpStaged(Json, Account, u64)
     // A decision on the upload with this digest: when it's a rejection that changed something,
     // the upload stops counting against its account's storage.
     Decided(String, bool)
@@ -1037,7 +1097,8 @@ impl Loop {
         server.log = false
         // The limits keep an upload under 4 GiB, so this loses nothing. An admin's longest write
         // fits too, however low the limit is set: the upload route checks its own.
-        server.max_body = usize.wrap(settings.limits.upload_bytes).max(LONG_BODY_MAX)
+        let mcp_cap = 4 * ((usize.wrap(settings.limits.upload_bytes).min(mcp.BUNDLE_MAX) + 2) / 3) + LONG_BODY_MAX
+        server.max_body = usize.wrap(settings.limits.upload_bytes).max(mcp_cap)
         let waker = match server.waker() {
             ok(w) => w,
             err(e) => fail "{e}",
@@ -1298,6 +1359,7 @@ impl Loop {
             Route.SignIn => self.start_sign_in(at, now),
             Route.Callback => self.finish_sign_in(at, now),
             Route.CiUpload => self.ci_upload(at, now),
+            Route.Mcp => self.mcp(at, now),
             Route.Featured => {
                 let t = self.ticket()
                 self.store_asks.send(StoreAsk.Featured(t))
@@ -1318,6 +1380,100 @@ impl Loop {
     fn bad_request(mut self, at: own Parked) {
         let loc = at.loc
         self.send(at, refusal(400, "bad_request", directory_bad_request(loc)))
+    }
+
+    fn creator_key_reply(self, request: Route, account: Account, loc: Locale, now: i64) -> Response ! SqliteError {
+        match request {
+            Route.CreatorKeys => {
+                var items: List<Json> = []
+                for key in try self.db.creator_keys(account) { items.push(creator_key_json(key)) }
+                return answer(200, wrapped("keys", Json.Array(items)))
+            },
+            Route.IssueCreatorKey => {
+                let (key, token) = try self.db.issue_creator_key(account, now) else {
+                    return refusal(409, "creator_key_limit", directory_unchanged(loc))
+                }
+                return answer(201, json.parse(#"{"key":#{creator_key_json(key)},"token":#{Json.Str(token)}}"#)!)
+            },
+            Route.RevokeCreatorKey(id) => {
+                if try self.db.revoke_creator_key(account, id) {
+                    return Response.text("", 204).with_header(String("Cache-Control"), String("no-store"))
+                }
+                return refusal(404, "not_found", directory_not_found(loc))
+            },
+            _ => return refusal(404, "not_found", directory_not_found(loc)),
+        }
+    }
+
+    fn mcp(mut self, at: own Parked, now: i64) {
+        let loc = at.loc
+        if not same_site(at.req.header(String("Origin")), at.req.header(String("Sec-Fetch-Site")), self.settings.public_url.copy()) {
+            self.send(at, refusal(403, "cross_site", directory_cross_site(loc)))
+            return
+        }
+        let token = bearer(at.req.header(String("Authorization"))) ?? String()
+        let account = match self.db.creator_account(token) {
+            ok(some(a)) => a,
+            ok(none) => {
+                self.send(at, refusal(401, "creator_key", directory_signed_out(loc)))
+                return
+            },
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+                return
+            },
+        }
+        let media = (at.req.header(String("Content-Type")) ?? String()).split(";")[0].trim().to_lower_root()
+        if media != "application/json" {
+            self.send(at, refusal(415, "content_type", directory_bad_request(loc)))
+            return
+        }
+        if at.req.body.len() > mcp.BODY_MAX {
+            self.send(at, refusal(413, "body_too_large", directory_bad_request(loc)))
+            return
+        }
+        var parked = at
+        let body = parked.req.body
+        parked.req.body = List<u8>()
+        match mcp.read(body) {
+            mcp.Request.Reply(reply) => self.send(parked, reply),
+            mcp.Request.Work(id, Tool.Upload(draft, encoded), _) => {
+                let cap = usize.wrap(self.settings.limits.upload_bytes).min(mcp.BUNDLE_MAX)
+                if encoded.len() > 4 * ((cap + 2) / 3) {
+                    self.send(parked, mcp.tool_error(id, "bundle_too_large"))
+                    return
+                }
+                let bytes = from_base64(encoded) else {
+                    self.send(parked, mcp.tool_error(id, "invalid_bundle_encoding"))
+                    return
+                }
+                if bytes.is_empty() or bytes.len() > cap {
+                    self.send(parked, mcp.tool_error(id, "invalid_bundle_size"))
+                    return
+                }
+                parked.req.body = bytes
+                self.upload(parked, account, none, now, some(McpUpload { id: id, draft: draft }))
+            },
+            mcp.Request.Work(id, Tool.Events(project, after), _) => {
+                match self.hooks.creator_events(owner_of(account), project, after) {
+                    ok(items) => self.send(parked, mcp.result(id, McpResult.Data(Json.Array(items)))),
+                    err(e) => {
+                        self.note("{e}")
+                        self.send(parked, mcp.failure(id, -32603, "Internal error"))
+                    },
+                }
+            },
+            mcp.Request.Work(id, tool, resource) => {
+                if self.waiting.len() >= PUBLIC_WAITING_MAX {
+                    self.busy(parked)
+                    return
+                }
+                let ticket = self.ticket()
+                self.store_asks.send(StoreAsk.Mcp(ticket, tool, owner_of(account)))
+                self.park(ticket, parked, Then.Mcp(id, resource))
+            },
+        }
     }
 
     // A route for a signed-in account: checks the session, and for a write that it came from the
@@ -1356,6 +1512,15 @@ impl Loop {
         }
         match r {
             Route.Session => self.send(at, answer(200, session_json(session, admin))),
+            Route.CreatorKeys | Route.IssueCreatorKey | Route.RevokeCreatorKey(_) => {
+                match self.creator_key_reply(r, session.account.copy(), loc, now) {
+                    ok(reply) => self.send(at, reply),
+                    err(e) => {
+                        self.note("{e}")
+                        self.unavailable(at)
+                    },
+                }
+            },
             Route.SignOut => {
                 if let err(e) = self.db.end_session(token) {
                     self.note("{e}")
@@ -1367,7 +1532,7 @@ impl Loop {
                 let res = answer(200, Json.Object(body)).with_header(String("Set-Cookie"), set_cookie(SESSION_COOKIE, String(), self.secure, 0))
                 self.send(at, res)
             },
-            Route.Upload => self.upload(at, session.account.copy(), none, now),
+            Route.Upload => self.upload(at, session.account.copy(), none, now, none),
             Route.UploadState(digest) => {
                 let t = self.ticket()
                 self.store_asks.send(StoreAsk.UploadState(t, digest.copy(), owner_of(session.account)))
@@ -1868,7 +2033,7 @@ impl Loop {
         let badge = official(t.copy(), ci.workflow)
         // Uploads from CI count against the repository owner's account, as the owner's own do.
         let account = Account { provider: String("github"), account: "{t.repository_owner_id}" }
-        self.upload(w.at, account, some(CiFacts { token: t, official: badge }), now)
+        self.upload(w.at, account, some(CiFacts { token: t, official: badge }), now, none)
     }
 
     fn fetch_keys(mut self, url: own String, now: i64) {
@@ -1911,7 +2076,7 @@ impl Loop {
 
     // An upload from `account`, from CI when `ci` says so: refused over a limit, else inspected
     // on a thread of its own.
-    fn upload(mut self, at: own Parked, account: Account, ci: own CiFacts?, now: i64) {
+    fn upload(mut self, at: own Parked, account: Account, ci: own CiFacts?, now: i64, rpc: own McpUpload?) {
         let loc = at.loc
         let usage = match self.db.usage(account.copy(), now) {
             ok(u) => u,
@@ -1953,7 +2118,7 @@ impl Loop {
         parked.req.body = List<u8>()
         let ticket = self.ticket()
         let thread = unsafe { Thread.spawn(InspectTask { ticket: ticket, bytes: bytes, out: self.inspected_to.copy(), waker: self.waker }) }
-        self.uploads.push(Upload { ticket: ticket, at: parked, account: account.copy(), ci: ci, size: size, thread: thread })
+        self.uploads.push(Upload { ticket: ticket, at: parked, account: account.copy(), ci: ci, mcp: rpc, size: size, thread: thread })
     }
 
     fn inspections_done(mut self, now: i64) {
@@ -1979,7 +2144,12 @@ impl Loop {
                     if let err(e) = self.db.log_unkept_upload(u.account.copy(), u.size, now) {
                         self.note("{e}")
                     }
-                    self.send(u.at, refusal(400, "bad_upload", directory_bad_upload(loc, escaped(why))))
+                    if let m = u.mcp.copy() {
+                        let reply = mcp.tool_error(m.id.copy(), "bad_upload")
+                        self.send(u.at, reply)
+                    } else {
+                        self.send(u.at, refusal(400, "bad_upload", directory_bad_upload(loc, escaped(why))))
+                    }
                 },
                 // The store stages it, with the rules for who may upload an ID, from CI too (an
                 // ID with no owner is refused there, so a first release goes up by hand), and
@@ -1987,8 +2157,10 @@ impl Loop {
                 Inspected.Good(_, inspection, bytes) => {
                     let ci = if let f = u.ci { some(ci_source(f)) } else { none }
                     let t = self.ticket()
-                    self.store_asks.send(StoreAsk.Stage(t, inspection, bytes, owner_of(u.account), ci, now, loc))
-                    self.park(t, u.at, Then.Staged(u.account, u.size))
+                    let draft = if let m = u.mcp { some(m.draft.copy()) } else { none }
+                    self.store_asks.send(StoreAsk.Stage(t, inspection, bytes, owner_of(u.account), ci, now, loc, draft))
+                    let then = if let m = u.mcp { Then.McpStaged(m.id.copy(), u.account.copy(), u.size) } else { Then.Staged(u.account.copy(), u.size) }
+                    self.park(t, u.at, then)
                 },
             }
         }
@@ -2177,16 +2349,30 @@ impl Loop {
         match a {
             StoreAnswer.Failed(_, why) => {
                 self.note(why)
-                self.unavailable(at)
+                match then {
+                    Then.Mcp(id, _) => self.send(at, mcp.failure(id, -32603, "Internal error")),
+                    Then.McpStaged(id, _, _) => self.send(at, mcp.failure(id, -32603, "Internal error")),
+                    _ => self.unavailable(at),
+                }
+            },
+            StoreAnswer.Mcp(_, value) => {
+                match then {
+                    Then.Mcp(id, resource) => self.send(at, mcp.result(id, value, resource)),
+                    Then.McpStaged(id, account, size) => {
+                        if let err(e) = self.db.log_unkept_upload(account, size, now) { self.note("{e}") }
+                        self.send(at, mcp.result(id, value))
+                    },
+                    _ => self.unavailable(at),
+                }
             },
             StoreAnswer.Blob(_, some(b)) => self.send(at, blob(b)),
             StoreAnswer.Size(_, some(size)) => self.send(at, blob_head(size)),
             StoreAnswer.Staged(_, s) => {
-                let Then.Staged(account, size) = then else {
-                    self.unavailable(at)
-                    return
+                match then {
+                    Then.Staged(account, size) => self.staged(at, account, size, s, now, none),
+                    Then.McpStaged(id, account, size) => self.staged(at, account, size, s, now, some(id)),
+                    _ => self.unavailable(at),
                 }
-                self.staged(at, account, size, s, now)
             },
             StoreAnswer.Review(_, some(r), feedback) => self.send(at, answer(200, wrapped("upload", upload_json(r, feedback)))),
             StoreAnswer.Details(_, list) => {
@@ -2295,7 +2481,7 @@ impl Loop {
 
     // The store's answer to an upload by `account` of `size` bytes: logged against its limits,
     // and its storage unless nothing of it is kept.
-    fn staged(mut self, at: own Parked, account: Account, size: u64, s: own Staged, now: i64) {
+    fn staged(mut self, at: own Parked, account: Account, size: u64, s: own Staged, now: i64, rpc: Json?) {
         match s {
             Staged.Accepted(r) => {
                 // Bytes rejected before are staged again as they were: they stay unkept.
@@ -2315,13 +2501,21 @@ impl Loop {
                     Decision.Pending => 202,
                     _ => 200,
                 }
-                self.send(at, answer(status, wrapped("upload", review_json(r))))
+                if let id = rpc {
+                    self.send(at, mcp.result(id, McpResult.Data(review_json(r))))
+                } else {
+                    self.send(at, answer(status, wrapped("upload", review_json(r))))
+                }
             },
             Staged.Refused(reasons) => {
                 if let err(e) = self.db.log_unkept_upload(account.copy(), size, now) {
                     self.note("{e}")
                 }
-                self.send(at, refused_upload(reasons))
+                if let id = rpc {
+                    self.send(at, mcp.tool_error(id, "upload_refused"))
+                } else {
+                    self.send(at, refused_upload(reasons))
+                }
             },
         }
     }

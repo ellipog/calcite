@@ -5,6 +5,12 @@ description: Criação, verificação e instalação de um arquivo .calcite a pa
 
 # Como empacotar um plugin nativo
 
+## Publicar via MCP
+
+Emita uma chave de criador em uma conta autenticada no diretório. Clientes HTTP enviam a chave como token Bearer para `POST /mcp`. Para stdio, compile o agente com `calx build src/directory/agent.calx -o build/directory-agent`. Informe a URL completa, o caminho absoluto da chave e o caminho absoluto de um diretório de pacotes dedicado e confiável. Use HTTPS, exceto em conexões de loopback local.
+
+Crie um rascunho privado com `create_project` e consulte a revisão atual com `get_project` antes de editar ou enviar. Use `upload_release` com um arquivo em Base64 ou `upload_file` no stdio com apenas o nome de um arquivo `.calcite`. O rascunho não reserva o ID do plugin nem altera a ficha assinada.
+
 Em uma pasta fora de `plugins/`, coloque o plugin Calx já compilado para Linux x86-64 (`libhello.so`) e o `plugin.toml` correspondente em UTF-8. O exemplo usa o manifesto a seguir. Mantenha o ID, a versão, a versão da API, as dependências e as capacidades do seu plugin.
 
 ```toml
