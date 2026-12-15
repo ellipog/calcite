@@ -16,7 +16,8 @@ import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, ST
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, DIRECTION_SERVERBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{HANDLE_INVENTORY, STATUS_INTERNAL}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
-import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, HANDLE_ENTITY, PROVIDER_MOB_AI, Vec3}
+import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, GOAL_SELECTOR_GOALS, GOAL_SELECTOR_TARGETS, HANDLE_ENTITY, PROVIDER_MOB_AI, Vec3}
+import world.goal_names.{known_goal_name}
 import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_MOB_EFFECT}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks, packet_bytes, sendable}
@@ -117,10 +118,46 @@ pub struct LogLine {
     pub text: String
 }
 
+/// A plugin's edit of a mob type's goals, as `goal_remove`, `goal_move` or `goal_add` made it at
+/// its load (CAL-1853): the plugin, by its place among the host's; the type by its entity type ID;
+/// its target goals where `targets`, else its goals; and `kind`, a `GOAL_EDIT_` value. A removal
+/// or move names the goal by its class, `name`, where its type adds it at `priority`, -1 for
+/// anywhere, a move's new priority `to`; an addition is the plugin's goal `handle`, at `priority`,
+/// with the controls `flags` and whether it ticks every tick.
+pub struct GoalEditReg {
+    pub plugin: u32
+    pub target: String
+    pub targets: bool
+    pub kind: u32
+    pub name: String = String()
+    pub priority: i32
+    pub to: i32 = 0
+    pub handle: u64 = 0
+    pub flags: u32 = 0
+    pub every_tick: bool = false
+}
+
+pub const GOAL_EDIT_REMOVE: u32 = 0
+pub const GOAL_EDIT_MOVE: u32 = 1
+pub const GOAL_EDIT_ADD: u32 = 2
+
+impl GoalEditReg {
+    // Whether it edits the same goal as `other`, of one type's one selector, so the later of the
+    // two is a conflict: the same class at the same priority, or either at any.
+    fn overlaps(self, other: GoalEditReg) -> bool {
+        if self.kind == GOAL_EDIT_ADD or other.kind == GOAL_EDIT_ADD { return false }
+        if self.target != other.target or self.targets != other.targets or self.name != other.name { return false }
+        return self.priority == -1 or other.priority == -1 or self.priority == other.priority
+    }
+}
+
 pub struct Registration {
     pub worldgen: Map<String, Claim> = Map<String, Claim>()
     /// The mob types whose AI it replaces, by entity type ID (CAL-1568).
     pub mob_ai: Map<String, Claim> = Map<String, Claim>()
+    /// The goal edits of every plugin enabled before it, then its own, in the order they were
+    /// made (CAL-1853).
+    pub goals: List<GoalEditReg> = List<GoalEditReg>()
     pub permission_priority: i32? = none
     pub events: Map<u32, u32> = Map<u32, u32>()
     pub custom: PluginRegistries
@@ -177,8 +214,12 @@ pub struct MobView {
 pub struct MobCall {
     /// The mob's entity handle.
     pub entity: u64
-    /// Whether this is `act`, which gives orders, not `sense`, which only reads.
+    /// Whether this is `act`, which gives orders, not `sense`, which only reads; for a plugin
+    /// goal's `goal` op, `start`, `stop` or `tick`, not `can_use` or `can_continue`.
     pub acting: bool
+    /// Whether this is a plugin goal's `goal` op, in the middle of its mob's turn, which only
+    /// steers it: no hurt, heal or effects (CAL-1853).
+    pub goal: bool = false
     /// The acting mob as it is now, in `act`, whether it has an owner then, and whether its type
     /// has an attack damage, without which it hits nothing.
     pub live: EntitySnapshot = EntitySnapshot {}
@@ -589,6 +630,9 @@ pub struct Bindings {
     pub custom: Shared<PluginRegistries>
     pub hooks: Shared<Declarations>
     pub next_subscription: u32 = 0
+    /// The enabled plugins' goal edits, in load order, then each plugin's in call order
+    /// (CAL-1853).
+    pub goal_edits: Shared<List<GoalEditReg>> = Shared(List<GoalEditReg>())
     pub plugin: u32
     pub net: NetCall = NetCall()
     pub event: EventCall? = none
@@ -706,6 +750,23 @@ impl Bindings {
         self.custom = Shared(registration.custom)
         self.hooks = Shared(registration.hooks)
         self.next_subscription = registration.next_subscription
+        self.goal_edits = Shared(registration.goals)
+    }
+
+    /// The goal edits of the plugin `plugin` let go, as it's disabled (CAL-1853): whether it had
+    /// any.
+    pub fn drop_goal_edits(mut self, plugin: u32) -> bool {
+        var kept = List<GoalEditReg>()
+        var dropped = false
+        for r in self.goal_edits.value {
+            if r.plugin == plugin {
+                dropped = true
+            } else {
+                kept.push(r.copy())
+            }
+        }
+        if dropped { self.goal_edits = Shared(kept) }
+        return dropped
     }
 
     pub fn net_hooks(self) -> NetHooks {
@@ -811,7 +872,7 @@ impl CoreState {
         var e = self.changes()
         if e.value.load == none {
             let b = self.bindings else panic("registration outside plugin dispatch")
-            e.value.load = some(Registration { custom: b.custom.value.copy(), hooks: b.hooks.value.copy(), next_subscription: b.next_subscription })
+            e.value.load = some(Registration { custom: b.custom.value.copy(), hooks: b.hooks.value.copy(), next_subscription: b.next_subscription, goals: b.goal_edits.value.copy() })
         }
         return e
     }
@@ -1180,6 +1241,18 @@ impl CoreHost {
         return sensing
     }
 
+    // Whether this is a plugin goal's `goal` op, which runs in the middle of its mob's turn and
+    // only steers it, so its hurt, heal and effects return `wrong_phase` (CAL-1853).
+    fn goal_op(self) -> bool {
+        let s = unsafe { state_at(self.state) }
+        var goal = false
+        if let b = s.value.bindings {
+            if let m = b.mob { goal = m.goal }
+        }
+        unsafe { _ = s.into_ptr() }
+        return goal
+    }
+
     // The entity ID of `other`, a mob or player in the region of the `mob_ai` `act` for the mob
     // `entity`, as the tick's `sense` calls began; the acting mob itself only where `itself`. An
     // `attacker` is a mob with no owner, as no plugin hurts anything in a player's name. A call
@@ -1265,10 +1338,55 @@ impl CoreHost {
         unsafe { _ = s.into_ptr() }
         return owners
     }
+
+    // A goal edit kept with the plugin's load registration, `edit` for its plugin's: of a
+    // goal-driven mob type alone, as a `mob_ai` claim is; an addition given a handle, from
+    // generation 0x600000, apart from mob AI claims' from 0x400000 and worldgen's from 2.
+    fn goal_edit(self, ctx: CtxToken, edit: own GoalEditReg, selector: u32) -> (i32, AbiHandle) {
+        let none_given = AbiHandle { raw: 0 }
+        if self.features & (1u64 << FEATURE_PROVIDERS) == 0 { return (STATUS_UNSUPPORTED, none_given) }
+        if selector != GOAL_SELECTOR_GOALS and selector != GOAL_SELECTOR_TARGETS { return (STATUS_BAD_ARGUMENT, none_given) }
+        if not valid_target(edit.target) or edit.target == "*" { return (STATUS_BAD_ARGUMENT, none_given) }
+        let species = species_named(edit.target) else return (STATUS_UNSUPPORTED, none_given)
+        if not goal_driven(species) { return (STATUS_UNSUPPORTED, none_given) }
+        var s = unsafe { state_at(self.state) }
+        if not ctx.in_load() or s.value.bindings == none {
+            unsafe { _ = s.into_ptr() }
+            return (STATUS_WRONG_PHASE, none_given)
+        }
+        let plugin = s.value.bindings!.plugin
+        if not s.value.reserve(edit.target.len() + edit.name.len() + GOAL_EDIT_BYTES) { return (exhausted(s), none_given) }
+        var e = s.value.registration()
+        var mine: u32 = 0
+        var clash = false
+        for r in e.value.load!.goals {
+            if r.overlaps(edit) { clash = true }
+            if r.plugin == plugin and r.kind == GOAL_EDIT_ADD { mine += 1 }
+        }
+        if clash { return (leave(s, e, STATUS_CONFLICT), none_given) }
+        var kept = edit
+        kept.plugin = plugin
+        var given = none_given
+        if kept.kind == GOAL_EDIT_ADD {
+            given = AbiHandle.make(HANDLE_PROVIDER, plugin, GOAL_HANDLES + mine)
+            kept.handle = given.raw
+        }
+        if let reg = mut e.value.load { reg.goals.push(kept) }
+        return (leave(s, e, STATUS_OK), given)
+    }
 }
 
 // What an order counts against a call's effect budget, kept or replaced.
 const MOB_ORDER_BYTES: usize = 40
+
+// What a goal edit counts against its load's effect budget, besides its names (CAL-1853).
+const GOAL_EDIT_BYTES: usize = 48
+
+// The controls a plugin goal may take: move, look, jump and target, `Goal.Flag` (CAL-1853).
+const GOAL_CONTROLS: u32 = 15
+
+// The first generation of plugin goals' handles (CAL-1853).
+const GOAL_HANDLES: u32 = 0x600000
 
 // How far up or down `mob_navigate` may send a mob: past every world's top and bottom, so the
 // search for the surface there stays a few thousand blocks at most.
@@ -1656,6 +1774,31 @@ impl HostV1 for CoreHost {
         return leave(s, e, STATUS_OK)
     }
 
+    // Goals by name, as plugins edit them at their load (CAL-1853): a name no vanilla goal has is
+    // a typo, `not_found`; one the type doesn't add now may be one it adds in another state, so
+    // it's kept; a second edit of a goal one already covers is refused, `conflict`, so two edits
+    // of one goal never combine into a result that depends on which plugin loaded first.
+    fn goal_remove(mut self, ctx: CtxToken, target: String, selector: u32, goal: String, priority: i32) -> i32 {
+        if not known_goal_name(goal) { return STATUS_NOT_FOUND }
+        if priority < -1 { return STATUS_BAD_ARGUMENT }
+        let (status, _) = self.goal_edit(ctx, GoalEditReg { plugin: 0, target: target.copy(), targets: selector == GOAL_SELECTOR_TARGETS, kind: GOAL_EDIT_REMOVE, name: goal.copy(), priority: priority }, selector)
+        return status
+    }
+
+    fn goal_move(mut self, ctx: CtxToken, target: String, selector: u32, goal: String, priority: i32, to: i32) -> i32 {
+        if not known_goal_name(goal) { return STATUS_NOT_FOUND }
+        if priority < -1 or to < 0 { return STATUS_BAD_ARGUMENT }
+        let (status, _) = self.goal_edit(ctx, GoalEditReg { plugin: 0, target: target.copy(), targets: selector == GOAL_SELECTOR_TARGETS, kind: GOAL_EDIT_MOVE, name: goal.copy(), priority: priority, to: to }, selector)
+        return status
+    }
+
+    fn goal_add(mut self, ctx: CtxToken, target: String, selector: u32, priority: i32, flags: u32, every_tick: bool, out: mut AbiHandle) -> i32 {
+        if priority < 0 or flags & ~GOAL_CONTROLS != 0 { return STATUS_BAD_ARGUMENT }
+        let (status, handle) = self.goal_edit(ctx, GoalEditReg { plugin: 0, target: target.copy(), targets: selector == GOAL_SELECTOR_TARGETS, kind: GOAL_EDIT_ADD, priority: priority, flags: flags, every_tick: every_tick }, selector)
+        if status == STATUS_OK { out = handle }
+        return status
+    }
+
     fn permission_invalidate(mut self, ctx: CtxToken) -> i32 {
         if self.sensing() { return STATUS_WRONG_PHASE }
         var s = unsafe { state_at(self.state) }
@@ -1857,8 +2000,9 @@ impl HostV1 for CoreHost {
     }
 
     // Only a `mob_ai` `act` hurts, heals or gives effects, to its own mob, as it returns
-    // (CAL-1799).
+    // (CAL-1799); not a plugin goal's `goal` op, in the middle of its mob's turn (CAL-1853).
     fn entity_damage(mut self, ctx: CtxToken, entity: AbiHandle, amount: f32, source: AbiHandle, attacker: AbiHandle) -> i32 {
+        if self.goal_op() { return STATUS_WRONG_PHASE }
         var by: i32? = none
         if not attacker.is_null() {
             by = some(match self.order_entity(entity, attacker, STATUS_UNSUPPORTED, true, true) { ok(v) => v, err(e) => return e })
@@ -1871,11 +2015,13 @@ impl HostV1 for CoreHost {
     }
 
     fn entity_heal(mut self, ctx: CtxToken, entity: AbiHandle, amount: f32) -> i32 {
+        if self.goal_op() { return STATUS_WRONG_PHASE }
         let valid = amount.is_finite() and amount >= 0.0f32
         return self.order(entity, MobOrder.Heal(amount), valid, STATUS_UNSUPPORTED)
     }
 
     fn entity_add_effect(mut self, ctx: CtxToken, entity: AbiHandle, effect: AbiHandle, duration: i32, amplifier: i32, flags: u32) -> i32 {
+        if self.goal_op() { return STATUS_WRONG_PHASE }
         let name = self.entry_name(effect, REGISTRY_MOB_EFFECT)
         let valid = name != none and (duration == -1 or duration >= 1) and amplifier >= 0 and amplifier <= 255 and flags < 8
         let named = name ?? String()
@@ -1884,6 +2030,7 @@ impl HostV1 for CoreHost {
     }
 
     fn entity_remove_effect(mut self, ctx: CtxToken, entity: AbiHandle, effect: AbiHandle) -> i32 {
+        if self.goal_op() { return STATUS_WRONG_PHASE }
         let name = self.entry_name(effect, REGISTRY_MOB_EFFECT)
         let valid = name != none
         let named = name ?? String()
