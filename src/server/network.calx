@@ -59662,7 +59662,7 @@ impl Network {
         let link_live = not self.link.recording() and not self.link.replaying()
         let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
         let framed = if not global_slow and not self.sending.contain_test { preframe_plain(packet, threshold) } else { none }
-        return Fanout { pid: pid, is_boss: is_boss, global_slow: global_slow, link_live: link_live, threshold: threshold, framed: framed, shared: none }
+        return Fanout { pid: pid, is_boss: is_boss, fake_add: spawns_fake_id(pid, packet), global_slow: global_slow, link_live: link_live, threshold: threshold, framed: framed, shared: none }
     }
 
     fn send_fanout_slot(mut self, slot: usize, fan: mut Fanout, packet: List<u8>) {
@@ -59680,7 +59680,7 @@ impl Network {
                 }
                 // Both the preframed and shared forms carry server IDs.
                 // So are fake blocks, laid over in `send_bytes` (CAL-2074).
-                if mapped(con.hooks, self.net_hooks) or con.carried.adopting or con.player.stats.has_scored() or (con.outbound == State.Play and fan.is_boss) or faked_packet(con, fan.pid) {
+                if mapped(con.hooks, self.net_hooks) or con.carried.adopting or con.player.stats.has_scored() or (con.outbound == State.Play and fan.is_boss) or faked_packet(con, fan.pid, fan.fake_add) {
                     do_slow = true
                 } else {
                     if not fan.link_live {
@@ -59741,7 +59741,7 @@ impl Network {
         }
         let pid = leading_varint(packet)
         let needs_slow = not self.rider_pending.is_empty() or unwritable(packet) != none or match self.connections[slot] {
-            some(c) => c.player.stats.has_scored() or mapped(c.hooks, self.net_hooks) or filter_metadata(self.packet_items, c.outbound, pid) or faked_packet(c, pid),
+            some(c) => c.player.stats.has_scored() or mapped(c.hooks, self.net_hooks) or filter_metadata(self.packet_items, c.outbound, pid) or faked_packet(c, pid, spawns_fake_id(pid, packet)),
             none => return,
         }
         if needs_slow {
@@ -59838,7 +59838,7 @@ impl Network {
         if con.gone or con.closing {
             return
         }
-        if not fan.global_slow and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored() and not (con.outbound == State.Play and fan.is_boss) and not faked_packet(con, fan.pid) {
+        if not fan.global_slow and not mapped(con.hooks, self.net_hooks) and not con.carried.adopting and not con.player.stats.has_scored() and not (con.outbound == State.Play and fan.is_boss) and not faked_packet(con, fan.pid, fan.fake_add) {
             if not fan.link_live {
                 self.link.sent(con.conn, packet)
             }
@@ -126203,16 +126203,18 @@ impl Network {
             con.carried.captured.push(packet)
             return
         }
-        // The boss bars the client shows, which a restart's new process takes away (CAL-909).
-        if con.outbound == State.Play and leading_varint(packet) == ClientboundBossEvent.id(State.Play) {
-            note_bar(mut con.carried.bars, packet)
-        }
-        // The plugins' fake entities (CAL-2075): a real entity sent with the ID a fake one's
-        // spawned with has the fake one removed first, to be spawned again with a moved ID, and
-        // holds the ID till it's removed, so none is spawned with it; and a client that lets its
-        // world go has none spawned.
-        if (not con.fake_entities.is_empty() or con.fake_entities.any_taken()) and con.outbound == State.Play {
+        if con.outbound == State.Play {
             let pid = leading_varint(packet)
+            // The boss bars the client shows, which a restart's new process takes away (CAL-909).
+            if pid == ClientboundBossEvent.id(State.Play) {
+                note_bar(mut con.carried.bars, packet)
+            }
+            // The plugins' fake entities (CAL-2075): a real entity sent with the ID a fake one's
+            // spawned with has the fake one removed first, to be spawned again with a moved ID,
+            // and holds the ID till it's removed, so none is spawned with it; and a client that
+            // lets its world go has none spawned. An entity sent with one of their IDs is noted
+            // on every connection, before any fake entity's shown on it, as one with an ID past
+            // 2^31 or a plugin's own packet may be (CAL-2156).
             if pid == ClientboundAddEntity.id(State.Play) {
                 let wire = second_varint(packet)
                 if is_fake_id(wire) and con.fake_entities.spawning != some(wire) {
@@ -126222,10 +126224,12 @@ impl Network {
                     }
                     con.fake_entities.take(wire)
                 }
-            } else if pid == ClientboundRemoveEntities.id(State.Play) {
-                if con.fake_entities.any_taken() { con.fake_entities.removed(removed_entity_ids(packet)) }
-            } else if pid == ClientboundRespawn.id(State.Play) or pid == ClientboundStartConfiguration.id(State.Play) {
-                con.fake_entities.forget_all()
+            } else if not con.fake_entities.is_empty() or con.fake_entities.any_taken() {
+                if pid == ClientboundRemoveEntities.id(State.Play) {
+                    if con.fake_entities.any_taken() { con.fake_entities.removed(removed_entity_ids(packet)) }
+                } else if pid == ClientboundRespawn.id(State.Play) or pid == ClientboundStartConfiguration.id(State.Play) {
+                    con.fake_entities.forget_all()
+                }
             }
         }
         // What of the effects of what they ride changed while they were out, first (CAL-734).
@@ -134133,14 +134137,23 @@ pub fn with_chat_index(pid: i32, index: i32, tail: List<u8>) -> List<u8> {
 }
 
 // Whether `con` is shown fake blocks that a play packet of ID `pid` may need laid over, in
-// `send_bytes` (CAL-2074).
-fn faked_packet(con: Connection, pid: i32) -> bool {
+// `send_bytes` (CAL-2074), or the packet's one `send_bytes` checks against the fake entities:
+// `fake_add` where it spawns an entity with one of their IDs, noted on every connection
+// (CAL-2156).
+fn faked_packet(con: Connection, pid: i32, fake_add: bool) -> bool {
     if con.outbound != State.Play { return false }
+    if fake_add { return true }
     if not con.fakes.is_empty() and overlaid(pid) { return true }
     // What `send_bytes` checks against the plugins' fake entities (CAL-2075).
     let play = State.Play
     let shows = not con.fake_entities.is_empty() or con.fake_entities.any_taken()
     return shows and (pid == ClientboundAddEntity.id(play) or pid == ClientboundRemoveEntities.id(play) or pid == ClientboundRespawn.id(play) or pid == ClientboundStartConfiguration.id(play))
+}
+
+// Whether a play packet of ID `pid` spawns an entity with one of the plugins' fake entities'
+// IDs, which only an ID past 2^31 or a plugin's own packet does (CAL-2156).
+fn spawns_fake_id(pid: i32, packet: List<u8>) -> bool {
+    return pid == ClientboundAddEntity.id(State.Play) and is_fake_id(second_varint(packet))
 }
 
 // The entity IDs a `ClientboundRemoveEntities` packet, with its ID first, removes, as many as
@@ -134171,6 +134184,8 @@ fn viewer_of(con: Connection, viewers: List<Uuid>) -> bool {
 struct Fanout {
     pid: i32
     is_boss: bool
+    // Whether it spawns an entity with one of the plugins' fake entities' IDs (CAL-2156).
+    fake_add: bool
     global_slow: bool
     link_live: bool
     threshold: i32
