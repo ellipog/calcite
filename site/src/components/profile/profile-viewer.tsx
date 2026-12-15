@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { ChunkHeatmap } from '@/components/profile/chunk-heatmap';
 import { FlamegraphView } from '@/components/profile/flamegraph';
-import { Compare, EntitiesPanel, Findings, Landing, Lifecycle, Overview, ProfileHeader, SpikesPanel, SystemPanel } from '@/components/profile/panels';
+import { Compare, EntitiesPanel, Findings, Landing, Lifecycle, Overview, PluginsPanel, ProfileHeader, SpikesPanel, SystemPanel } from '@/components/profile/panels';
 import { Head, phaseFills } from '@/components/profile/parts';
 import { TickTimeline } from '@/components/profile/tick-timeline';
 import { useLocale } from '@/components/locale-provider';
@@ -51,7 +51,7 @@ function formatCountdown(expiresAt: number, now: number): string {
 
 export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 	const router = useRouter();
-	const { href } = useLocale();
+	const { dict, href } = useLocale();
 	const toast = useToast();
 
 	const [profile, setProfile] = useState<CalciteProfile | null>(null);
@@ -349,6 +349,7 @@ export function ProfileViewer({ hostedId }: { hostedId?: string }) {
 		{ title: `Entities (${profile.entities.length + profile.block_entities.length})`, content: <EntitiesPanel profile={profile} ticks={ticksDiv} /> },
 		{ title: `Chunk map (${profile.chunks.length})`, content: <ChunkHeatmap chunks={profile.chunks} ticks={ticksDiv} /> },
 		{ title: `Spikes (${profile.spikes.length})`, content: <SpikesPanel profile={profile} fills={fills} onShow={showTick} /> },
+		...(profile.plugins?.length ? [{ title: dict.nav.plugins, content: <PluginsPanel profile={profile} /> }] : []),
 		{ title: 'Workers & system', content: <SystemPanel profile={profile} /> },
 	].map((t) => ({ ...t, content: <div className="pt-5">{t.content}</div> }));
 
