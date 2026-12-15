@@ -1,11 +1,11 @@
 ---
 title: サンプルアドオン
-description: Calx とホスト API の設計のために書かれた 5 つの小さなプラグインです。ホームとテレポートリクエストはプラグイン SDK（API 1.0）へ移植済みでビルドでき、残りの 3 つは構想段階の Calx で書かれたドラフトです。
+description: ホーム、チャットフィルター、テレポートリクエストは SDK（API 1.0）でビルドでき、残りの 2 つはドラフトです。
 ---
 
 # サンプルアドオン
 
-これら 5 つのプラグインは、言語仕様もホスト API もまだ存在しない段階で、構想段階の Calx 構文を使って最初に書かれました（`P0.1`）。実際に書いてみることで双方に必要な要件を洗い出しています。ホームとテレポートリクエストはプラグイン SDK（API 1.0）へ移植済みで、ネイティブライブラリまたは WebAssembly としてビルドでき、Calcite のテストが両方のビルドをテストサーバーで実行します。残りの 3 つはまだドラフトです。Phase 7 でこれらも移植され、5 つ全体がプラグインホストの受け入れ基準（G7.1）の一部になりますが、この基準はまだ達成されていません。Phase 9 でチュートリアルになります。
+これら 5 つのプラグインは、言語仕様もホスト API もまだ存在しない段階で、構想段階の Calx 構文を使って最初に書かれました（`P0.1`）。実際に書いてみることで双方に必要な要件を洗い出しています。ホーム、チャットフィルター、テレポートリクエストは SDK（API 1.0）を使い、ネイティブライブラリまたは WebAssembly としてビルドできます。Calcite はテストサーバーで両方をテストします。残りの 2 つはドラフトです。Phase 7 でこれらも移植され、5 つ全体がプラグインホストの受け入れ基準（G7.1）の一部になりますが、この基準はまだ達成されていません。Phase 9 でチュートリアルになります。
 
 | アドオン | 検証する要素 | ファイル |
 | --- | --- | --- |
@@ -15,7 +15,9 @@ description: Calx とホスト API の設計のために書かれた 5 つの小
 | テレポートリクエスト (リージョン間テレポート) | リージョンインスタンス間のメッセージ送信、プレイヤーの別リージョンへの引き渡し | [`tpa/tpa.calx`](tpa/tpa.calx) |
 | 救援物資 (時間経過のワールドイベント) | スケジューラ、グローバルインスタンス、全リージョンへのブロードキャスト | [`supplydrop/supplydrop.calx`](supplydrop/supplydrop.calx) |
 
-ホームは SDK に対してビルドでき、マニフェストは [`homes/homes.toml`](homes/homes.toml)、パッケージ設定は [`homes/calx.toml`](homes/calx.toml) にあります。残りの 3 つはコンパイルできません。構文は `CALX_SPEC.md` v0 で確定させるためのドラフトであり、API 呼び出しはホスト API スケッチ（[`../api/HOST_API.md`](../api/HOST_API.md)）のドラフトです。このページの以降の内容は、ドラフトとそれを書いて分かったことについてです。
+ホームは SDK に対してビルドでき、マニフェストは [`homes/homes.toml`](homes/homes.toml)、パッケージ設定は [`homes/calx.toml`](homes/calx.toml) にあります。
+
+チャットフィルターは [`chatfilter/chatfilter.toml`](chatfilter/chatfilter.toml) と [`chatfilter/calx.toml`](chatfilter/calx.toml) を使います。`chatfilter/` で `calx build --plugin chatfilter.calx` または `calx build --target wasm32 chatfilter.calx` を実行します。バイナリを `chatfilter.toml` と同じ場所に置き、`plugins/chatfilter/config.toml` で `words`、`action`（`mask`、`block`、`strike`）、`strikes_to_mute`、`mute_minutes` を設定します。単語リストは既定で空です。マスクは受信者の表示を変えますが、受信する署名付きテキストは変えません。オペレーターは `/chatfilter mute <player> [minutes]` と `/chatfilter unmute <player>` を使えます。
 
 ## テレポートリクエスト {#teleport-requests}
 

@@ -441,6 +441,16 @@ What pushes a victim, in `combat`'s `knockback` op.
 | `projectile` | 4 | An arrow's or trident's knockback from its weapon. |
 | `explosion` | 5 | An explosion's push. |
 
+### BlockRuleAction
+
+What a block does in place of its own code, the `action` of a `BlockRuleAnswer`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `vanilla` | 0 | Its own code runs, as with no claim. |
+| `keep` | 1 | Nothing runs, and the block stays as it is. |
+| `set` | 2 | The block becomes the answer's state, and nothing else runs. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.
@@ -781,3 +791,12 @@ What `combat`'s `knockback` op works from: vanilla's inputs to its push, with th
 | `z` | `f64` | 32 | Z of the way. |
 | `kind` | `u32` | 40 | The `KnockbackKind`. |
 | `flags` | `u32` | 44 | Bits: 1 vanilla drew the way from the victim's random, as it does where the way it was given has `x * x + z * z` under 1.0E-5 and resistance leaves a push. |
+
+### BlockRuleAnswer
+
+What `block_rules`' `neighbor_changed` op answers. 8 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `action` | `u32` | 0 | The `BlockRuleAction`. |
+| `state` | `u32` | 4 | For `set`, the runtime block-state ID the block becomes. Ignored otherwise. |

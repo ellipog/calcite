@@ -689,6 +689,12 @@ pub const KNOCKBACK_KIND_SHIELD: u32 = 3
 pub const KNOCKBACK_KIND_PROJECTILE: u32 = 4
 /// `KnockbackKind.explosion`: An explosion's push.
 pub const KNOCKBACK_KIND_EXPLOSION: u32 = 5
+/// `BlockRuleAction.vanilla`: Its own code runs, as with no claim.
+pub const BLOCK_RULE_ACTION_VANILLA: u32 = 0
+/// `BlockRuleAction.keep`: Nothing runs, and the block stays as it is.
+pub const BLOCK_RULE_ACTION_KEEP: u32 = 1
+/// `BlockRuleAction.set`: The block becomes the answer's state, and nothing else runs.
+pub const BLOCK_RULE_ACTION_SET: u32 = 2
 
 /// The `status_ping` event. A client pinged the server list. Changing the fields changes the reply.
 pub const EVENT_STATUS_PING: u32 = 0
@@ -958,10 +964,22 @@ pub const PROVIDER_COMBAT_OP_KNOCKBACK: u32 = 3
 pub const PROVIDER_PHYSICS: u32 = 6
 /// The `physics` provider's `move` op. Moves an entity for a tick.
 pub const PROVIDER_PHYSICS_OP_MOVE: u32 = 0
-/// The `block_rules` provider. Block behavior: neighbor updates, random ticks, redstone, fluid flow
-/// and explosion resistance, for custom and vanilla blocks.
+/// The `block_rules` provider. Block behavior, for vanilla and custom blocks. A claim's target is
+/// one block's ID, never `*`; a custom block can be claimed before its plugin registers it, and a
+/// target that is no block once every plugin's registries are in claims nothing. Each op runs the
+/// block's chain where vanilla's own code for it would run: its wraps, the highest priority first,
+/// then the first loaded; then the replacement, which `[block_rules]` in `plugins/overrides.toml`
+/// picks among plugins; then vanilla. The claims a tick runs are those of the plugins enabled as it
+/// starts, or for a task between ticks, as the task starts. This server runs `neighbor_changed`;
+/// claims of the other ops are kept and not called. Vanilla's answer runs nothing in the call, and
+/// the block's own code runs once the chain returns, so a chain that hands every op on changes
+/// nothing. A call that faults, runs out of time, returns an error or answers out of range gets
+/// vanilla's answer.
 pub const PROVIDER_BLOCK_RULES: u32 = 7
-/// The `block_rules` provider's `neighbor_changed` op. A block's neighbor changed.
+/// The `block_rules` provider's `neighbor_changed` op. A block's neighbor changed: vanilla's
+/// `neighborChanged`, for every neighbor update. `set` sets the block as `setBlock` does with flags
+/// 3. A custom block's template and then its `neighbor` callback run only for `vanilla`; after
+/// `keep` or `set`, neither runs.
 pub const PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED: u32 = 0
 /// The `block_rules` provider's `random_tick` op. A block got a random tick.
 pub const PROVIDER_BLOCK_RULES_OP_RANDOM_TICK: u32 = 1
@@ -3146,6 +3164,69 @@ impl KnockbackIn {
     }
 }
 
+/// The size of a `BlockRuleAnswer` record, in bytes.
+pub const BLOCK_RULE_ANSWER_SIZE: usize = 8
+
+/// What `block_rules`' `neighbor_changed` op answers.
+pub struct BlockRuleAnswer {
+    /// The `BlockRuleAction`.
+    pub action: u32 = 0
+    /// For `set`, the runtime block-state ID the block becomes. Ignored otherwise.
+    pub state: u32 = 0
+}
+
+impl BlockRuleAnswer {
+    /// The record as its little-endian bytes.
+    pub fn encode(self) -> List<u8> {
+        var out: List<u8> = []
+        self.put(mut out)
+        return out
+    }
+
+    /// Adds the record's bytes to the end of `out`.
+    pub fn put(self, out: mut List<u8>) {
+        bytes.put_u32_le(mut out, self.action)
+        bytes.put_u32_le(mut out, self.state)
+    }
+
+    /// The record at byte `at` of `b`, which must hold all 8 of its bytes.
+    pub fn read(b: List<u8>, at: usize) -> BlockRuleAnswer {
+        return BlockRuleAnswer { action: bytes.u32_le(b, at + 0), state: bytes.u32_le(b, at + 4) }
+    }
+
+    /// The record `b` holds, or none if `b` isn't exactly one record long.
+    pub fn decode(b: List<u8>) -> BlockRuleAnswer? {
+        if b.len() != BLOCK_RULE_ANSWER_SIZE {
+            return none
+        }
+        return some(BlockRuleAnswer.read(b, 0))
+    }
+
+    /// Every record `b` holds, or none if its length isn't a whole number of records.
+    pub fn decode_all(b: List<u8>) -> List<BlockRuleAnswer>? {
+        if b.len() % BLOCK_RULE_ANSWER_SIZE != 0 {
+            return none
+        }
+        var out: List<BlockRuleAnswer> = []
+        var at: usize = 0
+        while at < b.len() {
+            out.push(BlockRuleAnswer.read(b, at))
+            at += BLOCK_RULE_ANSWER_SIZE
+        }
+        return some(out)
+    }
+
+    /// The records as their bytes, one after another.
+    pub fn encode_all(records: List<BlockRuleAnswer>) -> List<u8> {
+        var out: List<u8> = []
+        out.reserve(records.len() * BLOCK_RULE_ANSWER_SIZE)
+        for r in records {
+            r.put(mut out)
+        }
+        return out
+    }
+}
+
 /// A context in the `region` scope. A region's tick: events, player commands, tasks on players,
 /// entities and chunks, and messages to a position. Views of anything in the region are valid until
 /// the handler returns (D16, D50).
@@ -4878,8 +4959,8 @@ impl RegionCtx {
     /// `out_of_region` for another world or a position outside the calling region, `bad_argument`
     /// for a position above or below the world, a state that isn't one or an unknown flag,
     /// `not_found` where its chunk isn't fully loaded, `budget_exceeded` past 32,768 blocks in one
-    /// call, its services' included, and `wrong_phase` in a `mob_ai` or `combat` call or a
-    /// permission provider's call.
+    /// call, its services' included, and `wrong_phase` in a `mob_ai`, `combat` or `block_rules`
+    /// call or a permission provider's call.
     pub fn block_set(self, world: World, pos: BlockPos, state: u32, flags: u32) ! AbiError {
         try do_block_set(self.token, world, pos, state, flags)
     }
@@ -5895,10 +5976,10 @@ impl GlobalCtx {
         try do_packet_intercept_for(self.token, subscription, connection, on)
     }
 
-    /// Limits one of this plugin's `combat` claims to some of the provider's ops. Its plugin isn't
-    /// called for the others, which run the rest of the chain as if it weren't there. Without it a
-    /// claim covers every op. Another provider's claim returns `unsupported`, and one that isn't
-    /// this plugin's returns `stale_handle`.
+    /// Limits one of this plugin's `combat` or `block_rules` claims to some of the provider's ops.
+    /// Its plugin isn't called for the others, which run the rest of the chain as if it weren't
+    /// there. Without it a claim covers every op. Another provider's claim returns `unsupported`,
+    /// and one that isn't this plugin's returns `stale_handle`.
     pub fn provider_claim_ops(self, provider: Provider, ops: u32) ! AbiError {
         try do_provider_claim_ops(self.token, provider, ops)
     }

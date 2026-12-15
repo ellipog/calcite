@@ -103,6 +103,8 @@ Legacy x86-64-v2 构建（见[下载每夜构建](start.md#download-a-nightly)�
 
 ## 插件 {#plugins}
 
+默认设置 `plugin-reload-registry-policy=refuse` 要求在插件重载会更改同步注册表时使用 `/restart`。目前不支持在线重新配置。设为 `reconfigure` 时，服务器不会启动。
+
 插件放在 `server.properties` 旁边的 `plugins/` 中：
 
 | 内容 | 加载方式 |
