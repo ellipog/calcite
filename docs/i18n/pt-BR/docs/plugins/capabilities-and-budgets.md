@@ -39,6 +39,7 @@ Um plugin que pede uma capacidade que não recebe carrega mesmo assim. O console
 | Uma etapa de geração do mundo | O orçamento de geração do mundo, 500 ms por padrão, para cada etapa de um chunk |
 | A chamada de um hook de rede bruto para um pacote que o servidor envia | O orçamento de tick, dividido entre as chamadas do plugin para pacotes que o servidor envia no tick, separado das outras chamadas dele ([pacotes brutos](raw-packets.md#budget)) |
 | A chamada de outro plugin a um dos [serviços](services.md#time) dele | O orçamento de tick para cada chamada, à parte das chamadas próprias dele no tick, e nunca mais do que resta a quem chama menos 1 ms |
+| Uma [camada](providers.md#wraps) de `"mob_ai"` para a qual a camada anterior passa uma chamada | O que resta do orçamento de tick do plugin, como nas outras chamadas dele no tick, e nunca mais do que resta a quem chama menos 1 ms. O tempo dela não é cobrado de quem chama. |
 | `on_load` e `on_unload` | 5 s, ou 500 ms para um plugin WebAssembly |
 
 Quando as chamadas de um plugin em um tick já gastaram o orçamento de tick dele, as chamadas seguintes nesse tick são puladas, sem falha.
