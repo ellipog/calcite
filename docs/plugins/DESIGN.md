@@ -302,7 +302,7 @@ Link to the original project's Modrinth, CurseForge or official page, never to a
 
 ### Creator publishing
 
-`GET /api/v1/creator-keys` returns `{"keys":[{"id","created"}]}` for the signed-in account. `POST /api/v1/creator-keys` takes no body and returns 201 with `{"key":{"id","created"},"token"}`. Only this response contains the bearer token. An account can hold at most ten keys. `DELETE /api/v1/creator-keys/<id>` returns 204 for a key the account owns, otherwise 404. Both writes require the existing browser session, same-site checks and form token. Revocation denies subsequent MCP requests.
+`GET /api/v1/creator-keys` returns `{"keys":[{"id","created"}]}` for the signed-in account. `POST /api/v1/creator-keys` takes no body and returns 201 with `{"key":{"id","created"},"token"}`. Only this response contains the bearer token. An account can hold at most ten keys. `DELETE /api/v1/creator-keys/<id>` returns 204 for a key the account owns, otherwise 404. Both writes require the existing browser session, same-site checks and form token. Revocation denies subsequent MCP requests. Ending all sessions for an account also revokes all its creator keys; ordinary sign-out leaves keys active.
 
 `POST /mcp` takes an authenticated JSON-RPC request and returns JSON, or 202 with no body for a notification. It accepts only creator bearer keys, not browser or CI credentials, and exposes no admin action. Tools list and edit private drafts, submit archives, and read the caller's review feedback and activity. The projects and releases resources expose the same caller-scoped lists. `list_events` returns up to 100 retained events after the exclusive numeric `cursor` of the last event read. Webhook event bodies and signing are unchanged.
 
