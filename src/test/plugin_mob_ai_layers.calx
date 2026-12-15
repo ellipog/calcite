@@ -1,0 +1,529 @@
+/// Chains of plugins' `mob_ai` claims on a mob type (CAL-1800): its wraps, highest priority first,
+/// then its replacement, then vanilla, each layer handing its `sense` and `act` on with
+/// `provider_call_next` or to vanilla with `provider_call_vanilla`. Layers that only hand calls on
+/// leave every mob as vanilla has it, through freezes too; orders before vanilla's `act` apply
+/// before the goals run and orders after it after them; what a layer may not call; a failing layer,
+/// one past the depth limit, an outer layer over its time, and layers held to their backstops; the
+/// permissions provider as a layer; and three layers' clocks replayed as recorded.
+module test.plugin_mob_ai_layers
+
+import plugin.abi_v1.{CALL_KIND_PROVIDER, EntitySnapshot, PROVIDER_MOB_AI_OP_SENSE, SCOPE_REGION}
+import plugin.host.{MobCall, MobLayer, MobView}
+import plugin.isolation.{Budget, FaultKind}
+import plugin.loader.{Notice}
+import plugin.notices.{why}
+import plugin.stats.{SLOT_MOB_SENSE}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.network.{Network}
+import std.bytes.{put_u32_le}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe, which}
+import test.plugin_mob_ai.{Scene, build_layers, faults_of, logs_of, mob_host, mob_server, play_scene, recorded_scene, replayed_scene, said, same_lines, scene_of}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, stopped}
+import test.support.plugin_layer_fixtures.{LAYER_FOLDERS}
+import world.mob.{MobOrder, queue_order}
+
+// Fails where loading the plugins refused one.
+fn refused(notices: List<Notice>, name: str) {
+    for n in notices {
+        if let Notice.Refused(id, problem) = n { panic("{name}: {id}: {why(problem, Locale.En)}") }
+    }
+}
+
+// The night scene with the plugins of the folder `folder` of `plugins`, if any, `tick_ms` a tick,
+// disabling a plugin at its `fault_limit`th fault.
+fn scene(v: Vanilla, dir: String, plugins: String, folder: str?, tick_ms: i32 = 5000, fault_limit: i32 = 1000) -> Scene {
+    let name = folder ?? "plain"
+    let net = Net.new()!
+    var server = mob_server(v, Link.live(net), join(dir.copy(), "world-{name}"))
+    var loaded = List<Notice>()
+    if let f = folder {
+        var host = mob_host(dir.copy(), join(plugins, f), String(name), tick_ms, fault_limit, false, false)
+        loaded = host.take_notices()
+        refused(loaded, name)
+        server.install_plugins(host)
+    }
+    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    play_scene(mut rig)
+    var s = scene_of(mut rig.server)
+    loaded.extend(s.notices)
+    s.notices = loaded
+    stopped(mut rig)
+    return s
+}
+
+// The IDs in the folder `folder`, as `LAYER_FOLDERS` has them.
+fn ids_in(folder: str) -> List<String> {
+    for line in LAYER_FOLDERS {
+        let words = String(line).split_whitespace()
+        if words[0] == folder { return words[1..] }
+    }
+    panic("no folder {folder}")
+}
+
+// Whether the plugin `id` was enabled at the scene's end, and how many calls it had.
+fn calls_of(s: Scene, id: String) -> (bool, i64) {
+    for part in s.plugins.split("; ") {
+        let words = part.split_whitespace()
+        if words.len() == 4 and words[0] == id { return (words[1] == "true", i64.parse(words[2].copy()) ?? -1) }
+    }
+    return (false, -1)
+}
+
+// Every fault among `notices`, the plugin's ID first.
+fn faults(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        if let Notice.Faulted(f) = n { out.push("{f.plugin} {f.handler} {f.message}") }
+    }
+    return out
+}
+
+// The kinds of the plugin `id`'s faults among `notices`.
+fn kinds_of(notices: List<Notice>, id: str) -> List<FaultKind> {
+    var out = List<FaultKind>()
+    for n in notices {
+        if let Notice.Faulted(f) = n {
+            if f.plugin == id { out.push(f.kind) }
+        }
+    }
+    return out
+}
+
+// The lines of `lines` that begin with `start`.
+fn starting(lines: List<String>, start: String) -> List<String> {
+    var out = List<String>()
+    for line in lines {
+        if line.starts_with(start) { out.push(line.copy()) }
+    }
+    return out
+}
+
+// Whether every one of `lines` is `line`, and there is at least one.
+fn all_are(lines: List<String>, line: String) -> bool {
+    if lines.is_empty() { return false }
+    for l in lines {
+        if l != line { return false }
+    }
+    return true
+}
+
+// Where the overworld's entity tagged `tag` is, along X and Z.
+fn place(server: Network, tag: str) -> (f64, f64) {
+    for (p, _, _, _, _) in server.entity_turns(0) {
+        if not p.tags.is_empty() and p.tags[0] == tag { return (p.x, p.z) }
+    }
+    panic("no entity tagged {tag}")
+}
+
+// The marker of where a chain reached vanilla's `act` (CAL-1800): an order queued after it
+// replaces only orders after it, so those before it apply before the goals run and those after
+// it after them, save one that applies as the `act` returns, which replaces any; a second marker
+// changes nothing.
+fn marked() {
+    var queued = List<MobOrder>()
+    queue_order(mut queued, MobOrder.LookAt(1.0, 2.0, 3.0))
+    queue_order(mut queued, MobOrder.Heal(1.0f32))
+    queue_order(mut queued, MobOrder.Goals)
+    queue_order(mut queued, MobOrder.Stop)
+    queue_order(mut queued, MobOrder.LookAt(4.0, 5.0, 6.0))
+    queue_order(mut queued, MobOrder.Goals)
+    queue_order(mut queued, MobOrder.Navigate(9.5, -60.0, 2.5, 1.0))
+    queue_order(mut queued, MobOrder.Heal(2.0f32))
+    let expected: List<MobOrder> = [MobOrder.LookAt(1.0, 2.0, 3.0), MobOrder.Goals, MobOrder.LookAt(4.0, 5.0, 6.0), MobOrder.Navigate(9.5, -60.0, 2.5, 1.0), MobOrder.Heal(2.0f32)]
+    assert(queued == expected, "marked: {queued}")
+}
+
+// A wrap that hands each call on, one that hands each to vanilla, and three layers, two wraps
+// that hand each call on and a replacement that hands each to vanilla, leave the zombie, the pig
+// and the skeleton, and the levels' draws, exactly as they are with no plugin, and none faults.
+fn passing(v: Vanilla, dir: String, plugins: String, plain: Scene) {
+    for folder in ["pass-next", "pass-vanilla", "pass-stack"] {
+        let s = scene(v, dir.copy(), plugins.copy(), some(folder))
+        same_lines(plain.zombie, s.zombie, "the zombie beside {folder}")
+        same_lines(plain.pig, s.pig, "the pig beside {folder}")
+        same_lines(plain.skeleton, s.skeleton, "the skeleton beside {folder}")
+        assert(plain.tape == s.tape, "{folder} changed the levels' draws")
+        let all = faults(s.notices)
+        assert(all.is_empty() and s.over == 0, "{folder} faulted: {all}")
+        for id in ids_in(folder) {
+            let (on, calls) = calls_of(s, id.copy())
+            assert(on and calls > 0, "{folder}: {id} enabled {on} with {calls} calls")
+        }
+    }
+}
+
+// The ticks each freeze of `frozen_scene` holds.
+const FROZEN_TICKS: i32 = 5
+
+// The night scene with the plugins of the folder `folder`, if any, as Fighter, in creative mode,
+// rides the pig and the game freezes three times for `FROZEN_TICKS` ticks, the second time
+// stepping a tick in their middle, its mobs running 30 ticks before each and after the last. With
+// the scene, each freeze's game time as it began, which stands while it holds, and the game time
+// of the tick it ended.
+fn frozen_scene(v: Vanilla, dir: String, plugins: String, folder: str?) -> (Scene, List<(i32, i32)>) {
+    let name = if let f = folder { "frozen-{f}" } else { String("frozen-plain") }
+    let net = Net.new()!
+    var server = mob_server(v, Link.live(net), join(dir.copy(), "world-{name}"))
+    let port = server.listen("127.0.0.1", 0)!
+    var loaded = List<Notice>()
+    if let f = folder {
+        var host = mob_host(dir.copy(), join(plugins, f), name.copy(), 5000, 1000, false, false)
+        loaded = host.take_notices()
+        refused(loaded, f)
+        server.install_plugins(host)
+    }
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "forceload add -16 -16 31 31"] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 {
+        rig.tick()
+    }
+    // Held to a game time, so the mobs' lines carry the same ones in every run.
+    let play_at = rig.game_time() + 40
+    _ = rig.join(String("Fighter"), some(play_at))
+    for c in ["gamemode creative Fighter", #"summon pig 4.5 -60 12.5 {Tags:["pig"]}"#, #"summon skeleton 12.5 -60 12.5 {Tags:["skeleton"]}"#, #"summon zombie 2.5 -60 2.5 {Tags:["zombie"]}"#, "ride Fighter mount @e[tag=pig,limit=1]"] {
+        rig.console(String(c))
+    }
+    var spans = List<(i32, i32)>()
+    for step in [false, true, false] {
+        for _ in 0..30 {
+            rig.tick()
+        }
+        let began = rig.game_time()
+        rig.console(String("tick freeze"))
+        for k in 0..FROZEN_TICKS {
+            if step and k == FROZEN_TICKS / 2 { rig.console(String("tick step 1")) }
+            rig.tick()
+        }
+        spans.push((began, rig.game_time() + 1))
+        rig.console(String("tick unfreeze"))
+    }
+    for _ in 0..30 {
+        rig.tick()
+    }
+    var s = scene_of(mut rig.server)
+    loaded.extend(s.notices)
+    s.notices = loaded
+    stopped(mut rig)
+    return (s, spans)
+}
+
+// The lines of `lines` traced at the game time `time`.
+fn at_time(lines: List<String>, time: i32) -> List<String> {
+    return starting(lines, "{time} ")
+}
+
+// The mob `what`'s lines `a` with no plugin and `b` beside the folder `folder` are the same: those of
+// the game time each freeze of `spans` began and of the tick it ended, then all of them.
+fn same_through(a: List<String>, b: List<String>, spans: List<(i32, i32)>, what: str, folder: str) {
+    for (began, ended) in spans {
+        same_lines(at_time(a, began), at_time(b, began), "the {what} beside {folder} as a freeze began at {began}")
+        same_lines(at_time(a, ended), at_time(b, ended), "the {what} beside {folder} the tick a freeze ended, {ended}")
+    }
+    same_lines(a, b, "the {what} beside {folder} through the freezes")
+}
+
+// Through freezes, as Fighter rides the pig, a wrap that hands each call on, one that hands each
+// to vanilla, and three layers leave the mobs and the levels' draws as they are with no plugin, on
+// the tick each freeze begins and the tick it ends as on every other: the pig, carrying a player,
+// thinks through each freeze, and the zombie and the skeleton, which stand while it holds, think
+// again as it ends or a tick is stepped (CAL-1800).
+fn freezes(v: Vanilla, dir: String, plugins: String) {
+    let (plain, spans) = frozen_scene(v, dir.copy(), plugins.copy(), none)
+    for (began, ended) in spans {
+        let held = at_time(plain.zombie, began).len() == 1 and at_time(plain.skeleton, began).len() == 1 and at_time(plain.pig, began).len() > 1
+        assert(held, "the freeze at {began} held the pig or not the zombie and the skeleton:\n{at_time(plain.pig, began)}\n{at_time(plain.zombie, began)}")
+        let thought = at_time(plain.zombie, ended).len() == 1 and at_time(plain.skeleton, ended).len() == 1 and at_time(plain.pig, ended).len() == 1
+        assert(thought, "the freeze didn't end at {ended}:\n{at_time(plain.pig, ended)}\n{at_time(plain.zombie, ended)}")
+    }
+    for folder in ["pass-next", "pass-vanilla", "pass-stack"] {
+        let (s, _) = frozen_scene(v, dir.copy(), plugins.copy(), some(folder))
+        same_through(plain.pig, s.pig, spans, "pig", folder)
+        same_through(plain.skeleton, s.skeleton, spans, "skeleton", folder)
+        same_through(plain.zombie, s.zombie, spans, "zombie", folder)
+        assert(plain.tape == s.tape, "{folder} changed the levels' draws through the freezes")
+        let all = faults(s.notices)
+        assert(all.is_empty() and s.over == 0, "{folder} faulted through the freezes: {all}")
+    }
+}
+
+// The chain runs the wraps by priority, then the replacement, then vanilla: `outer`'s calls reach
+// `inner`'s and those `core`'s, which hands them to vanilla, so the zombie goes as with no plugin.
+// Outside a `sense` or `act`, `outer`'s own claim is the wrong phase and no handle at all a bad one,
+// and it may not wrap every type, a brain's type, or replace the type it wraps. In a call, its husk
+// claim's handle is stale, and a second call on is the wrong phase. What a layer hands on and what
+// comes back pass untouched: `inner` gets `outer`'s byte after the snapshot, `outer` gets
+// `inner`'s `sense` output back, its 2 bytes, and passing it on as its own brings it to `inner`'s
+// `act`.
+fn chain(v: Vanilla, dir: String, plugins: String, plain: Scene) {
+    let s = scene(v, dir, plugins, some("chain"))
+    let outer = logs_of(s.notices, "outer")
+    assert(not outer.is_empty() and outer[0] == "load -6 -2 -4 -4 -12", "outer's load: {outer}")
+    let acts = starting(outer, String("outer act"))
+    let senses = starting(outer, String("outer sense"))
+    assert(all_are(acts, String("outer act 0 -6 0")) and all_are(senses, String("outer sense -3 2 30,197")) and senses.len() == acts.len(), "outer: {outer}")
+    assert(outer.len() == 1 + 2 * acts.len(), "outer: {outer}")
+    for (id, act, sense) in [("inner", "inner act 0 30,197", "inner sense 0 197"), ("core", "core act 0", "core sense 0")] {
+        let lines = logs_of(s.notices, id)
+        assert(all_are(starting(lines, "{id} act"), String(act)) and all_are(starting(lines, "{id} sense"), String(sense)), "{id}: {lines}")
+        assert(lines.len() == 2 * acts.len(), "{id}: {lines.len()} lines for {acts.len()} acts")
+    }
+    same_lines(plain.zombie, s.zombie, "the zombie under three layers")
+    assert(plain.tape == s.tape, "three layers changed the levels' draws")
+    let all = faults(s.notices)
+    assert(all.is_empty(), "the chain faulted: {all}")
+}
+
+// A layer's call that fails hands its status to the layer that called it, what it ordered dropped,
+// and it's disabled at the fault limit, the chain going on without it: `outer` gets `flaky`'s
+// `bad_argument` three times and hands those calls to vanilla, then calls straight to vanilla, so
+// the zombie goes as with no plugin, never hopping as `flaky` ordered.
+fn flaky(v: Vanilla, dir: String, plugins: String, plain: Scene) {
+    let s = scene(v, dir, plugins, some("flaky"), 5000, 3)
+    let acts = starting(logs_of(s.notices, "outer"), String("outer act"))
+    assert(acts.len() > 3, "outer: {acts}")
+    for k in 0..acts.len() {
+        let want = if k < 3 { "outer act -1 -6 0" } else { "outer act 0 -6 0" }
+        assert(acts[k] == want, "outer's act {k}: {acts[k]}")
+    }
+    let kinds = kinds_of(s.notices, "flaky")
+    assert(kinds == [FaultKind.Failed, FaultKind.Failed, FaultKind.Failed], "flaky's faults: {faults(s.notices)}")
+    assert(faults_of(s.notices, "outer").is_empty(), "outer faulted: {faults(s.notices)}")
+    let (on, _) = calls_of(s, "flaky")
+    assert(not on, "flaky wasn't disabled")
+    same_lines(plain.zombie, s.zombie, "the zombie under a failing layer")
+}
+
+// Layers and services share the depth limit, 4 calls inside the first: `d1`'s call reaches `d5`'s,
+// whose call on is `denied` and goes to vanilla, `d6` is called only to load, and nobody faults.
+fn deep(v: Vanilla, dir: String, plugins: String, plain: Scene) {
+    let s = scene(v, dir, plugins, some("deep"))
+    for n in 1..6 {
+        let id = "d{n}"
+        let want = if n == 5 { String("d5 act -10 0") } else { "{id} act 0 0" }
+        let lines = logs_of(s.notices, id)
+        assert(all_are(lines, want), "{id}: {lines}")
+    }
+    let (_, calls) = calls_of(s, "d6")
+    // Its one call is its load.
+    assert(logs_of(s.notices, "d6").is_empty() and calls == 1, "d6 was called {calls} times")
+    let all = faults(s.notices)
+    assert(all.is_empty(), "the deep chain faulted: {all}")
+    same_lines(plain.zombie, s.zombie, "the zombie under five layers")
+}
+
+// Orders before the chain reaches vanilla's `act` apply before the goals run, and orders after it
+// after them, and with no call down no goals run. Each zombie is ordered to target a pig with no
+// AI 4 blocks off: `hunt`'s, whose goals run after that, walks up to it and hits it; `hold`'s,
+// ordered to stop after its goals, and `mute`'s, whose goals never run, stay where they stood,
+// and the pig is never hurt.
+fn orders(v: Vanilla, dir: String, plugins: String) {
+    for id in ["hunt", "hold", "mute"] {
+        let net = Net.new()!
+        var server = mob_server(v, Link.live(net), join(dir.copy(), "world-{id}"))
+        var host = mob_host(dir.copy(), join(plugins.copy(), id), String(id), 5000, 1000, false, false)
+        refused(host.take_notices(), id)
+        server.install_plugins(host)
+        var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+        for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "forceload add -16 -16 31 31"] {
+            rig.console(String(c))
+        }
+        for _ in 0..20 {
+            rig.tick()
+        }
+        rig.console(String(#"summon zombie 2.5 -60 2.5 {PersistenceRequired:1b,Tags:["zombie"]}"#))
+        rig.console(String(#"summon pig 2.5 -60 6.5 {NoAI:1b,Tags:["pig"]}"#))
+        for _ in 0..100 {
+            rig.tick()
+        }
+        let (x, z) = place(rig.server, "zombie")
+        var notices = List<Notice>()
+        if let d = mut rig.server.driver { notices = d.host.take_notices() }
+        stopped(mut rig)
+        let lines = logs_of(notices, id)
+        let moved = ((x - 2.5) * (x - 2.5) + (z - 2.5) * (z - 2.5)).sqrt()
+        assert(lines.len() > 50, "{id}: {lines}")
+        let last = lines[lines.len() - 1].split_whitespace()
+        assert(last[1] == "0", "{id}: {lines}")
+        if id == "hunt" {
+            assert(moved > 1.0 and last[2] != "10", "hunt: moved {moved}, the pig's health {last[2]}")
+        } else {
+            assert(moved < 0.3 and all_are(starting(lines, "{id} 0 "), "{id} 0 10") and starting(lines, "{id} 0 ").len() == lines.len(), "{id}: moved {moved}: {lines}")
+        }
+        let all = faults(notices)
+        assert(all.is_empty(), "{id} faulted: {all}")
+    }
+}
+
+// An outer layer that runs over its time after its call on faults alone: the inner layer it called,
+// which ended in its time, doesn't, and calls on its own once the outer one is disabled, its `act`
+// getting its `sense` state either way.
+fn slow(v: Vanilla, dir: String, plugins: String) {
+    let s = scene(v, dir, plugins, some("slow"), 20, 1)
+    let kinds = kinds_of(s.notices, "slow")
+    assert(kinds == [FaultKind.OverBudget], "slow's faults: {faults(s.notices)}")
+    assert(faults_of(s.notices, "inner").is_empty(), "inner faulted: {faults(s.notices)}")
+    let (on, _) = calls_of(s, "slow")
+    assert(not on, "slow wasn't disabled")
+    let acts = starting(logs_of(s.notices, "inner"), String("inner act"))
+    assert(acts.len() > 10 and all_are(acts, String("inner act 0 30")), "inner: {acts}")
+}
+
+// A layer is held to its backstop as a service is, and its wait never counts toward its caller's
+// (CAL-1800, CAL-1967). On a set clock, at 20 ms a tick, a zombie's `sense` goes down `next`,
+// `nexts` and `core`, whose backstops come to 76 ms and 72 ms, `nexts` taking 10 ms of its own as
+// it ends. With `core` held up 70 ms as it ends, nobody faults, though `core`'s wait and `nexts`'s
+// 10 ms would be past `nexts`'s backstop. Held up 75 ms, `core` alone faults, past its backstop.
+fn held_layers(dir: String, plugins: String) {
+    for (stall_ms, held) in [(70u64, false), (75u64, true)] {
+        var host = mob_host(dir.copy(), join(plugins.copy(), "pass-stack"), "held-{stall_ms}", 20, 1000, false, false)
+        refused(host.take_notices(), "held")
+        host.use_set_clock()
+        assert(host.set_call_stall("core", stall_ms * 1000000), "no core")
+        assert(host.set_call_time("nexts", 0, 10000000), "no nexts")
+        var layers = List<MobLayer>()
+        for (target, claims, _) in host.mob_ai_chains() {
+            if target == "minecraft:zombie" {
+                for (i, handle) in claims { layers.push(MobLayer { slot: i, claim: handle.raw, seed: 0 }) }
+            }
+        }
+        assert(layers.len() == 3, "the zombie's chain has {layers.len()} layers")
+        let slot = layers[0].slot
+        let claim = layers[0].claim
+        var input = List<u8>()
+        put_u32_le(mut input, PROVIDER_MOB_AI_OP_SENSE)
+        input.extend(EntitySnapshot {}.encode())
+        host.new_tick()
+        host.bindings.mob = some(MobCall { entity: 0, acting: false, seed: 0, mobs: Shared(List<MobView>()), index: Shared(Map<u64, usize>()), claim: claim, chain: some(Shared(layers)) })
+        let out = host.call(slot, String("mob_ai.sense"), SCOPE_REGION, Budget.Tick, CALL_KIND_PROVIDER, claim, input, slot: SLOT_MOB_SENSE)
+        host.bindings.mob = none
+        let notices = host.take_notices()
+        host.shutdown()
+        let all = faults(notices)
+        assert(out.fault == none and out.code() == 0, "next's sense with core held up {stall_ms} ms: {all}")
+        if held {
+            let core = faults_of(notices, String("core"))
+            assert(all.len() == 1 and core.len() == 1 and core[0].contains("past its backstop"), "core held up {stall_ms} ms: {all}")
+        } else {
+            assert(all.is_empty(), "core held up {stall_ms} ms: {all}")
+        }
+    }
+}
+
+// What the layers of the folder `folder` logged with Fighter, in creative mode, beside their
+// zombie for 20 ticks.
+fn asked(v: Vanilla, dir: String, plugins: String, folder: str) -> List<Notice> {
+    let net = Net.new()!
+    var server = mob_server(v, Link.live(net), join(dir.copy(), "world-{folder}"))
+    let port = server.listen("127.0.0.1", 0)!
+    var host = mob_host(dir, join(plugins, folder), String(folder), 5000, 1000, false, false)
+    var notices = host.take_notices()
+    refused(notices, folder)
+    server.install_plugins(host)
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "forceload add -16 -16 31 31"] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 {
+        rig.tick()
+    }
+    _ = rig.join(String("Fighter"))
+    rig.console(String("gamemode creative Fighter"))
+    rig.console(String("tp Fighter 2.5 -60 8.5"))
+    rig.console(String(#"summon zombie 2.5 -60 2.5 {PersistenceRequired:1b,Tags:["zombie"]}"#))
+    for _ in 0..20 {
+        rig.tick()
+    }
+    if let d = mut rig.server.driver { notices.extend(d.host.take_notices()) }
+    stopped(mut rig)
+    return notices
+}
+
+// The last 5 of the plugin `id`'s log lines among `notices` are all `line`.
+fn ends_with(notices: List<Notice>, id: str, line: str) {
+    let lines = logs_of(notices, id)
+    assert(lines.len() >= 5 and all_are(lines[lines.len() - 5..], String(line)), "{id}: {lines}")
+}
+
+// The permissions provider as a layer: a check it can't answer now, as it runs up the chain or is
+// the plugin asking from inside its own `act`, gets the node's default, and one from a layer
+// above it, while it waits in the chain, its vote. As the outer layer, `warden`'s own check of
+// `layers.own`, no one's, is no, as are `asker`'s of `layers.shut`, while `layers.open`,
+// everyone's, is yes. As the inner layer, `warden-low` grants `asker` both, and its own check is
+// still no.
+fn permissions(v: Vanilla, dir: String, plugins: String) {
+    let outer = asked(v, dir.copy(), plugins.copy(), "wardens")
+    ends_with(outer, "warden", "warden 0 0")
+    ends_with(outer, "asker", "asker 1 0 0")
+    let inner = asked(v, dir, plugins, "askers")
+    ends_with(inner, "asker", "asker 1 1 0")
+    ends_with(inner, "warden-low", "warden-low 0 0")
+    for (folder, notices) in [("wardens", outer), ("askers", inner)] {
+        let all = faults(notices)
+        assert(all.is_empty(), "{folder} faulted: {all}")
+    }
+}
+
+// Three layers' calls replay as recorded: recorded at 5 ms a tick, `core-stall`, the innermost,
+// runs over its time in some `act`s, its hop dropped, and replayed at 5 seconds a tick each layer's
+// calls end as the recording's clock said, every packet and line the same.
+fn replay(v: Vanilla, dir: String, plugins: String) {
+    let folder = join(plugins, "replay3")
+    let recorded = recorded_scene(v, dir.copy(), folder.copy(), "replay3", 5)
+    let stalls = faults_of(recorded.notices, "core-stall")
+    assert(not stalls.is_empty(), "core-stall never ran over its time: {said(recorded.notices)}")
+    let replayed = replayed_scene(v, dir, folder, "replay3-again", 5000, recorded.log)
+    same_lines(recorded.zombie, replayed.zombie, "the zombie under three layers replayed")
+    // The same faults, their times apart.
+    for id in ["next", "nexts", "core-stall"] {
+        assert(kinds_of(recorded.notices, id) == kinds_of(replayed.notices, id), "the replay's faults:\n{faults(replayed.notices)}\nthe recording's:\n{faults(recorded.notices)}")
+    }
+}
+
+fn exercise(root: String) {
+    marked()
+    let v = load_vanilla_data()
+    let dir = join(root.copy(), "run")
+    make_dir_all(dir.copy())!
+    let plugins = join(root, "plugins")
+    let plain = scene(v, dir.copy(), plugins.copy(), none)
+    passing(v, dir.copy(), plugins.copy(), plain)
+    freezes(v, dir.copy(), plugins.copy())
+    chain(v, dir.copy(), plugins.copy(), plain)
+    flaky(v, dir.copy(), plugins.copy(), plain)
+    deep(v, dir.copy(), plugins.copy(), plain)
+    orders(v, dir.copy(), plugins.copy())
+    slow(v, dir.copy(), plugins.copy())
+    held_layers(dir.copy(), plugins.copy())
+    permissions(v, dir.copy(), plugins.copy())
+    // The libraries it loaded stay mapped until it exits, which on Windows keeps their files, so
+    // the parent removes `dir` with the rest.
+    replay(v, dir, plugins)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_LAYERS_DIR") {
+        exercise(dir)
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    if let root = variable("CALCITE_MOB_AI_FIXTURES") {
+        copy_dir_all(root, plugins.copy())!
+    } else {
+        let calx = variable("CALX") ?? which("calx") else panic("the layer fixtures need calx")
+        copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+        build_layers(dir.copy(), calx, plugins.copy())
+    }
+    // The child releases the mapped libraries before the parent removes the fixtures.
+    let child = Command.new(current_exe()).arg("plugin_mob_ai_layers").env("CALCITE_LAYERS_DIR", dir.copy()).output()!
+    assert(child.status.success(), "{child.text()}{child.error_text()}")
+    remove_dir_all(dir)!
+    println("ok")
+}

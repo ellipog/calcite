@@ -69,7 +69,7 @@ The stable, flat ABI between Calcite and its plugins. Native plugins reach it th
 | `stale_handle` | -3 | A handle's generation no longer matches its slot: the player left, the entity was removed, or the task ended. |
 | `unsupported` | -4 | This host doesn't provide the function or its feature, or a newer minor version added it. Check `has_feature` first. |
 | `wrong_scope` | -5 | The function can't be called from the scope of this context token, such as a region function from a worldgen worker. |
-| `wrong_phase` | -6 | The function isn't valid at this point: it's only valid while the plugin loads, before the world does, and the load has finished; or it changes something and the call only reads, as `mob_ai`'s `sense` does. |
+| `wrong_phase` | -6 | The function isn't valid at this point: it's only valid while the plugin loads, before the world does, and the load has finished; or it changes something and the call only reads, as `mob_ai`'s `sense` does; or it hands a provider's call on outside that call, or a second time in one. |
 | `missing_capability` | -7 | The plugin wasn't granted the capability the function needs. |
 | `stale_context` | -8 | The context token doesn't match a live invocation, or belongs to one that has ended, so its views are gone. |
 | `not_found` | -9 | The named thing doesn't exist: an ID, a world, a player, a service or a stored record. |
@@ -83,7 +83,7 @@ The stable, flat ABI between Calcite and its plugins. Native plugins reach it th
 | `io_error` | -17 | An async operation failed outside the plugin: the network, the disk or the database. |
 | `pending` | -18 | An async operation hasn't completed yet. |
 | `internal` | -19 | The host failed in a way the plugin can't fix. The host logs the details. |
-| `service_failed` | -20 | The service a `service_call` reached panicked, trapped, ran past its own budget or answered over 1 MiB. Nothing it did stands. |
+| `service_failed` | -20 | The service a `service_call` reached, or the provider `provider_call_next` reached, panicked, trapped, ran past its own budget or answered over 1 MiB. Nothing it did stands. |
 
 ## Scopes
 
@@ -135,7 +135,7 @@ A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bi
 | `raw_packets` | 7 | 1.0 | Protocol-pinned access to raw packets and the handshake. A plugin using it declares its `protocol` range in `plugin.toml`. |
 | `modded_clients` | 8 | 1.0 | Configuration tasks, custom payload channels and per-connection registry remapping, for server-side ports of client mods. |
 | `services` | 9 | 1.0 | Services one plugin exports and others call, across native and WASM plugins. |
-| `plugin_events` | 10 | 1.0 | Events one plugin defines and fires, which other plugins subscribe to. No host offers it yet: `has_feature` reports it absent and `event_define` and `event_fire` return `unsupported`. |
+| `plugin_events` | 10 | 1.0 | Events one plugin defines and fires, which other plugins subscribe to. Native and WebAssembly plugins have it; a plugin on another runtime doesn't. |
 
 ## Capabilities
 
@@ -160,7 +160,7 @@ A plugin requests capabilities in `plugin.toml`. Those granted on request need n
 | `sockets` | 14 | no | Open TCP, UDP and WebSocket connections. |
 | `raw_packets` | 15 | no | Read, change, cancel and send raw packets, and change handshakes. |
 | `auth` | 16 | no | Decide logins as the authentication provider. |
-| `modded_clients` | 17 | no | Register custom payload channels and configuration tasks, send custom payloads, and remap registry IDs per connection. |
+| `modded_clients` | 17 | no | Register custom payload channels and configuration tasks, send custom payloads, remap registry IDs per connection, and register items with no `base`, which only a modded client shows. |
 | `session_op` | 18 | no | Override online players' operator levels until disconnect. Requires an explicit grant, even for trusted plugins. |
 
 ### Imports by capability
@@ -169,7 +169,7 @@ A `plugin.wasm` that imports one of these `calcite_v1` functions must ask for it
 
 | Capability | Imports |
 | --- | --- |
-| `events` | `event_subscribe` |
+| `events` | `event_subscribe`, `event_lookup` |
 | `commands` | `command_register` |
 | `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |

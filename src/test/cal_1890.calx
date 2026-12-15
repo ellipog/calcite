@@ -1,0 +1,565 @@
+/// Checks a provider world's ID and pin record (CAL-1890):
+///
+/// - `ids`: a world ID is minted as 32 lowercase hex digits, two differ, and `WorldId.parse`
+///   takes only that form back, never a UUID's text, other cases, lengths or digits.
+/// - `first`: a world's first selection writes its pin record with a new ID, and later ones read
+///   the same record, never writing it again: its bytes and modified time stay as they were.
+/// - `round_trip`: a valid record reads as what it names and is written again byte for byte.
+/// - `cut_off`: a `pin.txt.part` a cut-off write left, longer than a record, with no `pin.txt`, is
+///   never read as a record and doesn't stop a first selection; an empty `storage.part` is used
+///   again, and one that isn't empty is left as it is.
+/// - `refused`: a record with no world ID, a malformed one, or anything else it isn't written as
+///   is refused, naming the record, in all five languages, and is never written over.
+/// - `copies`: a copy of a provider world, its pin record and so its ID the same, opened in another
+///   folder beside the world is refused, naming both folders, in all five languages, until the
+///   world's stores are closed; the world's other dimensions open, and an instance opens with the
+///   world's ID as its world.
+/// - `anvil`: an Anvil world opened and written through `StoreOwners`, as the server opens one,
+///   gets no pin record or `storage/` folder and writes the same files as `RegionStorage`, with no
+///   lines, and its stores name its folder.
+module test.cal_1890
+
+import nbt.tag.{Tag}
+import server.i18n.{Locale}
+import server.log.{Entry}
+import std.fs.{is_dir, kind as file_kind, list, make_dir_all, metadata, read, remove_dir_all, temp_dir, write}
+import std.thread.{sleep}
+import storage.pin.{PinProblem, pin_first, pin_path, pin_read}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import storage.store.{DimensionStores, InstanceRead, RecordKind, RecordStore, Refused, StorageInstance, StoreId, StoreOwners, WorldId}
+import storage.world.{join}
+import world.pos.{ChunkPos}
+
+fn check(holds: bool, what: String) {
+    if not holds {
+        panic("cal_1890: {what}")
+    }
+}
+
+fn locales() -> List<Locale> {
+    return [Locale.En, Locale.Zh, Locale.Ja, Locale.Es, Locale.Pt]
+}
+
+// --- World IDs ---
+
+fn ids() {
+    let a = WorldId.mint()
+    let b = WorldId.mint()
+    let text = a.to_string()
+    check(text.len() == 32, "a minted ID's length: {text}")
+    for c in text.to_bytes() {
+        check((c >= b'0' and c <= b'9') or (c >= b'a' and c <= b'f'), "a minted ID's digits: {text}")
+    }
+    check(text != b.to_string(), "two minted IDs the same: {text}")
+    match WorldId.parse(text.copy()) {
+        some(back) => check(back.to_string() == text, "a minted ID read back"),
+        none => panic("cal_1890: a minted ID refused: {text}"),
+    }
+    let good = "0123456789abcdef0123456789abcdef"
+    check(WorldId.parse(String(good)) != none, "a valid ID refused")
+    let bad = [
+        String(""),
+        String("0123456789abcdef0123456789abcde"),
+        String("0123456789abcdef0123456789abcdef0"),
+        String("0123456789ABCDEF0123456789ABCDEF"),
+        String("0123456789abcdef0123456789abcdeF"),
+        String("0123456789abcdef0123456789abcdeg"),
+        String("01234567-89ab-cdef-0123-456789abcdef"),
+        String("0123456789abcdef 123456789abcdef"),
+        String("0123456789abcdef0123456789abcde\n"),
+        String("0123456789abcdef0123456789abcd\u{e9}"),
+    ]
+    for t in bad {
+        check(WorldId.parse(t.copy()) == none, "a bad ID taken: `{t}`")
+    }
+}
+
+// --- The pin record ---
+
+// A record's text naming `provider`, `format` and `world`.
+fn record(provider: str, format: str, world: str) -> String {
+    return "calcite storage pin\nformat=1\nprovider={provider}\nprovider-format={format}\nworld={world}\n"
+}
+
+fn modified(path: String) -> i64 {
+    return metadata(path)!.modified.unix_ms
+}
+
+fn first(dir: String) {
+    let world = "{dir}/first/world"
+    make_dir_all(world.copy())!
+    match pin_read(world.copy()) {
+        ok(none) => {},
+        ok(some(_)) => panic("cal_1890: a world with no record read one"),
+        err(e) => panic("cal_1890: a world with no record: {e.words(Locale.En)}"),
+    }
+    check(list(world.copy())!.is_empty(), "reading made something")
+
+    let pin = pin_first(world.copy(), String("lode-store"), 3)!
+    let path = pin_path(world.copy())
+    check(path == join(world.copy(), String("storage/pin.txt")), "the record's path: {path}")
+    let id = pin.world.to_string()
+    check(WorldId.parse(id.copy()) != none, "the minted ID: {id}")
+    check(pin.provider == "lode-store" and pin.format == 3, "the record's provider and format")
+    let bytes = read(path.copy())!
+    let want = "calcite storage pin\nformat=1\nprovider=lode-store\nprovider-format=3\nworld={id}\n"
+    check(bytes == want.to_bytes(), "the record's bytes")
+    check(list(world.copy())! == [String("storage")], "the world's folder: {list(world.copy())!}")
+    check(list("{world}/storage")! == [String("pin.txt")], "the storage folder: {list("{world}/storage")!}")
+
+    // Read again, it's the same; selected again, even for another provider and format, it's read,
+    // not written: a rewrite after this long would change its modified time.
+    let when = modified(path.copy())
+    unsafe { sleep(1100000000) }
+    let again = pin_read(world.copy())!
+    match again {
+        some(p) => check(p.world.to_string() == id and p.provider == "lode-store" and p.format == 3, "read again"),
+        none => panic("cal_1890: the record not read again"),
+    }
+    let later = pin_first(world.copy(), String("other"), 9)!
+    check(later.world.to_string() == id and later.provider == "lode-store" and later.format == 3, "selected again: {later.world.to_string()} {later.provider} {later.format}")
+    check(read(path.copy())! == bytes, "selected again: the bytes changed")
+    check(modified(path.copy()) == when, "selected again: the record written again")
+    check(list("{world}/storage")! == [String("pin.txt")], "selected again: the storage folder")
+
+    // Another world's first selection mints another ID.
+    let other = "{dir}/first/other"
+    make_dir_all(other.copy())!
+    check(pin_first(other, String("lode-store"), 3)!.world.to_string() != id, "two worlds' IDs the same")
+}
+
+fn round_trip(dir: String) {
+    let cases = [
+        record("lode-store_2", "4294967295", "0123456789abcdef0123456789abcdef"),
+        record("a", "0", "ffffffffffffffffffffffffffffffff"),
+    ]
+    var n = 0
+    for text in cases {
+        n += 1
+        let world = "{dir}/round/{n}"
+        make_dir_all("{world}/storage")!
+        let path = pin_path(world.copy())
+        write(path.copy(), text.to_bytes())!
+        let when = modified(path.copy())
+        let pin = match pin_read(world.copy()) {
+            ok(some(p)) => p,
+            ok(none) => panic("cal_1890: round trip {n}: none"),
+            err(e) => panic("cal_1890: round trip {n}: {e.words(Locale.En)}"),
+        }
+        check(pin.bytes() == text.to_bytes(), "round trip {n}: written again differently")
+        let again = pin_first(world.copy(), String("other"), 1)!
+        check(again.bytes() == text.to_bytes(), "round trip {n}: selected again")
+        check(read(path.copy())! == text.to_bytes() and modified(path.copy()) == when, "round trip {n}: written over")
+    }
+}
+
+fn cut_off(dir: String) {
+    // A `.part` holding a whole record, and more, and no record: it isn't one, and a first
+    // selection writes its own, whole.
+    let world = "{dir}/cut/world"
+    make_dir_all("{world}/storage")!
+    var stale = record("old", "1", "00000000000000000000000000000000")
+    for _ in 0..5000 {
+        stale.push('x')
+    }
+    write("{world}/storage/pin.txt.part", stale.to_bytes())!
+    match pin_read(world.copy()) {
+        ok(none) => {},
+        ok(some(_)) => panic("cal_1890: a .part read as a record"),
+        err(e) => panic("cal_1890: a .part stopped a read: {e.words(Locale.En)}"),
+    }
+    let pin = pin_first(world.copy(), String("lode-store"), 2)!
+    check(pin.world.to_string() != "00000000000000000000000000000000", "the .part's ID taken")
+    check(read(pin_path(world.copy()))! == pin.bytes(), "the record after a .part")
+    check(list("{world}/storage")! == [String("pin.txt")], "the .part left: {list("{world}/storage")!}")
+
+    // A `.part` holding a record whose ID is just as a record's, with a record beside it: the
+    // record is read, the `.part` left alone.
+    let beside = "{dir}/cut/beside"
+    make_dir_all("{beside}/storage")!
+    let kept = record("lode-store", "2", "11111111111111111111111111111111")
+    write(pin_path(beside.copy()), kept.to_bytes())!
+    write("{beside}/storage/pin.txt.part", record("old", "1", "22222222222222222222222222222222").to_bytes())!
+    check(pin_first(beside.copy(), String("lode-store"), 2)!.world.to_string() == "11111111111111111111111111111111", "a .part beside a record")
+    check(read(pin_path(beside.copy()))! == kept.to_bytes(), "a .part beside a record: the record")
+
+    // An empty `storage.part` a cut-off first selection left is used again.
+    let empty = "{dir}/cut/empty"
+    make_dir_all("{empty}/storage.part")!
+    let made = pin_first(empty.copy(), String("lode-store"), 2)!
+    check(list(empty.copy())! == [String("storage")], "an empty storage.part: {list(empty.copy())!}")
+    check(read(pin_path(empty.copy()))! == made.bytes(), "an empty storage.part: the record")
+
+    // One that isn't empty isn't this server's: it's left, and nothing's written.
+    let full = "{dir}/cut/full"
+    make_dir_all("{full}/storage.part")!
+    write("{full}/storage.part/keep.txt", "mine".to_bytes())!
+    match pin_first(full.copy(), String("lode-store"), 2) {
+        ok(_) => panic("cal_1890: a full storage.part taken"),
+        err(PinProblem.Unwritable(path, why)) => check(path == pin_path(full.copy()) and why.contains("storage.part"), "a full storage.part: {path}: {why}"),
+        err(e) => panic("cal_1890: a full storage.part: {e.words(Locale.En)}"),
+    }
+    check(list(full.copy())! == [String("storage.part")] and read("{full}/storage.part/keep.txt")! == "mine".to_bytes(), "a full storage.part changed")
+}
+
+// --- Refused records ---
+
+// What `problem` is, by name.
+fn named(problem: PinProblem) -> String {
+    return match problem {
+        PinProblem.Unreadable(_, _) => String("unreadable"),
+        PinProblem.NotPin(_) => String("not a pin"),
+        PinProblem.NoWorld(_) => String("no world"),
+        PinProblem.BadWorld(_, _) => String("bad world"),
+        PinProblem.BadProvider(_, _) => String("bad provider"),
+        PinProblem.NotProvider(_, _) => String("not a provider"),
+        PinProblem.Unwritable(_, _) => String("unwritable"),
+    }
+}
+
+// The world `name`'s record holds `text`: read and selected, it's refused as `want`, its line
+// naming the record and saying `says` in English, and it isn't written over.
+fn refused_as(dir: String, name: str, text: String, want: str, says: str) {
+    let world = "{dir}/refused/{name}"
+    make_dir_all("{world}/storage")!
+    let path = pin_path(world.copy())
+    write(path.copy(), text.to_bytes())!
+    let when = modified(path.copy())
+    var lines = List<String>()
+    match pin_read(world.copy()) {
+        ok(_) => panic("cal_1890: {name}: read"),
+        err(e) => {
+            check(named(e.copy()) == want, "{name}: {named(e.copy())}, not {want}")
+            for loc in locales() {
+                let words = e.words(loc)
+                check(words.contains(path), "{name}: the line doesn't name the record: {words}")
+                check(not lines.contains(words), "{name}: two languages' lines the same: {words}")
+                lines.push(words)
+            }
+            check(lines[0].contains(says), "{name}: the line: {lines[0]}")
+        },
+    }
+    match pin_first(world.copy(), String("lode-store"), 2) {
+        ok(_) => panic("cal_1890: {name}: selected"),
+        err(e) => check(named(e.copy()) == want, "{name}: selected: {named(e)}"),
+    }
+    check(read(path.copy())! == text.to_bytes(), "{name}: written over")
+    check(modified(path.copy()) == when, "{name}: its modified time changed")
+    check(list("{world}/storage")! == [String("pin.txt")], "{name}: the storage folder")
+}
+
+fn refused(dir: String) {
+    let id = "0123456789abcdef0123456789abcdef"
+    let not_pin = "isn't a storage pin record this server reads"
+    refused_as(dir.copy(), "no-world", String("calcite storage pin\nformat=1\nprovider=lode-store\nprovider-format=2\n"), "no world", "names no world ID")
+    refused_as(dir.copy(), "empty-world", record("lode-store", "2", ""), "bad world", "has the world ID ``")
+    refused_as(dir.copy(), "short-world", record("lode-store", "2", "0123456789abcdef0123456789abcde"), "bad world", "has the world ID `0123456789abcdef0123456789abcde`, which isn't 32 lowercase hex digits")
+    refused_as(dir.copy(), "long-world", record("lode-store", "2", "0123456789abcdef0123456789abcdef0"), "bad world", "`0123456789abcdef0123456789abcdef0`")
+    refused_as(dir.copy(), "upper-world", record("lode-store", "2", "0123456789ABCDEF0123456789ABCDEF"), "bad world", "`0123456789ABCDEF0123456789ABCDEF`")
+    refused_as(dir.copy(), "uuid-world", record("lode-store", "2", "01234567-89ab-cdef-0123-456789abcdef"), "bad world", "`01234567-89ab-cdef-0123-456789abcdef`")
+    refused_as(dir.copy(), "hex-world", record("lode-store", "2", "0123456789abcdef0123456789abcdeg"), "bad world", "`0123456789abcdef0123456789abcdeg`")
+    refused_as(dir.copy(), "crlf", "calcite storage pin\r\nformat=1\r\nprovider=lode-store\r\nprovider-format=2\r\nworld={id}\r\n", "not a pin", not_pin)
+    // A carriage return is shown escaped.
+    refused_as(dir.copy(), "crlf-world", "calcite storage pin\nformat=1\nprovider=lode-store\nprovider-format=2\nworld={id}\r\n", "bad world", "0123456789abcdef0123456789abcdef\\u\{D\}`")
+    refused_as(dir.copy(), "empty", String(""), "not a pin", not_pin)
+    refused_as(dir.copy(), "other-file", "world={id}\n", "not a pin", not_pin)
+    refused_as(dir.copy(), "format-2", "calcite storage pin\nformat=2\nprovider=lode-store\nprovider-format=2\nworld={id}\n", "not a pin", not_pin)
+    refused_as(dir.copy(), "no-provider", "calcite storage pin\nformat=1\nprovider-format=2\nworld={id}\n", "not a pin", not_pin)
+    refused_as(dir.copy(), "bad-provider", record("Lode.Store", "2", id), "bad provider", "names the provider `Lode.Store`, which isn't a storage provider's ID. Restore it from a backup")
+    refused_as(dir.copy(), "zero-format", record("lode-store", "02", id), "not a pin", not_pin)
+    refused_as(dir.copy(), "big-format", record("lode-store", "4294967296", id), "not a pin", not_pin)
+    refused_as(dir.copy(), "no-format", "calcite storage pin\nformat=1\nprovider=lode-store\nworld={id}\n", "not a pin", not_pin)
+    var extra = record("lode-store", "2", id)
+    extra.push_str("more=1\n")
+    refused_as(dir.copy(), "extra-line", extra, "not a pin", not_pin)
+    refused_as(dir.copy(), "no-newline", "calcite storage pin\nformat=1\nprovider=lode-store\nprovider-format=2\nworld={id}", "not a pin", not_pin)
+
+    // A folder where the record should be.
+    let world = "{dir}/refused/folder"
+    make_dir_all("{world}/storage/pin.txt")!
+    match pin_first(world.copy(), String("lode-store"), 2) {
+        ok(_) => panic("cal_1890: a folder taken as a record"),
+        err(e) => check(named(e) == "not a pin", "a folder for the record"),
+    }
+    check(is_dir("{world}/storage/pin.txt"), "a folder for the record: removed")
+
+    // A provider that isn't one is never written.
+    let fresh = "{dir}/refused/fresh"
+    make_dir_all(fresh.copy())!
+    match pin_first(fresh.copy(), String("Lode.Store"), 2) {
+        ok(_) => panic("cal_1890: a bad provider written"),
+        err(e) => {
+            check(named(e.copy()) == "not a provider", "a bad provider to write: {named(e.copy())}")
+            let words = e.words(Locale.En)
+            check(words == "`Lode.Store` isn't a storage provider's ID, so the storage pin record {pin_path(fresh.copy())} can't name it", "a bad provider to write: {words}")
+        },
+    }
+    check(list(fresh.copy())!.is_empty(), "a bad provider: something written")
+}
+
+// --- Copies ---
+
+// An instance that keeps nothing and tells `log` of each open.
+struct Told {
+    log: Sender<String>
+}
+
+impl StorageInstance for Told {
+    fn open(mut self, id: StoreId) -> String? {
+        self.log.send("open {id.world} {id.dimension}")
+        return none
+    }
+
+    fn load(mut self, kind: RecordKind, pos: ChunkPos) -> InstanceRead {
+        return InstanceRead.Absent
+    }
+
+    fn batches(self) -> bool {
+        return true
+    }
+
+    fn save(mut self, kind: RecordKind, records: List<(ChunkPos, List<u8>)>) -> List<String?> {
+        var out = List<String?>()
+        for _ in records {
+            out.push(none)
+        }
+        return out
+    }
+
+    fn delete(mut self, kind: RecordKind, pos: ChunkPos) -> String? {
+        return none
+    }
+
+    fn presence(mut self, kind: RecordKind, region: ChunkPos) -> List<u64> {
+        return [0u64; 16]
+    }
+
+    fn regions(mut self, kind: RecordKind) -> List<ChunkPos> {
+        return List<ChunkPos>()
+    }
+
+    fn flush(mut self) -> String? {
+        return none
+    }
+
+    fn close(mut self) {}
+}
+
+fn take_kind(stores: mut DimensionStores, kind: RecordKind) -> RecordStore {
+    let store = stores.take(kind) else panic("cal_1890: no {kind.folder()} store")
+    return store
+}
+
+// `stores` let go: each kind's store closed.
+fn closed(stores: mut DimensionStores, what: str) {
+    for kind in [RecordKind.Chunk, RecordKind.Entities, RecordKind.Poi] {
+        var store = take_kind(mut stores, kind)
+        check(store.close() == none, "{what}: {kind.folder()} closed")
+    }
+}
+
+const OVERWORLD: str = "minecraft:overworld"
+const NETHER: str = "minecraft:the_nether"
+
+fn copies(dir: String) {
+    let source = "{dir}/copies/source"
+    let copy = "{dir}/copies/copy"
+    make_dir_all(source.copy())!
+    let pin = pin_first(source.copy(), String("lode-store"), 1)!
+    let id = pin.world.to_string()
+    make_dir_all("{copy}/storage")!
+    write(pin_path(copy.copy()), read(pin_path(source.copy()))!)!
+    let copied = pin_read(copy.copy())!
+    let copied_id = match copied {
+        some(p) => p.world,
+        none => panic("cal_1890: the copy's record"),
+    }
+    check(copied_id.to_string() == id, "the copy's ID")
+
+    var log = Receiver<String>()
+    var owners = StoreOwners.new()
+    var world = match owners.open_pinned(source.copy(), pin.world.copy(), String(OVERWORLD), Told { log: log.sender() }) {
+        ok(s) => s,
+        err(e) => panic("cal_1890: the world: {e.words(Locale.En)}"),
+    }
+    // Its stores name its ID, and the instance opens with it.
+    var chunks = take_kind(mut world, RecordKind.Chunk)
+    check(chunks.store_id().world == id and chunks.store_id().dimension == OVERWORLD, "the world's stores name {chunks.store_id().world}")
+    var lines = List<Entry>()
+    check(chunks.presence(ChunkPos { x: 0, z: 0 }, mut lines).len() == 16, "a call")
+    match log.next() {
+        some(said) => check(said == "open {id} {OVERWORLD}", "the instance opened with: {said}"),
+        none => panic("cal_1890: the instance never opened"),
+    }
+    check(owners.is_open(StoreId { world: source.copy(), dimension: String(OVERWORLD) }), "held open by its folder")
+    check(not owners.is_open(StoreId { world: id.copy(), dimension: String(OVERWORLD) }), "held open by its ID")
+
+    // The copy, any dimension of it, is refused while it's open, naming both folders.
+    for dimension in [OVERWORLD, NETHER] {
+        match owners.open_pinned(copy.copy(), copied_id.copy(), String(dimension), Told { log: log.sender() }) {
+            ok(_) => panic("cal_1890: the copy's {dimension} opened beside the world"),
+            err(e) => {
+                match e.copy() {
+                    Refused.Copy(i, folder, other) => check(i == id and folder == copy and other == source, "the copy's {dimension}: {i} {folder} {other}"),
+                    _ => panic("cal_1890: the copy's {dimension}: {e.words(Locale.En)}"),
+                }
+                let en = e.words(Locale.En)
+                check(en == "Refused to open the world in {copy}: its storage world ID {id} is open already for the world in {source}, so it's a copy of that world. Only one of the two can be open at a time", "the line: {en}")
+                var seen = List<String>()
+                for loc in locales() {
+                    let words = e.words(loc)
+                    check(words.contains(copy) and words.contains(source) and words.contains(id), "the line in each language: {words}")
+                    check(not seen.contains(words), "two languages' lines the same: {words}")
+                    seen.push(words)
+                }
+            },
+        }
+    }
+    check(not owners.is_open(StoreId { world: copy.copy(), dimension: String(OVERWORLD) }), "the copy held open once refused")
+
+    // The world's own other dimension opens; its Overworld again doesn't.
+    var nether = owners.open_pinned(source.copy(), pin.world.copy(), String(NETHER), Told { log: log.sender() })!
+    match owners.open_pinned(source.copy(), pin.world.copy(), String(OVERWORLD), Told { log: log.sender() }) {
+        ok(_) => panic("cal_1890: the world's Overworld opened twice"),
+        err(e) => {
+            match e.copy() {
+                Refused.Open(folder, dimension) => check(folder == source and dimension == OVERWORLD, "opened twice: {folder} {dimension}"),
+                _ => panic("cal_1890: opened twice: {e.words(Locale.En)}"),
+            }
+            check(e.words(Locale.En) == "Refused to open the stores of {OVERWORLD} in {source}: they're open already", "opened twice: {e.words(Locale.En)}")
+            var seen = List<String>()
+            for loc in locales() {
+                let words = e.words(loc)
+                check(words.contains(source) and not seen.contains(words), "opened twice, each language: {words}")
+                seen.push(words)
+            }
+        },
+    }
+
+    // A world with its own ID opens beside it.
+    let elsewhere = "{dir}/copies/elsewhere"
+    make_dir_all(elsewhere.copy())!
+    let theirs = pin_first(elsewhere.copy(), String("lode-store"), 1)!
+    var their_world = owners.open_pinned(elsewhere.copy(), theirs.world.copy(), String(OVERWORLD), Told { log: log.sender() })!
+
+    // Once the world's Overworld is closed, its Nether still holds the ID; once that's closed too,
+    // the copy opens.
+    check(chunks.close() == none, "the chunks closed")
+    closed_rest(mut world, "the world's Overworld")
+    match owners.open_pinned(copy.copy(), copied_id.copy(), String(OVERWORLD), Told { log: log.sender() }) {
+        ok(_) => panic("cal_1890: the copy opened while the world's Nether is"),
+        err(e) => match e {
+            Refused.Copy(_, _, _) => {},
+            _ => panic("cal_1890: the copy beside the Nether: {e.words(Locale.En)}"),
+        },
+    }
+    closed(mut nether, "the world's Nether")
+    var the_copy = match owners.open_pinned(copy.copy(), copied_id.copy(), String(OVERWORLD), Told { log: log.sender() }) {
+        ok(s) => s,
+        err(e) => panic("cal_1890: the copy once the world's closed: {e.words(Locale.En)}"),
+    }
+    // And now the world, beside its copy, is the one refused.
+    match owners.open_pinned(source.copy(), pin.world.copy(), String(OVERWORLD), Told { log: log.sender() }) {
+        ok(_) => panic("cal_1890: the world opened beside its copy"),
+        err(e) => match e {
+            Refused.Copy(_, folder, other) => check(folder == source and other == copy, "the world beside its copy: {folder} {other}"),
+            _ => panic("cal_1890: the world beside its copy: {e.words(Locale.En)}"),
+        },
+    }
+    closed(mut the_copy, "the copy")
+    closed(mut their_world, "the other world")
+}
+
+// The kinds' stores left in `stores`, closed.
+fn closed_rest(stores: mut DimensionStores, what: str) {
+    for kind in [RecordKind.Entities, RecordKind.Poi] {
+        var store = take_kind(mut stores, kind)
+        check(store.close() == none, "{what}: {kind.folder()} closed")
+    }
+}
+
+// --- Anvil ---
+
+fn root(pos: ChunkPos, n: usize, seed: i64) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("xPos"), Tag.Int(pos.x))
+    m.insert(String("zPos"), Tag.Int(pos.z))
+    var longs: List<i64> = []
+    for i in 0..n {
+        longs.push(i64.wrap(i) * 2654435761 + seed)
+    }
+    m.insert(String("data"), Tag.LongArray(longs))
+    return Tag.Compound(m)
+}
+
+fn saves() -> List<(ChunkPos, List<u8>?)> {
+    let a = ChunkPos { x: 3, z: 4 }
+    let b = ChunkPos { x: -1, z: -1 }
+    let c = ChunkPos { x: 40, z: 4 }
+    return [(a, some(encode_tag(root(a, 300, 1), Compression.Deflate))), (b, some(encode_tag(root(b, 2000, 2), Compression.Deflate))), (c, some(encode_tag(root(c, 10, 3), Compression.Deflate)))]
+}
+
+// Every file under `a` is under `b` with the same bytes, folders too, and no more.
+fn same_tree(a: String, b: String, what: String) {
+    let names = list(a.copy())!
+    let others = list(b.copy())!
+    check(names == others, "{what}: {names} and {others}")
+    for name in names {
+        let here = "{a}/{name}"
+        if is_dir(here.copy()) {
+            same_tree(here, "{b}/{name}", "{what}/{name}")
+        } else {
+            check(read(here)! == read("{b}/{name}")!, "{what}/{name} differs")
+        }
+    }
+}
+
+fn anvil(dir: String) {
+    // As the server opens a world's stores: Anvil's, the world named by its folder.
+    let world = "{dir}/anvil/seam/world"
+    make_dir_all(world.copy())!
+    var owners = StoreOwners.new()
+    var stores = owners.open_anvil(StoreId { world: String("world"), dimension: String(OVERWORLD) }, world.copy(), false)!
+    var lines = List<Entry>()
+    for kind in [RecordKind.Chunk, RecordKind.Entities] {
+        var store = take_kind(mut stores, kind)
+        check(store.store_id().world == "world", "an Anvil store's world: {store.store_id().world}")
+        check(store.write(saves(), 1700000000, mut lines).all_written(), "{kind.folder()} written")
+        check(store.close() == none, "{kind.folder()} closed")
+    }
+    var poi = take_kind(mut stores, RecordKind.Poi)
+    check(poi.close() == none, "the POIs closed")
+    check(lines.is_empty(), "lines written")
+    match pin_read(world.copy()) {
+        ok(none) => {},
+        _ => panic("cal_1890: an Anvil world's record"),
+    }
+    match file_kind("{world}/storage") {
+        ok(none) => {},
+        _ => panic("cal_1890: an Anvil world's storage folder"),
+    }
+
+    // The same by `RegionStorage`, as before the seam.
+    let raw = "{dir}/anvil/raw/world"
+    for kind in ["region", "entities"] {
+        var storage = RegionStorage.new("{raw}/{kind}", false)
+        storage.write(saves(), 1700000000, mut lines)!
+        storage.close()!
+    }
+    check(lines.is_empty(), "raw lines written")
+    same_tree(raw, world, String("the Anvil world"))
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    ids()
+    first(dir.copy())
+    round_trip(dir.copy())
+    cut_off(dir.copy())
+    refused(dir.copy())
+    copies(dir.copy())
+    anvil(dir.copy())
+    remove_dir_all(dir)!
+    println("ok")
+}

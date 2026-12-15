@@ -94,8 +94,10 @@ Calcite 自身的命令、游戏内提示（热重启与崩溃快捷栏提示、
 
 Calcite 将同版本更新与跨 Minecraft 大版本升级分开处理：
 
-- `update` 会下载当前 Minecraft 版本对应的最新构建，直接根据 `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS` 校验 SHA-256 哈希，将当前二进制及其旁边的 Wasmtime 库备份为 `calcite.prev` 和 `libwasmtime.so.prev`（`wasmtime.dll.prev`、`libwasmtime.dylib.prev`），一并替换为新文件并执行热重启而不踢出玩家（支持 Linux 和 macOS；Windows 会重命名正在运行的 `.exe` 并正常重启）。不带 Wasmtime 库的构建（例如 26.3 的构建）不会改动服务器旁边的库。使用 `update check` 仅检查不安装，`update <tag>` 指定构建，`update rollback` 恢复之前的二进制和库。如果某次更新被中断并已撤销，正在运行的二进制和库已经是更新前的版本，`update rollback` 会提示没有可回滚的更新并保持不变。如果上一次插件更新留下了回滚点，`update rollback` 还会在重启时恢复 `plugins/` 和 `plugins-data/`（见[升级与回滚中的插件](../hosting.md#plugins-across-upgrades-and-rollbacks)）。`update --plugins` 暂不可用：只更新 Calcite 本身，并会提示这一点。
+- `update` 会下载当前 Minecraft 版本对应的最新构建，直接根据 `https://github.com/ellipog/calcite/releases/download/<tag>/SHA256SUMS` 校验 SHA-256 哈希，将当前二进制及其旁边的 Wasmtime 库备份为 `calcite.prev` 和 `libwasmtime.so.prev`（`wasmtime.dll.prev`、`libwasmtime.dylib.prev`），一并替换为新文件并执行热重启而不踢出玩家（支持 Linux 和 macOS；Windows 会重命名正在运行的 `.exe` 并正常重启）。不带 Wasmtime 库的构建（例如 26.3 的构建）不会改动服务器旁边的库。使用 `update check` 仅检查不安装，`update <tag>` 指定构建，`update rollback` 恢复之前的二进制和库。如果某次更新被中断并已撤销，正在运行的二进制和库已经是更新前的版本，`update rollback` 会提示没有可回滚的更新并保持不变。如果上一次插件更新留下了回滚点，`update rollback` 还会在重启时恢复 `plugins/` 和 `plugins-data/`（见[升级与回滚中的插件](../hosting.md#plugins-across-upgrades-and-rollbacks)）。`update --plugins` 会先检查 `calcite.properties` 选定的插件目录（见[插件目录](#the-plugin-directory)），检查失败则停止更新。目前尚不支持安装插件更新，官方目录的根密钥也尚未内置，因此使用官方目录时只更新 Calcite 本身，并会提示这一点。
 - `upgrade`（或 `upgrade <version>`）用于升级到更新的 Minecraft 版本（不允许降级）。在备份或下载任何内容之前，它会将 `plugins/` 中的每个插件与目标版本对照：`api_version` 中的插件 API 主版本、固定的 `mc_version` 以及固定的 `protocol` 编号。它会列出每个不兼容的插件及原因，并把因目标的插件 API 版本或协议未知而无法检查的插件单独列为一行，然后停止。在 `releases.json` 提供协议之前发布的版本没有协议，因此升级到这类版本时，固定了 `protocol` 的插件总会让升级停止。`upgrade <version> --force` 可强制继续；`--no-plugins` 不会跳过检查。默认会将世界目录备份至 `backups/pre-upgrade-<from>-<timestamp>/`，有插件时还会将 `plugins/` 和 `plugins-data/` 备份至 `backups/pre-upgrade-<from>-<timestamp>-plugins/`（`--no-backup` 可同时跳过两者），随后向玩家发送新版本提示并启动升级后的二进制。插件更新目前还不包含在升级中。执行 `upgrade check` 可列出更新的 Minecraft 版本。
+
+Legacy x86-64-v2 构建（见[下载每夜构建](start.md#download-a-nightly)）只会更新或升级到 Legacy 构建。若要安装的版本没有 Legacy 归档，`update` 和 `upgrade` 会在备份或下载任何内容之前停止并给出提示，绝不会安装需要 AVX2 的 Standard x86-64-v3 构建。
 
 版本发现通过 `https://calcitemc.com/api/releases.json` 读取，避免共享托管 IP 触发 GitHub API 速率限制；所有归档与校验文件仍直接从 GitHub Releases 下载。可在 `calcite.properties` 中配置 `auto-update=off|check|apply`（默认 `check`）、`auto-update-when=anytime|empty` 和 `auto-upgrade=false`。
 
@@ -131,6 +133,8 @@ Wasmtime 是共享库，与插件清单无关。加载首个 WASM 插件时，�
 
 服务端启动时会并行读取插件，并按依赖关系所需的顺序加载，控制台会显示每个插件的耗时。插件崩溃或超出 `plugin-tick-budget-ms` 时只会停止该插件，不会影响服务端，并写出 `crash-reports/plugin-<时间>-<id>.txt`。在 `plugin-fault-window-seconds` 内出现 `plugin-fault-limit` 次此类故障后，插件会被停用，并在聊天中通知管理员。
 
+预算计算的是插件的调用在其线程上占用的 CPU 时间，因此机器忙于其他工作的时间（例如过载或使用交换空间时）不算在插件头上。实际耗时超过预算的四倍（且不少于 50 ms）时，无论 CPU 时间多少，插件都算超出预算，这样休眠或等待锁、I/O 的插件也会被发现。
+
 插件无法自动获得的权限在 `plugins/capabilities.toml` 中授予，也可以为插件单独设置预算（如果该文件存在但无法读取或解析，在修复之前不会加载任何插件）：
 
 ```toml
@@ -141,13 +145,29 @@ tick-budget-ms = 20
 heap-mb = 512
 ```
 
-导出服务的插件在其他插件的调用中运行，任何插件都可以调用它。对服务的每次调用都在上限处被停止，上限是该服务的 tick 预算与调用方剩余量减去 1 ms 两者中较小的那个，调用方最多为此付出这么多。超过上限 2 ms 以上（Windows 上的 WebAssembly 服务为 18 ms）才结束的服务算服务出错，而不是调用方出错。不过 tick 会等到服务停止：WebAssembly 服务在超过上限约 1 ms 内被停止，在系统计时器以 15.6 ms 为步长的 Windows 上为 16 ms 内；原生服务在燃料耗尽时被停止，其代码相对燃料运行得越慢，停止得越晚。像休眠的原生服务那样超过上限更多而出错的服务，每次都会让 tick 停顿更久，直到它的出错次数使其插件被禁用：按默认设置，一分钟内 5 次即被禁用。
+导出服务的插件在其他插件的调用中运行，任何插件都可以调用它。对服务的每次调用都在上限处被停止，上限是该服务的 tick 预算与调用方剩余量减去 1 ms 两者中较小的那个，调用方最多为此付出这么多。CPU 时间超过上限 2 ms 以上（Windows 上的 WebAssembly 服务为 18 ms）才结束的服务算服务出错，而不是调用方出错；实际耗时超过上限四倍（且不少于 50 ms）的服务也是如此。这个实际耗时（包括该服务自己调用的服务的实际耗时）的上限不会超过调用方自身预算四倍中剩余的部分（调用方此前调用的服务的实际耗时也计入其中），也不会少于超过上限 2 ms；这部分用完后，调用方的服务调用会被拒绝。不过 tick 会等到服务停止：WebAssembly 服务在超过上限约 1 ms 内被停止，在系统计时器以 15.6 ms 为步长的 Windows 上为 16 ms 内；原生服务在燃料耗尽时被停止，其代码相对燃料运行得越慢，停止得越晚。像休眠的原生服务那样超过上限更多而出错的服务，每次都会让 tick 停顿更久，直到它的出错次数使其插件被禁用：按默认设置，一分钟内 5 次即被禁用。
 
 打开预编译原生库时，代码可能在 Calcite 检查之前就已执行。无论原生库是单独提供还是包含在 `.calcite` 包中，都只应在信任该二进制文件时将插件 ID 加入 `trusted-plugins`。请使用清单中的 ID；单独提供且没有清单的库则使用拒绝加载消息中的 ID。受信任的插件会获得除 `session_op` 外的所有请求权限。你必须在 `plugins/capabilities.toml` 中显式授予 `session_op`。
 
 开发时，只将源码可信的插件 ID 加入 `trusted-source-plugins`，用逗号分隔。这允许使用 `--safe-only` 构建，不会授予额外的宿主权限，也不允许加载预编译库。它不是沙箱：即使是辅助模块也能写入文件或停止服务端。使用 `unsafe`、`extern`、C（`[c]`）或额外依赖的插件需要改用 `trusted-plugins`。
 
 `--dev` 和 `compile-source-plugins` 都不会自动信任插件。对于文件夹、包内源码和缓存的构建，Calcite 都会检查信任设置，并根据构建记录校验缓存的库。请确保 `plugins/` 和 `cache/plugins/` 由服务端控制。导致服务端崩溃的插件会被隔离，直到执行 `quarantine release <id>`。
+
+### 插件目录 {#the-plugin-directory}
+
+`update --plugins` 会从插件目录获取签名的密钥列表和索引。`calcite.properties` 中的三个设置决定使用哪个目录：
+
+| 设置 | 默认值 | 作用 |
+| --- | --- | --- |
+| `plugin-directory-url` | `https://plugins.calcitemc.com/` | 获取 `keys.json`、`index.json` 和 `blobs/` 的地址：须为 `https://` 并以 `/` 结尾，`http://` 仅限本机 |
+| `plugin-directory-id` | `official` | 目录签名中写明的 ID |
+| `plugin-directory-root-keys` | 空 | 官方目录以外的目录的根密钥：每个写成密钥 ID、一个空格和 64 位小写十六进制公钥，用逗号分隔 |
+
+官方目录 `official` 只通过 Calcite 内置的根密钥来信任。任何设置都不能为它添加根密钥：与它一起设置根密钥会让 `update --plugins` 停止。换一个地址时它就是镜像，仍用同样的内置密钥校验。
+
+自己的目录需要自己的 ID、地址和至少一个根密钥。`calx src/directory/keys.calx public ROOT.pem` 会打印根密钥的公钥。只是大小写不同的 `official`（如 `Official`）会被拒绝。
+
+无法使用的设置不会阻止服务器启动：服务器启动时会记录问题所在，在修正之前 `update --plugins` 会以同样的原因停止，也不会更新 Calcite。每个目录已见过的内容按 ID 保存在世界旁边的 `plugin-directory/` 中。
 
 ### 迁移插件文件 {#migrating-plugin-files}
 

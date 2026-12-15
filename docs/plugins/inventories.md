@@ -54,12 +54,19 @@ A player's inventory has 41 slots: 0 to 8 the hotbar, 9 to 35 the rest, 36 to 39
 
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `item_make(item, count, components)` | Builds a stack from an item, a count and data component patches, checking the components against their codecs. | `unsupported`. |
-| `item_component(stack, component)` | One data component of a stack, or the item's default if the stack doesn't change it. | `unsupported`. |
+| `item_make(item, count, components)` | Builds a stack of `count` of `item`, an item's registry entry, with `components`: a compound of data component patches, as a stack's `components` holds them, where `!` before an ID takes that component away, or empty bytes for none. Returns the stack as NBT, as `inventory_set` takes it. The stack is checked as vanilla checks one made from a command's item argument: each component against its codec, and the count from 1 to the item's stack size. | `bad_handle` for an entry that isn't an item. `bad_argument` for air, a count outside 1 to the stack size, a component type there's none of, a value its codec doesn't take, a plugin component that's sent but never saved, a `custom_data` that sets `"calcite:item"`, a stack that comes to more than 2 MiB of NBT, or `components` that isn't a compound. `bad_layout` if `components` isn't NBT. `wrong_phase` before the world has its registries, as in `on_load`. |
+| `item_component(stack, component)` | One data component of a stack as NBT, given the component type's registry entry: the stack's own value, or else its item's default. Empty bytes where neither has it, or for an empty stack. | `bad_handle` for an entry that isn't a component type. `bad_argument` for a stack that doesn't read as one. `bad_layout` if `stack` isn't NBT. `wrong_phase` before the world has its registries. |
 | `inventory_open_virtual(player, menu, title)` | Opens a container screen with no block behind it and returns its inventory. Needs the `virtual` feature and capability. | `unsupported`. |
 
-Not in the host yet: `item_make`, `item_component`, `inventory_open_virtual`. They return `unsupported`.
+Not in the host yet: `inventory_open_virtual`. It returns `unsupported`.
 
-Until `item_make` works, build a stack's NBT yourself with `std.nbt`, as the example on [Players](players.md) does.
+```calx
+let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
+let damage = try ctx.id_resolve(REGISTRY_DATA_COMPONENT_TYPE, "minecraft:damage")
+var patch = List<u8>()
+encode_any(parse_snbt("\{'minecraft:damage': 5, 'minecraft:custom_name': 'Edge'\}")!, mut patch)
+let edge = try ctx.item_make(sword, 1, patch)
+let worn = try ctx.item_component(edge, damage)    // 5, as NBT
+```
 
 Reference: [inventory](api/inventory.md).

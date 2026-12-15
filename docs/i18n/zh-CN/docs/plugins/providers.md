@@ -28,7 +28,7 @@ pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
 }
 ```
 
-`@override("name", target:, replace:, priority:)` 用于 `fn(ctx, op: u32, input: List<u8>) -> List<u8>`，该函数也可以以 `AbiError` 失败。`op` 是下表中的操作 ID，`input` 是其余的输入。`target` 是声明覆盖的范围，如 `minecraft:overworld`，默认为 `*`，即全部。`replace: true` 表示替换该系统。宿主目前只接受替换：不带 `replace: true` 的声明是包装，会失败，插件因此无法加载。
+`@override("name", target:, replace:, priority:)` 用于 `fn(ctx, op: u32, input: List<u8>) -> List<u8>`，该函数也可以以 `AbiError` 失败。`op` 是下表中的操作 ID，`input` 是其余的输入。`target` 是声明覆盖的范围，如 `minecraft:overworld`，默认为 `*`，即全部。`replace: true` 表示替换该系统。不带它的声明是包装，包装在该系统之前运行，并用 `provider_call_next` 把每项操作传下去。按[包装](#wraps)所述，只有 `"mob_ai"` 接受包装。其他提供者的包装会失败，插件因此无法加载。
 
 声明提供者需要 `providers` 能力，该能力只能由管理员授予：
 
@@ -56,15 +56,15 @@ permissions = "ranks"
 
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
-| `provider_claim(provider, target, mode, priority)` | 声明。`@override` 会在插件加载时替你完成。 | 没有 `providers` 时返回 `missing_capability`。宿主不路由的提供者、没有 `worldgen` 功能时的 `"worldgen"`，或 `"mob_ai"` 的包装、`*` 以及不由 goal 驱动的生物类型，返回 `unsupported`。`"permissions"` 或 `"worldgen"` 的包装、目标不是全部的 `"permissions"`、目标既不是 `*` 也不是命名空间 ID 的 `"worldgen"`，或目标不是命名空间 ID 的 `"mob_ai"`，返回 `bad_argument`。对同一目标的第二个声明返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
-| `provider_call_next(provider, input)` | 下一个提供者对当前操作的输出。 | `unsupported`。 |
-| `provider_call_vanilla(provider, input)` | 原版对当前操作的输出。 | `unsupported`。 |
+| `provider_claim(provider, target, mode, priority)` | 声明。`@override` 会在插件加载时替你完成。 | 没有 `providers` 时返回 `missing_capability`。宿主不路由的提供者、没有 `worldgen` 功能时的 `"worldgen"`，或对 `*` 或不由 goal 驱动的生物类型的 `"mob_ai"` 声明，返回 `unsupported`。`"permissions"` 或 `"worldgen"` 的包装、目标不是全部的 `"permissions"`、目标既不是 `*` 也不是命名空间 ID 的 `"worldgen"`，或目标不是命名空间 ID 的 `"mob_ai"`，返回 `bad_argument`。对同一目标的第二个声明返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
+| `provider_call_next(provider, input)` | 下一层以 `input` 运行当前操作的输出。`provider` 是本次调用所针对的声明。见[包装](#wraps)。 | 在该声明的 `sense` 和 `act` 之外调用，或在其中一次里第二次调用，返回 `wrong_phase`。在调用中指定的不是它自己的声明，或下一层的插件已被禁用，返回 `stale_handle`。在 `"mob_ai"` 调用之外指定其他提供者的声明，返回 `unsupported`。超过深度上限返回 `denied`。按[包装](#wraps)所述返回 `budget_exceeded` 或 `service_failed`，以及下一层自己的错误。 |
+| `provider_call_vanilla(provider, input)` | 原版对当前操作的输出，跳过链中其余的层。 | 与 `provider_call_next` 相同，但没有来自下一层的错误。 |
 | `permission_invalidate()` | 无。所有缓存的权限答复失效，在线玩家会收到新的命令树。在玩家的等级变化后调用。 | 除非本插件是正在使用的权限提供者，否则返回 `denied`；在权限检查期间调用也返回 `denied`。 |
 | `goal_remove(target, selector, goal, priority)` | 无。按[生物 goal](#mob-goals) 所述，从某种生物的 goal 中移除一个 goal。 | 没有 `providers` 时返回 `missing_capability`。没有任何原版 goal 使用的名字返回 `not_found`。不由 goal 驱动的生物类型（如村民）返回 `unsupported`。0 和 1 以外的选择器、`*` 或不是命名空间 ID 的目标、小于 -1 的优先级，返回 `bad_argument`。已被之前的修改覆盖的 goal 返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `goal_move(target, selector, goal, priority, to)` | 无。把该 goal 的优先级改为 `to`。 | 与 `goal_remove` 相同，另外小于 0 的 `to` 返回 `bad_argument`。 |
 | `goal_add(target, selector, priority, flags, every_tick)` | goal 的句柄，即它的 `goal` 调用的目标。`@goal` 会在插件加载时替你完成。 | 与 `goal_remove` 相同但没有 `not_found`，另外小于 0 的优先级或不是 1、2、4、8 之和的 flags 返回 `bad_argument`。 |
 
-宿主尚未实现：`provider_call_next`、`provider_call_vanilla`、`auth_complete`。它们返回 `unsupported`。
+宿主尚未实现：`auth_complete`。它返回 `unsupported`。
 
 ## 权限检查 {#permission-checks}
 
@@ -74,7 +74,7 @@ permissions = "ranks"
 
 ## 生物 AI {#mob-ai}
 
-`"mob_ai"` 提供者替换一种生物的 AI goal。目标是该类型的 ID，如 `minecraft:zombie`。原版仍负责移动该生物、操控它的载具并运行它的感知器。AI 不由 goal 驱动的类型，如村民、猪灵和末影龙，目前还不能声明。
+`"mob_ai"` 提供者替换一种生物的 AI goal，或按[包装](#wraps)所述包装它们。目标是该类型的 ID，如 `minecraft:zombie`。原版仍负责移动该生物、操控它的载具并运行它的感知器。AI 不由 goal 驱动的类型，如村民、猪灵和末影龙，目前还不能声明。
 
 ```calx
 import calcite.{AbiError, ENTITY_SNAPSHOT_SIZE, Entity, EntitySnapshot, RegionCtx, Vec3}
@@ -125,11 +125,54 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 | `entity_heal` | 治疗它。 | 调用返回时。 |
 | `entity_add_effect` 或 `entity_remove_effect` | 像 `/effect give` 那样给它一个效果，或移除一个效果。每种效果各算一种命令。 | 调用返回时。 |
 
-在调用返回时生效的命令，按它们各自最后一次调用的顺序生效；一旦某条命令杀死了该生物，它的其他命令都不再生效。目标或攻击者是本区域中的生物或玩家：在其他区域的返回 `out_of_region`，已经不在的返回 `stale_handle`，把生物自身作为目标返回 `bad_argument`。插件造成的伤害和它命令的攻击都不会记在任何玩家名下：攻击者是玩家，或是有主人的被驯服动物或马时，返回 `bad_argument`；类型被插件声明的被驯服的狼造成的伤害，也不会记在它主人名下。被某个玩家在最近 100 刻内伤害过的生物，死亡时仍算作该玩家的击杀，与原版中的 `/damage` 相同。
+在调用返回时生效的命令，按它们各自最后一次调用的顺序生效；一旦某条命令杀死了该生物，它的其他命令都不再生效。目标或攻击者是本区域中的生物或玩家：在其他区域的返回 `out_of_region`，已经不在的返回 `stale_handle`，把生物自身作为目标返回 `bad_argument`。插件造成的伤害和它命令的攻击都不会记在任何玩家名下：攻击者是玩家，或是有主人的被驯服动物或马时，返回 `bad_argument`；类型被插件替换的被驯服的狼造成的伤害，也不会记在它主人名下。仅有包装时，只有给它的命令所造成的攻击不会记在它主人名下。被某个玩家在最近 100 刻内伤害过的生物，死亡时仍算作该玩家的击杀，与原版中的 `/damage` 相同。
 
-当不再有插件声明某种类型，或由另一个插件接管时，这些生物会在下一个游戏刻开始时放弃插件给它们的目标；在此之前，在游戏刻中途被禁用的插件仍保有声明，但没有命令。插件给予的效果会保留，与 `/effect give` 相同。
+当不再有插件替换某种类型，或由另一个插件接管时，这些生物会在下一个游戏刻开始时放弃插件给它们的目标；在此之前，在游戏刻中途被禁用的插件仍保有声明，但没有命令。只是某种类型的包装发生变化时，什么也不会放弃，因为它的 goal 仍在运行。插件给予的效果会保留，与 `/effect give` 相同。
 
 这两种调用都不能调用服务：`service_call` 返回 `denied`。
+
+### 包装 {#wraps}
+
+不带 `replace: true` 的 `"mob_ai"` 声明会包装该类型的 AI，而不是替换它。每个游戏刻，一种类型的声明作为一条链运行：先是它的包装，`priority` 最高者在前，其次是先加载的插件，然后是按[谁胜出](#who-wins)所述胜出的替换，最后是原版 AI。`[mob_ai]` 指定只选择替换，不影响包装。宿主调用第一层，每一层的 `sense` 和 `act` 都可以把调用传下去：
+
+- `provider_call_next(claim, input)` 以 `input` 运行下一层的同一个 op，并返回它的输出。`claim` 是本次调用所针对的声明，`input` 是完整的输入，op 在最前面，可以是该层收到的原样，也可以是修改过的。
+- `provider_call_vanilla(claim, input)` 跳过链中其余的层，运行原版的实现。
+- 原版的 `sense` 不返回任何内容，原版的 `act` 运行该生物的 goal。
+
+宿主按原样传递输入和输出。这两个函数在一个 op 中各运行一次：第二次调用返回 `wrong_phase`。两个都不调用的层会在那里结束这条链。
+
+使用 `@override` 时，声明的部件把这两者作为函数提供，它们接受 op 和输入的其余部分，与该函数收到的相同：
+
+```calx
+import calcite.{AbiError, ENTITY_SNAPSHOT_SIZE, Entity, EntitySnapshot, RegionCtx, Vec3}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "watchers")
+pub struct Watchers {
+    zombies: Zombies
+}
+
+// Zombies keep their goals, but look at the middle of the world.
+@override("mob_ai", target: "minecraft:zombie")
+pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let out = try Zombies.call_next(ctx, op, input)
+    if op == 1 and input.len() >= ENTITY_SNAPSHOT_SIZE {
+        let me = EntitySnapshot.read(input, 0)
+        try ctx.mob_look_at(Entity { raw: me.entity }, Vec3 { x: 0.5, y: me.y + 1.5, z: 0.5 })
+    }
+    return out
+}
+```
+
+goal 在各层的命令之间、链到达原版的位置运行。在此之前给出的命令在 goal 运行前生效，在此之后给出的命令在 goal 运行后生效：在 `provider_call_next` 之前的 `mob_set_target` 就是原版近战 goal 接着使用的目标，在它之后的 `mob_look_at` 会胜过 `LookAtPlayerGoal`。两侧各自只有每种命令的最后一次生效。伤害、治疗和效果无论来自哪里，都在第一层的 `act` 返回时生效。链没有到达原版时，该游戏刻不运行任何 goal，正在运行的 goal 保持原样，既不执行 tick 也不停止。插件用 `goal_add` 添加的 goal 与该类型的 goal 一起运行。
+
+层的调用与服务的调用一样占用调用方的时间，规则见[服务](services.md#time)：只有调用方剩余的时间多于它 1 ms 的预留时才会开始，上限是它自己的预算与调用方剩余时间减去该预留两者中较小的一个，被停止或超时结束的调用会以 `budget_exceeded` 或 `service_failed` 撤销。不同之处在于，层的时间是它自己的，出自它自己的游戏刻预算，不计入调用方。只有超时的那一层算出错：在自己时间内结束的内层，不会因为之后外层超时而被追责。
+
+调用失败、出错或超时的层，会把该状态交给调用它的层，它的命令会被丢弃。调用它的层可以继续，例如调用 `provider_call_vanilla`。调用链最多 4 层，与服务相同：在超过 5 层的链中，第五层向下的调用返回 `denied`。
+
+当某一层的插件在游戏刻中途被禁用时，到达它的调用返回 `stale_handle`。从下一个游戏刻起，链在没有它的情况下运行，与替换相同。
+
+权限提供者也可以是一层。它此时无法答复的检查，因为它正在链的上游运行，或者它就是在自己的 `act` 内部发起询问的插件，会得到该节点的默认值，并像任何答复一样在本游戏刻内缓存。需要在那里使用自己答复的提供者，应把答复保存在自己的状态中，而不是询问宿主。
 
 ## 生物 goal {#mob-goals}
 
@@ -199,7 +242,7 @@ goal 的选择器通过 `"mob_ai"` 的 op 2 `goal` 调用该函数，以 goal �
 - `mob_set_target` 和 `mob_attack` 可以指定生物跟随范围内的任意生物。除该生物的目标、伤害它的生物以及它的类型所猎杀的生物之外，其他生物与 `entities_in_box` 一样，按本游戏刻任何实体移动之前的状态读取。指定范围外的生物时，`mob_set_target` 会让它没有目标，`mob_attack` 什么也不做。
 - 在所有阶段，方块按调用时的状态读取，包含本游戏刻之前回合所做的修改；而 `entities_in_box` 和其他生物的句柄看到的是本游戏刻任何实体移动之前的生物。`goal_remove`、`goal_move` 和 `goal_add` 返回 `wrong_scope`，修改玩家或发送载荷的函数返回 `wrong_phase`，`service_call` 返回 `denied`。
 
-出错、超时或返回错误的调用，在 `can_use` 和 `can_continue` 中答否，在其他阶段什么也不做。插件无法应答的 `stop`，在 goal 占用移动控制时丢弃生物的路径，在占用目标控制时丢弃它的目标。在游戏刻中途被禁用的插件不再被询问任何内容，直到下一个游戏刻都按答否处理。到那时它的修改会被撤销：被移除的 goal 恢复，被移动的 goal 回到原来的优先级，它自己的 goal 被移除且不调用 `stop`，正在运行其中某个 goal 的生物会像上面那样丢弃路径和目标。AI 被 `"mob_ai"` 声明替换的类型不运行任何 goal，包括插件的 goal。
+出错、超时或返回错误的调用，在 `can_use` 和 `can_continue` 中答否，在其他阶段什么也不做。插件无法应答的 `stop`，在 goal 占用移动控制时丢弃生物的路径，在占用目标控制时丢弃它的目标。在游戏刻中途被禁用的插件不再被询问任何内容，直到下一个游戏刻都按答否处理。到那时它的修改会被撤销：被移除的 goal 恢复，被移动的 goal 回到原来的优先级，它自己的 goal 被移除且不调用 `stop`，正在运行其中某个 goal 的生物会像上面那样丢弃路径和目标。有 `"mob_ai"` 声明的类型，只有在它的声明链到达原版时才运行它的 goal，包括插件的 goal，见[包装](#wraps)，因此在不调用原版的替换之下从不运行。
 
 拥有插件 goal 的类型只在服务器线程上运行，从不在工作线程上运行，因为它的 goal 会在每个生物的回合中途调用插件。插件 goal 会花费游戏刻时间：给 200 只僵尸加上一个立即回答的 goal，旁边另有 400 个生物，在一个区域中每个游戏刻多用 3.7 ms，分在四个区域时多用 1.9 ms。只移除或移动 goal 不会让类型离开工作线程。
 
