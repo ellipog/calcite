@@ -8,14 +8,16 @@
 /// bytes and messages count and go out across the chain, and `plugin_events` isn't offered.
 module test.plugin_service_calls
 
-import plugin.abi_v1.{CALL_KIND_TASK, SCOPE_GLOBAL}
+import json.strict.{parse_lenient}
+import json.tree.{Json, get}
+import plugin.abi_v1.{CALL_KIND_TASK, SCOPE_GLOBAL, STATUS_MISSING_CAPABILITY}
 import plugin.bundle.{native_ext}
 import plugin.host.{OnlinePlayer, PlayerChange}
 import plugin.isolation.{Budget, FUEL_PER_MS, FaultKind}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.service_host.{Snapshot}
-import plugin.stats.{SLOT_SERVICE, SLOT_TASK}
+import plugin.stats.{SLOT_RPC, SLOT_SERVICE, SLOT_TASK}
 import plugin.wasm.{WasmConfig, WasmLimits}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.state.{State}
@@ -23,6 +25,9 @@ import server.access.{Access}
 import server.crash.{file_time}
 import server.i18n.{Locale}
 import server.link.{Link}
+import server.log.{Entry}
+import server.network.{Network}
+import server.rpc.{read_text as read_request, run_request}
 import std.crypto.{RsaKey}
 import std.env.{variable}
 import std.fs.{copy_dir_all, is_dir, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
@@ -553,6 +558,80 @@ pub fn crash(ctx: GlobalCtx) {
 }
 "#
 
+// The console plugin's management RPC methods (CAL-2090).
+const CONSOLE: str = #"
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin, rpc_method}
+
+@plugin(id: "console")
+pub struct Console {
+    echo: Echo
+    refuse: Refuse
+    garbled: Garbled
+    abi: Abi
+    boom: Boom
+}
+
+@rpc_method("echo", description: "Answers with its params")
+pub fn echo(ctx: GlobalCtx, params: String) -> String {
+    _ = ctx
+    return params.copy()
+}
+
+@rpc_method("refuse", description: "Refuses, its params in the error")
+pub fn refuse(ctx: GlobalCtx, params: String) -> String ! String {
+    _ = ctx
+    fail "refused: {params}"
+}
+
+@rpc_method("garbled")
+pub fn garbled(ctx: GlobalCtx, params: String) -> String {
+    _ = ctx
+    _ = params
+    return String("\{not json")
+}
+
+@rpc_method("abi")
+pub fn abi(ctx: GlobalCtx, params: String) -> String ! AbiError {
+    _ = ctx
+    _ = params
+    fail AbiError { code: -30 }
+}
+
+// Panics when it has no params.
+@rpc_method("boom")
+pub fn boom(ctx: GlobalCtx, params: String) -> String {
+    _ = ctx
+    if params.is_empty() { panic("console boom") }
+    return params.copy()
+}
+"#
+
+// A plugin that registers a method without the capability, and logs how that went (CAL-2090).
+const NOCAP: str = #"
+import calcite.{GlobalCtx, LOG_LEVEL_INFO}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    let said = match ctx.rpc_register(String("sneak"), String()) {
+        ok(_) => String("registered"),
+        err(e) => "refused {e.code}",
+    }
+    ctx.log(LOG_LEVEL_INFO, said)!
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = token
+    _ = kind
+    _ = target
+    _ = len
+    return 0
+}
+"#
+
 const HOPS: [str; 3] = ["hop1", "hop2", "hop3"]
 
 fn build(dir: String, calx: String, id: str, code: str, sdk_plugin: bool, wasm: bool, into: str = "plugins") {
@@ -564,7 +643,7 @@ fn build(dir: String, calx: String, id: str, code: str, sdk_plugin: bool, wasm: 
     // The helpers go after the plugin's own imports. Only bank, vault, sleeper and chat keep
     // counters.
     let counter = if id == "bank" or id == "vault" or id == "sleeper" or id == "chat" { COUNTER } else { "" }
-    let helpers = if id == "ranks" or id == "chat" { "" } else { ASK }
+    let helpers = if id == "ranks" or id == "chat" or id == "console" or id == "nocap" { "" } else { ASK }
     write_text(join(src.copy(), "{id}.calx"), "{code}\n{counter}\n{helpers}")!
     let ext = if wasm { "wasm" } else { native_ext() }
     var args: List<String> = ["build"]
@@ -578,7 +657,10 @@ fn build(dir: String, calx: String, id: str, code: str, sdk_plugin: bool, wasm: 
     let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     assert(result.status.success(), "{id}: {result.text()}{result.error_text()}")
     let caps = if id == "ranks" or id == "chat" { "\"events\", \"commands\", \"virtual\", " } else if sdk_plugin { "\"events\", " } else { "" }
-    write_text(join(dir.copy(), "{into}/{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [{caps}\"messaging\", \"persistence\", \"world_write\"]\n")!
+    // The console asks for management RPC. So does the WASM nocap, which isn't trusted, so it's
+    // refused; the native one, which is, never asks.
+    let asks_rpc = if id == "console" or (id == "nocap" and wasm) { "\"management_rpc\", " } else { "" }
+    write_text(join(dir.copy(), "{into}/{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [{caps}{asks_rpc}\"messaging\", \"persistence\", \"world_write\"]\n")!
 }
 
 // What each scenario logs, and the faults it leaves, in order. Byte lists are a call's output, or
@@ -1285,6 +1367,105 @@ fn ranks(dir: String, chat_first: bool) {
     stopped(mut rig)
 }
 
+// A management server client's request `text`, answered as the server answers it once it's made.
+fn ask_server(server: mut Network, text: String) -> String {
+    var log = List<Entry>()
+    let m = read_request(text, true, mut log)
+    var ran = List<Json?>()
+    for r in m.runs() {
+        ran.push(run_request(mut server, r, 7))
+    }
+    return m.reply(ran) ?? String()
+}
+
+// The `data` of the error an answer is, if it has one.
+fn data_of(reply: String) -> String? {
+    if let ok(Json.Object(o)) = parse_lenient(reply) {
+        if let Json.Object(e) = get(o, String("error")) {
+            if let Json.Str(d) = get(e, String("data")) {
+                return some(d.copy())
+            }
+        }
+    }
+    return none
+}
+
+// The console plugin's methods, called as a management server client calls them: an answer, a
+// refusal with its text as the error's data, cut at 1 KiB on a character's edge, and output that
+// isn't JSON and a failed host call answered with no data, none of them a fault; then a panic,
+// answered with no data, which disables the plugin and so takes its methods away. The nocap
+// plugin, without the capability, is refused its method. Natively both plugins are trusted; the
+// WASM ones aren't, and the operator grants the console the capability (CAL-2090).
+fn rpc(dir: String, wasm: bool) {
+    let plugins = join(dir.copy(), "plugins/rpc")
+    write_text(join(plugins.copy(), "capabilities.toml"), "[plugins.console]\ngrant = [\"management_rpc\"]\n")!
+    var settings = settings_for(dir.copy(), plugins)
+    settings.trusted = if wasm { List<String>() } else { [String("console"), String("nocap")] }
+    // The console's panic disables it, and a refusal would too if it were a fault.
+    settings.fault_limit = 1
+    var host = PluginHost.start(settings, [])
+    var said = List<String>()
+    for n in host.take_notices() {
+        match n {
+            Notice.Refused(id, problem) => panic("{id}: {why(problem, Locale.En)}"),
+            Notice.Faulted(f) => panic("{f.plugin} faulted loading: {f.message}"),
+            Notice.Denied(id, denied, _) => said.push("{id} denied {denied.join(",")}"),
+            Notice.Log(_, _, text) => said.push(text.copy()),
+            _ => {},
+        }
+    }
+    let refused = "refused {STATUS_MISSING_CAPABILITY}"
+    let loading: List<String> = if wasm { ["nocap denied management_rpc", refused] } else { [refused] }
+    var wrong = List<String>()
+    if said != loading { wrong.push("loading: {said}") }
+    let console = host.find("console")!
+    let net = Net.new()!
+    var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir.copy(), "rpc-world"), false)
+    server.set_access(Access.empty(false))
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let answers: List<(str, str)> = [
+        (#"{"jsonrpc":"2.0","id":1,"method":"plugin:console/echo","params":[1,"a"]}"#, #"{"jsonrpc":"2.0","id":1,"result":[1,"a"]}"#),
+        (#"{"jsonrpc":"2.0","id":2,"method":"plugin:console/echo"}"#, #"{"jsonrpc":"2.0","id":2,"result":null}"#),
+        (#"{"jsonrpc":"2.0","id":3,"method":"plugin:console/refuse","params":["why"]}"#, #"{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"Internal error","data":"refused: [\"why\"]"}}"#),
+        (#"{"jsonrpc":"2.0","id":4,"method":"plugin:console/garbled"}"#, #"{"jsonrpc":"2.0","id":4,"error":{"code":-32603,"message":"Internal error"}}"#),
+        (#"{"jsonrpc":"2.0","id":5,"method":"plugin:console/abi"}"#, #"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error"}}"#),
+        (#"{"jsonrpc":"2.0","id":6,"method":"plugin:nocap/sneak"}"#, #"{"jsonrpc":"2.0","id":6,"error":{"code":-32601,"message":"Method not found","data":"Method not found: plugin:nocap/sneak"}}"#),
+        (#"{"jsonrpc":"2.0","id":7,"method":"plugin:console/missing"}"#, #"{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"Method not found","data":"Method not found: plugin:console/missing"}}"#),
+    ]
+    for (asked, want) in answers {
+        let got = ask_server(mut rig.server, String(asked))
+        if got != want { wrong.push("{asked}: {got}") }
+    }
+    // 600 two-byte characters: the refusal's text is cut back to the last whole one in 1 KiB.
+    var long = String()
+    for _ in 0..600 { long.push_str("\u{e9}") }
+    var cut = String("refused: [\"")
+    for _ in 0..506 { cut.push_str("\u{e9}") }
+    let cut_got = data_of(ask_server(mut rig.server, "\{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"plugin:console/refuse\",\"params\":[\"{long}\"]\}"))
+    if cut_got != some(cut) { wrong.push("the long refusal's data: {cut_got}") }
+    let row = rig.server.driver!.host.plugins[console].stats.value.handlers[SLOT_RPC]
+    if row.calls != 6 or row.faults != 0 { wrong.push("the rpc row: {row.calls} calls, {row.faults} faults") }
+    let listed = ask_server(mut rig.server, String(#"{"jsonrpc":"2.0","id":9,"method":"calcite:plugins"}"#))
+    let methods = #""rpc_methods":[{"name":"plugin:console/echo","description":"Answers with its params"},{"name":"plugin:console/refuse","description":"Refuses, its params in the error"},{"name":"plugin:console/garbled","description":""},{"name":"plugin:console/abi","description":""},{"name":"plugin:console/boom","description":""}]"#
+    if not listed.contains(methods) or listed.split("\"rpc_methods\":[]").len() != 2 { wrong.push("listed: {listed}") }
+    var logged = List<String>()
+    for e in rig.server.take_logs() {
+        logged.push(e.message.copy())
+    }
+    if not logged.contains(String("Plugin console's method plugin:console/garbled answered with output that isn't JSON")) { wrong.push("no warning for the garbled answer: {logged}") }
+    let boom = ask_server(mut rig.server, String(#"{"jsonrpc":"2.0","id":10,"method":"plugin:console/boom"}"#))
+    if boom != #"{"jsonrpc":"2.0","id":10,"error":{"code":-32603,"message":"Internal error"}}"# { wrong.push("boom: {boom}") }
+    if rig.server.driver!.host.plugins[console].enabled { wrong.push("the console is still enabled") }
+    let gone = ask_server(mut rig.server, String(#"{"jsonrpc":"2.0","id":11,"method":"plugin:console/echo","params":[1]}"#))
+    if gone != #"{"jsonrpc":"2.0","id":11,"error":{"code":-32601,"message":"Method not found","data":"Method not found: plugin:console/echo"}}"# { wrong.push("echo after the panic: {gone}") }
+    let after = ask_server(mut rig.server, String(#"{"jsonrpc":"2.0","id":12,"method":"calcite:plugins"}"#))
+    if after.contains("plugin:console/") { wrong.push("listed after the panic: {after}") }
+    assert(wrong.is_empty(), "rpc, {if wasm { "WASM" } else { "native" }}: {wrong}")
+    stopped(mut rig)
+}
+
 // Runs the part `name` of the checks on the plugins in `dir`.
 fn run_part(dir: String, name: String, wasm: bool) {
     for p in ROUTE_PARTS {
@@ -1319,6 +1500,8 @@ fn run_part(dir: String, name: String, wasm: bool) {
         capped(dir)
     } else if name == "deadlines" {
         deadlines(dir)
+    } else if name == "rpc" {
+        rpc(dir, wasm)
     } else if name == "stops" {
         stops(dir)
     } else {
@@ -1374,14 +1557,17 @@ pub fn main() {
             }
             if not wasm { build(dir.copy(), calx.copy(), "sleeper", SLEEPER, false, wasm) }
             build(dir.copy(), calx.copy(), "ranks", RANKS, true, wasm, "plugins/ranks")
-            build(dir.copy(), calx, "chat", CHAT, true, wasm, "plugins/ranks")
+            build(dir.copy(), calx.copy(), "chat", CHAT, true, wasm, "plugins/ranks")
+            make_dir_all(join(plugins.copy(), "rpc"))!
+            build(dir.copy(), calx.copy(), "console", CONSOLE, true, wasm, "plugins/rpc")
+            build(dir.copy(), calx, "nocap", NOCAP, false, wasm, "plugins/rpc")
         }
         if let root = publish {
             copy_dir_all(plugins, join(root.copy(), kind))!
             remove_dir_all(dir)!
             continue
         }
-        var parts: List<str> = ["calls", "calls", "budget50", "budget10", "equal", "relay", "timings", "capped", "ranks-chat", "ranks-ranks"]
+        var parts: List<str> = ["calls", "calls", "budget50", "budget10", "equal", "relay", "timings", "capped", "ranks-chat", "ranks-ranks", "rpc"]
         // Waiting takes unsafe code, which a WASM plugin can't run, so the sleeper is native's.
         // So is the store's fuel, which only a WASM caller has.
         if wasm {

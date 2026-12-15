@@ -244,7 +244,7 @@ Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read w
 | `packet` | 7 | An intercepted packet. The target is the subscription handle; read it with `packet_read`. |
 | `config_task` | 8 | A configuration task step. The target is the task handle. At start, input is the client's NUL-separated channel list (possibly empty). On reply it is the channel as a protocol string followed by the payload. |
 | `reload` | 9 | The plugin was reloaded live, after its new version's `calcite_v1_on_load` succeeded and it took over. The target is 0 and the input the version it replaced, as UTF-8. |
-| `rpc` | 10 | A management server client called a method registered with `rpc_register`. The target is the method handle and the input the request's `params` as JSON text, empty when it has none. The result, set with `invocation_output`, is JSON text, and none answers `null`. A negative status answers error -32603, with the output text, at most 1 KiB, as its `data`. |
+| `rpc` | 10 | A management server client called a method registered with `rpc_register`. The target is the method handle and the input the request's `params` as JSON text, empty when it has none. The result, set with `invocation_output`, is JSON text, and none answers `null`. A negative status answers error -32603, with the output text, at most 1 KiB, as its `data`, and isn't a fault, as a service's failure isn't; a panic or a budget stop answers it with no `data`. |
 
 ### GoalSelector
 
