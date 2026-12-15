@@ -667,6 +667,11 @@ const MOST_FAR_BULK: usize = 2048
 // Base active-wants window inside `Scheduler` for low-worker flight; scales with `s.workers`
 // during high-core pregen while bounding `Scheduler.protos` RAM during sustained flight.
 const MAX_SCHED_ACTIVE: usize = 64
+const CHUNK_WAIT_HEADROOM: usize = 25
+
+fn sched_active_cap(bulk: bool, workers: usize) -> usize {
+    return if bulk { (workers * 8).max(MAX_SCHED_ACTIVE).min(512usize) } else { MAX_SCHED_ACTIVE }
+}
 
 /// What a chunk is made from: the registries its NBT names things from, the block states'
 /// table, and the dimension's sections, from its lowest up, with whether it has sky light; and
@@ -6158,7 +6163,7 @@ impl GenOut {
             progressed = true
         }
         // Refill `Scheduler`'s active-wants window from `s.want_queue` as chunks complete or drop.
-        let active_cap = if bulk { (s.workers * 8).max(MAX_SCHED_ACTIVE).min(512usize) } else { MAX_SCHED_ACTIVE }
+        let active_cap = sched_active_cap(bulk, s.workers)
         let proto_cap = if bulk { (s.workers * 24).max(384usize).min(1024usize) } else { (s.workers * 12).max(96usize).min(256usize) }
         while s.sched_active.len() < active_cap and (sched.proto_count() < proto_cap or s.sched_active.len() < 16usize) and not s.closing and not s.renew_due {
             let next_w = pop_forward_want(mut s) ?? s.want_queue.pop_first() else break
@@ -6962,7 +6967,7 @@ fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
     s.want_full.clear()
     s.want_queue.clear()
     let bulk = s.bulk
-    let active_cap = if bulk { (s.workers * 8).max(MAX_SCHED_ACTIVE).min(512usize) } else { MAX_SCHED_ACTIVE }
+    let active_cap = sched_active_cap(bulk, s.workers)
     for o in order {
         let k = keys[usize.wrap(o & 0xFFFFFFFF)]
         let kx = i32.wrap(k)
@@ -7026,34 +7031,38 @@ fn pop_forward_want(s: mut GenState) -> (i32, i32, bool)? {
 }
 
 fn promote_chunk_waits(s: mut GenState, sched: mut Scheduler) -> bool {
-    var pending: usize = 0
-    for k in s.urgent_wants {
-        if s.want_queued.contains(k) and s.asked.contains(k) {
-            pending += 1
-        }
-    }
-    if pending == 0 {
+    let cap = sched_active_cap(s.bulk, s.workers) + CHUNK_WAIT_HEADROOM
+    let before = s.sched_active.len()
+    if before >= cap {
         return false
     }
-    var kept = Deque<(i32, i32, bool)>()
-    while let w = s.want_queue.pop_first() {
-        let (x, z, init) = w
-        let k = chunk_key(x, z)
-        if pending > 0 and s.urgent_wants.contains(k) and s.want_queued.contains(k) and s.asked.contains(k) {
-            if not init or s.want_full.contains(k) {
-                sched.want(x, z)
-            } else {
-                sched.want_decorated(x, z, true)
-            }
-            s.want_queued.remove(k)
-            s.want_full.remove(k)
-            s.sched_active.insert(k)
-            pending -= 1
+    for k in s.urgent_wants {
+        if not s.want_queued.contains(k) or not s.asked.contains(k) {
+            continue
+        }
+        let x = i32.wrap(k)
+        let z = i32.wrap(k >> 32)
+        if s.want_full.contains(k) {
+            sched.want(x, z)
         } else {
-            kept.push_last(w)
+            sched.want_decorated(x, z, true)
+        }
+        s.want_queued.remove(k)
+        s.want_full.remove(k)
+        s.sched_active.insert(k)
+        if s.sched_active.len() == cap {
+            break
         }
     }
-    s.want_queue = kept
+    if s.sched_active.len() == before {
+        return false
+    }
+    for _ in 0..s.want_queue.len() {
+        let w = s.want_queue.pop_first() else break
+        if s.want_queued.contains(chunk_key(w.0, w.1)) {
+            s.want_queue.push_last(w)
+        }
+    }
     return true
 }
 
@@ -8691,6 +8700,52 @@ pub fn check_gen_save_pressure_dispatch(workers: usize, waker: Waker) -> (usize,
     }
     while let _ = io_rx.next() {}
     return (p1, p2, p3, p4)
+}
+
+pub fn check_chunk_wait_headroom(waker: Waker) {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var sched = Scheduler.new(structures, [])
+    let io_rx = Receiver<Ask>()
+    let done_rx = Receiver<Done>()
+    var out = GenOut { done: done_rx.sender(), waker: waker }
+    var s = GenState { sched: some(sched), to_tasks: none, to_io: io_rx.sender(), workers: 1, began: unsafe { Instant.now() } }
+    for x in 0..i32.wrap(MAX_SCHED_ACTIVE) {
+        s.sched_active.insert(chunk_key(x, 0))
+    }
+    let first = i32.wrap(MAX_SCHED_ACTIVE)
+    let last = first + i32.wrap(CHUNK_WAIT_HEADROOM)
+    for x in first..last + 2 {
+        let pos = ChunkPos { x: x, z: 0 }
+        out.take_in(mut s, GenIn.Make(GenWork { pos: pos, io: [], read: ChunkRead.Absent, made: [] }))
+    }
+    sched = s.sched.take()!
+    assert(not promote_chunk_waits(mut s, mut sched))
+    s.sched = some(sched)
+    var keys: List<i64> = [chunk_key(last, 0)]
+    for x in first..last {
+        keys.push(chunk_key(x, 0))
+    }
+    out.take_in(mut s, GenIn.ChunkWait(keys))
+    sched = s.sched.take()!
+    assert(promote_chunk_waits(mut s, mut sched))
+    let cap = MAX_SCHED_ACTIVE + CHUNK_WAIT_HEADROOM
+    assert(s.sched_active.len() == cap)
+    assert(s.sched_active.contains(chunk_key(last, 0)))
+    assert(s.want_queued.contains(chunk_key(last - 1, 0)))
+    assert(s.want_queue.len() == 2)
+    s.sched = some(sched)
+
+    let next = chunk_key(last + 1, 0)
+    out.take_in(mut s, GenIn.ChunkWait([next]))
+    sched = s.sched.take()!
+    assert(not promote_chunk_waits(mut s, mut sched))
+    assert(s.sched_active.len() == cap and s.want_queued.contains(next))
+    s.sched = some(sched)
+    out.drop_chunk(mut s, ChunkPos { x: last, z: 0 })
+    sched = s.sched.take()!
+    assert(promote_chunk_waits(mut s, mut sched))
+    assert(s.sched_active.len() == cap and s.sched_active.contains(next))
+    assert(s.want_queue.len() == 1 and s.want_queued.contains(chunk_key(last - 1, 0)))
 }
 
 /// End-to-end regression check for CAL-1879: an older held write in `PendingWrites` (still held
