@@ -105,7 +105,23 @@ protocol = [778]
 | `packet_read()` | 被拦截数据包的正文。对于握手，即 `handshake_read` 给出的内容。 | 在数据包调用之外返回 `wrong_phase`。 |
 | `packet_replace(data)` | 替换被拦截数据包的正文。对于握手，即 `handshake_replace`。 | 同 `handshake_replace`。 |
 | `packet_cancel()` | 丢弃被拦截的数据包。 | `unsupported`。 |
-| `packet_send(connection, state, packet, data)` | 发送插件构建的数据包。 | `unsupported`。 |
+| `packet_send(connection, state, packet, data)` | 发送插件构建的数据包：见[发送数据包](#sending-packets)。 | 见下文。 |
+
+## 发送数据包 {#sending-packets}
+
+`packet_send(connection, state, packet, data)` 向客户端发送插件构建的数据包。`packet` 是它在本协议版本的 `state` 中的 ID，`data` 是它的正文，不含长度和 ID。Calcite 不读取正文，所以客户端读不了的正文会让该客户端断开连接，与任何错误的数据包一样。它与 Calcite 自己的数据包以相同方式发出，与它们一起压缩和加密，连接的注册表重映射也同样作用于它。有三处按原样到达客户端：`explode` 中的粒子和声音、掉落方块的 `add_entity` 中的方块状态，以及 `container_set_data` 的值。
+
+在 net 调用中，它发往调用自己的连接，使用连接的当前状态，在调用返回后发出，与调用的自定义负载保持先后顺序。在区域或全局实例中，它发往处于游戏状态的连接，通过 `player_connection` 给出的有效句柄。成功表示它已排入队列：网络会在下一个游戏刻开始时发送它；如果到那时连接已断开或已离开游戏状态，则会丢弃它。
+
+| 失败情况 | 何时 |
+| --- | --- |
+| `unsupported` | `state` 是登录。 |
+| `bad_argument` | `state` 中没有该 ID 的客户端数据包（这里握手和状态都没有），或正文超过 1 MiB。 |
+| `denied` | 数据包是游戏状态的 `bundle_delimiter` 或 `start_configuration`，或配置状态的 `finish_configuration`。它们会改变客户端读取后续内容的方式，所以只由 Calcite 发送。 |
+| `wrong_phase` | 在 net 调用中，`state` 不是连接的状态。在区域或全局实例中，`state` 不是游戏状态。在生物 AI 提供者的调用中。 |
+| `stale_handle` | 在 net 调用中，其他连接。在区域或全局实例中，当前连接句柄，或已离开或正在离开的玩家。 |
+| `bad_handle` | `connection` 不是连接句柄。 |
+| `budget_exceeded` | 调用排队的更改超过 8 MiB。 |
 
 ## 自定义负载通道 {#custom-payload-channels}
 
@@ -120,7 +136,7 @@ protocol = [778]
 | `channel_register(channel, states)` | 在加载时注册一个通道。没有命名空间的名称会加上 `minecraft:`。以相同的状态再次注册同一通道不起作用。 | 名称不是命名空间 ID、没有状态，或状态不是登录、配置和游戏之一时返回 `bad_argument`。通道属于其他插件、同一通道使用了其他状态，或为 `minecraft:register`、`minecraft:unregister`、`minecraft:brand` 和 `velocity:player_info` 时返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `custom_payload_send(connection, channel, payload)` | 在插件的某个通道上发送负载。在 net 调用中，负载在调用返回后发出。 | 超过 1 MiB 时返回 `bad_argument`。没有任何插件注册该通道时返回 `not_found`。通道属于其他插件时返回 `denied`。在 net 调用中，通道在连接当前状态中未开放时返回 `wrong_phase`，其他连接返回 `stale_handle`。 |
 
-在区域或全局实例中，成功表示负载已排入队列。网络会在调用之后发送它；如果连接已断开、连接状态不是该通道开放的状态，或者在游戏状态中客户端尚未公布该通道，则会丢弃它。这些调用需要连接的有效句柄（当前连接句柄在那里会以 `stale_handle` 失败），而目前还没有任何途径能获得它：`player_connection` 返回 `unsupported`，连接事件也不会触发。在此之前，请从 net 调用中发送。
+在区域或全局实例中，成功表示负载已排入队列。网络会在调用之后发送它；如果连接已断开、连接状态不是该通道开放的状态，或者在游戏状态中客户端尚未公布该通道，则会丢弃它。这些调用需要连接的有效句柄，`player_connection` 会为在线玩家给出它。当前连接句柄在那里会以 `stale_handle` 失败。
 
 ## 配置任务 {#configuration-tasks}
 
@@ -143,6 +159,6 @@ protocol = [778]
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | 为一个连接重映射某个注册表的网络 ID。可在除数据包调用外的任何 net 调用中使用。 | 注册表未知、长度不是 8 的倍数、某个服务器 ID 出现两次、两个服务器 ID 映射到同一个客户端 ID、客户端 ID 超出范围，或数据驱动注册表的映射对不是在彼此之间交换 ID 时返回 `bad_argument`。对于方块，ID 不是方块、空气以外的方块映射到空气（0），或方块映射到状态数量不同的方块时，也返回 `bad_argument`，除非这些方块在一个循环中交换 ID。在数据包调用中返回 `wrong_phase`。其他连接返回 `stale_handle`。 |
 
-宿主尚未实现：`packet_cancel`、`packet_send`、`player_connection`。它们返回 `unsupported`。
+宿主尚未实现：`packet_cancel`。它返回 `unsupported`。
 
 参考文档（英文）：[net](../../../../../docs/plugins/api/net.md)。

@@ -1,15 +1,18 @@
 /// Exercise the same SDK and plain v1 subscriptions through both loader backends.
 module test.plugin_events
 
+import chat.component.{Component}
 import java.uuid.{Uuid}
 import nbt.tag.{Tag}
-import plugin.abi_v1.{EVENT_COUNT, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_LOGIN, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, SCOPE_GLOBAL, SCOPE_REGION}
+import plugin.abi_v1.{AbiHandle, EVENT_COUNT, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_LOGIN, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, SCOPE_GLOBAL, SCOPE_REGION, STATUS_DENIED, STATUS_STALE_HANDLE}
 import plugin.bundle.{native_ext}
 import plugin.capabilities.{Budgets}
 import plugin.clocks.{ClockTape}
 import plugin.hooks.{ActiveHooks, HOOK_WORDS, HookSet}
+import plugin.host.{Post}
 import plugin.isolation.{Budget, CLIENT_ADDRESS, CLIENT_SHARES, Clocked, FaultKind, Guard, Outcome}
 import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.net_hooks.{packet_bytes}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
@@ -18,7 +21,7 @@ import protocol.frame.{FrameReader, frame}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION}
 import protocol.login.{ServerboundCustomQueryAnswer, ServerboundHello, ServerboundLoginAcknowledged}
-import protocol.play.{ClientboundCommandSuggestions, ClientboundPlayerPosition, ServerboundAcceptTeleportation, ServerboundClientTickEnd, ServerboundCommandSuggestion, ServerboundMovePlayerPos, ServerboundMovePlayerRot, ServerboundPlayerAction}
+import protocol.play.{ClientboundCommandSuggestions, ClientboundPlayerPosition, ClientboundStartConfiguration, ClientboundSystemChat, ServerboundAcceptTeleportation, ServerboundClientTickEnd, ServerboundCommandSuggestion, ServerboundMovePlayerPos, ServerboundMovePlayerRot, ServerboundPlayerAction}
 import protocol.state.{State}
 import protocol.status.{ServerboundPingRequest, ServerboundStatusRequest}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
@@ -557,6 +560,62 @@ fn warded(ctx: RegionCtx, player: Player) ! AbiError {
 pub fn ward(ctx: RegionCtx, src: Source) ! Text {
     let player = src.player() else fail Text.parse(String("players only"))
     if let err(_) = warded(ctx, player) { fail Text.parse(String("ward failed")) }
+}
+"#
+
+// The crier, native and pinned to this protocol, sends the play packets it's asked for in a
+// completion: `crier to <name> <id> <body>` through the player's connection, and
+// `crier raw <handle> <id> <body>` through a connection handle given as a number, the body as its
+// bytes in decimal, joined by commas. It logs how each went, with the handle (CAL-2069).
+const CRIER: str = #"
+import calcite.{AbiError, Connection, LOG_LEVEL_INFO, PROTOCOL_STATE_PLAY, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "crier")
+pub struct Crier {
+    completed: Completed
+}
+
+fn text(e: Event, name: str) -> String {
+    let t = e.fields.find(String(name)) else return String("-")
+    return match t {
+        Tag.String(s) => s.copy(),
+        _ => String("?"),
+    }
+}
+
+fn bytes(given: String) -> List<u8> {
+    var out = List<u8>()
+    for part in given.split(",") {
+        out.push(u8.parse(part.copy()) ?? 0)
+    }
+    return out
+}
+
+@on("tab_complete")
+pub fn completed(ctx: RegionCtx, e: Event) ! AbiError {
+    let words = text(e, "command").split(" ")
+    if words.len() != 5 or words[0] != "crier" { return }
+    let to = words[2].copy()
+    let connection = if words[1] == "to" {
+        match ctx.player_connection(try ctx.player_by_name(to.copy())) {
+            ok(c) => c,
+            err(f) => {
+                try ctx.log(LOG_LEVEL_INFO, "connection {to} error {f.code}")
+                return
+            },
+        }
+    } else {
+        Connection { raw: u64.parse(to.copy()) ?? 0 }
+    }
+    let packet = u32.parse(words[3].copy()) ?? 0
+    let sent = match ctx.packet_send(connection, PROTOCOL_STATE_PLAY, packet, bytes(words[4].copy())) {
+        ok => String("ok"),
+        err(f) => "error {f.code}",
+    }
+    try ctx.log(LOG_LEVEL_INFO, "{words[1]} {connection.raw} {sent}")
 }
 "#
 
@@ -1958,6 +2017,138 @@ fn wardens(prebuilt: String?, publish: String?) {
     println("client floods ok")
 }
 
+fn crier_host(dir: String, replays: bool) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ["crier"], fault_limit: 1, replays: replays }
+    settings.budgets.tick_ms = 5000
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+// The bodies of the packets with the ID `id` the client at `c` was sent since it was last asked.
+fn bodies(rig: mut Rig, c: usize, id: i32) -> List<List<u8>> {
+    var out = List<List<u8>>()
+    let got = rig.clients[c].play_bytes.take() ?? List<(i32, List<u8>)>()
+    for (kind, body) in got {
+        if kind == id { out.push(body.copy()) }
+    }
+    rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+    return out
+}
+
+// What the crier logs for the completion of `command` the client at `c` asks for, two ticks on,
+// so what it sent has gone out as the second started.
+fn cry(rig: mut Rig, c: usize, command: own String) -> String {
+    rig.send(c, packet(ServerboundCommandSuggestion { request: 1, command: command }, State.Play))
+    rig.tick()
+    rig.tick()
+    return logged(mut rig)
+}
+
+// The crier on a live server, recorded in `crier.log` for `crier_replayed`. What it sends Ann
+// reaches her alone, as the server's own packets do. Once she has left, her handle is stale, and
+// Bob, who comes after her, gets only what's sent to him (CAL-2069).
+fn cried(dir: String) {
+    let net = Net.new()!
+    var server = open_server_on(load_vanilla_data(), Link.record(net), join(dir.copy(), "world"), true)
+    server.install_plugins(crier_host(dir.copy(), false))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join("Steve")
+    let ann = rig.join("Ann")
+    _ = logged(mut rig)
+    let chat = ClientboundSystemChat.id(State.Play)
+    let psst = ClientboundSystemChat { content: Component.literal("psst"), overlay: false }
+    var w = Writer.new()
+    psst.write(mut w)
+    let body = w.into_bytes()
+    var listed = List<String>()
+    for b in body { listed.push("{b}") }
+    let given = listed.join(",")
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+    rig.clients[ann].play_bytes = some(List<(i32, List<u8>)>())
+    let said = cry(mut rig, steve, "crier to Ann {chat} {given}")
+    let words = said.split(" ")
+    assert(words.len() == 3 and words[0] == "to" and words[2] == "ok", "the send to Ann: {said}")
+    let handle = words[1].copy()
+    let heard = bodies(mut rig, ann, chat)
+    assert(heard.len() == 1 and heard[0] == body, "Ann heard {heard.len()} system chats")
+    assert(not bodies(mut rig, steve, chat).contains(body), "Steve heard what was sent to Ann")
+    // A packet that changes how the client reads what follows stays the server's.
+    let start = ClientboundStartConfiguration.id(State.Play)
+    let denied = cry(mut rig, steve, "crier to Ann {start} 0")
+    assert(denied == "to {handle} error {STATUS_DENIED}", "start_configuration: {denied}")
+    let ann_conn = rig.clients[ann].conn
+    rig.net.close(ann_conn)
+    rig.clients[ann].closed = true
+    rig.settle()
+    rig.tick()
+    let bob = rig.join("Bob")
+    rig.clients[bob].play_bytes = some(List<(i32, List<u8>)>())
+    let stale = cry(mut rig, steve, "crier raw {handle} {chat} {given}")
+    assert(stale == "raw {handle} error {STATUS_STALE_HANDLE}", "Ann's handle once she left: {stale}")
+    assert(not bodies(mut rig, bob, chat).contains(body), "Bob heard what was sent to Ann")
+    let to_bob = cry(mut rig, steve, "crier to Bob {chat} {given}")
+    assert(to_bob.starts_with("to ") and to_bob.ends_with(" ok") and to_bob != "to {handle} ok", "the send to Bob: {to_bob}")
+    let bob_heard = bodies(mut rig, bob, chat)
+    assert(bob_heard.len() == 1 and bob_heard[0] == body, "Bob heard {bob_heard.len()} system chats")
+    // Bob has Ann's connection slot, so a send queued for her before she left stays hers.
+    let ann_handle = AbiHandle { raw: u64.parse(handle.copy()) ?? 0 }
+    let bob_handle = AbiHandle { raw: u64.parse(to_bob.split(" ")[1].copy()) ?? 0 }
+    assert(bob_handle.index() == ann_handle.index() and bob_handle.raw != ann_handle.raw, "Bob's handle {bob_handle.raw} and Ann's {ann_handle.raw}")
+    if let d = mut rig.server.driver { d.host.posts.push(Post.Packet(ann_handle.raw, packet_bytes(u32.wrap(chat), body.copy()))) }
+    rig.server.flush_plugin_posts()
+    rig.tick()
+    assert(not bodies(mut rig, bob, chat).contains(body), "Bob heard a send queued for Ann")
+    rig.tick()
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir.copy(), "crier.log"), rig.server.take_log())!
+    if let d = mut rig.server.driver { d.host.shutdown() }
+}
+
+// The recording `cried` made, replayed on `case_workers()` workers: the same packets go out.
+fn crier_replayed(dir: String) {
+    let threads = case_workers()
+    let prior = unsafe { workers() }
+    set_workers(threads)
+    let log = read(join(dir.copy(), "crier.log"))!
+    var server = open_server_on(load_vanilla_data(), Link.replay(log)!, join(dir.copy(), "replay-{threads}"), true, false)
+    server.install_plugins(crier_host(dir.copy(), true))
+    let report = server.replay_all()
+    assert(report.same(), "{threads} workers: {report.to_string()}")
+    if let d = mut server.driver { d.host.shutdown() }
+    set_workers(prior)
+}
+
+// The crier in a folder of its own, native. Recorded once, then replayed on one worker and on
+// four.
+fn criers(prebuilt: String?, publish: String?) {
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    if let root = prebuilt {
+        copy_dir_all(join(root.copy(), "crier"), plugins.copy())!
+    } else {
+        let calx = variable("CALX") ?? which("calx") else panic("plugin event fixtures require calx")
+        make_dir_all(plugins.copy())!
+        copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+        build(dir.copy(), calx, "crier", CRIER, "protocol = [778]", false, caps: "\"events\", \"raw_packets\"")
+    }
+    if let root = publish {
+        copy_dir_all(plugins, join(root.copy(), "crier"))!
+        remove_dir_all(dir)!
+        return
+    }
+    run_child("plugin_events", "CALCITE_EVENT_CRIER_DIR", dir.copy(), true)
+    for threads in [1usize, 4] {
+        run_child_on("plugin_events", "CALCITE_EVENT_CRIER_REPLAY_DIR", dir.copy(), threads, true)
+    }
+    remove_dir_all(dir)!
+    println("raw packet sends ok")
+}
+
 // The live run's plugins in a folder of their own: the porter native, the keeper on Wasmtime
 // where it runs here, else native. Recorded once, then replayed on one worker and on four, and
 // a login behind Velocity.
@@ -2027,6 +2218,14 @@ pub fn main() {
         warden_replayed(dir)
         return
     }
+    if let dir = variable("CALCITE_EVENT_CRIER_DIR") {
+        cried(dir)
+        return
+    }
+    if let dir = variable("CALCITE_EVENT_CRIER_REPLAY_DIR") {
+        crier_replayed(dir)
+        return
+    }
     hook_sets()
     origins()
     client_budget()
@@ -2073,5 +2272,6 @@ pub fn main() {
     gates(prebuilt.copy(), publish.copy())
     ushers(prebuilt.copy(), publish.copy())
     wardens(prebuilt.copy(), publish.copy())
+    criers(prebuilt.copy(), publish.copy())
     println("ok")
 }

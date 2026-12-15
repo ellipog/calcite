@@ -81,9 +81,9 @@ A handle for a player who is offline but has been seen before works only with `p
 | `player_set_abilities(player, abilities)` | Changes the abilities and sends them to the client. Needs `player_admin`. | `bad_argument` for flags above 15, flying without may fly, or a speed outside 0 to 1. |
 | `player_kick(player, reason)` | Disconnects the player with a reason. | `unsupported`. |
 | `player_transfer(player, server, port)` | Sends the player to another server, as `/transfer` does. The send is queued: once the handler or callback that made the call returns, `"player_transfer"` fires as it does for `/transfer`, and a cancel drops the send. The caller sees the outcome in its own `"player_transfer"` handler. Needs `player_admin`. | `bad_argument` for an empty `server` or one over 32767 bytes, or a port outside 1 to 65535. `denied` in a `"player_transfer"` handler. `stale_handle` for a player who is leaving. |
-| `player_connection(player)` | The player's connection, for custom payloads and raw packets. | `unsupported`. |
+| `player_connection(player)` | The player's connection, for [custom payloads and raw packets](raw-packets.md). In `player_login` and `configuration_start` handlers, also the player the event is about, who isn't online yet. | `stale_handle` for a player who isn't online or is leaving. |
 
-Not in the host yet: `player_kick`, `player_connection`. They return `unsupported`.
+Not in the host yet: `player_kick`. It returns `unsupported`.
 
 ## Teams, prefixes and operator levels
 
