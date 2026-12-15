@@ -16,6 +16,9 @@
 /// - `unstarted`: chunk and entity jobs whose threads never started, sealed, the instance's close
 ///   past the bound as their kind lets go last: the close's line comes back where a started
 ///   thread's would.
+/// - `reads`: chunk jobs whose IO thread runs, a structure scan's load and that of a read the
+///   server's thread waits for each past the bound: the load's line is sent to the server at
+///   once, before the read's answer, and not among the scan's own lines.
 /// - `play`: a server whose Overworld's stores are an instance's that keeps what it's handed till
 ///   it's flushed. The save of its chunk passes the bound: the journal keeps the chunk through
 ///   every save after, as no flush says it's durable, one line says so, and the instance is
@@ -602,6 +605,14 @@ fn unstarted(dir: String) {
     var chunks = ChunkJobs.with_store(chunk_store, chunk_context(), none, net.waker()!, 1)
     let (chunk_why, let_go) = chunks.seal()
     check(chunk_why != none and not let_go, "unstarted: the chunks' seal gave {chunk_why}, let go: {let_go}")
+    let logged = logged_by(mut chunks)
+    check(late_lines(logged.copy()) == [late(RecordKind.Chunk, "close")], "unstarted: the chunks' lines are {shown(logged)}")
+    wait_for_call(chunk_case.copy(), "close done")
+    println("ok unstarted")
+}
+
+// The lines `chunks` sent the server as they came, `Done.Logged`, the rest of what it sent dropped.
+fn logged_by(chunks: mut ChunkJobs) -> List<Entry> {
     var logged = List<Entry>()
     var done = chunks.take_done()
     while let d = done.pop_first() {
@@ -609,9 +620,65 @@ fn unstarted(dir: String) {
             logged.push(e.copy())
         }
     }
-    check(late_lines(logged.copy()) == [late(RecordKind.Chunk, "close")], "unstarted: the chunks' lines are {shown(logged)}")
-    wait_for_call(chunk_case.copy(), "close done")
-    println("ok unstarted")
+    return logged
+}
+
+// Chunk jobs in `case`'s folder, made anew, whose store is the Overworld's chunks' of an instance
+// whose bound is `BOUND_NS`, the first `load` past it: the owners, held while it runs, and the
+// jobs, whose IO thread starts with their first ask.
+fn reading(case: String) -> (StoreOwners, ChunkJobs, Net) {
+    make_dir_all(case.copy())!
+    var owners = StoreOwners.new()
+    owners.set_call_bound_for_test(BOUND_NS)
+    var stores = owners.open_instance(overworld(), slow(case.copy(), false))!
+    let store = stores.take(RecordKind.Chunk) ?? panic("cal_1886: reads: no chunk store")
+    let net = Net.new()!
+    let chunks = ChunkJobs.with_store(store, chunk_context(), none, net.waker()!, 1)
+    tell(case, "load region")
+    return (owners, chunks, net)
+}
+
+// The reads of `reads`, in the child, of chunk jobs whose IO thread runs, each through its own
+// instance whose first load passes the bound: a structure scan, and a read for a status before
+// `FULL` that the server's thread waits for. Each load's line is sent to the server at once, as
+// a write's is, before the read's answer, and isn't among the scan's own lines. Then the process
+// ends, its threads left running.
+fn reads_child() {
+    let dir = folder_of("reads")
+    let scan_case = "{dir}/scan"
+    let (scan_owners, scan_jobs, scan_net) = reading(scan_case.copy())
+    var scanning = scan_jobs
+    var began = now()
+    let scan = scanning.scan_starts(origin())
+    var took = now().nanos_since(began)
+    check(took >= BOUND_NS and took < SLOW_NS, "reads: the scan took {took / 1000000} ms")
+    check(late_lines(scan.lines.copy()).is_empty(), "reads: the scan's own lines are {shown(scan.lines.copy())}")
+    let scan_logged = logged_by(mut scanning)
+    check(late_lines(scan_logged.copy()) == [late(RecordKind.Chunk, "load")], "reads: the scan sent {shown(scan_logged)}")
+    wait_for_call(scan_case, "load region done")
+    let now_case = "{dir}/now"
+    let (now_owners, now_jobs, now_net) = reading(now_case.copy())
+    var reading_now = now_jobs
+    began = now()
+    _ = reading_now.read_starts_now(origin())
+    took = now().nanos_since(began)
+    check(took >= BOUND_NS and took < SLOW_NS, "reads: the read waited for took {took / 1000000} ms")
+    let now_logged = logged_by(mut reading_now)
+    check(late_lines(now_logged.copy()) == [late(RecordKind.Chunk, "load")], "reads: the read waited for sent {shown(now_logged)}")
+    wait_for_call(now_case, "load region done")
+    _ = scan_owners
+    _ = scan_net
+    _ = now_owners
+    _ = now_net
+    exit(KILLED)
+}
+
+fn reads() {
+    let case = fresh("reads")
+    let out = Command.new(current_exe()).arg("cal_1886").env("CAL_1886_CHILD", "reads").output()!
+    check(out.status.code == some(i32(KILLED)), "reads: the child didn't end as it should: {out.status}: {out.text()}{out.error_text()}")
+    remove_dir_all(case)!
+    println("ok reads")
 }
 
 // The stores recovery is given for `case`'s world: the Overworld's a `Slow` that writes at once,
@@ -1007,7 +1074,8 @@ fn drain() {
 
 // The server of `peek`, in the child: a chunk forceloaded in a region nothing read before, the
 // store's first `load` for it past the bound. Its line, which nothing else logs, comes to the
-// server's log. Then the process is cut off.
+// server's log. The chunk's POI are loaded with it, behind the slow load, and the load whose
+// bound passes first, a few milliseconds apart, makes the one line. Then the process is cut off.
 fn peek_child() {
     let case = folder_of("peek")
     let v = load_vanilla_data()
@@ -1024,7 +1092,9 @@ fn peek_child() {
         rig.tick_n(5)
         logs.extend(rig.server.take_logs())
     }
-    check(late_lines(logs.copy()) == [late(RecordKind.Chunk, "load")], "peek: the late calls' lines are {late_lines(logs.copy())}, the instance called for {calls_from(case.copy(), from)}: {shown(logs.copy())}")
+    let lates = late_lines(logs.copy())
+    let loads = [late(RecordKind.Chunk, "load"), late(RecordKind.Poi, "load"), late(RecordKind.Entities, "load")]
+    check(lates.len() == 1 and loads.contains(lates[0].copy()), "peek: the late calls' lines are {late_lines(logs.copy())}, the instance called for {calls_from(case.copy(), from)}: {shown(logs.copy())}")
     _ = owners
     exit(KILLED)
 }
@@ -1170,6 +1240,8 @@ pub fn main() {
             failed_child("failed_close")
         } else if child == "failed_save" {
             failed_child("failed_save")
+        } else if child == "reads" {
+            reads_child()
         } else {
             drain_child()
         }
@@ -1185,6 +1257,7 @@ pub fn main() {
     losers(dir.copy())
     unstarted(dir.copy())
     remove_dir_all(dir)!
+    reads()
     play()
     drain()
     peek()
