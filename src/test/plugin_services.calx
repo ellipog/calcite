@@ -875,6 +875,101 @@ fn deterministic() {
     check(later.len() == 2 and later[0].message.channel == 11 and later[0].to == Place.Region(2) and later[1].message.channel == 30, String("kept messages delivered once their targets are there"))
 }
 
+fn sent_by(plugin: str, channel: u32) -> Message {
+    var m = message(Target.Global, channel, 0)
+    m.from_plugin = String(plugin)
+    return m
+}
+
+// A failed live reload sets back only the reloaded plugin's tasks, mail, random streams, commands
+// and permission nodes, so nothing another plugin did in between is undone (CAL-1980). Each table is taken as `set_aside` takes it, `homes`'s
+// entries dropped where it drops them, then `tpa` and the new `homes` add their own.
+fn restored_alone() {
+    var s = Scheduler.new()
+    let (_, kept) = s.schedule(String("homes"), Follows.Global, 100, 5, 0, 1, [])
+    let tasks = s.copy()
+    s.drop_plugin(String("homes"))
+    let (_, theirs) = s.schedule(String("tpa"), Follows.Global, 100, 2, 0, 2, [])
+    let (_, refused) = s.schedule(String("homes"), Follows.Global, 100, 1, 0, 3, [])
+    s.restore_plugin(String("homes"), tasks)
+    var fired = List<u64>()
+    for f in s.due(105) {
+        fired.push(f.id)
+    }
+    check(fired.len() == 2 and fired.contains(kept) and fired.contains(theirs), "tasks: the old version's and tpa's run, the refused version's doesn't: {fired}")
+    let (_, next) = s.schedule(String("tpa"), Follows.Global, 105, 1, 0, 4, [])
+    check(next != refused and next != kept and next != theirs, String("tasks: no handle given twice"))
+
+    // This tick's regional schedules, which the barrier numbers in queue order, keep their order.
+    var queued = Scheduler.new()
+    let place = Follows.Chunk("world", 0, 0)
+    let (_, first) = queued.schedule(String("homes"), place.copy(), 100, 1, 0, 1, [], some(1u32))
+    let (_, second) = queued.schedule(String("tpa"), place.copy(), 100, 1, 0, 2, [], some(1u32))
+    let queue = queued.copy()
+    queued.drop_plugin(String("homes"))
+    let (_, third) = queued.schedule(String("tpa"), place.copy(), 100, 1, 0, 3, [], some(1u32))
+    _ = queued.schedule(String("homes"), place.copy(), 100, 1, 0, 4, [], some(1u32))
+    queued.restore_plugin(String("homes"), queue)
+    check(queued.barrier().is_empty(), String("tasks: none over the limit"))
+    var ran = List<u64>()
+    for (id, _) in queued.ready(101) {
+        ran.push(id)
+    }
+    check(ran == [first, second, third], "tasks: the region's queue in its order before, tpa's since after it: {ran}")
+
+    var post = Post.new()
+    post.send(some(1), sent_by("homes", 1))
+    post.send(none, sent_by("homes", 2))
+    let mail = post.copy()
+    post.send(some(1), sent_by("tpa", 3))
+    post.send(some(1), sent_by("homes", 4))
+    post.send(none, sent_by("homes", 5))
+    post.send(none, sent_by("tpa", 6))
+    post.drop_sent_since(String("homes"), mail)
+    var order = List<u32>()
+    for d in post.deliver(Places {}) {
+        order.push(d.message.channel)
+    }
+    check(order == [2u32, 6, 1, 3], "mail: homes's from before and tpa's kept, in order, the refused version's dropped: {order}")
+
+    var r = Randoms.new(42)
+    _ = r.next(String("homes"), String("global"))
+    let streams = r.copy()
+    var alone = Randoms.new(42)
+    _ = alone.next(String("tpa"), String("global"))
+    let tpa_next = alone.next(String("tpa"), String("global"))
+    _ = r.next(String("tpa"), String("global"))
+    let drawn = r.next(String("homes"), String("global"))
+    _ = r.next(String("homes"), String("region 1"))
+    r.restore_plugin(String("homes"), streams)
+    check(r.next(String("homes"), String("global")) == drawn, String("randoms: homes's draw is undone"))
+    check(r.next(String("tpa"), String("global")) == tpa_next, String("randoms: tpa's draw stays"))
+
+    var reg = CommandRegistry.new()
+    _ = reg.register(String("homes"), 1, spec(["home"], [], -1, "homes.home", "global"))
+    let saved_commands = reg.copy()
+    reg.unregister(String("homes"))
+    _ = reg.register(String("tpa"), 2, spec(["tpa"], [], -1, "tpa.tpa", "global"))
+    _ = reg.register(String("homes"), 3, spec(["sethome"], [], -1, "homes.sethome", "global"))
+    let version = reg.version()
+    reg.restore_plugin(String("homes"), saved_commands)
+    let merged = reg.merge(Tree.vanilla())
+    check(merged.permissions() == [String("homes.home"), String("tpa.tpa")] and reg.version() > version, "commands: homes's old one and tpa's: {merged.permissions()}")
+
+    var p = Permissions.new()
+    same(p.register(String("homes"), String("homes.use"), PERMISSION_DEFAULT_EVERYONE), STATUS_OK, "an old node")
+    let nodes = p.copy()
+    p.unregister(String("homes"))
+    same(p.register(String("tpa"), String("tpa.use"), PERMISSION_DEFAULT_EVERYONE), STATUS_OK, "tpa's node")
+    same(p.register(String("homes"), String("homes.fresh"), PERMISSION_DEFAULT_EVERYONE), STATUS_OK, "the refused version's node")
+    p.restore_plugin(String("homes"), nodes)
+    var held = List<String>()
+    for (node, plugin, _) in p.registered() {
+        held.push("{plugin}:{node}")
+    }
+    check(held == [String("homes:homes.use"), String("tpa:tpa.use")], "permissions: homes's old node and tpa's: {held}")
+}
+
 // --- the host ------------------------------------------------------------------------------------
 
 fn index_of(handle: u64) -> u32 {
@@ -1691,6 +1786,7 @@ pub fn main() {
     sibling_kinds()
     message_argument_names()
     deterministic()
+    restored_alone()
     service_host(dir.copy())
     through_dispatch(dir.copy())
     remove_dir_all(dir)!

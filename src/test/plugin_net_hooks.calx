@@ -17,8 +17,8 @@ import nbt.tag.{Tag}
 import pack.resources.{KnownPack}
 import plugin.isolation.{Budget}
 import plugin.loader.{PluginHost, Settings}
-import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_TASK, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_EARLY, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, REGISTRY_BLOCK, REGISTRY_ITEM, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
-import plugin.net_hooks.{ConnHooks, Finish, MAX_CHANNEL_NAME, MAX_CLIENT_CHANNELS, NetActions, NetHooks, NetPlugins, Outgoing, PLUGIN_TASK_TIMEOUT_MS, TaskStep, body, connection_handle, split_channels, split_host}
+import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_TASK, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_EARLY, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, REGISTRY_BLOCK, REGISTRY_ITEM, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
+import plugin.net_hooks.{CLIENTBOUND_CONFIGURATION_PACKETS, CLIENTBOUND_PLAY_PACKETS, ConnHooks, Finish, MAX_CHANNEL_NAME, MAX_CLIENT_CHANNELS, MAX_PAYLOAD, NetActions, NetHooks, NetPlugins, Outgoing, PLUGIN_TASK_TIMEOUT_MS, TaskStep, body, connection_handle, packet_bytes, sendable, split_channels, split_host}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.codec.{Codec}
 import protocol.common.{ServerboundCustomPayload, ServerboundKeepAlive}
@@ -83,6 +83,8 @@ fn bytes(text: str) -> List<u8> {
 struct Scripted {
     replacement: List<u8>? = none
     remap: List<u8>? = none
+    // Whether the task's first call also sends a packet it built, and a second payload after it.
+    raw: bool = false
 }
 
 impl NetPlugins for Scripted {
@@ -101,6 +103,10 @@ impl NetPlugins for Scripted {
         } else if kind == CALL_KIND_CONFIG_TASK {
             if input.is_empty() {
                 out.sends.push(Outgoing { state: PROTOCOL_STATE_CONFIGURATION, channel: String("testmod:handshake"), payload: bytes("hello") })
+                if self.raw {
+                    _ = out.send_packet(PROTOCOL_STATE_CONFIGURATION, u32.wrap(clientbound_id(State.Configuration, "server_links")), [0])
+                    out.sends.push(Outgoing { state: PROTOCOL_STATE_CONFIGURATION, channel: String("testmod:handshake"), payload: bytes("again") })
+                }
                 if let m = self.remap {
                     _ = out.remap(REGISTRY_BLOCK, m)
                 }
@@ -376,6 +382,44 @@ fn channels() {
     let answered = login.take_outbox()
     check("{answered.len()} {String.from_utf8(answered[0].payload.copy()) ?? String()} {answered[0].transaction > sent[0].transaction}", "1 echo:3/0/v1 true", "the plugin got the answer")
     yes(not h.login_answer(mut login, sent[0].transaction, none), "an answer comes once")
+}
+
+// `packet_send`'s checks and its sends in a net call (CAL-2069): the packet counts are protocol
+// 778's; login sends nothing yet; an ID past the state's or a body over `MAX_PAYLOAD` is refused;
+// a bundle delimiter and the packets that move the client to another state are denied; and a send
+// goes to the outbox as its ID and body, in order with the call's custom payloads, but for one
+// made for another state than the connection's.
+fn raw_sends() {
+    let counts = "{packet_names(State.Play, Bound.Clientbound).len()} {packet_names(State.Configuration, Bound.Clientbound).len()}"
+    check("{CLIENTBOUND_PLAY_PACKETS} {CLIENTBOUND_CONFIGURATION_PACKETS}", counts, "clientbound packet counts")
+    let team = u32.wrap(ClientboundSetPlayerTeam.id(State.Play))
+    let play = PROTOCOL_STATE_PLAY
+    let config = PROTOCOL_STATE_CONFIGURATION
+    let found: List<(String, i32, i32)> = [
+        ("a team update", sendable(play, team, MAX_PAYLOAD), STATUS_OK),
+        ("a configuration packet", sendable(config, u32.wrap(clientbound_id(State.Configuration, "server_links")), 0), STATUS_OK),
+        ("a body over 1 MiB", sendable(play, team, MAX_PAYLOAD + 1), STATUS_BAD_ARGUMENT),
+        ("an ID past play's", sendable(play, CLIENTBOUND_PLAY_PACKETS, 0), STATUS_BAD_ARGUMENT),
+        ("an ID past configuration's", sendable(config, CLIENTBOUND_CONFIGURATION_PACKETS, 0), STATUS_BAD_ARGUMENT),
+        ("the handshake, which has none", sendable(PROTOCOL_STATE_HANDSHAKE, 0, 0), STATUS_BAD_ARGUMENT),
+        ("login", sendable(PROTOCOL_STATE_LOGIN, 0, 0), STATUS_UNSUPPORTED),
+        ("a bundle delimiter", sendable(play, u32.wrap(clientbound_id(State.Play, "bundle_delimiter")), 0), STATUS_DENIED),
+        ("play's start_configuration", sendable(play, u32.wrap(clientbound_id(State.Play, "start_configuration")), 0), STATUS_DENIED),
+        ("configuration's finish_configuration", sendable(config, u32.wrap(clientbound_id(State.Configuration, "finish_configuration")), 0), STATUS_DENIED),
+    ]
+    for (what, got, want) in found {
+        check("{got}", "{want}", what)
+    }
+
+    let h = hooks(Scripted())
+    var con = ConnHooks()
+    var a = NetActions()
+    check("{a.send(h, play, String("testmod:handshake"), bytes("first"))}", "{STATUS_OK}", "a payload before the packet")
+    check("{a.send_packet(play, team, [1, 2])}", "{STATUS_OK}", "a packet")
+    check("{a.send_packet(config, 0, [3])}", "{STATUS_OK}", "a packet for configuration")
+    _ = h.apply(mut con, 0, play, a)
+    let sent = con.take_outbox()
+    check("{sent.len()} {sent[0].packet} {sent[1].packet} {sent[1].state} {hex(sent[1].payload)}", "2 false true {play} {hex(packet_bytes(team, [1, 2]))}", "the payload, then the packet, in play only")
 }
 
 // The server over real TCP, from here on, as test.configuration drives it.
@@ -832,6 +876,13 @@ fn over_tcp() {
     modded.send(packet(ServerboundCustomPayload { channel: Identifier { namespace: "testmod", path: "handshake" }, payload: bytes("late") }, State.Configuration))
     check(modded.client.next(), "nothing", "payload queued after FinishConfiguration is dropped")
 
+    // A packet the task's call built goes out as built, in order with the call's payloads.
+    var raw = joined(some(hooks(Scripted { raw: true })))
+    opening(mut raw, some(String("testmod:handshake")))
+    check(raw.client.next(), payload(String("testmod:handshake"), String("hello")), "the payload before the packet")
+    check(raw.client.next(), "{clientbound_id(State.Configuration, "server_links")}:00", "the plugin's packet")
+    check(raw.client.next(), payload(String("testmod:handshake"), String("again")), "the payload after it")
+
     // A client without the mod is refused with the plugin's reason; a second packet pipelined
     // after the refusal in the same TCP write is not decoded or answered.
     var vanilla = joined(some(hooks(Scripted())))
@@ -874,6 +925,7 @@ pub fn main() {
     handshakes()
     tasks()
     channels()
+    raw_sends()
     over_tcp()
     println("ok")
 }
