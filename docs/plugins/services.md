@@ -138,7 +138,7 @@ A client sends `{"jsonrpc":"2.0","id":1,"method":"plugin:clock/tick"}` and gets 
 
 A panic, a budget stop or a result that isn't JSON answers -32603 with no `data`. The details go to the log and the crash report, and a panic or a budget stop counts as a fault, as in any call. Plugin methods answer only once the server has started, as vanilla's do. A method goes when its plugin is disabled or unloaded, and a call to it then answers -32601, method not found. A live reload drops the old version's methods and the new version registers its own; when the reload fails, the old version keeps them.
 
-`calcite:plugins` lists each plugin's methods with their descriptions, and a plugin's method calls have a row of their own, `rpc`, in its timings. A recording keeps the requests with the server's other input, so a replay runs each method again.
+`calcite:plugins` lists each plugin's methods with their descriptions. `rpc.discover` doesn't list them, so its document stays vanilla's. A plugin's method calls have a row of their own, `rpc`, in its timings. A recording keeps the requests with the server's other input, so a replay runs each method again.
 
 ## Calls
 

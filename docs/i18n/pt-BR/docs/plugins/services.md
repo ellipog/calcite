@@ -138,7 +138,7 @@ Um cliente envia `{"jsonrpc":"2.0","id":1,"method":"plugin:clock/tick"}` e receb
 
 Um panic, uma parada por orçamento ou um resultado que não é JSON respondem com -32603 sem `data`. Os detalhes vão para o log e para o relatório de falha, e um panic ou uma parada por orçamento contam como falha grave, como em qualquer chamada. Os métodos de plugins só respondem depois que o servidor iniciou, como os do vanilla. Um método some quando o plugin dele é desativado ou descarregado, e uma chamada a ele passa a responder com -32601, método não encontrado. Uma recarga ao vivo remove os métodos da versão antiga e a nova versão registra os seus; se a recarga falhar, a versão antiga fica com eles.
 
-`calcite:plugins` lista os métodos de cada plugin com as descrições deles, e as chamadas aos métodos de um plugin têm uma linha própria, `rpc`, nos tempos dele. Uma gravação guarda as requisições com o resto da entrada do servidor, então uma reprodução executa cada método de novo.
+`calcite:plugins` lista os métodos de cada plugin com as descrições deles. `rpc.discover` não os lista, então o documento continua igual ao do vanilla. As chamadas aos métodos de um plugin têm uma linha própria, `rpc`, nos tempos dele. Uma gravação guarda as requisições com o resto da entrada do servidor, então uma reprodução executa cada método de novo.
 
 ## Chamadas {#calls}
 
