@@ -163,7 +163,7 @@ A plugin requests capabilities in `plugin.toml`. Those granted on request need n
 | `sockets` | 14 | no | Open TCP, UDP and WebSocket connections. |
 | `raw_packets` | 15 | no | Read, change, cancel and send raw packets, and change handshakes. |
 | `auth` | 16 | no | Decide logins as the authentication provider. |
-| `modded_clients` | 17 | no | Register custom payload channels and configuration tasks, send custom payloads, and remap registry IDs per connection. |
+| `modded_clients` | 17 | no | Register custom payload channels and configuration tasks, send custom payloads, remap registry IDs per connection, and register items with no `base`, which only a modded client shows. |
 | `session_op` | 18 | no | Override online players' operator levels until disconnect. Requires an explicit grant, even for trusted plugins. |
 | `management_rpc` | 19 | no | Register methods on the management server's JSON-RPC API, which its clients call with the management secret. |
 
