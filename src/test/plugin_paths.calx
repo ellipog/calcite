@@ -1,0 +1,559 @@
+/// Plugins' path edits in a running server (CAL-2138): a zombie keeps out of a plugin's block typed
+/// as damaging, and a block beside it, natively and on Wasmtime, on 1 and 4 region workers alike,
+/// with paths found ahead or not, and in a replay of its recording; and the path types and every
+/// mob's maluses back as vanilla's, byte for byte, once the plugin is disabled or live reloaded to
+/// a version without its edits. Each scene has a second region of mobs far off, whose turns come
+/// beside those of the first.
+module test.plugin_paths
+
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, ReloadAsked}
+import plugin.notices.{why}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.network.{Network}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy, copy_dir_all, is_dir, make_dir_all, remove_dir_all, rename, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe, which}
+import std.thread.{sleep}
+import test.plugin_mob_ai.{build_paths, faults_of, logs_of, mob_host, mob_server, same_lines, tagged_id}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, one_player, stopped, with_plugin_blocks}
+import test.support.plugin_path_fixtures.{FAULT_TIME, SHORT_GRASS}
+import world.entity_facts.{PATH_DAMAGING, PATH_DAMAGING_IN_NEIGHBOR, PATH_OPEN, PATH_TYPE_COUNT, PATH_WATER}
+
+// The patch of 3 by 3 blocks the scenes put on the zombie's way, from x 6 and z 1, on the ground.
+const PATCH_X: i32 = 6
+const PATCH_Z: i32 = 1
+// Where the zombie starts and where its villager stands, at the patch's middle row.
+const ZOMBIE_AT: str = "2.5 -60 2.5"
+const VILLAGER_X: f64 = 12.5
+const VILLAGER_Z: f64 = 2.5
+// How long a walk runs.
+const WALK_TICKS: i32 = 160
+// How far east of the first the second region's forced area and mobs are.
+const FAR_X: i32 = 1024
+
+// The plugin host of the plugins in `folder` under `plugins`, named `name`, faulting a plugin out
+// after `fault_limit` faults, on Wasmtime with `wasm`, bound to vanilla's registries as a server
+// binds them, with what it said loading them.
+fn host_of(v: Vanilla, dir: String, plugins: String, folder: str, name: String, fault_limit: i32, wasm: bool) -> (PluginHost, List<Notice>) {
+    var host = mob_host(dir, join(plugins, String(folder)), name.copy(), 5000, fault_limit, false, false, wasm)
+    host.bind_registries(v.registries.copy())
+    let notices = host.take_notices()
+    for n in notices {
+        if let Notice.Refused(id, problem) = n { panic("{name}: {id}: {why(problem, Locale.En)}") }
+    }
+    return (host, notices)
+}
+
+// The goo's state, as the paths plugin logged it.
+fn goo_of(notices: List<Notice>) -> u32 {
+    for line in logs_of(notices, "paths") {
+        if line.starts_with("goo ") {
+            let state = u32.parse(line[4..].copy()) else panic("the goo's state: {line}")
+            return state
+        }
+    }
+    panic("the paths plugin logged no goo")
+}
+
+// The forced area of the second region.
+fn force_far(rig: mut Rig) {
+    rig.console("forceload add {FAR_X - 16} -16 {FAR_X + 31} 31")
+}
+
+// The scenes' setting on a server: no mobs spawning, at night, its spawn chunks forced and the
+// second region's.
+fn set_scene(rig: mut Rig) {
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "forceload add -16 -16 31 31"] {
+        rig.console(String(c))
+    }
+    force_far(mut rig)
+    for _ in 0..20 {
+        rig.tick()
+    }
+}
+
+// A server on `v`'s flat world with the plugins of `host`, if any, in the scenes' setting.
+fn rig_of(v: Vanilla, dir: String, name: String, host: own PluginHost?) -> Rig {
+    let net = Net.new()!
+    var server = mob_server(v, Link.live(net), join(dir, "world-{name}"))
+    if let h = host { server.install_plugins(h) }
+    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    set_scene(mut rig)
+    return rig
+}
+
+// What the plugin host said since it was last asked.
+fn heard(rig: mut Rig) -> List<Notice> {
+    if let d = mut rig.server.driver.value { return d.host.take_notices() }
+    return List<Notice>()
+}
+
+// Whether x, z is in the patch, or with `ring`, within a block of it.
+fn in_patch(x: i32, z: i32, ring: bool) -> bool {
+    let m = if ring { 1 } else { 0 }
+    return x >= PATCH_X - m and x <= PATCH_X + 2 + m and z >= PATCH_Z - m and z <= PATCH_Z + 2 + m
+}
+
+// The patch, of the state `state`, set as a test sets blocks.
+fn place_patch(server: mut Network, state: u32) {
+    for x in PATCH_X..(PATCH_X + 3) {
+        for z in PATCH_Z..(PATCH_Z + 3) {
+            assert(server.set_block_pending_for_test(0, x, -60, z, state), "the patch at {x}, {z}")
+        }
+    }
+}
+
+// The second region's villager and zombie, after the first's, as those but `FAR_X` east.
+fn summon_far_pair(rig: mut Rig) {
+    rig.console("summon villager {FAR_X + 12}.5 -60 2.5 \{NoAI:1b,Tags:[\"far_villager\"]\}")
+    rig.console("summon zombie {FAR_X + 2}.5 -60 2.5 \{PersistenceRequired:1b,Tags:[\"far\"]\}")
+}
+
+// The villager the zombie goes for, which stands still, and the zombie, then the second region's.
+// The villager isn't invulnerable, as no mob targets an invulnerable entity, and lives through the
+// few hits of a walk.
+fn summon_pair(rig: mut Rig) {
+    rig.console("summon villager {VILLAGER_X} -60 {VILLAGER_Z} \{NoAI:1b,Tags:[\"villager\"]\}")
+    rig.console("summon zombie {ZOMBIE_AT} \{PersistenceRequired:1b,Tags:[\"zombie\"]\}")
+    summon_far_pair(mut rig)
+}
+
+// That the overworld's last tick had two regions' mobs take their turns together, `when`.
+fn split(server: Network, when: str) {
+    let width = server.mob_turn_width(0)
+    assert(width >= 2, "{when}, no two regions' mobs took their turns together: {width}")
+}
+
+// The trace lines of the overworld's entity `id`.
+fn traced(trace: String, id: i32) -> List<String> {
+    var out = List<String>()
+    for line in trace.split("\n") {
+        let words = line.split_whitespace()
+        if words.len() < 2 or i64.parse(words[0].copy()) == none { continue }
+        if words[1] == "{id}" { out.push(line.copy()) }
+    }
+    return out
+}
+
+// How a zombie's walk went: whether it stood in the patch, whether a node of its path came within
+// a block of it, how near its villager it came, the most regions whose mobs took their turns
+// together in a tick, and its trace lines.
+struct Walk {
+    entered: bool = false
+    noded: bool = false
+    closest: f64 = 1000.0
+    width: usize = 0
+    zombie: List<String> = []
+}
+
+// Notes where the overworld's zombie `id` is and where its path goes in `walk`.
+fn note(server: mut Network, id: i32, walk: mut Walk) {
+    for (p, _, _, _, _) in server.entity_turns(0) {
+        if p.id != id { continue }
+        if in_patch(i32.saturate(p.x.floor()), i32.saturate(p.z.floor()), false) { walk.entered = true }
+        let (dx, dz) = (p.x - VILLAGER_X, p.z - VILLAGER_Z)
+        walk.closest = walk.closest.min((dx * dx + dz * dz).sqrt())
+    }
+    let (_, _, nodes) = server.mob_costs_for_test(0, id)
+    for (x, _, z) in nodes {
+        if in_patch(x, z, true) { walk.noded = true }
+    }
+    walk.width = walk.width.max(server.mob_turn_width(0))
+}
+
+// The zombie walking to its villager past a patch of the paths plugin's goo, on `threads` workers,
+// the plugin on Wasmtime with `wasm`, installed with `installed`, else only its block in the world.
+fn goo_walk(v: Vanilla, dir: String, plugins: String, name: String, installed: bool, wasm: bool, threads: usize) -> Walk {
+    let original = unsafe { workers() }
+    set_workers(threads)
+    let (host, notices) = host_of(v, dir.copy(), plugins, if wasm { "paths-wasm" } else { "paths" }, name.copy(), 1000, wasm)
+    let goo = goo_of(notices)
+    let world = with_plugin_blocks(v, host.bindings.custom.copy())
+    var rig = rig_of(world, dir, name.copy(), if installed { some(host) } else { none })
+    place_patch(mut rig.server, goo)
+    summon_pair(mut rig)
+    let zombie = tagged_id(rig.server, "zombie")
+    var walk = Walk {}
+    for _ in 0..WALK_TICKS {
+        rig.tick()
+        note(mut rig.server, zombie, mut walk)
+    }
+    walk.zombie = traced(rig.server.take_trace(), zombie)
+    let faults = faults_of(heard(mut rig), "paths")
+    stopped(mut rig)
+    set_workers(original)
+    assert(faults.is_empty(), "{name}: the paths plugin faulted: {faults}")
+    assert(walk.width >= 2, "{name}: no two regions' mobs took their turns together")
+    return walk
+}
+
+// The zombie walks through the goo, which is open as a dead bush is, with only the block in the
+// world; with the plugin's edits it goes round it, with a block to spare, and still gets to its
+// villager, the same natively on 1 worker and on 4, and on Wasmtime where it was built.
+fn goo_walks(v: Vanilla, dir: String, plugins: String, wasm: bool) {
+    let plain = goo_walk(v, dir.copy(), plugins.copy(), String("goo-plain"), false, false, 1)
+    assert(plain.entered and plain.noded, "with no edits the zombie went round the goo: stood in it {plain.entered}, a node by it {plain.noded}")
+    let first = goo_walk(v, dir.copy(), plugins.copy(), String("goo-native-1"), true, false, 1)
+    assert(not first.entered and not first.noded, "the zombie stood in the goo {first.entered}, a node within a block of it {first.noded}")
+    assert(first.closest < 2.0, "the zombie came no nearer its villager than {first.closest}")
+    let runs: List<(bool, usize)> = if wasm { [(false, 4usize), (true, 1usize)] } else { [(false, 4usize)] }
+    for (on_wasm, threads) in runs {
+        let other = goo_walk(v, dir.copy(), plugins.copy(), "goo-{if on_wasm { "wasm" } else { "native" }}-{threads}", true, on_wasm, threads)
+        assert(other.entered == first.entered and other.noded == first.noded and other.closest == first.closest, "wasm {on_wasm} on {threads} workers went otherwise")
+        same_lines(first.zombie.copy(), other.zombie, "the zombie, wasm {on_wasm} on {threads} workers")
+    }
+}
+
+// The fingerprints of the overworld's mobs every 10 ticks of `n`, how many searches found ahead
+// they took, and how the zombie `id`'s walk went.
+fn ahead_run(rig: mut Rig, id: i32, n: i32) -> (String, u64, Walk) {
+    var out = String()
+    var taken: u64 = 0
+    var walk = Walk {}
+    for t in 0..n {
+        rig.tick_step()
+        note(mut rig.server, id, mut walk)
+        if t % 10 == 9 {
+            let (lines, took) = rig.server.paths_ahead_for_test(0)
+            for line in lines {
+                out.push_str(line)
+                out.push_str("\n")
+            }
+            taken = took
+        }
+    }
+    return (out, taken, walk)
+}
+
+// Zombies after a player on a pillar they can't reach past a patch of goo, with the paths plugin,
+// with paths found ahead as `ahead` says, on `threads` workers.
+fn ahead_scene(v: Vanilla, dir: String, plugins: String, rsa: RsaKey, label: String, on: bool, threads: usize) -> (String, u64, bool) {
+    let original = unsafe { workers() }
+    set_workers(threads)
+    let name = "path-ahead-{label}"
+    let (host, notices) = host_of(v, dir, plugins, "paths", name.copy(), 1000, false)
+    let goo = goo_of(notices)
+    let world = with_plugin_blocks(v, host.bindings.custom.copy())
+    let (made, at) = one_player(world, rsa, "cal2138-{label}", String("Pathed"), true, some(100))
+    var rig = made
+    rig.server.install_plugins(host)
+    rig.server.paths_ahead = some(on)
+    rig.server.check_mob_terrain(true)
+    for c in ["difficulty normal", "gamerule advance_time false", "time set midnight"] {
+        rig.console(String(c))
+    }
+    force_far(mut rig)
+    for _ in 0..20 {
+        rig.tick()
+    }
+    rig.console("fill {i32.saturate(VILLAGER_X.floor())} -60 2 {i32.saturate(VILLAGER_X.floor())} -58 2 stone")
+    rig.console("tp Pathed {VILLAGER_X} -57 {VILLAGER_Z}")
+    rig.accept_pending(at)
+    place_patch(mut rig.server, goo)
+    rig.console("summon zombie {ZOMBIE_AT} \{PersistenceRequired:1b,Tags:[\"zombie\"]\}")
+    for i in 0..5 {
+        rig.console("summon zombie 0.5 -60 {i * 3 - 6}.5 \{PersistenceRequired:1b\}")
+    }
+    summon_far_pair(mut rig)
+    let zombie = tagged_id(rig.server, "zombie")
+    let (out, taken, walk) = ahead_run(mut rig, zombie, 200)
+    let faults = faults_of(heard(mut rig), "paths")
+    stopped(mut rig)
+    set_workers(original)
+    assert(faults.is_empty(), "{name}: the paths plugin faulted: {faults}")
+    assert(walk.width >= 2, "{name}: no two regions' mobs took their turns together")
+    return (out, taken, walk.entered)
+}
+
+// With the plugin's edits, paths found ahead go just as those found in each mob's turn, on 1 worker
+// and on 4, and the zombie keeps out of the goo either way.
+fn ahead(v: Vanilla, dir: String, plugins: String) {
+    let rsa = RsaKey.generate(1024)
+    let (off, none_taken, off_entered) = ahead_scene(v, dir.copy(), plugins.copy(), rsa, String("off"), false, 1)
+    assert(none_taken == 0 and not off.is_empty() and not off_entered, "with no paths found ahead: {none_taken} taken, stood in the goo {off_entered}")
+    for threads in [1usize, 4usize] {
+        let (on, taken, entered) = ahead_scene(v, dir.copy(), plugins.copy(), rsa, "on-{threads}", true, threads)
+        assert(taken > 0, "on {threads} workers no path found ahead was taken")
+        assert(not entered, "on {threads} workers the zombie stood in the goo")
+        if on != off {
+            panic("paths found ahead on {threads} workers went another way:\n{on}\n----\n{off}")
+        }
+    }
+}
+
+// The host of the paths and tufts plugins together, named `name`, taking the plugins' inputs, and
+// replaying them with `replays`.
+fn pair_host(v: Vanilla, dir: String, plugins: String, name: str, replays: bool) -> PluginHost {
+    var host = mob_host(dir, join(plugins, "path-pair"), String(name), 5000, 1000, true, replays)
+    host.bind_registries(v.registries.copy())
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{name}: {id}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+// The zombie walking to its villager past a patch of short grass, which the tufts plugin types as
+// damaging, with the paths plugin keeping it a block off, recorded; then replayed with the same
+// plugins, which goes the same, to the zombie's every trace line.
+fn replayed(v: Vanilla, dir: String, plugins: String) {
+    let host = pair_host(v, dir.copy(), plugins.copy(), "pair-recorded", false)
+    let world = with_plugin_blocks(v, host.bindings.custom.copy())
+    let net = Net.new()!
+    var server = mob_server(world, Link.record(net), join(dir.copy(), "world-pair-recorded"))
+    server.install_plugins(host)
+    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    set_scene(mut rig)
+    rig.console("fill {PATCH_X} -60 {PATCH_Z} {PATCH_X + 2} -60 {PATCH_Z + 2} minecraft:short_grass")
+    summon_pair(mut rig)
+    let zombie = tagged_id(rig.server, "zombie")
+    var walk = Walk {}
+    for _ in 0..WALK_TICKS {
+        rig.tick()
+        note(mut rig.server, zombie, mut walk)
+    }
+    let recorded = traced(rig.server.take_trace(), zombie)
+    _ = rig.server.take_logs()
+    let log = rig.server.take_log()
+    stopped(mut rig)
+    assert(not walk.entered and not walk.noded and walk.closest < 2.0, "recorded, the zombie stood in the grass {walk.entered}, a node within a block of it {walk.noded}, and came within {walk.closest} of its villager")
+
+    let again = pair_host(v, dir.copy(), plugins, "pair-replayed", true)
+    let replay_world = with_plugin_blocks(v, again.bindings.custom.copy())
+    var replay = mob_server(replay_world, Link.replay(log)!, join(dir, "world-pair-replayed"))
+    replay.install_plugins(again)
+    let report = replay.replay_all()
+    assert(report.same(), "the replay differs: {report.to_string()}")
+    let id = tagged_id(replay, "zombie")
+    assert(id == zombie, "the zombie is {id} replayed, {zombie} recorded")
+    same_lines(recorded, traced(replay.take_trace(), id), String("the zombie replayed"))
+}
+
+// The overworld's mob `id`'s maluses and those its searches read, as bits, so 0.0 and -0.0 differ.
+fn costs_of(server: mut Network, id: i32) -> (List<u32>, List<u32>) {
+    let (own_maluses, costs, _) = server.mob_costs_for_test(0, id)
+    var a = List<u32>()
+    var b = List<u32>()
+    for m in own_maluses { a.push(m.to_bits()) }
+    for m in costs { b.push(m.to_bits()) }
+    return (a, b)
+}
+
+// `costs` with each of `set`'s path types the malus beside it.
+fn costs_with(costs: List<u32>, set: List<(u8, f32)>) -> List<u32> {
+    var out = costs.copy()
+    for (t, m) in set {
+        out[usize(t)] = m.to_bits()
+    }
+    return out
+}
+
+// The path types of `types` with `state` given `t`, in each of the living facts there are.
+fn typed(types: List<(List<u8>, List<u8>)>, state: u32, t: u8) -> List<(List<u8>, List<u8>)> {
+    var out = List<(List<u8>, List<u8>)>()
+    for (all, computations) in types {
+        var changed = all.copy()
+        changed[usize(state)] = t
+        out.push((changed, computations.copy()))
+    }
+    return out
+}
+
+// The paths plugin's edits on a server whose mobs vanilla made, from the next tick: the goo is
+// damaging and the rest of the path types as they were, and the zombies' and skeleton's maluses as
+// their own but for what the plugin pinned, in both regions, which a zombie made after has too.
+// Then a tick's start faults the plugin out, and from the next tick every path type and every mob's
+// maluses are as they were before the plugin came, byte for byte.
+fn disabled(v: Vanilla, dir: String, plugins: String) {
+    let (host, notices) = host_of(v, dir.copy(), plugins, "paths", String("path-disabled"), 1, false)
+    let goo = goo_of(notices)
+    let table = host.path_table()
+    assert(table.blocks == [(goo, PATH_DAMAGING)] and table.maluses.len() == 2, "the paths plugin's table: {table.blocks}, {table.maluses.len()} types")
+    let world = with_plugin_blocks(v, host.bindings.custom.copy())
+    var rig = rig_of(world, dir, String("path-disabled"), none)
+    rig.console(String(#"summon zombie 2.5 -60 2.5 {PersistenceRequired:1b,Tags:["zombie"]}"#))
+    rig.console(String(#"summon skeleton -3.5 -60 6.5 {PersistenceRequired:1b,Tags:["skeleton"]}"#))
+    rig.console("summon zombie {FAR_X + 2}.5 -60 2.5 \{PersistenceRequired:1b,Tags:[\"far\"]\}")
+    for _ in 0..3 {
+        rig.tick()
+    }
+    split(rig.server, "with no plugin")
+    let (zombie, skeleton, far) = (tagged_id(rig.server, "zombie"), tagged_id(rig.server, "skeleton"), tagged_id(rig.server, "far"))
+    let plain = rig.server.path_types_for_test()
+    assert(not plain.is_empty() and plain[0].0[usize(goo)] == PATH_OPEN, "the goo's path type with no plugin")
+    let (zombie_own, zombie_costs) = costs_of(mut rig.server, zombie)
+    let (skeleton_own, skeleton_costs) = costs_of(mut rig.server, skeleton)
+    let (far_own, far_costs) = costs_of(mut rig.server, far)
+    assert(zombie_own == zombie_costs and skeleton_own == skeleton_costs and far_own == far_costs and zombie_own.len() == PATH_TYPE_COUNT, "maluses pinned with no plugin")
+
+    rig.server.install_plugins(host)
+    rig.tick()
+    split(rig.server, "with the plugin's edits")
+    assert(rig.server.path_types_for_test() == typed(plain.copy(), goo, PATH_DAMAGING), "the path types with the plugin's edits")
+    let zombie_pinned = costs_with(zombie_costs.copy(), [(PATH_DAMAGING_IN_NEIGHBOR, -1.0f32)])
+    let skeleton_pinned = costs_with(skeleton_costs.copy(), [(PATH_WATER, -1.0f32)])
+    let far_pinned = costs_with(far_costs.copy(), [(PATH_DAMAGING_IN_NEIGHBOR, -1.0f32)])
+    assert(costs_of(mut rig.server, zombie) == (zombie_own.copy(), zombie_pinned.copy()), "the zombie's maluses with the plugin's edits")
+    assert(costs_of(mut rig.server, skeleton) == (skeleton_own.copy(), skeleton_pinned), "the skeleton's maluses with the plugin's edits")
+    assert(costs_of(mut rig.server, far) == (far_own.copy(), far_pinned), "the far zombie's maluses with the plugin's edits")
+    rig.console(String(#"summon zombie 2.5 -60 8.5 {PersistenceRequired:1b,Tags:["late"]}"#))
+    rig.tick()
+    let late = tagged_id(rig.server, "late")
+    assert(costs_of(mut rig.server, late) == (zombie_own.copy(), zombie_pinned), "a zombie made with the plugin's edits in place")
+
+    _ = heard(mut rig)
+    rig.server.set_game_time_for_test(0, FAULT_TIME)
+    rig.tick()
+    var disabled_now = false
+    let faults = heard(mut rig)
+    for n in faults {
+        if let Notice.Faulted(f) = n {
+            if f.plugin == "paths" and f.disabled { disabled_now = true }
+        }
+    }
+    assert(disabled_now and faults_of(faults, "paths").len() == 1, "the tick's start that faulted the plugin out: {faults_of(faults, "paths")}")
+    for _ in 0..2 {
+        rig.tick()
+    }
+    split(rig.server, "after the plugin was disabled")
+    assert(rig.server.path_types_for_test() == plain, "the path types after the plugin was disabled")
+    for (what, id, own_maluses, costs) in [("zombie", zombie, zombie_own.copy(), zombie_costs.copy()), ("skeleton", skeleton, skeleton_own, skeleton_costs), ("late zombie", late, zombie_own, zombie_costs), ("far zombie", far, far_own, far_costs)] {
+        assert(costs_of(mut rig.server, id) == (own_maluses.copy(), costs.copy()), "the {what}'s maluses after the plugin was disabled")
+    }
+    stopped(mut rig)
+}
+
+// The plugin `id`'s files in the host folder `folder` replaced by those in `from`, the library kept
+// aside under another name, as one mapped can't be written over.
+fn put_plugin(id: str, from: String, folder: String, n: mut u32) {
+    let library = join(folder.copy(), "{id}.{native_ext()}")
+    n += 1
+    rename(library.copy(), "{library}.old{n}")!
+    copy(join(from.copy(), "{id}.{native_ext()}"), library)!
+    copy(join(from, "{id}.toml"), join(folder, "{id}.toml"))!
+}
+
+// The tufts plugin live reloaded, what its new version logged loading being `said`.
+fn reload_tufts(rig: mut Rig, said: str) {
+    _ = heard(mut rig)
+    var asked = false
+    if let d = mut rig.server.driver.value {
+        if let ReloadAsked.Readying(_) = d.host.ask_reload(some([String("tufts")]), false) { asked = true }
+    }
+    assert(asked, "the reload wasn't asked")
+    var notices = List<Notice>()
+    var done = false
+    var waits = 0
+    while not done and waits < 1000 {
+        rig.tick()
+        let got = heard(mut rig)
+        for n in got {
+            if let Notice.Reloaded(id, _, _, _, _) = n {
+                if id == "tufts" { done = true }
+            }
+            if let Notice.NotReloaded(id, _, problem) = n { panic("{id} wasn't reloaded: {why(problem, Locale.En)}") }
+        }
+        notices.extend(got)
+        unsafe { sleep(10000000) }
+        waits += 1
+    }
+    assert(done, "the tufts plugin wasn't reloaded in {waits} waits")
+    same_lines(logs_of(notices, "tufts"), [String(said)], "the tufts plugin's new version loading")
+}
+
+// The tufts plugin's edits, which type short grass as damaging and pin the husk's water malus, on a
+// server whose husks vanilla made, one in each region; then the plugin live reloaded to a version
+// with no edits, after which every path type and the husks' maluses are as they were before it
+// came, byte for byte; and reloaded to the version with them again, after which they're as they
+// were with it.
+fn reloaded(v: Vanilla, dir: String, plugins: String) {
+    var rig = rig_of(v, dir.copy(), String("path-reload"), none)
+    rig.console(String(#"summon husk 2.5 -60 2.5 {PersistenceRequired:1b,Tags:["husk"]}"#))
+    rig.console("summon husk {FAR_X + 2}.5 -60 2.5 \{PersistenceRequired:1b,Tags:[\"far\"]\}")
+    rig.console(String("setblock 0 -60 -4 minecraft:short_grass"))
+    for _ in 0..3 {
+        rig.tick()
+    }
+    split(rig.server, "with no plugin")
+    let grass = rig.server.block_state_for_test(0, 0, -60, -4)
+    assert(grass == SHORT_GRASS, "short grass is {grass}, not the tufts plugin's {SHORT_GRASS}")
+    let (husk, far) = (tagged_id(rig.server, "husk"), tagged_id(rig.server, "far"))
+    let plain = rig.server.path_types_for_test()
+    let plain_husk = costs_of(mut rig.server, husk)
+    let plain_far = costs_of(mut rig.server, far)
+    let (host, notices) = host_of(v, dir.copy(), plugins.copy(), "tufts", String("path-reload"), 1000, false)
+    same_lines(logs_of(notices, "tufts"), [String("edits true")], String("the tufts plugin loading"))
+    rig.server.install_plugins(host)
+    rig.tick()
+    split(rig.server, "with the tufts plugin's edits")
+    let edited = rig.server.path_types_for_test()
+    assert(edited == typed(plain.copy(), SHORT_GRASS, PATH_DAMAGING), "the path types with the tufts plugin's edits")
+    let edited_husk = costs_of(mut rig.server, husk)
+    assert(edited_husk == (plain_husk.0.copy(), costs_with(plain_husk.1.copy(), [(PATH_WATER, -1.0f32)])), "the husk's maluses with the tufts plugin's edits")
+    let edited_far = costs_of(mut rig.server, far)
+    assert(edited_far == (plain_far.0.copy(), costs_with(plain_far.1.copy(), [(PATH_WATER, -1.0f32)])), "the far husk's maluses with the tufts plugin's edits")
+    let version = rig.server.driver.value!.host.path_version
+
+    let folder = join(dir, "plugins-path-reload")
+    var n = 0u32
+    put_plugin("tufts", join(plugins.copy(), "tufts-bare"), folder.copy(), mut n)
+    reload_tufts(mut rig, "edits false")
+    assert(rig.server.driver.value!.host.path_version > version, "the path edits' version stayed {version}")
+    for _ in 0..2 {
+        rig.tick()
+    }
+    split(rig.server, "after a reload to no edits")
+    assert(rig.server.path_types_for_test() == plain, "the path types after a reload to no edits")
+    assert(costs_of(mut rig.server, husk) == plain_husk, "the husk's maluses after a reload to no edits")
+    assert(costs_of(mut rig.server, far) == plain_far, "the far husk's maluses after a reload to no edits")
+
+    put_plugin("tufts", join(plugins, "tufts"), folder, mut n)
+    reload_tufts(mut rig, "edits true")
+    for _ in 0..2 {
+        rig.tick()
+    }
+    split(rig.server, "after a reload back to the edits")
+    assert(rig.server.path_types_for_test() == edited, "the path types after a reload back to the edits")
+    assert(costs_of(mut rig.server, husk) == edited_husk, "the husk's maluses after a reload back to the edits")
+    assert(costs_of(mut rig.server, far) == edited_far, "the far husk's maluses after a reload back to the edits")
+    stopped(mut rig)
+}
+
+fn exercise(root: String) {
+    let v = load_vanilla_data()
+    let dir = join(root.copy(), "run")
+    make_dir_all(dir.copy())!
+    let plugins = join(root, "plugins")
+    goo_walks(v, dir.copy(), plugins.copy(), is_dir(join(plugins.copy(), "paths-wasm")))
+    disabled(v, dir.copy(), plugins.copy())
+    reloaded(v, dir.copy(), plugins.copy())
+    replayed(v, dir.copy(), plugins.copy())
+    ahead(v, dir, plugins)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_PATHS_DIR") {
+        exercise(dir)
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    if let root = variable("CALCITE_MOB_AI_FIXTURES") {
+        copy_dir_all(root, plugins.copy())!
+    } else {
+        let calx = variable("CALX") ?? which("calx") else panic("the path fixtures need calx")
+        copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+        build_paths(dir.copy(), calx, plugins.copy())
+    }
+    if not is_dir(join(plugins.copy(), "paths-wasm")) { println("no wasm-ld, skipped the paths plugin on Wasmtime") }
+    // The child releases the mapped libraries before the parent removes the fixtures.
+    let child = Command.new(current_exe()).arg("plugin_paths").env("CALCITE_PATHS_DIR", dir.copy()).output()!
+    assert(child.status.success(), "{child.text()}{child.error_text()}")
+    remove_dir_all(dir)!
+    println("ok")
+}
