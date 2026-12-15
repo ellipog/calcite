@@ -57,7 +57,7 @@ Cada plugin mantém uma linha por handler (`on_load`, `command`, `task`, cada ev
 - Uma [recarga ao vivo](../plugins/reloading.md) mantém as linhas de um plugin, então o tempo dele conta nas duas versões, e `on_reload` tem uma linha própria.
 - A barra do console mostra quantos plugins estão ativos e o tempo deles por tick.
 - Com `enable-query`, a consulta completa lista os plugins ativos e suas versões, como o Bukkit faz. `query-plugins=false` no `calcite.properties` não lista nenhum, como o vanilla.
-- O servidor de gerenciamento responde a `calcite:plugins` com as linhas de cada plugin em JSON, incluindo as etapas em threads de trabalho. `rpc.discover` não o lista, então o documento continua igual ao do vanilla.
+- O servidor de gerenciamento responde a `calcite:plugins` com as linhas de cada plugin em JSON, incluindo as etapas em threads de trabalho e os métodos RPC de gerenciamento que ele registrou. `rpc.discover` não o lista, então o documento continua igual ao do vanilla.
 
 ## Avisos de sobrecarga {#overload-warnings}
 

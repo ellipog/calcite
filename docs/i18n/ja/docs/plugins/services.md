@@ -1,6 +1,6 @@
 ---
 title: サービス
-description: あるプラグインが名前とバージョンを付けてエクスポートし、ほかのプラグインが呼び出す関数。
+description: あるプラグインが名前とバージョンを付けてエクスポートし、ほかのプラグインが呼び出す関数と、管理サーバーに追加するメソッド。
 ---
 
 # サービス
@@ -102,6 +102,44 @@ pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
 
 記録には各呼び出しについて時計が決めたことが残り、再生では自身のタイミングに関係なく、各呼び出しが同じように決まります。再生されるサービスは自身の時計ではなく記録された燃料で動き、呼び出し元にはその時間のうち記録で課された分までしか課されません。
 
+## 管理 RPC メソッド {#management-rpc-methods}
+
+プラグインは、管理サーバーの JSON-RPC API にメソッドを追加することもできます。管理サーバーのクライアントは、管理用シークレットを使ってそれを呼び出します。各メソッドにはプラグインの ID の下で `plugin:<id>/<name>` という名前が付くので、ほかのプラグインやバニラの名前を奪うことはありません。登録には `management_rpc` 機能と権限が必要です。この権限は要求しても付与されません：運用者が `trusted-plugins` でプラグインを信頼するか、`plugins/capabilities.toml` で付与します：
+
+```toml
+[plugins.clock]
+grant = ["management_rpc"]
+```
+
+`@rpc_method(name, description:)` は `fn(ctx: GlobalCtx, params: String) -> String` に付けます。この関数は `String` か `AbiError` で失敗してもかまいません。プラグインの読み込み時にメソッドを登録し、呼び出しのたびに、サーバースレッドのグローバルスコープで、プラグインのティック予算で関数を実行します。`params` はリクエストの `params` の JSON テキストで、ないときは空です。関数が返したものが JSON テキストの結果で、空なら `null` になります。`String` で失敗するとエラー -32603 を返し、そのテキストを文字の境目で最大 1 KiB に切り詰めてエラーの `data` にします。`AbiError` で失敗すると、同じエラーを `data` なしで返します。どちらも障害には数えられないので、クライアントが不正なリクエストを送ってもプラグインが無効になることはありません。
+
+この時計は `plugin:clock/tick` にサーバーのティックで答えます：
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{plugin, rpc_method}
+
+@plugin(id: "clock", name: "Clock", version: "1.0.0")
+pub struct Clock {
+    tick: Tick
+}
+
+@rpc_method("tick", description: "The server's tick")
+pub fn tick(ctx: GlobalCtx, params: String) -> String ! String {
+    if not params.is_empty() and params != "[]" { fail String("tick takes no params") }
+    return match ctx.server_tick() {
+        ok(t) => "{t}",
+        err(e) => fail "server_tick failed: {e.name()}",
+    }
+}
+```
+
+クライアントが `{"jsonrpc":"2.0","id":1,"method":"plugin:clock/tick"}` を送ると、`{"jsonrpc":"2.0","id":1,"result":1234}` が返ります。
+
+panic、予算による停止、JSON でない結果には、-32603 を `data` なしで返します。詳細はログとクラッシュレポートに残り、panic と予算による停止は、どの呼び出しでもそうであるように障害に数えられます。プラグインのメソッドは、バニラのメソッドと同じく、サーバーが起動してからしか答えません。メソッドはプラグインが無効になるかアンロードされるとなくなり、その後の呼び出しには -32601（メソッドが見つからない）が返ります。ライブリロードは古いバージョンのメソッドを外し、新しいバージョンが自分のメソッドを登録します。リロードに失敗したときは、古いバージョンがメソッドを持ち続けます。
+
+`calcite:plugins` は各プラグインのメソッドを説明とともに一覧にし、プラグインのメソッド呼び出しには、そのタイミングに専用の行 `rpc` があります。記録はリクエストをサーバーへのほかの入力と一緒に残すので、再生では各メソッドがもう一度実行されます。
+
 ## 呼び出し {#calls}
 
 | 呼び出し | 動作 | 失敗するステータス |
@@ -109,6 +147,7 @@ pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
 | `service_export(name, version)` | サービスをエクスポートし、そのハンドルを返します。グローバルインスタンスで、プラグインの読み込み中。 | 名前やバージョンが無効なら `bad_argument`、プラグインがその名前をすでにエクスポートしていれば `conflict`。 |
 | `service_lookup(plugin, name, version)` | バージョンが `^1.2` などの要件を満たす、ほかのプラグインのサービスを検索し、そのハンドルを返します。リージョン、グローバルインスタンス、ネットワークスレッド。 | プラグインが読み込まれていないかそのサービスをエクスポートしていなければ `not_found`、ID、名前、要件の形式が誤っていれば `bad_argument`。 |
 | `service_call(service, function, input)` | サービスの関数をインデックスで、呼び出し元のスコープで呼び出し、その結果を返します。`input` と結果の内容はサービスが定めます。リージョン、グローバルインスタンス、ネットワークスレッド。 | 下のステータス。 |
+| `rpc_register(name, description)` | 管理 RPC メソッド `plugin:<id>/<name>` を登録し、そのハンドルを返します。グローバルインスタンスで、プラグインの読み込み中。 | 名前が `a-z`、`0-9`、`_`、`-`、`.`、`/` からなる 1 から 64 文字でない、`/` で始まるか終わる、または説明が 256 バイトを超えるなら `bad_argument`、プラグインがその名前をすでに登録していれば `conflict`、`management_rpc` がなければ `missing_capability`。 |
 
 `service_call` が失敗するステータス：
 
@@ -121,4 +160,4 @@ pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
 | `bad_argument` | `input` が 1 MiB を超えている。 |
 | サービス自身のステータス | サービスが負のステータスで失敗し、呼び出し元はそれをそのまま受け取る。サービスが行ったことは何も残りません。 |
 
-リファレンス（英語）：[サービス](../../../../../docs/plugins/api/service.md)。
+リファレンス（英語）：[サービス](../../../../../docs/plugins/api/service.md)、[rpc](../../../../../docs/plugins/api/rpc.md)。

@@ -57,7 +57,7 @@ Cada plugin guarda una fila por handler (`on_load`, `command`, `task`, cada even
 - Una [recarga en vivo](../plugins/reloading.md) conserva las filas de un plugin, así que su tiempo cuenta en ambas versiones, y `on_reload` tiene su propia fila.
 - La barra de la consola muestra cuántos plugins están activos y su tiempo por tick.
 - Con `enable-query`, la consulta completa incluye los plugins activos y sus versiones, como hace Bukkit. `query-plugins=false` en `calcite.properties` no incluye ninguno, igual que vanilla.
-- El servidor de gestión responde a `calcite:plugins` con las filas de cada plugin en JSON, etapas en hilos de trabajo incluidas. `rpc.discover` no lo lista, así que su documento sigue siendo el de vanilla.
+- El servidor de gestión responde a `calcite:plugins` con las filas de cada plugin en JSON, etapas en hilos de trabajo y métodos RPC de gestión que registró incluidos. `rpc.discover` no lo lista, así que su documento sigue siendo el de vanilla.
 
 ## Avisos de sobrecarga {#overload-warnings}
 

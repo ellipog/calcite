@@ -61,7 +61,7 @@ Each plugin keeps a row per handler (`on_load`, `command`, `task`, each event, a
 - A [live reload](../plugins/reloading.md) keeps a plugin's rows, so its time counts across both versions, and `on_reload` has a row of its own.
 - The console bar shows how many plugins are enabled and their time per tick.
 - With `enable-query`, the full query lists the plugins enabled and their versions, as Bukkit's does. `query-plugins=false` in `calcite.properties` lists none, as vanilla's does.
-- The management server answers `calcite:plugins` with each plugin's rows, worker stages included, as JSON. `rpc.discover` doesn't list it, so its document stays vanilla's.
+- The management server answers `calcite:plugins` with each plugin's rows, worker stages included, and the management RPC methods it registered, as JSON. `rpc.discover` doesn't list it, so its document stays vanilla's.
 
 ## Replay profiling and A/B diffs
 
