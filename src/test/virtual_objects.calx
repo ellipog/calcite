@@ -1,0 +1,604 @@
+/// Checks the plugins' packet-only objects (CAL-2074) without a server: an object's handle and
+/// back, a fake block spec read and refused as the API says, a call's staged changes seen by
+/// later calls and kept in order as ops, the reload, quit and hot restart hooks, and one
+/// connection's fake blocks laid over block updates, section updates, block entities and a chunk's
+/// packet, the newest object showing where two share a position, and every other packet as it was.
+module test.virtual_objects
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag as WireTag}
+import plugin.abi_v1.{AbiHandle, HANDLE_ENTITY, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_HOLOGRAM}
+import plugin.virtual.{Draft, FakeBlock, Live, MAX_BLOCKS, MAX_OBJECTS, MAX_SEEN, MAX_STAGED, MAX_STAGED_BLOCKS, Spec, Staged, VirtualOp, VirtualTable, object_handle, object_id, read_spec}
+import protocol.play.{BlockEntityInfo, ChunkData, ClientboundAddTransientBlock, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundLevelChunkWithLight, ClientboundSectionBlocksUpdate, ClientboundSetTime, Heightmap, LightData, LightLayer}
+import protocol.state.{State}
+import protocol.wire.{DecodeError, Reader}
+import server.fake_blocks.{FakeSpot, FakeView, overlaid}
+import std.nbt.{encode_any, parse_snbt}
+import std.palette.{BitStorage}
+import test.support.hostile.{packet}
+import world.biome_palette.{BIOME_ENTRIES}
+import world.block_flags.{AIR, FLUID}
+import world.chunk.{BlockStates, Section}
+import world.pos.{BlockPos}
+
+const MIN_Y: i32 = -64
+const SECTIONS: i32 = 24
+const STONE: u32 = 1
+
+fn check(okay: bool, why: String) {
+    if not okay {
+        panic(why)
+    }
+}
+
+fn spec_bytes(snbt: String) -> List<u8> {
+    let tag = match parse_snbt(snbt.copy()) {
+        ok(t) => t,
+        err(e) => panic("the SNBT {snbt} doesn't parse: {e}"),
+    }
+    var out = List<u8>()
+    encode_any(tag, mut out)
+    return out
+}
+
+fn status(kind: u32, bytes: List<u8>, states: u32) -> i32 {
+    return match read_spec(kind, bytes, states, none) {
+        ok(_) => 0,
+        err(s) => s,
+    }
+}
+
+fn spec(world: str, blocks: List<FakeBlock>) -> Spec {
+    return Spec { world: String(world), blocks: blocks.copy() }
+}
+
+fn block(x: i32, y: i32, z: i32, state: u32) -> FakeBlock {
+    return FakeBlock { x: x, y: y, z: z, state: state }
+}
+
+fn handles() {
+    for id in [1u64, 7u64, 0xFFFFFFFFu64, 0x100000005u64] {
+        check(object_id(object_handle(id)) == some(id), "an object's handle doesn't name it")
+    }
+    check(object_id(AbiHandle.make(HANDLE_ENTITY, 1, 1)) == none, "an entity's handle names an object")
+    check(object_id(AbiHandle.make(object_handle(1).kind(), 1, 0)) == none, "a handle of generation 0 names an object")
+}
+
+fn specs() {
+    let states: u32 = 100
+    let good = spec_bytes("\{world:\"overworld\",blocks:[\{pos:[I;1,-64,3],state:1\},\{pos:[I;-30000000,2031,29999999],state:99\}]\}")
+    let s = read_spec(VIRTUAL_KIND_FAKE_BLOCK, good, states, none)!
+    check(s.world == "minecraft:overworld", "a world with no namespace isn't minecraft's")
+    check(s.blocks.len() == 2 and s.blocks[0] == block(1, -64, 3, 1) and s.blocks[1] == block(-30000000, 2031, 29999999, 99), "a spec's blocks read wrong")
+    check(read_spec(VIRTUAL_KIND_FAKE_BLOCK, spec_bytes("\{world:\"calcite:arena\",blocks:[]\}"), states, none)!.world == "calcite:arena", "a namespaced world changed")
+    check(status(VIRTUAL_KIND_HOLOGRAM, good, states) == STATUS_UNSUPPORTED, "an unbuilt kind isn't unsupported")
+    check(status(VIRTUAL_KIND_FAKE_BLOCK, [1, 2, 3], states) == STATUS_BAD_LAYOUT, "bytes that aren't NBT aren't a bad layout")
+    var trailing = good.copy()
+    trailing.push(0)
+    check(status(VIRTUAL_KIND_FAKE_BLOCK, trailing, states) == STATUS_BAD_LAYOUT, "trailing bytes aren't a bad layout")
+    let refused = [
+        "[I;1,2,3]",
+        "\{world:\"overworld\",blocks:[],extra:1b\}",
+        "\{blocks:[]\}",
+        "\{world:\"Over World\",blocks:[]\}",
+        "\{world:\"a:b:c\",blocks:[]\}",
+        "\{world:\":b\",blocks:[]\}",
+        "\{world:1,blocks:[]\}",
+        "\{world:\"overworld\",blocks:\{\}\}",
+        "\{world:\"overworld\",blocks:[\{pos:[I;1,2],state:1\}]\}",
+        "\{world:\"overworld\",blocks:[\{pos:[I;1,2,3],state:100\}]\}",
+        "\{world:\"overworld\",blocks:[\{pos:[I;1,2,3],state:-1\}]\}",
+        "\{world:\"overworld\",blocks:[\{pos:[I;1,2,3],state:1b\}]\}",
+        "\{world:\"overworld\",blocks:[\{pos:[I;1,2,3],state:1,nbt:\{\}\}]\}",
+        "\{world:\"overworld\",blocks:[\{pos:[I;1,2,3],state:1\},\{pos:[I;1,2,3],state:2\}]\}",
+        "\{world:\"overworld\",blocks:[\{pos:[I;30000000,2,3],state:1\}]\}",
+        "\{world:\"overworld\",blocks:[\{pos:[I;1,2032,3],state:1\}]\}",
+        "\{world:\"overworld\",blocks:[\{pos:[I;1,-2033,3],state:1\}]\}",
+    ]
+    for text in refused {
+        check(status(VIRTUAL_KIND_FAKE_BLOCK, spec_bytes(text), states) == STATUS_BAD_ARGUMENT, "{text} isn't a bad argument")
+    }
+    var many = String("\{world:\"overworld\",blocks:[")
+    for i in 0..MAX_BLOCKS + 1 {
+        if i != 0 { many.push_str(",") }
+        many.push_str("\{pos:[I;{i},0,0],state:1\}")
+    }
+    many.push_str("]\}")
+    check(status(VIRTUAL_KIND_FAKE_BLOCK, spec_bytes(many), states) == STATUS_BAD_ARGUMENT, "more blocks than an object holds aren't refused")
+    // An update keeps what it doesn't give.
+    let moved = read_spec(VIRTUAL_KIND_FAKE_BLOCK, spec_bytes("\{blocks:[\{pos:[I;5,6,7],state:2\}]\}"), states, some(s.copy()))!
+    check(moved.world == "minecraft:overworld" and moved.blocks == [block(5, 6, 7, 2)], "an update giving blocks lost the world")
+    let elsewhere = read_spec(VIRTUAL_KIND_FAKE_BLOCK, spec_bytes("\{world:\"the_nether\"\}"), states, some(s.copy()))!
+    check(elsewhere.world == "minecraft:the_nether" and elsewhere.blocks == s.blocks, "an update giving a world lost the blocks")
+}
+
+fn table_ops() {
+    let steve = Uuid.new(1, 1)
+    let alex = Uuid.new(2, 2)
+    var t = VirtualTable {}
+    check(t.is_empty(), "a new table isn't empty")
+    let one = spec("minecraft:overworld", [block(0, 0, 0, STONE), block(1, 0, 0, STONE)])
+    // A call's later steps see its earlier ones.
+    var staged = Draft {}
+    let a = t.stage_create("p", mut staged, VIRTUAL_KIND_FAKE_BLOCK, one.copy())!
+    t.stage_show("p", mut staged, a, steve, true)!
+    check(a == 1, "IDs don't start at 1")
+    check(t.viewers("p", staged, a)! == [steve] and t.before_update("p", staged, a)!.1 == one, "a staged show isn't seen by the same call")
+    check(t.seen_by(staged, steve) == 2, "a staged show's blocks aren't counted")
+    check(failure(t, "p", a) == STATUS_STALE_HANDLE, "a staged create was kept before its call ended")
+    t.commit("p", staged)
+    let ops = t.take_ops()
+    check(ops.len() == 1, "a create and a show didn't make one op")
+    match ops[0] {
+        VirtualOp.Show(id, who, s) => check(id == a and who == steve and s == one, "the show op is wrong"),
+        _ => panic("the first op isn't a show"),
+    }
+    let b = t.allocate()
+    check(t.take_ops().is_empty(), "ops were taken twice")
+    // Handles that aren't the caller's.
+    check(failure(t, "p", 0) == STATUS_BAD_HANDLE, "ID 0 isn't a bad handle")
+    check(failure(t, "p", 99) == STATUS_BAD_HANDLE, "an ID never given isn't a bad handle")
+    check(failure(t, "q", a) == STATUS_BAD_HANDLE, "another plugin's object isn't a bad handle")
+    check(failure(t, "p", b) == STATUS_STALE_HANDLE, "an ID given but never kept isn't stale")
+    // Showing twice changes nothing.
+    t.commit("p", Draft.of([Staged.Show(a, steve)]))
+    check(t.take_ops().is_empty(), "a second show made an op")
+    check(t.seen_by(Draft {}, steve) == 2, "a second show counted twice")
+    // An update goes to every viewer, a hide to one.
+    t.commit("p", Draft.of([Staged.Show(a, alex)]))
+    _ = t.take_ops()
+    let three = spec("minecraft:overworld", [block(0, 0, 0, STONE), block(0, 1, 0, STONE), block(0, 2, 0, STONE)])
+    t.commit("p", Draft.of([Staged.Update(a, three.copy()), Staged.Hide(a, steve)]))
+    let changed = t.take_ops()
+    check(changed.len() == 2, "an update and a hide didn't make two ops")
+    match changed[0] {
+        VirtualOp.Change(id, s, viewers) => check(id == a and s == three and viewers == [steve, alex], "the change op is wrong"),
+        _ => panic("an update made no change op"),
+    }
+    match changed[1] {
+        VirtualOp.Hide(id, who) => check(id == a and who == steve, "the hide op is wrong"),
+        _ => panic("a hide made no hide op"),
+    }
+    check(t.seen_by(Draft {}, steve) == 0 and t.seen_by(Draft {}, alex) == 3, "what each player sees isn't counted")
+    // A failed call's changes are never committed: staging alone keeps nothing.
+    var ending = Draft {}
+    t.stage_destroy("p", mut ending, a)!
+    check(match t.viewers("p", ending, a) { ok(_) => false, err(s) => s == STATUS_STALE_HANDLE }, "a staged destroy isn't seen by the same call")
+    check(failure(t, "p", a) != STATUS_STALE_HANDLE, "staging a destroy destroyed it")
+    // A destroy goes to its viewers and leaves the handle stale.
+    t.commit("p", Draft.of([Staged.Destroy(a)]))
+    let gone = t.take_ops()
+    match gone[0] {
+        VirtualOp.Gone(id, viewers) => check(id == a and viewers == [alex], "the gone op is wrong"),
+        _ => panic("a destroy made no gone op"),
+    }
+    check(failure(t, "p", a) == STATUS_STALE_HANDLE, "a destroyed object's handle isn't stale")
+    check(t.seen_by(Draft {}, alex) == 0, "a destroyed object's blocks are still counted")
+    check(t.is_empty(), "a table whose objects are gone isn't empty")
+}
+
+// A fake block object of `n` blocks in a row at height `y`.
+fn row(n: usize, y: i32) -> Spec {
+    var blocks = List<FakeBlock>()
+    for i in 0..n { blocks.push(block(i32.wrap(i), y, 0, STONE)) }
+    return spec("minecraft:overworld", blocks)
+}
+
+fn limits() {
+    let steve = Uuid.new(1, 1)
+    // A call stages so many changes and no more.
+    var t = VirtualTable {}
+    var d = Draft {}
+    let a = t.stage_create("p", mut d, VIRTUAL_KIND_FAKE_BLOCK, row(1, 0))!
+    for i in 1..MAX_STAGED { t.stage_show("p", mut d, a, steve, i % 2 == 1)! }
+    check(match t.stage_show("p", mut d, a, steve, false) { ok => false, err(s) => s == STATUS_DENIED }, "a change past a call's limit was staged")
+    // And specs of so many blocks in all.
+    var big = VirtualTable {}
+    var e = Draft {}
+    for _ in 0..MAX_STAGED_BLOCKS / MAX_BLOCKS { _ = big.stage_create("p", mut e, VIRTUAL_KIND_FAKE_BLOCK, row(MAX_BLOCKS, 0))! }
+    check(match big.stage_create("p", mut e, VIRTUAL_KIND_FAKE_BLOCK, row(1, 0)) { ok(_) => false, err(s) => s == STATUS_DENIED }, "blocks past a call's limit were staged")
+    // Showing and hiding count the blocks they send against it too.
+    var flicker = VirtualTable {}
+    var fl = Draft {}
+    let lamp = flicker.stage_create("p", mut fl, VIRTUAL_KIND_FAKE_BLOCK, row(MAX_BLOCKS, 0))!
+    var flips: usize = 0
+    while flips < MAX_STAGED {
+        if let err(s) = flicker.stage_show("p", mut fl, lamp, steve, flips % 2 == 0) {
+            check(s == STATUS_DENIED, "a show failed with {s}")
+            break
+        }
+        flips += 1
+    }
+    check(flips == MAX_STAGED_BLOCKS / MAX_BLOCKS - 1, "showing and hiding a big object {flips} times wasn't bounded by its blocks")
+    // A call's first change goes through whatever it costs, so a big object shown to more players
+    // than the limit allows a change for can still be changed and destroyed.
+    var crowd = VirtualTable {}
+    let sign = crowd.allocate()
+    var shows: List<Staged> = [Staged.Create(sign, VIRTUAL_KIND_FAKE_BLOCK, row(MAX_BLOCKS, 0))]
+    for i in 0..300i64 { shows.push(Staged.Show(sign, Uuid.new(7, i))) }
+    crowd.commit("p", Draft.of(shows))
+    var change = Draft {}
+    crowd.stage_update(mut change, sign, row(MAX_BLOCKS, 1))!
+    check(match crowd.stage_destroy("p", mut change, sign) { ok => false, err(s) => s == STATUS_DENIED }, "a second change past a call's limit was staged")
+    var end = Draft {}
+    crowd.stage_destroy("p", mut end, sign)!
+    // Many objects at one position: changing the oldest costs what it holds.
+    var deep = FakeView {}
+    for id in 1..u64(MAX_OBJECTS) + 1 { _ = deep.set(id, some(0), [block(0, 0, 0, u32.wrap(id))]) }
+    for i in 0..MAX_STAGED { _ = deep.set(1, some(0), [block(0, 0, 0, u32.wrap(i))]) }
+    check(deep.at(0, 0, 0, 0) == some(u32.wrap(MAX_OBJECTS)), "the newest of many objects at one position doesn't show")
+    // A player is shown so many fake blocks, an update's counted.
+    var u = VirtualTable {}
+    var f = Draft {}
+    for i in 0..MAX_SEEN / MAX_BLOCKS - 1 {
+        let id = u.stage_create("p", mut f, VIRTUAL_KIND_FAKE_BLOCK, row(MAX_BLOCKS, i32.wrap(i)))!
+        u.stage_show("p", mut f, id, steve, true)!
+    }
+    let almost = u.stage_create("p", mut f, VIRTUAL_KIND_FAKE_BLOCK, row(MAX_BLOCKS - 1, 100))!
+    u.stage_show("p", mut f, almost, steve, true)!
+    u.commit("p", f)
+    var g = Draft {}
+    let last = u.stage_create("p", mut g, VIRTUAL_KIND_FAKE_BLOCK, row(1, 101))!
+    u.stage_show("p", mut g, last, steve, true)!
+    check(u.seen_by(g, steve) == i64.wrap(MAX_SEEN), "a player isn't shown the most fake blocks")
+    check(match u.stage_update(mut g, last, row(2, 101)) { ok => false, err(s) => s == STATUS_DENIED }, "an update past what a player may be shown was staged")
+    let more = u.stage_create("p", mut g, VIRTUAL_KIND_FAKE_BLOCK, row(1, 102))!
+    check(match u.stage_show("p", mut g, more, steve, true) { ok => false, err(s) => s == STATUS_DENIED }, "a show past what a player may be shown was staged")
+    // Hiding gives the room back.
+    u.stage_show("p", mut g, almost, steve, false)!
+    u.stage_update(mut g, last, row(2, 101))!
+    check(u.seen_by(g, steve) == i64.wrap(MAX_SEEN - MAX_BLOCKS + 2), "hiding and updating are miscounted")
+    // A call making the most objects, each shown, stages and lays them out at once.
+    var many = VirtualTable {}
+    var h = Draft {}
+    var ids = List<u64>()
+    for i in 0..MAX_SEEN / 16 {
+        let id = many.stage_create("p", mut h, VIRTUAL_KIND_FAKE_BLOCK, row(16, i32.wrap(i % 4000)))!
+        many.stage_show("p", mut h, id, steve, true)!
+        ids.push(id)
+    }
+    many.commit("p", h)
+    var v = FakeView {}
+    for op in many.take_ops() {
+        match op {
+            VirtualOp.Show(id, _, s) => _ = v.set(id, some(0), s.blocks),
+            _ => panic("a show made another op"),
+        }
+    }
+    check(v.at(0, 15, 3999, 0) == some(STONE) and v.at(0, 16, 0, 0) == none, "the most objects aren't laid out")
+    for id in ids { _ = v.remove(id) }
+    check(v.is_empty() and v.at(0, 0, 0, 0) == none, "removing the most objects left some")
+}
+
+fn hooks() {
+    let steve = Uuid.new(1, 1)
+    var t = VirtualTable {}
+    let a = t.allocate()
+    let one = spec("minecraft:overworld", [block(0, 0, 0, STONE)])
+    t.commit("p", Draft.of([Staged.Create(a, VIRTUAL_KIND_FAKE_BLOCK, one.copy()), Staged.Show(a, steve)]))
+    _ = t.take_ops()
+    // A reload sets the old version's objects aside; the new one can't reach them.
+    t.set_aside("p")
+    check(failure(t, "p", a) == STATUS_STALE_HANDLE, "a reload's new version reaches the old one's object")
+    let b = t.allocate()
+    t.commit("p", Draft.of([Staged.Create(b, VIRTUAL_KIND_FAKE_BLOCK, one.copy()), Staged.Show(b, steve)]))
+    _ = t.take_ops()
+    // A failed reload drops the new version's objects and puts the old back.
+    t.put_back("p")
+    let failed = t.take_ops()
+    check(failed.len() == 1 and failed[0] == VirtualOp.Gone(b, [steve]), "a failed reload didn't drop the new version's object")
+    check(t.viewers("p", Draft {}, a)! == [steve], "a failed reload didn't put the old object back")
+    // A reload that takes over drops the old version's.
+    t.set_aside("p")
+    t.let_go("p")
+    let over = t.take_ops()
+    check(over.len() == 1 and over[0] == VirtualOp.Gone(a, [steve]), "a reload didn't drop the old version's object")
+    // Unloading drops everything a plugin has.
+    let c = t.allocate()
+    t.commit("p", Draft.of([Staged.Create(c, VIRTUAL_KIND_FAKE_BLOCK, one.copy()), Staged.Show(c, steve)]))
+    _ = t.take_ops()
+    t.drop_plugin("p")
+    check(t.take_ops() == [VirtualOp.Gone(c, [steve])] and t.is_empty(), "unloading kept an object")
+    // A player who leaves sees nothing, and a connection of theirs still open is told so.
+    let d = t.allocate()
+    t.commit("p", Draft.of([Staged.Create(d, VIRTUAL_KIND_FAKE_BLOCK, one.copy()), Staged.Show(d, steve)]))
+    _ = t.take_ops()
+    t.left(steve)
+    check(t.take_ops() == [VirtualOp.Hide(d, steve)], "leaving didn't hide what the player saw")
+    check(t.viewers("p", Draft {}, d)!.is_empty() and t.seen_by(Draft {}, steve) == 0, "a player who left still sees an object")
+}
+
+fn restart() {
+    let steve = Uuid.new(1, 1)
+    let alex = Uuid.new(2, 2)
+    var old = VirtualTable {}
+    let a = old.allocate()
+    let b = old.allocate()
+    let gone = old.allocate()
+    let one = spec("minecraft:overworld", [block(0, 0, 0, STONE)])
+    let two = spec("minecraft:overworld", [block(5, 5, 5, STONE)])
+    old.commit("kept", Draft.of([Staged.Create(a, VIRTUAL_KIND_FAKE_BLOCK, one.copy()), Staged.Show(a, steve), Staged.Show(a, alex)]))
+    old.commit("dropped", Draft.of([Staged.Create(b, VIRTUAL_KIND_FAKE_BLOCK, two.copy()), Staged.Show(b, steve)]))
+    old.commit("kept", Draft.of([Staged.Create(gone, VIRTUAL_KIND_FAKE_BLOCK, one.copy()), Staged.Destroy(gone)]))
+    let (next, objects) = old.snapshot()
+    check(next == 4 and objects.len() == 2, "the snapshot isn't every object and the next ID")
+    // Decoding let go of an object Alex was shown, as over a limit: Alex is sent its real blocks.
+    let three = spec("minecraft:overworld", [block(7, 7, 7, STONE)])
+    let let_go: List<(u64, Live)> = [(gone, Live { plugin: "kept", kind: VIRTUAL_KIND_FAKE_BLOCK, spec: three.copy(), viewers: [alex] })]
+    var t = VirtualTable {}
+    t.restore(next, objects, let_go)
+    check(t.allocate() == 4, "a restored table gives an ID again")
+    check(t.take_ops().is_empty(), "restoring made ops")
+    // The new process loads without "dropped": its object's blocks are stale for its viewers.
+    t.drop_unloaded(["kept"])
+    let (kept, stale) = t.carried_view(steve)
+    check(kept.len() == 1 and kept[0].0 == a and kept[0].1 == one, "a carried player's kept object is wrong")
+    check(stale == [two], "a carried player's stale blocks are wrong")
+    check(t.carried_view(alex).1 == [three], "a carried player isn't sent the real blocks of an object let go")
+    check(t.seen_by(Draft {}, steve) == 1, "an unloaded plugin's blocks are still counted")
+    // Alex wasn't carried.
+    t.settle([steve])
+    check(t.viewers("kept", Draft {}, a)! == [steve], "settling kept a player who wasn't carried")
+    let (_, after) = t.carried_view(steve)
+    check(after.is_empty(), "settling kept the stale blocks")
+    check(t.take_ops() == [VirtualOp.Hide(a, alex)], "settling didn't hide what a player not carried saw")
+}
+
+fn table() -> BlockStates {
+    return BlockStates.new([1], [1], 1)
+}
+
+fn first_with(t: BlockStates, flag: u32) -> u32 {
+    for s in 0..t.len() {
+        if t.flags(s) & flag != 0 { return s }
+    }
+    panic("no state has flag {flag}")
+}
+
+fn pack(x: i32, y: i32, z: i32) -> BlockPos {
+    return BlockPos { x: x, y: y, z: z }
+}
+
+fn update(x: i32, y: i32, z: i32, state: u32) -> List<u8> {
+    return packet(ClientboundBlockUpdate { pos: pack(x, y, z), state: i32.wrap(state) }, State.Play)
+}
+
+fn update_state(bytes: List<u8>) -> u32 {
+    var r = Reader.new(bytes.copy())
+    _ = r.varint()!
+    return u32.wrap(ClientboundBlockUpdate.read(mut r)!.state)
+}
+
+fn view_basics() {
+    var v = FakeView {}
+    check(v.is_empty(), "a new view isn't empty")
+    let touched = v.set(2, some(0), [block(1, 2, 3, 5), block(17, 2, 3, 6)])
+    check(touched == [FakeSpot { dim: 0, x: 1, y: 2, z: 3 }, FakeSpot { dim: 0, x: 17, y: 2, z: 3 }], "showing didn't touch its positions")
+    // An older object at a shared position shows under the newer, whichever came first.
+    _ = v.set(1, some(0), [block(1, 2, 3, 7), block(-1, 2, 3, 8)])
+    check(v.at(0, 1, 2, 3) == some(5u32) and v.at(0, -1, 2, 3) == some(8u32), "the newest object doesn't show at a shared position")
+    check(v.in_chunk(0, 0, 0) and v.in_chunk(0, 1, 0) and v.in_chunk(0, -1, 0) and not v.in_chunk(0, 2, 0) and not v.in_chunk(1, 0, 0), "in_chunk is wrong")
+    let moved = v.set(2, some(0), [block(1, 2, 4, 5)])
+    check(moved.len() == 3, "moving didn't touch the old positions and the new")
+    check(v.at(0, 1, 2, 3) == some(7u32) and v.at(0, 17, 2, 3) == none, "moving left the old blocks")
+    // A world the server hasn't shows nowhere but is kept.
+    _ = v.set(3, none, [block(9, 9, 9, 1)])
+    check(v.has(3) and v.at(0, 9, 9, 9) == none, "a world the server hasn't shows a block")
+    check(v.remove(1).len() == 2 and v.at(0, 1, 2, 3) == none, "removing left a block")
+    _ = v.remove(2)
+    _ = v.remove(3)
+    check(v.is_empty() and v.remove(4).is_empty(), "a view with nothing isn't empty")
+    // Three objects at one position: each change or removal shows the newest left.
+    _ = v.set(5, some(0), [block(0, 0, 0, 1)])
+    _ = v.set(7, some(0), [block(0, 0, 0, 3)])
+    _ = v.set(6, some(0), [block(0, 0, 0, 2)])
+    check(v.at(0, 0, 0, 0) == some(3u32), "the newest of three doesn't show")
+    _ = v.remove(7)
+    check(v.at(0, 0, 0, 0) == some(2u32), "removing the newest didn't show the next")
+    _ = v.set(6, some(0), [block(0, 0, 0, 4)])
+    check(v.at(0, 0, 0, 0) == some(4u32), "changing the newest didn't show it")
+    _ = v.remove(6)
+    check(v.at(0, 0, 0, 0) == some(1u32), "removing the newest left only the oldest hidden")
+    _ = v.remove(5)
+    check(v.is_empty() and v.at(0, 0, 0, 0) == none and not v.in_chunk(0, 0, 0), "removing every object left a block")
+}
+
+fn small_packets() {
+    let t = table()
+    var v = FakeView {}
+    let fake = STONE + 1
+    _ = v.set(1, some(0), [block(1, 70, -3, fake), block(-20, -64, 40, fake)])
+    // Block updates at a fake position show it; elsewhere and in other worlds they're as sent.
+    for (x, y, z) in [(1, 70, -3), (-20, -64, 40)] {
+        check(update_state(v.overlay(0, MIN_Y, t, update(x, y, z, STONE))!!) == fake, "a block update at a fake block shows the real one")
+    }
+    let elsewhere = update(1, 71, -3, STONE)
+    check(v.overlay(0, MIN_Y, t, elsewhere.copy())!! == elsewhere, "a block update elsewhere changed")
+    check(v.overlay(1, MIN_Y, t, update(1, 70, -3, STONE))!! == update(1, 70, -3, STONE), "a block update in another world changed")
+    // A fake state the block states don't have, as a hot restart can carry, shows the real one.
+    var odd = FakeView {}
+    _ = odd.set(1, some(0), [block(1, 70, -3, t.len())])
+    check(odd.overlay(0, MIN_Y, t, update(1, 70, -3, STONE))!! == update(1, 70, -3, STONE), "a fake state past the block states was sent")
+    let transient = packet(ClientboundAddTransientBlock { pos: pack(1, 70, -3), state: i32.wrap(STONE) }, State.Play)
+    var tr = Reader.new(v.overlay(0, MIN_Y, t, transient)!!)
+    _ = tr.varint()!
+    check(u32.wrap(ClientboundAddTransientBlock.read(mut tr)!.state) == fake, "a transient block at a fake block shows the real one")
+    // A block entity at a fake position isn't sent.
+    let entity = packet(ClientboundBlockEntityData { pos: pack(1, 70, -3), kind: 7, tag: WireTag.End }, State.Play)
+    check(v.overlay(0, MIN_Y, t, entity)! == none, "a block entity at a fake block was sent")
+    let other = packet(ClientboundBlockEntityData { pos: pack(2, 70, -3), kind: 7, tag: WireTag.End }, State.Play)
+    check(v.overlay(0, MIN_Y, t, other.copy())!! == other, "a block entity elsewhere changed")
+    // A section update shows the fake blocks among the real ones.
+    let section = (i64(0) << 42) | ((i64(-1) & 0x3FFFFF) << 20) | (i64(4) & 0xFFFFF)
+    let fake_local = i64((1 << 8) | (13 << 4) | 6)
+    let real_local = i64((2 << 8) | (13 << 4) | 6)
+    let sections = packet(ClientboundSectionBlocksUpdate { section: section, blocks: [(i64(STONE) << 12) | fake_local, (i64(STONE) << 12) | real_local] }, State.Play)
+    var sr = Reader.new(v.overlay(0, MIN_Y, t, sections)!!)
+    _ = sr.varint()!
+    let laid = ClientboundSectionBlocksUpdate.read(mut sr)!
+    check(laid.section == section and laid.blocks == [(i64(fake) << 12) | fake_local, (i64(STONE) << 12) | real_local], "a section update doesn't show the fake block")
+    // Other packets aren't the overlay's.
+    let time = packet(ClientboundSetTime { game_time: 1, clocks: [] }, State.Play)
+    var id_reader = Reader.new(time)
+    check(not overlaid(id_reader.varint()!), "a time packet is overlaid")
+    check(overlaid(ClientboundBlockUpdate.id(State.Play)) and overlaid(ClientboundLevelChunkWithLight.id(State.Play)), "a block packet isn't overlaid")
+}
+
+// A section's block states and counts, as `lay_sections` writes them.
+fn read_section(r: mut Reader) -> (i32, i32, List<u32>) ! DecodeError {
+    let non_empty = i32(try r.i16())
+    let fluid = i32(try r.i16())
+    let blocks = try read_container(mut r, 4096, 8)
+    _ = try read_container(mut r, BIOME_ENTRIES, 8)
+    return (non_empty, fluid, blocks)
+}
+
+fn read_container(r: mut Reader, size: usize, most_local: i32) -> List<u32> ! DecodeError {
+    let bits = i32(try r.u8())
+    if bits == 0 {
+        return [u32.wrap(try r.varint()); size]
+    }
+    var palette = List<u32>()
+    if bits <= most_local {
+        let n = try r.varint()
+        for _ in 0..n { palette.push(u32.wrap(try r.varint())) }
+    }
+    let per = usize.wrap(64 / bits)
+    var longs = List<i64>()
+    for _ in 0..(size + per - 1) / per { longs.push(try r.i64()) }
+    let storage = match BitStorage.from_longs(bits, size, longs) {
+        ok(s) => s,
+        err(_) => fail DecodeError { message: "the storage doesn't unpack" },
+    }
+    var values = storage.values()
+    if bits <= most_local {
+        for i in 0..values.len() { values[i] = palette[usize(values[i])] }
+    }
+    return values
+}
+
+fn index(x: i32, y: i32, z: i32) -> usize {
+    return usize.wrap(((((y - MIN_Y) & 15) << 4 | (z & 15)) << 4) | (x & 15))
+}
+
+// A chunk packet of chunk 2, -1: stone up to y -60, a section of 300 kinds at section 4, a chest
+// at one fake position and one real, and light after.
+fn chunk_packet(t: BlockStates, kinds: List<u32>) -> List<u8> {
+    var data = List<u8>()
+    for i in 0..SECTIONS {
+        var s = Section.new(t, 0)
+        if i == 0 {
+            for y in 0..4 {
+                for z in 0..16 {
+                    for x in 0..16 { _ = s.set_block(t, x, y, z, STONE) }
+                }
+            }
+        }
+        if i == 4 {
+            for k in 0..kinds.len() { _ = s.set_block(t, i32.wrap(k) & 15, (i32.wrap(k) >> 8) & 15, (i32.wrap(k) >> 4) & 15, kinds[k]) }
+        }
+        s.send(mut data)
+    }
+    let entities: List<BlockEntityInfo> = [
+        BlockEntityInfo { packed_xz: 0x13, y: -62, kind: 2, data: none },
+        BlockEntityInfo { packed_xz: 0x24, y: -62, kind: 2, data: some(WireTag.Int(5)) },
+    ]
+    let light = LightData { sky_mask: [1, 2], block_mask: [3], empty_sky_mask: [], empty_block_mask: [4], sky: [LightLayer { data: [7; 2048] }], block: [] }
+    let p = ClientboundLevelChunkWithLight { x: 2, z: -1, chunk: ChunkData { heightmaps: [Heightmap { kind: 1, data: [9; 37] }], sections: data, block_entities: entities }, light: light }
+    return packet(p, State.Play)
+}
+
+fn chunks() {
+    let t = table()
+    let water = first_with(t, FLUID)
+    check(t.flags(STONE) & AIR == 0 and t.flags(STONE) & FLUID == 0, "state 1 isn't stone")
+    var kinds = List<u32>()
+    for k in 0u32..300 { kinds.push(STONE + 1 + k) }
+    let real = chunk_packet(t, kinds)
+    var v = FakeView {}
+    // A connection with no fake block in this chunk is sent the chunk as it was.
+    _ = v.set(1, some(0), [block(100, 0, 100, STONE)])
+    check(v.overlay(0, MIN_Y, t, real.copy())!! == real, "a chunk with no fake block changed")
+    // Chunk 2, -1 runs from x 32 and z -16. Air over stone, water over air, stone over air in the
+    // 300-kind section, a fake block below the world, a state past the table, and one over the
+    // chest at 33, -62, -13.
+    let wide = 32 + 2
+    _ = v.set(2, some(0), [
+        block(33, -62, -13, 0),
+        block(32, -40, -16, water),
+        block(wide, 5, -14, STONE),
+        block(40, -70, -10, STONE),
+        block(41, -40, -10, t.len()),
+    ])
+    let laid = v.overlay(0, MIN_Y, t, real.copy())!!
+    var r = Reader.new(laid)
+    check(r.varint()! == ClientboundLevelChunkWithLight.id(State.Play), "the chunk's packet ID changed")
+    let p = ClientboundLevelChunkWithLight.read(mut r)!
+    check(r.left() == 0, "the laid chunk has bytes over")
+    var before = Reader.new(real)
+    _ = before.varint()!
+    let q = ClientboundLevelChunkWithLight.read(mut before)!
+    check(p.x == 2 and p.z == -1 and p.chunk.heightmaps == q.chunk.heightmaps and p.light == q.light, "a chunk's place, heightmaps or light changed")
+    check(p.chunk.block_entities.len() == 1 and p.chunk.block_entities[0] == q.chunk.block_entities[1], "the block entity at a fake block was sent, or another wasn't")
+    var sr = Reader.new(p.chunk.sections.copy())
+    var qr = Reader.new(q.chunk.sections.copy())
+    for i in 0..SECTIONS {
+        let (non_empty, fluid, blocks) = read_section(mut sr)!
+        let (was_non_empty, was_fluid, was) = read_section(mut qr)!
+        if i == 0 {
+            check(blocks[index(33, -62, -13)] == 0 and non_empty == was_non_empty - 1 and fluid == 0, "air over stone isn't laid or counted")
+            var others = blocks.copy()
+            others[index(33, -62, -13)] = STONE
+            check(others == was, "section 0 changed past its fake block")
+        } else if i == 1 {
+            check(blocks[index(32, -40, -16)] == water and non_empty == 1 and fluid == 1, "water over air isn't laid or counted")
+            check(blocks[index(41, -40, -10)] == 0, "a state past the table was laid")
+        } else if i == 4 {
+            check(blocks[index(wide, 5, -14)] == STONE and non_empty == was_non_empty + 1 and fluid == was_fluid, "stone in a section of 300 kinds isn't laid")
+            var others = blocks.copy()
+            others[index(wide, 5, -14)] = was[index(wide, 5, -14)]
+            check(others == was, "the 300-kind section changed past its fake block")
+        } else {
+            check(blocks == was and non_empty == was_non_empty and fluid == was_fluid, "an untouched section {i} changed")
+        }
+    }
+    check(sr.left() == 0, "the laid sections have bytes over")
+    // Every untouched section's bytes are as they were, biomes too.
+    var a = Reader.new(p.chunk.sections.copy())
+    var b = Reader.new(q.chunk.sections.copy())
+    for i in 0..SECTIONS {
+        let (sa, sb) = (a.position(), b.position())
+        _ = read_section(mut a)!
+        _ = read_section(mut b)!
+        if i == 0 or i == 1 or i == 4 { continue }
+        let (ea, eb) = (a.position(), b.position())
+        check(span(p.chunk.sections, sa, ea) == span(q.chunk.sections, sb, eb), "section {i}'s bytes changed")
+    }
+}
+
+pub fn main() {
+    handles()
+    specs()
+    table_ops()
+    limits()
+    hooks()
+    restart()
+    view_basics()
+    small_packets()
+    chunks()
+    println("ok")
+}
+
+// How a call refuses `id` to `plugin` with nothing staged, 0 where it doesn't.
+fn failure(t: VirtualTable, plugin: str, id: u64) -> i32 {
+    return match t.viewers(String(plugin), Draft {}, id) {
+        ok(_) => 0,
+        err(s) => s,
+    }
+}
+
+fn span(bytes: List<u8>, from: usize, to: usize) -> List<u8> {
+    var out = List<u8>()
+    for i in from..to { out.push(bytes[i]) }
+    return out
+}

@@ -56,6 +56,8 @@ Every call into a plugin is timed, always, whether or not a profile is running. 
 
 Each plugin keeps a row per handler (`on_load`, `command`, `task`, each event, and the rest) with its calls, time, longest call, budget hits, and faults. Its time per tick is a moving average over about the last minute.
 
+A plugin's heap, which `/health`, `/profile plugins`, a profile's report and `calcite:plugins` show, is the most memory it has held at once. A native plugin's heap is emptied when each call returns, so it's the most any one call held since the plugin loaded, its worldgen stages' scratch heaps included. A WASM plugin's memory only grows, so its size is the same measure. `/health` adds the plugins' heaps up, so its total can be more than they ever held at the same time.
+
 - A lag spike or a `/profile monitor` line names the plugin that took most of that tick, and its slowest handler, when plugins took any of it.
 - A profile's report has a `plugins` list with each plugin's rows for the recording, its worker stages' time, budget hits and faults among them, and each tick's and spike's plugin time. In its summary, `plugin_ns` is plugin time inside the ticks and `plugin_between_ns` the time between them, such as events from players' packets; the two add up to the rows' time.
 - A [live reload](../plugins/reloading.md) keeps a plugin's rows, so its time counts across both versions, and `on_reload` has a row of its own.
