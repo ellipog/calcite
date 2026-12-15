@@ -1,0 +1,381 @@
+/// Checks a server that fails to start once its world's stores are open, as `failed_to_start` has
+/// it end (CAL-1867), and a world that doesn't start for its pin record with the rescue journal
+/// off:
+///
+/// - `instance`: an instance the Overworld's records are kept in, handed a save it hasn't flushed,
+///   is flushed and then closed by `Network.drain_instances` before it returns, its chunks' and
+///   points of interest's threads letting go, and its entities' store, both where nothing took it
+///   and where their thread did.
+/// - `anvil`: an Anvil world's region file, short of a whole sector as a crash leaves one and open
+///   on its IO thread, is left byte for byte as it was, and nothing's logged.
+/// - `opened_so_far`: stores opened as the server starts and let go as it returns an error, as a
+///   store that fails to open or an `--rng-*` argument that doesn't read has it, flush and close
+///   their instance before the error's returned.
+/// - `journal_off`: with the rescue journal off, a world with a storage pin record doesn't start,
+///   its line naming the setting in all five languages, nor does one whose record can't be read,
+///   with its restore line; one with none, as every zero-plugin world, starts as before, nothing
+///   made in its folder. With the journal on, nothing's read.
+module test.cal_1867
+
+import auth.services.{Services}
+import chat.component.{Component}
+import nbt.tag.{Tag}
+import resources.identifier.{Identifier}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.log.{Entry}
+import server.network.{LoginSettings, Network, StatusInfo}
+import server.status.{ServerStatus}
+import std.fs.{is_dir, kind as file_kind, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.net.{Net}
+import std.thread.{sleep}
+import std.time.{Instant}
+import storage.level.{Spawn}
+import storage.pin.{PinProblem, journal_refusal, pin_first, pin_path}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import storage.store.{DimensionStores, InstanceRead, RecordKind, StorageInstance, StoreId, StoreOwners}
+import storage.world.{join}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, stopped}
+import world.pos.{BlockPos, ChunkPos}
+import world.random_sequences.{RandomSequences}
+
+fn check(holds: bool, what: String) {
+    if not holds {
+        panic("cal_1867: {what}")
+    }
+}
+
+fn locales() -> List<Locale> {
+    return [Locale.En, Locale.Zh, Locale.Ja, Locale.Es, Locale.Pt]
+}
+
+// Case `what`'s world folder.
+fn folder_of(what: str) -> String {
+    return "{WORLDS}/cal_1867_{what}"
+}
+
+// An instance that keeps what it's given to save only in its memory till it's flushed, as a
+// provider's that buffers its writes, so a close without a flush loses it; and that says on `log`
+// when it opens, saves, flushes and closes.
+struct Buffered {
+    log: Sender<String>
+    pending: usize = 0
+}
+
+impl StorageInstance for Buffered {
+    fn open(mut self, id: StoreId) -> String? {
+        self.log.send("open")
+        return none
+    }
+
+    fn load(mut self, kind: RecordKind, pos: ChunkPos) -> InstanceRead {
+        return InstanceRead.Absent
+    }
+
+    fn batches(self) -> bool {
+        return true
+    }
+
+    fn save(mut self, kind: RecordKind, records: List<(ChunkPos, List<u8>)>) -> List<String?> {
+        var out = List<String?>()
+        for _ in records {
+            self.pending += 1
+            out.push(none)
+        }
+        self.log.send("save {kind.folder()} {records.len()}")
+        return out
+    }
+
+    fn delete(mut self, kind: RecordKind, pos: ChunkPos) -> String? {
+        return none
+    }
+
+    fn presence(mut self, kind: RecordKind, region: ChunkPos) -> List<u64> {
+        return [0u64; 16]
+    }
+
+    fn regions(mut self, kind: RecordKind) -> List<ChunkPos> {
+        return List<ChunkPos>()
+    }
+
+    fn flush(mut self) -> String? {
+        self.log.send("flush {self.pending}")
+        self.pending = 0
+        return none
+    }
+
+    fn close(mut self) {
+        if self.pending > 0 {
+            self.log.send("close, losing {self.pending}")
+            return
+        }
+        self.log.send("close")
+    }
+}
+
+// What the instance said since it was last asked.
+fn said(log: mut Receiver<String>) -> List<String> {
+    var out = List<String>()
+    while let e = log.next() {
+        out.push(e)
+    }
+    return out
+}
+
+// The Overworld's stores.
+fn overworld() -> StoreId {
+    return StoreId { world: String("world"), dimension: String("minecraft:overworld") }
+}
+
+// A server whose Overworld's stores are `stores`, whose chunks' and points of interest's threads
+// take theirs, and its entities' too where `entity_thread` says, else their store's left untaken;
+// ready, with a chunk forceloaded and read, and a block set in it.
+fn served(v: Vanilla, net: Net, stores: own DimensionStores, what: str, entity_thread: bool) -> Rig {
+    let folder = folder_of(what)
+    var world = v.world.copy()
+    world.sequences = some(RandomSequences())
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0, restart_transfer_address: String() }
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
+    var server = Network.new(Link.live(net), status, settings, v.lang.value.copy(), Services.offline(), v.configuration.copy(), world)
+    server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
+    server.use_stores([stores])
+    var regions = List<String>()
+    var entities = List<String>()
+    var pois = List<String>()
+    for d in 0..3 {
+        let dim = "{folder}/dim{d}"
+        make_dir_all(dim.copy())!
+        regions.push("{dim}/region")
+        if entity_thread {
+            entities.push("{dim}/entities")
+        }
+        pois.push("{dim}/poi")
+    }
+    server.open_world(regions)
+    server.open_entities(entities)
+    server.open_pois(pois)
+    server.prepare_levels()
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for _ in 0..400 {
+        if rig.server.ready() {
+            break
+        }
+        rig.tick()
+    }
+    check(rig.server.ready(), "{what}: the server wasn't ready")
+    rig.console(String("forceload add 0 0"))
+    var reply = String()
+    for _ in 0..400 {
+        rig.tick()
+        reply = answer(mut rig, String("execute if loaded 0 0 0"))
+        if reply.contains("passed") {
+            break
+        }
+    }
+    check(reply.contains("passed"), "{what}: the forceloaded chunk didn't load: {reply}")
+    rig.console(String("setblock 0 -55 0 minecraft:gold_block"))
+    rig.tick()
+    _ = rig.server.take_logs()
+    return rig
+}
+
+// Case `what` passed: its threads, where `drain_instances` had them seal, `sealed`, read and write
+// again, as a restart that failed has them; its server stopped, its listener closed and its world
+// folder removed.
+fn finished(rig: mut Rig, what: str, sealed: bool) {
+    if sealed {
+        rig.server.unseal_world()
+    }
+    stopped(mut rig)
+    rig.server.stop_listening_on(rig.port)
+    remove_dir_all(folder_of(what))!
+}
+
+// A world folder `what`, empty.
+fn fresh(what: str) {
+    let folder = folder_of(what)
+    if is_dir(folder.copy()) {
+        remove_dir_all(folder.copy())!
+    }
+    make_dir_all(folder)!
+}
+
+// --- Row 1: the instance flushed and closed ---
+
+// Case `what`: the Overworld's records kept in a `Buffered` instance, its entities' store taken
+// by their thread where `entity_thread` says, else left untaken.
+fn instance(v: Vanilla, what: str, entity_thread: bool) {
+    fresh(what)
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    var log = Receiver<String>()
+    let stores = owners.open_instance(overworld(), Buffered { log: log.sender() })!
+    var rig = served(v, net, stores, what, entity_thread)
+    var got = said(mut log)
+    check(got.len() > 0 and got[0] == "open", "{what}: the instance was told {got} as the server started, not that it opened")
+
+    // The block's chunk saved, as an autosave saves it, and taken by the instance, which holds it
+    // till it's flushed; then nothing more for a while.
+    rig.server.save_everything()
+    got = List<String>()
+    var saved = false
+    var quiet = 0
+    let start = unsafe { Instant.now() }
+    while not saved or quiet < 30 {
+        let more = said(mut log)
+        quiet = if more.is_empty() { quiet + 1 } else { 0 }
+        for e in more {
+            saved = saved or e.starts_with("save region")
+            got.push(e.copy())
+        }
+        check(unsafe { Instant.now() }.secs_since(start) < 20.0, "{what}: the chunk wasn't saved to the instance: {got}")
+        rig.wait_step()
+        unsafe { sleep(10000000) }
+    }
+    check(not got[got.len() - 1].starts_with("flush "), "{what}: the instance was flushed before the drain: {got}")
+
+    // Drained: what it holds flushed, then it's closed, before this returns.
+    let lines = rig.server.drain_instances()
+    check(lines.is_empty(), "{what}: lines: {lines.len()}")
+    got = said(mut log)
+    check(got.len() == 2 and got[0].starts_with("flush ") and got[0] != "flush 0" and got[1] == "close", "{what}: the instance was told {got}, not to flush its save and close, before the drain returned")
+    finished(mut rig, what, true)
+}
+
+// --- Row 1: Anvil's region files left as they are ---
+
+// A region file in `folder` with a chunk at 31, 31, which the server doesn't load, cut short of a
+// whole sector, as a crash can leave one: reading it opens it, and only a close pads it.
+fn short_region(folder: String) -> List<u8> {
+    var lines = List<Entry>()
+    var storage = RegionStorage.new(folder.copy(), false)
+    let far = ChunkPos { x: 31, z: 31 }
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("xPos"), Tag.Int(31))
+    m.insert(String("zPos"), Tag.Int(31))
+    var longs: List<i64> = []
+    for i in 0..600usize {
+        longs.push(i64.wrap(i) * 2654435761)
+    }
+    m.insert(String("data"), Tag.LongArray(longs))
+    let one: List<(ChunkPos, List<u8>?)> = [(far, some(encode_tag(Tag.Compound(m), Compression.Stored)))]
+    storage.write(one, 1700000000, mut lines)!
+    storage.close()!
+    let path = "{folder}/r.0.0.mca"
+    let whole = read(path.copy())!
+    let cut = whole[..whole.len() - 1000]
+    write(path, cut.copy())!
+    return cut
+}
+
+fn anvil(v: Vanilla) {
+    fresh("anvil")
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    let dim = "{folder_of("anvil")}/dim0"
+    let before = short_region("{dim}/region")
+    check(before.len() % 4096 != 0, "anvil: the region file isn't short of a sector")
+    let stores = owners.open_anvil(overworld(), dim.copy(), false)!
+    var rig = served(v, net, stores, "anvil", false)
+    let path = "{dim}/region/r.0.0.mca"
+    check(read(path.copy())! == before, "anvil: the region file changed as the chunk beside it loaded")
+    let lines = rig.server.drain_instances()
+    check(lines.is_empty(), "anvil: lines: {lines.len()}")
+    check(read(path.copy())! == before, "anvil: the region file changed as the server let go of it")
+    finished(mut rig, "anvil", false)
+}
+
+// --- Row 2: stores opened so far let go on an error ---
+
+// The Overworld's stores opened, as the server opens them, its chunks' used, then the next
+// dimension's refused, as the Overworld's again: the error's returned, with what was opened let
+// go as it returns.
+fn open_then_fail(owners: mut StoreOwners, log: Sender<String>) ! String {
+    var stores = List<DimensionStores>()
+    var first = try owners.open_instance(overworld(), Buffered { log: log.copy() })
+    let taken = first.take(RecordKind.Chunk) else fail String("no chunk store")
+    var chunks = taken
+    let a = ChunkPos { x: 0, z: 0 }
+    var lines = List<Entry>()
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("xPos"), Tag.Int(0))
+    m.insert(String("zPos"), Tag.Int(0))
+    let save: List<(ChunkPos, List<u8>?)> = [(a, some(encode_tag(Tag.Compound(m), Compression.Deflate)))]
+    check(chunks.write(save, 1, mut lines).all_written(), String("opened so far: the chunk not saved"))
+    stores.push(first)
+    stores.push(try owners.open_instance(overworld(), Buffered { log: log.copy() }))
+    fail String("not refused")
+}
+
+fn opened_so_far() {
+    var owners = StoreOwners.new()
+    var log = Receiver<String>()
+    match open_then_fail(mut owners, log.sender()) {
+        ok => panic("cal_1867: opened so far: the Overworld's stores opened twice"),
+        err(e) => check(e != "not refused" and e != "no chunk store", "opened so far: {e}"),
+    }
+    let got = said(mut log)
+    check(got == [String("open"), String("save region 1"), String("flush 1"), String("close")], "opened so far: the instance was told {got}, not to open, save, flush and close, before the error was returned")
+    check(not owners.is_open(overworld()), String("opened so far: the Overworld's stores still open"))
+}
+
+// --- Answer 1: no provider world without the journal ---
+
+fn journal_off() {
+    let root = join(temp_dir()!, String("cal_1867_journal"))
+    if is_dir(root.copy()) {
+        remove_dir_all(root.copy())!
+    }
+
+    // A provider world: refused with the journal off, its line naming the setting.
+    let pinned = join(root.copy(), String("pinned"))
+    make_dir_all(pinned.copy())!
+    _ = pin_first(pinned.copy(), String("lode"), 1)!
+    let path = pin_path(pinned.copy())
+    let refused = journal_refusal(pinned.copy(), false) else panic("cal_1867: pinned: started with the journal off")
+    match refused {
+        PinProblem.NeedsJournal(p, provider) => check(p == path and provider == "lode", "pinned: {p}, {provider}"),
+        _ => panic("cal_1867: pinned: refused as {refused.words(Locale.En)}"),
+    }
+    check(refused.words(Locale.En) == "The storage provider `lode` keeps this world's records, as its storage pin record {path} says, and such a world needs the rescue journal, which rescue-journal=false turns off. The server doesn't start: set rescue-journal=true in calcite.properties, then start it again", "pinned: the line: {refused.words(Locale.En)}")
+    for loc in locales() {
+        let words = refused.words(loc)
+        check(words.contains("rescue-journal=true") and words.contains("rescue-journal=false") and words.contains("calcite.properties") and words.contains("`lode`") and words.contains(path.copy()), "pinned: a line doesn't name the setting, the provider and the record: {words}")
+    }
+    // With the journal on, it starts.
+    check(journal_refusal(pinned.copy(), true) == none, String("pinned: refused with the journal on"))
+
+    // A record that can't be read: refused with the journal off, with its restore line.
+    let bad = join(root.copy(), String("bad"))
+    make_dir_all(join(bad.copy(), String("storage")))!
+    write(pin_path(bad.copy()), "calcite storage map\n".to_bytes())!
+    let unread = journal_refusal(bad.copy(), false) else panic("cal_1867: bad: started with the journal off")
+    match unread {
+        PinProblem.NotPin(p) => check(p == pin_path(bad.copy()), "bad: {p}"),
+        _ => panic("cal_1867: bad: refused as {unread.words(Locale.En)}"),
+    }
+    check(unread.words(Locale.En) == "{pin_path(bad.copy())} isn't a storage pin record this server reads. Restore it from a backup of this world", "bad: the line: {unread.words(Locale.En)}")
+    // With the journal on, nothing's read: it starts.
+    check(journal_refusal(bad.copy(), true) == none, String("bad: refused with the journal on"))
+
+    // A zero-plugin world, which has no record: it starts either way, nothing made in its folder.
+    let plain = join(root.copy(), String("anvil"))
+    make_dir_all(plain.copy())!
+    check(journal_refusal(plain.copy(), false) == none, String("anvil: refused with the journal off"))
+    check(journal_refusal(plain.copy(), true) == none, String("anvil: refused with the journal on"))
+    check(file_kind(join(plain.copy(), String("storage")))! == none, String("anvil: a storage folder made"))
+
+    remove_dir_all(root)!
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    instance(v, "untaken", false)
+    instance(v, "threads", true)
+    anvil(v)
+    opened_so_far()
+    journal_off()
+    println("ok")
+}

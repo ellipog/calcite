@@ -83,7 +83,7 @@ Each of these is the op's result, not a negative status. A negative status is a 
 
 After a conflict the host reads the current base and reconciles its pending edits against it. It retries only with a full snapshot fenced by that base revision. If the base changes again, the check fails again. Edits that cannot be reconciled stay dirty rather than overwrite newer state.
 
-**Crash and journal sequencing.** The rescue journal keeps its role for provider worlds:
+**Crash and journal sequencing.** A provider world never runs without the rescue journal. With `rescue-journal=false`, a world with a pin record doesn't start, with a translated line naming the setting, and neither does one whose record can't be read; a world with no record starts as before. The journal keeps its role for provider worlds:
 
 1. A record changed in play goes into a journal batch, synced, before the provider receives it, as `ChunkGate` holds Anvil writes now.
 2. A successful `flush` reports the highest journal sequence it covers and acknowledges only the provider's covered, durable writes. It says nothing about unrelated records, even at earlier sequences.
@@ -92,7 +92,7 @@ After a conflict the host reads the current base and reconciles its pending edit
 
 The host reports a world save done only when the durable prefix covers the save.
 
-**Lifecycle.** World unload, plugin reload and hot restart drain the storage instance: no new calls, in-flight calls complete or fail, a final flush, then close. One process owns a world at a time, and each world and dimension store has one writer instance at a time, through reload and hot restart too. In a hot restart the parent drains and closes every instance before the child opens any. A reload, or a new instance after a fault, opens only after the old one is closed.
+**Lifecycle.** World unload, plugin reload and hot restart drain the storage instance: no new calls, in-flight calls complete or fail, a final flush, then close. One process owns a world at a time, and each world and dimension store has one writer instance at a time, through reload and hot restart too. In a hot restart the parent drains and closes every instance before the child opens any. A reload, or a new instance after a fault, opens only after the old one is closed. A server that fails to start once its stores are open drains and closes every instance before it ends. Any other process that ends without a stop (the watchdog, a crash, a kill, running out of memory) doesn't close its instances: the next start opens new ones and replays the journal into them.
 
 **Ephemeral storage.** `memory` storage and providers that declare themselves ephemeral are never journaled and never reported as durable. Their worlds are gone after a stop. A provider is not described as persistent until its recovery tests pass.
 
