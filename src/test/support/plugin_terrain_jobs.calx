@@ -8,9 +8,10 @@ import json.tree.{Json, parse, write_object}
 import nbt.tag.{Tag}
 import pack.data.{Data, Place}
 import pack.vanilla.{vanilla_jar, vanilla_only}
-import plugin.abi_v1.{AbiHandle, HANDLE_WORLD}
-import plugin.isolation.{FaultKind}
+import plugin.abi_v1.{AbiHandle, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, StageInfo, WORLDGEN_STAGE_TERRAIN}
+import plugin.isolation.{CLOCK_FUEL, Clocked, FaultKind}
 import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.registries.{entry_handle}
 import plugin.service_host.{LiveInputs, Snapshot}
 import plugin.services.{Randoms, mix}
 import plugin.source_compiler.{Request, calx_version, compile}
@@ -22,7 +23,7 @@ import rig.registries.{load_vanilla}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT, Loaded, journal_bytes, prepare, proto_of, saved_of}
 import server.chunks.{Next}
 import server.configuration.{Configuration}
-import server.i18n.{Locale, plugin_fault_time}
+import server.i18n.{Locale, plugin_fault_fuel, plugin_fault_time}
 import server.level.{Level}
 import server.link.{Link}
 import server.log.{Entry}
@@ -244,6 +245,9 @@ pub fn child_builds(providers: List<(str, String)>, wasm: bool = false) -> (Stri
     }
     let cache = if let prebuilt = variable("CALCITE_TERRAIN_CACHE") {
         prebuilt
+    } else if providers.is_empty() {
+        // No native provider to build, so no cache for the hosts to start with.
+        String()
     } else {
         let warm = "{dir}-warm-cache"
         _ = compile_providers(warm.copy(), "{dir}-warm-src", calx.copy(), providers)
@@ -2283,7 +2287,7 @@ fn build_wasm(calx: String, dir: String, out: String) {
 
 // The folder of the WASM providers' builds: CALCITE_TERRAIN_WASM's, which the fixtures give a
 // release worker, or built here where there's wasm-ld, else none.
-fn wasm_builds(dir: String, builds: Builds) -> String? {
+pub fn wasm_builds(dir: String, builds: Builds) -> String? {
     if let given = variable("CALCITE_TERRAIN_WASM") { return some(given) }
     if which("wasm-ld") == none { return none }
     let out = "{dir}-wasm"
@@ -2293,7 +2297,7 @@ fn wasm_builds(dir: String, builds: Builds) -> String? {
 
 // `dir`, its plugins folder holding the WASM build `name` as the provider "ridge", and the settings
 // a host loads it with.
-fn wasm_fixture(dir: String, builds: Builds, wasm: String, name: str) -> Settings {
+pub fn wasm_fixture(dir: String, builds: Builds, wasm: String, name: str) -> Settings {
     make_dir_all("{dir}/plugins")!
     copy("{wasm}/{name}.wasm", "{dir}/plugins/ridge.wasm")!
     write_text("{dir}/plugins/ridge.toml", "id = \"ridge\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")!
@@ -2383,11 +2387,42 @@ fn wasm_epoch(dir: String, builds: Builds, wasm: String, setup: GenSetup, ctx: C
     host.shutdown()
 }
 
+// The spinning WASM provider's stage at (0, 0) of world 2 on a worker of its own, with a 1 ms
+// budget and fuel for hours: the clock stops it, but with its verdict forced, as a replay forces
+// a call's, it runs untimed until the fuel the verdict gives runs out, on a machine of any speed,
+// as `invoke` runs a forced call (CAL-1696). Either way the stage rolls back.
+fn wasm_forced(dir: String, builds: Builds, wasm: String, setup: GenSetup, ctx: ChunkContext, regs: Shared<Registries>, type_id: i32) {
+    var settings = wasm_fixture(dir, builds, wasm, "ridge_spin")
+    settings.budgets.worldgen_ms = 1
+    settings.wasm = some(WasmConfig { allow_download: true, limits: WasmLimits { fuel_per_ms: 1000000000000 } })
+    var host = terrain_host(settings, regs)
+    let info = StageInfo {
+        world: AbiHandle.make(HANDLE_WORLD, 2, 1).raw, dimension: entry_handle(REGISTRY_DIMENSION_TYPE, u32.wrap(type_id)).raw,
+        min_y: -64, height: 384, stage: WORLDGEN_STAGE_TERRAIN,
+    }
+    // All the fuel a 1 ms call has, which the spin burns through.
+    let forced = Clocked { ms: 1, fault: CLOCK_FUEL, fuel: 2000000 }
+    for forcing in [false, true] {
+        let verdict: Clocked? = if forcing { some(forced) } else { none }
+        let said = if forcing { plugin_fault_fuel(Locale.En, 1) } else { plugin_fault_time(Locale.En, 1) }
+        var worker = host.terrain_slot(info, setup.seed)!.start()!
+        worker.force_clock(verdict)
+        var chunk = Chunk.new(ctx.table, -64, 24, ctx.format.plains)
+        let (out, _) = worker.stage(0, 0, ctx.table, mut chunk)!
+        let f = out.fault else panic("the spinning stage ended without a fault, forced {forcing}")
+        let text = read_text(f.report!)!!
+        assert(f.kind == FaultKind.OutOfFuel and text.contains(said), "forced {forcing}: {f.kind.name()}, not \"{said}\": {text}")
+        assert(chunk.highest_filled_section() == -1, "a stopped stage kept its writes, forced {forcing}")
+    }
+    host.shutdown()
+}
+
 /// The ridge provider built for wasm32, on the chunk workers (CAL-1736, CAL-1695): the same
 /// chunks, draws and logs as its native build with 1 worker or 3; the sky's world handle; a
 /// failing stage rolled back; faults counted, reported and disabling it only after the batch;
 /// promotion to a native runner-up; withdrawal and shutdown mid-batch; a stale hook after
-/// shutdown; a recording that replays the same; and the epoch deadline on each worker.
+/// shutdown; a recording that replays the same; the epoch deadline on each worker; and a stage
+/// whose verdict is forced stopped by its fuel alone (CAL-1696).
 pub fn run_jobs_wasm() {
     if not in_child() {
         run_child("plugin_terrain_jobs_wasm", "plugin_terrain_jobs")
@@ -2483,4 +2518,5 @@ pub fn run_jobs_wasm() {
 
     wasm_panics("{dir}/panics", builds, wasm, setup, ctx, regs, type_id)
     wasm_epoch("{dir}/epoch", builds, wasm, setup, ctx, regs, type_id)
+    wasm_forced("{dir}/forced", builds, wasm, setup, ctx, regs, type_id)
 }
