@@ -5,13 +5,138 @@ description: Functions one plugin exports under a name and a version for other p
 
 # Services
 
-A service is a set of functions one plugin exports for others to call, with bytes in and bytes out, whether each plugin is native or WebAssembly. A plugin exports a service by name and semantic version while it loads, and another looks it up by the exporting plugin's ID, the name and a version requirement, then calls its functions by index.
+A service is a set of functions one plugin exports for others to call, whether each plugin is native or WebAssembly. A plugin exports a service by name and semantic version while it loads, and another looks it up by the exporting plugin's ID, the name and a version requirement, then calls its functions by index. Each call is bytes in and bytes out, and the SDK's typed services turn those bytes into a struct of arguments and an answer.
 
 The calls need the `services` feature and the `messaging` capability, which is granted on request.
 
+## Typed services
+
+A typed service's functions are declared once, each as a struct of its arguments, and the exporting plugin and its callers each keep a copy of the declarations they use. The SDK writes how the arguments and the answer go as bytes, and which function a call reaches:
+
+- `@service_fn(service:, version:, index:, answer:)` goes on a function's struct of arguments. `service` is the service's name, `version` the version of the service the declaration is from, `index` the function's number in the service, and `answer` the name of the type it answers with: `String`, a number type, `bool`, or an `@nbt` struct. A list, a map or an optional answer goes in an `@nbt` struct. A function that answers nothing leaves `answer` out. The struct gets `lookup(ctx, plugin)`, which finds the service in the plugin with that ID at any version with the declaration's major, and `call(ctx, service)`, which calls the function with the struct's fields as its arguments and gives its answer.
+- `@export_fn` goes on the function that implements one: `fn(ctx, args: T) -> A`, or `fn(ctx, caller: String, args: T) -> A` to be told the calling plugin's ID, where `T` is the `@service_fn` struct and `A` its answer, or no result where it answers nothing. The context is the one its callers call from, a `RegionCtx`, `GlobalCtx` or `NetCtx`, and the function may fail with `AbiError`. The build fails where the result isn't the answer `T` declares.
+- `@export_service(name:, version:)` goes on a struct that lists the service's functions as its fields, each the part of an `@export_fn`: a struct named after the function in UpperCamelCase, such as `ServeDeposit` for `serve_deposit`. The `@plugin` struct lists the `@export_service` struct, not the functions. Unless the plugin names its part somewhere else, the build fails at an `@export_fn` that no `@export_service` struct lists. A call goes to the function with its index, whatever the order of the fields.
+
+A plugin whose service lists two functions at one index, or a function whose `@service_fn` is of another service or another major version, doesn't load, and logs which.
+
+This bank exports a service of two functions: `deposit`, for the shop only, and `balance`.
+
+```calx
+import calcite.{AbiError, GlobalCtx, STATUS_DENIED}
+import calcite.attrs.{Owner, export_fn, export_service, nbt, plugin, save, service_fn}
+
+@plugin(id: "bank", name: "Bank", version: "1.2.0")
+pub struct Bank {
+    vault: Vault
+    service: BankService
+}
+
+@save(per: Owner.Global)
+pub struct Vault {
+    pub coins: i32 = 0
+    pub deposits: i32 = 0
+}
+
+// The service's declarations, which its callers copy.
+@nbt
+pub struct Totals {
+    pub coins: i32 = 0
+    pub deposits: i32 = 0
+}
+
+@service_fn(service: "bank", version: "1.2.0", index: 0, answer: "i32")
+pub struct Deposit {
+    pub coins: i32
+    pub note: String = ""
+}
+
+@service_fn(service: "bank", version: "1.2.0", index: 1, answer: "Totals")
+pub struct Balance {}
+
+@export_service("bank", version: "1.2.0")
+pub struct BankService {
+    deposit: ServeDeposit
+    balance: ServeBalance
+}
+
+@export_fn
+pub fn serve_deposit(ctx: GlobalCtx, caller: String, d: Deposit) -> i32 ! AbiError {
+    if caller != "shop" { fail AbiError { code: STATUS_DENIED } }
+    var v = try Vault.of(ctx)
+    v.coins += d.coins
+    v.deposits += 1
+    try v.put(ctx)
+    return v.coins
+}
+
+@export_fn
+pub fn serve_balance(ctx: GlobalCtx, _: Balance) -> Totals ! AbiError {
+    let v = try Vault.of(ctx)
+    return Totals { coins: v.coins, deposits: v.deposits }
+}
+```
+
+The shop copies the declaration it calls, and deposits 5 coins when a player runs `/sell`:
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{command, plugin, service_fn}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "shop", name: "Shop", version: "1.0.0")
+pub struct Shop {
+    sell: Sell
+}
+
+@service_fn(service: "bank", version: "1.2.0", index: 0, answer: "i32")
+pub struct Deposit {
+    pub coins: i32
+    pub note: String = ""
+}
+
+@command("sell")
+pub fn sell(ctx: GlobalCtx, src: Source) -> Text ! Text {
+    _ = src
+    let bank = match Deposit.lookup(ctx, String("bank")) {
+        ok(s) => s,
+        err(_) => fail Text.plain("The bank isn't open."),
+    }
+    let sale = Deposit { coins: 5, note: String("sale") }
+    let total = match sale.call(ctx, bank) {
+        ok(n) => n,
+        err(e) => fail Text.plain("The bank refused: {e.name()}."),
+    }
+    return Text.plain("Sold. The bank holds {total} coins.")
+}
+```
+
+### Versions
+
+A typed service's version, in `@service_fn` and `@export_service` alike, is a release version, three numbers such as `1.2.0`, since a lookup by major version finds no prerelease. `lookup` asks for the declaration's major version, so a caller built against one minor version of a service calls an exporter at any minor version of the same major. Within a major version, each change keeps working both ways:
+
+- The exporter ignores a field it doesn't know, so a field a newer caller adds reaches an older exporter as if it hadn't been sent.
+- A field that's missing takes its default, or `none` where it's optional, so a newer exporter reads an older caller's call with the added field at its default. A field with neither must be there, or the call gets `bad_argument`.
+- So a field added in a minor version has a default or is optional.
+- A function added in a minor version takes an index of its own. An older exporter answers a call to it with `not_found`.
+
+Any other change breaks callers and takes a new major version: removing, renaming or retyping a field, adding a field without a default, making an optional field required, changing a function's index or its answer's type, and removing a function. A plugin exports each service name at one version, so once it exports the new major, callers built against the old one get `not_found` from `lookup`.
+
+### Answers and errors
+
+The arguments go as one NBT compound with a key per field, by the field's name, and the answer as one NBT tag, each in the form the ABI passes NBT: the tag's kind, then its value, with no name. Each value goes as the tag its type takes, such as an int for an `i32`, a byte for a `bool`, a list for a `List` and a compound for an `@nbt` struct, and is read from that tag or, where nothing is lost, a narrower one: an `i16`, `i32` or `i64` from a narrower integer, such as a byte, and an `f64` from a float. Any other tag is another type. A function that answers nothing sends no bytes. A plugin in another language calls a typed service, or serves one, with the same bytes through `service_call` and its own `service` calls.
+
+A typed call fails with the statuses `service_call` does, [below](#calls), and with these:
+
+| Status | When |
+| --- | --- |
+| `not_found` | From `lookup`: the plugin isn't loaded, or exports no service by that name at the declaration's major version. From `call`: the exporter has no function at the index, such as one a later minor version added. |
+| `bad_argument` | The exporter couldn't read the arguments as its declaration: they aren't one compound with nothing after it, a field without a default is missing, or a field holds another type. The function didn't run. |
+| `bad_layout` | The answer isn't one tag of the type the caller's declaration names, or isn't empty where it names none. The function ran, so what it did stands unless the caller's own call fails. |
+| The function's status | The function failed with `AbiError`, whose status the caller gets unchanged. Nothing it did stands. |
+
 ## Exporting
 
-`@export_service(name:, version:)` goes on `fn(ctx, caller: String, input: List<u8>) -> List<u8>`, which may also fail with `AbiError`. It exports the service as the plugin loads, and runs the function for each call, in the caller's scope, with the calling plugin's ID as `caller` and the arguments as `input`; what it returns is the caller's result. `version` defaults to `1.0.0`. A service that doesn't need its caller can leave `caller` out: `fn(ctx, input: List<u8>) -> List<u8>`.
+`@export_service(name:, version:)` also goes on a function with bytes in and out, `fn(ctx, caller: String, input: List<u8>) -> List<u8>`, which may also fail with `AbiError`. It exports the service as the plugin loads, and runs the function for each call, in the caller's scope, with the calling plugin's ID as `caller` and the arguments as `input`; what it returns is the caller's result. `version` defaults to `1.0.0`. A service that doesn't need its caller can leave `caller` out: `fn(ctx, input: List<u8>) -> List<u8>`.
 
 Any loaded plugin can look a service up and call it. The host sets `caller`, so a plugin can't call as another, and a service that acts for its caller, or trusts what it's told, checks `caller` first and refuses plugins it doesn't know.
 
@@ -43,11 +168,11 @@ pub fn deposit(ctx: GlobalCtx, caller: String, input: List<u8>) -> List<u8> ! Ab
 }
 ```
 
-A call to an exported service arrives as a `service` call: its target is the service's handle, and its input is the function's index, in 4 bytes, little-endian, then the caller's ID, as its length in 1 byte and that many bytes, then the arguments. `service_input` from `calcite.kit` splits it into `function`, `caller` and `args`. `@export_service` gives each service one function and ignores the index. A plugin that handles `service` calls itself can give a service several.
+A call to an exported service arrives as a `service` call: its target is the service's handle, and its input is the function's index, in 4 bytes, little-endian, then the caller's ID, as its length in 1 byte and that many bytes, then the arguments. `service_input` from `calcite.kit` splits it into `function`, `caller` and `args`. `@export_service` on a function gives its service that one function, at index 0, and answers a call to any other index with `not_found`. A plugin that handles `service` calls itself can give a service several, as `@export_service` on a struct does.
 
 ## Calling
 
-`service_lookup` finds the service and `service_call` calls one of its functions. This shop deposits 5 coins in the bank above when a player runs `/sell`:
+`service_lookup` finds the service and `service_call` calls one of its functions, as a typed call does underneath. This shop deposits 5 coins in the bank above when a player runs `/sell`:
 
 ```calx
 import calcite.{GlobalCtx}

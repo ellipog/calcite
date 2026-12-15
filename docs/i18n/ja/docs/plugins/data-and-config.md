@@ -102,7 +102,7 @@ greeting = "Welcome back"
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `data_read(owner, key, lifetime, name)` | NBT コンパウンドとしてのレコード。なければ空のバイト列。 | 不明な所有者、または 0 以外の `global` のキーは `bad_argument`。所有者の種類のハンドルでないキーは `bad_handle`。サーバーが知らないプレイヤーやワールド、およびすべてのエンティティとチャンクは `stale_handle`。 |
-| `data_write(owner, key, lifetime, name, nbt)` | レコードを保存します。 | `data_read` と同じものに加え、空か 256 バイトを超える名前、1 MiB を超えるレコード、不明な保持期間は `bad_argument`。`nbt` が 1 つの NBT コンパウンドでない場合、または保存されるレコードの入れ子が深すぎて保存できない場合は `bad_layout`。所有者の保存ファイルがあるのに読み取れない場合は `io_error`。 |
+| `data_write(owner, key, lifetime, name, nbt)` | レコードを保存します。 | `data_read` と同じものに加え、空か 256 バイトを超える名前、1 MiB を超えるレコード、不明な保持期間は `bad_argument`。`nbt` が 1 つの NBT コンパウンドでない場合、もう一度書き出すとキーか文字列が 65535 バイトを、またはレコードが 1 MiB を超える場合、または保存されるレコードの入れ子が深すぎて保存できない場合は `bad_layout`。所有者の保存ファイルがあるのに読み取れない場合は `io_error`。 |
 | `data_remove(owner, key, lifetime, name)` | レコードを削除します。 | `data_read` と同じものに加え、不明な保持期間は `bad_argument`。`io_error` は `data_write` と同じ。グローバルインスタンスからは、レコードがなければ `not_found`。リージョンでは、存在しないレコードの削除は成功します。 |
 
 ## 設定 {#config}

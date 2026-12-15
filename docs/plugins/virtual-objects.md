@@ -99,7 +99,7 @@ A fake entity object is one entity of any type a client can be sent, except a pl
 | `rotation` | List of 2 floats | Its yaw and pitch, in degrees. 0 and 0 if not given. |
 | `range` | Int | How many blocks away, across, a player sees it from, 1 up to its type's own range, which is also the default. |
 | `type` | String | Fake entity only. Its entity type, such as `"zombie"` or `"minecraft:block_display"`. Required on create. |
-| `data` | Int | Fake entity only. The spawn packet's data, such as a falling block's state ID. 0 if not given. |
+| `data` | Int | Fake entity only. The spawn packet's data, such as a falling block's state ID, which each client is sent as it numbers that state, as for a real falling block. 0 if not given. |
 | `invisible` | Byte | Fake entity only. 1 for invisible, 0 if not. |
 | `pose` | String | Fake entity only. Its pose, by its name in lowercase, such as `"crouching"` or `"sleeping"`. |
 | `lines` | List | Hologram only. Each line a string or a text component, at most 256. |
@@ -107,7 +107,7 @@ A fake entity object is one entity of any type a client can be sent, except a pl
 
 `nbt` may give `CustomName`, `CustomNameVisible`, `Silent`, `NoGravity`, `Glowing` and `TicksFrozen` for any type. A block, item or text display may also give its display fields (`transformation`, `billboard`, `brightness`, `view_range`, `shadow_radius`, `shadow_strength`, `width`, `height`, `glow_color_override`, `interpolation_duration`, `start_interpolation`, `teleport_duration`), and its own: `block_state`; `item` and `item_display`; or `text`, `line_width`, `text_opacity`, `background`, `shadow`, `see_through`, `default_background` and `alignment`. An interaction may give `width`, `height` and `response`. A value is read as the entity's own load reads it, so one it can't read is left at its default. A hologram's text comes from its `lines`, not `nbt`.
 
-An update may give any of these fields and keeps the rest. Values in `nbt` are added to those given before. A new `type` takes that type's range unless `range` is given, and keeps only the `nbt` values any type may have. Each player sees at most 4096 fake entities across every plugin's objects. An object's fields, with its lines and every update's `nbt` values, take at most 256 KiB, and count toward an invocation's 1048576 fake blocks as one, and one more for each 16 bytes. One plugin's fake entities and holograms take at most 32 MiB in all, and a create or update past that is `denied`.
+An update may give any of these fields and keeps the rest. Values in `nbt` are added to those given before. A new `type` takes that type's range unless `range` is given, and keeps only the `nbt` values any type may have. Each player sees at most 4096 fake entities across every plugin's objects. An object's fields, with its lines and every update's `nbt` values, take at most 256 KiB, its strings at most 65535 bytes each in Modified UTF-8, and its lists and compounds at most 512 levels deep as a hot restart carries them, where a line sits four levels in and an `nbt` value two. They count toward an invocation's 1048576 fake blocks as one, and one more for each 16 bytes. One plugin's fake entities and holograms take at most 32 MiB in all, and a create or update past that is `denied`.
 
 ```calx
 import calcite.{AbiError, RegionCtx, VIRTUAL_KIND_HOLOGRAM, VirtualObject}

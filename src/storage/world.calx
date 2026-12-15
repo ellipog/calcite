@@ -569,6 +569,49 @@ pub fn resolve_on(base: String, more: String, windows: bool) -> String ! String 
     }
 }
 
+/// `input` as `Path.of(input).normalize()` makes it on Linux, or on Windows if `windows`: its
+/// root, `/` on Linux and `\`, `C:\`, `C:` or `\\host\share\` on Windows, empty for a relative
+/// path, and its names, with each `.` dropped, each `..` taken with the name before it, and a
+/// `..` right after a root other than a drive's `C:` dropped. Fails with the
+/// `InvalidPathException` Java throws for a path it can't make.
+pub fn normalized(input: String, windows: bool) -> (String, List<String>) ! String {
+    var root = String()
+    var rest = String()
+    var pinned = true
+    if windows {
+        let w = try windows_path(input)
+        rest = w.text[w.root.len()..]
+        pinned = match w.kind {
+            WinKind.DriveRelative => false,
+            _ => true,
+        }
+        root = w.root
+    } else {
+        let p = try unix_path(input)
+        if p.starts_with("/") {
+            root = String("/")
+            rest = p[1..]
+        } else {
+            rest = p
+        }
+    }
+    var names = List<String>()
+    for name in rest.split(if windows { "\\" } else { "/" }) {
+        if name.is_empty() or name == "." {
+            continue
+        }
+        if name == ".." and not names.is_empty() and names[names.len() - 1] != ".." {
+            _ = names.pop()
+            continue
+        }
+        if name == ".." and names.is_empty() and not root.is_empty() and pinned {
+            continue
+        }
+        names.push(name.copy())
+    }
+    return (root, names)
+}
+
 // The kinds of a Windows path, `WindowsPathType`.
 enum WinKind {
     Relative,
@@ -613,10 +656,14 @@ fn unix_path(input: String) -> String ! String {
     return out
 }
 
-// `input` made a path as `WindowsPathParser.parse` makes it: its root first, a share's
+// `given` made a path as `WindowsPathParser.parse` makes it: its root first, a share's
 // `\\host\share\`, a drive's `C:\` or `C:`, or a `\`, then its names, each separated by one `\`,
-// `/` read as `\`.
-fn windows_path(input: String) -> WinPath ! String {
+// `/` read as `\`. A long path's `\\?\` is taken off first and the path must then be absolute,
+// and `\\?\UNC\` is taken off as a share's `\\`, so that path is always a share.
+fn windows_path(given: String) -> WinPath ! String {
+    let unc_prefix = given.starts_with("\\\\?\\UNC\\")
+    let long_prefix = not unc_prefix and given.starts_with("\\\\?\\")
+    let input = if unc_prefix { "\\\\{given[8..]}" } else if long_prefix { given[4..] } else { given.copy() }
     let n = input.len()
     var path_kind = WinKind.Relative
     var root = String()
@@ -627,13 +674,13 @@ fn windows_path(input: String) -> WinPath ! String {
         if win_slash(c0) and win_slash(c1) {
             path_kind = WinKind.Unc
             off = after_slashes(input, 2)
-            var next = next_slash(input, off)
+            var next = try name_end(input, off)
             if off == next {
                 fail invalid_path(input, "UNC path is missing hostname", -1)
             }
             let host = input[off..next]
             off = after_slashes(input, next)
-            next = next_slash(input, off)
+            next = try name_end(input, off)
             if off == next {
                 fail invalid_path(input, "UNC path is missing sharename", -1)
             }
@@ -655,7 +702,16 @@ fn windows_path(input: String) -> WinPath ! String {
         path_kind = WinKind.DirectoryRelative
         root = String("\\")
     }
-    // `normalize`: names checked, each run of separators one `\`, none at the end.
+    let on_drive = match path_kind {
+        WinKind.Absolute => true,
+        _ => false,
+    }
+    if long_prefix and not on_drive {
+        fail invalid_path(input, "Long path prefix can only be used with an absolute path", -1)
+    }
+    // `normalize`: names checked, each run of separators one `\`, none at the end. Its indexes
+    // count in the root followed by the input after `off`.
+    let shift = utf16_index(root, root.len()) - utf16_index(input, off)
     var out = root.copy()
     var at = after_slashes(input, off)
     var start = at
@@ -664,7 +720,7 @@ fn windows_path(input: String) -> WinPath ! String {
         let c = input.byte_at(at)
         if win_slash(c) {
             if last == 32 {
-                fail invalid_path(input, "Trailing char < >", utf16_index(input, at - 1))
+                fail invalid_path(input, "Trailing char < >", shift + utf16_index(input, at - 1))
             }
             out.push_str(input[start..at])
             at = after_slashes(input, at)
@@ -673,8 +729,8 @@ fn windows_path(input: String) -> WinPath ! String {
             }
             start = at
         } else {
-            if c < 32 or c == 60 or c == 62 or c == 58 or c == 34 or c == 124 or c == 63 or c == 42 {
-                fail invalid_path(input, "Illegal char <{input[at..at + 1]}>", utf16_index(input, at))
+            if reserved(c) {
+                fail invalid_path(input, "Illegal char <{input[at..at + 1]}>", shift + utf16_index(input, at))
             }
             last = c
             at += 1
@@ -682,11 +738,30 @@ fn windows_path(input: String) -> WinPath ! String {
     }
     if start != at {
         if last == 32 {
-            fail invalid_path(input, "Trailing char < >", utf16_index(input, at - 1))
+            fail invalid_path(input, "Trailing char < >", shift + utf16_index(input, at - 1))
         }
         out.push_str(input[start..at])
     }
     return WinPath { kind: path_kind, root: root, text: out }
+}
+
+// Whether Windows refuses the byte `c` in a name, `isInvalidPathChar`: a control character or
+// one of `<>:"|?*`.
+fn reserved(c: u8) -> bool {
+    return c < 32 or c == 60 or c == 62 or c == 58 or c == 34 or c == 124 or c == 63 or c == 42
+}
+
+// Where a share's host or name starting at `at` ends, at a separator or the end, as
+// `nextSlash` finds it, failing on a character `reserved` refuses.
+fn name_end(s: String, at: usize) -> usize ! String {
+    var i = at
+    while i < s.len() and not win_slash(s.byte_at(i)) {
+        if reserved(s.byte_at(i)) {
+            fail invalid_path(s, "Illegal character [{s[i..i + 1]}] in path", utf16_index(s, i))
+        }
+        i += 1
+    }
+    return i
 }
 
 fn win_slash(b: u8) -> bool {
@@ -701,15 +776,6 @@ fn ascii_letter(b: u8) -> bool {
 fn after_slashes(s: String, at: usize) -> usize {
     var i = at
     while i < s.len() and win_slash(s.byte_at(i)) {
-        i += 1
-    }
-    return i
-}
-
-// Where the first separator at or after `at` is, or the end.
-fn next_slash(s: String, at: usize) -> usize {
-    var i = at
-    while i < s.len() and not win_slash(s.byte_at(i)) {
         i += 1
     }
     return i

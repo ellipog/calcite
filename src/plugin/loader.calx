@@ -40,7 +40,7 @@ import server.saving.{Save, Saving}
 import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.host.{PermissionSubject, services_at}
-import plugin.host.{MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter}
+import plugin.host.{MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, SpawnOrder}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
@@ -53,7 +53,7 @@ import plugin.host.{Bindings, EventCall, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalE
 import world.goal_names.{edit_name}
 import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, PluginGoal}
 import world.mob.{species_named}
-import plugin.isolation.{Budget, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, FUEL_PER_MS, Fault, FaultKind, Guard, MAX_STAGE_REPORTS, Outcome, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, own_ns, routed_clock, set_clock, set_table, stalled_clock}
+import plugin.isolation.{Budget, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, FUEL_PER_MS, Fault, FaultKind, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, own_ns, routed_clock, set_clock, set_table, stalled_clock}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.registries.{PluginRegistries, entry_handle}
@@ -1927,6 +1927,9 @@ fn compound_of(input: List<u8>) -> JavaHashMap<String, Tag> {
 @handle
 pub struct PluginHost {
     pub player_changes: List<(usize, PlayerChange)> = []
+    /// The entities the calls spawned, in the order they spawned them, which the network adds
+    /// after the call (CAL-1592).
+    pub spawns: List<SpawnOrder> = []
     /// Accepted inventory writes in callback order, keyed by the original player session.
     pub inventory_changes: List<InventoryChange> = []
     pub permission_tick: u64 = 0
@@ -2497,7 +2500,7 @@ impl PluginHost {
     // `invoke_backend`'s are charged their wall time too (CAL-1967).
     fn wasm_limits(self, budgets: Budgets) -> WasmLimits {
         let rate = if let c = self.settings.wasm { c.limits.fuel_per_ms } else { WasmLimits {}.fuel_per_ms }
-        return WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576, fuel_per_ms: rate, cpu_floor: wall_floor(self.settings.wall_clock) }
+        return WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), load_ms: u32.wrap(LOAD_BUDGET_MS), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576, fuel_per_ms: rate, cpu_floor: wall_floor(self.settings.wall_clock) }
     }
 
     /// The plugin with ID `id`, by its place, or none.
@@ -2970,6 +2973,10 @@ impl PluginHost {
             self.player_changes.push((owner, change.copy()))
         }
         if not out.effects.inventory.is_empty() { self.take_inventory(out.effects.inventory) }
+        // The IDs and seeds a call that spawned drew are drawn for the calls after it; a call that
+        // faulted spawned nothing, so what it drew is drawn again (CAL-1592).
+        if let draws = out.effects.draws.take() { self.bindings.draws = some(draws) }
+        if not out.effects.spawns.is_empty() { self.spawns.extend(out.effects.spawns) }
         // In place: taking the plugin out and back moves every plugin after it, twice.
         drain_logs_into(mut self.notices, mut self.plugins[i])
         if let f = out.fault {
