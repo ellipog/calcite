@@ -209,3 +209,24 @@ int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
 | `chunk` | [`handle:chunk`](README.md#handles) | The chunk, in this region. |
 
 Result: [`handle:scratch`](README.md#handles). The buffer holding the NBT compound.
+
+## container_set_loot_table
+
+Sets the unrolled loot table and seed of a loaded block container in this region. Applies as a block entity data change in block write order after a successful call, replacing its stored items. Loot is rolled normally on first access. The same call may place the container first with block_set.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 165 | 1.0 | region | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world of this region. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The lootable block container's position. |
+| `table` | `str` | A loot table resource ID. An omitted namespace means minecraft. |
+| `seed` | `i64` | The seed, or zero to use the normal random source. |
+
+Returns 0 on success.
