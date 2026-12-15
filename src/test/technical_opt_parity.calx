@@ -1,0 +1,111 @@
+/// Adversarial parity tests for hopper sleeping, cooldown timing wheel, multi-slot
+/// fast transfers, comparator section metadata across chunk boundaries, active furnace
+/// cooking fast path, and redstone wire stability/shape-update caches.
+module test.technical_opt_parity
+
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, stopped}
+
+fn check(rig: mut Rig, x: i32, y: i32, z: i32, block: String) {
+    let result = answer(mut rig, "execute if block {x} {y} {z} {block}")
+    assert(result.contains("Test passed"), "expected {x} {y} {z} {block}: {result}")
+}
+
+pub fn main() {
+    let (made, player) = one_player(load_vanilla_data(), RsaKey.generate(1024), String("technical-opt-parity"), String("Tester"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("tp Tester 8.5 -59 8.5"))
+    rig.accept_pending(player)
+    rig.tick()
+
+    // 1. Multi-slot hopper fast path (mode 0 empty, mode 1 merge in slot > 0, mode 2 insert into sparse slot)
+    // and direct hopper_sleep -> hopper_cool_until handoff with exact cooldowns.
+    rig.console(String("setblock 0 -60 0 hopper[facing=east]"))
+    rig.console(String("setblock 1 -60 0 hopper[facing=east]"))
+    rig.console(String("setblock 2 -60 0 barrel"))
+    rig.tick_n(12)
+    // Both hoppers are now asleep in hopper_sleep. Push 1 item into hopper 0 via data merge.
+    rig.console(String("data merge block 0 -60 0 \{TransferCooldown:0,Items:[\{Slot:0b,id:\"minecraft:stone\",count:1\}]\}"))
+    rig.tick()
+    // Hopper 0 pushed into empty hopper 1 (which ticked after hopper 0, so cooldown 8 -> decremented to 7 this tick).
+    check(mut rig, 0, -60, 0, String("hopper\{TransferCooldown:8,Items:[]\}"))
+    check(mut rig, 1, -60, 0, String("hopper\{TransferCooldown:7,Items:[\{Slot:0b,id:\"minecraft:stone\",count:1\}]\}"))
+    rig.tick_n(7)
+    // After 7 more ticks, hopper 1 wakes and pushes into barrel at x=2.
+    check(mut rig, 1, -60, 0, String("hopper\{TransferCooldown:8,Items:[]\}"))
+    check(mut rig, 2, -60, 0, String("barrel\{Items:[\{Slot:0b,id:\"minecraft:stone\",count:1\}]\}"))
+
+    // Mode 2: slot 0 full (64 stone), slot 1 empty -> must insert into slot 1.
+    rig.console(String("setblock 5 -60 0 hopper[facing=east]\{TransferCooldown:0,Items:[\{Slot:0b,id:\"minecraft:stone\",count:5\}]\}"))
+    rig.console(String("setblock 6 -60 0 barrel\{Items:[\{Slot:0b,id:\"minecraft:stone\",count:64\}]\}"))
+    rig.tick()
+    check(mut rig, 5, -60, 0, String("hopper\{TransferCooldown:8,Items:[\{Slot:0b,id:\"minecraft:stone\",count:4\}]\}"))
+    check(mut rig, 6, -60, 0, String("barrel\{Items:[\{Slot:0b,id:\"minecraft:stone\",count:64\},\{Slot:1b,id:\"minecraft:stone\",count:1\}]\}"))
+
+    // Mode 1 in slot 1: slot 0 has dirt, slot 1 has 2 stone -> must merge into slot 1 (count 3).
+    rig.console(String("setblock 8 -60 0 hopper[facing=east]\{TransferCooldown:0,Items:[\{Slot:0b,id:\"minecraft:stone\",count:3\}]\}"))
+    rig.console(String("setblock 9 -60 0 barrel\{Items:[\{Slot:0b,id:\"minecraft:dirt\",count:1\},\{Slot:1b,id:\"minecraft:stone\",count:2\}]\}"))
+    rig.tick()
+    check(mut rig, 8, -60, 0, String("hopper\{TransferCooldown:8,Items:[\{Slot:0b,id:\"minecraft:stone\",count:2\}]\}"))
+    check(mut rig, 9, -60, 0, String("barrel\{Items:[\{Slot:0b,id:\"minecraft:dirt\",count:1\},\{Slot:1b,id:\"minecraft:stone\",count:3\}]\}"))
+
+    // Components fallback: custom_name must be preserved verbatim.
+    rig.console(String("setblock 11 -60 0 hopper[facing=east]\{TransferCooldown:0,Items:[\{Slot:0b,id:\"minecraft:stone\",count:1,components:\{\"minecraft:custom_name\":\"named\"\}\}]\}"))
+    rig.console(String("setblock 12 -60 0 barrel"))
+    rig.tick()
+    check(mut rig, 12, -60, 0, String("barrel\{Items:[\{Slot:0b,id:\"minecraft:stone\",count:1,components:\{\"minecraft:custom_name\":\"named\"\}\}]\}"))
+    println("ok hopper_fast_paths")
+
+    // 2. Comparator section metadata across chunk boundary:
+    // Barrel at x=15 (chunk 0), solid stone at x=16 (chunk 1), comparator at x=17 (chunk 1) facing west (reads x=16/x=15).
+    rig.console(String("setblock 15 -60 4 barrel"))
+    rig.console(String("setblock 16 -60 4 stone"))
+    rig.console(String("setblock 17 -60 4 comparator[facing=west]"))
+    rig.console(String("setblock 15 -59 4 hopper[facing=down]\{TransferCooldown:0,Items:[\{Slot:0b,id:\"minecraft:stone\",count:64\}]\}"))
+    rig.tick_n(4)
+    check(mut rig, 17, -60, 4, String("comparator[powered=true]"))
+    // Remove comparator, verify section metadata stays clean, then re-place and verify again.
+    rig.console(String("setblock 17 -60 4 air"))
+    rig.tick_n(2)
+    rig.console(String("setblock 17 -60 4 comparator[facing=west]"))
+    rig.tick_n(8)
+    check(mut rig, 17, -60, 4, String("comparator[powered=true]"))
+    println("ok comparator_chunk_boundary")
+
+    // 3. Active furnace cooking fast path + adversarial /data merge invalidation.
+    rig.console(String("setblock 0 -60 8 furnace\{cooking_total_time:200,Items:[\{Slot:0b,id:\"minecraft:cobblestone\",count:2\},\{Slot:1b,id:\"minecraft:coal\",count:1\}]\}"))
+    rig.tick_n(10)
+    check(mut rig, 0, -60, 8, String("furnace[lit=true]"))
+    // Mutate cooking_time_spent mid-cook via /data merge: must invalidate fast-path cache and complete on time.
+    rig.console(String("data merge block 0 -60 8 \{cooking_time_spent:198\}"))
+    rig.tick_n(2)
+    check(mut rig, 0, -60, 8, String("furnace\{Items:[\{Slot:0b,id:\"minecraft:cobblestone\",count:1\},\{Slot:2b,id:\"minecraft:stone\",count:1\}]\}"))
+    println("ok furnace_fast_path")
+
+    // 4. Redstone wire stability cache & wire_power_only shape-update filter:
+    // Observer watching a wire must fire when ONLY the wire's power changes.
+    rig.console(String("fill 0 -60 12 4 -60 12 redstone_wire"))
+    rig.console(String("setblock 2 -60 13 observer[facing=north]"))
+    rig.console(String("setblock 2 -60 14 redstone_lamp"))
+    rig.tick_n(8)
+    check(mut rig, 2, -60, 14, String("redstone_lamp[lit=false]"))
+    rig.console(String("setblock -1 -60 12 redstone_block"))
+    check(mut rig, 0, -60, 12, String("redstone_wire[power=15]"))
+    check(mut rig, 4, -60, 12, String("redstone_wire[power=11]"))
+    rig.tick_n(2)
+    check(mut rig, 2, -60, 13, String("observer[powered=true]"))
+    check(mut rig, 2, -60, 14, String("redstone_lamp[lit=true]"))
+    rig.tick_n(2)
+    check(mut rig, 2, -60, 13, String("observer[powered=false]"))
+    // Turn wire off -> observer must fire again.
+    rig.console(String("setblock -1 -60 12 air"))
+    check(mut rig, 0, -60, 12, String("redstone_wire[power=0]"))
+    check(mut rig, 4, -60, 12, String("redstone_wire[power=0]"))
+    rig.tick_n(2)
+    check(mut rig, 2, -60, 13, String("observer[powered=true]"))
+    println("ok redstone_wire_observer")
+
+    stopped(mut rig)
+    println("ok")
+}

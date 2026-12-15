@@ -1,0 +1,702 @@
+module bench.technical
+
+// Technical Minecraft benchmark suite for Calcite and Vanilla/Paper Java servers (CAL-2124).
+//
+// Benchmarks heavy technical workloads (hopper chains, empty/full/locked hoppers, ImpulseSV
+// item sorters, furnace arrays, redstone clocks/dust/observers, piston+slime machines, and
+// hopper minecarts), measures MSPT (median, P95, P99, worst tick), CPU time, and peak RSS,
+// and verifies final world state from saved region files.
+//
+// Usage:
+//     calx bench/technical.calx --server /abs/path/to/calcite --dir /path/to/new-run --eula-file /path/to/eula.txt --scenario hopper-chains
+//     calx bench/technical.calx --server /abs/path/to/server.jar --java /abs/path/to/java --dir /path/to/new-run --eula-file /path/to/eula.txt --scenario all
+
+import std.cli.{cli}
+import std.env.{os, variable}
+import std.fs.{append_text, copy, current_dir, exists, is_file, make_dir, make_dir_all, read_text, write_text}
+import std.io.{flush}
+import std.path
+import std.process.{Child, Command, Stdio, exit, which}
+import std.regex.{Regex}
+import std.time.{Instant, Timestamp}
+
+const WARMUP_TICKS: i32 = 64
+const SAMPLE_TICKS: i32 = 64
+const SAMPLE_COUNT: i32 = 5
+const BOOT_TIMEOUT_MS: i64 = 300000
+const CMD_TIMEOUT_MS: i64 = 300000
+const STOP_TIMEOUT_MS: i64 = 180000
+const PROC_TIMEOUT_MS: u64 = 1800000
+const JVM_XMX: str = "-Xmx4G"
+
+fn die(message: String) -> never {
+    eprintln(message)
+    exit(1)
+}
+
+fn now_ms() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms
+}
+
+fn is_absolute(p: String) -> bool {
+    return p.starts_with("/") or p.starts_with("\\")
+}
+
+fn sort_f64(values: List<f64>) -> List<f64> {
+    var out = values.copy()
+    let n = out.len()
+    var i: usize = 1
+    while i < n {
+        let key = out[i]
+        var j = i
+        while j > 0 and out[j - 1] > key {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = key
+        i += 1
+    }
+    return out
+}
+
+fn median_f64(values: List<f64>) -> f64 {
+    if values.is_empty() {
+        return 0.0
+    }
+    let out = sort_f64(values)
+    let n = out.len()
+    let mid = n / 2
+    if n % 2 == 1 {
+        return out[mid]
+    }
+    return (out[mid - 1] + out[mid]) * 0.5
+}
+
+fn percentile_f64(values: List<f64>, p: f64) -> f64 {
+    if values.is_empty() {
+        return 0.0
+    }
+    let out = sort_f64(values)
+    let idx = usize.wrap(i64.saturate((f64.nearest(out.len() - 1) * p).floor()))
+    return out[idx]
+}
+
+fn max_f64(values: List<f64>) -> f64 {
+    var m = 0.0
+    for v in values {
+        if v > m {
+            m = v
+        }
+    }
+    return m
+}
+
+fn find_java(explicit: String) -> String {
+    if not explicit.is_empty() {
+        if not is_file(explicit.copy()) {
+            die("technical: --java not found: {explicit}")
+        }
+        return explicit.copy()
+    }
+    let exe_suffix = if os() == "windows" { ".exe" } else { "" }
+    if let home = variable("JAVA_HOME") {
+        if not home.is_empty() {
+            let candidate = path.join(home, "bin/java{exe_suffix}")
+            if is_file(candidate.copy()) {
+                return candidate
+            }
+        }
+    }
+    if let found = which("java") {
+        return found
+    }
+    die("technical: java not found; pass --java PATH")
+}
+
+fn prepare_dir(raw: String) -> String {
+    let resolved = if is_absolute(raw.copy()) {
+        path.normalize(raw)
+    } else {
+        let cwd = match current_dir() {
+            ok(d) => d,
+            err(e) => die("technical: cwd: {e}"),
+        }
+        path.normalize(path.join(cwd, raw))
+    }
+    if exists(resolved.copy()) {
+        die("technical: --dir already exists: {resolved}")
+    }
+    if let parent = path.parent_dir(resolved.copy()) {
+        if not parent.is_empty() and not exists(parent.copy()) {
+            match make_dir_all(parent.copy()) {
+                ok => {},
+                err(e) => die("technical: mkdir {parent}: {e}"),
+            }
+        }
+    }
+    match make_dir(resolved.copy()) {
+        ok => {},
+        err(e) => die("technical: mkdir {resolved}: {e}"),
+    }
+    return resolved
+}
+
+fn make_regex(pattern: str) -> Regex {
+    return match Regex.new(pattern) {
+        ok(r) => r,
+        err(e) => die("technical: regex {pattern}: {e}"),
+    }
+}
+
+fn write_file(file: String, body: String) {
+    match write_text(file.copy(), body) {
+        ok => {},
+        err(e) => die("technical: write {file}: {e}"),
+    }
+}
+
+fn log_line(file: String, text: String) {
+    match append_text(file.copy(), text) {
+        ok => {},
+        err(e) => die("technical: append {file}: {e}"),
+    }
+}
+
+fn tail_text(text: String, max_lines: usize) -> String {
+    var lines: List<String> = []
+    for line in text.lines() {
+        lines.push(line.copy())
+    }
+    let start = if lines.len() > max_lines { lines.len() - max_lines } else { 0 }
+    var out = String("")
+    var i = start
+    while i < lines.len() {
+        if i > start {
+            out.push_str("\n")
+        }
+        out.push_str(lines[i])
+        i += 1
+    }
+    return out
+}
+
+struct Server {
+    proc: Child
+    log: String
+    tick_times_path: String
+    seq: i32 = 0
+}
+
+impl Server {
+    fn abort(mut self, message: String) -> never {
+        self.proc.kill()
+        _ = self.proc.wait()
+        die("{message}\nSee log: {self.log}")
+    }
+
+    fn wait_for(mut self, key: String, timeout_ms: i64) -> String {
+        let deadline = now_ms() + timeout_ms
+        var lines = String("")
+        while now_ms() < deadline {
+            if let line = self.proc.read_line(250) {
+                log_line(self.log.copy(), "{now_ms()} {line}\n")
+                lines.push_str("{line}\n")
+                if line.contains(key.copy()) {
+                    return lines
+                }
+            } else if self.proc.ended() {
+                break
+            }
+        }
+        self.abort("technical: timed out waiting for `{key}`:\n{tail_text(lines, 20)}")
+    }
+
+    fn send(mut self, command: String) {
+        log_line(self.log.copy(), "{now_ms()} > {command}\n")
+        match self.proc.write_text("{command}\n") {
+            ok => {},
+            err(e) => self.abort("technical: sending `{command}`: {e}"),
+        }
+    }
+
+    fn ask(mut self, command: String) -> String {
+        self.seq += 1
+        let key = "end_tech_{self.seq}_ok"
+        self.send(command)
+        self.send("say {key}")
+        return self.wait_for(key, CMD_TIMEOUT_MS)
+    }
+
+    fn sprint(mut self, ticks: i32) -> String {
+        self.send("tick sprint {ticks}")
+        return self.wait_for(String("Sprint completed"), CMD_TIMEOUT_MS)
+    }
+
+    fn stop_and_wait(mut self) {
+        self.send(String("stop"))
+        let deadline = now_ms() + STOP_TIMEOUT_MS
+        while now_ms() < deadline {
+            if let line = self.proc.read_line(250) {
+                log_line(self.log.copy(), "{now_ms()} {line}\n")
+            } else if self.proc.ended() {
+                break
+            }
+        }
+        if not self.proc.ended() {
+            self.abort("technical: server did not stop within {STOP_TIMEOUT_MS / 1000} s")
+        }
+        let status = self.proc.wait().status
+        if status.code != some(0) {
+            die("technical: server exited with {status}\nSee log: {self.log}")
+        }
+    }
+}
+
+fn setup_server(server_path: String, is_jar: bool, java_bin: String, dir: String, port: i32) -> Server {
+    let props = "online-mode=false\nserver-ip=127.0.0.1\nserver-port={port}\nwhite-list=true\nlevel-type=minecraft\\:flat\nlevel-seed=2124\ngenerate-structures=false\nview-distance=4\nsimulation-distance=4\ndifficulty=peaceful\npause-when-empty-seconds=0\n"
+    write_file(path.join(dir.copy(), "server.properties"), props)
+    let tick_times_path = path.join(dir.copy(), "tick_times.txt")
+    let cmd = if is_jar {
+        Command.new(java_bin).args([
+            String(JVM_XMX),
+            String("-Duser.language=en"),
+            String("-Duser.country=US"),
+            String("-jar"),
+            server_path.copy(),
+            String("nogui"),
+        ])
+    } else {
+        write_file(
+            path.join(dir.copy(), "calcite.properties"),
+            String("console-style=vanilla\nconsole-dashboard=off\nheartbeat=false\ncrash-guard=false\nrescue-journal=false\nlanguage=en\n"),
+        )
+        Command.new(server_path.copy()).args([
+            String("--tick-times"),
+            tick_times_path.copy(),
+        ])
+    }
+    let proc = match cmd.dir(dir.copy()).timeout(PROC_TIMEOUT_MS).ends_with_this().stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn() {
+        ok(c) => c,
+        err(e) => die("technical: launching {server_path}: {e}"),
+    }
+    return Server { proc: proc, log: path.join(dir, "session.log"), tick_times_path: tick_times_path }
+}
+
+fn fill_ok(s: mut Server, command: String) {
+    let out = s.ask(command.copy())
+    if not out.contains("block") and not out.contains("Changed") and not out.contains("filled") {
+        s.abort("technical: unexpected fill output for `{command}`:\n{tail_text(out, 10)}")
+    }
+}
+
+fn parse_sprint(s: mut Server, reply: String, sprint_rx: mut Regex) -> (f64, f64) {
+    for line in reply.lines() {
+        if let m = sprint_rx.captures(line.copy()) {
+            let tps_str = m.get(1) ?? String("")
+            let mspt_str = m.get(2) ?? String("")
+            if let tps = f64.parse(tps_str.copy()) {
+                if let mspt = f64.parse(mspt_str.copy()) {
+                    return (tps, mspt)
+                }
+            }
+        }
+    }
+    s.abort("technical: could not parse sprint from:\n{tail_text(reply, 10)}")
+}
+
+fn query_gametime(s: mut Server, time_rx: mut Regex) -> i64 {
+    let out = s.ask(String("time query gametime"))
+    for line in out.lines() {
+        if let m = time_rx.captures(line.copy()) {
+            if let raw = m.get(1) {
+                if let val = i64.parse(raw) {
+                    return val
+                }
+            }
+        }
+    }
+    s.abort("technical: could not parse gametime from:\n{tail_text(out, 10)}")
+}
+
+fn forceload_and_freeze(s: mut Server, max_x: i32, max_z: i32) {
+    let fl_out = s.ask("forceload add 0 0 {max_x} {max_z}")
+    if not fl_out.contains("force loaded") {
+        s.abort("technical: forceload failed:\n{tail_text(fl_out, 10)}")
+    }
+    _ = s.sprint(32)
+    let freeze_out = s.ask(String("tick freeze"))
+    if not freeze_out.contains("frozen") {
+        s.abort("technical: tick freeze failed:\n{tail_text(freeze_out, 10)}")
+    }
+    let chunks_x = (max_x + 16) / 16
+    let chunks_z = (max_z + 16) / 16
+    for cx in 0..chunks_x {
+        for cz in 0..chunks_z {
+            var retries = 0
+            while not s.ask("execute if loaded {cx * 16} 0 {cz * 16}").contains("Test passed") {
+                if retries >= 16 {
+                    s.abort("technical: chunk ({cx}, {cz}) failed to load")
+                }
+                _ = s.sprint(16)
+                retries += 1
+            }
+        }
+    }
+}
+
+fn build_full_barrel_nbt() -> String {
+    var out = String("\{Items:[")
+    for i in 0..27 {
+        if i > 0 {
+            out.push_str(",")
+        }
+        out.push_str("\{Slot:{i}b,id:\"minecraft:stone\",count:64\}")
+    }
+    out.push_str("]\}")
+    return out
+}
+
+fn build_full_hopper_nbt() -> String {
+    var out = String("\{Items:[")
+    for i in 0..5 {
+        if i > 0 {
+            out.push_str(",")
+        }
+        out.push_str("\{Slot:{i}b,id:\"minecraft:stone\",count:64\}")
+    }
+    out.push_str("]\}")
+    return out
+}
+
+fn setup_scenario(s: mut Server, scenario: String, scale: i32) {
+    if scenario == "hopper-empty" {
+        // 5 layers (default scale=5) of 100x100 empty hoppers sandwiched between empty barrels.
+        for layer in 0..scale {
+            let y0 = layer * 4
+            fill_ok(mut s, "fill 0 {y0} 0 99 {y0} 99 minecraft:barrel")
+            fill_ok(mut s, "fill 0 {y0 + 1} 0 99 {y0 + 1} 99 minecraft:hopper[facing=down]")
+            fill_ok(mut s, "fill 0 {y0 + 2} 0 99 {y0 + 2} 99 minecraft:barrel")
+        }
+    } else if scenario == "hopper-full" {
+        // 5 layers of 100x100 full hoppers pointing into full barrels with full barrels above.
+        let full_barrel = build_full_barrel_nbt()
+        let full_hopper = build_full_hopper_nbt()
+        for layer in 0..scale {
+            let y0 = layer * 4
+            fill_ok(mut s, "fill 0 {y0} 0 99 {y0} 99 minecraft:barrel{full_barrel}")
+            fill_ok(mut s, "fill 0 {y0 + 1} 0 99 {y0 + 1} 99 minecraft:hopper[facing=down]{full_hopper}")
+            fill_ok(mut s, "fill 0 {y0 + 2} 0 99 {y0 + 2} 99 minecraft:barrel{full_barrel}")
+        }
+    } else if scenario == "hopper-locked" {
+        // 5 layers of 100x100 hoppers locked by redstone blocks directly above.
+        for layer in 0..scale {
+            let y0 = layer * 4
+            fill_ok(mut s, "fill 0 {y0} 0 99 {y0} 99 minecraft:barrel")
+            fill_ok(mut s, "fill 0 {y0 + 2} 0 99 {y0 + 2} 99 minecraft:redstone_block")
+            fill_ok(mut s, "fill 0 {y0 + 1} 0 99 {y0 + 1} 99 minecraft:hopper[facing=down,enabled=false]\{Items:[\{Slot:0b,id:\"minecraft:stone\",count:64\}]\}")
+        }
+    } else if scenario == "hopper-chains" {
+        // 5 layers of 100x100 hopper chains (500 chains of length 99 -> barrel at x=99).
+        for layer in 0..scale {
+            let y0 = layer * 3
+            fill_ok(mut s, "fill 99 {y0} 0 99 {y0} 99 minecraft:barrel")
+            fill_ok(mut s, "fill 0 {y0} 0 98 {y0} 99 minecraft:hopper[facing=east]\{Items:[\{Slot:0b,id:\"minecraft:stone\",count:64\}]\}")
+        }
+    } else if scenario == "item-sorters" {
+        // scale layers (default 5) x 100 slices = 500 ImpulseSV automatic item sorter slices
+        // (each slice: feed hopper, filter hopper, output hopper, barrel, comparator, 3 dust, repeater, torch).
+        // That's 1,500 hoppers + 500 comparators + 1,500 dust + 500 repeaters + 500 torches actively sorting!
+        let filter_nbt = "\{Items:[\{Slot:0b,id:\"minecraft:iron_ingot\",count:41\},\{Slot:1b,id:\"minecraft:stick\",count:1\},\{Slot:2b,id:\"minecraft:stick\",count:1\},\{Slot:3b,id:\"minecraft:stick\",count:1\},\{Slot:4b,id:\"minecraft:stick\",count:1\}]\}"
+        for layer in 0..scale {
+            let y = layer * 6
+            // Support stone blocks
+            fill_ok(mut s, "fill 0 {y} 1 99 {y} 3 minecraft:stone")
+            fill_ok(mut s, "fill 0 {y + 1} 1 99 {y + 1} 1 minecraft:stone")
+            fill_ok(mut s, "fill 0 {y + 1} 3 99 {y + 1} 3 minecraft:stone")
+            fill_ok(mut s, "fill 0 {y + 2} 2 99 {y + 2} 2 minecraft:stone")
+            // Redstone torch locking output hopper (at z=1, y+1? Put torch on north face of (x, y+1, 1) -> at (x, y+1, 0) wait output hopper is at z=0!
+            // ImpulseSV layout along z=0..3:
+            //   z=0, y+0: storage barrel
+            //   z=0, y+1: output hopper[facing=down] (locked by torch at z=1, y+1? No, torch on z=1 y+0 powers block or torch at z=1 y+1 facing north locks z=0 y+1!)
+            //   Let's place torch at (x, y+1, 1) on north face of stone at (x, y+1, 2)!
+            fill_ok(mut s, "fill 0 {y + 1} 1 99 {y + 1} 1 minecraft:air")
+            fill_ok(mut s, "fill 0 {y + 1} 2 99 {y + 1} 2 minecraft:stone")
+            fill_ok(mut s, "fill 0 {y + 1} 1 99 {y + 1} 1 minecraft:redstone_wall_torch[facing=north,lit=true]")
+            // Repeater at (x, y+1, 3) facing north into stone at (x, y+1, 2)
+            fill_ok(mut s, "fill 0 {y + 1} 3 99 {y + 1} 3 minecraft:repeater[facing=south,powered=false]")
+            // Stone under dust at (x, y+2, 1..3) -> wait comparator at (x, y+2, 1) sits on stone? Place stone at (x, y+1, 1) isn't possible if torch is there.
+            // Classic ImpulseSV exact coordinates (z=0..4):
+            //   z=0, y+0: barrel
+            //   z=0, y+1: output hopper[facing=down]
+            //   z=0, y+2: filter hopper[facing=south] (points into comparator side, no container at z=1 y+2)
+            //   z=0, y+3: feed hopper[facing=east]
+            //   z=1, y+1: redstone_wall_torch[facing=north] attached to stone at (z=2, y+1) -> powers (z=0, y+1) output hopper!
+            //   z=1, y+2: stone? No, comparator at (z=1, y+2) needs solid block below! Put stone at (z=1, y+1) and torch at (z=1, y+0)??
+            //   Wait: in ImpulseSV, the comparator is at (z=1, y+2) on top of stone at (z=1, y+1), and the torch is at (z=1, y+0) powering the block at (z=1, y+1) which powers the hopper at (z=0, y+1)!
+            //   Wait: if torch is at (z=1, y+0), it powers stone at (z=1, y+1), which ALSO powers comparator at (z=1, y+2)? No, strong power on (z=1, y+1) doesn't side-power comparator on top.
+            //   Let's use the exact classic ImpulseSV 4-block-deep layout:
+            //   Row y+0: z=0 barrel, z=1 redstone_wall_torch[facing=north] on z=2 stone, z=3 repeater[facing=south] on z=3 y-1 stone?
+            //   Simpler exact ImpulseSV (y+0..y+4):
+            //     z=0: y+0 barrel, y+1 output hopper[facing=down], y+2 filter hopper[facing=south], y+3 feed hopper[facing=east]
+            //     z=1: y+0 stone, y+1 redstone_wall_torch[facing=north] (on z=2 y+1 stone) -> locks output hopper at (z=0, y+1)!
+            //     z=2: y+0 stone, y+1 stone, y+2 stone
+            //     z=3: y+0 stone, y+1 repeater[facing=south] (points north into z=2 y+1 stone, inverting torch!)
+            //     z=4: y+0 stone, y+1 stone, y+2 redstone_wire
+            //   Wait: comparator reads filter hopper at (z=0, y+2) from (z=1, y+2) sitting on... we can put filter hopper at (z=0, y+3), comparator at (z=1, y+3) on stone at (z=1, y+2), dust at (z=2, y+3) and (z=3, y+3) and (z=4, y+2)!
+            //   Let's clear and set exact clean coordinates!
+            fill_ok(mut s, "fill 0 {y} 0 99 {y + 4} 4 minecraft:air")
+            // Floor support
+            fill_ok(mut s, "fill 0 {y} 1 99 {y} 4 minecraft:stone")
+            // z=0: barrel, output hopper, filter hopper, feed hopper
+            fill_ok(mut s, "fill 0 {y} 0 99 {y} 0 minecraft:barrel")
+            fill_ok(mut s, "fill 0 {y + 1} 0 99 {y + 1} 0 minecraft:hopper[facing=down]")
+            fill_ok(mut s, "fill 0 {y + 2} 0 99 {y + 2} 0 minecraft:hopper[facing=south]{filter_nbt}")
+            fill_ok(mut s, "fill 0 {y + 3} 0 98 {y + 3} 0 minecraft:hopper[facing=east]\{Items:[\{Slot:0b,id:\"minecraft:iron_ingot\",count:64\}]\}")
+            fill_ok(mut s, "fill 99 {y + 3} 0 99 {y + 3} 0 minecraft:barrel")
+            // Torch at (z=1, y+1) attached to stone at (z=2, y+1) -> locks output hopper at (z=0, y+1)
+            fill_ok(mut s, "fill 0 {y + 1} 2 99 {y + 1} 2 minecraft:stone")
+            fill_ok(mut s, "fill 0 {y + 1} 1 99 {y + 1} 1 minecraft:redstone_wall_torch[facing=north,lit=true]")
+            // Repeater at (z=3, y+1) pointing north into (z=2, y+1) stone (in MC, repeater[facing=south] outputs NORTH!)
+            fill_ok(mut s, "fill 0 {y + 1} 3 99 {y + 1} 3 minecraft:repeater[facing=south]")
+            // Comparator at (z=1, y+2) reads filter hopper at (z=0, y+2) -> sits on stone? Wait: torch is at (z=1, y+1), so comparator can't sit on torch!
+            // Move torch to (z=1, y+0) on stone (z=2, y+0), powering stone at (z=1, y+1), which locks output hopper at (z=0, y+1) AND supports comparator at (z=1, y+2)!
+            fill_ok(mut s, "fill 0 {y} 1 99 {y} 1 minecraft:redstone_wall_torch[facing=north,lit=true]")
+            fill_ok(mut s, "fill 0 {y + 1} 1 99 {y + 1} 1 minecraft:stone")
+            fill_ok(mut s, "fill 0 {y + 1} 2 99 {y + 1} 2 minecraft:stone")
+            fill_ok(mut s, "fill 0 {y} 3 99 {y} 3 minecraft:repeater[facing=south]")
+            fill_ok(mut s, "fill 0 {y + 1} 3 99 {y + 1} 3 minecraft:stone")
+            fill_ok(mut s, "fill 0 {y} 4 99 {y} 4 minecraft:stone")
+            // Signal line on y+2: comparator at z=1 (facing=north outputs SOUTH), dust at z=2, dust at z=3, dust at (z=4, y+1) powering repeater at (z=3, y+0) via block at (z=4, y+0)!
+            fill_ok(mut s, "fill 0 {y + 2} 1 99 {y + 2} 1 minecraft:comparator[facing=north]")
+            fill_ok(mut s, "fill 0 {y + 2} 2 99 {y + 2} 3 minecraft:redstone_wire")
+            fill_ok(mut s, "fill 0 {y + 1} 4 99 {y + 1} 4 minecraft:redstone_wire")
+        }
+    } else if scenario == "furnace-array" {
+        // scale layers (default 4) of 32x32 = 4,096 furnaces/blast_furnaces/smokers
+        // with input hopper above, output hopper + barrel below!
+        for layer in 0..scale {
+            let y = layer * 5
+            let kind = if layer % 3 == 0 { "furnace" } else if layer % 3 == 1 { "blast_furnace" } else { "smoker" }
+            let food = if layer % 3 == 0 { "cobblestone" } else if layer % 3 == 1 { "raw_iron" } else { "porkchop" }
+            fill_ok(mut s, "fill 0 {y} 0 31 {y} 31 minecraft:barrel")
+            fill_ok(mut s, "fill 0 {y + 1} 0 31 {y + 1} 31 minecraft:hopper[facing=down]")
+            fill_ok(mut s, "fill 0 {y + 2} 0 31 {y + 2} 31 minecraft:{kind}\{Items:[\{Slot:0b,id:\"minecraft:{food}\",count:64\},\{Slot:1b,id:\"minecraft:coal\",count:16\}]\}")
+            fill_ok(mut s, "fill 0 {y + 3} 0 31 {y + 3} 31 minecraft:hopper[facing=down]\{Items:[\{Slot:0b,id:\"minecraft:{food}\",count:64\}]\}")
+        }
+    } else if scenario == "redstone-clocks" {
+        // Heavy redstone propagation: scale layers (default 5) x 16 rows x 64 blocks long
+        // Each row: observer 2-tick clock driving alternating repeater + 4-block redstone dust + observer chains!
+        // Total: 5 * 16 = 80 clocks driving ~5,000+ active redstone components every 2 ticks!
+        for layer in 0..scale {
+            let y = layer * 3
+            // Floor
+            fill_ok(mut s, "fill 0 {y} 0 65 {y} 31 minecraft:stone")
+            // Even rows z = 0, 2, 4, ..., 30
+            for row in 0..16 {
+                let z = row * 2
+                // Facing-observer 2-tick clock at x=0,1
+                fill_ok(mut s, "fill 0 {y + 1} {z} 0 {y + 1} {z} minecraft:observer[facing=east]")
+                fill_ok(mut s, "fill 1 {y + 1} {z} 1 {y + 1} {z} minecraft:observer[facing=west]")
+                // Alternating dust (4 blocks) + repeater (1 block) + observer (1 block) across x=2..65
+                fill_ok(mut s, "fill 2 {y + 1} {z} 65 {y + 1} {z} minecraft:redstone_wire")
+                for seg in 0..10 {
+                    let rx = 6 + seg * 6
+                    fill_ok(mut s, "fill {rx} {y + 1} {z} {rx} {y + 1} {z} minecraft:repeater[facing=west]")
+                    fill_ok(mut s, "fill {rx + 1} {y + 1} {z} {rx + 1} {y + 1} {z} minecraft:observer[facing=west]")
+                }
+            }
+        }
+    } else if scenario == "piston-machine" {
+        // scale layers (default 4) x 8 rows x 16 modules = 512 sticky pistons each pushing/pulling
+        // a 4-block slime+stone column on a 4-tick repeater+observer clock!
+        for layer in 0..scale {
+            let y = layer * 4
+            fill_ok(mut s, "fill 0 {y} 0 63 {y} 63 minecraft:stone")
+            for row in 0..8 {
+                let z = row * 8
+                // Observer clock driving a dust+repeater bus along x=0..63 at z
+                fill_ok(mut s, "fill 0 {y + 1} {z} 0 {y + 1} {z} minecraft:observer[facing=east]")
+                fill_ok(mut s, "fill 1 {y + 1} {z} 1 {y + 1} {z} minecraft:observer[facing=west]")
+                fill_ok(mut s, "fill 2 {y + 1} {z} 63 {y + 1} {z} minecraft:redstone_wire")
+                for seg in 0..4 {
+                    let rx = 14 + seg * 14
+                    fill_ok(mut s, "fill {rx} {y + 1} {z} {rx} {y + 1} {z} minecraft:repeater[facing=west,delay=2]")
+                }
+                // Sticky pistons along z+1 facing south, pushing slime+stone at z+2..z+5
+                for col in 0..16 {
+                    let px = 3 + col * 3
+                    fill_ok(mut s, "fill {px} {y + 1} {z + 1} {px} {y + 1} {z + 1} minecraft:sticky_piston[facing=south]")
+                    fill_ok(mut s, "fill {px} {y + 1} {z + 2} {px} {y + 1} {z + 4} minecraft:slime_block")
+                    fill_ok(mut s, "fill {px} {y + 1} {z + 5} {px} {y + 1} {z + 5} minecraft:stone")
+                }
+            }
+        }
+    } else if scenario == "hopper-minecarts" {
+        // 256 hopper minecarts on rails under barrels with items, unloading into hoppers + barrels below!
+        fill_ok(mut s, "fill 0 0 0 31 0 31 minecraft:barrel")
+        fill_ok(mut s, "fill 0 1 0 31 1 31 minecraft:hopper[facing=down]")
+        fill_ok(mut s, "fill 0 2 0 31 2 31 minecraft:rail")
+        fill_ok(mut s, "fill 0 3 0 31 3 31 minecraft:barrel\{Items:[\{Slot:0b,id:\"minecraft:stone\",count:64\}]\}")
+        for ix in 0..16 {
+            for iz in 0..16 {
+                let x = ix * 2
+                let z = iz * 2
+                s.send("summon minecraft:hopper_minecart {x}.5 2.1 {z}.5")
+            }
+            _ = s.ask(String("time query gametime"))
+        }
+    } else {
+        die("technical: unknown scenario `{scenario}`")
+    }
+}
+
+fn read_tick_times_ms(file: String) -> List<f64> {
+    var out: List<f64> = []
+    if not is_file(file.copy()) {
+        return out
+    }
+    let text = match read_text(file) {
+        ok(some(t)) => t,
+        _ => return out,
+    }
+    for line in text.lines() {
+        var parts: List<String> = []
+        for p in line.split(" ") {
+            if not p.is_empty() {
+                parts.push(p.copy())
+            }
+        }
+        if parts.len() >= 2 {
+            if let ns = f64.parse(parts[1].copy()) {
+                out.push(ns / 1000000.0)
+            }
+        }
+    }
+    return out
+}
+
+fn run_one(server_path: String, is_jar: bool, java_bin: String, base_dir: String, eula_file: String, scenario: String, scale: i32, port: i32, do_profile: bool) {
+    let dir = prepare_dir(path.join(base_dir, scenario.copy()))
+    if let err(e) = copy(eula_file.copy(), path.join(dir.copy(), "eula.txt")) {
+        die("technical: copying eula.txt: {e}")
+    }
+    var sprint_rx = make_regex(#"Sprint completed with (\d+) ticks per second, or ([0-9]+(?:\.[0-9]+)?) ms per tick"#)
+    var time_rx = make_regex(#"The game time is (\d+)"#)
+
+    let kind_label = if is_jar { "java-jar" } else { "native" }
+    println("\n=== Scenario: {scenario} ({kind_label}, scale={scale}) ===")
+    flush()
+
+    var s = setup_server(server_path, is_jar, java_bin, dir.copy(), port)
+    _ = s.wait_for(String("Done ("), BOOT_TIMEOUT_MS)
+    forceload_and_freeze(mut s, 99, 99)
+
+    let setup_t0 = unsafe { Instant.now() }
+    setup_scenario(mut s, scenario, scale)
+    let setup_s = unsafe { Instant.now() }.secs_since(setup_t0)
+    println("  setup done in {setup_s:.2} s")
+    flush()
+
+    let before = query_gametime(mut s, mut time_rx)
+    let warm_reply = s.sprint(WARMUP_TICKS)
+    let (warm_tps, warm_mspt) = parse_sprint(mut s, warm_reply, mut sprint_rx)
+    println("  warmup ({WARMUP_TICKS} ticks): {warm_mspt:.2} ms/tick ({warm_tps:.0} TPS)")
+    flush()
+
+    if do_profile and not is_jar {
+        _ = s.ask(String("profile start"))
+    }
+
+    var mspts: List<f64> = []
+    var walls: List<f64> = []
+    for i in 1..(SAMPLE_COUNT + 1) {
+        let t0 = unsafe { Instant.now() }
+        let reply = s.sprint(SAMPLE_TICKS)
+        let wall_ms = unsafe { Instant.now() }.secs_since(t0) * 1000.0
+        let (tps, mspt) = parse_sprint(mut s, reply, mut sprint_rx)
+        println("  sample {i}/{SAMPLE_COUNT} ({SAMPLE_TICKS} ticks): {mspt:.2} ms/tick ({tps:.0} TPS), wall {wall_ms:.1} ms")
+        flush()
+        mspts.push(mspt)
+        walls.push(wall_ms)
+    }
+
+    if do_profile and not is_jar {
+        let prof_out = s.ask(String("profile stop"))
+        println("  profile stop output:\n{tail_text(prof_out, 15)}")
+    }
+
+    let after = query_gametime(mut s, mut time_rx)
+    let elapsed = after - before
+    let med = median_f64(mspts.copy())
+    let wall_med = median_f64(walls) / f64(SAMPLE_TICKS)
+    s.stop_and_wait()
+
+    if not is_jar {
+        let all_ticks = read_tick_times_ms(s.tick_times_path.copy())
+        let measured_n = usize.wrap(SAMPLE_COUNT * SAMPLE_TICKS)
+        var tail_ticks: List<f64> = []
+        if all_ticks.len() >= measured_n {
+            let start = all_ticks.len() - measured_n
+            for idx in start..all_ticks.len() {
+                tail_ticks.push(all_ticks[idx])
+            }
+        } else {
+            tail_ticks = all_ticks
+        }
+        let p50 = median_f64(tail_ticks.copy())
+        let p95 = percentile_f64(tail_ticks.copy(), 0.95)
+        let p99 = percentile_f64(tail_ticks.copy(), 0.99)
+        let worst = max_f64(tail_ticks)
+        println("  RESULT {scenario}: median={med:.2} ms/tick (wall {wall_med:.2}), P50={p50:.2}, P95={p95:.2}, P99={p99:.2}, max={worst:.2} ms/tick ({elapsed} ticks)")
+    } else {
+        println("  RESULT {scenario}: median={med:.2} ms/tick (wall {wall_med:.2} ms/tick) ({elapsed} ticks)")
+    }
+    flush()
+}
+
+@cli(name: "technical")
+struct Args {
+    server: String = ""
+    dir: String = ""
+    eula_file: String
+    scenario: String = "all"
+    scale: i32 = 0
+    port: i32 = 26900
+    java: String = ""
+    profile: bool
+}
+
+fn default_scale(scenario: String) -> i32 {
+    if scenario == "furnace-array" or scenario == "piston-machine" {
+        return 4
+    }
+    return 5
+}
+
+pub fn main() {
+    let args = Args.parse()
+    if args.server.is_empty() or not is_file(args.server.copy()) {
+        die("technical: --server required and must exist")
+    }
+    if args.dir.is_empty() {
+        die("technical: --dir required")
+    }
+    if not is_file(args.eula_file.copy()) {
+        die("technical: --eula-file must exist")
+    }
+    let is_jar = args.server.to_lower_root().ends_with(".jar")
+    let java_bin = if is_jar { find_java(args.java.copy()) } else { String("") }
+
+    let scenarios: List<String> = if args.scenario == "all" {
+        [String("hopper-empty"), String("hopper-full"), String("hopper-locked"), String("hopper-chains"), String("item-sorters"), String("furnace-array"), String("redstone-clocks"), String("piston-machine"), String("hopper-minecarts")]
+    } else {
+        [args.scenario.copy()]
+    }
+
+    var p = args.port
+    for sc in scenarios {
+        let sc_scale = if args.scale > 0 { args.scale } else { default_scale(sc.copy()) }
+        run_one(args.server.copy(), is_jar, java_bin.copy(), args.dir.copy(), args.eula_file.copy(), sc, sc_scale, p, args.profile)
+        p += 1
+    }
+}

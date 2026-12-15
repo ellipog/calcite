@@ -34,7 +34,7 @@ import world.water_blocks.{frosted_neighbour_changed, frosted_placed, frosted_ti
 import world.game_events.{post, post_at_block}
 import world.event_source.{EventSource}
 import worldgen.access.{BlockAccess}
-import worldgen.facts.{DOWN, EAST, FULL, Facts, LAVA_FLUID, NORTH, SIGNAL_COMPARATOR, SIGNAL_REPEATER, SOUTH, UP, WATER_FLUID, WEST, clockwise, horizontal, opposite, step_x, step_y, step_z}
+import worldgen.facts.{DOWN, EAST, FULL, Facts, LAVA_FLUID, NEIGH_DIODE, NEIGH_HOPPER, NEIGH_LAMP, NEIGH_NONE, NEIGH_PISTON, NEIGH_TORCH, NEIGH_WIRE, NORTH, SIGNAL_COMPARATOR, SIGNAL_REPEATER, SOUTH, TICK_COMPARATOR, TICK_DIODE, TICK_LAMP, TICK_NONE, TICK_OBSERVER, TICK_TORCH, UP, WATER_FLUID, WEST, clockwise, horizontal, opposite, step_x, step_y, step_z}
 import worldgen.interval.{Thrown}
 import worldgen.portal_shape.{PortalShape, find_any_shape}
 import worldgen.shapes.{can_occupy, coral_die_tick, fire_with_age, heart_updated, is_in_playlist_mode, leaf_distance, touches_water}
@@ -392,8 +392,8 @@ fn copper_bulb_check<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state:
 // with flags 2 as that changes.
 fn hopper_check<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
     let enabled = not try has_neighbour_signal(f, level, x, y, z, true)
-    if enabled != f.get_bool(state, "enabled") {
-        _ = level.set_block_limited(x, y, z, try f.with_bool(state, "enabled", enabled), 2, UPDATE_LIMIT)
+    if enabled != f.state_enabled(state) {
+        _ = level.set_block_limited(x, y, z, f.with_enabled_fast(state, enabled), 2, UPDATE_LIMIT)
     }
 }
 
@@ -681,7 +681,66 @@ fn holds_nothing<L: BlockAccess>(level: L, x: i32, y: i32, z: i32) -> bool ! Thr
 /// with the orientation `o` the experimental redstone carries, none where there's none (CAL-704).
 pub fn on_neighbour_changed<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, state: u32, x: i32, y: i32, z: i32, source: u32, moved: bool, o: Orientation?) ! Thrown {
     let Env { facts: f, .. } = e
-    let kind = f.neighbour_class(f.block(state))
+    let block = f.block(state)
+    let nk = f.neighbour_kind(block)
+    if nk == NEIGH_NONE {
+        return
+    }
+    if nk == NEIGH_WIRE {
+        if source == f.ids.redstone_wire and level.redstone_experiments() {
+            return
+        }
+        if try can_survive(e, level, state, x, y, z) {
+            try update_power_strength(f, mut level, state, x, y, z, o, false)
+        } else {
+            level.drop_resources(f, state, x, y, z, none, none, none)
+            _ = try remove_block(f, mut level, x, y, z)
+        }
+        return
+    }
+    if nk == NEIGH_DIODE {
+        let here = try level.state(f, x, y, z)
+        if f.block(here) != block {
+            return
+        }
+        if try can_survive(e, level, state, x, y, z) {
+            try diode_check(f, mut level, state, x, y, z)
+            return
+        }
+        let be = if f.has_block_entity(state) { level.block_entity_tag(x, y, z) } else { none }
+        level.drop_resources(f, state, x, y, z, be, none, none)
+        _ = try remove_block(f, mut level, x, y, z)
+        for d in 0..6 {
+            level.update_neighbours(x + step_x(d), y + step_y(d), z + step_z(d), block)
+        }
+        return
+    }
+    if nk == NEIGH_LAMP {
+        let lit = f.state_lit(state)
+        if lit != try has_neighbour_signal(f, level, x, y, z, true) {
+            if lit {
+                level.schedule_block(block, x, y, z, 4, 0)
+            } else {
+                _ = level.set_block_limited(x, y, z, f.with_lit_fast(state, true), 2, UPDATE_LIMIT)
+            }
+        }
+        return
+    }
+    if nk == NEIGH_TORCH {
+        if f.state_lit(state) == try torch_powered(f, level, state, x, y, z) and not level.will_tick_this_tick(block, x, y, z) {
+            level.schedule_block(block, x, y, z, 2, 0)
+        }
+        return
+    }
+    if nk == NEIGH_PISTON {
+        try check_if_extend(f, mut level, state, x, y, z)
+        return
+    }
+    if nk == NEIGH_HOPPER {
+        try hopper_check(f, mut level, state, x, y, z)
+        return
+    }
+    let kind = f.neighbour_class(block)
     if kind == "BlockBehaviour" {
         return
     }
@@ -1036,6 +1095,50 @@ pub fn tick_block<L: BlockAccess + BlockLevel + RandomSource + PushUps>(e: Env, 
     let Env { facts: f, .. } = e
     let state = try level.state(f, x, y, z)
     if f.block(state) != block {
+        return
+    }
+    let tk = f.tick_kind(block)
+    if tk == TICK_NONE {
+        return
+    }
+    if tk == TICK_OBSERVER {
+        if f.state_powered(state) {
+            _ = level.set_block_limited(x, y, z, f.with_powered_fast(state, false), 2, UPDATE_LIMIT)
+        } else {
+            _ = level.set_block_limited(x, y, z, f.with_powered_fast(state, true), 2, UPDATE_LIMIT)
+            level.schedule_block(block, x, y, z, 2, 0)
+        }
+        try update_in_front(f, mut level, state, x, y, z)
+        return
+    }
+    if tk == TICK_DIODE {
+        if try diode_locked(f, level, state, x, y, z) {
+            return
+        }
+        let powered = f.state_powered(state)
+        let on = try diode_input(f, level, state, x, y, z) > 0
+        if powered and not on {
+            _ = level.set_block_limited(x, y, z, f.with_powered_fast(state, false), 2, UPDATE_LIMIT)
+        } else if not powered {
+            _ = level.set_block_limited(x, y, z, f.with_powered_fast(state, true), 2, UPDATE_LIMIT)
+            if not on {
+                level.schedule_block(block, x, y, z, diode_delay(f, state), VERY_HIGH)
+            }
+        }
+        return
+    }
+    if tk == TICK_COMPARATOR {
+        try comparator_refresh(f, mut level, state, x, y, z)
+        return
+    }
+    if tk == TICK_LAMP {
+        if f.state_lit(state) and not try has_neighbour_signal(f, level, x, y, z, true) {
+            _ = level.set_block_limited(x, y, z, f.with_lit_fast(state, false), 2, UPDATE_LIMIT)
+        }
+        return
+    }
+    if tk == TICK_TORCH {
+        try torch_tick(f, mut level, state, x, y, z)
         return
     }
     let kind = f.tick_class(block)
@@ -1565,7 +1668,7 @@ fn update_in_front<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u
     let back = opposite(facing)
     let (fx, fy, fz) = (x + step_x(back), y + step_y(back), z + step_z(back))
     let block = f.block(state)
-    let up: i32? = if f.is_a(block, "ObserverBlock") { none } else { some(UP) }
+    let up: i32? = if f.is_observer(block) { none } else { some(UP) }
     let o = level.initial_orientation(some(back), up)
     level.neighbour_changed_with(fx, fy, fz, block, o)
     level.update_neighbours_except(fx, fy, fz, block, facing, o)
@@ -1577,7 +1680,7 @@ fn update_in_front<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u
 // way, `withFront` (CAL-704).
 fn torch_neighbours<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
     let block = f.block(state)
-    let front: i32? = if f.is_a(block, "RedstoneWallTorchBlock") { some(opposite(try facing_of(f, state))) } else { none }
+    let front: i32? = if f.is_wall_torch(block) { some(opposite(try facing_of(f, state))) } else { none }
     let o = level.initial_orientation(front, some(UP))
     for d in 0..6 {
         level.update_neighbours_with(x + step_x(d), y + step_y(d), z + step_z(d), block, with_front_of(o, d))
@@ -1587,7 +1690,7 @@ fn torch_neighbours<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: 
 // `RedstoneTorchBlock.hasNeighborSignal`: whether what the torch is on gives it a signal, the
 // block below, or behind a wall torch, `RedstoneWallTorchBlock`'s.
 fn torch_powered<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, z: i32) -> bool ! Thrown {
-    if f.is_a(f.block(state), "RedstoneWallTorchBlock") {
+    if f.is_wall_torch(f.block(state)) {
         let back = opposite(try facing_of(f, state))
         return try has_signal(f, r, x + step_x(back), y + step_y(back), z + step_z(back), back, true)
     }
@@ -1601,9 +1704,9 @@ fn torch_powered<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, z: 
 fn torch_tick<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
     let powered = try torch_powered(f, level, state, x, y, z)
     level.forget_toggles()
-    if f.get_bool(state, "lit") {
+    if f.state_lit(state) {
         if powered {
-            _ = level.set_block_limited(x, y, z, try f.with_bool(state, "lit", false), 3, UPDATE_LIMIT)
+            _ = level.set_block_limited(x, y, z, f.with_lit_fast(state, false), 3, UPDATE_LIMIT)
             if level.torch_toggled(x, y, z, true) {
                 level.level_event(TORCH_BURNOUT, x, y, z, 0)
                 let now = try level.state(f, x, y, z)
@@ -1611,7 +1714,7 @@ fn torch_tick<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x
             }
         }
     } else if not powered and not level.torch_toggled(x, y, z, false) {
-        _ = level.set_block_limited(x, y, z, try f.with_bool(state, "lit", true), 3, UPDATE_LIMIT)
+        _ = level.set_block_limited(x, y, z, f.with_lit_fast(state, true), 3, UPDATE_LIMIT)
     }
 }
 
@@ -1633,12 +1736,12 @@ pub fn diode_input<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, z
         return s
     }
     let behind = try r.state(f, bx, by, bz)
-    return s.max(if f.block(behind) == f.ids.redstone_wire { f.get_int(behind, "power") ?? 0 } else { 0 })
+    return s.max(if f.block(behind) == f.ids.redstone_wire { f.wire_power(behind) } else { 0 })
 }
 
 // `RepeaterBlock.getDelay`: twice its `delay`.
 fn diode_delay(f: Facts, state: u32) -> i32 {
-    return (f.get_int(state, "delay") ?? 1) * 2
+    return f.state_delay(state) * 2
 }
 
 // `DiodeBlock.checkTickOnNeighbor`, a repeater's: unless it's locked, where it's powered or
@@ -1658,7 +1761,7 @@ fn diode_check<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, 
     if try diode_locked(f, level, state, x, y, z) {
         return
     }
-    let powered = f.get_bool(state, "powered")
+    let powered = f.state_powered(state)
     let on = try diode_input(f, level, state, x, y, z) > 0
     if powered == on or level.will_tick_this_tick(block, x, y, z) {
         return
@@ -1843,16 +1946,38 @@ fn update_power_strength<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, l
 // `state`, and the blocks around it and the six beside it told, in the order a `HashSet` of them
 // gives.
 fn wire_power<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
+    if level.wire_stable_hit(x, y, z) {
+        return
+    }
     let target = try wire_target(f, level, x, y, z)
-    if (f.get_int(state, "power") ?? 0) == target {
+    if f.wire_power(state) == target {
+        level.wire_stable_mark(x, y, z)
         return
     }
     if try level.state(f, x, y, z) == state {
-        _ = level.set_block_limited(x, y, z, try f.with_int(state, "power", target), 2, UPDATE_LIMIT)
+        let (edits_before, rev_before) = level.wire_rev_stamp()
+        _ = level.set_block_limited(x, y, z, f.wire_with_power(state, target), 2, UPDATE_LIMIT)
+        let (edits_after, rev_after) = level.wire_rev_stamp()
+        if edits_after == edits_before + 1 and rev_after == rev_before {
+            level.wire_stable_mark(x, y, z)
+        }
     }
     let wire = f.ids.redstone_wire
-    for (px, py, pz) in hash_set_order(x, y, z) {
-        level.update_neighbours(px, py, pz, wire)
+    let b0 = bucket_of(x, y, z)
+    let b1 = bucket_of(x, y - 1, z)
+    let b2 = bucket_of(x, y + 1, z)
+    let b3 = bucket_of(x, y, z - 1)
+    let b4 = bucket_of(x, y, z + 1)
+    let b5 = bucket_of(x - 1, y, z)
+    let b6 = bucket_of(x + 1, y, z)
+    for bucket in 0u32..16 {
+        if b0 == bucket { level.update_neighbours(x, y, z, wire) }
+        if b1 == bucket { level.update_neighbours(x, y - 1, z, wire) }
+        if b2 == bucket { level.update_neighbours(x, y + 1, z, wire) }
+        if b3 == bucket { level.update_neighbours(x, y, z - 1, wire) }
+        if b4 == bucket { level.update_neighbours(x, y, z + 1, wire) }
+        if b5 == bucket { level.update_neighbours(x - 1, y, z, wire) }
+        if b6 == bucket { level.update_neighbours(x + 1, y, z, wire) }
     }
 }
 
@@ -1872,14 +1997,20 @@ fn wire_target<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32) -> i32 ! 
 // doesn't, or below it where it doesn't, one less.
 fn incoming_wire<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32) -> i32 ! Thrown {
     var most = 0
+    var above_checked = false
+    var above_conducts = false
     for i in 0..4 {
         let d = horizontal(i)
         let (nx, nz) = (x + step_x(d), z + step_z(d))
         let next = try r.state(f, nx, y, nz)
         most = most.max(wire_power_of(f, next))
         if redstone_conductor_at(f, r, next, nx, y, nz) {
-            let above = try r.state(f, x, y + 1, z)
-            if not redstone_conductor_at(f, r, above, x, y + 1, z) {
+            if not above_checked {
+                above_checked = true
+                let above = try r.state(f, x, y + 1, z)
+                above_conducts = redstone_conductor_at(f, r, above, x, y + 1, z)
+            }
+            if not above_conducts {
                 most = most.max(wire_power_of(f, try r.state(f, nx, y + 1, nz)))
             }
         } else {
@@ -1891,30 +2022,7 @@ fn incoming_wire<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32) -> i32 
 
 // `getWireSignal`: the state's power if it's wire, else 0.
 fn wire_power_of(f: Facts, state: u32) -> i32 {
-    if f.block(state) != f.ids.redstone_wire {
-        return 0
-    }
-    return f.get_int(state, "power") ?? 0
-}
-
-// The block at x, y, z and the six beside it, added in `Direction`'s order to a `HashSet` of 16
-// buckets, as it iterates them: by the bucket each one's `Vec3i.hashCode`, spread as
-// `HashMap.hash` spreads it, falls in, then in the order they came within one.
-fn hash_set_order(x: i32, y: i32, z: i32) -> List<(i32, i32, i32)> {
-    var all = List<(i32, i32, i32)>()
-    all.push((x, y, z))
-    for d in 0..6 {
-        all.push((x + step_x(d), y + step_y(d), z + step_z(d)))
-    }
-    var out = List<(i32, i32, i32)>()
-    for bucket in 0u32..16 {
-        for (px, py, pz) in all {
-            if bucket_of(px, py, pz) == bucket {
-                out.push((px, py, pz))
-            }
-        }
-    }
-    return out
+    return f.wire_power(state)
 }
 
 // The bucket of 16 a `HashSet` puts the position at x, y, z in.

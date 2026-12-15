@@ -6,7 +6,7 @@ module world.chunk
 import protocol.play.{ChunkData, Heightmap as SentHeightmap}
 import std.palette.{BitStorage, Packed, PalettedContainer, Strategy}
 import world.biome_palette.{BiomeContainer}
-import world.block_facts.{poi_states}
+import world.block_facts.{block_entity_blocks, block_entity_names, poi_states}
 import world.block_flags.{AIR, FLUID, FLUID_RANDOMLY_TICKING, LIGHT_EMISSION_SHIFT, RANDOMLY_TICKING, state_flags}
 import world.blocks.{first_states}
 import world.state_shapes.{ShapeTable, StateRow}
@@ -32,6 +32,10 @@ const HEIGHTMAP_SHIFT: i32 = 24
 
 // The bit in a state's entry for a state that's a point of interest, `PoiTypes.hasPoi` (CAL-160).
 const POI: u32 = 1073741824
+
+// The bit in a state's entry for `minecraft:comparator`, used to skip `update_output_signal`
+// when no comparator exists in the section(s) within 2 horizontal blocks.
+const COMPARATOR: u32 = 2147483648
 
 struct BlockStatesData {
     extra: List<StateRow> = List<StateRow>()
@@ -89,6 +93,15 @@ impl BlockStates {
         let firsts = first_states()
         mark(mut flags, firsts, motion, heightmap_bit(OCEAN_FLOOR_WG) | heightmap_bit(OCEAN_FLOOR) | heightmap_bit(MOTION_BLOCKING))
         mark(mut flags, firsts, motion_no_leaves, heightmap_bit(MOTION_BLOCKING_NO_LEAVES))
+        let be_names = block_entity_names()
+        let be_pairs = block_entity_blocks()
+        var bp = 0usize
+        while bp + 1 < be_pairs.len() {
+            if be_names[usize(be_pairs[bp + 1])] == "minecraft:comparator" {
+                mark(mut flags, firsts, [i32.wrap(be_pairs[bp])], COMPARATOR)
+            }
+            bp += 2
+        }
         let strategy = Strategy.block_states(u32.wrap(flags.len()))
         var empty_sections = List<Shared<Section>>()
         empty_sections.reserve(usize(biomes))
@@ -355,6 +368,7 @@ pub struct Section {
     ticking_fluid_count: i32
     light_count: i32 = 0
     poi_count: i32 = 0
+    comparator_count: i32 = 0
     y_mask: u16 = 0u16
     y_counts: List<u16> = List<u16>()
 }
@@ -451,8 +465,11 @@ impl Section {
         if old == state {
             return old
         }
-        let old_flags = table.flags(old)
-        let new_flags = if state == AIR_STATE { AIR } else { table.flags(state) }
+        let old_flags = table.entry(old)
+        let new_flags = if state == AIR_STATE { AIR } else { table.entry(state) }
+        if old_flags == new_flags {
+            return old
+        }
         let was_empty = self.non_empty_count == 0
         self.count(old_flags, -1)
         if state != AIR_STATE {
@@ -502,6 +519,9 @@ impl Section {
         if flags & POI != 0 {
             self.poi_count += by
         }
+        if flags & COMPARATOR != 0 {
+            self.comparator_count += by
+        }
         if flags & RANDOMLY_TICKING != 0 {
             self.ticking_count += by
         }
@@ -521,8 +541,9 @@ impl Section {
         self.ticking_fluid_count = 0
         self.light_count = 0
         self.poi_count = 0
+        self.comparator_count = 0
         for (state, n) in self.block_container.counts() {
-            self.count(table.flags(state), i32.wrap(n))
+            self.count(table.entry(state), i32.wrap(n))
         }
         self.y_counts.clear()
         self.y_mask = if self.non_empty_count == 0 { 0u16 } else { 0xFFFFu16 }
@@ -632,6 +653,10 @@ impl Section {
 
     pub fn may_have_pois(self) -> bool {
         return self.poi_count != 0 or self.block_container.bits() > 8
+    }
+
+    pub fn has_comparator(self) -> bool {
+        return self.comparator_count > 0
     }
 
     /// How many blocks aren't air, take random ticks, hold a fluid, and hold a fluid that takes
@@ -1350,6 +1375,23 @@ impl Chunk {
         return self.tick_mask
     }
 
+    /// Whether the section containing `y` holds at least one comparator block.
+    pub fn section_has_comparator(self, y: i32) -> bool {
+        let sec = (y >> 4) - (self.bottom >> 4)
+        if sec < 0 or usize.wrap(sec) >= self.place.len() {
+            return false
+        }
+        let idx = usize.wrap(sec)
+        let p = self.place[idx]
+        if p != SHARED {
+            return self.mine[usize(p)].has_comparator()
+        }
+        if let s = self.kept[idx] {
+            return s.value.has_comparator()
+        }
+        return false
+    }
+
     /// Scans all remaining ticking sections (`sec_idx >= start_sec`, `section_count <= 64`)
     /// starting at `(start_sec, start_roll)`, returning `(next_rv, hit_sec, hit_roll, lx, ly, lz,
     /// state, flags)` where `hit_roll == -1` means no remaining roll hit a ticking block or fluid.
@@ -1572,13 +1614,15 @@ impl Chunk {
         self.section_hashes = none
         let state_entry = table.entry(state)
         let hm_all: u32 = (1u32 << (HEIGHTMAP_SHIFT + WORLD_SURFACE)) | (1u32 << (HEIGHTMAP_SHIFT + OCEAN_FLOOR)) | (1u32 << (HEIGHTMAP_SHIFT + MOTION_BLOCKING)) | (1u32 << (HEIGHTMAP_SHIFT + MOTION_BLOCKING_NO_LEAVES))
-        if (state_entry & hm_all) == 0u32 {
-            self.update_heightmaps_uncounted(table, x, y, z)
-        } else {
-            _ = self.update_heightmap(table, MOTION_BLOCKING, x, y, z, state)
-            _ = self.update_heightmap(table, MOTION_BLOCKING_NO_LEAVES, x, y, z, state)
-            _ = self.update_heightmap(table, OCEAN_FLOOR, x, y, z, state)
-            _ = self.update_heightmap(table, WORLD_SURFACE, x, y, z, state)
+        if (table.entry(old) & hm_all) != (state_entry & hm_all) {
+            if (state_entry & hm_all) == 0u32 {
+                self.update_heightmaps_uncounted(table, x, y, z)
+            } else {
+                _ = self.update_heightmap(table, MOTION_BLOCKING, x, y, z, state)
+                _ = self.update_heightmap(table, MOTION_BLOCKING_NO_LEAVES, x, y, z, state)
+                _ = self.update_heightmap(table, OCEAN_FLOOR, x, y, z, state)
+                _ = self.update_heightmap(table, WORLD_SURFACE, x, y, z, state)
+            }
         }
         return some(old)
     }
