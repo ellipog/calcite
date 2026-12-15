@@ -1497,18 +1497,21 @@ fn data_of(reply: String) -> String? {
     return none
 }
 
-// The console plugin's methods, called as a management server client calls them: an answer, a
-// refusal with its text as the error's data, cut at 1 KiB on a character's edge, and output that
-// isn't JSON and a failed host call answered with no data, none of them a fault. On the set clock,
-// an answer that takes three milliseconds spends more than the client's quarter of the console's
-// ten, so the client's next call in that tick isn't run: it's answered with no data and a warning,
-// and isn't a fault. The rawrpc plugin's answer isn't UTF-8, so it isn't JSON either. The
-// spinner's spin past its ten milliseconds is stopped and answered with no data, a fault that
-// disables it. Then the console's panic, answered with no data, disables it and so takes its
-// methods away. The nocap plugin, without the capability, is refused its method. Natively the
-// plugins are trusted; the WASM ones aren't, and the operator grants the others the capability
-// (CAL-2090).
-fn rpc(dir: String, wasm: bool) {
+// Has each call into the console end with the host's thread held up `ns` on the set clock, a stall
+// that takes no CPU time, from a new tick (CAL-1967).
+fn console_stalls(server: mut Network, ns: u64) {
+    if let d = mut server.driver {
+        assert(d.host.set_call_stall("console", ns), "no set clock")
+        d.host.new_tick()
+    }
+}
+
+// The rpc plugins on a management server, its world in `world`, on the set clock, so calls take
+// no time unless a test says and none runs past a budget on a slow machine (CAL-2090). The
+// console, the spinner and rawrpc are granted the capability, the first two with ten milliseconds
+// a tick, and one fault disables a plugin. Natively the plugins are trusted; the WASM ones aren't,
+// and the operator grants the others the capability. What loading said goes in `said`.
+fn rpc_rig(dir: String, wasm: bool, world: str, said: mut List<String>) -> Rig {
     let plugins = join(dir.copy(), "plugins/rpc")
     var caps = String()
     for id in ["console", "spinner", "rawrpc"] {
@@ -1521,10 +1524,7 @@ fn rpc(dir: String, wasm: bool) {
     // The console's panic disables it, and a refusal would too if it were a fault.
     settings.fault_limit = 1
     var host = PluginHost.start(settings, [])
-    // Calls take no time unless `console_takes` says, so none runs past a budget on a slow
-    // machine.
     host.use_set_clock()
-    var said = List<String>()
     for n in host.take_notices() {
         match n {
             Notice.Refused(id, problem) => panic("{id}: {why(problem, Locale.En)}"),
@@ -1534,18 +1534,37 @@ fn rpc(dir: String, wasm: bool) {
             _ => {},
         }
     }
-    let refused = "refused {STATUS_MISSING_CAPABILITY}"
-    let loading: List<String> = if wasm { ["nocap denied management_rpc", refused] } else { [refused] }
-    var wrong = List<String>()
-    if said != loading { wrong.push("loading: {said}") }
-    let console = host.find("console")!
-    let spinner = host.find("spinner")!
     let net = Net.new()!
-    var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir.copy(), "rpc-world"), false)
+    var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir, world), false)
     server.set_access(Access.empty(false))
     server.install_plugins(host)
     let port = server.listen("127.0.0.1", 0)!
-    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// What loading the rpc plugins says: the nocap plugin, without the capability, is refused its
+// method, and on WASM its request for the capability is denied first.
+fn rpc_loading(wasm: bool) -> List<String> {
+    let refused = "refused {STATUS_MISSING_CAPABILITY}"
+    return if wasm { ["nocap denied management_rpc", refused] } else { [refused] }
+}
+
+// The console plugin's methods, called as a management server client calls them: an answer, a
+// refusal with its text as the error's data, cut at 1 KiB on a character's edge, and output that
+// isn't JSON and a failed host call answered with no data, none of them a fault. On the set clock,
+// an answer that takes three milliseconds spends more than the client's quarter of the console's
+// ten, so the client's next call in that tick isn't run: it's answered with no data and a warning,
+// and isn't a fault. The rawrpc plugin's answer isn't UTF-8, so it isn't JSON either. The
+// spinner's spin past its ten milliseconds is stopped and answered with no data, a fault that
+// disables it. Then the console's panic, answered with no data, disables it and so takes its
+// methods away. The nocap plugin, without the capability, is refused its method (CAL-2090).
+fn rpc(dir: String, wasm: bool) {
+    var said = List<String>()
+    var rig = rpc_rig(dir, wasm, "rpc-world", mut said)
+    var wrong = List<String>()
+    if said != rpc_loading(wasm) { wrong.push("loading: {said}") }
+    let console = rig.server.driver!.host.find("console")!
+    let spinner = rig.server.driver!.host.find("spinner")!
     let answers: List<(str, str)> = [
         (#"{"jsonrpc":"2.0","id":1,"method":"plugin:console/echo","params":[1,"a"]}"#, #"{"jsonrpc":"2.0","id":1,"result":[1,"a"]}"#),
         (#"{"jsonrpc":"2.0","id":2,"method":"plugin:console/echo"}"#, #"{"jsonrpc":"2.0","id":2,"result":null}"#),
@@ -1608,6 +1627,39 @@ fn rpc(dir: String, wasm: bool) {
     stopped(mut rig)
 }
 
+// The console's echo with the host's thread held up as each call ends, a stall that takes no CPU
+// time, on the set clock (CAL-1967, CAL-2090). Held up 40 ms, past its ten milliseconds but within
+// its backstop of 50 ms, the call is charged its CPU time, none, and answered. Held up 60 ms, past
+// the backstop, it's over its budget whatever its CPU time: answered with no data, and a fault on
+// the wall clock that disables the console and takes its method away.
+fn rpc_held(dir: String, wasm: bool) {
+    var said = List<String>()
+    var rig = rpc_rig(dir, wasm, "rpc-held-world", mut said)
+    var wrong = List<String>()
+    if said != rpc_loading(wasm) { wrong.push("loading: {said}") }
+    let console = rig.server.driver!.host.find("console")!
+    let stalls: List<(i32, u64)> = [(1, 40000000), (2, 60000000), (3, 0)]
+    var answered = List<String>()
+    for (id, stall) in stalls {
+        console_stalls(mut rig.server, stall)
+        answered.push(ask_server(mut rig.server, "\{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"plugin:console/echo\",\"params\":[{id}]\}"))
+    }
+    let want: List<String> = [String(#"{"jsonrpc":"2.0","id":1,"result":[1]}"#), internal_error(2), String(#"{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"Method not found","data":"Method not found: plugin:console/echo"}}"#)]
+    if answered != want { wrong.push("answered: {answered}") }
+    let row = rig.server.driver!.host.plugins[console].stats.value.handlers[SLOT_RPC]
+    if row.calls != 2 or row.faults != 1 or row.budget_hits != 1 { wrong.push("the rpc row: {row.calls} calls, {row.faults} faults, {row.budget_hits} over budget") }
+    if rig.server.driver!.host.plugins[console].enabled { wrong.push("the console is still enabled") }
+    var faults = List<String>()
+    if let d = mut rig.server.driver {
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n { faults.push("{f.plugin} {kind_of(f.kind)}: {f.message}") }
+        }
+    }
+    if faults.len() != 1 or not faults[0].starts_with("console OverBudget") or not faults[0].contains("on the wall clock") { wrong.push("faults: {faults}") }
+    assert(wrong.is_empty(), "rpc-held, {if wasm { "WASM" } else { "native" }}: {wrong}")
+    stopped(mut rig)
+}
+
 // Runs the part `name` of the checks on the plugins in `dir`.
 fn run_part(dir: String, name: String, wasm: bool) {
     for p in ROUTE_PARTS {
@@ -1644,6 +1696,8 @@ fn run_part(dir: String, name: String, wasm: bool) {
         deadlines(dir)
     } else if name == "rpc" {
         rpc(dir, wasm)
+    } else if name == "rpc-held" {
+        rpc_held(dir, wasm)
     } else if name == "held" {
         held(dir)
     } else if name == "stops" {
@@ -1713,7 +1767,7 @@ pub fn main() {
             remove_dir_all(dir)!
             continue
         }
-        var parts: List<str> = ["calls", "calls", "budget50", "budget10", "equal", "relay", "timings", "capped", "ranks-chat", "ranks-ranks", "rpc"]
+        var parts: List<str> = ["calls", "calls", "budget50", "budget10", "equal", "relay", "timings", "capped", "ranks-chat", "ranks-ranks", "rpc", "rpc-held"]
         // Waiting takes unsafe code, which a WASM plugin can't run, so the sleeper is native's.
         // So is the store's fuel, which only a WASM caller has.
         if wasm {
