@@ -6,8 +6,8 @@
 ///   is flushed and then closed by `Network.drain_instances` before it returns, its chunks' and
 ///   points of interest's threads letting go, and its entities' store, both where nothing took it
 ///   and where their thread did.
-/// - `anvil`: an Anvil world's region file, short of a whole sector as a crash leaves one and open
-///   on its IO thread, is left byte for byte as it was, and nothing's logged.
+/// - `anvil`: an Anvil world's region files, open on its IO threads, are left byte for byte as they
+///   were, nothing's logged, and the threads still write what they're handed after the step.
 /// - `opened_so_far`: stores opened as the server starts and let go as it returns an error, as a
 ///   store that fails to open or an `--rng-*` argument that doesn't read has it, flush and close
 ///   their instance before the error's returned.
@@ -26,14 +26,14 @@ import server.link.{Link}
 import server.log.{Entry}
 import server.network.{LoginSettings, Network, StatusInfo}
 import server.status.{ServerStatus}
-import std.fs.{is_dir, kind as file_kind, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.fs.{is_dir, kind as file_kind, list, make_dir_all, read, remove_dir_all, temp_dir, write}
 import std.net.{Net}
 import std.thread.{sleep}
 import std.time.{Instant}
 import storage.level.{Spawn}
 import storage.pin.{PinProblem, journal_refusal, pin_first, pin_path}
 import storage.region.{Compression}
-import storage.regions.{RegionStorage, encode_tag}
+import storage.regions.{encode_tag}
 import storage.store.{DimensionStores, InstanceRead, RecordKind, StorageInstance, StoreId, StoreOwners}
 import storage.world.{join}
 import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, stopped}
@@ -251,44 +251,72 @@ fn instance(v: Vanilla, what: str, entity_thread: bool) {
 
 // --- Row 1: Anvil's region files left as they are ---
 
-// A region file in `folder` with a chunk at 31, 31, which the server doesn't load, cut short of a
-// whole sector, as a crash can leave one: reading it opens it, and only a close pads it.
-fn short_region(folder: String) -> List<u8> {
-    var lines = List<Entry>()
-    var storage = RegionStorage.new(folder.copy(), false)
-    let far = ChunkPos { x: 31, z: 31 }
-    var m = JavaHashMap<String, Tag>()
-    m.insert(String("xPos"), Tag.Int(31))
-    m.insert(String("zPos"), Tag.Int(31))
-    var longs: List<i64> = []
-    for i in 0..600usize {
-        longs.push(i64.wrap(i) * 2654435761)
+// Steps the loop, with no tick, till each level's chunk, POI and entity threads have done all
+// they were asked: each does what it's asked in order and says so after. Whether they all said so
+// within 20 seconds.
+fn io_done(rig: mut Rig) -> bool {
+    var probes = rig.server.preflush_io_probes()
+    let start = unsafe { Instant.now() }
+    while let (_, p) = probes.pop() {
+        var r = p
+        while r.next() == none {
+            if unsafe { Instant.now() }.secs_since(start) >= 20.0 {
+                return false
+            }
+            rig.wait_step()
+            unsafe { sleep(1000000) }
+        }
     }
-    m.insert(String("data"), Tag.LongArray(longs))
-    let one: List<(ChunkPos, List<u8>?)> = [(far, some(encode_tag(Tag.Compound(m), Compression.Stored)))]
-    storage.write(one, 1700000000, mut lines)!
-    storage.close()!
-    let path = "{folder}/r.0.0.mca"
-    let whole = read(path.copy())!
-    let cut = whole[..whole.len() - 1000]
-    write(path, cut.copy())!
-    return cut
+    return true
 }
 
+// The files in `folder`, by name, with their bytes.
+fn files_in(folder: String) -> List<(String, List<u8>)> {
+    var names = list(folder.copy())!
+    names.sort()
+    var files = List<(String, List<u8>)>()
+    for name in names {
+        files.push((name.copy(), read("{folder}/{name}")!))
+    }
+    return files
+}
+
+// The Overworld's records kept in Anvil's region files, with what the server saved written and its
+// IO threads idle, so nothing but the step could change a file: the step leaves every region file
+// byte for byte as it was, and the threads as they were, writing what they're handed after it, where
+// a drain would have closed the files and sealed the threads.
 fn anvil(v: Vanilla) {
     fresh("anvil")
     let net = Net.new()!
     var owners = StoreOwners.new()
     let dim = "{folder_of("anvil")}/dim0"
-    let before = short_region("{dim}/region")
-    check(before.len() % 4096 != 0, "anvil: the region file isn't short of a sector")
     let stores = owners.open_anvil(overworld(), dim.copy(), false)!
     var rig = served(v, net, stores, "anvil", false)
-    let path = "{dim}/region/r.0.0.mca"
-    check(read(path.copy())! == before, "anvil: the region file changed as the chunk beside it loaded")
+    let region = "{dim}/region"
+    rig.server.save_everything()
+    check(io_done(mut rig), "anvil: the IO threads didn't write what the server saved")
+    let before = files_in(region.copy())
+    check(not before.is_empty(), "anvil: the server saved no region file")
     let lines = rig.server.drain_instances()
     check(lines.is_empty(), "anvil: lines: {lines.len()}")
-    check(read(path.copy())! == before, "anvil: the region file changed as the server let go of it")
+    check(files_in(region.copy()) == before, "anvil: the region files changed as the server let go of them")
+
+    // Still writing: a block changed after the step is saved, and its region file written, as the
+    // ticks after hand it on. A sealed thread would answer as though it had written it, and write
+    // nothing till it's unsealed.
+    let reply = answer(mut rig, String("setblock 0 -54 0 minecraft:diamond_block"))
+    check(reply.contains("Changed the block"), "anvil: the block wasn't changed: {reply}")
+    rig.server.save_everything()
+    var written = false
+    for _ in 0..400 {
+        rig.tick()
+        check(io_done(mut rig), "anvil: the IO threads didn't answer after the step")
+        if files_in(region.copy()) != before {
+            written = true
+            break
+        }
+    }
+    check(written, "anvil: nothing the server saved after the step was written, as if the step had sealed its IO threads")
     finished(mut rig, "anvil", false)
 }
 
