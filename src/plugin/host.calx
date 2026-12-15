@@ -22,6 +22,7 @@ import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFAC
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_MOB_EFFECT}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks, packet_bytes, sendable}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
+import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
 import plugin.permissions.{PermissionProvider}
 import plugin.service_host.{MAX_RANDOM_BYTES, ServiceHost}
 import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
@@ -40,7 +41,7 @@ import std.random.{Random}
 import world.attributes.{broken}
 import world.blocks.{STATE_COUNT}
 import world.modes.{GameType}
-import world.mob.{MobOrder, goal_driven, queue_order, species_named}
+import world.mob.{ENDER_DRAGON, MANNEQUIN, MobOrder, goal_driven, queue_order, species_named}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
 
@@ -151,6 +152,28 @@ impl GoalEditReg {
     }
 }
 
+/// A plugin's change to pathfinding, as `path_malus_set` or `path_block_type_set` made it at its
+/// load (CAL-2138): the plugin, by its place among the host's; and where `block`, the path type
+/// `path_type` the block state `state` is given, else the malus `malus` the mob type `target`, by
+/// its entity type ID, has for `path_type`.
+pub struct PathEditReg {
+    pub plugin: u32
+    pub block: bool = false
+    pub target: String = String()
+    pub state: u32 = 0
+    pub path_type: u8
+    pub malus: f32 = 0.0f32
+}
+
+impl PathEditReg {
+    // Whether it sets what `other` sets, so the later of the two is a conflict.
+    fn overlaps(self, other: PathEditReg) -> bool {
+        if self.block != other.block { return false }
+        if self.block { return self.state == other.state }
+        return self.target == other.target and self.path_type == other.path_type
+    }
+}
+
 pub struct Registration {
     pub worldgen: Map<String, Claim> = Map<String, Claim>()
     /// The mob types whose AI it replaces, by entity type ID (CAL-1568).
@@ -158,6 +181,8 @@ pub struct Registration {
     /// The goal edits of every plugin enabled before it, then its own, in the order they were
     /// made (CAL-1853).
     pub goals: List<GoalEditReg> = List<GoalEditReg>()
+    /// The path edits of every plugin enabled before it, then its own, as `goals` (CAL-2138).
+    pub paths: List<PathEditReg> = List<PathEditReg>()
     pub permission_priority: i32? = none
     pub events: Map<u32, u32> = Map<u32, u32>()
     pub custom: PluginRegistries
@@ -633,6 +658,8 @@ pub struct Bindings {
     /// The enabled plugins' goal edits, in load order, then each plugin's in call order
     /// (CAL-1853).
     pub goal_edits: Shared<List<GoalEditReg>> = Shared(List<GoalEditReg>())
+    /// The enabled plugins' path edits, in the same order (CAL-2138).
+    pub path_edits: Shared<List<PathEditReg>> = Shared(List<PathEditReg>())
     pub plugin: u32
     pub net: NetCall = NetCall()
     pub event: EventCall? = none
@@ -751,6 +778,23 @@ impl Bindings {
         self.hooks = Shared(registration.hooks)
         self.next_subscription = registration.next_subscription
         self.goal_edits = Shared(registration.goals)
+        self.path_edits = Shared(registration.paths)
+    }
+
+    /// The path edits of the plugin `plugin` let go, as it's disabled (CAL-2138): whether it had
+    /// any.
+    pub fn drop_path_edits(mut self, plugin: u32) -> bool {
+        var kept = List<PathEditReg>()
+        var dropped = false
+        for r in self.path_edits.value {
+            if r.plugin == plugin {
+                dropped = true
+            } else {
+                kept.push(r.copy())
+            }
+        }
+        if dropped { self.path_edits = Shared(kept) }
+        return dropped
     }
 
     /// The goal edits of the plugin `plugin` let go, as it's disabled (CAL-1853): whether it had
@@ -872,7 +916,7 @@ impl CoreState {
         var e = self.changes()
         if e.value.load == none {
             let b = self.bindings else panic("registration outside plugin dispatch")
-            e.value.load = some(Registration { custom: b.custom.value.copy(), hooks: b.hooks.value.copy(), next_subscription: b.next_subscription, goals: b.goal_edits.value.copy() })
+            e.value.load = some(Registration { custom: b.custom.value.copy(), hooks: b.hooks.value.copy(), next_subscription: b.next_subscription, goals: b.goal_edits.value.copy(), paths: b.path_edits.value.copy() })
         }
         return e
     }
@@ -1409,6 +1453,41 @@ impl CoreHost {
         if let reg = mut e.value.load { reg.goals.push(kept) }
         return (leave(s, e, STATUS_OK), given)
     }
+
+    // A path edit kept with the plugin's load registration, `edit` for its plugin's (CAL-2138), as
+    // a goal edit is: a block state's of a state some block has, custom blocks' as numbered so
+    // far.
+    fn path_edit(self, ctx: CtxToken, edit: own PathEditReg) -> i32 {
+        if self.features & (1u64 << FEATURE_PROVIDERS) == 0 { return STATUS_UNSUPPORTED }
+        var s = unsafe { state_at(self.state) }
+        if not ctx.in_load() or s.value.bindings == none {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        let plugin = s.value.bindings!.plugin
+        if not s.value.reserve(edit.target.len() + PATH_EDIT_BYTES) { return exhausted(s) }
+        var e = s.value.registration()
+        if edit.block and edit.state >= e.value.load!.custom.state_total() { return leave(s, e, STATUS_BAD_ARGUMENT) }
+        var clash = false
+        for r in e.value.load!.paths {
+            if r.overlaps(edit) { clash = true }
+        }
+        if clash { return leave(s, e, STATUS_CONFLICT) }
+        var kept = edit
+        kept.plugin = plugin
+        if let reg = mut e.value.load { reg.paths.push(kept) }
+        return leave(s, e, STATUS_OK)
+    }
+}
+
+// What a path edit counts against its load's effect budget, besides its type's name (CAL-2138).
+const PATH_EDIT_BYTES: usize = 24
+
+// Whether a block state can have the path type `t` of itself, `getPathTypeFromState`, so a plugin
+// may give it one (CAL-2138).
+fn block_path_type(t: u32) -> bool {
+    let types = [PATH_TYPE_BLOCKED, PATH_TYPE_OPEN, PATH_TYPE_DROP_DOWN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_FENCE, PATH_TYPE_LAVA, PATH_TYPE_WATER, PATH_TYPE_RAIL, PATH_TYPE_FIRE, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_LEAVES, PATH_TYPE_STICKY, PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_DAMAGE_CAUTIOUS]
+    return types.contains(t)
 }
 
 // What an order counts against a call's effect budget, kept or replaced.
@@ -1832,6 +1911,24 @@ impl HostV1 for CoreHost {
         let (status, handle) = self.goal_edit(ctx, GoalEditReg { plugin: 0, target: target.copy(), targets: selector == GOAL_SELECTOR_TARGETS, kind: GOAL_EDIT_ADD, priority: priority, flags: flags, every_tick: every_tick }, selector)
         if status == STATUS_OK { out = handle }
         return status
+    }
+
+    // Pathfinding as plugins change it at their load (CAL-2138): a mob type's maluses, which hold
+    // over what its goals set, and the path types of block states, the same for every mob, as the
+    // level's path types are kept for all of them. A second change of the same malus or state is
+    // refused, `conflict`, as goal edits are. No search moves the mannequin, which has no AI, or the
+    // dragon, which its phases fly, so neither takes maluses.
+    fn path_malus_set(mut self, ctx: CtxToken, target: String, path_type: u32, malus: f32) -> i32 {
+        if path_type > PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER or not malus.is_finite() or malus < -1.0f32 { return STATUS_BAD_ARGUMENT }
+        if not valid_target(target) or target == "*" { return STATUS_BAD_ARGUMENT }
+        let species = species_named(target) else return STATUS_UNSUPPORTED
+        if species == MANNEQUIN or species == ENDER_DRAGON { return STATUS_UNSUPPORTED }
+        return self.path_edit(ctx, PathEditReg { plugin: 0, target: target.copy(), path_type: u8.wrap(path_type), malus: malus })
+    }
+
+    fn path_block_type_set(mut self, ctx: CtxToken, state: u32, path_type: u32) -> i32 {
+        if not block_path_type(path_type) { return STATUS_BAD_ARGUMENT }
+        return self.path_edit(ctx, PathEditReg { plugin: 0, block: true, state: state, path_type: u8.wrap(path_type) })
     }
 
     fn permission_invalidate(mut self, ctx: CtxToken) -> i32 {

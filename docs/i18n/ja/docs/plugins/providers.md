@@ -63,8 +63,10 @@ permissions = "ranks"
 | `goal_remove(target, selector, goal, priority)` | なし。[モブのゴール](#mob-goals)のとおり、モブの種類のゴールからゴールを取り除きます。 | `providers` がなければ `missing_capability`。どのバニラのゴールにもない名前は `not_found`。村人など、ゴールで動くモブでない種類は `unsupported`。0 と 1 以外のセレクター、`*` や名前空間付き ID でない対象、-1 より小さい優先度は `bad_argument`。以前の変更が扱っているゴールは `conflict`。読み込み後は `wrong_phase`。 |
 | `goal_move(target, selector, goal, priority, to)` | なし。ゴールに優先度 `to` を与えます。 | `goal_remove` と同じで、0 より小さい `to` は `bad_argument`。 |
 | `goal_add(target, selector, priority, flags, every_tick)` | ゴールのハンドル。ゴールの `goal` 呼び出しの対象です。プラグインの読み込み中に `@goal` が代わりに作ります。 | `not_found` を除いて `goal_remove` と同じで、0 より小さい優先度や、1、2、4、8 の合計でない flags は `bad_argument`。 |
+| `path_malus_set(target, path_type, malus)` | なし。[経路のコスト](#path-costs)のとおり、モブの種類の経路タイプに対するマルスを設定します。 | `providers` がなければ `missing_capability`。モブでない種類は `unsupported`。`*` や名前空間付き ID でない対象、存在しない経路タイプ、有限でないか -1 より小さいマルスは `bad_argument`。以前の変更が設定したマルスは `conflict`。読み込み後は `wrong_phase`。 |
+| `path_block_type_set(state, path_type)` | なし。ブロックステートに経路タイプを与えます。 | `providers` がなければ `missing_capability`。どのブロックにもないステートや、ブロックがそれ自体では持てない経路タイプは `bad_argument`。以前の変更がタイプを与えたステートは `conflict`。読み込み後は `wrong_phase`。 |
 
-まだホストにないもの：`provider_call_next`、`provider_call_vanilla`、`auth_complete`。これらは `unsupported` を返します。
+まだホストにないもの：`provider_call_next`、`provider_call_vanilla`、`auth_complete`、`block_state_resolve`。これらは `unsupported` を返します。
 
 ## パーミッションチェック {#permission-checks}
 
@@ -202,6 +204,50 @@ pub fn go_home(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool ! AbiErro
 フォールトした呼び出し、時間切れになった呼び出し、エラーを返した呼び出しは、`can_use` と `can_continue` ではいいえと答え、ほかのフェーズでは何もしません。プラグインが応答できない `stop` では、ゴールが移動のコントロールを持っていればモブの経路を捨て、ターゲットのコントロールを持っていればターゲットを外します。ティックの途中で無効になったプラグインには、それ以上何も問い合わせず、次のティックまでいいえと答えたものとして扱います。次のティックでその変更は元に戻ります。取り除いたゴールは戻り、移したゴールは元の優先度に戻り、プラグイン独自のゴールは `stop` を呼ばずに取り除かれます。そのゴールが動作中だったモブは、上と同じように経路とターゲットを捨てます。`"mob_ai"` の取得で AI が置き換えられている種類は、プラグインのゴールも含めてゴールを動かしません。
 
 プラグインのゴールを持つ種類は、ゴールが各モブの番の途中でプラグインを呼び出すため、ワーカースレッドでは動かず、サーバーのスレッドだけで動きます。プラグインのゴールにはティック時間がかかります。すぐに答えるゴールを持つゾンビ 200 体と、ほかのモブ 400 体では、1 つのリージョンで 1 ティックあたり 3.7 ms、4 つのリージョンに分けると 1.9 ms 増えました。ゴールを取り除いたり移したりするだけなら、種類はワーカースレッドで動き続けます。
+
+## 経路のコスト {#path-costs}
+
+プラグインは、経路探索を取得しなくても、モブの経路のコストを変えられます。`path_malus_set` はモブの種類の[経路タイプ](../../../../../docs/plugins/api/types.md#pathtype)に対するマルス（バニラの `setPathfindingMalus`）を設定し、`path_block_type_set` は経路探索がブロックステートに与える経路タイプを指定します。どちらも `providers` 権限が必要で、プラグインの読み込み中にしか使えません。
+
+```calx
+import calcite.{AbiError, GlobalCtx, PATH_TYPE_DAMAGING, PATH_TYPE_WATER, REGISTRY_BLOCK, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "thorns")
+pub struct Thorns {
+    paths: Paths
+}
+
+// Zombies keep out of water, and every mob's paths keep a block away from thorns.
+pub struct Paths {}
+
+impl Part for Paths {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.path_malus_set(String("minecraft:zombie"), PATH_TYPE_WATER, -1.0f32)
+        let thorns = try ctx.registry_register(REGISTRY_BLOCK, String("thorns"), try nbt(#"{template: "minecraft:short_grass"}"#))
+        let state = try ctx.block_states_register(thorns, try nbt(#"{}"#))
+        try ctx.path_block_type_set(state, PATH_TYPE_DAMAGING)
+    }
+}
+
+fn nbt(snbt: str) -> List<u8> ! AbiError {
+    let ok(tag) = parse_snbt(String(snbt)) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return to_bytes(tag)
+}
+```
+
+ブロックの登録には `registries` 権限も必要です。
+
+- マルスはその種類のすべてのモブに適用されます。それ以降に作られるモブには最初から、すでに読み込まれているモブには次のティックから適用されます。種類自体のマルスよりも、またモブのゴールやナビゲーションが後で加える変更（飼い主についていくオオカミの水のマルスなど）よりも優先されます。-1 はその経路タイプのブロックに経路を通さず、0 は何も加えず、それより大きい値はそのブロックに入る一歩ごとにその値を加えます。
+- ブロックステートの経路タイプは、次のティックからすべてのモブに適用されます。周りの開けたブロックはバニラと同じようにそのステートからタイプを受け取り、`damaging` のステートの隣は `damaging_in_neighbor` になります。そのコストは、マルスで変えない限り 8 です。ステートに与えられるのは、ブロックがそれ自体で持てるタイプだけです：`blocked`、`open`、`drop_down`、`powder_snow`、`fence`、`lava`、`water`、`rail`、`fire`、`damaging`、`door_open`、`door_wood_closed`、`door_iron_closed`、`leaves`、`sticky`、`avoid_in_air`、`damage_cautious`。
+- `block_state_resolve` がホストに入るまで、バニラのステートの ID を名前で調べる方法はありません。それまでは、`block_states_register` が返す、プラグイン自身のブロックのステートにタイプを与えてください。
+- 同じ種類と経路タイプに対する 2 つ目のマルスや、同じステートに対する 2 つ目の経路タイプは、このプラグインからでもほかのプラグインからでも `conflict` を返すので、先に読み込まれたプラグインの設定が残ります。
+- どの経路探索もプラグインを呼び出さないので、モブはワーカースレッドで探索を続け、記録は同じように再生されます。
+- モブはすでに見つけた経路を次の経路を探すまで使い続けるので、変更もその取り消しも、それ以降にモブが見つける経路にだけ影響します。
+
+プラグインが無効になるか、その変更を行わなくなったバージョンにリロードされると、変更は次のティックで元に戻ります。モブは、ゴールが加えた変更を含めて種類のマルスに戻り、ステートは本来の経路タイプに戻ります。
 
 ## プロバイダー {#providers}
 

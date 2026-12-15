@@ -249,7 +249,7 @@ import world.loot.{Attacked, context_float_exact, context_int_exact, provider_st
 import world.item_tracker.{PathStep, Tracker, Sent, cart_steps_bytes, delta_bytes, delta_rot_bytes, lp_vec3_bytes, path_sync_bytes, section_of, steps_properties}
 import world.movement.{AXIS_Y, MovementStates, Mover, collide_along, lit_campfire, meets}
 import world.path_ahead.{PathAhead, PathAsk, find_ahead, parse_paths_ahead}
-import world.paths.{PathTypeCache}
+import world.paths.{PathTable, PathTypeCache}
 import math.mth.{RAD_TO_DEG, floor as mth_floor, round_double, round_float, table_atan2, table_cos, table_sin}
 import std.java.math.{acos as strict_acos, cos as strict_cos, sin as strict_sin}
 import random.xoroshiro.{mix_stafford13}
@@ -4716,6 +4716,11 @@ pub struct Network {
     goal_frames: Map<usize, GoalFrame> = Map<usize, GoalFrame>()
     goal_turn: List<GoalTurn> = List<GoalTurn>()
     pub goal_turns_left: u64 = 0
+    // What plugins change of pathfinding (CAL-2138): the table as it was read from the plugin
+    // host, the edits' version and the host it was read at.
+    path_table: PathTable = PathTable()
+    path_version: u64 = 0
+    path_host: u64 = 0
     // How many times a player has come into a level, which orders each level's players.
     entries: u64 = 0
     level_name: String = "world"
@@ -11313,6 +11318,8 @@ impl Network {
         // What plugins change of mob types' goals from this tick, before any goal runs in it
         // (CAL-1853).
         self.set_goal_edits()
+        // And of pathfinding, before any mob finds its way in it (CAL-2138).
+        self.set_path_edits()
         self.link.tick(now)
         self.settle_plugin_terrain()
         self.services.tick(now, mut self.logs, mut self.link)
@@ -22325,6 +22332,39 @@ impl Network {
             if self.entities[d] == none { continue }
             var es = self.take_entities(d)
             es.list.edit_mob_goals(self.goal_table, species)
+            self.put_entities(d, es)
+        }
+    }
+
+    // What plugins change of pathfinding from this tick (CAL-2138): the maluses of every mob of a
+    // type whose pins change pinned again, and where the types of block states change, the living
+    // facts' types made again and the path types every level kept forgotten. Nothing here is read
+    // by a search under way, as none runs between ticks.
+    fn set_path_edits(mut self) {
+        let version = if let driver = self.driver { driver.host.path_version } else { 0u64 }
+        if version == self.path_version and self.plugin_hosts == self.path_host { return }
+        let table = if let driver = self.driver { driver.host.path_table() } else { PathTable() }
+        var species = Set<i32>()
+        for (s, _) in self.path_table.maluses { species.insert(s) }
+        for (s, _) in table.maluses { species.insert(s) }
+        let blocks_changed = table.blocks != self.path_table.blocks
+        self.path_version = version
+        self.path_host = self.plugin_hosts
+        self.path_table = table
+        if let lf = mut self.living_facts { lf.take_path_edits(self.path_table) }
+        var fresh: LivingFacts? = none
+        if let kept = self.kept_living_facts { fresh = some(kept.value.copy()) }
+        if let held = fresh.take() {
+            var lf = held
+            lf.take_path_edits(self.path_table)
+            self.kept_living_facts = some(Shared(lf))
+        }
+        if species.is_empty() and not blocks_changed { return }
+        for d in 0..self.entities.len() {
+            if self.entities[d] == none { continue }
+            var es = self.take_entities(d)
+            es.list.pin_mob_maluses(self.path_table, species)
+            if blocks_changed { es.list.forget_path_types() }
             self.put_entities(d, es)
         }
     }
@@ -56926,6 +56966,8 @@ impl Network {
     fn read_living_tags(mut self, lf: mut LivingFacts, f: Facts) {
         // The goals plugins change, as the tick last read them (CAL-1853).
         lf.goal_edits = self.goal_table.copy()
+        // And pathfinding (CAL-2138).
+        lf.take_path_edits(self.path_table)
         if let items = self.items {
             lf.apply_sound_sets(items)
         }
@@ -107521,6 +107563,35 @@ impl Network {
         let es = self.take_entities(d)
         let out = es.list.mob(id).target_unchecked()
         self.put_entities(d, es)
+        return out
+    }
+
+    /// The mob `id` of the level `d`: its own maluses, those its searches read with what plugins
+    /// pinned over them, and its path's nodes (CAL-2138).
+    pub fn mob_costs_for_test(mut self, d: usize, id: i32) -> (List<f32>, List<f32>, List<(i32, i32, i32)>) {
+        let es = self.take_entities(d)
+        let nav = es.list.mob(id).live_navigation()
+        var nodes = List<(i32, i32, i32)>()
+        if let p = nav.path {
+            for n in p.nodes {
+                nodes.push((n.x, n.y, n.z))
+            }
+        }
+        let out = (nav.maluses.copy(), nav.costs(), nodes)
+        self.put_entities(d, es)
+        return out
+    }
+
+    /// The path types the living facts give each block state, and for which computations each is
+    /// pathfindable, then the same of the living facts kept for a reload (CAL-2138).
+    pub fn path_types_for_test(self) -> List<(List<u8>, List<u8>)> {
+        var out = List<(List<u8>, List<u8>)>()
+        if let lf = self.living_facts {
+            out.push(lf.paths.tables_for_test())
+        }
+        if let kept = self.kept_living_facts {
+            out.push(kept.value.paths.tables_for_test())
+        }
         return out
     }
 

@@ -1279,4 +1279,20 @@ int32_t calcite_v1_goal_add(uint64_t ctx, const uint8_t* target_ptr, size_t targ
     return t->goal_add(t->host, ctx, target_ptr, target_len, selector, priority, flags, every_tick, out);
 }
 
+int32_t calcite_v1_path_malus_set(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t path_type, float malus) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 156u || (size_t)t->struct_size < offsetof(CalciteHostV1, path_malus_set) + sizeof(t->path_malus_set) || t->path_malus_set == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->path_malus_set(t->host, ctx, target_ptr, target_len, path_type, malus);
+}
+
+int32_t calcite_v1_path_block_type_set(uint64_t ctx, uint32_t state, uint32_t path_type) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 157u || (size_t)t->struct_size < offsetof(CalciteHostV1, path_block_type_set) + sizeof(t->path_block_type_set) || t->path_block_type_set == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->path_block_type_set(t->host, ctx, state, path_type);
+}
+
 #endif

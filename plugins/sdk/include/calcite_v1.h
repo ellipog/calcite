@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 156u
+#define CALCITE_V1_FN_COUNT 158u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -309,6 +309,33 @@ extern "C" {
 #define CALCITE_V1_WORLDGEN_STAGE_CARVERS 4u
 #define CALCITE_V1_WORLDGEN_STAGE_FEATURES 5u
 #define CALCITE_V1_WORLDGEN_STAGE_INITIAL_MOBS 6u
+#define CALCITE_V1_PATH_TYPE_BLOCKED 0u
+#define CALCITE_V1_PATH_TYPE_OPEN 1u
+#define CALCITE_V1_PATH_TYPE_WALKABLE 2u
+#define CALCITE_V1_PATH_TYPE_WALKABLE_DOOR 3u
+#define CALCITE_V1_PATH_TYPE_DROP_DOWN 4u
+#define CALCITE_V1_PATH_TYPE_POWDER_SNOW 5u
+#define CALCITE_V1_PATH_TYPE_ON_TOP_OF_POWDER_SNOW 6u
+#define CALCITE_V1_PATH_TYPE_FENCE 7u
+#define CALCITE_V1_PATH_TYPE_LAVA 8u
+#define CALCITE_V1_PATH_TYPE_WATER 9u
+#define CALCITE_V1_PATH_TYPE_WATER_BORDER 10u
+#define CALCITE_V1_PATH_TYPE_RAIL 11u
+#define CALCITE_V1_PATH_TYPE_UNPASSABLE_RAIL 12u
+#define CALCITE_V1_PATH_TYPE_FIRE_IN_NEIGHBOR 13u
+#define CALCITE_V1_PATH_TYPE_FIRE 14u
+#define CALCITE_V1_PATH_TYPE_DAMAGING_IN_NEIGHBOR 15u
+#define CALCITE_V1_PATH_TYPE_DAMAGING 16u
+#define CALCITE_V1_PATH_TYPE_DOOR_OPEN 17u
+#define CALCITE_V1_PATH_TYPE_DOOR_WOOD_CLOSED 18u
+#define CALCITE_V1_PATH_TYPE_DOOR_IRON_CLOSED 19u
+#define CALCITE_V1_PATH_TYPE_BREACH 20u
+#define CALCITE_V1_PATH_TYPE_LEAVES 21u
+#define CALCITE_V1_PATH_TYPE_STICKY 22u
+#define CALCITE_V1_PATH_TYPE_AVOID_IN_AIR 23u
+#define CALCITE_V1_PATH_TYPE_DAMAGE_CAUTIOUS 24u
+#define CALCITE_V1_PATH_TYPE_ON_TOP_OF_DROP_DOWN 25u
+#define CALCITE_V1_PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER 26u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -747,6 +774,8 @@ typedef struct CalciteHostV1 {
     int32_t (*goal_remove)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, const uint8_t* goal_ptr, size_t goal_len, int32_t priority);
     int32_t (*goal_move)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, const uint8_t* goal_ptr, size_t goal_len, int32_t priority, int32_t to);
     int32_t (*goal_add)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, int32_t priority, uint32_t flags, uint32_t every_tick, uint64_t* out);
+    int32_t (*path_malus_set)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t path_type, float malus);
+    int32_t (*path_block_type_set)(void* host, uint64_t ctx, uint32_t state, uint32_t path_type);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1260,6 +1289,33 @@ CALCITE_V1_IMPORT("goal_move") int32_t calcite_v1_goal_move(uint64_t ctx, const 
  * that isn't a mob return `unsupported`. (ID 155)
  */
 CALCITE_V1_IMPORT("goal_add") int32_t calcite_v1_goal_add(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t selector, int32_t priority, uint32_t flags, uint32_t every_tick, uint64_t* out);
+/* Sets a mob type's malus for a path type, vanilla's `setPathfindingMalus`, in every mob of the
+ * type: those made from now on, and those already loaded from the next tick. The malus holds over
+ * the type's own and over any change the mob's goals or navigation make to it later, such as a
+ * wolf's water malus while it follows its owner. -1 keeps the mob's paths out of blocks of that
+ * type, 0 makes them cost nothing extra, and a greater value adds that much to each step into one.
+ * As in vanilla, a place a mob may stand in starts as `blocked` and takes each type in the mob's
+ * box whose malus is at least as great, so with a `blocked` malus over 0, places whose types cost
+ * less stay `blocked`. A mob keeps a path it has already found until it looks for another. No path
+ * search calls the plugin, so searches still run on worker threads. A second malus for the same
+ * type and path type, from this plugin or another enabled one, returns `conflict`. When the plugin
+ * is disabled, its mobs go back to their type's own maluses at the next tick. A type that isn't a
+ * mob returns `unsupported`, as do the mannequin and the ender dragon, which no path search moves.
+ * (ID 156)
+ */
+CALCITE_V1_IMPORT("path_malus_set") int32_t calcite_v1_path_malus_set(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t path_type, float malus);
+/* Gives a block state, a custom block's included, the path type pathfinding gives it in place of
+ * the one its block and the world's `pathfinding` block tags give it, for every mob, from the next
+ * tick. A mob keeps a path it has already found until it looks for another. The blocks around it
+ * take their types from it as in vanilla, so the open blocks beside a state given `damaging` are
+ * `damaging_in_neighbor`. Only the types a block can have of itself are taken: `blocked`, `open`,
+ * `drop_down`, `powder_snow`, `fence`, `lava`, `water`, `rail`, `fire`, `damaging`, `door_open`,
+ * `door_wood_closed`, `door_iron_closed`, `leaves`, `sticky`, `avoid_in_air` and
+ * `damage_cautious`. Another type, or a state no block has, returns `bad_argument`. A second type
+ * for the same state, from this plugin or another enabled one, returns `conflict`. When the plugin
+ * is disabled, the states go back to their own types at the next tick. (ID 157)
+ */
+CALCITE_V1_IMPORT("path_block_type_set") int32_t calcite_v1_path_block_type_set(uint64_t ctx, uint32_t state, uint32_t path_type);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
