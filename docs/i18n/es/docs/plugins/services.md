@@ -1,6 +1,6 @@
 ---
 title: Servicios
-description: Funciones que un plugin exporta con un nombre y una versión para que otros plugins las llamen.
+description: Funciones que un plugin exporta con un nombre y una versión para que otros plugins las llamen, y métodos que añade al servidor de gestión.
 ---
 
 # Servicios
@@ -102,6 +102,44 @@ Un servicio paga de la misma forma por los servicios a los que llama: su tiempo 
 
 Una grabación guarda lo que decidió el reloj sobre cada llamada, y una repetición decide cada llamada igual, sea cual sea su propio ritmo. Un servicio repetido corre con el combustible grabado, no con su propio reloj, y a quien llama no se le cobra más de su tiempo que lo que cobró la grabación.
 
+## Métodos RPC de gestión {#management-rpc-methods}
+
+Un plugin también puede añadir métodos a la API JSON-RPC del servidor de gestión, que sus clientes llaman con el secreto de gestión. Cada uno se llama `plugin:<id>/<name>`, con el ID del plugin, así que no puede quitarle el nombre a otro plugin ni a vanilla. Registrar uno requiere la característica y la capacidad `management_rpc`. La capacidad nunca se concede al solicitarla: la concede el operador al confiar en el plugin en `trusted-plugins`, o en `plugins/capabilities.toml`:
+
+```toml
+[plugins.clock]
+grant = ["management_rpc"]
+```
+
+`@rpc_method(name, description:)` se pone en `fn(ctx: GlobalCtx, params: String) -> String`, que también puede fallar con `String` o `AbiError`. Registra el método al cargarse el plugin, así que un plugin al que no se le concede la capacidad no carga. Cada llamada ejecuta la función en el hilo del servidor, en el ámbito global, con el presupuesto del plugin para clientes, como el comando de un jugador: la llamada tiene el presupuesto de tick para ella sola, aparte de las llamadas propias del plugin, y cuando las llamadas para clientes han gastado su parte de un tick, las siguientes de ese tick se omiten. `params` es el `params` de la petición como texto JSON, vacío cuando no lo tiene, y lo que devuelve la función es el resultado, como texto JSON, vacío para `null`. Un fallo con `String` responde con el error -32603 y el texto como su `data`, recortado a 1 KiB como mucho en el borde de un carácter. Un fallo con `AbiError` responde con el mismo error sin `data`. Ninguno cuenta como fallo grave.
+
+Este reloj responde a `plugin:clock/tick` con el tick del servidor:
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{plugin, rpc_method}
+
+@plugin(id: "clock", name: "Clock", version: "1.0.0")
+pub struct Clock {
+    tick: Tick
+}
+
+@rpc_method("tick", description: "The server's tick")
+pub fn tick(ctx: GlobalCtx, params: String) -> String ! String {
+    if not params.is_empty() and params != "[]" { fail String("tick takes no params") }
+    return match ctx.server_tick() {
+        ok(t) => "{t}",
+        err(e) => fail "server_tick failed: {e.name()}",
+    }
+}
+```
+
+Un cliente envía `{"jsonrpc":"2.0","id":1,"method":"plugin:clock/tick"}` y recibe `{"jsonrpc":"2.0","id":1,"result":1234}`.
+
+Un panic, una parada por presupuesto, una llamada omitida o un resultado que no es JSON responden con -32603 sin `data`, con los detalles en el log. Un panic o una parada por presupuesto además escriben un informe de fallo y cuentan como fallo grave, como en cualquier llamada, así que un método debe fallar con un `String` ante unos `params` erróneos en vez de hacer panic: un cliente que sigue enviando una petición que provoca un panic consigue que se desactive el plugin. Los métodos de los plugins solo responden cuando el servidor ya ha arrancado, como los de vanilla. Un método desaparece cuando su plugin se desactiva o se descarga, y una llamada a él responde entonces con -32601, método no encontrado. Una recarga en vivo quita los métodos de la versión antigua y la nueva versión registra los suyos; si la recarga falla, la versión antigua los conserva.
+
+`calcite:plugins` lista los métodos de cada plugin con sus descripciones. `rpc.discover` no los lista, así que su documento sigue siendo el de vanilla. Las llamadas a los métodos de un plugin tienen su propia fila, `rpc`, en sus tiempos. Una grabación guarda las peticiones con el resto de la entrada del servidor, así que una repetición vuelve a ejecutar cada método.
+
 ## Llamadas {#calls}
 
 | Llamada | Hace | Falla con |
@@ -109,6 +147,7 @@ Una grabación guarda lo que decidió el reloj sobre cada llamada, y una repetic
 | `service_export(name, version)` | Exporta un servicio y devuelve su handle. Instancia global, mientras se carga el plugin. | `bad_argument` para un nombre o una versión no válidos, `conflict` cuando el plugin ya exporta ese nombre. |
 | `service_lookup(plugin, name, version)` | Busca un servicio de otro plugin cuya versión cumpla un requisito, como `^1.2`, y devuelve su handle. En una región, en la instancia global y en el hilo de red. | `not_found` cuando el plugin no está cargado o no exporta ese servicio, `bad_argument` para un ID, un nombre o un requisito mal formados. |
 | `service_call(service, function, input)` | Llama a una función de un servicio, por su índice, en el ámbito de quien llama, y devuelve su resultado. El servicio define qué contienen `input` y el resultado. En una región, en la instancia global y en el hilo de red. | Los estados de abajo. |
+| `rpc_register(name, description)` | Registra un método RPC de gestión, `plugin:<id>/<name>`, y devuelve su handle. Instancia global, mientras se carga el plugin. | `bad_argument` para un nombre que no sea de 1 a 64 caracteres de `a-z`, `0-9`, `_`, `-`, `.` y `/`, o que empiece o termine con `/`, o para una descripción de más de 256 bytes; `conflict` cuando el plugin ya registró ese nombre; `missing_capability` sin `management_rpc`. |
 
 Con qué falla `service_call`:
 
@@ -121,4 +160,4 @@ Con qué falla `service_call`:
 | `bad_argument` | `input` supera 1 MiB. |
 | El estado propio del servicio | El servicio falló con un estado negativo, que quien llama recibe sin cambios. No se mantiene nada de lo que hizo. |
 
-Referencia (en inglés): [servicio](../../../../../docs/plugins/api/service.md).
+Referencia (en inglés): [servicio](../../../../../docs/plugins/api/service.md), [rpc](../../../../../docs/plugins/api/rpc.md).
