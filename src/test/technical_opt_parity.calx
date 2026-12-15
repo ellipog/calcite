@@ -5,18 +5,154 @@ module test.technical_opt_parity
 
 import std.crypto.{RsaKey}
 import nbt.tag.{Tag}
-import world.collision.{Aabb}
-import world.entities.{Entities}
+import registry.builtin.{builtin_entries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import world.chunk.{BlockStates}
+import world.collision.{Aabb, CollisionBlocks}
+import world.entities.{Entities, StackSizes}
 import world.hopper_reach.{ReachedBox, ReachedItem}
 import world.item_entity.{ItemEntity}
 import world.item_tracker.{Sent, Tracker}
+import world.living.{Shown}
 import world.minecart.{Minecart}
 import world.pos.{BlockPos}
+import worldgen.facts.{Facts}
 import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, stopped}
 
 fn check(rig: mut Rig, x: i32, y: i32, z: i32, block: String) {
     let result = answer(mut rig, "execute if block {x} {y} {z} {block}")
     assert(result.contains("Test passed"), "expected {x} {y} {z} {block}: {result}")
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(full(String(name)), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+fn cart_facts() -> Facts {
+    return match Facts.new(registry(5, "block"), registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+fn cart_state(f: Facts, name: String) -> u32 {
+    let block = f.block_named(name) else panic("missing block {name}")
+    return f.default_state(block)
+}
+
+struct CartBlocks {
+    container: u32
+    noop: bool
+}
+
+impl CollisionBlocks for CartBlocks {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        return some(if (x, y, z) == (0, 65, 0) { self.container } else { 0 })
+    }
+
+    fn cart_pull_noop(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return self.noop
+    }
+}
+
+struct CartSizes {}
+
+impl StackSizes for CartSizes {
+    fn stack_most(self, stack: Tag) -> i32 {
+        _ = stack
+        return 64
+    }
+}
+
+fn cart_actions(es: mut Entities) -> String {
+    var out = String()
+    for shown in es.take_shown() {
+        match shown {
+            Shown.CartPull((block, at)) => out.push_str(" pull {block} at {at}"),
+            Shown.CartTake(at) => out.push_str(" take at {at}"),
+            _ => out.push_str(" other"),
+        }
+    }
+    return out
+}
+
+fn cart_noop_guard() {
+    let f = cart_facts()
+    let barrel = cart_state(f, String("minecraft:barrel"))
+    let blocks = CartBlocks { container: barrel, noop: true }
+    var quiet = Entities.new()
+    quiet.add_cart(Minecart.placed(3, 11i64, 0.5, 64.0, 0.5, String("minecraft:hopper_minecart")))
+    quiet.hopper_cart_takes(3, f, blocks, CartSizes {})
+    assert(cart_actions(mut quiet).is_empty(), "an empty barrel pull with no other work is elided")
+    let quiet_cart = quiet.lend_cart(3) else panic("no cart")
+    assert(quiet_cart.takes_later and not quiet_cart.consumed and quiet_cart.body.x == 0.5 and quiet_cart.body.y == 64.0 and quiet_cart.body.z == 0.5, "the no-op path keeps takes_later and cart state")
+    quiet.give_back_cart(quiet_cart)
+
+    var queued = Entities.new()
+    queued.add_cart(Minecart.placed(4, 12i64, 0.5, 64.0, 0.5, String("minecraft:hopper_minecart")))
+    queued.shown.push(Shown.Rail(((0, 64, 0), false)))
+    queued.shown_by.push(4)
+    queued.shown_after.push(0)
+    assert(queued.has_post_tick_work(), "detector rail work is queued")
+    queued.hopper_cart_takes(4, f, CartBlocks { container: barrel, noop: true }, CartSizes {})
+    var pulls = 0
+    for shown in queued.take_shown() {
+        if let Shown.CartPull(_) = shown {
+            pulls += 1
+        }
+    }
+    assert(pulls == 1, "other shown work keeps the cart pull queued")
+
+    var moving = Entities.new()
+    moving.add_cart(Minecart.placed(5, 13i64, 0.5, 64.0, 0.5, String("minecraft:hopper_minecart")))
+    moving.hopper_cart_takes(5, f, blocks, CartSizes {})
+    assert(cart_actions(mut moving).is_empty(), "the first empty-container pull is elided")
+    let first_position = moving.cart_put_at(5, (1.5, 64.0, 0.5)) else panic("no first prior position")
+    assert(first_position == (0.5, 64.0, 0.5), "the first track move returns its prior position")
+    moving.hopper_cart_takes(5, f, blocks, CartSizes {})
+    assert(cart_actions(mut moving) == " take at (1.5, 64.0, 0.5)", "takes_later follows the next track step")
+    moving.cart_consumed(5)
+    assert(moving.cart_has_consumed(5), "the cart records a consumed item")
+    let second = moving.cart_put_at(5, (2.5, 64.0, 0.5)) else panic("no second prior position")
+    assert(second == (1.5, 64.0, 0.5) and moving.cart_has_consumed(5), "the consumed state follows the second track move")
+    moving.hopper_cart_takes(5, f, blocks, CartSizes {})
+    assert(cart_actions(mut moving).is_empty(), "a consumed cart does not queue another take this tick")
+    let cart = moving.lend_cart(5) else panic("no cart")
+    assert(cart.takes_later and cart.body.x == 2.5 and cart.body.y == 64.0 and cart.body.z == 0.5, "the later-take state follows the track")
+    moving.give_back_cart(cart)
+}
+
+fn cart_selector(x: i32, z: i32) -> String {
+    return "@e[type=minecraft:hopper_minecart,x={x}.5,y=-57.9,z={z}.5,distance=..1,limit=1,sort=nearest]"
+}
+
+fn cart_items(rig: mut Rig, x: i32, z: i32) -> String {
+    let selector = cart_selector(x, z)
+    let exists = answer(mut rig, "execute if entity {selector}")
+    assert(exists.contains("Test passed"), "no hopper minecart at {x}, {z}: {exists}")
+    return answer(mut rig, "data get entity {selector} Items")
+}
+
+fn expect_cart_item(rig: mut Rig, x: i32, z: i32, item: String, present: bool) {
+    let items = cart_items(mut rig, x, z)
+    if present {
+        assert(items.contains(item), "expected {item} in cart at {x}, {z}: {items}")
+    } else {
+        assert(not items.contains(item), "expected no {item} in cart at {x}, {z}: {items}")
+    }
 }
 
 fn comparator_items(size: i32, count: i32, all_slots: bool, custom: bool) -> String {
@@ -284,6 +420,8 @@ fn hopper_cart_unload_parity(rig: mut Rig) {
 }
 
 pub fn main() {
+    cart_noop_guard()
+    println("ok cart_noop_guard")
     cart_tracking_parity()
     hopper_reach_parity()
     println("ok cart_tracking_and_hopper_reach_parity")
@@ -412,7 +550,53 @@ pub fn main() {
     check(mut rig, 5, -60, 20, String("hopper\{TransferCooldown:5,Items:[\{Slot:0b,id:\"minecraft:stone\",count:2\}]\}"))
     println("ok hopper_pull_above_and_cooldown_keep")
 
-    // 6. Hopper minecart empty-barrel fast path, item_in_section invalidation, and tight entity wake radius:
+    // 6. Empty hopper minecart containers do not move items and resume pulls on the first eligible tick.
+    rig.console(String("setblock 12 -59 20 stone"))
+    rig.console(String("setblock 12 -58 20 rail"))
+    rig.console(String("setblock 12 -57 20 barrel"))
+    rig.console(String("summon minecraft:hopper_minecart 12.5 -57.9 20.5"))
+    let item_near_cart = answer(mut rig, "execute if entity @e[type=minecraft:item,x=12.5,y=-57.8,z=20.5,distance=..1]")
+    assert(not item_near_cart.contains("Test passed"), "no item entity is near the empty barrel cart")
+    let barrel_cart_items = cart_items(mut rig, 12, 20)
+    rig.tick_n(5)
+    let barrel_cart_after = cart_items(mut rig, 12, 20)
+    assert(barrel_cart_after == barrel_cart_items, "an empty barrel leaves cart contents unchanged")
+    expect_cart_item(mut rig, 12, 20, String("minecraft:stone"), false)
+    check(mut rig, 12, -57, 20, String("barrel\{Items:[]\}"))
+    rig.console(String("summon minecraft:item 12.5 -57.8 20.5 \{Item:\{id:\"minecraft:gold_ingot\",count:1\}\}"))
+    rig.tick()
+    expect_cart_item(mut rig, 12, 20, String("minecraft:gold_ingot"), true)
+    rig.console(String("data merge block 12 -57 20 \{Items:[\{Slot:0b,id:\"minecraft:iron_ingot\",count:1\}]\}"))
+    rig.tick()
+    expect_cart_item(mut rig, 12, 20, String("minecraft:gold_ingot"), true)
+    expect_cart_item(mut rig, 12, 20, String("minecraft:iron_ingot"), true)
+    check(mut rig, 12, -57, 20, String("barrel\{Items:[]\}"))
+
+    rig.console(String("setblock 16 -59 20 stone"))
+    rig.console(String("setblock 16 -58 20 rail"))
+    rig.console(String("setblock 16 -57 20 hopper"))
+    rig.console(String("summon minecraft:hopper_minecart 16.5 -57.9 20.5"))
+    let hopper_cart_items = cart_items(mut rig, 16, 20)
+    rig.tick_n(5)
+    assert(cart_items(mut rig, 16, 20) == hopper_cart_items, "an empty hopper leaves cart contents unchanged")
+    expect_cart_item(mut rig, 16, 20, String("minecraft:stone"), false)
+    check(mut rig, 16, -57, 20, String("hopper\{Items:[]\}"))
+    rig.console(String("data merge block 16 -57 20 \{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}"))
+    rig.tick()
+    expect_cart_item(mut rig, 16, 20, String("minecraft:diamond"), true)
+
+    rig.console(String("setblock 20 -59 20 stone"))
+    rig.console(String("setblock 20 -58 20 detector_rail"))
+    rig.console(String("setblock 20 -57 20 barrel"))
+    rig.console(String("summon minecraft:hopper_minecart 20.5 -57.9 20.5"))
+    let detector_cart_items = cart_items(mut rig, 20, 20)
+    rig.tick_n(2)
+    assert(cart_items(mut rig, 20, 20) == detector_cart_items, "queued detector work leaves cart contents unchanged")
+    check(mut rig, 20, -58, 20, String("detector_rail[powered=true]"))
+    check(mut rig, 20, -57, 20, String("barrel\{Items:[]\}"))
+    expect_cart_item(mut rig, 20, 20, String("minecraft:stone"), false)
+
+    // Hopper minecart empty-barrel fast path, item_in_section invalidation, and tight entity wake radius:
     // Barrel above rail + hopper minecart + hopper below + adjacent diagonal sleeping hopper.
     rig.console(String("setblock 8 -60 20 barrel"))
     rig.console(String("setblock 8 -59 20 hopper[facing=down]"))
@@ -426,7 +610,9 @@ pub fn main() {
     check(mut rig, 8, -57, 20, String("barrel\{Items:[]\}"))
     // Now barrel above is empty (fast_cart_pull_empty active). Summon an item entity on the rail: minecart MUST pick it up!
     rig.console(String("summon minecraft:item 8.5 -57.8 20.5 \{Item:\{id:\"minecraft:gold_ingot\",count:1\}\}"))
-    rig.tick_n(20)
+    rig.tick()
+    expect_cart_item(mut rig, 8, 20, String("minecraft:gold_ingot"), true)
+    rig.tick_n(19)
     check(mut rig, 8, -60, 20, String("barrel\{Items:[\{Slot:0b,id:\"minecraft:stone\",count:2\},\{Slot:1b,id:\"minecraft:gold_ingot\",count:1\}]\}"))
     // Adjacent diagonal hopper at (9, -59, 20) stayed asleep; dropping an item directly above it must wake it immediately!
     rig.console(String("summon minecraft:item 9.5 -58.2 20.5 \{Item:\{id:\"minecraft:diamond\",count:1\}\}"))
