@@ -169,6 +169,23 @@ heap-mb = 512
 
 无法使用的设置不会阻止服务器启动：服务器启动时会记录问题所在，在修正之前 `update --plugins` 会以同样的原因停止，也不会更新 Calcite。每个目录已见过的内容按 ID 保存在世界旁边的 `plugin-directory/` 中。
 
+#### 签名静态目录 {#signing-a-static-directory}
+
+自己的目录可以只是静态托管上的普通文件，用 `keys.calx sign-index` 从一个 `.calcite` 包文件夹签名生成：
+
+1. 生成密钥。`calx src/directory/keys.calx dev --dir DIR` 会在 `DIR` 中生成测试用的一次性密钥（根密钥、在线密钥和密钥列表），并打印目录 ID `dev` 以及要填入 `plugin-directory-root-keys` 的根密钥。正式目录则用 `keys.calx new` 生成两个密钥，把根密钥离线保存，再用 `keys.calx sign-keys` 签名密钥列表。这些命令的选项写在 `src/directory/keys.calx` 开头。
+2. 签名索引：
+
+   ```sh
+   calx src/directory/keys.calx sign-index --online ONLINE.pem --online-id ID --keys keys.json \
+       --directory ID --bundles BUNDLES --state STATE --out OUT
+   ```
+
+   `BUNDLES` 中的每个新包都会像官方目录检查上传那样被检查，然后列入索引。`OUT` 中会生成 `keys.json`、`index.json` 和 `blobs/`。
+3. 原样上传 `OUT`，把 `plugin-directory-url` 设为它的地址，`plugin-directory-id` 设为 ID，`plugin-directory-root-keys` 设为根密钥。
+
+请保留 `STATE`，不要对外提供：每个索引都从它上次签名的编号往后编号，而 Calcite 会拒绝比已见过的更旧的索引，以及编号相同的另一个索引。如果丢失了 `STATE`，请用根密钥签名一个 `--index-floor` 大于上一个索引编号的密钥列表。索引有效期为 7 天（可用 `--days` 缩短），且不会超过密钥列表中在线密钥的截止时间，请在到期前重新签名。新包按文件名顺序列入索引，Calcite 把每个插件最后列入的版本当作其最新版本。包离开 `BUNDLES` 后，其版本仍会保留在索引中，直到用 `--withdraw SHA256` 永久撤下。当有包被拒绝或已被 `OUT` 中的索引撤下、密钥列表比 `OUT` 中的旧、索引编号不大于 `OUT` 中的编号，或 `OUT` 中有目录文件以外的内容时，`sign-index` 不会向 `OUT` 写入任何内容。
+
 ### 迁移插件文件 {#migrating-plugin-files}
 
 如果旧版插件文件 API 直接以 `plugins/<id>/` 为根目录，升级时 Calcite 不会自动迁移已有文件。

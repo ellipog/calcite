@@ -59,7 +59,7 @@ import pack.data.{Data}
 import pack.repository.{Repository, Setup, discover, discover_for_boot, ensure_datapacks, fingerprint, is_owned_pack, pack_list, selected_found, try_vanilla_fingerprint, world_datapacks_empty}
 import pack.resources.{Resources}
 import plugin.datapacks.{find_packs}
-import pack.vanilla.{data_path, vanilla_data}
+import pack.vanilla.{data_path, vanilla_data, vanilla_data_disk}
 import protocol.ids.{game_version}
 import registry.components.{ItemCodecs}
 import registry.load.{load_with_plugins}
@@ -953,17 +953,17 @@ fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<Str
     var adv_task: (Receiver<(Shared<Advancements>, List<Entry>)>, Thread)? = none
     var rec_task: (Receiver<(Shared<Recipes>, List<Entry>)>, Thread)? = none
     let have_adv_logs = pre_advs != none or not boot.advancement_logs.is_empty()
-    if pre_advs == none {
+    let have_rec_logs = pre_recs != none or not boot.recipe_logs.is_empty()
+    if not have_adv_logs {
         let rx = Receiver<(Shared<Advancements>, List<Entry>)>()
-        let t = unsafe { Thread.spawn(AdvancementsMaker { registries: registries.copy(), unchecked: not boot.advancement_logs.is_empty(), out: rx.sender() }) }
+        let t = unsafe { Thread.spawn(AdvancementsMaker { registries: registries.copy(), unchecked: false, out: rx.sender() }) }
         adv_task = some((rx, t))
     }
-    if pre_recs == none {
+    if not have_rec_logs {
         let rx = Receiver<(Shared<Recipes>, List<Entry>)>()
         let t = unsafe { Thread.spawn(RecipesMaker { registries: registries.copy(), out: rx.sender() }) }
         rec_task = some((rx, t))
     }
-    var advancements: Shared<Advancements>? = pre_advs
     if have_adv_logs {
         for e in boot.advancement_logs {
             main_log(mut out, e)
@@ -972,8 +972,7 @@ fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<Str
         var rx = pair.0
         let got = rx.wait()
         pair.1.join()
-        if let (advs, lines) = got {
-            advancements = some(advs)
+        if let (_, lines) = got {
             for e in lines {
                 main_log(mut out, e)
             }
@@ -1023,7 +1022,7 @@ fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<Str
             return none
         },
     }
-    var made_world = match World.load_with_plugins(props, seed, registries, boot.chat_types, stems, data, Shared(language.copy()), some(plugins.bindings.custom.copy())) {
+    let made_world = match World.load_with_plugins(props, seed, registries, boot.chat_types, stems, data, Shared(language.copy()), some(plugins.bindings.custom.copy())) {
         ok(w) => w,
         err(message) => {
             join_config_tasks(mut adv_task, mut rec_task)
@@ -1033,41 +1032,27 @@ fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<Str
     }
     configuration.codes = codes
     configuration.pack = offer
+    configuration.drop_full()
     if let pair = adv_task.take() {
+        var rx = pair.0
+        _ = rx.wait()
+        pair.1.join()
+    }
+    // Advancements and recipes are built lazily on first player join, command, or furnace tick;
+    // their boot validation logs are still emitted here in vanilla's order.
+    if have_rec_logs {
+        for e in boot.recipe_logs {
+            main_log(mut out, e)
+        }
+    } else if let pair = rec_task.take() {
         var rx = pair.0
         let got = rx.wait()
         pair.1.join()
-        if let (advs, _) = got {
-            advancements = some(advs)
+        if let (_, rlines) = got {
+            for e in rlines {
+                main_log(mut out, e)
+            }
         }
-    }
-    // With the advancements, and the recipes, as `finalizeRecipeLoading` finishes them as
-    // the server is made.
-    made_world.advancements = some(advancements ?? Shared(Advancements()))
-    match pre_recs {
-        some(recs) => {
-            made_world.recipes = some(recs)
-            for e in boot.recipe_logs {
-                main_log(mut out, e)
-            }
-        },
-        none => {
-            var lines = List<Entry>()
-            var recs = Shared(Recipes())
-            if let pair = rec_task.take() {
-                var rx = pair.0
-                let got = rx.wait()
-                pair.1.join()
-                if let (r, rlines) = got {
-                    recs = r
-                    lines = rlines
-                }
-            }
-            made_world.recipes = some(recs)
-            for e in lines {
-                main_log(mut out, e)
-            }
-        },
     }
     world = some(made_world)
     return some(configuration)
@@ -1679,7 +1664,25 @@ fn world_state_of(folder: WorldFolder?, world: World, rules: Rules, props: Serve
     return WorldState { weather: weather, clocks: clocks, borders: borders, advance_time: rules.advance_time, advance_weather: rules.advance_weather, pause_when_empty: props.pause_when_empty_seconds, max_world_size: props.max_world_size, max_chained: props.max_chained_neighbor_updates, water_source_conversion: rules.water_source_conversion, lava_source_conversion: rules.lava_source_conversion, seeds: seeds, spawn_rules: rules.spawn, random_tick_speed: rules.random_tick_speed, fire_spread_radius: rules.fire_spread_radius, max_snow: rules.max_snow, natural_regeneration: rules.natural_regeneration, cramming: rules.cramming, sleeping_percentage: rules.sleeping_percentage, max_block_modifications: rules.max_block_modifications, trader: trader, trader_seed: trader_seed, tickets: tickets, sequences: sequences, block_drops: rules.block_drops, mob_griefing: rules.mob_griefing, mob_drops: rules.mob_drops, entity_drops: rules.entity_drops, damage_rules: rules.damage, movement_check: rules.movement_check, allow_flight: props.allow_flight, portal_delay: rules.portal_delay, portal_creative_delay: rules.portal_creative_delay, nether_portals: rules.nether_portals, pearls_vanish: rules.pearls_vanish, global_sounds: rules.global_sounds, keep_inventory: rules.keep_inventory, show_death_messages: rules.show_death_messages, show_advancement_messages: rules.show_advancement_messages, pvp: rules.pvp, locator_bar: rules.locator_bar, universal_anger: rules.universal_anger, forgive_dead_players: rules.forgive_dead_players, projectiles_can_break_blocks: rules.projectiles_can_break_blocks, explosions: rules.explosions, scoreboard: scoreboard, scheduled: scheduled, boss_bars: boss_bars, fights: fights, game_rules: rules.map.copy(), stopwatches: stopwatches, raids: raids, raid_seeds: raid_seeds }
 }
 
+fn tune_system_malloc() {
+    // Cap glibc per-thread arenas (M_ARENA_MAX = -8) so short-lived and idle worker threads
+    // (zlib/libcurl/libcrypto) share arenas instead of retaining ~388 KiB per thread.
+    unsafe {
+        match CLibrary.open(String("libc.so.6")) {
+            ok(lib) => {
+                let sym = lib.symbol(String("mallopt"))
+                if not sym.is_null() {
+                    let f = sym.to_fn<extern "C" fn(i32, i32) -> i32>()
+                    _ = f(-8, 2)
+                }
+            },
+            err(_) => {},
+        }
+    }
+}
+
 pub fn main() ! String {
+    tune_system_malloc()
     let started = unsafe { Timestamp.now() }
     // Calcite's own options, and the rest, which are vanilla's (CAL-507).
     let parts = split(args())
@@ -2495,6 +2498,14 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     var world = loaded_world else return
     if let d = world_data {
         world.set_data(d)
+    } else {
+        var data_lines = List<Entry>()
+        if let ok(data) = vanilla_data_disk(data_path(), mut data_lines) {
+            world.set_data(Shared(data))
+        }
+        for e in data_lines {
+            out.entry("ServerMain", e)
+        }
     }
     // A dimension whose folder a `..` takes out of `dimensions`, which only a zip pack's entry or
     // a hand-made `world_gen_settings` names, stops the server as vanilla's `createLevels` throws
@@ -3039,7 +3050,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     }
     let took = unsafe { Instant.now() }.nanos_since(start)
     say(mut out, Level.Info, "Done ({seconds(took - level_from)})! For help, type \"help\"", Look.Quiet)
-    if let d = mut network.driver { d.host.post_listen() }
+    if let d = mut network.driver.value { d.host.post_listen() }
     plugin_notices(mut network, mut out)
     if let announce = props.announce_player_achievements {
         network.announce_achievements(announce)
@@ -3268,7 +3279,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, config.auto_upgrade, server_locale, config.plugin_directory()))
     var cold_exec = false
     run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, hang_diag, responder, mut restarter, mut updater, update_exe.copy(), config.auto_update_when.copy(), mut cold_exec, mut out)
-    if let d = mut network.driver { d.host.shutdown() }
+    if let d = mut network.driver.value { d.host.shutdown() }
     network.clear_plugin_players()
     plugin_notices(mut network, mut out)
     if let saved = network.finish_cli_profile() {
@@ -3377,7 +3388,7 @@ pub fn replay(network: mut Network, path: String, out: mut Log) ! String {
         }
     }
     let report = network.report()
-    if let d = mut network.driver { d.host.shutdown() }
+    if let d = mut network.driver.value { d.host.shutdown() }
     network.clear_plugin_players()
     plugin_notices(mut network, mut out)
     if not report.same() {
@@ -3610,7 +3621,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
         // the old server had (CAL-909).
         let handed_input = restarter.probation(mut out)
         if restarter.parent_released() {
-            if let d = mut network.driver { d.host.release_services() }
+            if let d = mut network.driver.value { d.host.release_services() }
             // And answers the hang guard itself (CAL-1958).
             if let r = responder.take() {
                 _ = unsafe { Thread.spawn(r) }
@@ -4228,7 +4239,7 @@ fn updater_locale(updater: mut Updater?, loc: Locale) {
 // language, of a plugin disabled for its faults (CAL-1563).
 fn plugin_notices(network: mut Network, out: mut Log) {
     network.flush_plugin_posts()
-    let (limit, window, notices) = if let d = mut network.driver {
+    let (limit, window, notices) = if let d = mut network.driver.value {
         if not d.host.has_notices() { return }
         (usize.wrap(d.host.settings.fault_limit), d.host.settings.fault_window_seconds, d.host.take_notices())
     } else { return }
