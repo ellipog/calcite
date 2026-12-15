@@ -6,11 +6,12 @@
 module test.plugin_carry
 
 import java.uuid.{Uuid}
-import plugin.abi_v1.{VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_HOLOGRAM}
+import plugin.abi_v1.{VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM}
 import plugin.carry.{Carried, VERSION, rebase}
 import plugin.services.{Delivery, Firing, Follows, Message, Place, Post, PostSnapshot, Randoms, Scheduled, Scheduler, SchedulerSnapshot, Target}
 import plugin.storage.{Owner, SessionRecord}
-import plugin.virtual.{FakeBlock, Live, MAX_BLOCKS, MAX_OBJECTS, MAX_SEEN, Spec}
+import plugin.virtual.{EidPool, FAKE_FIRST, FAKE_LAST, FakeBlock, Live, MAX_BLOCKS, MAX_ENTITY_BYTES, MAX_OBJECTS, MAX_SEEN, MAX_SEEN_ENTITIES, Spec, read_spec}
+import std.nbt.{encode_any, parse_snbt}
 
 fn check(okay: bool, why: String) {
     if not okay {
@@ -111,7 +112,7 @@ fn virtuals() {
     let spec = Spec { world: "minecraft:overworld", blocks: [FakeBlock { x: 1, y: -64, z: -3, state: 7 }, FakeBlock { x: 2, y: 319, z: 9, state: 0 }] }
     c.virtuals = [(1u64, Live { plugin: "live", kind: VIRTUAL_KIND_FAKE_BLOCK, spec: spec.copy(), viewers: [steve] }), (3u64, Live { plugin: "else", kind: VIRTUAL_KIND_FAKE_BLOCK, spec: Spec { world: "minecraft:the_nether", blocks: [] }, viewers: [] })]
     let bytes = c.encode()
-    check(bytes[0] == VERSION and VERSION == 3, "objects write version three")
+    check(bytes[0] == 3, "fake blocks alone write version three")
     let back = Carried.decode(bytes.copy())!
     check(back.encode() == bytes and back.virtual_next == 4 and back.virtuals == c.virtuals, "objects round trip")
 
@@ -128,7 +129,7 @@ fn virtuals() {
     ahead.virtual_next = 3
     check(refused(ahead.encode()), "an ID past the next")
     var unbuilt = c.copy()
-    unbuilt.virtuals[1].1.kind = VIRTUAL_KIND_HOLOGRAM
+    unbuilt.virtuals[1].1.kind = 3u32
     check(refused(unbuilt.encode()), "an unbuilt kind")
     var far = c.copy()
     far.virtuals[0].1.spec.blocks[0].x = 30000000
@@ -217,9 +218,127 @@ fn post_carry() {
 pub fn main() {
     pending()
     virtuals()
+    virtual_entities()
     round_trip()
     rebasing()
     folding()
     post_carry()
     println("ok")
+}
+
+// A fake entity's or a hologram's spec as a call gives it, numbered `eid` from the pool.
+fn fake_spec(kind: u32, snbt: str, eid: i32) -> Spec {
+    var tag = List<u8>()
+    encode_any(parse_snbt(String(snbt))!, mut tag)
+    var spec = read_spec(kind, tag, 100, none)!
+    if let e = mut spec.entity { e.eid = eid }
+    return spec
+}
+
+// Fake entities and holograms (CAL-2075): carried in a version 4 section with the pool their
+// network IDs come from; an ID given twice, past the pool's next or outside the pool refused;
+// past the fake entities a player may be shown, what's over let go.
+fn virtual_entities() {
+    let steve = Uuid.new(1, 2)
+    let alex = Uuid.new(5, 6)
+    let zombie = fake_spec(VIRTUAL_KIND_FAKE_ENTITY, "\{world:\"overworld\",type:\"zombie\",pos:[1.5d,64.0d,-2.5d],rotation:[90.0f,0.0f],nbt:\{CustomName:\"Bob\"\}\}", FAKE_FIRST)
+    let sign = fake_spec(VIRTUAL_KIND_HOLOGRAM, "\{world:\"the_nether\",pos:[0.0d,70.0d,0.0d],lines:[\"one\",\"two\"]\}", FAKE_FIRST + 2)
+    let wall = Spec { world: "minecraft:overworld", blocks: [FakeBlock { x: 1, y: 0, z: 0, state: 7 }] }
+    var c = every_kind()
+    c.virtual_next = 5
+    c.virtual_eids = EidPool { next: FAKE_FIRST + 4, free: [FAKE_FIRST + 1], held: [FAKE_FIRST + 3] }
+    c.virtuals = [(1u64, Live { plugin: "live", kind: VIRTUAL_KIND_FAKE_ENTITY, spec: zombie.copy(), viewers: [steve, alex] }), (2u64, Live { plugin: "live", kind: VIRTUAL_KIND_FAKE_BLOCK, spec: wall.copy(), viewers: [steve] }), (4u64, Live { plugin: "else", kind: VIRTUAL_KIND_HOLOGRAM, spec: sign.copy(), viewers: [] })]
+    let bytes = c.encode()
+    check(bytes[0] == 4 and VERSION == 4, "fake entities write version four")
+    let back = Carried.decode(bytes.copy())!
+    check(back.encode() == bytes and back.virtuals == c.virtuals and back.virtual_eids == c.virtual_eids, "fake entities round trip")
+    // The pool alone, as after every fake entity's destroyed, is carried too.
+    var spent = every_kind()
+    spent.virtual_next = 3
+    spent.virtual_eids = EidPool { next: FAKE_FIRST + 2, free: [FAKE_FIRST], held: [FAKE_FIRST + 1] }
+    check(spent.encode()[0] == 4 and Carried.decode(spent.encode())!.virtual_eids == spent.virtual_eids, "the pool alone")
+
+    var twice = c.copy()
+    twice.virtual_eids.free.push(FAKE_FIRST)
+    check(refused(twice.encode()), "an ID both free and an object's")
+    var held_twice = c.copy()
+    held_twice.virtual_eids.held.push(FAKE_FIRST + 1)
+    check(refused(held_twice.encode()), "an ID both free and held")
+    var shared = c.copy()
+    if let e = mut shared.virtuals[2].1.spec.entity { e.eid = FAKE_FIRST }
+    check(refused(shared.encode()), "an ID two objects share")
+    var past = c.copy()
+    past.virtual_eids.next = FAKE_FIRST + 2
+    check(refused(past.encode()), "an ID past the pool's next")
+    var low = c.copy()
+    low.virtual_eids.next = FAKE_FIRST - 1
+    check(refused(low.encode()), "a next ID before the pool")
+    var high = c.copy()
+    high.virtual_eids.next = FAKE_LAST + 1
+    check(refused(high.encode()), "a next ID past the pool")
+    var outside = c.copy()
+    if let e = mut outside.virtuals[0].1.spec.entity { e.eid = 7 }
+    check(refused(outside.encode()), "a real entity's ID")
+    var unbuilt = c.copy()
+    unbuilt.virtuals[0].1.kind = 3u32
+    check(refused(unbuilt.encode()), "a kind no server builds")
+    var blockish = c.copy()
+    blockish.virtuals[2].1.spec = wall.copy()
+    check(refused(blockish.encode()), "a hologram with no entity")
+    var mismatched = c.copy()
+    mismatched.virtuals[1].1.kind = VIRTUAL_KIND_FAKE_ENTITY
+    check(refused(mismatched.encode()), "a fake block object called a fake entity")
+    var nowhere = c.copy()
+    nowhere.virtuals[0].1.spec.world = "Overworld"
+    check(refused(nowhere.encode()), "a fake entity in a world no call could name")
+    var seen_twice = c.copy()
+    seen_twice.virtuals[0].1.viewers.push(alex)
+    check(refused(seen_twice.encode()), "a player shown one fake entity twice")
+
+    // Past the fake entities a player may be shown, what's over is let go for that player alone,
+    // and fake blocks are counted apart.
+    var crowd = every_kind()
+    let n = u64(MAX_SEEN_ENTITIES) + 1
+    crowd.virtual_next = n + 2
+    crowd.virtual_eids.next = FAKE_FIRST + i32.wrap(n)
+    for id in 1..n + 1 {
+        var s = zombie.copy()
+        if let e = mut s.entity { e.eid = FAKE_FIRST + i32.wrap(id - 1) }
+        let plugin = if id % 2 == 0 { "live" } else { "else" }
+        crowd.virtuals.push((id, Live { plugin: String(plugin), kind: VIRTUAL_KIND_FAKE_ENTITY, spec: s, viewers: if id == n { [steve, alex] } else { [steve] } }))
+    }
+    crowd.virtuals.push((n + 1, Live { plugin: "live", kind: VIRTUAL_KIND_FAKE_BLOCK, spec: wall.copy(), viewers: [steve] }))
+    let fewer = Carried.decode(crowd.encode())!
+    let last = fewer.virtuals.len() - 2
+    check(fewer.virtuals.len() == MAX_SEEN_ENTITIES + 2 and fewer.virtuals[last].0 == n and fewer.virtuals[last].1.viewers == [alex], "more fake entities than a player may be shown weren't trimmed for that player alone")
+    check(fewer.virtuals[last + 1].1.viewers == [steve], "a fake block was trimmed for fake entities")
+    check(fewer.trimmed.len() == 1 and fewer.trimmed[0].0 == n and fewer.trimmed[0].1.viewers == [steve], "a player let go of a fake entity isn't sent its removal")
+
+    // Past the bytes one plugin's fake entities may take, what's over is let go, so a hot restart
+    // hands on no more than its new process reads; another plugin's are its own.
+    var line = String()
+    for _ in 0..1000 { line.push_str("a") }
+    var snbt = String("\{world:\"overworld\",pos:[0.0d,0.0d,0.0d],lines:[")
+    for i in 0..200 {
+        if i != 0 { snbt.push_str(",") }
+        snbt.push_str("\"{line}\"")
+    }
+    snbt.push_str("]\}")
+    var tag = List<u8>()
+    encode_any(parse_snbt(snbt)!, mut tag)
+    let heavy = read_spec(VIRTUAL_KIND_HOLOGRAM, tag, 100, none)!
+    let size = heavy.entity?.bytes ?? 0usize
+    let most = u64(MAX_ENTITY_BYTES / size)
+    var hoard = every_kind()
+    hoard.virtual_next = most + 3
+    hoard.virtual_eids.next = FAKE_FIRST + i32.wrap(most + 2)
+    for id in 1..most + 3 {
+        var s = heavy.copy()
+        if let e = mut s.entity { e.eid = FAKE_FIRST + i32.wrap(id - 1) }
+        let plugin = if id == most + 2 { "else" } else { "live" }
+        hoard.virtuals.push((id, Live { plugin: String(plugin), kind: VIRTUAL_KIND_HOLOGRAM, spec: s, viewers: [steve] }))
+    }
+    let kept = Carried.decode(hoard.encode())!
+    check(kept.virtuals.len() == usize.wrap(most) + 1 and kept.virtuals[usize.wrap(most)].1.plugin == "else", "more bytes of fake entities than a plugin may have weren't trimmed")
+    check(kept.trimmed.len() == 1 and kept.trimmed[0].0 == most + 1 and kept.trimmed[0].1.viewers == [steve], "a fake entity let go for its plugin's bytes isn't sent its removal")
 }

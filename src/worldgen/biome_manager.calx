@@ -855,6 +855,9 @@ impl CachedChunkBiomes {
         let ys6_u = ys_u * 6usize
         var out = List<BiomeContainer>()
         out.reserve(usize.wrap(sections))
+        // Stack-allocated 6x6x6 section fiddle cache (5.1 KiB, hoisted outside section loop so it is zeroed once).
+        var sec_fid: [f64; 648] = [0.0; 648]
+        var sec_ok: [u8; 216] = [0u8; 216]
         for s in 0..sections {
             let min_qy_in_sec = (s << 2) + 1
             let min_qy_below = min_qy_in_sec - 1
@@ -884,14 +887,14 @@ impl CachedChunkBiomes {
             if values.is_empty() {
                 values = [0u32; 4096]
             }
-            // Stack-allocated 6x6x6 section fiddle cache (5.1 KiB, zero heap/mmap).
-            var sec_fid: [f64; 648] = [0.0; 648]
-            var sec_ok: [u8; 216] = [0u8; 216]
             unsafe {
                 let nbp = nb.as_ptr()
                 let vp = values.as_mut_ptr()
                 let fp = sec_fid.as_mut_ptr()
                 let okp = sec_ok.as_mut_ptr()
+                for k in 0..216usize {
+                    okp.add(k).write(0u8)
+                }
                 for qx in 0..5 {
                     let x0 = (qx * 4 - 2).max(0)
                     let x1 = (qx * 4 + 2).min(16) - 1
@@ -961,57 +964,96 @@ impl CachedChunkBiomes {
                                         cfz[ci] = fp.add(fi + 2usize).read()
                                     }
                                 }
-                                var x = x0
-                                while x <= x1 {
-                                    let fx = f64((x - 2) & 3) * 0.25
+                                // Precompute squared 1D distances for all (x, y, z) in this cell:
+                                // 96 multiplies instead of 672, and write sequentially in (y, z, x) order.
+                                var sx_tbl: [f64; 32] = [0.0; 32]
+                                var sy_tbl: [f64; 32] = [0.0; 32]
+                                var sz_tbl: [f64; 32] = [0.0; 32]
+                                let nx = usize.wrap(x1 - x0 + 1)
+                                let ny = usize.wrap(y1 - y0 + 1)
+                                let nz = usize.wrap(z1 - z0 + 1)
+                                for xi in 0..nx {
+                                    let fx = f64(((x0 + i32.wrap(xi)) - 2) & 3) * 0.25
                                     let fx1 = fx - 1.0
-                                    let sx0 = square(fx + cfx[0])
-                                    let sx1 = square(fx + cfx[1])
-                                    let sx2 = square(fx + cfx[2])
-                                    let sx3 = square(fx + cfx[3])
-                                    let sx4 = square(fx1 + cfx[4])
-                                    let sx5 = square(fx1 + cfx[5])
-                                    let sx6 = square(fx1 + cfx[6])
-                                    let sx7 = square(fx1 + cfx[7])
-                                    var z = z0
-                                    while z <= z1 {
-                                        let fz = f64((z - 2) & 3) * 0.25
-                                        let fz1 = fz - 1.0
-                                        let sz0 = square(fz + cfz[0])
-                                        let sz1 = square(fz1 + cfz[1])
-                                        let sz2 = square(fz + cfz[2])
-                                        let sz3 = square(fz1 + cfz[3])
-                                        let sz4 = square(fz + cfz[4])
-                                        let sz5 = square(fz1 + cfz[5])
-                                        let sz6 = square(fz + cfz[6])
-                                        let sz7 = square(fz1 + cfz[7])
-                                        let xz_idx = usize.wrap((z << 4) | x)
-                                        var y = y0
-                                        while y <= y1 {
-                                            let fy = f64((y - 2) & 3) * 0.25
-                                            let fy1 = fy - 1.0
-                                            var min_d = (sx0 + square(fy + cfy[0])) + sz0
+                                    let b = xi << 3
+                                    sx_tbl[b] = square(fx + cfx[0])
+                                    sx_tbl[b + 1] = square(fx + cfx[1])
+                                    sx_tbl[b + 2] = square(fx + cfx[2])
+                                    sx_tbl[b + 3] = square(fx + cfx[3])
+                                    sx_tbl[b + 4] = square(fx1 + cfx[4])
+                                    sx_tbl[b + 5] = square(fx1 + cfx[5])
+                                    sx_tbl[b + 6] = square(fx1 + cfx[6])
+                                    sx_tbl[b + 7] = square(fx1 + cfx[7])
+                                }
+                                for yi in 0..ny {
+                                    let fy = f64(((y0 + i32.wrap(yi)) - 2) & 3) * 0.25
+                                    let fy1 = fy - 1.0
+                                    let b = yi << 3
+                                    sy_tbl[b] = square(fy + cfy[0])
+                                    sy_tbl[b + 1] = square(fy + cfy[1])
+                                    sy_tbl[b + 2] = square(fy1 + cfy[2])
+                                    sy_tbl[b + 3] = square(fy1 + cfy[3])
+                                    sy_tbl[b + 4] = square(fy + cfy[4])
+                                    sy_tbl[b + 5] = square(fy + cfy[5])
+                                    sy_tbl[b + 6] = square(fy1 + cfy[6])
+                                    sy_tbl[b + 7] = square(fy1 + cfy[7])
+                                }
+                                for zi in 0..nz {
+                                    let fz = f64(((z0 + i32.wrap(zi)) - 2) & 3) * 0.25
+                                    let fz1 = fz - 1.0
+                                    let b = zi << 3
+                                    sz_tbl[b] = square(fz + cfz[0])
+                                    sz_tbl[b + 1] = square(fz1 + cfz[1])
+                                    sz_tbl[b + 2] = square(fz + cfz[2])
+                                    sz_tbl[b + 3] = square(fz1 + cfz[3])
+                                    sz_tbl[b + 4] = square(fz + cfz[4])
+                                    sz_tbl[b + 5] = square(fz1 + cfz[5])
+                                    sz_tbl[b + 6] = square(fz + cfz[6])
+                                    sz_tbl[b + 7] = square(fz1 + cfz[7])
+                                }
+                                for yi in 0..ny {
+                                    let yb = yi << 3
+                                    let sy0 = sy_tbl[yb]
+                                    let sy1 = sy_tbl[yb + 1]
+                                    let sy2 = sy_tbl[yb + 2]
+                                    let sy3 = sy_tbl[yb + 3]
+                                    let sy4 = sy_tbl[yb + 4]
+                                    let sy5 = sy_tbl[yb + 5]
+                                    let sy6 = sy_tbl[yb + 6]
+                                    let sy7 = sy_tbl[yb + 7]
+                                    let y_off = usize.wrap(y0 + i32.wrap(yi)) << 8
+                                    for zi in 0..nz {
+                                        let zb = zi << 3
+                                        let sz0 = sz_tbl[zb]
+                                        let sz1 = sz_tbl[zb + 1]
+                                        let sz2 = sz_tbl[zb + 2]
+                                        let sz3 = sz_tbl[zb + 3]
+                                        let sz4 = sz_tbl[zb + 4]
+                                        let sz5 = sz_tbl[zb + 5]
+                                        let sz6 = sz_tbl[zb + 6]
+                                        let sz7 = sz_tbl[zb + 7]
+                                        let row = y_off | (usize.wrap(z0 + i32.wrap(zi)) << 4)
+                                        for xi in 0..nx {
+                                            let xb = xi << 3
+                                            var min_d = (sx_tbl[xb] + sy0) + sz0
                                             var best = cb[0]
-                                            let d1 = (sx1 + square(fy + cfy[1])) + sz1
+                                            let d1 = (sx_tbl[xb + 1] + sy1) + sz1
                                             if min_d > d1 { min_d = d1; best = cb[1] }
-                                            let d2 = (sx2 + square(fy1 + cfy[2])) + sz2
+                                            let d2 = (sx_tbl[xb + 2] + sy2) + sz2
                                             if min_d > d2 { min_d = d2; best = cb[2] }
-                                            let d3 = (sx3 + square(fy1 + cfy[3])) + sz3
+                                            let d3 = (sx_tbl[xb + 3] + sy3) + sz3
                                             if min_d > d3 { min_d = d3; best = cb[3] }
-                                            let d4 = (sx4 + square(fy + cfy[4])) + sz4
+                                            let d4 = (sx_tbl[xb + 4] + sy4) + sz4
                                             if min_d > d4 { min_d = d4; best = cb[4] }
-                                            let d5 = (sx5 + square(fy + cfy[5])) + sz5
+                                            let d5 = (sx_tbl[xb + 5] + sy5) + sz5
                                             if min_d > d5 { min_d = d5; best = cb[5] }
-                                            let d6 = (sx6 + square(fy1 + cfy[6])) + sz6
+                                            let d6 = (sx_tbl[xb + 6] + sy6) + sz6
                                             if min_d > d6 { min_d = d6; best = cb[6] }
-                                            let d7 = (sx7 + square(fy1 + cfy[7])) + sz7
+                                            let d7 = (sx_tbl[xb + 7] + sy7) + sz7
                                             if min_d > d7 { best = cb[7] }
-                                            vp.add((usize.wrap(y) << 8) | xz_idx).write(best)
-                                            y += 1
+                                            vp.add(row | usize.wrap(x0 + i32.wrap(xi))).write(best)
                                         }
-                                        z += 1
                                     }
-                                    x += 1
                                 }
                             }
                         }

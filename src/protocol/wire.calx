@@ -12,6 +12,8 @@ import resources.identifier.{Identifier}
 import std.crypto.{RsaPublicKey}
 import std.text.utf8.{decode_lossy}
 
+extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+
 /// Why a packet couldn't be read. Where vanilla reports the same problem, the message is its.
 pub struct DecodeError {
     pub message: String
@@ -184,11 +186,9 @@ impl Reader {
 
     pub fn i64(mut self) -> i64 ! DecodeError {
         try self.need(8)
-        var v: u64 = 0
-        for i in self.at..self.at + 8 {
-            v = (v << 8) | u64(self.data[i])
-        }
-        self.at += 8
+        let p = self.at
+        let v = (u64(self.data[p]) << 56) | (u64(self.data[p + 1]) << 48) | (u64(self.data[p + 2]) << 40) | (u64(self.data[p + 3]) << 32) | (u64(self.data[p + 4]) << 24) | (u64(self.data[p + 5]) << 16) | (u64(self.data[p + 6]) << 8) | u64(self.data[p + 7])
+        self.at = p + 8
         return i64.wrap(v)
     }
 
@@ -203,6 +203,21 @@ impl Reader {
     /// A VarInt: 7 bits a byte, least significant first, while the top bit is set. Like
     /// vanilla's, it reads a sixth byte before it fails, and drops what doesn't fit in 32 bits.
     pub fn varint(mut self) -> i32 ! DecodeError {
+        let n = self.data.len()
+        if self.at < n {
+            let b0 = self.data[self.at]
+            if b0 < 0x80u8 {
+                self.at += 1
+                return i32(b0)
+            }
+            if self.at + 1 < n {
+                let b1 = self.data[self.at + 1]
+                if b1 < 0x80u8 {
+                    self.at += 2
+                    return i32(b0 & 0x7Fu8) | (i32(b1) << 7)
+                }
+            }
+        }
         var out: i32 = 0
         var bytes: i32 = 0
         loop {
@@ -403,13 +418,12 @@ impl Reader {
     // The next `n` bytes, which are there.
     fn take(mut self, n: usize) -> List<u8> {
         var out = List<u8>()
+        if n == 0usize {
+            return out
+        }
         out.reserve(n)
         unsafe {
-            let from = self.data.as_ptr().add(self.at)
-            let to = out.as_mut_ptr()
-            for i in 0..n {
-                to.add(i).write(from.add(i).read())
-            }
+            _ = memcpy(out.as_mut_ptr(), self.data.as_ptr().add(self.at), n)
             out.set_len(n)
         }
         self.at += n
@@ -475,8 +489,14 @@ impl Writer {
     }
 
     pub fn u16(mut self, v: u16) {
-        self.data.push(u8.wrap(i32(v) >> 8))
-        self.data.push(u8.wrap(v))
+        let start = self.data.len()
+        self.data.reserve(2usize)
+        unsafe {
+            let to = self.data.as_mut_ptr().add(start)
+            to.add(0).write(u8.wrap(i32(v) >> 8))
+            to.add(1).write(u8.wrap(v))
+            self.data.set_len(start + 2usize)
+        }
     }
 
     pub fn i16(mut self, v: i16) {
@@ -522,12 +542,34 @@ impl Writer {
     }
 
     pub fn varint(mut self, v: i32) {
-        var x = v
-        while (x & -128) != 0 {
-            self.data.push(u8.wrap((x & 0x7F) | 0x80))
-            x >>>= 7
+        var u = u32.wrap(v)
+        if u < 0x80u32 {
+            self.data.push(u8.wrap(u))
+            return
         }
-        self.data.push(u8.wrap(x))
+        let start = self.data.len()
+        if u < 0x4000u32 {
+            self.data.reserve(2usize)
+            unsafe {
+                let to = self.data.as_mut_ptr().add(start)
+                to.add(0).write(u8.wrap((u & 0x7Fu32) | 0x80u32))
+                to.add(1).write(u8.wrap(u >> 7))
+                self.data.set_len(start + 2usize)
+            }
+            return
+        }
+        self.data.reserve(5usize)
+        unsafe {
+            let to = self.data.as_mut_ptr().add(start)
+            var i: usize = 0
+            while u >= 0x80u32 {
+                to.add(i).write(u8.wrap((u & 0x7Fu32) | 0x80u32))
+                u >>= 7
+                i += 1
+            }
+            to.add(i).write(u8.wrap(u))
+            self.data.set_len(start + i + 1usize)
+        }
     }
 
     pub fn varlong(mut self, v: i64) {
@@ -566,11 +608,7 @@ impl Writer {
         let start = self.data.len()
         self.data.reserve(n)
         unsafe {
-            let from = s.as_ptr()
-            let to = self.data.as_mut_ptr().add(start)
-            for i in 0..n {
-                to.add(i).write(from.add(i).read())
-            }
+            _ = memcpy(self.data.as_mut_ptr().add(start), s.as_ptr(), n)
             self.data.set_len(start + n)
         }
     }
@@ -605,24 +643,7 @@ impl Writer {
         let start = self.data.len()
         self.data.reserve(n)
         unsafe {
-            let from = bytes.as_ptr()
-            let to = self.data.as_mut_ptr().add(start)
-            var i: usize = 0
-            while i + 8usize <= n {
-                to.add(i).write(from.add(i).read())
-                to.add(i + 1).write(from.add(i + 1).read())
-                to.add(i + 2).write(from.add(i + 2).read())
-                to.add(i + 3).write(from.add(i + 3).read())
-                to.add(i + 4).write(from.add(i + 4).read())
-                to.add(i + 5).write(from.add(i + 5).read())
-                to.add(i + 6).write(from.add(i + 6).read())
-                to.add(i + 7).write(from.add(i + 7).read())
-                i += 8usize
-            }
-            while i < n {
-                to.add(i).write(from.add(i).read())
-                i += 1
-            }
+            _ = memcpy(self.data.as_mut_ptr().add(start), bytes.as_ptr(), n)
             self.data.set_len(start + n)
         }
     }
