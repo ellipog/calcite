@@ -61,7 +61,9 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 `worldgen_sections_read()` と `worldgen_sections_write(bytes)` でステージ全体を転送できます。バッファーには正確に `height / 16` 個のリトルエンディアンの `ChunkSection` が最下段から順に並びます。変換には `ChunkSection.decode_all` と `ChunkSection.encode_all` を使います。読み取りには保留中の書き込みが含まれ、一括書き込みが拒否されても保留中のセクションは変わりません。
 
-セクション、高さマップ、エンティティは、呼び出しが成功した場合だけ反映されます。密度の取得だけは未対応です。
+セクション、高さマップ、エンティティは、呼び出しが成功した場合だけ反映されます。
+
+まだホストにないもの：`worldgen_density`。これは `unsupported` を返します。
 
 `world_name` もワールド生成の呼び出し内で使え、`StageInfo` のワールドについて返します。
 

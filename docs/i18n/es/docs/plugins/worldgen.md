@@ -61,7 +61,9 @@ Solo un `WorldgenCtx` las tiene. Llamadas a través de la ABI desde otro ámbito
 
 `worldgen_sections_read()` y `worldgen_sections_write(bytes)` transfieren una etapa entera. El búfer contiene exactamente `height / 16` registros `ChunkSection` consecutivos en orden little-endian, de abajo arriba. Usa `ChunkSection.decode_all` y `ChunkSection.encode_all` para convertirlo. La lectura incluye las escrituras pendientes; una escritura en bloque rechazada no sustituye ninguna sección pendiente.
 
-Las secciones, los mapas de altura y las entidades solo se aplican si la llamada termina con éxito. Solo el muestreo de densidad sigue sin estar disponible.
+Las secciones, los mapas de altura y las entidades solo se aplican si la llamada termina con éxito.
+
+Aún no están en el host: `worldgen_density`. Devuelve `unsupported`.
 
 `world_name` también funciona en una llamada de worldgen, para el mundo de `StageInfo`.
 

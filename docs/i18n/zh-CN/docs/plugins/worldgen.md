@@ -61,7 +61,9 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 `worldgen_sections_read()` 和 `worldgen_sections_write(bytes)` 一次传输整个阶段的区块段。缓冲区包含从下到上排列的恰好 `height / 16` 条小端序 `ChunkSection` 记录。使用 `ChunkSection.decode_all` 和 `ChunkSection.encode_all` 转换。读取包括待提交的写入；批量写入被拒绝时不会替换任何待提交的区块段。
 
-调用成功后才应用区块段、高度图和实体的更改。只有密度采样仍不受支持。
+调用成功后才应用区块段、高度图和实体的更改。
+
+宿主尚未实现：`worldgen_density`。它返回 `unsupported`。
 
 `world_name` 在世界生成调用中同样可用，针对的是 `StageInfo` 中的世界。
 

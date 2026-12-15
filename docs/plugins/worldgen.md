@@ -61,7 +61,9 @@ Only a `WorldgenCtx` has these. Called through the ABI from another scope, they 
 
 Read or write the whole stage with `worldgen_sections_read()` and `worldgen_sections_write(bytes)`. The buffer holds exactly `height / 16` consecutive `ChunkSection` records in little-endian order, bottom first. Use `ChunkSection.decode_all` and `ChunkSection.encode_all` to convert it. Reads include pending writes; a rejected bulk write does not replace any pending sections.
 
-Section, heightmap and entity effects are published only on success. Only density sampling remains unsupported.
+Section, heightmap and entity effects are published only on success.
+
+Not in the host yet: `worldgen_density`. It returns `unsupported`.
 
 `world_name` also works in a worldgen call, for the world in `StageInfo`.
 
