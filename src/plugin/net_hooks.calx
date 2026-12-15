@@ -14,9 +14,12 @@
 /// network does exactly what vanilla's does.
 module plugin.net_hooks
 
-import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, CALL_KIND_PACKET, HANDLE_CONFIG_TASK, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_WRONG_PHASE}
+import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, CALL_KIND_PACKET, HANDLE_CONFIG_TASK, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
 import plugin.registries.{RemapTable}
+import protocol.configuration.{ClientboundFinishConfiguration}
 import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.play.{ClientboundBundleDelimiter, ClientboundStartConfiguration}
+import protocol.state.{State}
 import protocol.wire.{Reader, Writer}
 import resources.identifier.{Identifier}
 
@@ -95,12 +98,52 @@ pub struct HandshakeHook {
 }
 
 /// A custom payload the network is to send, in the connection's state: a login query in login,
-/// with its transaction ID, and `custom_payload` after.
+/// with its transaction ID, and `custom_payload` after. Or, where `packet` is set, a packet
+/// `packet_send` built, `payload` its ID and then its body, with no channel (CAL-2069).
 pub struct Outgoing {
     pub state: u32
     pub channel: String
     pub payload: List<u8>
     pub transaction: i32 = 0
+    pub packet: bool = false
+}
+
+/// How many clientbound packets configuration and play have in protocol 778: the IDs from 0 up to
+/// these are the ones `packet_send` takes. `plugin_net_hooks` checks them against `packet_names`.
+pub const CLIENTBOUND_CONFIGURATION_PACKETS: u32 = 22
+pub const CLIENTBOUND_PLAY_PACKETS: u32 = 145
+
+/// Whether a plugin may send the clientbound packet `packet` in `state` with a body of `len`
+/// bytes, as `packet_send` checks first (CAL-2069): `unsupported` in login, `bad_argument` for an
+/// ID that isn't a clientbound packet of the state or a body over `MAX_PAYLOAD`, and `denied` for a
+/// packet after which the client would read what the server sends differently from how the server
+/// wrote it: a bundle delimiter, which would take the server's own packets into a bundle, and the
+/// packets that move the client to another state.
+pub fn sendable(state: u32, packet: u32, len: usize) -> i32 {
+    if state == PROTOCOL_STATE_LOGIN {
+        return STATUS_UNSUPPORTED
+    }
+    let count = if state == PROTOCOL_STATE_PLAY { CLIENTBOUND_PLAY_PACKETS } else if state == PROTOCOL_STATE_CONFIGURATION { CLIENTBOUND_CONFIGURATION_PACKETS } else { 0u32 }
+    if packet >= count or len > MAX_PAYLOAD {
+        return STATUS_BAD_ARGUMENT
+    }
+    let id = i32.wrap(packet)
+    if state == PROTOCOL_STATE_PLAY and (id == ClientboundBundleDelimiter.id(State.Play) or id == ClientboundStartConfiguration.id(State.Play)) {
+        return STATUS_DENIED
+    }
+    if state == PROTOCOL_STATE_CONFIGURATION and id == ClientboundFinishConfiguration.id(State.Configuration) {
+        return STATUS_DENIED
+    }
+    return STATUS_OK
+}
+
+/// The packet `packet_send` sends: `packet`'s ID and then `data`, its body, as the network queues
+/// a packet.
+pub fn packet_bytes(packet: u32, data: List<u8>) -> List<u8> {
+    var w = Writer.new()
+    w.varint(i32.wrap(packet))
+    w.raw(data)
+    return w.into_bytes()
 }
 
 /// A configuration task's end, as `config_task_finish` asked for it.
@@ -147,6 +190,13 @@ impl NetActions {
             return STATUS_BAD_ARGUMENT
         }
         self.sends.push(Outgoing { state: state, channel: c.name.copy(), payload: payload.copy() })
+        return STATUS_OK
+    }
+
+    /// `packet_send` in a net call, to its connection in `state`: the packet `packet` with `data`,
+    /// which `sendable` passed, sent with the call's custom payloads in the order they came.
+    pub fn send_packet(mut self, state: u32, packet: u32, data: List<u8>) -> i32 {
+        self.sends.push(Outgoing { state: state, channel: String(), payload: packet_bytes(packet, data), packet: true })
         return STATUS_OK
     }
 
@@ -700,7 +750,7 @@ impl NetHooks {
                 continue
             }
             var out = o.copy()
-            if state == PROTOCOL_STATE_LOGIN {
+            if state == PROTOCOL_STATE_LOGIN and not o.packet {
                 var found: usize? = none
                 for i in 0..self.registered.channels.len() {
                     if self.registered.channels[i].name == o.channel {

@@ -19,7 +19,8 @@ import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, P
 import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, HANDLE_ENTITY, PROVIDER_MOB_AI, Vec3}
 import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
-import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks}
+import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks, packet_bytes, sendable}
+import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.permissions.{PermissionProvider}
 import plugin.service_host.{MAX_RANDOM_BYTES, ServiceHost}
 import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
@@ -317,6 +318,14 @@ fn read_stack(item: List<u8>, codecs: Shared<ItemCodecs>?) -> (i32, Tag?) {
     return (STATUS_OK, some(stack))
 }
 
+/// What a region or global call sent a connection, by its `connection` handle, which the network
+/// sends as the next tick starts, in the order the calls made them: a custom payload on a channel,
+/// or a play packet `packet_send` built, its ID and then its body (CAL-2069).
+pub enum Post {
+    Payload(u64, String, List<u8>)
+    Packet(u64, List<u8>)
+}
+
 pub struct Effects {
     pub sections: SectionEdits = SectionEdits()
     pub players: List<PlayerChange> = []
@@ -332,7 +341,7 @@ pub struct Effects {
     pub touched: List<String> = []
     pub load: Registration? = none
     pub actions: NetActions = NetActions()
-    pub posts: List<(u64, String, List<u8>)> = List<(u64, String, List<u8>)>()
+    pub posts: List<Post> = List<Post>()
     /// The effect bytes the call reserved, the services it called included: what a service's
     /// caller reserves again to take its effects on (CAL-1760).
     pub reserved: usize = 0
@@ -679,7 +688,7 @@ impl Bindings {
             return changes.actions.send_on(self.hooks.value, self.net.state, channel, payload)
         }
         if connection.generation() == 0 { return STATUS_STALE_HANDLE }
-        changes.posts.push((connection.raw, c.name.copy(), payload.copy()))
+        changes.posts.push(Post.Payload(connection.raw, c.name.copy(), payload.copy()))
         return STATUS_OK
     }
 
@@ -968,8 +977,11 @@ fn leave(s: own Box<CoreState>, e: own Box<Effects>, status: i32) -> i32 {
 // one allowance; none for none.
 fn weigh(r: Routed) -> usize {
     var bytes = (r.players.len() + r.effects.inventory.len()) * EFFECT_OVERHEAD
-    for (_, channel, payload) in r.effects.posts {
-        bytes += EFFECT_OVERHEAD + channel.len() + payload.len()
+    for post in r.effects.posts {
+        bytes += EFFECT_OVERHEAD + match post {
+            Post.Payload(_, channel, payload) => channel.len() + payload.len(),
+            Post.Packet(_, packet) => packet.len(),
+        }
     }
     if r.effects.invalidate { bytes += EFFECT_OVERHEAD }
     return bytes.max(r.effects.reserved)
@@ -2233,6 +2245,54 @@ impl HostV1 for CoreHost {
         if not s.value.reserve(channel.len() + payload.len()) { return exhausted(s) }
         var e = s.value.changes()
         let status = if let b = s.value.bindings { b.send(mut e.value, ctx, connection, channel, payload) } else { STATUS_WRONG_PHASE }
+        return leave(s, e, status)
+    }
+
+    // A player's connection handle has the slot and generation of their player handle, as both
+    // come from the connection's (CAL-2069). A net call's own player, logging in, is found too.
+    fn player_connection(mut self, ctx: CtxToken, player: AbiHandle, out: mut AbiHandle) -> i32 {
+        if self.net_subject(player) == none {
+            if self.directory() == none { return STATUS_WRONG_PHASE }
+            let p = self.lookup(player) else return STATUS_STALE_HANDLE
+            if p.departing { return STATUS_STALE_HANDLE }
+        }
+        out = AbiHandle.make(HANDLE_CONNECTION, player.index(), player.generation())
+        return STATUS_OK
+    }
+
+    // From a net call, to its own connection in its state, sent once the call returns with its
+    // custom payloads. From a region or the global instance, to an online player's connection in
+    // play, which the network sends as the next tick starts, or drops if the connection has gone
+    // or left play by then, as it does a queued custom payload (CAL-2069).
+    fn packet_send(mut self, ctx: CtxToken, connection: AbiHandle, state: u32, packet: u32, data: List<u8>) -> i32 {
+        let allowed = sendable(state, packet, data.len())
+        if allowed != STATUS_OK { return allowed }
+        let (mob, _) = self.mob_phase()
+        if mob { return STATUS_WRONG_PHASE }
+        let net = ctx.scope() == SCOPE_NET
+        if not net {
+            if state != PROTOCOL_STATE_PLAY or self.directory() == none { return STATUS_WRONG_PHASE }
+            if connection.generation() == 0 { return STATUS_STALE_HANDLE }
+            let p = self.lookup(AbiHandle.make(HANDLE_PLAYER, connection.index(), connection.generation())) else return STATUS_STALE_HANDLE
+            if p.departing { return STATUS_STALE_HANDLE }
+        }
+        var s = unsafe { state_at(self.state) }
+        var e = s.value.changes()
+        var status = STATUS_OK
+        if net {
+            // Checked before the body is reserved, so a refused send costs the call nothing.
+            let call = s.value.bindings!.net
+            status = call.check(connection)
+            if status == STATUS_OK and state != call.state { status = STATUS_WRONG_PHASE }
+        }
+        if status == STATUS_OK and not s.value.reserve(data.len()) { status = STATUS_BUDGET_EXCEEDED }
+        if status == STATUS_OK {
+            if net {
+                status = e.value.actions.send_packet(state, packet, data)
+            } else {
+                e.value.posts.push(Post.Packet(connection.raw, packet_bytes(packet, data)))
+            }
+        }
         return leave(s, e, status)
     }
 
