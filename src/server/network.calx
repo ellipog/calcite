@@ -63,7 +63,7 @@ import plugin.service_host.{Snapshot as PluginSnapshot}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ITEM_CONSUMED, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.loader.{EventOutcome}
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
@@ -118023,6 +118023,11 @@ impl Network {
             self.start_using(mut con, hand, c.ticks())
             return true
         }
+        if self.living_facts == none { return false }
+        if not self.allow_item_consumed(mut con, hand, held) {
+            self.send_inventory(mut con)
+            return false
+        }
         let lf = self.living_facts.take() else return false
         let left = self.consume_held(mut con, lf, held, c, after)
         self.living_facts = some(lf)
@@ -125044,14 +125049,27 @@ impl Network {
         if not using_item(con) {
             return
         }
+        let hand = used_hand(con)
+        let matches = same_stack(held_in(con, hand), some(used.copy()))
+        let spyglass = matches and stack_item(some(used.copy())) == "minecraft:spyglass"
+        let consumable = if matches and not spyglass {
+            let tag = self.stack_component(used.copy(), String("minecraft:consumable"))
+            if let t = tag { read_consumable(t) } else { none }
+        } else {
+            none
+        }
+        if consumable != none and self.living_facts != none and not self.allow_item_consumed(mut con, hand, used) {
+            self.stop_using(mut con)
+            self.send_inventory(mut con)
+            return
+        }
         let me = con.player.entity_id
         self.send(mut con, ClientboundEntityEvent { entity_id: me, event: 9i8 }, State.Play)
-        let hand = used_hand(con)
-        if not same_stack(held_in(con, hand), some(used.copy())) {
+        if not matches {
             self.let_go(mut con)
             return
         }
-        if stack_item(some(used.copy())) == "minecraft:spyglass" {
+        if spyglass {
             // `SpyglassItem.finishUsingItem` (CAL-214), then `ItemStack.finishUsingItem`'s
             // `applyAfterUseComponentSideEffects` (CAL-1135).
             self.spyglass_stopped(mut con)
@@ -125059,12 +125077,7 @@ impl Network {
             self.stop_using(mut con)
             return
         }
-        let tag = self.stack_component(used.copy(), String("minecraft:consumable")) else {
-            self.after_use(mut con, hand, used.copy())
-            self.stop_using(mut con)
-            return
-        }
-        let c = read_consumable(tag) else {
+        let c = consumable else {
             self.after_use(mut con, hand, used.copy())
             self.stop_using(mut con)
             return
@@ -125081,6 +125094,18 @@ impl Network {
             con.player.use_item = none
         }
         self.stop_using(mut con)
+    }
+
+    fn allow_item_consumed(mut self, con: mut Connection, hand: i32, stack: Tag) -> bool {
+        if not self.plugins_listen(EVENT_ITEM_CONSUMED) { return true }
+        let lent = self.lend_player(con)
+        if not lent { return true }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+        fields.insert(String("item"), stack.copy())
+        let outcome = self.slot_event(con.conn.slot(), EVENT_ITEM_CONSUMED, fields, true)
+        self.take_lent(mut con, lent)
+        return not outcome.cancelled and same_stack(held_in(con, hand), some(stack.copy()))
     }
 
     // `Consumable.emitParticlesAndSounds` of what the player uses up, `c`, with `count` particles

@@ -28,7 +28,7 @@ import std.fs.{copy_dir_all, remove_dir_all, temp_dir, write_text}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe}
-import test.support.hostile.{Rig, answer, load_vanilla_data, named, open_server, stopped, with_registries}
+import test.support.hostile.{Rig, answer, load_vanilla_data, named, open_server, stopped, use_item, with_registries}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.advancements.{Advancement, Advancements, Progress, SentAdvancements}
 import world.states.{StateCodec}
@@ -37,12 +37,13 @@ const GEMS: str = #"
 import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_ITEM, RegionCtx}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, Part}
-import std.nbt.{encode_any, parse_snbt}
+import std.nbt.{Tag, encode_any, parse_snbt}
 
 @plugin(id: "gems")
 pub struct Gems {
     content: Content
     join: Join
+    consumed: Consumed
 }
 
 pub struct Content {}
@@ -104,6 +105,17 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
     let bag = try ctx.player_inventory(player)
     try ctx.inventory_set(bag, 0, shiny)
     try ctx.inventory_set(bag, 1, coal)
+}
+
+@on("item_consumed")
+pub fn consumed(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    _ = try ctx.player_location(player)
+    let Tag.Compound(stack) = e.fields["item"] else fail AbiError { code: -1 }
+    let Tag.String(id) = stack["id"] else fail AbiError { code: -1 }
+    let Tag.Int(count) = stack["count"] else fail AbiError { code: -1 }
+    if count == 2 { try Event.cancel(ctx, true) }
+    try ctx.log(LOG_LEVEL_INFO, "consumed {id} {count}")
 }
 "#
 
@@ -389,6 +401,43 @@ fn saved(rig: mut Rig, slot: i32) -> String {
     return answer(mut rig, "data get entity Steve Inventory[\{Slot:{slot}b\}]")
 }
 
+fn consume(rig: mut Rig, at: usize, runtime: String) {
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("gamemode survival Steve"))
+    rig.tick()
+    rig.accept_pending(at)
+    var sequence = 0
+    for seconds in ["0.0", "0.5"] {
+        for count in [2, 1] {
+            _ = answer(mut rig, "item replace entity Steve hotbar.0 with minecraft:potion[minecraft:max_stack_size=16,minecraft:consumable=\{consume_seconds:{seconds}f\},minecraft:potion_contents=\{custom_effects:[\{id:\"minecraft:instant_health\",duration:1\}]\}] {count}")
+            if count == 2 { _ = answer(mut rig, String("damage Steve 5 minecraft:generic")) }
+            let before = answer(mut rig, String("data get entity Steve Health"))
+            if let d = mut rig.server.driver.value { d.host.plugins[0].guard.client = 0 }
+            sequence += 1
+            rig.send(at, use_item(sequence, 0.0f32, 0.0f32))
+            rig.tick()
+            if seconds != "0.0" {
+                assert(lines(mut rig).is_empty(), "{runtime}: item_consumed fired before timed completion")
+                rig.tick_n(12)
+            }
+            let heard = lines(mut rig)
+            assert(heard == ["consumed minecraft:potion {count}"], "{runtime}: {seconds}s use, event notices: {heard}")
+            if let d = rig.server.driver.value {
+                assert(d.host.plugins[0].guard.client != 0 and d.host.client == 0, "{runtime}: consumption did not use and clear the client budget")
+            } else {
+                panic("{runtime}: no plugins")
+            }
+            let after = answer(mut rig, String("data get entity Steve Health"))
+            let stack = saved(mut rig, 0)
+            if count == 2 {
+                assert(after == before and stack.contains("minecraft:potion") and stack.contains("count: 2"), "{runtime}: cancelled {seconds}s use changed health or stack: {before}, {after}, {stack}")
+            } else {
+                assert(after != before and stack.contains("minecraft:glass_bottle"), "{runtime}: allowed {seconds}s use did not heal and leave a bottle: {before}, {after}, {stack}")
+            }
+        }
+    }
+}
+
 // Item tags hold no custom item shown as its base, even where a pack puts it in one.
 fn check_tags(r: Registries, ruby: i32, runtime: String) {
     var tagged = r.copy()
@@ -612,6 +661,7 @@ fn exercise(dir: String, runtime: String) {
     rig.tick()
     let box_picked = seen(mut c, rig, at, from, "box pick up")
     assert(box_picked.packets.is_empty(), "{runtime}: a box whose ruby is hashed as shown was resynced: {box_picked.packets}")
+    consume(mut rig, at, runtime)
     stopped(mut rig)
 }
 
