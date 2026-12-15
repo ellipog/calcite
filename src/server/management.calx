@@ -65,7 +65,6 @@ const MAX: usize = 65536
 /// the initial line and 8192 for the headers.
 const MAX_INITIAL_LINE: usize = 4096
 const MAX_HEADER: usize = 8192
-const MAX_HEAD: usize = MAX_INITIAL_LINE + MAX_HEADER
 
 /// How long an HTTP connection has to finish its WebSocket handshake before being closed,
 /// matching vanilla 26.4's `ManagementServer.HANDSHAKE_TIMEOUT_MILLIS` (10 seconds).
@@ -475,18 +474,7 @@ impl Serving {
             return true
         }
         let bytes = self.clients[i].buf[..n].copy()
-        let maybe_head = read_head(bytes)
-        if maybe_head == none and n > MAX_HEAD {
-            // Netty's decoder rejects a request line or headers past its limits; close rather
-            // than keep buffering them.
-            self.close(i)
-            return true
-        }
-        let head = maybe_head else return false
-        if head.used > MAX_HEAD {
-            self.close(i)
-            return true
-        }
+        let head = read_head(bytes) else return false
         // In 26.4, `AuthenticationHandler` runs before `HttpObjectAggregator`, so unauthenticated
         // requests are rejected immediately without waiting for or aggregating the body.
         var used = head.used
@@ -531,6 +519,10 @@ impl Serving {
         if let why = refusal {
             let body = "\{\"error\":\"Unauthorized\",\"message\":\"{why}\"\}"
             self.net.write(c, "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {body.len()}\r\nconnection: close\r\n\r\n{body}".to_bytes())
+            self.close(i)
+            return
+        }
+        if head.invalid {
             self.close(i)
             return
         }
@@ -1010,6 +1002,7 @@ pub fn read_head(bytes: List<u8>) -> Head? {
         at += 1
     }
     var lines = List<String>()
+    var header_bytes: usize = 0
     var invalid = false
     loop {
         var end: usize? = none
@@ -1019,17 +1012,37 @@ pub fn read_head(bytes: List<u8>) -> Head? {
                 break
             }
         }
-        let lf = end else return none
+        let limit = if lines.is_empty() { MAX_INITIAL_LINE } else { MAX_HEADER - header_bytes }
+        let lf = match end {
+            some(k) => k,
+            none => {
+                if bytes.len() - at > limit + 1 {
+                    invalid = true
+                    at = bytes.len()
+                    break
+                }
+                return none
+            },
+        }
         if lf == at or bytes[lf - 1] != 13 {
             // A line ended by LF alone.
             invalid = true
             at = lf + 1
             break
         }
+        let line_len = (lf - 1) - at
+        if line_len > limit {
+            invalid = true
+            at = bytes.len()
+            break
+        }
         let line = String.from_utf8(bytes[at..lf - 1].copy()) ?? String()
         at = lf + 1
         if line.is_empty() {
             break
+        }
+        if not lines.is_empty() {
+            header_bytes += line_len
         }
         lines.push(line)
     }
