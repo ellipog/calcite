@@ -1,0 +1,774 @@
+/// Checks every call to a storage instance is given up on once it passes its bound, which faults
+/// the instance for all three kinds, and that no save is lost to it (CAL-1886). The instance here
+/// takes 1.5 s over the one call it's told to, and the stores' bound is 0.2 s, set through
+/// `StoreOwners.set_call_bound_for_test`, unless a case says it's the default, `CALL_BOUND_NS`.
+///
+/// - `unit`: a load past the bound fails as the bound passes, with one line naming the store, the
+///   call and the bound. A read another kind made as it ran, waiting behind it, fails as its own
+///   bound passes, with no line of its own, and the instance is never called for it. Calls after
+///   that, of every kind, fail at once with no line, and the load's answer, once it comes, isn't
+///   taken for the next read. The faulted dimension stays held open. With the default bound, the
+///   same slow load is waited for.
+/// - `play`: a server whose Overworld's stores are an instance's that keeps what it's handed till
+///   it's flushed. The save of its chunk passes the bound: the journal keeps the chunk through
+///   every save after, as no flush says it's durable, one line says so, and the instance is
+///   called no more. The process is cut off. The next start's recovery, through an instance
+///   whose save passes the bound, stops and keeps the journal; through one whose first flush
+///   does, the same. Each logs its line before its first call to the store. Through the default
+///   bound and the same slow flush, it puts the journal's chunk in the store.
+/// - `drain`: the same server, the close of its stop's drain past the bound: the stop keeps the
+///   journal and says so, one line says which call it was, the instance is called no more, and
+///   the next start's recovery puts the journal's chunk in the store.
+/// - `words`: the two new lines in all five languages.
+module test.cal_1886
+
+import auth.services.{Services}
+import chat.component.{Component}
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import resources.identifier.{Identifier}
+import server.i18n.{Locale, StoreEvent, log_rescue_recovering}
+import server.link.{Link}
+import server.log.{Entry, Look}
+import server.network.{LoginSettings, Network, StatusInfo}
+import server.status.{ServerStatus}
+import std.env.{variable}
+import std.fs.{append_text, is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, rename, write, write_text}
+import std.net.{Net}
+import std.path
+import std.process.{Command, current_exe, exit}
+import std.thread.{Task, sleep}
+import std.time.{Instant}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import storage.region.{Compression, External, Stored, unpack}
+import storage.regions.{ChunkRead, encode_tag}
+import storage.rescue.{JournalSetup, Recovery, RecoveryStores, StoreFor, dimension_of, journal_files, read_journal, recover_through, spatial_key}
+import storage.store.{DimensionStores, InstanceRead, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners, store_line}
+import test.disconnect_journal_save.{stop_server}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data}
+import world.pos.{BlockPos, ChunkPos}
+import world.random_sequences.{RandomSequences}
+
+// The stores' bound here, 0.2 s, in nanoseconds, and its words in a line.
+const BOUND_NS: u64 = 200000000
+const BOUND_WORDS: str = "0.2"
+
+// How long the slow call takes: well past the bound here, and well short of `CALL_BOUND_NS`.
+const SLOW_NS: u64 = 1500000000
+
+// How long the entity store's read waits before it's made, so it's asked after the chunk store's
+// load, and waits behind it.
+const BEHIND_NS: u64 = 50000000
+
+// The Overworld's region folder, as the journal's keys name it.
+const REGION: str = "dimensions/minecraft/overworld/region"
+
+// What the stop's line says in English where it keeps the journal (CAL-1882).
+const KEPT_LINE: str = "The rescue journal is kept"
+
+// How a child process ends: cut off, as a crash ends it, and after its stop.
+const KILLED: u8 = 77
+const STOPPED: u8 = 78
+
+fn check(holds: bool, what: String) {
+    if not holds {
+        panic("cal_1886: {what}")
+    }
+}
+
+// Case `what`'s folder, for a case whose server runs in a child process.
+fn folder_of(what: str) -> String {
+    return "{WORLDS}/cal_1886_{what}"
+}
+
+fn origin() -> ChunkPos {
+    return ChunkPos { x: 0, z: 0 }
+}
+
+fn overworld() -> StoreId {
+    return StoreId { world: String("world"), dimension: String("minecraft:overworld") }
+}
+
+// The file a `Slow` in `dir` writes the record of `kind` at `pos` to.
+fn file_in(dir: String, kind: RecordKind, pos: ChunkPos) -> String {
+    return "{dir}/{kind.folder()}/{pos.x}.{pos.z}.nbt"
+}
+
+// `bytes` written to `file`, its folder made, beside it first and renamed into place.
+fn put(file: String, bytes: List<u8>) {
+    make_dir_all(path.parent_dir(file.copy()) ?? String("."))!
+    write("{file}.tmp", bytes)!
+    rename("{file}.tmp", file)!
+}
+
+// `what` added to the file `calls`, a line of its own.
+fn note(calls: String, what: String) {
+    if let err(e) = append_text(calls.copy(), "{what}\n") {
+        panic("cal_1886: {what}: {calls} can't be added to: {e}")
+    }
+}
+
+// An instance that writes each record it's handed to a file of its own in `dir`,
+// `<kind>/<x>.<z>.nbt`: with `buffers`, it keeps them in its memory till it's flushed and loses
+// what it kept as it closes, as a provider's that buffers its writes; else it writes each at
+// once. Each call is added to the file `calls`, as `open <dimension>`, `load <kind>`,
+// `save <kind>`, `flush`, `close` and so on. The next call the file `mode` names takes `SLOW_NS`
+// first, then `<call> done` is added, and it goes on as any call does.
+struct Slow {
+    dir: String
+    mode: String
+    calls: String
+    buffers: bool
+    held: Map<String, List<u8>>
+}
+
+fn slow(case: String, buffers: bool) -> Slow {
+    return Slow { dir: "{case}/store", mode: "{case}/mode", calls: "{case}/calls", buffers: buffers, held: Map<String, List<u8>>() }
+}
+
+// The next call to `case`'s instance named `call` to be slow.
+fn tell(case: String, call: str) {
+    write_text("{case}/mode.tmp", String(call))!
+    rename("{case}/mode.tmp", "{case}/mode")!
+}
+
+impl Slow {
+    fn call(self, call: String) {
+        note(self.calls.copy(), call.copy())
+        if let ok(some(m)) = read_text(self.mode.copy()) {
+            if m == call {
+                tell(path.parent_dir(self.mode.copy()) ?? String("."), "")
+                unsafe { sleep(SLOW_NS) }
+                note(self.calls.copy(), "{call} done")
+            }
+        }
+    }
+}
+
+impl StorageInstance for Slow {
+    fn open(mut self, id: StoreId) -> String? {
+        self.call("open {id.dimension}")
+        return none
+    }
+
+    fn load(mut self, kind: RecordKind, pos: ChunkPos) -> InstanceRead {
+        self.call("load {kind.folder()}")
+        let file = file_in(self.dir.copy(), kind, pos)
+        if let b = self.held.find(file.copy()) {
+            return InstanceRead.Present(b.copy())
+        }
+        if not is_file(file.copy()) {
+            return InstanceRead.Absent
+        }
+        return match read(file) {
+            ok(b) => InstanceRead.Present(b),
+            err(e) => InstanceRead.Corrupt("{e}"),
+        }
+    }
+
+    fn batches(self) -> bool {
+        return true
+    }
+
+    fn save(mut self, kind: RecordKind, records: List<(ChunkPos, List<u8>)>) -> List<String?> {
+        self.call("save {kind.folder()}")
+        var out = List<String?>()
+        for (pos, nbt) in records {
+            let file = file_in(self.dir.copy(), kind, pos)
+            if self.buffers {
+                self.held.insert(file, nbt.copy())
+            } else {
+                put(file, nbt.copy())
+            }
+            out.push(none)
+        }
+        return out
+    }
+
+    fn delete(mut self, kind: RecordKind, pos: ChunkPos) -> String? {
+        self.call("delete {kind.folder()}")
+        return none
+    }
+
+    // Every chunk may be there, as a store that can't say answers.
+    fn presence(mut self, kind: RecordKind, region: ChunkPos) -> List<u64> {
+        self.call("presence {kind.folder()}")
+        return [0xFFFFFFFFFFFFFFFFu64; 16]
+    }
+
+    fn regions(mut self, kind: RecordKind) -> List<ChunkPos> {
+        self.call("regions {kind.folder()}")
+        return List<ChunkPos>()
+    }
+
+    fn flush(mut self) -> String? {
+        self.call(String("flush"))
+        for (file, bytes) in self.held {
+            put(file.copy(), bytes.copy())
+        }
+        self.held = Map<String, List<u8>>()
+        return none
+    }
+
+    fn close(mut self) {
+        self.call(String("close"))
+        self.held = Map<String, List<u8>>()
+    }
+}
+
+// Each call `case`'s instances were told, in order.
+fn calls_in(case: String) -> List<String> {
+    let text = read_text("{case}/calls")! ?? String()
+    var out = List<String>()
+    for line in text.split("\n") {
+        if not line.is_empty() {
+            out.push(line.copy())
+        }
+    }
+    return out
+}
+
+// Waits, at most 10 s, till `case`'s calls end with `last`, which a slow call adds once it's
+// done.
+fn wait_for_call(case: String, last: str) {
+    for _ in 0..200 {
+        let calls = calls_in(case.copy())
+        if not calls.is_empty() and calls[calls.len() - 1] == last {
+            return
+        }
+        unsafe { sleep(50000000) }
+    }
+    panic("cal_1886: {case}: the calls never came to {last}: {calls_in(case.copy())}")
+}
+
+// The calls `case`'s instances were told from the `from`th on.
+fn calls_from(case: String, from: usize) -> List<String> {
+    let calls = calls_in(case)
+    return if from < calls.len() { calls[from..] } else { List<String>() }
+}
+
+// The English line of a call of `kind` to the Overworld's instance, `call`, past the bound here.
+fn late(kind: RecordKind, call: str) -> String {
+    return store_line(StoreEvent.Late(String(call), String(BOUND_WORDS)), kind, overworld()).words(Locale.En)
+}
+
+// The late calls' lines in `logs`, in English.
+fn late_lines(logs: List<Entry>) -> List<String> {
+    var out = List<String>()
+    for e in logs {
+        if let Look.Store(s) = e.look {
+            if let StoreEvent.Late(_, _) = s.event {
+                out.push(e.message.copy())
+            }
+        }
+    }
+    return out
+}
+
+// Each line of `logs`, for a failure's message.
+fn shown(logs: List<Entry>) -> String {
+    var lines = List<String>()
+    for e in logs {
+        lines.push(e.message.copy())
+    }
+    return lines.join(" | ")
+}
+
+fn failed_with(got: ChunkRead, why: String) -> bool {
+    return match got {
+        ChunkRead.Failed(e) => e.message == why,
+        _ => false,
+    }
+}
+
+fn read_words(got: ChunkRead) -> String {
+    return match got {
+        ChunkRead.Absent => String("nothing"),
+        ChunkRead.Stored(_) => String("a record"),
+        ChunkRead.Failed(e) => "a failure: {e.message}",
+    }
+}
+
+fn now() -> Instant {
+    return unsafe { Instant.now() }
+}
+
+// The entity store's read of the chunk at the origin, on a thread of its own, made once
+// `BEHIND_NS` has passed, and sent back with what it read, its lines and how long it took.
+struct Behind {
+    store: RecordStore
+    out: Sender<Waited>
+}
+
+struct Waited {
+    store: RecordStore
+    read: ChunkRead
+    lines: List<Entry>
+    took: u64
+}
+
+impl Task for Behind {
+    fn run(own self) {
+        var store = self.store
+        var out = self.out
+        unsafe { sleep(BEHIND_NS) }
+        var lines = List<Entry>()
+        let began = now()
+        let got = store.read_chunk(origin(), mut lines)
+        let took = now().nanos_since(began)
+        out.send(Waited { store: store, read: got, lines: lines, took: took })
+    }
+}
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries {
+        m.insert(String(k), v.copy())
+    }
+    return Tag.Compound(m)
+}
+
+fn unit(dir: String) {
+    let case = "{dir}/unit"
+    make_dir_all(case.copy())!
+    put(file_in("{case}/store", RecordKind.Chunk, origin()), [1u8, 2u8, 3u8])
+    tell(case.copy(), "load region")
+    var owners = StoreOwners.new()
+    owners.set_call_bound_for_test(BOUND_NS)
+    var stores = owners.open_instance(overworld(), slow(case.copy(), false))!
+    var chunk = stores.take(RecordKind.Chunk) ?? panic("cal_1886: unit: no chunk store")
+    let entities = stores.take(RecordKind.Entities) ?? panic("cal_1886: unit: no entity store")
+    var poi = stores.take(RecordKind.Poi) ?? panic("cal_1886: unit: no POI store")
+    let waited = Receiver<Waited>()
+    _ = unsafe { Thread.spawn(Behind { store: entities, out: waited.sender() }) }
+    // The load past the bound.
+    let why = late(RecordKind.Chunk, "load")
+    check(why.contains("`load`") and why.contains("{BOUND_WORDS} s") and why.contains("region store of minecraft:overworld in world"), "unit: the line is {why}")
+    var lines = List<Entry>()
+    let began = now()
+    let first = chunk.read_chunk(origin(), mut lines)
+    let took = now().nanos_since(began)
+    check(took >= BOUND_NS and took < SLOW_NS, "unit: the load past the bound took {took / 1000000} ms")
+    check(failed_with(first.copy(), why.copy()), "unit: the load past the bound read {read_words(first)}")
+    check(lines.len() == 1 and late_lines(lines.copy()).len() == 1 and lines[0].message == why, "unit: the load's lines are {shown(lines)}")
+    // The read waiting behind it fails as its own bound passes, with no line of its own.
+    var waiting = waited
+    let w = waiting.wait() ?? panic("cal_1886: unit: the read behind the load never came back")
+    check(w.took >= BOUND_NS and w.took < SLOW_NS, "unit: the read behind the load took {w.took / 1000000} ms")
+    check(failed_with(w.read.copy(), why.copy()), "unit: the read behind the load read {read_words(w.read.copy())}")
+    check(w.lines.is_empty(), "unit: the read behind the load has lines: {shown(w.lines.copy())}")
+    var entity_store = w.store
+    // Each kind's calls after it fail at once, as the load did, with no line.
+    let after = now()
+    var written_lines = List<Entry>()
+    let at: List<i32> = [0, 0]
+    let entity = compound([("DataVersion", Tag.Int(DATA_VERSION)), ("Position", Tag.IntArray(at)), ("Entities", Tag.List([compound([("id", Tag.Str(String("minecraft:pig")))])]))])
+    let written = entity_store.write([(origin(), some(encode_tag(entity, Compression.Deflate)))], 0, mut written_lines)
+    check(written.failed.len() == 1 and written.failed[0].1 == why, String("unit: the entity write after the fault didn't fail as faulted"))
+    check(written_lines.is_empty(), "unit: the entity write after the fault has lines: {shown(written_lines)}")
+    check(poi.sync() == some(why.copy()), String("unit: the POI flush after the fault didn't fail as faulted"))
+    var presence_lines = List<Entry>()
+    check(poi.presence(origin(), mut presence_lines) == [0xFFFFFFFFFFFFFFFFu64; 16], String("unit: the POI presence after the fault isn't every chunk"))
+    check(presence_lines.is_empty() and poi.untold().is_empty() and chunk.untold().is_empty() and entity_store.untold().is_empty(), "unit: a line after the fault: {shown(presence_lines)}")
+    check(entity_store.faulted() == some(why.copy()) and poi.faulted() == some(why.copy()), String("unit: a kind doesn't say it's faulted"))
+    let at_once = now().nanos_since(after)
+    check(at_once < BOUND_NS / 2, "unit: the calls after the fault took {at_once / 1000000} ms")
+    // Once the load's answer has come, the chunk store doesn't take it for its next read.
+    wait_for_call(case.copy(), "load region done")
+    unsafe { sleep(BEHIND_NS) }
+    var again = List<Entry>()
+    let reread = chunk.read_chunk(origin(), mut again)
+    check(failed_with(reread.copy(), why.copy()), "unit: the read after the late answer came read {read_words(reread)}")
+    check(again.is_empty(), "unit: the read after the late answer has lines: {shown(again)}")
+    // Each closed, which nothing reaches the instance for either: it was called for the load
+    // alone, not for the read behind it, nor flushed or closed.
+    check(chunk.close() == some(why.copy()) and entity_store.close() == some(why.copy()) and poi.close() == some(why.copy()), String("unit: a close after the fault didn't fail as faulted"))
+    let calls = calls_in(case.copy())
+    check(calls == [String("open minecraft:overworld"), String("load region"), String("load region done")], "unit: the instance was called for {calls}")
+    // The dimension stays held, as the call may still run: no second instance opens beside it.
+    check(owners.is_open(overworld()), String("unit: the faulted dimension was let go"))
+    match owners.open_instance(overworld(), slow(case.copy(), false)) {
+        ok(_) => panic("cal_1886: unit: a second instance opened beside the faulted one"),
+        err(_) => {},
+    }
+    // With the default bound, the same slow load is waited for.
+    let plain_case = "{dir}/unit-default"
+    make_dir_all(plain_case.copy())!
+    put(file_in("{plain_case}/store", RecordKind.Chunk, origin()), [1u8, 2u8, 3u8])
+    tell(plain_case.copy(), "load region")
+    var plain = StoreOwners.new()
+    var plain_stores = plain.open_instance(overworld(), slow(plain_case.copy(), false))!
+    var plain_chunk = plain_stores.take(RecordKind.Chunk) ?? panic("cal_1886: unit: no chunk store with the default bound")
+    var plain_lines = List<Entry>()
+    let plain_began = now()
+    let plain_read = plain_chunk.read_chunk(origin(), mut plain_lines)
+    let plain_took = now().nanos_since(plain_began)
+    let stored = match plain_read {
+        ChunkRead.Stored(_) => true,
+        _ => false,
+    }
+    check(stored and plain_lines.is_empty(), "unit: with the default bound, the slow load read {read_words(plain_read.copy())}: {shown(plain_lines)}")
+    check(plain_took >= SLOW_NS, "unit: with the default bound, the slow load took {plain_took / 1000000} ms")
+    var plain_entities = plain_stores.take(RecordKind.Entities) ?? panic("cal_1886: unit: no entity store with the default bound")
+    var plain_poi = plain_stores.take(RecordKind.Poi) ?? panic("cal_1886: unit: no POI store with the default bound")
+    check(plain_chunk.close() == none and plain_entities.close() == none and plain_poi.close() == none, String("unit: with the default bound, a store didn't close"))
+    check(not plain.is_open(overworld()), String("unit: with the default bound, the dimension wasn't let go"))
+    println("ok unit")
+}
+
+// The stores recovery is given for `case`'s world: the Overworld's a `Slow` that writes at once,
+// its bound `bound_ns`, or the default where that's none, and the other dimensions' their own
+// region files. A line it's told at once is added to the instance's calls, so its order shows.
+struct Stores {
+    case: String
+    owners: StoreOwners
+    opened: List<DimensionStores>
+}
+
+fn stores_for(case: own String, bound_ns: u64?) -> Stores {
+    var owners = StoreOwners.new()
+    if let ns = bound_ns {
+        owners.set_call_bound_for_test(ns)
+    }
+    return Stores { case: case, owners: owners, opened: List<DimensionStores>() }
+}
+
+impl RecoveryStores for Stores {
+    fn store(mut self, folder: String, kind: RecordKind) -> StoreFor ! String {
+        if dimension_of(folder.copy()) != "minecraft:overworld" {
+            return StoreFor.Anvil
+        }
+        if self.opened.is_empty() {
+            let stores = try self.owners.open_instance(overworld(), slow(self.case.copy(), false))
+            self.opened.push(stores)
+        }
+        let store = self.opened[0].take(kind) else fail "the {kind.folder()} store was taken already"
+        return StoreFor.Pinned(store)
+    }
+
+    fn tell(mut self, line: Entry) {
+        note("{self.case}/calls", "told {line.message}")
+    }
+
+    fn before_change(mut self) {}
+}
+
+// The next start's recovery of `case`, through stores whose bound is `bound_ns`, or the default:
+// what it came to, its lines, and how long it took.
+fn recover(case: String, bound_ns: u64?, stamp: str) -> (Recovery, List<Entry>, u64) {
+    var stores = stores_for(case.copy(), bound_ns)
+    var lines = List<Entry>()
+    let began = now()
+    let r = recover_through("{case}/rescue", "{case}/world", String("world"), String("world"), String(stamp), none, Locale.En, mut stores, mut lines)
+    let took = now().nanos_since(began)
+    stores.opened = List<DimensionStores>()
+    return (r, lines, took)
+}
+
+// The newest record of `key` the journal in `rescue` holds.
+fn journal_record(rescue: String, key: String) -> List<u8>? {
+    var newest: List<u8>? = none
+    for (_, file) in journal_files(rescue, String("journal")) {
+        if let ok(bytes) = read(file.copy()) {
+            for b in read_journal(bytes).batches {
+                for rec in b.records {
+                    if rec.key == key {
+                        newest = some(rec.payload.copy())
+                    }
+                }
+            }
+        }
+    }
+    return newest
+}
+
+// Whether the journal in `rescue` holds a record of `key` that isn't one leaving it to its saves.
+fn journal_holds(rescue: String, key: String) -> bool {
+    if let payload = journal_record(rescue, key) {
+        return not payload.is_empty()
+    }
+    return false
+}
+
+// The journal's key of the chunk at 0 0.
+fn chunk_key() -> String {
+    return spatial_key(String(REGION), origin())
+}
+
+// The NBT of the chunk at 0 0 the journal in `case` holds, as recovery hands it to a store.
+fn journal_chunk(case: String, what: str) -> List<u8> {
+    let stored = journal_record("{case}/rescue", chunk_key()) ?? panic("cal_1886: {what}: the journal doesn't hold the chunk")
+    var ignored = List<Entry>()
+    let len = i64.wrap(stored.len())
+    return unpack(origin(), Stored { sectors: stored, length: len, external: External.None }, mut ignored)! ?? panic("cal_1886: {what}: the journal's chunk doesn't unpack")
+}
+
+// Ticks till the server's handed on everything it saved, at most 2,000 waits.
+fn saves_settled(rig: mut Rig) {
+    var waits = 0
+    while rig.server.saves_away() > 0 and waits < 2000 {
+        rig.wait_step()
+        waits += 1
+    }
+}
+
+// A server in case `what`'s folder, its Overworld's stores a buffering `Slow`'s, opened by
+// `owners`, with its rescue journal open; ready, with the chunk at 0 0 forceloaded and a gold
+// block placed in it, which the journal holds.
+fn served(v: Vanilla, net: Net, owners: mut StoreOwners, what: str) -> Rig {
+    let case = folder_of(what)
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0 }
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
+    var world = v.world.copy()
+    world.sequences = some(RandomSequences())
+    var server = Network.new(Link.live(net), status, settings, v.lang.value.copy(), Services.offline(), v.configuration.copy(), world)
+    server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
+    let stores = owners.open_instance(overworld(), slow(case.copy(), true))!
+    server.use_stores([stores])
+    var regions = List<String>()
+    var entities = List<String>()
+    var pois = List<String>()
+    for d in 0..3 {
+        let dim = "{case}/dims/{d}"
+        make_dir_all(dim.copy())!
+        regions.push("{dim}/region")
+        entities.push("{dim}/entities")
+        pois.push("{dim}/poi")
+    }
+    server.open_world(regions)
+    server.open_entities(entities)
+    server.open_pois(pois)
+    server.prepare_levels()
+    let folder = "{case}/world"
+    make_dir_all("{folder}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    for _ in 0..400 {
+        if rig.server.ready() {
+            break
+        }
+        rig.tick()
+    }
+    check(rig.server.ready(), "{what}: the server wasn't ready")
+    rig.console(String("forceload add 0 0"))
+    var reply = String()
+    for _ in 0..400 {
+        rig.tick()
+        reply = answer(mut rig, String("execute if loaded 0 0 0"))
+        if reply.contains("passed") {
+            break
+        }
+    }
+    check(reply.contains("passed"), "{what}: the forceloaded chunk didn't load: {reply}")
+    // The journal opened, its world's level.dat one it knows, then the block placed.
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    let rescue = "{case}/rescue"
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("1886"), started_ms: 1, prefix: String("journal") }, 5)
+    rig.console(String("setblock 0 -55 0 minecraft:gold_block"))
+    for _ in 0..40 {
+        rig.tick_n(5)
+        saves_settled(mut rig)
+        if journal_holds(rescue.copy(), chunk_key()) {
+            break
+        }
+    }
+    check(journal_holds(rescue.copy(), chunk_key()), "{what}: the journal doesn't hold the chunk with the block")
+    _ = rig.server.take_logs()
+    return rig
+}
+
+// Case `what`'s folder made anew.
+fn fresh(what: str) -> String {
+    let case = folder_of(what)
+    if is_dir(case.copy()) {
+        remove_dir_all(case.copy())!
+    }
+    make_dir_all(case.copy())!
+    return case
+}
+
+// The server of `play`, in the child: the chunk's save past the bound, then saves, again and
+// again, which the journal keeps the chunk through. Then the process is cut off, as a crash cuts
+// it, saving nothing more.
+fn play_child() {
+    let case = folder_of("play")
+    let v = load_vanilla_data()
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    owners.set_call_bound_for_test(BOUND_NS)
+    var rig = served(v, net, mut owners, "play")
+    let from = calls_in(case.copy()).len()
+    tell(case.copy(), "save region")
+    // The block the setup placed is saved already, so the chunk's changed again for its next save.
+    rig.console(String("setblock 0 -55 0 minecraft:iron_block"))
+    let rescue = "{case}/rescue"
+    var logs = List<Entry>()
+    for round in 0..5 {
+        rig.console(String("save-all"))
+        rig.tick_n(12)
+        saves_settled(mut rig)
+        logs.extend(rig.server.take_logs())
+        check(journal_holds(rescue.copy(), chunk_key()), "play: the journal let go of the chunk at save {round}: the instance was called for {calls_from(case.copy(), from)}")
+    }
+    // The save's line comes as its bound passes, at most 10 s on.
+    let began = now()
+    while late_lines(logs.copy()).is_empty() and now().nanos_since(began) < 10000000000 {
+        rig.tick_n(5)
+        logs.extend(rig.server.take_logs())
+    }
+    check(late_lines(logs.copy()) == [late(RecordKind.Chunk, "save")], "play: the late calls' lines are {late_lines(logs.copy())}, the instance called for {calls_from(case.copy(), from)}: {shown(logs.copy())}")
+    // The save past the bound is the last call the instance is told of: the chunk changed and
+    // saved again, the journal keeps it and the instance isn't called.
+    wait_for_call(case.copy(), "save region done")
+    rig.console(String("setblock 0 -55 0 minecraft:diamond_block"))
+    for round in 0..3 {
+        rig.console(String("save-all"))
+        rig.tick_n(12)
+        saves_settled(mut rig)
+        logs.extend(rig.server.take_logs())
+        check(journal_holds(rescue.copy(), chunk_key()), "play: the journal let go of the chunk at save {round} after the fault")
+    }
+    check(late_lines(logs.copy()).len() == 1, "play: the late calls' lines are {late_lines(logs.copy())}")
+    let calls = calls_from(case.copy(), from)
+    check(calls.len() >= 2 and calls[calls.len() - 1] == "save region done" and calls[calls.len() - 2] == "save region", "play: the instance was called for {calls}")
+    _ = owners
+    exit(KILLED)
+}
+
+fn play() {
+    let case = fresh("play")
+    let out = Command.new(current_exe()).arg("cal_1886").env("CAL_1886_CHILD", "play").output()!
+    check(out.status.code == some(i32(KILLED)), "play: the server wasn't cut off: {out.status}: {out.text()}{out.error_text()}")
+    let want = journal_chunk(case.copy(), "play")
+    let rescue = "{case}/rescue"
+    let file = file_in("{case}/store", RecordKind.Chunk, origin())
+    // The next start, through an instance whose save passes the bound: it stops, keeping the
+    // journal, its line before its first call to the store.
+    let told = "told {log_rescue_recovering(Locale.En, rescue.copy())}"
+    var from = calls_in(case.copy()).len()
+    tell(case.copy(), "save region")
+    let (saving, saving_lines, saving_took) = recover(case.copy(), some(BOUND_NS), "2026-12-15_10-00-00")
+    match saving {
+        Recovery.Retry(_) => {},
+        _ => panic("cal_1886: play: recovery through a save past the bound didn't stop: {shown(saving_lines)}"),
+    }
+    check(saving_took < SLOW_NS, "play: recovery through a save past the bound took {saving_took / 1000000} ms")
+    check(late_lines(saving_lines.copy()) == [late(RecordKind.Chunk, "save")], "play: recovery through a save past the bound logged {shown(saving_lines)}")
+    check(journal_holds(rescue.copy(), chunk_key()), String("play: recovery through a save past the bound let go of the journal"))
+    wait_for_call(case.copy(), "save region done")
+    var calls = calls_from(case.copy(), from)
+    check(calls.len() >= 3 and calls[0] == told and calls[1] == "open minecraft:overworld", "play: recovery through a save past the bound told its line as {calls}")
+    check(calls[calls.len() - 2] == "save region", "play: the instance was called after the save past the bound: {calls}")
+    // Through one whose first flush passes the bound, the same.
+    from = calls_in(case.copy()).len()
+    tell(case.copy(), "flush")
+    let (flushing, flushing_lines, flushing_took) = recover(case.copy(), some(BOUND_NS), "2026-12-15_11-00-00")
+    match flushing {
+        Recovery.Retry(_) => {},
+        _ => panic("cal_1886: play: recovery through a flush past the bound didn't stop: {shown(flushing_lines)}"),
+    }
+    check(flushing_took < SLOW_NS, "play: recovery through a flush past the bound took {flushing_took / 1000000} ms")
+    check(late_lines(flushing_lines.copy()) == [late(RecordKind.Chunk, "flush")], "play: recovery through a flush past the bound logged {shown(flushing_lines)}")
+    check(journal_holds(rescue.copy(), chunk_key()), String("play: recovery through a flush past the bound let go of the journal"))
+    wait_for_call(case.copy(), "flush done")
+    calls = calls_from(case.copy(), from)
+    check(calls == [told.copy(), String("open minecraft:overworld"), String("flush"), String("flush done")], "play: recovery through a flush past the bound called {calls}")
+    // Through the default bound, the same slow flush is waited for, and the journal's chunk is
+    // put in the store.
+    tell(case.copy(), "flush")
+    let (healthy, healthy_lines, healthy_took) = recover(case.copy(), none, "2026-12-15_12-00-00")
+    match healthy {
+        Recovery.Done(_) => {},
+        _ => panic("cal_1886: play: recovery through the default bound didn't recover: {shown(healthy_lines)}"),
+    }
+    check(healthy_took >= SLOW_NS and late_lines(healthy_lines.copy()).is_empty(), "play: recovery through the default bound took {healthy_took / 1000000} ms: {shown(healthy_lines)}")
+    check(is_file(file.copy()) and read(file)! == want, String("play: the store doesn't hold the journal's chunk"))
+    remove_dir_all(case)!
+    println("ok play")
+}
+
+// The server of `drain`, in the child: the close of its stop's drain past the bound. The process
+// ends after the stop, letting go of every file the server has open.
+fn drain_child() {
+    let case = folder_of("drain")
+    let v = load_vanilla_data()
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    owners.set_call_bound_for_test(BOUND_NS)
+    var rig = served(v, net, mut owners, "drain")
+    let from = calls_in(case.copy()).len()
+    tell(case.copy(), "close")
+    stop_server(mut rig)
+    let logs = rig.server.take_logs()
+    rig.server.stop_listening_on(rig.port)
+    var kept: String? = none
+    for e in logs {
+        if e.message.starts_with(KEPT_LINE) {
+            kept = some(e.message.copy())
+        }
+    }
+    let line = kept ?? panic("cal_1886: drain: the stop didn't say it kept the journal: {shown(logs.copy())}")
+    check(line.contains("of minecraft:overworld"), "drain: the stop's line doesn't name an Overworld store: {line}")
+    let lates = late_lines(logs.copy())
+    check(lates.len() == 1 and lates[0].contains("`close`") and lates[0].contains("{BOUND_WORDS} s") and lates[0].contains("store of minecraft:overworld in world"), "drain: the late calls' lines are {lates}: {shown(logs)}")
+    // The instance was called no more once it was given up on.
+    wait_for_call(case.copy(), "close done")
+    let calls = calls_from(case.copy(), from)
+    check(calls.len() >= 2 and calls[calls.len() - 2] == "close", "drain: the instance was called for {calls}")
+    _ = owners
+    exit(STOPPED)
+}
+
+fn drain() {
+    let case = fresh("drain")
+    let out = Command.new(current_exe()).arg("cal_1886").env("CAL_1886_CHILD", "drain").output()!
+    check(out.status.code == some(i32(STOPPED)), "drain: the server's process didn't end after its stop: {out.status}: {out.text()}{out.error_text()}")
+    check(journal_holds("{case}/rescue", chunk_key()), String("drain: the stop let go of the journal"))
+    let want = journal_chunk(case.copy(), "drain")
+    let (r, lines, _) = recover(case.copy(), none, "2026-12-15_13-00-00")
+    match r {
+        Recovery.Done(_) | Recovery.Matched => {},
+        _ => panic("cal_1886: drain: the next start didn't recover the journal: {shown(lines)}"),
+    }
+    let file = file_in("{case}/store", RecordKind.Chunk, origin())
+    check(is_file(file.copy()) and read(file)! == want, String("drain: the store doesn't hold the journal's chunk"))
+    remove_dir_all(case)!
+    println("ok drain")
+}
+
+fn words() {
+    var seen = List<String>()
+    for loc in [Locale.En, Locale.Zh, Locale.Ja, Locale.Es, Locale.Pt] {
+        let said = store_line(StoreEvent.Late(String("save"), String("30")), RecordKind.Chunk, overworld()).words(loc)
+        check(said.contains("`save`") and said.contains("30") and said.contains("region") and said.contains("minecraft:overworld") and said.contains("world"), "words: {said} doesn't name the store, the call and the bound")
+        let recovering = log_rescue_recovering(loc, String("R/rescue"))
+        check(recovering.contains("R/rescue"), "words: {recovering} doesn't name the rescue folder")
+        check(not seen.contains(said) and not seen.contains(recovering), "words: {said} or {recovering} is said twice")
+        seen.push(said)
+        seen.push(recovering)
+    }
+    println("ok words")
+}
+
+pub fn main() {
+    if let child = variable("CAL_1886_CHILD") {
+        if child == "play" {
+            play_child()
+        } else {
+            drain_child()
+        }
+        return
+    }
+    words()
+    let dir = "{WORLDS}/cal_1886_unit"
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir.copy())!
+    }
+    unit(dir.copy())
+    remove_dir_all(dir)!
+    play()
+    drain()
+    println("ok")
+}
