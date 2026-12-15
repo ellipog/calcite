@@ -155,6 +155,8 @@ heap-mb = 512
 
 `--dev` も `compile-source-plugins` も信頼設定を変更しません。Calcite はフォルダー、バンドル内のソース、キャッシュ済みのビルドのいずれでも信頼設定を確認し、キャッシュしたライブラリをビルド記録と照合します。`plugins/` と `cache/plugins/` はサーバー側で管理してください。サーバーをクラッシュさせたプラグインは `quarantine release <id>` を実行するまで隔離されます。
 
+[カメラとボーダー](../plugins/virtual-objects.md#camera-and-border)はプレイヤーごとに設定できます。[サウンドとパーティクル](../plugins/worlds-and-blocks.md)は一人または近くのプレイヤーに送れます。
+
 ### プラグインディレクトリ {#the-plugin-directory}
 
 `update --plugins` は、署名された鍵リストとインデックスをプラグインディレクトリから取得します。どのディレクトリを使うかは `calcite.properties` の 3 つの設定で決まります。

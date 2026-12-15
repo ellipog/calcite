@@ -155,6 +155,8 @@ For development, add only IDs whose source you trust to `trusted-source-plugins`
 
 Neither `--dev` nor `compile-source-plugins` grants trust. Calcite checks trust for folders, bundled source and cached builds, and verifies cached libraries against the build record. Keep `plugins/` and `cache/plugins/` under server control. A plugin that crashes the server stays quarantined until `quarantine release <id>`.
 
+[Cameras and borders](../plugins/virtual-objects.md#camera-and-border) are per player. [Sounds and particles](../plugins/worlds-and-blocks.md) can target one player or nearby players.
+
 ### The plugin directory
 
 `update --plugins` fetches a signed key list and index from a plugin directory. Three settings in `calcite.properties` pick which:

@@ -155,6 +155,8 @@ Durante el desarrollo, añade a `trusted-source-plugins` solo los ID de los plug
 
 Ni `--dev` ni `compile-source-plugins` cambian la lista de confianza. Calcite la comprueba para las carpetas, el código de los paquetes y las compilaciones en caché, y coteja las bibliotecas en caché con el registro de compilación. Mantén `plugins/` y `cache/plugins/` bajo el control del servidor. Si un plugin provoca la caída del servidor, queda en cuarentena hasta que ejecutes `quarantine release <id>`.
 
+Las [cámaras y los bordes](../plugins/virtual-objects.md#camera-and-border) son por jugador. Los [sonidos y partículas](../plugins/worlds-and-blocks.md) se pueden enviar a un jugador o a los jugadores cercanos.
+
 ### El directorio de plugins {#the-plugin-directory}
 
 `update --plugins` descarga una lista de claves y un índice firmados de un directorio de plugins. Tres ajustes de `calcite.properties` eligen cuál:

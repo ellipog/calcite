@@ -155,6 +155,8 @@ Durante o desenvolvimento, adicione a `trusted-source-plugins` apenas os IDs dos
 
 Nem `--dev` nem `compile-source-plugins` alteram a lista de confiança. O Calcite verifica a lista para pastas, código-fonte em pacotes e compilações em cache, e confere as bibliotecas em cache com o registro de compilação. Mantenha `plugins/` e `cache/plugins/` sob controle do servidor. Se um plugin derrubar o servidor, ele fica em quarentena até você executar `quarantine release <id>`.
 
+As [câmeras e bordas](../plugins/virtual-objects.md#camera-and-border) são por jogador. Os [sons e partículas](../plugins/worlds-and-blocks.md) podem ser enviados a um jogador ou a quem estiver por perto.
+
 ### O diretório de plugins {#the-plugin-directory}
 
 `update --plugins` baixa uma lista de chaves e um índice assinados de um diretório de plugins. Três configurações do `calcite.properties` escolhem qual:

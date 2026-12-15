@@ -7,7 +7,7 @@ description: Objetos que existem só em pacotes, como hologramas, barras de chef
 
 Um objeto virtual existe só nos pacotes enviados a alguns jogadores: blocos mostrados no lugar dos reais, entidades, texto flutuante, barras de chefe e assim por diante. O servidor não mantém nenhum bloco ou entidade para ele, e só os jogadores a quem ele é mostrado o veem.
 
-Os blocos falsos, as entidades falsas e os hologramas funcionam. Os outros tipos ainda não foram feitos, e `virtual_create` retorna `unsupported` para eles. A tabela de [tipos](#kinds) diz qual é qual. Verifique `has_feature(FEATURE_VIRTUAL)` antes de contar com qualquer um deles.
+Os blocos falsos, as entidades falsas, os hologramas, as câmeras e as bordas por jogador funcionam. Os outros tipos ainda não foram feitos, e `virtual_create` retorna `unsupported` para eles. A tabela de [tipos](#kinds) diz qual é qual. Verifique `has_feature(FEATURE_VIRTUAL)` antes de contar com qualquer um deles.
 
 ## Chamadas {#calls}
 
@@ -42,8 +42,12 @@ As mudanças de uma chamada valem quando ela retorna, e são enviadas aos jogado
 | `VIRTUAL_KIND_SCOREBOARD` | Um objetivo de barra lateral, abaixo do nome ou de lista. | Não |
 | `VIRTUAL_KIND_TAB_LIST` | O cabeçalho, o rodapé e as entradas da lista de jogadores. | Não |
 | `VIRTUAL_KIND_DIALOG` | Uma tela de diálogo. | Não |
-| `VIRTUAL_KIND_CAMERA` | Uma posição de câmera de onde o jogador vê. | Não |
-| `VIRTUAL_KIND_WORLD_BORDER` | Uma borda do mundo que só aquele jogador vê. | Não |
+| `VIRTUAL_KIND_CAMERA` | Uma posição de câmera de onde o jogador vê. | Sim |
+| `VIRTUAL_KIND_WORLD_BORDER` | Uma borda do mundo que só aquele jogador vê. | Sim |
+
+## Câmera e borda {#camera-and-border}
+
+A câmera recebe `world`, `pos` (três doubles) e `rotation` (guinada e inclinação, dois floats), opcional. Funciona no mesmo mundo, ao alcance e em um chunk já enviado ao jogador. A borda aceita `center` (dois doubles), `size` (double), `warning_blocks` e `warning_time` (inteiros não negativos, tempo em segundos). Os padrões são os do vanilla. Vence o maior identificador; ao ocultá-lo, volta a próxima visualização ou a do jogo. A borda real não muda.
 
 ## Blocos falsos {#fake-blocks}
 

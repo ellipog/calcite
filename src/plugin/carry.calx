@@ -10,17 +10,18 @@ module plugin.carry
 
 import java.uuid.{Uuid}
 import plugin.services.{Delivery, Firing, Follows, Message, Place, PostSnapshot, Scheduled, SchedulerSnapshot, Target}
-import plugin.abi_v1.{VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM}
+import plugin.abi_v1.{VIRTUAL_KIND_CAMERA, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM, VIRTUAL_KIND_WORLD_BORDER}
 import plugin.storage.{Owner, SessionRecord}
-import plugin.virtual.{EidPool, FAKE_FIRST, FAKE_LAST, Live, MAX_ENTITY_BYTES, MAX_OBJECTS, MAX_SEEN, MAX_SEEN_ENTITIES, MAX_TOTAL_BYTES, carried_bytes, read_carried_entity_spec, read_carried_spec, write_entity_spec, write_spec}
+import plugin.virtual.{EidPool, FAKE_FIRST, FAKE_LAST, Live, MAX_ENTITY_BYTES, MAX_OBJECTS, MAX_SEEN, MAX_SEEN_ENTITIES, MAX_SPEC, MAX_TOTAL_BYTES, carried_bytes, read_carried_entity_spec, read_carried_spec, read_spec, write_entity_spec, write_spec}
 import protocol.wire.{DecodeError, Reader, Writer}
 import std.random.{Random}
+import std.nbt.{Tag, encode_any}
 
 /// The version of what's carried, its first byte. Each version adds a section after the last
 /// one's, written only where it holds something, so a server that has none writes the version
 /// before it. Version 3 adds the packet-only objects and version 4 the fake entities, with the
-/// pool their network IDs come from.
-pub const VERSION: u8 = 4
+/// pool their network IDs come from. Version 5 adds cameras and client-only borders.
+pub const VERSION: u8 = 5
 
 // The most of anything one list or byte array may hold, past what the bytes left already bound.
 const MOST: usize = 268435456
@@ -65,10 +66,12 @@ impl Carried {
 
     // The version its bytes need: the oldest that holds all of it.
     fn version(self) -> u8 {
-        if self.virtual_eids != EidPool() { return 4 }
+        var entities = self.virtual_eids != EidPool()
         for (_, o) in self.virtuals {
-            if o.kind != VIRTUAL_KIND_FAKE_BLOCK { return 4 }
+            if o.kind == VIRTUAL_KIND_CAMERA or o.kind == VIRTUAL_KIND_WORLD_BORDER { return 5 }
+            if o.kind != VIRTUAL_KIND_FAKE_BLOCK { entities = true }
         }
+        if entities { return 4 }
         if self.virtual_next != 1 or not self.virtuals.is_empty() { return 3 }
         if not self.due.is_empty() or not self.streams.is_empty() or self.global_io != 0 or not self.regional_io.is_empty() { return 2 }
         return 1
@@ -155,8 +158,15 @@ impl Carried {
             w.i64(i64.wrap(self.virtual_next))
             var blocks = List<(u64, Live)>()
             var entities = List<(u64, Live)>()
+            var borders = List<(u64, Live)>()
             for (id, o) in self.virtuals {
-                if o.kind == VIRTUAL_KIND_FAKE_BLOCK { blocks.push((id, o.copy())) } else { entities.push((id, o.copy())) }
+                if o.kind == VIRTUAL_KIND_FAKE_BLOCK {
+                    blocks.push((id, o.copy()))
+                } else if o.kind == VIRTUAL_KIND_WORLD_BORDER {
+                    borders.push((id, o.copy()))
+                } else {
+                    entities.push((id, o.copy()))
+                }
             }
             w.count(blocks.len())
             for (id, o) in blocks {
@@ -179,6 +189,25 @@ impl Carried {
                     w.raw_string(o.plugin)
                     w.i32(i32.wrap(o.kind))
                     write_entity_spec(mut w, o.spec)
+                    w.count(o.viewers.len())
+                    for v in o.viewers { w.uuid(v) }
+                }
+            }
+            if version >= 5 {
+                w.count(borders.len())
+                for (id, o) in borders {
+                    let b = o.spec.border!
+                    var fields = LinkedMap<String, Tag>()
+                    fields.insert(String("center"), Tag.List([Tag.Double(b.center_x), Tag.Double(b.center_z)]))
+                    fields.insert(String("size"), Tag.Double(b.old_size))
+                    fields.insert(String("warning_blocks"), Tag.Int(b.warning_blocks))
+                    fields.insert(String("warning_time"), Tag.Int(b.warning_time))
+                    var encoded = List<u8>()
+                    encode_any(Tag.Compound(fields), mut encoded)
+                    w.i64(i64.wrap(id))
+                    w.raw_string(o.plugin)
+                    w.i32(i32.wrap(o.kind))
+                    w.byte_array(encoded)
                     w.count(o.viewers.len())
                     for v in o.viewers { w.uuid(v) }
                 }
@@ -326,15 +355,30 @@ impl Carried {
                     let id = u64.wrap(try r.i64())
                     let plugin = try r.raw_string(MOST_TEXT)
                     let kind = u32.wrap(try r.i32())
-                    if kind != VIRTUAL_KIND_FAKE_ENTITY and kind != VIRTUAL_KIND_HOLOGRAM {
+                    if kind != VIRTUAL_KIND_FAKE_ENTITY and kind != VIRTUAL_KIND_HOLOGRAM and not (version >= 5 and kind == VIRTUAL_KIND_CAMERA) {
                         fail DecodeError { message: "invalid packet-only object {id}" }
                     }
-                    let spec = try read_carried_entity_spec(mut r)
+                    let spec = try read_carried_entity_spec(mut r, kind)
                     let e = spec.entity.copy() else fail DecodeError { message: "invalid packet-only object {id}" }
                     if e.eid >= next or eids.contains(e.eid) { fail DecodeError { message: "a fake entity ID of {e.eid} given twice" } }
                     eids.insert(e.eid)
                     let viewers = try read_viewers(mut r)
                     read.push((id, Live { plugin: plugin, kind: kind, spec: spec, viewers: viewers }))
+                }
+            }
+            if version >= 5 {
+                let n_borders = try r.count(MOST)
+                for _ in 0..n_borders {
+                    let id = u64.wrap(try r.i64())
+                    let plugin = try r.raw_string(MOST_TEXT)
+                    let kind = u32.wrap(try r.i32())
+                    let encoded = try r.byte_array(MAX_SPEC)
+                    if kind != VIRTUAL_KIND_WORLD_BORDER { fail DecodeError { message: "invalid packet-only object {id}" } }
+                    let spec = match read_spec(kind, encoded, 0, none) {
+                        ok(s) => s,
+                        err(_) => fail DecodeError { message: "invalid packet-only object {id}" },
+                    }
+                    read.push((id, Live { plugin: plugin, kind: kind, spec: spec, viewers: try read_viewers(mut r) }))
                 }
             }
             // In the table's order, by ID, so what's trimmed is what the old process made last.

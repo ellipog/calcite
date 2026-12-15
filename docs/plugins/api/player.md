@@ -472,3 +472,48 @@ int32_t calcite_v1_player_set_abilities(uint64_t ctx, uint64_t player, const uin
 | `abilities` | [`layout:Abilities`](types.md#abilities) | Only bits 0 through 3 are valid. Flying requires may fly. Both speeds must be finite and between 0 and 1 inclusive. |
 
 Returns 0 on success.
+
+## player_play_sound
+
+Sends a sound only to this player in the calling region, without a server-side distance check.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 162 | 1.0 | region | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_play_sound(uint64_t ctx, uint64_t player, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The viewer. |
+| `sound` | [`handle:registry_entry`](README.md#handles) | The sound event. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Where in the player's world. |
+| `volume` | `f32` | Volume, 1 for normal. |
+| `pitch` | `f32` | Pitch, 1 for normal. |
+
+Returns 0 on success.
+
+## player_particles
+
+Sends particles only to this player in the calling region, without a server-side distance check. Particle types that need options return `unsupported`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 163 | 1.0 | region | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The viewer. |
+| `particle` | [`handle:registry_entry`](README.md#handles) | The particle type. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Where in the player's world. |
+| `spread` | [`layout:Vec3`](types.md#vec3) | The spread along each axis. |
+| `count` | `i32` | How many. |
+| `speed` | `f32` | Their speed. |
+
+Returns 0 on success.

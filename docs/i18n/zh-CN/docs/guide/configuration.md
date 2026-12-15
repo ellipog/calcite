@@ -155,6 +155,8 @@ heap-mb = 512
 
 `--dev` 和 `compile-source-plugins` 都不会自动信任插件。对于文件夹、包内源码和缓存的构建，Calcite 都会检查信任设置，并根据构建记录校验缓存的库。请确保 `plugins/` 和 `cache/plugins/` 由服务端控制。导致服务端崩溃的插件会被隔离，直到执行 `quarantine release <id>`。
 
+[相机和边界](../plugins/virtual-objects.md#camera-and-border)按玩家设置。[声音和粒子](../plugins/worlds-and-blocks.md)可以发送给单个玩家或附近玩家。
+
 ### 插件目录 {#the-plugin-directory}
 
 `update --plugins` 会从插件目录获取签名的密钥列表和索引。`calcite.properties` 中的三个设置决定使用哪个目录：
