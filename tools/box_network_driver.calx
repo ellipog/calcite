@@ -1,0 +1,162 @@
+module tools.box_network_driver
+
+// Moves the network's plugin driver into a box (CAL-2213): `Network.driver` is a
+// `Box<Driver?>` that's always there, so a level's plugin hook can reach the driver through
+// its address while the network's methods hold `mut self`.
+//
+//     calx tools/box_network_driver.calx            # rewrites src/ in place
+//     calx tools/box_network_driver.calx --check    # says what it would change, changes nothing
+//
+// It rewrites each `x.driver` whose `x` is a network to `x.driver.value`, and the field's
+// declaration. A rewritten use stays as it is when run again, so a branch made before the box
+// can run it after a rebase instead of resolving each use by hand. A network and a goal turn
+// are the only things with a `driver`, so every `.driver` after a name is a network's except
+// `turn.driver` and `turn.value.driver`, a goal turn's own driver, which isn't boxed, and
+// `self.driver` outside an `impl` of `Network`. A `.driver` after `]`, `)` or `!` is listed and
+// left as it is; `calx check` then says whether it's a network's.
+
+import std.cli.{cli}
+import std.fs.{glob, read_text, write_text}
+import std.process.{exit}
+import tools.repo.{root}
+
+const FIELD_BEFORE: str = "    pub driver: Driver? = none"
+const FIELD_AFTER: str = "    pub driver: Box<Driver?> = Box<Driver?>(none)"
+
+@cli
+struct Args {
+    /// Say what would change, and change nothing; exits with 1 if anything would.
+    check: bool = false
+}
+
+// What one file's rewrite came to: its new text, how many uses it rewrote, and the uses it left
+// as they are that it couldn't place, as `line: text`.
+struct Rewrite {
+    text: String
+    changed: usize = 0
+    unplaced: List<String> = []
+}
+
+fn ident_byte(b: u8) -> bool {
+    return (b >= u8.wrap('a') and b <= u8.wrap('z')) or (b >= u8.wrap('A') and b <= u8.wrap('Z')) or (b >= u8.wrap('0') and b <= u8.wrap('9')) or b == u8.wrap('_')
+}
+
+// Whether the top-level `impl` header `line` is one of `Network`'s: `impl Network {` or
+// `impl Admin for Network {`.
+fn network_impl(line: String) -> bool {
+    let head = line.trim_suffix("\{").trim()
+    let subject = if let (_, after) = head.split_once(" for ") { after.trim() } else { head.trim_prefix("impl").trim() }
+    return subject == "Network"
+}
+
+// `line` with each network's `x.driver` made `x.driver.value`, how many it made, and the uses it
+// couldn't place. `in_network` says whether the line is inside an `impl` of `Network`.
+fn rewrite_line(line: String, in_network: bool, unplaced: mut List<String>, at: usize) -> (String, usize) {
+    let word = ".driver"
+    var out = String()
+    var from: usize = 0
+    var changed: usize = 0
+    loop {
+        let rest = line[from..]
+        let found = rest.find(word) else break
+        let dot = from + found
+        let end = dot + word.len()
+        out.push_str(line[from..end])
+        from = end
+        // A longer name, such as `.drivers`, isn't the field.
+        if end < line.len() and ident_byte(line.byte_at(end)) { continue }
+        // Already rewritten.
+        if line[end..].starts_with(".value") and (end + 6 == line.len() or not ident_byte(line.byte_at(end + 6))) { continue }
+        var start = dot
+        while start > 0 and ident_byte(line.byte_at(start - 1)) { start -= 1 }
+        let receiver = line[start..dot]
+        let chained = start > 0 and line.byte_at(start - 1) == u8.wrap('.')
+        if receiver == "turn" and not chained { continue }
+        if receiver == "value" and chained and line[..start].ends_with("turn.") { continue }
+        if receiver.is_empty() {
+            unplaced.push("{at}: {line.trim()}")
+            continue
+        }
+        if receiver == "self" and not chained and not in_network { continue }
+        out.push_str(".value")
+        changed += 1
+    }
+    out.push_str(line[from..])
+    return (out, changed)
+}
+
+fn rewrite(text: String) -> Rewrite {
+    var lines = List<String>()
+    var changed: usize = 0
+    var unplaced = List<String>()
+    var in_network = false
+    var n: usize = 0
+    for line in text.split("\n") {
+        n += 1
+        if line.starts_with("impl ") {
+            in_network = network_impl(line)
+        } else if line.starts_with("\}") {
+            in_network = false
+        }
+        let trimmed = line.trim()
+        if trimmed.starts_with("//") or trimmed.starts_with("import ") {
+            lines.push(line.copy())
+            continue
+        }
+        if line == FIELD_BEFORE {
+            lines.push(String(FIELD_AFTER))
+            changed += 1
+            continue
+        }
+        let (out, k) = rewrite_line(line, in_network, mut unplaced, n)
+        changed += k
+        lines.push(out)
+    }
+    return Rewrite { text: lines.join("\n"), changed: changed, unplaced: unplaced }
+}
+
+pub fn main() {
+    let args = Args.parse()
+    let repo = root()
+    var total: usize = 0
+    var files: usize = 0
+    var unplaced: usize = 0
+    let paths = match glob("{repo}/src/**/*.calx") {
+        ok(p) => p,
+        err(e) => {
+            eprintln("can't list src: {e}")
+            exit(2)
+        },
+    }
+    for path in paths {
+        let text = match read_text(path.copy()) {
+            ok(some(t)) => t,
+            _ => {
+                eprintln("can't read {path}")
+                exit(2)
+            },
+        }
+        let r = rewrite(text)
+        let rel = path[repo.len() + 1..]
+        for u in r.unplaced {
+            println("{rel}:{u}: left as it is")
+            unplaced += 1
+        }
+        if r.changed == 0 { continue }
+        total += r.changed
+        files += 1
+        println("{rel}: {r.changed}")
+        if not args.check {
+            match write_text(path.copy(), r.text) {
+                ok => {},
+                err(e) => {
+                    eprintln("can't write {rel}: {e}")
+                    exit(2)
+                },
+            }
+        }
+    }
+    let verb = if args.check { "would rewrite" } else { "rewrote" }
+    println("{verb} {total} uses in {files} files; {unplaced} left as they are")
+    if args.check and total > 0 { exit(1) }
+}
