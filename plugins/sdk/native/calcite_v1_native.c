@@ -1319,4 +1319,12 @@ int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uin
     return t->packet_intercept_for(t->host, ctx, subscription, connection, on);
 }
 
+int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t ops) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 161u || (size_t)t->struct_size < offsetof(CalciteHostV1, provider_claim_ops) + sizeof(t->provider_claim_ops) || t->provider_claim_ops == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->provider_claim_ops(t->host, ctx, provider, ops);
+}
+
 #endif

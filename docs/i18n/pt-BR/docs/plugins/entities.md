@@ -28,7 +28,7 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-O host encontra entidades de jogadores por meio de `player_entity`, e mobs só nas chamadas de um [provedor de IA de mobs](providers.md#mob-ai). Além de `entity_snapshot`, essas chamadas têm `entities_in_box`, e `act` tem `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect` e `entity_remove_effect` para o próprio mob. A chamada de um comando tem `entity_spawn`. As demais retornam `unsupported`.
+O host encontra entidades de jogadores por meio de `player_entity`, e mobs só nas chamadas de um [provedor de IA de mobs](providers.md#mob-ai) e de um [provedor de combate](providers.md#combat), que os veem como diz essa seção. Além de `entity_snapshot`, essas chamadas têm `entities_in_box`, e `act` tem `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect` e `entity_remove_effect` para o próprio mob. A chamada de um comando tem `entity_spawn`. As demais retornam `unsupported`.
 
 ## Snapshots {#snapshots}
 
@@ -52,7 +52,7 @@ A chamada falha com `stale_handle` para uma entidade que não encontra e com `ou
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Lê a entidade, como acima. | `stale_handle`, `out_of_region`. |
-| `entities_in_box(world, box)` | Um snapshot de cada entidade cuja posição está em um `BlockBox`, em uma ordem fixa: os jogadores e depois os mobs como estavam quando as chamadas `sense` do tick começaram. Só nas chamadas de IA de mobs. | `unsupported` nos outros casos. |
+| `entities_in_box(world, box)` | Um snapshot de cada entidade cuja posição está em um `BlockBox`, em uma ordem fixa: os jogadores e depois os mobs como estavam quando as chamadas `sense` do tick começaram, ou nas chamadas de combate como diz [Combate](providers.md#combat). Só nas chamadas de IA de mobs e de combate. | `unsupported` nos outros casos. |
 | `entity_spawn(world, kind, at, nbt)` | Cria uma entidade de um tipo vanilla ou [personalizado](#custom-entity-types), como `/summon` faz, quando a chamada retorna, e a retorna. Ela recebe o ID e o UUID na chamada, na ordem em que `/summon` os receberia, e as partes de um dragão do Ender recebem os seguintes. Uma montaria ou um cavaleiro que `/summon` adiciona com ela, como os de um jóquei-aranha, recebe os seus depois das outras entidades que a chamada cria. `nbt` é NBT extra da entidade, ou vazio. Exige `world_write`. Só na chamada de um comando. Uma chamada que falha não cria nada. | `out_of_region` para uma posição em outro mundo ou fora da região da chamada; `wrong_scope` na chamada de um comando global; `denied` para um tipo que não pode ser invocado, ou, no pacífico, um que `/summon` recusa ali; `bad_argument` para uma posição fora do mundo ou um NBT que não é um compound ou tem `Passengers`; `bad_layout` para um `nbt` que não pode ser lido; `wrong_phase` fora da chamada de um comando. |
 | `entity_remove(entity)` | Remove a entidade sem matá-la, então ela não deixa cair nada. Exige `world_write`. | `unsupported`. |
 | `entity_teleport(entity, to)` | Move a entidade para um `Location`, passando-a para outra região se o destino estiver lá. Exige `world_write`. | `unsupported`. |

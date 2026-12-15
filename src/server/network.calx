@@ -85,6 +85,10 @@ import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED
 import plugin.host.{Bindings, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects, frame_event}
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
 import plugin.registries.{Def as PluginDef, entry_handle}
+import plugin.combat.{cooldown_answer, cooldown_input, damage_answer, damage_input, source_of, victim_snapshot}
+import plugin.abi_v1.{DamageSource, PROVIDER_COMBAT, REGISTRY_DAMAGE_TYPE}
+import plugin.stats.{SLOT_COMBAT_COOLDOWN, SLOT_COMBAT_DAMAGE}
+import world.living.{COMBAT_COOLDOWN, COMBAT_DAMAGE, CombatAsks, CombatCalls, HIT_FULL, HIT_IGNORE, Reductions, Victim, armor_step, cooldown_rule, draws_protection, protection_step, resistance_step}
 import world.effects.{INVISIBILITY}
 import world.entity_data.{GLOWING_FLAG}
 import plugin.text.{markup as rank_text}
@@ -212,7 +216,7 @@ import world.vault.{VAULT_ACTIVE, VAULT_EJECTING, VAULT_INACTIVE, VAULT_UNLOCKIN
 import world.trial_spawner.{ACTIVE, COOLDOWN, EJECTING_REWARD, INACTIVE, TrialConfig, TrialData, TrialFull, WAITING_FOR_PLAYERS, WAITING_FOR_REWARD_EJECTION, empty_spawn, entity_of, full_numbers, names_entity}
 import world.block_entity_updates.{be_after_pre_remove}
 import world.currents.{InFluids, apply_impulses, current_impulse, fluids_seen_in, normalize}
-import world.damage.{damage_tag_names, Aim, BYPASSES_ARMOR, BYPASSES_COOLDOWN, BYPASSES_EFFECTS, BYPASSES_ENCHANTMENTS, BYPASSES_INVULNERABILITY, BYPASSES_RESISTANCE, DAMAGES_HELMET, Damage, DamageTypes, IS_FALL, IS_FIRE, IS_FREEZING, IS_EXPLOSION, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, ShotAim, resists}
+import world.damage.{damage_tag_names, Aim, BYPASSES_COOLDOWN, BYPASSES_INVULNERABILITY, DAMAGES_HELMET, Damage, DamageTypes, IS_FALL, IS_FIRE, IS_FREEZING, IS_EXPLOSION, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, ShotAim, resists}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, orb_values}
 import world.entity_errors.{entity_field_errors, player_field_errors}
 import world.entity_classes.{entity_simple_name}
@@ -252,7 +256,7 @@ import world.consumable.{CONSUME_LISTENERS, Consumable, bad_omen, listener_order
 import world.cooldowns.{ItemCooldowns, cooldown_ticks}
 import world.effects.{ActiveEffect, BLINDNESS, FREEZING, OOZING, WEAKNESS, WIND_CHARGED, DARKNESS, Details, SPEED, SLOWNESS, BAD_OMEN, HERO_OF_THE_VILLAGE, RAID_OMEN, DOLPHINS_GRACE, GLOWING, HUNGER, NAUSEA, POISON, effect_id, effect_names, contents_color, potion_effects, BREATH_OF_THE_NAUTILUS, TRIAL_OMEN, CONDUIT_POWER, FIRE_RESISTANCE, HASTE, INFESTED, INSTANT_DAMAGE, INSTANT_HEALTH, JUMP_BOOST, LEVITATION, MINING_FATIGUE, NO_HURT, REGENERATION, RESISTANCE, SLOW_FALLING, WATER_BREATHING, WITHER, WITHER_HURT, contents_effects, jump_boost_power}
 import world.player_effects.{EffectEvent, PlayerEffects}
-import world.living.{Barter, FireballFired, Flung, Hunt, Laid, Spilled, Spread, Tossed, aim_of, BodyWear, read_icon, WornLocated, infested_silverfish, webs_about, drawn_block, ArmorStand, BODY_SLOT, StandUse, Beat, Blast, DragonStrike, FallingHurt, Fell, Creep, CrossbowShot, Death, Fanged, Fired, Hurled, Hurt, Living, LivingFacts, Removal, Removed, RiderTold, Shown, Split, Stab, StabDue, Kinetic, KineticCondition, kinetic_of, player_reach_of, StandBreak, StandHurt, StandHurter, Stepped, Ward, after_absorb, armor_share, after_magic_absorb, climbable_at, climbable_state, in_wall_at, random_teleport_spot, vec3_of, view_vector}
+import world.living.{Barter, FireballFired, Flung, Hunt, Laid, Spilled, Spread, Tossed, aim_of, BodyWear, read_icon, WornLocated, infested_silverfish, webs_about, drawn_block, ArmorStand, BODY_SLOT, StandUse, Beat, Blast, DragonStrike, FallingHurt, Fell, Creep, CrossbowShot, Death, Fanged, Fired, Hurled, Hurt, Living, LivingFacts, Removal, Removed, RiderTold, Shown, Split, Stab, StabDue, Kinetic, KineticCondition, kinetic_of, player_reach_of, StandBreak, StandHurt, StandHurter, Stepped, Ward, armor_share, climbable_at, climbable_state, in_wall_at, random_teleport_spot, vec3_of, view_vector}
 import world.bucket.{Poured, empty_contents, pickup_block}
 import world.clip.{BlockHit, border_collides, box_within_border, shape_clip, clip_collider, clip_including_border, clip_outline, clip_outline_fluids, clip_outline_sources, clip_visual, within_border}
 import world.difficulty.{LocalDifficulty, Moon, moon_brightness}
@@ -1155,14 +1159,21 @@ fn saved_glowing(player: Player) -> bool {
     return kept.contains("Glowing") and (kept["Glowing"].number_int() ?? 0) != 0
 }
 
-fn plugin_snapshot(player: mut Player, info: DirectoryInfo, sequence: mut u64, kind: u64) -> EntitySnapshot {
-    if player.removed { return EntitySnapshot {} }
-    // A fresh Player on login or respawn starts without a handle. A transfer clears
-    // it even if the player comes back before the next callback.
+// The entity handle of `player`, made from `sequence` where they have none, 0 for one removed from
+// their level. A fresh Player on login or respawn starts without a handle. A transfer clears it
+// even if the player comes back before the next callback.
+fn player_handle(player: mut Player, sequence: mut u64) -> u64 {
+    if player.removed { return 0 }
     if player.plugin_entity == 0 {
         sequence += 1
         player.plugin_entity = AbiHandle.make(HANDLE_ENTITY, u32.wrap(sequence), u32.wrap(sequence >> 32)).raw
     }
+    return player.plugin_entity
+}
+
+fn plugin_snapshot(player: mut Player, info: DirectoryInfo, sequence: mut u64, kind: u64) -> EntitySnapshot {
+    if player.removed { return EntitySnapshot {} }
+    _ = player_handle(mut player, mut sequence)
     let shared = i32(player.entity_data.byte(SHARED_FLAGS))
     var flags = 192u32
     if player.on_ground { flags |= 1 }
@@ -1267,18 +1278,23 @@ struct CallbackFrame {
     profiles: Shared<Profiles>
 }
 
-/// One entity's turn whose plugin goals may be called (CAL-1853): the network's plugin driver,
-/// lent to the turn from its start to its end, so nothing else holds or uses it meanwhile; what
-/// the calls read; and what the clock decided of each, in the order they ran, kept for a
-/// recording, with what a replay forces them to and how many it has forced; and the level it
-/// was lent in.
+/// One entity's turn whose plugin goals may be called (CAL-1853), or whose hurts may call plugins'
+/// `combat` ops (CAL-2186): the network's plugin driver, lent to the turn from its start to its
+/// end, so nothing else holds or uses it meanwhile; what the goal calls read, where they may be
+/// called, and the level's combat frame, where it has one; what the clock decided of each goal
+/// call, in the order they ran, kept for a recording, with what a replay forces them to and how
+/// many it has forced; the level it was lent in; and how many `combat` calls its game time has had,
+/// which the turn's own add to. The host's clock tape decides `combat` calls, as it does every
+/// call on the tick budget, so they keep no record of their own.
 struct GoalTurn {
     driver: Driver
     d: usize
-    frame: GoalFrame
+    frame: GoalFrame?
+    combat: CombatFrame? = none
     forced: List<(i64, u8)>? = none
     next: usize = 0
     clocks: List<(i64, u8)> = []
+    calls: u64 = 0
 }
 
 /// The calls of plugin goals for one entity's turn, on the server's thread (CAL-1853): set in its
@@ -1317,6 +1333,8 @@ unsafe fn turn_at(addr: u64) -> Box<GoalTurn> {
 fn goal_call(turn: mut GoalTurn, c: GoalCaller, mob: Mob, goal: PluginGoal, phase: i32) -> GoalAnswer? {
     let i = usize(goal.plugin)
     if i >= turn.driver.host.plugins.len() { return none }
+    // Only a turn lent with a goal frame sets goal calls.
+    let frame = turn.frame.copy() else return none
     let s = sight_of(mob)
     let live = mob_snapshot(s, entry_handle(REGISTRY_ENTITY_TYPE, s.kind).raw)
     let (cx, cz) = (i32.saturate(s.x.floor()) >> 4, i32.saturate(s.z.floor()) >> 4)
@@ -1324,10 +1342,10 @@ fn goal_call(turn: mut GoalTurn, c: GoalCaller, mob: Mob, goal: PluginGoal, phas
     put_u32_le(mut rest, u32.wrap(phase))
     rest.extend(live.encode())
     let acting = phase >= GOAL_PHASE_START
-    bind_goals(mut turn.driver.host, turn.frame, AbiHandle.make(HANDLE_WORLD, u32.wrap(c.d), 1).raw)
+    bind_goals(mut turn.driver.host, frame, AbiHandle.make(HANDLE_WORLD, u32.wrap(c.d), 1).raw)
     turn.driver.host.bindings.blocks = some(c.lent)
-    turn.driver.host.bindings.region = if let o = turn.frame.owners { o.value.of(c.d, cx, cz) } else { GLOBAL }
-    turn.driver.host.bindings.mob = some(MobCall { entity: live.entity, acting: acting, goal: true, live: live, owned: s.owned, strikes: s.strikes, seed: seed_mix(c.seed, "{turn.driver.host.plugins[i].manifest.id}\0mob {s.id} {c.time} {PROVIDER_MOB_AI_OP_GOAL} {phase} {goal.handle}"), mobs: turn.frame.mobs.copy(), index: turn.frame.index.copy() })
+    turn.driver.host.bindings.region = if let o = frame.owners { o.value.of(c.d, cx, cz) } else { GLOBAL }
+    turn.driver.host.bindings.mob = some(MobCall { entity: live.entity, acting: acting, goal: true, live: live, owned: s.owned, strikes: s.strikes, seed: seed_mix(c.seed, "{turn.driver.host.plugins[i].manifest.id}\0mob {s.id} {c.time} {PROVIDER_MOB_AI_OP_GOAL} {phase} {goal.handle}"), mobs: frame.mobs.copy(), index: frame.index.copy() })
     // A replay decides each call as the recording's clock did (CAL-1568).
     _ = turn.driver.host.take_clock(i)
     var forced: Clocked? = none
@@ -1351,7 +1369,7 @@ fn goal_call(turn: mut GoalTurn, c: GoalCaller, mob: Mob, goal: PluginGoal, phas
                     _ => none,
                 }
                 if let n = id {
-                    if let p = turn.frame.followers.value.find(n) { named.push(p.copy()) }
+                    if let p = frame.followers.value.find(n) { named.push(p.copy()) }
                 }
             }
             answer = some(GoalAnswer { orders: out.effects.orders.copy(), named: named })
@@ -1504,6 +1522,184 @@ fn mob_ai_input(op: u32, rest: List<u8>) -> List<u8> {
     put_u32_le(mut input, op)
     input.extend(rest)
     return input
+}
+
+/// A level's `combat` calls this tick (CAL-2186, D2374), made as the tick starts, before its
+/// packets: the chains of claims its hurts call, and what the calls read of entities, as they were
+/// then. So a call reads an attacker that has moved since where it was as the tick began, not
+/// where it is at the hit; it reads blocks live, as goal calls do, `LentLevel`. `host` is the
+/// plugin host whose plugins the chains name by place. `moved` is each player whose entity handle
+/// changed since, by a dimension change, a removal, a respawn or a join, by entity ID, with their
+/// live handle, 0 for none, which a hit's `DamageSource` names them by in place of the directory's,
+/// as the network has it when it lends the frame.
+struct CombatFrame {
+    chains: Shared<CombatChains>
+    mobs: Shared<List<MobView>>
+    index: Shared<Map<u64, usize>>
+    directory: Shared<List<OnlinePlayer>>
+    owners: Shared<Owners>?
+    worlds: Shared<List<(u64, String)>>
+    profiles: Shared<Profiles>
+    host: u64
+    moved: Shared<Map<i32, u64>>? = none
+}
+
+/// The chains of `combat` claims for a tick (CAL-2186): each op's, by its ID, of each claimed
+/// entity type, by its ID in the entity type registry, and of every other type, the `*` claims',
+/// `every`, as `PluginHost.combat_chains` orders them.
+struct CombatChains {
+    kinds: Map<u32, List<List<(usize, u64)>>> = Map<u32, List<List<(usize, u64)>>>()
+    every: List<List<(usize, u64)>> = List<List<(usize, u64)>>()
+}
+
+impl CombatChains {
+    // The chain the op `op` calls for a hit on an entity of the type `kind`, empty for none.
+    fn of(self, kind: u32, op: u32) -> List<(usize, u64)> {
+        let at = usize(op)
+        if let ops = self.kinds.find(kind) {
+            if at < ops.len() { return ops[at].copy() }
+            return List<(usize, u64)>()
+        }
+        if at < self.every.len() { return self.every[at].copy() }
+        return List<(usize, u64)>()
+    }
+}
+
+/// The `combat` calls of a level's hurts on the server's thread (CAL-2186): set in the level with
+/// the turn they're made in and taken away with it, as `GoalCaller` is, `at` where its `GoalTurn`
+/// is; `lent` the level whose blocks they read.
+struct CombatCaller {
+    at: u64
+    lent: LentLevel
+    d: usize
+    seed: u64
+    time: i64
+}
+
+impl CombatCalls for CombatCaller {
+    fn damage(self, victim: Victim, d: Damage, types: DamageTypes, r: Reductions) -> f32? {
+        var turn = unsafe { turn_at(self.at) }
+        var answer: f32? = none
+        let entity = mob_handle(victim.id)
+        if let (frame, chain) = turn_chain(turn.value, victim.kind, COMBAT_DAMAGE) {
+            let snapshot = victim_snapshot(victim, entity, entry_handle(REGISTRY_ENTITY_TYPE, victim.kind).raw)
+            let input = damage_input(snapshot, hit_source(frame, d, types), r)
+            let at = CombatAt { lent: self.lent, d: self.d, seed: self.seed, time: self.time, n: turn.value.calls }
+            turn.value.calls += 1
+            if let out = combat_call(mut turn.value.driver, frame, at, chain, COMBAT_DAMAGE, entity, victim.x, victim.z, input) { answer = damage_answer(out) }
+        }
+        unsafe { _ = turn.into_ptr() }
+        return answer
+    }
+
+    fn cooldown(self, victim: Victim, d: Damage, types: DamageTypes, damage: f32, last_hurt: f32, cooldown: i32) -> (u32, i32)? {
+        var turn = unsafe { turn_at(self.at) }
+        var answer: (u32, i32)? = none
+        let entity = mob_handle(victim.id)
+        if let (frame, chain) = turn_chain(turn.value, victim.kind, COMBAT_COOLDOWN) {
+            let snapshot = victim_snapshot(victim, entity, entry_handle(REGISTRY_ENTITY_TYPE, victim.kind).raw)
+            let input = cooldown_input(snapshot, hit_source(frame, d, types), damage, last_hurt, cooldown)
+            let at = CombatAt { lent: self.lent, d: self.d, seed: self.seed, time: self.time, n: turn.value.calls }
+            turn.value.calls += 1
+            if let out = combat_call(mut turn.value.driver, frame, at, chain, COMBAT_COOLDOWN, entity, victim.x, victim.z, input) { answer = cooldown_answer(out, damage, last_hurt) }
+        }
+        unsafe { _ = turn.into_ptr() }
+        return answer
+    }
+}
+
+// The combat frame lent to `turn` and the chain its op `op` calls for a hit on an entity of the
+// type `kind`, as `combat_chain` (CAL-2186).
+fn turn_chain(turn: GoalTurn, kind: u32, op: u32) -> (CombatFrame, List<(usize, u64)>)? {
+    let frame = turn.combat.copy() else return none
+    let chain = combat_chain(turn.driver.host, frame, kind, op) else return none
+    return some((frame, chain))
+}
+
+// The chain of claims `frame` has the `combat` op `op` call for a hit on an entity of the type
+// `kind` (CAL-2186): none where it has none, or where its first plugin is disabled, as a fault in
+// an earlier call disables it, for vanilla's answer.
+fn combat_chain(host: PluginHost, frame: CombatFrame, kind: u32, op: u32) -> List<(usize, u64)>? {
+    let chain = frame.chains.value.of(kind, op)
+    if chain.is_empty() { return none }
+    let i = chain[0].0
+    if i >= host.plugins.len() or not host.plugins[i].enabled { return none }
+    return some(chain)
+}
+
+// The `DamageSource` of `d`, of the damage types `types`, as a `combat` call reads it
+// (CAL-2186): what it's credited to and what dealt it by their entity handles, 0 for none.
+fn hit_source(frame: CombatFrame, d: Damage, types: DamageTypes) -> DamageSource {
+    let by_player = d.player != none
+    let attacker = party_handle(frame, d.cause, by_player)
+    let direct = party_handle(frame, d.direct, by_player and d.direct == d.cause)
+    return source_of(d, types, entry_handle(REGISTRY_DAMAGE_TYPE, u32.wrap(d.kind)).raw, attacker, direct)
+}
+
+// The entity handle of the entity `id` (CAL-2186), 0 for none: a player's live one, as `frame`'s
+// `moved` has it where it changed since the frame was made, else as its directory has it, 0 for a
+// player, `player`, it doesn't have; else a mob's, `mob_handle`.
+fn party_handle(frame: CombatFrame, id: i32, player: bool) -> u64 {
+    if id < 0 { return 0 }
+    if let moved = frame.moved {
+        if let handle = moved.value.find(id) { return handle }
+    }
+    for p in frame.directory.value {
+        if p.entity_id == id { return p.snapshot.entity }
+    }
+    if player { return 0 }
+    return mob_handle(id)
+}
+
+// Where a `combat` call is made (CAL-2186): in the level `d`, whose blocks it reads live through
+// `lent`, from the world's `seed`, on tick `time`, after the tick's first `n` `combat` calls.
+struct CombatAt {
+    lent: LentLevel
+    d: usize
+    seed: u64
+    time: i64
+    n: u64
+}
+
+// The seed of the first call of the chain of claims `layers` of the `combat` op `op` on a hit on
+// the entity `entity`, from the world's `seed`, keyed by its plugin's ID, the tick `time` and the
+// calls before it in the tick, `n`; and where the chain has more layers than that one, each with
+// its own seed so keyed (CAL-2186).
+fn combat_layers(host: PluginHost, layers: List<(usize, u64)>, seed: u64, op: u32, entity: u64, time: i64, n: u64) -> (u64, Shared<List<MobLayer>>?) {
+    let first = seed_mix(seed, "{host.plugins[layers[0].0].manifest.id}\0combat {op} {entity} {time} {n}")
+    if layers.len() == 1 { return (first, none) }
+    var all = List<MobLayer>()
+    for (i, claim) in layers {
+        let mixed = if all.is_empty() { first } else { seed_mix(seed, "{host.plugins[i].manifest.id}\0combat {op} {entity} {time} {n}") }
+        all.push(MobLayer { slot: i, claim: claim, seed: mixed })
+    }
+    return (first, some(Shared(all)))
+}
+
+// The call of the `combat` op `op` of the chain `chain` on `input`, for a hit on the entity
+// `entity` at `x`, `z`, made `at` (CAL-2186): what its first plugin answers, none where the call
+// faulted, ran out of time, was skipped or returned an error. Its entity reads see `frame`, as
+// the tick began; its block reads the level, live. It only reads: no service, event or write.
+fn combat_call(dr: mut Driver, frame: CombatFrame, at: CombatAt, chain: List<(usize, u64)>, op: u32, entity: u64, x: f64, z: f64, input: List<u8>) -> List<u8>? {
+    let (i, claim) = chain[0]
+    let (cx, cz) = (i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4)
+    dr.host.bindings.worlds = some(frame.worlds.copy())
+    dr.host.bindings.owners = frame.owners.copy()
+    dr.host.bindings.profiles = some(frame.profiles.copy())
+    dr.host.bindings.online = some(frame.directory.copy())
+    dr.host.bindings.region_world = AbiHandle.make(HANDLE_WORLD, u32.wrap(at.d), 1).raw
+    dr.host.bindings.blocks = some(at.lent)
+    dr.host.bindings.region = if let o = frame.owners { o.value.of(at.d, cx, cz) } else { GLOBAL }
+    let (first, layers) = combat_layers(dr.host, chain, at.seed, op, entity, at.time, at.n)
+    dr.host.bindings.mob = some(MobCall { provider: PROVIDER_COMBAT, op: op, entity: entity, acting: false, seed: first, mobs: frame.mobs.copy(), index: frame.index.copy(), claim: claim, chain: layers })
+    let damage = op == COMBAT_DAMAGE
+    let handler = String(if damage { "combat.damage" } else { "combat.invulnerability" })
+    let out = dr.host.call(i, handler, SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, input, slot: if damage { SLOT_COMBAT_DAMAGE } else { SLOT_COMBAT_COOLDOWN })
+    _ = dr.host.take_clock(i)
+    var answer: List<u8>? = none
+    if out.fault == none and out.status != none and out.code() >= 0 { answer = some(dr.host.output(i)) }
+    unbind_mob_ai(mut dr.host)
+    return answer
 }
 
 fn player_event(key: own String, value: i64) -> List<u8> {
@@ -4904,6 +5100,16 @@ pub struct Network {
     /// How many entries a level's queue still had as the tick ended, which a test checks never
     /// happens: each step drains its own (CAL-2160).
     pub queue_left: u64 = 0
+    // Each level's `combat` frame, made as a tick starts and as a task between ticks starts where
+    // plugins' `combat` claims ask anything, `frame_combat`; how many `combat` calls were made at
+    // the game time `combat_time`, which seeds each; and the player's entity type's ID in its
+    // registry, as a claim on players names it (CAL-2186). `combat_moved` is the players whose
+    // entity handle changed since the frames were made, `CombatFrame.moved`.
+    combat_frames: Map<usize, CombatFrame> = Map<usize, CombatFrame>()
+    combat_moved: Shared<Map<i32, u64>>? = none
+    combat_calls: u64 = 0
+    combat_time: i64 = -1
+    combat_player: u32? = none
     // How many times a player has come into a level, which orders each level's players.
     entries: u64 = 0
     level_name: String = "world"
@@ -6409,6 +6615,8 @@ impl Network {
         self.settle_between()
         self.set_in_tick(true)
         self.park_light(true)
+        // Their hits read the entities as this tick starts, as a tick's packets do (CAL-2186).
+        self.frame_combat()
         self.run_scheduled(now)
         self.kill_deferred()
         self.set_in_tick(false)
@@ -11760,6 +11968,8 @@ impl Network {
         // tick runs none of.
         self.set_in_tick(true)
         self.park_light(true)
+        // What plugins' `combat` calls read this tick, as it starts, before its packets (CAL-2186).
+        self.frame_combat()
         if not Regions<Whole, i32>.tick_whole(mut self, now) {
             return
         }
@@ -23095,28 +23305,58 @@ impl Network {
     }
 
     // Lends the plugin driver to the turn about to run in the level `d`, and sets its level's goal
-    // calls to call through it, until `end_goal_turn` (CAL-1853). From here to there the network
-    // isn't reached: the turn runs in the level's entities alone, so no other mob's call, event,
-    // permission vote, service or terrain call can use the driver or move the level.
-    fn lend_goal_turn(mut self, d: usize) {
+    // calls, where `goals` and it has a goal frame, and its `combat` calls, where it has a combat
+    // frame, to call through it, until `end_goal_turn` (CAL-1853, CAL-2186); false where it lent
+    // nothing. From here to there the network isn't reached: the turn runs in the level's entities
+    // alone, so no other mob's call, event, permission vote, service or terrain call can use the
+    // driver or move the level. A hurt the network deals, `hurt_mob` and `shoot_mob`, is lent
+    // its `combat` calls the same way.
+    fn lend_goal_turn(mut self, d: usize, goals: bool = true) -> bool {
         var found: GoalFrame? = none
-        if let frame = self.goal_frames.find(d) { found = some(frame.copy()) }
-        let kept = found.take() else return
-        let driver = self.driver.value.take() else return
-        let forced = self.link.mob_ai_clocks()
-        self.goal_turn.push(GoalTurn { driver: driver, d: d, frame: kept, forced: forced })
+        var with_goals = false
+        if goals {
+            if let frame = self.goal_frames.find(d) {
+                found = some(frame.copy())
+                with_goals = true
+            }
+        }
+        var combat: CombatFrame? = none
+        var with_combat = false
+        if not self.combat_frames.is_empty() {
+            if let frame = self.combat_frames.find(d) {
+                if frame.host == self.plugin_hosts {
+                    var lent = frame.copy()
+                    lent.moved = self.combat_moved.copy()
+                    combat = some(lent)
+                    with_combat = true
+                }
+            }
+        }
+        if not with_goals and not with_combat { return false }
+        let driver = self.driver.value.take() else return false
+        let forced = if with_goals { self.link.mob_ai_clocks() } else { none }
+        self.combat_clock()
+        self.goal_turn.push(GoalTurn { driver: driver, d: d, frame: found, combat: combat, forced: forced, calls: self.combat_calls })
         let at = unsafe { u64(self.goal_turn.as_ptr().addr()) }
-        self.levels[d].plugin_goals = some(GoalCaller { at: at, lent: LentLevel.of(self.levels, d), d: d, seed: u64.wrap(self.world.seed), time: self.world.game_time })
+        let seed = u64.wrap(self.world.seed)
+        let time = self.world.game_time
+        if with_goals { self.levels[d].plugin_goals = some(GoalCaller { at: at, lent: LentLevel.of(self.levels, d), d: d, seed: seed, time: time }) }
+        if with_combat { self.levels[d].plugin_combat = some(CombatCaller { at: at, lent: LentLevel.of(self.levels, d), d: d, seed: seed, time: time }) }
+        return true
     }
 
-    // Ends the turn `lend_goal_turn` began in the level `d`, however it went: its level's goal calls
-    // taken away, and those of the level it was lent in where `end_items` ends it from another,
-    // what the clock decided of them kept for a recording, and the driver given back.
+    // Ends the turn `lend_goal_turn` began in the level `d`, however it went: its level's goal and
+    // `combat` calls taken away, and those of the level it was lent in where `end_items` ends it
+    // from another, what the clock decided of its goal calls kept for a recording where it had a
+    // goal frame, the count of `combat` calls taken back, and the driver given back.
     fn end_goal_turn(mut self, d: usize) {
         self.levels[d].plugin_goals = none
+        self.levels[d].plugin_combat = none
         let turn = self.goal_turn.pop() else return
         self.levels[turn.d].plugin_goals = none
-        self.link.keep_mob_ai_clocks(turn.clocks)
+        self.levels[turn.d].plugin_combat = none
+        if turn.frame != none { self.link.keep_mob_ai_clocks(turn.clocks) }
+        self.combat_calls = turn.calls
         self.driver.value = some(turn.driver)
     }
 
@@ -23283,6 +23523,148 @@ impl Network {
             _ = self.call_back(d, caller, ENTITY_TICK, rest, i32.saturate(ask.x.floor()) >> 4, i32.saturate(ask.z.floor()) >> 4, 0)
         }
         self.drain_queue(d)
+    }
+
+    // Counts `combat` calls from 0 again where the game time has moved on since the last, so a
+    // call's game time and place among that time's calls, which seed it, are its own: the game
+    // time moves in the Overworld's tick, so the next tick's packets share it (CAL-2186).
+    fn combat_clock(mut self) {
+        if self.combat_time == self.world.game_time { return }
+        self.combat_time = self.world.game_time
+        self.combat_calls = 0
+    }
+
+    // What plugins' `combat` calls read from here, as a tick starts, before its packets, as a
+    // task between ticks starts, or as plugins' player and inventory changes made between ticks
+    // outside a task are applied (CAL-2186, D2374): the chains of claims each op calls, by the hurt
+    // entity's type, set in every level and its entities as what their hurts ask, `CombatAsks`,
+    // so a mob of a type whose hurts ask an op a worker can't call ticks on the server's thread;
+    // and each level's frame, its mobs as they are now and the players with them. A claim begins,
+    // ends or passes to another plugin only between ticks. With no claim, it only clears what an
+    // earlier call set.
+    fn frame_combat(mut self) {
+        if not self.combat_frames.is_empty() { self.combat_frames.clear() }
+        self.combat_moved = none
+        var chains = CombatChains()
+        var asks = CombatAsks()
+        var listed = List<(String, List<List<(usize, AbiHandle)>>)>()
+        if let driver = self.driver.value {
+            if driver.host.has_combat() { listed = driver.host.combat_chains() }
+        }
+        var typed = List<(u32, List<List<(usize, u64)>>, u32)>()
+        for (target, ops) in listed {
+            var layers = List<List<(usize, u64)>>()
+            var mask = 0u32
+            for op in 0..ops.len() {
+                var one = List<(usize, u64)>()
+                for (i, handle) in ops[op] { one.push((i, handle.raw)) }
+                if not one.is_empty() { mask |= 1u32 << u32.wrap(op) }
+                layers.push(one)
+            }
+            if target == "*" {
+                if mask != 0 {
+                    chains.every = layers
+                    asks.any = mask
+                }
+            } else if let kind = self.entity_type_id(target) {
+                typed.push((kind, layers, mask))
+            }
+        }
+        // A type whose claims ask nothing this server runs keeps its own empty chains where `*`'s
+        // ask something, as the host's chains for it don't take the `*` claims its claims replace.
+        while let (kind, layers, mask) = typed.pop() {
+            if mask == 0 and asks.any == 0 { continue }
+            chains.kinds.insert(kind, layers)
+            asks.kinds.insert(kind, mask)
+        }
+        let claimed = not asks.is_empty()
+        for d in 0..self.levels.len() {
+            if not claimed and self.levels[d].combat_claims.is_empty() { continue }
+            self.levels[d].combat_claims = asks.copy()
+            if d < self.entities.len() {
+                if let es = mut self.entities[d] { es.list.combat_claims = asks.copy() }
+            }
+        }
+        if not claimed { return }
+        if self.combat_player == none { self.combat_player = some(player_kind()) }
+        var joined = List<usize>()
+        let slots = self.by_joining()
+        let (directory, owners) = self.player_directory(slots, false, mut joined, true)
+        let worlds = Shared(self.plugin_worlds())
+        let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
+        let shared = Shared(chains)
+        for d in 0..self.entities.len() {
+            if self.entities[d] == none { continue }
+            let sights = self.entities[d]!.list.mob_sights()
+            var mobs = List<MobView>()
+            var index = Map<u64, usize>()
+            for s in sights {
+                let (cx, cz) = (i32.saturate(s.x.floor()) >> 4, i32.saturate(s.z.floor()) >> 4)
+                let region = if let o = owners { o.value.of(d, cx, cz) } else { GLOBAL }
+                index.insert(mob_handle(s.id), mobs.len())
+                mobs.push(MobView { snapshot: mob_snapshot(s, entry_handle(REGISTRY_ENTITY_TYPE, s.kind).raw), region: region, owned: s.owned })
+            }
+            self.combat_frames.insert(d, CombatFrame {
+                chains: shared.copy(), mobs: Shared(mobs), index: Shared(index), directory: directory.copy(), owners: owners.copy(),
+                worlds: worlds.copy(), profiles: profiles.copy(), host: self.plugin_hosts,
+            })
+        }
+    }
+
+    // The combat frame of the level `d` and the chain the `combat` op `op` calls there for a hit on
+    // a player, as `combat_chain`, none where it calls none (CAL-2186).
+    fn player_chain(self, d: usize, op: u32) -> (CombatFrame, List<(usize, u64)>)? {
+        if self.combat_frames.is_empty() { return none }
+        let kind = self.combat_player else return none
+        if d >= self.levels.len() or not self.levels[d].combat_claims.asks(kind, op) { return none }
+        var found: CombatFrame? = none
+        if let frame = self.combat_frames.find(d) {
+            if frame.host == self.plugin_hosts { found = some(frame.copy()) }
+        }
+        var frame = found.take() else return none
+        frame.moved = self.combat_moved.copy()
+        let driver = self.driver.value else return none
+        let chain = combat_chain(driver.host, frame, kind, op) else return none
+        return some((frame, chain))
+    }
+
+    // Where the player `con`'s entity handle changed while there are combat frames, by a
+    // dimension change, a removal, a respawn or a join (CAL-2186): their handle made now where
+    // they're in their level and have none, and kept in `combat_moved`, so a hit they deal from
+    // here names them by it, not by the one the frames' directory has.
+    fn combat_party_moved(mut self, con: mut Connection) {
+        if self.combat_frames.is_empty() { return }
+        let handle = player_handle(mut con.player, mut self.plugin_entities)
+        var moved = if let m = self.combat_moved { m.value.copy() } else { Map<i32, u64>() }
+        moved.insert(con.player.entity_id, handle)
+        self.combat_moved = some(Shared(moved))
+    }
+
+    // The player `con` as a hit's `combat` calls see them, live, the snapshot `player_directory`
+    // gives plugins (CAL-2186); one with no entity for a player removed from their level.
+    fn player_victim(mut self, con: mut Connection) -> EntitySnapshot {
+        var uuid = (0u64, 0u64)
+        if let p = con.profile { uuid = (u64.wrap(p.id.most), u64.wrap(p.id.least)) }
+        let info = DirectoryInfo {
+            player: plugin_player(con), world: AbiHandle.make(HANDLE_WORLD, u32.wrap(con.player.dim), 1).raw,
+            uuid_most: uuid.0, uuid_least: uuid.1, x: con.player.x, y: con.player.y, z: con.player.z,
+        }
+        let kind = entry_handle(REGISTRY_ENTITY_TYPE, self.combat_player ?? player_kind()).raw
+        return plugin_snapshot(mut con.player, info, mut self.plugin_entities, kind)
+    }
+
+    // What the `combat` op `op` of the chain `chain` answers of a hit on the player `con`, whose
+    // entity handle is `entity`, with `input` (CAL-2186), as `combat_call`.
+    fn player_combat_call(mut self, con: Connection, frame: CombatFrame, chain: List<(usize, u64)>, op: u32, entity: u64, input: List<u8>) -> List<u8>? {
+        let d = con.player.dim
+        self.combat_clock()
+        let at = CombatAt { lent: LentLevel.of(self.levels, d), d: d, seed: u64.wrap(self.world.seed), time: self.world.game_time, n: self.combat_calls }
+        self.combat_calls += 1
+        var answer: List<u8>? = none
+        if let dr = mut self.driver.value {
+            answer = combat_call(mut dr, frame, at, chain, op, entity, con.player.x, con.player.z, input)
+        }
+        return answer
     }
 
     // Finds ahead the searches the mobs of the level `d` will likely ask for in their turns this
@@ -23781,6 +24163,14 @@ impl Network {
     }
 
     fn apply_player_changes(mut self, pending: List<(usize, PlayerChange)>, slots: List<usize>, leaving: u64? = none) {
+        // Changes plugins made outside the tick and outside a task, as in the tick's first
+        // callbacks, a command's suggestions or a player's leaving between ticks, inventories'
+        // too, are applied in a frame of their own: a hit one leads to, as an advancement's
+        // reward's `damage`, reads the entities and claims as they are now, not as the last tick
+        // or task began. A task's keep the frame it made as it began (CAL-2186).
+        if not self.in_tick_now() and not self.in_task_now() and (not pending.is_empty() or self.inventory_queued()) {
+            self.frame_combat()
+        }
         // A queued send fires `player_transfer`, whose handlers' changes are applied in turn, so
         // it goes once the rest of what queued it is applied, inventories too (D2336).
         var sends = List<(usize, PlayerChange)>()
@@ -24176,6 +24566,9 @@ impl Network {
         }
         let swapped = if let d = mut self.driver.value { d.host.reloading() and d.host.finish_reloads() } else { false }
         if not swapped { return }
+        // A swap can change the `combat` claims too, so the frames are made again, with the
+        // entities as they are now, for the hits after it in the tick (CAL-2186).
+        self.frame_combat()
         self.hooks = self.driver.value!.host.hooks
         if self.permission_paths != none { self.permission_restore = self.connections.len() }
         self.permission_paths = none
@@ -25013,6 +25406,7 @@ impl Network {
         if let items = self.items {
             con.player.pending_returns = saved_returns(con.player.data, items)
         }
+        self.combat_party_moved(mut con)
         // A player a hot restart carries on has the chat session their client told the old
         // server, as their client still has it, before the tab list entry of them is made
         // (CAL-909).
@@ -33262,6 +33656,7 @@ impl Network {
         }
         con.player.dim = to
         con.player.plugin_entity = 0
+        self.combat_party_moved(mut con)
         self.teleport_by(mut con, x, y, z, y_rot, x_rot, relatives)
         // The provider reads the absolute position and rotation computed by teleport_by.
         if provider { self.send_commands(mut con) }
@@ -36512,12 +36907,15 @@ impl Network {
             es.list.difficulty = self.world.settings.difficulty.id()
             es.list.level_random = some(self.levels[d].lend_random())
             if let codecs = self.items.take() {
+                // The hurts of what they push, its `combat` calls (CAL-2186).
+                let lent_turn = self.lend_goal_turn(d, false)
                 if let (b, (dx, dy, dz)) = lid {
                     es.list.lid_push(lf, f, m, t, codecs, self.levels[d], followers.copy(), b, dx, dy, dz, fast, mut sounds)
                 }
                 if let p = pushed {
                     es.list.piston_push(lf, f, m, t, codecs, self.levels[d], followers, p, boxes, top, now, fast, mut sounds)
                 }
+                if lent_turn { self.end_goal_turn(d) }
                 self.items = some(codecs)
             }
             self.living_facts = some(lf)
@@ -36615,8 +37013,10 @@ impl Network {
         var pending_sounds = List<EntitySound>()
         var pending_ticking: i32? = none
         var pending_ghast_sync: GhastSync? = none
-        // Whether a mob here may ask a plugin's goal (CAL-1853).
+        // Whether a mob here may ask a plugin's goal (CAL-1853), and whether its hurts may call
+        // plugins' `combat` ops (CAL-2186).
         let goals_here = not self.goal_frames.is_empty() and self.goal_frames.contains(d)
+        let combat_here = not self.combat_frames.is_empty() and self.combat_frames.contains(d)
         loop {
             let resuming = fast_es.list.resuming_id()
             if resuming != none {
@@ -36662,9 +37062,9 @@ impl Network {
             // plugin driver lent to that turn alone (CAL-1853): leaving this path for `tick_one`
             // cost each such mob several times its plugin calls.
             let goal_turn = if let id = ticking { goals_here and fast_es.list.asks_plugins(id) } else { false }
-            if goal_turn { self.lend_goal_turn(d) }
+            let lent_turn = (goal_turn or combat_here) and self.lend_goal_turn(d, goal_turn)
             let going = fast_es.list.tick_next(before, f, m, t, fast_lf, codecs, self.levels[d], min_y, fast, players, mut pending_sounds)
-            if goal_turn { self.end_goal_turn(d) }
+            if lent_turn { self.end_goal_turn(d) }
             if self.profiler.active {
                 if let (ekind, ecx, ecz) = p_ent_info {
                     let dt = self.profiler.clock_ns() - p_ent_t0
@@ -36887,9 +37287,12 @@ impl Network {
         // with the plugin driver lent to that turn alone and given back as it returns (CAL-1853).
         // The list is built only where there are goal frames, never on a server without plugin goals.
         let goal_turn = not self.goal_frames.is_empty() and self.goal_turn_of(d, es, [ticking, riding_next, resuming])
-        if goal_turn { self.lend_goal_turn(d) }
+        // And any turn in a level with a combat frame lends its hurts their `combat` calls
+        // (CAL-2186).
+        let combat_turn = not self.combat_frames.is_empty() and self.combat_frames.contains(d)
+        let lent_turn = (goal_turn or combat_turn) and self.lend_goal_turn(d, goal_turn)
         let going = es.list.tick_next(before, f, m, t, lf, codecs, self.levels[d], min_y, fast, players, mut sounds)
-        if goal_turn { self.end_goal_turn(d) }
+        if lent_turn { self.end_goal_turn(d) }
         if self.profiler.active {
             if let (ekind, ecx, ecz) = p_ent_info {
                 let dt = self.profiler.clock_ns() - p_ent_t0 + worker_ns
@@ -37103,7 +37506,10 @@ impl Network {
                 if let wearing = self.items.take() {
                     // What a hurt by cramming wakes gets up as the blocks about it let it (CAL-681).
                     let states = self.movement.take() ?? MovementStates.new(f)
+                    // Its hurts by cramming, their `combat` calls (CAL-2186).
+                    let lent_turn = self.lend_goal_turn(d, false)
                     es.list.push_bred(lent, f, states, self.levels[d], wearing, players, mut sounds)
+                    if lent_turn { self.end_goal_turn(d) }
                     self.movement = some(states)
                     self.items = some(wearing)
                 }
@@ -41037,7 +41443,10 @@ impl Network {
         // Its players as a minecart it pushes finds them (CAL-841).
         let players = self.followers(d, lf, f)
         if let codecs = self.items.take() {
+            // The hurts of what it pushes, their `combat` calls (CAL-2186).
+            let lent_turn = self.lend_goal_turn(d, false)
             all.list.peek_push(lf, f, m, t, codecs, self.levels[d], players, id, b, dx, dy, dz, fast, mut sounds)
+            if lent_turn { self.end_goal_turn(d) }
             self.items = some(codecs)
         }
         match all.list.level_random.take() {
@@ -51469,10 +51878,13 @@ impl Network {
         }
         // Its `actuallyHurt` draws from the level's random, lent it (CAL-807).
         let lent_random = self.lend_mob_random(d, mut mob)
+        // Its hurt's `combat` calls, where its level has a combat frame (CAL-2186).
+        let lent_turn = self.lend_goal_turn(d, false)
         let h = match part {
             some(p) => mob.hurt_part_defer_dismount(lf, lf.damage, dmg, amount, self.world.game_time, ward, p, self.levels[d], mut sounds, mut missing),
             none => mob.hurt_defer_dismount(lf, lf.damage, dmg, amount, self.world.game_time, ward, self.levels[d], mut sounds, mut missing),
         }
+        if lent_turn { self.end_goal_turn(d) }
         if let pending = mob.warded_tp_dismount.take() {
             mob = self.dismount_mob_for_warded_tp(mut all, d, target, mob, sounds.len())
             mob.finish_warded_teleport(pending, lf, self.levels[d], mut sounds, mut missing)
@@ -88496,10 +88908,13 @@ impl Network {
         }
         // Its `actuallyHurt` draws from the level's random, lent it (CAL-807).
         let lent_random = self.lend_mob_random(d, mut mob)
+        // Its hurt's `combat` calls, where its level has a combat frame (CAL-2186).
+        let lent_turn = self.lend_goal_turn(d, false)
         let h = match part {
             some(p) => mob.hurt_part_defer_dismount(lf, lf.damage, dmg, amount, now, ward, p, self.levels[d], mut sounds, mut missing),
             none => mob.hurt_defer_dismount(lf, lf.damage, dmg, amount, now, ward, self.levels[d], mut sounds, mut missing),
         }
+        if lent_turn { self.end_goal_turn(d) }
         if let pending = mob.warded_tp_dismount.take() {
             let target_id = mob.living.body.id
             mob = self.dismount_mob_for_warded_tp(mut es, d, target_id, mob, sounds.len())
@@ -92410,6 +92825,8 @@ impl Network {
         for d in 0..self.levels.len() {
             self.levels[d].in_task = true
         }
+        // A hit in a task between ticks reads its entities as the task begins (CAL-2186).
+        if not self.in_tick_now() { self.frame_combat() }
     }
 
     // The task ended: what waited of its levels' points of interest queued after what's queued
@@ -92564,6 +92981,20 @@ impl Network {
                 return true
             }
         }
+        return false
+    }
+
+    // Whether a task of the server's is running, as `task_begun` told its levels (CAL-2186).
+    fn in_task_now(self) -> bool {
+        for level in self.levels {
+            if level.in_task { return true }
+        }
+        return false
+    }
+
+    // Whether plugins queued inventory changes not applied yet (CAL-2186).
+    fn inventory_queued(self) -> bool {
+        if let d = self.driver.value { return not d.host.inventory_changes.is_empty() }
         return false
     }
 
@@ -113393,7 +113824,10 @@ impl Network {
         es.list.difficulty = self.world.settings.difficulty.id()
         var sounds = List<EntitySound>()
         es.list.level_random = some(self.levels[d].lend_random())
+        // Its hurt landing, its `combat` calls (CAL-2186).
+        let lent_turn = self.lend_goal_turn(d, false)
         let got = es.list.steered_land(lf, f, m, t, self.levels[d], items, vehicle, delta, ground, dy_last, rests, flight, fast, mut sounds)
+        if lent_turn { self.end_goal_turn(d) }
         match es.list.level_random.take() {
             some(r) => self.levels[d].give_back_random(r),
             none => panic("the entities kept the level's random"),
@@ -116667,7 +117101,10 @@ impl Network {
             let before = mob.living.shown.len()
             // Its ward and its `actuallyHurt` draw from the level's random, lent it (CAL-807).
             let lent_random = self.lend_mob_random(d, mut mob)
+            // Its hurt by its share, its `combat` calls (CAL-2186).
+            let lent_turn = self.lend_goal_turn(d, false)
             mob.passed_fall(lf, f, self.levels[d], items, fell, modifier, stalagmite, mut sounds)
+            if lent_turn { self.end_goal_turn(d) }
             self.give_back_mob_random(d, mut mob, lent_random)
             var kept = List<Shown>()
             var kept_after = List<usize>()
@@ -117211,8 +117648,20 @@ impl Network {
             damage = f32.MAX
         }
         var whole = true
-        if con.player.damage_cooldown > 10 and not lf.damage.is(kind, BYPASSES_COOLDOWN) {
-            if damage <= con.player.last_hurt {
+        // Vanilla's cooldown rule, or plugins' `combat` `invulnerability` op's answer where a claim
+        // on players asks it (CAL-2186).
+        var cooled = cooldown_rule(damage, con.player.last_hurt, con.player.damage_cooldown, lf.damage.is(kind, BYPASSES_COOLDOWN))
+        if let (frame, chain) = self.player_chain(con.player.dim, COMBAT_COOLDOWN) {
+            let snapshot = self.player_victim(mut con)
+            if snapshot.entity != 0 {
+                let input = cooldown_input(snapshot, hit_source(frame, source, lf.damage), damage, con.player.last_hurt, con.player.damage_cooldown)
+                if let out = self.player_combat_call(con, frame, chain, COMBAT_COOLDOWN, snapshot.entity, input) {
+                    if let answer = cooldown_answer(out, damage, con.player.last_hurt) { cooled = answer }
+                }
+            }
+        }
+        if cooled.0 != HIT_FULL {
+            if cooled.0 == HIT_IGNORE {
                 return false
             }
             let more = damage - con.player.last_hurt
@@ -117221,7 +117670,7 @@ impl Network {
             whole = false
         } else {
             con.player.last_hurt = damage
-            con.player.damage_cooldown = 20
+            con.player.damage_cooldown = cooled.1
             self.actually_hurt(mut con, lf.damage, source, damage, blame)
             // `hurtDuration` and `hurtTime`, 10 (CAL-1135).
             con.player.hurt_time = 10
@@ -125029,48 +125478,59 @@ impl Network {
         if self.spares(con, types, source) {
             return
         }
-        var dealt = damage
-        if not types.is(kind, BYPASSES_ARMOR) {
-            self.hurt_equipment(mut con, types, source, dealt, [2usize, 3usize, 4usize, 5usize])
-            let armor = f32.nearest(con.player.attributes.value(attribute_id(String("armor")) ?? 0).floor())
-            let toughness = f32.nearest(con.player.attributes.value(attribute_id(String("armor_toughness")) ?? 0))
+        // Its reductions as `Living.actually_hurt` works them out, each step vanilla's
+        // (CAL-2186).
+        var r = Reductions.of(damage, types, kind)
+        r.itself = source.cause == con.player.entity_id
+        if not r.bypasses_armor {
+            self.hurt_equipment(mut con, types, source, damage, [2usize, 3usize, 4usize, 5usize])
+        }
+        // Their armor after that wear, read where the damage bypasses armor too, as the op's
+        // input says.
+        r.armor = f32.nearest(con.player.attributes.value(attribute_id(String("armor")) ?? 0).floor())
+        r.toughness = f32.nearest(con.player.attributes.value(attribute_id(String("armor_toughness")) ?? 0))
+        if not r.bypasses_armor {
             // The attacker's weapon's armor effectiveness, its requirements tested now, after
             // their armor's wear, as `getDamageAfterAbsorb` tests them (CAL-721).
             let effects = match self.armor_pending.take() {
                 some((weapon, params)) => self.armor_effects_of(con.player.dim, weapon, params),
                 none => List<(Tag, i32)>(),
             }
-            if effects.is_empty() {
-                dealt = after_absorb(dealt, armor, toughness)
-            } else {
+            if not effects.is_empty() {
                 // The share changed by the attacker's weapon's armor effectiveness, drawing from
                 // the player's random where it draws, and kept within 0 and 1,
                 // `modifyArmorEffectiveness` (CAL-185), as a mob's is (D443).
-                var share = armor_share(dealt, armor, toughness)
+                var share = armor_share(damage, r.armor, r.toughness)
                 var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
                 for (effect, lv) in effects {
                     share = value_effect(effect.copy(), lv, share, mut random)
                 }
                 con.player.random = some(random)
-                share = if share < 0.0f32 { 0.0f32 } else { share.min(1.0f32) }
-                dealt = dealt * (1.0f32 - share)
+                r.share = some(if share < 0.0f32 { 0.0f32 } else { share.min(1.0f32) })
             }
         }
-        if not types.is(kind, BYPASSES_EFFECTS) {
-            let resistance = con.player.effects.amplifier(RESISTANCE)
-            if resistance >= 0 and not types.is(kind, BYPASSES_RESISTANCE) {
-                let absorb = 25 - (resistance + 1) * 5
-                let v = dealt * f32.nearest(absorb)
-                let before = dealt
-                dealt = (v / 25.0f32).max(0.0f32)
-                count_damage(mut con, "damage_resisted", before - dealt)
+        var dealt = armor_step(r)
+        // Read whether or not the type bypasses effects, for the `damage` op to see.
+        r.resistance = con.player.effects.amplifier(RESISTANCE)
+        if not r.bypasses_effects {
+            let (left, took) = resistance_step(r, dealt)
+            if r.resistance >= 0 and not r.bypasses_resistance {
+                count_damage(mut con, "damage_resisted", took)
             }
-            if dealt <= 0.0f32 {
-                dealt = 0.0f32
-            } else if not types.is(kind, BYPASSES_ENCHANTMENTS) {
-                let protection = self.player_protection(mut con, types, source)
-                if protection > 0.0f32 {
-                    dealt = after_magic_absorb(dealt, protection)
+            dealt = left
+            if draws_protection(r, dealt) {
+                r.protection = self.player_protection(mut con, types, source)
+            }
+            dealt = protection_step(r, dealt)
+        }
+        // What plugins' `combat` `damage` op makes of it where a claim on players asks it, after
+        // their armor's wear and before absorption (CAL-2186).
+        if let (frame, chain) = self.player_chain(con.player.dim, COMBAT_DAMAGE) {
+            let snapshot = self.player_victim(mut con)
+            if snapshot.entity != 0 {
+                let input = damage_input(snapshot, hit_source(frame, source, types), r)
+                if let out = self.player_combat_call(con, frame, chain, COMBAT_DAMAGE, snapshot.entity, input) {
+                    if let answer = damage_answer(out) { dealt = answer }
                 }
             }
         }
@@ -126766,6 +127226,7 @@ impl Network {
         // A new `ServerPlayer`, their camera theirs (CAL-358).
         con.player.camera = none
         con.player.camera_id = con.player.entity_id
+        self.combat_party_moved(mut con)
         self.send(mut con, ClientboundRespawn { spawn: spawn, data_to_keep: kept_data }, State.Play)
         self.teleport(mut con, x, y, z, y_rot, x_rot)
         // It takes the rockets stuck to the old one there (CAL-1391).
@@ -127096,6 +127557,7 @@ impl Network {
         // (D586).
         con.player.removed = true
         con.player.plugin_entity = 0
+        self.combat_party_moved(mut con)
         if let p = con.profile {
             let pu = (p.id.most, p.id.least)
             for k in 0..self.levels.len() {
