@@ -59,7 +59,7 @@ Windows ビルドではこれは不要です。Windows のプロファイラは�
 - [ライブリロード](../plugins/reloading.md)してもプラグインのデータは引き継がれ、時間は両方のバージョンを通して集計されます。`on_reload` は独自のハンドラーとして記録されます。
 - コンソールのバーには、有効なプラグインの数と 1 tick あたりの時間が表示されます。
 - `enable-query` が有効なとき、フルクエリは Bukkit と同じく有効なプラグインとそのバージョンを載せます。`calcite.properties` で `query-plugins=false` にするとバニラと同じく何も載せません。
-- 管理サーバーは `calcite:plugins` に各プラグインのデータを、ワーカーステージも含めて JSON で返します。`rpc.discover` には載らないため、そのドキュメントはバニラのままです。
+- 管理サーバーは `calcite:plugins` に各プラグインのデータを、ワーカーステージと登録した管理 RPC メソッドも含めて JSON で返します。`rpc.discover` には載らないため、そのドキュメントはバニラのままです。
 
 ## 過負荷警告の見方 {#overload-warnings}
 

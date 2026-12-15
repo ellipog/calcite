@@ -6,7 +6,8 @@
 /// 2. `Chunk.sections_definitely_equal`, `hash_u16_section`, wire-free `diff_section_states`,
 ///    and `LightAsk.SwapDiff` parity against `LightAsk.Swap`.
 /// 3. Off-thread `PendingChunk` serialization in `Sending` + `Outbox` (`chunk_pending`,
-///    `chunk_pending_ref`, `chunk_shared`) produces wire bytes and cached `Compressed` bodies
+///    `chunk_pending_ref`, `chunk_shared`, and `chunk_viewed` translated for a client sent custom
+///    blocks as vanilla ones, CAL-2148) produces wire bytes and cached `Compressed` bodies
 ///    identical to synchronous `encode_chunk_packet`, with CoW snapshot isolation.
 /// 4. `Level.cache_chunk_for_reads` + in-place `refresh_rtick_live` keeps `state_here` and
 ///    `ticking_mask` accurate across live `set_block` mutations.
@@ -18,6 +19,7 @@
 module test.cal_1575
 
 import nbt.tag.{Tag}
+import plugin.block_views.{BlockView}
 import protocol.codec.{Codec}
 import protocol.play.{BlockEntityInfo, LightData}
 import registry.builtin.{builtin_entries, builtin_names}
@@ -29,7 +31,8 @@ import server.entity_io.{EntityDone, EntityJobs}
 import server.level.{ChunkPacket, Level}
 import server.light_service.{LightAsk, LightBody, LightService}
 import server.link.{Link}
-import server.sending.{Outbox, PendingChunk, Sending, encode_chunk_packet}
+import server.client_ids.{viewed_chunk}
+import server.sending.{Outbox, PendingChunk, Sending, UNTRANSLATED_CHUNK, encode_chunk_packet}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir}
 import std.net.{Conn, Event, Net}
 import std.path
@@ -329,6 +332,92 @@ fn test_async_chunk_packet_encoding_parity() {
     net.close(conn)
 }
 
+// A chunk for a client sent custom blocks as vanilla ones, serialized and translated on a codec
+// thread, arrives as the tick thread would have translated it; its body, where it's kept, comes
+// back as the view's, not the server's; and one that can't be translated is left out with a
+// problem that says so, and what comes after it sent (CAL-2148).
+fn test_viewed_chunk_encoded_off_thread() {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    let stone = block_state("stone")
+    let dirt = block_state("dirt")
+    var ch = Chunk.new(table, -64, 24, 0u32)
+    for x in 0..16 {
+        for z in 0..16 {
+            _ = ch.set_block(table, x, -64, z, stone)
+            _ = ch.set_block(table, x, -63, z, dirt)
+        }
+    }
+    // Dirt and every state after it are custom here, and dirt is shown as stone.
+    let view = BlockView.of(dirt, [stone], 1u32 << 20, [], 1u32 << 20, [])
+    let pos = ChunkPos { x: 7, z: -3 }
+    let light = LightData { sky_mask: [], block_mask: [], empty_sky_mask: [], empty_block_mask: [], sky: [], block: [] }
+    let infos = List<BlockEntityInfo>()
+    let plain = encode_chunk_packet(pos, ch, light.copy(), infos.copy())
+    let expected = viewed_chunk(view.copy(), plain.copy())!
+    assert(expected != plain, "the view changed nothing of the chunk")
+    ch.share()
+    let snap = Shared(ch.copy())
+    // A section of more states than a local palette holds, under a view too narrow for them.
+    var wide = Chunk.new(table, -64, 24, 0u32)
+    for i in 0..300 {
+        _ = wide.set_block(table, i % 16, -64 + i / 256, (i / 16) % 16, u32.wrap(i + 1))
+    }
+    let narrow = BlockView.of(4u32, [0u32], 1u32 << 20, [], 1u32 << 20, [])
+    let wide_plain = encode_chunk_packet(pos, wide, light.copy(), infos.copy())
+    match viewed_chunk(narrow.copy(), wide_plain) {
+        ok(_) => panic("the wide chunk was translated under the narrow view"),
+        err(_) => {},
+    }
+    wide.share()
+    let wide_snap = Shared(wide.copy())
+
+    let net = Net.new()!
+    let port = net.listen("127.0.0.1", 0)!
+    let client = net.connect("127.0.0.1", port)!
+    var events = List<Event>()
+    var accepted: Conn? = none
+    while accepted == none {
+        net.poll(5000, mut events)
+        for e in events {
+            match e {
+                Event.Accepted(c) => accepted = some(c),
+                _ => {},
+            }
+        }
+    }
+    let conn = accepted!
+    let link = Link.live(net)
+    var sending = Sending.new()
+    var out = Outbox.new()
+    var problems = List<String>()
+    out.start_compression(256)
+    let pending = Shared(PendingChunk { pos: pos, chunk: snap, light: light.copy(), block_entities: infos.copy() })
+    // Translated, then kept for the next such client, then one that can't be translated, which is
+    // left out with why, and the step after it, sent.
+    out.chunk_viewed(pending.copy(), Shared(view.copy()))
+    out.chunk_viewed(pending.copy(), Shared(view), some((pos.pack(), 5u64)))
+    out.chunk_viewed(Shared(PendingChunk { pos: pos, chunk: wide_snap, light: light, block_entities: infos }), Shared(narrow))
+    out.chunk_pending_ref(pending)
+    sending.dispatch(conn, mut out, mut problems, link)
+    // It's on a codec thread, not encoded as it was handed over.
+    assert(sending.away() == 1, "the chunks were encoded on the tick thread")
+    link.flush()
+
+    var codec = Codec.new()
+    codec.start_compression(256)
+    let got = recv_packets(net, client, mut sending, conn, mut out, mut problems, link, mut codec, 3)
+    assert(problems.len() == 1 and problems[0].starts_with(UNTRANSLATED_CHUNK), "expected the untranslated chunk's problem, got {problems}")
+    assert(got.len() == 3, "expected 3 chunk packets, got {got.len()}")
+    assert(got[0] == expected, "chunk_viewed wire payload must match the translated encode_chunk_packet")
+    assert(got[1] == expected, "a kept chunk_viewed wire payload must match the translated encode_chunk_packet")
+    assert(got[2] == plain, "the step after the untranslated chunk wasn't sent")
+    // Only the kept one's body comes back, as the view's, not the server's.
+    let comp = sending.take_compressed()
+    assert(comp.len() == 1 and comp[0].view and comp[0].key == pos.pack() and comp[0].version == 5u64 and comp[0].threshold == 256, "expected the view's Compressed entry from the kept chunk_viewed")
+    net.close(client)
+    net.close(conn)
+}
+
 fn test_entities_uuid_index_and_read_batch() {
     var es = Entities.new()
     let stack = Tag.Compound(JavaHashMap<String, Tag>())
@@ -477,6 +566,8 @@ pub fn main() {
     println("ok swap_diff_and_section_hashes_parity")
     test_async_chunk_packet_encoding_parity()
     println("ok async_chunk_packet_encoding_parity")
+    test_viewed_chunk_encoded_off_thread()
+    println("ok viewed_chunk_encoded_off_thread")
     test_entities_uuid_index_and_read_batch()
     println("ok entities_uuid_index_and_read_batch")
     test_rtick_cache_refresh_and_level_promotions()

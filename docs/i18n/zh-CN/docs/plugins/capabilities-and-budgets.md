@@ -18,7 +18,7 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-19 项能力中有 9 项申请即授予。其余 10 项还需要管理员在 `plugins/capabilities.toml` 中授予，在这里 `deny` 可以收回一项申请即授予的能力：
+20 项能力中有 9 项申请即授予。其余 11 项还需要管理员在 `plugins/capabilities.toml` 中授予，在这里 `deny` 可以收回一项申请即授予的能力：
 
 ```toml
 [plugins.notes]
@@ -35,11 +35,11 @@ ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`sessio
 | 调用 | 预算 |
 |---|---|
 | tick 中的大多数调用：事件、命令、任务 | tick 预算，默认 10 ms，由插件在该 tick 中的调用共享。每次调用获得该 tick 剩下的预算。 |
-| 针对客户端发送内容的调用，例如 `"player_move"` 处理函数 | 每次调用一个 tick 预算，每个客户端的调用限制在另一个 tick 预算中的一份之内（[洪泛](events.md#floods)） |
+| 针对客户端发送内容的调用，例如 `"player_move"` 处理函数，或管理客户端对插件 [RPC 方法](services.md#management-rpc-methods)的调用 | 每次调用一个 tick 预算，每个客户端的调用限制在另一个 tick 预算中的一份之内（[洪泛](events.md#floods)） |
 | 世界生成阶段 | 世界生成预算，默认 500 ms，每个区块阶段一份 |
 | 其他插件对它的[服务](services.md#time)的调用 | 每次调用一个 tick 预算，与它自己在该 tick 中的调用分开计算，且不超过调用方剩余量减去 1 ms |
 | 上一层把调用交给它的 `"mob_ai"` [层](providers.md#wraps) | 插件 tick 预算的剩余部分，与它在该 tick 中的其他调用一样，且不超过调用方剩余量减去 1 ms。它的时间不计入调用方。 |
-| `on_load` 和 `on_unload` | 5 秒，WebAssembly 插件为 500 ms |
+| `on_load` 和 `on_unload` | 5 秒 |
 
 插件在某个 tick 中的调用用完 tick 预算后，它在该 tick 中之后的调用会被跳过，不算故障。
 

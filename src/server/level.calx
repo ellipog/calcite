@@ -70,7 +70,7 @@ import server.debug_views.{DebugSent, DebugViews, POI_SYNC, VILLAGE_SYNC, game_e
 import server.lent.{Sequences}
 import server.log.{Entry}
 import server.pregen.{Holds}
-import server.sending.{PendingChunk, encode_chunk_packet}
+import server.sending.{Compressed, PendingChunk, encode_chunk_packet}
 import server.entity_io.{EntityDone, EntityFlush, EntityJobs}
 import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, SavedTick, StructureIndex, Upgrade, held_start, packed_block_entities, packed_block_entity_at}
 import storage.level.{VANILLA_FEATURES}
@@ -1042,7 +1042,9 @@ pub enum ChunkPacket {
 // chunk data) until it's compressed, and its frame's body once it is, with the threshold it's
 // compressed with. Its version tells it from a packet kept for the chunk before, whose body may
 // come back late. What it sends of the chunk's block entities, written out, `entities`, tells
-// whether it's still the packet the chunk would make (CAL-1350).
+// whether it's still the packet the chunk would make (CAL-1350). `view` is the packet as a
+// client sent custom blocks as vanilla ones has it, once one has been sent it, and `view_body` its
+// frame's body once a codec thread translated and compressed it, with `view_threshold`.
 struct Kept {
     packet: List<u8>?
     pending: Shared<PendingChunk>? = none
@@ -1050,6 +1052,9 @@ struct Kept {
     threshold: i32
     version: u64
     entities: List<u8>
+    view: List<u8>? = none
+    view_body: Shared<List<u8>>? = none
+    view_threshold: i32 = -1
 }
 
 impl Kept {
@@ -1782,6 +1787,7 @@ pub struct Level {
     lighting: bool = false
     light_to: Sender<Deque<LightAsk>>? = none
     light_back: Receiver<LightDone>? = none
+    light_pending: LightThread? = none
     light_here: LightService? = none
     light_asks: Deque<LightAsk>? = none
     light_eager: bool = false
@@ -3527,7 +3533,7 @@ impl Level {
                 let asks = Receiver<Deque<LightAsk>>()
                 let back = Receiver<LightDone>()
                 self.light_to = some(asks.sender())
-                _ = unsafe { Thread.spawn(LightThread { setup: setup, asks: asks, back: back.sender(), waker: j.poll_waker() }) }
+                self.light_pending = some(LightThread { setup: setup, asks: asks, back: back.sender(), waker: j.poll_waker() })
                 self.light_back = some(back)
             } else {
                 self.light_here = some(setup.service(0))
@@ -9080,6 +9086,12 @@ impl Level {
         }
     }
 
+    /// Drops the cached block/fluid environment when the level is completely empty at idle;
+    /// `give_env` restores it before the next chunk ticks.
+    pub fn clear_env(mut self) {
+        self.env = none
+    }
+
     /// The items and orbs dropped since this was last asked, in the order they were popped
     /// (CAL-153, CAL-154).
     pub fn take_dropped(mut self) -> List<Dropped> {
@@ -12923,6 +12935,91 @@ impl Level {
         self.debug_village_sent(pos)
     }
 
+    /// The chunk's packet as a client sent custom blocks as vanilla ones has it, where another
+    /// such client was sent it from the packet kept now, as `packet` would give that packet:
+    /// kept still where `keep`, and otherwise let go. None where there's none, or the packet kept
+    /// isn't the one the chunk would make now.
+    pub fn kept_view(mut self, pos: ChunkPos, keep: bool) -> List<u8>? {
+        let k = pos.pack()
+        if not self.packets.contains(k) or self.packets[k].view == none {
+            return none
+        }
+        if not self.far_lighting.is_empty() {
+            self.release_far_light(k)
+        }
+        if self.block_entity_ids.is_empty() {
+            self.block_entity_ids = block_entity_ids()
+        }
+        if self.packets[k].entities != infos_bytes(self.sent_infos(k)) {
+            return none
+        }
+        if keep {
+            return self.packets[k].view.copy()
+        }
+        let kept = self.packets.remove(k) else return none
+        self.release(k)
+        return kept.view
+    }
+
+    /// Keeps `view`, the packet kept now for the chunk at `pos` as a client sent custom blocks as
+    /// vanilla ones has it, for the next such client, if a packet's still kept for it.
+    pub fn keep_view(mut self, pos: ChunkPos, view: own List<u8>) {
+        let k = pos.pack()
+        if self.packets.contains(k) {
+            self.packets[k].view = some(view)
+        }
+    }
+
+    /// The frame's body, and the threshold it's compressed with, that a codec thread translated
+    /// and compressed the packet kept now for the chunk at `pos` to for a client sent custom blocks
+    /// as vanilla ones, as `kept_view` gives the packet: kept still where `keep`, and otherwise
+    /// let go. None where there's none, or the packet kept isn't the one the chunk would make now.
+    pub fn kept_view_body(mut self, pos: ChunkPos, keep: bool) -> (Shared<List<u8>>, i32)? {
+        let k = pos.pack()
+        if not self.packets.contains(k) or self.packets[k].view_body == none {
+            return none
+        }
+        if not self.far_lighting.is_empty() {
+            self.release_far_light(k)
+        }
+        if self.block_entity_ids.is_empty() {
+            self.block_entity_ids = block_entity_ids()
+        }
+        if self.packets[k].entities != infos_bytes(self.sent_infos(k)) {
+            return none
+        }
+        let threshold = self.packets[k].view_threshold
+        if keep {
+            let framed = self.packets[k].view_body.copy() else return none
+            return some((framed, threshold))
+        }
+        var kept = self.packets.remove(k) else return none
+        self.release(k)
+        let framed = kept.view_body.take() else return none
+        return some((framed, threshold))
+    }
+
+    /// Keeps a body an encoder compressed a kept packet to: the view's as the view's, for clients
+    /// sent custom blocks as vanilla ones, and the server's as `compressed` keeps it.
+    pub fn compressed_back(mut self, c: own Compressed, whole: bool) {
+        if c.view {
+            self.compressed_view(c.key, c.version, c.body, c.threshold)
+        } else {
+            self.compressed(c.key, c.version, c.body, c.threshold, whole)
+        }
+    }
+
+    /// Keeps the frame's body a codec thread translated and compressed a kept packet to for a
+    /// client sent custom blocks as vanilla ones, with `threshold`, for the next such client, if
+    /// it's still kept: the packet the level gave as `key` and `version`.
+    pub fn compressed_view(mut self, key: i64, version: u64, frame_body: own List<u8>, threshold: i32) {
+        if not self.packets.contains(key) or self.packets[key].version != version or self.packets[key].view_body != none {
+            return
+        }
+        self.packets[key].view_body = some(Shared(frame_body))
+        self.packets[key].view_threshold = threshold
+    }
+
     /// Keeps the frame's body a player's encoder compressed a kept packet to, with `threshold`,
     /// in its place, if it's still kept: the packet the level gave as `key` and `version`. Its ID
     /// and fields go, unless `whole`, for a link that checks what's sent.
@@ -12930,11 +13027,25 @@ impl Level {
         if not self.packets.contains(key) or self.packets[key].version != version or self.packets[key].body != none {
             return
         }
-        self.packets[key].body = some(Shared(frame_body))
+        var compact = frame_body
+        if compact.capacity() > compact.len() + 1024usize {
+            var exact = List<u8>()
+            exact.reserve(compact.len())
+            exact.extend(compact)
+            compact = exact
+        }
+        self.packets[key].body = some(Shared(compact))
         self.packets[key].threshold = threshold
         if not whole {
             self.packets[key].packet = none
             self.packets[key].pending = none
+        }
+    }
+
+    /// Releases cached shared chunk packets once no player in this dimension is waiting for them.
+    pub fn clear_packets(mut self) {
+        if not self.packets.is_empty() {
+            self.packets = OpenHashMap<i64, Kept>()
         }
     }
 
@@ -13947,13 +14058,21 @@ impl Level {
     /// Has the IO threads write what they hold of the chunks and points of interest and close
     /// their files, then write nothing, and read nothing, till `unseal_saves`, for a hot
     /// restart, whose new process has the files from here (CAL-1054). What failed where a thread
-    /// never started, so its store was drained here, as lines to log (CAL-1716).
-    pub fn seal_saves(mut self) -> List<String> {
+    /// never started, so its store was drained here, as lines to log (CAL-1716); and the kinds,
+    /// `region` and `poi`, whose thread didn't seal: an instance's region store whose drain
+    /// failed, and a `poi` thread for which anything failed, which only an instance's world
+    /// takes as its store not let go (CAL-1886).
+    pub fn seal_saves(mut self) -> (List<String>, List<String>) {
         var failed = List<String>()
+        var held_on = List<String>()
         if let held = self.jobs.take() {
             var jobs = held
-            if let why = jobs.seal() {
-                failed.push(why)
+            let (why, let_go) = jobs.seal()
+            if let w = why {
+                failed.push(w)
+            }
+            if not let_go {
+                held_on.push(String("region"))
             }
             self.jobs = some(jobs)
         }
@@ -13961,10 +14080,11 @@ impl Level {
             var jobs = held
             if let why = jobs.seal() {
                 failed.push(why)
+                held_on.push(String("poi"))
             }
             self.poi_jobs = some(jobs)
         }
-        return failed
+        return (failed, held_on)
     }
 
     /// Has the IO threads read and write again after `seal_saves`, for a restart that failed
@@ -15120,6 +15240,36 @@ impl Level {
         let back = jobs.locate_later(wanted, x, y, z, reach, known)
         self.jobs = some(jobs)
         return back
+    }
+
+    /// What the IO threads, chunks' and points of interest's, logged since the server last took in
+    /// what they did, for a server that won't take in the rest, as one that failed to start, which
+    /// logs them as it ends (CAL-1886): a call they or their stores gave up on among them. The
+    /// rest `take_done` and `take_poi_done` give as they would have.
+    pub fn take_io_lines(mut self) -> List<Entry> {
+        var lines = List<Entry>()
+        var rest = Deque<Done>()
+        var done = self.take_done()
+        while let event = done.pop_first() {
+            let logged: Entry? = match event {
+                Done.Logged(e) => some(e.copy()),
+                _ => none,
+            }
+            if let e = logged {
+                lines.push(e)
+            } else {
+                rest.push_last(event)
+            }
+        }
+        if not rest.is_empty() {
+            self.terrain_backlog = some(rest)
+        }
+        if let held = self.poi_jobs.take() {
+            var jobs = held
+            lines.extend(jobs.take_lines())
+            self.poi_jobs = some(jobs)
+        }
+        return lines
     }
 
     /// What the IO thread and workers have done since this was last asked, in the order it came.
@@ -18156,6 +18306,9 @@ impl Level {
         var to = self.light_to.take() else return
         if let asks = self.light_asks.take() {
             if not asks.is_empty() {
+                if let pending = self.light_pending.take() {
+                    _ = unsafe { Thread.spawn(pending) }
+                }
                 to.send(asks)
             }
         }
