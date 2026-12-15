@@ -155,6 +155,7 @@ import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, d
 import server.saving.{Save, Saving}
 import storage.rescue.{JournalSetup, remove_journals}
 import server.waypoints.{Beacon, DimBounds, PeerLookup, PeerView, Told, ToldBatch, Waypoints, receives, transmits}
+import std.c.{CLibrary}
 import std.io.{is_terminal}
 import std.crypto.{RsaPublicKey, X25519Key, compare_digest}
 import std.bytes.{hex as bytes_hex, put_u32_le, u64_le}
@@ -208,6 +209,7 @@ import world.entity_classes.{entity_simple_name}
 import world.knot.{LeashKnot}
 import world.hanging.{FRAME, GLOW_FRAME, Hanging, PAINTING, TURNED_THROUGH, data_2d, step as hanging_step}
 import world.fangs.{EvokerFangs}
+import world.light.{LightStates}
 import world.lightning.{BoltDue, LightningBolt}
 import world.omen_spawner.{OmenDue, OminousItemSpawner}
 import world.display.{BLOCK_DISPLAY, DISPLAY_UPDATE_INTERVAL, INTERACTION, INTERACTION_UPDATE_INTERVAL, ITEM_DISPLAY, MARKER, PROP_TRACKING_RANGE, Prop as PropEntity, TEXT_DISPLAY, air_state, prop_kind, prop_type}
@@ -285,7 +287,7 @@ import world.transformers.{Transformers, transform_at}
 import world.loot.{Asks, Drawless, LentAttribute, LentEntity, LentEnvironment, LootLoan, WorldReads, asks_of, effect_block_at, effect_list, effect_state, item_filtered_value, with_properties}
 import world.lent_world.{LentWorld}
 import world.containers.{chest_connected_pos}
-import worldgen.generator.{GenTime, TerrainHook, setup_data, start_template_service}
+import worldgen.generator.{GenTime, TerrainHook, setup_data, setup_shared_data, start_template_service}
 import worldgen.debug_gen.{MOB_BABY_Y, MOB_Y, debug_entity_index}
 import worldgen.flat_gen.{spawn_height as flat_spawn_height}
 import worldgen.codec.{typed_maps}
@@ -346,7 +348,7 @@ import world.raids.{RaidView, raid_at, LOSS, MAX_OMEN, ONGOING, PRE_RAID_TICKS, 
 import world.stopwatches.{Watch, stopwatches_id}
 import world.scoreboard.{ALLY_TAME, Allegiance, Change, Objective, Scoreboard, RULE_ALWAYS, RULE_OTHER_TEAMS, RULE_OWN_TEAM, ScoreSent, Team, collision_name, color_name, color_rgb, format_on_wire, read_only, saved_id as scoreboard_id, slot_name, team_pushes, visibility_name}
 import world.random_ticks.{TickPlace, Viewer}
-import world.advancements.{Advancements, DisplayInfo, Listener, PlayerAdvancements, TimeOffsets}
+import world.advancements.{Advancements, DisplayInfo, Listener, PlayerAdvancements, TimeOffsets, decode_conditions_nbt}
 import world.recipes.{RecipeBook, Recipes, Stonecutting}
 import world.sources.{hook_placed, lectern_page, take_lectern_book, turn_lectern_page}
 import world.spawners.{SpawnerPlayer, SpawnerView, Spawners, patrol_offset, trader_id}
@@ -355,6 +357,21 @@ import world.spawn.{BORDER_HALF, Candidate, DEFAULT_RESPAWN_RADIUS, SpawnSearch,
 import world.stats.{PlayerStats, stat_ids}
 
 extern "C" fn cx_alloc_idle()
+
+fn trim_system_malloc() {
+    unsafe {
+        match CLibrary.open(String("libc.so.6")) {
+            ok(lib) => {
+                let sym = lib.symbol(String("malloc_trim"))
+                if not sym.is_null() {
+                    let f = sym.to_fn<extern "C" fn(usize) -> i32>()
+                    _ = f(0)
+                }
+            },
+            err(_) => {},
+        }
+    }
+}
 
 /// Quiet ticks with no active players and no pending async IO before the main thread runs
 /// `cx_alloc_idle()` (CAL-1575, CAL-1766).
@@ -933,6 +950,16 @@ struct Projected {
     refused: bool = false
     // What stopped its dry run, so the break can't be cancelled.
     stop: DryStop? = none
+}
+
+// What each entity thread's log is told (CAL-1945, CAL-1976): to let go of its records taken
+// before the base of the full save numbered as given; to write a repeat of one of its records of
+// the tick given or before again, not leave it out; or that the full save numbered as given has
+// handed over its writes.
+enum LogTell {
+    Prune(u64)
+    Repeat(u64)
+    Base(u64)
 }
 
 /// What stopped a dry run (CAL-1685): something it would have done that it can't undo.
@@ -4425,7 +4452,10 @@ pub struct Network {
     // till the plugin loader sets them (CAL-1565).
     net_hooks: NetHooks = NetHooks()
     net_tick_started: bool = false
-    pub driver: Driver? = none
+    // The plugin driver, none until the loader starts one. It's in a box so a level's plugin hook
+    // can reach it through its address while the network's methods hold `mut self`, which C
+    // takes as the only way to the network's own bytes (CAL-2213).
+    pub driver: Box<Driver?> = Box<Driver?>(none)
     // The plugin host's set of events an enabled plugin subscribes to, as it was installed or a
     // live reload last left it: a plugin can be disabled since, but none subscribes since (D2315).
     hooks: ActiveHooks = ActiveHooks()
@@ -4499,6 +4529,7 @@ pub struct Network {
     last_tick_took: u64 = 0
     alloc_trim: AllocTrimGate = AllocTrimGate()
     alloc_trims: u32 = 0
+    post_trim_idle: u32 = 0
     // With `rig-gate`, when the next tick began to wait for the players' acks, on the caller's
     // clock, and what the loop's to log of the last wait (CAL-539).
     gate_since: u64? = none
@@ -4780,16 +4811,14 @@ pub struct Network {
     journal_stage_started: u64? = none
     // The autosave whose chunks the chunk and entity threads are to be asked about at the next
     // batch, and once asked, its tick and their answers to come; and whether a clean stop's to
-    // remove the journal once everything's written (CAL-1040).
-    journal_probe_due: u64? = none
-    journal_probes: (u64, List<Receiver<bool>>)? = none
-    // Whether the game's time stood at the asked autosave's tick on a tick after they were
-    // asked, as `/tick freeze` holds it, so a write handed after them may be of that tick too
-    // (CAL-1945).
-    journal_probes_stood: bool = false
-    // The tick the entity threads' logs are to let go of the records of, and the saver's reply
-    // to come saying whether its journal let go of its own (CAL-1945).
-    journal_prune_logs: (u64, Receiver<bool>)? = none
+    // remove the journal once everything's written (CAL-1040). Each with the save's number among
+    // the saver's bases, `Saving.bases` (CAL-1976).
+    journal_probe_due: (u64, u64)? = none
+    journal_probes: (u64, u64, List<Receiver<bool>>)? = none
+    // The tick and number of the full save whose base the entity threads' logs are to let go of
+    // the records taken before (CAL-1976), and the saver's reply to come saying whether its
+    // journal let go of its own (CAL-1945).
+    journal_prune_logs: (u64, u64, Receiver<bool>)? = none
     journal_clean_due: bool = false
     // The stores whose last flush failed as the server stopped, by their folder and dimension,
     // which lost what they were handed: the stop keeps the journal for them (CAL-1882).
@@ -6457,9 +6486,15 @@ impl Network {
     /// and it journals nothing more (CAL-1039): the new process starts its own, from the files the
     /// freeze saved, and this one's, behind them, would put a chunk changed since its last batch
     /// back to that batch if the new one crashed before its first full save (CAL-1054).
-    pub fn seal_world(mut self) {
+    ///
+    /// What it gives is each store, by kind and dimension, an instance's, that didn't let go, its
+    /// drain failing, or its entities not sealed: a call it gave up on may still be running, so
+    /// the world isn't handed on, and the restart fails (CAL-1886). Anvil's stores are let go of
+    /// as they are, what failed logged, as before.
+    pub fn seal_world(mut self) -> List<(String, String)> {
+        var held_on = List<(String, String)>()
         if self.restart_io_failed {
-            return
+            return held_on
         }
         if self.journal_every > 0 {
             if let held = self.saving.take() {
@@ -6474,9 +6509,17 @@ impl Network {
             self.journal_prune_logs = none
         }
         for d in self.all_levels() {
+            let dim = self.world.dims[d].id.to_string()
+            let instance = d < self.in_instance.len() and self.in_instance[d]
             self.levels[d].confirm_preflushed()
-            for why in self.levels[d].seal_saves() {
+            let (whys, kinds) = self.levels[d].seal_saves()
+            for why in whys {
                 self.logs.push(Entry.error(why.copy()))
+            }
+            if instance {
+                for kind in kinds {
+                    held_on.push((kind.copy(), dim.copy()))
+                }
             }
             var es = self.take_entities(d)
             var failed: String? = none
@@ -6488,11 +6531,17 @@ impl Network {
             self.put_entities(d, es)
             if let why = failed {
                 self.logs.push(Entry.error(why))
+                if instance {
+                    held_on.push((String("entities"), dim.copy()))
+                }
             }
             // Those no thread took as well, so an instance the dimension's kinds share is flushed
             // and closed before the new process has the world (CAL-1716).
-            self.drain_untaken(d, false)
+            for kind in self.drain_untaken(d, false) {
+                held_on.push((kind.copy(), dim.copy()))
+            }
         }
+        return held_on
     }
 
     /// After a restart that failed, this server running on: its IO threads read and write again,
@@ -6501,7 +6550,7 @@ impl Network {
     /// started it, what the new process journaled removed first: it ran on from the freeze, which
     /// this one's world goes on from instead.
     pub fn unseal_world(mut self) {
-        if let d = mut self.driver { d.host.resume_services() }
+        if let d = mut self.driver.value { d.host.resume_services() }
         for d in self.all_levels() {
             _ = self.levels[d].pause_terrain(false)
             self.levels[d].unseal_saves()
@@ -6555,9 +6604,16 @@ impl Network {
                 registries.extend(self.configuration.synced[i])
             }
         }
-        for i in 0..self.configuration.full.len() {
-            if i + 1 < self.configuration.full.len() {
-                registries.extend(self.configuration.full[i])
+        let full_pkts = if not self.configuration.full.is_empty() {
+            self.configuration.full.copy()
+        } else if let r = self.world.registries {
+            self.configuration.build_full(r.value)
+        } else {
+            List<List<u8>>()
+        }
+        for i in 0..full_pkts.len() {
+            if i + 1 < full_pkts.len() {
+                registries.extend(full_pkts[i])
             }
         }
         out.push_str("registries={hashed(registries)}\n")
@@ -6664,7 +6720,7 @@ impl Network {
         }
         // What the plugins' services hold that the freeze didn't save (CAL-1570).
         var plugins = List<u8>()
-        if let d = mut self.driver {
+        if let d = mut self.driver.value {
             if let carried = d.host.carry_services() {
                 plugins = carried.encode()
             }
@@ -6693,7 +6749,7 @@ impl Network {
             present.push(p.id)
             sessions.push((p.id, plugin_player(con)))
         }
-        if let d = mut self.driver { d.host.settle_carried(present, sessions) }
+        if let d = mut self.driver.value { d.host.settle_carried(present, sessions) }
     }
 
     /// In the new process, before anything's loaded (CAL-909): the entity IDs, the joins and the
@@ -6724,9 +6780,29 @@ impl Network {
         if self.recording_adoption() { self.record_starts() }
     }
 
+    fn ensure_advancements(mut self) {
+        if self.world.advancements != none {
+            return
+        }
+        if let r = self.world.registries.copy() {
+            self.world.advancements = some(Shared(Advancements.of_unchecked(r.value)))
+        }
+    }
+
+    fn ensure_recipes(mut self) {
+        if self.world.recipes != none {
+            return
+        }
+        if let r = self.world.registries.copy() {
+            var ignored = List<Entry>()
+            self.world.recipes = some(Shared(Recipes.of(r.value, Streams.new(), mut ignored)))
+        }
+    }
+
     // A player's advancements, as `getPlayerAdvancements` makes them with the player: their file
     // read, then each criterion listened for (CAL-164); with what reading them logged.
     fn advancements_of(mut self, id: Uuid) -> (PlayerAdvancements, List<Entry>)? {
+        self.ensure_advancements()
         let a = self.world.advancements.copy() else return none
         let (path, json, logged) = self.progress_file(id)
         var lines = logged
@@ -6751,6 +6827,7 @@ impl Network {
     // A staged player's advancements, their file read here and made from it on a thread of their
     // own, which `progress_in` takes as it comes (CAL-909).
     fn load_progress(mut self, id: Uuid) {
+        self.ensure_advancements()
         let a = self.world.advancements.copy() else return
         let (path, json, lines) = self.progress_file(id)
         let inbox = match self.hot.progress.take() {
@@ -7480,7 +7557,7 @@ impl Network {
         if let given = level {
             var data = given
             self.world.game_time = data.time
-            if let d = mut self.driver { d.host.service_clock(data.time, self.clock.unix_ms) }
+            if let d = mut self.driver.value { d.host.service_clock(data.time, self.clock.unix_ms) }
             // Whether it's hardcore is the world's, `WorldData.isHardcore`, not server.properties',
             // which only a new world takes; its difficulty as `forceDifficulty` set it.
             self.world.settings.hardcore = data.difficulty.hardcore
@@ -8075,13 +8152,19 @@ impl Network {
         }
         // The dimensions whose chunk store a thread has already, from an earlier open: each keeps
         // its level as it is, its chunks read by the thread it has (CAL-1827).
+        var shared_light: LightStates? = none
         var kept = List<bool>()
         for d in 0..self.world.dims.len() {
             var jobs: ChunkJobs? = none
             var refused = false
             var context: ChunkContext? = none
             if let c = self.world.dims[d].context {
-                context = some(c.copy())
+                if shared_light == none {
+                    shared_light = some(LightStates.with_table(some(c.table.copy())))
+                }
+                var cc = c.copy()
+                cc.light = shared_light.copy()
+                context = some(cc)
             }
             if d < regions.len() {
                 if let made = context {
@@ -8090,7 +8173,7 @@ impl Network {
                             let taken = self.store_for(d, RecordKind.Chunk, regions[d])
                             if let store = taken {
                                 var terrain: Shared<TerrainHook>? = none
-                                if let driver = mut self.driver {
+                                if let driver = mut self.driver.value {
                                     if let setup = self.world.dims[d].gen.copy() ?? self.world.dims[d].place_gen.copy() {
                                         terrain = driver.host.terrain_hook(d, self.world.dims.len(), self.world.dims[d].type_id, setup.seed, setup.min_y, setup.height)
                                         // A uniform flat level normally needs only its placer.
@@ -8145,7 +8228,7 @@ impl Network {
             let jobs = all_jobs[d].take()
             var ids: List<String>? = none
             if self.link.replaying() {
-                if let driver = mut self.driver {
+                if let driver = mut self.driver.value {
                     if let setup = self.world.dims[d].gen.copy() ?? self.world.dims[d].place_gen.copy() {
                         ids = driver.host.replay_terrain(d, self.world.dims.len(), self.world.dims[d].type_id, setup.seed, setup.min_y, setup.height)
                         if ids != none and self.world.dims[d].gen == none {
@@ -8180,7 +8263,7 @@ impl Network {
         // providers live keeps how they were numbered, which also tells its replay to register
         // them, and a replay that numbers them otherwise stops here (CAL-1696).
         var numbering: List<u8>? = none
-        if let driver = self.driver {
+        if let driver = self.driver.value {
             if driver.host.settings.live_terrain { numbering = some(driver.host.block_numbering()) }
         }
         if let n = numbering { self.link.block_numbering(n) }
@@ -8287,7 +8370,7 @@ impl Network {
             self.halloween_sec = sec
             self.halloween_valid = true
         }
-        if let d = mut self.driver { d.host.service_clock(self.world.game_time, now.unix_ms) }
+        if let d = mut self.driver.value { d.host.service_clock(self.world.game_time, now.unix_ms) }
     }
 
     /// Whether `self.clock`'s local date is October 31 (`SpecialDates.isHalloween`).
@@ -8382,7 +8465,7 @@ impl Network {
         self.keep_routes()
         // What the clock decided of plugins' calls since, kept between calls (CAL-1737).
         if self.link.recording() {
-            if let d = mut self.driver { self.link.keep_clocks(d.host.take_clocks()) }
+            if let d = mut self.driver.value { self.link.keep_clocks(d.host.take_clocks()) }
         }
         return self.link.take_log()
     }
@@ -8391,7 +8474,7 @@ impl Network {
     // the log (CAL-1760). Only between plugin calls, with none under way.
     fn keep_routes(mut self) {
         if not self.link.recording() { return }
-        if let d = mut self.driver { self.link.keep_routes(d.host.take_routes()) }
+        if let d = mut self.driver.value { self.link.keep_routes(d.host.take_routes()) }
     }
 
     /// Hands the server the next input of the log its link replays, as the server's loop handed
@@ -8400,9 +8483,9 @@ impl Network {
     /// loop did, which checks them.
     pub fn replay_step(mut self) -> bool {
         let input = self.link.next_input() else {
-            let (missing, left) = if let d = self.driver { d.host.routes_unmatched() } else { (0u64, 0usize) }
+            let (missing, left) = if let d = self.driver.value { d.host.routes_unmatched() } else { (0u64, 0usize) }
             self.link.routes_unmatched(missing, left)
-            let (unclocked, clocks_left) = if let d = self.driver { d.host.clocks_unmatched() } else { (0u64, 0usize) }
+            let (unclocked, clocks_left) = if let d = self.driver.value { d.host.clocks_unmatched() } else { (0u64, 0usize) }
             self.link.clocks_unmatched(unclocked, clocks_left)
             self.link.finish()
             return false
@@ -9244,7 +9327,7 @@ impl Network {
             self.put_entities(d, es)
             self.stop_entities(d)
             // And the stores no thread took, which the threads' closes don't reach (CAL-1716).
-            self.drain_untaken(d, true)
+            _ = self.drain_untaken(d, true)
         }
         self.save_level()
         if self.journal_every > 0 {
@@ -9540,7 +9623,7 @@ impl Network {
     // files with the snapshot in one request. Neither side of a transfer can reach
     // the journal without the other, even if the saver drains after each request.
     fn save_player_as(mut self, con: Connection, stats: PlayerStats) {
-        if let d = mut self.driver { d.host.settle_service_writes() }
+        if let d = mut self.driver.value { d.host.settle_service_writes() }
         if self.journal_every > 0 {
             var files = self.player_saves(con, stats, true)
             var live = List<Save>()
@@ -9638,10 +9721,10 @@ impl Network {
     // Saves `level.dat`, as `saveDataTag` does, with the game time and the wall clock's time now,
     // then the world gen settings, the first time, as `saveAndJoin` saves what's marked.
     fn save_level(mut self) {
-        if let d = mut self.driver { d.host.settle_service_writes() }
+        if let d = mut self.driver.value { d.host.settle_service_writes() }
         var saving = self.saving.take() else return
         saving.tick = u64.wrap(self.world.game_time)
-        if let d = mut self.driver { d.host.flush_services(mut saving) }
+        if let d = mut self.driver.value { d.host.flush_services(mut saving) }
         if let kept = self.level_data.take() {
             var data = kept
             data.time = self.world.game_time
@@ -9785,6 +9868,10 @@ impl Network {
             if let held = es.jobs.take() {
                 var jobs = held
                 jobs.journal(s.copy(), "{self.dim_folder(d)}/entities")
+                // The full saves the saver's been handed so far, which a thread started since
+                // wasn't told of: its writes from here are marked as after the last's base, as the
+                // saver's records are (CAL-1976).
+                jobs.base(saving.bases())
                 let eg = jobs.gate()
                 saving.entity_gate(eg)
                 es.jobs = some(jobs)
@@ -9828,7 +9915,7 @@ impl Network {
     fn journal_now(mut self) {
         // A player save can precede this tick's global callbacks. Settle at the
         // same point even when the journal is disabled or the log is replaying.
-        if let d = mut self.driver { d.host.settle_service_writes() }
+        if let d = mut self.driver.value { d.host.settle_service_writes() }
         if self.journal_every > 0 {
             self.journal_snapshot_with(List<Save>(), [], true, true)
         }
@@ -9992,13 +10079,6 @@ impl Network {
             return
         }
         self.prune_entity_logs()
-        // A tick after the probes were asked, at the end of theirs, whose game time is still
-        // theirs: what it handed the threads is of their tick but after them (CAL-1945).
-        if let (at, _) = self.journal_probes {
-            if u64.wrap(self.world.game_time) <= at {
-                self.journal_probes_stood = true
-            }
-        }
         if self.journal_in > 0 {
             self.journal_in -= 1
             if self.journal_in > 0 {
@@ -10084,7 +10164,7 @@ impl Network {
             }
         }
         self.journal_level_saves(mut saves)
-        if let d = mut self.driver { d.host.journal_services(mut saves) }
+        if let d = mut self.driver.value { d.host.journal_services(mut saves) }
         // The chunks changed in play (all staged and drained so players, entities and chunks share
         // one consistent recovery point) and the entity chunks, the same tick's (CAL-1040).
         self.take_staged_journal_chunks(mut saves)
@@ -10111,7 +10191,7 @@ impl Network {
         // it, the chunk and entity threads asked to say once they've written what it handed them
         // after durability arrives, so the journal can let go of its chunks of then without
         // bypassing ChunkGate or EntityGate (CAL-1040, CAL-1761, CAL-1975).
-        if let at = self.journal_probe_ready() {
+        if let (at, gen) = self.journal_probe_ready() {
             let min_probe = at + 1
             let probe_tick = if tick > min_probe { tick } else { min_probe }
             var probes = List<Receiver<bool>>()
@@ -10145,8 +10225,7 @@ impl Network {
                 }
                 self.put_entities(d, es)
             }
-            self.journal_probes = some((at, probes))
-            self.journal_probes_stood = false
+            self.journal_probes = some((at, gen, probes))
         }
     }
 
@@ -10187,14 +10266,15 @@ impl Network {
     // The tick of the full save whose chunks the chunk and entity threads are to be asked about,
     // taken, once every level's light has handed the chunk savers what that save gave it to light
     // first; none till then. Asked sooner, the chunk thread would answer for a queue without
-    // them, and the journal let go of their records on it (CAL-1975).
-    fn journal_probe_ready(mut self) -> u64? {
+    // them, and the journal let go of their records on it (CAL-1975). With the save's number
+    // among the saver's bases (CAL-1976).
+    fn journal_probe_ready(mut self) -> (u64, u64)? {
         if self.journal_probe_due == none {
             return none
         }
         // Answers a full save kept, not all in when it came, are taken by the next before this
         // save's are asked: one set waits at a time (CAL-2100).
-        if let (_, _) = self.journal_probes {
+        if let (_, _, _) = self.journal_probes {
             return none
         }
         for d in self.all_levels() {
@@ -10383,10 +10463,14 @@ impl Network {
         }
         var saving = self.saving.take() else return
         saving.base()
+        // The entity threads' logs told of it too, after the writes it handed them and before any
+        // handed after it, so a write's marked with the same full save a snapshot the saver took
+        // then is (CAL-1976).
+        self.tell_entity_logs(LogTell.Base(saving.bases()))
         // The chunks' records of the full save before let go of, where the chunk and entity
         // threads have said they've written it, and no level is kept from saving (CAL-1040).
         if let held = self.journal_probes.take() {
-            let (asked, waiting) = held
+            let (asked, gen, waiting) = held
             // Each answer read, and put back to be read again where they're kept.
             var probes = List<Receiver<bool>>()
             var missing = false
@@ -10415,29 +10499,25 @@ impl Network {
             // each answers only once the batch it was asked at is on the disk (CAL-1761), and
             // full saves closer together than that would each drop the last's, and the journal
             // would hold its chunks' records for as long as they came so (CAL-2100). Only once
-            // the game's time has gone on past `asked`: at a save while it stands there, what
-            // this save hands the threads is of that tick but after them, which the full save
-            // that took them would let go of, and one asked at that tick waits for the next,
-            // which a frozen game doesn't reach. Those are dropped and this save's asked, as
-            // before.
+            // the game's time has gone on past `asked`: one asked at a tick the game's time
+            // stands at waits for the next, which a frozen game doesn't reach. Those are dropped
+            // and this save's asked, as before.
             if missing and not refused and u64.wrap(self.world.game_time) > asked {
-                self.journal_probes = some((asked, probes))
+                self.journal_probes = some((asked, gen, probes))
                 self.saving = some(saving)
                 self.journal_probe_due_at_save()
                 return
             }
-            // What the threads' answers cover: each write handed them before they were asked, at
-            // the end of the tick `asked`, which is each of that tick and before, as a write is
-            // stamped with the tick it's handed on, unless the game's time stood at that tick on
-            // a tick after, or stands there now, as `/tick freeze` holds it: then a write of that
-            // tick may have come after them, and only those of the ticks before it are let go of,
-            // here and once the saver's said it has (CAL-1945).
-            let still = self.journal_probes_stood or u64.wrap(self.world.game_time) <= asked
-            self.journal_probes_stood = false
-            let at = if still and asked > 0 { asked - 1 } else { asked }
+            // What the threads' answers cover: each write handed them before they were asked, at a
+            // batch once light's handed on what the full save of the tick `asked` gave it
+            // (CAL-1975), so each handed before that save's base, numbered `gen`, whatever its
+            // tick. Those records, taken before it, are let go of, here and once the saver's said
+            // it has, and none taken after it: one of `asked` can be, at a batch between ticks, as
+            // a console command, a management call or a player leaving takes one, or at a tick
+            // while `/tick freeze` holds the game's time there (CAL-1945, CAL-1976).
             // One that answered it couldn't make them durable, an instance whose flush failed, or
             // hasn't answered, keeps the journal, and this save's are asked about (CAL-1877).
-            var all = (not still or asked > 0) and not refused and not missing
+            var all = not refused and not missing
             for d in self.all_levels() {
                 if self.levels[d].no_save {
                     all = false
@@ -10448,11 +10528,13 @@ impl Network {
                 // of it holds what it let go of (CAL-1945, D2322): a log's write of a chunk can be
                 // newer than the saver's snapshot of it, which a recovery reading the snapshot
                 // without the write would put back. Till then, from here, each log writes a
-                // repeat of a record of `at` or before again, as it would with that record let
-                // go of, so the repeat's tick is never behind a snapshot taken since.
-                self.tell_entity_logs(at, false)
-                if let reply = saving.prune(at) {
-                    self.journal_prune_logs = some((at, reply))
+                // repeat of a record of `asked` or before again, as it would with that record let
+                // go of, so the repeat's tick is never behind a snapshot taken since. Neither
+                // journal leaves a record out as the same as one taken before its last base
+                // anyway, which covers it (CAL-1976).
+                self.tell_entity_logs(LogTell.Repeat(asked))
+                if let reply = saving.prune(gen) {
+                    self.journal_prune_logs = some((asked, gen, reply))
                 }
             }
         }
@@ -10465,7 +10547,11 @@ impl Network {
     // each is asked about in turn however far behind light runs (CAL-1975).
     fn journal_probe_due_at_save(mut self) {
         if self.journal_probe_due == none {
-            self.journal_probe_due = some(u64.wrap(self.world.game_time))
+            let gen = match self.saving {
+                some(s) => s.bases(),
+                none => 0,
+            }
+            self.journal_probe_due = some((u64.wrap(self.world.game_time), gen))
             for d in self.all_levels() {
                 self.levels[d].mark_journal_light_target()
             }
@@ -10478,22 +10564,21 @@ impl Network {
     // restart's seal or the journal opened again drops what's waited for.
     fn prune_entity_logs(mut self) {
         let held = self.journal_prune_logs.take() else return
-        let (at, reply) = held
+        let (asked, gen, reply) = held
         var r = reply
         match r.next() {
             none => {
-                self.journal_prune_logs = some((at, r))
+                self.journal_prune_logs = some((asked, gen, r))
                 return
             },
             some(false) => return,
             some(true) => {},
         }
-        self.tell_entity_logs(at, true)
+        self.tell_entity_logs(LogTell.Prune(gen))
     }
 
-    // Each entity thread's log told to let go of its records of `at` and before, with `prune`, or
-    // else to write a repeat of one of them again (CAL-1945).
-    fn tell_entity_logs(mut self, at: u64, prune: bool) {
+    // Each entity thread's log told what `tell` says (CAL-1945, CAL-1976).
+    fn tell_entity_logs(mut self, tell: LogTell) {
         for d in 0..self.entities.len() {
             if self.entities[d] == none {
                 continue
@@ -10501,10 +10586,10 @@ impl Network {
             var es = self.take_entities(d)
             if let j = es.jobs.take() {
                 var jobs = j
-                if prune {
-                    jobs.prune(at)
-                } else {
-                    jobs.repeat_through(at)
+                match tell {
+                    LogTell.Prune(gen) => jobs.prune(gen),
+                    LogTell.Repeat(tick) => jobs.repeat_through(tick),
+                    LogTell.Base(gen) => jobs.base(gen),
                 }
                 es.jobs = some(jobs)
             }
@@ -10512,11 +10597,12 @@ impl Network {
         }
     }
 
-    /// The tick whose records the entity threads' logs wait to let go of till the saver says its
-    /// journal has, none where they wait for nothing: for tests (CAL-1945).
+    /// The tick of the full save whose base the entity threads' logs wait to let go of the records
+    /// taken before till the saver says its journal has, none where they wait for nothing: for
+    /// tests (CAL-1945, CAL-1976).
     pub fn journal_logs_waiting(self) -> u64? {
-        if let (at, _) = self.journal_prune_logs {
-            return some(at)
+        if let (asked, _, _) = self.journal_prune_logs {
+            return some(asked)
         }
         return none
     }
@@ -10527,7 +10613,7 @@ impl Network {
     /// last full save took their answers.
     pub fn journal_probes_left(mut self) -> (u64, usize)? {
         let held = self.journal_probes.take() else return none
-        let (at, probes) = held
+        let (at, gen, probes) = held
         var kept = List<Receiver<bool>>()
         var n = 0usize
         var all = probes
@@ -10546,7 +10632,7 @@ impl Network {
                 },
             }
         }
-        self.journal_probes = some((at, kept))
+        self.journal_probes = some((at, gen, kept))
         return some((at, n))
     }
 
@@ -10626,15 +10712,66 @@ impl Network {
     }
 
     fn maybe_trim_alloc(mut self) {
+        if self.sending.away() == 0 {
+            for d in 0..self.levels.len() {
+                if self.levels[d].kept() > 0 {
+                    var any_waiting = false
+                    for i in 0..self.connections.len() {
+                        if let c = self.connections[i] {
+                            if in_world(c) and c.player.dim == d and not c.player.sender.all_sent() {
+                                any_waiting = true
+                                break
+                            }
+                        }
+                    }
+                    if not any_waiting {
+                        self.levels[d].clear_packets()
+                    }
+                }
+            }
+        }
         if self.alloc_trim.step(self.link.replaying(), self.alloc_busy(), self.has_active_players()) {
+            var any_chunks = false
+            for d in 0..self.levels.len() {
+                if self.levels[d].chunk_count().0 > 0 {
+                    any_chunks = true
+                    break
+                }
+            }
+            if not any_chunks {
+                self.world.advancements = none
+                self.world.recipes = none
+                self.commands = none
+                self.living_facts = none
+                self.kept_living_facts = none
+                self.world.release_natural_idle()
+                for d in 0..self.levels.len() {
+                    self.levels[d].recipes = none
+                    self.levels[d].clear_env()
+                }
+            }
             unsafe { cx_alloc_idle() }
+            trim_system_malloc()
             self.alloc_trims += 1
+            self.post_trim_idle = 1
+        } else if self.post_trim_idle > 0 {
+            if self.link.replaying() or self.alloc_busy() or self.has_active_players() {
+                self.post_trim_idle = 0
+            } else {
+                self.post_trim_idle += 1
+                if self.post_trim_idle == 40 {
+                    unsafe { cx_alloc_idle() }
+                    trim_system_malloc()
+                    self.post_trim_idle = 0
+                }
+            }
         }
     }
 
     fn trim_alloc_now(mut self) {
         if self.alloc_trim.try_trim_now(self.link.replaying(), self.alloc_busy(), self.has_active_players()) {
             unsafe { cx_alloc_idle() }
+            trim_system_malloc()
             self.alloc_trims += 1
         }
     }
@@ -11056,7 +11193,7 @@ impl Network {
     /// (D446). A stop that came in the tick stops the server once it's done (D432).
     pub fn tick(mut self, now: u64) {
         self.plugin_between = self.plugins_pending()
-        if let d = mut self.driver {
+        if let d = mut self.driver.value {
             d.host.tick_time(now)
             d.host.new_tick()
             d.host.start_service_tick(i64(self.ticks) + 1, self.world.game_time, self.clock.unix_ms)
@@ -11319,7 +11456,7 @@ impl Network {
     fn settle_plugin_terrain(mut self) {
         let replaying = self.link.replaying()
         var live = List<u8>()
-        if let d = mut self.driver {
+        if let d = mut self.driver.value {
             if not d.host.records_terrain() { return }
             if not replaying { live = d.host.settle_terrain() }
         } else {
@@ -11330,7 +11467,7 @@ impl Network {
     }
 
     fn apply_plugin_terrain(mut self, settled: List<u8>) {
-        if let d = mut self.driver {
+        if let d = mut self.driver.value {
             if d.host.records_terrain() {
                 if let why = d.host.apply_terrain(settled, self.link.replaying()) { self.link.diverged(why) }
                 return
@@ -11564,7 +11701,7 @@ impl Network {
         let names = self.profiler.names_plugins(took)
         var tick = PluginTick()
         var id = String()
-        if let d = mut self.driver {
+        if let d = mut self.driver.value {
             tick = d.host.close_tick()
             if names and tick.top != NO_PLUGIN { id = d.host.id_at(tick.top) }
         }
@@ -11578,7 +11715,7 @@ impl Network {
 
     // What plugins took since the last tick closed (CAL-1733).
     fn plugins_pending(self) -> u64 {
-        return match self.driver {
+        return match self.driver.value {
             some(d) => d.host.pending_ns(),
             none => 0,
         }
@@ -11586,7 +11723,7 @@ impl Network {
 
     // Whether any plugin loaded, disabled or not (CAL-1733).
     fn has_plugins(self) -> bool {
-        return match self.driver {
+        return match self.driver.value {
             some(d) => not d.host.plugins.is_empty(),
             none => false,
         }
@@ -12761,9 +12898,14 @@ impl Network {
         // What a block set tells the blocks around reads, once natural spawning's block facts
         // are made (D326), given before the time moves on, so the spawn's chunks, which came to
         // tick at the server's start, are post-processed at the game time vanilla does it (D329).
-        self.give_env(d)
+        if self.levels[d].chunk_count().0 > 0 or self.has_active_players() {
+            self.give_env(d)
+        }
         // The recipes a removed furnace's experience reads, as they are since any reload
         // (CAL-197).
+        if self.world.recipes == none and not self.choosing_spawn and self.levels[d].chunk_count().0 > 0 {
+            self.ensure_recipes()
+        }
         self.levels[d].recipes = self.world.recipes.copy()
         if runs {
             self.world.dims[d].border.tick()
@@ -18445,8 +18587,8 @@ impl Network {
         for _ in 0..n {
             list.push(MobSettings { lists: settings.lists.copy(), costs: settings.costs.copy() })
         }
-        self.world.mobs[d].by_biome = list.copy()
-        self.world.mobs[d].fixed = list
+        self.world.mobs[d].by_biome = list
+        self.world.mobs[d].fixed = List<MobSettings>()
         self.world.mobs[d].timed = List<Tag>()
         self.world.mobs[d].settle_costs()
     }
@@ -19157,25 +19299,25 @@ impl Network {
             while self.tick_attr_masks.len() <= d {
                 self.tick_attr_masks.push(List<(usize, u32)>())
             }
-            if self.tick_attr_masks[d].is_empty() and not self.world.mobs[d].attributes.is_empty() {
+            if self.tick_attr_masks[d].is_empty() and not self.world.mobs[d].attributes.value.is_empty() {
                 var built = List<(usize, u32)>()
-                for b in 0..self.world.mobs[d].attributes.len() {
+                for b in 0..self.world.mobs[d].attributes.value.len() {
                     var mask = 0u32
-                    if self.world.dims[d].environment.sets(evaporating, self.world.mobs[d].attributes[b]) { mask |= 1u32 }
-                    if self.world.dims[d].environment.sets(at, self.world.mobs[d].attributes[b]) { mask |= 2u32 }
-                    if self.world.dims[d].environment.sets(piglin, self.world.mobs[d].attributes[b]) { mask |= 4u32 }
-                    if self.world.dims[d].environment.sets(zombifying, self.world.mobs[d].attributes[b]) { mask |= 8u32 }
-                    if self.world.dims[d].environment.sets(melting, self.world.mobs[d].attributes[b]) { mask |= 16u32 }
-                    if self.world.dims[d].environment.sets(staying, self.world.mobs[d].attributes[b]) { mask |= 32u32 }
-                    if self.world.dims[d].environment.sets(creaking_at, self.world.mobs[d].attributes[b]) { mask |= 64u32 }
-                    if self.world.dims[d].environment.sets(hatching, self.world.mobs[d].attributes[b]) { mask |= 128u32 }
-                    if self.world.dims[d].environment.sets(gifting, self.world.mobs[d].attributes[b]) { mask |= 256u32 }
-                    if self.world.dims[d].environment.sets(c_alpha, self.world.mobs[d].attributes[b]) or self.world.dims[d].environment.sets(c_height, self.world.mobs[d].attributes[b]) { mask |= 512u32 }
-                    if self.world.dims[d].environment.sets(sun, self.world.mobs[d].attributes[b]) { mask |= 1024u32 }
-                    if self.world.dims[d].environment.sets(v_act, self.world.mobs[d].attributes[b]) or self.world.dims[d].environment.sets(bv_act, self.world.mobs[d].attributes[b]) { mask |= 2048u32 }
-                    if self.world.dims[d].environment.sets(surface_slime_spawn_chance(), self.world.mobs[d].attributes[b]) { mask |= 4096u32 }
-                    if self.world.dims[d].environment.sets(moon_phase(), self.world.mobs[d].attributes[b]) { mask |= 8192u32 }
-                    if self.world.dims[d].environment.sets(eyeblossom_at, self.world.mobs[d].attributes[b]) { mask |= 16384u32 }
+                    if self.world.dims[d].environment.sets(evaporating, self.world.mobs[d].attributes.value[b]) { mask |= 1u32 }
+                    if self.world.dims[d].environment.sets(at, self.world.mobs[d].attributes.value[b]) { mask |= 2u32 }
+                    if self.world.dims[d].environment.sets(piglin, self.world.mobs[d].attributes.value[b]) { mask |= 4u32 }
+                    if self.world.dims[d].environment.sets(zombifying, self.world.mobs[d].attributes.value[b]) { mask |= 8u32 }
+                    if self.world.dims[d].environment.sets(melting, self.world.mobs[d].attributes.value[b]) { mask |= 16u32 }
+                    if self.world.dims[d].environment.sets(staying, self.world.mobs[d].attributes.value[b]) { mask |= 32u32 }
+                    if self.world.dims[d].environment.sets(creaking_at, self.world.mobs[d].attributes.value[b]) { mask |= 64u32 }
+                    if self.world.dims[d].environment.sets(hatching, self.world.mobs[d].attributes.value[b]) { mask |= 128u32 }
+                    if self.world.dims[d].environment.sets(gifting, self.world.mobs[d].attributes.value[b]) { mask |= 256u32 }
+                    if self.world.dims[d].environment.sets(c_alpha, self.world.mobs[d].attributes.value[b]) or self.world.dims[d].environment.sets(c_height, self.world.mobs[d].attributes.value[b]) { mask |= 512u32 }
+                    if self.world.dims[d].environment.sets(sun, self.world.mobs[d].attributes.value[b]) { mask |= 1024u32 }
+                    if self.world.dims[d].environment.sets(v_act, self.world.mobs[d].attributes.value[b]) or self.world.dims[d].environment.sets(bv_act, self.world.mobs[d].attributes.value[b]) { mask |= 2048u32 }
+                    if self.world.dims[d].environment.sets(surface_slime_spawn_chance(), self.world.mobs[d].attributes.value[b]) { mask |= 4096u32 }
+                    if self.world.dims[d].environment.sets(moon_phase(), self.world.mobs[d].attributes.value[b]) { mask |= 8192u32 }
+                    if self.world.dims[d].environment.sets(eyeblossom_at, self.world.mobs[d].attributes.value[b]) { mask |= 16384u32 }
                     if mask != 0u32 {
                         built.push((b, mask))
                     }
@@ -19187,52 +19329,52 @@ impl Network {
                 self.tick_attr_masks[d] = built
             }
             for (b, mask) in self.tick_attr_masks[d] {
-                if mask == 0u32 or b >= self.world.mobs[d].attributes.len() {
+                if mask == 0u32 or b >= self.world.mobs[d].attributes.value.len() {
                     continue
                 }
                 let bi = i32.wrap(b)
                 if (mask & 1u32) != 0u32 {
-                    evaporates_biomes.push((bi, self.world.dims[d].environment.value_at(evaporating, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).flag))
+                    evaporates_biomes.push((bi, self.world.dims[d].environment.value_at(evaporating, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).flag))
                 }
                 if (mask & 2u32) != 0u32 {
-                    burnout_biomes.push((bi, self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).flag))
+                    burnout_biomes.push((bi, self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).flag))
                 }
                 if (mask & 4u32) != 0u32 {
-                    piglin_biomes.push((bi, self.world.dims[d].environment.value_at(piglin, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).flag))
+                    piglin_biomes.push((bi, self.world.dims[d].environment.value_at(piglin, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).flag))
                 }
                 if (mask & 8u32) != 0u32 {
-                    zombify_biomes.push((bi, self.world.dims[d].environment.value_at(zombifying, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).flag))
+                    zombify_biomes.push((bi, self.world.dims[d].environment.value_at(zombifying, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).flag))
                 }
                 if (mask & 16u32) != 0u32 {
-                    melts_biomes.push((bi, self.world.dims[d].environment.value_at(melting, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).flag))
+                    melts_biomes.push((bi, self.world.dims[d].environment.value_at(melting, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).flag))
                 }
                 if (mask & 32u32) != 0u32 {
-                    bees_biomes.push((bi, self.world.dims[d].environment.value_at(staying, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).flag))
+                    bees_biomes.push((bi, self.world.dims[d].environment.value_at(staying, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).flag))
                 }
                 if (mask & 64u32) != 0u32 {
-                    creaking_biomes.push((bi, self.world.dims[d].environment.value_at(creaking_at, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).flag))
+                    creaking_biomes.push((bi, self.world.dims[d].environment.value_at(creaking_at, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).flag))
                 }
                 if (mask & 128u32) != 0u32 {
-                    hatch_biomes.push((bi, self.world.dims[d].environment.value_at(hatching, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number))
+                    hatch_biomes.push((bi, self.world.dims[d].environment.value_at(hatching, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number))
                 }
                 if (mask & 256u32) != 0u32 {
-                    gift_biomes.push((bi, self.world.dims[d].environment.value_at(gifting, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number))
+                    gift_biomes.push((bi, self.world.dims[d].environment.value_at(gifting, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number))
                 }
                 if (mask & 512u32) != 0u32 {
-                    let alpha = self.world.dims[d].environment.value_at(c_alpha, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
-                    let height = self.world.dims[d].environment.value_at(c_height, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
+                    let alpha = self.world.dims[d].environment.value_at(c_alpha, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number
+                    let height = self.world.dims[d].environment.value_at(c_height, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number
                     cloud_biomes.push((bi, alpha, height))
                 }
                 if (mask & 1024u32) != 0u32 {
-                    sun_biomes.push((bi, self.world.dims[d].environment.value_at(sun, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number))
+                    sun_biomes.push((bi, self.world.dims[d].environment.value_at(sun, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number))
                 }
                 if (mask & 2048u32) != 0u32 {
-                    let adult = self.world.dims[d].environment.value_at(v_act, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
-                    let baby = self.world.dims[d].environment.value_at(bv_act, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
+                    let adult = self.world.dims[d].environment.value_at(v_act, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number
+                    let baby = self.world.dims[d].environment.value_at(bv_act, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number
                     villager_biomes.push((bi, i32.saturate(f64(adult)), i32.saturate(f64(baby))))
                 }
                 if (mask & 16384u32) != 0u32 {
-                    eyeblossom_biomes.push((bi, i32.saturate(self.world.dims[d].environment.value_at(eyeblossom_at, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number)))
+                    eyeblossom_biomes.push((bi, i32.saturate(self.world.dims[d].environment.value_at(eyeblossom_at, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number)))
                 }
             }
         }
@@ -19357,19 +19499,19 @@ impl Network {
             let at = surface_slime_spawn_chance()
             let rain = self.world.dims[d].weather.rain_level()
             let thunder = self.world.dims[d].weather.thunder_level()
-            let nb = self.world.mobs[d].attributes.len()
+            let nb = self.world.mobs[d].attributes.value.len()
             let base = self.world.dims[d].environment.number(at, self.world.clocks, rain, thunder)
             chances = [base; nb]
             if d < self.tick_attr_masks.len() and not self.tick_attr_masks[d].is_empty() {
                 for (b, mask) in self.tick_attr_masks[d] {
                     if (mask & 4096u32) != 0u32 and b < nb {
-                        chances[b] = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
+                        chances[b] = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number
                     }
                 }
             } else {
                 for b in 0..nb {
-                    if self.world.dims[d].environment.sets(at, self.world.mobs[d].attributes[b]) {
-                        chances[b] = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
+                    if self.world.dims[d].environment.sets(at, self.world.mobs[d].attributes.value[b]) {
+                        chances[b] = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number
                     }
                 }
             }
@@ -19430,16 +19572,16 @@ impl Network {
         let thunder = self.world.dims[d].weather.thunder_level()
         if d < self.tick_attr_masks.len() and not self.tick_attr_masks[d].is_empty() {
             for (b, mask) in self.tick_attr_masks[d] {
-                if (mask & 8192u32) != 0u32 and b < self.world.mobs[d].attributes.len() {
-                    let phase = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
+                if (mask & 8192u32) != 0u32 and b < self.world.mobs[d].attributes.value.len() {
+                    let phase = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number
                     moon.biomes.push((i32.wrap(b), moon_brightness(i32.saturate(f64(phase)))))
                 }
             }
             return moon
         }
-        for b in 0..self.world.mobs[d].attributes.len() {
-            if self.world.dims[d].environment.sets(at, self.world.mobs[d].attributes[b]) {
-                let phase = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes[b], self.world.clocks, rain, thunder).number
+        for b in 0..self.world.mobs[d].attributes.value.len() {
+            if self.world.dims[d].environment.sets(at, self.world.mobs[d].attributes.value[b]) {
+                let phase = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number
                 moon.biomes.push((i32.wrap(b), moon_brightness(i32.saturate(f64(phase)))))
             }
         }
@@ -20488,13 +20630,13 @@ impl Network {
                     // Installation precedes usercache.json and the first clock reading.
                     // Until gameplay starts, expire profiles at each handshake's time.
                     if not self.net_tick_started {
-                        if let d = mut self.driver {
+                        if let d = mut self.driver.value {
                             d.host.bindings.net_profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
                         }
                     }
                     con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
                     self.plugins_client(plugin_client(con, 0))
-                    let changed = self.net_hooks.handshake_with(mut self.driver, mut con.hooks, intention)
+                    let changed = self.net_hooks.handshake_with(mut self.driver.value, mut con.hooks, intention)
                     self.plugins_client(0)
                     return self.intention(mut con, changed, now)
                 }
@@ -20647,7 +20789,7 @@ impl Network {
         // A connection a restart handed over starts in play, past where the handle is set.
         con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
         self.plugins_client(plugin_client(con, state))
-        let kept = self.net_hooks.intercept_with(mut self.driver, mut con.hooks, state, u32.wrap(id), data)
+        let kept = self.net_hooks.intercept_with(mut self.driver.value, mut con.hooks, state, u32.wrap(id), data)
         self.plugins_client(0)
         self.flush_hooks(mut con)
         let body = kept else {
@@ -20774,7 +20916,7 @@ impl Network {
         }
         let handle = connection_handle(con.conn.slot(), con.accepted).raw
         var outcome = EventOutcome { cancelled: cancelled }
-        if let d = mut self.driver {
+        if let d = mut self.driver.value {
             // As at a handshake: until gameplay starts, profiles expire at the event's time.
             if not self.net_tick_started {
                 d.host.bindings.net_profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
@@ -20904,12 +21046,12 @@ impl Network {
         fields.insert(String("transferred"), Tag.Byte(if con.transferred { 1i8 } else { 0i8 }))
         fields.insert(String("reason"), given.to_nbt())
         // They aren't online yet, but their handle gives their name and UUID meanwhile.
-        if let d = mut self.driver {
+        if let d = mut self.driver.value {
             let uuid = PluginUuid { most: u64.wrap(profile.id.most), least: u64.wrap(profile.id.least) }
             d.host.bindings.net_subject = some(NetSubject { player: player, name: profile.name.copy(), uuid: uuid })
         }
         let outcome = self.net_event(mut con, PROTOCOL_STATE_LOGIN, EVENT_PLAYER_LOGIN, fields, told != none)
-        if let d = mut self.driver { d.host.bindings.net_subject = none }
+        if let d = mut self.driver.value { d.host.bindings.net_subject = none }
         if outcome.skipped { return self.player_login_later(mut con) }
         if not outcome.cancelled { return LoginTurn.Go }
         var reason = given
@@ -20941,13 +21083,13 @@ impl Network {
         fields.insert(String("player"), Tag.Long(i64.wrap(player)))
         // They aren't online yet, but their handle gives their name and UUID meanwhile.
         if let profile = con.profile {
-            if let d = mut self.driver {
+            if let d = mut self.driver.value {
                 let uuid = PluginUuid { most: u64.wrap(profile.id.most), least: u64.wrap(profile.id.least) }
                 d.host.bindings.net_subject = some(NetSubject { player: player, name: profile.name.copy(), uuid: uuid })
             }
         }
         _ = self.net_event(mut con, PROTOCOL_STATE_CONFIGURATION, EVENT_CONFIGURATION_START, fields)
-        if let d = mut self.driver { d.host.bindings.net_subject = none }
+        if let d = mut self.driver.value { d.host.bindings.net_subject = none }
     }
 
     // A login packet, as `ServerLoginPacketListenerImpl`'s handlers. False when it's to close.
@@ -21446,7 +21588,7 @@ impl Network {
             Task.Plugins => {
                 let now_ms = millis(self.handed_at)
                 self.plugins_client(plugin_client(con, PROTOCOL_STATE_CONFIGURATION))
-                let step = self.net_hooks.next_task_with(mut self.driver, mut con.hooks, now_ms)
+                let step = self.net_hooks.next_task_with(mut self.driver.value, mut con.hooks, now_ms)
                 self.plugins_client(0)
                 self.expire_network_changes()
                 self.plugin_step(mut con, step)
@@ -21491,7 +21633,7 @@ impl Network {
         }
         if is(con.task, Task.Plugins) {
             if let started = con.hooks.task_started_at {
-                if con.hooks.owner_disabled(self.net_hooks, self.driver) or millis(now) - started >= PLUGIN_TASK_TIMEOUT_MS {
+                if con.hooks.owner_disabled(self.net_hooks, self.driver.value) or millis(now) - started >= PLUGIN_TASK_TIMEOUT_MS {
                     con.hooks.task_started_at = none
                     self.disconnect(mut con, Component.translatable("multiplayer.disconnect.incompatible", [Component.literal(game_version())]))
                     self.close(mut con)
@@ -21924,13 +22066,13 @@ impl Network {
     // Fence queued work as well as running callbacks before revocation. A
     // worker falling back after revocation could park permanent vanilla data.
     fn stop_plugins(mut self, handoff: bool) {
-        if self.driver == none { return }
+        if self.driver.value == none { return }
         var fences = List<Receiver<bool>>()
         for level in mut self.levels {
             if let fence = level.pause_terrain(true) { fences.push(fence) }
         }
         for fence in mut fences { _ = fence.wait() }
-        if let driver = mut self.driver {
+        if let driver = mut self.driver.value {
             if handoff { driver.host.prepare_unload() } else { driver.host.shutdown() }
         }
     }
@@ -21938,7 +22080,7 @@ impl Network {
     /// Has a WASM plugin loaded from now on open Wasmtime from `library`, if none has opened it
     /// yet (CAL-1915).
     pub fn keep_wasmtime(mut self, library: String) {
-        if let driver = mut self.driver {
+        if let driver = mut self.driver.value {
             driver.host.keep_wasmtime(library)
         }
     }
@@ -21951,7 +22093,7 @@ impl Network {
             self.command_version = 0
             self.commands = none
         }
-        if self.driver != none { self.clear_plugin_players() }
+        if self.driver.value != none { self.clear_plugin_players() }
         self.set_net_hooks(host.bindings.net_hooks())
         // What the clock decides of routed service calls (CAL-1760) and of plugins' calls
         // (CAL-1737) is recorded, and a replay forces it: a host replacing another carries on
@@ -21959,7 +22101,7 @@ impl Network {
         var next = host
         // Its plugins' loads ran before any tick, so they're no tick's (CAL-1733).
         next.forget_tick()
-        if let old = mut self.driver {
+        if let old = mut self.driver.value {
             if self.link.recording() {
                 self.link.keep_routes(old.host.take_routes())
                 self.link.keep_clocks(old.host.take_clocks())
@@ -21975,7 +22117,7 @@ impl Network {
                 if not next.replay_clocks(clocks) { self.link.clocks_damaged() }
             }
         }
-        self.driver = some(Driver { host: next })
+        self.driver.value = some(Driver { host: next })
         self.plugin_hosts += 1
         // A handshake can run before the first gameplay tick, even on reload.
         if self.net_callbacks() {
@@ -21983,7 +22125,7 @@ impl Network {
             let slots = self.by_joining()
             let (online, _) = self.player_directory(slots, false, mut joined)
             let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
-            if let d = mut self.driver {
+            if let d = mut self.driver.value {
                 d.host.bindings.net_players = some(online)
                 d.host.bindings.net_profiles = some(profiles)
             }
@@ -21998,9 +22140,9 @@ impl Network {
             }
         }
         let seed = self.world.seed
-        if let d = mut self.driver { d.host.reseed_services(seed) }
+        if let d = mut self.driver.value { d.host.reseed_services(seed) }
         // Any callback can make or read a stack, a player in it or not, a terrain worker's too.
-        if not self.driver!.host.plugins.is_empty() { self.bind_plugin_items() }
+        if not self.driver.value!.host.plugins.is_empty() { self.bind_plugin_items() }
         if self.has_plugin_services() {
             let view = self.plugin_snapshot()
             self.publish_plugin_services(view)
@@ -22014,7 +22156,7 @@ impl Network {
     }
 
     fn sync_command_registry(mut self) {
-        let version = if let d = self.driver { d.host.command_versions().0 } else { 0 }
+        let version = if let d = self.driver.value { d.host.command_versions().0 } else { 0 }
         if version == self.command_version { return }
         self.command_version = version
         self.commands = none
@@ -22022,14 +22164,14 @@ impl Network {
         self.permission_restore = self.connections.len()
         self.plugin_commands = none
         if version != 0 {
-            let registry = self.driver!.host.registered_commands()!
+            let registry = self.driver.value!.host.registered_commands()!
             self.plugin_commands = some(registry.merge(full_tree_for(self.world_features())))
         }
     }
 
     fn refresh_command_trees(mut self) {
         self.sync_command_registry()
-        let provider = if let d = self.driver { d.host.bindings.permissions != none } else { false }
+        let provider = if let d = self.driver.value { d.host.bindings.permissions != none } else { false }
         let active = provider or self.plugin_commands != none
         if not active and self.permission_paths != none {
             self.permission_restore = self.connections.len()
@@ -22048,7 +22190,7 @@ impl Network {
                 self.permission_restore -= 1
                 self.permission_restore
             } else {
-                if let d = self.driver {
+                if let d = self.driver.value {
                     if provider and not d.host.permission_budget(true) { break }
                 }
                 let next = self.permission_cursor % count
@@ -22065,18 +22207,18 @@ impl Network {
     fn send_commands(mut self, con: mut Connection, force: bool = true, attempt: String? = none, suggesting: bool = false) {
         if self.permission_cleanup_pending and attempt != none { self.expire_provider_changes(mut con) }
         self.sync_command_registry()
-        let provider = if let d = self.driver { d.host.bindings.permissions != none } else { false }
+        let provider = if let d = self.driver.value { d.host.bindings.permissions != none } else { false }
         let level = con.player.level
         if not provider {
             if self.plugin_commands != none {
                 let player = plugin_player(con)
                 if con.command_sync == none { con.command_sync = some(Resync.new()) }
-                let (commands, permissions) = self.driver!.host.command_versions()
+                let (commands, permissions) = self.driver.value!.host.command_versions()
                 if let sync = mut con.command_sync {
                     if not sync.due(player, commands, permissions, level) and not force and con.command_access == none { return }
                 }
                 con.command_access = none
-                con.command_grants = Decisions { ready: true, level: level }.grants(self.driver!.host, self.plugin_commands!.permissions())
+                con.command_grants = Decisions { ready: true, level: level }.grants(self.driver.value!.host, self.plugin_commands!.permissions())
                 let packet = self.plugin_commands!.packet_for(level, con.command_grants)
                 self.send(mut con, packet, State.Play)
             } else if force or con.command_access != none or con.command_sync != none {
@@ -22103,7 +22245,7 @@ impl Network {
         let loc = PluginLocation { world: world.raw, x: con.player.x, y: con.player.y, z: con.player.z, yaw: con.player.y_rot, pitch: con.player.x_rot }
         let subject = PermissionSubject { player: player, mode: u32.wrap(con.player.mode.id()), uuid: uuid, location: loc, dimension: self.world.dims[dim].id.to_string() }
         var projection: Decisions? = none
-        if let d = mut self.driver {
+        if let d = mut self.driver.value {
             let version = d.host.bindings.permission_version
             let stale = if let a = con.command_access { a.commands != self.command_version or a.version != version or a.level != level or a.subject.location.world != world.raw } else { true }
             if stale {
@@ -22126,7 +22268,7 @@ impl Network {
         }
         // The provider can disable itself during a check while this connection
         // is out of its slot. Restore its grants before running the command.
-        if self.driver!.host.bindings.permissions == none {
+        if self.driver.value!.host.bindings.permissions == none {
             self.expire_provider_changes(mut con)
             if con.command_access != none { self.send_commands(mut con) }
             return
@@ -22134,7 +22276,7 @@ impl Network {
         let access = projection else return
         var t = if let merged = self.plugin_commands { merged.tree.copy() } else { full_tree_for(features) }
         if let merged = self.plugin_commands {
-            merged.project(mut t, access.grants(self.driver!.host, merged.permissions()))
+            merged.project(mut t, access.grants(self.driver.value!.host, merged.permissions()))
         }
         access.apply(mut t)
         let packet = encode_play(command_packet(t, level))
@@ -22206,7 +22348,7 @@ impl Network {
         let net = phase == PluginPhase.Packet and self.net_callbacks()
         let services = self.has_plugin_services()
         var regional = false
-        let joins = if let driver = self.driver {
+        let joins = if let driver = self.driver.value {
             let listens = (phase == PluginPhase.Packet or phase == PluginPhase.Join) and (driver.host.listens(EVENT_PLAYER_JOIN) or driver.host.listens(EVENT_HOT_RESTART_ADOPT))
             regional = (phase == PluginPhase.Packet and driver.host.regional_mail()) or (phase == PluginPhase.World and driver.host.world_callbacks())
             listens
@@ -22217,12 +22359,12 @@ impl Network {
         var completed = List<PluginCompletion>()
         if services and phase == PluginPhase.Packet {
             self.keep_routes()
-            if let d = mut self.driver { completed = d.host.cut_io(mut self.link) }
+            if let d = mut self.driver.value { completed = d.host.cut_io(mut self.link) }
             for c in completed {
                 if c.player != none { regional = true }
             }
         }
-        let tick_start = phase == PluginPhase.Packet and self.driver!.host.listens(EVENT_TICK_START)
+        let tick_start = phase == PluginPhase.Packet and self.driver.value!.host.listens(EVENT_TICK_START)
         if completed.is_empty() and not net and not joins and not regional and not tick_start and not (phase == PluginPhase.Global and services) { return }
         let slots = self.by_joining()
         var joined = List<usize>()
@@ -22232,7 +22374,7 @@ impl Network {
         var pending = List<(usize, PlayerChange)>()
         var said = List<(u64, Component)>()
         let worlds = if services { view.worlds.copy() } else { self.plugin_worlds() }
-        if let d = mut self.driver {
+        if let d = mut self.driver.value {
             d.host.bindings.worlds = some(Shared(worlds))
             d.host.bindings.owners = snapshot
             if net {
@@ -22271,7 +22413,7 @@ impl Network {
     }
 
     fn invoke_command(mut self, call: PluginCall, suggesting: bool) -> CommandResult? {
-        let owner = self.driver!.host.find(call.plugin) else return none
+        let owner = self.driver.value!.host.find(call.plugin) else return none
         if not self.plugin_enabled(owner) { return none }
         let view = self.plugin_snapshot()
         self.publish_plugin_services(view)
@@ -22299,7 +22441,7 @@ impl Network {
         }
         var result: CommandResult? = none
         var pending = List<(usize, PlayerChange)>()
-        if let d = mut self.driver {
+        if let d = mut self.driver.value {
             d.host.bindings.worlds = some(Shared(view.worlds.copy()))
             d.host.bindings.owners = snapshot
             d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
@@ -22342,7 +22484,7 @@ impl Network {
     // claim, it only clears what an earlier tick claimed.
     fn set_mob_claims(mut self) {
         var claimed = List<(i32, MobClaims)>()
-        if let driver = self.driver {
+        if let driver = self.driver.value {
             if driver.host.has_mob_ai() {
                 for (target, chain, replaced) in driver.host.mob_ai_chains() {
                     let s = species_named(target) else continue
@@ -22368,9 +22510,9 @@ impl Network {
     // to its end, answered as a disabled plugin's calls are. A new host's plugins may stand where
     // another's did, so every goal the old one's added is taken out first.
     fn set_goal_edits(mut self) {
-        let version = if let driver = self.driver { driver.host.goal_version } else { 0u64 }
+        let version = if let driver = self.driver.value { driver.host.goal_version } else { 0u64 }
         if version == self.goal_version and self.plugin_hosts == self.goal_host { return }
-        let table = if let driver = self.driver { driver.host.goal_table() } else { GoalTable() }
+        let table = if let driver = self.driver.value { driver.host.goal_table() } else { GoalTable() }
         var species = Set<i32>()
         for (s, _) in self.goal_table.goals { species.insert(s) }
         for (s, _) in self.goal_table.targets { species.insert(s) }
@@ -22409,7 +22551,7 @@ impl Network {
     // plugins add goals to is among them, made after its `sense` calls, before anything in it
     // moves: what its `mob_ai` calls read where it has those, else read as they read it.
     fn frame_goals(mut self, d: usize) {
-        if not self.goal_adds or self.driver == none { return }
+        if not self.goal_adds or self.driver.value == none { return }
         if d >= self.entities.len() or self.entities[d] == none { return }
         if not self.entities[d]!.list.any_asks_plugins() { return }
         let followers = self.goal_followers(d)
@@ -22478,7 +22620,7 @@ impl Network {
         var found: GoalFrame? = none
         if let frame = self.goal_frames.find(d) { found = some(frame.copy()) }
         let kept = found.take() else return
-        let driver = self.driver.take() else return
+        let driver = self.driver.value.take() else return
         let forced = self.link.mob_ai_clocks()
         self.goal_turn.push(GoalTurn { driver: driver, d: d, frame: kept, forced: forced })
         let at = unsafe { u64(self.goal_turn.as_ptr().addr()) }
@@ -22493,7 +22635,7 @@ impl Network {
         let turn = self.goal_turn.pop() else return
         self.levels[turn.d].plugin_goals = none
         self.link.keep_mob_ai_clocks(turn.clocks)
-        self.driver = some(turn.driver)
+        self.driver.value = some(turn.driver)
     }
 
     // Finds ahead the searches the mobs of the level `d` will likely ask for in their turns this
@@ -22596,7 +22738,7 @@ impl Network {
         if d >= self.entities.len() or self.entities[d] == none { return }
         if self.entities[d]!.list.mob_claims.is_empty() { return }
         var chains = List<(String, List<(usize, AbiHandle)>, bool)>()
-        if let driver = self.driver {
+        if let driver = self.driver.value {
             if driver.host.has_mob_ai() { chains = driver.host.mob_ai_chains() }
         }
         var species = Map<i32, List<(usize, u64)>>()
@@ -22650,7 +22792,7 @@ impl Network {
         let seed = u64.wrap(self.world.seed)
         let time = self.world.game_time
         let lent = LentLevel.of(self.levels, d)
-        if let dr = mut self.driver {
+        if let dr = mut self.driver.value {
             bind_mob_ai(mut dr.host, frame, AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw)
             dr.host.bindings.blocks = some(lent)
             for k in 0..sensing.len() {
@@ -22716,7 +22858,7 @@ impl Network {
                     let time = self.world.game_time
                     var clock = Clocked()
                     let lent = LentLevel.of(self.levels, d)
-                    if let dr = mut self.driver {
+                    if let dr = mut self.driver.value {
                         bind_mob_ai(mut dr.host, frame, AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw)
                         dr.host.bindings.blocks = some(lent)
                         dr.host.bindings.region = if let o = frame.owners { o.value.of(d, cx, cz) } else { GLOBAL }
@@ -22891,7 +23033,7 @@ impl Network {
                 let first = parsed.nodes[0]
                 let root = from_units(units_of(input), first.start, first.end)
                 self.refresh_commands(slot, some(root))
-                if self.command_version != version or self.driver!.host.command_versions().0 != version { return none }
+                if self.command_version != version or self.driver.value!.host.command_versions().0 != version { return none }
                 let c = self.connections[slot] else return none
                 if self.plugin_slot(plugin_player(c)) != some(slot) { return none }
                 CommandSender.Player(plugin_player(c), c.command_grants.copy())
@@ -23010,20 +23152,20 @@ impl Network {
     // that's one test of a bit; the host is asked only where one did, as it may be disabled now.
     fn plugins_listen(self, event: u32) -> bool {
         if not self.hooks.has(event) { return false }
-        let d = self.driver else return false
+        let d = self.driver.value else return false
         return d.host.listens(event)
     }
 
     // Says whose packet the plugins' net calls that follow are for, `plugin_client`'s, which they
     // run on the budget for clients for; 0 for the server's own (CAL-2019).
     fn plugins_client(mut self, client: u64) {
-        if let d = mut self.driver { d.host.client = client }
+        if let d = mut self.driver.value { d.host.client = client }
     }
 
     // Whether what's left of what `con` sent waits for the next tick, as the host defers its
     // client's packets: with no plugin, one test.
     fn deferred(self, con: Connection) -> bool {
-        let d = self.driver else return false
+        let d = self.driver.value else return false
         if d.host.waiting_clients.is_empty() { return false }
         let state = if con.phase == Phase.Play { PROTOCOL_STATE_PLAY } else if con.phase == Phase.Configuration { PROTOCOL_STATE_CONFIGURATION } else { PROTOCOL_STATE_LOGIN }
         return d.host.defers(plugin_client(con, state))
@@ -23077,7 +23219,7 @@ impl Network {
         var said = message
         var pending = List<(usize, PlayerChange)>()
         var changed = false
-        if let d = mut self.driver {
+        if let d = mut self.driver.value {
             d.host.bindings.worlds = some(Shared(worlds))
             d.host.bindings.owners = snapshot
             d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
@@ -23100,7 +23242,7 @@ impl Network {
             d.host.player_changes.clear()
         }
         if event == EVENT_PLAYER_QUIT {
-            if let d = mut self.driver {
+            if let d = mut self.driver.value {
                 let writes = d.host.finish_quit(view, id, leaving)
                 changed = writes or not pending.is_empty() or not d.host.inventory_changes.is_empty()
             }
@@ -23133,7 +23275,7 @@ impl Network {
         self.bind_player_inventories(directory.value)
         var outcome = EventOutcome()
         var pending = List<(usize, PlayerChange)>()
-        if let d = mut self.driver {
+        if let d = mut self.driver.value {
             for p in directory.value {
                 if p.info.player != raw { continue }
                 d.host.bindings.worlds = some(worlds.copy())
@@ -23200,7 +23342,7 @@ impl Network {
         let worlds = Shared(self.plugin_worlds())
         self.bind_player_inventories(directory.value)
         var outcome = EventOutcome()
-        if let d = mut self.driver {
+        if let d = mut self.driver.value {
             for p in directory.value {
                 if p.info.player != plugin_player(con) { continue }
                 var fields = JavaHashMap<String, Tag>()
@@ -23241,22 +23383,22 @@ impl Network {
             let c = self.connections[slot] else continue
             inventories.push(plugin_items(p.info.player, c.player.inventory, c.player.selected))
         }
-        if let d = mut self.driver { d.host.bindings.inventories = some(Shared(inventories)) }
+        if let d = mut self.driver.value { d.host.bindings.inventories = some(Shared(inventories)) }
     }
 
     // The item codecs plugins check stacks with, once the world has its registries.
     fn bind_plugin_items(mut self) {
-        let missing = if let d = self.driver { d.host.bindings.items == none } else { false }
+        let missing = if let d = self.driver.value { d.host.bindings.items == none } else { false }
         if not missing or not self.items_ready() { return }
         let codecs = self.items.copy() else return
-        if let d = mut self.driver { d.host.bindings.items = some(Shared(codecs)) }
+        if let d = mut self.driver.value { d.host.bindings.items = some(Shared(codecs)) }
     }
 
     // Later callbacks already observed these writes, even if the plugin has since
     // faulted. Commit only to the original session, then sync each live menu once.
     fn apply_inventory_changes(mut self, leaving: u64? = none) {
         var pending = List<InventoryChange>()
-        if let d = mut self.driver {
+        if let d = mut self.driver.value {
             pending = d.host.inventory_changes.copy()
             d.host.inventory_changes.clear()
         }
@@ -23300,7 +23442,7 @@ impl Network {
     fn plugin_snapshot(self) -> PluginSnapshot {
         var players = List<(u64, Uuid, i32)>()
         var configuring = List<u64>()
-        if self.driver != none and self.driver!.host.awaiting_carried_players() {
+        if self.driver.value != none and self.driver.value!.host.awaiting_carried_players() {
             for c in self.connections {
                 let con = c else continue
                 if con.rejoin.carried and not con.closing and not con.gone and (con.carried.reconfiguring or con.phase == Phase.Configuration) {
@@ -23325,7 +23467,7 @@ impl Network {
     }
 
     fn has_plugin_services(self) -> bool {
-        let d = self.driver else return false
+        let d = self.driver.value else return false
         return d.host.has_services()
     }
 
@@ -23338,7 +23480,7 @@ impl Network {
                 if (quits or not c.player.join_sent) and pending_quit(c) { quitting.push((player_id(c), plugin_player(c))) }
             }
         }
-        if let d = mut self.driver {
+        if let d = mut self.driver.value {
             d.host.service_clock(self.world.game_time, self.clock.unix_ms)
             d.host.publish_services(world, mut self.link, quitting)
         }
@@ -23352,14 +23494,14 @@ impl Network {
         // A version made ready after a stop or restart was asked for isn't put in place.
         let stopping = self.stop_due or self.halted or self.restart_in_progress()
         if stopping {
-            if let d = mut self.driver {
+            if let d = mut self.driver.value {
                 if d.host.reloading() { d.host.refuse_reloads() }
             }
             return
         }
-        let swapped = if let d = mut self.driver { d.host.reloading() and d.host.finish_reloads() } else { false }
+        let swapped = if let d = mut self.driver.value { d.host.reloading() and d.host.finish_reloads() } else { false }
         if not swapped { return }
-        self.hooks = self.driver!.host.hooks
+        self.hooks = self.driver.value!.host.hooks
         if self.permission_paths != none { self.permission_restore = self.connections.len() }
         self.permission_paths = none
         for c in mut self.connections {
@@ -23374,17 +23516,17 @@ impl Network {
     fn plugin_barrier(mut self) {
         if not self.has_plugin_services() { return }
         let world = self.plugin_snapshot()
-        if let d = mut self.driver { d.host.barrier_services(world) }
+        if let d = mut self.driver.value { d.host.barrier_services(world) }
     }
 
     fn plugin_enabled(self, owner: usize) -> bool {
-        let d = self.driver else return false
+        let d = self.driver.value else return false
         return owner < d.host.plugins.len() and d.host.plugins[owner].enabled
     }
 
     fn plugin_handoffs(mut self) {
         var pending = List<(usize, u64, PluginLocation)>()
-        if let driver = mut self.driver {
+        if let driver = mut self.driver.value {
             if driver.handoffs.is_empty() { return }
             pending = driver.handoffs.copy()
             driver.handoffs.clear()
@@ -23528,7 +23670,7 @@ impl Network {
             },
             PlayerChange.Teleport(raw, to) => self.plugin_teleport(raw, to),
             PlayerChange.Handoff(raw, to) => {
-                if let driver = mut self.driver { driver.handoffs.push((owner, raw, to)) }
+                if let driver = mut self.driver.value { driver.handoffs.push((owner, raw, to)) }
             },
             // As `/gamemode` changes it, without the command's feedback.
             PlayerChange.Mode(raw, mode) => {
@@ -23583,7 +23725,7 @@ impl Network {
         let old = con.player.level
         con.player.level = self.effective_level(con, id)
         if old != con.player.level {
-            if let d = mut self.driver { d.host.authority_changed() }
+            if let d = mut self.driver.value { d.host.authority_changed() }
         }
         // Neither the connection slot nor the UUID identifies a session after disconnect.
         if not leaving and self.con_is_op(con) { return }
@@ -23602,7 +23744,7 @@ impl Network {
     // Only a disabling fault warrants a pass over the players. Run it with the
     // receiving connection back in its slot so it sees other players' removals.
     fn expire_network_changes(mut self) {
-        if let d = mut self.driver {
+        if let d = mut self.driver.value {
             if not d.disabled_during_dispatch { return }
             d.disabled_during_dispatch = false
         } else { return }
@@ -23647,12 +23789,12 @@ impl Network {
     }
 
     pub fn clear_plugin_players(mut self) {
-        if self.driver == none { return }
-        let driver = self.driver.take()
+        if self.driver.value == none { return }
+        let driver = self.driver.value.take()
         self.permission_cleanup_pending = false
         let slots = self.by_joining()
         self.expire_player_changes(slots)
-        self.driver = driver
+        self.driver.value = driver
     }
 
     /// The load-order slot of the plugin whose prefix the player named `name` shows, and the
@@ -23700,7 +23842,7 @@ impl Network {
     // A team prefix cannot vary by member. Track a packet-only text display instead,
     // with no passengers, collision, scoreboard entry or change to the player's UUID.
     fn sync_ranks(mut self) {
-        if self.driver == none { return }
+        if self.driver.value == none { return }
         if self.permission_cleanup_pending {
             self.permission_cleanup_pending = false
             let slots = self.by_joining()
@@ -23778,7 +23920,7 @@ impl Network {
 
     /// Region and global calls enqueue owned payloads. Only the network touches live slots.
     pub fn flush_plugin_posts(mut self) {
-        let posts = if let d = mut self.driver {
+        let posts = if let d = mut self.driver.value {
             if d.host.posts.is_empty() { return }
             let queued = d.host.posts.copy()
             d.host.posts.clear()
@@ -23879,7 +24021,7 @@ impl Network {
         // A connection a restart handed over starts in play, past where the handle is set.
         con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
         self.plugins_client(plugin_client(con, state))
-        let result = self.net_hooks.payload_with(mut self.driver, mut con.hooks, state, c.channel, c.payload, now_ms)
+        let result = self.net_hooks.payload_with(mut self.driver.value, mut con.hooks, state, c.channel, c.payload, now_ms)
         self.plugins_client(0)
         // Decoding continues on this player before the receive loop restores its slot.
         if state == PROTOCOL_STATE_PLAY { self.expire_player_change(mut con) }
@@ -23895,7 +24037,7 @@ impl Network {
     fn plugin_query_answer(mut self, con: mut Connection, a: ServerboundCustomQueryAnswer) -> bool {
         let payload: List<u8>? = if not a.payload.is_empty() and a.payload[0] != 0 { some(a.payload[1..]) } else { none }
         self.plugins_client(plugin_client(con, PROTOCOL_STATE_LOGIN))
-        let answered = self.net_hooks.login_answer_with(mut self.driver, mut con.hooks, a.transaction_id, payload)
+        let answered = self.net_hooks.login_answer_with(mut self.driver.value, mut con.hooks, a.transaction_id, payload)
         self.plugins_client(0)
         if not answered {
             return false
@@ -23972,6 +24114,11 @@ impl Network {
     // packs a client knows by name alone if `known`, as it has every pack it was asked about, and
     // every entry with its contents if not.
     fn synchronize(mut self, con: mut Connection, known: bool) {
+        if not known and self.configuration.full.is_empty() {
+            if let r = self.world.registries.copy() {
+                self.configuration.ensure_full(r.value)
+            }
+        }
         let n = if known { self.configuration.synced.len() } else { self.configuration.full.len() }
         for i in 0..n {
             let p = if known { self.configuration.synced[i].copy() } else { self.configuration.full[i].copy() }
@@ -24134,6 +24281,7 @@ impl Network {
             }
         }
         // Their recipe book, as `readAdditionalSaveData` reads it from their data (CAL-164).
+        self.ensure_recipes()
         if let shared = self.world.recipes.copy() {
             if let data = con.player.data.copy() {
                 if data.contains(String("recipeBook")) {
@@ -24392,7 +24540,7 @@ impl Network {
         self.send(mut con, ClientboundEntityEvent { entity_id: id, event: i8.wrap(24 + level) }, State.Play)
         // The connection is still out of its slot. Load its records before the first
         // permission vote, leaving player_join for after placement as usual.
-        if self.has_plugin_services() and self.driver!.host.bindings.permissions != none {
+        if self.has_plugin_services() and self.driver.value!.host.bindings.permissions != none {
             var view = self.plugin_snapshot()
             // Successful adoptions stay out of their slots until all joins finish.
             // Keep closing sessions for their callbacks, not the next permission vote.
@@ -24521,7 +24669,7 @@ impl Network {
     // Startup notices are normally drained before any operator joins.
     fn warn_provider_conflicts(mut self, con: mut Connection) {
         if not self.con_is_op(con) { return }
-        let conflicts = if let d = self.driver {
+        let conflicts = if let d = self.driver.value {
             var pending = d.host.worldgen_conflicts.copy()
             if let permission = d.host.permission_conflict { pending.push(permission.copy()) }
             pending
@@ -31640,7 +31788,7 @@ impl Network {
     }
 
     fn install_item_codecs(mut self, items: own ItemCodecs) {
-        if let d = mut self.driver {
+        if let d = mut self.driver.value {
             if d.host.bindings.items != none or not d.host.plugins.is_empty() { d.host.bindings.items = some(Shared(items.copy())) }
         }
         self.packet_items = some(items.copy())
@@ -32284,7 +32432,7 @@ impl Network {
         self.send(mut con, ClientboundChangeDifficulty { difficulty: difficulty, locked: locked }, State.Play)
         let (level, id) = (con.player.level, con.player.entity_id)
         self.send(mut con, ClientboundEntityEvent { entity_id: id, event: i8.wrap(24 + level) }, State.Play)
-        let provider = if let d = self.driver { d.host.bindings.permissions != none } else { false }
+        let provider = if let d = self.driver.value { d.host.bindings.permissions != none } else { false }
         if not provider { self.send_commands(mut con) }
         // Out of the old level, as `removePlayerImmediately` takes them: the chunks of their view
         // are dropped, as `applyChunkTrackingView` drops them for an empty view, then their
@@ -33922,7 +34070,7 @@ impl Network {
                     for a in book.value.all {
                         for c in a.criteria {
                             if c.trigger == "minecraft:player_hurt_entity" or c.trigger == "minecraft:player_killed_entity" or c.trigger == "minecraft:entity_hurt_player" or c.trigger == "minecraft:entity_killed_player" or c.trigger == "minecraft:kill_mob_near_sculk_catalyst" or c.trigger == "minecraft:channeled_lightning" or c.trigger == "minecraft:lightning_strike" or c.trigger == "minecraft:killed_by_arrow" or c.trigger == "minecraft:target_hit" or c.trigger == "minecraft:effects_changed" {
-                                criteria.push(c.conditions.copy())
+                                criteria.push(decode_conditions_nbt(c.conditions_nbt.value))
                             }
                         }
                     }
@@ -34950,17 +35098,17 @@ impl Network {
         }
         let by_biomes = self.biomes_set(d, villager_activity()) or self.biomes_set(d, baby_villager_activity())
         let b = self.levels[d].attribute_biome_sourced(by_biomes, x, y, z)
-        if b < 0 or usize.wrap(b) >= self.world.mobs[d].attributes.len() {
+        if b < 0 or usize.wrap(b) >= self.world.mobs[d].attributes.value.len() {
             return none
         }
         let bi = usize.wrap(b)
-        if not self.world.dims[d].environment.sets(villager_activity(), self.world.mobs[d].attributes[bi]) and not self.world.dims[d].environment.sets(baby_villager_activity(), self.world.mobs[d].attributes[bi]) {
+        if not self.world.dims[d].environment.sets(villager_activity(), self.world.mobs[d].attributes.value[bi]) and not self.world.dims[d].environment.sets(baby_villager_activity(), self.world.mobs[d].attributes.value[bi]) {
             return none
         }
         let rain = self.world.dims[d].weather.rain_level()
         let thunder = self.world.dims[d].weather.thunder_level()
-        let adult = self.world.dims[d].environment.value_at(villager_activity(), self.world.mobs[d].attributes[bi], self.world.clocks, rain, thunder).number
-        let baby = self.world.dims[d].environment.value_at(baby_villager_activity(), self.world.mobs[d].attributes[bi], self.world.clocks, rain, thunder).number
+        let adult = self.world.dims[d].environment.value_at(villager_activity(), self.world.mobs[d].attributes.value[bi], self.world.clocks, rain, thunder).number
+        let baby = self.world.dims[d].environment.value_at(baby_villager_activity(), self.world.mobs[d].attributes.value[bi], self.world.clocks, rain, thunder).number
         return some((i32.saturate(f64(adult)), i32.saturate(f64(baby))))
     }
 
@@ -60324,7 +60472,11 @@ impl Network {
             if d >= self.in_instance.len() or not self.in_instance[d] {
                 continue
             }
-            for why in self.levels[d].seal_saves() {
+            let (whys, _) = self.levels[d].seal_saves()
+            // What the IO threads logged as they let go, a call they gave up on among it, which a
+            // server that runs on takes in as it goes, and this one, ending, won't (CAL-1886).
+            lines.extend(self.levels[d].take_io_lines())
+            for why in whys {
                 lines.push(Entry.error(why.copy()))
             }
             var es = self.take_entities(d)
@@ -60332,6 +60484,7 @@ impl Network {
             if let held = es.jobs.take() {
                 var jobs = held
                 failed = jobs.seal()
+                lines.extend(jobs.take_lines())
                 es.jobs = some(jobs)
             }
             self.put_entities(d, es)
@@ -60339,7 +60492,10 @@ impl Network {
                 lines.push(Entry.error(why))
             }
             let id = StoreId { world: self.level_name.copy(), dimension: self.world.dims[d].id.to_string() }
-            for (kind, why, _) in self.stores[d].drain_rest() {
+            let failed_stores = self.stores[d].drain_rest()
+            // A call an instance didn't answer in time, told of before what failed (CAL-1886).
+            lines.extend(self.stores[d].untold())
+            for (kind, why, _) in failed_stores {
                 lines.push(store_error(store_line(StoreEvent.CloseFailed(why.copy()), kind, id)))
             }
         }
@@ -60367,18 +60523,28 @@ impl Network {
     // Drains dimension `d`'s stores that `use_stores` gave and no thread took, as a seal or a stop
     // has the threads drain theirs, so an instance the dimension's kinds share is flushed and
     // closed with them (CAL-1716). With `stopping`, an instance's that failed keeps the journal
-    // (CAL-1882).
-    fn drain_untaken(mut self, d: usize, stopping: bool) {
+    // (CAL-1882). The kinds of the instance's that failed, by their folders' names, which a seal
+    // doesn't hand on (CAL-1886).
+    fn drain_untaken(mut self, d: usize, stopping: bool) -> List<String> {
+        var held_on = List<String>()
         if d >= self.stores.len() {
-            return
+            return held_on
         }
         let id = StoreId { world: self.level_name.copy(), dimension: self.world.dims[d].id.to_string() }
-        for (kind, why, anvil) in self.stores[d].drain_rest() {
-            if stopping and not anvil {
-                self.unflushed(kind.folder(), d)
+        let failed = self.stores[d].drain_rest()
+        // A call an instance didn't answer in time, told of before what failed (CAL-1886).
+        let told = self.stores[d].untold()
+        self.logs.extend(told)
+        for (kind, why, anvil) in failed {
+            if not anvil {
+                held_on.push(String(kind.folder()))
+                if stopping {
+                    self.unflushed(kind.folder(), d)
+                }
             }
             self.logs.push(store_error(store_line(StoreEvent.CloseFailed(why.copy()), kind, id)))
         }
+        return held_on
     }
 
     /// Reads and writes each dimension's entity chunks in its folder in `folders`, in the world's
@@ -73354,7 +73520,7 @@ impl Network {
         if d >= self.world.mobs.len() {
             return false
         }
-        for biome in self.world.mobs[d].attributes {
+        for biome in self.world.mobs[d].attributes.value {
             if self.world.dims[d].environment.sets(at, biome) {
                 return true
             }
@@ -73372,8 +73538,8 @@ impl Network {
         if d < self.world.mobs.len() {
             let by_biomes = self.biomes_set(d, at)
             let b = self.levels[d].attribute_biome_sourced(by_biomes, x, y, z)
-            if b >= 0 and usize.wrap(b) < self.world.mobs[d].attributes.len() {
-                let biome = self.world.mobs[d].attributes[usize.wrap(b)].copy()
+            if b >= 0 and usize.wrap(b) < self.world.mobs[d].attributes.value.len() {
+                let biome = self.world.mobs[d].attributes.value[usize.wrap(b)].copy()
                 if self.world.dims[d].environment.sets(at, biome) {
                     v = self.world.dims[d].environment.value_at(at, biome, self.world.clocks, rain, thunder)
                 }
@@ -76789,8 +76955,8 @@ impl Network {
         if positional {
             let by_biomes = self.biomes_set(d, at)
             let b = self.levels[d].attribute_biome_sourced(by_biomes, i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
-            if b >= 0 and d < self.world.mobs.len() and usize.wrap(b) < self.world.mobs[d].attributes.len() {
-                biome = some(self.world.mobs[d].attributes[usize.wrap(b)].copy())
+            if b >= 0 and d < self.world.mobs.len() and usize.wrap(b) < self.world.mobs[d].attributes.value.len() {
+                biome = some(self.world.mobs[d].attributes.value[usize.wrap(b)].copy())
             }
         }
         return some(self.world.dims[d].environment.reading(at, biome, self.world.clocks, rain, thunder))
@@ -80759,7 +80925,7 @@ impl Network {
         let mined = self.mine_target(mut con, x, y, z, delayed, mut dispatched, mut cancelled)
         if not dispatched { return mined }
         var pending = List<(usize, PlayerChange)>()
-        if let d = mut self.driver {
+        if let d = mut self.driver.value {
             if d.host.player_changes.is_empty() and d.host.inventory_changes.is_empty() { return mined }
             pending = d.host.player_changes.copy()
             d.host.player_changes.clear()
@@ -91516,7 +91682,7 @@ impl Network {
             if self.connections[slot] == none { return none }
             // Signs bypass player_command. Help needs all roots again if a nested
             // plugin command narrowed the provider's projection to its own root.
-            let refresh = if let d = self.driver {
+            let refresh = if let d = self.driver.value {
                 (source.permission_player == none and d.host.command_versions().0 != 0) or (help and d.host.bindings.permissions != none)
             } else { false }
             if refresh { self.refresh_commands(slot, some(input.copy())) }
@@ -91543,7 +91709,7 @@ impl Network {
             if source.permission_player != none and con.command_access != none {
                 return true
             }
-            if let d = self.driver {
+            if let d = self.driver.value {
                 if source.permission_player == none and d.host.command_versions().0 != 0 {
                     return true
                 }
@@ -91812,7 +91978,7 @@ impl Network {
                     done = some(Failure.alone(Component.literal(cmd_plugin_reload_stopping(loc))))
                 } else {
                     let ids: List<String>? = if let id = asked { some([id.copy()]) } else { none }
-                    let answer = if let d = mut self.driver { d.host.ask_reload(ids, cascade) } else { ReloadAsked.Nothing }
+                    let answer = if let d = mut self.driver.value { d.host.ask_reload(ids, cascade) } else { ReloadAsked.Nothing }
                     match answer {
                         ReloadAsked.Readying(names) => {
                             self.success(source, Component.literal(cmd_plugin_reload_readying(loc, names.join(", "))), true)
@@ -92316,6 +92482,8 @@ impl Network {
     // Every command and the entity types a selector may name, made the first time a command's
     // read (CAL-165).
     fn ready_commands(mut self) {
+        self.ensure_advancements()
+        self.ensure_recipes()
         self.sync_command_registry()
         let missing = match self.commands {
             some(_) => false,
@@ -92371,7 +92539,7 @@ impl Network {
             }
             let facts = self.block_facts(d) else return none
             var lines = List<Entry>()
-            let zip = match setup_data(setup, mut lines) {
+            let zip = match setup_shared_data(setup, mut lines) {
                 ok(z) => z,
                 err(_) => {
                     self.no_feature_check = true
@@ -92397,29 +92565,31 @@ impl Network {
         // each loot table and item modifier they give whole (CAL-665).
         self.adventure_kept.forget_stamps()
         let reading = self.adventure_kept.fresh()
-        self.ready_commands()
-        let set = self.commands.take() else return
-        var texts = JavaHashMap<Identifier, String>()
-        for (id, text) in self.world.functions.files {
-            texts.insert(id.copy(), text.copy())
-        }
         var names = Registry.new(Identifier { namespace: String("minecraft"), path: String("function") }, false)
-        for (id, text) in texts {
-            match read_function(id.copy(), text.copy(), set.tree, set.types, self.function_level, self.lang, reading) {
-                ok(f) => {
-                    names.add(id.copy(), none)
-                    self.functions.push(f)
-                },
-                err(message) => {
-                    // Calcite's words leave out the class where it's the usual one.
-                    let usual = "java.lang.IllegalArgumentException: "
-                    let words = if message.starts_with(usual) { message[usual.len()..] } else { message.copy() }
-                    let look = Look.Words(console_function_load_error(self.locale, id.to_string(), words))
-                    self.logs.push(Entry.error("Failed to load function {id.to_string()}\njava.util.concurrent.CompletionException: {message}").calcite(look))
-                },
+        if not self.world.functions.files.is_empty() {
+            self.ready_commands()
+            let set = self.commands.take() else return
+            var texts = JavaHashMap<Identifier, String>()
+            for (id, text) in self.world.functions.files {
+                texts.insert(id.copy(), text.copy())
             }
+            for (id, text) in texts {
+                match read_function(id.copy(), text.copy(), set.tree, set.types, self.function_level, self.lang, reading) {
+                    ok(f) => {
+                        names.add(id.copy(), none)
+                        self.functions.push(f)
+                    },
+                    err(message) => {
+                        // Calcite's words leave out the class where it's the usual one.
+                        let usual = "java.lang.IllegalArgumentException: "
+                        let words = if message.starts_with(usual) { message[usual.len()..] } else { message.copy() }
+                        let look = Look.Words(console_function_load_error(self.locale, id.to_string(), words))
+                        self.logs.push(Entry.error("Failed to load function {id.to_string()}\njava.util.concurrent.CompletionException: {message}").calcite(look))
+                    },
+                }
+            }
+            self.commands = some(set)
         }
-        self.commands = some(set)
         self.functions_loaded = self.functions.len()
         _ = build_tags(self.world.functions.tags, mut names, mut self.logs)
         self.ticking.clear()
@@ -94487,7 +94657,7 @@ impl Network {
 
     // Each plugin's row as the screens show it, none without a host (CAL-1733).
     fn plugin_rows(self) -> List<PluginRow> {
-        return match self.driver {
+        return match self.driver.value {
             some(d) => d.host.rows(),
             none => [],
         }
@@ -94497,7 +94667,7 @@ impl Network {
     // its end to compare with, beside what plugins took since the last tick closed, which the
     // next close counts but the rows' difference won't (CAL-1733).
     fn plugins_at_profile_start(mut self) {
-        if let d = mut self.driver {
+        if let d = mut self.driver.value {
             d.host.reset_peaks()
         }
         let rows = self.plugin_rows()
@@ -94528,7 +94698,7 @@ impl Network {
     /// The plugins enabled and what they took a tick over the last 100 ticks, for the console's
     /// bar (CAL-1733).
     pub fn plugins_shown(self) -> (usize, u64) {
-        return match self.driver {
+        return match self.driver.value {
             some(d) => {
                 let (all, disabled) = d.host.counts()
                 (all - disabled, self.profiler.plugin_share(100).per_tick())
@@ -94541,7 +94711,7 @@ impl Network {
     /// any enabled (CAL-1733).
     pub fn query_plugins(self) -> String {
         let tag = if BUILD_TAG.is_empty() { short_commit() } else { String(BUILD_TAG) }
-        return match self.driver {
+        return match self.driver.value {
             some(d) => d.host.query_list("Calcite {tag}"),
             none => String(),
         }
@@ -100955,10 +101125,10 @@ impl Network {
             made = some((env.copy(), biomes.copy()))
         }
         let (env, biomes) = made ?? {
-            let biomes = if d < self.world.mobs.len() { self.world.mobs[d].attributes.copy() } else { List<Tag>() }
+            let biomes = if d < self.world.mobs.len() { self.world.mobs[d].attributes.copy() } else { Shared(List<Tag>()) }
             var e = self.world.dims[d].environment.copy()
             e.invalidate()
-            let fresh = (Shared(e), Shared(biomes))
+            let fresh = (Shared(e), biomes)
             self.envs_lent[d] = some((fresh.0.copy(), fresh.1.copy()))
             fresh
         }
@@ -101105,8 +101275,8 @@ impl Network {
         let dimension = self.world.dims[d].environment.reading(at, none, self.world.clocks, rain, thunder)
         var lent = LentAttribute { dimension: dimension, positional: positional, by_biomes: positional and self.biomes_set(d, at) }
         if positional and d < self.world.mobs.len() {
-            for b in 0..self.world.mobs[d].attributes.len() {
-                let biome = self.world.mobs[d].attributes[b].copy()
+            for b in 0..self.world.mobs[d].attributes.value.len() {
+                let biome = self.world.mobs[d].attributes.value[b].copy()
                 lent.biomes.push(self.world.dims[d].environment.reading(at, some(biome), self.world.clocks, rain, thunder))
             }
         }
@@ -110755,7 +110925,7 @@ impl Network {
         let worlds = self.plugin_worlds()
         self.bind_player_inventories(directory.value)
         var by: u32? = none
-        if let d = mut self.driver {
+        if let d = mut self.driver.value {
             d.host.bindings.worlds = some(Shared(worlds))
             d.host.bindings.owners = snapshot
             d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
@@ -110792,7 +110962,7 @@ impl Network {
         let lent = self.lend_player(con)
         let slots = self.by_joining()
         var pending = List<(usize, PlayerChange)>()
-        if let d = mut self.driver {
+        if let d = mut self.driver.value {
             pending = d.host.player_changes.copy()
             d.host.player_changes.clear()
         }
@@ -124532,7 +124702,7 @@ impl Network {
                         if self.levels[target].waiting_terrain() {
                             for other in 0..self.levels.len() {
                                 if other != target and self.levels[other].poll_terrain() {
-                                    if let driver = mut self.driver { driver.host.collect_terrain() }
+                                    if let driver = mut self.driver.value { driver.host.collect_terrain() }
                                     arrived = true
                                 }
                             }
@@ -124558,7 +124728,7 @@ impl Network {
                     // A managed read may need another batch before the next tick.
                     // Settle closed batches on this step, before retrying queued reads.
                     if self.link.recording() {
-                        if let driver = mut self.driver {
+                        if let driver = mut self.driver.value {
                             if driver.host.records_terrain() { terrain = driver.host.settle_terrain(skip_empty: true) }
                         }
                         if not terrain.is_empty() { self.apply_plugin_terrain(terrain) }
@@ -125468,7 +125638,7 @@ impl Network {
         // A managed block can go an entire tick without a notice poll.
         // Settle the closed batch before dispatching any deferred requests.
         if batch and not self.levels[dim].terrain_pending() {
-            if let driver = mut self.driver { driver.host.collect_terrain() }
+            if let driver = mut self.driver.value { driver.host.collect_terrain() }
         }
         self.note_alloc_activity()
         self.sequences_to(dim)
@@ -125582,10 +125752,11 @@ impl Network {
                 Done.Blended(pos, blending) => self.levels[dim].blended(pos, blending.copy()),
                 // Not recorded for decode/encode panics (a replay's workers read and encode again,
                 // CAL-1046). Partial-save give-up warnings come from disk IO that a replay doesn't
-                // perform, so record them through `saved` like other save-failure logs.
+                // perform, so record them through `saved` like other save-failure logs, as is a
+                // store's line of a call it gave up on, which comes from its write (CAL-1886).
                 Done.Logged(e) => {
                     match e.look {
-                        Look.Park(_) => self.link.saved([e.copy()]),
+                        Look.Park(_) | Look.Store(_) => self.link.saved([e.copy()]),
                         _ => {},
                     }
                     self.logs.push(e.copy())
@@ -126244,7 +126415,7 @@ impl Network {
     // the thread that sends chunks: in region mode too, as the regions' calls stage them and the
     // tick's thread keeps them, so a chunk can't be sent between a change and its view's.
     fn apply_virtual_ops(mut self) {
-        let ops = if let d = mut self.driver { d.host.take_virtual_ops() } else { List<VirtualOp>() }
+        let ops = if let d = mut self.driver.value { d.host.take_virtual_ops() } else { List<VirtualOp>() }
         for op in ops {
             match op {
                 VirtualOp.Show(id, who, spec) => self.show_fakes(id, [who], spec, false),
@@ -126264,7 +126435,7 @@ impl Network {
     // whose plugins didn't load again sent as they really are.
     fn adopt_fakes(mut self, con: mut Connection, resend: bool) {
         let profile = con.profile.copy() else return
-        let (kept, stale) = if let d = self.driver { d.host.carried_virtuals(profile.id) } else { return }
+        let (kept, stale) = if let d = self.driver.value { d.host.carried_virtuals(profile.id) } else { return }
         for (id, spec) in kept {
             _ = con.fakes.set(id, self.world_index(spec.world), spec.blocks)
         }
@@ -132819,7 +132990,7 @@ impl Admin for Network {
     }
 
     fn rpc_plugin_methods(self) -> List<RpcMethod> {
-        return if let d = self.driver { d.host.rpc_methods() } else { [] }
+        return if let d = self.driver.value { d.host.rpc_methods() } else { [] }
     }
 
     // A plugin's method, run as a global call for the management client `client` (CAL-2090).
@@ -132832,7 +133003,7 @@ impl Admin for Network {
     // stop, a skip or output that isn't JSON answers one with no data, its details in the log and
     // the crash report.
     fn rpc_plugin(mut self, called: String, params: Json?, client: i32) -> Json ! RpcError {
-        let found = if let d = self.driver { d.host.rpc_method(called) } else { none }
+        let found = if let d = self.driver.value { d.host.rpc_method(called) } else { none }
         let (owner, handle) = found else fail RpcError { code: RpcCode.MethodNotFound, data: some("Method not found: {called}") }
         let view = self.plugin_snapshot()
         self.publish_plugin_services(view)
@@ -132845,7 +133016,7 @@ impl Admin for Network {
         var skipped = false
         var plugin = String()
         var pending = List<(usize, PlayerChange)>()
-        if let d = mut self.driver {
+        if let d = mut self.driver.value {
             plugin = d.host.plugins[owner].manifest.id.copy()
             d.host.bindings.worlds = some(Shared(view.worlds.copy()))
             d.host.bindings.owners = snapshot
@@ -133371,7 +133542,7 @@ impl Network {
             self.put_entities(d, es)
             self.stop_entities(d)
             // And the stores no thread took, which the threads' closes don't reach (CAL-1716).
-            self.drain_untaken(d, true)
+            _ = self.drain_untaken(d, true)
         }
         self.save_level()
         if self.journal_every > 0 {
@@ -133975,7 +134146,7 @@ fn plugin_inventory_reload() {
     server.install_plugins(PluginHost.empty())
     server.bind_plugin_items()
     let repair = parse_compound(##"{id:"minecraft:stone",components:{"minecraft:repairable":{items:"#minecraft:kit"}}}"##)!
-    assert(server.driver!.host.bindings.items!.value.stack(repair, false) == none)
+    assert(server.driver.value!.host.bindings.items!.value.stack(repair, false) == none)
     var pack = ZipWriter.new()
     pack.add("data/minecraft/tags/item/kit.json", #"{"values":["minecraft:diamond"]}"#.to_bytes())
     let setup = PackSetup {
@@ -133988,7 +134159,7 @@ fn plugin_inventory_reload() {
     let source = server.rcon_source()
     server.reload_packs(source, repository, ["vanilla"])
     assert(server.items!.stack(repair, false) != none, "reloaded item tag")
-    assert(server.driver!.host.bindings.items!.value.stack(repair, false) == server.items!.stack(repair, false), "plugins use the reloaded item tags")
+    assert(server.driver.value!.host.bindings.items!.value.stack(repair, false) == server.items!.stack(repair, false), "plugins use the reloaded item tags")
 }
 
 @test
@@ -134003,10 +134174,10 @@ fn plugin_inventory_quit_session() {
     let leaving = plugin_player(c)
     server.connections[slot] = some(c)
     let change = InventoryChange { player: leaving, slot: 0, stack: some(stack_of("minecraft:stone")) }
-    if let d = mut server.driver { d.host.inventory_changes.push(change.copy()) }
+    if let d = mut server.driver.value { d.host.inventory_changes.push(change.copy()) }
     server.apply_inventory_changes()
     assert(server.connections[slot]!.player.inventory.items[0] == none, "ordinary writes must reject a gone session")
-    if let d = mut server.driver { d.host.inventory_changes.push(change.copy()) }
+    if let d = mut server.driver.value { d.host.inventory_changes.push(change.copy()) }
     server.apply_inventory_changes(some(leaving))
     var next = server.connections[slot].take()!
     assert(next.player.inventory.items[0] == change.stack)
@@ -134017,8 +134188,8 @@ fn plugin_inventory_quit_session() {
     server.connections[slot] = some(next)
     let old = OnlinePlayer { info: DirectoryInfo { player: leaving }, name: "Alex" }
     server.bind_player_inventories([old], some(leaving))
-    assert(server.driver!.host.bindings.inventories!.value.is_empty(), "quit exposed a replacement session")
-    if let d = mut server.driver { d.host.inventory_changes.push(change) }
+    assert(server.driver.value!.host.bindings.inventories!.value.is_empty(), "quit exposed a replacement session")
+    if let d = mut server.driver.value { d.host.inventory_changes.push(change) }
     server.apply_inventory_changes(some(leaving))
     assert(server.connections[slot]!.player.inventory.items[0] == none, "quit write reached a replacement session")
 }
@@ -134085,7 +134256,7 @@ fn check_plugin_equipment(chest: bool) {
     let names = [String("minecraft:iron_boots"), String("minecraft:iron_leggings"), String("minecraft:iron_chestplate"), String("minecraft:iron_helmet"), String("minecraft:shield")]
     let menu = [8usize, 7, 6, 5, 45]
     for clear in [false, true] {
-        if let d = mut server.driver {
+        if let d = mut server.driver.value {
             for i in 0..names.len() {
                 let stack: Tag? = if clear { none } else { some(stack_of(names[i].copy())) }
                 d.host.inventory_changes.push(InventoryChange { player: player, slot: 36 + u32.wrap(i), stack: stack })
@@ -134180,7 +134351,7 @@ fn plugin_entity_handoff() {
     let raw = plugin_player(c)
     server.connections[slot] = some(c)
     var joined = List<usize>()
-    let (before, _) = server.player_directory([slot], true, mut joined)
+    let (before, _) = server.player_directory([slot], true, mut joined, true)
     let original = before.value[0].snapshot.entity
     let to = PluginLocation { world: AbiHandle.make(HANDLE_WORLD, 1, 1).raw, x: 8.0, y: 72.0, z: 8.0 }
     server.plugin_handoff(raw, to)
@@ -134189,7 +134360,7 @@ fn plugin_entity_handoff() {
     // Rebuild the region directory as for a subsequent join.
     if let moved = mut server.connections[slot] { moved.player.join_sent = false }
     joined.clear()
-    let (after, _) = server.player_directory([slot], true, mut joined)
+    let (after, _) = server.player_directory([slot], true, mut joined, true)
     assert(after.value[0].info.player == raw and after.value[0].info.world == to.world)
     assert(after.value[0].snapshot.entity != 0 and after.value[0].snapshot.entity != original)
 }
@@ -134274,7 +134445,7 @@ fn plugin_teleport_barrier_ownership() {
     assert(server.connections[slot]!.player.center_x == 0 and server.connections[slot]!.player.center_z == 0)
     assert(server.regions.layout.region_of(2)! != server.regions.layout.region_of(3)!)
     var joined = List<usize>()
-    let (online, owners) = server.player_directory([slot, home], true, mut joined)
+    let (online, owners) = server.player_directory([slot, home], true, mut joined, true)
     assert(online.value[0].region != online.value[1].region)
     assert(owners!.value.of(0, 100, -100) == online.value[0].region)
     assert(owners!.value.of(0, 0, 0) == online.value[1].region)
@@ -134571,7 +134742,7 @@ fn check_permission_fault(nested: bool, next_command: bool) {
     } else {
         server.refresh_commands(alex, some(String("gamemode creative")))
     }
-    assert(not server.plugin_enabled(0) and server.driver!.host.bindings.permissions == none)
+    assert(not server.plugin_enabled(0) and server.driver.value!.host.bindings.permissions == none)
     assert(not may_change_mode(server.connections[steve]!, GameType.Creative))
     assert(not may_change_mode(server.connections[alex]!, GameType.Creative))
     server.sync_ranks()
@@ -134702,7 +134873,7 @@ fn plugin_entity_removed_before_respawn() {
     let raw = plugin_player(c)
     server.connections[slot] = some(c)
     var joined = List<usize>()
-    let (before, _) = server.player_directory([slot], true, mut joined)
+    let (before, _) = server.player_directory([slot], true, mut joined, true)
     let original = before.value[0].snapshot.entity
     assert(original != 0)
 
@@ -134719,8 +134890,8 @@ fn plugin_entity_removed_before_respawn() {
     while server.connections.len() <= next { server.connections.push(none) }
     server.connections[next] = some(visitor)
     joined.clear()
-    let (during, _) = server.player_directory([slot, next], true, mut joined)
-    assert(joined == [1usize] and during.value[0].info.player == raw and during.value[0].removed)
+    let (during, _) = server.player_directory([slot, next], true, mut joined, true)
+    assert(joined.is_empty() and during.value[0].info.player == raw and during.value[0].removed)
     assert(during.value[0].snapshot == EntitySnapshot {} and server.connections[slot]!.player.plugin_entity == 0)
     assert(during.value[1].gliding and during.value[1].snapshot.entity != 0 and server.plugin_entities == 2)
 
@@ -134744,7 +134915,7 @@ fn plugin_spectator_visibility() {
         let raw = plugin_player(c)
         server.connections[slot] = some(c)
         var joined = List<usize>()
-        let (original, _) = server.player_directory([slot], true, mut joined)
+        let (original, _) = server.player_directory([slot], true, mut joined, true)
         let before = original.value[0].snapshot
         assert(before.flags & 32 != 0 and (before.flags & 16 != 0) == invisible)
         var bindings = Bindings.empty(none)
