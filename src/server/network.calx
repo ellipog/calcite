@@ -65,7 +65,7 @@ import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BL
 import plugin.loader.{EventOutcome}
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
-import plugin.host.{NetCall, NetSubject}
+import plugin.host.{NetCall, NetSubject, Post}
 import plugin.host.{InventoryChange, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, player_slot_id}
 import plugin.host.{MobBlocks, MobCall, MobView, mob_handle}
 import plugin.abi_v1.{BlockBox}
@@ -4747,6 +4747,11 @@ pub struct Network {
     // (CAL-556).
     preparing_total: i32 = 0
     levels_ready: bool = true
+    // Replaying, whether the last tick handed over began with the levels prepared, so was the
+    // server loop's, not a preparation step's; and whether the input just handed over was that
+    // loop's sweep, after which the loop hands on what the plugin host has to say (CAL-1696).
+    loop_tick: bool = false
+    loop_swept: bool = false
     // Whether a new world's spawn is chosen as the server starts, `setInitialSpawn`, which the
     // log says (CAL-556).
     choosing_spawn: bool = false
@@ -7981,6 +7986,14 @@ impl Network {
                 self.levels[d].replay_terrain(selected)
             }
         }
+        // Terrain providers' records hold plugins' block states by number, so a recording with
+        // providers live keeps how they were numbered, which also tells its replay to register
+        // them, and a replay that numbers them otherwise stops here (CAL-1696).
+        var numbering: List<u8>? = none
+        if let driver = self.driver {
+            if driver.host.settings.live_terrain { numbering = some(driver.host.block_numbering()) }
+        }
+        if let n = numbering { self.link.block_numbering(n) }
         // `MinecraftServer.createLevels` (CAL-1541): a debug world opens frozen on every load,
         // whether or not it has already been initialized.
         if not self.world.dims.is_empty() and self.world.dims[0].debug {
@@ -8205,8 +8218,28 @@ impl Network {
             return false
         }
         self.replay_starts()
+        self.loop_swept = false
         self.given(input)
+        // Terrain a lookup made, which took no record, stops it there (CAL-1696).
+        for d in 0..self.levels.len() {
+            if let why = self.levels[d].terrain_problem() {
+                self.link.diverged(why)
+            }
+        }
         return true
+    }
+
+    /// Replaying, whether the input `replay_step` just handed over was a sweep of the server's
+    /// loop, after which the loop hands on what the plugin host has to say, as it did as it was
+    /// recorded (CAL-1696). A preparation step's sweep isn't.
+    pub fn swept_in_loop(self) -> bool {
+        return self.loop_swept
+    }
+
+    /// Replaying, whether the next input is a sweep, as the one that ends a preparation step
+    /// after its tick (CAL-1696).
+    pub fn sweep_next(self) -> bool {
+        return self.link.sweep_next()
     }
 
     // What the server's loop, or a main-thread pass in its tick, handed it as it ran, handed
@@ -8217,6 +8250,7 @@ impl Network {
             Input.Event(e, now) => _ = self.handle(e, now),
             Input.Tick(now) => {
                 let t0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
+                self.loop_tick = self.levels_ready
                 self.tick(now)
                 // The plugins' tick closes as `tick_took` closes it live (CAL-1733).
                 let t1 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
@@ -8228,7 +8262,10 @@ impl Network {
                     self.profiler.plugins_outside(plugin_ns + between)
                 }
             },
-            Input.Sweep(now) => self.sweep(now),
+            Input.Sweep(now) => {
+                self.sweep(now)
+                self.loop_swept = self.loop_tick
+            },
             Input.Clock(t) => self.set_clock(t),
             Input.Command(line) => self.command(line),
             Input.Rcon(line) => self.rcon(line),
@@ -23342,9 +23379,27 @@ impl Network {
             d.host.posts.clear()
             queued
         } else { return }
-        for (connection, on, data) in posts {
-            _ = self.plugin_send(connection, on, data)
+        for sent in posts {
+            match sent {
+                Post.Payload(connection, on, data) => { _ = self.plugin_send(connection, on, data) },
+                Post.Packet(connection, packet) => self.plugin_packet(connection, packet.copy()),
+            }
         }
+    }
+
+    // `packet_send` from a region or the global scope: `packet`, a play packet's ID and body, to
+    // the connection `connection`, a `connection` handle the plugin's call found online. Dropped
+    // where the connection has gone, its slot is another's, or it has left play since (CAL-2069).
+    fn plugin_packet(mut self, connection: u64, packet: own List<u8>) {
+        let slot = usize(AbiHandle { raw: connection }.index())
+        if slot >= self.connections.len() { return }
+        var held = self.connections[slot].take()
+        if let con = mut held {
+            if connection_handle(slot, con.accepted).raw == connection and not con.closing and not con.gone and plugin_state(con) == some(PROTOCOL_STATE_PLAY) {
+                self.send_bytes(mut con, packet)
+            }
+        }
+        self.connections[slot] = held
     }
 
     /// `custom_payload_send` from a region or the global scope: `payload` on the channel `on` to the
@@ -23449,6 +23504,11 @@ impl Network {
         for o in con.hooks.take_outbox() {
             let state = allowed else continue
             if o.state != state {
+                continue
+            }
+            // A packet `packet_send` built, its ID and body, as the plugin wrote it (CAL-2069).
+            if o.packet {
+                self.send_bytes(mut con, o.payload.copy())
                 continue
             }
             let id = match Identifier.parse(o.channel) {
