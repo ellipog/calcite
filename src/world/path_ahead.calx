@@ -1,15 +1,17 @@
 /// Paths found ahead of their mobs' turns (CAL-2038). Before the level's mobs tick, the searches
 /// their navigations will likely ask for are found at once, in parallel, each reading the level
-/// as it is then and a cache of path types of its own; then, as a mob's navigation asks for a
-/// search, it takes the one found ahead where that's the very search it asks for, `PathAsk.same`,
-/// reading the level as it was, its `ReadStamp`, and its cache agrees with what the one ahead
-/// worked out, `PathTypeCache.agrees`. Its cache is then left as the search would have left it,
+/// as it is then, and its path types through a lane's cache that holds what the level's did then
+/// (CAL-2060); then, as a mob's navigation asks for a search, it takes the one found ahead where
+/// that's the very search it asks for, `PathAsk.same`, reading the level as it was, its
+/// `ReadStamp`, and each slot's first read gives the type it gave the one ahead,
+/// `PathTypeCache.agrees`. Its cache is then left as the search would have left it,
 /// `PathTypeCache.adopt`. Anything else and it searches itself, as it always did, so a path found
 /// ahead is the one its own search finds, randoms and all: a search that draws from the mob's
 /// random, a flying one's, is never found ahead.
 ///
-/// Off by default (D2339): in a crowd they cost CPU for no tick gain yet, so they run only where
-/// `CALCITE_PATHS_AHEAD` turns them on, until CAL-2060 shows they pay their way.
+/// Off by default (D2339, D2351): in a crowd chasing a moving player they shorten the tick but
+/// cost more CPU, and at a still one most searches are a 1 in 20 draw the mob makes in its turn,
+/// so they run only where `CALCITE_PATHS_AHEAD` turns them on.
 module world.path_ahead
 
 import random.source.{RandomSource}
@@ -78,13 +80,15 @@ fn same_box(a: Aabb, b: Aabb) -> bool {
     return a.min_x.to_bits() == b.min_x.to_bits() and a.min_y.to_bits() == b.min_y.to_bits() and a.min_z.to_bits() == b.min_z.to_bits() and a.max_x.to_bits() == b.max_x.to_bits() and a.max_y.to_bits() == b.max_y.to_bits() and a.max_z.to_bits() == b.max_z.to_bits()
 }
 
-/// A search found ahead: what was asked, what it read, the path it found, if any, and each place
-/// it worked a type out for, with the type, in order.
+/// A search found ahead: what was asked, what it read, the path it found, if any, each read of
+/// the level's path types that set a slot, or was its slot's first, with the type, in order, and
+/// each slot's first read, with the type and whether the frozen cache gave it (CAL-2060).
 pub struct PathAhead {
     pub ask: PathAsk
     pub stamp: ReadStamp
     pub found: Path?
     pub worked: List<(i64, u8)>
+    pub firsts: List<(i64, u8, bool)>
 }
 
 /// A random that a search ahead reads in place of its mob's: it gives nothing, and notes that
@@ -137,19 +141,21 @@ impl RandomSource for NoDraws {
 }
 
 /// The search `ask` found ahead on `blocks`, which reads as `stamp` has it, with the level's
-/// chunk cache set aside, as a navigation's search reads it: none for a flying one's, which may
-/// draw, or one that drew all the same.
-pub fn find_ahead<B: CollisionBlocks>(p: PathStates, m: MovementStates, f: Facts, blocks: B, ask: own PathAsk, stamp: ReadStamp) -> PathAhead? {
+/// chunk cache set aside, as a navigation's search reads it, reading the level's path types
+/// through `lane`, a lane's cache frozen from `frozen`, the level's, and left so again (CAL-2060):
+/// none for a flying one's, which may draw, or one that drew all the same.
+pub fn find_ahead<B: CollisionBlocks>(p: PathStates, m: MovementStates, f: Facts, blocks: B, lane: mut PathTypeCache, frozen: PathTypeCache, ask: own PathAsk, stamp: ReadStamp) -> PathAhead? {
     if ask.seeker.flying or ask.targets.is_empty() {
         return none
     }
-    var cache = PathTypeCache.noting()
     var random = NoDraws()
-    let found = find_path(p, m, f, blocks, mut cache, mut random, ask.seeker.copy(), ask.min_y, ask.targets, ask.max_length, ask.reach, ask.max_visited, ask.multiplier)
+    lane.begin()
+    let found = find_path(p, m, f, blocks, mut lane, mut random, ask.seeker.copy(), ask.min_y, ask.targets, ask.max_length, ask.reach, ask.max_visited, ask.multiplier)
+    let (worked, firsts) = lane.end(frozen)
     if random.drew {
         return none
     }
-    return some(PathAhead { ask: ask, stamp: stamp, found: found, worked: cache.take_worked() })
+    return some(PathAhead { ask: ask, stamp: stamp, found: found, worked: worked, firsts: firsts })
 }
 
 /// Takes the search found ahead in `aheads` that's the one `ask` asks for, reading `blocks` as
@@ -162,7 +168,7 @@ pub fn take_ahead<B: CollisionBlocks>(p: PathStates, m: MovementStates, f: Facts
     }
     let stamp = blocks.read_stamp() else return none
     for i in 0..aheads.len() {
-        if aheads[i].stamp == stamp and aheads[i].ask.same(ask) and cache.agrees(aheads[i].worked) {
+        if aheads[i].stamp == stamp and aheads[i].ask.same(ask) and cache.agrees(p, blocks, aheads[i].firsts) {
             let taken = aheads.remove(i)
             if blocks.checks_paths_ahead() {
                 check_taken(p, m, f, blocks, cache, ask, taken)

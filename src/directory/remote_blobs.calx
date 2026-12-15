@@ -1,18 +1,18 @@
 /// Blobs on a remote file store the operator runs, over HTTPS (CAL-1928).
 ///
 /// The store needs only four methods of WebDAV (RFC 4918), which most file stores and web
-/// servers take: GET to read, PUT to upload, MOVE to rename and DELETE to tidy up, with MKCOL to
-/// make the two folders. Blobs are `<base>blobs/<sha256>.calcite`. An upload goes to
-/// `<base>incoming/<sha256>.calcite.part` first, is read back and checked, and is then moved into
-/// place with `Overwrite: F`, so a cut-off or damaged upload leaves nothing under a blob's name
-/// and a stored blob is never replaced. The staged copy is removed only once the blob reads back
-/// whole.
+/// servers take: GET to read, PUT to upload, MOVE to rename and DELETE to tidy up and to remove
+/// images, with MKCOL to make the folders. Blobs are `<base>blobs/<sha256>.calcite`, and listing
+/// images `<base>media/<sha256>.<png|jpg>` (CAL-1954). An upload goes to
+/// `<base>incoming/<name>.part` first, is read back and checked, and is then moved into place
+/// with `Overwrite: F`, so a cut-off or damaged upload leaves nothing under a blob's name and a
+/// stored blob is never replaced. The staged copy is removed only once the blob reads back whole.
 ///
 /// Redirects are never followed, so credentials go only to the base the operator gave. Plain
 /// `http://` is taken only for this machine, for tests and local proxies.
 module directory.remote_blobs
 
-import directory.blobs.{BlobBackend, BlobError, blob_path, file_is}
+import directory.blobs.{BlobBackend, BlobError, MediaOrigin, MediaType, blob_path, file_is, media_path}
 import std.bytes.{base64, hex}
 import std.fs.{Kind, kind, metadata, remove_file}
 import std.hash.{sha256}
@@ -146,8 +146,8 @@ impl RemoteBlobs {
     }
 
     // Makes a folder; one that's there already is fine.
-    fn folder(self, path: str) ! BlobError {
-        let resp = try self.call("MKCOL", String(path), [])
+    fn folder(self, path: String) ! BlobError {
+        let resp = try self.call("MKCOL", path, [])
         if not ok_status(resp.status, [201, 405]) {
             fail BlobError.Status(resp.status)
         }
@@ -181,22 +181,19 @@ impl RemoteBlobs {
     }
 }
 
-impl BlobBackend for RemoteBlobs {
-    fn get(self, digest: String, limit: u64) -> List<u8>? ! BlobError {
-        let name = blob_path(digest) else fail BlobError.BadDigest
-        return try self.fetch(name, digest, limit)
-    }
-
-    fn take(self, digest: String, from: String) ! BlobError {
-        let name = blob_path(digest) else fail BlobError.BadDigest
-        if not try file_is(from.copy(), digest) {
+impl RemoteBlobs {
+    // Uploads the file at `from`, whose SHA-256 must be `digest`, to `<folder>/<name>` through
+    // `incoming/<name>.part`, then removes `from`, as `take` describes.
+    fn put_checked(self, folder: str, name: String, digest: String, from: String, content_type: str) ! BlobError {
+        if not try file_is(from.copy(), digest.copy()) {
             fail BlobError.Mismatch
         }
         let size = (try metadata(from.copy())).size
-        try self.folder("incoming/")
-        try self.folder("blobs/")
-        let part = "incoming/{digest}.calcite.part"
-        let kind_header = Header { name: String("Content-Type"), value: String("application/octet-stream") }
+        try self.folder(String("incoming/"))
+        try self.folder("{folder}/")
+        let part = "incoming/{name}.part"
+        let dest = "{folder}/{name}"
+        let kind_header = Header { name: String("Content-Type"), value: String(content_type) }
         let put = http.put_file(self.url(part.copy()), self.with([kind_header]), from.copy(), self.total_ms, 65536,
             redirects: 0, connect_timeout_ms: self.connect_ms, read_timeout_ms: self.read_ms)
         let sent = match answer(put) {
@@ -210,8 +207,8 @@ impl BlobBackend for RemoteBlobs {
             self.discard(part)
             fail BlobError.Status(sent.status)
         }
-        // The part is read back before it gets the blob's name: other bytes under that name would
-        // stay there for good, since a stored blob is never replaced.
+        // The part is read back before it gets its name: other bytes under that name would stay
+        // there for good, since a stored blob or image is never replaced.
         let uploaded = match self.fetch(part.copy(), digest.copy(), size) {
             ok(found) => found != none,
             err(e) => {
@@ -223,7 +220,7 @@ impl BlobBackend for RemoteBlobs {
             self.discard(part)
             fail BlobError.Status(404)
         }
-        let destination = Header { name: String("Destination"), value: self.url(name) }
+        let destination = Header { name: String("Destination"), value: self.url(dest.copy()) }
         let keep = Header { name: String("Overwrite"), value: String("F") }
         let moved = match self.call("MOVE", part.copy(), [destination, keep]) {
             ok(resp) => resp,
@@ -233,19 +230,55 @@ impl BlobBackend for RemoteBlobs {
             },
         }
         if moved.status == 412 {
-            // A blob is there already. The read below says whether it's this one.
+            // Something is there already. The read below says whether it's this.
             self.discard(part.copy())
         } else if not ok_status(moved.status, [201, 204]) {
             self.discard(part)
             fail BlobError.Status(moved.status)
         }
-        if try self.get(digest, size) == none {
+        if try self.fetch(dest, digest, size) == none {
             // The store said it moved the part and didn't.
             self.discard(part)
             fail BlobError.Status(404)
         }
         if try kind(from.copy()) == some(Kind.File) {
             try remove_file(from)
+        }
+    }
+}
+
+impl BlobBackend for RemoteBlobs {
+    fn get(self, digest: String, limit: u64) -> List<u8>? ! BlobError {
+        let name = blob_path(digest) else fail BlobError.BadDigest
+        return try self.fetch(name, digest, limit)
+    }
+
+    fn take(self, digest: String, from: String) ! BlobError {
+        if blob_path(digest.copy()) == none {
+            fail BlobError.BadDigest
+        }
+        try self.put_checked("blobs", "{digest}.calcite", digest.copy(), from, "application/octet-stream")
+    }
+}
+
+impl MediaOrigin for RemoteBlobs {
+    fn get_media(self, digest: String, ty: MediaType, limit: u64) -> List<u8>? ! BlobError {
+        let name = media_path(digest, ty) else fail BlobError.BadDigest
+        return try self.fetch(name, digest, limit)
+    }
+
+    fn take_media(self, digest: String, ty: MediaType, from: String) ! BlobError {
+        if media_path(digest.copy(), ty) == none {
+            fail BlobError.BadDigest
+        }
+        try self.put_checked("media", "{digest}.{ty.ext()}", digest.copy(), from, ty.content_type())
+    }
+
+    fn remove_media(self, digest: String, ty: MediaType) ! BlobError {
+        let name = media_path(digest, ty) else fail BlobError.BadDigest
+        let resp = try self.call("DELETE", name, [])
+        if not ok_status(resp.status, [200, 202, 204, 404, 410]) {
+            fail BlobError.Status(resp.status)
         }
     }
 }
