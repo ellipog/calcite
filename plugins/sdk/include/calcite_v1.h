@@ -355,6 +355,9 @@ extern "C" {
 #define CALCITE_V1_HIT_COOLDOWN_IGNORE 0u
 #define CALCITE_V1_HIT_COOLDOWN_EXCESS 1u
 #define CALCITE_V1_HIT_COOLDOWN_FULL 2u
+#define CALCITE_V1_BLOCK_RULE_ACTION_VANILLA 0u
+#define CALCITE_V1_BLOCK_RULE_ACTION_KEEP 1u
+#define CALCITE_V1_BLOCK_RULE_ACTION_SET 2u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -886,6 +889,15 @@ typedef struct CalciteV1CooldownOut {
 CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1CooldownOut) == 8, "CalciteV1CooldownOut is 8 bytes");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1CooldownOut, outcome) == 0, "CalciteV1CooldownOut.outcome is at 0");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1CooldownOut, cooldown) == 4, "CalciteV1CooldownOut.cooldown is at 4");
+
+/* What `block_rules`' `neighbor_changed` op answers. */
+typedef struct CalciteV1BlockRuleAnswer {
+    uint32_t action;
+    uint32_t state;
+} CalciteV1BlockRuleAnswer;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockRuleAnswer) == 8, "CalciteV1BlockRuleAnswer is 8 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockRuleAnswer, action) == 0, "CalciteV1BlockRuleAnswer.action is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockRuleAnswer, state) == 4, "CalciteV1BlockRuleAnswer.state is at 4");
 
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,

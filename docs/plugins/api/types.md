@@ -425,6 +425,16 @@ What a hit does against its victim's damage cooldown, the answer of `combat`'s `
 | `excess` | 1 | Only the damage past the hit that began the cooldown, with no knockback, hurt animation or new cooldown. |
 | `full` | 2 | All of it, with knockback and the hurt animation, starting a new cooldown. |
 
+### BlockRuleAction
+
+What a block does in place of its own code, the `action` of a `BlockRuleAnswer`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `vanilla` | 0 | Its own code runs, as with no claim. |
+| `keep` | 1 | Nothing runs, and the block stays as it is. |
+| `set` | 2 | The block becomes the answer's state, and nothing else runs. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.
@@ -751,3 +761,12 @@ What `combat`'s `invulnerability` op answers. 8 bytes, aligned to 4.
 | --- | --- | --- | --- |
 | `outcome` | `u32` | 0 | The `HitCooldown`. |
 | `cooldown` | `i32` | 4 | For `full`, the cooldown to start, from 0 to 1200 ticks; vanilla's is 20. Ignored otherwise. |
+
+### BlockRuleAnswer
+
+What `block_rules`' `neighbor_changed` op answers. 8 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `action` | `u32` | 0 | The `BlockRuleAction`. |
+| `state` | `u32` | 4 | For `set`, the runtime block-state ID the block becomes. Ignored otherwise. |
