@@ -293,8 +293,10 @@ fn tried(ctx: GlobalCtx, field: str, value: List<u8>) -> String {
 pub fn normal(ctx: GlobalCtx, e: Event) ! AbiError {
     if int(e, "mode") == 2 {
         try ctx.event_set_field(String("note"), to_bytes(Tag.String("slow")))
+        // A host call each turn, so no compiler drops the loop.
         var turns: u64 = 0
         while turns < u64.MAX {
+            _ = try ctx.event_cancelled()
             turns += 1
         }
         return
@@ -504,12 +506,18 @@ fn task(host: mut PluginHost, id: str, target: u64, input: List<u8>) -> List<Str
     host.new_tick()
     let p = host.find(String(id))!
     let out = host.call(p, String("task"), SCOPE_GLOBAL, Budget.Tick, CALL_KIND_TASK, target, input)
-    assert(out.fault == none and out.status == some(0), "{id}'s task {target}: {out.status} {out.fault}")
-    return heard(mut host)
+    var lines = heard(mut host)
+    if out.fault != none or out.status != some(0) {
+        lines.push("{id}'s task {target} ended {out.status} {out.fault}")
+    }
+    return lines
 }
 
-fn same(got: List<String>, want: List<String>, what: String, runtimes: String) {
-    assert(got == want, "{runtimes}, {what}:\n  got  {got.join("\n       ")}\n  want {want.join("\n       ")}")
+// Adds to `fails` where `got` isn't `want`, so one run shows every check that failed.
+fn same(got: List<String>, want: List<String>, what: String, runtimes: String, fails: mut List<String>) {
+    if got != want {
+        fails.push("{runtimes}, {what}:\n  got  {got.join("\n       ")}\n  want {want.join("\n       ")}")
+    }
 }
 
 // Puts the new version in `stage` of plugin `id` in place, live: the host's notices of it.
@@ -533,10 +541,18 @@ fn reload(host: mut PluginHost, id: str, stage: String, plugins: String, runtime
     return out
 }
 
-fn reloaded(notices: List<Notice>, id: str, from_version: str, to_version: str) {
-    assert(notices.len() == 1, "{id}: {notices}")
-    let Notice.Reloaded(got, from, to, _, _) = notices[0] else panic("{id} wasn't reloaded: {notices}")
-    assert(got == id and from == from_version and to == to_version, "{notices}")
+fn reloaded(notices: List<Notice>, id: str, from_version: str, to_version: str, fails: mut List<String>) {
+    var fine = notices.len() == 1
+    if fine {
+        if let Notice.Reloaded(got, from, to, _, _) = notices[0] {
+            fine = got == id and from == from_version and to == to_version
+        } else {
+            fine = false
+        }
+    }
+    if not fine {
+        fails.push("{id} wasn't reloaded from {from_version} to {to_version}: {notices}")
+    }
 }
 
 // The lines task 1 of the definer logs in mode 0 once every plugin is loaded, `lit` ending with
@@ -558,12 +574,17 @@ fn checks(run: String) {
     let parts = runtimes.split(" ")
     let (definer, subscribers) = (parts[0].copy(), parts[1].copy())
     var host = started(run.copy(), false)
+    var fails = List<String>()
+    // Dependencies first, then by ID.
     let order = host.load_order.copy()
-    assert(order == ["beacon", "moth", "lamp", "hop1", "hop2", "hop3", "hop4", "hop5"], "{runtimes}: load order {order}")
-    same(heard(mut host), ["beacon: load conflict bad_argument bad_argument denied wrong_phase"], "the load", runtimes)
+    let want_order: List<String> = ["beacon", "hop1", "hop2", "hop3", "hop4", "hop5", "moth", "lamp"]
+    if order != want_order {
+        fails.push("{runtimes}: load order {order}")
+    }
+    same(heard(mut host), ["beacon: load conflict bad_argument bad_argument denied wrong_phase"], "the load", runtimes, mut fails)
 
     // Early, normal in load order, late, observe; the moth's cancel carries, the lamp uncancels.
-    same(task(mut host, "beacon", 1, [0]), mode_zero(""), "mode 0", runtimes)
+    same(task(mut host, "beacon", 1, [0]), mode_zero(""), "mode 0", runtimes, mut fails)
     // Left cancelled.
     same(task(mut host, "beacon", 1, [1]), [
         "beacon: fired true mode=1 source=task power=11 note=mothlamp",
@@ -572,7 +593,7 @@ fn checks(run: String) {
         "moth: observe power 11 note mothlamp cancelled true denied denied",
         "lamp: normal note moth cancelled true denied bad_argument not_found bad_argument",
         "lamp: late cancelled true",
-    ], "mode 1", runtimes)
+    ], "mode 1", runtimes, mut fails)
     // The lamp, stopped at its cap, changed nothing.
     same(task(mut host, "beacon", 1, [2]), [
         "beacon: fired true mode=2 source=task power=11 note=moth",
@@ -581,9 +602,9 @@ fn checks(run: String) {
         "moth: observe power 11 note moth cancelled true denied denied",
         "lamp: late cancelled true",
         "lamp faulted",
-    ], "a stopped handler", runtimes)
-    same(task(mut host, "beacon", 2, []), ["beacon: payloads bad_argument bad_argument bad_argument not_found"], "payloads", runtimes)
-    same(task(mut host, "moth", 1, []), ["moth: fired beacon's denied"], "another's event", runtimes)
+    ], "a stopped handler", runtimes, mut fails)
+    same(task(mut host, "beacon", 2, []), ["beacon: payloads bad_argument bad_argument bad_argument not_found"], "payloads", runtimes, mut fails)
+    same(task(mut host, "moth", 1, []), ["moth: fired beacon's denied"], "another's event", runtimes, mut fails)
     // Four calls deep the fourth hop fires, and the fifth isn't run; fired from the fourth, it is.
     same(task(mut host, "beacon", 3, []), [
         "beacon: relay got back 4",
@@ -591,8 +612,8 @@ fn checks(run: String) {
         "hop2: heard 1, got back 4",
         "hop3: heard 2, got back 4",
         "hop4: heard 3, got back 4",
-    ], "a chain", runtimes)
-    same(task(mut host, "hop4", 1, []), ["hop4: fired, got back 1", "hop5: heard 0, got back 1"], "a short chain", runtimes)
+    ], "a chain", runtimes, mut fails)
+    same(task(mut host, "hop4", 1, []), ["hop4: fired, got back 1", "hop5: heard 0, got back 1"], "a short chain", runtimes, mut fails)
 
     // The definer's reloads: a field added keeps the event and its subscribers; a field dropped,
     // or made read-only, is refused.
@@ -600,20 +621,23 @@ fn checks(run: String) {
     let from_definer = join(join(run.copy(), "fixtures"), definer.copy())
     let from_subscribers = join(join(run.copy(), "fixtures"), subscribers.copy())
     var moved = 0u32
-    reloaded(reload(mut host, "beacon", join(from_definer.copy(), "beacon2"), plugins.copy(), definer.copy(), mut moved), "beacon", "1.0.0", "2.0.0")
-    same(heard(mut host), ["beacon: load conflict bad_argument bad_argument denied wrong_phase"], "the second version's load", runtimes)
-    same(task(mut host, "beacon", 1, [0]), mode_zero(" added=0"), "after the reload", runtimes)
+    reloaded(reload(mut host, "beacon", join(from_definer.copy(), "beacon2"), plugins.copy(), definer.copy(), mut moved), "beacon", "1.0.0", "2.0.0", mut fails)
+    same(heard(mut host), ["beacon: load conflict bad_argument bad_argument denied wrong_phase"], "the second version's load", runtimes, mut fails)
+    same(task(mut host, "beacon", 1, [0]), mode_zero(" added=0"), "after the reload", runtimes, mut fails)
     for stage in ["beacon3", "beacon4"] {
         let refused = reload(mut host, "beacon", join(from_definer.copy(), stage), plugins.copy(), definer.copy(), mut moved)
-        assert(refused == [Notice.NotReloaded(String("beacon"), String("2.0.0"), Problem.ReloadEventChanged(String("lit")))], "{runtimes}, {stage}: {refused}")
+        if refused != [Notice.NotReloaded(String("beacon"), String("2.0.0"), Problem.ReloadEventChanged(String("lit")))] {
+            fails.push("{runtimes}, {stage}: {refused}")
+        }
         _ = heard(mut host)
-        same(task(mut host, "beacon", 1, [0]), mode_zero(" added=0"), "after {stage} was refused", runtimes)
+        same(task(mut host, "beacon", 1, [0]), mode_zero(" added=0"), "after {stage} was refused", runtimes, mut fails)
     }
     // A subscriber's reload subscribes it again, in its place.
-    reloaded(reload(mut host, "moth", join(from_subscribers, "moth2"), plugins, subscribers.copy(), mut moved), "moth", "1.0.0", "1.1.0")
+    reloaded(reload(mut host, "moth", join(from_subscribers, "moth2"), plugins, subscribers.copy(), mut moved), "moth", "1.0.0", "1.1.0", mut fails)
     _ = heard(mut host)
-    same(task(mut host, "beacon", 1, [0]), mode_zero(" added=0"), "after the moth's reload", runtimes)
+    same(task(mut host, "beacon", 1, [0]), mode_zero(" added=0"), "after the moth's reload", runtimes, mut fails)
     host.shutdown()
+    assert(fails.is_empty(), "{fails.len()} checks failed:\n{fails.join("\n")}")
     println("{runtimes} ok")
 }
 
