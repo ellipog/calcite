@@ -14,6 +14,7 @@ import nbt.tag.{Accounter, Tag}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.ids.{packet_names}
+import protocol.play.{ServerboundAttack, ServerboundClientTickEnd}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader, Writer}
 import registry.codec.{Codecs}
@@ -28,13 +29,13 @@ import std.fs.{copy_dir_all, remove_dir_all, temp_dir, write_text}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe}
-import test.support.hostile.{Rig, answer, load_vanilla_data, named, open_server, stopped, use_item, with_registries}
+import test.support.hostile.{Rig, answer, load_vanilla_data, named, open_server, packet, stopped, use_item, with_registries}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.advancements.{Advancement, Advancements, Progress, SentAdvancements}
 import world.states.{StateCodec}
 
 const GEMS: str = #"
-import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_ITEM, RegionCtx}
+import calcite.{AbiError, Entity, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, Part}
 import std.nbt.{Tag, encode_any, parse_snbt}
@@ -44,6 +45,7 @@ pub struct Gems {
     content: Content
     join: Join
     consumed: Consumed
+    died: Died
 }
 
 pub struct Content {}
@@ -116,6 +118,33 @@ pub fn consumed(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.Int(count) = stack["count"] else fail AbiError { code: -1 }
     if count == 2 { try Event.cancel(ctx, true) }
     try ctx.log(LOG_LEVEL_INFO, "consumed {id} {count}")
+}
+
+@on("entity_death")
+pub fn died(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("entity") else fail AbiError { code: -1 }
+    let snapshot = try ctx.entity_snapshot(Entity { raw: raw })
+    let zombie = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, String("minecraft:zombie"))
+    if snapshot.kind != zombie.raw or snapshot.health != 0.0f32 { fail AbiError { code: -1 } }
+    if let killer = e.player("killer") {
+        _ = try ctx.player_location(killer)
+        let Tag.Compound(weapon) = e.fields["weapon"] else fail AbiError { code: -1 }
+        let Tag.Compound(components) = weapon["components"] else fail AbiError { code: -1 }
+        let Tag.Compound(enchants) = components["minecraft:enchantments"] else fail AbiError { code: -1 }
+        let Tag.Int(looting) = enchants["minecraft:looting"] else fail AbiError { code: -1 }
+        let xp = e.get<i32>("xp") else fail AbiError { code: -1 }
+        if xp <= 0 { fail AbiError { code: -1 } }
+        var edit = e.copy()
+        let Tag.List(drops) = parse_snbt("[\{id:'minecraft:diamond',count:1\}]")! else fail AbiError { code: -1 }
+        var bytes = List<u8>()
+        encode_any(Tag.List(drops), mut bytes)
+        try ctx.event_set_field("drops", bytes)
+        try edit.set(ctx, "xp", 7i32)
+        try ctx.log(LOG_LEVEL_INFO, "death zombie looting={looting}")
+    } else {
+        if e.fields.contains("weapon") { fail AbiError { code: -1 } }
+        try ctx.log(LOG_LEVEL_INFO, "death zombie no credit")
+    }
 }
 "#
 
@@ -401,6 +430,45 @@ fn saved(rig: mut Rig, slot: i32) -> String {
     return answer(mut rig, "data get entity Steve Inventory[\{Slot:{slot}b\}]")
 }
 
+fn death(rig: mut Rig, at: usize, runtime: String) {
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule mob_drops true"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("tp Steve 0.5 -60 0.5 0 0"))
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:diamond_sword[minecraft:enchantments=\{\"minecraft:looting\":3\}]"))
+    rig.tick()
+    rig.accept_pending(at)
+    rig.tick()
+    rig.console(String("summon minecraft:zombie 0.5 -60 3.0 \{NoAI:1b,Health:1.0f,Tags:[\"melee\"]\}"))
+    rig.tick()
+    let zombie = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.client = 0 }
+    rig.send(at, packet(ServerboundAttack { entity_id: zombie }, State.Play))
+    rig.send(at, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    assert(line(lines(mut rig), "death") == "zombie looting=3", "{runtime}: lethal melee event")
+    if let d = rig.server.driver.value {
+        assert(d.host.plugins[0].guard.client != 0 and d.host.client == 0, "{runtime}: melee death did not use and clear the client budget")
+    } else {
+        panic("{runtime}: no plugins")
+    }
+    let diamond = answer(mut rig, "data get entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:diamond\"\}\},limit=1] Item.id")
+    assert(diamond.contains("minecraft:diamond"), "{runtime}: the edited drop: {diamond}")
+    let xp = answer(mut rig, "execute if entity @e[type=minecraft:experience_orb,nbt=\{Value:7s\}]")
+    if not xp.contains("Test passed") {
+        let any_orb = answer(mut rig, "data get entity @e[type=minecraft:experience_orb,limit=1]")
+        let player_xp = answer(mut rig, "data get entity Steve XpTotal")
+        panic("{runtime}: the edited XP: {xp}; orb: {any_orb}; player XP: {player_xp}")
+    }
+    rig.console(String("summon minecraft:zombie 0.5 -60 2.2 \{NoAI:1b,Tags:[\"environment\"]\}"))
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.client = 0 }
+    rig.console(String("kill @e[tag=environment]"))
+    rig.tick()
+    assert(line(lines(mut rig), "death") == "zombie no credit", "{runtime}: server-driven death without player credit")
+    let d = rig.server.driver.value else panic("{runtime}: no plugins")
+    assert(d.host.plugins[0].guard.client == 0 and d.host.client == 0, "{runtime}: console death used the client budget")
+}
+
 fn consume(rig: mut Rig, at: usize, runtime: String) {
     rig.console(String("gamerule natural_health_regeneration false"))
     rig.console(String("gamemode survival Steve"))
@@ -662,6 +730,7 @@ fn exercise(dir: String, runtime: String) {
     let box_picked = seen(mut c, rig, at, from, "box pick up")
     assert(box_picked.packets.is_empty(), "{runtime}: a box whose ruby is hashed as shown was resynced: {box_picked.packets}")
     consume(mut rig, at, runtime)
+    death(mut rig, at, runtime)
     stopped(mut rig)
 }
 
