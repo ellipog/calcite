@@ -39,7 +39,7 @@ import std.process.{Command, current_exe, which}
 import std.thread.{sleep}
 import storage.level.{DataPacks, VANILLA_FEATURES}
 import storage.symlinks.{AllowList}
-import test.play.{plugin_adoption, plugin_carry_new, plugin_carry_old, plugin_command_carry_new, plugin_command_carry_old, plugin_gate_help, plugin_io_replay, plugin_save_replay, plugin_service_session, registered_commands, registered_resources, regional_command_io}
+import test.play.{plugin_adoption, plugin_carry_new, plugin_carry_old, plugin_command_carry_new, plugin_command_carry_old, plugin_gate_help, plugin_io_lockstep, plugin_io_replay, plugin_save_replay, plugin_service_session, registered_commands, registered_resources, regional_command_io}
 import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped, use_on}
 import world.advancements.{Advancement, Advancements}
 import world.pos.{BlockPos}
@@ -604,6 +604,57 @@ fn called(token: u64, kind: u32, target: u64, step: mut i32) ! AbiError {
 }
 "#
 
+const IO_LOCKSTEP: str = #"
+import calcite.{AsyncOp, CALL_KIND_ASYNC, CALL_KIND_EVENT, EVENT_PLAYER_JOIN, GlobalCtx, LOG_LEVEL_INFO, Player, RegionCtx}
+import calcite.kit
+import calcite.kit.{FileOp, IoResult, Request, SqlValue}
+import std.bytes
+import std.nbt.{Tag}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    _ = GlobalCtx { token: token }.event_subscribe(EVENT_PLAYER_JOIN, 0)!
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = len
+    let ctx = RegionCtx { token: token }
+    if kind == CALL_KIND_EVENT {
+        _ = kit.file(ctx, FileOp.Read, "endpoint", [], 1)!
+        return 0
+    }
+    assert(kind == CALL_KIND_ASYNC)
+    let data = ctx.invocation_input()!
+    let raw = ctx.async_result(AsyncOp { raw: bytes.u64_le(data, 0) })!
+    let result = IoResult.read(raw)!
+    assert(result.ok, result.error)
+    ctx.log(LOG_LEVEL_INFO, "{target} {ctx.server_tick()!} {raw}")!
+    match target {
+        1 => _ = kit.http(ctx, Request.post(result.text()!, [0u8, 255]), 2)!,
+        2 => {
+            assert(result.status == 201 and result.data == [20u8, 0, 255])
+            _ = kit.sql(ctx, "CREATE TABLE writes (n INTEGER)", [], 3)!
+        },
+        3 => _ = kit.sql(ctx, "INSERT INTO writes VALUES (73)", [], 4)!,
+        4 => _ = kit.sql(ctx, "SELECT n FROM writes", [], 5)!,
+        5 => {
+            assert(result.rows.len() == 1 and result.rows[0].len() == 1)
+            let SqlValue.Int(n) = result.rows[0][0] else panic("expected an integer")
+            assert(n == 73)
+            _ = kit.file(ctx, FileOp.Append, "endpoint", [33u8], 6)!
+        },
+        6 => {
+            let player = Player { raw: ctx.server_players()![0].player }
+            ctx.player_send(player, kit.to_bytes(Tag.String(String("async I/O complete"))), false)!
+        },
+        _ => panic("unexpected callback {target}"),
+    }
+    return 0
+}
+"#
+
 const PENDING: str = #"
 import calcite.{CALL_KIND_ASYNC, CALL_KIND_MESSAGE, DATA_OWNER_GLOBAL, FILE_OP_APPEND, GlobalCtx, LIFETIME_SESSION, LOG_LEVEL_INFO, MESSAGE_TARGET_PLAYER, RegionCtx, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER}
 
@@ -659,7 +710,7 @@ fn build(dir: String, calx: String, id: str, source: str, dest: String, wasm: bo
     args.extend(["{id}.calx", "-o", join(dest.copy(), "{id}.{ext}")])
     let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     assert(result.status.success(), "{result.text()}{result.error_text()}")
-    let providers = if id == "live" or id == "carry" { ", \"providers\"" } else if id == "routes" { ", \"providers\", \"files\", \"net_http\"" } else if id == "notes" or id == "pending" { ", \"files\"" } else { "" }
+    let providers = if id == "live" or id == "carry" { ", \"providers\"" } else if id == "routes" { ", \"providers\", \"files\", \"net_http\"" } else if id == "notes" or id == "pending" { ", \"files\"" } else if id == "io_lockstep" { ", \"files\", \"net_http\", \"sqlite\"" } else { "" }
     write_text(join(dest.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"events\", \"commands\", \"persistence\", \"messaging\"{providers}]\n")!
 }
 
@@ -1465,6 +1516,20 @@ fn exercise(dir: String) {
             return
         }
         if mode.starts_with("io-") {
+            if mode.starts_with("io-lockstep-") {
+                let wasm = mode.starts_with("io-lockstep-wasm")
+                settings.dir = join(settings.dir.copy(), if wasm { "io-lockstep-wasm" } else { "io-lockstep-native" })
+                settings.trusted = ["io_lockstep"]
+                if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+                // A native library binds once per process; keep the HTTP listener in the recorder.
+                let replay = mode.ends_with("-replay")
+                let child: Command? = if replay { none } else {
+                    some(Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SESSION", "{mode}-replay"))
+                }
+                plugin_io_lockstep(settings, child)
+                if not replay { println("ok {mode}") }
+                return
+            }
             settings.dir = join(settings.dir.copy(), "notes-only")
             settings.trusted = ["notes"]
             let file = join(settings.dir.copy(), "notes/files/note")
@@ -1622,7 +1687,9 @@ pub fn main() {
         build(dir, calx, "carry", CARRY, join(plugins.copy(), "carry-only"))
         if which("wasm-ld") != none {
             build(dir, calx, "carry", CARRY, join(plugins.copy(), "carry-wasm-only"), true)
+            build(dir, calx, "io_lockstep", IO_LOCKSTEP, join(plugins.copy(), "io-lockstep-wasm"), true)
         }
+        build(dir, calx, "io_lockstep", IO_LOCKSTEP, join(plugins.copy(), "io-lockstep-native"))
         build(dir, calx, "notes", NOTES, join(plugins.copy(), "notes-only"))
         build(dir, calx, "pending", PENDING, join(plugins.copy(), "pending-only"))
         if let root = variable("CALCITE_BUILD_LIVE_FIXTURES") {
@@ -1635,6 +1702,11 @@ pub fn main() {
     let child = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).output()!
     assert(child.status.success(), "{child.text()}{child.error_text()}")
     var modes: List<str> = ["commands", "provider", "plans", "commands-io", "provider-io", "pending-resume", "pending-old", "pending-abort", "pending-new", "pending-replay", "stop", "stop-again", "hot", "hot-again", "flush", "record", "replay", "io-record", "io-replay", "io-unload"]
+    modes.push("io-lockstep-native")
+    if variable("CI") != none or variable("CALCITE_WASMTIME") != none {
+        assert(is_file(join(plugins.copy(), "io-lockstep-wasm/io_lockstep.wasm")), "missing WASM async replay fixture")
+        modes.push("io-lockstep-wasm")
+    }
     // The take-over stands in for the inherited sockets with Net.pair, which is Unix-only.
     if os() != "windows" {
         modes.push("carry-old")
@@ -1681,6 +1753,8 @@ pub fn main() {
             failed.push("{mode}: {run.text()}{run.error_text()}")
         } else if mode.ends_with("-warm") {
             println("ok {mode}")
+        } else if mode.starts_with("io-lockstep-") {
+            print(run.text())
         }
     }
     remove_dir_all(dir)!

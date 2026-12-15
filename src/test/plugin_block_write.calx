@@ -17,7 +17,7 @@ import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundBlockUpdate, ClientboundSectionBlocksUpdate, ClientboundSystemChat, ServerboundCommandSuggestion}
+import protocol.play.{ClientboundBlockUpdate, ClientboundSectionBlocksUpdate, ClientboundSetHealth, ClientboundSystemChat, ServerboundCommandSuggestion}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
 import server.i18n.{Locale}
@@ -32,8 +32,9 @@ import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers}
 import std.process.{Command, current_exe}
-import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, open_server, open_server_on, packet, stopped}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, open_server, open_server_on, packet, stopped, use_item, use_on}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, recorded_server, run_child_on}
+import world.pos.{BlockPos}
 
 const ID: str = "builder"
 const CAPABILITIES: str = "\"commands\", \"events\", \"world_write\""
@@ -41,7 +42,7 @@ const CAPABILITIES: str = "\"commands\", \"events\", \"world_write\""
 const BUILDER: str = #"
 import calcite.{AbiError, BlockBox, BlockPos, HEIGHTMAP_WORLD_SURFACE, Player, RegionCtx, World}
 import calcite.attrs.{command, on, plugin, task}
-import calcite.kit.{Event, Source, TaskOn, Text, schedule}
+import calcite.kit.{Event, Phrase, Source, TaskOn, Text, schedule}
 import std.bytes.{put_u32_le, u32_le}
 import std.nbt.{Tag}
 
@@ -64,12 +65,36 @@ pub struct Builder {
     wait: Wait
     due: Due
     completing: Completing
+    loot: Loot
+    consumed: Consumed
 }
 
 // The commands take block states as numbers, as the host doesn't name them yet.
 
 fn overworld(ctx: RegionCtx) -> World ! AbiError {
     return try ctx.world_by_name(String("minecraft:overworld"))
+}
+
+fn put_loot(ctx: RegionCtx, x: i32, state: i32, table: String, seed: i32) ! AbiError {
+    let world = try overworld(ctx)
+    let pos = BlockPos { x: x, y: -60, z: 1 }
+    if state >= 0 { try ctx.block_set(world, pos, u32.wrap(state), 3u32) }
+    try ctx.container_set_loot_table(world, pos, table, i64(seed))
+}
+
+@command("bloot")
+pub fn loot(ctx: RegionCtx, x: i32, state: i32, table: Phrase, seed: i32) -> Text {
+    return Text.plain(match put_loot(ctx, x, state, table.text, seed) { ok => "loot 0.", err(e) => "loot {e.code}." })
+}
+
+@on("item_consumed")
+pub fn consumed(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let Tag.Compound(stack) = e.fields["item"] else return
+    let Tag.String(id) = stack["id"] else return
+    if id == "minecraft:honey_bottle" {
+        try ctx.player_heal(player, 6.0f32)
+    }
 }
 
 // Each answer ends in a full stop, so that "status -1." isn't found in "status -11.".
@@ -356,6 +381,11 @@ impl LentWorlds for StubWorlds {
     fn states(self, dim: usize) -> u32 {
         _ = dim
         return 100u32
+    }
+
+    fn loot_container(self, dim: usize, state: u32) -> bool {
+        _ = dim
+        return state == 1u32
     }
 }
 
@@ -664,6 +694,55 @@ fn holds(rig: mut Rig, x: i32, y: i32, z: i32, predicate: str) -> bool {
     return answer(mut rig, "execute if block {x} {y} {z} {predicate}").contains("Test passed")
 }
 
+fn read_items(rig: mut Rig, x: i32, z: i32) -> String {
+    let text = answer(mut rig, "data get block {x} -60 {z} Items")
+    let prefix = " has the following block data: "
+    let at = text.find(prefix) ?? panic(text)
+    return text[at + prefix.len()..]
+}
+
+fn loot_and_heal(rig: mut Rig, steve: usize, runtime: String) {
+    let chest = state_of(mut rig, "minecraft:chest")
+    let table = "chests/simple_dungeon"
+    _ = expect(mut rig, steve, "bloot 2 -1 \"{table}\" 1", "loot -1.")
+    _ = expect(mut rig, steve, "bloot 2 -1 \"Bad:ID\" 1", "loot -1.")
+    _ = expect(mut rig, steve, "bloot 2 {chest} \"{table}\" 17", "loot 0.")
+    _ = expect(mut rig, steve, "bloot 2 -1 \"{table}\" 0", "loot 0.")
+    check(answer(mut rig, "data get block 2 -60 1 LootTableSeed").contains("Found no elements"), String("a zero seed was serialized"))
+    _ = expect(mut rig, steve, "bloot 2 -1 \"{table}\" 17", "loot 0.")
+    check(answer(mut rig, "data get block 2 -60 1 LootTable").contains("minecraft:{table}"), String("the plugin's table was not saved"))
+    check(answer(mut rig, "data get block 2 -60 1 LootTableSeed").contains("17L"), String("the plugin's seed was not saved"))
+    rig.console(String("setblock 0 -60 3 minecraft:chest"))
+    rig.console("data merge block 0 -60 3 \{LootTable:\"minecraft:{table}\",LootTableSeed:17L\}")
+    for (x, z, sequence) in [(0, 3, 11), (2, 1, 12)] {
+        rig.send(steve, use_on(BlockPos { x: x, y: -60, z: z }, sequence))
+        rig.tick_n(2)
+        check(answer(mut rig, "data get block {x} -60 {z} LootTable").contains("Found no elements"), "opening chest at {x}, {z} did not unpack it")
+    }
+    let rolled = read_items(mut rig, 2, 1)
+    check(rolled != "[]" and rolled == read_items(mut rig, 0, 3), "seeded loot differs from data merge: {rolled}")
+
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("attribute Steve minecraft:max_health base set 24"))
+    rig.console(String("damage Steve 10 minecraft:generic"))
+    rig.tick_n(2)
+    let names = packet_names(State.Play, Bound.Clientbound)
+    for (sequence, want) in [(13, 16.0f32), (14, 22.0f32), (15, 24.0f32)] {
+        rig.console(String("item replace entity Steve weapon.mainhand with minecraft:honey_bottle[minecraft:consumable=\{consume_seconds:0.0f\}]"))
+        rig.clients[steve].play_bytes = some([])
+        rig.send(steve, use_item(sequence, 0.0f32, 0.0f32))
+        rig.tick_n(3)
+        var sent = List<f32>()
+        for (id, bytes) in rig.clients[steve].play_bytes.take()! {
+            if names[usize.wrap(id)] != "set_health" { continue }
+            var reader = Reader.new(bytes.copy())
+            sent.push(ClientboundSetHealth.read(mut reader)!.health)
+        }
+        check(sent == [want], "{runtime}: health packets {sent}, expected {want}")
+    }
+    println("{runtime}: seeded container loot matches data merge, item consumption heals and clamps")
+}
+
 fn exercise(dir: String, runtime: String) {
     let wasm = runtime == "wasm"
     if wasm and not wasmtime() {
@@ -806,6 +885,8 @@ fn exercise(dir: String, runtime: String) {
     rig.tick()
     let suggested = rig.server.block_state_for_test(0, 5, -60, 38)
     check(suggested == s.stone, "the suggestion's block: {suggested}, stone {s.stone}")
+
+    loot_and_heal(mut rig, steve, runtime)
 
     // Last, as a WebAssembly plugin can't run again after a fault until it's reloaded: three
     // tasks in one step, of which only the first, which succeeds, sets its block.
