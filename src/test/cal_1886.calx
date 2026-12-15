@@ -13,6 +13,9 @@
 ///   aren't handed to the instance after.
 /// - `losers`: each kind's read at once, behind a load past the bound: each fails as its own bound
 ///   passes, and one line says so.
+/// - `unstarted`: chunk and entity jobs whose threads never started, sealed, the instance's close
+///   past the bound as their kind lets go last: the close's line comes back where a started
+///   thread's would.
 /// - `play`: a server whose Overworld's stores are an instance's that keeps what it's handed till
 ///   it's flushed. The save of its chunk passes the bound: the journal keeps the chunk through
 ///   every save after, as no flush says it's durable, one line says so, and the instance is
@@ -30,6 +33,10 @@
 /// - `seal`: the same server, a hot restart's seal, the close of its drain past the bound: the seal
 ///   gives the store held on, so the restart fails, its line is logged, and the server runs on,
 ///   the journal keeping what changes, the instance called no more.
+/// - `failed_close`, `failed_save`: the same server failing to start, its stores drained as a
+///   failed start drains them, the instance's last close, on the entities' IO thread, or a save
+///   the chunks' IO thread is in as the drain begins, past the bound: the drain's lines say which
+///   call it was, once, though nothing takes in what the threads did after it.
 /// - `words`: the two new lines in all five languages.
 module test.cal_1886
 
@@ -38,6 +45,8 @@ import chat.component.{Component}
 import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
 import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkJobs, Done}
+import server.entity_io.{EntityJobs}
 import server.i18n.{Locale, StoreEvent, log_rescue_recovering}
 import server.link.{Link}
 import server.log.{Entry, Look}
@@ -58,6 +67,7 @@ import storage.rescue.{JournalSetup, Recovery, RecoveryStores, StoreFor, dimensi
 import storage.store.{DimensionStores, InstanceRead, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners, store_line}
 import test.disconnect_journal_save.{stop_server}
 import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data}
+import test.world_store.{chunk_context}
 import world.pos.{BlockPos, ChunkPos}
 import world.random_sequences.{RandomSequences}
 
@@ -540,6 +550,62 @@ fn losers(dir: String) {
     println("ok losers")
 }
 
+// The IO threads' jobs of an instance's stores, none of their threads started, sealed as a hot
+// restart's seal or a failed start's drain seals them, the instance's close past the bound as the
+// last kind lets go: the seal fails as the bound passes, and the close's line comes back where a
+// started thread's would, for the server to log. First with the entities' store the last to let
+// go, then the chunks'.
+fn unstarted(dir: String) {
+    let net = Net.new()!
+    let case = "{dir}/unstarted-entities"
+    make_dir_all(case.copy())!
+    tell(case.copy(), "close")
+    var owners = StoreOwners.new()
+    owners.set_call_bound_for_test(BOUND_NS)
+    var stores = owners.open_instance(overworld(), slow(case.copy(), false))!
+    var chunk = stores.take(RecordKind.Chunk) ?? panic("cal_1886: unstarted: no chunk store")
+    var poi = stores.take(RecordKind.Poi) ?? panic("cal_1886: unstarted: no POI store")
+    // A read, which opens the instance, so there's one to close.
+    var read_lines = List<Entry>()
+    _ = chunk.read_chunk(origin(), mut read_lines)
+    check(chunk.close() == none and poi.close() == none, String("unstarted: the chunk or POI store didn't close"))
+    let entity_store = stores.take(RecordKind.Entities) ?? panic("cal_1886: unstarted: no entity store")
+    var entities = EntityJobs.entities_with_store(entity_store, Compression.Deflate, net.waker()!, false)
+    let began = now()
+    let sealed = entities.seal()
+    let took = now().nanos_since(began)
+    check(sealed != none and took >= BOUND_NS and took < SLOW_NS, "unstarted: the entities' seal gave {sealed} in {took / 1000000} ms")
+    let entity_lines = entities.take_lines()
+    check(late_lines(entity_lines.copy()) == [late(RecordKind.Entities, "close")], "unstarted: the entities' lines are {shown(entity_lines)}")
+    wait_for_call(case.copy(), "close done")
+
+    let chunk_case = "{dir}/unstarted-chunks"
+    make_dir_all(chunk_case.copy())!
+    tell(chunk_case.copy(), "close")
+    var chunk_owners = StoreOwners.new()
+    chunk_owners.set_call_bound_for_test(BOUND_NS)
+    var chunk_stores = chunk_owners.open_instance(overworld(), slow(chunk_case.copy(), false))!
+    var other_entities = chunk_stores.take(RecordKind.Entities) ?? panic("cal_1886: unstarted: no entity store")
+    var other_poi = chunk_stores.take(RecordKind.Poi) ?? panic("cal_1886: unstarted: no POI store")
+    var other_lines = List<Entry>()
+    _ = other_entities.read_chunk(origin(), mut other_lines)
+    check(other_entities.close() == none and other_poi.close() == none, String("unstarted: the entity or POI store didn't close"))
+    let chunk_store = chunk_stores.take(RecordKind.Chunk) ?? panic("cal_1886: unstarted: no chunk store")
+    var chunks = ChunkJobs.with_store(chunk_store, chunk_context(), none, net.waker()!, 1)
+    let (chunk_why, let_go) = chunks.seal()
+    check(chunk_why != none and not let_go, "unstarted: the chunks' seal gave {chunk_why}, let go: {let_go}")
+    var logged = List<Entry>()
+    var done = chunks.take_done()
+    while let d = done.pop_first() {
+        if let Done.Logged(e) = d {
+            logged.push(e.copy())
+        }
+    }
+    check(late_lines(logged.copy()) == [late(RecordKind.Chunk, "close")], "unstarted: the chunks' lines are {shown(logged)}")
+    wait_for_call(chunk_case.copy(), "close done")
+    println("ok unstarted")
+}
+
 // The stores recovery is given for `case`'s world: the Overworld's a `Slow` that writes at once,
 // its bound `bound_ns`, or the default where that's none, and the other dimensions' their own
 // region files. A line it's told at once is added to the instance's calls, so its order shows.
@@ -995,6 +1061,52 @@ fn sealing() {
     println("ok seal")
 }
 
+// The server of `failed_close` or `failed_save`, `what`, in the child: one that fails to start
+// once its world's stores are open, its stores drained as `failed_to_start` drains them, a call
+// of the drain past the bound. With `failed_close`, the instance's close, which the entities' IO
+// thread makes as the last kind to let go; with `failed_save`, the save of the chunk the chunks'
+// IO thread is writing as the drain begins. Nothing takes in what the threads did after the
+// drain, and its lines say which call it was, once. Then the process is cut off.
+fn failed_child(what: str) {
+    let case = folder_of(what)
+    let v = load_vanilla_data()
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    owners.set_call_bound_for_test(BOUND_NS)
+    var rig = served(v, net, mut owners, what)
+    let from = calls_in(case.copy()).len()
+    let saving = what == "failed_save"
+    let (call, said, done, kind) = if saving { ("save region", "save", "save region done", RecordKind.Chunk) } else { ("close", "close", "close done", RecordKind.Entities) }
+    tell(case.copy(), call)
+    if saving {
+        // The chunk changed and saved, the server stepped till its IO thread is in the save, well
+        // before the bound passes.
+        rig.console(String("setblock 0 -55 0 minecraft:iron_block"))
+        rig.console(String("save-all"))
+        let began = now()
+        while not calls_from(case.copy(), from).contains(String(call)) {
+            check(now().nanos_since(began) < 10000000000, "{what}: the chunk's save never came to the instance: {calls_from(case.copy(), from)}")
+            rig.tick()
+        }
+    }
+    let lines = rig.server.drain_instances()
+    check(late_lines(lines.copy()) == [late(kind, said)], "{what}: the drain's late calls' lines are {late_lines(lines.copy())}: {shown(lines.copy())}")
+    wait_for_call(case.copy(), done)
+    let calls = calls_from(case.copy(), from)
+    check(calls.len() >= 2 and calls[calls.len() - 2] == call, "{what}: the instance was called for {calls}")
+    _ = rig
+    _ = owners
+    exit(KILLED)
+}
+
+fn failing(what: str) {
+    let case = fresh(what)
+    let out = Command.new(current_exe()).arg("cal_1886").env("CAL_1886_CHILD", what).output()!
+    check(out.status.code == some(i32(KILLED)), "{what}: the server wasn't cut off: {out.status}: {out.text()}{out.error_text()}")
+    remove_dir_all(case)!
+    println("ok {what}")
+}
+
 fn words() {
     var seen = List<String>()
     for loc in [Locale.En, Locale.Zh, Locale.Ja, Locale.Es, Locale.Pt] {
@@ -1017,6 +1129,10 @@ pub fn main() {
             peek_child()
         } else if child == "seal" {
             seal_child()
+        } else if child == "failed_close" {
+            failed_child("failed_close")
+        } else if child == "failed_save" {
+            failed_child("failed_save")
         } else {
             drain_child()
         }
@@ -1030,10 +1146,13 @@ pub fn main() {
     unit(dir.copy())
     batching(dir.copy())
     losers(dir.copy())
+    unstarted(dir.copy())
     remove_dir_all(dir)!
     play()
     drain()
     peek()
     sealing()
+    failing("failed_close")
+    failing("failed_save")
     println("ok")
 }
