@@ -679,7 +679,7 @@ fn censor(ctx: NetCtx, data: List<u8>) ! AbiError {
 "#
 
 const HERALD: str = #"
-import calcite.{AbiError, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, ConfigTask, Connection, DIRECTION_CLIENTBOUND, GlobalCtx, LOG_LEVEL_INFO, NetCtx, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_PLAY, PROTOCOL_STATE_STATUS, Player, REGISTRY_BLOCK, RegionCtx, Subscription, VIRTUAL_KIND_FAKE_BLOCK}
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, ConfigTask, Connection, DIRECTION_CLIENTBOUND, GlobalCtx, LOG_LEVEL_INFO, NetCtx, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_PLAY, PROTOCOL_STATE_STATUS, Player, REGISTRY_BLOCK, RegionCtx, Subscription, VIRTUAL_KIND_FAKE_BLOCK}
 import calcite.attrs.{command, on, plugin}
 import calcite.kit.{Event, Part, Source, Text, to_bytes}
 import std.nbt.{Tag}
@@ -700,6 +700,9 @@ const SET_ENTITY_DATA: u32 = 102
 const SYSTEM_CHAT: u32 = 125
 // Status's.
 const STATUS_RESPONSE: u32 = 0
+// Configuration's.
+const REGISTRY_DATA: u32 = 7
+const UPDATE_TAGS: u32 = 14
 
 // The interceptions, made first and in this order, so their subscriptions' indices. The host
 // numbers subscriptions across all its plugins, and the herald loads alone.
@@ -708,6 +711,8 @@ const BLOCK: u64 = 1
 const DATA: u64 = 2
 const CHUNK: u64 = 3
 const STATUS: u64 = 4
+const REGISTRIES: u64 = 5
+const TAGS: u64 = 6
 
 // The current connection, in a net call.
 const CURRENT: u64 = 0x0900000000000000
@@ -756,8 +761,9 @@ fn holds(data: List<u8>, word: str) -> bool {
     return false
 }
 
-// System chats, block updates, entity data and chunks the server sends. Block updates and chunks
-// start off for every connection, and each player's join turns them on as `joined` says.
+// System chats, block updates, entity data and chunks the server sends, and configuration's
+// registries and tags, which it can only watch. Block updates and chunks start off for every
+// connection, and each player's join turns them on as `joined` says.
 pub struct Hooks {}
 
 impl Part for Hooks {
@@ -769,6 +775,9 @@ impl Part for Hooks {
         }
         let listed = try ctx.packet_intercept(PROTOCOL_STATE_STATUS, DIRECTION_CLIENTBOUND, STATUS_RESPONSE, PRIORITY_NORMAL)
         if listed.raw != sub(STATUS).raw { try ctx.log(LOG_LEVEL_INFO, "the status's subscription is {listed.raw}") }
+        let registries = try ctx.packet_intercept(PROTOCOL_STATE_CONFIGURATION, DIRECTION_CLIENTBOUND, REGISTRY_DATA, PRIORITY_OBSERVE)
+        let tags = try ctx.packet_intercept(PROTOCOL_STATE_CONFIGURATION, DIRECTION_CLIENTBOUND, UPDATE_TAGS, PRIORITY_OBSERVE)
+        if registries.raw != sub(REGISTRIES).raw or tags.raw != sub(TAGS).raw { try ctx.log(LOG_LEVEL_INFO, "the configuration's subscriptions are {registries.raw} {tags.raw}") }
         try ctx.packet_intercept_for(sub(BLOCK), 0, false)
         try ctx.packet_intercept_for(sub(CHUNK), 0, false)
         // The bundle delimiter is the server's alone, and keep_alive can only be watched. A
@@ -811,7 +820,8 @@ fn remap(ctx: NetCtx, task: ConfigTask) ! AbiError {
 // A plain chat is logged as `chat` and its text: `spin` runs till its budget's spent, `secret`
 // reads `hidden`, `drop` is dropped and `echo` is followed by `echoed`. A block update is logged
 // with its x and state: at x 5 it's stone, at x 6 its state doesn't read. Entity data that holds
-// `hush` is dropped, and a chunk can't be. The server list's text is `heralded`.
+// `hush` is dropped, and a chunk can't be. The server list's text is `heralded`. Configuration's
+// registries and tags are logged as `config registry` and `config tags`.
 fn heard(ctx: NetCtx, index: u64, data: List<u8>) ! AbiError {
     if index == CHAT {
         if data.len() < 4 or data[0] != 8 { return }
@@ -872,6 +882,10 @@ fn heard(ctx: NetCtx, index: u64, data: List<u8>) ! AbiError {
         var body: List<u8> = [u8.wrap(json.len())]
         body.extend(json)
         try ctx.packet_replace(body)
+    } else if index == REGISTRIES {
+        try ctx.log(LOG_LEVEL_INFO, "config registry")
+    } else if index == TAGS {
+        try ctx.log(LOG_LEVEL_INFO, "config tags")
     }
 }
 
@@ -2752,15 +2766,31 @@ fn herald_guard(rig: Rig) -> (u64, bool, u64) {
     return (d.host.plugins[i].guard.metrics().calls, d.host.plugins[i].enabled, d.host.plugins[i].guard.faults)
 }
 
+// What `heralded` and its replays compress packets from, under most registries' size, so a
+// client without IDs of its own would be sent those from one copy compressed for every client.
+const HERALD_COMPRESSION: i32 = 64
+
 // The herald on a live server, recorded in `herald.log` for `herald_replayed` (CAL-2072). Each
 // packet the server sends reaches it on the connections it's on for, before the client's own IDs:
-// a chat it replaces or drops reaches Steve so, and what it sends goes after; Alex, whose chats it
-// turned off, hears each as said. Entity data it drops leaves the bundle around it whole. A block
-// update it rewrites reaches Steve rewritten, and one whose state doesn't read reaches him as it
-// was, said once. A fake block is a packet like any other, and a chunk can't be dropped.
+// every registry and tag either player is sent as it configures, with compression on; a chat it
+// replaces or drops reaches Steve so, and what it sends goes after; Alex, whose chats it turned
+// off, hears each as said. Entity data it drops leaves the bundle around it whole. A block update
+// it rewrites reaches Steve rewritten, and one whose state doesn't read reaches him as it was,
+// said once. A fake block is a packet like any other, and a chunk can't be dropped.
 fn heralded(dir: String) {
     let net = Net.new()!
-    var server = open_server_on(load_vanilla_data(), Link.record(net), join(dir.copy(), "world"), true)
+    let v = load_vanilla_data()
+    // The registries and tags each player is sent, as it has the core pack.
+    var registries: usize = 0
+    var tags: usize = 0
+    for p in v.configuration.synced {
+        if p[0] == 7 {
+            registries += 1
+        } else if p[0] == 14 {
+            tags += 1
+        }
+    }
+    var server = open_server_on(v, Link.record(net), join(dir.copy(), "world"), true, compression: HERALD_COMPRESSION)
     server.install_plugins(herald_host(dir.copy(), false, 5000))
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
@@ -2771,8 +2801,12 @@ fn heralded(dir: String) {
     rig.tick()
     let joining = herald_lines(mut rig)
     for line in joining {
-        assert(line.starts_with("chunk ") or line.starts_with("block "), "the herald as they joined: {joining}")
+        assert(line.starts_with("chunk ") or line.starts_with("block ") or line.starts_with("config "), "the herald as they joined: {joining}")
     }
+    // It heard every registry and tag either was sent, Alex, with no IDs of its own, too.
+    let heard_registries = starting(joining, "config registry").len()
+    let heard_tags = starting(joining, "config tags").len()
+    assert(registries > 0 and tags > 0 and heard_registries == 2 * registries and heard_tags == 2 * tags, "the herald heard {heard_registries} registries and {heard_tags} tags, of {registries} and {tags} each player was sent")
     // The server list's answer reaches it too.
     let listed = ping(mut rig)
     assert(listed.contains("heralded"), "the status the herald changed: {listed}")
@@ -2889,7 +2923,7 @@ fn herald_replayed(dir: String) {
     let prior = unsafe { workers() }
     set_workers(threads)
     let log = read(join(dir.copy(), "herald.log"))!
-    var server = open_server_on(load_vanilla_data(), Link.replay(log)!, join(dir.copy(), "replay-{threads}"), true, false)
+    var server = open_server_on(load_vanilla_data(), Link.replay(log)!, join(dir.copy(), "replay-{threads}"), true, false, compression: HERALD_COMPRESSION)
     server.install_plugins(herald_host(dir.copy(), true, 5000))
     let report = server.replay_all()
     assert(report.same(), "{threads} workers: {report.to_string()}")
