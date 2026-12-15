@@ -1,11 +1,11 @@
 ---
 title: Complementos de ejemplo
-description: Cinco plugins pequeños usados para diseñar Calx y la API del host. Hogares está portado al SDK de plugins (API 1.0) y compila; los otros cuatro son borradores en Calx proyectado.
+description: Hogares y Filtro de chat compilan con el SDK (API 1.0); los otros tres son borradores.
 ---
 
 # Complementos de ejemplo
 
-Estos cinco plugins se escribieron primero, en una sintaxis proyectada de Calx, antes de que existieran el lenguaje o la API del host (`P0.1`). Escribirlos mostró lo que ambos necesitan. Hogares ya está portado al SDK de plugins (API 1.0): compila como biblioteca nativa o como WebAssembly, y las pruebas de Calcite ejecutan ambas versiones en un servidor de prueba. Los otros cuatro siguen siendo borradores. La Fase 7 también los porta, y los cinco forman parte del criterio de aceptación del host de plugins (G7.1), que todavía no se ha cumplido. En la Fase 9 se convierten en tutoriales.
+Estos cinco plugins se escribieron primero, en una sintaxis proyectada de Calx, antes de que existieran el lenguaje o la API del host (`P0.1`). Escribirlos mostró lo que ambos necesitan. Hogares y Filtro de chat compilan como bibliotecas nativas o WebAssembly con el SDK (API 1.0). Calcite prueba ambas versiones en un servidor de prueba. Los otros tres siguen siendo borradores. La Fase 7 también los porta, y los cinco forman parte del criterio de aceptación del host de plugins (G7.1), que todavía no se ha cumplido. En la Fase 9 se convierten en tutoriales.
 
 | Complemento | Qué pone a prueba | Archivo |
 | --- | --- | --- |
@@ -15,7 +15,11 @@ Estos cinco plugins se escribieron primero, en una sintaxis proyectada de Calx, 
 | Solicitudes de teletransporte (teletransporte entre regiones) | Mensajes entre instancias de región, traspaso de un jugador a otra región | [`tpa/tpa.calx`](tpa/tpa.calx) |
 | Suministros aéreos (evento temporal del mundo) | Planificador, instancia global, difusión a todas las regiones | [`supplydrop/supplydrop.calx`](supplydrop/supplydrop.calx) |
 
-Hogares compila con el SDK, con su manifiesto en [`homes/homes.toml`](homes/homes.toml) y su paquete en [`homes/calx.toml`](homes/calx.toml). Los otros cuatro no compilan: su sintaxis es un borrador para fijar en `CALX_SPEC.md` v0, y sus llamadas son un borrador para el esquema de la API del host ([`../api/HOST_API.md`](../api/HOST_API.md)). El resto de esta página trata de los borradores y de lo que mostró escribirlos.
+Hogares compila con el SDK, con su manifiesto en [`homes/homes.toml`](homes/homes.toml) y su paquete en [`homes/calx.toml`](homes/calx.toml).
+
+Filtro de chat usa [`chatfilter/chatfilter.toml`](chatfilter/chatfilter.toml) y [`chatfilter/calx.toml`](chatfilter/calx.toml). Desde `chatfilter/`, ejecuta `calx build --plugin chatfilter.calx` o `calx build --target wasm32 chatfilter.calx`. Instala el binario junto a `chatfilter.toml` y configura `words`, `action` (`mask`, `block` o `strike`), `strikes_to_mute` y `mute_minutes` en `plugins/chatfilter/config.toml`. Por defecto, la lista de palabras está vacía. La máscara cambia lo que ven los destinatarios, no el texto firmado que reciben. Los operadores pueden usar `/chatfilter mute <player> [minutes]` y `/chatfilter unmute <player>`.
+
+El resto de esta página describe los tres borradores.
 
 ## Cómo se estructura un plugin {#how-a-plugin-is-laid-out}
 
