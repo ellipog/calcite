@@ -14,12 +14,15 @@ import plugin.directory_sign.{Context, DocType, INDEX_LIFETIME_MAX, KEYS_LIFETIM
 import plugin.directory_store.{ReleasePin}
 import std.bytes.{from_hex, hex}
 import std.crypto.{Ed25519Key}
-import std.fs.{current_dir, is_file, read_text}
+import std.env.{variable}
+import std.fs.{current_dir, is_file, read_text, remove_file, write_text}
 import std.hash.{sha256}
 import std.json
 import std.json.{Json}
 import std.json.schema.{Draft, Registry, Validator}
 import std.path
+import std.process.{Command, which}
+import std.uuid.{Uuid}
 import std.zip.{Writer}
 
 const NOW: i64 = 1797206400
@@ -436,7 +439,7 @@ fn trust_chain() {
     let keys = keys_doc(c, 3, NOW - DAY, NOW + 365 * DAY)
     let good = index_doc(c, 10, NOW + 6 * DAY, c.releases.copy(), [withdrawn_one()])
     let idx = trusted_index(c, keys.copy(), good.copy(), Seen {})
-    check(idx.sequence == 10 and idx.keys_sequence == 3 and idx.releases.len() == 3 and idx.withdrawn.len() == 1, "the index as signed")
+    check(idx.sequence == 10 and idx.keys_sequence == 3 and idx.release_count() == 3 and idx.withdrawn.len() == 1, "the index as signed")
     check(idx.seen.keys == 3 and idx.seen.keys_sha256 == digest_of(keys.copy()) and idx.seen.index == 10 and idx.seen.index_sha256 == digest_of(good.copy()), "what to remember")
     check(idx.seen.index_key == hex(key(2).public_key().bytes()), "the key that signed the index: {idx.seen.index_key}")
     check(trusted_index(c, keys.copy(), good.copy(), idx.seen.copy()).sequence == 10, "the same documents again")
@@ -569,7 +572,7 @@ fn indexes(c: Chain, keys: Json, good: Json, seen: Seen) {
 
     refuses(c, keys.copy(), online_signed(c, set_top(doc, "schema_version", Json.Int(2))), Seen {}, "index.json isn't schema version 1", "index schema version 2")
     // A member a later v1 adds is passed over.
-    check(trusted_index(c, keys.copy(), online_signed(c, set_top(doc, "spare", Json.Null)), Seen {}).releases.len() == 3, "an unknown index member")
+    check(trusted_index(c, keys.copy(), online_signed(c, set_top(doc, "spare", Json.Null)), Seen {}).release_count() == 3, "an unknown index member")
     // It's passed over only once signed: one added after signing breaks the signature.
     refuses(c, keys.copy(), set_top(online_signed(c, doc.copy()), "spare", Json.Null), Seen {}, bad_signature, "an index member added after signing")
     refuses(c, keys.copy(), index_at(c, 10, NOW + DAY, NOW + DAY, c.releases.copy(), List<Withdrawn>()), Seen {}, "index.json doesn't expire after it was issued", "an index issued as it expires")
@@ -879,10 +882,10 @@ fn entries(c: Chain, keys: Json) {
     let blank_name = with_entry(c, restamped(c, set_top(first.entry, "name", Json.Str(String.from_utf8([0xE3u8, 0x80u8, 0x80u8].to_list()) ?? panic("U+3000")))))
     refuses(c, keys.copy(), blank_name, Seen {}, String("release 1 has no name entry-v1 allows"), "a name of an ideographic space")
     let long_name = with_entry(c, restamped(c, set_top(first.entry, "name", Json.Str(String("é").repeat(256)))))
-    check(trusted_index(c, keys.copy(), long_name, Seen {}).releases.len() == 3, "a name of 256 two-byte characters")
+    check(trusted_index(c, keys.copy(), long_name, Seen {}).release_count() == 3, "a name of 256 two-byte characters")
     // Members a later v1 adds to an entry are passed over.
     let spare = with_entry(c, restamped(c, set_top(set_top(first.entry, "spare", Json.Null), "media", Json.Array(List<Json>()))))
-    check(trusted_index(c, keys.copy(), spare, Seen {}).releases.len() == 3, "unknown entry members")
+    check(trusted_index(c, keys.copy(), spare, Seen {}).release_count() == 3, "unknown entry members")
     refuses(c, keys.copy(), with_entry(c, set_top(first.entry, "spare", Json.Null)), Seen {}, bad_signature, "an entry member added after signing")
     refuses(c, keys.copy(), with_entry(c, set_in(first.entry, "approval", "spare", Json.Null)), Seen {}, bad_signature, "an approval member added after signing")
 
@@ -896,7 +899,7 @@ fn entries(c: Chain, keys: Json) {
         refuses(c, keys.copy(), with_entry(c, restamped(c, set_in(first.entry, "approval", name, value))), Seen {}, String(want), "approval {name}")
     }
     let spare_approval = with_entry(c, restamped(c, set_in(first.entry, "approval", "spare", Json.Null)))
-    check(trusted_index(c, keys.copy(), spare_approval, Seen {}).releases.len() == 3, "an unknown approval member")
+    check(trusted_index(c, keys.copy(), spare_approval, Seen {}).release_count() == 3, "an unknown approval member")
     refuses(c, keys.copy(), with_entry(c, restamped(c, drop_in(first.entry, "approval", "size"))), Seen {}, "release 1 has no size", "no size")
     for version in bad_versions() {
         refuses(c, keys.copy(), with_entry(c, restamped(c, set_in(first.entry, "approval", "version", Json.Str(version.copy())))), Seen {}, "release 1 has no version entry-v1 allows", "version `{version}`")
@@ -905,7 +908,7 @@ fn entries(c: Chain, keys: Json) {
     }
     for version in ["1.0.0", "1.2.3-rc.1", "1.0.0-x-y", "0.0.0", "18446744073709551615.0.0"] {
         let accepted = with_entry(c, restamped(c, set_in(first.entry, "approval", "version", Json.Str(String(version)))))
-        check(trusted_index(c, keys.copy(), accepted, Seen {}).releases[0].version == version, "version {version}")
+        check(trusted_index(c, keys.copy(), accepted, Seen {}).releases()[0].version == version, "version {version}")
     }
 
     // Withdrawals, and the list items themselves.
@@ -916,7 +919,7 @@ fn entries(c: Chain, keys: Json) {
     let reason = trusted_index(c, keys.copy(), online_signed(c, parse(base.replace(#"{"order":2,"#, #"{"order":2,"reason":"private","#))), Seen {})
     check(reason.withdrawn.len() == 1, "an unknown withdrawn member")
     let spare_release = trusted_index(c, keys.copy(), online_signed(c, parse(base.replace(#"{"order":1,"entry""#, #"{"order":1,"spare":1,"entry""#))), Seen {})
-    check(spare_release.releases.len() == 3, "an unknown release member")
+    check(spare_release.release_count() == 3, "an unknown release member")
 
     // Orders and SHA-256s are unique across both lists.
     var twice = c.releases.copy()
@@ -994,6 +997,34 @@ fn repo_root() -> String {
         }
         dir = up
     }
+}
+
+fn release_list_is_private() {
+    let calx = variable("CALX") ?? which("calx") ?? panic("no calx for the release-list privacy check")
+    let root = repo_root()
+    let suffix = "{Uuid.random()}".replace("-", "")
+    let file = path.join(root.copy(), "src/check_release_privacy_{suffix}.calx")
+    write_text(file.copy(), #"
+import plugin.directory_index.{Index}
+
+pub fn clear(input: own Index) -> usize {
+    var index = input
+    index.listed_releases = []
+    return index.release_count()
+}
+
+pub fn main() {}
+"#)!
+    let checked = match Command.new(calx).args([String("check"), file.copy()]).dir(root).timeout(60000).output() {
+        ok(output) => output,
+        err(e) => {
+            remove_file(file)!
+            panic("checking release-list privacy: {e}")
+        },
+    }
+    remove_file(file)!
+    let diagnostics = checked.error_text()
+    check(not checked.status.success() and diagnostics.contains("private") and diagnostics.contains("listed_releases"), "verified membership must be private: {diagnostics}")
 }
 
 fn schema(file: str) -> Json {
@@ -1133,6 +1164,11 @@ fn selection() {
     var unsigned = one.copy()
     unsigned.entry = Json.Null
     check(match idx.verified_blob(unsigned, c.bundles[0].copy()) { ok(_) => false, err(_) => true }, "a release without its signed entry")
+    var copied = idx.releases()
+    let made = Release { order: 99, id: one.id.copy(), version: one.version.copy(), sha256: one.sha256.copy(), size: one.size, entry: Json.Null }
+    copied[0] = made.copy()
+    check(copied[0] == made and idx.contains_release(one.copy()), "editing the release view does not change verified membership")
+    check(match idx.verified_blob(made, c.bundles[0].copy()) { ok(_) => false, err(_) => true }, "a hand-built release cannot verify through the copied list")
     var largest = one.copy()
     largest.size = i64.wrap(BUNDLE_MAX)
     check(download_limit(largest) == some(BUNDLE_MAX), "a bundle of the largest size")
@@ -1167,7 +1203,7 @@ fn blob_refusal(c: Chain, r: own Release, bytes: own List<u8>) -> String {
         err(p) => return "index: {p.describe()}",
     }
     // What the index lists, which may be read differently from what was signed.
-    if index.releases.len() != 1 or index.releases[0] != listed {
+    if index.release_count() != 1 or index.releases()[0] != listed {
         return String("index: the release reads back otherwise")
     }
     return match index.verified_blob(listed, bytes) {
@@ -1219,9 +1255,9 @@ fn entry_rules() {
         ("capabilities", #"["commands", "persistence"]"#, "capabilities"),
         ("port", PORT, "a port"),
     ] {
-        check(trusted_index(c, keys.copy(), with_member(c, name, String(text)), Seen {}).releases.len() == 3, what)
+        check(trusted_index(c, keys.copy(), with_member(c, name, String(text)), Seen {}).release_count() == 3, what)
     }
-    check(trusted_index(c, keys.copy(), with_member(c, "compatibility", "[{ROW}, {CLIENT_ROW}]"), Seen {}).releases.len() == 3, "a row for a client mod")
+    check(trusted_index(c, keys.copy(), with_member(c, "compatibility", "[{ROW}, {CLIENT_ROW}]"), Seen {}).release_count() == 3, "a row for a client mod")
     let bad_target = "release 1 gives a target a badge entry-v1 doesn't allow for it"
     let bad_capability = "release 1 lists a capability entry-v1 doesn't allow, or one twice"
     for (name, text, want) in [
@@ -1271,6 +1307,7 @@ pub fn main() {
     signatures()
     trust_chain()
     selection()
+    release_list_is_private()
     limits()
     entry_rules()
     println("ok")
