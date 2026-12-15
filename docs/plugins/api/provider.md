@@ -153,7 +153,7 @@ Sets a mob type's malus for a path type, vanilla's `setPathfindingMalus`, in eve
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 157 | 1.0 | global, load phase only | `providers` | `providers` | version-resilient |
+| 158 | 1.0 | global, load phase only | `providers` | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_path_malus_set(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t path_type, float malus);
@@ -173,7 +173,7 @@ Gives a block state, a custom block's included, the path type pathfinding gives 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 158 | 1.0 | global, load phase only | `providers` | `providers` | version-resilient |
+| 159 | 1.0 | global, load phase only | `providers` | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_path_block_type_set(uint64_t ctx, uint32_t state, uint32_t path_type);
