@@ -161,7 +161,7 @@ Neither `--dev` nor `compile-source-plugins` grants trust. Calcite checks trust 
 
 The official directory, `official`, is trusted only through the root keys built into Calcite. No setting adds one: root keys set beside it stop `update --plugins`. With another address it's a mirror, checked against those same keys.
 
-A directory of your own needs its own ID, its address and at least one root key. `calx src/directory/keys.calx public ROOT.pem` prints a root key's public key. An ID that is `official` in other letters, such as `Official`, is refused.
+A directory of your own needs its own ID, its address and at least one root key. `calx src/directory/keys.calx public ROOT.pem` prints a root key's public key. An ID that is `official` with other capitals, such as `Official`, is refused.
 
 Settings that can't be used don't stop the server: it logs what's wrong as it starts, and `update --plugins` stops with that reason, without updating Calcite, until they're fixed. What was seen of each directory is kept in `plugin-directory/` beside the world, by its ID.
 
