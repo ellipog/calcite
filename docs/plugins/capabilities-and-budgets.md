@@ -38,6 +38,7 @@ A plugin that asks for a capability it isn't granted still loads. The console na
 | A call for what a client sent, such as a `"player_move"` handler | The tick budget for each call, with each client's calls held to a share of one more tick budget ([floods](events.md#floods)) |
 | A world generation stage | The worldgen budget, 500 ms by default, for each chunk stage |
 | Another plugin's call of one of its [services](services.md#time) | The tick budget for each call, apart from its own calls in the tick, and no more than its caller has left less 1 ms |
+| A `"mob_ai"` [layer](providers.md#wraps) that the layer before it hands a call on to | What the plugin's tick budget has left, as for its other calls in the tick, and no more than its caller has left less 1 ms. Its time isn't charged to its caller. |
 | `on_load` and `on_unload` | 5 s, or 500 ms for a WebAssembly plugin |
 
 Once a plugin's calls in a tick have spent its tick budget, its later calls in that tick are skipped, with no fault.
