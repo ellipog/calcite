@@ -60,6 +60,9 @@ permissions = "ranks"
 | `provider_call_next(provider, input)` | 下一个提供者对当前操作的输出。 | `unsupported`。 |
 | `provider_call_vanilla(provider, input)` | 原版对当前操作的输出。 | `unsupported`。 |
 | `permission_invalidate()` | 无。所有缓存的权限答复失效，在线玩家会收到新的命令树。在玩家的等级变化后调用。 | 除非本插件是正在使用的权限提供者，否则返回 `denied`；在权限检查期间调用也返回 `denied`。 |
+| `goal_remove(target, selector, goal, priority)` | 无。按[生物 goal](#mob-goals) 所述，从某种生物的 goal 中移除一个 goal。 | 没有 `providers` 时返回 `missing_capability`。没有任何原版 goal 使用的名字返回 `not_found`。不由 goal 驱动的生物类型（如村民）返回 `unsupported`。0 和 1 以外的选择器、`*` 或不是命名空间 ID 的目标、小于 -1 的优先级，返回 `bad_argument`。已被之前的修改覆盖的 goal 返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
+| `goal_move(target, selector, goal, priority, to)` | 无。把该 goal 的优先级改为 `to`。 | 与 `goal_remove` 相同，另外小于 0 的 `to` 返回 `bad_argument`。 |
+| `goal_add(target, selector, priority, flags, every_tick)` | goal 的句柄，即它的 `goal` 调用的目标。`@goal` 会在插件加载时替你完成。 | 与 `goal_remove` 相同但没有 `not_found`，另外小于 0 的优先级或不是 1、2、4、8 之和的 flags 返回 `bad_argument`。 |
 
 宿主尚未实现：`provider_call_next`、`provider_call_vanilla`、`auth_complete`。它们返回 `unsupported`。
 
@@ -128,6 +131,78 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 
 这两种调用都不能调用服务：`service_call` 返回 `denied`。
 
+## 生物 goal {#mob-goals}
+
+插件可以在不接管其 AI 的情况下修改由 goal 驱动的生物类型的 goal：用 `goal_remove` 移除一个原版 goal，用 `goal_move` 给某个 goal 换一个优先级，或用 `goal_add` 添加插件自己的 goal，`@goal` 会替你调用它。这些调用需要 `providers` 权限，并且只在插件加载时有效。每项修改都作用于该类型的所有生物：此后创建的生物立即生效，已加载的生物从下一个游戏刻起生效。
+
+```calx
+import calcite.{AbiError, Entity, EntitySnapshot, GOAL_PHASE_CAN_CONTINUE, GOAL_PHASE_CAN_USE, GOAL_PHASE_START, GOAL_SELECTOR_GOALS, GlobalCtx, RegionCtx, Vec3}
+import calcite.attrs.{goal, plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "homebound")
+pub struct Homebound {
+    edits: Edits
+    go_home: GoHome
+}
+
+// Zombies don't break doors, and look around before they stroll.
+pub struct Edits {}
+
+impl Part for Edits {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.goal_remove(String("minecraft:zombie"), GOAL_SELECTOR_GOALS, String("BreakDoorGoal"), -1)
+        try ctx.goal_move(String("minecraft:zombie"), GOAL_SELECTOR_GOALS, String("RandomLookAroundGoal"), 8, 6)
+    }
+}
+
+// A zombie more than 32 blocks from the middle of the world walks back, unless a goal
+// with a lower number, such as its attack at 2, holds its legs.
+@goal("minecraft:zombie", priority: 4, flags: 1)
+pub fn go_home(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool ! AbiError {
+    let far = me.x * me.x + me.z * me.z > 1024.0
+    if phase == GOAL_PHASE_CAN_USE or phase == GOAL_PHASE_CAN_CONTINUE {
+        return far
+    }
+    if phase == GOAL_PHASE_START {
+        try ctx.mob_navigate(Entity { raw: me.entity }, Vec3 { x: 0.5, y: me.y, z: 0.5 }, 1.0)
+    }
+    return false
+}
+```
+
+goal 用去掉包名的原版类名来指定，如 `RandomStrollGoal`，位于该类型的 goal（`GOAL_SELECTOR_GOALS`，0）或目标 goal（`GOAL_SELECTOR_TARGETS`，1）中，按该类型添加它时的优先级指定，-1 表示所有优先级。
+
+- 没有任何原版 goal 使用的名字返回 `not_found`，因为那是拼写错误。
+- 该类型不添加的名字，或只在某些状态下才添加的名字，会被接受，例如 `BreakDoorGoal`，只有能破门的僵尸才会添加它。修改会作用于该类型添加这个 goal 的所有地方，包括之后在武器或难度变化、生物重新添加该 goal 时。
+- 修改一个已被之前的修改（本插件或其他插件的）覆盖的 goal，且优先级相同或其中之一为 -1 时，返回 `conflict`，因此先加载的插件保有这个 goal。对同一个 goal 的两项修改绝不会叠加。
+- 移到另一个 goal 已占用的优先级上的 goal，会保持它在该类型添加 goal 的顺序中的位置，这也是选择器询问它们的顺序：优先级相同的两个 goal 中，类型先添加的那个先被询问。与原版相同，一个 goal 只有在自己的优先级数字更小时才能夺取正在运行的 goal 的控制，所以优先级相同的 goal 不会互相替换。
+
+被移除的 goal 仍留在列表中，但永远不会开始，也不会消耗随机数，所以其余 goal 的运行与它不存在时相同。修改生效时正在运行的 goal 会在该生物的下一个完整 goal 刻通过它自己的 `stop` 停止。
+
+`@goal(target, priority:, flags:, targets:, every_tick:)` 用在 `fn(ctx: RegionCtx, phase: u32, me: EntitySnapshot) -> bool` 上，该函数也可以以 `AbiError` 失败。它把 goal 添加在该类型自己的 goal 之后，优先级为 `priority`，0 或更大。`flags` 是它占用的控制之和：1 移动，2 视线，4 跳跃，8 目标。`targets: true` 把它添加到目标 goal 中。`every_tick: true` 让它每个游戏刻运行，而大多数原版 goal 每两个游戏刻运行一次。多个插件为同一类型添加的 goal 按加载顺序排列。
+
+goal 的选择器通过 `"mob_ai"` 的 op 2 `goal` 调用该函数，以 goal 的句柄为目标。不需要声明 `"mob_ai"`。`phase` 是下列之一，`me` 是调用时的生物：
+
+| 阶段 | 值 | 何时询问 | 答复 |
+| --- | --- | --- | --- |
+| `GOAL_PHASE_CAN_USE` | 0 | 未运行时，每个完整 goal 刻（每两个游戏刻）询问一次，前提是它的每个控制都空闲，或由数字更大的正在运行的 goal 占用。 | 是否开始。 |
+| `GOAL_PHASE_CAN_CONTINUE` | 1 | 运行时，每个完整 goal 刻询问一次。 | 是否继续。 |
+| `GOAL_PHASE_START` | 2 | 开始时。 | 不读取。 |
+| `GOAL_PHASE_STOP` | 3 | 停止时：它答了否、另一个 goal 夺取了它的控制，或它的控制被禁用，如生物骑乘时。 | 不读取。 |
+| `GOAL_PHASE_TICK` | 4 | 运行时，每两个游戏刻一次，有 `every_tick` 时每个游戏刻一次。 | 不读取。 |
+
+这些调用在服务器线程上、生物回合的中途运行，能做什么取决于阶段：
+
+- `can_use` 和 `can_continue` 与 `sense` 一样只读取。`block_get`、`blocks_read`、`world_top_y`、`entities_in_box`、`entity_snapshot` 和 `random_u64` 可用。任何会改变内容的函数都返回 `wrong_phase`。
+- `start`、`stop` 和 `tick` 还可以用 `mob_navigate`、`mob_stop`、`mob_look_at`、`entity_set_velocity`、`mob_set_target` 和 `mob_attack` 操控生物。它们与 `act` 的命令一样，在调用返回时生效，每种只有最后一次生效。`entity_damage`、`entity_heal`、`entity_add_effect` 和 `entity_remove_effect` 返回 `wrong_phase`。
+- `mob_set_target` 和 `mob_attack` 可以指定生物跟随范围内的任意生物。除该生物的目标、伤害它的生物以及它的类型所猎杀的生物之外，其他生物与 `entities_in_box` 一样，按本游戏刻任何实体移动之前的状态读取。指定范围外的生物时，`mob_set_target` 会让它没有目标，`mob_attack` 什么也不做。
+- 在所有阶段，方块按调用时的状态读取，包含本游戏刻之前回合所做的修改；而 `entities_in_box` 和其他生物的句柄看到的是本游戏刻任何实体移动之前的生物。`goal_remove`、`goal_move` 和 `goal_add` 返回 `wrong_scope`，修改玩家或发送载荷的函数返回 `wrong_phase`，`service_call` 返回 `denied`。
+
+出错、超时或返回错误的调用，在 `can_use` 和 `can_continue` 中答否，在其他阶段什么也不做。插件无法应答的 `stop`，在 goal 占用移动控制时丢弃生物的路径，在占用目标控制时丢弃它的目标。在游戏刻中途被禁用的插件不再被询问任何内容，直到下一个游戏刻都按答否处理。到那时它的修改会被撤销：被移除的 goal 恢复，被移动的 goal 回到原来的优先级，它自己的 goal 被移除且不调用 `stop`，正在运行其中某个 goal 的生物会像上面那样丢弃路径和目标。AI 被 `"mob_ai"` 声明替换的类型不运行任何 goal，包括插件的 goal。
+
+拥有插件 goal 的类型只在服务器线程上运行，从不在工作线程上运行，因为它的 goal 会在每个生物的回合中途调用插件。插件 goal 会花费游戏刻时间：给 200 只僵尸加上一个立即回答的 goal，旁边另有 400 个生物，在一个区域中每个游戏刻多用 3.7 ms，分在四个区域时多用 1.9 ms。只移除或移动 goal 不会让类型离开工作线程。
+
 ## 提供者 {#providers}
 
 每个提供者都注明了所需的功能。插件可以在依赖某项功能之前用 `has_feature` 检查。
@@ -136,7 +211,7 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 | --- | --- | --- | --- |
 | `"worldgen"` | `worldgen` | 0 `stage`、1 `spawn_position`、2 `locate_structure` | 某个维度的区块生成，可整体接管或按阶段接管。见[世界生成](worldgen.md)。 |
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | 世界区块的存放位置。见[区块存储](../../../../../docs/plugins/STORAGE.md)。 |
-| `"mob_ai"` | `providers` | 0 `sense`、1 `act` | 某种生物的 AI，分为只读阶段和修改阶段。 |
+| `"mob_ai"` | `providers` | 0 `sense`、1 `act`、2 `goal` | 某种生物的 AI，分为只读阶段和修改阶段，以及插件添加的 goal。 |
 | `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | 生物的路径搜索和节点代价。 |
 | `"spawning"` | `providers` | 0 `natural`、1 `special` | 自然生成器和特殊生成器。 |
 | `"combat"` | `providers` | 0 `damage`、1 `attack_strength` | 伤害、护甲、击退和攻击强度。 |
