@@ -4,6 +4,7 @@
 // the findings, the A/B comparison, and the tabs below the timeline.
 
 import { useMemo, useRef, useState, type ReactNode } from 'react';
+import { useLocale } from '@/components/locale-provider';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/components/ui/overlay';
 import { cn } from '@/lib/cn';
@@ -585,6 +586,7 @@ export function PhaseKey({ fills }: { fills: Fills }) {
 }
 
 export function SpikesPanel({ profile, fills, onShow }: { profile: CalciteProfile; fills: Fills; onShow: (tick: number) => void }) {
+	const { dict } = useLocale();
 	const recorded = useMemo(() => new Set(profile.ticks.map((t) => t.t)), [profile.ticks]);
 	if (profile.spikes.length === 0) return <Empty>No ticks over {profile.summary.spike_threshold_ms.toFixed(0)} ms.</Empty>;
 	const rate = Math.max(1, profile.server.tick_rate || 20);
@@ -608,7 +610,14 @@ export function SpikesPanel({ profile, fills, onShow }: { profile: CalciteProfil
 							</span>,
 							<span key="d" className="flex items-center gap-2 text-[14px] whitespace-nowrap">
 								<Swatch fill={fills[sp.dominant as PhaseId] ?? 3} />
-								{phaseLabel(sp.dominant)}
+								{sp.plugin ? (
+									<span className="grid gap-0.5">
+										<span>{phaseLabel(sp.dominant)}</span>
+										<span className="font-mono text-[11px]">
+											{dict.profilePlugins.plugin}: {sp.plugin}{sp.handler ? ` (${sp.handler})` : ''}
+										</span>
+									</span>
+								) : phaseLabel(sp.dominant)}
 							</span>,
 							<PhaseBar key="b" p={sp.p} fills={fills} className="w-40 sm:w-56" />,
 							<span key="f" className="flex gap-1.5">
@@ -630,6 +639,47 @@ export function SpikesPanel({ profile, fills, onShow }: { profile: CalciteProfil
 				})}
 			/>
 			<PhaseKey fills={fills} />
+		</div>
+	);
+}
+
+export function PluginsPanel({ profile }: { profile: CalciteProfile }) {
+	const { dict, intl } = useLocale();
+	const labels = dict.profilePlugins;
+	const { plugin_ns: time, plugin_share: share } = profile.summary;
+	const count = new Intl.NumberFormat(intl);
+	const decimal = new Intl.NumberFormat(intl, { maximumFractionDigits: 3 });
+	const percent = new Intl.NumberFormat(intl, { style: 'percent', maximumFractionDigits: 2 });
+	const duration = (ns: number) => ns > 0 && ns < 10_000 ? `${decimal.format(ns / 1e3)} µs` : `${decimal.format(ns / 1e6)} ms`;
+	const cols = [
+		{ label: labels.handler },
+		{ label: labels.calls, num: true },
+		{ label: labels.selfTime, num: true },
+		{ label: labels.longestCall, num: true },
+		{ label: labels.budgetHits, num: true },
+		{ label: labels.faults, num: true },
+	];
+
+	return (
+		<div className="grid min-w-0 gap-8">
+			{(time !== undefined || share !== undefined) && (
+				<dl className="flex flex-wrap gap-x-8 gap-y-3">
+					{time !== undefined && <div><dt className="label">{labels.time}</dt><dd className="font-mono tabular-nums">{duration(time)}</dd></div>}
+					{share !== undefined && <div><dt className="label">{labels.share}</dt><dd className="font-mono tabular-nums">{percent.format(share / 100)}</dd></div>}
+				</dl>
+			)}
+			{profile.plugins?.map((plugin) => (
+				<section key={plugin.id} className="min-w-0">
+					<Head title={plugin.id} note={[plugin.version, plugin.runtime].filter(Boolean).join(', ')} />
+					<DataTable cols={cols} rows={[plugin, ...plugin.handlers].map((row) => {
+						const handler = 'handler' in row ? row.handler : null;
+						return {
+							key: handler === null ? 'total' : `handler:${handler}`,
+							cells: [handler ?? <b key="total">{labels.total}</b>, count.format(row.calls), duration(row.self_ns), duration(row.max_ns), count.format(row.budget_hits), count.format(row.faults)],
+						};
+					})} />
+				</section>
+			))}
 		</div>
 	);
 }

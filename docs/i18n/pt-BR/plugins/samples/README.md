@@ -1,11 +1,11 @@
 ---
 title: Addons de exemplo
-description: Cinco plugins pequenos usados para projetar o Calx e a API de host. O Homes e o TPA foram portados para o SDK de plugins (API 1.0) e compilam; os outros três são rascunhos em um Calx imaginado.
+description: Homes, Filtro de chat e Pedidos de teletransporte compilam com o SDK (API 1.0); os outros dois são rascunhos.
 ---
 
 # Addons de exemplo
 
-Estes cinco plugins foram escritos antes de tudo, em uma sintaxe imaginada de Calx, quando nem a linguagem nem a API de host existiam (`P0.1`). Escrever os exemplos mostrou o que as duas precisam ter. O Homes e o TPA já foram portados para o SDK de plugins (API 1.0): compilam como biblioteca nativa ou como WebAssembly, e os testes do Calcite rodam as duas versões em um servidor de teste. Os outros três ainda são rascunhos. A Fase 7 também os porta, e os cinco fazem parte do critério de aceitação do host de plugins (G7.1), que ainda não foi cumprido. Na Fase 9 eles viram tutoriais.
+Estes cinco plugins foram escritos antes de tudo, em uma sintaxe imaginada de Calx, quando nem a linguagem nem a API de host existiam (`P0.1`). Escrever os exemplos mostrou o que as duas precisam ter. Homes, Filtro de chat e Pedidos de teletransporte compilam como bibliotecas nativas ou WebAssembly com o SDK (API 1.0). O Calcite testa as duas versões em um servidor de teste. Os outros dois ainda são rascunhos. A Fase 7 também os porta, e os cinco fazem parte do critério de aceitação do host de plugins (G7.1), que ainda não foi cumprido. Na Fase 9 eles viram tutoriais.
 
 | Addon | O que testa | Arquivo |
 | --- | --- | --- |
@@ -15,7 +15,9 @@ Estes cinco plugins foram escritos antes de tudo, em uma sintaxe imaginada de Ca
 | TPA (teletransporte entre regiões) | Mensagens entre instâncias de região, passagem de um jogador para outra região | [`tpa/tpa.calx`](tpa/tpa.calx) |
 | Supply drop (evento temporizado no mundo) | Agendador, a instância global, broadcast para todas as regiões | [`supplydrop/supplydrop.calx`](supplydrop/supplydrop.calx) |
 
-O Homes compila com o SDK, com o manifesto em [`homes/homes.toml`](homes/homes.toml) e o pacote em [`homes/calx.toml`](homes/calx.toml). Os outros três não compilam: a sintaxe deles é um rascunho para a `CALX_SPEC.md` v0 definir, e as chamadas são um rascunho para o esboço da API de host ([`../api/HOST_API.md`](../api/HOST_API.md)). O resto desta página trata dos rascunhos e do que escrevê-los mostrou.
+O Homes compila com o SDK, com o manifesto em [`homes/homes.toml`](homes/homes.toml) e o pacote em [`homes/calx.toml`](homes/calx.toml).
+
+O Filtro de chat usa [`chatfilter/chatfilter.toml`](chatfilter/chatfilter.toml) e [`chatfilter/calx.toml`](chatfilter/calx.toml). Em `chatfilter/`, execute `calx build --plugin chatfilter.calx` ou `calx build --target wasm32 chatfilter.calx`. Instale o binário ao lado de `chatfilter.toml` e configure `words`, `action` (`mask`, `block` ou `strike`), `strikes_to_mute` e `mute_minutes` em `plugins/chatfilter/config.toml`. A lista de palavras começa vazia. A máscara muda o que os destinatários veem, não o texto assinado que recebem. Operadores podem usar `/chatfilter mute <player> [minutes]` e `/chatfilter unmute <player>`.
 
 ## Pedidos de teletransporte {#teleport-requests}
 

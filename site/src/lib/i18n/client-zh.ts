@@ -1,6 +1,18 @@
 import type { ClientDict } from './client-en';
 
 export const CLIENT_ZH: ClientDict = {
+	profilePlugins: {
+		plugin: '插件',
+		time: '刻内插件耗时',
+		share: '占刻处理时间的比例',
+		handler: '处理器',
+		total: '合计',
+		calls: '调用次数',
+		selfTime: '自身耗时',
+		longestCall: '最长调用',
+		budgetHits: '超出预算次数',
+		faults: '故障',
+	},
 	tools: {
 		plan: '预生成耗时', radius: '正方形半径（方块）', estimate: '按所选基准测试的实测速率估算。磁盘速度、地形和在线玩家都会影响实际耗时。',
 		search: '搜索 redstone、代理、locate 等', tests: '测试场景', differences: '差异', empty: '未找到匹配项。这并不代表该功能不受支持。',

@@ -1,0 +1,149 @@
+module test.plugin_chatfilter
+
+import plugin.bundle.{native_ext}
+import plugin.loader.{PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ClientboundPlayerChat, FilterMask, LastSeenUpdate, ServerboundChat}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe, which}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{fixture_runtimes, published}
+
+const SAMPLE: str = "plugins/samples/chatfilter"
+
+fn build(dir: String, runtime: str) {
+    let calx = variable("CALX") ?? which("calx") else panic("Chat filter needs calx")
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    write(join(plugins.copy(), "chatfilter.toml"), read("{SAMPLE}/chatfilter.toml")!)!
+    let wasm = runtime == "wasm"
+    let ext = if wasm { "wasm" } else { native_ext() }
+    var args: List<String> = if wasm { ["build", "--target", "wasm32"] } else { ["build", "--plugin"] }
+    args.extend(["chatfilter.calx", "-o", join(plugins, "chatfilter.{ext}")])
+    let built = Command.new(calx).args(args).dir(String(SAMPLE)).env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").output()!
+    assert(built.status.success(), "{built.text()}{built.error_text()}")
+}
+
+fn start(dir: String, runtime: String, action: String) -> Rig {
+    let plugins = join(dir.copy(), "plugins")
+    let config = join(plugins.copy(), "chatfilter")
+    make_dir_all(config.copy())!
+    write_text(join(config, "config.toml"), "words = [\"bad\"]\naction = \"{action}\"\nstrikes_to_mute = 2\n")!
+    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy() }
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" {
+        settings.wasm = some(WasmConfig { allow_download: variable("CI") != none })
+    } else {
+        settings.trusted = ["chatfilter"]
+    }
+    var host = PluginHost.start(settings, [])
+    let startup = host.take_notices()
+    assert(host.load_order == [String("chatfilter")] and host.plugins[0].runtime == runtime, "{runtime}: {startup}")
+    let net = Net.new()!
+    var server = open_server_on(load_vanilla_data(), Link.live(net), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+fn send(rig: mut Rig, sender: usize, text: String) {
+    rig.send(sender, packet(ServerboundChat { message: text.copy(), time_stamp: 42, salt: 0, signature: none, last_seen: LastSeenUpdate.empty() }, State.Play))
+    rig.tick()
+}
+
+fn chats(rig: mut Rig, c: usize) -> List<ClientboundPlayerChat> {
+    let packets = rig.clients[c].play_bytes.take()!
+    rig.clients[c].play_bytes = some([])
+    let id = ClientboundPlayerChat.id(State.Play)
+    var out = List<ClientboundPlayerChat>()
+    for (kind, body) in packets {
+        if kind != id { continue }
+        var r = Reader.new(body.copy())
+        out.push(ClientboundPlayerChat.read(mut r)!)
+    }
+    return out
+}
+
+fn leave(rig: mut Rig, c: usize) {
+    rig.net.close(rig.clients[c].conn)
+    rig.clients[c].closed = true
+    rig.settle()
+    rig.tick()
+}
+
+fn exercise(dir: String, runtime: String, action: String) {
+    var rig = start(dir, runtime, action)
+    var sender = rig.join("Sam")
+    let other = rig.join("Alex")
+    rig.clients[sender].play_bytes = some([])
+    rig.clients[other].play_bytes = some([])
+    send(mut rig, sender, "😀 B4́D")
+    let sent = chats(mut rig, sender)
+    let received = chats(mut rig, other)
+    if action == "mask" {
+        assert(sent.len() == 1 and received.len() == 1)
+        assert(sent[0].filter_mask == FilterMask.PassThrough)
+        let notices = if let d = mut rig.server.driver.value { d.host.take_notices() } else { [] }
+        assert(received[0].body.content == "😀 B4́D" and received[0].filter_mask == FilterMask.PartiallyFiltered([120]), "{received[0].body.content}: {received[0].filter_mask}, {notices}")
+    } else {
+        assert(sent.is_empty() and received.is_empty())
+    }
+    if action == "strike" {
+        send(mut rig, sender, "bad")
+        assert(chats(mut rig, other).is_empty())
+        leave(mut rig, sender)
+        sender = rig.join("Sam")
+        send(mut rig, sender, "clear")
+        assert(chats(mut rig, other).is_empty(), "strike mute did not survive reconnect")
+        let response = answer(mut rig, "chatfilter unmute Sam")
+        assert(response.contains("Unmute set for Sam"), response)
+        rig.tick_n(3)
+    }
+    send(mut rig, sender, "clear")
+    assert(chats(mut rig, other).len() == 1)
+    if action == "block" {
+        leave(mut rig, sender)
+        let response = answer(mut rig, "chatfilter mute Sam 2")
+        assert(response.contains("Mute set for Sam"), response)
+        rig.tick_n(3)
+        sender = rig.join("Sam")
+        rig.tick_n(3)
+        send(mut rig, sender, "clear")
+        assert(chats(mut rig, other).is_empty(), "offline mute did not reach Sam")
+    }
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_CHATFILTER_DIR") {
+        exercise(dir, variable("CALCITE_CHATFILTER_RUNTIME")!, variable("CALCITE_CHATFILTER_ACTION")!)
+        return
+    }
+    let prebuilt = variable("CALCITE_CHATFILTER_FIXTURES")
+    let publish = "CALCITE_BUILD_CHATFILTER_FIXTURES"
+    let runtimes = fixture_runtimes(prebuilt, publish, ["chatfilter"])
+    assert(variable("CI") == none or runtimes.len() == 2, "CI needs both Chat filter runtimes")
+    for runtime in runtimes {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root.copy(), String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            build(dir, runtime)
+        }
+        if published(dir, publish, runtime) { continue }
+        for action in ["mask", "block", "strike"] {
+            let child = Command.new(current_exe()).arg("plugin_chatfilter").env("CALCITE_CHATFILTER_DIR", dir.copy()).env("CALCITE_CHATFILTER_RUNTIME", String(runtime)).env("CALCITE_CHATFILTER_ACTION", String(action)).output()!
+            assert(child.status.success(), "{runtime} {action}: {child.text()}{child.error_text()}")
+        }
+        remove_dir_all(dir)!
+        println("chatfilter-{runtime} ok")
+    }
+    println("ok")
+}
