@@ -9,6 +9,7 @@
 module test.plugin_vanilla_blocks
 
 import plugin.abi_v1.{REGISTRY_BLOCK}
+import plugin.block_views.{BlockView}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.registries.{Def, PluginRegistries, state_values}
 import plugin.wasm.{WasmConfig}
@@ -246,6 +247,112 @@ fn block_light(p: ClientboundLevelChunkWithLight, x: i32, y: i32, z: i32) -> i32
     return i32.wrap(if index % 2 == 0 { byte & 15 } else { byte >> 4 })
 }
 
+// A paletted container as it's written: its width, its palette where it has one, its packed
+// longs, and every entry's value, read through the palette where it has one.
+struct Container {
+    bits: u8
+    palette: List<u32>
+    words: List<i64>
+    values: List<u32>
+}
+
+fn read_container(r: mut Reader, size: usize, local_bits: u8) -> Container {
+    let bits = r.u8()!
+    if bits == 0 {
+        let only = u32.wrap(r.varint()!)
+        var values = List<u32>()
+        for _ in 0..size {
+            values.push(only)
+        }
+        return Container { bits: bits, palette: [only], words: [], values: values }
+    }
+    let local = bits <= local_bits
+    var palette = List<u32>()
+    if local {
+        let n = r.varint()!
+        for _ in 0..n {
+            palette.push(u32.wrap(r.varint()!))
+        }
+    }
+    let per = 64usize / usize(bits)
+    let mask = (1u64 << u32(bits)) - 1
+    var words = List<i64>()
+    var values = List<u32>()
+    for i in 0..(size + per - 1) / per {
+        let word = r.i64()!
+        words.push(word)
+        for j in 0..per {
+            if i * per + j < size {
+                let v = u32.wrap((u64.wrap(word) >> (u32.wrap(j) * u32(bits))) & mask)
+                values.push(if local { palette[usize(v)] } else { v })
+            }
+        }
+    }
+    return Container { bits: bits, palette: palette, words: words, values: values }
+}
+
+// A chunk's sections as written: each one's block and fluid counts (two shorts, read as one),
+// blocks and biomes.
+fn read_sections(data: own List<u8>) -> List<(i32, Container, Container)> {
+    var r = Reader.new(data)
+    var out = List<(i32, Container, Container)>()
+    while r.left() != 0 {
+        let count = r.i32()!
+        let blocks = read_container(mut r, 4096, 8)
+        let biomes = read_container(mut r, BIOME_ENTRIES, u8.wrap(BIOME_MAX_BITS))
+        out.push((count, blocks, biomes))
+    }
+    return out
+}
+
+// A vanilla client's copy of a chunk against the server's own packet of it: the same sections,
+// each with the server's block and fluid counts, and, where its palette is its own, the server's
+// width and packed longs; every block state the view's of the server's; and the same biomes,
+// heightmaps, block entities and light.
+fn same_as_server(runtime: String, view: BlockView, sent: ClientboundLevelChunkWithLight, server: ClientboundLevelChunkWithLight) {
+    let at = "{runtime}: chunk {sent.x} {sent.z}"
+    assert(sent.x == server.x and sent.z == server.z, "{at}: the server's packet is of {server.x} {server.z}")
+    let ours = read_sections(sent.chunk.sections.copy())
+    let theirs = read_sections(server.chunk.sections.copy())
+    assert(ours.len() == theirs.len(), "{at}: {ours.len()} sections, the server's {theirs.len()}")
+    for s in 0..ours.len() {
+        let (count, blocks, biomes) = ours[s].copy()
+        let (server_count, server_blocks, server_biomes) = theirs[s].copy()
+        assert(count == server_count, "{at}: section {s} has counts {count}, the server {server_count}")
+        assert(blocks.values.len() == 4096 and server_blocks.values.len() == 4096, "{at}: section {s} has {blocks.values.len()} states")
+        for i in 0..4096usize {
+            let want = view.state(server_blocks.values[i])
+            assert(blocks.values[i] == want, "{at}: section {s} entry {i} is {blocks.values[i]}, not {want} for the server's {server_blocks.values[i]}")
+        }
+        if server_blocks.bits <= 8 {
+            assert(blocks.bits == server_blocks.bits and blocks.words == server_blocks.words and blocks.palette.len() == server_blocks.palette.len(), "{at}: section {s}'s palette isn't laid out as the server's")
+        }
+        assert(biomes.bits == server_biomes.bits and biomes.palette == server_biomes.palette and biomes.words == server_biomes.words, "{at}: section {s}'s biomes differ")
+    }
+    let heightmaps = sent.chunk.heightmaps.copy()
+    let server_heightmaps = server.chunk.heightmaps.copy()
+    assert(heightmaps.len() == server_heightmaps.len(), "{at}: {heightmaps.len()} heightmaps, the server's {server_heightmaps.len()}")
+    for i in 0..heightmaps.len() {
+        assert(heightmaps[i].kind == server_heightmaps[i].kind and heightmaps[i].data == server_heightmaps[i].data, "{at}: heightmap {i} differs")
+    }
+    let entities = sent.chunk.block_entities.copy()
+    let server_entities = server.chunk.block_entities.copy()
+    assert(entities.len() == server_entities.len(), "{at}: {entities.len()} block entities, the server's {server_entities.len()}")
+    for i in 0..entities.len() {
+        assert(entities[i].packed_xz == server_entities[i].packed_xz and entities[i].y == server_entities[i].y and entities[i].kind == server_entities[i].kind, "{at}: block entity {i} differs")
+    }
+    let light = sent.light.copy()
+    let server_light = server.light.copy()
+    assert(light.sky_mask == server_light.sky_mask and light.block_mask == server_light.block_mask and light.empty_sky_mask == server_light.empty_sky_mask and light.empty_block_mask == server_light.empty_block_mask, "{at}: the light masks differ")
+    assert(light.sky.len() == server_light.sky.len() and light.block.len() == server_light.block.len(), "{at}: {light.sky.len()} {light.block.len()} light layers, the server's {server_light.sky.len()} {server_light.block.len()}")
+    for i in 0..light.sky.len() {
+        assert(light.sky[i].data == server_light.sky[i].data, "{at}: sky light layer {i} differs")
+    }
+    for i in 0..light.block.len() {
+        assert(light.block[i].data == server_light.block[i].data, "{at}: block light layer {i} differs")
+    }
+}
+
 fn exercise(dir: String, runtime: String) {
     let (started, r, boot) = start(dir, runtime)
     var rig = started
@@ -309,11 +416,16 @@ fn exercise(dir: String, runtime: String) {
     let raw = rig.clients[second].play_bytes.copy() ?? panic("no packets kept")
     var chunks = 0
     var spawn: ClientboundLevelChunkWithLight? = none
+    let view = r.value.block_view.copy()
     for (id, payload) in raw {
         if names[usize.wrap(id)] != "level_chunk_with_light" { continue }
         var rd = Reader.new(payload.copy())
         let p = ClientboundLevelChunkWithLight.read(mut rd)!
         chunks += 1
+        // Each chunk it's sent is the server's, with vanilla IDs and nothing else changed.
+        var sr = Reader.new(rig.server.chunk_packet_for_test(0, p.x, p.z)!)
+        _ = sr.varint()!
+        same_as_server(runtime.copy(), view.copy(), p.copy(), ClientboundLevelChunkWithLight.read(mut sr)!)
         for states in section_states(p.chunk.sections.copy()) {
             for s in states {
                 assert(s < STATE_COUNT, "{runtime}: chunk {p.x} {p.z} was sent state {s}")
