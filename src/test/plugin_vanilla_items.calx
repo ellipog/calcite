@@ -151,9 +151,16 @@ pub fn opened(ctx: RegionCtx, e: Event) ! AbiError {
         if id != "minecraft:air" { filled += 1 }
     }
     if let Tag.IntArray(pos) = e.fields.find(String("pos")) {
-        try Event.cancel(ctx, true)
+        if pos[0] == 3 {
+            var to = try ctx.player_location(player)
+            to.x = 12.5
+            try ctx.player_teleport(player, to)
+        } else {
+            try Event.cancel(ctx, true)
+        }
         try ctx.log(LOG_LEVEL_INFO, "opened {pos[0]} {pos[1]} {pos[2]} {size} {filled} {write}")
     } else {
+        if size == 3 or filled == 0 { try Event.cancel(ctx, true) }
         try ctx.log(LOG_LEVEL_INFO, "opened entity {size} {filled} {write}")
     }
 }
@@ -506,7 +513,21 @@ fn open_containers(rig: mut Rig, at: usize, runtime: String) {
     assert(not after.contains("abandoned_mineshaft"), "{runtime}: the chest kept its loot table")
     check_open_packets(rig, at, before, false, runtime)
 
-    rig.console(#"summon minecraft:chest_minecart 0.5 -60 2.5 {Items:[{Slot:0b,id:"minecraft:diamond",count:1}]}"#)
+    rig.console("setblock 3 -60 0 minecraft:barrel")
+    rig.tick()
+    let before_move = kept_count(rig, at)
+    rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 0 }, 6))
+    rig.tick()
+    assert(lines(mut rig) == ["opened 3 -60 0 27 0 denied"], "{runtime}: allowing handler did not teleport")
+    let moved = answer(mut rig, "data get entity Steve Pos[0]")
+    assert(moved.contains("12.5"), "{runtime}: allowing handler did not move Steve: {moved}")
+    check_open_packets(rig, at, before_move, false, runtime, require_sync: false)
+    rig.accept_pending(at)
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.tick()
+    rig.accept_pending(at)
+
+    rig.console(#"summon minecraft:chest_minecart 0.5 -60 2.5 {Tags:["opencart"],Items:[{Slot:0b,id:"minecraft:diamond",count:1}]}"#)
     rig.tick()
     let cart = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
     let before_cart = kept_count(rig, at)
@@ -514,9 +535,34 @@ fn open_containers(rig: mut Rig, at: usize, runtime: String) {
     rig.tick()
     assert(lines(mut rig) == ["opened entity 27 1 denied"], "{runtime}: did not read the entity snapshot")
     check_open_packets(rig, at, before_cart, true, runtime)
+    rig.console("kill @e[tag=opencart]")
+    rig.console("summon minecraft:chest_minecart 0.5 -60 2.5")
+    rig.tick()
+    let empty_cart = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
+    let before_empty = kept_count(rig, at)
+    rig.send(at, packet(ServerboundInteract { entity_id: empty_cart, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    assert(lines(mut rig) == ["opened entity 27 0 denied"], "{runtime}: cancelled minecart callback")
+    check_open_packets(rig, at, before_empty, false, runtime)
+
+    rig.console("effect give Steve minecraft:hero_of_the_village 60 0")
+    rig.console(#"summon villager 1.5 -60 1.5 {Tags:["shop"],NoAI:1b,VillagerData:{type:"minecraft:plains",profession:"minecraft:farmer",level:1},Offers:{Recipes:[{buy:{id:"minecraft:wheat",count:20},sell:{id:"minecraft:emerald",count:1},specialPrice:2}]}}"#)
+    rig.tick()
+    let merchant = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
+    let before_offers = answer(mut rig, "data get entity @e[tag=shop,limit=1] Offers")
+    assert(before_offers.contains("specialPrice: 2"), "{runtime}: villager did not start with the fixture price: {before_offers}")
+    let before_trade = kept_count(rig, at)
+    for _ in 0..2 {
+        rig.send(at, packet(ServerboundInteract { entity_id: merchant, hand: 0, rest: [0u8, 0u8] }, State.Play))
+        rig.tick()
+        assert(lines(mut rig) == ["opened entity 3 0 denied"], "{runtime}: cancelled merchant must still be available to trade")
+    }
+    let after_offers = answer(mut rig, "data get entity @e[tag=shop,limit=1] Offers")
+    assert(after_offers == before_offers, "{runtime}: cancelling repriced the villager: {before_offers}, {after_offers}")
+    check_open_packets(rig, at, before_trade, false, runtime)
 }
 
-fn check_open_packets(rig: Rig, at: usize, from: usize, allowed: bool, runtime: String) {
+fn check_open_packets(rig: Rig, at: usize, from: usize, allowed: bool, runtime: String, require_sync: bool = true) {
     let names = packet_names(State.Play, Bound.Clientbound)
     let raw = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
     var opened = false
@@ -525,12 +571,13 @@ fn check_open_packets(rig: Rig, at: usize, from: usize, allowed: bool, runtime: 
         let (id, payload) = raw[i].copy()
         let name = names[usize.wrap(id)].copy()
         if name == "open_screen" { opened = true }
+        if not allowed { assert(name != "merchant_offers", "{runtime}: merchant offers sent without opening") }
         if name == "container_set_content" {
             var rd = Reader.new(payload)
             if (rd.varint()! != 0) == allowed { synced = true }
         }
     }
-    assert(opened == allowed and synced, "{runtime}: allowed {allowed}, menu sent {opened}, contents sent {synced}")
+    assert(opened == allowed and (not require_sync or synced), "{runtime}: allowed {allowed}, menu sent {opened}, contents sent {synced}")
 }
 
 // Item tags hold no custom item shown as its base, even where a pack puts it in one.

@@ -30320,9 +30320,9 @@ impl Network {
     }
 
     // `Player.openMenu` of the container `o` opens (CAL-144): `menu_opening`, then `open_made`.
-    fn open_container(mut self, con: mut Connection, o: Opening) -> OpenResult {
+    fn open_container(mut self, con: mut Connection, o: Opening, clicked: (i32, i32, i32)? = none) -> OpenResult {
         if self.menu_opening(mut con) {
-            return self.open_made(mut con, o)
+            return self.open_made(mut con, o, clicked)
         }
         return OpenResult.Accepted
     }
@@ -30350,7 +30350,7 @@ impl Network {
     // sounds sent at once; then `ClientboundOpenScreenPacket` with its type and title, and the
     // whole menu sent, `setSynchronizer`.
     // A lock still consumes the click.
-    fn open_made(mut self, con: mut Connection, o: Opening) -> OpenResult {
+    fn open_made(mut self, con: mut Connection, o: Opening, clicked: (i32, i32, i32)? = none) -> OpenResult {
         let d = con.player.dim
         let shared = self.levels[d].shared_env() else return OpenResult.Accepted
         let Env { facts: f, .. } = shared.value
@@ -30387,11 +30387,15 @@ impl Network {
                 items_of(self.levels[d], o)
             }
             while inventory.len() < o.slots() { inventory.push(none) }
-            if not self.allow_container_open(mut con, pos, inventory) {
-                if let trader = o.trader {
-                    self.stop_trading(d, trader)
-                }
-                return OpenResult.PluginCancelled
+            if not self.allow_container_open(mut con, pos, inventory) { return OpenResult.PluginCancelled }
+            if not self.open_still_reachable(con, d, o, clicked ?? pos) { return OpenResult.PluginCancelled }
+            if let trader = o.trader {
+                var es = self.take_entities(d)
+                var mob = es.list.lend_mob(trader)!
+                let who = player_id(con)
+                mob.start_trading(con.player.entity_id, (who.most, who.least), hero_of(con.player.effects))
+                es.list.give_back_mob(mob)
+                self.put_entities(d, es)
             }
         }
         var opened = o.copy()
@@ -30451,6 +30455,26 @@ impl Network {
         self.listening(mut con, not crafter)
         self.send_container(mut con)
         return OpenResult.Accepted
+    }
+
+    fn open_still_reachable(self, con: Connection, d: usize, o: Opening, pos: (i32, i32, i32)?) -> bool {
+        if con.player.awaiting or con.player.dim != d { return false }
+        let pose = con.player.entity_data.number(POSE_ID)
+        if let (x, y, z) = pos {
+            return in_reach(con.player.attributes, pose, con.player.scale, con.player.x, con.player.y, con.player.z, x, y, z)
+        }
+        let es = self.entities[d] else return false
+        let bounds = if let trader = o.trader {
+            let (trading, alive, b) = es.list.merchant(trader) else return false
+            if trading != none or not alive { return false }
+            b
+        } else if let vehicle = o.vehicle {
+            let b = es.list.bounds_of(vehicle) else return false
+            b
+        } else {
+            return true
+        }
+        return entity_in_reach(con.player.attributes, pose, con.player.scale, con.player.x, con.player.y, con.player.z, bounds, 3.0)
     }
 
     fn allow_container_open(mut self, con: mut Connection, pos: (i32, i32, i32)?, inventory: own List<Tag?>) -> bool {
@@ -76998,7 +77022,7 @@ impl Network {
             // A menu opened or a portal used is `CONSUME`, which neither swings their arm nor
             // resets their attack strength (CAL-1353).
             if let o = found {
-                _ = self.open_container(mut con, o)
+                _ = self.open_container(mut con, o, some((x, y, z)))
                 self.quiet_use = true
                 return true
             }
@@ -77095,7 +77119,7 @@ impl Network {
             let took = self.block_used(mut con, d, f, p, state, x, y, z, who, mut handed) else return false
             block_took = took
         }
-        if not self.hand_over(mut con, hand, handed) {
+        if not self.hand_over(mut con, hand, handed, some((x, y, z))) {
             return false
         }
         // `ITEM_USED_ON_BLOCK` of the stack as it was, where a use with it consumed the click,
@@ -77265,7 +77289,7 @@ impl Network {
     // `drop(stack, false, PREDICTED)` drops it, once the rest's done, `drop_unfit`, held in a
     // mob's use till its level's entities are back (CAL-1226). A shut shulker box whose lid has
     // no room opens nothing and counts no stat, `ShulkerBoxBlock.canOpen` (CAL-489).
-    fn hand_over(mut self, con: mut Connection, hand: i32, handed: List<Handed>) -> bool {
+    fn hand_over(mut self, con: mut Connection, hand: i32, handed: List<Handed>, clicked: (i32, i32, i32)? = none) -> bool {
         if handed.is_empty() {
             return true
         }
@@ -77278,7 +77302,7 @@ impl Network {
                     if let room = o.room {
                         shut = not self.lid_has_room(con.player.dim, room)
                     }
-                    shut or self.open_container(mut con, o) == OpenResult.Accepted
+                    shut or self.open_container(mut con, o, clicked) == OpenResult.Accepted
                 },
                 Handed.Honeycomb(x, y, z) => {
                     let tool = held_in(con, hand)
@@ -92018,10 +92042,12 @@ impl Network {
         // reputation with it, and their merchant menu's opened once it's back among its level's
         // entities, `openTradingScreen`, titled with its name, `getDisplayName`.
         var trade: (Opening, List<Tag>, i32, i32, bool)? = none
+        let defer_trade = done.trades and self.plugins_listen(EVENT_CONTAINER_OPEN)
         if done.trades {
-            mob.start_trading(con.player.entity_id, (who.most, who.least), hero_of(con.player.effects))
+            if not defer_trade { mob.start_trading(con.player.entity_id, (who.most, who.least), hero_of(con.player.effects)) }
             let o = Opening { kind: MERCHANT_MENU, menu_type: String("minecraft:merchant"), title: self.shown_in_own_team(mob_display_name(mob), mob.living.body.uuid), parts: List<Part>(), trader: some(mob.living.body.id) }
-            trade = some((o, mob.offers(), mob.villager_level(), mob.villager_xp, mob.villager_merchant()))
+            let offers = if defer_trade { List<Tag>() } else { mob.offers() }
+            trade = some((o, offers, mob.villager_level(), mob.villager_xp, mob.villager_merchant()))
         }
         // A wolf's armor put on, or mended by an eighth of its most durability, rounded down,
         // `setDamageValue`, `Wolf.mobInteract` (CAL-201); its scute taken even from a creative
@@ -92576,7 +92602,13 @@ impl Network {
         }
         if let (o, offers, level, xp, villager) = trade {
             if self.open_container(mut con, o) != OpenResult.PluginCancelled {
-                self.send_offers(mut con, offers, level, xp, villager)
+                if defer_trade {
+                    if let (priced, current_level, current_xp) = self.entities[d]!.list.merchant_offers(id) {
+                        self.send_offers(mut con, priced, current_level, current_xp, villager)
+                    }
+                } else {
+                    self.send_offers(mut con, offers, level, xp, villager)
+                }
             }
         }
         // Its particles, before its sounds, as a brown mooshroom's fed a flower, `sendParticles`
