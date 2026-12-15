@@ -81,9 +81,9 @@ O handle de um jogador offline que o servidor já viu antes só funciona com `pl
 | `player_set_abilities(player, abilities)` | Muda as habilidades e as envia ao cliente. Exige `player_admin`. | `bad_argument` para flags acima de 15, a flag voando sem a flag pode voar, ou uma velocidade fora do intervalo de 0 a 1. |
 | `player_kick(player, reason)` | Desconecta o jogador com um motivo. | `unsupported`. |
 | `player_transfer(player, server, port)` | Envia o jogador para outro servidor, como `/transfer` faz. O envio fica na fila: quando o handler ou callback que fez a chamada retorna, `"player_transfer"` dispara como para `/transfer`, e um cancelamento descarta o envio. Quem chamou vê o resultado no próprio handler de `"player_transfer"`. Precisa de `player_admin`. | `bad_argument` se `server` estiver vazio ou passar de 32767 bytes, ou se a porta não estiver entre 1 e 65535. `denied` dentro de um handler de `"player_transfer"`. `stale_handle` para um jogador que está saindo. |
-| `player_connection(player)` | A conexão do jogador, para payloads personalizados e pacotes brutos. | `unsupported`. |
+| `player_connection(player)` | A conexão do jogador, para [payloads personalizados e pacotes brutos](raw-packets.md). Nos handlers de `player_login` e `configuration_start`, também a do jogador do evento, que ainda não está online. | `stale_handle` para um jogador que não está online ou está saindo. |
 
-Ainda não estão no host: `player_kick`, `player_connection`. Elas retornam `unsupported`.
+Ainda não estão no host: `player_kick`. Ela retorna `unsupported`.
 
 ## Times, prefixos e níveis de operador {#teams-prefixes-and-operator-levels}
 

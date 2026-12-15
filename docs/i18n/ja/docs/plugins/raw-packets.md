@@ -105,7 +105,23 @@ protocol = [778]
 | `packet_read()` | 傍受したパケットの本体。ハンドシェイクでは `handshake_read` が返すものです。 | パケットの呼び出しの外では `wrong_phase`。 |
 | `packet_replace(data)` | 傍受したパケットの本体を置き換えます。ハンドシェイクでは `handshake_replace` です。 | `handshake_replace` と同じ。 |
 | `packet_cancel()` | 傍受したパケットを破棄します。 | `unsupported`。 |
-| `packet_send(connection, state, packet, data)` | プラグインが組み立てたパケットを送ります。 | `unsupported`。 |
+| `packet_send(connection, state, packet, data)` | プラグインが組み立てたパケットを送ります：[パケットの送信](#sending-packets)を参照してください。 | 下記を参照。 |
+
+## パケットの送信 {#sending-packets}
+
+`packet_send(connection, state, packet, data)` は、プラグインが組み立てたパケットをクライアントに送ります。`packet` はこのプロトコルバージョンの `state` でのその ID、`data` は長さと ID を除いたその本体です。Calcite は本体を読まないので、クライアントが読めない本体は、ほかの不正なパケットと同じようにそのクライアントを切断します。送り方は Calcite 自身のパケットと同じで、それらと一緒に圧縮・暗号化され、接続のレジストリのリマップもかかります。ただし、`explode` のパーティクルとサウンド、落下するブロックの `add_entity` のブロック状態、`container_set_data` の値の 3 つは、書かれたままクライアントに届きます。
+
+net の呼び出しからの場合、呼び出し自身の接続に、接続の現在の状態で、呼び出しが戻った後に、その呼び出しのカスタムペイロードと順番どおりに送られます。リージョンやグローバルインスタンスからの場合、`player_connection` が返す有効なハンドルで、プレイ中の接続に送られます。成功はキューに入ったことを意味します：ネットワークは次のティックの始めにそれを送るか、その時点で接続がなくなっている、またはプレイを離れている場合は破棄します。
+
+| 失敗するステータス | 条件 |
+| --- | --- |
+| `unsupported` | `state` がログイン。 |
+| `bad_argument` | `state` にその ID のクライアント向けパケットがない（ここではハンドシェイクとステータスにはない）、または本体が 1 MiB を超える。 |
+| `denied` | パケットがプレイの `bundle_delimiter` か `start_configuration`、またはコンフィグレーションの `finish_configuration`。これらはクライアントがその後を読む方法を変えるので、Calcite だけが送ります。 |
+| `wrong_phase` | net の呼び出しで、`state` が接続の状態でない。リージョンやグローバルインスタンスからで、`state` がプレイでない。モブ AI プロバイダーの呼び出しの中。 |
+| `stale_handle` | net の呼び出しで、ほかの接続。リージョンやグローバルインスタンスからで、現在の接続を表すハンドル、または離れた、もしくは離れようとしているプレイヤー。 |
+| `bad_handle` | `connection` が接続のハンドルでない。 |
+| `budget_exceeded` | 呼び出しのキューに入った変更が 8 MiB を超える。 |
 
 ## カスタムペイロードのチャンネル {#custom-payload-channels}
 
@@ -120,7 +136,7 @@ protocol = [778]
 | `channel_register(channel, states)` | 読み込み時に、チャンネルを登録します。名前空間のない名前には `minecraft:` が付きます。同じチャンネルを同じ状態で再度登録しても何も起きません。 | 名前空間付き ID でない名前、状態がない場合、またはログイン、コンフィグレーション、プレイ以外の状態は `bad_argument`。ほかのプラグインのチャンネル、別の状態での同じチャンネル、`minecraft:register`、`minecraft:unregister`、`minecraft:brand`、`velocity:player_info` は `conflict`。読み込み後は `wrong_phase`。 |
 | `custom_payload_send(connection, channel, payload)` | プラグインのチャンネルの 1 つでペイロードを送ります。net の呼び出しでは、呼び出しが戻った後に送られます。 | 1 MiB を超えると `bad_argument`。どのプラグインも登録していないチャンネルは `not_found`。ほかのプラグインのチャンネルは `denied`。net の呼び出しでは、接続の状態で開いていないチャンネルは `wrong_phase`、ほかの接続は `stale_handle`。 |
 
-リージョンやグローバルインスタンスからの場合、成功はペイロードがキューに入ったことを意味します。ネットワークは呼び出しの後にそれを送るか、接続がなくなっている、接続の状態でチャンネルが開いていない、またはプレイ中にクライアントがチャンネルを通知していない場合は破棄します。これらの呼び出しには接続の有効なハンドルが必要で（現在の接続を表すハンドルはそこでは `stale_handle` で失敗します）、それを得る方法はまだありません：`player_connection` は `unsupported` を返し、接続のイベントは発火しません。それまでは net の呼び出しから送ってください。
+リージョンやグローバルインスタンスからの場合、成功はペイロードがキューに入ったことを意味します。ネットワークは呼び出しの後にそれを送るか、接続がなくなっている、接続の状態でチャンネルが開いていない、またはプレイ中にクライアントがチャンネルを通知していない場合は破棄します。これらの呼び出しには接続の有効なハンドルが必要で、オンラインのプレイヤーについては `player_connection` がそれを返します。現在の接続を表すハンドルはそこでは `stale_handle` で失敗します。
 
 ## コンフィグレーションタスク {#configuration-tasks}
 
@@ -143,6 +159,6 @@ Mod がレジストリエントリを追加するクライアントは、サー�
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | 1 つの接続について、レジストリのネットワーク ID をリマップします。パケットの呼び出し以外のどの net の呼び出しでも使えます。 | 不明なレジストリ、8 の倍数でない長さ、2 回含まれたサーバー ID、1 つのクライアント ID に対応付けられた 2 つのサーバー ID、範囲外のクライアント ID、または組が自分たちの間で ID を入れ替えるだけになっていないデータ駆動のレジストリは `bad_argument`。ブロックでは、ブロックでない ID、空気以外のブロックを空気（0）に対応付けた場合、または状態の数が異なるブロックに対応付けた場合も、ブロックが循環して ID を入れ替える場合を除き `bad_argument`。パケットの呼び出しでは `wrong_phase`。ほかの接続は `stale_handle`。 |
 
-まだホストにないもの：`packet_cancel`、`packet_send`、`player_connection`。これらは `unsupported` を返します。
+まだホストにないもの：`packet_cancel`。これは `unsupported` を返します。
 
 リファレンス（英語）：[ネットワーク](../../../../../docs/plugins/api/net.md)。

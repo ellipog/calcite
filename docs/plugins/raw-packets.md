@@ -105,7 +105,23 @@ Each handshake goes to every interception as a `CALL_KIND_PACKET` call in the ne
 | `packet_read()` | The intercepted packet's body. For the handshake it's what `handshake_read` gives. | `wrong_phase` outside a packet call. |
 | `packet_replace(data)` | Replaces the intercepted packet's body. For the handshake it's `handshake_replace`. | As `handshake_replace`. |
 | `packet_cancel()` | Drops the intercepted packet. | `unsupported`. |
-| `packet_send(connection, state, packet, data)` | Sends a packet the plugin built. | `unsupported`. |
+| `packet_send(connection, state, packet, data)` | Sends a packet the plugin built: see [Sending packets](#sending-packets). | See below. |
+
+## Sending packets
+
+`packet_send(connection, state, packet, data)` sends the client a packet the plugin built. `packet` is its ID in `state` in this protocol version, and `data` is its body, without its length and ID. Calcite doesn't read the body, so a body the client can't read disconnects that client, as any bad packet does. It goes out the way Calcite's own packets do, compressed and encrypted with them, and a connection's registry remapping applies to it too. Three parts reach the client as written: the particles and sound in `explode`, the block state in a falling block's `add_entity`, and `container_set_data` values.
+
+From a net call, it goes to the call's own connection, in the connection's current state, once the call returns, in order with the call's custom payloads. From a region or the global instance, it goes to a connection in play, through the live handle that `player_connection` gives. Success means it's queued: the network sends it as the next tick starts, or drops it if by then the connection is gone or has left play.
+
+| Fails with | When |
+| --- | --- |
+| `unsupported` | `state` is login. |
+| `bad_argument` | `state` has no clientbound packet with that ID (handshake and status have none here), or the body is over 1 MiB. |
+| `denied` | The packet is play's `bundle_delimiter` or `start_configuration`, or configuration's `finish_configuration`. They change how the client reads what follows, so only Calcite sends them. |
+| `wrong_phase` | In a net call, `state` isn't the connection's state. From a region or the global instance, `state` isn't play. In a mob AI provider's call. |
+| `stale_handle` | In a net call, another connection. From a region or the global instance, the current-connection handle, or a player who has left or is leaving. |
+| `bad_handle` | `connection` isn't a connection handle. |
+| `budget_exceeded` | The call's queued changes pass 8 MiB. |
 
 ## Custom payload channels
 
@@ -120,7 +136,7 @@ In login, a payload the plugin sends goes out as a login query. The client's ans
 | `channel_register(channel, states)` | Registers a channel, at load. A name without a namespace gets `minecraft:`. Registering the same channel again with the same states does nothing. | `bad_argument` for a name that isn't a namespaced ID, no states, or a state other than login, configuration and play. `conflict` for another plugin's channel, the same channel with other states, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` and `velocity:player_info`. `wrong_phase` after load. |
 | `custom_payload_send(connection, channel, payload)` | Sends a payload on one of the plugin's channels. In a net call it goes out once the call returns. | `bad_argument` over 1 MiB. `not_found` for a channel no plugin registered. `denied` for another plugin's channel. In a net call, `wrong_phase` for a channel that isn't open in the connection's state, and `stale_handle` for another connection. |
 
-From a region or the global instance, success means the payload is queued. The network sends it after the call, or drops it if the connection is gone, its state isn't one the channel is open in, or, in play, the client hasn't announced the channel. Those calls need the connection's live handle (the current-connection handle fails with `stale_handle` there), and nothing gives one yet: `player_connection` returns `unsupported`, and the connection events don't fire. Until they do, send from a net call.
+From a region or the global instance, success means the payload is queued. The network sends it after the call, or drops it if the connection is gone, its state isn't one the channel is open in, or, in play, the client hasn't announced the channel. Those calls need the connection's live handle, which `player_connection` gives for an online player. The current-connection handle fails with `stale_handle` there.
 
 ## Configuration tasks
 
@@ -143,6 +159,6 @@ A client whose mods add registry entries may number them differently from the se
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | Remaps a registry's network IDs for one connection. Works in any net call but a packet call. | `bad_argument` for an unknown registry, a length that isn't a multiple of 8, a server ID listed twice, two server IDs mapped to one client ID, a client ID out of range, or a data-driven registry whose pairs don't swap IDs among themselves. For blocks, also `bad_argument` for an ID that isn't a block, a block other than air mapped to air (0), or a block mapped onto one with a different number of states, unless the blocks swap IDs in a cycle. `wrong_phase` in a packet call. `stale_handle` for another connection. |
 
-Not in the host yet: `packet_cancel`, `packet_send`, `player_connection`. They return `unsupported`.
+Not in the host yet: `packet_cancel`. It returns `unsupported`.
 
 Reference: [net](api/net.md).
