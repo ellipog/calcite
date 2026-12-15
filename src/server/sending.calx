@@ -22,11 +22,13 @@
 /// framed and encrypted as theirs (D196). Compressing is most of what a chunk costs to send.
 module server.sending
 
+import plugin.block_views.{BlockView}
 import protocol.codec.{Encoder, frame_body_into, preframe_plain_into}
 import protocol.frame.{MAX_FRAME}
 import protocol.play.{BlockEntityInfo, ClientboundLevelChunkWithLight, LightData}
 import protocol.state.{State}
-import protocol.wire.{Writer}
+import protocol.wire.{Writer, write_packet}
+import server.client_ids.{viewed_chunk}
 import server.contain.{CODEC_MARKER}
 import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, Enveloped, THRESHOLD, record, threshold_body}
 import server.link.{Link}
@@ -124,17 +126,28 @@ enum Step {
     ChunkRef(Shared<PendingChunk>)
     /// A kept unserialized chunk packet whose compressed body comes back with its key and version.
     ChunkShared { pending: Shared<PendingChunk>, key: i64, version: u64 }
+    /// An unserialized chunk packet serialized, then translated for a client sent custom blocks
+    /// as the vanilla ones `view` shows them as, and encoded on a codec thread. Where it's kept,
+    /// its compressed body comes back with the key and version, as the other such clients' copy.
+    ChunkViewed { pending: Shared<PendingChunk>, view: Shared<BlockView>, kept: (i64, u64)? }
     /// A record for the gate, of the kind and with the body, for a gated connection (CAL-1041).
     Record(u8, List<u8>)
 }
 
+/// How a problem starts that's a chunk the codec thread couldn't translate for a client sent
+/// custom blocks as vanilla ones, which fails the connection as a packet that can't be written
+/// does on the tick thread.
+pub const UNTRANSLATED_CHUNK: str = "untranslated chunk: "
+
 /// A packet kept for other players, as a connection's encoder compressed it on the way: the key
-/// and version it was queued with, and its frame's body, compressed with `threshold`.
+/// and version it was queued with, and its frame's body, compressed with `threshold`. `view` says
+/// it's the copy for clients sent custom blocks as vanilla ones.
 pub struct Compressed {
     pub key: i64
     pub version: u64
     pub body: List<u8>
     pub threshold: i32
+    pub view: bool = false
 }
 
 /// What a connection has queued to send.
@@ -264,6 +277,18 @@ impl Outbox {
         self.largest = self.largest.max(est)
         self.has_special = true
         self.push_step(Step.ChunkShared { pending: pending, key: key, version: version })
+    }
+
+    /// Queues an unserialized chunk packet for a client sent custom blocks as the vanilla ones
+    /// `view` shows them as, serialized and translated off the tick thread. Where `kept` has the
+    /// key and version the level keeps it as, its compressed body comes back from
+    /// `Sending.take_compressed` with them, marked as the view's, for the other such clients.
+    pub fn chunk_viewed(mut self, pending: own Shared<PendingChunk>, view: own Shared<BlockView>, kept: (i64, u64)? = none) {
+        let est = pending_chunk_estimate(pending.value.light)
+        self.bytes += est
+        self.largest = self.largest.max(est)
+        self.has_special = true
+        self.push_step(Step.ChunkViewed { pending: pending, view: view, kept: kept })
     }
 
     /// Queues bytes that go as they are.
@@ -953,6 +978,34 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                     panic("--contain-test: a packet panics as it's encoded")
                 }
                 encode_packet_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut problems)
+            },
+            Step.ChunkViewed { pending, view, kept } => {
+                let packet = encode_chunk_packet_with_scratch(pending.value.pos, pending.value.chunk.value, pending.value.light, pending.value.block_entities, mut ws.sec_buf)
+                let translated = match viewed_chunk(view.value.copy(), packet) {
+                    ok(t) => t,
+                    err(e) => {
+                        problems.push("{UNTRANSLATED_CHUNK}{e.message}")
+                        continue
+                    },
+                }
+                if test and has_marker(translated) {
+                    panic("--contain-test: a packet panics as it's encoded")
+                }
+                let shared = kept else {
+                    encode_packet_step(mut encoder, translated, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut problems)
+                    continue
+                }
+                let (key, version) = shared
+                match encoder.body_with_scratch(translated, mut ws.scratch) {
+                    ok(body) => {
+                        let threshold = encoder.compression()
+                        encode_body_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut problems)
+                        if threshold >= 0 {
+                            compressed.push(Compressed { key: key, version: version, body: body, threshold: threshold, view: true })
+                        }
+                    },
+                    err(message) => problems.push(message),
+                }
             },
             Step.ChunkShared { pending, key, version } => {
                 let threshold = encoder.compression()

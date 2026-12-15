@@ -6,6 +6,7 @@ import json.tree.{Json}
 import nbt.tag.{Accounter, DEFAULT_QUOTA, MAX_DEPTH}
 import plugin.abi_v1.{REGISTRY_GAME_EVENT, REGISTRY_POTION, REGISTRY_VILLAGER_PROFESSION}
 import plugin.abi_v1.{REGISTRY_ATTRIBUTE, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
+import plugin.block_views.{BlockView}
 import plugin.net_hooks.{ConnHooks, NetHooks}
 import plugin.registries.{REGISTRY_COUNT, registry_name}
 import protocol.common.{ClientboundUpdateTags}
@@ -28,11 +29,21 @@ import world.menu.{BEACON_MENU, ENCHANTMENT_MENU}
 import world.stats.{stat_types}
 
 pub fn mapped(c: ConnHooks, h: NetHooks) -> bool {
-    return c.remap.count != 0 or h.server_remap.count != 0 or h.server_remap.biome_bits != 0
+    return c.remap.count != 0 or h.server_remap.count != 0 or h.server_remap.biome_bits != 0 or c.viewed(h)
 }
 
+// Whether the client's IDs of the registry aren't the server's: a plugin remaps them, or the
+// client is sent custom blocks, and their block entities, as vanilla ones.
 fn has(c: ConnHooks, h: NetHooks, key: u32) -> bool {
-    return c.remap.has(key) or h.server_remap.has(key)
+    if c.remap.has(key) or h.server_remap.has(key) {
+        return true
+    }
+    if key == REGISTRY_BLOCK {
+        return c.viewed(h)
+    } else if key == REGISTRY_BLOCK_ENTITY_TYPE {
+        return c.viewed(h) and h.block_view.has_block_entities()
+    }
+    return false
 }
 
 fn mapped_sections(c: ConnHooks, h: NetHooks) -> bool {
@@ -41,6 +52,25 @@ fn mapped_sections(c: ConnHooks, h: NetHooks) -> bool {
 
 pub fn mapped_chunks(c: ConnHooks, h: NetHooks) -> bool {
     return mapped_sections(c, h) or has(c, h, REGISTRY_BLOCK_ENTITY_TYPE)
+}
+
+/// Whether a client can be sent the chunk bytes another client's were translated to: it's sent
+/// custom blocks as vanilla ones and has no IDs of its own, so every such client's bytes are the
+/// same.
+pub fn shares_view(c: ConnHooks, h: NetHooks) -> bool {
+    return c.remap.count == 0 and c.viewed(h)
+}
+
+/// Whether a client's chunks differ from the server's only by the custom blocks it's sent as
+/// vanilla ones, so a codec thread can translate them with the block view alone.
+pub fn view_only(c: ConnHooks, h: NetHooks) -> bool {
+    return c.remap.count == 0 and h.server_remap.count == 0 and h.server_remap.biome_bits == 0 and c.viewed(h)
+}
+
+/// A chunk's packet as a client `view_only` gives is sent it, with custom blocks shown as the
+/// vanilla ones `view` has for them.
+pub fn viewed_chunk(view: own BlockView, packet: own List<u8>) -> List<u8> ! DecodeError {
+    return try client_packet(ConnHooks(), NetHooks { block_view: view }, State.Play, packet, none, none)
 }
 
 pub fn plain_chunk(body: own List<u8>, threshold: i32, packet: own List<u8>?) -> List<u8> ! DecodeError {
@@ -55,6 +85,17 @@ pub fn plain_chunk(body: own List<u8>, threshold: i32, packet: own List<u8>?) ->
 
 fn translate(c: ConnHooks, h: NetHooks, key: u32, id: i32) -> i32 {
     return i32.wrap(c.network_id(h, key, u32.wrap(id)))
+}
+
+// The stat types whose values are blocks.
+fn block_stat_kinds(types: List<(String, String)>) -> List<i32> {
+    var kinds = List<i32>()
+    for i in 0..types.len() {
+        if types[i].1 == "block" {
+            kinds.push(i32.wrap(i))
+        }
+    }
+    return kinds
 }
 
 fn holder(c: ConnHooks, h: NetHooks, key: u32, id: i32) -> i32 {
@@ -197,6 +238,9 @@ fn palette_id(c: ConnHooks, h: NetHooks, key: u32, id: u32) -> u32 ! DecodeError
     if key != REGISTRY_BLOCK {
         return c.network_id(h, key, id)
     }
+    if c.viewed(h) {
+        return h.block_view.state(id)
+    }
     let mapped_state = if c.remap.has(key) { c.remap.block_state_id(id) } else { h.server_remap.block_state_id(id) }
     let client = mapped_state else fail DecodeError { message: "unknown block state layout for {id}" }
     return client
@@ -225,7 +269,15 @@ fn palette(c: ConnHooks, h: NetHooks, key: u32, r: mut Reader, w: mut Writer) ! 
     let per = 64usize / usize(bits)
     let words = (size + per - 1) / per
     let local = if blocks { bits <= 8 } else { i32(bits) <= BIOME_MAX_BITS }
-    let width = if not blocks and not local and h.server_remap.biome_bits > bits { h.server_remap.biome_bits } else { bits }
+    // A vanilla client reads a global palette of block states as wide as its own states need,
+    // which custom ones can make the server's wider than.
+    let width = if blocks and not local and c.viewed(h) {
+        h.block_view.state_bits
+    } else if not blocks and not local and h.server_remap.biome_bits > bits {
+        h.server_remap.biome_bits
+    } else {
+        bits
+    }
     w.u8(width)
     if local {
         let n = try r.count(size)
@@ -276,6 +328,10 @@ fn sections(c: ConnHooks, h: NetHooks, data: own List<u8>, blocks: bool) -> List
 fn block_entities(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer) ! DecodeError {
     let limit = r.left()
     let n = try r.count(limit)
+    if c.viewed(h) {
+        try viewed_block_entities(c, h, n, mut r, mut w)
+        return
+    }
     w.count(n)
     for i in 0..n {
         w.raw(try r.bytes(3))
@@ -289,6 +345,31 @@ fn block_entities(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer) ! Dec
             r.rewind(start)
             w.raw(try r.bytes(len))
         }
+    }
+}
+
+// A chunk's `n` block entities for a client sent custom blocks as vanilla ones, less those of a
+// custom type it isn't sent. Each entry's tag is read to find the next, the last's too, since the
+// count goes first; the light data after them stays in the packet's tail.
+fn viewed_block_entities(c: ConnHooks, h: NetHooks, n: usize, r: mut Reader, w: mut Writer) ! DecodeError {
+    var kept = List<List<u8>>()
+    for _ in 0..n {
+        var entry = Writer.new()
+        entry.raw(try r.bytes(3))
+        let kind = try r.varint()
+        let start = r.position()
+        _ = try r.nbt(Accounter.with_quota(DEFAULT_QUOTA))
+        let len = r.position() - start
+        r.rewind(start)
+        let tag = try r.bytes(len)
+        let sent = c.block_entity_id(h, u32.wrap(kind)) else continue
+        entry.varint(i32.wrap(sent))
+        entry.raw(tag)
+        kept.push(entry.into_bytes())
+    }
+    w.count(kept.len())
+    for entry in kept {
+        w.raw(entry)
     }
 }
 
@@ -747,6 +828,8 @@ fn mapped_stacks(c: ConnHooks, h: NetHooks) -> bool {
         has(c, h, REGISTRY_ENTITY_TYPE) or has(c, h, REGISTRY_BLOCK_ENTITY_TYPE)
 }
 
+/// The packet as the client is sent it, with its own IDs; empty for one it isn't sent at all, a
+/// custom block entity's whose type a vanilla client has none for.
 pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u8>, items: ItemCodecs?, streams: Streams?) -> List<u8> ! DecodeError {
     let remap = mapped(c, h)
     if state != State.Play and state != State.Configuration {
@@ -772,6 +855,12 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
         var update = try ClientboundUpdateTags.read(mut r)
         for i in 0..update.registries.len() {
             if let key = registry_key(c, h, update.registries[i].registry, false) {
+                // A vanilla client would count a custom block as the block it's shown as.
+                if key == REGISTRY_BLOCK and c.viewed(h) {
+                    for t in mut update.registries[i].tags {
+                        t.ids.retain(|b| not h.block_view.is_custom(u32.wrap(b)))
+                    }
+                }
                 for j in 0..update.registries[i].tags.len() {
                     for k in 0..update.registries[i].tags[j].ids.len() {
                         let old = update.registries[i].tags[j].ids[k]
@@ -797,7 +886,14 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
         w.varint(translate(c, h, REGISTRY_BLOCK, try r.varint()))
     } else if id == ClientboundBlockEntityData.id(state) and has(c, h, REGISTRY_BLOCK_ENTITY_TYPE) {
         w.i64(try r.i64())
-        w.varint(translate(c, h, REGISTRY_BLOCK_ENTITY_TYPE, try r.varint()))
+        let kind = try r.varint()
+        if c.viewed(h) {
+            // A block entity of a type a vanilla client isn't sent isn't sent at all.
+            let sent = c.block_entity_id(h, u32.wrap(kind)) else return List<u8>()
+            w.varint(i32.wrap(sent))
+        } else {
+            w.varint(translate(c, h, REGISTRY_BLOCK_ENTITY_TYPE, kind))
+        }
     } else if id == ClientboundLevelEvent.id(state) and has(c, h, REGISTRY_BLOCK) {
         let kind = try r.i32()
         if kind != 2001 and kind != 2014 and kind != 3008 {
@@ -876,6 +972,11 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
     } else if id == ClientboundAwardStats.id(state) and (has(c, h, REGISTRY_BLOCK) or has(c, h, REGISTRY_ITEM) or has(c, h, REGISTRY_ENTITY_TYPE)) {
         var award = try ClientboundAwardStats.read(mut r)
         let types = stat_types()
+        if c.viewed(h) {
+            // A vanilla client would count a custom block's statistic as the shown block's.
+            let blocks = block_stat_kinds(types)
+            award.stats.retain(|s| not (blocks.contains(s.kind) and h.block_view.is_custom(u32.wrap(s.value))))
+        }
         for i in 0..award.stats.len() {
             let kind = usize.wrap(award.stats[i].kind)
             if kind >= types.len() {
