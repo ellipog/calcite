@@ -1,0 +1,654 @@
+module test.directory_media
+
+// Listing images (CAL-1954). Uploads are taken in and encoded again, and oversized, mistyped and
+// hostile files are refused from their headers before anything is decoded. Alt text and the
+// image upload limits are checked. Image files are kept on disk, in the cache and on a fake
+// WebDAV store, each checked by its hash. The catalog keeps each image from staging through
+// review, ordering, removal and takedown, and a catalog in the format before gains the tables.
+// Also covered: the API's and the media host's addresses for images.
+
+import directory.blob_cache.{CachedBlobs}
+import directory.blobs.{BlobError, DiskBlobs, MediaCopy, MediaType, media_key, media_path}
+import directory.limits.{Limits, Over, Usage}
+import directory.media.{Intake, JPEG_SCANS_MAX, MediaKind, MediaLimits, MediaRefusal, alt_text, header_size, take_image}
+import directory.media_host.{ImageRequest, ImageRoute, image_headers, image_route, token_shaped}
+import directory.remote_blobs.{Credentials, RemoteBlobs}
+import directory.routes.{Route, media_decision_in, media_page_of, order_in, reason_in, route}
+import plugin.directory_handover.{Owner}
+import plugin.directory_review.{Decision}
+import plugin.directory_store.{DirectoryStore, MediaRow, MediaStaged, StoreError}
+import server.i18n.{Locale}
+import std.bytes.{hex}
+import std.fs.{exists, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.hash.{sha256}
+import std.http.{Header}
+import std.image.{Color, Image, Kind}
+import std.json
+import std.json.{Json}
+import std.sqlite.{Database}
+import std.zlib.{crc32_range}
+import test.support.directory_uploads.{NOW, account, admin, key_list, loaded, online, staged, upload}
+import test.support.fake_dav.{finish, start}
+
+const MONTH: i64 = 2592000
+const TOKEN: str = "0123456789abcdef0123456789abcdef"
+const OTHER_TOKEN: str = "fedcba9876543210fedcba9876543210"
+const LIMIT: u64 = 8388608
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// A `w` by `h` image of one colour, as a PNG or a JPEG.
+fn png(w: usize, h: usize, shade: u8) -> List<u8> {
+    return Image.new(w, h, Kind.Rgb, Color.rgb(shade, 120, 200)).encode_png()
+}
+
+fn jpeg(w: usize, h: usize, shade: u8) -> List<u8> {
+    return Image.new(w, h, Kind.Rgb, Color.rgb(200, shade, 40)).encode_jpeg(80)
+}
+
+fn digest(bytes: List<u8>) -> String {
+    return hex(sha256(bytes))
+}
+
+// A preview token of its own for `image`: each staged image has one.
+fn fresh(image: Intake) -> String {
+    return image.sha256[..32].copy()
+}
+
+// What `take_image` makes of `bytes` as `kind` under `limits`, or a panic.
+fn taken_with(kind: MediaKind, bytes: List<u8>, limits: MediaLimits) -> Intake {
+    return match take_image(kind, bytes, limits) {
+        ok(i) => i,
+        err(why) => panic("refused: {why.describe(Locale.En)}"),
+    }
+}
+
+fn taken(kind: MediaKind, bytes: List<u8>) -> Intake {
+    return taken_with(kind, bytes, MediaLimits {})
+}
+
+// Why `take_image` refuses `bytes` as `kind` under `limits`.
+fn refusal_of(kind: MediaKind, bytes: List<u8>, limits: MediaLimits) -> MediaRefusal {
+    return match take_image(kind, bytes, limits) {
+        ok(_) => panic("taken"),
+        err(why) => why,
+    }
+}
+
+// Whether `why` says the file can't be read, with `has` in its reason.
+fn unreadable(why: MediaRefusal, says: str) -> bool {
+    return match why {
+        MediaRefusal.Unreadable(text) => text.contains(says),
+        _ => false,
+    }
+}
+
+// Whether `text` is refused as a gallery image's alt text.
+fn alt_refused(text: String) -> bool {
+    return match alt_text(text, MediaKind.Gallery, MediaLimits {}) {
+        err(MediaRefusal.Alt(200)) => true,
+        _ => false,
+    }
+}
+
+fn push_be32(b: mut List<u8>, v: u32) {
+    b.push(u8.wrap(v >> 24))
+    b.push(u8.wrap(v >> 16))
+    b.push(u8.wrap(v >> 8))
+    b.push(u8.wrap(v))
+}
+
+// A PNG's signature and IHDR saying it's `w` by `h`, with a wrong CRC when `bad_crc`, and an
+// IDAT of nothing: what a hostile file claims before any pixels.
+fn png_header(w: u32, h: u32, bad_crc: bool) -> List<u8> {
+    var b: List<u8> = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]
+    push_be32(mut b, w)
+    push_be32(mut b, h)
+    b.push(8)
+    b.push(2)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    let crc = crc32_range(b, 12, 29)
+    push_be32(mut b, if bad_crc { crc ^ 1 } else { crc })
+    for x in [0u8, 0, 0, 0, 0x49, 0x44, 0x41, 0x54, 0, 0, 0, 0] {
+        b.push(x)
+    }
+    return b
+}
+
+// A JPEG's start and a frame header of type `sof` saying it's `w` by `h`, and nothing after.
+fn jpeg_header(sof: u8, w: u32, h: u32) -> List<u8> {
+    var b: List<u8> = [0xFF, 0xD8, 0xFF, 0xE0, 0, 4, 0, 0, 0xFF, sof, 0, 11, 8]
+    b.push(u8.wrap(h >> 8))
+    b.push(u8.wrap(h))
+    b.push(u8.wrap(w >> 8))
+    b.push(u8.wrap(w))
+    for x in [1u8, 1, 0x11, 0] {
+        b.push(x)
+    }
+    return b
+}
+
+// Images taken in are encoded again: icons as PNG and shrunk to 512, gallery images in their
+// own type and shrunk to fit 1920 by 1080, either way round, gray made colour.
+fn intake() {
+    let icon_in = png(256, 256, 1)
+    let icon = taken(MediaKind.Icon, icon_in.copy())
+    check(icon.ty == MediaType.Png and icon.width == 256 and icon.height == 256, "an icon as it is")
+    check(icon.sha256 == digest(icon.bytes.copy()) and icon.input_sha256 == digest(icon_in), "named by its hashes")
+    let big = taken(MediaKind.Icon, png(1024, 1024, 2))
+    check(big.width == 512 and big.height == 512, "a large icon shrunk")
+    let decoded = Image.decode(big.bytes.copy())!
+    check(decoded.width() == 512 and decoded.height() == 512, "and encoded at that size")
+    let jpeg_icon = taken(MediaKind.Icon, jpeg(200, 200, 3))
+    check(jpeg_icon.ty == MediaType.Png, "an icon from a JPEG is a PNG")
+
+    let photo = taken(MediaKind.Gallery, jpeg(640, 360, 4))
+    check(photo.ty == MediaType.Jpeg and photo.width == 640 and photo.height == 360, "a JPEG stays a JPEG")
+    let wide = taken(MediaKind.Gallery, png(2400, 1200, 5))
+    check(wide.ty == MediaType.Png and wide.width == 1920 and wide.height == 960, "a wide PNG fit to 1920 by 1080: {wide.width}x{wide.height}")
+    let tall = taken(MediaKind.Gallery, png(1200, 2000, 6))
+    check(tall.width == 1080 and tall.height == 1800, "a tall one fit to 1080 by 1920: {tall.width}x{tall.height}")
+    let gray = Image.new(400, 400, Kind.Gray, Color.gray(90)).encode_png()
+    let colour = taken(MediaKind.Gallery, gray)
+    check(Image.decode(colour.bytes.copy())!.kind() == Kind.Rgb, "gray made colour")
+    println("ok intake")
+}
+
+// Each refusal, the hostile ones from their headers alone.
+fn refusals() {
+    let std = MediaLimits {}
+    check(refusal_of(MediaKind.Icon, png(256, 256, 1), MediaLimits { icon_bytes: 100 }) == MediaRefusal.TooLarge(100), "too large")
+    check(refusal_of(MediaKind.Gallery, String("hello, not an image").to_bytes(), std) == MediaRefusal.NotImage, "text")
+    check(refusal_of(MediaKind.Gallery, String("GIF89a").to_bytes(), std) == MediaRefusal.NotImage, "a GIF")
+    let ico: List<u8> = [0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0, 22, 0, 0, 0]
+    check(refusal_of(MediaKind.Icon, ico, std) == MediaRefusal.NotImage, "an ICO")
+    check(refusal_of(MediaKind.Gallery, List<u8>(), std) == MediaRefusal.NotImage, "nothing")
+
+    // Hostile headers: refused before a decoder sees them, so no pixels are ever allocated.
+    check(refusal_of(MediaKind.Gallery, png_header(100000, 100000, false), std) == MediaRefusal.Sides(320, 3840), "a PNG claiming 100000 by 100000")
+    check(refusal_of(MediaKind.Gallery, png_header(3840, 3840, false), std) == MediaRefusal.Pixels(8294400), "a PNG claiming too many pixels")
+    check(refusal_of(MediaKind.Icon, png_header(65535, 65535, false), std) == MediaRefusal.Sides(128, 2048), "an icon claiming 65535 square")
+    check(unreadable(refusal_of(MediaKind.Gallery, png_header(640, 360, true), std), "CRC"), "a PNG whose IHDR CRC is wrong")
+    check(unreadable(refusal_of(MediaKind.Gallery, png_header(0, 360, false), std), "can't be"), "a PNG with no width")
+    check(unreadable(refusal_of(MediaKind.Gallery, png_header(640, 360, false)[..20].copy(), std), "ends"), "a PNG cut short")
+    check(refusal_of(MediaKind.Gallery, jpeg_header(0xC0, 60000, 60000), std) == MediaRefusal.Sides(320, 3840), "a JPEG claiming 60000 by 60000")
+    check(unreadable(refusal_of(MediaKind.Gallery, jpeg_header(0xC9, 640, 360), std), "arithmetic"), "an arithmetic-coded JPEG")
+    check(unreadable(refusal_of(MediaKind.Gallery, jpeg_header(0xC3, 640, 360), std), "lossless"), "a lossless JPEG")
+    let scan_first: List<u8> = [0xFF, 0xD8, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0]
+    check(unreadable(refusal_of(MediaKind.Gallery, scan_first, std), "no frame header"), "a JPEG with its scan before a frame")
+    check(unreadable(refusal_of(MediaKind.Gallery, jpeg_header(0xC0, 640, 360), std), ""), "a JPEG header with no pixels")
+    // A frame header changed after encoding: the decoder fills the rows the scan lacks, so the
+    // image is the size its header says, which is the size the limits were checked against.
+    var lying = jpeg(640, 360, 7)
+    var at: usize = 2
+    while at + 9 < lying.len() and not (lying[at] == 0xFF and lying[at + 1] == 0xC0) {
+        at += 1
+    }
+    check(at + 9 < lying.len(), "the test JPEG has a baseline frame")
+    lying[at + 5] = 2
+    let padded = taken(MediaKind.Gallery, lying)
+    check(padded.width == 640 and padded.height == 616, "a JPEG taller than its scan is its header's size: {padded.width}x{padded.height}")
+
+    check(refusal_of(MediaKind.Icon, png(256, 200, 1), std) == MediaRefusal.NotSquare, "an icon not square")
+    check(refusal_of(MediaKind.Icon, png(64, 64, 1), std) == MediaRefusal.Sides(128, 2048), "an icon too small")
+    check(refusal_of(MediaKind.Gallery, png(300, 300, 1), std) == MediaRefusal.Sides(320, 3840), "a gallery image too small")
+    check(refusal_of(MediaKind.Gallery, png(1000, 350, 1), std) == MediaRefusal.Aspect, "too wide")
+    check(refusal_of(MediaKind.Gallery, png(400, 900, 1), std) == MediaRefusal.Aspect, "too tall")
+    check(refusal_of(MediaKind.Gallery, png(400, 400, 1), MediaLimits { output_bytes: 10 }) == MediaRefusal.Output(10), "too large once encoded")
+    for (why, code) in [(MediaRefusal.TooLarge(1), "too_large"), (MediaRefusal.Alt(200), "bad_alt"), (MediaRefusal.Aspect, "bad_image")] {
+        check(why.code() == code, "the code of {code}")
+        check(not why.describe(Locale.Ja).is_empty(), "described")
+    }
+    check(header_size(png(321, 322, 1))! == some((MediaType.Png, 321usize, 322usize)), "a PNG's size from its header")
+    check(header_size(jpeg(330, 340, 1))! == some((MediaType.Jpeg, 330usize, 340usize)), "a JPEG's size from its header")
+
+    // Each scan visits every block, even with no data, so their number is capped by the bytes
+    // that start each one.
+    let decoded = taken(MediaKind.Gallery, scanned(JPEG_SCANS_MAX, []))
+    check(decoded.width == 640 and decoded.height == 360, "{JPEG_SCANS_MAX} scans decoded")
+    check(unreadable(refusal_of(MediaKind.Gallery, scanned(JPEG_SCANS_MAX + 1, []), std), "scan markers"), "one scan more")
+    // The decoder ends a scan's data at a restart marker or fill byte, and reads FF 00 after it
+    // as a segment with a length, which here skips an end of image: the scans after it count.
+    let gaps: List<List<u8>> = [[0xFF, 0xD0, 0xFF, 0x00, 0, 6, 0xFF, 0xD9, 0, 0], [0xFF, 0xFF, 0x00, 0, 6, 0xFF, 0xD9, 0, 0]]
+    for gap in gaps {
+        check(unreadable(refusal_of(MediaKind.Gallery, scanned(JPEG_SCANS_MAX + 1, gap), std), "scan markers"), "scans after a skipped end of image")
+    }
+    var two_frames = jpeg_header(0xC2, 640, 360)
+    for x in jpeg_header(0xC0, 640, 360)[2..] {
+        two_frames.push(x)
+    }
+    check(unreadable(refusal_of(MediaKind.Gallery, two_frames, std), "two frame headers"), "a second frame header")
+    println("ok refusals")
+}
+
+// The start of a gray progressive JPEG the decoder reads, `w` by `h`: a quantization table, a
+// DC Huffman table with one code, and the frame header.
+fn progressive_header(w: u32, h: u32) -> List<u8> {
+    var b: List<u8> = [0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0]
+    for _ in 0..64 {
+        b.push(1)
+    }
+    for x in [0xFFu8, 0xC4, 0, 20, 0, 1] {
+        b.push(x)
+    }
+    for _ in 0..16 {
+        b.push(0)
+    }
+    for x in jpeg_header(0xC2, w, h)[2..] {
+        b.push(x)
+    }
+    return b
+}
+
+// A gray progressive JPEG 640 by 360 with `count` DC scans of no data, which the decoder reads
+// as every block's DC difference zero, and `gap` after the first.
+fn scanned(count: usize, gap: List<u8>) -> List<u8> {
+    var b = progressive_header(640, 360)
+    for i in 0usize..count {
+        for x in [0xFFu8, 0xDA, 0, 8, 1, 1, 0, 0, 0, 0] {
+            b.push(x)
+        }
+        if i == 0 {
+            for x in gap.copy() {
+                b.push(x)
+            }
+        }
+    }
+    b.push(0xFF)
+    b.push(0xD9)
+    return b
+}
+
+// Whether `bytes` are taken as a gallery image.
+fn tried(bytes: List<u8>) -> bool {
+    return match take_image(MediaKind.Gallery, bytes, MediaLimits {}) {
+        ok(_) => true,
+        err(_) => false,
+    }
+}
+
+// Real files cut short, or with a byte changed anywhere: each is refused or taken, never a panic.
+fn hostile() {
+    for image in [png(400, 400, 40), jpeg(640, 360, 41)] {
+        let n = image.len()
+        var cut: usize = 0
+        while cut < n {
+            _ = tried(image[..cut].copy())
+            cut += n / 37 + 1
+        }
+        var at: usize = 0
+        while at < n {
+            var changed = image.copy()
+            changed[at] = changed[at] ^ 0x5A
+            _ = tried(changed)
+            at += n / 53 + 1
+        }
+    }
+    println("ok hostile")
+}
+
+// Alt text: trimmed, on one line, with nothing hidden, at most 200 characters, and needed for a
+// gallery image.
+fn alt() {
+    let std = MediaLimits {}
+    check(alt_text(String("  The world map  "), MediaKind.Gallery, std)! == "The world map", "trimmed")
+    check(alt_text(String(), MediaKind.Icon, std)! == "", "an icon needs none")
+    check(alt_refused(String("   ")), "a gallery image needs some")
+    check(alt_refused(String("two\nlines")), "one line")
+    check(alt_refused(String("abc\u{202E}def")), "a bidi override")
+    check(alt_refused(String("a\u{200B}b")), "a zero-width space")
+    var long = String()
+    for _ in 0..200 {
+        long.push_str("\u{E9}")
+    }
+    check(alt_text(long.copy(), MediaKind.Gallery, std)! == long, "200 characters, counted as characters")
+    long.push_str("x")
+    check(alt_refused(long), "201 characters")
+
+    let l = Limits { media_per_hour: 2, media_per_day: 3 }
+    check(l.problem() == none and Limits { media_per_hour: 0 }.problem() != none, "the image limits are checked")
+    check(l.media_over(100, 1000, Usage {}) == none, "within every limit")
+    check(l.media_over(1001, 1000, Usage {}) == some(Over.TooLarge(1000)), "too large")
+    check(l.media_over(1, 1000, Usage { last_hour: 2, last_day: 2 }) == some(Over.Hourly(2)), "hourly")
+    check(l.media_over(1, 1000, Usage { last_hour: 0, last_day: 3 }) == some(Over.Daily(3)), "daily")
+    check(l.media_over(1, 1000, Usage { bytes: 1 << 40 }) == none, "storage isn't counted")
+    println("ok alt")
+}
+
+// The copy `cache` serves of the image, which must be a file.
+fn cached_file(cache: CachedBlobs<DiskBlobs>, d: String) -> String {
+    return match cache.media_copy(d, MediaType.Png, LIMIT)! {
+        some(MediaCopy.File(path)) => path,
+        _ => panic("not a cached file"),
+    }
+}
+
+// Image files on disk, in the cache and on a WebDAV store: each named by its hash and type, and
+// kept only with the bytes that hash names.
+fn backends() {
+    let dir = temp_dir()!
+    let image = png(200, 200, 9)
+    let d = digest(image.copy())
+    let other = png(200, 200, 10)
+    check(media_path(d.copy(), MediaType.Png) == some("media/{d}.png") and media_path(String("x"), MediaType.Png) == none, "media paths")
+    check(media_key("{d}.jpg") == some((d.copy(), MediaType.Jpeg)), "a key")
+    for bad in ["{d}.gif", "{d.to_upper_root()}.png", String("x.png"), "{d}", "{d}.png.png"] {
+        check(media_key(bad.copy()) == none, "not a key: {bad}")
+    }
+
+    let disk = DiskBlobs.open("{dir}/disk")!
+    write("{dir}/in", image.copy())!
+    disk.take_media(d.copy(), MediaType.Png, "{dir}/in")!
+    check(not exists("{dir}/in"), "taken by moving")
+    check(disk.media_file(d.copy(), MediaType.Png)! == some("{dir}/disk/media/{d}.png"), "its file")
+    check(disk.get_media(d.copy(), MediaType.Png, LIMIT)! == some(image.copy()), "its bytes")
+    write("{dir}/wrong", other.copy())!
+    check(match disk.take_media(d.copy(), MediaType.Png, "{dir}/wrong") { err(BlobError.Mismatch) => true, _ => false }, "other bytes under its name")
+
+    // The cache fills from the origin, checks a file's length on each serve, and refills one cut
+    // short.
+    let cache = CachedBlobs.open("{dir}/cache", 1 << 20, disk)!
+    let path = cached_file(cache, d.copy())
+    check(path.starts_with("{dir}/cache/") and read(path.copy())! == image, "filled from the origin")
+    write(path.copy(), image[..10].copy())!
+    check(read(cached_file(cache, d.copy()))! == image, "a file cut short is filled again")
+    // A removal evicts the cached copy and removes the origin's.
+    cache.remove_media(d.copy(), MediaType.Png)!
+    check(cache.media_copy(d.copy(), MediaType.Png, LIMIT)! == none and not exists(path), "removed everywhere")
+    cache.close()!
+
+    // A cache too small to keep the image hands its checked bytes over instead.
+    let origin = DiskBlobs.open("{dir}/disk")!
+    write("{dir}/in", image.copy())!
+    origin.take_media(d.copy(), MediaType.Png, "{dir}/in")!
+    let small = CachedBlobs.open("{dir}/small", 10, origin)!
+    check(match small.media_copy(d.copy(), MediaType.Png, LIMIT)! { some(MediaCopy.Bytes(b)) => b == image, _ => false }, "the bytes when nothing's kept")
+    small.close()!
+
+    // On WebDAV: staged under incoming/, moved into media/, read back, and removed, with a
+    // second removal counting as done. A store that serves other bytes is never cached.
+    let fake = start("", String())
+    let remote = RemoteBlobs.new(fake.base.copy(), Credentials.Anonymous)!
+    write("{dir}/in", image.copy())!
+    remote.take_media(d.copy(), MediaType.Png, "{dir}/in")!
+    check(read("{fake.root}/media/{d}.png")! == image and not exists("{dir}/in"), "stored on WebDAV")
+    check(remote.get_media(d.copy(), MediaType.Png, LIMIT)! == some(image.copy()), "read back")
+    remote.remove_media(d.copy(), MediaType.Png)!
+    remote.remove_media(d.copy(), MediaType.Png)!
+    check(remote.get_media(d.copy(), MediaType.Png, LIMIT)! == none, "removed")
+    _ = finish(fake)
+    let wrong = start("wrong", String())
+    make_dir_all("{wrong.root}/media")!
+    write("{wrong.root}/media/{d}.png", image.copy())!
+    let lying = CachedBlobs.open("{dir}/lying", 1 << 20, RemoteBlobs.new(wrong.base.copy(), Credentials.Anonymous)!)!
+    check(match lying.media_copy(d.copy(), MediaType.Png, LIMIT) { err(_) => true, ok(_) => false }, "other bytes from the store are refused")
+    check(not exists("{dir}/lying/media/{d}.png"), "and not cached")
+    lying.close()!
+    _ = finish(wrong)
+    remove_dir_all(dir)!
+    println("ok backends")
+}
+
+fn stage(store: DirectoryStore, what: MediaKind, image: Intake, text: str, who: Owner, max: usize, token: String) -> MediaStaged {
+    return match store.stage_media(String("sample"), what, image, String(text), who, max, token, NOW) {
+        ok(s) => s,
+        err(StoreError.Files(f)) => panic("staging: {f}"),
+        err(StoreError.Catalog(s)) => panic("staging: {s}"),
+        err(StoreError.Blobs(b)) => panic("staging: {b.describe()}"),
+        err(_) => panic("staging"),
+    }
+}
+
+fn accepted(s: MediaStaged) -> MediaRow {
+    return match s {
+        MediaStaged.Accepted(r) => r.copy(),
+        MediaStaged.NotOwner => panic("not the owner"),
+        MediaStaged.Blocked => panic("blocked"),
+        MediaStaged.Full(n) => panic("full at {n}"),
+    }
+}
+
+fn outcome(s: MediaStaged) -> String {
+    return match s {
+        MediaStaged.Accepted(r) => "accepted {r.state}",
+        MediaStaged.NotOwner => String("not_owner"),
+        MediaStaged.Blocked => String("blocked"),
+        MediaStaged.Full(n) => "full {n}",
+    }
+}
+
+// The images `sample`'s listing shows, as `kind sha256`.
+fn shown(store: DirectoryStore) -> List<String> {
+    var out: List<String> = []
+    let listed = store.listing(String("sample"))!
+    if listed.is_empty() {
+        return out
+    }
+    for r in listed[0].media {
+        out.push("{r.kind.name()} {r.sha256}")
+    }
+    return out
+}
+
+// The sha256 of each of `sample`'s images its owner sees, in order.
+fn owned_media(store: DirectoryStore) -> List<String> {
+    var out: List<String> = []
+    for r in store.media_of(String("sample"), account("70000001"))! ?? panic("not the owner") {
+        out.push("{r.kind.name()} {r.sha256} {r.state}")
+    }
+    return out
+}
+
+fn public_file(store: DirectoryStore, d: String, ty: MediaType) -> String? {
+    return match store.public_media(d, ty, LIMIT)! {
+        some(MediaCopy.File(p)) => some(p),
+        some(MediaCopy.Bytes(_)) => panic("bytes from disk"),
+        none => none,
+    }
+}
+
+// An image's way through the catalog: staged by the ID's owner only, previewed by its token,
+// approved into the public store, shown once the ID has a published release, replaced, ordered,
+// rejected, removed and taken down for good.
+fn catalog() {
+    let dir = temp_dir()!
+    let root = "{dir}/store"
+    let store = DirectoryStore.open(root.copy())!
+    let alice = account("70000001")
+    let bob = account("70000002")
+    let first = staged(store, upload("sample", "1.0.0", "media"), alice.copy())
+    check(store.decide(first.copy(), Decision.ManuallyApproved, false, admin(), NOW)!, "sample owned")
+
+    let icon = taken(MediaKind.Icon, png(256, 256, 20))
+    check(outcome(stage(store, MediaKind.Icon, icon.copy(), "", bob.copy(), 8, String(TOKEN))) == "not_owner", "only the owner adds images")
+    let row = accepted(stage(store, MediaKind.Icon, icon.copy(), "", alice.copy(), 8, String(TOKEN)))
+    check(row.state == "pending" and row.kind == MediaKind.Icon and row.ty == MediaType.Png and row.width == 256 and row.size == i64.wrap(u64(icon.bytes.len())), "staged")
+    let staged_icon = "{root}/staging/media/{icon.sha256}.png"
+    check(read(staged_icon.copy())! == icon.bytes, "its file staged")
+    check(store.preview_media(String(TOKEN), icon.sha256.copy(), MediaType.Png)! == some(staged_icon.copy()), "previewed by its token")
+    check(store.preview_media(String(OTHER_TOKEN), icon.sha256.copy(), MediaType.Png)! == none, "not by another")
+    check(store.preview_media(String(TOKEN), icon.sha256.copy(), MediaType.Jpeg)! == none, "not as another type")
+    check(public_file(store, icon.sha256.copy(), MediaType.Png) == none, "not public while pending")
+    check(accepted(stage(store, MediaKind.Icon, icon.copy(), "", alice.copy(), 8, String(OTHER_TOKEN))).token == TOKEN, "the same image again is the one staged")
+    check(store.media_of(String("sample"), bob.copy())! == none, "others don't see an ID's images")
+
+    // A new icon takes the place of one still pending, and its file goes.
+    let icon2 = taken(MediaKind.Icon, png(300, 300, 21))
+    _ = accepted(stage(store, MediaKind.Icon, icon2.copy(), "", alice.copy(), 8, fresh(icon2)))
+    check(owned_media(store) == ["icon {icon2.sha256} pending"], "one pending icon: {owned_media(store)}")
+    check(not exists(staged_icon.copy()), "the replaced icon's file is gone")
+
+    // The gallery fills to its limit, in the order added.
+    var gallery: List<Intake> = []
+    for shade in [30u8, 31, 32] {
+        let g = taken(MediaKind.Gallery, jpeg(640, 360, shade))
+        check(accepted(stage(store, MediaKind.Gallery, g.copy(), "A view", alice.copy(), 3, fresh(g))).position == i64.wrap(u64(gallery.len())), "position {gallery.len()}")
+        gallery.push(g)
+    }
+    check(outcome(stage(store, MediaKind.Gallery, taken(MediaKind.Gallery, jpeg(640, 360, 33)), "More", alice.copy(), 3, String(OTHER_TOKEN))) == "full 3", "a full gallery")
+    let g0 = gallery[0].sha256.copy()
+    let g1 = gallery[1].sha256.copy()
+    let g2 = gallery[2].sha256.copy()
+
+    // Its owner orders it: each image once, or nothing changes.
+    check(not store.arrange_media(String("sample"), alice.copy(), [g0.copy(), g1.copy(), g2.copy()])!, "the order it has")
+    check(not store.arrange_media(String("sample"), alice.copy(), [g2.copy(), g1.copy()])!, "one left out")
+    check(not store.arrange_media(String("sample"), alice.copy(), [g2.copy(), g1.copy(), g1.copy()])!, "one twice")
+    check(not store.arrange_media(String("sample"), bob.copy(), [g2.copy(), g1.copy(), g0.copy()])!, "by another")
+    check(store.arrange_media(String("sample"), alice.copy(), [g2.copy(), g1.copy(), g0.copy()])!, "reordered")
+    check(owned_media(store)[1..] == ["gallery {g2} pending", "gallery {g1} pending", "gallery {g0} pending"], "in its new order: {owned_media(store)}")
+
+    // Pending images page by `<sha256>/<id>`.
+    let all = store.pending_media(none, 10)!
+    check(all.len() == 4, "four pending")
+    let firsts = store.pending_media(none, 2)!
+    let rest = store.pending_media(some("{firsts[1].sha256}/{firsts[1].id}"), 10)!
+    check(firsts.len() == 2 and rest.len() == 2 and rest[0].sha256 == all[2].sha256, "paged")
+
+    // Approved: in the public store, shown once the ID has a published release.
+    check(store.decide_media(String("sample"), icon2.sha256.copy(), true, none, admin(), NOW)!, "icon approved")
+    check(not store.decide_media(String("sample"), icon2.sha256.copy(), true, none, admin(), NOW)!, "approved once")
+    check(not exists("{root}/staging/media/{icon2.sha256}.png"), "its staged file goes")
+    check(read("{root}/media/{icon2.sha256}.png")! == icon2.bytes, "its public file")
+    check(store.preview_media(fresh(icon2), icon2.sha256.copy(), MediaType.Png)! == none, "no preview once decided")
+    check(public_file(store, icon2.sha256.copy(), MediaType.Png) == none and shown(store).is_empty(), "nothing shown before a release is published")
+    let keys = "{dir}/keys"
+    make_dir_all(keys.copy())!
+    let signer = loaded(keys, 7, "online-1", key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + MONTH)]), NOW)
+    check(store.publish(first.sha256.copy(), signer, NOW)!, "published")
+    check(public_file(store, icon2.sha256.copy(), MediaType.Png) == some("{root}/media/{icon2.sha256}.png"), "served once published")
+    check(public_file(store, icon2.sha256.copy(), MediaType.Jpeg) == none, "not as another type")
+    check(shown(store) == ["icon {icon2.sha256}"], "the listing shows its icon: {shown(store)}")
+
+    check(store.decide_media(String("sample"), g1.copy(), true, none, admin(), NOW)!, "a gallery image approved")
+    check(store.decide_media(String("sample"), g0.copy(), false, some(String("blurry")), admin(), NOW)!, "one rejected")
+    check(not exists("{root}/staging/media/{g0}.jpg") and public_file(store, g0.copy(), MediaType.Jpeg) == none, "a rejected image is kept nowhere")
+    check(shown(store) == ["icon {icon2.sha256}", "gallery {g1}"], "the listing shows approved images only: {shown(store)}")
+    check(store.remove_media(String("sample"), g2.copy(), alice.copy())!, "its owner removes a pending one")
+    check(not store.remove_media(String("sample"), g2.copy(), alice.copy())! and not store.remove_media(String("sample"), g1.copy(), bob.copy())!, "once, and by its owner only")
+    check(not exists("{root}/staging/media/{g2}.jpg"), "its file goes")
+
+    // An approved icon takes the place of the one before, whose public file goes.
+    let icon3 = taken(MediaKind.Icon, png(400, 400, 22))
+    _ = accepted(stage(store, MediaKind.Icon, icon3.copy(), "", alice.copy(), 8, fresh(icon3)))
+    check(shown(store) == ["icon {icon2.sha256}", "gallery {g1}"], "the old icon stays while the new one waits")
+    check(store.decide_media(String("sample"), icon3.sha256.copy(), true, none, admin(), NOW)!, "new icon approved")
+    check(shown(store) == ["icon {icon3.sha256}", "gallery {g1}"], "the new icon shown: {shown(store)}")
+    check(not exists("{root}/media/{icon2.sha256}.png") and public_file(store, icon2.sha256.copy(), MediaType.Png) == none, "the old icon's file goes")
+
+    // Taken down: out of every listing and storage, and blocked, with the file it came from.
+    check(store.takedown_media(g1.copy(), String("not theirs to post"), admin(), NOW)!, "taken down")
+    check(not store.takedown_media(g1.copy(), String("again"), admin(), NOW)!, "once")
+    check(shown(store) == ["icon {icon3.sha256}"] and not exists("{root}/media/{g1}.jpg"), "gone: {shown(store)}")
+    check(outcome(stage(store, MediaKind.Gallery, gallery[1].copy(), "Back", alice.copy(), 8, String(OTHER_TOKEN))) == "blocked", "its bytes blocked")
+    let again = taken_with(MediaKind.Gallery, jpeg(640, 360, 31), MediaLimits { gallery_long: 600, gallery_short: 400 })
+    check(again.sha256 != g1 and outcome(stage(store, MediaKind.Gallery, again, "Back", alice.copy(), 8, String(OTHER_TOKEN))) == "blocked", "the file it was made from blocked")
+
+    // A revoked release shows nothing.
+    check(store.revoke(first.sha256.copy(), admin(), NOW)!, "revoked")
+    check(public_file(store, icon3.sha256.copy(), MediaType.Png) == none, "not served once revoked")
+    store.close()!
+
+    // The format before has no image tables: opening it adds them and keeps the rest.
+    let db = Database.open("{root}/catalog.sqlite")!
+    db.execute_script("DROP TABLE listing_media; DROP TABLE media_blocklist; PRAGMA user_version = 2;")!
+    db.close()!
+    let reopened = DirectoryStore.open(root.copy())!
+    check(reopened.owner(String("sample"))! == some(alice.copy()), "the owners kept")
+    check(reopened.media_of(String("sample"), alice.copy())! == some(List<MediaRow>()), "no images")
+    reopened.close()!
+    let migrated = Database.open("{root}/catalog.sqlite")!
+    check(migrated.query_one("PRAGMA user_version")!![0].as_int() == some(3), "format 3")
+    migrated.close()!
+    remove_dir_all(dir)!
+    println("ok catalog")
+}
+
+fn json_doc(text: String) -> Json {
+    return json.parse(text)!
+}
+
+// The addresses images have in the API and on the media host, and the bodies their writes take.
+fn addresses() {
+    let d = digest(String("x").to_bytes())
+    let cb = String("/auth/callback")
+    let at = String("/api/v1/ids/sample/media")
+    check(route(String("GET"), at.copy(), cb.copy()) == Route.Media(String("sample")), "the ID's images")
+    check(route(String("POST"), at.copy(), cb.copy()) == Route.MediaUpload(String("sample")), "an upload")
+    check(route(String("PUT"), at.copy(), cb.copy()) == Route.MediaOrder(String("sample")), "an order")
+    check(route(String("DELETE"), at.copy(), cb.copy()) == Route.WrongMethod("GET, POST, PUT"), "no DELETE of them all")
+    check(route(String("DELETE"), "{at}/{d}", cb.copy()) == Route.MediaRemove(String("sample"), d.copy()), "a removal")
+    check(route(String("GET"), "{at}/{d}", cb.copy()) == Route.WrongMethod("DELETE"), "only DELETE of one")
+    check(route(String("DELETE"), "{at}/nothex", cb.copy()) == Route.Unknown, "not a hash")
+    check(route(String("GET"), String("/api/v1/admin/media"), cb.copy()) == Route.PendingMedia, "pending images")
+    check(route(String("POST"), "/api/v1/admin/media/{d}", cb.copy()) == Route.DecideMedia(d.copy()), "a decision")
+    check(route(String("POST"), "/api/v1/admin/media/{d}/takedown", cb.copy()) == Route.Takedown(d.copy()), "a takedown")
+    for r in [Route.MediaUpload(String("a")), Route.MediaOrder(String("a")), Route.MediaRemove(String("a"), d.copy()), Route.DecideMedia(d.copy()), Route.Takedown(d.copy())] {
+        check(r.writes() and r.media(), "a media write")
+    }
+    check(not Route.Media(String("a")).writes() and Route.Media(String("a")).media() and not Route.Media(String("a")).admins_only(), "a read for the owner")
+    check(Route.PendingMedia.admins_only() and Route.DecideMedia(d.copy()).admins_only() and Route.Takedown(d.copy()).admins_only(), "admins only")
+    check(not Route.MediaUpload(String("a")).admins_only() and not Route.Listings.media(), "the rest")
+
+    check((media_page_of("after={d}/sample&limit=5", 100, 1000) ?? panic("a page")).after == some("{d}/sample"), "a page after a key")
+    for bad in ["after={d}", String("after=sample"), "after={d}/Not An ID", String("limit=0")] {
+        check(media_page_of(bad.copy(), 100, 1000) == none, "not a page: {bad}")
+    }
+    check(order_in(json_doc("\{\"gallery\": [\"{d}\", \"{d}\"]\}")) == some([d.copy(), d.copy()]), "an order (the store checks each is there once)")
+    check(order_in(json_doc(String(#"{"gallery": ["x"]}"#))) == none and order_in(json_doc(String(#"{"gallery": "x"}"#))) == none and order_in(json_doc(String("\{\}"))) == none, "not an order")
+    check(reason_in(json_doc(String(#"{"reason": "  spam  "}"#))) == some(String("spam")), "a reason, trimmed")
+    check(reason_in(json_doc(String(#"{"reason": " "}"#))) == none and reason_in(json_doc(String(#"{"reason": "a\nb"}"#))) == none and reason_in(json_doc(String(#"{"reason": 1}"#))) == none, "not a reason")
+    var long = String()
+    for _ in 0..1001 {
+        long.push_str("a")
+    }
+    var too_long = LinkedMap<String, Json>()
+    too_long.insert(String("reason"), Json.Str(long))
+    check(reason_in(Json.Object(too_long)) == none, "too long a reason")
+    check(media_decision_in(json_doc(String(#"{"id": "sample", "decision": "approve"}"#))) == some((String("sample"), true, none)), "an approval")
+    check(media_decision_in(json_doc(String(#"{"id": "sample", "decision": "reject", "reason": "blurry"}"#))) == some((String("sample"), false, some(String("blurry")))), "a rejection")
+    check(media_decision_in(json_doc(String(#"{"id": "sample", "decision": "reject"}"#))) == none, "a rejection needs a reason")
+    check(media_decision_in(json_doc(String(#"{"id": "sample", "decision": "approve", "reason": ""}"#))) == none, "a reason given must be one")
+    check(media_decision_in(json_doc(String(#"{"id": "Not An ID", "decision": "approve"}"#))) == none and media_decision_in(json_doc(String(#"{"id": "sample", "decision": "maybe"}"#))) == none, "not a decision")
+
+    let public = image_route(String("GET"), "/media/{d}.png")
+    check(match public { ImageRoute.Image(ImageRequest.Public(x, MediaType.Png)) => x == d, _ => false }, "a public image")
+    check(match image_route(String("HEAD"), "/preview/{TOKEN}/{d}.jpg") { ImageRoute.Image(ImageRequest.Preview(t, x, MediaType.Jpeg)) => t == TOKEN and x == d, _ => false }, "a preview")
+    check(match image_route(String("POST"), "/media/{d}.png") { ImageRoute.WrongMethod => true, _ => false }, "only GET and HEAD")
+    for bad in ["/media/{d}.gif", "/media/{d}", "/media/x/{d}.png", "/preview/{String(TOKEN).to_upper_root()}/{d}.png", "/preview/{d}.png", "/blobs/{d}.calcite", String("/"), "media/{d}.png"] {
+        check(match image_route(String("GET"), bad.copy()) { ImageRoute.Unknown => true, _ => false }, "not an image: {bad}")
+    }
+    check(token_shaped(String(TOKEN)) and not token_shaped(String("0123")) and not token_shaped(String(TOKEN).to_upper_root()), "token shapes")
+    let kept = image_headers(MediaType.Png, d.copy(), true)
+    let fleeting = image_headers(MediaType.Jpeg, d.copy(), false)
+    check(has(kept, "Cache-Control", "public, max-age=31536000, immutable") and has(fleeting, "Cache-Control", "private, no-store"), "cached by its name, previews never")
+    check(has(kept, "Content-Type", "image/png") and has(fleeting, "Content-Type", "image/jpeg"), "typed")
+    check(has(kept, "ETag", "\"{d}\"") and has(kept, "X-Content-Type-Options", "nosniff") and has(kept, "Content-Security-Policy", "default-src 'none'; sandbox"), "guarded")
+    println("ok addresses")
+}
+
+fn has(headers: List<Header>, name: str, value: String) -> bool {
+    for h in headers {
+        if h.name == name and h.value == value {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn main() {
+    intake()
+    refusals()
+    hostile()
+    alt()
+    backends()
+    catalog()
+    addresses()
+    println("ok")
+}
