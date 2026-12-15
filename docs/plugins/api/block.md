@@ -216,7 +216,7 @@ Sets the unrolled loot table and seed of a loaded block container in this region
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 163 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 165 | 1.0 | region | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);

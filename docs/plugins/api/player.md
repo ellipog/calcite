@@ -479,7 +479,7 @@ Heals a living player in this region after a successful call, clamped to their c
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 162 | 1.0 | region | `world_write` | `core` | version-resilient |
+| 164 | 1.0 | region | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_heal(uint64_t ctx, uint64_t player, float amount);
