@@ -120,7 +120,7 @@ import server.chunks.{ChunkSender, Spiral, VANILLA_VIEW, chunks_held, column}
 import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk, ProfileAction, ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAsk, TickAction, WhitelistAction, SOUND_SOURCES, PostEffectAction, CLONE_MOVE, CLONE_NORMAL, CloneFilter, ADVANCEMENT_EVERYTHING, ADVANCEMENT_FROM, ADVANCEMENT_THROUGH, ADVANCEMENT_UNTIL, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, GAMEMASTERS, NumberFormatGiven, OWNERS, Parsed, PregenCommand, ScoreboardAction, StoreTarget, TeamAction, TeamChange, TitleAction, WaypointAction, BorderAction, LootSource, LootTarget, LootTool, DialogAction, ParticleGiven, StopwatchAction, SAVE_ALL, SAVE_FLUSH, SAVE_OFF, TriggerChange, WeatherKind, failure_context, full_tree_for, registry_resource_names, help_node, parse_in, signable_in, tree, usage}
 import server.command_safety.{FunctionSafety, analyze_functions, analyze_rollback}
 import server.config.{CRASH_MESSAGE_BACK, RESTART_BACK, RESTART_FAILED, RESTART_MISSING, RESTART_REJOIN, RESTART_START}
-import server.client_ids.{client_explosion, client_falling_body, client_menu_slot, client_packet, filter_metadata, mapped, mapped_chunks, plain_chunk, shares_view}
+import server.client_ids.{client_explosion, client_falling_body, client_menu_slot, client_packet, filter_metadata, mapped, mapped_chunks, plain_chunk, shares_view, view_only}
 import server.fake_blocks.{FakeSpot, FakeView, overlaid}
 import server.configuration.{Configuration, strip_color, update_tags}
 import server.handoff.{HandedPlayer, HandedServer, needs_configuring}
@@ -59652,17 +59652,38 @@ impl Network {
             return
         }
         if not fan.global_slow {
-            var do_slow = false
+            // Both the preframed and shared forms carry server IDs, so a client with IDs of its
+            // own is sent the packet translated, still in its slot (CAL-2148).
+            let is_mapped = match self.connections[slot] {
+                some(c) => mapped(c.hooks, self.net_hooks),
+                none => return,
+            }
+            var translated = if is_mapped { self.translated_in_slot(slot, packet) } else { none }
+            var do_slow = is_mapped and translated == none
             var list_conn: Conn? = none
             var link_conn: Conn? = none
+            var link_pkt: List<u8>? = none
             if let con = mut self.connections[slot] {
                 if con.gone or con.closing {
                     return
                 }
-                // Both the preframed and shared forms carry server IDs.
                 // So are fake blocks, laid over in `send_bytes` (CAL-2074).
-                if mapped(con.hooks, self.net_hooks) or con.carried.adopting or con.player.stats.has_scored() or (con.outbound == State.Play and fan.is_boss) or faked_packet(con, fan.pid) {
+                if do_slow or con.carried.adopting or con.player.stats.has_scored() or (con.outbound == State.Play and fan.is_boss) or faked_packet(con, fan.pid) {
                     do_slow = true
+                } else if let outgoing = translated.take() {
+                    if not fan.link_live {
+                        link_conn = some(con.conn)
+                        link_pkt = some(outgoing.copy())
+                    }
+                    con.last_sent = (con.outbound, fan.pid)
+                    if self.sending.contain_test or not con.out.push_plain(outgoing) {
+                        con.out.packet(outgoing)
+                        Network.gate_records(mut con)
+                    }
+                    if not con.listed {
+                        con.listed = true
+                        list_conn = some(con.conn)
+                    }
                 } else {
                     if not fan.link_live {
                         link_conn = some(con.conn)
@@ -59691,7 +59712,11 @@ impl Network {
             }
             if not do_slow {
                 if let lc = link_conn {
-                    self.link.sent(lc, packet)
+                    if let p = link_pkt {
+                        self.link.sent(lc, p)
+                    } else {
+                        self.link.sent(lc, packet)
+                    }
                 }
                 if let fc = list_conn {
                     self.to_flush.push(fc)
@@ -59721,11 +59746,17 @@ impl Network {
             return
         }
         let pid = leading_varint(packet)
-        let needs_slow = not self.rider_pending.is_empty() or unwritable(packet) != none or match self.connections[slot] {
-            some(c) => c.player.stats.has_scored() or mapped(c.hooks, self.net_hooks) or filter_metadata(self.packet_items, c.outbound, pid) or faked_packet(c, pid),
+        let is_mapped = match self.connections[slot] {
+            some(c) => mapped(c.hooks, self.net_hooks),
             none => return,
         }
-        if needs_slow {
+        let needs_slow = not self.rider_pending.is_empty() or unwritable(packet) != none or match self.connections[slot] {
+            some(c) => c.player.stats.has_scored() or filter_metadata(self.packet_items, c.outbound, pid) or faked_packet(c, pid),
+            none => return,
+        }
+        // A client with IDs of its own is sent the packet translated, still in its slot (CAL-2148).
+        let translated = if is_mapped and not needs_slow { self.translated_in_slot(slot, packet) } else { none }
+        if needs_slow or (is_mapped and translated == none) {
             var con = self.connections[slot].take() else return
             if not con.closing {
                 self.send_bytes(mut con, packet)
@@ -59758,13 +59789,17 @@ impl Network {
                     con.unsynced = not is_marker(packet)
                 }
             }
+            let outgoing = match translated {
+                some(t) => t,
+                none => packet,
+            }
             if not link_live {
                 link_conn = some(con.conn)
-                link_pkt = packet.copy()
+                link_pkt = outgoing.copy()
             }
             con.last_sent = (con.outbound, pid)
-            if self.sending.contain_test or not con.out.push_plain(packet) {
-                con.out.packet(packet)
+            if self.sending.contain_test or not con.out.push_plain(outgoing) {
+                con.out.packet(outgoing)
                 Network.gate_records(mut con)
             }
             if not con.listed {
@@ -59777,6 +59812,18 @@ impl Network {
         }
         if let fc = list_conn {
             self.to_flush.push(fc)
+        }
+    }
+
+    // `packet` as the client in `slot` is sent it, with its own IDs, translated where it stays.
+    // None where it isn't sent at all or can't be translated, which `send_bytes` sees to.
+    fn translated_in_slot(self, slot: usize, packet: List<u8>) -> List<u8>? {
+        match self.connections[slot] {
+            some(c) => match client_packet(c.hooks, self.net_hooks, c.outbound, packet.copy(), self.packet_items, self.streams) {
+                ok(bytes) => return if bytes.is_empty() { none } else { some(bytes) },
+                err(_) => return none,
+            },
+            none => return none,
         }
     }
 
@@ -81989,7 +82036,14 @@ impl Network {
         self.note_alloc_activity()
         let parts = con.player.sender.batches()
         let private_chunks = mapped_chunks(con.hooks, self.net_hooks)
-        let defer = not private_chunks and not self.link.checks_sent() and not con.gone and not con.closing and not con.carried.adopting and not self.world.settings.rig_gate
+        // A client whose chunks differ only by the custom blocks it's sent as vanilla ones has
+        // them translated on a codec thread as they're encoded, as no other client's are.
+        let view = if private_chunks and con.fakes.is_empty() and view_only(con.hooks, self.net_hooks) {
+            some(Shared(self.net_hooks.block_view.copy()))
+        } else {
+            none
+        }
+        let defer = (not private_chunks or view != none) and not self.link.checks_sent() and not con.gone and not con.closing and not con.carried.adopting and not self.world.settings.rig_gate
         var at: usize = 0
         for part in 0..parts {
             let size = batch.len() / parts + (if part < batch.len() % parts { 1usize } else { 0 })
@@ -82054,7 +82108,8 @@ impl Network {
                         }
                     },
                     ChunkPacket.CompressedShared { body, threshold, packet } => {
-                        if faked {
+                        // Another client's compressed packet has the server's IDs.
+                        if faked or viewed {
                             match plain_chunk(body.value.copy(), threshold, packet) {
                                 ok(p) => self.send_bytes(mut con, p),
                                 err(e) => {
@@ -82071,13 +82126,26 @@ impl Network {
                         }
                     },
                     ChunkPacket.Pending(pending) => {
-                        con.out.chunk_pending(pending)
+                        if let v = view {
+                            con.out.chunk_viewed(Shared(pending), v.copy())
+                        } else {
+                            con.out.chunk_pending(pending)
+                        }
                     },
                     ChunkPacket.PendingRef(pending) => {
-                        con.out.chunk_pending_ref(pending)
+                        if let v = view {
+                            con.out.chunk_viewed(pending, v.copy())
+                        } else {
+                            con.out.chunk_pending_ref(pending)
+                        }
                     },
                     ChunkPacket.PendingShared { pending, key, version } => {
-                        con.out.chunk_shared(pending, key, version)
+                        // What it's compressed to isn't kept for others where it's translated.
+                        if let v = view {
+                            con.out.chunk_viewed(pending, v.copy())
+                        } else {
+                            con.out.chunk_shared(pending, key, version)
+                        }
                     },
                 }
                 // What the debug views have of it, `startTrackingChunk` (CAL-505).

@@ -22,11 +22,13 @@
 /// framed and encrypted as theirs (D196). Compressing is most of what a chunk costs to send.
 module server.sending
 
+import plugin.block_views.{BlockView}
 import protocol.codec.{Encoder, frame_body_into, preframe_plain_into}
 import protocol.frame.{MAX_FRAME}
 import protocol.play.{BlockEntityInfo, ClientboundLevelChunkWithLight, LightData}
 import protocol.state.{State}
 import protocol.wire.{Writer, write_packet}
+import server.client_ids.{viewed_chunk}
 import server.contain.{CODEC_MARKER}
 import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, Enveloped, THRESHOLD, record, threshold_body}
 import server.link.{Link}
@@ -100,6 +102,9 @@ enum Step {
     ChunkRef(Shared<PendingChunk>)
     /// A kept unserialized chunk packet whose compressed body comes back with its key and version.
     ChunkShared { pending: Shared<PendingChunk>, key: i64, version: u64 }
+    /// An unserialized chunk packet serialized, then translated for a client sent custom blocks
+    /// as the vanilla ones `view` shows them as, and encoded on a codec thread.
+    ChunkViewed { pending: Shared<PendingChunk>, view: Shared<BlockView> }
     /// A record for the gate, of the kind and with the body, for a gated connection (CAL-1041).
     Record(u8, List<u8>)
 }
@@ -221,6 +226,17 @@ impl Outbox {
         self.largest = self.largest.max(est)
         self.has_special = true
         self.push_step(Step.ChunkShared { pending: pending, key: key, version: version })
+    }
+
+    /// Queues an unserialized chunk packet for a client sent custom blocks as the vanilla ones
+    /// `view` shows them as, serialized and translated off the tick thread. Its compressed body
+    /// isn't kept, as it isn't what other players are sent.
+    pub fn chunk_viewed(mut self, pending: own Shared<PendingChunk>, view: own Shared<BlockView>) {
+        let est = pending_chunk_estimate(pending.value.light)
+        self.bytes += est
+        self.largest = self.largest.max(est)
+        self.has_special = true
+        self.push_step(Step.ChunkViewed { pending: pending, view: view })
     }
 
     /// Queues bytes that go as they are.
@@ -730,6 +746,18 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                     panic("--contain-test: a packet panics as it's encoded")
                 }
                 encode_packet_step(mut encoder, body, gated, mut w, mut enc_buf, mut scratch, mut problems)
+            },
+            Step.ChunkViewed { pending, view } => {
+                let packet = encode_chunk_packet(pending.value.pos, pending.value.chunk.value, pending.value.light.copy(), pending.value.block_entities.copy())
+                match viewed_chunk(view.value.copy(), packet) {
+                    ok(body) => {
+                        if test and has_marker(body) {
+                            panic("--contain-test: a packet panics as it's encoded")
+                        }
+                        encode_packet_step(mut encoder, body, gated, mut w, mut enc_buf, mut scratch, mut problems)
+                    },
+                    err(e) => problems.push(e.message),
+                }
             },
             Step.ChunkShared { pending, key, version } => {
                 let packet = encode_chunk_packet(pending.value.pos, pending.value.chunk.value, pending.value.light.copy(), pending.value.block_entities.copy())
