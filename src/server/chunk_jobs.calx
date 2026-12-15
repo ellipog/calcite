@@ -72,7 +72,7 @@ import worldgen.biome_manager.{upscale_single_chunk}
 import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{Start, read_structures, start_ids_read}
-import worldgen.generator.{GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, parked_data, setup_shared_data, started_data}
+import worldgen.generator.{BLOCK_SHIFT, GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, parked_data, setup_shared_data, started_data}
 import worldgen.generator.{TerrainHook, TerrainProvider, TerrainResult}
 import worldgen.terrain_tape.{PendingTerrain, biome_snapshot, encode_terrain}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, reads_after}
@@ -859,6 +859,8 @@ pub enum Done {
     Withdrawn(ChunkPos, List<Entry>, List<Entry>)
     /// No chunk was made. Retry after the provider can allocate a heap.
     Unavailable(ChunkPos, List<Entry>, List<Entry>)
+    ProviderReadFailed(ChunkPos, List<Entry>, ChunkRead)
+    ProviderLookFailed(ChunkPos, ChunkRead)
     /// The IO thread has written every chunk it was handed and closed the region files, as the
     /// server stops, and what it logged doing it, and whether what it wrote is durable: false only
     /// where an instance's store failed its last flush (CAL-1882).
@@ -916,6 +918,7 @@ pub enum Done {
 /// A chunk read for `STRUCTURE_STARTS` or `EMPTY`, as vanilla's `ProtoChunk` is read from its
 /// region file, or made empty and its starts generated (CAL-526).
 pub struct Proto {
+    pub unavailable: bool = false
     /// Its blocks, where it was saved with its terrain, which its points of interest are checked
     /// against as it's read, `checkConsistencyWithBlocks`.
     pub chunk: Shared<Chunk>? = none
@@ -940,6 +943,7 @@ pub fn proto_of(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: Li
 /// to decode current-version chunks directly from raw NBT bytes without building a `Tag` tree
 /// (CAL-72).
 pub fn proto_of_cached(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: LightStates, lines: mut List<Entry>, cache: mut LoadCache) -> Proto {
+    if read.provider_error() != none { return Proto { unavailable: true } }
     // Fast single-pass path for valid this-version stored chunks: unpacks once into `cache`'s
     // inflate buffer and streams `structures` + POI sections directly from NBT bytes without
     // building a full `Tag` tree or running `prepare` + `saved_of` + `saved_part`.
@@ -1588,6 +1592,7 @@ pub struct Scanned {
     pub fields: JavaHashMap<String, Tag>? = none
     pub stored: bool = false
     pub failed: bool = false
+    pub unavailable: bool = false
     pub lines: List<Entry> = List<Entry>()
 }
 
@@ -1660,8 +1665,8 @@ fn compound_at(m: JavaHashMap<String, Tag>, key: str) -> Tag? {
 // `StructuresBecomeConfiguredFix` picks it. Fixes that throw log `Failed to partially datafix
 // chunk` and fail it.
 fn starts_scan(context: ChunkContext, pos: ChunkPos, got: own Scanned) -> StartsScan {
-    let Scanned { fields: fields, stored: stored, failed: failed, lines: lines } = got
-    var out = StartsScan { stored: stored, failed: failed, lines: lines }
+    let Scanned { fields: fields, stored: stored, failed: failed, unavailable: unavailable, lines: lines } = got
+    var out = StartsScan { stored: stored, failed: failed, unavailable: unavailable, lines: lines }
     let given = fields else return out
     var fixing = List<Entry>()
     // `StructureCheck` catches what the fixes throw and only warns.
@@ -2988,7 +2993,12 @@ impl IoState {
             },
             ok(none) => {},
             err(e) => {
-                if e.message == "Root tag must be a named compound tag" {
+                if e.from_provider() {
+                    self.tell_late(mut logged)
+                    out.unavailable = true
+                    out.failed = true
+                    return out
+                } else if e.message == "Root tag must be a named compound tag" {
                     out.stored = true
                 } else {
                     self.tell_late(mut logged)
@@ -3077,6 +3087,7 @@ impl IoState {
         self.tell_late(mut logged)
         match got {
             ChunkRead.Stored(stored) => self.work.send(Work.Peek(pos, stored, 0)),
+            ChunkRead.Failed(e) if e.from_provider() => self.gen.send(GenIn.ProviderLookFailed(pos, false, e)),
             _ => self.gen.send(GenIn.Peeked(pos.x, pos.z, Saved.Nothing, none, none, none, none, 0)),
         }
     }
@@ -3102,6 +3113,7 @@ impl IoState {
         self.tell_late(mut logged)
         match got {
             ChunkRead.Stored(stored) => self.work.send(Work.Whole(pos, stored)),
+            ChunkRead.Failed(e) if e.from_provider() => self.gen.send(GenIn.ProviderLookFailed(pos, true, e)),
             _ => self.gen.send(GenIn.Whole(pos.x, pos.z, none, none)),
         }
     }
@@ -3629,7 +3641,7 @@ impl Task for ChunkWorker {
                     // Its saved starts as vanilla's read loads them (CAL-1164, CAL-1213).
                     p.starts = proto_starts(mut generate, shared.value, pos, p.starts.copy(), mut lines)
                     // Its starts, where it's to have them and has none saved, the generator's.
-                    if starts and not p.started {
+                    if starts and not p.started and not p.unavailable {
                         if let held = generate.take() {
                             var g = held
                             g.send(GenIn.Proto(ProtoWork { pos: pos, io: io, read: read, made: lines, proto: p }))
@@ -3658,7 +3670,7 @@ impl Task for ChunkWorker {
                     var p = got
                     states = some(made)
                     p.starts = proto_starts(mut generate, shared.value, pos, p.starts.copy(), mut lines)
-                    if not p.started {
+                    if not p.started and not p.unavailable {
                         if let held = generate.take() {
                             var g = held
                             g.send(GenIn.ProtoNow(ProtoNowAsk { pos: pos, proto: p, reply: to }))
@@ -3711,6 +3723,14 @@ impl Task for ChunkWorker {
                     }
                 },
                 Work.Read(pos, seq, io, read) => {
+                    if read.provider_error() != none {
+                        if seq > 0 {
+                            if let g = mut generate { g.send(GenIn.AskDone(seq)) }
+                        }
+                        done.send(Done.ProviderReadFailed(pos, io, read))
+                        self.waker.wake()
+                        continue
+                    }
                     let made = states.take() ?? shared.value.light.copy() ?? LightStates.with_table(some(shared.value.table.copy()))
                     let (loaded, logged) = match isolate_owned(ReadJob { context: shared.copy(), pos: pos, read: read.copy(), light: made.copy(), cache: load_cache }, read_job) {
                         ok((r, l, returned)) => {
@@ -4410,6 +4430,7 @@ enum GenIn {
     // A full chunk's save read whole as the scheduler asked, none where it couldn't be, with
     // what was read, for the server to record as a look (CAL-1185).
     Whole(i32, i32, WholeChunk?, Stored?)
+    ProviderLookFailed(ChunkPos, bool, ReadError)
     Presence(i64, List<u64>)
     // The server stops: once no chunk's out, what the scheduler keeps part-way is saved, and the
     // IO thread closes the region files after it (CAL-114).
@@ -5391,7 +5412,7 @@ impl GenOut {
         }
         // What its jobs and looks bring back isn't asked of it (CAL-1751).
         let asked = match m {
-            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.Presence(_, _) => false,
+            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.ProviderLookFailed(_, _, _) | GenIn.Presence(_, _) => false,
             _ => true,
         }
         if asked {
@@ -5889,6 +5910,59 @@ impl GenOut {
                 if let g = s.sched.take() {
                     var sched = g
                     sched.read_whole(x, z, whole)
+                    s.sched = some(sched)
+                }
+            },
+            GenIn.ProviderLookFailed(pos, whole, error) => {
+                var problem = error
+                if whole { problem.exception = String("StorageProviderWholeReadException") }
+                let read = ChunkRead.Failed(problem)
+                self.done.send(Done.ProviderLookFailed(pos, read.copy()))
+                self.waker.wake()
+                if let g = s.sched.take() {
+                    var sched = g
+                    let blocks = sched.unavailable_read(pos.x, pos.z, whole)
+                    if not blocks.is_empty() {
+                        var waiting = Deque<ProtoWork>()
+                        while let taken = s.protos.pop_first() {
+                            var w = taken
+                            if blocks.contains((w.pos.x >> BLOCK_SHIFT, w.pos.z >> BLOCK_SHIFT)) {
+                                w.proto.unavailable = true
+                                w.read = read.copy()
+                                self.hand_back_proto(mut s, w)
+                            } else {
+                                waiting.push_last(w)
+                            }
+                        }
+                        s.protos = waiting
+                        var synchronous = List<ProtoNowAsk>()
+                        while not s.protos_now.is_empty() {
+                            let w = s.protos_now.remove(0)
+                            if blocks.contains((w.pos.x >> BLOCK_SHIFT, w.pos.z >> BLOCK_SHIFT)) {
+                                var reply = w.reply
+                                reply.send(Proto { unavailable: true })
+                            } else {
+                                synchronous.push(w)
+                            }
+                        }
+                        s.protos_now = synchronous
+                    }
+                    self.refs_dropped(s.record_terrain, mut sched)
+                    while let (x, z) = sched.unavailable.pop() {
+                        let key = chunk_key(x, z)
+                        s.sched_active.remove(key)
+                        _ = s.init_asks.remove(key)
+                        if let works = s.asked.remove(key) {
+                            for w in works {
+                                self.after_workers(mut s, Done.ProviderReadFailed(w.pos, w.io.copy(), read.copy()))
+                            }
+                        }
+                        if spawn_tries(s, x, z) {
+                            _ = s.spawn.take()
+                            s.spawn_wanted = false
+                            self.spawn_ended(mut s, Done.SpawnUnavailable)
+                        }
+                    }
                     s.sched = some(sched)
                 }
             },
@@ -8036,17 +8110,17 @@ impl ChunkJobs {
             }
             if let wave = mut self.wave {
                 match d {
-                    Done.Chunk(_, _, _, _, _) | Done.Withdrawn(_, _, _) | Done.Unavailable(_, _, _) | Done.Spawn(_, _) | Done.SpawnUnavailable => wave.outstanding -= 1,
+                    Done.Chunk(_, _, _, _, _) | Done.Withdrawn(_, _, _) | Done.Unavailable(_, _, _) | Done.ProviderReadFailed(_, _, _) | Done.Spawn(_, _) | Done.SpawnUnavailable => wave.outstanding -= 1,
                     _ => {},
                 }
             }
             match d {
                 Done.Region(_, _, _) => self.regions_away -= 1,
                 Done.Chunk(_, _, _, _, _) => self.chunks_away -= 1,
-                Done.Withdrawn(_, _, _) | Done.Unavailable(_, _, _) => self.chunks_away -= 1,
+                Done.Withdrawn(_, _, _) | Done.Unavailable(_, _, _) | Done.ProviderReadFailed(_, _, _) => self.chunks_away -= 1,
                 Done.Spawn(_, _) | Done.SpawnUnavailable => self.spawn_away -= 1,
                 Done.Closed(_, _) => self.closing_away -= 1,
-                Done.Look(_, _, _) => {},
+                Done.Look(_, _, _) | Done.ProviderLookFailed(_, _) => {},
                 Done.Decorated(_, _, _, _, _) => {},
                 Done.Redecorated(_, _) => {},
                 Done.Drained => {},
