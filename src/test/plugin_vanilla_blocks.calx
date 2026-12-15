@@ -1,0 +1,371 @@
+/// A plugin's blocks on a vanilla client (CAL-2148), native and on Wasmtime, on a live server: the
+/// host accepts blocks whose states a vanilla client predicts as the server has them (a redstone
+/// lamp's, an oak slab's and an oak door's states, which take the matching vanilla state's
+/// light and shapes) and refuses, without `modded_clients`, a lit lamp with its own light and a
+/// stone shown as glass, and either way a `shown` that isn't a vanilla state; a plugin with
+/// `modded_clients` keeps its own light. The lit lamp lights the world as a lit redstone lamp
+/// does, and a vanilla client is sent only vanilla states for the custom ones, in the chunks it
+/// joins to and in a block update.
+module test.plugin_vanilla_blocks
+
+import plugin.abi_v1.{REGISTRY_BLOCK}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.registries.{Def, PluginRegistries, state_values}
+import plugin.wasm.{WasmConfig}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundLevelChunkWithLight}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import nbt.snbt.{parse}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, remove_dir_all, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, load_vanilla_data, open_server, stopped, with_plugin_blocks, with_registries}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
+import world.blocks.{STATE_COUNT}
+import world.chunk.{BlockStates}
+import world.collision.{CollisionStates}
+import world.light.{LightStates}
+import world.states.{StateCodec}
+
+const GLOW: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BLOCK}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+import std.nbt.{encode_any, parse_snbt}
+
+@plugin(id: "glow")
+pub struct Glow {
+    content: Content
+}
+
+pub struct Content {}
+
+fn nbt(snbt: str) -> List<u8> {
+    var out = List<u8>()
+    match parse_snbt(String(snbt)) {
+        ok(t) => encode_any(t, mut out),
+        err(_) => {},
+    }
+    return out
+}
+
+fn status(ctx: GlobalCtx, name: str, definition: str) -> String {
+    return match ctx.registry_register(REGISTRY_BLOCK, String(name), nbt(definition)) {
+        ok(_) => String("ok"),
+        err(x) => String(x.name()),
+    }
+}
+
+impl Part for Content {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let lamp = status(ctx, "lamp", "\{template: 'minecraft:redstone_lamp', properties: \{lit: ['false', 'true']\}, default: \{lit: 'false'\}\}")
+        let slab = status(ctx, "slab", "\{template: 'minecraft:oak_slab', properties: \{type: ['bottom', 'top', 'double'], waterlogged: ['true', 'false']\}, default: \{type: 'bottom', waterlogged: 'false'\}\}")
+        let door = status(ctx, "door", "\{template: 'minecraft:oak_door', properties: \{facing: ['north', 'south', 'west', 'east'], half: ['upper', 'lower'], hinge: ['left', 'right'], open: ['true', 'false'], powered: ['true', 'false']\}\}")
+        let bright = status(ctx, "bright", "\{template: 'minecraft:redstone_lamp', properties: \{lit: ['false', 'true']\}, states: [\{when: \{lit: 'true'\}, light: 12\}]\}")
+        let pane = status(ctx, "pane", "\{template: 'minecraft:stone', shown: 'minecraft:glass'\}")
+        let nowhere = status(ctx, "nowhere", "\{template: 'minecraft:stone', shown: 'minecraft:nope'\}")
+        let facing = status(ctx, "facing", "\{template: 'minecraft:stone', shown: 'minecraft:stone[facing=up]'\}")
+        try ctx.log(LOG_LEVEL_INFO, "accepted {lamp} {slab} {door}")
+        try ctx.log(LOG_LEVEL_INFO, "refused {bright} {pane} {nowhere} {facing}")
+    }
+}
+"#
+
+const BRIGHT: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_BLOCK}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+import std.nbt.{encode_any, parse_snbt}
+
+@plugin(id: "bright")
+pub struct Bright {
+    content: Content
+}
+
+pub struct Content {}
+
+fn nbt(snbt: str) -> List<u8> {
+    var out = List<u8>()
+    match parse_snbt(String(snbt)) {
+        ok(t) => encode_any(t, mut out),
+        err(_) => {},
+    }
+    return out
+}
+
+fn status(ctx: GlobalCtx, name: str, definition: str) -> String {
+    return match ctx.registry_register(REGISTRY_BLOCK, String(name), nbt(definition)) {
+        ok(_) => String("ok"),
+        err(x) => String(x.name()),
+    }
+}
+
+impl Part for Content {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let lamp = status(ctx, "lamp", "\{template: 'minecraft:redstone_lamp', properties: \{lit: ['false', 'true']\}, states: [\{when: \{lit: 'true'\}, light: 12\}]\}")
+        let nowhere = status(ctx, "nowhere", "\{template: 'minecraft:stone', shown: 'minecraft:nope'\}")
+        try ctx.log(LOG_LEVEL_INFO, "modded {lamp} {nowhere}")
+    }
+}
+"#
+
+// The server, with the plugins' blocks, and the plugins' registries and what they logged as they
+// loaded.
+fn start(dir: String, runtime: String) -> (Rig, Shared<PluginRegistries>, List<String>) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), universe: dir.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports") }
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" {
+        settings.wasm = some(WasmConfig { allow_download: true })
+    } else {
+        settings.trusted = ["glow", "bright"]
+    }
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.glow]\ngrant = [\"registries\"]\n[plugins.bright]\ngrant = [\"registries\", \"modded_clients\"]\n")!
+    let data = load_vanilla_data()
+    var host = PluginHost.boot(settings, [], some(data.registries.copy()))
+    let startup = host.take_notices()
+    assert(host.load_order.len() == 2, "{runtime}: {startup}")
+    for p in host.plugins {
+        assert(p.runtime == runtime, "{runtime}: a plugin on {p.runtime}")
+    }
+    let plugins = host.bindings.custom.copy()
+    let extended = plugins.value.with_items(data.registries.copy())!
+    let v = with_plugin_blocks(with_registries(data, extended.value.copy()), plugins.copy())
+    let net = Net.new()!
+    var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    let rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    return (rig, plugins, texts(startup))
+}
+
+fn texts(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => out.push("fault {f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn line(all: List<String>, head: str) -> String {
+    for l in all {
+        if l.starts_with("{head} ") { return l["{head} ".len()..].copy() }
+    }
+    panic("no {head} line in {all}")
+}
+
+// The vanilla state of `name` with `values`.
+fn vanilla(codec: StateCodec, name: str, values: str) -> u32 {
+    return codec.decode(parse("\{id: \"{name}\", properties: \{{values}\}\}")!)!
+}
+
+// The custom block `name`'s state with `values`, `a=b,c=d` in property name order.
+fn custom(r: PluginRegistries, name: str, values: str) -> u32 {
+    let id = r.resolve(REGISTRY_BLOCK, String(name)) else panic("no block {name}")
+    let e = r.entry(REGISTRY_BLOCK, id) else panic("no entry {name}")
+    let Def.Block(b) = e.def else panic("{name} isn't a block")
+    for i in 0..b.states.len() {
+        var text = String()
+        for (p, v) in state_values(b.properties, u32.wrap(i)) {
+            if not text.is_empty() {
+                text.push_str(",")
+            }
+            text.push_str("{p}={v}")
+        }
+        if text == values {
+            return b.first_state + u32.wrap(i)
+        }
+    }
+    panic("{name} has no state {values}")
+}
+
+// Every block state in a chunk's sections, as a vanilla client reads them: each section's
+// palette, or its values where they're its own.
+fn section_states(data: own List<u8>) -> List<List<u32>> {
+    var r = Reader.new(data)
+    var out = List<List<u32>>()
+    while r.left() != 0 {
+        _ = r.i32()!
+        out.push(container(mut r, 4096, 8))
+        _ = container(mut r, BIOME_ENTRIES, u8.wrap(BIOME_MAX_BITS))
+    }
+    return out
+}
+
+fn container(r: mut Reader, size: usize, local_bits: u8) -> List<u32> {
+    let bits = r.u8()!
+    if bits == 0 {
+        return [u32.wrap(r.varint()!)]
+    }
+    var out = List<u32>()
+    let local = bits <= local_bits
+    if local {
+        let n = r.varint()!
+        for _ in 0..n {
+            out.push(u32.wrap(r.varint()!))
+        }
+    }
+    let per = 64usize / usize(bits)
+    let mask = (1u64 << u32(bits)) - 1
+    for i in 0..(size + per - 1) / per {
+        let word = u64.wrap(r.i64()!)
+        if not local {
+            for j in 0..per {
+                if i * per + j < size {
+                    out.push(u32.wrap((word >> (u32.wrap(j) * u32(bits))) & mask))
+                }
+            }
+        }
+    }
+    return out
+}
+
+// The block light at x, y, z in the chunk's light, with sections from -4.
+fn block_light(p: ClientboundLevelChunkWithLight, x: i32, y: i32, z: i32) -> i32 {
+    let section = usize.wrap((y >> 4) + 4 + 1)
+    let mask = p.light.block_mask.copy()
+    var layer = 0usize
+    for s in 0..section {
+        if s / 8 < mask.len() and (u32(mask[s / 8]) >> u32.wrap(s % 8)) & 1 != 0 {
+            layer += 1
+        }
+    }
+    if section / 8 >= mask.len() or (u32(mask[section / 8]) >> u32.wrap(section % 8)) & 1 == 0 {
+        return 0
+    }
+    let index = usize.wrap(((y & 15) << 8) | ((z & 15) << 4) | (x & 15))
+    let byte = u32(p.light.block[layer].data[index / 2])
+    return i32.wrap(if index % 2 == 0 { byte & 15 } else { byte >> 4 })
+}
+
+fn exercise(dir: String, runtime: String) {
+    let (started, r, boot) = start(dir, runtime)
+    var rig = started
+    assert(line(boot, "accepted") == "ok ok ok", "{runtime}: {boot}")
+    assert(line(boot, "refused") == "bad_argument bad_argument bad_argument bad_argument", "{runtime}: {boot}")
+    assert(line(boot, "modded") == "ok bad_argument", "{runtime}: {boot}")
+    let v = load_vanilla_data()
+    let at_block = v.registries.value.find_builtin(String("block")) ?? panic("no block registry")
+    let codec = StateCodec.new(v.registries.value.builtin[at_block].copy())
+
+    // The custom states' facts as the server has them.
+    let regs = r.value.copy()
+    let table = regs.states_table(BlockStates.new([1], [1], 2), regs.states_codec(codec))
+    let light = LightStates.with_table(some(table.copy()))
+    let collision = CollisionStates.with_table(some(table))
+    let lit = custom(regs, "glow:lamp", "lit=true")
+    let bright = custom(regs, "bright:lamp", "lit=true")
+    assert(light.emission(lit) == 15 and light.emission(custom(regs, "glow:lamp", "lit=false")) == 0 and light.emission(bright) == 12, "{runtime}: the lamps' light")
+    for (slab, shown) in [("type=top,waterlogged=false", "type: \"top\", waterlogged: \"false\""), ("type=bottom,waterlogged=true", "type: \"bottom\", waterlogged: \"true\"")] {
+        assert(collision.state_boxes(custom(regs, "glow:slab", slab)) == collision.state_boxes(vanilla(codec, "minecraft:oak_slab", shown)), "{runtime}: the slab's {slab}")
+    }
+    for (door, shown) in [("facing=north,half=lower,hinge=left,open=false,powered=false", "facing: \"north\", half: \"lower\", hinge: \"left\", open: \"false\", powered: \"false\""), ("facing=east,half=upper,hinge=right,open=true,powered=false", "facing: \"east\", half: \"upper\", hinge: \"right\", open: \"true\", powered: \"false\"")] {
+        assert(collision.state_boxes(custom(regs, "glow:door", door)) == collision.state_boxes(vanilla(codec, "minecraft:oak_door", shown)), "{runtime}: the door's {door}")
+    }
+
+    // Blocks set while one player watches are sent to them as their shown states, one a tick, so
+    // each is a block update. `/setblock` reads vanilla's block names only, so they're set by ID.
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let first = rig.configure(String("Steve"))
+    rig.clients[first].play_bytes = some([])
+    rig.finish_join(first)
+    rig.tick()
+    let from = kept_count(rig, first)
+    let lit_lamp = vanilla(codec, "minecraft:redstone_lamp", "lit: \"true\"")
+    let top_slab = vanilla(codec, "minecraft:oak_slab", "type: \"top\", waterlogged: \"false\"")
+    let door = vanilla(codec, "minecraft:oak_door", "facing: \"east\", half: \"upper\", hinge: \"right\", open: \"true\", powered: \"false\"")
+    let placed: List<(i32, i32, u32)> = [(1, 1, lit), (9, 9, bright), (5, 5, custom(regs, "glow:slab", "type=top,waterlogged=false")), (2, 2, custom(regs, "glow:door", "facing=east,half=upper,hinge=right,open=true,powered=false"))]
+    for (x, z, state) in placed {
+        assert(rig.server.set_block_pending_for_test(0, x, 200, z, state), "{runtime}: setting {state} at {x} 200 {z}")
+        rig.tick()
+    }
+    for _ in 0..5 {
+        rig.tick()
+    }
+    let watched = rig.clients[first].play_bytes.copy() ?? panic("no packets kept")
+    var updated: List<u32> = []
+    for i in from..watched.len() {
+        let (id, payload) = watched[i].copy()
+        if names[usize.wrap(id)] != "block_update" { continue }
+        var rd = Reader.new(payload)
+        _ = rd.i64()!
+        updated.push(u32.wrap(rd.varint()!))
+    }
+    assert(updated == [lit_lamp, lit_lamp, top_slab, door], "{runtime}: the blocks were sent as {updated}, not {lit_lamp} {lit_lamp} {top_slab} {door}")
+
+    // A player who joins after is sent them in the chunks it's sent, with the light they give.
+    let second = rig.configure(String("Alex"))
+    rig.clients[second].play_bytes = some([])
+    rig.finish_join(second)
+    rig.tick()
+    let raw = rig.clients[second].play_bytes.copy() ?? panic("no packets kept")
+    var chunks = 0
+    var spawn: ClientboundLevelChunkWithLight? = none
+    for (id, payload) in raw {
+        if names[usize.wrap(id)] != "level_chunk_with_light" { continue }
+        var rd = Reader.new(payload.copy())
+        let p = ClientboundLevelChunkWithLight.read(mut rd)!
+        chunks += 1
+        for states in section_states(p.chunk.sections.copy()) {
+            for s in states {
+                assert(s < STATE_COUNT, "{runtime}: chunk {p.x} {p.z} was sent state {s}")
+            }
+        }
+        if p.x == 0 and p.z == 0 {
+            spawn = some(p)
+        }
+    }
+    assert(chunks > 0, "{runtime}: no chunks sent")
+    let p = spawn ?? panic("{runtime}: chunk 0 0 wasn't sent")
+    let sections = section_states(p.chunk.sections.copy())
+    assert(sections[16].contains(lit_lamp) and sections[16].contains(top_slab) and sections[16].contains(door), "{runtime}: the blocks are sent in the chunk as {sections[16]}")
+    assert(block_light(p, 1, 200, 1) == 15 and block_light(p, 9, 200, 9) == 12, "{runtime}: the lamps' light is {block_light(p, 1, 200, 1)} {block_light(p, 9, 200, 9)}")
+    stopped(mut rig)
+}
+
+fn kept_count(rig: Rig, at: usize) -> usize {
+    if let raw = rig.clients[at].play_bytes {
+        return raw.len()
+    }
+    return 0
+}
+
+fn build(dir: String, wasm: bool) {
+    assert(build_plugin(dir.copy(), "glow", String(GLOW), "\"registries\"", wasm), "glow: building the fixture needs calx")
+    assert(build_plugin(dir, "bright", String(BRIGHT), "\"registries\", \"modded_clients\"", wasm), "bright: building the fixture needs calx")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_VANILLA_BLOCKS_DIR") {
+        exercise(dir, variable("CALCITE_VANILLA_BLOCKS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_VANILLA_BLOCKS_FIXTURES")
+    let publish = "CALCITE_BUILD_VANILLA_BLOCKS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["glow", "bright"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            build(dir.copy(), runtime == "wasm")
+        }
+        if let root = variable(publish) {
+            copy_dir_all(join(dir.copy(), "plugins"), join(root, String(runtime)))!
+            remove_dir_all(dir)!
+            continue
+        }
+        let child = Command.new(current_exe()).arg("plugin_vanilla_blocks").env("CALCITE_VANILLA_BLOCKS_DIR", dir.copy()).env("CALCITE_VANILLA_BLOCKS_RUNTIME", String(runtime)).output()!
+        assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        remove_dir_all(dir)!
+        println("{runtime} ok")
+    }
+    println("ok")
+}

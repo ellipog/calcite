@@ -1,0 +1,273 @@
+/// Plugin blocks as a vanilla client is shown them. Each custom block state is sent as a vanilla
+/// state: by default its template block's state with the custom state's values of the
+/// properties both have, and otherwise the vanilla state its definition's `shown` names. What a
+/// client predicts of the shown state (its shapes, light, fluid, whether it's replaceable, its
+/// hardness and its own use) has to be what the server does with the custom state, or a vanilla
+/// client would walk, light, mine and click it otherwise than the server; `ClientFacts` has the
+/// vanilla side of that comparison.
+module plugin.block_views
+
+import nbt.tag.{Tag}
+import registry.registry.{Registry}
+import world.biome_palette.{ceil_log2}
+import world.block_entity_updates.{block_entity_ids}
+import world.block_facts.{class_names, use_classes, use_item_classes}
+import world.chunk.{BlockStates}
+import world.collision.{Aabb, CollisionStates}
+import world.outline.{Outlines}
+import world.states.{StateCodec}
+import worldgen.facts.{Facts}
+
+/// The IDs a vanilla client is sent in place of custom ones: a custom block state's shown state,
+/// a custom block's shown block (its default state's), and a custom block entity type's vanilla
+/// type, or none where its blocks are shown with none or with different ones and its block
+/// entities aren't sent. Inactive, and so never consulted, on a server with no custom block.
+pub struct BlockView {
+    pub active: bool = false
+    /// How wide a global palette of block states is to a vanilla client.
+    pub state_bits: u8 = 0
+    vanilla_states: u32 = 0
+    states: List<u32> = List<u32>()
+    vanilla_blocks: u32 = 0
+    blocks: List<u32> = List<u32>()
+    vanilla_block_entities: u32 = 0
+    block_entities: List<i32> = List<i32>()
+}
+
+impl BlockView {
+    pub fn of(vanilla_states: u32, states: own List<u32>, vanilla_blocks: u32, blocks: own List<u32>, vanilla_block_entities: u32, block_entities: own List<i32>) -> BlockView {
+        return BlockView {
+            active: not states.is_empty(),
+            state_bits: u8.wrap(ceil_log2(usize(vanilla_states))),
+            vanilla_states: vanilla_states,
+            states: states,
+            vanilla_blocks: vanilla_blocks,
+            blocks: blocks,
+            vanilla_block_entities: vanilla_block_entities,
+            block_entities: block_entities,
+        }
+    }
+
+    /// The state a vanilla client is sent for the server's `state`.
+    pub fn state(self, state: u32) -> u32 {
+        if state < self.vanilla_states {
+            return state
+        }
+        let at = usize(state - self.vanilla_states)
+        return if at < self.states.len() { self.states[at] } else { state }
+    }
+
+    /// The block a vanilla client is sent for the server's `block`.
+    pub fn block(self, block: u32) -> u32 {
+        if block < self.vanilla_blocks {
+            return block
+        }
+        let at = usize(block - self.vanilla_blocks)
+        return if at < self.blocks.len() { self.blocks[at] } else { block }
+    }
+
+    /// Whether `block` is a custom one, which a vanilla client has no tag or statistic of.
+    pub fn is_custom(self, block: u32) -> bool {
+        return self.active and block >= self.vanilla_blocks
+    }
+
+    /// Whether there are custom block entity types, whose IDs a vanilla client is sent others for.
+    pub fn has_block_entities(self) -> bool {
+        return not self.block_entities.is_empty()
+    }
+
+    /// The block entity type a vanilla client is sent for the server's `kind`, or none where a
+    /// block entity of it isn't sent.
+    pub fn block_entity(self, kind: u32) -> u32? {
+        if kind < self.vanilla_block_entities {
+            return some(kind)
+        }
+        let at = usize(kind - self.vanilla_block_entities)
+        if at >= self.block_entities.len() or self.block_entities[at] < 0 {
+            return none
+        }
+        return some(u32.wrap(self.block_entities[at]))
+    }
+}
+
+/// The state of the vanilla block `block` with the values `values` gives of the properties it
+/// has, each by name, where the value is one of the property's; its default's elsewhere.
+pub fn matched_state(codec: StateCodec, block: u32, values: List<(String, String)>) -> u32 {
+    var state = codec.default_state(block)
+    for (name, value) in values {
+        let p = codec.prop(block, name.copy()) else continue
+        let index = codec.index_of(p, value.copy()) else continue
+        state = p.set(state, index)
+    }
+    return state
+}
+
+/// Vanilla's blocks as a vanilla client knows them, for working out the state a custom one is
+/// shown as and comparing what the client predicts of it with what the server does.
+pub struct ClientFacts {
+    pub codec: StateCodec
+    pub facts: Facts
+    collisions: CollisionStates
+    outlines: Outlines
+    uses: List<u32>
+    item_uses: List<u32>
+    // `BlockBehaviour`'s place among the classes: a block whose use it runs has none of its own.
+    no_use: u32
+    // Each block entity type's network ID, by name.
+    entity_ids: OpenHashMap<String, i32>
+}
+
+impl ClientFacts {
+    /// The facts of vanilla's `blocks` and `fluids`, the `block` and `fluid` registries.
+    pub fn new(blocks: Registry, fluids: Registry) -> ClientFacts ! String {
+        let facts = try Facts.new(blocks.copy(), fluids, BlockStates.new([1], [1], 1))
+        let no_use = class_names().position(|n| n == "BlockBehaviour") else fail "no BlockBehaviour class"
+        return ClientFacts {
+            codec: StateCodec.new(blocks),
+            facts: facts,
+            collisions: CollisionStates.new(),
+            outlines: Outlines.new(),
+            uses: use_classes(),
+            item_uses: use_item_classes(),
+            no_use: u32.wrap(no_use),
+            entity_ids: block_entity_ids(),
+        }
+    }
+
+    /// `matched_state` among vanilla's blocks.
+    pub fn matched(self, block: u32, values: List<(String, String)>) -> u32 {
+        return matched_state(self.codec, block, values)
+    }
+
+    /// The vanilla state `text` names, as `minecraft:oak_slab[type=top]` writes it, the
+    /// properties it leaves out taking their values from `values` where its block has them, or
+    /// why not: a block that isn't vanilla's, or a property or value its block hasn't.
+    pub fn shown(self, text: String, values: List<(String, String)>) -> u32 ! String {
+        let open = text.find("[")
+        let name = if let at = open { text[..at].copy() } else { text.copy() }
+        let block = match self.codec.blocks.parse(name.copy()) {
+            ok(b) => b,
+            err(_) => fail "shown {text} isn't a vanilla block state: there's no vanilla block {name}",
+        }
+        var state = self.matched(block, values)
+        let at = open else return state
+        if not text.ends_with("]") {
+            fail "shown {text} isn't a block state: its properties don't end with `]`"
+        }
+        let inner = text[at + 1..text.len() - 1].copy()
+        if inner.is_empty() {
+            return state
+        }
+        for pair in inner.split(",") {
+            let parts = pair.split("=")
+            if parts.len() != 2 {
+                fail "shown {text} isn't a block state: {pair} isn't `property=value`"
+            }
+            let p = self.codec.prop(block, parts[0].trim().copy()) else fail "shown {text} names a state that doesn't exist: {name} has no property {parts[0].trim()}"
+            let index = self.codec.index_of(p, parts[1].trim().copy()) else fail "shown {text} names a state that doesn't exist: {parts[1].trim()} isn't a value of {parts[0].trim()}"
+            state = p.set(state, index)
+        }
+        return state
+    }
+
+    /// The state as `minecraft:oak_slab[type=top,waterlogged=false]` writes it.
+    pub fn text(self, state: u32) -> String {
+        let block = self.codec.block_of(state)
+        let name = self.codec.blocks.name(block)
+        let Tag.Compound(full) = self.codec.encode_full(state) else return name
+        let found = full.find("properties") else return name
+        let Tag.Compound(properties) = found else return name
+        var pairs = List<String>()
+        for (key, value) in properties {
+            if let Tag.Str(v) = value {
+                pairs.push("{key}={v}")
+            }
+        }
+        if pairs.is_empty() {
+            return name
+        }
+        pairs.sort()
+        return "{name}[{pairs.join(",")}]"
+    }
+
+    pub fn block_of(self, state: u32) -> u32 {
+        return self.codec.block_of(state)
+    }
+
+    pub fn light(self, state: u32) -> i32 {
+        return self.facts.light_emission(state)
+    }
+
+    pub fn opacity(self, state: u32) -> i32 {
+        return self.facts.light_dampening(state)
+    }
+
+    /// The state's fluid and its amount, as one number.
+    pub fn fluid(self, state: u32) -> u32 {
+        return self.facts.fluid(state) * 16 + u32.wrap(self.facts.fluid_amount(state))
+    }
+
+    pub fn replaceable(self, state: u32) -> bool {
+        return self.facts.replaceable(state)
+    }
+
+    pub fn hardness(self, block: u32) -> f32 {
+        return self.facts.hardness(block)
+    }
+
+    /// The network ID of the type of the block's block entity, or -1 where it has none.
+    pub fn block_entity_type(self, block: u32) -> i32 {
+        let kind = self.facts.block_entity_type(block)
+        if kind < 0 {
+            return -1
+        }
+        return self.entity_ids.get(self.facts.block_entity_name(kind)) ?? -1
+    }
+
+    /// Whether two blocks run the same `useWithoutItem` and `useItemOn`.
+    pub fn same_use(self, a: u32, b: u32) -> bool {
+        return self.uses[usize(a)] == self.uses[usize(b)] and self.item_uses[usize(a)] == self.item_uses[usize(b)]
+    }
+
+    /// Whether a client predicts what using the block does: it runs a use of its own.
+    pub fn predicts_use(self, block: u32) -> bool {
+        return self.uses[usize(block)] != self.no_use or self.item_uses[usize(block)] != self.no_use
+    }
+
+    /// The state's collision boxes, in blocks, in a form two shapes compare equal in when they
+    /// have the same boxes in any order.
+    pub fn collision(self, state: u32) -> List<String> {
+        return aabb_keys(self.collisions.state_boxes(state))
+    }
+
+    /// The state's outline boxes where it stands at 0, 0, in the same form.
+    pub fn outline(self, state: u32) -> List<String> {
+        return aabb_keys(self.outlines.state_boxes(self.facts, state, 0, 0))
+    }
+}
+
+/// Boxes `[x0, y0, z0, x1, y1, z1]` in blocks, as a definition gives them, in the form
+/// `ClientFacts.collision` gives a vanilla shape's.
+pub fn box_keys(boxes: List<List<f64>>) -> List<String> {
+    var out = List<String>()
+    for b in boxes {
+        if b.len() == 6 {
+            out.push(box_key(b[0], b[1], b[2], b[3], b[4], b[5]))
+        }
+    }
+    out.sort()
+    return out
+}
+
+fn aabb_keys(boxes: List<Aabb>) -> List<String> {
+    var out = List<String>()
+    for b in boxes {
+        out.push(box_key(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z))
+    }
+    out.sort()
+    return out
+}
+
+fn box_key(x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) -> String {
+    return "{x0} {y0} {z0} {x1} {y1} {z1}"
+}
