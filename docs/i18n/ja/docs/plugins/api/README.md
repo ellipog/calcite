@@ -52,7 +52,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | [カスタムレジストリ](registry.md) | プラグインのロード時、ワールドのロード前に登録する追記専用のカスタムレジストリエントリー。 |
 | [Providers](provider.md) | Claiming game systems to wrap or replace, and calling the next provider or vanilla's. |
 | [Worldgen](worldgen.md) | A chunk stage's sections, heightmaps, entities and block entities, in a worldgen context. |
-| [Virtual objects](virtual.md) | Packet-only objects shown to chosen players. |
+| [仮想オブジェクト](virtual.md) | 指定したプレイヤーにパケットだけで表示するオブジェクト。 |
 | [Async I/O](async.md) | Off-tick I/O whose completions enter the tick as recorded inputs, so `--replay` reproduces them without the outside world (D21). |
 | [Protocol and connections](net.md) | Raw packets, the handshake, custom payload channels, configuration tasks, registry remapping and login decisions. Raw packet functions are protocol-pinned. |
 | [管理 RPC](rpc.md) | プラグインが管理サーバーの JSON-RPC API に追加し、管理クライアントが呼び出すメソッド。 |
