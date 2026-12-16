@@ -7,7 +7,7 @@ module test.plugin_goals
 import plugin.abi_v1.{STATUS_CONFLICT}
 import plugin.bundle.{native_ext}
 import plugin.capabilities.{DEFAULT_TICK_BUDGET_MS}
-import plugin.isolation.{CLOCK_NONE, Fault, FaultKind}
+import plugin.isolation.{CLOCK_NONE, Fault, FaultKind, NativeTiming}
 import plugin.loader.{Notice, PluginHost, ReloadAsked}
 import plugin.notices.{why}
 import plugin.stats.{SLOT_MOB_GOAL, SLOT_OTHER, slot_name}
@@ -22,7 +22,7 @@ import std.path.{join}
 import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe, which}
 import std.thread.{sleep}
-import std.time.{Instant}
+import std.time.{Instant, ThreadClock}
 import test.plugin_mob_ai.{Scene, build_goals, faults_of, logs_of, mob_host, mob_server, recorded_scene, replayed_scene, same_lines, scene_of, tagged_id, ticks_of}
 import test.support.hostile.{Rig, Vanilla, load_vanilla_data, stopped}
 import world.goal_names.{edit_name}
@@ -514,9 +514,29 @@ fn ending_scene(v: Vanilla, dir: String, plugins: String, e: Ending, wasm: bool,
         if t == 2 { notices = heard(mut rig) }
         if bounded and t < 2 {
             rig.now += tick_ns
+            if not wasm {
+                if let d = mut rig.server.driver.value {
+                    for i in 0..d.host.plugins.len() {
+                        if d.host.plugins[i].manifest.id == "goals" {
+                            d.host.plugins[i].guard.native_timing = some(NativeTiming.new())
+                        }
+                    }
+                }
+            }
+            let cpu_start: ThreadClock? = if wasm { none } else { some(unsafe { ThreadClock.now() }) }
             let start = unsafe { Instant.now() }
             rig.server.tick(rig.now)
             let elapsed = unsafe { Instant.now() }.nanos_since(start)
+            if let cpu = cpu_start {
+                let spent = unsafe { ThreadClock.now() }.nanos_since(cpu)
+                if let d = rig.server.driver.value {
+                    for p in d.host.plugins {
+                        if let stats = p.guard.native_timing {
+                            if stats.faulted { eprintln("goal timing: {name}, trigger tick {t}: {stats.describe(elapsed, spent)}") }
+                        }
+                    }
+                }
+            }
             eprintln("{name}: trigger tick {t}: {elapsed / 1000} us")
             if elapsed > slowest { slowest = elapsed }
             rig.settle()
@@ -1018,6 +1038,9 @@ pub fn main() {
     // The child releases the mapped libraries before the parent removes the fixtures.
     let child = Command.new(current_exe()).arg("plugin_goals").env("CALCITE_GOALS_DIR", dir.copy()).output()!
     assert(child.status.success(), "{child.text()}{child.error_text()}")
+    for line in child.error_text().lines() {
+        if line.starts_with("goal timing: ") { eprintln(line) }
+    }
     remove_dir_all(dir)!
     println("ok")
 }
