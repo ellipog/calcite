@@ -51,7 +51,7 @@ A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a ta
 | [Serviços](service.md) | Serviços tipados que um plugin exporta e outros chamam, sejam eles nativos ou WASM. |
 | [Registros personalizados](registry.md) | Entradas personalizadas de registro que só podem ser acrescentadas, registradas ao carregar o plugin, antes de carregar o mundo. |
 | [Providers](provider.md) | Claiming game systems to wrap or replace, and calling the next provider or vanilla's. |
-| [Worldgen](worldgen.md) | A chunk stage's sections, heightmaps, entities and block entities, in a worldgen context. |
+| [Geração de mundos](worldgen.md) | Seções, mapas de altura, entidades e entidades de bloco de uma etapa do chunk em um contexto de geração. |
 | [Objetos virtuais](virtual.md) | Objetos representados apenas por pacotes e exibidos a jogadores selecionados. |
 | [E/S assíncrona](async.md) | E/S fora do tick. As conclusões entram no tick como entradas registradas, então `--replay` as reproduz sem depender do ambiente externo (D21). |
 | [Protocol and connections](net.md) | Raw packets, the handshake, custom payload channels, configuration tasks, registry remapping and login decisions. Raw packet functions are protocol-pinned. |

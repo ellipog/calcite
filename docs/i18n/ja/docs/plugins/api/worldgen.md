@@ -1,17 +1,17 @@
 ---
-title: Worldgen
-description: The calcite_v1 functions in the worldgen group.
+title: ワールド生成
+description: calcite_v1 のワールド生成グループの関数。
 ---
 
-# Worldgen
+# ワールド生成
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-A chunk stage's sections, heightmaps, entities and block entities, in a worldgen context.
+ワールド生成コンテキストにおけるチャンク段階のセクション、高さマップ、エンティティ、ブロックエンティティ。
 
 ## worldgen_stage
 
-The chunk and stage this worldgen invocation works on.
+このワールド生成呼び出しが処理するチャンクと段階。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -21,11 +21,11 @@ The chunk and stage this worldgen invocation works on.
 int32_t calcite_v1_worldgen_stage(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-結果: [`layout:StageInfo`](types.md#stageinfo). The stage.
+結果: [`layout:StageInfo`](types.md#stageinfo). 段階。
 
 ## worldgen_seed
 
-The seed for this chunk stage, from the world seed, the plugin's ID, the chunk and the stage.
+現在のチャンク段階のシード。ワールドシード、プラグイン ID、チャンク、段階から決まります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -35,11 +35,11 @@ The seed for this chunk stage, from the world seed, the plugin's ID, the chunk a
 int32_t calcite_v1_worldgen_seed(uint64_t ctx, uint64_t* out);
 ```
 
-結果: `u64`. The seed.
+結果: `u64`. シード。
 
 ## worldgen_section_read
 
-A section of the chunk being generated.
+生成中のチャンクのセクション。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,13 +51,13 @@ int32_t calcite_v1_worldgen_section_read(uint64_t ctx, int32_t section_y, uint8_
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `section_y` | `i32` | The section's Y index. |
+| `section_y` | `i32` | セクションの Y インデックス。 |
 
-結果: [`layout:ChunkSection`](types.md#chunksection). The section as earlier stages left it.
+結果: [`layout:ChunkSection`](types.md#chunksection). 前の段階が残したセクション。
 
 ## worldgen_section_write
 
-Replaces a section of the chunk being generated.
+生成中のチャンクのセクションを置き換えます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -69,14 +69,14 @@ int32_t calcite_v1_worldgen_section_write(uint64_t ctx, int32_t section_y, const
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `section_y` | `i32` | The section's Y index. |
-| `section` | [`layout:ChunkSection`](types.md#chunksection) | The new contents. |
+| `section_y` | `i32` | セクションの Y インデックス。 |
+| `section` | [`layout:ChunkSection`](types.md#chunksection) | 新しい内容。 |
 
 成功時は 0 を返します。
 
 ## worldgen_heightmap_write
 
-Replaces one of the chunk's heightmaps, for generators that know their heights.
+チャンクの高さマップの一つを置き換えます。高さが既知のジェネレーター向けです。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -88,14 +88,14 @@ int32_t calcite_v1_worldgen_heightmap_write(uint64_t ctx, uint32_t heightmap, co
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | The heightmap. |
-| `heights` | `bytes` | 256 little-endian `i32` heights, at index `z * 16 + x`. |
+| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | 高さマップ。 |
+| `heights` | `bytes` | リトルエンディアンの `i32` 高さ 256 個。インデックスは `z * 16 + x`。 |
 
 成功時は 0 を返します。
 
 ## worldgen_add_entity
 
-Adds an entity to the chunk being generated.
+生成中のチャンクにエンティティを追加します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -107,15 +107,15 @@ int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `kind` | [`handle:registry_entry`](README.md#handles) | The entity type. |
-| `at` | [`layout:Vec3`](types.md#vec3) | Where, inside the chunk. |
-| `nbt` | `bytes` | Extra entity NBT, or empty. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | エンティティの種類。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | チャンク内の位置。 |
+| `nbt` | `bytes` | エンティティに追加する NBT。空でもかまいません。 |
 
 成功時は 0 を返します。
 
 ## worldgen_add_block_entity
 
-Adds a block entity to the chunk being generated.
+生成中のチャンクにブロックエンティティを追加します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -127,14 +127,14 @@ int32_t calcite_v1_worldgen_add_block_entity(uint64_t ctx, const uint8_t* pos_pt
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | Where, inside the chunk. |
-| `nbt` | `bytes` | The block entity's NBT. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | チャンク内の位置。 |
+| `nbt` | `bytes` | ブロックエンティティの NBT。 |
 
 成功時は 0 を返します。
 
 ## worldgen_density
 
-Samples a density function, vanilla's or a data pack's, at a block, for generators that build on vanilla's noise.
+指定ブロックでバニラまたはデータパックの密度関数をサンプリングします。バニラのノイズを利用するジェネレーター向けです。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -146,16 +146,16 @@ int32_t calcite_v1_worldgen_density(uint64_t ctx, uint64_t function, int32_t x, 
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `function` | [`handle:registry_entry`](README.md#handles) | The density function. |
-| `x` | `i32` | Block X. |
-| `y` | `i32` | Block Y. |
-| `z` | `i32` | Block Z. |
+| `function` | [`handle:registry_entry`](README.md#handles) | 密度関数。 |
+| `x` | `i32` | ブロックの X 座標。 |
+| `y` | `i32` | ブロックの Y 座標。 |
+| `z` | `i32` | ブロックの Z 座標。 |
 
-結果: `f64`. The density.
+結果: `f64`. 密度の値。
 
 ## worldgen_sections_read
 
-Reads every section of the chunk stage in one call, including the stage's pending writes.
+一度の呼び出しでこのチャンク段階の全セクションを読みます。この段階の保留中の書き込みも含みます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -165,11 +165,11 @@ Reads every section of the chunk stage in one call, including the stage's pendin
 int32_t calcite_v1_worldgen_sections_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-結果: `bytes`. Consecutive little-endian `ChunkSection` records, from the world's lowest section to its highest.
+結果: `bytes`. ワールドの最下部から最上部までの連続するリトルエンディアンの `ChunkSection` レコード。
 
 ## worldgen_sections_write
 
-Stages a replacement for every section in one call. An invalid record leaves all pending writes unchanged.
+一度の呼び出しで全セクションの置き換えを準備します。不正なレコードがあれば保留中の書き込みは一切変わりません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -181,6 +181,6 @@ int32_t calcite_v1_worldgen_sections_write(uint64_t ctx, const uint8_t* sections
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `sections` | `bytes` | Exactly `height / 16` consecutive little-endian `ChunkSection` records, lowest section first. |
+| `sections` | `bytes` | ちょうど `height / 16` 個の連続するリトルエンディアンの `ChunkSection` レコード。最下部のセクションから並べます。 |
 
 成功時は 0 を返します。

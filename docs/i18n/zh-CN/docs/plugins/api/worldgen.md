@@ -1,17 +1,17 @@
 ---
-title: Worldgen
-description: The calcite_v1 functions in the worldgen group.
+title: 世界生成
+description: calcite_v1 世界生成组中的函数。
 ---
 
-# Worldgen
+# 世界生成
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-A chunk stage's sections, heightmaps, entities and block entities, in a worldgen context.
+世界生成上下文中，区块当前阶段的区段、高度图、实体和方块实体。
 
 ## worldgen_stage
 
-The chunk and stage this worldgen invocation works on.
+本次世界生成调用处理的区块和阶段。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -21,11 +21,11 @@ The chunk and stage this worldgen invocation works on.
 int32_t calcite_v1_worldgen_stage(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-结果： [`layout:StageInfo`](types.md#stageinfo). The stage.
+结果： [`layout:StageInfo`](types.md#stageinfo). 阶段。
 
 ## worldgen_seed
 
-The seed for this chunk stage, from the world seed, the plugin's ID, the chunk and the stage.
+当前区块阶段的种子，取自世界种子、插件 ID、区块和阶段。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -35,11 +35,11 @@ The seed for this chunk stage, from the world seed, the plugin's ID, the chunk a
 int32_t calcite_v1_worldgen_seed(uint64_t ctx, uint64_t* out);
 ```
 
-结果： `u64`. The seed.
+结果： `u64`. 种子。
 
 ## worldgen_section_read
 
-A section of the chunk being generated.
+生成中区块的一个区段。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,13 +51,13 @@ int32_t calcite_v1_worldgen_section_read(uint64_t ctx, int32_t section_y, uint8_
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `section_y` | `i32` | The section's Y index. |
+| `section_y` | `i32` | 区段的 Y 索引。 |
 
-结果： [`layout:ChunkSection`](types.md#chunksection). The section as earlier stages left it.
+结果： [`layout:ChunkSection`](types.md#chunksection). 前序阶段处理后的区段。
 
 ## worldgen_section_write
 
-Replaces a section of the chunk being generated.
+替换生成中区块的一个区段。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -69,14 +69,14 @@ int32_t calcite_v1_worldgen_section_write(uint64_t ctx, int32_t section_y, const
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `section_y` | `i32` | The section's Y index. |
-| `section` | [`layout:ChunkSection`](types.md#chunksection) | The new contents. |
+| `section_y` | `i32` | 区段的 Y 索引。 |
+| `section` | [`layout:ChunkSection`](types.md#chunksection) | 新内容。 |
 
 成功时返回 0。
 
 ## worldgen_heightmap_write
 
-Replaces one of the chunk's heightmaps, for generators that know their heights.
+替换区块的一种高度图，供已知各高度的生成器使用。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -88,14 +88,14 @@ int32_t calcite_v1_worldgen_heightmap_write(uint64_t ctx, uint32_t heightmap, co
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | The heightmap. |
-| `heights` | `bytes` | 256 little-endian `i32` heights, at index `z * 16 + x`. |
+| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | 高度图。 |
+| `heights` | `bytes` | 256 个小端序 `i32` 高度值，索引为 `z * 16 + x`。 |
 
 成功时返回 0。
 
 ## worldgen_add_entity
 
-Adds an entity to the chunk being generated.
+向生成中的区块添加实体。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -107,15 +107,15 @@ int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `kind` | [`handle:registry_entry`](README.md#handles) | The entity type. |
-| `at` | [`layout:Vec3`](types.md#vec3) | Where, inside the chunk. |
-| `nbt` | `bytes` | Extra entity NBT, or empty. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | 实体类型。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 区块内的位置。 |
+| `nbt` | `bytes` | 实体的额外 NBT，也可为空。 |
 
 成功时返回 0。
 
 ## worldgen_add_block_entity
 
-Adds a block entity to the chunk being generated.
+向生成中的区块添加方块实体。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -127,14 +127,14 @@ int32_t calcite_v1_worldgen_add_block_entity(uint64_t ctx, const uint8_t* pos_pt
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | Where, inside the chunk. |
-| `nbt` | `bytes` | The block entity's NBT. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 区块内的位置。 |
+| `nbt` | `bytes` | 方块实体的 NBT。 |
 
 成功时返回 0。
 
 ## worldgen_density
 
-Samples a density function, vanilla's or a data pack's, at a block, for generators that build on vanilla's noise.
+对指定方块采样原版或数据包的密度函数，供基于原版噪声的生成器使用。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -146,16 +146,16 @@ int32_t calcite_v1_worldgen_density(uint64_t ctx, uint64_t function, int32_t x, 
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `function` | [`handle:registry_entry`](README.md#handles) | The density function. |
-| `x` | `i32` | Block X. |
-| `y` | `i32` | Block Y. |
-| `z` | `i32` | Block Z. |
+| `function` | [`handle:registry_entry`](README.md#handles) | 密度函数。 |
+| `x` | `i32` | 方块的 X 坐标。 |
+| `y` | `i32` | 方块的 Y 坐标。 |
+| `z` | `i32` | 方块的 Z 坐标。 |
 
-结果： `f64`. The density.
+结果： `f64`. 密度值。
 
 ## worldgen_sections_read
 
-Reads every section of the chunk stage in one call, including the stage's pending writes.
+一次调用读取当前区块阶段的所有区段，包括该阶段待提交的写入。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -165,11 +165,11 @@ Reads every section of the chunk stage in one call, including the stage's pendin
 int32_t calcite_v1_worldgen_sections_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-结果： `bytes`. Consecutive little-endian `ChunkSection` records, from the world's lowest section to its highest.
+结果： `bytes`. 连续的小端序 `ChunkSection` 记录，从世界的最低区段到最高区段。
 
 ## worldgen_sections_write
 
-Stages a replacement for every section in one call. An invalid record leaves all pending writes unchanged.
+一次调用暂存所有区段的替换内容。若有无效记录，则所有待提交的写入保持不变。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -181,6 +181,6 @@ int32_t calcite_v1_worldgen_sections_write(uint64_t ctx, const uint8_t* sections
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `sections` | `bytes` | Exactly `height / 16` consecutive little-endian `ChunkSection` records, lowest section first. |
+| `sections` | `bytes` | 恰好 `height / 16` 条连续的小端序 `ChunkSection` 记录，最低区段在前。 |
 
 成功时返回 0。

@@ -1,17 +1,17 @@
 ---
-title: Worldgen
-description: The calcite_v1 functions in the worldgen group.
+title: Geração de mundos
+description: Funções de calcite_v1 do grupo de geração de mundos.
 ---
 
-# Worldgen
+# Geração de mundos
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-A chunk stage's sections, heightmaps, entities and block entities, in a worldgen context.
+Seções, mapas de altura, entidades e entidades de bloco de uma etapa do chunk em um contexto de geração.
 
 ## worldgen_stage
 
-The chunk and stage this worldgen invocation works on.
+O chunk e a etapa que esta invocação de geração processa.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -21,11 +21,11 @@ The chunk and stage this worldgen invocation works on.
 int32_t calcite_v1_worldgen_stage(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Resultado: [`layout:StageInfo`](types.md#stageinfo). The stage.
+Resultado: [`layout:StageInfo`](types.md#stageinfo). A etapa.
 
 ## worldgen_seed
 
-The seed for this chunk stage, from the world seed, the plugin's ID, the chunk and the stage.
+A semente desta etapa do chunk, derivada da semente do mundo, do ID do plugin, do chunk e da etapa.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -35,11 +35,11 @@ The seed for this chunk stage, from the world seed, the plugin's ID, the chunk a
 int32_t calcite_v1_worldgen_seed(uint64_t ctx, uint64_t* out);
 ```
 
-Resultado: `u64`. The seed.
+Resultado: `u64`. A semente.
 
 ## worldgen_section_read
 
-A section of the chunk being generated.
+Uma seção do chunk em geração.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -51,13 +51,13 @@ int32_t calcite_v1_worldgen_section_read(uint64_t ctx, int32_t section_y, uint8_
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `section_y` | `i32` | The section's Y index. |
+| `section_y` | `i32` | O índice Y da seção. |
 
-Resultado: [`layout:ChunkSection`](types.md#chunksection). The section as earlier stages left it.
+Resultado: [`layout:ChunkSection`](types.md#chunksection). A seção como deixada pelas etapas anteriores.
 
 ## worldgen_section_write
 
-Replaces a section of the chunk being generated.
+Substitui uma seção do chunk em geração.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -69,14 +69,14 @@ int32_t calcite_v1_worldgen_section_write(uint64_t ctx, int32_t section_y, const
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `section_y` | `i32` | The section's Y index. |
-| `section` | [`layout:ChunkSection`](types.md#chunksection) | The new contents. |
+| `section_y` | `i32` | O índice Y da seção. |
+| `section` | [`layout:ChunkSection`](types.md#chunksection) | O novo conteúdo. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## worldgen_heightmap_write
 
-Replaces one of the chunk's heightmaps, for generators that know their heights.
+Substitui um dos mapas de altura do chunk, para geradores que já conhecem suas alturas.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -88,14 +88,14 @@ int32_t calcite_v1_worldgen_heightmap_write(uint64_t ctx, uint32_t heightmap, co
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | The heightmap. |
-| `heights` | `bytes` | 256 little-endian `i32` heights, at index `z * 16 + x`. |
+| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | O mapa de altura. |
+| `heights` | `bytes` | 256 alturas `i32` em ordem de bytes little-endian, no índice `z * 16 + x`. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## worldgen_add_entity
 
-Adds an entity to the chunk being generated.
+Adiciona uma entidade ao chunk em geração.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -107,15 +107,15 @@ int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `kind` | [`handle:registry_entry`](README.md#handles) | The entity type. |
-| `at` | [`layout:Vec3`](types.md#vec3) | Where, inside the chunk. |
-| `nbt` | `bytes` | Extra entity NBT, or empty. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | O tipo de entidade. |
+| `at` | [`layout:Vec3`](types.md#vec3) | A posição dentro do chunk. |
+| `nbt` | `bytes` | NBT adicional da entidade ou um valor vazio. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## worldgen_add_block_entity
 
-Adds a block entity to the chunk being generated.
+Adiciona uma entidade de bloco ao chunk em geração.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -127,14 +127,14 @@ int32_t calcite_v1_worldgen_add_block_entity(uint64_t ctx, const uint8_t* pos_pt
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | Where, inside the chunk. |
-| `nbt` | `bytes` | The block entity's NBT. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | A posição dentro do chunk. |
+| `nbt` | `bytes` | O NBT da entidade de bloco. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## worldgen_density
 
-Samples a density function, vanilla's or a data pack's, at a block, for generators that build on vanilla's noise.
+Avalia em um bloco uma função de densidade do jogo base ou de um datapack, para geradores que usam o ruído do jogo base.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -146,16 +146,16 @@ int32_t calcite_v1_worldgen_density(uint64_t ctx, uint64_t function, int32_t x, 
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `function` | [`handle:registry_entry`](README.md#handles) | The density function. |
-| `x` | `i32` | Block X. |
-| `y` | `i32` | Block Y. |
-| `z` | `i32` | Block Z. |
+| `function` | [`handle:registry_entry`](README.md#handles) | A função de densidade. |
+| `x` | `i32` | A coordenada X do bloco. |
+| `y` | `i32` | A coordenada Y do bloco. |
+| `z` | `i32` | A coordenada Z do bloco. |
 
-Resultado: `f64`. The density.
+Resultado: `f64`. A densidade.
 
 ## worldgen_sections_read
 
-Reads every section of the chunk stage in one call, including the stage's pending writes.
+Lê todas as seções da etapa do chunk em uma chamada, incluindo as gravações pendentes da etapa.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -165,11 +165,11 @@ Reads every section of the chunk stage in one call, including the stage's pendin
 int32_t calcite_v1_worldgen_sections_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Resultado: `bytes`. Consecutive little-endian `ChunkSection` records, from the world's lowest section to its highest.
+Resultado: `bytes`. Registros `ChunkSection` consecutivos em ordem de bytes little-endian, da seção mais baixa do mundo à mais alta.
 
 ## worldgen_sections_write
 
-Stages a replacement for every section in one call. An invalid record leaves all pending writes unchanged.
+Prepara a substituição de todas as seções em uma chamada. Um registro inválido mantém todas as gravações pendentes intactas.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -181,6 +181,6 @@ int32_t calcite_v1_worldgen_sections_write(uint64_t ctx, const uint8_t* sections
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `sections` | `bytes` | Exactly `height / 16` consecutive little-endian `ChunkSection` records, lowest section first. |
+| `sections` | `bytes` | Exatamente `height / 16` registros `ChunkSection` consecutivos em ordem de bytes little-endian, começando pela seção mais baixa. |
 
 Retorna 0 se a operação for bem-sucedida.
