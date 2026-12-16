@@ -7,6 +7,8 @@ import json.gson.{exact_long}
 import json.tree.{Json, Member}
 import std.text.mutf8.{decode, encode, encoded_len}
 
+extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+
 /// A tag, vanilla's `Tag`.
 pub enum Tag {
     /// No tag, vanilla's `EndTag`: in binary, what ends a compound.
@@ -53,6 +55,9 @@ pub const FLIGHT: str = "\0calcite:flight_duration"
 /// save, a command or a client makes holds what no mark can, and is kept as any other, as
 /// vanilla keeps it (CAL-1190).
 pub fn is_hidden(key: String, value: Tag) -> bool {
+    if key.is_empty() or key.byte_at(0) != 0u8 {
+        return false
+    }
     return (key == HIDDEN or key == PICKED or key == FLIGHT) and is_calcite_mark(value)
 }
 
@@ -397,16 +402,19 @@ fn load(kind: u8, bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> T
         }
         var values = List<i8>()
         values.reserve(count)
-        for i in 0..count {
-            values.push(i8.wrap(bytes[at + i]))
+        if count > 0 {
+            unsafe {
+                _ = memcpy(values.as_mut_ptr().cast<u8>(), bytes.as_ptr().add(at), count)
+                values.set_len(count)
+            }
         }
         at += count
         return Tag.ByteArray(values)
     }
     if kind == 8 {
         try accounter.account(36)
-        let s = try utf(bytes, mut at)
-        try accounter.account(2 * i64.wrap(s.utf16_len()))
+        let (s, ulen) = try utf_with_len(bytes, mut at)
+        try accounter.account(2 * i64.wrap(ulen))
         return Tag.Str(s)
     }
     if kind == 9 {
@@ -445,9 +453,21 @@ fn load(kind: u8, bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> T
         }
         var values = List<i32>()
         values.reserve(count)
-        for _ in 0..count {
-            values.push(try int(bytes, mut at))
+        unsafe {
+            let sp = bytes.as_ptr().add(at)
+            let dp = values.as_mut_ptr()
+            var p: usize = 0
+            for i in 0usize..count {
+                let v = (u32(sp.add(p).read()) << 24) |
+                (u32(sp.add(p + 1).read()) << 16) |
+                (u32(sp.add(p + 2).read()) << 8) |
+                u32(sp.add(p + 3).read())
+                dp.add(i).write(i32.wrap(v))
+                p += 4
+            }
+            values.set_len(count)
         }
+        at += count * 4
         return Tag.IntArray(values)
     }
     if kind == 12 {
@@ -460,9 +480,25 @@ fn load(kind: u8, bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> T
         }
         var values = List<i64>()
         values.reserve(count)
-        for _ in 0..count {
-            values.push(try long(bytes, mut at))
+        unsafe {
+            let sp = bytes.as_ptr().add(at)
+            let dp = values.as_mut_ptr()
+            var p: usize = 0
+            for i in 0usize..count {
+                let hi = (u64(sp.add(p).read()) << 56) |
+                (u64(sp.add(p + 1).read()) << 48) |
+                (u64(sp.add(p + 2).read()) << 40) |
+                (u64(sp.add(p + 3).read()) << 32)
+                let lo = (u64(sp.add(p + 4).read()) << 24) |
+                (u64(sp.add(p + 5).read()) << 16) |
+                (u64(sp.add(p + 6).read()) << 8) |
+                u64(sp.add(p + 7).read())
+                dp.add(i).write(i64.wrap(hi | lo))
+                p += 8
+            }
+            values.set_len(count)
         }
+        at += count * 8
         return Tag.LongArray(values)
     }
     fail runtime("IOException", "Invalid tag id: {i8.wrap(kind)}")
@@ -479,12 +515,97 @@ fn load_list(bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> Tag ! 
         fail runtime("NbtFormatException", String("Missing type on ListTag"))
     }
     try accounter.account(4 * i64(count))
+    let n = usize.wrap(count)
     var items = List<Tag>()
+    if n == 0 {
+        return Tag.List(items)
+    }
+    let avail = bytes.len() - at
+    let rem_quota = accounter.quota - accounter.usage
+    if kind == 6 and avail / 8 >= n and i64(count) <= rem_quota / 16 {
+        accounter.usage += i64(count) * 16
+        items.reserve(n)
+        unsafe {
+            let sp = bytes.as_ptr().add(at)
+            var p: usize = 0
+            for _ in 0usize..n {
+                let hi = (u64(sp.add(p).read()) << 56) |
+                (u64(sp.add(p + 1).read()) << 48) |
+                (u64(sp.add(p + 2).read()) << 40) |
+                (u64(sp.add(p + 3).read()) << 32)
+                let lo = (u64(sp.add(p + 4).read()) << 24) |
+                (u64(sp.add(p + 5).read()) << 16) |
+                (u64(sp.add(p + 6).read()) << 8) |
+                u64(sp.add(p + 7).read())
+                items.push(Tag.double(f64.from_bits(hi | lo)))
+                p += 8
+            }
+        }
+        at += n * 8
+        return Tag.List(items)
+    }
+    if kind == 5 and avail / 4 >= n and i64(count) <= rem_quota / 12 {
+        accounter.usage += i64(count) * 12
+        items.reserve(n)
+        unsafe {
+            let sp = bytes.as_ptr().add(at)
+            var p: usize = 0
+            for _ in 0usize..n {
+                let v = (u32(sp.add(p).read()) << 24) |
+                (u32(sp.add(p + 1).read()) << 16) |
+                (u32(sp.add(p + 2).read()) << 8) |
+                u32(sp.add(p + 3).read())
+                items.push(Tag.float(f32.from_bits(v)))
+                p += 4
+            }
+        }
+        at += n * 4
+        return Tag.List(items)
+    }
+    if kind == 3 and avail / 4 >= n and i64(count) <= rem_quota / 12 {
+        accounter.usage += i64(count) * 12
+        items.reserve(n)
+        unsafe {
+            let sp = bytes.as_ptr().add(at)
+            var p: usize = 0
+            for _ in 0usize..n {
+                let v = (u32(sp.add(p).read()) << 24) |
+                (u32(sp.add(p + 1).read()) << 16) |
+                (u32(sp.add(p + 2).read()) << 8) |
+                u32(sp.add(p + 3).read())
+                items.push(Tag.Int(i32.wrap(v)))
+                p += 4
+            }
+        }
+        at += n * 4
+        return Tag.List(items)
+    }
+    if kind == 2 and avail / 2 >= n and i64(count) <= rem_quota / 10 {
+        accounter.usage += i64(count) * 10
+        items.reserve(n)
+        unsafe {
+            let sp = bytes.as_ptr().add(at)
+            var p: usize = 0
+            for _ in 0usize..n {
+                let v = (u32(sp.add(p).read()) << 8) | u32(sp.add(p + 1).read())
+                items.push(Tag.Short(i16.wrap(v)))
+                p += 2
+            }
+        }
+        at += n * 2
+        return Tag.List(items)
+    }
     // Not all of `count` up front: the bytes may end long before it.
-    items.reserve(if usize.wrap(count) < bytes.len() - at { usize.wrap(count) } else { bytes.len() - at })
-    for _ in 0..usize.wrap(count) {
-        let tag = try load(kind, bytes, mut at, mut accounter)
-        items.push(unwrap(tag))
+    items.reserve(if n < avail { n } else { avail })
+    if kind == 10 {
+        for _ in 0usize..n {
+            let tag = try load(kind, bytes, mut at, mut accounter)
+            items.push(unwrap(tag))
+        }
+    } else {
+        for _ in 0usize..n {
+            items.push(try load(kind, bytes, mut at, mut accounter))
+        }
     }
     return Tag.List(items)
 }
@@ -497,13 +618,13 @@ fn load_compound(bytes: List<u8>, at: mut usize, accounter: mut Accounter) -> Ta
         if kind == 0 {
             return Tag.Compound(tags)
         }
-        let key = try utf(bytes, mut at)
+        let (key, ulen) = try utf_with_len(bytes, mut at)
         try accounter.account(28)
-        try accounter.account(2 * i64.wrap(key.utf16_len()))
+        try accounter.account(2 * i64.wrap(ulen))
         let tag = try load(kind, bytes, mut at, mut accounter)
-        let fresh = not tags.contains(key)
+        let before = tags.len()
         tags.insert(key, tag)
-        if fresh {
+        if tags.len() > before {
             try accounter.account(36)
         }
     }
@@ -539,7 +660,10 @@ fn short(bytes: List<u8>, at: mut usize) -> u16 ! NbtError {
     if bytes.len() - at < 2 {
         fail eof()
     }
-    let v = u16(bytes[at]) * 256 + u16(bytes[at + 1])
+    let v = unsafe {
+        let p = bytes.as_ptr().add(at)
+        u16.wrap((u32(p.read()) << 8) | u32(p.add(1).read()))
+    }
     at += 2
     return v
 }
@@ -548,11 +672,14 @@ fn int(bytes: List<u8>, at: mut usize) -> i32 ! NbtError {
     if bytes.len() - at < 4 {
         fail eof()
     }
-    var v: u32 = 0
-    for _ in 0..4 {
-        v = (v << 8) | u32(bytes[at])
-        at += 1
+    let v = unsafe {
+        let p = bytes.as_ptr().add(at)
+        (u32(p.read()) << 24) |
+        (u32(p.add(1).read()) << 16) |
+        (u32(p.add(2).read()) << 8) |
+        u32(p.add(3).read())
     }
+    at += 4
     return i32.wrap(v)
 }
 
@@ -560,29 +687,54 @@ fn long(bytes: List<u8>, at: mut usize) -> i64 ! NbtError {
     if bytes.len() - at < 8 {
         fail eof()
     }
-    var v: u64 = 0
-    for _ in 0..8 {
-        v = (v << 8) | u64(bytes[at])
-        at += 1
+    let v = unsafe {
+        let p = bytes.as_ptr().add(at)
+        let hi = (u64(p.read()) << 56) |
+        (u64(p.add(1).read()) << 48) |
+        (u64(p.add(2).read()) << 40) |
+        (u64(p.add(3).read()) << 32)
+        let lo = (u64(p.add(4).read()) << 24) |
+        (u64(p.add(5).read()) << 16) |
+        (u64(p.add(6).read()) << 8) |
+        u64(p.add(7).read())
+        hi | lo
     }
+    at += 8
     return i64.wrap(v)
 }
 
 // A string as Java's `readUTF` reads it: a two-byte length, then that many bytes of modified
-// UTF-8.
-fn utf(bytes: List<u8>, at: mut usize) -> String ! NbtError {
+// UTF-8, returning the decoded string along with its UTF-16 code-unit length.
+
+fn utf_with_len(bytes: List<u8>, at: mut usize) -> (String, usize) ! NbtError {
     let n = usize(try short(bytes, mut at))
     if bytes.len() - at < n {
         fail eof()
     }
     let from = at
     at += n
-    return match decode(bytes, from, from + n) {
-        ok(s) => s,
+    var ascii = true
+    unsafe {
+        let p = bytes.as_ptr().add(from)
+        for i in 0usize..n {
+            let b = p.add(i).read()
+            if b == 0 or b >= 0x80 {
+                ascii = false
+                break
+            }
+        }
+    }
+    let s = match decode(bytes, from, from + n) {
+        ok(v) => v,
         err(_) => {
             fail runtime("UTFDataFormatException", String("malformed input"))
         },
     }
+    if ascii {
+        return (s, n)
+    }
+    let ulen = s.utf16_len()
+    return (s, ulen)
 }
 
 /// A JSON number, given its text, as `JsonOps.convertTo` makes it with `NbtOps` or `JavaOps`:
@@ -1298,7 +1450,13 @@ impl Tag {
                 for item in items {
                     if kind == 10 and not is_compound(item) {
                         // In a compound of its own under `""`, as `wrapIfNeeded` writes it.
-                        try write_named(String(), item, mut out, fallback)
+                        let id = item.id()
+                        out.push(id)
+                        if id != 0 {
+                            out.push(0)
+                            out.push(0)
+                            try item.payload(mut out, fallback)
+                        }
                         out.push(0)
                     } else {
                         try item.payload(mut out, fallback)
@@ -1613,10 +1771,18 @@ fn write_named(name: String, tag: Tag, out: mut List<u8>, fallback: bool) ! Stri
 /// the name. `name` is the writer's own, short and with no zero byte and nothing past U+FFFF, so
 /// its modified UTF-8 is its UTF-8.
 pub fn put_key(out: mut List<u8>, kind: u8, name: str) {
-    out.push(kind)
-    put16(mut out, u16.wrap(name.len()))
-    for i in 0usize..name.len() {
-        out.push(name.byte_at(i))
+    let n = name.len()
+    let start = out.len()
+    out.reserve(3 + n)
+    unsafe {
+        let to = out.as_mut_ptr().add(start)
+        to.write(kind)
+        to.add(1).write(u8.wrap(n >> 8))
+        to.add(2).write(u8.wrap(n))
+        if n > 0 {
+            _ = memcpy(to.add(3), name.as_ptr(), n)
+        }
+        out.set_len(start + 3 + n)
     }
 }
 
@@ -1671,46 +1837,76 @@ pub fn put_end(out: mut List<u8>) {
 }
 
 fn put16(out: mut List<u8>, v: u16) {
-    out.push(u8.wrap(v / 256))
-    out.push(u8.wrap(v % 256))
+    let start = out.len()
+    out.reserve(2)
+    let w = u32(v)
+    unsafe {
+        let to = out.as_mut_ptr().add(start)
+        to.write(u8.wrap(w >> 8))
+        to.add(1).write(u8.wrap(w))
+        out.set_len(start + 2)
+    }
 }
 
 fn put32(out: mut List<u8>, v: u32) {
-    out.push(u8.wrap(v >> 24))
-    out.push(u8.wrap(v >> 16))
-    out.push(u8.wrap(v >> 8))
-    out.push(u8.wrap(v))
+    let start = out.len()
+    out.reserve(4)
+    unsafe {
+        let to = out.as_mut_ptr().add(start)
+        to.write(u8.wrap(v >> 24))
+        to.add(1).write(u8.wrap(v >> 16))
+        to.add(2).write(u8.wrap(v >> 8))
+        to.add(3).write(u8.wrap(v))
+        out.set_len(start + 4)
+    }
 }
 
 fn put64(out: mut List<u8>, v: u64) {
-    put32(mut out, u32.wrap(v >> 32))
-    put32(mut out, u32.wrap(v))
+    let start = out.len()
+    out.reserve(8)
+    unsafe {
+        let to = out.as_mut_ptr().add(start)
+        to.write(u8.wrap(v >> 56))
+        to.add(1).write(u8.wrap(v >> 48))
+        to.add(2).write(u8.wrap(v >> 40))
+        to.add(3).write(u8.wrap(v >> 32))
+        to.add(4).write(u8.wrap(v >> 24))
+        to.add(5).write(u8.wrap(v >> 16))
+        to.add(6).write(u8.wrap(v >> 8))
+        to.add(7).write(u8.wrap(v))
+        out.set_len(start + 8)
+    }
 }
 
 // An array's elements, big-endian, written straight into room made for them, with no check a
 // byte: a saved chunk's light and block states are most of its bytes (D258).
 fn put_bytes(out: mut List<u8>, values: List<i8>) {
-    let start = out.len()
     let n = values.len()
+    if n == 0 {
+        return
+    }
+    let start = out.len()
     out.reserve(n)
     unsafe {
-        let from = values.as_ptr()
-        let to = out.as_mut_ptr().add(start)
-        for k in 0usize..n {
-            to.add(k).write(u8.wrap(from.add(k).read()))
-        }
+        _ = memcpy(out.as_mut_ptr().add(start), values.as_ptr().cast<u8>(), n)
         out.set_len(start + n)
     }
 }
 
 fn put_ints(out: mut List<u8>, values: List<i32>) {
+    let count = values.len()
+    if count == 0 {
+        return
+    }
     let start = out.len()
-    let n = values.len() * 4
+    let n = count * 4
     out.reserve(n)
     unsafe {
+        let from = values.as_ptr()
         let to = out.as_mut_ptr().add(start)
         var k: usize = 0
-        for v in values {
+        for i in 0usize..count {
+            let v = from.add(i).read()
             to.add(k).write(u8.wrap(v >>> 24))
             to.add(k + 1).write(u8.wrap(v >>> 16))
             to.add(k + 2).write(u8.wrap(v >>> 8))
@@ -1722,13 +1918,19 @@ fn put_ints(out: mut List<u8>, values: List<i32>) {
 }
 
 fn put_longs(out: mut List<u8>, values: List<i64>) {
+    let count = values.len()
+    if count == 0 {
+        return
+    }
     let start = out.len()
-    let n = values.len() * 8
+    let n = count * 8
     out.reserve(n)
     unsafe {
+        let from = values.as_ptr()
         let to = out.as_mut_ptr().add(start)
         var k: usize = 0
-        for v in values {
+        for i in 0usize..count {
+            let v = from.add(i).read()
             to.add(k).write(u8.wrap(v >>> 56))
             to.add(k + 1).write(u8.wrap(v >>> 48))
             to.add(k + 2).write(u8.wrap(v >>> 40))
@@ -1747,6 +1949,34 @@ fn put_longs(out: mut List<u8>, values: List<i64>) {
 // than 65,535 bytes fails it, or with `fallback` is written as `""`, as vanilla's
 // `StringFallbackDataOutput` writes it.
 fn put_utf(s: String, out: mut List<u8>, fallback: bool) ! String {
+    let slen = s.len()
+    if slen <= 65535 {
+        var ascii = true
+        unsafe {
+            let sp = s.as_ptr()
+            for i in 0usize..slen {
+                let b = sp.add(i).read()
+                if b == 0 or b >= 0x80 {
+                    ascii = false
+                    break
+                }
+            }
+        }
+        if ascii {
+            let start = out.len()
+            out.reserve(2 + slen)
+            unsafe {
+                let to = out.as_mut_ptr().add(start)
+                to.write(u8.wrap(slen >> 8))
+                to.add(1).write(u8.wrap(slen))
+                if slen > 0 {
+                    _ = memcpy(to.add(2), s.as_ptr(), slen)
+                }
+                out.set_len(start + 2 + slen)
+            }
+            return
+        }
+    }
     let n = encoded_len(s)
     if n > 65535 {
         if fallback {

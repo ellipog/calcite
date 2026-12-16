@@ -41,7 +41,7 @@ import storage.region.{Compression}
 import storage.regions.{encode_tag}
 import storage.rescue.{Journal, JournalSetup, remove_journals, spatial_key}
 import storage.saved.{SavedFiles}
-import storage.world.{gzipped, join, replace_file, save_level_in_checked}
+import storage.world.{gzipped, join, replace_file, save_level_bytes_checked, save_level_in_checked}
 import world.pos.{ChunkPos}
 
 /// Something to save.
@@ -245,7 +245,7 @@ impl Saver {
     fn run_group(mut self, group: own Deque<Ask>) {
         var asks = group
         var entries = List<(String, u64, List<u8>)>()
-        var held = Deque<(Ask, bool)>()
+        var held = Deque<(Ask, bool, usize?)>()
         var tick: u64 = 0
         var first_tick: u64 = 0
         var entity_seq: u64 = 0
@@ -254,8 +254,10 @@ impl Saver {
             match ask {
                 Ask.Live(save, t) => {
                     var journaled = false
+                    var entry_idx: usize? = none
                     if self.journal != none {
                         if let e = self.entry(save, t) {
+                            entry_idx = some(entries.len())
                             entries.push(e)
                             journaled = true
                         }
@@ -266,7 +268,7 @@ impl Saver {
                             tick = t
                         }
                     }
-                    held.push_last((Ask.Live(save, t), journaled))
+                    held.push_last((Ask.Live(save, t), journaled, entry_idx))
                 },
                 Ask.Snapshot(t, seq, saves, live) => {
                     for s in saves {
@@ -286,7 +288,7 @@ impl Saver {
                     if seq > entity_seq {
                         entity_seq = seq
                     }
-                    held.push_last((Ask.Snapshot(t, seq, [], []), false))
+                    held.push_last((Ask.Snapshot(t, seq, [], []), false, none))
                     // Process the attached files as ordinary saves, in order, before
                     // any later request (including a crash-keeper barrier).
                     var files = live
@@ -297,7 +299,7 @@ impl Saver {
                 Ask.Open(setup) => {
                     _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
                     entries = []
-                    held = Deque<(Ask, bool)>()
+                    held = Deque<(Ask, bool, usize?)>()
                     tick = 0
                     first_tick = 0
                     entity_seq = 0
@@ -323,7 +325,7 @@ impl Saver {
                 Ask.Base(gen) => {
                     _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
                     entries = []
-                    held = Deque<(Ask, bool)>()
+                    held = Deque<(Ask, bool, usize?)>()
                     tick = 0
                     first_tick = 0
                     entity_seq = 0
@@ -346,7 +348,7 @@ impl Saver {
                 Ask.Barrier(to) => {
                     let flushed_ok = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
                     entries = []
-                    held = Deque<(Ask, bool)>()
+                    held = Deque<(Ask, bool, usize?)>()
                     tick = 0
                     first_tick = 0
                     entity_seq = 0
@@ -357,7 +359,7 @@ impl Saver {
                 Ask.FlushGates(limit, senders) => {
                     let flushed_ok = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
                     entries = []
-                    held = Deque<(Ask, bool)>()
+                    held = Deque<(Ask, bool, usize?)>()
                     tick = 0
                     first_tick = 0
                     entity_seq = 0
@@ -381,7 +383,7 @@ impl Saver {
                     if held.is_empty() {
                         self.reply([])
                     } else {
-                        held.push_last((Ask.Hold, false))
+                        held.push_last((Ask.Hold, false, none))
                     }
                 },
                 Ask.EntityGate(g) => {
@@ -389,7 +391,7 @@ impl Saver {
                     if held.is_empty() {
                         self.reply([])
                     } else {
-                        held.push_last((Ask.Hold, false))
+                        held.push_last((Ask.Hold, false, none))
                     }
                 },
                 Ask.Context(key, context) => {
@@ -397,13 +399,13 @@ impl Saver {
                     if held.is_empty() {
                         self.reply([])
                     } else {
-                        held.push_last((Ask.Hold, false))
+                        held.push_last((Ask.Hold, false, none))
                     }
                 },
                 Ask.Prune(gen, to) => {
                     _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
                     entries = []
-                    held = Deque<(Ask, bool)>()
+                    held = Deque<(Ask, bool, usize?)>()
                     tick = 0
                     first_tick = 0
                     entity_seq = 0
@@ -440,7 +442,7 @@ impl Saver {
                 Ask.FailNextJournalSync => {
                     _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
                     entries = []
-                    held = Deque<(Ask, bool)>()
+                    held = Deque<(Ask, bool, usize?)>()
                     tick = 0
                     first_tick = 0
                     entity_seq = 0
@@ -454,7 +456,7 @@ impl Saver {
                 Ask.StopGate(stop_tick) => {
                     _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
                     entries = []
-                    held = Deque<(Ask, bool)>()
+                    held = Deque<(Ask, bool, usize?)>()
                     tick = 0
                     first_tick = 0
                     entity_seq = 0
@@ -467,7 +469,7 @@ impl Saver {
                 Ask.Clean => {
                     _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
                     entries = []
-                    held = Deque<(Ask, bool)>()
+                    held = Deque<(Ask, bool, usize?)>()
                     tick = 0
                     first_tick = 0
                     entity_seq = 0
@@ -550,14 +552,15 @@ impl Saver {
     // handed over; what each logged goes back in that order (CAL-909). Once the files are written
     // and every writer thread has joined, the levels' chunk IO threads are told how far the
     // journal is on disk, so chunk syncs never race with writer threads or outrun a failed save.
-    fn flush(mut self, tick: u64, first_tick: u64, entity_seq: u64, first_entity_seq: u64, entries: own List<(String, u64, List<u8>)>, held: own Deque<(Ask, bool)>) -> bool {
+    fn flush(mut self, tick: u64, first_tick: u64, entity_seq: u64, first_entity_seq: u64, entries: own List<(String, u64, List<u8>)>, held: own Deque<(Ask, bool, usize?)>) -> bool {
         var journal_lines = List<Entry>()
         let entry_count = entries.len()
         var journal_ok = true
-        if not entries.is_empty() {
+        var raw_entries = entries
+        if not raw_entries.is_empty() {
             if let j = self.journal.take() {
                 var journal = j
-                journal.add(tick, entries, mut journal_lines)
+                journal.add(tick, raw_entries, mut journal_lines)
                 journal_ok = journal.active()
                 self.journal = some(journal)
             }
@@ -565,14 +568,23 @@ impl Saver {
         if not journal_ok or not journal_lines.is_empty() {
             self.failed = true
         }
+        var pre_pool = List<List<u8>?>()
+        if not raw_entries.is_empty() {
+            pre_pool.reserve(raw_entries.len())
+            raw_entries.reverse()
+            while let (_, _, bytes) = raw_entries.pop() {
+                pre_pool.push(some(bytes))
+            }
+        }
         var waiting = held
         var journaled = List<bool>()
-        var saves = Deque<(usize, Save)>()
-        while let (ask, j) = waiting.pop_first() {
+        var saves = Deque<(usize, Save, List<u8>?)>()
+        while let (ask, j, ei) = waiting.pop_first() {
             match ask {
                 Ask.Live(save, _) => {
                     if journal_ok or not j {
-                        saves.push_last((journaled.len(), save))
+                        let pre: List<u8>? = if let idx = ei { pre_pool[idx].take() } else { none }
+                        saves.push_last((journaled.len(), save, pre))
                     }
                 },
                 _ => {},
@@ -736,12 +748,31 @@ const WRITERS: usize = 8
 // Writes `save` to its file, with the players' data in `players` and the world's folder at
 // `world`. Returns `true` when the file was written (including after transient `safe_replace`
 // retries that ultimately succeeded).
-fn write_save(players: PlayerFiles, world: String, loc: Locale, save: own Save, lines: mut List<Entry>) -> bool {
+fn write_save(players: PlayerFiles, world: String, loc: Locale, save: own Save, pre_encoded: own List<u8>?, lines: mut List<Entry>) -> bool {
     match save {
-        Save.Player(id, name, data) => return players.save_checked(id, name, data, mut lines),
-        Save.Level(data) => return save_level_in_checked(world, data, mut lines),
+        Save.Player(id, name, data) => {
+            if let bytes = pre_encoded {
+                return players.save_bytes_checked(id, name, bytes, mut lines)
+            }
+            return players.save_checked(id, name, data, mut lines)
+        },
+        Save.Level(data) => {
+            if let bytes = pre_encoded {
+                return save_level_bytes_checked(world, bytes, mut lines)
+            }
+            return save_level_in_checked(world, data, mut lines)
+        },
         Save.Data(id, data) => {
             let before = lines.len()
+            if let bytes = pre_encoded {
+                match SavedFiles.at(join(world, "data")).save_bytes(id, bytes, mut lines) {
+                    ok => return lines.len() == before,
+                    err(e) => {
+                        lines.push(Entry.error(e))
+                        return false
+                    },
+                }
+            }
             match SavedFiles.at(join(world, "data")).save(id, data, mut lines) {
                 ok => return lines.len() == before,
                 err(e) => {
@@ -752,6 +783,15 @@ fn write_save(players: PlayerFiles, world: String, loc: Locale, save: own Save, 
         },
         Save.DimensionData(dim, id, data) => {
             let before = lines.len()
+            if let bytes = pre_encoded {
+                match SavedFiles.at(dimension_data(world, dim)).save_bytes(id, bytes, mut lines) {
+                    ok => return lines.len() == before,
+                    err(e) => {
+                        lines.push(Entry.error(e))
+                        return false
+                    },
+                }
+            }
             match SavedFiles.at(dimension_data(world, dim)).save(id, data, mut lines) {
                 ok => return lines.len() == before,
                 err(e) => {
@@ -762,7 +802,11 @@ fn write_save(players: PlayerFiles, world: String, loc: Locale, save: own Save, 
         },
         Save.Progress(_, files, path, members) => {
             let before = lines.len()
-            files.save(path, members, mut lines)
+            if let bytes = pre_encoded {
+                files.save_bytes(path, bytes, mut lines)
+            } else {
+                files.save(path, members, mut lines)
+            }
             return lines.len() == before
         },
         Save.Properties(p) => {
@@ -821,28 +865,37 @@ fn file_key(save: Save) -> String {
 // `logged` at that place. Saves to one file are written in the order given, on one lane; the
 // lanes are written side by side, on up to `WRITERS` threads, as each file's write waits on the
 // disk by itself.
-fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<(usize, Save)>, logged: mut List<List<Entry>?>, write_ok: mut List<bool>) {
+fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<(usize, Save, List<u8>?)>, logged: mut List<List<Entry>?>, write_ok: mut List<bool>) {
     var left = saves
+    if left.len() == 1 {
+        if let (at, save, pre) = left.pop_first() {
+            var lines = List<Entry>()
+            let wrote = write_save(players, world, loc, save, pre, mut lines)
+            logged[at] = some(lines)
+            write_ok[at] = wrote
+        }
+        return
+    }
     var key_to_lane = Map<String, usize>()
-    var lanes = List<Deque<(usize, Save)>>()
-    while let (at, save) = left.pop_first() {
+    var lanes = List<Deque<(usize, Save, List<u8>?)>>()
+    while let (at, save, pre) = left.pop_first() {
         let key = file_key(save)
         match key_to_lane.get(key) {
-            some(i) => lanes[i].push_last((at, save)),
+            some(i) => lanes[i].push_last((at, save, pre)),
             none => {
                 let idx = lanes.len()
                 key_to_lane.insert(key, idx)
-                var fresh = Deque<(usize, Save)>()
-                fresh.push_last((at, save))
+                var fresh = Deque<(usize, Save, List<u8>?)>()
+                fresh.push_last((at, save, pre))
                 lanes.push(fresh)
             },
         }
     }
     if lanes.len() <= 1 {
         for i in 0..lanes.len() {
-            while let (at, save) = lanes[i].pop_first() {
+            while let (at, save, pre) = lanes[i].pop_first() {
                 var lines = List<Entry>()
-                let wrote = write_save(players, world, loc, save, mut lines)
+                let wrote = write_save(players, world, loc, save, pre, mut lines)
                 logged[at] = some(lines)
                 write_ok[at] = wrote
             }
@@ -850,9 +903,9 @@ fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<
         return
     }
     let threads = if lanes.len() < WRITERS { lanes.len() } else { WRITERS }
-    var shares = List<Deque<(usize, Save)>>()
+    var shares = List<Deque<(usize, Save, List<u8>?)>>()
     for _ in 0..threads {
-        shares.push(Deque<(usize, Save)>())
+        shares.push(Deque<(usize, Save, List<u8>?)>())
     }
     for i in 0..lanes.len() {
         while let s = lanes[i].pop_first() {
@@ -884,7 +937,7 @@ struct Writer {
     players: PlayerFiles
     world: String
     locale: Locale
-    saves: Deque<(usize, Save)>
+    saves: Deque<(usize, Save, List<u8>?)>
     back: Sender<(usize, List<Entry>, bool)>
 }
 
@@ -892,9 +945,9 @@ impl Task for Writer {
     fn run(own self) {
         thread_name("Save writer")
         var me = self
-        while let (at, save) = me.saves.pop_first() {
+        while let (at, save, pre) = me.saves.pop_first() {
             var lines = List<Entry>()
-            let wrote = write_save(me.players, me.world, me.locale, save, mut lines)
+            let wrote = write_save(me.players, me.world, me.locale, save, pre, mut lines)
             me.back.send((at, lines, wrote))
         }
     }
@@ -969,6 +1022,7 @@ pub struct Saving {
     pending: usize
     issued: u64 = 0
     completed: u64 = 0
+    last_pruned_completed: u64 = 0
     player_seq: Map<Uuid, u64> = Map<Uuid, u64>()
     legacy_progress_seq: Map<String, u64> = Map<String, u64>()
     /// The world's folder, whose disk's room `warnOnLowDiskSpace` reads (CAL-505).
@@ -1009,6 +1063,9 @@ impl Saving {
     /// Highest atomic batch sequence confirmed durably written to the rescue journal since the
     /// last call, or `0` if none completed durably (CAL-1761).
     pub fn take_journal_durable(mut self) -> u64 {
+        if not self.journaling {
+            return 0
+        }
         var seq: u64 = 0
         while let s = self.journal_durable.next() {
             if s > seq {
@@ -1203,9 +1260,11 @@ impl Saving {
     }
 
     fn prune_completed_players(mut self) {
-        if self.player_seq.is_empty() and self.legacy_progress_seq.is_empty() {
+        if self.completed == self.last_pruned_completed or (self.player_seq.is_empty() and self.legacy_progress_seq.is_empty()) {
+            self.last_pruned_completed = self.completed
             return
         }
+        self.last_pruned_completed = self.completed
         if self.completed >= self.issued {
             self.player_seq.clear()
             self.legacy_progress_seq.clear()
@@ -1257,6 +1316,9 @@ impl Saving {
 
     /// Whether a file save for player `id` or `legacy_path` is still in flight on the saver.
     pub fn has_pending_player_save(mut self, id: Uuid, legacy_path: String? = none) -> bool {
+        if self.player_seq.is_empty() and self.legacy_progress_seq.is_empty() {
+            return false
+        }
         self.drain_done()
         return self.pending_seq_for(id, legacy_path) != 0
     }
@@ -1281,7 +1343,13 @@ impl Saving {
     /// What each save logged since this was last asked, in the order they were handed over, an
     /// empty list for one that logged nothing.
     pub fn take_done(mut self) -> Deque<List<Entry>> {
+        if self.pending == 0 and self.held.is_empty() {
+            return Deque<List<Entry>>()
+        }
         self.drain_done()
+        if self.held.is_empty() {
+            return Deque<List<Entry>>()
+        }
         self.pending -= self.held.len()
         self.prune_completed_players()
         var back = Deque<List<Entry>>()
