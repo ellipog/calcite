@@ -124,6 +124,9 @@ export interface AdminDict {
 	official: string;
 	published: string;
 	revoked: string;
+	takenDown: string;
+	withdrawnBy: string;
+	reason: string;
 	bundle: string;
 	size: string;
 	sha256: string;
@@ -153,8 +156,11 @@ export interface AdminDict {
 	publish: string;
 	revoke: string;
 	confirmRevoke: string;
+	takeDown: string;
+	confirmTakeDown: string;
 	publishedNow: string;
 	revokedNow: string;
+	takenDownNow: string;
 	destinations: string;
 	noHooks: string;
 	pause: string;
@@ -215,7 +221,7 @@ export interface StudioDict {
 	profile: string;
 	publishing: string;
 	statuses: Record<ProjectStatus, string>;
-	releaseStates: { pending: string; approved: string; rejected: string; published: string; revoked: string };
+	releaseStates: { pending: string; approved: string; rejected: string; published: string; revoked: string; taken_down: string };
 	mediaStates: { pending: string; approved: string; rejected: string };
 	all: string;
 	filter: string;
@@ -454,6 +460,9 @@ export const STORE_EN: StoreDict = {
 		official: 'Official',
 		published: 'Published',
 		revoked: 'Revoked',
+		takenDown: 'Taken down',
+		withdrawnBy: 'Withdrawn by',
+		reason: 'Reason',
 		bundle: 'Bundle details',
 		size: 'Size',
 		sha256: 'SHA-256',
@@ -483,8 +492,11 @@ export const STORE_EN: StoreDict = {
 		publish: 'Publish',
 		revoke: 'Revoke',
 		confirmRevoke: 'Revoke for good',
+		takeDown: 'Take down',
+		confirmTakeDown: 'Take down and delete the bundle',
 		publishedNow: '{name} v{version} published',
 		revokedNow: '{name} v{version} revoked',
+		takenDownNow: '{name} v{version} taken down',
 		destinations: 'Destinations',
 		noHooks: 'No webhooks',
 		pause: 'Pause',
@@ -558,7 +570,7 @@ export const STORE_EN: StoreDict = {
 		profile: 'Profile',
 		publishing: 'Publishing & MCP',
 		statuses: { live: 'Live', review: 'In review', approved: 'Approved', rejected: 'Rejected', revoked: 'Revoked', draft: 'Draft' },
-		releaseStates: { pending: 'In review', approved: 'Approved', rejected: 'Rejected', published: 'Published', revoked: 'Revoked' },
+		releaseStates: { pending: 'In review', approved: 'Approved', rejected: 'Rejected', published: 'Published', revoked: 'Revoked', taken_down: 'Taken down' },
 		mediaStates: { pending: 'In review', approved: 'Approved', rejected: 'Rejected' },
 		all: 'All',
 		filter: 'Filter by state',
