@@ -1,0 +1,191 @@
+---
+title: 核心
+description: calcite_v1 核心组中的函数。
+---
+
+# 核心
+
+由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
+
+ABI 版本、特性、能力、错误、日志以及本次调用的输入和输出。
+
+## abi_version
+
+宿主的 ABI 版本。面向更高次版本构建的插件，应先检查特性，再使用该版本之后添加的函数。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 1.0 | region, global, worldgen, net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_abi_version(uint64_t ctx, uint32_t* out);
+```
+
+结果： `u32`. 用 `major << 16 | minor` 表示的版本。
+
+## has_feature
+
+此宿主是否提供某项特性（`host.has(feature)`）。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 1.0 | region, global, worldgen, net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_has_feature(uint64_t ctx, uint32_t feature);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `feature` | `u32` | 该特性对应的位。 |
+
+是则返回 1，否则返回 0。
+
+## has_capability
+
+此插件是否获授某项能力。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 2 | 1.0 | region, global, worldgen, net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_has_capability(uint64_t ctx, uint32_t capability);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `capability` | `u32` | 该能力对应的位。 |
+
+是则返回 1，否则返回 0。
+
+## last_error
+
+说明本次调用过程中最近一次调用失败的原因，供日志和消息使用。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 3 | 1.0 | region, global, worldgen, net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_last_error(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `str`. 消息；没有失败的调用时为空。
+
+## log
+
+以插件名义向服务器日志写入一行。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 4 | 1.0 | region, global, worldgen, net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_log(uint64_t ctx, uint32_t level, const uint8_t* message_ptr, size_t message_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `level` | [`enum:LogLevel`](types.md#loglevel) | 日志行的严重级别。 |
+| `message` | `str` | 日志行。 |
+
+成功时返回 0。
+
+## plugin_id
+
+来自 `plugin.toml` 的插件 ID。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 5 | 1.0 | region, global, worldgen, net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_plugin_id(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `str`. ID 值。
+
+## invocation_input
+
+当前宿主调用的输入，由其 `CallKind` 描述。输入由插件主动读取，因此宿主不会擅自写入插件内存。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 6 | 1.0 | region, global, worldgen, net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_invocation_input(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 输入。
+
+## invocation_output
+
+设置宿主发起的当前调用的输出：提供程序操作或服务调用的结果，或命令的建议。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 7 | 1.0 | region, global, worldgen, net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_invocation_output(uint64_t ctx, const uint8_t* data_ptr, size_t data_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `data` | `bytes` | 输出，覆盖先前设置的值。 |
+
+成功时返回 0。
+
+## scratch_read
+
+从临时缓冲区的 `offset` 起读取最多 `len` 字节，用于分段读取大型结果。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 8 | 1.0 | region, global, worldgen, net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_scratch_read(uint64_t ctx, uint64_t buffer, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `buffer` | [`handle:scratch`](README.md#handles) | 缓冲区。 |
+| `offset` | `u64` | 从哪个字节开始读。 |
+| `len` | `u32` | 最多可读取的字节数。 |
+
+结果： `bytes`. 从 `offset` 起最多 `len` 字节；若 `offset` 到达或超出末尾，则为空。
+
+## scratch_free
+
+在本次调用结束前释放临时缓冲区。即使不调用，也会在结束时释放。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 9 | 1.0 | region, global, worldgen, net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_scratch_free(uint64_t ctx, uint64_t buffer);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `buffer` | [`handle:scratch`](README.md#handles) | 缓冲区。 |
+
+成功时返回 0。
+
+## take_result
+
+返回本次调用中最近一次因缓冲区太小而由宿主保留的完整结果（`str`、`bytes` 或布局），调用方无需重跑原调用。没有保留结果时返回 `not_found`。保留的字节属于本次调用；缓冲区足够时读取并清除，不足时继续保留，调用结束时丢弃。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 135 | 1.0 | region, global, worldgen, net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 保留的结果字节。

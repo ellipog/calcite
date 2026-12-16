@@ -27,7 +27,7 @@ import server.i18n.{
     updater_available_upgrades, updater_backing_up, updater_backup_failed, updater_backup_saved, updater_check_failed,
     updater_dev_build, updater_downloading, updater_downloading_upgrade, updater_invalid_tag, updater_library_kept,
     updater_library_staged, updater_newer_mc, updater_no_builds_for_mc, updater_no_legacy_archive, updater_no_release_for_mc,
-    updater_no_target_archive, updater_no_upgrade_releases, updater_plugin_not_ready, updater_plugin_skip,
+    updater_no_target_archive, updater_no_upgrade_releases, updater_plugin_not_ready, updater_plugin_skip, updater_plugin_withdrawn,
     updater_plugins_backing_up, updater_plugins_backup_failed, updater_plugins_backup_saved, updater_plugins_checked,
     updater_plugins_install_failed, updater_plugins_installed, updater_plugins_recovery,
     updater_plugins_rollback_failed, updater_plugins_rollback_marked, updater_plugins_rollback_restart,
@@ -46,6 +46,7 @@ import std.hash.{sha256}
 import std.http.{Header, Version, get, head}
 import std.json.{Json, parse}
 import std.path
+import std.process.{Command}
 import std.tar.{Kind as TarKind, Tar}
 import std.thread
 import std.thread.{Task}
@@ -1063,7 +1064,7 @@ pub fn backup_world(world_dir: String, from_version: String, backups_root: Strin
     return dest
 }
 
-fn http_get_bytes(url: String, timeout_ms: u32, limit: usize) -> List<u8> ! String {
+pub fn http_get_bytes(url: String, timeout_ms: u32, limit: usize) -> List<u8> ! String {
     let headers: List<Header> = [
         Header { name: String("User-Agent"), value: String("calcite-updater") },
     ]
@@ -1078,8 +1079,29 @@ fn http_get_bytes(url: String, timeout_ms: u32, limit: usize) -> List<u8> ! Stri
     return resp.body
 }
 
+fn http_get_bytes_with_exe(exe_path: String, url: String, timeout_ms: u32, limit: usize) -> List<u8> ! String {
+    if not exe_path.is_empty() and is_file(exe_path.copy()) {
+        if let ok(out) = Command.new(exe_path).args([String("--internal-http-get"), url.copy(), "{timeout_ms}", "{limit}"]).output() {
+            if out.status.success() {
+                return out.stdout
+            }
+            let msg = (String.from_utf8(out.stderr) ?? String()).trim().copy()
+            if not msg.is_empty() {
+                fail msg
+            }
+        }
+    }
+    return try http_get_bytes(url, timeout_ms, limit)
+}
+
 fn http_get_text(url: String, timeout_ms: u32) -> String ! String {
     let bytes = try http_get_bytes(url.copy(), timeout_ms, MAX_META_BYTES)
+    let text = String.from_utf8(bytes) else fail ("{url} wasn't valid UTF-8")
+    return text
+}
+
+fn http_get_text_with_exe(exe_path: String, url: String, timeout_ms: u32) -> String ! String {
+    let bytes = try http_get_bytes_with_exe(exe_path, url.copy(), timeout_ms, MAX_META_BYTES)
     let text = String.from_utf8(bytes) else fail ("{url} wasn't valid UTF-8")
     return text
 }
@@ -1529,7 +1551,7 @@ impl UpdaterWorker {
     }
 
     fn fetch_manifest(self) -> ReleaseManifest ! String {
-        let text = try http_get_text(self.setup.manifest_url.copy(), 15000)
+        let text = try http_get_text_with_exe(self.setup.exe_path.copy(), self.setup.manifest_url.copy(), 15000)
         let parsed = parse_manifest(text) else fail ("couldn't parse release manifest from {self.setup.manifest_url}")
         return parsed
     }
@@ -1587,7 +1609,13 @@ impl UpdaterWorker {
                 continue
             }
             let current = submission(artifact) else continue
-            if let next = index.update_check(current, ReleasePin.Latest).next {
+            let (id, version) = (current.id.copy(), current.version.copy())
+            let check = index.update_check(current, ReleasePin.Latest)
+            // Revoked or taken down since it was installed (CAL-2284): said, and left in place.
+            if check.withdrawn {
+                self.log(Level.Warn, updater_plugin_withdrawn(loc, id, version, directory.id.copy()))
+            }
+            if let next = check.next.copy() {
                 match fetch_release(source, index, next) {
                     ok(blob) => downloads.push(blob),
                     err(p) => fail updater_plugins_stopped(loc, directory.id.copy(), p.words(loc)),
@@ -1921,7 +1949,7 @@ impl UpdaterWorker {
         if undone and plugins_from == none {
             return
         }
-        let plugins_only = plugins_from != none and rollback_plugins_only(backups.copy())
+        let plugins_only = plugins_from != none and rollback_plugins_only(backups.copy()) and self.staged_tag.is_empty()
         let has_prev = is_file(prev_binary_path(self.setup.exe_path.copy())) and not undone and not plugins_only
         var unsettled: String? = none
         if has_prev or plugins_from == none {

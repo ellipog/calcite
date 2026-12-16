@@ -6,10 +6,9 @@ import nbt.snbt.{parse}
 import nbt.tag.{Accounter, Tag}
 import plugin.abi_v1.{REGISTRY_DATA_COMPONENT_TYPE}
 import plugin.registries.{PluginRegistries}
-import protocol.ids.{DATA_VERSION}
+import protocol.ids.{DATA_VERSION, packet_names}
 import protocol.play.{ServerboundContainerClose, ServerboundInteract, ServerboundMovePlayerRot, ServerboundPickItemFromBlock, ServerboundPlayerAction, ServerboundSetCarriedItem, ServerboundUseItemOn}
-import protocol.state.{State}
-import protocol.wire.{Writer}
+import protocol.state.{Bound, State}
 import registry.components.{ItemCodecs}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
@@ -751,10 +750,27 @@ fn loot_order(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, custom: bool, refuse:
         rig.send(c, use_on(BlockPos { x: 0, y: -59, z: 2 }, 3))
         rig.tick_n(6)
     } else if kind == "chest_minecart" {
+        let watching = rig.join("Watcher")
+        rig.clients[watching].listening = true
+        rig.console("difficulty normal")
+        rig.console("item replace entity Tester armor.head with golden_helmet")
+        rig.console("item replace entity Watcher armor.head with golden_helmet")
+        rig.console(#"summon piglin 3.5 -60 1.5 {IsImmuneToZombification:1b,Tags:["guard"]}"#)
+        rig.console("attribute @e[tag=guard,limit=1] minecraft:movement_speed base set 0")
+        rig.tick_n(30)
+        rig.console("setblock 1 -60 3 sculk_sensor")
         rig.console("summon chest_minecart 1.5 -60 1.5 {tag}")
         rig.tick()
         let id = rig.clients[c].seen[rig.clients[c].seen.len() - 1]
+        let actor = rig.clients[c].id
         rig.send(c, interact(id))
+        rig.tick_n(5)
+        assert((rig.clients[c].container != 0) != refuse, "{folder}: chest minecart menu")
+        assert(rig.clients[watching].swings.contains(actor) != refuse, "{folder}: chest minecart interaction result")
+        let heard = answer(mut rig, "execute if block 1 -60 3 sculk_sensor[sculk_sensor_phase=active]")
+        assert(heard.contains("Test passed") != refuse, "{folder}: container open game event")
+        let angry = answer(mut rig, #"execute if data entity @e[tag=guard,limit=1] Brain.memories."minecraft:angry_at""#)
+        assert(angry.contains("Test passed") != refuse, "{folder}: piglin anger")
     } else {
         rig.console("setblock 1 -60 2 chest{tag}")
         rig.send(c, use_on(BlockPos { x: 1, y: -60, z: 2 }, 1))
@@ -803,6 +819,29 @@ fn loot_order(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, custom: bool, refuse:
         let diamond = parse(#"{id:"minecraft:diamond",count:1}"#)!
         check_drops(folder, if refuse { [] } else { [coal.copy(), diamond.copy(), diamond.copy(), diamond.copy()] })
     }
+}
+
+fn merchant_open(v: Vanilla, rsa: RsaKey) {
+    var rig = saving(v, rsa, "build/test_merchant_open", true)
+    let c = rig.join("Tester")
+    rig.clients[c].play_bytes = some([])
+    rig.console(#"summon villager 1.5 -60 1.5 {NoAI:1b,VillagerData:{type:"minecraft:plains",profession:"minecraft:farmer",level:1},Offers:{Recipes:[{buy:{id:"minecraft:wheat",count:20},sell:{id:"minecraft:emerald",count:1}}]}}"#)
+    rig.tick()
+    let id = rig.clients[c].seen[rig.clients[c].seen.len() - 1]
+    rig.send(c, interact(id))
+    rig.tick()
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var opened = false
+    var offers = false
+    let packets = rig.clients[c].play_bytes.copy() ?? panic("no packets kept")
+    for i in 0..packets.len() {
+        let (kind, _) = packets[i].copy()
+        let name = names[usize.wrap(kind)].copy()
+        if name == "open_screen" { opened = true }
+        if name == "merchant_offers" { offers = opened }
+    }
+    assert(offers, "the villager did not send offers after opening the menu")
+    stopped(mut rig)
 }
 
 fn dispense_tool(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, target: str, extra: i32, empty: bool = false) {
@@ -868,12 +907,7 @@ fn dispense_tool(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, target: str, extra
 }
 
 fn interact(id: i32, secondary: bool = false) -> List<u8> {
-    var w = Writer.new()
-    w.f32(0.0f32)
-    w.f32(0.25f32)
-    w.f32(0.0f32)
-    w.bool(secondary)
-    return packet(ServerboundInteract { entity_id: id, hand: 0, rest: w.into_bytes() }, State.Play)
+    return packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, if secondary { 1u8 } else { 0u8 }] }, State.Play)
 }
 
 fn action_roll(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, target: str, extra: i32, empty: bool = false) {
@@ -1572,12 +1606,7 @@ fn entity_slots(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, extra: i32) {
         rig.tick()
         let id = rig.clients[c].seen[rig.clients[c].seen.len() - 1]
         rig.send(c, packet(ServerboundSetCarriedItem { slot: slot }, State.Play))
-        var w = Writer.new()
-        w.f32(0.0f32)
-        w.f32(0.5f32)
-        w.f32(0.0f32)
-        w.bool(false)
-        rig.send(c, packet(ServerboundInteract { entity_id: id, hand: 0, rest: w.into_bytes() }, State.Play))
+        rig.send(c, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
         rig.tick()
     }
     rig.console("summon minecraft:marker 3.5 -60 1.5")
@@ -1641,12 +1670,7 @@ fn passengers(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, extra: i32, levels: i
         rig.console("ride @e[type=pig,limit=1] mount @e[type=cow,limit=1]")
     }
     if not equip_first {
-        var w = Writer.new()
-        w.f32(0.0f32)
-        w.f32(0.5f32)
-        w.f32(0.0f32)
-        w.bool(false)
-        rig.send(c, packet(ServerboundInteract { entity_id: stand, hand: 0, rest: w.into_bytes() }, State.Play))
+        rig.send(c, packet(ServerboundInteract { entity_id: stand, hand: 0, rest: [0u8, 0u8] }, State.Play))
         rig.tick()
         rig.console(equip)
     }
@@ -1951,6 +1975,7 @@ fn depth_env() -> DepthEnv {
 
 pub fn run_orders() {
     let env = depth_env()
+    merchant_open(env.base, env.rsa)
     other_destinations(env.codecs)
     function_order(env.base, env.rsa, false)
     function_order(env.v, env.rsa, true)

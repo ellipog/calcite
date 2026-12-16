@@ -41,10 +41,13 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `world_top_y(world, x, z, heightmap)` | バニラのハイトマップ（`HEIGHTMAP_WORLD_SURFACE` など）のいずれかで見た、列内で最も高いブロックの 1 つ上の Y。`block_get` と同じブロックから読み取ります。 | `HEIGHTMAP_WORLD_SURFACE_WG` と `HEIGHTMAP_OCEAN_FLOOR_WG` には `bad_argument`。この 2 つは生成中のチャンクだけが持ちます。別のワールドや呼び出し元のリージョン外の列には `out_of_region`。列のチャンクが完全に読み込まれていなければ `not_found`。読み込まれていないワールドには `stale_handle`。権限プロバイダーの呼び出しでは `wrong_phase`。 |
 | `world_play_sound(world, sound, at, volume, pitch)` | 範囲内のプレイヤーにサウンドイベントを再生します。音量とピッチは 1 が通常の値です。 | |
 | `world_particles(world, particle, at, spread, count, speed)` | `/particle` と同じように、範囲内のプレイヤーにパーティクルを表示します。 | |
-| `world_create(name, settings)` | プラグインの名前空間でワールドを作成または読み込みます。ワールドは次のティックから使えます。`settings` は NBT コンパウンドで、`dimension_type`、`generator`、`storage`、`seed` を持ちます。グローバルインスタンスのみ。`dynamic_worlds` の機能と権限が必要です。 | `unsupported`。 |
-| `world_unload(world, save)` | プラグインが作成したワールドをアンロードします。その前に、ワールド内のプレイヤーをオーバーワールドのスポーン地点に移動します。`dynamic_worlds` が必要です。 | `unsupported`。 |
+| `world_create(name, settings)` | プラグインの名前空間でワールドを作成または読み込みます。ワールドは次のティックから使えます。`settings` は NBT コンパウンドで、`dimension_type`、`generator`、`storage`、`seed` を持ちます。グローバルインスタンスのみ。`dynamic_worlds` の機能と権限が必要です。 返されたハンドルを `world_name` で確認すると、`pending`、準備完了したワールド名、または `io_error` が返ります。 | 同名のワールドが読み込み済みか準備中なら `conflict`。 |
+| `world_open_state(world)` | `pending`、`ready`、`failed` のいずれかを返します。ワールドはオープン成功後の最初のティック境界で公開され、それまでは名前で検索できません。 | `stale_handle` |
+| `world_unload(world, save)` | プラグインが作成したワールドをアンロードします。ワールド内にプレイヤーがいる場合は拒否し、プレイヤーを移動させません。プレイヤーを別のワールドにテレポートしてから再試行してください。書き込みが永続化されてから成功を返します。`dynamic_worlds` が必要です。 `save` は `true` にし、`pending` の後は同じ呼び出しで結果を確認します。 | プレイヤーがいるか処理が残っている場合は `conflict`。 |
 
-信頼されていないプラグインは、サーバー管理者が `plugins/capabilities.toml` で付与した場合にだけ `dynamic_worlds` 権限を得ます。信頼されたプラグインは要求すれば得られます。どちらの場合も、ホストはこの機能をまだ提供していません。
+信頼されていないプラグインは、サーバー管理者が `plugins/capabilities.toml` で付与した場合にだけ `dynamic_worlds` 権限を得ます。信頼されたプラグインは要求すれば得られます。入力ログにはワールドのオープンとアンロードの結果が記録されます。リプレイではストレージを開いたり書き込んだりせず、記録された結果を使います。`rescue-journal=true`（既定値）の場合、動的ワールドのストレージは復旧の対象外なので、両方の呼び出しが `unsupported` を返します。理由は `last_error` で取得でき、サーバーもプラグインの呼び出しを最初に拒否したときにログに記録します。
+
+`storage_claim(target, format)` はロード時に名前付きのストレージ候補を登録します。形式のバージョンは 0 以外で、`anvil` と `memory` は予約名です。ストレージプロバイダーの選択はまだ無効で、登録してもストレージは開きません。
 
 ## ブロック {#blocks}
 
@@ -79,6 +82,6 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 `player_play_sound` と `player_particles` はサーバー側で距離を判定せず、指定したプレイヤーだけに送信します。どちらのパーティクル関数もオプションのない種類のみ受け付けます。
 
-まだホストにないもの：`world_create`、`world_unload`、`block_entity_nbt_read`、`block_entity_nbt_merge`、`chunk_section_read`、`chunk_section_write`、`chunk_at`、`chunk_nbt_read`。これらは `unsupported` を返します。
+まだホストにないもの：`block_entity_nbt_read`、`block_entity_nbt_merge`、`chunk_section_read`、`chunk_section_write`、`chunk_at`、`chunk_nbt_read`。これらは `unsupported` を返します。
 
 リファレンス（英語）：[ワールド](../../../../../docs/plugins/api/world.md)、[ブロック](../../../../../docs/plugins/api/block.md)。

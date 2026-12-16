@@ -169,6 +169,7 @@ impl PlaySettings {
 /// One of the world's dimensions, as its `LevelStem` in `level.dat` and its dimension type have
 /// it (CAL-69).
 pub struct Dimension {
+    pub inactive: bool = false
     /// Its ID, such as `minecraft:the_nether`, and its type's ID in `dimension_type`.
     pub id: Identifier
     pub type_id: i32
@@ -740,7 +741,17 @@ impl World {
                 return false
             },
         }
-        if self.mobs.is_empty() {
+        self.climate = some(Shared(Temperatures.of(source.temperatures.copy(), source.frozen.copy(), source.precipitation.copy())))
+        self.natural_source = some(source)
+        self.natural = some(natural)
+        self.random_ticks = some(ticks)
+        self.precipitation = some(precipitation)
+        if self.mobs.is_empty() { self.extend_mob_settings() }
+        return true
+    }
+
+    pub fn extend_mob_settings(mut self) {
+        if let source = self.natural_source.copy() {
             let name = natural_mob_spawns()
             let shared_biomes = source.biomes.copy()
             // Each entry read numbered, `Spawner.serial` (CAL-1179).
@@ -757,17 +768,12 @@ impl World {
                 }
                 // The chance of a pack of creatures as a chunk generates, its static layers (CAL-1093).
                 let (creature_base, creature_chance) = creature_chances(self.dims[d].type_attributes.copy() ?? Tag.End, shared_biomes.value)
+                if d < self.mobs.len() { continue }
                 var mobs = Mobs { by_biome: by_biome, fixed: List<MobSettings>(), entity_types: source.entity_types.copy(), attributes: shared_biomes.copy(), reduced_water: source.reduced_water.copy(), surface_slimes: source.surface_slimes.copy(), frequent_drowned: source.frequent_drowned.copy(), polar_alternate: source.polar_alternate.copy(), tropical_anywhere: source.tropical_anywhere.copy(), cold_variants_underground: source.cold_variants_underground.copy(), structures: source.structures.copy(), fortress: source.fortress.copy(), creature_base: creature_base, creature_chance: creature_chance }
                 mobs.settle_costs()
                 self.mobs.push(mobs)
             }
         }
-        self.climate = some(Shared(Temperatures.of(source.temperatures.copy(), source.frozen.copy(), source.precipitation.copy())))
-        self.natural_source = some(source)
-        self.natural = some(natural)
-        self.random_ticks = some(ticks)
-        self.precipitation = some(precipitation)
-        return true
     }
 
     /// Drops rebuildable natural-spawning / random-tick / precipitation tables when no chunks are
@@ -894,11 +900,54 @@ impl World {
     /// The dimension `id` names, by its place in `dims`, if the world has it.
     pub fn dimension_of(self, id: Identifier) -> usize? {
         for i in 0..self.dims.len() {
+            if self.dims[i].inactive { continue }
             if self.dims[i].id.namespace == id.namespace and self.dims[i].id.path == id.path {
                 return some(i)
             }
         }
         return none
+    }
+
+    pub fn dynamic_dimension(self, id: Identifier, dimension_type: String, noise: String, seed: i64) -> Dimension ! String {
+        let registries = self.registries else fail String("world registries are unavailable")
+        let base = self.dims[0].context else fail String("chunk format is unavailable")
+        let type_id = try synced_id_named(registries.value, "dimension_type", dimension_type)
+        let t = try type_data(registries.value, type_id)
+        let name = id.to_string()
+        let settings = if noise == "minecraft:normal" or noise == "minecraft:noise" { String("minecraft:overworld") } else { (try Identifier.parse(noise)).to_string() }
+        let data = if let g = self.dims[0].gen { g.data.copy() } else if let g = self.dims[0].place_gen { g.data.copy() } else { none }
+        if not noise_ids(registries.value).contains(settings.copy()) {
+            fail "unknown noise generator {settings}"
+        }
+        let source = if settings == "minecraft:end" { source_json("minecraft:the_end", none) } else if settings == "minecraft:nether" { source_json("minecraft:multi_noise", some("minecraft:nether")) } else { source_json("minecraft:multi_noise", some("minecraft:overworld")) }
+        var context = base.copy()
+        context.dimension = some(name.copy())
+        context.generator = some(String("minecraft:noise"))
+        context.min_section = t.min_y >> 4
+        context.sections = t.height >> 4
+        context.sky_light = t.sky
+        context.biome_seed = obfuscate_seed(seed)
+        var gen = try gen_setup(registries.value, base.table.copy(), settings.copy(), seed)
+        gen.source = some(source)
+        gen.data = data.copy()
+        gen.min_y = t.min_y
+        gen.height = t.height
+        gen.sky_light = t.sky
+        gen.registries = some(registries.copy())
+        gen.mob_facts = some(try mob_facts_of(registries.value))
+        gen.difficulty = self.settings.difficulty
+        gen.dimension = name
+        gen.custom_blocks = self.custom_blocks.copy()
+        let (min, depth) = noise_shape(data, settings, none, t.min_y, t.height)
+        let weathered = t.sky and not t.ceiling
+        let environment = try environment_of(registries.value, type_id, weathered)
+        let ground = FlatWorld.empty(base.table.copy(), t.min_y, t.height >> 4, (try flat_blocks(registries.value)).biome)
+        var dim = Dimension { id: id.copy(), type_id: type_id, context: some(context), gen: some(gen), ground: ground,
+            sea_level: noise_sea_level(data, settings, none), flat: false, gen_min_y: min, gen_depth: depth,
+            min_y: t.min_y, height: t.height, logical_height: t.logical_height, ceiling: t.ceiling, scale: t.scale,
+            weathered: weathered, environment: environment, fixed_time: t.fixed_time, sky_light: t.sky, default_clock: t.default_clock }
+        try spawning_of_type(registries.value, type_id, mut dim)
+        return dim
     }
 
     /// Whether the default clock of the dimension at `d`'s type is at the time marker `name`, as

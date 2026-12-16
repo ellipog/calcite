@@ -1,11 +1,11 @@
 ---
 title: 示例扩展
-description: 家园传送、聊天过滤器和传送请求可通过 SDK（API 1.0）构建，其余两个仍是草案。
+description: 家园传送、聊天过滤器、传送请求和僵尸之心可通过 SDK（API 1.0）构建。空投补给仍是草案。
 ---
 
 # 示例扩展
 
-这五个插件在 Calx 语言与宿主 API 尚未存在时先行以设想语法编写（`P0.1`），借此摸清语言与 API 各自需要具备的能力。家园传送、聊天过滤器和传送请求使用 SDK（API 1.0）构建为原生库或 WebAssembly。Calcite 在测试服务器上测试两种构建。其余两个仍是草案。第 7 阶段也会迁移它们，五个示例共同构成插件宿主验收标准（G7.1）的一部分，该标准尚未通过。第 9 阶段它们会转化为教程。
+这五个插件最初以设想中的 Calx 语法编写（`P0.1`）。家园传送、聊天过滤器、传送请求和僵尸之心可以构建为原生库或 WebAssembly，Calcite 会测试两种构建。空投补给仍是草案。
 
 | 扩展 | 重点验证 | 文件 |
 | --- | --- | --- |
@@ -24,6 +24,19 @@ description: 家园传送、聊天过滤器和传送请求可通过 SDK（API 1.
 `/tpa <玩家>` 请求传送到另一位玩家身边。接收者可以点击接受或拒绝按钮，也可以使用 `/tpaccept [玩家]` 和 `/tpdeny [玩家]`。省略名字时处理最新的待定请求。三个命令都需要 `tpa.use`。请求在 `expire_ticks` 后过期（默认为 1200 个服务器刻，约 60 秒）。传送使用接受消息送达时接收者的最新位置，任一玩家已离线则不传送。
 
 [清单](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
+
+僵尸之心会给玩家击杀的僵尸添加一种可食用的掉落物。僵尸死亡时玩家手持武器上的抢夺附魔会提高掉落概率。在 `zombieheart/` 中运行 `calx build --plugin zombieheart.calx` 或 `calx build --target wasm32 zombieheart.calx`。将二进制文件与 `zombieheart.toml` 一同安装，授予 `registries` 和 `world_write`，并在 `plugins/zombieheart/config.toml` 中设置 `chance`、`looting_bonus` 和 `heal`。
+
+## 模组客户端示例 {#modded-client-showcase}
+
+在 `modded_showcase/` 目录用 `calx build --plugin modded_showcase.calx` 或 `calx build --target wasm32 modded_showcase.calx` 构建 [`modded_showcase.calx`](modded_showcase/modded_showcase.calx)。将二进制文件放在 [`modded_showcase.toml`](modded_showcase/modded_showcase.toml) 旁，并在 `plugins/capabilities.toml` 中为 `[plugins.modded_showcase]` 授予 `registries` 和 `modded_clients` 权限。
+
+请在测试服务器上使用：客户端必须在回复 Select Known Packs 前通过 `minecraft:register` 声明 `modded_showcase:version`，否则无法加入。服务器同步 `modded_showcase:resonance` 伤害类型，并通过 `modded_showcase:version` 发送一个字节（`1`）作为版本挑战。客户端检查注册表条目，再通过同一频道用一个字节回复它支持的版本。只有版本 `1` 能完成配置。TCP 测试模拟这个客户端，不包含 Fabric 或 NeoForge 客户端模组。
+
+## 世界生成、生物 AI 与战斗示例 {#world-generation-and-mob-aicombat-showcases}
+
+- [世界生成](../../../../../plugins/samples/worldgen_showcase/README.md)：用花岗岩山脊和由种子决定的闪长岩条带替换主世界地形。
+- [生物 AI 与战斗](../../../../../plugins/samples/mob_ai_showcase/README.md)：让僵尸猎捕猪，并将其所受伤害减半。
 
 ## 插件代码结构 {#how-a-plugin-is-laid-out}
 

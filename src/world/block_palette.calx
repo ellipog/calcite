@@ -293,33 +293,40 @@ impl Sub4Blocks {
     }
 }
 
-/// Compact block state container: 1..3 bits in memory for 2..8-state sections, delegating 0-bit
-/// and >= 4-bit sections to `std.palette.PalettedContainer`.
+/// Compact block state container: 0-bit uniform sections stored inline with zero heap allocation,
+/// 1..3 bits in memory for 2..8-state sections, and >= 4-bit sections boxed in
+/// `std.palette.PalettedContainer`.
 pub enum BlockContainer {
-    Sub4(Sub4Blocks)
-    Full(PalettedContainer)
+    Single { value: u32, strategy: Strategy }
+    Sub4(Box<Sub4Blocks>)
+    Full(Box<PalettedContainer>)
 }
 
 impl BlockContainer {
+    @track_caller
     pub fn new(value: u32, strategy: Strategy) -> BlockContainer {
-        return BlockContainer.Full(PalettedContainer.new(value, strategy))
+        return BlockContainer.Single { value: value, strategy: strategy }
     }
 
     pub fn from_paletted(states: own PalettedContainer, strategy: Strategy) -> BlockContainer {
-        if states.bits() != 4 {
-            return BlockContainer.Full(states)
+        let bits0 = states.bits()
+        if bits0 == 0 {
+            return BlockContainer.Single { value: states.get_at(0), strategy: strategy }
+        }
+        if bits0 != 4 {
+            return BlockContainer.Full(Box(states))
         }
         let packed = states.pack()
         let pal_len = packed.palette.len()
         if pal_len == 1usize {
-            return BlockContainer.Full(PalettedContainer.new(packed.palette[0], strategy))
+            return BlockContainer.Single { value: packed.palette[0], strategy: strategy }
         }
         if pal_len < 2usize or pal_len > 8usize {
-            return BlockContainer.Full(states)
+            return BlockContainer.Full(Box(states))
         }
-        let longs4 = packed.data else return BlockContainer.Full(states)
+        let longs4 = packed.data else return BlockContainer.Full(Box(states))
         if longs4.len() != 256usize {
-            return BlockContainer.Full(states)
+            return BlockContainer.Full(Box(states))
         }
         var pal: [u32; 8] = [0u32; 8]
         for j in 0usize..pal_len {
@@ -371,137 +378,197 @@ impl BlockContainer {
                 }
             }
         }
-        return BlockContainer.Sub4(Sub4Blocks {
+        return BlockContainer.Sub4(Box(Sub4Blocks {
             palette: pal,
             len: u8.wrap(pal_len),
             bits: bits,
             words: words,
             strategy: strategy,
-        })
+        }))
     }
 
     pub fn bits(self) -> i32 {
         return match self {
-            BlockContainer.Sub4(s) => i32(s.bits),
-            BlockContainer.Full(c) => c.bits(),
+            BlockContainer.Single { .. } => 0,
+            BlockContainer.Sub4(s) => i32(s.value.bits),
+            BlockContainer.Full(c) => c.value.bits(),
         }
     }
 
     @track_caller
     pub fn get(self, x: i32, y: i32, z: i32) -> u32 {
         return match self {
+            BlockContainer.Single { value, .. } => {
+                if (x | y | z) < 0 or x >= 16 or y >= 16 or z >= 16 {
+                    panic("({x}, {y}, {z}) is outside a 16x16x16 block container")
+                }
+                value
+            },
             BlockContainer.Sub4(s) => {
                 if (x | y | z) < 0 or x >= 16 or y >= 16 or z >= 16 {
                     panic("({x}, {y}, {z}) is outside a 16x16x16 block container")
                 }
-                s.get_at(usize.wrap((y << 8) | (z << 4) | x))
+                s.value.get_at(usize.wrap((y << 8) | (z << 4) | x))
             },
-            BlockContainer.Full(c) => c.get(x, y, z),
+            BlockContainer.Full(c) => c.value.get(x, y, z),
         }
     }
 
     pub fn get_at(self, i: usize) -> u32 {
         return match self {
-            BlockContainer.Sub4(s) => s.get_at(i),
-            BlockContainer.Full(c) => c.get_at(i),
+            BlockContainer.Single { value, .. } => value,
+            BlockContainer.Sub4(s) => s.value.get_at(i),
+            BlockContainer.Full(c) => c.value.get_at(i),
         }
     }
 
     @track_caller
     pub fn get_and_set(mut self, x: i32, y: i32, z: i32, state: u32) -> u32 {
         if let BlockContainer.Full(c) = mut self {
-            return c.get_and_set(x, y, z, state)
+            return c.value.get_and_set(x, y, z, state)
         }
         if (x | y | z) < 0 or x >= 16 or y >= 16 or z >= 16 {
             panic("({x}, {y}, {z}) is outside a 16x16x16 block container")
         }
         let i = usize.wrap((y << 8) | (z << 4) | x)
+        if let BlockContainer.Single { value, strategy } = self {
+            if state == value {
+                return value
+            }
+            var pal: [u32; 8] = [0u32; 8]
+            pal[0] = value
+            pal[1] = state
+            var words = List<i64>()
+            words.reserve(64usize)
+            for _ in 0usize..64usize {
+                words.push(0i64)
+            }
+            words[i >> 6] = i64.wrap(1u64 << (i & 63usize))
+            self = BlockContainer.Sub4(Box(Sub4Blocks {
+                palette: pal,
+                len: 2u8,
+                bits: 1u8,
+                words: words,
+                strategy: strategy,
+            }))
+            return value
+        }
         var promote: PalettedContainer? = none
         var result = 0u32
-        if let BlockContainer.Sub4(s) = mut self {
-            let old = s.get_at(i)
+        if let BlockContainer.Sub4(sb) = mut self {
+            let old = sb.value.get_at(i)
             if old == state {
                 return old
             }
-            if let existing = s.find(state) {
-                s.set_index(i, u64(existing))
+            if let existing = sb.value.find(state) {
+                sb.value.set_index(i, u64(existing))
                 return old
             }
-            let cur_len = usize(s.len)
+            let cur_len = usize(sb.value.len)
             if cur_len < 8usize {
-                let cap = 1usize << i32(s.bits)
+                let cap = 1usize << i32(sb.value.bits)
                 if cur_len >= cap {
-                    let nb = s.bits + 1u8
-                    s.widen_to(nb)
+                    let nb = sb.value.bits + 1u8
+                    sb.value.widen_to(nb)
                 }
-                s.palette[cur_len] = state
-                s.len = u8.wrap(cur_len + 1usize)
-                s.set_index(i, u64(cur_len))
+                sb.value.palette[cur_len] = state
+                sb.value.len = u8.wrap(cur_len + 1usize)
+                sb.value.set_index(i, u64(cur_len))
                 return old
             }
-            promote = some(s.to_paletted())
+            promote = some(sb.value.to_paletted())
             result = old
         }
         var full = promote!
         _ = full.get_and_set(x, y, z, state)
-        self = BlockContainer.Full(full)
+        self = BlockContainer.Full(Box(full))
         return result
     }
 
     pub fn counts(self) -> List<(u32, usize)> {
         return match self {
-            BlockContainer.Sub4(s) => s.counts(),
-            BlockContainer.Full(c) => c.counts(),
+            BlockContainer.Single { value, .. } => [(value, ENTRIES)],
+            BlockContainer.Sub4(s) => s.value.counts(),
+            BlockContainer.Full(c) => c.value.counts(),
         }
     }
 
     pub fn map_into(self, table: List<u8>, out: mut List<u8>) {
         match self {
-            BlockContainer.Sub4(s) => s.map_into(table, mut out),
-            BlockContainer.Full(c) => c.map_into(table, mut out),
+            BlockContainer.Single { value, .. } => {
+                let mapped = table[usize(value)]
+                out.reserve(ENTRIES)
+                for _ in 0usize..ENTRIES {
+                    out.push(mapped)
+                }
+            },
+            BlockContainer.Sub4(s) => s.value.map_into(table, mut out),
+            BlockContainer.Full(c) => c.value.map_into(table, mut out),
         }
     }
 
     pub fn values_into(self, out: mut List<u32>) {
         match self {
-            BlockContainer.Sub4(s) => s.values_into(mut out),
-            BlockContainer.Full(c) => c.values_into(mut out),
+            BlockContainer.Single { value, .. } => {
+                out.reserve(ENTRIES)
+                for _ in 0usize..ENTRIES {
+                    out.push(value)
+                }
+            },
+            BlockContainer.Sub4(s) => s.value.values_into(mut out),
+            BlockContainer.Full(c) => c.value.values_into(mut out),
         }
     }
 
     pub fn to_paletted(self) -> PalettedContainer {
         return match self {
-            BlockContainer.Sub4(s) => s.to_paletted(),
-            BlockContainer.Full(c) => c.copy(),
+            BlockContainer.Single { value, strategy } => PalettedContainer.new(value, strategy),
+            BlockContainer.Sub4(s) => s.value.to_paletted(),
+            BlockContainer.Full(c) => c.value.copy(),
         }
     }
 
     pub fn write(self, out: mut List<u8>) {
         match self {
-            BlockContainer.Sub4(s) => s.write_wire(mut out),
-            BlockContainer.Full(c) => c.write(mut out),
+            BlockContainer.Single { value, .. } => {
+                out.push(0u8)
+                write_varint(mut out, value)
+            },
+            BlockContainer.Sub4(s) => s.value.write_wire(mut out),
+            BlockContainer.Full(c) => c.value.write(mut out),
         }
     }
 
     pub fn write_aligned(self, out: mut List<u8>) {
         match self {
-            BlockContainer.Sub4(s) => s.write_wire(mut out),
-            BlockContainer.Full(c) => c.write_aligned(mut out),
+            BlockContainer.Single { value, .. } => {
+                out.push(0u8)
+                write_varint(mut out, value)
+            },
+            BlockContainer.Sub4(s) => s.value.write_wire(mut out),
+            BlockContainer.Full(c) => c.value.write_aligned(mut out),
         }
     }
 
     pub fn same_as(self, other: BlockContainer) -> bool {
         return match self {
+            BlockContainer.Single { value, strategy } => match other {
+                BlockContainer.Single { value: ov, .. } => value == ov,
+                BlockContainer.Full(b) => PalettedContainer.new(value, strategy) == b.value,
+                BlockContainer.Sub4(b) => PalettedContainer.new(value, strategy) == b.value.to_paletted(),
+            },
             BlockContainer.Full(a) => match other {
-                BlockContainer.Full(b) => a == b,
-                BlockContainer.Sub4(b) => a == b.to_paletted(),
+                BlockContainer.Single { value: ov, strategy: os } => a.value == PalettedContainer.new(ov, os),
+                BlockContainer.Full(b) => a.value == b.value,
+                BlockContainer.Sub4(b) => a.value == b.value.to_paletted(),
             },
             BlockContainer.Sub4(a) => match other {
+                BlockContainer.Single { value: ov, strategy: os } => a.value.to_paletted() == PalettedContainer.new(ov, os),
                 BlockContainer.Sub4(b) => {
-                    if a.bits == b.bits and a.len == b.len and a.words == b.words {
+                    if a.value.bits == b.value.bits and a.value.len == b.value.len and a.value.words == b.value.words {
                         var same_pal = true
-                        for j in 0usize..usize(a.len) {
-                            if a.palette[j] != b.palette[j] {
+                        for j in 0usize..usize(a.value.len) {
+                            if a.value.palette[j] != b.value.palette[j] {
                                 same_pal = false
                                 break
                             }
@@ -510,9 +577,9 @@ impl BlockContainer {
                             return true
                         }
                     }
-                    a.to_paletted() == b.to_paletted()
+                    a.value.to_paletted() == b.value.to_paletted()
                 },
-                BlockContainer.Full(b) => a.to_paletted() == b,
+                BlockContainer.Full(b) => a.value.to_paletted() == b.value,
             },
         }
     }

@@ -1,0 +1,207 @@
+---
+title: 世界生成
+description: calcite_v1 世界生成组中的函数。
+---
+
+# 世界生成
+
+由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
+
+世界生成上下文中，区块当前阶段的区段、高度图、实体和方块实体。
+
+## worldgen_stage
+
+本次世界生成调用处理的区块和阶段。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 102 | 1.0 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_stage(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： [`layout:StageInfo`](types.md#stageinfo). 阶段。
+
+## worldgen_seed
+
+当前区块阶段的种子，取自世界种子、插件 ID、区块和阶段。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 103 | 1.0 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_seed(uint64_t ctx, uint64_t* out);
+```
+
+结果： `u64`. 种子。
+
+## worldgen_section_read
+
+生成中区块的一个区段。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 104 | 1.0 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_section_read(uint64_t ctx, int32_t section_y, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `section_y` | `i32` | 区段的 Y 索引。 |
+
+结果： [`layout:ChunkSection`](types.md#chunksection). 前序阶段处理后的区段。
+
+## worldgen_section_write
+
+替换生成中区块的一个区段。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 105 | 1.0 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_section_write(uint64_t ctx, int32_t section_y, const uint8_t* section_ptr, size_t section_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `section_y` | `i32` | 区段的 Y 索引。 |
+| `section` | [`layout:ChunkSection`](types.md#chunksection) | 新内容。 |
+
+成功时返回 0。
+
+## worldgen_heightmap_write
+
+替换区块的一种高度图，供已知各高度的生成器使用。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 106 | 1.0 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_heightmap_write(uint64_t ctx, uint32_t heightmap, const uint8_t* heights_ptr, size_t heights_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | 高度图。 |
+| `heights` | `bytes` | 256 个小端序 `i32` 高度值，索引为 `z * 16 + x`。 |
+
+成功时返回 0。
+
+## worldgen_add_entity
+
+向生成中的区块添加实体。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 107 | 1.0 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `kind` | [`handle:registry_entry`](README.md#handles) | 实体类型。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 区块内的位置。 |
+| `nbt` | `bytes` | 实体的额外 NBT，也可为空。 |
+
+成功时返回 0。
+
+## worldgen_add_block_entity
+
+向生成中的区块添加方块实体。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 108 | 1.0 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_add_block_entity(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 区块内的位置。 |
+| `nbt` | `bytes` | 方块实体的 NBT。 |
+
+成功时返回 0。
+
+## worldgen_density
+
+对指定方块采样原版或数据包的密度函数，供基于原版噪声的生成器使用。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 109 | 1.0 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_density(uint64_t ctx, uint64_t function, int32_t x, int32_t y, int32_t z, double* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `function` | [`handle:registry_entry`](README.md#handles) | 密度函数。 |
+| `x` | `i32` | 方块的 X 坐标。 |
+| `y` | `i32` | 方块的 Y 坐标。 |
+| `z` | `i32` | 方块的 Z 坐标。 |
+
+结果： `f64`. 密度值。
+
+## worldgen_sections_read
+
+一次调用读取当前区块阶段的所有区段，包括该阶段待提交的写入。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 162 | 1.0 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_sections_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 连续的小端序 `ChunkSection` 记录，从世界的最低区段到最高区段。
+
+## worldgen_sections_write
+
+一次调用暂存所有区段的替换内容。若有无效记录，则所有待提交的写入保持不变。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 163 | 1.0 | worldgen | 无 | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_sections_write(uint64_t ctx, const uint8_t* sections_ptr, size_t sections_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `sections` | `bytes` | 恰好 `height / 16` 条连续的小端序 `ChunkSection` 记录，最低区段在前。 |
+
+成功时返回 0。
+
+## worldgen_claim
+
+包装或替换指定维度中的选定区块生成阶段。出生点和结构查找只能替换；包含任一操作的包装掩码会返回 `bad_argument`。若要跨维度声明整个生成器，请使用同一掩码，并将目标留空或设为 `*`。旧版世界生成声明只覆盖地形。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 168 | 1.0 | global, 仅加载阶段 | `providers` | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint32_t stages, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `target` | `str` | 维度标识符；留空或使用 `*` 表示所有维度。 |
+| `mode` | [`enum:ProviderMode`](types.md#providermode) | 包装或替换。 |
+| `priority` | `i32` | 优先级越高，包装越早执行，且在多个替换中胜出。 |
+| `stages` | `u32` | 每个 `WorldgenStage` 对应一位，第 7 位表示出生点，第 8 位表示结构查找。第 4 位不代表单独的阶段。零值和未知位无效。同一插件对同一目标中已声明的阶段或操作再次声明时会发生冲突。 |
+
+结果： [`handle:provider`](README.md#handles). 声明句柄。
