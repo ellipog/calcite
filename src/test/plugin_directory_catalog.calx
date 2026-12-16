@@ -11,7 +11,7 @@ import plugin.directory_handover.{Owner}
 import plugin.directory_index.{Directory, Seen, verify_text}
 import plugin.directory_review.{Decision, Review}
 import plugin.directory_sign.{INDEX_LIFETIME_MAX}
-import plugin.directory_store.{CiSource, DirectoryStore, INDEX_ISSUED_AHEAD_MAX, ReleasePin, Staged, StoreError, trend_score, unix_day}
+import plugin.directory_store.{CiSource, DAY_COUNT_MAX, DirectoryStore, INDEX_ISSUED_AHEAD_MAX, ReleasePin, Source, Staged, StoreError, trend_score, unix_day}
 import server.i18n.{Locale}
 import std.fs.{is_file, make_dir_all, remove_dir_all, temp_dir}
 import std.json.{Json}
@@ -438,6 +438,7 @@ pub fn main() {
     issue_times()
     stronger_badges()
     pages_and_downloads()
+    visits()
     trends()
     takedowns()
     println("ok")
@@ -476,6 +477,46 @@ fn pages_and_downloads() {
     check(later[0].downloads == 4 and later[0].trend == 0, "none in the last two weeks: {later[0].trend}")
     let rows = Database.open("{dir}/store/catalog.sqlite")!
     check(rows.query_one("SELECT count(*), sum(count) FROM downloads")!! == [Value.Int(3), Value.Int(4)].to_list(), "one row per release and day")
+    rows.close()!
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+// A listed plugin ID's page views count by source and day, and its saves by day, up to a day's
+// cap, with nothing about who sent them, and only its owner reads them, with its downloads.
+fn visits() {
+    let dir = temp_dir()!
+    let keys = "{dir}/keys"
+    make_dir_all(keys.copy())!
+    let list = key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + MONTH)])
+    let signer = loaded(keys.copy(), 7, "online-1", list.copy(), NOW)
+    let store = DirectoryStore.open("{dir}/store")!
+    let first = staged(store, upload("sample", "1.0.0", "one"), alice())
+    check(approve(store, first) and store.publish(first.sha256.copy(), signer, NOW)!, "publish")
+    _ = staged(store, upload("waiting", "1.0.0", "two"), alice())
+    let day: i64 = 86400
+    check(store.count_view(String("sample"), Source.Search, NOW)! and store.count_view(String("sample"), Source.Search, NOW + 1)!, "two views from search")
+    check(store.count_view(String("sample"), Source.Direct, NOW - day)!, "a view from a link the day before")
+    check(store.count_save(String("sample"), NOW)!, "a save")
+    check(not store.count_view(String("waiting"), Source.Browse, NOW)! and not store.count_save(String("waiting"), NOW)!, "nothing counts for an ID that isn't listed")
+    check(not store.count_view(String("missing"), Source.Featured, NOW)!, "or one that isn't there")
+    let release = store.download(first.sha256.copy())!!.release
+    store.count_download(release.copy(), NOW)!
+
+    let today = unix_day(NOW)
+    let mine = store.activity_of(alice(), today - 1, today)!
+    check(mine.len() == 2, "two days: {mine.len()}")
+    check(mine[0].id == "sample" and mine[0].day == today - 1 and mine[0].direct == 1 and mine[0].search == 0 and mine[0].saves == 0 and mine[0].downloads == 0, "the day before")
+    check(mine[1].day == today and mine[1].search == 2 and mine[1].browse == 0 and mine[1].featured == 0 and mine[1].direct == 0 and mine[1].saves == 1 and mine[1].downloads == 1, "today")
+    check(store.activity_of(alice(), today, today)!.len() == 1, "only the days asked for")
+    check(store.activity_of(bob(), today - 1, today)!.is_empty(), "nothing for another publisher")
+
+    let rows = Database.open("{dir}/store/catalog.sqlite")!
+    _ = rows.execute("UPDATE saves SET count=?1", [Value.Int(DAY_COUNT_MAX - 1)])!
+    check(store.count_save(String("sample"), NOW)! and store.count_save(String("sample"), NOW)!, "saves past the cap still answer")
+    check(rows.query_one("SELECT count FROM saves WHERE day=?1", [Value.Int(today)])!![0].as_int() == some(DAY_COUNT_MAX), "but stop at the day's cap")
+    let columns = rows.query("SELECT name FROM pragma_table_info('visits') UNION ALL SELECT name FROM pragma_table_info('saves')")!
+    check(columns.len() == 7, "only the ID, day, source and count are kept: {columns.len()}")
     rows.close()!
     store.close()!
     remove_dir_all(dir)!

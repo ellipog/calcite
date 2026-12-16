@@ -41,9 +41,13 @@ import std.sqlite.{Database, SqliteError, Value}
 /// and the featured shelves (CAL-1955, CAL-2044), format 5 creator projects (CAL-1956), and format
 /// 6 each review's listing page and the download counts (CAL-2253), format 7 when each creator
 /// project last changed and the publisher profiles (CAL-2248), and format 8 why each release was
-/// withdrawn (CAL-2284). A format 2 to 7 catalog is brought to it, a format at a time, when the
-/// store opens it.
-pub const CATALOG_FORMAT: i64 = 8
+/// withdrawn (CAL-2284), and format 9 the page views and saves (CAL-2310). A format 2 to 8
+/// catalog is brought to it, a format at a time, when the store opens it.
+pub const CATALOG_FORMAT: i64 = 9
+
+/// The most one plugin ID's page views from one source, or its saves, count on one Unix day:
+/// past it, the day's count stays put.
+pub const DAY_COUNT_MAX: i64 = 100000
 
 /// The days of downloads a listing's trend is scored from.
 pub const TREND_DAYS: i64 = 14
@@ -162,6 +166,50 @@ pub struct CiSource {
     pub replay_until: i64
 }
 
+/// Where a reader opened a plugin ID's store page from (CAL-2310).
+pub enum Source {
+    Search
+    Browse
+    Featured
+    Direct
+}
+
+impl Source {
+    /// Its name, as the catalog and the API give it.
+    pub fn name(self) -> str {
+        return match self {
+            Source.Search => "search",
+            Source.Browse => "browse",
+            Source.Featured => "featured",
+            Source.Direct => "direct",
+        }
+    }
+}
+
+/// The source with this name, or none.
+pub fn source_named(name: String) -> Source? {
+    return match name {
+        "search" => some(Source.Search),
+        "browse" => some(Source.Browse),
+        "featured" => some(Source.Featured),
+        "direct" => some(Source.Direct),
+        _ => none,
+    }
+}
+
+/// One plugin ID's counts on one Unix day, as `activity_of` gives them: its page's views by
+/// source, its saves, and its downloads of every release.
+pub struct DayCounts {
+    pub id: String
+    pub day: i64
+    pub search: i64
+    pub browse: i64
+    pub featured: i64
+    pub direct: i64
+    pub saves: i64
+    pub downloads: i64
+}
+
 /// A plugin ID's newest release in the directory: its signed entry, the ID's owner, who the
 /// entry doesn't name, and its place in publication order.
 pub struct Listed {
@@ -270,7 +318,7 @@ fn prepare(db: Database) ! StoreError {
     if format == CATALOG_FORMAT {
         return
     }
-    if format >= 2 and format <= 7 {
+    if format >= 2 and format <= 8 {
         // A format at a time, each in one transaction, so a catalog is always one format: one
         // stopped between two is brought the rest of the way when it next opens.
         if format == 2 {
@@ -288,7 +336,10 @@ fn prepare(db: Database) ! StoreError {
         if format < 7 {
             try add_studio(db)
         }
-        try add_withdrawals(db)
+        if format < 8 {
+            try add_withdrawals(db)
+        }
+        try add_visits(db)
         return
     }
     if format != 0 {
@@ -394,6 +445,7 @@ fn prepare(db: Database) ! StoreError {
     try add_listing_pages(db)
     try add_studio(db)
     try add_withdrawals(db)
+    try add_visits(db)
 }
 
 // Format 5 to 6 (CAL-2253): `page`, what the directory serves beside the entry, as `page_json`
@@ -461,6 +513,30 @@ fn add_withdrawals(db: Database) ! StoreError {
         ALTER TABLE reviews ADD COLUMN revoked_reason TEXT CHECK(revoked_reason IS NULL OR revoked_at IS NOT NULL);
         ALTER TABLE reviews ADD COLUMN taken_down INTEGER NOT NULL DEFAULT 0 CHECK(taken_down = 0 OR (taken_down = 1 AND revoked_at IS NOT NULL));
         PRAGMA user_version = 8;
+        COMMIT;
+        "#)
+}
+
+// Format 8 to 9 (CAL-2310): visits, how many times each plugin ID's store page was opened on
+// each Unix day, by where the reader came from, and saves, how many times it was saved, with
+// nothing about who did either.
+fn add_visits(db: Database) ! StoreError {
+    try db.execute_script(#"
+        BEGIN;
+        CREATE TABLE visits (
+            id TEXT NOT NULL,
+            day INTEGER NOT NULL,
+            source TEXT NOT NULL CHECK(source IN ('search','browse','featured','direct')),
+            count INTEGER NOT NULL CHECK(count >= 1),
+            PRIMARY KEY(id,day,source)
+        );
+        CREATE TABLE saves (
+            id TEXT NOT NULL,
+            day INTEGER NOT NULL,
+            count INTEGER NOT NULL CHECK(count >= 1),
+            PRIMARY KEY(id,day)
+        );
+        PRAGMA user_version = 9;
         COMMIT;
         "#)
 }
@@ -1874,6 +1950,68 @@ impl DirectoryStore {
     pub fn count_download(self, release: Review, now: i64) ! StoreError {
         _ = try self.db.execute("INSERT INTO downloads(id,release,day,count) VALUES(?,?,?,1) ON CONFLICT(id,release,day) DO UPDATE SET count=count+1",
             [Value.Text(release.id.copy()), Value.Text(release.version.copy()), Value.Int(unix_day(now))])
+    }
+
+    /// Counts one view of the plugin ID's page, from `source`, at `now`, on that Unix day, or
+    /// is false when none of its releases is listed. A day's count stops at `DAY_COUNT_MAX`.
+    pub fn count_view(self, id: String, source: Source, now: i64) -> bool ! StoreError {
+        if not try self.is_listed(id.copy()) {
+            return false
+        }
+        _ = try self.db.execute("INSERT INTO visits(id,day,source,count) VALUES(?1,?2,?3,1) ON CONFLICT(id,day,source) DO UPDATE SET count=min(count+1,?4)",
+            [Value.Text(id.copy()), Value.Int(unix_day(now)), Value.Text(String(source.name())), Value.Int(DAY_COUNT_MAX)])
+        return true
+    }
+
+    /// Counts one save of the plugin ID, as `count_view` counts a view.
+    pub fn count_save(self, id: String, now: i64) -> bool ! StoreError {
+        if not try self.is_listed(id.copy()) {
+            return false
+        }
+        _ = try self.db.execute("INSERT INTO saves(id,day,count) VALUES(?1,?2,1) ON CONFLICT(id,day) DO UPDATE SET count=min(count+1,?3)",
+            [Value.Text(id.copy()), Value.Int(unix_day(now)), Value.Int(DAY_COUNT_MAX)])
+        return true
+    }
+
+    // Whether the plugin ID has a published release that isn't revoked.
+    fn is_listed(self, id: String) -> bool ! StoreError {
+        let row = try self.db.query_one("SELECT count(*) FROM reviews WHERE id=? AND published=1 AND revoked_at IS NULL", [Value.Text(id.copy())]) else fail StoreError.InvalidRecord
+        let n = row[0].as_int() else fail StoreError.InvalidRecord
+        return n > 0
+    }
+
+    /// The views, saves and downloads of each plugin ID `asker` owns, on each Unix day from
+    /// `first` to `last`, by ID and then day, leaving out the days with none.
+    pub fn activity_of(self, asker: Owner, first: i64, last: i64) -> List<DayCounts> ! StoreError {
+        let rows = try self.db.query(#"
+            SELECT id,day,
+                sum(CASE WHEN kind='search' THEN n ELSE 0 END),
+                sum(CASE WHEN kind='browse' THEN n ELSE 0 END),
+                sum(CASE WHEN kind='featured' THEN n ELSE 0 END),
+                sum(CASE WHEN kind='direct' THEN n ELSE 0 END),
+                sum(CASE WHEN kind='save' THEN n ELSE 0 END),
+                sum(CASE WHEN kind='download' THEN n ELSE 0 END)
+            FROM (
+                SELECT id,day,source AS kind,count AS n FROM visits
+                UNION ALL SELECT id,day,'save',count FROM saves
+                UNION ALL SELECT id,day,'download',count FROM downloads
+            )
+            WHERE day >= ?3 AND day <= ?4 AND id IN (SELECT id FROM owners WHERE provider=?1 AND account=?2)
+            GROUP BY id,day ORDER BY id,day
+            "#, [Value.Text(asker.provider.copy()), Value.Text(asker.account.copy()), Value.Int(first), Value.Int(last)])
+        var out: List<DayCounts> = []
+        for row in rows {
+            let id = row[0].as_text() else fail StoreError.InvalidRecord
+            let day = row[1].as_int() else fail StoreError.InvalidRecord
+            let search = row[2].as_int() else fail StoreError.InvalidRecord
+            let browse = row[3].as_int() else fail StoreError.InvalidRecord
+            let featured = row[4].as_int() else fail StoreError.InvalidRecord
+            let direct = row[5].as_int() else fail StoreError.InvalidRecord
+            let saves = row[6].as_int() else fail StoreError.InvalidRecord
+            let downloads = row[7].as_int() else fail StoreError.InvalidRecord
+            out.push(DayCounts { id: id, day: day, search: search, browse: browse, featured: featured, direct: direct, saves: saves, downloads: downloads })
+        }
+        return out
     }
 
     /// `listed` with each one's downloads: its plugin ID's, of every release, and its trend at

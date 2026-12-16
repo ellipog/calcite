@@ -138,6 +138,21 @@
 /// `PROJECT` is the draft's fields with its `id`, its `revision`, and `updated`, when it last
 /// changed. `PROFILE` is `{"name", "bio", "website", "discord", "x"}`, each text.
 ///
+/// The store's pages count each listing's page views and saves (CAL-2310), by plugin ID and
+/// Unix day only: nothing about the reader, their session, address or referrer is kept. A count
+/// needs a same-site request and answers `{"counted": true}`, or `not_found` (404) when none of
+/// the ID's releases is listed, `bad_request` (400), or `cross_site` (403). A day's count stops
+/// at `DAY_COUNT_MAX`.
+///
+/// - `POST /api/v1/listings/<id>/view`: `{"source"}`, where the reader opened it from: `search`,
+///   `browse`, `featured` or `direct`.
+/// - `POST /api/v1/listings/<id>/save`.
+/// - `GET /api/v1/activity?days=<n>`: `{"activity": [DAY, ...]}`, for the signed-in publisher,
+///   each plugin ID they own on each of the last `n` Unix days that had any, by ID and then day,
+///   `n` from 1 to `ACTIVITY_DAYS_MAX`, and that when not given. `DAY` is `{"id", "day",
+///   "views": {"search", "browse", "featured", "direct"}, "saves", "downloads"}`, `day` being the
+///   Unix day.
+///
 /// `GET /api/v1/ids/<id>/handovers` gives `{"id", "handovers": [{"record", "key_list"}, ...]}`:
 /// each signed hand-over record of the ID by sequence, with the key list that named the key it's
 /// signed with, or null for a record kept without one, which is never trusted. A client checks
@@ -151,7 +166,7 @@ import directory.media.{MediaKind}
 import plugin.directory_handover.{ForcedReason, Owner, forced_reason}
 import plugin.directory_review.{Decision, Review}
 import directory.webhooks.{EventKind}
-import plugin.directory_store.{HandoverRecord, Listed, MediaRow, ReviewDetails, route_name}
+import plugin.directory_store.{DayCounts, HandoverRecord, Listed, MediaRow, ReviewDetails, Source, route_name, source_named}
 import plugin.directory_listing.{characters, link_problem, long_text, text_problem}
 import plugin.escape.{hidden}
 import plugin.manifest.{id_problem}
@@ -186,6 +201,9 @@ pub enum Route {
     /// `GET /api/v1/listings`, `GET /api/v1/listings/<id>`.
     Listings
     Listing(String)
+    /// `POST /api/v1/listings/<id>/view` and `POST /api/v1/listings/<id>/save` (CAL-2310).
+    CountView(String)
+    CountSave(String)
     /// `GET /api/v1/session`: who is signed in, and the form token.
     Session
     CreatorKeys
@@ -201,6 +219,8 @@ pub enum Route {
     Upload
     UploadState(String)
     Uploads
+    /// `GET /api/v1/activity`, the signed-in publisher's (CAL-2310).
+    Activity
     /// `GET /api/v1/projects`, `PUT` and `DELETE /api/v1/projects/<id>`; `GET` and `PUT
     /// /api/v1/profile` (CAL-2248).
     Projects
@@ -382,6 +402,7 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
         return match p0.copy() {
             "listings" => some((Route.Listings, "GET")),
             "featured" => some((Route.Featured, "GET")),
+            "activity" => some((Route.Activity, "GET")),
             "session" => some((Route.Session, "GET")),
             "creator-keys" => some((if method == "POST" { Route.IssueCreatorKey } else { Route.CreatorKeys }, "GET, POST")),
             "sign-in" => some((Route.SignIn, "GET")),
@@ -398,6 +419,13 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
     }
     if n == 2 and p0 == "listings" and id_problem(p1.copy()) == none {
         return some((Route.Listing(p1), "GET"))
+    }
+    if n == 3 and p0 == "listings" and id_problem(p1.copy()) == none {
+        return match parts[2].copy() {
+            "view" => some((Route.CountView(p1), "POST")),
+            "save" => some((Route.CountSave(p1), "POST")),
+            _ => none,
+        }
     }
     if n == 2 and p0 == "uploads" and canonical_digest(p1.copy()) {
         return some((Route.UploadState(p1), "GET"))
@@ -839,6 +867,60 @@ fn paged(query: String, key: PageKey, standard: usize, max: usize) -> Page? {
 fn media_after(key: String) -> bool {
     let slash = key.find("/") else return false
     return canonical_digest(key[..slash].copy()) and id_problem(key[slash + 1..].copy()) == none
+}
+
+/// The most days `GET /api/v1/activity` gives: two of the performance page's longest period, to
+/// compare it with the one before.
+pub const ACTIVITY_DAYS_MAX: i64 = 56
+
+/// The days of activity `query` asks for, `?days=<n>`, or `ACTIVITY_DAYS_MAX` when it doesn't
+/// say. None when it asks for anything else.
+pub fn activity_days(query: String) -> i64? {
+    var days = ACTIVITY_DAYS_MAX
+    var seen = false
+    for (k, v) in form_decode(query) {
+        if k != "days" or seen {
+            return none
+        }
+        seen = true
+        let n = i64.parse(v.copy()) else return none
+        if n < 1 or n > ACTIVITY_DAYS_MAX {
+            return none
+        }
+        days = n
+    }
+    return some(days)
+}
+
+/// Where a counted view came from, as `POST /api/v1/listings/<id>/view` sends it: `{"source"}`
+/// and nothing else. None for any other body.
+pub fn view_source(doc: Json) -> Source? {
+    let Json.Object(members) = doc else return none
+    if members.len() != 1 {
+        return none
+    }
+    let Json.Str(name) = doc.get(String("source")) ?? Json.Null else return none
+    return source_named(name)
+}
+
+/// `GET /api/v1/activity`'s list, each day as its `DAY`.
+pub fn activity_json(days: List<DayCounts>) -> Json {
+    var out: List<Json> = []
+    for d in days {
+        var views = LinkedMap<String, Json>()
+        views.insert(String("search"), Json.Int(d.search))
+        views.insert(String("browse"), Json.Int(d.browse))
+        views.insert(String("featured"), Json.Int(d.featured))
+        views.insert(String("direct"), Json.Int(d.direct))
+        var m = LinkedMap<String, Json>()
+        m.insert(String("id"), Json.Str(d.id.copy()))
+        m.insert(String("day"), Json.Int(d.day))
+        m.insert(String("views"), Json.Object(views))
+        m.insert(String("saves"), Json.Int(d.saves))
+        m.insert(String("downloads"), Json.Int(d.downloads))
+        out.push(Json.Object(m))
+    }
+    return Json.Array(out)
 }
 
 /// `{"<name>": value}`.

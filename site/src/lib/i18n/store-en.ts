@@ -2,6 +2,7 @@
 
 import type { EventType } from '@/lib/store/admin';
 import type { Metric } from '@/lib/store/analytics';
+import type { Source } from '@/lib/store/visits';
 import type { DraftField, ProfileField, ProjectStatus } from '@/lib/store/studio';
 import type { Badge, Capability, Target } from '@/lib/store/directory';
 
@@ -268,12 +269,13 @@ export interface StudioDict {
 		export: string;
 		metric: string;
 		metrics: Record<Metric, string>;
-		notCounted: string;
+		points: string;
+		traffic: string;
+		sources: Record<Source, string>;
 		change: string;
 		chart: string;
 		thisPeriod: string;
 		lastPeriod: string;
-		downloadsLater: string;
 		events: string;
 		noEvents: string;
 		date: string;
@@ -632,13 +634,14 @@ export const STORE_EN: StoreDict = {
 			compare: 'Compare with the period before',
 			export: 'Export CSV',
 			metric: 'Metric',
-			metrics: { downloads: 'Downloads', uploads: 'Uploads', approvals: 'Approvals', releases: 'Releases published' },
-			notCounted: 'Not counted',
+			metrics: { downloads: 'Downloads', views: 'Page views', saves: 'Saves', conversion: 'Conversion', uploads: 'Uploads', approvals: 'Approvals', releases: 'Releases published' },
+			points: '{n} pp',
+			traffic: 'Traffic sources',
+			sources: { search: 'Search', browse: 'Browse', featured: 'Featured', direct: 'Direct links' },
 			change: '{n}%',
 			chart: '{metric}, last {n} days',
 			thisPeriod: 'This period',
 			lastPeriod: 'Period before',
-			downloadsLater: 'The directory does not count downloads yet.',
 			events: 'Published releases',
 			noEvents: 'None in this period',
 			date: 'Date',

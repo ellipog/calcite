@@ -8,13 +8,15 @@ import { Banner } from './art';
 import { useStore } from './context';
 import { Icon } from './icons';
 import { SaveButton, StatusText, Tags } from './parts';
+import { cameFrom, type Source } from '@/lib/store/visits';
 
-export function Card({ project, saved, onSave, onTag }: { project: Project; saved: boolean; onSave: () => void; onTag: (tag: string) => void }) {
+/** A project in a list, with `source` where opening it counts its page view from. */
+export function Card({ project, saved, onSave, onTag, source }: { project: Project; saved: boolean; onSave: () => void; onTag: (tag: string) => void; source?: Source }) {
 	const { d, intl, href, asOf } = useStore();
 	const latest = project.releases[0];
 	return (
 		<div className="product">
-			<Link href={href(projectPath(project.tab, project.id))} className="item">
+			<Link href={href(projectPath(project.tab, project.id))} className="item" onNavigate={source ? () => cameFrom(source) : undefined}>
 				<Banner listing={project.listing} />
 				<div className="product-title">
 					<h2 title={project.name}>{project.name}</h2>
