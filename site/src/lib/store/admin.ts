@@ -8,6 +8,7 @@ import type { Entry } from './directory';
 import type { Shelf } from './listing';
 
 export type Account = { provider: 'github'; account_id: string };
+export type Named = Account & { login?: string };
 
 export interface Session {
 	account: Account;
@@ -44,16 +45,16 @@ export interface ReleaseDetails {
 	/** The draft index entry, unsigned until approval. */
 	entry: Omit<Entry, 'signature'>;
 	notes: string[];
-	publisher: Account;
+	publisher: Named;
 	staged_at: number;
-	decided_by: Account | null;
+	decided_by: Named | null;
 	decided_at: number | null;
 	feedback: string | null;
 	official: boolean;
 	published_at: number | null;
 	/** When it was withdrawn, by a revoke or a takedown, by whom, and why. */
 	revoked_at: number | null;
-	revoked_by: (Account & { login?: string }) | null;
+	revoked_by: Named | null;
 	revoked_reason: string | null;
 	/** Whether it was taken down, which also deleted its bundle. */
 	taken_down: boolean;
