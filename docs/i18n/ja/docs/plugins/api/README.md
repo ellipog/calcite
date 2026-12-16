@@ -33,7 +33,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | ページ | 内容 |
 | --- | --- |
 | [Core](core.md) | The ABI version, features, capabilities, errors, logging, and the input and output of the current invocation. |
-| [Server, time and randomness](server.md) | Game time, the tick's wall clock, the player directory, broadcasts and the plugin's own deterministic random streams (D44). |
+| [サーバー、時刻、乱数](server.md) | ゲーム内時間、ティックの実時刻、プレイヤーディレクトリ、ブロードキャスト、プラグイン固有の決定的乱数ストリーム (D44)。 |
 | [名前空間付き ID](id.md) | ロード時に名前空間付き ID を実行時ハンドルに解決します。プラグインのバイナリにバニラの数値 ID を埋め込まないため、Minecraft を更新しても再コンパイルは不要です。 |
 | [テキスト](text.md) | テキストコンポーネントは、プロトコルと同じ NBT 形式で ABI を通じて受け渡しされます。 |
 | [Players](player.md) | Players by handle: names, locations, messages, teleports, game modes and connections. |

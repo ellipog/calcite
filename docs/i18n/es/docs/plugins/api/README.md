@@ -33,7 +33,7 @@ La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la 
 | Página | Contenido |
 | --- | --- |
 | [Core](core.md) | The ABI version, features, capabilities, errors, logging, and the input and output of the current invocation. |
-| [Server, time and randomness](server.md) | Game time, the tick's wall clock, the player directory, broadcasts and the plugin's own deterministic random streams (D44). |
+| [Servidor, tiempo y números aleatorios](server.md) | Tiempo de juego, hora real del tick, directorio de jugadores, mensajes generales y flujos aleatorios deterministas del plugin (D44). |
 | [ID con espacio de nombres](id.md) | Los ID con espacio de nombres se resuelven a identificadores de ejecución durante la carga. Así, los plugins compilados no incorporan los ID numéricos de vanilla y siguen funcionando tras actualizar Minecraft sin recompilarlos. |
 | [Texto](text.md) | Los componentes de texto cruzan la ABI en NBT, el mismo formato que utiliza el protocolo. |
 | [Players](player.md) | Players by handle: names, locations, messages, teleports, game modes and connections. |
