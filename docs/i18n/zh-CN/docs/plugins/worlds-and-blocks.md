@@ -41,10 +41,10 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `world_top_y(world, x, z, heightmap)` | 按原版的某个高度图（`HEIGHTMAP_WORLD_SURFACE` 等），某一列中最高方块上方的 Y。读取的方块与 `block_get` 相同。 | 对 `HEIGHTMAP_WORLD_SURFACE_WG` 和 `HEIGHTMAP_OCEAN_FLOOR_WG` 返回 `bad_argument`，只有正在生成的区块才保留这两种高度图。其他世界或调用区域之外的列返回 `out_of_region`。该列的区块未完全加载时返回 `not_found`。未加载的世界返回 `stale_handle`。在权限提供者的调用中返回 `wrong_phase`。 |
 | `world_play_sound(world, sound, at, volume, pitch)` | 向范围内的玩家播放一个声音事件。音量和音调为 1 表示正常。 | |
 | `world_particles(world, particle, at, spread, count, speed)` | 向范围内的玩家显示粒子，与 `/particle` 相同。 | |
-| `world_create(name, settings)` | 在插件的命名空间中创建或加载一个世界，从下一个游戏刻起可用。`settings` 是一个 NBT 复合标签：`dimension_type`、`generator`、`storage` 和 `seed`。仅限全局实例。需要 `dynamic_worlds` 功能和能力。 | `unsupported`。 |
-| `world_unload(world, save)` | 卸载插件创建的世界，先将其中的玩家移到主世界的出生点。需要 `dynamic_worlds`。 | `unsupported`。 |
+| `world_create(name, settings)` | 在插件的命名空间中创建或加载一个世界，从下一个游戏刻起可用。`settings` 是一个 NBT 复合标签：`dimension_type`、`generator`、`storage` 和 `seed`。仅限全局实例。需要 `dynamic_worlds` 功能和能力。 用 `world_name` 查询返回的句柄：结果为 `pending`、已就绪的世界名称或 `io_error`。 | 同名世界已加载或正在等待打开时返回 `conflict`。 |
+| `world_unload(world, save)` | 卸载插件创建的世界。如果世界内有任何玩家，则拒绝卸载，不会移动玩家。请将玩家传送到其他世界后重试。只有在写入持久化之后才报告成功。需要 `dynamic_worlds`。 请将 `save` 设为 `true`，收到 `pending` 后再次调用以查询结果。 | 有玩家或待处理工作时返回 `conflict`。 |
 
-未受信任的插件只有在管理员于 `plugins/capabilities.toml` 中授予时，才能获得 `dynamic_worlds` 能力。受信任的插件在请求时即可获得。无论哪种情况，宿主都尚未提供该功能。
+未受信任的插件只有在管理员于 `plugins/capabilities.toml` 中授予时，才能获得 `dynamic_worlds` 能力。受信任的插件在请求时即可获得。 在支持记录世界打开结果之前，输入记录、回放和救援日志启用时无法调用。
 
 ## 方块 {#blocks}
 
@@ -79,6 +79,6 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 `player_play_sound` 和 `player_particles` 只向指定玩家发送，不在服务端检查距离。两个粒子函数都只接受不需要选项的类型。
 
-宿主尚未实现：`world_create`、`world_unload`、`block_entity_nbt_read`、`block_entity_nbt_merge`、`chunk_section_read`、`chunk_section_write`、`chunk_at`、`chunk_nbt_read`。它们返回 `unsupported`。
+宿主尚未实现：`block_entity_nbt_read`、`block_entity_nbt_merge`、`chunk_section_read`、`chunk_section_write`、`chunk_at`、`chunk_nbt_read`。它们返回 `unsupported`。
 
 参考文档（英文）：[world](../../../../../docs/plugins/api/world.md)、[block](../../../../../docs/plugins/api/block.md)。

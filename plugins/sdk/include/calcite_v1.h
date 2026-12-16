@@ -1271,9 +1271,15 @@ CALCITE_V1_IMPORT("entities_in_box") int32_t calcite_v1_entities_in_box(uint64_t
 CALCITE_V1_IMPORT("world_by_name") int32_t calcite_v1_world_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
 /* A world's dimension ID. (ID 52) */
 CALCITE_V1_IMPORT("world_name") int32_t calcite_v1_world_name(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
-/* Creates or loads a world at run time. It is ready from the next tick. (ID 53) */
+/* Queues a world open at the tick barrier. The returned handle is pending: poll world_name for
+ * pending, the ready world's name, or io_error on a failed open. Until ready, world_by_name does
+ * not find it. (ID 53)
+ */
 CALCITE_V1_IMPORT("world_create") int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
-/* Unloads a world the plugin created, moving its players to the overworld's spawn first. (ID 54) */
+/* Queues unload of a world the plugin created at the tick barrier and returns pending. Poll this
+ * call for the result. Conflict means the world is occupied or busy; the plugin can teleport
+ * players out and retry. No player is moved, and success requires a durable flush. (ID 54)
+ */
 CALCITE_V1_IMPORT("world_unload") int32_t calcite_v1_world_unload(uint64_t ctx, uint64_t world, uint32_t save);
 /* The top of a column by one of vanilla's heightmaps, from the world as it is while the call runs,
  * as `block_get` reads it. A chunk keeps four heightmaps, so `world_surface_wg` and

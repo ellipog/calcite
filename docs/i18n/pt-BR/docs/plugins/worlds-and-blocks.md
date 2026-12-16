@@ -41,10 +41,10 @@ O host busca mundos, lê blocos e heightmaps nas chamadas de região, e define b
 | `world_top_y(world, x, z, heightmap)` | O Y acima do bloco mais alto de uma coluna, por um dos heightmaps do vanilla, `HEIGHTMAP_WORLD_SURFACE` e os outros, a partir dos mesmos blocos que `block_get` lê. | `bad_argument` para `HEIGHTMAP_WORLD_SURFACE_WG` e `HEIGHTMAP_OCEAN_FLOOR_WG`, que só um chunk sendo gerado guarda. `out_of_region` para outro mundo ou uma coluna fora da região que chama. `not_found` onde o chunk da coluna não está totalmente carregado. `stale_handle` para um mundo que não está carregado. `wrong_phase` na chamada de um provedor de permissões. |
 | `world_play_sound(world, sound, at, volume, pitch)` | Toca um evento de som para os jogadores ao alcance. Volume e tom normais são 1. | |
 | `world_particles(world, particle, at, spread, count, speed)` | Mostra partículas aos jogadores ao alcance, como `/particle` faz. | |
-| `world_create(name, settings)` | Cria ou carrega um mundo no namespace do plugin, pronto a partir do próximo tick. `settings` é um compound NBT: `dimension_type`, `generator`, `storage` e `seed`. Só na instância global. Exige o recurso e a capacidade `dynamic_worlds`. | `unsupported`. |
-| `world_unload(world, save)` | Descarrega um mundo que o plugin criou, movendo antes os jogadores dele para o spawn do overworld. Exige `dynamic_worlds`. | `unsupported`. |
+| `world_create(name, settings)` | Cria ou carrega um mundo no namespace do plugin, pronto a partir do próximo tick. `settings` é um compound NBT: `dimension_type`, `generator`, `storage` e `seed`. Só na instância global. Exige o recurso e a capacidade `dynamic_worlds`. Consulte o identificador retornado com `world_name`: `pending`, o nome do mundo pronto ou `io_error`. | `conflict` se o nome já estiver carregado ou pendente. |
+| `world_unload(world, save)` | Descarrega um mundo que o plugin criou. Recusa a operação se houver algum jogador no mundo, sem movê-lo. Teletransporte os jogadores para fora e tente novamente. Só informa sucesso após persistir as gravações de forma durável. Exige `dynamic_worlds`. Passe `true` em `save` e repita a chamada para consultar o resultado após `pending`. | `conflict` se houver jogadores ou trabalho pendente. |
 
-Um plugin não confiável só recebe a capacidade `dynamic_worlds` se o operador a conceder em `plugins/capabilities.toml`. Um plugin confiável a recebe ao pedir. Em qualquer caso, o host ainda não oferece o recurso.
+Um plugin não confiável só recebe a capacidade `dynamic_worlds` se o operador a conceder em `plugins/capabilities.toml`. Um plugin confiável a recebe ao pedir. Até que os resultados de abertura sejam registrados, as chamadas não estão disponíveis durante a gravação, a reprodução ou com o diário de resgate.
 
 ## Blocos {#blocks}
 
@@ -79,6 +79,6 @@ Então nem a chamada nem os handlers depois dela no mesmo passo leem as escritas
 
 `player_play_sound` e `player_particles` enviam só ao jogador escolhido, sem verificar a distância no servidor. As duas funções de partículas só aceitam tipos sem opções.
 
-Ainda não estão no host: `world_create`, `world_unload`, `block_entity_nbt_read`, `block_entity_nbt_merge`, `chunk_section_read`, `chunk_section_write`, `chunk_at`, `chunk_nbt_read`. Elas retornam `unsupported`.
+Ainda não estão no host: `block_entity_nbt_read`, `block_entity_nbt_merge`, `chunk_section_read`, `chunk_section_write`, `chunk_at`, `chunk_nbt_read`. Elas retornam `unsupported`.
 
 Referência (em inglês): [world](../../../../../docs/plugins/api/world.md), [block](../../../../../docs/plugins/api/block.md).

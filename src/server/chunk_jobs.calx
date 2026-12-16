@@ -1924,6 +1924,7 @@ struct IoThread {
     table: BlockStates
     light: LightStates? = none
     storage: RecordStore
+    release_on_close: bool
     report: IoReport?
     asks: Receiver<Ask>
     work: Sender<Work>
@@ -1942,6 +1943,7 @@ struct IoThread {
 pub struct IoState {
     table: BlockStates? = none
     storage: RecordStore
+    release_on_close: bool = false
     report: IoReport?
     work: Sender<Work>
     saves: Sender<Work>
@@ -2032,8 +2034,10 @@ impl Task for IoThread {
     fn run(own self) {
         thread_name("Chunk IO")
         var asks = self.asks
-        var s = IoState { table: some(self.table), light_states: self.light, storage: self.storage, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker, cache_recent: self.cache_recent, min_section: self.min_section, sections: self.sections, sky_light: self.sky_light, empty_chunk: self.empty_chunk, began: unsafe { Instant.now() } }
-        while step_io(mut s, mut asks, true) {}
+        var s = IoState { table: some(self.table), light_states: self.light, storage: self.storage, release_on_close: self.release_on_close, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker, cache_recent: self.cache_recent, min_section: self.min_section, sections: self.sections, sky_light: self.sky_light, empty_chunk: self.empty_chunk, began: unsafe { Instant.now() } }
+        while step_io(mut s, mut asks, true) {
+            if s.release_on_close and s.closed { break }
+        }
     }
 }
 
@@ -3360,10 +3364,11 @@ impl IoState {
         // An instance's last flush failing loses what it was handed; Anvil's writes are the
         // system's once written (CAL-1882).
         var flushed = true
-        if let e = self.storage.drain() {
+        let why = if self.release_on_close { self.storage.close() } else { self.storage.drain() }
+        if let e = why {
             logged.extend(self.storage.untold())
             logged.push(Entry.error("Failed to close the region files: {e}"))
-            flushed = self.storage.is_anvil()
+            flushed = not self.release_on_close and self.storage.is_anvil()
         }
         var lines = List<Entry>()
         on(logged, io_thread(), mut lines)
@@ -7658,6 +7663,7 @@ impl TerrainTurn {
 /// The IO thread and the chunk workers, and the generator's thread if the world generates, and
 /// the queues to and from them, which start with the first thing asked.
 pub struct ChunkJobs {
+    release_on_close: bool = false
     terrain: Shared<TerrainHook>? = none
     wave: TerrainWave? = none
     turn: TerrainTurn? = none
@@ -7714,6 +7720,10 @@ pub struct ChunkJobs {
 }
 
 impl ChunkJobs {
+    pub fn close_permanently_on_stop(mut self) {
+        self.release_on_close = true
+    }
+
     /// Only the asynchronous generator gets the provider. Never install it on
     /// the level's synchronous generator for lookups and placement.
     /// Recording, `record`, a chunk's terrain is handed back just before the first decoration
@@ -8330,11 +8340,12 @@ impl ChunkJobs {
     pub fn close(mut self) {
         self.turn = none
         if self.storage != none {
-            if let why = self.drain_unstarted() {
+            let release = self.release_on_close
+            if let why = self.drain_unstarted(release) {
                 // Told as the IO thread tells its close, so the stop waits for it and logs it.
                 self.closing_away += 1
                 let lines: List<Entry> = [Entry.error("Failed to close the region files: {why}").on(io_thread())]
-                self.to_done.send(Done.Closed(lines, self.unstarted_anvil()))
+                self.to_done.send(Done.Closed(lines, not self.release_on_close and self.unstarted_anvil()))
                 self.waker.wake()
             }
             return
@@ -8525,10 +8536,10 @@ impl ChunkJobs {
 
     // Drains the store the IO thread would have had, had it started: none, or why it failed. A
     // call it gave up on is told as the IO thread tells one, for the server to log (CAL-1886).
-    fn drain_unstarted(mut self) -> String? {
+    fn drain_unstarted(mut self, release: bool = false) -> String? {
         let held = self.storage.take() else return none
         var store = held
-        let why = store.drain()
+        let why = if release { store.close() } else { store.drain() }
         let late = store.untold()
         self.storage = some(store)
         if not late.is_empty() {
@@ -8605,7 +8616,7 @@ impl ChunkJobs {
             }
             empty_chunk = some(Chunk.of(self.context.min_section * 16, empty_secs).into_shared())
         }
-        _ = unsafe { Thread.spawn(IoThread { table: self.context.table.copy(), light: self.context.light.copy(), storage: storage, report: self.context.io_report.copy(), asks: self.asks.share(), work: self.to_work.share(), saves: self.to_saves.share(), done: self.to_done.share(), gen: self.gen_inbox.sender(), waker: self.waker, cache_recent: cache_recent, min_section: self.context.min_section, sections: self.context.sections, sky_light: self.context.sky_light, empty_chunk: empty_chunk }) }
+        _ = unsafe { Thread.spawn(IoThread { table: self.context.table.copy(), light: self.context.light.copy(), storage: storage, release_on_close: self.release_on_close, report: self.context.io_report.copy(), asks: self.asks.share(), work: self.to_work.share(), saves: self.to_saves.share(), done: self.to_done.share(), gen: self.gen_inbox.sender(), waker: self.waker, cache_recent: cache_recent, min_section: self.context.min_section, sections: self.context.sections, sky_light: self.context.sky_light, empty_chunk: empty_chunk }) }
     }
 
     // Starts the generator thread and its first chunk reader + saver workers on demand.

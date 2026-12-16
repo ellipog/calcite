@@ -5,7 +5,7 @@ import nbt.snbt.{parse}
 import nbt.tag.{Tag}
 import pack.data.{Data}
 import pack.vanilla.{vanilla_jar}
-import plugin.abi_v1.{AbiHandle, HANDLE_WORLD}
+import plugin.abi_v1.{AbiHandle, FEATURE_DYNAMIC_WORLDS, HANDLE_WORLD, STATUS_OK, STATUS_STALE_HANDLE}
 import plugin.host.{LOG_BYTES, LOG_LINES}
 import plugin.isolation.{MAX_STAGE_REPORTS}
 import plugin.loader.{Notice, PluginHost, Settings}
@@ -25,8 +25,11 @@ import std.net.{Event, Net}
 import std.palette.{PalettedContainer}
 import std.time.{Instant}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, SavedTick}
+import storage.players.{PlayerFiles}
 import storage.region.{Compression}
 import storage.regions.{ChunkRead, RegionStorage, StartsScan, encode_tag}
+import storage.world.{WorldFolder}
+import test.support.hostile.{Rig}
 import test.support.plugin_terrain_jobs.{Builds, CUSTOM_PROVIDER, child_builds, custom_plugins, custom_world, in_child, provider, run_child, terrain_server, terrain_server_halt, wasm_builds, wasm_fixture}
 import test.refs_saved_staged.{decorated_text, references_text}
 import world.biome_palette.{BiomeContainer}
@@ -1906,11 +1909,152 @@ fn tags() {
     assert(older.report().stopped == none, "a log that kept no numbering was checked against one")
 }
 
+const LIFECYCLE: str = #"
+import calcite.abi
+import calcite.{BlockPos, CALL_KIND_EVENT, CALL_KIND_PROVIDER, EVENT_TICK_START, LOG_LEVEL_INFO, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE}
+import calcite.kit.{from_bytes, recall, remember, to_bytes}
+import std.bytes.{u32_le}
+import std.nbt.{Tag}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var sub = 0u64
+    let status = abi.event_subscribe(ctx, EVENT_TICK_START, 1, mut sub)
+    if status != STATUS_OK { return status }
+    var claim = 0u64
+    return abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:zombie"), PROVIDER_MODE_REPLACE, 0, mut claim)
+}
+
+fn create(ctx: u64, name: String, dimension_type: String, world: mut u64) -> i32 {
+    var fields = LinkedMap<String, Tag>()
+    fields.insert("dimension_type", Tag.String(dimension_type.copy()))
+    fields.insert("generator", Tag.String(String("minecraft:overworld")))
+    fields.insert("seed", Tag.Long(42))
+    return abi.world_create(ctx, name, to_bytes(Tag.Compound(fields)), mut world)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, target: u64, _len: u32) -> i32 {
+    if kind == CALL_KIND_PROVIDER {
+        var input = List<u8>()
+        if abi.invocation_input(ctx, mut input) < 4 { return -50 }
+        if u32_le(input, 0) != PROVIDER_MOB_AI_OP_SENSE { return STATUS_OK }
+        var world = 0u64
+        var state = 0u32
+        if abi.world_by_name(ctx, String("minecraft:overworld"), mut world) != STATUS_OK { return -51 }
+        let read = abi.block_get(ctx, world, BlockPos { x: 2, y: -61, z: 2 }.encode(), mut state)
+        if read != STATUS_OK or state == 0 { return abi.log(ctx, LOG_LEVEL_INFO, "lifecycle mob read failed: {read}, {state}") }
+        return abi.log(ctx, LOG_LEVEL_INFO, "lifecycle mob read")
+    }
+    if kind != CALL_KIND_EVENT or target != u64(EVENT_TICK_START) { return -1 }
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 { return -2 }
+    let ok(Tag.Compound(fields)) = from_bytes(input) else return -3
+    let Tag.Long(tick) = fields.find(String("tick")) else return -4
+    if tick < 1000 { return STATUS_OK }
+    let step = recall(ctx, String("step")) ?? 0
+    let name = String("ridge:moon")
+    var world = recall(ctx, String("world")) ?? 0
+    var out = List<u8>()
+    var found = 0u64
+    if step == 0 {
+        if create(ctx, name, String("minecraft:overworld"), mut world) != STATUS_OK { return -10 }
+        if abi.world_name(ctx, world, mut out) != STATUS_PENDING { return -11 }
+        if abi.world_by_name(ctx, name, mut found) != STATUS_NOT_FOUND { return -12 }
+        if let err(_) = remember(ctx, String("world"), world) { return -13 }
+        var bad = 0u64
+        if create(ctx, String("ridge:bad"), String("minecraft:unknown"), mut bad) != STATUS_OK { return -14 }
+        if let err(_) = remember(ctx, String("bad"), bad) { return -15 }
+    } else if step == 1 {
+        if abi.world_name(ctx, recall(ctx, String("bad")) ?? 0, mut out) != STATUS_IO_ERROR { return -20 }
+        if abi.world_name(ctx, world, mut out) != i32.wrap(name.len()) { return -21 }
+        if abi.world_by_name(ctx, name, mut found) != STATUS_OK or found != world { return -22 }
+        if abi.world_unload(ctx, world, true) != STATUS_PENDING { return -23 }
+    } else if step == 2 {
+        if abi.world_unload(ctx, world, true) != STATUS_OK { return -30 }
+        if abi.world_name(ctx, world, mut out) != STATUS_STALE_HANDLE { return -31 }
+        if abi.world_by_name(ctx, name, mut found) != STATUS_NOT_FOUND { return -32 }
+        var reopened = 0u64
+        if create(ctx, name, String("minecraft:overworld"), mut reopened) != STATUS_OK or reopened == world { return -33 }
+    }
+    if let err(_) = remember(ctx, String("step"), step + 1) { return -40 }
+    return STATUS_OK
+}
+"#
+
+fn exercise_lifecycle(world: World, dir: String, builds: Builds, wasm: String?) {
+    let kind = if wasm == none { "native" } else { "wasm" }
+    let path = "{dir}/lifecycle-{kind}"
+    var settings = if let fixtures = wasm {
+        let given = wasm_fixture(path, builds, fixtures, "ridge_lifecycle")
+        write_text("{path}/plugins/ridge.toml", "id = \"ridge\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"dynamic_worlds\", \"events\", \"persistence\", \"providers\"]\n")!
+        given
+    } else {
+        plugins(path, [("ridge", String(LIFECYCLE))])
+        Settings { dir: "{path}/plugins", cache: builds.cache_at("{path}/cache"), reports: "{path}/reports", universe: path.copy(), compile_source: true, trusted_source: ["ridge"], calx: builds.calx.copy() }
+    }
+    settings.trusted = ["ridge"]
+    settings.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
+    settings.budgets.tick_ms = 5000
+    var host = PluginHost.before_packs(settings)
+    host.bind_registries(world.regs)
+    assert(host.load_order == ["ridge"], "{kind}: {host.take_notices()}")
+    let net = Net.new()!
+    let (opened, _) = terrain_server("{path}/save", world.setup, world.regs, Link.live(net), host)
+    var server = opened
+    var lines = List<Entry>()
+    let root = WorldFolder.open(path, "save", mut lines)!
+    server.open_saving(PlayerFiles.open(root), root.path.copy())
+    server.rcon("forceload add -16 -16 31 31")
+    server.prepare_levels()
+    var events = List<Event>()
+    let start = unsafe { Instant.now() }
+    while not server.ready() {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 30000000000, "{kind}: preparing levels stalled")
+        net.poll(10, mut events)
+        for e in events { _ = server.handle(e, 0) }
+        server.tick(0)
+    }
+    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule advance_time false")
+    rig.console("time set 18000")
+    for _ in 0..20 { rig.tick() }
+    rig.console(String(#"summon zombie 2.5 -60 2.5 {PersistenceRequired:1b}"#))
+    assert(not rig.server.mob_ids_for_test(0).is_empty(), "{kind}: zombie was not summoned: {rig.server.rcon_reply()}")
+    var sensing = false
+    for _ in 0..20 {
+        rig.tick()
+        if let driver = mut rig.server.driver.value {
+            sensing = driver.host.take_notices().any(|notice| match notice { Notice.Log(_, _, line) => line == "lifecycle mob read", _ => false })
+        }
+        if sensing { break }
+    }
+    assert(sensing, "{kind}: zombie did not begin claimed block reads")
+    rig.server.set_game_time_for_test(0, 1000)
+    for at in 1u64..4 {
+        _ = rig.server.take_logs()
+        rig.tick()
+        let logged = rig.server.take_logs()
+        let notices = if let driver = mut rig.server.driver.value { driver.host.take_notices() } else { [] }
+        assert(rig.server.driver.value!.host.lifecycle!.slots.len() >= 2, "{kind}: no lifecycle requests: {logged}, {notices}")
+        assert(notices.any(|notice| match notice { Notice.Log(_, _, line) => line == "lifecycle mob read", _ => false }), "{kind} tick {at}: no claimed mob read: {notices}")
+        let status = rig.server.driver.value!.host.lifecycle!.slots[0].status()
+        assert(status == (if at == 1 { STATUS_OK } else { STATUS_STALE_HANDLE }), "{kind} tick {at}: {status}")
+        if at == 3 {
+            assert(rig.server.driver.value!.host.lifecycle!.slots.len() == 3, "{kind}: no reopen request: {logged}, {notices}")
+            assert(rig.server.driver.value!.host.lifecycle!.slots[2].status() == STATUS_OK, "{kind}: reopen failed: {logged}, {notices}")
+        }
+    }
+    terrain_server_halt(mut rig.server, net)
+}
+
 fn all_replay_sources() -> List<(str, String)> {
     var sources = provider_sources()
     sources.push(("ridge", String(CUSTOM_PROVIDER)))
     sources.push(("ridge", starts_source()))
     sources.push(("ridge", String(PASS_THROUGH)))
+    sources.push(("ridge", String(LIFECYCLE)))
     return sources
 }
 
@@ -1919,13 +2063,15 @@ pub fn run_replay_core() {
         run_child("plugin_terrain_replay")
         return
     }
-    let stages: List<(str, String)> = [("ridge_starts", starts_source()), ("ridge_pass_through", String(PASS_THROUGH))]
+    let stages: List<(str, String)> = [("ridge_starts", starts_source()), ("ridge_pass_through", String(PASS_THROUGH)), ("ridge_lifecycle", String(LIFECYCLE))]
     if let (dir, builds) = child_builds(all_replay_sources(), extra_wasm: stages) {
         exercise_core(dir, builds)
+        exercise_lifecycle(make_world_only(), dir, builds, none)
         if let wasm = wasm_builds(dir, builds, stages) {
             live_structure_starts(make_world_only(), dir, builds, some(wasm.copy()))
             pass_through_chunks(make_world_only(), dir, builds, some(wasm.copy()))
-            generation_commands(make_world_only(), dir, builds, some(wasm))
+            generation_commands(make_world_only(), dir, builds, some(wasm.copy()))
+            exercise_lifecycle(make_world_only(), dir, builds, some(wasm))
         } else {
             assert(variable("CI") == none, "CI runs the WASM structure-start provider, but there's no wasm-ld and no published fixture")
         }

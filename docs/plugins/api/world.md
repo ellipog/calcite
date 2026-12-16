@@ -47,7 +47,7 @@ Result: `str`. The ID.
 
 ## world_create
 
-Creates or loads a world at run time. It is ready from the next tick.
+Queues a world open at the tick barrier. The returned handle is pending: poll world_name for pending, the ready world's name, or io_error on a failed open. Until ready, world_by_name does not find it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -60,13 +60,13 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `name` | `str` | The new dimension's ID, in the plugin's namespace. |
-| `settings` | `bytes` | An NBT compound: `dimension_type`, `generator` (a vanilla generator or a plugin's worldgen provider target), `storage` (`anvil`, `memory` or a plugin's chunk storage target) and `seed`. |
+| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator` (a vanilla noise settings ID), long `seed` and optional string `storage` (defaults to `anvil`, the only supported store). |
 
-Result: [`handle:world`](README.md#handles). The world.
+Result: [`handle:world`](README.md#handles). The pending world.
 
 ## world_unload
 
-Unloads a world the plugin created, moving its players to the overworld's spawn first.
+Queues unload of a world the plugin created at the tick barrier and returns pending. Poll this call for the result. Conflict means the world is occupied or busy; the plugin can teleport players out and retry. No player is moved, and success requires a durable flush.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -79,7 +79,7 @@ int32_t calcite_v1_world_unload(uint64_t ctx, uint64_t world, uint32_t save);
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The world. |
-| `save` | `bool` | Save it first. |
+| `save` | `bool` | Must be true; unloading without saving is not supported. |
 
 Returns 0 on success.
 

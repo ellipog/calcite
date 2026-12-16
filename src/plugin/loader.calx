@@ -32,6 +32,8 @@ import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CA
 import plugin.async_io.{Completion, IoTape}
 import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
+import plugin.world_lifecycle.{DynamicWorld, WorldLifecycle, WorldPhase, WorldRequest}
+import plugin.abi_v1.{STATUS_PENDING}
 import plugin.service_host.{LiveInputs, ServiceHost, Snapshot}
 import plugin.services.{Delivery, Firing, Follows, Place, Scheduler, Target}
 import plugin.callbacks.{answer_ok}
@@ -2262,6 +2264,8 @@ fn compound_of(input: List<u8>) -> JavaHashMap<String, Tag> {
 /// The plugins, loaded or not, and everything else the host keeps about them.
 @handle
 pub struct PluginHost {
+    pub lifecycle: WorldLifecycle? = none
+    pub world_requests: List<WorldRequest> = []
     pub player_changes: List<(usize, PlayerChange)> = []
     /// The entities the calls spawned, in the order they spawned them, which the network adds
     /// after the call (CAL-1592).
@@ -3687,6 +3691,7 @@ impl PluginHost {
             return Outcome { status: none, fault: none, micros: 0 }
         }
         self.bindings.plugin = u32.wrap(i)
+        if scope == SCOPE_GLOBAL { self.bindings.lifecycle = if let lifecycle = self.lifecycle { some(Shared(lifecycle.copy())) } else { none } }
         let id = self.plugins[i].manifest.id.copy()
         let token = self.begin_service_call(id, scope, false, input, kind == CALL_KIND_COMMAND)
         let claims = self.worldgen_claim_count()
@@ -3700,6 +3705,7 @@ impl PluginHost {
         if for_client { self.plugins[i].guard.client = self.client }
         let taped = if budget == Budget.Tick or budget == Budget.Outbound or for_client { call_begin(self.bindings.clocks, mut self.plugins[i].guard) } else { none }
         var out = self.invoke_call(i, handler, if slot == SLOT_BY_KIND { slot_of(kind, subject) } else { slot }, scope, budget, kind, subject, input)
+        self.bindings.lifecycle = none
         if kind == CALL_KIND_RPC or kind == CALL_KIND_CALLBACK or (kind == CALL_KIND_PROVIDER and scope == SCOPE_WORLDGEN) {
             out.output = plugin_output(self.plugins[i])
         }
@@ -3717,6 +3723,25 @@ impl PluginHost {
             if gate(self.bindings.clocks, self.plugins[i].guard.client_over(self.client)) { self.waiting_clients.push(self.client) }
         }
         self.end_service_call(token, mut out)
+        if out.fault == none and out.status != none and out.code() >= 0 {
+            if let lifecycle = mut self.lifecycle {
+                for (owner, request) in out.effects.worlds {
+                    match request {
+                        WorldRequest.Open(handle, open) => lifecycle.slots.push(DynamicWorld { handle: handle, name: open.id.to_string(), owner: owner.copy() }),
+                        WorldRequest.Unload(handle) => {
+                            let world_slot = usize((AbiHandle { raw: handle }).index()) - lifecycle.base
+                            if lifecycle.slots[world_slot].phase == WorldPhase.Ready { lifecycle.slots[world_slot].unload = STATUS_PENDING }
+                        },
+                        WorldRequest.AcknowledgeUnload(handle) => {
+                            let world_slot = usize((AbiHandle { raw: handle }).index()) - lifecycle.base
+                            lifecycle.slots[world_slot].unload = STATUS_OK
+                            continue
+                        },
+                    }
+                    self.world_requests.push(request.copy())
+                }
+            }
+        }
         self.settle_service_faults()
         if out.effects.invalidate { self.permissions_changed() }
         if not out.effects.posts.is_empty() { self.posts.extend(out.effects.posts) }
@@ -4783,10 +4808,15 @@ impl PluginHost {
         if let s = mut self.services {
             s.value.set_world(world.copy())
             if self.dimensions != world.worlds {
-                self.dimensions = world.worlds.copy()
-                for (_, name) in world.worlds {
-                    problems.extend(s.value.joined_with_inputs(Owner.World(name.copy()), mut tape))
+                for (handle, name) in self.dimensions {
+                    if handle != 0 and not world.worlds.contains((handle, name.copy())) { s.value.left(Owner.World(name.copy())) }
                 }
+                for (handle, name) in world.worlds {
+                    if handle != 0 and not self.dimensions.contains((handle, name.copy())) {
+                        problems.extend(s.value.joined_with_inputs(Owner.World(name.copy()), mut tape))
+                    }
+                }
+                self.dimensions = world.worlds.copy()
             }
             for id in left {
                 s.value.left(Owner.Player(id))

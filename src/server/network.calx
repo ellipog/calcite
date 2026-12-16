@@ -204,7 +204,10 @@ import storage.players.{PlayerFiles, SavedPosition, saved_position}
 import storage.progress.{ProgressFiles}
 import storage.poi.{PoiFormat}
 import storage.saved.{SavedFiles}
-import storage.store.{DimensionStores, RecordKind, RecordStore, StoreId, store_error, store_line}
+import storage.store.{DimensionStores, RecordKind, RecordStore, StoreId, StoreOwners, store_error, store_line}
+import std.fs.{Kind as FsKind, kind as fs_kind}
+import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, STATUS_CONFLICT, STATUS_IO_ERROR}
+import plugin.world_lifecycle.{WorldLifecycle, WorldOpen, WorldPhase, WorldRequest}
 import std.fs.{current_dir, disk_usage, is_dir, is_file, make_dir, make_dir_all, read_text, remove_dir_all, set_current_dir, temp_dir, write as write_bytes}
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{join as join_path, read_compressed, write_compressed}
@@ -284,7 +287,7 @@ import world.paths.{PathTable, PathTypeCache}
 import math.mth.{RAD_TO_DEG, floor as mth_floor, round_double, round_float, table_atan2, table_cos, table_sin}
 import std.java.math.{acos as strict_acos, cos as strict_cos, sin as strict_sin}
 import random.xoroshiro.{mix_stafford13}
-import world.tickets.{Ticket, TicketType, saved_id as tickets_id}
+import world.tickets.{Ticket, TicketStorage, TicketType, saved_id as tickets_id}
 import world.weather.{RAIN_DELAY_MAX, RAIN_DELAY_MIN, RAIN_DURATION_MAX, RAIN_DURATION_MIN, THUNDER_DURATION_MAX, THUNDER_DURATION_MIN, WeatherLevels, advance as advance_weather, between as weather_between, joining as weather_joining, saved_id as weather_id}
 import world.flat.{SURFACE_Y}
 import world.brewing.{brewing_data, potions_match}
@@ -5392,6 +5395,8 @@ pub struct Network {
     // How many times a player has come into a level, which orders each level's players.
     entries: u64 = 0
     level_name: String = "world"
+    dynamic_root: String? = none
+    dynamic_stores: StoreOwners? = none
     // Each dimension's stores, in the world's order, as `use_stores` gave them, until its threads
     // take them (CAL-1716).
     stores: List<DimensionStores> = List<DimensionStores>()
@@ -6232,6 +6237,14 @@ impl AdminNotice {
 }
 
 impl Network {
+    fn world_directory(folder: String) ! String {
+        match fs_kind(folder) {
+            ok(some(FsKind.Dir)) => return,
+            ok(none) => {},
+            _ => fail "{folder} is not a directory",
+        }
+        if let err(e) = make_dir(folder) { fail "{folder}: {e}" }
+    }
     /// Runs the server behind the gate whose local socket is `name` (CAL-1041): it listens on no
     /// port itself, and takes each client the gate offers.
     pub fn set_gate(mut self, name: String) {
@@ -7249,6 +7262,7 @@ impl Network {
         out.push_str("registries={hashed(registries)}\n")
         var levels = List<String>()
         for dim in self.world.dims {
+            if dim.inactive { continue }
             levels.push(dim.id.to_string())
         }
         out.push_str("dimensions={levels.join(",")}\n")
@@ -8630,6 +8644,7 @@ impl Network {
     /// from now on, on the saver's thread (D189). Until this, and replaying, nothing is saved.
     /// With `coalesce` off, recovery tests exercise every unheld request boundary.
     pub fn open_saving(mut self, players: own PlayerFiles, world: own String, coalesce: bool = true) {
+        self.dynamic_root = some(world.copy())
         self.data_files = some(SavedFiles.at(join_path(world, "data")))
         self.generated_folder = some(join_path(world, "generated"))
         match self.link.waker() {
@@ -12392,6 +12407,7 @@ impl Network {
             self.finish_plugin_reloads()
             self.plugin_barrier()
             self.console_inputs()
+            self.apply_world_requests()
             self.profiler.add_phase_since(PHASE_NETWORK, p_net_0)
             self.maybe_trim_alloc()
             self.set_in_tick(false)
@@ -13513,6 +13529,7 @@ impl Network {
         var nether: usize? = none
         var end: usize? = none
         for d in 0..self.levels.len() {
+            if self.world.dims[d].inactive { continue }
             let id = self.world.dims[d].id.to_string()
             if d == 0 {
                 out.push(d)
@@ -13689,6 +13706,7 @@ impl WholeTick for Network {
         self.console_inputs()
         self.travel()
         self.plugin_handoffs()
+        self.apply_world_requests()
         self.tick_player_list()
         self.profiler.add_phase_since(PHASE_NETWORK, p_net_0)
         // The debug views asked for, `debugSubscribers.tick` (CAL-505), after the players and
@@ -23307,6 +23325,12 @@ impl Network {
         // (CAL-1737) is recorded, and a replay forces it: a host replacing another carries on
         // with its verdicts and its tape.
         var next = host
+        if let old = mut self.driver.value {
+            next.lifecycle = old.host.lifecycle.take()
+            next.world_requests = old.host.world_requests.copy()
+        } else if next.settings.features & (1u64 << FEATURE_DYNAMIC_WORLDS) != 0 and not self.link.replaying() and not self.link.recording() {
+            next.lifecycle = some(WorldLifecycle { base: self.world.dims.len() })
+        }
         // Its plugins' loads ran before any tick, so they're no tick's (CAL-1733).
         next.forget_tick()
         if let old = mut self.driver.value {
@@ -25430,7 +25454,8 @@ impl Network {
     fn plugin_worlds(self) -> List<(u64, String)> {
         var worlds = List<(u64, String)>()
         for d in 0..self.world.dims.len() {
-            worlds.push((AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw, self.world.dims[d].id.to_string()))
+            if self.world.dims[d].inactive { worlds.push((0u64, String())) }
+            else { worlds.push((AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw, self.world.dims[d].id.to_string())) }
         }
         return worlds
     }
@@ -25500,6 +25525,219 @@ impl Network {
         if not self.has_plugin_services() { return }
         let world = self.plugin_snapshot()
         if let d = mut self.driver.value { d.host.barrier_services(world) }
+    }
+
+    fn apply_world_requests(mut self) {
+        let requests = if let driver = mut self.driver.value {
+            let queued = driver.host.world_requests.copy()
+            driver.host.world_requests.clear()
+            queued
+        } else { return }
+        if requests.is_empty() { return }
+        let rules = self.rule_window
+        self.close_rules()
+        for change in requests {
+            match change {
+                WorldRequest.Open(handle, spec) => {
+                    let d = usize((AbiHandle { raw: handle }).index())
+                    let phase = match self.open_dynamic_world(d, spec) {
+                        ok => WorldPhase.Ready,
+                        err(why) => {
+                            self.logs.push(Entry.warn("Could not open world {spec.id.to_string()}: {why}"))
+                            WorldPhase.Failed
+                        },
+                    }
+                    if let driver = mut self.driver.value {
+                        if let lifecycle = mut driver.host.lifecycle { lifecycle.slots[d - lifecycle.base].phase = phase }
+                    }
+                },
+                WorldRequest.Unload(handle) => {
+                    let d = usize((AbiHandle { raw: handle }).index())
+                    let status = self.unload_dynamic_world(d)
+                    if let driver = mut self.driver.value {
+                        if let lifecycle = mut driver.host.lifecycle {
+                            let slot = d - lifecycle.base
+                            lifecycle.slots[slot].unload = status
+                            if d < self.world.dims.len() and self.world.dims[d].inactive { lifecycle.slots[slot].phase = WorldPhase.Unloaded }
+                        }
+                    }
+                },
+                WorldRequest.AcknowledgeUnload(_) => {},
+            }
+        }
+        let view = self.plugin_snapshot()
+        self.publish_plugin_services(view)
+        self.frame_block_rules(false)
+        if rules { self.open_rules() }
+    }
+
+    fn open_dynamic_world(mut self, d: usize, spec: WorldOpen) ! String {
+        let root = self.dynamic_root.copy() else fail String("the server has no world folder")
+        var dim = try self.world.dynamic_dimension(spec.id, spec.dimension_type, spec.generator, spec.seed)
+        let regs = self.world.registries.copy() else fail String("world registries are unavailable")
+        let pois = try PoiFormat.new(regs.value)
+        let waker = match self.link.waker() { ok(w) => w, err(_) => fail String("the server cannot wake its poll") }
+        var folder = root.copy()
+        let relative = "dimensions/{spec.id.namespace}/{spec.id.path}"
+        for part in relative.split("/") {
+            folder = join_path(folder, part.copy())
+            try Network.world_directory(folder)
+        }
+        for kind in [RecordKind.Chunk, RecordKind.Entities, RecordKind.Poi] {
+            try Network.world_directory(join_path(folder, String(kind.folder())))
+        }
+        let metadata = join_path(folder, "calcite-world.dat")
+        var settings = JavaHashMap<String, Tag>()
+        settings.insert("dimension_type", Tag.Str(spec.dimension_type.copy()))
+        settings.insert("generator", Tag.Str(spec.generator.copy()))
+        settings.insert("seed", Tag.Long(spec.seed))
+        let expected = Tag.Compound(settings)
+        match fs_kind(metadata) {
+            ok(none) => if let err(e) = write_compressed(expected, metadata) { fail "{metadata}: {e}" },
+            ok(some(FsKind.File)) => {
+                var limit = Accounter.new(65536, 16)
+                let given = try read_compressed(metadata, mut limit)
+                if not Tag.Compound(given).java_equals(expected) { fail "world settings differ from {metadata}" }
+            },
+            _ => fail "{metadata} is not a regular file",
+        }
+        let saved = SavedFiles.at(join_path(folder, "data"))
+        var lines = List<Entry>()
+        var tickets: TicketStorage? = none
+        if let data = saved.load(tickets_id(), mut lines) { tickets = TicketStorage.parse(data, mut lines) }
+        let border = if let data = saved.load(border_id(), mut lines) { BorderSettings.load(data, mut lines) } else { BorderSettings.default() }
+        dim.border = Border.new(border, self.world.game_time, self.world.dims[0].border.absolute_max_size)
+        if let data = saved.load(raids_id(), mut lines) { dim.raids = Raids.load(data, mut lines, mut self.world.raid_seeds) }
+        dim.weather = WeatherLevels.prepared(self.world.weather)
+        dim.update_sky_brightness(self.world.clocks)
+        self.logs.extend(lines)
+        let id = StoreId { world: root, dimension: spec.id.to_string() }
+        var owners = self.dynamic_stores.take() ?? StoreOwners.new()
+        var stores = match owners.open_anvil(id, folder, self.world.settings.sync_chunk_writes) {
+            ok(opened) => opened,
+            err(why) => {
+                self.dynamic_stores = some(owners)
+                fail why
+            },
+        }
+        self.dynamic_stores = some(owners)
+        let chunk_store = stores.take(RecordKind.Chunk) else fail String("missing Anvil chunk store")
+        let entity_store = stores.take(RecordKind.Entities) else fail String("missing Anvil entity store")
+        let poi_store = stores.take(RecordKind.Poi) else fail String("missing Anvil POI store")
+        var context = dim.context.copy()!
+        context.light = some(LightStates.with_table(some(context.table.copy())))
+        var gen = dim.gen.take()!
+        gen.structures = self.structures_on
+        gen.generated = self.generated_folder.copy()
+        gen.entity_base = self.entity_base()
+        gen.lang = some(Shared(self.lang.copy()))
+        dim.gen = some(gen.copy())
+        var level = Level.new(self.world.settings.server_view(), self.world.settings.simulation_distance)
+        level.set_player_loads(usize.wrap(self.world.settings.player_chunk_loads))
+        level.hold_light_steps(self.world.settings.rig_gate)
+        level.set_dimension(d, spec.id.to_string())
+        level.set_bounds(dim.min_y, dim.height, context.biome_seed)
+        level.set_flat_light(dim.ground.light())
+        level.load_tickets(tickets)
+        level.game_time = self.world.game_time
+        level.clocks = self.clock_totals()
+        level.features = if self.level_data != none { self.world_features() } else { VANILLA_FEATURES }
+        level.experimental_redstone = level.features & REDSTONE_EXPERIMENTS != 0
+        let seed = level_random_seed(spec.seed, spec.id)
+        level.set_random(TapedRandom.new(seed))
+        level.world_seed = spec.seed
+        dim.block_random.value = i32.wrap(seed)
+        level.entities_load = true
+        level.sea = dim.sea_level
+        level.shared_items = some(Shared(ItemCodecs.new(regs.copy())))
+        let (village, bee_home) = self.poi_tags()
+        level.set_poi_tags(village, bee_home)
+        let compression = context.compression
+        // CAL-2275 (input-log tag 64): record the open result before publication at the barrier.
+        while self.levels.len() < d {
+            var hole = self.world.dims[0].copy()
+            hole.inactive = true
+            self.world.dims.push(hole)
+            self.levels.push(Level.new(0, 0))
+        }
+        self.world.dims.push(dim)
+        if not self.world.mobs.is_empty() { self.world.extend_mob_settings() }
+        self.levels.push(level)
+        let view = self.plugin_snapshot()
+        self.publish_plugin_services(view)
+        var jobs = ChunkJobs.with_store(chunk_store, context.copy(), some(gen.copy()), waker, self.world.settings.chunk_workers)
+        jobs.close_permanently_on_stop()
+        if let driver = mut self.driver.value {
+            if let hook = driver.host.terrain_hook(d, d + 1, self.world.dims[d].type_id, spec.seed, gen.min_y, gen.height) { jobs.bind_terrain(hook) }
+        }
+        self.levels[d].open(some(jobs), context, some(gen))
+        var poi_jobs = EntityJobs.with_store(poi_store, compression, waker)
+        poi_jobs.close_permanently_on_stop()
+        self.levels[d].open_pois(some(poi_jobs), false, some(pois))
+        self.levels[d].set_poi_evict(true)
+        var es = self.take_entities(d)
+        var entity_jobs = EntityJobs.entities_with_store(entity_store, compression, waker, false)
+        entity_jobs.close_permanently_on_stop()
+        es.jobs = some(entity_jobs)
+        self.put_entities(d, es)
+        _ = self.levels[d].activate_saved_tickets()
+        return
+    }
+
+    fn unload_dynamic_world(mut self, d: usize) -> i32 {
+        for entry in self.connections {
+            if let c = entry {
+                if in_world(c) and c.player.dim == d { return STATUS_CONFLICT }
+            }
+        }
+        if self.pregen_in(d) != none or self.levels[d].has_pending_io() or self.levels[d].work_away() { return STATUS_CONFLICT }
+        if self.saving == none { return STATUS_IO_ERROR }
+        self.save_dimension(d)
+        self.levels[d].pump()
+        self.entity_drops(d)
+        self.levels[d].save_all_flush()
+        self.save_all_entity_chunks(d)
+        self.save_level()
+        self.journal_now()
+        if let saving = self.saving {
+            var flusher = saving.flusher()
+            var reply = flusher.ask()
+            if not (reply.wait() ?? false) { return STATUS_IO_ERROR }
+        }
+        if not self.levels[d].sync_for_world_unload() { return STATUS_IO_ERROR }
+        var es = self.take_entities(d)
+        var durable = true
+        if let jobs = mut es.jobs { durable = jobs.sync_checked() }
+        self.put_entities(d, es)
+        if not durable { return STATUS_IO_ERROR }
+
+        let unflushed = self.journal_unflushed.len()
+        self.close_level_chunks(d)
+        self.levels[d].close_pois()
+        self.stop_entities(d)
+        while self.levels[d].chunks_closing() + self.levels[d].pois_closing() > 0 or self.dynamic_entities_closing(d) {
+            _ = self.dimension_read(d)
+            _ = self.pois_read_in(d)
+            self.entities_read()
+            self.entities_taken()
+            self.stop_entities(d)
+            unsafe { thread.sleep(PASS_PARK_NANOS) }
+        }
+        self.world.dims[d].inactive = true
+        self.world.dims[d].context = none
+        self.world.dims[d].gen = none
+        if self.sequences_at == some(d) {
+            if let s = self.take_sequences() { self.sequences_home(s) }
+        }
+        self.levels[d] = Level.new(0, 0)
+        self.entities[d] = some(LevelEntities())
+        return if self.journal_unflushed.len() == unflushed { STATUS_OK } else { STATUS_IO_ERROR }
+    }
+
+    fn dynamic_entities_closing(self, d: usize) -> bool {
+        let es = self.entities[d] else return false
+        if let jobs = es.jobs { return not es.closed or jobs.closing() > 0 }
+        return false
     }
 
     // Queues the blocks plugins' region calls set, in the order the calls that set them returned,
@@ -26669,6 +26907,7 @@ impl Network {
         con.carried.told_secure = secure
         var levels = List<Identifier>()
         for dim in self.world.dims {
+            if dim.inactive { continue }
             levels.push(dim.id.copy())
         }
         let login = ClientboundLogin { player_id: id, hardcore: self.world.settings.hardcore, levels: levels, max_players: self.world.settings.max_players, chunk_radius: self.world.settings.chunk_radius(), simulation_distance: self.world.settings.simulation_distance, reduced_debug_info: self.world.game_rules.flag("reduced_debug_info"), show_death_screen: not self.world.game_rules.flag("immediate_respawn"), do_limited_crafting: self.world.game_rules.flag("limited_crafting"), spawn: spawn, online_mode: self.settings.online_mode, enforces_secure_chat: secure }
@@ -128566,7 +128805,7 @@ impl Network {
         let Tag.Long(raw) = edited["world"] else return vanilla
         let world = AbiHandle { raw: u64.wrap(raw) }
         let to = usize(world.index())
-        if not world.is(HANDLE_WORLD) or world.generation() != 1 or to >= self.levels.len() { return vanilla }
+        if not world.is(HANDLE_WORLD) or world.generation() != 1 or to >= self.levels.len() or self.world.dims[to].inactive { return vanilla }
         let Tag.List(at) = edited["at"] else return vanilla
         if at.len() != 3 { return vanilla }
         let Tag.Double(px) = at[0] else return vanilla
@@ -130622,6 +130861,7 @@ impl Network {
     // The index among the server's worlds of the world named `name`.
     fn world_index(self, name: String) -> usize? {
         for d in 0..self.world.dims.len() {
+            if self.world.dims[d].inactive { continue }
             if self.world.dims[d].id.to_string() == name { return some(d) }
         }
         return none
