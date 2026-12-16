@@ -33,7 +33,7 @@ import std.fs.{exists, make_dir_all, remove_dir_all, temp_dir, write}
 import std.net.{Event, Net}
 import std.path.{join}
 import std.time.{Instant}
-import storage.chunk.{ChunkFormat, ChunkRest, PackedRest}
+import storage.chunk.{ChunkFormat, ChunkRest, PackedRest, SavedTick}
 import storage.players.{PlayerFiles}
 import storage.region.{Compression}
 import storage.regions.{RegionStorage, encode_tag}
@@ -113,6 +113,13 @@ fn fresh_saved_body(table: BlockStates, states: LightStates) -> SavedChunk {
         block.push(none)
     }
     return SavedChunk { chunk: Shared(chunk), sources: some(sources), sky: sky, block: block, lighted: false, whole: true, fresh: true, rest: some(empty_rest()) }
+}
+
+fn tick_saved_body(table: BlockStates, states: LightStates, block_ticks: List<SavedTick>, fluid_ticks: List<SavedTick>) -> SavedChunk {
+    var body = fresh_saved_body(table, states)
+    let empty_structures = parse_compound("\{\}")!
+    body.rest = some(PackedRest.of(ChunkRest { block_entities: [], block_ticks: block_ticks.copy(), fluid_ticks: fluid_ticks.copy(), post_processing: [], structures: empty_structures }))
+    return body
 }
 
 fn read_chunk_nbt(storage: mut RegionStorage, pos: ChunkPos) -> Tag {
@@ -764,10 +771,68 @@ fn test_save_settled_persistence_and_queue_bounds() {
     println("ok save_settled_persistence_and_queue_bounds")
 }
 
+// A saved tick whose place is in another chunk than the one that holds its tick container, after
+// its container was settled-saved: taking the tick dirty marks the container's chunk, not the
+// chunk at the tick's place (D1930).
+fn test_relocated_tick_dirty_marks_container() {
+    let ctx = test_context()
+    let states = LightStates.new()
+    let blocks = FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }
+    var flat_world = FlatWorld.new(blocks, ctx.table.copy())
+    let flat_c = flat_world.take_chunk() else panic("no flat chunk")
+    let saved_body = fresh_saved_body(ctx.table.copy(), states)
+
+    let center = ChunkPos { x: 20, z: 0 }
+    let block_container = ChunkPos { x: 20, z: 0 }
+    let block_place = ChunkPos { x: 21, z: 0 }
+    let fluid_container = ChunkPos { x: 19, z: 0 }
+    let fluid_place = ChunkPos { x: 18, z: 0 }
+    let block_tick = SavedTick { kind: 1, x: 338, y: -64, z: 3, delay: 10, priority: 0 }
+    let fluid_tick = SavedTick { kind: 1, x: 290, y: -64, z: 3, delay: 10, priority: 0 }
+
+    var level = Level.new(2, 2)
+    level.ground(flat_c)
+    level.open(none, ctx.copy(), none)
+    level.add_player(center, 1)
+    level.pump()
+    for dx in -3..4 {
+        for dz in -3..4 {
+            let p = ChunkPos { x: center.x + dx, z: center.z + dz }
+            var loaded = Loaded.Saved(saved_body.copy())
+            if p.x == block_container.x and p.z == block_container.z {
+                loaded = Loaded.Saved(tick_saved_body(ctx.table.copy(), states, [block_tick], []))
+            } else if p.x == fluid_container.x and p.z == fluid_container.z {
+                loaded = Loaded.Saved(tick_saved_body(ctx.table.copy(), states, [], [fluid_tick]))
+            }
+            _ = level.read_chunk(p, [], loaded, [])
+        }
+    }
+    level.pump()
+    check(level.light_of(center) != none, String("center chunk not lit"))
+    level.save_settled(1000)
+    level.save_settled(1000 + SETTLED_SAVE_DELAY_MS)
+    check(not level.is_unsaved(block_container), String("block container was not settled-saved"))
+    check(not level.is_unsaved(block_place), String("block place chunk was not settled-saved"))
+    check(not level.is_unsaved(fluid_container), String("fluid container was not settled-saved"))
+    check(not level.is_unsaved(fluid_place), String("fluid place chunk was not settled-saved"))
+
+    level.game_time = 10
+    let block_taken = level.take_block_ticks()
+    check(block_taken.len() == 1 and block_taken[0].x == 338, "expected 1 relocated block tick at x=338, got {block_taken.len()}")
+    check(level.is_unsaved(block_container), String("taking a relocated block tick did not dirty its container chunk"))
+    check(not level.is_unsaved(block_place), String("taking a relocated block tick dirtied the chunk at the tick's place"))
+    let fluid_taken = level.take_fluid_ticks()
+    check(fluid_taken.len() == 1 and fluid_taken[0].x == 290, "expected 1 relocated fluid tick at x=290, got {fluid_taken.len()}")
+    check(level.is_unsaved(fluid_container), String("taking a relocated fluid tick did not dirty its container chunk"))
+    check(not level.is_unsaved(fluid_place), String("taking a relocated fluid tick dirtied the chunk at the tick's place"))
+    println("ok relocated_tick_dirty_marks_container")
+}
+
 pub fn main() {
     test_close_overlap_and_saver_stop_ack()
     test_save_pressure_and_join_progress()
     test_stop_expands_savers()
     test_save_settled_persistence_and_queue_bounds()
+    test_relocated_tick_dirty_marks_container()
     println("ok")
 }

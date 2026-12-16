@@ -230,6 +230,8 @@ The optional `filter_mask` is a compound with a `type` of `pass_through`, `fully
 | `"container_close"` | no | `player`, `inventory` |
 | `"craft_item"` | yes | `player`, `recipe`, `result`* |
 
+These interactions run on the client’s budget. Cancelling a block or entity interaction skips its normal action. For `"player_interact_entity"`, the entity handle is supplied for mobs and other non-player targets, but `entity_snapshot` does not read them from this callback. Cancelling `"inventory_click"` resends the menu and cursor without applying the click. Its inventory is a read-only snapshot in menu slot order, valid only in that handler.
+
 A `"block_break"` can't be cancelled once the advancement rewards it sets off run something the server can't take back, such as a plugin command or a change to another player: by then the block is gone and the reward has run, so `Event.cancel` returns `denied`. Nor can one whose break updates a block a plugin claims with `"block_rules"`, since the server can't ask that plugin ahead of the break. Its `drops` and `xp` can still be changed, except a kind of which some has already spawned, such as a chest's contents or a furnace's XP.
 
 ### Entities
@@ -275,4 +277,4 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 
 `"tick_start"` and `"tick_end"` are defined for each region and the global instance. The rest run in the global instance.
 
-Fired today: `"block_break"`, `"configuration_start"`, `"hot_restart_adopt"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
+Fired today: `"block_break"`, `"configuration_start"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.

@@ -11,9 +11,9 @@ import plugin.directory_handover.{Owner}
 import plugin.directory_index.{Directory, Seen, verify_text}
 import plugin.directory_review.{Decision, Review}
 import plugin.directory_sign.{INDEX_LIFETIME_MAX}
-import plugin.directory_store.{CiSource, DirectoryStore, INDEX_ISSUED_AHEAD_MAX, ReleasePin, Staged, StoreError, trend_score, unix_day}
+import plugin.directory_store.{ACTIVITY_DAYS, CiSource, DAY_COUNT_MAX, DirectoryStore, INDEX_ISSUED_AHEAD_MAX, ReleasePin, Source, Staged, StoreError, trend_score, unix_day}
 import server.i18n.{Locale}
-import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.fs.{is_file, make_dir_all, remove_dir_all, temp_dir}
 import std.json.{Json}
 import std.sqlite.{Database, Value}
 import test.support.directory_uploads.{DIRECTORY, NOW, ROOT_ID, account, admin, ci_run, described_upload, inspected, key, key_list, loaded, native_upload, online, port_upload, refusal, root, stage_from, staged, unlisted, upload}
@@ -191,8 +191,8 @@ fn signing() {
     check(match index.verified_blob(index.releases()[0].copy(), one.copy()) { ok(_) => true, err(_) => false }, "the published bytes, as the index names them")
 
     // Revoked: no longer installed or listed, and the next index lists it as withdrawn.
-    check(store.revoke(two.sha256, admin(), NOW + 20)! and not store.revoke(two.sha256, admin(), NOW + 21)!, "revoke once")
-    check(not store.revoke(other.sha256, Owner { provider: String("github"), account: String("x") }, NOW + 21)!, "a malformed admin")
+    check(store.revoke(two.sha256, admin(), none, NOW + 20)! and not store.revoke(two.sha256, admin(), none, NOW + 21)!, "revoke once")
+    check(not store.revoke(other.sha256, Owner { provider: String("github"), account: String("x") }, none, NOW + 21)!, "a malformed admin")
     check(store.download(two.sha256)! == none and store.install_candidate("sample", ReleasePin.Latest)!!.matches(first), "a revoked release isn't served")
     check(store.listing("sample")!.len() == 1 and store.listings(none, 10)!.len() == 2, "or listed")
     let next = store.sign_index(signer, NOW + 30, 3600)!
@@ -372,6 +372,63 @@ fn stronger_badges() {
     remove_dir_all(dir)!
 }
 
+// Taken down (CAL-2284): withdrawn as a revoke withdraws it, with the admin and their reason
+// kept, its bytes removed and never kept again, and the release before it served again. A revoke
+// keeps the reason it's given and the bytes.
+fn takedowns() {
+    let dir = temp_dir()!
+    let keys = "{dir}/keys"
+    make_dir_all(keys.copy())!
+    let list = key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + MONTH)])
+    let signer = loaded(keys.copy(), 7, "online-1", list.copy(), NOW)
+    let store = DirectoryStore.open("{dir}/store")!
+    let first = staged(store, upload("sample", "1.0.0", "one"), alice())
+    check(approve(store, first) and store.publish(first.sha256, signer, NOW)!, "publish")
+    let two_bytes = upload("sample", "1.1.0", "two")
+    let two = staged(store, two_bytes.copy(), alice())
+    check(approve(store, two) and store.publish(two.sha256, signer, NOW + 1)!, "publish a second release")
+    let blob = "{dir}/store/blobs/{two.sha256}.calcite"
+    check(is_file(blob.copy()), "the second release's bytes")
+
+    check(not store.take_down(two.sha256, admin(), String(), NOW + 2)!, "a takedown needs a reason")
+    check(not store.take_down(two.sha256, Owner { provider: String("github"), account: String("x") }, String("Malware"), NOW + 2)!, "a malformed admin")
+    check(store.take_down(two.sha256, admin(), String("Malware"), NOW + 2)! and not store.take_down(two.sha256, admin(), String("Again"), NOW + 3)!, "taken down once")
+    check(not is_file(blob), "its bytes are removed")
+    check(store.download(two.sha256)! == none and store.install_candidate("sample", ReleasePin.Latest)!!.matches(first), "the release before is installed")
+    check(store.listing("sample")!.len() == 1, "and listed")
+    let d = store.details(two.sha256)!!
+    check(d.taken_down and d.revoked_reason == some(String("Malware")) and d.revoked_by == some(admin()) and d.revoked_at == some(NOW + 2), "the takedown kept: {d.revoked_reason}")
+
+    // The same bytes uploaded again are refused, kept nowhere, and never published again.
+    match store.stage(inspected(two_bytes.copy()), two_bytes, alice(), none, NOW + 4, Locale.En)! {
+        Staged.Accepted(_) => panic("staged again"),
+        Staged.Refused(why) => says(why.join("; "), "was taken down", String("uploaded again")),
+    }
+    check(not is_file("{dir}/store/staging/{two.sha256}.calcite") and not store.publish(two.sha256, signer, NOW + 5)!, "kept nowhere, and not published again")
+    let index = match verify_text(trusting(1), list.copy(), store.sign_index(signer, NOW + 10, 3600)!, NOW + 10, Seen()) {
+        ok(i) => i,
+        err(e) => panic("index: {e.describe()}"),
+    }
+    check(index.release_count() == 1 and index.withdrawn.len() == 1 and index.withdrawn[0].sha256 == two.sha256, "the index lists it as withdrawn")
+
+    // A revoke keeps its reason and the bytes; a takedown after it removes them, and it stays
+    // withdrawn from when it was revoked.
+    let kept = "{dir}/store/blobs/{first.sha256}.calcite"
+    check(store.revoke(first.sha256, admin(), some(String("Crashes on start")), NOW + 11)!, "a revoke with a reason")
+    let r = store.details(first.sha256)!!
+    check(not r.taken_down and r.revoked_reason == some(String("Crashes on start")) and is_file(kept.copy()), "a revoke keeps its reason and the bytes")
+    check(store.take_down(first.sha256, admin(), String("Malware too"), NOW + 12)! and not is_file(kept), "taken down after a revoke")
+    let t = store.details(first.sha256)!!
+    check(t.taken_down and t.revoked_at == some(NOW + 11) and t.revoked_reason == some(String("Malware too")), "withdrawn from the revoke, for the takedown's reason")
+    check(store.install_candidate("sample", ReleasePin.Latest)! == none, "nothing left to install")
+
+    let pending = staged(store, upload("sample", "1.2.0", "three"), alice())
+    check(not store.take_down(pending.sha256, admin(), String("Malware"), NOW + 13)!, "a pending release isn't taken down")
+    check(is_file("{dir}/store/staging/{pending.sha256}.calcite"), "and its bytes stay for review")
+    store.close()!
+    remove_dir_all(dir)!
+}
+
 pub fn main() {
     ci_uploads()
     queue()
@@ -381,7 +438,9 @@ pub fn main() {
     issue_times()
     stronger_badges()
     pages_and_downloads()
+    visits()
     trends()
+    takedowns()
     println("ok")
 }
 
@@ -418,6 +477,50 @@ fn pages_and_downloads() {
     check(later[0].downloads == 4 and later[0].trend == 0, "none in the last two weeks: {later[0].trend}")
     let rows = Database.open("{dir}/store/catalog.sqlite")!
     check(rows.query_one("SELECT count(*), sum(count) FROM downloads")!! == [Value.Int(3), Value.Int(4)].to_list(), "one row per release and day")
+    rows.close()!
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+// A listed plugin ID's page views count by source and day, and its saves by day, up to a day's
+// cap, with nothing about who sent them, and only its owner reads them, with its downloads.
+fn visits() {
+    let dir = temp_dir()!
+    let keys = "{dir}/keys"
+    make_dir_all(keys.copy())!
+    let list = key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + MONTH)])
+    let signer = loaded(keys.copy(), 7, "online-1", list.copy(), NOW)
+    let store = DirectoryStore.open("{dir}/store")!
+    let first = staged(store, upload("sample", "1.0.0", "one"), alice())
+    check(approve(store, first) and store.publish(first.sha256.copy(), signer, NOW)!, "publish")
+    _ = staged(store, upload("waiting", "1.0.0", "two"), alice())
+    let day: i64 = 86400
+    check(store.count_view(String("sample"), Source.Search, NOW)! and store.count_view(String("sample"), Source.Search, NOW + 1)!, "two views from search")
+    check(store.count_view(String("sample"), Source.Direct, NOW - day)!, "a view from a link the day before")
+    check(store.count_save(String("sample"), NOW)!, "a save")
+    check(not store.count_view(String("waiting"), Source.Browse, NOW)! and not store.count_save(String("waiting"), NOW)!, "nothing counts for an ID that isn't listed")
+    check(not store.count_view(String("missing"), Source.Featured, NOW)!, "or one that isn't there")
+    let release = store.download(first.sha256.copy())!!.release
+    store.count_download(release.copy(), NOW)!
+
+    let today = unix_day(NOW)
+    let mine = store.activity_of(alice(), today - 1, today)!
+    check(mine.len() == 2, "two days: {mine.len()}")
+    check(mine[0].id == "sample" and mine[0].day == today - 1 and mine[0].direct == 1 and mine[0].search == 0 and mine[0].saves == 0 and mine[0].downloads == 0, "the day before")
+    check(mine[1].day == today and mine[1].search == 2 and mine[1].browse == 0 and mine[1].featured == 0 and mine[1].direct == 0 and mine[1].saves == 1 and mine[1].downloads == 1, "today")
+    check(store.activity_of(alice(), today, today)!.len() == 1, "only the days asked for")
+    check(store.activity_of(bob(), today - 1, today)!.is_empty(), "nothing for another publisher")
+
+    let rows = Database.open("{dir}/store/catalog.sqlite")!
+    _ = rows.execute("UPDATE saves SET count=?1", [Value.Int(DAY_COUNT_MAX - 1)])!
+    check(store.count_save(String("sample"), NOW)! and store.count_save(String("sample"), NOW)!, "saves past the cap still answer")
+    check(rows.query_one("SELECT count FROM saves WHERE day=?1", [Value.Int(today)])!![0].as_int() == some(DAY_COUNT_MAX), "but stop at the day's cap")
+    let columns = rows.query("SELECT name FROM pragma_table_info('visits') UNION ALL SELECT name FROM pragma_table_info('saves')")!
+    check(columns.len() == 7, "only the ID, day, source and count are kept: {columns.len()}")
+    store.prune_activity(NOW + (ACTIVITY_DAYS - 1) * day)!
+    check(rows.query("SELECT day FROM visits")!.len() == 1 and rows.query("SELECT day FROM saves")!.len() == 1, "the last days are kept, and older ones go")
+    check(store.revoke(first.sha256.copy(), bob(), none, NOW)!, "revoke")
+    check(rows.query("SELECT id FROM visits UNION ALL SELECT id FROM saves")!.is_empty(), "and an ID's views and saves go when none of its releases is listed")
     rows.close()!
     store.close()!
     remove_dir_all(dir)!

@@ -17,9 +17,10 @@ import plugin.directory_index.{Directory, Index, published_keys}
 import plugin.directory_listing.{VERIFIED_CI_BUILD}
 import plugin.directory_review.{Decision, Review}
 import plugin.directory_sign.{KeySet}
-import plugin.directory_store.{ReleasePin}
+import plugin.directory_store.{ReleasePin, pin_version}
+import server.i18n.{Locale}
 import std.bytes.{hex}
-import std.fs.{copy_dir_all, remove_dir_all, temp_dir, write, write_text}
+import std.fs.{copy_dir_all, is_file, remove_dir_all, temp_dir, write, write_text}
 import std.hash.{sha256}
 import std.http
 import std.http.{Header}
@@ -28,7 +29,7 @@ import std.net.{Event, Net}
 import std.sqlite.{Database, Value}
 import std.thread.{sleep}
 import test.support.directory_uploads.{DIRECTORY, key_list, online, root, upload}
-import test.support.directory_web.{ADMIN, AUDIENCE, DISK_BLOBS, REVIEWED, WORKFLOW, h, header, json_of, refused, send, service_settings, signed_in, started, unix_now, write_headers}
+import test.support.directory_web.{ADMIN, AUDIENCE, DISK_BLOBS, PUBLIC, REVIEWED, WORKFLOW, h, header, json_of, refused, send, service_settings, signed_in, started, unix_now, write_headers}
 import test.support.fake_dav.{finish, start}
 import test.support.fake_github.{FakeGitHub, tag_push}
 
@@ -79,7 +80,12 @@ fn state_of(port: u16, session: String, sha: String) -> String {
 
 // Uploads `bytes` with `headers` and checks it's staged for review.
 fn staged(port: u16, headers: List<Header>, bytes: List<u8>, what: str) -> String {
-    let resp = send("POST", port, String("/api/v1/uploads"), headers, bytes.copy())
+    return staged_to(port, String("/api/v1/uploads"), headers, bytes, what)
+}
+
+// As `staged`, to `path`.
+fn staged_to(port: u16, path: String, headers: List<Header>, bytes: List<u8>, what: str) -> String {
+    let resp = send("POST", port, path, headers, bytes.copy())
     check(resp.status == 202, "{what}: HTTP {resp.status}, {String.from_utf8(resp.body.copy()) ?? String()}")
     let r = review_in(resp)
     check(r.get(String("state")) == some(Json.Str(String("pending"))), "{what}: pending")
@@ -168,7 +174,11 @@ fn round(dir: String, tables: String, blob_dir: String) {
     // An upload waits for review, seen by its uploader and the admins only, and is nowhere
     // public.
     let first = upload("sample", "1.0.0", "e2e")
-    let first_sha = staged(port, mine.copy(), first.copy(), "the first upload")
+    // Release notes and a Git tag go with it in the query, checked before it's read (CAL-2313).
+    refused(send("POST", port, String("/api/v1/uploads?tag=-v1"), mine.copy(), first.copy()), 400, "bad_request", "a tag Git can't name")
+    let long = "a".repeat(2001)
+    refused(send("POST", port, "/api/v1/uploads?notes={long}", mine.copy(), first.copy()), 400, "bad_request", "release notes over 2000 characters")
+    let first_sha = staged_to(port, String("/api/v1/uploads?notes=Fixes+spawns.%0AAnd%20kettles.&tag=v1.0.0"), mine.copy(), first.copy(), "the first upload")
     check(state_of(port, me.copy(), first_sha.copy()) == "pending", "its uploader sees it pending")
     refused(send("GET", port, "/api/v1/uploads/{first_sha}", [h("Cookie", "calcite_directory_session={other}")], []), 404, "not_found", "another account's upload")
     let pending = send("GET", port, String("/api/v1/admin/pending"), admin_cookie.copy(), [])
@@ -179,6 +189,7 @@ fn round(dir: String, tables: String, blob_dir: String) {
     check(waiting.get(String("sha256")) == some(Json.Str(first_sha.copy())) and waiting.get(String("state")) == some(Json.Str(String("pending"))), "its review")
     check(waiting.pointer(String("/publisher/account_id")) == some(Json.Str(String(PUBLISHER))) and waiting.get(String("route")) == some(Json.Str(String("manual"))), "its publisher and route")
     check(waiting.get(String("size")) == some(Json.Int(i64.wrap(u64(first.len())))) and waiting.get(String("ci")) == some(Json.Null), "its size, and no CI run")
+    check(waiting.get(String("release_notes")) == some(Json.Str(String("Fixes spawns.\nAnd kettles."))) and waiting.get(String("tag")) == some(Json.Str(String("v1.0.0"))), "its release notes and Git tag")
     check(waiting.pointer(String("/entry/name")) != none and waiting.get(String("notes")) != none and waiting.get(String("decided_at")) == some(Json.Null), "its draft entry and notes")
     refused(send("GET", port, "/blobs/{first_sha}.calcite", [], []), 404, "not_found", "a pending blob")
     check(indexed(port).is_empty(), "nothing indexed while pending")
@@ -195,7 +206,7 @@ fn round(dir: String, tables: String, blob_dir: String) {
     check(decided[0].get(String("feedback")) == some(Json.Str(String("Fix the name.\nThen send it again."))), "with its feedback")
     check(decided[0].pointer(String("/decided_by/account_id")) == some(Json.Str(String(ADMIN))) and decided[0].get(String("decided_at")) != some(Json.Null), "who decided it, and when")
     refused(send("POST", port, "/api/v1/admin/reviews/{bad_sha}", admin.copy(), String(#"{"decision":"reject"}"#).to_bytes()), 409, "unchanged", "rejected twice")
-    // A publisher lists their own uploads, by SHA-256, with each one's state and feedback, and
+    // A publisher lists their theirs uploads, by SHA-256, with each one's state and feedback, and
     // without what only admins read (CAL-1931).
     let my_uploads = items(json_of(send("GET", port, String("/api/v1/uploads"), [h("Cookie", "calcite_directory_session={me}")], [])).get(String("uploads")))
     var by_sha = [first_sha.copy(), bad_sha.copy()]
@@ -205,6 +216,7 @@ fn round(dir: String, tables: String, blob_dir: String) {
         let rejected = u.get(String("sha256")) == some(Json.Str(bad_sha.copy()))
         check(u.get(String("state")) == some(Json.Str(String(if rejected { "rejected" } else { "pending" }))), "each one's state")
         check(u.get(String("feedback")) == some(if rejected { Json.Str(String("Fix the name.\nThen send it again.")) } else { Json.Null }), "each one's feedback")
+        check(u.get(String("tag")) == some(if rejected { Json.Null } else { Json.Str(String("v1.0.0")) }), "each one's Git tag")
         check(u.pointer(String("/entry/name")) != none and u.get(String("route")) == some(Json.Str(String("manual"))) and u.get(String("staged_at")) != some(Json.Null), "its draft entry, route and time")
         check(u.get(String("notes")) == none and u.get(String("decided_by")) == none and u.get(String("publisher")) == none, "nothing only admins read")
     }
@@ -249,6 +261,21 @@ fn round(dir: String, tables: String, blob_dir: String) {
     check(trend > 0, "and rising: {trend}")
     check(counted[0].get(String("description")) == some(Json.Null) and counted[0].get(String("commands")) == some(Json.Array(List<Json>())) and counted[0].get(String("trailer")) == some(Json.Null), "no page")
 
+    // The store's pages count a view and a save by the day, from their own site only, and the
+    // publisher reads them beside the downloads (CAL-2310).
+    let here: List<Header> = [h("Origin", String(PUBLIC)), h("Sec-Fetch-Site", String("same-origin")), h("Content-Type", String("application/json"))].to_list()
+    let viewed = send("POST", port, String("/api/v1/listings/sample/view"), here.copy(), String(#"{"source":"featured"}"#).to_bytes())
+    check(viewed.status == 200 and json_of(viewed).get(String("counted")) == some(Json.Bool(true)), "a view counted")
+    check(send("POST", port, String("/api/v1/listings/sample/save"), here.copy(), List<u8>()).status == 200, "a save counted")
+    refused(send("POST", port, String("/api/v1/listings/sample/view"), [h("Origin", String("https://elsewhere.example"))], String(#"{"source":"featured"}"#).to_bytes()), 403, "cross_site", "a view from another site")
+    refused(send("POST", port, String("/api/v1/listings/sample/view"), here.copy(), String(#"{"source":"mail"}"#).to_bytes()), 400, "bad_request", "a view from no known source")
+    refused(send("POST", port, String("/api/v1/listings/missing/save"), here.copy(), List<u8>()), 404, "not_found", "a save of an ID that isn't listed")
+    refused(send("GET", port, String("/api/v1/activity"), [], []), 401, "signed_out", "activity needs a session")
+    let activity = json_of(send("GET", port, String("/api/v1/activity?days=1"), mine.copy(), []))
+    check(activity.pointer(String("/activity/0/id")) == some(Json.Str(String("sample"))) and activity.pointer(String("/activity/0/views/featured")) == some(Json.Int(1)), "the publisher's views: {activity}")
+    check(activity.pointer(String("/activity/0/saves")) == some(Json.Int(1)) and activity.pointer(String("/activity/0/downloads")) == some(Json.Int(2)), "saves and downloads: {activity}")
+    check(items(json_of(send("GET", port, String("/api/v1/activity"), write_headers(other.copy(), other_form.copy()), [])).get(String("activity"))).is_empty(), "nothing for another publisher")
+
     // Listed, it can be featured on its tab, and the store's pages read the shelf.
     let shelf = #"{"shelves":[{"id":"picks","tab":"plugins","title":{"en":"Picks","zh":"精选","ja":"おすすめ","es":"Destacados","pt":"Destaques"},"items":["sample"],"ranked":true}]}"#
     let on_ports = String(shelf).replace("\"plugins\"", "\"ports\"")
@@ -257,6 +284,14 @@ fn round(dir: String, tables: String, blob_dir: String) {
     check(featured.status == 200, "featured: HTTP {featured.status}, {String.from_utf8(featured.body.copy()) ?? String()}")
     let shelves = json_of(send("GET", port, String("/api/v1/featured"), [], []))
     check(shelves.pointer(String("/shelves/0/items/0")) == some(Json.Str(String("sample"))) and shelves.pointer(String("/shelves/0/title/ja")) == some(Json.Str(String("おすすめ"))), "the shelf as set: {shelves}")
+    let event = #""event":{"tab":"plugins","title":{"en":"Jam","zh":"大赛","ja":"ジャム","es":"Jam","pt":"Jam"},"starts":"2026-12-01","ends":"2026-12-14","art":null,"entries":["sample"],"placement":"feature"}"#
+    let with_event = String(shelf).replace("\}]\}", "\}],{event}\}")
+    let unlisted = with_event.replace("\"entries\":[\"sample\"]", "\"entries\":[\"missing\"]")
+    refused(send("PUT", port, String("/api/v1/admin/featured"), admin.copy(), unlisted.to_bytes()), 400, "bad_shelves", "an event entry that isn't listed")
+    let evented = send("PUT", port, String("/api/v1/admin/featured"), admin.copy(), with_event.to_bytes())
+    check(evented.status == 200, "an event: HTTP {evented.status}, {String.from_utf8(evented.body.copy()) ?? String()}")
+    let both = json_of(send("GET", port, String("/api/v1/featured"), [], []))
+    check(both.pointer(String("/event/entries/0")) == some(Json.Str(String("sample"))) and both.pointer(String("/event/placement")) == some(Json.Str(String("feature"))) and both.pointer(String("/shelves/0/id")) == some(Json.Str(String("picks"))), "the event beside the shelf: {both}")
 
     // A restart signs a new index from where the store was; the store kept now is restored later.
     svc.stop()
@@ -480,10 +515,96 @@ fn unserved() {
     println("ok unserved")
 }
 
+// The review of `sha` among `GET` `path`'s `key` list, as `who` reads it.
+fn review_listed(port: u16, session: String, path: str, key: str, sha: String) -> Json {
+    let resp = send("GET", port, String(path), [h("Cookie", "calcite_directory_session={session}")], [])
+    check(resp.status == 200, "{path}: HTTP {resp.status}")
+    for r in items(json_of(resp).get(String(key))) {
+        if r.get(String("sha256")) == some(Json.Str(sha.copy())) {
+            return r.copy()
+        }
+    }
+    panic("{path} doesn't list {sha}")
+}
+
+// A published release taken down (CAL-2284): its bytes leave storage, nothing serves, lists or
+// installs it, the index lists it as withdrawn, so a client that has it installed is told, and
+// the release before it is listed and installed again. The admins see who took it down and why,
+// and its publisher why. A revoke keeps the reason it's given, and the bytes.
+fn taken_down() {
+    let dir = temp_dir()!
+    let gh = FakeGitHub.start("kid-1")
+    let svc = started(service_settings(dir.copy(), gh, false, String(DISK_BLOBS)))
+    let port = svc.port
+    let (admin_session, admin_form) = signed_in(port, ADMIN)
+    let (me, my_form) = signed_in(port, PUBLISHER)
+    let admin = write_headers(admin_session.copy(), admin_form)
+    let mine = write_headers(me.copy(), my_form)
+    let client = temp_dir()!
+    let blobs = "{dir}/blobs/blobs"
+    let first = upload("sample", "1.0.0", "kept")
+    let first_sha = staged(port, mine.copy(), first.copy(), "the first release")
+    approve(port, admin.copy(), first_sha.copy())
+    publish(port, admin.copy(), first_sha.copy())
+    let second = upload("sample", "1.1.0", "taken down")
+    let second_sha = staged(port, mine.copy(), second.copy(), "the second release")
+    approve(port, admin.copy(), second_sha.copy())
+    publish(port, admin.copy(), second_sha.copy())
+    check(installed(client.copy(), port, "sample")! == second, "the second release installs")
+    let seen = sequence_of(port)
+
+    refused(send("POST", port, "/api/v1/admin/takedown/{second_sha}", admin.copy(), []), 400, "bad_request", "a takedown without a reason")
+    changed(port, admin.copy(), "/api/v1/admin/takedown/{second_sha}", #"{"reason":"Mines on players' machines"}"#)
+    refused(send("POST", port, "/api/v1/admin/takedown/{second_sha}", admin.copy(), String(#"{"reason":"Again"}"#).to_bytes()), 409, "unchanged", "taken down twice")
+    refused(send("POST", port, "/api/v1/admin/revoke/{second_sha}", admin.copy(), []), 409, "unchanged", "revoked after its takedown")
+    check(not is_file("{blobs}/{second_sha}.calcite"), "its bytes are removed")
+    refused(send("GET", port, "/blobs/{second_sha}.calcite", [], []), 404, "not_found", "a blob taken down")
+    check(send("HEAD", port, "/blobs/{second_sha}.calcite", [], []).status == 404, "HEAD of a blob taken down")
+    let listed = indexed(port)
+    check(sequence_of(port) == seen + 1 and listed.len() == 1 and listed[0] == "sample 1.0.0", "the next index lists the release before: {listed}")
+    let index = checked(client.copy(), port)
+    check(index.withdrawn.len() == 1 and index.withdrawn[0].sha256 == second_sha, "and the one taken down as withdrawn")
+    let was = Review { id: String("sample"), version: String("1.1.0"), sha256: second_sha.copy(), decision: Decision.ManuallyApproved }
+    let update = index.update_check(was, ReleasePin.Latest)
+    check(update.withdrawn, "a client with it installed is told it's withdrawn")
+    if let n = update.next {
+        panic("an update offered from a release taken down: {n.sha256}")
+    }
+    let ReleasePin.Version(v) = pin_version(String("1.1.0"), Locale.En)! else panic("the pin 1.1.0")
+    let pinned = match index.install_candidate(String("sample"), ReleasePin.Exact(v, second_sha.copy())) {
+        some(_) => true,
+        none => false,
+    }
+    check(not pinned, "an exact pin finds nothing")
+    check(installed(client.copy(), port, "sample")! == first, "the release before installs")
+    let releases = items(json_of(send("GET", port, String("/api/v1/listings/sample"), [], [])).get(String("releases")))
+    check(releases.len() == 1 and releases[0].pointer(String("/entry/approval/sha256")) == some(Json.Str(first_sha.copy())), "and is listed")
+
+    let decided = review_listed(port, admin_session.copy(), "/api/v1/admin/decisions", "decided", second_sha.copy())
+    check(decided.get(String("taken_down")) == some(Json.Bool(true)) and decided.get(String("revoked_reason")) == some(Json.Str(String("Mines on players' machines"))), "the admins see why: {decided}")
+    check(decided.pointer(String("/revoked_by/account_id")) == some(Json.Str(String(ADMIN))), "and who: {decided}")
+    let theirs = review_listed(port, me.copy(), "/api/v1/uploads", "uploads", second_sha.copy())
+    check(theirs.get(String("taken_down")) == some(Json.Bool(true)) and theirs.get(String("revoked_reason")) == some(Json.Str(String("Mines on players' machines"))) and theirs.get(String("revoked_by")) == none, "its publisher sees why: {theirs}")
+
+    // A revoke with a reason keeps it, and the bytes.
+    changed(port, admin.copy(), "/api/v1/admin/revoke/{first_sha}", #"{"reason":"Crashes on start"}"#)
+    let revoked = review_listed(port, admin_session.copy(), "/api/v1/admin/decisions", "decided", first_sha.copy())
+    check(revoked.get(String("taken_down")) == some(Json.Bool(false)) and revoked.get(String("revoked_reason")) == some(Json.Str(String("Crashes on start"))), "a revoke's reason: {revoked}")
+    check(is_file("{blobs}/{first_sha}.calcite"), "a revoke keeps the bytes")
+    refused(send("GET", port, "/blobs/{first_sha}.calcite", [], []), 404, "not_found", "a revoked blob")
+    check(match installed(client.copy(), port, "sample") { ok(_) => false, err(_) => true }, "nothing left to install")
+    svc.stop()
+    gh.stop()
+    remove_dir_all(client)!
+    remove_dir_all(dir)!
+    println("ok taken_down")
+}
+
 pub fn main() {
     on_disk()
     on_remote()
     refuses_this_machine()
     unserved()
+    taken_down()
     println("ok")
 }

@@ -66,6 +66,7 @@ import worldgen.terrain_tape.{ReplayTerrain, TerrainTape}
 // granite on, surface rules leave the block alone, where stone would become grass.
 const PROVIDER: str = #"
 import calcite.abi
+import ridge_section.{put_state, seed_column}
 import std.bytes.{i32_le}
 import std.registration
 
@@ -96,7 +97,7 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
     if abi.worldgen_section_read(ctx, 19, mut data) != 16648 { return -1 }
     data[0] = 2
     data[4] = u8.wrap(2 + i32_le(stage, 8))
-    data[64 + usize.wrap(seed & 15) * 4] = 2
+    put_state(mut data, 16 + seed_column(seed), 2)
     if world == 2 and z == 0 and (x == 0 or x == 8) {
         var first = 0u64
         var bytes = List<u8>()
@@ -113,7 +114,7 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
             var again = 0u64
             if abi.random_u64(ctx, mut last) != 0 or abi.worldgen_seed(ctx, mut again) != 0 or again != seed { return -1 }
             _ = abi.log(ctx, 1, "draw {x} {seed} {first} {bytes} {last}")
-            data[128 + usize.wrap(last & 15) * 4] = 2
+            put_state(mut data, 32 + seed_column(last), 2)
         }
     }
     if abi.worldgen_section_write(ctx, 19, data) != 0 { return -1 }
@@ -176,10 +177,12 @@ fn standin_name() -> String {
 fn compile_providers(cache: String, dir: String, calx: String, providers: List<(str, String)>) -> String {
     copy_dir_all("plugins/sdk", "{dir}/plugins/sdk")!
     let version = calx_version(calx.copy()) ?? panic("{calx} doesn't run")
-    for (id, source) in providers {
-        provider(dir, id, source)
+    for i in 0..providers.len() {
+        let (id, source) = providers[i].copy()
+        let staged = "{dir}/fixture-{i}"
+        provider(staged, id, source)
         let request = Request {
-            id: String(id), dir: "{dir}/plugins/{id}", main: "{id}.calx", trusted: false, trusted_source: true,
+            id: String(id), dir: "{staged}/plugins/{id}", main: "{id}.calx", trusted: false, trusted_source: true,
             calx: calx.copy(), calx_version: version.copy(), sdk: "{dir}/plugins/sdk", cache: cache.copy(),
         }
         match compile(request) {
@@ -194,8 +197,11 @@ fn compile_providers(cache: String, dir: String, calx: String, providers: List<(
 /// stand-in for calx, with `dir` to work in, and with `wasm` and wasm-ld the WASM providers into
 /// its `wasm` folder, which a release worker can't build for want of wasm-ld. Without that folder
 /// the WASM test skips, or in CI fails.
-pub fn publish(root: String, dir: String, calx: String, providers: List<(str, String)>, wasm: bool = false) {
-    if wasm and which("wasm-ld") != none { build_wasm(calx.copy(), "{dir}/wasm-src", "{root}/wasm") }
+pub fn publish(root: String, dir: String, calx: String, providers: List<(str, String)>, wasm: bool = false, extra_wasm: List<(str, String)> = []) {
+    if which("wasm-ld") != none {
+        if wasm { build_wasm(calx.copy(), "{dir}/wasm-src", "{root}/wasm", wasm_sources()) }
+        if not extra_wasm.is_empty() { build_wasm(calx.copy(), "{dir}/wasm-src", "{root}/wasm", extra_wasm) }
+    }
     let version = compile_providers("{root}/cache", dir.copy(), calx.copy(), providers)
     make_dir_all("{dir}/standin")!
     write_text("{dir}/standin/calx.calx", String(STANDIN).replace("VERSION", version))!
@@ -244,11 +250,11 @@ pub fn in_child() -> bool {
 
 /// In a test's child: its directory and builds, or none once it has published the fixtures it was
 /// asked to, the WASM providers too with `wasm`.
-pub fn child_builds(providers: List<(str, String)>, wasm: bool = false) -> (String, Builds)? {
+pub fn child_builds(providers: List<(str, String)>, wasm: bool = false, extra_wasm: List<(str, String)> = []) -> (String, Builds)? {
     let dir = variable("CALCITE_TERRAIN_DIR") ?? panic("not a terrain test's child")
     let calx = variable("CALCITE_TERRAIN_CALX") ?? panic("no calx for the child")
     if let root = variable("CALCITE_TERRAIN_PUBLISH") {
-        publish(root, dir, calx, providers, wasm)
+        publish(root, dir, calx, providers, wasm, extra_wasm)
         return none
     }
     let cache = if let prebuilt = variable("CALCITE_TERRAIN_CACHE") {
@@ -851,6 +857,11 @@ pub fn provider(dir: String, id: str, source: String) {
     write_text("{folder}/plugin.toml", "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [{capabilities}]\n")!
     write_text("{folder}/calx.toml", "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
     write_text("{folder}/{id}.calx", source.copy())!
+    if source.contains("import ridge_section.") { copy_ridge_section(folder) }
+}
+
+fn copy_ridge_section(folder: String) {
+    copy("plugins/samples/worldgen_showcase/ridge_section.calx", "{folder}/ridge_section.calx")!
 }
 
 struct Blocked {
@@ -1394,16 +1405,16 @@ fn withdraw_batch(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut Plu
 
 // The uniform flat world's server on `link` with `host`'s plugins, its spawn searched as the world
 // opens, and the Overworld's chunk context. A replay opens no folders, as a replay has none.
-fn flat_open(dir: String, setup: GenSetup, regs: Shared<Registries>, link: own Link, host: own PluginHost) -> (Network, ChunkContext) {
+pub fn terrain_server(dir: String, setup: GenSetup, regs: Shared<Registries>, link: own Link, host: own PluginHost, flat: bool = true) -> (Network, ChunkContext) {
     let lang = load_language()!
     let types = load_chat_types(vanilla_only(vanilla_jar("oracle/jars/server-26.4.jar")!), regs.value)!
     let props = ServerProperties.defaults()
-    let gen = WorldGenSettings.new_world(setup.seed, false, "minecraft:flat")
+    let gen = WorldGenSettings.new_world(setup.seed, false, if flat { "minecraft:flat" } else { "minecraft:normal" })
     var world = World.load(props, setup.seed, regs, types, gen.dimensions, setup.data, Shared(lang.copy()))!
     world.set_data(setup.data!)
     world.settings.chunk_workers = 3
     let context = world.dims[0].context.copy()!
-    assert(world.dims[0].gen == none and world.dims[0].place_gen != none, "not uniform flat")
+    assert((world.dims[0].gen == none) == flat, "unexpected generation mode")
     let login = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("test"), 1, none), motd: "test" }
     let config = Configuration.new("calcite", [], [], regs.value, [none])
@@ -1425,7 +1436,7 @@ fn flat_open(dir: String, setup: GenSetup, regs: Shared<Registries>, link: own L
 }
 
 // Halts the server, then polls until its saves and closing chunk sources are done.
-fn flat_halt(server: mut Network, net: Net) {
+pub fn terrain_server_halt(server: mut Network, net: Net) {
     server.halt()
     var events = List<Event>()
     let start = unsafe { Instant.now() }
@@ -1438,7 +1449,7 @@ fn flat_halt(server: mut Network, net: Net) {
 
 fn flat_server(dir: String, setup: GenSetup, regs: Shared<Registries>, host: own PluginHost, live: bool) {
     let net = Net.new()!
-    let (opened, context) = flat_open(dir.copy(), setup, regs, Link.live(net), host)
+    let (opened, context) = terrain_server(dir.copy(), setup, regs, Link.live(net), host)
     var server = opened
     assert(server.spawn_chosen() != live, "flat spawn skipped provider or lost fast path")
     if live {
@@ -1453,6 +1464,14 @@ fn flat_server(dir: String, setup: GenSetup, regs: Shared<Registries>, host: own
         }
         assert(server.driver.value!.host.plugins[0].guard.faults == 25, "unexpected flat spawn batch")
         if os() == "linux" {
+            // A worker's scratch heap would count toward the limit but could be freed during the read.
+            var events = List<Event>()
+            let drained = unsafe { Instant.now() }
+            while server.work_away() {
+                assert(unsafe { Instant.now() }.nanos_since(drained) < 30000000000, "flat chunk work did not drain")
+                net.poll(100, mut events)
+                for e in events { _ = server.handle(e, 0) }
+            }
             var occupied = List<Heap>()
             for _ in memory().1..1024usize { occupied.push(Heap.new(1048576)) }
             let query = "execute positioned 1024 100 0 positioned over world_surface run seed"
@@ -1466,7 +1485,7 @@ fn flat_server(dir: String, setup: GenSetup, regs: Shared<Registries>, host: own
             assert(server.rcon_reply().contains("{setup.seed}"), "managed read did not recover")
         }
     }
-    flat_halt(mut server, net)
+    terrain_server_halt(mut server, net)
     if live {
         var region = RegionStorage.new("{dir}/region", false)
         let pos = ChunkPos { x: 32, z: 0 }
@@ -1502,7 +1521,7 @@ fn flat_recorded(dir: String, builds: Builds, setup: GenSetup, regs: Shared<Regi
     recording.terrain_inputs = true
     var host = PluginHost.before_packs_with_inputs(recording, mut link)
     host.bind_registries(regs)
-    let (opened, _) = flat_open("{dir}/record", setup, regs, link, host)
+    let (opened, _) = terrain_server("{dir}/record", setup, regs, link, host)
     var server = opened
     assert(not server.spawn_chosen(), "recorded flat spawn skipped provider")
     assert(server.driver.value!.host.records_terrain(), "flat recording keeps no terrain inputs")
@@ -1520,7 +1539,7 @@ fn flat_recorded(dir: String, builds: Builds, setup: GenSetup, regs: Shared<Regi
     let before_tick = disposition(server)
     server.tick(50000000)
     assert(not server.driver.value!.host.plugins[0].enabled, "the faulting provider is still enabled after the first tick")
-    flat_halt(mut server, net)
+    terrain_server_halt(mut server, net)
     _ = server.take_logs()
     let recorded = disposition(server)
     let log = server.take_log()
@@ -1531,7 +1550,7 @@ fn flat_recorded(dir: String, builds: Builds, setup: GenSetup, regs: Shared<Regi
     var tape = Link.replay(log)!
     var back = PluginHost.before_packs_with_inputs(replaying, mut tape)
     back.bind_registries(regs)
-    let (replayed, _) = flat_open("{dir}/replay", setup, regs, tape, back)
+    let (replayed, _) = terrain_server("{dir}/replay", setup, regs, tape, back)
     var replay = replayed
     assert(replay.replay_step() and replay.replay_step(), "missing recorded commands")
     _ = replay.take_logs()
@@ -1756,6 +1775,7 @@ fn fault_identity(dir: String, builds: Builds, source: String, setup: GenSetup, 
     var paths = Set<String>()
     var messages = List<String>()
     var disabled = 0
+    host.flush_reports()
     for notice in host.take_notices() {
         if let Notice.Faulted(f) = notice {
             retained += 1
@@ -2276,16 +2296,17 @@ fn wasm_sources() -> List<(str, String)> {
 }
 
 // Builds the WASM providers with `calx` into `out`, working in `dir`.
-fn build_wasm(calx: String, dir: String, out: String) {
+fn build_wasm(calx: String, dir: String, out: String, sources: List<(str, String)>) {
     assert(which("wasm-ld") != none, "the WASM terrain providers need wasm-ld to build")
     let sdk = join(current_dir()!, "plugins/sdk").replace("\\", "/")
     make_dir_all(out.copy())!
     let into = absolute(out)!
-    for (name, source) in wasm_sources() {
+    for (name, source) in sources {
         let src = "{dir}/{name}"
         make_dir_all(src.copy())!
         write_text("{src}/calx.toml", "[package]\nname = \"ridge\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n")!
         write_text("{src}/ridge.calx", source)!
+        copy_ridge_section(src.copy())
         let args: List<String> = ["build", "--target", "wasm32", "ridge.calx", "-o", join(into.copy(), "{name}.wasm")]
         // Plugins build with calx's own compiler, not a CI wrapper.
         let built = Command.new(calx.copy()).args(args).dir(src).env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").output()!
@@ -2295,11 +2316,11 @@ fn build_wasm(calx: String, dir: String, out: String) {
 
 // The folder of the WASM providers' builds: CALCITE_TERRAIN_WASM's, which the fixtures give a
 // release worker, or built here where there's wasm-ld, else none.
-pub fn wasm_builds(dir: String, builds: Builds) -> String? {
+pub fn wasm_builds(dir: String, builds: Builds, sources: List<(str, String)> = []) -> String? {
     if let given = variable("CALCITE_TERRAIN_WASM") { return some(given) }
     if which("wasm-ld") == none { return none }
     let out = "{dir}-wasm"
-    build_wasm(builds.calx.copy(), "{dir}-wasm-src", out.copy())
+    build_wasm(builds.calx.copy(), "{dir}-wasm-src", out.copy(), if sources.is_empty() { wasm_sources() } else { sources.copy() })
     return some(out)
 }
 
@@ -2346,6 +2367,7 @@ fn wasm_panics(dir: String, builds: Builds, wasm: String, setup: GenSetup, ctx: 
     let made = generate("{dir}/jobs", setup, ctx, some(hook), 3)
     host.collect_terrain()
     var panics = 0
+    host.flush_reports()
     for notice in host.take_notices() {
         if let Notice.Faulted(f) = notice {
             assert(f.kind == FaultKind.Panicked and not f.disabled, "wrong WASM panic: {f}")
@@ -2379,6 +2401,7 @@ fn wasm_epoch(dir: String, builds: Builds, wasm: String, setup: GenSetup, ctx: C
     host.collect_terrain()
     let said = plugin_fault_time(Locale.En, 50)
     var stopped = 0
+    host.flush_reports()
     for notice in host.take_notices() {
         if let Notice.Faulted(f) = notice {
             assert(f.kind == FaultKind.OutOfFuel and not f.disabled, "wrong stop: {f}")
@@ -2418,6 +2441,7 @@ fn wasm_forced(dir: String, builds: Builds, wasm: String, setup: GenSetup, ctx: 
         var chunk = Chunk.new(ctx.table, -64, 24, ctx.format.plains)
         let (out, _) = worker.stage(0, 0, ctx.table, mut chunk)!
         let f = out.fault else panic("the spinning stage ended without a fault, forced {forcing}")
+        host.flush_reports()
         let text = read_text(f.report!)!!
         assert(f.kind == FaultKind.OutOfFuel and text.contains(said), "forced {forcing}: {f.kind.name()}, not \"{said}\": {text}")
         assert(chunk.highest_filled_section() == -1, "a stopped stage kept its writes, forced {forcing}")
