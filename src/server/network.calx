@@ -5418,6 +5418,7 @@ pub struct Network {
     journal_in: i32 = 0
     journal_batches: u64 = 0
     journal_server_tick: u64 = 0
+    rig_trace: List<String>? = none
     journal_opened_tick: u64 = 0
     journal_progress_slot: u64 = 0
     journal_durable_seq: u64 = 0
@@ -11654,6 +11655,28 @@ impl Network {
         self.lockstep_topology = some(self.lockstep_region_counts())
     }
 
+    pub fn start_live_rig_trace(mut self) {
+        self.rig_trace = some([])
+        for i in 0..self.levels.len() {
+            self.levels[i].rig_tick = self.journal_server_tick
+            self.levels[i].rig_loads = some([])
+        }
+    }
+
+    pub fn take_live_rig_trace(mut self) -> List<String> {
+        var trace = self.rig_trace.take()!
+        self.rig_trace = some([])
+        for d in 0..self.levels.len() {
+            if let loads = self.levels[d].rig_loads.take() {
+                for (tick, x, z) in loads {
+                    trace.push("load {tick} {d} {x} {z}")
+                }
+                self.levels[d].rig_loads = some([])
+            }
+        }
+        return trace
+    }
+
     pub fn finish_lockstep_dump(mut self) ! String {
         try self.link.finish_packet_dump()
         let (logical, actors) = self.lockstep_topology ?? self.lockstep_region_counts()
@@ -12445,6 +12468,11 @@ impl Network {
         }
         self.ticks += 1
         self.journal_server_tick += 1
+        if self.rig_trace != none {
+            for d in 0..self.levels.len() {
+                self.levels[d].rig_tick = self.journal_server_tick
+            }
+        }
         self.tick_rate.tick()
         self.tick_sample_out(now)
         return true
@@ -13326,6 +13354,9 @@ impl Network {
     // `PlayerChunkSender.sendChunk` (CAL-505): each synchronizer that has them sends what it has
     // of it.
     fn debug_chunk_sent(mut self, d: usize, con: mut Connection, pos: ChunkPos) {
+        if let trace = mut self.rig_trace {
+            trace.push("send {self.journal_server_tick} {d} {pos.x} {pos.z} {con.player.entity_id}")
+        }
         if not self.levels[d].debug_views.awake {
             return
         }
@@ -63627,7 +63658,9 @@ impl Network {
                     let taken = self.store_for(d, RecordKind.Entities, folders[d])
                     if let store = taken {
                         var es = self.take_entities(d)
-                        es.jobs = some(EntityJobs.entities_with_store(store, compression, waker, self.link.recording()))
+                        var jobs = EntityJobs.entities_with_store(store, compression, waker, self.link.recording())
+                        if self.deterministic_saves { jobs.enable_deterministic_saves() }
+                        es.jobs = some(jobs)
                         self.put_entities(d, es)
                         opened = true
                     }
@@ -63674,7 +63707,9 @@ impl Network {
                     ok(waker) => {
                         let taken = self.store_for(d, RecordKind.Poi, folders[d])
                         if let store = taken {
-                            jobs = some(EntityJobs.with_store(store, compression, waker))
+                            var io = EntityJobs.with_store(store, compression, waker)
+                            if self.deterministic_saves { io.enable_deterministic_saves() }
+                            jobs = some(io)
                         } else {
                             refused = true
                         }
@@ -72355,6 +72390,9 @@ impl Network {
         }
         if self.uuid_refused(d, "Mob", m.living.body) {
             return
+        }
+        if let trace = mut self.rig_trace {
+            trace.push("spawn {self.journal_server_tick} {d} {m.living.body.id} {m.species} {m.living.body.x} {m.living.body.y} {m.living.body.z}")
         }
         self.entries += 1
         var mb = m
@@ -85533,7 +85571,7 @@ impl Network {
         // Ranked from the chunk the player's in, `player.chunkPosition()`, not their view's center
         // (CAL-1351).
         let player_chunk = ChunkPos.containing(con.player.x, con.player.z)
-        let batch = con.player.sender.next_batch_at(mut self.spiral, mut self.levels[d], player_chunk)
+        let batch = con.player.sender.next_batch_at(mut self.spiral, mut self.levels[d], player_chunk, self.rig_trace != none)
         let (waited, lost) = self.levels[d].take_light_waited()
         self.light_waits_back(d)
         if lost {
