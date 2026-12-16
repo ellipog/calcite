@@ -53,7 +53,7 @@ La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la 
 | [Providers](provider.md) | Claiming game systems to wrap or replace, and calling the next provider or vanilla's. |
 | [Worldgen](worldgen.md) | A chunk stage's sections, heightmaps, entities and block entities, in a worldgen context. |
 | [Objetos virtuales](virtual.md) | Objetos que solo se representan mediante paquetes y se muestran a jugadores seleccionados. |
-| [Async I/O](async.md) | Off-tick I/O whose completions enter the tick as recorded inputs, so `--replay` reproduces them without the outside world (D21). |
+| [E/S asíncrona](async.md) | E/S fuera del tick. Sus resultados entran en el tick como entradas registradas, de modo que `--replay` los reproduce sin depender del exterior (D21). |
 | [Protocol and connections](net.md) | Raw packets, the handshake, custom payload channels, configuration tasks, registry remapping and login decisions. Raw packet functions are protocol-pinned. |
 | [RPC de administración](rpc.md) | Métodos que un plugin añade a la API JSON-RPC del servidor de administración para que sus clientes los llamen. |
 | [Eventos](events.md) | Todos los eventos, sus ámbitos y sus campos. |

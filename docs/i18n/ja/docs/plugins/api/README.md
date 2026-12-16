@@ -53,7 +53,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | [Providers](provider.md) | Claiming game systems to wrap or replace, and calling the next provider or vanilla's. |
 | [Worldgen](worldgen.md) | A chunk stage's sections, heightmaps, entities and block entities, in a worldgen context. |
 | [仮想オブジェクト](virtual.md) | 指定したプレイヤーにパケットだけで表示するオブジェクト。 |
-| [Async I/O](async.md) | Off-tick I/O whose completions enter the tick as recorded inputs, so `--replay` reproduces them without the outside world (D21). |
+| [非同期 I/O](async.md) | ティック処理の外で行う I/O。完了は記録された入力としてティックに渡るため、`--replay` は外部環境なしで再現できます (D21)。 |
 | [Protocol and connections](net.md) | Raw packets, the handshake, custom payload channels, configuration tasks, registry remapping and login decisions. Raw packet functions are protocol-pinned. |
 | [管理 RPC](rpc.md) | プラグインが管理サーバーの JSON-RPC API に追加し、管理クライアントが呼び出すメソッド。 |
 | [イベント](events.md) | 全イベントとそのスコープ、フィールド。 |
