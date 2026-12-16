@@ -166,6 +166,7 @@ export const STORE_ZH: StoreDict = {
 		revoked: '撤销时间',
 		takenDown: '下架时间',
 		withdrawnBy: '撤回人',
+		anAdmin: '管理员',
 		reason: '原因',
 		bundle: '包详情',
 		size: '大小',

@@ -171,6 +171,7 @@ export const STORE_PT: StoreDict = {
 		revoked: 'Revogado',
 		takenDown: 'Removido',
 		withdrawnBy: 'Retirado por',
+		anAdmin: 'Administrador',
 		reason: 'Motivo',
 		bundle: 'Detalhes do pacote',
 		size: 'Tamanho',

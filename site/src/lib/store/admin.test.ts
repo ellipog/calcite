@@ -173,7 +173,7 @@ test('a withdrawn release shows how, when, by whom and why, as text', () => {
 	const gone = render({});
 	assert.ok(gone.includes('<dt>Taken down</dt><dd>Jan 1, 1970, 00:03 UTC</dd>'), gone);
 	assert.ok(gone.includes('<dt>Withdrawn by</dt><dd>@mod-ann</dd>'), gone);
-	assert.ok(render({ revoked_by: { provider: 'github', account_id: '3' } }).includes('<dt>Withdrawn by</dt><dd>GitHub 3</dd>'), 'no login yet');
+	assert.ok(render({ revoked_by: { provider: 'github', account_id: '3' } }).includes('<dt>Withdrawn by</dt><dd>Admin</dd>'), 'no login yet');
 	assert.ok(gone.includes('<dt>Reason</dt><dd>&lt;b&gt;Malware&lt;/b&gt;</dd>'), gone);
 	assert.ok(!gone.includes('>Take down<') && !gone.includes('>Revoke<'), gone);
 	const revoked = render({ taken_down: false, revoked_reason: null });

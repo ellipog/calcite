@@ -127,6 +127,7 @@ export interface AdminDict {
 	revoked: string;
 	takenDown: string;
 	withdrawnBy: string;
+	anAdmin: string;
 	reason: string;
 	bundle: string;
 	size: string;
@@ -464,6 +465,7 @@ export const STORE_EN: StoreDict = {
 		revoked: 'Revoked',
 		takenDown: 'Taken down',
 		withdrawnBy: 'Withdrawn by',
+		anAdmin: 'Admin',
 		reason: 'Reason',
 		bundle: 'Bundle details',
 		size: 'Size',

@@ -166,6 +166,7 @@ export const STORE_JA: StoreDict = {
 		revoked: '取り消し日時',
 		takenDown: '取り下げ日時',
 		withdrawnBy: '撤回した人',
+		anAdmin: '管理者',
 		reason: '理由',
 		bundle: 'バンドルの詳細',
 		size: 'サイズ',
