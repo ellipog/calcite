@@ -401,7 +401,11 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 [提供者参考](../../../../../docs/plugins/api/providers.md)给出了每个操作的输入和输出字节。
 
-当前已路由：`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"permissions"`、`"physics"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage`、`invulnerability` 和 `knockback` 会被调用。`"block_rules"` 的操作中只有 `neighbor_changed` 会被调用。
+当前已路由：`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"permissions"`、`"physics"`、`"spawning"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage`、`invulnerability` 和 `knockback` 会被调用。`"block_rules"` 的操作中只有 `neighbor_changed` 会被调用。
+
+为 `spawning` 的 `natural` 声明 `minecraft:monster` 等带命名空间的生物类别，或为 `special` 声明 `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege` 或 `minecraft:wandering_trader`。仅在类别满足条件或特殊生成到期时调用。上限只读。两种操作均返回二进制 NBT 列表（空列表阻止本次生成），或返回字节 `0` 交给原版。委托返回该标记，不会在调用中生成实体。刷怪笼、试炼刷怪笼、矿车、袭击及区块生成时的刷怪不在此范围内。
+
+替换巡逻队时，首个通过检查的掠夺者担任队长，服务器按原版方式初始化这些掠夺者。替换行商时，服务器为每个通过检查的行商设置家园、为它牵引的两只羊驼寻找生成位置，并重置行商生成概率。
 
 `"physics"` 在已声明类型的、由服务器控制的生物自行移动时，于碰撞检测前调用 `move`。请声明具体的原版生物类型。包装层按优先级和加载顺序运行，之后运行选中的替代实现。只读调用接收生物的实时快照和预期位移。返回每轴最多 10 格的有限向量，或在不改变原位移的情况下委托。无效结果回退到原版行为。碰撞、坠落伤害、方块效果以及玩家、载具和弹射物的移动不变。
 

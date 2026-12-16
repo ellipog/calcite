@@ -194,6 +194,8 @@ Every page also sends `Strict-Transport-Security` for the domain and its subdoma
 
 ## Deploying
 
+See [Store operations](../docs/store-operations.md) for the Store's directory service, private deployment, and backups.
+
 The site is self-hosted on Elliot's VPS behind Cloudflare; any host that runs Next.js 16 works.
 
 - **What it needs:** the whole repo checked out, since the site reads `../docs`, `../bench`, `../cases`, `../plugins`, `../rig` and `../src` as it builds. Then `bun install` and `bun run build` in `site/`, and `next start` to serve it.

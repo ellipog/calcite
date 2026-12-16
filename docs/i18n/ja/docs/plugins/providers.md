@@ -401,7 +401,11 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 各操作の入力と出力のバイト列は[プロバイダーリファレンス](../../../../../docs/plugins/api/providers.md)にあります。
 
-現在ルーティングされるもの：`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"permissions"`、`"physics"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。`"worldgen"` の操作のうち呼び出されるのは `stage` だけで、それも `terrain` ステージに対してのみです。`"combat"` の操作のうち呼び出されるのは `damage`、`invulnerability`、`knockback` だけです。`"block_rules"` の操作のうち呼び出されるのは `neighbor_changed` だけです。
+現在ルーティングされるもの：`"block_rules"`、`"combat"`、`"fluid_rules"`、`"mob_ai"`、`"permissions"`、`"physics"`、`"spawning"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。`"worldgen"` の操作のうち呼び出されるのは `stage` だけで、それも `terrain` ステージに対してのみです。`"combat"` の操作のうち呼び出されるのは `damage`、`invulnerability`、`knockback` だけです。`"block_rules"` の操作のうち呼び出されるのは `neighbor_changed` だけです。
+
+`spawning` の `natural` は `minecraft:monster` などの名前空間付きモブ分類を、`special` は `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege`、`minecraft:wandering_trader` を対象にします。条件を満たした分類や実行時期を迎えた特殊スポーンだけが呼び出されます。上限は読み取り専用です。両操作はバイナリ NBT リスト（空なら抑制）か、バニラに任せるバイト `0` を返します。委譲は呼び出し中にスポーンせず、このマーカーを返します。スポナーブロック、試練のスポナー、トロッコ、襲撃、チャンク生成時のスポーンは対象外です。
+
+巡回隊を置き換えると、最初に受理されたピリジャーが隊長になり、サーバーはピリジャーにバニラの巡回設定を適用します。行商人を置き換えると、受理された行商人ごとに拠点を設定し、リードでつながる 2 頭のラマの出現場所を探し、行商人の出現確率をリセットします。
 
 `"physics"` は、取得した種類のサーバー制御 Mob が自力で移動するとき、衝突判定の前に `move` を呼び出します。バニラの Mob の種類を個別に取得します。ラップは優先度順、同順位なら読み込み順で実行され、その後に選ばれた置き換えが実行されます。読み取り専用の呼び出しには現在の Mob のスナップショットと予定変位が渡されます。各軸で最大 10 ブロックの有限ベクトルを返すか、元の変位を変更せずに委譲します。不正な応答ではバニラに戻ります。衝突、落下ダメージ、ブロック効果、プレイヤー・乗り物・投射物の移動はバニラのままです。
 

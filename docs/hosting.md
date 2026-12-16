@@ -7,6 +7,8 @@ description: Hot restarts, crash recovery, the rescue journal, and hosting.
 
 Calcite is open source under the [MIT License](../LICENSE). Anyone may run or offer Calcite, including hosting companies and control panels, with no separate license or registration needed. Keep `LICENSE` and `NOTICE` with copies you distribute, as the MIT License requires.
 
+For the plugin directory and publishing site, see [Store operations](store-operations.md).
+
 ## Hot restarts
 
 A hot restart replaces the running server with a new process, a new build or the same one, and the players stay connected. They don't see a loading screen and aren't sent their chunks again. The world stops for a moment, about as long as a lag spike, and then play goes on.
