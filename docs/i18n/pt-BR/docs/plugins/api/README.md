@@ -48,7 +48,7 @@ A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a ta
 | [Configuração](config.md) | O arquivo `config.toml` do plugin. |
 | [Tarefas](task.md) | Tarefas agendadas e recorrentes que acompanham o dono entre regiões. |
 | [Mensagens](message.md) | Mensagens entre instâncias do mesmo plugin e para outros plugins, entregues na barreira em ordem fixa (D16, D50). |
-| [Services](service.md) | Typed services one plugin exports and others call, native or WASM alike. |
+| [Serviços](service.md) | Serviços tipados que um plugin exporta e outros chamam, sejam eles nativos ou WASM. |
 | [Registros personalizados](registry.md) | Entradas personalizadas de registro que só podem ser acrescentadas, registradas ao carregar o plugin, antes de carregar o mundo. |
 | [Providers](provider.md) | Claiming game systems to wrap or replace, and calling the next provider or vanilla's. |
 | [Worldgen](worldgen.md) | A chunk stage's sections, heightmaps, entities and block entities, in a worldgen context. |

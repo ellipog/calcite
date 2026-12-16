@@ -48,7 +48,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | [設定](config.md) | プラグインの設定ファイル `config.toml`。 |
 | [タスク](task.md) | 所有者に追従してリージョン間を移動する遅延タスクと繰り返しタスク。 |
 | [メッセージ](message.md) | 同じプラグインのインスタンス間や別のプラグインに送るメッセージ。バリアで決まった順序で配信します (D16、D50)。 |
-| [Services](service.md) | Typed services one plugin exports and others call, native or WASM alike. |
+| [サービス](service.md) | あるプラグインがエクスポートし、他のプラグインが呼び出す型付きサービス。ネイティブでも WASM でも使えます。 |
 | [カスタムレジストリ](registry.md) | プラグインのロード時、ワールドのロード前に登録する追記専用のカスタムレジストリエントリー。 |
 | [Providers](provider.md) | Claiming game systems to wrap or replace, and calling the next provider or vanilla's. |
 | [Worldgen](worldgen.md) | A chunk stage's sections, heightmaps, entities and block entities, in a worldgen context. |
