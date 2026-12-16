@@ -44,7 +44,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | [Events](event.md) | Subscribing to events, changing and cancelling the current one, and plugin-defined events. |
 | [命令](command.md) | 加载时注册 Brigadier 命令树、回复发送者以及运行控制台命令。 |
 | [权限](permission.md) | 按管理员级别设置权限节点的默认值，以及检查权限。 |
-| [Persistent and session data](data.md) | Host-owned NBT records per player, entity, chunk, world or the global instance, saved beside the world and in the rescue journal (D36). |
+| [持久数据和会话数据](data.md) | 由宿主存储、按玩家、实体、区块、世界或全局实例划分的 NBT 记录，随世界保存并记入救援日志（D36）。 |
 | [配置](config.md) | 插件的 `config.toml` 文件。 |
 | [任务](task.md) | 跟随所有者跨区域移动的延迟任务和重复任务。 |
 | [消息](message.md) | 在同一插件的实例之间或向其他插件发送的消息，在屏障处按固定顺序投递（D16、D50）。 |

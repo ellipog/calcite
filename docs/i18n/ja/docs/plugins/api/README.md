@@ -44,7 +44,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | [Events](event.md) | Subscribing to events, changing and cancelling the current one, and plugin-defined events. |
 | [コマンド](command.md) | ロード時の Brigadier コマンドツリー登録、送信者への返信、コンソールコマンドの実行。 |
 | [権限](permission.md) | オペレーターレベルに応じた既定値を持つ権限ノードと、その確認。 |
-| [Persistent and session data](data.md) | Host-owned NBT records per player, entity, chunk, world or the global instance, saved beside the world and in the rescue journal (D36). |
+| [永続データとセッションデータ](data.md) | プレイヤー、エンティティ、チャンク、ワールド、グローバルインスタンスごとにホストが管理する NBT レコード。ワールドに付随して保存し、復旧ジャーナルにも記録します (D36)。 |
 | [設定](config.md) | プラグインの設定ファイル `config.toml`。 |
 | [タスク](task.md) | 所有者に追従してリージョン間を移動する遅延タスクと繰り返しタスク。 |
 | [メッセージ](message.md) | 同じプラグインのインスタンス間や別のプラグインに送るメッセージ。バリアで決まった順序で配信します (D16、D50)。 |
