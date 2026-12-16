@@ -168,6 +168,8 @@ test('a withdrawn release shows how, when, by whom and why, as text', () => {
 		revoked_by: { provider: 'github', account_id: '3', login: 'mod-ann' },
 		revoked_reason: '<b>Malware</b>',
 		taken_down: true,
+		release_notes: null,
+		tag: null,
 	};
 	const admin = { token: 'tok', version: 0, pending: [], reloadPending: async () => {}, run: async () => true, fail: () => {}, busy: false };
 	const render = (over: Partial<ReleaseDetails>) =>
