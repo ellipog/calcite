@@ -41,9 +41,11 @@ import server.play.{World}
 import server.status.{ServerStatus}
 import server.users.{UserCache}
 import std.fs.{remove_dir_all, temp_dir}
-import std.net.{Net, Conn, Event}
+import std.net.{Net, Conn}
 import std.time.{Timestamp}
 import test.login.{forwarded}
+import test.support.loopback
+import test.support.loopback.{Peer}
 
 fn check(got: String, want: String, what: String) {
     if got != want {
@@ -473,13 +475,39 @@ fn packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
 
 struct Client {
     conn: Conn
+    server_conn: Conn? = none
     codec: Codec
-    closed: bool
+    closed: bool = false
+    sent: u64 = 0
+    frames: List<List<u8>> = []
+}
+
+impl Peer for Client {
+    fn ends(self) -> (Conn, Conn?) { return (self.conn, self.server_conn) }
+    fn bytes_sent(self) -> u64 { return self.sent }
+    fn is_closed(self) -> bool { return self.closed }
+    fn disconnected(mut self) { self.closed = true }
+    fn server_closed(mut self) { self.server_conn = none }
+    fn compressing(self) -> bool { return self.codec.compressing() }
+
+    fn receive(mut self, net: Net) -> bool {
+        _ = self.codec.read_from(net, self.conn)
+        var fenced = false
+        while let data = self.codec.next()! {
+            if loopback.fence(data) { fenced = true }
+            else { self.frames.push(data) }
+        }
+        return fenced
+    }
 }
 
 impl Client {
+    fn frame(mut self) -> List<u8>? {
+        return if self.frames.is_empty() { none } else { some(self.frames.remove(0)) }
+    }
+
     fn next(mut self) -> String {
-        let got = match self.codec.next()! {
+        let got = match self.frame() {
             some(b) => b,
             none => return if self.closed { String("closed") } else { String("nothing") },
         }
@@ -492,45 +520,23 @@ impl Client {
 struct Rig {
     net: Net
     server: Network
-    client: Client
+    clients: List<Client>
     now: u64
 }
 
 impl Rig {
     fn settle(mut self) {
-        // A quiet socket can still have command trees waiting on the codec workers.
-        var quiet = 0
-        loop {
-            var events = List<Event>()
-            self.net.poll(10, mut events)
-            if events.is_empty() {
-                quiet += 1
-                if quiet >= 2 and self.server.chunks_away() == 0 and self.server.sends_away() == 0 {
-                    return
-                }
-                yes(quiet < 6000, "plugin TCP fixture still waiting for chunk or codec workers after 60 seconds")
-            } else {
-                quiet = 0
-            }
-            for e in events {
-                if self.server.handle(e, self.now) {
-                    continue
-                }
-                match e {
-                    Event.Received(c) => if c == self.client.conn {
-                        _ = self.client.codec.read_from(self.net, c)
-                    },
-                    Event.Closed(c) => if c == self.client.conn {
-                        self.client.closed = true
-                    },
-                    _ => {},
-                }
-            }
-        }
+        loopback.settle(self.net, mut self.server, self.now, mut self.clients)
+    }
+
+    fn write(mut self, framed: own List<u8>) {
+        self.clients[0].sent += u64(framed.len())
+        self.net.write(self.clients[0].conn, framed)
     }
 
     fn send(mut self, p: own List<u8>) {
-        self.net.write(self.client.conn, self.client.codec.encode(p)!)
+        let frame = self.clients[0].codec.encode(p)!
+        self.write(frame)
         self.settle()
     }
 
@@ -579,7 +585,8 @@ fn connect_with(config: own Configuration, with: NetHooks?, host: own PluginHost
     }
     let port = server.listen("127.0.0.1", 0)!
     let conn = net.connect("127.0.0.1", port)!
-    var rig = Rig { net: net, server: server, client: Client { conn: conn, codec: Codec.new(), closed: false }, now: 0 }
+    var rig = Rig { net: net, server: server, clients: [Client { conn: conn, codec: Codec.new() }], now: 0 }
+    rig.clients[0].server_conn = some(loopback.accept(rig.net, mut rig.server, rig.now, mut rig.clients))
     rig.settle()
     // Only a successful startup lookup lets the plugin replace Status with Login.
     let intent = if startup { ClientIntent.Status } else { ClientIntent.Login }
@@ -588,19 +595,19 @@ fn connect_with(config: own Configuration, with: NetHooks?, host: own PluginHost
     if startup { rig.tick(50) }
     rig.send(packet(ServerboundHello { name: "Steve", profile_id: Uuid.new(0, 0) }, State.Login))
     if let name = forwarded_name {
-        var r = Reader.new(rig.client.codec.next()!!)
+        var r = Reader.new(rig.clients[0].frame()!)
         yes(r.varint()! == ClientboundCustomQuery.id(State.Login), "Velocity query")
         let query = ClientboundCustomQuery.read(mut r)!
         rig.send(packet(ServerboundCustomQueryAnswer { transaction_id: query.transaction_id, payload: forwarded("proxy", 4, "203.0.113.7", name) }, State.Login))
     }
     rig.tick(50)
-    check(rig.client.next()[..2], "2:", "the login's finished")
+    check(rig.clients[0].next()[..2], "2:", "the login's finished")
     rig.send(packet(ServerboundLoginAcknowledged {}, State.Login))
     return rig
 }
 
 fn expect_team(rig: mut Rig, name: String) {
-    while let data = rig.client.codec.next()! {
+    while let data = rig.clients[0].frame() {
         var reader = Reader.new(data)
         if reader.varint()! != ClientboundSetPlayerTeam.id(State.Play) { continue }
         let update = ClientboundSetPlayerTeam.read(mut reader)!
@@ -612,7 +619,7 @@ fn expect_team(rig: mut Rig, name: String) {
 fn forwarded_directory(host: own PluginHost) -> PluginHost {
     var rig = connect(none, none, none, some(String("\u{73a9}").repeat(6)))
     opening(mut rig, none)
-    check(rig.client.next(), "3:", "configuration ends")
+    check(rig.clients[0].next(), "3:", "configuration ends")
     rig.server.install_plugins(host)
     rig.send(packet(ServerboundFinishConfiguration {}, State.Configuration))
     rig.tick(50)
@@ -623,11 +630,11 @@ fn forwarded_directory(host: own PluginHost) -> PluginHost {
 fn carried_team(host: own PluginHost) -> PluginHost {
     var old = joined(none)
     opening(mut old, none)
-    check(old.client.next(), "3:", "configuration ends")
+    check(old.clients[0].next(), "3:", "configuration ends")
     old.send(packet(ServerboundFinishConfiguration {}, State.Configuration))
     old.tick(50)
     yes(old.server.players_online() == 1, "player to carry")
-    if old.net.socket(old.client.conn) == none { return host }
+    if old.net.socket(old.clients[0].conn) == none { return host }
     let handoff = old.server.handed(old.net, -1, 0, none, 0, old.now)
     var players = handoff.players
     let net = Net.new()!
@@ -640,7 +647,8 @@ fn carried_team(host: own PluginHost) -> PluginHost {
     yes(server.ready(), "preparation tick finished")
     server.stage_handed(players, 0)
     yes(server.staged_ready() and server.adopt_handed(net, players, [], 0) == 1, "adopted player")
-    var rig = Rig { net: net, server: server, client: Client { conn: client, codec: Codec.new(), closed: false }, now: 0 }
+    let peer = server.open_conns()[0]
+    var rig = Rig { net: net, server: server, clients: [Client { conn: client, server_conn: some(peer), codec: Codec.new() }], now: 0 }
     rig.tick(50)
     expect_team(mut rig, "first_tick")
     check(rewrites(mut rig), "testmod:handshake=rewritten listed", "a rewritten command after a restart")
@@ -657,7 +665,7 @@ fn rewrites(rig: mut Rig) -> String {
     rig.send(packet(ServerboundChatCommand { command: "rewrite" }, State.Play))
     rig.tick(50)
     var replies = List<String>()
-    while let bytes_in = rig.client.codec.next()! {
+    while let bytes_in = rig.clients[0].frame() {
         var reader = Reader.new(bytes_in)
         let pid = reader.varint()!
         if pid == ClientboundSystemChat.id(State.Play) {
@@ -682,8 +690,8 @@ pub fn loaded_tcp(host: own PluginHost, registries: Shared<Registries>) {
     let after_restart = carried_team(host)
     var rig = connect(none, some(forwarded_directory(after_restart)), some(registries.copy()), none, true)
     opening(mut rig, some(String("testmod:handshake")))
-    check(rig.client.next(), payload("testmod:handshake", "hello"), "loaded task's question")
-    check(rig.client.next(), "nothing", "waiting for the loaded task")
+    check(rig.clients[0].next(), payload("testmod:handshake", "hello"), "loaded task's question")
+    check(rig.clients[0].next(), "nothing", "waiting for the loaded task")
     var live = 0u64
     for slot in 0..16usize {
         let handle = connection_handle(slot, 0).raw
@@ -701,20 +709,20 @@ pub fn loaded_tcp(host: own PluginHost, registries: Shared<Registries>) {
         }
         rig.server.flush_plugin_posts()
         rig.tick(50)
-        check(rig.client.next(), payload("testmod:handshake", "post"), "region/global payload")
+        check(rig.clients[0].next(), payload("testmod:handshake", "post"), "region/global payload")
     }
     rig.send(packet(ServerboundCustomPayload { channel: Identifier { namespace: "testmod", path: "handshake" }, payload: bytes("ok") }, State.Configuration))
     rig.tick(50)
-    check(rig.client.next(), "3:", "the loaded task finished")
+    check(rig.clients[0].next(), "3:", "the loaded task finished")
     var access = Access.empty(false)
     access.op(GameProfile.offline("Steve").id, 4)
     rig.server.set_access(access)
     // Finish and the first command arrive together, before the next global tick.
     net_players(mut rig.server, 0)
     let command = packet(ServerboundChatCommand { command: "gamemode creative" }, State.Play)
-    var burst = rig.client.codec.encode(packet(ServerboundFinishConfiguration {}, State.Configuration))!
-    burst.extend(rig.client.codec.encode(command.copy())!)
-    rig.net.write(rig.client.conn, burst)
+    var burst = rig.clients[0].codec.encode(packet(ServerboundFinishConfiguration {}, State.Configuration))!
+    burst.extend(rig.clients[0].codec.encode(command.copy())!)
+    rig.write(burst)
     rig.settle()
     rig.tick(50)
     var team = false
@@ -722,7 +730,7 @@ pub fn loaded_tcp(host: own PluginHost, registries: Shared<Registries>) {
     var denied = false
     var levels = List<i8>()
     var abilities = List<Abilities>()
-    while let bytes_in = rig.client.codec.next()! {
+    while let bytes_in = rig.clients[0].frame() {
         var reader = Reader.new(bytes_in)
         let pid = reader.varint()!
         if pid == ClientboundPlayerAbilities.id(State.Play) {
@@ -755,7 +763,7 @@ pub fn loaded_tcp(host: own PluginHost, registries: Shared<Registries>) {
     rig.send(command)
     rig.tick(50)
     var changed = false
-    while let bytes_in = rig.client.codec.next()! {
+    while let bytes_in = rig.clients[0].frame() {
         var reader = Reader.new(bytes_in)
         let pid = reader.varint()!
         if pid == ClientboundEntityEvent.id(State.Play) {
@@ -770,8 +778,8 @@ pub fn loaded_tcp(host: own PluginHost, registries: Shared<Registries>) {
     check(rewrites(mut rig), "testmod:handshake=rewritten listed", "a cancelled command and a rewritten one")
     for _ in 0..2 {
         rig.send(packet(ServerboundContainerClick { container_id: 0, state_id: 0, slot: 0, button: 0, input: 0, rest: [0u8, 0] }, State.Play))
-        check(rig.client.next(), "{clientbound_id(State.Play, "custom_payload")}:{s("testmod:handshake")}{hex(bytes("click kept"))}", "the observer sees the original click")
-        yes(not rig.client.closed, "an unreadable replacement doesn't disconnect the client")
+        check(rig.clients[0].next(), "{clientbound_id(State.Play, "custom_payload")}:{s("testmod:handshake")}{hex(bytes("click kept"))}", "the observer sees the original click")
+        yes(not rig.clients[0].closed, "an unreadable replacement doesn't disconnect the client")
     }
     rig.tick(50)
     if let d = mut rig.server.driver.value {
@@ -784,7 +792,7 @@ pub fn loaded_tcp(host: own PluginHost, registries: Shared<Registries>) {
         }
         yes(rejected == 1, "only one warning for two rejected clicks, got {rejected}")
     }
-    while let _ = rig.client.codec.next()! {}
+    while let _ = rig.clients[0].frame() {}
     var driver = rig.server.driver.value.take()
     var h = driver!.host.bindings.net_hooks()
     var spent = ConnHooks { handle: connection_handle(0, 9).raw }
@@ -828,7 +836,7 @@ pub fn loaded_tcp(host: own PluginHost, registries: Shared<Registries>) {
     rig.server.set_access(Access.empty(false))
     rig.tick(50)
     levels.clear()
-    while let data = rig.client.codec.next()! {
+    while let data = rig.clients[0].frame() {
         var reader = Reader.new(data)
         if reader.varint()! == ClientboundEntityEvent.id(State.Play) {
             let event = ClientboundEntityEvent.read(mut reader)!
@@ -836,14 +844,14 @@ pub fn loaded_tcp(host: own PluginHost, registries: Shared<Registries>) {
         }
     }
     yes(levels == [2], "session grant without a permanent op: {levels}")
-    var batch = rig.client.codec.encode(packet(ServerboundCustomPayload { channel: channel, payload: bytes("bad") }, State.Play))!
-    batch.extend(rig.client.codec.encode(packet(ServerboundChatCommand { command: "gamemode creative" }, State.Play))!)
-    rig.net.write(rig.client.conn, batch)
+    var batch = rig.clients[0].codec.encode(packet(ServerboundCustomPayload { channel: channel, payload: bytes("bad") }, State.Play))!
+    batch.extend(rig.clients[0].codec.encode(packet(ServerboundChatCommand { command: "gamemode creative" }, State.Play))!)
+    rig.write(batch)
     rig.settle()
     rig.tick(50)
     denied = false
     changed = false
-    while let data = rig.client.codec.next()! {
+    while let data = rig.clients[0].frame() {
         var reader = Reader.new(data)
         let pid = reader.varint()!
         if pid == ClientboundEntityEvent.id(State.Play) {
@@ -885,10 +893,10 @@ pub fn showcase_tcp(host: own PluginHost, version: u8?) {
     let registries = Registries { synced: [Registry.new(damage.copy(), true)], builtin: [] }
     let config = Configuration.with_plugins("calcite", [], [id("vanilla")], registries, [some(core())], some(host.bindings.custom.copy()))!
     var rig = connect_with(config, none, some(host), none, none, false)
-    check(rig.client.next(), "1:{s("minecraft:brand")}{s("calcite")}", "the brand")
-    check(rig.client.next(), "13:01{s("minecraft:vanilla")}", "the features")
-    check(rig.client.next(), payload("minecraft:register", channel.to_string()), "showcase channel announced")
-    check(rig.client.next(), "15:01{s("minecraft")}{s("core")}{s("26.4")}", "the packs offered")
+    check(rig.clients[0].next(), "1:{s("minecraft:brand")}{s("calcite")}", "the brand")
+    check(rig.clients[0].next(), "13:01{s("minecraft:vanilla")}", "the features")
+    check(rig.clients[0].next(), payload("minecraft:register", channel.to_string()), "showcase channel announced")
+    check(rig.clients[0].next(), "15:01{s("minecraft")}{s("core")}{s("26.4")}", "the packs offered")
     if version != none {
         rig.send(packet(ServerboundCustomPayload { channel: Identifier.parse("minecraft:register")!, payload: channel.to_string().to_bytes() }, State.Configuration))
     }
@@ -897,7 +905,7 @@ pub fn showcase_tcp(host: own PluginHost, version: u8?) {
     var synced = false
     var challenged = false
     var refused = false
-    while let data_in = rig.client.codec.next()! {
+    while let data_in = rig.clients[0].frame() {
         var r = Reader.new(data_in)
         let pid = r.varint()!
         if pid == ClientboundRegistryData.id(State.Configuration) {
@@ -919,25 +927,25 @@ pub fn showcase_tcp(host: own PluginHost, version: u8?) {
     }
     yes(synced and challenged == (version != none) and refused == (version == none), "registry sync and initial negotiation")
     if let answer = version {
-        yes(not rig.client.closed, "announcing client waits for its reply")
+        yes(not rig.clients[0].closed, "announcing client waits for its reply")
         rig.send(packet(ServerboundCustomPayload { channel: channel, payload: [answer] }, State.Configuration))
         rig.tick(50)
         if answer == 1 {
-            check(rig.client.next(), "{ClientboundFinishConfiguration.id(State.Configuration)}:", "compatible reply finishes configuration")
+            check(rig.clients[0].next(), "{ClientboundFinishConfiguration.id(State.Configuration)}:", "compatible reply finishes configuration")
             rig.send(packet(ServerboundFinishConfiguration {}, State.Configuration))
             rig.tick(50)
             var entered = false
-            while let data_in = rig.client.codec.next()! {
+            while let data_in = rig.clients[0].frame() {
                 var r = Reader.new(data_in)
                 if r.varint()! == ClientboundLogin.id(State.Play) { entered = true }
             }
-            yes(entered and not rig.client.closed, "compatible client enters Play")
+            yes(entered and not rig.clients[0].closed, "compatible client enters Play")
         } else {
-            var r = Reader.new(rig.client.codec.next()!!)
+            var r = Reader.new(rig.clients[0].frame()!)
             yes(r.varint()! == ClientboundDisconnect.id(State.Configuration), "incompatible version disconnects before Play")
         }
     }
-    if version != some(1u8) { yes(rig.client.closed, "refused client socket closes") }
+    if version != some(1u8) { yes(rig.clients[0].closed, "refused client socket closes") }
     if let d = mut rig.server.driver.value { d.host.shutdown() }
 }
 
@@ -947,44 +955,44 @@ fn opening(rig: mut Rig, register: String?) {
 }
 
 fn opening_with_item(rig: mut Rig, register: String?, item: u8) {
-    check(rig.client.next(), "1:{s("minecraft:brand")}{s("calcite")}", "the brand")
-    check(rig.client.next(), "13:01{s("minecraft:vanilla")}", "the features")
+    check(rig.clients[0].next(), "1:{s("minecraft:brand")}{s("calcite")}", "the brand")
+    check(rig.clients[0].next(), "13:01{s("minecraft:vanilla")}", "the features")
     if let names = register {
-        check(rig.client.next(), payload(String("minecraft:register"), names), "the plugins' channels")
+        check(rig.clients[0].next(), payload(String("minecraft:register"), names), "the plugins' channels")
     }
-    check(rig.client.next(), "15:01{s("minecraft")}{s("core")}{s("26.4")}", "the packs offered")
-    check(rig.client.next(), "nothing", "nothing more before the client answers")
+    check(rig.clients[0].next(), "15:01{s("minecraft")}{s("core")}{s("26.4")}", "the packs offered")
+    check(rig.clients[0].next(), "nothing", "nothing more before the client answers")
     rig.send(packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
     rig.tick(50)
-    check(rig.client.next()[..2], "7:", "the cat variants")
-    check(rig.client.next(), "14:01{s("minecraft:item")}01{s("testmod:solid")}01{hex([item])}", "the tags")
+    check(rig.clients[0].next()[..2], "7:", "the cat variants")
+    check(rig.clients[0].next(), "14:01{s("minecraft:item")}01{s("testmod:solid")}01{hex([item])}", "the tags")
 }
 
 fn over_tcp() {
     // Without hooks, configuration goes as it does with no plugins.
     var plain = joined(none)
     opening(mut plain, none)
-    check(plain.client.next(), "3:", "configuration ends")
+    check(plain.clients[0].next(), "3:", "configuration ends")
     var remapped = NetHooks()
     yes(remapped.server_remap.set(REGISTRY_ITEM, [1, 0, 0, 0, 7, 0, 0, 0]) == STATUS_OK, "item remap")
     var other = joined(some(remapped))
     opening_with_item(mut other, none, 7)
-    check(other.client.next(), "3:", "remapped configuration ends")
+    check(other.clients[0].next(), "3:", "remapped configuration ends")
     let empty = temp_dir()!
     let host = PluginHost.boot(Settings { dir: empty.copy(), cache: "" }, [], some(Shared(Registries { synced: [], builtin: [] })))
     yes(host.load_order.is_empty() and not host.bindings.net_hooks().active(), "empty plugin directory")
     var unmodded = connect(none, some(host), none)
     opening(mut unmodded, none)
-    check(unmodded.client.next(), "3:", "same configuration with the empty production host")
+    check(unmodded.clients[0].next(), "3:", "same configuration with the empty production host")
     remove_dir_all(empty)!
 
     // A modded client: the plugin's task asks, the client answers, and configuration goes on.
     var modded = joined(some(hooks(Scripted())))
     opening(mut modded, some(String("testmod:handshake")))
-    check(modded.client.next(), payload(String("testmod:handshake"), String("hello")), "the task's question")
-    check(modded.client.next(), "nothing", "configuration waits for the task")
+    check(modded.clients[0].next(), payload(String("testmod:handshake"), String("hello")), "the task's question")
+    check(modded.clients[0].next(), "nothing", "configuration waits for the task")
     modded.tick(50)
-    check(modded.client.next(), "nothing", "configuration still waits for the task")
+    check(modded.clients[0].next(), "nothing", "configuration still waits for the task")
     // Find the live connection's handle (accepted 0) and check plugin_send handle validation.
     var live_slot: usize = 0
     for slot in 0..16usize {
@@ -1000,56 +1008,56 @@ fn over_tcp() {
     check("{modded.server.plugin_send(connection_handle(live_slot, 1).raw, String("testmod:handshake"), bytes("x"))}", "{STATUS_STALE_HANDLE}", "mismatched generation")
     modded.send(packet(ServerboundCustomPayload { channel: Identifier { namespace: "testmod", path: "handshake" }, payload: bytes("ok") }, State.Configuration))
     modded.tick(50)
-    check(modded.client.next(), "3:", "configuration ends once the task's done")
-    yes(not modded.client.closed, "the modded client stays")
+    check(modded.clients[0].next(), "3:", "configuration ends once the task's done")
+    yes(not modded.clients[0].closed, "the modded client stays")
     // Between FinishConfiguration being sent and the client's acknowledgement, sends are rejected
     // and any plugin response queued by a late configuration payload is dropped.
     check("{modded.server.plugin_send(live, String("testmod:handshake"), bytes("late"))}", "{STATUS_WRONG_PHASE}", "plugin_send during FinishConfiguration switch")
     modded.send(packet(ServerboundCustomPayload { channel: Identifier { namespace: "testmod", path: "handshake" }, payload: bytes("late") }, State.Configuration))
-    check(modded.client.next(), "nothing", "payload queued after FinishConfiguration is dropped")
+    check(modded.clients[0].next(), "nothing", "payload queued after FinishConfiguration is dropped")
 
     // A packet the task's call built goes out as built, in order with the call's payloads.
     var raw = joined(some(hooks(Scripted { raw: true })))
     opening(mut raw, some(String("testmod:handshake")))
-    check(raw.client.next(), payload(String("testmod:handshake"), String("hello")), "the payload before the packet")
-    check(raw.client.next(), "{clientbound_id(State.Configuration, "server_links")}:00", "the plugin's packet")
-    check(raw.client.next(), payload(String("testmod:handshake"), String("again")), "the payload after it")
+    check(raw.clients[0].next(), payload(String("testmod:handshake"), String("hello")), "the payload before the packet")
+    check(raw.clients[0].next(), "{clientbound_id(State.Configuration, "server_links")}:00", "the plugin's packet")
+    check(raw.clients[0].next(), payload(String("testmod:handshake"), String("again")), "the payload after it")
 
     // A client without the mod is refused with the plugin's reason; a second packet pipelined
     // after the refusal in the same TCP write is not decoded or answered.
     var vanilla = joined(some(hooks(Scripted())))
     opening(mut vanilla, some(String("testmod:handshake")))
-    _ = vanilla.client.next()
-    var batch = vanilla.client.codec.encode(packet(ServerboundCustomPayload { channel: Identifier { namespace: "testmod", path: "handshake" }, payload: bytes("no") }, State.Configuration))!
-    let extra = vanilla.client.codec.encode(packet(ServerboundCustomPayload { channel: Identifier { namespace: "testmod", path: "handshake" }, payload: bytes("after") }, State.Configuration))!
+    _ = vanilla.clients[0].next()
+    var batch = vanilla.clients[0].codec.encode(packet(ServerboundCustomPayload { channel: Identifier { namespace: "testmod", path: "handshake" }, payload: bytes("no") }, State.Configuration))!
+    let extra = vanilla.clients[0].codec.encode(packet(ServerboundCustomPayload { channel: Identifier { namespace: "testmod", path: "handshake" }, payload: bytes("after") }, State.Configuration))!
     for b in extra {
         batch.push(b)
     }
-    vanilla.net.write(vanilla.client.conn, batch)
+    vanilla.write(batch)
     vanilla.settle()
     let reason = "Install the mod"
-    check(vanilla.client.next(), "{clientbound_id(State.Configuration, "disconnect")}:08{hex([0u8, u8.wrap(reason.len())])}{hex(String(reason).to_bytes())}", "the refusal")
+    check(vanilla.clients[0].next(), "{clientbound_id(State.Configuration, "disconnect")}:08{hex([0u8, u8.wrap(reason.len())])}{hex(String(reason).to_bytes())}", "the refusal")
     vanilla.tick(50)
-    check(vanilla.client.next(), "closed", "the refused client's closed")
+    check(vanilla.clients[0].next(), "closed", "the refused client's closed")
 
     // A vanilla client that never answers the plugin's configuration task is disconnected after
     // PLUGIN_TASK_TIMEOUT_MS with multiplayer.disconnect.incompatible, even if it answers keep-alives.
     var silent = joined(some(hooks(Scripted())))
     opening(mut silent, some(String("testmod:handshake")))
-    _ = silent.client.next()
+    _ = silent.clients[0].next()
     silent.tick(16000)
     let ka_id = "{clientbound_id(State.Configuration, "keep_alive")}:"
-    let ka = silent.client.next()
+    let ka = silent.clients[0].next()
     check(ka[..ka_id.len()], ka_id, "keep-alive sent at 16s")
     let challenge = i64.wrap(silent.now / 1000000)
     silent.send(packet(ServerboundKeepAlive { challenge: challenge }, State.Configuration))
     silent.tick(u64.wrap(PLUGIN_TASK_TIMEOUT_MS) - 15500)
     let disc_id = "{clientbound_id(State.Configuration, "disconnect")}:"
-    let timed_out = silent.client.next()
+    let timed_out = silent.clients[0].next()
     check(timed_out[..disc_id.len()], disc_id, "timeout disconnects")
     yes(timed_out.contains(hex(String("multiplayer.disconnect.incompatible").to_bytes())) and timed_out.contains(hex(game_version().to_bytes())), "incompatible disconnect reason")
     silent.tick(50)
-    check(silent.client.next(), "closed", "the timed-out client's closed")
+    check(silent.clients[0].next(), "closed", "the timed-out client's closed")
 }
 
 // What a test plugin does with a packet it intercepts.
@@ -1236,14 +1244,14 @@ fn intercepted_tcp() {
     // rewritten: the client's `rewrite` is the task's `ok`, and configuration goes on.
     var rig = joined(some(intercepting(Scripted())))
     opening(mut rig, some(String("testmod:handshake")))
-    check(rig.client.next(), payload(String("testmod:handshake"), String("hello")), "the task's question")
+    check(rig.clients[0].next(), payload(String("testmod:handshake"), String("hello")), "the task's question")
     rig.send(packet(ServerboundCustomPayload { channel: Identifier { namespace: "testmod", path: "handshake" }, payload: bytes("hush") }, State.Configuration))
     rig.tick(50)
-    check(rig.client.next(), "nothing", "a cancelled answer isn't one")
-    yes(not rig.client.closed, "the client stays")
+    check(rig.clients[0].next(), "nothing", "a cancelled answer isn't one")
+    yes(not rig.clients[0].closed, "the client stays")
     rig.send(packet(ServerboundCustomPayload { channel: Identifier { namespace: "testmod", path: "handshake" }, payload: bytes("rewrite") }, State.Configuration))
     rig.tick(50)
-    check(rig.client.next(), "3:", "configuration ends once the rewritten answer's in")
+    check(rig.clients[0].next(), "3:", "configuration ends once the rewritten answer's in")
 }
 
 // The ID of the packet `name` the server sends in `state`, which must be one (CAL-2072).
