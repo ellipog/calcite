@@ -20,7 +20,7 @@ pub const ABI_VERSION: u32 = 0x10000
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 166
+pub const FN_COUNT: u32 = 169
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 52
 /// How many providers the ABI defines.
@@ -115,8 +115,9 @@ pub const FEATURE_CUSTOM_REGISTRIES: u32 = 3
 /// authentication, permissions and per-player views.
 pub const FEATURE_PROVIDERS: u32 = 4
 /// The `virtual` feature's bit, for `has_feature`. Packet-only objects shown to chosen players:
-/// fake blocks and entities, holograms, boss bars, sidebar scoreboards, teams and tab list entries.
-/// Other kinds and `inventory_open_virtual` return `unsupported`.
+/// fake blocks and entities, holograms, boss bars, sidebar scoreboards, teams, tab list entries,
+/// cameras and player-only world borders. Other kinds and `inventory_open_virtual` return
+/// `unsupported`.
 pub const FEATURE_VIRTUAL: u32 = 5
 /// The `async_io` feature's bit, for `has_feature`. Off-tick HTTP, files in the plugin's folder, a
 /// per-plugin SQLite database and sockets, whose results enter the tick as recorded inputs (D21).
@@ -605,13 +606,13 @@ pub const WORLDGEN_STAGE_STRUCTURE_STARTS: u32 = 0
 pub const WORLDGEN_STAGE_BIOMES: u32 = 1
 /// `WorldgenStage.terrain`: Fills the block-state buffers with the base terrain.
 pub const WORLDGEN_STAGE_TERRAIN: u32 = 2
-/// `WorldgenStage.surface`: Applies surface rules.
-pub const WORLDGEN_STAGE_SURFACE: u32 = 3
-/// `WorldgenStage.carvers`: Carves caves and canyons.
-pub const WORLDGEN_STAGE_CARVERS: u32 = 4
+/// `WorldgenStage.surface_and_carvers`: Applies the fused surface rules and carves caves and
+/// canyons. Value 4 is not a separate stage.
+pub const WORLDGEN_STAGE_SURFACE_AND_CARVERS: u32 = 3
 /// `WorldgenStage.features`: Places features and structure pieces.
 pub const WORLDGEN_STAGE_FEATURES: u32 = 5
-/// `WorldgenStage.initial_mobs`: Spawns the chunk's first mobs.
+/// `WorldgenStage.initial_mobs`: Spawns the chunk's first mobs. A wrapper can keep or suppress
+/// vanilla spawning and add entities, but cannot inspect or rewrite vanilla's mobs.
 pub const WORLDGEN_STAGE_INITIAL_MOBS: u32 = 6
 /// `PathType.blocked`: `BLOCKED`, a block a mob can't pass (-1).
 pub const PATH_TYPE_BLOCKED: u32 = 0
@@ -4648,6 +4649,29 @@ fn do_container_set_loot_table(token: u64, world: World, pos: BlockPos, table: S
     }
 }
 
+fn do_player_play_sound(token: u64, player: Player, sound: RegistryEntry, at: Vec3, volume: f32, pitch: f32) ! AbiError {
+    let status = abi.player_play_sound(token, player.raw, sound.raw, at.encode(), volume, pitch)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_player_particles(token: u64, player: Player, particle: RegistryEntry, at: Vec3, spread: Vec3, count: i32, speed: f32) ! AbiError {
+    let status = abi.player_particles(token, player.raw, particle.raw, at.encode(), spread.encode(), count, speed)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_worldgen_claim(token: u64, target: String, mode: u32, priority: i32, stages: u32) -> Provider ! AbiError {
+    var out: u64 = 0
+    let status = abi.worldgen_claim(token, target, mode, priority, stages, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return Provider { raw: out }
+}
+
 impl RegionCtx {
     /// The host's ABI version. A plugin built against a later minor version checks features before
     /// using functions added since.
@@ -4960,12 +4984,14 @@ impl RegionCtx {
         return try do_world_top_y(self.token, world, x, z, heightmap)
     }
 
-    /// Plays a sound to the players in range, as vanilla does.
+    /// Plays a sound in the calling region's world for players in vanilla sound range. The position
+    /// must be in the calling region.
     pub fn world_play_sound(self, world: World, sound: RegistryEntry, at: Vec3, volume: f32, pitch: f32) ! AbiError {
         try do_world_play_sound(self.token, world, sound, at, volume, pitch)
     }
 
-    /// Shows particles to the players in range, as `/particle` does.
+    /// Shows particles within vanilla's normal 32-block range. The position must be in the calling
+    /// region. Particle types that need options return `unsupported`.
     pub fn world_particles(self, world: World, particle: RegistryEntry, at: Vec3, spread: Vec3, count: i32, speed: f32) ! AbiError {
         try do_world_particles(self.token, world, particle, at, spread, count, speed)
     }
@@ -5420,6 +5446,18 @@ impl RegionCtx {
     /// first with block_set.
     pub fn container_set_loot_table(self, world: World, pos: BlockPos, table: String, seed: i64) ! AbiError {
         try do_container_set_loot_table(self.token, world, pos, table, seed)
+    }
+
+    /// Sends a sound only to this player in the calling region, without a server-side distance
+    /// check.
+    pub fn player_play_sound(self, player: Player, sound: RegistryEntry, at: Vec3, volume: f32, pitch: f32) ! AbiError {
+        try do_player_play_sound(self.token, player, sound, at, volume, pitch)
+    }
+
+    /// Sends particles only to this player in the calling region, without a server-side distance
+    /// check. Particle types that need options return `unsupported`.
+    pub fn player_particles(self, player: Player, particle: RegistryEntry, at: Vec3, spread: Vec3, count: i32, speed: f32) ! AbiError {
+        try do_player_particles(self.token, player, particle, at, spread, count, speed)
     }
 }
 
@@ -6026,6 +6064,14 @@ impl GlobalCtx {
     /// and one that isn't this plugin's returns `stale_handle`.
     pub fn provider_claim_ops(self, provider: Provider, ops: u32) ! AbiError {
         try do_provider_claim_ops(self.token, provider, ops)
+    }
+
+    /// Wraps or replaces selected chunk stages for a dimension. Spawn position and structure lookup
+    /// are replace-only; a wrap mask containing either operation returns `bad_argument`. Use the
+    /// same mask for a whole generator across dimensions, with an empty target or `*`. A legacy
+    /// worldgen claim only covers terrain.
+    pub fn worldgen_claim(self, target: String, mode: u32, priority: i32, stages: u32) -> Provider ! AbiError {
+        return try do_worldgen_claim(self.token, target, mode, priority, stages)
     }
 }
 

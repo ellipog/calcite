@@ -1,6 +1,6 @@
 'use client';
 
-// A draft listing: plugin.toml's [directory] table as a form, kept in this browser, and the table
+// A draft listing: plugin.toml's [directory] table as a form, kept in the directory, and the table
 // it makes to paste into plugin.toml. The directory reads a listing only from an uploaded bundle.
 
 import Link from 'next/link';
@@ -78,8 +78,8 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 		setWrong(new Set(problems.map((p) => p.field)));
 		await run(async () => {
 			if (problems.length) throw new Problems(problems.map((p) => problemLine(d, p)));
-			saveDraft(next);
-			setDraft(next);
+			const saved = await saveDraft(next);
+			setDraft(saved);
 			if (!fixedId) router.push(href(studioPath(next.id, 'listing')));
 			return s.draftSaved;
 		});
@@ -105,7 +105,7 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 					<legend>{f.kind}</legend>
 					{[false, true].map((port) => (
 						<label key={String(port)} className="check">
-							<input type="radio" name="kind" checked={draft.port === port} onChange={() => set('port', port)} />
+							<input type="radio" name="kind" checked={draft.port === port} disabled={fixedId} onChange={() => set('port', port)} />
 							{port ? d.tabs.ports : d.tabs.plugins}
 						</label>
 					))}
@@ -186,7 +186,7 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 					)}
 				</div>
 			</form>
-			<div>{draft.updated > 0 && <TableOut draft={draft} />}</div>
+			<div>{draft.revision > 0 && <TableOut draft={draft} />}</div>
 		</div>
 	);
 }
