@@ -37,7 +37,7 @@ La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la 
 | [ID con espacio de nombres](id.md) | Los ID con espacio de nombres se resuelven a identificadores de ejecución durante la carga. Así, los plugins compilados no incorporan los ID numéricos de vanilla y siguen funcionando tras actualizar Minecraft sin recompilarlos. |
 | [Texto](text.md) | Los componentes de texto cruzan la ABI en NBT, el mismo formato que utiliza el protocolo. |
 | [Players](player.md) | Players by handle: names, locations, messages, teleports, game modes and connections. |
-| [Entities](entity.md) | Entities by handle, and entity snapshots in bulk. |
+| [Entidades](entity.md) | Entidades accesibles por identificador e instantáneas de entidades en bloque. |
 | [Mundos](world.md) | Mundos, mapas de altura, sonidos, partículas y mundos creados en tiempo de ejecución. |
 | [Bloques y chunks](block.md) | Estados de bloque individuales, por cajas y por secciones de chunk, y NBT de entidades de bloque. |
 | [Inventarios y objetos](inventory.md) | Inventarios accesibles por identificador, contenedores virtuales y pilas de objetos en NBT. |

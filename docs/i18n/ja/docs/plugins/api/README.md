@@ -37,7 +37,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | [名前空間付き ID](id.md) | ロード時に名前空間付き ID を実行時ハンドルに解決します。プラグインのバイナリにバニラの数値 ID を埋め込まないため、Minecraft を更新しても再コンパイルは不要です。 |
 | [テキスト](text.md) | テキストコンポーネントは、プロトコルと同じ NBT 形式で ABI を通じて受け渡しされます。 |
 | [Players](player.md) | Players by handle: names, locations, messages, teleports, game modes and connections. |
-| [Entities](entity.md) | Entities by handle, and entity snapshots in bulk. |
+| [エンティティ](entity.md) | ハンドルで扱うエンティティと、エンティティのスナップショットの一括取得。 |
 | [ワールド](world.md) | ワールド、高さマップ、サウンドとパーティクル、稼働中に作成するワールド。 |
 | [ブロックとチャンク](block.md) | 単体、ボックス一括、チャンクセクション単位で扱うブロック状態と、ブロックエンティティの NBT。 |
 | [インベントリとアイテム](inventory.md) | ハンドルで扱うインベントリ、仮想コンテナー、NBT 形式のアイテムスタック。 |

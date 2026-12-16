@@ -37,7 +37,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | [命名空间 ID](id.md) | 在加载时将命名空间 ID 解析为运行时句柄。这样，编译后的插件不会写死原版数字 ID，更新 Minecraft 后也不需要重新编译。 |
 | [文本](text.md) | 文本组件通过 ABI 时使用协议所用的 NBT 编码。 |
 | [Players](player.md) | Players by handle: names, locations, messages, teleports, game modes and connections. |
-| [Entities](entity.md) | Entities by handle, and entity snapshots in bulk. |
+| [实体](entity.md) | 通过句柄操作实体，以及批量读取实体快照。 |
 | [世界](world.md) | 世界、高度图、声音和粒子，以及在运行时创建的世界。 |
 | [方块和区块](block.md) | 单个、方框批量及区块区段的方块状态，以及方块实体 NBT。 |
 | [物品栏和物品](inventory.md) | 通过句柄访问物品栏、虚拟容器和 NBT 格式的物品堆。 |
