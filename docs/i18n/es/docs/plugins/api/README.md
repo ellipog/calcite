@@ -55,7 +55,7 @@ La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la 
 | [Virtual objects](virtual.md) | Packet-only objects shown to chosen players. |
 | [Async I/O](async.md) | Off-tick I/O whose completions enter the tick as recorded inputs, so `--replay` reproduces them without the outside world (D21). |
 | [Protocol and connections](net.md) | Raw packets, the handshake, custom payload channels, configuration tasks, registry remapping and login decisions. Raw packet functions are protocol-pinned. |
-| [Management RPC](rpc.md) | Methods a plugin adds to the management server's JSON-RPC API, which its clients call. |
+| [RPC de administración](rpc.md) | Métodos que un plugin añade a la API JSON-RPC del servidor de administración para que sus clientes los llamen. |
 | [Eventos](events.md) | Todos los eventos, sus ámbitos y sus campos. |
 | [Proveedores](providers.md) | Todos los sistemas de juego reemplazables y sus operaciones. |
 | [Tipos](types.md) | Enumeraciones y disposiciones de registros en bloque. |

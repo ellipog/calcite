@@ -55,7 +55,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | [Virtual objects](virtual.md) | Packet-only objects shown to chosen players. |
 | [Async I/O](async.md) | Off-tick I/O whose completions enter the tick as recorded inputs, so `--replay` reproduces them without the outside world (D21). |
 | [Protocol and connections](net.md) | Raw packets, the handshake, custom payload channels, configuration tasks, registry remapping and login decisions. Raw packet functions are protocol-pinned. |
-| [Management RPC](rpc.md) | Methods a plugin adds to the management server's JSON-RPC API, which its clients call. |
+| [管理 RPC](rpc.md) | 插件为管理服务器的 JSON-RPC API 添加的方法，供管理客户端调用。 |
 | [事件](events.md) | 所有事件及其作用域和字段。 |
 | [提供器](providers.md) | 所有可替换的游戏系统及其操作。 |
 | [类型](types.md) | 枚举及批量记录的布局。 |

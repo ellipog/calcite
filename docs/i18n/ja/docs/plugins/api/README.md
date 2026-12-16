@@ -55,7 +55,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | [Virtual objects](virtual.md) | Packet-only objects shown to chosen players. |
 | [Async I/O](async.md) | Off-tick I/O whose completions enter the tick as recorded inputs, so `--replay` reproduces them without the outside world (D21). |
 | [Protocol and connections](net.md) | Raw packets, the handshake, custom payload channels, configuration tasks, registry remapping and login decisions. Raw packet functions are protocol-pinned. |
-| [Management RPC](rpc.md) | Methods a plugin adds to the management server's JSON-RPC API, which its clients call. |
+| [管理 RPC](rpc.md) | プラグインが管理サーバーの JSON-RPC API に追加し、管理クライアントが呼び出すメソッド。 |
 | [イベント](events.md) | 全イベントとそのスコープ、フィールド。 |
 | [プロバイダー](providers.md) | 置き換え可能な全ゲームシステムとその操作。 |
 | [型](types.md) | 列挙型と一括レコードのレイアウト。 |
