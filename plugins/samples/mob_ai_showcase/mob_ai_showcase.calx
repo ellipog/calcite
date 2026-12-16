@@ -1,0 +1,71 @@
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, ENTITY_SNAPSHOT_SIZE, EntitySnapshot, PROVIDER_COMBAT, PROVIDER_COMBAT_OP_DAMAGE, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_WRAP, REGISTRY_ENTITY_TYPE, STATUS_BAD_ARGUMENT, STATUS_OK, Vec3}
+import mob_showcase_rules.{half_damage, other_near}
+import std.bytes.{put_u64_le, u32_le, u64_le}
+import std.registration
+
+const COMBAT_CLAIM: u32 = 0
+const HEADER: usize = 4 + ENTITY_SNAPSHOT_SIZE
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    let ai = abi.provider_claim(ctx, PROVIDER_MOB_AI, "minecraft:zombie", PROVIDER_MODE_WRAP, 0, mut claim)
+    if ai != STATUS_OK { return ai }
+    let combat = abi.provider_claim(ctx, PROVIDER_COMBAT, "minecraft:zombie", PROVIDER_MODE_WRAP, 0, mut claim)
+    if combat != STATUS_OK { return combat }
+    if not registration.set(COMBAT_CLAIM, i64.wrap(claim)) { return STATUS_BAD_ARGUMENT }
+    return abi.provider_claim_ops(ctx, claim, 1u32 << PROVIDER_COMBAT_OP_DAMAGE)
+}
+
+fn next(ctx: u64, target: u64, input: List<u8>, damage: bool) -> i32 {
+    var out = List<u8>()
+    let called = abi.provider_call_next(ctx, target, input, mut out)
+    if called < 0 { return called }
+    if damage {
+        let (_, _, halved) = half_damage(out) else return STATUS_BAD_ARGUMENT
+        return abi.invocation_output(ctx, halved)
+    }
+    return abi.invocation_output(ctx, out)
+}
+
+fn sense(ctx: u64, target: u64, input: List<u8>, zombie: EntitySnapshot) -> i32 {
+    var pig = 0u64
+    let resolved = abi.id_resolve(ctx, REGISTRY_ENTITY_TYPE, "minecraft:pig", mut pig)
+    if resolved != STATUS_OK { return resolved }
+    let prey = other_near(ctx, zombie, pig)
+    if prey == 0 { return next(ctx, target, input, false) }
+    var out = List<u8>()
+    put_u64_le(mut out, prey)
+    return abi.invocation_output(ctx, out)
+}
+
+fn act(ctx: u64, target: u64, input: List<u8>, zombie: EntitySnapshot) -> i32 {
+    if input.len() != HEADER + 8 { return next(ctx, target, input, false) }
+    let prey = u64_le(input, HEADER)
+    var data = List<u8>()
+    if abi.entity_snapshot(ctx, prey, mut data) != i32.wrap(ENTITY_SNAPSHOT_SIZE) { return next(ctx, target, input, false) }
+    let pig = EntitySnapshot.read(data, 0)
+    var pig_kind = 0u64
+    if abi.id_resolve(ctx, REGISTRY_ENTITY_TYPE, "minecraft:pig", mut pig_kind) != STATUS_OK or pig.kind != pig_kind or pig.health <= 0.0f32 {
+        return next(ctx, target, input, false)
+    }
+    let chosen = abi.mob_set_target(ctx, zombie.entity, pig.entity)
+    if chosen != STATUS_OK { return chosen }
+    let path = abi.mob_navigate(ctx, zombie.entity, Vec3 { x: pig.x, y: pig.y, z: pig.z }.encode(), 1.0)
+    if path != STATUS_OK { return path }
+    return abi.mob_attack(ctx, zombie.entity, pig.entity)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
+    if kind != CALL_KIND_PROVIDER or usize(len) < HEADER { return STATUS_BAD_ARGUMENT }
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) != i32.wrap(len) { return STATUS_BAD_ARGUMENT }
+    if registration.get(COMBAT_CLAIM) == some(i64.wrap(target)) { return next(ctx, target, input, true) }
+    let zombie = EntitySnapshot.read(input, 4)
+    let op = u32_le(input, 0)
+    if op == PROVIDER_MOB_AI_OP_SENSE { return sense(ctx, target, input, zombie) }
+    if op == PROVIDER_MOB_AI_OP_ACT { return act(ctx, target, input, zombie) }
+    return STATUS_BAD_ARGUMENT
+}

@@ -8,9 +8,10 @@ import { STORE_JA } from '@/lib/i18n/store-ja';
 import { STORE_PT } from '@/lib/i18n/store-pt';
 import { STORE_ZH } from '@/lib/i18n/store-zh';
 import { Release } from '@/components/store/admin/reviews';
+import { AdminContext } from '@/components/store/admin/shell';
 import { INDEX } from '@/lib/store/fixtures/index';
-import { api, ApiError, DEFAULT_EVENTS, deliveryStatus, EVENT_TYPES, eventLabel, move, problemLines, shelfProblems, utc, type ReleaseDetails } from './admin';
-import type { Shelf } from './listing';
+import { api, ApiError, DEFAULT_EVENTS, deliveryStatus, EVENT_TYPES, eventLabel, eventLines, eventProblems, move, problemLines, revoke, shelfProblems, takeDown, utc, type ReleaseDetails } from './admin';
+import type { Shelf, StoreEvent } from './listing';
 
 const title = (t: string) => ({ en: t, zh: t, ja: t, es: t, pt: t });
 const shelf = (over: Partial<Shelf> = {}): Shelf => ({ id: 'plugins-top', tab: 'plugins', title: title('Top'), items: ['a', 'b'], ranked: true, ...over });
@@ -63,6 +64,24 @@ test('shelf problems read as lines naming the shelf', () => {
 		'Shelf 1: the ID takes lowercase letters, digits and hyphens, starts with a letter, and is at most 40 bytes',
 		'plugins-top: a is listed more than once',
 	]);
+});
+
+const jam = (over: Partial<StoreEvent> = {}): StoreEvent => ({ tab: 'plugins', title: title('Jam'), starts: '2026-12-01', ends: '2026-12-14', art: null, entries: ['a'], placement: 'feature', ...over });
+
+test('event checks catch each limit', () => {
+	assert.deepEqual(eventProblems(jam()), []);
+	assert.deepEqual(eventProblems(jam({ art: 'https://media.example.invalid/ice.webp', starts: '2026-12-14' })), [], 'art, and one day');
+	assert.deepEqual(eventProblems(jam({ starts: '' })), [{ kind: 'dates' }]);
+	assert.deepEqual(eventProblems(jam({ ends: '2026-11-30' })), [{ kind: 'dates' }]);
+	assert.deepEqual(eventProblems(jam({ starts: '2026-13-01' })), [{ kind: 'dates' }]);
+	assert.deepEqual(eventProblems(jam({ starts: '2026-02-31' })), [{ kind: 'dates' }], 'a day past its month');
+	assert.deepEqual(eventProblems(jam({ ends: '2027-02-29' })), [{ kind: 'dates' }], 'February 29 outside a leap year');
+	assert.deepEqual(eventProblems(jam({ ends: '2028-02-29' })), [], 'February 29 in a leap year');
+	assert.deepEqual(eventProblems(jam({ art: 'http://media.example.invalid/x.webp' })), [{ kind: 'art' }]);
+	assert.deepEqual(eventProblems(jam({ entries: [] })), [{ kind: 'items', max: 24 }]);
+	assert.deepEqual(eventProblems(jam({ entries: ['a', 'a'] })), [{ kind: 'duplicateItem', item: 'a' }]);
+	assert.deepEqual(eventProblems(jam({ title: { ...title('Jam'), pt: '' } })), [{ kind: 'title', locale: 'pt' }]);
+	assert.deepEqual(eventLines(STORE_EN, eventProblems(jam({ ends: '2026-11-30', entries: [] }))), ['Event: give a start and an end on or after it', 'Event: 1 to 24 plugins']);
 });
 
 test('move shifts one entry and stops at either end', () => {
@@ -127,6 +146,11 @@ test('publisher and server text in a release renders as text, never as HTML', ()
 		official: false,
 		published_at: null,
 		revoked_at: null,
+		release_notes: null,
+		tag: null,
+		revoked_by: null,
+		revoked_reason: null,
+		taken_down: false,
 	};
 	const html = renderToStaticMarkup(createElement(Release, { r, onDone: async () => {} }));
 	assert.ok(!html.includes('<img'), html);
@@ -136,5 +160,66 @@ test('publisher and server text in a release renders as text, never as HTML', ()
 	assert.ok(!html.includes('href="javascript:'), html);
 	assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;'), html);
 	assert.ok(html.includes('<li>&lt;script&gt;alert(1)&lt;/script&gt;</li>'), html);
-	assert.ok(html.includes('GitHub 1 / Jan 1, 1970, 00:00 UTC'), html);
+	assert.ok(html.includes('Creator / Jan 1, 1970, 00:00 UTC'), html);
+});
+
+test('a withdrawn release shows how, when, by whom and why, as text', () => {
+	const entry = INDEX.releases[0].entry;
+	const r: ReleaseDetails = {
+		id: entry.approval.id,
+		version: '1.0.0',
+		sha256: 'e'.repeat(64),
+		state: 'approved',
+		size: 1234,
+		route: 'manual',
+		ci: null,
+		entry,
+		notes: [],
+		publisher: { provider: 'github', account_id: '1', login: 'tea-maker' },
+		staged_at: 0,
+		decided_by: { provider: 'github', account_id: '2' },
+		decided_at: 60,
+		feedback: null,
+		official: false,
+		published_at: 120,
+		revoked_at: 180,
+		revoked_by: { provider: 'github', account_id: '3', login: 'mod-ann' },
+		revoked_reason: '<b>Malware</b>',
+		taken_down: true,
+		release_notes: null,
+		tag: null,
+	};
+	const admin = { token: 'tok', version: 0, pending: [], reloadPending: async () => {}, run: async () => true, fail: () => {}, busy: false };
+	const render = (over: Partial<ReleaseDetails>) =>
+		renderToStaticMarkup(createElement(AdminContext.Provider, { value: admin }, createElement(Release, { r: { ...r, ...over }, onDone: async () => {} })));
+	const gone = render({});
+	assert.ok(gone.includes('<dt>Taken down</dt><dd>Jan 1, 1970, 00:03 UTC</dd>'), gone);
+	assert.ok(gone.includes('<dt>Withdrawn by</dt><dd>@mod-ann</dd>'), gone);
+	assert.ok(render({ revoked_by: { provider: 'github', account_id: '3' } }).includes('<dt>Withdrawn by</dt><dd>Admin</dd>'), 'no login yet');
+	assert.ok(gone.includes('@tea-maker / Jan 1, 1970, 00:00 UTC') && gone.includes('<dt>Decided by</dt><dd>Admin</dd>'), gone);
+	assert.ok(render({ decided_by: { provider: 'github', account_id: '2', login: 'mod-bo' } }).includes('<dt>Decided by</dt><dd>@mod-bo</dd>'), 'with a login');
+	assert.ok(!gone.includes('GitHub'), gone);
+	assert.ok(gone.includes('<dt>Reason</dt><dd>&lt;b&gt;Malware&lt;/b&gt;</dd>'), gone);
+	assert.ok(!gone.includes('>Take down<') && !gone.includes('>Revoke<'), gone);
+	const revoked = render({ taken_down: false, revoked_reason: null });
+	assert.ok(revoked.includes('<dt>Revoked</dt>') && !revoked.includes('<dt>Reason</dt>'), revoked);
+	assert.ok(revoked.includes('>Take down<') && !revoked.includes('>Revoke<'), revoked);
+	const live = render({ revoked_at: null, revoked_by: null, revoked_reason: null, taken_down: false });
+	assert.ok(live.includes('>Revoke<') && live.includes('>Take down<'), live);
+});
+
+test('revoke sends its reason or none, and a takedown always sends one', async () => {
+	const bodies: { url: string; body: unknown }[] = [];
+	globalThis.fetch = (async (url: string, init: RequestInit) => {
+		bodies.push({ url, body: init.body });
+		return new Response('{"changed":true}', { status: 200 });
+	}) as typeof fetch;
+	await revoke('tok', 'abc');
+	await revoke('tok', 'abc', 'Broken');
+	await takeDown('tok', 'abc', 'Malware');
+	assert.deepEqual(bodies, [
+		{ url: '/api/v1/admin/revoke/abc', body: '{}' },
+		{ url: '/api/v1/admin/revoke/abc', body: '{"reason":"Broken"}' },
+		{ url: '/api/v1/admin/takedown/abc', body: '{"reason":"Malware"}' },
+	]);
 });

@@ -5,9 +5,11 @@
 import { LOCALE_LABELS, LOCALES } from '@/lib/i18n/config';
 import { fill, type StoreDict } from '@/lib/i18n/store-en';
 import type { Entry } from './directory';
-import type { Shelf } from './listing';
+import { isDay, type Shelf, type StoreEvent } from './listing';
+import { httpsUrl } from './safe';
 
 export type Account = { provider: 'github'; account_id: string };
+export type Named = Account & { login?: string };
 
 export interface Session {
 	account: Account;
@@ -44,15 +46,26 @@ export interface ReleaseDetails {
 	/** The draft index entry, unsigned until approval. */
 	entry: Omit<Entry, 'signature'>;
 	notes: string[];
-	publisher: Account;
+	publisher: Named;
 	staged_at: number;
-	decided_by: Account | null;
+	decided_by: Named | null;
 	decided_at: number | null;
 	feedback: string | null;
 	official: boolean;
 	published_at: number | null;
+	/** When it was withdrawn, by a revoke or a takedown, by whom, and why. */
 	revoked_at: number | null;
+	/** The release notes and Git tag its publisher sent with it, or null. */
+	release_notes: string | null;
+	tag: string | null;
+	revoked_by: Named | null;
+	revoked_reason: string | null;
+	/** Whether it was taken down, which also deleted its bundle. */
+	taken_down: boolean;
 }
+
+/** The longest reason the directory keeps with a revoke or takedown, in bytes. */
+export const REASON_MAX = 1000;
 
 export const EVENT_TYPES = ['project.created', 'project.updated', 'release.created', 'release.updated', 'review.requested', 'review.approved', 'review.rejected'] as const;
 export type EventType = (typeof EVENT_TYPES)[number];
@@ -160,10 +173,13 @@ export const decisions = () => api<{ decided: ReleaseDetails[] }>('GET', '/admin
 export const decide = (token: string, sha256: string, body: { decision: 'approve' | 'reject'; official?: boolean; feedback?: string }) =>
 	api<{ changed: true }>('POST', `/admin/reviews/${encodeURIComponent(sha256)}`, token, body);
 export const publish = (token: string, sha256: string) => api<{ changed: true }>('POST', `/admin/publish/${encodeURIComponent(sha256)}`, token);
-export const revoke = (token: string, sha256: string) => api<{ changed: true }>('POST', `/admin/revoke/${encodeURIComponent(sha256)}`, token);
+export const revoke = (token: string, sha256: string, reason?: string) =>
+	api<{ changed: true }>('POST', `/admin/revoke/${encodeURIComponent(sha256)}`, token, reason ? { reason } : {});
+export const takeDown = (token: string, sha256: string, reason: string) =>
+	api<{ changed: true }>('POST', `/admin/takedown/${encodeURIComponent(sha256)}`, token, { reason });
 
-export const featured = () => api<{ shelves: Shelf[] }>('GET', '/featured').then((r) => r.shelves);
-export const saveFeatured = (token: string, shelves: Shelf[]) => api<{ changed: true }>('PUT', '/admin/featured', token, { shelves });
+export const featured = () => api<{ shelves: Shelf[]; event?: StoreEvent | null }>('GET', '/featured').then((r) => ({ shelves: r.shelves, event: r.event ?? null }));
+export const saveFeatured = (token: string, shelves: Shelf[], event: StoreEvent | null) => api<{ changed: true }>('PUT', '/admin/featured', token, { shelves, event });
 
 export const webhooks = () => api<Webhooks>('GET', '/admin/webhooks');
 export const addHook = (token: string, body: { name: string; url: string; events: string[] }) =>
@@ -225,6 +241,51 @@ export function shelfProblems(shelves: Shelf[]): ShelfProblem[] {
 		}
 	});
 	return out;
+}
+
+export type EventProblem =
+	| { kind: 'title'; locale: (typeof LOCALES)[number] }
+	| { kind: 'dates' }
+	| { kind: 'art' }
+	| { kind: 'items'; max: number }
+	| { kind: 'duplicateItem'; item: string };
+
+/** What's wrong with the event against the service's limits, or nothing. */
+export function eventProblems(e: StoreEvent): EventProblem[] {
+	const out: EventProblem[] = [];
+	for (const locale of LOCALES) {
+		const n = [...(e.title[locale] ?? '')].length;
+		if (n < 1 || n > SHELF_TITLE_MAX) out.push({ kind: 'title', locale });
+	}
+	if (!isDay(e.starts) || !isDay(e.ends) || e.ends < e.starts) out.push({ kind: 'dates' });
+	if (e.art !== null && !httpsUrl(e.art)) out.push({ kind: 'art' });
+	if (e.entries.length < 1 || e.entries.length > SHELF_ITEMS_MAX) out.push({ kind: 'items', max: SHELF_ITEMS_MAX });
+	const seen = new Set<string>();
+	for (const item of e.entries) {
+		if (seen.has(item)) out.push({ kind: 'duplicateItem', item });
+		seen.add(item);
+	}
+	return out;
+}
+
+/** Each event problem as a line. */
+export function eventLines(d: StoreDict, problems: EventProblem[]): string[] {
+	const p = d.admin.problems;
+	const shelf = d.admin.event;
+	return problems.map((x) => {
+		switch (x.kind) {
+			case 'title':
+				return fill(p.title, { shelf, language: LOCALE_LABELS[x.locale].native, n: SHELF_TITLE_MAX });
+			case 'dates':
+				return fill(p.dates, { shelf });
+			case 'art':
+				return fill(p.art, { shelf });
+			case 'items':
+				return fill(p.items, { shelf, n: x.max });
+			case 'duplicateItem':
+				return fill(p.duplicateItem, { shelf, item: x.item });
+		}
+	});
 }
 
 /** Move the entry at `from` by `by` places, or return the list unchanged past either end. */

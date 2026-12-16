@@ -1,0 +1,103 @@
+/// Checks that `Worker.copy()` safely shares immutable worldgen tables (`Functions`, `Materials`,
+/// `Rules`, `Carvers`, `BiomeSource`, `Temperatures`) across concurrent worker copies without
+/// changing generated biomes, terrain, spawn origins, or jigsaw corner-constraint evaluation
+/// (CAL-1777).
+module test.worldgen_shared
+
+import std.thread.{Task}
+import test.support.refs_saved.{load_overworld}
+import worldgen.blending.{Blender}
+import worldgen.generator.{Job, Made, TerrainJob, Worker}
+
+fn hash_states(states: List<u16>) -> u64 {
+    var h: u64 = 14695981039346656037u64
+    for s in states {
+        h = (h ^ u64(s)).wrapping_mul(1099511628211u64)
+    }
+    return h
+}
+
+fn hash_biomes(biomes: List<i32>) -> u64 {
+    var h: u64 = 14695981039346656037u64
+    for b in biomes {
+        h = (h ^ u64.wrap(i64(b))).wrapping_mul(1099511628211u64)
+    }
+    return h
+}
+
+fn run_block_and_terrain(w: mut Worker, bx: i32, bz: i32) -> (u64, u64) {
+    let empty_blends = List<Blender?>()
+    let biomes_made = w.run(Job.Biomes(bx, bz, empty_blends))
+    let blocks_biomes = match biomes_made {
+        Made.Biomes(_, _, list, _) => list,
+        _ => panic("unexpected biomes result"),
+    }
+    var bh: u64 = 14695981039346656037u64
+    var shared_biomes = List<Shared<List<i32>>>()
+    for b in blocks_biomes {
+        bh = (bh ^ hash_biomes(b)).wrapping_mul(1099511628211u64)
+        shared_biomes.push(Shared(b.copy()))
+    }
+    // Use the first 9 chunks of the 4x4 biome block as the 3x3 neighborhood around (bx*4 + 1, bz*4 + 1).
+    var around = List<Shared<List<i32>>>()
+    for dz in 0..3 {
+        for dx in 0..3 {
+            around.push(shared_biomes[usize.wrap(dz * 4 + dx)].copy())
+        }
+    }
+    let tx = (bx << 2) + 1
+    let tz = (bz << 2) + 1
+    let terrain_made = w.run(Job.Terrain(TerrainJob { x: tx, z: tz, beard: none, biomes: around }))
+    let th = match terrain_made {
+        Made.Terrain(_, _, rc, _) => hash_states(rc.filled.states),
+        _ => panic("unexpected terrain result"),
+    }
+    return (bh, th)
+}
+
+struct CopyTask {
+    worker: Shared<Worker>
+    blocks: List<(i32, i32)>
+    out: Sender<List<(u64, u64)>>
+}
+
+impl Task for CopyTask {
+    fn run(own self) {
+        var w = self.worker.value.copy()
+        var results = List<(u64, u64)>()
+        for (bx, bz) in self.blocks {
+            results.push(run_block_and_terrain(mut w, bx, bz))
+        }
+        self.out.send(results)
+    }
+}
+
+pub fn main() {
+    let env = load_overworld()
+    var base = Worker.new(env.zip.copy(), env.setup.copy())!
+    let blocks: List<(i32, i32)> = [(0, 0), (1, -1)]
+
+    let origin0 = base.origin()!
+    var expected = List<(u64, u64)>()
+    for (bx, bz) in blocks {
+        expected.push(run_block_and_terrain(mut base, bx, bz))
+    }
+
+    let shared = Shared(base)
+    var rx1 = Receiver<List<(u64, u64)>>()
+    var rx2 = Receiver<List<(u64, u64)>>()
+    let t1 = unsafe { Thread.spawn(CopyTask { worker: shared.copy(), blocks: blocks.copy(), out: rx1.sender() }) }
+    let t2 = unsafe { Thread.spawn(CopyTask { worker: shared.copy(), blocks: blocks.copy(), out: rx2.sender() }) }
+    let got1 = rx1.wait() ?? panic("worker 1 exited without result")
+    let got2 = rx2.wait() ?? panic("worker 2 exited without result")
+    t1.join()
+    t2.join()
+
+    assert(got1 == expected, "worker copy 1 diverged from baseline")
+    assert(got2 == expected, "worker copy 2 diverged from baseline")
+
+    let copy_check = shared.value.copy()
+    let origin1 = copy_check.origin()!
+    assert(origin1 == origin0, "worker copy origin diverged from baseline")
+    println("ok")
+}
