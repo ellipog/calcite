@@ -32,7 +32,6 @@
 module server.regions
 
 import std.mail.{Inbox, Mail, Outbox}
-import std.time.{Instant}
 import server.layout.{Layout, Placed, TicketAnchor, normalize_tickets, same_tickets}
 import server.log.{Entry}
 import server.counters.{Seeds}
@@ -144,35 +143,9 @@ pub struct View {
     pub common: Common = Common()
 }
 
-struct LiveActor<T> {
-    id: u32
-    dim: usize
-    work: T? = none
-    ready: bool = false
-    nanos: u64 = 0
-}
-
-pub interface LiveWork<T> {
-    fn run(self, work: mut T)
-}
-
-impl<T> LiveActor<T> {
-    fn run<W: LiveWork<T>>(mut self, wave: W) {
-        if not self.ready {
-            return
-        }
-        let start = unsafe { Instant.now() }
-        if let work = mut self.work {
-            wave.run(mut work)
-        }
-        self.ready = false
-        self.nanos += unsafe { Instant.now() }.nanos_since(start)
-    }
-}
-
-/// Live actors execute prepared work; the coordinator publishes its effects in turn order.
-pub struct LiveActors<T> {
-    actors: List<LiveActor<T>> = []
+/// Live actor roster. Each ready owner runs one turn in the existing worker wave.
+pub struct LiveActors {
+    actors: List<u32> = []
     created: usize = 0
     retired: usize = 0
     peak: usize = 0
@@ -182,16 +155,15 @@ pub struct LiveActors<T> {
     global_ns: u64 = 0
     world_ns: u64 = 0
     barrier_ns: u64 = 0
-    slowest_actor_ns: u64 = 0
 }
 
-impl<T> LiveActors<T> {
+impl LiveActors {
     /// Reconcile only at the barrier, using the coordinator's already published layout.
     pub fn reconcile(mut self, layout: Layout) {
         if self.actors.len() == layout.regions.len() {
             var unchanged = true
             for k in 0..self.actors.len() {
-                if self.actors[k].id != layout.regions[k].id {
+                if self.actors[k] != layout.regions[k].id {
                     unchanged = false
                     break
                 }
@@ -200,21 +172,19 @@ impl<T> LiveActors<T> {
                 return
             }
         }
-        var old = List<LiveActor<T>>()
+        var old = List<u32>()
         while let actor = self.actors.pop() {
-            assert(actor.work == none, "reconciling an actor with a live turn cut")
-            self.slowest_actor_ns = self.slowest_actor_ns.max(actor.nanos)
             old.push(actor)
         }
         for region in layout.regions {
-            while not old.is_empty() and old[old.len() - 1].id < region.id {
+            while not old.is_empty() and old[old.len() - 1] < region.id {
                 _ = old.pop()
                 self.retired += 1
             }
-            if not old.is_empty() and old[old.len() - 1].id == region.id {
+            if not old.is_empty() and old[old.len() - 1] == region.id {
                 self.actors.push(old.pop()!)
             } else {
-                self.actors.push(LiveActor<T> { id: region.id, dim: region.dim })
+                self.actors.push(region.id)
                 self.created += 1
             }
         }
@@ -226,59 +196,28 @@ impl<T> LiveActors<T> {
         return self.actors.len()
     }
 
-    pub fn slot(self, id: u32) -> usize {
-        var lo = 0usize
-        var hi = self.actors.len()
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2
-            if self.actors[mid].id < id {
-                lo = mid + 1
-            } else {
-                hi = mid
+    pub fn require_owners(self, ids: List<u32>) {
+        var at = 0usize
+        for id in ids {
+            if id == GLOBAL {
+                continue
             }
+            while at < self.actors.len() and self.actors[at] < id {
+                at += 1
+            }
+            assert(at < self.actors.len() and self.actors[at] == id, "entity owner is not a live actor")
         }
-        assert(lo < self.actors.len() and self.actors[lo].id == id, "entity owner is not a live actor")
-        return lo
     }
 
-    pub fn take_work(mut self, slot: usize) -> T? {
-        assert(not self.actors[slot].ready, "actor work has not run")
-        return self.actors[slot].work.take()
-    }
-
-    pub fn give_work(mut self, slot: usize, work: own T, ready: bool) {
-        assert(self.actors[slot].work == none, "actor already holds work")
-        self.actors[slot].work = some(work)
-        self.actors[slot].ready = ready
-        if ready {
-            self.turns += 1
-        }
+    pub fn count_turns(mut self, n: usize) {
+        self.turns += u64(n)
     }
 
     pub fn turn_count(self) -> u64 {
         return self.turns
     }
 
-    pub fn run<W: LiveWork<T>>(mut self, wave: W) {
-        parallel for actor in mut self.actors {
-            actor.run(wave)
-        }
-    }
-
-    pub fn end_cut(mut self, dim: usize) {
-        for actor in mut self.actors {
-            if actor.dim == dim {
-                assert(not actor.ready, "closing an actor with pending work")
-                actor.work = none
-            }
-        }
-    }
-
     pub fn tally(mut self, packet: u64, global: u64, world: u64, barrier: u64) {
-        for actor in mut self.actors {
-            self.slowest_actor_ns = self.slowest_actor_ns.max(actor.nanos)
-            actor.nanos = 0
-        }
         self.ticks += 1
         self.packet_ns += packet
         self.global_ns += global
@@ -287,7 +226,7 @@ impl<T> LiveActors<T> {
     }
 
     pub fn report(self) -> String {
-        return "live regions: ticks={self.ticks}, peak-actors={self.peak}, created={self.created}, retired={self.retired}, entity-turns={self.turns}, packet-ns={self.packet_ns}, global-ns={self.global_ns}, world-ns={self.world_ns}, barrier-ns={self.barrier_ns}, slowest-actor-ns={self.slowest_actor_ns}"
+        return "live regions: ticks={self.ticks}, peak-actors={self.peak}, created={self.created}, retired={self.retired}, entity-turns={self.turns}, packet-ns={self.packet_ns}, global-ns={self.global_ns}, world-ns={self.world_ns}, barrier-ns={self.barrier_ns}"
     }
 }
 
