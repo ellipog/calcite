@@ -169,7 +169,9 @@ O Calcite combina `assets/` dos pacotes ou das pastas de código-fonte dos plugi
 
 ### O diretório de plugins {#the-plugin-directory}
 
-`update --plugins` baixa uma lista de chaves e um índice assinados de um diretório de plugins. Três configurações do `calcite.properties` escolhem qual:
+`update --plugins` baixa uma lista de chaves e um índice assinados de um diretório de plugins. Ele atualiza os pacotes `.calcite` instalados que constam nesse índice para versões posteriores aprovadas, mesmo quando o binário do servidor já está atualizado. Antes de instalar, verifica o ID, a versão e o SHA-256 exatos que foram aprovados. `--force` não pula a aprovação. Alterações nos plugins exigem um reinício completo, que desconecta os jogadores. Atualizações agendadas não instalam plugins.
+
+Três configurações do `calcite.properties` escolhem o diretório:
 
 | Configuração | Padrão | O que define |
 | --- | --- | --- |

@@ -24,6 +24,9 @@ pub const LEVEL_QUOTA: i64 = 104857600
 // The most an NBT file is inflated to, the most a Java array holds.
 const MOST: usize = 2147483647
 
+// The first piece of a gzipped NBT file that's inflated before its root tag is read.
+const GZIP_PIECE: usize = 65536
+
 /// A world's folder, locked while it's held, as vanilla's `LevelStorageAccess`.
 pub struct WorldFolder {
     /// The folder, as Java's `Path` writes it, such as `.\world` or `./world`.
@@ -258,24 +261,47 @@ pub fn read_gzipped(bytes: List<u8>, accounter: mut Accounter) -> JavaHashMap<St
     if bytes[0] != 0x1F or bytes[1] != 0x8B {
         fail String("java.util.zip.ZipException: Not in GZIP format")
     }
+    // Inflate and parse a piece at a time, stopping when the root tag is read, as GZIPInputStream
+    // and vanilla's reader stop: a small stream with a huge tail or a damaged later member is
+    // never read past the root, and the accounter limits what the root itself may take.
+    let base = accounter.used()
     var raw = List<u8>()
-    match decompress_into(bytes, 0, bytes.len(), Format.Gzip, MOST, mut raw) {
-        ok(_) => {},
-        err(Error.Truncated) => {},
-        err(Error.Checksum) => {},
-        err(_) => {
-            fail String("java.util.zip.ZipException: the file isn't gzip, or is corrupt")
-        },
-    }
-    var at: usize = 0
-    return match read_unnamed(raw, mut at, mut accounter) {
-        ok(Tag.Compound(tags)) => tags,
-        ok(_) => {
-            fail String("java.io.IOException: Root tag must be a named compound tag")
-        },
-        err(e) => {
-            fail "{e.exception}: {e.message}"
-        },
+    var limit = GZIP_PIECE
+    loop {
+        accounter.rewind(base)
+        raw.clear()
+        var ended = false
+        var corrupt = false
+        match decompress_into(bytes, 0, bytes.len(), Format.Gzip, limit, mut raw) {
+            ok(e) => ended = e,
+            err(Error.Truncated) => ended = true,
+            err(Error.Checksum) => ended = true,
+            err(Error.Corrupt) => corrupt = true,
+            err(_) => {
+                fail String("java.util.zip.ZipException: the file isn't gzip, or is corrupt")
+            },
+        }
+        var at: usize = 0
+        match read_unnamed(raw, mut at, mut accounter) {
+            ok(Tag.Compound(tags)) => return tags,
+            ok(_) => {
+                if corrupt {
+                    fail String("java.util.zip.ZipException: the file isn't gzip, or is corrupt")
+                }
+                fail String("java.io.IOException: Root tag must be a named compound tag")
+            },
+            err(e) => {
+                if corrupt {
+                    fail String("java.util.zip.ZipException: the file isn't gzip, or is corrupt")
+                }
+                // The piece ended in the middle of the root tag: inflate a larger one.
+                if not ended and limit < MOST and e.eof {
+                    limit = if limit <= MOST / 2 { limit * 2 } else { MOST }
+                    continue
+                }
+                fail "{e.exception}: {e.message}"
+            },
+        }
     }
 }
 
