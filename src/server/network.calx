@@ -151,7 +151,7 @@ import server.pregen.{Choice, MOST_HELD, MOST_STARTED_A_TICK, Run, Selection, Sh
 import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNERS, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, FLAG_PAUSED, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_BLOCK_EVENTS, PHASE_BLOCK_TICKS, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PHASE_SCHEDULED, PluginTop, ProfileOptions, ProfileUpload, Profiler, ServerSnapshot, start_upload}
 import server.profiler_ui.{format_chunks_lines_in, format_entities_lines_in, format_health_lines_in, format_health_plugins_in, format_monitor_line_in, format_mspt_lines_in, format_mspt_plugins_in, format_plugins_lines_in, format_profile_summary_in, format_spikes_lines_in, format_tps_lines_in, format_tps_plugins_in, format_upload_done_in, parse_start_options_in, parse_stop_options_in}
 import server.management.{Job, ToManagement}
-import server.regions.{Contents as RegionContents, GLOBAL, LiveActors, Owners, Regions, WholeTick}
+import server.regions.{Contents as RegionContents, GLOBAL, LiveActors, LiveWork, Owners, Regions, WholeTick}
 import server.rpc.{Admin, Code as RpcCode, IpBan, Operator, RpcError, Run as RpcRun, Setting, UserBan, Value as SettingValue, ip_ban_json, notification, operator_json, player_json, rule_json, run_request, runs_of, runs_text, status_json, text as rpc_text_of, user_ban_json}
 import server.restart_transfer.{COOKIE_KEY, MOST_COOKIE, SECRET_FILE, answers as target_answers, REMOUNT_REACH, REMOUNT_TICKS, Place, Rejection, Rejoin, Restarts, Secret, from_unsigned, open as open_token, parse_address, read_secret, seal, secret_at, token_for, transfer_host, unsigned}
 import server.proxy.{INFO, Offer, PHASE, PROFILE, Resume, gate_hello, phase_byte}
@@ -2506,7 +2506,6 @@ struct ActiveLocated {
 }
 
 struct MobTurn {
-    owner: usize
     at: usize = 0
     list: Box<Entities> = Box(Entities())
     blocks: Box<Level>
@@ -2528,6 +2527,22 @@ impl MobTurn {
 struct MobViews {
     owners: List<MobTurn?> = List<MobTurn?>()
     terrain: Shared<MobTerrain>? = none
+    wave: MobWave? = none
+}
+
+struct MobWave {
+    facts: Facts
+    movement: MovementStates
+    bodies: BodyFacts
+    living: LivingFacts
+    items: ItemCodecs
+    min_y: i32
+}
+
+impl LiveWork<MobTurn> for MobWave {
+    fn run(self, work: mut MobTurn) {
+        work.run(self.facts, self.movement, self.bodies, self.living, self.items, self.min_y)
+    }
 }
 
 // A search found ahead of the turn of the mob `id`, what it asks for, then what it found
@@ -5511,7 +5526,7 @@ pub struct Network {
     // sequences and map IDs, which every phase draws from the one region, as it holds it alone.
     regions: Regions<Whole, i32>
     lockstep_topology: (usize, usize)? = none
-    live_actors: LiveActors? = none
+    live_actors: LiveActors<MobTurn>? = none
     // Pausing when empty (CAL-105): `pause-when-empty-seconds`, 0 for never, as a test's network
     // has it until it's set, and the ticks there have been no players, as `emptyTicks` counts
     // them; and the ticks since everyone was last told everyone's latency, as
@@ -12297,7 +12312,7 @@ impl Network {
     }
 
     pub fn enable_live_actors(mut self) {
-        var actors = LiveActors {}
+        var actors = LiveActors<MobTurn> {}
         actors.reconcile(self.regions.layout)
         self.live_actors = some(actors)
         self.reconcile_tick_owners()
@@ -12323,6 +12338,13 @@ impl Network {
         return self.regions.actors.len() - 1
     }
 
+    pub fn live_actor_turns(self) -> u64 {
+        if let actors = self.live_actors {
+            return actors.turn_count()
+        }
+        return 0
+    }
+
     fn tick_with_live_actors(mut self, now: u64) -> bool {
         let start = unsafe { Instant.now() }
         if not self.packet_phase(now) {
@@ -12331,9 +12353,6 @@ impl Network {
         let packets = unsafe { Instant.now() }
         self.global_phase(now)
         let global = unsafe { Instant.now() }
-        if let actors = mut self.live_actors {
-            actors.observe(self.regions.layout)
-        }
         self.world_phase(now)
         let world = unsafe { Instant.now() }
         self.barrier()
@@ -37353,6 +37372,9 @@ impl Network {
                 break
             }
         }
+        if let actors = mut self.live_actors {
+            actors.end_cut(d)
+        }
         if before == u64.MAX {
             self.renavigate(d)
             self.levels[d].sent.clear()
@@ -37390,15 +37412,28 @@ impl Network {
         var es = self.take_entities(d)
         var regions = es.regions.take() else panic("missing entity owners")
         var turns = List<MobTurn>()
+        var dispatched = List<usize?>()
         for k in ready {
-            while views.owners.len() <= k {
-                views.owners.push(none)
+            let owner = regions.value.ids[k]
+            var slot: usize? = none
+            var cached: MobTurn? = none
+            if let actors = mut self.live_actors {
+                if owner != GLOBAL {
+                    let at = actors.slot(owner)
+                    slot = some(at)
+                    cached = actors.take_work(at)
+                }
             }
-            if views.owners[k] == none {
+            if slot == none {
+                while views.owners.len() <= k {
+                    views.owners.push(none)
+                }
+                cached = views.owners[k].take()
+            }
+            if cached == none {
                 regions.value.mob_views += 1
-                views.owners[k] = some(MobTurn { owner: k, blocks: Box(Level.new(0, 0)) })
             }
-            var turn = views.owners[k].take()!
+            var turn = cached ?? MobTurn { blocks: Box(Level.new(0, 0)) }
             turn.players = regions.value.followers(k, now)
             self.levels[d].mob_view(mut turn.blocks, terrain)
             es.list.begin_owner(k)
@@ -37418,12 +37453,24 @@ impl Network {
             if self.profiler.active {
                 turn.elapsed = self.profiler.clock_ns() - start
             }
-            turns.push(turn)
+            dispatched.push(slot)
+            if let at = slot {
+                let actors = mut self.live_actors else panic("missing live actors")
+                actors.give_work(at, turn, true)
+            } else {
+                turns.push(turn)
+            }
         }
         views.terrain = some(terrain)
-        if turns.len() <= 1 {
-            for turn in mut turns {
-                turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
+        if let actors = mut self.live_actors {
+            if views.wave == none {
+                views.wave = some(MobWave { facts: f.copy(), movement: self.movement.copy()!, bodies: self.item_facts.copy()!, living: lf.copy(), items: self.items.copy()!, min_y: min_y })
+            }
+            if let wave = views.wave {
+                for turn in mut turns {
+                    wave.run(mut turn)
+                }
+                actors.run(wave)
             }
         } else {
             parallel for turn in mut turns {
@@ -37432,18 +37479,29 @@ impl Network {
         }
         // Publish all completed stages before any callback can visit a row.
         // The next wave starts only after their effects and resumes have run.
-        regions.value.mob_width = regions.value.mob_width.max(turns.len())
+        regions.value.mob_width = regions.value.mob_width.max(ready.len())
         turns.reverse()
-        while let done = turns.pop() {
-            var turn = done
-            let k = turn.owner
+        for n in 0..ready.len() {
+            let k = ready[n]
+            let slot = dispatched[n]
+            var turn = if let at = slot {
+                let actors = mut self.live_actors else panic("missing live actors")
+                actors.take_work(at)!
+            } else {
+                turns.pop()!
+            }
             self.levels[d].accept_mob_reads(turn.blocks.value)
             self.levels[d].accept_rule_skips(mut turn.blocks.value)
             var used = turn.list.value.level_random.take()!
             base.collect_lines(mut used)
             regions.value.return_random(k, used)
             es.list.publish_turn(k, turn.at, mut turn.list.value, turn.sample, turn.elapsed)
-            views.owners[k] = some(turn)
+            if let at = slot {
+                let actors = mut self.live_actors else panic("missing live actors")
+                actors.give_work(at, turn, false)
+            } else {
+                views.owners[k] = some(turn)
+            }
         }
         es.regions = some(regions)
         self.levels[d].give_back_random(base)

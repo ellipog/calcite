@@ -15,11 +15,13 @@ import server.level.{Level}
 import server.log.{Entry}
 import server.regions.{Owners}
 import std.crypto.{RsaKey}
+import std.env.{variable}
 import std.fs.{Kind, read, read_text, walk}
 import std.json.{Json, parse}
 import std.net.{Net}
 import std.pool.{set_workers, workers}
 import std.path.{file_name, parent_dir}
+import std.time.{Instant}
 import storage.level.{DataPacks, LevelData}
 import storage.players.{PlayerFiles}
 import storage.regions.{RegionStorage}
@@ -2709,12 +2711,19 @@ fn live(v: Vanilla, rsa: RsaKey, threads: usize, enabled: bool = true, scheduled
     }
     rig.console(String("summon pig 1 -60 1 \{Age:-100,Tags:[\"first\"]\}"))
     rig.console(String("summon pig 1025 -60 1 \{Age:-200,Tags:[\"second\"]\}"))
+    if scheduled {
+        rig.server.trace_entities()
+        rig.server.trace_mob_controls()
+        rig.server.tape_levels()
+    }
     if threads == 4 {
         rig.server.start_cli_profile("{WORLDS}/{folder}/actors.json")
     }
+    let before = rig.server.live_actor_turns()
     step(mut rig, mut results)
     check(rig.server.mob_turn_width(0) == 2, "two mob-only queues did not simulate together")
     check(rig.server.mob_views_created(0) == 2, "allocated more than one view per owner")
+    check(rig.server.live_actor_turns() - before == (if enabled { 2 } else { 0 }), "worker wave did not use the expected actor path")
     if threads == 4 {
         profile_samples(rig.server.finish_cli_profile()!)
     }
@@ -2726,6 +2735,17 @@ fn live(v: Vanilla, rsa: RsaKey, threads: usize, enabled: bool = true, scheduled
     check(age(mut rig, "first").ends_with(": -96") and age(mut rig, "second").ends_with(": -196"), "pig turns")
     check(rig.server.spawn_masks(0).len() == 3, "missing live category masks")
     convoy(rig, east)
+    if scheduled {
+        let pig = tagged(rig, "second").id
+        for (x, from, to) in [(3, east, west), (1025, west, east)] {
+            rig.console("tp @e[tag=second] {x} -60 1")
+            check(rig.server.entity_region(0, pig) == from, "owner changed before crossing barrier")
+            step(mut rig, mut results)
+            check(rig.server.entity_region(0, pig) == to, "crossing did not reach destination at the barrier")
+            rig.tick_n(8)
+        }
+        live_entity_diagnostics(mut rig, mut results)
+    }
     if scheduled {
         for x in [1, 17, 1025, 1041] {
             plant_scheduled_ticks(mut rig, x, 12)
@@ -2764,6 +2784,9 @@ fn live(v: Vanilla, rsa: RsaKey, threads: usize, enabled: bool = true, scheduled
     }
     if scheduled {
         reopened.server.watch_tick_drain_for_test()
+        reopened.server.trace_entities()
+        reopened.server.trace_mob_controls()
+        reopened.server.tape_levels()
     }
     reopened.server.seed_entities(991)
     reopened.server.reseed_levels(0, 5780)
@@ -2842,8 +2865,83 @@ fn live(v: Vanilla, rsa: RsaKey, threads: usize, enabled: bool = true, scheduled
     }
     convoy(reopened, none)
     results.push(age(mut reopened, "second"))
+    if scheduled {
+        live_entity_diagnostics(mut reopened, mut results)
+    }
     stopped(mut reopened)
     return (results, bytes, world, drained)
+}
+
+fn live_entity_diagnostics(rig: mut Rig, results: mut List<String>) {
+    let trace = rig.server.take_trace()
+    let draws = rig.server.take_tape(false)
+    check(trace.contains("P "), "missing live mob turns and entity random seeds")
+    check(not draws.is_empty(), "missing level random draws")
+    for line in trace.lines() {
+        if not line.starts_with("K ") {
+            results.push("turn {line}")
+        }
+    }
+    for line in draws.lines() {
+        results.push("draw {line}")
+    }
+}
+
+fn busy_entities(v: Vanilla, rsa: RsaKey, threads: usize, enabled: bool, run: usize) {
+    set_workers(threads)
+    let folder = "cal1580-busy-{threads}-{enabled}-{run}"
+    let (made, west) = one_player(v, rsa, folder.copy(), "West", true)
+    var rig = made
+    if enabled {
+        rig.server.enable_live_actors()
+    }
+    for p in 1..8 {
+        let client = rig.join("Player{p}")
+        rig.console("tp Player{p} {p * 1024} -60 0")
+        rig.accept_pending(client)
+    }
+    rig.accept_pending(west)
+    rig.tick_n(20)
+    rig.server.seed_entities(911)
+    rig.server.reseed_levels(0, 84756)
+    for p in 0..8 {
+        for k in 0..64 {
+            let x = p * 1024 + k % 8 * 2
+            let z = k / 8 * 2
+            let kind = if k % 4 == 0 { "cow" } else { "pig" }
+            rig.console("summon {kind} {x}.5 -60 {z}.5 \{Tags:[\"busy\"]\}")
+        }
+    }
+    rig.tick_n(40)
+    let (logical, actors) = rig.server.lockstep_region_counts()
+    let mobs = rig.server.entity_turns(0).filter(|row| row.0.tags.contains("busy")).len()
+    check(logical == 8 and mobs == 512 and actors == (if enabled { 8 } else { 1 }), "busy fixture has {logical} owners, {actors} actors and {mobs} mobs")
+    let before = rig.server.live_actor_turns()
+    rig.server.start_cli_profile("{WORLDS}/{folder}/busy.json")
+    for _ in 0..120 {
+        rig.now += 50000000
+        let start = unsafe { Instant.now() }
+        rig.server.tick(rig.now)
+        rig.server.tick_took(unsafe { Instant.now() }.nanos_since(start))
+        rig.settle()
+    }
+    let report = parse(read_text(rig.server.finish_cli_profile()!)!!)!
+    let summary = report.get("summary")!
+    let mspt = summary.get("mspt_p50")!.as_f64()!
+    let mean = summary.get("mspt_mean")!.as_f64()!
+    let n = report.get("tick_count")!.as_i64()!
+    check(n == 120, "profile measured {n} ticks")
+    var phase = String()
+    let Json.Array(phases) = report.get("phases")! else panic("missing phase timings")
+    for entry in phases {
+        let name = entry.get("id")!.as_str()!
+        let ns = entry.get("total_ns")!.as_i64()!
+        phase.push_str(" {name}={f64.nearest(ns) / f64.nearest(n) / 1000000.0}")
+    }
+    let turns = rig.server.live_actor_turns() - before
+    check((turns > 0) == enabled, "busy fixture did not exercise expected actor dispatch")
+    println("busy entities: pool={threads} enabled={enabled} run={run} mobs={mobs} owners={logical} actors={actors} turns={turns} p50-mspt={mspt} mean-mspt={mean}{phase}")
+    stopped(mut rig)
 }
 
 fn diagnostics(v: Vanilla, rsa: RsaKey, threads: usize, trace: bool, tape: bool) -> (List<String>, String, String) {
@@ -2967,6 +3065,34 @@ pub fn shooter_cases(v: Vanilla, rsa: RsaKey) {
 
 pub fn main() {
     let original = unsafe { workers() }
+    if variable("CAL1580_ENTITY_BENCH") != none {
+        let v = load_vanilla_data()
+        let rsa = RsaKey.generate(1024)
+        for threads in [1usize, 4usize, 8usize] {
+            for run in 1usize..=3 {
+                busy_entities(v, rsa, threads, run % 2 == 0, run)
+                busy_entities(v, rsa, threads, run % 2 != 0, run)
+            }
+        }
+        return
+    }
+    if variable("CAL1580_ENTITY_PROBE") != none {
+        let v = load_vanilla_data()
+        let rsa = RsaKey.generate(1024)
+        let (whole, whole_entities, whole_world, _) = live(v, rsa, 1, false, true)
+        let (split, split_entities, split_world, _) = live(v, rsa, 1, true, true)
+        check(whole.len() == split.len(), "entity probe line count: {whole.len()} vs {split.len()}")
+        for i in 0..whole.len() {
+            check(whole[i] == split[i], "entity probe line {i}: {whole[i]} vs {split[i]}")
+        }
+        check(whole_entities == split_entities, "entity probe saved entity NBT differs")
+        check(whole_world.len() == split_world.len(), "entity probe saved file count differs")
+        for i in 0..whole_world.len() {
+            check(whole_world[i] == split_world[i], "entity probe saved bytes differ: {whole_world[i].0} vs {split_world[i].0}")
+        }
+        println("entity crossing probe: identical turn traces, RNG tape and saved bytes ({whole_world.len()} files)")
+        return
+    }
     lineage(false)
     lineage(true)
     crossing()
