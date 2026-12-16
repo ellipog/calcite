@@ -4,12 +4,14 @@
 // store card and page they make. Media belongs to the ID's owner, so it opens once a release of
 // the ID is approved. Alt text and refusal reasons are text; images load only from the service.
 
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type PointerEvent } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import { ApiError } from '@/lib/store/admin';
-import { bannerOf } from '@/lib/store/listing';
+import { bannerOf, FOCUS_MAX, objectPosition } from '@/lib/store/listing';
 import {
 	ALT_MAX,
+	cropAxis,
+	dragged,
 	GALLERY_IMAGES,
 	galleryOf,
 	iconOf,
@@ -19,6 +21,7 @@ import {
 	moved,
 	orderGallery,
 	removeMedia,
+	setFocus,
 	uploadMedia,
 	type MediaItem,
 	type MediaKind,
@@ -113,6 +116,58 @@ function AddMedia({ id, kind, disabled, onDone }: { id: string; kind: MediaKind;
 	);
 }
 
+/** The banner the gallery's first image makes, cropped where its owner drags it or sets it. */
+function BannerCrop({ id, m, onDone }: { id: string; m: MediaItem; onDone: () => Promise<void> }) {
+	const { d } = useStore();
+	const s = d.studio;
+	const { token, run } = useStudio();
+	const [focus, setLocal] = useState(m.focus);
+	const saved = useRef(m.focus);
+	const axis = cropAxis(m.width, m.height);
+	const src = mediaSrc(m.url);
+	useEffect(() => {
+		if (focus === saved.current) return;
+		const wait = setTimeout(() => {
+			saved.current = focus;
+			void run(async () => {
+				await setFocus(token, id, m.sha256, focus);
+				await onDone();
+			});
+		}, 400);
+		return () => clearTimeout(wait);
+	}, [focus, id, m.sha256, token, run, onDone]);
+	function drag(e: PointerEvent<HTMLSpanElement>) {
+		if (!axis || !e.isPrimary || e.button !== 0) return;
+		const frame = e.currentTarget;
+		const box = frame.getBoundingClientRect();
+		const ratio = m.width / m.height;
+		const extra = axis === 'x' ? box.height * ratio - box.width : box.width / ratio - box.height;
+		if (extra <= 0) return;
+		const start = focus;
+		const from = axis === 'x' ? e.clientX : e.clientY;
+		frame.setPointerCapture(e.pointerId);
+		frame.onpointermove = (move) => setLocal(dragged(start, (axis === 'x' ? move.clientX : move.clientY) - from, extra));
+		frame.onlostpointercapture = () => {
+			frame.onpointermove = null;
+		};
+	}
+	return (
+		<div className="banner-crop">
+			<h2>{s.banner}</h2>
+			<span className="banner" data-crop={axis ?? undefined} onPointerDown={drag}>
+				{/* eslint-disable-next-line @next/next/no-img-element */}
+				{src ? <img className="scene" alt="" src={src} draggable={false} style={{ objectPosition: objectPosition(focus) }} /> : <span className="no-picture" />}
+			</span>
+			{axis && (
+				<label className="crop">
+					{s.position}
+					<input type="range" min={0} max={FOCUS_MAX} value={focus} onChange={(e) => setLocal(Number(e.target.value))} />
+				</label>
+			)}
+		</div>
+	);
+}
+
 export function MediaEditor({ id }: { id: string }) {
 	const { d } = useStore();
 	const s = d.studio;
@@ -149,6 +204,7 @@ export function MediaEditor({ id }: { id: string }) {
 				<AddMedia id={id} kind="icon" disabled={false} onDone={load} />
 			</section>
 			<section>
+				{gallery[0] && <BannerCrop key={gallery[0].sha256} id={id} m={gallery[0]} onDone={load} />}
 				<div className="section-head">
 					<h2>{s.gallery}</h2>
 					<small>
@@ -227,7 +283,7 @@ export function Preview({ p, card = false }: { p: StudioProject; card?: boolean 
 		<article className={card ? 'preview card-preview' : 'preview'}>
 			<span className={sceneSrc ? 'banner' : 'banner built-in'}>
 				{/* eslint-disable-next-line @next/next/no-img-element */}
-				{sceneSrc ? <img className="scene" alt="" src={sceneSrc} /> : <Backdrop name={bannerOf(p.id)} />}
+				{sceneSrc ? <img className="scene" alt="" src={sceneSrc} style={{ objectPosition: objectPosition(gallery[0]?.focus) }} /> : <Backdrop name={bannerOf(p.id)} />}
 				{/* eslint-disable-next-line @next/next/no-img-element */}
 				{iconSrc && <img className="emblem" alt="" src={iconSrc} />}
 			</span>

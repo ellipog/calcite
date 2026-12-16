@@ -6,7 +6,7 @@
 
 import { api, type ReviewState, type Route } from './admin';
 import type { Entry } from './directory';
-import { COMMAND_MAX, COMMANDS_MAX, DESCRIPTION_MAX, SUMMARY_MAX, TAG, TAGS_MAX } from './listing';
+import { COMMAND_MAX, COMMANDS_MAX, DESCRIPTION_MAX, FOCUS_MAX, SUMMARY_MAX, TAG, TAGS_MAX } from './listing';
 import { httpsUrl, imageSrc } from './safe';
 
 /** One of the signed-in publisher's uploads, as GET /api/v1/uploads sends it. */
@@ -85,6 +85,8 @@ export interface MediaItem {
 	size: number;
 	alt: string;
 	position: number;
+	/** Where it's cropped as the banner, from 0 to FOCUS_MAX. */
+	focus: number;
 	state: MediaState;
 	reason: string | null;
 	/** Where it's served: the public file once approved, a private preview while pending. */
@@ -101,6 +103,8 @@ export const uploadMedia = (token: string, id: string, kind: MediaKind, alt: str
 	api<{ media: MediaItem }>('POST', `/ids/${enc(id)}/media?kind=${kind}&alt=${enc(alt)}`, token, file).then((r) => r.media);
 export const orderGallery = (token: string, id: string, gallery: string[]) => api<{ changed: true }>('PUT', `/ids/${enc(id)}/media`, token, { gallery });
 export const removeMedia = (token: string, id: string, sha256: string) => api<{ changed: true }>('DELETE', `/ids/${enc(id)}/media/${enc(sha256)}`, token);
+export const setFocus = (token: string, id: string, sha256: string, focus: number) =>
+	api<{ changed: true }>('PUT', `/ids/${enc(id)}/media/${enc(sha256)}`, token, { focus });
 
 /** A media address the service gave, as an <img> may load it. */
 export const mediaSrc = imageSrc;
@@ -123,6 +127,20 @@ export function moved(gallery: MediaItem[], from: number, by: -1 | 1): string[] 
 	if (from < 0 || from >= order.length || to < 0 || to >= order.length) return order;
 	[order[from], order[to]] = [order[to], order[from]];
 	return order;
+}
+
+/** The side a 2:1 banner frame cuts from a `width` by `height` image: x when it's wider, y when
+ *  it's taller, or null when it fits. */
+export function cropAxis(width: number, height: number): 'x' | 'y' | null {
+	const aspect = width / height;
+	if (Math.abs(aspect - 2) < 0.01) return null;
+	return aspect > 2 ? 'x' : 'y';
+}
+
+/** The crop after dragging the banner `delta` pixels from `start`, with `extra` pixels of the
+ *  image outside the frame. */
+export function dragged(start: number, delta: number, extra: number): number {
+	return Math.round(Math.min(FOCUS_MAX, Math.max(0, start - (FOCUS_MAX * delta) / extra)));
 }
 
 // Projects: a publisher's uploads by ID, with their drafts.

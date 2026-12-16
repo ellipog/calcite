@@ -320,6 +320,8 @@ export const STORE_JA: StoreDict = {
 		mediaRemoved: '削除しました',
 		moveUp: '画像 {n} を上へ',
 		moveDown: '画像 {n} を下へ',
+		banner: 'バナー',
+		position: '位置',
 		fields: {
 			kind: '種類',
 			id: 'プラグイン ID',
