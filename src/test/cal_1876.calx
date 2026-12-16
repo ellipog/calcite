@@ -38,7 +38,7 @@ import std.process.{Command, current_exe, exit}
 import storage.pin.{pin_first}
 import storage.region.{Compression, External}
 import storage.regions.{ChunkRead, encode_tag}
-import storage.rescue.{ATTEMPT, Attempt, CHANGING, Header, Journal, JournalSetup, KEPT_PART, LiveJournal, PART, ProviderMutation, RECOVERING, Recovery, RecoveryStores, StoreFor, dimension_of, file_start, find_attempt, frame, journal_files, parse_attempt, provider_file_start, provider_record, read_journal, read_provider_journal, read_provider_record, read_section_journal, read_section_record, recover_in, recover_through, section_file_start, section_record, spatial_key}
+import storage.rescue.{ATTEMPT, Attempt, CHANGING, Header, Journal, JournalSetup, KEPT_PART, LiveJournal, LiveProviderJournal, PART, ProviderMutation, RECOVERING, Recovery, RecoveryStores, StoreFor, dimension_of, file_start, find_attempt, frame, journal_files, parse_attempt, provider_file_start, provider_record, read_journal, read_provider_journal, read_provider_record, read_section_journal, read_section_record, recover_in, recover_through, section_file_start, section_record, spatial_key}
 import storage.section_delta.{SectionEntry, SectionResult, SectionState}
 import storage.store.{DimensionStores, InstanceFactory, InstanceRead, RecordKind, RecordStore, Refused, StorageInstance, StoreId, StoreOwners}
 import storage.store.{JournalWrite, RevisionRead, revision_step}
@@ -2145,6 +2145,55 @@ fn provider_recovery(dir: String) {
     check(not calls.contains("revision 9") and calls.contains("revision 10"), "restart didn't replay exactly the pending record")
 }
 
+struct LiveMutationFactory {
+    case: String
+}
+
+impl InstanceFactory for LiveMutationFactory {
+    fn make(mut self) -> dyn StorageInstance {
+        return FileInstance { dir: "{self.case}/store/0", log: "{self.case}/live-calls", batch: false }
+    }
+}
+
+fn live_provider_mutations(dir: String, fail_sync: bool) {
+    let case = "{dir}/live-provider-{fail_sync}"
+    var wal = new_world(case.copy())
+    wal.close()
+    let folder = "{case}/world"
+    let pin = pin_first(folder.copy(), String("test-store"), 1)!
+    let id = StoreId { world: pin.world.to_string(), dimension: String("minecraft:overworld") }
+    let source = LiveJournal.new("world", id.world.copy())
+    var setup = entity_log(case.copy())
+    setup.prefix = String("entities-provider-minecraft_overworld")
+    setup.provider_records = true
+    var lines = List<Entry>()
+    let journal = LiveProviderJournal.open(setup, folder.copy(), id.dimension.copy(), source.copy(), mut lines)!
+    if fail_sync { journal.fail_next_sync() }
+    var owners = StoreOwners.new()
+    let factory = LiveMutationFactory { case: case.copy() }
+    var stores = owners.open_pinned(folder, pin.world.copy(), id.dimension.copy(), factory, journal)!
+    var store = stores.take(RecordKind.Entities)!
+    let pos = pos_at(9)
+    let writes: List<(ChunkPos, List<u8>?)> = [(pos, some(entities(pos, "live")))]
+    let result = store.write(writes, 1, mut lines)
+    if fail_sync {
+        check(not result.all_written(), "failed sync reported a successful write")
+        check(not store.write(writes, 2, mut lines).all_written(), "write continued after an uncertain sync")
+        check(source.snapshot(id.copy())!.is_empty(), "failed sync published a mutation")
+        check(store.read_revision(pos, mut lines) == RevisionRead.Absent, "provider was mutated before sync")
+    } else {
+        check(result.all_written(), "live provider save failed: {result.failed}, {lines}")
+        check(store.write([(pos, none)], 2, mut lines).all_written(), "live provider delete failed")
+        let snapshot = source.snapshot(id.copy())!
+        check(snapshot.len() == 2, "live provider save and delete were not journaled")
+        let save = snapshot[0].provider!
+        let delete = snapshot[1].provider!
+        check(save.base == none and delete.base == some(save.next), "live journal lost the revision chain")
+        check(store.read_revision(pos, mut lines) == RevisionRead.Found(delete.next, none), "provider tombstone differs from the journal")
+    }
+    check(store.close() == none and stores.drain_rest().is_empty(), "live provider didn't close")
+}
+
 pub fn main() {
     if let mode = variable("CAL_1876_CHILD") {
         child(mode)
@@ -2154,6 +2203,8 @@ pub fn main() {
     section_journal(dir.copy())
     provider_journal()
     provider_recovery(dir.copy())
+    live_provider_mutations(dir.copy(), false)
+    live_provider_mutations(dir.copy(), true)
     folders()
     split_batches(dir.copy())
     let want = recovered_whole(dir.copy())

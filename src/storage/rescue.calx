@@ -3329,6 +3329,69 @@ impl JournalReplay for LiveJournal {
     }
 }
 
+pub struct LiveProviderJournal {
+    live: LiveJournal
+    journal: Shared<Receiver<Journal>>
+    dimension: String
+    failed: bool = false
+}
+
+impl LiveProviderJournal {
+    pub fn open(setup: own JournalSetup, folder: String, dimension: String, live: own LiveJournal, lines: mut List<Entry>) -> LiveProviderJournal ! String {
+        if not setup.provider_records or setup.level != live.level {
+            fail "the journal setup does not match the provider world"
+        }
+        var journal = Journal.open(setup, folder.copy(), mut lines)
+        if not journal.active() { fail "the provider journal could not be opened" }
+        journal.publish_to(live.copy())
+        let owned = Receiver<Journal>()
+        var put = owned.sender()
+        put.send(journal)
+        return LiveProviderJournal { live: live, journal: Shared(owned), dimension: dimension.copy() }
+    }
+
+    pub fn fail_next_sync(self) {
+        var from = self.journal.value.share()
+        var journal = from.wait()!
+        journal.fail_next_sync()
+        var put = from.sender()
+        put.send(journal)
+    }
+}
+
+impl JournalReplay for LiveProviderJournal {
+    fn takes_mutations(self) -> bool { return true }
+
+    fn snapshot(self, id: StoreId) -> List<JournalWrite> ! String {
+        return try self.live.snapshot(id)
+    }
+
+    fn sync_mutation(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, nbt: List<u8>?, revision: ProviderRevision) -> JournalWrite ! String {
+        if id.world != self.live.world or id.dimension != self.dimension {
+            fail "the journal belongs to another store"
+        }
+        if self.failed { fail "the provider journal has an unresolved sync failure" }
+        let names = id.dimension.split(":")
+        if names.len() != 2 { fail "invalid provider dimension" }
+        let key = spatial_key("dimensions/{names[0]}/{names[1]}/{kind.folder()}", pos)
+        let tick = 0u64
+        let record = try provider_record(key.copy(), tick, ProviderMutation { base: revision.base, next: revision.next, payload: nbt.copy() ?? [] })
+        var lines = List<Entry>()
+        var from = self.journal.value.share()
+        var journal = from.wait()!
+        journal.add(tick, [(key, tick, record.payload)], mut lines, [true])
+        let synced = journal.active()
+        let order = JournalRevision { tick: tick, saver: false, prefix: journal.setup.prefix.copy(), file: journal.number, batch: journal.seq, index: 0 }
+        var put = from.sender()
+        put.send(journal)
+        if not synced {
+            self.failed = true
+            fail "the provider journal mutation could not be synced"
+        }
+        return JournalWrite { id: id.copy(), kind: kind, pos: pos, nbt: nbt.copy(), revision: order, provider: some(revision) }
+    }
+}
+
 // What a new journal file keeps of the one before: nothing; the chunks' records taken after the
 // base of the full save numbered as given, or every one of them with 0 (CAL-1976); or every key's
 // last record.

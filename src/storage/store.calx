@@ -307,6 +307,12 @@ pub interface InstanceFactory {
 
 pub interface JournalReplay {
     fn snapshot(self, id: StoreId) -> List<JournalWrite> ! String
+
+    fn takes_mutations(self) -> bool { return false }
+
+    fn sync_mutation(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, nbt: List<u8>?, revision: ProviderRevision) -> JournalWrite ! String {
+        fail "the store requires a synced journal revision"
+    }
 }
 
 struct Repair {
@@ -315,6 +321,7 @@ struct Repair {
     health: Receiver<Health>
     bound: u64
     accepted: Map<(u8, i64), JournalRevision> = Map<(u8, i64), JournalRevision>()
+    pending: String? = none
 }
 
 unsafe impl Send for Repair {}
@@ -445,7 +452,9 @@ impl Repair {
             }
             self.accepted.insert((write.kind.bit(), write.pos.pack()), write.revision.copy())
         }
-        return self.expired(began)
+        let why = self.expired(began)
+        if why == none { self.pending = none }
+        return why
     }
 
     fn expired(self, began: Instant) -> String? {
@@ -467,6 +476,30 @@ impl Repair {
         if why == none {
             self.accepted.insert(key, write.revision.copy())
         }
+        return why
+    }
+
+    fn mutate(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, nbt: List<u8>?, instance: mut InstanceBox, epoch: u64) -> String? {
+        if let why = self.pending { return some(why.copy()) }
+        let base: [u8; 16]? = match instance.inner.load_revision(kind, pos) {
+            RevisionRead.Absent => none,
+            RevisionRead.Found(revision, _) => some(revision),
+            RevisionRead.Corrupt(why) => return some(why.copy()),
+            RevisionRead.Failed(_, why) => return some(why.copy()),
+        }
+        if let why = instance.inner.instance_fault() { return some(why) }
+        if let why = self.ready(epoch) { return some(why) }
+        let bytes = random_bytes(16)
+        var next = [0u8; 16]
+        for i in 0..16usize { next[i] = bytes[i] }
+        let revision = ProviderRevision { base: base, next: next }
+        let write = match self.journal.sync_mutation(id, kind, pos, nbt, revision) {
+            ok(w) => w,
+            err(why) => return some(why),
+        }
+        if let why = self.ready(epoch) { return some(why) }
+        let why = self.write(id, kind, mut instance, write)
+        self.pending = why.copy()
         return why
     }
 }
@@ -502,6 +535,7 @@ enum Call {
     Save(List<(ChunkPos, List<u8>)>)
     Delete(ChunkPos)
     Journaled(JournalWrite)
+    Mutate(ChunkPos, List<u8>?)
     Revision(ChunkPos)
     Presence(ChunkPos)
     Regions
@@ -523,6 +557,7 @@ impl Call {
             Call.Save(_) => "save",
             Call.Delete(_) => "delete",
             Call.Journaled(write) => if write.nbt == none { "delete" } else { "save" },
+            Call.Mutate(_, nbt) => if nbt == none { "delete" } else { "save" },
             Call.Presence(_) => "presence",
             Call.Regions => "regions",
             Call.Flush => "flush",
@@ -712,6 +747,13 @@ impl Task for StoreService {
                         Answer.Done(some(String("the store does not take journal revisions")))
                     }
                 },
+                Call.Mutate(pos, nbt) => {
+                    if let live = mut repair {
+                        Answer.Done(live.mutate(self.id, kind, pos, nbt, mut instance, req.epoch))
+                    } else {
+                        Answer.Done(some(String("the store requires a recoverable worker")))
+                    }
+                },
                 Call.Presence(region) => Answer.Bits(instance.inner.presence(kind, region)),
                 Call.Regions => Answer.Regions(instance.inner.regions(kind)),
                 Call.Flush => Answer.Done(instance.inner.flush()),
@@ -812,6 +854,7 @@ struct InstanceLink {
     // How long a call may take, in nanoseconds: `CALL_BOUND_NS`, unless a test set it.
     bound_ns: u64
     health: Receiver<Health>? = none
+    takes_mutations: bool = false
     // Why the instance is faulted, once it is.
     faulted: String? = none
     // The line of the call it gave up on, till it's logged.
@@ -1135,7 +1178,7 @@ impl RecordStore {
             return out
         }
         if let Backend.Instance(link) = self.backend {
-            if link.health != none {
+            if link.health != none and not link.takes_mutations {
                 for (pos, _) in records {
                     out.failed.push((pos, String("the store requires a synced journal revision")))
                 }
@@ -1409,7 +1452,8 @@ fn write_instance(link: mut InstanceLink, kind: RecordKind, records: List<(Chunk
         match bytes {
             none => {
                 save_batch(mut link, kind, mut batch, mut keys, mut out)
-                if let why = done_of(link.ask(kind, Call.Delete(pos))) {
+                let call = if link.health == none { Call.Delete(pos) } else { Call.Mutate(pos, none) }
+                if let why = done_of(link.ask(kind, call)) {
                     out.failed.push((pos, why))
                 }
             },
@@ -1429,6 +1473,12 @@ fn write_instance(link: mut InstanceLink, kind: RecordKind, records: List<(Chunk
                     let line = store_line(StoreEvent.EmptySave(pos.x, pos.z), kind, id)
                     out.failed.push((pos, line.words(Locale.En)))
                     lines.push(store_error(line))
+                    continue
+                }
+                if link.health != none {
+                    if let why = done_of(link.ask(kind, Call.Mutate(pos, some(nbt)))) {
+                        out.failed.push((pos, why))
+                    }
                     continue
                 }
                 if keys.contains(pos.pack()) {
@@ -1716,19 +1766,20 @@ impl StoreOwners {
         let chunk_health = if let live = repair { some(live.health.share()) } else { none }
         let entity_health = if let live = repair { some(live.health.share()) } else { none }
         let poi_health = if let live = repair { some(live.health.share()) } else { none }
+        let takes_mutations = if let live = repair { live.journal.takes_mutations() } else { false }
         _ = unsafe { Thread.spawn(StoreService { id: id.copy(), owner: owner, instance: instance, asks: asks, released: self.to_released.copy(), faults: service_faults, repair: repair }) }
         // The service tells of each kind's release itself, after it's let go of the instance.
         var stores = DimensionStores { chunk: none, entities: none, poi: none }
-        stores.put(RecordKind.Chunk, self.instance_store(id, RecordKind.Chunk, to.copy(), chunk_faults, [to_service.copy(), to_entities.copy(), to_poi.copy()], token.share(), chunk_health))
-        stores.put(RecordKind.Entities, self.instance_store(id, RecordKind.Entities, to.copy(), entity_faults, [to_service.copy(), to_chunk.copy(), to_poi.copy()], token.share(), entity_health))
-        stores.put(RecordKind.Poi, self.instance_store(id, RecordKind.Poi, to.copy(), poi_faults, [to_service.copy(), to_chunk.copy(), to_entities.copy()], token.share(), poi_health))
+        stores.put(RecordKind.Chunk, self.instance_store(id, RecordKind.Chunk, to.copy(), chunk_faults, [to_service.copy(), to_entities.copy(), to_poi.copy()], token.share(), chunk_health, takes_mutations))
+        stores.put(RecordKind.Entities, self.instance_store(id, RecordKind.Entities, to.copy(), entity_faults, [to_service.copy(), to_chunk.copy(), to_poi.copy()], token.share(), entity_health, takes_mutations))
+        stores.put(RecordKind.Poi, self.instance_store(id, RecordKind.Poi, to.copy(), poi_faults, [to_service.copy(), to_chunk.copy(), to_entities.copy()], token.share(), poi_health, takes_mutations))
         return stores
     }
 
     // `id`'s store of `kind` kept by the instance `to` asks: it hears of faults on `faults`, tells
     // those of `tell` of its own, and shares the kinds' `token`.
-    fn instance_store(self, id: StoreId, kind: RecordKind, to: own Sender<Request>, faults: own Receiver<String>, tell: own List<Sender<String>>, token: own Receiver<bool>, health: own Receiver<Health>?) -> RecordStore {
-        let link = InstanceLink { id: id.copy(), to: to, back: Receiver<Answer>(), faults: faults, tell: tell, token: token, bound_ns: self.bound_ns, health: health }
+    fn instance_store(self, id: StoreId, kind: RecordKind, to: own Sender<Request>, faults: own Receiver<String>, tell: own List<Sender<String>>, token: own Receiver<bool>, health: own Receiver<Health>?, takes_mutations: bool) -> RecordStore {
+        let link = InstanceLink { id: id.copy(), to: to, back: Receiver<Answer>(), faults: faults, tell: tell, token: token, bound_ns: self.bound_ns, health: health, takes_mutations: takes_mutations }
         return RecordStore { id: id.copy(), kind: kind, backend: Backend.Instance(link) }
     }
 
