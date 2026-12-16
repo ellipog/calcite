@@ -725,3 +725,20 @@ A player asked for a command's suggestions. The host sends the first 1000 left a
 | `player` | [`handle:player`](README.md#handles) | 否 | The player. |
 | `command` | `str` | 否 | What they typed, without the slash. |
 | `suggestions` | `list:str` | 是 | The suggestions, each replacing the same range of the command. |
+
+## virtual_interact
+
+玩家攻击或使用了已显示的假实体。只有拥有该实体的插件会收到此事件，并计入客户端预算。不会执行原版实体操作。`hand`、`hit` 和 `secondary` 字段由客户端提供。
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 52 | 1.0 | region | 否 | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `object` | [`handle:virtual_object`](README.md#handles) | 否 | 当前假实体的虚拟对象，而非其网络 ID。 |
+| `action` | [`enum:VirtualInteractAction`](types.md#virtualinteractaction) | 否 | 攻击或交互。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。攻击时省略。 Optional. |
+| `hit` | `vec3` | 否 | 命中点相对于实体的位置。攻击时省略。 Optional. |
+| `secondary` | `bool` | 否 | 玩家是否按住潜行键。攻击时省略。 Optional. |

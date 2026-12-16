@@ -725,3 +725,20 @@ A player asked for a command's suggestions. The host sends the first 1000 left a
 | `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
 | `command` | `str` | いいえ | What they typed, without the slash. |
 | `suggestions` | `list:str` | はい | The suggestions, each replacing the same range of the command. |
+
+## virtual_interact
+
+プレイヤーが表示中の偽のエンティティを攻撃または使用しました。イベントは所有するプラグインだけに届き、クライアントの予算を消費します。バニラのエンティティ操作は行われません。`hand`、`hit`、`secondary` はクライアントが送信した値です。
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 52 | 1.0 | region | いいえ | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `object` | [`handle:virtual_object`](README.md#handles) | いいえ | 有効な偽のエンティティの仮想オブジェクト。ネットワーク ID ではありません。 |
+| `action` | [`enum:VirtualInteractAction`](types.md#virtualinteractaction) | いいえ | 攻撃または操作。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使用した手。攻撃の場合は省略されます。 Optional. |
+| `hit` | `vec3` | いいえ | エンティティからの相対位置で表した命中点。攻撃の場合は省略されます。 Optional. |
+| `secondary` | `bool` | いいえ | プレイヤーがスニークキーを押していたかどうか。攻撃の場合は省略されます。 Optional. |

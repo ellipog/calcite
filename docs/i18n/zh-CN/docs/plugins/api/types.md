@@ -326,6 +326,15 @@ Which hand an interaction uses.
 | `main` | 0 | The main hand. |
 | `off` | 1 | The off hand. |
 
+### VirtualInteractAction
+
+玩家尝试对假实体执行的操作。
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `attack` | 0 | 攻击。 |
+| `interact` | 1 | 使用任意一只手进行交互。 |
+
 ### Face
 
 A block face.

@@ -326,6 +326,15 @@ Which hand an interaction uses.
 | `main` | 0 | The main hand. |
 | `off` | 1 | The off hand. |
 
+### VirtualInteractAction
+
+O que o jogador tentou fazer com uma entidade falsa.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `attack` | 0 | Um ataque. |
+| `interact` | 1 | Um uso com qualquer uma das mãos. |
+
 ### Face
 
 A block face.
