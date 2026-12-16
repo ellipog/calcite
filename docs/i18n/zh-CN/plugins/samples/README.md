@@ -25,6 +25,12 @@ description: 家园传送、聊天过滤器和传送请求可通过 SDK（API 1.
 
 [清单](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
 
+## 模组客户端示例 {#modded-client-showcase}
+
+在 `modded_showcase/` 目录用 `calx build --plugin modded_showcase.calx` 或 `calx build --target wasm32 modded_showcase.calx` 构建 [`modded_showcase.calx`](modded_showcase/modded_showcase.calx)。将二进制文件放在 [`modded_showcase.toml`](modded_showcase/modded_showcase.toml) 旁，并在 `plugins/capabilities.toml` 中为 `[plugins.modded_showcase]` 授予 `registries` 和 `modded_clients` 权限。
+
+请在测试服务器上使用：客户端必须在回复 Select Known Packs 前通过 `minecraft:register` 声明 `modded_showcase:version`，否则无法加入。服务器同步 `modded_showcase:resonance` 伤害类型，并通过 `modded_showcase:version` 发送一个字节（`1`）作为版本挑战。客户端检查注册表条目，再通过同一频道用一个字节回复它支持的版本。只有版本 `1` 能完成配置。TCP 测试模拟这个客户端，不包含 Fabric 或 NeoForge 客户端模组。
+
 ## 插件代码结构 {#how-a-plugin-is-laid-out}
 
 一个插件即一个带有 `@plugin(...)` 声明的模块，代码分布在三类区域中：

@@ -18,7 +18,7 @@ import server.updater.{
 }
 import server.i18n.{Locale, updater_rollback_undone}
 import server.log.{Log}
-import server.plugin_set.{RESTORE_PENDING}
+import server.plugin_set.{PluginPaths, RESTORE_PENDING, ROLLBACK_POINT, restore_pending, snapshot, unmark_restore}
 import java.properties.{Properties}
 import std.bytes.{hex}
 import std.env.{os}
@@ -769,6 +769,61 @@ pub fn main() {
     check(text_of(fake_exe.copy()), "OLD_V1")
     check(text_of(lib.copy()), "LIB_V1")
     check_bool(update_undone(fake_exe.copy()), false, "a rollback that went in clears the mark")
+
+    // A binary update staged after a plugins-only rollback point still goes back with the plugins:
+    // the rollback doesn't leave the new program in place because the point says plugins-only.
+    let rollback_backups = path.join(root.copy(), "upgrade-backups")
+    make_dir_all(path.join(root.copy(), "plugins"))!
+    make_dir_all(path.join(root.copy(), "plugins-data/p"))!
+    make_dir_all(rollback_backups.copy())!
+    write_text(path.join(root.copy(), "plugins/p.wasm"), String("PLUGIN"))!
+    write_text(path.join(root.copy(), "plugins-data/p/state"), String("DATA"))!
+    let rollback_paths = PluginPaths.beside(path.join(root.copy(), "world"), path.join(root.copy(), "plugins"))
+    let rollback_snap = snapshot(rollback_paths.copy(), path.join(rollback_backups.copy(), "plugins-old"))!
+    write_text(path.join(rollback_backups.copy(), String(ROLLBACK_POINT)), "plugins-only\n{rollback_snap.dir}\n")!
+    updater.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: false, force: false })
+    var staged_binary = false
+    guard = 0
+    while not staged_binary and guard < 200 {
+        if let req = srv.next(25) {
+            if req.path == "/api/releases.json" {
+                srv.respond(req, Response.json(String(manifest_json)))
+            } else if req.path == "/releases/download/nightly-2026-12-11/SHA256SUMS" {
+                srv.respond(req, Response.text(good_sums.copy()))
+            } else if req.path == "/releases/download/nightly-2026-12-11/{arch_file}" {
+                srv.respond(req, Response.new(200, String("application/octet-stream"), payload_bytes.copy()))
+            } else {
+                srv.respond(req, Response.text(String("not found"), 404))
+            }
+        }
+        while let ev = updater.next_event() {
+            match ev {
+                UpdateEvent.ReadyHotRestart { tag: _, commit: _, auto: _ } => staged_binary = true,
+                _ => {},
+            }
+        }
+        guard += 1
+    }
+    check_bool(staged_binary, true, "a binary update staged after a plugins-only point")
+    check(text_of(fake_exe.copy()), expected_bin)
+    updater.send(UpdateMsg.Rollback)
+    var rolled_back_with_binary = false
+    guard = 0
+    while not rolled_back_with_binary and guard < 200 {
+        _ = srv.next(25)
+        while let ev = updater.next_event() {
+            match ev {
+                UpdateEvent.ReadyHotRestart { tag: _, commit: _, auto: _ } => rolled_back_with_binary = true,
+                UpdateEvent.ReadyColdPluginUpdate { tag: _, commit: _, with_binary: _ } => rolled_back_with_binary = true,
+                _ => {},
+            }
+        }
+        guard += 1
+    }
+    check_bool(rolled_back_with_binary, true, "the rollback answered")
+    check(text_of(fake_exe.copy()), "OLD_V1")
+    check_bool(restore_pending(rollback_backups.copy()), true, "the plugin rollback is pending")
+    unmark_restore(rollback_backups.copy())!
 
     // Verify cross-version upgrade backs up world and emits ReadyColdUpgrade
     var got_cold_upgrade = false

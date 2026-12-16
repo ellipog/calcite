@@ -1,0 +1,168 @@
+---
+title: 世界
+description: calcite_v1 世界组中的函数。
+---
+
+# 世界
+
+由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
+
+世界、高度图、声音和粒子，以及在运行时创建的世界。
+
+## world_by_name
+
+按维度 ID 查找已加载的世界。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 51 | 1.0 | region, global | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 维度，例如 `minecraft:the_nether`。 |
+
+结果： [`handle:world`](README.md#handles). 世界。
+
+## world_name
+
+世界的维度 ID。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 52 | 1.0 | region, global, worldgen | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_name(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+
+结果： `str`. ID 值。
+
+## world_create
+
+在运行时创建或加载世界。返回的句柄初始状态为等待中，可用 `world_open_state` 查询。打开成功后，世界在下一次 tick 屏障处发布。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 53 | 1.0 | global | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 新维度的 ID，位于插件命名空间中。 |
+| `settings` | `bytes` | 一个 NBT 复合标签：字符串 `dimension_type` 和 `generator`（原版噪声设置 ID）、长整数 `seed`，以及可选的字符串 `storage`（默认为 `anvil`，也是唯一支持的存储方式）。 |
+
+结果： [`handle:world`](README.md#handles). 等待中的世界。
+
+## world_unload
+
+将卸载插件所创建世界的请求排入 tick 屏障队列，并返回 `pending`。再次调用可查询结果。`conflict` 表示世界内有玩家或世界正忙；插件可先将玩家传送到其他世界，再重试。此调用不会移动玩家，只有将数据持久写入存储后才会成功。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 54 | 1.0 | global | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_unload(uint64_t ctx, uint64_t world, uint32_t save);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `save` | `bool` | 必须为 `true`；不支持不保存就卸载。 |
+
+成功时返回 0。
+
+## world_top_y
+
+按一种原版高度图获取方块列的顶部，像 `block_get` 一样读取调用执行时的世界。区块保留四种高度图，仅生成中的区块才有 `world_surface_wg` 和 `ocean_floor_wg`，所以请求它们返回 `bad_argument`。其他世界或调用区域之外的列返回 `out_of_region`，区块未完全加载时返回 `not_found`，在权限提供程序的调用中返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 55 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `x` | `i32` | 本区域内方块的 X 坐标。 |
+| `z` | `i32` | 本区域内方块的 Z 坐标。 |
+| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | 高度图。 |
+
+结果： `i32`. 最高匹配方块上方的 Y 坐标。
+
+## world_play_sound
+
+在调用区域所在的世界中，向原版声音范围内的玩家播放声音。位置必须在调用区域内。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 56 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_play_sound(uint64_t ctx, uint64_t world, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `sound` | [`handle:registry_entry`](README.md#handles) | 声音事件。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 播放位置。 |
+| `volume` | `f32` | 音量，1 为正常值。 |
+| `pitch` | `f32` | 音高，1 为正常值。 |
+
+成功时返回 0。
+
+## world_particles
+
+在原版通常的 32 格范围内显示粒子。位置必须在调用区域内。需要选项的粒子类型返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 57 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_particles(uint64_t ctx, uint64_t world, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `particle` | [`handle:registry_entry`](README.md#handles) | 粒子类型。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
+| `spread` | [`layout:Vec3`](types.md#vec3) | 在各坐标轴上的散布范围。 |
+| `count` | `i32` | 粒子数量。 |
+| `speed` | `f32` | 粒子速度。 |
+
+成功时返回 0。
+
+## world_open_state
+
+报告请求的世界正在等待、已发布，还是打开失败。等待中或打开失败的世界无法按名称查找。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 170 | 1.0 | global | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | `world_create` 返回的句柄。 |
+
+结果： [`enum:WorldOpenState`](types.md#worldopenstate). 最近一次 tick 屏障处的结果。
