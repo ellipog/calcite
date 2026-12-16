@@ -1,0 +1,91 @@
+module test.save_replay
+
+import rig.registries.{load_vanilla}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Whole}
+import server.log.{Entry}
+import server.play.{block_states}
+import std.fs.{glob, read, remove_dir_all, temp_dir}
+import std.net.{Event, Net}
+import std.path.{file_name}
+import std.pool.{set_workers, workers}
+import std.time.{Instant}
+import storage.chunk.{ChunkFormat, ChunkRest, PackedRest}
+import storage.region.{RegionFile}
+import world.chunk.{Chunk}
+import world.pos.{ChunkPos}
+
+fn save(folder: String, context: ChunkContext, positions: List<ChunkPos>, pool: usize) {
+    set_workers(pool)
+    let net = Net.new()!
+    var jobs = ChunkJobs.new(folder, context.copy(), none, net.waker()!, i32.wrap(pool), true)
+    jobs.enable_deterministic_saves()
+    jobs.set_gen_bulk(true)
+    let body = Shared(Chunk.new(context.table, -64, 24, context.format.plains))
+    let rest = PackedRest.of(ChunkRest.empty(24))
+    for i in 0..positions.len() {
+        jobs.save_chunk(positions[i], Whole { chunk: body.copy(), rest: rest.copy(), last_update: i64.wrap(i) }, none)
+    }
+    jobs.save_point()
+    var synced = jobs.sync_probe()!
+    assert(unsafe { synced.wait_for(15000000000) } == some(true), "lockstep: pool {pool} did not save its fixture")
+    jobs.close()
+    var events = List<Event>()
+    let start = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.nanos_since(start) < 15000000000 {
+        net.poll(50, mut events)
+        var done = jobs.take_done()
+        while let event = done.pop_first() {
+            if let Done.Closed(lines, closed) = event {
+                assert(closed and lines.is_empty(), "lockstep: pool {pool} could not close its fixture")
+                return
+            }
+        }
+    }
+    panic("lockstep: pool {pool} did not close its fixture")
+}
+
+pub fn main() {
+    let vanilla = load_vanilla()!
+    let regs = vanilla.registries
+    let context = ChunkContext { format: ChunkFormat.new(regs)!, table: block_states(regs)!, min_section: -4, sections: 24, sky_light: true }
+    var positions = List<ChunkPos>()
+    for x in [31, 7, 2, 0, 9, 15, 1, 3, 4, 5, 6, 8, 10, 11, 12, 13, 14, 63, 33, 32] {
+        positions.push(ChunkPos { x: x, z: 0 })
+    }
+    let one = temp_dir()!
+    let four = temp_dir()!
+    let prior = unsafe { workers() }
+    save(one.copy(), context.copy(), positions, 1)
+    save(four.copy(), context, positions, 4)
+    set_workers(prior)
+    let recorded = glob("{one}/*.mca")!
+    let replayed = glob("{four}/*.mca")!
+    assert(recorded.len() == 2 and replayed.len() == recorded.len(), "lockstep: expected two saved regions in each fixture")
+    var total: usize = 0
+    for path in recorded {
+        let name = file_name(path)!
+        let peer = "{four}/{name}"
+        assert(replayed.contains(peer), "lockstep: pool 4 did not save {name}")
+        var lines = List<Entry>()
+        var original = RegionFile.open(path.copy(), one.copy(), mut lines)!
+        var again = RegionFile.open(peer.copy(), four.copy(), mut lines)!
+        for pos in positions {
+            if name == "r.{pos.x >> 5}.0.mca" {
+                let a = original.read(pos, mut lines)!
+                let b = again.read(pos, mut lines)!
+                assert(a != none and a == b, "lockstep: saved chunk {pos.x},{pos.z} differs at pool 4")
+            }
+        }
+        original.close()!
+        again.close()!
+        assert(lines.is_empty(), "lockstep: could not read {name} cleanly")
+        let a = read(path)!
+        let b = read(peer)!
+        assert(a.len() > 8192 and a == b, "lockstep: raw region {name} differs at pool 4")
+        total += a.len()
+    }
+    remove_dir_all(one)!
+    remove_dir_all(four)!
+    println("lockstep: identical raw regions at pools 1 and 4 ({total} bytes, {positions.len()} chunk records compared)")
+    println("ok")
+}
