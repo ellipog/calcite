@@ -1,17 +1,17 @@
 ---
-title: Commands
-description: The calcite_v1 functions in the command group.
+title: コマンド
+description: calcite_v1 のコマンドグループの関数。
 ---
 
-# Commands
+# コマンド
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-Brigadier command trees registered at load, replies to senders, and console commands.
+ロード時の Brigadier コマンドツリー登録、送信者への返信、コンソールコマンドの実行。
 
 ## command_register
 
-Registers a command tree. The host sends it to clients inside vanilla's tree, filtered by permission, so it completes and checks arguments as vanilla's do.
+コマンドツリーを登録します。ホストは権限で絞り込んだツリーをバニラのツリーに組み込んでクライアントに送るため、引数補完と検証はバニラのコマンドと同じように動きます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,13 +23,13 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `spec` | `bytes` | An NBT compound: the literal path, the arguments with their Brigadier parsers, the permission node, and whether the console may run it. |
+| `spec` | `bytes` | リテラルのパス、Brigadier パーサー付きの引数、権限ノード、コンソールでの実行可否を含む NBT コンパウンド。 |
 
-結果: [`handle:command`](README.md#handles). The command.
+結果: [`handle:command`](README.md#handles). コマンド。
 
 ## command_reply
 
-Replies to the sender of the current command.
+現在のコマンドの送信者に返信します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -41,14 +41,14 @@ int32_t calcite_v1_command_reply(uint64_t ctx, const uint8_t* text_ptr, size_t t
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `text` | `bytes` | The reply, as an NBT text component. |
-| `failure` | `bool` | Show it as a failure, in red, as vanilla's errors are. |
+| `text` | `bytes` | 返信内容を表す NBT テキストコンポーネント。 |
+| `failure` | `bool` | バニラのエラーと同様に、失敗として赤色で表示します。 |
 
 成功時は 0 を返します。
 
 ## command_run_console
 
-Runs a command as the console, at the barrier.
+バリアでコンソールとしてコマンドを実行します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -60,6 +60,6 @@ int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, si
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `line` | `str` | The command, without the `/`. |
+| `line` | `str` | 先頭の `/` を除いたコマンド。 |
 
 成功時は 0 を返します。

@@ -1,17 +1,17 @@
 ---
-title: Server, time and randomness
-description: The calcite_v1 functions in the server group.
+title: 服务器、时间和随机数
+description: calcite_v1 服务器组中的函数。
 ---
 
-# Server, time and randomness
+# 服务器、时间和随机数
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-Game time, the tick's wall clock, the player directory, broadcasts and the plugin's own deterministic random streams (D44).
+游戏时间、每刻的系统时间、玩家目录、广播，以及插件自己的确定性随机流（D44）。
 
 ## server_tick
 
-Ticks since the world was created, vanilla's game time.
+自世界创建以来的刻数，即原版的游戏时间。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -21,11 +21,11 @@ Ticks since the world was created, vanilla's game time.
 int32_t calcite_v1_server_tick(uint64_t ctx, int64_t* out);
 ```
 
-结果： `i64`. The game time.
+结果： `i64`. 游戏时间。
 
 ## server_now_millis
 
-The wall clock read once at the start of this tick and recorded in the input log, so every caller in a tick sees the same time and `--replay` reproduces it (D44).
+在本刻开始时读取一次并记入输入日志的系统时间。因此同一刻内各调用方看到的时间相同，`--replay` 也能重现该时间（D44）。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -35,11 +35,11 @@ The wall clock read once at the start of this tick and recorded in the input log
 int32_t calcite_v1_server_now_millis(uint64_t ctx, int64_t* out);
 ```
 
-结果： `i64`. Milliseconds since the Unix epoch.
+结果： `i64`. 自 Unix 纪元以来的毫秒数。
 
 ## server_players
 
-The player directory as of the start of this tick, in a fixed order.
+本刻开始时的玩家目录，按固定顺序排列。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -49,11 +49,11 @@ The player directory as of the start of this tick, in a fixed order.
 int32_t calcite_v1_server_players(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-结果： [`layouts:PlayerInfo`](types.md#playerinfo). One record per online player.
+结果： [`layouts:PlayerInfo`](types.md#playerinfo). 每位在线玩家对应一条记录。
 
 ## server_broadcast
 
-Sends a system message to every online player, or every one with a permission. It fans out at the barrier, in the same tick.
+向所有在线玩家或拥有指定权限的在线玩家发送系统消息。消息在同一刻的屏障处分发。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -65,14 +65,14 @@ int32_t calcite_v1_server_broadcast(uint64_t ctx, const uint8_t* text_ptr, size_
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `text` | `bytes` | The message, as an NBT text component. |
-| `permission` | `str` | The permission node a player needs, or empty for everyone. |
+| `text` | `bytes` | 采用 NBT 文本组件的消息。 |
+| `permission` | `str` | 玩家所需的权限节点；留空则发送给所有玩家。 |
 
 成功时返回 0。
 
 ## server_protocol
 
-The protocol version this server speaks.
+服务器使用的协议版本。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -82,11 +82,11 @@ The protocol version this server speaks.
 int32_t calcite_v1_server_protocol(uint64_t ctx, uint32_t* out);
 ```
 
-结果： `u32`. The protocol version number.
+结果： `u32`. 协议版本号。
 
 ## server_game_version
 
-The Minecraft version this server runs, such as `26.4`.
+服务器运行的 Minecraft 版本，例如 `26.4`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -96,11 +96,11 @@ The Minecraft version this server runs, such as `26.4`.
 int32_t calcite_v1_server_game_version(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-结果： `str`. The version name.
+结果： `str`. 版本名称。
 
 ## random_u64
 
-The next value from the plugin's own random stream in this region, the global instance, or this chunk stage, seeded deterministically (D44).
+插件在本区域、全局实例或本区块阶段的随机流中的下一个值。种子以确定性方式设定（D44）。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -110,11 +110,11 @@ The next value from the plugin's own random stream in this region, the global in
 int32_t calcite_v1_random_u64(uint64_t ctx, uint64_t* out);
 ```
 
-结果： `u64`. 64 random bits.
+结果： `u64`. 64 个随机位。
 
 ## random_bytes
 
-Bytes from the same stream as `random_u64`.
+取自与 `random_u64` 相同的随机流的字节。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -126,6 +126,6 @@ int32_t calcite_v1_random_bytes(uint64_t ctx, uint32_t len, uint8_t* out_ptr, si
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `len` | `u32` | How many bytes. |
+| `len` | `u32` | 字节数。 |
 
-结果： `bytes`. `len` random bytes.
+结果： `bytes`. `len` 个随机字节。
