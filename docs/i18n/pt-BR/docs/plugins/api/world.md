@@ -1,17 +1,17 @@
 ---
-title: Worlds
-description: The calcite_v1 functions in the world group.
+title: Mundos
+description: Funções de calcite_v1 do grupo de mundos.
 ---
 
-# Worlds
+# Mundos
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Worlds, heightmaps, sounds and particles, and worlds made at run time.
+Mundos, mapas de altura, sons, partículas e mundos criados em tempo de execução.
 
 ## world_by_name
 
-A loaded world by its dimension's ID.
+Obtém um mundo carregado pelo ID de sua dimensão.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,13 +23,13 @@ int32_t calcite_v1_world_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t n
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `name` | `str` | The dimension, such as `minecraft:the_nether`. |
+| `name` | `str` | A dimensão, como `minecraft:the_nether`. |
 
-Resultado: [`handle:world`](README.md#handles). The world.
+Resultado: [`handle:world`](README.md#handles). O mundo.
 
 ## world_name
 
-A world's dimension ID.
+O ID de dimensão de um mundo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -41,13 +41,13 @@ int32_t calcite_v1_world_name(uint64_t ctx, uint64_t world, uint8_t* out_ptr, si
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
 
-Resultado: `str`. The ID.
+Resultado: `str`. O identificador.
 
 ## world_create
 
-Creates or loads a world at run time. It is ready from the next tick.
+Cria ou carrega um mundo em tempo de execução. Está disponível a partir do próximo tick.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -59,14 +59,14 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `name` | `str` | The new dimension's ID, in the plugin's namespace. |
-| `settings` | `bytes` | An NBT compound: `dimension_type`, `generator` (a vanilla generator or a plugin's worldgen provider target), `storage` (`anvil`, `memory` or a plugin's chunk storage target) and `seed`. |
+| `name` | `str` | O ID da nova dimensão no namespace do plugin. |
+| `settings` | `bytes` | Um composto NBT: `dimension_type`, `generator` (um gerador do jogo base ou o destino de um provedor de geração do plugin), `storage` (`anvil`, `memory` ou o destino de armazenamento de chunks de um plugin) e `seed`. |
 
-Resultado: [`handle:world`](README.md#handles). The world.
+Resultado: [`handle:world`](README.md#handles). O mundo.
 
 ## world_unload
 
-Unloads a world the plugin created, moving its players to the overworld's spawn first.
+Descarrega um mundo criado pelo plugin após mover seus jogadores ao ponto de surgimento do mundo principal.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -78,14 +78,14 @@ int32_t calcite_v1_world_unload(uint64_t ctx, uint64_t world, uint32_t save);
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
-| `save` | `bool` | Save it first. |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `save` | `bool` | Se o mundo deve ser salvo antes de descarregar. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## world_top_y
 
-The top of a column by one of vanilla's heightmaps, from the world as it is while the call runs, as `block_get` reads it. A chunk keeps four heightmaps, so `world_surface_wg` and `ocean_floor_wg`, which only a generating chunk has, return `bad_argument`. Returns `out_of_region` for another world or a column outside the calling region, `not_found` where the column's chunk isn't fully loaded, and `wrong_phase` in a permission provider's call.
+Obtém o topo de uma coluna por um dos mapas de altura do jogo base, lendo o mundo durante a chamada como `block_get`. Um chunk guarda quatro mapas, então `world_surface_wg` e `ocean_floor_wg`, que só existem durante a geração, retornam `bad_argument`. Retorna `out_of_region` para outro mundo ou uma coluna fora da região, `not_found` se o chunk não estiver totalmente carregado e `wrong_phase` em uma chamada de provedor de permissões.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -97,12 +97,12 @@ int32_t calcite_v1_world_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t 
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
-| `x` | `i32` | Block X, in this region. |
-| `z` | `i32` | Block Z, in this region. |
-| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | The heightmap. |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | A coordenada X do bloco nesta região. |
+| `z` | `i32` | A coordenada Z do bloco nesta região. |
+| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | O mapa de altura. |
 
-Resultado: `i32`. The Y above the highest matching block.
+Resultado: `i32`. A coordenada Y acima do bloco correspondente mais alto.
 
 ## world_play_sound
 
@@ -118,11 +118,11 @@ int32_t calcite_v1_world_play_sound(uint64_t ctx, uint64_t world, uint64_t sound
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
-| `sound` | [`handle:registry_entry`](README.md#handles) | The sound event. |
-| `at` | [`layout:Vec3`](types.md#vec3) | Where. |
-| `volume` | `f32` | Volume, 1 for normal. |
-| `pitch` | `f32` | Pitch, 1 for normal. |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `sound` | [`handle:registry_entry`](README.md#handles) | O evento de som. |
+| `at` | [`layout:Vec3`](types.md#vec3) | A posição do som. |
+| `volume` | `f32` | O volume, com 1 como valor normal. |
+| `pitch` | `f32` | O tom, com 1 como valor normal. |
 
 Retorna 0 se a operação for bem-sucedida.
 
@@ -140,11 +140,11 @@ int32_t calcite_v1_world_particles(uint64_t ctx, uint64_t world, uint64_t partic
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
-| `particle` | [`handle:registry_entry`](README.md#handles) | The particle type. |
-| `at` | [`layout:Vec3`](types.md#vec3) | The center. |
-| `spread` | [`layout:Vec3`](types.md#vec3) | The spread along each axis. |
-| `count` | `i32` | How many. |
-| `speed` | `f32` | Their speed. |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `particle` | [`handle:registry_entry`](README.md#handles) | O tipo de partícula. |
+| `at` | [`layout:Vec3`](types.md#vec3) | O centro. |
+| `spread` | [`layout:Vec3`](types.md#vec3) | A dispersão ao longo de cada eixo. |
+| `count` | `i32` | A quantidade de partículas. |
+| `speed` | `f32` | A velocidade das partículas. |
 
 Retorna 0 se a operação for bem-sucedida.

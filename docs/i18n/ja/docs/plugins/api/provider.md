@@ -1,17 +1,17 @@
 ---
-title: Providers
-description: The calcite_v1 functions in the provider group.
+title: プロバイダー
+description: calcite_v1 のプロバイダーグループの関数。
 ---
 
-# Providers
+# プロバイダー
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-Claiming game systems to wrap or replace, and calling the next provider or vanilla's.
+ゲームシステムをラップまたは置き換えるクレームと、次のプロバイダーやバニラ実装の呼び出し。
 
 ## provider_claim
 
-Claims a game system for a target, to wrap or replace it.
+指定した対象のゲームシステムをラップまたは置き換えるクレームを登録します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,16 +23,16 @@ int32_t calcite_v1_provider_claim(uint64_t ctx, uint32_t provider, const uint8_t
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `provider` | `provider` | The provider's ID. |
-| `target` | `str` | What it covers, such as `minecraft:overworld` or `minecraft:zombie`, or empty for everything. |
-| `mode` | [`enum:ProviderMode`](types.md#providermode) | Wrap or replace. |
-| `priority` | `i32` | Higher runs first among wraps, and wins among replacements. |
+| `provider` | `provider` | プロバイダーの ID。 |
+| `target` | `str` | 対象範囲。例: `minecraft:overworld`、`minecraft:zombie`。空ならすべて。 |
+| `mode` | [`enum:ProviderMode`](types.md#providermode) | ラップか置き換えか。 |
+| `priority` | `i32` | 値が大きいほど、ラッパー間では先に実行され、置き換え間では優先されます。 |
 
-結果: [`handle:provider`](README.md#handles). The claim.
+結果: [`handle:provider`](README.md#handles). クレーム。
 
 ## provider_call_next
 
-Runs the next provider in the chain for the current operation: another plugin's wrap, a replacement, or vanilla's. Once per operation, and in a `combat` op only where `provider_call_vanilla` hasn't run.
+現在の操作でチェーンの次のプロバイダーを実行します。他のプラグインのラッパー、置き換え、またはバニラの実装です。操作につき一度まで。`combat` 操作では `provider_call_vanilla` の実行前に限ります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -44,14 +44,14 @@ int32_t calcite_v1_provider_call_next(uint64_t ctx, uint64_t provider, const uin
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `provider` | [`handle:provider`](README.md#handles) | The claim the current call is for. |
-| `input` | `bytes` | The operation's input, as given or changed. |
+| `provider` | [`handle:provider`](README.md#handles) | 現在の呼び出しに対応するクレーム。 |
+| `input` | `bytes` | 操作への入力。受け取った値のままでも、変更してもかまいません。 |
 
-結果: `bytes`. The operation's output.
+結果: `bytes`. 操作の出力。
 
 ## provider_call_vanilla
 
-Runs vanilla's implementation of the current operation, skipping the rest of the chain. Once per operation, and in a `combat` op only where `provider_call_next` hasn't run.
+チェーンの残りを飛ばし、現在の操作のバニラ実装を実行します。操作につき一度まで。`combat` 操作では `provider_call_next` の実行前に限ります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -63,14 +63,14 @@ int32_t calcite_v1_provider_call_vanilla(uint64_t ctx, uint64_t provider, const 
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `provider` | [`handle:provider`](README.md#handles) | The claim the current call is for. |
-| `input` | `bytes` | The operation's input. |
+| `provider` | [`handle:provider`](README.md#handles) | 現在の呼び出しに対応するクレーム。 |
+| `input` | `bytes` | 操作の入力。 |
 
-結果: `bytes`. The operation's output.
+結果: `bytes`. 操作の出力。
 
 ## permission_invalidate
 
-The active permissions provider calls this outside a permission check after a player or group change. On successful return from the callback all command decisions expire, including this tick's, and online players receive fresh trees.
+プレイヤーやグループの変更後、権限確認中ではないときに有効な権限プロバイダーが呼び出します。コールバックが成功すると、このティック分を含むすべてのコマンド判定が失効し、オンラインのプレイヤーには新しいツリーが送られます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -84,7 +84,7 @@ int32_t calcite_v1_permission_invalidate(uint64_t ctx);
 
 ## goal_remove
 
-Takes a goal out of a goal-driven mob type's goals or target goals, by its vanilla class name, in every mob of the type: those made from now on, and those already loaded from the next tick. The goal keeps its place but never starts, and one running stops at the mob's next full goal tick through its own `stop`. A name no vanilla goal has returns `not_found`. A name the type doesn't add, or adds only in some states, such as `BreakDoorGoal`, which a zombie adds only when it can break doors, is accepted and applies wherever the type adds it, including later, as a weapon or difficulty changes. An edit of a goal that an earlier edit of this plugin or another enabled plugin already covers, at the same priority or with either at -1, returns `conflict`. When the plugin is disabled, its mobs get the goal back at the next tick. A brain-driven type, such as a villager, and a type that isn't a mob return `unsupported`.
+ゴール駆動型 Mob のゴールまたはターゲットゴールをバニラのクラス名で取り除きます。これから作られる同型の個体と、次のティック以降のロード済み個体に適用します。登録順は維持しますが新たに開始せず、実行中なら次の完全なゴール更新で自身の `stop` により終了します。バニラに存在しない名前は `not_found`。そのタイプが追加しない名前や、ドアを壊せるゾンビだけの `BreakDoorGoal` のように条件付きの名前も受理し、武器や難易度の変更後も含め、タイプが追加するたびに適用します。このプラグインまたは別の有効なプラグインが同じ優先度で編集済みか、いずれかの優先度指定が -1 なら `conflict`。無効化すると次のティックでゴールが戻ります。村人など Brain 駆動のタイプや Mob 以外は `unsupported`。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -96,16 +96,16 @@ int32_t calcite_v1_goal_remove(uint64_t ctx, const uint8_t* target_ptr, size_t t
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `target` | `str` | The mob type, such as `minecraft:zombie`. |
-| `selector` | [`enum:GoalSelector`](types.md#goalselector) | Its goals or its target goals. |
-| `goal` | `str` | The goal's class name without its package, such as `RandomStrollGoal`. The skeleton's melee goal is `MeleeAttackGoal`. |
-| `priority` | `i32` | The priority the type adds it at, or -1 for every priority. |
+| `target` | `str` | Mob のタイプ。例: `minecraft:zombie`。 |
+| `selector` | [`enum:GoalSelector`](types.md#goalselector) | ゴール一覧またはターゲットゴール一覧。 |
+| `goal` | `str` | パッケージ名を除いたゴールのクラス名。例: `RandomStrollGoal`。スケルトンの近接ゴールは `MeleeAttackGoal` です。 |
+| `priority` | `i32` | タイプが追加する際の優先度。全優先度なら -1。 |
 
 成功時は 0 を返します。
 
 ## goal_move
 
-Gives a goal of a goal-driven mob type's goals or target goals another priority, by its vanilla class name, in every mob of the type, as `goal_remove` applies. The goal keeps its place in the order the type adds its goals, which is the order the selector asks them in, so moving it onto a priority another goal holds puts it before or after that goal as the type added them. As in vanilla, a goal only takes the controls of a running goal with a greater priority number, so goals of equal priority don't replace each other. Names, conflicts and the result of a disable are as for `goal_remove`.
+ゴール駆動型 Mob のゴールまたはターゲットゴールの優先度をバニラのクラス名で変更します。`goal_remove` と同様に同型の全個体に適用します。セレクターへの登録順は変わらないため、他と同じ優先度にすると元の追加順で前後が決まります。バニラと同様、実行中で優先度番号がより大きいゴールからのみ制御を奪い、同じ優先度同士では置き換えません。名前、競合、無効化時の挙動は `goal_remove` と同じです。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -117,17 +117,17 @@ int32_t calcite_v1_goal_move(uint64_t ctx, const uint8_t* target_ptr, size_t tar
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `target` | `str` | The mob type, such as `minecraft:zombie`. |
-| `selector` | [`enum:GoalSelector`](types.md#goalselector) | Its goals or its target goals. |
-| `goal` | `str` | The goal's class name without its package, such as `RandomStrollGoal`. |
-| `priority` | `i32` | The priority the type adds it at, or -1 for every priority. |
-| `to` | `i32` | Its new priority, 0 or more. |
+| `target` | `str` | Mob のタイプ。例: `minecraft:zombie`。 |
+| `selector` | [`enum:GoalSelector`](types.md#goalselector) | ゴール一覧またはターゲットゴール一覧。 |
+| `goal` | `str` | パッケージ名を除いたゴールのクラス名。例: `RandomStrollGoal`。 |
+| `priority` | `i32` | タイプが追加する際の優先度。全優先度なら -1。 |
+| `to` | `i32` | 新しい優先度。0 以上です。 |
 
 成功時は 0 を返します。
 
 ## goal_add
 
-Adds a goal of the plugin's own to a goal-driven mob type's goals or target goals, after those the type adds, in every mob of the type, as `goal_remove` applies. Its selector runs it through `mob_ai`'s `goal` op, with the returned handle as the target; no `mob_ai` claim is needed. Goals that several plugins add to one type come in load order. A type with a plugin goal ticks on the server's thread only, never on worker threads, which costs a server with many of its mobs some tick time. Removing or moving goals doesn't. When the plugin is disabled, the goal is taken out of its mobs at the next tick without a `stop` call; a mob it was running in drops its path and target where the goal held those controls. A brain-driven type, such as a villager, and a type that isn't a mob return `unsupported`.
+ゴール駆動型の Mob のゴール一覧またはターゲットゴール一覧に、タイプ既定のゴールの後でプラグイン独自のゴールを追加します。`goal_remove` と同様、同じタイプの全個体に適用されます。セレクターは `mob_ai` の `goal` 操作で実行し、返されたハンドルをターゲットに使います。`mob_ai` のクレームは不要です。複数のプラグインのゴールはロード順に追加します。プラグインのゴールを持つタイプはワーカースレッドではなくサーバースレッドでのみティック処理され、多数いると負荷が増します。削除や優先度の変更では増えません。プラグインを無効にすると次のティックで `stop` を呼ばずにゴールを取り除き、そのゴールが経路やターゲットを制御していた個体はそれらを破棄します。村人など Brain 駆動のタイプと Mob 以外のタイプは `unsupported` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -139,17 +139,17 @@ int32_t calcite_v1_goal_add(uint64_t ctx, const uint8_t* target_ptr, size_t targ
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `target` | `str` | The mob type, such as `minecraft:zombie`. |
-| `selector` | [`enum:GoalSelector`](types.md#goalselector) | Its goals or its target goals. |
-| `priority` | `i32` | Its priority, 0 or more. A lower number runs first and takes the controls of a running goal with a greater one. |
-| `flags` | `u32` | The controls it takes: 1 move, 2 look, 4 jump, 8 target. Other bits return `bad_argument`. |
-| `every_tick` | `bool` | Whether it ticks every tick, `requiresUpdateEveryTick`, else every other tick, as most vanilla goals. |
+| `target` | `str` | Mob のタイプ。例: `minecraft:zombie`。 |
+| `selector` | [`enum:GoalSelector`](types.md#goalselector) | ゴール一覧またはターゲットゴール一覧。 |
+| `priority` | `i32` | 優先度は 0 以上。小さい値が先に実行され、より大きな値で実行中のゴールから制御を奪います。 |
+| `flags` | `u32` | 制御ビット: 1 移動、2 視線、4 ジャンプ、8 ターゲット。それ以外は `bad_argument`。 |
+| `every_tick` | `bool` | 毎ティック更新するか (`requiresUpdateEveryTick`)。偽ならバニラの多くのゴールと同様に 1 ティックおきに更新します。 |
 
-結果: [`handle:provider`](README.md#handles). The goal, the target of its `goal` calls.
+結果: [`handle:provider`](README.md#handles). ゴール。対応する `goal` 呼び出しのターゲットです。
 
 ## path_malus_set
 
-Sets a mob type's malus for a path type, vanilla's `setPathfindingMalus`, in every mob of the type: those made from now on, and those already loaded from the next tick. The malus holds over the type's own and over any change the mob's goals or navigation make to it later, such as a wolf's water malus while it follows its owner. -1 keeps the mob's paths out of blocks of that type, 0 makes them cost nothing extra, and a greater value adds that much to each step into one. As in vanilla, a place a mob may stand in starts as `blocked` and takes each type in the mob's box whose malus is at least as great, so with a `blocked` malus over 0, places whose types cost less stay `blocked`. A mob keeps a path it has already found until it looks for another. No path search calls the plugin, so searches still run on worker threads. A second malus for the same type and path type, from this plugin or another enabled one, returns `conflict`. When the plugin is disabled, its mobs go back to their type's own maluses at the next tick. A type that isn't a mob returns `unsupported`, as do the mannequin and the ender dragon, which no path search moves.
+Mob のタイプと経路タイプに対するペナルティを設定します。バニラの `setPathfindingMalus` に相当します。新しい全個体と、次のティック以降のロード済み個体に適用します。タイプの既定値や、飼い主を追うオオカミの水ペナルティなどゴールやナビゲーションが後から設定する値に優先します。-1 はそのタイプを通行不可にし、0 は追加コストなし、正の値は入るたびに加算します。バニラと同じく立てる位置は最初 `blocked` で、Mob のボックスにある同等以上のペナルティのタイプで置き換わります。`blocked` が正なら、より低コストの位置は `blocked` のままです。既存の経路は再探索まで維持します。探索時にプラグインを呼ばないため、ワーカースレッドで実行できます。同じ Mob タイプと経路タイプに対するこのプラグインまたは他の有効なプラグインの二重設定は `conflict`。無効化の次のティックに元の値に戻ります。Mob 以外や、経路探索で移動しないマネキンとエンダードラゴンは `unsupported` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -161,15 +161,15 @@ int32_t calcite_v1_path_malus_set(uint64_t ctx, const uint8_t* target_ptr, size_
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `target` | `str` | The mob type, such as `minecraft:zombie`. |
-| `path_type` | [`enum:PathType`](types.md#pathtype) | The path type. |
-| `malus` | `f32` | Its malus: finite and at least -1. |
+| `target` | `str` | Mob のタイプ。例: `minecraft:zombie`。 |
+| `path_type` | [`enum:PathType`](types.md#pathtype) | 経路タイプ。 |
+| `malus` | `f32` | ペナルティ。有限で -1 以上。 |
 
 成功時は 0 を返します。
 
 ## path_block_type_set
 
-Gives a block state, a custom block's included, the path type pathfinding gives it in place of the one its block and the world's `pathfinding` block tags give it, for every mob, from the next tick. A mob keeps a path it has already found until it looks for another. The blocks around it take their types from it as in vanilla, so the open blocks beside a state given `damaging` are `damaging_in_neighbor`. Only the types a block can have of itself are taken: `blocked`, `open`, `drop_down`, `powder_snow`, `fence`, `lava`, `water`, `rail`, `fire`, `damaging`, `door_open`, `door_wood_closed`, `door_iron_closed`, `leaves`, `sticky`, `avoid_in_air` and `damage_cautious`. Another type, or a state no block has, returns `bad_argument`. A second type for the same state, from this plugin or another enabled one, returns `conflict`. When the plugin is disabled, the states go back to their own types at the next tick.
+カスタムブロックを含むブロック状態について、ブロック自体とワールドの `pathfinding` ブロックタグで決まる経路タイプを上書きします。次のティックからすべての Mob に適用します。既存の経路は再探索まで保持されます。周囲のブロックはバニラと同じ規則で影響を受けるため、`damaging` を割り当てた状態に隣接する開けたブロックは `damaging_in_neighbor` になります。ブロック自身が持てるタイプだけを受理します: `blocked`、`open`、`drop_down`、`powder_snow`、`fence`、`lava`、`water`、`rail`、`fire`、`damaging`、`door_open`、`door_wood_closed`、`door_iron_closed`、`leaves`、`sticky`、`avoid_in_air`、`damage_cautious`。それ以外のタイプや存在しない状態は `bad_argument`。このプラグインまたは他の有効なプラグインが同じ状態に設定済みなら `conflict`。無効化すると次のティックで元に戻ります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -181,14 +181,14 @@ int32_t calcite_v1_path_block_type_set(uint64_t ctx, uint32_t state, uint32_t pa
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `state` | `u32` | The runtime block-state ID, such as `block_states_register` gives. |
-| `path_type` | [`enum:PathType`](types.md#pathtype) | The path type. |
+| `state` | `u32` | 実行時のブロック状態 ID。例: `block_states_register` が返す値。 |
+| `path_type` | [`enum:PathType`](types.md#pathtype) | 経路タイプ。 |
 
 成功時は 0 を返します。
 
 ## provider_claim_ops
 
-Limits one of this plugin's `combat` or `block_rules` claims to some of the provider's ops. Its plugin isn't called for the others, which run the rest of the chain as if it weren't there. Without it a claim covers every op. Another provider's claim returns `unsupported`, and one that isn't this plugin's returns `stale_handle`.
+このプラグインの `combat` または `block_rules` クレームをプロバイダーの一部の操作に限定します。他の操作ではこのプラグインを呼ばず、チェーンの残りを実行します。制限なしではすべての操作が対象です。他のプロバイダーのクレームは `unsupported`、他のプラグインのクレームは `stale_handle` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -200,7 +200,7 @@ int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t 
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `provider` | [`handle:provider`](README.md#handles) | The claim. |
-| `ops` | `u32` | The ops it covers, `1 << op` for each. Zero, or a bit for an op the provider doesn't have, returns `bad_argument`. |
+| `provider` | [`handle:provider`](README.md#handles) | クレーム。 |
+| `ops` | `u32` | 対象操作。各ビットは `1 << op`。0 またはプロバイダーにない操作を含む場合は `bad_argument`。 |
 
 成功時は 0 を返します。

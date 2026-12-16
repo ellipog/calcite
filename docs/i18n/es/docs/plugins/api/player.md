@@ -1,17 +1,17 @@
 ---
-title: Players
-description: The calcite_v1 functions in the player group.
+title: Jugadores
+description: Funciones de calcite_v1 del grupo de jugadores.
 ---
 
-# Players
+# Jugadores
 
 Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
 
-Players by handle: names, locations, messages, teleports, game modes and connections.
+Jugadores accesibles por identificador: nombres, ubicaciones, mensajes, teletransportes, modos de juego y conexiones.
 
 ## player_by_uuid
 
-A player the server has seen, online or not, by UUID.
+Busca por UUID a un jugador que el servidor conoce, esté conectado o no.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,13 +23,13 @@ int32_t calcite_v1_player_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `uuid` | [`layout:Uuid`](types.md#uuid) | The UUID. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | El valor UUID. |
 
-Resultado: [`handle:player`](README.md#handles). The player.
+Resultado: [`handle:player`](README.md#handles). El jugador.
 
 ## player_by_name
 
-A player the server has seen, by name, ignoring case.
+Busca por nombre a un jugador que el servidor conoce, sin distinguir mayúsculas de minúsculas.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -41,13 +41,13 @@ int32_t calcite_v1_player_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t 
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `name` | `str` | The name. |
+| `name` | `str` | El nombre. |
 
-Resultado: [`handle:player`](README.md#handles). The player.
+Resultado: [`handle:player`](README.md#handles). El jugador.
 
 ## player_name
 
-A player's name.
+El nombre de un jugador.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -59,13 +59,13 @@ int32_t calcite_v1_player_name(uint64_t ctx, uint64_t player, uint8_t* out_ptr, 
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | The player. |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
 
-Resultado: `str`. The name.
+Resultado: `str`. El nombre.
 
 ## player_uuid
 
-A player's UUID.
+El UUID de un jugador.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -77,13 +77,13 @@ int32_t calcite_v1_player_uuid(uint64_t ctx, uint64_t player, uint8_t* out_ptr, 
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | The player. |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
 
-Resultado: [`layout:Uuid`](types.md#uuid). The UUID.
+Resultado: [`layout:Uuid`](types.md#uuid). El valor UUID.
 
 ## player_online
 
-Whether a player is online, as of the start of this tick.
+Si el jugador estaba conectado al comienzo de este tick.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -95,13 +95,13 @@ int32_t calcite_v1_player_online(uint64_t ctx, uint64_t player);
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | The player. |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
 
 Devuelve 1 si se cumple la condición y 0 si no.
 
 ## player_send
 
-Sends a player a system message, or a line over the hotbar.
+Envía a un jugador un mensaje del sistema o una línea sobre la barra rápida.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -113,15 +113,15 @@ int32_t calcite_v1_player_send(uint64_t ctx, uint64_t player, const uint8_t* tex
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
-| `text` | `bytes` | The message, as an NBT text component. |
-| `overlay` | `bool` | Show it over the hotbar rather than in chat. |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `text` | `bytes` | El mensaje como componente de texto NBT. |
+| `overlay` | `bool` | Si se muestra sobre la barra rápida en lugar de en el chat. |
 
 Devuelve 0 si la operación se completa correctamente.
 
 ## player_location
 
-Where a player is and which way they face.
+La posición del jugador y hacia dónde mira.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -133,13 +133,13 @@ int32_t calcite_v1_player_location(uint64_t ctx, uint64_t player, uint8_t* out_p
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
 
-Resultado: [`layout:Location`](types.md#location). The location.
+Resultado: [`layout:Location`](types.md#location). La ubicación y orientación.
 
 ## player_teleport
 
-Asks to teleport a player. Within the region it happens at once; otherwise the player is handed over at the barrier, after the destination chunks load.
+Solicita teletransportar a un jugador. Dentro de la región es inmediato; si sale de ella, se transfiere en la barrera una vez cargados los chunks de destino.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -151,14 +151,14 @@ int32_t calcite_v1_player_teleport(uint64_t ctx, uint64_t player, const uint8_t*
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
-| `to` | [`layout:Location`](types.md#location) | Where to. |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `to` | [`layout:Location`](types.md#location) | El destino. |
 
 Devuelve 0 si la operación se completa correctamente.
 
 ## player_game_mode
 
-A player's game mode.
+El modo de juego de un jugador.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -170,13 +170,13 @@ int32_t calcite_v1_player_game_mode(uint64_t ctx, uint64_t player, uint32_t* out
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
 
-Resultado: [`enum:GameMode`](types.md#gamemode). The game mode.
+Resultado: [`enum:GameMode`](types.md#gamemode). El modo de juego.
 
 ## player_set_game_mode
 
-Changes a player's game mode, as `/gamemode` does.
+Cambia el modo de juego de un jugador, igual que `/gamemode`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -188,14 +188,14 @@ int32_t calcite_v1_player_set_game_mode(uint64_t ctx, uint64_t player, uint32_t 
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
-| `mode` | [`enum:GameMode`](types.md#gamemode) | The new game mode. |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `mode` | [`enum:GameMode`](types.md#gamemode) | El nuevo modo de juego. |
 
 Devuelve 0 si la operación se completa correctamente.
 
 ## player_kick
 
-Disconnects a player with a reason.
+Desconecta a un jugador indicando el motivo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -207,14 +207,14 @@ int32_t calcite_v1_player_kick(uint64_t ctx, uint64_t player, const uint8_t* rea
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | The player. |
-| `reason` | `bytes` | The reason, as an NBT text component. |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `reason` | `bytes` | El motivo como componente de texto NBT. |
 
 Devuelve 0 si la operación se completa correctamente.
 
 ## player_locale
 
-The language a player's client is set to.
+El idioma configurado en el cliente del jugador.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -226,13 +226,13 @@ int32_t calcite_v1_player_locale(uint64_t ctx, uint64_t player, uint8_t* out_ptr
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | The player. |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
 
-Resultado: `str`. The locale, such as `en_us`.
+Resultado: `str`. La configuración regional, por ejemplo `en_us`.
 
 ## player_inventory
 
-A player's own inventory, 41 slots: 0 to 8 the hotbar, 9 to 35 the rest, 36 to 39 the feet, legs, chest and head, and 40 the off hand. Changes are applied when the call returns.
+El inventario propio del jugador, con 41 ranuras: 0 a 8 para la barra rápida, 9 a 35 para el resto, 36 a 39 para pies, piernas, torso y cabeza, y 40 para la mano secundaria. Los cambios se aplican al retornar la llamada.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -244,13 +244,13 @@ int32_t calcite_v1_player_inventory(uint64_t ctx, uint64_t player, uint64_t* out
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
 
-Resultado: [`handle:inventory`](README.md#handles). The inventory, valid for this invocation.
+Resultado: [`handle:inventory`](README.md#handles). El inventario, válido durante esta invocación.
 
 ## player_connection
 
-A player's connection, for custom payloads and raw packets.
+La conexión de un jugador, para cargas personalizadas y paquetes sin procesar.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -262,13 +262,13 @@ int32_t calcite_v1_player_connection(uint64_t ctx, uint64_t player, uint64_t* ou
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | The player. |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
 
-Resultado: [`handle:connection`](README.md#handles). The connection.
+Resultado: [`handle:connection`](README.md#handles). La conexión.
 
 ## player_transfer
 
-Sends a player to another server, as `/transfer` does. The send is queued: once the handler or callback that made the call returns, `player_transfer` fires as it does for `/transfer`, and a cancel drops the send. The caller sees the outcome in its own `player_transfer` handler.
+Envía a un jugador a otro servidor, como `/transfer`. El envío queda en cola. Cuando retorna el manejador o callback que hizo la llamada, se dispara `player_transfer` como con `/transfer`; si se cancela, se descarta el envío. El llamante recibe el resultado en su propio manejador `player_transfer`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -280,15 +280,15 @@ int32_t calcite_v1_player_transfer(uint64_t ctx, uint64_t player, const uint8_t*
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
-| `server` | `str` | The server's host name or address. |
-| `port` | `u32` | The server's port. |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `server` | `str` | El nombre de host o la dirección del servidor. |
+| `port` | `u32` | El puerto del servidor. |
 
 Devuelve 0 si la operación se completa correctamente.
 
 ## team_create
 
-Queue creation of a persistent scoreboard team if absent.
+Encola la creación de un equipo persistente del marcador si no existe.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -300,13 +300,13 @@ int32_t calcite_v1_team_create(uint64_t ctx, const uint8_t* team_ptr, size_t tea
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `team` | `str` | Team name, 1 to 16 ASCII letters, digits, dots, underscores or hyphens. |
+| `team` | `str` | El nombre del equipo: de 1 a 16 letras ASCII, dígitos, puntos, guiones bajos o guiones. |
 
 Devuelve 0 si la operación se completa correctamente.
 
 ## team_remove
 
-Queue removal of a real team and its memberships if present.
+Encola la eliminación de un equipo real y de las pertenencias de sus miembros, si existe.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -318,13 +318,13 @@ int32_t calcite_v1_team_remove(uint64_t ctx, const uint8_t* team_ptr, size_t tea
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `team` | `str` | Team name. |
+| `team` | `str` | El nombre del equipo. |
 
 Devuelve 0 si la operación se completa correctamente.
 
 ## team_format
 
-Queue a real team's formatting. Missing teams are ignored. Other team options stay unchanged.
+Encola el formato de un equipo real. Ignora los equipos inexistentes y conserva las demás opciones.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -336,16 +336,16 @@ int32_t calcite_v1_team_format(uint64_t ctx, const uint8_t* team_ptr, size_t tea
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `team` | `str` | Team name. |
-| `color` | `i32` | Vanilla color 0 to 15, or -1 to reset. |
-| `prefix` | `str` | Markup before each member's name, up to 256 bytes. |
-| `suffix` | `str` | Markup after each member's name, up to 256 bytes. |
+| `team` | `str` | El nombre del equipo. |
+| `color` | `i32` | El color de vanilla, de 0 a 15, o -1 para restablecerlo. |
+| `prefix` | `str` | Marcado antes del nombre de cada miembro, de hasta 256 bytes. |
+| `suffix` | `str` | Marcado después del nombre de cada miembro, de hasta 256 bytes. |
 
 Devuelve 0 si la operación se completa correctamente.
 
 ## player_set_team
 
-Queue a real membership change, replacing any previous team. Missing teams are ignored.
+Encola un cambio de pertenencia a un equipo real y reemplaza cualquier equipo anterior. Los equipos inexistentes se ignoran.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -357,14 +357,14 @@ int32_t calcite_v1_player_set_team(uint64_t ctx, uint64_t player, const uint8_t*
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Online player. |
-| `team` | `str` | Team name, or empty to leave. |
+| `player` | [`handle:player`](README.md#handles) | El jugador conectado. |
+| `team` | `str` | El nombre del equipo, o vacío para abandonarlo. |
 
 Devuelve 0 si la operación se completa correctamente.
 
 ## player_set_prefix
 
-Queue a session prefix for the chat sender, tab list and a separate overhead label. Does not touch teams or signed content.
+Encola un prefijo de sesión para el remitente del chat, la lista de jugadores y una etiqueta independiente sobre su cabeza. No cambia los equipos ni el contenido firmado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -376,14 +376,14 @@ int32_t calcite_v1_player_set_prefix(uint64_t ctx, uint64_t player, const uint8_
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Online player. |
-| `prefix` | `str` | Markup up to 256 bytes, or empty to clear your prefix. |
+| `player` | [`handle:player`](README.md#handles) | El jugador conectado. |
+| `prefix` | `str` | Marcado de hasta 256 bytes, o vacío para borrar el prefijo del plugin. |
 
 Devuelve 0 si la operación se completa correctamente.
 
 ## player_set_op_level
 
-Queue a session-only operator level until cleared, disconnected or unloaded. Does not write ops.json.
+Encola un nivel de operador válido solo en la sesión hasta que se borre, se desconecte el jugador o se descargue el plugin. No modifica ops.json.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -395,14 +395,14 @@ int32_t calcite_v1_player_set_op_level(uint64_t ctx, uint64_t player, int32_t le
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Online player. |
-| `level` | `i32` | Effective operator level, 0 through 4. |
+| `player` | [`handle:player`](README.md#handles) | El jugador conectado. |
+| `level` | `i32` | El nivel efectivo de operador, de 0 a 4. |
 
 Devuelve 0 si la operación se completa correctamente.
 
 ## player_clear_op_level
 
-Queue removal of your override, restoring the current persistent operator level.
+Encola la eliminación del ajuste del plugin y restaura el nivel de operador persistente actual.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -414,13 +414,13 @@ int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | Online player. |
+| `player` | [`handle:player`](README.md#handles) | El jugador conectado. |
 
 Devuelve 0 si la operación se completa correctamente.
 
 ## player_entity
 
-Returns a local player's entity for `entity_snapshot`. Respawning, changing worlds or disconnecting invalidates the handle. Other entity calls may return `unsupported`.
+Devuelve la entidad de un jugador local para usarla con `entity_snapshot`. Reaparecer, cambiar de mundo o desconectarse invalida el identificador. Otras llamadas de entidad pueden devolver `unsupported`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -432,13 +432,13 @@ int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
 
-Resultado: [`handle:entity`](README.md#handles). The player's entity.
+Resultado: [`handle:entity`](README.md#handles). La entidad del jugador.
 
 ## player_abilities
 
-A player's abilities: whether they may fly and are flying, whether they're invulnerable, and their flying and walking speeds.
+Las habilidades de un jugador: si puede volar, si está volando, si es invulnerable y sus velocidades de vuelo y marcha.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -450,13 +450,13 @@ int32_t calcite_v1_player_abilities(uint64_t ctx, uint64_t player, uint8_t* out_
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
 
-Resultado: [`layout:Abilities`](types.md#abilities). The abilities.
+Resultado: [`layout:Abilities`](types.md#abilities). Las habilidades.
 
 ## player_set_abilities
 
-Changes a player's abilities and sends them to their client on successful return. Reads reflect ability and game mode changes in call order. A mode change updates the flags but keeps both speeds. When entering creative, the server checks for a landing near the ground at commit.
+Cambia las habilidades de un jugador y las envía a su cliente al retornar con éxito. Las lecturas reflejan los cambios de habilidades y de modo de juego en el orden de las llamadas. Cambiar de modo actualiza las banderas pero conserva ambas velocidades. Al entrar en Creativo, el servidor comprueba al confirmar si hay un aterrizaje cerca del suelo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -468,8 +468,8 @@ int32_t calcite_v1_player_set_abilities(uint64_t ctx, uint64_t player, const uin
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
-| `abilities` | [`layout:Abilities`](types.md#abilities) | Only bits 0 through 3 are valid. Flying requires may fly. Both speeds must be finite and between 0 and 1 inclusive. |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `abilities` | [`layout:Abilities`](types.md#abilities) | Solo son válidos los bits 0 a 3. Para estar volando hay que tener permiso para volar. Ambas velocidades deben ser finitas y estar entre 0 y 1 inclusive. |
 
 Devuelve 0 si la operación se completa correctamente.
 
