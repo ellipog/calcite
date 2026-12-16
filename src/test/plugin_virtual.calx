@@ -25,11 +25,13 @@ import plugin.wasm_sidecar.{locate}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.codec.{Codec}
 import protocol.play.{ClientboundAddEntity, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundEntityPositionSync, ClientboundLevelChunkWithLight, ClientboundRemoveEntities, ClientboundSectionBlocksUpdate, ClientboundSetEntityData, ClientboundSystemChat, ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPos}
+import protocol.play.{ServerboundInteract}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import protocol.state.{Bound, State}
 import protocol.wire.{DecodeError, Reader, Writer}
 import server.handoff.{Received, from_blob}
 import server.i18n.{Locale}
+import server.link.{Link}
 import server.log.{Entry}
 import server.restart.{plugins_carried}
 import std.crypto.{RsaKey}
@@ -43,10 +45,11 @@ import std.process.{Command, current_exe}
 import std.time.{Instant}
 import storage.region.{RegionFile}
 import storage.players.{PlayerFiles}
-import test.support.hostile.{Client, Rig, answer, chunks_received, leave_heard, load_vanilla_data, open_server, packet, stopped}
+import test.support.hostile.{Client, Rig, answer, chunks_received, leave_heard, load_vanilla_data, open_server, open_server_on, packet, stopped}
 import storage.world.{WorldFolder}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes}
 import world.biome_palette.{BIOME_ENTRIES}
+import world.item_tracker.{lp_vec3_bytes}
 import world.pos.{ChunkPos}
 
 const ID: str = "mirage"
@@ -54,9 +57,9 @@ const MIN_Y: i32 = -64
 const STONE: u32 = 1
 
 const MIRAGE: str = #"
-import calcite.{AbiError, FEATURE_VIRTUAL, PROTOCOL_STATE_PLAY, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_DIALOG, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VirtualObject}
-import calcite.attrs.{command, plugin}
-import calcite.kit.{Source, Text, to_bytes}
+import calcite.{AbiError, FEATURE_VIRTUAL, LOG_LEVEL_INFO, PROTOCOL_STATE_PLAY, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_DIALOG, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VirtualObject}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Source, Text, log, to_bytes}
 import std.nbt.{Tag}
 
 @plugin(id: "mirage")
@@ -75,6 +78,26 @@ pub struct Mirage {
     destroy: Destroy
     clash: Clash
     hud: Hud
+    clicked: Clicked
+}
+
+@on("virtual_interact")
+pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Long(player) = e.fields.find(String("player")) else panic("missing player")
+    let Tag.Long(raw_object) = e.fields.find(String("object")) else panic("missing object")
+    let Tag.Int(action) = e.fields.find(String("action")) else panic("missing action")
+    let name = try ctx.player_name(Player { raw: u64.wrap(player) })
+    if action == 0 {
+        assert(e.fields.len() == 3)
+        try log(ctx, LOG_LEVEL_INFO, "click {u64.wrap(raw_object)} {name} attack")
+    } else {
+        assert(action == 1 and e.fields.len() == 6)
+        let Tag.Int(hand) = e.fields.find(String("hand")) else panic("missing hand")
+        let Tag.Byte(secondary) = e.fields.find(String("secondary")) else panic("missing secondary")
+        let Tag.List(hit) = e.fields.find(String("hit")) else panic("missing hit")
+        assert(hit == [Tag.Double(0.0), Tag.Double(1.0), Tag.Double(0.0)])
+        try log(ctx, LOG_LEVEL_INFO, "click {u64.wrap(raw_object)} {name} use {hand} {secondary}")
+    }
 }
 
 fn hud_for(ctx: RegionCtx, src: Source, kind: String, label: String) -> String ! AbiError {
@@ -332,6 +355,24 @@ pub fn crash(ctx: RegionCtx) {
 }
 "#
 
+const WITNESS: str = #"
+import calcite.{RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "witness")
+pub struct Witness {
+    clicked: Clicked
+}
+
+@on("virtual_interact")
+pub fn clicked(ctx: RegionCtx, e: Event) {
+    _ = ctx
+    _ = e
+    panic("virtual_interact reached a non-owner")
+}
+"#
+
 fn check(okay: bool, reason: String) {
     if not okay {
         panic(reason)
@@ -339,9 +380,10 @@ fn check(okay: bool, reason: String) {
 }
 
 // The server, its plugins in `dir`, on a world of its own, Wasmtime on where `wasm`.
-fn host_for(dir: String, wasm: bool, carried: own Carried?) -> PluginHost {
-    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID)], fault_limit: 1 }
+fn host_for(dir: String, wasm: bool, carried: own Carried?, replays: bool = false) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID), String("witness")], fault_limit: 1 }
     settings.carried = carried
+    settings.replays = replays
     settings.budgets.tick_ms = 5000
     if wasm {
         settings.wasm = some(WasmConfig { allow_download: true })
@@ -360,6 +402,48 @@ fn started(dir: String, world: String, wasm: bool) -> Rig {
     srv.install_plugins(host)
     let port = srv.listen("127.0.0.1", 0)!
     return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+}
+
+fn click_tape(dir: String, runtime: String, step: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    let wasm = runtime == "wasm"
+    let tape = join(dir.copy(), "click-{workers}.inputs")
+    let expected = join(dir.copy(), "click-{workers}.expected")
+    let world = join(dir.copy(), "click-{workers}-{step}")
+    let vanilla = load_vanilla_data()
+    if step == "record" {
+        let net = Net.new()!
+        var server = open_server_on(vanilla, Link.record(net), world, true)
+        server.install_plugins(host_for(dir, wasm, none))
+        let port = server.listen("127.0.0.1", 0)!
+        var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+        let steve = joined(mut rig, "Steve")
+        moved_to(mut rig, steve, 0.5, -60.0, 0.5)
+        let h = made(mut rig, steve, "mirage:vfake pig 1 -60 1")
+        let before = mark(rig, steve)
+        done(mut rig, steve, "mirage:vshow {h}")
+        let wire = fake_only(spawns(rig, steve, before))[0].id
+        rig.send(steve, packet(ServerboundAttack { entity_id: wire }, State.Play))
+        rig.tick_n(2)
+        rig.settle()
+        let got = click_logs(mut rig)
+        check(got == ["click {h} Steve attack"], "the recorded click didn't reach the owner")
+        write_text(expected, got[0].copy())!
+        _ = rig.server.take_logs()
+        write(tape, rig.server.take_log())!
+        stopped(mut rig)
+    } else {
+        var server = open_server_on(vanilla, Link.replay(read(tape)!)!, world, true, false)
+        server.install_plugins(host_for(dir, wasm, none, replays: true))
+        _ = server.take_logs()
+        let report = server.replay_all()
+        check(report.same(), report.to_string())
+        let d = mut server.driver.value else panic("no plugins in replay")
+        let got = click_notices(d.host.take_notices())
+        check(got == [read_text(expected)!!], "the replayed click didn't reach the owner: {got}")
+        println("fake entity click replay: {report.to_string()}")
+    }
 }
 
 // `name` joined, every play packet they're sent kept, from their first chunks on.
@@ -745,6 +829,7 @@ fn goings(rig: mut Rig) {
     check(state_at(rig, steve, 3, -60, 3) == some(0u32), "the reload left the old version's block")
     let stale = said(mut rig, steve, "mirage:vshow {h}")
     check(stale.contains("error"), "the old version's handle still works: {stale}")
+    stale_click(mut rig, steve)
     // Unloading, here by a crash, drops them too.
     let k = made(mut rig, steve, "mirage:vmake 5 -60 3 1 1")
     done(mut rig, steve, "mirage:vshow {k}")
@@ -778,6 +863,8 @@ fn exercise(dir: String, runtime: String) {
     set_workers(workers)
     var rig = started(dir.copy(), "world-{runtime}-{workers}", wasm)
     check(rig.server.driver.value!.host.plugins[0].runtime == runtime, "mirage isn't on {runtime}")
+    let witness = rig.server.driver.value!.host.find("witness") else panic("the other subscriber didn't load")
+    check(rig.server.driver.value!.host.plugins[witness].runtime == runtime, "witness isn't on {runtime}")
     let steve = joined(mut rig, "Steve")
     let alex = joined(mut rig, "Alex")
     _ = shows(mut rig, steve, alex)
@@ -1005,6 +1092,10 @@ fn resumed(dir: String, runtime: String, reconfigured: bool) {
 pub fn main() {
     if let dir = variable("CALCITE_VIRTUAL_DIR") {
         let runtime = variable("CALCITE_VIRTUAL_RUNTIME") ?? String("native")
+        if let step = variable("CALCITE_VIRTUAL_CLICK_TAPE") {
+            if runtime != "wasm" or wasmtime() { click_tape(dir, runtime, step) }
+            return
+        }
         match variable("CALCITE_VIRTUAL_RESTART") {
             some(step) => {
                 if step == "freeze" { froze(dir, runtime) } else { resumed(dir, runtime, step == "reconfigured") }
@@ -1017,13 +1108,14 @@ pub fn main() {
     }
     let prebuilt = variable("CALCITE_VIRTUAL_FIXTURES")
     let publish = "CALCITE_BUILD_VIRTUAL_FIXTURES"
-    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID, "witness"]) {
         let dir = temp_dir()!
         let plugins = join(dir.copy(), "plugins")
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            check(build_plugin(dir.copy(), ID, String(MIRAGE), "\"commands\", \"virtual\", \"raw_packets\"", runtime == "wasm"), "building mirage needs calx")
+            check(build_plugin(dir.copy(), ID, String(MIRAGE), "\"commands\", \"virtual\", \"raw_packets\", \"events\"", runtime == "wasm"), "building mirage needs calx")
+            check(build_plugin(dir.copy(), "witness", String(WITNESS), "\"events\"", runtime == "wasm"), "building witness needs calx")
             // `vclash` sends a raw packet, which a plugin pinned to this protocol may.
             let manifest = join(plugins.copy(), "{ID}.toml")
             write_text(manifest.copy(), "{read_text(manifest)! ?? String()}protocol = [{PROTOCOL_VERSION}]\n")!
@@ -1041,6 +1133,11 @@ pub fn main() {
             check(child.status.success(), "{runtime} on {workers} workers: {child.text()}{child.error_text()}")
             print(child.text())
             println("{runtime} on {workers} workers ok")
+            for step in ["record", "replay"] {
+                let replay = Command.new(current_exe()).arg("plugin_virtual").env("CALCITE_VIRTUAL_DIR", dir.copy()).env("CALCITE_VIRTUAL_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").env("CALCITE_VIRTUAL_CLICK_TAPE", String(step)).output()!
+                check(replay.status.success(), "{runtime} click {step} on {workers} workers: {replay.text()}{replay.error_text()}")
+                print(replay.text())
+            }
             let hud = Command.new(current_exe()).arg("plugin_virtual").env("CALCITE_VIRTUAL_DIR", dir.copy()).env("CALCITE_VIRTUAL_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").env("CALCITE_VIRTUAL_HUD", "1").output()!
             check(hud.status.success(), "{runtime} HUD on {workers} workers: {hud.text()}{hud.error_text()}")
             println("{runtime} HUD on {workers} workers ok")
@@ -1171,7 +1268,7 @@ fn summoned(rig: mut Rig, at: usize, line: str) -> Spawn {
 
 // Fake entities and a hologram (CAL-2075), shown to Steve, to Alex, or to both: spawned only to
 // those they're shown to and in range, moved, renamed, retyped, hidden and destroyed as packets
-// to those clients alone; taking no ID from the server's entities; their clicks ignored; and a
+// to those clients alone; taking no ID from the server's entities; clicks routed to the owner; and a
 // real entity sent with a fake one's ID moving the fake one to an ID of its own.
 fn fakes(rig: mut Rig, steve: usize, alex: usize, world: String) {
     moved_to(mut rig, steve, 0.5, -60.0, 0.5)
@@ -1224,11 +1321,21 @@ fn fakes(rig: mut Rig, steve: usize, alex: usize, world: String) {
     done(mut rig, steve, "mirage:vplace {zombie_h} 5 -60 3")
     check(spawned_or_gone(told(rig, steve, r1, [zombie])) == ["add {zombie}"], "the fake entity back in range: {told(rig, steve, r1, [zombie])}")
 
-    // A click on a fake entity is ignored.
+    _ = click_logs(mut rig)
     rig.send(steve, packet(ServerboundAttack { entity_id: zombie }, State.Play))
     rig.tick_n(2)
     rig.settle()
     check(not rig.clients[steve].closed, "Steve was kicked for hitting a fake entity")
+    check(click_logs(mut rig) == ["click {zombie_h} Steve attack"], "attack didn't reach the owner exactly once")
+    var rest = lp_vec3_bytes(0.0, 1.0, 0.0)
+    rest.push(1u8)
+    let click = packet(ServerboundInteract { entity_id: zombie, hand: 1, rest: rest }, State.Play)
+    rig.send(alex, click.copy())
+    rig.send(alex, packet(ServerboundAttack { entity_id: zombie }, State.Play))
+    rig.send(steve, click)
+    rig.tick_n(2)
+    rig.settle()
+    check(click_logs(mut rig) == ["click {zombie_h} Steve use 1 1"], "use was missing or reached the owner for a viewer without the spawn")
 
     // Test (c): a real entity sent to Steve with the hologram's ID, here by the plugin, as only a
     // plugin's packets can. The hologram is removed first, and spawned again with a moved ID;
@@ -1264,6 +1371,11 @@ fn fakes(rig: mut Rig, steve: usize, alex: usize, world: String) {
     let after_clash: List<i32> = [holo, MOVED_FIRST + 1]
     check(spawned_or_gone(told(rig, alex, g0.1, after_clash.copy())) == ["add {holo}"], "the next fake entity wasn't given the hologram's ID back: {told(rig, alex, g0.1, after_clash.copy())}")
     check(spawned_or_gone(told(rig, steve, g0.0, after_clash.copy())) == ["add {MOVED_FIRST + 1}"], "a fake entity was spawned with the ID a real one has: {told(rig, steve, g0.0, after_clash)}")
+    rig.send(steve, packet(ServerboundAttack { entity_id: holo }, State.Play))
+    rig.send(steve, packet(ServerboundAttack { entity_id: MOVED_FIRST + 1 }, State.Play))
+    rig.tick_n(2)
+    rig.settle()
+    check(click_logs(mut rig) == ["click {next_h} Steve attack"], "clicks weren't resolved through Steve's moved ID")
     done(mut rig, steve, "mirage:vdestroy {next_h}")
     done(mut rig, steve, "mirage:vdestroy {zombie_h}")
     // Test (d): a real entity sent with a fake entity's ID to a client shown none yet, as one
@@ -1318,6 +1430,45 @@ fn fakes(rig: mut Rig, steve: usize, alex: usize, world: String) {
     check(unequal(names, before, after).is_empty(), "the saved entity chunks changed with only fake entities about: {unequal(names, before, after)}")
     rig.console(String("tick unfreeze"))
     rig.tick()
+}
+
+fn click_logs(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else return []
+    return click_notices(d.host.take_notices())
+}
+
+fn click_notices(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        if let Notice.Faulted(f) = n { panic("{f.plugin}: {f.message}") }
+        if let Notice.Log(id, _, text) = n {
+            if id == ID and text.starts_with("click ") { out.push(text.copy()) }
+        }
+    }
+    return out
+}
+
+fn stale_click(rig: mut Rig, steve: usize) {
+    moved_to(mut rig, steve, 0.5, -60.0, 0.5)
+    let old = made(mut rig, steve, "mirage:vfake pig 1 -60 1")
+    let before = mark(rig, steve)
+    done(mut rig, steve, "mirage:vshow {old}")
+    let old_wire = fake_only(spawns(rig, steve, before))[0].id
+    waited_reload(mut rig)
+    check(told(rig, steve, before, [old_wire]).contains("remove {old_wire}"), "reload didn't remove the old fake pig")
+    check(said(mut rig, steve, "mirage:vshow {old}").contains("error"), "reload didn't invalidate the old handle")
+    let replacement = made(mut rig, steve, "mirage:vfake pig 1 -60 1")
+    let after = mark(rig, steve)
+    done(mut rig, steve, "mirage:vshow {replacement}")
+    let wire = fake_only(spawns(rig, steve, after))[0].id
+    check(wire != old_wire, "reload let the old wire ID target the replacement")
+    rig.send(steve, packet(ServerboundAttack { entity_id: old_wire }, State.Play))
+    rig.send(steve, packet(ServerboundAttack { entity_id: wire }, State.Play))
+    rig.tick_n(2)
+    rig.settle()
+    check(click_logs(mut rig) == ["click {replacement} Steve attack"], "a stale click reached the reloaded plugin")
+    done(mut rig, steve, "mirage:vdestroy {replacement}")
+    println("fake entity clicks and stale reload ok")
 }
 
 // The chunks whose data differs between two saves of the same chunks.

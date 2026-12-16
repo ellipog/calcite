@@ -139,7 +139,9 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 
 A un jugador se le envía una entidad falsa que se le muestra en cuanto está en un chunk que tiene su cliente y a no más distancia en horizontal que su alcance o la distancia de visión del jugador, la que sea menor, como con una entidad real. Se quita cuando sale de ahí y se vuelve a enviar cuando vuelve. Un movimiento o un cambio de sus valores se envía como tal, y un cambio de tipo o de mundo la quita y la vuelve a enviar.
 
-Solo el cliente ve una entidad falsa. No se mueve, no cae ni hace sonidos por sí misma, y el servidor ignora los ataques y usos de un jugador sobre ella. Su ID de red es negativo, así que nunca toma ni comparte uno con una entidad real. Si un paquete crudo de un plugin hace aparecer en un cliente una entidad real con el ID de una entidad falsa, la falsa pasa a otro ID en ese cliente.
+Solo el cliente ve una entidad falsa. No se mueve, no cae ni hace sonidos por sí misma. Su ID de red es negativo, así que nunca toma ni comparte uno con una entidad real. Si un paquete crudo de un plugin hace aparecer en un cliente una entidad real con el ID de una entidad falsa, la falsa pasa a otro ID en ese cliente.
+
+Suscríbete a `virtual_interact` para recibir los ataques y usos sobre tus propias entidades falsas que se hayan mostrado al jugador. El evento incluye al jugador, el identificador del objeto virtual y la acción. Si es un uso, también indica la mano, el punto de impacto relativo a la entidad y si el jugador mantenía pulsada la tecla de agacharse. Estos tres valores vienen del cliente. No se ejecuta ninguna acción de vanilla y se ignoran los clics sobre entidades falsas retiradas al recargar un plugin.
 
 ## Recargas y reinicios {#reloads-and-restarts}
 

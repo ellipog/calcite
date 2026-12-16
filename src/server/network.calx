@@ -65,6 +65,7 @@ import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ITEM_CONSUMED, EVENT_PLAYER_CHAT, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.abi_v1.{EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_RESPAWN}
+import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
 import plugin.loader.{EventOutcome}
 import plugin.resource_assets.{Assets, Pack as PluginPackZip, merge as merge_plugin_assets}
 import plugin.hooks.{ActiveHooks}
@@ -78,7 +79,7 @@ import plugin.isolation.{Clocked}
 import plugin.stats.{NO_PLUGIN, PluginRow, PluginTick, SLOT_COMMAND, SLOT_MOB_ACT, SLOT_MOB_GOAL, SLOT_MOB_SENSE, SLOT_RPC, SLOT_SUGGEST, slot_name as plugin_slot_name}
 import plugin.rpc_methods.{RpcMethod, error_data as rpc_error_data}
 import plugin.services.{mix as seed_mix}
-import plugin.virtual.{Spec, VirtualOp, is_fake_id}
+import plugin.virtual.{Spec, VirtualOp, is_fake_id, object_handle}
 import plugin.virtual_hud.{HudView}
 import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
 import server.fake_entities.{FakeEntities, ShownEntity}
@@ -25181,7 +25182,7 @@ impl Network {
     // owns, with the directory as it is now; then what its handlers changed of the players is
     // done (D2336). Charge an explicit initiating client, or this player's client where `sent`
     // (CAL-2019).
-    fn slot_event(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, sent: bool = false, client: u64 = 0) -> EventOutcome {
+    fn slot_event(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, sent: bool = false, client: u64 = 0, owner: String? = none) -> EventOutcome {
         let raw = match self.connections[slot] {
             some(c) => plugin_player(c),
             none => return EventOutcome(),
@@ -25213,7 +25214,11 @@ impl Network {
                 } else if sent {
                     d.host.client = p.info.player
                 }
-                outcome = d.host.dispatch_fields(event, SCOPE_REGION, input)
+                outcome = if let id = owner {
+                    d.host.dispatch_owned_event(event, SCOPE_REGION, input, id)
+                } else {
+                    d.host.dispatch_fields(event, SCOPE_REGION, input)
+                }
                 d.host.clear_region()
                 d.host.bindings.online = none
                 d.host.bindings.profiles = none
@@ -85743,6 +85748,37 @@ impl Network {
         }
     }
 
+    fn fake_click(mut self, con: mut Connection, wire: i32, interact: ServerboundInteract?) -> bool {
+        if not is_fake_id(wire) { return false }
+        let id = con.fake_entities.spawned_object(wire) else {
+            return wire != con.player.entity_id and not con.fake_entities.taken_by_real(wire)
+        }
+        if con.player.mode == GameType.Spectator or not self.plugins_listen(EVENT_VIRTUAL_INTERACT) { return true }
+        let owner = (if let d = self.driver.value {
+            d.host.virtual_interaction_owner(id, player_id(con))
+        } else { none }) else return true
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+        fields.insert(String("object"), Tag.Long(i64.wrap(object_handle(id).raw)))
+        if let p = interact {
+            if p.rest.len() < 2 { return true }
+            let ((x, y, z), end) = read_lp_vec3(p.rest, 0)
+            if end + 1 != p.rest.len() { return true }
+            fields.insert(String("action"), Tag.Int(i32.wrap(VIRTUAL_INTERACT_ACTION_INTERACT)))
+            fields.insert(String("hand"), Tag.Int(if p.hand == 1 { 1 } else { 0 }))
+            fields.insert(String("hit"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+            fields.insert(String("secondary"), Tag.Byte(if p.rest[end] != 0u8 { 1i8 } else { 0i8 }))
+        } else {
+            fields.insert(String("action"), Tag.Int(i32.wrap(VIRTUAL_INTERACT_ACTION_ATTACK)))
+        }
+        let lent = self.lend_player(con)
+        if lent {
+            _ = self.slot_event(con.conn.slot(), EVENT_VIRTUAL_INTERACT, fields, true, owner: some(owner))
+            self.take_lent(mut con, lent)
+        }
+        return true
+    }
+
     // `handleAttack` (D416): a spectator attacks nothing; the entity of the ID in the player's
     // level, where its block's inside the border and its box within their attack range and 3 more,
     // `isWithinAttackRange`, with what's in their main hand, which mayn't be a piercing weapon,
@@ -85757,6 +85793,7 @@ impl Network {
         if not client_loaded(con) or con.player.mode == GameType.Spectator {
             return true
         }
+        if self.fake_click(mut con, p.entity_id, none) { return true }
         self.acted(mut con)
         if not self.items_ready() {
             return true
@@ -85779,11 +85816,6 @@ impl Network {
             return self.invalid_attack(mut con)
         }
         if not self.living_ready(d) {
-            return true
-        }
-        // A plugin's fake entity, spawned on this client alone, is no entity here, as an ID the
-        // server doesn't know (CAL-2075).
-        if con.fake_entities.spawned_as(id) {
             return true
         }
         let es = self.take_entities(d)
@@ -91701,6 +91733,7 @@ impl Network {
     // idle time's from now, `resetLastActionTime` (CAL-356); `play_packet` sends it here only
     // once their client's loaded, `hasClientLoaded` (D423).
     fn interact_with(mut self, con: mut Connection, p: ServerboundInteract) -> bool {
+        if is_fake_id(p.entity_id) and self.fake_click(mut con, p.entity_id, some(p.copy())) { return true }
         self.acted(mut con)
         let secondary = if p.rest.is_empty() { false } else { p.rest[p.rest.len() - 1] != 0u8 }
         con.player.shift = secondary
@@ -91716,11 +91749,6 @@ impl Network {
         }
         let d = con.player.dim
         if not self.living_ready(d) {
-            return true
-        }
-        // A plugin's fake entity, spawned on this client alone, is no entity here, as an ID the
-        // server doesn't know (CAL-2075).
-        if con.fake_entities.spawned_as(p.entity_id) {
             return true
         }
         var es = self.take_entities(d)
