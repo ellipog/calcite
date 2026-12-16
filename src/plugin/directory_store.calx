@@ -28,7 +28,7 @@ import plugin.directory_members.{entry_head, entry_members}
 import plugin.directory_review.{Decision, ReleaseVersion, Review, submission}
 import plugin.directory_sign.{Context, DocType, INDEX_LIFETIME_MAX, INDEX_RELEASES_MAX, INDEX_TEXT_MAX, KEYS_TEXT_MAX, KeySet, TrustedKey, check_signature, lower_hex}
 import plugin.escape.{clipped, escaped}
-import server.i18n.{Locale, directory_catalog_format, directory_catalog_old, directory_pin_not_release, directory_upload_changed, directory_upload_ci_account, directory_upload_ci_first, directory_upload_ci_repository, directory_upload_ci_token_used, directory_upload_ci_trigger, directory_upload_not_publisher, directory_upload_owned, directory_upload_taken, directory_upload_version_taken}
+import server.i18n.{Locale, directory_catalog_format, directory_catalog_old, directory_pin_not_release, directory_upload_changed, directory_upload_ci_account, directory_upload_ci_first, directory_upload_ci_repository, directory_upload_ci_token_used, directory_upload_ci_trigger, directory_upload_not_publisher, directory_upload_owned, directory_upload_taken, directory_upload_taken_down, directory_upload_version_taken}
 import std.bytes.{from_hex, hex}
 import std.fs.{FileLock, FsError, Kind, create_new, kind, make_dir_all, read, remove_file, rename_synced, try_lock}
 import std.hash.{sha256}
@@ -39,10 +39,11 @@ import std.sqlite.{Database, SqliteError, Value}
 /// The catalog format this store reads and writes, as its `PRAGMA user_version`. Format 3 adds
 /// listing images (CAL-1954), and format 4 each review's inspection notes and decision feedback
 /// and the featured shelves (CAL-1955, CAL-2044), format 5 creator projects (CAL-1956), and format
-/// 6 each review's listing page and the download counts (CAL-2253), and format 7 when each
-/// creator project last changed and the publisher profiles (CAL-2248). A format 2 to 6 catalog
-/// is brought to it, a format at a time, when the store opens it.
-pub const CATALOG_FORMAT: i64 = 7
+/// 6 each review's listing page and the download counts (CAL-2253), format 7 when each creator
+/// project last changed and the publisher profiles (CAL-2248), and format 8 why each release was
+/// withdrawn (CAL-2284). A format 2 to 7 catalog is brought to it, a format at a time, when the
+/// store opens it.
+pub const CATALOG_FORMAT: i64 = 8
 
 /// The days of downloads a listing's trend is scored from.
 pub const TREND_DAYS: i64 = 14
@@ -73,7 +74,7 @@ pub const INDEX_ISSUED_AHEAD_MAX: i64 = 3600
 const UNIQUE_FAILED: i32 = 2067
 
 // The reviews columns `details_at` reads, in its order.
-const DETAIL_COLUMNS: str = "id,release,decision,sha256,size,route,ci,draft,notes,provider,account,staged_at,decided_provider,decided_account,decided_at,feedback,official,published,published_at,revoked_at"
+const DETAIL_COLUMNS: str = "id,release,decision,sha256,size,route,ci,draft,notes,provider,account,staged_at,decided_provider,decided_account,decided_at,feedback,official,published,published_at,revoked_at,revoked_provider,revoked_account,revoked_reason,taken_down"
 
 /// The plugin ID is supplied separately. A pin names a release version, which only its parser
 /// makes, so a pin never holds `1.2`, `1+ci` or `1.2.0+ci.7`; an exact pin names the SHA-256
@@ -205,7 +206,12 @@ pub struct ReviewDetails {
     pub official: bool
     /// When its entry was signed, once it's published.
     pub published_at: i64?
+    /// When it was withdrawn, by a revoke or a takedown, by whom, and the reason they gave.
     pub revoked_at: i64?
+    pub revoked_by: Owner?
+    pub revoked_reason: String?
+    /// Whether it was taken down, which removed its bytes, rather than revoked.
+    pub taken_down: bool
 }
 
 // Whom an upload is staged for, or why it isn't, in the uploader's language.
@@ -264,7 +270,7 @@ fn prepare(db: Database) ! StoreError {
     if format == CATALOG_FORMAT {
         return
     }
-    if format >= 2 and format <= 6 {
+    if format >= 2 and format <= 7 {
         // A format at a time, each in one transaction, so a catalog is always one format: one
         // stopped between two is brought the rest of the way when it next opens.
         if format == 2 {
@@ -279,7 +285,10 @@ fn prepare(db: Database) ! StoreError {
         if format < 6 {
             try add_listing_pages(db)
         }
-        try add_studio(db)
+        if format < 7 {
+            try add_studio(db)
+        }
+        try add_withdrawals(db)
         return
     }
     if format != 0 {
@@ -384,6 +393,7 @@ fn prepare(db: Database) ! StoreError {
     try add_creator_projects(db)
     try add_listing_pages(db)
     try add_studio(db)
+    try add_withdrawals(db)
 }
 
 // Format 5 to 6 (CAL-2253): `page`, what the directory serves beside the entry, as `page_json`
@@ -438,6 +448,19 @@ fn add_creator_projects(db: Database) ! StoreError {
         CREATE INDEX reviews_by_creator ON reviews(provider,account,id,sha256);
         ALTER TABLE reviews ADD COLUMN creator_submission TEXT;
         PRAGMA user_version = 5;
+        COMMIT;
+        "#)
+}
+
+// Format 7 to 8: why a release was withdrawn (CAL-2284). `revoked_reason` is the admin's reason,
+// or null for a revoke given none, and `taken_down` is 1 when it was taken down, which also
+// removed its bytes.
+fn add_withdrawals(db: Database) ! StoreError {
+    try db.execute_script(#"
+        BEGIN;
+        ALTER TABLE reviews ADD COLUMN revoked_reason TEXT CHECK(revoked_reason IS NULL OR revoked_at IS NOT NULL);
+        ALTER TABLE reviews ADD COLUMN taken_down INTEGER NOT NULL DEFAULT 0 CHECK(taken_down = 0 OR (taken_down = 1 AND revoked_at IS NOT NULL));
+        PRAGMA user_version = 8;
         COMMIT;
         "#)
 }
@@ -638,8 +661,8 @@ impl DirectoryStore {
     pub fn creator_projects(self, owner: Owner, id: String) -> List<Json> ! StoreError {
         var items: List<Json> = []
         for row in try self.db.query(#"
-            SELECT json_set(listing,'$.revision',revision) FROM creator_projects
-            WHERE provider=? AND account=? AND (?='' OR id=?) ORDER BY id LIMIT 100
+            SELECT json_set(listing,'$.id',id,'$.revision',revision,'$.updated',updated) FROM creator_projects
+            WHERE provider=? AND account=? AND (?='' OR id=?) ORDER BY updated DESC, id LIMIT 100
             "#, [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(id.copy()), Value.Text(id.copy())]) {
             items.push(try json_record(row[0].as_text() ?? String()))
         }
@@ -709,7 +732,7 @@ impl DirectoryStore {
         for row in try self.db.query("SELECT {DETAIL_COLUMNS},creator_submission FROM reviews WHERE provider=? AND account=? AND (?='' OR id=?) AND (?='' OR sha256=?) ORDER BY staged_at DESC, sha256 LIMIT 100",
             [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(id.copy()), Value.Text(id.copy()),
                 Value.Text(digest.copy()), Value.Text(digest.copy())]) {
-            let source = if let raw = row[20].as_text() { some(try json_record(raw)) } else { none }
+            let source = if let raw = row[24].as_text() { some(try json_record(raw)) } else { none }
             out.push((try details_at(row), source))
         }
         return out
@@ -859,6 +882,12 @@ impl DirectoryStore {
                 try remove_file(self.incoming())
                 try self.drop_staged(key.sha256.copy())
                 return Staged.Accepted(was)
+            }
+            // Bytes taken down (CAL-2284) are refused, and kept nowhere again.
+            if try self.db.query_one("SELECT 1 FROM reviews WHERE sha256=? AND taken_down=1", [Value.Text(key.sha256.copy())]) != none {
+                try remove_file(self.incoming())
+                try self.drop_staged(key.sha256.copy())
+                return Staged.Refused([directory_upload_taken_down(loc)])
             }
         }
         try self.keep(key.sha256.copy())
@@ -1279,17 +1308,42 @@ impl DirectoryStore {
 
     /// Withdraws the approved release `digest` for good, by `admin` at `now`: it's no longer
     /// installed, offered as an update or downloaded, and the next index lists it as withdrawn
-    /// if it was published. Its ID and release version stay taken. False when it isn't approved
-    /// or is revoked already.
-    pub fn revoke(self, digest: String, admin: Owner, now: i64) -> bool ! StoreError {
+    /// if it was published. Its ID and release version stay taken, and its bytes are kept. The
+    /// catalog records `reason`, when one is given. False when it isn't approved or is revoked
+    /// already.
+    pub fn revoke(self, digest: String, admin: Owner, reason: String?, now: i64) -> bool ! StoreError {
         if admin.problem() != none or not digest_ok(digest.copy()) {
             return false
         }
+        let why = if let r = reason { Value.Text(r.copy()) } else { Value.Null }
         let changed = try self.db.execute(#"
-            UPDATE reviews SET revoked_at=?,revoked_provider=?,revoked_account=?
+            UPDATE reviews SET revoked_at=?,revoked_provider=?,revoked_account=?,revoked_reason=?
             WHERE sha256=? AND decision='approved' AND revoked_at IS NULL
             "#,
-            [Value.Int(now), Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()), Value.Text(digest.copy())])
+            [Value.Int(now), Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()), why, Value.Text(digest.copy())])
+        return changed == 1
+    }
+
+    /// Takes the approved release `digest` down for good, by `admin` at `now`, for `reason`: it's
+    /// withdrawn as `revoke` withdraws it, or kept withdrawn when it was revoked already, and its
+    /// bytes are removed from `staging/` and the public blobs, so nothing serves them again and
+    /// the same bytes can't be staged again. The catalog records the takedown before the bytes
+    /// go, so a takedown that fails partway is finished by the next one. False when it isn't
+    /// approved or is taken down already.
+    pub fn take_down(self, digest: String, admin: Owner, reason: String, now: i64) -> bool ! StoreError {
+        if admin.problem() != none or not digest_ok(digest.copy()) or reason.is_empty() {
+            return false
+        }
+        let changed = try self.db.execute(#"
+            UPDATE reviews SET revoked_at=coalesce(revoked_at,?1),revoked_provider=?2,revoked_account=?3,revoked_reason=?4,taken_down=1
+            WHERE sha256=?5 AND decision='approved' AND taken_down=0
+            "#,
+            [Value.Int(now), Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()), Value.Text(reason.copy()), Value.Text(digest.copy())])
+        if try self.db.query_one("SELECT 1 FROM reviews WHERE sha256=? AND taken_down=1", [Value.Text(digest.copy())]) != none {
+            let staged = "{self.root}/staging/{digest}.calcite"
+            if try kind(staged.copy()) == some(Kind.File) { try remove_file(staged) }
+            try self.public.remove(digest)
+        }
         return changed == 1
     }
 
@@ -1926,6 +1980,9 @@ fn details_at(row: List<Value>) -> ReviewDetails ! StoreError {
         official: row[16].as_int() == some(1),
         published_at: published_at,
         revoked_at: row[19].as_int(),
+        revoked_by: owner_at(row, 20),
+        revoked_reason: row[22].as_text(),
+        taken_down: row[23].as_int() == some(1),
     }
 }
 
