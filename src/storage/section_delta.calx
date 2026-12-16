@@ -1,0 +1,163 @@
+/// Provider-independent revisions of a chunk split into ordered section slots and named metadata.
+module storage.section_delta
+
+import std.bytes.{put_u32_le, put_u64_le, u32_le, u64_le}
+
+/// Each value contains the section or field's bytes, including any opaque data. Section slots
+/// preserve order independently of height: two sections at the same height need distinct keys.
+/// Absent values clear a slot or field; omitted keys are unchanged in a delta.
+pub struct SectionEntry {
+    pub base: u64
+    pub revision: u64
+    pub snapshot: bool
+    pub sections: List<(u32, List<u8>?)>
+    pub metadata: List<(String, List<u8>?)>
+}
+
+pub enum SectionResult {
+    Applied
+    AlreadyApplied
+    Conflict
+}
+
+pub struct SectionState {
+    pub revision: u64 = 0
+    pub sections: Map<u32, List<u8>> = Map<u32, List<u8>>()
+    pub metadata: Map<String, List<u8>> = Map<String, List<u8>>()
+}
+
+const CLEAR: u32 = 4294967295
+
+impl SectionEntry {
+    fn validate(self) ! String {
+        if self.revision <= self.base or (self.base == 0 and not self.snapshot) {
+            fail "invalid section revisions"
+        }
+        var slots = Set<u32>()
+        for (slot, value) in self.sections {
+            if slots.contains(slot) { fail "duplicate section slot" }
+            slots.insert(slot)
+            try check_value(value, self.snapshot)
+        }
+        var fields = Set<String>()
+        for (key, value) in self.metadata {
+            if key.is_empty() or key.len() >= usize(CLEAR) or fields.contains(key) {
+                fail "invalid or duplicate metadata key"
+            }
+            fields.insert(key.copy())
+            try check_value(value, self.snapshot)
+        }
+    }
+
+    pub fn encode(self) -> List<u8> ! String {
+        try self.validate()
+        if self.sections.len() > usize(CLEAR) or self.metadata.len() > usize(CLEAR) {
+            fail "too many section entries"
+        }
+        var bytes = List<u8>()
+        put_u64_le(mut bytes, self.base)
+        put_u64_le(mut bytes, self.revision)
+        put_u32_le(mut bytes, u32.wrap(self.sections.len()))
+        for (key, value) in self.sections {
+            put_u32_le(mut bytes, key)
+            put_value(mut bytes, value)
+        }
+        put_u32_le(mut bytes, u32.wrap(self.metadata.len()))
+        for (key, value) in self.metadata {
+            put_value(mut bytes, some(key.to_bytes()))
+            put_value(mut bytes, value)
+        }
+        return bytes
+    }
+}
+
+fn check_value(value: List<u8>?, snapshot: bool) ! String {
+    if let bytes = value {
+        if bytes.len() >= usize(CLEAR) { fail "section value is too large" }
+    } else if snapshot {
+        fail "a section snapshot cannot contain clears"
+    }
+}
+
+fn put_value(out: mut List<u8>, value: List<u8>?) {
+    if let bytes = value {
+        put_u32_le(mut out, u32.wrap(bytes.len()))
+        out.extend(bytes)
+    } else {
+        put_u32_le(mut out, CLEAR)
+    }
+}
+
+struct SectionReader {
+    bytes: List<u8>
+    at: usize = 0
+}
+
+impl SectionReader {
+    fn word(mut self) -> u32 ! String {
+        if self.bytes.len() - self.at < 4 { fail "truncated section word" }
+        let value = u32_le(self.bytes, self.at)
+        self.at += 4
+        return value
+    }
+
+    fn value(mut self) -> List<u8>? ! String {
+        let size = try self.word()
+        if size == CLEAR { return none }
+        if usize(size) > self.bytes.len() - self.at { fail "truncated section value" }
+        let end = self.at + usize(size)
+        let value = self.bytes[self.at..end].copy()
+        self.at = end
+        return some(value)
+    }
+}
+
+pub fn decode_section_entry(bytes: own List<u8>, snapshot: bool) -> SectionEntry ! String {
+    if bytes.len() < 16 { fail "truncated section revisions" }
+    var entry = SectionEntry { base: u64_le(bytes, 0), revision: u64_le(bytes, 8), snapshot: snapshot, sections: [], metadata: [] }
+    var reader = SectionReader { bytes: bytes, at: 16 }
+    let sections = try reader.word()
+    for _ in 0..sections {
+        let key = try reader.word()
+        let value = try reader.value()
+        entry.sections.push((key, value))
+    }
+    let fields = try reader.word()
+    for _ in 0..fields {
+        let raw = try reader.value() else fail "a metadata key cannot be cleared"
+        let key = String.from_utf8(raw) else fail "a metadata key is not UTF-8"
+        let value = try reader.value()
+        entry.metadata.push((key, value))
+    }
+    if reader.at != reader.bytes.len() { fail "trailing bytes in section entry" }
+    try entry.validate()
+    return entry
+}
+
+impl SectionState {
+    pub fn apply(mut self, entry: SectionEntry) -> SectionResult ! String {
+        try entry.validate()
+        if entry.revision == self.revision { return SectionResult.AlreadyApplied }
+        if entry.base != self.revision { return SectionResult.Conflict }
+        if entry.snapshot {
+            self.sections = Map<u32, List<u8>>()
+            self.metadata = Map<String, List<u8>>()
+        }
+        for (key, value) in entry.sections {
+            if let bytes = value {
+                self.sections.insert(key, bytes.copy())
+            } else {
+                _ = self.sections.remove(key)
+            }
+        }
+        for (key, value) in entry.metadata {
+            if let bytes = value {
+                self.metadata.insert(key.copy(), bytes.copy())
+            } else {
+                _ = self.metadata.remove(key)
+            }
+        }
+        self.revision = entry.revision
+        return SectionResult.Applied
+    }
+}

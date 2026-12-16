@@ -161,6 +161,12 @@ Ni `--dev` ni `compile-source-plugins` cambian la lista de confianza. Calcite la
 
 Las [cámaras y los bordes](../plugins/virtual-objects.md#camera-and-border) son por jugador. Los [sonidos y partículas](../plugins/worlds-and-blocks.md) se pueden enviar a un jugador o a los jugadores cercanos.
 
+### Paquetes de recursos de plugins {#plugin-resource-packs}
+
+Para servir los recursos de plugins, configura `plugin-resource-pack-bind` (por ejemplo, `127.0.0.1:8660`) y `plugin-resource-pack-url` (por ejemplo, `https://packs.example.org/`) en `calcite.properties`. Ambos valores están vacíos por defecto. La dirección de escucha es local al servidor; los jugadores deben poder acceder a la URL. Si usas un proxy inverso, reenvía la ruta de la URL sin cambiarla.
+
+Calcite combina `assets/` de los paquetes o carpetas de código fuente de los plugins activos. Si dos plugins proporcionan la misma ruta, prevalece el último en cargarse y Calcite registra el conflicto. Los jugadores reciben el paquete generado al entrar, aparte de `resource-pack`. Una recarga de plugins correcta sustituye solo el paquete generado si cambia su contenido. Los cambios en `data/` siguen requiriendo un reinicio para la recarga de plugins; el comando original `/reload` no vuelve a generar el paquete.
+
 ### El directorio de plugins {#the-plugin-directory}
 
 `update --plugins` descarga una lista de claves y un índice firmados de un directorio de plugins. Tres ajustes de `calcite.properties` eligen cuál:
