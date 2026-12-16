@@ -252,6 +252,15 @@ fn units() {
     check(head.names(), "[Host, host, Content-Length]")
     assert(head.content_length == some(3usize), "the length")
     check(read_head("GET / HTTP/1.1\r\nHost: a\r\n\r\n".to_bytes())!.names(), "[Host, content-length]")
+    // A header line that isn't UTF-8 is decoded lossily, as Netty's `ByteBuf.toString(UTF_8)`
+    // does, so it doesn't become an empty line that ends the headers early.
+    var bad = "GET / HTTP/1.1\r\nX-Bad: ".to_bytes()
+    bad.push(0xffu8)
+    bad.extend("\r\nAfter: yes\r\n\r\n".to_bytes())
+    let bad_head = read_head(bad)!
+    assert(not bad_head.invalid, "a header with invalid UTF-8")
+    check(bad_head.get("x-bad") ?? String("none"), "\u{FFFD}")
+    check(bad_head.get("after") ?? String("none"), "yes")
     assert(read_head("GET / HTTP/1.1\r\nHost: a\r\n".to_bytes()) == none, "a head that's not all there")
     var long_line = String("GET /")
     for _ in 0..4100 {
@@ -270,6 +279,15 @@ fn units() {
     }
     let long = frame(1, big)
     check("{long[..4]}", "[129, 126, 1, 44]")
+    // Netty accepts tabs and repeated separators in the request line, but not trailing white space.
+    let tabbed = read_head("GET\t/\tHTTP/1.1\r\nHost: a\r\n\r\n".to_bytes())!
+    assert(not tabbed.invalid, "a tab-separated request line")
+    check(tabbed.method, "GET")
+    check(tabbed.uri, "/")
+    let leading = read_head("\tGET / HTTP/1.1\r\nHost: a\r\n\r\n".to_bytes())!
+    assert(not leading.invalid, "a request line with a leading tab")
+    check(leading.method, "GET")
+    assert(read_head("GET / HTTP/1.1 \r\nHost: a\r\n\r\n".to_bytes())!.invalid, "a request line with trailing space")
 }
 
 // Server-initiated stop (`restart_stopping_notes` + `close_management` + `thread.join`, as a hot
@@ -1023,6 +1041,126 @@ fn fragmented_text() {
     thread.join()
 }
 
+// A Hixie length frame whose length digits never end is refused instead of growing the
+// connection's buffer and rescanning it on every read.
+fn hixie_endless_length() {
+    let mnet = Net.new()!
+    let game_net = Net.new()!
+    let port = mnet.listen("127.0.0.1", 0)!
+    let told = Receiver<ToManagement>()
+    var to = told.sender()
+    let jobs = Receiver<Job>()
+    let waker = mnet.waker()!
+    let thread = unsafe { Thread.spawn(Management { net: mnet, secret: String(SECRET), origins: [], heartbeat: 0, log: Log.console(), jobs: jobs.sender(), game: game_net.waker()!, told: told, threads: 4, port: port }) }
+
+    let cnet = Net.new()!
+    let c = cnet.connect("127.0.0.1", port)!
+    var events = List<Event>()
+    var buf = List<u8>()
+    var connected = false
+    var turns = 0
+    while not connected {
+        cnet.poll(50, mut events)
+        for e in events {
+            if e == Event.Connected(c) {
+                connected = true
+            }
+        }
+        turns += 1
+        assert(turns < 50, "Hixie length test client never connected")
+    }
+    cnet.write(c, "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: WebSocket\r\nConnection: Upgrade\r\nOrigin: http://localhost\r\nAuthorization: Bearer {SECRET}\r\n\r\n".to_bytes())
+    var upgraded = false
+    turns = 0
+    while not upgraded {
+        cnet.poll(50, mut events)
+        for e in events {
+            if let Event.Received(rc) = e {
+                _ = cnet.read(rc, mut buf)
+            }
+        }
+        let text = String.from_utf8(buf.copy()) ?? String()
+        if let at = text.find("\r\n\r\n") {
+            assert(text[..at].starts_with("HTTP/1.1 101 "), "Hixie length test upgrade failed: {text[..at]}")
+            buf = buf[at + 4..].copy()
+            upgraded = true
+        }
+        turns += 1
+        assert(turns < 50, "Hixie length test client never upgraded")
+    }
+
+    // Each 0x80 byte has the continuation bit set and no length bits, so the length stays zero
+    // while the decoder waits for a digit without that bit.
+    var endless = List<u8>()
+    for _ in 0..64 {
+        endless.push(0x80)
+    }
+    cnet.write(c, endless)
+    cnet.flush()
+    var closed = false
+    turns = 0
+    while not closed and turns < 20 {
+        cnet.poll(50, mut events)
+        for e in events {
+            match e {
+                Event.Received(rc) => {
+                    if rc == c {
+                        _ = cnet.read(rc, mut buf)
+                    }
+                },
+                Event.Closed(rc) => {
+                    if rc == c {
+                        closed = true
+                    }
+                },
+                _ => {},
+            }
+        }
+        turns += 1
+    }
+    assert(closed, "management server kept an endless Hixie length header open")
+    cnet.free()
+    to.send(ToManagement.Stop)
+    waker.wake()
+    thread.join()
+}
+
+// CRLFs before a request are dropped as they come, so a client can't grow the management
+// server's buffer or rescan it on every read with them.
+fn leading_blank() {
+    let net = Net.new()!
+    let mnet = Net.new()!
+    let port = mnet.listen("127.0.0.1", 0)!
+    let told = Receiver<ToManagement>()
+    let to = told.sender()
+    let jobs = Receiver<Job>()
+    let waker = mnet.waker()!
+    let thread = unsafe { Thread.spawn(Management { net: mnet, secret: String(SECRET), origins: [], heartbeat: 0, log: Log.console(), jobs: jobs.sender(), game: net.waker()!, told: told, threads: 4, port: port }) }
+    var env = Env { net: net, network: new_server(net), jobs: jobs, port: port, conn: none, connected: false, closed: false, buf: [] }
+    env.network.set_management(some(to), some(waker), 0, GameType.Survival)
+    env.open()
+    var chunk = List<u8>()
+    for _ in 0..16384 {
+        chunk.push(13)
+        chunk.push(10)
+    }
+    let before = unsafe { Instant.now() }
+    let target: usize = 16 * 1024 * 1024
+    var sent: usize = 0
+    while sent < target {
+        env.send(chunk.copy())
+        sent += chunk.len()
+        var events = List<Event>()
+        env.net.poll(0, mut events)
+    }
+    env.send(upgrade("Authorization: Bearer {SECRET}\r\n"))
+    check(env.head(), "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+    let ms = unsafe { Instant.now() }.nanos_since(before) / 1000000
+    assert(ms < 3000, "skipping leading CRLFs took {ms} ms")
+    env.network.close_management()
+    thread.join()
+}
+
 // A request head past Netty's line and header limits yields an invalid request that
 // `AuthenticationHandler` rejects with 401 and closes, instead of growing the buffer without bound.
 fn head_limit() {
@@ -1047,13 +1185,101 @@ fn head_limit() {
     thread.join()
 }
 
+// While the server's thread is busy with a request, the connection buffers what the client sends
+// up to a bound and then closes, instead of growing without limit until the answer comes.
+fn pending_buffer_cap() {
+    let mnet = Net.new()!
+    let game_net = Net.new()!
+    let port = mnet.listen("127.0.0.1", 0)!
+    let told = Receiver<ToManagement>()
+    var to = told.sender()
+    var jobs = Receiver<Job>()
+    let waker = mnet.waker()!
+    let thread = unsafe { Thread.spawn(Management { net: mnet, secret: String(SECRET), origins: [], heartbeat: 0, log: Log.console(), jobs: jobs.sender(), game: game_net.waker()!, told: told, threads: 4, port: port }) }
+    to.send(ToManagement.Ready)
+
+    let cnet = Net.new()!
+    let c = cnet.connect("127.0.0.1", port)!
+    var events = List<Event>()
+    var buf = List<u8>()
+    var connected = false
+    var turns = 0
+    while not connected {
+        cnet.poll(50, mut events)
+        for e in events {
+            if e == Event.Connected(c) {
+                connected = true
+            }
+        }
+        turns += 1
+        assert(turns < 50, "pending buffer test client never connected")
+    }
+    cnet.write(c, upgrade("Authorization: Bearer {SECRET}\r\n"))
+    var upgraded = false
+    turns = 0
+    while not upgraded {
+        cnet.poll(50, mut events)
+        for e in events {
+            if let Event.Received(rc) = e {
+                _ = cnet.read(rc, mut buf)
+            }
+        }
+        let text = String.from_utf8(buf.copy()) ?? String()
+        if let at = text.find("\r\n\r\n") {
+            assert(text[..at].starts_with("HTTP/1.1 101 "), "pending buffer test upgrade failed: {text[..at]}")
+            buf = buf[at + 4..].copy()
+            upgraded = true
+        }
+        turns += 1
+        assert(turns < 50, "pending buffer test client never upgraded")
+    }
+
+    // Leave a request waiting for the server's thread, then send several maximum-size frames.
+    cnet.write(c, masked(1, String("\{\"id\":1,\"method\":\"allowlist\"\}").to_bytes()))
+    cnet.flush()
+    assert(jobs.wait() != none, "pending buffer test request never reached the server thread")
+    let frame_bytes = masked(1, " ".repeat(32768).to_bytes())
+    var closed = false
+    turns = 0
+    while not closed and turns < 20 {
+        cnet.write(c, frame_bytes.copy())
+        cnet.write(c, frame_bytes.copy())
+        cnet.flush()
+        cnet.poll(50, mut events)
+        for e in events {
+            match e {
+                Event.Received(rc) => {
+                    if rc == c {
+                        _ = cnet.read(rc, mut buf)
+                    }
+                },
+                Event.Closed(rc) => {
+                    if rc == c {
+                        closed = true
+                    }
+                },
+                _ => {},
+            }
+        }
+        turns += 1
+    }
+    assert(closed, "management server kept buffering while its request waited")
+    cnet.free()
+    to.send(ToManagement.Stop)
+    waker.wake()
+    thread.join()
+}
+
 pub fn main() {
     units()
     tls_keystore_tests()
     tls_end_to_end(P12_CHAIN_B64, "chainpass", 2)
     tls_end_to_end(P12_RSA2048_B64, "testpass", 1)
     stop_closes_clients()
+    hixie_endless_length()
+    leading_blank()
     head_limit()
+    pending_buffer_cap()
     fragmented_text()
     let net = Net.new()!
     let mnet = Net.new()!

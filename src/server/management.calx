@@ -29,6 +29,7 @@ import std.env.{variable}
 import std.fs.{is_file, read}
 import std.hash.{sha1}
 import std.net.{Address, Certificate, CertificateError, Conn, Event, Ip, Net, Waker}
+import std.text.utf8.{decode_lossy}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant}
 
@@ -61,6 +62,13 @@ pub enum ToManagement {
 /// What a client may send at once, as a message or a request: Netty's 65536.
 const MAX: usize = 65536
 
+/// What a connection may have waiting while a request's answer is still on the server's thread:
+/// one more maximum-size message, plus room for framing and a read.
+const MAX_BUFFER: usize = 2 * MAX
+
+/// The most length digits a Hixie frame may have: a length up to MAX needs three, and eight
+/// 7-bit groups fit a u64.
+const MAX_HIXIE_LENGTH_DIGITS: usize = 8
 /// The longest request line and header block Netty's `HttpObjectDecoder` takes: 4096 bytes for
 /// the initial line and 8192 for the headers.
 const MAX_INITIAL_LINE: usize = 4096
@@ -326,6 +334,14 @@ impl Serving {
         let before = self.clients[i].buf.len()
         _ = self.net.read(c, mut self.clients[i].buf)
         if self.clients[i].pending != none {
+            if self.clients[i].buf.len() > MAX_BUFFER {
+                if self.clients[i].mode == Mode.Frames {
+                    self.violation(i, 1009, "Buffered data exceeds {MAX_BUFFER} bytes while a request is pending.")
+                } else {
+                    self.bye(i)
+                }
+                return
+            }
             self.clients[i].fresh += self.clients[i].buf.len() - before
             return
         }
@@ -481,6 +497,16 @@ impl Serving {
             }
             self.consume(i, dropped)
             self.clients[i].skip -= dropped
+            return true
+        }
+        // CRLFs before a request are skipped by read_head; drop them as they come so a client
+        // can't grow the buffer without bound with them.
+        var lead: usize = 0
+        while lead < n and (self.clients[i].buf[lead] == 13 or self.clients[i].buf[lead] == 10) {
+            lead += 1
+        }
+        if lead > 0 {
+            self.consume(i, lead)
             return true
         }
         let bytes = self.clients[i].buf[..n].copy()
@@ -793,6 +819,10 @@ impl Serving {
                 if (b & 0x80) == 0 {
                     break
                 }
+                if at >= MAX_HIXIE_LENGTH_DIGITS {
+                    self.bye(i)
+                    return true
+                }
             }
             if kind == 255 and length == 0 {
                 self.consume(i, at)
@@ -1063,7 +1093,7 @@ pub fn read_head(bytes: List<u8>) -> Head? {
             at = bytes.len()
             break
         }
-        let line = String.from_utf8(bytes[at..lf - 1].copy()) ?? String()
+        let line = decode_lossy(bytes, at, lf - 1)
         at = lf + 1
         if line.is_empty() {
             break
@@ -1078,8 +1108,13 @@ pub fn read_head(bytes: List<u8>) -> Head? {
         head.invalid = true
         return some(head)
     }
+    let request = lines[0].copy()
+    if request.is_empty() or request.ends_with(" ") or request.ends_with("\t") {
+        head.invalid = true
+        return some(head)
+    }
     var parts = List<String>()
-    for p in lines[0].split(" ") {
+    for p in request.replace("\t", " ").split(" ") {
         if not p.is_empty() {
             parts.push(p.copy())
         }

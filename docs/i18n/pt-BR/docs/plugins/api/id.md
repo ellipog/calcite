@@ -1,0 +1,102 @@
+---
+title: IDs com namespace
+description: Funções de calcite_v1 do grupo id.
+---
+
+# IDs com namespace
+
+Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
+
+Os IDs com namespace são resolvidos para identificadores de execução durante o carregamento. Assim, os plugins compilados não embutem os IDs numéricos do jogo vanilla e continuam funcionando quando o Minecraft é atualizado, sem recompilação.
+
+## id_resolve
+
+Resolve um ID com namespace em um registro do jogo vanilla ou de um plugin.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 18 | 1.0 | region, global, worldgen, net | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_id_resolve(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `registry` | [`enum:Registry`](types.md#registry) | O registro. |
+| `name` | `str` | O ID, por exemplo `minecraft:diamond_sword`. |
+
+Resultado: [`handle:registry_entry`](README.md#handles). A entrada do registro.
+
+## id_name
+
+Obtém o ID com namespace de uma entrada do registro.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 19 | 1.0 | region, global, worldgen, net | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entry` | [`handle:registry_entry`](README.md#handles) | A entrada do registro. |
+
+Resultado: `str`. O ID com namespace.
+
+## id_in_tag
+
+Verifica se uma entrada do registro pertence à tag conforme a definição atual dos pacotes de dados.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 20 | 1.0 | region, global, worldgen, net | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_id_in_tag(uint64_t ctx, uint64_t entry, const uint8_t* tag_ptr, size_t tag_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entry` | [`handle:registry_entry`](README.md#handles) | A entrada do registro. |
+| `tag` | `str` | A tag, por exemplo `minecraft:logs`, sem o `#`. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## block_state_resolve
+
+Resolve um estado de bloco escrito com a sintaxe dos comandos.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 21 | 1.0 | region, global, worldgen, net | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_block_state_resolve(uint64_t ctx, const uint8_t* state_ptr, size_t state_len, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `state` | `str` | O estado, por exemplo `minecraft:chest[facing=north]`. As propriedades omitidas assumem seus valores padrão. |
+
+Resultado: `u32`. O ID de execução do estado de bloco, válido até o servidor parar.
+
+## block_state_name
+
+Retorna o estado de bloco em texto, com o bloco e todas as suas propriedades.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 22 | 1.0 | region, global, worldgen, net | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `state` | `u32` | O ID de execução do estado de bloco. |
+
+Resultado: `str`. O estado, por exemplo `minecraft:chest[facing=north,type=single,waterlogged=false]`.

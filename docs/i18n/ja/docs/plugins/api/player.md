@@ -1,0 +1,538 @@
+---
+title: プレイヤー
+description: calcite_v1 のプレイヤーグループの関数。
+---
+
+# プレイヤー
+
+tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
+
+ハンドルで扱うプレイヤー。名前、位置、メッセージ、テレポート、ゲームモード、接続。
+
+## player_by_uuid
+
+サーバーが認識済みのプレイヤーを UUID で検索します。オフラインでも構いません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 25 | 1.0 | region, global, net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID の値。 |
+
+結果: [`handle:player`](README.md#handles). プレイヤー。
+
+## player_by_name
+
+サーバーが認識済みのプレイヤーを、大文字小文字を区別せず名前で検索します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 26 | 1.0 | region, global, net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | 名前。 |
+
+結果: [`handle:player`](README.md#handles). プレイヤー。
+
+## player_name
+
+プレイヤー名。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 27 | 1.0 | region, global, net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_name(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+
+結果: `str`. 名前。
+
+## player_uuid
+
+プレイヤーの UUID。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 28 | 1.0 | region, global, net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_uuid(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+
+結果: [`layout:Uuid`](types.md#uuid). UUID の値。
+
+## player_online
+
+このティックの開始時にプレイヤーがオンラインだったか。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 29 | 1.0 | region, global, net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_online(uint64_t ctx, uint64_t player);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## player_send
+
+プレイヤーにシステムメッセージ、またはホットバー上に表示するテキストを送ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 30 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_send(uint64_t ctx, uint64_t player, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンにいるプレイヤー。 |
+| `text` | `bytes` | NBT テキストコンポーネントで表したメッセージ。 |
+| `overlay` | `bool` | チャットではなくホットバーの上に表示するか。 |
+
+成功時は 0 を返します。
+
+## player_location
+
+プレイヤーの位置と向き。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 31 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_location(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンにいるプレイヤー。 |
+
+結果: [`layout:Location`](types.md#location). 位置と向き。
+
+## player_teleport
+
+プレイヤーのテレポートを要求します。同じリージョン内なら即座に移動します。それ以外は移動先のチャンクがロードされた後、バリアで引き渡します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 32 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_teleport(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンにいるプレイヤー。 |
+| `to` | [`layout:Location`](types.md#location) | 移動先。 |
+
+成功時は 0 を返します。
+
+## player_game_mode
+
+プレイヤーのゲームモード。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 33 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_game_mode(uint64_t ctx, uint64_t player, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンにいるプレイヤー。 |
+
+結果: [`enum:GameMode`](types.md#gamemode). ゲームモード。
+
+## player_set_game_mode
+
+`/gamemode` と同様にプレイヤーのゲームモードを変更します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 34 | 1.0 | region | `player_admin` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_game_mode(uint64_t ctx, uint64_t player, uint32_t mode);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンにいるプレイヤー。 |
+| `mode` | [`enum:GameMode`](types.md#gamemode) | 新しいゲームモード。 |
+
+成功時は 0 を返します。
+
+## player_kick
+
+理由を付けてプレイヤーを切断します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 35 | 1.0 | region, net | `player_admin` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_kick(uint64_t ctx, uint64_t player, const uint8_t* reason_ptr, size_t reason_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `reason` | `bytes` | NBT テキストコンポーネントで表した理由。 |
+
+成功時は 0 を返します。
+
+## player_locale
+
+プレイヤーのクライアントで設定された言語。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 36 | 1.0 | region, net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_locale(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+
+結果: `str`. ロケール。例: `en_us`。
+
+## player_inventory
+
+プレイヤー自身のインベントリ。41 スロットあり、0～8 はホットバー、9～35 は残りの所持品、36～39 は順に足、脚、胴、頭、40 はオフハンドです。変更は呼び出しが戻るときに反映されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 37 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_inventory(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンにいるプレイヤー。 |
+
+結果: [`handle:inventory`](README.md#handles). インベントリ。この呼び出し中だけ有効です。
+
+## player_connection
+
+プレイヤーの接続。カスタムペイロードと生パケットに使用します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 38 | 1.0 | region, net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_connection(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+
+結果: [`handle:connection`](README.md#handles). 接続。
+
+## player_transfer
+
+`/transfer` と同様にプレイヤーを別のサーバーに送ります。転送はキューに入ります。呼び出したハンドラーまたはコールバックが戻ると、`/transfer` と同様に `player_transfer` が発火し、キャンセルされると転送を破棄します。結果は呼び出し元自身の `player_transfer` ハンドラーで分かります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 39 | 1.0 | region | `player_admin` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_transfer(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len, uint32_t port);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンにいるプレイヤー。 |
+| `server` | `str` | サーバーのホスト名またはアドレス。 |
+| `port` | `u32` | サーバーのポート。 |
+
+成功時は 0 を返します。
+
+## team_create
+
+永続的なスコアボードチームが存在しなければ、作成をキューに入れます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 137 | 1.0 | global, region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_team_create(uint64_t ctx, const uint8_t* team_ptr, size_t team_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `team` | `str` | チーム名。ASCII の英字、数字、ドット、アンダースコア、ハイフンからなる 1～16 文字。 |
+
+成功時は 0 を返します。
+
+## team_remove
+
+実際のチームが存在すれば、チームとメンバー所属の削除をキューに入れます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 138 | 1.0 | global, region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_team_remove(uint64_t ctx, const uint8_t* team_ptr, size_t team_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `team` | `str` | チーム名。 |
+
+成功時は 0 を返します。
+
+## team_format
+
+実際のチームの書式変更をキューに入れます。存在しないチームは無視し、他の設定は変えません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 139 | 1.0 | global, region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_team_format(uint64_t ctx, const uint8_t* team_ptr, size_t team_len, int32_t color, const uint8_t* prefix_ptr, size_t prefix_len, const uint8_t* suffix_ptr, size_t suffix_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `team` | `str` | チーム名。 |
+| `color` | `i32` | バニラの色番号 0～15。リセットは -1。 |
+| `prefix` | `str` | 各メンバー名の前に付けるマークアップ。最大 256 バイト。 |
+| `suffix` | `str` | 各メンバー名の後ろに付けるマークアップ。最大 256 バイト。 |
+
+成功時は 0 を返します。
+
+## player_set_team
+
+実際のチーム所属の変更をキューに入れ、以前の所属を置き換えます。存在しないチームは無視します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 140 | 1.0 | global, region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_team(uint64_t ctx, uint64_t player, const uint8_t* team_ptr, size_t team_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | オンラインのプレイヤー。 |
+| `team` | `str` | チーム名。空なら脱退します。 |
+
+成功時は 0 を返します。
+
+## player_set_prefix
+
+チャット送信者名、Tab リスト、独立した頭上ラベルに表示するセッション専用の接頭辞をキューに入れます。チームや署名付きコンテンツには触れません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 141 | 1.0 | global, region | `virtual` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_prefix(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | オンラインのプレイヤー。 |
+| `prefix` | `str` | 最大 256 バイトのマークアップ。空ならこのプラグインの接頭辞を消去します。 |
+
+成功時は 0 を返します。
+
+## player_set_op_level
+
+セッション専用のオペレーターレベルを設定する処理をキューに入れます。解除、切断、またはアンロードまで有効です。ops.json には書き込みません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 142 | 1.0 | global, region | `session_op` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_op_level(uint64_t ctx, uint64_t player, int32_t level);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | オンラインのプレイヤー。 |
+| `level` | `i32` | 有効なオペレーターレベル。0～4。 |
+
+成功時は 0 を返します。
+
+## player_clear_op_level
+
+このプラグインの上書き解除をキューに入れ、現在保存されているオペレーターレベルに戻します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 143 | 1.0 | global, region | `session_op` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | オンラインのプレイヤー。 |
+
+成功時は 0 を返します。
+
+## player_entity
+
+このリージョンのプレイヤーのエンティティを `entity_snapshot` 用に返します。リスポーン、ワールドの移動、切断でハンドルは無効になります。他のエンティティ呼び出しは `unsupported` を返すことがあります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 144 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンにいるプレイヤー。 |
+
+結果: [`handle:entity`](README.md#handles). プレイヤーのエンティティ。
+
+## player_abilities
+
+プレイヤーの能力。飛行可能か、飛行中か、無敵か、および飛行速度と歩行速度。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 145 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_abilities(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンにいるプレイヤー。 |
+
+結果: [`layout:Abilities`](types.md#abilities). 能力。
+
+## player_set_abilities
+
+プレイヤーの能力を変更し、呼び出しが成功して戻るとクライアントに送信します。読み取りには能力とゲームモードの変更が呼び出し順に反映されます。モード変更はフラグを更新しますが、両方の速度は維持します。クリエイティブへ移行すると、反映時にサーバーは地面付近での着地を確認します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 146 | 1.0 | region | `player_admin` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_abilities(uint64_t ctx, uint64_t player, const uint8_t* abilities_ptr, size_t abilities_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンにいるプレイヤー。 |
+| `abilities` | [`layout:Abilities`](types.md#abilities) | 有効なのはビット 0～3 のみ。飛行中にするには飛行可能である必要があります。両方の速度は有限で 0 以上 1 以下です。 |
+
+成功時は 0 を返します。
+
+## player_heal
+
+呼び出しに成功すると、このリージョンの生存中のプレイヤーの体力を、現在の最大値を超えない範囲で回復します。体力の変化は通常のプレイヤーティックでクライアントに送信されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 164 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_heal(uint64_t ctx, uint64_t player, float amount);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `amount` | `f32` | 加える体力。有限かつ非負でなければなりません。死亡したプレイヤーは復活しません。 |
+
+成功時は 0 を返します。
+
+## player_play_sound
+
+呼び出し元のリージョンにいるこのプレイヤーだけに音を送信します。サーバー側では距離を確認しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 166 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_play_sound(uint64_t ctx, uint64_t player, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 効果の送信先となるプレイヤー。 |
+| `sound` | [`handle:registry_entry`](README.md#handles) | サウンドイベント。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | プレイヤーのワールド内の位置。 |
+| `volume` | `f32` | 音量。1 が標準です。 |
+| `pitch` | `f32` | ピッチ。1 が標準です。 |
+
+成功時は 0 を返します。
+
+## player_particles
+
+呼び出し元のリージョンにいるこのプレイヤーだけにパーティクルを送信します。サーバー側では距離を確認しません。オプションが必要なパーティクルの種類では `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 167 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 効果の送信先となるプレイヤー。 |
+| `particle` | [`handle:registry_entry`](README.md#handles) | パーティクルの種類。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | プレイヤーのワールド内の位置。 |
+| `spread` | [`layout:Vec3`](types.md#vec3) | 各軸方向の広がり。 |
+| `count` | `i32` | パーティクルの数。 |
+| `speed` | `f32` | パーティクルの速さ。 |
+
+成功時は 0 を返します。

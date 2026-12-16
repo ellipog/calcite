@@ -2,17 +2,20 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { StoreProvider } from '@/components/store/context';
+import { CreatorPage } from '@/components/store/creators';
 import { Rich } from '@/components/store/rich';
 import { STORE_EN } from '@/lib/i18n/store-en';
-import { catalogue, directory, featured, findProject, readListings, readReleases, readShelves, type Get } from '@/lib/store/api';
-import { catalogueOf, projectOf, ymd } from '@/lib/store/catalogue';
+import { catalogue, currentEvent, directory, featured, findProject, readEvent, readListings, readPublisher, readReleases, readShelves, type Get } from '@/lib/store/api';
+import { catalogueOf, projectOf, ymd, type Project } from '@/lib/store/catalogue';
+import { avatarOf, creatorsOf, displayName, publisherOf } from '@/lib/store/creators';
 import { buildFor, loadedBadges, runsOn, weakestBadge, type Entry } from '@/lib/store/directory';
 import { INDEX } from '@/lib/store/fixtures/index';
 import { AS_OF, MEDIA_HOST, NEWEST, RELEASES, releasesOf, SHELVES } from '@/lib/store/fixtures/listings';
-import { apiListingOf, imageOf, listingOf, shelfOf } from '@/lib/store/listing';
+import { apiListingOf, eventOf, imageOf, listingOf, shelfOf } from '@/lib/store/listing';
 import { hostOf, httpsUrl, imageSrc } from '@/lib/store/safe';
-import { matches, rank } from '@/lib/store/search';
-import { tagLabel } from '@/lib/store/format';
+import { matches, rank, tagsOf, withEvent } from '@/lib/store/search';
+import { dayRange, tagLabel } from '@/lib/store/format';
 
 const entry = (id: string, version: string, targets: Entry['targets']): Entry => ({
 	...INDEX.releases[0].entry,
@@ -258,6 +261,48 @@ test('featured shelves come from the directory, by tab, without malformed ones',
 	assert.deepEqual(await readShelves(async () => null), []);
 });
 
+const JAM = {
+	tab: 'plugins',
+	title: { en: 'Winter Plugin Jam', zh: '冬季插件大赛', ja: '冬のプラグインジャム', es: 'Jam de plugins de invierno', pt: 'Jam de plugins de inverno' },
+	starts: '2026-12-01',
+	ends: '2026-12-14',
+	art: 'https://media.example.invalid/ice.webp',
+	entries: ['pillowferry'],
+	placement: 'strip',
+};
+
+test('the event comes from the directory, on its tab, from its first day to its last', async () => {
+	const get: Get = async () => ({ shelves: [], event: JAM });
+	assert.deepEqual(await readEvent(get), JAM);
+	assert.equal((await currentEvent('plugins', '2026-12-01', get))?.placement, 'strip');
+	assert.ok(await currentEvent('plugins', '2026-12-14', get));
+	assert.equal(await currentEvent('plugins', '2026-11-30', get), null);
+	assert.equal(await currentEvent('plugins', '2026-12-15', get), null);
+	assert.equal(await currentEvent('ports', '2026-12-05', get), null);
+	assert.equal(await readEvent(async () => ({ shelves: [], event: null })), null);
+	assert.equal(await readEvent(null), null);
+	assert.equal(eventOf({ ...JAM, placement: 'banner' }), null);
+	assert.equal(eventOf({ ...JAM, ends: '2026-11-30' }), null);
+	assert.equal(eventOf({ ...JAM, starts: '2026-13-01' }), null);
+	assert.equal(eventOf({ ...JAM, art: 'http://media.example.invalid/x.webp' })?.art, null);
+	assert.deepEqual(eventOf({ ...JAM, entries: ['a', 2] })?.entries, ['a']);
+});
+
+test('an event tags its entries with its title, so the tag filter finds them', () => {
+	const { plugins } = catalogueOf(NEWEST);
+	const tagged = withEvent(plugins, ['pillowferry'], 'Winter Plugin Jam');
+	assert.deepEqual(
+		tagged.filter((p) => matches(p, { tag: 'Winter Plugin Jam' }, new Set())).map((p) => p.id),
+		['pillowferry'],
+	);
+	assert.ok(!plugins.some((p) => tagsOf(p).includes('Winter Plugin Jam')), 'the projects as given are unchanged');
+});
+
+test('event days read as one range', () => {
+	assert.match(dayRange('en-US', '2026-12-01', '2026-12-14'), /^Dec 1\s\u2013\s14, 2026$/);
+	assert.equal(dayRange('en-US', '2026-12-14', '2026-12-14'), 'Dec 14, 2026');
+});
+
 test('without a directory address the store is empty, and with one it reads /api/v1', async () => {
 	assert.equal(directory(undefined), null);
 	assert.equal(directory('  '), null);
@@ -313,4 +358,75 @@ test('filters, search and order', () => {
 	assert.deepEqual(updated, [...updated].sort().reverse(), 'newest release first');
 	assert.equal(tagLabel(STORE_EN, 'client:vanilla'), 'Vanilla client');
 	assert.equal(tagLabel(STORE_EN, 'client:Fabric'), 'Fabric');
+});
+
+const RECORD = {
+	publisher: { provider: 'github', account_id: '4242' },
+	login: 'some-one',
+	profile: { name: 'Thimble Tram', bio: 'Ferries', website: 'https://tram.example.invalid/', discord: 'https://discord.example.invalid/x', x: 'tram_x' },
+};
+
+test('a publisher record keeps only what the pages can show safely', () => {
+	assert.deepEqual(publisherOf(RECORD), { account: RECORD.publisher, login: 'some-one', profile: RECORD.profile });
+	const bare = publisherOf({ ...RECORD, login: '-lead', profile: { name: ' ', bio: '', website: 'http://plain.invalid', discord: 'javascript:alert(1)', x: 'not a handle' } });
+	assert.deepEqual(bare, { account: RECORD.publisher, profile: { name: '', bio: '' } });
+	for (const account_id of ['0042', '', 'x', '1'.repeat(21)]) assert.equal(publisherOf({ ...RECORD, publisher: { provider: 'github', account_id } }), null, account_id);
+	assert.equal(publisherOf({ ...RECORD, publisher: { provider: 'gitlab', account_id: '4242' } }), null);
+	assert.equal(displayName(STORE_EN, bare), 'Creator');
+	assert.equal(displayName(STORE_EN, bare && { ...bare, login: 'some-one' }), 'some-one');
+	assert.equal(displayName(STORE_EN, publisherOf(RECORD)), 'Thimble Tram');
+});
+
+test('a publisher page is read by account, and only that account', async () => {
+	const asked: string[] = [];
+	const get: Get = async (path) => {
+		asked.push(path);
+		return path === '/publishers/github/4242' ? RECORD : null;
+	};
+	assert.equal((await readPublisher(get, RECORD.publisher))?.login, 'some-one');
+	assert.equal(await readPublisher(get, { provider: 'github', account_id: '7' }), null);
+	assert.equal(await readPublisher(get, { provider: 'github', account_id: '../admin' }), null);
+	assert.equal(await readPublisher(get, { provider: 'gitlab', account_id: '7' }), null);
+	assert.deepEqual(asked, ['/publishers/github/4242', '/publishers/github/7']);
+	assert.equal(await readPublisher(async () => RECORD, { provider: 'github', account_id: '7' }), null, 'a record for another account');
+});
+
+test('creators group the catalogue by publisher, most downloaded first', () => {
+	const { plugins, ports } = catalogueOf(NEWEST);
+	const all = [...plugins, ...ports];
+	const creators = creatorsOf(all);
+	assert.equal(
+		creators.reduce((n, c) => n + c.projects.length, 0),
+		all.length,
+	);
+	for (const c of creators) {
+		assert.ok(c.projects.every((p) => p.listing.publisher.account_id === c.account.account_id));
+		assert.equal(
+			c.downloads,
+			c.projects.reduce((n, p) => n + p.downloads, 0),
+		);
+	}
+	assert.ok(creators.every((c, i) => i === 0 || creators[i - 1].downloads >= c.downloads));
+	const a = avatarOf(RECORD.publisher);
+	assert.deepEqual(avatarOf(RECORD.publisher), a);
+	assert.ok(a.hue >= 0 && a.hue < 360 && a.cells.every(([x, y]) => x >= 1 && x <= 3 && y >= 1 && y <= 5));
+	assert.notDeepEqual(avatarOf({ provider: 'github', account_id: '4243' }), a);
+});
+
+test('a creator page shows the profile as text, with tabs only when there are both kinds', () => {
+	const { plugins, ports } = catalogueOf(NEWEST);
+	const render = (projects: Project[], record: unknown) => {
+		const publisher = publisherOf(record);
+		assert.ok(publisher);
+		const store = { d: STORE_EN, asOf: ymd(AS_OF), categories: [], names: {} };
+		return renderToStaticMarkup(createElement(StoreProvider, store, createElement(CreatorPage, { publisher, projects })));
+	};
+	const html = render([plugins[0], ports[0]], { ...RECORD, profile: { ...RECORD.profile, bio: '<script>alert(1)</script>' } });
+	assert.ok(html.includes('<h1>Thimble Tram</h1>'), html);
+	assert.ok(html.includes('@some-one'), html);
+	assert.ok(html.includes('href="https://x.com/tram_x"'), html);
+	assert.ok(html.includes('&lt;script&gt;') && !html.includes('<script>'), html);
+	assert.ok(html.includes('aria-pressed="true"'), 'tabs for plugins and ports');
+	const one = render([plugins[0]], { ...RECORD, profile: { name: '', bio: '' } });
+	assert.ok(one.includes('<h1>some-one</h1>') && !one.includes('@some-one') && !one.includes('class="tabs"'), one);
 });

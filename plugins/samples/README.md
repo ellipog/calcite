@@ -1,11 +1,11 @@
 ---
 title: Sample addons
-description: Homes, Chat filter, Teleport requests, and Supply drops build with the plugin SDK (API 1.0). Zombie heart is a draft.
+description: Homes, Chat filter, Teleport requests, Zombie heart, and Supply drops build with the plugin SDK (API 1.0).
 ---
 
 # Sample addons
 
-These five plugins were first drafted in imagined Calx syntax (`P0.1`). Homes, Chat filter, Teleport requests, and Supply drops now build as native libraries or as WebAssembly with the plugin SDK (API 1.0). Calcite tests both builds on a test server. Zombie heart is still a draft.
+These five plugins were first drafted in imagined Calx syntax (`P0.1`). All five now build as native libraries or as WebAssembly with the plugin SDK (API 1.0). Calcite tests both builds on a test server.
 
 | Addon | Stresses | File |
 | --- | --- | --- |
@@ -25,7 +25,20 @@ Chat filter uses [`chatfilter/chatfilter.toml`](chatfilter/chatfilter.toml) and 
 
 [Manifest](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
 
+Zombie heart adds an edible red-dye item to the drops of zombies killed by players. Looting on the weapon held at death improves the odds. Build from `zombieheart/` with `calx build --plugin zombieheart.calx` or `calx build --target wasm32 zombieheart.calx`, then install the binary beside [`zombieheart.toml`](zombieheart/zombieheart.toml). Grant `registries` and `world_write`. Set `chance`, `looting_bonus`, and `heal` in `plugins/zombieheart/config.toml`.
+
 Supply drops places loot chests near online players and removes expired chests that no one opened. Build from `supplydrop/` with `calx build --plugin supplydrop.calx` or `calx build --target wasm32 supplydrop.calx`. [Package the build](../../docs/plugins/packaging.md) with [`supplydrop.toml`](supplydrop/supplydrop.toml) as `plugin.toml`. Include the supplied `data/` directory in a trusted native bundle, or copy it to `plugins/supplydrop/data/` for either runtime. Grant `persistence` and `world_write`. Set `every` and `lifetime` in ticks, `min_players`, `radius` in blocks, and `loot` in `plugins/supplydrop/config.toml`. A drop tries the player's column if its chosen column is unavailable. An expired crate waits until a player is in a region that can edit it.
+
+## Modded client showcase
+
+Build [`modded_showcase.calx`](modded_showcase/modded_showcase.calx) from `modded_showcase/` with `calx build --plugin modded_showcase.calx` or `calx build --target wasm32 modded_showcase.calx`. Install the binary beside [`modded_showcase.toml`](modded_showcase/modded_showcase.toml). Grant `registries` and `modded_clients` to `[plugins.modded_showcase]` in `plugins/capabilities.toml`.
+
+Use a test server: clients that do not announce `modded_showcase:version` in `minecraft:register` before answering Select Known Packs cannot join. The server syncs the `modded_showcase:resonance` damage type and sends a one-byte version challenge (`1`) on `modded_showcase:version`. A client checks the registry entry and replies on the same channel with its supported version as one byte. Only version `1` lets configuration finish. The TCP test simulates this client; no Fabric or NeoForge client mod is included.
+
+## World generation and mob AI/combat showcases
+
+- [World generation](worldgen_showcase/README.md): Replace Overworld terrain with granite ridges and seeded diorite seams.
+- [Mob AI and combat](mob_ai_showcase/README.md): Make zombies hunt pigs and take half damage.
 
 ## How a plugin is laid out
 

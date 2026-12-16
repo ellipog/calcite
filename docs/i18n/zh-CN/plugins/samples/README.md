@@ -1,11 +1,11 @@
 ---
 title: 示例扩展
-description: 家园传送、聊天过滤器、传送请求和空投补给可通过 SDK（API 1.0）构建。僵尸之心仍是草案。
+description: 家园传送、聊天过滤器、传送请求、僵尸之心和空投补给可通过 SDK（API 1.0）构建。
 ---
 
 # 示例扩展
 
-这五个插件最初以设想中的 Calx 语法编写（`P0.1`）。家园传送、聊天过滤器、传送请求和空投补给可以构建为原生库或 WebAssembly，Calcite 会测试两种构建。僵尸之心仍是草案。
+这五个插件最初以设想中的 Calx 语法编写（`P0.1`）。现在都可以构建为原生库或 WebAssembly，Calcite 会测试两种构建。
 
 | 扩展 | 重点验证 | 文件 |
 | --- | --- | --- |
@@ -25,7 +25,20 @@ description: 家园传送、聊天过滤器、传送请求和空投补给可通�
 
 [清单](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
 
+僵尸之心会给玩家击杀的僵尸添加一种可食用的掉落物。僵尸死亡时玩家手持武器上的抢夺附魔会提高掉落概率。在 `zombieheart/` 中运行 `calx build --plugin zombieheart.calx` 或 `calx build --target wasm32 zombieheart.calx`。将二进制文件与 `zombieheart.toml` 一同安装，授予 `registries` 和 `world_write`，并在 `plugins/zombieheart/config.toml` 中设置 `chance`、`looting_bonus` 和 `heal`。
+
 空投补给在在线玩家附近放置战利品箱，移除到期仍未打开的箱子。在 `supplydrop/` 中运行 `calx build --plugin supplydrop.calx` 或 `calx build --target wasm32 supplydrop.calx`，然后将二进制文件与改名为 `plugin.toml` 的 `supplydrop.toml` 一起打包。将 `data/` 放入受信任的原生包，或复制到 `plugins/supplydrop/data/` 供两种运行时使用。授予 `persistence` 和 `world_write`。
+
+## 模组客户端示例 {#modded-client-showcase}
+
+在 `modded_showcase/` 目录用 `calx build --plugin modded_showcase.calx` 或 `calx build --target wasm32 modded_showcase.calx` 构建 [`modded_showcase.calx`](modded_showcase/modded_showcase.calx)。将二进制文件放在 [`modded_showcase.toml`](modded_showcase/modded_showcase.toml) 旁，并在 `plugins/capabilities.toml` 中为 `[plugins.modded_showcase]` 授予 `registries` 和 `modded_clients` 权限。
+
+请在测试服务器上使用：客户端必须在回复 Select Known Packs 前通过 `minecraft:register` 声明 `modded_showcase:version`，否则无法加入。服务器同步 `modded_showcase:resonance` 伤害类型，并通过 `modded_showcase:version` 发送一个字节（`1`）作为版本挑战。客户端检查注册表条目，再通过同一频道用一个字节回复它支持的版本。只有版本 `1` 能完成配置。TCP 测试模拟这个客户端，不包含 Fabric 或 NeoForge 客户端模组。
+
+## 世界生成、生物 AI 与战斗示例 {#world-generation-and-mob-aicombat-showcases}
+
+- [世界生成](../../../../../plugins/samples/worldgen_showcase/README.md)：用花岗岩山脊和由种子决定的闪长岩条带替换主世界地形。
+- [生物 AI 与战斗](../../../../../plugins/samples/mob_ai_showcase/README.md)：让僵尸猎捕猪，并将其所受伤害减半。
 
 ## 插件代码结构 {#how-a-plugin-is-laid-out}
 

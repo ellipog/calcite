@@ -1,11 +1,11 @@
 ---
 title: サンプルアドオン
-description: ホーム、チャットフィルター、テレポートリクエスト、救援物資は SDK（API 1.0）でビルドできます。ゾンビの心臓はドラフトです。
+description: ホーム、チャットフィルター、テレポートリクエスト、ゾンビの心臓、救援物資は SDK（API 1.0）でビルドできます。
 ---
 
 # サンプルアドオン
 
-これらの 5 つのプラグインは、構想段階の Calx 構文で最初に書かれました（`P0.1`）。ホーム、チャットフィルター、テレポートリクエスト、救援物資はネイティブライブラリまたは WebAssembly としてビルドでき、Calcite は両方をテストします。ゾンビの心臓はドラフトです。
+これらの 5 つのプラグインは、構想段階の Calx 構文で最初に書かれました（`P0.1`）。5 つともネイティブライブラリまたは WebAssembly としてビルドでき、Calcite は両方をテストします。
 
 | アドオン | 検証する要素 | ファイル |
 | --- | --- | --- |
@@ -25,7 +25,20 @@ description: ホーム、チャットフィルター、テレポートリクエ�
 
 [マニフェスト](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
 
-補給物資はオンラインのプレイヤーの近くに戦利品入りのチェストを置き、開けられずに期限切れになったチェストを撤去します。`supplydrop/` で `calx build --plugin supplydrop.calx` または `calx build --target wasm32 supplydrop.calx` を実行します。`supplydrop.toml` を `plugin.toml` としてバイナリと一緒にパッケージ化します。`data/` は信頼済みのネイティブバンドルに含めるか、どちらの実行方式でも使える `plugins/supplydrop/data/` にコピーします。`persistence` と `world_write` を許可してください。
+ゾンビの心臓は、プレイヤーが倒したゾンビのドロップに食べられるアイテムを追加します。ゾンビが死んだ時点でプレイヤーが持っていた武器のドロップ増加で確率が上がります。`zombieheart/` で `calx build --plugin zombieheart.calx` または `calx build --target wasm32 zombieheart.calx` を実行します。バイナリを `zombieheart.toml` と一緒にインストールし、`registries` と `world_write` を許可します。`plugins/zombieheart/config.toml` で `chance`、`looting_bonus`、`heal` を設定できます。
+
+救援物資はオンラインのプレイヤーの近くに戦利品入りのチェストを置き、開けられずに期限切れになったチェストを撤去します。`supplydrop/` で `calx build --plugin supplydrop.calx` または `calx build --target wasm32 supplydrop.calx` を実行します。`supplydrop.toml` を `plugin.toml` としてバイナリと一緒にパッケージ化します。`data/` は信頼済みのネイティブバンドルに含めるか、どちらの実行方式でも使える `plugins/supplydrop/data/` にコピーします。`persistence` と `world_write` を許可してください。
+
+## MOD クライアントの実例 {#modded-client-showcase}
+
+`modded_showcase/` で `calx build --plugin modded_showcase.calx` または `calx build --target wasm32 modded_showcase.calx` を実行し、[`modded_showcase.calx`](modded_showcase/modded_showcase.calx) をビルドします。バイナリを [`modded_showcase.toml`](modded_showcase/modded_showcase.toml) と同じ場所に置き、`plugins/capabilities.toml` の `[plugins.modded_showcase]` に `registries` と `modded_clients` を付与します。
+
+テスト用サーバーで使ってください。Select Known Packs に応答する前に `minecraft:register` で `modded_showcase:version` を通知しないクライアントは参加できません。サーバーはダメージタイプ `modded_showcase:resonance` を同期し、`modded_showcase:version` で 1 バイトのバージョン照会（`1`）を送ります。クライアントはレジストリの項目を確認し、対応バージョンを 1 バイトで同じチャンネルに返信します。バージョン `1` の場合のみ設定が完了します。TCP テストはこのクライアントを模擬します。Fabric や NeoForge 用のクライアント MOD は同梱していません。
+
+## ワールド生成と Mob AI・戦闘の実例 {#world-generation-and-mob-aicombat-showcases}
+
+- [ワールド生成](../../../../../plugins/samples/worldgen_showcase/README.md)：オーバーワールドの地形を、花崗岩の尾根とシードで決まる閃緑岩の筋に置き換えます。
+- [Mob AI・戦闘](../../../../../plugins/samples/mob_ai_showcase/README.md)：ゾンビがブタを狩るようにし、ゾンビが受けるダメージを半分にします。
 
 ## プラグインの構造 {#how-a-plugin-is-laid-out}
 

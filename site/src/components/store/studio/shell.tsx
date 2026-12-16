@@ -53,7 +53,7 @@ interface StudioValue {
 	busy: boolean;
 }
 
-const StudioContext = createContext<StudioValue | null>(null);
+export const StudioContext = createContext<StudioValue | null>(null);
 
 export function useStudio(): StudioValue {
 	const value = useContext(StudioContext);

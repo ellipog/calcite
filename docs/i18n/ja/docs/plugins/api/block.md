@@ -1,0 +1,232 @@
+---
+title: ブロックとチャンク
+description: calcite_v1 のブロックグループの関数。
+---
+
+# ブロックとチャンク
+
+tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
+
+単体、ボックス一括、チャンクセクション単位で扱うブロック状態と、ブロックエンティティの NBT。
+
+## block_get
+
+呼び出し時点のワールドから指定位置のブロック状態を取得します。`mob_ai` の `sense` ではそのティックでどのエンティティも移動する前、`act` では先行ターンの変更を含む Mob のターン開始時、`goal` では Mob のターンのその時点、`combat` ではヒット時の状態です。`block_set` と `blocks_write` の変更は、呼び出したステップの終了まで反映されません。ワールドの上下の範囲外はバニラと同じく `minecraft:void_air` です。他ワールドやリージョン外の位置は `out_of_region`、チャンクが完全にロードされていなければ `not_found`、権限プロバイダーの呼び出し中は `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 58 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | このリージョン内の位置。 |
+
+結果: `u32`. 実行時のブロック状態 ID。
+
+## block_set
+
+バニラの `setBlock` と同様に `flags` を使って位置のブロック状態を設定します。呼び出したステップの終わりに、呼び出しが成功した場合だけ反映されます。エラー、障害、時間切れでは何も設定しません。同じステップでは呼び出し順に書き込むため、呼び出し元も後続のハンドラーも変更を読み出せません。他ワールドやリージョン外は `out_of_region`、ワールドの上下範囲外や不正な状態、未知のフラグは `bad_argument`、完全にロードされていないチャンクは `not_found`。サービスを含む一度の呼び出しで 32,768 ブロックを超えると `budget_exceeded`、`mob_ai`、`combat`、`block_rules`、権限プロバイダーの呼び出し中は `wrong_phase` です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 59 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | このリージョン内の位置。 |
+| `state` | `u32` | 実行時のブロック状態 ID。 |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | 適用方法。 |
+
+成功時は 0 を返します。
+
+## blocks_read
+
+ボックス内の全ブロック状態を一度に読みます。各ブロックの読み取りは `block_get` と同じです。上限は 4,096 ブロックで、例えば 16 × 16 × 16 の立方体です。超過または辺の端点が逆順なら `bad_argument`。他ワールドまたはボックスがリージョン外のチャンクにかかるなら `out_of_region`、完全にロードされていないチャンクがあれば何も読まずに `not_found`、権限プロバイダーの呼び出し中は `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 60 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | このリージョン内のボックス。 |
+
+結果: `bytes`. ブロックごとにリトルエンディアンの `u32` 状態が一つ。順序は Y、Z、X。
+
+## blocks_write
+
+一度の呼び出しでボックス内の全ブロック状態を Y、Z、X の順に設定します。各設定は `block_set` と同じです。`blocks_read` と同じく上限は 4,096 ブロックです。超過、辺が逆順、状態データが 1 ブロックにつき 4 バイトでない場合は `bad_argument`。`block_set` が拒否するブロックがあれば、ボックス全体を拒否して何も設定しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 61 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_blocks_write(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t flags);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | このリージョン内のボックス。 |
+| `states` | `bytes` | ブロックごとにリトルエンディアンの `u32` 状態が一つ。順序は Y、Z、X。 |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | 適用方法。 |
+
+成功時は 0 を返します。
+
+## block_entity_nbt_read
+
+ブロックエンティティの NBT。`/data get block` の表示と同じです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 62 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | このリージョン内の位置。 |
+
+結果: `bytes`. NBT コンパウンド。
+
+## block_entity_nbt_merge
+
+`/data merge block` と同様にブロックエンティティに NBT をマージし、クライアントに同期します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 63 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_entity_nbt_merge(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | このリージョン内の位置。 |
+| `nbt` | `bytes` | マージする NBT コンパウンド。 |
+
+成功時は 0 を返します。
+
+## chunk_section_read
+
+チャンクのセクション全体のブロック状態とバイオーム。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 64 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_chunk_section_read(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `chunk_x` | `i32` | このリージョン内のチャンク X 座標。 |
+| `section_y` | `i32` | セクションの Y インデックス。 |
+| `chunk_z` | `i32` | このリージョン内のチャンク Z 座標。 |
+
+結果: [`layout:ChunkSection`](types.md#chunksection). セクション。
+
+## chunk_section_write
+
+チャンクのセクション全体のブロック状態とバイオームを置き換え、光を再計算してクライアントに再送します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 65 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_chunk_section_write(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, const uint8_t* section_ptr, size_t section_len, uint32_t flags);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `chunk_x` | `i32` | このリージョン内のチャンク X 座標。 |
+| `section_y` | `i32` | セクションの Y インデックス。 |
+| `chunk_z` | `i32` | このリージョン内のチャンク Z 座標。 |
+| `section` | [`layout:ChunkSection`](types.md#chunksection) | 新しい内容。 |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | 適用方法。 |
+
+成功時は 0 を返します。
+
+## chunk_at
+
+チャンク座標からチャンクを取得します。チャンクデータやチャンクタスクで使います。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 66 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `chunk_x` | `i32` | このリージョン内のチャンク X 座標。 |
+| `chunk_z` | `i32` | このリージョン内のチャンク Z 座標。 |
+
+結果: [`handle:chunk`](README.md#handles). チャンク。
+
+## chunk_nbt_read
+
+Anvil が保存する形式のチャンク NBT を一時バッファーで返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 67 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | このリージョン内のチャンク。 |
+
+結果: [`handle:scratch`](README.md#handles). NBT コンパウンドを保持するバッファー。
+
+## container_set_loot_table
+
+このリージョンに読み込まれたコンテナブロックに、未抽選の戦利品テーブルとシードを設定します。呼び出しに成功すると、ブロックの書き込み順にブロックエンティティのデータを更新し、保存済みのアイテムを置き換えます。戦利品は初回アクセス時に通常どおり抽選されます。同じ呼び出し内で先に `block_set` でコンテナを設置することもできます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 165 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | このリージョンが属するワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 戦利品を生成できるコンテナブロックの座標。 |
+| `table` | `str` | 戦利品テーブルのリソース ID。名前空間を省略すると `minecraft` になります。 |
+| `seed` | `i64` | シード。0 の場合は通常の乱数源を使います。 |
+
+成功時は 0 を返します。

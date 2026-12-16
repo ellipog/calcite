@@ -24,6 +24,7 @@ module server.sending
 
 import plugin.block_views.{BlockView}
 import protocol.codec.{Encoder, frame_body_into, preframe_plain_into}
+import protocol.compression.{decompress}
 import protocol.frame.{MAX_FRAME}
 import protocol.play.{BlockEntityInfo, ClientboundLevelChunkWithLight, LightData}
 import protocol.state.{State}
@@ -111,6 +112,8 @@ enum Step {
     Raw(List<u8>)
     /// Pre-framed plain wire frames accumulated in `raw_buf`, preserving frame boundaries for `DATA_SPLIT`.
     Preframed(List<u8>)
+    /// Pre-framed wire bytes shared across multiple viewers without per-viewer copies.
+    SharedPreframed(Shared<List<u8>>)
     /// Compression from here on, with this threshold, or none if it's negative.
     Compress(i32)
     /// Encryption from here on, with this secret.
@@ -394,6 +397,31 @@ impl Outbox {
             self.raw_buf.push(DATA)
             self.raw_gated = true
         }
+    }
+
+    /// Appends already-framed wire bytes (plain or pre-compressed) directly when this outbox is
+    /// unencrypted, not ending, and matches `threshold`, sharing large frames without copying.
+    pub fn push_shared_preframed(mut self, framed: own Shared<List<u8>>, threshold: i32) -> bool {
+        let norm = if threshold < 0 { -1 } else { threshold }
+        if self.ending or self.ended or self.effective_encrypted or self.effective_threshold != norm {
+            return false
+        }
+        let n = framed.value.len()
+        if n < 256usize {
+            self.ensure_raw_header()
+            if n > 0usize {
+                let cur = self.raw_buf.len()
+                self.raw_buf.reserve(cur + n)
+                unsafe {
+                    _ = memcpy(self.raw_buf.as_mut_ptr().add(cur), framed.value.as_ptr(), n)
+                    self.raw_buf.set_len(cur + n)
+                }
+            }
+            return true
+        }
+        self.bytes += n
+        self.push_step(Step.SharedPreframed(framed))
+        return true
     }
 
     /// Appends already-framed wire bytes (plain or pre-compressed) directly when this outbox is
@@ -845,6 +873,19 @@ fn encode_body_step(encoder: mut Encoder, body: List<u8>, gated: bool, w: mut En
     }
 }
 
+fn encode_cached_body(encoder: mut Encoder, body: List<u8>, threshold: i32, gated: bool, w: mut Enveloped, ws: mut WorkerScratch, problems: mut List<String>) {
+    if threshold == encoder.compression() {
+        encode_body_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut problems)
+    } else if threshold < 0 {
+        encode_packet_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut problems)
+    } else {
+        match decompress(body.copy(), threshold) {
+            ok(packet) => encode_packet_step(mut encoder, packet, gated, mut w, mut ws.enc_buf, mut ws.scratch, mut problems),
+            err(e) => problems.push(e.message),
+        }
+    }
+}
+
 fn next_wire_frame(bytes: List<u8>, pos: usize) -> usize? {
     var i = pos
     var len: usize = 0
@@ -921,6 +962,10 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                 flush_encrypted(mut encoder, mut w, mut ws.enc_buf)
                 write_preframed_into(bytes, gated, mut w)
             },
+            Step.SharedPreframed(bytes) => {
+                flush_encrypted(mut encoder, mut w, mut ws.enc_buf)
+                write_preframed_into(bytes.value, gated, mut w)
+            },
             Step.Compress(threshold) => {
                 if gated {
                     flush_encrypted(mut encoder, mut w, mut ws.enc_buf)
@@ -950,19 +995,10 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                 }
             },
             Step.Body(body, threshold) => {
-                // Every connection compresses from the server's threshold, so this is a mistake.
-                if threshold != encoder.compression() {
-                    problems.push("A packet compressed from {threshold} bytes can't go where they're compressed from {encoder.compression()}")
-                } else {
-                    encode_body_step(mut encoder, body, gated, mut w, mut ws.enc_buf, mut problems)
-                }
+                encode_cached_body(mut encoder, body, threshold, gated, mut w, mut ws, mut problems)
             },
             Step.SharedBody(body, threshold) => {
-                if threshold != encoder.compression() {
-                    problems.push("A packet compressed from {threshold} bytes can't go where they're compressed from {encoder.compression()}")
-                } else {
-                    encode_body_step(mut encoder, body.value, gated, mut w, mut ws.enc_buf, mut problems)
-                }
+                encode_cached_body(mut encoder, body.value, threshold, gated, mut w, mut ws, mut problems)
             },
             Step.Chunk(pending) => {
                 let PendingChunk { pos, chunk, light, block_entities } = pending
@@ -1205,6 +1241,17 @@ impl Sending {
                                 },
                                 Step.Raw(raw) => self.inline_buf.extend(raw),
                                 Step.Preframed(raw) => self.inline_buf.extend(raw),
+                                Step.SharedPreframed(raw) => {
+                                    if not out.gated {
+                                        if self.inline_buf.len() > hdr_len {
+                                            link.write(conn, self.inline_buf)
+                                            self.inline_buf.clear()
+                                        }
+                                        link.write(conn, raw.value)
+                                    } else {
+                                        self.inline_buf.extend(raw.value)
+                                    }
+                                },
                                 other => {
                                     q.push_first(other)
                                     fast_ok = false
@@ -1448,4 +1495,29 @@ fn has_marker(body: List<u8>) -> bool {
         }
     }
     return false
+}
+
+@test
+fn cached_bodies_use_the_stream_compression() {
+    var first = List<u8>()
+    for _ in 0..100 { first.push(7u8) }
+    var second = List<u8>()
+    for _ in 0..512 { second.push(48u8) }
+    for (source, carried) in [(256, 64), (64, 256), (256, -1), (-1, 64), (256, 256)] {
+        var from = Encoder.new()
+        from.start_compression(source)
+        var to = Encoder.new()
+        to.start_compression(carried)
+        var steps = Deque<Step>()
+        steps.push_last(Step.Body(from.body(first.copy())!, source))
+        steps.push_last(Step.SharedBody(Shared(from.body(second.copy())!), source))
+        var expected = to.encode(first.copy())!
+        expected.extend(to.encode(second.copy())!)
+        var problems = List<String>()
+        var compressed = List<Compressed>()
+        var ws = WorkerScratch()
+        let wire = encode(mut to, mut steps, first.len() + second.len(), false, mut problems, mut compressed, false, mut ws)
+        assert(problems.is_empty(), "{source} to {carried}: {problems.join(", ")}")
+        assert(wire == expected)
+    }
 }

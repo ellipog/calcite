@@ -27,9 +27,14 @@
 ///   It's refused with `bad_feedback` (400) when the store can't keep it.
 /// - `POST /api/v1/admin/ids/<id>/force-handover`: `{"to": ACCOUNT, "reason": "account_lost" |
 ///   "account_compromised" | "bad_faith"}`.
-/// - `PUT /api/v1/admin/featured`: `{"shelves": [SHELF, ...]}`, as `plugin.directory_featured`
-///   reads it, refused with `bad_shelves` (400) and what's wrong. `GET /api/v1/featured` gives
-///   the shelves set last, or none.
+/// - `POST /api/v1/admin/revoke/<sha256>`: no body, or `{"reason"}`, kept with the revoke. The
+///   release is withdrawn and its bytes are kept.
+/// - `POST /api/v1/admin/takedown/<sha256>`: `{"reason"}`. The release is withdrawn as a revoke
+///   withdraws it, or stays withdrawn when it was revoked, its bytes are removed, and the same
+///   bytes are never kept again (CAL-2284).
+/// - `PUT /api/v1/admin/featured`: `{"shelves": [SHELF, ...], "event": EVENT}`, `event` left out
+///   or null for none, as `plugin.directory_featured` reads it, refused with `bad_shelves` (400)
+///   and what's wrong. `GET /api/v1/featured` gives `{"shelves", "event"}` as set last.
 /// - `POST /api/v1/admin/webhooks`: `{"name", "url", "events": [TYPE, ...]}`, which answers 201
 ///   with `{"hook": HOOK, "secret"}`, the only time the secret is given, or is refused with
 ///   `bad_webhook` (400) and what's wrong. `POST .../webhooks/<id>/rotate` gives a new secret as
@@ -41,8 +46,8 @@
 /// bytes. A write that changes something answers `{"changed": true}`, and one that changes
 /// nothing as the directory is now is refused with `unchanged` (409). Publishing a release that is
 /// published answers as the first publish did: it's how a publish that stopped halfway is
-/// finished. A publish or revoke whose new index couldn't be signed, or that comes while an
-/// earlier change waits for one, answers `{"changed": true, "served": false}`: the change is
+/// finished. A publish, revoke or takedown whose new index couldn't be signed, or that comes
+/// while an earlier change waits for one, answers `{"changed": true, "served": false}`: the change is
 /// made, and the index served may not show it until a signing works, which the service tries
 /// every ten seconds meanwhile. An upload answers `{"upload": REVIEW}`, with 202 while it waits
 /// for review, and
@@ -78,11 +83,16 @@
 /// "width", "height"}`, its address on the media host. `DETAILS` is `REVIEW` with what an admin
 /// reviews it by: `{..., "size", "route", "ci", "entry", "notes", "publisher": ACCOUNT,
 /// "staged_at", "decided_by", "decided_at", "feedback", "official", "published_at",
-/// "revoked_at"}`, and `UPLOAD` is `REVIEW` with `{..., "feedback", "size", "route", "entry",
-/// "staged_at", "decided_at", "published_at", "revoked_at"}`, `DETAILS` without what only admins
-/// read. `route` is `manual`, `byo_ci` or `verified_ci`, `ci` the CI run it came
-/// from or null, `entry` the inspection's unsigned entry, `notes` the inspection's notes, and the
-/// rest null until they apply.
+/// "revoked_at", "revoked_by", "revoked_reason", "taken_down", "release_notes", "tag"}`, and
+/// `UPLOAD` is `REVIEW` with `{..., "feedback", "size", "route", "entry", "staged_at",
+/// "decided_at", "published_at", "revoked_at", "revoked_reason", "taken_down", "release_notes",
+/// "tag"}`, `DETAILS` without what only admins read.
+/// `route` is `manual`, `byo_ci` or `verified_ci`, `ci` the CI run it came from or null, `entry`
+/// the inspection's unsigned entry, `notes` the inspection's notes, `revoked_by` the admin who
+/// revoked it or took it down, `revoked_reason` their reason, `taken_down` whether it was taken
+/// down, `release_notes` and `tag` the release notes and Git tag its publisher sent with it, and
+/// the rest null until they apply. For admins, `publisher`, `decided_by` and `revoked_by` each add
+/// the `login` that account last signed in with, when the directory has one.
 ///
 /// Images (CAL-1954) need the settings' `[media]`, and are refused with `media_off` (404)
 /// without it. Each is sent as its file's bytes, at most 2 MiB for an icon and 8 MiB for a
@@ -127,9 +137,28 @@
 /// - `GET /api/v1/profile`, and `PUT` with the same: `{"profile": PROFILE}`, empty text before
 ///   one is set. A `PUT` is refused with `bad_request` (400) when a member isn't as `profile_in`
 ///   takes it.
+/// - `GET /api/v1/publishers/<provider>/<account>`, with no session: `{"publisher": ACCOUNT,
+///   "login", "profile": PROFILE}`, the publisher's public page (CAL-1930), or `not_found` (404)
+///   unless they own a plugin ID with a published release not revoked, so a profile is public
+///   only once its publisher has a listing. `login` is the one they last signed in with, or null.
 ///
 /// `PROJECT` is the draft's fields with its `id`, its `revision`, and `updated`, when it last
 /// changed. `PROFILE` is `{"name", "bio", "website", "discord", "x"}`, each text.
+///
+/// The store's pages count each listing's page views and saves (CAL-2310), by plugin ID and
+/// Unix day only: nothing about the reader, their session, address or referrer is kept. A count
+/// needs a same-site request and answers `{"counted": true}`, or `not_found` (404) when none of
+/// the ID's releases is listed, `bad_request` (400), or `cross_site` (403). A day's count stops
+/// at `DAY_COUNT_MAX`.
+///
+/// - `POST /api/v1/listings/<id>/view`: `{"source"}`, where the reader opened it from: `search`,
+///   `browse`, `featured` or `direct`.
+/// - `POST /api/v1/listings/<id>/save`.
+/// - `GET /api/v1/activity?days=<n>`: `{"activity": [DAY, ...]}`, for the signed-in publisher,
+///   each plugin ID they own on each of the last `n` Unix days that had any, by ID and then day,
+///   `n` from 1 to `ACTIVITY_DAYS_MAX`, and that when not given. `DAY` is `{"id", "day",
+///   "views": {"search", "browse", "featured", "direct"}, "saves", "downloads"}`, `day` being the
+///   Unix day.
 ///
 /// `GET /api/v1/ids/<id>/handovers` gives `{"id", "handovers": [{"record", "key_list"}, ...]}`:
 /// each signed hand-over record of the ID by sequence, with the key list that named the key it's
@@ -144,7 +173,7 @@ import directory.media.{MediaKind}
 import plugin.directory_handover.{ForcedReason, Owner, forced_reason}
 import plugin.directory_review.{Decision, Review}
 import directory.webhooks.{EventKind}
-import plugin.directory_store.{HandoverRecord, Listed, MediaRow, ReviewDetails, route_name}
+import plugin.directory_store.{ACTIVITY_DAYS, DayCounts, HandoverRecord, Listed, MediaRow, ReviewDetails, Source, route_name, source_named}
 import plugin.directory_listing.{characters, link_problem, long_text, text_problem}
 import plugin.escape.{hidden}
 import plugin.manifest.{id_problem}
@@ -160,7 +189,8 @@ pub const DOCUMENT_MAX_AGE: i64 = 60
 pub const BODY_MAX: usize = 16384
 /// The most bytes a decision with feedback, or the featured shelves, may have.
 pub const LONG_BODY_MAX: usize = 65536
-/// The most bytes the reason for an image's rejection or takedown may have.
+/// The most bytes the reason for an image's rejection or takedown, or a release's revoke or
+/// takedown, may have.
 pub const REASON_MAX: usize = 1000
 /// The header that carries a session's form token.
 pub const FORM_TOKEN_HEADER: str = "X-Form-Token"
@@ -178,6 +208,11 @@ pub enum Route {
     /// `GET /api/v1/listings`, `GET /api/v1/listings/<id>`.
     Listings
     Listing(String)
+    /// `POST /api/v1/listings/<id>/view` and `POST /api/v1/listings/<id>/save` (CAL-2310).
+    CountView(String)
+    CountSave(String)
+    // A publisher's page, by provider and account.
+    Publisher(String, String)
     /// `GET /api/v1/session`: who is signed in, and the form token.
     Session
     CreatorKeys
@@ -188,11 +223,14 @@ pub enum Route {
     SignIn
     Callback
     SignOut
-    /// `POST /api/v1/uploads`, the body being the bundle; `GET /api/v1/uploads/<sha256>`, and
+    /// `POST /api/v1/uploads?notes=<text>&tag=<tag>`, the body being the bundle and both
+    /// optional, as `valid_said` checks them; `GET /api/v1/uploads/<sha256>`, and
     /// `GET /api/v1/uploads`, the signed-in publisher's.
     Upload
     UploadState(String)
     Uploads
+    /// `GET /api/v1/activity`, the signed-in publisher's (CAL-2310).
+    Activity
     /// `GET /api/v1/projects`, `PUT` and `DELETE /api/v1/projects/<id>`; `GET` and `PUT
     /// /api/v1/profile` (CAL-2248).
     Projects
@@ -209,11 +247,13 @@ pub enum Route {
     /// `GET /api/v1/ids/<id>/handovers`, which needs no account.
     Handovers(String)
     /// `GET /api/v1/admin/pending`, `POST /api/v1/admin/reviews/<sha256>`,
-    /// `.../publish/<sha256>`, `.../revoke/<sha256>`, `.../ids/<id>/force-handover`.
+    /// `.../publish/<sha256>`, `.../revoke/<sha256>`, `.../takedown/<sha256>`,
+    /// `.../ids/<id>/force-handover`.
     Pending
     Decide(String)
     Publish(String)
     Revoke(String)
+    TakeDown(String)
     ForceHandover(String)
     /// `GET /api/v1/featured`; `GET /api/v1/admin/decisions`, `PUT /api/v1/admin/featured`.
     Featured
@@ -263,6 +303,7 @@ impl Route {
             Route.Decide(_) => true,
             Route.Publish(_) => true,
             Route.Revoke(_) => true,
+            Route.TakeDown(_) => true,
             Route.ForceHandover(_) => true,
             Route.SetFeatured => true,
             Route.AddWebhook => true,
@@ -301,6 +342,7 @@ impl Route {
             Route.Decide(_) => true,
             Route.Publish(_) => true,
             Route.Revoke(_) => true,
+            Route.TakeDown(_) => true,
             Route.ForceHandover(_) => true,
             Route.Decisions => true,
             Route.SetFeatured => true,
@@ -370,6 +412,7 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
         return match p0.copy() {
             "listings" => some((Route.Listings, "GET")),
             "featured" => some((Route.Featured, "GET")),
+            "activity" => some((Route.Activity, "GET")),
             "session" => some((Route.Session, "GET")),
             "creator-keys" => some((if method == "POST" { Route.IssueCreatorKey } else { Route.CreatorKeys }, "GET, POST")),
             "sign-in" => some((Route.SignIn, "GET")),
@@ -386,6 +429,17 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
     }
     if n == 2 and p0 == "listings" and id_problem(p1.copy()) == none {
         return some((Route.Listing(p1), "GET"))
+    }
+    if n == 3 and p0 == "listings" and id_problem(p1.copy()) == none {
+        return match parts[2].copy() {
+            "view" => some((Route.CountView(p1), "POST")),
+            "save" => some((Route.CountSave(p1), "POST")),
+            _ => none,
+        }
+    }
+    if n == 3 and p0 == "publishers" {
+        let owner = Owner { provider: p1.copy(), account: parts[2].copy() }
+        return if owner.problem() == none { some((Route.Publisher(owner.provider, owner.account), "GET")) } else { none }
     }
     if n == 2 and p0 == "uploads" and canonical_digest(p1.copy()) {
         return some((Route.UploadState(p1), "GET"))
@@ -442,6 +496,7 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
             "reviews" => some((Route.Decide(digest), "POST")),
             "publish" => some((Route.Publish(digest), "POST")),
             "revoke" => some((Route.Revoke(digest), "POST")),
+            "takedown" => some((Route.TakeDown(digest), "POST")),
             "media" => some((Route.DecideMedia(digest), "POST")),
             _ => none,
         }
@@ -828,6 +883,60 @@ fn media_after(key: String) -> bool {
     return canonical_digest(key[..slash].copy()) and id_problem(key[slash + 1..].copy()) == none
 }
 
+/// The most days `GET /api/v1/activity` gives, all the catalog keeps: two of the performance
+/// page's longest period, to compare it with the one before.
+pub const ACTIVITY_DAYS_MAX: i64 = ACTIVITY_DAYS
+
+/// The days of activity `query` asks for, `?days=<n>`, or `ACTIVITY_DAYS_MAX` when it doesn't
+/// say. None when it asks for anything else.
+pub fn activity_days(query: String) -> i64? {
+    var days = ACTIVITY_DAYS_MAX
+    var seen = false
+    for (k, v) in form_decode(query) {
+        if k != "days" or seen {
+            return none
+        }
+        seen = true
+        let n = i64.parse(v.copy()) else return none
+        if n < 1 or n > ACTIVITY_DAYS_MAX {
+            return none
+        }
+        days = n
+    }
+    return some(days)
+}
+
+/// Where a counted view came from, as `POST /api/v1/listings/<id>/view` sends it: `{"source"}`
+/// and nothing else. None for any other body.
+pub fn view_source(doc: Json) -> Source? {
+    let Json.Object(members) = doc else return none
+    if members.len() != 1 {
+        return none
+    }
+    let Json.Str(name) = doc.get(String("source")) ?? Json.Null else return none
+    return source_named(name)
+}
+
+/// `GET /api/v1/activity`'s list, each day as its `DAY`.
+pub fn activity_json(days: List<DayCounts>) -> Json {
+    var out: List<Json> = []
+    for d in days {
+        var views = LinkedMap<String, Json>()
+        views.insert(String("search"), Json.Int(d.search))
+        views.insert(String("browse"), Json.Int(d.browse))
+        views.insert(String("featured"), Json.Int(d.featured))
+        views.insert(String("direct"), Json.Int(d.direct))
+        var m = LinkedMap<String, Json>()
+        m.insert(String("id"), Json.Str(d.id.copy()))
+        m.insert(String("day"), Json.Int(d.day))
+        m.insert(String("views"), Json.Object(views))
+        m.insert(String("saves"), Json.Int(d.saves))
+        m.insert(String("downloads"), Json.Int(d.downloads))
+        out.push(Json.Object(m))
+    }
+    return Json.Array(out)
+}
+
 /// `{"<name>": value}`.
 pub fn wrapped(name: str, value: own Json) -> Json {
     var m = LinkedMap<String, Json>()
@@ -874,7 +983,19 @@ pub fn mine_json(d: ReviewDetails) -> Json {
     out.insert(String("decided_at"), if let t = d.decided_at { Json.Int(t) } else { Json.Null })
     out.insert(String("published_at"), if let t = d.published_at { Json.Int(t) } else { Json.Null })
     out.insert(String("revoked_at"), if let t = d.revoked_at { Json.Int(t) } else { Json.Null })
+    out.insert(String("revoked_reason"), if let r = d.revoked_reason { Json.Str(r.copy()) } else { Json.Null })
+    out.insert(String("taken_down"), Json.Bool(d.taken_down))
+    said(mut out, d.submission.copy())
     return Json.Object(out)
+}
+
+// `release_notes` and `tag`, from what the publisher sent with an upload, each null without.
+fn said(out: mut LinkedMap<String, Json>, submission: own Json?) {
+    let sent = submission ?? Json.Null
+    for (key, name) in [("release_notes", "notes"), ("tag", "tag")] {
+        let text = (sent.get(String(name)) ?? Json.Null).as_str() ?? String()
+        out.insert(String(key), if text.is_empty() { Json.Null } else { Json.Str(text) })
+    }
 }
 
 /// A review as `DETAILS`.
@@ -898,6 +1019,23 @@ pub fn details_json(d: ReviewDetails) -> Json {
     out.insert(String("official"), Json.Bool(d.official))
     out.insert(String("published_at"), if let t = d.published_at { Json.Int(t) } else { Json.Null })
     out.insert(String("revoked_at"), if let t = d.revoked_at { Json.Int(t) } else { Json.Null })
+    out.insert(String("revoked_by"), if let o = d.revoked_by { account_json(o.copy()) } else { Json.Null })
+    out.insert(String("revoked_reason"), if let r = d.revoked_reason { Json.Str(r.copy()) } else { Json.Null })
+    out.insert(String("taken_down"), Json.Bool(d.taken_down))
+    said(mut out, d.submission.copy())
+    return Json.Object(out)
+}
+
+/// `DETAILS` with `login` added to its `key` account, when there's one.
+pub fn named(details: own Json, key: own String, login: own String?) -> Json {
+    let Json.Object(m) = details else return details
+    var out = m.copy()
+    let l = login else return Json.Object(out)
+    let found = m.find(key.copy()) else return Json.Object(out)
+    let Json.Object(who) = found else return Json.Object(out)
+    var by = who.copy()
+    by.insert(String("login"), Json.Str(l))
+    out.insert(key, Json.Object(by))
     return Json.Object(out)
 }
 

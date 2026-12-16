@@ -8,7 +8,9 @@ import java.uuid.{Uuid}
 import protocol.common.{ClientboundTransfer, ModEntry, ModListPayload, ModProperty, TransferProperty}
 import protocol.handshake.{ClientIntent, ClientIntention, ConnectionDetails, HandshakeIn}
 import protocol.login.{ClientboundApplyOptions, ClientboundCookieRequest, ClientboundKey, ClientboundLoginFinished, ClientboundSetupCompression, FLAG_COMPRESSION, FLAG_ENCRYPTION, LoginIn, ServerboundCookieResponse}
-import protocol.play.{BlastParticle, ClientboundAddEntityMotion, ClientboundEntityPositionSync, ClientboundExplode, ON_GROUND, Particle, PlayIn, Point, ServerboundDebugSubscriptionRequest, ServerboundEditBook, ServerboundMovePlayerPos, ServerboundRecipeBookChangeSettings, ServerboundSeenAdvancements, ServerboundSetCommandBlock, ServerboundSetStructureBlock, SoundHolder}
+import nbt.tag.{Tag}
+import protocol.play.{BlastParticle, ClientboundAddEntityMotion, ClientboundEntityPositionSync, ClientboundExplode, ClientboundSetObjective, NumberFormat, ObjectiveBody, ON_GROUND, Particle, PlayIn, Point, ServerboundDebugSubscriptionRequest, ServerboundEditBook, ServerboundInteract, ServerboundMovePlayerPos, ServerboundRecipeBookChangeSettings, ServerboundSeenAdvancements, ServerboundSetCommandBlock, ServerboundSetStructureBlock, ServerboundTestInstanceBlockAction, SoundHolder}
+import world.item_tracker.{lp_vec3_bytes}
 import world.pos.{BlockPos}
 import protocol.state.{State}
 import protocol.status.{ServerboundPingRequest, ServerboundStatusRequest, ClientboundStatusResponse, ClientboundPongResponse, StatusIn}
@@ -105,6 +107,39 @@ fn seen_tab(p: ServerboundSeenAdvancements) -> String {
         ok(none) => String("closed"),
         err(e) => e,
     }
+}
+
+fn interact_parts(rest: own List<u8>) -> ((f64, f64, f64), bool) ! String {
+    return try ServerboundInteract { entity_id: 1, hand: 0, rest: rest }.parts()
+}
+
+// What `ServerboundInteract.parts` gives: `read`, or why it doesn't read.
+fn interact_result(rest: own List<u8>) -> String {
+    return match interact_parts(rest) {
+        ok(_) => String("read"),
+        err(e) => e,
+    }
+}
+
+// The interact packet's `LpVec3` and whether the player sneaks, read strictly as vanilla's
+// codec reads them.
+fn interactions() {
+    let (zero, sneak) = interact_parts(unhex("0000"))!
+    assert(zero == (0.0, 0.0, 0.0) and not sneak, "zero interact")
+    let (still_zero, sneaking) = interact_parts(unhex("0001"))!
+    assert(still_zero == (0.0, 0.0, 0.0) and sneaking, "sneaking interact")
+    var vec = lp_vec3_bytes(5.0, 0.0, 0.0)
+    vec.push(1u8)
+    let (five, sneaking_five) = interact_parts(vec)!
+    assert(five == (5.0, 0.0, 0.0) and sneaking_five, "scaled interact")
+    let no_first = "Failed to decode packet 'serverbound/minecraft:interact': not enough bytes: 1 wanted, 0 left"
+    check(interact_result(unhex("")), no_first)
+    check(interact_result(unhex("00")), no_first)
+    check(interact_result(unhex("01")), no_first)
+    check(interact_result(unhex("010203")), "Failed to decode packet 'serverbound/minecraft:interact': not enough bytes: 4 wanted, 1 left")
+    check(interact_result(unhex("04000000000080")), no_first)
+    check(interact_result(unhex("040000000000808080808080")), "Failed to decode packet 'serverbound/minecraft:interact': VarInt too big")
+    check(interact_result(unhex("000000")), "Packet play/serverbound/minecraft:interact (ServerboundInteractPacket) was larger than I expected, found 1 bytes extra whilst reading packet serverbound/minecraft:interact")
 }
 
 // Serverbound play packets whose enums `FriendlyByteBuf.readEnum` reads, which an ordinal past
@@ -298,6 +333,19 @@ pub fn main() {
     }
     check(read_play_bytes(asked.into_bytes()), "Failed to decode packet 'serverbound/minecraft:debug_subscription_request': 33 elements exceeded max size of: 32")
 
+    // A test instance block's test is an identifier, `ResourceKey.streamCodec` (CAL-376): one
+    // that isn't fails the packet as a field's identifier does, so it can't name a structure
+    // outside the world's generated folder.
+    check(test_instance_action("rig:pass"), "read")
+    check(test_instance_action("../escaped:proof"), "Failed to decode packet 'serverbound/minecraft:test_instance_block_action': Non [a-z0-9_.-] character in namespace of identifier: ../escaped:proof")
+
+    // A text component's NBT is read with the 2 MiB quota. A small packet can name a list of
+    // 20,000 empty siblings, which would build over 3 MiB of tags with no quota.
+    let big = test_instance_big_error(20000)
+    if not big.contains("NbtAccounterException: Tried to read NBT tag that was too big") {
+        panic("oversized component: {big}")
+    }
+
     // `IdentifierException`'s message, through `escapeJava` (CAL-1181), the text before it as
     // given.
     check(read_login("040361c3a900"), "Failed to decode packet 'serverbound/minecraft:cookie_response': Non [a-z0-9/._-] character in path of location: minecraft:a\\u00E9")
@@ -310,7 +358,38 @@ pub fn main() {
         err(e) => check(e, "Not a valid resource location: minecraft:é Non [a-z0-9/._-] character in path of location: minecraft:\\u00E9"),
     }
     enums()
+    interactions()
+    objective_body()
     println("ok")
+}
+
+// A `set_objective` carries its body only for methods 0 (add) and 2 (change); a method 1
+// (remove) or 3 (unknown) has none, as `ClientboundSetObjectivePacket` reads and writes it.
+fn objective_body() {
+    var w = Writer.new()
+    w.string(String("a"), 32767)
+    w.i8(3)
+    let fields = w.into_bytes()
+    var r = Reader.new(fields.copy())
+    let p = match ClientboundSetObjective.read(mut r) {
+        ok(p) => p,
+        err(e) => panic("method 3: {e.message}"),
+    }
+    check("{p.name} {p.body.method} {p.body.hearts} {p.body.format == none}", "a 3 false true")
+    check(p.body.display_name.to_snbt(), "\"\"")
+    var full = Writer.new()
+    full.varint(ClientboundSetObjective.id(State.Play))
+    full.raw(fields.copy())
+    check(packet_bytes(p, State.Play), hex(full.into_bytes()))
+    // Method 2 still reads and writes its body.
+    let body = ObjectiveBody { method: 2, display_name: Tag.Str(String("hi")), hearts: true, format: some(NumberFormat { kind: 0 }) }
+    var cw = Writer.new()
+    cw.string(String("a"), 32767)
+    body.write(mut cw)
+    var cr = Reader.new(cw.into_bytes())
+    let cp = ClientboundSetObjective.read(mut cr)!
+    check("{cp.body.method} {cp.body.hearts} {cp.body.format != none}", "2 true true")
+    check(cp.body.display_name.to_snbt(), "\"hi\"")
 }
 
 // A play packet read from its bytes as they are.
@@ -327,6 +406,62 @@ fn parse_error(text: str) -> String {
         ok(_) => String("parsed"),
         err(e) => e,
     }
+}
+
+// Reading a test instance block's save action whose test is `test`.
+fn test_instance_action(test: str) -> String {
+    var w = Writer.new()
+    w.varint(ServerboundTestInstanceBlockAction.id(State.Play))
+    w.i64(BlockPos { x: 0, y: -60, z: 2 }.pack())
+    w.varint(4)
+    w.bool(true)
+    w.varint(i32.wrap(test.len()))
+    w.raw(test.to_bytes())
+    w.varint(1)
+    w.varint(1)
+    w.varint(1)
+    w.varint(0)
+    w.bool(false)
+    w.varint(0)
+    w.bool(false)
+    return read_play_bytes(w.into_bytes())
+}
+
+// A test instance block save action whose error message is a text component with `count` empty
+// siblings, valid NBT that takes 10 bytes on the wire and 156 bytes of NBT quota each.
+fn test_instance_big_error(count: usize) -> String {
+    var w = Writer.new()
+    w.varint(ServerboundTestInstanceBlockAction.id(State.Play))
+    w.i64(BlockPos { x: 0, y: -60, z: 2 }.pack())
+    w.varint(4)
+    w.bool(true)
+    w.string(String("rig:pass"), 32767)
+    w.varint(1)
+    w.varint(1)
+    w.varint(1)
+    w.varint(0)
+    w.bool(false)
+    w.varint(0)
+    w.bool(true)
+    w.u8(10u8)
+    w.u8(8u8)
+    w.u16(4u16)
+    w.raw("text".to_bytes())
+    w.u16(0u16)
+    w.u8(9u8)
+    w.u16(5u16)
+    w.raw("extra".to_bytes())
+    w.u8(10u8)
+    w.i32(i32.wrap(count))
+    for _ in 0..count {
+        w.u8(8u8)
+        w.u16(4u16)
+        w.raw("text".to_bytes())
+        w.u16(0u16)
+        w.u8(0u8)
+    }
+    w.u8(0u8)
+    return read_play_bytes(w.into_bytes())
 }
 
 // What reading an `edit_book` of one page of `n` `a`s gives.
