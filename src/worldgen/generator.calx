@@ -315,6 +315,15 @@ pub interface TerrainProvider {
     fn capacity(self) -> bool
     fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> TerrainResult
     fn claims_starts(self) -> bool { return false }
+    fn claims_biomes(self) -> bool { return false }
+    fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk) -> TerrainResult {
+        _ = x
+        _ = z
+        _ = states
+        _ = source
+        _ = chunk
+        return TerrainResult.Vanilla
+    }
     fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>) -> StartOutput? {
         _ = x
         _ = z
@@ -349,6 +358,12 @@ unsafe impl Send for TerrainHook {}
 
 impl TerrainHook {
     pub fn claims_starts(self) -> bool { return self.provider.claims_starts() }
+
+    pub fn claims_biomes(self) -> bool { return self.provider.claims_biomes() }
+
+    pub fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk) -> TerrainResult {
+        return self.provider.replace_biomes(x, z, states, source, mut chunk)
+    }
 
     pub fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>) -> StartOutput? {
         return self.provider.replace_starts(x, z, states, chunk, vanilla)
@@ -1533,6 +1548,11 @@ impl Worker {
                     },
                 }
                 if let result = hook.value.replace_starts(x, z, table, chunk, vanilla) {
+                    if let reason = result.rejected {
+                        problems.push(invalid_provider_starts(result.id, x, z, reason))
+                        hook.value.record_starts(x, z, result)
+                        return List<Start>()
+                    }
                     let known = self.placer.structures.value.structure_ids.copy()
                     let starts = match decode_starts(result.bytes, ChunkPos { x: x, z: z }, known, mut self) {
                         ok(starts) => {
@@ -1585,7 +1605,7 @@ impl Worker {
         }
         if not any_blend and BLOCK_SHIFT == 2 {
             match self.w.biomes.block_4x4(self.w.functions.program, bx, bz, self.w.level_min, self.w.level_height, mut lists) {
-                ok(true) => return Made.Biomes(bx, bz, lists, problems),
+                ok(true) => return self.finish_biomes(bx, bz, lists, problems),
                 ok(false) => lists.clear(),
                 err(_) => lists.clear(),
             }
@@ -1610,6 +1630,37 @@ impl Worker {
                     },
                 }
                 lists.push(b)
+            }
+        }
+        return self.finish_biomes(bx, bz, lists, problems)
+    }
+
+    fn finish_biomes(self, bx: i32, bz: i32, lists: own List<List<i32>>, problems: own List<Entry>) -> Made {
+        if let hook = self.setup.value.terrain_hook {
+            if hook.value.claims_biomes() {
+                let table = self.setup.value.table.copy()
+                let min_y = self.w.level_min
+                let count = self.w.level_height >> 4
+                let plain = self.terrain.plains.max(0)
+                let defaults: List<i32> = [plain; usize.wrap(count) * 64]
+                let source = quart_chunk(table, min_y, count, defaults)
+                var biomes = lists
+                for i in 0..biomes.len() {
+                    let x = (bx << BLOCK_SHIFT) + (i32.wrap(i) & ((1 << BLOCK_SHIFT) - 1))
+                    let z = (bz << BLOCK_SHIFT) + (i32.wrap(i) >> BLOCK_SHIFT)
+                    var chunk = quart_chunk(table, min_y, count, biomes[i])
+                    if let TerrainResult.Replaced(_) = hook.value.replace_biomes(x, z, table, source, mut chunk) {
+                        for qx in 0..4 {
+                            for qy in 0..(count * 4) {
+                                for qz in 0..4 {
+                                    let i_quart = usize.wrap((qy >> 2) * 64 + qx * 16 + (qy & 3) * 4 + qz)
+                                    biomes[i][i_quart] = i32.wrap(chunk.noise_biome(qx, (min_y >> 2) + qy, qz))
+                                }
+                            }
+                        }
+                    }
+                }
+                return Made.Biomes(bx, bz, biomes, problems)
             }
         }
         return Made.Biomes(bx, bz, lists, problems)
@@ -2530,6 +2581,17 @@ pub fn decorated_parts(format: ChunkFormat, table: BlockStates, p: own Parked) -
 /// with its biomes, `biomes`, as `BiomeSource.chunk` gives them, no heightmaps, and its starts and
 /// references, `structures`.
 pub fn biomes_data(format: ChunkFormat, table: BlockStates, x: i32, z: i32, min_section: i32, count: i32, biomes: List<i32>, structures: Tag) -> ChunkData {
+    var rest = ChunkRest.empty(usize.wrap(count))
+    rest.structures = structures.copy()
+    var data = ChunkData.generated(format, ChunkPos { x: x, z: z }, quart_chunk(table, min_section * 16, count, biomes), rest)
+    data.status = format.noise_biomes_status()
+    for i in 0..data.heightmaps.len() {
+        data.heightmaps[i] = none
+    }
+    return data
+}
+
+fn quart_chunk(table: BlockStates, min_y: i32, count: i32, biomes: List<i32>) -> Chunk {
     var sections = List<Section>()
     let nb_strategy = table.noise_biome_strategy()
     let bcount = table.biome_count()
@@ -2541,14 +2603,7 @@ pub fn biomes_data(format: ChunkFormat, table: BlockStates, x: i32, z: i32, min_
         sec.set_noise_biomes(some(nb))
         sections.push(sec)
     }
-    var rest = ChunkRest.empty(usize.wrap(count))
-    rest.structures = structures.copy()
-    var data = ChunkData.generated(format, ChunkPos { x: x, z: z }, Chunk.of(min_section * 16, sections), rest)
-    data.status = format.noise_biomes_status()
-    for i in 0..data.heightmaps.len() {
-        data.heightmaps[i] = none
-    }
-    return data
+    return Chunk.of(min_y, sections)
 }
 
 // Expands a section's 4 × 4 × 4 quart biome array (indexed `qx * 16 + qy * 4 + qz`) into a

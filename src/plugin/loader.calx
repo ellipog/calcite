@@ -73,7 +73,7 @@ import plugin.source_compiler.{Request, calx_version, compile}
 import nbt.tag.{Accounter, Tag, read_any}
 import plugin.wasm.{EXPORT_ON_CALL, WasmCompiler, WasmConfig, WasmError, WasmInstance, WasmLimits, WasmModule, WasmPlugin, WasmRuntime, WasmStores}
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
-import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_TERRAIN}
+import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_TERRAIN}
 import plugin.worldgen.{Generation}
 import plugin.worldgen_selection.{Claim, Claimant, Selection, StageClaim, WORLDGEN_LOCATE, WORLDGEN_TARGETS}
 import plugin.block_rules.{RULE_OPS, RULE_RUNS}
@@ -471,10 +471,11 @@ struct TerrainChoice {
 struct TerrainChain {
     choices: List<TerrainChoice>
     starts: List<TerrainChoice>
+    biomes: List<TerrainChoice>
     scratch: TerrainScratch
 }
 
-struct StartsChain {
+struct StageChain {
     choices: List<TerrainChoice>
     index: usize
     scratch: TerrainScratch
@@ -483,26 +484,36 @@ struct StartsChain {
     states: BlockStates
     chunk: Chunk
     vanilla: List<u8>
+    base: Chunk? = none
+    downstream: Shared<Receiver<Chunk>>
 }
 
-impl WorldgenContinuation for StartsChain {
+impl WorldgenContinuation for StageChain {
     fn call(self, input: List<u8>, vanilla: bool, out: mut List<u8>) -> i32 {
         _ = input
         if not vanilla {
             if let answer = self.run() {
-                let (status, result) = answer
+                let (status, result, chunk) = answer
                 if status < 0 { return status }
                 out = result.bytes.copy()
+                if self.base != none {
+                    var back = self.downstream.value.sender()
+                    back.send(chunk)
+                }
                 return STATUS_OK
             }
+        }
+        if let base = self.base {
+            var back = self.downstream.value.sender()
+            back.send(base.copy())
         }
         out = self.vanilla.copy()
         return STATUS_OK
     }
 }
 
-impl StartsChain {
-    fn run(self) -> (i32, StartOutput)? {
+impl StageChain {
+    fn run(self) -> (i32, StartOutput, Chunk)? {
         for i in self.index..self.choices.len() {
             let choice = self.choices[i].copy()
             if choice.pool.account.disabled() { continue }
@@ -516,8 +527,10 @@ impl StartsChain {
             let native = choice.slot.value.native()
             var next = self.copy()
             next.index = i + 1
+            let downstream = Shared(Receiver<Chunk>())
+            next.downstream = downstream.copy()
             let continuation = WorldgenCall.new(choice.slot.value.claim, next)
-            let result = match isolate(|| choice.slot.value.run_stage(self.scratch, self.x, self.z, self.states, self.chunk, some(continuation.copy()))) {
+            let result = match isolate(|| choice.slot.value.run_stage(self.scratch, self.x, self.z, self.states, self.chunk, some(continuation.copy()), some(downstream.copy()))) {
                 ok(generated) => generated,
                 err(p) => {
                     if native { self.scratch.release() }
@@ -532,8 +545,8 @@ impl StartsChain {
             }
             if native { self.scratch.release() }
             back.send(true)
-            let (status, _, output) = result!
-            return some((status, StartOutput { id: choice.slot.value.id.copy(), bytes: output.copy() }))
+            let (status, generated, output) = result!
+            return some((status, StartOutput { id: choice.slot.value.id.copy(), bytes: output.copy() }, generated.copy()))
         }
         return none
     }
@@ -541,13 +554,18 @@ impl StartsChain {
 
 impl TerrainProvider for TerrainChain {
     fn capacity(self) -> bool {
-        return TerrainScratch.capacity() or not (self.active() or self.claims_starts())
+        return TerrainScratch.capacity() or not (self.active() or self.claims_starts() or self.claims_biomes())
     }
 
     fn queue(self, joining: bool) {
         for choice in self.choices { choice.pool.account.queue(choice.slot.value.info.world, joining) }
         for choice in self.starts {
             if not self.choices.any(|terrain| terrain.slot.value.plugin == choice.slot.value.plugin) {
+                choice.pool.account.queue(choice.slot.value.info.world, joining)
+            }
+        }
+        for choice in self.biomes {
+            if not self.choices.any(|c| c.slot.value.plugin == choice.slot.value.plugin) and not self.starts.any(|c| c.slot.value.plugin == choice.slot.value.plugin) {
                 choice.pool.account.queue(choice.slot.value.info.world, joining)
             }
         }
@@ -560,6 +578,11 @@ impl TerrainProvider for TerrainChain {
                 choice.pool.account.batch(opening)
             }
         }
+        for choice in self.biomes {
+            if not self.choices.any(|c| c.slot.value.plugin == choice.slot.value.plugin) and not self.starts.any(|c| c.slot.value.plugin == choice.slot.value.plugin) {
+                choice.pool.account.batch(opening)
+            }
+        }
     }
 
     fn draining(self) -> bool {
@@ -567,6 +590,9 @@ impl TerrainProvider for TerrainChain {
             if choice.pool.account.draining(choice.slot.value.info.world) { return true }
         }
         for choice in self.starts {
+            if choice.pool.account.draining(choice.slot.value.info.world) { return true }
+        }
+        for choice in self.biomes {
             if choice.pool.account.draining(choice.slot.value.info.world) { return true }
         }
         return false
@@ -587,13 +613,24 @@ impl TerrainProvider for TerrainChain {
     }
 
     fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>) -> StartOutput? {
-        let chain = StartsChain { choices: self.starts.copy(), index: 0, scratch: self.scratch.copy(), x: x, z: z, states: states.copy(), chunk: chunk.copy(), vanilla: vanilla.copy() }
-        let (status, result) = chain.run() else return none
+        let chain = StageChain { choices: self.starts.copy(), index: 0, scratch: self.scratch.copy(), x: x, z: z, states: states.copy(), chunk: chunk.copy(), vanilla: vanilla.copy(), downstream: Shared(Receiver<Chunk>()) }
+        let (status, result, _) = chain.run() else return none
         if status >= 0 and result.bytes == vanilla { return none }
         if status < 0 {
-            return some(StartOutput { id: result.id.copy(), bytes: [] })
+            return some(StartOutput { id: result.id.copy(), bytes: [], rejected: some("provider returned status {status}") })
         }
         return some(result)
+    }
+
+    fn claims_biomes(self) -> bool {
+        return self.biomes.any(|choice| not choice.pool.account.disabled())
+    }
+
+    fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk) -> TerrainResult {
+        let chain = StageChain { choices: self.biomes.copy(), index: 0, scratch: self.scratch.copy(), x: x, z: z, states: states.copy(), chunk: source.copy(), vanilla: [], base: some(chunk.copy()), downstream: Shared(Receiver<Chunk>()) }
+        let (status, result, generated) = chain.run() else return TerrainResult.Vanilla
+        chunk = if status < 0 { source.copy() } else { generated.copy() }
+        return TerrainResult.Replaced(result.id.copy())
     }
 
     fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> TerrainResult {
@@ -610,7 +647,7 @@ impl TerrainProvider for TerrainChain {
             // permit before propagating one to the generator's normal retry.
             // Only a native stage took a scratch heap to give back.
             let native = choice.slot.value.native()
-            let result = match isolate(|| choice.slot.value.run_stage(self.scratch, x, z, states, chunk, none)) {
+            let result = match isolate(|| choice.slot.value.run_stage(self.scratch, x, z, states, chunk, none, none)) {
                 ok(generated) => generated,
                 err(p) => {
                     if native { self.scratch.release() }
@@ -969,6 +1006,7 @@ pub struct TerrainWorker {
     guard: Guard
     host: HostBox
     table: List<u64>
+    downstream: Shared<Receiver<Chunk>>? = none
 }
 
 // What a stage failed with when its WASM store couldn't be made for want of a heap slot, which
@@ -992,7 +1030,7 @@ impl TerrainSlot {
         }
     }
 
-    fn run_stage(self, scratch: TerrainScratch, x: i32, z: i32, states: BlockStates, chunk: Chunk, continuation: WorldgenCall?) -> (i32, Chunk, List<u8>)? {
+    fn run_stage(self, scratch: TerrainScratch, x: i32, z: i32, states: BlockStates, chunk: Chunk, continuation: WorldgenCall?, downstream: Shared<Receiver<Chunk>>?) -> (i32, Chunk, List<u8>)? {
         // A WASM stage runs in its store's own memory, with no scratch heap.
         let acquired = if self.native() { scratch.acquire(self) } else { Guard.new(self.id.copy(), self.budgets, self.limit, self.seconds, native: false) }
         let guard = acquired else return none
@@ -1001,6 +1039,7 @@ impl TerrainSlot {
         if self.terrain_inputs { worker.guard.input_time(0) }
         var candidate = chunk.copy()
         worker.bindings.worldgen = continuation.copy()
+        worker.downstream = downstream.copy()
         let (out, logs) = match worker.run(x, z, states, mut candidate, true) {
             ok(result) => result,
             err(code) => {
@@ -1117,7 +1156,18 @@ impl TerrainWorker {
         if out.fault == none and out.code() >= 0 {
             if self.stopped() { fail STATUS_STALE_HANDLE }
             if info.stage != WORLDGEN_STAGE_STRUCTURE_STARTS {
-                gen.value.commit(out.effects.sections, mut chunk)
+                if let downstream = self.downstream {
+                    var rx = downstream.value.share()
+                    if let next = rx.next() {
+                        chunk = next.copy()
+                        let continued = try Generation.bind(info, self.bindings.worlds, self.bindings.custom.value, states, chunk)
+                        continued.commit(out.effects.sections, mut chunk)
+                    } else {
+                        gen.value.commit(out.effects.sections, mut chunk)
+                    }
+                } else {
+                    gen.value.commit(out.effects.sections, mut chunk)
+                }
             }
         }
         return (out, logs)
@@ -3232,10 +3282,11 @@ impl PluginHost {
     /// the winner is disabled. World indices and dimension type IDs are distinct.
     pub fn terrain_hook(mut self, world: usize, worlds: usize, type_id: i32, seed: i64, min_y: i32, height: i32) -> Shared<TerrainHook>? {
         let choices = self.terrain_choices(world, worlds, type_id, seed, min_y, height)
-        let starts = self.starts_choices(world, worlds, type_id, seed, min_y, height)
-        if choices.is_empty() and starts.is_empty() { return none }
+        let starts = self.stage_choices(WORLDGEN_STAGE_STRUCTURE_STARTS, world, worlds, type_id, seed, min_y, height)
+        let biomes = self.stage_choices(WORLDGEN_STAGE_BIOMES, world, worlds, type_id, seed, min_y, height)
+        if choices.is_empty() and starts.is_empty() and biomes.is_empty() { return none }
         if self.terrain_scratch == none { self.terrain_scratch = some(TerrainScratch.new()) }
-        return some(TerrainHook.new(TerrainChain { choices: choices, starts: starts, scratch: self.terrain_scratch!.copy() }))
+        return some(TerrainHook.new(TerrainChain { choices: choices, starts: starts, biomes: biomes, scratch: self.terrain_scratch!.copy() }))
     }
 
     /// Replaying, the IDs of the providers `terrain_hook` selects for the dimension, in order,
@@ -3243,7 +3294,8 @@ impl PluginHost {
     /// they made from the log (CAL-1689).
     pub fn replay_terrain(mut self, world: usize, worlds: usize, type_id: i32, seed: i64, min_y: i32, height: i32) -> List<String>? {
         var choices = self.terrain_choices(world, worlds, type_id, seed, min_y, height)
-        choices.extend(self.starts_choices(world, worlds, type_id, seed, min_y, height))
+        choices.extend(self.stage_choices(WORLDGEN_STAGE_STRUCTURE_STARTS, world, worlds, type_id, seed, min_y, height))
+        choices.extend(self.stage_choices(WORLDGEN_STAGE_BIOMES, world, worlds, type_id, seed, min_y, height))
         if choices.is_empty() { return none }
         var ids = List<String>()
         for choice in choices {
@@ -3253,12 +3305,12 @@ impl PluginHost {
         return some(ids)
     }
 
-    fn starts_choices(mut self, world: usize, worlds: usize, type_id: i32, seed: i64, min_y: i32, height: i32) -> List<TerrainChoice> {
-        if not self.has_explicit_stage(WORLDGEN_STAGE_STRUCTURE_STARTS) or world >= worlds or world >= self.dimensions.len() or type_id < 0 or self.unload_prepared { return [] }
+    fn stage_choices(mut self, stage: u32, world: usize, worlds: usize, type_id: i32, seed: i64, min_y: i32, height: i32) -> List<TerrainChoice> {
+        if not self.has_explicit_stage(stage) or world >= worlds or world >= self.dimensions.len() or type_id < 0 or self.unload_prepared { return [] }
         let info = StageInfo {
             world: AbiHandle.make(HANDLE_WORLD, u32.wrap(world), 1).raw,
             dimension: entry_handle(REGISTRY_DIMENSION_TYPE, u32.wrap(type_id)).raw,
-            min_y: min_y, height: height, stage: WORLDGEN_STAGE_STRUCTURE_STARTS,
+            min_y: min_y, height: height, stage: stage,
         }
         let handle = self.dimensions[world].0
         let key = self.dimensions[world].1.copy()

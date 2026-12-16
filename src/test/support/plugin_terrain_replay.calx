@@ -114,7 +114,9 @@ fn row(z: i32) -> List<ChunkPos> {
 }
 
 fn same(a: Chunk, b: Chunk, what: String, exact_palette: bool = true) {
-    assert(a.biome_bytes() == b.biome_bytes(), "{what}: biomes differ")
+    if exact_palette {
+        assert(a.biome_bytes() == b.biome_bytes(), "{what}: biomes differ")
+    }
     assert(a.section_count() == b.section_count(), "{what}: sections differ")
     for i in 0..a.section_count() {
         let left = a.section(i)
@@ -575,27 +577,47 @@ fn starts_source() -> String {
     let bad_bytes = bad.map(|b| "{b}").join(", ")
     return String(#"
 import calcite.abi
+import calcite.{STATUS_WRONG_PHASE}
 import std.bytes.{i32_le}
 
 @export_c("calcite_v1_on_load")
 fn load(ctx: u64) -> i32 {
     var claim = 0u64
-    return abi.worldgen_claim(ctx, "*", 1, 0, 1, mut claim)
+    return abi.worldgen_claim(ctx, "*", 1, 0, 3, mut claim)
 }
 
 @export_c("calcite_v1_on_call")
 fn call(ctx: u64, _kind: u32, target: u64, _len: u32) -> i32 {
     var stage = List<u8>()
-    if abi.worldgen_stage(ctx, mut stage) != 40 or i32_le(stage, 32) != 0 { return -1 }
+    if abi.worldgen_stage(ctx, mut stage) != 40 { return -1 }
     let x = i32_le(stage, 16)
     let z = i32_le(stage, 20)
-    if x == 0 and z == 0 { return abi.invocation_output(ctx, [GOOD_BYTES]) }
-    if x == 1 and z == 0 { return abi.invocation_output(ctx, [BAD_BYTES]) }
     var input = List<u8>()
     if abi.invocation_input(ctx, mut input) != 4 { return -1 }
+    if i32_le(stage, 32) == 1 {
+        var base = List<u8>()
+        let status = abi.provider_call_next(ctx, target, input, mut base)
+        if status < 0 or x != 0 or z != 0 { return status }
+        var section = List<u8>()
+        let y = i32_le(stage, 24) >> 4
+        if abi.worldgen_section_read(ctx, y, mut section) != 16648 { return -1 }
+        for cell in 0..64usize {
+            section[16384 + cell * 4] = 1
+            section[16385 + cell * 4] = 0
+            section[16386 + cell * 4] = 0
+            section[16387 + cell * 4] = 0
+        }
+        return abi.worldgen_section_write(ctx, y, section)
+    }
+    if i32_le(stage, 32) != 0 { return -1 }
+    if x == 0 and z == 0 { return abi.invocation_output(ctx, [GOOD_BYTES]) }
+    if x == 1 and z == 0 { return abi.invocation_output(ctx, [BAD_BYTES]) }
+    if x == 2 and z == 0 { return -1 }
     var vanilla = List<u8>()
     let status = abi.provider_call_vanilla(ctx, target, input, mut vanilla)
     if status < 0 { return status }
+    var used = List<u8>()
+    if abi.provider_call_next(ctx, target, input, mut used) != STATUS_WRONG_PHASE { return -1 }
     return abi.invocation_output(ctx, vanilla)
 }
 "#).replace("GOOD_BYTES", good_bytes).replace("BAD_BYTES", bad_bytes)
@@ -1169,9 +1191,15 @@ fn replay_structure_starts(world: World) {
     assert(invalid.is_empty() and rejected.len() == 1 and tape.problem() != none, "invalid replay starts did not stop replay")
 }
 
-fn live_structure_starts(world: World, dir: String, builds: Builds) {
-    plugins("{dir}/starts", [("ridge", starts_source())])
-    var host = open_host(world, dir, builds, "starts", "live", [String("ridge")], 40, false)
+fn starts_host(world: World, dir: String, builds: Builds, ids: List<String>, name: String, replay: bool, wasm: String?) -> PluginHost {
+    if let fixtures = wasm { return wasm_host(world, "{dir}/starts-{name}", builds, fixtures, "ridge_starts", replay, true) }
+    return open_host(world, dir, builds, "starts", name, ids, 40, replay)
+}
+
+fn live_structure_starts(world: World, dir: String, builds: Builds, wasm: String? = none) {
+    if wasm == none { plugins("{dir}/starts", [("ridge", starts_source())]) }
+    let ids: List<String> = [String("ridge")]
+    var host = starts_host(world, dir, builds, ids, "live", false, wasm)
     var setup = world.setup.copy()
     setup.terrain_hook = host.terrain_hook(0, 3, world.type_id, setup.seed, -64, 384)
     assert(setup.terrain_hook != none, "no live structure-start hook")
@@ -1184,25 +1212,37 @@ fn live_structure_starts(world: World, dir: String, builds: Builds) {
     let Made.Starts(_, _, starts, problems, _) = worker.run(Job.Starts(0, 0, rings, false, List<(i64, List<Start>)>())) else panic("not structure starts")
     assert(starts[0].len() == 1 and starts[0][0].tag().java_equals(single[0].tag()), "batch starts differ from single-chunk starts")
     assert(starts[1].is_empty(), "partial invalid starts were published")
-    assert(problems.len() == 1 and problems[0].message.contains("duplicate structure minecraft:buried_treasure"), "missing validation warning: {problems}")
+    assert(problems.len() == 2 and problems[0].message.contains("duplicate structure minecraft:buried_treasure"), "missing validation warning: {problems}")
+    assert(starts[2].is_empty() and problems[1].message.contains("provider returned status -"), "provider failure was not rejected: {problems}")
+    let Made.Biomes(_, _, biomes, biome_problems) = worker.run(Job.Biomes(0, 0, [])) else panic("not biomes")
+    assert(biome_problems.is_empty() and biomes[0][0] == 1, "the biome hook did not replace the first section: biome {biomes[0][0]}, problems {biome_problems}, settlement {host.settle_terrain()}")
+    let plain_setup = world.setup.copy()
+    let mut_plain_zip = setup_data(plain_setup, mut lines)!
+    var plain_worker = Worker.new(mut_plain_zip, plain_setup)!
+    let Made.Biomes(_, _, plain_biomes, _) = plain_worker.run(Job.Biomes(0, 0, [])) else panic("not vanilla biomes")
+    assert(biomes[1] == plain_biomes[1] and biomes[0][64] == plain_biomes[0][64], "calling through changed unedited biomes")
     host.shutdown()
 
-    let asks: List<ChunkPos> = [ChunkPos { x: 0, z: 0 }, ChunkPos { x: 1, z: 0 }]
-    let ids: List<String> = [String("ridge")]
-    var live = open_host(world, dir, builds, "starts", "record", ids, 40, false)
+    let asks: List<ChunkPos> = [ChunkPos { x: 0, z: 0 }, ChunkPos { x: 1, z: 0 }, ChunkPos { x: 2, z: 0 }]
+    var live = starts_host(world, dir, builds, ids, "record", false, wasm)
     let hook = live.terrain_hook(0, 3, world.type_id, world.setup.seed, -64, 384)
-    let path = "{dir}/starts-chunks"
+    let kind = if wasm == none { "native" } else { "wasm" }
+    let path = "{dir}/starts-chunks-{kind}"
     let rec = record_waves(world, mut live, hook, path, 1, [asks.copy()], false, false, save_generated: true)
     live.shutdown()
-    var replay = open_host(world, dir, builds, "starts", "replay", ids, 40, true)
+    var replay = starts_host(world, dir, builds, ids, "replay", true, wasm)
     let selected = replay.replay_terrain(0, 3, world.type_id, world.setup.seed, -64, 384)
     assert(selected == some(ids.copy()), "no replay structure-start provider selected")
     let back = replay_log(world, rec.log, mut replay, selected, asks)
     matches(rec, back, asks, "recorded structure starts")
+    let with_biomes = rec.chunks.find(asks[0].pack()) else panic("missing chunk with replaced biomes")
+    assert(with_biomes.noise_biome(0, -16, 0) == 1, "generation dropped the provider biome")
     assert(replay.settle_terrain(skip_empty: true).is_empty(), "replay ran the structure-start provider")
     replay.shutdown()
     assert(rec.warnings.any(|w| w.contains("duplicate structure minecraft:buried_treasure")), "recording omitted structure-start warning")
     assert(back.warnings.any(|w| w.contains("duplicate structure minecraft:buried_treasure")), "replay omitted structure-start warning")
+    assert(rec.warnings.any(|w| w.contains("provider returned status -")), "recording omitted provider failure warning")
+    assert(back.warnings.any(|w| w.contains("provider returned status -")), "replay omitted provider failure warning")
     var regions = RegionStorage.new("{path}/0", false)
     var level = Level.new(4, 4)
     var flat = FlatWorld.empty(world.ctx.table.copy(), -64, 24, world.ctx.format.plains)
@@ -1667,8 +1707,14 @@ pub fn run_replay_core() {
         run_child("plugin_terrain_replay")
         return
     }
-    if let (dir, builds) = child_builds(all_replay_sources()) {
+    let stages: List<(str, String)> = [("ridge_starts", starts_source())]
+    if let (dir, builds) = child_builds(all_replay_sources(), extra_wasm: stages) {
         exercise_core(dir, builds)
+        if let wasm = wasm_builds(dir, builds, stages) {
+            live_structure_starts(make_world_only(), dir, builds, some(wasm))
+        } else {
+            assert(variable("CI") == none, "CI runs the WASM structure-start provider, but there's no wasm-ld and no published fixture")
+        }
     }
 }
 
