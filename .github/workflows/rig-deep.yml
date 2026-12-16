@@ -1,13 +1,6 @@
 # Post-gate deep CI checks for Calcite (`Debug` and `Stack depth`, CAL-1721):
-# - Runs after `rig.yml` finishes on every `push` to `main` and `26.*` (via `workflow_run`) so
-#   slow non-gating jobs never compete with `Rig gate` for free runners and a failure here never
-#   causes `rig.yml` to conclude failure or freeze PR scoping.
-# - Enforces a shared repository-wide concurrency group (`rig-deep-post-gate`) while running
-#   `Debug` (4 shards) and `Stack depth` (3 shards) in parallel (up to 7 runners total, within
-#   GitHub's 20-runner public limit) before `finalize`.
-# - Self-drains via `tools/ci_plan.calx --next-deep-rig-run` (FIFO oldest-first) so intermediate
-#   commits canceled as pending by GitHub concurrency are never dropped, while legacy inline-deep
-#   branches (such as `26.3`) and docs-only `mode=skip` pushes are skipped cleanly.
+# - Runs Debug and Stack depth for the exact successful split Rig push on `main` or `26.*`.
+#   Independent runs queue for available runners, without replacing another pending run.
 # - Reports `debug` and `stack-depth` outcomes on `main` through `tools/ci_red_main.calx`, then
 #   dispatches `nightly.yml` with the exact target branch once both families pass.
 # - Runs on pull requests only when files that directly affect Debug, Stack depth, the test
@@ -16,7 +9,7 @@
 name: rig-deep
 run-name: >-
   ${{
-    (github.event_name == 'workflow_dispatch' && inputs.rig_run_id != '' && format('rig-deep queue rig:{0}', inputs.rig_run_id)) ||
+    (github.event_name == 'workflow_dispatch' && inputs.rig_run_id != '' && format('rig-deep rig:{0}', inputs.rig_run_id)) ||
     (github.event_name == 'workflow_run' && format('rig-deep {0} ({1}) rig:{2}', github.event.workflow_run.head_sha, github.event.workflow_run.head_branch, github.event.workflow_run.id)) ||
     format('rig-deep ({0})', github.ref_name)
   }}
@@ -53,7 +46,7 @@ on:
         type: string
         default: ""
       rig_run_id:
-        description: Internal FIFO queue-drain hint from a completed rig-deep run
+        description: Exact successful split push Rig run to test (overrides ref and Calx inputs)
         type: string
         default: ""
 
@@ -61,7 +54,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('rig-deep-pr-{0}', github.ref) || 'rig-deep-post-gate' }}
+  group: ${{ github.event_name == 'pull_request' && format('rig-deep-pr-{0}', github.ref) || format('rig-deep-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -78,7 +71,7 @@ jobs:
       github.event_name != 'workflow_run' ||
       (github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_repository.full_name == github.repository &&
-       github.event.workflow_run.conclusion != 'cancelled' &&
+       github.event.workflow_run.conclusion == 'success' &&
        (github.event.workflow_run.head_branch == 'main' || startsWith(github.event.workflow_run.head_branch, '26.')))
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -113,7 +106,7 @@ jobs:
         if: github.event_name != 'pull_request'
         with:
           path: control
-          ref: ${{ github.event.repository.default_branch || 'main' }}
+          ref: ${{ github.workflow_sha }}
           fetch-depth: 1
 
       - name: Put LLVM and bootstrap Calx on PATH
@@ -161,7 +154,6 @@ jobs:
         id: select
         env:
           GH_TOKEN: ${{ github.token }}
-          CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
           EVENT: ${{ github.event_name }}
           INPUT_REF: ${{ inputs.ref || '' }}
           INPUT_RIG_RUN_ID: ${{ inputs.rig_run_id || '' }}
@@ -171,40 +163,35 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT" = "workflow_run" ] || { [ "$EVENT" = "workflow_dispatch" ] && [ -n "$INPUT_RIG_RUN_ID" ]; }; then
-            choice_file="$RUNNER_TEMP/next-deep.env"
-            rm -f "$choice_file"
-            hint_rig="${INPUT_RIG_RUN_ID:-$WR_RUN_ID}"
-            next_args=(tools/ci_plan.calx --next-deep-rig-run --repo "$GITHUB_REPOSITORY" --exclude-deep-run-id "$GITHUB_RUN_ID" --github-output "$choice_file")
-            if [[ "$hint_rig" =~ ^[0-9]+$ ]]; then
-              next_args+=(--run-id "$hint_rig")
-            fi
-            (cd control && calx "${next_args[@]}")
-            found=$(grep -E '^found=' "$choice_file" | head -1 | cut -d= -f2-)
-            watermark_ms=$(grep -E '^watermark_ms=' "$choice_file" | head -1 | cut -d= -f2-)
-            if [[ "$watermark_ms" =~ ^[0-9]+$ ]]; then
-              echo "queue-watermark-ms=$watermark_ms"
-            fi
-            if [ "$found" != "true" ]; then
-              echo "No pending split rig.yml push runs need deep checks (legacy inline or docs-only skip)."
-              {
-                echo "skip_all=true"
-                echo "checkout_ref="
-                echo "target_sha="
-                echo "target_branch="
-                echo "target_ref="
-                echo "trigger_rig_run="
-                echo "trigger_event=workflow_run"
-                echo "trigger_calx_sha="
-                echo "trigger_created_at="
-              } >> "$GITHUB_OUTPUT"
+            rig_run_id="${WR_RUN_ID:-$INPUT_RIG_RUN_ID}"
+            [[ "$rig_run_id" =~ ^[0-9]+$ ]]
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$rig_run_id")
+            target_sha=$(jq -er '.head_sha | select(test("^[0-9a-f]{40}$"))' <<< "$run")
+            target_branch=$(jq -er '.head_branch | select(. == "main" or startswith("26."))' <<< "$run")
+            jq -e --arg repo "$GITHUB_REPOSITORY" '
+              .path == ".github/workflows/rig.yml" and .event == "push" and
+              .head_repository.full_name == $repo and .conclusion == "success"
+            ' <<< "$run" >/dev/null
+            jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$rig_run_id/jobs?per_page=100")
+            if jq -e '.jobs | any((.name | startswith("Debug (")) or (.name | startswith("Stack depth (")))' <<< "$jobs" >/dev/null; then
+              echo "Rig run $rig_run_id already ran inline deep checks."
+              echo "skip_all=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            rig_run_id=$(grep -E '^rig_run_id=' "$choice_file" | head -1 | cut -d= -f2-)
-            target_sha=$(grep -E '^target_sha=' "$choice_file" | head -1 | cut -d= -f2-)
-            target_branch=$(grep -E '^target_branch=' "$choice_file" | head -1 | cut -d= -f2-)
-            target_ref=$(grep -E '^target_ref=' "$choice_file" | head -1 | cut -d= -f2-)
-            calx_sha=$(grep -E '^calx_sha=' "$choice_file" | head -1 | cut -d= -f2-)
-            created_at=$(grep -E '^created_at=' "$choice_file" | head -1 | cut -d= -f2-)
+            plan_job=$(jq -er '.jobs[] | select(.name == "Plan" and .conclusion == "success") | .id' <<< "$jobs")
+            [[ "$plan_job" =~ ^[0-9]+$ ]]
+            plan_log=$(curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$plan_job/logs" | tr -d '\r\0')
+            if grep -aEq '(^|Z[[:space:]]+)mode=skip$' <<< "$plan_log"; then
+              echo "Rig run $rig_run_id skipped the game checks."
+              echo "skip_all=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            calx_sha=$(sed -nE 's/^([0-9T:.\-]+Z[[:space:]]+)?calx-commit=([0-9a-f]{40})$/\2/p' <<< "$plan_log" | sort -u)
+            if ! [[ "$calx_sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Rig run $rig_run_id did not record one exact Calx commit."
+              exit 1
+            fi
+            target_ref="refs/heads/$target_branch"
             echo "trigger-rig-run=$rig_run_id"
             echo "target-branch=$target_branch"
             echo "target-sha=$target_sha"
@@ -218,7 +205,6 @@ jobs:
               echo "trigger_rig_run=$rig_run_id"
               echo "trigger_event=workflow_run"
               echo "trigger_calx_sha=$calx_sha"
-              echo "trigger_created_at=$created_at"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -232,7 +218,6 @@ jobs:
               echo "trigger_rig_run="
               echo "trigger_event=workflow_dispatch"
               echo "trigger_calx_sha="
-              echo "trigger_created_at="
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -249,7 +234,6 @@ jobs:
             echo "trigger_rig_run="
             echo "trigger_event=pull_request"
             echo "trigger_calx_sha="
-            echo "trigger_created_at="
           } >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
@@ -298,7 +282,6 @@ jobs:
           EVENT: ${{ github.event_name }}
           TRIGGER_EVENT: ${{ steps.select.outputs.trigger_event }}
           TRIGGER_CALX_SHA: ${{ steps.select.outputs.trigger_calx_sha || '' }}
-          TRIGGER_CREATED_AT: ${{ steps.select.outputs.trigger_created_at || '' }}
           INPUT_CALX_REF: ${{ inputs.calx_ref || '' }}
         run: |
           set -euo pipefail
@@ -312,12 +295,10 @@ jobs:
             min_file="$GITHUB_WORKSPACE/calcite/.github/calx-min-commit"
           fi
           args=(tools/ci_plan.calx --resolve-calx --releases-json "$RUNNER_TEMP/calx-releases.json" --min-commit-file "$min_file" --github-output "$choice_file")
-          if [ -n "$INPUT_CALX_REF" ]; then
-            args+=(--calx-ref "$INPUT_CALX_REF")
-          elif [ "$TRIGGER_EVENT" = "workflow_run" ] && [[ "$TRIGGER_CALX_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+          if [ "$TRIGGER_EVENT" = "workflow_run" ]; then
             args+=(--calx-ref "$TRIGGER_CALX_SHA")
-          elif [ "$TRIGGER_EVENT" = "workflow_run" ] && [ -n "$TRIGGER_CREATED_AT" ]; then
-            args+=(--as-of "$TRIGGER_CREATED_AT")
+          elif [ -n "$INPUT_CALX_REF" ]; then
+            args+=(--calx-ref "$INPUT_CALX_REF")
           fi
           (cd "$plan_dir" && calx "${args[@]}")
           sha=$(grep -E '^sha=' "$choice_file" | head -1 | cut -d= -f2-)
@@ -956,7 +937,7 @@ jobs:
           done <<< "$candidates"
 
   finalize:
-    name: Report deep status and drain queue
+    name: Report deep status and trigger nightly
     needs: [plan, debug, stack]
     if: always() && !cancelled() && github.event_name != 'pull_request' && (needs.plan.result != 'success' || needs.plan.outputs.run_ci == 'true')
     runs-on: ubuntu-latest
@@ -967,12 +948,6 @@ jobs:
       actions: write
       pull-requests: read
     steps:
-      - uses: actions/checkout@v4
-        with:
-          path: control
-          ref: ${{ github.event.repository.default_branch || 'main' }}
-          fetch-depth: 1
-
       - uses: actions/checkout@v4
         if: needs.plan.result == 'success' && needs.plan.outputs.run_ci == 'true' && needs.plan.outputs.target_branch == 'main'
         with:
@@ -1031,39 +1006,6 @@ jobs:
             --family stack-depth --outcome "$OUTCOME" \
             --repo "$GITHUB_REPOSITORY" --sha "$TARGET_SHA" \
             --run-id "$GITHUB_RUN_ID" --run-url "$RUN_URL"
-
-      - name: Drain next pending rig.yml push run
-        continue-on-error: true
-        working-directory: control
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CALX_CACHE: ${{ runner.temp }}/calx-plan-cache
-          PLAN_RESULT: ${{ needs.plan.result }}
-          DEBUG_RESULT: ${{ needs.debug.result }}
-          STACK_RESULT: ${{ needs.stack.result }}
-          CURRENT_RIG_RUN: ${{ needs.plan.outputs.trigger_rig_run || inputs.rig_run_id || github.event.workflow_run.id || '' }}
-        run: |
-          set -euo pipefail
-          next_file="$RUNNER_TEMP/next-deep.env"
-          rm -f "$next_file"
-          args=(tools/ci_plan.calx --next-deep-rig-run --repo "$GITHUB_REPOSITORY" --current-deep-run-id "$GITHUB_RUN_ID" --github-output "$next_file")
-          if [[ "$CURRENT_RIG_RUN" =~ ^[0-9]+$ ]]; then
-            args+=(--run-id "$CURRENT_RIG_RUN")
-          fi
-          if [ "$PLAN_RESULT" = "success" ] && { [ "$DEBUG_RESULT" = "success" ] || [ "$DEBUG_RESULT" = "failure" ] || [ "$STACK_RESULT" = "success" ] || [ "$STACK_RESULT" = "failure" ]; } && [[ "$CURRENT_RIG_RUN" =~ ^[0-9]+$ ]]; then
-            args+=(--exclude-run-id "$CURRENT_RIG_RUN")
-          fi
-          calx "${args[@]}"
-          found=$(grep -E '^found=' "$next_file" | head -1 | cut -d= -f2-)
-          next_id=$(grep -E '^rig_run_id=' "$next_file" | head -1 | cut -d= -f2-)
-          if [ "$found" = "true" ] && [[ "$next_id" =~ ^[0-9]+$ ]]; then
-            echo "Dispatching next queued rig-deep run for rig.yml run $next_id"
-            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/rig-deep.yml/dispatches" \
-              -f ref="main" \
-              -f "inputs[rig_run_id]=$next_id"
-          else
-            echo "No further pending rig.yml push runs in queue."
-          fi
 
       - name: Trigger nightly build for target branch
         if: >-
