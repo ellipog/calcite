@@ -204,7 +204,7 @@ Priorities: `early`, `normal`, `late`, `observe` (cannot mutate/cancel). Within 
      "minecraft:overworld" = "alpine"
      ```
 
-   - Full custom chunk generator per dimension OR wrap/replace individual stages (`biomes`, `terrain`, `surface`, `carvers`, `features`, `structures`, `initial_mobs`, `spawn_position`).
+   - Full custom chunk generator per dimension or wrap/replace individual chunk stages (`structure_starts`, `biomes`, `terrain`, `surface_and_carvers`, `features`, `initial_mobs`). Spawn position and structure lookup are replace-only.
    - Bulk chunk-section ABI: flat `u32` block-state and biome buffers, heightmaps, block-entity NBT lists, and entity spawn lists cross the ABI once per chunk stage.
    - Worker-thread-safe stateless plugin instances (native scratch heap or Wasmtime `Store` pool), deterministically seeded per `(world_seed, plugin_id, chunk_x, chunk_z, stage)`, supporting custom noise/density/biome sources, custom structures + `/locate`, and `/pregen`.
    - Runtime dynamic worlds: create/load/unload custom worlds and dimensions with custom generators and custom or ephemeral in-memory chunk storage backends.

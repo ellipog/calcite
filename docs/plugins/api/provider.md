@@ -211,7 +211,7 @@ Offers negotiated storage for a named target. The host refuses an empty target a
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 168 | 1.0 | global, load phase only | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 169 | 1.0 | global, load phase only | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_storage_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t format, uint64_t* out);

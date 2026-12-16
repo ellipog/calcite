@@ -19,7 +19,7 @@ Chunk generation for a dimension, whole or by stage, on chunk worker threads. A 
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `stage` | 0 | Runs one `WorldgenStage` for a chunk. | The op ID. Read the chunk with `worldgen_stage` and its sections with `worldgen_section_read`. | Nothing. Write sections, heightmaps, entities and block entities with the worldgen functions. |
+| `stage` | 0 | Runs one `WorldgenStage` for a chunk. | The op ID. Read the chunk with `worldgen_stage` and its sections with `worldgen_section_read`. | For `structure_starts`, return an NBT list of saved-format start compounds with `invocation_output`. Invalid starts reject the entire result. Other stages return nothing: write sections, heightmaps, entities and block entities with the worldgen functions. |
 | `spawn_position` | 1 | Picks the world's spawn position. | The op ID, then the world handle as a little-endian `u64`. | A `BlockPos`. |
 | `locate_structure` | 2 | Finds the nearest structure for `/locate`. | The op ID, then an NBT compound: `structure` and `from` as a block position. | A `BlockPos`, or nothing if there's none in range. |
 

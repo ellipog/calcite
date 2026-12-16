@@ -155,7 +155,7 @@ Reports whether the requested world is pending, published or failed. A pending o
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 169 | 1.0 | global | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 170 | 1.0 | global | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out);
