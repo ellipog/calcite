@@ -321,6 +321,8 @@ export const STORE_ZH: StoreDict = {
 			upstream: '原模组',
 			projectPage: '原项目页面',
 			permission: '许可证或授权',
+			commands: '命令',
+			trailer: '视频',
 			description: '描述',
 		},
 		problems: {
@@ -329,6 +331,7 @@ export const STORE_ZH: StoreDict = {
 			long: '{field}超过 {n} 个字符',
 			taken: '{field}已被你的另一个项目使用',
 			tags: '最多 {n} 个标签',
+			commands: '最多 {n} 条命令',
 		},
 		chooseCategory: '选择分类',
 		tagsPlaceholder: '最多 {n} 个，用逗号分隔',

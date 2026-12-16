@@ -326,6 +326,8 @@ export const STORE_ES: StoreDict = {
 			upstream: 'Mod original',
 			projectPage: 'Página del proyecto original',
 			permission: 'Licencia o permiso',
+			commands: 'Comandos',
+			trailer: 'Vídeo',
 			description: 'Descripción',
 		},
 		problems: {
@@ -334,6 +336,7 @@ export const STORE_ES: StoreDict = {
 			long: '{field} supera los {n} caracteres',
 			taken: '{field} ya es uno de tus proyectos',
 			tags: 'Como máximo {n} etiquetas',
+			commands: 'Como máximo {n} comandos',
 		},
 		chooseCategory: 'Elegir categoría',
 		tagsPlaceholder: 'Hasta {n}, separadas por comas',

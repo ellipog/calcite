@@ -321,6 +321,8 @@ export const STORE_JA: StoreDict = {
 			upstream: '元の Mod',
 			projectPage: '元のプロジェクトページ',
 			permission: 'ライセンスまたは許可',
+			commands: 'コマンド',
+			trailer: '動画',
 			description: '説明',
 		},
 		problems: {
@@ -329,6 +331,7 @@ export const STORE_JA: StoreDict = {
 			long: '{field}が {n} 文字を超えています',
 			taken: '{field}は別のプロジェクトで使われています',
 			tags: 'タグは {n} 個まで',
+			commands: 'コマンドは {n} 個まで',
 		},
 		chooseCategory: 'カテゴリを選択',
 		tagsPlaceholder: '{n} 個まで、カンマ区切り',
