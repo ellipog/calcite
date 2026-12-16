@@ -5124,6 +5124,8 @@ struct GenState {
     // The worker as it was first made, which each thread copies, and which `/reload` makes again
     // with the tags it bound, where none's been made again (CAL-880).
     made: Shared<Worker>? = none
+    saved_setup: GenSetup? = none
+    saved_templates: Sender<TemplateAsk>? = none
     collisions: CollisionStates? = none
     // The chunks asked for and not handed back, by `chunk_key`, and each finished, as it was
     // handed back, until it's written, to hand back again if it's asked for again. Those
@@ -5296,6 +5298,8 @@ impl Task for GenThread {
         s.live_terrain = setup.terrain_hook != none
         let saved_setup = setup
         let saved_templates: Sender<TemplateAsk>? = if let st = shared_templates { some(st.share()) } else { none }
+        s.saved_setup = some(saved_setup.copy())
+        s.saved_templates = if let st = saved_templates { some(st.share()) } else { none }
         var dispatch_out = dispatch_tx
         if let held = start_hold {
             var hold = held
@@ -5383,6 +5387,9 @@ impl Task for GenThread {
                     if can_release_gen(s) {
                         release_gen_state(mut s)
                         s.init_pending = true
+                        release_thread_mem()
+                    } else if can_release_made(s) {
+                        release_made(mut s)
                         release_thread_mem()
                     }
                 }
@@ -6022,6 +6029,9 @@ impl GenOut {
             // after the reload is handed out, as vanilla's chunks read the tags bound once
             // `/reload` is done.
             GenIn.Retag(registries, mob_facts) => {
+                if s.changes.value.base == none and s.made == none {
+                    ensure_made(mut s)
+                }
                 let from = s.changes.value.base.copy() ?? s.made.copy()
                 if let b = from {
                     match b.value.retagged(registries, mob_facts) {
@@ -7048,7 +7058,48 @@ fn init_gen_state(s: mut GenState, setup: own GenSetup, shared_templates: own Se
     }
 }
 
+fn ensure_made(s: mut GenState) {
+    if s.made != none {
+        return
+    }
+    let setup = s.saved_setup.copy() else return
+    match setup_shared_data(setup, mut s.lines) {
+        ok(zip) => {
+            match Worker.new_shared(zip, setup) {
+                ok(first) => {
+                    var made = first
+                    for e in made.take_compile_lines() {
+                        s.lines.push(e.copy().on(gen_thread()))
+                    }
+                    if s.to_templates == none {
+                        s.to_templates = some(match s.saved_templates {
+                            some(link) => made.use_templates(link.share()),
+                            none => made.serve_templates(),
+                        })
+                    } else if let link = s.to_templates {
+                        _ = made.use_templates(link.share())
+                    }
+                    s.made = some(Shared(made))
+                    let tasks = Receiver<GenGiven>()
+                    s.to_tasks = some(tasks.sender())
+                    s.task_rx = some(tasks)
+                    var shared_ls: LightStates? = none
+                    if let ctx = s.context {
+                        shared_ls = ctx.value.light.copy()
+                    }
+                    s.light_states = some(shared_ls ?? LightStates.with_table(s.block_table()))
+                },
+                err(_) => {},
+            }
+        },
+        err(_) => {},
+    }
+}
+
 fn ensure_gen_workers(s: mut GenState, want: usize) {
+    if s.made == none and s.sched != none {
+        ensure_made(mut s)
+    }
     let target = want.min(s.workers)
     if s.workers_spawned >= target {
         return
@@ -7098,6 +7149,37 @@ fn can_release_gen(s: GenState) -> bool {
         }
     }
     return s.made != none
+}
+
+fn can_release_made(s: GenState) -> bool {
+    if not can_settle(s) {
+        return false
+    }
+    if not s.want_queue.is_empty() or s.tasks_out != 0 {
+        return false
+    }
+    if s.changes.value.reloads != 0 or s.changes.value.retags != 0 or not s.changes.value.saved.is_empty() {
+        return false
+    }
+    if let g = s.sched {
+        if g.chunk_jobs_out() != 0 {
+            return false
+        }
+    }
+    return s.made != none
+}
+
+fn release_made(s: mut GenState) {
+    if let t = s.to_templates {
+        var to = t.share()
+        to.send(TemplateAsk.Forget)
+    }
+    s.to_io.send(Ask.Trim)
+    s.made = none
+    s.to_tasks = none
+    s.task_rx = none
+    s.workers_spawned = 0
+    s.light_states = none
 }
 
 fn release_gen_state(s: mut GenState) {
