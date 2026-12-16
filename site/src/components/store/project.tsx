@@ -19,6 +19,7 @@ import { Gallery } from './gallery';
 import { Icon } from './icons';
 import { AllTags, SaveButton, Select, StatusText } from './parts';
 import { browseUrl, useSaved } from './prefs';
+import { arrivedFrom, countView } from '@/lib/store/visits';
 
 // Capabilities a WASM build gets only when the server owner grants them.
 const GRANTED: ReadonlySet<Capability> = new Set(['registries', 'providers', 'dynamic_worlds', 'console', 'net_http', 'sockets', 'raw_packets', 'auth', 'modded_clients']);
@@ -239,6 +240,12 @@ export function ProjectPage({ project, publisher, description }: { project: Proj
 	const router = useRouter();
 	const [saved, toggleSaved] = useSaved();
 	const [version, setVersion] = useState(project.releases[0].version);
+	const viewed = useRef<string | null>(null);
+	useEffect(() => {
+		if (viewed.current === project.id) return;
+		viewed.current = project.id;
+		countView(project.id, arrivedFrom());
+	}, [project.id]);
 	const release = project.releases.find((r) => r.version === version) ?? project.releases[0];
 	const { listing } = project;
 	const { directory } = listing;

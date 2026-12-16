@@ -248,7 +248,7 @@ export function Shop({ tab, projects: listed, counts, shelves, event }: { tab: T
 			</div>
 			<div id="results" tabIndex={-1} aria-label={d.browse.projects}>
 				{list.length ? (
-					list.map((p) => <Card key={p.id} project={p} saved={saved.has(p.id)} onSave={() => toggleSaved(p.id)} onTag={onTag} />)
+					list.map((p) => <Card key={p.id} project={p} saved={saved.has(p.id)} onSave={() => toggleSaved(p.id)} onTag={onTag} source={searching ? 'search' : 'browse'} />)
 				) : (
 					<div className="empty">
 						<h2>{noSaved ? (tab === 'ports' ? d.browse.noSavedPorts : d.browse.noSavedPlugins) : tab === 'ports' ? d.browse.noPorts : d.browse.noPlugins}</h2>
