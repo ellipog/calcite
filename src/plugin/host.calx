@@ -122,7 +122,8 @@ impl Memory for NativeMemory {
 pub fn log_lines(message: String) -> usize {
     var lines = 1usize
     var cr = false
-    for b in message.to_bytes() {
+    for i in 0..message.len() {
+        let b = message.byte_at(i)
         if b == b'\r' or (b == b'\n' and not cr) {
             lines += 1
         }
@@ -880,7 +881,18 @@ impl WorldgenCall {
 /// A call's player changes in the order they were made, each with its owner's load-order slot:
 /// `slot` for the call's own, and the slot of the plugin whose service made each of the others.
 pub fn ordered_players(e: Effects, slot: usize) -> List<(usize, PlayerChange)> {
+    if e.players.is_empty() and e.service_players.is_empty() {
+        return []
+    }
     var out = List<(usize, PlayerChange)>()
+    if e.service_players.is_empty() {
+        out.reserve(e.players.len())
+        for change in e.players {
+            out.push((slot, change.copy()))
+        }
+        return out
+    }
+    out.reserve(e.players.len() + e.service_players.len())
     var next = 0usize
     for (k, change) in e.players.enumerate() {
         while next < e.service_players.len() and e.service_players[next].0 <= k {
@@ -1142,6 +1154,7 @@ impl Bindings {
 
 /// The live invocation and its host-owned buffers.
 pub struct CoreState {
+    id: String = String()
     bindings: Bindings? = none
     native_deadline: NativeDeadline = NativeDeadline()
     stage_random: Random? = none
@@ -1215,8 +1228,8 @@ fn check_native_deadline(at: u64) -> bool {
 }
 
 impl CoreState {
-    pub fn new() -> CoreState {
-        return CoreState { next_inventory: u64_le(random_bytes(8), 0) & INVENTORY_SERIAL_MASK }
+    pub fn new(id: own String = String()) -> CoreState {
+        return CoreState { id: id, next_inventory: u64_le(random_bytes(8), 0) & INVENTORY_SERIAL_MASK }
     }
 
     /// Starts an invocation in `scope`, with the load flag if `load`, handed `input`: the token
@@ -1228,14 +1241,16 @@ impl CoreState {
         }
         let token = CtxToken.make(scope, load, self.serial, 0)
         self.live = token.raw
-        self.inventory_grants.clear()
+        if not self.inventory_grants.is_empty() { self.inventory_grants.clear() }
         self.effect_left = EFFECT_BYTES
-        self.input.clear()
-        self.input.extend(input)
-        self.out.clear()
-        self.kept.clear()
-        self.kept_set = false
-        self.error.clear()
+        if not self.input.is_empty() { self.input.clear() }
+        if not input.is_empty() { self.input.extend(input) }
+        if not self.out.is_empty() { self.out.clear() }
+        if self.kept_set {
+            self.kept.clear()
+            self.kept_set = false
+        }
+        if not self.error.is_empty() { self.error.clear() }
         self.explained_refusal = false
         self.log_bytes = 0
         self.log_lines = 0
@@ -1252,12 +1267,14 @@ impl CoreState {
     pub fn end(mut self) {
         self.effects = 0
         self.bindings = none
-        self.stage_random = none
+        if self.stage_random != none { self.stage_random = none }
         self.live = 0
-        self.inventory_grants.clear()
-        self.kept.clear()
-        self.kept_set = false
-        self.load_states = none
+        if not self.inventory_grants.is_empty() { self.inventory_grants.clear() }
+        if self.kept_set {
+            self.kept.clear()
+            self.kept_set = false
+        }
+        if self.load_states != none { self.load_states = none }
     }
 
     fn reserve(mut self, bytes: usize) -> bool {
@@ -1435,18 +1452,21 @@ impl CoreState {
 
     /// The lines logged since this was last asked, oldest first.
     pub fn take_logs(mut self) -> List<LogLine> {
+        if self.logs.is_empty() {
+            return []
+        }
         var lines: List<LogLine> = []
         var at: usize = 0
-        let b = self.logs.copy()
-        while at + 5 <= b.len() {
-            let level = u32(b[at])
-            let n = usize(b[at + 1]) | (usize(b[at + 2]) << 8) | (usize(b[at + 3]) << 16) | (usize(b[at + 4]) << 24)
+        let total = self.logs.len()
+        while at + 5 <= total {
+            let level = u32(self.logs[at])
+            let n = usize(self.logs[at + 1]) | (usize(self.logs[at + 2]) << 8) | (usize(self.logs[at + 3]) << 16) | (usize(self.logs[at + 4]) << 24)
             at += 5
-            if at + n > b.len() {
+            if at + n > total {
                 break
             }
             var raw: List<u8> = []
-            raw.extend(b[at..at + n])
+            raw.extend(self.logs[at..at + n])
             lines.push(LogLine { level: level, text: String.from_utf8(raw) ?? String("?") })
             at += n
         }
@@ -1607,11 +1627,9 @@ fn rule_claim(provider: AbiHandle) -> bool {
     return provider.kind() == HANDLE_PROVIDER and generation >= BLOCK_RULE_CLAIMS and generation < MOB_HANDLE_GENERATION
 }
 
-/// The core functions for one plugin: its ID, grants and features, and the address of its
+/// The core functions for one plugin: its grants and features, and the address of its
 /// `CoreState`, which a `HostBox` owns.
 pub struct CoreHost {
-    /// The plugin's ID.
-    pub id: String
     /// The capabilities it's granted, one bit each.
     pub granted: u64
     /// The features this host provides.
@@ -1621,7 +1639,7 @@ pub struct CoreHost {
 
 impl CoreHost {
     fn world_open_status(self, world: AbiHandle) -> i32 {
-        var host = self.copy()
+        var host = self
         var state = 0u32
         let status = host.world_open_state(CtxToken { raw: 0 }, world, mut state)
         if status != STATUS_OK { return status }
@@ -3550,8 +3568,11 @@ impl HostV1 for CoreHost {
     fn world_create(mut self, ctx: CtxToken, name: String, settings: List<u8>, out: mut AbiHandle) -> i32 {
         if ctx.in_load() { return STATUS_WRONG_PHASE }
         let ok(id) = Identifier.parse(name) else return STATUS_BAD_ARGUMENT
+        let s0 = unsafe { state_at(self.state) }
+        let same_ns = id.namespace == s0.value.id
+        unsafe { _ = s0.into_ptr() }
         if self.anvil_worlds() {
-            if id.namespace != self.id { return STATUS_DENIED }
+            if not same_ns { return STATUS_DENIED }
             if name.len() > 255 or id.to_string() != name { return STATUS_BAD_ARGUMENT }
             for part in id.path.split("/") {
                 if part.is_empty() or part == "." or part == ".." or part.ends_with(".") { return STATUS_BAD_ARGUMENT }
@@ -3565,7 +3586,7 @@ impl HostV1 for CoreHost {
                 if kind != "anvil" and kind != "minecraft:anvil" { return STATUS_UNSUPPORTED }
             }
         }
-        if id.namespace != self.id or id.path.is_empty() { return STATUS_BAD_ARGUMENT }
+        if not same_ns or id.path.is_empty() { return STATUS_BAD_ARGUMENT }
         let ok(Tag.Compound(_)) = component_tag(settings) else return STATUS_BAD_LAYOUT
         var s = unsafe { state_at(self.state) }
         let (enabled, allowed, shared, worlds) = if let b = s.value.bindings {
@@ -3652,7 +3673,7 @@ impl HostV1 for CoreHost {
             return STATUS_WRONG_PHASE
         }
         if let id = name {
-            if id.namespace != self.id {
+            if id.namespace != s.value.id {
                 unsafe { _ = s.into_ptr() }
                 return STATUS_DENIED
             }
@@ -3769,11 +3790,12 @@ impl HostV1 for CoreHost {
 
     fn registry_register(mut self, ctx: CtxToken, registry: u32, name: String, definition: List<u8>, out: mut AbiHandle) -> i32 {
         var s = unsafe { state_at(self.state) }
-        if not s.value.reserve(self.id.len() + name.len() * 2 + definition.len()) { return exhausted(s) }
+        let need = s.value.id.len() + name.len() * 2 + definition.len()
+        if not s.value.reserve(need) { return exhausted(s) }
         var e = s.value.registration()
         let plugin = s.value.bindings!.plugin
         let vanilla = s.value.bindings!.vanilla.copy()
-        let (status, h) = if let reg = mut e.value.load { reg.custom.register_budgeted(plugin, self.id, registry, name, definition, mut s.value.effect_left, vanilla, ((self.granted >> u64(CAP_MODDED_CLIENTS)) & 1) != 0) } else { panic("no load") }
+        let (status, h) = if let reg = mut e.value.load { reg.custom.register_budgeted(plugin, s.value.id, registry, name, definition, mut s.value.effect_left, vanilla, ((self.granted >> u64(CAP_MODDED_CLIENTS)) & 1) != 0) } else { panic("no load") }
         if status == STATUS_OK {
             out = s.value.bindings!.handle(registry, h.index())
         }
@@ -3808,10 +3830,11 @@ impl HostV1 for CoreHost {
 
     fn config_task_register(mut self, ctx: CtxToken, name: String, out: mut AbiHandle) -> i32 {
         var s = unsafe { state_at(self.state) }
-        if not s.value.reserve(self.id.len() + name.len()) { return exhausted(s) }
+        let need = s.value.id.len() + name.len()
+        if not s.value.reserve(need) { return exhausted(s) }
         var e = s.value.registration()
         let (status, h) = if let reg = mut e.value.load {
-            reg.hooks.register_task(s.value.bindings!.plugin, self.id, name)
+            reg.hooks.register_task(s.value.bindings!.plugin, s.value.id, name)
         } else { panic("no load") }
         out = h
         return leave_registration(s, e, status)
@@ -3822,7 +3845,10 @@ impl HostV1 for CoreHost {
             if self.has_feature(ctx, FEATURE_PLUGIN_EVENTS) == 0 { return STATUS_UNSUPPORTED }
             let defined = self.plugin_event(event) else return STATUS_NOT_FOUND
             // A plugin's call runs none of its own handlers, so it doesn't hear its own events.
-            if defined.owner == self.id { return STATUS_DENIED }
+            let st = unsafe { state_at(self.state) }
+            let own_event = defined.owner == st.value.id
+            unsafe { _ = st.into_ptr() }
+            if own_event { return STATUS_DENIED }
         } else {
             let info = event_info(event) else return STATUS_UNSUPPORTED
             if self.has_feature(ctx, info.feature) == 0 { return STATUS_UNSUPPORTED }
@@ -3852,24 +3878,39 @@ impl HostV1 for CoreHost {
 
     fn event_cancel(mut self, ctx: CtxToken, cancelled: bool) -> i32 {
         var s = unsafe { state_at(self.state) }
-        let call = s.value.event() else {
+        var writable: bool? = none
+        if let b = s.value.bindings {
+            if let ev = b.event { writable = some(ev.writable) }
+        }
+        let can_write = writable else {
             unsafe { _ = s.into_ptr() }
             return STATUS_WRONG_PHASE
         }
+        if not can_write {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_DENIED
+        }
         var e = s.value.changes()
-        if not call.writable { return leave(s, e, STATUS_DENIED) }
         e.value.cancelled = some(cancelled)
         return leave(s, e, STATUS_OK)
     }
 
     fn event_cancelled(mut self, ctx: CtxToken) -> i32 {
         var s = unsafe { state_at(self.state) }
-        let call = s.value.event() else {
+        var initial: bool? = none
+        if let b = s.value.bindings {
+            if let ev = b.event { initial = some(ev.cancelled) }
+        }
+        let was = initial else {
             unsafe { _ = s.into_ptr() }
             return STATUS_WRONG_PHASE
         }
+        if s.value.effects == 0 {
+            unsafe { _ = s.into_ptr() }
+            return if was { 1 } else { 0 }
+        }
         let e = s.value.changes()
-        let cancelled = e.value.cancelled ?? call.cancelled
+        let cancelled = e.value.cancelled ?? was
         return leave(s, e, if cancelled { 1 } else { 0 })
     }
 
@@ -4417,27 +4458,43 @@ impl HostV1 for CoreHost {
     fn event_fire(mut self, ctx: CtxToken, event: u32, payload: List<u8>, out: mut List<u8>) -> i32 {
         if ctx.in_load() { return STATUS_WRONG_PHASE }
         if payload.len() > MAX_SERVICE_BYTES { return STATUS_BAD_ARGUMENT }
+        // Single borrow of CoreState to check mob phase, services, unrouted, and router.
+        let bound = unsafe { state_at(self.state) }
+        var mob = false
+        var at = 0u64
+        var token_raw = 0u64
+        var unrouted = false
+        var subscribed: List<(String, u32)> = []
+        var router: (dyn ServiceRouter)? = none
+        if let b = bound.value.bindings {
+            mob = b.mob != none
+            at = b.services
+            token_raw = b.service_ctx
+            unrouted = b.unrouted
+            if not mob and at != 0 and not unrouted {
+                if let r = b.router {
+                    subscribed = r.subscribers(event)
+                    if not subscribed.is_empty() {
+                        router = b.router.copy()
+                    }
+                }
+            }
+        }
+        let id = bound.value.id.copy()
+        unsafe { _ = bound.into_ptr() }
         // A `mob_ai` call fires nothing, as it calls no service.
-        let (mob, _) = self.mob_phase()
         if mob { return STATUS_DENIED }
-        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        if at == 0 { return STATUS_UNSUPPORTED }
+        let token = CtxToken { raw: token_raw }
         // Whether it may, and exactly the schema's fields, which subscribers read without
         // checking: the same check whether anyone subscribes or not.
         let kept = unsafe { services_at(at) }
-        let checked = kept.value.fire_check(event, self.id, payload)
+        let checked = kept.value.fire_check(event, id, payload)
         unsafe { _ = kept.into_ptr() }
         if checked != STATUS_OK { return checked }
-        let bound = unsafe { state_at(self.state) }
-        var heard = false
-        var unrouted = false
-        if let b = bound.value.bindings {
-            if let r = b.router { heard = not r.subscribers(event).is_empty() }
-            unrouted = b.unrouted
-        }
-        unsafe { _ = bound.into_ptr() }
         // Where no other plugin is lent, as in `on_unload`, no subscriber could hear it.
         if unrouted { return STATUS_DENIED }
-        if not heard {
+        if subscribed.is_empty() {
             out = fire_answer(false, payload)
             return STATUS_OK
         }
@@ -4452,13 +4509,9 @@ impl HostV1 for CoreHost {
             ok(bytes) => bytes,
             err(status) => return status,
         }
-        let s = unsafe { state_at(self.state) }
-        var router = if let b = s.value.bindings { b.router.copy() } else { none }
-        unsafe { _ = s.into_ptr() }
         var cancelled = false
         var changed = false
         if let r = mut router {
-            let subscribed = r.subscribers(event)
             for priority in 0..=PRIORITY_OBSERVE {
                 let bit = 1u32 << priority
                 for (owner, mask) in subscribed {
@@ -4521,13 +4574,14 @@ impl HostV1 for CoreHost {
         let mark = h.value.service_mark(token)
         unsafe { _ = h.into_ptr() }
         let id = owner else return STATUS_STALE_HANDLE
-        if id == self.id { return STATUS_DENIED }
         let s = unsafe { state_at(self.state) }
+        let caller_id = s.value.id.copy()
         var router = if let b = s.value.bindings { b.router.copy() } else { none }
         unsafe { _ = s.into_ptr() }
+        if id == caller_id { return STATUS_DENIED }
         var routed = Routed { status: STATUS_DENIED }
         if let r = mut router {
-            routed = r.route(ctx.scope(), id, service, function, input, self.id.copy(), token)
+            routed = r.route(ctx.scope(), id, service, function, input, caller_id, token)
         }
         return self.take_routed(routed, at, token, mark, mut router, mut out)
     }
@@ -4704,6 +4758,7 @@ impl HostV1 for CoreHost {
         }
         s.value.log_lines += lines
         s.value.log_bytes += n
+        s.value.logs.reserve(5 + n)
         s.value.logs.push(u8.wrap(level))
         s.value.logs.push(u8.wrap(n))
         s.value.logs.push(u8.wrap(n >> 8))
@@ -4718,14 +4773,18 @@ impl HostV1 for CoreHost {
 
     fn plugin_id(mut self, ctx: CtxToken, out: mut String) -> i32 {
         _ = ctx
-        out.push_str(self.id)
+        let s = unsafe { state_at(self.state) }
+        out.push_str(s.value.id)
+        unsafe {
+            _ = s.into_ptr()
+        }
         return STATUS_OK
     }
 
     fn invocation_input(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
         _ = ctx
         let s = unsafe { state_at(self.state) }
-        out.extend(s.value.input.copy())
+        out.extend(s.value.input)
         unsafe {
             _ = s.into_ptr()
         }
@@ -4840,10 +4899,10 @@ impl HostBox {
     /// The core host for plugin `id`, granted `granted`, on a host with `features`.
     pub fn new(id: own String, granted: u64, features: u64) -> HostBox {
         unsafe {
-            let sp = Box(CoreState.new()).into_ptr()
+            let sp = Box(CoreState.new(id)).into_ptr()
             let state_addr = u64(sp.addr())
             let state = sp.to_box()
-            let core = CoreHost { id: id, granted: granted, features: features, state: state_addr }
+            let core = CoreHost { granted: granted, features: features, state: state_addr }
             let cp = Box(NativeCtx { host: core, mem: NativeMemory {}, state: state_addr }).into_ptr()
             let at = u64(cp.addr())
             return HostBox { ctx: cp.to_box(), state: state, at: at, host_features: features }
