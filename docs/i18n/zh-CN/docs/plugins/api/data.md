@@ -1,0 +1,74 @@
+---
+title: 持久数据和会话数据
+description: calcite_v1 数据组中的函数。
+---
+
+# 持久数据和会话数据
+
+由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
+
+由宿主存储、按玩家、实体、区块、世界或全局实例划分的 NBT 记录，随世界保存并记入救援日志（D36）。
+
+## data_read
+
+读取存储记录。字节由宿主持有，随所有者跨区域移动，重载后仍保留。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 85 | 1.0 | region, global | `persistence` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_data_read(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `owner` | [`enum:DataOwner`](types.md#dataowner) | 记录归属的对象类型。 |
+| `key` | `u64` | 所有者的句柄，0 表示全局实例。 |
+| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | 持久数据或会话数据。 |
+| `name` | `str` | 记录名称，例如保存它的类型。 |
+
+结果： `bytes`. 作为 NBT 复合标签返回的记录；尚无记录时为空。
+
+## data_write
+
+写入记录。记录随世界自动保存，并写入救援日志。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 86 | 1.0 | region, global | `persistence` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_data_write(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `owner` | [`enum:DataOwner`](types.md#dataowner) | 记录归属的对象类型。 |
+| `key` | `u64` | 所有者的句柄，0 表示全局实例。 |
+| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | 持久数据或会话数据。 |
+| `name` | `str` | 记录名称。 |
+| `nbt` | `bytes` | 采用 NBT 复合标签的记录。 |
+
+成功时返回 0。
+
+## data_remove
+
+删除存储的记录。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 87 | 1.0 | region, global | `persistence` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_data_remove(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `owner` | [`enum:DataOwner`](types.md#dataowner) | 记录归属的对象类型。 |
+| `key` | `u64` | 所有者的句柄，0 表示全局实例。 |
+| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | 持久数据或会话数据。 |
+| `name` | `str` | 记录名称。 |
+
+成功时返回 0。

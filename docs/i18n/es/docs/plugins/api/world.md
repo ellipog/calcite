@@ -1,0 +1,150 @@
+---
+title: Mundos
+description: Funciones de calcite_v1 del grupo de mundos.
+---
+
+# Mundos
+
+Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
+
+Mundos, mapas de altura, sonidos, partículas y mundos creados en tiempo de ejecución.
+
+## world_by_name
+
+Obtiene un mundo cargado por el ID de su dimensión.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 51 | 1.0 | region, global | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | La dimensión, por ejemplo `minecraft:the_nether`. |
+
+Resultado: [`handle:world`](README.md#handles). El mundo.
+
+## world_name
+
+El ID de dimensión de un mundo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 52 | 1.0 | region, global, worldgen | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_name(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+
+Resultado: `str`. El identificador.
+
+## world_create
+
+Crea o carga un mundo en tiempo de ejecución. Está disponible desde el siguiente tick.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 53 | 1.0 | global | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | El ID de la nueva dimensión en el espacio de nombres del plugin. |
+| `settings` | `bytes` | Un compuesto NBT: `dimension_type`, `generator` (un generador de vanilla o el destino del proveedor de generación de un plugin), `storage` (`anvil`, `memory` o el destino de almacenamiento de chunks de un plugin) y `seed`. |
+
+Resultado: [`handle:world`](README.md#handles). El mundo.
+
+## world_unload
+
+Descarga un mundo creado por el plugin tras trasladar a sus jugadores al punto de aparición del mundo principal.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 54 | 1.0 | global | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_unload(uint64_t ctx, uint64_t world, uint32_t save);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `save` | `bool` | Si se guarda antes de descargarlo. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_top_y
+
+Obtiene la parte superior de una columna según uno de los mapas de altura de vanilla, leyendo el mundo durante la llamada como lo hace `block_get`. Un chunk conserva cuatro mapas, así que `world_surface_wg` y `ocean_floor_wg`, disponibles solo durante la generación, devuelven `bad_argument`. Devuelve `out_of_region` para otro mundo o una columna fuera de la región, `not_found` si el chunk no se ha cargado del todo y `wrong_phase` en una llamada de un proveedor de permisos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 55 | 1.0 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `x` | `i32` | La coordenada X del bloque en esta región. |
+| `z` | `i32` | La coordenada Z del bloque en esta región. |
+| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | El mapa de altura. |
+
+Resultado: `i32`. La coordenada Y encima del bloque coincidente más alto.
+
+## world_play_sound
+
+Reproduce un sonido en el mundo de la región que hace la llamada, para los jugadores dentro del alcance que usa vanilla. La posición debe estar en esa región.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 56 | 1.0 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_play_sound(uint64_t ctx, uint64_t world, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `sound` | [`handle:registry_entry`](README.md#handles) | El evento de sonido. |
+| `at` | [`layout:Vec3`](types.md#vec3) | La posición del sonido. |
+| `volume` | `f32` | El volumen, con 1 como valor normal. |
+| `pitch` | `f32` | El tono, con 1 como valor normal. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_particles
+
+Muestra partículas en el alcance habitual de 32 bloques de vanilla. La posición debe estar en la región que hace la llamada. Los tipos de partículas que requieren opciones devuelven `unsupported`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 57 | 1.0 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_particles(uint64_t ctx, uint64_t world, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `particle` | [`handle:registry_entry`](README.md#handles) | El tipo de partícula. |
+| `at` | [`layout:Vec3`](types.md#vec3) | El centro. |
+| `spread` | [`layout:Vec3`](types.md#vec3) | La dispersión a lo largo de cada eje. |
+| `count` | `i32` | La cantidad de partículas. |
+| `speed` | `f32` | La velocidad de las partículas. |
+
+Devuelve 0 si la operación se completa correctamente.

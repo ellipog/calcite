@@ -1,0 +1,337 @@
+---
+title: Entidades
+description: Funciones de calcite_v1 del grupo de entidades.
+---
+
+# Entidades
+
+Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
+
+Entidades accesibles por identificador e instantáneas de entidades en bloque.
+
+## entity_snapshot
+
+La posición, el movimiento, la salud y las banderas de una entidad. Los jugadores se pueden consultar en cualquier contexto. En `mob_ai`, el mob actuante se lee como está ahora y los demás como estaban al empezar `sense`. En `combat` rige el proveedor `combat`. Un identificador de mob fuera de esos contextos devuelve `unsupported`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 40 | 1.0 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad, en esta región. |
+
+Resultado: [`layout:EntitySnapshot`](types.md#entitysnapshot). La instantánea.
+
+## entity_spawn
+
+Genera una entidad al retornar, como `/summon`. Reserva el ID y el UUID durante la llamada en el mismo orden que `/summon`; las partes del dragón del End toman los siguientes. Una montura o jinete añadido por `/summon`, como en un jinete de araña, recibe los suyos después de las demás apariciones de la llamada. Solo se admite en llamadas de comandos; fuera de ellas devuelve `wrong_phase`. Devuelve `out_of_region` para otro mundo o fuera de la región, `wrong_scope` en un comando global y `denied` para tipos no invocables, incluidos los que `/summon` rechaza en Pacífico. Si la llamada falla, no aparece nada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 41 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | El tipo de entidad invocable, de vanilla o personalizado. |
+| `at` | [`layout:Vec3`](types.md#vec3) | La posición de aparición, en esta región. |
+| `nbt` | `bytes` | NBT adicional de la entidad o un valor vacío. |
+
+Resultado: [`handle:entity`](README.md#handles). La entidad nueva.
+
+## entity_remove
+
+Retira una entidad sin matarla y sin soltar objetos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 42 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_remove(uint64_t ctx, uint64_t entity);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad, en esta región. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## entity_teleport
+
+Solicita teletransportar una entidad. Si sale de la región, se transfiere en la barrera.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 43 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_teleport(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad, en esta región. |
+| `to` | [`layout:Location`](types.md#location) | El destino. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## entity_set_velocity
+
+Fija la velocidad de una entidad. Se admite para el mob actuante en `act` de `mob_ai` y en `start`, `stop` y `tick` de un objetivo. Se aplica junto con sus otras órdenes antes de que se mueva. Devuelve `wrong_phase` en `sense`, `can_use` y `can_continue`, `denied` para otra entidad y `unsupported` en los demás casos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 44 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_set_velocity(uint64_t ctx, uint64_t entity, const uint8_t* velocity_ptr, size_t velocity_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad, en esta región. |
+| `velocity` | [`layout:Vec3`](types.md#vec3) | Bloques por tick. Cada componente debe ser finito y estar entre -10 y 10. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## entity_damage
+
+Daña a una entidad según las reglas de vanilla y los proveedores de combate. En `act` de `mob_ai` se aplica al mob actuante al retornar, como `/damage`. No se atribuye el daño a un jugador: si el atacante es un jugador, o un animal domesticado o caballo con dueño, devuelve `bad_argument`. Si un jugador dañó al mob en los últimos 100 ticks, la muerte sí cuenta para ese jugador, como con `/damage` en vanilla. Devuelve `wrong_phase` en `sense` y `goal`, `denied` para otra entidad y `unsupported` en los demás casos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 45 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, uint64_t source, uint64_t attacker);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad, en esta región. |
+| `amount` | `f32` | El daño antes de aplicar la armadura, finito y no negativo. |
+| `source` | [`handle:registry_entry`](README.md#handles) | El tipo de daño. |
+| `attacker` | [`handle:entity`](README.md#handles) | El mob atacante, en esta región, o un valor nulo. No puede ser un jugador ni un animal domesticado o caballo con dueño. Puede ser un identificador nulo. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## entity_heal
+
+Cura a una entidad viva hasta su salud máxima. En `act` de `mob_ai` se admite para el mob actuante y se aplica al retornar. Devuelve `wrong_phase` en `sense` y `goal`, `denied` para otra entidad y `unsupported` en los demás casos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 46 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_heal(uint64_t ctx, uint64_t entity, float amount);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad, en esta región. |
+| `amount` | `f32` | Puntos de salud, finitos y no negativos. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## entity_add_effect
+
+Aplica un efecto de estado a una entidad viva. Se admite en `act` de `mob_ai` para el mob actuante y se aplica al retornar, como `/effect give`. Devuelve `wrong_phase` en `sense` y `goal`, `denied` para otra entidad y `unsupported` en los demás casos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 47 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_add_effect(uint64_t ctx, uint64_t entity, uint64_t effect, int32_t duration, int32_t amplifier, uint32_t flags);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad, en esta región. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | El efecto de estado. |
+| `duration` | `i32` | La duración en ticks, al menos 1, o -1 para duración infinita. |
+| `amplifier` | `i32` | El nivel menos uno, de 0 a 255. |
+| `flags` | `u32` | Bits admitidos: 1 ambiental, 2 muestra partículas, 4 muestra el icono. No admite otros bits. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## entity_nbt_read
+
+El NBT completo de la entidad, como lo muestra `/data get entity`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 48 | 1.0 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad, en esta región. |
+
+Resultado: `bytes`. El compuesto NBT.
+
+## entity_nbt_merge
+
+Combina NBT con una entidad, como `/data merge entity`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 49 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_nbt_merge(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad, en esta región. |
+| `nbt` | `bytes` | El compuesto NBT que se combinará. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## entities_in_box
+
+Devuelve en una llamada una instantánea de cada entidad situada dentro de la caja. En `mob_ai`, primero van los jugadores y luego los mobs en orden de actualización, tal como estaban al empezar `sense`, antes de que se moviera ninguna entidad en el tick. En llamadas `combat` rige el proveedor `combat`. En los demás casos devuelve `unsupported`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 50 | 1.0 | region | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entities_in_box(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | La caja, en esta región. |
+
+Resultado: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Una instantánea por entidad, en orden fijo.
+
+## mob_navigate
+
+Ordena al mob actuante en `act` de `mob_ai`, o en `start`, `stop` o `tick` de un objetivo, que camine hacia un punto como con `moveTo`. Su navegación encuentra la ruta y lo mueve. Devuelve `wrong_phase` en `sense`, `can_use` y `can_continue`, y `denied` en otros casos o para otro mob.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 147 | 1.0 | region | `providers` | `providers` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len, double speed);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | El mob actuante. |
+| `to` | [`layout:Vec3`](types.md#vec3) | El destino: coordenadas finitas, hasta 30 millones de bloques en horizontal y con Y entre -4096 y 4096. |
+| `speed` | `f64` | El multiplicador de velocidad, finito y de 0 a 10 inclusive. 1 es la velocidad normal al andar. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## mob_stop
+
+Ordena al mob actuante en `act` de `mob_ai`, o en `start`, `stop` o `tick` de un objetivo que abandone su ruta. Devuelve `wrong_phase` en `sense`, `can_use` y `can_continue`, y `denied` en otros casos o para otro mob.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 148 | 1.0 | region | `providers` | `providers` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | El mob actuante. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## mob_look_at
+
+Ordena al mob actuante en `act` de `mob_ai`, o en `start`, `stop` o `tick` de un objetivo, que gire la cabeza hacia un punto a su velocidad normal. Devuelve `wrong_phase` en `sense`, `can_use` y `can_continue`, y `denied` en otros casos o para otro mob.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 149 | 1.0 | region | `providers` | `providers` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | El mob actuante. |
+| `at` | [`layout:Vec3`](types.md#vec3) | El punto: coordenadas finitas, hasta 30 millones de bloques en horizontal y 20 millones hacia arriba o abajo. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## mob_set_target
+
+Ordena al mob actuante, en `act` de `mob_ai` o en `start`, `stop` o `tick` de un objetivo, que fije o suelte un blanco tal como lo hace un objetivo de selección. Si no puede atacarlo, se queda sin blanco: una entidad muerta, un jugador en Creativo o Espectador, un ghast, alguien a quien no atacaría un gólem de hierro o el dueño de un mob domesticado. Un mob con dueño solo elige lo que un lobo domesticado elegiría para su dueño: no al propio dueño, un creeper, un ghast, un lobo domesticado con el mismo dueño, otro animal o caballo domesticado, ni un jugador al que su dueño no pueda dañar. Si el dueño está desconectado, no elige jugadores. Un blanco inadmisible devuelve `ok` y deja al mob sin blanco. Si se ordena a un creeper elegir una cabra, conserva el blanco anterior, como en vanilla. Devuelve `wrong_phase` en `sense`, `can_use` y `can_continue`, y `denied` en otros casos o para otro mob.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 150 | 1.0 | region | `providers` | `providers` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | El mob actuante. |
+| `target` | [`handle:entity`](README.md#handles) | Un mob o jugador de esta región distinto del mob actuante, o un valor nulo para no fijar blanco. Puede ser un identificador nulo. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## mob_attack
+
+Ordena al mob actuante, en `act` de `mob_ai` o en `start`, `stop` o `tick` de un objetivo, que golpee como lo haría un objetivo cuerpo a cuerpo. Cuando piensa, si la entidad está a su alcance y a la vista, golpea y aplica el daño de su ataque. Si `mob_set_target` no la admitiría, como una entidad muerta o un jugador en Creativo, o si está fuera del alcance o la vista, no golpea y devuelve `ok`. El plugin debe imponer el tiempo de espera entre ataques. Un mob con dueño solo golpea lo que `mob_set_target` le dejaría elegir. El daño de un lobo domesticado cuyo tipo reclama un plugin no se atribuye a su dueño. Un mob con daño de ataque pero sin ataque cuerpo a cuerpo en vanilla, como un guardián, evocador, ilusionista, bruja, Wither, loro o conejo, aplica ese daño; un slime o cubo de magma golpea según su tamaño y un creeper no hace daño. Devuelve `unsupported` para tipos sin daño de ataque (como vacas o caballos) y para slimes diminutos, que no hacen daño; `wrong_phase` en `sense`, `can_use` y `can_continue`, y `denied` en otros casos o para otro mob.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 151 | 1.0 | region | `providers` | `providers` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | El mob actuante. |
+| `target` | [`handle:entity`](README.md#handles) | Un mob o jugador en esta región que no sea el mob actuante. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## entity_remove_effect
+
+Quita un efecto de estado de una entidad viva. En `act` de `mob_ai` se admite para el mob actuante y se aplica al retornar. Devuelve `wrong_phase` en `sense` y `goal`, `denied` para otra entidad y `unsupported` en los demás casos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 152 | 1.0 | region | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t effect);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad, en esta región. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | El efecto de estado. |
+
+Devuelve 0 si la operación se completa correctamente.

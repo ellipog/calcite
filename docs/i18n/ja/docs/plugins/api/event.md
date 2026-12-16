@@ -1,0 +1,137 @@
+---
+title: イベント
+description: calcite_v1 のイベントグループの関数。
+---
+
+# イベント
+
+tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
+
+イベントの購読、現在のイベントの変更とキャンセル、およびプラグイン定義のイベント。
+
+## event_subscribe
+
+プラグインをイベントに登録します。ホストはプラグインが購読したイベントだけを配信するので、未購読のイベントにはコストがかかりません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 74 | 1.0 | global, ロード時のみ | `events` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `event` | `event` | イベント ID。 |
+| `priority` | [`enum:Priority`](types.md#priority) | ハンドラーが実行されるタイミング。 |
+
+結果: [`handle:subscription`](README.md#handles). 購読。
+
+## event_cancel
+
+現在のイベントをキャンセルするか、キャンセルを解除します。後続のハンドラーが解除するまでキャンセル状態が続きます。`observe` ハンドラー内、またはキャンセルできない `block_break` などのイベントでは `denied` を返します。イベントが最終的にキャンセルされるかどうかにかかわらず、ハンドラーの処理は戻った時点で確定します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 75 | 1.0 | region, global, net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `cancelled` | `bool` | キャンセル状態にするかどうか。 |
+
+成功時は 0 を返します。
+
+## event_cancelled
+
+現在のイベントが今の時点でキャンセルされているか。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 76 | 1.0 | region, global, net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_event_cancelled(uint64_t ctx);
+```
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## event_set_field
+
+現在のイベントの変更可能なフィールドを一つ変更します。後続のハンドラーと、プラグインイベントなら発火元にも反映されます。`observe` ハンドラー内、プラグインイベントの読み取り専用フィールド、またはすでにドロップを生成した `block_break` の `drops` など、変更できなくなったフィールドでは `denied` を返します。プラグインイベントでは、スキーマにないフィールドなら `not_found`、NBT タグが型と異なれば `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 77 | 1.0 | region, global, net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `field` | `str` | フィールド名。 |
+| `value` | `bytes` | フィールドの型に対応する NBT タグで表した新しい値。空ならオプションフィールドを省略します。プラグインイベントのフィールドは省略できません。 |
+
+成功時は 0 を返します。
+
+## event_define
+
+他のプラグインが購読できるイベントを定義します。稼働中に再ロードしても ID は変わりません。再定義する新バージョンではフィールドを追加できますが、削除したり型や変更可否を変えたりすると再ロードできません。名前やスキーマが不正なら `bad_argument`、今回のロードですでに同名を定義していれば `conflict`、今回の実行中にプラグインが定義したイベントが 256 個を超えると `budget_exceeded` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 78 | 1.0 | global, ロード時のみ | `messaging` | `plugin_events` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_event_define(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* schema_ptr, size_t schema_len, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | プラグインの名前空間内のイベント名。サービスと同じく、`a-z`、`0-9`、`_`、`-`、`.` の 1～128 文字です。 |
+| `schema` | `bytes` | フィールドごとのエントリーを持つ NBT コンパウンド。最大 64 個です。各エントリーは、購読者向けに型を示す文字列 `type` とバイトの `mutable` を含むコンパウンドです。後者が 1 なら購読者は `event_set_field` で変更できます。`mutable` がなければ読み取り専用です。 |
+
+結果: `u32`. イベント ID。`plugin_event_base` 以上です。
+
+## event_fire
+
+このプラグインが定義したイベントを発火します。戻る前にこのスコープで購読ハンドラーを実行し、順序とキャンセルは組み込みイベントに従います。各ハンドラーはサービス呼び出しと同様に扱われ、発火元の残り時間が上限で、サービス呼び出しと発火を合わせて深さは最大 4、発火元が成功した場合にのみ変更を保持します。時間不足か、プラグインがすでに呼び出しチェーンにあるハンドラーはスキップします。他のプラグインのイベント、または `mob_ai`、`on_unload`、権限プロバイダーの呼び出し中は `denied`、未知のイベントなら `not_found` を返します。購読の有無に関係なく、ペイロードにスキーマと同じ名前のフィールドが最短形式で一度ずつそろっていない場合や、文字列に生のゼロバイトがある場合は `bad_argument` です。`on_load` 内では `wrong_phase` を返します。フィールドの型は検証しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 79 | 1.0 | region, global | `messaging` | `plugin_events` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `event` | `u32` | `event_define` が返した ID。 |
+| `payload` | `bytes` | スキーマの各フィールドを含む NBT コンパウンド。 |
+
+結果: `bytes`. 先頭の 1 バイトはイベントが最終的にキャンセルされた場合は 1、そうでなければ 0 です。その後にハンドラー処理後のフィールドを NBT コンパウンドで返します。変更されなかったフィールドは元のペイロードのバイト列です。
+
+## event_lookup
+
+別のプラグインのイベントを名前で検索し、`event_subscribe` で購読できるようにします。呼び出し元が必須または任意の依存関係を持つ場合は、定義元が先にロードされます。定義元が未ロードかイベントを定義していなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 156 | 1.0 | global, ロード時のみ | `events` | `plugin_events` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `plugin` | `str` | 定義元のプラグイン ID。 |
+| `name` | `str` | イベント名。 |
+
+結果: `u32`. イベント ID。
