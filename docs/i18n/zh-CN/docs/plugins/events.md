@@ -214,6 +214,8 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"command_preprocess"` 也会在全局实例中针对控制台命令运行。
 
+`"player_respawn"` 在服务器发送重生数据包之前触发，也适用于末地通关字幕之后的重生。处理函数可以修改本次重生的 `world` 和 `at`，不会改变已保存的重生点。`"player_change_world"` 在玩家进入另一个世界后触发，也包括因重生进入另一个世界。
+
 ### 方块、物品和物品栏 {#blocks-items-and-inventories}
 
 | 事件 | 可取消 | 字段 |
@@ -273,6 +275,6 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"tick_start"` 和 `"tick_end"` 为每个区域和全局实例分别定义。其余事件在全局实例中运行。
 
-当前已触发：`"block_break"`、`"configuration_start"`、`"container_open"`、`"hot_restart_adopt"`、`"item_consumed"`、`"player_chat"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_transfer"`、`"pre_auth"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
+当前已触发：`"block_break"`、`"configuration_start"`、`"container_open"`、`"hot_restart_adopt"`、`"item_consumed"`、`"player_change_world"`、`"player_chat"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_transfer"`、`"pre_auth"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`。服务器尚未触发其他事件，并且 `"tick_start"` 只在全局实例中触发。
 
 `"container_open"` 在战利品表生成物品后、菜单打开前触发。其 `inventory` 是只在当前处理函数中有效的只读快照，可用 `inventory_size` 和 `inventory_get` 读取。取消会阻止菜单打开并重新同步玩家的物品栏，但不会撤销战利品生成。

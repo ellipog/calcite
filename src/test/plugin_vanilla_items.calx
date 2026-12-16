@@ -36,7 +36,7 @@ import world.pos.{BlockPos}
 import world.states.{StateCodec}
 
 const GEMS: str = #"
-import calcite.{AbiError, DATA_OWNER_PLAYER, GlobalCtx, Inventory, LIFETIME_SESSION, LOG_LEVEL_INFO, REGISTRY_ITEM, RegionCtx, STATUS_STALE_HANDLE}
+import calcite.{AbiError, DATA_OWNER_PLAYER, GlobalCtx, Inventory, LIFETIME_SESSION, LOG_LEVEL_INFO, REGISTRY_ITEM, RegionCtx, STATUS_STALE_HANDLE, Vec3, World}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, Part, from_bytes}
 import std.nbt.{Tag, encode_any, parse_snbt}
@@ -47,6 +47,8 @@ pub struct Gems {
     join: Join
     consumed: Consumed
     opened: Opened
+    respawn: Respawn
+    changed_world: ChangedWorld
 }
 
 pub struct Content {}
@@ -160,9 +162,45 @@ pub fn opened(ctx: RegionCtx, e: Event) ! AbiError {
         }
         try ctx.log(LOG_LEVEL_INFO, "opened {pos[0]} {pos[1]} {pos[2]} {size} {filled} {write}")
     } else {
-        if size == 3 or filled == 0 { try Event.cancel(ctx, true) }
+        if size == 2 {
+            var to = try ctx.player_location(player)
+            to.x = 12.5
+            try ctx.player_teleport(player, to)
+        } else if size == 3 or filled == 0 {
+            try Event.cancel(ctx, true)
+        }
         try ctx.log(LOG_LEVEL_INFO, "opened entity {size} {filled} {write}")
     }
+}
+
+@on("player_respawn")
+pub fn respawn(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let location = try ctx.player_location(player)
+    let raw: u64 = e.get("world") ?? 0
+    let before = try ctx.world_name(World { raw: raw })
+    let source = try ctx.world_name(World { raw: location.world })
+    let target = try ctx.world_by_name(String("minecraft:the_end"))
+    var edited = e.copy()
+    let invalid = match edited.set(ctx, "at", Vec3 { x: 30000000.0, y: 80.0, z: 0.5 }) {
+        ok => String("ok"),
+        err(reason) => String(reason.name()),
+    }
+    try edited.set(ctx, "world", target.raw)
+    try edited.set(ctx, "at", Vec3 { x: 100.5, y: 80.0, z: 0.5 })
+    try ctx.log(LOG_LEVEL_INFO, "respawn {source} {before} {invalid}")
+}
+
+@on("player_change_world")
+pub fn changed_world(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let from: u64 = e.get("from") ?? 0
+    let to: u64 = e.get("to") ?? 0
+    let location = try ctx.player_location(player)
+    if location.world != to { fail AbiError { code: -1 } }
+    let left = try ctx.world_name(World { raw: from })
+    let entered = try ctx.world_name(World { raw: to })
+    try ctx.log(LOG_LEVEL_INFO, "changed_world {left} {entered}")
 }
 "#
 
@@ -560,6 +598,18 @@ fn open_containers(rig: mut Rig, at: usize, runtime: String) {
     let after_offers = answer(mut rig, "data get entity @e[tag=shop,limit=1] Offers")
     assert(after_offers == before_offers, "{runtime}: cancelling repriced the villager: {before_offers}, {after_offers}")
     check_open_packets(rig, at, before_trade, false, runtime)
+
+    rig.console(#"summon minecraft:camel 0.5 -60 2.5 {NoAI:1b}"#)
+    rig.tick()
+    let mount = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
+    let before_mount = kept_count(rig, at)
+    rig.send(at, packet(ServerboundInteract { entity_id: mount, hand: 0, rest: [0u8, 1u8] }, State.Play))
+    rig.tick()
+    assert(lines(mut rig) == ["opened entity 2 0 denied"], "{runtime}: allowing mount callback")
+    let mounted_move = answer(mut rig, "data get entity Steve Pos[0]")
+    assert(mounted_move.contains("12.5"), "{runtime}: allowing mount handler did not move Steve: {mounted_move}")
+    check_open_packets(rig, at, before_mount, false, runtime, require_sync: false)
+    rig.accept_pending(at)
 }
 
 fn check_open_packets(rig: Rig, at: usize, from: usize, allowed: bool, runtime: String, require_sync: bool = true) {
@@ -570,7 +620,7 @@ fn check_open_packets(rig: Rig, at: usize, from: usize, allowed: bool, runtime: 
     for i in from..raw.len() {
         let (id, payload) = raw[i].copy()
         let name = names[usize.wrap(id)].copy()
-        if name == "open_screen" { opened = true }
+        if name == "open_screen" or name == "mount_screen_open" { opened = true }
         if not allowed { assert(name != "merchant_offers", "{runtime}: merchant offers sent without opening") }
         if name == "container_set_content" {
             var rd = Reader.new(payload)
@@ -666,6 +716,45 @@ fn check_icon(c: Vanilla, r: Registries, runtime: String) {
     _ = rd.varint()!
     if let err(e) = c.streams.read_patch(mut rd, c.codecs, c.r) {
         panic("{runtime}: a vanilla client can't read the icon's components: {e.message}")
+    }
+}
+
+fn respawn_and_change_world(rig: mut Rig, at: usize, runtime: String) {
+    _ = lines(mut rig)
+    _ = answer(mut rig, String("kill Steve"))
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.client = 0 }
+    var requested = Writer.new()
+    requested.varint(0)
+    rig.send(at, named(String("client_command"), requested))
+    rig.tick()
+    rig.accept_pending(at)
+    assert(rig.clients[at].at == (100.5, 80.0, 0.5), "{runtime}: respawn position: {rig.clients[at].at}")
+    let hooks = lines(mut rig)
+    assert(hooks == [String("respawn minecraft:overworld minecraft:overworld bad_argument"), String("changed_world minecraft:overworld minecraft:the_end")], "{runtime}: {hooks}")
+    if let d = rig.server.driver.value {
+        assert(d.host.plugins[0].guard.client != 0 and d.host.client == 0, "{runtime}: respawn did not use and clear the client budget")
+    }
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.client = 0 }
+    rig.console(String("execute in minecraft:overworld run tp Steve 0.5 -60 0.5"))
+    rig.tick()
+    rig.accept_pending(at)
+    assert(lines(mut rig) == [String("changed_world minecraft:the_end minecraft:overworld")], "{runtime}: expected only the world change for a cross-world teleport")
+    if let d = rig.server.driver.value {
+        assert(d.host.plugins[0].guard.client == 0, "{runtime}: console teleport used the client budget")
+    }
+    rig.console(String("tp Steve 2.5 -60 0.5"))
+    rig.tick()
+    rig.accept_pending(at)
+    assert(lines(mut rig).is_empty(), "{runtime}: a same-world teleport fired a world change")
+    _ = answer(mut rig, String("op Steve"))
+    var command = Writer.new()
+    command.string("execute in minecraft:the_end run tp Steve 100.5 80 0.5", 256)
+    rig.send(at, named(String("chat_command"), command))
+    rig.tick()
+    rig.accept_pending(at)
+    assert(lines(mut rig) == [String("changed_world minecraft:overworld minecraft:the_end")], "{runtime}: client teleport did not fire a world change")
+    if let d = rig.server.driver.value {
+        assert(d.host.plugins[0].guard.client != 0 and d.host.client == 0, "{runtime}: client teleport did not use and clear the client budget")
     }
 }
 
@@ -805,6 +894,7 @@ fn exercise(dir: String, runtime: String) {
     assert(box_picked.packets.is_empty(), "{runtime}: a box whose ruby is hashed as shown was resynced: {box_picked.packets}")
     consume(mut rig, at, runtime)
     open_containers(mut rig, at, runtime)
+    respawn_and_change_world(mut rig, at, runtime)
     stopped(mut rig)
 }
 

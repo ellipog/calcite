@@ -1413,6 +1413,7 @@ impl DirectoryStore {
     }
 
     fn hand_over_once(self, id: String, from: Owner, to: Owner, forced: ForcedReason?, signer: OnlineKey, now: i64) -> bool ! StoreError {
+        let pending = try self.db.query("SELECT sha256,type FROM listing_media WHERE id=? AND state='pending'", [Value.Text(id.copy())])
         try self.db.begin()
         let moved = match self.hand_over(id, from, to, forced, signer, now) {
             ok(done) => done,
@@ -1429,12 +1430,17 @@ impl DirectoryStore {
             try self.end()
             fail StoreError.Catalog(e)
         }
+        for row in pending {
+            let digest = row[0].as_text() else fail StoreError.InvalidRecord
+            let ty = MediaType.of_ext(row[1].as_text() ?? String()) else fail StoreError.InvalidRecord
+            try self.tidy_media(digest, ty, false)
+        }
         return true
     }
 
     // In a transaction: signs and appends the ID's next hand-over from `from`, its owner, to
-    // `to`, moves the ID, and drops its CI repositories and any offer. The old owner's pending
-    // reviews of the ID can't be approved after it.
+    // `to`, moves the ID, and drops its CI repositories, its old owner's pending listing images,
+    // and any offer. The old owner's pending reviews of the ID can't be approved after it.
     fn hand_over(self, id: String, from: Owner, to: Owner, forced: ForcedReason?, signer: OnlineKey, now: i64) -> bool ! StoreError {
         let row = try self.db.query_one("SELECT provider,account,handovers FROM owners WHERE id=?", [Value.Text(id.copy())]) else return false
         let owner = owner_at(row, 0) else fail StoreError.InvalidRecord
@@ -1475,6 +1481,7 @@ impl DirectoryStore {
         values.push(Value.Int(count))
         let changed = try self.db.execute("UPDATE owners SET provider=?,account=?,handovers=? WHERE id=? AND handovers=?", values)
         _ = try self.db.execute("DELETE FROM ci_repositories WHERE id=?", [Value.Text(id.copy())])
+        _ = try self.db.execute("DELETE FROM listing_media WHERE id=? AND state='pending'", [Value.Text(id.copy())])
         _ = try self.db.execute("DELETE FROM handover_offers WHERE id=?", [Value.Text(id.copy())])
         return changed == 1
     }
@@ -1998,6 +2005,15 @@ impl DirectoryStore {
         }
         if let row = try self.media_at(id.copy(), intake.sha256.copy()) {
             if row.state == "pending" or row.state == "approved" {
+                if row.state == "pending" and row.uploader != uploader {
+                    // The new owner takes over a pending image the old owner staged of the same bytes.
+                    _ = try self.db.execute("UPDATE listing_media SET provider=?,account=?,token=?,alt=?,staged_at=? WHERE id=? AND sha256=? AND state='pending'", [
+                        Value.Text(uploader.provider.copy()), Value.Text(uploader.account.copy()), Value.Text(token.copy()), Value.Text(alt.copy()), Value.Int(now),
+                        Value.Text(id.copy()), Value.Text(intake.sha256.copy()),
+                    ])
+                    let updated = try self.media_at(id.copy(), intake.sha256.copy()) else fail StoreError.InvalidRecord
+                    return MediaStaged.Accepted(updated)
+                }
                 return MediaStaged.Accepted(row)
             }
         }
@@ -2165,6 +2181,9 @@ impl DirectoryStore {
         }
         let row = try self.media_at(id.copy(), digest.copy()) else return false
         if row.state != "pending" {
+            return false
+        }
+        if approve and try self.owner(id.copy()) != some(row.uploader.copy()) {
             return false
         }
         if approve {
