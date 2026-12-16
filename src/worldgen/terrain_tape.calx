@@ -8,11 +8,13 @@
 /// takes the record for each chunk it makes.
 module worldgen.terrain_tape
 
+import plugin.abi_v1.{WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_SURFACE_AND_CARVERS, WORLDGEN_STAGE_TERRAIN}
+import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import protocol.wire.{DecodeError, Reader, Writer}
 import std.palette.{Packed, PalettedContainer}
 import world.biome_palette.{BiomeContainer}
-import world.chunk.{BlockStates, Chunk, Section}
-import worldgen.generator.{TerrainProvider, TerrainResult}
+import world.chunk.{BlockStates, Chunk, HEIGHTMAP_KINDS, Section, TerrainEdits}
+import worldgen.generator.{StartOutput, TerrainProvider, TerrainResult}
 
 // A record's first byte: its format.
 const FORMAT: u8 = 1
@@ -22,6 +24,16 @@ const REPLACED: u8 = 1
 // Older replacements carried only the upscaled biome palette. A provider
 // can also change the quarts decoration uses without changing that palette.
 const REPLACED_QUARTS: u8 = 2
+const REPLACED_EDITS: u8 = 3
+const STRUCTURE_STARTS: u8 = 4
+const REJECTED_STARTS: u8 = 5
+const BIOMES: u8 = 6
+const SURFACE_AND_CARVERS: u8 = 7
+const NOISE_TERRAIN: u8 = 8
+const FEATURES: u8 = 9
+const INITIAL_MOBS: u8 = 10
+const SKIPPED_VANILLA: u8 = 128
+const MAX_START_BYTES: usize = 2097152
 // What a record is read within. No section has more states than cells, nor more longs than
 // cells, and a section's biomes as `write_exact` writes them take less than 20,000 bytes.
 const MAX_ID: usize = 256
@@ -62,7 +74,7 @@ pub fn encode_terrain(id: String?, before: List<(List<u8>, List<u32>)>, chunk: C
         w.u8(VANILLA)
         return w.into_bytes()
     }
-    w.u8(REPLACED_QUARTS)
+    w.u8(if chunk.terrain_edits != none { REPLACED_EDITS } else { REPLACED_QUARTS })
     w.raw_string(name)
     w.count(chunk.section_count())
     for i in 0..chunk.section_count() {
@@ -92,7 +104,57 @@ pub fn encode_terrain(id: String?, before: List<(List<u8>, List<u32>)>, chunk: C
             for v in ids { w.varint(i32.wrap(v)) }
         }
     }
+    if let edits = chunk.terrain_edits {
+        w.count(edits.value.heights.len())
+        for (kind, columns) in edits.value.heights {
+            w.varint(kind)
+            for h in columns { w.varint(h - chunk.min_y()) }
+        }
+        write_tags(mut w, edits.value.entities)
+        write_tags(mut w, edits.value.block_entities)
+    }
     return w.into_bytes()
+}
+
+pub fn encode_recorded_chunk_stage(stage: u32, id: String, before: List<(List<u8>, List<u32>)>, chunk: Chunk, vanilla: bool) -> List<u8> {
+    let kind = match stage {
+        WORLDGEN_STAGE_BIOMES => BIOMES,
+        WORLDGEN_STAGE_SURFACE_AND_CARVERS => SURFACE_AND_CARVERS,
+        WORLDGEN_STAGE_TERRAIN => NOISE_TERRAIN,
+        WORLDGEN_STAGE_FEATURES => FEATURES,
+        WORLDGEN_STAGE_INITIAL_MOBS => INITIAL_MOBS,
+        _ => panic("unrecordable chunk stage {stage}"),
+    }
+    var out: List<u8> = [FORMAT, kind | (if vanilla { 0u8 } else { SKIPPED_VANILLA })]
+    out.extend(encode_terrain(some(id.copy()), before, chunk))
+    return out
+}
+
+fn write_tags(w: mut Writer, tags: List<Tag>) {
+    w.count(tags.len())
+    for tag in tags {
+        var bytes = List<u8>()
+        tag.write_any(mut bytes)!
+        w.byte_array(bytes)
+    }
+}
+
+fn read_tags(r: mut Reader) -> List<Tag> ! DecodeError {
+    let count = try r.count(131072)
+    var tags = List<Tag>()
+    for _ in 0..count {
+        let bytes = try r.byte_array(2097152)
+        var at: usize = 0
+        var limit = Accounter.new(2097152, MAX_DEPTH - 2)
+        let tag = match read_any(bytes, mut at, mut limit) {
+            ok(t) => t,
+            err(_) => fail damaged(String("invalid terrain entity NBT")),
+        }
+        let Tag.Compound(_) = tag else fail damaged(String("terrain entity NBT is not a compound"))
+        if at != bytes.len() { fail damaged(String("extra bytes after terrain entity NBT")) }
+        tags.push(tag)
+    }
+    return tags
 }
 
 /// A hooked terrain call as a replay reads it back.
@@ -103,13 +165,14 @@ pub struct TerrainRecord {
     // Each section's biomes, where the provider changed them.
     biomes: List<BiomeContainer?>
     noise: List<PalettedContainer?> = []
+    edits: TerrainEdits? = none
 }
 
 impl TerrainRecord {
     /// Sets each section of `chunk` to what was recorded: its blocks, and its biomes where the
     /// provider changed them.
     pub fn apply(own self, table: BlockStates, chunk: mut Chunk) {
-        let TerrainRecord { id: _, states: states, biomes: kept, noise: edits } = self
+        let TerrainRecord { id: _, states: states, biomes: kept, noise: edits, edits: terrain } = self
         var biomes = kept
         var noise = edits
         // Popped from the back, so each section's blocks move into it.
@@ -126,6 +189,16 @@ impl TerrainRecord {
             i += 1
         }
         chunk = Chunk.of(chunk.min_y(), sections)
+        if let given = terrain {
+            var heights = List<(i32, List<i32>)>()
+            for (kind, offsets) in given.heights {
+                var columns = List<i32>()
+                for offset in offsets { columns.push(chunk.min_y() + offset) }
+                chunk.hold_heights(kind, columns)
+                heights.push((kind, columns))
+            }
+            chunk.terrain_edits = some(Shared(TerrainEdits { heights: heights, entities: given.entities, block_entities: given.block_entities }))
+        }
     }
 }
 
@@ -156,7 +229,7 @@ fn read_record(r: mut Reader, table: BlockStates, sections: usize) -> TerrainRec
     if kind == VANILLA {
         return TerrainRecord { id: none, states: List<PalettedContainer>(), biomes: List<BiomeContainer?>() }
     }
-    if kind != REPLACED and kind != REPLACED_QUARTS {
+    if kind != REPLACED and kind != REPLACED_QUARTS and kind != REPLACED_EDITS {
         fail damaged("the record's kind is {kind}")
     }
     let id = try r.raw_string(MAX_ID)
@@ -211,7 +284,7 @@ fn read_record(r: mut Reader, table: BlockStates, sections: usize) -> TerrainRec
         } else {
             biomes.push(none)
         }
-        if kind == REPLACED_QUARTS and try r.bool() {
+        if kind != REPLACED and try r.bool() {
             var cells = PalettedContainer.new(0, table.noise_biome_strategy())
             for q in 0..64 {
                 let biome = try r.varint()
@@ -225,12 +298,68 @@ fn read_record(r: mut Reader, table: BlockStates, sections: usize) -> TerrainRec
             noise.push(none)
         }
     }
-    return TerrainRecord { id: some(id), states: states, biomes: biomes, noise: noise }
+    var edits: TerrainEdits? = none
+    if kind == REPLACED_EDITS {
+        let maps = try r.count(usize.wrap(HEIGHTMAP_KINDS))
+        var heights = List<(i32, List<i32>)>()
+        var seen = Set<i32>()
+        for _ in 0..maps {
+            let which = try r.varint()
+            if which < 0 or which >= HEIGHTMAP_KINDS or seen.contains(which) { fail damaged(String("invalid terrain heightmap kind")) }
+            seen.insert(which)
+            var columns = List<i32>()
+            for _ in 0..256 {
+                let offset = try r.varint()
+                if offset < 0 or offset > i32.wrap(sections) * 16 { fail damaged(String("terrain heightmap goes outside the chunk")) }
+                columns.push(offset)
+            }
+            heights.push((which, columns))
+        }
+        let entities = try read_tags(mut r)
+        let block_entities = try read_tags(mut r)
+        edits = some(TerrainEdits { heights: heights, entities: entities, block_entities: block_entities })
+    }
+    return TerrainRecord { id: some(id), states: states, biomes: biomes, noise: noise, edits: edits }
 }
 
 // The key a chunk's record is held by.
 fn held_key(x: i32, z: i32) -> i64 {
     return (i64(z) << 32) | (i64(x) & 0xffffffff)
+}
+
+pub struct RecordedStarts {
+    pub id: String
+    pub output: List<u8>
+    pub rejected: String? = none
+}
+
+pub fn encode_recorded_starts(record: RecordedStarts) -> List<u8> {
+    var w = Writer.new()
+    w.u8(FORMAT)
+    w.u8(if record.rejected == none { STRUCTURE_STARTS } else { REJECTED_STARTS })
+    w.raw_string(record.id)
+    if let reason = record.rejected {
+        w.raw_string(reason)
+    } else {
+        w.byte_array(record.output)
+    }
+    return w.into_bytes()
+}
+
+fn read_recorded_starts(bytes: List<u8>) -> RecordedStarts ! DecodeError {
+    var r = Reader.new(bytes.copy())
+    _ = try r.u8()
+    _ = try r.u8()
+    let id = try r.raw_string(MAX_ID)
+    var output = List<u8>()
+    var rejected: String? = none
+    if bytes[1] == REJECTED_STARTS {
+        rejected = some(try r.raw_string(MAX_START_BYTES))
+    } else {
+        output = try r.byte_array(MAX_START_BYTES)
+    }
+    if r.left() != 0 { fail damaged("trailing data after recorded structure starts") }
+    return RecordedStarts { id: id, output: output, rejected: rejected }
 }
 
 /// The generator thread keeps a worker's result as long as the scheduler keeps its undecorated
@@ -266,6 +395,8 @@ impl PendingTerrain {
 
 struct Held {
     records: Map<i64, TerrainRecord> = Map<i64, TerrainRecord>()
+    stages: Map<(u32, i64), (TerrainRecord, bool)> = Map<(u32, i64), (TerrainRecord, bool)>()
+    starts: Map<i64, RecordedStarts> = Map<i64, RecordedStarts>()
     missing: String? = none
     // Whether its generator works for a lookup or placement, not a chunk's own generation
     // (CAL-1696).
@@ -317,7 +448,34 @@ impl TerrainTape {
     /// which stops a replay: the record's damaged, names a provider the replay didn't select, or
     /// more chunks' records are held than `MAX_HELD`.
     pub fn take_in(self, x: i32, z: i32, bytes: List<u8>, table: BlockStates, sections: usize, ids: List<String>) -> String? {
-        let record = match decode_terrain(bytes, table, sections) {
+        if bytes.len() >= 2 and bytes[0] == FORMAT and (bytes[1] == STRUCTURE_STARTS or bytes[1] == REJECTED_STARTS) {
+            let starts = match read_recorded_starts(bytes) {
+                ok(got) => got,
+                err(e) => return some("the recording's structure starts for chunk {x}, {z} are damaged: {e.message}"),
+            }
+            if not ids.contains(starts.id.copy()) {
+                return some("the recording's structure starts for chunk {x}, {z} name provider {starts.id}, which the replay didn't select for the dimension")
+            }
+            var held = self.take_held()
+            let key = held_key(x, z)
+            let fits = held.starts.contains(key) or held.starts.len() < MAX_HELD
+            if fits { held.starts.insert(key, starts) }
+            self.put_back(held)
+            if not fits { return some("the log has starts for more than {MAX_HELD} chunks the replay's generator hasn't made") }
+            return none
+        }
+        let stage: u32? = if bytes.len() < 2 or bytes[0] != FORMAT { none } else {
+            match bytes[1] & ~SKIPPED_VANILLA {
+                BIOMES => some(WORLDGEN_STAGE_BIOMES),
+                SURFACE_AND_CARVERS => some(WORLDGEN_STAGE_SURFACE_AND_CARVERS),
+                NOISE_TERRAIN => some(WORLDGEN_STAGE_TERRAIN),
+                FEATURES => some(WORLDGEN_STAGE_FEATURES),
+                INITIAL_MOBS => some(WORLDGEN_STAGE_INITIAL_MOBS),
+                _ => none,
+            }
+        }
+        let body = if stage != none { bytes[2..bytes.len()].copy() } else { bytes.copy() }
+        let record = match decode_terrain(body, table, sections) {
             ok(r) => r,
             err(e) => return some("the terrain the recording's generator made of chunk {x}, {z} is damaged: {e}"),
         }
@@ -326,10 +484,47 @@ impl TerrainTape {
                 return some("the recording's generator made chunk {x}, {z} with terrain provider {id}, which the replay didn't select for the dimension")
             }
         }
+        if let which = stage {
+            if record.id == none { return some("the recording's stage {which} for chunk {x}, {z} has no provider") }
+            var held = self.take_held()
+            let key = (which, held_key(x, z))
+            let fits = held.stages.contains(key) or held.stages.len() < MAX_HELD
+            if fits { held.stages.insert(key, (record, bytes[1] & SKIPPED_VANILLA == 0)) }
+            self.put_back(held)
+            if not fits { return some("the log has more than {MAX_HELD} unconsumed chunk-stage results") }
+            return none
+        }
         if not self.hold(x, z, record) {
             return some("the log has terrain for more than {MAX_HELD} chunks the replay's generator hasn't made")
         }
         return none
+    }
+
+    pub fn take_starts(self, x: i32, z: i32) -> RecordedStarts? {
+        var held = self.take_held()
+        let record: RecordedStarts? = if held.lookup { none } else { held.starts.remove(held_key(x, z)) }
+        self.put_back(held)
+        return record
+    }
+
+    fn take_stage(self, stage: u32, x: i32, z: i32) -> (TerrainRecord, bool)? {
+        var held = self.take_held()
+        let record: (TerrainRecord, bool)? = if held.lookup { none } else { held.stages.remove((stage, held_key(x, z))) }
+        self.put_back(held)
+        return record
+    }
+
+    fn peek_starts(self, x: i32, z: i32) -> RecordedStarts? {
+        let held = self.take_held()
+        let record = if let got = held.starts.find(held_key(x, z)) { some(got.copy()) } else { none }
+        self.put_back(held)
+        return record
+    }
+
+    fn reject_starts(self, problem: String) {
+        var held = self.take_held()
+        if held.missing == none { held.missing = some(problem.copy()) }
+        self.put_back(held)
     }
 
     /// Takes the record held for the chunk at `x`, `z`, if there is one.
@@ -375,7 +570,7 @@ impl TerrainTape {
     /// How many chunks' records it holds.
     pub fn len(self) -> usize {
         let held = self.take_held()
-        let n = held.records.len()
+        let n = held.records.len() + held.starts.len() + held.stages.len()
         self.put_back(held)
         return n
     }
@@ -396,6 +591,32 @@ impl ReplayTerrain {
 }
 
 impl TerrainProvider for ReplayTerrain {
+    fn claims_biomes(self) -> bool { return true }
+
+    fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk) -> TerrainResult {
+        var vanilla = true
+        return self.replace_chunk_stage(WORLDGEN_STAGE_BIOMES, x, z, states, source, mut chunk, mut vanilla)
+    }
+
+    fn claims_chunk_stage(self, stage: u32) -> bool {
+        return stage == WORLDGEN_STAGE_SURFACE_AND_CARVERS or stage == WORLDGEN_STAGE_TERRAIN or stage == WORLDGEN_STAGE_FEATURES or stage == WORLDGEN_STAGE_INITIAL_MOBS
+    }
+
+    fn replace_chunk_stage(self, stage: u32, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, vanilla: mut bool) -> TerrainResult {
+        let (record, used_vanilla) = self.tape.take_stage(stage, x, z) else return TerrainResult.Vanilla
+        let id = record.id.copy() else return TerrainResult.Vanilla
+        if stage == WORLDGEN_STAGE_INITIAL_MOBS {
+            if let edits = record.edits {
+                chunk.terrain_edits = some(Shared(edits.copy()))
+            }
+        } else {
+            if not used_vanilla { chunk = source.copy() }
+            record.apply(states, mut chunk)
+        }
+        vanilla = used_vanilla
+        return TerrainResult.Replaced(id)
+    }
+
     fn capacity(self) -> bool { return true }
     fn queue(self, joining: bool) { _ = joining }
     fn batch(self, opening: bool) {
@@ -408,6 +629,16 @@ impl TerrainProvider for ReplayTerrain {
 
     fn active(self) -> bool {
         return true
+    }
+
+    fn recorded_starts(self, x: i32, z: i32, peek: bool) -> StartOutput? {
+        let got = if peek { self.tape.peek_starts(x, z) } else { self.tape.take_starts(x, z) }
+        let record = got else return none
+        return some(StartOutput { id: record.id, bytes: record.output, rejected: record.rejected })
+    }
+
+    fn reject_recorded_starts(self, problem: String) {
+        self.tape.reject_starts(problem)
     }
 
     fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> TerrainResult {

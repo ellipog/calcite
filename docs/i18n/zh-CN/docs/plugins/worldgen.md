@@ -36,21 +36,25 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 ## 何时运行 {#when-it-runs}
 
-满足以下所有条件时，插件获得 `worldgen` 功能，其声明才有效：
-
-- 它是 Calcite 依据 SDK 从源码编译的原生插件，SDK 导出宿主调用它所用的工作线程表。
-- 它列在 `trusted-source-plugins` 中，且不在 `trusted-plugins` 中。`trusted-plugins` 中的插件即使从源码编译也不会获得该功能，预编译库和 WASM 插件同样不会。
-- 服务器没有在录制输入，也没有在回放录制。
+原生提供者必须使用 SDK 的工作线程表从源码构建，并列在 `trusted-source-plugins` 而非 `trusted-plugins` 中。启用 Wasmtime 和地形生成时，也可以运行 WASM 提供者。录制会保存已提交的地形结果；回放读取这些结果，不调用提供者。
 
 没有该功能时，`provider_claim` 以 `unsupported` 失败，插件无法加载。无论有没有该功能，`@override` 都会在插件加载时声明，因此可选的提供者需要自己注册。一种做法是把提供者放进单独的插件。另一种做法保留一个插件：手写一个 `Part`，让它的 `part_target` 只在 `has_feature(FEATURE_WORLDGEN)` 为真时调用生成的提供者的 `part_target`，并把 `part_call` 转发给它。
 
-提供者替换原版的 `terrain` 阶段，该阶段负责填充方块状态。原版仍会运行其他阶段：之前的生物群系，以及之后的地表规则、雕刻器、地物和生物。宿主目前不会在这些阶段调用提供者。
+旧式维度声明只替换原版负责填充方块状态的 `terrain` 阶段。
+
+`initial_mobs` 包装器可以保留或抑制原版生物生成，并用 `worldgen_add_entity` 添加实体，但不能查看或改写原版生成的生物。原版仍在光照计算完成后生成生物，提供者添加的实体使用常规 ID 和种子。回放使用已录制的生成决定和实体。
+
+显式注册函数 `worldgen_claim` 使用阶段位掩码。地表规则和雕刻在掩码中合为一个阶段 `surface_and_carvers`。原版交错执行这两项操作，因此不能分别声明。仅转发给原版的包装器必须生成与原版完全相同的区块。
+
+目前，出生点选择和结构查找仅支持替换。包装掩码包含任一操作时会返回 `bad_argument`。
+
+对于 `structure_starts`，替换提供者通过 `invocation_output` 返回一个保存格式的结构起点 NBT 列表。任一起点无效都会导致整个结果被拒绝，并产生警告。只有明确请求时才使用原版逻辑。回放使用已录制的输出，不再调用提供者；从存档重新加载时，结构起点保持不变。
 
 调用会同时在多个工作线程上运行，因此提供者不能在调用之间保留状态。区块所需的一切都来自阶段、种子和区块自身的区块段。失败或出错的调用会计入插件的故障上限。插件被禁用后，后续区块由下一个声明者或原版生成。
 
 ## 调用 {#calls}
 
-只有 `WorldgenCtx` 有这些调用。从其他作用域通过 ABI 调用时，它们以 `wrong_scope` 失败。在不是区块阶段的世界生成调用中，例如宿主日后调用的 `spawn_position` 操作或区块存储操作，`worldgen_stage`、`worldgen_seed` 和两个区块段调用以 `wrong_phase` 失败。
+只有 `WorldgenCtx` 有这些调用。从其他作用域通过 ABI 调用时，它们以 `wrong_scope` 失败。在不是区块阶段的世界生成调用中，例如宿主日后调用的 `spawn_position` 操作或区块存储操作，区块阶段调用以 `wrong_phase` 失败。
 
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
@@ -58,12 +62,16 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 | `worldgen_seed()` | 一个 `u64` 种子，由世界种子、插件 ID、区块和阶段生成，每次生成该区块时都相同。 | |
 | `worldgen_section_read(section_y)` | 一个 `ChunkSection`：按索引 `(y * 16 + z) * 16 + x` 排列的 4096 个方块状态 ID、64 个生物群系 ID，以及非空气方块数。`section_y` 是区块段的索引，即方块 Y 除以 16。 | 区块段超出世界范围时返回 `bad_argument`。 |
 | `worldgen_section_write(section_y, section)` | 无。宿主会重新计算 `non_air`。 | 区块段超出世界范围，或方块状态 ID、生物群系 ID 未知时返回 `bad_argument`。`states` 或 `biomes` 长度错误，或 `reserved` 不为 0 时返回 `bad_layout`。 |
-| `worldgen_heightmap_write(heightmap, heights)` | 无。 | `unsupported`。 |
-| `worldgen_add_entity(kind, at, nbt)` | 无。 | `unsupported`。 |
-| `worldgen_add_block_entity(pos, nbt)` | 无。 | `unsupported`。 |
+| `worldgen_heightmap_write(heightmap, heights)` | 无。 | 按 `z * 16 + x` 排列的 256 个小端序 `i32` 高度，表示第一个空闲方块，范围为 `min_y` 到 `min_y + height`，含两端。 |
+| `worldgen_add_entity(kind, at, nbt)` | 无。 | 坐标必须在区块内。附加 NBT 可以为空，或是一个不含乘客的无名复合标签。宿主设置类型和坐标。 |
+| `worldgen_add_block_entity(pos, nbt)` | 无。 | 携带已知方块实体 `id` 的无名复合标签。宿主使用指定坐标，仅当地形生成后该坐标有匹配方块时才保留结果。 |
 | `worldgen_density(function, x, y, z)` | 某个方块处的密度。 | `unsupported`。 |
 
-宿主尚未实现：`worldgen_heightmap_write`、`worldgen_add_entity`、`worldgen_add_block_entity`、`worldgen_density`。它们返回 `unsupported`。
+`worldgen_sections_read()` 和 `worldgen_sections_write(bytes)` 一次传输整个阶段的区块段。缓冲区包含从下到上排列的恰好 `height / 16` 条小端序 `ChunkSection` 记录。使用 `ChunkSection.decode_all` 和 `ChunkSection.encode_all` 转换。读取包括待提交的写入；批量写入被拒绝时不会替换任何待提交的区块段。
+
+调用成功后才应用区块段、高度图和实体的更改。
+
+宿主尚未实现：`worldgen_density`。它返回 `unsupported`。
 
 `world_name` 在世界生成调用中同样可用，针对的是 `StageInfo` 中的世界。
 

@@ -1,11 +1,12 @@
 /// One generation callback sees an immutable chunk plus its own pending replacements.
 module plugin.worldgen
 
-import plugin.abi_v1.{AbiHandle, ChunkSection, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_OK, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_INITIAL_MOBS}
+import plugin.abi_v1.{AbiHandle, CHUNK_SECTION_SIZE, ChunkSection, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_OK, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_INITIAL_MOBS}
 import plugin.registries.{PluginRegistries, entry_of}
 import plugin.services.{mix}
+import plugin.worldgen_selection.{WORLDGEN_CHUNK_STAGES}
 import std.palette.{PalettedContainer}
-import world.chunk.{AIR_STATE, BlockStates, Chunk, HEIGHTMAP_KINDS, Section}
+import world.chunk.{AIR_STATE, BlockStates, Chunk, HEIGHTMAP_KINDS, Section, TerrainEdits}
 
 pub struct Generation {
     pub compact_terrain: bool = false
@@ -17,10 +18,21 @@ pub struct Generation {
 
 pub struct SectionEdits {
     pub rejected: bool = false
+    pub terrain: TerrainEdits = TerrainEdits()
     writes: Map<usize, ChunkSection> = Map<usize, ChunkSection>()
 }
 
 impl Generation {
+    pub fn chunk(self) -> Chunk {
+        return self.source.copy()
+    }
+
+    pub fn with_source(self, chunk: own Chunk) -> Generation {
+        var next = self.copy()
+        next.source = chunk
+        return next
+    }
+
     pub fn seed_stage(mut self, world_seed: i64, plugin: String) {
         self.seed = some(mix(u64.wrap(world_seed), "{plugin}\u{0}chunk {self.info.chunk_x} {self.info.chunk_z} stage {self.info.stage}"))
     }
@@ -36,7 +48,7 @@ impl Generation {
             fail STATUS_STALE_HANDLE
         }
         if info.reserved != 0 { fail STATUS_BAD_LAYOUT }
-        if info.stage > WORLDGEN_STAGE_INITIAL_MOBS or info.min_y != chunk.min_y() or info.height != i32.wrap(chunk.section_count()) * 16 or
+        if info.stage > WORLDGEN_STAGE_INITIAL_MOBS or (WORLDGEN_CHUNK_STAGES >> info.stage) & 1 == 0 or info.min_y != chunk.min_y() or info.height != i32.wrap(chunk.section_count()) * 16 or
             info.min_y < -2032 or i64(info.min_y) + i64(info.height) > 2032 or
             info.chunk_x < -1875000 or info.chunk_x >= 1875000 or info.chunk_z < -1875000 or info.chunk_z >= 1875000 {
             fail STATUS_BAD_ARGUMENT
@@ -48,6 +60,11 @@ impl Generation {
         let delta = i64(y) - i64(self.info.min_y >> 4)
         if delta < 0 or delta >= i64(self.info.height >> 4) { return none }
         return some(usize.wrap(delta))
+    }
+
+    pub fn contains(self, x: i32, y: i32, z: i32) -> bool {
+        return x >> 4 == self.info.chunk_x and z >> 4 == self.info.chunk_z and
+            y >= self.info.min_y and y < self.info.min_y + self.info.height
     }
 
     fn biome(self, index: usize, cell: i32) -> u32 {
@@ -94,6 +111,32 @@ impl Generation {
         return STATUS_OK
     }
 
+    pub fn read_sections(self, edits: SectionEdits, out: mut List<u8>) {
+        let count = self.source.section_count()
+        out.reserve(count * CHUNK_SECTION_SIZE)
+        for i in 0usize..count {
+            var section = ChunkSection()
+            _ = self.read(edits, (self.info.min_y >> 4) + i32.wrap(i), mut section)
+            section.put(mut out)
+        }
+    }
+
+    pub fn write_sections(self, edits: mut SectionEdits, bytes: List<u8>) -> i32 {
+        let count = self.source.section_count()
+        if bytes.len() != count * CHUNK_SECTION_SIZE { return STATUS_BAD_LAYOUT }
+        var staged = SectionEdits()
+        for i in 0usize..count {
+            let section = ChunkSection.read(bytes, i * CHUNK_SECTION_SIZE)
+            let status = self.write(mut staged, (self.info.min_y >> 4) + i32.wrap(i), section)
+            if status != STATUS_OK {
+                if staged.rejected { edits.rejected = true }
+                return status
+            }
+        }
+        edits.writes = staged.writes
+        return STATUS_OK
+    }
+
     fn replacement(self, index: usize, data: ChunkSection) -> Section {
         let old = self.source.section(index)
         var biomes = old.biomes()
@@ -116,7 +159,14 @@ impl Generation {
 
     /// Publish once, with fresh counts, tick mask and heightmaps, never stale packed data.
     pub fn commit(self, edits: SectionEdits, chunk: mut Chunk) {
-        if edits.writes.is_empty() { return }
+        let terrain = edits.terrain.copy()
+        if not terrain.heights.is_empty() or not terrain.entities.is_empty() or not terrain.block_entities.is_empty() {
+            chunk.terrain_edits = some(Shared(terrain.copy()))
+        }
+        if edits.writes.is_empty() {
+            for (kind, heights) in terrain.heights { chunk.hold_heights(kind, heights) }
+            return
+        }
         var sections = List<Section>()
         for i in 0..self.source.section_count() {
             sections.push(if edits.writes.contains(i) { self.replacement(i, edits.writes[i]) } else { self.source.section(i) })
@@ -128,6 +178,8 @@ impl Generation {
             if self.source.holds_heightmap(kind) { next.hold_heightmap(kind) }
         }
         next.prime_heightmaps(self.table, kinds)
+        for (kind, heights) in terrain.heights { next.hold_heights(kind, heights) }
+        next.terrain_edits = chunk.terrain_edits.copy()
         chunk = next
     }
 }

@@ -384,7 +384,7 @@ An entity is about to take damage.
 
 ## entity_death
 
-A living entity died.
+A mob died.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -394,7 +394,7 @@ A living entity died.
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `killer` | [`handle:player`](README.md#handles) | no | The player who hurt it in the last 100 ticks, if any. Optional. |
-| `weapon` | `item` | no | What the killer held, as a snapshot. Optional. |
+| `weapon` | `item` | no | The killer's weapon at death, as a snapshot. Optional. |
 | `drops` | `list:item` | yes | What it drops. |
 | `xp` | `i32` | yes | The experience it drops. |
 
@@ -725,3 +725,20 @@ A player asked for a command's suggestions. The host sends the first 1000 left a
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `command` | `str` | no | What they typed, without the slash. |
 | `suggestions` | `list:str` | yes | The suggestions, each replacing the same range of the command. |
+
+## virtual_interact
+
+A player attacked or used a spawned fake entity. Only its owning plugin receives this event, on the client budget. There is no vanilla entity action. The hand, hit and secondary fields are client-supplied.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 52 | 1.0 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `object` | [`handle:virtual_object`](README.md#handles) | no | The live fake entity's virtual object, not its network ID. |
+| `action` | [`enum:VirtualInteractAction`](types.md#virtualinteractaction) | no | Attack or interact. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand used, omitted for an attack. Optional. |
+| `hit` | `vec3` | no | The hit position relative to the entity, omitted for an attack. Optional. |
+| `secondary` | `bool` | no | Whether the player held sneak, omitted for an attack. Optional. |

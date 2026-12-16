@@ -36,21 +36,25 @@ La reclamación funciona como en [Proveedores](providers.md): requiere la capaci
 
 ## Cuándo se ejecuta {#when-it-runs}
 
-Un plugin obtiene la característica `worldgen`, y su reclamación funciona, cuando se cumple todo lo siguiente:
-
-- Es un plugin nativo que Calcite compila desde el código fuente con el SDK, que exporta la tabla de workers a través de la que el host lo llama.
-- Está en `trusted-source-plugins` y no en `trusted-plugins`. Un plugin de `trusted-plugins` no la obtiene, aunque se compile desde el código fuente, y tampoco las bibliotecas precompiladas ni los plugins WASM.
-- El servidor no está grabando entradas ni reproduciendo una grabación.
+Los proveedores nativos deben compilarse desde el código fuente con la tabla de workers del SDK y figurar en `trusted-source-plugins`, no en `trusted-plugins`. Los proveedores WASM pueden ejecutarse si Wasmtime y la generación de terreno están activados. Las grabaciones guardan el terreno aplicado; la reproducción lee esos resultados sin llamar al proveedor.
 
 Sin la característica, `provider_claim` falla con `unsupported` y el plugin no carga. `@override` hace su reclamación mientras el plugin carga, esté o no la característica, así que un proveedor que deba ser opcional necesita su propio registro. Una forma es poner el proveedor en un plugin aparte. Otra mantiene un solo plugin: implementa `Part` a mano, haz que su `part_target` llame al `part_target` del proveedor generado solo cuando `has_feature(FEATURE_WORLDGEN)` sea verdadero y reenvía `part_call` a él.
 
-El proveedor reemplaza la etapa `terrain` de vanilla, que rellena los estados de bloque. Vanilla sigue ejecutando las demás etapas: los biomas antes que ella, y las reglas de superficie, los carvers, las features y los mobs después. El host aún no llama al proveedor para esas etapas.
+Una reclamación de dimensión antigua solo reemplaza la etapa `terrain` de vanilla, que rellena los estados de bloque.
+
+Una envoltura de `initial_mobs` puede mantener u omitir la aparición de mobs de vanilla y añadir entidades con `worldgen_add_entity`, pero no puede inspeccionar ni modificar los mobs de vanilla. Vanilla sigue generando sus mobs después de la iluminación. Las entidades del proveedor usan los identificadores y semillas habituales. La reproducción usa la decisión y las entidades grabadas.
+
+El registro explícito con `worldgen_claim` usa una máscara de etapas. En esa máscara, las reglas de superficie y el tallado forman una sola etapa, `surface_and_carvers`. Vanilla intercala ambas operaciones, por lo que no se pueden reclamar por separado. Una envoltura que solo delega en vanilla debe producir exactamente el mismo chunk que vanilla.
+
+Por ahora, la selección del punto de aparición y la búsqueda de estructuras solo admiten reemplazos. Una máscara de envoltura que incluya cualquiera de estas operaciones devuelve `bad_argument`.
+
+Para `structure_starts`, un reemplazo devuelve mediante `invocation_output` una lista NBT de inicios de estructuras en el formato de guardado. Un inicio inválido descarta el resultado completo y genera una advertencia. Solo se usa vanilla si se solicita explícitamente. La reproducción usa el resultado grabado sin llamar al proveedor, y los inicios se recargan sin cambios desde el mundo guardado.
 
 Las llamadas se ejecutan en varios hilos de trabajo a la vez, así que el proveedor no debe conservar estado entre ellas. Todo lo que necesita un chunk sale de la etapa, la semilla y las propias secciones del chunk. Una llamada que falla o produce un fallo grave cuenta para el límite de fallos del plugin, y una vez que el plugin queda desactivado, la siguiente reclamación o vanilla generan los chunks posteriores.
 
 ## Llamadas {#calls}
 
-Solo un `WorldgenCtx` las tiene. Llamadas a través de la ABI desde otro ámbito, fallan con `wrong_scope`. En una llamada de worldgen que no es una etapa de chunk, como la operación `spawn_position` o una operación de almacenamiento de chunks cuando el host empiece a hacer esas llamadas, `worldgen_stage`, `worldgen_seed` y las dos llamadas de secciones fallan con `wrong_phase`.
+Solo un `WorldgenCtx` las tiene. Llamadas a través de la ABI desde otro ámbito, fallan con `wrong_scope`. En una llamada de worldgen que no es una etapa de chunk, como la operación `spawn_position` o una operación de almacenamiento de chunks cuando el host empiece a hacer esas llamadas, las llamadas de etapa de chunk fallan con `wrong_phase`.
 
 | Llamada | Devuelve | Falla con |
 | --- | --- | --- |
@@ -58,12 +62,16 @@ Solo un `WorldgenCtx` las tiene. Llamadas a través de la ABI desde otro ámbito
 | `worldgen_seed()` | Una semilla `u64` derivada de la semilla del mundo, el ID del plugin, el chunk y la etapa, igual cada vez que se genera el chunk. | |
 | `worldgen_section_read(section_y)` | Una `ChunkSection`: 4096 IDs de estado de bloque en el índice `(y * 16 + z) * 16 + x`, 64 IDs de bioma y el número de bloques que no son aire. `section_y` es el índice de la sección, la Y del bloque dividida entre 16. | `bad_argument` para una sección fuera del mundo. |
 | `worldgen_section_write(section_y, section)` | Nada. El host vuelve a contar `non_air`. | `bad_argument` para una sección fuera del mundo o un ID de estado o de bioma desconocido. `bad_layout` si `states` o `biomes` tienen una longitud incorrecta o `reserved` no es 0. |
-| `worldgen_heightmap_write(heightmap, heights)` | Nada. | `unsupported`. |
-| `worldgen_add_entity(kind, at, nbt)` | Nada. | `unsupported`. |
-| `worldgen_add_block_entity(pos, nbt)` | Nada. | `unsupported`. |
+| `worldgen_heightmap_write(heightmap, heights)` | Nada. | 256 alturas `i32` little-endian del primer bloque libre, en orden `z * 16 + x`, entre `min_y` y `min_y + height`, ambos incluidos. |
+| `worldgen_add_entity(kind, at, nbt)` | Nada. | La posición debe estar dentro del chunk. El NBT adicional va vacío o contiene un compuesto sin nombre ni pasajeros. El host fija el tipo y la posición. |
+| `worldgen_add_block_entity(pos, nbt)` | Nada. | Un compuesto sin nombre con un `id` de entidad de bloque conocido. El host usa la posición indicada y solo conserva el resultado si el terreno final contiene allí un bloque del tipo correspondiente. |
 | `worldgen_density(function, x, y, z)` | La densidad en un bloque. | `unsupported`. |
 
-Aún no están en el host: `worldgen_heightmap_write`, `worldgen_add_entity`, `worldgen_add_block_entity`, `worldgen_density`. Devuelven `unsupported`.
+`worldgen_sections_read()` y `worldgen_sections_write(bytes)` transfieren una etapa entera. El búfer contiene exactamente `height / 16` registros `ChunkSection` consecutivos en orden little-endian, de abajo arriba. Usa `ChunkSection.decode_all` y `ChunkSection.encode_all` para convertirlo. La lectura incluye las escrituras pendientes; una escritura en bloque rechazada no sustituye ninguna sección pendiente.
+
+Las secciones, los mapas de altura y las entidades solo se aplican si la llamada termina con éxito.
+
+Aún no están en el host: `worldgen_density`. Devuelve `unsupported`.
 
 `world_name` también funciona en una llamada de worldgen, para el mundo de `StageInfo`.
 

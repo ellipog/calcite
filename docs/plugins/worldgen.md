@@ -36,21 +36,25 @@ The claim works as on [Providers](providers.md): it needs the `providers` capabi
 
 ## When it runs
 
-A plugin gets the `worldgen` feature, and its claim works, when all of these hold:
-
-- It's a native plugin Calcite compiles from source against the SDK, which exports the worker table the host calls it through.
-- It's listed in `trusted-source-plugins` and not in `trusted-plugins`. A plugin in `trusted-plugins` doesn't get it, even one compiled from source, and neither do prebuilt libraries or WASM plugins.
-- The server isn't recording inputs or replaying a recording.
+Native providers must be built from source with the SDK worker table and listed in `trusted-source-plugins`, not `trusted-plugins`. WASM providers can run when Wasmtime and live terrain are enabled. Recordings keep committed terrain results; replay reads those results without calling the provider.
 
 Without the feature `provider_claim` fails with `unsupported` and the plugin doesn't load. `@override` makes its claim while the plugin loads, whether the feature is there or not, so a provider that should be optional needs its own registration. One way is a plugin of its own for the provider. Another keeps one plugin: implement `Part` by hand, have its `part_target` call the generated provider's `part_target` only when `has_feature(FEATURE_WORLDGEN)` is true, and forward `part_call` to it.
 
-The provider replaces vanilla's `terrain` stage, which fills the block states. Vanilla still runs the other stages: biomes before it, and surface rules, carvers, features and mobs after it. The host doesn't call the provider for those stages yet.
+A legacy dimension claim replaces only vanilla's `terrain` stage, which fills the block states.
+
+An `initial_mobs` wrapper can keep or suppress vanilla spawning and add entities with `worldgen_add_entity`, but cannot inspect or rewrite vanilla's mobs. Vanilla spawning still runs after lighting; provider entities use the normal entity IDs and seeds. Replay uses the recorded spawn decision and entities.
+
+The explicit `worldgen_claim` registration uses a stage mask. In that mask, surface rules and carving form one stage, `surface_and_carvers`. Vanilla interleaves them, so they cannot be claimed separately. A wrapper that only forwards to vanilla must leave the chunk unchanged from vanilla.
+
+Spawn position and structure lookup are replace-only for now. A wrap mask that includes either operation returns `bad_argument`.
+
+For `structure_starts`, a replacement returns an NBT list of saved-format structure starts via `invocation_output`. An invalid start rejects the entire result with a warning. Vanilla is used only if explicitly requested. Replay uses the recorded output without calling the provider, and starts reload unchanged from the saved world.
 
 Calls run on several worker threads at once, so the provider must not keep state between them. Everything a chunk needs comes from the stage, the seed and the chunk's own sections. A call that fails or faults counts against the plugin's fault limit, and once it's disabled the next claim or vanilla generates later chunks.
 
 ## Calls
 
-Only a `WorldgenCtx` has these. Called through the ABI from another scope, they fail with `wrong_scope`. In a worldgen call that isn't a chunk stage, such as the `spawn_position` op or a chunk storage op once the host makes those calls, `worldgen_stage`, `worldgen_seed` and the two section calls fail with `wrong_phase`.
+Only a `WorldgenCtx` has these. Called through the ABI from another scope, they fail with `wrong_scope`. In a worldgen call that isn't a chunk stage, such as the `spawn_position` op or a chunk storage op once the host makes those calls, the chunk-stage calls fail with `wrong_phase`.
 
 | Call | Returns | Fails with |
 | --- | --- | --- |
@@ -58,12 +62,16 @@ Only a `WorldgenCtx` has these. Called through the ABI from another scope, they 
 | `worldgen_seed()` | A `u64` seed made from the world seed, the plugin's ID, the chunk and the stage, the same each time the chunk is generated. | |
 | `worldgen_section_read(section_y)` | A `ChunkSection`: 4096 block-state IDs at index `(y * 16 + z) * 16 + x`, 64 biome IDs, and the non-air count. `section_y` is the section's index, block Y divided by 16. | `bad_argument` for a section outside the world. |
 | `worldgen_section_write(section_y, section)` | Nothing. The host recounts `non_air`. | `bad_argument` for a section outside the world or an unknown state or biome ID. `bad_layout` if `states` or `biomes` has the wrong length or `reserved` isn't 0. |
-| `worldgen_heightmap_write(heightmap, heights)` | Nothing. | `unsupported`. |
-| `worldgen_add_entity(kind, at, nbt)` | Nothing. | `unsupported`. |
-| `worldgen_add_block_entity(pos, nbt)` | Nothing. | `unsupported`. |
+| `worldgen_heightmap_write(heightmap, heights)` | Nothing. | 256 little-endian `i32` first-free heights, in `z * 16 + x` order, between `min_y` and `min_y + height` inclusive. |
+| `worldgen_add_entity(kind, at, nbt)` | Nothing. | The position must be inside the chunk. Extra NBT is empty or one unnamed compound without passengers. The host sets the type and position. |
+| `worldgen_add_block_entity(pos, nbt)` | Nothing. | One unnamed compound with a known block entity `id`. The host uses the supplied position and keeps the result only if the finished terrain has a matching block there. |
 | `worldgen_density(function, x, y, z)` | The density at a block. | `unsupported`. |
 
-Not in the host yet: `worldgen_heightmap_write`, `worldgen_add_entity`, `worldgen_add_block_entity`, `worldgen_density`. They return `unsupported`.
+Read or write the whole stage with `worldgen_sections_read()` and `worldgen_sections_write(bytes)`. The buffer holds exactly `height / 16` consecutive `ChunkSection` records in little-endian order, bottom first. Use `ChunkSection.decode_all` and `ChunkSection.encode_all` to convert it. Reads include pending writes; a rejected bulk write does not replace any pending sections.
+
+Section, heightmap and entity effects are published only on success.
+
+Not in the host yet: `worldgen_density`. It returns `unsupported`.
 
 `world_name` also works in a worldgen call, for the world in `StageInfo`.
 

@@ -38,6 +38,9 @@
 /// each, as the rig's agent writes vanilla's with `trace`, to line their moves up (CAL-159);
 /// with `--entity-controls` too, each mob's line goes on with its move and look controls, as the
 /// agent's `controls` writes them (CAL-180).
+/// `--live-region-actors` enables read-only world actors and prints phase timings at exit.
+/// Gameplay still runs on the coordinator. Pass the flag again to exercise actors in replay
+/// (D21, D52).
 ///
 /// `--contain-test DIRECTIVES` panics inside the jobs whose panics are contained, as
 /// `server.contain` lists them, for the crash rig (CAL-1046).
@@ -80,16 +83,18 @@ import plugin.escape.{escaped}
 import plugin.notices.{entries, ops_chat}
 import plugin.pack.{describe, pack_plugin, warning}
 import server.config.{CalciteConfig, default_text}
-import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, suppressed_by_env as heartbeat_suppressed_by_env}
+import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, send_once as heartbeat_send_once, suppressed_by_env as heartbeat_suppressed_by_env}
 import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
 import server.i18n.{log_plugins_restore_aside, log_plugins_restore_aside_stuck, log_plugins_restore_kept, log_plugins_restore_not_done, log_plugins_restore_sessions_dropped, log_plugins_restore_stuck, log_plugins_restore_waiting, log_plugins_restore_waiting_held, log_plugins_restored, log_restart_plugin_state, log_threads, pack_done, pack_failed}
 import server.threads.{here as thread_plan}
-import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, is_hot, matches_running_build, prev_library_path, restart_after_wait, restart_way, rollback_binary, settle_update, update_undone}
+import server.updater.{RestartWay, StagedUpdate, UpdateEvent, UpdateMsg, Updater, http_get_bytes as updater_http_get_bytes, is_hot, matches_running_build, prev_library_path, restart_after_wait, restart_way, rollback_binary, settle_update, update_undone}
 import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
+import server.plugin_resource_pack.{settings as plugin_resource_pack_settings}
+import server.i18n.{log_plugin_resource_pack}
 import server.console.{ConsoleInput, ConsoleReader, StopNote}
 import server.dashboard.{ToConsole, can_draw, place_of}
-import server.link.{FileRead, Link}
+import server.link.{FileRead, Link, run_http_helper as link_run_http_helper}
 import server.log.{Accounts, Card, Entry, Level, Log, Look, OverloadTracker, Style}
 import server.management.{Job, Management, ToManagement, load_tls_keystore, origins_of, tls_keystore_password, valid_secret}
 import server.rpc.{notification}
@@ -120,8 +125,10 @@ import std.c.{CLibrary}
 import std.env.{args, os, variable}
 import std.fs.{absolute, append, is_file, make_dir_all, read, read_text, write}
 import std.io.{is_terminal}
+import std.pool.{set_workers}
 import std.path.{parent_dir}
 import std.net.{Certificate, Event, Net, NetError, Udp, Waker, close_socket}
+import std.io.{flush as io_flush, write as io_write}
 import std.term.{cooked, raw}
 import std.process.{Command, exit, processors}
 import std.signal.{Signal, handle, take}
@@ -1683,9 +1690,32 @@ fn tune_system_malloc() {
 
 pub fn main() ! String {
     tune_system_malloc()
+    let raw_args = args()
+    if raw_args.len() >= 4 and raw_args[0] == "--internal-http-get" {
+        let timeout_ms = u32.parse(raw_args[2].copy()) ?? 15000u32
+        let limit = usize.parse(raw_args[3].copy()) ?? 1048576usize
+        match updater_http_get_bytes(raw_args[1].copy(), timeout_ms, limit) {
+            ok(bytes) => {
+                io_write(bytes)
+                io_flush()
+                exit(0)
+            },
+            err(e) => {
+                eprintln(e)
+                exit(1)
+            },
+        }
+    }
+    if raw_args.len() >= 1 and raw_args[0] == "--internal-http-link" {
+        exit(if link_run_http_helper() { 0 } else { 1 })
+    }
+    if raw_args.len() >= 4 and raw_args[0] == "--internal-http-post" {
+        let timeout_ms = u32.parse(raw_args[3].copy()) ?? 5000u32
+        exit(if heartbeat_send_once(raw_args[1].copy(), raw_args[2].copy(), timeout_ms) { 0 } else { 1 })
+    }
     let started = unsafe { Timestamp.now() }
     // Calcite's own options, and the rest, which are vanilla's (CAL-507).
-    let parts = split(args())
+    let parts = try split(args())
     let arguments = parts.calcite
     // The holder a hot restart leaves in the server's place, which opens no log (CAL-909).
     if let fd = flag(arguments, "--hold") {
@@ -2053,6 +2083,20 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         net = some(n)
     }
     var link = made else return
+    if not link.replaying() {
+        link.http_exe = program_path(flag(arguments, "--program"))
+    }
+    let packet_dump = variable("CALCITE_LOCKSTEP_PACKETS")
+    if let path = packet_dump {
+        try link.dump_packets(path.copy())
+        if let text = variable("CALCITE_LOCKSTEP_POOL") {
+            let count = usize.parse(text) ?? 0
+            if count == 0 {
+                fail "CALCITE_LOCKSTEP_POOL must be positive"
+            }
+            set_workers(count)
+        }
+    }
     // Vanilla draws a random seed as it reads server.properties, if `level-seed` is empty. It's
     // a new world's; a world that has one keeps its own.
     var seed = parse_seed(props.level_seed) ?? random_seed(link.random(8))
@@ -2803,6 +2847,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     }
     let world_kind = language.get_or_default("generator.minecraft.{preset}", String(preset))
     var network = Network.new(link, status_info(props, none), settings, language, services, configuration, world)
+    if packet_dump != none {
+        network.watch_lockstep_topology()
+    }
+    if arguments.contains("--live-region-actors") {
+        network.enable_live_actors()
+    }
     network.set_locale(server_locale, locale_auto)
     // Before the plugins, which are handed the item codecs as they're installed.
     if let facts = warm_facts.take() {
@@ -2927,7 +2977,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         network.open_saving(PlayerFiles.open(f), f.path.copy())
     }
     network.use_stores(stores)
-    network.open_world(regions)
+    network.open_world(regions, arguments.contains("--deterministic-saves"))
     network.open_entities(entity_folders)
     network.open_pois(poi_folders)
     // Then the rescue journal, on the saver's thread and each entity thread, once the world's open
@@ -3204,6 +3254,14 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // A replay has neither.
     var query: Query? = none
     var rcon: Rcon? = none
+    match plugin_resource_pack_settings(config.plugin_resource_pack_bind, config.plugin_resource_pack_url) {
+        ok(some(pack_settings)) => network.start_plugin_resource_pack(pack_settings),
+        ok(none) => {},
+        err(e) => {
+            let loc = out.locale()
+            say(mut out, Level.Warn, log_plugin_resource_pack(loc, e), Look.Plain)
+        },
+    }
     if let n = net {
         var threads = 0
         if props.enable_query {
@@ -3257,6 +3315,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
 
     if let path = replaying {
         try replay(mut network, path, mut out)
+        if packet_dump != none {
+            try network.finish_lockstep_dump()
+        }
+        if let report = network.live_actor_report() {
+            println(report)
+        }
         if let saved = network.finish_cli_profile() {
             info(mut out, "Wrote replay profile to {saved}")
         }
@@ -3309,17 +3373,23 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // (CAL-909), and its holder, where there is one, hears its signals.
     restarter.folder = folder.take()
     restarter.watch_holder(net!)
+    let update_exe = restarter.target_program(config.restart_binary.copy())
+    restarter.set_update_exe(update_exe.copy())
     var heartbeat: Heartbeat? = none
     if config.heartbeat and not config.rig_gate and config.level_random_seed.is_empty() and not heartbeat_suppressed_by_env() {
         say(mut out, Level.Info, console_heartbeat(server_locale, HEARTBEAT_URL), Look.Plain)
-        heartbeat = some(Heartbeat.start(String(HEARTBEAT_URL), String(HEARTBEAT_ID_FILE), HEARTBEAT_INITIAL_DELAY_MS, HEARTBEAT_INTERVAL_MS))
+        heartbeat = some(Heartbeat.start_with_exe(update_exe.copy(), String(HEARTBEAT_URL), String(HEARTBEAT_ID_FILE), HEARTBEAT_INITIAL_DELAY_MS, HEARTBEAT_INTERVAL_MS))
     }
-    let update_exe = restarter.target_program(config.restart_binary.copy())
-    restarter.set_update_exe(update_exe.copy())
     let auto_update_mode = if config.rig_gate or not config.level_random_seed.is_empty() or heartbeat_suppressed_by_env() { String("off") } else { config.auto_update.copy() }
     var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, config.auto_upgrade, server_locale, config.plugin_directory()))
     var cold_exec = false
     run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, hang_diag, hang_diag_waker_rx, responder, mut restarter, mut updater, update_exe.copy(), config.auto_update_when.copy(), mut cold_exec, mut out)
+    if packet_dump != none {
+        try network.finish_lockstep_dump()
+    }
+    if let report = network.live_actor_report() {
+        println(report)
+    }
     if let d = mut network.driver.value { d.host.shutdown() }
     network.clear_plugin_players()
     plugin_notices(mut network, mut out)
@@ -3365,6 +3435,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         network.close_management()
         t.join()
     }
+    network.stop_plugin_resource_pack()
     // The holder, where one holds the server's place, ends with it (CAL-909).
     restarter.say_exit(net!, 0)
     if cold_exec {
@@ -3777,13 +3848,15 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             // Forward `update` / `upgrade` commands to the background updater and apply ready
             // events (CAL-1544, CAL-1545, CAL-1559).
             if let inherited = restarter.take_inherited_update() {
-                if not matches_running_build(inherited.tag.copy(), inherited.commit.copy()) {
+                if inherited.cold or not matches_running_build(inherited.tag.copy(), inherited.commit.copy()) {
                     let loc = out.locale()
                     say(mut out, Level.Info, updater_handoff_received(loc, inherited.tag.copy(), inherited.wait_empty), Look.Plain)
-                    if let u = updater.take() {
-                        var up = u
-                        up.send(UpdateMsg.RememberStaged { tag: inherited.tag.copy(), commit: inherited.commit.copy() })
-                        updater = some(up)
+                    if not inherited.cold {
+                        if let u = updater.take() {
+                            var up = u
+                            up.send(UpdateMsg.RememberStaged { tag: inherited.tag.copy(), commit: inherited.commit.copy() })
+                            updater = some(up)
+                        }
                     }
                     if inherited.wait_empty {
                         waiting_empty_update = some(inherited)
@@ -3846,6 +3919,18 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                             cold_exec = true
                             network.stop_for_upgrade_version(target_version)
                         },
+                        UpdateEvent.ReadyColdPluginUpdate { tag, commit, with_binary } => {
+                            if with_binary {
+                                keep_old_wasmtime(mut network, update_exe.copy(), tag == "previous")
+                            }
+                            if restarter.prewarming() {
+                                restarter.cancel_prewarm()
+                                network.preflush_clear()
+                                network.set_restarting(false)
+                            }
+                            waiting_empty_update = none
+                            waiting_restart_update = some(StagedUpdate { tag: tag, commit: commit, wait_empty: false, cold: true })
+                        },
                     }
                 }
                 updater = some(up)
@@ -3853,7 +3938,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             if waiting_empty_update != none and not network.stopping() and network.players_online() == 0 and (os() == "windows" or (not network.restart_in_progress() and restarter.can_restart())) {
                 if let pending = waiting_empty_update.take() {
                     let loc = out.locale()
-                    if is_hot(restart_after_wait(os() == "windows", restore_pending(String(BACKUPS)))) {
+                    if is_hot(restart_after_wait(os() == "windows", pending.cold or restore_pending(String(BACKUPS)))) {
                         say(mut out, Level.Info, updater_empty_restarting(loc, pending.tag.copy(), true), Look.Plain)
                         update_restart_pending = true
                         network.ask_restart(RestartAsk.Here)
@@ -3867,8 +3952,8 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             if waiting_restart_update != none and not network.stopping() and not network.restart_in_progress() and restarter.can_restart() {
                 if let pending = waiting_restart_update.take() {
                     let loc = out.locale()
-                    say(mut out, Level.Info, updater_restart_resuming(loc, pending.tag.copy()), Look.Plain)
-                    if is_hot(restart_after_wait(os() == "windows", restore_pending(String(BACKUPS)))) {
+                    if is_hot(restart_after_wait(os() == "windows", pending.cold or restore_pending(String(BACKUPS)))) {
+                        say(mut out, Level.Info, updater_restart_resuming(loc, pending.tag.copy()), Look.Plain)
                         update_restart_pending = true
                         network.ask_restart(RestartAsk.Here)
                     } else {
@@ -4066,7 +4151,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     }
                     next_details = now + 1000000000
                 }
-                network.tick(now)
+                network.tick(now, some((start, next)))
                 network.sweep(now)
                 plugin_notices(mut network, mut out)
                 // The crash keeper told how the server is, every 5 seconds (CAL-1044).
@@ -4313,6 +4398,7 @@ pub fn plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, loc
     s.wasm = some(WasmConfig {})
     s.locale = locale
     s.compile_source = config.compile_source_plugins or dev
+    s.resource_assets = not config.plugin_resource_pack_bind.is_empty() and not config.plugin_resource_pack_url.is_empty()
     s.trusted_source = parse_trusted(config.trusted_source_plugins.copy())
     s.trusted = parse_trusted(config.trusted_plugins.copy())
     for id in parse_trusted(config.wasm_plugins.copy()) {

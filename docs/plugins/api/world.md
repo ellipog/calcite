@@ -47,7 +47,7 @@ Result: `str`. The ID.
 
 ## world_create
 
-Creates or loads a world at run time. It is ready from the next tick.
+Creates or loads a world at run time. The returned handle starts pending. Query it with `world_open_state`; the world is published at the first tick barrier after a successful open.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -106,7 +106,7 @@ Result: `i32`. The Y above the highest matching block.
 
 ## world_play_sound
 
-Plays a sound to the players in range, as vanilla does.
+Plays a sound in the calling region's world for players in vanilla sound range. The position must be in the calling region.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -128,7 +128,7 @@ Returns 0 on success.
 
 ## world_particles
 
-Shows particles to the players in range, as `/particle` does.
+Shows particles within vanilla's normal 32-block range. The position must be in the calling region. Particle types that need options return `unsupported`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -148,3 +148,21 @@ int32_t calcite_v1_world_particles(uint64_t ctx, uint64_t world, uint64_t partic
 | `speed` | `f32` | Their speed. |
 
 Returns 0 on success.
+
+## world_open_state
+
+Reports whether the requested world is pending, published or failed. A pending or failed world cannot be looked up by name.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 170 | 1.0 | global | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The handle returned by `world_create`. |
+
+Result: [`enum:WorldOpenState`](types.md#worldopenstate). The outcome at the latest tick barrier.

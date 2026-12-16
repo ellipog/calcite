@@ -1,0 +1,232 @@
+---
+title: Blocos e chunks
+description: Funções de calcite_v1 do grupo de blocos.
+---
+
+# Blocos e chunks
+
+Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
+
+Estados de bloco individuais, em caixas e em seções de chunk, e NBT de entidades de bloco.
+
+## block_get
+
+Lê o estado de bloco em uma posição como está o mundo durante a chamada. Em `sense` de `mob_ai`, é o estado anterior ao movimento de qualquer entidade no tick; em `act`, o do início do turno do mob, incluindo alterações dos turnos anteriores; em `goal`, o daquele ponto do turno; em `combat`, o do golpe. As alterações de `block_set` e `blocks_write` só aparecem quando termina a etapa que fez as chamadas. Acima ou abaixo do mundo, retorna `minecraft:void_air`, como no jogo base. Retorna `out_of_region` para outro mundo ou posição fora da região, `not_found` quando o chunk não está todo carregado e `wrong_phase` em chamada de provedor de permissões.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 58 | 1.0 | region | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | A posição, nesta região. |
+
+Resultado: `u32`. O ID de estado de bloco em tempo de execução.
+
+## block_set
+
+Define o estado de bloco em uma posição como o `setBlock` do jogo base com `flags`, no fim da etapa que fez a chamada e apenas se ela tiver sucesso. Se retornar erro, falhar ou ficar sem tempo, nada é alterado. Os blocos são escritos na ordem das chamadas da etapa; nem a chamada nem os manipuladores posteriores da etapa leem as alterações. Retorna `out_of_region` para outro mundo ou posição fora da região, `bad_argument` para posição acima ou abaixo do mundo, estado inválido ou flag desconhecida, `not_found` se o chunk não estiver todo carregado, `budget_exceeded` acima de 32.768 blocos em uma chamada, incluindo seus serviços, e `wrong_phase` em chamadas `mob_ai`, `combat`, `block_rules` ou de um provedor de permissões.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 59 | 1.0 | region | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | A posição, nesta região. |
+| `state` | `u32` | O ID de estado de bloco em tempo de execução. |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | Como é aplicado. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## blocks_read
+
+Lê todos os estados de bloco de uma caixa em uma chamada, cada um como em `block_get`. A caixa aceita até 4.096 blocos, por exemplo um cubo de 16 × 16 × 16. Uma caixa maior ou com um lado invertido retorna `bad_argument`. Retorna `out_of_region` para outro mundo ou se abranger um chunk fora da região, `not_found` sem ler nada se algum chunk não estiver totalmente carregado e `wrong_phase` em chamada de provedor de permissões.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 60 | 1.0 | region | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | A caixa, nesta região. |
+
+Resultado: `bytes`. Um estado `u32` little-endian por bloco, na ordem Y, depois Z e depois X.
+
+## blocks_write
+
+Define todos os estados de bloco de uma caixa em uma chamada, como `block_set`, na ordem Y, Z e X. Como em `blocks_read`, cabem até 4.096 blocos. Se passar desse limite, houver um lado invertido ou os estados não tiverem 4 bytes por bloco, retorna `bad_argument`. Se `block_set` rejeitaria um bloco, toda a caixa é rejeitada e nada é alterado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 61 | 1.0 | region | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_blocks_write(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t flags);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | A caixa, nesta região. |
+| `states` | `bytes` | Um estado `u32` little-endian por bloco, na ordem Y, depois Z e depois X. |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | Como são aplicados. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## block_entity_nbt_read
+
+O NBT da entidade de bloco, como exibido por `/data get block`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 62 | 1.0 | region | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | A posição, nesta região. |
+
+Resultado: `bytes`. O composto NBT.
+
+## block_entity_nbt_merge
+
+Mescla NBT em uma entidade de bloco, como `/data merge block`, e sincroniza com os clientes.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 63 | 1.0 | region | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_block_entity_nbt_merge(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | A posição, nesta região. |
+| `nbt` | `bytes` | O composto NBT a mesclar. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## chunk_section_read
+
+Os estados de bloco e biomas de uma seção inteira do chunk.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 64 | 1.0 | region | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_chunk_section_read(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `chunk_x` | `i32` | A coordenada X do chunk, nesta região. |
+| `section_y` | `i32` | O índice Y da seção. |
+| `chunk_z` | `i32` | A coordenada Z do chunk, nesta região. |
+
+Resultado: [`layout:ChunkSection`](types.md#chunksection). A seção.
+
+## chunk_section_write
+
+Substitui os estados de bloco e biomas de uma seção inteira do chunk, recalcula sua iluminação e a reenvia aos clientes.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 65 | 1.0 | region | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_chunk_section_write(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, const uint8_t* section_ptr, size_t section_len, uint32_t flags);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `chunk_x` | `i32` | A coordenada X do chunk, nesta região. |
+| `section_y` | `i32` | O índice Y da seção. |
+| `chunk_z` | `i32` | A coordenada Z do chunk, nesta região. |
+| `section` | [`layout:ChunkSection`](types.md#chunksection) | O novo conteúdo. |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | Como é aplicado. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## chunk_at
+
+Obtém um chunk por suas coordenadas, para dados e tarefas do chunk.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 66 | 1.0 | region | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `chunk_x` | `i32` | A coordenada X do chunk, nesta região. |
+| `chunk_z` | `i32` | A coordenada Z do chunk, nesta região. |
+
+Resultado: [`handle:chunk`](README.md#handles). O chunk.
+
+## chunk_nbt_read
+
+O NBT do chunk como salvo pelo Anvil, em um buffer temporário.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 67 | 1.0 | region | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | O chunk, nesta região. |
+
+Resultado: [`handle:scratch`](README.md#handles). O buffer que contém o composto NBT.
+
+## container_set_loot_table
+
+Define a tabela de saque ainda não sorteada e a semente de um bloco contêiner carregado nesta região. Após uma chamada bem-sucedida, altera os dados da entidade de bloco na ordem de escrita dos blocos, substituindo os itens armazenados. O saque é sorteado normalmente no primeiro acesso. Na mesma chamada, é possível primeiro colocar o contêiner com `block_set`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 165 | 1.0 | region | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo desta região. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | A posição do bloco contêiner que aceita saque. |
+| `table` | `str` | O ID de recurso da tabela de saque. Se o namespace for omitido, usa `minecraft`. |
+| `seed` | `i64` | A semente, ou zero para usar a fonte aleatória normal. |
+
+Retorna 0 se a operação for bem-sucedida.

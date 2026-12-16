@@ -73,12 +73,13 @@ import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{Start, read_structures, start_ids_read}
 import worldgen.generator.{BLOCK_SHIFT, GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, parked_data, setup_shared_data, started_data}
-import worldgen.generator.{TerrainHook, TerrainProvider, TerrainResult}
-import worldgen.terrain_tape.{PendingTerrain, biome_snapshot, encode_terrain}
+import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainResult}
+import plugin.abi_v1.{WORLDGEN_STAGE_BIOMES}
+import worldgen.terrain_tape.{PendingTerrain, RecordedStarts, biome_snapshot, encode_recorded_chunk_stage, encode_recorded_starts, encode_terrain}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, reads_after}
 import worldgen.references.{chunk_key}
 import worldgen.region.{Placing, PoiChange, RegionChunk}
-import worldgen.scheduler.{Retro, Saved, Scheduler, WholeChunk}
+import worldgen.scheduler.{Carried, Retro, Saved, Scheduler, WholeChunk}
 import worldgen.structures.{Rings, Structures}
 import worldgen.template.{Template, TemplateAsk}
 
@@ -529,13 +530,17 @@ impl PendingWrites {
     /// Takes every held write whose gate requirement is at most `limit` along with its save
     /// generation, without advancing `self.durable` (CAL-1761).
     pub fn take_up_to_with_gens(mut self, limit: u64) -> (List<(ChunkPos, List<u8>?)>, List<u64>) {
+        return self.take_allowed(some(limit))
+    }
+
+    fn take_allowed(mut self, limit: u64?) -> (List<(ChunkPos, List<u8>?)>, List<u64>) {
         var go = List<(ChunkPos, List<u8>?)>()
         var gens = List<u64>()
         var wait = List<(ChunkPos, List<u8>?)>()
         while let w = self.list.pop() {
             let key = chunk_key(w.0.x, w.0.z)
-            let need = self.need.get(key) ?? 0
-            if need <= limit {
+            let allowed = if let tick = limit { (self.need.get(key) ?? 0) <= tick } else { self.ready.contains(key) }
+            if allowed {
                 _ = self.need.remove(key)
                 if self.ready.remove(key) != none {
                     self.ready_byte_count -= byte_count(w.1)
@@ -667,6 +672,11 @@ const MOST_FAR_BULK: usize = 2048
 // Base active-wants window inside `Scheduler` for low-worker flight; scales with `s.workers`
 // during high-core pregen while bounding `Scheduler.protos` RAM during sustained flight.
 const MAX_SCHED_ACTIVE: usize = 64
+const CHUNK_WAIT_HEADROOM: usize = 25
+
+fn sched_active_cap(bulk: bool, workers: usize) -> usize {
+    return if bulk { (workers * 8).max(MAX_SCHED_ACTIVE).min(512usize) } else { MAX_SCHED_ACTIVE }
+}
 
 /// What a chunk is made from: the registries its NBT names things from, the block states'
 /// table, and the dimension's sections, from its lowest up, with whether it has sky light; and
@@ -1808,6 +1818,7 @@ pub enum Ask {
     // A save encoded, with the place it was asked in among saves, its save generation, and its
     // bytes (none if encoding failed).
     Saved(ChunkPos, u64, u64, List<u8>?)
+    SavePoint
     Trim
     Close
     /// Every chunk being saved written once it's encoded, then `true` sent back, for a hot
@@ -1915,6 +1926,7 @@ struct RecentFull {
 // worker to encode, and a read of it waits until its bytes are back and written, so it reads
 // what was saved; closing waits for every one (D258). Once it's closed, it writes nothing more.
 struct IoThread {
+    deterministic_saves: bool = false
     table: BlockStates
     light: LightStates? = none
     storage: RecordStore
@@ -1934,6 +1946,8 @@ struct IoThread {
 
 // What the IO thread keeps as it goes.
 pub struct IoState {
+    deterministic_saves: bool = false
+    save_point: u64? = none
     table: BlockStates? = none
     storage: RecordStore
     report: IoReport?
@@ -2026,23 +2040,67 @@ impl Task for IoThread {
     fn run(own self) {
         thread_name("Chunk IO")
         var asks = self.asks
-        var s = IoState { table: some(self.table), light_states: self.light, storage: self.storage, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker, cache_recent: self.cache_recent, min_section: self.min_section, sections: self.sections, sky_light: self.sky_light, empty_chunk: self.empty_chunk, began: unsafe { Instant.now() } }
+        var s = IoState { table: some(self.table), light_states: self.light, storage: self.storage, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker, cache_recent: self.cache_recent, min_section: self.min_section, sections: self.sections, sky_light: self.sky_light, empty_chunk: self.empty_chunk, deterministic_saves: self.deterministic_saves, began: unsafe { Instant.now() } }
         while step_io(mut s, mut asks, true) {}
     }
 }
 
+const SAVE_POINT_WAIT_NS: u64 = 2000000000
+
+// A save point admits completions for work already accepted, not the next point's requests.
+fn next_save_done(queue: mut Deque<Ask>) -> Ask? {
+    var found: Ask? = none
+    for _ in 0..queue.len() {
+        let next = queue.pop_first()!
+        if found == none {
+            if let Ask.Saved(_, _, _, _) = next {
+                found = some(next)
+                continue
+            }
+        }
+        queue.push_last(next)
+    }
+    return found
+}
+
 pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> bool {
+    var got: Ask? = none
     if not s.sealed {
         s.drain_asks(mut asks)
+        if let until = s.save_point {
+            let now = s.now_ns()
+            if s.encoding.is_empty() or now >= until {
+                s.save_point = none
+                s.write_save_point()
+                return true
+            }
+            got = next_save_done(mut s.deferred) ?? next_save_done(mut s.inbox)
+            while got == none and wait_for_ask {
+                let t = s.now_ns()
+                if t >= until { break }
+                let next = unsafe { asks.wait_for(until - t) } else break
+                if let Ask.Saved(_, _, _, _) = next {
+                    got = some(next)
+                } else {
+                    if is_read_ask(next) { s.inbox_reads += 1 }
+                    s.inbox.push_last(next)
+                }
+            }
+            if got == none {
+                if not wait_for_ask { return false }
+                s.save_point = none
+                s.write_save_point()
+                return true
+            }
+        }
         // Drain pending writes proactively once `writes_first_due` (CAL-1750, CAL-1796).
-        if s.writes_first() {
+        if got == none and s.writes_first() {
             s.write_ready()
             return true
         }
     }
     // What waited while the files were sealed goes first, in the order it was asked.
-    var got: Ask? = none
-    if not s.sealed {
+    if got == none and not s.sealed {
         got = s.pop_deferred()
     }
     if got == none {
@@ -2053,13 +2111,26 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
     }
     if got == none {
         if not s.sealed and not s.close_asked and s.writes.ready_len() > 0 {
-            s.write_ready()
-            return true
+            if not s.deterministic_saves {
+                s.write_ready()
+                return true
+            }
+            let left = SAVE_POINT_WAIT_NS.saturating_sub(s.writes.waited(s.now_ns()) ?? 0)
+            if left == 0 {
+                s.write_save_point()
+                return true
+            }
+            if not wait_for_ask { return false }
+            got = unsafe { asks.wait_for(left) }
+            if got == none {
+                s.write_save_point()
+                return true
+            }
         }
         if not wait_for_ask {
             return false
         }
-        got = asks.wait()
+        if got == none { got = asks.wait() }
     }
     let ask = got else return false
     if s.sealed {
@@ -2067,6 +2138,11 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         return true
     }
     match ask {
+        Ask.SavePoint => {
+            if s.deterministic_saves and not s.close_asked {
+                s.save_point = some(s.now_ns() + SAVE_POINT_WAIT_NS)
+            }
+        },
         Ask.Seal(to) => {
             s.recent.clear()
             s.recent_order.clear()
@@ -2669,6 +2745,9 @@ impl IoState {
         if ready == 0 {
             return false
         }
+        if self.deterministic_saves {
+            return not self.close_asked and (self.writes.waited(self.now_ns()) ?? 0) >= SAVE_POINT_WAIT_NS
+        }
         if self.close_asked {
             return ready >= CLOSE_WRITE_BATCH or self.writes.ready_bytes() >= CLOSE_WRITE_BYTES
         }
@@ -2893,6 +2972,10 @@ impl IoState {
     // keeping two syncs per region file touched (CAL-1040, CAL-1750, CAL-1796). A flush, seal or
     // close writes everything pending via `write_out`.
     fn write_ready(mut self) {
+        if self.deterministic_saves {
+            self.write_save_point()
+            return
+        }
         if self.close_asked {
             let (taken, gens) = self.writes.take_ready_region_with_gens(true)
             var batch = taken
@@ -2924,6 +3007,14 @@ impl IoState {
         }
     }
 
+    fn write_save_point(mut self) {
+        let (taken, gens) = self.writes.take_allowed(none)
+        var batch = taken
+        if not batch.is_empty() {
+            self.flush_batch(mut batch, gens)
+        }
+    }
+
     // Hands the server the late calls' lines in `logged` at once, taking them out of it: not
     // with the next chunk the generator hands back, which a quiet server may not have before it
     // stops, nor lost with lines no one logs. A call given up on isn't made again, so its line is
@@ -2941,7 +3032,23 @@ impl IoState {
         self.waker.wake()
     }
 
-    fn flush_batch(mut self, batch: mut List<(ChunkPos, List<u8>?)>, gens: List<u64>) {
+    fn flush_batch(mut self, batch: mut List<(ChunkPos, List<u8>?)>, gens: own List<u64>) {
+        var ordered_gens = gens
+        if self.deterministic_saves {
+            var indices = List<(i64, usize)>()
+            for i in 0..batch.len() {
+                indices.push((chunk_key(batch[i].0.x, batch[i].0.z), i))
+            }
+            indices.sort()
+            var ordered = List<(ChunkPos, List<u8>?)>()
+            let original_gens = ordered_gens
+            ordered_gens = []
+            for (_, i) in indices {
+                ordered.push(batch[i].copy())
+                ordered_gens.push(original_gens[i])
+            }
+            batch = ordered
+        }
         var batch_io_gens = List<u64>()
         for (pos, _) in batch {
             let key = chunk_key(pos.x, pos.z)
@@ -2952,7 +3059,7 @@ impl IoState {
             }
         }
         var late = List<Entry>()
-        let ok_keys = write_out_result(mut self.storage, mut batch, gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut late)
+        let ok_keys = write_out_result(mut self.storage, mut batch, ordered_gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut late, self.deterministic_saves)
         self.tell_late(mut late)
         for (key, g) in ok_keys {
             if g > 0 {
@@ -3424,14 +3531,14 @@ impl IoGenReader {
 /// Builds an unstarted `IoState` and its channels against caller-supplied `store` and `waker`
 /// (`test.held_writes`); stays in `server.chunk_jobs` because `IoState`'s fields and `GenIn` are
 /// module-private.
-pub fn open_io_state(storage: own RecordStore, waker: Waker) -> (IoState, Receiver<Ask>, Sender<Ask>, Receiver<Work>, Receiver<Work>, Receiver<Done>, IoGenReader) {
+pub fn open_io_state(storage: own RecordStore, waker: Waker, deterministic_saves: bool = false) -> (IoState, Receiver<Ask>, Sender<Ask>, Receiver<Work>, Receiver<Work>, Receiver<Done>, IoGenReader) {
     let asks = Receiver<Ask>()
     let to_asks = asks.sender()
     let work = Receiver<Work>()
     let saves = Receiver<Work>()
     let done = Receiver<Done>()
     let gen = Receiver<GenIn>()
-    let state = IoState { storage: storage, report: none, work: work.sender(), saves: saves.sender(), done: done.sender(), gen: gen.sender(), waker: waker, began: unsafe { Instant.now() } }
+    let state = IoState { storage: storage, report: none, work: work.sender(), saves: saves.sender(), done: done.sender(), gen: gen.sender(), waker: waker, deterministic_saves: deterministic_saves, began: unsafe { Instant.now() } }
     return (state, asks, to_asks, work, saves, done, IoGenReader { rx: gen })
 }
 
@@ -3468,10 +3575,10 @@ fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, 
 
 // As `write_out`, the late calls' lines its store logged put in `late`, for the IO thread to hand
 // on at once (CAL-1886).
-fn write_out_result(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, late: mut List<Entry>) -> List<(i64, u64)> {
+fn write_out_result(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, late: mut List<Entry>, deterministic_saves: bool = false) -> List<(i64, u64)> {
     var logged = List<Entry>()
     var keys = List<(i64, u64)>()
-    let now = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000)
+    let now = if deterministic_saves { 0 } else { i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000) }
     let result = storage.write(writes, now, mut logged)
     late = take_late(mut logged)
     var key_io_gen = Map<i64, u64>()
@@ -4380,6 +4487,8 @@ fn per_section(bits: List<u8>, given: List<LightLayer>, count: usize) -> List<Li
 // it logged; the chunk a worker found the spawn is looked for from; or a new world's spawn to
 // find; or a chunk nothing wants any more (D243); or a search for the nearest structure (D599).
 enum GenIn {
+    ChunkWait(List<i64>)
+    ForwardChunks(List<i64>)
     Make(GenWork)
     /// An `ask_chunk` sequence served from disk/cache without reaching `Make` (CAL-1795).
     AskDone(u64)
@@ -4408,6 +4517,7 @@ enum GenIn {
     // The biome source's biomes at some quarts (CAL-167).
     Sample(SampleAsk)
     Terrain(i32, i32, List<u8>)
+    ProviderStage(i32, i32, List<u8>)
     Made(u32, Made, u64)
     Finished(u32, i32, i32, SavedChunk, u64, List<Entry>)
     // `(key, gen)` pairs confirmed written and failed, plus IO log lines (CAL-1879).
@@ -4722,8 +4832,9 @@ impl Task for GenWorker {
                         if finished {
                             match result {
                                 Made.Finished(x, z, chunk, rest, lines) => {
+                                    let due = held[0].mob_generation and not chunk.skip_vanilla_mobs
                                     var saved = generated(chunk, rest, light, context.value.sections)
-                                    saved.spawn_due = held[0].mob_generation and not saved.upgrading
+                                    saved.spawn_due = due and not saved.upgrading
                                     saved.legacy = held[0].legacy
                                     out.send(GenIn.Finished(epoch, x, z, saved, unsafe { Instant.now() }.nanos_since(began), lines))
                                 },
@@ -5079,6 +5190,9 @@ struct GenState {
     save_pressured: bool = false
     // Whether a joining player has pending `PlayerSpawn`/`SpawnSearch` tickets (CAL-1791).
     join_urgent: bool = false
+    urgent_wants: List<i64> = List<i64>()
+    forward_wants: List<i64> = List<i64>()
+    forward_keys: OpenHashSet<i64> = OpenHashSet<i64>()
     pack_lut: List<u8> = List<u8>()
     // The scheduler's epoch, which each job it hands out carries: what jobs of earlier ones
     // make is let go, but for a finished chunk, which is what it is whichever scheduler made it.
@@ -5124,6 +5238,8 @@ struct GenState {
     // The worker as it was first made, which each thread copies, and which `/reload` makes again
     // with the tags it bound, where none's been made again (CAL-880).
     made: Shared<Worker>? = none
+    saved_setup: GenSetup? = none
+    saved_templates: Sender<TemplateAsk>? = none
     collisions: CollisionStates? = none
     // The chunks asked for and not handed back, by `chunk_key`, and each finished, as it was
     // handed back, until it's written, to hand back again if it's asked for again. Those
@@ -5173,6 +5289,7 @@ struct GenState {
     // jobs and looks didn't bring: started again, it makes again what the chunks the server holds
     // decorated need, so settling again would only start it again to make the same (CAL-1751).
     idle_renewed: bool = false
+    saved_carried: Map<i64, Carried> = Map<i64, Carried>()
     // `--stage-times`: the file, the nanoseconds the workers have spent on each kind of job, by
     // `write_stages`'s order, when they were last written, and whether they've changed since (D287).
     stage_file: String? = none
@@ -5279,7 +5396,7 @@ impl GenState {
 
 fn gen_in_needs_init(m: GenIn) -> bool {
     return match m {
-        GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.SavePressure(_) | GenIn.JoinUrgent(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) => false,
+        GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.SavePressure(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) => false,
         _ => true,
     }
 }
@@ -5295,6 +5412,8 @@ impl Task for GenThread {
         s.live_terrain = setup.terrain_hook != none
         let saved_setup = setup
         let saved_templates: Sender<TemplateAsk>? = if let st = shared_templates { some(st.share()) } else { none }
+        s.saved_setup = some(saved_setup.copy())
+        s.saved_templates = if let st = saved_templates { some(st.share()) } else { none }
         var dispatch_out = dispatch_tx
         if let held = start_hold {
             var hold = held
@@ -5368,10 +5487,25 @@ impl Task for GenThread {
                         }
                     }
                 }
-                if next == none and not s.init_pending and s.settled and can_release_gen(s) {
-                    release_gen_state(mut s)
-                    s.init_pending = true
-                    release_thread_mem()
+                if next == none and not s.init_pending and s.settled {
+                    if can_settle(s) and s.init_held.is_empty() and s.full_unwritten.is_empty() and s.parking.is_empty() and s.parked_failed.is_empty() and s.parked_pending.is_empty() and s.waiting_peeks.is_empty() and s.pending_seq.is_empty() and s.want_queue.is_empty() and s.tasks_out == 0 {
+                        if let g = s.sched.take() {
+                            if g.holds_any() and g.chunk_jobs_out() == 0 {
+                                s.sched = some(renewed(mut s, g, mut out))
+                                forget(mut s)
+                            } else {
+                                s.sched = some(g)
+                            }
+                        }
+                    }
+                    if can_release_gen(s) {
+                        release_gen_state(mut s)
+                        s.init_pending = true
+                        release_thread_mem()
+                    } else if can_release_made(s) {
+                        release_made(mut s)
+                        release_thread_mem()
+                    }
                 }
                 if next == none {
                     if let tx = mut dispatch_out {
@@ -5404,7 +5538,7 @@ impl GenOut {
     // Takes in what came to the generator's thread: all but a note of what was written is work.
     fn take_in(mut self, s: mut GenState, m: own GenIn) {
         let work = match m {
-            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.SavePressure(_) | GenIn.JoinUrgent(_) | GenIn.AskDone(_) | GenIn.Diag(_) => false,
+            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.SavePressure(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.AskDone(_) | GenIn.Diag(_) => false,
             _ => true,
         }
         if work {
@@ -5412,7 +5546,7 @@ impl GenOut {
         }
         // What its jobs and looks bring back isn't asked of it (CAL-1751).
         let asked = match m {
-            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.ProviderLookFailed(_, _, _) | GenIn.Presence(_, _) => false,
+            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.ProviderStage(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.ProviderLookFailed(_, _, _) | GenIn.Presence(_, _) => false,
             _ => true,
         }
         if asked {
@@ -5519,6 +5653,26 @@ impl GenOut {
             GenIn.JoinUrgent(urgent) => {
                 s.join_urgent = urgent
             },
+            GenIn.ChunkWait(keys) => {
+                if let held = s.sched.take() {
+                    var sched = held
+                    sched.prioritize_chunks(keys)
+                    s.sched = some(sched)
+                }
+                s.urgent_wants = keys
+            },
+            GenIn.ForwardChunks(keys) => {
+                if let held = s.sched.take() {
+                    var sched = held
+                    sched.prioritize_forward_chunks(keys)
+                    s.sched = some(sched)
+                }
+                s.forward_keys.clear()
+                for k in keys {
+                    s.forward_keys.insert(k)
+                }
+                s.forward_wants = keys
+            },
             // A worker places it as soon as one's free; where nothing generates, nothing's placed.
             GenIn.Place(ask) => {
                 ensure_gen_workers(mut s, 1usize)
@@ -5564,6 +5718,10 @@ impl GenOut {
                 }
             },
             GenIn.Terrain(x, z, bytes) => s.terrain.made(x, z, bytes),
+            GenIn.ProviderStage(x, z, bytes) => {
+                self.done.send(Done.Terrain(ChunkPos { x: x, z: z }, bytes))
+                self.waker.wake()
+            },
             GenIn.Made(epoch, made, nanos) => {
                 let stage = stage_of(made)
                 s.stage_nanos[stage] += nanos
@@ -6009,6 +6167,9 @@ impl GenOut {
             // after the reload is handed out, as vanilla's chunks read the tags bound once
             // `/reload` is done.
             GenIn.Retag(registries, mob_facts) => {
+                if s.changes.value.base == none and s.made == none {
+                    ensure_made(mut s)
+                }
                 let from = s.changes.value.base.copy() ?? s.made.copy()
                 if let b = from {
                     match b.value.retagged(registries, mob_facts) {
@@ -6129,11 +6290,14 @@ impl GenOut {
                 progressed = true
             }
         }
+        if not s.closing and not s.renew_due and promote_chunk_waits(mut s, mut sched) {
+            progressed = true
+        }
         // Refill `Scheduler`'s active-wants window from `s.want_queue` as chunks complete or drop.
-        let active_cap = if bulk { (s.workers * 8).max(MAX_SCHED_ACTIVE).min(512usize) } else { MAX_SCHED_ACTIVE }
+        let active_cap = sched_active_cap(bulk, s.workers)
         let proto_cap = if bulk { (s.workers * 24).max(384usize).min(1024usize) } else { (s.workers * 12).max(96usize).min(256usize) }
         while s.sched_active.len() < active_cap and (sched.proto_count() < proto_cap or s.sched_active.len() < 16usize) and not s.closing and not s.renew_due {
-            let next_w = s.want_queue.pop_first() else break
+            let next_w = pop_forward_want(mut s) ?? s.want_queue.pop_first() else break
             let (wx, wz, winit) = next_w
             let wk = chunk_key(wx, wz)
             if not s.want_queued.contains(wk) or not s.asked.contains(wk) {
@@ -6160,14 +6324,16 @@ impl GenOut {
         if not s.locates.is_empty() {
             if not sched.rings_whole() {
                 sched.hurry_rings()
-            } else if let t = s.to_tasks.take() {
+            } else {
                 ensure_gen_workers(mut s, 1usize)
-                var tasks = t
-                while not s.locates.is_empty() {
-                    tasks.send(GenGiven { task: GenTask.Locate(s.locates.remove(0), sched.found_rings()), changes: s.changes.copy() })
+                if let t = s.to_tasks.take() {
+                    var tasks = t
+                    while not s.locates.is_empty() {
+                        tasks.send(GenGiven { task: GenTask.Locate(s.locates.remove(0), sched.found_rings()), changes: s.changes.copy() })
+                    }
+                    s.to_tasks = some(tasks)
+                    progressed = true
                 }
-                s.to_tasks = some(tasks)
-                progressed = true
             }
         }
         // The chunks read for `STRUCTURE_STARTS` whose starts are made go back, each kept to be
@@ -6226,6 +6392,9 @@ impl GenOut {
             s.to_io.send(Ask.Whole(ChunkPos { x: x, z: z }))
             progressed = true
         }
+        if s.to_tasks == none and s.made == none and sched.ready() > 0 {
+            ensure_made(mut s)
+        }
         if let t = s.to_tasks.take() {
             var tasks = t
             // When more is ready than the workers can take, a terrain job goes out with up to
@@ -6234,11 +6403,11 @@ impl GenOut {
             // own (D298). Otherwise jobs go out one a task, so a few urgent ones spread over the
             // workers.
             let urgent_gen = s.spawn_wanted or s.spawn != none or s.join_urgent or not s.locates.is_empty() or not s.protos.is_empty() or not s.protos_now.is_empty()
-            let batch = if s.save_pressured { 1usize } else if not bulk and sched.proto_count() >= 384usize { 1usize } else if sched.ready() > s.workers * 2 { TERRAIN_BATCH } else { 1usize }
+            let batch = if s.save_pressured or not s.urgent_wants.is_empty() { 1usize } else if not bulk and sched.proto_count() >= 384usize { 1usize } else if sched.ready() > s.workers * 2 { TERRAIN_BATCH } else { 1usize }
             let task_cap = if bulk { s.workers * 3 } else if s.save_pressured and s.join_urgent { 1usize.max(s.workers / 2) } else { s.workers * 2 }
             let save_throttled = s.save_pressured and not bulk and not urgent_gen
-            while s.tasks_out < task_cap and not s.renew_due and not s.closing and not s.paused and not save_throttled and s.withdrawals.is_empty() {
-                let job = sched.next() else break
+            while s.tasks_out < task_cap and not s.renew_due and not s.closing and not s.paused and (not save_throttled or not s.urgent_wants.is_empty()) and s.withdrawals.is_empty() {
+                let job = sched.next(urgent_only: save_throttled) else break
                 var spots = List<(i32, i32)>()
                 if let spot = job.terrain_at() {
                     spots.push(spot)
@@ -6934,7 +7103,7 @@ fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
     s.want_full.clear()
     s.want_queue.clear()
     let bulk = s.bulk
-    let active_cap = if bulk { (s.workers * 8).max(MAX_SCHED_ACTIVE).min(512usize) } else { MAX_SCHED_ACTIVE }
+    let active_cap = sched_active_cap(bulk, s.workers)
     for o in order {
         let k = keys[usize.wrap(o & 0xFFFFFFFF)]
         let kx = i32.wrap(k)
@@ -6964,7 +7133,73 @@ fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
     if not s.protos.is_empty() or not s.protos_now.is_empty() {
         s.protos_dirty = true
     }
+    fresh.prioritize_chunks(s.urgent_wants)
+    fresh.prioritize_forward_chunks(s.forward_wants)
     return fresh
+}
+
+fn pop_forward_want(s: mut GenState) -> (i32, i32, bool)? {
+    var pending = false
+    for k in s.forward_wants {
+        if s.want_queued.contains(k) {
+            pending = true
+            break
+        }
+    }
+    if not pending {
+        return none
+    }
+    let count = s.want_queue.len()
+    for i in 0..count {
+        let w = s.want_queue.pop_first() else break
+        let (x, z, _) = w
+        let k = chunk_key(x, z)
+        if s.forward_keys.contains(k) and s.want_queued.contains(k) and s.asked.contains(k) {
+            for _ in i + 1..count {
+                let rest = s.want_queue.pop_first() else break
+                s.want_queue.push_last(rest)
+            }
+            return some(w)
+        }
+        s.want_queue.push_last(w)
+    }
+    return none
+}
+
+fn promote_chunk_waits(s: mut GenState, sched: mut Scheduler) -> bool {
+    let cap = sched_active_cap(s.bulk, s.workers) + CHUNK_WAIT_HEADROOM
+    let before = s.sched_active.len()
+    if before >= cap {
+        return false
+    }
+    for k in s.urgent_wants {
+        if not s.want_queued.contains(k) or not s.asked.contains(k) {
+            continue
+        }
+        let x = i32.wrap(k)
+        let z = i32.wrap(k >> 32)
+        if s.want_full.contains(k) {
+            sched.want(x, z)
+        } else {
+            sched.want_decorated(x, z, true)
+        }
+        s.want_queued.remove(k)
+        s.want_full.remove(k)
+        s.sched_active.insert(k)
+        if s.sched_active.len() == cap {
+            break
+        }
+    }
+    if s.sched_active.len() == before {
+        return false
+    }
+    for _ in 0..s.want_queue.len() {
+        let w = s.want_queue.pop_first() else break
+        if s.want_queued.contains(chunk_key(w.0, w.1)) {
+            s.want_queue.push_last(w)
+        }
+    }
+    return true
 }
 
 fn init_gen_state(s: mut GenState, setup: own GenSetup, shared_templates: own Sender<TemplateAsk>?, to_inbox: own Sender<GenIn>) {
@@ -7003,6 +7238,12 @@ fn init_gen_state(s: mut GenState, setup: own GenSetup, shared_templates: own Se
                         sched.refs_saved(pos.x, pos.z)
                     }
                     s.pending_refs_saved.clear()
+                    if not s.saved_carried.is_empty() {
+                        sched.restore_carried(s.saved_carried.copy())
+                        s.saved_carried = Map<i64, Carried>()
+                    }
+                    sched.prioritize_chunks(s.urgent_wants)
+                    sched.prioritize_forward_chunks(s.forward_wants)
                     s.sched = some(sched)
                     let shared = Shared(made)
                     s.made = some(shared.copy())
@@ -7031,7 +7272,48 @@ fn init_gen_state(s: mut GenState, setup: own GenSetup, shared_templates: own Se
     }
 }
 
+fn ensure_made(s: mut GenState) {
+    if s.made != none {
+        return
+    }
+    let setup = s.saved_setup.copy() else return
+    match setup_shared_data(setup, mut s.lines) {
+        ok(zip) => {
+            match Worker.new_shared(zip, setup) {
+                ok(first) => {
+                    var made = first
+                    for e in made.take_compile_lines() {
+                        s.lines.push(e.copy().on(gen_thread()))
+                    }
+                    if s.to_templates == none {
+                        s.to_templates = some(match s.saved_templates {
+                            some(link) => made.use_templates(link.share()),
+                            none => made.serve_templates(),
+                        })
+                    } else if let link = s.to_templates {
+                        _ = made.use_templates(link.share())
+                    }
+                    s.made = some(Shared(made))
+                    let tasks = Receiver<GenGiven>()
+                    s.to_tasks = some(tasks.sender())
+                    s.task_rx = some(tasks)
+                    var shared_ls: LightStates? = none
+                    if let ctx = s.context {
+                        shared_ls = ctx.value.light.copy()
+                    }
+                    s.light_states = some(shared_ls ?? LightStates.with_table(s.block_table()))
+                },
+                err(_) => {},
+            }
+        },
+        err(_) => {},
+    }
+}
+
 fn ensure_gen_workers(s: mut GenState, want: usize) {
+    if s.made == none and s.sched != none {
+        ensure_made(mut s)
+    }
     let target = want.min(s.workers)
     if s.workers_spawned >= target {
         return
@@ -7076,14 +7358,51 @@ fn can_release_gen(s: GenState) -> bool {
         return false
     }
     if let g = s.sched {
-        if g.chunk_jobs_out() != 0 or g.holds_any() or g.carried_count() != 0 {
+        if g.chunk_jobs_out() != 0 or g.holds_any() {
+            return false
+        }
+    }
+    return s.made != none or s.sched != none
+}
+
+fn can_release_made(s: GenState) -> bool {
+    if not can_settle(s) {
+        return false
+    }
+    if not s.want_queue.is_empty() or s.tasks_out != 0 {
+        return false
+    }
+    if s.changes.value.reloads != 0 or s.changes.value.retags != 0 or not s.changes.value.saved.is_empty() {
+        return false
+    }
+    if let g = s.sched {
+        if g.chunk_jobs_out() != 0 {
             return false
         }
     }
     return s.made != none
 }
 
+fn release_made(s: mut GenState) {
+    if let t = s.to_templates {
+        var to = t.share()
+        to.send(TemplateAsk.Forget)
+    }
+    s.to_io.send(Ask.Trim)
+    s.made = none
+    s.to_tasks = none
+    s.task_rx = none
+    s.workers_spawned = 0
+    s.light_states = none
+}
+
 fn release_gen_state(s: mut GenState) {
+    if let g = mut s.sched {
+        let c = g.take_carried()
+        if not c.is_empty() {
+            s.saved_carried = c
+        }
+    }
     if let t = s.to_templates {
         var to = t.share()
         to.send(TemplateAsk.Forget)
@@ -7468,6 +7787,44 @@ struct TerrainRecorder {
 }
 
 impl TerrainProvider for TerrainRecorder {
+    fn claims_starts(self) -> bool { return self.inner.value.claims_starts() }
+
+    fn claims_biomes(self) -> bool { return self.inner.value.claims_biomes() }
+
+    fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk) -> TerrainResult {
+        let before = biome_snapshot(chunk)
+        let result = self.inner.value.replace_biomes(x, z, states, source, mut chunk)
+        if let TerrainResult.Replaced(id) = result {
+            if biome_snapshot(chunk) != before {
+                var back = self.inbox.value.sender()
+                back.send(GenIn.ProviderStage(x, z, encode_recorded_chunk_stage(WORLDGEN_STAGE_BIOMES, id, before, chunk, true)))
+            }
+        }
+        return result
+    }
+
+    fn claims_chunk_stage(self, stage: u32) -> bool { return self.inner.value.claims_chunk_stage(stage) }
+
+    fn replace_chunk_stage(self, stage: u32, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, vanilla: mut bool) -> TerrainResult {
+        let vanilla_biomes = biome_snapshot(chunk)
+        let result = self.inner.value.replace_chunk_stage(stage, x, z, states, source, mut chunk, mut vanilla)
+        if let TerrainResult.Replaced(id) = result {
+            let before = if vanilla { vanilla_biomes } else { biome_snapshot(source) }
+            var back = self.inbox.value.sender()
+            back.send(GenIn.ProviderStage(x, z, encode_recorded_chunk_stage(stage, id, before, chunk, vanilla)))
+        }
+        return result
+    }
+
+    fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>) -> StartOutput? {
+        return self.inner.value.replace_starts(x, z, states, chunk, vanilla)
+    }
+
+    fn record_starts(self, x: i32, z: i32, result: StartOutput) {
+        let bytes = encode_recorded_starts(RecordedStarts { id: result.id.copy(), output: result.bytes.copy(), rejected: result.rejected.copy() })
+        var back = self.inbox.value.sender()
+        back.send(GenIn.ProviderStage(x, z, bytes))
+    }
     fn capacity(self) -> bool { return self.inner.value.capacity() }
     fn queue(self, joining: bool) { self.inner.value.queue(joining) }
     fn batch(self, opening: bool) { self.inner.value.batch(opening) }
@@ -7512,6 +7869,7 @@ impl TerrainTurn {
 /// The IO thread and the chunk workers, and the generator's thread if the world generates, and
 /// the queues to and from them, which start with the first thing asked.
 pub struct ChunkJobs {
+    deterministic_saves: bool = false
     terrain: Shared<TerrainHook>? = none
     wave: TerrainWave? = none
     turn: TerrainTurn? = none
@@ -7853,6 +8211,26 @@ impl ChunkJobs {
         self.to_gen = some(g)
     }
 
+    /// Asks the IO thread to drop recent-chunk caches and trim thread-local slabs when idle.
+    pub fn trim_idle(mut self) {
+        if self.started > 0 {
+            self.to_asks.send(Ask.Trim)
+        }
+    }
+
+    pub fn prioritize_chunk_wait(mut self, keys: own List<i64>) {
+        let held = self.to_gen.take() else return
+        var g = held
+        g.send(GenIn.ChunkWait(keys))
+        self.to_gen = some(g)
+    }
+
+    pub fn prioritize_forward_chunks(mut self, keys: own List<i64>) {
+        let held = self.to_gen.take() else return
+        var g = held
+        g.send(GenIn.ForwardChunks(keys))
+        self.to_gen = some(g)
+    }
     /// What the job says placed into the running level by a worker, waited for, as vanilla's
     /// commands place it on their tick (CAL-362); none where there's no generator, or it went
     /// away.
@@ -7991,6 +8369,17 @@ impl ChunkJobs {
             self.savers += 1
         }
         self.to_asks.send(Ask.Save(pos, whole, light))
+    }
+
+    pub fn enable_deterministic_saves(mut self) {
+        let enabled = if let store = self.storage { store.is_anvil() } else { false }
+        self.deterministic_saves = enabled
+    }
+
+    pub fn save_point(mut self) {
+        if self.deterministic_saves and self.storage == none and self.closing_away == 0 {
+            self.to_asks.send(Ask.SavePoint)
+        }
     }
 
     // Expands savers up to the full CPU budget once the tick thread has stopped, scaled by how
@@ -8445,7 +8834,7 @@ impl ChunkJobs {
             }
             empty_chunk = some(Chunk.of(self.context.min_section * 16, empty_secs).into_shared())
         }
-        _ = unsafe { Thread.spawn(IoThread { table: self.context.table.copy(), light: self.context.light.copy(), storage: storage, report: self.context.io_report.copy(), asks: self.asks.share(), work: self.to_work.share(), saves: self.to_saves.share(), done: self.to_done.share(), gen: self.gen_inbox.sender(), waker: self.waker, cache_recent: cache_recent, min_section: self.context.min_section, sections: self.context.sections, sky_light: self.context.sky_light, empty_chunk: empty_chunk }) }
+        _ = unsafe { Thread.spawn(IoThread { table: self.context.table.copy(), light: self.context.light.copy(), storage: storage, report: self.context.io_report.copy(), asks: self.asks.share(), work: self.to_work.share(), saves: self.to_saves.share(), done: self.to_done.share(), gen: self.gen_inbox.sender(), waker: self.waker, cache_recent: cache_recent, min_section: self.context.min_section, sections: self.context.sections, sky_light: self.context.sky_light, empty_chunk: empty_chunk, deterministic_saves: self.deterministic_saves }) }
     }
 
     // Starts the generator thread and its first chunk reader + saver workers on demand.
@@ -8585,6 +8974,52 @@ pub fn check_gen_save_pressure_dispatch(workers: usize, waker: Waker) -> (usize,
     }
     while let _ = io_rx.next() {}
     return (p1, p2, p3, p4)
+}
+
+pub fn check_chunk_wait_headroom(waker: Waker) {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var sched = Scheduler.new(structures, [])
+    let io_rx = Receiver<Ask>()
+    let done_rx = Receiver<Done>()
+    var out = GenOut { done: done_rx.sender(), waker: waker }
+    var s = GenState { sched: some(sched), to_tasks: none, to_io: io_rx.sender(), workers: 1, began: unsafe { Instant.now() } }
+    for x in 0..i32.wrap(MAX_SCHED_ACTIVE) {
+        s.sched_active.insert(chunk_key(x, 0))
+    }
+    let first = i32.wrap(MAX_SCHED_ACTIVE)
+    let last = first + i32.wrap(CHUNK_WAIT_HEADROOM)
+    for x in first..last + 2 {
+        let pos = ChunkPos { x: x, z: 0 }
+        out.take_in(mut s, GenIn.Make(GenWork { pos: pos, io: [], read: ChunkRead.Absent, made: [] }))
+    }
+    sched = s.sched.take()!
+    assert(not promote_chunk_waits(mut s, mut sched))
+    s.sched = some(sched)
+    var keys: List<i64> = [chunk_key(last, 0)]
+    for x in first..last {
+        keys.push(chunk_key(x, 0))
+    }
+    out.take_in(mut s, GenIn.ChunkWait(keys))
+    sched = s.sched.take()!
+    assert(promote_chunk_waits(mut s, mut sched))
+    let cap = MAX_SCHED_ACTIVE + CHUNK_WAIT_HEADROOM
+    assert(s.sched_active.len() == cap)
+    assert(s.sched_active.contains(chunk_key(last, 0)))
+    assert(s.want_queued.contains(chunk_key(last - 1, 0)))
+    assert(s.want_queue.len() == 2)
+    s.sched = some(sched)
+
+    let next = chunk_key(last + 1, 0)
+    out.take_in(mut s, GenIn.ChunkWait([next]))
+    sched = s.sched.take()!
+    assert(not promote_chunk_waits(mut s, mut sched))
+    assert(s.sched_active.len() == cap and s.want_queued.contains(next))
+    s.sched = some(sched)
+    out.drop_chunk(mut s, ChunkPos { x: last, z: 0 })
+    sched = s.sched.take()!
+    assert(promote_chunk_waits(mut s, mut sched))
+    assert(s.sched_active.len() == cap and s.sched_active.contains(next))
+    assert(s.want_queue.len() == 1 and s.want_queued.contains(chunk_key(last - 1, 0)))
 }
 
 /// End-to-end regression check for CAL-1879: an older held write in `PendingWrites` (still held

@@ -8,12 +8,14 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import type { Project } from '@/lib/store/catalogue';
 import { tabPath, type Tab } from '@/lib/store/config';
+import { CREATORS } from '@/lib/store/creators';
 import { BADGES, mcVersions, TARGETS } from '@/lib/store/directory';
 import { tagLabel } from '@/lib/store/format';
-import type { Shelf } from '@/lib/store/listing';
-import { FACETS, matches, rank, SORTS, tagsOf, type FacetKey, type Filters, type Sort } from '@/lib/store/search';
+import type { Shelf, StoreEvent } from '@/lib/store/listing';
+import { FACETS, matches, rank, SORTS, tagsOf, withEvent, type FacetKey, type Filters, type Sort } from '@/lib/store/search';
 import { Card } from './card';
 import { useStore } from './context';
+import { EventBanner } from './event';
 import { Featured } from './featured';
 import { GridIcon, Icon, ListIcon } from './icons';
 import { Select } from './parts';
@@ -21,8 +23,9 @@ import { DENSITIES, rememberBrowse, useDensity, useSaved, type Density } from '.
 
 type Chosen = Partial<Record<FacetKey, string>>;
 
-export function Shop({ tab, projects, counts, shelves }: { tab: Tab; projects: Project[]; counts: Record<Tab, number>; shelves: Shelf[] }) {
+export function Shop({ tab, projects: listed, counts, shelves, event }: { tab: Tab; projects: Project[]; counts: Record<Tab, number>; shelves: Shelf[]; event: StoreEvent | null }) {
 	const { d, locale, href, categories } = useStore();
+	const projects = useMemo(() => (event ? withEvent(listed, event.entries, event.title[locale]) : listed), [listed, event, locale]);
 	const [query, setQuery] = useState('');
 	const [sort, setSort] = useState<Sort>('auto');
 	const [chosen, setChosen] = useState<Chosen>({});
@@ -158,6 +161,7 @@ export function Shop({ tab, projects, counts, shelves }: { tab: Tab; projects: P
 							{d.tabs[t]} <small>{counts[t]}</small>
 						</Link>
 					))}
+					<Link href={href(CREATORS)}>{d.creators.title}</Link>
 				</nav>
 				<label className="search">
 					<Icon name="search" size={22} />
@@ -179,7 +183,8 @@ export function Shop({ tab, projects, counts, shelves }: { tab: Tab; projects: P
 					<kbd>/</kbd>
 				</label>
 			</div>
-			<Featured tab={tab} shelves={shelves} projects={projects} onTag={onTag} />
+			{event && <EventBanner event={event} entries={projects.filter((p) => event.entries.includes(p.id)).length} onTag={onTag} />}
+			{event?.placement !== 'feature' && <Featured tab={tab} shelves={shelves} projects={projects} onTag={onTag} />}
 			<div className="tools">
 				<h1>
 					<span>{searching ? d.browse.results : savedOnly ? d.browse.saved : d.browse.heading}</span> <small>{list.length}</small>
@@ -194,10 +199,11 @@ export function Shop({ tab, projects, counts, shelves }: { tab: Tab; projects: P
 				</button>
 				<Select
 					label={d.browse.sortLabel}
-					value={sort === 'auto' && !searching ? 'updated' : sort}
+					value={sort}
 					onChange={(v) => setSort(v as Sort)}
 					options={[
-						...(searching ? [['auto', d.browse.sort.best] as [string, string]] : []),
+						['auto', searching ? d.browse.sort.best : d.browse.sort.trending],
+						['popular', d.browse.sort.popular],
 						['updated', d.browse.sort.updated],
 						['name', d.browse.sort.name],
 					]}
@@ -242,7 +248,7 @@ export function Shop({ tab, projects, counts, shelves }: { tab: Tab; projects: P
 			</div>
 			<div id="results" tabIndex={-1} aria-label={d.browse.projects}>
 				{list.length ? (
-					list.map((p) => <Card key={p.id} project={p} saved={saved.has(p.id)} onSave={() => toggleSaved(p.id)} onTag={onTag} />)
+					list.map((p) => <Card key={p.id} project={p} saved={saved.has(p.id)} onSave={() => toggleSaved(p.id)} onTag={onTag} source={searching ? 'search' : 'browse'} />)
 				) : (
 					<div className="empty">
 						<h2>{noSaved ? (tab === 'ports' ? d.browse.noSavedPorts : d.browse.noSavedPlugins) : tab === 'ports' ? d.browse.noPorts : d.browse.noPlugins}</h2>

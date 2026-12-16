@@ -15,6 +15,10 @@
 module test.plugin_virtual
 
 import java.uuid.{Uuid}
+import nbt.snbt.{parse as parse_snbt}
+import nbt.tag.{Tag as WireTag}
+import protocol.common.{ClickPayload, ClientboundClearDialog, ClientboundShowDialog, ServerboundCustomClickAction}
+import resources.identifier.{Identifier}
 import plugin.abi_v1.{VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY}
 import plugin.carry.{Carried}
 import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
@@ -25,11 +29,13 @@ import plugin.wasm_sidecar.{locate}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.codec.{Codec}
 import protocol.play.{ClientboundAddEntity, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundEntityPositionSync, ClientboundLevelChunkWithLight, ClientboundRemoveEntities, ClientboundSectionBlocksUpdate, ClientboundSetEntityData, ClientboundSystemChat, ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPos}
+import protocol.play.{ClientboundInitializeBorder, ClientboundLogin, ClientboundSetCamera, ServerboundInteract}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import protocol.state.{Bound, State}
 import protocol.wire.{DecodeError, Reader, Writer}
 import server.handoff.{Received, from_blob}
 import server.i18n.{Locale}
+import server.link.{Link}
 import server.log.{Entry}
 import server.restart.{plugins_carried}
 import std.crypto.{RsaKey}
@@ -42,9 +48,12 @@ import std.pool.{set_workers}
 import std.process.{Command, current_exe}
 import std.time.{Instant}
 import storage.region.{RegionFile}
-import test.support.hostile.{Client, Rig, answer, chunks_received, load_vanilla_data, open_server, packet, stopped}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Client, Rig, answer, chunks_received, leave_heard, load_vanilla_data, open_server, open_server_on, packet, stopped}
+import storage.world.{WorldFolder}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes}
 import world.biome_palette.{BIOME_ENTRIES}
+import world.item_tracker.{lp_vec3_bytes}
 import world.pos.{ChunkPos}
 
 const ID: str = "mirage"
@@ -52,9 +61,11 @@ const MIN_Y: i32 = -64
 const STONE: u32 = 1
 
 const MIRAGE: str = #"
-import calcite.{AbiError, FEATURE_VIRTUAL, PROTOCOL_STATE_PLAY, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM, VirtualObject}
-import calcite.attrs.{command, plugin}
-import calcite.kit.{Source, Text, to_bytes}
+import calcite.{AbiError, FEATURE_VIRTUAL, PROTOCOL_STATE_PLAY, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_DIALOG, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VirtualObject}
+import calcite.{REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT, VIRTUAL_KIND_CAMERA, VIRTUAL_KIND_WORLD_BORDER, Vec3, World}
+import calcite.{GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{command, on, on_dialog, plugin}
+import calcite.kit.{Dialog, DialogAnswer, Event, Source, Text, log, to_bytes}
 import std.nbt.{Tag}
 
 @plugin(id: "mirage")
@@ -72,6 +83,84 @@ pub struct Mirage {
     retype: Retype
     destroy: Destroy
     clash: Clash
+    view: View
+    fx: Fx
+    hud: Hud
+    clicked: Clicked
+    prompt: Prompt
+    answered: Answered
+}
+
+@on("virtual_interact")
+pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Long(player) = e.fields.find(String("player")) else panic("missing player")
+    let Tag.Long(raw_object) = e.fields.find(String("object")) else panic("missing object")
+    let Tag.Int(action) = e.fields.find(String("action")) else panic("missing action")
+    let name = try ctx.player_name(Player { raw: u64.wrap(player) })
+    if action == 0 {
+        assert(e.fields.len() == 3)
+        try log(ctx, LOG_LEVEL_INFO, "click {u64.wrap(raw_object)} {name} attack")
+    } else {
+        assert(action == 1 and e.fields.len() == 6)
+        let Tag.Int(hand) = e.fields.find(String("hand")) else panic("missing hand")
+        let Tag.Byte(secondary) = e.fields.find(String("secondary")) else panic("missing secondary")
+        let Tag.List(hit) = e.fields.find(String("hit")) else panic("missing hit")
+        assert(hit == [Tag.Double(0.0), Tag.Double(1.0), Tag.Double(0.0)])
+        try log(ctx, LOG_LEVEL_INFO, "click {u64.wrap(raw_object)} {name} use {hand} {secondary}")
+    }
+}
+
+@command("vdialog")
+pub fn prompt(ctx: RegionCtx, src: Source) -> Text {
+    return match prompt_dialog(ctx, src) {
+        ok(o) => Text.plain("made {o.raw}."),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+fn prompt_dialog(ctx: RegionCtx, src: Source) -> VirtualObject ! AbiError {
+    let p = src.player() else fail AbiError { code: -1 }
+    var d = Dialog { title: "Calcite prompt", message: "Enter a name", buttons: ["Save", "Cancel"] }
+    d.fields.insert("name", "Name")
+    let created = try ctx.virtual_create(VIRTUAL_KIND_DIALOG, d.spec())
+    try ctx.virtual_show(created, p)
+    return created
+}
+
+@on_dialog
+pub fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError {
+    let name = answer.fields.find("name") else fail AbiError { code: -1 }
+    if answer.player.raw == 0 { fail AbiError { code: -1 } }
+    try ctx.virtual_destroy(answer.object)
+    try ctx.log(LOG_LEVEL_INFO, "dialog-answer {answer.object.raw} {answer.button} {name}")
+}
+
+fn hud_for(ctx: RegionCtx, src: Source, kind: String, label: String) -> String ! AbiError {
+    let p = src.player() else fail AbiError { code: -1 }
+    var m = LinkedMap<String, Tag>()
+    if kind == "tab" {
+        m.insert(String("label"), Tag.String(label.copy()))
+    } else {
+        m.insert(String("title"), Tag.String(label.copy()))
+        if kind == "team" {
+            m.insert(String("mode"), Tag.String(String("team")))
+            m.insert(String("members"), Tag.List([Tag.String(String("Steve"))]))
+        } else if kind == "sidebar" {
+            m.insert(String("lines"), Tag.List([Tag.String(label.copy())]))
+        }
+    }
+    let k = if kind == "boss" { VIRTUAL_KIND_BOSS_BAR } else if kind == "tab" { VIRTUAL_KIND_TAB_LIST } else { VIRTUAL_KIND_SCOREBOARD }
+    let o = try ctx.virtual_create(k, spec_of(m))
+    try ctx.virtual_show(o, p)
+    return "made {o.raw}"
+}
+
+@command("vhud")
+pub fn hud(ctx: RegionCtx, src: Source, kind: String, label: String) -> Text {
+    return match hud_for(ctx, src, kind, label) {
+        ok(s) => Text.plain(s),
+        err(e) => Text.plain("error {e.code}"),
+    }
 }
 
 fn spec_of(m: LinkedMap<String, Tag>) -> List<u8> {
@@ -82,6 +171,56 @@ fn pos(x: i32, y: i32, z: i32) -> Tag {
     return Tag.List([Tag.Double(f64(x) + 0.5), Tag.Double(f64(y)), Tag.Double(f64(z) + 0.5)])
 }
 
+fn view_for(ctx: RegionCtx, src: Source, what: String) -> String ! AbiError {
+    let p = src.player() else return String("no player")
+    let at = try ctx.player_location(p)
+    var spec = LinkedMap<String, Tag>()
+    let kind = if what == "camera" {
+        spec.insert(String("world"), Tag.String(String("overworld")))
+        spec.insert(String("pos"), Tag.List([Tag.Double(at.x), Tag.Double(at.y + 2.0), Tag.Double(at.z)]))
+        VIRTUAL_KIND_CAMERA
+    } else {
+        spec.insert(String("size"), Tag.Double(48.0))
+        VIRTUAL_KIND_WORLD_BORDER
+    }
+    let handle = try ctx.virtual_create(kind, spec_of(spec))
+    try ctx.virtual_show(handle, p)
+    return "made {handle.raw}"
+}
+
+@command("vview")
+pub fn view(ctx: RegionCtx, src: Source, what: String) -> Text {
+    return match view_for(ctx, src, what) {
+        ok(s) => Text.plain(s),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+fn fx_for(ctx: RegionCtx, src: Source, who: String) -> String ! AbiError {
+    let p = src.player() else return String("no player")
+    let here = try ctx.player_location(p)
+    let at = Vec3 { x: here.x, y: here.y, z: here.z }
+    let spread = Vec3 { x: 0.25, y: 0.25, z: 0.25 }
+    let sound = try ctx.id_resolve(REGISTRY_SOUND_EVENT, String("minecraft:block.note_block.harp"))
+    let particle = try ctx.id_resolve(REGISTRY_PARTICLE_TYPE, String("minecraft:flame"))
+    if who == "world" {
+        let world = World { raw: here.world }
+        try ctx.world_play_sound(world, sound, at, 1.0f32, 1.0f32)
+        try ctx.world_particles(world, particle, at, spread, 2, 0.0f32)
+    } else {
+        try ctx.player_play_sound(p, sound, at, 1.0f32, 1.0f32)
+        try ctx.player_particles(p, particle, at, spread, 2, 0.0f32)
+    }
+    return String("done")
+}
+
+@command("vfx")
+pub fn fx(ctx: RegionCtx, src: Source, who: String) -> Text {
+    return match fx_for(ctx, src, who) {
+        ok(s) => Text.plain(s),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
 // A fake entity of type `kind` at the middle of block `x`, `y`, `z`, in the overworld.
 fn entity_at(kind: String, x: i32, y: i32, z: i32) -> List<u8> {
     var m = LinkedMap<String, Tag>()
@@ -229,8 +368,8 @@ fn code(ctx: RegionCtx, kind: u32, spec: List<u8>) -> i32 {
 fn probed(ctx: RegionCtx, src: Source) -> String ! AbiError {
     let p = src.player() else fail AbiError { code: -1 }
     if not (try ctx.has_feature(FEATURE_VIRTUAL)) { return String("no feature") }
-    let unbuilt = code(ctx, 3u32, row(0, 0, 0, 1, 1))
-    if unbuilt != STATUS_UNSUPPORTED { return "unbuilt {unbuilt}" }
+    let invalid = code(ctx, 4294967295u32, row(0, 0, 0, 1, 1))
+    if invalid != STATUS_BAD_ARGUMENT { return "invalid kind {invalid}" }
     let garbled = code(ctx, VIRTUAL_KIND_FAKE_BLOCK, [1, 2, 3])
     if garbled != STATUS_BAD_LAYOUT { return "garbled {garbled}" }
     let player_type = code(ctx, VIRTUAL_KIND_FAKE_ENTITY, entity_at(String("player"), 0, 0, 0))
@@ -301,6 +440,24 @@ pub fn crash(ctx: RegionCtx) {
 }
 "#
 
+const WITNESS: str = #"
+import calcite.{RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "witness")
+pub struct Witness {
+    clicked: Clicked
+}
+
+@on("virtual_interact")
+pub fn clicked(ctx: RegionCtx, e: Event) {
+    _ = ctx
+    _ = e
+    panic("virtual_interact reached a non-owner")
+}
+"#
+
 fn check(okay: bool, reason: String) {
     if not okay {
         panic(reason)
@@ -308,9 +465,10 @@ fn check(okay: bool, reason: String) {
 }
 
 // The server, its plugins in `dir`, on a world of its own, Wasmtime on where `wasm`.
-fn host_for(dir: String, wasm: bool, carried: own Carried?) -> PluginHost {
-    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID)], fault_limit: 1 }
+fn host_for(dir: String, wasm: bool, carried: own Carried?, replays: bool = false) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID), String("witness")], fault_limit: 1 }
     settings.carried = carried
+    settings.replays = replays
     settings.budgets.tick_ms = 5000
     if wasm {
         settings.wasm = some(WasmConfig { allow_download: true })
@@ -323,12 +481,56 @@ fn host_for(dir: String, wasm: bool, carried: own Carried?) -> PluginHost {
 }
 
 fn started(dir: String, world: String, wasm: bool) -> Rig {
-    let host = host_for(dir.copy(), wasm, none)
+    var host = host_for(dir.copy(), wasm, none)
+    let vanilla = load_vanilla_data()
+    host.bind_registries(vanilla.registries.copy())
     let net = Net.new()!
-    var srv = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir, world), true)
+    var srv = open_server(vanilla, net, RsaKey.generate(1024), join(dir, world), true)
     srv.install_plugins(host)
     let port = srv.listen("127.0.0.1", 0)!
     return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+}
+
+fn click_tape(dir: String, runtime: String, step: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    let wasm = runtime == "wasm"
+    let tape = join(dir.copy(), "click-{workers}.inputs")
+    let expected = join(dir.copy(), "click-{workers}.expected")
+    let world = join(dir.copy(), "click-{workers}-{step}")
+    let vanilla = load_vanilla_data()
+    if step == "record" {
+        let net = Net.new()!
+        var server = open_server_on(vanilla, Link.record(net), world, true)
+        server.install_plugins(host_for(dir, wasm, none))
+        let port = server.listen("127.0.0.1", 0)!
+        var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+        let steve = joined(mut rig, "Steve")
+        moved_to(mut rig, steve, 0.5, -60.0, 0.5)
+        let h = made(mut rig, steve, "mirage:vfake pig 1 -60 1")
+        let before = mark(rig, steve)
+        done(mut rig, steve, "mirage:vshow {h}")
+        let wire = fake_only(spawns(rig, steve, before))[0].id
+        rig.send(steve, packet(ServerboundAttack { entity_id: wire }, State.Play))
+        rig.tick_n(2)
+        rig.settle()
+        let got = click_logs(mut rig)
+        check(got == ["click {h} Steve attack"], "the recorded click didn't reach the owner")
+        write_text(expected, got[0].copy())!
+        _ = rig.server.take_logs()
+        write(tape, rig.server.take_log())!
+        stopped(mut rig)
+    } else {
+        var server = open_server_on(vanilla, Link.replay(read(tape)!)!, world, true, false)
+        server.install_plugins(host_for(dir, wasm, none, replays: true))
+        _ = server.take_logs()
+        let report = server.replay_all()
+        check(report.same(), report.to_string())
+        let d = mut server.driver.value else panic("no plugins in replay")
+        let got = click_notices(d.host.take_notices())
+        check(got == [read_text(expected)!!], "the replayed click didn't reach the owner: {got}")
+        println("fake entity click replay: {report.to_string()}")
+    }
 }
 
 // `name` joined, every play packet they're sent kept, from their first chunks on.
@@ -714,6 +916,7 @@ fn goings(rig: mut Rig) {
     check(state_at(rig, steve, 3, -60, 3) == some(0u32), "the reload left the old version's block")
     let stale = said(mut rig, steve, "mirage:vshow {h}")
     check(stale.contains("error"), "the old version's handle still works: {stale}")
+    stale_click(mut rig, steve)
     // Unloading, here by a crash, drops them too.
     let k = made(mut rig, steve, "mirage:vmake 5 -60 3 1 1")
     done(mut rig, steve, "mirage:vshow {k}")
@@ -737,6 +940,204 @@ fn wasmtime() -> bool {
     }
 }
 
+fn virtual_view(rig: mut Rig, steve: usize, alex: usize) {
+    rig.console(String("worldborder set 120"))
+    rig.tick_n(3)
+    rig.settle()
+    let (a, b) = (mark(rig, steve), mark(rig, alex))
+    _ = made(mut rig, steve, String("mirage:vhud boss View"))
+    _ = made(mut rig, steve, String("mirage:vview camera"))
+    _ = made(mut rig, steve, String("mirage:vview border"))
+    done(mut rig, steve, String("mirage:vfx one"))
+    let expected: List<String> = ["boss_event", "set_camera", "initialize_border", "sound", "level_particles"]
+    let targeted = names_of(ids_since(rig, steve, a))
+    let other = names_of(ids_since(rig, alex, b))
+    for name in expected {
+        check(targeted.contains(name), "target missed {name}: {targeted}")
+        check(not other.contains(name), "untargeted client received {name}: {other}")
+    }
+    var camera = 0
+    var size = 0.0
+    let got = rig.clients[steve].play_bytes.copy()!
+    for i in a..got.len() {
+        let (id, body) = got[i].copy()
+        var reader = Reader.new(body)
+        if id == ClientboundSetCamera.id(State.Play) { camera = ClientboundSetCamera.read(mut reader)!.camera_id }
+        if id == ClientboundInitializeBorder.id(State.Play) { size = ClientboundInitializeBorder.read(mut reader)!.new_size }
+    }
+    check(is_fake_id(camera) and size == 48.0, "the target's camera and border fields are wrong")
+    let (world_a, world_b) = (mark(rig, steve), mark(rig, alex))
+    done(mut rig, steve, String("mirage:vfx world"))
+    for (at, from) in [(steve, world_a), (alex, world_b)] {
+        let names = names_of(ids_since(rig, at, from))
+        check(names.contains("sound") and names.contains("level_particles"), "nearby client {at} missed the world effects")
+    }
+    let (end_a, end_b) = (mark(rig, steve), mark(rig, alex))
+    waited_reload(mut rig)
+    let final_packets = rig.clients[steve].play_bytes.copy()!
+    for i in end_a..final_packets.len() {
+        let (id, body) = final_packets[i].copy()
+        var reader = Reader.new(body)
+        if id == ClientboundSetCamera.id(State.Play) { camera = ClientboundSetCamera.read(mut reader)!.camera_id }
+        if id == ClientboundInitializeBorder.id(State.Play) { size = ClientboundInitializeBorder.read(mut reader)!.new_size }
+    }
+    check(camera > 0 and size == 120.0, "reload didn't restore the target's camera and unchanged world border")
+    check(names_of(ids_since(rig, steve, end_a)).contains("boss_event"), "reload didn't clear the target's HUD")
+    let no_cleanup = names_of(ids_since(rig, alex, end_b))
+    check(not no_cleanup.contains("set_camera") and not no_cleanup.contains("initialize_border"), "reload changed the other client's view")
+    if let path = variable("CALCITE_VIRTUAL_VIEW_CAPTURE") {
+        let names = packet_names(State.Play, Bound.Clientbound)
+        var out = Writer.new()
+        for i in a..final_packets.len() {
+            let (id, body) = final_packets[i].copy()
+            if not expected.contains(names[usize.wrap(id)]) { continue }
+            var wire = Writer.new()
+            wire.varint(id)
+            wire.raw(body)
+            let bytes = wire.into_bytes()
+            out.u8(4)
+            out.i32(i32.wrap(bytes.len()))
+            out.raw(bytes)
+        }
+        write(path, out.into_bytes())!
+    }
+    rig.console(String("worldborder set 59999968"))
+    rig.tick_n(3)
+    rig.settle()
+    println("camera, border and effects isolation ok")
+}
+
+fn quit_virtual_view(rig: mut Rig, steve: usize, alex: usize) {
+    rig.console(String("worldborder set 120"))
+    rig.tick_n(3)
+    rig.settle()
+    let border_before = answer(mut rig, String("worldborder get"))
+    check(border_before.contains("120"), "the world border did not start at 120: {border_before}")
+
+    let (a, b) = (mark(rig, steve), mark(rig, alex))
+    let camera = made(mut rig, steve, String("mirage:vview camera"))
+    let border = made(mut rig, steve, String("mirage:vview border"))
+    let shown = names_of(ids_since(rig, steve, a))
+    check(shown.contains("set_camera") and shown.contains("initialize_border"), "Steve's overlays weren't active before quit")
+    let anchors = fake_only(spawns(rig, steve, a))
+    check(anchors.len() == 1, "Steve didn't see exactly one camera anchor")
+
+    _ = leave_heard(mut rig, alex, steve)
+    check(rig.server.players_online() == 1, "Steve's connection survived quit")
+    let rejoined = joined(mut rig, "Steve")
+    var player_id: i32? = none
+    var sizes = List<f64>()
+    for (id, body) in rig.clients[rejoined].play_bytes.copy()! {
+        var r = Reader.new(body.copy())
+        if id == ClientboundLogin.id(State.Play) { player_id = some(ClientboundLogin.read(mut r)!.player_id) }
+        if id == ClientboundInitializeBorder.id(State.Play) { sizes.push(ClientboundInitializeBorder.read(mut r)!.new_size) }
+        if id == ClientboundSetCamera.id(State.Play) {
+            check(some(ClientboundSetCamera.read(mut r)!.camera_id) == player_id, "Steve rejoined with a nondefault camera")
+        }
+    }
+    check(player_id != none and sizes == [120.0], "Steve didn't rejoin with the real border: {sizes}")
+    check(fake_only(spawns(rig, rejoined, 0)).is_empty(), "Steve rejoined with the old camera anchor")
+    check(answer(mut rig, String("worldborder get")) == border_before, "quitting with an overlay changed the world border")
+
+    let after = mark(rig, rejoined)
+    done(mut rig, rejoined, "mirage:vshow {camera}")
+    done(mut rig, rejoined, "mirage:vshow {border}")
+    let reshown = names_of(ids_since(rig, rejoined, after))
+    check(reshown.contains("set_camera") and reshown.contains("initialize_border"), "quit didn't clear Steve's old viewer entries")
+    let other = names_of(ids_since(rig, alex, b))
+    check(not other.contains("set_camera") and not other.contains("initialize_border") and told(rig, alex, b, [anchors[0].id]).is_empty(), "Steve's virtual view leaked to Alex")
+    println("camera and border quit cleanup ok")
+}
+
+fn dialog_action(rig: Rig, player: usize, since: usize) -> Identifier {
+    let packets = rig.clients[player].play_bytes.copy()!
+    for i in since..packets.len() {
+        let (id, body) = packets[i]
+        if id != ClientboundShowDialog.id(State.Play) { continue }
+        var r = Reader.new(body.copy())
+        let shown = ClientboundShowDialog.read(mut r)!
+        let WireTag.Compound(dialog) = shown.dialog.inline else panic("expected inline dialog")
+        let WireTag.Str(kind) = dialog.find("type") else panic("no dialog type")
+        let WireTag.Str(title) = dialog.find("title") else panic("no dialog title")
+        check(kind == "minecraft:multi_action" and title == "Calcite prompt", "wrong dialog type or title")
+        let WireTag.List(buttons) = dialog.find("actions") else panic("no buttons")
+        check(buttons.len() == 2, "wrong button count")
+        let WireTag.Compound(button) = buttons[0] else panic("bad button")
+        let WireTag.Compound(action) = button.find("action") else panic("no action")
+        let WireTag.Str(action_kind) = action.find("type") else panic("no action type")
+        check(action_kind == "minecraft:dynamic/custom", "not a form action")
+        let WireTag.Str(key) = action.find("id") else panic("no action ID")
+        if let path = variable("CALCITE_VIRTUAL_DIALOG_CAPTURE") {
+            var wire = Writer.new()
+            wire.varint(id)
+            wire.raw(body.copy())
+            let bytes = wire.into_bytes()
+            var out = Writer.new()
+            out.u8(4)
+            out.i32(i32.wrap(bytes.len()))
+            out.raw(bytes)
+            write(path, out.into_bytes())!
+        }
+        return Identifier.parse(key.copy())!
+    }
+    panic("target did not receive a dialog")
+}
+
+fn click_dialog(rig: mut Rig, player: usize, action: Identifier) {
+    let payload = parse_snbt("\{name:\"Ada\"\}")!
+    rig.send(player, packet(ServerboundCustomClickAction { action: action.copy(), payload: ClickPayload { tag: some(payload) } }, State.Play))
+    rig.tick_n(3)
+    rig.settle()
+}
+
+fn dialog_views(rig: mut Rig, steve: usize, alex: usize) {
+    let (a, b) = (mark(rig, steve), mark(rig, alex))
+    let handle = made(mut rig, steve, "mirage:vdialog")
+    let action = dialog_action(rig, steve, a)
+    check(not ids_since(rig, alex, b).contains(ClientboundShowDialog.id(State.Play)), "dialog leaked to other player")
+    click_dialog(mut rig, alex, action)
+    click_dialog(mut rig, steve, action)
+    click_dialog(mut rig, steve, action)
+    check(dialog_logs(mut rig) == ["dialog-answer {handle} 0 Ada"], "the plugin must get exactly one answer from the viewer")
+
+    let before = mark(rig, steve)
+    _ = made(mut rig, steve, "mirage:vdialog")
+    let stale = dialog_action(rig, steve, before)
+    let reload = mark(rig, steve)
+    waited_reload(mut rig)
+    check(ids_since(rig, steve, reload).contains(ClientboundClearDialog.id(State.Play)), "reload did not clear the dialog")
+    let new_mark = mark(rig, steve)
+    let fresh = made(mut rig, steve, "mirage:vdialog")
+    let new_action = dialog_action(rig, steve, new_mark)
+    click_dialog(mut rig, steve, stale)
+    click_dialog(mut rig, steve, new_action)
+    check(dialog_logs(mut rig) == ["dialog-answer {fresh} 0 Ada"], "reload accepted a stale reply or lost the fresh reply")
+    println("virtual dialog open, reply and reload ok")
+}
+
+fn dialogs(dir: String, runtime: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    var rig = started(dir, "dialogs-{runtime}-{workers}", runtime == "wasm")
+    check(rig.server.driver.value!.host.plugins[0].runtime == runtime, "mirage isn't on {runtime}")
+    let steve = joined(mut rig, "Steve")
+    let alex = joined(mut rig, "Alex")
+    dialog_views(mut rig, steve, alex)
+    stopped(mut rig)
+}
+
+fn dialog_logs(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    if let d = mut rig.server.driver.value {
+        for notice in d.host.take_notices() {
+            if let Notice.Log(owner, _, line) = notice {
+                if owner == ID and line.starts_with("dialog-answer ") { out.push(line.copy()) }
+            }
+        }
+    }
+    return out
+}
+
 fn exercise(dir: String, runtime: String) {
     let wasm = runtime == "wasm"
     if wasm and not wasmtime() {
@@ -747,13 +1148,111 @@ fn exercise(dir: String, runtime: String) {
     set_workers(workers)
     var rig = started(dir.copy(), "world-{runtime}-{workers}", wasm)
     check(rig.server.driver.value!.host.plugins[0].runtime == runtime, "mirage isn't on {runtime}")
+    let witness = rig.server.driver.value!.host.find("witness") else panic("the other subscriber didn't load")
+    check(rig.server.driver.value!.host.plugins[witness].runtime == runtime, "witness isn't on {runtime}")
+    // Disable spawning before any ticks: killing existing slimes would leave smaller ones.
+    rig.console(String("gamerule spawn_mobs false"))
     let steve = joined(mut rig, "Steve")
     let alex = joined(mut rig, "Alex")
+    virtual_view(mut rig, steve, alex)
     _ = shows(mut rig, steve, alex)
     fakes(mut rig, steve, alex, join(dir.copy(), "world-{runtime}-{workers}"))
     chunks(mut rig, steve, alex)
     floating(mut rig, steve, alex)
     goings(mut rig)
+    stopped(mut rig)
+}
+
+fn hud_packets(rig: Rig, at: usize, since: usize, label: String) -> List<String> {
+    let packets = rig.clients[at].play_bytes.copy()!
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var out = List<String>()
+    for i in since..packets.len() {
+        let (id, body) = packets[i]
+        let needle = label.to_bytes()
+        if body.len() < needle.len() { continue }
+        for offset in 0..(body.len() - needle.len() + 1) {
+            if body[offset..offset + needle.len()].copy() == needle {
+                out.push(names[usize.wrap(id)].copy())
+                break
+            }
+        }
+    }
+    return out
+}
+
+fn saved_board(rig: mut Rig, path: String) -> List<u8> {
+    rig.console(String("save-all flush"))
+    rig.tick_n(3)
+    rig.settle()
+    return read(path)!
+}
+
+fn hud_views(dir: String, runtime: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    let wasm = runtime == "wasm"
+    if wasm and not wasmtime() { return }
+    var rig = started(dir.copy(), "hud-world-{runtime}-{workers}", wasm)
+    check(rig.server.driver.value!.host.plugins[0].runtime == runtime, "mirage isn't on {runtime}")
+    let steve = joined(mut rig, "Steve")
+    let alex = joined(mut rig, "Alex")
+    var logs = List<Entry>()
+    let wf = WorldFolder.open(dir, "hud-{runtime}-{workers}", mut logs)!
+    rig.server.open_saving(PlayerFiles.open(wf), wf.path.copy())
+    let path = "{wf.path}/data/minecraft/scoreboard.dat"
+    for command in ["scoreboard objectives add real dummy", "scoreboard objectives setdisplay sidebar real", "scoreboard players set Steve real 7", "team add realteam", "team join realteam Steve"] {
+        rig.console(String(command))
+    }
+    rig.tick_n(3)
+    rig.settle()
+    let baseline = saved_board(mut rig, path.copy())
+    let (a, b) = (mark(rig, steve), mark(rig, alex))
+    var handles = List<String>()
+    for kind in ["boss", "sidebar", "team", "tab"] {
+        handles.push(made(mut rig, steve, "mirage:vhud {kind} OnlySteve"))
+        _ = made(mut rig, alex, "mirage:vhud {kind} OnlyAlex")
+    }
+    let expected: List<String> = ["boss_event", "set_objective", "set_score", "set_player_team", "player_info_update"]
+    check(hud_packets(rig, steve, a, String("OnlySteve")) == expected, "Steve's HUD packets are incomplete")
+    check(hud_packets(rig, alex, b, String("OnlyAlex")) == expected, "Alex's HUD packets are incomplete")
+    check(hud_packets(rig, steve, a, String("OnlyAlex")).is_empty() and hud_packets(rig, alex, b, String("OnlySteve")).is_empty(), "a HUD reached the wrong client")
+    check(saved_board(mut rig, path.copy()) == baseline, "showing HUDs changed the saved scoreboard")
+    _ = leave_heard(mut rig, alex, steve)
+    let rejoined = joined(mut rig, "Steve")
+    check(hud_packets(rig, rejoined, 0, String("OnlySteve")).is_empty(), "quitting left Steve's virtual HUD")
+    for h in handles {
+        done(mut rig, rejoined, "mirage:vshow {h}")
+    }
+    check(hud_packets(rig, rejoined, 0, String("OnlySteve")) == expected, "Steve's HUD could not be shown anew after quitting")
+    let (r, s) = (mark(rig, rejoined), mark(rig, alex))
+    waited_reload(mut rig)
+    for (at, since) in [(rejoined, r), (alex, s)] {
+        let got = names_of(ids_since(rig, at, since))
+        for name in ["boss_event", "set_objective", "set_display_objective", "set_player_team", "player_info_remove"] {
+            check(got.contains(name), "reload didn't send {name} to client {at}")
+        }
+    }
+    check(saved_board(mut rig, path) == baseline, "quitting and reloading changed the saved scoreboard")
+    if let capture = variable("CALCITE_VIRTUAL_HUD_CAPTURE") {
+        var out = Writer.new()
+        let names = packet_names(State.Play, Bound.Clientbound)
+        let hud_names: List<String> = ["boss_event", "set_objective", "set_score", "reset_score", "set_display_objective", "set_player_team", "player_info_update", "player_info_remove"]
+        for at in [steve, alex, rejoined] {
+            for (id, body) in rig.clients[at].play_bytes.copy()! {
+                if not hud_names.contains(names[usize.wrap(id)].copy()) { continue }
+                var wire = Writer.new()
+                wire.varint(id)
+                wire.raw(body)
+                let bytes = wire.into_bytes()
+                out.u8(4)
+                out.i32(i32.wrap(bytes.len()))
+                out.raw(bytes)
+            }
+        }
+        write(capture, out.into_bytes())!
+    }
+    quit_virtual_view(mut rig, rejoined, alex)
     stopped(mut rig)
 }
 
@@ -882,23 +1381,36 @@ fn resumed(dir: String, runtime: String, reconfigured: bool) {
 pub fn main() {
     if let dir = variable("CALCITE_VIRTUAL_DIR") {
         let runtime = variable("CALCITE_VIRTUAL_RUNTIME") ?? String("native")
+        if let step = variable("CALCITE_VIRTUAL_CLICK_TAPE") {
+            if runtime != "wasm" or wasmtime() { click_tape(dir, runtime, step) }
+            return
+        }
         match variable("CALCITE_VIRTUAL_RESTART") {
             some(step) => {
                 if step == "freeze" { froze(dir, runtime) } else { resumed(dir, runtime, step == "reconfigured") }
             },
-            none => exercise(dir, runtime),
+            none => {
+                if variable("CALCITE_VIRTUAL_DIALOG") != none {
+                    dialogs(dir, runtime)
+                } else if variable("CALCITE_VIRTUAL_HUD") != none {
+                    hud_views(dir, runtime)
+                } else {
+                    exercise(dir, runtime)
+                }
+            },
         }
         return
     }
     let prebuilt = variable("CALCITE_VIRTUAL_FIXTURES")
     let publish = "CALCITE_BUILD_VIRTUAL_FIXTURES"
-    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID, "witness"]) {
         let dir = temp_dir()!
         let plugins = join(dir.copy(), "plugins")
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            check(build_plugin(dir.copy(), ID, String(MIRAGE), "\"commands\", \"virtual\", \"raw_packets\"", runtime == "wasm"), "building mirage needs calx")
+            check(build_plugin(dir.copy(), ID, String(MIRAGE), "\"commands\", \"virtual\", \"raw_packets\", \"events\"", runtime == "wasm"), "building mirage needs calx")
+            check(build_plugin(dir.copy(), "witness", String(WITNESS), "\"events\"", runtime == "wasm"), "building witness needs calx")
             // `vclash` sends a raw packet, which a plugin pinned to this protocol may.
             let manifest = join(plugins.copy(), "{ID}.toml")
             write_text(manifest.copy(), "{read_text(manifest)! ?? String()}protocol = [{PROTOCOL_VERSION}]\n")!
@@ -916,6 +1428,17 @@ pub fn main() {
             check(child.status.success(), "{runtime} on {workers} workers: {child.text()}{child.error_text()}")
             print(child.text())
             println("{runtime} on {workers} workers ok")
+            for step in ["record", "replay"] {
+                let replay = Command.new(current_exe()).arg("plugin_virtual").env("CALCITE_VIRTUAL_DIR", dir.copy()).env("CALCITE_VIRTUAL_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").env("CALCITE_VIRTUAL_CLICK_TAPE", String(step)).output()!
+                check(replay.status.success(), "{runtime} click {step} on {workers} workers: {replay.text()}{replay.error_text()}")
+                print(replay.text())
+            }
+            let dialog = Command.new(current_exe()).arg("plugin_virtual").env("CALCITE_VIRTUAL_DIR", dir.copy()).env("CALCITE_VIRTUAL_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").env("CALCITE_VIRTUAL_DIALOG", "1").output()!
+            check(dialog.status.success(), "{runtime} dialog on {workers} workers: {dialog.text()}{dialog.error_text()}")
+            println("{runtime} dialog on {workers} workers ok")
+            let hud = Command.new(current_exe()).arg("plugin_virtual").env("CALCITE_VIRTUAL_DIR", dir.copy()).env("CALCITE_VIRTUAL_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").env("CALCITE_VIRTUAL_HUD", "1").output()!
+            check(hud.status.success(), "{runtime} HUD on {workers} workers: {hud.text()}{hud.error_text()}")
+            println("{runtime} HUD on {workers} workers ok")
             // Net.pair, which stands in for the sockets a restart hands on, is Unix-only.
             if os() == "windows" { continue }
             for step in ["freeze", "kept", "reconfigured"] {
@@ -1043,17 +1566,11 @@ fn summoned(rig: mut Rig, at: usize, line: str) -> Spawn {
 
 // Fake entities and a hologram (CAL-2075), shown to Steve, to Alex, or to both: spawned only to
 // those they're shown to and in range, moved, renamed, retyped, hidden and destroyed as packets
-// to those clients alone; taking no ID from the server's entities; their clicks ignored; and a
+// to those clients alone; taking no ID from the server's entities; clicks routed to the owner; and a
 // real entity sent with a fake one's ID moving the fake one to an ID of its own.
 fn fakes(rig: mut Rig, steve: usize, alex: usize, world: String) {
     moved_to(mut rig, steve, 0.5, -60.0, 0.5)
     moved_to(mut rig, alex, 0.5, -60.0, 0.5)
-    // No mob to hurt either player, or to lay an egg that takes an ID in test (a); and the
-    // experience the dead drop as they finish dying, 20 ticks on, dropped before it.
-    rig.console(String("gamerule spawn_mobs false"))
-    rig.console(String("kill @e[type=!minecraft:player]"))
-    rig.tick_n(40)
-    rig.settle()
     // Test (a): a pig summoned before the fake entities and one after are numbered one apart,
     // as on a server without them.
     let pig = summoned(mut rig, steve, "summon minecraft:pig 1 -60 -4")
@@ -1096,11 +1613,21 @@ fn fakes(rig: mut Rig, steve: usize, alex: usize, world: String) {
     done(mut rig, steve, "mirage:vplace {zombie_h} 5 -60 3")
     check(spawned_or_gone(told(rig, steve, r1, [zombie])) == ["add {zombie}"], "the fake entity back in range: {told(rig, steve, r1, [zombie])}")
 
-    // A click on a fake entity is ignored.
+    _ = click_logs(mut rig)
     rig.send(steve, packet(ServerboundAttack { entity_id: zombie }, State.Play))
     rig.tick_n(2)
     rig.settle()
     check(not rig.clients[steve].closed, "Steve was kicked for hitting a fake entity")
+    check(click_logs(mut rig) == ["click {zombie_h} Steve attack"], "attack didn't reach the owner exactly once")
+    var rest = lp_vec3_bytes(0.0, 1.0, 0.0)
+    rest.push(1u8)
+    let click = packet(ServerboundInteract { entity_id: zombie, hand: 1, rest: rest }, State.Play)
+    rig.send(alex, click.copy())
+    rig.send(alex, packet(ServerboundAttack { entity_id: zombie }, State.Play))
+    rig.send(steve, click)
+    rig.tick_n(2)
+    rig.settle()
+    check(click_logs(mut rig) == ["click {zombie_h} Steve use 1 1"], "use was missing or reached the owner for a viewer without the spawn")
 
     // Test (c): a real entity sent to Steve with the hologram's ID, here by the plugin, as only a
     // plugin's packets can. The hologram is removed first, and spawned again with a moved ID;
@@ -1136,6 +1663,11 @@ fn fakes(rig: mut Rig, steve: usize, alex: usize, world: String) {
     let after_clash: List<i32> = [holo, MOVED_FIRST + 1]
     check(spawned_or_gone(told(rig, alex, g0.1, after_clash.copy())) == ["add {holo}"], "the next fake entity wasn't given the hologram's ID back: {told(rig, alex, g0.1, after_clash.copy())}")
     check(spawned_or_gone(told(rig, steve, g0.0, after_clash.copy())) == ["add {MOVED_FIRST + 1}"], "a fake entity was spawned with the ID a real one has: {told(rig, steve, g0.0, after_clash)}")
+    rig.send(steve, packet(ServerboundAttack { entity_id: holo }, State.Play))
+    rig.send(steve, packet(ServerboundAttack { entity_id: MOVED_FIRST + 1 }, State.Play))
+    rig.tick_n(2)
+    rig.settle()
+    check(click_logs(mut rig) == ["click {next_h} Steve attack"], "clicks weren't resolved through Steve's moved ID")
     done(mut rig, steve, "mirage:vdestroy {next_h}")
     done(mut rig, steve, "mirage:vdestroy {zombie_h}")
     // Test (d): a real entity sent with a fake entity's ID to a client shown none yet, as one
@@ -1190,6 +1722,45 @@ fn fakes(rig: mut Rig, steve: usize, alex: usize, world: String) {
     check(unequal(names, before, after).is_empty(), "the saved entity chunks changed with only fake entities about: {unequal(names, before, after)}")
     rig.console(String("tick unfreeze"))
     rig.tick()
+}
+
+fn click_logs(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else return []
+    return click_notices(d.host.take_notices())
+}
+
+fn click_notices(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        if let Notice.Faulted(f) = n { panic("{f.plugin}: {f.message}") }
+        if let Notice.Log(id, _, text) = n {
+            if id == ID and text.starts_with("click ") { out.push(text.copy()) }
+        }
+    }
+    return out
+}
+
+fn stale_click(rig: mut Rig, steve: usize) {
+    moved_to(mut rig, steve, 0.5, -60.0, 0.5)
+    let old = made(mut rig, steve, "mirage:vfake pig 1 -60 1")
+    let before = mark(rig, steve)
+    done(mut rig, steve, "mirage:vshow {old}")
+    let old_wire = fake_only(spawns(rig, steve, before))[0].id
+    waited_reload(mut rig)
+    check(told(rig, steve, before, [old_wire]).contains("remove {old_wire}"), "reload didn't remove the old fake pig")
+    check(said(mut rig, steve, "mirage:vshow {old}").contains("error"), "reload didn't invalidate the old handle")
+    let replacement = made(mut rig, steve, "mirage:vfake pig 1 -60 1")
+    let after = mark(rig, steve)
+    done(mut rig, steve, "mirage:vshow {replacement}")
+    let wire = fake_only(spawns(rig, steve, after))[0].id
+    check(wire != old_wire, "reload let the old wire ID target the replacement")
+    rig.send(steve, packet(ServerboundAttack { entity_id: old_wire }, State.Play))
+    rig.send(steve, packet(ServerboundAttack { entity_id: wire }, State.Play))
+    rig.tick_n(2)
+    rig.settle()
+    check(click_logs(mut rig) == ["click {replacement} Steve attack"], "a stale click reached the reloaded plugin")
+    done(mut rig, steve, "mirage:vdestroy {replacement}")
+    println("fake entity clicks and stale reload ok")
 }
 
 // The chunks whose data differs between two saves of the same chunks.

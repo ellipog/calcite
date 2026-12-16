@@ -1,0 +1,744 @@
+---
+title: Eventos
+description: Todos os eventos de calcite_v1, os escopos em que seus manipuladores são executados e seus campos.
+---
+
+# Eventos
+
+Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
+
+Inscreva-se uma vez por evento e prioridade com `event_subscribe`. Em `CallKind.event`, o alvo da chamada de retorno é o ID do evento. Se o plugin se inscrever no mesmo evento com várias prioridades, os 32 bits baixos continuam sendo o ID, e os 32 altos contêm a prioridade mais um. Em cada prioridade, os plugins executam por ordem de dependência e depois por ID. O SDK executa os manipuladores correspondentes na ordem dos campos do plugin.
+
+O manipulador lê com `invocation_input` um composto NBT cujas chaves são os nomes dos campos. Altera campos mutáveis com `event_set_field` e cancela eventos que permitem cancelamento com `event_cancel`. Cancelar não interrompe o despacho. Manipuladores posteriores podem desfazer o cancelamento até `observe`, que é somente leitura.
+
+Os tipos de campo correspondem a tags NBT: inteiros, valores de ponto flutuante e booleanos usam suas tags (booleanos como bytes), identificadores usam inteiros longos, `str` usa uma string, `text` um componente de texto, `item` um composto de pilha de itens, `nbt` um composto, `block_pos` um array de 3 inteiros, `vec3` uma lista de 3 valores de precisão dupla e `list:` uma lista. Um campo opcional sem valor é omitido.
+
+## status_ping
+
+Um cliente consultou o estado do servidor na lista. Alterar os campos muda a resposta.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 0 | 1.0 | net | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | não | A conexão que consultou o estado. |
+| `protocol` | `u32` | não | A versão do protocolo que o cliente informou usar. |
+| `motd` | `text` | sim | A mensagem do dia. |
+| `online` | `i32` | sim | O número de jogadores exibido. |
+| `max_players` | `i32` | sim | O limite de jogadores exibido. |
+| `version_name` | `str` | sim | O nome da versão exibido. |
+
+## pre_auth
+
+Um cliente iniciou a conexão antes da autenticação. Cancelar recusa a entrada com o motivo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 1 | 1.0 | net | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | não | A conexão. |
+| `name` | `str` | não | O nome informado pelo cliente. |
+| `address` | `str` | não | O endereço do cliente, ou o encaminhado pelo proxy. |
+| `reason` | `text` | sim | O motivo da recusa de entrada se for cancelado. |
+
+## configuration_start
+
+Uma conexão entrou no estado de configuração, depois do login ou ao voltar a esse estado.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 2 | 1.0 | net | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | não | A conexão. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+
+## player_join
+
+Um jogador entrou e já está no mundo. Para jogadores transferidos em uma reinicialização a quente, `hot_restart_adopt` dispara no lugar.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 3 | 1.0 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `message` | `text` | sim | A mensagem de entrada. Se omitida, nenhuma é enviada. Opcional. |
+
+## player_quit
+
+Um jogador saiu.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 4 | 1.0 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `message` | `text` | sim | A mensagem de saída. Se omitida, nenhuma é enviada. Opcional. |
+
+## player_kick
+
+Um jogador está sendo expulso. Cancelar faz com que ele permaneça no servidor.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 5 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `reason` | `text` | sim | O motivo exibido ao jogador. |
+
+## player_move_block
+
+Um jogador se moveu para outro bloco. Os ouvintes só são consultados sobre movimentos que o servidor aceita. Cancelar faz o servidor rejeitar o movimento como qualquer outro: corrige a posição do jogador e zera a velocidade. Os efeitos anteriores à rejeição permanecem: reenvio do bloco de apoio, sons de passos, eventos do jogo, pulo, reinício da queda e chunks carregados para verificar o movimento.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 6 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `from` | `block_pos` | não | O bloco de onde saiu. |
+| `to` | `block_pos` | não | O bloco em que entrou. |
+| `cause` | [`enum:MoveCause`](types.md#movecause) | não | O motivo do movimento do jogador. |
+
+## player_teleport
+
+Um jogador está prestes a se teletransportar.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 7 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `from` | `vec3` | não | A posição atual do jogador. |
+| `to` | `vec3` | sim | A posição para a qual o jogador vai. |
+| `to_world` | [`handle:world`](README.md#handles) | sim | O mundo para o qual o jogador vai. |
+
+## player_change_world
+
+Um jogador chegou a outro mundo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 8 | 1.0 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `from` | [`handle:world`](README.md#handles) | não | O mundo de onde o jogador saiu. |
+| `to` | [`handle:world`](README.md#handles) | não | O mundo em que o jogador está agora. |
+
+## player_respawn
+
+Um jogador está renascendo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 9 | 1.0 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | sim | O mundo em que o jogador renasce. |
+| `at` | `vec3` | sim | A posição em que o jogador renasce. |
+
+## player_chat
+
+Um jogador enviou uma mensagem de chat assinada. É possível cancelá-la ou ocultá-la com a máscara de filtro do jogo vanilla, mas não alterá-la, para manter a assinatura válida (D45).
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 10 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `message` | `str` | não | A mensagem. |
+| `filter_mask` | `nbt` | sim | A máscara de filtro do jogo vanilla: `type` e, se a máscara for parcial, `mask` como array de inteiros longos. Opcional. |
+
+## command_preprocess
+
+Um comando está prestes a ser executado: o de um jogador em sua região, ou o do console na barreira de sincronização.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 11 | 1.0 | region, global | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que enviou o comando. É omitido quando vem do console. Opcional. |
+| `command` | `str` | sim | O comando, sem a `/`. |
+
+## player_interact_block
+
+Um jogador usou um item em um bloco ou clicou nele com a mão vazia.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 12 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | O bloco. |
+| `face` | [`enum:Face`](types.md#face) | não | A face do bloco em que se clicou. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
+| `item` | `item` | não | O item nessa mão. É omitido se a mão estiver vazia. Opcional. |
+
+## player_interact_entity
+
+Um jogador usou um item em uma entidade ou clicou nela com a mão vazia.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 13 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
+
+## block_break
+
+Um jogador quebrou um bloco. Cancelar o restaura. Não é possível cancelar se as recompensas de progresso acionadas fizerem algo que o servidor não pode desfazer, como executar um comando de plugin ou alterar outro jogador. Nesse ponto o bloco já sumiu, a função de recompensa já rodou e `event_cancel` retorna `denied`. Ainda é possível mudar `drops` e `xp`, exceto se algo daquele tipo já tiver aparecido, como o conteúdo de um baú ou a experiência de uma fornalha: `event_set_field` retorna `denied` nesse caso.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 14 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | O bloco. |
+| `state` | `u32` | não | Seu ID de estado de bloco em tempo de execução. |
+| `drops` | `list:item` | sim | Os itens que caem. |
+| `xp` | `i32` | sim | A experiência que é liberada. |
+
+## block_place
+
+Um jogador colocou um bloco. Cancelar remove o bloco e devolve o item.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 15 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | A posição onde foi colocado. |
+| `state` | `u32` | sim | Seu ID de estado de bloco em tempo de execução. |
+| `against` | `block_pos` | não | O bloco contra o qual foi colocado. |
+
+## item_drop
+
+Um jogador largou um item. Cancelar mantém o item no inventário.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 16 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `item` | `item` | sim | A pilha de itens largada. |
+
+## item_pickup
+
+Um jogador está prestes a recolher uma entidade de item.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 17 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade de item. |
+| `item` | `item` | não | Sua pilha de itens. |
+
+## item_consumed
+
+Um jogador terminou de comer ou beber um item. Cancelar mantém o item e não aplica o efeito.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 18 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `item` | `item` | não | A pilha de itens. |
+
+## inventory_click
+
+Um jogador clicou em um contêiner aberto ou no próprio inventário, inclusive em um contêiner virtual.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 19 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `inventory` | [`handle:inventory`](README.md#handles) | não | O inventário aberto. |
+| `slot` | `i32` | não | O slot, ou -999 se o clique foi fora da janela. |
+| `button` | `i32` | não | O botão do mouse ou a tecla da barra rápida. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | não | A ação do clique. |
+
+## container_open
+
+Um jogador está abrindo um contêiner.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 20 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | O bloco do contêiner. É omitido se não houver bloco, como no contêiner de uma entidade. Opcional. |
+| `inventory` | [`handle:inventory`](README.md#handles) | não | O inventário do contêiner. |
+
+## container_close
+
+Um jogador fechou um contêiner.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 21 | 1.0 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `inventory` | [`handle:inventory`](README.md#handles) | não | O inventário do contêiner. |
+
+## craft_item
+
+Um jogador está retirando o resultado de uma fabricação.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 22 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `recipe` | `str` | não | O ID da receita. |
+| `result` | `item` | sim | O resultado. |
+
+## entity_spawn
+
+Uma entidade está prestes a surgir. Cancelar impede que ela apareça.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 23 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
+| `reason` | [`enum:SpawnReason`](types.md#spawnreason) | não | O motivo pelo qual a entidade aparece. |
+
+## entity_remove
+
+Uma entidade foi removida por morte, descarte ou desaparecimento.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 24 | 1.0 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
+| `reason` | `str` | não | O motivo de remoção do jogo vanilla, como `killed` ou `discarded`. |
+
+## entity_damage
+
+Uma entidade está prestes a sofrer dano.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 25 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
+| `source` | [`handle:registry_entry`](README.md#handles) | não | O tipo de dano. |
+| `attacker` | [`handle:entity`](README.md#handles) | não | A entidade atacante, se houver. Opcional. |
+| `amount` | `f32` | sim | O dano antes da redução pela armadura. |
+| `knockback` | `f64` | sim | A intensidade da repulsão. |
+
+## entity_death
+
+Uma criatura morreu.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 26 | 1.0 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
+| `killer` | [`handle:player`](README.md#handles) | não | O jogador que causou dano à entidade nos últimos 100 ticks, se houver. Opcional. |
+| `weapon` | `item` | não | Uma captura da arma de quem matou a criatura, no momento da morte. Opcional. |
+| `drops` | `list:item` | sim | Os itens que caem. |
+| `xp` | `i32` | sim | A experiência que é liberada. |
+
+## entity_heal
+
+Uma entidade viva está prestes a recuperar vida.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 27 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
+| `amount` | `f32` | sim | Pontos de vida. |
+| `reason` | `str` | não | O motivo da cura, como `regen`, `eating` ou `magic`. |
+
+## effect_apply
+
+Uma entidade viva está prestes a receber um efeito de status.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 28 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | não | O efeito de status. |
+| `duration` | `i32` | sim | A duração em ticks, ou -1 se for infinita. |
+| `amplifier` | `i32` | sim | O nível menos um. |
+
+## projectile_hit
+
+Um projétil atingiu uma entidade ou um bloco. Cancelar deixa o projétil passar.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 29 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | não | O projétil. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade atingida, se houver. Opcional. |
+| `pos` | `block_pos` | não | O bloco atingido, se houver. Opcional. |
+
+## explosion
+
+Uma explosão está prestes a quebrar blocos e ferir entidades.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 30 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `center` | `vec3` | não | Seu centro. |
+| `power` | `f32` | sim | A potência da explosão. |
+| `blocks` | `list:block_pos` | sim | Os blocos que a explosão quebra. |
+| `entities` | [`list:handle:entity`](README.md#handles) | não | As entidades alcançadas pela explosão. |
+
+## entity_target
+
+Uma criatura está escolhendo um novo alvo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 31 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura. |
+| `target` | [`handle:entity`](README.md#handles) | sim | O novo alvo. É omitido se não houver nenhum. Opcional. |
+
+## portal_use
+
+Uma entidade vai atravessar um portal.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 32 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
+| `from` | [`handle:world`](README.md#handles) | não | O mundo de onde a entidade sai. |
+| `to` | [`handle:world`](README.md#handles) | sim | O mundo para o qual a entidade vai. |
+
+## chunk_load
+
+Um chunk foi carregado na região.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 33 | 1.0 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `chunk` | [`handle:chunk`](README.md#handles) | não | O chunk. |
+| `generated` | `bool` | não | Se acabou de ser gerado. |
+
+## chunk_unload
+
+Um chunk está prestes a ser descarregado.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 34 | 1.0 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `chunk` | [`handle:chunk`](README.md#handles) | não | O chunk. |
+
+## block_physics
+
+Um bloco vai reagir à mudança de um vizinho. Cancelar pula a atualização.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 35 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco atualizado. |
+| `state` | `u32` | não | Seu ID de estado de bloco em tempo de execução. |
+| `source` | `block_pos` | não | O bloco vizinho que mudou. |
+
+## redstone_change
+
+A potência de um componente de redstone está mudando.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 36 | 1.0 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O componente de redstone. |
+| `old_power` | `i32` | não | Sua potência antes da mudança. |
+| `new_power` | `i32` | sim | Sua potência após a mudança. |
+
+## piston_move
+
+Um pistão vai se estender ou retrair.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 37 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O pistão. |
+| `extending` | `bool` | não | Se o pistão se estende. |
+| `blocks` | `list:block_pos` | não | Os blocos que o pistão move. |
+
+## weather_change
+
+O clima de um mundo está mudando.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 38 | 1.0 | global | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `raining` | `bool` | sim | Se está chovendo. |
+| `thundering` | `bool` | sim | Se há trovões. |
+
+## tick_start
+
+Um tick está começando, em cada região e na fase global.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 39 | 1.0 | region, global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `tick` | `i64` | não | O tempo de jogo. |
+
+## tick_end
+
+A fase de processamento do mundo de um tick terminou, em cada região e na fase global.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 40 | 1.0 | region, global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `tick` | `i64` | não | O tempo de jogo. |
+
+## datapack_reload
+
+Os pacotes de dados foram recarregados com `/reload`. As tags resolvidas podem ter mudado.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 41 | 1.0 | global | não | `core` |
+
+## server_started
+
+O servidor terminou de iniciar e já aceita conexões de jogadores.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 42 | 1.0 | global | não | `core` |
+
+## server_stopping
+
+O servidor está parando, antes de salvar.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 43 | 1.0 | global | não | `core` |
+
+## autosave
+
+Um salvamento automático está começando. Os dados dos plugins são salvos junto.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 44 | 1.0 | global | não | `core` |
+
+## plugin_enabled
+
+Outro plugin terminou de carregar.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 45 | 1.0 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `plugin` | `str` | não | Seu ID. |
+
+## plugin_disabled
+
+Outro plugin foi desativado ou descarregado.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 46 | 1.0 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `plugin` | `str` | não | Seu ID. |
+| `reason` | `str` | não | O motivo: `unload`, `reload`, `faults` ou `budget`. |
+
+## player_login
+
+Um cliente entrou e o servidor verificou o banimento, a lista de permissões e se havia vaga. Se o servidor recusar a entrada, o evento começa cancelado com o motivo. Cancelar recusa a entrada com o motivo. Desfazer o cancelamento permite passar pela verificação que o recusou; as demais continuam valendo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 47 | 1.0 | net | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | não | A conexão. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `address` | `str` | não | O endereço do cliente, ou o encaminhado pelo proxy. |
+| `transferred` | `bool` | não | Se a conexão veio de uma transferência. |
+| `reason` | `text` | sim | O motivo da recusa de entrada se for cancelado. |
+
+## player_transfer
+
+Um jogador vai ser transferido para outro servidor por `/transfer` ou `player_transfer`. Cancelar faz com que ele fique aqui. As transferências da própria reinicialização a quente não disparam este evento.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 48 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `host` | `str` | sim | O nome do host ou endereço do servidor. Se estiver vazio, mantém o valor anterior. |
+| `port` | `i32` | sim | A porta do servidor. Se estiver fora do intervalo de 1 a 65535, mantém o valor anterior. |
+
+## hot_restart_adopt
+
+Uma reinicialização a quente transferiu um jogador para este processo. Este evento substitui `player_join` e não envia mensagem de entrada.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 49 | 1.0 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `how` | [`enum:Adoption`](types.md#adoption) | não | Como ocorreu a transferência. |
+
+## player_move
+
+Um jogador se moveu ou virou por conta própria, antes de `player_move_block`. Cancelar o devolve à posição e à direção anteriores.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 50 | 1.0 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `from` | `vec3` | não | A posição anterior do jogador. |
+| `to` | `vec3` | não | A posição para a qual o jogador vai. |
+| `from_yaw` | `f32` | não | O ângulo horizontal antes da mudança. |
+| `from_pitch` | `f32` | não | O ângulo vertical antes da mudança. |
+| `to_yaw` | `f32` | não | O ângulo horizontal após a mudança. |
+| `to_pitch` | `f32` | não | O ângulo vertical após a mudança. |
+
+## tab_complete
+
+Um jogador pediu sugestões de um comando. O host envia as primeiras 1000 que restarem após os manipuladores.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 51 | 1.0 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `command` | `str` | não | O que o jogador digitou, sem a barra inicial. |
+| `suggestions` | `list:str` | sim | As sugestões. Cada uma substitui o mesmo trecho do comando. |
+
+## virtual_interact
+
+Um jogador atacou ou usou uma entidade falsa visível. Apenas o plugin proprietário recebe este evento, que usa o orçamento do cliente. Nenhuma ação de entidade do vanilla é executada. Os campos `hand`, `hit` e `secondary` vêm do cliente.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 52 | 1.0 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `object` | [`handle:virtual_object`](README.md#handles) | não | O objeto virtual da entidade falsa ativa, não seu ID de rede. |
+| `action` | [`enum:VirtualInteractAction`](types.md#virtualinteractaction) | não | Atacar ou interagir. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. Omitida em ataques. Opcional. |
+| `hit` | `vec3` | não | A posição do acerto relativa à entidade. Omitida em ataques. Opcional. |
+| `secondary` | `bool` | não | Se o jogador manteve pressionado o controle de agachar. Omitido em ataques. Opcional. |

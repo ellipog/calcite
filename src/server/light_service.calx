@@ -66,6 +66,8 @@ pub enum LightBody {
 
 /// What the level tells light, in the order it happens.
 pub enum LightAsk {
+    ChunkWait(List<i64>)
+    ForwardChunks(List<i64>)
     /// The chunk at `k` came, for its holder: what it is, and the light it was saved with, a
     /// layer a section from the one below the world, the sky's and the blocks', `none` where
     /// none was, and whether it was saved lit.
@@ -312,6 +314,8 @@ pub struct LightService {
     // order they came to be.
     full: OpenHashSet<i64> = OpenHashSet<i64>()
     to_light: LinkedSet<i64> = LinkedSet<i64>()
+    urgent_chunks: OpenHashSet<i64> = OpenHashSet<i64>()
+    forward_chunks: OpenHashSet<i64> = OpenHashSet<i64>()
     // The chunks whose light the level wants, and those of them whose light goes with this step.
     watched: OpenHashSet<i64> = OpenHashSet<i64>()
     sending: OpenHashSet<i64> = OpenHashSet<i64>()
@@ -366,6 +370,21 @@ impl LightService {
         self.diff_vals_a = List<u32>()
         self.diff_vals_b = List<u32>()
         self.diff_states_out = List<(i32, u32, u32)>()
+        if self.columns.slots.is_empty() and self.arrived.is_empty() and self.initialized.is_empty() and self.lighted.is_empty() and self.lit.is_empty() and self.full.is_empty() and self.to_light.is_empty() and self.watched.is_empty() and self.sending.is_empty() {
+            self.columns.slots = OpenHashMap<i64, LightBody>()
+            self.moved = List<i64>()
+            self.arrived = LinkedSet<i64>()
+            self.initialized = OpenHashSet<i64>()
+            self.lighted = OpenHashSet<i64>()
+            self.lit = OpenHashSet<i64>()
+            self.full = OpenHashSet<i64>()
+            self.to_light = LinkedSet<i64>()
+            self.watched = OpenHashSet<i64>()
+            self.sending = OpenHashSet<i64>()
+            var fresh = Light.new(self.min_section * 16, self.sections * 16, self.light.sky_enabled())
+            fresh.note_changes()
+            self.light = fresh
+        }
     }
 
     /// Diagnostic counts of allocated layer, cell, and freelist tables in the light engine (CAL-593).
@@ -451,6 +470,18 @@ impl LightService {
     // Takes an ask in.
     fn take(mut self, ask: own LightAsk, done: mut LightDone) {
         match ask {
+            LightAsk.ChunkWait(keys) => {
+                self.urgent_chunks.clear()
+                for k in keys {
+                    self.urgent_chunks.insert(k)
+                }
+            },
+            LightAsk.ForwardChunks(keys) => {
+                self.forward_chunks.clear()
+                for k in keys {
+                    self.forward_chunks.insert(k)
+                }
+            },
             LightAsk.Came { k, body, sky, block, lighted } => self.came(k, body, sky, block, lighted, mut done),
             LightAsk.Went { k, save } => {
                 if save {
@@ -702,7 +733,44 @@ impl LightService {
                 order.push(k)
             }
         }
-        return order
+        return self.urgent_initialization(order)
+    }
+
+    fn urgent_initialization(self, order: own List<i64>) -> List<i64> {
+        let forward = self.prefer_initialization(order, self.forward_chunks, forward: true)
+        return self.prefer_initialization(forward, self.urgent_chunks)
+    }
+
+    fn prefer_initialization(self, order: own List<i64>, priority: OpenHashSet<i64>, forward: bool = false) -> List<i64> {
+        if priority.is_empty() {
+            return order
+        }
+        var first = List<i64>()
+        var kept = List<i64>()
+        var kept_keys = OpenHashSet<i64>()
+        for k in order {
+            if priority.contains(k) and (not forward or not self.urgent_chunks.contains(k)) {
+                let pos = unpacked(k)
+                var overlaps = false
+                for x in pos.x - 2..pos.x + 3 {
+                    for z in pos.z - 2..pos.z + 3 {
+                        if kept_keys.contains(ChunkPos { x: x, z: z }.pack()) {
+                            overlaps = true
+                        }
+                    }
+                }
+                if not overlaps {
+                    first.push(k)
+                    continue
+                }
+            }
+            kept.push(k)
+            kept_keys.insert(k)
+        }
+        for k in kept {
+            first.push(k)
+        }
+        return first
     }
 
     // Whether each chunk of the 3 by 3 about `k` has come, initialized or to be.
@@ -779,13 +847,27 @@ impl LightService {
             return false
         }
         var ready = List<i64>()
+        var forward = List<i64>()
+        var now = List<i64>()
         for k in self.to_light {
             if self.full.contains(k) and self.initialized_around(unpacked(k)) {
-                ready.push(k)
+                if now.len() < LIGHT_STEP and self.urgent_chunks.contains(k) {
+                    now.push(k)
+                } else if self.forward_chunks.contains(k) and not self.urgent_chunks.contains(k) {
+                    forward.push(k)
+                } else {
+                    ready.push(k)
+                }
             }
         }
         self.to_light.clear()
-        var now = List<i64>()
+        for k in forward {
+            if now.len() < LIGHT_STEP {
+                now.push(k)
+            } else {
+                self.to_light.insert(k)
+            }
+        }
         for k in ready {
             if now.len() < LIGHT_STEP {
                 now.push(k)

@@ -214,6 +214,8 @@ O campo opcional `filter_mask` é um composto com um `type` que pode ser `pass_t
 
 `"command_preprocess"` também roda na instância global para comandos do console.
 
+`"player_respawn"` dispara antes que o servidor envie o pacote de renascimento, inclusive após os créditos do End. Um handler pode mudar `world` e `at` para esse renascimento sem mudar o ponto salvo. `"player_change_world"` dispara após o jogador entrar em outro mundo, inclusive ao renascer.
+
 ### Blocos, itens e inventários {#blocks-items-and-inventories}
 
 | Evento | Cancelável | Campos |
@@ -227,6 +229,8 @@ O campo opcional `filter_mask` é um composto com um `type` que pode ser `pass_t
 | `"container_open"` | sim | `player`, `pos`, `inventory` |
 | `"container_close"` | não | `player`, `inventory` |
 | `"craft_item"` | sim | `player`, `recipe`, `result`* |
+
+Essas interações usam o orçamento do cliente. Cancelar uma interação com um bloco ou uma entidade impede a ação normal. `"player_interact_entity"` fornece um identificador para criaturas e outras entidades que não são jogadores, mas `entity_snapshot` não pode consultá-las nesse manipulador. Cancelar `"inventory_click"` reenvia o menu e o item do cursor sem aplicar o clique. Seu inventário é uma cópia somente para leitura, na ordem dos espaços do menu, válida apenas durante o manipulador.
 
 Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas que ele dispara executam algo que o servidor não pode desfazer, como um comando de plugin ou uma mudança em outro jogador: nesse ponto o bloco já se foi e a recompensa já rodou, então `Event.cancel` retorna `denied`. Também não pode ser cancelado um cuja quebra atualiza um bloco que um plugin reivindica com `"block_rules"`, porque o servidor não pode consultar esse plugin antes da quebra. Seus `drops` e `xp` ainda podem ser alterados, exceto um tipo do qual algo já apareceu, como o conteúdo de um baú ou a XP de uma fornalha.
 
@@ -273,4 +277,4 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 
 `"tick_start"` e `"tick_end"` são definidos para cada região e para a instância global. Os demais rodam na instância global.
 
-Disparados hoje: `"block_break"`, `"configuration_start"`, `"hot_restart_adopt"`, `"item_consumed"`, `"player_chat"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.
+Disparados hoje: `"block_break"`, `"configuration_start"`, `"entity_death"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`, `"virtual_interact"`. O servidor ainda não dispara os outros eventos e dispara `"tick_start"` apenas na instância global.

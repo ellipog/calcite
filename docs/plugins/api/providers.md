@@ -19,13 +19,13 @@ Chunk generation for a dimension, whole or by stage, on chunk worker threads. A 
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `stage` | 0 | Runs one `WorldgenStage` for a chunk. | The op ID. Read the chunk with `worldgen_stage` and its sections with `worldgen_section_read`. | Nothing. Write sections, heightmaps, entities and block entities with the worldgen functions. |
+| `stage` | 0 | Runs one `WorldgenStage` for a chunk. | The op ID. Read the chunk with `worldgen_stage` and its sections with `worldgen_section_read`. | For `structure_starts`, return an NBT list of saved-format start compounds with `invocation_output`. Invalid starts reject the entire result. Other stages return nothing: write sections, heightmaps, entities and block entities with the worldgen functions. |
 | `spawn_position` | 1 | Picks the world's spawn position. | The op ID, then the world handle as a little-endian `u64`. | A `BlockPos`. |
 | `locate_structure` | 2 | Finds the nearest structure for `/locate`. | The op ID, then an NBT compound: `structure` and `from` as a block position. | A `BlockPos`, or nothing if there's none in range. |
 
 ## chunk_storage
 
-Where a world's chunks are kept: in memory for ephemeral worlds, or a custom store. Calls come off the tick, like vanilla's chunk I/O.
+The legacy whole-chunk ABI. It cannot open a pinned world. Use `storage_claim` to offer a negotiated format.
 
 | ID | Since | Scope | Feature | Exclusive |
 | --- | --- | --- | --- | --- |

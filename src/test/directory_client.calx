@@ -14,8 +14,11 @@ import plugin.directory_seen.{Refusal, SeenError, load_seen, seen_file}
 import plugin.directory_setting.{SettingProblem}
 import plugin.directory_sign.{Context, DocType, TrustedKey, sign}
 import server.config.{CalciteConfig}
-import server.i18n.{Locale, plugin_directory_rollback, updater_no_target_archive, updater_plugin_not_ready, updater_plugins_checked, updater_plugins_setting_stopped, updater_plugins_stopped}
-import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup, plugin_state_beside}
+import server.build_info.{current_target}
+import server.i18n.{Locale, plugin_directory_rollback, updater_no_target_archive, updater_plugin_not_ready, updater_plugin_withdrawn, updater_plugins_checked, updater_plugins_setting_stopped, updater_plugins_stopped}
+import server.log.{Level}
+import server.plugin_set.{PluginPaths, restore_at_boot, restore_pending, rollback_point}
+import server.updater.{UpdateEvent, UpdateMsg, Updater, UpdaterSetup, archive_name, plugin_state_beside, prev_binary_path}
 import std.bytes.{hex}
 import std.crypto.{Ed25519Key}
 import std.fs.{is_dir, is_file, make_dir, read, remove_dir_all, remove_file, temp_dir, write}
@@ -23,6 +26,7 @@ import std.hash.{sha256}
 import std.http.server.{Response, Server}
 import std.json
 import std.json.{Json}
+import std.tar.{Writer as TarWriter}
 import std.thread.{Task, sleep}
 import std.time.{Timestamp}
 import std.zip.{Writer}
@@ -144,12 +148,12 @@ fn bundle(version: str, payload: str) -> List<u8> {
     return zip.finish()
 }
 
-fn release(order: i64, version: str, payload: str) -> (Release, List<u8>) {
+fn release(order: i64, version: str, payload: str, decision: str = "manually_approved") -> (Release, List<u8>) {
     let bytes = bundle(version, payload)
     let sha = hex(sha256(bytes.copy()))
     let size = i64.wrap(bytes.len())
-    let text = #"{"schema_version": 1, "free": true, "approval": {"decision": "manually_approved", "id": "sample", "version": "VERSION", "sha256": "SHA", "size": SIZE}, "name": "Sample", "submission": "manual", "api_version": "1.0", "targets": {"plugin.wasm": "WASM Sandboxed"}, "capabilities": [], "compatibility": [{"mc_version": "26.4", "protocol": 778, "server": {"calcite_version": "0.1.0", "dependencies": {}}, "players": "no_client_install"}]}"#
-    let doc = match json.parse(String(text).replace("VERSION", version).replace("SHA", sha.copy()).replace("SIZE", "{size}")) {
+    let text = #"{"schema_version": 1, "free": true, "approval": {"decision": "DECISION", "id": "sample", "version": "VERSION", "sha256": "SHA", "size": SIZE}, "name": "Sample", "submission": "manual", "api_version": "1.0", "targets": {"plugin.wasm": "WASM Sandboxed"}, "capabilities": [], "compatibility": [{"mc_version": "26.4", "protocol": 778, "server": {"calcite_version": "0.1.0", "dependencies": {}}, "players": "no_client_install"}]}"#
+    let doc = match json.parse(String(text).replace("VERSION", version).replace("SHA", sha.copy()).replace("SIZE", "{size}").replace("DECISION", decision)) {
         ok(d) => d,
         err(e) => panic("entry: {e}"),
     }
@@ -296,6 +300,27 @@ fn fetching() {
     check(expired.starts_with("not trusted: ") and expired.contains("expired"), "a 1970 clock is judged by the build: {expired}")
     check(not is_file(seen_file(later.copy(), String(DIR))), "nothing saved")
     remove_dir_all(later)!
+
+    let floor = temp_dir()!
+    put(h, String("keys.json"), keys_text(NOW - DAY, NOW + DAY).to_bytes())
+    put(h, String("index.json"), index_text(12, [r1.copy()], NOW, NOW + DAY).to_bytes())
+    check(checked(floor.copy(), h, NOW, 0) == "index 12", "a freshly trusted floor")
+    let saved = seen_file(floor.copy(), String(DIR))
+    let before_floor = read(saved.copy())!
+    check(load_seen(floor.copy(), String(DIR))!.issued == NOW, "the floor is persisted")
+    let expires = NOW - 1
+    let wall = NOW - 2 * DAY
+    let build = NOW - DAY
+    put(h, String("keys.json"), keys_text(wall, expires).to_bytes())
+    let old_keys = checked(floor.copy(), h, wall, build)
+    check(old_keys == "not trusted: {IndexProblem.Expired(String("keys.json"), expires).describe()}", "the saved floor rejects expired keys: {old_keys}")
+    check(read(saved.copy())! == before_floor, "expired keys do not change the state")
+    put(h, String("keys.json"), keys_text(NOW - DAY, NOW + DAY).to_bytes())
+    put(h, String("index.json"), index_text(13, [r1.copy()], wall, expires).to_bytes())
+    let old_index = checked(floor.copy(), h, wall, build)
+    check(old_index == "not trusted: {IndexProblem.Expired(String("index.json"), expires).describe()}", "the saved floor rejects an expired index: {old_index}")
+    check(read(saved.copy())! == before_floor, "an expired index does not change the state")
+    remove_dir_all(floor)!
 
     // Documents that can't be read are refused before anything is checked.
     publish(h, 12, [r1.copy()])
@@ -458,6 +483,187 @@ fn plugin_update() {
     finish(h)
 }
 
+// An installed release the directory has withdrawn since, by a revoke or a takedown (CAL-2284),
+// is reported to whoever runs `update --plugins`, in their language, and left in place: nothing
+// older replaces it, and nothing is downloaded.
+fn reports_withdrawn() {
+    var h = host()
+    let state = temp_dir()!
+    let real = unsafe { Timestamp.now() }.unix_ms / 1000
+    let (old, _) = release(1, "1.0.0", "first")
+    let (gone, installed) = release(2, "1.1.0", "second")
+    let withdrawn = Withdrawn { order: gone.order, id: gone.id.copy(), version: gone.version.copy(), sha256: gone.sha256.copy() }
+    put(h, String("keys.json"), keys_text(real - DAY, real + 365 * DAY).to_bytes())
+    let index = signed(index_document(5, real - DAY, real + 6 * DAY, [old.copy()], [withdrawn]), key(2), "online-1", DocType.Index)
+    put(h, String("index.json"), "{index}".to_bytes())
+    var setup = updater_setup(state.copy(), Locale.Es)
+    setup.plugin_source = h.base.copy()
+    setup.plugin_directory = some(directory())
+    setup.plugins_dir = "{state}/plugins"
+    make_dir(setup.plugins_dir.copy())!
+    let live = "{setup.plugins_dir}/sample.calcite"
+    write(live.copy(), installed.copy())!
+    var up = Updater.start_with(setup)
+    up.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: true, force: false })
+    let said = lines(mut up, 3, 1000)
+    let want: List<String> = [updater_plugins_checked(Locale.Es, String(DIR), 5, 1), updater_plugin_withdrawn(Locale.Es, String("sample"), String("1.1.0"), String(DIR)), updater_no_target_archive(Locale.Es, false)]
+    check(said == want, "a withdrawn release reported: {said}")
+    up.stop()
+    check(read(live)! == installed and asked(mut h) == [String("/keys.json"), String("/index.json")], "left in place, and nothing downloaded")
+    remove_dir_all(state)!
+    finish(h)
+}
+
+fn binary_fixture(h: Host, target: String, tag: str) {
+    let name = archive_name(target)!
+    let base = "releases/download/{tag}"
+    make_dir("{h.root}/{base}")!
+    let bytes = if name.ends_with(".zip") {
+        var zip = Writer.new()
+        zip.add(String("calcite/calcite.exe"), String("NEW").to_bytes(), mode: 0o755)
+        zip.finish()
+    } else {
+        var tar = TarWriter.new()
+        tar.add_dir(String("calcite"))
+        tar.add(String("calcite/calcite"), String("NEW").to_bytes(), mode: 0o755)
+        tar.finish_gz(6)
+    }
+    put(h, "{base}/SHA256SUMS", "{hex(sha256(bytes))}  {name}\n".to_bytes())
+    put(h, "{base}/{name}", bytes)
+}
+
+struct Applied {
+    cold: bool = false
+    binary: bool = false
+    hot: bool = false
+    error: String? = none
+}
+
+fn applied(setup: own UpdaterSetup, msg: own UpdateMsg) -> Applied {
+    var up = Updater.start_with(setup)
+    up.send(msg)
+    var result = Applied {}
+    for _ in 0..1500 {
+        while let ev = up.next_event() {
+            match ev {
+                UpdateEvent.ReadyColdPluginUpdate { tag: _, commit: _, with_binary } => {
+                    result.cold = true
+                    result.binary = with_binary
+                },
+                UpdateEvent.ReadyHotRestart { tag: _, commit: _, auto: _ } => result.hot = true,
+                UpdateEvent.Log(Level.Error, why) => result.error = some(why),
+                _ => {},
+            }
+        }
+        if result.cold or result.hot or result.error != none {
+            up.stop()
+            return result
+        }
+        unsafe { sleep(10000000) }
+    }
+    up.stop()
+    panic("no updater outcome")
+}
+
+fn installs_approved_updates() {
+    var h = host()
+    let state = temp_dir()!
+    var setup = updater_setup(state.copy(), Locale.En)
+    setup.target = current_target() ?? String("linux-x64")
+    setup.manifest_url = "{h.base}releases.json"
+    setup.release_base = "{h.base}releases/download"
+    setup.plugin_source = h.base.copy()
+    setup.plugin_directory = some(directory())
+    setup.plugins_dir = "{state}/plugins"
+    let paths = PluginPaths.beside(setup.world_dir.copy(), setup.plugins_dir.copy())
+    make_dir(paths.plugins.copy())!
+    make_dir(paths.data.copy())!
+    let data = "{paths.data}/saved"
+    write(data.copy(), String("before").to_bytes())!
+    let live = "{paths.plugins}/sample.calcite"
+    let prev = prev_binary_path(setup.exe_path.copy())
+    let old_binary = String("OLD").to_bytes()
+    let earlier = String("EARLIER").to_bytes()
+    write(setup.exe_path.copy(), old_binary.copy())!
+    write(prev.copy(), earlier.copy())!
+    let (old, before) = release(1, "1.0.0", "first")
+    let (newer, after) = release(2, "1.1.0", "second")
+    write(live.copy(), before.copy())!
+    let real = unsafe { Timestamp.now() }.unix_ms / 1000
+    put(h, String("keys.json"), keys_text(real - DAY, real + DAY).to_bytes())
+    put(h, String("index.json"), index_text(5, [old.copy(), newer.copy()], real - DAY, real + DAY).to_bytes())
+    let blob = "blobs/{newer.sha256}.calcite"
+    put(h, blob.copy(), after.copy())
+    let tag = "nightly-2026-12-11"
+    make_dir("{h.root}/releases")!
+    make_dir("{h.root}/releases/download")!
+    let manifest = #"{"latest_version":"26.4","lines":[{"version":"26.4","kind":"nightly","tag":"TAG","commit":"COMMIT","built":"2026-12-11T04:00:00Z","changes":2,"builds":[]}]}"#
+    put(h, String("releases.json"), String(manifest).replace("TAG", setup.current_tag.copy()).replace("COMMIT", setup.current_commit.copy()).to_bytes())
+
+    let update = UpdateMsg.ApplyUpdate { tag: String(), include_plugins: true, force: false }
+    let force = UpdateMsg.ApplyUpdate { tag: String(tag), include_plugins: true, force: true }
+    let only = applied(setup.copy(), update.copy())
+    check(only.cold and not only.binary and only.error == none, "plugin-only update needs cold activation: {only.error}")
+    check(read(live.copy())! == after and read(setup.exe_path.copy())! == old_binary and read(prev.copy())! == earlier, "plugin-only update staged the exact bundle, without changing the binary")
+    check(asked(mut h) == [String("/keys.json"), String("/index.json"), "/{blob}", String("/releases.json")], "plugin-only update didn't download a binary")
+    let only_rollback = applied(setup.copy(), UpdateMsg.Rollback)
+    check(only_rollback.cold and not only_rollback.binary and restore_pending(setup.backups_dir.copy()), "marked plugin-only cold rollback")
+    check(read(live.copy())! == after and read(setup.exe_path.copy())! == old_binary, "rollback leaves plugin files for cold boot and ignores a stale previous binary")
+    write(data.copy(), String("after").to_bytes())!
+    match restore_at_boot(paths.copy(), setup.backups_dir.copy(), true) {
+        err(_) => {},
+        ok(_) => panic("a hot handoff must refuse to apply the rollback"),
+    }
+    check(restore_at_boot(paths.copy(), setup.backups_dir.copy(), false)! != none, "applied the plugin-only rollback on cold boot")
+    check(read(live.copy())! == before and read(data.copy())! == String("before").to_bytes(), "restored plugin and its data together")
+
+    var sequence: i64 = 5
+    for decision in ["pending", "rejected"] {
+        sequence += 1
+        let (refused, _) = release(2, "1.1.0", "second", decision)
+        put(h, String("index.json"), index_text(sequence, [old.copy(), refused], real - DAY, real + DAY).to_bytes())
+        let result = applied(setup.copy(), force.copy())
+        check(result.error != none and not result.hot and not result.cold, "force must not take {decision}: {result.error}")
+        check(read(live.copy())! == before and read(setup.exe_path.copy())! == old_binary, "{decision} left both files alone")
+        check(asked(mut h) == [String("/keys.json"), String("/index.json")], "{decision} stopped before any download")
+    }
+
+    let invalid_config = setup.copy().with_plugin_directory(CalciteConfig.from(Properties.parse(String("plugin-directory-id=broken\n"))!).plugin_directory())
+    let invalid = applied(invalid_config, force.copy())
+    check(invalid.error != none and asked(mut h).is_empty() and read(live.copy())! == before and read(setup.exe_path.copy())! == old_binary, "invalid configured settings stop both updates before any fetch")
+
+    put(h, String("index.json"), index_text(8, [old.copy(), newer.copy()], real - DAY, real + DAY).to_bytes())
+    var changed = after.copy()
+    changed[0] = changed[0] ^ 1u8
+    put(h, blob.copy(), changed)
+    let tampered = applied(setup.copy(), force.copy())
+    check((tampered.error.copy() ?? String()).contains("SHA-256") and not tampered.hot and not tampered.cold, "tampered plugin stopped the update: {tampered.error}")
+    check(read(live.copy())! == before and read(setup.exe_path.copy())! == old_binary and rollback_point(setup.backups_dir.copy()) == none, "tampering changed no installed files or rollback point")
+    check(asked(mut h) == [String("/keys.json"), String("/index.json"), "/{blob}"], "tampering stopped before any binary fetch")
+
+    put(h, blob.copy(), after.copy())
+    put(h, String("releases.json"), String(manifest).replace("TAG", tag).replace("COMMIT", "bbbbbbb1234567").to_bytes())
+    let missing = applied(setup.copy(), update.copy())
+    check(missing.error != none and not missing.hot and not missing.cold, "missing binary archive stopped the combined update")
+    check(read(live.copy())! == before and read(setup.exe_path.copy())! == old_binary and rollback_point(setup.backups_dir.copy()) == none, "binary download failure left the plugins and rollback point alone")
+    binary_fixture(h, setup.target.copy(), tag)
+    let paired = applied(setup.copy(), update.copy())
+    check(paired.cold and paired.binary and paired.error == none, "combined update needs cold activation: {paired.error}")
+    check(read(live.copy())! == after and read(setup.exe_path.copy())! == String("NEW").to_bytes(), "both verified downloads were staged")
+    let paired_rollback = applied(setup.copy(), UpdateMsg.Rollback)
+    check(paired_rollback.hot and restore_pending(setup.backups_dir.copy()), "paired rollback uses the restart path that checks the pending plugin restore")
+    check(read(live.copy())! == after and read(setup.exe_path.copy())! == old_binary, "rolled back the binary first, leaving plugins for cold boot")
+    check(restore_at_boot(paths.copy(), setup.backups_dir.copy(), false)! != none and read(live.copy())! == before, "restored paired plugin files at cold boot")
+
+    write("{paths.plugins}/installed.calcite", before.copy())!
+    write(live.copy(), String("foreign").to_bytes())!
+    let collision = applied(setup.copy(), force)
+    check(collision.error != none and not collision.cold and not collision.hot, "failed plugin placement didn't request a restart")
+    check(read(setup.exe_path.copy())! == old_binary and read(live.copy())! == String("foreign").to_bytes() and read("{paths.plugins}/installed.calcite")! == before, "failed plugin placement put the binary back without overwriting another file")
+    remove_dir_all(state)!
+    finish(h)
+}
+
 // `update --plugins` checks the directory calcite.properties picks (CAL-2088): one of the
 // operator's own, by its ID and root key, and under the official ID only through the root keys
 // built in, so a mirror's own root key is never taken. Settings that can't be used stop the
@@ -558,6 +764,8 @@ pub fn main() {
     sources()
     fetching()
     plugin_update()
+    installs_approved_updates()
+    reports_withdrawn()
     configured()
     words()
     println("ok")

@@ -22,7 +22,6 @@ import worldgen.interval.{Thrown}
 import worldgen.pieces.{JigsawPiece, Junction, Piece, PieceData, PieceLoads, Start, TemplatePiece}
 import worldgen.predicates.{list_of}
 import worldgen.providers.{HeightProvider, read_height}
-import worldgen.sampler.{Context, sample}
 import worldgen.structure_world.{StructureWorld}
 import worldgen.template.{Bounds, Settings, block_pos, rotate_direction, transform}
 
@@ -741,14 +740,20 @@ fn read_alias(value: Json) -> Alias ! String {
         let tv = field(m, "targets") else fail no_key("targets", m)
         var targets = List<String>()
         var weights = List<i32>()
+        var total: i64 = 0
         for item in try list_of(tv) {
             let im = try map_of(item)
             let d = field(im, "data") else fail no_key("data", im)
             targets.push(try id_of(d))
-            weights.push(try weight_of(im))
+            let weight = try weight_of(im)
+            weights.push(weight)
+            total += i64(weight)
         }
         if targets.is_empty() {
             fail "List must have contents"
+        }
+        if total > 2147483647 {
+            fail "Sum of weights must be <= 2147483647"
         }
         return Alias.Random { alias: try id_of(a), targets: targets, weights: weights }
     }
@@ -756,6 +761,7 @@ fn read_alias(value: Json) -> Alias ! String {
         let gv = field(m, "groups") else fail no_key("groups", m)
         var groups = List<List<Alias>>()
         var weights = List<i32>()
+        var total: i64 = 0
         for item in try list_of(gv) {
             let im = try map_of(item)
             let d = field(im, "data") else fail no_key("data", im)
@@ -764,10 +770,15 @@ fn read_alias(value: Json) -> Alias ! String {
                 group.push(try read_alias(b))
             }
             groups.push(group)
-            weights.push(try weight_of(im))
+            let weight = try weight_of(im)
+            weights.push(weight)
+            total += i64(weight)
         }
         if groups.is_empty() {
             fail "List must have contents"
+        }
+        if total > 2147483647 {
+            fail "Sum of weights must be <= 2147483647"
         }
         return Alias.Group { groups: groups, weights: weights }
     }
@@ -789,10 +800,13 @@ fn weight_of(m: List<Member>) -> i32 ! String {
 }
 
 // `WeightedList.getRandomOrThrow`: the index whose weight the draw falls in.
-fn pick_weighted<T: RandomSource>(weights: List<i32>, random: mut T) -> usize {
+fn pick_weighted<T: RandomSource>(weights: List<i32>, random: mut T) -> usize ! Thrown {
     var total = 0
     for w in weights {
         total += w
+    }
+    if total == 0 {
+        fail Thrown { exception: "IllegalStateException", message: "Weighted list has no elements" }
     }
     var selection = random.next_int_below(total)
     for i in 0..weights.len() {
@@ -805,17 +819,17 @@ fn pick_weighted<T: RandomSource>(weights: List<i32>, random: mut T) -> usize {
 }
 
 // `forEachResolved`: each alias bound, in order.
-fn resolve<T: RandomSource>(a: Alias, random: mut T, out: mut List<(String, String)>) {
+fn resolve<T: RandomSource>(a: Alias, random: mut T, out: mut List<(String, String)>) ! Thrown {
     match a {
         Alias.Direct { alias, target } => out.push((alias.copy(), target.copy())),
         Alias.Random { alias, targets, weights } => {
-            let i = pick_weighted(weights, mut random)
+            let i = try pick_weighted(weights, mut random)
             out.push((alias.copy(), targets[i].copy()))
         },
         Alias.Group { groups, weights } => {
-            let i = pick_weighted(weights, mut random)
+            let i = try pick_weighted(weights, mut random)
             for b in groups[i] {
-                resolve(b, mut random, mut out)
+                try resolve(b, mut random, mut out)
             }
         },
     }
@@ -832,7 +846,7 @@ fn bind_aliases(aliases: List<Alias>, x: i32, y: i32, z: i32, seed: i64) -> List
     let positional = base.fork_positional()
     var random = positional.at(x, y, z)
     for a in aliases {
-        resolve(a, mut random, mut out)
+        try resolve(a, mut random, mut out)
     }
     for i in 0..out.len() {
         for j in 0..i {
@@ -1072,11 +1086,6 @@ fn test_corner_constraint(w: mut StructureWorld, zip: Data, preds: List<CornerPr
         return true
     }
     for cp in preds {
-        let df = match w.functions.read(zip, Json.Str(cp.density_function.copy())) {
-            ok(i) => i,
-            err(e) => fail Thrown { exception: "IllegalStateException", message: e },
-        }
-        let sampler = try w.functions.sampler(df)
         let min_x = bb.min_x - cp.padding
         let min_y = bb.min_y - cp.padding
         let min_z = bb.min_z - cp.padding
@@ -1104,22 +1113,8 @@ fn test_corner_constraint(w: mut StructureWorld, zip: Data, preds: List<CornerPr
             corners.push((max_x, min_y, min_z))
             corners.push((min_x, min_y, min_z))
         }
-        let total = i32.wrap(corners.len())
-        var checked = 0
-        var accepted = 0
-        var ctx = Context.new(false)
-        for (cx, cy, cz) in corners {
-            let density = f64(try sample(w.functions.program, mut ctx, sampler, cx, cy, cz))
-            checked += 1
-            if density >= cp.min_density and density <= cp.max_density {
-                accepted += 1
-                if accepted > cp.max_corners {
-                    return false
-                }
-            }
-            if accepted + (total - checked) < cp.min_corners {
-                return false
-            }
+        if not try w.check_corner_constraint(zip, cp.density_function.copy(), corners, cp.min_density, cp.max_density, cp.min_corners, cp.max_corners) {
+            return false
         }
     }
     return true

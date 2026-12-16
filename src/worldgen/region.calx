@@ -25,7 +25,7 @@ import std.palette.{BitStorage}
 import storage.chunk.{ChunkData, Upgrade}
 import world.biome_palette.{BiomeContainer}
 import world.block_flags.{AIR}
-import world.chunk.{HEIGHTMAP_KINDS, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG, heightmap_mask}
+import world.chunk.{Chunk, HEIGHTMAP_KINDS, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, TerrainEdits, WORLD_SURFACE, WORLD_SURFACE_WG, heightmap_mask}
 import world.pos.{BlockPos}
 import worldgen.access.{BlockAccess, FeatureAccess}
 import worldgen.biome_manager.{Zoom}
@@ -162,6 +162,7 @@ pub struct RegionChunk {
     finals: List<List<i32>>
     primed: List<bool>
     all_primed: bool = false
+    provider_heights: List<i32> = []
     pub block_entities: List<BlockEntity>
     pub block_ticks: List<Tick>
     pub fluid_ticks: List<Tick>
@@ -203,6 +204,13 @@ pub struct RegionChunk {
 }
 
 impl RegionChunk {
+    pub fn copy_provider_heights(self, chunk: mut Chunk) {
+        for kind in self.provider_heights {
+            let k = usize.wrap(kind)
+            if self.primed[k] { chunk.hold_heights(kind, self.finals[k]) }
+        }
+    }
+
     /// Its final heightmap `kind`, made if it wasn't, whether or not it's in a region.
     pub fn final_heights(mut self, facts: Facts, kind: i32) -> List<i32> {
         if not self.primed[usize.wrap(kind)] {
@@ -983,8 +991,41 @@ impl RegionChunk {
             fluid_ticks: List<Tick>(),
             entities: List<Tag>(),
         }
+        if let edits = rc.filled.terrain_edits.take() {
+            rc.apply_provider_edits(facts, edits.value)
+        }
         rc.refresh_max_ocean_floor()
         return rc
+    }
+
+    fn apply_provider_edits(mut self, facts: Facts, edits: TerrainEdits) {
+        for (kind, columns) in edits.heights {
+            if kind == WORLD_SURFACE_WG {
+                self.filled.world_surface = columns.copy()
+            } else if kind == OCEAN_FLOOR_WG {
+                self.filled.ocean_floor = columns.copy()
+            } else {
+                self.finals[usize.wrap(kind)] = columns.copy()
+                self.primed[usize.wrap(kind)] = true
+                if not self.provider_heights.contains(kind) { self.provider_heights.push(kind) }
+            }
+        }
+        self.refresh_all_primed()
+        self.entities.extend(edits.entities.copy())
+        for tag in edits.block_entities {
+            let Tag.Compound(fields) = tag else continue
+            let be = saved_block_entity(fields) else continue
+            if be.y < self.filled.min_y or be.y >= self.filled.min_y + self.filled.height { continue }
+            let state = self.state_at(facts, be.x, be.y, be.z)
+            if facts.block_entity_kind(facts.block(state)) != some(be.kind.copy()) { continue }
+            let existing = self.block_entities.position(|old| old.x == be.x and old.y == be.y and old.z == be.z)
+            if let i = existing {
+                self.block_entities[i] = be
+            } else {
+                self.pending_log.push((be.x, be.y, be.z, true))
+                self.block_entities.push(be)
+            }
+        }
     }
 
     pub fn refresh_max_ocean_floor(mut self) {
@@ -1150,6 +1191,30 @@ pub interface StructureMobs {
 }
 
 impl Region {
+    pub fn apply_provider_features(mut self, facts: Facts, chunk: Chunk) {
+        let x = self.cx * 16
+        let z = self.cz * 16
+        for i in 0..chunk.section_count() {
+            let section = chunk.section(i)
+            for dy in 0..16 {
+                let y = self.min_y + i32.wrap(i) * 16 + dy
+                for dz in 0..16 {
+                    for dx in 0..16 {
+                        let state = section.block(dx, dy, dz)
+                        if state != self.chunks[4].state_at(facts, x + dx, y, z + dz) {
+                            _ = self.set_block(facts, x + dx, y, z + dz, state, UPDATE_KNOWN_SHAPE)
+                        }
+                    }
+                }
+            }
+            self.chunks[4].upscaled_biomes[i] = section.biomes()
+        }
+        if let edits = chunk.terrain_edits {
+            self.chunks[4].apply_provider_edits(facts, edits.value)
+            self.chunks[4].refresh_max_ocean_floor()
+        }
+    }
+
     /// The region around the chunk at `cx`, `cz`, from the nine chunks' terrain, with the chunks
     /// from the lower corner, `x` fastest, and their biomes in `zoom`.
     pub fn new(facts: Facts, cx: i32, cz: i32, filled: own List<Filled>, zoom: own Zoom, seed: i64, sea_level: i32, random: own AnyRandom) -> Region {
@@ -1803,9 +1868,17 @@ impl Region {
         }
         var components = JavaHashMap<String, Tag>()
         if tag.contains("components") {
-            match tag["components"] {
-                Tag.Compound(m) => components = m.copy(),
-                _ => {},
+            let raw = tag["components"].copy()
+            if let codecs = items {
+                let (parsed, comp_err) = codecs.value.component_map_reporting(raw.copy())
+                if let e = comp_err {
+                    problems.push("Failed to decode value '{raw.to_snbt()}' from field 'components': {e}")
+                }
+                if let Tag.Compound(m) = parsed ?? Tag.End {
+                    components = m
+                }
+            } else if let Tag.Compound(m) = raw {
+                components = m.copy()
             }
         }
         self.chunks[c].block_entities[i].fields = fields

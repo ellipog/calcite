@@ -1,6 +1,7 @@
 // What the store shows of each listing, as the directory service's public API gives it (CAL-1990):
 // the signed entry, the publishing account, when the release was published, and its approved
-// images. All of it is publisher text: the pages render it as text, never as HTML, link https
+// images, the release's description, commands and trailer link, and the plugin's download count
+// and trend. All of it but the counts is publisher text: the pages render it as text, never as HTML, link https
 // addresses only, and show images only from https or this site.
 
 import { LOCALES, type Locale } from '@/lib/i18n/config';
@@ -13,6 +14,9 @@ export const TAGS_MAX = 5;
 export const TAG = /^[a-z0-9-]{1,24}$/;
 /** Cap on a description's length, in characters. */
 export const DESCRIPTION_MAX = 20000;
+export const COMMANDS_MAX = 16;
+/** Cap on a command's length, in characters. */
+export const COMMAND_MAX = 128;
 /** A plugin ID, as the directory accepts it. */
 export const PLUGIN_ID = /^[a-z][a-z0-9_-]{0,63}$/;
 
@@ -59,6 +63,15 @@ export interface ApiListing {
 	published: Record<string, number>;
 	icon: Image | null;
 	gallery: Image[];
+	/** The release's Markdown description: only /api/v1/listings/<id> sends it. */
+	description: string | null;
+	/** How its commands are used, each starting with `/`. */
+	commands: string[];
+	/** An https page with a video of the plugin. */
+	trailer: string | null;
+	/** Downloads of every release of the ID. */
+	downloads: number;
+	trend: number;
 }
 
 export interface Listing {
@@ -70,6 +83,9 @@ export interface Listing {
 	banner: BannerArt;
 	/** The plugin's own license as an SPDX expression. A port's is in its port table. */
 	license?: string;
+	description?: string;
+	commands?: string[];
+	trailer?: string;
 }
 
 /** A featured list an admin sets, titled in every language: the shape the directory service's
@@ -82,6 +98,20 @@ export interface Shelf {
 	items: string[];
 	/** Whether the list is ranked, which numbers its entries. */
 	ranked: boolean;
+}
+
+/** An event an admin sets beside the shelves, as /api/v1/featured sends it: its first and last
+ *  UTC days, its art, and its entries, which the store tags with its title. */
+export interface StoreEvent {
+	tab: 'plugins' | 'ports';
+	title: Record<Locale, string>;
+	starts: string;
+	ends: string;
+	art: string | null;
+	/** Plugin IDs. */
+	entries: string[];
+	/** In place of the featured shelves, or above them. */
+	placement: 'feature' | 'strip';
 }
 
 /** A category: its ID, as listings name it, and its name in every language. */
@@ -108,6 +138,8 @@ type Json = Record<string, unknown>;
 const isObject = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
 const text = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
 const count = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
+const integer = (v: unknown): number => (typeof v === 'number' && Number.isSafeInteger(v) ? v : 0);
+const isCommand = (c: unknown): c is string => typeof c === 'string' && c.startsWith('/') && [...c].length <= COMMAND_MAX;
 
 /** An image the service sent, or null when it isn't one a page may show. */
 export function imageOf(v: unknown): Image | null {
@@ -138,6 +170,11 @@ export function apiListingOf(v: unknown): ApiListing | null {
 		published,
 		icon: imageOf(v.icon),
 		gallery: Array.isArray(v.gallery) ? v.gallery.map(imageOf).filter((g): g is Image => g !== null) : [],
+		description: text(v.description) ?? null,
+		commands: Array.isArray(v.commands) ? [...new Set(v.commands.filter(isCommand))].slice(0, COMMANDS_MAX) : [],
+		trailer: httpsUrl(text(v.trailer)),
+		downloads: Math.max(0, integer(v.downloads)),
+		trend: integer(v.trend),
 	};
 }
 
@@ -153,6 +190,30 @@ export function shelfOf(v: unknown): Shelf | null {
 		title: Object.fromEntries(LOCALES.map((l) => [l, title[l]])) as Record<Locale, string>,
 		items: v.items.filter((i): i is string => typeof i === 'string'),
 		ranked: v.ranked === true,
+	};
+}
+
+/** A UTC day as `YYYY-MM-DD`. */
+export const DAY = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+
+/** Whether `s` is a day of the calendar as `YYYY-MM-DD`, so not 2026-02-31. */
+export const isDay = (s: string) => DAY.test(s) && new Date(`${s}T00:00:00Z`).toISOString().startsWith(s);
+
+export function eventOf(v: unknown): StoreEvent | null {
+	if (!isObject(v) || !isObject(v.title) || !Array.isArray(v.entries)) return null;
+	const title = v.title;
+	const starts = text(v.starts) ?? '';
+	const ends = text(v.ends) ?? '';
+	if ((v.tab !== 'plugins' && v.tab !== 'ports') || (v.placement !== 'feature' && v.placement !== 'strip')) return null;
+	if (!isDay(starts) || !isDay(ends) || ends < starts || !LOCALES.every((l) => typeof title[l] === 'string')) return null;
+	return {
+		tab: v.tab,
+		title: Object.fromEntries(LOCALES.map((l) => [l, title[l]])) as Record<Locale, string>,
+		starts,
+		ends,
+		art: imageSrc(text(v.art) ?? null),
+		entries: v.entries.filter((i): i is string => typeof i === 'string'),
+		placement: v.placement,
 	};
 }
 
@@ -178,5 +239,8 @@ export function listingOf(l: ApiListing): Listing {
 		gallery: l.gallery,
 		banner: bannerOf(l.id),
 		...(e.license ? { license: e.license } : {}),
+		...(l.description ? { description: l.description } : {}),
+		...(l.commands.length ? { commands: l.commands } : {}),
+		...(l.trailer ? { trailer: l.trailer } : {}),
 	};
 }

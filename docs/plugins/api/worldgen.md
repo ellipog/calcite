@@ -152,3 +152,56 @@ int32_t calcite_v1_worldgen_density(uint64_t ctx, uint64_t function, int32_t x, 
 | `z` | `i32` | Block Z. |
 
 Result: `f64`. The density.
+
+## worldgen_sections_read
+
+Reads every section of the chunk stage in one call, including the stage's pending writes.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 162 | 1.0 | worldgen | none | `worldgen` | version-resilient |
+
+```c
+int32_t calcite_v1_worldgen_sections_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. Consecutive little-endian `ChunkSection` records, from the world's lowest section to its highest.
+
+## worldgen_sections_write
+
+Stages a replacement for every section in one call. An invalid record leaves all pending writes unchanged.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 163 | 1.0 | worldgen | none | `worldgen` | version-resilient |
+
+```c
+int32_t calcite_v1_worldgen_sections_write(uint64_t ctx, const uint8_t* sections_ptr, size_t sections_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `sections` | `bytes` | Exactly `height / 16` consecutive little-endian `ChunkSection` records, lowest section first. |
+
+Returns 0 on success.
+
+## worldgen_claim
+
+Wraps or replaces selected chunk stages for a dimension. Spawn position and structure lookup are replace-only; a wrap mask containing either operation returns `bad_argument`. Use the same mask for a whole generator across dimensions, with an empty target or `*`. A legacy worldgen claim only covers terrain.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 168 | 1.0 | global, load phase only | `providers` | `worldgen` | version-resilient |
+
+```c
+int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint32_t stages, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `target` | `str` | Dimension identifier, or empty or `*` for every dimension. |
+| `mode` | [`enum:ProviderMode`](types.md#providermode) | Wrap or replace. |
+| `priority` | `i32` | Higher runs first among wraps and wins among replacements. |
+| `stages` | `u32` | One bit per `WorldgenStage`, bit 7 for spawn position, and bit 8 for structure lookup. Bit 4 is not a separate stage. Zero and unknown bits are invalid. A second claim by this plugin for an already claimed stage or operation on the same target conflicts. |
+
+Result: [`handle:provider`](README.md#handles). The claim.
