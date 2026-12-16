@@ -1,17 +1,17 @@
 ---
-title: Services
-description: The calcite_v1 functions in the service group.
+title: Serviços
+description: Funções de calcite_v1 do grupo de serviços.
 ---
 
-# Services
+# Serviços
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Typed services one plugin exports and others call, native or WASM alike.
+Serviços tipados que um plugin exporta e outros chamam, sejam eles nativos ou WASM.
 
 ## service_export
 
-Exports a service for other plugins. Calls to it arrive as `service` calls.
+Exporta um serviço para outros plugins. As chamadas chegam como chamadas `service`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,14 +23,14 @@ int32_t calcite_v1_service_export(uint64_t ctx, const uint8_t* name_ptr, size_t 
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `name` | `str` | The service's name. |
-| `version` | `str` | Its semantic version, such as `1.2.0`. |
+| `name` | `str` | O nome do serviço. |
+| `version` | `str` | A versão semântica do serviço, como `1.2.0`. |
 
-Resultado: [`handle:service`](README.md#handles). The service.
+Resultado: [`handle:service`](README.md#handles). O serviço.
 
 ## service_lookup
 
-Finds another plugin's service by a version requirement.
+Busca o serviço de outro plugin por um requisito de versão.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -42,15 +42,15 @@ int32_t calcite_v1_service_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `plugin` | `str` | The exporting plugin's ID. |
-| `name` | `str` | The service's name. |
-| `version` | `str` | A requirement, such as `^1.2`. |
+| `plugin` | `str` | O ID do plugin que exporta o serviço. |
+| `name` | `str` | O nome do serviço. |
+| `version` | `str` | Um requisito de versão, como `^1.2`. |
 
-Resultado: [`handle:service`](README.md#handles). The service.
+Resultado: [`handle:service`](README.md#handles). O serviço.
 
 ## service_call
 
-Calls a function of another plugin's service, in the caller's scope. What the service does stands only if the caller's own call succeeds.
+Chama uma função do serviço de outro plugin no escopo do chamador. Os efeitos do serviço só persistem se a própria chamada do chamador tiver sucesso.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -62,8 +62,8 @@ int32_t calcite_v1_service_call(uint64_t ctx, uint64_t service, uint32_t functio
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `service` | [`handle:service`](README.md#handles) | The service. |
-| `function` | `u32` | The function's index in the service. |
-| `input` | `bytes` | The arguments, as the service defines them. |
+| `service` | [`handle:service`](README.md#handles) | O serviço. |
+| `function` | `u32` | O índice da função no serviço. |
+| `input` | `bytes` | Os argumentos conforme definidos pelo serviço. |
 
-Resultado: `bytes`. The result, as the service defines it.
+Resultado: `bytes`. O resultado conforme definido pelo serviço.

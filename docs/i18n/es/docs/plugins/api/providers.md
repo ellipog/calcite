@@ -1,192 +1,192 @@
 ---
-title: Providers
-description: Every replaceable calcite_v1 game system and its ops.
+title: Proveedores
+description: Todos los sistemas de juego reemplazables de calcite_v1 y sus operaciones.
 ---
 
-# Providers
+# Proveedores
 
 Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
 
-A plugin claims a provider with `provider_claim`, for a target or everything, to wrap or replace it. The host calls its `calcite_v1_on_call` with `CallKind.provider` and the claim's handle; the input starts with the op's ID as a little-endian `u32`, and the plugin sets the output with `invocation_output`. A wrap calls `provider_call_next`; a replacement can call `provider_call_vanilla`. When two plugins replace an exclusive provider's target, the higher priority wins, `plugins/overrides.toml` can say otherwise, and the conflict is logged and told to operators in chat.
+Un plugin reclama un proveedor con `provider_claim`, para un objetivo o para todos, y lo envuelve o reemplaza. El host invoca `calcite_v1_on_call` con `CallKind.provider` y el identificador de la reclamación. La entrada empieza con el ID de operación como `u32` little-endian y el plugin establece la salida con `invocation_output`. Una envoltura llama a `provider_call_next`; un reemplazo puede llamar a `provider_call_vanilla`. Si dos plugins reemplazan un objetivo de un proveedor exclusivo, gana el de mayor prioridad, salvo que `plugins/overrides.toml` indique otra cosa. Se registra el conflicto y se avisa a los operadores por chat.
 
 ## worldgen
 
-Chunk generation for a dimension, whole or by stage, on chunk worker threads. A replacement of one stage leaves the rest to vanilla.
+Genera chunks de una dimensión en los hilos de chunks, de forma completa o por etapas. Reemplazar una etapa deja las demás a vanilla.
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
 | 0 | 1.0 | worldgen | `worldgen` | sí |
 
-| Op | ID | Does | Input | Output |
+| Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `stage` | 0 | Runs one `WorldgenStage` for a chunk. | The op ID. Read the chunk with `worldgen_stage` and its sections with `worldgen_section_read`. | Para `structure_starts`, devuelve con `invocation_output` una lista NBT de compuestos de inicio en el formato de guardado. Un inicio no válido invalida el resultado entero. Las demás etapas no devuelven nada: usa las funciones de generación de mundos para escribir secciones, mapas de altura, entidades y entidades de bloque. |
-| `spawn_position` | 1 | Picks the world's spawn position. | The op ID, then the world handle as a little-endian `u64`. | A `BlockPos`. |
-| `locate_structure` | 2 | Finds the nearest structure for `/locate`. | The op ID, then an NBT compound: `structure` and `from` as a block position. | A `BlockPos`, or nothing if there's none in range. |
+| `stage` | 0 | Ejecuta una etapa `WorldgenStage` para un chunk. | ID de operación. Lee el chunk con `worldgen_stage` y sus secciones con `worldgen_section_read`. | Para `structure_starts`, devuelve con `invocation_output` una lista NBT de compuestos de inicio en el formato de guardado. Un inicio no válido invalida el resultado entero. Las demás etapas no devuelven nada: usa las funciones de generación de mundos para escribir secciones, mapas de altura, entidades y entidades de bloque. |
+| `spawn_position` | 1 | Elige el punto de aparición del mundo. | ID de operación, seguido del identificador del mundo como `u64` little-endian. | Un `BlockPos`. |
+| `locate_structure` | 2 | Busca la estructura más cercana para `/locate`. | ID de operación, seguido de un compuesto NBT con `structure` y `from` como posición de bloque. | Un `BlockPos`, o nada si no hay ninguna en el alcance. |
 
 ## chunk_storage
 
-Where a world's chunks are kept: in memory for ephemeral worlds, or a custom store. Calls come off the tick, like vanilla's chunk I/O.
+Dónde se guardan los chunks de un mundo: en memoria para mundos efímeros o en un almacén personalizado. Las llamadas se hacen fuera del tick, como la E/S de chunks de vanilla.
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
 | 1 | 1.0 | worldgen | `dynamic_worlds` | sí |
 
-| Op | ID | Does | Input | Output |
+| Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `load` | 0 | Loads a chunk. | The op ID, then the chunk's X and Z as little-endian `i32`s. | The chunk's NBT as Anvil saves it, or nothing if it doesn't exist. |
-| `save` | 1 | Saves a chunk. | The op ID, the chunk's X and Z as little-endian `i32`s, then its NBT. | Nothing. |
-| `flush` | 2 | Makes every save so far durable, before the world's save is reported done. | The op ID. | Nothing. |
+| `load` | 0 | Carga un chunk. | El ID de la operación, seguido de X y Z del chunk como `i32` little-endian. | El NBT del chunk tal como lo guarda Anvil, o nada si no existe. |
+| `save` | 1 | Guarda un chunk. | El ID de la operación, X y Z del chunk como `i32` little-endian y luego su NBT. | Nada. |
+| `flush` | 2 | Persiste todo lo guardado hasta el momento antes de informar que se completó el guardado del mundo. | El ID de la operación. | Nada. |
 
 ## mob_ai
 
-A mob type's AI, in two phases so crowded regions can run the first in parallel (CAL-1561). Replacing a goal-driven type, such as `minecraft:zombie`, runs `sense` and `act` in place of its goals each tick; vanilla still moves it, steers its vehicle and runs its sensing. A `wrap` claim runs around the type's AI, and each layer hands its op on with `provider_call_next` or `provider_call_vanilla`, as the Wraps section of the providers guide has it. `*`, types that aren't mobs and brain-driven types such as villagers and piglins return `unsupported`. `[mob_ai]` in `plugins/overrides.toml` picks among plugins claiming one type. `goal` runs the goals plugins add to a type's own with `goal_add`, without a claim.
+IA de un tipo de criatura, en dos fases para que las regiones concurridas ejecuten la primera en paralelo (CAL-1561). Reemplazar un tipo que usa objetivos, como `minecraft:zombie`, ejecuta `sense` y `act` en lugar de sus objetivos en cada tick; vanilla sigue moviéndolo, dirigiendo su vehículo y ejecutando su percepción. Una reclamación `wrap` envuelve su IA; cada capa delega con `provider_call_next` o `provider_call_vanilla`, como se explica en la sección de envolturas de la guía de proveedores. `*`, los tipos que no son criaturas y los dirigidos por cerebro, como aldeanos y piglins, devuelven `unsupported`. `[mob_ai]` en `plugins/overrides.toml` elige entre plugins que reclaman el mismo tipo. `goal` ejecuta, sin reclamación, los objetivos que los plugins añaden al tipo con `goal_add`.
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
 | 2 | 1.0 | region | `providers` | sí |
 
-| Op | ID | Does | Input | Output |
+| Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `sense` | 0 | Reads the world without changing it, before any entity moves this tick, for every claimed mob in the region in tick order. May run on several threads at once. `block_get`, `blocks_read` and `world_top_y` read the blocks as they are before any entity moves. Functions that change something return `wrong_phase`; `random_u64` and `random_bytes` draw from a stream seeded from the world seed, the plugin, the mob, the game time and the op, apart from every vanilla random. | The op ID, then the mob's `EntitySnapshot`. | Up to 4 KiB of state, kept by the host and handed to `act` this tick. |
-| `act` | 1 | Gives the mob its orders at the start of its own turn, in entity order on the tick thread. `block_get`, `blocks_read` and `world_top_y` read the blocks as they are then, with what the turns before it changed. The orders apply only if the call succeeds, and only the last of each kind counts: the last `mob_navigate` or `mob_stop`, the last `mob_look_at`, `entity_set_velocity`, `mob_set_target`, `mob_attack`, `entity_damage` and `entity_heal`, and for each effect the last `entity_add_effect` or `entity_remove_effect`. Damage, healing and effects apply as the call returns, in the order of those last calls, and the other orders where its goals would run; once damage kills the mob, none of the rest apply. When no plugin claims the type any more, or another plugin takes it over, its mobs drop the target the plugin gave them; effects it gave stay, as `/effect give` leaves them. Functions that change players or send payloads return `wrong_phase`. A mob whose `sense` failed, was skipped or gave more than 4 KiB, or that died after it, gets no `act` and no orders this tick. | The op ID, the mob's `EntitySnapshot` as it is now, then the state `sense` gave. | Nothing. Steer the mob with `mob_navigate`, `mob_stop`, `mob_look_at` and `entity_set_velocity`, fight with `mob_set_target` and `mob_attack`, and change it with `entity_damage`, `entity_heal`, `entity_add_effect` and `entity_remove_effect`. |
-| `goal` | 2 | Runs a goal that `goal_add` added, for one mob, as its goal selector asks it, on the tick thread in the middle of the mob's turn. The target is the goal's handle. `can_use` and `can_continue` only read, as `sense` does: functions that change something return `wrong_phase`. `start`, `stop` and `tick` steer the mob with `mob_navigate`, `mob_stop`, `mob_look_at`, `entity_set_velocity`, `mob_set_target` and `mob_attack`, which apply as the call returns, only the last of each kind; `entity_damage`, `entity_heal`, `entity_add_effect` and `entity_remove_effect` return `wrong_phase`. `block_get`, `blocks_read` and `world_top_y` read the blocks as they are then, and `entities_in_box` and other mobs' handles see the mobs as they were before any entity moved this tick. A call that faults, runs out of time or returns an error answers no in `can_use` and `can_continue` and does nothing in the other phases; a `stop` that doesn't run drops the mob's path and target where the goal holds those controls. A disabled plugin's goals are asked nothing and answer no until they're taken out at the next tick. A type whose AI a plugin's `mob_ai` replaces runs no goals, plugin goals included. Functions that change players or send payloads return `wrong_phase`. | The op ID, the `GoalPhase` as a little-endian `u32`, then the mob's `EntitySnapshot` as it is now. | In `can_use` and `can_continue`, one byte: 1 for yes, anything else for no. Nothing in the other phases. |
+| `sense` | 0 | Lee el mundo sin cambiarlo antes de que se mueva ninguna entidad en el tick, para cada criatura reclamada de la región en orden de tick. Puede ejecutarse en varios hilos a la vez. `block_get`, `blocks_read` y `world_top_y` leen los bloques antes de que se mueva ninguna entidad. Las funciones que cambian algo devuelven `wrong_phase`. `random_u64` y `random_bytes` usan un flujo separado de toda aleatoriedad de vanilla, con semilla derivada de la del mundo, el plugin, la criatura, el tiempo de juego y la operación. | ID de operación, seguido del `EntitySnapshot` de la criatura. | Hasta 4 KiB de estado. El host lo guarda y lo pasa a `act` en este tick. |
+| `act` | 1 | Da órdenes al comienzo del turno de la criatura, en orden de entidad en el hilo del tick. `block_get`, `blocks_read` y `world_top_y` leen los bloques tal como están entonces, incluidos cambios de turnos anteriores. Solo se aplican órdenes si la llamada tiene éxito, y solo la última de cada clase: la última `mob_navigate` o `mob_stop`, la última de cada una de `mob_look_at`, `entity_set_velocity`, `mob_set_target`, `mob_attack`, `entity_damage` y `entity_heal`, y para cada efecto la última `entity_add_effect` o `entity_remove_effect`. El daño, la curación y los efectos se aplican al volver de la llamada, en el orden de esas últimas llamadas; el resto, donde se ejecutarían los objetivos. Si el daño mata a la criatura, no se aplica lo que queda. Cuando ningún plugin reclama el tipo o lo toma otro plugin, las criaturas olvidan el objetivo que les dio el plugin anterior. Los efectos se mantienen, como con `/effect give`. Las funciones que cambian jugadores o envían cargas devuelven `wrong_phase`. Si `sense` falla, se omite, devuelve más de 4 KiB o la criatura muere después, no hay `act` ni órdenes ese tick. | ID de operación, `EntitySnapshot` actual de la criatura y luego el estado devuelto por `sense`. | Nada. Dirige a la criatura con `mob_navigate`, `mob_stop`, `mob_look_at` y `entity_set_velocity`; combate con `mob_set_target` y `mob_attack`; cambia su estado con `entity_damage`, `entity_heal`, `entity_add_effect` y `entity_remove_effect`. |
+| `goal` | 2 | Ejecuta, para una criatura, un objetivo añadido con `goal_add` cuando lo pide su selector de objetivos, en el hilo del tick y en mitad de su turno. El destino es el identificador del objetivo. `can_use` y `can_continue` son de solo lectura, como `sense`: las funciones que cambian algo devuelven `wrong_phase`. `start`, `stop` y `tick` dirigen la criatura con `mob_navigate`, `mob_stop`, `mob_look_at`, `entity_set_velocity`, `mob_set_target` y `mob_attack`, aplicando al volver solo la última orden de cada clase. `entity_damage`, `entity_heal`, `entity_add_effect` y `entity_remove_effect` devuelven `wrong_phase`. `block_get`, `blocks_read` y `world_top_y` leen los bloques actuales; `entities_in_box` y los identificadores de otras criaturas las ven como estaban antes de que se moviera ninguna entidad ese tick. Si la llamada falla, agota el tiempo o devuelve un error, responde que no en `can_use` y `can_continue` y no hace nada en las demás fases. Si `stop` no se ejecuta, se descartan la ruta y el objetivo de ataque en la medida en que ese objetivo los controlaba. Los objetivos de un plugin deshabilitado no se consultan y responden que no hasta que se retiran en el siguiente tick. Un tipo cuya IA reemplaza `mob_ai` no ejecuta objetivos, ni siquiera los de plugins. Las funciones que cambian jugadores o envían cargas devuelven `wrong_phase`. | ID de operación, `GoalPhase` como `u32` little-endian y luego el `EntitySnapshot` actual de la criatura. | En `can_use` y `can_continue`, un byte: 1 para sí, otro valor para no. Nada en las demás fases. |
 
 ## pathfinding
 
-Path searches and node costs for mobs.
+Búsquedas de rutas y costes de nodos para criaturas.
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
 | 3 | 1.0 | region | `providers` | no |
 
-| Op | ID | Does | Input | Output |
+| Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `find_path` | 0 | Finds a path. | The op ID, the mob's handle as a little-endian `u64`, then the goal as a `BlockPos`. | The path as `BlockPos` records, or nothing if there's none. |
-| `node_cost` | 1 | Prices one node of a search. | The op ID, the mob's handle as a little-endian `u64`, then a `BlockPos`. | A little-endian `f32` cost, or negative to block the node. |
+| `find_path` | 0 | Busca una ruta. | ID de operación, identificador de la criatura como `u64` little-endian y objetivo como `BlockPos`. | La ruta como registros `BlockPos`, o nada si no existe. |
+| `node_cost` | 1 | Calcula el coste de un nodo de la búsqueda. | ID de operación, identificador de la criatura como `u64` little-endian y luego un `BlockPos`. | Coste como `f32` little-endian. Un valor negativo bloquea el nodo. |
 
 ## spawning
 
-Natural and special spawners: what spawns where and when.
+Generación natural y especial: qué aparece, dónde y cuándo.
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
 | 4 | 1.0 | region | `providers` | no |
 
-| Op | ID | Does | Input | Output |
+| Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `natural` | 0 | Picks a chunk's natural spawns for a tick. | The op ID, then an NBT compound: `chunk`, `category` and `caps`. | An NBT list of entities to spawn, each with `type`, `pos` and `nbt`. |
-| `special` | 1 | Runs a special spawner. | The op ID, then an NBT compound naming the spawner, such as `phantom` or `wandering_trader`. | An NBT list of entities to spawn. |
+| `natural` | 0 | Elige qué aparece de forma natural en el chunk durante un tick. | ID de operación, seguido de un compuesto NBT con `chunk`, `category` y `caps`. | Lista NBT de entidades que aparecerán, cada una con `type`, `pos` y `nbt`. |
+| `special` | 1 | Ejecuta un generador especial. | ID de operación, seguido de un compuesto NBT que identifica el generador, como `phantom` o `wandering_trader`. | Lista NBT de entidades que aparecerán. |
 
 ## combat
 
-Damage, armor, enchantment, knockback, sweep, shield and invulnerability formulas. A claim's target is the type of the op's subject, `minecraft:player` included, or `*` for every type; a type claim takes the place of the same plugin's `*` claim for that type. Each op runs the subject's chain: the wraps on its type and on `*`, the highest priority first, then the first loaded; then the replacement, among the claims on the type itself that cover the op or else among the `*` claims, which `[combat]` in `plugins/overrides.toml` picks among plugins, a type's pin among the `*` claims where no plugin claims the type itself; then vanilla. A layer hands the op on once, with `provider_call_next` or `provider_call_vanilla` but not both. `provider_claim_ops` limits a claim to some ops. Ops run on the tick thread in the middle of the hit, so they only read: functions that change something return `wrong_phase`, and `service_call` and `event_fire` return `denied`. Entity reads see the subject's level's entities and the online players as the tick began, before its packets, or for a hit in a task between ticks, as an RCON command's, as the task began, or for one that plugins' changes between ticks outside a task bring about, as those changes are applied; not live values: an attacker or direct entity that moved earlier in the tick is read where it was then, and one that isn't a mob or a player, as a projectile, isn't found; an attacker who respawned, changed dimension or joined since is named in the `DamageSource` by the handle they have now, which `entity_snapshot` doesn't know yet and answers `stale_handle` for; and after a reload in the tick, entities are read as the reload ended. Block reads are live at the hit, as goal ops read them. The subject's own `EntitySnapshot` and the `DamageSource` fields are the hit's live inputs. `random_u64` and `random_bytes` draw from a stream seeded from the world seed, the plugin, the op, the subject, the game time and how many `combat` calls came before it at that game time, apart from every vanilla random. Vanilla's own inputs come drawn already, so a chain that hands every op on unchanged gives vanilla's answer for each hit. A call that faults, runs out of time, returns an error or answers out of range gets vanilla's answer for that hit, as does the op where its first plugin was disabled during the tick; where a later layer fails, the layer that handed it the op gets no answer and a status: `service_failed` where it faulted, answered out of range or ran past its own time, `budget_exceeded` where the handing layer's time ran out, `stale_handle` where its plugin was disabled during the tick, or else the error it returned. A mob whose type a claim covers for `damage`, `invulnerability` or `knockback` ticks on the tick thread, never on a worker, so a `*` claim of those keeps every mob there but those of the types its plugin claims apart for none of them. Moving mobs there can order their effects, as the IDs and seeds of drops, differently against mobs in other regions, so packets can differ from a run with no plugin; they're the same on one worker or many and on a replay.
+Fórmulas de daño, armadura, encantamientos, retroceso, barrido, escudo e invulnerabilidad. El objetivo de una reclamación es el tipo del sujeto de la operación, incluido `minecraft:player`, o `*` para todos los tipos. Una reclamación por tipo sustituye a la de `*` del mismo plugin para ese tipo. Cada operación ejecuta la cadena del sujeto: primero las envolturas de su tipo y de `*`, por prioridad descendente y, en caso de empate, por orden de carga. Después se ejecuta el reemplazo, elegido entre las reclamaciones del tipo que cubren la operación o, si no las hay, entre las de `*`. `[combat]` en `plugins/overrides.toml` elige entre plugins; la selección fija de un tipo se aplica entre las reclamaciones de `*` si ningún plugin reclama el tipo en sí. Por último actúa vanilla. Una capa delega una sola vez, con `provider_call_next` o `provider_call_vanilla`, nunca ambos. `provider_claim_ops` limita la reclamación a ciertas operaciones. Se ejecutan en el hilo del tick en pleno golpe y son de solo lectura: las funciones que modifican algo devuelven `wrong_phase`, y `service_call` y `event_fire` devuelven `denied`. Las lecturas ven las entidades del mundo del sujeto y los jugadores conectados al comenzar el tick, antes de sus paquetes. En un golpe causado por una tarea entre ticks, como un comando RCON, los ven al comenzar la tarea; si el golpe procede de cambios de plugins entre ticks fuera de una tarea, al aplicar esos cambios. No son valores en vivo: un atacante o una entidad directa que ya se movió en el tick se lee en su posición anterior. Si no es criatura ni jugador, como un proyectil, no se encuentra. Si el atacante reapareció, cambió de dimensión o se unió después, `DamageSource` lo identifica con el identificador actual, que `entity_snapshot` aún no conoce, y devuelve `stale_handle`. Tras una recarga en el tick se leen las entidades al final de la recarga. Los bloques se leen en vivo al producirse el golpe, como en las operaciones de objetivos. El `EntitySnapshot` del sujeto y los campos de `DamageSource` también son datos en vivo del golpe. `random_u64` y `random_bytes` usan un flujo separado de toda aleatoriedad de vanilla, con semilla derivada de la del mundo, el plugin, la operación, el sujeto, el tiempo de juego y las llamadas previas a `combat` en ese tiempo. Los datos aleatorios de vanilla ya se eligieron, por lo que una cadena que delega sin alterar nada obtiene la respuesta de vanilla en cada golpe. Si la llamada falla, agota el tiempo, devuelve un error o responde fuera de rango, se usa la respuesta de vanilla para ese golpe, igual que si el primer plugin de la operación se deshabilitó durante el tick. Si falla una capa posterior, la que delegó no obtiene respuesta sino un estado: `service_failed` si la posterior falló, respondió fuera de rango o excedió su propio tiempo; `budget_exceeded` si se agotó el tiempo de la capa que delegó; `stale_handle` si se deshabilitó durante el tick el plugin de la capa posterior; o el error que esta devolvió. Las criaturas de un tipo cubierto por una reclamación de `damage`, `invulnerability` o `knockback` se procesan en el hilo del tick y no en un hilo de trabajo. Una reclamación de `*` para esas operaciones mantiene allí a todas salvo las de los tipos que ese mismo plugin reclama aparte sin ninguna de ellas. Esto puede cambiar el orden de sus efectos respecto a criaturas de otras regiones, por ejemplo los ID y semillas de los objetos que sueltan. Los paquetes pueden diferir de una ejecución sin plugin, pero coinciden con uno o varios hilos de trabajo y en una reproducción.
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
 | 5 | 1.0 | region | `providers` | no |
 
-| Op | ID | Does | Input | Output |
+| Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `damage` | 0 | Works out what armor, Resistance, enchantments and a witch's resistance leave of a hit, after the armor's wear. Absorption, health, the combat tracker and statistics follow the answer as vanilla's. | The op ID as a little-endian `u32`, the victim's `EntitySnapshot`, the `DamageSource`, then a `DamageIn`. | The damage left for absorption and health, as a little-endian `f32`, at least 0. Vanilla's applies the reductions `DamageIn` names in its order: armor, Resistance, protection, then a witch's. |
-| `attack_strength` | 1 | Works out a melee attack's strength. | The op ID, then an NBT compound: `attacker` and `weapon`. | An NBT compound: `damage`, `sweep` and `critical`. |
-| `invulnerability` | 2 | Decides what a hit does against its victim's damage cooldown, before `damage`. `excess` sets `last_hurt` to the hit's damage; `full` sets it too. Spawn protection and other invulnerability that isn't the damage cooldown stay vanilla's and come first. | The op ID as a little-endian `u32`, the victim's `EntitySnapshot`, the `DamageSource`, then a `CooldownIn`. | A `CooldownOut`. Vanilla's, where the damage type doesn't bypass the cooldown and more than 10 ticks of it are left, is `ignore` for damage no more than `last_hurt` and `excess` otherwise; else `full` with 20 ticks. An unknown outcome, `full` with a cooldown outside 0 to 1200 ticks, or `excess` for damage no more than `last_hurt` is out of range. |
-| `knockback` | 3 | Works out how a hit or an explosion pushes a living victim, wherever vanilla pushes it, even where its resistance leaves nothing. A player, or a mob a player steers, that an explosion pushes is sent how much the answer changes its velocity, as their client moves them; a player a hit pushes is sent the answer where the hit's hurt sends them their motion, as vanilla's push is. The attacker's own slowdown after its attack stays vanilla's, as do armor stands, a hit's push of a sitting ender dragon, which takes none, or of a sulfur cube holding a block, which follows where it was aimed at, though an explosion pushes both and asks, as an arrow does the sulfur cube, a creaking that can't move, which nothing pushes, players an explosion doesn't push (riding, spectating, or flying in creative), and pushes that aren't knockback, such as a mace smash's push of those around it. | The op ID as a little-endian `u32`, the victim's `EntitySnapshot`, whose velocity and on-ground flag are from before the push, the `DamageSource`, then a `KnockbackIn`. | The victim's new velocity, as a `Vec3`, each component finite and at most 10 either way. Vanilla's, with `p` as `strength` times one less `resistance`: for `hurt`, `attack`, `sweep` and `shield`, the velocity as it was where `p` isn't above 0, else half of it across less the way made a unit long times `p`, and on the ground, half of it up and `p` more, at most 0.4; for `projectile`, with `p` at least 0, the velocity and the way made a unit long times `p` and 0.1 up, where that's anything across; for `explosion`, the velocity and the way times `p`, where that's finite. |
+| `damage` | 0 | Calcula el daño que queda tras la armadura, Resistencia, los encantamientos y la resistencia de una bruja, después del desgaste de la armadura. La absorción, la salud, el registro de combate y las estadísticas usan la respuesta como en vanilla. | El ID de la operación como `u32` little-endian, el `EntitySnapshot` de la víctima, el `DamageSource` y luego un `DamageIn`. | El daño que queda para la absorción y la salud: un `f32` little-endian no negativo. Vanilla aplica las reducciones en el orden de `DamageIn`: armadura, Resistencia, Protección y resistencia de bruja. |
+| `attack_strength` | 1 | Calcula la fuerza de un ataque cuerpo a cuerpo. | El ID de la operación, seguido de un compuesto NBT con `attacker` y `weapon`. | Un compuesto NBT con `damage`, `sweep` y `critical`. |
+| `invulnerability` | 2 | Decide cómo se resuelve el golpe durante el enfriamiento de daño de la víctima, antes de `damage`. Tanto `excess` como `full` asignan a `last_hurt` el daño del golpe. La protección de aparición y otras inmunidades ajenas a ese enfriamiento se mantienen como en vanilla y se comprueban primero. | ID de operación como `u32` little-endian, `EntitySnapshot` de la víctima, `DamageSource` y luego `CooldownIn`. | Un `CooldownOut`. En vanilla, si el tipo de daño no elude el enfriamiento y quedan más de 10 ticks, devuelve `ignore` si el daño no supera `last_hurt` o `excess` si lo supera; en otro caso, `full` con 20 ticks. Quedan fuera de rango un resultado desconocido, `full` con un enfriamiento fuera de 0 a 1200 ticks o `excess` si el daño no supera `last_hurt`. |
+| `knockback` | 3 | Calcula el empuje de un golpe o una explosión sobre una víctima viva donde vanilla la empujaría, incluso si la resistencia lo reduce a cero. Si la explosión empuja a un jugador o a una criatura que este dirige, se envía el cambio de velocidad que produce la respuesta para que el cliente los mueva. Si un golpe empuja al jugador, la respuesta se envía cuando el daño le comunica su movimiento, como en vanilla. Siguen a cargo de vanilla la ralentización del atacante tras atacar y los soportes para armadura. Un golpe no empuja a un dragón del End posado y, en un cubo de azufre que lleva un bloque, sigue la dirección a la que se apuntó; una explosión empuja a ambos y consulta al proveedor, al igual que una flecha para el cubo. Nada empuja a un crujidor inmóvil. Las explosiones no empujan a jugadores montados, espectadores o que vuelan en creativo. Los empujes que no son retroceso, como el del golpe de maza a quienes están cerca, siguen a cargo de vanilla. | ID de operación como `u32` little-endian, `EntitySnapshot` de la víctima (velocidad y marca de suelo previas al empuje), `DamageSource` y luego `KnockbackIn`. | La nueva velocidad de la víctima, como `Vec3`, con componentes finitos de valor absoluto no mayor de 10. En vanilla, `p` es `strength` por (1 menos `resistance`). Para `hurt`, `attack`, `sweep` y `shield`, si `p` no supera 0 la velocidad no cambia; si lo supera, en horizontal se toma la mitad de la velocidad anterior menos la dirección normalizada por `p`; en el suelo, la velocidad vertical es la mitad de la anterior más `p` con un máximo de 0.4. Para `projectile`, con `p` no inferior a 0 y dirección horizontal no nula, se suma a la velocidad la dirección normalizada por `p` y 0.1 hacia arriba. Para `explosion`, se suma a la velocidad la dirección por `p` si el resultado es finito. |
 
 ## physics
 
-Entity movement, gravity, drag, fluid pushing and projectile flight.
+Movimiento de entidades, gravedad, resistencia, empuje de fluidos y vuelo de proyectiles.
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
 | 6 | 1.0 | region | `providers` | no |
 
-| Op | ID | Does | Input | Output |
+| Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `move` | 0 | Moves an entity for a tick. | The op ID, then the entity's `EntitySnapshot` and the wanted motion as a `Vec3`. | The motion to apply, as a `Vec3`. |
+| `move` | 0 | Mueve una entidad durante un tick. | ID de operación, seguido del `EntitySnapshot` de la entidad y el movimiento deseado como `Vec3`. | El movimiento que se aplicará, como `Vec3`. |
 
 ## block_rules
 
-Block behavior, for vanilla and custom blocks. A claim's target is one block's ID, never `*`; a custom block can be claimed before its plugin registers it, and a target that is no block once every plugin's registries are in claims nothing. Each op runs the block's chain where vanilla's own code for it would run: its wraps, the highest priority first, then the first loaded; then the replacement, which `[block_rules]` in `plugins/overrides.toml` picks among plugins; then vanilla. The claims a tick runs are those of the plugins enabled as it starts, or for a task between ticks, as the task starts. This server runs `neighbor_changed`; claims of the other ops are kept and not called. Vanilla's answer runs nothing in the call, and the block's own code runs once the chain returns, so a chain that hands every op on changes nothing. A call that faults, runs out of time, returns an error or answers out of range gets vanilla's answer.
+Comportamiento de bloques de vanilla y personalizados. El objetivo es el ID de un solo bloque, nunca `*`. Se puede reclamar un bloque personalizado antes de que su plugin lo registre; si el objetivo no es un bloque cuando terminan todos los registros, la reclamación no surte efecto. Cada operación ejecuta la cadena donde se ejecutaría el código de vanilla: primero las envolturas por prioridad descendente y, en caso de empate, por orden de carga; luego el reemplazo que `[block_rules]` en `plugins/overrides.toml` elige entre plugins; por último, vanilla. Se usan las reclamaciones de los plugins habilitados al comenzar el tick o, entre ticks, al comenzar la tarea. El servidor ejecuta `neighbor_changed`; las demás reclamaciones se conservan pero no se invocan. La respuesta de vanilla no ejecuta nada dentro de la llamada. El código del bloque se ejecuta al volver de la cadena, por lo que delegar todas las operaciones no cambia nada. Un fallo, un tiempo agotado, un error o un resultado fuera de rango usa la respuesta de vanilla.
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
 | 7 | 1.0 | region | `providers` | no |
 
-| Op | ID | Does | Input | Output |
+| Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `neighbor_changed` | 0 | A block's neighbor changed: vanilla's `neighborChanged`, for every neighbor update. `set` sets the block as `setBlock` does with flags 3. A custom block's template and then its `neighbor` callback run only for `vanilla`; after `keep` or `set`, neither runs. | The op ID as a little-endian `u32`, then a `BlockNeighborCall`. | A `BlockRuleAnswer`. Vanilla's is `vanilla`. An unknown action, or `set` of a state the server doesn't have, is out of range. |
-| `random_tick` | 1 | A block got a random tick. | The op ID, then an NBT compound: `pos` and `state`. | Nothing. |
-| `redstone_power` | 2 | The power a block gives on a face. | The op ID, then an NBT compound: `pos`, `state` and `face`. | The power as a little-endian `i32`. |
+| `neighbor_changed` | 0 | Cambió un vecino del bloque: el `neighborChanged` de vanilla, para cada actualización de vecinos. `set` coloca el bloque como `setBlock` con los indicadores 3. La plantilla del bloque personalizado y luego su callback `neighbor` solo se ejecutan con `vanilla`; con `keep` o `set` no se ejecuta ninguno. | El ID de la operación como `u32` little-endian, seguido de un `BlockNeighborCall`. | Un `BlockRuleAnswer`. La respuesta de vanilla es `vanilla`. Una acción desconocida o un `set` a un estado inexistente en el servidor queda fuera de rango. |
+| `random_tick` | 1 | Un bloque recibió un tick aleatorio. | El ID de la operación, seguido de un compuesto NBT con `pos` y `state`. | Nada. |
+| `redstone_power` | 2 | La potencia que emite el bloque por una cara. | El ID de la operación, seguido de un compuesto NBT con `pos`, `state` y `face`. | La potencia como `i32` little-endian. |
 
 ## loot
 
-Loot table rolls.
+Sorteos de tablas de botín.
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
 | 8 | 1.0 | region | `providers` | no |
 
-| Op | ID | Does | Input | Output |
+| Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `roll` | 0 | Rolls a loot table. | The op ID, then an NBT compound: `table`, `seed` and the loot context. | An NBT list of item stacks. |
+| `roll` | 0 | Sortea una tabla de botín. | ID de operación, seguido de un compuesto NBT con `table`, `seed` y el contexto del botín. | Una lista NBT de pilas de objetos. |
 
 ## recipes
 
-Recipe matching and results for crafting, smelting, smithing, stonecutting and custom recipe types.
+Coincidencias y resultados de recetas de fabricación, fundición, herrería, cortapiedras y tipos personalizados.
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
 | 9 | 1.0 | region | `providers` | no |
 
-| Op | ID | Does | Input | Output |
+| Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `match` | 0 | Finds the recipe for some inputs. | The op ID, then an NBT compound: `type` and `inputs`. | An NBT compound: `recipe` and `result`, or nothing for no match. |
+| `match` | 0 | Busca la receta para unas entradas. | ID de operación, seguido de un compuesto NBT con `type` e `inputs`. | Un compuesto NBT con `recipe` y `result`, o nada si no hay coincidencia. |
 
 ## trades
 
-Villager and wandering trader offers.
+Ofertas de aldeanos y comerciantes ambulantes.
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
 | 10 | 1.0 | region | `providers` | no |
 
-| Op | ID | Does | Input | Output |
+| Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Makes a trader's new offers. | The op ID, then an NBT compound: `trader`, `profession` and `level`. | An NBT list of offers. |
+| `offers` | 0 | Genera ofertas nuevas para un comerciante. | ID de operación, seguido de un compuesto NBT con `trader`, `profession` y `level`. | Lista NBT de ofertas. |
 
 ## auth
 
-Login decisions in place of Mojang's session servers, compatible with proxy forwarding, so offline-mode bridges or custom accounts can log players in.
+Decide el acceso en lugar de los servidores de sesión de Mojang. Admite el reenvío por proxy y permite entrar mediante puentes en modo sin conexión o cuentas personalizadas.
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
 | 11 | 1.0 | net | `providers` | sí |
 
-| Op | ID | Does | Input | Output |
+| Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | A client is logging in. | The op ID, then an NBT compound: `name`, `address` and `forwarded` data. | Nothing. Decide with `auth_complete`, in this call or a later one. |
+| `login` | 0 | Un cliente está iniciando sesión. | El ID de la operación, seguido de un compuesto NBT con `name`, `address` y los datos de `forwarded`. | Nada. Decide con `auth_complete` en esta llamada o en una posterior. |
 
 ## permissions
 
-Where permission checks are answered, cached per region for the tick.
+Resuelve las comprobaciones de permisos, con caché por región durante el tick.
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
 | 12 | 1.0 | region | `providers` | sí |
 
-| Op | ID | Does | Input | Output |
+| Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `check` | 0 | Answers a permission check. | The op ID, the player's handle as a little-endian `u64`, then the node in UTF-8. | One byte: 1 granted, 0 denied, 2 no opinion so the node's default applies. |
+| `check` | 0 | Responde a una comprobación de permisos. | ID de operación, identificador del jugador como `u64` little-endian y nodo en UTF-8. | Un byte: 1 concede, 0 deniega y 2 no decide, por lo que se aplica el valor predeterminado del nodo. |
 
 ## view
 
-What each player is sent: per-player block and entity rewrites, for per-player virtual worlds and disguises.
+Lo que recibe cada jugador: bloques y entidades se reescriben individualmente para crear mundos virtuales y disfraces por jugador.
 
-| ID | Since | Scope | Feature | Exclusive |
+| ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
 | 13 | 1.0 | region | `providers` | no |
 
-| Op | ID | Does | Input | Output |
+| Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `chunk` | 0 | Rewrites a chunk before a player is sent it. | The op ID, the player's handle as a little-endian `u64`, then the chunk's X and Z as little-endian `i32`s. | Nothing, or `ChunkSection` records to send in place of the real ones, after a little-endian `i32` lowest section Y. |
-| `entity` | 1 | Decides how a player sees an entity. | The op ID, the player's handle, then the entity's handle, as little-endian `u64`s. | One byte: 0 show, 1 hide; then an optional entity type handle to show it as. |
+| `chunk` | 0 | Reescribe un chunk antes de enviarlo al jugador. | ID de operación, identificador del jugador como `u64` little-endian y X y Z del chunk como `i32` little-endian. | Nada, o la Y de la sección más baja como `i32` little-endian, seguida de los registros `ChunkSection` que sustituyen a los reales. |
+| `entity` | 1 | Decide cómo ve una entidad el jugador. | ID de operación, seguido del identificador del jugador y del de la entidad, ambos como `u64` little-endian. | Un byte: 0 muestra y 1 oculta. Puede seguir un identificador opcional del tipo de entidad con el que se mostrará. |
