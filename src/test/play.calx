@@ -56,6 +56,7 @@ import server.gate.{ack_channel}
 import server.handoff.{HandedPlayer, HandedServer, Received, from_blob}
 import plugin.services.{Follows}
 import plugin.storage.{Owner}
+import plugin.wasm_sidecar.{locate}
 import server.link.{Link}
 import server.log.{Entry}
 import server.management.{Job}
@@ -74,7 +75,7 @@ import std.http.server.{Response as Answer, Server}
 import std.crypto.{RsaKey}
 import std.hash.{Algorithm}
 import std.env.{os, variable}
-import std.fs.{glob, is_file, make_dir_all, read, remove_dir_all, write, write_text}
+import std.fs.{absolute, glob, is_file, make_dir_all, read, remove_dir_all, write, write_text}
 import std.net.{Net, Conn, Event}
 import std.process.{Command, Stdio, current_exe, processors}
 import std.thread.{Task, sleep}
@@ -2666,15 +2667,31 @@ fn cli_callbacks(lines: List<String>) -> List<String> {
     return seen
 }
 
-fn io_cli(dir: String, dump: str) -> Command {
-    let cmd = Command.new(variable("CALCITE_TEST_SERVER") ?? current_exe()).dir(dir).env("CALCITE_CI_ROLE", "server")
-    return cmd.env("CALCITE_LOCKSTEP_PACKETS", String(dump)).env("CALCITE_LOCKSTEP_POOL", "1")
+fn io_cli(dir: String, dump: str, wasmtime: String?) -> Command {
+    let server = Command.new(variable("CALCITE_TEST_SERVER") ?? current_exe()).dir(dir).env("CALCITE_CI_ROLE", "server")
+    let cmd = server.env("CALCITE_LOCKSTEP_PACKETS", String(dump)).env("CALCITE_LOCKSTEP_POOL", "1")
+    if let library = wasmtime { return cmd.env("CALCITE_WASMTIME", library) }
+    return cmd
 }
 
 pub fn plugin_io_cli(dir: String, wasm: bool) {
+    var notes = List<String>()
+    let wasmtime = if wasm {
+        let library = match locate(none, true, absolute("cache")!, mut notes) {
+            ok(p) => p,
+            err(e) => panic("cannot locate Wasmtime for CLI replay: {e}"),
+        }
+        some(absolute(library)!)
+    } else {
+        none
+    }
+    let probe = Net.new()!
+    let port = match probe.listen("127.0.0.1", 0) {
+        ok(p) => p,
+        err(e) => panic("could not reserve a loopback port for CLI replay: {e}"),
+    }
+    probe.free()
     let net = Net.new()!
-    let port = net.listen("127.0.0.1", 0)!
-    assert(net.stop_listening(port))
     let wasm_only = if wasm { "wasm-plugins=io_lockstep\n" } else { "" }
     write_text("{dir}/eula.txt", "eula=true\n")!
     write_text("{dir}/server.properties", "online-mode=false\nserver-ip=127.0.0.1\nserver-port={port}\nlevel-type=minecraft:flat\nlevel-seed=12345\nview-distance=2\nsimulation-distance=2\nnetwork-compression-threshold=-1\n")!
@@ -2687,7 +2704,7 @@ pub fn plugin_io_cli(dir: String, wasm: bool) {
     let endpoint = "{http.url()}effect"
     make_dir_all("{folder}/files")!
     write_text(file.copy(), endpoint.copy())!
-    var server = io_cli(dir.copy(), "recorded.packets").stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn()!
+    var server = io_cli(dir.copy(), "recorded.packets", wasmtime.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn()!
     var lines = List<String>()
     let started = unsafe { Instant.now() }
     var ready = false
@@ -2730,7 +2747,7 @@ pub fn plugin_io_cli(dir: String, wasm: bool) {
     lines.extend(result.text().lines())
     assert(result.status.success(), "recording server failed: {lines.join("\n")}")
     let recorded = cli_callbacks(lines)
-    assert(posts == 1 and unexpected.is_empty() and http.next(50) == none, "expected exactly one live POST, got {posts} valid POSTs and {unexpected}")
+    assert(posts == 1 and unexpected.is_empty() and http.next(50) == none, "expected exactly one live POST, got {posts} valid POSTs and {unexpected}:\n{lines.join("\n")}")
     assert(recorded.len() == 6, "expected six live async callbacks, got {recorded.len()}:\n{lines.join("\n")}")
     for i in 0..recorded.len() { assert(recorded[i].starts_with("{i + 1} "), "{recorded}") }
     assert(read(file.copy())! == "{endpoint}!".to_bytes(), "recording did not append exactly once")
@@ -2741,7 +2758,7 @@ pub fn plugin_io_cli(dir: String, wasm: bool) {
 
     let logs = glob("{dir}/recordings/*.inputs")!
     assert(logs.len() == 1, "expected one input recording: {logs}")
-    var child = io_cli(dir.copy(), "replayed.packets").args(["--replay", logs[0].copy()]).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn()!
+    var child = io_cli(dir.copy(), "replayed.packets", wasmtime).args(["--replay", logs[0].copy()]).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn()!
     let began = unsafe { Instant.now() }
     var requests = 0
     var replay_lines = List<String>()
