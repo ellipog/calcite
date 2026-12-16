@@ -491,3 +491,48 @@ int32_t calcite_v1_player_heal(uint64_t ctx, uint64_t player, float amount);
 | `amount` | `f32` | Pontos de vida a adicionar. O valor deve ser finito e não negativo. Não revive jogadores mortos. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## player_play_sound
+
+Envia um som somente a este jogador na região que faz a chamada, sem verificar a distância no servidor.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 166 | 1.0 | region | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_play_sound(uint64_t ctx, uint64_t player, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador que recebe o efeito. |
+| `sound` | [`handle:registry_entry`](README.md#handles) | O evento de som. |
+| `at` | [`layout:Vec3`](types.md#vec3) | A posição no mundo do jogador. |
+| `volume` | `f32` | O volume, com 1 como valor normal. |
+| `pitch` | `f32` | O tom, com 1 como valor normal. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## player_particles
+
+Envia partículas somente a este jogador na região que faz a chamada, sem verificar a distância no servidor. Tipos de partícula que exigem opções retornam `unsupported`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 167 | 1.0 | region | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador que recebe o efeito. |
+| `particle` | [`handle:registry_entry`](README.md#handles) | O tipo de partícula. |
+| `at` | [`layout:Vec3`](types.md#vec3) | A posição no mundo do jogador. |
+| `spread` | [`layout:Vec3`](types.md#vec3) | A dispersão ao longo de cada eixo. |
+| `count` | `i32` | A quantidade de partículas. |
+| `speed` | `f32` | A velocidade das partículas. |
+
+Retorna 0 se a operação for bem-sucedida.

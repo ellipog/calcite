@@ -106,7 +106,7 @@ Resultado: `i32`. La coordenada Y encima del bloque coincidente más alto.
 
 ## world_play_sound
 
-Reproduce un sonido para los jugadores al alcance, igual que en vanilla.
+Reproduce un sonido en el mundo de la región que hace la llamada, para los jugadores dentro del alcance que usa vanilla. La posición debe estar en esa región.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -128,7 +128,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_particles
 
-Muestra partículas a los jugadores dentro del alcance, como `/particle`.
+Muestra partículas en el alcance habitual de 32 bloques de vanilla. La posición debe estar en la región que hace la llamada. Los tipos de partículas que requieren opciones devuelven `unsupported`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

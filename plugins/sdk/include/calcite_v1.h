@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 166u
+#define CALCITE_V1_FN_COUNT 168u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1107,6 +1107,8 @@ typedef struct CalciteHostV1 {
     int32_t (*worldgen_sections_write)(void* host, uint64_t ctx, const uint8_t* sections_ptr, size_t sections_len);
     int32_t (*player_heal)(void* host, uint64_t ctx, uint64_t player, float amount);
     int32_t (*container_set_loot_table)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
+    int32_t (*player_play_sound)(void* host, uint64_t ctx, uint64_t player, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+    int32_t (*player_particles)(void* host, uint64_t ctx, uint64_t player, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1280,9 +1282,13 @@ CALCITE_V1_IMPORT("world_unload") int32_t calcite_v1_world_unload(uint64_t ctx, 
  * column's chunk isn't fully loaded, and `wrong_phase` in a permission provider's call. (ID 55)
  */
 CALCITE_V1_IMPORT("world_top_y") int32_t calcite_v1_world_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
-/* Plays a sound to the players in range, as vanilla does. (ID 56) */
+/* Plays a sound in the calling region's world for players in vanilla sound range. The position
+ * must be in the calling region. (ID 56)
+ */
 CALCITE_V1_IMPORT("world_play_sound") int32_t calcite_v1_world_play_sound(uint64_t ctx, uint64_t world, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
-/* Shows particles to the players in range, as `/particle` does. (ID 57) */
+/* Shows particles within vanilla's normal 32-block range. The position must be in the calling
+ * region. Particle types that need options return `unsupported`. (ID 57)
+ */
 CALCITE_V1_IMPORT("world_particles") int32_t calcite_v1_world_particles(uint64_t ctx, uint64_t world, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
 /* The block state at a position, from the world as it is while the call runs. In `mob_ai`'s
  * `sense` that's as it is before any entity moves this tick, in `act` as it is when the mob's turn
@@ -1742,6 +1748,14 @@ CALCITE_V1_IMPORT("player_heal") int32_t calcite_v1_player_heal(uint64_t ctx, ui
  * block_set. (ID 165)
  */
 CALCITE_V1_IMPORT("container_set_loot_table") int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
+/* Sends a sound only to this player in the calling region, without a server-side distance check.
+ * (ID 166)
+ */
+CALCITE_V1_IMPORT("player_play_sound") int32_t calcite_v1_player_play_sound(uint64_t ctx, uint64_t player, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+/* Sends particles only to this player in the calling region, without a server-side distance check.
+ * Particle types that need options return `unsupported`. (ID 167)
+ */
+CALCITE_V1_IMPORT("player_particles") int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

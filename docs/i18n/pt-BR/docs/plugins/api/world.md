@@ -106,7 +106,7 @@ Resultado: `i32`. A coordenada Y acima do bloco correspondente mais alto.
 
 ## world_play_sound
 
-Reproduz um som para os jogadores ao alcance, como no jogo base.
+Reproduz um som no mundo da região que faz a chamada, para os jogadores dentro do alcance do jogo base. A posição deve estar nessa região.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -128,7 +128,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## world_particles
 
-Mostra partículas aos jogadores ao alcance, como `/particle`.
+Mostra partículas no alcance normal de 32 blocos do jogo base. A posição deve estar na região que faz a chamada. Tipos de partícula que exigem opções retornam `unsupported`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

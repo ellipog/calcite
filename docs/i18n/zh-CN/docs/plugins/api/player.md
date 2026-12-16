@@ -491,3 +491,48 @@ int32_t calcite_v1_player_heal(uint64_t ctx, uint64_t player, float amount);
 | `amount` | `f32` | 要增加的生命值，必须为有限且非负的数。不会复活已死亡的玩家。 |
 
 成功时返回 0。
+
+## player_play_sound
+
+仅向调用区域内的这名玩家发送声音，不在服务器端检查距离。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 166 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_play_sound(uint64_t ctx, uint64_t player, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 接收效果的玩家。 |
+| `sound` | [`handle:registry_entry`](README.md#handles) | 声音事件。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 玩家所在世界中的位置。 |
+| `volume` | `f32` | 音量，1 为正常值。 |
+| `pitch` | `f32` | 音高，1 为正常值。 |
+
+成功时返回 0。
+
+## player_particles
+
+仅向调用区域内的这名玩家发送粒子，不在服务器端检查距离。需要选项的粒子类型返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 167 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 接收效果的玩家。 |
+| `particle` | [`handle:registry_entry`](README.md#handles) | 粒子类型。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 玩家所在世界中的位置。 |
+| `spread` | [`layout:Vec3`](types.md#vec3) | 在各坐标轴上的散布范围。 |
+| `count` | `i32` | 粒子数量。 |
+| `speed` | `f32` | 粒子速度。 |
+
+成功时返回 0。

@@ -17,7 +17,7 @@ export interface StoreDict {
 		filters: string;
 		savedToggle: string;
 		sortLabel: string;
-		sort: { best: string; updated: string; name: string };
+		sort: { trending: string; best: string; popular: string; updated: string; name: string };
 		layout: string;
 		density: { list: string; large: string; normal: string; compact: string };
 		all: string;
@@ -32,11 +32,13 @@ export interface StoreDict {
 		noSavedPorts: string;
 		browseAll: string;
 	};
-	card: { save: string; saved: string; unsave: string; saveNamed: string; more: string; less: string };
+	card: { downloads: string; save: string; saved: string; unsave: string; saveNamed: string; more: string; less: string };
 	clients: { vanilla: string };
 	port: { unofficial: string; confirmed: string };
 	badges: Record<Badge | 'Verified CI Build', string>;
 	page: {
+		downloads: string;
+		trailer: string;
 		source: string;
 		homepage: string;
 		issues: string;
@@ -58,6 +60,7 @@ export interface StoreDict {
 		authors: string;
 		maintainers: string;
 		license: string;
+		commands: string;
 		releases: string;
 		releaseDetails: string;
 		pluginApi: string;
@@ -308,7 +311,7 @@ export const STORE_EN: StoreDict = {
 		filters: 'Filters',
 		savedToggle: 'Saved',
 		sortLabel: 'Sort by',
-		sort: { best: 'Best match', updated: 'Recently updated', name: 'Name (A-Z)' },
+		sort: { trending: 'Trending', best: 'Best match', popular: 'Most downloaded', updated: 'Recently updated', name: 'Name (A-Z)' },
 		layout: 'Layout',
 		density: { list: 'List', large: 'Large grid', normal: 'Standard grid', compact: 'Compact grid' },
 		all: 'All',
@@ -323,12 +326,14 @@ export const STORE_EN: StoreDict = {
 		noSavedPorts: 'No saved Mod Ports',
 		browseAll: 'Browse all',
 	},
-	card: { save: 'Save', saved: 'Saved', unsave: 'Remove from saved', saveNamed: 'Save {name}', more: '+{n} more', less: 'Less' },
+	card: { downloads: 'Downloads', save: 'Save', saved: 'Saved', unsave: 'Remove from saved', saveNamed: 'Save {name}', more: '+{n} more', less: 'Less' },
 	clients: { vanilla: 'Vanilla client' },
 	port: { unofficial: 'Unofficial', confirmed: 'Confirmed official' },
 	badges: { 'WASM Sandboxed': 'WASM Sandboxed', 'Safe Native Calx': 'Safe Native Calx', 'Trusted Native': 'Trusted Native', 'Verified CI Build': 'Verified CI Build' },
 	page: {
 		source: 'Source',
+		downloads: '{n} downloads',
+		trailer: 'Video',
 		homepage: 'Homepage',
 		issues: 'Issues',
 		compatibility: 'Compatibility',
@@ -349,6 +354,7 @@ export const STORE_EN: StoreDict = {
 		authors: 'Authors',
 		maintainers: 'Port maintainers',
 		license: 'License or permission',
+		commands: 'Commands',
 		releases: 'Releases',
 		releaseDetails: 'Release details',
 		pluginApi: 'Plugin API',
@@ -613,11 +619,11 @@ export const STORE_EN: StoreDict = {
 		description: 'Description',
 		createDraft: 'Create draft',
 		saveDraft: 'Save draft',
-		draftSaved: 'Draft saved in this browser',
+		draftSaved: 'Draft saved',
 		downloadFile: 'Download {file}',
 		profileFields: { name: 'Display name', bio: 'Bio', website: 'Website', discord: 'Discord', x: 'X' },
 		saveProfile: 'Save profile',
-		profileSaved: 'Profile saved in this browser',
+		profileSaved: 'Profile saved',
 		analytics: {
 			project: 'Project',
 			allProjects: 'All projects',

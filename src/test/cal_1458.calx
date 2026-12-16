@@ -53,9 +53,12 @@ import server.play.{World}
 import server.properties.{ServerProperties}
 import server.status.{ServerStatus}
 import std.fs.{is_dir, make_dir_all, remove_dir_all}
-import std.net.{Conn, Event, Net}
+import std.net.{Conn, Net}
+import std.time.{Instant}
 import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
 import storage.world_gen.{WorldGenSettings}
+import test.support.loopback
+import test.support.loopback.{Peer}
 import world.advancements.{Advancements}
 import world.collision.{Aabb}
 import world.menu.{QUICK_MOVE}
@@ -118,14 +121,16 @@ struct PairingBundle {
 struct TestClient {
     name: String
     conn: Conn
+    server_conn: Conn? = none
     codec: Codec
     state: State
+    closed: bool = false
     finished: bool = false
     entity_id: i32 = -1
     pending_tp: bool = false
     got_respawn: bool = false
     teleport_id: i32 = 0
-    pong: i64 = 0
+    accepted_tp: i32? = none
     at: (f64, f64, f64) = (0.5, -60.0, 0.5)
     seen_packets: List<String> = List<String>()
     added_entities: List<i32> = List<i32>()
@@ -135,19 +140,56 @@ struct TestClient {
     cur_added: List<i32> = List<i32>()
     cur_passengers: List<(i32, List<i32>)> = List<(i32, List<i32>)>()
     bundles: List<PairingBundle> = List<PairingBundle>()
+    sent_bytes: u64 = 0
 }
 
 impl TestClient {
     fn send(mut self, net: Net, payload: own List<u8>) {
-        net.write(self.conn, self.codec.encode(payload)!)
+        let wire = self.codec.encode(payload)!
+        self.sent_bytes += u64(wire.len())
+        net.write(self.conn, wire)
     }
 
-    fn drain(mut self, net: Net) {
+    fn clear_logs(mut self) {
+        self.seen_packets.clear()
+        self.added_entities.clear()
+        self.bundles.clear()
+    }
+}
+
+impl Peer for TestClient {
+    fn ends(self) -> (Conn, Conn?) {
+        return (self.conn, self.server_conn)
+    }
+
+    fn bytes_sent(self) -> u64 {
+        return self.sent_bytes
+    }
+
+    fn is_closed(self) -> bool {
+        return self.closed
+    }
+
+    fn disconnected(mut self) {
+        self.closed = true
+    }
+
+    fn server_closed(mut self) {
+        self.server_conn = none
+    }
+
+    fn compressing(self) -> bool {
+        return self.codec.compressing()
+    }
+
+    fn receive(mut self, net: Net) -> bool {
+        _ = self.codec.read_from(net, self.conn)
         let names = packet_names(State.Play, Bound.Clientbound)
-        loop {
-            let frame = match self.codec.next() {
-                ok(some(b)) => b,
-                _ => return,
+        var fenced = false
+        while let frame = self.codec.next()! {
+            if loopback.fence(frame) {
+                fenced = true
+                continue
             }
             var r = Reader.new(frame)
             let id = r.varint()!
@@ -193,8 +235,6 @@ impl TestClient {
                             let tz = r.f64()!
                             self.at = (tx, ty, tz)
                             self.pending_tp = true
-                        } else if name == "pong_response" {
-                            self.pong = r.i64()!
                         } else if name == "chunk_batch_finished" {
                             var cw = Writer.new()
                             cw.f32(64.0f32)
@@ -252,12 +292,7 @@ impl TestClient {
                 _ => {},
             }
         }
-    }
-
-    fn clear_logs(mut self) {
-        self.seen_packets.clear()
-        self.added_entities.clear()
-        self.bundles.clear()
+        return fenced
     }
 }
 
@@ -314,41 +349,8 @@ impl Harness {
         return Harness { net: net, port: port, server: server, folder: folder.copy() }
     }
 
-    fn settle(mut self, wait_ms: i64 = 0) {
-        var quiet = 0
-        var wait = wait_ms
-        loop {
-            let busy = self.server.chunks_away() > 0 or self.server.sends_away() > 0
-            var events = List<Event>()
-            self.net.poll(if busy { 2i64 } else { wait }, mut events)
-            wait = 0
-            if events.is_empty() {
-                quiet += 1
-                if (not busy and quiet >= 1) or quiet >= 2000 {
-                    break
-                }
-            } else {
-                quiet = 0
-            }
-            for e in events {
-                if self.server.handle(e, self.now) {
-                    continue
-                }
-                match e {
-                    Event.Received(conn) => {
-                        for i in 0..self.clients.len() {
-                            if self.clients[i].conn == conn {
-                                _ = self.clients[i].codec.read_from(self.net, conn)
-                            }
-                        }
-                    },
-                    _ => {},
-                }
-            }
-        }
-        for i in 0..self.clients.len() {
-            self.clients[i].drain(self.net)
-        }
+    fn settle(mut self) {
+        loopback.settle(self.net, mut self.server, self.now, mut self.clients)
     }
 
     fn tick(mut self) {
@@ -358,43 +360,37 @@ impl Harness {
     }
 
     fn send(mut self, idx: usize, payload: own List<u8>) {
-        self.clients[idx].send(self.net, payload)
-        self.settle(1)
-    }
-
-    // Ping is answered on receipt. A matching pong means the preceding
-    // packets are queued for the next tick, without ticking the world here.
-    fn fence(mut self, idx: usize) {
-        let token = self.clients[idx].pong + 1
-        var w = Writer.new()
-        w.i64(token)
-        self.clients[idx].send(self.net, named_packet(String("ping_request"), w))
-        for _ in 0..200 {
-            self.settle(5)
-            if self.clients[idx].pong == token {
-                return
+        assert(not self.clients[idx].closed, "connection closed before send")
+        if let peer = self.clients[idx].server_conn {
+            if let got = self.server.conn_received(peer) {
+                if got > self.clients[idx].sent_bytes {
+                    self.clients[idx].sent_bytes = got
+                }
             }
         }
-        panic("missing loopback pong {token}")
+        self.clients[idx].send(self.net, payload)
+        loopback.settle(self.net, mut self.server, self.now, mut self.clients)
     }
 
     fn ack_tp(mut self, idx: usize) {
         let tid = self.server.player_awaiting_teleport(self.clients[idx].name) else return
+        if self.clients[idx].accepted_tp == some(tid) {
+            return
+        }
         if not self.clients[idx].pending_tp or self.clients[idx].teleport_id != tid {
-            self.fence(idx)
+            self.settle()
         }
         assert(self.clients[idx].pending_tp and self.clients[idx].teleport_id == tid, "missing teleport {tid}")
         self.clients[idx].pending_tp = false
         let (tx, ty, tz) = self.clients[idx].at
-        self.clients[idx].send(self.net, make_packet(ServerboundAcceptTeleportation { teleport_id: tid, x: tx, y: ty, z: tz, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
-        self.fence(idx)
+        self.clients[idx].accepted_tp = some(tid)
+        self.send(idx, make_packet(ServerboundAcceptTeleportation { teleport_id: tid, x: tx, y: ty, z: tz, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
     }
 
     fn move_to(mut self, idx: usize, x: f64, y: f64, z: f64) {
         assert(self.server.player_awaiting_teleport(self.clients[idx].name) == none, "teleport pending before move to {x} {y} {z}")
-        self.clients[idx].send(self.net, make_packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: 1u8 }, State.Play))
-        self.clients[idx].send(self.net, named_packet(String("client_tick_end"), Writer.new()))
-        self.fence(idx)
+        self.send(idx, make_packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: 1u8 }, State.Play))
+        self.send(idx, named_packet(String("client_tick_end"), Writer.new()))
     }
 
     fn respawn(mut self, idx: usize) {
@@ -416,30 +412,29 @@ impl Harness {
         }
     }
 
+    fn until_finished(mut self, idx: usize) {
+        let start = unsafe { Instant.now() }
+        while not self.clients[idx].finished {
+            assert(not self.clients[idx].closed and unsafe { Instant.now() }.secs_since(start) < 30.0, "login/configuration failed for {self.clients[idx].name}")
+            self.tick()
+        }
+    }
+
     fn join(mut self, name: String) -> usize {
         let idx = self.clients.len()
         let conn = self.net.connect("127.0.0.1", self.port)!
         self.clients.push(TestClient { name: name.copy(), conn: conn, codec: Codec.new(), state: State.Login })
-        self.settle()
+        let peer = loopback.accept(self.net, mut self.server, self.now, mut self.clients)
+        self.clients[idx].server_conn = some(peer)
         self.send(idx, make_packet(ClientIntention { protocol_version: 778, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
         self.send(idx, make_packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
-        for _ in 0..100 {
-            self.tick()
-            if self.clients[idx].finished {
-                break
-            }
-        }
+        self.until_finished(idx)
         self.send(idx, make_packet(ServerboundLoginAcknowledged {}, State.Login))
         self.clients[idx].state = State.Configuration
         self.clients[idx].finished = false
         self.send(idx, make_packet(ServerboundClientInformation { information: client_info() }, State.Configuration))
         self.send(idx, make_packet(ServerboundSelectKnownPacks { packs: [core_pack()] }, State.Configuration))
-        for _ in 0..100 {
-            self.tick()
-            if self.clients[idx].finished {
-                break
-            }
-        }
+        self.until_finished(idx)
         self.clients[idx].state = State.Play
         self.send(idx, make_packet(ServerboundFinishConfiguration {}, State.Configuration))
         self.tick()
@@ -469,14 +464,10 @@ impl Harness {
 
     fn stop(mut self) {
         self.server.halt()
-        var waits = 0
-        while (self.server.saves_away() > 0 or self.server.closing() > 0) and waits < 2000 {
-            var events = List<Event>()
-            self.net.poll(2i64, mut events)
-            for e in events {
-                _ = self.server.handle(e, self.now)
-            }
-            waits += 1
+        let start = unsafe { Instant.now() }
+        while self.server.saves_away() > 0 or self.server.closing() > 0 {
+            assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "CAL-1458 shutdown timed out")
+            _ = loopback.step(self.net, mut self.server, self.now, mut self.clients, 50)
         }
         self.settle()
     }
