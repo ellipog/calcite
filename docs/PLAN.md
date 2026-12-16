@@ -316,7 +316,7 @@ Plugins come in two kinds, both built against one stable `calcite_v1` host API u
 
 - [ ] **G7.1** Five samples plus worldgen, mob AI/combat, and modded-client showcase plugins run natively
 - [x] **G7.2** At least one sample and one system-override plugin also run as WASM, built from the same source. `plugin_tpa` and `plugin_chatfilter` run both builds on a test server; `plugin_terrain_jobs` and `plugin_terrain_jobs_wasm` exercise the Ridge terrain provider and compare blocks and biomes across builds. All four passed in Linux debug and release with leak checks at `cbd2ef21`.
-- [ ] **G7.3** A runaway or panicking plugin of either kind is stopped without hurting the tick or leaking memory
+- [x] **G7.3** A runaway or panicking plugin of either kind is stopped without hurting the tick or leaking memory. `plugin_goals` checks panic, heap exhaustion, repeated host reads, and a pure loop within a 50 ms tick, with clean disable and heap release. `plugin_clock_replay` replays the exact native stop poll. Both passed in Linux debug and release with leak checks.
 - [ ] **G7.4** Live plugin reload and pre-warmed hot restart keep plugin state cleanly
 - [ ] **G7.5** Every host API function, event, and provider has generated reference docs and a guide page that covers it
 - [ ] **G7.6** Zero-plugin vanilla parity and multi-region lockstep determinism hold with the plugin host active, and `--replay` reproduces plugin async I/O deterministically
