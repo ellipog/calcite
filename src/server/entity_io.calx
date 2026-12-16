@@ -402,6 +402,7 @@ impl PendingEntityWrites {
 
 pub struct EntityIoState {
     storage: RecordStore
+    release_on_close: bool = false
     compression: Compression
     decode_entities: bool
     keep_raw: bool
@@ -1617,10 +1618,11 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             // An instance's last flush failing loses what it was handed; Anvil's writes are the
             // system's once written (CAL-1882).
             var flushed = true
-            if let e = s.storage.drain() {
+            let why = if s.release_on_close { s.storage.close() } else { s.storage.drain() }
+            if let e = why {
                 logged.extend(s.storage.untold())
                 logged.push(Entry.error("Failed to close the entity region files: {e}"))
-                flushed = s.storage.is_anvil()
+                flushed = not s.release_on_close and s.storage.is_anvil()
             }
             var lines = List<Entry>()
             on_io(logged, mut lines)
@@ -1634,6 +1636,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
 
 struct EntityIoThread {
     storage: RecordStore
+    release_on_close: bool
     compression: Compression
     decode_entities: bool
     keep_raw: bool
@@ -1646,8 +1649,10 @@ impl Task for EntityIoThread {
     fn run(own self) {
         thread_name("Entity IO")
         var asks = self.asks
-        var s = EntityIoState { storage: self.storage, compression: self.compression, decode_entities: self.decode_entities, keep_raw: self.keep_raw, done: self.done, waker: self.waker, began: unsafe { Instant.now() } }
-        while step_entity_io(mut s, mut asks, true) {}
+        var s = EntityIoState { storage: self.storage, release_on_close: self.release_on_close, compression: self.compression, decode_entities: self.decode_entities, keep_raw: self.keep_raw, done: self.done, waker: self.waker, began: unsafe { Instant.now() } }
+        while step_entity_io(mut s, mut asks, true) {
+            if s.release_on_close and s.closed { break }
+        }
     }
 }
 
@@ -1845,6 +1850,7 @@ impl PoiSource for PoiJobsReader {
 /// A dimension's entity chunks' thread, and the queues to and from it, which starts with the first
 /// thing asked.
 pub struct EntityJobs {
+    release_on_close: bool = false
     storage: RecordStore?
     compression: Compression
     decode_entities: bool = false
@@ -1868,6 +1874,10 @@ pub struct EntityJobs {
 }
 
 impl EntityJobs {
+    pub fn close_permanently_on_stop(mut self) {
+        self.release_on_close = true
+    }
+
     /// The jobs for the entity chunks in `folder`, written with `compression`, which wake the
     /// server's poll with `waker` as each is done. With `sync`, `sync-chunk-writes`, each write is on
     /// the disk before the next.
@@ -2154,11 +2164,12 @@ impl EntityJobs {
     pub fn close(mut self) {
         self.flush_write_group()
         if self.storage != none {
-            if let why = self.drain_unstarted() {
+            let release = self.release_on_close
+            if let why = self.drain_unstarted(release) {
                 // Told as the thread tells its close, so the stop waits for it and logs it.
                 self.closing_away += 1
                 let lines: List<Entry> = [Entry.error("Failed to close the entity region files: {why}").on(io_thread())]
-                self.to_done.send(EntityDone.Closed(lines, self.unstarted_anvil()))
+                self.to_done.send(EntityDone.Closed(lines, not self.release_on_close and self.unstarted_anvil()))
                 self.waker.wake()
             }
             return
@@ -2171,13 +2182,17 @@ impl EntityJobs {
     /// open to the disk, and waits till it has, as `save-all flush`'s `permanentStorage.flush(true)`
     /// waits (CAL-1130).
     pub fn sync(mut self) {
+        _ = self.sync_checked()
+    }
+
+    pub fn sync_checked(mut self) -> bool {
         self.flush_write_group()
         if self.storage != none {
-            return
+            return true
         }
         var reply = Receiver<bool>()
         self.to_asks.send(Ask.Sync(reply.sender()))
-        _ = reply.wait()
+        return reply.wait() ?? false
     }
 
     /// Has the thread, if it's started, write all it's been handed, and waits till it has, for a hot
@@ -2231,10 +2246,10 @@ impl EntityJobs {
 
     // Drains the store the thread would have had, had it started: none, or why it failed. A call
     // it gave up on is told as the thread tells one, for the server to log (CAL-1886).
-    fn drain_unstarted(mut self) -> String? {
+    fn drain_unstarted(mut self, release: bool = false) -> String? {
         let held = self.storage.take() else return none
         var store = held
-        let why = store.drain()
+        let why = if release { store.close() } else { store.drain() }
         let late = store.untold()
         self.storage = some(store)
         if not late.is_empty() {
@@ -2329,6 +2344,6 @@ impl EntityJobs {
             state.started = true
             put.send(state)
         }
-        _ = unsafe { Thread.spawn(EntityIoThread { storage: storage, compression: self.compression, decode_entities: self.decode_entities, keep_raw: self.keep_raw, asks: self.asks.share(), done: self.to_done.share(), waker: self.waker }) }
+        _ = unsafe { Thread.spawn(EntityIoThread { storage: storage, release_on_close: self.release_on_close, compression: self.compression, decode_entities: self.decode_entities, keep_raw: self.keep_raw, asks: self.asks.share(), done: self.to_done.share(), waker: self.waker }) }
     }
 }

@@ -37,12 +37,12 @@ import storage.progress.{ProgressFiles}
 import server.chunk_jobs.{ChunkContext, ChunkGate, Whole, journal_bytes_cached, journal_sections_cached}
 import server.entity_io.{EntityGate}
 import storage.chunk.{SaveCache}
-import storage.section_delta.{SectionState}
+import storage.section_delta.{SectionEntry, SectionState}
 import storage.region.{Compression}
 import storage.regions.{encode_tag}
-import storage.rescue.{Journal, JournalSetup, dimension_of as storage_dimension, remove_journals, spatial_key}
+import storage.rescue.{Journal, JournalSetup, LiveJournal, ProviderMutation, Record, SAVER, dimension_of as storage_dimension, remove_journals, shared_provider_record, shared_section_record, spatial_key}
 import storage.saved.{SavedFiles}
-import storage.store.{ProviderCheckpoint, RecordKind}
+import storage.store.{JournalRevision, JournalWrite, ProviderCheckpoint, RecordKind, RevisionWrite}
 import storage.world.{gzipped, join, replace_file, save_level_in_checked}
 import world.pos.{ChunkPos}
 
@@ -98,7 +98,7 @@ impl SaverFlush {
 // which it's removed.
 enum Ask {
     Live(Save, u64)
-    Open(JournalSetup)
+    Open(JournalSetup, LiveJournal?)
     Snapshot(u64, u64, List<Save>, List<Save>)
     Base(u64)
     StopGate(u64)
@@ -118,6 +118,7 @@ enum Ask {
     // (CAL-1945).
     Context(String, ChunkContext)
     Provider(String, ProviderCheckpoint)
+    RetireProvider(String)
     Prune(u64, Sender<bool>)
     // A level's chunk IO thread, told after each batch how far the journal is on the disk.
     Gate(ChunkGate)
@@ -147,6 +148,7 @@ struct Saver {
     contexts: Map<String, ChunkContext> = Map<String, ChunkContext>()
     providers: Map<String, ProviderCheckpoint> = Map<String, ProviderCheckpoint>()
     provider_failure: List<Entry> = []
+    provider_staged: Map<String, (String, RecordKind, ChunkPos, List<u8>?, SectionState?)> = Map<String, (String, RecordKind, ChunkPos, List<u8>?, SectionState?)>()
     save_cache: SaveCache? = none
     // The levels' chunk IO threads, which write no chunk ahead of the journal, and the game time
     // they were last told its batches are on the disk up to (CAL-1040).
@@ -160,6 +162,7 @@ struct Saver {
     // Whether a save to a file the journal holds logged a failure since it opened: the journal
     // is then kept through full saves and stops, as it may hold what the file doesn't.
     failed: bool = false
+    live_write_failed: bool = false
     // The number of the last full save it was handed the base of, which a journal opened again
     // marks its records as taken after (CAL-1976).
     bases: u64 = 0
@@ -303,7 +306,7 @@ impl Saver {
                         asks.push_first(Ask.Live(s, t))
                     }
                 },
-                Ask.Open(setup) => {
+                Ask.Open(setup, live) => {
                     _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
                     entries = []
                     held = Deque<(Ask, bool)>()
@@ -323,6 +326,7 @@ impl Saver {
                     self.told_entity = 0
                     var opened = Journal.open(setup, self.world.copy(), mut lines)
                     opened.since_base(self.bases)
+                    if let publish = live { opened.publish_to(publish) }
                     self.journal = some(opened)
                     if not lines.is_empty() {
                         self.failed = true
@@ -361,7 +365,7 @@ impl Saver {
                     entity_seq = 0
                     first_entity_seq = 0
                     var reply = to
-                    reply.send(flushed_ok and not self.failed)
+                    reply.send(flushed_ok and not self.failed and not self.live_write_failed)
                 },
                 Ask.FlushGates(limit, senders) => {
                     let flushed_ok = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
@@ -411,6 +415,15 @@ impl Saver {
                 },
                 Ask.Provider(key, provider) => {
                     self.providers.insert(key, provider)
+                    if held.is_empty() {
+                        self.reply([])
+                    } else {
+                        held.push_last((Ask.Hold, false))
+                    }
+                },
+                Ask.RetireProvider(key) => {
+                    _ = self.providers.remove(key)
+                    _ = self.contexts.remove("dimensions/{key.replace(":", "/")}/region")
                     if held.is_empty() {
                         self.reply([])
                     } else {
@@ -572,14 +585,72 @@ impl Saver {
         self.provider_failure = []
         let entry_count = entries.len()
         var journal_ok = journal_lines.is_empty()
-        if journal_ok and not entries.is_empty() {
+        if self.failed {
+            for (_, provider) in self.providers {
+                if provider.shared_journal { journal_ok = false; break }
+            }
+        }
+        var mutations = List<(String, JournalWrite)>()
+        var records = List<Record>()
+        if journal_ok and not self.provider_staged.is_empty() {
+            if self.failed or self.journal == none {
+                journal_ok = false
+            } else {
+                journal_ok = self.prepare_providers(tick, mut mutations, mut records, mut journal_lines)
+            }
+        }
+        let retry_keys = records.map(|r| r.key.copy())
+        var orders = List<JournalRevision>()
+        if journal_ok and (not entries.is_empty() or not records.is_empty()) {
             if let j = self.journal.take() {
                 var journal = j
-                journal.add(tick, entries, mut journal_lines)
+                journal.add_shared(tick, entries, records, mut journal_lines, mut orders)
                 journal_ok = journal.active()
                 self.journal = some(journal)
             }
         }
+        if journal_ok {
+            var dispatched = List<String>()
+            assert(orders.len() == mutations.len())
+            for i in 0..mutations.len() {
+                let (dimension, prepared) = mutations[i].copy()
+                var mutation = prepared
+                mutation.revision = orders[i].copy()
+                let provider = mut self.providers.find(dimension) else panic("the prepared provider checkpoint was removed")
+                let problem = if let delta = mutation.sections {
+                    if not delta.snapshot {
+                        let key = retry_keys[i].copy()
+                        let state = self.provider_staged[key].4.copy()!
+                        if let journal = mut self.journal {
+                            dispatch_shared_delta(mut provider, mut journal, key, mutation.copy(), state, delta.copy(), mut journal_lines)
+                        } else {
+                            some(String("the shared journal is closed"))
+                        }
+                    } else {
+                        provider.dispatch(mutation.copy(), mut journal_lines)
+                    }
+                } else {
+                    provider.dispatch(mutation.copy(), mut journal_lines)
+                }
+                if let why = problem {
+                    journal_lines.push(Entry.error("Failed to dispatch a synced provider checkpoint for {dimension}: {why}"))
+                    journal_ok = false
+                    break
+                }
+                if not dispatched.contains(dimension) { dispatched.push(dimension.copy()) }
+            }
+            if journal_ok {
+                for dimension in dispatched {
+                    let provider = mut self.providers.find(dimension) else panic("the dispatched provider checkpoint was removed")
+                    if let why = provider.sync(mut journal_lines) {
+                        journal_lines.push(Entry.error("Failed to flush a synced provider checkpoint for {dimension}: {why}"))
+                        journal_ok = false
+                        break
+                    }
+                }
+            }
+        }
+        self.provider_staged.clear()
         if not journal_ok or not journal_lines.is_empty() {
             self.failed = true
         }
@@ -608,6 +679,7 @@ impl Saver {
         }
         var live_ok = true
         for i in 0..journaled.len() {
+            if not write_ok[i] { self.live_write_failed = true }
             if journaled[i] and not write_ok[i] {
                 self.failed = true
                 live_ok = false
@@ -684,7 +756,14 @@ impl Saver {
                     none
                 }
                 let why: String? = match encoded {
-                    some(state) => self.providers[dimension].write_sections(pos, state, mut lines),
+                    some(state) => {
+                        if self.providers[dimension].shared_journal {
+                            self.provider_staged.insert(spatial_key(folder, pos), (dimension.copy(), kind, pos, none, some(state)))
+                            none
+                        } else {
+                            self.providers[dimension].write_sections(pos, state, mut lines)
+                        }
+                    },
                     none => some(failure),
                 }
                 self.save_cache = some(cache)
@@ -712,10 +791,43 @@ impl Saver {
             _ => return false,
         }
         let provider = mut self.providers.find(dimension) else return false
+        if provider.shared_journal {
+            self.provider_staged.insert(spatial_key(folder, pos), (dimension.copy(), kind, pos, bytes, none))
+            return true
+        }
         var lines = List<Entry>()
         if let why = provider.write(kind, pos, bytes, mut lines) {
             lines.push(Entry.error("Failed to sync a provider checkpoint for {folder} {pos.x},{pos.z}: {why}"))
             self.provider_failure = lines
+        }
+        return true
+    }
+
+    fn prepare_providers(mut self, tick: u64, mutations: mut List<(String, JournalWrite)>, records: mut List<Record>, lines: mut List<Entry>) -> bool {
+        var keys = List<String>()
+        for (key, _) in self.provider_staged { keys.push(key.copy()) }
+        keys.sort()
+        for key in keys {
+            let (dimension, kind, pos, bytes, sections) = self.provider_staged[key].copy()
+            let provider = mut self.providers.find(dimension) else return false
+            let order = JournalRevision { tick: tick, saver: true, prefix: String(SAVER), file: 0, batch: 0, index: 0 }
+            let mutation = match prepare_provider(mut provider, kind, pos, bytes, sections, order, mut lines) {
+                ok(some(given)) => given,
+                ok(none) => continue,
+                err(why) => {
+                    lines.push(Entry.error("Failed to prepare a provider checkpoint for {key}: {why}"))
+                    return false
+                },
+            }
+            let frame = match shared_checkpoint_record(key.copy(), mutation) {
+                ok(given) => given,
+                err(why) => {
+                    lines.push(Entry.error("Failed to encode a provider checkpoint for {key}: {why}"))
+                    return false
+                },
+            }
+            records.push(frame)
+            mutations.push((dimension.copy(), mutation))
         }
         return true
     }
@@ -771,6 +883,38 @@ impl Saver {
 // for more. Returns `true` when the current group should flush immediately (`Release`, `Barrier`,
 // or `Clean`), so a crash-keeper barrier or clean stop can never deadlock waiting for a missing
 // `Release`, and a second `Hold` cannot swallow an already-released group.
+fn prepare_provider(provider: mut ProviderCheckpoint, kind: RecordKind, pos: ChunkPos, bytes: List<u8>?, sections: SectionState?, order: own JournalRevision, lines: mut List<Entry>) -> JournalWrite? ! String {
+    if let given = sections { return try provider.prepare_sections(pos, given, order, mut lines, none) }
+    return some(try provider.prepare(kind, pos, bytes, order, mut lines))
+}
+
+fn shared_checkpoint_record(key: String, mutation: JournalWrite) -> Record ! String {
+    let tick = mutation.revision.tick
+    let world = mutation.id.world.copy()
+    if let entry = mutation.sections { return try shared_section_record(key, tick, world, entry.copy()) }
+    let revision = mutation.provider!
+    return try shared_provider_record(key, tick, world, ProviderMutation { base: revision.base, next: revision.next, payload: mutation.nbt.copy() ?? [] })
+}
+
+fn dispatch_shared_delta(provider: mut ProviderCheckpoint, journal: mut Journal, key: String, mutation: JournalWrite, state: SectionState, delta: SectionEntry, lines: mut List<Entry>) -> String? {
+    let result = provider.dispatch_delta(mutation.copy(), mut lines)
+    if result != RevisionWrite.Conflict { return result.problem() }
+    var retry = match provider.prepare_sections(mutation.pos, state, mutation.revision.copy(), mut lines, some(delta.copy())) {
+        ok(some(given)) => given,
+        ok(none) => return some(String("the section snapshot retry was empty")),
+        err(why) => return some(why.copy()),
+    }
+    let record = match shared_checkpoint_record(key.copy(), retry) {
+        ok(given) => given,
+        err(why) => return some(why.copy()),
+    }
+    var orders = List<JournalRevision>()
+    journal.add_shared(retry.revision.tick, [], [record], mut lines, mut orders)
+    if not journal.active() or orders.len() != 1 { return some(String("failed to sync the section snapshot retry")) }
+    retry.revision = orders[0].copy()
+    return provider.dispatch(retry, mut lines)
+}
+
 fn grouped(group: mut Deque<Ask>, ask: own Ask, held: mut bool) -> bool {
     match ask {
         Ask.Hold => {
@@ -801,8 +945,8 @@ fn grouped(group: mut Deque<Ask>, ask: own Ask, held: mut bool) -> bool {
             held = false
             return true
         },
-        Ask.Open(setup) => {
-            group.push_last(Ask.Open(setup))
+        Ask.Open(setup, live) => {
+            group.push_last(Ask.Open(setup, live))
             held = false
             return false
         },
@@ -1143,7 +1287,11 @@ impl Saving {
 
     /// Opens the rescue journal as `setup` says, from now on (CAL-1039).
     pub fn open_journal(mut self, setup: own JournalSetup) {
-        self.to.send(Ask.Open(setup))
+        self.open_journal_with(setup, none)
+    }
+
+    pub fn open_journal_with(mut self, setup: own JournalSetup, live: own LiveJournal?) {
+        self.to.send(Ask.Open(setup, live))
         self.issued += 1
         self.pending += 1
         self.journaling = true
@@ -1183,6 +1331,12 @@ impl Saving {
 
     pub fn provider(mut self, dimension: own String, checkpoint: own ProviderCheckpoint) {
         self.to.send(Ask.Provider(dimension, checkpoint))
+        self.issued += 1
+        self.pending += 1
+    }
+
+    pub fn retire_provider(mut self, dimension: own String) {
+        self.to.send(Ask.RetireProvider(dimension))
         self.issued += 1
         self.pending += 1
     }

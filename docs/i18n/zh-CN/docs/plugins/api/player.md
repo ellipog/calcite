@@ -1,0 +1,538 @@
+---
+title: 玩家
+description: calcite_v1 玩家组中的函数。
+---
+
+# 玩家
+
+由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
+
+通过句柄操作玩家：名称、位置、消息、传送、游戏模式和连接。
+
+## player_by_uuid
+
+按 UUID 查找服务器曾见过的玩家，无论是否在线。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 25 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID 值。 |
+
+结果： [`handle:player`](README.md#handles). 玩家。
+
+## player_by_name
+
+按名称查找服务器曾见过的玩家，不区分大小写。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 26 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 名称。 |
+
+结果： [`handle:player`](README.md#handles). 玩家。
+
+## player_name
+
+玩家的名称。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 27 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_name(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+
+结果： `str`. 名称。
+
+## player_uuid
+
+玩家的 UUID。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 28 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_uuid(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+
+结果： [`layout:Uuid`](types.md#uuid). UUID 值。
+
+## player_online
+
+玩家在本刻开始时是否在线。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 29 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_online(uint64_t ctx, uint64_t player);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+
+是则返回 1，否则返回 0。
+
+## player_send
+
+向玩家发送系统消息，或在快捷栏上方显示一行文字。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 30 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_send(uint64_t ctx, uint64_t player, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 位于本区域的玩家。 |
+| `text` | `bytes` | 采用 NBT 文本组件的消息。 |
+| `overlay` | `bool` | 是否在快捷栏上方显示，而不是发到聊天栏。 |
+
+成功时返回 0。
+
+## player_location
+
+玩家的位置及朝向。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 31 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_location(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 位于本区域的玩家。 |
+
+结果： [`layout:Location`](types.md#location). 位置与朝向。
+
+## player_teleport
+
+请求传送玩家。在区域内立即传送；跨区域时，目标区块加载后在屏障处移交玩家。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 32 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_teleport(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 位于本区域的玩家。 |
+| `to` | [`layout:Location`](types.md#location) | 目的地。 |
+
+成功时返回 0。
+
+## player_game_mode
+
+玩家的游戏模式。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 33 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_game_mode(uint64_t ctx, uint64_t player, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 位于本区域的玩家。 |
+
+结果： [`enum:GameMode`](types.md#gamemode). 游戏模式。
+
+## player_set_game_mode
+
+像 `/gamemode` 一样更改玩家的游戏模式。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 34 | 1.0 | region | `player_admin` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_game_mode(uint64_t ctx, uint64_t player, uint32_t mode);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 位于本区域的玩家。 |
+| `mode` | [`enum:GameMode`](types.md#gamemode) | 新的游戏模式。 |
+
+成功时返回 0。
+
+## player_kick
+
+断开玩家连接并告知原因。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 35 | 1.0 | region, net | `player_admin` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_kick(uint64_t ctx, uint64_t player, const uint8_t* reason_ptr, size_t reason_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `reason` | `bytes` | 采用 NBT 文本组件的原因。 |
+
+成功时返回 0。
+
+## player_locale
+
+玩家客户端设置的语言。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 36 | 1.0 | region, net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_locale(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+
+结果： `str`. 区域语言设置，例如 `en_us`。
+
+## player_inventory
+
+玩家自己的物品栏，共 41 个槽位：0 至 8 为快捷栏，9 至 35 为其余物品栏，36 至 39 依次为脚、腿、胸和头，40 为副手。更改在调用返回时生效。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 37 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_inventory(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 位于本区域的玩家。 |
+
+结果： [`handle:inventory`](README.md#handles). 物品栏，仅在本次调用中有效。
+
+## player_connection
+
+玩家的连接，用于自定义负载和原始数据包。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 38 | 1.0 | region, net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_connection(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+
+结果： [`handle:connection`](README.md#handles). 连接。
+
+## player_transfer
+
+像 `/transfer` 一样将玩家转移到另一台服务器。转移请求先入队；发起调用的处理程序或回调返回后，像 `/transfer` 一样触发 `player_transfer`，取消该事件就会丢弃请求。调用方在自己的 `player_transfer` 处理程序中获知结果。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 39 | 1.0 | region | `player_admin` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_transfer(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len, uint32_t port);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 位于本区域的玩家。 |
+| `server` | `str` | 服务器主机名或地址。 |
+| `port` | `u32` | 服务器端口。 |
+
+成功时返回 0。
+
+## team_create
+
+若持久化的记分板队伍不存在，将创建操作加入队列。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 137 | 1.0 | global, region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_team_create(uint64_t ctx, const uint8_t* team_ptr, size_t team_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `team` | `str` | 队伍名称，由 1 至 16 个 ASCII 字母、数字、点、下划线或连字符组成。 |
+
+成功时返回 0。
+
+## team_remove
+
+若真实队伍存在，将删除该队伍及其成员关系的操作加入队列。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 138 | 1.0 | global, region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_team_remove(uint64_t ctx, const uint8_t* team_ptr, size_t team_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `team` | `str` | 队伍名称。 |
+
+成功时返回 0。
+
+## team_format
+
+将真实队伍的格式变更加入队列。忽略不存在的队伍，其他队伍选项不变。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 139 | 1.0 | global, region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_team_format(uint64_t ctx, const uint8_t* team_ptr, size_t team_len, int32_t color, const uint8_t* prefix_ptr, size_t prefix_len, const uint8_t* suffix_ptr, size_t suffix_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `team` | `str` | 队伍名称。 |
+| `color` | `i32` | 原版颜色编号 0 至 15，或用 -1 重置。 |
+| `prefix` | `str` | 附在每位成员姓名之前的标记文本，最多 256 字节。 |
+| `suffix` | `str` | 附在每位成员姓名之后的标记文本，最多 256 字节。 |
+
+成功时返回 0。
+
+## player_set_team
+
+将真实队伍的成员变更加入队列，替换玩家原来的队伍。忽略不存在的队伍。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 140 | 1.0 | global, region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_team(uint64_t ctx, uint64_t player, const uint8_t* team_ptr, size_t team_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 在线玩家。 |
+| `team` | `str` | 队伍名称，留空表示退出队伍。 |
+
+成功时返回 0。
+
+## player_set_prefix
+
+将会话前缀加入队列，显示在聊天发送者姓名、Tab 列表以及独立的头顶标签上。不更改队伍或已签名内容。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 141 | 1.0 | global, region | `virtual` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_prefix(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 在线玩家。 |
+| `prefix` | `str` | 最多 256 字节的标记文本；留空可清除本插件的前缀。 |
+
+成功时返回 0。
+
+## player_set_op_level
+
+将仅在会话中有效的管理员级别加入队列，直到清除、断开连接或卸载为止。不写入 ops.json。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 142 | 1.0 | global, region | `session_op` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_op_level(uint64_t ctx, uint64_t player, int32_t level);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 在线玩家。 |
+| `level` | `i32` | 生效的管理员级别，0 至 4。 |
+
+成功时返回 0。
+
+## player_clear_op_level
+
+将撤销本插件的覆盖设为待处理，以恢复当前持久化的管理员级别。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 143 | 1.0 | global, region | `session_op` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 在线玩家。 |
+
+成功时返回 0。
+
+## player_entity
+
+返回本区域玩家的实体，供 `entity_snapshot` 使用。重生、切换世界或断开连接会使句柄失效。其他实体调用可能返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 144 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 位于本区域的玩家。 |
+
+结果： [`handle:entity`](README.md#handles). 玩家的实体。
+
+## player_abilities
+
+玩家的能力：能否飞行、是否正在飞行、是否无敌，以及飞行和步行速度。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 145 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_abilities(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 位于本区域的玩家。 |
+
+结果： [`layout:Abilities`](types.md#abilities). 能力。
+
+## player_set_abilities
+
+更改玩家能力，在成功返回时发送给其客户端。读取结果按调用顺序反映能力和游戏模式变更。更换游戏模式会更新标志，但保留两种速度。切到创造模式时，服务器在提交阶段检查玩家是否在地面附近落地。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 146 | 1.0 | region | `player_admin` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_abilities(uint64_t ctx, uint64_t player, const uint8_t* abilities_ptr, size_t abilities_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 位于本区域的玩家。 |
+| `abilities` | [`layout:Abilities`](types.md#abilities) | 只有第 0 至 3 位有效。正在飞行必须同时允许飞行。两种速度均须为有限数且在 0 至 1 之间（含端点）。 |
+
+成功时返回 0。
+
+## player_heal
+
+调用成功后为本区域内仍存活的玩家恢复生命值，不超过当前上限。常规玩家刻处理会将生命值变化发送给客户端。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 164 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_heal(uint64_t ctx, uint64_t player, float amount);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 本区域内的玩家。 |
+| `amount` | `f32` | 要增加的生命值，必须为有限且非负的数。不会复活已死亡的玩家。 |
+
+成功时返回 0。
+
+## player_play_sound
+
+仅向调用区域内的这名玩家发送声音，不在服务器端检查距离。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 166 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_play_sound(uint64_t ctx, uint64_t player, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 接收效果的玩家。 |
+| `sound` | [`handle:registry_entry`](README.md#handles) | 声音事件。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 玩家所在世界中的位置。 |
+| `volume` | `f32` | 音量，1 为正常值。 |
+| `pitch` | `f32` | 音高，1 为正常值。 |
+
+成功时返回 0。
+
+## player_particles
+
+仅向调用区域内的这名玩家发送粒子，不在服务器端检查距离。需要选项的粒子类型返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 167 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 接收效果的玩家。 |
+| `particle` | [`handle:registry_entry`](README.md#handles) | 粒子类型。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 玩家所在世界中的位置。 |
+| `spread` | [`layout:Vec3`](types.md#vec3) | 在各坐标轴上的散布范围。 |
+| `count` | `i32` | 粒子数量。 |
+| `speed` | `f32` | 粒子速度。 |
+
+成功时返回 0。
