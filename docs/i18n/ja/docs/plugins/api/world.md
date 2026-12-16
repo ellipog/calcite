@@ -1,17 +1,17 @@
 ---
-title: Worlds
-description: The calcite_v1 functions in the world group.
+title: ワールド
+description: calcite_v1 のワールドグループの関数。
 ---
 
-# Worlds
+# ワールド
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-Worlds, heightmaps, sounds and particles, and worlds made at run time.
+ワールド、高さマップ、サウンドとパーティクル、稼働中に作成するワールド。
 
 ## world_by_name
 
-A loaded world by its dimension's ID.
+ディメンション ID でロード済みのワールドを取得します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,13 +23,13 @@ int32_t calcite_v1_world_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t n
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `name` | `str` | The dimension, such as `minecraft:the_nether`. |
+| `name` | `str` | ディメンション。例: `minecraft:the_nether`。 |
 
-結果: [`handle:world`](README.md#handles). The world.
+結果: [`handle:world`](README.md#handles). ワールド。
 
 ## world_name
 
-A world's dimension ID.
+ワールドのディメンション ID。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -41,13 +41,13 @@ int32_t calcite_v1_world_name(uint64_t ctx, uint64_t world, uint8_t* out_ptr, si
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
 
-結果: `str`. The ID.
+結果: `str`. ID の値。
 
 ## world_create
 
-Creates or loads a world at run time. It is ready from the next tick.
+稼働中にワールドを作成またはロードします。次のティックから利用できます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -59,14 +59,14 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `name` | `str` | The new dimension's ID, in the plugin's namespace. |
-| `settings` | `bytes` | An NBT compound: `dimension_type`, `generator` (a vanilla generator or a plugin's worldgen provider target), `storage` (`anvil`, `memory` or a plugin's chunk storage target) and `seed`. |
+| `name` | `str` | プラグインの名前空間内にある新しいディメンションの ID。 |
+| `settings` | `bytes` | NBT コンパウンド: `dimension_type`、`generator` (バニラのジェネレーターまたはプラグインのワールド生成プロバイダーのターゲット)、`storage` (`anvil`、`memory`、またはプラグインのチャンクストレージのターゲット)、`seed`。 |
 
-結果: [`handle:world`](README.md#handles). The world.
+結果: [`handle:world`](README.md#handles). ワールド。
 
 ## world_unload
 
-Unloads a world the plugin created, moving its players to the overworld's spawn first.
+プラグインが作成したワールドをアンロードします。先にプレイヤーをオーバーワールドのスポーン地点へ移動します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -78,14 +78,14 @@ int32_t calcite_v1_world_unload(uint64_t ctx, uint64_t world, uint32_t save);
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
-| `save` | `bool` | Save it first. |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `save` | `bool` | 先にワールドを保存するかどうか。 |
 
 成功時は 0 を返します。
 
 ## world_top_y
 
-The top of a column by one of vanilla's heightmaps, from the world as it is while the call runs, as `block_get` reads it. A chunk keeps four heightmaps, so `world_surface_wg` and `ocean_floor_wg`, which only a generating chunk has, return `bad_argument`. Returns `out_of_region` for another world or a column outside the calling region, `not_found` where the column's chunk isn't fully loaded, and `wrong_phase` in a permission provider's call.
+バニラの高さマップの一つで列の頂部を取得します。`block_get` と同様、呼び出し実行中の状態を読みます。チャンクは 4 種類の高さマップを保持するため、生成中のチャンクにしかない `world_surface_wg` と `ocean_floor_wg` は `bad_argument` を返します。他ワールドや呼び出し元のリージョン外の列なら `out_of_region`、未完全ロードのチャンクなら `not_found`、権限プロバイダーの呼び出し中なら `wrong_phase` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -97,16 +97,16 @@ int32_t calcite_v1_world_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t 
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
-| `x` | `i32` | Block X, in this region. |
-| `z` | `i32` | Block Z, in this region. |
-| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | The heightmap. |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | このリージョン内のブロック X 座標。 |
+| `z` | `i32` | このリージョン内のブロック Z 座標。 |
+| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | 高さマップ。 |
 
-結果: `i32`. The Y above the highest matching block.
+結果: `i32`. 条件に合う最上部のブロックの一つ上の Y 座標。
 
 ## world_play_sound
 
-Plays a sound to the players in range, as vanilla does.
+バニラと同様に、範囲内のプレイヤーに音を再生します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -118,17 +118,17 @@ int32_t calcite_v1_world_play_sound(uint64_t ctx, uint64_t world, uint64_t sound
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
-| `sound` | [`handle:registry_entry`](README.md#handles) | The sound event. |
-| `at` | [`layout:Vec3`](types.md#vec3) | Where. |
-| `volume` | `f32` | Volume, 1 for normal. |
-| `pitch` | `f32` | Pitch, 1 for normal. |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `sound` | [`handle:registry_entry`](README.md#handles) | サウンドイベント。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 再生位置。 |
+| `volume` | `f32` | 音量。1 が標準です。 |
+| `pitch` | `f32` | ピッチ。1 が標準です。 |
 
 成功時は 0 を返します。
 
 ## world_particles
 
-Shows particles to the players in range, as `/particle` does.
+`/particle` と同様に、範囲内のプレイヤーにパーティクルを表示します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -140,11 +140,11 @@ int32_t calcite_v1_world_particles(uint64_t ctx, uint64_t world, uint64_t partic
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
-| `particle` | [`handle:registry_entry`](README.md#handles) | The particle type. |
-| `at` | [`layout:Vec3`](types.md#vec3) | The center. |
-| `spread` | [`layout:Vec3`](types.md#vec3) | The spread along each axis. |
-| `count` | `i32` | How many. |
-| `speed` | `f32` | Their speed. |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `particle` | [`handle:registry_entry`](README.md#handles) | パーティクルの種類。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
+| `spread` | [`layout:Vec3`](types.md#vec3) | 各軸方向の広がり。 |
+| `count` | `i32` | パーティクルの数。 |
+| `speed` | `f32` | パーティクルの速さ。 |
 
 成功時は 0 を返します。

@@ -38,7 +38,7 @@ A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a ta
 | [Texto](text.md) | Os componentes de texto atravessam a ABI em NBT, o mesmo formato que o protocolo usa. |
 | [Players](player.md) | Players by handle: names, locations, messages, teleports, game modes and connections. |
 | [Entities](entity.md) | Entities by handle, and entity snapshots in bulk. |
-| [Worlds](world.md) | Worlds, heightmaps, sounds and particles, and worlds made at run time. |
+| [Mundos](world.md) | Mundos, mapas de altura, sons, partículas e mundos criados em tempo de execução. |
 | [Blocks and chunks](block.md) | Block states one at a time and in bulk boxes and chunk sections, and block entity NBT. |
 | [Inventários e itens](inventory.md) | Inventários acessíveis por identificador, contêineres virtuais e pilhas de itens em NBT. |
 | [Eventos](event.md) | Assinatura de eventos, alteração e cancelamento do evento atual e eventos definidos por plugins. |

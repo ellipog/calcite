@@ -38,7 +38,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | [テキスト](text.md) | テキストコンポーネントは、プロトコルと同じ NBT 形式で ABI を通じて受け渡しされます。 |
 | [Players](player.md) | Players by handle: names, locations, messages, teleports, game modes and connections. |
 | [Entities](entity.md) | Entities by handle, and entity snapshots in bulk. |
-| [Worlds](world.md) | Worlds, heightmaps, sounds and particles, and worlds made at run time. |
+| [ワールド](world.md) | ワールド、高さマップ、サウンドとパーティクル、稼働中に作成するワールド。 |
 | [Blocks and chunks](block.md) | Block states one at a time and in bulk boxes and chunk sections, and block entity NBT. |
 | [インベントリとアイテム](inventory.md) | ハンドルで扱うインベントリ、仮想コンテナー、NBT 形式のアイテムスタック。 |
 | [イベント](event.md) | イベントの購読、現在のイベントの変更とキャンセル、およびプラグイン定義のイベント。 |

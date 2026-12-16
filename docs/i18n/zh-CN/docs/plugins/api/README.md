@@ -38,7 +38,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | [文本](text.md) | 文本组件通过 ABI 时使用协议所用的 NBT 编码。 |
 | [Players](player.md) | Players by handle: names, locations, messages, teleports, game modes and connections. |
 | [Entities](entity.md) | Entities by handle, and entity snapshots in bulk. |
-| [Worlds](world.md) | Worlds, heightmaps, sounds and particles, and worlds made at run time. |
+| [世界](world.md) | 世界、高度图、声音和粒子，以及在运行时创建的世界。 |
 | [Blocks and chunks](block.md) | Block states one at a time and in bulk boxes and chunk sections, and block entity NBT. |
 | [物品栏和物品](inventory.md) | 通过句柄访问物品栏、虚拟容器和 NBT 格式的物品堆。 |
 | [事件](event.md) | 订阅事件、更改和取消当前事件，以及定义插件事件。 |
