@@ -396,4 +396,6 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 `spawning` の `natural` は `minecraft:monster` などの名前空間付きモブ分類を、`special` は `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege`、`minecraft:wandering_trader` を対象にします。条件を満たした分類や実行時期を迎えた特殊スポーンだけが呼び出されます。上限は読み取り専用です。両操作はバイナリ NBT リスト（空なら抑制）か、バニラに任せるバイト `0` を返します。委譲は呼び出し中にスポーンせず、このマーカーを返します。スポナーブロック、試練のスポナー、トロッコ、襲撃、チャンク生成時のスポーンは対象外です。
 
+巡回隊を置き換えると、最初に受理されたピリジャーが隊長になり、サーバーはピリジャーにバニラの巡回設定を適用します。行商人を置き換えると、受理された行商人ごとに拠点を設定し、リードでつながる 2 頭のラマの出現場所を探し、行商人の出現確率をリセットします。
+
 リファレンス（英語）：[プロバイダー](../../../../../docs/plugins/api/provider.md)、[プロバイダー一覧](../../../../../docs/plugins/api/providers.md)。

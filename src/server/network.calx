@@ -19092,19 +19092,28 @@ impl Network {
     // then each chunk whose blocks tick, its own tick, `tickChunk` (D318); then the custom
     // spawners, which only the Overworld's level has, while `spawn_mobs` is on (D314).
     fn tick_chunks(mut self, d: usize) {
-        let chains = if let dr = mut self.driver.value { dr.host.spawning_claim_chains() } else { none }
-        if let active = chains {
-            var natural = false
-            for i in 0..NATURAL_TARGETS.len() { natural = natural or not active.value[i].is_empty() }
-            var caller = some(SpawningCaller {
-                driver_addr: self.driver_at(), d: d, world: self.plugin_world_handle(d),
-                seed: u64.wrap(self.world.seed), time: self.levels[d].game_time, chains: active,
-            })
-            if natural { self.tick_chunks_with<2>(d, mut caller) } else { self.tick_chunks_with<1>(d, mut caller) }
-        } else {
-            var caller: SpawningCaller? = none
+        var caller = self.spawning_caller(d)
+        let natural = if let active = caller {
+            var claimed = false
+            for i in 0..NATURAL_TARGETS.len() { claimed = claimed or not active.chains.value[i].is_empty() }
+            claimed
+        } else { false }
+        if natural {
+            self.tick_chunks_with<2>(d, mut caller)
+        } else if caller != none {
             self.tick_chunks_with<1>(d, mut caller)
+        } else {
+            self.tick_chunks_with<3>(d, mut caller)
         }
+    }
+
+    fn spawning_caller(mut self, d: usize) -> SpawningCaller? {
+        let cached = if let dr = mut self.driver.value { dr.host.spawning_claim_chains() } else { none }
+        let chains = cached else return none
+        return some(SpawningCaller {
+            driver_addr: self.driver_at(), d: d, world: self.plugin_world_handle(d),
+            seed: u64.wrap(self.world.seed), time: self.levels[d].game_time, chains: chains,
+        })
     }
 
     fn tick_chunks_with<const ROUTED: usize>(mut self, d: usize, caller: mut SpawningCaller?) {
@@ -19373,11 +19382,19 @@ impl Network {
             for pos in chunks {
                 let c0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
                 if masks.is_empty() {
-                    self.tick_spawning_chunk<ROUTED>(d, pos, spawning, place, mut caller, none)
+                    if ROUTED == 2 {
+                        self.tick_spawning_chunk_with(d, pos, spawning, place, mut caller, none)
+                    } else {
+                        self.tick_spawning_chunk(d, pos, spawning, place)
+                    }
                 } else {
                     let actor = self.regions.entity_owners.of(d, pos.x, pos.z)
                     let k = self.entities[d]!.regions!.value.slot(actor)
-                    self.tick_spawning_chunk<ROUTED>(d, pos, masks[k], place, mut caller, some(k))
+                    if ROUTED == 2 {
+                        self.tick_spawning_chunk_with(d, pos, masks[k], place, mut caller, some(k))
+                    } else {
+                        self.tick_spawning_chunk(d, pos, masks[k], place)
+                    }
                 }
                 if self.profiler.active {
                     self.profiler.record_chunk_work_since(d, pos.x, pos.z, c0)
@@ -19428,14 +19445,17 @@ impl Network {
         let view = SpawnerView { rules: self.world.spawn_rules, sky_darken: self.world.dims[d].sky_darken, sky_light: self.world.dims[d].sky_light, bright: self.world.dims[d].bright_outside(), siege_roll: self.world.at_marker(d, siege), players: players.copy() }
         var random = self.levels[d].lend_random()
         if self.world.spawners.phantoms_due(view, mut random) {
-            if self.special_spawning(d, mut caller, 0, none) == none { self.spawn_phantoms(d, players.copy(), mut random) }
+            if ROUTED == 3 or self.special_spawning(d, mut caller, 0, none, mut random) == none { self.spawn_phantoms(d, players.copy(), mut random) }
         }
         if let i = self.world.spawners.patrols(view, mut random) {
-            let p = players[i]
-            if self.special_spawning(d, mut caller, 1, some((p.x, p.y, p.z))) == none { self.spawn_patrol(d, players.copy(), i, mut random) }
+            let replaced = if ROUTED == 3 { false } else {
+                let p = players[i]
+                self.special_spawning(d, mut caller, 1, some((p.x, p.y, p.z)), mut random) != none
+            }
+            if not replaced { self.spawn_patrol(d, players.copy(), i, mut random) }
         }
         if let (x, y, z) = self.world.spawners.cat_due(view, mut random) {
-            if self.special_spawning(d, mut caller, 2, some((f64(x), f64(y), f64(z)))) == none { self.spawn_cat(d, x, y, z, players.copy(), mut random) }
+            if ROUTED == 3 or self.special_spawning(d, mut caller, 2, some((f64(x), f64(y), f64(z))), mut random) == none { self.spawn_cat(d, x, y, z, players.copy(), mut random) }
         }
         if self.world.spawners.siege_rolled(view, mut random) {
             var set_up = self.world.spawners.siege_is_set_up()
@@ -19443,8 +19463,11 @@ impl Network {
                 set_up = self.set_up_siege(d, players.copy(), mut random)
             }
             if set_up and self.world.spawners.siege_spawn_due() {
-                let (x, y, z) = self.world.spawners.siege_place()
-                if self.special_spawning(d, mut caller, 3, some((f64(x), f64(y), f64(z)))) == none { self.siege_zombie(d, players.copy(), mut random) }
+                let replaced = if ROUTED == 3 { false } else {
+                    let (x, y, z) = self.world.spawners.siege_place()
+                    self.special_spawning(d, mut caller, 3, some((f64(x), f64(y), f64(z))), mut random) != none
+                }
+                if not replaced { self.siege_zombie(d, players.copy(), mut random) }
             }
         }
         let trader = self.world.spawners.traders(view, mut random)
@@ -19454,10 +19477,7 @@ impl Network {
         }
         self.levels[d].give_back_random(random)
         if let i = trader {
-            let p = players[i]
-            if let spawned = self.special_spawning(d, mut caller, 4, some((p.x, p.y, p.z))) {
-                if spawned { self.world.spawners.trader_spawned() }
-            } else {
+            if ROUTED == 3 or not self.special_trader(d, mut caller, players, i) {
                 self.spawn_trader(d, players.copy(), i)
             }
         }
@@ -19466,10 +19486,23 @@ impl Network {
         }
     }
 
-    fn special_spawning(mut self, d: usize, caller: mut SpawningCaller?, at: usize, origin: (f64, f64, f64)?) -> bool? {
+    fn special_trader(mut self, d: usize, caller: mut SpawningCaller?, players: List<SpawnerPlayer>, i: usize) -> bool {
+        let p = players[i]
+        var random = self.levels[d].lend_random()
+        let spawned = self.special_spawning(d, mut caller, 4, some((p.x, p.y, p.z)), mut random)
+        self.levels[d].give_back_random(random)
+        let traders = spawned else return false
+        if not traders.is_empty() {
+            let home = self.trader_home(d, p)
+            for (holder, tx, tz) in traders { self.finish_trader(d, players, holder, tx, tz, home) }
+        }
+        return true
+    }
+
+    fn special_spawning(mut self, d: usize, caller: mut SpawningCaller?, at: usize, origin: (f64, f64, f64)?, random: mut TapedRandom) -> List<(Held, i32, i32)>? {
         let rules = mut caller else return none
         let choices = rules.special(at, origin) else return none
-        if choices.is_empty() { return some(false) }
+        if choices.is_empty() { return some([]) }
         let n = self.world.natural.copy() else return none
         let players = self.level_players(d)
         let place = self.spawn_place(d, players, List<i32>())
@@ -19486,15 +19519,27 @@ impl Network {
         maker.facts = self.mob_facts.take()
         maker.entities = some(self.take_entities(d))
         let (_, max_y) = self.levels[d].build_height()
+        var patrol_leader = false
+        var traders = List<(Held, i32, i32)>()
         for (i, choice) in choices.enumerate() {
             let (x, y, z) = (mth_floor(choice.x), mth_floor(choice.y), mth_floor(choice.z))
             if y < place.min_y or y >= max_y { continue }
             if not spawns_in(place, self.levels[d], x >> 4, z >> 4) { continue }
             let kind = kinds[i]
             if not spawn_position_ok(n, place, self.levels[d], kind, x, y, z) { continue }
-            let mob = maker.make_choice(kind, choice) else continue
+            var mob = maker.make_choice(kind, choice) else continue
             let box = mob.living.body.bounding_box()
             if not spawn_box_free(n, self.levels[d], box) or not maker.no_entity_collision(box) or not maker.unobstructed(box) { continue }
+            if at == 1 and mob.species == PILLAGER {
+                mob.patrol_leader = not patrol_leader
+                if mob.patrol_leader { mob.find_patrol_target() }
+                patrol_leader = true
+                let o = Occasion { local: self.difficulty_at(d, x, y, z), halloween: place.halloween, monsters: place.monsters, ominous_layers: place.ominous_layers, natural: false, patrol: true }
+                _ = mob.finalize_spawn(none, o, mut maker, mut random)
+            }
+            if at == 4 and mob.species == WANDERING_TRADER {
+                traders.push((Held { id: mob.living.body.id, uuid: mob.living.body.uuid }, x, z))
+            }
             maker.add(mob)
         }
         self.give_back_ids(maker.ids)
@@ -19502,9 +19547,16 @@ impl Network {
         self.living_facts = maker.lf.take()
         self.mob_facts = maker.facts.take()
         self.put_entities(d, maker.entities.take()!)
-        let any = not maker.made.is_empty()
         for mob in maker.made { self.add_mob(d, mob.copy()) }
-        return some(any)
+        return some(traders)
+    }
+
+    fn trader_home(mut self, d: usize, p: SpawnerPlayer) -> (i32, i32, i32) {
+        let (bx, by, bz) = (i32.saturate(p.x.floor()), i32.saturate(p.y.floor()), i32.saturate(p.z.floor()))
+        var pois = self.levels[d].lend_pois()
+        let meeting = pois.in_range(types_of(1u32 << u32.wrap(MEETING)), BlockPos { x: bx, y: by, z: bz }, 48, Occupancy.Any)
+        self.levels[d].give_back_pois(pois)
+        return if meeting.is_empty() { (bx, by, bz) } else { (meeting[0].pos.x, meeting[0].pos.y, meeting[0].pos.z) }
     }
 
     // `WanderingTraderSpawner.spawn` past its player and its draw (CAL-319), by the player `i` of
@@ -19515,12 +19567,8 @@ impl Network {
     // 48000 ticks, wandering to where it heads and kept within 16 of it, `setHomeTo`; and the
     // spawner's chance starts again.
     fn spawn_trader(mut self, d: usize, players: own List<SpawnerPlayer>, i: usize) {
-        let p = players[i]
-        let (bx, by, bz) = (i32.saturate(p.x.floor()), i32.saturate(p.y.floor()), i32.saturate(p.z.floor()))
-        var pois = self.levels[d].lend_pois()
-        let meeting = pois.in_range(types_of(1u32 << u32.wrap(MEETING)), BlockPos { x: bx, y: by, z: bz }, 48, Occupancy.Any)
-        self.levels[d].give_back_pois(pois)
-        let (rx, ry, rz) = if meeting.is_empty() { (bx, by, bz) } else { (meeting[0].pos.x, meeting[0].pos.y, meeting[0].pos.z) }
+        let home = self.trader_home(d, players[i])
+        let (rx, _, rz) = home
         let kind = self.entity_type("minecraft:wandering_trader")
         let at = self.trader_place(d, players.copy(), rx, rz, 48) else return
         let (x, y, z) = at
@@ -19541,6 +19589,10 @@ impl Network {
         for s in sounds {
             self.play_item_sound(d, s)
         }
+        self.finish_trader(d, players, holder, tx, tz, home)
+    }
+
+    fn finish_trader(mut self, d: usize, players: List<SpawnerPlayer>, holder: Held, tx: i32, tz: i32, home: (i32, i32, i32)) {
         // Its two llamas, `tryToSpawnLlamaFor`: each at a place within 4 of it, spawned there for
         // the event, `EntityType.spawn`, added and its ambient sound played; then leashed to it,
         // `setLeashedTo`, its link sent to those who see it (CAL-1071).
@@ -19566,8 +19618,8 @@ impl Network {
         if let lent = es.list.lend_mob(holder.id) {
             var back = lent
             back.despawn_delay = 48000
-            back.wander_target = some((rx, ry, rz))
-            back.home = some(((rx, ry, rz), 16))
+            back.wander_target = some(home)
+            back.home = some((home, 16))
             es.list.give_back_mob(back)
         }
         self.put_entities(d, es)
@@ -19992,7 +20044,7 @@ impl Network {
     // strike, with its bolt and maybe a skeleton trap, comes with entities. Then, if any
     // category may spawn and the chunk's entities tick within the border, natural spawning
     // (D317), at `place`, the mobs it makes added to the level after (CAL-156).
-    fn tick_spawning_chunk<const ROUTED: usize>(mut self, d: usize, pos: ChunkPos, spawning: List<i32>, place: SpawnPlace?, caller: mut SpawningCaller?, owner: usize?) {
+    fn tick_spawning_chunk(mut self, d: usize, pos: ChunkPos, spawning: List<i32>, place: SpawnPlace?) {
         self.levels[d].inhabit(pos)
         if self.levels[d].entity_ticking(pos) and self.world.dims[d].weathered and self.world.dims[d].weather.raining() and self.world.dims[d].weather.thundering() {
             if self.levels[d].next_int_below(100000) == 0 {
@@ -20029,31 +20081,87 @@ impl Network {
         maker.entities = some(self.take_entities(d))
         var thrown: String? = none
         var random = self.levels[d].lend_random()
-        if ROUTED == 2 {
-            var regional: List<i32>? = none
-            if let es = maker.entities {
-                if let group = es.regions {
-                    if let k = owner { regional = some(group.value.spawning_counts(d, k)) }
-                }
+        match spawn_for_chunk(n, self.world.mobs[d], p, mut self.levels[d], mut maker, mut state, pos.x, pos.z, spawning, mut random) {
+            ok => {},
+            err(e) => thrown = some("{e.exception}: {e.message}"),
+        }
+        self.levels[d].give_back_random(random)
+        self.world.natural = some(n)
+        if let es = maker.entities.take() {
+            self.put_entities(d, es)
+        }
+        self.give_back_ids(maker.ids)
+        self.give_back_seeds(maker.seeds)
+        self.living_facts = maker.lf.take()
+        self.mob_facts = maker.facts.take()
+        let made = maker.made
+        maker.made = List<Mob>()
+        self.seat_boarded(d, mut maker)
+        self.spawn_state = some(state)
+        self.making = some(maker)
+        if let e = thrown {
+            self.logs.push(Entry.error("Natural spawning in {pos.x}, {pos.z} threw {e}"))
+        }
+        for m in made {
+            self.add_mob(d, m.copy())
+        }
+    }
+
+    fn tick_spawning_chunk_with(mut self, d: usize, pos: ChunkPos, spawning: List<i32>, place: SpawnPlace?, caller: mut SpawningCaller?, owner: usize?) {
+        self.levels[d].inhabit(pos)
+        if self.levels[d].entity_ticking(pos) and self.world.dims[d].weathered and self.world.dims[d].weather.raining() and self.world.dims[d].weather.thundering() {
+            if self.levels[d].next_int_below(100000) == 0 {
+                self.thunder_strike(d, pos)
+                self.flush_level_work(d)
             }
-            if let rules = mut caller {
-                let before = if regional != none { state.counts.copy() } else { [] }
-                match spawn_for_chunk_with<Level, MobMaking, TapedRandom, SpawningCaller, 2>(n, self.world.mobs[d], p, mut self.levels[d], mut maker, mut state, pos.x, pos.z, spawning, mut random, mut rules, regional) {
-                    ok => {},
-                    err(e) => thrown = some("{e.exception}: {e.message}"),
-                }
-                if not before.is_empty() {
-                    if let es = mut maker.entities {
-                        if let regions = mut es.regions {
-                            regions.value.record_spawning(owner!, before, state.counts)
-                        }
-                    }
-                }
+        }
+        if spawning.is_empty() {
+            return
+        }
+        let p = place else return
+        if not spawns_in(p, self.levels[d], pos.x, pos.z) {
+            return
+        }
+        self.levels[d].cache_chunk_for_reads(pos.pack())
+        // Taken out while it runs, as it reads the world while the level and the random change;
+        // with the count of the level's mobs, and the maker, given the server's counters and the
+        // living facts while it makes mobs.
+        var state = self.spawn_state.take() else return
+        var maker = self.making.take() else {
+            self.spawn_state = some(state)
+            return
+        }
+        let n = self.world.natural.take() else {
+            self.spawn_state = some(state)
+            self.making = some(maker)
+            return
+        }
+        maker.ids = self.lend_ids()
+        maker.seeds = self.lend_seeds()
+        maker.lf = self.living_facts.take()
+        _ = self.mob_facts_ready()
+        maker.facts = self.mob_facts.take()
+        maker.entities = some(self.take_entities(d))
+        var thrown: String? = none
+        var random = self.levels[d].lend_random()
+        var regional: List<i32>? = none
+        if let es = maker.entities {
+            if let group = es.regions {
+                if let k = owner { regional = some(group.value.spawning_counts(d, k)) }
             }
-        } else {
-            match spawn_for_chunk(n, self.world.mobs[d], p, mut self.levels[d], mut maker, mut state, pos.x, pos.z, spawning, mut random) {
+        }
+        if let rules = mut caller {
+            let before = if regional != none { state.counts.copy() } else { [] }
+            match spawn_for_chunk_with<Level, MobMaking, TapedRandom, SpawningCaller, 2>(n, self.world.mobs[d], p, mut self.levels[d], mut maker, mut state, pos.x, pos.z, spawning, mut random, mut rules, regional) {
                 ok => {},
                 err(e) => thrown = some("{e.exception}: {e.message}"),
+            }
+            if not before.is_empty() {
+                if let es = mut maker.entities {
+                    if let regions = mut es.regions {
+                        regions.value.record_spawning(owner!, before, state.counts)
+                    }
+                }
             }
         }
         self.levels[d].give_back_random(random)
@@ -20122,6 +20230,16 @@ impl Network {
 
     pub fn tick_chunks_for_test(mut self, d: usize) {
         self.tick_chunks(d)
+    }
+
+    pub fn special_setup_for_test(mut self, d: usize) {
+        let players = self.level_players(d)
+        let p = players[0]
+        var caller = self.spawning_caller(d)
+        var random = self.levels[d].lend_random()
+        assert(self.special_spawning(d, mut caller, 1, some((p.x, p.y, p.z)), mut random) != none)
+        self.levels[d].give_back_random(random)
+        assert(self.special_trader(d, mut caller, players, 0))
     }
 
     pub fn set_level_random_for_test(mut self, d: usize, seed: i64) {

@@ -396,4 +396,6 @@ Se enrutan hoy: `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"spaw
 
 Reclama `spawning` sobre una categoría con espacio de nombres, como `minecraft:monster`, para `natural`, o sobre `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` o `minecraft:wandering_trader` para `special`. Solo se llama a las categorías aptas o cuando toca un intento especial. Los límites son de solo lectura. Ambas operaciones devuelven una lista NBT binaria (vacía para suprimir) o el byte `0` para usar el comportamiento original. Delegar devuelve el marcador sin generar entidades dentro de la llamada. Se excluyen los bloques generadores, los de desafío, las vagonetas, las incursiones y la generación de criaturas al crear chunks.
 
+Al reemplazar una patrulla, el primer saqueador aceptado la lidera y el servidor aplica a los saqueadores la configuración original de la patrulla. Por cada vendedor ambulante aceptado en un reemplazo de vendedor, el servidor fija su hogar, busca lugares para sus dos llamas atadas y restablece la probabilidad de aparición del vendedor.
+
 Referencia (en inglés): [proveedor](../../../../../docs/plugins/api/provider.md), [proveedores](../../../../../docs/plugins/api/providers.md).

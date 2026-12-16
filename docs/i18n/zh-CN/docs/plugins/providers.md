@@ -396,4 +396,6 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 为 `spawning` 的 `natural` 声明 `minecraft:monster` 等带命名空间的生物类别，或为 `special` 声明 `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege` 或 `minecraft:wandering_trader`。仅在类别满足条件或特殊生成到期时调用。上限只读。两种操作均返回二进制 NBT 列表（空列表阻止本次生成），或返回字节 `0` 交给原版。委托返回该标记，不会在调用中生成实体。刷怪笼、试炼刷怪笼、矿车、袭击及区块生成时的刷怪不在此范围内。
 
+替换巡逻队时，首个通过检查的掠夺者担任队长，服务器按原版方式初始化这些掠夺者。替换行商时，服务器为每个通过检查的行商设置家园、为它牵引的两只羊驼寻找生成位置，并重置行商生成概率。
+
 参考文档（英文）：[provider](../../../../../docs/plugins/api/provider.md)、[providers](../../../../../docs/plugins/api/providers.md)。
