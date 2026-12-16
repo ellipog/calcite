@@ -17,6 +17,8 @@ export const CLIENT_ZH: ClientDict = {
 		plan: '预生成耗时', radius: '正方形半径（方块）', estimate: '按所选基准测试的实测速率估算。磁盘速度、地形和在线玩家都会影响实际耗时。',
 		search: '搜索 redstone、代理、locate 等', tests: '测试场景', differences: '差异', empty: '未找到匹配项。这并不代表该功能不受支持。',
 		coverage: '测试场景仅表示测试范围，不代表测试已通过。', more: '显示更多', reset: '重置',
+		scenarioNotes: '测试工具备注', scenarioSteps: '步骤', scenarioLoading: '正在加载测试场景…',
+		scenarioError: '无法加载此测试场景。', scenarioSource: 'GitHub 上的源码',
 		run: '运行',
 		findDocs: '搜索文档', noDocs: '没有匹配的页面或章节。',
 		options: '设置', review: '确认', appearance: '服务器消息和图标',
