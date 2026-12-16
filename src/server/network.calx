@@ -54,7 +54,7 @@ import pack.vanilla.{data_path, vanilla_data}
 import pack.data.{Data}
 import pack.resources.{folder_ids, templates_now}
 import plugin.abi_v1.{AbiHandle, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
-import plugin.net_hooks.{ConnHooks, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
+import plugin.net_hooks.{ConnHooks, InterceptStep, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
 import plugin.loader.{Driver, Entry as PluginEntry, PluginHost, ReloadAsked, Runtime, Settings as PluginSettings}
 import plugin.bundle.{Artifact}
 import plugin.block_views.{BlockView}
@@ -21760,7 +21760,11 @@ impl Network {
         // A connection a restart handed over starts in play, past where the handle is set.
         con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
         self.plugins_client(plugin_client(con, state))
-        let kept = self.net_hooks.intercept_with(mut self.driver.value, mut con.hooks, state, u32.wrap(id), data)
+        let kept = if state == PROTOCOL_STATE_PLAY {
+            self.intercept_play(mut con, u32.wrap(id), data)
+        } else {
+            self.net_hooks.intercept_with(mut self.driver.value, mut con.hooks, state, u32.wrap(id), data)
+        }
         self.plugins_client(0)
         self.flush_hooks(mut con)
         let body = kept else {
@@ -21769,6 +21773,38 @@ impl Network {
         }
         r = Reader.new(packet_bytes(u32.wrap(id), body))
         return true
+    }
+
+    fn intercept_play(mut self, con: mut Connection, id: u32, data: own List<u8>) -> List<u8>? {
+        let state = PROTOCOL_STATE_PLAY
+        var current = data
+        var next = 0usize
+        loop {
+            match self.net_hooks.intercept_next(mut self.driver.value, mut con.hooks, state, id, current, mut next) {
+                InterceptStep.Done => return some(current),
+                InterceptStep.Cancelled => return none,
+                InterceptStep.Replacement(replaced, plugin, subscription) => {
+                    if self.valid_play_replacement(con, id, replaced) {
+                        current = replaced
+                    } else {
+                        self.net_hooks.report(mut self.driver.value, plugin, subscription, state, id)
+                    }
+                },
+            }
+        }
+    }
+
+    fn valid_play_replacement(mut self, con: Connection, id: u32, body: List<u8>) -> bool {
+        if not PlayIn.reads(i32.wrap(id)) {
+            return true
+        }
+        if id == u32.wrap(ServerboundSetCreativeModeSlot.id(State.Play)) and not con.player.abilities.instabuild {
+            return true
+        }
+        let r = Reader.new(packet_bytes(id, body))
+        let ok(got) = isolate_owned(PlayBytes { reader: r, test: false }, decode_play) else return false
+        let p = got.got else return false
+        return not on_server_thread_play(p) or self.unreadable(p) == none
     }
 
     // Whether the connection's `_id` query property matches `allowed-connection-ids`, matching

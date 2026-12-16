@@ -16,14 +16,14 @@ import java.uuid.{Uuid}
 import nbt.tag.{Tag}
 import pack.resources.{KnownPack}
 import plugin.isolation.{Budget}
-import plugin.loader.{PluginHost, Settings}
+import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_TASK, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_EARLY, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, PROTOCOL_STATE_STATUS, REGISTRY_BLOCK, REGISTRY_ITEM, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE}
 import plugin.net_hooks.{CLIENTBOUND_CONFIGURATION_PACKETS, CLIENTBOUND_PLAY_PACKETS, ConnHooks, Finish, MAX_CHANNEL_NAME, MAX_CLIENT_CHANNELS, MAX_PAYLOAD, NetActions, NetHooks, NetPlugins, OutCall, OutSetting, Outgoing, PLUGIN_TASK_TIMEOUT_MS, TaskStep, body, connection_handle, interceptable, keeps, out_packet_name, out_rule, packet_bytes, packet_name, sendable, split_channels, split_host}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.codec.{Codec}
 import protocol.common.{ServerboundCustomPayload, ServerboundKeepAlive}
 import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
-import protocol.play.{Abilities, ClientboundEntityEvent, ClientboundPlayerAbilities, ClientboundPlayerInfoUpdate, ClientboundSetPlayerTeam, ClientboundSystemChat, UPDATE_DISPLAY_NAME}
+import protocol.play.{Abilities, ClientboundEntityEvent, ClientboundPlayerAbilities, ClientboundPlayerInfoUpdate, ClientboundSetPlayerTeam, ClientboundSystemChat, ServerboundContainerClick, UPDATE_DISPLAY_NAME}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{game_version, packet_names}
 import protocol.login.{ClientboundCustomQuery, ServerboundCustomQueryAnswer, ServerboundHello, ServerboundLoginAcknowledged}
@@ -542,18 +542,20 @@ impl Rig {
 
 // A server with `hooks`, if any, and a client logged in, in configuration.
 fn joined(with: NetHooks?) -> Rig {
-    return connect(with, none)
+    return connect(with, none, none)
 }
 
-fn network(net: Net, secret: own String? = none) -> Network {
+fn network(net: Net, registries: Shared<Registries>?, secret: own String? = none) -> Network {
     let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: secret }
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
-    return Network.new(Link.record(net), status, settings, Language.empty(), Services.offline(), configuration(), World.defaults())
+    var world = World.defaults()
+    world.registries = registries.copy()
+    return Network.new(Link.record(net), status, settings, Language.empty(), Services.offline(), configuration(), world)
 }
 
-fn connect(with: NetHooks?, host: own PluginHost?, forwarded_name: String? = none, startup: bool = false) -> Rig {
+fn connect(with: NetHooks?, host: own PluginHost?, registries: Shared<Registries>?, forwarded_name: String? = none, startup: bool = false) -> Rig {
     let net = Net.new()!
-    var server = network(net, if forwarded_name != none { some(String("proxy")) } else { none })
+    var server = network(net, registries, if forwarded_name != none { some(String("proxy")) } else { none })
     if let h = with {
         server.set_net_hooks(h.copy())
     }
@@ -603,7 +605,7 @@ fn expect_team(rig: mut Rig, name: String) {
 }
 
 fn forwarded_directory(host: own PluginHost) -> PluginHost {
-    var rig = connect(none, none, some(String("\u{73a9}").repeat(6)))
+    var rig = connect(none, none, none, some(String("\u{73a9}").repeat(6)))
     opening(mut rig, none)
     check(rig.client.next(), "3:", "configuration ends")
     rig.server.install_plugins(host)
@@ -626,7 +628,7 @@ fn carried_team(host: own PluginHost) -> PluginHost {
     let net = Net.new()!
     let (client, socket) = net.pair()!
     players[0].socket = socket
-    var server = network(net)
+    var server = network(net, none)
     server.install_plugins(host)
     server.prepare_levels()
     server.tick(0)
@@ -671,9 +673,9 @@ fn net_players(server: mut Network, expected: i32) {
 }
 
 /// Exercise a loader-backed configuration task through the real socket and packet loop.
-pub fn loaded_tcp(host: own PluginHost) {
+pub fn loaded_tcp(host: own PluginHost, registries: Shared<Registries>) {
     let after_restart = carried_team(host)
-    var rig = connect(none, some(forwarded_directory(after_restart)), none, true)
+    var rig = connect(none, some(forwarded_directory(after_restart)), some(registries.copy()), none, true)
     opening(mut rig, some(String("testmod:handshake")))
     check(rig.client.next(), payload("testmod:handshake", "hello"), "loaded task's question")
     check(rig.client.next(), "nothing", "waiting for the loaded task")
@@ -761,6 +763,23 @@ pub fn loaded_tcp(host: own PluginHost) {
     }
     yes(changed and levels == [4, 0, 2, 4], "global ticks: gamemode changed {changed}, levels {levels}")
     check(rewrites(mut rig), "testmod:handshake=rewritten listed", "a cancelled command and a rewritten one")
+    for _ in 0..2 {
+        rig.send(packet(ServerboundContainerClick { container_id: 0, state_id: 0, slot: 0, button: 0, input: 0, rest: [0u8, 0] }, State.Play))
+        check(rig.client.next(), "{clientbound_id(State.Play, "custom_payload")}:{s("testmod:handshake")}{hex(bytes("click kept"))}", "the observer sees the original click")
+        yes(not rig.client.closed, "an unreadable replacement doesn't disconnect the client")
+    }
+    rig.tick(50)
+    if let d = mut rig.server.driver.value {
+        var rejected = 0
+        for notice in d.host.take_notices() {
+            if let Notice.Unread(plugin, name) = notice {
+                yes(plugin == "testmod" and name == "play/minecraft:container_click", "the rejected click's warning")
+                rejected += 1
+            }
+        }
+        yes(rejected == 1, "only one warning for two rejected clicks, got {rejected}")
+    }
+    while let _ = rig.client.codec.next()! {}
     var driver = rig.server.driver.value.take()
     var h = driver!.host.bindings.net_hooks()
     var spent = ConnHooks { handle: connection_handle(0, 9).raw }
@@ -886,7 +905,7 @@ fn over_tcp() {
     let empty = temp_dir()!
     let host = PluginHost.boot(Settings { dir: empty.copy(), cache: "" }, [], some(Shared(Registries { synced: [], builtin: [] })))
     yes(host.load_order.is_empty() and not host.bindings.net_hooks().active(), "empty plugin directory")
-    var unmodded = connect(none, some(host))
+    var unmodded = connect(none, some(host), none)
     opening(mut unmodded, none)
     check(unmodded.client.next(), "3:", "same configuration with the empty production host")
     remove_dir_all(empty)!
