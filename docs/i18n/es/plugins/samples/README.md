@@ -25,6 +25,17 @@ Filtro de chat usa [`chatfilter/chatfilter.toml`](chatfilter/chatfilter.toml) y 
 
 [Manifiesto](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
 
+## Demostración para clientes con mods {#modded-client-showcase}
+
+Compila [`modded_showcase.calx`](modded_showcase/modded_showcase.calx) desde `modded_showcase/` con `calx build --plugin modded_showcase.calx` o `calx build --target wasm32 modded_showcase.calx`. Instala el binario junto a [`modded_showcase.toml`](modded_showcase/modded_showcase.toml). Concede `registries` y `modded_clients` a `[plugins.modded_showcase]` en `plugins/capabilities.toml`.
+
+Usa un servidor de pruebas: los clientes que no anuncien `modded_showcase:version` en `minecraft:register` antes de responder a Select Known Packs no pueden entrar. El servidor sincroniza el tipo de daño `modded_showcase:resonance` y envía un reto de versión de un byte (`1`) por `modded_showcase:version`. El cliente comprueba la entrada del registro y responde por el mismo canal con un byte que indica la versión que admite. Solo la versión `1` permite terminar la configuración. La prueba TCP simula este cliente; no se incluye un mod de cliente para Fabric ni para NeoForge.
+
+## Demostraciones de generación de mundo e IA y combate de criaturas {#world-generation-and-mob-aicombat-showcases}
+
+- [Generación de mundo](../../../../../plugins/samples/worldgen_showcase/README.md): Sustituye el terreno de la superficie por crestas de granito con vetas de diorita determinadas por la semilla.
+- [IA y combate de criaturas](../../../../../plugins/samples/mob_ai_showcase/README.md): Hace que los zombis cacen cerdos y reciban la mitad del daño.
+
 ## Cómo se estructura un plugin {#how-a-plugin-is-laid-out}
 
 Un plugin es un único módulo con una declaración `@plugin(...)`. Su código se reparte en tres tipos de lugar:

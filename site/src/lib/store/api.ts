@@ -5,7 +5,8 @@
 
 import { catalogueOf, projectOf, ymd, type Project } from './catalogue';
 import type { Tab } from './config';
-import { apiListingOf, PLUGIN_ID, shelfOf, type ApiListing, type Shelf } from './listing';
+import { isAccount, publisherOf, sameAccount, type Publisher } from './creators';
+import { apiListingOf, eventOf, PLUGIN_ID, shelfOf, type Account, type ApiListing, type Shelf, type StoreEvent } from './listing';
 
 export const REVALIDATE = 60;
 /** Pages of listings read at most, so a service that never ends its list can't hold a render. */
@@ -78,3 +79,24 @@ export async function findProject(tab: Tab, id: string, get = directory()): Prom
 export async function featured(tab: Tab, get = directory()): Promise<Shelf[]> {
 	return (await readShelves(get)).filter((s) => s.tab === tab);
 }
+
+export async function readEvent(get: Get | null): Promise<StoreEvent | null> {
+	if (!get) return null;
+	const body = await get('/featured');
+	return isObject(body) ? eventOf(body.event) : null;
+}
+
+/** The event on `tab` on the UTC day `today`, from its first day to its last. */
+export async function currentEvent(tab: Tab, today = ymd(Date.now() / 1000), get = directory()): Promise<StoreEvent | null> {
+	const e = await readEvent(get);
+	return e && e.tab === tab && e.starts <= today && today <= e.ends ? e : null;
+}
+
+/** A publisher's public page, or null when the directory has none for them. */
+export async function readPublisher(get: Get | null, a: Account): Promise<Publisher | null> {
+	if (!get || !isAccount(a.provider, a.account_id)) return null;
+	const p = publisherOf(await get(`/publishers/${a.provider}/${a.account_id}`));
+	return p && sameAccount(p.account, a) ? p : null;
+}
+
+export const findPublisher = (a: Account, get = directory()) => readPublisher(get, a);
