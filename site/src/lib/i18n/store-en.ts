@@ -281,12 +281,19 @@ export interface StudioDict {
 	publishingTab: {
 		connection: string;
 		endpoint: string;
-		noEndpoint: string;
-		role: string;
-		publisher: string;
+		agent: string;
+		keys: string;
+		newKey: string;
+		noKeys: string;
+		token: string;
+		created: string;
+		revoke: string;
+		confirmRevoke: string;
+		keyIssued: string;
+		keyRevoked: string;
 		tools: string;
-		ready: string;
-		later: string;
+		required: string;
+		stdioOnly: string;
 		history: string;
 	};
 }
@@ -646,12 +653,19 @@ export const STORE_EN: StoreDict = {
 		publishingTab: {
 			connection: 'Connection',
 			endpoint: 'MCP endpoint',
-			noEndpoint: 'Not available yet',
-			role: 'Role',
-			publisher: 'Publisher',
+			agent: 'stdio agent',
+			keys: 'Creator keys',
+			newKey: 'New key',
+			noKeys: 'No keys',
+			token: 'Token, shown once',
+			created: 'Created',
+			revoke: 'Revoke',
+			confirmRevoke: 'Revoke key',
+			keyIssued: 'Key created',
+			keyRevoked: 'Key revoked',
 			tools: 'Tools',
-			ready: 'Available',
-			later: 'Not yet',
+			required: 'Required arguments',
+			stdioOnly: 'stdio only',
 			history: 'Recent uploads',
 		},
 	},
