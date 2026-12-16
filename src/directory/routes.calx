@@ -2,8 +2,9 @@
 /// answers every route shares. Nothing here touches the store, the network or the clock.
 ///
 /// The signed documents and blobs are public and cached: `GET /keys.json` and `GET /index.json`
-/// for a minute, `GET /blobs/<sha256>.calcite` for a year, since a blob never changes. `HEAD` of
-/// a blob gives its length from the store's catalog without reading it. Everything under
+/// for a minute, `GET /blobs/<sha256>.calcite` for a year, since a blob never changes, but only
+/// by the client, since the service counts each blob it serves whole as a download. `HEAD` of a
+/// blob gives its length from the store's catalog without reading it, and isn't counted. Everything under
 /// `/api/v1/` is a JSON object, never a bare array, and is never cached. A refused request gets
 /// `{"error": CODE, "message": TEXT}`, with `TEXT` in the language its `Accept-Language` asks
 /// for, of the five Calcite speaks. Past the service's caps on calls to the sign-in provider
@@ -67,8 +68,13 @@
 /// [DELIVERY, ...], "events": [EVENT, ...]}`, as `directory.webhooks` words them.
 ///
 /// `LISTING` is `{"id", "entry", "publisher": ACCOUNT, "order", "published": {VERSION: TIME},
-/// "icon", "gallery": [IMAGE, ...]}`, with the signed entry as the index lists it, and the
-/// plugin ID's approved images, `icon` being an `IMAGE` or null. `IMAGE` is `{"url", "alt",
+/// "icon", "gallery": [IMAGE, ...], "description", "commands": [TEXT, ...], "trailer",
+/// "downloads", "trend"}`, with the signed entry as the index lists it, and the plugin ID's
+/// approved images, `icon` being an `IMAGE` or null. `description`, `commands` and `trailer` are
+/// the release's, from its bundle, unsigned: its description file's Markdown, the commands and
+/// the video page `[directory]` names, `description` and `trailer` null when it has none, and
+/// `description` null in `GET /api/v1/listings` too. `downloads` counts the plugin ID's, of
+/// every release, and `trend` is how fast they're rising, as `trend_score` scores it. `IMAGE` is `{"url", "alt",
 /// "width", "height"}`, its address on the media host. `DETAILS` is `REVIEW` with what an admin
 /// reviews it by: `{..., "size", "route", "ci", "entry", "notes", "publisher": ACCOUNT,
 /// "staged_at", "decided_by", "decided_at", "feedback", "official", "published_at",
@@ -106,6 +112,25 @@
 /// null otherwise, and `uploader`, an `ACCOUNT`, added for admins. A reason is one line of at
 /// most `REASON_MAX` bytes.
 ///
+/// The creator pages keep the signed-in publisher's draft listings and profile in the directory
+/// (CAL-2248). They're theirs alone: nothing public shows them, and a listing still comes only
+/// from an uploaded bundle. Both take up to `LONG_BODY_MAX` bytes.
+///
+/// - `GET /api/v1/projects`: `{"projects": [PROJECT, ...]}`, at most 100, the newest first.
+/// - `PUT /api/v1/projects/<id>`: the draft's fields, as the MCP tools' `create_project` takes
+///   them with `kind`, or as `update_project` does with the `revision` it was read at, and
+///   answers `{"project": PROJECT}`. It's refused with `bad_request` (400) when a field isn't one
+///   a listing takes, `project_exists` (409) when the ID has a draft or the publisher has 100,
+///   `revision_conflict` (409) when the draft changed since that revision, and `not_found` (404)
+///   when there's none to update. Any field but `kind` and `name` sent as null is cleared.
+/// - `DELETE /api/v1/projects/<id>`: `{"removed": true}`, or `not_found` (404). Its uploads stay.
+/// - `GET /api/v1/profile`, and `PUT` with the same: `{"profile": PROFILE}`, empty text before
+///   one is set. A `PUT` is refused with `bad_request` (400) when a member isn't as `profile_in`
+///   takes it.
+///
+/// `PROJECT` is the draft's fields with its `id`, its `revision`, and `updated`, when it last
+/// changed. `PROFILE` is `{"name", "bio", "website", "discord", "x"}`, each text.
+///
 /// `GET /api/v1/ids/<id>/handovers` gives `{"id", "handovers": [{"record", "key_list"}, ...]}`:
 /// each signed hand-over record of the ID by sequence, with the key list that named the key it's
 /// signed with, or null for a record kept without one, which is never trusted. A client checks
@@ -120,6 +145,7 @@ import plugin.directory_handover.{ForcedReason, Owner, forced_reason}
 import plugin.directory_review.{Decision, Review}
 import directory.webhooks.{EventKind}
 import plugin.directory_store.{HandoverRecord, Listed, MediaRow, ReviewDetails, route_name}
+import plugin.directory_listing.{characters, link_problem, long_text, text_problem}
 import plugin.escape.{hidden}
 import plugin.manifest.{id_problem}
 import server.i18n.{Locale, directory_account_busy, directory_busy, directory_daily, directory_hourly, directory_service_busy, directory_storage, directory_too_large}
@@ -167,6 +193,13 @@ pub enum Route {
     Upload
     UploadState(String)
     Uploads
+    /// `GET /api/v1/projects`, `PUT` and `DELETE /api/v1/projects/<id>`; `GET` and `PUT
+    /// /api/v1/profile` (CAL-2248).
+    Projects
+    SaveProject(String)
+    RemoveProject(String)
+    Profile
+    SetProfile
     /// `POST /api/v1/ci/uploads`, with the CI token as a bearer token.
     CiUpload
     /// `POST /api/v1/ids/<id>/handover`, `.../handover/accept`, `PUT .../ci-repositories`.
@@ -221,6 +254,9 @@ impl Route {
             Route.IssueCreatorKey => true,
             Route.RevokeCreatorKey(_) => true,
             Route.Upload => true,
+            Route.SaveProject(_) => true,
+            Route.RemoveProject(_) => true,
+            Route.SetProfile => true,
             Route.Handover(_) => true,
             Route.HandoverAccept(_) => true,
             Route.CiRepositories(_) => true,
@@ -339,6 +375,8 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
             "sign-in" => some((Route.SignIn, "GET")),
             "sign-out" => some((Route.SignOut, "POST")),
             "uploads" => some((if method == "GET" { Route.Uploads } else { Route.Upload }, "GET, POST")),
+            "projects" => some((Route.Projects, "GET")),
+            "profile" => some((if method == "PUT" { Route.SetProfile } else { Route.Profile }, "GET, PUT")),
             _ => none,
         }
     }
@@ -354,6 +392,9 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
     }
     if n == 2 and p0 == "ci" and p1 == "uploads" {
         return some((Route.CiUpload, "POST"))
+    }
+    if n == 2 and p0 == "projects" and id_problem(p1.copy()) == none {
+        return some((if method == "DELETE" { Route.RemoveProject(p1) } else { Route.SaveProject(p1) }, "PUT, DELETE"))
     }
     if p0 == "ids" and n >= 3 and id_problem(p1.copy()) == none {
         if n == 4 and parts[2] == "media" and canonical_digest(parts[3].copy()) {
@@ -566,7 +607,7 @@ pub fn document(bytes: own List<u8>) -> Response {
 
 /// A published blob, which never changes, for caches to keep a year.
 pub fn blob(bytes: own List<u8>) -> Response {
-    return Response.new(200, String("application/octet-stream"), bytes).with_header(String("Cache-Control"), String("public, max-age=31536000, immutable")).with_header(String("X-Content-Type-Options"), String("nosniff"))
+    return Response.new(200, String("application/octet-stream"), bytes).with_header(String("Cache-Control"), String("private, max-age=31536000, immutable")).with_header(String("X-Content-Type-Options"), String("nosniff"))
 }
 
 /// The answer to `HEAD` of a published blob of `size` bytes: its headers, without its bytes.
@@ -668,6 +709,59 @@ pub fn repositories_in(doc: Json) -> List<i64>? {
         out.push(n)
     }
     return some(out)
+}
+
+/// The most characters a profile's name and bio have.
+pub const PROFILE_NAME_MAX: usize = 100
+pub const PROFILE_BIO_MAX: usize = 300
+
+/// The profile a `PUT /api/v1/profile` body gives: each member text, a name and bio as a listing
+/// shows text, empty or an `https` link for the website and Discord invite, and empty or an X
+/// handle of 1 to 15 letters, digits and `_`. A member left out is empty.
+pub fn profile_in(doc: Json) -> Json? {
+    let Json.Object(given) = doc else return none
+    var out = LinkedMap<String, Json>()
+    for key in ["name", "bio", "website", "discord", "x"] {
+        out.insert(String(key), Json.Str(String()))
+    }
+    for (key, value) in given {
+        let text = value.as_str() else return none
+        let empty = text.is_empty()
+        let good = match key {
+            "name" => empty or (characters(text.copy()) <= PROFILE_NAME_MAX and text_problem(text.copy()) == none),
+            "bio" => empty or profile_bio(text.copy()),
+            "website" | "discord" => empty or (text.starts_with("https://") and link_problem(text.copy()) == none),
+            "x" => empty or handle(text.copy()),
+            _ => false,
+        }
+        if not good {
+            return none
+        }
+        out.insert(key.copy(), Json.Str(text))
+    }
+    return some(Json.Object(out))
+}
+
+/// A profile with nothing set, as `GET /api/v1/profile` gives it before one is.
+pub fn empty_profile() -> Json {
+    return profile_in(Json.Object(LinkedMap<String, Json>())) ?? Json.Null
+}
+
+fn profile_bio(text: String) -> bool {
+    if let ok(_) = long_text(text, PROFILE_BIO_MAX) { return true }
+    return false
+}
+
+// Whether `text` is an X handle: at most 15 letters, digits and `_`.
+fn handle(text: String) -> bool {
+    var count: usize = 0
+    for r in text.runes() {
+        if not ((r >= 'a' and r <= 'z') or (r >= 'A' and r <= 'Z') or (r >= '0' and r <= '9') or r == '_') {
+            return false
+        }
+        count += 1
+    }
+    return count <= 15
 }
 
 /// Whom a forced hand-over's body moves the ID to, and why.
@@ -816,8 +910,8 @@ pub fn account_json(o: Owner) -> Json {
 }
 
 /// A release as `LISTING`, with its plugin ID's images under the media host's `media_url`, or
-/// none when it has no media host.
-pub fn listed_json(l: Listed, media_url: String?) -> Json {
+/// none when it has no media host, and its description only when `described`.
+pub fn listed_json(l: Listed, media_url: String?, described: bool) -> Json {
     var published = LinkedMap<String, Json>()
     published.insert(l.release.copy(), Json.Int(l.published))
     var icon = Json.Null
@@ -844,6 +938,13 @@ pub fn listed_json(l: Listed, media_url: String?) -> Json {
     m.insert(String("published"), Json.Object(published))
     m.insert(String("icon"), icon)
     m.insert(String("gallery"), Json.Array(gallery))
+    let page = l.page.copy() ?? Json.Null
+    let description = page.get(String("description")) ?? Json.Null
+    m.insert(String("description"), if described { description } else { Json.Null })
+    m.insert(String("commands"), page.get(String("commands")) ?? Json.Array(List<Json>()))
+    m.insert(String("trailer"), page.get(String("trailer")) ?? Json.Null)
+    m.insert(String("downloads"), Json.Int(l.downloads))
+    m.insert(String("trend"), Json.Int(l.trend))
     return Json.Object(m)
 }
 

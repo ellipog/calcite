@@ -25,6 +25,7 @@ import plugin.wasm_sidecar.{locate}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.codec.{Codec}
 import protocol.play.{ClientboundAddEntity, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundEntityPositionSync, ClientboundLevelChunkWithLight, ClientboundRemoveEntities, ClientboundSectionBlocksUpdate, ClientboundSetEntityData, ClientboundSystemChat, ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPos}
+import protocol.play.{ClientboundInitializeBorder, ClientboundSetCamera}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import protocol.state.{Bound, State}
 import protocol.wire.{DecodeError, Reader, Writer}
@@ -55,6 +56,7 @@ const STONE: u32 = 1
 
 const MIRAGE: str = #"
 import calcite.{AbiError, FEATURE_VIRTUAL, PROTOCOL_STATE_PLAY, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_DIALOG, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VirtualObject}
+import calcite.{REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT, VIRTUAL_KIND_CAMERA, VIRTUAL_KIND_WORLD_BORDER, Vec3, World}
 import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text, to_bytes}
 import std.nbt.{Tag}
@@ -74,6 +76,8 @@ pub struct Mirage {
     retype: Retype
     destroy: Destroy
     clash: Clash
+    view: View
+    fx: Fx
     hud: Hud
 }
 
@@ -113,6 +117,56 @@ fn pos(x: i32, y: i32, z: i32) -> Tag {
     return Tag.List([Tag.Double(f64(x) + 0.5), Tag.Double(f64(y)), Tag.Double(f64(z) + 0.5)])
 }
 
+fn view_for(ctx: RegionCtx, src: Source, what: String) -> String ! AbiError {
+    let p = src.player() else return String("no player")
+    let at = try ctx.player_location(p)
+    var spec = LinkedMap<String, Tag>()
+    let kind = if what == "camera" {
+        spec.insert(String("world"), Tag.String(String("overworld")))
+        spec.insert(String("pos"), Tag.List([Tag.Double(at.x), Tag.Double(at.y + 2.0), Tag.Double(at.z)]))
+        VIRTUAL_KIND_CAMERA
+    } else {
+        spec.insert(String("size"), Tag.Double(48.0))
+        VIRTUAL_KIND_WORLD_BORDER
+    }
+    let handle = try ctx.virtual_create(kind, spec_of(spec))
+    try ctx.virtual_show(handle, p)
+    return "made {handle.raw}"
+}
+
+@command("vview")
+pub fn view(ctx: RegionCtx, src: Source, what: String) -> Text {
+    return match view_for(ctx, src, what) {
+        ok(s) => Text.plain(s),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+fn fx_for(ctx: RegionCtx, src: Source, who: String) -> String ! AbiError {
+    let p = src.player() else return String("no player")
+    let here = try ctx.player_location(p)
+    let at = Vec3 { x: here.x, y: here.y, z: here.z }
+    let spread = Vec3 { x: 0.25, y: 0.25, z: 0.25 }
+    let sound = try ctx.id_resolve(REGISTRY_SOUND_EVENT, String("minecraft:block.note_block.harp"))
+    let particle = try ctx.id_resolve(REGISTRY_PARTICLE_TYPE, String("minecraft:flame"))
+    if who == "world" {
+        let world = World { raw: here.world }
+        try ctx.world_play_sound(world, sound, at, 1.0f32, 1.0f32)
+        try ctx.world_particles(world, particle, at, spread, 2, 0.0f32)
+    } else {
+        try ctx.player_play_sound(p, sound, at, 1.0f32, 1.0f32)
+        try ctx.player_particles(p, particle, at, spread, 2, 0.0f32)
+    }
+    return String("done")
+}
+
+@command("vfx")
+pub fn fx(ctx: RegionCtx, src: Source, who: String) -> Text {
+    return match fx_for(ctx, src, who) {
+        ok(s) => Text.plain(s),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
 // A fake entity of type `kind` at the middle of block `x`, `y`, `z`, in the overworld.
 fn entity_at(kind: String, x: i32, y: i32, z: i32) -> List<u8> {
     var m = LinkedMap<String, Tag>()
@@ -354,9 +408,11 @@ fn host_for(dir: String, wasm: bool, carried: own Carried?) -> PluginHost {
 }
 
 fn started(dir: String, world: String, wasm: bool) -> Rig {
-    let host = host_for(dir.copy(), wasm, none)
+    var host = host_for(dir.copy(), wasm, none)
+    let vanilla = load_vanilla_data()
+    host.bind_registries(vanilla.registries.copy())
     let net = Net.new()!
-    var srv = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir, world), true)
+    var srv = open_server(vanilla, net, RsaKey.generate(1024), join(dir, world), true)
     srv.install_plugins(host)
     let port = srv.listen("127.0.0.1", 0)!
     return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
@@ -768,6 +824,73 @@ fn wasmtime() -> bool {
     }
 }
 
+fn virtual_view(rig: mut Rig, steve: usize, alex: usize) {
+    rig.console(String("worldborder set 120"))
+    rig.tick_n(3)
+    rig.settle()
+    let (a, b) = (mark(rig, steve), mark(rig, alex))
+    _ = made(mut rig, steve, String("mirage:vhud boss View"))
+    _ = made(mut rig, steve, String("mirage:vview camera"))
+    _ = made(mut rig, steve, String("mirage:vview border"))
+    done(mut rig, steve, String("mirage:vfx one"))
+    let expected: List<String> = ["boss_event", "set_camera", "initialize_border", "sound", "level_particles"]
+    let targeted = names_of(ids_since(rig, steve, a))
+    let other = names_of(ids_since(rig, alex, b))
+    for name in expected {
+        check(targeted.contains(name), "target missed {name}: {targeted}")
+        check(not other.contains(name), "untargeted client received {name}: {other}")
+    }
+    var camera = 0
+    var size = 0.0
+    let got = rig.clients[steve].play_bytes.copy()!
+    for i in a..got.len() {
+        let (id, body) = got[i].copy()
+        var reader = Reader.new(body)
+        if id == ClientboundSetCamera.id(State.Play) { camera = ClientboundSetCamera.read(mut reader)!.camera_id }
+        if id == ClientboundInitializeBorder.id(State.Play) { size = ClientboundInitializeBorder.read(mut reader)!.new_size }
+    }
+    check(is_fake_id(camera) and size == 48.0, "the target's camera and border fields are wrong")
+    let (world_a, world_b) = (mark(rig, steve), mark(rig, alex))
+    done(mut rig, steve, String("mirage:vfx world"))
+    for (at, from) in [(steve, world_a), (alex, world_b)] {
+        let names = names_of(ids_since(rig, at, from))
+        check(names.contains("sound") and names.contains("level_particles"), "nearby client {at} missed the world effects")
+    }
+    let (end_a, end_b) = (mark(rig, steve), mark(rig, alex))
+    waited_reload(mut rig)
+    let final_packets = rig.clients[steve].play_bytes.copy()!
+    for i in end_a..final_packets.len() {
+        let (id, body) = final_packets[i].copy()
+        var reader = Reader.new(body)
+        if id == ClientboundSetCamera.id(State.Play) { camera = ClientboundSetCamera.read(mut reader)!.camera_id }
+        if id == ClientboundInitializeBorder.id(State.Play) { size = ClientboundInitializeBorder.read(mut reader)!.new_size }
+    }
+    check(camera > 0 and size == 120.0, "reload didn't restore the target's camera and unchanged world border")
+    check(names_of(ids_since(rig, steve, end_a)).contains("boss_event"), "reload didn't clear the target's HUD")
+    let no_cleanup = names_of(ids_since(rig, alex, end_b))
+    check(not no_cleanup.contains("set_camera") and not no_cleanup.contains("initialize_border"), "reload changed the other client's view")
+    if let path = variable("CALCITE_VIRTUAL_VIEW_CAPTURE") {
+        let names = packet_names(State.Play, Bound.Clientbound)
+        var out = Writer.new()
+        for i in a..final_packets.len() {
+            let (id, body) = final_packets[i].copy()
+            if not expected.contains(names[usize.wrap(id)]) { continue }
+            var wire = Writer.new()
+            wire.varint(id)
+            wire.raw(body)
+            let bytes = wire.into_bytes()
+            out.u8(4)
+            out.i32(i32.wrap(bytes.len()))
+            out.raw(bytes)
+        }
+        write(path, out.into_bytes())!
+    }
+    rig.console(String("worldborder set 59999968"))
+    rig.tick_n(3)
+    rig.settle()
+    println("camera, border and effects isolation ok")
+}
+
 fn exercise(dir: String, runtime: String) {
     let wasm = runtime == "wasm"
     if wasm and not wasmtime() {
@@ -780,6 +903,7 @@ fn exercise(dir: String, runtime: String) {
     check(rig.server.driver.value!.host.plugins[0].runtime == runtime, "mirage isn't on {runtime}")
     let steve = joined(mut rig, "Steve")
     let alex = joined(mut rig, "Alex")
+    virtual_view(mut rig, steve, alex)
     _ = shows(mut rig, steve, alex)
     fakes(mut rig, steve, alex, join(dir.copy(), "world-{runtime}-{workers}"))
     chunks(mut rig, steve, alex)
