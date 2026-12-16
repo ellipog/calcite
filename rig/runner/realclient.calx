@@ -88,7 +88,7 @@ module rig.runner.realclient
 import std.bytes.{hex}
 import std.cli.{cli}
 import std.env.{native_arch, os, variable}
-import std.fs.{append_text, copy_dir_all, exists, glob, is_dir, is_file, make_dir_all, metadata, read, read_text, remove_dir_all, remove_file, write_text}
+import std.fs.{append_text, copy, copy_dir_all, current_dir, exists, glob, is_dir, is_file, make_dir_all, metadata, read, read_text, remove_dir_all, remove_file, temp_dir, write, write_text}
 import std.hash.{sha1}
 import std.http.{Header, get, post}
 import std.io.{flush}
@@ -99,13 +99,15 @@ import std.process.{Child, Command, Stdio, exit}
 import std.sqlite.{Database, Value}
 import std.time.{Instant}
 import std.url.{form_encode}
-import oracle.jdk.{find_java_home, java}
+import std.zip.{Zip}
+import oracle.jdk.{find_java_home, java, javac}
 import rig.runner.chunkwatch.{round_to}
-import rig.runner.servers.{build, offline_uuid}
+import rig.runner.realclient_downloads.{Download, fabric, provision}
+import rig.runner.servers.{build, free_port, offline_uuid}
 import tools.pyfmt.{g}
 import tools.pyjson
 import tools.pyjson.{indented_one_ascii}
-import tools.repo.{die, exe, native, under}
+import tools.repo.{die, exe, find_calx, native, under}
 
 const VERSION: str = "26.4"
 const PORT: i64 = 25600
@@ -467,6 +469,97 @@ fn client_command(spec: Json, java_home: String, game: String, player: Player, p
     return argv
 }
 
+struct ShowcaseClient {
+    classpath: List<String>
+    assets: String
+    index: String
+    api: String
+    probe: String
+}
+
+fn pinned_artifact(art: Json, file: String) -> Download {
+    return Download { url: text_of(art.copy(), "url"), hash: text_of(art, "sha1"), file: file.copy() }
+}
+
+fn checked_command(argv: List<String>) {
+    let out = Command.new(argv[0].copy()).args(argv[1..]).output()!
+    if not out.status.success() { die("realclient: {argv[0]} failed:\n{out.text()}{out.error_text()}") }
+}
+
+fn showcase_client(cache: String, work: String, jdk: String) -> ShowcaseClient {
+    let config = path.join(work.copy(), "download.curl")
+    let hash = "bd4b52d05a8ff49bef228d21b9ea5f60fda1d70a"
+    let version = path.join(cache.copy(), "{VERSION}.json")
+    provision([Download { url: "https://piston-meta.mojang.com/v1/packages/{hash}/{VERSION}.json", hash: String(hash), file: version.copy() }], config.copy())
+    let spec = parse_file(version)
+    let jar = path.join(cache.copy(), "client.jar")
+    let asset_root = path.join(cache.copy(), "assets")
+    let asset = member(spec.copy(), "assetIndex")
+    let index = text_of(asset.copy(), "id")
+    let index_file = path.join(asset_root.copy(), "indexes/{index}.json")
+    var downloads: List<Download> = [
+        pinned_artifact(member(member(spec.copy(), "downloads"), "client"), jar.copy()),
+        pinned_artifact(asset, index_file.copy()),
+    ]
+    var classpath: List<String> = [jar]
+    let launchers = launcher_roots()
+    let libs = member(spec, "libraries")
+    for i in 0..libs.len() {
+        let lib = libs.at(i) ?? Json.Null
+        let art = member(member(lib.copy(), "downloads"), "artifact")
+        if art == Json.Null or not allowed(lib) { continue }
+        let relative = text_of(art.copy(), "path")
+        let file = path.join(cache.copy(), "libraries/{relative}")
+        var d = pinned_artifact(art, file.copy())
+        for launcher in launchers {
+            let local = path.join(launcher.libraries.copy(), relative.copy())
+            if is_file(local.copy()) { d.local = some(local); break }
+        }
+        downloads.push(d)
+        classpath.push(file)
+    }
+    let fabric_files = fabric(path.join(cache.copy(), "fabric"))
+    let api = fabric_files[fabric_files.len() - 1].file.copy()
+    for d in fabric_files {
+        if d.file != api { classpath.push(d.file.copy()) }
+        downloads.push(d.copy())
+    }
+    provision(downloads, config.copy())
+
+    let Json.Object(objects) = member(parse_file(index_file), "objects") else die("realclient: invalid pinned asset index")
+    var resources: List<Download> = []
+    for (_, entry) in objects {
+        let h = text_of(entry.copy(), "hash")
+        let relative = "objects/{h[0..2]}/{h}"
+        var d = Download { url: "https://resources.download.minecraft.net/{h[0..2]}/{h}", file: path.join(asset_root.copy(), relative.copy()), hash: h }
+        for launcher in launchers {
+            let local = path.join(launcher.assets.copy(), relative.copy())
+            if is_file(local.copy()) { d.local = some(local); break }
+        }
+        resources.push(d)
+    }
+    provision(resources, config)
+    let classes = path.join(work.copy(), "classes")
+    make_dir_all(classes.copy())!
+    var compile_cp = classpath.copy()
+    let archive = Zip.open(read(api.copy())!)!
+    for entry in archive.entries() {
+        if entry.name.starts_with("META-INF/jars/") and entry.name.ends_with(".jar") {
+            let file = path.join(work.copy(), path.file_name(entry.name.copy())!)
+            write(file.copy(), archive.read_named(entry.name.copy())!)!
+            compile_cp.push(file)
+        }
+    }
+    let source = under("rig/runner/fabric-showcase")
+    var compile: List<String> = [javac(jdk.copy()), String("--release"), String("25"), String("-proc:none"), String("-cp"), compile_cp.join(":"), String("-d"), classes.copy()]
+    for file in ["Probe.java", "RegistryProbe.java", "ConfigurationMixin.java"] { compile.push(path.join(source.copy(), String(file))) }
+    checked_command(compile)
+    let probe = path.join(work.copy(), "probe.jar")
+    checked_command([path.join(jdk.copy(), "bin/jar"), String("--create"), String("--date=2020-01-01T00:00:00Z"), String("--file"), probe.copy(), String("-C"), classes, String("."),
+        String("-C"), source.copy(), String("fabric.mod.json"), String("-C"), source, String("probe.mixins.json")])
+    return ShowcaseClient { classpath: classpath, assets: asset_root, index: index, api: api, probe: probe }
+}
+
 /// A child whose output goes to a file and is kept, line by line, to wait on.
 struct Proc {
     lines: List<String>
@@ -779,14 +872,14 @@ fn put(file: String, text: String) {
     }
 }
 
-fn prepare(server_dir: String, game: String, online: bool, world: String?, view: i64, settings: List<String>, seed: i64?, op: Player?) {
+fn prepare(server_dir: String, game: String, online: bool, world: String?, view: i64, settings: List<String>, seed: i64?, op: Player?, port: i64 = PORT) {
     remove_tree(server_dir.copy())
     remove_tree(path.join(game.copy(), "screenshots"))
     match make_dir_all(server_dir.copy()) {
         ok => {},
         err(e) => die("realclient: {server_dir}: {e}"),
     }
-    var props = "online-mode={online}\nserver-ip=127.0.0.1\nserver-port={PORT}\ngamemode=creative\nwhite-list=false\nview-distance={view}\nmotd=Calcite and a real client\n"
+    var props = "online-mode={online}\nserver-ip=127.0.0.1\nserver-port={port}\ngamemode=creative\nwhite-list=false\nview-distance={view}\nmotd=Calcite and a real client\n"
     if let n = seed {
         props.push_str("level-seed={n}\n")
     }
@@ -925,8 +1018,82 @@ fn pick(phases: LinkedMap<String, Json>, name: str, keys: List<str>) -> Json {
     return Json.Object(m)
 }
 
+fn showcase(server: String, cache: String) {
+    if os() != "linux" or native_arch() != "x86_64" or variable("DISPLAY") == none {
+        die("--showcase needs Linux x86-64 and a display; use xvfb-run -a for headless runs")
+    }
+    if not is_file(server.copy()) { die("no {server}: build Calcite's release build first") }
+    let jdk = find_java_home(none)
+    let work = temp_dir()!
+    let client = showcase_client(cache.copy(), work.copy(), jdk.copy())
+    let sample = under("plugins/samples/modded_showcase")
+    let sidecar = path.join(work.copy(), "libwasmtime.so")
+    checked_command([find_calx(), under("tools/wasmtime_sidecar.calx"), String("--target"), String("linux-x64"), String("--out"), work.copy(),
+        String("--cache"), path.join(cache, "wasmtime")])
+    let expected = "Incompatible client! Please use 26.4"
+    for runtime in ["native", "wasm"] {
+        let binary = path.join(work.copy(), if runtime == "native" { "modded_showcase.so" } else { "modded_showcase.wasm" })
+        var compile: List<String> = [find_calx(), String("build"), String("--release"), String("--safe-only")]
+        if runtime == "native" { compile.push(String("--plugin")) }
+        else { compile.extend([String("--target"), String("wasm32")]) }
+        compile.extend([path.join(sample.copy(), "modded_showcase.calx"), String("-o"), binary.copy()])
+        checked_command(compile)
+        for answer in ["1", "2", "missing"] {
+            let case_dir = path.join(work.copy(), "{runtime}-{answer}")
+            let server_dir = path.join(case_dir.copy(), "server")
+            let game = path.join(case_dir.copy(), "game")
+            let port = free_port()
+            prepare(server_dir.copy(), game.copy(), false, none, 3, [String("trusted-plugins=modded_showcase")], some(1), none, port)
+            let mods = path.join(game.copy(), "mods")
+            make_dir_all(mods.copy())!
+            copy(client.api.copy(), path.join(mods.copy(), "fabric-api.jar"))!
+            if answer != "missing" { copy(client.probe.copy(), path.join(mods, "probe.jar"))! }
+            let plugins = path.join(server_dir.copy(), "plugins")
+            make_dir_all(plugins.copy())!
+            copy(path.join(sample.copy(), "modded_showcase.toml"), path.join(plugins.copy(), "modded_showcase.toml"))!
+            copy(binary.copy(), path.join(plugins, path.file_name(binary.copy())!))!
+            var run = Run {
+                server: start([String("env"), "CALCITE_WASMTIME={sidecar}", server.copy()], server_dir, path.join(case_dir.copy(), "server.log")),
+                client: [], relay: none, keys_exe: none, began: unsafe { Instant.now() },
+            }
+            if run.server_wait_for("Done (", 60.0) == none {
+                run.stop()
+                die("realclient: {runtime}/{answer}: server did not start; logs: {case_dir}")
+            }
+            let player = offline_player()
+            let argv: List<String> = [String("env"), String("LIBGL_ALWAYS_SOFTWARE=1"), java(jdk.copy()), String("-Xmx2G"), String("--enable-native-access=ALL-UNNAMED"),
+                String("--add-exports"), String("java.base/jdk.internal.misc=ALL-UNNAMED"), "-Dprobe.version={answer}",
+                String("-cp"), client.classpath.join(":"), String("net.fabricmc.loader.impl.launch.knot.KnotClient"),
+                String("--offlineDeveloperMode"), String("--graphicsBackend"), String("opengl"), String("--username"), player.name.copy(),
+                String("--uuid"), player.uuid.copy(), String("--accessToken"), player.token.copy(), String("--version"), String(VERSION),
+                String("--gameDir"), game.copy(), String("--assetsDir"), client.assets.copy(), String("--assetIndex"), client.index.copy(),
+                String("--width"), String("854"), String("--height"), String("480"), String("--quickPlayPath"), String("quickplay.json"),
+                String("--quickPlayMultiplayer"), "127.0.0.1:{port}"]
+            let began = unsafe { Instant.now() }
+            run.client.push(start(argv, game, path.join(case_dir.copy(), "client.log")))
+            let marker = if answer == "1" { String("PROBE Play damage=") } else if answer == "2" { String("PROBE Configuration refusal=") } else { String("Client disconnected with reason: ") }
+            let line = run.client_wait_for(marker.copy(), 90.0)
+            let elapsed = unsafe { Instant.now() }.secs_since(began)
+            run.stop()
+            let seen = line ?? String()
+            let matched = if answer == "1" { not seen.is_empty() } else { seen.ends_with("{marker}{expected}") }
+            // Only Configuration logs a lost connection with the player's name and UUID.
+            let phase_ok = answer != "missing" or run.server.find("{player.name} ({offline_uuid(player.name.copy())}) lost connection: {expected}") != none
+            if not matched or not phase_ok or (answer != "missing" and (run.client_find("PROBE Configuration damage=") == none or run.client_find("PROBE challenge=1 answer={answer}") == none)) {
+                die("realclient: {runtime}/{answer}: unexpected result {seen}; logs: {case_dir}")
+            }
+            say("realclient: {runtime}/{answer}: {seen} ({g(elapsed)} s)")
+        }
+    }
+    say("realclient: showcase passed; logs: {work}")
+}
+
 @cli(name: "realclient")
 struct Args {
+    /// Run the offline Fabric showcase on Linux, with native and WASM plugins.
+    showcase: bool
+    /// Download cache for --showcase.
+    cache: String?
     /// Play as the Modrinth App's account NAME, in online mode.
     online: String?
     /// The server's release build.
@@ -963,6 +1130,14 @@ struct Args {
 
 pub fn main() {
     let args = Args.parse()
+    if args.showcase {
+        if args.online != none { die("--showcase only runs offline") }
+        let server = args.server.copy() ?? under("build/server/calcite{exe()}")
+        let cache = args.cache.copy() ?? path.join(home(), ".cache/calcite/realclient")
+        let here = current_dir()!
+        showcase(path.join(here.copy(), server), path.join(here, cache))
+        return
+    }
     let windows = os() == "windows"
     var keys_exe: String? = none
     if os() == "linux" and variable(String("HYPRLAND_INSTANCE_SIGNATURE")) != none {
