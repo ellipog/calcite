@@ -1,17 +1,17 @@
 ---
-title: Inventories and items
-description: The calcite_v1 functions in the inventory group.
+title: 物品栏和物品
+description: calcite_v1 物品栏组中的函数。
 ---
 
-# Inventories and items
+# 物品栏和物品
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-Inventories by handle, virtual containers, and item stacks as NBT.
+通过句柄访问物品栏、虚拟容器和 NBT 格式的物品堆。
 
 ## inventory_size
 
-How many slots an inventory has.
+获取物品栏的槽位数。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,13 +23,13 @@ int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `inventory` | [`handle:inventory`](README.md#handles) | The inventory. |
+| `inventory` | [`handle:inventory`](README.md#handles) | 物品栏。 |
 
-返回数量。 How many slots it has.
+返回数量。 槽位数。
 
 ## inventory_get
 
-The item stack in a slot.
+槽位中的物品堆。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -41,14 +41,14 @@ int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `inventory` | [`handle:inventory`](README.md#handles) | The inventory. |
-| `slot` | `u32` | The slot. |
+| `inventory` | [`handle:inventory`](README.md#handles) | 物品栏。 |
+| `slot` | `u32` | 槽位。 |
 
-结果： `bytes`. The item stack as NBT, empty for an empty slot.
+结果： `bytes`. NBT 格式的物品堆，空槽位返回空值。
 
 ## inventory_set
 
-Puts an item stack in a slot.
+将物品堆放入槽位。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -60,15 +60,15 @@ int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `inventory` | [`handle:inventory`](README.md#handles) | The inventory. |
-| `slot` | `u32` | The slot. |
-| `item` | `bytes` | The item stack as NBT, or empty to clear the slot. |
+| `inventory` | [`handle:inventory`](README.md#handles) | 物品栏。 |
+| `slot` | `u32` | 槽位。 |
+| `item` | `bytes` | NBT 格式的物品堆；传空值则清空槽位。 |
 
 成功时返回 0。
 
 ## inventory_open_virtual
 
-Opens a container screen backed by no block, whose clicks come to the plugin as `inventory_click` events.
+打开不关联任何方块的容器界面。点击以 `inventory_click` 事件发送给插件。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -80,15 +80,15 @@ int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
-| `menu` | [`handle:registry_entry`](README.md#handles) | The menu type. |
-| `title` | `bytes` | The title, as an NBT text component. |
+| `player` | [`handle:player`](README.md#handles) | 位于本区域的玩家。 |
+| `menu` | [`handle:registry_entry`](README.md#handles) | 菜单类型。 |
+| `title` | `bytes` | 采用 NBT 文本组件的标题。 |
 
-结果： [`handle:inventory`](README.md#handles). The container's inventory.
+结果： [`handle:inventory`](README.md#handles). 容器的物品栏。
 
 ## item_make
 
-Builds an item stack, checking its data components against their codecs.
+构建物品堆，并使用相应编解码器验证其数据组件。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -100,15 +100,15 @@ int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const u
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `item` | [`handle:registry_entry`](README.md#handles) | The item. |
-| `count` | `i32` | The stack size. |
-| `components` | `bytes` | An NBT compound of data component patches, or empty. |
+| `item` | [`handle:registry_entry`](README.md#handles) | 物品。 |
+| `count` | `i32` | 堆叠数量。 |
+| `components` | `bytes` | 包含数据组件改动的 NBT 复合标签，也可以为空。 |
 
-结果： `bytes`. The item stack as NBT.
+结果： `bytes`. NBT 格式的物品堆。
 
 ## item_component
 
-One data component of an item stack, with the item's default if the stack doesn't patch it.
+获取物品堆的一个数据组件。如果物品堆未覆盖该组件，则使用物品默认值。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -120,7 +120,7 @@ int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `stack` | `bytes` | The item stack as NBT. |
-| `component` | [`handle:registry_entry`](README.md#handles) | The data component type. |
+| `stack` | `bytes` | NBT 格式的物品堆。 |
+| `component` | [`handle:registry_entry`](README.md#handles) | 数据组件类型。 |
 
-结果： `bytes`. The component's value as NBT, empty if the stack has none.
+结果： `bytes`. NBT 格式的组件值；物品堆没有该组件时返回空值。
