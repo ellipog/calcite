@@ -21,7 +21,7 @@ import {
 	moved,
 	orderGallery,
 	removeMedia,
-	setFocus,
+	saveCrop,
 	uploadMedia,
 	type MediaItem,
 	type MediaKind,
@@ -122,20 +122,26 @@ function BannerCrop({ id, m, onDone }: { id: string; m: MediaItem; onDone: () =>
 	const s = d.studio;
 	const { token, run } = useStudio();
 	const [focus, setLocal] = useState(m.focus);
-	const saved = useRef(m.focus);
+	const [saved, setSaved] = useState(m.focus);
+	const [failed, setFailed] = useState(false);
 	const axis = cropAxis(m.width, m.height);
 	const src = mediaSrc(m.url);
 	useEffect(() => {
-		if (focus === saved.current) return;
+		if (focus === saved) return;
 		const wait = setTimeout(() => {
-			saved.current = focus;
 			void run(async () => {
-				await setFocus(token, id, m.sha256, focus);
+				try {
+					await saveCrop(token, id, m.sha256, focus, setSaved);
+				} catch (e) {
+					setFailed(true);
+					throw e;
+				}
+				setFailed(false);
 				await onDone();
 			});
 		}, 400);
 		return () => clearTimeout(wait);
-	}, [focus, id, m.sha256, token, run, onDone]);
+	}, [focus, saved, id, m.sha256, token, run, onDone]);
 	function drag(e: PointerEvent<HTMLSpanElement>) {
 		if (!axis || !e.isPrimary || e.button !== 0) return;
 		const frame = e.currentTarget;
@@ -153,7 +159,10 @@ function BannerCrop({ id, m, onDone }: { id: string; m: MediaItem; onDone: () =>
 	}
 	return (
 		<div className="banner-crop">
-			<h2>{s.banner}</h2>
+			<div className="section-head">
+				<h2>{s.banner}</h2>
+				<span role="status">{failed && focus !== saved ? s.unsaved : ''}</span>
+			</div>
 			<span className="banner" data-crop={axis ?? undefined} onPointerDown={drag}>
 				{/* eslint-disable-next-line @next/next/no-img-element */}
 				{src ? <img className="scene" alt="" src={src} draggable={false} style={{ objectPosition: objectPosition(focus) }} /> : <span className="no-picture" />}
