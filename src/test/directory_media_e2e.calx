@@ -7,7 +7,8 @@ module test.directory_media_e2e
 // an admin reviews them; an approved image is public on the media host once the ID has a
 // published release, with HEAD, ranges and ETags, and the listing names it. Refused: an image
 // for an ID the uploader doesn't own, one that isn't an image, one too large, and a gallery image
-// with no alt text. A takedown removes the image everywhere and blocks it. A service without a
+// with no alt text. A takedown removes the image everywhere and blocks it. A trailer (CAL-2108) goes
+// the same way as WebM, with its metadata voided. A service without a
 // media host has no image routes.
 
 import directory.settings.{MediaSettings}
@@ -22,6 +23,7 @@ import test.support.directory_uploads.{upload}
 import test.support.directory_web.{ADMIN, DISK_BLOBS, h, header, json_of, refused, send, service_settings, signed_in, started, write_headers}
 import test.support.fake_dav.{finish, start}
 import test.support.fake_github.{FakeGitHub}
+import test.support.webm_files.{trailer}
 
 const PUBLISHER: str = "8999999999990001"
 const OTHER: str = "88"
@@ -197,6 +199,33 @@ fn served(dir: String, tables: String, media_dir: String) {
     let gallery = items(listing(port).get(String("gallery")))
     check(gallery.len() == 1 and str_at(gallery[0].copy(), "/url") == "{MEDIA}media/{photo_sha}.jpg" and str_at(gallery[0].copy(), "/alt") == "The world map", "the gallery: {gallery.len()}")
     check(at_media("GET", mport, "{MEDIA}media/{photo_sha}.jpg", []).status == 200, "the photo public")
+
+    // A trailer: WebM only, kept with its metadata voided, previewed, then public once approved
+    // with ranges for seeking, and gone everywhere once taken down.
+    refused(post_image(port, mine.copy(), "kind=trailer", png(320, 180, 9)), 400, "bad_video", "an image as the trailer")
+    refused(post_image(port, mine.copy(), "kind=trailer", trailer(1921, 1080, 9)), 400, "bad_video", "a trailer too wide")
+    let clip_in = trailer(640, 360, 9)
+    let clip = media_in(post_image(port, mine.copy(), "kind=trailer", clip_in.copy()), 202, "the trailer")
+    let clip_sha = str_at(clip.copy(), "/sha256")
+    check(str_at(clip.copy(), "/kind") == "trailer" and str_at(clip.copy(), "/type") == "webm" and clip_sha != digest(clip_in.copy()), "pending, voided: {clip}")
+    let clip_preview = str_at(clip.copy(), "/url")
+    check(clip_preview.starts_with("{MEDIA}preview/") and clip_preview.ends_with("/{clip_sha}.webm"), "a preview address: {clip_preview}")
+    let previewed = at_media("GET", mport, clip_preview.copy(), [])
+    check(previewed.status == 200 and digest(previewed.body.copy()) == clip_sha and not text_of(previewed.copy()).contains("Secret"), "previewed: HTTP {previewed.status}")
+    image_headers(previewed, "video/webm", clip_sha.copy(), "private, no-store", "the trailer's preview")
+    let clip_url = "{MEDIA}media/{clip_sha}.webm"
+    check(at_media("GET", mport, clip_url.copy(), []).status == 404 and listing(port).get(String("video")) == some(Json.Null), "not public while pending")
+    changed(port, admin.copy(), "POST", "/api/v1/admin/media/{clip_sha}", String(#"{"id":"sample","decision":"approve"}"#), "the trailer approved")
+    check(str_at(listing(port), "/video/url") == clip_url, "the listing's video")
+    let whole = at_media("GET", mport, clip_url.copy(), [])
+    check(whole.status == 200 and digest(whole.body.copy()) == clip_sha, "public: HTTP {whole.status}")
+    image_headers(whole.copy(), "video/webm", clip_sha.copy(), "public, max-age=31536000, immutable", "the public trailer")
+    let tail = at_media("GET", mport, clip_url.copy(), [h("Range", "bytes=20-")])
+    check(tail.status == 206 and tail.body == whole.body[20..].copy(), "a range to seek: HTTP {tail.status}")
+    changed(port, admin.copy(), "POST", "/api/v1/admin/media/{clip_sha}/takedown", String(#"{"reason":"not theirs to post"}"#), "the trailer taken down")
+    check(at_media("GET", mport, clip_url.copy(), []).status == 404 and not exists("{media_dir}/{clip_sha}.webm"), "the trailer gone")
+    check(listing(port).get(String("video")) == some(Json.Null), "the listing has no video")
+    refused(post_image(port, mine.copy(), "kind=trailer", clip_in.copy()), 403, "blocked", "the trailer uploaded again")
 
     // Its owner orders the gallery and removes from it.
     refused(send("PUT", port, String("/api/v1/ids/sample/media"), mine.copy(), String(#"{"gallery":["x"]}"#).to_bytes()), 400, "bad_request", "an order of no image")

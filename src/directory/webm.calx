@@ -1,0 +1,478 @@
+/// Listing trailers as the directory takes them (CAL-2108): WebM files, read as EBML before
+/// anything is stored.
+///
+/// A file is taken when its EBML header names the DocType `webm`, one Segment follows it and
+/// ends the file, and the Segment holds only the elements a WebM player needs. Its tracks must be
+/// one video track (VP8, VP9 or AV1) and at most one audio track (Opus or Vorbis), its frame must
+/// fit the limits, and it must play no longer than they allow, by its Info's duration and by the
+/// time of its last block. Attachments, ContentEncodings (encryption or compression), elements
+/// of unknown size, an element that runs past its parent and anything after the Segment are
+/// refused.
+///
+/// Calx has no video codecs, so the frames aren't decoded or encoded again as images are. What
+/// can carry text is overwritten in place with Void elements of the same length instead, so
+/// SeekHead and Cues still point where they did: Tags, Chapters, every Info element but the
+/// timestamp scale and duration, and each track's name and anything else a track has that a
+/// player doesn't need. CRC-32 elements go the same way, since they'd no longer match.
+module directory.webm
+
+/// A trailer the directory took: its bytes with metadata voided, its video track's frame, and
+/// how long it plays, in milliseconds.
+pub struct Webm {
+    pub bytes: List<u8>
+    pub width: usize
+    pub height: usize
+    pub millis: u64
+}
+
+/// The most a trailer may be: its frame's long and short sides, and how long it plays.
+pub struct WebmLimits {
+    pub long: usize
+    pub short: usize
+    pub millis: u64
+}
+
+/// Why a file isn't taken as a trailer.
+pub enum WebmProblem {
+    /// It isn't an EBML file whose DocType is `webm`.
+    NotWebm
+    /// Its elements can't be read, or hold one the directory doesn't take: why, in English.
+    Unreadable(String)
+    /// Its tracks aren't one VP8, VP9 or AV1 video track and at most one Opus or Vorbis audio one.
+    Tracks
+    /// Its frame is larger than the limits.
+    Frame
+    /// It plays longer than the limits.
+    Length
+}
+
+const EBML: u32 = 0x1A45DFA3
+const DOC_TYPE: u32 = 0x4282
+const SEGMENT: u32 = 0x18538067
+const SEEK_HEAD: u32 = 0x114D9B74
+const INFO: u32 = 0x1549A966
+const TRACKS: u32 = 0x1654AE6B
+const CUES: u32 = 0x1C53BB6B
+const CLUSTER: u32 = 0x1F43B675
+const TAGS: u32 = 0x1254C367
+const CHAPTERS: u32 = 0x1043A770
+const ATTACHMENTS: u32 = 0x1941A469
+const VOID: u32 = 0xEC
+const CRC32: u32 = 0xBF
+const TIMESTAMP_SCALE: u32 = 0x2AD7B1
+const DURATION: u32 = 0x4489
+const TRACK_ENTRY: u32 = 0xAE
+const TRACK_NUMBER: u32 = 0xD7
+const TRACK_TYPE: u32 = 0x83
+const CODEC_ID: u32 = 0x86
+const CONTENT_ENCODINGS: u32 = 0x6D80
+const VIDEO: u32 = 0xE0
+const AUDIO: u32 = 0xE1
+const PIXEL_WIDTH: u32 = 0xB0
+const PIXEL_HEIGHT: u32 = 0xBA
+const TIMESTAMP: u32 = 0xE7
+const SIMPLE_BLOCK: u32 = 0xA3
+const BLOCK_GROUP: u32 = 0xA0
+const BLOCK: u32 = 0xA1
+
+// What a track entry may keep besides its number, type, codec and Video or Audio: flags, timing
+// and the codec's own setup, none of it text a person wrote.
+const TRACK_KEEPS: [u32; 21] = [
+    0x73C5, 0xB9, 0x88, 0x55AA, 0x55AB, 0x55AC, 0x55AD, 0x55AE, 0x55AF, 0x9C, 0x23E383, 0x63A2, 0x56AA, 0x56BB, 0x22B59C, 0x22B59D,
+    0x6DE7, 0x6DF8, 0x55EE, 0xAA, 0x23314F,
+]
+// The masters inside SeekHead, Cues and a track's Video and Audio: Seek, CuePoint,
+// CueTrackPositions, CueReference, Colour, MasteringMetadata and Projection.
+const NESTED: [u32; 7] = [0x4DBB, 0xBB, 0xB7, 0xDB, 0x55B0, 0x55D0, 0x7670]
+// What a cluster holds besides its timestamp and blocks: Position and PrevSize.
+const CLUSTER_KEEPS: [u32; 2] = [0xA7, 0xAB]
+// What a block group holds besides its block: BlockDuration, ReferenceBlock, ReferencePriority
+// and DiscardPadding.
+const GROUP_KEEPS: [u32; 4] = [0x9B, 0xFB, 0xFA, 0x75A2]
+// How deep SeekHead, Cues, Video and Audio nest.
+const DEPTH_MAX: usize = 4
+
+// An element: its ID, where it starts, where its data starts and where it ends.
+struct El {
+    id: u32
+    start: usize
+    data: usize
+    end: usize
+}
+
+// One track: its number and whether it's the video one.
+struct Track {
+    number: u64
+    video: bool
+}
+
+fn bad(why: own String) -> WebmProblem {
+    return WebmProblem.Unreadable(why)
+}
+
+fn named(id: u32) -> String {
+    return "0x{id:X}"
+}
+
+// How many bytes a variable-size integer whose first byte is `b` takes: 1 to 8, or 0 when `b` is 0.
+fn width_of(b: u8) -> usize {
+    var mask: u32 = 0x80
+    var n: usize = 1
+    while n <= 8 {
+        if (u32(b) & mask) != 0 {
+            return n
+        }
+        mask = mask >> 1
+        n += 1
+    }
+    return 0
+}
+
+// The element at `at`, which must end by `limit`.
+fn element(b: List<u8>, at: usize, limit: usize) -> El ! WebmProblem {
+    if at >= limit {
+        fail bad(String("an element is cut short"))
+    }
+    let idw = width_of(b[at])
+    if idw == 0 or idw > 4 or at + idw > limit {
+        fail bad("the element at byte {at} has no valid ID")
+    }
+    var id: u32 = 0
+    for i in 0..idw {
+        id = (id << 8) | u32(b[at + i])
+    }
+    let s = at + idw
+    if s >= limit {
+        fail bad("the element {named(id)} at byte {at} is cut short")
+    }
+    let sw = width_of(b[s])
+    if sw == 0 or s + sw > limit {
+        fail bad("the element {named(id)} at byte {at} has no valid size")
+    }
+    // The size's first byte loses its marker bit; a size of all ones is unknown.
+    var size: u64 = u64(b[s]) & (0xFFu64 >> sw)
+    var unknown = size == (0xFFu64 >> sw)
+    for i in 1..sw {
+        size = (size << 8) | u64(b[s + i])
+        unknown = unknown and b[s + i] == 0xFF
+    }
+    if unknown {
+        fail bad("the element {named(id)} at byte {at} has an unknown size")
+    }
+    let data = s + sw
+    if size > u64(limit - data) {
+        fail bad("the element {named(id)} at byte {at} runs past its parent")
+    }
+    return El { id: id, start: at, data: data, end: data + usize.wrap(size) }
+}
+
+// The elements inside `parent`, in order.
+fn children(b: List<u8>, parent: El) -> List<El> ! WebmProblem {
+    var out = List<El>()
+    var at = parent.data
+    while at < parent.end {
+        let e = try element(b, at, parent.end)
+        at = e.end
+        out.push(e)
+    }
+    return out
+}
+
+// Checks every element inside `parent` reads, going into the masters in `NESTED`.
+fn walk(b: List<u8>, parent: El, depth: usize) ! WebmProblem {
+    if depth > DEPTH_MAX {
+        fail bad("the element {named(parent.id)} nests too deep")
+    }
+    for e in try children(b, parent) {
+        if NESTED.contains(e.id) {
+            try walk(b, e, depth + 1)
+        }
+    }
+}
+
+fn uint(b: List<u8>, e: El) -> u64 ! WebmProblem {
+    if e.end - e.data > 8 {
+        fail bad("the number {named(e.id)} is longer than 8 bytes")
+    }
+    var v: u64 = 0
+    for i in e.data..e.end {
+        v = (v << 8) | u64(b[i])
+    }
+    return v
+}
+
+fn float(b: List<u8>, e: El) -> f64 ! WebmProblem {
+    let n = e.end - e.data
+    if n != 0 and n != 4 and n != 8 {
+        fail bad("the float {named(e.id)} isn't 4 or 8 bytes")
+    }
+    let bits = try uint(b, e)
+    return if n == 4 { f64(f32.from_bits(u32.wrap(bits))) } else if n == 8 { f64.from_bits(bits) } else { 0.0 }
+}
+
+fn is_text(b: List<u8>, e: El, text: str) -> bool {
+    let want = String(text).to_bytes()
+    if e.end - e.data != want.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if b[e.data + i] != want[i] {
+            return false
+        }
+    }
+    return true
+}
+
+// Overwrites `e` in `out` with a Void element of the same length, its data zeros.
+fn void(out: mut List<u8>, e: El) {
+    let total = e.end - e.start
+    let sw = if total - 1 < 8 { total - 1 } else { 8 }
+    let size = u64(total - 1 - sw)
+    out[e.start] = 0xEC
+    for k in 0..sw {
+        out[e.start + 1 + k] = u8.wrap(size >> (8 * (sw - 1 - k)))
+    }
+    out[e.start + 1] = out[e.start + 1] | u8.wrap(0x80u32 >> (sw - 1))
+    for i in e.start + 1 + sw..e.end {
+        out[i] = 0
+    }
+}
+
+/// The trailer in `bytes`, checked against `limits` with its metadata voided, or why it isn't
+/// taken.
+pub fn read_webm(bytes: List<u8>, limits: WebmLimits) -> Webm ! WebmProblem {
+    let n = bytes.len()
+    if n < 4 or bytes[0] != 0x1A or bytes[1] != 0x45 or bytes[2] != 0xDF or bytes[3] != 0xA3 {
+        fail WebmProblem.NotWebm
+    }
+    let head = try element(bytes, 0, n)
+    if head.id != EBML {
+        fail WebmProblem.NotWebm
+    }
+    var webm = false
+    for e in try children(bytes, head) {
+        if e.id == DOC_TYPE {
+            webm = is_text(bytes, e, "webm")
+        }
+    }
+    if not webm {
+        fail WebmProblem.NotWebm
+    }
+    let segment = try element(bytes, head.end, n)
+    if segment.id != SEGMENT {
+        fail bad("the EBML header isn't followed by a Segment")
+    }
+    if segment.end != n {
+        fail bad("the file goes on after its Segment")
+    }
+    var out = bytes.copy()
+    var info: El? = none
+    var tracks: El? = none
+    var clusters = List<El>()
+    for e in try children(bytes, segment) {
+        if e.id == INFO and info == none {
+            info = some(e)
+        } else if e.id == TRACKS and tracks == none {
+            tracks = some(e)
+        } else if e.id == CLUSTER {
+            clusters.push(e)
+        } else if e.id == SEEK_HEAD or e.id == CUES {
+            try walk(bytes, e, 1)
+        } else if e.id == TAGS or e.id == CHAPTERS or e.id == CRC32 {
+            void(mut out, e)
+        } else if e.id == ATTACHMENTS {
+            fail bad(String("the file has attachments"))
+        } else if e.id != VOID {
+            fail bad("the Segment holds the element {named(e.id)}, which a trailer doesn't take")
+        }
+    }
+    let info_el = info else fail bad(String("the file has no Info"))
+    let tracks_el = tracks else fail bad(String("the file has no Tracks"))
+    // Info: the timestamp scale, in nanoseconds, and the duration in its units.
+    var scale: u64 = 1000000
+    var duration: f64? = none
+    for e in try children(bytes, info_el) {
+        if e.id == TIMESTAMP_SCALE {
+            scale = try uint(bytes, e)
+        } else if e.id == DURATION {
+            duration = some(try float(bytes, e))
+        } else if e.id != VOID {
+            void(mut out, e)
+        }
+    }
+    if scale == 0 {
+        fail bad(String("the timestamp scale is 0"))
+    }
+    let max_ns = limits.millis * 1000000
+    if let d = duration {
+        if not (d >= 0.0 and d * f64.nearest(scale) <= f64.nearest(max_ns)) {
+            fail WebmProblem.Length
+        }
+    }
+    let (found, width, height) = try read_tracks(bytes, mut out, tracks_el)
+    let long = if width > height { width } else { height }
+    let short = if width > height { height } else { width }
+    if long > limits.long or short > limits.short {
+        fail WebmProblem.Frame
+    }
+    // The last block's time, in the scale's units.
+    var last: i64 = 0
+    var blocks: usize = 0
+    for c in clusters {
+        var at: i64? = none
+        for e in try children(bytes, c) {
+            if e.id == TIMESTAMP {
+                let t = try uint(bytes, e)
+                if t > u64.wrap(i64.MAX / 2) {
+                    fail WebmProblem.Length
+                }
+                at = some(i64.wrap(t))
+            } else if e.id == SIMPLE_BLOCK or e.id == BLOCK_GROUP {
+                let base = at else fail bad(String("a cluster has a block before its timestamp"))
+                let block = if e.id == SIMPLE_BLOCK { e } else { try grouped(bytes, mut out, e) }
+                let t = base + try block_time(bytes, block, found)
+                if t > last {
+                    last = t
+                }
+                blocks += 1
+            } else if e.id == CRC32 {
+                void(mut out, e)
+            } else if e.id != VOID and not CLUSTER_KEEPS.contains(e.id) {
+                fail bad("a cluster holds the element {named(e.id)}, which a trailer doesn't take")
+            }
+        }
+    }
+    if blocks == 0 {
+        fail bad(String("the file has no frames"))
+    }
+    if u64.wrap(last) > max_ns / scale {
+        fail WebmProblem.Length
+    }
+    var millis = u64.wrap(last) * scale / 1000000
+    if let d = duration {
+        let shown = u64.wrap(i64.round(d * f64.nearest(scale) / 1000000.0))
+        if shown > millis {
+            millis = shown
+        }
+    }
+    return Webm { bytes: out, width: width, height: height, millis: millis }
+}
+
+// The tracks in `tracks`, with what a track shouldn't keep voided in `out`, and the video
+// track's width and height.
+fn read_tracks(b: List<u8>, out: mut List<u8>, tracks: El) -> (List<Track>, usize, usize) ! WebmProblem {
+    var found = List<Track>()
+    var width: usize = 0
+    var height: usize = 0
+    var audio = 0
+    for t in try children(b, tracks) {
+        if t.id == VOID {
+            continue
+        }
+        if t.id == CRC32 {
+            void(mut out, t)
+            continue
+        }
+        if t.id != TRACK_ENTRY {
+            fail bad("Tracks holds the element {named(t.id)}, which a trailer doesn't take")
+        }
+        var number: u64 = 0
+        var kind: u64 = 0
+        var codec: El? = none
+        var frame: El? = none
+        for e in try children(b, t) {
+            if e.id == TRACK_NUMBER {
+                number = try uint(b, e)
+            } else if e.id == TRACK_TYPE {
+                kind = try uint(b, e)
+            } else if e.id == CODEC_ID {
+                codec = some(e)
+            } else if e.id == CONTENT_ENCODINGS {
+                fail bad(String("a track is encrypted or compressed"))
+            } else if e.id == VIDEO {
+                try walk(b, e, 1)
+                frame = some(e)
+            } else if e.id == AUDIO {
+                try walk(b, e, 1)
+            } else if e.id != VOID and not TRACK_KEEPS.contains(e.id) {
+                void(mut out, e)
+            }
+        }
+        let id = codec else fail WebmProblem.Tracks
+        if number == 0 {
+            fail bad(String("a track has no number"))
+        }
+        for f in found {
+            if f.number == number {
+                fail bad("two tracks are number {number}")
+            }
+        }
+        if kind == 1 and (is_text(b, id, "V_VP8") or is_text(b, id, "V_VP9") or is_text(b, id, "V_AV1")) {
+            if width != 0 {
+                fail WebmProblem.Tracks
+            }
+            let v = frame else fail bad(String("the video track has no frame size"))
+            for e in try children(b, v) {
+                if e.id == PIXEL_WIDTH {
+                    width = usize.wrap((try uint(b, e)).min(1u64 << 32))
+                } else if e.id == PIXEL_HEIGHT {
+                    height = usize.wrap((try uint(b, e)).min(1u64 << 32))
+                }
+            }
+            if width == 0 or height == 0 {
+                fail bad(String("the video track has no frame size"))
+            }
+            found.push(Track { number: number, video: true })
+        } else if kind == 2 and (is_text(b, id, "A_OPUS") or is_text(b, id, "A_VORBIS")) {
+            audio += 1
+            if audio > 1 {
+                fail WebmProblem.Tracks
+            }
+            found.push(Track { number: number, video: false })
+        } else {
+            fail WebmProblem.Tracks
+        }
+    }
+    if width == 0 {
+        fail WebmProblem.Tracks
+    }
+    return (found, width, height)
+}
+
+// The block in the block group `g`, checking what else it holds.
+fn grouped(b: List<u8>, out: mut List<u8>, g: El) -> El ! WebmProblem {
+    var block: El? = none
+    for e in try children(b, g) {
+        if e.id == BLOCK and block == none {
+            block = some(e)
+        } else if e.id == CRC32 {
+            void(mut out, e)
+        } else if e.id != VOID and not GROUP_KEEPS.contains(e.id) {
+            fail bad("a block group holds the element {named(e.id)}, which a trailer doesn't take")
+        }
+    }
+    let found = block else fail bad(String("a block group has no block"))
+    return found
+}
+
+// The time of the block `e` from its cluster's, in the scale's units, once its track is one of
+// `tracks`.
+fn block_time(b: List<u8>, e: El, tracks: List<Track>) -> i64 ! WebmProblem {
+    let w = if e.data < e.end { width_of(b[e.data]) } else { 0 }
+    if w == 0 or e.data + w + 3 > e.end {
+        fail bad("the block at byte {e.start} is cut short")
+    }
+    var number = u64(b[e.data]) & (0xFFu64 >> w)
+    for i in 1..w {
+        number = (number << 8) | u64(b[e.data + i])
+    }
+    var known = false
+    for t in tracks {
+        known = known or t.number == number
+    }
+    if not known {
+        fail bad("the block at byte {e.start} is for track {number}, which Tracks doesn't have")
+    }
+    let at = e.data + w
+    return i64(i16.wrap((u32(b[at]) << 8) | u32(b[at + 1])))
+}

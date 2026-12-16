@@ -6,6 +6,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { KeyRow, Publishing } from '@/components/store/studio/publishing';
 import { ReleaseRow } from '@/components/store/studio/project';
+import { TrailerButton } from '@/components/store/player';
 import { StudioContext } from '@/components/store/studio/shell';
 import { STORE_EN, type StoreDict } from '@/lib/i18n/store-en';
 import { STORE_ES } from '@/lib/i18n/store-es';
@@ -52,7 +53,11 @@ import {
 	type Draft,
 	type MediaItem,
 	type Upload,
+	TRAILER_MB,
+	trailerOf,
+	trailerProblem,
 } from './studio';
+import { clock, nextRate, RATES, seekStep } from './player';
 import { studioPath } from './config';
 import { CATEGORIES } from './listing';
 
@@ -176,6 +181,48 @@ test('the gallery is in order without refusals, and the icon in review shows fir
 	assert.deepEqual(moved(g, 0, 1), ['1', '2']);
 	assert.deepEqual(moved(g, 0, -1), ['2', '1']);
 	assert.deepEqual(moved(g, 1, 1), ['2', '1']);
+});
+
+test('the trailer in review plays first, and a file the directory would refuse is caught first', () => {
+	const list = [media({ sha256: 't1', kind: 'trailer', type: 'webm', state: 'approved' }), media({ sha256: 't2', kind: 'trailer', type: 'webm', state: 'pending' })];
+	assert.equal(trailerOf(list)?.sha256, 't2');
+	assert.equal(trailerOf(list.slice(0, 1))?.sha256, 't1');
+	assert.equal(trailerOf([media({ sha256: 'i', kind: 'icon' })]), null);
+	assert.equal(galleryOf(list).length, 0);
+
+	const file = (type: string, name = 'clip.webm', size = 1024) => ({ type, name, size });
+	assert.equal(trailerProblem(file('video/webm')), null);
+	assert.equal(trailerProblem(file('', 'CLIP.WEBM')), null, 'a WebM the browser has no type for');
+	assert.equal(trailerProblem(file('video/mp4', 'clip.mp4')), 'type');
+	assert.equal(trailerProblem(file('', 'clip.mkv')), 'type');
+	assert.equal(trailerProblem(file('video/webm', 'clip.webm', TRAILER_MB * 1024 * 1024)), null);
+	assert.equal(trailerProblem(file('video/webm', 'clip.webm', TRAILER_MB * 1024 * 1024 + 1)), 'size');
+	const read = (duration: number, width = 1920, height = 1080) => trailerProblem(file('video/webm'), { duration, width, height });
+	assert.equal(read(60), null);
+	assert.equal(read(60.5), 'length');
+	assert.equal(read(Infinity), null, 'a length the browser cannot tell is left to the directory');
+	assert.equal(read(10, 1080, 1920), null, 'portrait');
+	assert.equal(read(10, 1921, 1080), 'frame');
+	assert.equal(read(10, 1440, 1440), 'frame');
+});
+
+test('the player counts time in minutes and steps through its speeds', () => {
+	assert.equal(clock(0), '0:00');
+	assert.equal(clock(9.9), '0:09');
+	assert.equal(clock(75), '1:15');
+	assert.equal(clock(NaN), '0:00');
+	assert.equal(clock(-3), '0:00');
+	assert.deepEqual(
+		RATES.map((r) => nextRate(r)),
+		[0.75, 1, 1.25, 1.5, 2, 0.5],
+	);
+	assert.equal(nextRate(3), 0.5, 'an unknown speed starts over');
+	assert.equal(seekStep(60), 5);
+	assert.equal(seekStep(20), 2);
+	const closed = renderToStaticMarkup(createElement(TrailerButton, { name: 'Pillow Ferry', src: 'https://media.example.invalid/t.webm', label: STORE_EN.page.play }));
+	assert.match(closed, /<button type="button" class="play">/);
+	assert.ok(closed.includes(STORE_EN.page.play));
+	assert.ok(!closed.includes('<video'), 'the video loads only once opened');
 });
 
 test('projects group uploads by ID and take their state from them', () => {

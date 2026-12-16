@@ -42,6 +42,7 @@ export interface StoreDict {
 	page: {
 		downloads: string;
 		trailer: string;
+		play: string;
 		source: string;
 		homepage: string;
 		issues: string;
@@ -88,6 +89,24 @@ export interface StoreDict {
 	capabilities: Record<Capability, string>;
 	targets: Record<Target, string>;
 	gallery: { label: string; enlarge: string; shot: string; previous: string; next: string; prev: string; nextShort: string; close: string };
+	player: {
+		label: string;
+		play: string;
+		pause: string;
+		replay: string;
+		mute: string;
+		unmute: string;
+		seek: string;
+		volume: string;
+		speed: string;
+		fullscreen: string;
+		exitFullscreen: string;
+		close: string;
+		buffering: string;
+		unavailable: string;
+		resume: string;
+		fullscreenUnavailable: string;
+	};
 	units: { b: string; kb: string; mb: string };
 	admin: AdminDict;
 	studio: StudioDict;
@@ -264,6 +283,10 @@ export interface StudioDict {
 	mediaRemoved: string;
 	moveUp: string;
 	moveDown: string;
+	trailer: string;
+	trailerFile: string;
+	replace: string;
+	trailerProblems: Record<'type' | 'size' | 'length' | 'frame', string>;
 	fields: Record<DraftField | 'kind', string>;
 	problems: { required: string; format: string; long: string; taken: string; tags: string; commands: string };
 	chooseCategory: string;
@@ -373,6 +396,7 @@ export const STORE_EN: StoreDict = {
 		source: 'Source',
 		downloads: '{n} downloads',
 		trailer: 'Video',
+		play: 'Play video',
 		homepage: 'Homepage',
 		issues: 'Issues',
 		compatibility: 'Compatibility',
@@ -458,6 +482,24 @@ export const STORE_EN: StoreDict = {
 		prev: 'Previous',
 		nextShort: 'Next',
 		close: 'Close',
+	},
+	player: {
+		label: '{name} video',
+		play: 'Play',
+		pause: 'Pause',
+		replay: 'Replay',
+		mute: 'Mute',
+		unmute: 'Unmute',
+		seek: 'Seek',
+		volume: 'Volume',
+		speed: 'Playback speed',
+		fullscreen: 'Fullscreen',
+		exitFullscreen: 'Exit fullscreen',
+		close: 'Close video',
+		buffering: 'Buffering',
+		unavailable: 'Video unavailable',
+		resume: 'Press play to resume',
+		fullscreenUnavailable: 'Fullscreen unavailable',
 	},
 	units: { b: '{n} B', kb: '{n} KB', mb: '{n} MB' },
 	admin: {
@@ -645,6 +687,15 @@ export const STORE_EN: StoreDict = {
 		mediaRemoved: 'Removed',
 		moveUp: 'Move image {n} up',
 		moveDown: 'Move image {n} down',
+		trailer: 'Video',
+		trailerFile: 'WebM file',
+		replace: 'Replace',
+		trailerProblems: {
+			type: 'The video must be a WebM file',
+			size: 'The video is over {n} MB',
+			length: 'The video is over {n} seconds',
+			frame: 'The video is larger than {w} × {h}',
+		},
 		fields: {
 			kind: 'Type',
 			id: 'Plugin ID',

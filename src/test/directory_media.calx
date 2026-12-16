@@ -5,12 +5,13 @@ module test.directory_media
 // image upload limits are checked. Image files are kept on disk, in the cache and on a fake
 // WebDAV store, each checked by its hash. The catalog keeps each image from staging through
 // review, ordering, removal and takedown, and a catalog in the format before gains the tables.
-// Also covered: the API's and the media host's addresses for images.
+// Trailers (CAL-2108) go the same way through the catalog, and a format 9 catalog takes them once
+// it opens. Also covered: the API's and the media host's addresses for images.
 
 import directory.blob_cache.{CachedBlobs}
 import directory.blobs.{BlobError, DiskBlobs, MediaCopy, MediaType, media_key, media_path}
 import directory.limits.{Limits, Over, Usage}
-import directory.media.{Intake, JPEG_SCANS_MAX, MediaKind, MediaLimits, MediaRefusal, alt_text, header_size, take_image}
+import directory.media.{Intake, JPEG_SCANS_MAX, MediaKind, MediaLimits, MediaRefusal, alt_text, header_size, take_image, take_trailer}
 import directory.media_host.{ImageRequest, ImageRoute, image_headers, image_route, token_shaped}
 import directory.remote_blobs.{Credentials, RemoteBlobs}
 import directory.routes.{Route, media_decision_in, media_page_of, order_in, reason_in, route}
@@ -29,6 +30,7 @@ import std.sqlite.{Database}
 import std.zlib.{crc32_range}
 import test.support.directory_uploads.{NOW, account, admin, key_list, loaded, online, staged, upload}
 import test.support.fake_dav.{finish, start}
+import test.support.webm_files.{trailer}
 
 const MONTH: i64 = 2592000
 const TOKEN: str = "0123456789abcdef0123456789abcdef"
@@ -590,6 +592,139 @@ fn catalog() {
     println("ok catalog")
 }
 
+// A trailer's way through the catalog (CAL-2108): one pending and one approved per ID, previewed
+// by its token as WebM, public only once approved and the ID has a published release, replaced,
+// and taken down with the file it was made from blocked.
+fn trailers() {
+    let dir = temp_dir()!
+    let root = "{dir}/store"
+    let store = DirectoryStore.open(root.copy())!
+    let alice = account("70000001")
+    let first = staged(store, upload("sample", "1.0.0", "media"), alice.copy())
+    check(store.decide(first.copy(), Decision.ManuallyApproved, false, admin(), NOW)!, "sample owned")
+    let lim = MediaLimits {}
+    let sent = trailer(640, 360, 40)
+    let clip = take_trailer(sent.copy(), lim)!
+    let row = accepted(stage(store, MediaKind.Trailer, clip.copy(), "", alice.copy(), 8, String(TOKEN)))
+    check(row.kind == MediaKind.Trailer and row.ty == MediaType.Webm and row.width == 640 and row.height == 360 and row.state == "pending", "staged")
+    let staged_clip = "{root}/staging/media/{clip.sha256}.webm"
+    check(read(staged_clip.copy())! == clip.bytes, "its voided file staged")
+    check(store.preview_media(String(TOKEN), clip.sha256.copy(), MediaType.Webm)! == some(staged_clip.copy()), "previewed as WebM")
+    check(store.preview_media(String(TOKEN), clip.sha256.copy(), MediaType.Png)! == none, "not as an image")
+    check(public_file(store, clip.sha256.copy(), MediaType.Webm) == none, "not public while pending")
+
+    // A second takes the place of the one pending, and the gallery doesn't count it.
+    let clip2 = take_trailer(trailer(1280, 720, 41), lim)!
+    _ = accepted(stage(store, MediaKind.Trailer, clip2.copy(), "", alice.copy(), 1, fresh(clip2)))
+    check(owned_media(store) == ["trailer {clip2.sha256} pending"], "one pending trailer: {owned_media(store)}")
+    check(not exists(staged_clip), "the replaced trailer's file is gone")
+    let g = taken(MediaKind.Gallery, jpeg(640, 360, 42))
+    check(accepted(stage(store, MediaKind.Gallery, g.copy(), "A view", alice.copy(), 1, fresh(g))).position == 0, "the gallery starts empty")
+
+    // Approved: public once a release is published.
+    check(store.decide_media(String("sample"), clip2.sha256.copy(), true, none, admin(), NOW)!, "approved")
+    check(read("{root}/media/{clip2.sha256}.webm")! == clip2.bytes, "its public file")
+    check(public_file(store, clip2.sha256.copy(), MediaType.Webm) == none and shown(store).is_empty(), "nothing before a release is published")
+    let keys = "{dir}/keys"
+    make_dir_all(keys.copy())!
+    let signer = loaded(keys, 7, "online-1", key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + MONTH)]), NOW)
+    check(store.publish(first.sha256.copy(), signer, NOW)!, "published")
+    check(public_file(store, clip2.sha256.copy(), MediaType.Webm) == some("{root}/media/{clip2.sha256}.webm"), "served once published")
+    check(public_file(store, clip2.sha256.copy(), MediaType.Png) == none, "not as another type")
+    check(shown(store) == ["trailer {clip2.sha256}"], "the listing shows it: {shown(store)}")
+
+    // A new approved one takes the old one's place, whose file goes.
+    let clip3 = take_trailer(trailer(640, 360, 43), lim)!
+    _ = accepted(stage(store, MediaKind.Trailer, clip3.copy(), "", alice.copy(), 8, fresh(clip3)))
+    check(shown(store) == ["trailer {clip2.sha256}"], "the old one stays while the new one waits")
+    check(store.decide_media(String("sample"), clip3.sha256.copy(), true, none, admin(), NOW)!, "the new one approved")
+    check(shown(store) == ["trailer {clip3.sha256}"], "the new one shown: {shown(store)}")
+    check(not exists("{root}/media/{clip2.sha256}.webm") and public_file(store, clip2.sha256.copy(), MediaType.Webm) == none, "the old one's file goes")
+
+    // Taken down: gone, and blocked as sent as well as kept.
+    check(store.takedown_media(clip3.sha256.copy(), String("not theirs to post"), admin(), NOW)!, "taken down")
+    check(shown(store).is_empty() and not exists("{root}/media/{clip3.sha256}.webm"), "gone: {shown(store)}")
+    check(outcome(stage(store, MediaKind.Trailer, clip3.copy(), "", alice.copy(), 8, String(OTHER_TOKEN))) == "blocked", "its bytes blocked")
+    let sent3 = trailer(640, 360, 43)
+    let renamed = take_trailer(sent3, lim)!
+    check(outcome(stage(store, MediaKind.Trailer, renamed, "", alice.copy(), 8, String(OTHER_TOKEN))) == "blocked", "the file it was made from blocked")
+
+    // A revoked release serves no trailer.
+    let clip4 = take_trailer(trailer(640, 360, 44), lim)!
+    _ = accepted(stage(store, MediaKind.Trailer, clip4.copy(), "", alice.copy(), 8, fresh(clip4)))
+    check(store.decide_media(String("sample"), clip4.sha256.copy(), true, none, admin(), NOW)!, "another approved")
+    check(public_file(store, clip4.sha256.copy(), MediaType.Webm) != none, "served")
+    check(store.revoke(first.sha256.copy(), admin(), none, NOW)!, "revoked")
+    check(public_file(store, clip4.sha256.copy(), MediaType.Webm) == none and shown(store).is_empty(), "not served once revoked")
+    store.close()!
+    remove_dir_all(dir)!
+    println("ok trailers")
+}
+
+// A format 9 catalog, whose listing_media takes no trailers, keeps its images when it's brought to
+// format 10 and takes trailers after.
+fn from_format_9() {
+    let dir = temp_dir()!
+    let root = "{dir}/store"
+    let store = DirectoryStore.open(root.copy())!
+    let alice = account("70000001")
+    let first = staged(store, upload("sample", "1.0.0", "media"), alice.copy())
+    check(store.decide(first.copy(), Decision.ManuallyApproved, false, admin(), NOW)!, "sample owned")
+    let icon = taken(MediaKind.Icon, png(256, 256, 50))
+    let g = taken(MediaKind.Gallery, jpeg(640, 360, 51))
+    _ = accepted(stage(store, MediaKind.Icon, icon.copy(), "", alice.copy(), 8, fresh(icon)))
+    _ = accepted(stage(store, MediaKind.Gallery, g.copy(), "A view", alice.copy(), 8, fresh(g)))
+    check(store.decide_media(String("sample"), icon.sha256.copy(), true, none, admin(), NOW)!, "icon approved")
+    let before = owned_media(store)
+    store.close()!
+    let db = Database.open("{root}/catalog.sqlite")!
+    db.execute_script(#"
+        CREATE TABLE listing_media_9 (
+            id TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            input_sha256 TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK(kind IN ('icon','gallery')),
+            type TEXT NOT NULL CHECK(type IN ('png','jpg')),
+            width INTEGER NOT NULL CHECK(width > 0),
+            height INTEGER NOT NULL CHECK(height > 0),
+            size INTEGER NOT NULL CHECK(size > 0),
+            alt TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','approved','rejected','taken_down')),
+            token TEXT NOT NULL UNIQUE,
+            provider TEXT NOT NULL,
+            account TEXT NOT NULL,
+            staged_at INTEGER NOT NULL,
+            decided_provider TEXT,
+            decided_account TEXT,
+            decided_at INTEGER,
+            reason TEXT,
+            PRIMARY KEY (id, sha256)
+        );
+        INSERT INTO listing_media_9 SELECT * FROM listing_media;
+        DROP TABLE listing_media;
+        ALTER TABLE listing_media_9 RENAME TO listing_media;
+        CREATE INDEX listing_media_by_sha ON listing_media(sha256);
+        CREATE UNIQUE INDEX one_pending_icon ON listing_media(id) WHERE kind = 'icon' AND state = 'pending';
+        CREATE UNIQUE INDEX one_approved_icon ON listing_media(id) WHERE kind = 'icon' AND state = 'approved';
+        PRAGMA user_version = 9;
+        "#)!
+    db.close()!
+    let reopened = DirectoryStore.open(root.copy())!
+    check(owned_media(reopened) == before, "the images kept: {owned_media(reopened)}")
+    let clip = take_trailer(trailer(640, 360, 52), MediaLimits {})!
+    check(accepted(stage(reopened, MediaKind.Trailer, clip.copy(), "", alice.copy(), 8, fresh(clip))).ty == MediaType.Webm, "a trailer taken after")
+    let other = take_trailer(trailer(640, 360, 53), MediaLimits {})!
+    _ = accepted(stage(reopened, MediaKind.Trailer, other.copy(), "", alice.copy(), 8, fresh(other)))
+    check(owned_media(reopened).len() == 3, "still one pending trailer: {owned_media(reopened)}")
+    reopened.close()!
+    let migrated = Database.open("{root}/catalog.sqlite")!
+    check(migrated.query_one("PRAGMA user_version")!![0].as_int() == some(CATALOG_FORMAT), "current catalog format")
+    migrated.close()!
+    remove_dir_all(dir)!
+    println("ok from_format_9")
+}
+
 fn json_doc(text: String) -> Json {
     return json.parse(text)!
 }
@@ -762,6 +897,8 @@ pub fn main() {
     alt()
     backends()
     catalog()
+    trailers()
+    from_format_9()
     same_input()
     derived_from_taken()
     handover_media()
