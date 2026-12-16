@@ -1,17 +1,17 @@
 ---
-title: Custom registries
-description: The calcite_v1 functions in the registry group.
+title: Registros personalizados
+description: Funções de calcite_v1 do grupo de registros.
 ---
 
-# Custom registries
+# Registros personalizados
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Append-only custom registry entries registered at load, before the world loads.
+Entradas personalizadas de registro que só podem ser acrescentadas, registradas ao carregar o plugin, antes de carregar o mundo.
 
 ## registry_register
 
-Adds an entry to a registry before the world loads. Entries are append-only and saved by namespaced ID, so worlds keep them across plugin updates.
+Adiciona uma entrada a um registro antes de carregar o mundo. As entradas só podem ser acrescentadas e são salvas pelo ID com namespace, assim os mundos as mantêm após atualizações de plugins.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,15 +23,15 @@ int32_t calcite_v1_registry_register(uint64_t ctx, uint32_t registry, const uint
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `registry` | [`enum:Registry`](types.md#registry) | The registry. |
-| `name` | `str` | The entry's ID, in the plugin's namespace. |
-| `definition` | `bytes` | The entry, as an NBT compound in the shape the registry's data pack format or the reference docs give. |
+| `registry` | [`enum:Registry`](types.md#registry) | O registro. |
+| `name` | `str` | O ID da entrada no namespace do plugin. |
+| `definition` | `bytes` | A entrada como composto NBT, na estrutura definida pelo formato de datapack do registro ou pela documentação de referência. |
 
-Resultado: [`handle:registry_entry`](README.md#handles). The entry.
+Resultado: [`handle:registry_entry`](README.md#handles). A entrada.
 
 ## block_states_register
 
-Gives a custom block its properties, which make its contiguous block-state IDs, with each state's shapes, light and sounds.
+Define as propriedades de um bloco personalizado. As combinações recebem IDs consecutivos de estado, com formas, luz e sons para cada estado.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -43,7 +43,7 @@ int32_t calcite_v1_block_states_register(uint64_t ctx, uint64_t block, const uin
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `block` | [`handle:registry_entry`](README.md#handles) | The custom block. |
-| `properties` | `bytes` | An NBT compound of properties and per-state settings. |
+| `block` | [`handle:registry_entry`](README.md#handles) | O bloco personalizado. |
+| `properties` | `bytes` | Um composto NBT com as propriedades e as configurações de cada estado. |
 
-Resultado: `u32`. The block's first state ID. The rest follow in mixed-radix order.
+Resultado: `u32`. O primeiro ID de estado do bloco. Os demais seguem em ordem de base mista.

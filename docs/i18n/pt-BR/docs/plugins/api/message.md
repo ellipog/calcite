@@ -1,17 +1,17 @@
 ---
-title: Messages
-description: The calcite_v1 functions in the message group.
+title: Mensagens
+description: Funções de calcite_v1 do grupo de mensagens.
 ---
 
-# Messages
+# Mensagens
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Messages between a plugin's instances and to other plugins, delivered at the barrier in a fixed order (D16, D50).
+Mensagens entre instâncias do mesmo plugin e para outros plugins, entregues na barreira em ordem fixa (D16, D50).
 
 ## message_send
 
-Sends a message to one of the plugin's own instances, delivered at the barrier.
+Envia uma mensagem a uma instância do mesmo plugin. A entrega ocorre na barreira.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,17 +23,17 @@ int32_t calcite_v1_message_send(uint64_t ctx, uint32_t target, uint64_t key, uin
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `target` | [`enum:MessageTarget`](types.md#messagetarget) | Where it goes. |
-| `key` | `u64` | The target's handle, or 0 for the global instance. |
-| `channel` | `u32` | The channel the receiver's `on_call` gets. |
-| `payload` | `bytes` | The payload, encoded by the plugin. |
-| `flags` | `u32` | Bits: 1 keep it for an offline player until they join, 2 load the target's chunk if it isn't loaded. |
+| `target` | [`enum:MessageTarget`](types.md#messagetarget) | O destino da mensagem. |
+| `key` | `u64` | O identificador do destino, ou 0 para a instância global. |
+| `channel` | `u32` | O canal que o `on_call` do destinatário recebe. |
+| `payload` | `bytes` | A carga útil codificada pelo plugin. |
+| `flags` | `u32` | Bits: 1 guarda a mensagem para um jogador offline até ele entrar; 2 carrega o chunk de destino se ele não estiver carregado. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## message_send_plugin
 
-Sends a message to another plugin's global instance, delivered at the barrier.
+Envia uma mensagem à instância global de outro plugin. A entrega ocorre na barreira.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -45,8 +45,8 @@ int32_t calcite_v1_message_send_plugin(uint64_t ctx, const uint8_t* plugin_ptr, 
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `plugin` | `str` | The receiving plugin's ID. |
-| `channel` | `u32` | The channel. |
-| `payload` | `bytes` | The payload. |
+| `plugin` | `str` | O ID do plugin destinatário. |
+| `channel` | `u32` | O canal. |
+| `payload` | `bytes` | A carga útil. |
 
 Retorna 0 se a operação for bem-sucedida.

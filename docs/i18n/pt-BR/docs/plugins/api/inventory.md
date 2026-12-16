@@ -1,17 +1,17 @@
 ---
-title: Inventories and items
-description: The calcite_v1 functions in the inventory group.
+title: Inventários e itens
+description: Funções de calcite_v1 do grupo de inventários.
 ---
 
-# Inventories and items
+# Inventários e itens
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Inventories by handle, virtual containers, and item stacks as NBT.
+Inventários acessíveis por identificador, contêineres virtuais e pilhas de itens em NBT.
 
 ## inventory_size
 
-How many slots an inventory has.
+Obtém o número de slots de um inventário.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,13 +23,13 @@ int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `inventory` | [`handle:inventory`](README.md#handles) | The inventory. |
+| `inventory` | [`handle:inventory`](README.md#handles) | O inventário. |
 
-Retorna a quantidade. How many slots it has.
+Retorna a quantidade. O número de slots.
 
 ## inventory_get
 
-The item stack in a slot.
+A pilha de itens em um slot.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -41,14 +41,14 @@ int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `inventory` | [`handle:inventory`](README.md#handles) | The inventory. |
-| `slot` | `u32` | The slot. |
+| `inventory` | [`handle:inventory`](README.md#handles) | O inventário. |
+| `slot` | `u32` | O slot. |
 
-Resultado: `bytes`. The item stack as NBT, empty for an empty slot.
+Resultado: `bytes`. A pilha de itens em NBT, vazia se o slot estiver vazio.
 
 ## inventory_set
 
-Puts an item stack in a slot.
+Coloca uma pilha de itens em um slot.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -60,15 +60,15 @@ int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `inventory` | [`handle:inventory`](README.md#handles) | The inventory. |
-| `slot` | `u32` | The slot. |
-| `item` | `bytes` | The item stack as NBT, or empty to clear the slot. |
+| `inventory` | [`handle:inventory`](README.md#handles) | O inventário. |
+| `slot` | `u32` | O slot. |
+| `item` | `bytes` | A pilha de itens em NBT, ou um valor vazio para limpar o slot. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## inventory_open_virtual
 
-Opens a container screen backed by no block, whose clicks come to the plugin as `inventory_click` events.
+Abre a tela de um contêiner sem bloco associado. Os cliques chegam ao plugin como eventos `inventory_click`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -80,15 +80,15 @@ int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
-| `menu` | [`handle:registry_entry`](README.md#handles) | The menu type. |
-| `title` | `bytes` | The title, as an NBT text component. |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `menu` | [`handle:registry_entry`](README.md#handles) | O tipo de menu. |
+| `title` | `bytes` | O título como componente de texto NBT. |
 
-Resultado: [`handle:inventory`](README.md#handles). The container's inventory.
+Resultado: [`handle:inventory`](README.md#handles). O inventário do contêiner.
 
 ## item_make
 
-Builds an item stack, checking its data components against their codecs.
+Monta uma pilha de itens e valida seus componentes de dados com os codecs correspondentes.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -100,15 +100,15 @@ int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const u
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `item` | [`handle:registry_entry`](README.md#handles) | The item. |
-| `count` | `i32` | The stack size. |
-| `components` | `bytes` | An NBT compound of data component patches, or empty. |
+| `item` | [`handle:registry_entry`](README.md#handles) | O item. |
+| `count` | `i32` | A quantidade de itens na pilha. |
+| `components` | `bytes` | Um composto NBT com as alterações dos componentes de dados, ou um valor vazio. |
 
-Resultado: `bytes`. The item stack as NBT.
+Resultado: `bytes`. A pilha de itens em NBT.
 
 ## item_component
 
-One data component of an item stack, with the item's default if the stack doesn't patch it.
+Obtém um componente de dados de uma pilha. Se a pilha não o alterar, usa o valor padrão do item.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -120,7 +120,7 @@ int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `stack` | `bytes` | The item stack as NBT. |
-| `component` | [`handle:registry_entry`](README.md#handles) | The data component type. |
+| `stack` | `bytes` | A pilha de itens em NBT. |
+| `component` | [`handle:registry_entry`](README.md#handles) | O tipo do componente de dados. |
 
-Resultado: `bytes`. The component's value as NBT, empty if the stack has none.
+Resultado: `bytes`. O valor do componente em NBT, vazio se a pilha não o tiver.

@@ -1,17 +1,17 @@
 ---
-title: Services
-description: The calcite_v1 functions in the service group.
+title: 服务
+description: calcite_v1 服务组中的函数。
 ---
 
-# Services
+# 服务
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-Typed services one plugin exports and others call, native or WASM alike.
+由一个插件导出、其他插件调用的有类型服务，原生插件和 WASM 插件均可使用。
 
 ## service_export
 
-Exports a service for other plugins. Calls to it arrive as `service` calls.
+导出服务供其他插件使用。对它的调用以 `service` 调用的形式到达。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,14 +23,14 @@ int32_t calcite_v1_service_export(uint64_t ctx, const uint8_t* name_ptr, size_t 
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `name` | `str` | The service's name. |
-| `version` | `str` | Its semantic version, such as `1.2.0`. |
+| `name` | `str` | 服务名称。 |
+| `version` | `str` | 服务的语义化版本号，例如 `1.2.0`。 |
 
-结果： [`handle:service`](README.md#handles). The service.
+结果： [`handle:service`](README.md#handles). 服务。
 
 ## service_lookup
 
-Finds another plugin's service by a version requirement.
+按版本要求查找另一个插件的服务。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -42,15 +42,15 @@ int32_t calcite_v1_service_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `plugin` | `str` | The exporting plugin's ID. |
-| `name` | `str` | The service's name. |
-| `version` | `str` | A requirement, such as `^1.2`. |
+| `plugin` | `str` | 导出服务的插件 ID。 |
+| `name` | `str` | 服务名称。 |
+| `version` | `str` | 版本要求，例如 `^1.2`。 |
 
-结果： [`handle:service`](README.md#handles). The service.
+结果： [`handle:service`](README.md#handles). 服务。
 
 ## service_call
 
-Calls a function of another plugin's service, in the caller's scope. What the service does stands only if the caller's own call succeeds.
+在调用方的作用域中调用另一个插件服务的函数。只有调用方自身的调用成功，服务执行的操作才会生效。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -62,8 +62,8 @@ int32_t calcite_v1_service_call(uint64_t ctx, uint64_t service, uint32_t functio
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `service` | [`handle:service`](README.md#handles) | The service. |
-| `function` | `u32` | The function's index in the service. |
-| `input` | `bytes` | The arguments, as the service defines them. |
+| `service` | [`handle:service`](README.md#handles) | 服务。 |
+| `function` | `u32` | 函数在服务中的索引。 |
+| `input` | `bytes` | 服务定义的参数。 |
 
-结果： `bytes`. The result, as the service defines it.
+结果： `bytes`. 服务定义的结果。
