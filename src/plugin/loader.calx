@@ -314,7 +314,7 @@ pub enum Notice {
     /// `[mob_ai]` in `plugins/overrides.toml` is invalid or names a plugin without that claim.
     InvalidMobAiOverride
     /// Plugins replaced one type's combat: the type, the plugin chosen and the others (CAL-2186).
-    CombatConflict(String, String, List<String>)
+    CombatConflict(String, u32, String, List<String>)
     /// `[combat]` in `plugins/overrides.toml` is invalid or names a plugin without that claim.
     InvalidCombatOverride
     /// A plugin, by ID, claimed combat for every type with an op that keeps mobs off the entity
@@ -322,7 +322,7 @@ pub enum Notice {
     /// thread.
     CombatEveryMob(String)
     /// Plugins replaced one block's rules: the block, the plugin chosen and the others (CAL-2203).
-    BlockRulesConflict(String, String, List<String>)
+    BlockRulesConflict(String, u32, String, List<String>)
     SpawningConflict(String, String, List<String>)
     FluidRulesConflict(String, String, List<String>)
     /// `[block_rules]` in `plugins/overrides.toml` is invalid or names a plugin without that
@@ -2306,6 +2306,37 @@ fn compound_of(input: List<u8>) -> JavaHashMap<String, Tag> {
     return JavaHashMap<String, Tag>()
 }
 
+@test
+fn provider_conflict_ops() {
+    let target = String("minecraft:stone")
+    let first = 1u32
+    let other = 1u32 << 2
+    var a = Map<String, Claim>()
+    a.insert(target.copy(), Claim { handle: AbiHandle { raw: 1 }, priority: 1, ops: first })
+    var b = Map<String, Claim>()
+    b.insert(target.copy(), Claim { handle: AbiHandle { raw: 2 }, priority: 0, ops: other })
+    var host = PluginHost.empty()
+    let claims: List<Claimant> = [
+        Claimant { index: 0, id: "a", targets: a },
+        Claimant { index: 1, id: "b", targets: b },
+    ]
+    host.combat_policy.claims = claims.copy()
+    host.rules_policy.claims = claims
+    host.resolve_combat(true)
+    host.resolve_block_rules(true)
+    assert(host.take_notices().is_empty(), "disjoint ops conflict")
+
+    let overlapping = Claim { handle: AbiHandle { raw: 2 }, priority: 0, ops: first | other }
+    host.combat_policy.claims[1].targets.insert(target.copy(), overlapping)
+    host.rules_policy.claims[1].targets.insert(target.copy(), overlapping)
+    host.resolve_combat(true)
+    host.resolve_block_rules(true)
+    assert(host.take_notices() == [
+        Notice.CombatConflict(target.copy(), first, "a", ["b"]),
+        Notice.BlockRulesConflict(target, first, "a", ["b"]),
+    ])
+}
+
 /// The plugins, loaded or not, and everything else the host keeps about them.
 @handle
 pub struct PluginHost {
@@ -3153,10 +3184,10 @@ impl PluginHost {
         }
         var claiming = Set<usize>()
         for c in self.combat_policy.claims { claiming.insert(c.index) }
-        let conflicts = self.combat_policy.op_conflicts(self.combat_targets(claiming), COMBAT_RUNS, claiming)
+        let conflicts = self.combat_policy.op_conflicts(self.combat_policy.targets(claiming), COMBAT_RUNS, claiming)
         var current = List<Notice>()
         for c in conflicts {
-            let notice = Notice.CombatConflict(c.target.copy(), c.winner.copy(), c.others.copy())
+            let notice = Notice.CombatConflict(c.target.copy(), c.ops, c.winner.copy(), c.others.copy())
             if not self.combat_conflicts.contains(notice.copy()) { self.notices.push(notice.copy()) }
             current.push(notice)
         }
@@ -3171,21 +3202,6 @@ impl PluginHost {
         return false
     }
 
-    // Each target the `combat` claims of the plugins `enabled` name or `[combat]` pins, `*`
-    // among them, in name order (CAL-2186).
-    fn combat_targets(self, enabled: Set<usize>) -> List<String> {
-        var keys = Set<String>()
-        for c in self.combat_policy.claims {
-            if not enabled.contains(c.index) { continue }
-            for (key, _) in c.targets { keys.insert(key.copy()) }
-        }
-        for key in self.combat_policy.pinned() { keys.insert(key.copy()) }
-        var ordered = List<String>()
-        for key in keys { ordered.push(key.copy()) }
-        ordered.sort()
-        return ordered
-    }
-
     /// Each type enabled plugins' `combat` claims name or `[combat]` pins, `*` among them, in
     /// name order, with each op's chain by its ID (CAL-2186): the claims that run for a subject
     /// of that type, each with its plugin's index, empty for an op none covers or this server
@@ -3196,7 +3212,7 @@ impl PluginHost {
             if self.plugins[i].enabled and self.plugins[i].combat { enabled.insert(i) }
         }
         var out = List<(String, List<List<(usize, AbiHandle)>>)>()
-        for key in self.combat_targets(enabled) {
+        for key in self.combat_policy.targets(enabled) {
             var ops = List<List<(usize, AbiHandle)>>()
             for op in 0u32..COMBAT_OPS {
                 if (COMBAT_RUNS >> op) & 1 == 0 {
@@ -3222,15 +3238,18 @@ impl PluginHost {
     }
 
     fn resolve_block_rules(mut self, valid: bool) {
-        let (conflicts, found) = self.rules_policy.resolve()
+        let (_, found) = self.rules_policy.resolve()
         self.rules_resolved = self.rules_policy.claims.len()
         if (not valid or not found) and not self.rules_policy.warned_invalid {
             self.notices.push(Notice.InvalidBlockRulesOverride)
             self.rules_policy.warned_invalid = true
         }
+        var claiming = Set<usize>()
+        for c in self.rules_policy.claims { claiming.insert(c.index) }
+        let conflicts = self.rules_policy.op_conflicts(self.rules_policy.targets(claiming), RULE_RUNS, claiming)
         var current = List<Notice>()
         for c in conflicts {
-            let notice = Notice.BlockRulesConflict(c.target.copy(), c.winner.copy(), c.others.copy())
+            let notice = Notice.BlockRulesConflict(c.target.copy(), c.ops, c.winner.copy(), c.others.copy())
             if not self.rules_conflicts.contains(notice.copy()) { self.notices.push(notice.copy()) }
             current.push(notice)
         }
