@@ -42,12 +42,12 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | [Blocks and chunks](block.md) | Block states one at a time and in bulk boxes and chunk sections, and block entity NBT. |
 | [Inventories and items](inventory.md) | Inventories by handle, virtual containers, and item stacks as NBT. |
 | [Events](event.md) | Subscribing to events, changing and cancelling the current one, and plugin-defined events. |
-| [Commands](command.md) | Brigadier command trees registered at load, replies to senders, and console commands. |
-| [Permissions](permission.md) | Permission nodes with defaults by op level, and checking them. |
+| [コマンド](command.md) | ロード時の Brigadier コマンドツリー登録、送信者への返信、コンソールコマンドの実行。 |
+| [権限](permission.md) | オペレーターレベルに応じた既定値を持つ権限ノードと、その確認。 |
 | [Persistent and session data](data.md) | Host-owned NBT records per player, entity, chunk, world or the global instance, saved beside the world and in the rescue journal (D36). |
 | [設定](config.md) | プラグインの設定ファイル `config.toml`。 |
-| [Tasks](task.md) | Delayed and repeating tasks that follow their owner across regions. |
-| [Messages](message.md) | Messages between a plugin's instances and to other plugins, delivered at the barrier in a fixed order (D16, D50). |
+| [タスク](task.md) | 所有者に追従してリージョン間を移動する遅延タスクと繰り返しタスク。 |
+| [メッセージ](message.md) | 同じプラグインのインスタンス間や別のプラグインに送るメッセージ。バリアで決まった順序で配信します (D16、D50)。 |
 | [Services](service.md) | Typed services one plugin exports and others call, native or WASM alike. |
 | [Custom registries](registry.md) | Append-only custom registry entries registered at load, before the world loads. |
 | [Providers](provider.md) | Claiming game systems to wrap or replace, and calling the next provider or vanilla's. |

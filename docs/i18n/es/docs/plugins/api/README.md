@@ -42,12 +42,12 @@ La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la 
 | [Blocks and chunks](block.md) | Block states one at a time and in bulk boxes and chunk sections, and block entity NBT. |
 | [Inventories and items](inventory.md) | Inventories by handle, virtual containers, and item stacks as NBT. |
 | [Events](event.md) | Subscribing to events, changing and cancelling the current one, and plugin-defined events. |
-| [Commands](command.md) | Brigadier command trees registered at load, replies to senders, and console commands. |
-| [Permissions](permission.md) | Permission nodes with defaults by op level, and checking them. |
+| [Comandos](command.md) | Árboles de comandos Brigadier registrados al cargar, respuestas a los emisores y comandos de consola. |
+| [Permisos](permission.md) | Nodos de permiso con valores predeterminados según el nivel de operador y comprobación de permisos. |
 | [Persistent and session data](data.md) | Host-owned NBT records per player, entity, chunk, world or the global instance, saved beside the world and in the rescue journal (D36). |
 | [Configuración](config.md) | El archivo `config.toml` del plugin. |
-| [Tasks](task.md) | Delayed and repeating tasks that follow their owner across regions. |
-| [Messages](message.md) | Messages between a plugin's instances and to other plugins, delivered at the barrier in a fixed order (D16, D50). |
+| [Tareas](task.md) | Tareas diferidas y recurrentes que siguen a su propietario entre regiones. |
+| [Mensajes](message.md) | Mensajes entre instancias del mismo plugin y hacia otros plugins, entregados en la barrera en un orden fijo (D16, D50). |
 | [Services](service.md) | Typed services one plugin exports and others call, native or WASM alike. |
 | [Custom registries](registry.md) | Append-only custom registry entries registered at load, before the world loads. |
 | [Providers](provider.md) | Claiming game systems to wrap or replace, and calling the next provider or vanilla's. |

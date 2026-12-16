@@ -42,12 +42,12 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | [Blocks and chunks](block.md) | Block states one at a time and in bulk boxes and chunk sections, and block entity NBT. |
 | [Inventories and items](inventory.md) | Inventories by handle, virtual containers, and item stacks as NBT. |
 | [Events](event.md) | Subscribing to events, changing and cancelling the current one, and plugin-defined events. |
-| [Commands](command.md) | Brigadier command trees registered at load, replies to senders, and console commands. |
-| [Permissions](permission.md) | Permission nodes with defaults by op level, and checking them. |
+| [命令](command.md) | 加载时注册 Brigadier 命令树、回复发送者以及运行控制台命令。 |
+| [权限](permission.md) | 按管理员级别设置权限节点的默认值，以及检查权限。 |
 | [Persistent and session data](data.md) | Host-owned NBT records per player, entity, chunk, world or the global instance, saved beside the world and in the rescue journal (D36). |
 | [配置](config.md) | 插件的 `config.toml` 文件。 |
-| [Tasks](task.md) | Delayed and repeating tasks that follow their owner across regions. |
-| [Messages](message.md) | Messages between a plugin's instances and to other plugins, delivered at the barrier in a fixed order (D16, D50). |
+| [任务](task.md) | 跟随所有者跨区域移动的延迟任务和重复任务。 |
+| [消息](message.md) | 在同一插件的实例之间或向其他插件发送的消息，在屏障处按固定顺序投递（D16、D50）。 |
 | [Services](service.md) | Typed services one plugin exports and others call, native or WASM alike. |
 | [Custom registries](registry.md) | Append-only custom registry entries registered at load, before the world loads. |
 | [Providers](provider.md) | Claiming game systems to wrap or replace, and calling the next provider or vanilla's. |
