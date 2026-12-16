@@ -84,7 +84,7 @@ export async function creatorMetadata({ params }: CreatorParams): Promise<Metada
 	if (!isLocale(locale) || !found) return {};
 	const d = getStoreDict(locale);
 	const { publisher } = found;
-	return meta({ title: displayName(d, publisher.account, publisher), description: snippet(publisher.profile.bio) || d.meta.description, path: creatorPath(publisher.account), locale });
+	return meta({ title: displayName(d, publisher), description: snippet(publisher.profile.bio) || d.meta.description, path: creatorPath(publisher.account), locale });
 }
 
 export async function creatorPage({ params }: CreatorParams) {

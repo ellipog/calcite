@@ -330,9 +330,9 @@ test('a publisher record keeps only what the pages can show safely', () => {
 	assert.deepEqual(bare, { account: RECORD.publisher, profile: { name: '', bio: '' } });
 	for (const account_id of ['0042', '', 'x', '1'.repeat(21)]) assert.equal(publisherOf({ ...RECORD, publisher: { provider: 'github', account_id } }), null, account_id);
 	assert.equal(publisherOf({ ...RECORD, publisher: { provider: 'gitlab', account_id: '4242' } }), null);
-	assert.equal(displayName(STORE_EN, RECORD.publisher, bare), 'GitHub account 4242');
-	assert.equal(displayName(STORE_EN, RECORD.publisher, bare && { ...bare, login: 'some-one' }), 'some-one');
-	assert.equal(displayName(STORE_EN, RECORD.publisher, publisherOf(RECORD)), 'Thimble Tram');
+	assert.equal(displayName(STORE_EN, bare), 'Creator');
+	assert.equal(displayName(STORE_EN, bare && { ...bare, login: 'some-one' }), 'some-one');
+	assert.equal(displayName(STORE_EN, publisherOf(RECORD)), 'Thimble Tram');
 });
 
 test('a publisher page is read by account, and only that account', async () => {

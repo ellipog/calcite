@@ -266,7 +266,7 @@ export function ProjectPage({ project, publisher, description }: { project: Proj
 					<h1 className={project.name.length > 32 ? 'long-name' : undefined}>{project.name}</h1>
 					<div className="byline">
 						<Link className="link" href={href(creatorPath(listing.publisher))}>
-							{displayName(d, listing.publisher, publisher)}
+							{displayName(d, publisher)}
 						</Link>
 						{httpsUrl(directory.source) && <Out href={directory.source}>{d.page.source}</Out>}
 						{httpsUrl(directory.homepage) && <Out href={directory.homepage}>{d.page.homepage}</Out>}
