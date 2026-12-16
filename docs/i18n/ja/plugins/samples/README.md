@@ -1,11 +1,11 @@
 ---
 title: サンプルアドオン
-description: ホーム、チャットフィルター、テレポートリクエストは SDK（API 1.0）でビルドでき、残りの 2 つはドラフトです。
+description: ホーム、チャットフィルター、テレポートリクエスト、ゾンビの心臓、救援物資は SDK（API 1.0）でビルドできます。
 ---
 
 # サンプルアドオン
 
-これら 5 つのプラグインは、言語仕様もホスト API もまだ存在しない段階で、構想段階の Calx 構文を使って最初に書かれました（`P0.1`）。実際に書いてみることで双方に必要な要件を洗い出しています。ホーム、チャットフィルター、テレポートリクエストは SDK（API 1.0）を使い、ネイティブライブラリまたは WebAssembly としてビルドできます。Calcite はテストサーバーで両方をテストします。残りの 2 つはドラフトです。Phase 7 でこれらも移植され、5 つ全体がプラグインホストの受け入れ基準（G7.1）の一部になりますが、この基準はまだ達成されていません。Phase 9 でチュートリアルになります。
+これらの 5 つのプラグインは、構想段階の Calx 構文で最初に書かれました（`P0.1`）。5 つともネイティブライブラリまたは WebAssembly としてビルドでき、Calcite は両方をテストします。
 
 | アドオン | 検証する要素 | ファイル |
 | --- | --- | --- |
@@ -24,6 +24,10 @@ description: ホーム、チャットフィルター、テレポートリクエ�
 `/tpa <プレイヤー>` で別のプレイヤーへのテレポートを申請します。受信者は承認・拒否ボタン、または `/tpaccept [プレイヤー]` と `/tpdeny [プレイヤー]` を使えます。名前を省略すると最新の保留中のリクエストを処理します。3 つのコマンドには `tpa.use` が必要です。リクエストは `expire_ticks`（既定値は 1200 サーバーティック、約 60 秒）で期限切れになります。承認が届いたときの受信者の最新位置へ移動し、どちらかがログアウトしていれば移動しません。
 
 [マニフェスト](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
+
+ゾンビの心臓は、プレイヤーが倒したゾンビのドロップに食べられるアイテムを追加します。ゾンビが死んだ時点でプレイヤーが持っていた武器のドロップ増加で確率が上がります。`zombieheart/` で `calx build --plugin zombieheart.calx` または `calx build --target wasm32 zombieheart.calx` を実行します。バイナリを `zombieheart.toml` と一緒にインストールし、`registries` と `world_write` を許可します。`plugins/zombieheart/config.toml` で `chance`、`looting_bonus`、`heal` を設定できます。
+
+救援物資はオンラインのプレイヤーの近くに戦利品入りのチェストを置き、開けられずに期限切れになったチェストを撤去します。`supplydrop/` で `calx build --plugin supplydrop.calx` または `calx build --target wasm32 supplydrop.calx` を実行します。`supplydrop.toml` を `plugin.toml` としてバイナリと一緒にパッケージ化します。`data/` は信頼済みのネイティブバンドルに含めるか、どちらの実行方式でも使える `plugins/supplydrop/data/` にコピーします。`persistence` と `world_write` を許可してください。
 
 ## MOD クライアントの実例 {#modded-client-showcase}
 

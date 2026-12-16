@@ -87,8 +87,8 @@ fn synced_source(stage: str, version: str, block: str = "[]", channel: str = "1u
 // management RPC method named and answering with its word, registered before `last` loads.
 const KEEPER: str = #"
 import calcite.{AbiError, FILE_OP_WRITE, GlobalCtx, LOG_LEVEL_INFO, @NET@PROTOCOL_STATE_PLAY, RegionCtx}
-import calcite.attrs.{Owner, command, migrate, on, on_reload, override, plugin, rpc_method, save, session}
-import calcite.kit.{Event, Part, Text}
+import calcite.attrs.{Owner, command, io, migrate, on, on_reload, override, plugin, rpc_method, save, session}
+import calcite.kit.{Event, IoResult, Part, Text}
 import std.nbt.{Tag}
 
 @plugin(id: "keeper", version: "@VERSION@")
@@ -102,15 +102,31 @@ pub struct Keeper {
     heard: Heard
     greeted: Greeted@LOGIN_PART@
     said: Said
+    obsolete: ObsoleteWrite
+    kept: KeptWrite
     last: @LAST@
 }
 
 // Answers with the version's word.
 @rpc_method("@WORD@")
 pub fn said(ctx: GlobalCtx, params: String) -> String {
-    _ = ctx
-    _ = params
+    if params == "[true]" {
+        _ = ctx.async_file(FILE_OP_WRITE, String("obsolete.txt"), [2u8], ObsoleteWrite.callback())!
+        return String("true")
+    }
     return String("\"@WORD@\"")
+}
+
+@io
+pub fn obsolete_write(ctx: GlobalCtx, r: IoResult) ! AbiError {
+    _ = r
+    try ctx.log(LOG_LEVEL_INFO, "obsolete write callback")
+}
+
+@io
+pub fn kept_write(ctx: GlobalCtx, r: IoResult) ! AbiError {
+    assert(r.ok, r.error)
+    try ctx.log(LOG_LEVEL_INFO, "kept write callback")
 }
 
 // Logs a greeting with the version's word. Mia's fails, a fault.
@@ -135,7 +151,7 @@ pub struct Wrote {}
 
 impl Part for Wrote {
     fn part_load(ctx: GlobalCtx) ! AbiError {
-        _ = try ctx.async_file(FILE_OP_WRITE, String("kept.txt"), [1u8], 1)
+        _ = try ctx.async_file(FILE_OP_WRITE, String("kept.txt"), [1u8], KeptWrite.callback())
     }
 }
 
@@ -539,13 +555,14 @@ fn claim(rig: Rig) -> u64 {
 
 // The management RPC methods the server lists, and what it answers a call of keeper's `name`,
 // run as a client's job is, so a recording keeps it.
-fn rpc_says(rig: mut Rig, name: str) -> (List<String>, String) {
+fn rpc_says(rig: mut Rig, name: str, params: str = "") -> (List<String>, String) {
     var listed = List<String>()
     for m in rig.server.driver.value!.host.rpc_methods() {
         listed.push(m.method())
     }
     var log = List<Entry>()
-    let request = read_request("\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"plugin:keeper/{name}\"\}", true, mut log)
+    let tail = if params == "" { String() } else { ",\"params\":{params}" }
+    let request = read_request("\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"plugin:keeper/{name}\"{tail}\}", true, mut log)
     let ran = rig.server.rpc_answers(0, 7, request.runs())
     return (listed, request.reply(ran) ?? String())
 }
@@ -644,12 +661,38 @@ fn live(dir: String, fixtures: String, runtime: str) {
     // 1.0.0, the zombie's AI is the new version's, and the server stops building the event only
     // the old version heard and calls the new one's handler of the event it adds.
     put(join(stages.copy(), "v2"), plugins.copy(), runtime, mut moved)
+    var resume = if let driver = mut rig.server.driver.value {
+        driver.host.pause_io_worker_for_test()
+    } else { panic("no plugin driver") }
+    let (_, queued) = rpc_says(mut rig, "v1", params: "[true]")
+    assert(queued == #"{"jsonrpc":"2.0","id":1,"result":true}"#, "old write wasn't queued: {queued}")
     let before = rig.server.driver.value!.host.rows()[0].total().calls
     reloaded(reload(mut rig, "calcite plugin reload all"), "1.0.0", "2.0.0", runtime)
     assert(not rig.clients[alex].closed and "{rig.server.driver.value!.host.plugins[0].manifest.version}" == "2.0.0")
     // The new version's row goes on from the old one's, its `on_reload` a call of its own.
     let rows = rig.server.driver.value!.host.rows()
     assert(rows[0].total().calls > before and rows[0].handlers[SLOT_RELOAD].calls == 1, "the reload's row: {rows[0].total().calls} calls after {before}, {rows[0].handlers[SLOT_RELOAD].calls} reloads")
+    resume.send(true)
+    let callback_wait = unsafe { Instant.now() }
+    loop {
+        var kept_callback = false
+        if let driver = mut rig.server.driver.value {
+            for notice in driver.host.take_notices() {
+                if let Notice.Log(id, _, line) = notice {
+                    if id != ID { continue }
+                    assert(line != "obsolete write callback", "the old write called back")
+                    if line == "kept write callback" { kept_callback = true }
+                }
+            }
+        }
+        if kept_callback { break }
+        assert(unsafe { Instant.now() }.secs_since(callback_wait) < 60.0, "the new write never called back")
+        rig.tick()
+        rig.wait_step()
+    }
+    assert(read(join(files.copy(), "kept.txt"))! == [1u8], "the new version's write didn't land")
+    assert(not exists(join(files.copy(), "obsolete.txt")), "the old version's write landed")
+    println("ok canceled old write and callback {runtime}")
     hears(rig, false, true)
     rig.tick()
     let ticked = tally(mut rig, alex, "v2 5 from 1.0.0 migrated 1 ticks ")

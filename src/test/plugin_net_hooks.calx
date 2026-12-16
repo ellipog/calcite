@@ -29,6 +29,7 @@ import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{game_version, packet_names}
 import protocol.login.{ClientboundCustomQuery, ServerboundCustomQueryAnswer, ServerboundHello, ServerboundLoginAcknowledged}
 import protocol.state.{State, Bound}
+import protocol.status.{ClientboundPongResponse, ServerboundPingRequest, ServerboundStatusRequest}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
 import registry.registries.{Registries}
 import registry.registry.{Registry, Tag as RegistryTag}
@@ -1080,6 +1081,7 @@ struct Interceptor {
     state: u32 = 0
     seen: List<String> = List<String>()
     rejections: List<String> = List<String>()
+    calls: Sender<String>? = none
 }
 
 impl NetPlugins for Interceptor {
@@ -1091,6 +1093,7 @@ impl NetPlugins for Interceptor {
             return out
         }
         self.seen.push("{plugin}@{self.state}:{hex(input)}")
+        if let calls = mut self.calls { calls.send("{plugin}@{self.state}:{hex(input)}") }
         for (p, act) in self.acts {
             if p != plugin {
                 continue
@@ -1252,6 +1255,35 @@ fn intercepted_tcp() {
     rig.send(packet(ServerboundCustomPayload { channel: Identifier { namespace: "testmod", path: "handshake" }, payload: bytes("rewrite") }, State.Configuration))
     rig.tick(50)
     check(rig.clients[0].next(), "3:", "configuration ends once the rewritten answer's in")
+}
+
+fn intercepted_status_tcp() {
+    var calls = Receiver<String>()
+    var status_hooks = NetHooks()
+    let status = PROTOCOL_STATE_STATUS
+    let sb = DIRECTION_SERVERBOUND
+    let request = u32.wrap(ServerboundStatusRequest.id(State.Status))
+    let ping = u32.wrap(ServerboundPingRequest.id(State.Status))
+    check("{status_hooks.register_intercept(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), status, sb, request, PRIORITY_NORMAL)}", "{STATUS_OK}", "status request interception")
+    check("{status_hooks.register_intercept(2, AbiHandle.make(HANDLE_SUBSCRIPTION, 1, 1), status, sb, ping, PRIORITY_OBSERVE)}", "{STATUS_OK}", "ping request observation")
+    status_hooks.plugins = Interceptor { acts: [(1u32, Act.Cancel)], calls: some(calls.sender()) }
+    let net = Net.new()!
+    var server = network(net, configuration(), none)
+    server.set_net_hooks(status_hooks)
+    let port = server.listen("127.0.0.1", 0)!
+    let conn = net.connect("127.0.0.1", port)!
+    var rig = Rig { net: net, server: server, clients: [Client { conn: conn, codec: Codec.new() }], now: 0 }
+    rig.clients[0].server_conn = some(loopback.accept(rig.net, mut rig.server, rig.now, mut rig.clients))
+    rig.send(packet(ClientIntention { protocol_version: 778, host_name: "localhost", port: port, intention: ClientIntent.Status }, State.Handshake))
+    rig.send(packet(ServerboundStatusRequest {}, State.Status))
+    check(rig.clients[0].next(), "nothing", "a cancelled status request gets no reply")
+    yes(not rig.clients[0].closed, "cancelling status does not close the socket")
+    yes(calls.next() == some("1@{status}:"), "the status plugin sees the request")
+    let time = 0x0102030405060708i64
+    rig.send(packet(ServerboundPingRequest { time: time }, State.Status))
+    check(rig.clients[0].next(), "{ClientboundPongResponse.id(State.Status)}:0102030405060708", "an observed ping still gets its pong")
+    yes(calls.next() == some("2@{status}:0102030405060708"), "the observer sees the ping")
+    yes(calls.next() == none, "only the two status interceptions run")
 }
 
 // The ID of the packet `name` the server sends in `state`, which must be one (CAL-2072).
@@ -1629,6 +1661,7 @@ pub fn main() {
     over_tcp()
     intercepts()
     intercepted_tcp()
+    intercepted_status_tcp()
     outbound_rules()
     outbound_declared()
     outbound_calls()
