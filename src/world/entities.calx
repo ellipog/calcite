@@ -50,7 +50,7 @@ import world.push_ups.{lift_by, shape_bounds}
 import world.rails.{CartOutput, detector_box}
 import world.cloud.{Breather, Dose, EffectCloud}
 import world.crystal.{EndCrystal}
-import world.dragon.{BODY, HEAD, NECK, PARTS, part_index, part_size}
+import world.dragon.{BODY, HEAD, NECK, PARTS, part_size}
 import world.eye_of_ender.{EYE_GONE, EyeOfEnder}
 import world.fireball.{Fireball, FireballHit, Homing, SHULKER_BULLET, WIND_CHARGE, wind_kind, fireball_class}
 import world.falling_block.{FallingBlock}
@@ -780,7 +780,7 @@ fn entity_fields_equal_for_check(lazy: Entity, oracle: Entity) -> String? {
             }
             if let da = a.dragon {
                 let db = b.dragon else return some(String("mob.dragon presence mismatch"))
-                if da.parts != db.parts {
+                if da.part_ids != db.part_ids or da.parts != db.parts {
                     return some("mob.dragon.parts mismatch")
                 }
             } else if b.dragon != none {
@@ -2067,7 +2067,7 @@ impl Entities {
         let row = self.stores[self.source(i)].rows[self.offset[i]] else return none
         let Entity.Mob(m) = row.value else return none
         let dragon = m.dragon else return none
-        let part = part_index(owner, id) else return none
+        let part = dragon.index_of_part(owner, id) else return none
         if m.living.body.removed or dragon.part_killed(part) {
             return none
         }
@@ -2847,23 +2847,15 @@ impl Entities {
     }
 
     /// The box of the ender dragon's part whose entity ID is `id`, and where the part is across,
-    /// `getEntityOrPart`'s part, the dragon's ID being one of the eight before; none where it's no
-    /// dragon's part (D608).
+    /// `getEntityOrPart`'s part; none where it's no dragon's part (D608).
     pub fn dragon_part(self, id: i32) -> (Aabb, f64, f64)? {
-        for k in 1..9 {
-            let owner = id - k
-            if not self.at.contains(owner) {
-                continue
-            }
-            let slot = self.stores[self.source(self.at[owner])].rows[self.offset[self.at[owner]]] else continue
-            let Entity.Mob(m) = slot.value else continue
-            let dr = m.dragon else continue
-            let at = part_index(owner, id) else continue
-            let (x0, y0, z0, x1, y1, z1) = dr.part_box(at)
-            let (px, _, pz) = dr.parts[at]
-            return some((Aabb { min_x: x0, min_y: y0, min_z: z0, max_x: x1, max_y: y1, max_z: z1 }, px, pz))
-        }
-        return none
+        let (owner, at) = self.part_of(id) else return none
+        let slot = self.stores[self.source(self.at[owner])].rows[self.offset[self.at[owner]]] else return none
+        let Entity.Mob(m) = slot.value else return none
+        let dr = m.dragon else return none
+        let (x0, y0, z0, x1, y1, z1) = dr.part_box(at)
+        let (px, _, pz) = dr.parts[at]
+        return some((Aabb { min_x: x0, min_y: y0, min_z: z0, max_x: x1, max_y: y1, max_z: z1 }, px, pz))
     }
 
     /// Whether the entity `id` is here and an end crystal (D589).
@@ -6131,20 +6123,30 @@ impl Entities {
         self.tick_list.push(some(id))
     }
 
+    fn dragon_tracking_parts(self, i: usize, id: i32, tracked: bool) -> ([i32; 8], List<(i32, Body)>)? {
+        let row = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let Entity.Mob(m) = row.value else return none
+        let dr = m.dragon else return none
+        var parts: [i32; 8] = [0; 8]
+        var kept = List<(i32, Body)>()
+        for k in 0..PARTS {
+            let part = dr.part_id(id, k)
+            parts[k] = part
+            if not tracked and k < dr.parts.len() {
+                let b = dr.part_body(part, k)
+                if b.vehicle != none or not b.passengers.is_empty() {
+                    kept.push((part, b))
+                }
+            }
+        }
+        return some((parts, kept))
+    }
+
     // Where the entity `id` at `i` is an ender dragon, its parts put in the level's map of them,
     // `tracked`, as its tracking starts, `onTrackingStart`, or taken out as it ends,
     // `onTrackingEnd`: each by its ID, in `getSubEntities`' order, head first (CAL-682).
     fn track_parts(mut self, i: usize, id: i32, tracked: bool) {
-        let dragon = match self.stores[self.source(i)].rows[self.offset[i]] {
-            some(eb) => match eb.value! {
-                Entity.Mob(m) => m.dragon != none,
-                _ => false,
-            },
-            none => false,
-        }
-        if not dragon {
-            return
-        }
+        let (parts, kept) = self.dragon_tracking_parts(i, id, tracked) else return
         if self.cut_active {
             if self.cut_parts == none {
                 self.cut_parts = some(Box(PartCut { original: self.part_ids.copy() }))
@@ -6154,29 +6156,13 @@ impl Entities {
                 if not cut.value.local.contains(home) {
                     cut.value.local.insert(home, cut.value.original.copy())
                 }
-                track_dragon(mut cut.value.local[home], id, tracked)
+                track_dragon(mut cut.value.local[home], id, parts, tracked)
             }
         }
-        track_dragon(mut self.part_ids, id, tracked)
+        track_dragon(mut self.part_ids, id, parts, tracked)
         // Its parts riding or ridden kept as their dragon goes (CAL-914).
-        if not tracked {
-            var kept = List<(i32, Body)>()
-            if let cx_eb = self.stores[self.source(i)].rows[self.offset[i]] {
-                if let Entity.Mob(m) = cx_eb.value {
-                    if let dr = m.dragon {
-                        for k in 0..dr.parts.len() {
-                            let part = id + 1 + i32.wrap(k)
-                            let b = dr.part_body(part, k)
-                            if b.vehicle != none or not b.passengers.is_empty() {
-                                kept.push((part, b))
-                            }
-                        }
-                    }
-                }
-            }
-            for (part, b) in kept {
-                self.kept_parts.insert(part, b.copy())
-            }
+        for (part, b) in kept {
+            self.kept_parts.insert(part, b.copy())
         }
     }
 
@@ -12732,7 +12718,7 @@ impl Entities {
             let slot = self.stores[store].rows[self.offset[idx]] else continue
             let Entity.Mob(m) = slot.value else continue
             let dr = m.dragon else continue
-            let i = usize.wrap(id - owner - 1)
+            let i = dr.index_of_part(owner, id) else continue
             let bounds = dr.boxed(i)
             if not bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                 continue
@@ -12748,20 +12734,26 @@ impl Entities {
     /// The ender dragon whose part the ID `id` is, and which part, as `PARTS` orders them, where
     /// it's here (D667).
     pub fn part_of(self, id: i32) -> (i32, usize)? {
-        for k in 1..9 {
-            let owner = id - k
-            if not self.at.contains(owner) or not self.is_mob(owner) {
-                continue
+        let found = if let reader = self.at.reader {
+            if let cut = self.cut_parts {
+                if let local = cut.value.local.find(reader) {
+                    local.get(id)
+                } else {
+                    cut.value.original.get(id)
+                }
+            } else {
+                self.part_ids.get(id)
             }
-            let slot = self.stores[self.source(self.at[owner])].rows[self.offset[self.at[owner]]] else continue
-            let Entity.Mob(m) = slot.value else continue
-            if m.dragon == none {
-                continue
-            }
-            let at = part_index(owner, id) else continue
-            return some((owner, at))
+        } else {
+            self.part_ids.get(id)
         }
-        return none
+        let owner = found else return none
+        let row = self.at.get(owner) else return none
+        let slot = self.stores[self.source(row)].rows[self.offset[row]] else return none
+        let Entity.Mob(m) = slot.value else return none
+        let dr = m.dragon else return none
+        let at = dr.index_of_part(owner, id) else return none
+        return some((owner, at))
     }
 
     /// The parts of the ender dragon `id`, by their IDs, in the order `getSubEntities` gives them;
@@ -12775,7 +12767,7 @@ impl Entities {
         let Entity.Mob(m) = slot.value else return out
         let dr = m.dragon else return out
         for i in 0..dr.parts.len() {
-            out.push(id + 1 + i32.wrap(i))
+            out.push(dr.part_id(id, i))
         }
         return out
     }
@@ -17954,7 +17946,7 @@ impl Entities {
     }
 
     // The parts of the ender dragons there are whose boxes meet `reach`, as a projectile may hit
-    // them (D618), each its dragon's ID and 1 past its place among them, as `Level.getEntities`
+    // them (D618), as `Level.getEntities`
     // finds them after the rest, each pickable and alive, `canBeHitByProjectile` (CAL-167).
     fn parts_targets(self, reach: Aabb, own_root: i32?) -> List<Target> {
         var out = List<Target>()
@@ -17984,22 +17976,22 @@ impl Entities {
             if own_root != none and some(self.root_of(dragon)) == own_root {
                 continue
             }
-            // One a command killed isn't alive (CAL-786).
-            let killed = match self.part_picking(dragon + k) {
-                some(p) => not p.alive,
-                none => false,
-            }
-            if self.at.contains(dragon) and not killed {
+            if self.at.contains(dragon) {
                 // Where the part is, its `position()`, not its box's middle (CAL-1078).
                 let slot = self.stores[self.source(self.at[dragon])].rows[self.offset[self.at[dragon]]] else continue
                 let Entity.Mob(m) = slot.value else continue
                 let dr = m.dragon else continue
+                let at = usize.wrap(k - 1)
+                // One a command killed isn't alive (CAL-786).
+                if dr.part_killed(at) {
+                    continue
+                }
                 let bounds = part
                 if not bounds.intersects(reach.min_x, reach.min_y, reach.min_z, reach.max_x, reach.max_y, reach.max_z) {
                     continue
                 }
-                let (px, py, pz) = dr.parts[usize.wrap(k - 1)]
-                out.push(Target { id: dragon + k, bounds: bounds, x: px, y: py, z: pz, player: false })
+                let (px, py, pz) = dr.parts[at]
+                out.push(Target { id: dr.part_id(dragon, at), bounds: bounds, x: px, y: py, z: pz, player: false })
             }
         }
         return out
@@ -26599,9 +26591,9 @@ fn away_owner(p: Follower) -> OwnerView {
     return OwnerView { id: p.id, bounds: none, player: not p.mob, team: p.side.team, friendly_fire: p.friendly_fire, eye: (p.x, p.y + f64(p.eyes), p.z), width: width, returnable: returnable }
 }
 
-fn track_dragon(directory: mut OpenHashMap<i32, i32>, id: i32, tracked: bool) {
+fn track_dragon(directory: mut OpenHashMap<i32, i32>, id: i32, parts: [i32; 8], tracked: bool) {
     for k in 0..PARTS {
-        let part = id + 1 + i32.wrap(k)
+        let part = parts[k]
         if tracked {
             directory.insert(part, id)
         } else {
