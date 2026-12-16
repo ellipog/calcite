@@ -1,17 +1,17 @@
 ---
-title: Server, time and randomness
-description: The calcite_v1 functions in the server group.
+title: Servidor, tempo e números aleatórios
+description: Funções de calcite_v1 do grupo de servidor.
 ---
 
-# Server, time and randomness
+# Servidor, tempo e números aleatórios
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Game time, the tick's wall clock, the player directory, broadcasts and the plugin's own deterministic random streams (D44).
+Tempo de jogo, hora real do tick, diretório de jogadores, transmissões e fluxos aleatórios determinísticos do plugin (D44).
 
 ## server_tick
 
-Ticks since the world was created, vanilla's game time.
+Ticks desde a criação do mundo, o tempo de jogo original.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -21,11 +21,11 @@ Ticks since the world was created, vanilla's game time.
 int32_t calcite_v1_server_tick(uint64_t ctx, int64_t* out);
 ```
 
-Resultado: `i64`. The game time.
+Resultado: `i64`. O tempo de jogo.
 
 ## server_now_millis
 
-The wall clock read once at the start of this tick and recorded in the input log, so every caller in a tick sees the same time and `--replay` reproduces it (D44).
+A hora real, lida uma vez no início do tick e gravada no log de entrada. Todas as chamadas do tick veem a mesma hora, e `--replay` a reproduz (D44).
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -35,11 +35,11 @@ The wall clock read once at the start of this tick and recorded in the input log
 int32_t calcite_v1_server_now_millis(uint64_t ctx, int64_t* out);
 ```
 
-Resultado: `i64`. Milliseconds since the Unix epoch.
+Resultado: `i64`. Milissegundos desde a época Unix.
 
 ## server_players
 
-The player directory as of the start of this tick, in a fixed order.
+O diretório de jogadores no início do tick, em ordem fixa.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -49,11 +49,11 @@ The player directory as of the start of this tick, in a fixed order.
 int32_t calcite_v1_server_players(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Resultado: [`layouts:PlayerInfo`](types.md#playerinfo). One record per online player.
+Resultado: [`layouts:PlayerInfo`](types.md#playerinfo). Um registro por jogador online.
 
 ## server_broadcast
 
-Sends a system message to every online player, or every one with a permission. It fans out at the barrier, in the same tick.
+Envia uma mensagem do sistema a todos os jogadores online ou aos que têm uma permissão. A distribuição ocorre na barreira do mesmo tick.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -65,14 +65,14 @@ int32_t calcite_v1_server_broadcast(uint64_t ctx, const uint8_t* text_ptr, size_
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `text` | `bytes` | The message, as an NBT text component. |
-| `permission` | `str` | The permission node a player needs, or empty for everyone. |
+| `text` | `bytes` | A mensagem como componente de texto NBT. |
+| `permission` | `str` | O nó de permissão exigido, ou vazio para enviar a todos. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## server_protocol
 
-The protocol version this server speaks.
+A versão do protocolo que o servidor usa.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -82,11 +82,11 @@ The protocol version this server speaks.
 int32_t calcite_v1_server_protocol(uint64_t ctx, uint32_t* out);
 ```
 
-Resultado: `u32`. The protocol version number.
+Resultado: `u32`. O número da versão do protocolo.
 
 ## server_game_version
 
-The Minecraft version this server runs, such as `26.4`.
+A versão do Minecraft que o servidor executa, como `26.4`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -96,11 +96,11 @@ The Minecraft version this server runs, such as `26.4`.
 int32_t calcite_v1_server_game_version(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Resultado: `str`. The version name.
+Resultado: `str`. O nome da versão.
 
 ## random_u64
 
-The next value from the plugin's own random stream in this region, the global instance, or this chunk stage, seeded deterministically (D44).
+O próximo valor do fluxo aleatório do plugin nesta região, na instância global ou nesta etapa do chunk, com semente determinística (D44).
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -110,11 +110,11 @@ The next value from the plugin's own random stream in this region, the global in
 int32_t calcite_v1_random_u64(uint64_t ctx, uint64_t* out);
 ```
 
-Resultado: `u64`. 64 random bits.
+Resultado: `u64`. 64 bits aleatórios.
 
 ## random_bytes
 
-Bytes from the same stream as `random_u64`.
+Bytes do mesmo fluxo que `random_u64`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -126,6 +126,6 @@ int32_t calcite_v1_random_bytes(uint64_t ctx, uint32_t len, uint8_t* out_ptr, si
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `len` | `u32` | How many bytes. |
+| `len` | `u32` | O número de bytes. |
 
-Resultado: `bytes`. `len` random bytes.
+Resultado: `bytes`. `len` bytes aleatórios.
