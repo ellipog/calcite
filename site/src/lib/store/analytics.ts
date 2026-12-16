@@ -1,23 +1,35 @@
-// The creator performance page's numbers, worked out from a publisher's uploads by UTC day.
-// Downloads aren't counted by the directory yet (CAL-1957): DOWNLOADS is where their daily
-// totals come in, and until then the page shows they aren't counted.
+// The creator performance page's numbers by UTC day: the directory's daily counts of each
+// project's downloads, page views by source and saves (CAL-2310), and what a publisher's uploads
+// show.
 
+import { api } from './admin';
 import type { Upload } from './studio';
+import { SOURCES, type Source } from './visits';
 
 export const PERIODS = [7, 14, 28] as const;
 export type Period = (typeof PERIODS)[number];
 
-export const METRICS = ['downloads', 'uploads', 'approvals', 'releases'] as const;
+export const METRICS = ['downloads', 'views', 'saves', 'conversion', 'uploads', 'approvals', 'releases'] as const;
 export type Metric = (typeof METRICS)[number];
+export type UploadMetric = 'uploads' | 'approvals' | 'releases';
 
-/** Daily download totals per project, oldest first, ending today, once the directory counts them. */
-export const DOWNLOADS: ((id: string) => Promise<number[]>) | null = null;
+/** One project's counts on one Unix day, as `GET /api/v1/activity` gives them. */
+export interface ActivityDay {
+	id: string;
+	day: number;
+	views: Record<Source, number>;
+	saves: number;
+	downloads: number;
+}
+
+/** Each of the publisher's projects' counts on the last `days` Unix days, at most 56. */
+export const activity = (days: number) => api<{ activity: ActivityDay[] }>('GET', `/activity?days=${days}`).then((r) => r.activity);
 
 const DAY = 86400;
 const dayOf = (seconds: number) => Math.floor(seconds / DAY);
 
 /** The times each metric counts in an upload, in Unix seconds. */
-export function timesOf(metric: Exclude<Metric, 'downloads'>, list: Upload[]): number[] {
+export function timesOf(metric: UploadMetric, list: Upload[]): number[] {
 	const out: number[] = [];
 	for (const u of list) {
 		if (metric === 'uploads') out.push(u.staged_at);
@@ -39,6 +51,26 @@ export function daily(times: number[], days: number, now: number): number[] {
 	return out;
 }
 
+/** What `count` gives for each day of activity, summed on each of the `days` UTC days ending
+ *  with the one `now` is in, oldest first. */
+export function dailyActivity(list: ActivityDay[], count: (d: ActivityDay) => number, days: number, now: number): number[] {
+	const last = dayOf(now);
+	const out = new Array<number>(days).fill(0);
+	for (const d of list) {
+		const at = days - 1 - (last - d.day);
+		if (at >= 0 && at < days) out[at] += count(d);
+	}
+	return out;
+}
+
+export const viewsOf = (d: ActivityDay) => SOURCES.reduce((n, s) => n + d.views[s], 0);
+
+/** Downloads per page view, as a percentage, or null with no views. */
+export const rate = (downloads: number, views: number): number | null => (views === 0 ? null : (downloads / views) * 100);
+
+/** Each day's `rate`, 0 on a day with no views. */
+export const dailyRate = (downloads: number[], views: number[]) => downloads.map((n, i) => rate(n, views[i]) ?? 0);
+
 /** This period and the one before it, from a series of 2 * days, oldest first. */
 export function split(series: number[], days: number): { current: number[]; previous: number[] } {
 	return { current: series.slice(-days), previous: series.slice(-2 * days, -days) };
@@ -50,6 +82,12 @@ export const total = (series: number[]) => series.reduce((a, b) => a + b, 0);
 export function change(current: number, previous: number): number | null {
 	if (previous === 0) return null;
 	return Math.round(((current - previous) / previous) * 100);
+}
+
+/** The change from one rate to another in percentage points, to one decimal, or null without both. */
+export function points(current: number | null, previous: number | null): number | null {
+	if (current === null || previous === null) return null;
+	return Math.round((current - previous) * 10) / 10;
 }
 
 /** The YYYY-MM-DD dates of the `days` UTC days ending with the one `now` is in, oldest first. */

@@ -31,6 +31,11 @@ description: 家园传送、聊天过滤器和传送请求可通过 SDK（API 1.
 
 请在测试服务器上使用：客户端必须在回复 Select Known Packs 前通过 `minecraft:register` 声明 `modded_showcase:version`，否则无法加入。服务器同步 `modded_showcase:resonance` 伤害类型，并通过 `modded_showcase:version` 发送一个字节（`1`）作为版本挑战。客户端检查注册表条目，再通过同一频道用一个字节回复它支持的版本。只有版本 `1` 能完成配置。TCP 测试模拟这个客户端，不包含 Fabric 或 NeoForge 客户端模组。
 
+## 世界生成、生物 AI 与战斗示例 {#world-generation-and-mob-aicombat-showcases}
+
+- [世界生成](../../../../../plugins/samples/worldgen_showcase/README.md)：用花岗岩山脊和由种子决定的闪长岩条带替换主世界地形。
+- [生物 AI 与战斗](../../../../../plugins/samples/mob_ai_showcase/README.md)：让僵尸猎捕猪，并将其所受伤害减半。
+
 ## 插件代码结构 {#how-a-plugin-is-laid-out}
 
 一个插件即一个带有 `@plugin(...)` 声明的模块，代码分布在三类区域中：

@@ -12,7 +12,7 @@ import { STORE_ES } from '@/lib/i18n/store-es';
 import { STORE_JA } from '@/lib/i18n/store-ja';
 import { STORE_PT } from '@/lib/i18n/store-pt';
 import { STORE_ZH } from '@/lib/i18n/store-zh';
-import { change, csv, daily, dates, DOWNLOADS, split, timesOf, total } from './analytics';
+import { change, csv, daily, dailyActivity, dailyRate, dates, points, rate, split, timesOf, total, viewsOf, type ActivityDay } from './analytics';
 import { ApiError } from './admin';
 import { creatorKeys, issueCreatorKey, MCP_TOOLS, mcpUrl, revokeCreatorKey } from './publishing';
 import {
@@ -22,6 +22,14 @@ import {
 	draftProblems,
 	emptyProfile,
 	fieldsOf,
+	canUndo,
+	currentOf,
+	editsOf,
+	EDITS_MAX,
+	isDirty,
+	revertEdits,
+	undoEdit,
+	withEdit,
 	isPageLink,
 	linesOf,
 	emptyDraft,
@@ -80,6 +88,8 @@ function upload(over: Partial<Upload> = {}): Upload {
 		decided_at: null,
 		published_at: null,
 		revoked_at: null,
+		release_notes: null,
+		tag: null,
 		revoked_reason: null,
 		taken_down: false,
 		...over,
@@ -268,7 +278,27 @@ test('performance counts by UTC day, beside the period before', () => {
 	assert.deepEqual(timesOf('approvals', list), [NOW]);
 	assert.deepEqual(timesOf('releases', list), [NOW]);
 	assert.deepEqual(dates(2, NOW), ['2026-12-13', '2026-12-14']);
-	assert.equal(DOWNLOADS, null, 'downloads wait for the directory to count them');
+});
+
+test('the directory activity counts by UTC day, with conversion as downloads per view', () => {
+	const today = Math.floor(NOW / DAY);
+	const day = (at: number, views: Partial<ActivityDay['views']>, saves: number, downloads: number, id = 'teacup'): ActivityDay => ({
+		id,
+		day: at,
+		views: { search: 0, browse: 0, featured: 0, direct: 0, ...views },
+		saves,
+		downloads,
+	});
+	const list = [day(today, { search: 3, direct: 1 }, 2, 1), day(today, { browse: 4 }, 0, 3, 'kettle'), day(today - 1, { featured: 2 }, 1, 0), day(today - 9, { direct: 1 }, 0, 0)];
+	assert.deepEqual(dailyActivity(list, viewsOf, 3, NOW), [0, 2, 8]);
+	assert.deepEqual(dailyActivity(list, (d) => d.saves, 3, NOW), [0, 1, 2]);
+	assert.deepEqual(dailyActivity(list, (d) => d.views.direct, 14, NOW).filter(Boolean), [1, 1]);
+	assert.deepEqual(dailyRate([4, 1, 0], [8, 0, 2]), [50, 0, 0]);
+	assert.equal(rate(1, 0), null);
+	assert.equal(rate(1, 4), 25);
+	assert.equal(points(50, 40), 10);
+	assert.equal(points(12.34, 10), 2.3);
+	assert.equal(points(null, 10), null);
 });
 
 test('CSV cells are quoted and never formulas', () => {
@@ -366,6 +396,39 @@ test('the profile comes from the directory as text', async () => {
 	assert.deepEqual(await saveProfile('tok', p), p);
 	assert.equal(put[0].init.method, 'PUT');
 	assert.deepEqual(JSON.parse(String(put[0].init.body)), p);
+});
+
+test('a bundle upload sends its release notes and Git tag in the query', async () => {
+	const sent = fake([{ upload: { id: 'teacup', version: '1.0.0', sha256: 'a'.repeat(64), state: 'pending' } }], 202);
+	await uploadBundle('t', new Blob(['x']), { notes: ' Fixes spawns.\nAnd kettles. ', tag: 'v1.0.0' });
+	await uploadBundle('t', new Blob(['x']), { notes: ' ', tag: '' });
+	assert.match(sent[0].url, /\/uploads\?notes=Fixes\+spawns\.%0AAnd\+kettles\.&tag=v1\.0\.0$/);
+	assert.match(sent[1].url, /\/uploads$/);
+	assert.equal(sent[0].init.method, 'POST');
+});
+
+test('a draft form undoes its last change and reverts to the saved draft', () => {
+	const saved = { name: 'Teacup', summary: 'Tea.' };
+	let e = editsOf(saved);
+	assert.equal(isDirty(e), false);
+	assert.equal(canUndo(e), false);
+	assert.equal(undoEdit(e), e);
+	assert.equal(revertEdits(e), e, 'nothing to revert');
+	e = withEdit(e, 'name', { name: 'Teacu', summary: 'Tea.' });
+	e = withEdit(e, 'name', { name: 'Teacups', summary: 'Tea.' });
+	e = withEdit(e, 'summary', { name: 'Teacups', summary: 'Cups.' });
+	assert.equal(isDirty(e), true);
+	assert.deepEqual(currentOf(undoEdit(e)), { name: 'Teacups', summary: 'Tea.' });
+	assert.deepEqual(currentOf(undoEdit(undoEdit(e))), saved, 'typing on in one field is one step');
+	assert.equal(isDirty(undoEdit(undoEdit(e))), false);
+	const reverted = revertEdits(e);
+	assert.deepEqual(currentOf(reverted), saved);
+	assert.equal(isDirty(reverted), false);
+	assert.deepEqual(currentOf(undoEdit(reverted)), currentOf(e), 'a revert can be undone');
+	let long = editsOf(0);
+	for (let i = 1; i <= 2 * EDITS_MAX; i++) long = withEdit(long, i % 2 ? 'a' : 'b', i);
+	assert.equal(long.steps.length, EDITS_MAX);
+	assert.equal(currentOf(long), 2 * EDITS_MAX);
 });
 
 test('a draft carries its commands and trailer into the table and back', () => {
