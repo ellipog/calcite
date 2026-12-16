@@ -13,7 +13,7 @@ import json.tree.{Json, get}
 import plugin.abi_v1.{CALL_KIND_TASK, SCOPE_GLOBAL, STATUS_MISSING_CAPABILITY}
 import plugin.bundle.{native_ext}
 import plugin.host.{OnlinePlayer, PlayerChange}
-import plugin.isolation.{Budget, FUEL_PER_MS, FaultKind}
+import plugin.isolation.{Budget, FUEL_PER_MS, FaultKind, NATIVE_ROUTED_WALL_MIN_NS}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.service_host.{Snapshot}
@@ -286,7 +286,7 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
 
 // The caller. Each task is one scenario, and logs what each call answered.
 const DESK: str = #"
-import calcite.{CALL_KIND_MESSAGE, CALL_KIND_SERVICE, CALL_KIND_TASK, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.{CALL_KIND_MESSAGE, CALL_KIND_SERVICE, CALL_KIND_TASK, GlobalCtx, LOG_LEVEL_INFO, STATUS_SERVICE_FAILED}
 
 @export_c("calcite_v1_on_load")
 fn load(token: u64) -> i32 {
@@ -424,6 +424,12 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
         let first = ask(ctx, "sleeper", "sleeper", [], 3)
         let second = ask(ctx, "sleeper", "sleeper", [], 3)
         "stalled {first} {second} {ask(ctx, "sleeper", "sleeper", [], 3)}"
+    } else if target == 33 {
+        for _ in 0..8 {
+            let got = ask(ctx, "sleeper", "sleeper", [100], 0)
+            if got != [u8.wrap(0 - STATUS_SERVICE_FAILED)] { return -1 }
+        }
+        "finished eight faults"
     } else {
         "after {vault(ctx, 1)}"
     }
@@ -1321,6 +1327,28 @@ fn report_time(dir: String) {
     host.shutdown()
 }
 
+fn repeated_faults(dir: String) {
+    let plugins = join(dir.copy(), "repeated-faults")
+    copy_dir_all(join(dir.copy(), "plugins"), plugins.copy())!
+    write_text(join(plugins.copy(), "capabilities.toml"), "[plugins.desk]\ntick-budget-ms = 20\n\n[plugins.sleeper]\ntick-budget-ms = 5\n")!
+    var settings = settings_for(dir, plugins)
+    settings.fault_limit = 100
+    var host = started(settings)
+    var lines = List<String>()
+    let begun = unsafe { Instant.now() }
+    let faulted = task(mut host, 33, [], mut lines)
+    let elapsed = unsafe { Instant.now() }.nanos_since(begun)
+    let calls = host.plugins[host.find("sleeper")!].stats.value.handlers[SLOT_SERVICE].calls
+    let sleep_ns = 100000000u64
+    assert(calls >= 2 and calls <= NATIVE_ROUTED_WALL_MIN_NS / sleep_ns + 1, "repeated faults: admitted {calls} services")
+    assert(elapsed < NATIVE_ROUTED_WALL_MIN_NS + sleep_ns + 100000000, "repeated faults: took {elapsed / 1000000} ms")
+    assert(lines.is_empty() and faulted.len() == usize.wrap(calls + 1), "repeated faults: answered {lines}, faulted {faulted}")
+    var sleepers = 0u64
+    for f in faulted { if f == "sleeper OverBudget" { sleepers += 1 } }
+    assert(sleepers == calls and faulted.contains(String("desk OverBudget")), "repeated faults: wrong fault attribution: {faulted}")
+    host.shutdown()
+}
+
 fn settings_for(dir: String, plugins: own String) -> Settings {
     var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["bank", "desk", "vault", "hop1", "hop2", "hop3", "ranks", "chat", "sleeper"], wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
     // Budgets and the fault window far past what any call takes, so a slow machine's panic
@@ -1678,6 +1706,8 @@ fn run_part(dir: String, name: String, wasm: bool) {
         fuel_reserve(dir)
     } else if name == "report" {
         report_time(dir)
+    } else if name == "repeated-faults" {
+        repeated_faults(dir)
     } else if name == "calls" {
         exercise(dir)
     } else if name == "budget50" {
@@ -1775,7 +1805,7 @@ pub fn main() {
             parts.push("reserve")
             parts.extend(WASM_ROUTE_PARTS)
         } else {
-            parts.extend(["deadlines", "held", "stops", "report"])
+            parts.extend(["deadlines", "held", "stops", "report", "repeated-faults"])
             parts.extend(ROUTE_PARTS)
         }
         if let names = only { parts.retain(|p| names.split(",").contains(String(p))) }

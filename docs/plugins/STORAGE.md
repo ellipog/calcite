@@ -100,6 +100,8 @@ The host reports a world save done only when the durable prefix covers the save.
 
 **Ephemeral storage.** `memory` storage and providers that declare themselves ephemeral are never journaled and never reported as durable. Their worlds are gone after a stop. A provider is not described as persistent until its recovery tests pass.
 
+The internal pinned store uses the recoverable worker and its caller deadline. A timeout cannot interrupt a provider callback. The old instance must return and close before the worker can open a replacement, and the pinned world and dimension stay claimed while it waits. The replacement replays synced journal records without retiring them. This does not enable selecting a storage plugin.
+
 **Tests (P0).** Crash cuts between each step of a save across player, chunk, entity and POI changes; redelivered and failed flushes; a provider absent at start and reconnecting; two worlds with identical coordinates; Anvil parity with no provider; ephemeral worlds; deterministic `--replay`; and native and WASM providers with the same results. A fault in a storage call after accepted but unflushed saves, recovered by a new instance from the journal; an entity chunk emptied, unloaded and loaded again, matching Anvil's cleared record; two dimensions with identical coordinates kept in separate stores.
 
 Move an item from a player to a chest in one batch. Delay or fail the player write and crash after only the chunk provider has flushed. The batch must survive. After recovery, including repeated replay, the chest holds the item exactly once and the player no longer has it.
@@ -123,6 +125,8 @@ Move an item from a player to a chest in one batch. Delay or fail the player wri
 - clear masks for removed sections or fields, alone or alongside updates.
 
 Unmentioned sections and fields stay unchanged. A metadata-only edit needs no section payload. On a conflict the P0 retry uses a full snapshot of sections and metadata. The negotiated path builds no whole-chunk NBT, even for that retry.
+
+**Rescue codec (D2379).** Format 3 uses the existing checksummed batch framing with distinct section snapshot and delta record kinds. A record carries its base and new revisions, followed by ordered section slots and named metadata edits. Values are opaque bytes; a clear is distinct from an empty value, and section slots preserve order even when two sections have the same height. Format-2 readers refuse the new header. Anvil and whole-NBT journals still write format 2. The section codec is not wired to the production writer or recovery yet.
 
 **Bounded I/O.** The storage context offers, for the provider's own store only:
 

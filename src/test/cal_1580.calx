@@ -43,7 +43,8 @@ import world.modes.{Difficulty, GameType}
 import world.movement.{MovementStates, Mover}
 import world.path_finder.{Seeker, default_maluses, find_path}
 import world.paths.{PathStates, PathTypeCache}
-import world.pos.{ChunkPos}
+import world.pos.{BlockPos, ChunkPos}
+import world.ticks.{ScheduledTick}
 import world.variants.{MobFacts}
 import worldgen.facts.{Facts}
 
@@ -477,7 +478,27 @@ fn fixture_level(path: String) -> List<u8> {
     return bytes
 }
 
-fn fixture_world(folder: String) -> List<(String, List<u8>)> {
+fn fixture_chunk_records(bytes: List<u8>, path: String) -> List<u8> {
+    var records = List<u8>()
+    for slot in 0usize..1024 {
+        let at = slot * 4
+        let sector = (usize(bytes[at]) << 16) | (usize(bytes[at + 1]) << 8) | usize(bytes[at + 2])
+        let count = usize(bytes[at + 3])
+        if sector == 0 and count == 0 {
+            continue
+        }
+        let start = sector * 4096
+        check(sector >= 2 and count > 0 and start + 5 <= bytes.len(), "{path}: invalid location for slot {slot}")
+        let length = (usize(bytes[start]) << 24) | (usize(bytes[start + 1]) << 16) | (usize(bytes[start + 2]) << 8) | usize(bytes[start + 3])
+        check(length >= 1 and length + 4 <= count * 4096 and start + 4 + length <= bytes.len(), "{path}: invalid length for slot {slot}")
+        records.push(u8.wrap(slot >> 8))
+        records.push(u8.wrap(slot))
+        records.extend(bytes[start..start + 4 + length])
+    }
+    return records
+}
+
+fn fixture_world(folder: String, compare_chunks: bool = false) -> List<(String, List<u8>)> {
     let paths = fixture_files(folder.copy())
     check(paths.contains(String("level.dat")), "fixture saved no level.dat")
     var files = List<(String, List<u8>)>()
@@ -496,8 +517,13 @@ fn fixture_world(folder: String) -> List<(String, List<u8>)> {
         if path.ends_with(".mca") {
             // Anvil's second header sector contains per-chunk wall-clock write timestamps only.
             check(bytes.len() >= 8192, "{path}: short region header")
-            for i in 4096usize..8192 {
-                bytes[i] = 0
+            if compare_chunks and kind == "region" {
+                // Async save flush timing changes sector placement (CAL-2285), not stored chunk records.
+                bytes = fixture_chunk_records(bytes, path)
+            } else {
+                for i in 4096usize..8192 {
+                    bytes[i] = 0
+                }
             }
         }
         files.push((path.copy(), bytes))
@@ -2634,25 +2660,53 @@ fn live_east(rig: mut Rig, threads: usize) -> usize {
     return east
 }
 
-fn live(v: Vanilla, rsa: RsaKey, threads: usize) -> (List<String>, List<u8>, List<(String, List<u8>)>) {
+fn plant_scheduled_ticks(rig: mut Rig, x: i32, delay: i64) {
+    rig.console("setblock {x} -60 8 redstone_lamp[lit=true]")
+    rig.server.schedule_tied_tick_for_test(false, BlockPos { x: x, y: -60, z: 8 }, delay)
+    rig.server.schedule_tied_tick_for_test(true, BlockPos { x: x + 1, y: -60, z: 10 }, delay)
+    rig.console("setblock {x + 1} -60 10 water")
+}
+
+fn live(v: Vanilla, rsa: RsaKey, threads: usize, enabled: bool = true, scheduled: bool = false) -> (List<String>, List<u8>, List<(String, List<u8>)>, List<(bool, ScheduledTick)>) {
     set_workers(threads)
     let folder = "cal1580-{threads}"
     // Natural spawns during login consume IDs before seed_entities runs.
     let (made, a) = one_player(v, rsa, folder.copy(), "West", true, some(100))
     var rig = made
     let files = open_fixture_level(mut rig, folder.copy())
+    check(rig.server.live_actor_report() == none and rig.server.live_actor_count() == 1, "WHOLE is not the default")
+    if enabled {
+        rig.server.enable_live_actors()
+    }
+    if scheduled {
+        rig.server.watch_tick_drain_for_test()
+    }
     let b = live_east(mut rig, threads)
     rig.server.seed_entities(123123)
     rig.server.reseed_levels(0, 5779)
+    if scheduled {
+        plant_scheduled_ticks(mut rig, 1, 2)
+        plant_scheduled_ticks(mut rig, 17, 8)
+    }
     rig.console(String("tp East 1024 -60 0"))
     rig.accept_pending(b)
     rig.tick_n(3)
     let west = rig.server.entity_region(0, rig.clients[a].id)
     let east = rig.server.entity_region(0, rig.clients[b].id)
     check(west != none and east != none and west != east, "no live split: {west}, {east}")
+    if enabled {
+        check(rig.server.live_actor_count() == 2, "live actors did not split")
+        println(rig.server.live_actor_report()!)
+    }
     let (logical, actors) = rig.server.lockstep_region_counts()
     println("split fixture: pool={unsafe { workers() }}, logical-owners={logical}, world-actors={actors}")
     var results = List<String>()
+    if scheduled {
+        rig.tick_n(18)
+        for x in [1, 17] {
+            check(answer(mut rig, "execute if block {x} -60 8 redstone_lamp[lit=false]").contains("Test passed"), "queued lamp did not turn off around split at {x}")
+        }
+    }
     rig.console(String("summon pig 1 -60 1 \{Age:-100,Tags:[\"first\"]\}"))
     rig.console(String("summon pig 1025 -60 1 \{Age:-200,Tags:[\"second\"]\}"))
     if threads == 4 {
@@ -2672,20 +2726,45 @@ fn live(v: Vanilla, rsa: RsaKey, threads: usize) -> (List<String>, List<u8>, Lis
     check(age(mut rig, "first").ends_with(": -96") and age(mut rig, "second").ends_with(": -196"), "pig turns")
     check(rig.server.spawn_masks(0).len() == 3, "missing live category masks")
     convoy(rig, east)
+    if scheduled {
+        for x in [1, 17, 1025, 1041] {
+            plant_scheduled_ticks(mut rig, x, 12)
+        }
+        rig.tick_n(20)
+        for x in [1, 17, 1025, 1041] {
+            check(answer(mut rig, "execute if block {x} -60 8 redstone_lamp[lit=false]").contains("Test passed"), "scheduled lamp did not turn off at {x}")
+            check(answer(mut rig, "execute if block {x + 1} -60 11 water").contains("Test passed"), "scheduled water did not flow at {x}")
+        }
+    }
     rig.console("setblock 1 -61 1 stone")
     rig.console("setblock 1025 -61 1 stone")
     stopped(mut rig)
+    var drained = List<(bool, ScheduledTick)>()
+    if scheduled {
+        drained = rig.server.take_tick_drain_for_test()
+        let trigger = drained.find(|pair| not pair.0 and pair.1.x == 1025 and pair.1.z == 8 and pair.1.sub == -1)!.1.trigger
+        for x in [1, 17, 1025, 1041] {
+            check(drained.any(|pair| not pair.0 and pair.1.x == x and pair.1.z == 8 and pair.1.sub == -1 and pair.1.trigger == trigger), "missing tied block tick at {x}")
+            check(drained.any(|pair| pair.0 and pair.1.x == x + 1 and pair.1.z == 10 and pair.1.sub == -1 and pair.1.trigger == trigger), "missing tied fluid tick at {x}")
+        }
+    }
     var lines = List<Entry>()
     files.close(mut lines)
     // Compare the split save before the reopened world's command minecarts record wall-clock
     // times in LastOutput. The callback and merge checks below exercise that reopened world.
-    let world = fixture_world("{WORLDS}/{folder}")
+    let world = fixture_world("{WORLDS}/{folder}", scheduled)
     var bytes = saved(folder, 0, "first")
     bytes.extend(saved(folder, 64, "second"))
     let net = Net.new()!
     let server = open_server(v, net, rsa, "{WORLDS}/{folder}", false)
     let port = server.listen("127.0.0.1", 0)!
     var reopened = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    if enabled {
+        reopened.server.enable_live_actors()
+    }
+    if scheduled {
+        reopened.server.watch_tick_drain_for_test()
+    }
     reopened.server.seed_entities(991)
     reopened.server.reseed_levels(0, 5780)
     reopened.console("gamerule spawn_mobs false")
@@ -2746,15 +2825,25 @@ fn live(v: Vanilla, rsa: RsaKey, threads: usize) -> (List<String>, List<u8>, Lis
         }
     }
     check(spawned, "no natural spawns to compare")
+    if scheduled {
+        plant_scheduled_ticks(mut reopened, 1, 10)
+    }
     reopened.console(String("tp East 4 -60 0"))
     reopened.accept_pending(e)
     step(mut reopened, mut results)
     step(mut reopened, mut results)
     check(reopened.server.entity_region(0, reopened.clients[w].id) == none, "no live merge")
+    check(reopened.server.live_actor_count() == 1, "live actor did not retire")
+    if scheduled {
+        reopened.tick_n(12)
+        let merged_ticks = reopened.server.take_tick_drain_for_test()
+        check(merged_ticks.any(|pair| not pair.0 and pair.1.x == 1 and pair.1.z == 8 and pair.1.sub == -1), "merge lost the queued block tick")
+        drained.extend(merged_ticks)
+    }
     convoy(reopened, none)
     results.push(age(mut reopened, "second"))
     stopped(mut reopened)
-    return (results, bytes, world)
+    return (results, bytes, world, drained)
 }
 
 fn diagnostics(v: Vanilla, rsa: RsaKey, threads: usize, trace: bool, tape: bool) -> (List<String>, String, String) {
@@ -2908,10 +2997,22 @@ pub fn main() {
     let hits = remote_hits(v, rsa, true)
     check(control == hits, "remote hit changed a shooter before delivery: {control}, {hits}")
     projectiles(v, rsa)
-    let (one, saved_one, world_one) = live(v, rsa, 1)
+    live_equivalence(v, rsa, original, false)
+    live_equivalence(v, rsa, original, true)
+    println("ok")
+}
+
+fn live_equivalence(v: Vanilla, rsa: RsaKey, original: usize, scheduled: bool) {
+    let (one, saved_one, world_one, drained_one) = live(v, rsa, 1, scheduled: scheduled)
     markers()
-    let (many, saved_many, world_many) = live(v, rsa, 4)
+    let (many, saved_many, world_many, drained_many) = live(v, rsa, 4, scheduled: scheduled)
     markers()
+    let (baseline, saved_baseline, world_baseline, drained_baseline) = live(v, rsa, 1, false, scheduled)
+    if scheduled {
+        check(drained_baseline == drained_one and drained_one == drained_many, "live scheduled drain order differs")
+    }
+    check(one == baseline and saved_one == saved_baseline and world_one == world_baseline, "observers changed the coordinator's results or saved bytes")
+    println("default and opt-in coordinator results and world saves match")
     set_workers(original)
     check(one.len() == many.len(), "different number of ticks")
     for i in 0..one.len() {
@@ -2922,6 +3023,9 @@ pub fn main() {
     for i in 0..world_one.len() {
         check(world_one[i] == world_many[i], "split fixture: {world_one[i].0} differs from {world_many[i].0}")
     }
-    println("split fixture: identical region, entity and level saves ({world_one.len()} files)")
-    println("ok")
+    if scheduled {
+        println("split fixture: identical stored region chunks, entity and level saves ({world_one.len()} files)")
+    } else {
+        println("split fixture: identical region, entity and level saves ({world_one.len()} files)")
+    }
 }

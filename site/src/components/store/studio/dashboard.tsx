@@ -1,6 +1,6 @@
 'use client';
 
-// The creator dashboard: the publisher's projects, from their uploads and this browser's drafts,
+// The creator dashboard: the publisher's projects, from their uploads and drafts,
 // filtered by state.
 
 import Link from 'next/link';
