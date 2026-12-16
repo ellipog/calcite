@@ -33,13 +33,20 @@ import std.bytes.{from_hex, hex}
 import std.fs.{FileLock, FsError, Kind, create_new, kind, make_dir_all, read, remove_file, rename_synced, try_lock}
 import std.hash.{sha256}
 import std.json.{Json}
+import std.math.{log, log1p}
 import std.sqlite.{Database, SqliteError, Value}
 
 /// The catalog format this store reads and writes, as its `PRAGMA user_version`. Format 3 adds
 /// listing images (CAL-1954), and format 4 each review's inspection notes and decision feedback
-/// and the featured shelves (CAL-1955, CAL-2044). A format 2 or 3 catalog is brought to it, a
-/// format at a time, when the store opens it.
-pub const CATALOG_FORMAT: i64 = 6
+/// and the featured shelves (CAL-1955, CAL-2044), format 5 creator projects (CAL-1956), and format
+/// 6 each review's listing page and the download counts (CAL-2253), format 7 when each creator
+/// project last changed and the publisher profiles (CAL-2248), and format 8 why each release was
+/// withdrawn (CAL-2284). A format 2 to 7 catalog is brought to it, a format at a time, when the
+/// store opens it.
+pub const CATALOG_FORMAT: i64 = 8
+
+/// The days of downloads a listing's trend is scored from.
+pub const TREND_DAYS: i64 = 14
 
 /// The longest feedback an admin gives with a decision, in characters.
 pub const FEEDBACK_MAX: usize = 4096
@@ -168,6 +175,12 @@ pub struct Listed {
     pub published: i64
     /// The plugin ID's approved images: its icon, then its gallery in order (CAL-1954).
     pub media: List<MediaRow>
+    /// What the directory serves beside the entry, as `page_json` gives it, or none for a
+    /// release staged before catalog format 6.
+    pub page: Json? = none
+    /// The plugin ID's downloads, of every release, and its trend, as `counted` gives them.
+    pub downloads: i64 = 0
+    pub trend: i64 = 0
 }
 
 /// Everything the catalog keeps about one review that an admin reviews it by (CAL-1955).
@@ -257,7 +270,7 @@ fn prepare(db: Database) ! StoreError {
     if format == CATALOG_FORMAT {
         return
     }
-    if format >= 2 and format <= 5 {
+    if format >= 2 and format <= 7 {
         // A format at a time, each in one transaction, so a catalog is always one format: one
         // stopped between two is brought the rest of the way when it next opens.
         if format == 2 {
@@ -268,6 +281,12 @@ fn prepare(db: Database) ! StoreError {
         }
         if format < 5 {
             try add_creator_projects(db)
+        }
+        if format < 6 {
+            try add_listing_pages(db)
+        }
+        if format < 7 {
+            try add_studio(db)
         }
         try add_withdrawals(db)
         return
@@ -372,7 +391,47 @@ fn prepare(db: Database) ! StoreError {
     try add_media(db)
     try add_review_details(db)
     try add_creator_projects(db)
+    try add_listing_pages(db)
+    try add_studio(db)
     try add_withdrawals(db)
+}
+
+// Format 5 to 6 (CAL-2253): `page`, what the directory serves beside the entry, as `page_json`
+// gives it, or null for a review staged before. downloads: how many times each release's blob
+// was served whole on each day, by Unix day, with nothing about who fetched it.
+fn add_listing_pages(db: Database) ! StoreError {
+    try db.execute_script(#"
+        BEGIN;
+        ALTER TABLE reviews ADD COLUMN page TEXT;
+        CREATE TABLE downloads (
+            id TEXT NOT NULL,
+            release TEXT NOT NULL,
+            day INTEGER NOT NULL,
+            count INTEGER NOT NULL CHECK(count >= 1),
+            PRIMARY KEY(id,release,day)
+        );
+        PRAGMA user_version = 6;
+        COMMIT;
+        "#)
+}
+
+// Format 6 to 7 (CAL-2248): `updated`, when a creator project was last created or changed, in
+// Unix seconds, 0 for one from before. creator_profiles: each publisher's profile, as
+// `directory.routes.profile_in` gives it, and when it was last set.
+fn add_studio(db: Database) ! StoreError {
+    try db.execute_script(#"
+        BEGIN;
+        ALTER TABLE creator_projects ADD COLUMN updated INTEGER NOT NULL DEFAULT 0;
+        CREATE TABLE creator_profiles (
+            provider TEXT NOT NULL,
+            account TEXT NOT NULL,
+            profile TEXT NOT NULL,
+            updated INTEGER NOT NULL,
+            PRIMARY KEY(provider,account)
+        );
+        PRAGMA user_version = 7;
+        COMMIT;
+        "#)
 }
 
 fn add_creator_projects(db: Database) ! StoreError {
@@ -393,7 +452,7 @@ fn add_creator_projects(db: Database) ! StoreError {
         "#)
 }
 
-// Format 5 to 6: why a release was withdrawn (CAL-2284). `revoked_reason` is the admin's reason,
+// Format 7 to 8: why a release was withdrawn (CAL-2284). `revoked_reason` is the admin's reason,
 // or null for a revoke given none, and `taken_down` is 1 when it was taken down, which also
 // removed its bytes.
 fn add_withdrawals(db: Database) ! StoreError {
@@ -401,7 +460,7 @@ fn add_withdrawals(db: Database) ! StoreError {
         BEGIN;
         ALTER TABLE reviews ADD COLUMN revoked_reason TEXT CHECK(revoked_reason IS NULL OR revoked_at IS NOT NULL);
         ALTER TABLE reviews ADD COLUMN taken_down INTEGER NOT NULL DEFAULT 0 CHECK(taken_down = 0 OR (taken_down = 1 AND revoked_at IS NOT NULL));
-        PRAGMA user_version = 6;
+        PRAGMA user_version = 8;
         COMMIT;
         "#)
 }
@@ -612,18 +671,53 @@ impl DirectoryStore {
 
     pub fn create_creator_project(self, owner: Owner, id: String, listing: Json) -> bool ! StoreError {
         return (try self.db.execute(#"
-            INSERT OR IGNORE INTO creator_projects (provider,account,id,revision,listing)
-            SELECT ?,?,?,1,? WHERE (SELECT count(*) FROM creator_projects WHERE provider=? AND account=?) < 100
+            INSERT OR IGNORE INTO creator_projects (provider,account,id,revision,listing,updated)
+            SELECT ?,?,?,1,?,unixepoch() WHERE (SELECT count(*) FROM creator_projects WHERE provider=? AND account=?) < 100
             "#, [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(id.copy()),
             Value.Text("{listing}"), Value.Text(owner.provider.copy()), Value.Text(owner.account.copy())])) == 1
     }
 
     pub fn update_creator_project(self, owner: Owner, id: String, revision: i64, listing: Json) -> bool ! StoreError {
         return (try self.db.execute(#"
-            UPDATE creator_projects SET listing=?,revision=revision+1
+            UPDATE creator_projects SET listing=?,revision=revision+1,updated=unixepoch()
             WHERE provider=? AND account=? AND id=? AND revision=? AND revision<2147483647
             "#, [Value.Text("{listing}"), Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()),
             Value.Text(id.copy()), Value.Int(revision)])) == 1
+    }
+
+    /// The publisher's projects, or the one with ID `id` when it isn't empty, each with its `id`,
+    /// `revision` and when it last changed, `updated`, the newest first, for the creator pages
+    /// (CAL-2248).
+    pub fn studio_projects(self, owner: Owner, id: String) -> List<Json> ! StoreError {
+        var items: List<Json> = []
+        for row in try self.db.query(#"
+            SELECT json_set(listing,'$.id',id,'$.revision',revision,'$.updated',updated) FROM creator_projects
+            WHERE provider=? AND account=? AND (?='' OR id=?) ORDER BY updated DESC, id LIMIT 100
+            "#, [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(id.copy()), Value.Text(id.copy())]) {
+            items.push(try json_record(row[0].as_text() ?? String()))
+        }
+        return items
+    }
+
+    /// Removes the publisher's project with ID `id`: false when they have none. Its uploads stay.
+    pub fn remove_creator_project(self, owner: Owner, id: String) -> bool ! StoreError {
+        return (try self.db.execute("DELETE FROM creator_projects WHERE provider=? AND account=? AND id=?",
+            [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(id.copy())])) == 1
+    }
+
+    /// The publisher's profile, or none before they set one.
+    pub fn creator_profile(self, owner: Owner) -> Json? ! StoreError {
+        let row = try self.db.query_one("SELECT profile FROM creator_profiles WHERE provider=? AND account=?",
+            [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy())]) else return none
+        return some(try json_record(row[0].as_text() ?? String()))
+    }
+
+    /// Sets the publisher's profile at `now`, in place of the one before.
+    pub fn set_creator_profile(self, owner: Owner, profile: Json, now: i64) ! StoreError {
+        _ = try self.db.execute(#"
+            INSERT INTO creator_profiles (provider,account,profile,updated) VALUES (?,?,?,?)
+            ON CONFLICT(provider,account) DO UPDATE SET profile=excluded.profile,updated=excluded.updated
+            "#, [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text("{profile}"), Value.Int(now)])
     }
 
     pub fn creator_upload_snapshot(self, owner: Owner, id: String, revision: i64) -> Json? ! StoreError {
@@ -736,9 +830,17 @@ impl DirectoryStore {
         }
         let ci_json = if let c = ci { Value.Text(try ci_text(c.copy())) } else { Value.Null }
         let notes = try notes_text(inspected.notes.copy())
+        let page = if let p = draft.page {
+            match canonical(p.copy()) {
+                ok(t) => Value.Text(t),
+                err(_) => fail StoreError.InvalidRecord,
+            }
+        } else {
+            Value.Null
+        }
         try self.write_incoming(bytes)
         try self.db.begin()
-        let staged = match self.stage_incoming(draft.key, draft.size, text, notes, route, ci, ci_json, uploader, now, loc, creator_submission) {
+        let staged = match self.stage_incoming(draft.key, draft.size, text, notes, page, route, ci, ci_json, uploader, now, loc, creator_submission) {
             ok(s) => s,
             err(e) => {
                 try self.end()
@@ -755,7 +857,7 @@ impl DirectoryStore {
 
     // In a transaction, with the upload in staging/incoming: uses up a CI upload's token, then
     // keeps the upload and its review, or removes it and says why not.
-    fn stage_incoming(self, key: Review, size: u64, draft: String, notes: String, route: Route, ci: CiSource?, ci_json: own Value, uploader: Owner, now: i64, loc: Locale, creator_submission: String?) -> Staged ! StoreError {
+    fn stage_incoming(self, key: Review, size: u64, draft: String, notes: String, page: own Value, route: Route, ci: CiSource?, ci_json: own Value, uploader: Owner, now: i64, loc: Locale, creator_submission: String?) -> Staged ! StoreError {
         if let c = ci {
             _ = try self.db.execute("DELETE FROM ci_tokens WHERE replay_until < ?", [Value.Int(now)])
             let fresh = try self.db.execute("INSERT INTO ci_tokens(token_id,replay_until) VALUES(?,?) ON CONFLICT(token_id) DO NOTHING",
@@ -790,9 +892,9 @@ impl DirectoryStore {
         }
         try self.keep(key.sha256.copy())
         _ = try self.db.execute(#"
-            INSERT INTO reviews(sha256,id,release,provider,account,size,route,ci,draft,staged_at,notes,creator_submission) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+            INSERT INTO reviews(sha256,id,release,provider,account,size,route,ci,draft,staged_at,notes,creator_submission,page) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(sha256) DO UPDATE SET provider=excluded.provider,account=excluded.account,route=excluded.route,
-                ci=excluded.ci,staged_at=excluded.staged_at,notes=excluded.notes,
+                ci=excluded.ci,staged_at=excluded.staged_at,notes=excluded.notes,page=coalesce(page, excluded.page),
                 feedback=CASE WHEN provider<>excluded.provider OR account<>excluded.account THEN NULL ELSE feedback END,
                 creator_submission=CASE WHEN provider<>excluded.provider OR account<>excluded.account THEN excluded.creator_submission ELSE coalesce(creator_submission, excluded.creator_submission) END
             WHERE decision='pending' OR (decision='approved' AND entry IS NULL AND revoked_at IS NULL
@@ -801,7 +903,7 @@ impl DirectoryStore {
             [Value.Text(key.sha256.copy()), Value.Text(key.id.copy()), Value.Text(key.version.copy()),
                 Value.Text(publisher.provider.copy()), Value.Text(publisher.account.copy()), Value.Int(i64.wrap(size)),
                 Value.Text(String(route_name(route))), ci_json, Value.Text(draft.copy()), Value.Int(now), Value.Text(notes.copy()),
-                if let source = creator_submission { Value.Text(source.copy()) } else { Value.Null }])
+                if let source = creator_submission { Value.Text(source.copy()) } else { Value.Null }, page])
         let saved = try self.review(key.sha256.copy()) else fail StoreError.InvalidRecord
         if not saved.matches(key) { fail StoreError.InvalidRecord }
         return Staged.Accepted(saved)
@@ -1688,7 +1790,7 @@ impl DirectoryStore {
     pub fn listings(self, after: String?, limit: usize) -> List<Listed> ! StoreError {
         let from = if let a = after { Value.Text(a.copy()) } else { Value.Null }
         let rows = try self.db.query(#"
-            SELECT r.entry,r.publication_order,o.provider,o.account,r.id,r.release,r.published_at FROM reviews r JOIN owners o ON o.id = r.id
+            SELECT r.entry,r.publication_order,o.provider,o.account,r.id,r.release,r.published_at,r.page FROM reviews r JOIN owners o ON o.id = r.id
             WHERE r.published=1 AND r.revoked_at IS NULL AND (?1 IS NULL OR r.id > ?1)
             AND r.publication_order = (SELECT max(publication_order) FROM reviews WHERE id = r.id AND published=1 AND revoked_at IS NULL)
             ORDER BY r.id LIMIT ?2
@@ -1699,7 +1801,7 @@ impl DirectoryStore {
     /// The plugin ID's published releases not revoked, newest first in publication order.
     pub fn listing(self, id: String) -> List<Listed> ! StoreError {
         let rows = try self.db.query(#"
-            SELECT r.entry,r.publication_order,o.provider,o.account,r.id,r.release,r.published_at FROM reviews r JOIN owners o ON o.id = r.id
+            SELECT r.entry,r.publication_order,o.provider,o.account,r.id,r.release,r.published_at,r.page FROM reviews r JOIN owners o ON o.id = r.id
             WHERE r.id=? AND r.published=1 AND r.revoked_at IS NULL ORDER BY r.publication_order DESC
             "#, [Value.Text(id.copy())])
         return try self.with_media(try listed_rows(rows))
@@ -1766,6 +1868,40 @@ impl DirectoryStore {
         if key.sha256 != digest or key.id != id or key.version != version { return none }
         key.decision = Decision.ManuallyApproved
         return some(Download { release: key, bytes: bytes })
+    }
+
+    /// Counts one download of `release`, its blob served whole at `now`, on that Unix day.
+    pub fn count_download(self, release: Review, now: i64) ! StoreError {
+        _ = try self.db.execute("INSERT INTO downloads(id,release,day,count) VALUES(?,?,?,1) ON CONFLICT(id,release,day) DO UPDATE SET count=count+1",
+            [Value.Text(release.id.copy()), Value.Text(release.version.copy()), Value.Int(unix_day(now))])
+    }
+
+    /// `listed` with each one's downloads: its plugin ID's, of every release, and its trend at
+    /// `now`, as `trend_score` scores the ID's last `TREND_DAYS` days, today last.
+    pub fn counted(self, listed: own List<Listed>, now: i64) -> List<Listed> ! StoreError {
+        var out = listed
+        let today = unix_day(now)
+        var i: usize = 0
+        while i < out.len() {
+            let id = Value.Text(out[i].id.copy())
+            let total = try self.db.query_one("SELECT coalesce(sum(count),0) FROM downloads WHERE id=?", [id.copy()]) else fail StoreError.InvalidRecord
+            let downloads = total[0].as_int() else fail StoreError.InvalidRecord
+            out[i].downloads = downloads
+            var daily: List<i64> = []
+            for _ in 0..TREND_DAYS {
+                daily.push(0)
+            }
+            let rows = try self.db.query("SELECT day,sum(count) FROM downloads WHERE id=?1 AND day>?2 AND day<=?3 GROUP BY day",
+                [id, Value.Int(today - TREND_DAYS), Value.Int(today)])
+            for row in rows {
+                let day = row[0].as_int() else fail StoreError.InvalidRecord
+                let n = row[1].as_int() else fail StoreError.InvalidRecord
+                daily[usize.wrap(day - today + TREND_DAYS - 1)] = n
+            }
+            out[i].trend = trend_score(daily)
+            i += 1
+        }
+        return out
     }
 }
 
@@ -1893,6 +2029,42 @@ pub fn feedback_problem(text: String) -> String? {
     }
 }
 
+/// The Unix day of `at`, in Unix seconds: the days since 1970-01-01 UTC.
+pub fn unix_day(at: i64) -> i64 {
+    return if at >= 0 { at / 86400 } else { (at - 86399) / 86400 }
+}
+
+/// How fast downloads are rising, from each day's downloads, oldest first and today last: the
+/// last seven days against the seven before. Each of the last seven is capped at twice their
+/// median, and at least 5, so one day's burst counts little, and later days count more. A prior
+/// of 70 downloads and a bound on the rise keep a few first downloads from leading. A thousand
+/// times the score, rounded.
+pub fn trend_score(daily: List<i64>) -> i64 {
+    var days: List<i64> = []
+    var previous: i64 = 0
+    let n = daily.len()
+    for (i, d) in daily.enumerate() {
+        if i + 7 >= n {
+            days.push(d.max(0))
+        } else if i + 14 >= n {
+            previous += d.max(0)
+        }
+    }
+    while days.len() < 7 {
+        days.insert(0, 0)
+    }
+    var sorted = days.copy()
+    sorted.sort()
+    let cap = (sorted[3] * 2).max(5)
+    var weighted: i64 = 0
+    for (i, d) in days.enumerate() {
+        weighted += d.min(cap) * i64.wrap(u64(i + 1))
+    }
+    let recent = f64.nearest(weighted) / 4.0
+    let lift = log((recent + 70.0) / (f64.nearest(previous) + 70.0)).max(-1.0).min(1.0)
+    return i64.saturate(((log1p(recent) + lift) * 1000.0 + 0.5).floor())
+}
+
 fn listed_rows(rows: List<List<Value>>) -> List<Listed> ! StoreError {
     var out: List<Listed> = []
     for row in rows {
@@ -1906,7 +2078,15 @@ fn listed_rows(rows: List<List<Value>>) -> List<Listed> ! StoreError {
         let id = row[4].as_text() else fail StoreError.InvalidRecord
         let release = row[5].as_text() else fail StoreError.InvalidRecord
         let published = row[6].as_int() else fail StoreError.InvalidRecord
-        out.push(Listed { entry: entry, owner: owner, order: order, id: id, release: release, published: published, media: List<MediaRow>() })
+        let page = if let page_text = row[7].as_text() {
+            match parse_strict(page_text) {
+                ok(p) => some(p),
+                err(_) => fail StoreError.InvalidRecord,
+            }
+        } else {
+            none
+        }
+        out.push(Listed { entry: entry, owner: owner, order: order, id: id, release: release, published: published, media: List<MediaRow>(), page: page })
     }
     return out
 }
