@@ -14,6 +14,10 @@ export const STORE_PT: StoreDict = {
 		viewPort: 'Ver port',
 		preview: 'Prévia {n}',
 	},
+	event: {
+		browse: 'Ver {n} participações',
+		browseOne: 'Ver 1 participação',
+	},
 	browse: {
 		heading: 'Explorar',
 		results: 'Resultados',
@@ -263,6 +267,14 @@ export const STORE_PT: StoreDict = {
 		save: 'Salvar listas',
 		shelvesSaved: 'Listas salvas',
 		shelfN: 'Lista {n}',
+		event: 'Evento',
+		addEvent: 'Adicionar evento',
+		removeEvent: 'Remover evento',
+		placement: 'Posição',
+		placements: { feature: 'No lugar das listas', strip: 'Acima das listas' },
+		starts: 'Começa',
+		ends: 'Termina',
+		art: 'Imagem',
 		problems: {
 			shelves: 'No máximo {n} listas',
 			items: '{shelf}: de 1 a {n} plugins',
@@ -270,6 +282,8 @@ export const STORE_PT: StoreDict = {
 			duplicateId: 'O ID de lista {id} é usado mais de uma vez',
 			title: '{shelf}: o título em {language} precisa de 1 a {n} caracteres',
 			duplicateItem: '{shelf}: {item} aparece mais de uma vez',
+			dates: '{shelf}: indique um início e um fim igual ou posterior',
+			art: '{shelf}: a imagem precisa de um endereço https',
 		},
 	},
 	studio: {

@@ -14,6 +14,10 @@ export const STORE_ZH: StoreDict = {
 		viewPort: '查看移植',
 		preview: '预览 {n}',
 	},
+	event: {
+		browse: '浏览 {n} 个参赛作品',
+		browseOne: '浏览 1 个参赛作品',
+	},
 	browse: {
 		heading: '浏览',
 		results: '结果',
@@ -258,6 +262,14 @@ export const STORE_ZH: StoreDict = {
 		save: '保存精选列表',
 		shelvesSaved: '精选列表已保存',
 		shelfN: '列表 {n}',
+		event: '活动',
+		addEvent: '添加活动',
+		removeEvent: '移除活动',
+		placement: '位置',
+		placements: { feature: '替代精选列表', strip: '在精选列表上方' },
+		starts: '开始',
+		ends: '结束',
+		art: '配图',
 		problems: {
 			shelves: '最多 {n} 个精选列表',
 			items: '{shelf}：需要 1 到 {n} 个插件',
@@ -265,6 +277,8 @@ export const STORE_ZH: StoreDict = {
 			duplicateId: '列表 ID {id} 重复使用',
 			title: '{shelf}：{language}标题需要 1 到 {n} 个字符',
 			duplicateItem: '{shelf}：{item} 重复列出',
+			dates: '{shelf}：请填写开始日期和不早于它的结束日期',
+			art: '{shelf}：配图需要 https 地址',
 		},
 	},
 	studio: {

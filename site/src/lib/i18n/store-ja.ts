@@ -14,6 +14,10 @@ export const STORE_JA: StoreDict = {
 		viewPort: '移植を見る',
 		preview: 'プレビュー {n}',
 	},
+	event: {
+		browse: '{n} 件の参加作品を見る',
+		browseOne: '1 件の参加作品を見る',
+	},
 	browse: {
 		heading: '一覧',
 		results: '検索結果',
@@ -258,6 +262,14 @@ export const STORE_JA: StoreDict = {
 		save: '特集リストを保存',
 		shelvesSaved: '特集リストを保存しました',
 		shelfN: 'リスト {n}',
+		event: 'イベント',
+		addEvent: 'イベントを追加',
+		removeEvent: 'イベントを削除',
+		placement: '表示位置',
+		placements: { feature: 'リストの代わりに表示', strip: 'リストの上に表示' },
+		starts: '開始日',
+		ends: '終了日',
+		art: 'アート',
 		problems: {
 			shelves: '特集リストは {n} 個まで',
 			items: '{shelf}：プラグインは 1 から {n} 個まで',
@@ -265,6 +277,8 @@ export const STORE_JA: StoreDict = {
 			duplicateId: 'リスト ID {id} が重複しています',
 			title: '{shelf}：{language}のタイトルは 1 から {n} 文字',
 			duplicateItem: '{shelf}：{item} が重複しています',
+			dates: '{shelf}: 開始日と、それ以降の終了日を指定してください',
+			art: '{shelf}: アートには https のアドレスが必要です',
 		},
 	},
 	studio: {
