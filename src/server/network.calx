@@ -82,7 +82,10 @@ import plugin.isolation.{Clocked}
 import plugin.stats.{NO_PLUGIN, PluginRow, PluginTick, SLOT_COMMAND, SLOT_MOB_ACT, SLOT_MOB_GOAL, SLOT_MOB_SENSE, SLOT_RPC, SLOT_SUGGEST, slot_name as plugin_slot_name}
 import plugin.rpc_methods.{RpcMethod, error_data as rpc_error_data}
 import plugin.services.{mix as seed_mix}
-import plugin.virtual.{Spec, VirtualOp, is_fake_id}
+import plugin.virtual.{Spec, VirtualOp, is_fake_id, object_handle}
+import plugin.virtual_dialog.{Dialog, action_path, wire_dialog}
+import plugin.abi_v1.{CALL_KIND_DIALOG}
+import protocol.common.{ServerboundCustomClickAction}
 import plugin.virtual_hud.{HudView}
 import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
 import server.fake_entities.{FakeEntities, ShownEntity}
@@ -820,6 +823,7 @@ struct Connection {
     // (CAL-2075).
     fake_entities: FakeEntities = FakeEntities {}
     virtual_camera: i32? = none
+    virtual_dialog: (u64, u64, Dialog)? = none
     virtual_borders: SortedMap<u64, ClientboundInitializeBorder> = SortedMap<u64, ClientboundInitializeBorder>()
     virtual_hud: SortedMap<u64, HudView> = SortedMap<u64, HudView>()
 }
@@ -2514,7 +2518,6 @@ struct ActiveLocated {
 }
 
 struct MobTurn {
-    owner: usize
     at: usize = 0
     list: Box<Entities> = Box(Entities())
     blocks: Box<Level>
@@ -2536,6 +2539,7 @@ impl MobTurn {
 struct MobViews {
     owners: List<MobTurn?> = List<MobTurn?>()
     terrain: Shared<MobTerrain>? = none
+    wave: List<MobTurn>? = none
 }
 
 // A search found ahead of the turn of the mob `id`, what it asks for, then what it found
@@ -5407,6 +5411,7 @@ pub struct Network {
     // The rescue journal's batches (CAL-1039): the ticks between them, 0 where it's off, the
     // ticks to the next, how many there have been, and elapsed-tick progress tracking (CAL-1761).
     journal_every: i32 = 0
+    deterministic_saves: bool = false
     journal_in: i32 = 0
     journal_batches: u64 = 0
     journal_server_tick: u64 = 0
@@ -5675,6 +5680,7 @@ pub struct Network {
     // Whether a connection may be shown a plugin's fake entity, so a server where none is looks
     // at none (CAL-2075).
     fake_entities_shown: bool = false
+    dialog_sequence: u64 = 0
     // How far the mobs riding each vehicle of the groups read together since the trackers were
     // last looked at are seen, by the vehicle's ID, `group_rider_ranges`, counted as it's added
     // before they are (CAL-742).
@@ -6914,6 +6920,9 @@ impl Network {
         self.close_screens_for_restart()
         for slot in 0..self.connections.len() {
             var con = self.connections[slot].take() else continue
+            if con.virtual_dialog.take() != none and con.outbound == State.Play {
+                self.send(mut con, ClientboundClearDialog {}, State.Play)
+            }
             if not in_world(con) and not con.closing and not con.gone {
                 if con.phase == Phase.Login or con.phase == Phase.Configuration {
                     let loc = if con.phase == Phase.Configuration { self.player_locale(con) } else { self.locale }
@@ -8016,6 +8025,7 @@ fn note_bar(bars: mut List<Uuid>, packet: List<u8>) {
         ok(b) => b,
         err(_) => return,
     }
+    if operation != 0 and operation != 1 { return }
     var kept = List<Uuid>()
     for b in bars {
         if b != bar {
@@ -8759,7 +8769,8 @@ impl Network {
     /// and otherwise in Anvil's region files in its folder (CAL-1716). Opened again, as when a
     /// dimension's added, a dimension a thread already reads keeps its level as it is, its store
     /// refused to a second thread (CAL-1827).
-    pub fn open_world(mut self, regions: List<String>) {
+    pub fn open_world(mut self, regions: List<String>, deterministic_saves: bool = false) {
+        self.deterministic_saves = deterministic_saves
         var all_jobs = List<ChunkJobs?>()
         var reads = false
         // The world's `generated` folder, whose templates its generators read before the data's,
@@ -8825,6 +8836,7 @@ impl Network {
                                     }
                                 }
                                 var j = ChunkJobs.with_store(store, made.copy(), self.world.dims[d].gen.copy(), waker, self.world.settings.chunk_workers)
+                                if deterministic_saves { j.enable_deterministic_saves() }
                                 if let hook = terrain { j.bind_terrain(hook, self.link.recording()) }
                                 if let path = self.world.settings.stage_times {
                                     j.set_stage_times(if d == 0 { path.copy() } else { "{path}.{d}" })
@@ -12361,6 +12373,13 @@ impl Network {
         return self.regions.actors.len() - 1
     }
 
+    pub fn live_actor_turns(self) -> u64 {
+        if let actors = self.live_actors {
+            return actors.turn_count()
+        }
+        return 0
+    }
+
     fn tick_with_live_actors(mut self, now: u64) -> bool {
         let start = unsafe { Instant.now() }
         if not self.packet_phase(now) {
@@ -12369,9 +12388,6 @@ impl Network {
         let packets = unsafe { Instant.now() }
         self.global_phase(now)
         let global = unsafe { Instant.now() }
-        if let actors = mut self.live_actors {
-            actors.observe(self.regions.layout)
-        }
         self.world_phase(now)
         let world = unsafe { Instant.now() }
         self.barrier()
@@ -12458,6 +12474,9 @@ impl Network {
             self.profiler.mark_flag(FLAG_JOURNAL)
         }
         self.journal_tick()
+        if self.deterministic_saves and self.ticks % 20 == 0 {
+            for d in self.all_levels() { self.levels[d].chunk_save_point() }
+        }
         self.profiler.add_phase_since(PHASE_PERSISTENCE, p_save_0)
         // Trim the main thread allocator only after chunk/IO activity settles for
         // `ALLOC_IDLE_TICKS` quiet ticks using `cx_alloc_idle()` (`trim_all(0)`), avoiding
@@ -37501,6 +37520,9 @@ impl Network {
         // Never run past a callback on the same queue. Commands, riders and
         // pre-tick hooks run alone; re-read the heads after each such turn.
         var views = MobViews()
+        if let actors = self.live_actors {
+            actors.require_owners(self.entities[d]!.regions!.value.ids)
+        }
         loop {
             var ready = List<usize>()
             var coordinator: usize? = none
@@ -37567,16 +37589,18 @@ impl Network {
         var base = self.levels[d].lend_random()
         var es = self.take_entities(d)
         var regions = es.regions.take() else panic("missing entity owners")
-        var turns = List<MobTurn>()
+        var turns = views.wave.take() ?? List<MobTurn>()
+        var global: MobTurn? = none
+        let global_first = self.live_actors != none and ready[0] == 0
         for k in ready {
             while views.owners.len() <= k {
                 views.owners.push(none)
             }
-            if views.owners[k] == none {
+            let cached = views.owners[k].take()
+            if cached == none {
                 regions.value.mob_views += 1
-                views.owners[k] = some(MobTurn { owner: k, blocks: Box(Level.new(0, 0)) })
             }
-            var turn = views.owners[k].take()!
+            var turn = cached ?? MobTurn { blocks: Box(Level.new(0, 0)) }
             turn.players = regions.value.followers(k, now)
             self.levels[d].mob_view(mut turn.blocks, terrain)
             es.list.begin_owner(k)
@@ -37596,25 +37620,32 @@ impl Network {
             if self.profiler.active {
                 turn.elapsed = self.profiler.clock_ns() - start
             }
-            turns.push(turn)
+            if global_first and k == 0 {
+                global = some(turn)
+            } else {
+                turns.push(turn)
+            }
         }
         views.terrain = some(terrain)
-        if turns.len() <= 1 {
-            for turn in mut turns {
-                turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
-            }
-        } else {
-            parallel for turn in mut turns {
-                turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
-            }
+        if let actors = mut self.live_actors {
+            actors.count_turns(turns.len())
+        }
+        if let turn = mut global {
+            turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
+        }
+        parallel for turn in mut turns {
+            turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
         }
         // Publish all completed stages before any callback can visit a row.
         // The next wave starts only after their effects and resumes have run.
-        regions.value.mob_width = regions.value.mob_width.max(turns.len())
+        regions.value.mob_width = regions.value.mob_width.max(ready.len())
         turns.reverse()
-        while let done = turns.pop() {
-            var turn = done
-            let k = turn.owner
+        for k in ready {
+            var turn = if global_first and k == 0 {
+                global.take()!
+            } else {
+                turns.pop()!
+            }
             self.levels[d].accept_mob_reads(turn.blocks.value)
             self.levels[d].accept_rule_skips(mut turn.blocks.value)
             var used = turn.list.value.level_random.take()!
@@ -37623,6 +37654,7 @@ impl Network {
             es.list.publish_turn(k, turn.at, mut turn.list.value, turn.sample, turn.elapsed)
             views.owners[k] = some(turn)
         }
+        views.wave = some(turns)
         es.regions = some(regions)
         self.levels[d].give_back_random(base)
         self.put_entities(d, es)
@@ -77848,6 +77880,7 @@ impl Network {
             } else if action == "show_dialog" {
                 let dialog = event.find("dialog") else continue
                 let holder = dialog_holder(dialog, self.world.registries)
+                con.virtual_dialog = none
                 self.send(mut con, ClientboundShowDialog { dialog: holder }, State.Play)
             }
         }
@@ -78693,10 +78726,14 @@ impl Network {
     fn test_block_action(mut self, con: mut Connection, t: ServerboundTestInstanceBlockAction) {
         let d = con.player.dim
         let (x, y, z) = (t.pos.x, t.pos.y, t.pos.z)
+        let test = match t.test {
+            some(id) => some(id.to_string()),
+            none => none,
+        }
         if t.action == 0 or t.action == 1 {
             var status = Component.translatable("test_instance.description.no_test", []).colored("red")
             var size: TestSize? = none
-            if let id = t.test {
+            if let id = test.copy() {
                 if let def = self.test_def_named(id.copy()) {
                     status = test_described(def.copy())
                     if t.action == 1 {
@@ -78719,7 +78756,7 @@ impl Network {
         let had = self.test_block_at(d, x, y, z) ?? TestBlock {}
         let statuses = ["cleared", "running", "finished"]
         let status = if t.status >= 1 and t.status <= 2 { statuses[usize.wrap(t.status)] } else { "cleared" }
-        let b = TestBlock { test: t.test.copy(), size: (t.size.x, t.size.y, t.size.z), rotation: ((t.rotation % 4) + 4) % 4, ignore_entities: t.ignore_entities, status: String(status), error: if let e = t.error_message { some(e.to_nbt()) } else { none }, errors: had.errors.copy() }
+        let b = TestBlock { test: test, size: (t.size.x, t.size.y, t.size.z), rotation: ((t.rotation % 4) + 4) % 4, ignore_entities: t.ignore_entities, status: String(status), error: if let e = t.error_message { some(e.to_nbt()) } else { none }, errors: had.errors.copy() }
         self.set_test_block(d, x, y, z, b.copy())
         let pos = (x, y, z)
         if t.action == 3 {
@@ -85640,7 +85677,10 @@ impl Network {
                 }
                 return true
             },
-            PlayIn.CustomClickAction(_) => return true,
+            PlayIn.CustomClickAction(reply) => {
+                self.answer_virtual_dialog(mut con, reply)
+                return true
+            },
             // `handleClientCommand` (D428): to respawn, a player who's dead, `PlayerList.respawn`,
             // once; their statistics, which come with statistics; and the game rules' values,
             // which a player under the game masters' level is warned for asking, and which come
@@ -94219,6 +94259,13 @@ impl Network {
                     err(fault) => return some(fault),
                 }
             },
+            // Its location and sneak bit, as `LpVec3` and the packet's codec read them.
+            PlayIn.Interact(i) => {
+                match i.parts() {
+                    ok(_) => {},
+                    err(fault) => return some(fault),
+                }
+            },
             _ => {},
         }
         return none
@@ -102698,6 +102745,7 @@ impl Network {
         }
         for slot in who {
             var con = self.connections[slot].take() else continue
+            con.virtual_dialog = none
             if shown != none {
                 self.send(mut con, ClientboundShowDialog { dialog: holder.copy() }, State.Play)
             } else {
@@ -130437,7 +130485,9 @@ impl Network {
         for op in ops {
             match op {
                 VirtualOp.Show(id, who, spec) => {
-                    if let h = spec.hud {
+                    if let dialog = spec.dialog {
+                        self.change_virtual_dialog(id, some([who]), some(dialog.copy()), false)
+                    } else if let h = spec.hud {
                         self.set_hud(id, some([who]), some(h.display.copy()), false)
                     } else if let border = spec.border {
                         self.change_virtual_border(id, some([who]), some(border), false)
@@ -130448,6 +130498,7 @@ impl Network {
                     }
                 },
                 VirtualOp.Hide(id, who) => {
+                    self.change_virtual_dialog(id, some([who]), none, true)
                     self.change_virtual_border(id, some([who]), none, true)
                     self.set_hud(id, some([who]), none, true)
                     self.hide_fakes(id, some([who]))
@@ -130457,7 +130508,9 @@ impl Network {
                 // connection that shows it, whoever the table counts as its viewers: a player back
                 // before their old session's quit settles isn't one.
                 VirtualOp.Change(id, spec, viewers) => {
-                    if let h = spec.hud {
+                    if let dialog = spec.dialog {
+                        self.change_virtual_dialog(id, some(viewers.copy()), some(dialog.copy()), true)
+                    } else if let h = spec.hud {
                         self.set_hud(id, some(viewers.copy()), some(h.display.copy()), true)
                     } else if let border = spec.border {
                         self.change_virtual_border(id, some(viewers.copy()), some(border), true)
@@ -130468,6 +130521,7 @@ impl Network {
                     }
                 },
                 VirtualOp.Gone(id, _) => {
+                    self.change_virtual_dialog(id, none, none, true)
                     self.change_virtual_border(id, none, none, true)
                     self.set_hud(id, none, none, true)
                     self.hide_fakes(id, none)
@@ -130486,6 +130540,64 @@ impl Network {
             self.connections[slot] = some(con)
         }
         self.fake_entities_shown = any
+    }
+
+    fn change_virtual_dialog(mut self, id: u64, viewers: List<Uuid>?, dialog: Dialog?, shown_only: bool) {
+        for slot in 0..self.connections.len() {
+            let sees = if let c = self.connections[slot] {
+                let current = if let (object, _, _) = c.virtual_dialog { object == id } else { false }
+                in_world(c) and c.outbound == State.Play and not c.gone and not c.closing and (not shown_only or current) and (if let v = viewers { viewer_of(c, v) } else { true })
+            } else { false }
+            if not sees { continue }
+            var con = self.connections[slot].take() else continue
+            if let d = dialog {
+                self.dialog_sequence += 1
+                let sequence = self.dialog_sequence
+                let holder = dialog_holder(wire_dialog(d, id, sequence), self.world.registries)
+                con.virtual_dialog = some((id, sequence, d.copy()))
+                self.send(mut con, ClientboundShowDialog { dialog: holder }, State.Play)
+            } else {
+                con.virtual_dialog = none
+                self.send(mut con, ClientboundClearDialog {}, State.Play)
+            }
+            self.connections[slot] = some(con)
+        }
+    }
+
+    fn answer_virtual_dialog(mut self, con: mut Connection, reply: ServerboundCustomClickAction) {
+        if reply.action.namespace != "calcite" { return }
+        let (id, seq, dialog) = con.virtual_dialog.copy() else return
+        var fields = LinkedMap<String, PluginTag>()
+        if dialog.fields.is_empty() {
+            if reply.payload.tag != none { return }
+        } else {
+            let Tag.Compound(given) = reply.payload.tag else return
+            if given.len() != dialog.fields.len() { return }
+            for (key, _) in dialog.fields {
+                let Tag.Str(value) = given.find(key.copy()) else return
+                if units_of(value).len() > 32 { return }
+                fields.insert(key.copy(), PluginTag.String(value.copy()))
+            }
+        }
+        for index in 0..dialog.buttons.len() {
+            if reply.action.path != action_path(id, seq, index) { continue }
+            let player = plugin_player(con)
+            let who = player_id(con)
+            let owner = (if let host = self.driver.value { host.host.dialog_owner(id, who) } else { none }) else return
+            con.virtual_dialog = none
+            var values = LinkedMap<String, PluginTag>()
+            values.insert("player", PluginTag.Long(i64.wrap(player)))
+            values.insert("button", PluginTag.Int(i32.wrap(index)))
+            values.insert("fields", PluginTag.Compound(fields))
+            var input = List<u8>()
+            encode_plugin_tag(PluginTag.Compound(values), mut input)
+            if let d = mut self.driver.value {
+                d.host.client = player
+                _ = d.host.call(owner, "dialog", SCOPE_GLOBAL, PluginBudget.Client, CALL_KIND_DIALOG, object_handle(id).raw, input)
+                d.host.client = 0
+            }
+            return
+        }
     }
 
     fn change_virtual_border(mut self, id: u64, viewers: List<Uuid>?, border: ClientboundInitializeBorder?, shown_only: bool) {

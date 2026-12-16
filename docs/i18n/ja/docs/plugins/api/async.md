@@ -1,17 +1,17 @@
 ---
-title: Async I/O
-description: The calcite_v1 functions in the async group.
+title: 非同期 I/O
+description: calcite_v1 の非同期グループの関数。
 ---
 
-# Async I/O
+# 非同期 I/O
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-Off-tick I/O whose completions enter the tick as recorded inputs, so `--replay` reproduces them without the outside world (D21).
+ティック処理の外で行う I/O。完了は記録された入力としてティックに渡るため、`--replay` は外部環境なしで再現できます (D21)。
 
 ## async_http
 
-Starts an HTTP or HTTPS request off the tick.
+ティック処理の外で HTTP または HTTPS リクエストを開始します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,14 +23,14 @@ int32_t calcite_v1_async_http(uint64_t ctx, const uint8_t* request_ptr, size_t r
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `request` | `bytes` | An NBT compound: `method`, `url`, `headers` and `body`. |
-| `callback` | `u32` | The callback number the plugin's `on_call` gets on completion. |
+| `request` | `bytes` | NBT コンパウンド: `method`、`url`、`headers`、`body`。 |
+| `callback` | `u32` | 完了時にプラグインの `on_call` が受け取るコールバック番号。 |
 
-結果: [`handle:async_op`](README.md#handles). The operation.
+結果: [`handle:async_op`](README.md#handles). 操作。
 
 ## async_file
 
-Starts a file operation under `plugins/<id>/files/`, off the tick.
+ティック処理の外で `plugins/<id>/files/` 内のファイル操作を開始します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -42,16 +42,16 @@ int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `op` | [`enum:FileOp`](types.md#fileop) | What to do. |
-| `path` | `str` | A path relative to `plugins/<id>/files/`, which can't leave it. |
-| `data` | `bytes` | What to write or append, or empty. |
-| `callback` | `u32` | The callback number. |
+| `op` | [`enum:FileOp`](types.md#fileop) | 操作の種類。 |
+| `path` | `str` | `plugins/<id>/files/` からの相対パス。このディレクトリの外は指定できません。 |
+| `data` | `bytes` | 書き込むか追記する内容。空でもかまいません。 |
+| `callback` | `u32` | コールバック番号。 |
 
-結果: [`handle:async_op`](README.md#handles). The operation.
+結果: [`handle:async_op`](README.md#handles). 操作。
 
 ## async_sql
 
-Runs a statement on the plugin's own SQLite database, off the tick.
+ティック処理の外で、プラグイン専用の SQLite データベースに対して文を実行します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -63,15 +63,15 @@ int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_le
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `sql` | `str` | The statement, with `?` parameters. |
-| `params` | `bytes` | An NBT list of the parameters. |
-| `callback` | `u32` | The callback number. |
+| `sql` | `str` | `?` パラメーターを含む文。 |
+| `params` | `bytes` | パラメーターの NBT リスト。 |
+| `callback` | `u32` | コールバック番号。 |
 
-結果: [`handle:async_op`](README.md#handles). The operation.
+結果: [`handle:async_op`](README.md#handles). 操作。
 
 ## async_socket
 
-Opens a socket off the tick. Each message it receives completes the operation again.
+ティック処理の外でソケットを開きます。メッセージを受信するたびに操作が再度完了します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -83,15 +83,15 @@ int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* addr
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `kind` | [`enum:SocketKind`](types.md#socketkind) | TCP, UDP or WebSocket. |
-| `address` | `str` | `host:port`, or a `ws://` or `wss://` URL. |
-| `callback` | `u32` | The callback number. |
+| `kind` | [`enum:SocketKind`](types.md#socketkind) | プロトコルは TCP、UDP、WebSocket のいずれか。 |
+| `address` | `str` | `host:port`、または `ws://` か `wss://` で始まる URL。 |
+| `callback` | `u32` | コールバック番号。 |
 
-結果: [`handle:async_op`](README.md#handles). The socket.
+結果: [`handle:async_op`](README.md#handles). ソケット。
 
 ## async_send
 
-Sends bytes on an open socket.
+開いているソケットでバイト列を送信します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -103,14 +103,14 @@ int32_t calcite_v1_async_send(uint64_t ctx, uint64_t op, const uint8_t* data_ptr
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `op` | [`handle:async_op`](README.md#handles) | The socket. |
-| `data` | `bytes` | The bytes. |
+| `op` | [`handle:async_op`](README.md#handles) | ソケット。 |
+| `data` | `bytes` | 送信するバイト列。 |
 
 成功時は 0 を返します。
 
 ## async_result
 
-The result of a completed operation, as recorded in the input log. Gives `pending` before it completes.
+完了した操作の結果。入力ログに記録された値です。完了するまでは `pending` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -122,13 +122,13 @@ int32_t calcite_v1_async_result(uint64_t ctx, uint64_t op, uint8_t* out_ptr, siz
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `op` | [`handle:async_op`](README.md#handles) | The operation. |
+| `op` | [`handle:async_op`](README.md#handles) | 操作。 |
 
-結果: `bytes`. An NBT compound: `ok`, then `status`, `headers` and `body` for HTTP, `data` for files and sockets, `rows` for SQL, or `error`.
+結果: `bytes`. NBT コンパウンド。先頭に `ok` があり、その後に HTTP なら `status`、`headers`、`body`、ファイルとソケットなら `data`、SQL なら `rows`、エラーなら `error` が続きます。
 
 ## async_cancel
 
-Cancels an operation, or closes a socket.
+操作をキャンセルするか、ソケットを閉じます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -140,6 +140,6 @@ int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `op` | [`handle:async_op`](README.md#handles) | The operation. |
+| `op` | [`handle:async_op`](README.md#handles) | 操作。 |
 
 成功時は 0 を返します。

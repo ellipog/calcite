@@ -1,17 +1,17 @@
 ---
-title: Virtual objects
-description: The calcite_v1 functions in the virtual group.
+title: 虚拟对象
+description: calcite_v1 虚拟对象组中的函数。
 ---
 
-# Virtual objects
+# 虚拟对象
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-Packet-only objects shown to chosen players.
+只通过数据包向指定玩家显示的对象。
 
 ## virtual_create
 
-Creates a packet-only object, shown to no one yet.
+创建仅通过数据包呈现的对象，暂不向任何玩家显示。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,14 +23,14 @@ int32_t calcite_v1_virtual_create(uint64_t ctx, uint32_t kind, const uint8_t* sp
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `kind` | [`enum:VirtualKind`](types.md#virtualkind) | What it is. |
-| `spec` | `bytes` | Its contents as an NBT compound, in the shape the virtual objects guide gives for its kind. |
+| `kind` | [`enum:VirtualKind`](types.md#virtualkind) | 对象的类型。 |
+| `spec` | `bytes` | 对象的内容，采用 NBT 复合标签，格式见虚拟对象指南中相应类型的说明。 |
 
-结果： [`handle:virtual_object`](README.md#handles). The object.
+结果： [`handle:virtual_object`](README.md#handles). 对象。
 
 ## virtual_update
 
-Changes a packet-only object, resending it to the players who see it.
+修改仅通过数据包呈现的对象，并向能看到它的玩家重新发送。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -42,14 +42,14 @@ int32_t calcite_v1_virtual_update(uint64_t ctx, uint64_t object, const uint8_t* 
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `object` | [`handle:virtual_object`](README.md#handles) | The object. |
-| `spec` | `bytes` | The changed fields, as an NBT compound. |
+| `object` | [`handle:virtual_object`](README.md#handles) | 对象。 |
+| `spec` | `bytes` | 变更的字段，以 NBT 复合标签表示。 |
 
 成功时返回 0。
 
 ## virtual_show
 
-Shows a packet-only object to a player.
+向某位玩家显示仅通过数据包呈现的对象。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -61,14 +61,14 @@ int32_t calcite_v1_virtual_show(uint64_t ctx, uint64_t object, uint64_t player);
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `object` | [`handle:virtual_object`](README.md#handles) | The object. |
-| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `object` | [`handle:virtual_object`](README.md#handles) | 对象。 |
+| `player` | [`handle:player`](README.md#handles) | 位于本区域的玩家。 |
 
 成功时返回 0。
 
 ## virtual_hide
 
-Hides a packet-only object from a player.
+对某位玩家隐藏仅通过数据包呈现的对象。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -80,14 +80,14 @@ int32_t calcite_v1_virtual_hide(uint64_t ctx, uint64_t object, uint64_t player);
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `object` | [`handle:virtual_object`](README.md#handles) | The object. |
-| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `object` | [`handle:virtual_object`](README.md#handles) | 对象。 |
+| `player` | [`handle:player`](README.md#handles) | 位于本区域的玩家。 |
 
 成功时返回 0。
 
 ## virtual_destroy
 
-Destroys a packet-only object, removing it from every player who sees it.
+销毁仅通过数据包呈现的对象，并从所有能看到它的玩家那里移除。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -99,6 +99,6 @@ int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `object` | [`handle:virtual_object`](README.md#handles) | The object. |
+| `object` | [`handle:virtual_object`](README.md#handles) | 对象。 |
 
 成功时返回 0。

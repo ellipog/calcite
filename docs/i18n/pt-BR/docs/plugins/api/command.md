@@ -1,17 +1,17 @@
 ---
-title: Commands
-description: The calcite_v1 functions in the command group.
+title: Comandos
+description: Funções de calcite_v1 do grupo de comandos.
 ---
 
-# Commands
+# Comandos
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Brigadier command trees registered at load, replies to senders, and console commands.
+Árvores de comandos do Brigadier registradas no carregamento, respostas aos emissores e comandos do console.
 
 ## command_register
 
-Registers a command tree. The host sends it to clients inside vanilla's tree, filtered by permission, so it completes and checks arguments as vanilla's do.
+Registra uma árvore de comandos. O host a filtra por permissão e a envia aos clientes dentro da árvore do jogo base, de modo que os argumentos sejam completados e validados da mesma forma.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,13 +23,13 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `spec` | `bytes` | An NBT compound: the literal path, the arguments with their Brigadier parsers, the permission node, and whether the console may run it. |
+| `spec` | `bytes` | Um composto NBT com o caminho literal, os argumentos com seus analisadores do Brigadier, o nó de permissão e a indicação de que o console pode ou não executá-lo. |
 
-Resultado: [`handle:command`](README.md#handles). The command.
+Resultado: [`handle:command`](README.md#handles). O comando.
 
 ## command_reply
 
-Replies to the sender of the current command.
+Responde ao emissor do comando atual.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -41,14 +41,14 @@ int32_t calcite_v1_command_reply(uint64_t ctx, const uint8_t* text_ptr, size_t t
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `text` | `bytes` | The reply, as an NBT text component. |
-| `failure` | `bool` | Show it as a failure, in red, as vanilla's errors are. |
+| `text` | `bytes` | A resposta como componente de texto NBT. |
+| `failure` | `bool` | Exibe a resposta como falha, em vermelho, como os erros do jogo base. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## command_run_console
 
-Runs a command as the console, at the barrier.
+Executa um comando como o console na barreira.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -60,6 +60,6 @@ int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, si
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `line` | `str` | The command, without the `/`. |
+| `line` | `str` | O comando sem a `/`. |
 
 Retorna 0 se a operação for bem-sucedida.

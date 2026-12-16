@@ -1,17 +1,17 @@
 ---
-title: Worlds
-description: The calcite_v1 functions in the world group.
+title: 世界
+description: calcite_v1 世界组中的函数。
 ---
 
-# Worlds
+# 世界
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-Worlds, heightmaps, sounds and particles, and worlds made at run time.
+世界、高度图、声音和粒子，以及在运行时创建的世界。
 
 ## world_by_name
 
-A loaded world by its dimension's ID.
+按维度 ID 查找已加载的世界。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,13 +23,13 @@ int32_t calcite_v1_world_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t n
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `name` | `str` | The dimension, such as `minecraft:the_nether`. |
+| `name` | `str` | 维度，例如 `minecraft:the_nether`。 |
 
-结果： [`handle:world`](README.md#handles). The world.
+结果： [`handle:world`](README.md#handles). 世界。
 
 ## world_name
 
-A world's dimension ID.
+世界的维度 ID。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -41,13 +41,13 @@ int32_t calcite_v1_world_name(uint64_t ctx, uint64_t world, uint8_t* out_ptr, si
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
 
-结果： `str`. The ID.
+结果： `str`. ID 值。
 
 ## world_create
 
-Creates or loads a world at run time. It is ready from the next tick.
+在运行时创建或加载世界。下一刻起可用。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -59,14 +59,14 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `name` | `str` | The new dimension's ID, in the plugin's namespace. |
-| `settings` | `bytes` | An NBT compound: `dimension_type`, `generator` (a vanilla generator or a plugin's worldgen provider target), `storage` (`anvil`, `memory` or a plugin's chunk storage target) and `seed`. |
+| `name` | `str` | 新维度的 ID，位于插件命名空间中。 |
+| `settings` | `bytes` | 一个 NBT 复合标签：`dimension_type`、`generator`（原版生成器或插件的世界生成提供程序目标）、`storage`（`anvil`、`memory` 或插件的区块存储目标）及 `seed`。 |
 
-结果： [`handle:world`](README.md#handles). The world.
+结果： [`handle:world`](README.md#handles). 世界。
 
 ## world_unload
 
-Unloads a world the plugin created, moving its players to the overworld's spawn first.
+卸载该插件创建的世界，先将其中的玩家移到主世界的出生点。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -78,14 +78,14 @@ int32_t calcite_v1_world_unload(uint64_t ctx, uint64_t world, uint32_t save);
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
-| `save` | `bool` | Save it first. |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `save` | `bool` | 是否先保存世界。 |
 
 成功时返回 0。
 
 ## world_top_y
 
-The top of a column by one of vanilla's heightmaps, from the world as it is while the call runs, as `block_get` reads it. A chunk keeps four heightmaps, so `world_surface_wg` and `ocean_floor_wg`, which only a generating chunk has, return `bad_argument`. Returns `out_of_region` for another world or a column outside the calling region, `not_found` where the column's chunk isn't fully loaded, and `wrong_phase` in a permission provider's call.
+按一种原版高度图获取方块列的顶部，像 `block_get` 一样读取调用执行时的世界。区块保留四种高度图，仅生成中的区块才有 `world_surface_wg` 和 `ocean_floor_wg`，所以请求它们返回 `bad_argument`。其他世界或调用区域之外的列返回 `out_of_region`，区块未完全加载时返回 `not_found`，在权限提供程序的调用中返回 `wrong_phase`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -97,12 +97,12 @@ int32_t calcite_v1_world_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t 
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
-| `x` | `i32` | Block X, in this region. |
-| `z` | `i32` | Block Z, in this region. |
-| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | The heightmap. |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `x` | `i32` | 本区域内方块的 X 坐标。 |
+| `z` | `i32` | 本区域内方块的 Z 坐标。 |
+| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | 高度图。 |
 
-结果： `i32`. The Y above the highest matching block.
+结果： `i32`. 最高匹配方块上方的 Y 坐标。
 
 ## world_play_sound
 
@@ -118,11 +118,11 @@ int32_t calcite_v1_world_play_sound(uint64_t ctx, uint64_t world, uint64_t sound
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
-| `sound` | [`handle:registry_entry`](README.md#handles) | The sound event. |
-| `at` | [`layout:Vec3`](types.md#vec3) | Where. |
-| `volume` | `f32` | Volume, 1 for normal. |
-| `pitch` | `f32` | Pitch, 1 for normal. |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `sound` | [`handle:registry_entry`](README.md#handles) | 声音事件。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 播放位置。 |
+| `volume` | `f32` | 音量，1 为正常值。 |
+| `pitch` | `f32` | 音高，1 为正常值。 |
 
 成功时返回 0。
 
@@ -140,11 +140,11 @@ int32_t calcite_v1_world_particles(uint64_t ctx, uint64_t world, uint64_t partic
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
-| `particle` | [`handle:registry_entry`](README.md#handles) | The particle type. |
-| `at` | [`layout:Vec3`](types.md#vec3) | The center. |
-| `spread` | [`layout:Vec3`](types.md#vec3) | The spread along each axis. |
-| `count` | `i32` | How many. |
-| `speed` | `f32` | Their speed. |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `particle` | [`handle:registry_entry`](README.md#handles) | 粒子类型。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
+| `spread` | [`layout:Vec3`](types.md#vec3) | 在各坐标轴上的散布范围。 |
+| `count` | `i32` | 粒子数量。 |
+| `speed` | `f32` | 粒子速度。 |
 
 成功时返回 0。
