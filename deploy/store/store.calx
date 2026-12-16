@@ -1,0 +1,531 @@
+module deploy.store.store
+
+import std.bytes.{from_hex}
+import std.env.{args, is_elevated}
+import std.fs.{Kind, disk_usage, is_dir, is_file, kind, list, make_dir, make_dir_all, read_text, real_path, remove_dir_all, rename, set_mode, try_lock, write_text}
+import std.json.{Json}
+import std.process.{Command, Stdio, exit}
+import std.time.{Timestamp}
+
+const DEFAULT_REPO: str = "/opt/calcite-store"
+const DEFAULT_STATE: str = "/var/lib/calcite-store"
+const PINNED_CALX: str = "/opt/calcite-store-calx/bin/calx"
+const UID_DIRECTORY: str = "10001:10001"
+const UID_SITE: str = "1000:1000"
+const BACKUP_PREFIX: str = "calcite-store-"
+
+struct Store {
+    repo: String
+    state: String
+    project: String
+    site: String
+    downloads: String
+    media: String
+    bind: String
+    http: String
+    https: String
+    tls: String
+    build: String
+    private: bool
+    id: String
+    online: String
+    admins: String
+    bundle: i64
+    recipient: String
+    target: String
+    keep_days: i64
+    disk_mib: i64
+    backup_hours: i64
+    audience: String
+    workflow_ref: String
+    workflow_sha: String
+    test_provider: String
+}
+
+fn path(s: Store, name: str) -> String {
+    return "{s.state}/{name}"
+}
+
+fn now() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms / 1000
+}
+
+fn read(file: String) -> String ! String {
+    let data = match read_text(file.copy()) {
+        ok(found) => found,
+        err(e) => fail "{file}: {e}",
+    }
+    return data ?? String()
+}
+
+fn run(call: Command, what: str) ! String {
+    if let err(e) = call.run() { fail "{what}: {e}" }
+}
+
+fn output(call: Command, what: str) -> String ! String {
+    return match call.read() {
+        ok(s) => s,
+        err(e) => fail "{what}: {e}",
+    }
+}
+
+fn cmd(program: str, argv: List<String>) -> Command {
+    return Command.new(String(program)).args(argv)
+}
+
+fn calx(argv: List<String>) -> Command {
+    return if is_file(String(PINNED_CALX)) { cmd(PINNED_CALX, argv) } else { cmd("calx", argv) }
+}
+
+fn safe(s: String, extra: str) -> bool {
+    for c in s.runes() {
+        if not ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or extra.contains("{c}")) { return false }
+    }
+    return true
+}
+
+fn checked(s: own String, extra: str, what: str) -> String ! String {
+    if s.is_empty() or not safe(s.copy(), extra) { fail "invalid {what}" }
+    return s
+}
+
+fn get(env: Map<String, String>, key: str, fallback: str = "") -> String {
+    if let value = env.find(String(key)) { return value.copy() }
+    return String(fallback)
+}
+
+fn integer(env: Map<String, String>, key: str, fallback: str, min: i64, max: i64) -> i64 ! String {
+    let n = i64.parse(get(env, key, fallback)) else fail "{key} must be an integer"
+    if n < min or n > max { fail "{key} must be between {min} and {max}" }
+    return n
+}
+
+fn env_file(file: String) -> Map<String, String> ! String {
+    var out = Map<String, String>()
+    for raw in (try read(file)).split("\n") {
+        let line = raw.trim()
+        if line.is_empty() or line.starts_with("#") { continue }
+        let eq = line.find("=") else fail "expected KEY=value in .env"
+        let key = line[..eq].copy()
+        if let _ = out.find(key.copy()) { fail "duplicate .env key: {key}" }
+        out.insert(key, line[eq + 1..].copy())
+    }
+    return out
+}
+
+fn hostname(env: Map<String, String>, key: str) -> String ! String {
+    let host = try checked(get(env, key), ".-", key)
+    if not host.contains(".") or host.starts_with(".") or host.ends_with(".") or host.contains("..") { fail "invalid {key}" }
+    return host
+}
+
+fn settings(repo: String, state: String) -> Store ! String {
+    let e = try env_file("{state}/.env")
+    let site = try hostname(e, "STORE_SITE_HOST")
+    let downloads = try hostname(e, "STORE_DOWNLOAD_HOST")
+    let media = try hostname(e, "STORE_MEDIA_HOST")
+    if site == downloads or site == media or media == downloads { fail "use three distinct hostnames" }
+    let tls = get(e, "STORE_TLS", "internal")
+    let build = get(e, "STORE_BUILD", "internal")
+    let private_flag = get(e, "STORE_PRIVATE", "1")
+    if tls != "internal" and tls != "public" { fail "STORE_TLS must be internal or public" }
+    if build != "internal" and build != "public" { fail "STORE_BUILD must be internal or public" }
+    if private_flag != "0" and private_flag != "1" { fail "STORE_PRIVATE must be 0 or 1" }
+    let provider = get(e, "STORE_TEST_PROVIDER")
+    if not provider.is_empty() {
+        if tls != "internal" or private_flag != "1" or not provider.starts_with("http://127.0.0.1:") { fail "the test provider needs a private internal TLS deployment and a loopback endpoint" }
+        _ = try checked(provider.copy(), ".:/", "STORE_TEST_PROVIDER")
+    }
+    let bind = get(e, "STORE_BIND", "127.0.0.1")
+    if bind != "127.0.0.1" and bind != "0.0.0.0" { fail "STORE_BIND must be 127.0.0.1 or 0.0.0.0" }
+    let target = get(e, "STORE_BACKUP_TARGET")
+    if target.starts_with("-") or not safe(target.copy(), "_-/:.") { fail "invalid STORE_BACKUP_TARGET" }
+    return Store {
+        repo: repo.copy(), state: state.copy(), project: try checked(get(e, "STORE_PROJECT", "calcite-store"), "_-", "STORE_PROJECT"),
+        site: site, downloads: downloads, media: media, bind: bind,
+        http: "{try integer(e, "STORE_HTTP_PORT", "80", 1, 65535)}",
+        https: "{try integer(e, "STORE_HTTPS_PORT", "443", 1, 65535)}",
+        tls: tls, build: build, private: private_flag == "1",
+        id: try checked(get(e, "STORE_DIRECTORY_ID", "dev"), "_-", "STORE_DIRECTORY_ID"),
+        online: try checked(get(e, "STORE_ONLINE_KEY_ID", "dev-online"), "_-", "STORE_ONLINE_KEY_ID"),
+        admins: get(e, "STORE_ADMINS"),
+        bundle: try integer(e, "STORE_UPLOAD_BYTES", "134217728", 1, 134217728),
+        recipient: get(e, "STORE_BACKUP_RECIPIENT"), target: target,
+        keep_days: try integer(e, "STORE_BACKUP_KEEP_DAYS", "14", 1, 3650),
+        disk_mib: try integer(e, "STORE_MIN_DISK_MIB", "10240", 1, 10000000),
+        backup_hours: try integer(e, "STORE_BACKUP_MAX_HOURS", "27", 1, 720),
+        audience: get(e, "STORE_CI_AUDIENCE"),
+        workflow_ref: get(e, "STORE_CI_WORKFLOW_REF"),
+        workflow_sha: get(e, "STORE_CI_WORKFLOW_SHA"),
+        test_provider: provider,
+    }
+}
+
+fn ensure_dir(file: String, mode: u32) ! String {
+    if let err(e) = make_dir_all(file.copy()) { fail "create {file}: {e}" }
+    if let err(e) = set_mode(file.copy(), mode) { fail "set directory mode on {file}: {e}" }
+}
+
+fn put(file: String, data: String, mode: u32) ! String {
+    let tmp = "{file}.new"
+    if let err(e) = write_text(tmp.copy(), data) { fail "write {tmp}: {e}" }
+    if let err(e) = set_mode(tmp.copy(), mode) { fail "set configuration mode: {e}" }
+    try move_file(tmp, file)
+}
+
+fn move_file(from: String, to: String) ! String {
+    if let err(e) = rename(from.copy(), to.copy()) { fail "move {from} to {to}: {e}" }
+}
+
+fn scratch_dir(file: String) ! String {
+    if let err(e) = make_dir(file.copy()) { fail "new scratch directory {file}: {e}" }
+    if let err(e) = set_mode(file.copy(), 0o700) { fail "set scratch directory mode: {e}" }
+}
+
+fn remove_scratch(file: String) ! String {
+    if let err(e) = remove_dir_all(file.copy()) { fail "remove scratch directory {file}: {e}" }
+}
+
+fn own_by(file: String, owner: str) ! String {
+    try run(cmd("chown", [String(owner), file.copy()]), "chown")
+}
+
+fn compose(s: Store, rev: String, argv: List<String>) -> Command {
+    var all: List<String> = [String("compose"), String("--env-file"), String("/dev/null"), String("--project-name"), s.project.copy(),
+        String("-f"), "{s.repo}/deploy/store/compose.yaml"]
+    for arg in argv { all.push(arg.copy()) }
+    var call = cmd("docker", all)
+    call = call.env(String("STORE_STATE"), s.state.copy()).env(String("STORE_REVISION"), rev)
+    call = call.env(String("STORE_BUILD"), s.build.copy())
+    call = call.env(String("CALCITE_INTERNAL"), if s.build == "internal" { String("1") } else { String("0") })
+    return call.env(String("STORE_BIND"), s.bind.copy()).env(String("STORE_HTTP_PORT"), s.http.copy()).env(String("STORE_HTTPS_PORT"), s.https.copy())
+}
+
+fn url(host: String, port: String) -> String {
+    return if port == "443" { "https://{host}" } else { "https://{host}:{port}" }
+}
+
+fn admins(text: String) -> String ! String {
+    if text.is_empty() { return String() }
+    var out = String()
+    for id in text.split(",") {
+        if not id.starts_with("github:") or not safe(id[7..].copy(), "") or (i64.parse(id[7..].copy()) ?? 0) <= 0 { fail "STORE_ADMINS must contain comma-separated github:numeric-id values" }
+        if not out.is_empty() { out.push_str(", ") }
+        out.push_str("\"{id}\"")
+    }
+    return out
+}
+
+fn ci(s: Store) -> String ! String {
+    if s.audience.is_empty() and s.workflow_ref.is_empty() and s.workflow_sha.is_empty() { return String() }
+    let audience = try checked(s.audience.copy(), ".:_/-", "STORE_CI_AUDIENCE")
+    let ref = try checked(s.workflow_ref.copy(), ".-_/", "STORE_CI_WORKFLOW_REF")
+    let sha = s.workflow_sha.copy()
+    if sha.len() != 40 or (from_hex(sha.copy()) == none) { fail "STORE_CI_WORKFLOW_SHA must be a full commit SHA" }
+    let test_keys = if s.test_provider.is_empty() { String() } else { "keys_url = \"{s.test_provider}/.well-known/jwks\"\n" }
+    return "\n[ci]\naudience = \"{audience}\"\nworkflow = \"ellipog/calcite/.github/workflows/publish-plugin.yml\"\nworkflow_refs = [\"{ref}\"]\nworkflow_shas = [\"{sha}\"]\nrunners = [\"github-hosted\"]\n{test_keys}"
+}
+
+fn render(s: Store) ! String {
+    let base = "{s.repo}/deploy/store"
+    let site_url = url(s.site.copy(), s.https.copy())
+    let media_url = url(s.media.copy(), s.https.copy())
+    let oauth = if s.test_provider.is_empty() { String() } else {
+        "authorize_url = \"{s.test_provider}/login/oauth/authorize\"\ntoken_url = \"{s.test_provider}/login/oauth/access_token\"\nuser_url = \"{s.test_provider}/user\""
+    }
+    var settings_text = try read("{base}/directory.toml.template")
+    settings_text = settings_text.replace("@DIRECTORY_ID@", s.id.copy()).replace("@SITE_URL@", site_url)
+    settings_text = settings_text.replace("@MEDIA_URL@", media_url).replace("@ONLINE_KEY_ID@", s.online.copy())
+    settings_text = settings_text.replace("@ADMINS@", try admins(s.admins.copy())).replace("@OAUTH_ENDPOINTS@", oauth)
+    settings_text = settings_text.replace("@BUNDLE@", "{s.bundle}").replace("@CI@", try ci(s.copy()))
+    let mut_auth = if s.private {
+        let raw = (try read(path(s.copy(), "directory/config/secrets/staging-auth"))).trim().copy()
+        let words = raw.split(" ")
+        if words.len() != 2 or not safe(words[0].copy(), "_-") or not words[1].starts_with("$2") or not safe(words[1].copy(), "$./") {
+            fail "staging-auth must contain a username, a space, and the Caddy bcrypt hash"
+        }
+        "basic_auth \{\n\t\t\t\t{raw}\n\t\t\t\}"
+    } else { String() }
+    let mcp = 4 * ((s.bundle.min(16777216) + 2) / 3) + 16384
+    var caddy = try read("{base}/Caddyfile.template")
+    caddy = caddy.replace("@SITE@", s.site.copy()).replace("@DOWNLOAD@", s.downloads.copy()).replace("@MEDIA@", s.media.copy())
+    caddy = caddy.replace("@TLS@", if s.tls == "internal" { String("tls internal") } else { String() })
+    caddy = caddy.replace("@AUTH@", mut_auth).replace("@BUNDLE@", "{s.bundle}").replace("@MCP@", "{mcp}")
+    try put(path(s.copy(), "directory/config/directory.toml"), settings_text, 0o644)
+    try put(path(s, "caddy/Caddyfile"), caddy, 0o600)
+}
+
+fn layout(s: Store) ! String {
+    for sub in ["backups", "caddy", "directory", "directory/config", "directory/config/secrets", "directory/data", "directory/data/store", "directory/data/blobs", "profiles"] {
+        let file = path(s.copy(), sub)
+        try ensure_dir(file.copy(), if sub == "directory/config" { 0o755 } else { 0o700 })
+        if sub == "directory/config/secrets" or sub == "directory/data" or sub.starts_with("directory/data/") {
+            try own_by(file, UID_DIRECTORY)
+        } else if sub == "profiles" {
+            try own_by(file, UID_SITE)
+        }
+    }
+}
+
+fn dev_keys(s: Store) ! String {
+    if not s.private or s.id != "dev" or s.online != "dev-online" { fail "dev-keys needs a private dev directory" }
+    let scratch = path(s.copy(), "staging-offline")
+    if is_file(path(s.copy(), "directory/config/keys.json")) or is_dir(scratch.copy()) { fail "staging keys already exist" }
+    try ensure_dir(scratch.copy(), 0o700)
+    try run(calx(["{s.repo}/src/directory/keys.calx", String("dev"), String("--dir"), scratch.copy()]), "make development keys")
+    try run(cmd("install", [String("-m"), String("0644"), "{scratch}/keys.json", path(s.copy(), "directory/config/keys.json")]), "install public key list")
+    try run(cmd("install", [String("-m"), String("0600"), "{scratch}/online.pem", path(s.copy(), "directory/config/secrets/online.pem")]), "install online key")
+    let root_public = (try output(calx(["{s.repo}/src/directory/keys.calx", String("public"), "{scratch}/root.pem"]), "read staging root")).trim().copy()
+    try put(path(s, "trusted-root"), "dev-root {root_public}\n", 0o600)
+}
+
+fn access(s: Store) ! String {
+    for name in ["online.pem", "oauth-client-id", "oauth-client-secret"] {
+        let file = "{s.state}/directory/config/secrets/{name}"
+        if not is_file(file.copy()) { fail "install the owner-only {name} file before deploy" }
+        if let err(e) = set_mode(file.copy(), 0o600) { fail "set secret mode: {e}" }
+        try own_by(file, UID_DIRECTORY)
+    }
+    if not is_file(path(s.copy(), "directory/config/keys.json")) { fail "install keys.json before deploy" }
+    _ = try root(s)
+}
+
+fn root(s: Store) -> String ! String {
+    let text = (try read(path(s.copy(), "trusted-root"))).trim().copy()
+    let parts = text.split(" ")
+    if parts.len() != 2 { fail "trusted-root must contain the root ID and lowercase public key hex" }
+    let key = from_hex(parts[1].copy()) else fail "invalid trusted-root hex"
+    if key.len() != 32 { fail "trusted-root must contain a 32-byte public key" }
+    return text
+}
+
+fn active(s: Store) -> String ! String {
+    return (try read(path(s, "active-revision"))).trim().copy()
+}
+
+fn archive_name(stamp: i64) -> String {
+    return "{BACKUP_PREFIX}{stamp}.tar.gz.age"
+}
+
+fn backup_stamp(name: String) -> i64? {
+    if not name.starts_with(BACKUP_PREFIX) or not name.ends_with(".tar.gz.age") { return none }
+    return i64.parse(name[BACKUP_PREFIX.len()..name.len() - ".tar.gz.age".len()].copy())
+}
+
+fn rclone(s: Store, argv: List<String>) -> Command {
+    return cmd("rclone", [String("--config"), path(s, "rclone.conf")]).args(argv).timeout(7200000)
+}
+
+fn backup_config(s: Store) ! String {
+    if not s.recipient.starts_with("age1") or not safe(s.recipient.copy(), "") { fail "set STORE_BACKUP_RECIPIENT to an age public recipient" }
+    if s.target.is_empty() or s.target == "/" or s.target.ends_with(":") { fail "set STORE_BACKUP_TARGET to a dedicated backup folder" }
+}
+
+fn encode_backup(s: Store, scratch: String, archive: String) ! String {
+    let tar = "{scratch}/snapshot.tar.gz"
+    try run(cmd("tar", [String("-czf"), tar.copy(), String("-C"), s.state.copy(), String(".env"), String("active-revision"), String("trusted-root"), String("directory")]).timeout(7200000), "archive stopped directory and config")
+    try run(cmd("age", [String("-r"), s.recipient.copy(), String("-o"), archive.copy(), tar]).timeout(7200000), "encrypt snapshot")
+}
+
+fn snapshot(s: Store, rev: String, scratch: String, archive: String) ! String {
+    try run(compose(s.copy(), rev, [String("stop"), String("directory")]), "stop directory for backup")
+    try encode_backup(s, scratch, archive)
+}
+
+fn backup(s: Store, rev: String) ! String {
+    try backup_config(s.copy())
+    let stamp = now()
+    let name = archive_name(stamp)
+    let target = path(s.copy(), "backups")
+    let scratch = "{target}/.snapshot-{stamp}"
+    if is_file("{target}/{name}") { fail "backup already exists for this timestamp" }
+    try scratch_dir(scratch.copy())
+    let problem: String? = match snapshot(s.copy(), rev.copy(), scratch.copy(), "{scratch}/{name}") {
+        ok => none,
+        err(e) => some(e),
+    }
+    let resumed: String? = match run(compose(s.copy(), rev, [String("start"), String("directory")]), "restart directory after backup") {
+        ok => none,
+        err(e) => some(e),
+    }
+    if let why = problem {
+        try remove_scratch(scratch)
+        if let e = resumed { fail "{why}; {e}" }
+        fail why
+    }
+    try move_file("{scratch}/{name}", "{target}/{name}")
+    try remove_scratch(scratch)
+    if let e = resumed { fail e }
+    try run(rclone(s.copy(), [String("copyto"), String("--immutable"), "{target}/{name}", "{s.target}/{name}"]), "ship encrypted snapshot")
+    try put(path(s.copy(), "last-backup"), "{stamp}\n", 0o600)
+    try run(rclone(s.copy(), [String("delete"), "--min-age={s.keep_days}d", String("--include"), String("calcite-store-*.tar.gz.age"), s.target.copy()]), "prune expired off-host snapshots")
+    let names = match list(target.copy()) { ok(value) => value, err(e) => fail "list backups: {e}" }
+    for old in names {
+        if let t = backup_stamp(old.copy()) {
+            if stamp - t > s.keep_days * 86400 {
+                try run(cmd("unlink", ["{target}/{old}"]), "prune expired local snapshot")
+            }
+        }
+    }
+    println("Backup shipped: {name}")
+}
+
+fn tree(file: String) ! String {
+    let entry = match kind(file.copy()) { ok(found) => found, err(e) => fail "restore item {file}: {e}" }
+    if entry == some(Kind.File) { return }
+    if entry != some(Kind.Dir) { fail "restore has a non-file item: {file}" }
+    let entries = match list(file.copy()) { ok(found) => found, err(e) => fail "restore directory {file}: {e}" }
+    for child in entries { try tree("{file}/{child}") }
+}
+
+fn activate(s: Store, rev: String) ! String {
+    try run(compose(s, rev, [String("up"), String("-d"), String("--no-build"), String("--wait"), String("--wait-timeout"), String("120")]), "start Store stack")
+}
+
+fn unpack(s: Store, archive: String, identity: String, scratch: String) ! String {
+    let tar = "{scratch}/snapshot.tar.gz"
+    try run(cmd("age", [String("-d"), String("-i"), identity.copy(), String("-o"), tar.copy(), archive.copy()]), "decrypt snapshot")
+    try run(cmd("tar", [String("-xzf"), tar, String("--no-same-owner"), String("--no-same-permissions"), String("--keep-old-files"), String("-C"), scratch.copy()]), "unpack snapshot")
+    try tree("{scratch}/directory")
+    try tree("{scratch}/trusted-root")
+    if not is_dir("{scratch}/directory/data/store") or not is_dir("{scratch}/directory/data/blobs") { fail "snapshot lacks directory data" }
+    try run(cmd("chown", [String("-R"), String(UID_DIRECTORY), "{scratch}/directory/data"]), "restore container data ownership")
+    try move_file("{scratch}/directory", path(s.copy(), "directory"))
+    try move_file("{scratch}/trusted-root", path(s, "trusted-root"))
+}
+
+fn restore(s: Store, archive: String, identity: String) ! String {
+    if not archive.starts_with("/") or not identity.starts_with("/") { fail "restore needs absolute archive and age identity paths" }
+    if is_dir(path(s.copy(), "directory")) or is_file(path(s.copy(), "trusted-root")) { fail "restore to a fresh state directory; existing directory state is never overwritten" }
+    let scratch = "{s.state}/.restore-{now()}"
+    try scratch_dir(scratch.copy())
+    let problem: String? = match unpack(s, archive, identity, scratch.copy()) { ok => none, err(e) => some(e) }
+    try remove_scratch(scratch)
+    if let why = problem { fail why }
+    println("Directory restored; run deploy after reviewing .env and the snapshot revision")
+}
+
+fn deploy(s: Store) ! String {
+    try backup_config(s.copy())
+    let rev = (try output(cmd("git", [String("-C"), s.repo.copy(), String("rev-parse"), String("--verify"), String("HEAD")]), "read source revision")).trim().copy()
+    let tag = "{rev}-{s.build}"
+    try layout(s.copy())
+    try access(s.copy())
+    try run(compose(s.copy(), tag.copy(), [String("build")]), "build release images")
+    if is_file(path(s.copy(), "active-revision")) {
+        let old = try active(s.copy())
+        try backup(s.copy(), old)
+    }
+    try render(s.copy())
+    try run(compose(s.copy(), tag.copy(), [String("run"), String("--rm"), String("--no-deps"), String("--entrypoint"), String("caddy"), String("caddy"), String("validate"), String("--config"), String("/etc/caddy/Caddyfile")]), "validate Caddy configuration")
+    try run(compose(s.copy(), tag.copy(), [String("up"), String("-d"), String("--no-build"), String("--force-recreate"), String("--no-deps"), String("directory")]), "load the rendered directory configuration")
+    try activate(s.copy(), tag.copy())
+    try run(compose(s.copy(), tag.copy(), [String("exec"), String("-T"), String("caddy"), String("caddy"), String("reload"), String("--config"), String("/etc/caddy/Caddyfile"), String("--force")]), "reload Caddy configuration")
+    if s.tls == "internal" {
+        try run(compose(s.copy(), tag.copy(), [String("cp"), String("caddy:/data/caddy/pki/authorities/local/root.crt"), path(s.copy(), "caddy-root.crt")]), "export the staging TLS trust anchor")
+    }
+    try put(path(s.copy(), "active-revision"), "{tag}\n", 0o600)
+    if not is_file(path(s.copy(), "last-backup")) { try backup(s.copy(), tag) }
+    println("Store deployed: {tag}")
+}
+
+fn curl(s: Store, host: String, request: str, browser: bool = false) -> Command {
+    var call = cmd("curl", [String("--fail"), String("--silent"), String("--show-error"), String("--noproxy"), String("*"), String("--max-time"), String("15"),
+        String("--resolve"), "{host}:{s.https}:127.0.0.1"])
+    if s.tls == "internal" { call = call.args([String("--cacert"), path(s.copy(), "caddy-root.crt")]) }
+    if browser and s.private { call = call.args([String("--netrc-file"), path(s.copy(), "monitor.netrc")]) }
+    return call.arg("{url(host, s.https.copy())}{request}")
+}
+
+fn tls_health(s: Store, host: String) ! String {
+    var call = cmd("openssl", [String("s_client"), String("-connect"), "127.0.0.1:{s.https}", String("-servername"), host.copy(),
+        String("-verify_hostname"), host.copy(), String("-verify_return_error")]).stdin(Stdio.Null).timeout(15000)
+    if s.tls == "internal" { call = call.args([String("-CAfile"), path(s, "caddy-root.crt")]) }
+    let pem = try output(call, "read the server TLS certificate")
+    let minimum = if s.tls == "internal" { String("1800") } else { String("604800") }
+    try run(cmd("openssl", [String("x509"), String("-noout"), String("-checkend"), minimum]).input_text(pem), "TLS certificate nearing expiry")
+    println("TLS: {host}")
+}
+
+fn health(s: Store) ! String {
+    let free = match unsafe { disk_usage(s.state.copy()) } { ok(info) => info.available, err(e) => fail "disk usage: {e}" }
+    if free / 1048576 < u64.wrap(s.disk_mib) { fail "only {free / 1048576} MiB free in Store state" }
+    let t = now()
+    let backup_time = i64.parse((try read(path(s.copy(), "last-backup"))).trim().copy()) else fail "no successful backup recorded"
+    if backup_time > t or t - backup_time > s.backup_hours * 3600 { fail "last successful backup is stale" }
+    _ = try output(curl(s.copy(), s.site.copy(), if s.build == "internal" { "/store" } else { "/" }, true), "probe the Next site")
+    let keys = try output(curl(s.copy(), s.downloads.copy(), "/keys.json"), "fetch public keys.json")
+    let index = try output(curl(s.copy(), s.downloads.copy(), "/index.json"), "fetch signed index.json")
+    let trust = try root(s.copy())
+    let payload = "{Json.Array([Json.Str(keys), Json.Str(index)])}"
+    let signer = calx(["{s.repo}/src/directory/probe_store.calx", s.id.copy(), trust]).input_text(payload)
+    try run(signer, "verify signed index")
+    for host in [s.site.copy(), s.downloads.copy(), s.media.copy()] { try tls_health(s.copy(), host.copy()) }
+    println("Store healthy: Next, signed index, TLS, disk and backup")
+}
+
+fn provision(s: Store) ! String {
+    if s.repo != DEFAULT_REPO or s.state != DEFAULT_STATE { fail "systemd provisioning needs /opt/calcite-store and /var/lib/calcite-store" }
+    let base = "{s.repo}/deploy/store"
+    try run(calx([String("build"), String("--release"), String("--cpu"), String("x86-64-v2"), "{base}/store.calx", String("-o"), String("/usr/local/sbin/calcite-store")]), "build Store operator tool")
+    for unit in ["calcite-store.service", "calcite-store-backup.service", "calcite-store-backup.timer"] {
+        try run(cmd("install", [String("-m"), String("0644"), "{base}/{unit}", "/etc/systemd/system/{unit}"]), "install systemd unit")
+    }
+    try run(cmd("systemctl", [String("daemon-reload")]), "reload systemd")
+    try deploy(s.copy())
+}
+
+fn execute(argv: List<String>) ! String {
+    if argv.len() < 3 { fail "usage: store.calx REPO STATE init|dev-keys|deploy|up|stop|backup|restore ARCHIVE IDENTITY|health|provision" }
+    if not is_elevated() { fail "run as root (the directory and site containers use separate non-root users)" }
+    let repo_arg = argv[0].copy()
+    let state = argv[1].copy()
+    if not repo_arg.starts_with("/") or not state.starts_with("/") or state == "/" or not safe(state.copy(), "/_.-") { fail "use absolute checkout and state paths" }
+    let repo = match real_path(repo_arg.copy()) { ok(p) => p, err(e) => fail "checkout: {e}" }
+    if repo == state or state.starts_with("{repo}/") or repo.starts_with("{state}/") { fail "keep the checkout and deployment state in separate directories" }
+    if argv[2] == "init" and not is_dir(state.copy()) { try ensure_dir(state.copy(), 0o700) }
+    let actual = match real_path(state.copy()) { ok(p) => p, err(e) => fail "state directory: {e}" }
+    if actual != state { fail "state directory must be its canonical path" }
+    if argv[2] == "init" {
+        try ensure_dir(state.copy(), 0o700)
+        try own_by(state.copy(), "0:0")
+    }
+    let lock = match try_lock("{state}/operations.lock", []) { ok(some(l)) => l, ok(none) => fail "another Store operation is running", err(e) => fail "lock Store operations: {e}" }
+    let problem: String? = match operate(repo, state, argv) { ok => none, err(e) => some(e) }
+    if let err(e) = lock.release() { fail "release Store operations lock: {e}" }
+    if let why = problem { fail why }
+    if argv[2] == "provision" {
+        try run(cmd("systemctl", [String("enable"), String("--now"), String("calcite-store.service"), String("calcite-store-backup.timer")]), "enable Store units")
+    }
+}
+
+fn operate(repo: String, state: String, argv: List<String>) ! String {
+    if argv[2] == "init" {
+        if is_file("{state}/.env") { fail ".env already exists" }
+        try put("{state}/.env", try read("{repo}/deploy/store/.env.example"), 0o600)
+        println("Edit {state}/.env and install secrets before deployment")
+        return
+    }
+    let s = try settings(repo, state)
+    match argv[2] {
+        "dev-keys" => { try layout(s.copy()); try dev_keys(s) },
+        "deploy" => try deploy(s),
+        "provision" => try provision(s),
+        "up" => try activate(s.copy(), try active(s)),
+        "stop" => try run(compose(s.copy(), try active(s), [String("stop")]), "stop Store stack"),
+        "backup" => try backup(s.copy(), try active(s)),
+        "restore" => {
+            if argv.len() != 5 { fail "restore needs ARCHIVE and IDENTITY" }
+            try restore(s, argv[3].copy(), argv[4].copy())
+        },
+        "health" => try health(s),
+        _ => fail "unknown Store operation",
+    }
+}
+
+pub fn main() {
+    if let err(e) = execute(args()) {
+        eprintln("Store: {e}")
+        exit(1)
+    }
+}
