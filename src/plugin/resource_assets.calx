@@ -1,0 +1,105 @@
+module plugin.resource_assets
+
+import pack.repository.{PluginPack, Setup, finish_full_fingerprint_capture}
+import plugin.bundle.{Artifact, BUNDLE_MAX, ExtractError, Kind, names_clash, read_entry, reopen}
+import plugin.pack.{describe, gather, read_within}
+import server.i18n.{Locale}
+import std.bytes.{hex}
+import std.fs.{Kind as FileKind, kind}
+import std.hash.{sha1}
+import std.path.{join}
+import std.zip.{Writer}
+import storage.level.{DataPacks}
+import storage.symlinks.{resolve}
+
+const MAX_BYTES: u64 = 67108864
+const MAX_FILES: usize = 16384
+
+pub type Assets = Shared<List<(String, List<u8>)>>
+
+pub fn local_data_hash(plugins: String, id: String) -> String? {
+    let root = resolve(plugins, id)
+    if let ok(none) = kind(resolve(root.copy(), "data")) { return some(String()) }
+    let setup = Setup { datapacks: "", make: false, safe: false, init: false, config: DataPacks { enabled: [], disabled: [] }, features: 0, plugins: [PluginPack { plugin: id.copy(), root: root }] }
+    return finish_full_fingerprint_capture(setup, true, String(), false).0
+}
+
+pub fn snapshot(a: Artifact) -> Assets? ! String {
+    var files = List<(String, List<u8>)>()
+    var left = MAX_BYTES
+    if a.kind == Kind.Bundle {
+        if a.assets.is_empty() { return none }
+        let archive = match reopen(a, BUNDLE_MAX) {
+            ok(z) => z,
+            err(ExtractError.Changed) => fail "bundle changed while reading its assets",
+            err(ExtractError.Failed(e)) => fail e,
+        }
+        if a.assets.len() > MAX_FILES { fail "too many resource pack entries" }
+        let entries = archive.entries()
+        for name in a.assets {
+            let entry = entries[archive.find(name.copy())!].copy()
+            if u64(entry.size) > left { fail "resource pack assets exceed {MAX_BYTES} bytes" }
+            let bytes = try read_entry(archive, name.copy())
+            left -= u64(bytes.len())
+            files.push((name.copy(), bytes))
+        }
+    } else if a.kind == Kind.Source {
+        let root = join(a.path.copy(), "assets")
+        match kind(root.copy()) {
+            ok(none) => return none,
+            ok(some(FileKind.Dir)) => {},
+            ok(_) => fail "{root} isn't a directory",
+            err(e) => fail "{root}: {e}",
+        }
+        var names = List<String>()
+        if let err(e) = gather(root, "assets", mut names) { fail describe(Locale.En, e) }
+        if names.len() > MAX_FILES { fail "too many resource pack entries" }
+        if let clash = names_clash(names) { fail clash }
+        names.sort()
+        for name in names {
+            var disk = a.path.copy()
+            for part in name.split("/") { disk = join(disk, part) }
+            let bytes = match read_within(disk, name.copy(), left, MAX_BYTES) {
+                ok(b) => b,
+                err(e) => fail describe(Locale.En, e),
+            }
+            left -= u64(bytes.len())
+            files.push((name.copy(), bytes))
+        }
+    }
+    return if files.is_empty() { none } else { some(Shared(files)) }
+}
+
+pub struct Pack {
+    pub hash: String
+    pub bytes: Shared<List<u8>>
+}
+
+pub fn merge(inputs: List<(String, Assets)>, conflicts: mut List<(String, String, String)>) -> Pack? ! String {
+    var chosen = Map<String, (usize, usize)>()
+    var size: u64 = 0
+    for (i, (id, assets)) in inputs.enumerate() {
+        for (j, (name, bytes)) in assets.value.enumerate() {
+            if let (old, index) = chosen.find(name.copy()) {
+                size -= u64(inputs[old].1.value[index].1.len())
+                conflicts.push((name.copy(), id.copy(), inputs[old].0.copy()))
+            }
+            size += u64(bytes.len())
+            chosen.insert(name.copy(), (i, j))
+        }
+    }
+    if chosen.is_empty() { return none }
+    if size > MAX_BYTES or chosen.len() > MAX_FILES { fail "merged resource pack is too large" }
+    var names = List<String>()
+    for (name, _) in chosen { names.push(name.copy()) }
+    names.sort()
+    if let clash = names_clash(names) { fail clash }
+    var writer = Writer.new()
+    writer.add("pack.mcmeta", #"{"pack":{"description":"Plugin assets","min_format":[104,0],"max_format":[104,0]}}"#.to_bytes(), level: 0)
+    for name in names {
+        let (i, j) = chosen.get(name.copy())!
+        writer.add(name.copy(), inputs[i].1.value[j].1, level: 0)
+    }
+    let bytes = writer.finish()
+    return some(Pack { hash: hex(sha1(bytes)), bytes: Shared(bytes) })
+}
