@@ -115,6 +115,7 @@ import plugin.storage.{FOLDER as PLUGIN_FOLDER, file_problem as plugin_file_prob
 import protocol.ids.{DATA_VERSION}
 import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log_rescue_empty, log_rescue_half_applied, log_rescue_matched, log_rescue_recovering, log_rescue_mkdir_failed, log_rescue_none, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_prune_unlisted, log_rescue_recovered, log_rescue_refused, log_rescue_removed_unmoved, log_rescue_retiring_changed, log_rescue_retiring_finished, log_rescue_retiring_unreadable, log_rescue_start_failed, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_write_failed, rescue_why_also, rescue_why_begun_anvil, rescue_why_begun_pinned, rescue_why_begun_unasked, rescue_why_begun_unnamed, rescue_why_begun_world, rescue_why_folder_unseen, rescue_why_move_unknown, rescue_why_not_file, rescue_why_not_retiring, rescue_why_other_world, rescue_why_pinned_anvil, rescue_why_record_kept, rescue_why_record_stuck, rescue_why_record_unknown, rescue_why_unread, rescue_why_unremovable, rescue_why_unsized}
 import server.log.{Entry}
+import server.i18n.{rescue_why_corrupt_revision}
 import std.bytes.{from_hex, hex, put_u16_le, put_u32_le, put_u64_le, u16_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
 import std.fs.{File, Kind, exists, is_dir, is_file, kind as file_kind, list, make_dir, make_dir_all, metadata, open, read, read_part, remove_dir, remove_dir_all, remove_file, rename, rename_synced, walk, write_parts}
@@ -125,7 +126,7 @@ import storage.check.{Checked, RegionKind, check_json, check_nbt, check_region}
 import storage.region.{External, Stored, file_name as region_file, index_of, region_of, stored_in, unpack}
 import storage.regions.{ChunkRead, unpack_root}
 import storage.section_delta.{SectionEntry, decode_section_entry}
-import storage.store.{JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, RevisionRead, StoreId, keep_late, revision_start, revision_step}
+import storage.store.{JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, RevisionRead, RevisionWrite, StoreId, keep_late, revision_start, revision_step}
 import storage.world.{join, read_gzipped, replace_file}
 import world.pos.{ChunkPos}
 
@@ -2235,6 +2236,7 @@ struct PlannedRecord {
     differs: bool
     chain: List<JournalWrite> = []
     start: usize = 0
+    corrupt: String? = none
 }
 
 // The journal applied through `held`, each region folder's store, restartably, as the module's
@@ -2415,7 +2417,32 @@ fn recover_restartable<S: RecoveryStores>(rescue: String, world: String, stamp: 
             stores.before_change()
             var logged = List<Entry>()
             if not p.chain.is_empty() {
-                for i in p.start..p.chain.len() {
+                var start = p.start
+                if let why = p.corrupt {
+                    var accepted = false
+                    for offset in 0..p.chain.len() {
+                        let i = p.chain.len() - 1 - offset
+                        if p.chain[i].provider!.base == none { continue }
+                        stores.before_change()
+                        match folders[p.at].store.repair_revision(p.chain[i].copy(), mut logged) {
+                            RevisionWrite.Accepted => {
+                                start = i + 1
+                                accepted = true
+                                break
+                            },
+                            RevisionWrite.Conflict => {},
+                            RevisionWrite.Failed(error) => {
+                                failed = some(rescue_why_corrupt_revision(loc, p.key.copy(), "{why} ({error})"))
+                                break
+                            },
+                        }
+                    }
+                    if not accepted and failed == none {
+                        failed = some(rescue_why_corrupt_revision(loc, p.key.copy(), why.copy()))
+                    }
+                }
+                for i in start..p.chain.len() {
+                    if failed != none { break }
                     if i != p.start { stores.before_change() }
                     if let why = folders[p.at].store.write_journaled(p.chain[i].copy(), mut logged) {
                         failed = some("{p.key} can't be written to its store: {why}")
@@ -2583,15 +2610,13 @@ fn plan_records(latest: Map<String, Latest>, order: List<String>, folders: mut L
             }
             let current = folders[at].store.read_revision(pos, mut ignored)
             keep_late(ignored, mut lines)
-            if let RevisionRead.Corrupt(why) = current {
-                lines.push(Entry.warn(log_rescue_unread(loc, key.copy(), why.copy())))
-            }
+            let corrupt = if let RevisionRead.Corrupt(why) = current { some(why.copy()) } else { none }
             let start = match revision_start(current, chain) {
                 ok(i) => i,
-                err(why) => return some("{key}: {why}"),
+                err(why) => return some(if let damage = corrupt { rescue_why_corrupt_revision(loc, key.copy(), damage.copy()) } else { "{key}: {why}" }),
             }
             let original: List<u8>? = if let RevisionRead.Found(_, old_nbt) = current { old_nbt.copy() } else { none }
-            out.push(PlannedRecord { at: at, key: key.copy(), pos: pos, bytes: none, nbt: none, old: original, differs: start < chain.len(), chain: chain, start: start })
+            out.push(PlannedRecord { at: at, key: key.copy(), pos: pos, bytes: none, nbt: none, old: original, differs: start < chain.len(), chain: chain, start: start, corrupt: corrupt })
             continue
         }
         var bytes: List<u8>? = none

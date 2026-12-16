@@ -206,6 +206,9 @@ pub interface StorageInstance {
         }
         return self.delete(mutation.kind, mutation.pos)
     }
+    fn write_revision_checked(mut self, mutation: JournalWrite) -> RevisionWrite {
+        return RevisionWrite.Failed(String("the store cannot verify a journal base for a corrupt record"))
+    }
 }
 
 // The trait object erases Send. StoreOwners boxes only Send instances for the thread; the
@@ -260,6 +263,22 @@ pub enum RevisionRead {
     Failed(bool, String)
 }
 
+pub enum RevisionWrite {
+    Accepted
+    Conflict
+    Failed(String)
+}
+
+impl RevisionWrite {
+    pub fn problem(self) -> String? {
+        return match self {
+            Accepted => none,
+            Conflict => some(String("provider revision conflict")),
+            Failed(why) => some(why.copy()),
+        }
+    }
+}
+
 pub fn revision_step(read: RevisionRead, write: JournalWrite) -> bool ! String {
     let revision = write.provider else fail "missing provider revision"
     match read {
@@ -271,7 +290,7 @@ pub fn revision_step(read: RevisionRead, write: JournalWrite) -> bool ! String {
             }
             if revision.base == some(current) { return true }
         },
-        RevisionRead.Corrupt(why) => return try unreadable_revision(why),
+        RevisionRead.Corrupt(why) => fail unreadable_revision(why),
         RevisionRead.Failed(_, why) => fail why.copy(),
     }
     fail "the stored revision is not in the journal chain"
@@ -279,6 +298,7 @@ pub fn revision_step(read: RevisionRead, write: JournalWrite) -> bool ! String {
 
 pub fn revision_start(read: RevisionRead, chain: List<JournalWrite>) -> usize ! String {
     if chain.is_empty() { return 0 }
+    if chain[0].provider == none { fail "missing provider revision" }
     for i in 1..chain.len() {
         let prev = chain[i - 1].provider else fail "missing provider revision"
         let next = chain[i].provider else fail "missing provider revision"
@@ -293,12 +313,18 @@ pub fn revision_start(read: RevisionRead, chain: List<JournalWrite>) -> usize ! 
             }
         }
     }
+    if let RevisionRead.Corrupt(why) = read {
+        for write in chain {
+            if write.provider!.base != none { return 0 }
+        }
+        fail unreadable_revision(why)
+    }
     _ = try revision_step(read, chain[0])
     return 0
 }
 
-fn unreadable_revision(why: String) -> bool ! String {
-    fail "the provider revision cannot be read: {why}"
+fn unreadable_revision(why: String) -> String {
+    return "no journal base revision could be verified for the corrupt provider record: {why}"
 }
 
 pub interface InstanceFactory {
@@ -401,14 +427,17 @@ impl Repair {
             chains.insert(key, chain)
         }
         var skip = Map<(u8, i64), usize>()
+        var corrupt = Map<(u8, i64), String>()
         for write in snapshot {
             if write.provider == none { continue }
             let key = (write.kind.bit(), write.pos.pack())
             if skip.contains(key) { continue }
             if let why = self.expired(began) { return some(why) }
-            match revision_start(instance.inner.load_revision(write.kind, write.pos), chains[key]) {
+            let current = instance.inner.load_revision(write.kind, write.pos)
+            if let RevisionRead.Corrupt(why) = current { corrupt.insert(key, why.copy()) }
+            match revision_start(current, chains[key]) {
                 ok(at) => skip.insert(key, at),
-                err(why) => return some(why),
+                err(why) => return some("{write.kind.folder()} at {write.pos.x},{write.pos.z}: {why}"),
             }
         }
         for i in 0..snapshot.len() {
@@ -417,6 +446,27 @@ impl Repair {
             if let why = validate_journal(id, write.kind, write) { return some(why) }
             let key = (write.kind.bit(), write.pos.pack())
             let must_write = if write.provider != none {
+                if let why = corrupt.remove(key) {
+                    let length = chains[key].len()
+                    var accepted = false
+                    for offset in 0..length {
+                        let at = length - 1 - offset
+                        let candidate = chains[key][at].copy()
+                        if candidate.provider!.base == none { continue }
+                        if let error = self.expired(began) { return some(error) }
+                        if let error = validate_journal(id, write.kind, candidate) { return some(error) }
+                        match instance.inner.write_revision_checked(candidate) {
+                            RevisionWrite.Accepted => {
+                                skip.insert(key, at + 1)
+                                accepted = true
+                                break
+                            },
+                            RevisionWrite.Conflict => {},
+                            RevisionWrite.Failed(error) => return some("{write.kind.folder()} at {write.pos.x},{write.pos.z}: {unreadable_revision(why)} ({error})"),
+                        }
+                    }
+                    if not accepted { return some("{write.kind.folder()} at {write.pos.x},{write.pos.z}: {unreadable_revision(why)}") }
+                }
                 let above = skip[key]
                 if above > 0 { skip.insert(key, above - 1) }
                 above == 0
@@ -535,6 +585,7 @@ enum Call {
     Save(List<(ChunkPos, List<u8>)>)
     Delete(ChunkPos)
     Journaled(JournalWrite)
+    RepairRevision(JournalWrite)
     Mutate(ChunkPos, List<u8>?)
     Revision(ChunkPos)
     Presence(ChunkPos)
@@ -557,6 +608,7 @@ impl Call {
             Call.Save(_) => "save",
             Call.Delete(_) => "delete",
             Call.Journaled(write) => if write.nbt == none { "delete" } else { "save" },
+            Call.RepairRevision(write) => if write.nbt == none { "delete" } else { "save" },
             Call.Mutate(_, nbt) => if nbt == none { "delete" } else { "save" },
             Call.Presence(_) => "presence",
             Call.Regions => "regions",
@@ -570,6 +622,7 @@ impl Call {
 enum Answer {
     Read(InstanceRead)
     Revision(RevisionRead)
+    RevisionWritten(RevisionWrite)
     Saved(List<String?>)
     Done(String?)
     Bits(List<u64>)
@@ -746,6 +799,16 @@ impl Task for StoreService {
                     } else {
                         Answer.Done(some(String("the store does not take journal revisions")))
                     }
+                },
+                Call.RepairRevision(write) => {
+                    let result = if let why = validate_journal(self.id, kind, write) {
+                        RevisionWrite.Failed(why)
+                    } else if write.provider == none or write.provider!.base == none {
+                        RevisionWrite.Failed(String("corrupt record repair requires a known journal base"))
+                    } else {
+                        instance.inner.write_revision_checked(write)
+                    }
+                    Answer.RevisionWritten(result)
                 },
                 Call.Mutate(pos, nbt) => {
                     if (held & kind.bit()) == 0 {
@@ -1231,6 +1294,17 @@ impl RecordStore {
             return why
         }
         return some(String("the store does not take journal revisions"))
+    }
+
+    pub fn repair_revision(mut self, write: own JournalWrite, lines: mut List<Entry>) -> RevisionWrite {
+        if let why = self.after_close() { return RevisionWrite.Failed(why) }
+        if let Backend.Instance(link) = mut self.backend {
+            let answer = link.ask(self.kind, Call.RepairRevision(write))
+            link.tell_in(mut lines)
+            if let Answer.RevisionWritten(result) = answer { return result }
+            return RevisionWrite.Failed(done_of(answer) ?? String("the store did not answer"))
+        }
+        return RevisionWrite.Failed(String("the store does not take journal revisions"))
     }
 
     pub fn read_revision(mut self, pos: ChunkPos, lines: mut List<Entry>) -> RevisionRead {
