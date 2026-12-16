@@ -379,10 +379,9 @@ description: calcite_v1 的枚举及批量记录布局。
 | `structure_starts` | 0 | 放置结构起点。 |
 | `biomes` | 1 | 填充生物群系缓冲区。 |
 | `terrain` | 2 | 用基础地形填充方块状态缓冲区。 |
-| `surface` | 3 | 应用地表规则。 |
-| `carvers` | 4 | 雕刻洞穴和峡谷。 |
+| `surface_and_carvers` | 3 | 应用合并后的地表规则并雕刻洞穴和峡谷。值 4 不再代表单独的阶段。 |
 | `features` | 5 | 放置地物和结构部件。 |
-| `initial_mobs` | 6 | 生成区块中的首批生物。 |
+| `initial_mobs` | 6 | 生成区块中的首批生物。包装器可以保留或禁止原版生成，也可以添加实体，但不能查看或改写原版生成的生物。 |
 
 ### PathType
 

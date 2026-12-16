@@ -384,7 +384,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## entity_death
 
-生き物のエンティティが死亡しました。
+モブが死亡しました。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -394,7 +394,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `killer` | [`handle:player`](README.md#handles) | いいえ | 直近 100 ティック以内にこのエンティティにダメージを与えたプレイヤー（存在する場合）。 省略できます。 |
-| `weapon` | `item` | いいえ | 倒した側が手に持っていたアイテムのスナップショット。 省略できます。 |
+| `weapon` | `item` | いいえ | モブの死亡時点における、倒したプレイヤーの武器のスナップショット。 省略できます。 |
 | `drops` | `list:item` | はい | ドロップするアイテム。 |
 | `xp` | `i32` | はい | ドロップする経験値。 |
 

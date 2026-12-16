@@ -19,7 +19,7 @@ Gera chunks de uma dimensão nas threads de chunks, por inteiro ou por etapa. Su
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `stage` | 0 | Executa uma etapa `WorldgenStage` para um chunk. | ID da operação. Leia o chunk com `worldgen_stage` e suas seções com `worldgen_section_read`. | Nada. Use as funções de geração de mundo para escrever seções, mapas de altura, entidades e entidades de bloco. |
+| `stage` | 0 | Executa uma etapa `WorldgenStage` para um chunk. | ID da operação. Leia o chunk com `worldgen_stage` e suas seções com `worldgen_section_read`. | Para `structure_starts`, retorne com `invocation_output` uma lista NBT de compostos de início no formato de salvamento. Um início inválido invalida o resultado inteiro. As outras etapas não retornam nada: use as funções de geração de mundos para escrever seções, mapas de altura, entidades e entidades de bloco. |
 | `spawn_position` | 1 | Escolhe o ponto de nascimento do mundo. | ID da operação, seguido do identificador do mundo como `u64` little-endian. | Um `BlockPos`. |
 | `locate_structure` | 2 | Busca a estrutura mais próxima para `/locate`. | ID da operação, seguido de um composto NBT com `structure` e `from` como posição de bloco. | Um `BlockPos`, ou nada se não houver nenhuma no alcance. |
 

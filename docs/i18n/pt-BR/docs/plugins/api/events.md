@@ -384,7 +384,7 @@ Uma entidade está prestes a sofrer dano.
 
 ## entity_death
 
-Uma entidade viva morreu.
+Uma criatura morreu.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -394,7 +394,7 @@ Uma entidade viva morreu.
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `killer` | [`handle:player`](README.md#handles) | não | O jogador que causou dano à entidade nos últimos 100 ticks, se houver. Opcional. |
-| `weapon` | `item` | não | Um retrato do item que o responsável pela morte segurava. Opcional. |
+| `weapon` | `item` | não | Uma captura da arma de quem matou a criatura, no momento da morte. Opcional. |
 | `drops` | `list:item` | sim | Os itens que caem. |
 | `xp` | `i32` | sim | A experiência que é liberada. |
 

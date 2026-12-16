@@ -379,10 +379,9 @@ As etapas da geração de chunks que um provedor de geração do mundo pode subs
 | `structure_starts` | 0 | Posiciona pontos de início de estruturas. |
 | `biomes` | 1 | Preenche os buffers de biomas. |
 | `terrain` | 2 | Preenche os buffers de estados de bloco com o terreno base. |
-| `surface` | 3 | Aplica as regras de superfície. |
-| `carvers` | 4 | Escava cavernas e cânions. |
+| `surface_and_carvers` | 3 | Aplica as regras de superfície combinadas e escava cavernas e cânions. O valor 4 não representa uma etapa separada. |
 | `features` | 5 | Posiciona elementos do terreno e peças de estruturas. |
-| `initial_mobs` | 6 | Gera as primeiras criaturas do chunk. |
+| `initial_mobs` | 6 | Gera as primeiras criaturas do chunk. Um wrapper pode manter ou suprimir o surgimento de criaturas do jogo base e adicionar entidades, mas não pode inspecionar nem modificar as criaturas do jogo base. |
 
 ### PathType
 

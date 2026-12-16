@@ -184,3 +184,24 @@ int32_t calcite_v1_worldgen_sections_write(uint64_t ctx, const uint8_t* sections
 | `sections` | `bytes` | 恰好 `height / 16` 条连续的小端序 `ChunkSection` 记录，最低区段在前。 |
 
 成功时返回 0。
+
+## worldgen_claim
+
+包装或替换指定维度中的选定区块生成阶段。出生点和结构查找只能替换；包含任一操作的包装掩码会返回 `bad_argument`。若要跨维度声明整个生成器，请使用同一掩码，并将目标留空或设为 `*`。旧版世界生成声明只覆盖地形。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 168 | 1.0 | global, 仅加载阶段 | `providers` | `worldgen` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint32_t stages, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `target` | `str` | 维度标识符；留空或使用 `*` 表示所有维度。 |
+| `mode` | [`enum:ProviderMode`](types.md#providermode) | 包装或替换。 |
+| `priority` | `i32` | 优先级越高，包装越早执行，且在多个替换中胜出。 |
+| `stages` | `u32` | 每个 `WorldgenStage` 对应一位，第 7 位表示出生点，第 8 位表示结构查找。第 4 位不代表单独的阶段。零值和未知位无效。同一插件对同一目标中已声明的阶段或操作再次声明时会发生冲突。 |
+
+结果： [`handle:provider`](README.md#handles). 声明句柄。

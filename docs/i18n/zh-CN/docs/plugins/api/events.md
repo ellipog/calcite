@@ -384,7 +384,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## entity_death
 
-生物实体已死亡。
+一个生物死亡。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -394,7 +394,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `killer` | [`handle:player`](README.md#handles) | 否 | 最近 100 刻内伤害过该实体的玩家（如有）。 可选。 |
-| `weapon` | `item` | 否 | 击杀者手持物品的快照。 可选。 |
+| `weapon` | `item` | 否 | 击杀者在该生物死亡时所用武器的快照。 可选。 |
 | `drops` | `list:item` | 是 | 掉落的物品。 |
 | `xp` | `i32` | 是 | 掉落的经验值。 |
 
