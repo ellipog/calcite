@@ -132,7 +132,7 @@ A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bi
 | `dynamic_worlds` | 2 | 1.0 | Creating and unloading worlds at run time, with custom generators and chunk storage. |
 | `custom_registries` | 3 | 1.0 | Registering custom blocks, block states, items, data components, entities, block entities, fluids, menus, recipes, particles and sounds before the world loads. |
 | `providers` | 4 | 1.0 | Claiming replaceable game systems: mob AI, pathfinding, spawning, combat, physics, block rules, loot, recipes, trades, chunk storage, authentication, permissions and per-player views. |
-| `virtual` | 5 | 1.0 | Packet-only objects shown to chosen players: fake blocks and entities, holograms, boss bars, sidebar scoreboards, teams and tab list entries. Other kinds and `inventory_open_virtual` return `unsupported`. |
+| `virtual` | 5 | 1.0 | Packet-only objects shown to chosen players: fake blocks and entities, holograms, boss bars, sidebar scoreboards, teams, tab list entries, cameras and player-only world borders. Other kinds and `inventory_open_virtual` return `unsupported`. |
 | `async_io` | 6 | 1.0 | Off-tick HTTP, files in the plugin's folder, a per-plugin SQLite database and sockets, whose results enter the tick as recorded inputs (D21). |
 | `raw_packets` | 7 | 1.0 | Protocol-pinned access to raw packets and the handshake. A plugin using it declares its `protocol` range in `plugin.toml`. |
 | `modded_clients` | 8 | 1.0 | Configuration tasks, custom payload channels and per-connection registry remapping, for server-side ports of client mods. |
@@ -175,7 +175,7 @@ A `plugin.wasm` that imports one of these `calcite_v1` functions must ask for it
 | --- | --- |
 | `events` | `event_subscribe`, `event_lookup` |
 | `commands` | `command_register` |
-| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect` |
+| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities` |
 | `persistence` | `data_read`, `data_write`, `data_remove` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call` |

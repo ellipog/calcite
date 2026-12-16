@@ -1343,4 +1343,36 @@ int32_t calcite_v1_worldgen_sections_write(uint64_t ctx, const uint8_t* sections
     return t->worldgen_sections_write(t->host, ctx, sections_ptr, sections_len);
 }
 
+int32_t calcite_v1_player_heal(uint64_t ctx, uint64_t player, float amount) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 164u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_heal) + sizeof(t->player_heal) || t->player_heal == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_heal(t->host, ctx, player, amount);
+}
+
+int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 165u || (size_t)t->struct_size < offsetof(CalciteHostV1, container_set_loot_table) + sizeof(t->container_set_loot_table) || t->container_set_loot_table == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->container_set_loot_table(t->host, ctx, world, pos_ptr, pos_len, table_ptr, table_len, seed);
+}
+
+int32_t calcite_v1_player_play_sound(uint64_t ctx, uint64_t player, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 166u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_play_sound) + sizeof(t->player_play_sound) || t->player_play_sound == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_play_sound(t->host, ctx, player, sound, at_ptr, at_len, volume, pitch);
+}
+
+int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 167u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_particles) + sizeof(t->player_particles) || t->player_particles == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_particles(t->host, ctx, player, particle, at_ptr, at_len, spread_ptr, spread_len, count, speed);
+}
+
 #endif

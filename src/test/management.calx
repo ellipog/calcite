@@ -28,6 +28,7 @@ import std.fs.{remove_dir_all, temp_dir, write}
 import std.hash.{Algorithm, digest, hmac}
 import std.net.{Conn, Event, Net}
 import std.path
+import std.time.{Instant}
 import world.modes.{GameType}
 
 const SECRET: str = "abcdefghijABCDEFGHIJ0123456789abcdefghij"
@@ -155,8 +156,12 @@ impl Env {
 
 // A client's frame, masked, as RFC 6455 has a client send one.
 fn masked(op: u32, payload: List<u8>) -> List<u8> {
+    return piece(true, op, payload)
+}
+
+fn piece(fin: bool, op: u32, payload: List<u8>) -> List<u8> {
     let key: [u8; 4] = [7, 41, 200, 3]
-    var out: List<u8> = [u8.wrap(0x80 | op)]
+    var out: List<u8> = [u8.wrap((if fin { 0x80u32 } else { 0u32 }) | op)]
     let n = payload.len()
     if n < 126 {
         out.push(u8.wrap(0x80 | n))
@@ -909,6 +914,115 @@ fn tls_end_to_end(p12_b64: str, password: str, expected_chain_len: usize) {
     }
 }
 
+// Fragmented text messages are checked a frame's bytes at a time: a multi-byte character split
+// between frames is accepted, and a maximum-size message in one-byte fragments is not rescanned
+// from its start on every fragment.
+fn fragmented_text() {
+    let mnet = Net.new()!
+    let game_net = Net.new()!
+    let port = mnet.listen("127.0.0.1", 0)!
+    let told = Receiver<ToManagement>()
+    var to = told.sender()
+    let jobs = Receiver<Job>()
+    let mgmt_waker = mnet.waker()!
+    let thread = unsafe { Thread.spawn(Management { net: mnet, secret: String(SECRET), origins: [], heartbeat: 0, log: Log.console(), jobs: jobs.sender(), game: game_net.waker()!, told: told, threads: 4, port: port }) }
+
+    let cnet = Net.new()!
+    let c = cnet.connect("127.0.0.1", port)!
+    var events = List<Event>()
+    var buf = List<u8>()
+    var connected = false
+    while not connected {
+        cnet.poll(50, mut events)
+        for e in events {
+            if e == Event.Connected(c) {
+                connected = true
+            }
+        }
+    }
+    cnet.write(c, upgrade("Authorization: Bearer {SECRET}\r\n"))
+    var upgraded = false
+    while not upgraded {
+        cnet.poll(50, mut events)
+        for e in events {
+            if let Event.Received(rc) = e {
+                _ = cnet.read(rc, mut buf)
+            }
+        }
+        let text = String.from_utf8(buf.copy()) ?? String()
+        if let at = text.find("\r\n\r\n") {
+            buf = buf[at + 4..].copy()
+            upgraded = true
+        }
+    }
+
+    // A valid request whose characters are split across one-byte fragments, three bytes wide
+    // among them.
+    let split = String("\{\"id\":1,\"method\":\"nope\",\"params\":[\"\u{00E9}\u{2603}\u{1F600}\"]\}").to_bytes()
+    var wire = List<u8>()
+    wire.extend(piece(false, 1, split[0..1].copy()))
+    for i in 1..split.len() {
+        wire.extend(piece(i == split.len() - 1, 0, split[i..i + 1].copy()))
+    }
+    cnet.write(c, wire)
+    cnet.flush()
+    var reply = List<u8>()
+    loop {
+        if let (_op, _payload, _used) = next_frame(reply.copy()) {
+            break
+        }
+        cnet.poll(50, mut events)
+        for e in events {
+            if let Event.Received(rc) = e {
+                _ = cnet.read(rc, mut reply)
+            }
+        }
+    }
+    let (op, payload, _) = next_frame(reply.copy())!
+    let text = String.from_utf8(payload.copy()) ?? String()
+    assert(op == 1 and text.starts_with("\{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":"), "unexpected fragmented reply: {text}")
+
+    // A maximum-size message, in 65536 one-byte fragments.
+    var big = String("\{\"id\":2,\"method\":\"nope\"\}")
+    while big.len() < 65536 {
+        big.push(' ')
+    }
+    let bytes = big.to_bytes()
+    var big_wire = List<u8>()
+    big_wire.extend(piece(false, 1, bytes[0..1].copy()))
+    for i in 1..bytes.len() {
+        big_wire.extend(piece(i == bytes.len() - 1, 0, bytes[i..i + 1].copy()))
+    }
+    let before = unsafe { Instant.now() }
+    cnet.write(c, big_wire)
+    cnet.flush()
+    var big_reply = List<u8>()
+    loop {
+        if let (_op, _payload, _used) = next_frame(big_reply.copy()) {
+            break
+        }
+        cnet.poll(50, mut events)
+        for e in events {
+            if let Event.Received(rc) = e {
+                _ = cnet.read(rc, mut big_reply)
+            }
+        }
+        if unsafe { Instant.now() }.nanos_since(before) > 10000000000 {
+            break
+        }
+    }
+    let ms = unsafe { Instant.now() }.nanos_since(before) / 1000000
+    let (big_op, big_payload, _) = next_frame(big_reply.copy())!
+    let big_text = String.from_utf8(big_payload.copy()) ?? String()
+    assert(big_op == 1 and big_text.starts_with("\{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":"), "unexpected max-size fragmented reply: {big_text}")
+    assert(ms < 3000, "a maximum-size fragmented message took {ms} ms to check")
+
+    cnet.free()
+    to.send(ToManagement.Stop)
+    mgmt_waker.wake()
+    thread.join()
+}
+
 // A request head past Netty's line and header limits yields an invalid request that
 // `AuthenticationHandler` rejects with 401 and closes, instead of growing the buffer without bound.
 fn head_limit() {
@@ -940,6 +1054,7 @@ pub fn main() {
     tls_end_to_end(P12_RSA2048_B64, "testpass", 1)
     stop_closes_clients()
     head_limit()
+    fragmented_text()
     let net = Net.new()!
     let mnet = Net.new()!
     let port = mnet.listen("127.0.0.1", 0)!
