@@ -1655,20 +1655,63 @@ pub struct ProviderCheckpoint {
     to: Sender<Request>
     health: Receiver<Health>
     bound: u64
+    pub shared_journal: bool = false
 }
 
 impl ProviderCheckpoint {
-    pub fn write(mut self, kind: RecordKind, pos: ChunkPos, bytes: List<u8>?, lines: mut List<Entry>) -> String? {
-        let nbt: List<u8>? = if let b = bytes {
+    fn unpack_checkpoint(pos: ChunkPos, bytes: List<u8>?, lines: mut List<Entry>) -> List<u8>? ! String {
+        return if let b = bytes {
             match unpack(pos, Stored { sectors: b.copy(), length: i64.wrap(b.len()), external: External.None }, mut lines) {
                 ok(some(n)) => {
-                    if n.is_empty() { return some(String("the journal record is empty")) }
+                    if n.is_empty() { fail String("the journal record is empty") }
                     some(n)
                 },
-                ok(none) => return some(String("its bytes aren't a chunk's")),
-                err(e) => return some("{e.exception}: {e.message}"),
+                ok(none) => fail String("its bytes aren't a chunk's"),
+                err(e) => fail "{e.exception}: {e.message}",
             }
         } else { none }
+    }
+
+    pub fn prepare(mut self, kind: RecordKind, pos: ChunkPos, bytes: List<u8>?, order: own JournalRevision, lines: mut List<Entry>) -> JournalWrite ! String {
+        let nbt = try ProviderCheckpoint.unpack_checkpoint(pos, bytes, mut lines)
+        if nbt == none and kind == RecordKind.Chunk { fail String("a chunk record may not be deleted") }
+        var untold: StoreLine? = none
+        let read = ask_live(mut self.health, mut self.to, mut untold, self.id, kind, self.bound, Call.Revision(pos))
+        if let line = untold { lines.push(store_error(line)) }
+        let base: [u8; 16]? = match read {
+            some(Answer.Revision(RevisionRead.Absent)) => none,
+            some(Answer.Revision(RevisionRead.Found(revision, _))) => some(revision),
+            some(Answer.Revision(RevisionRead.Corrupt(why))) => fail why.copy(),
+            some(Answer.Revision(RevisionRead.Failed(_, why))) => fail why.copy(),
+            some(Answer.Faulted(why)) => fail why.copy(),
+            _ => fail String("the store did not return a provider revision"),
+        }
+        let bytes_next = random_bytes(16)
+        var next = [0u8; 16]
+        for i in 0..16usize { next[i] = bytes_next[i] }
+        return JournalWrite { id: self.id.copy(), kind: kind, pos: pos, nbt: nbt, revision: order, provider: some(ProviderRevision { base: base, next: next }) }
+    }
+
+    pub fn dispatch(mut self, write: own JournalWrite, lines: mut List<Entry>) -> String? {
+        var untold: StoreLine? = none
+        let kind = write.kind
+        let why = done_of(ask_live(mut self.health, mut self.to, mut untold, self.id, kind, self.bound, Call.Journaled(write)))
+        if let line = untold { lines.push(store_error(line)) }
+        return why
+    }
+
+    pub fn sync(mut self, lines: mut List<Entry>) -> String? {
+        var untold: StoreLine? = none
+        let why = done_of(ask_live(mut self.health, mut self.to, mut untold, self.id, RecordKind.Chunk, self.bound, Call.Flush))
+        if let line = untold { lines.push(store_error(line)) }
+        return why
+    }
+
+    pub fn write(mut self, kind: RecordKind, pos: ChunkPos, bytes: List<u8>?, lines: mut List<Entry>) -> String? {
+        let nbt = match ProviderCheckpoint.unpack_checkpoint(pos, bytes, mut lines) {
+            ok(given) => given,
+            err(why) => return some(why.copy()),
+        }
         var untold: StoreLine? = none
         let why = done_of(ask_live(mut self.health, mut self.to, mut untold, self.id, kind, self.bound, Call.Mutate(pos, nbt)))
         if let line = untold { lines.push(store_error(line)) }
@@ -1687,11 +1730,19 @@ impl DimensionStores {
     }
 
     pub fn checkpoint(self) -> ProviderCheckpoint? {
+        return self.provider_checkpoint(false)
+    }
+
+    pub fn shared_checkpoint(self) -> ProviderCheckpoint? {
+        return self.provider_checkpoint(true)
+    }
+
+    fn provider_checkpoint(self, shared: bool) -> ProviderCheckpoint? {
         let chunk = self.chunk else return none
         let Backend.Instance(link) = chunk.backend else return none
-        if not link.takes_mutations { return none }
+        if not shared and not link.takes_mutations { return none }
         let health = link.health else return none
-        return some(ProviderCheckpoint { id: link.id.copy(), to: link.to.copy(), health: health.share(), bound: link.bound_ns })
+        return some(ProviderCheckpoint { id: link.id.copy(), to: link.to.copy(), health: health.share(), bound: link.bound_ns, shared_journal: shared })
     }
 
     /// The store of `kind`, the first time it's asked for.

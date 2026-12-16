@@ -142,11 +142,11 @@ import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, Openable, Spa
 import storage.pin.{Pin, journal_refusal, pin_read}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
-import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal, PROVIDER_PREFIX, Recovery, RecoveryPreview, preview_pinned_recovery, recover_in, recover_through, rescue_folder}
+import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal, PROVIDER_PREFIX, Recovery, RecoveryPreview, has_shared_recovery, preview_pinned_recovery, recover_in, recover_through, rescue_folder}
 import storage.saved.{SavedFiles, dimension_folder, parse_failed}
-import storage.store.{DimensionStores, StoreId, StoreOwners}
+import storage.store.{DimensionStores, StoreId, StoreOwners, WorldId}
 import storage.symlinks.{AllowList, read_allow_list}
-import storage.world.{LEVEL_QUOTA, WorldFolder, exception as fs_exception, file_date, join, level_path, read_gzipped}
+import storage.world.{LEVEL_QUOTA, WorldFolder, exception as fs_exception, file_date, join, level_path, read_compressed, read_gzipped}
 import storage.upgrade.{UpgradeDimension, force_upgrade_told}
 import storage.region.{Compression}
 import server.chunk_jobs.{IoReport}
@@ -233,6 +233,20 @@ impl Task for Recorder {
             }
         }
     }
+}
+
+fn shared_recovery_factory(plugins: mut PluginHost, folder: String, expected: String) -> (WorldId, StorageFactory) ! String {
+    let pin = match pin_read(folder.copy()) {
+        ok(some(given)) => given,
+        ok(none) => fail "the shared journal requires a storage pin at {folder}",
+        err(why) => fail why.words(plugins.settings.locale),
+    }
+    if pin.world.to_string() != expected { fail "the shared journal names a different pinned world at {folder}" }
+    var limit = Accounter.new(65536, 16)
+    let fields = try read_compressed(join(folder.copy(), "calcite-world.dat"), mut limit)
+    let Tag.Str(target) = fields.find(String("storage")) else fail "the pinned world has no storage target at {folder}"
+    let (_, factory) = try plugins.dynamic_storage_factory(folder, target.copy())
+    return (pin.world, factory)
 }
 
 // The thread vanilla's lines name: `ServerMain` until the server starts, then `Server thread`.
@@ -2230,6 +2244,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             let recovery = if let pin = pinned {
                 recovery_preview = some(try preview_pinned_recovery(rescue, f.path.copy(), rescue_level.copy(), pin.world.to_string(), server_locale, mut recovered))
                 Recovery.Nothing
+            } else if has_shared_recovery(rescue) {
+                recovery_preview = some(try preview_pinned_recovery(rescue, f.path.copy(), rescue_level.copy(), rescue_level.copy(), server_locale, mut recovered))
+                Recovery.Nothing
             } else {
                 recover_in(rescue, f.path.copy(), rescue_level.copy(), stamp, flag(arguments, "--after-crash"), server_locale, mut recovered)
             }
@@ -2497,6 +2514,32 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             }
         }
         pinned_factory = some(factory)
+    } else if let preview = recovery_preview {
+        if let f = folder {
+            var dynamic = Map<String, (WorldId, StorageFactory)>()
+            for (dimension, expected) in preview.dynamic_worlds {
+                let sub = join(f.path.copy(), "dimensions/{dimension.replace(":", "/")}")
+                match shared_recovery_factory(mut plugins, sub, expected) {
+                    ok(factory) => dynamic.insert(dimension.copy(), factory),
+                    err(why) => {
+                        // CAL-2275: decide whether startup can continue when a pending batch's dynamic provider is unavailable.
+                        fail why
+                    },
+                }
+            }
+            let now = unsafe { Timestamp.now() }
+            let stamp = file_date(now.date_time(unsafe { now.local_offset() }))
+            var recovered = List<Entry>()
+            var recovery = PinnedRecovery.shared(f.path.copy(), dynamic)
+            let result = recover_through(rescue_folder(universe.copy(), rescue_level.copy()), f.path.copy(), rescue_level.copy(), rescue_level.copy(), stamp, flag(arguments, "--after-crash"), server_locale, mut recovery, mut recovered)
+            for e in recovery.notices { main_log(mut out, e) }
+            for e in recovered { main_log(mut out, e) }
+            match result {
+                Recovery.Retry(_) | Recovery.Refused(_) => return,
+                _ => {},
+            }
+            plugins.clear_recovered_data()
+        }
     }
     let plugin_packs = find_packs(plugins)
     for issue in plugin_packs.problems {
