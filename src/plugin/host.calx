@@ -13,7 +13,7 @@ import command.reader.{Reader}
 import java.uuid.{Uuid as ProfileId}
 import math.mth.{floor, wrap_degrees}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, event_field}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, event_field}
 import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_MODDED_CLIENTS, HANDLE_INVENTORY, STATUS_INTERNAL, STATUS_SERVICE_FAILED}
@@ -949,6 +949,7 @@ pub struct Bindings {
     pub plugin: u32
     pub net: NetCall = NetCall()
     pub event: EventCall? = none
+    pub dying_entity: EntitySnapshot? = none
     /// The online players' own inventories, in a call that may read and change them.
     pub inventories: Shared<List<PlayerItems>>? = none
     /// The item codecs, once the world has its registries.
@@ -1127,6 +1128,7 @@ impl Bindings {
 /// The live invocation and its host-owned buffers.
 pub struct CoreState {
     bindings: Bindings? = none
+    native_deadline: NativeDeadline = NativeDeadline()
     stage_random: Random? = none
     // Host-owned until collect_effects takes the box, including on failure.
     effects: u64 = 0
@@ -1153,6 +1155,48 @@ pub struct CoreState {
     // The block states a load's calls read, with how many custom blocks were numbered when it
     // was made, until the load ends (CAL-2140).
     load_states: (usize, StateCodec)? = none
+}
+
+pub struct NativeDeadline {
+    pub interrupt: u64 = 0
+    pub replay_entry: i64 = -1
+    entry: i64 = 0
+    stopped: i64 = -1
+}
+
+extern "C" fn calcite_deadline_interrupted(interrupt: u64) -> i32
+extern "C" fn cx_fuel_out()
+
+pub fn arm_native_deadline(state: u64, deadline: NativeDeadline) {
+    if state == 0 { return }
+    var s = unsafe { state_at(state) }
+    s.value.native_deadline = deadline
+    unsafe { _ = s.into_ptr() }
+}
+
+pub fn disarm_native_deadline(state: u64) -> i64 {
+    if state == 0 { return -1 }
+    var s = unsafe { state_at(state) }
+    let stopped = s.value.native_deadline.stopped
+    s.value.native_deadline = NativeDeadline()
+    unsafe { _ = s.into_ptr() }
+    return stopped
+}
+
+fn check_native_deadline(at: u64) -> bool {
+    var s = unsafe { state_at(at) }
+    let interrupt = s.value.native_deadline.interrupt
+    let replay = s.value.native_deadline.replay_entry
+    if interrupt == 0 and replay < 0 {
+        unsafe { _ = s.into_ptr() }
+        return false
+    }
+    s.value.native_deadline.entry += 1
+    let entry = s.value.native_deadline.entry
+    let expired = if replay >= 0 { replay == entry } else { unsafe { calcite_deadline_interrupted(interrupt) } != 0 }
+    if expired { s.value.native_deadline.stopped = entry }
+    unsafe { _ = s.into_ptr() }
+    return expired
 }
 
 impl CoreState {
@@ -1871,6 +1915,18 @@ impl CoreHost {
         }
         unsafe { _ = s.into_ptr() }
         return got
+    }
+
+    fn dying_entity(self) -> EntitySnapshot? {
+        let s = unsafe { state_at(self.state) }
+        var snapshot: EntitySnapshot? = none
+        if let b = s.value.bindings {
+            if let e = b.event {
+                if e.event == EVENT_ENTITY_DEATH { snapshot = b.dying_entity }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        return snapshot
     }
 
     // Whether this is a `mob_ai` call, and whether it's `sense`, which changes nothing.
@@ -3061,6 +3117,11 @@ impl HostV1 for CoreHost {
         // A `mob_ai` call reads its own mob as it is now and the others as the tick's `sense`
         // calls began (CAL-1568).
         if entity.is(HANDLE_ENTITY) and entity.generation() == MOB_HANDLE_GENERATION {
+            if let snapshot = self.dying_entity() {
+                if entity.raw != snapshot.entity { return STATUS_STALE_HANDLE }
+                out = snapshot
+                return STATUS_OK
+            }
             let (call, region, _) = self.mob_call() else return STATUS_UNSUPPORTED
             if call.acting and entity.raw == call.entity {
                 out = call.live
@@ -4607,17 +4668,28 @@ impl NativeCtx {
 /// Runs ABI function `id` for the plugin whose `NativeCtx` is at the address `host`, with `ctx`
 /// and the call's arguments widened to `u64`: what the generated trampolines call. The context is
 /// borrowed from its box for the call and handed back, never freed here.
-pub fn route(host: u64, id: u32, ctx: u64, args: List<u64>) -> i32 {
+pub fn route(host: u64, id: u32, ctx: u64, args: own List<u64>) -> i32 {
     if host == 0 {
         return STATUS_STALE_CONTEXT
     }
     unsafe {
         let cell: [u64; 1] = [host]
         var b = cell.as_ptr().cast<*NativeCtx>().read().to_box()
+        let state = b.value.state
+        if check_native_deadline(state) {
+            _ = b.into_ptr()
+            discard_native_args(args)
+            cx_fuel_out()
+            return STATUS_BUDGET_EXCEEDED
+        }
         let status = b.value.call(id, CtxToken { raw: ctx }, args)
         _ = b.into_ptr()
         return status
     }
+}
+
+fn discard_native_args(args: own List<u64>) {
+    _ = args
 }
 
 /// One native plugin's host state, in boxes of their own so their addresses stay put for its
