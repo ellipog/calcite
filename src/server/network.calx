@@ -101,6 +101,8 @@ import plugin.combat.{cooldown_answer, cooldown_input, damage_answer, damage_inp
 import plugin.abi_v1.{DamageSource, PROVIDER_BLOCK_RULES, PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED, PROVIDER_COMBAT, REGISTRY_DAMAGE_TYPE}
 import plugin.stats.{SLOT_BLOCK_NEIGHBOR}
 import plugin.block_rules.{neighbor_input, rule_answer}
+import plugin.abi_v1.{FluidSpreadCall, FluidTickAnswer, FluidTickCall, PROVIDER_FLUID_RULES, PROVIDER_FLUID_RULES_OP_SCHEDULED_TICK, PROVIDER_FLUID_RULES_OP_SPREAD}
+import plugin.fluid_rules.{fluid_answer_valid, fluid_handler, fluid_input}
 import world.living.{COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HIT_FULL, HIT_IGNORE, KNOCK_ATTACK, KNOCK_EXPLOSION, KNOCK_HURT, KNOCK_PROJECTILE, KNOCK_SHIELD, KNOCK_SWEEP, Knock, Reductions, Victim, armor_step, cooldown_rule, draws_protection, knock_motion, protection_step, resistance_step}
 import world.effects.{INVISIBILITY}
 import world.entity_data.{GLOWING_FLAG}
@@ -235,6 +237,7 @@ import world.trial_spawner.{ACTIVE, COOLDOWN, EJECTING_REWARD, INACTIVE, TrialCo
 import world.block_entity_updates.{be_after_pre_remove}
 import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RuleAction, RuleCall, RuleSkips}
 import world.currents.{InFluids, apply_impulses, current_impulse, fluids_seen_in, normalize}
+import world.flowing.{FLUID_ROUTED, FLUID_VANILLA, FluidCell, FluidDecision, FluidRules, Liquid, VanillaFluidRules}
 import world.damage.{damage_tag_names, Aim, BYPASSES_COOLDOWN, BYPASSES_INVULNERABILITY, DAMAGES_HELMET, Damage, DamageTypes, IS_FALL, IS_FIRE, IS_FREEZING, IS_EXPLOSION, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, ShotAim, resists}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, orb_values}
 import world.entity_errors.{entity_field_errors, player_field_errors}
@@ -300,7 +303,7 @@ import world.precipitation.{Precipitation}
 import world.random_ticks.{BlockRandom, RandomTicks}
 import worldgen.temperature.{Temperatures}
 import worldgen.providers.{GenContext, IntProvider}
-import worldgen.facts.{BlockSet, DOWN, Facts, NORTH, SOUTH, UP, WATER_FLUID, direction_name, direction_named, opposite, step_x, step_y, step_z}
+import worldgen.facts.{BlockSet, DOWN, Facts, LAVA_FLUID, NORTH, SOUTH, UP, WATER_FLUID, direction_name, direction_named, opposite, step_x, step_y, step_z}
 import worldgen.end.{Spike, fight_gateway_at, level_spikes, spike_blocks, spike_tops}
 import worldgen.interval.{Thrown}
 import worldgen.locate.{BiomeAsk, Nearest, Reach, Wanted as Sought}
@@ -1880,15 +1883,101 @@ fn rule_chain(host: PluginHost, frame: RuleFrame, block: u32, op: u32) -> List<(
 // world's `seed`, keyed by its plugin's ID and `key`, the op, the level, the block's place, the
 // game time and the calls before it at that time; and where the chain has more layers than that
 // one, each with its own seed so keyed (CAL-2203).
-fn rule_layers(host: PluginHost, layers: List<(usize, u64)>, seed: u64, key: String) -> (u64, Shared<List<MobLayer>>?) {
-    let first = seed_mix(seed, "{host.plugins[layers[0].0].manifest.id}\0block_rules {key}")
+fn rule_layers(host: PluginHost, layers: List<(usize, u64)>, seed: u64, key: String, provider: str = "block_rules") -> (u64, Shared<List<MobLayer>>?) {
+    let first = seed_mix(seed, "{host.plugins[layers[0].0].manifest.id}\0{provider} {key}")
     if layers.len() == 1 { return (first, none) }
     var all = List<MobLayer>()
     for (i, claim) in layers {
-        let mixed = if all.is_empty() { first } else { seed_mix(seed, "{host.plugins[i].manifest.id}\0block_rules {key}") }
+        let mixed = if all.is_empty() { first } else { seed_mix(seed, "{host.plugins[i].manifest.id}\0{provider} {key}") }
         all.push(MobLayer { slot: i, claim: claim, seed: mixed })
     }
     return (first, some(Shared(all)))
+}
+
+struct FluidCaller {
+    driver_addr: u64
+    d: usize
+    world: u64
+    seed: u64
+    time: i64
+    chains: Shared<List<List<(usize, u64)>>>
+    calls: u64 = 0
+    mobs: Shared<List<MobView>>
+    index: Shared<Map<u64, usize>>
+    directory: Shared<List<OnlinePlayer>>
+    owners: Shared<Owners>?
+    worlds: Shared<List<(u64, String)>>
+    profiles: Shared<Profiles>
+}
+
+impl FluidRules for FluidCaller {
+    fn tick(mut self, here: u64, at: FluidCell, liquid: Liquid) -> FluidDecision {
+        let op = PROVIDER_FLUID_RULES_OP_SCHEDULED_TICK
+        let slot = fluid_chain_slot(liquid.fluid, op) else return FluidDecision.Vanilla
+        if self.chains.value[slot].is_empty() { return FluidDecision.Vanilla }
+        let record = FluidTickCall { world: self.world, x: at.x, y: at.y, z: at.z, state: at.state, fluid: liquid.fluid, amount: liquid.amount, flags: if liquid.source { 1 } else { 0 }, reserved: 0 }
+        let answer = self.ask(here, at, op, slot, record.encode()) else return FluidDecision.Vanilla
+        let a = FluidTickAnswer.decode(answer)!
+        if a.action == 1 { return FluidDecision.Keep }
+        if a.action == 2 { return FluidDecision.Override(a.drop_off, a.slope, a.delay, a.converts != 0) }
+        return FluidDecision.Vanilla
+    }
+
+    fn spread(mut self, here: u64, from: FluidCell, to: FluidCell, liquid: Liquid, direction: i32) -> bool {
+        let op = PROVIDER_FLUID_RULES_OP_SPREAD
+        let slot = fluid_chain_slot(liquid.fluid, op) else return true
+        if self.chains.value[slot].is_empty() { return true }
+        let record = FluidSpreadCall { world: self.world, x: from.x, y: from.y, z: from.z, to_x: to.x, to_y: to.y, to_z: to.z, state: from.state, to_state: to.state, fluid: liquid.fluid, amount: liquid.amount, flags: if liquid.source { 1 } else { 0 }, direction: u32.wrap(direction) }
+        let answer = self.ask(here, from, op, slot, record.encode()) else return true
+        return answer[0] == 0
+    }
+}
+
+fn fluid_chain_slot(fluid: u32, op: u32) -> usize? {
+    if fluid == WATER_FLUID { return some(usize(op)) }
+    if fluid == LAVA_FLUID { return some(2 + usize(op)) }
+    return none
+}
+
+impl FluidCaller {
+    fn ask(mut self, here: u64, at: FluidCell, op: u32, slot: usize, record: own List<u8>) -> List<u8>? {
+        var driver = unsafe { driver_at(self.driver_addr) }
+        var answer: List<u8>? = none
+        if let dr = mut driver.value {
+            answer = self.dispatch(mut dr, at, here, op, slot, record)
+        }
+        unsafe { _ = driver.into_ptr() }
+        return answer
+    }
+
+    fn dispatch(mut self, dr: mut Driver, at: FluidCell, here: u64, op: u32, slot: usize, record: own List<u8>) -> List<u8>? {
+        if dr.host.bindings.service_ctx != 0 { return none }
+        let chain = self.chains.value[slot].copy()
+        let (i, claim) = chain[0]
+        if not dr.host.plugins[i].enabled { return none }
+        dr.host.bindings.worlds = some(self.worlds.copy())
+        dr.host.bindings.owners = self.owners.copy()
+        dr.host.bindings.profiles = some(self.profiles.copy())
+        dr.host.bindings.online = some(self.directory.copy())
+        dr.host.bindings.region_world = self.world
+        dr.host.bindings.blocks = some(LentLevel { at: here })
+        dr.host.bindings.region = if let o = self.owners { o.value.of(self.d, at.x >> 4, at.z >> 4) } else { GLOBAL }
+        let key = "{op} {self.d} {at.x} {at.y} {at.z} {self.time} {self.calls}"
+        self.calls += 1
+        let (first, layers) = rule_layers(dr.host, chain, self.seed, key, "fluid_rules")
+        dr.host.bindings.mob = some(MobCall { provider: PROVIDER_FLUID_RULES, op: op, entity: 0, acting: false, seed: first, mobs: self.mobs.copy(), index: self.index.copy(), claim: claim, chain: layers })
+        let (handler, stat) = fluid_handler(op)
+        let input = fluid_input(op, record)
+        let out = dr.host.call(i, String(handler), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, input, slot: stat)
+        _ = dr.host.take_clock(i)
+        var answer: List<u8>? = none
+        if out.fault == none and out.status != none and out.code() >= 0 {
+            let output = dr.host.output(i)
+            if fluid_answer_valid(op, output) { answer = some(output) }
+        }
+        unbind_mob_ai(mut dr.host)
+        return answer
+    }
 }
 
 fn player_event(key: own String, value: i64) -> List<u8> {
@@ -13785,6 +13874,33 @@ impl Network {
     // `runsNormally` doesn't keep back (CAL-360): not its border, weather, time, block and fluid
     // ticks, raids, stale tickets' purge, chunks' own ticks, block events, empty time, dragon
     // fight, block entities, or entities but players and what carries one.
+    fn fluid_caller(mut self, d: usize) -> FluidCaller? {
+        var claimed: Shared<List<List<(usize, u64)>>>? = none
+        if let dr = mut self.driver.value { claimed = dr.host.fluid_rule_chains() }
+        let chains = claimed else return none
+        let at = self.driver_at()
+        var joined = List<usize>()
+        let slots = self.by_joining()
+        let (directory, owners) = self.player_directory(slots, false, mut joined, true)
+        let (mobs, index) = self.mob_frame(d, owners.copy())
+        return some(FluidCaller {
+            driver_addr: at, d: d, world: AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw, seed: u64.wrap(self.world.seed),
+            chains: chains, mobs: mobs, index: index, directory: directory, owners: owners, worlds: Shared(self.plugin_worlds()),
+            profiles: self.users.profiles_snapshot(self.clock.unix_ms), time: self.levels[d].game_time,
+        })
+    }
+
+    fn drain_fluid_ticks<R: FluidRules, const ROUTED: usize>(mut self, d: usize, rules: mut R) {
+        let watery = self.cached_watery_biomes()
+        loop {
+            self.maps_to(d, watery.copy())
+            let stepped = self.levels[d].step_fluid_tick_with<R, ROUTED>(mut rules)
+            self.maps_back(d)
+            if not stepped { break }
+            self.flush_level_work(d)
+        }
+    }
+
     fn tick_level(mut self, d: usize) {
         let runs = self.tick_rate.runs
         // The clock, which seeds a structure block's randoms where its seed is 0, and the
@@ -14077,15 +14193,12 @@ impl Network {
             }
             self.levels[d].start_fluid_ticks()
             if self.levels[d].has_fluid_ticks_running() {
-                let fl_watery = self.cached_watery_biomes()
-                loop {
-                    self.maps_to(d, fl_watery.copy())
-                    let stepped = self.levels[d].step_fluid_tick()
-                    self.maps_back(d)
-                    if not stepped {
-                        break
-                    }
-                    self.flush_level_work(d)
+                var caller = self.fluid_caller(d)
+                if let rules = mut caller {
+                    self.drain_fluid_ticks<FluidCaller, FLUID_ROUTED>(d, mut rules)
+                } else {
+                    var vanilla = VanillaFluidRules {}
+                    self.drain_fluid_ticks<VanillaFluidRules, FLUID_VANILLA>(d, mut vanilla)
                 }
             }
         }
