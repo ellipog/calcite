@@ -392,6 +392,12 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 各操作の入力と出力のバイト列は[プロバイダーリファレンス](../../../../../docs/plugins/api/providers.md)にあります。
 
-現在ルーティングされるもの：`"block_rules"`、`"combat"`、`"mob_ai"`、`"permissions"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。`"worldgen"` の操作のうち呼び出されるのは `stage` だけで、それも `terrain` ステージに対してのみです。`"combat"` の操作のうち呼び出されるのは `damage`、`invulnerability`、`knockback` だけです。`"block_rules"` の操作のうち呼び出されるのは `neighbor_changed` だけです。
+現在ルーティングされるもの：`"block_rules"`、`"combat"`、`"mob_ai"`、`"permissions"`、`"trades"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。`"worldgen"` の操作のうち呼び出されるのは `stage` だけで、それも `terrain` ステージに対してのみです。`"combat"` の操作のうち呼び出されるのは `damage`、`invulnerability`、`knockback` だけです。`"block_rules"` の操作のうち呼び出されるのは `neighbor_changed` だけです。
+
+## 取引 {#trades}
+
+プロバイダー 10 の操作 0 (`offers`) は、新しい取引を生成するときだけ呼ばれます。対象は `minecraft:villager` または `minecraft:wandering_trader` です。ラッパーは優先度の降順、同順位なら読み込み順に実行され、その後に選ばれた置換が実行されます。元の入力で一度だけ委譲できます。`provider_call_next` は次の層かバニラへ進み、`provider_call_vanilla` は再抽選せず同じバニラの取引一覧を返します。
+
+リトルエンディアンの `u32` 操作 ID の後に、文字列 `trader` と `profession`、整数 `level` を含む名前なし NBT コンパウンドが続きます。行商人は `minecraft:none` でレベル 1 です。結果は保存形式の取引 (`buy`、`sell`、任意の `buyB`、価格・在庫・経験値) を並べた名前なし NBT リストです。空のリストはその回の取引を省き、失敗または無効なリストではバニラに戻ります。在庫補充、価格、支払い、経験値はサーバーが処理します。
 
 リファレンス（英語）：[プロバイダー](../../../../../docs/plugins/api/provider.md)、[プロバイダー一覧](../../../../../docs/plugins/api/providers.md)。

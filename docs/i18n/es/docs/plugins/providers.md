@@ -392,6 +392,12 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 
 La [referencia de proveedores](../../../../../docs/plugins/api/providers.md) indica los bytes de entrada y salida de cada op.
 
-Se enrutan hoy: `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. De las ops de `"worldgen"` solo se llama a `stage`, y solo para la etapa `terrain`. De las ops de `"combat"` solo se llama a `damage`, `invulnerability` y `knockback`. De las ops de `"block_rules"` solo se llama a `neighbor_changed`.
+Se enrutan hoy: `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"trades"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. De las ops de `"worldgen"` solo se llama a `stage`, y solo para la etapa `terrain`. De las ops de `"combat"` solo se llama a `damage`, `invulnerability` y `knockback`. De las ops de `"block_rules"` solo se llama a `neighbor_changed`.
+
+## Comercio {#trades}
+
+El proveedor 10, operación 0 (`offers`), solo se ejecuta al generar ofertas. Reclama `minecraft:villager` o `minecraft:wandering_trader`. Las capas se ejecutan por prioridad descendente y orden de carga, antes del reemplazo elegido. Delega una sola vez con la entrada original: `provider_call_next` llama a la siguiente capa o devuelve las ofertas de vanilla; `provider_call_vanilla` devuelve ese mismo lote sin volver a generarlo.
+
+Tras el ID `u32` en little-endian viene un compuesto NBT sin nombre con `trader` y `profession` como cadenas y `level` como entero. El comerciante ambulante usa `minecraft:none` y nivel 1. Devuelve una lista NBT sin nombre de ofertas guardadas (`buy`, `sell`, `buyB` opcional y los campos de precio, existencias y XP). Una lista vacía suprime el lote; un fallo o una lista inválida conserva vanilla. La reposición, los precios, el pago y la XP siguen a cargo del servidor.
 
 Referencia (en inglés): [proveedor](../../../../../docs/plugins/api/provider.md), [proveedores](../../../../../docs/plugins/api/providers.md).

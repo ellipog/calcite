@@ -152,7 +152,7 @@ Ofertas de aldeões e comerciantes ambulantes.
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Gera novas ofertas para um comerciante. | ID da operação, seguido de um composto NBT com `trader`, `profession` e `level`. | Lista NBT de ofertas. |
+| `offers` | 0 | Gera um lote quando o comerciante precisa de novas ofertas. Em caso de falha, usa as ofertas vanilla. | O ID da operação seguido de um composto NBT sem campo de nome: `trader` e `profession` são textos e `level` é um inteiro. | Uma lista NBT sem campo de nome de ofertas salvas. Uma lista vazia omite o lote. |
 
 ## auth
 

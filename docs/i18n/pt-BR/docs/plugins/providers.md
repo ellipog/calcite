@@ -392,6 +392,12 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 
 A [referência de provedores](../../../../../docs/plugins/api/providers.md) mostra os bytes de entrada e saída de cada op.
 
-Roteados hoje: `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage`, `invulnerability` e `knockback` são chamadas. Das ops de `"block_rules"`, só `neighbor_changed` é chamada.
+Roteados hoje: `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"trades"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage`, `invulnerability` e `knockback` são chamadas. Das ops de `"block_rules"`, só `neighbor_changed` é chamada.
+
+## Comércio {#trades}
+
+O provedor 10, operação 0 (`offers`), só é chamado ao gerar novas ofertas. Reivindique `minecraft:villager` ou `minecraft:wandering_trader`. As camadas rodam em ordem decrescente de prioridade e, em caso de empate, na ordem de carregamento, antes da substituição escolhida. Delegue uma vez com a entrada original: `provider_call_next` chama a próxima camada ou retorna as ofertas vanilla; `provider_call_vanilla` retorna o mesmo lote sem sortear de novo.
+
+O ID `u32` em little-endian precede um composto NBT sem nome com `trader` e `profession` como texto e `level` como inteiro. O vendedor ambulante usa `minecraft:none` e nível 1. Retorne uma lista NBT sem nome de ofertas salvas (`buy`, `sell`, `buyB` opcional e os campos de preço, estoque e XP). A lista vazia suprime o lote; uma falha ou uma lista inválida mantém as ofertas vanilla. O servidor continua responsável por reposição, preços, pagamentos e XP.
 
 Referência (em inglês): [provider](../../../../../docs/plugins/api/provider.md), [providers](../../../../../docs/plugins/api/providers.md).

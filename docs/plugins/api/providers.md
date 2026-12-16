@@ -152,7 +152,7 @@ Villager and wandering trader offers.
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Makes a trader's new offers. | The op ID, then an NBT compound: `trader`, `profession` and `level`. | An NBT list of offers. |
+| `offers` | 0 | Generates a batch when the trader needs new offers. On failure the host uses vanilla. | The op ID, then a nameless binary NBT compound: `trader` and `profession` strings and a `level` int. | A nameless binary NBT list of saved offers. An empty list omits the batch. |
 
 ## auth
 

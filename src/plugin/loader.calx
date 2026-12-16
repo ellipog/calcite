@@ -81,8 +81,9 @@ import plugin.worldgen.{Generation}
 import plugin.worldgen_selection.{Claim, Claimant, Selection, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_LOCATE, WORLDGEN_TARGETS}
 import plugin.block_rules.{RULE_OPS, RULE_RUNS}
 import plugin.combat.{COMBAT_OPS, COMBAT_RUNS, op_handler}
-import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT}
-import plugin.stats.{SLOT_BLOCK_NEIGHBOR}
+import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_TRADES, PROVIDER_TRADES_OP_OFFERS}
+import plugin.stats.{SLOT_BLOCK_NEIGHBOR, SLOT_TRADE_OFFERS}
+import plugin.trades.{TRADE_OPS, TRADE_TARGETS}
 import world.living.{WORKER_COMBAT_OPS}
 import plugin.hooks.{ActiveHooks}
 import std.toml.{Toml}
@@ -319,6 +320,7 @@ pub enum Notice {
     CombatEveryMob(String)
     /// Plugins replaced one block's rules: the block, the plugin chosen and the others (CAL-2203).
     BlockRulesConflict(String, String, List<String>)
+    TradesConflict(String, String, List<String>)
     /// `[block_rules]` in `plugins/overrides.toml` is invalid or names a plugin without that
     /// claim.
     InvalidBlockRulesOverride
@@ -397,6 +399,7 @@ pub struct Plugin {
     combat: bool = false
     // Whether it claimed a block's rules (CAL-2203).
     block_rules: bool = false
+    trades: bool = false
     terrain_stops: List<TerrainLease> = []
     terrain_worlds: List<u64> = []
     pool: TerrainPool? = none
@@ -1734,6 +1737,9 @@ impl ServiceRouter for Router {
             // server runs (CAL-2203).
             handler = String("block_rules.neighbor_changed")
             stat = SLOT_BLOCK_NEIGHBOR
+        } else if call.provider == PROVIDER_TRADES {
+            handler = String("trades.offers")
+            stat = SLOT_TRADE_OFFERS
         }
         let lending = Lending { handler: handler, budget: Budget.Tick, kind: CALL_KIND_PROVIDER, subject: next.claim, stat: stat, mob: some(inner) }
         return self.run_lent(frame, found!, scope, lending, input, parent, owner)
@@ -2320,6 +2326,9 @@ pub struct PluginHost {
     // among (CAL-2203).
     rules_policy: Selection = Selection()
     rules_resolved: usize = 0
+    trade_policy: Selection = Selection()
+    trade_chains: Shared<List<List<(usize, u64)>>>? = none
+    trade_conflicts: List<Notice> = []
     /// How many times the enabled plugins' goal edits have changed, as a plugin with some loads
     /// or is disabled, which the server reads between ticks to edit its mobs' goals again
     /// (CAL-1853).
@@ -2619,6 +2628,7 @@ impl PluginHost {
         host.select_mob_ai()
         host.select_combat()
         host.select_block_rules()
+        host.resolve_trades()
         host.deferred.push(Work.PruneCache)
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         host.notices.push(Notice.Summary(host.load_order.len(), refused, took))
@@ -2922,6 +2932,10 @@ impl PluginHost {
                 if p.block_rules {
                     self.rules_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.block_rules.copy() })
                 }
+                p.trades = not registration.trades.is_empty()
+                if p.trades {
+                    self.trade_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.trades.copy() })
+                }
                 for (event, mask) in registration.events {
                     let slot = self.plugins.len()
                     self.subscribe_at(slot, event, mask)
@@ -3212,6 +3226,41 @@ impl PluginHost {
             if p.block_rules and p.enabled { return true }
         }
         return false
+    }
+
+    fn resolve_trades(mut self) {
+        if self.trade_policy.claims.is_empty() {
+            self.trade_chains = none
+            self.trade_conflicts = []
+            return
+        }
+        var enabled = Set<usize>()
+        for c in self.trade_policy.claims {
+            if self.plugins[c.index].enabled { enabled.insert(c.index) }
+        }
+        let keys: List<String> = [String(TRADE_TARGETS[0]), String(TRADE_TARGETS[1])]
+        var current = List<Notice>()
+        for c in self.trade_policy.op_conflicts(keys.copy(), TRADE_OPS, enabled) {
+            let notice = Notice.TradesConflict(c.target.copy(), c.winner.copy(), c.others.copy())
+            if not self.trade_conflicts.contains(notice.copy()) { self.notices.push(notice.copy()) }
+            current.push(notice)
+        }
+        self.trade_conflicts = current
+        var chains = List<List<(usize, u64)>>()
+        for key in keys {
+            var chain = List<(usize, u64)>()
+            for (slot, claim) in self.trade_policy.op_chain(key, PROVIDER_TRADES_OP_OFFERS, enabled) {
+                chain.push((slot, claim.raw))
+            }
+            chains.push(chain)
+        }
+        self.trade_chains = some(Shared(chains))
+    }
+
+    pub fn trade_offer_chain(self, target: usize) -> List<(usize, u64)>? {
+        let chains = self.trade_chains else return none
+        if chains.value[target].is_empty() { return none }
+        return some(chains.value[target].copy())
     }
 
     /// Each block enabled plugins' `block_rules` claims name, by ID in name order, with each op's
@@ -3857,6 +3906,10 @@ impl PluginHost {
         if self.plugins[i].combat { self.combat_policy.remove(i) }
         // Its blocks' rules fall to the next claim, or back to vanilla's (CAL-2203).
         if self.plugins[i].block_rules { self.rules_policy.remove(i) }
+        if self.plugins[i].trades {
+            self.trade_policy.remove(i)
+            self.resolve_trades()
+        }
         // Its goal edits end, which the server undoes in its mobs between ticks, never under a
         // goal selector's pass (CAL-1853).
         if self.bindings.drop_goal_edits(u32.wrap(i)) { self.goal_version += 1 }
@@ -6288,11 +6341,13 @@ impl PluginHost {
         let was_mob = old.mob_ai
         let was_combat = old.combat
         let was_rules = old.block_rules
+        let was_trades = old.trades
         let was_provider = self.bindings.permissions == some(u32.wrap(i))
         let claimed = old.permission_priority != none
         if was_mob { self.mob_policy.remove(i) }
         if was_combat { self.combat_policy.remove(i) }
         if was_rules { self.rules_policy.remove(i) }
+        if was_trades { self.trade_policy.remove(i) }
         if let reg = registration {
             fresh.permission_priority = reg.permission_priority
             fresh.storage = reg.storage.copy()
@@ -6321,6 +6376,14 @@ impl PluginHost {
                 }
                 self.rules_policy.claims.insert(place, Claimant { index: i, id: id.copy(), targets: reg.block_rules.copy() })
             }
+            fresh.trades = not reg.trades.is_empty()
+            if fresh.trades {
+                var place = 0usize
+                while place < self.trade_policy.claims.len() and self.trade_policy.claims[place].index < i {
+                    place += 1
+                }
+                self.trade_policy.claims.insert(place, Claimant { index: i, id: id.copy(), targets: reg.trades.copy() })
+            }
             for (event, mask) in reg.events {
                 self.subscribe_at(i, event, mask)
             }
@@ -6338,6 +6401,7 @@ impl PluginHost {
         let is_mob = fresh.mob_ai
         let is_combat = fresh.combat
         let is_rules = fresh.block_rules
+        let is_trades = fresh.trades
         let claims_now = fresh.permission_priority != none
         old.enabled = false
         if old.assets != fresh.assets { self.assets_changed = true }
@@ -6353,6 +6417,7 @@ impl PluginHost {
         if was_mob or is_mob { self.resolve_mob_ai(true) }
         if was_combat or is_combat { self.resolve_combat(true) }
         if was_rules or is_rules { self.resolve_block_rules(true) }
+        if was_trades or is_trades { self.resolve_trades() }
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         self.notices.push(Notice.Reloaded(id.copy(), from.copy(), to, runtime, took))
         _ = self.call(i, String("on_reload"), SCOPE_GLOBAL, Budget.Load, CALL_KIND_RELOAD, 0, from.to_bytes())

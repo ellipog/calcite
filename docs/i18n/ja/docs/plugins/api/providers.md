@@ -152,7 +152,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | 操作 | ID | 内容 | 入力 | 出力 |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | 商人の新しい取引内容を作ります。 | 操作 ID の後に `trader`、`profession`、`level` の NBT コンパウンド。 | 取引内容の NBT リスト。 |
+| `offers` | 0 | 商人の新しい取引を生成します。失敗時はバニラの結果を使います。 | 操作 ID の後に名前フィールドなしの NBT コンパウンド。文字列の `trader` と `profession`、整数の `level` を含みます。 | 保存形式の取引を並べた名前フィールドなしの NBT リスト。空のリストは今回の取引を省きます。 |
 
 ## auth
 
