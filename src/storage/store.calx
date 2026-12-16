@@ -47,6 +47,7 @@ import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant}
 import storage.region.{Compression, External, ReadError, Stored, encode, unpack}
 import storage.regions.{ChunkRead, RegionStorage, unpack_root}
+import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionEntry, SectionState, read_section_state, section_revision, wire_section_revision}
 import storage.world.{join}
 import world.pos.{ChunkPos}
 
@@ -195,6 +196,7 @@ pub interface StorageInstance {
         return none
     }
     fn instance_fault(self) -> String? { return none }
+    fn takes_sections(self) -> bool { return false }
     fn load_revision(mut self, kind: RecordKind, pos: ChunkPos) -> RevisionRead {
         return RevisionRead.Failed(false, String("the store does not expose provider revisions"))
     }
@@ -249,6 +251,7 @@ pub struct JournalWrite {
     pub nbt: List<u8>?
     pub revision: JournalRevision
     pub provider: ProviderRevision? = none
+    pub sections: SectionEntry? = none
 }
 
 pub struct ProviderRevision {
@@ -259,6 +262,7 @@ pub struct ProviderRevision {
 pub enum RevisionRead {
     Absent
     Found([u8; 16], List<u8>?)
+    Sections([u8; 16], SectionState)
     Corrupt(String)
     Failed(bool, String)
 }
@@ -284,8 +288,17 @@ pub fn revision_step(read: RevisionRead, write: JournalWrite) -> bool ! String {
     match read {
         RevisionRead.Absent => if revision.base == none { return true },
         RevisionRead.Found(current, nbt) => {
+            if write.sections != none { fail "the store did not negotiate section revisions" }
             if current == revision.next {
                 if nbt != write.nbt { fail "provider revision has different contents" }
+                return false
+            }
+            if revision.base == some(current) { return true }
+        },
+        RevisionRead.Sections(current, state) => {
+            let entry = write.sections else fail "the journal requires whole-NBT revisions"
+            if current == revision.next {
+                if not entry.matches(state) { fail "provider revision has different sections or metadata" }
                 return false
             }
             if revision.base == some(current) { return true }
@@ -308,7 +321,17 @@ pub fn revision_start(read: RevisionRead, chain: List<JournalWrite>) -> usize ! 
         for i in 0..chain.len() {
             let revision = chain[i].provider else fail "missing provider revision"
             if revision.next == current {
+                if chain[i].sections != none { fail "the store did not negotiate section revisions" }
                 if nbt != chain[i].nbt { fail "provider revision has different contents" }
+                return i + 1
+            }
+        }
+    }
+    if let RevisionRead.Sections(current, state) = read {
+        for i in 0..chain.len() {
+            if chain[i].provider!.next == current {
+                let entry = chain[i].sections else fail "the journal requires whole-NBT revisions"
+                if not entry.matches(state) { fail "provider revision has different sections or metadata" }
                 return i + 1
             }
         }
@@ -335,6 +358,10 @@ pub interface JournalReplay {
     fn snapshot(self, id: StoreId) -> List<JournalWrite> ! String
 
     fn takes_mutations(self) -> bool { return false }
+
+    fn sync_sections(mut self, id: StoreId, pos: ChunkPos, entry: SectionEntry) -> JournalWrite ! String {
+        fail "the store requires a synced section journal"
+    }
 
     fn sync_mutation(mut self, id: StoreId, kind: RecordKind, pos: ChunkPos, nbt: List<u8>?, revision: ProviderRevision) -> JournalWrite ! String {
         fail "the store requires a synced journal revision"
@@ -472,6 +499,9 @@ impl Repair {
                         let at = length - 1 - offset
                         let candidate = chains[key][at].copy()
                         if candidate.provider!.base == none { continue }
+                        if let entry = candidate.sections {
+                            if not entry.snapshot { continue }
+                        }
                         if let error = self.expired(began) { return some(error) }
                         if let error = validate_journal(id, write.kind, candidate) { return some(error) }
                         match instance.inner.write_revision_checked(candidate) {
@@ -553,6 +583,7 @@ impl Repair {
         let base: [u8; 16]? = match instance.inner.load_revision(kind, pos) {
             RevisionRead.Absent => none,
             RevisionRead.Found(revision, _) => some(revision),
+            RevisionRead.Sections(_, _) => return some(String("the provider requires section saves")),
             RevisionRead.Corrupt(why) => return some(why.copy()),
             RevisionRead.Failed(_, why) => return some(why.copy()),
         }
@@ -571,13 +602,82 @@ impl Repair {
         self.pending = why.copy()
         return why
     }
+
+    fn mutate_sections(mut self, id: StoreId, pos: ChunkPos, desired: SectionState, instance: mut InstanceBox, epoch: u64) -> String? {
+        if let why = self.pending { return some(why.copy()) }
+        if not instance.inner.takes_sections() { return some(String("the provider did not negotiate section saves")) }
+        let base = match instance.inner.load_revision(RecordKind.Chunk, pos) {
+            RevisionRead.Absent => SectionState(),
+            RevisionRead.Sections(revision, state) => {
+                if section_revision(revision) != some(state.revision) { return some(String("invalid provider section revision")) }
+                state
+            },
+            RevisionRead.Corrupt(why) => return some(why.copy()),
+            RevisionRead.Failed(_, why) => return some(why.copy()),
+            _ => return some(String("the provider did not return sections")),
+        }
+        if let why = self.ready(epoch) { return some(why) }
+        if let why = instance.inner.instance_fault() { return some(why) }
+        if base.revision == 0xFFFFFFFFFFFFFFFFu64 { return some(String("section revision exhausted")) }
+        let entry = match base.change(desired, base.revision + 1, false) {
+            ok(e) => e,
+            err(why) => return some(why),
+        }
+        if entry.sections.is_empty() and entry.metadata.is_empty() and not entry.snapshot { return none }
+        if entry.encoded_size() > MAX_SECTION_PAYLOAD { return some(String("section mutation is too large")) }
+        let write = match self.journal.sync_sections(id, pos, entry) {
+            ok(w) => w,
+            err(why) => return some(why),
+        }
+        if let why = self.ready(epoch) { return some(why) }
+        let result = instance.inner.write_revision_checked(write)
+        var why = result.problem()
+        if result == RevisionWrite.Conflict and not entry.snapshot {
+            why = self.retry_sections(id, pos, base, desired, mut instance, epoch)
+        }
+        self.pending = why.copy()
+        return why
+    }
+
+    fn retry_sections(mut self, id: StoreId, pos: ChunkPos, base: SectionState, desired: SectionState, instance: mut InstanceBox, epoch: u64) -> String? {
+        if let why = self.ready(epoch) { return some(why) }
+        match instance.inner.load_revision(RecordKind.Chunk, pos) {
+            RevisionRead.Sections(revision, current) => {
+                if revision != wire_section_revision(base.revision) or current != base {
+                    return some(String("provider section base changed after a conflict"))
+                }
+            },
+            _ => return some(String("provider section base could not be verified after a conflict")),
+        }
+        if let why = self.ready(epoch) { return some(why) }
+        let retry = match base.change(desired, base.revision + 1, true) {
+            ok(entry) => entry,
+            err(why) => return some(why),
+        }
+        if retry.encoded_size() > MAX_SECTION_PAYLOAD { return some(String("section snapshot is too large")) }
+        let write = match self.journal.sync_sections(id, pos, retry) {
+            ok(w) => w,
+            err(why) => return some(why),
+        }
+        if let why = self.ready(epoch) { return some(why) }
+        return self.write(id, RecordKind.Chunk, mut instance, write)
+    }
 }
 
 fn validate_journal(id: StoreId, kind: RecordKind, write: JournalWrite) -> String? {
     if write.id.world != id.world or write.id.dimension != id.dimension or write.kind != kind {
         return some(String("the journal record belongs to a different store"))
     }
-    if let nbt = write.nbt {
+    if write.sections != none {
+        if kind != RecordKind.Chunk or write.nbt != none or write.provider == none {
+            return some(String("invalid provider section mutation"))
+        }
+        let entry = write.sections.copy()!
+        let base: [u8; 16]? = if entry.base == 0 { none } else { some(wire_section_revision(entry.base)) }
+        if write.provider!.base != base or write.provider!.next != wire_section_revision(entry.revision) {
+            return some(String("the section journal has mismatched revisions"))
+        }
+    } else if let nbt = write.nbt {
         if nbt.is_empty() { return some(String("the journal record is empty")) }
     } else if kind == RecordKind.Chunk {
         return some(String("a chunk record may not be deleted"))
@@ -600,12 +700,14 @@ fn apply_journal(instance: mut InstanceBox, write: JournalWrite) -> String? {
 // A call to an instance, from a kind's store.
 enum Call {
     Open
+    SectionMode
     Load(ChunkPos)
     Save(List<(ChunkPos, List<u8>)>)
     Delete(ChunkPos)
     Journaled(JournalWrite)
     RepairRevision(JournalWrite)
     Mutate(ChunkPos, List<u8>?)
+    MutateSections(ChunkPos, SectionState)
     Revision(ChunkPos)
     Presence(ChunkPos)
     Regions
@@ -622,13 +724,15 @@ impl Call {
     fn method(self) -> String {
         return String(match self {
             Call.Open => "open",
+            Call.SectionMode => "open",
             Call.Load(_) => "load",
             Call.Revision(_) => "load",
             Call.Save(_) => "save",
             Call.Delete(_) => "delete",
-            Call.Journaled(write) => if write.nbt == none { "delete" } else { "save" },
-            Call.RepairRevision(write) => if write.nbt == none { "delete" } else { "save" },
+            Call.Journaled(write) => if write.nbt == none and write.sections == none { "delete" } else { "save" },
+            Call.RepairRevision(write) => if write.nbt == none and write.sections == none { "delete" } else { "save" },
             Call.Mutate(_, nbt) => if nbt == none { "delete" } else { "save" },
+            Call.MutateSections(_, _) => "save",
             Call.Presence(_) => "presence",
             Call.Regions => "regions",
             Call.Flush => "flush",
@@ -639,6 +743,7 @@ impl Call {
 
 // What an instance answers.
 enum Answer {
+    SectionMode(bool),
     Read(InstanceRead)
     Revision(RevisionRead)
     RevisionWritten(RevisionWrite)
@@ -788,6 +893,7 @@ impl Task for StoreService {
             }
             let answered = match req.call {
                 Call.Open => Answer.Done(none),
+                Call.SectionMode => Answer.SectionMode(instance.inner.takes_sections()),
                 Call.Load(pos) => Answer.Read(instance.inner.load(kind, pos)),
                 Call.Revision(pos) => Answer.Revision(instance.inner.load_revision(kind, pos)),
                 Call.Save(records) => {
@@ -834,6 +940,15 @@ impl Task for StoreService {
                         Answer.Done(some(String("the store is closed")))
                     } else if let live = mut repair {
                         Answer.Done(live.mutate(self.id, kind, pos, nbt, mut instance, req.epoch))
+                    } else {
+                        Answer.Done(some(String("the store requires a recoverable worker")))
+                    }
+                },
+                Call.MutateSections(pos, sections) => {
+                    if kind != RecordKind.Chunk or (held & kind.bit()) == 0 {
+                        Answer.Done(some(String("the chunk store is closed")))
+                    } else if let live = mut repair {
+                        Answer.Done(live.mutate_sections(self.id, pos, sections, mut instance, req.epoch))
                     } else {
                         Answer.Done(some(String("the store requires a recoverable worker")))
                     }
@@ -1091,6 +1206,7 @@ pub struct RecordStore {
     kind: RecordKind
     backend: Backend
     life: Life = Life.Open
+    sections: bool = false
     // Who's told when it's done with, where `StoreOwners` opened it.
     released: Sender<Released>? = none
 }
@@ -1267,6 +1383,25 @@ impl RecordStore {
                 return out
             }
         }
+        if self.sections {
+            let Backend.Instance(link) = mut self.backend else panic("section writes require a provider")
+            for (pos, bytes) in records {
+                let payload = bytes else {
+                    out.failed.push((pos, String("a chunk record may not be deleted")))
+                    continue
+                }
+                match read_section_state(payload.copy()) {
+                    ok(state) => {
+                        if let why = done_of(link.ask(self.kind, Call.MutateSections(pos, state))) {
+                            out.failed.push((pos, why))
+                        }
+                    },
+                    err(why) => out.failed.push((pos, why)),
+                }
+            }
+            link.tell_in(mut lines)
+            return out
+        }
         var any_refused = false
         for (pos, bytes) in records {
             if self.refusal(pos, bytes) != none {
@@ -1295,12 +1430,24 @@ impl RecordStore {
     pub fn open_provider(mut self, lines: mut List<Entry>) -> String? {
         if let why = self.after_close() { return some(why) }
         if let Backend.Instance(link) = mut self.backend {
-            let why = done_of(link.ask(self.kind, Call.Open))
+            let why: String? = if self.kind == RecordKind.Chunk {
+                match link.ask(self.kind, Call.SectionMode) {
+                    some(Answer.SectionMode(sections)) => {
+                        self.sections = sections
+                        none
+                    },
+                    answer => done_of(answer),
+                }
+            } else {
+                done_of(link.ask(self.kind, Call.Open))
+            }
             link.tell_in(mut lines)
             return why
         }
         return some(String("the store has no provider"))
     }
+
+    pub fn takes_sections(self) -> bool { return self.sections }
 
     /// Writes a synced journal record to a recoverable instance.
     pub fn write_journaled(mut self, write: own JournalWrite, lines: mut List<Entry>) -> String? {
@@ -1655,9 +1802,17 @@ pub struct ProviderCheckpoint {
     to: Sender<Request>
     health: Receiver<Health>
     bound: u64
+    pub sections: bool
 }
 
 impl ProviderCheckpoint {
+    pub fn write_sections(mut self, pos: ChunkPos, sections: own SectionState, lines: mut List<Entry>) -> String? {
+        var untold: StoreLine? = none
+        let why = done_of(ask_live(mut self.health, mut self.to, mut untold, self.id, RecordKind.Chunk, self.bound, Call.MutateSections(pos, sections)))
+        if let line = untold { lines.push(store_error(line)) }
+        return why
+    }
+
     pub fn write(mut self, kind: RecordKind, pos: ChunkPos, bytes: List<u8>?, lines: mut List<Entry>) -> String? {
         let nbt: List<u8>? = if let b = bytes {
             match unpack(pos, Stored { sectors: b.copy(), length: i64.wrap(b.len()), external: External.None }, mut lines) {
@@ -1691,7 +1846,7 @@ impl DimensionStores {
         let Backend.Instance(link) = chunk.backend else return none
         if not link.takes_mutations { return none }
         let health = link.health else return none
-        return some(ProviderCheckpoint { id: link.id.copy(), to: link.to.copy(), health: health.share(), bound: link.bound_ns })
+        return some(ProviderCheckpoint { id: link.id.copy(), to: link.to.copy(), health: health.share(), bound: link.bound_ns, sections: chunk.takes_sections() })
     }
 
     /// The store of `kind`, the first time it's asked for.

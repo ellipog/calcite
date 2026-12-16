@@ -27,8 +27,79 @@ pub struct SectionState {
 }
 
 const CLEAR: u32 = 4294967295
+// A wire-v1 request is limited to 16 MiB, including its 63-byte save header.
+pub const MAX_SECTION_PAYLOAD: usize = 16777153
+
+pub fn wire_section_revision(revision: u64) -> [u8; 16] {
+    var bytes: [u8; 16] = [0; 16]
+    for i in 0usize..8 { bytes[i] = u8.wrap(revision >> (i * 8)) }
+    return bytes
+}
+
+pub fn section_revision(bytes: [u8; 16]) -> u64? {
+    var revision: u64 = 0
+    for i in 0usize..8 {
+        if bytes[i + 8] != 0 { return none }
+        revision |= u64(bytes[i]) << (i * 8)
+    }
+    return if revision == 0 { none } else { some(revision) }
+}
+
+pub fn read_section_state(bytes: own List<u8>) -> SectionState ! String {
+    let entry = try decode_section_entry(bytes, true)
+    if entry.base != 0 { fail "a read snapshot cannot name a base" }
+    var state = SectionState()
+    _ = try state.apply(entry)
+    return state
+}
 
 impl SectionEntry {
+    pub fn replaces_delta(self, delta: SectionEntry) -> bool {
+        if not self.snapshot or delta.snapshot or self.base != delta.base or self.revision != delta.revision { return false }
+        var state = SectionState { revision: self.base }
+        _ = state.apply(self)!
+        return delta.matches(state)
+    }
+
+    pub fn encoded_size(self) -> usize {
+        var size = 24usize
+        for (_, value) in self.sections {
+            size += 8 + (if let bytes = value { bytes.len() } else { 0 })
+        }
+        for (name, value) in self.metadata {
+            size += 8 + name.len() + (if let bytes = value { bytes.len() } else { 0 })
+        }
+        return size
+    }
+
+    pub fn matches(self, state: SectionState) -> bool {
+        if state.revision != self.revision { return false }
+        if self.snapshot and (state.sections.len() != self.sections.len() or state.metadata.len() != self.metadata.len()) {
+            return false
+        }
+        for (slot, value) in self.sections {
+            if let bytes = value {
+                if let actual = state.sections.find(slot) {
+                    if actual == bytes { continue }
+                }
+                return false
+            } else if state.sections.contains(slot) {
+                return false
+            }
+        }
+        for (key, value) in self.metadata {
+            if let bytes = value {
+                if let actual = state.metadata.find(key) {
+                    if actual == bytes { continue }
+                }
+                return false
+            } else if state.metadata.contains(key) {
+                return false
+            }
+        }
+        return true
+    }
+
     fn validate(self) ! String {
         if self.revision <= self.base or (self.base == 0 and not self.snapshot) {
             fail "invalid section revisions"
@@ -135,6 +206,46 @@ pub fn decode_section_entry(bytes: own List<u8>, snapshot: bool) -> SectionEntry
 }
 
 impl SectionState {
+    pub fn encode_snapshot(self) -> List<u8> ! String {
+        let revision = if self.revision == 0 { 1u64 } else { self.revision }
+        let snapshot = try SectionState().change(self, revision, true)
+        if snapshot.encoded_size() > MAX_SECTION_PAYLOAD { fail "section snapshot is too large" }
+        return try snapshot.encode()
+    }
+
+    pub fn change(self, desired: SectionState, revision: u64, snapshot: bool) -> SectionEntry ! String {
+        let full = snapshot or self.revision == 0
+        var entry = SectionEntry { base: self.revision, revision: revision, snapshot: full, sections: [], metadata: [] }
+        for (key, bytes) in desired.sections {
+            if not full {
+                if let old = self.sections.find(key) {
+                    if old == bytes { continue }
+                }
+            }
+            entry.sections.push((key, some(bytes.copy())))
+        }
+        for (key, bytes) in desired.metadata {
+            if not full {
+                if let old = self.metadata.find(key) {
+                    if old == bytes { continue }
+                }
+            }
+            entry.metadata.push((key.copy(), some(bytes.copy())))
+        }
+        if not full {
+            for (key, _) in self.sections {
+                if not desired.sections.contains(key) { entry.sections.push((key, none)) }
+            }
+            for (key, _) in self.metadata {
+                if not desired.metadata.contains(key) { entry.metadata.push((key.copy(), none)) }
+            }
+        }
+        entry.sections.sort_by(|a, b| a.0.cmp(b.0))
+        entry.metadata.sort_by(|a, b| a.0.cmp(b.0))
+        try entry.validate()
+        return entry
+    }
+
     pub fn apply(mut self, entry: SectionEntry) -> SectionResult ! String {
         try entry.validate()
         if entry.revision == self.revision { return SectionResult.AlreadyApplied }
@@ -160,4 +271,36 @@ impl SectionState {
         self.revision = entry.revision
         return SectionResult.Applied
     }
+}
+
+@test
+fn change_keeps_unedited_sections_out_of_the_delta() ! String {
+    var before = SectionState { revision: 1 }
+    before.sections.insert(0, [0u8; 64])
+    before.sections.insert(1, [1u8; 4096])
+    before.metadata.insert("ticks", [0u8])
+    var after = before.copy()
+    after.sections[0][0] = 2
+    after.metadata.insert("height", [1u8])
+    _ = after.metadata.remove("ticks")
+    let changed = try before.change(after, 2, false)
+    assert(not changed.snapshot and changed.sections == [(0u32, some(after.sections[0].copy()))])
+    assert(changed.metadata == [(String("height"), some([1u8])), (String("ticks"), none)])
+    let retry = try before.change(after, 3, true)
+    assert(retry.snapshot and retry.base == 1 and retry.sections.len() == 2)
+    assert((try changed.encode()).len() < (try retry.encode()).len())
+    assert(try before.apply(changed) == SectionResult.Applied)
+    assert(try before.apply(retry) == SectionResult.Conflict)
+    assert(before.sections[0] == after.sections[0] and before.sections[1] == after.sections[1])
+    assert(not before.metadata.contains("ticks") and before.metadata["height"] == [1u8])
+    after.metadata.insert("clock", [3u8])
+    let metadata = try before.change(after, 3, false)
+    assert(metadata.sections.is_empty() and metadata.metadata == [(String("clock"), some([3u8]))])
+    assert(changed.matches(before) and not metadata.matches(before))
+    assert(try before.apply(metadata) == SectionResult.Applied)
+    let snapshot = try SectionState().change(before, 3, true)
+    let loaded = try read_section_state(try snapshot.encode())
+    assert(loaded == before and metadata.matches(loaded) and snapshot.matches(loaded))
+    assert(section_revision(wire_section_revision(0xfedcba9800000123)) == some(0xfedcba9800000123u64))
+    assert(section_revision([0; 16]) == none and section_revision([7; 16]) == none)
 }

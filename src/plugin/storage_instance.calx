@@ -1,6 +1,7 @@
 module plugin.storage_instance
 
 import plugin.abi_v1.{CALL_KIND_PROVIDER, HostV1, SCOPE_STORAGE, STATUS_STALE_HANDLE}
+import plugin.async_io.{MAX_BYTES}
 import plugin.capabilities.{Budgets}
 import plugin.host.{HostBox}
 import plugin.isolation.{Budget, DeadlineWatch, Guard, Outcome, StageAccount, WorkerScope, set_table}
@@ -15,6 +16,8 @@ import std.bytes.{from_hex, u64_le}
 import std.crypto.{random_bytes}
 import std.fs.{make_dir_all}
 import storage.rescue.{LiveJournal, RecoveryStores, StoreFor, dimension_of}
+import storage.chunk.{join_chunk_sections}
+import storage.section_delta.{read_section_state, wire_section_revision}
 import storage.store.{DimensionStores, InstanceFactory, InstanceRead, JournalWrite, RecordKind, RevisionRead, RevisionWrite, StorageInstance, StoreId, StoreOwners, WorldId}
 import storage.world.{join}
 import world.pos.{ChunkPos}
@@ -128,6 +131,7 @@ struct ProviderInstance {
     session: Shared<Receiver<ProviderSession>>
     sequence: u64 = 0
     opened: bool = false
+    sections: bool = false
 }
 
 impl ProviderInstance {
@@ -195,6 +199,7 @@ fn problem(reply: StorageReply) -> String {
 }
 
 impl StorageInstance for ProviderInstance {
+    fn takes_sections(self) -> bool { return self.sections }
     fn open(mut self, id: StoreId) -> String? {
         let world = from_hex(id.world) else return some(String("invalid provider world ID"))
         if world.len() != 16 { return some(String("invalid provider world ID")) }
@@ -226,9 +231,15 @@ impl StorageInstance for ProviderInstance {
         host.hold_storage(StorageFiles { handle: handle, root: self.factory.root.copy() })
         self.put(ProviderSession { host: host, guard: guard, table: words, store: store })
         self.sequence = 0
+        self.sections = false
         let request = StorageRequest.Open(revision, id.dimension.copy(), self.factory.format, handle)
         match self.call(request) {
             ok(StorageReply.Ok) => {
+                self.opened = true
+                return none
+            },
+            ok(StorageReply.SectionDeltas) => {
+                self.sections = true
                 self.opened = true
                 return none
             },
@@ -244,15 +255,28 @@ impl StorageInstance for ProviderInstance {
         return match self.load_revision(kind, pos) {
             RevisionRead.Absent | RevisionRead.Found(_, none) => InstanceRead.Absent,
             RevisionRead.Found(_, some(bytes)) => InstanceRead.Present(bytes),
+            RevisionRead.Sections(_, state) => InstanceRead.Present(join_chunk_sections(state)),
             RevisionRead.Corrupt(why) => InstanceRead.Corrupt(why),
             RevisionRead.Failed(_, why) => InstanceRead.Corrupt(why),
         }
     }
 
     fn load_revision(mut self, kind: RecordKind, pos: ChunkPos) -> RevisionRead {
-        return match self.call(StorageRequest.Read(kind, pos)) {
+        let sections = self.sections and kind == RecordKind.Chunk
+        let request = if sections { StorageRequest.ReadSections(pos) } else { StorageRequest.Read(kind, pos) }
+        return match self.call(request) {
             ok(StorageReply.Absent) => RevisionRead.Absent,
-            ok(StorageReply.Found(revision, bytes)) => RevisionRead.Found(revision, if bytes.is_empty() { none } else { some(bytes) }),
+            ok(StorageReply.Found(revision, bytes)) => {
+                if sections {
+                    if bytes.len() > MAX_BYTES { return RevisionRead.Corrupt(String("section snapshot is too large")) }
+                    match read_section_state(bytes.copy()) {
+                        ok(state) if wire_section_revision(state.revision) == revision => return RevisionRead.Sections(revision, state),
+                        ok(_) => return RevisionRead.Corrupt(String("section snapshot has a mismatched revision")),
+                        err(why) => return RevisionRead.Corrupt(why),
+                    }
+                }
+                RevisionRead.Found(revision, if bytes.is_empty() { none } else { some(bytes) })
+            },
             ok(StorageReply.Corrupt(why)) => RevisionRead.Corrupt(why),
             ok(StorageReply.Failed(transient, why)) => RevisionRead.Failed(transient, why),
             ok(r) => RevisionRead.Failed(false, problem(r)),
@@ -286,7 +310,17 @@ impl StorageInstance for ProviderInstance {
     fn write_revision_checked(mut self, mutation: JournalWrite) -> RevisionWrite {
         let revision = mutation.provider else return RevisionWrite.Failed(String("the provider requires a synced revision"))
         let seq = self.sequence + 1
-        let request = if let bytes = mutation.nbt {
+        let request = if let entry = mutation.sections {
+            if not self.sections { return RevisionWrite.Failed(String("the provider did not negotiate section saves")) }
+            if entry.encoded_size() > MAX_BYTES - 63 { return RevisionWrite.Failed(String("section mutation is too large")) }
+            let payload = match entry.encode() {
+                ok(bytes) => bytes,
+                err(why) => return RevisionWrite.Failed(why),
+            }
+            StorageRequest.SaveSections(mutation.pos, seq, revision.base, revision.next, entry.snapshot, payload)
+        } else if self.sections and mutation.kind == RecordKind.Chunk {
+            return RevisionWrite.Failed(String("the provider requires section saves"))
+        } else if let bytes = mutation.nbt {
             StorageRequest.Save(mutation.kind, mutation.pos, seq, revision.base, revision.next, bytes.copy())
         } else {
             StorageRequest.Delete(mutation.kind, mutation.pos, seq, revision.base, revision.next)

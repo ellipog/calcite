@@ -110,6 +110,10 @@ Move an item from a player to a chest in one batch. Delay or fail the player wri
 
 **Negotiation.** A provider may accept section loads and delta saves. One that does not keeps the whole-NBT path. Both paths store the same chunk.
 
+The wire-v1 open request is unchanged. A provider can append a little-endian `u32` capability mask to the successful open reply. No mask or a zero mask keeps the whole-NBT path and its format-5 provider journal. Bit 0 opts into section deltas for chunks only. Unknown bits are refused. Entity and POI records still use format 5.
+
+Section reads (operation 8) use the usual chunk key and return the usual revision and length-prefixed payload. The payload is a format-3 snapshot with a zero base. Section saves (operation 9) use the usual chunk key, sequence and revision fence, followed by a byte selecting delta (0) or snapshot (1), then a length-prefixed format-3 payload. Section revisions use the low eight bytes of the wire revision, little-endian, with the high eight bytes zero. The payload and wire revisions must agree. The provider replies with the accepted revision or a conflict, just as for whole-NBT saves.
+
 **Batches.** A provider may also accept several saves or deletes in one call. Each keeps its own key, base, revision and result, a batch is not atomic across keys, and a provider that declines gets one call per record, with the same results. Byte offsets into whole-chunk NBT are not offered: they would tie the contract to one encoder's layout. A provider that wants sections negotiates the section path, which hands them over already split.
 
 **Lossless sections.** A section record keeps everything `storage.chunk`'s `SectionData` and `ChunkData` hold:
@@ -126,7 +130,7 @@ Move an item from a player to a chest in one batch. Delay or fail the player wri
 
 Unmentioned sections and fields stay unchanged. A metadata-only edit needs no section payload. On a conflict the P0 retry uses a full snapshot of sections and metadata. The negotiated path builds no whole-chunk NBT, even for that retry.
 
-**Rescue codec (D2379).** Format 3 uses the existing checksummed batch framing with distinct section snapshot and delta record kinds. A record carries its base and new revisions, followed by ordered section slots and named metadata edits. Values are opaque bytes; a clear is distinct from an empty value, and section slots preserve order even when two sections have the same height. Format-2 readers refuse the new header. Anvil and whole-NBT journals still write format 2. The section codec is not wired to the production writer or recovery yet.
+**Rescue codec (D2379).** Format 3 uses the existing checksummed batch framing with distinct section snapshot and delta record kinds. A record carries its base and new revisions, followed by ordered section slots and named metadata edits. Values are opaque bytes; a clear is distinct from an empty value, and section slots preserve order even when two sections have the same height. Format-2 readers refuse the new header. Anvil still writes format 2. When a provider negotiates sections, the host syncs chunk mutations to format 3 before writing them to the provider, and uses those records during worker replacement and restart.
 
 **Bounded I/O.** The storage context offers, for the provider's own store only:
 
