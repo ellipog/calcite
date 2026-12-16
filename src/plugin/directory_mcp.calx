@@ -1,7 +1,7 @@
 module plugin.directory_mcp
 
 import plugin.directory_handover.{Owner}
-import plugin.directory_listing.{link_problem, long_text, text_problem}
+import plugin.directory_listing.{COMMANDS_MAX, command_problem, link_problem, long_text, page_link_problem, text_problem}
 import plugin.directory_store.{DirectoryStore, StoreError, UploadDraft}
 import plugin.manifest.{id_problem}
 import std.json.{Json, parse}
@@ -33,13 +33,13 @@ fn schema(name: str, description: str, properties: String, required: str = "[]")
 pub fn tools() -> Json {
     let id = #""project":{"type":"string","minLength":1,"maxLength":64}"#
     let rev = #""revision":{"type":"integer","minimum":1,"maximum":2147483647}"#
-    let listing = #""name":{"type":"string"},"summary":{"type":"string"},"description":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"category":{"type":"string"},"repository":{"type":["string","null"]},"homepage":{"type":["string","null"]},"issues":{"type":["string","null"]},"calcite":{"type":"string"},"upstream":{"type":"string"},"original":{"type":"string"},"authors":{"type":"string"},"license":{"type":"string"},"permission":{"type":"string"}"#
+    let listing = #""name":{"type":"string"},"summary":{"type":"string"},"description":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"category":{"type":"string"},"repository":{"type":["string","null"]},"homepage":{"type":["string","null"]},"issues":{"type":["string","null"]},"calcite":{"type":"string"},"upstream":{"type":"string"},"original":{"type":"string"},"authors":{"type":"string"},"license":{"type":"string"},"permission":{"type":"string"},"commands":{"type":["array","null"],"items":{"type":"string"}},"trailer":{"type":["string","null"]}"#
     let definitions = [
         schema("list_projects", "List private project drafts.", String()),
         schema("get_project", "Read a private project draft.", String(id), #"["project"]"#),
         schema("create_project", "Create a private draft. Ports require upstream, authors and license.", #"#{id},#{listing},"kind":{"enum":["plugin","port"]}"#, #"["project","kind","name","summary"]"#),
         schema("update_project", "Edit a private draft at its current revision.", "{id},{rev},{listing}", #"["project","revision"]"#),
-        schema("upload_release", "Submit a built archive for manual review.", #"#{id},#{rev},"bundle":{"type":"string","contentEncoding":"base64"},"notes":{"type":"string","maxLength":2000}"#, #"["project","revision","bundle"]"#),
+        schema("upload_release", "Submit a built archive for manual review.", #"#{id},#{rev},"bundle":{"type":"string","contentEncoding":"base64"},"notes":{"type":"string","maxLength":2000},"tag":{"type":"string","maxLength":100}"#, #"["project","revision","bundle"]"#),
         schema("list_releases", "List your submissions, optionally for one project.", String(id)),
         schema("get_release", "Read your submission and feedback by digest.", #""sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"}"#, #"["sha256"]"#),
         schema("list_events", "Read up to 100 of your events after an exclusive cursor.", #"#{id},"after":{"type":"integer","minimum":0,"maximum":9007199254740991}"#),
@@ -67,13 +67,15 @@ pub fn tool(name: String, args: Json) -> Tool? {
                     "revision" => {},
                     "bundle" => if value.as_str() == none { return none },
                     "notes" => if value.as_str() == none { return none },
+                    "tag" => if value.as_str() == none { return none },
                     _ => return none,
                 }
             }
             let bundle = field(args, "bundle")
             let notes = field(args, "notes")
-            if bundle.is_empty() or (not notes.is_empty() and not valid_long(notes.copy(), 2000)) { return none }
-            return some(Tool.Upload(UploadDraft { project: project, revision: revision, notes: notes }, bundle))
+            let tag = field(args, "tag")
+            if bundle.is_empty() or not valid_said(notes.copy(), tag.copy()) { return none }
+            return some(Tool.Upload(UploadDraft { project: project, revision: revision, notes: notes, tag: tag }, bundle))
         },
         "list_releases" => if values.len() == (if project.is_empty() { 0 } else { 1 }) { return some(Tool.Releases(project)) },
         "get_release" => {
@@ -102,13 +104,35 @@ fn valid_long(value: String, max: usize) -> bool {
     return false
 }
 
+/// Whether `notes` and `tag`, either empty, can go with an upload: notes over lines of at most
+/// 2000 characters, and a tag as `valid_tag` checks it.
+pub fn valid_said(notes: String, tag: String) -> bool {
+    return (notes.is_empty() or valid_long(notes, 2000)) and (tag.is_empty() or valid_tag(tag))
+}
+
+/// Whether `tag` could name a Git tag, by `git check-ref-format`'s rules: at most 100 ASCII
+/// letters, digits and `.`, `_`, `-`, `+` and `/`, not starting with `-`, with no `..`, not
+/// ending in `.`, and each `/`-separated part non-empty, not starting with `.` and not ending in
+/// `.lock`.
+pub fn valid_tag(tag: String) -> bool {
+    if tag.is_empty() or tag.len() > 100 or tag.starts_with("-") or tag.contains("..") or tag.ends_with(".") { return false }
+    for b in tag.to_bytes() {
+        let named = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 43 or b == 45 or b == 46 or b == 47 or b == 95
+        if not named { return false }
+    }
+    for part in tag.split("/") {
+        if part.is_empty() or part.starts_with(".") or part.ends_with(".lock") { return false }
+    }
+    return true
+}
+
 fn project_listing(current: Json, changes: Json, create: bool) -> Json? {
     let Json.Object(fields) = changes else return none
     var out = LinkedMap<String, Json>()
     if let Json.Object(old) = current { out = old.copy() }
     for (key, value) in fields {
         let clearable = match key {
-            "summary" | "description" | "tags" | "category" | "repository" | "homepage" | "issues" | "upstream" | "original" | "authors" | "license" | "permission" | "calcite" => true,
+            "summary" | "description" | "tags" | "category" | "repository" | "homepage" | "issues" | "upstream" | "original" | "authors" | "license" | "permission" | "calcite" | "commands" | "trailer" => true,
             _ => false,
         }
         if clearable and value == Json.Null {
@@ -134,6 +158,20 @@ fn project_listing(current: Json, changes: Json, create: bool) -> Json? {
             "repository" | "homepage" | "issues" | "upstream" => {
                 let link = value.as_str() else return none
                 if not link.starts_with("https://") or link_problem(link.copy()) != none { return none }
+            },
+            "trailer" => {
+                let link = value.as_str() else return none
+                if page_link_problem(link) != none { return none }
+            },
+            "commands" => {
+                let Json.Array(commands) = value else return none
+                if commands.len() > COMMANDS_MAX { return none }
+                var seen: List<String> = []
+                for item in commands {
+                    let command = item.as_str() else return none
+                    if command_problem(command.copy()) != none or seen.contains(command.copy()) { return none }
+                    seen.push(command)
+                }
             },
             "tags" => {
                 let Json.Array(tags) = value else return none
