@@ -18,7 +18,7 @@ The site is then at http://localhost:3000. Under `next dev` it also serves two i
 | Command | What it does |
 |---|---|
 | `bun run dev` | The site and the internal pages, reloading as files change |
-| `bun run build` | Regenerates `src/lib/data.ts`, then builds the public site |
+| `bun run build` | Regenerates `src/lib/data.ts`, then builds the public site, including the Store, Studio and Admin |
 | `bun run build:internal` | The same, with the internal pages in it |
 | `bun run start` | Serves the last build |
 | `bun run typecheck` | TypeScript, without building |
@@ -197,7 +197,9 @@ Every page also sends `Strict-Transport-Security` for the domain and its subdoma
 The site is self-hosted on Elliot's VPS behind Cloudflare; any host that runs Next.js 16 works.
 
 - **What it needs:** the whole repo checked out, since the site reads `../docs`, `../bench`, `../cases`, `../plugins`, `../rig` and `../src` as it builds. Then `bun install` and `bun run build` in `site/`, and `next start` to serve it.
-- **Environment:** `CALCITE_DIRECTORY_URL` (internal builds only for now): the plugin directory service's public address. The store pages read its `/api/v1` routes on the server: the browse pages at most once a minute, a project page on each visit. Without it the store is empty. `CALCITE_PROFILES_DIR` (optional; defaults to `os.tmpdir()/calcite-profiles`). Set it to a persistent shared directory on the VPS (for example `/var/lib/calcite-profiles`) so uploaded profiles survive blue-green deploys. Also keep the origin locked to Cloudflare (upload rate limiting trusts `cf-connecting-ip`) and cap `/api/profiles` request bodies to 4 MiB at the reverse proxy. The site's address, `https://calcitemc.com`, is `SITE.url` in `src/lib/site.ts`; canonical links, the sitemap, robots.txt and the cards' addresses use it from every build, local ones included. The studio's Publishing page gives this site's `/mcp` as the MCP endpoint, so the reverse proxy sends `/mcp` to the directory, as it does the studio's `/api/v1` calls.
+- **Environment:** `CALCITE_DIRECTORY_URL`: the plugin directory service's address. The store pages read its `/api/v1` routes on the server: the browse pages at most once a minute, a project page on each visit. Without it the store is empty. `CALCITE_PROFILES_DIR` (optional; defaults to `os.tmpdir()/calcite-profiles`). Set it to a persistent shared directory on the VPS (for example `/var/lib/calcite-profiles`) so uploaded profiles survive blue-green deploys. Also keep the origin locked to Cloudflare (upload rate limiting trusts `cf-connecting-ip`) and cap `/api/profiles` request bodies to 4 MiB at the reverse proxy. The site's address, `https://calcitemc.com`, is `SITE.url` in `src/lib/site.ts`; canonical links, the sitemap, robots.txt and the cards' addresses use it from every build, local ones included. The studio's Publishing page gives this site's `/mcp` as the MCP endpoint, so the reverse proxy sends `/mcp` to the directory, as it does the studio's `/api/v1` calls.
 - **When it deploys:** the VPS checks main every minute and builds only when something the site is built from changed since the last deploy: `site/`, or what it reads of the rest of the repo, the table above's sources. `docs/decisions.md`, which nearly every commit adds to, isn't among them, since it only names the decisions a page cites, and a page that cites a new one changes itself. Nor need `src/rig/session.calx` be, which most Phase 6 commits change: the home page reads only a count from it, rounded down to a hundred. A new build starts beside the running one and takes over only once it answers, so a deploy has no downtime, and a build that fails leaves the live site as it was.
 
-Every page is static except `/download`, which is regenerated in the background when it's more than an hour old.
+The Store deployment uses `STORE_BUILD=public` to include the Store without the brand and component pages. Keep `STORE_PRIVATE=1` until launch is approved.
+
+Outside the Store, pages are static except `/download`, which is regenerated in the background when it's more than an hour old.
