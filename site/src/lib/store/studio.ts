@@ -24,6 +24,9 @@ export interface Upload {
 	decided_at: number | null;
 	published_at: number | null;
 	revoked_at: number | null;
+	revoked_reason: string | null;
+	/** Whether it was taken down rather than revoked. */
+	taken_down: boolean;
 }
 
 /** What POST /api/v1/uploads answers: the upload staged for review. */

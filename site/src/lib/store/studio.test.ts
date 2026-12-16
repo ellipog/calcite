@@ -78,6 +78,8 @@ function upload(over: Partial<Upload> = {}): Upload {
 		decided_at: null,
 		published_at: null,
 		revoked_at: null,
+		revoked_reason: null,
+		taken_down: false,
 		...over,
 	};
 }
