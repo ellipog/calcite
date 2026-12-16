@@ -52,7 +52,7 @@ import directory.online_key.{OnlineKey}
 import directory.public_blobs.{PublicBlobs}
 import directory.mcp
 import directory.remote_blobs.{Credentials, RemoteBlobs}
-import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, answer, bearer, blob, blob_head, body_json, decision_in, details_json, document, empty_profile, event_in, forced_in, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, too_busy, upload_json, wrapped}
+import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, answer, bearer, blob, blob_head, body_json, decision_in, details_json, document, empty_profile, event_in, forced_in, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, repositories_in, review_json, revoker_named, route, same_site, too_busy, upload_json, wrapped}
 import directory.sessions.{CreatorKey, SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, cookie, set_cookie}
 import directory.settings.{Account, Backend, CiSettings, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
@@ -101,6 +101,8 @@ const SIGN_INS_MAX: i64 = 10000
 const SIGN_IN_CALLS_MAX: usize = 32
 // Requests that need no account waiting for the store, past which another is answered busy.
 const PUBLIC_WAITING_MAX: usize = 32
+// CI uploads waiting for the key set, past which another is answered busy.
+const CI_WAITING_MAX: usize = 32
 // How many reviews or listings a page gives unless it asks for another number.
 const PAGE_SIZE: usize = 100
 // The most webhook attempts on their way at once.
@@ -1392,6 +1394,16 @@ impl Loop {
         }
     }
 
+    fn login_of(self, owner: Owner) -> String? {
+        return match self.db.login(Account { provider: owner.provider.copy(), account: owner.account.copy() }) {
+            ok(l) => l,
+            err(e) => {
+                self.note("{e}")
+                none
+            },
+        }
+    }
+
     fn note(self, detail: String) {
         eprintln(directory_log_error(self.log, detail))
     }
@@ -2177,14 +2189,28 @@ impl Loop {
         self.ci_check(CiWait { at: at, token: token, retried: false }, ci, now)
     }
 
+    // Queues a CI upload whose token waits for the key set, or answers it busy when the queue
+    // is full.
+    fn ci_push(mut self, w: own CiWait) -> bool {
+        if self.ci_waits.len() >= CI_WAITING_MAX {
+            self.busy(w.at)
+            return false
+        }
+        self.ci_waits.push(w)
+        return true
+    }
+
     fn ci_check(mut self, w: own CiWait, ci: own CiSettings, now: i64) {
         match self.ring.step(now) {
             KeyStep.Use(keys) => self.ci_verify(w, keys, ci, now),
             KeyStep.Fetch => {
-                self.fetch_keys(ci.keys_url, now)
-                self.ci_waits.push(w)
+                if self.ci_push(w) {
+                    self.fetch_keys(ci.keys_url, now)
+                }
             },
-            KeyStep.Pending => self.ci_waits.push(w),
+            KeyStep.Pending => {
+                _ = self.ci_push(w)
+            },
             KeyStep.Wait(secs) => self.ci_keys_down(w.at, secs),
         }
     }
@@ -2209,10 +2235,13 @@ impl Loop {
                 let again = CiWait { at: w.at, token: w.token, retried: true }
                 match self.ring.unknown_key(now) {
                     KeyStep.Fetch => {
-                        self.fetch_keys(ci.keys_url, now)
-                        self.ci_waits.push(again)
+                        if self.ci_push(again) {
+                            self.fetch_keys(ci.keys_url, now)
+                        }
                     },
-                    KeyStep.Pending => self.ci_waits.push(again),
+                    KeyStep.Pending => {
+                        _ = self.ci_push(again)
+                    },
                     _ => self.send(again.at, refusal(401, "ci_token", why)),
                 }
                 return
@@ -2587,7 +2616,12 @@ impl Loop {
                     _ => false,
                 }
                 for d in list {
-                    items.push(if mine { mine_json(d) } else { details_json(d) })
+                    if mine {
+                        items.push(mine_json(d))
+                        continue
+                    }
+                    let login = if let o = d.revoked_by { self.login_of(o.copy()) } else { none }
+                    items.push(revoker_named(details_json(d), login))
                 }
                 var body = LinkedMap<String, Json>()
                 match then {
