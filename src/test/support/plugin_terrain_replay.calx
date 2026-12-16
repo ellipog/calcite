@@ -24,7 +24,7 @@ import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir, write_text}
 import std.net.{Event, Net}
 import std.palette.{PalettedContainer}
 import std.time.{Instant}
-import storage.chunk.{ChunkData, ChunkFormat, ChunkRest}
+import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, SavedTick}
 import storage.region.{Compression}
 import storage.regions.{ChunkRead, RegionStorage, StartsScan, encode_tag}
 import test.support.plugin_terrain_jobs.{Builds, CUSTOM_PROVIDER, child_builds, custom_plugins, custom_world, in_child, provider, run_child, terrain_server, terrain_server_halt, wasm_builds, wasm_fixture}
@@ -304,6 +304,15 @@ fn save_neighbours(dir: String, ctx: ChunkContext) {
     region.close()!
 }
 
+struct ScheduledTicks {
+    blocks: List<SavedTick>
+    fluids: List<SavedTick>
+}
+
+fn tick_fields(ticks: List<SavedTick>) -> List<(u32, i32, i32, i32, i32, i32)> {
+    return ticks.map(|t| (t.kind, t.x, t.y, t.z, t.delay, t.priority))
+}
+
 struct Recording {
     log: List<u8>
     ticks: u64
@@ -314,6 +323,7 @@ struct Recording {
     starts: Map<i64, Tag> = Map<i64, Tag>()
     warnings: List<String> = []
     spawning: Map<i64, bool> = Map<i64, bool>()
+    scheduled: Map<i64, ScheduledTicks> = Map<i64, ScheduledTicks>()
 }
 
 // Records `waves` of chunks asked of `workers` chunk workers, one wave after another, with what
@@ -331,6 +341,7 @@ fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, 
     var starts = Map<i64, Tag>()
     var warnings = List<String>()
     var spawning = Map<i64, bool>()
+    var scheduled = Map<i64, ScheduledTicks>()
     var wave = 0
     for asks in waves {
         let dir = "{path}/{wave}"
@@ -391,6 +402,7 @@ fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, 
                             details.insert(pos.pack(), (references_text(rest), decorated_text(rest)))
                             if save_generated {
                                 starts.insert(pos.pack(), starts_of(rest.structures)!)
+                                scheduled.insert(pos.pack(), ScheduledTicks { blocks: rest.block_ticks.copy(), fluids: rest.fluid_ticks.copy() })
                                 jobs.save_chunk(pos, Whole { chunk: s.chunk.copy(), rest: s.rest!.copy(), light_on: false }, none)
                             }
                         }
@@ -410,7 +422,7 @@ fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, 
     }
     // The last batch settles at the next tick.
     tick(mut link, mut host, mut ticks, mut seen)
-    return Recording { log: link.take_log(), ticks: ticks, seen: seen, chunks: chunks, details: details, arrivals: arrivals, starts: starts, warnings: warnings, spawning: spawning }
+    return Recording { log: link.take_log(), ticks: ticks, seen: seen, chunks: chunks, details: details, arrivals: arrivals, starts: starts, warnings: warnings, spawning: spawning, scheduled: scheduled }
 }
 
 struct Replayed {
@@ -426,6 +438,7 @@ struct Replayed {
     starts: Map<i64, Tag> = Map<i64, Tag>()
     warnings: List<String> = []
     spawning: Map<i64, bool> = Map<i64, bool>()
+    scheduled: Map<i64, ScheduledTicks> = Map<i64, ScheduledTicks>()
 }
 
 // Process each arrival before reading the next input, as Network.given does. With `lookups`, the
@@ -454,6 +467,7 @@ fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<Strin
     var starts = Map<i64, Tag>()
     var warnings = List<String>()
     var spawning = Map<i64, bool>()
+    var scheduled = Map<i64, ScheduledTicks>()
     while let input = link.next_input() {
         match input {
             Input.Tick(now) => {
@@ -482,6 +496,7 @@ fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<Strin
                     if s.rest != none {
                         let rest = s.rest!.unpack()
                         details.insert(pos.pack(), (references_text(rest), decorated_text(rest)))
+                        scheduled.insert(pos.pack(), ScheduledTicks { blocks: rest.block_ticks.copy(), fluids: rest.fluid_ticks.copy() })
                         if let given = starts_of(rest.structures) { starts.insert(pos.pack(), given) }
                     }
                 } else {
@@ -522,7 +537,7 @@ fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<Strin
         }
     }
     if arrivals.len() != asks.len() { link.diverged(String("missing chunk arrival")) }
-    return Replayed { seen: seen, chunks: chunks, details: details, arrivals: arrivals, stopped: link.report().stopped, terrain: terrain, left: level.pending_terrain(), starts: starts, warnings: warnings, spawning: spawning }
+    return Replayed { seen: seen, chunks: chunks, details: details, arrivals: arrivals, stopped: link.report().stopped, terrain: terrain, left: level.pending_terrain(), starts: starts, warnings: warnings, spawning: spawning, scheduled: scheduled }
 }
 
 // The replay went as the recording did: the same effects at the same ticks, every record taken,
@@ -1329,7 +1344,7 @@ fn pass_through_chunks(world: World, dir: String, builds: Builds, wasm: String?)
     let asks: List<ChunkPos> = [pos]
     let kind = if wasm == none { "native" } else { "wasm" }
     let vanilla = record_waves(world, mut host, none, "{dir}/pass-vanilla-{kind}", 1, [asks.copy()], false, false, save_generated: true)
-    let wrapped = record_waves(world, mut host, hook, "{dir}/pass-wrapped-{kind}", 1, [asks], false, false, save_generated: true)
+    let wrapped = record_waves(world, mut host, hook, "{dir}/pass-wrapped-{kind}", 1, [asks.copy()], false, false, save_generated: true)
     let packed = pos.pack()
     let a = vanilla.chunks[packed].copy()
     let b = wrapped.chunks[packed].copy()
@@ -1346,6 +1361,25 @@ fn pass_through_chunks(world: World, dir: String, builds: Builds, wasm: String?)
     assert(vanilla.details[packed] == wrapped.details[packed], "{kind} pass-through changed decoration details")
     assert(vanilla.spawning[packed] == wrapped.spawning[packed], "{kind} pass-through changed the vanilla spawn decision")
     host.shutdown()
+
+    var replay = if let fixtures = wasm {
+        wasm_host(world, "{dir}/pass-through-wasm-back", builds, fixtures, "ridge_pass_through", true, true)
+    } else {
+        open_host(world, dir, builds, "pass-through", "replay", ids, 40, true)
+    }
+    let selected = replay.replay_terrain(0, 3, world.type_id, world.setup.seed, -64, 384)
+    assert(selected == some(ids.copy()), "{kind}: no replay pass-through provider selected")
+    let back = replay_log(world, wrapped.log, mut replay, selected, asks.copy())
+    matches(wrapped, back, asks, "{kind} pass-through replay")
+    let want = vanilla.scheduled[packed].copy()
+    let recorded = wrapped.scheduled[packed].copy()
+    let replayed_ticks = back.scheduled[packed].copy()
+    assert(tick_fields(want.blocks) == tick_fields(recorded.blocks), "{kind} pass-through changed block ticks")
+    assert(tick_fields(want.fluids) == tick_fields(recorded.fluids), "{kind} pass-through changed fluid ticks")
+    assert(tick_fields(recorded.blocks) == tick_fields(replayed_ticks.blocks), "{kind} pass-through replay changed block ticks")
+    assert(tick_fields(recorded.fluids) == tick_fields(replayed_ticks.fluids), "{kind} pass-through replay changed fluid ticks")
+    assert(replay.settle_terrain(skip_empty: true).is_empty(), "{kind} replay ran the pass-through provider")
+    replay.shutdown()
 }
 
 fn generation_commands(world: World, dir: String, builds: Builds, wasm: String?) {
