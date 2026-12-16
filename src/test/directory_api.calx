@@ -9,7 +9,8 @@ module test.directory_api
 import directory.ci_gate.{FETCH_GAP, KEYS_TRUSTED_FOR, KeyRing, KeyStep, key_set, trigger_ok}
 import directory.ci_token.{verify_ci_token}
 import directory.limits.{Over}
-import directory.routes.{BODY_MAX, LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, bearer, body_json, decision_in, event_in, forced_in, hook_in, locale_of, long_body_json, origin_of, over_limit, owner_in, page_of, path_of, refused_upload, repositories_in, route, same_site, state_name}
+import directory.routes.{BODY_MAX, LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, bearer, body_json, decision_in, event_in, forced_in, hook_in, locale_of, long_body_json, origin_of, over_limit, owner_in, page_of, path_of, refused_upload, repositories_in, route, same_site, state_name, activity_days, activity_json, view_source}
+import plugin.directory_store.{DayCounts, Source}
 import directory.webhooks.{EventKind}
 import server.i18n.{Locale, directory_signed_out}
 import std.bytes.{base64_url}
@@ -51,14 +52,30 @@ fn routes() {
     check(get("/blobs/{"AB".repeat(32)}.calcite") == Route.Unknown and get("/blobs/{d}.zip") == Route.Unknown and get("/blobs/abc.calcite") == Route.Unknown, "only a lowercase SHA-256 names a blob")
     check(get("/api/v1/listings") == Route.Listings and get("/api/v1/listings/my-plugin") == Route.Listing(String("my-plugin")), "listings")
     check(get("/api/v1/listings/My-Plugin") == Route.Unknown and get("/api/v1/listings/") == Route.Unknown, "only a plugin ID names a listing")
+    check(post(String("/api/v1/listings/my-plugin/view")) == Route.CountView(String("my-plugin")) and post(String("/api/v1/listings/my-plugin/save")) == Route.CountSave(String("my-plugin")), "a view and a save counted")
+    check(get("/api/v1/listings/my-plugin/view") == Route.WrongMethod("POST") and post(String("/api/v1/listings/My-Plugin/view")) == Route.Unknown and post(String("/api/v1/listings/my-plugin/like")) == Route.Unknown, "only those, by POST, for a plugin ID")
+    check(not Route.CountView(String("my-plugin")).writes() and not Route.CountSave(String("my-plugin")).writes(), "counts need no session")
+    check(get("/api/v1/activity") == Route.Activity and not Route.Activity.writes() and post(String("/api/v1/activity")) == Route.WrongMethod("GET"), "a publisher's activity, read with GET")
+    check(get("/api/v1/publishers/github/4242") == Route.Publisher(String("github"), String("4242")) and not Route.Publisher(String("github"), String("4242")).writes(), "a publisher's page")
+    for bad in ["/api/v1/publishers/github/0042", "/api/v1/publishers/gitlab/4242", "/api/v1/publishers/github", "/api/v1/publishers/github/42/x"] {
+        check(get(String(bad)) == Route.Unknown, "not a publisher's page: {bad}")
+    }
     check(get("/api/v1/session") == Route.Session and get("/api/v1/sign-in") == Route.SignIn and get("/auth/callback") == Route.Callback, "signing in")
     check(post(String("/api/v1/sign-out")) == Route.SignOut and post(String("/api/v1/uploads")) == Route.Upload, "writes")
     check(get("/api/v1/uploads/{d}") == Route.UploadState(d.copy()) and post(String("/api/v1/ci/uploads")) == Route.CiUpload, "uploads")
+    let put_draft = route(String("PUT"), String("/api/v1/projects/my-draft"), String("/auth/callback"))
+    let delete_draft = route(String("DELETE"), String("/api/v1/projects/my-draft"), String("/auth/callback"))
+    check(get("/api/v1/projects") == Route.Projects and not Route.Projects.writes(), "a publisher's drafts, read with GET")
+    check(put_draft == Route.SaveProject(String("my-draft")) and put_draft.writes() and delete_draft == Route.RemoveProject(String("my-draft")) and delete_draft.writes(), "a draft saved and removed")
+    check(get("/api/v1/projects/my-draft") == Route.WrongMethod("PUT, DELETE") and get("/api/v1/projects/My-Draft") == Route.Unknown, "only a plugin ID names a draft, and it's never read alone")
+    let put_profile = route(String("PUT"), String("/api/v1/profile"), String("/auth/callback"))
+    check(get("/api/v1/profile") == Route.Profile and not Route.Profile.writes() and put_profile == Route.SetProfile and put_profile.writes(), "the profile")
     check(post(String("/api/v1/ids/my-plugin/handover")) == Route.Handover(String("my-plugin")), "handover")
     check(post(String("/api/v1/ids/my-plugin/handover/accept")) == Route.HandoverAccept(String("my-plugin")), "handover accepted")
     check(route(String("PUT"), String("/api/v1/ids/my-plugin/ci-repositories"), String("/auth/callback")) == Route.CiRepositories(String("my-plugin")), "CI repositories")
     check(get("/api/v1/admin/pending") == Route.Pending and post("/api/v1/admin/reviews/{d}") == Route.Decide(d.copy()), "admin reads and reviews")
     check(post("/api/v1/admin/publish/{d}") == Route.Publish(d.copy()) and post("/api/v1/admin/revoke/{d}") == Route.Revoke(d.copy()), "publish and revoke")
+    check(post("/api/v1/admin/takedown/{d}") == Route.TakeDown(d.copy()) and get("/api/v1/admin/takedown/{d}") == Route.WrongMethod("POST"), "takedown")
     check(post(String("/api/v1/admin/ids/my-plugin/force-handover")) == Route.ForceHandover(String("my-plugin")), "force handover")
     check(get("/api/v1/featured") == Route.Featured and get("/api/v1/admin/decisions") == Route.Decisions, "the featured shelves and the decisions")
     check(route(String("PUT"), String("/api/v1/admin/featured"), String("/auth/callback")) == Route.SetFeatured and get("/api/v1/admin/featured") == Route.WrongMethod("PUT"), "setting the featured shelves")
@@ -140,6 +157,17 @@ fn bodies() {
     check(body_json(String(#"{"a":1}"#).to_bytes()) == some(parsed(#"{"a":1}"#)), "a JSON object")
     check(body_json(String("[1]").to_bytes()) == none and body_json(String("\{").to_bytes()) == none and body_json(List<u8>()) == none, "only a JSON object")
     check(body_json([0x7Bu8, 0xFF, 0x7D].to_list()) == none, "not UTF-8")
+    check(view_source(parsed(#"{"source":"search"}"#)) == some(Source.Search) and view_source(parsed(#"{"source":"browse"}"#)) == some(Source.Browse), "a view from search or browse")
+    check(view_source(parsed(#"{"source":"featured"}"#)) == some(Source.Featured) and view_source(parsed(#"{"source":"direct"}"#)) == some(Source.Direct), "from the featured row or a link")
+    for bad in [#"{}"#, #"{"source":"mail"}"#, #"{"source":"Search"}"#, #"{"source":1}"#, #"{"source":"search","who":"me"}"#] {
+        check(view_source(parsed(bad)) == none, "not a view's source: {bad}")
+    }
+    check(activity_days(String()) == some(56) and activity_days(String("days=1")) == some(1) and activity_days(String("days=56")) == some(56), "days of activity")
+    for bad in ["days=0", "days=57", "days=-1", "days=x", "days=7&days=8", "after=a", "days=7&limit=1"] {
+        check(activity_days(String(bad)) == none, "not days of activity: {bad}")
+    }
+    let day = DayCounts { id: String("my-plugin"), day: 20437, search: 1, browse: 2, featured: 3, direct: 4, saves: 5, downloads: 6 }
+    check(activity_json([day].to_list()) == (parsed(#"{"a":[{"id":"my-plugin","day":20437,"views":{"search":1,"browse":2,"featured":3,"direct":4},"saves":5,"downloads":6}]}"#).get(String("a")) ?? Json.Null), "a day of activity")
     let padded = "\{\"a\":\"{"x".repeat(BODY_MAX - 8)}\"\}"
     check(padded.len() == BODY_MAX and body_json(padded.to_bytes()) != none and body_json("{padded} ".to_bytes()) == none, "at most BODY_MAX bytes")
 
@@ -208,7 +236,7 @@ fn admin_pages(port: u16, admin: String, form: String, user: String, user_form: 
 
     // The featured shelves are public; only an admin sets them, and only with listed IDs.
     let featured = send("GET", port, String("/api/v1/featured"), [], [])
-    check(featured.status == 200 and json_of(featured) == parsed(#"{"shelves":[]}"#), "no shelves before any are set")
+    check(featured.status == 200 and json_of(featured) == parsed(#"{"shelves":[],"event":null}"#), "no shelves or event before any are set")
     let shelf = String(#"{"shelves":[{"id":"new","tab":"plugins","title":{"en":"New","zh":"新","ja":"新着","es":"Nuevos","pt":"Novos"},"items":["my-plugin"],"ranked":false}]}"#)
     refused(send("PUT", port, String("/api/v1/admin/featured"), as_user.copy(), shelf.to_bytes()), 403, "admins_only", "shelves set by someone who isn't an admin")
     refused(send("PUT", port, String("/api/v1/admin/featured"), admin_cookie.copy(), shelf.to_bytes()), 403, "cross_site", "shelves without the form token")
@@ -357,6 +385,104 @@ fn limits() -> String {
     return "{DISK_BLOBS}[limits]\nupload_bytes = 4096\nuploads_per_hour = 3\n"
 }
 
+// The draft listings and profile of the creator pages (CAL-2248): `user`'s alone, unseen by
+// `other`, as the MCP tools keep drafts.
+fn studio_pages(port: u16, user: String, user_form: String, other: String, other_form: String) {
+    let mine: List<Header> = [h("Cookie", "{SESSION_COOKIE}={user}")]
+    let theirs: List<Header> = [h("Cookie", "{SESSION_COOKIE}={other}")]
+    let as_me = write_headers(user.copy(), user_form.copy())
+    let as_them = write_headers(other.copy(), other_form.copy())
+    let draft = String("/api/v1/projects/my-draft")
+    let none_yet = send("GET", port, String("/api/v1/projects"), mine.copy(), [])
+    check(none_yet.status == 200 and json_of(none_yet) == parsed(#"{"projects":[]}"#), "no drafts yet")
+    refused(send("GET", port, String("/api/v1/projects"), [], []), 401, "signed_out", "the drafts of no one")
+    let new_draft = String(#"{"kind":"plugin","name":"Mine","summary":"A draft","homepage":"https://example.invalid/mine","tags":["pillows"]}"#)
+    refused(send("PUT", port, draft.copy(), mine.copy(), new_draft.to_bytes()), 403, "cross_site", "a draft saved without the form token")
+    let created = send("PUT", port, draft.copy(), as_me.copy(), new_draft.to_bytes())
+    check(created.status == 200, "a new draft: HTTP {created.status}, {String.from_utf8(created.body.copy()) ?? String()}")
+    let project = json_of(created).get(String("project")) ?? Json.Null
+    check(project.get(String("id")) == some(Json.Str(String("my-draft"))) and project.get(String("revision")) == some(Json.Int(1)), "the new draft's ID and revision")
+    check(project.get(String("homepage")) == some(Json.Str(String("https://example.invalid/mine"))) and project.get(String("tags")) == some(parsed(#"["pillows"]"#)), "the new draft's link and tags")
+    let Json.Int(updated) = project.get(String("updated")) ?? Json.Null else panic("the new draft has no time")
+    check(updated > 0, "when the draft changed")
+    refused(send("PUT", port, draft.copy(), as_me.copy(), new_draft.to_bytes()), 409, "project_exists", "a second draft with the ID")
+    refused(send("PUT", port, draft.copy(), as_me.copy(), String(#"{"revision":2,"summary":"Later"}"#).to_bytes()), 409, "revision_conflict", "a draft saved over a revision it isn't at")
+    refused(send("PUT", port, draft.copy(), as_me.copy(), String(#"{"revision":1,"kind":"port"}"#).to_bytes()), 400, "bad_request", "a draft whose kind changes")
+    refused(send("PUT", port, draft.copy(), as_me.copy(), String(#"{"revision":0,"summary":"Later"}"#).to_bytes()), 400, "bad_request", "a revision that isn't one")
+    refused(send("PUT", port, draft.copy(), as_me.copy(), String("not JSON").to_bytes()), 400, "bad_request", "a draft that isn't JSON")
+    let long_tag = String(#"{"kind":"plugin","name":"Bad","summary":"A draft","tags":["this-tag-is-far-too-long-to-keep"]}"#).to_bytes()
+    refused(send("PUT", port, String("/api/v1/projects/bad-draft"), as_me.copy(), long_tag), 400, "bad_request", "a tag over 24 bytes")
+    let no_link = String(#"{"kind":"plugin","name":"Bad","summary":"A draft","issues":"http://example.invalid"}"#).to_bytes()
+    refused(send("PUT", port, String("/api/v1/projects/bad-draft"), as_me.copy(), no_link), 400, "bad_request", "a link that isn't https")
+    let port_draft = String(#"{"kind":"port","name":"Ported","summary":"A port","upstream":"https://example.invalid/mod","original":"Some Mod","authors":"Someone","permission":"Asked on 2026-12-01"}"#).to_bytes()
+    let ported = send("PUT", port, String("/api/v1/projects/ported"), as_me.copy(), port_draft)
+    check(ported.status == 200, "a port's draft with a permission and no license: HTTP {ported.status}")
+    let shown = String(#"{"kind":"plugin","name":"Shown","summary":"A draft","commands":["/home set <name>","/home <name>"],"trailer":"https://example.invalid/trailer"}"#).to_bytes()
+    let with_page = send("PUT", port, String("/api/v1/projects/shown"), as_me.copy(), shown)
+    let page = json_of(with_page).get(String("project")) ?? Json.Null
+    check(with_page.status == 200 and page.get(String("commands")) == some(parsed(#"["/home set <name>","/home <name>"]"#)) and page.get(String("trailer")) == some(Json.Str(String("https://example.invalid/trailer"))), "a draft's commands and trailer: HTTP {with_page.status}")
+    let cleared = send("PUT", port, String("/api/v1/projects/shown"), as_me.copy(), String(#"{"revision":1,"commands":null,"trailer":null}"#).to_bytes())
+    let bare = json_of(cleared).get(String("project")) ?? Json.Null
+    check(cleared.status == 200 and bare.get(String("commands")) == none and bare.get(String("trailer")) == none, "commands and trailer cleared with null")
+    var many: List<String> = []
+    for i in 0..17 {
+        many.push("\"/c{i}\"")
+    }
+    let too_many = "[{many.join(",")}]"
+    for (body, why) in [
+        (String(#"{"kind":"plugin","name":"Bad","summary":"A draft","commands":["home"]}"#), "a command without /"),
+        (String(#"{"kind":"plugin","name":"Bad","summary":"A draft","commands":["/home","/home"]}"#), "a command twice"),
+        (#"{"kind":"plugin","name":"Bad","summary":"A draft","commands":#{too_many}}"#, "17 commands"),
+        (String(#"{"kind":"plugin","name":"Bad","summary":"A draft","trailer":"http://example.invalid/trailer"}"#), "a trailer that isn't https"),
+        (String(#"{"kind":"plugin","name":"Bad","summary":"A draft","trailer":"https://example.invalid/trailer.zip"}"#), "a trailer that's a download"),
+    ] {
+        refused(send("PUT", port, String("/api/v1/projects/bad-draft"), as_me.copy(), body.to_bytes()), 400, "bad_request", why)
+    }
+    refused(send("PUT", port, String("/api/v1/projects/nowhere"), as_me.copy(), String(#"{"revision":1,"summary":"Later"}"#).to_bytes()), 404, "not_found", "updating a draft that isn't there")
+    let edited = send("PUT", port, draft.copy(), as_me.copy(), String(#"{"revision":1,"summary":"Edited","homepage":null}"#).to_bytes())
+    check(edited.status == 200, "an edit: HTTP {edited.status}")
+    let after = json_of(edited).get(String("project")) ?? Json.Null
+    check(after.get(String("revision")) == some(Json.Int(2)) and after.get(String("summary")) == some(Json.Str(String("Edited"))) and after.get(String("name")) == some(Json.Str(String("Mine"))), "the edit, at the next revision, keeping what it left out")
+    check(after.get(String("homepage")) == none, "a link removed with null")
+
+    // Another publisher sees none of it, and changes none of it.
+    let not_theirs = send("GET", port, String("/api/v1/projects"), theirs.copy(), [])
+    check(not_theirs.status == 200 and json_of(not_theirs) == parsed(#"{"projects":[]}"#), "another publisher's drafts")
+    refused(send("PUT", port, draft.copy(), as_them.copy(), String(#"{"revision":2,"summary":"Theirs"}"#).to_bytes()), 404, "not_found", "editing another publisher's draft")
+    refused(send("DELETE", port, draft.copy(), as_them.copy(), []), 404, "not_found", "removing another publisher's draft")
+    let listed = send("GET", port, String("/api/v1/projects"), mine.copy(), [])
+    let Json.Array(drafts) = json_of(listed).get(String("projects")) ?? Json.Null else panic("no drafts listed")
+    check(drafts.len() == 3 and drafts.any(|p| p.get(String("id")) == some(Json.Str(String("my-draft"))) and p.get(String("summary")) == some(Json.Str(String("Edited")))), "the drafts, as edited")
+    refused(send("DELETE", port, draft.copy(), mine.copy(), []), 403, "cross_site", "a draft removed without the form token")
+    let removed = send("DELETE", port, draft.copy(), as_me.copy(), [])
+    check(removed.status == 200 and json_of(removed) == parsed(#"{"removed":true}"#), "a draft removed")
+    refused(send("DELETE", port, draft.copy(), as_me.copy(), []), 404, "not_found", "a draft removed twice")
+
+    // The profile.
+    let empty = #"{"profile":{"name":"","bio":"","website":"","discord":"","x":""}}"#
+    let none_set = send("GET", port, String("/api/v1/profile"), mine.copy(), [])
+    check(none_set.status == 200 and json_of(none_set) == parsed(empty), "no profile yet")
+    refused(send("GET", port, String("/api/v1/profile"), [], []), 401, "signed_out", "the profile of no one")
+    let profile = String(#"{"name":"Mine","bio":"Line one\nLine two","website":"https://example.invalid","x":"mine_1"}"#)
+    refused(send("PUT", port, String("/api/v1/profile"), mine.copy(), profile.to_bytes()), 403, "cross_site", "a profile set without the form token")
+    let set = send("PUT", port, String("/api/v1/profile"), as_me.copy(), profile.to_bytes())
+    let want = parsed(#"{"profile":{"name":"Mine","bio":"Line one\nLine two","website":"https://example.invalid","discord":"","x":"mine_1"}}"#)
+    check(set.status == 200 and json_of(set) == want, "a profile set: HTTP {set.status}, {String.from_utf8(set.body.copy()) ?? String()}")
+    check(json_of(send("GET", port, String("/api/v1/profile"), mine.copy(), [])) == want, "the profile, read again")
+    check(json_of(send("GET", port, String("/api/v1/profile"), theirs.copy(), [])) == parsed(empty), "another publisher's profile")
+    for (body, what) in [
+        (#"{"x":"@mine"}"#, "an X handle with its @"),
+        (#"{"website":"http://example.invalid"}"#, "a website that isn't https"),
+        (#"{"name":"   "}"#, "a blank name"),
+        (#"{"name":7}"#, "a name that isn't text"),
+        (#"{"colour":"red"}"#, "a member a profile doesn't have"),
+        (#"[]"#, "a profile that isn't an object"),
+    ] {
+        refused(send("PUT", port, String("/api/v1/profile"), as_me.copy(), String(body).to_bytes()), 400, "bad_request", what)
+    }
+    check(json_of(send("GET", port, String("/api/v1/profile"), mine.copy(), [])) == want, "a refused profile changes nothing")
+}
+
 fn service() {
     var gh = FakeGitHub.start("kid-1")
     let dir = temp_dir()!
@@ -447,10 +573,20 @@ fn service() {
     refused(send("POST", port, "/api/v1/admin/reviews/{d}", as_user.copy(), approve), 403, "admins_only", "a decision by someone who isn't an admin")
     refused(send("POST", port, "/api/v1/admin/publish/{d}", as_user.copy(), []), 403, "admins_only", "publishing by someone who isn't an admin")
     refused(send("POST", port, "/api/v1/admin/revoke/{d}", as_user.copy(), []), 403, "admins_only", "revoking by someone who isn't an admin")
+    let why = String(#"{"reason":"Malware"}"#).to_bytes()
+    refused(send("POST", port, "/api/v1/admin/takedown/{d}", as_user.copy(), why.copy()), 403, "admins_only", "a takedown by someone who isn't an admin")
     let to_77 = String(#"{"to":{"provider":"github","account_id":"77"},"reason":"bad_faith"}"#).to_bytes()
     refused(send("POST", port, String("/api/v1/admin/ids/my-plugin/force-handover"), as_user.copy(), to_77), 403, "admins_only", "a hand-over forced by someone who isn't an admin")
     refused(send("POST", port, "/api/v1/admin/publish/{d}", as_admin.copy(), []), 409, "unchanged", "publishing what isn't approved")
     refused(send("POST", port, "/api/v1/admin/revoke/{d}", as_admin.copy(), []), 409, "unchanged", "revoking what isn't approved")
+    refused(send("POST", port, "/api/v1/admin/revoke/{d}", as_admin.copy(), why.copy()), 409, "unchanged", "revoking what isn't approved, with a reason")
+    refused(send("POST", port, "/api/v1/admin/revoke/{d}", as_admin.copy(), String(#"{}"#).to_bytes()), 409, "unchanged", "revoking what isn't approved, with an empty body")
+    refused(send("POST", port, "/api/v1/admin/revoke/{d}", as_admin.copy(), String(#"{"reason":null}"#).to_bytes()), 409, "unchanged", "revoking what isn't approved, with no reason")
+    refused(send("POST", port, "/api/v1/admin/revoke/{d}", as_admin.copy(), String(#"{"reason":" "}"#).to_bytes()), 400, "bad_request", "a revoke with an empty reason")
+    refused(send("POST", port, "/api/v1/admin/revoke/{d}", as_admin.copy(), String("[]").to_bytes()), 400, "bad_request", "a revoke whose body isn't an object")
+    refused(send("POST", port, "/api/v1/admin/takedown/{d}", as_admin.copy(), []), 400, "bad_request", "a takedown without a reason")
+    refused(send("POST", port, "/api/v1/admin/takedown/{d}", as_admin.copy(), "\{\"reason\":\"{"x".repeat(1001)}\"\}".to_bytes()), 400, "bad_request", "a takedown with too long a reason")
+    refused(send("POST", port, "/api/v1/admin/takedown/{d}", as_admin.copy(), why.copy()), 409, "unchanged", "taking down what isn't approved")
     refused(send("POST", port, "/api/v1/admin/reviews/{d}", as_admin.copy(), String(#"{"decision":"maybe"}"#).to_bytes()), 400, "bad_request", "a decision that isn't one")
     refused(send("POST", port, "/api/v1/admin/reviews/{d}", as_admin.copy(), String(#"{"decision":"approve"}"#).to_bytes()), 404, "not_found", "a decision on no upload")
     refused(send("POST", port, String("/api/v1/admin/ids/my-plugin/force-handover"), as_admin.copy(), to_88.copy()), 400, "bad_request", "a forced hand-over without a reason")
@@ -461,6 +597,7 @@ fn service() {
     check(no_uploads.status == 200 and json_of(no_uploads) == parsed(#"{"uploads":[],"next":null}"#), "no uploads of one's own")
     refused(send("GET", port, String("/api/v1/uploads"), [], []), 401, "signed_out", "the uploads of no one")
     refused(send("GET", port, String("/api/v1/uploads?after=my-plugin"), [h("Cookie", "{SESSION_COOKIE}={user}")], []), 400, "bad_request", "uploads after what isn't a digest")
+    studio_pages(port, user.copy(), user_form.copy(), admin.copy(), form.copy())
     refused(send("POST", port, String("/api/v1/ids/my-plugin/handover"), as_user.copy(), String("not JSON").to_bytes()), 400, "bad_request", "a hand-over to no one")
     refused(send("POST", port, String("/api/v1/ids/my-plugin/handover"), as_user.copy(), to_88), 409, "unchanged", "offering an ID one doesn't own")
     refused(send("POST", port, String("/api/v1/ids/my-plugin/handover/accept"), as_user.copy(), []), 409, "unchanged", "taking an ID not offered")
@@ -545,6 +682,32 @@ fn service() {
     }
     check(tries == 1, "one fetch: {tries}")
     down.stop()
+
+    // While the key set is being fetched, CI uploads wait in a bounded queue.
+    gh.serve_keys_after(key_set_of([(String("kid-1"), RsaKey.generate(2048))]), 3000)
+    let slow_dir = temp_dir()!
+    let slow = started(service_settings(slow_dir.copy(), gh, true, limits()))
+    let ci_url = "http://127.0.0.1:{slow.port}/api/v1/ci/uploads"
+    var requests = List<http.Request>()
+    for _ in 0..40 {
+        requests.push(http.request(String("POST"), ci_url.copy(), [h("Authorization", String("Bearer x.y.z"))], String("not a bundle").to_bytes(), 10000, 1 << 20, http.Version.Http1, 0))
+    }
+    var busy = 0
+    var rest = 0
+    for r in requests {
+        var req = r
+        let resp = req.wait()!
+        let status = resp.status
+        let doc = json_of(resp)
+        if status == 503 and (doc.get(String("error"))?.as_str() ?? String()) == "busy" {
+            busy += 1
+        } else {
+            rest += 1
+        }
+    }
+    check(busy == 8 and rest == 32, "CI waiting queue: {busy} busy, {rest} other")
+    slow.stop()
+    remove_dir_all(slow_dir)!
 
     gh.stop()
     remove_dir_all(dir)!

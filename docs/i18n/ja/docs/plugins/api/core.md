@@ -1,0 +1,191 @@
+---
+title: コア
+description: calcite_v1 のコアグループの関数。
+---
+
+# コア
+
+tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
+
+ABI バージョン、機能、ケイパビリティ、エラー、ログ、現在の呼び出しの入出力。
+
+## abi_version
+
+ホストの ABI バージョン。より新しいマイナーバージョン向けにビルドされたプラグインは、後から追加された関数を使う前に機能を確認します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 1.0 | region, global, worldgen, net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_abi_version(uint64_t ctx, uint32_t* out);
+```
+
+結果: `u32`. `major << 16 | minor` で表したバージョン。
+
+## has_feature
+
+このホストが機能を提供しているか (`host.has(feature)`)。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 1.0 | region, global, worldgen, net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_has_feature(uint64_t ctx, uint32_t feature);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `feature` | `u32` | 機能のビット。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## has_capability
+
+このプラグインにケイパビリティが付与されているか。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 2 | 1.0 | region, global, worldgen, net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_has_capability(uint64_t ctx, uint32_t capability);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `capability` | `u32` | ケイパビリティのビット。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## last_error
+
+この呼び出し内で最後の呼び出しが失敗した理由を示す文言。ログやメッセージ用です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 3 | 1.0 | region, global, worldgen, net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_last_error(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `str`. メッセージ。失敗した呼び出しがなければ空です。
+
+## log
+
+プラグイン名でサーバーログに 1 行書き込みます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 4 | 1.0 | region, global, worldgen, net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_log(uint64_t ctx, uint32_t level, const uint8_t* message_ptr, size_t message_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `level` | [`enum:LogLevel`](types.md#loglevel) | ログ行の深刻度。 |
+| `message` | `str` | ログの行。 |
+
+成功時は 0 を返します。
+
+## plugin_id
+
+`plugin.toml` に記載されたプラグイン ID。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 5 | 1.0 | region, global, worldgen, net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_plugin_id(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `str`. ID の値。
+
+## invocation_input
+
+現在のホストからの呼び出しの入力。内容は `CallKind` に従います。入力はプラグイン側が取得するので、ホストが無断でプラグインのメモリに書き込むことはありません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 6 | 1.0 | region, global, worldgen, net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_invocation_input(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. 入力。
+
+## invocation_output
+
+現在のホストからの呼び出しの出力を設定します。プロバイダー操作やサービス呼び出しの結果、またはコマンドの候補です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 7 | 1.0 | region, global, worldgen, net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_invocation_output(uint64_t ctx, const uint8_t* data_ptr, size_t data_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `data` | `bytes` | 出力。以前の値は上書きされます。 |
+
+成功時は 0 を返します。
+
+## scratch_read
+
+一時バッファーの `offset` から最大 `len` バイトを読み、大きな結果を分割取得します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 8 | 1.0 | region, global, worldgen, net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_scratch_read(uint64_t ctx, uint64_t buffer, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `buffer` | [`handle:scratch`](README.md#handles) | バッファー。 |
+| `offset` | `u64` | 読み取りを始めるバイト。 |
+| `len` | `u32` | 読み取る最大バイト数。 |
+
+結果: `bytes`. `offset` から最大 `len` バイト。`offset` が末尾以降なら空です。
+
+## scratch_free
+
+呼び出し終了時に解放される一時バッファーを先に解放します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 9 | 1.0 | region, global, worldgen, net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_scratch_free(uint64_t ctx, uint64_t buffer);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `buffer` | [`handle:scratch`](README.md#handles) | バッファー。 |
+
+成功時は 0 を返します。
+
+## take_result
+
+この呼び出し内で、`str`、`bytes`、レイアウトの結果がバッファーに収まらずホストが保持した直近の結果を丸ごと返します。元の呼び出しはやり直しません。保持結果がなければ `not_found` です。保持されたバイト列はこの呼び出しに属し、バッファーに収まれば消去され、小さければ引き続き保持され、呼び出し終了時に破棄されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 135 | 1.0 | region, global, worldgen, net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. 保持された結果のバイト列。

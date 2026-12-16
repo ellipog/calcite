@@ -10,11 +10,23 @@ import { stripLocale } from '@/lib/i18n/config';
 import type { StoreDict } from '@/lib/i18n/store-en';
 import { ApiError, session as loadSession, SIGN_IN, type Account, type Session } from '@/lib/store/admin';
 import { STORE_BASE, STUDIO } from '@/lib/store/config';
-import { projectsOf, uploads as loadUploads, type Draft, type StudioProject, type Upload } from '@/lib/store/studio';
+import {
+	drafts as loadDrafts,
+	emptyProfile,
+	profile as loadProfile,
+	projectsOf,
+	removeDraft as deleteDraft,
+	saveDraft as putDraft,
+	saveProfile as putProfile,
+	uploads as loadUploads,
+	type Draft,
+	type Profile,
+	type StudioProject,
+	type Upload,
+} from '@/lib/store/studio';
 import { useStore } from '../context';
 import { Problems } from '../admin/shell';
 import { Icon } from '../icons';
-import { useDrafts } from './local';
 
 function errorLines(d: StoreDict, e: unknown): string[] {
 	if (e instanceof Problems) return e.lines;
@@ -29,8 +41,10 @@ interface StudioValue {
 	uploads: Upload[] | null;
 	projects: StudioProject[];
 	drafts: Draft[];
-	saveDraft: (d: Draft) => void;
-	removeDraft: (id: string) => void;
+	saveDraft: (d: Draft) => Promise<Draft>;
+	removeDraft: (id: string) => Promise<void>;
+	profile: Profile;
+	saveProfile: (p: Profile) => Promise<void>;
 	reload: () => Promise<void>;
 	/** Bumped by Refresh: pages load their data again when it changes. */
 	version: number;
@@ -39,7 +53,7 @@ interface StudioValue {
 	busy: boolean;
 }
 
-const StudioContext = createContext<StudioValue | null>(null);
+export const StudioContext = createContext<StudioValue | null>(null);
 
 export function useStudio(): StudioValue {
 	const value = useContext(StudioContext);
@@ -56,7 +70,8 @@ export function StudioShell({ children }: { children: ReactNode }) {
 	const [state, setState] = useState<State>({ kind: 'loading' });
 	const [version, setVersion] = useState(0);
 	const [list, setList] = useState<Upload[] | null>(null);
-	const [drafts, saveDraft, removeDraft] = useDrafts();
+	const [drafts, setDrafts] = useState<Draft[]>([]);
+	const [profile, setProfile] = useState<Profile>(emptyProfile);
 	const [status, setStatus] = useState<{ ok: boolean; lines: string[] } | null>(null);
 	const [statusPath, setStatusPath] = useState(path);
 	if (statusPath !== path) {
@@ -91,8 +106,13 @@ export function StudioShell({ children }: { children: ReactNode }) {
 	useEffect(() => {
 		if (!signedIn) return;
 		let live = true;
-		loadUploads().then(
-			(u) => live && setList(u),
+		Promise.all([loadUploads(), loadDrafts(), loadProfile()]).then(
+			([u, ds, p]) => {
+				if (!live) return;
+				setList(u);
+				setDrafts(ds);
+				setProfile(p);
+			},
 			(e: unknown) => live && fail(e),
 		);
 		return () => {
@@ -124,6 +144,24 @@ export function StudioShell({ children }: { children: ReactNode }) {
 		},
 		[fail],
 	);
+
+	const token = state.kind === 'in' ? state.session.form_token : '';
+	const saveDraft = useCallback(
+		async (d: Draft) => {
+			const saved = await putDraft(token, d);
+			setDrafts((xs) => [saved, ...xs.filter((x) => x.id !== saved.id)]);
+			return saved;
+		},
+		[token],
+	);
+	const removeDraft = useCallback(
+		async (id: string) => {
+			await deleteDraft(token, id);
+			setDrafts((xs) => xs.filter((x) => x.id !== id));
+		},
+		[token],
+	);
+	const saveProfile = useCallback(async (p: Profile) => setProfile(await putProfile(token, p)), [token]);
 
 	const projects = useMemo(() => projectsOf(list ?? [], drafts), [list, drafts]);
 
@@ -186,7 +224,7 @@ export function StudioShell({ children }: { children: ReactNode }) {
 						))}
 					</div>
 					<StudioContext.Provider
-						value={{ token: state.session.form_token, account: state.session.account, uploads: list, projects, drafts, saveDraft, removeDraft, reload, version, run, fail, busy }}
+						value={{ token, account: state.session.account, uploads: list, projects, drafts, saveDraft, removeDraft, profile, saveProfile, reload, version, run, fail, busy }}
 					>
 						{children}
 					</StudioContext.Provider>

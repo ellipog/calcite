@@ -12,14 +12,23 @@ import { size } from '@/lib/store/format';
 import { emptyDraft, uploadBundle, type StudioProject, type Upload } from '@/lib/store/studio';
 import { useStore } from '../context';
 import { Icon } from '../icons';
+import { CopyField } from '../parts';
 import { DraftForm, TableOut } from './draft';
 import { MediaEditor, Preview } from './media';
 import { Mark, StatusMark, UploadForm } from './parts';
 import { useStudio } from './shell';
 
-export type ReleaseState = 'pending' | 'approved' | 'rejected' | 'published' | 'revoked';
+export type ReleaseState = 'pending' | 'approved' | 'rejected' | 'published' | 'revoked' | 'taken_down';
 export const releaseState = (u: Upload): ReleaseState =>
-	u.state !== 'approved' ? u.state : u.revoked_at !== null ? 'revoked' : u.published_at !== null ? 'published' : 'approved';
+	u.state !== 'approved'
+		? u.state
+		: u.revoked_at !== null
+			? u.taken_down
+				? 'taken_down'
+				: 'revoked'
+			: u.published_at !== null
+				? 'published'
+				: 'approved';
 
 export function ReleaseRow({ u, id = false }: { u: Upload; id?: boolean }) {
 	const { d, intl } = useStore();
@@ -36,15 +45,34 @@ export function ReleaseRow({ u, id = false }: { u: Upload; id?: boolean }) {
 				</small>
 				<small className="when">{utc(intl, u.published_at ?? u.decided_at ?? u.staged_at)}</small>
 			</div>
+			{u.release_notes && <p className="release-notes">{u.release_notes}</p>}
 			{u.feedback && (
 				<>
 					<h3>{d.admin.reviewFeedback}</h3>
 					<p className="feedback">{u.feedback}</p>
 				</>
 			)}
+			{u.revoked_reason && (
+				<>
+					<h3>{d.admin.reason}</h3>
+					<p className="feedback">{u.revoked_reason}</p>
+				</>
+			)}
 			<small>
-				{size(intl, d, u.size)} · {d.admin.routes[u.route]} · <code>{u.sha256}</code>
+				{size(intl, d, u.size)} · {d.admin.routes[u.route]}
+				{u.tag && (
+					<>
+						{' · '}
+						{s.gitTag} <code>{u.tag}</code>
+					</>
+				)}
 			</small>
+			<details className="hash">
+				<summary>
+					<code>{u.sha256.slice(0, 12)}</code>
+				</summary>
+				<CopyField label="SHA-256" value={u.sha256} />
+			</details>
 		</li>
 	);
 }
@@ -100,7 +128,7 @@ function Overview({ p }: { p: StudioProject }) {
 					</div>
 					<Preview p={p} card />
 				</section>
-				{p.draft && p.draft.updated > 0 && <TableOut draft={p.draft} />}
+				{p.draft && p.draft.revision > 0 && <TableOut draft={p.draft} />}
 			</div>
 		</div>
 	);
@@ -114,7 +142,7 @@ function Releases({ p }: { p: StudioProject }) {
 		<div className="admin-columns">
 			<section>
 				<h2>{s.uploadBundle}</h2>
-				<UploadForm send={(file) => uploadBundle(token, file)} />
+				<UploadForm send={(file, said) => uploadBundle(token, file, said)} said tag={Boolean(p.draft?.source)} />
 			</section>
 			<section>
 				<h2>{s.history}</h2>
