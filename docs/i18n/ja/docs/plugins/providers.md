@@ -381,7 +381,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | モブの経路探索とノードのコスト。 |
 | `"spawning"` | `providers` | 0 `natural`、1 `special` | 自然スポーンと特殊スポーン。 |
 | `"combat"` | `providers` | 0 `damage`、1 `attack_strength`、2 `invulnerability`、3 `knockback` | ダメージ、防具、エンチャント、ノックバック、なぎ払い攻撃、盾、ダメージクールダウン。[戦闘](#combat)を参照してください。 |
-| `"physics"` | `providers` | 0 `move` | エンティティの移動、重力、抗力、投射物の飛行。 |
+| `"physics"` | `providers` | 0 `move` | プロバイダーがクレームしたサーバー制御の Mob の、衝突判定前の移動。 |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | カスタムブロックとバニラのブロックの挙動。[ブロックのルール](#block-rules)を参照してください。 |
 | `"loot"` | `providers` | 0 `roll` | ルートテーブルの抽選。 |
 | `"recipes"` | `providers` | 0 `match` | レシピの照合と結果。 |
@@ -392,6 +392,8 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 各操作の入力と出力のバイト列は[プロバイダーリファレンス](../../../../../docs/plugins/api/providers.md)にあります。
 
-現在ルーティングされるもの：`"block_rules"`、`"combat"`、`"mob_ai"`、`"permissions"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。`"worldgen"` の操作のうち呼び出されるのは `stage` だけで、それも `terrain` ステージに対してのみです。`"combat"` の操作のうち呼び出されるのは `damage`、`invulnerability`、`knockback` だけです。`"block_rules"` の操作のうち呼び出されるのは `neighbor_changed` だけです。
+現在ルーティングされるもの：`"block_rules"`、`"combat"`、`"mob_ai"`、`"permissions"`、`"physics"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。`"worldgen"` の操作のうち呼び出されるのは `stage` だけで、それも `terrain` ステージに対してのみです。`"combat"` の操作のうち呼び出されるのは `damage`、`invulnerability`、`knockback` だけです。`"block_rules"` の操作のうち呼び出されるのは `neighbor_changed` だけです。
+
+`"physics"` は、取得した種類のサーバー制御 Mob が自力で移動するとき、衝突判定の前に `move` を呼び出します。バニラの Mob の種類を個別に取得します。ラップは優先度順、同順位なら読み込み順で実行され、その後に選ばれた置き換えが実行されます。読み取り専用の呼び出しには現在の Mob のスナップショットと予定変位が渡されます。各軸で最大 10 ブロックの有限ベクトルを返すか、元の変位を変更せずに委譲します。不正な応答ではバニラに戻ります。衝突、落下ダメージ、ブロック効果、プレイヤー・乗り物・投射物の移動はバニラのままです。
 
 リファレンス（英語）：[プロバイダー](../../../../../docs/plugins/api/provider.md)、[プロバイダー一覧](../../../../../docs/plugins/api/providers.md)。

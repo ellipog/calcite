@@ -381,7 +381,7 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Búsquedas de rutas y costes de nodos para mobs. |
 | `"spawning"` | `providers` | 0 `natural`, 1 `special` | Los spawners naturales y especiales. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback` | Daño, armadura, encantamientos, retroceso, ataques de barrido, escudos y el enfriamiento de daño. Consulta [Combate](#combat). |
-| `"physics"` | `providers` | 0 `move` | Movimiento de entidades, gravedad, rozamiento y vuelo de proyectiles. |
+| `"physics"` | `providers` | 0 `move` | Desplazamiento antes de la colisión de las criaturas controladas por el servidor y reclamadas por el proveedor. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | El comportamiento de los bloques, tanto personalizados como de vanilla. Consulta [Reglas de bloques](#block-rules). |
 | `"loot"` | `providers` | 0 `roll` | Tiradas de tablas de botín. |
 | `"recipes"` | `providers` | 0 `match` | Coincidencia de recetas y sus resultados. |
@@ -392,6 +392,8 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 
 La [referencia de proveedores](../../../../../docs/plugins/api/providers.md) indica los bytes de entrada y salida de cada op.
 
-Se enrutan hoy: `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. De las ops de `"worldgen"` solo se llama a `stage`, y solo para la etapa `terrain`. De las ops de `"combat"` solo se llama a `damage`, `invulnerability` y `knockback`. De las ops de `"block_rules"` solo se llama a `neighbor_changed`.
+Se enrutan hoy: `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"physics"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. De las ops de `"worldgen"` solo se llama a `stage`, y solo para la etapa `terrain`. De las ops de `"combat"` solo se llama a `damage`, `invulnerability` y `knockback`. De las ops de `"block_rules"` solo se llama a `neighbor_changed`.
+
+`"physics"` llama a `move` antes de la colisión durante el desplazamiento propio de una criatura controlada por el servidor cuyo tipo se haya reclamado. Reclama un tipo concreto de criatura de vanilla. Las capas se ejecutan por prioridad y orden de carga, seguidas por el reemplazo elegido. La llamada de solo lectura recibe el estado actual de la criatura y su desplazamiento previsto. Devuelve un vector finito de hasta 10 bloques por eje o delega sin cambiar el movimiento original. Las respuestas no válidas usan vanilla. Las colisiones, el daño por caída, los efectos de los bloques y el movimiento de jugadores, vehículos y proyectiles no cambian.
 
 Referencia (en inglés): [proveedor](../../../../../docs/plugins/api/provider.md), [proveedores](../../../../../docs/plugins/api/providers.md).

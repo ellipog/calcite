@@ -94,7 +94,7 @@ Fórmulas de daño, armadura, encantamientos, retroceso, barrido, escudo e invul
 
 ## physics
 
-Movimiento de entidades, gravedad, resistencia, empuje de fluidos y vuelo de proyectiles.
+Desplazamiento de criaturas reclamadas y controladas por el servidor. La gravedad, el rozamiento, el empuje de fluidos y el vuelo de proyectiles no tienen puntos de extensión propios aquí.
 
 | ID | Desde | Ámbito | Funcionalidad | Exclusivo |
 | --- | --- | --- | --- | --- |
@@ -102,7 +102,7 @@ Movimiento de entidades, gravedad, resistencia, empuje de fluidos y vuelo de pro
 
 | Operación | ID | Descripción | Entrada | Salida |
 | --- | --- | --- | --- | --- |
-| `move` | 0 | Mueve una entidad durante un tick. | ID de operación, seguido del `EntitySnapshot` de la entidad y el movimiento deseado como `Vec3`. | El movimiento que se aplicará, como `Vec3`. |
+| `move` | 0 | Se ejecuta antes de la colisión durante el desplazamiento propio de una criatura reclamada. Vanilla devuelve el movimiento previsto y el anfitrión conserva la colisión y los efectos de caída. | ID de operación, seguido del `EntitySnapshot` de la entidad y el movimiento deseado como `Vec3`. | El desplazamiento que se intentará, como un `Vec3` finito de hasta 10 bloques por eje, salvo si no cambia. |
 
 ## block_rules
 

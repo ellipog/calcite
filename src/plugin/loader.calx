@@ -82,8 +82,8 @@ import plugin.worldgen.{Generation}
 import plugin.worldgen_selection.{Claim, Claimant, Selection, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_LOCATE, WORLDGEN_TARGETS}
 import plugin.block_rules.{RULE_OPS, RULE_RUNS}
 import plugin.combat.{COMBAT_OPS, COMBAT_RUNS, op_handler}
-import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT}
-import plugin.stats.{SLOT_BLOCK_NEIGHBOR}
+import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_PHYSICS, PROVIDER_PHYSICS_OP_MOVE}
+import plugin.stats.{SLOT_BLOCK_NEIGHBOR, SLOT_PHYSICS_MOVE}
 import world.living.{WORKER_COMBAT_OPS}
 import plugin.hooks.{ActiveHooks}
 import std.toml.{Toml}
@@ -396,6 +396,7 @@ pub struct Plugin {
     mob_ai: bool = false
     // Whether it claimed combat for a type (CAL-2186).
     combat: bool = false
+    physics: Map<String, Claim> = Map<String, Claim>()
     // Whether it claimed a block's rules (CAL-2203).
     block_rules: bool = false
     terrain_stops: List<TerrainLease> = []
@@ -1735,6 +1736,9 @@ impl ServiceRouter for Router {
             // server runs (CAL-2203).
             handler = String("block_rules.neighbor_changed")
             stat = SLOT_BLOCK_NEIGHBOR
+        } else if call.provider == PROVIDER_PHYSICS {
+            handler = String("physics.move")
+            stat = SLOT_PHYSICS_MOVE
         }
         let lending = Lending { handler: handler, budget: Budget.Tick, kind: CALL_KIND_PROVIDER, subject: next.claim, stat: stat, mob: some(inner) }
         return self.run_lent(frame, found!, scope, lending, input, parent, owner)
@@ -2328,6 +2332,7 @@ pub struct PluginHost {
     /// How many times the enabled plugins' path edits have changed, as `goal_version` counts goal
     /// edits' (CAL-2138).
     pub path_version: u64 = 0
+    pub physics_version: u64 = 0
     // Open replay dimensions have no ChunkJobs to hold their provider plans.
     replay_choices: List<TerrainChoice> = []
     terrain_scratch: TerrainScratch? = none
@@ -2920,6 +2925,8 @@ impl PluginHost {
                     if every_mob(registration.combat) { self.notices.push(Notice.CombatEveryMob(id.copy())) }
                 }
                 p.block_rules = not registration.block_rules.is_empty()
+                p.physics = registration.physics.copy()
+                if not p.physics.is_empty() { self.physics_version += 1 }
                 if p.block_rules {
                     self.rules_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.block_rules.copy() })
                 }
@@ -3213,6 +3220,27 @@ impl PluginHost {
             if p.block_rules and p.enabled { return true }
         }
         return false
+    }
+
+    pub fn physics_chains(self) -> List<(String, List<(usize, AbiHandle)>)> {
+        var selection = Selection()
+        var keys = Set<String>()
+        var enabled = Set<usize>()
+        for (i, p) in self.plugins.enumerate() {
+            if not p.enabled or p.physics.is_empty() { continue }
+            selection.claims.push(Claimant { index: i, id: p.manifest.id.copy(), targets: p.physics.copy() })
+            enabled.insert(i)
+            for (key, _) in p.physics { keys.insert(key.copy()) }
+        }
+        var ordered = List<String>()
+        for key in keys { ordered.push(key.copy()) }
+        ordered.sort()
+        var result = List<(String, List<(usize, AbiHandle)>)>()
+        for key in ordered {
+            let chain = selection.op_chain(key.copy(), PROVIDER_PHYSICS_OP_MOVE, enabled)
+            if not chain.is_empty() { result.push((key.copy(), chain)) }
+        }
+        return result
     }
 
     /// Each block enabled plugins' `block_rules` claims name, by ID in name order, with each op's
@@ -3858,6 +3886,7 @@ impl PluginHost {
         if self.plugins[i].mob_ai { self.mob_policy.remove(i) }
         // Its types' combat falls to the next claim, or back to vanilla's (CAL-2186).
         if self.plugins[i].combat { self.combat_policy.remove(i) }
+        if not self.plugins[i].physics.is_empty() { self.physics_version += 1 }
         // Its blocks' rules fall to the next claim, or back to vanilla's (CAL-2203).
         if self.plugins[i].block_rules { self.rules_policy.remove(i) }
         // Its goal edits end, which the server undoes in its mobs between ticks, never under a
@@ -6333,6 +6362,7 @@ impl PluginHost {
         if let reg = registration {
             fresh.permission_priority = reg.permission_priority
             fresh.storage = reg.storage.copy()
+            fresh.physics = reg.physics.copy()
             fresh.mob_ai = not reg.mob_ai.is_empty()
             if fresh.mob_ai {
                 var place = 0usize
@@ -6375,6 +6405,7 @@ impl PluginHost {
         let is_mob = fresh.mob_ai
         let is_combat = fresh.combat
         let is_rules = fresh.block_rules
+        if not old.physics.is_empty() or not fresh.physics.is_empty() { self.physics_version += 1 }
         let claims_now = fresh.permission_priority != none
         old.enabled = false
         if old.assets != fresh.assets { self.assets_changed = true }
@@ -6578,6 +6609,8 @@ pub struct Driver {
     /// wherever the driver is.
     pub rule_time: i64 = -1
     pub rule_count: u64 = 0
+    pub physics_time: i64 = -1
+    pub physics_count: u64 = 0
 }
 
 impl NetPlugins for Driver {

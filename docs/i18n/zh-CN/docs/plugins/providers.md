@@ -381,7 +381,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | 生物的路径搜索和节点代价。 |
 | `"spawning"` | `providers` | 0 `natural`、1 `special` | 自然生成器和特殊生成器。 |
 | `"combat"` | `providers` | 0 `damage`、1 `attack_strength`、2 `invulnerability`、3 `knockback` | 伤害、护甲、附魔、击退、横扫攻击、盾牌和伤害冷却。见[战斗](#combat)。 |
-| `"physics"` | `providers` | 0 `move` | 实体移动、重力、阻力和弹射物飞行。 |
+| `"physics"` | `providers` | 0 `move` | 由服务器控制且已被提供器声明的生物在碰撞前的移动。 |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | 方块行为，适用于自定义方块和原版方块。见[方块规则](#block-rules)。 |
 | `"loot"` | `providers` | 0 `roll` | 战利品表抽取。 |
 | `"recipes"` | `providers` | 0 `match` | 配方匹配和结果。 |
@@ -392,6 +392,8 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 [提供者参考](../../../../../docs/plugins/api/providers.md)给出了每个操作的输入和输出字节。
 
-当前已路由：`"block_rules"`、`"combat"`、`"mob_ai"`、`"permissions"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage`、`invulnerability` 和 `knockback` 会被调用。`"block_rules"` 的操作中只有 `neighbor_changed` 会被调用。
+当前已路由：`"block_rules"`、`"combat"`、`"mob_ai"`、`"permissions"`、`"physics"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。`"combat"` 的操作中只有 `damage`、`invulnerability` 和 `knockback` 会被调用。`"block_rules"` 的操作中只有 `neighbor_changed` 会被调用。
+
+`"physics"` 在已声明类型的、由服务器控制的生物自行移动时，于碰撞检测前调用 `move`。请声明具体的原版生物类型。包装层按优先级和加载顺序运行，之后运行选中的替代实现。只读调用接收生物的实时快照和预期位移。返回每轴最多 10 格的有限向量，或在不改变原位移的情况下委托。无效结果回退到原版行为。碰撞、坠落伤害、方块效果以及玩家、载具和弹射物的移动不变。
 
 参考文档（英文）：[provider](../../../../../docs/plugins/api/provider.md)、[providers](../../../../../docs/plugins/api/providers.md)。
