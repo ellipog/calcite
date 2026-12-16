@@ -22,7 +22,7 @@ import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, GOAL_SELECTOR_GOALS, GOAL_SEL
 import plugin.block_rules.{RULE_NAMED, vanilla_rule_answer}
 import plugin.combat.{COMBAT_NAMED, answer_in_range, vanilla_answer}
 import world.goal_names.{known_goal_name}
-import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG}
+import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_TERRAIN}
 import plugin.abi_v1.{FEATURE_PLUGIN_EVENTS, PLUGIN_EVENT_BASE}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
 import plugin.abi_v1.{REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
@@ -33,9 +33,10 @@ import plugin.permissions.{Answer, PermissionProvider}
 import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServiceHost}
 import plugin.registries.{Def, PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.text.{checked_message, checked_wire, component_tag}
-import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, StageInfo}
+import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, SCOPE_WORLDGEN, StageInfo}
 import plugin.worldgen.{Generation, SectionEdits}
-import plugin.worldgen_selection.{Claim, valid_target}
+import world.chunk.{Chunk}
+import plugin.worldgen_selection.{Claim, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_TARGETS, valid_target}
 import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs}
 import registry.item_views.{CUSTOM_DATA, has_marker}
 import registry.registries.{Registries, builtin_registries}
@@ -190,6 +191,7 @@ impl PathEditReg {
 
 pub struct Registration {
     pub worldgen: Map<String, Claim> = Map<String, Claim>()
+    pub worldgen_stages: List<StageClaim> = []
     /// The mob types whose AI it replaces, by entity type ID (CAL-1568).
     pub mob_ai: Map<String, Claim> = Map<String, Claim>()
     /// Its `combat` claims, by the type of the ops' subject, `*` for every type (CAL-2186).
@@ -210,6 +212,14 @@ pub struct Registration {
 }
 
 impl Registration {
+    fn overlaps_worldgen(self, key: String, stages: u32) -> bool {
+        if stages & (1u32 << WORLDGEN_STAGE_TERRAIN) != 0 and self.worldgen.contains(key) { return true }
+        for claim in self.worldgen_stages {
+            if claim.target == key and claim.stages & stages != 0 { return true }
+        }
+        return false
+    }
+
     // Limits its claim `handle`, of the provider kind `kind`, to the ops `ops`: whether it made
     // that claim (CAL-2186).
     fn limit_claim(mut self, kind: u32, handle: AbiHandle, ops: u32) -> bool {
@@ -834,6 +844,22 @@ pub interface ServiceRouter {
     fn refuse_rest(mut self)
 }
 
+pub interface WorldgenContinuation {
+    fn call(self, input: List<u8>, vanilla: bool, out: mut List<u8>, chunk: mut Chunk?) -> i32
+}
+
+pub struct WorldgenCall {
+    pub claim: AbiHandle
+    pub next: dyn WorldgenContinuation
+    used: bool = false
+}
+
+impl WorldgenCall {
+    pub fn new(claim: AbiHandle, next: own dyn WorldgenContinuation) -> WorldgenCall {
+        return WorldgenCall { claim: claim, next: next }
+    }
+}
+
 /// A call's player changes in the order they were made, each with its owner's load-order slot:
 /// `slot` for the call's own, and the slot of the plugin whose service made each of the others.
 pub fn ordered_players(e: Effects, slot: usize) -> List<(usize, PlayerChange)> {
@@ -855,6 +881,7 @@ pub fn ordered_players(e: Effects, slot: usize) -> List<(usize, PlayerChange)> {
 
 pub struct Bindings {
     pub generation: Shared<Generation>? = none
+    pub worldgen: WorldgenCall? = none
     pub online: Shared<List<OnlinePlayer>>? = none
     pub profiles: Shared<Profiles>? = none
     pub worlds: Shared<List<(u64, String)>>? = none
@@ -1451,6 +1478,8 @@ fn absorb(into: mut Effects, from: Routed) {
     for o in from.effects.orders { queue_order(mut into.orders, o.copy()) }
 }
 
+const WORLDGEN_STAGE_CLAIMS: u32 = 0x300000
+
 // The first generation of `mob_ai` claims' handles, apart from worldgen's from 2 (CAL-1568).
 const MOB_AI_CLAIMS: u32 = 0x400000
 
@@ -1966,6 +1995,40 @@ impl CoreHost {
     // its own calls.
     fn chain_call(self, ctx: CtxToken, provider: AbiHandle, input: List<u8>, out: mut List<u8>, vanilla: bool) -> i32 {
         var s = unsafe { state_at(self.state) }
+        if ctx.scope() == SCOPE_WORLDGEN {
+            var status = STATUS_WRONG_PHASE
+            var next: (dyn WorldgenContinuation)? = none
+            let same_input = input == s.value.input
+            if let b = mut s.value.bindings {
+                if let call = mut b.worldgen {
+                    if provider.raw != call.claim.raw {
+                        status = STATUS_STALE_HANDLE
+                    } else if not call.used {
+                        call.used = true
+                        if same_input {
+                            next = some(call.next.copy())
+                        } else {
+                            status = STATUS_BAD_LAYOUT
+                        }
+                    }
+                }
+            }
+            unsafe { _ = s.into_ptr() }
+            let continuation = next else return status
+            out.clear()
+            var chunk: Chunk? = none
+            let result = continuation.call(input, vanilla, mut out, mut chunk)
+            if let base = chunk {
+                var state = unsafe { state_at(self.state) }
+                if let b = mut state.value.bindings {
+                    if let gen = b.generation.copy() {
+                        b.generation = some(Shared(gen.value.with_source(base.copy())))
+                    }
+                }
+                unsafe { _ = state.into_ptr() }
+            }
+            return result
+        }
         var status = if mob_claim(provider) or combat_claim(provider) or rule_claim(provider) { STATUS_WRONG_PHASE } else { STATUS_UNSUPPORTED }
         var running: MobCall? = none
         var router: (dyn ServiceRouter)? = none
@@ -2665,6 +2728,7 @@ impl HostV1 for CoreHost {
 
     fn worldgen_section_write(mut self, ctx: CtxToken, section_y: i32, section: ChunkSection) -> i32 {
         let gen = self.generation() else return STATUS_WRONG_PHASE
+        if gen.value.info.stage == WORLDGEN_STAGE_INITIAL_MOBS { return STATUS_WRONG_PHASE }
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(CHUNK_SECTION_SIZE) { return exhausted(s) }
         var e = s.value.changes()
@@ -2682,6 +2746,7 @@ impl HostV1 for CoreHost {
 
     fn worldgen_sections_write(mut self, ctx: CtxToken, sections: List<u8>) -> i32 {
         let gen = self.generation() else return STATUS_WRONG_PHASE
+        if gen.value.info.stage == WORLDGEN_STAGE_INITIAL_MOBS { return STATUS_WRONG_PHASE }
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(sections.len()) { return exhausted(s) }
         var e = s.value.changes()
@@ -2691,6 +2756,7 @@ impl HostV1 for CoreHost {
 
     fn worldgen_heightmap_write(mut self, ctx: CtxToken, heightmap: u32, heights: List<u8>) -> i32 {
         let gen = self.generation() else return STATUS_WRONG_PHASE
+        if gen.value.info.stage == WORLDGEN_STAGE_INITIAL_MOBS { return STATUS_WRONG_PHASE }
         if heightmap >= 6 { return STATUS_BAD_ARGUMENT }
         if heights.len() != 1024 { return STATUS_BAD_LAYOUT }
         var columns = List<i32>()
@@ -2733,6 +2799,7 @@ impl HostV1 for CoreHost {
 
     fn worldgen_add_block_entity(mut self, ctx: CtxToken, pos: BlockPos, nbt: List<u8>) -> i32 {
         let gen = self.generation() else return STATUS_WRONG_PHASE
+        if gen.value.info.stage == WORLDGEN_STAGE_INITIAL_MOBS { return STATUS_WRONG_PHASE }
         if not gen.value.contains(pos.x, pos.y, pos.z) { return STATUS_OUT_OF_REGION }
         var fields = match generation_nbt(nbt) {
             ok(f) => f,
@@ -2811,7 +2878,7 @@ impl HostV1 for CoreHost {
             return leave(s, e, STATUS_OK)
         }
         if worldgen {
-            if e.value.load!.worldgen.contains(key) { return leave(s, e, STATUS_CONFLICT) }
+            if e.value.load!.overlaps_worldgen(key, 1u32 << WORLDGEN_STAGE_TERRAIN) { return leave(s, e, STATUS_CONFLICT) }
             // Generation 1 is permissions. The load effect budget bounds the
             // number of successful registrations well below 24 bits.
             out = AbiHandle.make(HANDLE_PROVIDER, plugin, 2 + u32.wrap(e.value.load!.worldgen.len()))
@@ -2821,6 +2888,27 @@ impl HostV1 for CoreHost {
         if e.value.load!.permission_priority != none { return leave(s, e, STATUS_CONFLICT) }
         if let reg = mut e.value.load { reg.permission_priority = some(priority) }
         out = AbiHandle.make(HANDLE_PROVIDER, plugin, 1)
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn worldgen_claim(mut self, ctx: CtxToken, target: String, mode: u32, priority: i32, stages: u32, out: mut AbiHandle) -> i32 {
+        let key = if target.is_empty() { String("*") } else { target.copy() }
+        if not valid_target(key) or (mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP) or stages == 0 or stages & ~WORLDGEN_TARGETS != 0 or (mode == PROVIDER_MODE_WRAP and stages & ~WORLDGEN_CHUNK_STAGES != 0) {
+            return STATUS_BAD_ARGUMENT
+        }
+        var s = unsafe { state_at(self.state) }
+        if not ctx.in_load() or s.value.bindings == none {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        let plugin = s.value.bindings!.plugin
+        if not s.value.reserve(key.len()) { return exhausted(s) }
+        var e = s.value.registration()
+        if e.value.load!.overlaps_worldgen(key, stages) { return leave(s, e, STATUS_CONFLICT) }
+        out = AbiHandle.make(HANDLE_PROVIDER, plugin, WORLDGEN_STAGE_CLAIMS + u32.wrap(e.value.load!.worldgen_stages.len()))
+        if let reg = mut e.value.load {
+            reg.worldgen_stages.push(StageClaim { target: key, stages: stages, claim: Claim { handle: out, priority: priority, wrap: mode == PROVIDER_MODE_WRAP } })
+        }
         return leave(s, e, STATUS_OK)
     }
 
@@ -4413,6 +4501,10 @@ impl HostBox {
 
     pub fn wasm_host(self) -> dyn HostV1 {
         return self.ctx.value.host.copy()
+    }
+
+    pub fn continued_generation(self) -> Shared<Generation>? {
+        return if let b = self.state.value.bindings { b.generation.copy() } else { none }
     }
     /// The core host for plugin `id`, granted `granted`, on a host with `features`.
     pub fn new(id: own String, granted: u64, features: u64) -> HostBox {
