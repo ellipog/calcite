@@ -26,6 +26,15 @@ export function clientTags(p: Project): string[] {
 /** The publisher's tags, then the clients its players need. */
 export const tagsOf = (p: Project) => [...(p.listing.directory.tags ?? []), ...clientTags(p)];
 
+/** `projects` with each of an event's `entries` also tagged `tag`, the event's title. */
+export function withEvent(projects: Project[], entries: readonly string[], tag: string): Project[] {
+	const set = new Set(entries);
+	return projects.map((p) => {
+		const d = p.listing.directory;
+		return set.has(p.id) ? { ...p, listing: { ...p.listing, directory: { ...d, tags: [...(d.tags ?? []), tag] } } } : p;
+	});
+}
+
 export function matches(p: Project, f: Filters, saved: ReadonlySet<string>): boolean {
 	const latest = p.releases[0].entry;
 	if (f.saved && !saved.has(p.id)) return false;

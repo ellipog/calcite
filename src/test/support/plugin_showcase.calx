@@ -1,0 +1,105 @@
+module test.support.plugin_showcase
+
+import plugin.bundle.{native_ext, target}
+import plugin.loader.{PluginHost, Settings}
+import plugin.pack.{describe, pack_folder}
+import server.i18n.{Locale}
+import plugin.wasm.{WasmConfig}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{absolute, copy, copy_dir_all, make_dir_all, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.process.{Command, current_exe, which}
+import test.support.hostile.{Rig, load_vanilla_data_for, open_server_on}
+import test.support.plugin_fixture.{fixture_runtimes}
+import test.support.plugin_terrain_jobs.{terrain_server}
+
+const DIR: str = "CALCITE_SHOWCASE_BUNDLE_DIR"
+const RUNTIME: str = "CALCITE_SHOWCASE_BUNDLE_RUNTIME"
+
+fn build(calx: String, sample: String, id: str, output: String, wasm: bool) {
+    var args: List<String> = ["build", "--release"]
+    if wasm { args.extend(["--target", "wasm32"]) } else { args.push("--plugin") }
+    args.extend(["{id}.calx", "-o", output.copy()])
+    let built = Command.new(calx).args(args).dir(sample).env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").output()!
+    assert(built.status.success(), "{built.text()}{built.error_text()}")
+}
+
+// The terrain worker table is only exposed to locally compiled native plugins, so the worldgen
+// bundle includes source instead of a prebuilt library. Both bundles include the WASM guest.
+pub fn run_showcase(id: str, from_source: bool) {
+    let runtimes = fixture_runtimes(none, "CALCITE_BUILD_SHOWCASE_BUNDLES", [id])
+    assert(variable("CI") == none or runtimes.len() == 2, "CI needs both showcase runtimes")
+    let dir = temp_dir()!
+    let sample = absolute("plugins/samples/{id}")!
+    let calx = variable("CALX") ?? which("calx") else panic("the showcase needs calx")
+    let staged = "{dir}/package"
+    make_dir_all(staged.copy())!
+    make_dir_all("{dir}/plugins")!
+    copy("{sample}/{id}.toml", "{staged}/plugin.toml")!
+    if from_source {
+        make_dir_all("{staged}/src")!
+        let sources: List<String> = ["calx.toml", "{id}.calx", "ridge_section.calx"]
+        for file in sources {
+            copy("{sample}/{file}", "{staged}/src/{file}")!
+        }
+        copy_dir_all("plugins/sdk", "{dir}/plugins/sdk")!
+    } else {
+        make_dir_all("{staged}/native")!
+        let lib = "{target()}.{native_ext()}"
+        build(calx.copy(), sample.copy(), id, "{dir}/{lib}", false)
+        copy("{dir}/{lib}", "{staged}/native/{lib}")!
+    }
+    if runtimes.contains("wasm") {
+        build(calx, sample, id, "{staged}/plugin.wasm", true)
+    }
+    let bundle = match pack_folder(staged) {
+        ok(packed) => packed,
+        err(e) => panic(describe(Locale.En, e)),
+    }
+    write("{dir}/plugins/{id}.calcite", bundle.bytes)!
+    write_text("{dir}/plugins/capabilities.toml", "[plugins.{id}]\ngrant = [\"providers\"]\n")!
+    for runtime in runtimes {
+        let child = Command.new(current_exe()).arg("plugin_{id}").env(DIR, dir.copy()).env(RUNTIME, String(runtime)).env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").output()!
+        assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        println("{id}-{runtime} ok")
+    }
+    remove_dir_all(dir)!
+    println("ok")
+}
+
+pub fn showcase_server(id: str, from_source: bool) -> Rig? {
+    let dir = variable(DIR) else return none
+    let runtime = variable(RUNTIME)!
+    var settings = Settings { dir: "{dir}/plugins", cache: "{dir}/cache", reports: "{dir}/reports", universe: dir.copy() }
+    settings.budgets.tick_ms = 5000
+    settings.live_terrain = from_source
+    if runtime == "wasm" {
+        settings.wasm = some(WasmConfig { allow_download: variable("CI") != none })
+        settings.wasm_only = [String(id)]
+    } else if from_source {
+        settings.compile_source = true
+        settings.trusted_source = [String(id)]
+        let calx = variable("CALX") ?? which("calx") else panic("the source package needs calx")
+        settings.calx = calx
+    } else {
+        settings.trusted = [String(id)]
+    }
+    var host = PluginHost.start(settings, [])
+    let notices = host.take_notices()
+    assert(host.load_order == [String(id)] and host.plugins[0].runtime == runtime, "{runtime}: {notices}")
+    let (vanilla, bound) = load_vanilla_data_for(host)
+    let net = Net.new()!
+    let world = "{dir}/world-{runtime}"
+    let server = if from_source {
+        let setup = vanilla.world.dims[0].place_gen.copy()!
+        let (opened, _) = terrain_server(world, setup, vanilla.registries, Link.live(net), bound)
+        opened
+    } else {
+        var opened = open_server_on(vanilla, Link.live(net), world, true)
+        opened.install_plugins(bound)
+        opened
+    }
+    let port = server.listen("127.0.0.1", 0)!
+    return some(Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false })
+}

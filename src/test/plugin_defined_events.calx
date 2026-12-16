@@ -18,6 +18,9 @@
 /// one handler.
 module test.plugin_defined_events
 
+import protocol.play.{ON_GROUND, ServerboundMovePlayerPos}
+import protocol.state.{State}
+
 import plugin.abi_v1.{CALL_KIND_TASK, SCOPE_GLOBAL}
 import plugin.bundle.{native_ext}
 import plugin.isolation.{Budget}
@@ -34,7 +37,7 @@ import std.pool.{set_workers, workers}
 import std.process.{which}
 import std.thread.{sleep}
 import std.time.{Instant}
-import test.support.hostile.{Rig, load_vanilla_data, open_server_on, stopped}
+import test.support.hostile.{Rig, load_vanilla_data, open_server_on, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, case_workers, run_child, run_child_on}
 
 const RUNTIMES: [str; 2] = ["native", "wasm"]
@@ -55,6 +58,7 @@ import std.nbt.{Tag}
 
 @plugin(id: "beacon", version: "@VERSION@")
 pub struct Beacon {
+    walked: Walked
     lit: Lit
     relay: Relay
     checks: Checks
@@ -209,9 +213,18 @@ impl Part for Checks {
 
 @on("player_join")
 pub fn joined(ctx: RegionCtx, e: Event) ! AbiError {
+    try told_lit(ctx, e, 3)
+}
+
+@on("player_move_block")
+pub fn walked(ctx: RegionCtx, e: Event) ! AbiError {
+    try told_lit(ctx, e, 4)
+}
+
+fn told_lit(ctx: RegionCtx, e: Event, mode: i32) ! AbiError {
     let player = e.player("player") else return
     let name = try ctx.player_name(player)
-    let lit = Lit { mode: 3, source: name.copy(), power: 1 }
+    let lit = Lit { mode: mode, source: name.copy(), power: 1 }
     let got = try lit.fire(ctx)
     let told = "{name}: {got.cancelled} {show(got.event.to_nbt())}"
     try ctx.log(LOG_LEVEL_INFO, told.copy())
@@ -819,27 +832,49 @@ fn checks(run: String) {
 // A server recording two players joining, which fires the definer's event in their regions.
 fn record(run: String) {
     let net = Net.new()!
-    var server = open_server_on(load_vanilla_data(), Link.record(net), join(run.copy(), "world"), true)
+    var link = Link.record(net)
+    link.dump_packets(join(run.copy(), "recorded.packets"))!
+    var server = open_server_on(load_vanilla_data(), link, join(run.copy(), "world"), true)
     var loaded = List<String>()
     server.install_plugins(started(run.copy(), false, mut loaded))
+    let rows = server.driver.value!.host.rows()
+    let runtimes = read_text(join(run.copy(), "runtimes.txt"))!!
+    let subscribers = if runtimes == "native wasm" { "wasm" } else { "native" }
+    for (id, runtime) in [("beacon", "native"), ("moth", subscribers), ("lamp", subscribers)] {
+        assert(rows.any(|row| row.id == id and row.runtime == runtime and row.enabled), "{id} is not enabled as {runtime}")
+    }
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
-    _ = rig.join("Alex")
-    _ = rig.join("Bea")
+    let alex = rig.join("Alex")
+    let bea = rig.join("Bea")
+    rig.tick()
+    rig.console(String("tp Bea 1024.5 -60 0.5"))
+    rig.accept_pending(bea)
+    rig.tick()
+    let alex_owner = rig.server.entity_region(0, rig.clients[alex].id)
+    let bea_owner = rig.server.entity_region(0, rig.clients[bea].id)
+    assert(alex_owner != none and bea_owner != none and alex_owner != bea_owner, "Alex and Bea need different owners, got {alex_owner} and {bea_owner}")
+    for at in [alex, bea] {
+        let (x, y, z) = rig.clients[at].at
+        rig.send(at, packet(ServerboundMovePlayerPos { x: x + 1.0, y: y, z: z, flags: ON_GROUND }, State.Play))
+    }
     rig.tick()
     // A plugin's log lines stay in the host's notices until the server's own loop logs them,
     // which the rig doesn't run.
     var told = List<String>()
     if let d = mut rig.server.driver.value {
         for line in heard(mut d.host) {
-            if line.contains(" mode=3 ") { told.push(line.copy()) }
+            if line.contains(" mode=3 ") or line.contains(" mode=4 ") { told.push(line.copy()) }
         }
     }
     for name in ["Alex", "Bea"] {
         let want = "{name}: true mode=3 source={name} power=11 note={name} lamp"
         assert(told.any(|line| line.ends_with(want)), "{want} not in {told}")
+        let walked = "{name}: true mode=4 source={name} power=11 note={name} lamp"
+        assert(told.any(|line| line.ends_with(walked)), "{walked} not in {told}")
     }
     stopped(mut rig)
+    rig.server.finish_lockstep_dump()!
     _ = rig.server.take_logs()
     write(join(run.copy(), "lit.log"), rig.server.take_log())!
     if let d = mut rig.server.driver.value {
@@ -853,11 +888,14 @@ fn replayed(run: String) {
     let prior = unsafe { workers() }
     set_workers(threads)
     let log = read(join(run.copy(), "lit.log"))!
-    var server = open_server_on(load_vanilla_data(), Link.replay(log)!, join(run.copy(), "replay-{threads}"), true, false)
+    var link = Link.replay(log)!
+    link.dump_packets(join(run.copy(), "replay-{threads}.packets"))!
+    var server = open_server_on(load_vanilla_data(), link, join(run.copy(), "replay-{threads}"), true, false)
     var loaded = List<String>()
     server.install_plugins(started(run, true, mut loaded))
     let report = server.replay_all()
     assert(report.same(), "{threads} workers: {report.to_string()}")
+    server.finish_lockstep_dump()!
     if let d = mut server.driver.value {
         d.host.shutdown()
     }
@@ -959,6 +997,12 @@ pub fn main() {
     run_child("plugin_defined_events", "CALCITE_DEFINED_EVENTS_RECORD_DIR", live.copy(), true)
     for threads in [1usize, 4] {
         run_child_on("plugin_defined_events", "CALCITE_DEFINED_EVENTS_REPLAY_DIR", live.copy(), threads, true)
+    }
+    let captured = read(join(live.copy(), "recorded.packets"))!
+    assert(not captured.is_empty(), "the recording captured no packets")
+    for threads in [1usize, 4] {
+        let replay = read(join(live.copy(), "replay-{threads}.packets"))!
+        assert(replay == captured, "{threads} workers: raw packets differ from the recording")
     }
     // What a fire takes, on each runtime.
     for runtime in runtimes {

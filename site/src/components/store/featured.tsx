@@ -13,6 +13,7 @@ import { Banner, Emblem } from './art';
 import { useStore } from './context';
 import { Icon } from './icons';
 import { StatusText, Tags } from './parts';
+import { cameFrom } from '@/lib/store/visits';
 
 const motion = (): ScrollBehavior => (matchMedia('(prefers-reduced-motion:reduce)').matches ? 'instant' : 'smooth');
 
@@ -25,7 +26,7 @@ function Slide({ project, active, onTag }: { project: Project; active: boolean; 
 	return (
 		<div className="slide" inert={!active}>
 			<div className={peek ? 'stage alternate' : 'stage'}>
-				<Link className="open-feature" href={url} aria-label={project.name}>
+				<Link className="open-feature" href={url} aria-label={project.name} onNavigate={() => cameFrom('featured')}>
 					<Banner listing={project.listing} scene={options[peek]} />
 				</Link>
 				{options.length > 1 && (
@@ -61,7 +62,7 @@ function Slide({ project, active, onTag }: { project: Project; active: boolean; 
 				</div>
 				<p>{project.listing.directory.summary}</p>
 				<Tags project={project} limit={3} onTag={onTag} />
-				<Link href={url} className="open-feature action">
+				<Link href={url} className="open-feature action" onNavigate={() => cameFrom('featured')}>
 					{project.tab === 'ports' ? d.featured.viewPort : d.featured.viewPlugin}
 					<Icon name="arrow" size={19} />
 				</Link>
