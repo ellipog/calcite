@@ -35,9 +35,10 @@ import std.hash.{sha256}
 import std.path
 import std.fs.{append_text, is_dir, is_file, list, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, temp_dir, walk, write}
 import std.process.{Command, current_exe, exit}
-import storage.region.{Compression}
+import storage.region.{Compression, External}
 import storage.regions.{ChunkRead, encode_tag}
-import storage.rescue.{ATTEMPT, Attempt, CHANGING, Header, Journal, JournalSetup, KEPT_PART, LiveJournal, PART, RECOVERING, Recovery, RecoveryStores, StoreFor, dimension_of, file_start, find_attempt, journal_files, parse_attempt, read_journal, recover_in, recover_through, spatial_key}
+import storage.rescue.{ATTEMPT, Attempt, CHANGING, Header, Journal, JournalSetup, KEPT_PART, LiveJournal, PART, RECOVERING, Recovery, RecoveryStores, StoreFor, dimension_of, file_start, find_attempt, frame, journal_files, parse_attempt, read_journal, read_section_journal, read_section_record, recover_in, recover_through, section_file_start, section_record, spatial_key}
+import storage.section_delta.{SectionEntry, SectionResult, SectionState}
 import storage.store.{DimensionStores, InstanceFactory, InstanceRead, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners}
 import storage.world.{gzipped}
 import world.pos.{ChunkPos}
@@ -241,6 +242,7 @@ struct InstanceStores {
     batch: bool
     named: String
     region_files: bool = false
+    anvil_entities: bool = false
     fail_at: u32 = 0
     flush_fail_at: u32 = 0
     refuses: bool = false
@@ -280,6 +282,9 @@ impl RecoveryStores for InstanceStores {
         }
         if self.errs {
             fail "the provider's registry can't be read"
+        }
+        if self.anvil_entities and kind == RecordKind.Entities {
+            return StoreFor.Anvil
         }
         let dimension = dimension_of(folder.copy())
         if self.region_files {
@@ -1562,6 +1567,47 @@ fn unread_record(dir: String, want: Recovered) {
     remove_dir_all(case)!
 }
 
+fn unread_record_with_bytes(dir: String, external: bool) {
+    let what = if external { String("an unreadable external record") } else { String("an unreadable inline record") }
+    let case = "{dir}/unread-with-bytes-{external}"
+    cut_world(case.copy())
+    let id = StoreId { world: String("world"), dimension: String("minecraft:overworld") }
+    let folder = "{case}/world/entities"
+    let pos = pos_at(0)
+    var lines = List<Entry>()
+    var broken = entities(pos, "a1")
+    broken[4] = 0u8
+    if external {
+        broken.extend([0xABu8; 1 << 20])
+    }
+    var anvil = RecordStore.anvil(id.copy(), RecordKind.Entities, folder.copy(), true)
+    check(anvil.write([(pos, some(broken))], 1, mut lines).all_written(), "{what}: could not plant the unreadable record")
+    let ChunkRead.Stored(stored) = anvil.read_chunk(pos, mut lines) else panic("the unreadable record returned no bytes")
+    let raw = match stored.external {
+        External.Bytes(b) => {
+            check(external, "{what}: unexpectedly stored externally")
+            b.copy()
+        },
+        _ => {
+            check(not external, "{what}: the external stream was missing")
+            stored.sectors
+        },
+    }
+    check(anvil.close() == none, "{what}: the Anvil store did not close")
+    var stores = stores_for(case.copy(), true)
+    stores.anvil_entities = true
+    let r = recover_case(case.copy(), mut stores, "2026-12-14_18-50-01", mut lines)
+    stores.let_go()
+    let Recovery.Done(_) = r else panic("cal_1876: {what}: not applied: {lines}")
+    check(lines.any(|l| l.message.contains("what it holds doesn't unpack")), "{what}: the line: {lines}")
+    let applied = applied_tree(case.copy(), what.copy())
+    check(applied.contains((String("replaced/entities/c.0.0.nbt"), raw)), "{what}: the archived bytes differ")
+    var restored = RecordStore.anvil(id, RecordKind.Entities, folder, true)
+    check(restored.read(pos, mut lines)! == some(entities_tag(pos, "a2")), "{what}: the journal's record wasn't restored")
+    check(restored.close() == none, "{what}: the restored store did not close")
+    remove_dir_all(case)!
+}
+
 // A world and store that hold what the journals write already, whose instance's last flush, as its
 // stores close, fails: the start stops, the journals kept, and nothing changes; the next, with the
 // instance well, finds them matched. The flushes are counted in a start where none fails.
@@ -1786,12 +1832,97 @@ fn child(mode: String) {
     }
 }
 
+fn section_journal(dir: String) {
+    let key = spatial_key(String("region"), pos_at(7))
+    let header = Header { level: String("world"), data_version: DATA_VERSION, id: String("test"), level_hash: String(), started_ms: 1 }
+    let snapshot = SectionEntry {
+        base: 0, revision: 1, snapshot: true,
+        sections: [(0u32, some([7u8; 4096])), (1u32, some([7u8; 64])), (2u32, some([255u8, 0u8]))],
+        metadata: [(String("block_ticks"), some([1u8])), (String("opaque"), some([254u8, 0u8]))],
+    }
+    let metadata = SectionEntry {
+        base: 1, revision: 2, snapshot: false,
+        sections: [], metadata: [(String("height"), some([9u8]))],
+    }
+    let mixed = SectionEntry {
+        base: 2, revision: 3, snapshot: false,
+        sections: [(0u32, none), (2u32, some([]))],
+        metadata: [(String("block_ticks"), none)],
+    }
+    let first = section_record(key.copy(), 1, snapshot)!
+    let second = section_record(key.copy(), 2, metadata)!
+    let third = section_record(key.copy(), 3, mixed)!
+    let one = frame(1, 1, [first.copy()])
+    let two = frame(2, 2, [second.copy()])
+    let three = frame(3, 3, [third.copy()])
+    var bytes = section_file_start(header.copy())
+    let header_bytes = bytes.len()
+    bytes.extend(one)
+    bytes.extend(two)
+    bytes.extend(three)
+    let file = "{dir}/section-journal"
+    write(file.copy(), bytes)!
+    let stored = read(file)!
+    check(second.payload.len() == 39, "metadata-only payload used {second.payload.len()} bytes")
+    check(two.len() == 28 + 15 + key.len() + second.payload.len(), "metadata-only frame accounting: {two.len()} bytes")
+    check(stored.len() == header_bytes + one.len() + two.len() + three.len(), "on-disk section journal byte accounting")
+    check(two.len() < one.len(), "metadata-only journal write encoded the snapshot")
+
+    let legacy = read_journal(stored.copy())
+    check(legacy.problem != none and legacy.header == none and legacy.batches.is_empty(), "the format-2 reader accepted a section journal")
+    let whole = file_start(header.copy())
+    let whole_read = read_journal(whole.copy())
+    check(whole_read.problem == none and whole_read.header != none, "the format-2 header no longer reads")
+    check(read_section_journal(whole).problem != none, "the section reader accepted an unnegotiated journal")
+
+    let parsed = read_section_journal(stored)
+    check(parsed.problem == none and parsed.torn == 0 and parsed.batches.len() == 3, "the section journal did not round-trip")
+    var store = Map<String, SectionState>()
+    store.insert(key.copy(), SectionState {})
+    for batch in parsed.batches {
+        check(batch.records.len() == 1 and batch.records[0].key == key, "the journal moved a chunk record")
+        let entry = read_section_record(batch.records[0].copy())!
+        let state = mut store.find(key) else panic("missing section test store")
+        check(state.apply(entry)! == SectionResult.Applied, "the section store refused journal sequence {batch.seq}")
+        if batch.seq == 2 {
+            check(state.sections[0] == [7u8; 4096] and state.sections[1] == [7u8; 64], "metadata changed final or proto section bytes")
+            check(state.sections[2] == [255u8, 0u8], "metadata changed opaque section bytes")
+        }
+    }
+    let state = mut store.find(key) else panic("missing section test store")
+    check(state.revision == 3 and not state.sections.contains(0) and not state.metadata.contains("block_ticks"), "clear masks did not remove both keys")
+    check(state.sections[1] == [7u8; 64] and state.sections[2].is_empty(), "clear masks did not distinguish empty and unchanged slots")
+    check(state.metadata["height"] == [9u8] and state.metadata["opaque"] == [254u8, 0u8], "clear masks changed unrelated metadata")
+    check(state.apply(read_section_record(third)!)! == SectionResult.AlreadyApplied, "a redelivered revision did not match")
+    check(state.apply(read_section_record(second)!)! == SectionResult.Conflict, "a stale delta was replayed")
+    check(state.apply(read_section_record(first)!)! == SectionResult.Conflict, "a stale snapshot was replayed")
+    let retry = SectionEntry { base: 2, revision: 4, snapshot: true, sections: [], metadata: [] }
+    check(state.apply(retry)! == SectionResult.Conflict and state.revision == 3, "snapshot retry ignored an advanced base")
+
+    let duplicate = SectionEntry {
+        base: 3, revision: 4, snapshot: false,
+        sections: [(1u32, none), (1u32, some([0u8]))], metadata: [],
+    }
+    match section_record(key.copy(), 4, duplicate.copy()) {
+        ok(_) => panic("the journal encoded an ambiguous clear mask"),
+        err(_) => {},
+    }
+    match state.apply(duplicate) {
+        ok(_) => panic("the store accepted an ambiguous clear mask"),
+        err(_) => check(state.sections[1] == [7u8; 64], "an invalid edit partially changed the store"),
+    }
+    let fresh = SectionEntry { base: 3, revision: 4, snapshot: true, sections: [(5u32, some([1u8]))], metadata: [] }
+    check(state.apply(fresh)! == SectionResult.Applied and state.revision == 4, "a snapshot at the right base failed")
+    check(state.sections.len() == 1 and state.sections[5] == [1u8] and state.metadata.is_empty(), "a snapshot did not replace the old fields")
+}
+
 pub fn main() {
     if let mode = variable("CAL_1876_CHILD") {
         child(mode)
         return
     }
     let dir = temp_dir()!
+    section_journal(dir.copy())
     folders()
     split_batches(dir.copy())
     let want = recovered_whole(dir.copy())
@@ -1811,6 +1942,8 @@ pub fn main() {
     unreadable_rescue(dir.copy())
     unflagged_refused(dir.copy())
     unread_record(dir.copy(), want)
+    unread_record_with_bytes(dir.copy(), false)
+    unread_record_with_bytes(dir.copy(), true)
     matched_unclosed(dir.copy(), want)
     live_replacement(dir.copy())
     remove_dir_all(dir)!

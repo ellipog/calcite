@@ -178,12 +178,20 @@ impl ChunkHolders {
     /// Runs the next unload queued, as the unload queue's task does: its holder goes if it's still
     /// waiting, and stays if it's been taken back since. `false` if none is queued.
     pub fn unload_next(mut self) -> bool {
-        let next = self.unloads.pop_first() else return false
+        let (ran, unloaded) = self.pop_unload()
+        if let chunk = unloaded {
+            self.unloaded.push(chunk)
+        }
+        return ran
+    }
+
+    fn pop_unload(mut self) -> (bool, i64?) {
+        let next = self.unloads.pop_first() else return (false, none)
         if self.pending_unloads.contains(next.chunk) and self.pending_unloads[next.chunk].serial == next.serial {
             _ = self.pending_unloads.remove(next.chunk)
-            self.unloaded.push(next.chunk)
+            return (true, some(next.chunk))
         }
-        return true
+        return (true, none)
     }
 
     /// Clears `modified`, as `promoteChunkMap` does when it copies the holders in use to those
@@ -546,9 +554,25 @@ impl TaskQueue {
     }
 
     // `pop`: the first chunk at the lowest level, with how many tasks it has.
-    fn pop(mut self) -> (i64, i32)? {
+    fn pop(mut self, forward: OpenHashSet<i64>) -> (i64, i32)? {
         if not self.has_work() {
             return none
+        }
+        if not forward.is_empty() {
+            for at in usize.wrap(self.top)..self.levels.len() {
+                var preferred: i64? = none
+                for (chunk, _) in self.levels[at] {
+                    if forward.contains(chunk) {
+                        preferred = some(chunk)
+                        break
+                    }
+                }
+                if let chunk = preferred {
+                    let tasks = self.levels[at].remove(chunk) ?? 0
+                    self.skip_empty()
+                    return some((chunk, tasks))
+                }
+            }
         }
         let first = self.levels[usize.wrap(self.top)].pop_first() else panic("NoSuchElementException: the dispatcher's lowest level has no tasks")
         self.skip_empty()
@@ -556,9 +580,26 @@ impl TaskQueue {
     }
 }
 
+@test
+fn forward_player_ticket_tasks() {
+    var queue = TaskQueue.new()
+    var forward = OpenHashSet<i64>()
+    forward.insert(2)
+    forward.insert(4)
+    assert(queue.pop(forward) == none)
+    queue.add(1, 0, 1)
+    queue.add(2, 1, 2)
+    queue.add(3, 0, 1)
+    assert(queue.pop(forward) == some((2, 2)))
+    assert(queue.pop(forward) == some((1, 1)))
+    assert(queue.pop(forward) == some((3, 1)))
+    assert(queue.pop(forward) == none)
+}
+
 // Vanilla's `ThrottlingChunkTaskDispatcher` for player tickets, with its jobs queued in its
 // priorities rather than on a worker thread.
 struct Dispatcher {
+    forward: OpenHashSet<i64> = OpenHashSet<i64>()
     jobs: List<Deque<Job>>
     queue: TaskQueue
     in_execution: OpenHashSet<i64> = OpenHashSet<i64>()
@@ -718,6 +759,11 @@ impl DistanceManager {
     /// time for, and all but 2000 of them if there are more, as `processUnloads` does.
     pub fn unload_next(mut self) -> bool {
         return self.trackers.holders.unload_next()
+    }
+
+    /// Takes and applies one queued holder unload, distinguishing a stale task from an empty queue.
+    pub fn pop_unload(mut self) -> (bool, i64?) {
+        return self.trackers.holders.pop_unload()
     }
 
     /// The chunks whose holders' levels changed since this was last asked, in the order they
@@ -1126,6 +1172,13 @@ impl DistanceManager {
         self.dispatcher.most = most.max(1)
     }
 
+    pub fn prioritize_forward_chunks(mut self, keys: List<i64>) {
+        self.dispatcher.forward.clear()
+        for k in keys {
+            self.dispatcher.forward.insert(k)
+        }
+    }
+
     /// Runs the dispatcher's next job, as its worker does, and whether there was one.
     pub fn run_dispatcher(mut self) -> bool {
         let job = self.dispatcher.next_job() else return false
@@ -1157,7 +1210,7 @@ impl DistanceManager {
             Job.Poll => {
                 if self.dispatcher.in_execution.len() >= self.dispatcher.most {
                     self.dispatcher.sleeping = true
-                } else if let popped = self.dispatcher.queue.pop() {
+                } else if let popped = self.dispatcher.queue.pop(self.dispatcher.forward) {
                     let (chunk, tasks) = popped
                     self.dispatcher.in_execution.insert(chunk)
                     for i in 0..tasks {

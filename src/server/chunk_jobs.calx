@@ -667,6 +667,11 @@ const MOST_FAR_BULK: usize = 2048
 // Base active-wants window inside `Scheduler` for low-worker flight; scales with `s.workers`
 // during high-core pregen while bounding `Scheduler.protos` RAM during sustained flight.
 const MAX_SCHED_ACTIVE: usize = 64
+const CHUNK_WAIT_HEADROOM: usize = 25
+
+fn sched_active_cap(bulk: bool, workers: usize) -> usize {
+    return if bulk { (workers * 8).max(MAX_SCHED_ACTIVE).min(512usize) } else { MAX_SCHED_ACTIVE }
+}
 
 /// What a chunk is made from: the registries its NBT names things from, the block states'
 /// table, and the dimension's sections, from its lowest up, with whether it has sky light; and
@@ -4380,6 +4385,8 @@ fn per_section(bits: List<u8>, given: List<LightLayer>, count: usize) -> List<Li
 // it logged; the chunk a worker found the spawn is looked for from; or a new world's spawn to
 // find; or a chunk nothing wants any more (D243); or a search for the nearest structure (D599).
 enum GenIn {
+    ChunkWait(List<i64>)
+    ForwardChunks(List<i64>)
     Make(GenWork)
     /// An `ask_chunk` sequence served from disk/cache without reaching `Make` (CAL-1795).
     AskDone(u64)
@@ -5079,6 +5086,9 @@ struct GenState {
     save_pressured: bool = false
     // Whether a joining player has pending `PlayerSpawn`/`SpawnSearch` tickets (CAL-1791).
     join_urgent: bool = false
+    urgent_wants: List<i64> = List<i64>()
+    forward_wants: List<i64> = List<i64>()
+    forward_keys: OpenHashSet<i64> = OpenHashSet<i64>()
     pack_lut: List<u8> = List<u8>()
     // The scheduler's epoch, which each job it hands out carries: what jobs of earlier ones
     // make is let go, but for a finished chunk, which is what it is whichever scheduler made it.
@@ -5282,7 +5292,7 @@ impl GenState {
 
 fn gen_in_needs_init(m: GenIn) -> bool {
     return match m {
-        GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.SavePressure(_) | GenIn.JoinUrgent(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) => false,
+        GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.SavePressure(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) => false,
         _ => true,
     }
 }
@@ -5424,7 +5434,7 @@ impl GenOut {
     // Takes in what came to the generator's thread: all but a note of what was written is work.
     fn take_in(mut self, s: mut GenState, m: own GenIn) {
         let work = match m {
-            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.SavePressure(_) | GenIn.JoinUrgent(_) | GenIn.AskDone(_) | GenIn.Diag(_) => false,
+            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.SavePressure(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.AskDone(_) | GenIn.Diag(_) => false,
             _ => true,
         }
         if work {
@@ -5432,7 +5442,7 @@ impl GenOut {
         }
         // What its jobs and looks bring back isn't asked of it (CAL-1751).
         let asked = match m {
-            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.ProviderLookFailed(_, _, _) | GenIn.Presence(_, _) => false,
+            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.ProviderLookFailed(_, _, _) | GenIn.Presence(_, _) => false,
             _ => true,
         }
         if asked {
@@ -5538,6 +5548,26 @@ impl GenOut {
             },
             GenIn.JoinUrgent(urgent) => {
                 s.join_urgent = urgent
+            },
+            GenIn.ChunkWait(keys) => {
+                if let held = s.sched.take() {
+                    var sched = held
+                    sched.prioritize_chunks(keys)
+                    s.sched = some(sched)
+                }
+                s.urgent_wants = keys
+            },
+            GenIn.ForwardChunks(keys) => {
+                if let held = s.sched.take() {
+                    var sched = held
+                    sched.prioritize_forward_chunks(keys)
+                    s.sched = some(sched)
+                }
+                s.forward_keys.clear()
+                for k in keys {
+                    s.forward_keys.insert(k)
+                }
+                s.forward_wants = keys
             },
             // A worker places it as soon as one's free; where nothing generates, nothing's placed.
             GenIn.Place(ask) => {
@@ -6152,11 +6182,14 @@ impl GenOut {
                 progressed = true
             }
         }
+        if not s.closing and not s.renew_due and promote_chunk_waits(mut s, mut sched) {
+            progressed = true
+        }
         // Refill `Scheduler`'s active-wants window from `s.want_queue` as chunks complete or drop.
-        let active_cap = if bulk { (s.workers * 8).max(MAX_SCHED_ACTIVE).min(512usize) } else { MAX_SCHED_ACTIVE }
+        let active_cap = sched_active_cap(bulk, s.workers)
         let proto_cap = if bulk { (s.workers * 24).max(384usize).min(1024usize) } else { (s.workers * 12).max(96usize).min(256usize) }
         while s.sched_active.len() < active_cap and (sched.proto_count() < proto_cap or s.sched_active.len() < 16usize) and not s.closing and not s.renew_due {
-            let next_w = s.want_queue.pop_first() else break
+            let next_w = pop_forward_want(mut s) ?? s.want_queue.pop_first() else break
             let (wx, wz, winit) = next_w
             let wk = chunk_key(wx, wz)
             if not s.want_queued.contains(wk) or not s.asked.contains(wk) {
@@ -6262,11 +6295,11 @@ impl GenOut {
             // own (D298). Otherwise jobs go out one a task, so a few urgent ones spread over the
             // workers.
             let urgent_gen = s.spawn_wanted or s.spawn != none or s.join_urgent or not s.locates.is_empty() or not s.protos.is_empty() or not s.protos_now.is_empty()
-            let batch = if s.save_pressured { 1usize } else if not bulk and sched.proto_count() >= 384usize { 1usize } else if sched.ready() > s.workers * 2 { TERRAIN_BATCH } else { 1usize }
+            let batch = if s.save_pressured or not s.urgent_wants.is_empty() { 1usize } else if not bulk and sched.proto_count() >= 384usize { 1usize } else if sched.ready() > s.workers * 2 { TERRAIN_BATCH } else { 1usize }
             let task_cap = if bulk { s.workers * 3 } else if s.save_pressured and s.join_urgent { 1usize.max(s.workers / 2) } else { s.workers * 2 }
             let save_throttled = s.save_pressured and not bulk and not urgent_gen
-            while s.tasks_out < task_cap and not s.renew_due and not s.closing and not s.paused and not save_throttled and s.withdrawals.is_empty() {
-                let job = sched.next() else break
+            while s.tasks_out < task_cap and not s.renew_due and not s.closing and not s.paused and (not save_throttled or not s.urgent_wants.is_empty()) and s.withdrawals.is_empty() {
+                let job = sched.next(urgent_only: save_throttled) else break
                 var spots = List<(i32, i32)>()
                 if let spot = job.terrain_at() {
                     spots.push(spot)
@@ -6962,7 +6995,7 @@ fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
     s.want_full.clear()
     s.want_queue.clear()
     let bulk = s.bulk
-    let active_cap = if bulk { (s.workers * 8).max(MAX_SCHED_ACTIVE).min(512usize) } else { MAX_SCHED_ACTIVE }
+    let active_cap = sched_active_cap(bulk, s.workers)
     for o in order {
         let k = keys[usize.wrap(o & 0xFFFFFFFF)]
         let kx = i32.wrap(k)
@@ -6992,7 +7025,73 @@ fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
     if not s.protos.is_empty() or not s.protos_now.is_empty() {
         s.protos_dirty = true
     }
+    fresh.prioritize_chunks(s.urgent_wants)
+    fresh.prioritize_forward_chunks(s.forward_wants)
     return fresh
+}
+
+fn pop_forward_want(s: mut GenState) -> (i32, i32, bool)? {
+    var pending = false
+    for k in s.forward_wants {
+        if s.want_queued.contains(k) {
+            pending = true
+            break
+        }
+    }
+    if not pending {
+        return none
+    }
+    let count = s.want_queue.len()
+    for i in 0..count {
+        let w = s.want_queue.pop_first() else break
+        let (x, z, _) = w
+        let k = chunk_key(x, z)
+        if s.forward_keys.contains(k) and s.want_queued.contains(k) and s.asked.contains(k) {
+            for _ in i + 1..count {
+                let rest = s.want_queue.pop_first() else break
+                s.want_queue.push_last(rest)
+            }
+            return some(w)
+        }
+        s.want_queue.push_last(w)
+    }
+    return none
+}
+
+fn promote_chunk_waits(s: mut GenState, sched: mut Scheduler) -> bool {
+    let cap = sched_active_cap(s.bulk, s.workers) + CHUNK_WAIT_HEADROOM
+    let before = s.sched_active.len()
+    if before >= cap {
+        return false
+    }
+    for k in s.urgent_wants {
+        if not s.want_queued.contains(k) or not s.asked.contains(k) {
+            continue
+        }
+        let x = i32.wrap(k)
+        let z = i32.wrap(k >> 32)
+        if s.want_full.contains(k) {
+            sched.want(x, z)
+        } else {
+            sched.want_decorated(x, z, true)
+        }
+        s.want_queued.remove(k)
+        s.want_full.remove(k)
+        s.sched_active.insert(k)
+        if s.sched_active.len() == cap {
+            break
+        }
+    }
+    if s.sched_active.len() == before {
+        return false
+    }
+    for _ in 0..s.want_queue.len() {
+        let w = s.want_queue.pop_first() else break
+        if s.want_queued.contains(chunk_key(w.0, w.1)) {
+            s.want_queue.push_last(w)
+        }
+    }
+    return true
 }
 
 fn init_gen_state(s: mut GenState, setup: own GenSetup, shared_templates: own Sender<TemplateAsk>?, to_inbox: own Sender<GenIn>) {
@@ -7035,6 +7134,8 @@ fn init_gen_state(s: mut GenState, setup: own GenSetup, shared_templates: own Se
                         sched.restore_carried(s.saved_carried.copy())
                         s.saved_carried = Map<i64, Carried>()
                     }
+                    sched.prioritize_chunks(s.urgent_wants)
+                    sched.prioritize_forward_chunks(s.forward_wants)
                     s.sched = some(sched)
                     let shared = Shared(made)
                     s.made = some(shared.copy())
@@ -7970,6 +8071,19 @@ impl ChunkJobs {
         }
     }
 
+    pub fn prioritize_chunk_wait(mut self, keys: own List<i64>) {
+        let held = self.to_gen.take() else return
+        var g = held
+        g.send(GenIn.ChunkWait(keys))
+        self.to_gen = some(g)
+    }
+
+    pub fn prioritize_forward_chunks(mut self, keys: own List<i64>) {
+        let held = self.to_gen.take() else return
+        var g = held
+        g.send(GenIn.ForwardChunks(keys))
+        self.to_gen = some(g)
+    }
     /// What the job says placed into the running level by a worker, waited for, as vanilla's
     /// commands place it on their tick (CAL-362); none where there's no generator, or it went
     /// away.
@@ -8702,6 +8816,52 @@ pub fn check_gen_save_pressure_dispatch(workers: usize, waker: Waker) -> (usize,
     }
     while let _ = io_rx.next() {}
     return (p1, p2, p3, p4)
+}
+
+pub fn check_chunk_wait_headroom(waker: Waker) {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var sched = Scheduler.new(structures, [])
+    let io_rx = Receiver<Ask>()
+    let done_rx = Receiver<Done>()
+    var out = GenOut { done: done_rx.sender(), waker: waker }
+    var s = GenState { sched: some(sched), to_tasks: none, to_io: io_rx.sender(), workers: 1, began: unsafe { Instant.now() } }
+    for x in 0..i32.wrap(MAX_SCHED_ACTIVE) {
+        s.sched_active.insert(chunk_key(x, 0))
+    }
+    let first = i32.wrap(MAX_SCHED_ACTIVE)
+    let last = first + i32.wrap(CHUNK_WAIT_HEADROOM)
+    for x in first..last + 2 {
+        let pos = ChunkPos { x: x, z: 0 }
+        out.take_in(mut s, GenIn.Make(GenWork { pos: pos, io: [], read: ChunkRead.Absent, made: [] }))
+    }
+    sched = s.sched.take()!
+    assert(not promote_chunk_waits(mut s, mut sched))
+    s.sched = some(sched)
+    var keys: List<i64> = [chunk_key(last, 0)]
+    for x in first..last {
+        keys.push(chunk_key(x, 0))
+    }
+    out.take_in(mut s, GenIn.ChunkWait(keys))
+    sched = s.sched.take()!
+    assert(promote_chunk_waits(mut s, mut sched))
+    let cap = MAX_SCHED_ACTIVE + CHUNK_WAIT_HEADROOM
+    assert(s.sched_active.len() == cap)
+    assert(s.sched_active.contains(chunk_key(last, 0)))
+    assert(s.want_queued.contains(chunk_key(last - 1, 0)))
+    assert(s.want_queue.len() == 2)
+    s.sched = some(sched)
+
+    let next = chunk_key(last + 1, 0)
+    out.take_in(mut s, GenIn.ChunkWait([next]))
+    sched = s.sched.take()!
+    assert(not promote_chunk_waits(mut s, mut sched))
+    assert(s.sched_active.len() == cap and s.want_queued.contains(next))
+    s.sched = some(sched)
+    out.drop_chunk(mut s, ChunkPos { x: last, z: 0 })
+    sched = s.sched.take()!
+    assert(promote_chunk_waits(mut s, mut sched))
+    assert(s.sched_active.len() == cap and s.sched_active.contains(next))
+    assert(s.want_queue.len() == 1 and s.want_queued.contains(chunk_key(last - 1, 0)))
 }
 
 /// End-to-end regression check for CAL-1879: an older held write in `PendingWrites` (still held

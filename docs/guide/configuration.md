@@ -103,7 +103,11 @@ Release discovery reads `https://calcitemc.com/api/releases.json` so servers on 
 
 ## Plugins
 
+Plugins can show virtual HUD elements to selected players without changing the world scoreboard.
+
 The default `plugin-reload-registry-policy=refuse` requires `/restart` for plugin reloads that would change synced registries. Live reconfiguration is not available yet. Setting `reconfigure` prevents the server from starting.
+
+For a plugin that exports services, a [live reload](../plugins/reloading.md#services) also checks whether the new version can keep the handles its callers are using.
 
 Plugins go in `plugins/`, beside `server.properties`:
 
@@ -154,6 +158,14 @@ Opening a prebuilt native library can run code before Calcite can inspect it. On
 For development, add only IDs whose source you trust to `trusted-source-plugins` (comma-separated). This permits `--safe-only` builds without granting extra host capabilities or allowing prebuilt libraries. It is not a sandbox: even a helper module can write files or stop the server. Source using `unsafe`, `extern`, C (`[c]`) or extra dependencies requires `trusted-plugins` instead.
 
 Neither `--dev` nor `compile-source-plugins` grants trust. Calcite checks trust for folders, bundled source and cached builds, and verifies cached libraries against the build record. Keep `plugins/` and `cache/plugins/` under server control. A plugin that crashes the server stays quarantined until `quarantine release <id>`.
+
+[Cameras and borders](../plugins/virtual-objects.md#camera-and-border) are per player. [Sounds and particles](../plugins/worlds-and-blocks.md) can target one player or nearby players.
+
+### Plugin resource packs
+
+Set both `plugin-resource-pack-bind` (for example, `127.0.0.1:8660`) and `plugin-resource-pack-url` (for example, `https://packs.example.org/`) in `calcite.properties` to serve plugin assets. Both are empty by default. The bind address is local to the server; the URL must be reachable by players. If using a reverse proxy, forward the URL's path unchanged to the listener.
+
+Calcite merges `assets/` from enabled plugins' bundles or source folders. If two plugins supply the same path, the last loaded wins and Calcite logs the conflict. Players receive the generated pack when they join, separately from the server's `resource-pack`. A successful plugin reload replaces only the generated pack if its contents change. Changes to `data/` still require a restart for plugin reload; vanilla `/reload` does not rebuild the generated pack.
 
 ### The plugin directory
 

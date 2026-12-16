@@ -16,10 +16,14 @@ module plugin.virtual
 import java.uuid.{Uuid}
 import plugin.abi_v1.{AbiHandle, HANDLE_VIRTUAL_OBJECT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM}
 import plugin.storage.{fits_depth, fits_payload}
+import plugin.abi_v1.{VIRTUAL_KIND_CAMERA, VIRTUAL_KIND_WORLD_BORDER}
+import plugin.virtual_hud.{Hud, hud_kind, read_hud}
+import protocol.play.{ClientboundInitializeBorder}
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.builtin.{builtin_entries, builtin_names}
 import std.nbt.{Tag, decode_any, encode_any}
 import world.entity_facts.{types}
+import world.border.{max_size}
 
 /// The most bytes a spec may take.
 pub const MAX_SPEC: usize = 262144
@@ -149,6 +153,7 @@ pub struct FakeEntity {
     pub eid: i32 = 0
     /// How many bytes it takes as a hot restart carries it, at most `MAX_SPEC`.
     pub bytes: usize = 0
+    pub camera: bool = false
 }
 
 /// A block shown in place of the real one, with its state's ID as `block_get` gives it.
@@ -165,6 +170,8 @@ pub struct Spec {
     pub world: String
     pub blocks: List<FakeBlock>
     pub entity: FakeEntity? = none
+    pub border: ClientboundInitializeBorder? = none
+    pub hud: Hud? = none
 }
 
 impl Spec {
@@ -180,7 +187,8 @@ impl Spec {
     // What it counts toward `MAX_STAGED_BLOCKS` each time it's sent: its blocks, and for an
     // entity 1 and a block's worth for each `BLOCK_BYTES` of its own.
     fn weight(self) -> usize {
-        return self.blocks.len() + self.entity_weight()
+        let hud = if let h = self.hud { 1 + h.bytes.len() / BLOCK_BYTES } else { 0usize }
+        return self.blocks.len() + self.entity_weight() + hud + (if self.border == none { 0usize } else { 1usize })
     }
 
     fn entity_weight(self) -> usize {
@@ -196,7 +204,8 @@ impl Spec {
 
     /// What its blocks or entity count toward `MAX_TOTAL_BYTES`.
     pub fn total_bytes(self) -> usize {
-        return self.blocks.len() * BLOCK_BYTES + self.entity_bytes()
+        let hud = if let h = self.hud { h.bytes.len() } else { 0usize }
+        return self.blocks.len() * BLOCK_BYTES + self.entity_bytes() + hud + (if self.border == none { 0usize } else { 64usize })
     }
 }
 
@@ -283,7 +292,7 @@ fn read_blocks(items: List<Tag>, states: u32) -> List<FakeBlock> ! i32 {
 /// `states` block states: `unsupported` for a kind not built yet, `bad_layout` for bytes that
 /// aren't one NBT compound, `bad_argument` for anything else wrong with it.
 pub fn read_spec(kind: u32, bytes: List<u8>, states: u32, before: Spec?) -> Spec ! i32 {
-    if kind != VIRTUAL_KIND_FAKE_BLOCK and kind != VIRTUAL_KIND_FAKE_ENTITY and kind != VIRTUAL_KIND_HOLOGRAM { fail STATUS_UNSUPPORTED }
+    if kind != VIRTUAL_KIND_FAKE_BLOCK and kind != VIRTUAL_KIND_FAKE_ENTITY and kind != VIRTUAL_KIND_HOLOGRAM and kind != VIRTUAL_KIND_CAMERA and kind != VIRTUAL_KIND_WORLD_BORDER and not hud_kind(kind) { fail STATUS_UNSUPPORTED }
     if bytes.len() > MAX_SPEC { fail STATUS_BAD_ARGUMENT }
     var at: usize = 0
     let tag = match decode_any(bytes, mut at) {
@@ -292,6 +301,41 @@ pub fn read_spec(kind: u32, bytes: List<u8>, states: u32, before: Spec?) -> Spec
     }
     if at != bytes.len() { fail STATUS_BAD_LAYOUT }
     let Tag.Compound(m) = tag else fail STATUS_BAD_ARGUMENT
+    if hud_kind(kind) {
+        let old = if let spec = before { spec.hud.copy() } else { none }
+        return Spec { world: String(), blocks: [], hud: some(try read_hud(kind, m, old, MAX_SPEC)) }
+    }
+    if kind == VIRTUAL_KIND_WORLD_BORDER {
+        var b = if let prior = before { prior.border! } else { ClientboundInitializeBorder.default() }
+        for (key, value) in m {
+            match key {
+                "center" => {
+                    let p = try finite_doubles(value, 2)
+                    if p[0].abs() > f64(EDGE) or p[1].abs() > f64(EDGE) { fail STATUS_BAD_ARGUMENT }
+                    b.center_x = p[0]
+                    b.center_z = p[1]
+                },
+                "size" => {
+                    let Tag.Double(size) = value else fail STATUS_BAD_ARGUMENT
+                    if not size.is_finite() or size < 1.0 or size > max_size() { fail STATUS_BAD_ARGUMENT }
+                    b.old_size = size
+                    b.new_size = size
+                },
+                "warning_blocks" => {
+                    let Tag.Int(n) = value else fail STATUS_BAD_ARGUMENT
+                    if n < 0 { fail STATUS_BAD_ARGUMENT }
+                    b.warning_blocks = n
+                },
+                "warning_time" => {
+                    let Tag.Int(n) = value else fail STATUS_BAD_ARGUMENT
+                    if n < 0 { fail STATUS_BAD_ARGUMENT }
+                    b.warning_time = n
+                },
+                _ => fail STATUS_BAD_ARGUMENT,
+            }
+        }
+        return Spec { world: String(), blocks: [], border: some(b) }
+    }
     if kind != VIRTUAL_KIND_FAKE_BLOCK { return try read_entity_spec(kind, m, before, false) }
     for (key, _) in m {
         if key != "world" and key != "blocks" { fail STATUS_BAD_ARGUMENT }
@@ -395,7 +439,9 @@ fn hologram_text(items: List<Tag>) -> Tag ! i32 {
 // `carried`, as a hot restart carries it, which gives the type of either kind and the ID.
 fn read_entity_spec(kind: u32, m: LinkedMap<String, Tag>, before: Spec?, carried: bool) -> Spec ! i32 {
     let hologram = kind == VIRTUAL_KIND_HOLOGRAM and not carried
+    let camera = kind == VIRTUAL_KIND_CAMERA
     for (key, _) in m {
+        if camera and not carried and key != "world" and key != "pos" and key != "rotation" { fail STATUS_BAD_ARGUMENT }
         let common = key == "world" or key == "pos" or key == "rotation" or key == "range" or key == "nbt"
         let kind_key = if hologram { key == "lines" } else { key == "type" or key == "data" or key == "invisible" or key == "pose" }
         if not common and not kind_key and not (carried and key == "eid") { fail STATUS_BAD_ARGUMENT }
@@ -419,6 +465,12 @@ fn read_entity_spec(kind: u32, m: LinkedMap<String, Tag>, before: Spec?, carried
         e.type_id = id
         e.range = range
         e.nbt.insert(String("billboard"), Tag.String(String("center")))
+    } else if camera {
+        let (name, id, range) = fake_entity_type(String("minecraft:block_display")) else fail STATUS_BAD_ARGUMENT
+        e.type_name = name
+        e.type_id = id
+        e.range = range
+        e.camera = true
     }
     match tag_at(m, "type") {
         some(Tag.String(t)) => {
@@ -438,7 +490,7 @@ fn read_entity_spec(kind: u32, m: LinkedMap<String, Tag>, before: Spec?, carried
         },
         some(_) => fail STATUS_BAD_ARGUMENT,
         none => {
-            if first and not hologram { fail STATUS_BAD_ARGUMENT }
+            if first and not hologram and not camera { fail STATUS_BAD_ARGUMENT }
         },
     }
     match tag_at(m, "pos") {
@@ -554,7 +606,7 @@ pub fn write_entity_spec(w: mut Writer, spec: Spec) {
 }
 
 /// Reads a spec `write_entity_spec` wrote.
-pub fn read_carried_entity_spec(r: mut Reader) -> Spec ! DecodeError {
+pub fn read_carried_entity_spec(r: mut Reader, kind: u32 = VIRTUAL_KIND_FAKE_ENTITY) -> Spec ! DecodeError {
     let world = try r.raw_string(MOST_TEXT)
     let bytes = try r.byte_array(MAX_SPEC)
     var at: usize = 0
@@ -566,7 +618,7 @@ pub fn read_carried_entity_spec(r: mut Reader) -> Spec ! DecodeError {
     let Tag.Compound(m) = tag else fail DecodeError { message: "a fake entity that doesn't read" }
     var with_world = m.copy()
     with_world.insert(String("world"), Tag.String(world.copy()))
-    match read_entity_spec(VIRTUAL_KIND_FAKE_ENTITY, with_world, none, true) {
+    match read_entity_spec(kind, with_world, none, true) {
         ok(spec) => {
             if spec.world != world { fail DecodeError { message: "a fake entity in world {world}" } }
             return spec
@@ -1149,14 +1201,14 @@ impl VirtualTable {
     /// objects still kept, those of plugins that didn't load again, whose blocks their client
     /// shows till they're sent the real ones and whose entities till they're removed, and the
     /// network IDs of fake entities the old process destroyed, which their client may still show.
-    pub fn carried_view(self, who: Uuid) -> (List<(u64, Spec)>, List<Spec>, List<i32>) {
+    pub fn carried_view(self, who: Uuid) -> (List<(u64, Spec)>, List<(u64, Spec)>, List<i32>) {
         var kept = List<(u64, Spec)>()
         for (id, o) in self.live {
             if o.viewers.contains(who) { kept.push((id, o.spec.copy())) }
         }
-        var stale = List<Spec>()
-        for (_, o) in self.orphans {
-            if o.viewers.contains(who) { stale.push(o.spec.copy()) }
+        var stale = List<(u64, Spec)>()
+        for (id, o) in self.orphans {
+            if o.viewers.contains(who) { stale.push((id, o.spec.copy())) }
         }
         return (kept, stale, self.eids.held.copy())
     }

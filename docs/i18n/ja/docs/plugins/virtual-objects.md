@@ -7,7 +7,7 @@ description: ホログラム、ボスバー、偽のブロックなど、パケ�
 
 仮想オブジェクトは、一部のプレイヤーに送られるパケットの中だけに存在します：本物の代わりに表示されるブロック、エンティティ、浮かぶテキスト、ボスバーなどです。サーバーはそのためのブロックやエンティティを保持せず、表示されたプレイヤーだけがそれを見ます。
 
-偽のブロック、偽のエンティティ、ホログラムは動作します。ほかの種類はまだ作られておらず、`virtual_create` はそれらに `unsupported` を返します。どれが動作するかは[種類](#kinds)の表にあります。どれかを使う前に `has_feature(FEATURE_VIRTUAL)` で確認してください。
+偽のブロック、偽のエンティティ、ホログラム、ボスバー、サイドバー、チーム、タブリストの項目、カメラ、プレイヤーごとのボーダーを利用できます。ほかの種類はまだ作られておらず、`virtual_create` はそれらに `unsupported` を返します。どれが動作するかは[種類](#kinds)の表にあります。どれかを使う前に `has_feature(FEATURE_VIRTUAL)` で確認してください。
 
 ## 呼び出し {#calls}
 
@@ -38,12 +38,26 @@ description: ホログラム、ボスバー、偽のブロックなど、パケ�
 | `VIRTUAL_KIND_FAKE_BLOCK` | 本物の代わりに表示されるブロック。 | はい |
 | `VIRTUAL_KIND_FAKE_ENTITY` | エンティティ。ディスプレイエンティティを含みます。 | はい |
 | `VIRTUAL_KIND_HOLOGRAM` | ある位置に浮かぶ数行のテキスト。 | はい |
-| `VIRTUAL_KIND_BOSS_BAR` | ボスバー。 | いいえ |
-| `VIRTUAL_KIND_SCOREBOARD` | サイドバー、名前の下、またはリストの目的。 | いいえ |
-| `VIRTUAL_KIND_TAB_LIST` | タブリストのヘッダー、フッター、項目。 | いいえ |
+| `VIRTUAL_KIND_BOSS_BAR` | ボスバー。 | はい |
+| `VIRTUAL_KIND_SCOREBOARD` | サイドバーまたはチーム。 | はい |
+| `VIRTUAL_KIND_TAB_LIST` | タブリストの項目 1 つ。 | はい |
 | `VIRTUAL_KIND_DIALOG` | ダイアログ画面。 | いいえ |
-| `VIRTUAL_KIND_CAMERA` | プレイヤーが見るカメラの位置。 | いいえ |
-| `VIRTUAL_KIND_WORLD_BORDER` | そのプレイヤーだけが見るワールドボーダー。 | いいえ |
+| `VIRTUAL_KIND_CAMERA` | プレイヤーが見るカメラの位置。 | はい |
+| `VIRTUAL_KIND_WORLD_BORDER` | そのプレイヤーだけが見るワールドボーダー。 | はい |
+
+## カメラとボーダー {#camera-and-border}
+
+カメラには `world`、`pos`（double 3 個）、任意の `rotation`（ヨーとピッチ、float 2 個）を指定します。同じワールドの送信済みチャンクで、範囲内の場合に有効です。ボーダーには `center`（double 2 個）、`size`（double）、`warning_blocks`、`warning_time`（非負整数、時間は秒）を指定でき、省略時はバニラの既定値を使います。ハンドルが最大のものが優先され、非表示にすると次の表示かゲーム本来の表示に戻ります。実際のボーダーは変わりません。
+
+## 仮想 HUD {#virtual-hud}
+
+表示は対象プレイヤーにだけ送信されます。退出するとそのプレイヤーの表示が消え、再読み込みでプラグインのオブジェクトが削除されます。サイドバーやチームメンバーの表示が重なる場合は最大のハンドルが優先され、削除すると次の表示かワールドのスコアボードに戻ります。
+
+テキストは文字列またはテキストコンポーネントです。更新時に変更しないフィールドは省略できますが、スコアボードのモードは変更できません。
+
+- `VIRTUAL_KIND_BOSS_BAR`: `title` は必須です。`progress` は 0 から 1 の浮動小数点数（既定値 1）です。整数の `color`、`overlay`、`flags` は既定値 0 で、範囲はそれぞれ 0～6、0～4、0～7 です。
+- `VIRTUAL_KIND_SCOREBOARD`: 既定の `mode: sidebar` は `title` と最大 15 行の `lines` を受け取ります。`mode: team` は `title`、省略可能な `prefix` と `suffix`、整数の `color`（色なしは -1、または 0～15）、および `members` に最大 64 個の重複しない名前（各 40 バイトまで）を受け取ります。
+- `VIRTUAL_KIND_TAB_LIST`: `label` は必須です。`latency`（ミリ秒）と `order` は既定値 0 の非負整数です。
 
 ## 偽のブロック {#fake-blocks}
 
