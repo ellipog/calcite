@@ -3,6 +3,7 @@ import type { StoreDict } from './store-en';
 export const STORE_ZH: StoreDict = {
 	meta: { title: '插件商店', description: '适用于 Calcite 服务器的插件和模组移植。' },
 	tabs: { plugins: '插件', ports: '模组移植', label: '目录分区' },
+	creators: { title: '创作者', project: '1 个项目', projects: '{n} 个项目', downloads: '下载量', website: '网站', discord: 'Discord', x: 'X', unnamed: '创作者' },
 	search: { label: '搜索', plugins: '搜索插件', ports: '搜索模组移植', one: '{n} 个结果', many: '{n} 个结果' },
 	featured: {
 		plugins: '精选插件',
@@ -328,11 +329,11 @@ export const STORE_ZH: StoreDict = {
 		description: '描述',
 		createDraft: '创建草稿',
 		saveDraft: '保存草稿',
-		draftSaved: '草稿已保存在此浏览器中',
+		draftSaved: '草稿已保存',
 		downloadFile: '下载 {file}',
 		profileFields: { name: '显示名称', bio: '简介', website: '网站', discord: 'Discord', x: 'X' },
 		saveProfile: '保存资料',
-		profileSaved: '资料已保存在此浏览器中',
+		profileSaved: '资料已保存',
 		analytics: {
 			project: '项目',
 			allProjects: '全部项目',

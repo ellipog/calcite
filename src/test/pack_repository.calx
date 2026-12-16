@@ -5,7 +5,8 @@
 /// data packs (CAL-1564) load after the world's, and are in the fingerprint and the boot cache's key.
 module test.pack_repository
 
-import pack.repository.{PluginPack, Repository, Selection, Setup, discover, ensure_datapacks, fingerprint, is_owned_pack, missing_flags, new_packs, rebuild_selected, reopen}
+import pack.repository.{Found, PluginPack, Repository, Selection, Setup, discover, ensure_datapacks, fingerprint, is_owned_pack, missing_flags, new_packs, rebuild_selected, reopen}
+import protocol.wire.{Reader}
 import plugin.datapacks.{packs_of, valid_namespace}
 import server.boot.{cache_key}
 import std.zip.{Zip}
@@ -18,6 +19,18 @@ import storage.symlinks.{AllowList}
 fn check(got: String, want: String) {
     if got != want {
         panic("got {got}, want {want}")
+    }
+}
+
+fn push_boot_string(out: mut List<u8>, s: String) {
+    var n = s.len()
+    while n >= 128 {
+        out.push(u8.wrap((n & 127) | 128))
+        n >>= 7
+    }
+    out.push(u8.wrap(n))
+    for b in s.to_bytes() {
+        out.push(b)
     }
 }
 
@@ -471,6 +484,44 @@ pub fn main() {
         }
     }
     check("{leak}", "false")
+
+    // A boot cache entry is untrusted disk input too: a corrupt entry whose overlay is ".."
+    // must not let a folder pack list its parent's files when the cache is reopened.
+    write("{folder}/escape/pack.mcmeta", plain_meta().to_bytes())!
+    var cached = List<u8>()
+    push_boot_string(mut cached, String("file/escape"))
+    cached.push(2)
+    push_boot_string(mut cached, String(#"{"text":"escape"}"#))
+    cached.push(3)
+    cached.push(0)
+    cached.push(1)
+    push_boot_string(mut cached, String(".."))
+    cached.push(2)
+    push_boot_string(mut cached, "{folder}/escape")
+    let cache_mcmeta = plain_meta().to_bytes()
+    cached.push(1)
+    cached.push(u8.wrap(cache_mcmeta.len()))
+    for by in cache_mcmeta {
+        cached.push(by)
+    }
+    var cache_leak = false
+    var cache_reader = Reader.new(cached)
+    match Found.read(mut cache_reader, 1000000) {
+        ok(from_cache) => {
+            var cache_entries = List<Entry>()
+            let cached_repo = reopen(vanilla(), [from_cache], mut cache_entries)
+            let cached_choice = cached_repo.reselect(["vanilla", "file/escape"])
+            var cache_opening = List<Entry>()
+            let cached_resources = cached_repo.open(cached_choice, mut cache_opening)
+            for f in cached_resources.list(String("dimension_type"), String(".json"), mut cache_opening)! {
+                if f.id.path == "dimension_type/leak.json" {
+                    cache_leak = true
+                }
+            }
+        },
+        err(_) => {},
+    }
+    check("{cache_leak}", "false")
     plugin_packs(root.copy())
     remove_dir_all(root)!
     println("ok")

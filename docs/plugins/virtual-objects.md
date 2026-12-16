@@ -7,7 +7,7 @@ description: Objects that exist only in packets, such as holograms, boss bars an
 
 A virtual object exists only in the packets some players are sent: blocks shown in place of the real ones, entities, floating text, boss bars and so on. The server keeps no block or entity for it, and only the players it's shown to see it.
 
-Fake blocks, fake entities, holograms, boss bars, sidebars, teams and tab entries work. The other kinds aren't built yet, and `virtual_create` returns `unsupported` for them. The [kinds](#kinds) table says which is which. Check `has_feature(FEATURE_VIRTUAL)` before relying on any of it.
+Fake blocks, fake entities, holograms, boss bars, sidebars, teams, tab entries, dialogs, cameras and per-player borders work. The other kinds aren't built yet, and `virtual_create` returns `unsupported` for them. The [kinds](#kinds) table says which is which. Check `has_feature(FEATURE_VIRTUAL)` before relying on any of it.
 
 ## Calls
 
@@ -41,9 +41,19 @@ A call's changes take effect when it returns, and the players are sent them at t
 | `VIRTUAL_KIND_BOSS_BAR` | A boss bar. | Yes |
 | `VIRTUAL_KIND_SCOREBOARD` | A sidebar or team. | Yes |
 | `VIRTUAL_KIND_TAB_LIST` | One tab list entry. | Yes |
-| `VIRTUAL_KIND_DIALOG` | A dialog screen. | No |
-| `VIRTUAL_KIND_CAMERA` | A camera position the player sees from. | No |
-| `VIRTUAL_KIND_WORLD_BORDER` | A world border only that player sees. | No |
+| `VIRTUAL_KIND_DIALOG` | A dialog screen. | Yes |
+| `VIRTUAL_KIND_CAMERA` | A camera position the player sees from. | Yes |
+| `VIRTUAL_KIND_WORLD_BORDER` | A world border only that player sees. | Yes |
+
+## Dialogs {#dialogs}
+
+Build a dialog with `calcite.kit.Dialog.notice`, `Dialog.confirmation`, or a `Dialog` with up to eight buttons and eight text fields. Pass `dialog.spec()` to `virtual_create(VIRTUAL_KIND_DIALOG, ...)` and call `virtual_show` for one player. Use `virtual_hide` before showing the same object to a different player. Updating a dialog replaces its whole spec.
+
+Add a handler `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` and include its part in `@plugin`. The answer gives the object, the player, a zero-based button index, and untrusted field values. A newer dialog replaces the previous one; each showing accepts at most one answer. Reload invalidates the old showing, and dialogs do not survive hot restart.
+
+## Camera and border {#camera-and-border}
+
+The camera takes `world`, `pos` (three doubles) and optional `rotation` (yaw and pitch, two floats). It works in the viewer's world, in range and in a chunk already sent to the viewer. The border takes optional `center` (two doubles), `size` (double), `warning_blocks` and `warning_time` (nonnegative integers, time in seconds). Omitted fields use vanilla defaults. The highest handle wins; hiding it restores the next view or the game's own. The real border does not change.
 
 ## Virtual HUD
 

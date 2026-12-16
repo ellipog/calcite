@@ -3,6 +3,7 @@ import type { StoreDict } from './store-en';
 export const STORE_ES: StoreDict = {
 	meta: { title: 'Tienda de plugins', description: 'Plugins y ports de mods para servidores Calcite.' },
 	tabs: { plugins: 'Plugins', ports: 'Ports de mods', label: 'Secciones del directorio' },
+	creators: { title: 'Creadores', project: '1 proyecto', projects: '{n} proyectos', downloads: 'Descargas', website: 'Sitio web', discord: 'Discord', x: 'X', unnamed: 'Creador' },
 	search: { label: 'Buscar', plugins: 'Buscar plugins', ports: 'Buscar ports de mods', one: '{n} resultado', many: '{n} resultados' },
 	featured: {
 		plugins: 'Plugins destacados',
@@ -333,11 +334,11 @@ export const STORE_ES: StoreDict = {
 		description: 'Descripción',
 		createDraft: 'Crear borrador',
 		saveDraft: 'Guardar borrador',
-		draftSaved: 'Borrador guardado en este navegador',
+		draftSaved: 'Borrador guardado',
 		downloadFile: 'Descargar {file}',
 		profileFields: { name: 'Nombre visible', bio: 'Biografía', website: 'Sitio web', discord: 'Discord', x: 'X' },
 		saveProfile: 'Guardar perfil',
-		profileSaved: 'Perfil guardado en este navegador',
+		profileSaved: 'Perfil guardado',
 		analytics: {
 			project: 'Proyecto',
 			allProjects: 'Todos los proyectos',
