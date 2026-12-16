@@ -15,17 +15,16 @@ import { useStudio } from './shell';
 
 const noChange = () => () => {};
 
-function KeyRow({ k, reload }: { k: CreatorKey; reload: () => Promise<void> }) {
+export function KeyRow({ k, reload }: { k: CreatorKey; reload: () => Promise<void> }) {
 	const { d, intl } = useStore();
 	const p = d.studio.publishingTab;
 	const { token, run } = useStudio();
 	const [confirming, setConfirming] = useState(false);
 	return (
 		<li>
-			<code>{k.id}</code>
-			<small>
+			<span>
 				{p.created} {utc(intl, k.created)}
-			</small>
+			</span>
 			<div className="row-actions">
 				{confirming ? (
 					<>

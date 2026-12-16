@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { Publishing } from '@/components/store/studio/publishing';
+import { KeyRow, Publishing } from '@/components/store/studio/publishing';
+import { ReleaseRow } from '@/components/store/studio/project';
 import { StudioContext } from '@/components/store/studio/shell';
 import { STORE_EN, type StoreDict } from '@/lib/i18n/store-en';
 import { STORE_ES } from '@/lib/i18n/store-es';
@@ -386,4 +387,30 @@ test('the publishing page lists the stdio agent, the tools and no placeholder to
 	assert.ok(html.includes('<small> stdio only</small>'), html);
 	assert.ok(!html.includes('list_uploads') && !html.includes('Not yet'), html);
 	assert.ok(/<button type="button" class="action" disabled="">New key<\/button>/.test(html), html);
+});
+
+test('a creator key shows when it was made, and an upload a short hash', () => {
+	const studio = {
+		token: 'tok',
+		account: { provider: 'github' as const, account_id: '1' },
+		uploads: [],
+		projects: [],
+		drafts: [],
+		saveDraft: async (x: Draft) => x,
+		removeDraft: async () => {},
+		profile: emptyProfile(),
+		saveProfile: async () => {},
+		reload: async () => {},
+		version: 0,
+		run: async () => true,
+		fail: () => {},
+		busy: false,
+	};
+	const key = renderToStaticMarkup(createElement(StudioContext.Provider, { value: studio }, createElement(KeyRow, { k: { id: 'k'.repeat(43), created: 60 }, reload: async () => {} })));
+	assert.ok(!key.includes('k'.repeat(43)), key);
+	assert.ok(key.includes('Jan 1, 1970, 00:01 UTC'), key);
+	const row = renderToStaticMarkup(createElement(ReleaseRow, { u: upload({ sha256: 'c'.repeat(64) }), id: true }));
+	assert.ok(row.includes(`<summary><code>${'c'.repeat(12)}</code></summary>`), row);
+	assert.ok(!row.includes(`<code>${'c'.repeat(64)}</code>`), row);
+	assert.ok(row.includes('v1.0.0'), row);
 });
