@@ -69,7 +69,7 @@ import calcite.abi
 import calcite.{Abilities, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, EVENT_PLAYER_JOIN, EVENT_TICK_START, GlobalCtx, Location, NetCtx, Player, PRIORITY_EARLY, PRIORITY_LATE, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_PLAY, RegionCtx, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import calcite.kit.{recall, remember, to_bytes}
 import calcite.{FEATURE_DYNAMIC_WORLDS, PROVIDER_CHUNK_STORAGE, PROVIDER_MODE_REPLACE, STATUS_CONFLICT, STATUS_UNSUPPORTED}
-import calcite.{LOG_LEVEL_INFO, STATUS_PENDING, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_READY}
+import calcite.{LOG_LEVEL_INFO, STATUS_PENDING, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_READY}
 import calcite.{CALL_KIND_PROVIDER, STATUS_WRONG_SCOPE}
 import std.bytes.{put_u32_le, put_u64_le, u32_le, u64_le}
 import std.nbt.{Tag}
@@ -386,6 +386,11 @@ fn dynamic_world(ctx: u64, restarting: bool, storage: str) -> i32 {
         var state = 0u32
         if abi.world_open_state(ctx, handle, mut state) != 0 { return -111 }
         if state == WORLD_OPEN_STATE_PENDING { return 0 }
+        if restarting and state == WORLD_OPEN_STATE_FAILED {
+            if abi.log(ctx, LOG_LEVEL_INFO, "provider world refused") != 0 { return -118 }
+            remember(ctx, String("provider-phase"), 5u64)!
+            return 0
+        }
         if state != WORLD_OPEN_STATE_READY { return -112 }
         if restarting or phase == 4 {
             if abi.log(ctx, LOG_LEVEL_INFO, "provider world reopened") != 0 { return -116 }
@@ -1052,7 +1057,7 @@ fn shared_provider_gate(dir: String, host: mut PluginHost, fail_sync: bool) {
     check(entities.close() == none and stores.drain_rest().is_empty(), "shared journal store did not close")
 }
 
-fn dynamic_startup(dir: String) {
+fn dynamic_startup(dir: String, wasm: bool) {
     let binary = variable("CALCITE_BOOT_SERVER") else return
     let vanilla = absolute(variable("CALCITE_BOOT_VANILLA")!)!
     let startup = join(dir.copy(), "production-dynamic")
@@ -1068,10 +1073,20 @@ fn dynamic_startup(dir: String) {
     let pin = "{world}/storage/pin.txt"
     let handle = "{world}/storage/testmod/handle"
     let server = absolute(binary)!
-    run_dynamic_startup(server, startup, "DynamicStorage", "provider world reopened")
+    _ = run_dynamic_startup(server, startup, "DynamicStorage", "provider world reopened")
     let pinned = read(pin)!
     let opened = read(handle)!
     check(not pinned.is_empty() and opened.len() == 8, "dynamic world did not open its pinned provider")
+    let ext = if wasm { "wasm" } else { native_ext() }
+    let plugin = "{startup}/plugins/testmod.{ext}"
+    let original = "{startup}/original.{ext}"
+    rename(plugin.copy(), original.copy())!
+    copy(join(dir, "plugins/.format-mismatch/testmod.{ext}"), plugin.copy())!
+    let before = startup_tree(world)
+    let refused = run_dynamic_startup(server, startup, "DynamicReopen", "provider world refused")
+    check(refused.contains("testmod does not offer pinned format 7 for testmod:store"), "dynamic reopen did not report the pinned format mismatch: {refused}")
+    check(startup_tree(world) == before, "dynamic format refusal changed the pinned world")
+    copy(original, plugin)!
     let identity = pin_read(world)!!.world.to_string()
     let rescue = "{startup}/rescue/world"
     var lines = List<Entry>()
@@ -1090,7 +1105,7 @@ fn dynamic_startup(dir: String) {
     journal.add_shared(1, [(player_key.copy(), 1u64, player_bytes.copy())], [record], mut lines, mut orders)
     check(journal.active() and orders.len() == 1, "dynamic restart fixture did not sync its shared frame")
     journal.close()
-    run_dynamic_startup(server, startup, "DynamicReopen", "provider world reopened")
+    _ = run_dynamic_startup(server, startup, "DynamicReopen", "provider world reopened")
     check(read(pin)! == pinned and read(handle)! != opened, "restart did not reopen the same pin with a fresh provider handle")
     var expected = List<u8>()
     expected.extend(next)
@@ -1114,7 +1129,7 @@ fn dynamic_sections_startup(dir: String) {
     let pin = "{world}/storage/pin.txt"
     let store = "{world}/storage/testmod"
     let server = absolute(binary)!
-    run_dynamic_startup(server, startup, "DynamicSections", "provider world reopened")
+    _ = run_dynamic_startup(server, startup, "DynamicSections", "provider world reopened")
     let pinned = read(pin)!
     let opened = read("{store}/handle")!
     let identity = pin_read(world)!!.world.to_string()
@@ -1134,7 +1149,7 @@ fn dynamic_sections_startup(dir: String) {
     journal.add_shared(2, [], [shared_section_record(key, 2, identity, delta)!], mut lines, mut orders)
     check(journal.active() and orders.len() == 2, "dynamic section fixture did not sync both frames")
     journal.close()
-    run_dynamic_startup(server, startup, "DynamicSectionReopen", "provider world reopened")
+    _ = run_dynamic_startup(server, startup, "DynamicSectionReopen", "provider world reopened")
     check(read(pin)! == pinned and read("{store}/handle")! != opened, "dynamic section restart did not reopen the original pin")
     let saved = read("{store}/section")!
     let recovered = read_section_state(saved[20..].copy())!
@@ -1142,7 +1157,7 @@ fn dynamic_sections_startup(dir: String) {
     check(recovered == after, "dynamic section restart lost the shared delta")
 }
 
-fn run_dynamic_startup(binary: String, startup: String, mode: String, marker: String) {
+fn run_dynamic_startup(binary: String, startup: String, mode: String, marker: String) -> String {
     var data = LinkedMap<String, DataTag>()
     data.insert(String("CalcitePluginData"), DataTag.Int(PLUGIN_DATA_FORMAT))
     data.insert(String("plugin"), DataTag.String(String("testmod")))
@@ -1168,6 +1183,7 @@ fn run_dynamic_startup(binary: String, startup: String, mode: String, marker: St
     if child.wait_timeout(30000) == none { child.kill() }
     let result = child.wait()
     check(reopened and result.status.success(), "dynamic provider lifecycle:\n{logs.join(String("\n"))}\n{result.text()}")
+    return "{logs.join(String("\n"))}\n{result.text()}"
 }
 
 fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, wasm: bool) {
@@ -1187,7 +1203,7 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, wasm: 
     check(read(pin_file)! == pin_bytes, "dynamic storage refusal changed the pin")
     shared_provider_gate(dir.copy(), mut host, true)
     shared_provider_gate(dir.copy(), mut host, false)
-    dynamic_startup(dir.copy())
+    dynamic_startup(dir.copy(), wasm)
     dynamic_sections_startup(dir.copy())
     let factory = host.storage_factory("testmod:store", 7, "{dir}/wire-store")!
     let world = WorldId.mint()
