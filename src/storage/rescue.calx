@@ -1504,7 +1504,8 @@ pub fn recover(rescue: String, world: String, level: String, stamp: String, afte
 /// region files, so an attempt begun through a provider's store isn't finished here (CAL-1939).
 pub fn recover_in(rescue: String, world: String, level: String, stamp: String, after_crash: String?, loc: Locale, lines: mut List<Entry>) -> Recovery {
     var anvil = AnvilRecovery {}
-    return recover_with(rescue, world, level, level.copy(), stamp, after_crash, loc, mut anvil, mut lines, false)
+    var preview: RecoveryPreview? = none
+    return recover_with(rescue, world, level, level.copy(), stamp, after_crash, loc, mut anvil, mut lines, false, mut preview)
 }
 
 /// Like `recover_in`, with each region folder's records in the store `stores` gives for it, as
@@ -1512,10 +1513,26 @@ pub fn recover_in(rescue: String, world: String, level: String, stamp: String, a
 /// provider's store given must name as its world; one that's the world's own region files isn't
 /// taken as a provider's (CAL-1939).
 pub fn recover_through<S: RecoveryStores>(rescue: String, world: String, level: String, world_id: String, stamp: String, after_crash: String?, loc: Locale, stores: mut S, lines: mut List<Entry>) -> Recovery {
-    return recover_with(rescue, world, level, world_id, stamp, after_crash, loc, mut stores, mut lines, true)
+    var preview: RecoveryPreview? = none
+    return recover_with(rescue, world, level, world_id, stamp, after_crash, loc, mut stores, mut lines, true, mut preview)
 }
 
-fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String, world_id: String, stamp: String, after_crash: String?, loc: Locale, stores: mut S, lines: mut List<Entry>, allow_poi: bool) -> Recovery {
+pub struct RecoveryPreview {
+    pub level: List<u8>? = none
+    pub plugin_data: Map<String, List<u8>> = Map<String, List<u8>>()
+}
+
+pub fn preview_pinned_recovery(rescue: String, world: String, level: String, world_id: String, loc: Locale, lines: mut List<Entry>) -> RecoveryPreview ! String {
+    var preview = some(RecoveryPreview {})
+    var stores = AnvilRecovery {}
+    match recover_with(rescue, world, level, world_id, String(), none, loc, mut stores, mut lines, true, mut preview) {
+        Recovery.Nothing => return preview!,
+        Recovery.Retry(why) => fail why.copy(),
+        _ => fail "the pinned journal could not be previewed",
+    }
+}
+
+fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String, world_id: String, stamp: String, after_crash: String?, loc: Locale, stores: mut S, lines: mut List<Entry>, allow_poi: bool, preview: mut RecoveryPreview?) -> Recovery {
     // A start before this one began applying the journal through the stores and didn't finish:
     // the world is part way to it, so whatever's wrong with it now, nothing's set aside or
     // removed, and the server doesn't start till it's applied (D2306). One cut off before its
@@ -1535,7 +1552,7 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
             err(e) => return cant_read(rescue, e, loc, mut lines),
         }
     }
-    clear_cut_attempts(rescue.copy(), names)
+    if preview == none { clear_cut_attempts(rescue.copy(), names) }
     var begun: Attempt? = none
     match find_attempt_in(rescue.copy(), level.copy(), names) {
         ok(some(a)) => {
@@ -1557,12 +1574,14 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
                         }
                         // Moved aside first, its folder synced, so a crash as it's removed leaves
                         // only what the next start clears.
-                        let aside = "{folder}{PART}"
-                        if let err(e) = rename_synced(folder.copy(), aside.copy()) {
-                            return unfinished(rescue, "{folder} can't be moved to {aside}: {e}", loc, mut lines)
-                        }
-                        if let err(e) = remove_dir_all(aside.copy()) {
-                            return unfinished(rescue, "{aside} can't be removed: {e}", loc, mut lines)
+                        if preview == none {
+                            let aside = "{folder}{PART}"
+                            if let err(e) = rename_synced(folder.copy(), aside.copy()) {
+                                return unfinished(rescue, "{folder} can't be moved to {aside}: {e}", loc, mut lines)
+                            }
+                            if let err(e) = remove_dir_all(aside.copy()) {
+                                return unfinished(rescue, "{aside} can't be removed: {e}", loc, mut lines)
+                            }
                         }
                     }
                 },
@@ -1747,6 +1766,7 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
         problem = some(String("its journal holds no batch"))
     }
     if problem == none and batches == 0 {
+        if preview != none { return Recovery.Nothing }
         // Nothing but headers, and what a crash cut off: nothing to replay.
         for (_, file) in files {
             stores.before_change()
@@ -1775,7 +1795,7 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
         }
     }
     if let p = problem {
-        if provider_journal {
+        if provider_journal or preview != none {
             return unfinished(rescue, p, loc, mut lines)
         }
         if half_applied {
@@ -1787,6 +1807,20 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
         }
         lines.push(Entry.error(log_rescue_refused(loc, join(rescue, aside), p.copy())))
         return Recovery.Refused(p)
+    }
+    if let p = mut preview {
+        var planned = List<PlannedFile>()
+        if let why = plan_files(world, latest, order, mut planned) {
+            return unfinished(rescue, why, loc, mut lines)
+        }
+        for file in planned {
+            match file.target {
+                Target.Level => p.level = some(file.payload.copy()),
+                Target.Plugin(_) => p.plugin_data.insert(file.key.copy(), file.payload.copy()),
+                _ => {},
+            }
+        }
+        return Recovery.Nothing
     }
     // Each region folder's store, asked for before anything changes. Where any is a store's of
     // its own, or a recovery before this one didn't finish, the journal is applied through the
