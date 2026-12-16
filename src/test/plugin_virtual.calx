@@ -15,6 +15,10 @@
 module test.plugin_virtual
 
 import java.uuid.{Uuid}
+import nbt.snbt.{parse as parse_snbt}
+import nbt.tag.{Tag as WireTag}
+import protocol.common.{ClickPayload, ClientboundClearDialog, ClientboundShowDialog, ServerboundCustomClickAction}
+import resources.identifier.{Identifier}
 import plugin.abi_v1.{VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY}
 import plugin.carry.{Carried}
 import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
@@ -25,7 +29,7 @@ import plugin.wasm_sidecar.{locate}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.codec.{Codec}
 import protocol.play.{ClientboundAddEntity, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundEntityPositionSync, ClientboundLevelChunkWithLight, ClientboundRemoveEntities, ClientboundSectionBlocksUpdate, ClientboundSetEntityData, ClientboundSystemChat, ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPos}
-import protocol.play.{ClientboundInitializeBorder, ClientboundSetCamera, ServerboundInteract}
+import protocol.play.{ClientboundInitializeBorder, ClientboundLogin, ClientboundSetCamera, ServerboundInteract}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import protocol.state.{Bound, State}
 import protocol.wire.{DecodeError, Reader, Writer}
@@ -57,10 +61,11 @@ const MIN_Y: i32 = -64
 const STONE: u32 = 1
 
 const MIRAGE: str = #"
-import calcite.{AbiError, FEATURE_VIRTUAL, LOG_LEVEL_INFO, PROTOCOL_STATE_PLAY, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_DIALOG, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VirtualObject}
+import calcite.{AbiError, FEATURE_VIRTUAL, PROTOCOL_STATE_PLAY, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_DIALOG, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VirtualObject}
 import calcite.{REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT, VIRTUAL_KIND_CAMERA, VIRTUAL_KIND_WORLD_BORDER, Vec3, World}
-import calcite.attrs.{command, on, plugin}
-import calcite.kit.{Event, Source, Text, log, to_bytes}
+import calcite.{GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{command, on, on_dialog, plugin}
+import calcite.kit.{Dialog, DialogAnswer, Event, Source, Text, log, to_bytes}
 import std.nbt.{Tag}
 
 @plugin(id: "mirage")
@@ -82,6 +87,8 @@ pub struct Mirage {
     fx: Fx
     hud: Hud
     clicked: Clicked
+    prompt: Prompt
+    answered: Answered
 }
 
 @on("virtual_interact")
@@ -101,6 +108,31 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
         assert(hit == [Tag.Double(0.0), Tag.Double(1.0), Tag.Double(0.0)])
         try log(ctx, LOG_LEVEL_INFO, "click {u64.wrap(raw_object)} {name} use {hand} {secondary}")
     }
+}
+
+@command("vdialog")
+pub fn prompt(ctx: RegionCtx, src: Source) -> Text {
+    return match prompt_dialog(ctx, src) {
+        ok(o) => Text.plain("made {o.raw}."),
+        err(e) => Text.plain("error {e.code}"),
+    }
+}
+
+fn prompt_dialog(ctx: RegionCtx, src: Source) -> VirtualObject ! AbiError {
+    let p = src.player() else fail AbiError { code: -1 }
+    var d = Dialog { title: "Calcite prompt", message: "Enter a name", buttons: ["Save", "Cancel"] }
+    d.fields.insert("name", "Name")
+    let created = try ctx.virtual_create(VIRTUAL_KIND_DIALOG, d.spec())
+    try ctx.virtual_show(created, p)
+    return created
+}
+
+@on_dialog
+pub fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError {
+    let name = answer.fields.find("name") else fail AbiError { code: -1 }
+    if answer.player.raw == 0 { fail AbiError { code: -1 } }
+    try ctx.virtual_destroy(answer.object)
+    try ctx.log(LOG_LEVEL_INFO, "dialog-answer {answer.object.raw} {answer.button} {name}")
 }
 
 fn hud_for(ctx: RegionCtx, src: Source, kind: String, label: String) -> String ! AbiError {
@@ -336,8 +368,8 @@ fn code(ctx: RegionCtx, kind: u32, spec: List<u8>) -> i32 {
 fn probed(ctx: RegionCtx, src: Source) -> String ! AbiError {
     let p = src.player() else fail AbiError { code: -1 }
     if not (try ctx.has_feature(FEATURE_VIRTUAL)) { return String("no feature") }
-    let unbuilt = code(ctx, VIRTUAL_KIND_DIALOG, row(0, 0, 0, 1, 1))
-    if unbuilt != STATUS_UNSUPPORTED { return "unbuilt {unbuilt}" }
+    let invalid = code(ctx, 4294967295u32, row(0, 0, 0, 1, 1))
+    if invalid != STATUS_BAD_ARGUMENT { return "invalid kind {invalid}" }
     let garbled = code(ctx, VIRTUAL_KIND_FAKE_BLOCK, [1, 2, 3])
     if garbled != STATUS_BAD_LAYOUT { return "garbled {garbled}" }
     let player_type = code(ctx, VIRTUAL_KIND_FAKE_ENTITY, entity_at(String("player"), 0, 0, 0))
@@ -975,6 +1007,137 @@ fn virtual_view(rig: mut Rig, steve: usize, alex: usize) {
     println("camera, border and effects isolation ok")
 }
 
+fn quit_virtual_view(rig: mut Rig, steve: usize, alex: usize) {
+    rig.console(String("worldborder set 120"))
+    rig.tick_n(3)
+    rig.settle()
+    let border_before = answer(mut rig, String("worldborder get"))
+    check(border_before.contains("120"), "the world border did not start at 120: {border_before}")
+
+    let (a, b) = (mark(rig, steve), mark(rig, alex))
+    let camera = made(mut rig, steve, String("mirage:vview camera"))
+    let border = made(mut rig, steve, String("mirage:vview border"))
+    let shown = names_of(ids_since(rig, steve, a))
+    check(shown.contains("set_camera") and shown.contains("initialize_border"), "Steve's overlays weren't active before quit")
+    let anchors = fake_only(spawns(rig, steve, a))
+    check(anchors.len() == 1, "Steve didn't see exactly one camera anchor")
+
+    _ = leave_heard(mut rig, alex, steve)
+    check(rig.server.players_online() == 1, "Steve's connection survived quit")
+    let rejoined = joined(mut rig, "Steve")
+    var player_id: i32? = none
+    var sizes = List<f64>()
+    for (id, body) in rig.clients[rejoined].play_bytes.copy()! {
+        var r = Reader.new(body.copy())
+        if id == ClientboundLogin.id(State.Play) { player_id = some(ClientboundLogin.read(mut r)!.player_id) }
+        if id == ClientboundInitializeBorder.id(State.Play) { sizes.push(ClientboundInitializeBorder.read(mut r)!.new_size) }
+        if id == ClientboundSetCamera.id(State.Play) {
+            check(some(ClientboundSetCamera.read(mut r)!.camera_id) == player_id, "Steve rejoined with a nondefault camera")
+        }
+    }
+    check(player_id != none and sizes == [120.0], "Steve didn't rejoin with the real border: {sizes}")
+    check(fake_only(spawns(rig, rejoined, 0)).is_empty(), "Steve rejoined with the old camera anchor")
+    check(answer(mut rig, String("worldborder get")) == border_before, "quitting with an overlay changed the world border")
+
+    let after = mark(rig, rejoined)
+    done(mut rig, rejoined, "mirage:vshow {camera}")
+    done(mut rig, rejoined, "mirage:vshow {border}")
+    let reshown = names_of(ids_since(rig, rejoined, after))
+    check(reshown.contains("set_camera") and reshown.contains("initialize_border"), "quit didn't clear Steve's old viewer entries")
+    let other = names_of(ids_since(rig, alex, b))
+    check(not other.contains("set_camera") and not other.contains("initialize_border") and told(rig, alex, b, [anchors[0].id]).is_empty(), "Steve's virtual view leaked to Alex")
+    println("camera and border quit cleanup ok")
+}
+
+fn dialog_action(rig: Rig, player: usize, since: usize) -> Identifier {
+    let packets = rig.clients[player].play_bytes.copy()!
+    for i in since..packets.len() {
+        let (id, body) = packets[i]
+        if id != ClientboundShowDialog.id(State.Play) { continue }
+        var r = Reader.new(body.copy())
+        let shown = ClientboundShowDialog.read(mut r)!
+        let WireTag.Compound(dialog) = shown.dialog.inline else panic("expected inline dialog")
+        let WireTag.Str(kind) = dialog.find("type") else panic("no dialog type")
+        let WireTag.Str(title) = dialog.find("title") else panic("no dialog title")
+        check(kind == "minecraft:multi_action" and title == "Calcite prompt", "wrong dialog type or title")
+        let WireTag.List(buttons) = dialog.find("actions") else panic("no buttons")
+        check(buttons.len() == 2, "wrong button count")
+        let WireTag.Compound(button) = buttons[0] else panic("bad button")
+        let WireTag.Compound(action) = button.find("action") else panic("no action")
+        let WireTag.Str(action_kind) = action.find("type") else panic("no action type")
+        check(action_kind == "minecraft:dynamic/custom", "not a form action")
+        let WireTag.Str(key) = action.find("id") else panic("no action ID")
+        if let path = variable("CALCITE_VIRTUAL_DIALOG_CAPTURE") {
+            var wire = Writer.new()
+            wire.varint(id)
+            wire.raw(body.copy())
+            let bytes = wire.into_bytes()
+            var out = Writer.new()
+            out.u8(4)
+            out.i32(i32.wrap(bytes.len()))
+            out.raw(bytes)
+            write(path, out.into_bytes())!
+        }
+        return Identifier.parse(key.copy())!
+    }
+    panic("target did not receive a dialog")
+}
+
+fn click_dialog(rig: mut Rig, player: usize, action: Identifier) {
+    let payload = parse_snbt("\{name:\"Ada\"\}")!
+    rig.send(player, packet(ServerboundCustomClickAction { action: action.copy(), payload: ClickPayload { tag: some(payload) } }, State.Play))
+    rig.tick_n(3)
+    rig.settle()
+}
+
+fn dialog_views(rig: mut Rig, steve: usize, alex: usize) {
+    let (a, b) = (mark(rig, steve), mark(rig, alex))
+    let handle = made(mut rig, steve, "mirage:vdialog")
+    let action = dialog_action(rig, steve, a)
+    check(not ids_since(rig, alex, b).contains(ClientboundShowDialog.id(State.Play)), "dialog leaked to other player")
+    click_dialog(mut rig, alex, action)
+    click_dialog(mut rig, steve, action)
+    click_dialog(mut rig, steve, action)
+    check(dialog_logs(mut rig) == ["dialog-answer {handle} 0 Ada"], "the plugin must get exactly one answer from the viewer")
+
+    let before = mark(rig, steve)
+    _ = made(mut rig, steve, "mirage:vdialog")
+    let stale = dialog_action(rig, steve, before)
+    let reload = mark(rig, steve)
+    waited_reload(mut rig)
+    check(ids_since(rig, steve, reload).contains(ClientboundClearDialog.id(State.Play)), "reload did not clear the dialog")
+    let new_mark = mark(rig, steve)
+    let fresh = made(mut rig, steve, "mirage:vdialog")
+    let new_action = dialog_action(rig, steve, new_mark)
+    click_dialog(mut rig, steve, stale)
+    click_dialog(mut rig, steve, new_action)
+    check(dialog_logs(mut rig) == ["dialog-answer {fresh} 0 Ada"], "reload accepted a stale reply or lost the fresh reply")
+    println("virtual dialog open, reply and reload ok")
+}
+
+fn dialogs(dir: String, runtime: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    var rig = started(dir, "dialogs-{runtime}-{workers}", runtime == "wasm")
+    check(rig.server.driver.value!.host.plugins[0].runtime == runtime, "mirage isn't on {runtime}")
+    let steve = joined(mut rig, "Steve")
+    let alex = joined(mut rig, "Alex")
+    dialog_views(mut rig, steve, alex)
+    stopped(mut rig)
+}
+
+fn dialog_logs(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    if let d = mut rig.server.driver.value {
+        for notice in d.host.take_notices() {
+            if let Notice.Log(owner, _, line) = notice {
+                if owner == ID and line.starts_with("dialog-answer ") { out.push(line.copy()) }
+            }
+        }
+    }
+    return out
+}
+
 fn exercise(dir: String, runtime: String) {
     let wasm = runtime == "wasm"
     if wasm and not wasmtime() {
@@ -1087,6 +1250,7 @@ fn hud_views(dir: String, runtime: String) {
         }
         write(capture, out.into_bytes())!
     }
+    quit_virtual_view(mut rig, rejoined, alex)
     stopped(mut rig)
 }
 
@@ -1224,7 +1388,13 @@ pub fn main() {
                 if step == "freeze" { froze(dir, runtime) } else { resumed(dir, runtime, step == "reconfigured") }
             },
             none => {
-                if variable("CALCITE_VIRTUAL_HUD") != none { hud_views(dir, runtime) } else { exercise(dir, runtime) }
+                if variable("CALCITE_VIRTUAL_DIALOG") != none {
+                    dialogs(dir, runtime)
+                } else if variable("CALCITE_VIRTUAL_HUD") != none {
+                    hud_views(dir, runtime)
+                } else {
+                    exercise(dir, runtime)
+                }
             },
         }
         return
@@ -1261,6 +1431,9 @@ pub fn main() {
                 check(replay.status.success(), "{runtime} click {step} on {workers} workers: {replay.text()}{replay.error_text()}")
                 print(replay.text())
             }
+            let dialog = Command.new(current_exe()).arg("plugin_virtual").env("CALCITE_VIRTUAL_DIR", dir.copy()).env("CALCITE_VIRTUAL_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").env("CALCITE_VIRTUAL_DIALOG", "1").output()!
+            check(dialog.status.success(), "{runtime} dialog on {workers} workers: {dialog.text()}{dialog.error_text()}")
+            println("{runtime} dialog on {workers} workers ok")
             let hud = Command.new(current_exe()).arg("plugin_virtual").env("CALCITE_VIRTUAL_DIR", dir.copy()).env("CALCITE_VIRTUAL_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").env("CALCITE_VIRTUAL_HUD", "1").output()!
             check(hud.status.success(), "{runtime} HUD on {workers} workers: {hud.text()}{hud.error_text()}")
             println("{runtime} HUD on {workers} workers ok")

@@ -7,7 +7,7 @@ description: Objetos que existem só em pacotes, como hologramas, barras de chef
 
 Um objeto virtual existe só nos pacotes enviados a alguns jogadores: blocos mostrados no lugar dos reais, entidades, texto flutuante, barras de chefe e assim por diante. O servidor não mantém nenhum bloco ou entidade para ele, e só os jogadores a quem ele é mostrado o veem.
 
-Blocos e entidades falsos, hologramas, barras de chefe, barras laterais, equipes, entradas da lista, câmeras e bordas por jogador funcionam. Os outros tipos ainda não foram feitos, e `virtual_create` retorna `unsupported` para eles. A tabela de [tipos](#kinds) diz qual é qual. Verifique `has_feature(FEATURE_VIRTUAL)` antes de contar com qualquer um deles.
+Blocos e entidades falsos, hologramas, barras de chefe, barras laterais, equipes, entradas da lista, diálogos, câmeras e bordas por jogador funcionam. Os outros tipos ainda não foram feitos, e `virtual_create` retorna `unsupported` para eles. A tabela de [tipos](#kinds) diz qual é qual. Verifique `has_feature(FEATURE_VIRTUAL)` antes de contar com qualquer um deles.
 
 ## Chamadas {#calls}
 
@@ -41,9 +41,15 @@ As mudanças de uma chamada valem quando ela retorna, e são enviadas aos jogado
 | `VIRTUAL_KIND_BOSS_BAR` | Uma barra de chefe. | Sim |
 | `VIRTUAL_KIND_SCOREBOARD` | Uma barra lateral ou equipe. | Sim |
 | `VIRTUAL_KIND_TAB_LIST` | Uma entrada na lista de jogadores. | Sim |
-| `VIRTUAL_KIND_DIALOG` | Uma tela de diálogo. | Não |
+| `VIRTUAL_KIND_DIALOG` | Uma tela de diálogo. | Sim |
 | `VIRTUAL_KIND_CAMERA` | Uma posição de câmera de onde o jogador vê. | Sim |
 | `VIRTUAL_KIND_WORLD_BORDER` | Uma borda do mundo que só aquele jogador vê. | Sim |
+
+## Diálogos {#dialogs}
+
+Crie um diálogo com `calcite.kit.Dialog.notice`, `Dialog.confirmation` ou um `Dialog` com até oito botões e oito campos de texto. Passe `dialog.spec()` para `virtual_create(VIRTUAL_KIND_DIALOG, ...)` e chame `virtual_show` para um jogador. Use `virtual_hide` antes de mostrar o mesmo objeto a outro jogador. Uma atualização substitui a especificação inteira.
+
+Adicione `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` e inclua sua parte em `@plugin`. A resposta traz o objeto, o jogador, o índice do botão a partir de zero e valores de campos não confiáveis. Um diálogo novo substitui o anterior, e cada exibição aceita no máximo uma resposta. O recarregamento invalida a exibição anterior e os diálogos não sobrevivem à reinicialização a quente.
 
 ## Câmera e borda {#camera-and-border}
 
