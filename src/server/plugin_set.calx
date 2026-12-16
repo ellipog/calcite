@@ -34,7 +34,8 @@ import server.i18n.{
     plugin_set_wrong_version, plugin_set_write_failed,
 }
 import std.bytes.{hex}
-import std.fs.{FsError, Kind, create_new, is_dir, is_file, kind, list, make_dir, make_dir_all, make_link, read, read_link, read_text, remove_dir_all, remove_file, rename_synced, write_parts}
+import std.env.{os}
+import std.fs.{FsError, Kind, create_new, is_dir, is_file, kind, list, make_dir, make_dir_all, make_link, read, read_link, read_text, remove_dir_all, remove_file, rename, rename_synced, write_parts}
 import std.hash.{sha256}
 import std.path
 import std.thread.{sleep}
@@ -521,12 +522,17 @@ pub fn check_snapshot(dir: String) ! SetProblem {
     _ = try checked_record(dir)
 }
 
-fn write_small(p: String, text: String, run: mut Run, step: str) ! SetProblem {
+fn stage_small(p: String, text: String, run: mut Run, step: str) -> String ! SetProblem {
     try run.hit(step)
     let tmp = "{p}.tmp"
     if let err(e) = write_parts(tmp.copy(), [(0u64, text.to_bytes())], true) {
         fail SetProblem.Write(tmp.copy(), fs_words(e))
     }
+    return tmp
+}
+
+fn write_small(p: String, text: String, run: mut Run, step: str) ! SetProblem {
+    let tmp = try stage_small(p.copy(), text, mut run, step)
     if let err(e) = rename_synced(tmp.copy(), p.copy()) {
         if let err(_) = remove_file(tmp.copy()) {}
         fail SetProblem.Move(tmp.copy(), p.copy(), fs_words(e))
@@ -1149,7 +1155,15 @@ fn install_checked(paths: PluginPaths, backups: String, releases: own List<Relea
     let point = path.join(backups.copy(), String(ROLLBACK_POINT))
     let point_before = read_small(point.copy())
     let prefix = if plugins_only { PLUGINS_ONLY } else { "" }
-    if let err(e) = write_small(point.copy(), "{prefix}{snap.dir}\n", mut run, "point") {
+    let tmp = match stage_small(point.copy(), "{prefix}{snap.dir}\n", mut run, "point") {
+        ok(p) => p,
+        err(e) => fail InstallProblem.Set(e),
+    }
+    var point_swapped = false
+    if let err(e) = move_install_file(tmp.copy(), point.copy(), mut point_swapped, mut run, "point-sync") {
+        if point_swapped {
+            put_point_back(point, point_before)
+        } else if let err(_) = remove_file(tmp) {}
         fail InstallProblem.Set(e)
     }
     match put_all(paths.copy(), releases, mut places, mut run) {
@@ -1182,6 +1196,27 @@ fn part_of(paths: PluginPaths, id: String) -> String {
     return path.join(paths.plugins.copy(), ".calcite-install-{id}.part")
 }
 
+fn move_install_file(from: own String, to: own String, swapped: mut bool, run: mut Run, sync_step: str) ! SetProblem {
+    if os() == "windows" {
+        if let err(e) = rename_synced(from.copy(), to.copy()) {
+            fail SetProblem.Move(from, to, fs_words(e))
+        }
+        swapped = true
+        try run.hit(sync_step)
+        return
+    }
+    if let err(e) = rename(from.copy(), to.copy()) {
+        fail SetProblem.Move(from, to, fs_words(e))
+    }
+    swapped = true
+    try run.hit(sync_step)
+    // The files are staged beside their destinations. On POSIX, renaming a path to itself is
+    // a no-op, so rename_synced only needs to sync the containing directory here.
+    if let err(e) = rename_synced(to.copy(), to.copy()) {
+        fail SetProblem.Move(from, to, fs_words(e))
+    }
+}
+
 fn put_all(paths: PluginPaths, releases: own List<Release>, places: mut List<Placed>, run: mut Run) ! SetProblem {
     var pending = releases
     pending.reverse()
@@ -1192,10 +1227,8 @@ fn put_all(paths: PluginPaths, releases: own List<Release>, places: mut List<Pla
         try run.hit("write")
         try write_verified(part.copy(), r.bytes, mut run)
         try run.hit("swap")
-        if let err(e) = rename_synced(part.copy(), places[i].to.copy()) {
-            fail SetProblem.Move(part.copy(), places[i].to.copy(), fs_words(e))
-        }
-        places[i].swapped = true
+        let to = places[i].to.copy()
+        try move_install_file(part, to, mut places[i].swapped, mut run, "swap-sync")
         if let old = places[i].old.copy() {
             if old != places[i].to {
                 try run.hit("remove-old")
