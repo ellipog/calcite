@@ -2546,7 +2546,6 @@ struct ActiveLocated {
 }
 
 struct MobTurn {
-    owner: usize
     at: usize = 0
     list: Box<Entities> = Box(Entities())
     blocks: Box<Level>
@@ -2568,6 +2567,7 @@ impl MobTurn {
 struct MobViews {
     owners: List<MobTurn?> = List<MobTurn?>()
     terrain: Shared<MobTerrain>? = none
+    wave: List<MobTurn>? = none
 }
 
 // A search found ahead of the turn of the mob `id`, what it asks for, then what it found
@@ -12401,6 +12401,13 @@ impl Network {
         return self.regions.actors.len() - 1
     }
 
+    pub fn live_actor_turns(self) -> u64 {
+        if let actors = self.live_actors {
+            return actors.turn_count()
+        }
+        return 0
+    }
+
     fn tick_with_live_actors(mut self, now: u64) -> bool {
         let start = unsafe { Instant.now() }
         if not self.packet_phase(now) {
@@ -12409,9 +12416,6 @@ impl Network {
         let packets = unsafe { Instant.now() }
         self.global_phase(now)
         let global = unsafe { Instant.now() }
-        if let actors = mut self.live_actors {
-            actors.observe(self.regions.layout)
-        }
         self.world_phase(now)
         let world = unsafe { Instant.now() }
         self.barrier()
@@ -37548,6 +37552,9 @@ impl Network {
         // Never run past a callback on the same queue. Commands, riders and
         // pre-tick hooks run alone; re-read the heads after each such turn.
         var views = MobViews()
+        if let actors = self.live_actors {
+            actors.require_owners(self.entities[d]!.regions!.value.ids)
+        }
         loop {
             var ready = List<usize>()
             var coordinator: usize? = none
@@ -37614,16 +37621,18 @@ impl Network {
         var base = self.levels[d].lend_random()
         var es = self.take_entities(d)
         var regions = es.regions.take() else panic("missing entity owners")
-        var turns = List<MobTurn>()
+        var turns = views.wave.take() ?? List<MobTurn>()
+        var global: MobTurn? = none
+        let global_first = self.live_actors != none and ready[0] == 0
         for k in ready {
             while views.owners.len() <= k {
                 views.owners.push(none)
             }
-            if views.owners[k] == none {
+            let cached = views.owners[k].take()
+            if cached == none {
                 regions.value.mob_views += 1
-                views.owners[k] = some(MobTurn { owner: k, blocks: Box(Level.new(0, 0)) })
             }
-            var turn = views.owners[k].take()!
+            var turn = cached ?? MobTurn { blocks: Box(Level.new(0, 0)) }
             turn.players = regions.value.followers(k, now)
             self.levels[d].mob_view(mut turn.blocks, terrain)
             es.list.begin_owner(k)
@@ -37643,25 +37652,32 @@ impl Network {
             if self.profiler.active {
                 turn.elapsed = self.profiler.clock_ns() - start
             }
-            turns.push(turn)
+            if global_first and k == 0 {
+                global = some(turn)
+            } else {
+                turns.push(turn)
+            }
         }
         views.terrain = some(terrain)
-        if turns.len() <= 1 {
-            for turn in mut turns {
-                turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
-            }
-        } else {
-            parallel for turn in mut turns {
-                turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
-            }
+        if let actors = mut self.live_actors {
+            actors.count_turns(turns.len())
+        }
+        if let turn = mut global {
+            turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
+        }
+        parallel for turn in mut turns {
+            turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
         }
         // Publish all completed stages before any callback can visit a row.
         // The next wave starts only after their effects and resumes have run.
-        regions.value.mob_width = regions.value.mob_width.max(turns.len())
+        regions.value.mob_width = regions.value.mob_width.max(ready.len())
         turns.reverse()
-        while let done = turns.pop() {
-            var turn = done
-            let k = turn.owner
+        for k in ready {
+            var turn = if global_first and k == 0 {
+                global.take()!
+            } else {
+                turns.pop()!
+            }
             self.levels[d].accept_mob_reads(turn.blocks.value)
             self.levels[d].accept_rule_skips(mut turn.blocks.value)
             var used = turn.list.value.level_random.take()!
@@ -37670,6 +37686,7 @@ impl Network {
             es.list.publish_turn(k, turn.at, mut turn.list.value, turn.sample, turn.elapsed)
             views.owners[k] = some(turn)
         }
+        views.wave = some(turns)
         es.regions = some(regions)
         self.levels[d].give_back_random(base)
         self.put_entities(d, es)
