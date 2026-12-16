@@ -1,0 +1,137 @@
+---
+title: 事件
+description: calcite_v1 事件组中的函数。
+---
+
+# 事件
+
+由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
+
+订阅事件、更改和取消当前事件，以及定义插件事件。
+
+## event_subscribe
+
+让插件订阅事件。宿主只分发有插件订阅的事件，因此没有订阅者的事件不产生开销。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 74 | 1.0 | global, 仅加载阶段 | `events` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `event` | `event` | 事件 ID。 |
+| `priority` | [`enum:Priority`](types.md#priority) | 处理程序运行的时机。 |
+
+结果： [`handle:subscription`](README.md#handles). 订阅。
+
+## event_cancel
+
+取消当前事件或撤销取消。取消后会保持该状态，除非后续处理程序撤销。在 `observe` 处理程序中，或事件不可取消时（例如不可取消的 `block_break`），返回 `denied`。无论事件最终是否取消，处理程序的操作都会在它返回时提交。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 75 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `cancelled` | `bool` | 是否取消。 |
+
+成功时返回 0。
+
+## event_cancelled
+
+当前事件是否已被取消。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 76 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_event_cancelled(uint64_t ctx);
+```
+
+是则返回 1，否则返回 0。
+
+## event_set_field
+
+修改当前事件的一个可变字段。后续处理程序可以看到更改；若是插件事件，触发者也能看到。在 `observe` 处理程序中、对插件事件的只读字段，或对已不能修改的字段（例如已经生成了部分掉落物的 `block_break` 的 `drops`），返回 `denied`。对于插件事件，模式中不存在的字段返回 `not_found`，NBT 标签类型不符的值返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 77 | 1.0 | region, global, net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `field` | `str` | 字段名称。 |
+| `value` | `bytes` | 采用该类型对应 NBT 标签的新值。传空值可省略可选字段；插件事件的字段不能省略。 |
+
+成功时返回 0。
+
+## event_define
+
+定义可供其他插件订阅的插件事件。实时重载时事件 ID 不变。重新定义事件的新版本可以添加字段；如果删除字段或改变字段类型或可变性，则拒绝重载。名称或模式无效时返回 `bad_argument`，本次加载已定义同名事件时返回 `conflict`，本次运行中插件定义的事件超过 256 个时返回 `budget_exceeded`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 78 | 1.0 | global, 仅加载阶段 | `messaging` | `plugin_events` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_event_define(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* schema_ptr, size_t schema_len, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 插件命名空间中的事件名称。与服务同样，可使用 `a-z`、`0-9`、`_`、`-` 和 `.`，长度为 1 至 128 个字符。 |
+| `schema` | `bytes` | 每个字段对应一个条目的 NBT 复合标签，最多 64 项。条目是复合标签，包含字符串 `type`（向订阅者声明字段类型）和字节 `mutable`（为 1 时，订阅者可用 `event_set_field` 修改字段）。没有 `mutable` 的字段为只读。 |
+
+结果： `u32`. 事件 ID，不小于 `plugin_event_base`。
+
+## event_fire
+
+触发此插件定义的事件。在返回前，于当前作用域内运行订阅处理程序，使用与内置事件相同的顺序和取消机制。处理程序按服务调用的规则运行：不得超过触发者剩余时间，服务调用与事件触发的总深度最多 4 层，且只在触发者的调用成功时保留其操作。时间不足或其插件已在调用链中的处理程序会被跳过。触发其他插件的事件，或在 `mob_ai`、`on_unload` 或权限提供程序的调用中触发时，返回 `denied`。未知事件返回 `not_found`。负载必须按名称包含模式中的全部字段且不能有其他字段，每个字段只出现一次并采用最短形式，字符串不得含原始零字节；不符合要求时，无论是否有人订阅，都会返回 `bad_argument`。在 `on_load` 中返回 `wrong_phase`。不检查字段类型。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 79 | 1.0 | region, global | `messaging` | `plugin_events` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `event` | `u32` | `event_define` 返回的 ID。 |
+| `payload` | `bytes` | 包含模式中每个字段的 NBT 复合标签。 |
+
+结果： `bytes`. 先返回一个字节（事件最终取消为 1，否则为 0），随后返回处理完成后以 NBT 复合标签表示的字段。未被任何处理程序设置的字段保留负载中的原始字节。
+
+## event_lookup
+
+按名称查找另一个插件的事件，以便用 `event_subscribe` 订阅。若调用方对定义插件有硬依赖或软依赖，定义插件先加载。插件未加载或未定义该事件时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 156 | 1.0 | global, 仅加载阶段 | `events` | `plugin_events` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `plugin` | `str` | 定义该事件的插件 ID。 |
+| `name` | `str` | 事件名称。 |
+
+结果： `u32`. 事件 ID。

@@ -1,6 +1,6 @@
 'use client';
 
-// A plugin's or port's page: what it is and where its code lives, its pictures, what each
+// A plugin's or port's page: what it is and where its code lives, its pictures and description, what each
 // release runs on, and on the side how to install it and how far to trust each build.
 
 import Link from 'next/link';
@@ -9,8 +9,9 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import type { Project, ProjectRelease } from '@/lib/store/catalogue';
 import { INSTALL_COMMAND, tabPath } from '@/lib/store/config';
+import { creatorPath, displayName, type Publisher } from '@/lib/store/creators';
 import { loadedBadges, mcVersions, runsOn, type Capability, type ClientMod, type Entry } from '@/lib/store/directory';
-import { date, size } from '@/lib/store/format';
+import { count, date, size } from '@/lib/store/format';
 import { hostOf, httpsUrl } from '@/lib/store/safe';
 import { Banner, Emblem } from './art';
 import { useStore } from './context';
@@ -18,6 +19,7 @@ import { Gallery } from './gallery';
 import { Icon } from './icons';
 import { AllTags, SaveButton, Select, StatusText } from './parts';
 import { browseUrl, useSaved } from './prefs';
+import { arrivedFrom, countView } from '@/lib/store/visits';
 
 // Capabilities a WASM build gets only when the server owner grants them.
 const GRANTED: ReadonlySet<Capability> = new Set(['registries', 'providers', 'dynamic_worlds', 'console', 'net_http', 'sockets', 'raw_packets', 'auth', 'modded_clients']);
@@ -233,11 +235,17 @@ function Trust({ project, entry }: { project: Project; entry: Entry }) {
 	);
 }
 
-export function ProjectPage({ project }: { project: Project }) {
+export function ProjectPage({ project, publisher, description }: { project: Project; publisher: Publisher | null; description: ReactNode }) {
 	const { d, intl, href } = useStore();
 	const router = useRouter();
 	const [saved, toggleSaved] = useSaved();
 	const [version, setVersion] = useState(project.releases[0].version);
+	const viewed = useRef<string | null>(null);
+	useEffect(() => {
+		if (viewed.current === project.id) return;
+		viewed.current = project.id;
+		countView(project.id, arrivedFrom());
+	}, [project.id]);
 	const release = project.releases.find((r) => r.version === version) ?? project.releases[0];
 	const { listing } = project;
 	const { directory } = listing;
@@ -264,9 +272,13 @@ export function ProjectPage({ project }: { project: Project }) {
 				<div>
 					<h1 className={project.name.length > 32 ? 'long-name' : undefined}>{project.name}</h1>
 					<div className="byline">
+						<Link className="link" href={href(creatorPath(listing.publisher))}>
+							{displayName(d, publisher)}
+						</Link>
 						{httpsUrl(directory.source) && <Out href={directory.source}>{d.page.source}</Out>}
 						{httpsUrl(directory.homepage) && <Out href={directory.homepage}>{d.page.homepage}</Out>}
 						{httpsUrl(directory.issues) && <Out href={directory.issues}>{d.page.issues}</Out>}
+						{httpsUrl(listing.trailer) && <Out href={listing.trailer}>{d.page.trailer}</Out>}
 						{port ? (
 							<strong>
 								<StatusText project={project} />
@@ -274,6 +286,7 @@ export function ProjectPage({ project }: { project: Project }) {
 						) : (
 							listing.license && <span>{listing.license}</span>
 						)}
+						<span>{fill(d.page.downloads, { n: count(intl, project.downloads) })}</span>
 					</div>
 				</div>
 				<div className="project-actions">
@@ -289,6 +302,7 @@ export function ProjectPage({ project }: { project: Project }) {
 					<div className="intro">
 						{!listing.gallery.length && <Banner listing={listing} />}
 						<Gallery project={project} />
+						{description}
 					</div>
 					<section className="compatibility">
 						<h2>
@@ -308,6 +322,16 @@ export function ProjectPage({ project }: { project: Project }) {
 								<dt>{d.page.license}</dt>
 								<dd>{port.license_or_permission}</dd>
 							</dl>
+						</section>
+					)}
+					{!!listing.commands?.length && (
+						<section>
+							<h2>{d.page.commands}</h2>
+							{listing.commands.map((c) => (
+								<code className="cmd" key={c}>
+									{c}
+								</code>
+							))}
 						</section>
 					)}
 					<section>

@@ -21,28 +21,10 @@ import {
 	type Webhooks as Data,
 } from '@/lib/store/admin';
 import { useStore } from '../context';
+import { CopyField } from '../parts';
 import { Problems, Requirement, useAdmin } from './shell';
 
-function Secret({ value }: { value: string }) {
-	const { d } = useStore();
-	const [copied, setCopied] = useState<boolean | null>(null);
-	const copy = () =>
-		navigator.clipboard.writeText(value).then(
-			() => setCopied(true),
-			() => setCopied(false),
-		);
-	return (
-		<div className="secret">
-			<label>
-				{d.admin.secret}
-				<input readOnly value={value} onFocus={(e) => e.currentTarget.select()} autoComplete="off" spellCheck={false} />
-			</label>
-			<button type="button" className="btn" onClick={copy}>
-				{copied === null ? d.admin.copy : copied ? d.admin.copied : d.admin.copyFailed}
-			</button>
-		</div>
-	);
-}
+
 
 function Destination({ hook, secret, reload, onSecret }: { hook: Hook; secret: string | null; reload: () => Promise<void>; onSecret: (value: string) => void }) {
 	const { d } = useStore();
@@ -106,7 +88,7 @@ function Destination({ hook, secret, reload, onSecret }: { hook: Hook; secret: s
 					</button>
 				)}
 			</div>
-			{secret && <Secret value={secret} />}
+			{secret && <CopyField label={d.admin.secret} value={secret} />}
 		</div>
 	);
 }

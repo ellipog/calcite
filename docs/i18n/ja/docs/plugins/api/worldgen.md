@@ -1,0 +1,207 @@
+---
+title: ワールド生成
+description: calcite_v1 のワールド生成グループの関数。
+---
+
+# ワールド生成
+
+tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
+
+ワールド生成コンテキストにおけるチャンク段階のセクション、高さマップ、エンティティ、ブロックエンティティ。
+
+## worldgen_stage
+
+このワールド生成呼び出しが処理するチャンクと段階。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 102 | 1.0 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_stage(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: [`layout:StageInfo`](types.md#stageinfo). 段階。
+
+## worldgen_seed
+
+現在のチャンク段階のシード。ワールドシード、プラグイン ID、チャンク、段階から決まります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 103 | 1.0 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_seed(uint64_t ctx, uint64_t* out);
+```
+
+結果: `u64`. シード。
+
+## worldgen_section_read
+
+生成中のチャンクのセクション。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 104 | 1.0 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_section_read(uint64_t ctx, int32_t section_y, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `section_y` | `i32` | セクションの Y インデックス。 |
+
+結果: [`layout:ChunkSection`](types.md#chunksection). 前の段階が残したセクション。
+
+## worldgen_section_write
+
+生成中のチャンクのセクションを置き換えます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 105 | 1.0 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_section_write(uint64_t ctx, int32_t section_y, const uint8_t* section_ptr, size_t section_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `section_y` | `i32` | セクションの Y インデックス。 |
+| `section` | [`layout:ChunkSection`](types.md#chunksection) | 新しい内容。 |
+
+成功時は 0 を返します。
+
+## worldgen_heightmap_write
+
+チャンクの高さマップの一つを置き換えます。高さが既知のジェネレーター向けです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 106 | 1.0 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_heightmap_write(uint64_t ctx, uint32_t heightmap, const uint8_t* heights_ptr, size_t heights_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | 高さマップ。 |
+| `heights` | `bytes` | リトルエンディアンの `i32` 高さ 256 個。インデックスは `z * 16 + x`。 |
+
+成功時は 0 を返します。
+
+## worldgen_add_entity
+
+生成中のチャンクにエンティティを追加します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 107 | 1.0 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `kind` | [`handle:registry_entry`](README.md#handles) | エンティティの種類。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | チャンク内の位置。 |
+| `nbt` | `bytes` | エンティティに追加する NBT。空でもかまいません。 |
+
+成功時は 0 を返します。
+
+## worldgen_add_block_entity
+
+生成中のチャンクにブロックエンティティを追加します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 108 | 1.0 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_add_block_entity(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | チャンク内の位置。 |
+| `nbt` | `bytes` | ブロックエンティティの NBT。 |
+
+成功時は 0 を返します。
+
+## worldgen_density
+
+指定ブロックでバニラまたはデータパックの密度関数をサンプリングします。バニラのノイズを利用するジェネレーター向けです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 109 | 1.0 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_density(uint64_t ctx, uint64_t function, int32_t x, int32_t y, int32_t z, double* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `function` | [`handle:registry_entry`](README.md#handles) | 密度関数。 |
+| `x` | `i32` | ブロックの X 座標。 |
+| `y` | `i32` | ブロックの Y 座標。 |
+| `z` | `i32` | ブロックの Z 座標。 |
+
+結果: `f64`. 密度の値。
+
+## worldgen_sections_read
+
+一度の呼び出しでこのチャンク段階の全セクションを読みます。この段階の保留中の書き込みも含みます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 162 | 1.0 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_sections_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. ワールドの最下部から最上部までの連続するリトルエンディアンの `ChunkSection` レコード。
+
+## worldgen_sections_write
+
+一度の呼び出しで全セクションの置き換えを準備します。不正なレコードがあれば保留中の書き込みは一切変わりません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 163 | 1.0 | worldgen | なし | `worldgen` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_sections_write(uint64_t ctx, const uint8_t* sections_ptr, size_t sections_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `sections` | `bytes` | ちょうど `height / 16` 個の連続するリトルエンディアンの `ChunkSection` レコード。最下部のセクションから並べます。 |
+
+成功時は 0 を返します。
+
+## worldgen_claim
+
+ディメンション内で選んだチャンク生成ステージをラップまたは置き換えます。スポーン地点と構造物検索は置き換えのみ可能です。どちらかをラップ用マスクに含めると `bad_argument` を返します。全ディメンションのジェネレーター全体を対象にするには、同じマスクを使い、対象を空にするか `*` を指定します。従来のワールド生成のクレームは地形のみを対象とします。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 168 | 1.0 | global, ロード時のみ | `providers` | `worldgen` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint32_t stages, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `target` | `str` | ディメンションの識別子。空または `*` は全ディメンションを表します。 |
+| `mode` | [`enum:ProviderMode`](types.md#providermode) | ラップまたは置き換え。 |
+| `priority` | `i32` | 値が大きいほどラップは先に実行され、置き換えでは優先されます。 |
+| `stages` | `u32` | `WorldgenStage` ごとに 1 ビットを割り当て、ビット 7 はスポーン地点、ビット 8 は構造物検索です。ビット 4 は独立したステージではありません。ゼロや未定義のビットは無効です。同じプラグインが同じ対象について取得済みのステージや操作を再び要求すると競合します。 |
+
+結果: [`handle:provider`](README.md#handles). クレームのハンドル。

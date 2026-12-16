@@ -1,0 +1,744 @@
+---
+title: 事件
+description: calcite_v1 的所有事件，以及其处理器运行的作用域和事件字段。
+---
+
+# 事件
+
+由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
+
+使用 `event_subscribe` 按事件和优先级订阅，每个组合只订阅一次。对于 `CallKind.event`，回调目标为事件 ID。如果插件以多个优先级订阅此事件，低 32 位仍为事件 ID，高 32 位为优先级加一。同一优先级内，插件先按依赖顺序执行，再按 ID 执行。SDK 按插件字段顺序调用匹配的处理器。
+
+处理器使用 `invocation_input` 读取字段，得到以字段名为键的 NBT 复合标签；使用 `event_set_field` 更改可变字段，使用 `event_cancel` 取消可取消的事件。取消不会停止分发。后续处理器可以撤销取消，直到只读的 `observe` 阶段。
+
+字段类型映射到 NBT 标签：整数、浮点数和布尔值使用各自的标签（布尔值用字节），句柄用长整数，`str` 用字符串，`text` 用文本组件，`item` 用物品堆叠复合标签，`nbt` 用复合标签，`block_pos` 用长度为 3 的整数数组，`vec3` 用包含 3 个双精度浮点数的列表，`list:` 用列表。可选字段没有值时会省略。
+
+## status_ping
+
+客户端向服务器列表发出了探测请求。更改字段会更改应答。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 0 | 1.0 | net | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 否 | 发出探测请求的连接。 |
+| `protocol` | `u32` | 否 | 客户端声明使用的协议版本。 |
+| `motd` | `text` | 是 | 服务器的每日消息。 |
+| `online` | `i32` | 是 | 显示的玩家人数。 |
+| `max_players` | `i32` | 是 | 显示的人数上限。 |
+| `version_name` | `str` | 是 | 显示的版本名称。 |
+
+## pre_auth
+
+客户端开始登录，尚未进行身份验证。取消会拒绝登录并告知原因。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 1 | 1.0 | net | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 否 | 连接。 |
+| `name` | `str` | 否 | 客户端提供的名称。 |
+| `address` | `str` | 否 | 客户端地址；使用代理时为转发的地址。 |
+| `reason` | `text` | 是 | 取消时拒绝登录的原因。 |
+
+## configuration_start
+
+连接已进入配置状态，可能是在登录后首次进入，也可能是被送回该状态。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 2 | 1.0 | net | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 否 | 连接。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+
+## player_join
+
+玩家已加入并进入世界。通过热重启交接的玩家会改为触发 `hot_restart_adopt`。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 3 | 1.0 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `message` | `text` | 是 | 加入消息；省略则不发送。 可选。 |
+
+## player_quit
+
+玩家已离开。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 4 | 1.0 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `message` | `text` | 是 | 离开消息；省略则不发送。 可选。 |
+
+## player_kick
+
+玩家正在被踢出。取消会让玩家留在服务器中。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 5 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `reason` | `text` | 是 | 向玩家显示的原因。 |
+
+## player_move_block
+
+玩家移动到了另一个方块。监听器只会收到服务器接受的移动。取消会让服务器按正常流程拒绝移动：将玩家纠正回原位并将速度清零。拒绝前已产生的结果（重发支撑方块、脚步声、游戏事件、跳跃、重置下落状态、为检查移动而加载的区块）不撤销，与其他被拒绝的移动相同。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 6 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `from` | `block_pos` | 否 | 离开的方块。 |
+| `to` | `block_pos` | 否 | 进入的方块。 |
+| `cause` | [`enum:MoveCause`](types.md#movecause) | 否 | 玩家移动的原因。 |
+
+## player_teleport
+
+玩家即将传送。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 7 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `from` | `vec3` | 否 | 玩家当前的位置。 |
+| `to` | `vec3` | 是 | 玩家要前往的位置。 |
+| `to_world` | [`handle:world`](README.md#handles) | 是 | 玩家即将前往的世界。 |
+
+## player_change_world
+
+玩家已到达另一个世界。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 8 | 1.0 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `from` | [`handle:world`](README.md#handles) | 否 | 玩家离开的世界。 |
+| `to` | [`handle:world`](README.md#handles) | 否 | 玩家当前所在的世界。 |
+
+## player_respawn
+
+玩家正在重生。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 9 | 1.0 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 是 | 玩家重生的世界。 |
+| `at` | `vec3` | 是 | 玩家的重生位置。 |
+
+## player_chat
+
+玩家发送了一条已签名的聊天消息。可以取消消息或使用原版过滤掩码遮盖内容，但不能修改原文，以保留签名有效性（D45）。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 10 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `message` | `str` | 否 | 消息。 |
+| `filter_mask` | `nbt` | 是 | 原版过滤掩码：`type`；部分遮盖时还包含长整数数组 `mask`。 可选。 |
+
+## command_preprocess
+
+命令即将执行，由玩家在其区域内发出，或由控制台在同步屏障处发出。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 11 | 1.0 | region, global | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 发出命令的玩家；由控制台发出时省略。 可选。 |
+| `command` | `str` | 是 | 命令，不含开头的 `/`。 |
+
+## player_interact_block
+
+玩家对方块使用了物品，或空手点击了方块。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 12 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 方块。 |
+| `face` | [`enum:Face`](types.md#face) | 否 | 被点击的方块面。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
+| `item` | `item` | 否 | 该手持有的物品；空手时省略。 可选。 |
+
+## player_interact_entity
+
+玩家对实体使用了物品，或空手点击了实体。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 13 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
+
+## block_break
+
+玩家破坏了方块。取消会恢复方块。如果破坏触发的进度奖励执行了服务器无法撤销的操作（例如插件命令或更改另一名玩家），则无法取消：此时方块已消失，奖励函数也已运行，`event_cancel` 会返回 `denied`。仍可更改 `drops` 和 `xp`，但已生成过的类别（例如箱子内的物品或熔炉的经验）除外；对该类别调用 `event_set_field` 会返回 `denied`。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 14 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 方块。 |
+| `state` | `u32` | 否 | 其运行时方块状态 ID。 |
+| `drops` | `list:item` | 是 | 掉落的物品。 |
+| `xp` | `i32` | 是 | 掉落的经验值。 |
+
+## block_place
+
+玩家放置了方块。取消会移除方块并归还物品。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 15 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 放置位置。 |
+| `state` | `u32` | 是 | 其运行时方块状态 ID。 |
+| `against` | `block_pos` | 否 | 放置时所依附的方块。 |
+
+## item_drop
+
+玩家丢出了物品。取消会将物品留在其物品栏中。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 16 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 是 | 丢出的物品堆叠。 |
+
+## item_pickup
+
+玩家即将拾取物品实体。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 17 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 物品实体。 |
+| `item` | `item` | 否 | 其物品堆叠。 |
+
+## item_consumed
+
+玩家吃完或喝完了物品。取消会保留物品且不产生效果。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 18 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 否 | 物品堆叠。 |
+
+## inventory_click
+
+玩家点击了打开的容器或自己的物品栏，包括虚拟容器。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 19 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | 否 | 打开的物品栏。 |
+| `slot` | `i32` | 否 | 槽位；点击窗口外时为 -999。 |
+| `button` | `i32` | 否 | 鼠标按键或快捷栏按键。 |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | 否 | 点击执行的操作。 |
+
+## container_open
+
+玩家正在打开容器。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 20 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 容器所在的方块。如果容器没有对应方块（例如实体的容器），则省略。 可选。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | 否 | 容器的物品栏。 |
+
+## container_close
+
+玩家关闭了容器。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 21 | 1.0 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | 否 | 容器的物品栏。 |
+
+## craft_item
+
+玩家正在取出合成结果。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 22 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `recipe` | `str` | 否 | 配方 ID。 |
+| `result` | `item` | 是 | 结果。 |
+
+## entity_spawn
+
+实体即将生成。取消会阻止生成。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 23 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `reason` | [`enum:SpawnReason`](types.md#spawnreason) | 否 | 实体生成的原因。 |
+
+## entity_remove
+
+实体已被移除，可能是被杀死、被丢弃或自然消失。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 24 | 1.0 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `reason` | `str` | 否 | 原版移除原因，例如 `killed` 或 `discarded`。 |
+
+## entity_damage
+
+实体即将受到伤害。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 25 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | 否 | 伤害类型。 |
+| `attacker` | [`handle:entity`](README.md#handles) | 否 | 攻击实体（如有）。 可选。 |
+| `amount` | `f32` | 是 | 护甲减免前的伤害。 |
+| `knockback` | `f64` | 是 | 击退强度。 |
+
+## entity_death
+
+一个生物死亡。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 26 | 1.0 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `killer` | [`handle:player`](README.md#handles) | 否 | 最近 100 刻内伤害过该实体的玩家（如有）。 可选。 |
+| `weapon` | `item` | 否 | 击杀者在该生物死亡时所用武器的快照。 可选。 |
+| `drops` | `list:item` | 是 | 掉落的物品。 |
+| `xp` | `i32` | 是 | 掉落的经验值。 |
+
+## entity_heal
+
+生物实体即将恢复生命值。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 27 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `amount` | `f32` | 是 | 生命值点数。 |
+| `reason` | `str` | 否 | 恢复生命值的原因，例如 `regen`、`eating` 或 `magic`。 |
+
+## effect_apply
+
+生物实体即将获得状态效果。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 28 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | 否 | 状态效果。 |
+| `duration` | `i32` | 是 | 持续的游戏刻数；-1 表示无限。 |
+| `amplifier` | `i32` | 是 | 等级减一。 |
+
+## projectile_hit
+
+弹射物击中了实体或方块。取消会让弹射物穿过目标。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 29 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | 否 | 弹射物。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 被击中的实体（如有）。 可选。 |
+| `pos` | `block_pos` | 否 | 被击中的方块（如有）。 可选。 |
+
+## explosion
+
+爆炸即将破坏方块并对实体造成伤害。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 30 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `center` | `vec3` | 否 | 中心位置。 |
+| `power` | `f32` | 是 | 爆炸威力。 |
+| `blocks` | `list:block_pos` | 是 | 爆炸破坏的方块。 |
+| `entities` | [`list:handle:entity`](README.md#handles) | 否 | 爆炸波及的实体。 |
+
+## entity_target
+
+生物正在选择新目标。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 31 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 生物。 |
+| `target` | [`handle:entity`](README.md#handles) | 是 | 新目标；没有目标时省略。 可选。 |
+
+## portal_use
+
+实体即将穿过传送门。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 32 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `from` | [`handle:world`](README.md#handles) | 否 | 实体离开的世界。 |
+| `to` | [`handle:world`](README.md#handles) | 是 | 实体前往的世界。 |
+
+## chunk_load
+
+区块已加载到区域中。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 33 | 1.0 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `chunk` | [`handle:chunk`](README.md#handles) | 否 | 区块。 |
+| `generated` | `bool` | 否 | 是否刚刚生成。 |
+
+## chunk_unload
+
+区块即将卸载。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 34 | 1.0 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `chunk` | [`handle:chunk`](README.md#handles) | 否 | 区块。 |
+
+## block_physics
+
+方块即将响应相邻方块的变化。取消会跳过此次更新。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 35 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 更新的方块。 |
+| `state` | `u32` | 否 | 其运行时方块状态 ID。 |
+| `source` | `block_pos` | 否 | 发生变化的相邻方块。 |
+
+## redstone_change
+
+红石元件的信号强度正在变化。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 36 | 1.0 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 红石元件。 |
+| `old_power` | `i32` | 否 | 变化前的信号强度。 |
+| `new_power` | `i32` | 是 | 变化后的信号强度。 |
+
+## piston_move
+
+活塞即将伸出或缩回。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 37 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 活塞。 |
+| `extending` | `bool` | 否 | 活塞是否伸出。 |
+| `blocks` | `list:block_pos` | 否 | 活塞移动的方块。 |
+
+## weather_change
+
+世界的天气正在变化。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 38 | 1.0 | global | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `raining` | `bool` | 是 | 是否下雨。 |
+| `thundering` | `bool` | 是 | 是否打雷。 |
+
+## tick_start
+
+一个游戏刻即将开始，在各区域及全局阶段触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 39 | 1.0 | region, global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `tick` | `i64` | 否 | 游戏时间。 |
+
+## tick_end
+
+游戏刻的世界处理阶段已完成，在各区域及全局阶段触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 40 | 1.0 | region, global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `tick` | `i64` | 否 | 游戏时间。 |
+
+## datapack_reload
+
+数据包已通过 `/reload` 重载。标签解析结果可能已变化。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 41 | 1.0 | global | 否 | `core` |
+
+## server_started
+
+服务器已完成启动，正在监听玩家连接。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 42 | 1.0 | global | 否 | `core` |
+
+## server_stopping
+
+服务器即将停止，尚未执行保存。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 43 | 1.0 | global | 否 | `core` |
+
+## autosave
+
+自动保存即将开始。插件数据会一并保存。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 44 | 1.0 | global | 否 | `core` |
+
+## plugin_enabled
+
+另一个插件已完成加载。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 45 | 1.0 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `plugin` | `str` | 否 | 其 ID。 |
+
+## plugin_disabled
+
+另一个插件已被禁用或卸载。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 46 | 1.0 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `plugin` | `str` | 否 | 其 ID。 |
+| `reason` | `str` | 否 | 原因：`unload`、`reload`、`faults` 或 `budget`。 |
+
+## player_login
+
+客户端已登录，服务器已检查封禁、白名单和空余名额。如果服务器拒绝登录，事件初始为已取消，并附带服务器给出的原因。取消会拒绝登录并告知原因。撤销取消可通过拒绝登录的那项检查，但其他检查仍然有效。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 47 | 1.0 | net | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 否 | 连接。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `address` | `str` | 否 | 客户端地址；使用代理时为转发的地址。 |
+| `transferred` | `bool` | 否 | 连接是否来自服务器转移。 |
+| `reason` | `text` | 是 | 取消时拒绝登录的原因。 |
+
+## player_transfer
+
+玩家即将被 `/transfer` 或 `player_transfer` 送往另一台服务器。取消会让玩家留在此处。热重启自身的转移不会触发此事件。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 48 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `host` | `str` | 是 | 服务器的主机名或地址。为空时保留原值。 |
+| `port` | `i32` | 是 | 服务器端口。超出 1 至 65535 时保留原值。 |
+
+## hot_restart_adopt
+
+热重启将玩家交接到了当前进程。此事件代替 `player_join`，不发送加入消息。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 49 | 1.0 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `how` | [`enum:Adoption`](types.md#adoption) | 否 | 交接方式。 |
+
+## player_move
+
+玩家自行移动或转身，在 `player_move_block` 之前触发。取消会让玩家返回原位并恢复原先朝向。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 50 | 1.0 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `from` | `vec3` | 否 | 玩家之前的位置。 |
+| `to` | `vec3` | 否 | 玩家要前往的位置。 |
+| `from_yaw` | `f32` | 否 | 变化前的偏航角。 |
+| `from_pitch` | `f32` | 否 | 变化前的俯仰角。 |
+| `to_yaw` | `f32` | 否 | 变化后的偏航角。 |
+| `to_pitch` | `f32` | 否 | 变化后的俯仰角。 |
+
+## tab_complete
+
+玩家请求了命令补全建议。处理器执行完毕后，宿主发送剩余建议中的前 1000 条。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 51 | 1.0 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `command` | `str` | 否 | 玩家输入的内容，不含开头的斜杠。 |
+| `suggestions` | `list:str` | 是 | 命令补全建议，每条都替换命令中的同一段。 |
+
+## virtual_interact
+
+玩家攻击或使用了已显示的假实体。只有拥有该实体的插件会收到此事件，并计入客户端预算。不会执行原版实体操作。`hand`、`hit` 和 `secondary` 字段由客户端提供。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 52 | 1.0 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `object` | [`handle:virtual_object`](README.md#handles) | 否 | 当前假实体的虚拟对象，而非其网络 ID。 |
+| `action` | [`enum:VirtualInteractAction`](types.md#virtualinteractaction) | 否 | 攻击或交互。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。攻击时省略。 可选。 |
+| `hit` | `vec3` | 否 | 命中点相对于实体的位置。攻击时省略。 可选。 |
+| `secondary` | `bool` | 否 | 玩家是否按住潜行键。攻击时省略。 可选。 |

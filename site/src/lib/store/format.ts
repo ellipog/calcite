@@ -20,6 +20,9 @@ export function age(intl: string, ymd: string, asOf: string): string {
 }
 
 export const date = (intl: string, ymd: string) => new Intl.DateTimeFormat(intl, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }).format(utc(ymd));
+/** The UTC days from `starts` to `ends` as one range. */
+export const dayRange = (intl: string, starts: string, ends: string) =>
+	new Intl.DateTimeFormat(intl, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }).formatRange(utc(starts), utc(ends));
 
 export function size(intl: string, d: StoreDict, bytes: number): string {
 	const n = (v: number, digits: number) => new Intl.NumberFormat(intl, { maximumFractionDigits: digits }).format(v);

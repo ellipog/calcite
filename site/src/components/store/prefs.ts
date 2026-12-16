@@ -2,9 +2,11 @@
 
 // What a reader keeps in this browser: the projects they saved and the grid they like. Storage can
 // be blocked, full or missing (private windows, previews), so every read and write is guarded and a
-// failed write still updates the page for this visit.
+// failed write still updates the page for this visit. A save is also counted by the directory,
+// with nothing about who saved it (CAL-2310); unsaving takes nothing off.
 
 import { useCallback, useSyncExternalStore } from 'react';
+import { countSave } from '@/lib/store/visits';
 
 const SAVED = 'calcite.store.saved';
 const DENSITY = 'calcite.store.density';
@@ -65,7 +67,10 @@ export function useSaved(): [ReadonlySet<string>, (id: string) => void] {
 	const toggle = useCallback((id: string) => {
 		const next = new Set(savedRaw().split(',').filter(Boolean));
 		if (next.has(id)) next.delete(id);
-		else next.add(id);
+		else {
+			next.add(id);
+			countSave(id);
+		}
 		write(SAVED, [...next].join(','));
 	}, []);
 	return [set, toggle];

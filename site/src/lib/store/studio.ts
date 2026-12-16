@@ -1,11 +1,12 @@
 // The creator pages' side of the directory service (CAL-1931): a publisher's own uploads and
-// listing media, and what the pages work out from them. A listing's text is the [directory] table
-// of plugin.toml in each bundle (CAL-1927), so a draft listing stays in this browser until its
-// table goes into a bundle. Everything a publisher or the server wrote stays text.
+// listing media, their draft listings and profile (CAL-2248), and what the pages work out from
+// them. A listing's text is the [directory] table of plugin.toml in each bundle (CAL-1927), so a
+// draft listing stays a draft until its table goes into a bundle. Everything a publisher or the
+// server wrote stays text.
 
 import { api, type ReviewState, type Route } from './admin';
 import type { Entry } from './directory';
-import { DESCRIPTION_MAX, SUMMARY_MAX, TAG, TAGS_MAX } from './listing';
+import { COMMAND_MAX, COMMANDS_MAX, DESCRIPTION_MAX, SUMMARY_MAX, TAG, TAGS_MAX } from './listing';
 import { httpsUrl, imageSrc } from './safe';
 
 /** One of the signed-in publisher's uploads, as GET /api/v1/uploads sends it. */
@@ -23,6 +24,12 @@ export interface Upload {
 	decided_at: number | null;
 	published_at: number | null;
 	revoked_at: number | null;
+	/** The release notes and Git tag sent with it, or null. */
+	release_notes: string | null;
+	tag: string | null;
+	revoked_reason: string | null;
+	/** Whether it was taken down rather than revoked. */
+	taken_down: boolean;
 }
 
 /** What POST /api/v1/uploads answers: the upload staged for review. */
@@ -48,7 +55,21 @@ export async function uploads(): Promise<Upload[]> {
 	return out;
 }
 
-export const uploadBundle = (token: string, file: Blob) => api<{ upload: Staged }>('POST', '/uploads', token, file).then((r) => r.upload);
+/** What a publisher can send with a bundle. */
+export interface Said {
+	notes?: string;
+	tag?: string;
+}
+
+export function uploadPath({ notes, tag }: Said = {}): string {
+	const q = new URLSearchParams();
+	if (notes?.trim()) q.set('notes', notes.trim());
+	if (tag?.trim()) q.set('tag', tag.trim());
+	const query = q.toString();
+	return query ? `/uploads?${query}` : '/uploads';
+}
+
+export const uploadBundle = (token: string, file: Blob, said: Said = {}) => api<{ upload: Staged }>('POST', uploadPath(said), token, file).then((r) => r.upload);
 
 export type MediaKind = 'icon' | 'gallery';
 export type MediaState = 'pending' | 'approved' | 'rejected';
@@ -104,7 +125,7 @@ export function moved(gallery: MediaItem[], from: number, by: -1 | 1): string[] 
 	return order;
 }
 
-// Projects: a publisher's uploads by ID, with the drafts kept in this browser.
+// Projects: a publisher's uploads by ID, with their drafts.
 
 export const STATUSES = ['live', 'review', 'approved', 'rejected', 'revoked', 'draft'] as const;
 export type ProjectStatus = (typeof STATUSES)[number];
@@ -181,11 +202,16 @@ export interface Draft {
 	license: string;
 	/** Markdown, written to description_file. */
 	description: string;
+	/** How the plugin's commands are used, each from `/`. */
+	commands: string[];
+	trailer: string;
 	calcite: string;
 	upstream: string;
 	projectPage: string;
 	authors: string[];
 	permission: string;
+	/** The revision the directory has, or 0 before it's saved. */
+	revision: number;
 	/** When it was last saved, in milliseconds. */
 	updated: number;
 }
@@ -202,11 +228,14 @@ export const emptyDraft = (): Draft => ({
 	issues: '',
 	license: '',
 	description: '',
+	commands: [],
+	trailer: '',
 	calcite: '',
 	upstream: '',
 	projectPage: '',
 	authors: [],
 	permission: '',
+	revision: 0,
 	updated: 0,
 });
 
@@ -221,9 +250,50 @@ export const MINECRAFT = { version: '26.4', protocol: 778 } as const;
 
 /** A comma-separated list as its distinct, trimmed items. */
 export const listOf = (text: string) => [...new Set(text.split(',').map((t) => t.trim()).filter(Boolean))];
+/** Text, one item a line, as its distinct, trimmed lines. */
+export const linesOf = (text: string) => [...new Set(text.split('\n').map((t) => t.trim()).filter(Boolean))];
 
-export type DraftField = 'id' | 'name' | 'category' | 'summary' | 'tags' | 'source' | 'homepage' | 'issues' | 'license' | 'calcite' | 'upstream' | 'projectPage' | 'permission' | 'description';
-export type DraftProblem = { field: DraftField; kind: 'required' | 'format' | 'long' | 'taken' | 'tags'; max?: number };
+/** A form's edits since it was saved: each step's value, the last one shown, and the field it changed. */
+export interface Edits<T> {
+	saved: T;
+	steps: { value: T; field: string | null }[];
+}
+export const EDITS_MAX = 100;
+export const editsOf = <T>(saved: T): Edits<T> => ({ saved, steps: [{ value: saved, field: null }] });
+export const currentOf = <T>(e: Edits<T>): T => e.steps[e.steps.length - 1].value;
+export const canUndo = <T>(e: Edits<T>) => e.steps.length > 1;
+export const isDirty = <T>(e: Edits<T>) => JSON.stringify(currentOf(e)) !== JSON.stringify(e.saved);
+/** `e` with `value`: typing on in the field the last step changed stays that one step. */
+export function withEdit<T>(e: Edits<T>, field: string, value: T): Edits<T> {
+	const same = canUndo(e) && e.steps[e.steps.length - 1].field === field;
+	return { ...e, steps: [...(same ? e.steps.slice(0, -1) : e.steps), { value, field }].slice(-EDITS_MAX) };
+}
+export const undoEdit = <T>(e: Edits<T>): Edits<T> => (canUndo(e) ? { ...e, steps: e.steps.slice(0, -1) } : e);
+/** Back to the saved value, as one more step, so Undo brings the edits back. */
+export const revertEdits = <T>(e: Edits<T>): Edits<T> => (isDirty(e) ? { ...e, steps: [...e.steps, { value: e.saved, field: null }].slice(-EDITS_MAX) } : e);
+
+/** The longest link the directory takes, in bytes. */
+export const LINK_MAX = 256;
+const LINK_PATH = /^(?:[A-Za-z0-9\-._~!$&'()*+,;=:@/]|%[0-9A-Fa-f]{2})*$/;
+
+/** A link as the directory's `link_problem` takes one: https, a domain name of letters, digits
+ *  and `-` with no port or user, and a path of link characters, each `%` before two hex digits,
+ *  with no query or fragment. */
+export function isLink(s: string): boolean {
+	if (new TextEncoder().encode(s).length > LINK_MAX || !s.startsWith('https://')) return false;
+	const rest = s.slice(8);
+	const slash = rest.indexOf('/');
+	const labels = (slash < 0 ? rest : rest.slice(0, slash)).split('.');
+	if (labels.length < 2 || labels.some((l) => !/^[A-Za-z0-9-]+$/.test(l))) return false;
+	return LINK_PATH.test(slash < 0 ? '' : rest.slice(slash));
+}
+
+/** A link to a page, as the directory's `page_link_problem` takes a trailer: a link with a path,
+ *  and not a download. */
+export const isPageLink = (s: string) => isLink(s) && s.slice(8).includes('/') && !/\.(jar|zip)$/i.test(s);
+
+export type DraftField = 'id' | 'name' | 'category' | 'summary' | 'tags' | 'source' | 'homepage' | 'issues' | 'license' | 'calcite' | 'upstream' | 'projectPage' | 'permission' | 'description' | 'commands' | 'trailer';
+export type DraftProblem = { field: DraftField; kind: 'required' | 'format' | 'long' | 'taken' | 'tags' | 'commands'; max?: number };
 
 const chars = (s: string) => [...s].length;
 
@@ -245,6 +315,9 @@ export function draftProblems(d: Draft, categories: string[], taken: string[] = 
 	}
 	if (chars(d.license) > TEXT_MAX) out.push({ field: 'license', kind: 'long', max: TEXT_MAX });
 	if (chars(d.description) > DESCRIPTION_MAX) out.push({ field: 'description', kind: 'long', max: DESCRIPTION_MAX });
+	if (d.commands.length > COMMANDS_MAX) out.push({ field: 'commands', kind: 'commands', max: COMMANDS_MAX });
+	else if (d.commands.some((c) => !c.startsWith('/') || c.startsWith('/ ') || chars(c) > COMMAND_MAX)) out.push({ field: 'commands', kind: 'format' });
+	if (d.trailer && !isPageLink(d.trailer)) out.push({ field: 'trailer', kind: 'format' });
 	if (!/^\d+\.\d+\.\d+$/.test(d.calcite)) out.push({ field: 'calcite', kind: d.calcite ? 'format' : 'required' });
 	if (d.port) {
 		if (!d.upstream.trim()) out.push({ field: 'upstream', kind: 'required' });
@@ -279,6 +352,8 @@ export function directoryToml(d: Draft): string {
 		if (d[key].trim()) lines.push(`${key} = ${tomlString(d[key].trim())}`);
 	}
 	if (d.description.trim()) lines.push(`description_file = ${tomlString(DESCRIPTION_FILE)}`);
+	if (d.commands.length) lines.push(`commands = ${tomlList(d.commands)}`);
+	if (d.trailer.trim()) lines.push(`trailer = ${tomlString(d.trailer.trim())}`);
 	if (d.port) {
 		lines.push('', '[directory.port]', `upstream = ${tomlString(d.upstream.trim())}`, `project_page = ${tomlString(d.projectPage)}`);
 		lines.push(`authors = ${tomlList(d.authors)}`, `maintainers = []`, `license_or_permission = ${tomlString(d.permission.trim())}`);
@@ -288,7 +363,82 @@ export function directoryToml(d: Draft): string {
 	return `${lines.join('\n')}\n`;
 }
 
-// The publisher profile, kept in this browser until profiles exist on the service (CAL-1930).
+const text = (v: unknown): string => (typeof v === 'string' ? v : '');
+const positive = (v: unknown): number => (typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : 0);
+
+/** A draft as GET /api/v1/projects lists it, or null when it isn't one. */
+export function draftOf(v: unknown): Draft | null {
+	if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+	const p = v as Record<string, unknown>;
+	const id = text(p.id);
+	const revision = positive(p.revision);
+	if (!PLUGIN_ID.test(id) || !revision) return null;
+	return {
+		id,
+		name: text(p.name),
+		port: p.kind === 'port',
+		category: text(p.category),
+		summary: text(p.summary),
+		tags: Array.isArray(p.tags) ? p.tags.filter((t): t is string => typeof t === 'string') : [],
+		source: text(p.repository),
+		homepage: text(p.homepage),
+		issues: text(p.issues),
+		license: text(p.license),
+		description: text(p.description),
+		commands: Array.isArray(p.commands) ? p.commands.filter((c): c is string => typeof c === 'string') : [],
+		trailer: text(p.trailer),
+		calcite: text(p.calcite),
+		upstream: text(p.original),
+		projectPage: text(p.upstream),
+		authors: listOf(text(p.authors)),
+		permission: text(p.permission),
+		revision,
+		updated: positive(p.updated) * 1000,
+	};
+}
+
+/** The body PUT /api/v1/projects/<id> takes for the draft: a new one with its kind, or an edit at
+ *  the revision it was read at. An empty field goes as null, which clears it. */
+export function fieldsOf(d: Draft): Record<string, unknown> {
+	const or = (s: string) => s.trim() || null;
+	return {
+		...(d.revision > 0 ? { revision: d.revision } : { kind: d.port ? 'port' : 'plugin' }),
+		name: d.name.trim(),
+		summary: d.summary.trim(),
+		category: or(d.category),
+		tags: d.tags,
+		repository: or(d.source),
+		homepage: or(d.homepage),
+		issues: or(d.issues),
+		license: or(d.license),
+		description: d.description.trim() ? d.description : null,
+		commands: d.commands.length ? d.commands : null,
+		trailer: or(d.trailer),
+		calcite: or(d.calcite),
+		original: or(d.upstream),
+		upstream: or(d.projectPage),
+		authors: d.authors.length ? d.authors.join(', ') : null,
+		permission: or(d.permission),
+	};
+}
+
+/** The signed-in publisher's drafts, the newest first. */
+export async function drafts(): Promise<Draft[]> {
+	const r = await api<{ projects?: unknown }>('GET', '/projects');
+	return (Array.isArray(r.projects) ? r.projects : []).map(draftOf).filter((x): x is Draft => x !== null);
+}
+
+/** Saves the draft, answering it as the directory keeps it. */
+export async function saveDraft(token: string, d: Draft): Promise<Draft> {
+	const r = await api<{ project?: unknown }>('PUT', `/projects/${enc(d.id)}`, token, fieldsOf(d));
+	const saved = draftOf(r.project);
+	if (!saved) throw new TypeError('the directory answered something that is not a draft');
+	return saved;
+}
+
+export const removeDraft = (token: string, id: string) => api<{ removed: boolean }>('DELETE', `/projects/${enc(id)}`, token).then(() => undefined);
+
+// The publisher profile. Nothing public shows it yet (CAL-1930).
 
 export interface Profile {
 	name: string;
@@ -315,3 +465,12 @@ export function profileProblems(p: Profile): ProfileProblem[] {
 	if (p.x && !X_HANDLE.test(p.x)) out.push({ field: 'x', kind: 'format' });
 	return out;
 }
+
+/** A profile as GET /api/v1/profile gives it, each member text. */
+export function profileOf(v: unknown): Profile {
+	const p = v && typeof v === 'object' ? (v as Record<string, unknown>) : {};
+	return { name: text(p.name), bio: text(p.bio), website: text(p.website), discord: text(p.discord), x: text(p.x) };
+}
+
+export const profile = () => api<{ profile?: unknown }>('GET', '/profile').then((r) => profileOf(r.profile));
+export const saveProfile = (token: string, p: Profile) => api<{ profile?: unknown }>('PUT', '/profile', token, p).then((r) => profileOf(r.profile));
