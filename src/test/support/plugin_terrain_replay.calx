@@ -5,7 +5,7 @@ import nbt.snbt.{parse}
 import nbt.tag.{Tag}
 import pack.data.{Data}
 import pack.vanilla.{vanilla_jar}
-import plugin.abi_v1.{AbiHandle, FEATURE_DYNAMIC_WORLDS, HANDLE_WORLD, STATUS_OK, STATUS_STALE_HANDLE}
+import plugin.abi_v1.{AbiHandle, FEATURE_DYNAMIC_WORLDS, HANDLE_WORLD, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_OK, STATUS_STALE_HANDLE}
 import plugin.host.{LOG_BYTES, LOG_LINES}
 import plugin.isolation.{MAX_STAGE_REPORTS}
 import plugin.loader.{Notice, PluginHost, Settings}
@@ -20,7 +20,7 @@ import server.link.{AdoptionStep, Input, Link, LocateAnswer, LocateRequest, Stre
 import server.log.{Entry}
 import server.play.{block_states}
 import std.env.{variable}
-import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir, remove_dir_all, rename, temp_dir, write_text}
 import std.net.{Event, Net}
 import std.palette.{PalettedContainer}
 import std.time.{Instant}
@@ -1911,7 +1911,7 @@ fn tags() {
 
 const LIFECYCLE: str = #"
 import calcite.abi
-import calcite.{BlockPos, CALL_KIND_EVENT, CALL_KIND_PROVIDER, EVENT_TICK_START, LOG_LEVEL_INFO, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE}
+import calcite.{BlockPos, CALL_KIND_EVENT, CALL_KIND_PROVIDER, EVENT_TICK_START, LOG_LEVEL_INFO, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE}
 import calcite.kit.{from_bytes, recall, remember, to_bytes}
 import std.bytes.{u32_le}
 import std.nbt.{Tag}
@@ -1976,6 +1976,17 @@ fn call(ctx: u64, kind: u32, target: u64, _len: u32) -> i32 {
         if abi.world_by_name(ctx, name, mut found) != STATUS_NOT_FOUND { return -32 }
         var reopened = 0u64
         if create(ctx, name, String("minecraft:overworld"), mut reopened) != STATUS_OK or reopened == world { return -33 }
+        if let err(_) = remember(ctx, String("world"), reopened) { return -34 }
+    } else if step >= 3 and step <= 6 {
+        let occupied = step < 5
+        if tick < (if occupied { 1100 } else { 1200 }) { return STATUS_OK }
+        let expected = if step == 3 or step == 5 { STATUS_PENDING } else if occupied { STATUS_CONFLICT } else { STATUS_IO_ERROR }
+        if abi.world_unload(ctx, world, true) != expected { return -60 - i32.wrap(step) }
+        if abi.world_name(ctx, world, mut out) != i32.wrap(name.len()) { return -70 - i32.wrap(step) }
+        if abi.world_by_name(ctx, name, mut found) != STATUS_OK or found != world { return -80 - i32.wrap(step) }
+        if step == 4 or step == 6 {
+            if abi.log(ctx, LOG_LEVEL_INFO, if occupied { "occupied unload refused" } else { "failed flush reported" }) != STATUS_OK { return -90 - i32.wrap(step) }
+        }
     }
     if let err(_) = remember(ctx, String("step"), step + 1) { return -40 }
     return STATUS_OK
@@ -2015,7 +2026,8 @@ fn exercise_lifecycle(world: World, dir: String, builds: Builds, wasm: String?) 
         for e in events { _ = server.handle(e, 0) }
         server.tick(0)
     }
-    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     rig.console("gamerule spawn_mobs false")
     rig.console("gamerule advance_time false")
     rig.console("time set 18000")
@@ -2046,7 +2058,57 @@ fn exercise_lifecycle(world: World, dir: String, builds: Builds, wasm: String?) 
             assert(rig.server.driver.value!.host.lifecycle!.slots[2].status() == STATUS_OK, "{kind}: reopen failed: {logged}, {notices}")
         }
     }
+    let player = rig.join("Moonwalker")
+    rig.console("gamemode spectator Moonwalker")
+    rig.console("execute in ridge:moon run tp Moonwalker 2.5 100 2.5")
+    rig.accept_pending(player)
+    rig.console("execute as Moonwalker at @s if dimension ridge:moon")
+    assert(rig.server.rcon_reply().contains("Test passed"), "{kind}: player did not enter the dynamic world: {rig.server.rcon_reply()}")
+    rig.console("data get entity Moonwalker Pos")
+    let position = rig.server.rcon_reply()
+    assert(position.contains("2.5d"), "{kind}: could not read player position: {position}")
+    rig.server.set_game_time_for_test(0, 1100)
+    rig.tick()
+    assert(rig.server.driver.value!.host.lifecycle!.slots[2].unload == STATUS_CONFLICT, "{kind}: occupied world did not return conflict")
+    rig.tick()
+    assert_lifecycle_notice(mut rig, kind, "occupied unload refused")
+    rig.console("execute as Moonwalker at @s if dimension ridge:moon")
+    assert(rig.server.rcon_reply().contains("Test passed"), "{kind}: occupied unload moved the player to another world")
+    rig.console("data get entity Moonwalker Pos")
+    assert(rig.server.rcon_reply() == position, "{kind}: occupied unload moved the player: {rig.server.rcon_reply()}")
+    rig.console("execute in minecraft:overworld run tp Moonwalker 2.5 100 2.5")
+    rig.accept_pending(player)
+    rig.console("execute as Moonwalker at @s if dimension minecraft:overworld")
+    assert(rig.server.rcon_reply().contains("Test passed"), "{kind}: player did not leave the dynamic world")
+    rig.tick()
+
+    let blocked = "{path}/save/dimensions/ridge/moon/data/minecraft/world_border.dat"
+    let backup = "{blocked}.bak"
+    rename(blocked.copy(), backup.copy())!
+    make_dir_all(blocked.copy())!
+    rig.console("execute in ridge:moon run worldborder set 100")
+    rig.server.set_game_time_for_test(0, 1200)
+    rig.tick()
+    assert(rig.server.driver.value!.host.lifecycle!.slots[2].unload == STATUS_IO_ERROR, "{kind}: failed flush did not return io_error")
+    remove_dir(blocked.copy())!
+    rename(backup, blocked)!
+    rig.tick()
+    assert_lifecycle_notice(mut rig, kind, "failed flush reported")
+    rig.console("execute in ridge:moon run worldborder get")
+    assert(rig.server.rcon_reply().contains("100"), "{kind}: live world lost its border after a failed flush: {rig.server.rcon_reply()}")
+    rig.console("execute in ridge:moon run worldborder set 120")
+    rig.console("execute in ridge:moon run worldborder get")
+    assert(rig.server.rcon_reply().contains("120"), "{kind}: could not change the border after a failed flush: {rig.server.rcon_reply()}")
+    rig.console("execute in ridge:moon run tp Moonwalker 2.5 100 2.5")
+    rig.accept_pending(player)
+    rig.console("execute as Moonwalker at @s if dimension ridge:moon")
+    assert(rig.server.rcon_reply().contains("Test passed"), "{kind}: player could not reenter after a failed flush: {rig.server.rcon_reply()}")
     terrain_server_halt(mut rig.server, net)
+}
+
+fn assert_lifecycle_notice(rig: mut Rig, kind: str, expected: str) {
+    let notices = if let driver = mut rig.server.driver.value { driver.host.take_notices() } else { [] }
+    assert(notices.any(|notice| match notice { Notice.Log(_, _, line) => line == expected, _ => false }), "{kind}: missing {expected}: {notices}")
 }
 
 fn all_replay_sources() -> List<(str, String)> {
