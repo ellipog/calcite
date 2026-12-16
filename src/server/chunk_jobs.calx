@@ -73,8 +73,9 @@ import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{Start, read_structures, start_ids_read}
 import worldgen.generator.{BLOCK_SHIFT, GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, parked_data, setup_shared_data, started_data}
-import worldgen.generator.{TerrainHook, TerrainProvider, TerrainResult}
-import worldgen.terrain_tape.{PendingTerrain, biome_snapshot, encode_terrain}
+import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainResult}
+import plugin.abi_v1.{WORLDGEN_STAGE_BIOMES}
+import worldgen.terrain_tape.{PendingTerrain, RecordedStarts, biome_snapshot, encode_recorded_chunk_stage, encode_recorded_starts, encode_terrain}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, reads_after}
 import worldgen.references.{chunk_key}
 import worldgen.region.{Placing, PoiChange, RegionChunk}
@@ -4415,6 +4416,7 @@ enum GenIn {
     // The biome source's biomes at some quarts (CAL-167).
     Sample(SampleAsk)
     Terrain(i32, i32, List<u8>)
+    ProviderStage(i32, i32, List<u8>)
     Made(u32, Made, u64)
     Finished(u32, i32, i32, SavedChunk, u64, List<Entry>)
     // `(key, gen)` pairs confirmed written and failed, plus IO log lines (CAL-1879).
@@ -4729,8 +4731,9 @@ impl Task for GenWorker {
                         if finished {
                             match result {
                                 Made.Finished(x, z, chunk, rest, lines) => {
+                                    let due = held[0].mob_generation and not chunk.skip_vanilla_mobs
                                     var saved = generated(chunk, rest, light, context.value.sections)
-                                    saved.spawn_due = held[0].mob_generation and not saved.upgrading
+                                    saved.spawn_due = due and not saved.upgrading
                                     saved.legacy = held[0].legacy
                                     out.send(GenIn.Finished(epoch, x, z, saved, unsafe { Instant.now() }.nanos_since(began), lines))
                                 },
@@ -5422,7 +5425,7 @@ impl GenOut {
         }
         // What its jobs and looks bring back isn't asked of it (CAL-1751).
         let asked = match m {
-            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.ProviderLookFailed(_, _, _) | GenIn.Presence(_, _) => false,
+            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.ProviderStage(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.ProviderLookFailed(_, _, _) | GenIn.Presence(_, _) => false,
             _ => true,
         }
         if asked {
@@ -5594,6 +5597,10 @@ impl GenOut {
                 }
             },
             GenIn.Terrain(x, z, bytes) => s.terrain.made(x, z, bytes),
+            GenIn.ProviderStage(x, z, bytes) => {
+                self.done.send(Done.Terrain(ChunkPos { x: x, z: z }, bytes))
+                self.waker.wake()
+            },
             GenIn.Made(epoch, made, nanos) => {
                 let stage = stage_of(made)
                 s.stage_nanos[stage] += nanos
@@ -7569,6 +7576,44 @@ struct TerrainRecorder {
 }
 
 impl TerrainProvider for TerrainRecorder {
+    fn claims_starts(self) -> bool { return self.inner.value.claims_starts() }
+
+    fn claims_biomes(self) -> bool { return self.inner.value.claims_biomes() }
+
+    fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk) -> TerrainResult {
+        let before = biome_snapshot(chunk)
+        let result = self.inner.value.replace_biomes(x, z, states, source, mut chunk)
+        if let TerrainResult.Replaced(id) = result {
+            if biome_snapshot(chunk) != before {
+                var back = self.inbox.value.sender()
+                back.send(GenIn.ProviderStage(x, z, encode_recorded_chunk_stage(WORLDGEN_STAGE_BIOMES, id, before, chunk, true)))
+            }
+        }
+        return result
+    }
+
+    fn claims_chunk_stage(self, stage: u32) -> bool { return self.inner.value.claims_chunk_stage(stage) }
+
+    fn replace_chunk_stage(self, stage: u32, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, vanilla: mut bool) -> TerrainResult {
+        let vanilla_biomes = biome_snapshot(chunk)
+        let result = self.inner.value.replace_chunk_stage(stage, x, z, states, source, mut chunk, mut vanilla)
+        if let TerrainResult.Replaced(id) = result {
+            let before = if vanilla { vanilla_biomes } else { biome_snapshot(source) }
+            var back = self.inbox.value.sender()
+            back.send(GenIn.ProviderStage(x, z, encode_recorded_chunk_stage(stage, id, before, chunk, vanilla)))
+        }
+        return result
+    }
+
+    fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>) -> StartOutput? {
+        return self.inner.value.replace_starts(x, z, states, chunk, vanilla)
+    }
+
+    fn record_starts(self, x: i32, z: i32, result: StartOutput) {
+        let bytes = encode_recorded_starts(RecordedStarts { id: result.id.copy(), output: result.bytes.copy(), rejected: result.rejected.copy() })
+        var back = self.inbox.value.sender()
+        back.send(GenIn.ProviderStage(x, z, bytes))
+    }
     fn capacity(self) -> bool { return self.inner.value.capacity() }
     fn queue(self, joining: bool) { self.inner.value.queue(joining) }
     fn batch(self, opening: bool) { self.inner.value.batch(opening) }

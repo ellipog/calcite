@@ -63,16 +63,19 @@ import plugin.service_host.{Snapshot as PluginSnapshot}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ITEM_CONSUMED, EVENT_PLAYER_CHAT, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_ITEM_CONSUMED, EVENT_PLAYER_CHAT, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.abi_v1.{EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_RESPAWN}
 import plugin.loader.{EventOutcome}
 import plugin.resource_assets.{Assets, Pack as PluginPackZip, merge as merge_plugin_assets}
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
 import plugin.host.{NetCall, NetSubject, Post}
+import plugin.host.{PacketFx}
+import plugin.abi_v1.{Vec3 as AbiVec3}
 import plugin.host.{InventoryChange, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, player_slot_id}
 import plugin.host.{BlockWrite, EntityDraws, LentWorlds, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, mob_handle}
-import plugin.abi_v1.{BlockBox}
+import plugin.abi_v1.{BlockBox, BlockPos as PluginBlockPos}
+import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
 import plugin.isolation.{Clocked}
 import plugin.stats.{NO_PLUGIN, PluginRow, PluginTick, SLOT_COMMAND, SLOT_MOB_ACT, SLOT_MOB_GOAL, SLOT_MOB_SENSE, SLOT_RPC, SLOT_SUGGEST, slot_name as plugin_slot_name}
@@ -143,7 +146,7 @@ import server.layout.{Layout, Placed}
 import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
 import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FillRow, FullChange, Heard, Level, LevelEvent, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, collect_ticket_anchors, promotion_order, region_about, section_key}
-import server.link.{AdoptionStep, FileRead, InPass, Input, Link, Report, StreamOutcome, pack_publication}
+import server.link.{AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateRequest, Report, StreamOutcome, pack_publication}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, needs_stamp, read_function, stamped}
 import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
 import server.log.{Entry, Level as LogLevel, Log, Look}
@@ -164,7 +167,7 @@ import server.entity_regions.{EntityRegions}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{StoreEvent, journal_kept_unflushed, plugin_pack_source, restart_stores}
 import server.i18n.{log_queue_too_deep, log_sets_too_deep}
-import server.i18n.{log_plugin_asset_conflict, log_plugin_resource_pack}
+import server.i18n.{log_plugin_asset_conflict, log_plugin_resource_pack, plugin_invalid_provider_starts}
 import plugin.abi_v1.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, CALL_KIND_CALLBACK, EntityInteractCall, EntityTickCall, REGISTRY_BLOCK}
 import plugin.callbacks.{delay_of, handled as answered_handled}
 import plugin.stats.{SLOT_CALLBACK}
@@ -179,7 +182,7 @@ import server.waypoints.{Beacon, DimBounds, PeerLookup, PeerView, Told, ToldBatc
 import std.c.{CLibrary}
 import std.io.{is_terminal}
 import std.crypto.{RsaPublicKey, X25519Key, compare_digest}
-import std.bytes.{hex as bytes_hex, put_u32_le, u64_le}
+import std.bytes.{hex as bytes_hex, put_u32_le, put_u64_le, u64_le}
 import std.hash.{Algorithm, digest}
 import std.net.{Conn, Event, Net, NetError, Address, Ip, Waker, close_socket}
 import std.process.{memory as process_memory, memory_limit as process_memory_limit, processors as process_processors}
@@ -209,6 +212,7 @@ import storage.world_gen.{world_gen_id}
 import world.dragon.{BODY as DRAGON_BODY, HEAD as DRAGON_HEAD, HOLDING_PATTERN, part_size}
 import world.dragon_fight.{ARENA_REACH, BEAMS_Y, CRYSTAL_SCANS, DragonFight, GATEWAY_Y as FIGHT_GATEWAY_Y, HIGHEST, LOWEST, PILLAR_BLAST, PILLAR_CLEARED, PILLAR_TICKS, PLAYER_SCANS, DRAGON_TICKS, PREPARING_PILLARS, PREPARING_TICKS, RESPAWN_START, SUMMONING_DRAGON, SUMMONING_PILLARS, SUMMON_ROAR, UNSEEN_TICKS, saved_id as fight_id}
 import world.border.{Border, BorderSettings, max_size, saved_id as border_id}
+import protocol.play.{ClientboundInitializeBorder}
 import world.clocks.{saved_id as clocks_id}
 import world.chunk.{BlockStates, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WORLD_SURFACE}
 import world.brain.{MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER}
@@ -814,6 +818,8 @@ struct Connection {
     // The plugins' fake entities and holograms it's shown, empty where no plugin shows it one
     // (CAL-2075).
     fake_entities: FakeEntities = FakeEntities {}
+    virtual_camera: i32? = none
+    virtual_borders: SortedMap<u64, ClientboundInitializeBorder> = SortedMap<u64, ClientboundInitializeBorder>()
     virtual_hud: SortedMap<u64, HudView> = SortedMap<u64, HudView>()
 }
 
@@ -5300,6 +5306,7 @@ pub struct Network {
     // `connections` meanwhile, so what's sent to all who see something can be sent them too where
     // vanilla's would (CAL-214).
     playing_slot: usize? = none
+    death_event_client: u64 = 0
     post_reload: bool = false
     // Where the library starts among `functions`: after the ones `/reload` replaced while the
     // command queue or the loops that run `#minecraft:tick`'s and those scheduled,
@@ -8914,12 +8921,35 @@ impl Network {
         self.choosing_spawn = true
         if self.levels[0].generates() and self.world.dims[0].flat_spawn == none {
             self.spawn_pending = true
+            if let pos = self.link.replay_opening_spawn() {
+                self.found_spawn(pos)
+                return
+            }
+            if let pos = self.provider_spawn() {
+                self.link.spawn_found(pos, opening: true)
+                self.found_spawn(pos)
+                return
+            }
             self.levels[0].ask_spawn()
         } else {
             // A flat Overworld's, found in its ground (CAL-500), or the debug world's (CAL-499).
             let pos = self.world.dims[0].flat_spawn ?? self.respawn.pos
             self.found_spawn(pos)
         }
+    }
+
+    fn provider_spawn(mut self) -> BlockPos? {
+        if self.link.replaying() { return none }
+        let driver = mut self.driver.value else return none
+        let world = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+        var args = List<u8>()
+        put_u64_le(mut args, world)
+        let out = driver.host.worldgen_position(world, WORLDGEN_SPAWN, args) else return none
+        if out.fault != none or out.code() < 0 { return none }
+        let pos = PluginBlockPos.decode(out.output) else return none
+        let (min_y, height) = (self.world.dims[0].min_y, self.world.dims[0].height)
+        if pos.x < -30000000 or pos.x >= 30000000 or pos.z < -30000000 or pos.z >= 30000000 or pos.y < min_y or pos.y >= min_y + height { return none }
+        return some(BlockPos { x: pos.x, y: pos.y, z: pos.z })
     }
 
     // `setupDebugLevel`, as a new debug world is made (CAL-499, CAL-1541): its difficulty locked,
@@ -9085,6 +9115,9 @@ impl Network {
                     for loc in Locale.all() { words.push(line.words(loc)) }
                     alerts.push(words)
                 }
+            }
+            if let Look.InvalidProviderStarts(id, x, z, reason) = e.look {
+                alerts.push(Locale.all().map(|loc| plugin_invalid_provider_starts(loc, id, x, z, reason)))
             }
         }
         self.logs.clear()
@@ -21804,7 +21837,7 @@ impl Network {
                 con.received += 1
                 if not on_server_thread_play(p) {
                     self.sequences_to(con.player.dim)
-                    let open = self.play_packet(mut con, p, now)
+                    let open = self.client_play_packet(mut con, p, now)
                     self.make_drops_for(mut con)
                     self.packet_callbacks(mut con)
                     return open
@@ -25338,6 +25371,80 @@ impl Network {
         if let d = mut self.driver.value { d.host.bindings.inventories = some(Shared(inventories)) }
     }
 
+    fn entity_death_event(mut self, d: usize, sight: MobSight, credit: (i64, i64)?, stacks: List<Tag>, reward: i32, star: bool) -> EventOutcome {
+        let entity = mob_snapshot(sight, entry_handle(REGISTRY_ENTITY_TYPE, sight.kind).raw)
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("entity"), Tag.Long(i64.wrap(entity.entity)))
+        if let who = credit {
+            if let slot = self.connected_slot_of_uuid_anywhere(who) {
+                if let killer = self.connections[slot] {
+                    if not killer.closing and not killer.gone {
+                        fields.insert(String("killer"), Tag.Long(i64.wrap(plugin_player(killer))))
+                        if let stack = weapon_of(killer) { fields.insert(String("weapon"), stack) }
+                    }
+                }
+            }
+        }
+        var drops = stacks.copy()
+        if star { drops.push(item_stack(String("minecraft:nether_star"))) }
+        fields.insert(String("drops"), Tag.List(drops))
+        fields.insert(String("xp"), Tag.Int(reward))
+        let ok(input) = frame_event(fields) else return EventOutcome()
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, owners) = self.player_directory(slots, false, mut joined, true)
+        let worlds = Shared(self.plugin_worlds())
+        self.bind_player_inventories(directory.value)
+        var outcome = EventOutcome()
+        if let driver = mut self.driver.value {
+            driver.host.bindings.region = if let o = owners { o.value.of(d, i32.saturate(sight.x.floor()) >> 4, i32.saturate(sight.z.floor()) >> 4) } else { GLOBAL }
+            driver.host.bindings.region_world = AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw
+            driver.host.bindings.worlds = some(worlds)
+            driver.host.bindings.levels = some(LentLevels.of(self.levels))
+            driver.host.bindings.owners = owners
+            driver.host.bindings.online = some(directory)
+            driver.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
+            driver.host.bindings.dying_entity = some(entity)
+            driver.host.client = self.death_event_client
+            outcome = driver.host.dispatch_fields(EVENT_ENTITY_DEATH, SCOPE_REGION, input)
+            driver.host.clear_region()
+            driver.host.bindings.dying_entity = none
+            driver.host.bindings.inventories = none
+            driver.host.bindings.online = none
+            driver.host.bindings.profiles = none
+            driver.host.bindings.owners = none
+            driver.host.bindings.worlds = none
+            driver.host.bindings.levels = none
+        }
+        self.queue_plugin_writes()
+        return outcome
+    }
+
+    fn emit_death_items(mut self, d: usize, at: (f64, f64, f64), stacks: List<Tag>, star: bool, outcome: EventOutcome) {
+        let (x, y, z) = at
+        if outcome.changed("drops") {
+            if let Tag.List(edited) = outcome.field("drops") ?? Tag.End {
+                var lasting = star
+                let nether_star = item_stack(String("minecraft:nether_star"))
+                for stack in edited {
+                    if lasting and stack.java_equals(nether_star) {
+                        self.levels[d].add_lasting(x, y, z, stack.copy())
+                        lasting = false
+                    } else {
+                        self.levels[d].add_dropped(x, y, z, stack.copy())
+                    }
+                }
+                return
+            }
+        }
+        for stack in stacks {
+            self.levels[d].add_dropped(x, y, z, stack.copy())
+        }
+        if star {
+            self.levels[d].add_lasting(x, y, z, item_stack(String("minecraft:nether_star")))
+        }
+    }
+
     // The item codecs plugins check stacks with, once the world has its registries.
     fn bind_plugin_items(mut self) {
         let missing = if let d = self.driver.value { d.host.bindings.items == none } else { false }
@@ -25738,6 +25845,7 @@ impl Network {
                 let slot = self.plugin_slot(raw) else return
                 _ = self.transfer_player(slot, host.copy(), port)
             },
+            PlayerChange.Fx(target, world, at, effect) => self.plugin_fx(target, world, at, effect),
             PlayerChange.Level(raw, level) => {
                 let slot = self.plugin_slot(raw) else return
                 var c = self.connections[slot].take() else return
@@ -25753,6 +25861,42 @@ impl Network {
                 self.connections[slot] = some(c)
                 if changed { self.permissions_changed(id) }
             },
+        }
+    }
+
+    fn plugin_fx(mut self, target: u64?, world: u64, at: AbiVec3, effect: PacketFx) {
+        let dim = usize((AbiHandle { raw: world }).index())
+        if dim >= self.levels.len() { return }
+        let slot = if let raw = target {
+            let i = self.plugin_slot(raw) else return
+            if not self.playing(i) or self.connections[i]!.player.dim != dim { return }
+            some(i)
+        } else { none }
+        let (packet, range, centered) = match effect {
+            PacketFx.Sound(name, volume, pitch) => {
+                let id = self.sound_id(name)
+                if id < 0 { return }
+                var random = self.levels[dim].lend_level_random()
+                let seed = random.next_long()
+                self.levels[dim].give_back_level_random(random)
+                let p = ClientboundSound { sound: SoundHolder { id: id + 1 }, source: 0, x: i32.saturate(at.x * 8.0), y: i32.saturate(at.y * 8.0), z: i32.saturate(at.z * 8.0), volume: volume, pitch: pitch, seed: seed }
+                (encode_play(p), 16.0 * f64(volume.max(1.0f32)), false)
+            },
+            PacketFx.Particles(name, spread, count, speed) => {
+                let id = self.particle_id(name)
+                if id < 0 { return }
+                let p = ClientboundLevelParticles { particle: Particle { id: id, option: [] }, override_limiter: false, always_show: false, x: at.x, y: at.y, z: at.z, x_dist: f32.nearest(spread.x), y_dist: f32.nearest(spread.y), z_dist: f32.nearest(spread.z), x_speed: speed, y_speed: speed, z_speed: speed, count: count, randomization: 0 }
+                (encode_play(p), 32.0, true)
+            },
+        }
+        if let i = slot {
+            var c = self.connections[i].take() else return
+            self.send_bytes(mut c, packet)
+            self.connections[i] = some(c)
+        } else {
+            for i in 0..self.connections.len() {
+                if self.playing(i) { self.hear_slot(i, dim, packet, at.x, at.y, at.z, range, -1, centered) }
+            }
         }
     }
 
@@ -27189,8 +27333,8 @@ impl Network {
     // `updateJoiningPlayer` sends it.
     fn level_info(mut self, con: mut Connection) {
         let d = con.player.dim
-        let border = self.world.dims[d].border.packet()
-        self.send(mut con, border, State.Play)
+        let border = visible_border(con.virtual_borders) ?? self.world.dims[d].border.packet()
+        self.send(mut con, border, State.Play, virtual_view: true)
         let time = ClientboundSetTime { game_time: self.world.game_time, clocks: self.world.clocks.updates(self.world.advance_time) }
         self.send(mut con, time, State.Play)
         // The spawn moved inside the border, `getRespawnData` (CAL-705).
@@ -47946,16 +48090,21 @@ impl Network {
     // entity ID, where they're in their slot, as a heart they broke has it (CAL-412).
     fn kill_creaking_by(mut self, d: usize, u: (i64, i64), player: i32) {
         var dealt: Damage? = none
+        let previous = self.death_event_client
+        var client = previous
         if let lf = self.living_facts {
             if let slot = self.slot_of_entity(player) {
                 if let c = self.connections[slot] {
                     let who = player_id(c)
                     dealt = some(Damage.player_attack(lf.damage, player, c.player.x, c.player.y, c.player.z, (who.most, who.least), c.player.abilities.instabuild))
+                    if self.hooks.has(EVENT_ENTITY_DEATH) { client = plugin_player(c) }
                 }
             }
         }
         if let source = dealt {
+            self.death_event_client = client
             self.kill_creaking(d, u, source)
+            self.death_event_client = previous
         }
     }
 
@@ -57023,13 +57172,17 @@ impl Network {
         for _ in 0..death.unequips {
             self.post_by_entity(d, "minecraft:unequip", (x, y, z), by)
         }
-        for stack in stacks {
-            self.levels[d].add_dropped(x, y, z, stack.copy())
+        var outcome = EventOutcome()
+        if self.plugins_listen(EVENT_ENTITY_DEATH) {
+            let sight = self.entities[d]!.list.mob_sight(id)
+            let credit = if death.player_killed { death.killed_by } else { none }
+            if let m = sight {
+                outcome = self.entity_death_event(d, m, credit, stacks, reward, death.star)
+            }
         }
-        // A wither's nether star, after what it wears, `WitherBoss.dropCustomDeathLoot`, its
-        // lifetime extended, `setExtendedLifetime` (CAL-401).
-        if death.star {
-            self.levels[d].add_lasting(x, y, z, item_stack(String("minecraft:nether_star")))
+        self.emit_death_items(d, (x, y, z), stacks, death.star, outcome)
+        if outcome.changed("xp") {
+            if let Tag.Int(xp) = outcome.field("xp") ?? Tag.End { reward = xp }
         }
         for value in orb_values(reward) {
             let pick = self.levels[d].next_int_below(40)
@@ -85277,6 +85430,15 @@ impl Network {
         return false
     }
 
+    fn client_play_packet(mut self, con: mut Connection, p: PlayIn, now: u64) -> bool {
+        if not self.hooks.has(EVENT_ENTITY_DEATH) { return self.play_packet(mut con, p, now) }
+        let previous = self.death_event_client
+        self.death_event_client = plugin_player(con)
+        let open = self.play_packet(mut con, p, now)
+        self.death_event_client = previous
+        return open
+    }
+
     // A play packet, at `now`, as the play listener's handlers and those it shares with
     // configuration. False when the connection is to close.
     fn play_packet(mut self, con: mut Connection, p: PlayIn, now: u64) -> bool {
@@ -86032,6 +86194,11 @@ impl Network {
     fn attack_deferred(mut self) {
         let (slot, id) = self.attacking.take() else return
         let d = self.slot_dim(slot) else return
+        let previous = self.death_event_client
+        if self.hooks.has(EVENT_ENTITY_DEATH) {
+            let client = if let con = self.connections[slot] { plugin_player(con) } else { previous }
+            self.death_event_client = client
+        }
         let es = self.take_entities(d)
         let stand = es.list.is_stand(id)
         let mob = es.list.is_mob(id)
@@ -86074,6 +86241,7 @@ impl Network {
         // What the rest of the attack granted with the level's entities out, a sweep's, an armor
         // stand's or a vehicle's, given as it ends (CAL-1240).
         self.grants_due_slots()
+        self.death_event_client = previous
     }
 
     // `Player.attack` on the mob `id` of the level `d` by the player in the slot `slot` (D416). A
@@ -91161,22 +91329,29 @@ impl Network {
             self.post_by_entity(d, "minecraft:unequip", (x, y, z), by)
         }
         mob.unequips = 0
-        for stack in stacks {
-            self.levels[d].add_dropped(x, y, z, stack.copy())
-        }
-        // `WitherBoss.dropCustomDeathLoot`: drops a nether star with extended lifetime whenever
-        // `shouldDropLoot(level)` is true (CAL-1479).
-        if drops and mob.species == WITHER_BOSS {
-            self.levels[d].add_lasting(x, y, z, item_stack(String("minecraft:nether_star")))
-        }
-        if not caught and killed_by_player and mob.experience_drops() and mob.mob_drops and not mob.xp_consumed {
+        let star = drops and mob.species == WITHER_BOSS
+        let earns_xp = not caught and killed_by_player and mob.experience_drops() and mob.mob_drops and not mob.xp_consumed
+        let listens = self.plugins_listen(EVENT_ENTITY_DEATH)
+        if not listens { self.emit_death_items(d, (x, y, z), stacks, star, EventOutcome()) }
+        var reward = 0
+        if earns_xp {
             let base = mob.reward_early.take() ?? mob.experience_reward()
             let dying = self.raider_looted(d, some(self.mob_brief_in_by(d, es.list, mob, con)), in_raid, x, y, z) ?? self.mob_brief_in_by(d, es.list, mob, con)
-            let reward = self.experience_by(d, worn_by(con), mut mob.living.body.random, dying, (x, y, z), base)
-            for value in orb_values(reward) {
-                let pick = self.levels[d].next_int_below(40)
-                self.levels[d].add_orb(x, y, z, value, pick)
+            reward = self.experience_by(d, worn_by(con), mut mob.living.body.random, dying, (x, y, z), base)
+        }
+        if listens {
+            let credit = if killed_by_player { mob.living.hurt_by_player } else { none }
+            let lent = self.lend_player(con)
+            let outcome = self.entity_death_event(d, sight_of(mob), credit, stacks, reward, star)
+            self.take_lent(mut con, lent)
+            self.emit_death_items(d, (x, y, z), stacks, star, outcome)
+            if outcome.changed("xp") {
+                if let Tag.Int(xp) = outcome.field("xp") ?? Tag.End { reward = xp }
             }
+        }
+        for value in orb_values(reward) {
+            let pick = self.levels[d].next_int_below(40)
+            self.levels[d].add_orb(x, y, z, value, pick)
         }
         mob.lie_dying()
         // `AbstractVillager.die`: `stopTrading()` immediately on death (CAL-1440).
@@ -93587,9 +93762,15 @@ impl Network {
                 if self.plugins_listen(EVENT_PLAYER_CHANGE_WORLD) {
                     source.client = plugin_player(self.connections[slot]!)
                 }
+                let previous = self.death_event_client
+                if self.hooks.has(EVENT_ENTITY_DEATH) {
+                    let client = if let player = self.connections[slot] { plugin_player(player) } else { previous }
+                    self.death_event_client = client
+                }
                 self.task_begun()
                 self.run_command(source, text, signed)
                 self.task_ended()
+                self.death_event_client = previous
                 ran = true
             }
         }
@@ -93778,7 +93959,7 @@ impl Network {
                 Inbound.Configuration(p) => self.configuration_packet(mut con, p, now),
                 Inbound.Play(p) => {
                     is_play = true
-                    self.play_packet(mut con, p, now)
+                    self.client_play_packet(mut con, p, now)
                 },
             }
             self.playing_slot = none
@@ -109113,6 +109294,36 @@ impl Network {
         return sought_of(a.key, a.tag)
     }
 
+    fn provider_locate(mut self, a: Locating) -> LocateAnswer {
+        let key = if a.tag { "#{a.key.to_string()}" } else { a.key.to_string() }
+        let asked = LocateRequest { dim: a.dim, structure: key.copy(), from: BlockPos { x: a.x, y: a.y, z: a.z } }
+        var live: LocateAnswer? = none
+        if not self.link.replaying() {
+            if let driver = mut self.driver.value {
+                let world = AbiHandle.make(HANDLE_WORLD, u32.wrap(a.dim), 1).raw
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert("structure", Tag.Str(key.copy()))
+                fields.insert("from", Tag.IntArray([a.x, a.y, a.z]))
+                var args = List<u8>()
+                if let ok = Tag.Compound(fields).write_any(mut args) {
+                    if let out = driver.host.worldgen_position(world, WORLDGEN_LOCATE, args) {
+                        live = some(LocateAnswer.Vanilla)
+                        if out.fault == none and out.code() >= 0 {
+                            if out.output.is_empty() {
+                                live = some(LocateAnswer.Missing)
+                            } else if let pos = PluginBlockPos.decode(out.output) {
+                                if pos.x >= -30000000 and pos.x < 30000000 and pos.z >= -30000000 and pos.z < 30000000 {
+                                    live = some(LocateAnswer.Found(BlockPos { x: pos.x, y: pos.y, z: pos.z }))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return self.link.worldgen_locate(asked, live)
+    }
+
     // Searches for what `ask` is for in its dimension, and on in the next where none's placed
     // there (D600): on the generator's thread, waited for `LOCATE_WAIT_NANOS`, then kept for
     // `locates_in`, the tick let go on, and 0 given. A result an `execute store` or a function
@@ -109133,6 +109344,17 @@ impl Network {
                     return distance
                 }
                 continue
+            }
+            if not a.biome {
+                let found: Nearest? = match self.provider_locate(a) {
+                    LocateAnswer.Vanilla => none,
+                    LocateAnswer.Missing => some(Nearest { placed: true }),
+                    LocateAnswer.Found(pos) => some(Nearest { placed: true, at: some((pos.x, pos.y, pos.z)), structure: a.key.to_string() }),
+                }
+                if let result = found {
+                    if let distance = try self.located(mut a, result) { return distance }
+                    continue
+                }
             }
             var got: Nearest? = none
             if a.source.callback == 0 {
@@ -129838,14 +130060,14 @@ impl Network {
         }
     }
 
-    fn send<T: Wire + Packet>(mut self, con: mut Connection, p: T, state: State, hud: bool = false) {
+    fn send<T: Wire + Packet>(mut self, con: mut Connection, p: T, state: State, hud: bool = false, virtual_view: bool = false) {
         var w = packet_writer(self.world.registries)
         write_packet(p, state, mut w)
         if let problem = w.problem() {
             self.unwritten(mut con, state, T.id(state), problem)
             return
         }
-        self.send_bytes_as(mut con, w.into_bytes(), false, hud)
+        self.send_bytes_as(mut con, w.into_bytes(), false, hud, virtual_view)
     }
 
     // A packet of the ID `id` in `state` that couldn't be written, `problem`, sent the player
@@ -129876,7 +130098,7 @@ impl Network {
     }
 
     // `send_bytes`, of a packet that already has the client's IDs where `translated`.
-    fn send_bytes_as(mut self, con: mut Connection, packet: own List<u8>, translated: bool, hud: bool = false) {
+    fn send_bytes_as(mut self, con: mut Connection, packet: own List<u8>, translated: bool, hud: bool = false, virtual_view: bool = false) {
         // A packet a plugin built, which no interception sees, is this one alone (CAL-2072).
         let plugins_own = self.plugin_bytes
         self.plugin_bytes = false
@@ -129899,6 +130121,10 @@ impl Network {
         }
         if con.outbound == State.Play {
             let pid = leading_varint(packet)
+            if not virtual_view {
+                if not con.virtual_borders.is_empty() and border_update(pid) { return }
+                if con.virtual_camera != none and pid == ClientboundSetCamera.id(State.Play) { return }
+            }
             if not hud and not con.virtual_hud.is_empty() {
                 if pid == ClientboundSetDisplayObjective.id(State.Play) and hud_sidebar(con.virtual_hud) != none {
                     if second_varint(packet) != 0 and second_varint(packet) != 2 { return }
@@ -129934,6 +130160,7 @@ impl Network {
                     if con.fake_entities.spawned_as(wire) {
                         self.send(mut con, ClientboundRemoveEntities { entity_ids: [wire] }, State.Play)
                         _ = con.fake_entities.move_off(wire, con.player.entity_id)
+                        if con.virtual_camera == some(wire) { self.refresh_virtual_camera(mut con) }
                     }
                     con.fake_entities.take(wire)
                 }
@@ -129942,6 +130169,7 @@ impl Network {
                     if con.fake_entities.any_taken() { con.fake_entities.removed(removed_entity_ids(packet)) }
                 } else if pid == ClientboundRespawn.id(State.Play) or pid == ClientboundStartConfiguration.id(State.Play) {
                     con.fake_entities.forget_all()
+                    if con.virtual_camera != none { self.refresh_virtual_camera(mut con) }
                 }
             }
         }
@@ -130106,6 +130334,8 @@ impl Network {
                 VirtualOp.Show(id, who, spec) => {
                     if let h = spec.hud {
                         self.set_hud(id, some([who]), some(h.display.copy()), false)
+                    } else if let border = spec.border {
+                        self.change_virtual_border(id, some([who]), some(border), false)
                     } else if spec.entity == none {
                         self.show_fakes(id, [who], spec, false)
                     } else {
@@ -130113,6 +130343,7 @@ impl Network {
                     }
                 },
                 VirtualOp.Hide(id, who) => {
+                    self.change_virtual_border(id, some([who]), none, true)
                     self.set_hud(id, some([who]), none, true)
                     self.hide_fakes(id, some([who]))
                     self.hide_fake_entity(id, some([who]))
@@ -130123,6 +130354,8 @@ impl Network {
                 VirtualOp.Change(id, spec, viewers) => {
                     if let h = spec.hud {
                         self.set_hud(id, some(viewers.copy()), some(h.display.copy()), true)
+                    } else if let border = spec.border {
+                        self.change_virtual_border(id, some(viewers.copy()), some(border), true)
                     } else if spec.entity == none {
                         self.show_fakes(id, viewers, spec, true)
                     } else {
@@ -130130,6 +130363,7 @@ impl Network {
                     }
                 },
                 VirtualOp.Gone(id, _) => {
+                    self.change_virtual_border(id, none, none, true)
                     self.set_hud(id, none, none, true)
                     self.hide_fakes(id, none)
                     self.hide_fake_entity(id, none)
@@ -130147,6 +130381,41 @@ impl Network {
             self.connections[slot] = some(con)
         }
         self.fake_entities_shown = any
+    }
+
+    fn change_virtual_border(mut self, id: u64, viewers: List<Uuid>?, border: ClientboundInitializeBorder?, shown_only: bool) {
+        for slot in 0..self.connections.len() {
+            let sees = if let c = self.connections[slot] {
+                (not shown_only or c.virtual_borders.contains(id)) and (if let v = viewers { viewer_of(c, v) } else { true })
+            } else { false }
+            if not sees { continue }
+            var con = self.connections[slot].take() else continue
+            let was = visible_border(con.virtual_borders)
+            if let b = border {
+                con.virtual_borders.insert(id, b)
+            } else {
+                _ = con.virtual_borders.remove(id)
+            }
+            let next = visible_border(con.virtual_borders)
+            if was != next and con.outbound == State.Play {
+                let shown = next ?? self.world.dims[con.player.dim].border.packet()
+                self.send(mut con, shown, State.Play, virtual_view: true)
+            }
+            self.connections[slot] = some(con)
+        }
+    }
+
+    fn refresh_virtual_camera(mut self, con: mut Connection) {
+        var next: i32? = none
+        for id in con.fake_entities.ids() {
+            if let e = con.fake_entities.get(id) {
+                if e.camera and e.spawned { next = some(e.wire) }
+            }
+        }
+        if con.virtual_camera == next { return }
+        con.virtual_camera = next
+        let camera = next ?? camera_id(con)
+        self.send(mut con, ClientboundSetCamera { camera_id: camera }, State.Play, virtual_view: true)
     }
 
     fn set_hud(mut self, id: u64, viewers: List<Uuid>?, view: HudView?, shown_only: bool) {
@@ -130292,7 +130561,6 @@ impl Network {
             if let h = spec.hud { self.change_hud(mut con, id, some(h.display.copy())) }
         }
     }
-
     // What `con`, a player a hot restart carried, was shown of the plugins' fake blocks as the old
     // process let go: each object still kept laid over what it's sent from now, which its client
     // shows already; and, where `resend`, as its client keeps its chunks, the blocks of objects
@@ -130306,6 +130574,8 @@ impl Network {
         for (id, spec) in kept {
             if spec.hud != none {
                 continue
+            } else if let b = spec.border {
+                con.virtual_borders.insert(id, b)
             } else if spec.entity != none {
                 let shown = self.fake_entity_shown(spec) else continue
                 con.fake_entities.put(id, shown)
@@ -130315,6 +130585,20 @@ impl Network {
             }
         }
         if not resend { return }
+        var restore_border = not con.virtual_borders.is_empty()
+        for (_, spec) in stale {
+            if spec.border != none { restore_border = true }
+            if let e = spec.entity {
+                if e.camera {
+                    let camera = camera_id(con)
+                    self.send(mut con, ClientboundSetCamera { camera_id: camera }, State.Play, virtual_view: true)
+                }
+            }
+        }
+        if restore_border {
+            let border = visible_border(con.virtual_borders) ?? self.world.dims[con.player.dim].border.packet()
+            self.send(mut con, border, State.Play, virtual_view: true)
+        }
         var touched = List<FakeSpot>()
         for (_, spec) in stale {
             let d = self.world_index(spec.world) else continue
@@ -130377,7 +130661,7 @@ impl Network {
         p.data.set_flag(SHARED_FLAGS, INVISIBLE_FLAG, e.invisible)
         p.data.set(POSE_ID, Value.Number(e.pose))
         p.data.clear_dirty()
-        return some(ShownEntity { dim: self.world_index(spec.world), x: e.x, y: e.y, z: e.z, yaw: e.yaw, pitch: e.pitch, type_id: e.type_id, spawn_data: e.data, range: e.range, eid: e.eid, wire: e.eid, data: p.data.copy(), display: p.display() })
+        return some(ShownEntity { dim: self.world_index(spec.world), x: e.x, y: e.y, z: e.z, yaw: e.yaw, pitch: e.pitch, type_id: e.type_id, spawn_data: e.data, range: e.range, eid: e.eid, wire: e.eid, data: p.data.copy(), display: p.display(), camera: e.camera })
     }
 
     // Shows object `id`'s fake entity, `spec`'s, to `viewers`, or, where `shown_only`, what it
@@ -130436,6 +130720,7 @@ impl Network {
             if not sees { continue }
             var con = self.connections[slot].take() else continue
             if let wire = con.fake_entities.remove(id) {
+                if con.virtual_camera == some(wire) { self.refresh_virtual_camera(mut con) }
                 self.send(mut con, ClientboundRemoveEntities { entity_ids: [wire] }, State.Play)
             }
             self.connections[slot] = some(con)
@@ -130485,6 +130770,7 @@ impl Network {
                 con.fake_entities.set_spawned(id, false)
             }
         }
+        self.refresh_virtual_camera(mut con)
         if not removed.is_empty() {
             self.send(mut con, ClientboundRemoveEntities { entity_ids: removed }, State.Play)
         }
@@ -138149,11 +138435,26 @@ fn faked_packet(con: Connection, pid: i32, fake_add: bool) -> bool {
     if con.outbound != State.Play { return false }
     if fake_add { return true }
     if not con.fakes.is_empty() and overlaid(pid) { return true }
+    if not con.virtual_borders.is_empty() and border_update(pid) { return true }
+    if con.virtual_camera != none and pid == ClientboundSetCamera.id(State.Play) { return true }
     if not con.virtual_hud.is_empty() and (pid == ClientboundSetDisplayObjective.id(State.Play) or pid == ClientboundSetPlayerTeam.id(State.Play)) { return true }
     // What `send_bytes` checks against the plugins' fake entities (CAL-2075).
     let play = State.Play
     let shows = not con.fake_entities.is_empty() or con.fake_entities.any_taken()
     return shows and (pid == ClientboundAddEntity.id(play) or pid == ClientboundRemoveEntities.id(play) or pid == ClientboundRespawn.id(play) or pid == ClientboundStartConfiguration.id(play))
+}
+
+fn visible_border(borders: SortedMap<u64, ClientboundInitializeBorder>) -> ClientboundInitializeBorder? {
+    var last: ClientboundInitializeBorder? = none
+    for (_, border) in borders { last = some(border) }
+    return last
+}
+
+fn border_update(pid: i32) -> bool {
+    let play = State.Play
+    return pid == ClientboundInitializeBorder.id(play) or pid == ClientboundSetBorderCenter.id(play) or
+        pid == ClientboundSetBorderSize.id(play) or pid == ClientboundSetBorderLerpSize.id(play) or
+        pid == ClientboundSetBorderWarningDelay.id(play) or pid == ClientboundSetBorderWarningDistance.id(play)
 }
 
 // Whether a play packet of ID `pid` spawns an entity with one of the plugins' fake entities'
