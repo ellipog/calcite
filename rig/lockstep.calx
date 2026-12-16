@@ -5,7 +5,7 @@ module rig.lockstep
 //
 //     calx rig/lockstep.calx [--bots 4] [--seconds 20] [--workers 8] [--sessions 2]
 //                            [--world DIR] [--server EXE] [--swarm EXE]
-//                            [--terrain | --mob-ai | --hooks | --virtual | --combat | --block-rules | --fluid-rules]
+//                            [--terrain | --mob-ai | --hooks | --virtual | --combat | --block-rules | --fluid-rules | --spawning]
 //
 // The server is Calcite's release build, recording its inputs, in a new world of a fixed seed in
 // build/lockstep/<platform>/, with `chunk-workers` threads generating, reading and lighting chunks
@@ -60,10 +60,11 @@ module rig.lockstep
 // block under it, live. As with --mob-ai, the layers' lines are only read from the recording; none
 // may be disabled, and each has to have logged that it was called.
 
-import rig.runner.servers.{players_json}
+import rig.runner.servers.{DATA_VERSION, players_json}
 import std.cli.{cli}
 import std.env.{variable}
 import std.fs.{absolute, copy_dir_all, exists, glob, is_file, make_dir_all, metadata, open_read, remove_dir_all, write_text}
+import std.nbt.{NbtFile, Tag}
 import std.path
 import std.process.{Child, Command, Stdio}
 import std.regex.{Regex}
@@ -134,6 +135,33 @@ fn call(ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
 // What the server logs as its host disables a plugin of the check's, and as a player joins.
 const DISABLED: str = "PLUGIN DISABLED: lockstep_"
 const JOINED: str = " logged in with entity id "
+const SPAWNING_IDS: [str; 2] = ["spawning_test", "spawning_wrap"]
+const SPAWNING_MARK: str = "] spawning op "
+const SPAWNING_FIXTURE: str = #"
+import calcite.abi
+import calcite.{LOG_LEVEL_INFO, PROVIDER_MODE_WRAP, PROVIDER_SPAWNING, STATUS_OK}
+import std.bytes.{u32_le}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var held = 0u64
+    let status = abi.provider_claim(ctx, PROVIDER_SPAWNING, String("minecraft:monster"), PROVIDER_MODE_WRAP, 0, mut held)
+    if status != STATUS_OK { return status }
+    return abi.provider_claim(ctx, PROVIDER_SPAWNING, String("minecraft:phantom"), PROVIDER_MODE_WRAP, 0, mut held)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, _kind: u32, held: u64, _len: u32) -> i32 {
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 or input.len() < 4 { return -51 }
+    let op = u32_le(input, 0)
+    if abi.log(ctx, LOG_LEVEL_INFO, "spawning op {op}") != STATUS_OK { return -52 }
+    var output = List<u8>()
+    let status = abi.provider_call_next(ctx, held, input, mut output)
+    if status < 0 { return status }
+    return abi.invocation_output(ctx, output)
+}
+"#
 
 // The mob AI layers' IDs (CAL-1800), each a plugin built from LAYERS, which says what each does.
 const OUTER_ID: str = "lockstep_outer"
@@ -671,6 +699,23 @@ fn made(dir: String) {
     }
 }
 
+fn disable_spawning_at_start(world: String) {
+    let dir = path.join(world, "world/data/minecraft")
+    made(dir.copy())
+    let file = path.join(dir, "game_rules.dat")
+    var saved = if is_file(file.copy()) {
+        NbtFile.open(file.copy())!.root
+    } else {
+        var empty = Tag.Compound(LinkedMap<String, Tag>())
+        _ = empty.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+        empty
+    }
+    var rules = saved.get(String("data")) ?? Tag.Compound(LinkedMap<String, Tag>())
+    _ = rules.insert(String("minecraft:spawn_mobs"), Tag.Byte(0))
+    _ = saved.insert(String("data"), rules)
+    NbtFile.new(saved).save(file)!
+}
+
 /// Puts a source plugin of each of `ids` in the world folder's plugins, built from `source`, with
 /// the SDK they build against, granted the capabilities `caps` lists, quoted, the manifest's lines
 /// `extra` after its own, and makes the bots, `bots` of them, operators, so the host tells them
@@ -854,7 +899,7 @@ fn said(id: String) -> String {
 /// saying it was called (CAL-1800, CAL-2186), the interceptions plugin's head turns, which come as
 /// bots see each other (CAL-2072), or any line naming the fake entity plugin (CAL-2075).
 fn checked(line: String) -> bool {
-    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD) or line.contains(POWER_MARK) or line.contains(FLUID_TICK) or line.contains(FLUID_SPREAD)
+    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD) or line.contains(FLUID_TICK) or line.contains(FLUID_SPREAD) or line.contains(SPAWNING_MARK) or line.contains(POWER_MARK)
 }
 
 /// Keeps a line of the server's, so a failure can show the last of them, and every one a session
@@ -871,6 +916,11 @@ fn keep(lines: mut List<String>, line: own String) {
     }
     for id in COMBAT_IDS {
         marks.push(said(String(id)))
+    }
+    if line.contains(SPAWNING_MARK) {
+        for id in SPAWNING_IDS {
+            for op in 0..2 { marks.push("{id}{SPAWNING_MARK}{op}") }
+        }
     }
     marks.extend([String(FLUID_TICK), String(FLUID_SPREAD)])
     for mark in marks {
@@ -956,6 +1006,12 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
         p.kill()
         die("lockstep: the server didn't say it was ready:\n{last(lines, 20)}")
     }
+    if args.spawning {
+        if let err(e) = p.write_text("gamerule advance_time false\ntime set 18000\n") {
+            p.kill()
+            die("lockstep: setting up spawning: {e}")
+        }
+    }
     if args.fluid_rules {
         if let err(e) = p.write_text("forceload add 0 0\nsetblock 2 100 2 minecraft:water\n") {
             p.kill()
@@ -976,6 +1032,7 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
     }
     var spread = false
     var wired = false
+    var spawning_ready = false
     loop {
         if let _ = b.try_wait() {
             break
@@ -984,6 +1041,13 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
             if args.block_rules and not wired and line.contains("bot0") and line.contains(JOINED) {
                 wired = true
                 p.write_text("execute at bot0 run fill ~-2 ~4 ~ ~2 ~4 ~ minecraft:stone\nexecute at bot0 run setblock ~1 ~5 ~ minecraft:redstone_wire\nexecute at bot0 run setblock ~2 ~5 ~ minecraft:redstone_lamp\nexecute at bot0 run setblock ~ ~5 ~ minecraft:lever[face=floor,facing=east,powered=false]\n")!
+            }
+            if args.spawning and not spawning_ready and line.contains(JOINED) {
+                if let err(e) = p.write_text("gamerule spawn_mobs true\ngamerule spawn_monsters false\ngamerule spawn_monsters true\n") {
+                    p.kill()
+                    die("lockstep: enabling spawning: {e}")
+                }
+                spawning_ready = true
             }
             if args.split and not spread and line.contains("bot1[/") and line.contains(JOINED) {
                 if let err(e) = p.write_text("tp bot1 1024 100 0\n") {
@@ -1157,6 +1221,8 @@ struct Args {
     combat: bool = false
     /// Records a redstone circuit with a power provider and replays it on one worker.
     block_rules: bool = false
+    /// Runs natural and due special provider callbacks, recording on one worker and comparing raw packet streams.
+    spawning: bool = false
     /// Runs a scheduled water source and its spread through a plugin on the tick thread.
     fluid_rules: bool = false
 }
@@ -1208,11 +1274,11 @@ pub fn main() {
     }
     let world = path.join(build_dir(), "world")
     var modes = 0
-    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat, args.block_rules, args.fluid_rules] {
+    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat, args.block_rules, args.fluid_rules, args.spawning] {
         if on { modes += 1 }
     }
     if modes > 1 {
-        die("lockstep: --terrain, --mob-ai, --hooks, --virtual, --combat --block-rules and --fluid-rules are separate checks; run them one at a time")
+        die("lockstep: --terrain, --mob-ai, --hooks, --virtual, --combat, --block-rules, --fluid-rules and --spawning are separate checks; run them one at a time")
     }
     if modes == 0 {
         let command = if let bin = variable("CALCITE_SAVE_REPLAY_BIN") {
@@ -1292,6 +1358,20 @@ pub fn main() {
         check(server.copy(), swarm.copy(), world.copy(), args, 1, args.workers, VIEW, ci_role, some(loaded))
         return
     }
+    if args.spawning {
+        var spawning = args.copy()
+        spawning.raw = true
+        spawning.pool = 1
+        fresh(world.copy(), spawning)
+        disable_spawning_at_start(world.copy())
+        var ids = List<String>()
+        for id in SPAWNING_IDS { ids.push(String(id)) }
+        let loaded = Loaded { calx: find_calx(), ids: ids, terrain: false }
+        plugin_world(world.copy(), args.bots, loaded.ids, SPAWNING_FIXTURE)
+        check(server, swarm, world, spawning, 1, 1, VIEW, ci_role, some(loaded))
+        println("same: spawning providers recorded on one worker and replayed on one and four")
+        return
+    }
     if args.fluid_rules {
         fresh(world.copy(), args)
         let loaded = Loaded { calx: find_calx(), ids: [String(FLUID_ID)], terrain: false }
@@ -1331,7 +1411,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         terrain = l.terrain
         hooks = l.hooks
         virtual = l.virtual
-        if not l.terrain and not l.hooks and not l.virtual and not l.block_rules and not args.fluid_rules { layers = l.ids.copy() }
+        if not l.terrain and not l.hooks and not l.virtual and not l.block_rules and not args.fluid_rules and not args.spawning { layers = l.ids.copy() }
         calx = some(l.calx.copy())
     }
     var combat = false
@@ -1401,6 +1481,19 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         }
         if showed != started {
             die("lockstep: session {session}: the fake entity plugin showed {showed} of {started} bots their fake entities:\n{last(server_lines, 40)}")
+        }
+    }
+    if args.spawning {
+        for line in server_lines {
+            if line.contains("PLUGIN DISABLED: spawning_") { die("lockstep: {line}") }
+        }
+        for id in SPAWNING_IDS {
+            for op in 0..2 {
+                let mark = "{id}{SPAWNING_MARK}{op}"
+                if not server_lines.any(|line| line.contains(mark)) {
+                    die("lockstep: no recorded {mark}:\n{last(server_lines, 40)}")
+                }
+            }
         }
     }
     if args.fluid_rules {
@@ -1485,11 +1578,12 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
     if args.raw {
         check_topology(server_lines, args.pool, args.split, args.actors)
         check_topology(tail, 1, args.split, args.actors)
-        let (matched, many, _) = replay(server, world.copy(), log.copy(), ci_role, calx, "replayed-many.packets", args.pool, args.actors)
+        let many_pool = if args.spawning { 4i64 } else { args.pool }
+        let (matched, many, _) = replay(server, world.copy(), log.copy(), ci_role, calx, "replayed-many.packets", many_pool, args.actors)
         if not matched {
-            die("lockstep: replay at pool={args.pool} diverged:\n{many.join("\n")}")
+            die("lockstep: replay at pool={many_pool} diverged:\n{many.join("\n")}")
         }
-        check_topology(many, args.pool, args.split, args.actors)
+        check_topology(many, many_pool, args.split, args.actors)
         compare_packets(world.copy(), "replayed-one.packets")
         compare_packets(world.copy(), "replayed-many.packets")
     }

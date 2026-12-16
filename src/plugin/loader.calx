@@ -85,6 +85,8 @@ import plugin.fluid_rules.{FLUID_OP_MASK, fluid_handler}
 import plugin.combat.{COMBAT_OPS, COMBAT_RUNS, op_handler}
 import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_FLUID_RULES}
 import plugin.stats.{SLOT_BLOCK_POWER}
+import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_NATURAL, PROVIDER_SPAWNING_OP_SPECIAL}
+import plugin.spawning.{NATURAL_TARGETS, SPAWNING_OPS, spawning_handler, spawning_targets}
 import world.living.{WORKER_COMBAT_OPS}
 import plugin.hooks.{ActiveHooks}
 import std.toml.{Toml}
@@ -321,6 +323,7 @@ pub enum Notice {
     CombatEveryMob(String)
     /// Plugins replaced one block's rules: the block, the plugin chosen and the others (CAL-2203).
     BlockRulesConflict(String, String, List<String>)
+    SpawningConflict(String, String, List<String>)
     FluidRulesConflict(String, String, List<String>)
     /// `[block_rules]` in `plugins/overrides.toml` is invalid or names a plugin without that
     /// claim.
@@ -400,6 +403,7 @@ pub struct Plugin {
     combat: bool = false
     // Whether it claimed a block's rules (CAL-2203).
     block_rules: bool = false
+    spawning: Shared<Map<String, Claim>>? = none
     fluid_rules: Shared<Map<String, Claim>>? = none
     terrain_stops: List<TerrainLease> = []
     terrain_worlds: List<u64> = []
@@ -1737,6 +1741,10 @@ impl ServiceRouter for Router {
             let (name, slot) = rule_handler(call.op)
             handler = String(name)
             stat = slot
+        } else if call.provider == PROVIDER_SPAWNING {
+            let (name, slot) = spawning_handler(call.op)
+            handler = String(name)
+            stat = slot
         } else if call.provider == PROVIDER_FLUID_RULES {
             let (name, slot) = fluid_handler(call.op)
             handler = String(name)
@@ -2330,6 +2338,9 @@ pub struct PluginHost {
     // among (CAL-2203).
     rules_policy: Selection = Selection()
     rules_resolved: usize = 0
+    spawning_conflicts: List<Notice> = []
+    spawning_chains: Shared<List<List<(usize, u64)>>>? = none
+    spawning_dirty: bool = false
     fluid_conflicts: List<Notice> = []
     fluid_chains: Shared<List<List<(usize, u64)>>>? = none
     fluid_dirty: bool = false
@@ -2932,6 +2943,10 @@ impl PluginHost {
                     if every_mob(registration.combat) { self.notices.push(Notice.CombatEveryMob(id.copy())) }
                 }
                 p.block_rules = not registration.block_rules.is_empty()
+                if not registration.spawning.is_empty() {
+                    p.spawning = some(Shared(registration.spawning.copy()))
+                    self.spawning_dirty = true
+                }
                 if not registration.fluid_rules.is_empty() {
                     p.fluid_rules = some(Shared(registration.fluid_rules.copy()))
                     self.fluid_dirty = true
@@ -3297,6 +3312,43 @@ impl PluginHost {
             out.push((key.copy(), ops))
         }
         return out
+    }
+
+    pub fn spawning_claim_chains(mut self) -> Shared<List<List<(usize, u64)>>>? {
+        if not self.spawning_dirty { return self.spawning_chains.copy() }
+        self.spawning_dirty = false
+        var selection = Selection()
+        var enabled = Set<usize>()
+        for (i, p) in self.plugins.enumerate() {
+            if not p.enabled { continue }
+            let claims = p.spawning else continue
+            enabled.insert(i)
+            selection.claims.push(Claimant { index: i, id: p.manifest.id.copy(), targets: claims.value.copy() })
+        }
+        if enabled.is_empty() {
+            self.spawning_conflicts.clear()
+            self.spawning_chains = none
+            return none
+        }
+        let keys = spawning_targets()
+        var current = List<Notice>()
+        for c in selection.op_conflicts(keys.copy(), SPAWNING_OPS, enabled) {
+            let notice = Notice.SpawningConflict(c.target.copy(), c.winner.copy(), c.others.copy())
+            if not self.spawning_conflicts.contains(notice.copy()) { self.notices.push(notice.copy()) }
+            current.push(notice)
+        }
+        self.spawning_conflicts = current
+        var chains = List<List<(usize, u64)>>()
+        var any = false
+        for (i, key) in keys.enumerate() {
+            let op = if i < NATURAL_TARGETS.len() { PROVIDER_SPAWNING_OP_NATURAL } else { PROVIDER_SPAWNING_OP_SPECIAL }
+            var chain = List<(usize, u64)>()
+            for (slot, claim) in selection.op_chain(key.copy(), op, enabled) { chain.push((slot, claim.raw)) }
+            any = any or not chain.is_empty()
+            chains.push(chain)
+        }
+        self.spawning_chains = if any { some(Shared(chains)) } else { none }
+        return self.spawning_chains.copy()
     }
 
     /// What the enabled plugins change of mob types' goals, by type and selector, as each mob
@@ -3921,6 +3973,7 @@ impl PluginHost {
         if self.plugins[i].combat { self.combat_policy.remove(i) }
         // Its blocks' rules fall to the next claim, or back to vanilla's (CAL-2203).
         if self.plugins[i].block_rules { self.rules_policy.remove(i) }
+        if self.plugins[i].spawning != none { self.spawning_dirty = true }
         if self.plugins[i].fluid_rules != none { self.fluid_dirty = true }
         // Its goal edits end, which the server undoes in its mobs between ticks, never under a
         // goal selector's pass (CAL-1853).
@@ -4515,6 +4568,9 @@ impl PluginHost {
         self.fluid_chains = none
         self.fluid_dirty = false
         self.rules_resolved = 0
+        self.spawning_conflicts.clear()
+        self.spawning_chains = none
+        self.spawning_dirty = false
         self.events.clear()
         self.plugin_subs = Shared(Map<u32, List<(usize, u32)>>())
         self.hooks = ActiveHooks()
@@ -6390,6 +6446,7 @@ impl PluginHost {
         let was_mob = old.mob_ai
         let was_combat = old.combat
         let was_rules = old.block_rules
+        let had_spawning = old.spawning != none
         let had_fluid_rules = old.fluid_rules != none
         let was_provider = self.bindings.permissions == some(u32.wrap(i))
         let claimed = old.permission_priority != none
@@ -6417,6 +6474,7 @@ impl PluginHost {
                 if every_mob(reg.combat) { self.notices.push(Notice.CombatEveryMob(id.copy())) }
             }
             fresh.block_rules = not reg.block_rules.is_empty()
+            if not reg.spawning.is_empty() { fresh.spawning = some(Shared(reg.spawning.copy())) }
             if not reg.fluid_rules.is_empty() { fresh.fluid_rules = some(Shared(reg.fluid_rules.copy())) }
             if fresh.block_rules {
                 var place = 0usize
@@ -6457,6 +6515,7 @@ impl PluginHost {
         if was_mob or is_mob { self.resolve_mob_ai(true) }
         if was_combat or is_combat { self.resolve_combat(true) }
         if was_rules or is_rules { self.resolve_block_rules(true) }
+        if had_spawning or self.plugins[i].spawning != none { self.spawning_dirty = true }
         if had_fluid_rules or self.plugins[i].fluid_rules != none { self.fluid_dirty = true }
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         self.notices.push(Notice.Reloaded(id.copy(), from.copy(), to, runtime, took))

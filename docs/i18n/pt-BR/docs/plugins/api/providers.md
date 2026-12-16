@@ -74,8 +74,8 @@ Geração natural e especial: o que surge, onde e quando.
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `natural` | 0 | Escolhe o que surge naturalmente no chunk durante um tick. | ID da operação, seguido de um composto NBT com `chunk`, `category` e `caps`. | Lista NBT das entidades a gerar, cada uma com `type`, `pos` e `nbt`. |
-| `special` | 1 | Executa um gerador especial. | ID da operação, seguido de um composto NBT que identifica o gerador, como `phantom` ou `wandering_trader`. | Lista NBT das entidades a gerar. |
+| `natural` | 0 | Escolhe o que surge naturalmente no chunk durante um tick. | ID da operação, seguido de um composto NBT com `world` (long), `chunk` (array int X/Z), `category` (string) e `caps` (inteiros `count`, `limit` e bytes `regional`, `local_eligible`). | Byte `0` para o comportamento original ou uma lista NBT de até 16 compostos com `type` (string), `pos` (lista double XYZ) e `nbt` (composto). Uma lista vazia suprime a tentativa. |
+| `special` | 1 | Executa um gerador especial. | ID da operação, seguido de um composto NBT com `world` (long), `spawner` (string com namespace) e `origin` opcional (lista double XYZ). | Byte `0` para o comportamento original ou uma lista NBT de até 16 compostos com `type` (string), `pos` (lista double XYZ) e `nbt` (composto). Uma lista vazia suprime a tentativa. |
 
 ## combat
 

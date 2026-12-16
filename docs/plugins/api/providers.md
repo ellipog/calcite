@@ -74,8 +74,8 @@ Natural and special spawners: what spawns where and when.
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `natural` | 0 | Picks a chunk's natural spawns for a tick. | The op ID, then an NBT compound: `chunk`, `category` and `caps`. | An NBT list of entities to spawn, each with `type`, `pos` and `nbt`. |
-| `special` | 1 | Runs a special spawner. | The op ID, then an NBT compound naming the spawner, such as `phantom` or `wandering_trader`. | An NBT list of entities to spawn. |
+| `natural` | 0 | Picks a chunk's natural spawns for a tick. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `chunk` (X/Z int array), `category` (namespaced string), and `caps` (`count` and `limit` ints, `regional` and `local_eligible` bytes). | Byte `0` for vanilla, or a nameless binary NBT list of up to 16 compounds with `type` (string), `pos` (XYZ double list), and `nbt` (compound). An empty list suppresses the attempt. |
+| `special` | 1 | Runs a special spawner. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `spawner` (namespaced string), and optional `origin` (XYZ double list). | Byte `0` for vanilla, or a nameless binary NBT list of up to 16 compounds with `type` (string), `pos` (XYZ double list), and `nbt` (compound). An empty list suppresses the attempt. |
 
 ## combat
 
