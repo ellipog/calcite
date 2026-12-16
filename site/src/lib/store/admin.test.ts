@@ -8,8 +8,9 @@ import { STORE_JA } from '@/lib/i18n/store-ja';
 import { STORE_PT } from '@/lib/i18n/store-pt';
 import { STORE_ZH } from '@/lib/i18n/store-zh';
 import { Release } from '@/components/store/admin/reviews';
+import { AdminContext } from '@/components/store/admin/shell';
 import { INDEX } from '@/lib/store/fixtures/index';
-import { api, ApiError, DEFAULT_EVENTS, deliveryStatus, EVENT_TYPES, eventLabel, move, problemLines, shelfProblems, utc, type ReleaseDetails } from './admin';
+import { api, ApiError, DEFAULT_EVENTS, deliveryStatus, EVENT_TYPES, eventLabel, move, problemLines, revoke, shelfProblems, takeDown, utc, type ReleaseDetails } from './admin';
 import type { Shelf } from './listing';
 
 const title = (t: string) => ({ en: t, zh: t, ja: t, es: t, pt: t });
@@ -129,6 +130,9 @@ test('publisher and server text in a release renders as text, never as HTML', ()
 		revoked_at: null,
 		release_notes: null,
 		tag: null,
+		revoked_by: null,
+		revoked_reason: null,
+		taken_down: false,
 	};
 	const html = renderToStaticMarkup(createElement(Release, { r, onDone: async () => {} }));
 	assert.ok(!html.includes('<img'), html);
@@ -139,4 +143,60 @@ test('publisher and server text in a release renders as text, never as HTML', ()
 	assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;'), html);
 	assert.ok(html.includes('<li>&lt;script&gt;alert(1)&lt;/script&gt;</li>'), html);
 	assert.ok(html.includes('GitHub 1 / Jan 1, 1970, 00:00 UTC'), html);
+});
+
+test('a withdrawn release shows how, when, by whom and why, as text', () => {
+	const entry = INDEX.releases[0].entry;
+	const r: ReleaseDetails = {
+		id: entry.approval.id,
+		version: '1.0.0',
+		sha256: 'e'.repeat(64),
+		state: 'approved',
+		size: 1234,
+		route: 'manual',
+		ci: null,
+		entry,
+		notes: [],
+		publisher: { provider: 'github', account_id: '1' },
+		staged_at: 0,
+		decided_by: { provider: 'github', account_id: '2' },
+		decided_at: 60,
+		feedback: null,
+		official: false,
+		published_at: 120,
+		revoked_at: 180,
+		revoked_by: { provider: 'github', account_id: '3', login: 'mod-ann' },
+		revoked_reason: '<b>Malware</b>',
+		taken_down: true,
+	};
+	const admin = { token: 'tok', version: 0, pending: [], reloadPending: async () => {}, run: async () => true, fail: () => {}, busy: false };
+	const render = (over: Partial<ReleaseDetails>) =>
+		renderToStaticMarkup(createElement(AdminContext.Provider, { value: admin }, createElement(Release, { r: { ...r, ...over }, onDone: async () => {} })));
+	const gone = render({});
+	assert.ok(gone.includes('<dt>Taken down</dt><dd>Jan 1, 1970, 00:03 UTC</dd>'), gone);
+	assert.ok(gone.includes('<dt>Withdrawn by</dt><dd>@mod-ann</dd>'), gone);
+	assert.ok(render({ revoked_by: { provider: 'github', account_id: '3' } }).includes('<dt>Withdrawn by</dt><dd>Admin</dd>'), 'no login yet');
+	assert.ok(gone.includes('<dt>Reason</dt><dd>&lt;b&gt;Malware&lt;/b&gt;</dd>'), gone);
+	assert.ok(!gone.includes('>Take down<') && !gone.includes('>Revoke<'), gone);
+	const revoked = render({ taken_down: false, revoked_reason: null });
+	assert.ok(revoked.includes('<dt>Revoked</dt>') && !revoked.includes('<dt>Reason</dt>'), revoked);
+	assert.ok(revoked.includes('>Take down<') && !revoked.includes('>Revoke<'), revoked);
+	const live = render({ revoked_at: null, revoked_by: null, revoked_reason: null, taken_down: false });
+	assert.ok(live.includes('>Revoke<') && live.includes('>Take down<'), live);
+});
+
+test('revoke sends its reason or none, and a takedown always sends one', async () => {
+	const bodies: { url: string; body: unknown }[] = [];
+	globalThis.fetch = (async (url: string, init: RequestInit) => {
+		bodies.push({ url, body: init.body });
+		return new Response('{"changed":true}', { status: 200 });
+	}) as typeof fetch;
+	await revoke('tok', 'abc');
+	await revoke('tok', 'abc', 'Broken');
+	await takeDown('tok', 'abc', 'Malware');
+	assert.deepEqual(bodies, [
+		{ url: '/api/v1/admin/revoke/abc', body: '{}' },
+		{ url: '/api/v1/admin/revoke/abc', body: '{"reason":"Broken"}' },
+		{ url: '/api/v1/admin/takedown/abc', body: '{"reason":"Malware"}' },
+	]);
 });

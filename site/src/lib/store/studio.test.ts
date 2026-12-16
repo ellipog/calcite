@@ -22,6 +22,8 @@ import {
 	draftProblems,
 	emptyProfile,
 	fieldsOf,
+	isPageLink,
+	linesOf,
 	emptyDraft,
 	galleryOf,
 	iconOf,
@@ -80,6 +82,8 @@ function upload(over: Partial<Upload> = {}): Upload {
 		revoked_at: null,
 		release_notes: null,
 		tag: null,
+		revoked_reason: null,
+		taken_down: false,
 		...over,
 	};
 }
@@ -373,6 +377,43 @@ test('a bundle upload sends its release notes and Git tag in the query', async (
 	assert.match(sent[0].url, /\/uploads\?notes=Fixes\+spawns\.%0AAnd\+kettles\.&tag=v1\.0\.0$/);
 	assert.match(sent[1].url, /\/uploads$/);
 	assert.equal(sent[0].init.method, 'POST');
+});
+
+test('a draft carries its commands and trailer into the table and back', () => {
+	const cats = ['utility'];
+	const shown = draft({ commands: ['/home set <name>', '/home <name>'], trailer: 'https://example.org/trailer' });
+	assert.deepEqual(draftProblems(shown, cats), []);
+	assert.match(directoryToml(shown), /\ncommands = \["\/home set <name>", "\/home <name>"\]\ntrailer = "https:\/\/example.org\/trailer"\n/);
+	assert.deepEqual(draftProblems(draft({ commands: Array.from({ length: 17 }, (_, i) => `/c${i}`) }), cats), [{ field: 'commands', kind: 'commands', max: 16 }]);
+	for (const c of ['home', '/ home', `/${'x'.repeat(128)}`]) assert.deepEqual(draftProblems(draft({ commands: [c] }), cats), [{ field: 'commands', kind: 'format' }], c);
+	for (const t of [
+		'http://example.org/trailer',
+		'https://example.org',
+		'https://example.org/video.zip',
+		'https://example.org/watch?v=1',
+		'https://example.org/watch#t',
+		'https://example.org:8443/trailer',
+		'https://user@example.org/trailer',
+		'https://localhost/trailer',
+		'https://example..org/trailer',
+		'https://example.org/a%zz',
+		'https://example.org/a%2',
+		'https://example.org/a b',
+		`https://example.org/${'a'.repeat(240)}`,
+	]) {
+		assert.deepEqual(draftProblems(draft({ trailer: t }), cats), [{ field: 'trailer', kind: 'format' }], t);
+		assert.equal(isPageLink(t), false, t);
+	}
+	for (const t of ['https://example.org/trailer', 'https://www.example.org/watch%20it/a-b_c~d', `https://example.org/${'a'.repeat(236)}`]) {
+		assert.ok(isPageLink(t), t);
+		assert.deepEqual(draftProblems(draft({ trailer: t }), cats), [], t);
+	}
+	assert.deepEqual(linesOf(' /a\n\n/b \n/a'), ['/a', '/b']);
+	const body = fieldsOf(shown);
+	assert.deepEqual([body.commands, body.trailer], [shown.commands, shown.trailer]);
+	assert.deepEqual([fieldsOf(draft()).commands, fieldsOf(draft()).trailer], [null, null]);
+	const back = draftOf({ id: 'teacup', revision: 1, commands: ['/a', 3], trailer: 'https://example.org/trailer' });
+	assert.deepEqual([back?.commands, back?.trailer], [['/a'], 'https://example.org/trailer']);
 });
 
 test('the publishing page lists the stdio agent, the tools and no placeholder tools', () => {

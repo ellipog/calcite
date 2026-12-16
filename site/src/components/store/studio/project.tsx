@@ -18,9 +18,17 @@ import { MediaEditor, Preview } from './media';
 import { Mark, StatusMark, UploadForm } from './parts';
 import { useStudio } from './shell';
 
-export type ReleaseState = 'pending' | 'approved' | 'rejected' | 'published' | 'revoked';
+export type ReleaseState = 'pending' | 'approved' | 'rejected' | 'published' | 'revoked' | 'taken_down';
 export const releaseState = (u: Upload): ReleaseState =>
-	u.state !== 'approved' ? u.state : u.revoked_at !== null ? 'revoked' : u.published_at !== null ? 'published' : 'approved';
+	u.state !== 'approved'
+		? u.state
+		: u.revoked_at !== null
+			? u.taken_down
+				? 'taken_down'
+				: 'revoked'
+			: u.published_at !== null
+				? 'published'
+				: 'approved';
 
 export function ReleaseRow({ u, id = false }: { u: Upload; id?: boolean }) {
 	const { d, intl } = useStore();
@@ -42,6 +50,12 @@ export function ReleaseRow({ u, id = false }: { u: Upload; id?: boolean }) {
 				<>
 					<h3>{d.admin.reviewFeedback}</h3>
 					<p className="feedback">{u.feedback}</p>
+				</>
+			)}
+			{u.revoked_reason && (
+				<>
+					<h3>{d.admin.reason}</h3>
+					<p className="feedback">{u.revoked_reason}</p>
 				</>
 			)}
 			<small>

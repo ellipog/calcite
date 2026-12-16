@@ -6,7 +6,7 @@
 
 import { api, type ReviewState, type Route } from './admin';
 import type { Entry } from './directory';
-import { DESCRIPTION_MAX, SUMMARY_MAX, TAG, TAGS_MAX } from './listing';
+import { COMMAND_MAX, COMMANDS_MAX, DESCRIPTION_MAX, SUMMARY_MAX, TAG, TAGS_MAX } from './listing';
 import { httpsUrl, imageSrc } from './safe';
 
 /** One of the signed-in publisher's uploads, as GET /api/v1/uploads sends it. */
@@ -27,6 +27,9 @@ export interface Upload {
 	/** The release notes and Git tag sent with it, or null. */
 	release_notes: string | null;
 	tag: string | null;
+	revoked_reason: string | null;
+	/** Whether it was taken down rather than revoked. */
+	taken_down: boolean;
 }
 
 /** What POST /api/v1/uploads answers: the upload staged for review. */
@@ -199,6 +202,9 @@ export interface Draft {
 	license: string;
 	/** Markdown, written to description_file. */
 	description: string;
+	/** How the plugin's commands are used, each from `/`. */
+	commands: string[];
+	trailer: string;
 	calcite: string;
 	upstream: string;
 	projectPage: string;
@@ -222,6 +228,8 @@ export const emptyDraft = (): Draft => ({
 	issues: '',
 	license: '',
 	description: '',
+	commands: [],
+	trailer: '',
 	calcite: '',
 	upstream: '',
 	projectPage: '',
@@ -242,9 +250,31 @@ export const MINECRAFT = { version: '26.4', protocol: 778 } as const;
 
 /** A comma-separated list as its distinct, trimmed items. */
 export const listOf = (text: string) => [...new Set(text.split(',').map((t) => t.trim()).filter(Boolean))];
+/** Text, one item a line, as its distinct, trimmed lines. */
+export const linesOf = (text: string) => [...new Set(text.split('\n').map((t) => t.trim()).filter(Boolean))];
 
-export type DraftField = 'id' | 'name' | 'category' | 'summary' | 'tags' | 'source' | 'homepage' | 'issues' | 'license' | 'calcite' | 'upstream' | 'projectPage' | 'permission' | 'description';
-export type DraftProblem = { field: DraftField; kind: 'required' | 'format' | 'long' | 'taken' | 'tags'; max?: number };
+/** The longest link the directory takes, in bytes. */
+export const LINK_MAX = 256;
+const LINK_PATH = /^(?:[A-Za-z0-9\-._~!$&'()*+,;=:@/]|%[0-9A-Fa-f]{2})*$/;
+
+/** A link as the directory's `link_problem` takes one: https, a domain name of letters, digits
+ *  and `-` with no port or user, and a path of link characters, each `%` before two hex digits,
+ *  with no query or fragment. */
+export function isLink(s: string): boolean {
+	if (new TextEncoder().encode(s).length > LINK_MAX || !s.startsWith('https://')) return false;
+	const rest = s.slice(8);
+	const slash = rest.indexOf('/');
+	const labels = (slash < 0 ? rest : rest.slice(0, slash)).split('.');
+	if (labels.length < 2 || labels.some((l) => !/^[A-Za-z0-9-]+$/.test(l))) return false;
+	return LINK_PATH.test(slash < 0 ? '' : rest.slice(slash));
+}
+
+/** A link to a page, as the directory's `page_link_problem` takes a trailer: a link with a path,
+ *  and not a download. */
+export const isPageLink = (s: string) => isLink(s) && s.slice(8).includes('/') && !/\.(jar|zip)$/i.test(s);
+
+export type DraftField = 'id' | 'name' | 'category' | 'summary' | 'tags' | 'source' | 'homepage' | 'issues' | 'license' | 'calcite' | 'upstream' | 'projectPage' | 'permission' | 'description' | 'commands' | 'trailer';
+export type DraftProblem = { field: DraftField; kind: 'required' | 'format' | 'long' | 'taken' | 'tags' | 'commands'; max?: number };
 
 const chars = (s: string) => [...s].length;
 
@@ -266,6 +296,9 @@ export function draftProblems(d: Draft, categories: string[], taken: string[] = 
 	}
 	if (chars(d.license) > TEXT_MAX) out.push({ field: 'license', kind: 'long', max: TEXT_MAX });
 	if (chars(d.description) > DESCRIPTION_MAX) out.push({ field: 'description', kind: 'long', max: DESCRIPTION_MAX });
+	if (d.commands.length > COMMANDS_MAX) out.push({ field: 'commands', kind: 'commands', max: COMMANDS_MAX });
+	else if (d.commands.some((c) => !c.startsWith('/') || c.startsWith('/ ') || chars(c) > COMMAND_MAX)) out.push({ field: 'commands', kind: 'format' });
+	if (d.trailer && !isPageLink(d.trailer)) out.push({ field: 'trailer', kind: 'format' });
 	if (!/^\d+\.\d+\.\d+$/.test(d.calcite)) out.push({ field: 'calcite', kind: d.calcite ? 'format' : 'required' });
 	if (d.port) {
 		if (!d.upstream.trim()) out.push({ field: 'upstream', kind: 'required' });
@@ -300,6 +333,8 @@ export function directoryToml(d: Draft): string {
 		if (d[key].trim()) lines.push(`${key} = ${tomlString(d[key].trim())}`);
 	}
 	if (d.description.trim()) lines.push(`description_file = ${tomlString(DESCRIPTION_FILE)}`);
+	if (d.commands.length) lines.push(`commands = ${tomlList(d.commands)}`);
+	if (d.trailer.trim()) lines.push(`trailer = ${tomlString(d.trailer.trim())}`);
 	if (d.port) {
 		lines.push('', '[directory.port]', `upstream = ${tomlString(d.upstream.trim())}`, `project_page = ${tomlString(d.projectPage)}`);
 		lines.push(`authors = ${tomlList(d.authors)}`, `maintainers = []`, `license_or_permission = ${tomlString(d.permission.trim())}`);
@@ -331,6 +366,8 @@ export function draftOf(v: unknown): Draft | null {
 		issues: text(p.issues),
 		license: text(p.license),
 		description: text(p.description),
+		commands: Array.isArray(p.commands) ? p.commands.filter((c): c is string => typeof c === 'string') : [],
+		trailer: text(p.trailer),
 		calcite: text(p.calcite),
 		upstream: text(p.original),
 		projectPage: text(p.upstream),
@@ -356,6 +393,8 @@ export function fieldsOf(d: Draft): Record<string, unknown> {
 		issues: or(d.issues),
 		license: or(d.license),
 		description: d.description.trim() ? d.description : null,
+		commands: d.commands.length ? d.commands : null,
+		trailer: or(d.trailer),
 		calcite: or(d.calcite),
 		original: or(d.upstream),
 		upstream: or(d.projectPage),

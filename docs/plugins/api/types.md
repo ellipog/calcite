@@ -172,6 +172,16 @@ How a provider claims a game system.
 | `wrap` | 0 | Runs around the next provider, which it can call with `provider_call_next`. Wraps compose in priority order. |
 | `replace` | 1 | Replaces the system for its target outright. One plugin wins each target, and a conflict is logged and told to operators in chat. |
 
+### WorldOpenState
+
+The state of a dynamic world's open at the latest tick barrier.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `pending` | 0 | Not published yet. |
+| `ready` | 1 | Published and usable. |
+| `failed` | 2 | The world did not open. |
+
 ### VirtualKind
 
 The kinds of packet-only objects.
@@ -326,6 +336,15 @@ Which hand an interaction uses.
 | --- | --- | --- |
 | `main` | 0 | The main hand. |
 | `off` | 1 | The off hand. |
+
+### VirtualInteractAction
+
+What the player tried to do to a fake entity.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `attack` | 0 | An attack. |
+| `interact` | 1 | A use with either hand. |
 
 ### Face
 
