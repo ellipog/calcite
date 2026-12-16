@@ -388,10 +388,9 @@ The chunk generation stages a worldgen provider can replace or wrap.
 | `structure_starts` | 0 | Places structure starts. |
 | `biomes` | 1 | Fills the biome buffers. |
 | `terrain` | 2 | Fills the block-state buffers with the base terrain. |
-| `surface` | 3 | Applies surface rules. |
-| `carvers` | 4 | Carves caves and canyons. |
+| `surface_and_carvers` | 3 | Applies the fused surface rules and carves caves and canyons. Value 4 is not a separate stage. |
 | `features` | 5 | Places features and structure pieces. |
-| `initial_mobs` | 6 | Spawns the chunk's first mobs. |
+| `initial_mobs` | 6 | Spawns the chunk's first mobs. A wrapper can keep or suppress vanilla spawning and add entities, but cannot inspect or rewrite vanilla's mobs. |
 
 ### PathType
 
