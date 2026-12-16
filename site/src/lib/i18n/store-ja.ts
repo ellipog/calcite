@@ -3,6 +3,7 @@ import type { StoreDict } from './store-en';
 export const STORE_JA: StoreDict = {
 	meta: { title: 'プラグインストア', description: 'Calcite サーバー向けのプラグインと Mod 移植。' },
 	tabs: { plugins: 'プラグイン', ports: 'Mod 移植', label: 'ディレクトリの区分' },
+	creators: { title: 'クリエイター', project: '1 件のプロジェクト', projects: '{n} 件のプロジェクト', downloads: 'ダウンロード', website: 'ウェブサイト', discord: 'Discord', x: 'X', account: 'GitHub アカウント {id}' },
 	search: { label: '検索', plugins: 'プラグインを検索', ports: 'Mod 移植を検索', one: '{n} 件', many: '{n} 件' },
 	featured: {
 		plugins: '注目のプラグイン',
