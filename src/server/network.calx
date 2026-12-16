@@ -74,7 +74,8 @@ import plugin.host.{PacketFx}
 import plugin.abi_v1.{Vec3 as AbiVec3}
 import plugin.host.{InventoryChange, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, player_slot_id}
 import plugin.host.{BlockWrite, EntityDraws, LentWorlds, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, mob_handle}
-import plugin.abi_v1.{BlockBox}
+import plugin.abi_v1.{BlockBox, BlockPos as PluginBlockPos}
+import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
 import plugin.isolation.{Clocked}
 import plugin.stats.{NO_PLUGIN, PluginRow, PluginTick, SLOT_COMMAND, SLOT_MOB_ACT, SLOT_MOB_GOAL, SLOT_MOB_SENSE, SLOT_RPC, SLOT_SUGGEST, slot_name as plugin_slot_name}
@@ -145,7 +146,7 @@ import server.layout.{Layout, Placed}
 import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
 import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FillRow, FullChange, Heard, Level, LevelEvent, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, collect_ticket_anchors, promotion_order, region_about, section_key}
-import server.link.{AdoptionStep, FileRead, InPass, Input, Link, Report, StreamOutcome, pack_publication}
+import server.link.{AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateRequest, Report, StreamOutcome, pack_publication}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, needs_stamp, read_function, stamped}
 import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
 import server.log.{Entry, Level as LogLevel, Log, Look}
@@ -166,7 +167,7 @@ import server.entity_regions.{EntityRegions}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{StoreEvent, journal_kept_unflushed, plugin_pack_source, restart_stores}
 import server.i18n.{log_queue_too_deep, log_sets_too_deep}
-import server.i18n.{log_plugin_asset_conflict, log_plugin_resource_pack}
+import server.i18n.{log_plugin_asset_conflict, log_plugin_resource_pack, plugin_invalid_provider_starts}
 import plugin.abi_v1.{BlockBreakCall, BlockNeighborCall, BlockPlaceCall, BlockTickCall, BlockUseCall, CALL_KIND_CALLBACK, EntityInteractCall, EntityTickCall, REGISTRY_BLOCK}
 import plugin.callbacks.{delay_of, handled as answered_handled}
 import plugin.stats.{SLOT_CALLBACK}
@@ -181,7 +182,7 @@ import server.waypoints.{Beacon, DimBounds, PeerLookup, PeerView, Told, ToldBatc
 import std.c.{CLibrary}
 import std.io.{is_terminal}
 import std.crypto.{RsaPublicKey, X25519Key, compare_digest}
-import std.bytes.{hex as bytes_hex, put_u32_le, u64_le}
+import std.bytes.{hex as bytes_hex, put_u32_le, put_u64_le, u64_le}
 import std.hash.{Algorithm, digest}
 import std.net.{Conn, Event, Net, NetError, Address, Ip, Waker, close_socket}
 import std.process.{memory as process_memory, memory_limit as process_memory_limit, processors as process_processors}
@@ -361,6 +362,7 @@ import world.villager_brain.{ALL_ACQUIRABLE_JOBS}
 import world.portal.{Heights, PortalSite, Rect, exit_target, free_position, largest_rectangle, largest_rectangle_reading, portal_site, portal_site_reading, relative_position}
 import world.path_finder.{Node as PathNode}
 import world.pos.{BlockPos, ChunkPos}
+import world.ticks.{ScheduledTick}
 import world.entity_facts.{CREATURE, MONSTER, PEACEFUL, SUMMON, living_types, types as type_facts}
 import world.environment.{Environment, creaking_active, cloud_alpha, cloud_height, Reading as AttributeReading, Value as AttributeValue, find as find_attribute, can_pillager_patrol_spawn, can_start_raid, eyeblossom_open, snow_golem_melts, baby_villager_activity, bed_rule, bees_stay_in_hive, fast_lava, increased_fire_burnout, monsters_burn, moon_phase, nether_portal_spawns_piglin, piglins_zombify, respawn_anchor_works, sun_angle, straw_bed_rule, surface_slime_spawn_chance, turtle_egg_hatch_chance, cat_waking_up_gift_chance, villager_activity, water_evaporates}
 import world.natural.{Natural, spawn_creaking, MobMaker, MobSettings, SpawnPlace, SpawnPlayerIndex, cats_spawn_in, SpawnState, spawn_box, spawn_box_free, spawner_mob_ok, spawner_rules, custom_spawn_ok, reinforce, summon_golem, summon_warden, spawn_for_chunk, spawn_for_chunk_span, spawn_patrol, spawn_phantoms, monster_spawn_rules, spawn_position_ok, spawn_for_generation, spawning_categories, spawns_in, category_mask, filter_categories_by_mask}
@@ -8946,12 +8948,35 @@ impl Network {
         self.choosing_spawn = true
         if self.levels[0].generates() and self.world.dims[0].flat_spawn == none {
             self.spawn_pending = true
+            if let pos = self.link.replay_opening_spawn() {
+                self.found_spawn(pos)
+                return
+            }
+            if let pos = self.provider_spawn() {
+                self.link.spawn_found(pos, opening: true)
+                self.found_spawn(pos)
+                return
+            }
             self.levels[0].ask_spawn()
         } else {
             // A flat Overworld's, found in its ground (CAL-500), or the debug world's (CAL-499).
             let pos = self.world.dims[0].flat_spawn ?? self.respawn.pos
             self.found_spawn(pos)
         }
+    }
+
+    fn provider_spawn(mut self) -> BlockPos? {
+        if self.link.replaying() { return none }
+        let driver = mut self.driver.value else return none
+        let world = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+        var args = List<u8>()
+        put_u64_le(mut args, world)
+        let out = driver.host.worldgen_position(world, WORLDGEN_SPAWN, args) else return none
+        if out.fault != none or out.code() < 0 { return none }
+        let pos = PluginBlockPos.decode(out.output) else return none
+        let (min_y, height) = (self.world.dims[0].min_y, self.world.dims[0].height)
+        if pos.x < -30000000 or pos.x >= 30000000 or pos.z < -30000000 or pos.z >= 30000000 or pos.y < min_y or pos.y >= min_y + height { return none }
+        return some(BlockPos { x: pos.x, y: pos.y, z: pos.z })
     }
 
     // `setupDebugLevel`, as a new debug world is made (CAL-499, CAL-1541): its difficulty locked,
@@ -9117,6 +9142,9 @@ impl Network {
                     for loc in Locale.all() { words.push(line.words(loc)) }
                     alerts.push(words)
                 }
+            }
+            if let Look.InvalidProviderStarts(id, x, z, reason) = e.look {
+                alerts.push(Locale.all().map(|loc| plugin_invalid_provider_starts(loc, id, x, z, reason)))
             }
         }
         self.logs.clear()
@@ -12335,6 +12363,13 @@ impl Network {
         var actors = LiveActors {}
         actors.reconcile(self.regions.layout)
         self.live_actors = some(actors)
+        self.reconcile_tick_owners()
+    }
+
+    fn reconcile_tick_owners(mut self) {
+        for d in 0..self.levels.len() {
+            self.levels[d].reconcile_tick_owners(d, self.regions.entity_owners)
+        }
     }
 
     pub fn live_actor_report(self) -> String? {
@@ -21434,6 +21469,9 @@ impl Network {
         _ = self.regions.barrier_with_tickets(placed, tickets)
         if let actors = mut self.live_actors {
             actors.reconcile(self.regions.layout)
+        }
+        if self.live_actors != none {
+            self.reconcile_tick_owners()
         }
         if let prior = self.lockstep_topology {
             let (logical, actors) = self.lockstep_region_counts()
@@ -109159,6 +109197,36 @@ impl Network {
         return sought_of(a.key, a.tag)
     }
 
+    fn provider_locate(mut self, a: Locating) -> LocateAnswer {
+        let key = if a.tag { "#{a.key.to_string()}" } else { a.key.to_string() }
+        let asked = LocateRequest { dim: a.dim, structure: key.copy(), from: BlockPos { x: a.x, y: a.y, z: a.z } }
+        var live: LocateAnswer? = none
+        if not self.link.replaying() {
+            if let driver = mut self.driver.value {
+                let world = AbiHandle.make(HANDLE_WORLD, u32.wrap(a.dim), 1).raw
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert("structure", Tag.Str(key.copy()))
+                fields.insert("from", Tag.IntArray([a.x, a.y, a.z]))
+                var args = List<u8>()
+                if let ok = Tag.Compound(fields).write_any(mut args) {
+                    if let out = driver.host.worldgen_position(world, WORLDGEN_LOCATE, args) {
+                        live = some(LocateAnswer.Vanilla)
+                        if out.fault == none and out.code() >= 0 {
+                            if out.output.is_empty() {
+                                live = some(LocateAnswer.Missing)
+                            } else if let pos = PluginBlockPos.decode(out.output) {
+                                if pos.x >= -30000000 and pos.x < 30000000 and pos.z >= -30000000 and pos.z < 30000000 {
+                                    live = some(LocateAnswer.Found(BlockPos { x: pos.x, y: pos.y, z: pos.z }))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return self.link.worldgen_locate(asked, live)
+    }
+
     // Searches for what `ask` is for in its dimension, and on in the next where none's placed
     // there (D600): on the generator's thread, waited for `LOCATE_WAIT_NANOS`, then kept for
     // `locates_in`, the tick let go on, and 0 given. A result an `execute store` or a function
@@ -109179,6 +109247,17 @@ impl Network {
                     return distance
                 }
                 continue
+            }
+            if not a.biome {
+                let found: Nearest? = match self.provider_locate(a) {
+                    LocateAnswer.Vanilla => none,
+                    LocateAnswer.Missing => some(Nearest { placed: true }),
+                    LocateAnswer.Found(pos) => some(Nearest { placed: true, at: some((pos.x, pos.y, pos.z)), structure: a.key.to_string() }),
+                }
+                if let result = found {
+                    if let distance = try self.located(mut a, result) { return distance }
+                    continue
+                }
             }
             var got: Nearest? = none
             if a.source.callback == 0 {
@@ -111207,6 +111286,24 @@ impl Network {
 
     pub fn set_level_game_time_for_test(mut self, d: usize, t: i64) {
         self.levels[d].game_time = t
+    }
+
+    pub fn schedule_tied_tick_for_test(mut self, fluid: bool, pos: BlockPos, delay: i64) {
+        let kind = if fluid {
+            WATER_FLUID
+        } else {
+            let env = self.levels[0].shared_env()!
+            env.value.facts.block(self.block_state_for_test(0, pos.x, pos.y, pos.z))
+        }
+        self.levels[0].schedule_tied_tick_for_test(fluid, kind, pos, delay)
+    }
+
+    pub fn watch_tick_drain_for_test(mut self) {
+        self.levels[0].watch_tick_drain_for_test()
+    }
+
+    pub fn take_tick_drain_for_test(mut self) -> List<(bool, ScheduledTick)> {
+        return self.levels[0].take_tick_drain_for_test()
     }
 
     pub fn park_level_light_for_test(mut self, d: usize, parked: bool) {
