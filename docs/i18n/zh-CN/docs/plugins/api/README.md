@@ -32,7 +32,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 
 | 页面 | 内容 |
 | --- | --- |
-| [Core](core.md) | The ABI version, features, capabilities, errors, logging, and the input and output of the current invocation. |
+| [核心](core.md) | ABI 版本、特性、能力、错误、日志以及本次调用的输入和输出。 |
 | [服务器、时间和随机数](server.md) | 游戏时间、每刻的系统时间、玩家目录、广播，以及插件自己的确定性随机流（D44）。 |
 | [命名空间 ID](id.md) | 在加载时将命名空间 ID 解析为运行时句柄。这样，编译后的插件不会写死原版数字 ID，更新 Minecraft 后也不需要重新编译。 |
 | [文本](text.md) | 文本组件通过 ABI 时使用协议所用的 NBT 编码。 |

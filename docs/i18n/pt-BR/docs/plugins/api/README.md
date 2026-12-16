@@ -32,7 +32,7 @@ A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a ta
 
 | Página | Conteúdo |
 | --- | --- |
-| [Core](core.md) | The ABI version, features, capabilities, errors, logging, and the input and output of the current invocation. |
+| [Núcleo](core.md) | Versão da ABI, recursos, capacidades, erros, logs e entrada e saída da invocação atual. |
 | [Servidor, tempo e números aleatórios](server.md) | Tempo de jogo, hora real do tick, diretório de jogadores, transmissões e fluxos aleatórios determinísticos do plugin (D44). |
 | [IDs com namespace](id.md) | Os IDs com namespace são resolvidos para identificadores de execução durante o carregamento. Assim, os plugins compilados não embutem os IDs numéricos do jogo vanilla e continuam funcionando quando o Minecraft é atualizado, sem recompilação. |
 | [Texto](text.md) | Os componentes de texto atravessam a ABI em NBT, o mesmo formato que o protocolo usa. |
