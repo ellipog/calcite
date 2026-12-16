@@ -1,0 +1,167 @@
+/// Checks that replacing a slot of a crafter through `setItem` turns a disabled slot back on even
+/// when the slot already holds an item, as `CrafterBlockEntity.setItem` does.
+module test.crafter_replace_slot
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded}
+import server.level.{Level, SPAWN_RADIUS}
+import storage.chunk.{ChunkFormat}
+import world.chunk.{BlockStates}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.level_writer.{UPDATE_ALL}
+import world.loot.{Loot}
+import world.pos.{ChunkPos}
+import worldgen.facts.{Facts}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+fn check(got: bool, what: str) {
+    if not got {
+        panic(what)
+    }
+}
+
+fn check_eq<T: Equal + Display>(got: T, want: T, what: str) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn stack(snbt: str) -> Tag {
+    return parse(String(snbt))!
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return f.default_state(f.named_block(String(name))!)
+}
+
+fn be_tags(level: Level, x: i32, y: i32, z: i32) -> JavaHashMap<String, Tag> {
+    return match level.block_entity_tag(x, y, z) {
+        some(Tag.Compound(m)) => m.copy(),
+        _ => JavaHashMap<String, Tag>(),
+    }
+}
+
+fn registries() -> Registries {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    return Registries { synced: [biomes], builtin: builtin }
+}
+
+fn context(regs: Registries) -> ChunkContext {
+    let made = ChunkFormat.new(regs.copy())!
+    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+fn facts(regs: Registries) -> Facts {
+    return match Facts.new(regs.builtin[5].copy(), regs.builtin[2].copy(), BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+fn flat_chunk() -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    let made = world.take_chunk() else panic("the flat world has no chunk")
+    return made
+}
+
+fn flat_level(f: Facts, regs: Registries) -> Level {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(regs), none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            check(level.read_chunk(ChunkPos { x: x, z: z }, [], Loaded.Generate, []), "a spawn chunk wasn't asked for")
+        }
+    }
+    check(level.full_around(spawn, SPAWN_RADIUS), "the spawn isn't full")
+    level.add_player(spawn, 1)
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    level.loot = some(Shared(Loot.new(Shared(regs.copy()))))
+    return level
+}
+
+fn disabled_slots(tags: JavaHashMap<String, Tag>) -> List<i32> {
+    if not tags.contains("disabled_slots") {
+        return List<i32>()
+    }
+    let Tag.IntArray(slots) = tags["disabled_slots"] else return List<i32>()
+    return slots.copy()
+}
+
+fn test_replace_disabled_slot_with_item() {
+    let regs = registries()
+    let f = facts(regs)
+    var level = flat_level(f, regs)
+    let crafter = named(f, "crafter")
+    check(level.set_block(0, -60, 0, crafter, UPDATE_ALL), "set crafter")
+    var stone = JavaHashMap<String, Tag>()
+    stone.insert(String("Slot"), Tag.Byte(0))
+    stone.insert(String("id"), Tag.Str(String("minecraft:stone")))
+    stone.insert(String("count"), Tag.Int(1))
+    level.set_block_entity_key(0, -60, 0, "Items", Tag.List([Tag.Compound(stone)]))
+    var off = List<i32>()
+    off.push(0)
+    level.set_block_entity_key(0, -60, 0, "disabled_slots", Tag.IntArray(off))
+    check(level.set_container_slot_at(0, -60, 0, 0usize, some(stack("\{id:\"minecraft:dirt\",count:1\}"))), "replace disabled slot")
+    let tags = be_tags(level, 0, -60, 0)
+    check_eq(disabled_slots(tags).len(), 0usize, "disabled slot turned back on")
+    let Tag.List(items) = tags["Items"] else panic("crafter missing Items")
+    check_eq(items.len(), 1usize, "crafter has one item")
+    let Tag.Compound(item) = items[0] else panic("crafter item not compound")
+    let Tag.Str(id) = item["id"] else panic("crafter item missing id")
+    check_eq(id, String("minecraft:dirt"), "crafter slot holds the replacement")
+}
+
+fn test_empty_disabled_slot_with_item() {
+    let regs = registries()
+    let f = facts(regs)
+    var level = flat_level(f, regs)
+    let crafter = named(f, "crafter")
+    check(level.set_block(0, -60, 0, crafter, UPDATE_ALL), "set crafter")
+    var stone = JavaHashMap<String, Tag>()
+    stone.insert(String("Slot"), Tag.Byte(0))
+    stone.insert(String("id"), Tag.Str(String("minecraft:stone")))
+    stone.insert(String("count"), Tag.Int(1))
+    level.set_block_entity_key(0, -60, 0, "Items", Tag.List([Tag.Compound(stone)]))
+    var off = List<i32>()
+    off.push(0)
+    level.set_block_entity_key(0, -60, 0, "disabled_slots", Tag.IntArray(off))
+    check(level.set_container_slot_at(0, -60, 0, 0usize, none), "empty disabled slot")
+    let tags = be_tags(level, 0, -60, 0)
+    check_eq(disabled_slots(tags).len(), 0usize, "emptied disabled slot turned back on")
+    let Tag.List(items) = tags["Items"] else panic("crafter missing Items")
+    check_eq(items.len(), 0usize, "crafter slot emptied")
+}
+
+fn main() {
+    test_replace_disabled_slot_with_item()
+    test_empty_disabled_slot_with_item()
+    println("ok crafter_replace_slot")
+}
