@@ -138,6 +138,7 @@ export const CLIENT_JA: ClientDict = {
 		appleSilicon: 'Apple Silicon',
 		downloadFor: '{label} 版をダウンロード',
 		publishedNextNightly: '次回のナイトリービルドで公開されます。',
+		availabilityUnknown: 'ダウンロードできるか確認できませんでした。',
 		macosQuarantineBefore: 'アドホック署名済み：ブラウザからダウンロードした場合は ',
 		macosQuarantineAfter: ' で検疫属性を解除してください。',
 		howToStart: '起動手順',

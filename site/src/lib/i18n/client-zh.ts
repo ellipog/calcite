@@ -138,6 +138,7 @@ export const CLIENT_ZH: ClientDict = {
 		appleSilicon: 'Apple Silicon',
 		downloadFor: '下载 {label} 版本',
 		publishedNextNightly: '将随下一次每夜构建发布。',
+		availabilityUnknown: '无法确认下载是否可用。',
 		macosQuarantineBefore: '采用临时签名：如通过浏览器下载，请运行 ',
 		macosQuarantineAfter: ' 清除隔离属性。',
 		howToStart: '启动方式',
