@@ -1048,7 +1048,6 @@ struct Projected {
 // handed over its writes.
 enum LogTell {
     Prune(u64)
-    Repeat(u64)
     Base(u64)
 }
 
@@ -5694,6 +5693,10 @@ pub struct Network {
     // the records taken before (CAL-1976), and the saver's reply to come saying whether its
     // journal let go of its own (CAL-1945).
     journal_prune_logs: (u64, u64, Receiver<bool>)? = none
+    // Both writers stamp entity records here at capture, before their IO can run out of order.
+    // The log uses the next tick after a snapshot. The next snapshot wins a tie with a log
+    // record, as it is captured later.
+    journal_entity_tick: u64? = none
     journal_clean_due: bool = false
     // The stores whose last flush failed as the server stopped, by their folder and dimension,
     // which lost what they were handed: the stop keeps the journal for them (CAL-1882).
@@ -11254,7 +11257,9 @@ impl Network {
         }
         var saving = self.saving.take() else return
         saving.tick = tick
-        saving.snapshot(tick, saves, live, batch_seq)
+        let snapshot_tick = tick.max(self.journal_entity_tick ?? tick)
+        self.journal_entity_tick = some(snapshot_tick + 1)
+        saving.snapshot(tick, saves, live, batch_seq, some(snapshot_tick))
         self.saving = some(saving)
         // A batch after an autosave, once light's handed the chunk savers what the autosave gave
         // it, the chunk and entity threads asked to say once they've written what it handed them
@@ -11422,6 +11427,10 @@ impl Network {
                         tags.push(es.list.saved(id))
                     }
                 }
+            }
+            if not tags.is_empty() {
+                // A later empty write must clear this snapshot even if the region is already empty.
+                es.empty.remove(k)
             }
             out.push(Save.Entities(folder.copy(), pos, if tags.is_empty() { none } else { write_entities(pos, some(tags)) }))
         }
@@ -11596,12 +11605,7 @@ impl Network {
                 // The saver's journal first, the entity threads' logs only once it says no file
                 // of it holds what it let go of (CAL-1945, D2322): a log's write of a chunk can be
                 // newer than the saver's snapshot of it, which a recovery reading the snapshot
-                // without the write would put back. Till then, from here, each log writes a
-                // repeat of a record of `asked` or before again, as it would with that record let
-                // go of, so the repeat's tick is never behind a snapshot taken since. Neither
-                // journal leaves a record out as the same as one taken before its last base
-                // anyway, which covers it (CAL-1976).
-                self.tell_entity_logs(LogTell.Repeat(asked))
+                // without the write would put back.
                 if let reply = saving.prune(gen) {
                     self.journal_prune_logs = some((asked, gen, reply))
                 }
@@ -11657,7 +11661,6 @@ impl Network {
                 var jobs = j
                 match tell {
                     LogTell.Prune(gen) => jobs.prune(gen),
-                    LogTell.Repeat(tick) => jobs.repeat_through(tick),
                     LogTell.Base(gen) => jobs.base(gen),
                 }
                 es.jobs = some(jobs)
@@ -68606,6 +68609,8 @@ impl Network {
             }
         }
         let need_seq = if self.journal_every > 0 { if self.halted { self.journal_batches } else { self.journal_batches + 1 } } else { 0u64 }
+        let tick = u64.wrap(self.world.game_time)
+        let entity_tick = tick.max(self.journal_entity_tick ?? tick)
         if counted == 0 {
             if not fresh {
                 if unloading and self.journal_every > 0 {
@@ -68616,7 +68621,7 @@ impl Network {
                     es.empty.insert(k)
                     if let held = es.jobs.take() {
                         var jobs = held
-                        jobs.write_gated(pos, none, u64.wrap(self.world.game_time), need_seq)
+                        jobs.write_gated(pos, none, entity_tick, need_seq)
                         es.jobs = some(jobs)
                     }
                 }
@@ -68634,7 +68639,7 @@ impl Network {
         }
         if let held = es.jobs.take() {
             var jobs = held
-            jobs.write_gated(pos, encoded, u64.wrap(self.world.game_time), need_seq)
+            jobs.write_gated(pos, encoded, entity_tick, need_seq)
             es.jobs = some(jobs)
         }
         return (some(ids), none)
