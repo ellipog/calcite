@@ -7,6 +7,7 @@
 module test.plugin_live_services
 
 import auth.profile.{GameProfile}
+import calcite.{main as server_main}
 import java.uuid.{Uuid}
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
@@ -35,11 +36,11 @@ import std.env.{os, variable}
 import std.fs.{copy_dir_all, glob, is_file, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.net.{Net}
 import std.path.{join}
-import std.process.{Command, current_exe, which}
+import std.process.{Command, current_exe, exit, which}
 import std.thread.{sleep}
 import storage.level.{DataPacks, VANILLA_FEATURES}
 import storage.symlinks.{AllowList}
-import test.play.{plugin_adoption, plugin_carry_new, plugin_carry_old, plugin_command_carry_new, plugin_command_carry_old, plugin_gate_help, plugin_io_lockstep, plugin_io_replay, plugin_save_replay, plugin_service_session, registered_commands, registered_resources, regional_command_io}
+import test.play.{plugin_adoption, plugin_carry_new, plugin_carry_old, plugin_command_carry_new, plugin_command_carry_old, plugin_gate_help, plugin_io_cli, plugin_io_lockstep, plugin_io_replay, plugin_save_replay, plugin_service_session, registered_commands, registered_resources, regional_command_io}
 import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped, use_on}
 import world.advancements.{Advancement, Advancements}
 import world.pos.{BlockPos}
@@ -702,6 +703,37 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
 }
 "#
 
+const WARM_CARRY: str = #"
+import calcite.{CALL_KIND_TASK, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SESSION, LOG_LEVEL_INFO, TASK_OWNER_GLOBAL}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    ctx.config_write_default("load_ran = true\n")!
+    let kept = ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "marker")!
+    if kept.is_empty() {
+        ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "marker", [10, 0])!
+        _ = ctx.task_schedule(TASK_OWNER_GLOBAL, 0, 20, 0, 1, [])!
+        ctx.log(LOG_LEVEL_INFO, "load fresh")!
+    } else {
+        assert(kept == [10u8, 0u8])
+        ctx.log(LOG_LEVEL_INFO, "load kept")!
+    }
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = len
+    if kind == CALL_KIND_TASK and target == 1 {
+        let ctx = GlobalCtx { token: token }
+        assert(ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "marker")! == [10u8, 0u8])
+        ctx.log(LOG_LEVEL_INFO, "task kept")!
+    }
+    return 0
+}
+"#
+
 fn build(dir: String, calx: String, id: str, source: str, dest: String, wasm: bool = false) {
     let src = join(dir.copy(), String(id))
     make_dir_all(src.copy())!
@@ -742,7 +774,58 @@ fn lines(host: mut PluginHost) -> List<String> {
 
 // A hot restart between two processes (CAL-1570): the old one writes its handoff, and the new one
 // loads the plugin with what that carried and takes Steve over, but not Alex.
+fn carry_mixed(base: own Settings, dir: String, old: bool) {
+    var settings = base
+    let artifacts = join(settings.dir.copy(), "carry-mixed-only")
+    settings.dir = if old { join(dir.copy(), "carry-mixed-old") } else { artifacts.copy() }
+    if old { copy_dir_all(artifacts, settings.dir.copy())! }
+    settings.trusted = ["warm_native"]
+    settings.wasm = some(WasmConfig { allow_download: true })
+    settings.universe = join(dir.copy(), "carry-mixed")
+    let blob = join(dir.copy(), "carry-mixed.blob")
+    let runtimes: List<(str, str)> = [("warm_native", "native"), ("warm_wasm", "wasm")]
+    if old {
+        let (host, handed) = plugin_carry_old(PluginHost.start(settings, []))
+        var parent = host
+        let logs = lines(mut parent)
+        for (id, runtime) in runtimes {
+            assert(parent.plugins[parent.find(String(id))!].runtime == runtime)
+            assert(logs.contains("{id}: load fresh"), "{logs}")
+            assert(not logs.contains("{id}: task kept"), "{logs}")
+        }
+        write(blob, handed.to_blob())!
+        return
+    }
+
+    let (warm, prepared) = PluginHost.prewarm(settings)
+    assert(prepared.len() == runtimes.len())
+    for (id, runtime) in runtimes {
+        assert(prepared.any(|a| a.0 == id and a.1.kind.name() == runtime), "{id} was not prepared for {runtime}")
+        assert(not is_file(join(settings.dir.copy(), "{id}/config.toml")), "{id} ran on_load during prewarm")
+    }
+    let Received.Handed(handed) = from_blob(read(blob)!) else panic("the mixed handoff didn't read")
+    settings.carried = plugins_carried(handed)!
+    assert(settings.carried != none, "nothing carried")
+    let plugin_dir = settings.dir.copy()
+    settings.probation = true
+    var tape = Link.live(Net.new()!)
+    let child = PluginHost.after_prewarm(settings, mut tape, warm)
+    let (host, _) = plugin_carry_new(child, handed)
+    var taken = host
+    let logs = lines(mut taken)
+    for (id, runtime) in runtimes {
+        assert(taken.plugins[taken.find(String(id))!].runtime == runtime)
+        assert(read_text(join(plugin_dir.copy(), "{id}/config.toml"))! == some(String("load_ran = true\n")))
+        assert(logs.contains("{id}: load kept") and not logs.contains("{id}: load fresh"), "{logs}")
+        assert(logs.filter(|line| line == "{id}: task kept").len() == 1, "{logs}")
+    }
+}
+
 fn carry(base: own Settings, dir: String, mode: String) {
+    if mode.starts_with("carry-mixed-") {
+        carry_mixed(base, dir, mode == "carry-mixed-old")
+        return
+    }
     var settings = base
     let wasm = mode.starts_with("carry-wasm-")
     let prewarm = mode.ends_with("-warm")
@@ -1520,6 +1603,19 @@ fn exercise(dir: String) {
             return
         }
         if mode.starts_with("io-") {
+            if mode.starts_with("io-cli-") {
+                let wasm = mode == "io-cli-wasm"
+                let root = join(dir.copy(), mode.copy())
+                let fixture = join(settings.dir.copy(), if wasm { "io-lockstep-wasm" } else { "io-lockstep-native" })
+                let dest = join(root.copy(), "plugins")
+                make_dir_all(dest.copy())!
+                let ext = if wasm { "wasm" } else { native_ext() }
+                for name in [String("io_lockstep.toml"), "io_lockstep.{ext}"] {
+                    write(join(dest.copy(), name.copy()), read(join(fixture.copy(), name.copy()))!)!
+                }
+                plugin_io_cli(root, wasm)
+                return
+            }
             if mode.starts_with("io-lockstep-") {
                 let wasm = mode.starts_with("io-lockstep-wasm")
                 settings.dir = join(settings.dir.copy(), if wasm { "io-lockstep-wasm" } else { "io-lockstep-native" })
@@ -1669,6 +1765,13 @@ fn exercise(dir: String) {
 }
 
 pub fn main() {
+    if variable("CALCITE_CI_ROLE") == some(String("server")) {
+        if let err(e) = server_main() {
+            eprintln("{e}")
+            exit(1)
+        }
+        return
+    }
     if let dir = variable("CALCITE_LIVE_SERVICES_DIR") {
         exercise(dir)
         return
@@ -1692,6 +1795,11 @@ pub fn main() {
         if which("wasm-ld") != none {
             build(dir, calx, "carry", CARRY, join(plugins.copy(), "carry-wasm-only"), true)
             build(dir, calx, "io_lockstep", IO_LOCKSTEP, join(plugins.copy(), "io-lockstep-wasm"), true)
+            if os() != "windows" {
+                let mixed = join(plugins.copy(), "carry-mixed-only")
+                build(dir, calx, "warm_native", WARM_CARRY, mixed.copy())
+                build(dir, calx, "warm_wasm", WARM_CARRY, mixed, true)
+            }
         }
         build(dir, calx, "io_lockstep", IO_LOCKSTEP, join(plugins.copy(), "io-lockstep-native"))
         build(dir, calx, "notes", NOTES, join(plugins.copy(), "notes-only"))
@@ -1707,9 +1815,11 @@ pub fn main() {
     assert(child.status.success(), "{child.text()}{child.error_text()}")
     var modes: List<str> = ["commands", "provider", "plans", "commands-io", "provider-io", "pending-resume", "pending-old", "pending-abort", "pending-new", "pending-replay", "stop", "stop-again", "hot", "hot-again", "flush", "record", "replay", "io-record", "io-replay", "io-unload"]
     modes.push("io-lockstep-native")
+    modes.push("io-cli-native")
     if variable("CI") != none or variable("CALCITE_WASMTIME") != none {
         assert(is_file(join(plugins.copy(), "io-lockstep-wasm/io_lockstep.wasm")), "missing WASM async replay fixture")
         modes.push("io-lockstep-wasm")
+        modes.push("io-cli-wasm")
     }
     // The take-over stands in for the inherited sockets with Net.pair, which is Unix-only.
     if os() != "windows" {
@@ -1720,6 +1830,8 @@ pub fn main() {
             assert(is_file(join(plugins.copy(), "carry-wasm-only/carry.wasm")), "missing WASM carry fixture")
             modes.push("carry-wasm-old")
             modes.push("carry-wasm-warm")
+            modes.push("carry-mixed-old")
+            modes.push("carry-mixed-warm")
         }
         modes.push("carry-config")
         modes.push("carry-refreeze")
@@ -1757,7 +1869,7 @@ pub fn main() {
             failed.push("{mode}: {run.text()}{run.error_text()}")
         } else if mode.ends_with("-warm") {
             println("ok {mode}")
-        } else if mode.starts_with("io-lockstep-") {
+        } else if mode.starts_with("io-lockstep-") or mode.starts_with("io-cli-") {
             print(run.text())
         }
     }
