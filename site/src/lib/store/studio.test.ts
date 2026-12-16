@@ -22,6 +22,16 @@ import {
 	draftProblems,
 	emptyProfile,
 	fieldsOf,
+	canUndo,
+	currentOf,
+	editsOf,
+	EDITS_MAX,
+	isDirty,
+	revertEdits,
+	undoEdit,
+	withEdit,
+	isPageLink,
+	linesOf,
 	emptyDraft,
 	galleryOf,
 	iconOf,
@@ -78,6 +88,8 @@ function upload(over: Partial<Upload> = {}): Upload {
 		decided_at: null,
 		published_at: null,
 		revoked_at: null,
+		revoked_reason: null,
+		taken_down: false,
 		...over,
 	};
 }
@@ -362,6 +374,67 @@ test('the profile comes from the directory as text', async () => {
 	assert.deepEqual(await saveProfile('tok', p), p);
 	assert.equal(put[0].init.method, 'PUT');
 	assert.deepEqual(JSON.parse(String(put[0].init.body)), p);
+});
+
+test('a draft form undoes its last change and reverts to the saved draft', () => {
+	const saved = { name: 'Teacup', summary: 'Tea.' };
+	let e = editsOf(saved);
+	assert.equal(isDirty(e), false);
+	assert.equal(canUndo(e), false);
+	assert.equal(undoEdit(e), e);
+	assert.equal(revertEdits(e), e, 'nothing to revert');
+	e = withEdit(e, 'name', { name: 'Teacu', summary: 'Tea.' });
+	e = withEdit(e, 'name', { name: 'Teacups', summary: 'Tea.' });
+	e = withEdit(e, 'summary', { name: 'Teacups', summary: 'Cups.' });
+	assert.equal(isDirty(e), true);
+	assert.deepEqual(currentOf(undoEdit(e)), { name: 'Teacups', summary: 'Tea.' });
+	assert.deepEqual(currentOf(undoEdit(undoEdit(e))), saved, 'typing on in one field is one step');
+	assert.equal(isDirty(undoEdit(undoEdit(e))), false);
+	const reverted = revertEdits(e);
+	assert.deepEqual(currentOf(reverted), saved);
+	assert.equal(isDirty(reverted), false);
+	assert.deepEqual(currentOf(undoEdit(reverted)), currentOf(e), 'a revert can be undone');
+	let long = editsOf(0);
+	for (let i = 1; i <= 2 * EDITS_MAX; i++) long = withEdit(long, i % 2 ? 'a' : 'b', i);
+	assert.equal(long.steps.length, EDITS_MAX);
+	assert.equal(currentOf(long), 2 * EDITS_MAX);
+});
+
+test('a draft carries its commands and trailer into the table and back', () => {
+	const cats = ['utility'];
+	const shown = draft({ commands: ['/home set <name>', '/home <name>'], trailer: 'https://example.org/trailer' });
+	assert.deepEqual(draftProblems(shown, cats), []);
+	assert.match(directoryToml(shown), /\ncommands = \["\/home set <name>", "\/home <name>"\]\ntrailer = "https:\/\/example.org\/trailer"\n/);
+	assert.deepEqual(draftProblems(draft({ commands: Array.from({ length: 17 }, (_, i) => `/c${i}`) }), cats), [{ field: 'commands', kind: 'commands', max: 16 }]);
+	for (const c of ['home', '/ home', `/${'x'.repeat(128)}`]) assert.deepEqual(draftProblems(draft({ commands: [c] }), cats), [{ field: 'commands', kind: 'format' }], c);
+	for (const t of [
+		'http://example.org/trailer',
+		'https://example.org',
+		'https://example.org/video.zip',
+		'https://example.org/watch?v=1',
+		'https://example.org/watch#t',
+		'https://example.org:8443/trailer',
+		'https://user@example.org/trailer',
+		'https://localhost/trailer',
+		'https://example..org/trailer',
+		'https://example.org/a%zz',
+		'https://example.org/a%2',
+		'https://example.org/a b',
+		`https://example.org/${'a'.repeat(240)}`,
+	]) {
+		assert.deepEqual(draftProblems(draft({ trailer: t }), cats), [{ field: 'trailer', kind: 'format' }], t);
+		assert.equal(isPageLink(t), false, t);
+	}
+	for (const t of ['https://example.org/trailer', 'https://www.example.org/watch%20it/a-b_c~d', `https://example.org/${'a'.repeat(236)}`]) {
+		assert.ok(isPageLink(t), t);
+		assert.deepEqual(draftProblems(draft({ trailer: t }), cats), [], t);
+	}
+	assert.deepEqual(linesOf(' /a\n\n/b \n/a'), ['/a', '/b']);
+	const body = fieldsOf(shown);
+	assert.deepEqual([body.commands, body.trailer], [shown.commands, shown.trailer]);
+	assert.deepEqual([fieldsOf(draft()).commands, fieldsOf(draft()).trailer], [null, null]);
+	const back = draftOf({ id: 'teacup', revision: 1, commands: ['/a', 3], trailer: 'https://example.org/trailer' });
+	assert.deepEqual([back?.commands, back?.trailer], [['/a'], 'https://example.org/trailer']);
 });
 
 test('the publishing page lists the stdio agent, the tools and no placeholder tools', () => {

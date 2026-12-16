@@ -44,7 +44,7 @@ interface AdminValue {
 	busy: boolean;
 }
 
-const AdminContext = createContext<AdminValue | null>(null);
+export const AdminContext = createContext<AdminValue | null>(null);
 
 export function useAdmin(): AdminValue {
 	const value = useContext(AdminContext);
