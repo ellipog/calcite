@@ -9,7 +9,8 @@ module test.directory_api
 import directory.ci_gate.{FETCH_GAP, KEYS_TRUSTED_FOR, KeyRing, KeyStep, key_set, trigger_ok}
 import directory.ci_token.{verify_ci_token}
 import directory.limits.{Over}
-import directory.routes.{BODY_MAX, LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, bearer, body_json, decision_in, event_in, forced_in, hook_in, locale_of, long_body_json, origin_of, over_limit, owner_in, page_of, path_of, refused_upload, repositories_in, route, same_site, state_name}
+import directory.routes.{BODY_MAX, LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, bearer, body_json, decision_in, event_in, forced_in, hook_in, locale_of, long_body_json, origin_of, over_limit, owner_in, page_of, path_of, refused_upload, repositories_in, route, same_site, state_name, activity_days, activity_json, view_source}
+import plugin.directory_store.{DayCounts, Source}
 import directory.webhooks.{EventKind}
 import server.i18n.{Locale, directory_signed_out}
 import std.bytes.{base64_url}
@@ -51,6 +52,10 @@ fn routes() {
     check(get("/blobs/{"AB".repeat(32)}.calcite") == Route.Unknown and get("/blobs/{d}.zip") == Route.Unknown and get("/blobs/abc.calcite") == Route.Unknown, "only a lowercase SHA-256 names a blob")
     check(get("/api/v1/listings") == Route.Listings and get("/api/v1/listings/my-plugin") == Route.Listing(String("my-plugin")), "listings")
     check(get("/api/v1/listings/My-Plugin") == Route.Unknown and get("/api/v1/listings/") == Route.Unknown, "only a plugin ID names a listing")
+    check(post(String("/api/v1/listings/my-plugin/view")) == Route.CountView(String("my-plugin")) and post(String("/api/v1/listings/my-plugin/save")) == Route.CountSave(String("my-plugin")), "a view and a save counted")
+    check(get("/api/v1/listings/my-plugin/view") == Route.WrongMethod("POST") and post(String("/api/v1/listings/My-Plugin/view")) == Route.Unknown and post(String("/api/v1/listings/my-plugin/like")) == Route.Unknown, "only those, by POST, for a plugin ID")
+    check(not Route.CountView(String("my-plugin")).writes() and not Route.CountSave(String("my-plugin")).writes(), "counts need no session")
+    check(get("/api/v1/activity") == Route.Activity and not Route.Activity.writes() and post(String("/api/v1/activity")) == Route.WrongMethod("GET"), "a publisher's activity, read with GET")
     check(get("/api/v1/publishers/github/4242") == Route.Publisher(String("github"), String("4242")) and not Route.Publisher(String("github"), String("4242")).writes(), "a publisher's page")
     for bad in ["/api/v1/publishers/github/0042", "/api/v1/publishers/gitlab/4242", "/api/v1/publishers/github", "/api/v1/publishers/github/42/x"] {
         check(get(String(bad)) == Route.Unknown, "not a publisher's page: {bad}")
@@ -152,6 +157,17 @@ fn bodies() {
     check(body_json(String(#"{"a":1}"#).to_bytes()) == some(parsed(#"{"a":1}"#)), "a JSON object")
     check(body_json(String("[1]").to_bytes()) == none and body_json(String("\{").to_bytes()) == none and body_json(List<u8>()) == none, "only a JSON object")
     check(body_json([0x7Bu8, 0xFF, 0x7D].to_list()) == none, "not UTF-8")
+    check(view_source(parsed(#"{"source":"search"}"#)) == some(Source.Search) and view_source(parsed(#"{"source":"browse"}"#)) == some(Source.Browse), "a view from search or browse")
+    check(view_source(parsed(#"{"source":"featured"}"#)) == some(Source.Featured) and view_source(parsed(#"{"source":"direct"}"#)) == some(Source.Direct), "from the featured row or a link")
+    for bad in [#"{}"#, #"{"source":"mail"}"#, #"{"source":"Search"}"#, #"{"source":1}"#, #"{"source":"search","who":"me"}"#] {
+        check(view_source(parsed(bad)) == none, "not a view's source: {bad}")
+    }
+    check(activity_days(String()) == some(56) and activity_days(String("days=1")) == some(1) and activity_days(String("days=56")) == some(56), "days of activity")
+    for bad in ["days=0", "days=57", "days=-1", "days=x", "days=7&days=8", "after=a", "days=7&limit=1"] {
+        check(activity_days(String(bad)) == none, "not days of activity: {bad}")
+    }
+    let day = DayCounts { id: String("my-plugin"), day: 20437, search: 1, browse: 2, featured: 3, direct: 4, saves: 5, downloads: 6 }
+    check(activity_json([day].to_list()) == (parsed(#"{"a":[{"id":"my-plugin","day":20437,"views":{"search":1,"browse":2,"featured":3,"direct":4},"saves":5,"downloads":6}]}"#).get(String("a")) ?? Json.Null), "a day of activity")
     let padded = "\{\"a\":\"{"x".repeat(BODY_MAX - 8)}\"\}"
     check(padded.len() == BODY_MAX and body_json(padded.to_bytes()) != none and body_json("{padded} ".to_bytes()) == none, "at most BODY_MAX bytes")
 
@@ -220,7 +236,7 @@ fn admin_pages(port: u16, admin: String, form: String, user: String, user_form: 
 
     // The featured shelves are public; only an admin sets them, and only with listed IDs.
     let featured = send("GET", port, String("/api/v1/featured"), [], [])
-    check(featured.status == 200 and json_of(featured) == parsed(#"{"shelves":[]}"#), "no shelves before any are set")
+    check(featured.status == 200 and json_of(featured) == parsed(#"{"shelves":[],"event":null}"#), "no shelves or event before any are set")
     let shelf = String(#"{"shelves":[{"id":"new","tab":"plugins","title":{"en":"New","zh":"新","ja":"新着","es":"Nuevos","pt":"Novos"},"items":["my-plugin"],"ranked":false}]}"#)
     refused(send("PUT", port, String("/api/v1/admin/featured"), as_user.copy(), shelf.to_bytes()), 403, "admins_only", "shelves set by someone who isn't an admin")
     refused(send("PUT", port, String("/api/v1/admin/featured"), admin_cookie.copy(), shelf.to_bytes()), 403, "cross_site", "shelves without the form token")

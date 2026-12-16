@@ -737,10 +737,133 @@ fn state_at<C: LightChunks>(chunks: C, node: i64) -> u32 {
     return chunks.light_state(node_x(node), node_y(node), node_z(node)) ?? BEDROCK
 }
 
+fn popcount16(v: u16) -> usize {
+    var x = u32(v)
+    x = x - ((x >> 1) & 0x5555u32)
+    x = (x & 0x3333u32) + ((x >> 2) & 0x3333u32)
+    x = (x + (x >> 4)) & 0x0F0Fu32
+    return usize((x + (x >> 8)) & 0x1Fu32)
+}
+
+/// Y-sliced compact 2048-byte light layer: each of the 16 Y-slices (128 bytes) that is all 0x00 or
+/// all 0xFF takes 0 bytes; only mixed Y-slices are stored contiguously in `data`.
+pub struct SlicedLight {
+    pub zero_mask: u16
+    pub full_mask: u16
+    pub data: List<u8>
+}
+
+impl SlicedLight {
+    pub fn byte_at(self, byte_idx: usize) -> u8 {
+        let y = byte_idx >> 7
+        let bit = u16.wrap(1u32 << y)
+        if (self.zero_mask & bit) != 0u16 {
+            return 0u8
+        }
+        if (self.full_mask & bit) != 0u16 {
+            return 0xFFu8
+        }
+        let mixed_mask = ~(self.zero_mask | self.full_mask)
+        let below = mixed_mask & (bit - 1u16)
+        let slot = popcount16(below)
+        return self.data[(slot << 7) | (byte_idx & 127usize)]
+    }
+
+    pub fn expand(self) -> List<u8> {
+        var out = List<u8>()
+        out.reserve(2048usize)
+        var src = 0usize
+        for y in 0usize..16usize {
+            let bit = u16.wrap(1u32 << y)
+            if (self.zero_mask & bit) != 0u16 {
+                for _ in 0usize..128usize {
+                    out.push(0u8)
+                }
+            } else if (self.full_mask & bit) != 0u16 {
+                for _ in 0usize..128usize {
+                    out.push(0xFFu8)
+                }
+            } else {
+                for i in 0usize..128usize {
+                    out.push(self.data[src + i])
+                }
+                src += 128usize
+            }
+        }
+        return out
+    }
+
+    pub fn any_light(self) -> bool {
+        if self.full_mask != 0u16 {
+            return true
+        }
+        for x in self.data {
+            if x != 0u8 {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+fn try_slice_light(data: List<u8>) -> SlicedLight? {
+    if data.len() != 2048usize {
+        return none
+    }
+    var zero_mask = 0u16
+    var full_mask = 0u16
+    var mixed = 0usize
+    unsafe {
+        let p = data.as_ptr()
+        for y in 0usize..16usize {
+            let base = y << 7
+            let first = p.add(base).read()
+            if first == 0u8 or first == 0xFFu8 {
+                var same = true
+                for i in 1usize..128usize {
+                    if p.add(base + i).read() != first {
+                        same = false
+                        break
+                    }
+                }
+                if same {
+                    let bit = u16.wrap(1u32 << y)
+                    if first == 0u8 {
+                        zero_mask |= bit
+                    } else {
+                        full_mask |= bit
+                    }
+                    continue
+                }
+            }
+            mixed += 1usize
+        }
+    }
+    if mixed > 14usize {
+        return none
+    }
+    var out = List<u8>()
+    out.reserve(mixed << 7)
+    unsafe {
+        let p = data.as_ptr()
+        for y in 0usize..16usize {
+            let bit = u16.wrap(1u32 << y)
+            if ((zero_mask | full_mask) & bit) == 0u16 {
+                let base = y << 7
+                for i in 0usize..128usize {
+                    out.push(p.add(base + i).read())
+                }
+            }
+        }
+    }
+    return some(SlicedLight { zero_mask: zero_mask, full_mask: full_mask, data: out })
+}
+
 /// Compact representation of a section's 2048-byte light layer shared zero-copy between
 /// `LightService` and `Level.light_data`.
 pub enum CompactLayer {
     Uniform(u8)
+    Sliced(Shared<SlicedLight>)
     Data(Shared<List<u8>>)
 }
 
@@ -793,6 +916,8 @@ fn compact_wire_layers(layers: own List<LightLayer>) -> List<CompactLayer> {
     while let l = rev.pop() {
         if let b = uniform_light_byte(l.data) {
             out.push(CompactLayer.Uniform(b))
+        } else if let sl = try_slice_light(l.data) {
+            out.push(CompactLayer.Sliced(Shared(sl)))
         } else {
             out.push(CompactLayer.Data(Shared(l.data)))
         }
@@ -803,6 +928,7 @@ fn compact_wire_layers(layers: own List<LightLayer>) -> List<CompactLayer> {
 pub fn expand_compact_layer(layer: CompactLayer) -> LightLayer {
     return match layer {
         CompactLayer.Data(s) => LightLayer { data: s.value.copy() },
+        CompactLayer.Sliced(s) => LightLayer { data: s.value.expand() },
         CompactLayer.Uniform(b) => LightLayer { data: [b; 2048] },
     }
 }
@@ -846,6 +972,7 @@ enum LayerKind {
     Fill(i32)
     ZeroData
     Owned(List<u8>)
+    Sliced(Shared<SlicedLight>)
     Shared(Shared<List<u8>>)
 }
 
@@ -876,6 +1003,7 @@ impl Layer {
     fn ensure_owned(mut self) {
         let replacement: List<u8>? = match self.kind {
             LayerKind.Owned(_) => none,
+            LayerKind.Sliced(sh) => some(sh.value.expand()),
             LayerKind.Shared(sh) => some(sh.value.copy()),
             LayerKind.Fill(f) => some([u8.wrap(f * 17); 2048]),
             LayerKind.ZeroData => some([0u8; 2048]),
@@ -887,6 +1015,7 @@ impl Layer {
 
     unsafe fn raw_mut_ptr(mut self) -> *u8 {
         let copy_shared: List<u8>? = match self.kind {
+            LayerKind.Sliced(sh) => some(sh.value.expand()),
             LayerKind.Shared(sh) => some(sh.value.copy()),
             _ => none,
         }
@@ -914,6 +1043,7 @@ impl Layer {
     /// The light of the block at `index`.
     pub fn get(self, index: i32) -> i32 {
         return match self.kind {
+            LayerKind.Sliced(sh) => (i32(sh.value.byte_at(usize.wrap(index >> 1))) >> ((index & 1) * 4)) & 15,
             LayerKind.Shared(sh) => (i32(sh.value[usize.wrap(index >> 1)]) >> ((index & 1) * 4)) & 15,
             LayerKind.Owned(d) => (i32(d[usize.wrap(index >> 1)]) >> ((index & 1) * 4)) & 15,
             LayerKind.Fill(f) => f,
@@ -950,9 +1080,11 @@ impl Layer {
     }
 
     // A layer whose bytes are all one level keeps none and stores `Fill` (or `ZeroData` for
-    // all-0 bytes so `is_empty()` stays false, preserving D247 parity at 0 bytes RAM).
+    // all-0 bytes so `is_empty()` stays false, preserving D247 parity at 0 bytes RAM); otherwise
+    // slices out all-0x00 / all-0xFF Y-slices when that saves memory.
     fn compact(mut self) {
         var uniform_byte: u8? = none
+        var sliced: SlicedLight? = none
         match self.kind {
             LayerKind.Owned(d) => {
                 if d.len() == 2048 {
@@ -972,6 +1104,9 @@ impl Layer {
                             uniform_byte = some(b)
                         }
                     }
+                    if uniform_byte == none {
+                        sliced = try_slice_light(d)
+                    }
                 }
             },
             _ => return,
@@ -982,11 +1117,14 @@ impl Layer {
             } else {
                 self.kind = LayerKind.Fill(i32(b & 15))
             }
+        } else if let sl = sliced {
+            self.kind = LayerKind.Sliced(Shared(sl))
         }
     }
 
     fn to_compact(mut self) -> CompactLayer {
         match self.kind {
+            LayerKind.Sliced(sh) => return CompactLayer.Sliced(sh.copy()),
             LayerKind.Shared(sh) => return CompactLayer.Data(sh.copy()),
             LayerKind.Fill(f) => return CompactLayer.Uniform(u8.wrap(f * 17)),
             LayerKind.ZeroData => return CompactLayer.Uniform(0u8),
@@ -996,6 +1134,7 @@ impl Layer {
         match self.kind {
             LayerKind.Fill(f) => return CompactLayer.Uniform(u8.wrap(f * 17)),
             LayerKind.ZeroData => return CompactLayer.Uniform(0u8),
+            LayerKind.Sliced(sh) => return CompactLayer.Sliced(sh.copy()),
             LayerKind.Shared(sh) => return CompactLayer.Data(sh.copy()),
             LayerKind.Owned(_) => {},
         }
@@ -1010,12 +1149,16 @@ impl Layer {
 
     fn as_compact_view(self) -> CompactLayer {
         return match self.kind {
+            LayerKind.Sliced(sh) => CompactLayer.Sliced(sh.copy()),
             LayerKind.Shared(sh) => CompactLayer.Data(sh.copy()),
             LayerKind.Fill(f) => CompactLayer.Uniform(u8.wrap(f * 17)),
             LayerKind.ZeroData => CompactLayer.Uniform(0u8),
             LayerKind.Owned(d) => match uniform_light_byte(d) {
                 some(b) => CompactLayer.Uniform(b),
-                none => CompactLayer.Data(Shared(d.copy())),
+                none => match try_slice_light(d) {
+                    some(sl) => CompactLayer.Sliced(Shared(sl)),
+                    none => CompactLayer.Data(Shared(d.copy())),
+                },
             },
         }
     }
@@ -1028,6 +1171,7 @@ impl Layer {
     /// Whether any block of the layer has light (CAL-1029).
     pub fn any_light(self) -> bool {
         return match self.kind {
+            LayerKind.Sliced(sh) => sh.value.any_light(),
             LayerKind.Shared(sh) => {
                 var found = false
                 for x in sh.value {
@@ -1070,6 +1214,7 @@ impl Layer {
     /// Its 2048 bytes, as `copy().getData()` gives them for a packet.
     pub fn bytes(self) -> List<u8> {
         return match self.kind {
+            LayerKind.Sliced(sh) => sh.value.expand(),
             LayerKind.Shared(sh) => sh.value.copy(),
             LayerKind.Owned(d) => d.copy(),
             LayerKind.Fill(f) => [u8.wrap(f * 17); 2048],
@@ -1081,6 +1226,22 @@ impl Layer {
     // `repeatFirstLayer`: the bottom layer of blocks of `self`, at every height.
     pub fn repeat_first(self) -> Layer {
         return match self.kind {
+            LayerKind.Sliced(sh) => {
+                if (sh.value.zero_mask & 1u16) != 0u16 {
+                    Layer { kind: LayerKind.ZeroData }
+                } else if (sh.value.full_mask & 1u16) != 0u16 {
+                    Layer { kind: LayerKind.Fill(15) }
+                } else {
+                    var out = List<u8>()
+                    out.reserve(2048)
+                    for _ in 0..16 {
+                        for i in 0..128usize {
+                            out.push(sh.value.data[i])
+                        }
+                    }
+                    Layer { kind: LayerKind.Owned(out) }
+                }
+            },
             LayerKind.Shared(sh) => {
                 var out = List<u8>()
                 out.reserve(2048)
@@ -2907,6 +3068,10 @@ pub struct Light {
 impl Light {
     /// The light of a dimension from `min_y`, `height` blocks up, both multiples of 16, with sky
     /// light if `has_sky`.
+    pub fn sky_enabled(self) -> bool {
+        return self.has_sky
+    }
+
     pub fn new(min_y: i32, height: i32, has_sky: bool) -> Light {
         return Light { block: Engine.new(false, min_y >> 4, height >> 4), sky: Engine.new(true, min_y >> 4, height >> 4), has_sky: has_sky, min_section: min_y >> 4, sections: height >> 4 }
     }
