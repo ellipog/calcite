@@ -1,17 +1,17 @@
 ---
-title: Events
-description: The calcite_v1 functions in the event group.
+title: Eventos
+description: Funções de calcite_v1 do grupo de eventos.
 ---
 
-# Events
+# Eventos
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Subscribing to events, changing and cancelling the current one, and plugin-defined events.
+Assinatura de eventos, alteração e cancelamento do evento atual e eventos definidos por plugins.
 
 ## event_subscribe
 
-Subscribes the plugin to an event. The host dispatches only events some plugin subscribed to, so an unused event costs nothing.
+Inscreve o plugin em um evento. O host só distribui eventos que algum plugin assina, então eventos sem assinantes não têm custo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,14 +23,14 @@ int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priori
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `event` | `event` | The event's ID. |
-| `priority` | [`enum:Priority`](types.md#priority) | When the handler runs. |
+| `event` | `event` | O ID do evento. |
+| `priority` | [`enum:Priority`](types.md#priority) | Quando o manipulador é executado. |
 
-Resultado: [`handle:subscription`](README.md#handles). The subscription.
+Resultado: [`handle:subscription`](README.md#handles). A assinatura.
 
 ## event_cancel
 
-Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler uncancels it. Returns `denied` in an `observe` handler, or where this event can't be cancelled, such as a `block_break` that can't be. What a handler does is committed when it returns, whether or not the event ends up cancelled.
+Cancela o evento atual ou desfaz o cancelamento. Ele permanece cancelado até que um manipulador posterior desfaça o cancelamento. Retorna `denied` em um manipulador `observe` ou se o evento não puder ser cancelado, como um `block_break` não cancelável. Os efeitos do manipulador são confirmados no retorno, mesmo se o evento acabar cancelado.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -42,13 +42,13 @@ int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `cancelled` | `bool` | Whether it's cancelled. |
+| `cancelled` | `bool` | Se fica cancelado. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## event_cancelled
 
-Whether the current event is cancelled so far.
+Se o evento atual está cancelado até o momento.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -62,7 +62,7 @@ Retorna 1 se a condição for verdadeira e 0 caso contrário.
 
 ## event_set_field
 
-Changes one of the current event's mutable fields, which later handlers see, and for a plugin event its firer too. Returns `denied` in an `observe` handler, for a plugin event's read-only field, or for a field that can't be changed any more, such as a `block_break`'s `drops` once some have spawned. For a plugin event, returns `not_found` for a field its schema doesn't name and `bad_argument` for a value whose NBT tag differs from the field's.
+Altera um campo mutável do evento atual. Os manipuladores posteriores veem a alteração e, em um evento de plugin, quem o disparou também. Retorna `denied` em um manipulador `observe`, para um campo somente leitura de um evento de plugin ou para um campo que não pode mais mudar, como `drops` de `block_break` depois que algum item já apareceu. Para eventos de plugin, retorna `not_found` se o esquema não tiver o campo e `bad_argument` se a tag NBT não corresponder à do campo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -74,14 +74,14 @@ int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `field` | `str` | The field's name. |
-| `value` | `bytes` | The new value, as the NBT tag its type uses. Empty leaves an optional field out; a plugin event's fields can't be left out. |
+| `field` | `str` | O nome do campo. |
+| `value` | `bytes` | O novo valor com a tag NBT do tipo do campo. Um valor vazio omite um campo opcional. Campos de eventos de plugin não podem ser omitidos. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## event_define
 
-Defines a plugin event other plugins can subscribe to. An event keeps its ID across the plugin's live reloads: a new version that defines it again may add fields, and one that drops a field or changes a field's type or whether it's mutable isn't reloaded. Returns `bad_argument` for a bad name or schema, `conflict` for a name the plugin already defined in this load and `budget_exceeded` past 256 events a plugin defined in this run.
+Define um evento que outros plugins podem assinar. O ID é preservado em recargas a quente. Uma nova versão pode adicionar campos ao redefini-lo, mas não é recarregada se remover um campo ou alterar seu tipo ou sua mutabilidade. Retorna `bad_argument` se o nome ou esquema for inválido, `conflict` se o plugin já definiu esse nome nesta carga e `budget_exceeded` se passar de 256 eventos definidos pelo plugin nesta execução.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -93,14 +93,14 @@ int32_t calcite_v1_event_define(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `name` | `str` | The event's name, in the plugin's namespace: 1 to 128 of `a-z`, `0-9`, `_`, `-` and `.`, as a service's. |
-| `schema` | `bytes` | An NBT compound with an entry for each field, at most 64: a compound with `type`, a string naming the field's type to subscribers, and `mutable`, a byte, 1 where subscribers may change the field with `event_set_field`. A field without `mutable` is read-only. |
+| `name` | `str` | O nome do evento no namespace do plugin: de 1 a 128 caracteres entre `a-z`, `0-9`, `_`, `-` e `.`, como em um serviço. |
+| `schema` | `bytes` | Um composto NBT de até 64 entradas, uma por campo. Cada entrada é um composto com `type`, a string que informa o tipo aos assinantes, e `mutable`, um byte igual a 1 se eles puderem alterá-lo com `event_set_field`. Sem `mutable`, o campo é somente leitura. |
 
-Resultado: `u32`. The event's ID, at or above `plugin_event_base`.
+Resultado: `u32`. O ID do evento, igual ou superior a `plugin_event_base`.
 
 ## event_fire
 
-Fires a plugin event the plugin defined, running its subscribers in this scope before it returns, in the order and with the cancelling built-in events have. Each handler runs as a service call does: capped at the firer's time left, at most 4 calls deep counting service calls and fires, and kept only if the firer's call succeeds. A handler refused for time, or whose plugin is in the chain already, is skipped. Returns `denied` for another plugin's event and in a `mob_ai` call, `on_unload` or a permission provider's call, `not_found` for an unknown one, `bad_argument` for a payload without exactly the schema's fields, by name, each once and in its shortest form, or with a raw zero byte in a string, whether or not anyone subscribes, and `wrong_phase` in `on_load`. The fields' types aren't checked.
+Dispara um evento definido pelo plugin. Antes do retorno, executa os assinantes neste escopo, com a ordem e o cancelamento dos eventos nativos. Cada manipulador roda como uma chamada de serviço: limitado ao tempo restante de quem disparou o evento, com profundidade máxima de 4 contando chamadas de serviço e disparos, e com efeitos preservados apenas se a chamada de origem tiver sucesso. Ignora o manipulador se faltar tempo ou se seu plugin já estiver na cadeia. Retorna `denied` para eventos de outro plugin ou em `mob_ai`, `on_unload` ou em chamada de provedor de permissões, e `not_found` para eventos desconhecidos. Retorna `bad_argument`, com ou sem assinantes, se a carga não contiver exatamente os campos do esquema por nome, apenas uma vez cada e em sua forma mais curta, ou se uma string contiver um byte zero bruto. Em `on_load`, retorna `wrong_phase`. Não verifica os tipos dos campos.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -112,14 +112,14 @@ int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* paylo
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `event` | `u32` | The ID `event_define` gave. |
-| `payload` | `bytes` | The fields, as an NBT compound with each of the schema's. |
+| `event` | `u32` | O ID retornado por `event_define`. |
+| `payload` | `bytes` | Um composto NBT com cada campo do esquema. |
 
-Resultado: `bytes`. One byte, 1 where the event ended cancelled and 0 where not, then its fields as the handlers left them, as an NBT compound: the payload's own bytes where no handler set one.
+Resultado: `bytes`. Um byte, 1 se o evento terminou cancelado ou 0 caso contrário, seguido dos campos resultantes dos manipuladores, como composto NBT. Os campos não alterados mantêm os bytes da carga original.
 
 ## event_lookup
 
-Finds another plugin's event by its name, to subscribe to with `event_subscribe`. The plugin that defines it loads first where the caller depends on it, hard or soft. Returns `not_found` where that plugin isn't loaded or defines no such event.
+Busca pelo nome um evento de outro plugin para assiná-lo com `event_subscribe`. O plugin que o define é carregado primeiro se for uma dependência obrigatória ou opcional do chamador. Retorna `not_found` se esse plugin não estiver carregado ou não definir o evento.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -131,7 +131,7 @@ int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t 
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `plugin` | `str` | The defining plugin's ID. |
-| `name` | `str` | The event's name. |
+| `plugin` | `str` | O ID do plugin que define o evento. |
+| `name` | `str` | O nome do evento. |
 
-Resultado: `u32`. The event's ID.
+Resultado: `u32`. O ID do evento.
