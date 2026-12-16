@@ -13,7 +13,7 @@ import plugin.bundle.{native_ext}
 import plugin.capabilities.{MOST_TICK_BUDGET_MS}
 import plugin.clocks.{CPU_MARK, Decision, encode}
 import plugin.host.{MobCall, MobView, PermissionSubject}
-import plugin.isolation.{Budget, CLOCK_FUEL, CLOCK_NONE, CLOCK_OVER, Clocked, FaultKind}
+import plugin.isolation.{Budget, CLOCK_EPOCH, CLOCK_FUEL, CLOCK_NONE, CLOCK_OVER, Clocked, FaultKind, NativeTiming, tick_cutoff_ns}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.permissions.{Answer}
@@ -236,7 +236,11 @@ fn load(_ctx: u64) -> i32 {
 @export_c("calcite_v1_on_call")
 fn call(ctx: u64, kind: u32, rounds: u64, _len: u32) -> i32 {
     if kind != CALL_KIND_TASK { return -1 }
-    if rounds == u64.MAX {
+    if rounds >= u64.MAX - 1 {
+        if rounds == u64.MAX - 1 {
+            var tick = 0i64
+            _ = abi.server_tick(ctx, mut tick)
+        }
         var acc = 1u64
         var i = 0u64
         while i < 1000000000 {
@@ -718,15 +722,16 @@ fn forced_wasm_calls_end_by_fuel(run: String, fixtures: String, wasm: String) {
 // own record still gets the clock's verdict.
 fn mob_ai_calls_stop_where_recorded(run: String, fixtures: String, wasm: String) {
     let player = AbiHandle.make(HANDLE_PLAYER, 7, 1).raw
-    var rec = scene_host(run.copy(), fixtures.copy(), String("spin"), "spin-mob", some(wasm.copy()), 1, 1000, 60, false)
+    var rec = scene_host(run.copy(), fixtures.copy(), String("spin"), "spin-mob", some(wasm.copy()), 1, 1000, 60, false, wall: true)
     rec.begin_services(1, 50, Snapshot { players: [(player, PlayerId.new(0, 7), 0)] })
     rec.record_clocks()
     let spinner = rec.find("spinner")!
+    rec.bindings.stall_ns = 5000000
     rec.bindings.mob = some(mob_call())
     _ = rec.call(spinner, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
     rec.bindings.mob = none
     let kept = rec.take_clock(spinner)
-    assert(kept.fault == CLOCK_FUEL and kept.fuel > 0, "the mob AI call's own record: verdict {kept.fault} at {kept.fuel} fuel")
+    assert(kept.fault == CLOCK_EPOCH and kept.fuel >= 0, "the mob AI call's own record: verdict {kept.fault} at {kept.fuel} fuel")
     let tape = rec.take_clocks()
     assert(not tape.is_empty(), "the mob AI call isn't on the tape")
 
@@ -739,8 +744,60 @@ fn mob_ai_calls_stop_where_recorded(run: String, fixtures: String, wasm: String)
     _ = back.call(again, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
     back.bindings.mob = none
     let replayed_at = back.take_clock(again)
-    assert(replayed_at.fault == CLOCK_FUEL and replayed_at.fuel == kept.fuel, "the replay stopped the mob AI call at {replayed_at.fuel} fuel, the recording at {kept.fuel}")
+    assert(replayed_at.fault == CLOCK_EPOCH and replayed_at.fuel == kept.fuel, "the replay stopped the mob AI call at {replayed_at.fuel} fuel, the recording at {kept.fuel}")
     assert(back.clocks_unmatched() == (0u64, 0usize), "the mob AI call's tape")
+}
+
+fn lifecycle_cutoff(run: String, fixtures: String, wasm: String?) {
+    var host = scene_host(run, fixtures, "stall", "lifecycle-cutoff", wasm, 100, 1000, 60, false)
+    let i = host.find("staller")!
+    host.new_tick(tick_cutoff_ns(50000000, 25000000))
+    let lifecycle = host.call(i, "lifecycle", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [], tick_limited: false)
+    assert(lifecycle.ran and lifecycle.fault == none and host.take_clock(i).ms > 0)
+    let tick = host.call(i, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
+    assert(not tick.ran and tick.fault == none and host.take_clock(i).ms == 0)
+    host.shutdown()
+}
+
+fn wasm_import_deadline(run: String, fixtures: String, wasm: String) {
+    var live = scene_host(run.copy(), fixtures.copy(), "stall", "import-live", some(wasm.copy()), 10, 1000, 60, false)
+    let i = live.find("staller")!
+    live.record_clocks()
+    live.new_tick(tick_cutoff_ns(50000000, 25000000))
+    let skipped = live.call(i, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
+    assert(not skipped.ran and skipped.fault == none and live.take_clock(i).ms == 0)
+    live.new_tick(tick_cutoff_ns(50000000, 50000000))
+    let healthy = live.call(i, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
+    assert(healthy.ran and healthy.fault == none and healthy.status != none)
+    live.new_tick(tick_cutoff_ns(50000000, 50000000))
+    live.bindings.stall_ns = 35000000
+    let tripped = live.call(i, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
+    let kept = live.take_clock(i)
+    assert(tripped.fault!.kind == FaultKind.OverBudget and kept.fault == CLOCK_EPOCH and kept.fuel == -3, "expected first import exit, got {kept.fault} at {kept.fuel}")
+    let tape = live.take_clocks()
+    live.shutdown()
+
+    var back = scene_host(run.copy(), fixtures.copy(), "stall", "import-back", some(wasm.copy()), 10, 1000, 60, false)
+    let j = back.find("staller")!
+    assert(back.replay_clocks(tape))
+    back.new_tick()
+    let omitted = back.call(j, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
+    assert(not omitted.ran and omitted.fault == none)
+    back.new_tick()
+    assert(back.call(j, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, []).fault == none)
+    back.new_tick()
+    let repeated = back.call(j, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
+    assert(repeated.fault!.kind == FaultKind.OverBudget and back.take_clock(j).fuel == kept.fuel)
+    assert(back.clocks_unmatched() == (0u64, 0usize))
+    back.shutdown()
+
+    var old = scene_host(run, fixtures, "spin", "legacy-wasm-fuel", some(wasm.copy()), 10, 1000, 60, false)
+    // CPU mark, call, 1 ms, old fuel verdict, 128 fuel.
+    assert(old.replay_clocks([2, 0, 1, 2, 128, 1]))
+    let spinner = old.find("spinner")!
+    let legacy = old.call(spinner, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
+    assert(legacy.fault!.kind == FaultKind.OutOfFuel and old.take_clock(spinner).fuel == 128)
+    old.shutdown()
 }
 
 fn mob_call() -> MobCall {
@@ -806,11 +863,18 @@ fn stall(host: mut PluginHost, staller: usize, name: str) -> Clocked {
 }
 
 fn native_poll_replay(run: String, fixtures: String) {
-    var rec = scene_host(run.copy(), fixtures.copy(), String("poll"), "poll-record", none, 5, 1000, 60, false)
+    var rec = scene_host(run.copy(), fixtures.copy(), String("poll"), "poll-record", none, 500, 1000, 60, false)
     rec.record_clocks()
-    rec.new_tick()
     let staller = rec.find("staller")!
+    rec.plugins[staller].guard.native_timing = some(NativeTiming.new())
+    rec.new_tick(tick_cutoff_ns(50000000, 50000000))
     let live = rec.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, u64.MAX, [])
+    let kind = if let fault = live.fault { some(fault.kind) } else { none }
+    if kind != some(FaultKind.OverBudget) {
+        let name = if let fault = kind { fault.name() } else { "none" }
+        let timing = rec.plugins[staller].guard.native_timing!.stop_description()
+        eprintln("native poll recording: fault={name}; {timing}")
+    }
     assert(live.fault!.kind == FaultKind.OverBudget)
     let stop = rec.take_clock(staller)
     assert(stop.fault == CLOCK_OVER and stop.fuel < -1, "missing recorded native poll stop")
@@ -876,11 +940,8 @@ fn held_up(run: String, fixtures: String, wasm: String?) {
     slept.bindings.stall_ns = 30000000
     let woke = slept.call(sleeper, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 1, [])
     if let wf = woke.fault {
-        // WASM's epoch deadline stops a call past its budget on the CPU clock or past the backstop
-        // on the wall clock, either as out of fuel; that stop leaves the tick what the call's CPU
-        // time didn't spend, so only one held up to the backstop leaves the tick any.
         let left = slept.plugins[sleeper].guard.left_ns(Budget.Tick)
-        let walled_off = (wf.kind == FaultKind.OverBudget and wf.message.contains("on the wall clock")) or (wasm != none and wf.kind == FaultKind.OutOfFuel and wf.micros >= 80000 and left > 0)
+        let walled_off = wf.kind == FaultKind.OverBudget and (wf.message.contains("on the wall clock") or (wasm != none and wf.message == "wasm epoch deadline reached" and wf.micros >= 80000 and left == 0))
         assert(walled_off, "{name}: a 30 ms sleep was charged as CPU time: {wf.kind.name()} after {wf.micros} us, {left} ns of the tick left, {wf.message}")
     } else {
         assert(woke.status != none and woke.micros > 20000, "{name}: a 30 ms sleep didn't hold the call past its budget: {woke.micros} us")
@@ -931,11 +992,13 @@ fn exercise(dir: String, runtime: String) {
     let run = join(dir.copy(), "run")
     make_dir_all(run.copy())!
     let fixtures = join(dir, "fixtures")
+    lifecycle_cutoff(run.copy(), fixtures.copy(), wasm.copy())
     let easy = tight_and_easy(v, run.copy(), fixtures.copy(), wasm)
     old_logs(v, run.copy(), fixtures.copy(), wasm, easy)
     forced_gates(run.copy(), fixtures.copy(), wasm)
     held_up(run.copy(), fixtures.copy(), wasm)
     if let lib = wasm {
+        wasm_import_deadline(run.copy(), fixtures.copy(), lib.copy())
         mob_ai_calls_stop_where_recorded(run.copy(), fixtures.copy(), lib.copy())
         forced_wasm_calls_end_by_fuel(run, fixtures, lib)
     } else {

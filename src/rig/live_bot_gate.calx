@@ -1,0 +1,178 @@
+module rig.live_bot_gate
+
+import server.link.{Link}
+import server.log.{Entry}
+import std.env.{args}
+import std.fs.{Kind, is_dir, make_dir_all, open_read, read_text, walk, write_text}
+import std.net.{Net}
+import std.path.{file_name}
+import std.pool.{set_workers}
+import std.time.{Timestamp}
+import storage.level.{DataPacks, LevelData}
+import storage.players.{PlayerFiles}
+import storage.world.{WorldFolder}
+import test.support.hostile.{Rig, Vanilla, answer, chunks_received, load_vanilla_data, open_server_with, stopped}
+import world.modes.{Difficulty, GameType}
+
+fn capture(template: own Vanilla, folder: String, bots: i32, ticks: i32, pool: usize) {
+    assert(not is_dir(folder), "capture already exists: {folder}")
+    make_dir_all(folder.copy())!
+    set_workers(pool)
+    var v = template
+    v.world.settings.max_players = bots
+    v.world.settings.chunk_workers = 3
+    v.world.settings.view_distance = if bots < 8 { 2 } else { 10 }
+    v.world.settings.simulation_distance = v.world.settings.view_distance
+    let net = Net.new()!
+    var link = Link.record_for_live_rig(net, 84756)
+    link.dump_packets("{folder}/packets.bin")!
+    var server = open_server_with(v, link, "{folder}/world", false, true, none, deterministic_saves: true)
+    server.set_clock(Timestamp { unix_ms: 1700000000000 })
+    server.seed_entities(84756)
+    server.reseed_levels(0, 84756)
+    server.start_live_rig_trace()
+    var logs = List<Entry>()
+    let files = WorldFolder.open(folder.copy(), String("world"), mut logs)!
+    let data = LevelData.new_world(String("Live bot gate"), GameType.Survival, Difficulty.Easy, false, DataPacks { enabled: ["vanilla"], disabled: [] }, 0)
+    server.set_level(some(data), String("Live bot gate"), String("calcite"))
+    server.open_saving(PlayerFiles.open(files), "{folder}/world")
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    var trace = List<String>()
+    rig.console("difficulty easy")
+    rig.console("gamerule spawn_mobs false")
+    for i in 0..bots {
+        let c = rig.join("bot{i}", some(10 * (i + 1)))
+        rig.console("tp bot{i} {i % 8 * 1024}.5 -60 0.5")
+        rig.accept_pending(c)
+        assert(rig.clients[c].at == (f64(i % 8 * 1024) + 0.5, -60.0, 0.5), "bot{i} not placed")
+        rig.tick()
+        append_trace(mut rig, mut trace)
+    }
+    for group in 0..bots.min(8) {
+        let x = group * 1024
+        let reply = answer(mut rig, "setblock {x} -61 0 minecraft:stone")
+        assert(reply.contains("Changed the block"), "could not dirty terrain for group {group}: {reply}")
+    }
+    rig.console("gamerule spawn_mobs true")
+    for _ in 0..ticks {
+        for i in 0..rig.clients.len() {
+            rig.send_fast(i, chunks_received())
+            assert(not rig.clients[i].closed, "bot{i} disconnected")
+        }
+        rig.settle()
+        rig.tick()
+        append_trace(mut rig, mut trace)
+    }
+    stopped(mut rig)
+    var regions = 0
+    for name in paths("{folder}/world") {
+        if name.starts_with("dim0/region/") and name.ends_with(".mca") { regions += 1 }
+    }
+    assert(regions >= bots.min(8), "only {regions} terrain region files were saved")
+    append_trace(mut rig, mut trace)
+    rig.server.finish_lockstep_dump()!
+    write_text("{folder}/events.txt", trace.join("\n"))!
+}
+
+fn append_trace(rig: mut Rig, trace: mut List<String>) {
+    let batch = rig.server.take_live_rig_trace()
+    for entry in batch {
+        trace.push(entry.copy())
+    }
+}
+
+fn compare_bytes(a: String, b: String) -> u64 {
+    let left = open_read(a)!
+    let right = open_read(b)!
+    var at = 0u64
+    var different = 0u64
+    loop {
+        let x = left.read_part(at, 1048576)!
+        let y = right.read_part(at, 1048576)!
+        if x.is_empty() and y.is_empty() { break }
+        if x != y {
+            let common = x.len().min(y.len())
+            different += u64(x.len().max(y.len()) - common)
+            for i in 0..common {
+                if x[i] != y[i] { different += 1 }
+            }
+        }
+        at += u64(x.len().max(y.len()))
+    }
+    left.close()!
+    right.close()!
+    return different
+}
+
+fn paths(folder: String) -> Set<String> {
+    var out = Set<String>()
+    for entry in walk(folder.copy())! {
+        if entry.kind == Kind.File and file_name(entry.path) != some(String("session.lock")) {
+            out.insert(entry.path[folder.len() + 1..].copy())
+        }
+    }
+    return out
+}
+
+fn compare(a: String, b: String) -> bool {
+    let bytes = compare_bytes("{a}/packets.bin", "{b}/packets.bin")
+    println("raw packet bytes different: {bytes}")
+    let left = read_text("{a}/events.txt")!!.split("\n")
+    let right = read_text("{b}/events.txt")!!.split("\n")
+    var same = bytes == 0
+    for kind in ["load", "send", "spawn"] {
+        var counts = Map<String, i32>()
+        var lhs = 0
+        var rhs = 0
+        for row in left {
+            if row.starts_with(kind) {
+                counts.insert(row.copy(), (counts.get(row) ?? 0) + 1)
+                lhs += 1
+            }
+        }
+        for row in right {
+            if row.starts_with(kind) {
+                counts.insert(row.copy(), (counts.get(row) ?? 0) - 1)
+                rhs += 1
+            }
+        }
+        var unmatched = 0
+        for (_, n) in counts {
+            unmatched += n.abs()
+        }
+        println("{kind}: {lhs}/{rhs} events, {unmatched} unmatched")
+        same = same and unmatched == 0 and lhs > 0
+    }
+    let left_files = paths("{a}/world")
+    let right_files = paths("{b}/world")
+    var file_diffs = 0
+    for name in left_files {
+        if not right_files.contains(name) or compare_bytes("{a}/world/{name}", "{b}/world/{name}") != 0 {
+            println("saved file differs: {name}")
+            file_diffs += 1
+        }
+    }
+    for name in right_files {
+        if not left_files.contains(name) {
+            println("saved file only on right: {name}")
+            file_diffs += 1
+        }
+    }
+    println("saved world: {left_files.len()}/{right_files.len()} files, {file_diffs} different")
+    return same and file_diffs == 0 and not left_files.is_empty()
+}
+
+pub fn main() {
+    let argv = args()
+    if argv.len() == 3 and argv[0] == "compare" {
+        assert(compare(argv[1], argv[2]), "live bot gate diverged")
+        return
+    }
+    assert(argv.len() == 5 and argv[0] == "capture", "usage: live_bot_gate capture DIRECTORY BOTS TICKS POOL | compare LEFT RIGHT")
+    let bots = i32.parse(argv[2])!
+    let ticks = i32.parse(argv[3])!
+    let pool = usize.parse(argv[4])!
+    assert(bots > 0 and ticks > 0 and pool > 0, "bots, ticks and pool must be positive")
+    capture(load_vanilla_data(), argv[1], bots, ticks, pool)
+}

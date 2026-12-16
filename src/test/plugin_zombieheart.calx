@@ -1,0 +1,132 @@
+module test.plugin_zombieheart
+
+import plugin.bundle.{native_ext}
+import plugin.loader.{PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import protocol.play.{ServerboundAttack, ServerboundClientTickEnd}
+import protocol.state.{State}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{make_dir_all, read, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, which}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, packet, stopped, use_item, with_registries}
+import test.support.plugin_fixture.{fixture_runtimes, run_child}
+
+const SAMPLE: str = "plugins/samples/zombieheart"
+
+fn build(dir: String, runtime: str) {
+    let calx = variable("CALX") ?? which("calx") else panic("Zombie heart needs calx")
+    let plugins = join(dir, "plugins")
+    make_dir_all(plugins.copy())!
+    write(join(plugins.copy(), "zombieheart.toml"), read("{SAMPLE}/zombieheart.toml")!)!
+    let wasm = runtime == "wasm"
+    let ext = if wasm { "wasm" } else { native_ext() }
+    var args: List<String> = if wasm { ["build", "--target", "wasm32"] } else { ["build", "--plugin"] }
+    args.extend(["zombieheart.calx", "-o", join(plugins, "zombieheart.{ext}")])
+    let built = Command.new(calx).args(args).dir(String(SAMPLE)).env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").output()!
+    assert(built.status.success(), "{built.text()}{built.error_text()}")
+}
+
+fn start(dir: String, runtime: str) -> Rig {
+    let plugins = join(dir.copy(), "plugins")
+    let config = join(plugins.copy(), "zombieheart")
+    make_dir_all(config.copy())!
+    write_text(join(config, "config.toml"), "chance = 0.0\nlooting_bonus = 0.5\nheal = 6.0\n")!
+    write_text(join(plugins.copy(), "capabilities.toml"), "[plugins.zombieheart]\ngrant = [\"registries\", \"world_write\"]\n")!
+    var settings = Settings { dir: plugins, universe: dir.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports") }
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" {
+        settings.wasm = some(WasmConfig { allow_download: variable("CI") != none })
+    } else {
+        settings.trusted = ["zombieheart"]
+    }
+    let vanilla = load_vanilla_data()
+    var host = PluginHost.boot(settings, [], some(vanilla.registries.copy()))
+    let startup = host.take_notices()
+    assert(host.load_order == ["zombieheart"] and host.plugins[0].runtime == runtime, "{runtime}: {startup}")
+    let extended = host.bindings.custom.value.with_items(vanilla.registries.copy())!
+    let net = Net.new()!
+    var server = open_server_on(with_registries(vanilla, extended.value.copy()), Link.live(net), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+fn melee(rig: mut Rig, at: usize, kind: str) {
+    let seen = rig.clients[at].seen.len()
+    rig.console("summon minecraft:{kind} 0.5 -60 3.0 \{NoAI:1b,Health:1.0f\}")
+    rig.tick()
+    assert(rig.clients[at].seen.len() > seen, "no new {kind}")
+    let id = rig.clients[at].seen[seen]
+    rig.send(at, packet(ServerboundAttack { entity_id: id }, State.Play))
+    rig.send(at, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick_n(15)
+}
+
+fn hearts(rig: mut Rig) -> String {
+    return answer(mut rig, #"execute if entity @e[type=minecraft:item,nbt={Item:{id:"zombieheart:heart"}}]"#)
+}
+
+fn exercise(dir: String, runtime: str) {
+    var rig = start(dir, runtime)
+    let at = rig.join("Steve")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule mob_drops true")
+    rig.console("gamerule natural_health_regeneration false")
+    rig.console("difficulty normal")
+    rig.console("tp Steve 0.5 -60 0.5 0 0")
+    rig.accept_pending(at)
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_sword")
+    melee(mut rig, at, "zombie")
+    let plain = hearts(mut rig)
+    assert(not plain.contains("Test passed"), "{runtime}: no Looting: {plain}")
+
+    rig.console(#"item replace entity Steve weapon.mainhand with minecraft:diamond_sword[minecraft:enchantments={looting:3}]"#)
+    melee(mut rig, at, "skeleton")
+    let skeleton = hearts(mut rig)
+    assert(not skeleton.contains("Test passed"), "{runtime}: non-zombie: {skeleton}")
+    rig.console(#"summon minecraft:zombie 0.5 -60 3.0 {NoAI:1b,Tags:["environment"]}"#)
+    rig.console("kill @e[tag=environment]")
+    let uncredited = hearts(mut rig)
+    assert(not uncredited.contains("Test passed"), "{runtime}: uncredited death: {uncredited}")
+    melee(mut rig, at, "zombie")
+    let credited = hearts(mut rig)
+    let notices = if let d = mut rig.server.driver.value { d.host.take_notices() } else { [] }
+    assert(credited.contains("Test passed"), "{runtime}: credited Looting death: {credited}; {notices}")
+
+    rig.console("gamemode survival Steve")
+    rig.console("item replace entity Steve hotbar.0 with zombieheart:heart")
+    _ = answer(mut rig, "damage Steve 10 minecraft:generic")
+    let before = answer(mut rig, "data get entity Steve Health")
+    assert(before.contains("10.0f"), "{runtime}: starting health: {before}")
+    rig.send(at, use_item(1, 0.0f32, 0.0f32))
+    rig.tick_n(36)
+    let after = answer(mut rig, "data get entity Steve Health")
+    let held = answer(mut rig, "data get entity Steve SelectedItem")
+    let faults = if let d = mut rig.server.driver.value { d.host.take_notices() } else { [] }
+    assert(after.contains("16.0f") and not held.contains("zombieheart:heart"), "{runtime}: after eating: {after}; {held}; {faults}")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_ZOMBIEHEART_NATIVE") {
+        exercise(dir, "native")
+        return
+    }
+    if let dir = variable("CALCITE_ZOMBIEHEART_WASM") {
+        exercise(dir, "wasm")
+        return
+    }
+    let runtimes = fixture_runtimes(none, "CALCITE_BUILD_ZOMBIEHEART_FIXTURES", ["zombieheart"])
+    assert(variable("CI") == none or runtimes.len() == 2, "CI needs both Zombie heart runtimes")
+    for runtime in runtimes {
+        let dir = temp_dir()!
+        build(dir.copy(), runtime)
+        run_child("plugin_zombieheart", if runtime == "wasm" { "CALCITE_ZOMBIEHEART_WASM" } else { "CALCITE_ZOMBIEHEART_NATIVE" }, dir)
+        println("zombieheart-{runtime} ok")
+    }
+    println("ok")
+}

@@ -1,11 +1,11 @@
 ---
 title: Addons de exemplo
-description: Homes, Filtro de chat e Pedidos de teletransporte compilam com o SDK (API 1.0); os outros dois são rascunhos.
+description: Homes, Filtro de chat, Pedidos de teletransporte, Coração de zumbi e Supply drop compilam com o SDK (API 1.0).
 ---
 
 # Addons de exemplo
 
-Estes cinco plugins foram escritos antes de tudo, em uma sintaxe imaginada de Calx, quando nem a linguagem nem a API de host existiam (`P0.1`). Escrever os exemplos mostrou o que as duas precisam ter. Homes, Filtro de chat e Pedidos de teletransporte compilam como bibliotecas nativas ou WebAssembly com o SDK (API 1.0). O Calcite testa as duas versões em um servidor de teste. Os outros dois ainda são rascunhos. A Fase 7 também os porta, e os cinco fazem parte do critério de aceitação do host de plugins (G7.1), que ainda não foi cumprido. Na Fase 9 eles viram tutoriais.
+Estes cinco plugins foram escritos primeiro em uma sintaxe imaginada de Calx (`P0.1`). Os cinco compilam como bibliotecas nativas ou WebAssembly. O Calcite testa as duas versões.
 
 | Addon | O que testa | Arquivo |
 | --- | --- | --- |
@@ -24,6 +24,21 @@ O Filtro de chat usa [`chatfilter/chatfilter.toml`](chatfilter/chatfilter.toml) 
 `/tpa <jogador>` pede para se teletransportar até outro jogador. Quem recebe pode clicar em Aceitar ou Recusar, ou usar `/tpaccept [jogador]` e `/tpdeny [jogador]`. Sem nome, esses comandos usam o pedido pendente mais recente. Os três comandos usam `tpa.use`. Os pedidos expiram após `expire_ticks` (por padrão, 1200 ticks do servidor, cerca de 60 segundos). O teletransporte usa a posição mais recente de quem aceitou quando a aceitação é entregue. Se um dos jogadores tiver saído, não ocorre.
 
 [Manifesto](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
+
+Coração de zumbi adiciona um item comestível ao saque dos zumbis mortos por jogadores. O encantamento Pilhagem na arma que o jogador segurava quando o zumbi morreu aumenta a chance. Em `zombieheart/`, execute `calx build --plugin zombieheart.calx` ou `calx build --target wasm32 zombieheart.calx`. Instale o binário ao lado de `zombieheart.toml`, conceda `registries` e `world_write` e configure `chance`, `looting_bonus` e `heal` em `plugins/zombieheart/config.toml`.
+
+Supply drop coloca baús com saque perto de jogadores conectados e remove os que expiram sem serem abertos. Em `supplydrop/`, execute `calx build --plugin supplydrop.calx` ou `calx build --target wasm32 supplydrop.calx`. Empacote o binário com `supplydrop.toml` como `plugin.toml`. Inclua `data/` em um pacote nativo confiável ou copie a pasta para `plugins/supplydrop/data/` para qualquer uma das duas versões. Conceda `persistence` e `world_write`.
+
+## Demonstração para clientes com mods {#modded-client-showcase}
+
+Compile [`modded_showcase.calx`](modded_showcase/modded_showcase.calx) em `modded_showcase/` com `calx build --plugin modded_showcase.calx` ou `calx build --target wasm32 modded_showcase.calx`. Instale o binário ao lado de [`modded_showcase.toml`](modded_showcase/modded_showcase.toml). Conceda `registries` e `modded_clients` a `[plugins.modded_showcase]` em `plugins/capabilities.toml`.
+
+Use um servidor de testes: clientes que não anunciam `modded_showcase:version` em `minecraft:register` antes de responder a Select Known Packs não podem entrar. O servidor sincroniza o tipo de dano `modded_showcase:resonance` e envia um desafio de versão de um byte (`1`) por `modded_showcase:version`. O cliente verifica a entrada no registro e responde pelo mesmo canal com um byte que indica a versão que suporta. Só a versão `1` conclui a configuração. O teste TCP simula esse cliente; não há um mod de cliente para Fabric ou NeoForge incluído.
+
+## Demonstrações de geração de mundo e IA e combate de criaturas {#world-generation-and-mob-aicombat-showcases}
+
+- [Geração de mundo](../../../../../plugins/samples/worldgen_showcase/README.md): Substitui o terreno do mundo normal por cristas de granito com veios de diorito definidos pela semente.
+- [IA e combate de criaturas](../../../../../plugins/samples/mob_ai_showcase/README.md): Faz zumbis caçarem porcos e receberem metade do dano.
 
 ## Como um plugin é organizado {#how-a-plugin-is-laid-out}
 

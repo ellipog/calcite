@@ -188,7 +188,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## provider_claim_ops
 
-Limita uma reivindicação `combat` ou `block_rules` deste plugin a certas operações do provedor. Nas outras, o plugin não é chamado e o restante da cadeia executa como se ele não estivesse nela. Sem limite, abrange todas as operações. Uma reivindicação de outro provedor retorna `unsupported`; se não for deste plugin, retorna `stale_handle`.
+Limita uma reivindicação `combat`, `block_rules` ou `fluid_rules` deste plugin a certas operações do provedor. Nas outras, o plugin não é chamado e o restante da cadeia executa como se ele não estivesse nela. Sem limite, abrange todas as operações. Uma reivindicação de outro provedor retorna `unsupported`; se não for deste plugin, retorna `stale_handle`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -204,3 +204,22 @@ int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t 
 | `ops` | `u32` | As operações cobertas, com `1 << op` para cada uma. Zero ou um bit de uma operação inexistente no provedor retorna `bad_argument`. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## storage_claim
+
+Oferece armazenamento negociado para um alvo nomeado. O host recusa um alvo vazio e os nomes reservados `anvil` e `memory`. Uma declaração antiga de `chunk_storage` não pode abrir um mundo vinculado a um provedor.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 169 | 1.0 | global, somente durante o carregamento | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_storage_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t format, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `target` | `str` | Nome que um mundo pode selecionar explicitamente. |
+| `format` | `u32` | Versão diferente de zero do formato de armazenamento registrado no vínculo. |
+
+Resultado: [`handle:provider`](README.md#handles). Declaração usada ao abrir uma instância de armazenamento.

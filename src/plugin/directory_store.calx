@@ -20,7 +20,7 @@ import directory.public_blobs.{PublicBlobs}
 import plugin.bundle.{BUNDLE_MAX, read_bundle_bytes}
 import plugin.directory_canonical.{SAFE_INTEGER, canonical, parse_strict}
 import plugin.directory_entry.{entry_problems}
-import plugin.directory_featured.{Shelf, ShelfProblem, Tab, shelves_text}
+import plugin.directory_featured.{Event, Shelf, ShelfProblem, Tab, featured_text}
 import plugin.directory_handover.{ForcedReason, Handover, Owner, handover_document, read_handover}
 import plugin.directory_inspect.{Draft, Inspection, Route, finish_entry}
 import plugin.directory_listing.{long_text}
@@ -41,9 +41,17 @@ import std.sqlite.{Database, SqliteError, Value}
 /// and the featured shelves (CAL-1955, CAL-2044), format 5 creator projects (CAL-1956), and format
 /// 6 each review's listing page and the download counts (CAL-2253), format 7 when each creator
 /// project last changed and the publisher profiles (CAL-2248), and format 8 why each release was
-/// withdrawn (CAL-2284). A format 2 to 7 catalog is brought to it, a format at a time, when the
-/// store opens it.
-pub const CATALOG_FORMAT: i64 = 8
+/// withdrawn (CAL-2284), and format 9 the page views and saves (CAL-2310). A format 2 to 8
+/// catalog is brought to it, a format at a time, when the store opens it.
+pub const CATALOG_FORMAT: i64 = 9
+
+/// The most one plugin ID's page views from one source, or its saves, count on one Unix day:
+/// past it, the day's count stays put.
+pub const DAY_COUNT_MAX: i64 = 100000
+
+/// The Unix days of page views and saves the catalog keeps, today's among them:
+/// `prune_activity` removes older ones.
+pub const ACTIVITY_DAYS: i64 = 56
 
 /// The days of downloads a listing's trend is scored from.
 pub const TREND_DAYS: i64 = 14
@@ -74,7 +82,7 @@ pub const INDEX_ISSUED_AHEAD_MAX: i64 = 3600
 const UNIQUE_FAILED: i32 = 2067
 
 // The reviews columns `details_at` reads, in its order.
-const DETAIL_COLUMNS: str = "id,release,decision,sha256,size,route,ci,draft,notes,provider,account,staged_at,decided_provider,decided_account,decided_at,feedback,official,published,published_at,revoked_at,revoked_provider,revoked_account,revoked_reason,taken_down"
+const DETAIL_COLUMNS: str = "id,release,decision,sha256,size,route,ci,draft,notes,provider,account,staged_at,decided_provider,decided_account,decided_at,feedback,official,published,published_at,revoked_at,revoked_provider,revoked_account,revoked_reason,taken_down,creator_submission"
 
 /// The plugin ID is supplied separately. A pin names a release version, which only its parser
 /// makes, so a pin never holds `1.2`, `1+ci` or `1.2.0+ci.7`; an exact pin names the SHA-256
@@ -162,6 +170,50 @@ pub struct CiSource {
     pub replay_until: i64
 }
 
+/// Where a reader opened a plugin ID's store page from (CAL-2310).
+pub enum Source {
+    Search
+    Browse
+    Featured
+    Direct
+}
+
+impl Source {
+    /// Its name, as the catalog and the API give it.
+    pub fn name(self) -> str {
+        return match self {
+            Source.Search => "search",
+            Source.Browse => "browse",
+            Source.Featured => "featured",
+            Source.Direct => "direct",
+        }
+    }
+}
+
+/// The source with this name, or none.
+pub fn source_named(name: String) -> Source? {
+    return match name {
+        "search" => some(Source.Search),
+        "browse" => some(Source.Browse),
+        "featured" => some(Source.Featured),
+        "direct" => some(Source.Direct),
+        _ => none,
+    }
+}
+
+/// One plugin ID's counts on one Unix day, as `activity_of` gives them: its page's views by
+/// source, its saves, and its downloads of every release.
+pub struct DayCounts {
+    pub id: String
+    pub day: i64
+    pub search: i64
+    pub browse: i64
+    pub featured: i64
+    pub direct: i64
+    pub saves: i64
+    pub downloads: i64
+}
+
 /// A plugin ID's newest release in the directory: its signed entry, the ID's owner, who the
 /// entry doesn't name, and its place in publication order.
 pub struct Listed {
@@ -212,6 +264,9 @@ pub struct ReviewDetails {
     pub revoked_reason: String?
     /// Whether it was taken down, which removed its bytes, rather than revoked.
     pub taken_down: bool
+    /// What its publisher sent with it, as `UploadDraft` gives it: `{"listing", "notes"}` from
+    /// MCP, the draft's listing at its revision, `notes` and `tag` when they aren't empty, or none.
+    pub submission: Json?
 }
 
 // Whom an upload is staged for, or why it isn't, in the uploader's language.
@@ -270,7 +325,7 @@ fn prepare(db: Database) ! StoreError {
     if format == CATALOG_FORMAT {
         return
     }
-    if format >= 2 and format <= 7 {
+    if format >= 2 and format <= 8 {
         // A format at a time, each in one transaction, so a catalog is always one format: one
         // stopped between two is brought the rest of the way when it next opens.
         if format == 2 {
@@ -288,7 +343,10 @@ fn prepare(db: Database) ! StoreError {
         if format < 7 {
             try add_studio(db)
         }
-        try add_withdrawals(db)
+        if format < 8 {
+            try add_withdrawals(db)
+        }
+        try add_visits(db)
         return
     }
     if format != 0 {
@@ -394,6 +452,7 @@ fn prepare(db: Database) ! StoreError {
     try add_listing_pages(db)
     try add_studio(db)
     try add_withdrawals(db)
+    try add_visits(db)
 }
 
 // Format 5 to 6 (CAL-2253): `page`, what the directory serves beside the entry, as `page_json`
@@ -461,6 +520,30 @@ fn add_withdrawals(db: Database) ! StoreError {
         ALTER TABLE reviews ADD COLUMN revoked_reason TEXT CHECK(revoked_reason IS NULL OR revoked_at IS NOT NULL);
         ALTER TABLE reviews ADD COLUMN taken_down INTEGER NOT NULL DEFAULT 0 CHECK(taken_down = 0 OR (taken_down = 1 AND revoked_at IS NOT NULL));
         PRAGMA user_version = 8;
+        COMMIT;
+        "#)
+}
+
+// Format 8 to 9 (CAL-2310): visits, how many times each plugin ID's store page was opened on
+// each Unix day, by where the reader came from, and saves, how many times it was saved, with
+// nothing about who did either.
+fn add_visits(db: Database) ! StoreError {
+    try db.execute_script(#"
+        BEGIN;
+        CREATE TABLE visits (
+            id TEXT NOT NULL,
+            day INTEGER NOT NULL,
+            source TEXT NOT NULL CHECK(source IN ('search','browse','featured','direct')),
+            count INTEGER NOT NULL CHECK(count >= 1),
+            PRIMARY KEY(id,day,source)
+        );
+        CREATE TABLE saves (
+            id TEXT NOT NULL,
+            day INTEGER NOT NULL,
+            count INTEGER NOT NULL CHECK(count >= 1),
+            PRIMARY KEY(id,day)
+        );
+        PRAGMA user_version = 9;
         COMMIT;
         "#)
 }
@@ -539,10 +622,14 @@ pub struct Download {
     pub bytes: List<u8>
 }
 
+/// What a publisher sends with an upload: the draft it's for, at `revision`, from MCP, or no
+/// draft (`project` empty) from the studio's form, and its release notes and Git tag, each empty
+/// without.
 pub struct UploadDraft {
     pub project: String
     pub revision: i64
     pub notes: String
+    pub tag: String = String()
 }
 
 pub struct DirectoryStore {
@@ -729,11 +816,12 @@ impl DirectoryStore {
 
     pub fn creator_releases(self, owner: Owner, id: String, digest: String) -> List<(ReviewDetails, Json?)> ! StoreError {
         var out: List<(ReviewDetails, Json?)> = []
-        for row in try self.db.query("SELECT {DETAIL_COLUMNS},creator_submission FROM reviews WHERE provider=? AND account=? AND (?='' OR id=?) AND (?='' OR sha256=?) ORDER BY staged_at DESC, sha256 LIMIT 100",
+        for row in try self.db.query("SELECT {DETAIL_COLUMNS} FROM reviews WHERE provider=? AND account=? AND (?='' OR id=?) AND (?='' OR sha256=?) ORDER BY staged_at DESC, sha256 LIMIT 100",
             [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy()), Value.Text(id.copy()), Value.Text(id.copy()),
                 Value.Text(digest.copy()), Value.Text(digest.copy())]) {
-            let source = if let raw = row[24].as_text() { some(try json_record(raw)) } else { none }
-            out.push((try details_at(row), source))
+            let details = try details_at(row)
+            let source = details.submission.copy()
+            out.push((details, source))
         }
         return out
     }
@@ -1069,19 +1157,20 @@ impl DirectoryStore {
         return row[0].as_int() ?? 0
     }
 
-    /// The featured shelves an admin set last, as `shelves_text` gives them, or none before any.
+    /// The featured shelves and event an admin set last, as `featured_text` gives them, or none
+    /// before any.
     pub fn featured(self) -> String? ! StoreError {
         let row = try self.db.query_one("SELECT shelves FROM featured WHERE one=1") else return none
         let text = row[0].as_text() else fail StoreError.InvalidRecord
         return some(text)
     }
 
-    /// Sets the featured shelves to `shelves`, which `shelves_of` read, on `admin`'s say at `now`.
-    /// Trusted input only: the caller checked `admin` is an admin. Refused, with nothing changed,
-    /// when a shelf names a plugin ID that isn't listed now, or is listed on the other tab: a Mod
-    /// Port goes on the ports tab, any other plugin on the plugins tab. Fails with `InvalidRecord`
-    /// when `admin` isn't an account.
-    pub fn set_featured(self, shelves: List<Shelf>, admin: Owner, now: i64) -> ShelfProblem? ! StoreError {
+    /// Sets the featured shelves to `shelves` and the event to `event`, which `shelves_of` and
+    /// `event_of` read, on `admin`'s say at `now`. Trusted input only: the caller checked `admin`
+    /// is an admin. Refused, with nothing changed, when a shelf or the event names a plugin ID that
+    /// isn't listed now, or is listed on the other tab: a Mod Port goes on the ports tab, any other
+    /// plugin on the plugins tab. Fails with `InvalidRecord` when `admin` isn't an account.
+    pub fn set_featured(self, shelves: List<Shelf>, event: Event?, admin: Owner, now: i64) -> ShelfProblem? ! StoreError {
         if admin.problem() != none {
             fail StoreError.InvalidRecord
         }
@@ -1099,7 +1188,15 @@ impl DirectoryStore {
                 }
             }
         }
-        var values = [Value.Text(shelves_text(shelves))].to_list()
+        if let e = event {
+            for id in e.entries {
+                let listed = try self.listing(id.copy())
+                if listed.is_empty() or (listed[0].entry.get(String("port")) != none) != (e.tab == Tab.Ports) {
+                    return some(ShelfProblem.EventUnlisted(id.copy()))
+                }
+            }
+        }
+        var values = [Value.Text(featured_text(shelves, event))].to_list()
         values.extend(owner_values(admin.copy()))
         values.push(Value.Int(now))
         _ = try self.db.execute(#"
@@ -1310,7 +1407,7 @@ impl DirectoryStore {
     /// installed, offered as an update or downloaded, and the next index lists it as withdrawn
     /// if it was published. Its ID and release version stay taken, and its bytes are kept. The
     /// catalog records `reason`, when one is given. False when it isn't approved or is revoked
-    /// already.
+    /// already. Once none of its plugin ID's releases is listed, the ID's page views and saves go.
     pub fn revoke(self, digest: String, admin: Owner, reason: String?, now: i64) -> bool ! StoreError {
         if admin.problem() != none or not digest_ok(digest.copy()) {
             return false
@@ -1321,6 +1418,9 @@ impl DirectoryStore {
             WHERE sha256=? AND decision='approved' AND revoked_at IS NULL
             "#,
             [Value.Int(now), Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()), why, Value.Text(digest.copy())])
+        if changed == 1 {
+            try self.forget_activity(digest.copy())
+        }
         return changed == 1
     }
 
@@ -1339,6 +1439,9 @@ impl DirectoryStore {
             WHERE sha256=?5 AND decision='approved' AND taken_down=0
             "#,
             [Value.Int(now), Value.Text(admin.provider.copy()), Value.Text(admin.account.copy()), Value.Text(reason.copy()), Value.Text(digest.copy())])
+        if changed == 1 {
+            try self.forget_activity(digest.copy())
+        }
         if try self.db.query_one("SELECT 1 FROM reviews WHERE sha256=? AND taken_down=1", [Value.Text(digest.copy())]) != none {
             let staged = "{self.root}/staging/{digest}.calcite"
             if try kind(staged.copy()) == some(Kind.File) { try remove_file(staged) }
@@ -1807,6 +1910,16 @@ impl DirectoryStore {
         return try self.with_media(try listed_rows(rows))
     }
 
+    /// Whether the publisher owns a plugin ID with a published release not revoked, which gives
+    /// them a public page (CAL-1930).
+    pub fn lists_for(self, owner: Owner) -> bool ! StoreError {
+        let row = try self.db.query_one(#"
+            SELECT EXISTS(SELECT 1 FROM reviews r JOIN owners o ON o.id = r.id
+            WHERE o.provider=? AND o.account=? AND r.published=1 AND r.revoked_at IS NULL)
+            "#, [Value.Text(owner.provider.copy()), Value.Text(owner.account.copy())]) else fail StoreError.InvalidRecord
+        return (row[0].as_int() ?? 0) == 1
+    }
+
     /// Last publication for this ID.
     pub fn lookup(self, id: String) -> Review? ! StoreError {
         return try self.install_candidate(id, ReleasePin.Latest)
@@ -1874,6 +1987,87 @@ impl DirectoryStore {
     pub fn count_download(self, release: Review, now: i64) ! StoreError {
         _ = try self.db.execute("INSERT INTO downloads(id,release,day,count) VALUES(?,?,?,1) ON CONFLICT(id,release,day) DO UPDATE SET count=count+1",
             [Value.Text(release.id.copy()), Value.Text(release.version.copy()), Value.Int(unix_day(now))])
+    }
+
+    /// Counts one view of the plugin ID's page, from `source`, at `now`, on that Unix day, or
+    /// is false when none of its releases is listed. A day's count stops at `DAY_COUNT_MAX`.
+    pub fn count_view(self, id: String, source: Source, now: i64) -> bool ! StoreError {
+        if not try self.is_listed(id.copy()) {
+            return false
+        }
+        _ = try self.db.execute("INSERT INTO visits(id,day,source,count) VALUES(?1,?2,?3,1) ON CONFLICT(id,day,source) DO UPDATE SET count=min(count+1,?4)",
+            [Value.Text(id.copy()), Value.Int(unix_day(now)), Value.Text(String(source.name())), Value.Int(DAY_COUNT_MAX)])
+        return true
+    }
+
+    /// Counts one save of the plugin ID, as `count_view` counts a view.
+    pub fn count_save(self, id: String, now: i64) -> bool ! StoreError {
+        if not try self.is_listed(id.copy()) {
+            return false
+        }
+        _ = try self.db.execute("INSERT INTO saves(id,day,count) VALUES(?1,?2,1) ON CONFLICT(id,day) DO UPDATE SET count=min(count+1,?3)",
+            [Value.Text(id.copy()), Value.Int(unix_day(now)), Value.Int(DAY_COUNT_MAX)])
+        return true
+    }
+
+    /// Removes the page views and saves from before the last `ACTIVITY_DAYS` Unix days at `now`.
+    pub fn prune_activity(self, now: i64) ! StoreError {
+        let first = unix_day(now) - ACTIVITY_DAYS + 1
+        _ = try self.db.execute("DELETE FROM visits WHERE day < ?", [Value.Int(first)])
+        _ = try self.db.execute("DELETE FROM saves WHERE day < ?", [Value.Int(first)])
+    }
+
+    // Removes the page views and saves of the release `digest`'s plugin ID once none of its
+    // releases is listed.
+    fn forget_activity(self, digest: String) ! StoreError {
+        let row = try self.db.query_one("SELECT id FROM reviews WHERE sha256=?", [Value.Text(digest.copy())]) else return
+        let id = row[0].as_text() else fail StoreError.InvalidRecord
+        if try self.is_listed(id.copy()) {
+            return
+        }
+        _ = try self.db.execute("DELETE FROM visits WHERE id=?", [Value.Text(id.copy())])
+        _ = try self.db.execute("DELETE FROM saves WHERE id=?", [Value.Text(id)])
+    }
+
+    // Whether the plugin ID has a published release that isn't revoked.
+    fn is_listed(self, id: String) -> bool ! StoreError {
+        let row = try self.db.query_one("SELECT count(*) FROM reviews WHERE id=? AND published=1 AND revoked_at IS NULL", [Value.Text(id.copy())]) else fail StoreError.InvalidRecord
+        let n = row[0].as_int() else fail StoreError.InvalidRecord
+        return n > 0
+    }
+
+    /// The views, saves and downloads of each plugin ID `asker` owns, on each Unix day from
+    /// `first` to `last`, by ID and then day, leaving out the days with none.
+    pub fn activity_of(self, asker: Owner, first: i64, last: i64) -> List<DayCounts> ! StoreError {
+        let rows = try self.db.query(#"
+            SELECT id,day,
+                sum(CASE WHEN kind='search' THEN n ELSE 0 END),
+                sum(CASE WHEN kind='browse' THEN n ELSE 0 END),
+                sum(CASE WHEN kind='featured' THEN n ELSE 0 END),
+                sum(CASE WHEN kind='direct' THEN n ELSE 0 END),
+                sum(CASE WHEN kind='save' THEN n ELSE 0 END),
+                sum(CASE WHEN kind='download' THEN n ELSE 0 END)
+            FROM (
+                SELECT id,day,source AS kind,count AS n FROM visits
+                UNION ALL SELECT id,day,'save',count FROM saves
+                UNION ALL SELECT id,day,'download',count FROM downloads
+            )
+            WHERE day >= ?3 AND day <= ?4 AND id IN (SELECT id FROM owners WHERE provider=?1 AND account=?2)
+            GROUP BY id,day ORDER BY id,day
+            "#, [Value.Text(asker.provider.copy()), Value.Text(asker.account.copy()), Value.Int(first), Value.Int(last)])
+        var out: List<DayCounts> = []
+        for row in rows {
+            let id = row[0].as_text() else fail StoreError.InvalidRecord
+            let day = row[1].as_int() else fail StoreError.InvalidRecord
+            let search = row[2].as_int() else fail StoreError.InvalidRecord
+            let browse = row[3].as_int() else fail StoreError.InvalidRecord
+            let featured = row[4].as_int() else fail StoreError.InvalidRecord
+            let direct = row[5].as_int() else fail StoreError.InvalidRecord
+            let saves = row[6].as_int() else fail StoreError.InvalidRecord
+            let downloads = row[7].as_int() else fail StoreError.InvalidRecord
+            out.push(DayCounts { id: id, day: day, search: search, browse: browse, featured: featured, direct: direct, saves: saves, downloads: downloads })
+        }
+        return out
     }
 
     /// `listed` with each one's downloads: its plugin ID's, of every release, and its trend at
@@ -1965,6 +2159,7 @@ fn details_at(row: List<Value>) -> ReviewDetails ! StoreError {
     let publisher = owner_at(row, 9) else fail StoreError.InvalidRecord
     let staged_at = row[11].as_int() else fail StoreError.InvalidRecord
     let published_at = if row[17].as_int() == some(1) { row[18].as_int() } else { none }
+    let sent = if let raw = row[24].as_text() { some(try json_record(raw)) } else { none }
     return ReviewDetails {
         review: review,
         size: size,
@@ -1983,6 +2178,7 @@ fn details_at(row: List<Value>) -> ReviewDetails ! StoreError {
         revoked_by: owner_at(row, 20),
         revoked_reason: row[22].as_text(),
         taken_down: row[23].as_int() == some(1),
+        submission: sent,
     }
 }
 

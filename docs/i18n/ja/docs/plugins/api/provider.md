@@ -188,7 +188,7 @@ int32_t calcite_v1_path_block_type_set(uint64_t ctx, uint32_t state, uint32_t pa
 
 ## provider_claim_ops
 
-このプラグインの `combat` または `block_rules` クレームをプロバイダーの一部の操作に限定します。他の操作ではこのプラグインを呼ばず、チェーンの残りを実行します。制限なしではすべての操作が対象です。他のプロバイダーのクレームは `unsupported`、他のプラグインのクレームは `stale_handle` を返します。
+このプラグインの `combat`、`block_rules` または `fluid_rules` クレームをプロバイダーの一部の操作に限定します。他の操作ではこのプラグインを呼ばず、チェーンの残りを実行します。制限なしではすべての操作が対象です。他のプロバイダーのクレームは `unsupported`、他のプラグインのクレームは `stale_handle` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -204,3 +204,22 @@ int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t 
 | `ops` | `u32` | 対象操作。各ビットは `1 << op`。0 またはプロバイダーにない操作を含む場合は `bad_argument`。 |
 
 成功時は 0 を返します。
+
+## storage_claim
+
+名前付きの対象にネゴシエーション可能なストレージを提供します。ホストは空の対象名と予約名 `anvil`、`memory` を拒否します。旧式の `chunk_storage` の申請では、プロバイダーに固定されたワールドは開けません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 169 | 1.0 | global, ロード時のみ | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_storage_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t format, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `target` | `str` | ワールドが明示的に選択できる名前。 |
+| `format` | `u32` | 固定情報に記録される、ゼロ以外のストレージ形式バージョン。 |
+
+結果: [`handle:provider`](README.md#handles). ストレージインスタンスを開くときに使う申請。

@@ -1,0 +1,222 @@
+/// Checks a dispenser's flint and steel against sulfur cubes as vanilla's `IgniteDispenseBehavior`
+/// has it: a sulfur cube that can explode answers for the block in front even with `tnt_explodes`
+/// off, so the behavior fails and places no fire; with `tnt_explodes` on it primes the cube; a
+/// sulfur cube that can't explode lets the dispenser light the air in front.
+module test.dispenser_sulfur_ignite
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded}
+import server.level.{Dropped, Heard, Level, SPAWN_RADIUS}
+import storage.chunk.{ChunkFormat}
+import world.chunk.{BlockStates}
+import world.dispenser.{dispense_from}
+import world.entities.{Entities}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.level_writer.{UPDATE_ALL}
+import world.living.{BODY_SLOT, LivingFacts}
+import world.mob.{Mob, SULFUR_CUBE}
+import world.pos.{ChunkPos}
+import world.sulfur.{ArchetypeExplosion}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+fn check(got: bool, what: str) {
+    if not got {
+        panic(what)
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(full(String(name)), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+// The block facts, from the built-in block and fluid registries.
+fn block_facts() -> Facts {
+    return match Facts.new(registry(5, "block"), registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return match f.named_block(String(name)) {
+        ok(b) => f.default_state(b),
+        err(_) => panic("no block {name}"),
+    }
+}
+
+fn with_prop(f: Facts, state: u32, prop: str, value: str) -> u32 {
+    return match f.with_name(state, String(prop), String(value)) {
+        ok(s) => s,
+        err(_) => panic("no {prop}={value}"),
+    }
+}
+
+fn context() -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+// The flat world: bedrock, two dirt and grass, by vanilla's IDs, air from y -60.
+fn flat_chunk() -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    let made = world.take_chunk() else panic("the flat world has no chunk")
+    return made
+}
+
+// A flat level, its spawn's chunks full and given the facts, with a player at its middle.
+fn flat_level(f: Facts) -> Level {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            check(level.read_chunk(ChunkPos { x: x, z: z }, [], Loaded.Generate, []), "a spawn chunk wasn't asked for")
+        }
+    }
+    check(level.full_around(spawn, SPAWN_RADIUS), "the spawn isn't full")
+    level.add_player(spawn, 1)
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    return level
+}
+
+fn stack(snbt: str) -> Tag {
+    return parse(String(snbt))!
+}
+
+// A dispenser at (0, -60, 0) facing east with one flint and steel, air at (1, -60, 0) over stone,
+// and a sulfur cube in that block, explosive with TNT in its body when `explosive`. Returns
+// whether it placed fire, failed (level event 1001), played the flint and steel sound, queued the
+// cube's priming, and kept the flint and steel.
+fn run_ignite(f: Facts, lf: LivingFacts, mf: MobFacts, explosive: bool, tnt_on: bool, id: i32) -> (bool, bool, bool, bool, bool) {
+    var level = flat_level(f)
+    level.tnt_explodes = tnt_on
+    let dispenser = with_prop(f, named(f, "dispenser"), "facing", "east")
+    check(level.set_block(0, -60, 0, dispenser, UPDATE_ALL), "the dispenser wasn't set")
+    check(level.set_block(1, -61, 0, named(f, "stone"), UPDATE_ALL), "the floor wasn't set")
+    var one = JavaHashMap<String, Tag>()
+    one.insert("Slot", Tag.Byte(0))
+    one.insert("id", Tag.Str(String("minecraft:flint_and_steel")))
+    one.insert("count", Tag.Int(1))
+    level.set_block_entity_key(0, -60, 0, "Items", Tag.List([Tag.Compound(one)]))
+
+    var cube = Mob.made(lf, mf, SULFUR_CUBE, 1, id, 200 + i64(id), 1.5, -60.0, 0.5)
+    if explosive {
+        cube.living.equipment[BODY_SLOT] = some(stack(#"{id:"minecraft:tnt",count:1}"#))
+        cube.sulfur.explosion = some(ArchetypeExplosion { power: 4, fire: false, fuse: 80 })
+        check(cube.sulfur_can_explode(), "the test sulfur cube should be able to explode")
+    } else {
+        check(not cube.sulfur_can_explode(), "the plain test sulfur cube should not be able to explode")
+    }
+    var es = Entities.new()
+    es.tnt_explodes = tnt_on
+    es.add_mob(cube)
+    level.place.shearables = es.shearables()
+
+    let e = Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 }
+    _ = level.take_heard()
+    _ = level.take_dropped()
+    dispense_from(e, mut level, dispenser, 0, -60, 0, false)!
+    let fire = f.is(level.state(f, 1, -60, 0)!, f.named_block(String("fire"))!)
+    var failed = false
+    var played = false
+    for h in level.take_heard() {
+        match h {
+            Heard.Event(ev) => {
+                if ev.kind == 1001 {
+                    failed = true
+                }
+            },
+            Heard.Sound(s) => {
+                if s.sound == "item.flintandsteel.use" or s.sound == "minecraft:item.flintandsteel.use" {
+                    played = true
+                }
+            },
+            _ => {},
+        }
+    }
+    var primed = false
+    for d in level.take_dropped() {
+        if let Dropped.Prime(which) = d.copy() {
+            if which == id {
+                primed = true
+            }
+        }
+    }
+    var kept = false
+    if let tag = level.block_entity_tag(0, -60, 0) {
+        if let Tag.Compound(m) = tag {
+            if m.contains("Items") {
+                if let Tag.List(items) = m["Items"].copy() {
+                    if items.len() == 1 {
+                        if let Tag.Compound(item) = items[0].copy() {
+                            kept = item.contains("id") and item["id"] == Tag.Str(String("minecraft:flint_and_steel")) and (item["count"].number_int() ?? 0) == 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return (fire, failed, played, primed, kept)
+}
+
+pub fn main() {
+    let f = block_facts()
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(1, [0], [0])
+
+    // With tnt_explodes off, vanilla's `tryIgniteExplosiveEntities` still finds the cube through
+    // `canExplode` (which ignores the rule) and `primeTime` returns false, so ignition fails.
+    let (fire_off, fail_off, sound_off, prime_off, kept_off) = run_ignite(f, lf, mf, true, false, 30)
+    check(not fire_off, "tnt_explodes off: the dispenser lit fire instead of failing on the sulfur cube")
+    check(fail_off, "tnt_explodes off: the dispenser didn't play its failure")
+    check(not sound_off, "tnt_explodes off: the dispenser played the flint and steel sound")
+    check(not prime_off, "tnt_explodes off: the sulfur cube was primed")
+    check(kept_off, "tnt_explodes off: the flint and steel left the dispenser")
+
+    // With tnt_explodes on, the cube is primed and no fire is placed.
+    let (fire_on, fail_on, sound_on, prime_on, _) = run_ignite(f, lf, mf, true, true, 31)
+    check(not fire_on, "tnt_explodes on: the dispenser lit fire instead of priming the sulfur cube")
+    check(not fail_on and sound_on, "tnt_explodes on: the flint and steel didn't succeed")
+    check(prime_on, "tnt_explodes on: the sulfur cube wasn't primed")
+
+    // A cube that can't explode doesn't block the fire.
+    let (fire_plain, fail_plain, sound_plain, prime_plain, _) = run_ignite(f, lf, mf, false, false, 32)
+    check(fire_plain, "a plain sulfur cube should not stop the dispenser lighting fire")
+    check(not fail_plain and sound_plain and not prime_plain, "a plain sulfur cube should let the flint and steel succeed")
+
+    println("ok")
+}
