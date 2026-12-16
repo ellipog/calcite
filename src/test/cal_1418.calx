@@ -47,14 +47,16 @@ import server.network.{LoginSettings, Network, StatusInfo}
 import server.play.{World}
 import server.properties.{ServerProperties}
 import server.status.{ServerStatus}
-import std.env.{os}
 import std.fs.{is_dir, make_dir_all, remove_dir_all}
 import std.net.{Conn, Event, Net}
+import std.time.{Instant}
 import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
 import storage.poi.{PoiChunk, PoiFormat, PoiRecord, PoiSection}
 import storage.region.{Compression}
 import storage.regions.{RegionStorage, encode_tag}
 import storage.world_gen.{WorldGenSettings}
+import test.support.loopback
+import test.support.loopback.{Peer}
 import world.advancements.{Advancements}
 import world.chunk.{BlockStates}
 import world.entities.{Entities}
@@ -325,8 +327,10 @@ fn named_packet(name: String, body: own Writer) -> List<u8> {
 
 struct TestClient {
     conn: Conn
+    server_conn: Conn? = none
     codec: Codec
     state: State
+    closed: bool = false
     finished: bool = false
     pending_tp: bool = false
     teleport_id: i32 = 0
@@ -337,20 +341,50 @@ struct TestClient {
     removed_entities: List<i32> = List<i32>()
     boss_added: List<Uuid> = List<Uuid>()
     boss_removed: List<Uuid> = List<Uuid>()
+    sent_bytes: u64 = 0
 }
 
 impl TestClient {
     fn send(mut self, net: Net, payload: own List<u8>) {
-        net.write(self.conn, self.codec.encode(payload)!)
+        let wire = self.codec.encode(payload)!
+        self.sent_bytes += u64(wire.len())
+        net.write(self.conn, wire)
+    }
+}
+
+impl Peer for TestClient {
+    fn ends(self) -> (Conn, Conn?) {
+        return (self.conn, self.server_conn)
     }
 
-    fn drain(mut self, net: Net) -> bool {
+    fn bytes_sent(self) -> u64 {
+        return self.sent_bytes
+    }
+
+    fn is_closed(self) -> bool {
+        return self.closed
+    }
+
+    fn disconnected(mut self) {
+        self.closed = true
+    }
+
+    fn server_closed(mut self) {
+        self.server_conn = none
+    }
+
+    fn compressing(self) -> bool {
+        return self.codec.compressing()
+    }
+
+    fn receive(mut self, net: Net) -> bool {
+        _ = self.codec.read_from(net, self.conn)
         let names = packet_names(State.Play, Bound.Clientbound)
-        var sent = false
-        loop {
-            let frame = match self.codec.next() {
-                ok(some(b)) => b,
-                _ => return sent,
+        var fenced = false
+        while let frame = self.codec.next()! {
+            if loopback.fence(frame) {
+                fenced = true
+                continue
             }
             var r = Reader.new(frame)
             let id = r.varint()!
@@ -383,7 +417,6 @@ impl TestClient {
                             var cw = Writer.new()
                             cw.f32(64.0f32)
                             self.send(net, named_packet(String("chunk_batch_received"), cw))
-                            sent = true
                         } else if name == "level_chunk_with_light" {
                             if let ok(cx) = r.i32() {
                                 if let ok(cz) = r.i32() {
@@ -422,6 +455,7 @@ impl TestClient {
                 _ => {},
             }
         }
+        return fenced
     }
 }
 
@@ -488,57 +522,13 @@ impl Harness {
         return Harness { net: net, port: port, server: server, client: none, folder: folder.copy() }
     }
 
-    fn drain_client(mut self) -> bool {
-        var sent = false
-        if let held = self.client.take() {
-            var c = held
-            sent = c.drain(self.net)
-            self.client = some(c)
-        }
-        return sent
-    }
-
     fn settle(mut self) {
-        let windows = os() == "windows"
-        let slow_ms = if windows { 10i64 } else { 5i64 }
-        let cap = if windows { 6000 } else { 12000 }
-        var quiet = 0
-        loop {
-            let busy = self.server.work_away() or self.server.chunks_away() > 0 or self.server.sends_away() > 0
-            var events = List<Event>()
-            let wait_ms = if busy { 2i64 } else if quiet == 0 and not windows { 2i64 } else { slow_ms }
-            self.net.poll(wait_ms, mut events)
-            if events.is_empty() {
-                if self.drain_client() {
-                    quiet = 0
-                    continue
-                }
-                quiet += 1
-                if (not busy and quiet >= 2) or quiet >= cap {
-                    break
-                }
-            } else {
-                quiet = 0
-                for e in events {
-                    if self.server.handle(e, self.now) {
-                        continue
-                    }
-                    if let held = self.client.take() {
-                        var c = held
-                        match e {
-                            Event.Received(conn) => {
-                                if conn == c.conn {
-                                    _ = c.codec.read_from(self.net, conn)
-                                }
-                            },
-                            _ => {},
-                        }
-                        self.client = some(c)
-                    }
-                }
-                _ = self.drain_client()
-            }
+        var clients = List<TestClient>()
+        if let c = self.client.take() {
+            clients.push(c)
         }
+        loopback.settle(self.net, mut self.server, self.now, mut clients)
+        self.client = clients.pop()
     }
 
     fn tick(mut self) {
@@ -550,6 +540,14 @@ impl Harness {
     fn send(mut self, payload: own List<u8>) {
         if let held = self.client.take() {
             var c = held
+            assert(not c.closed, "connection closed before send")
+            if let peer = c.server_conn {
+                if let got = self.server.conn_received(peer) {
+                    if got > c.sent_bytes {
+                        c.sent_bytes = got
+                    }
+                }
+            }
             c.send(self.net, payload)
             self.client = some(c)
         }
@@ -562,6 +560,13 @@ impl Harness {
             var c = held
             if c.pending_tp {
                 c.pending_tp = false
+                if let peer = c.server_conn {
+                    if let got = self.server.conn_received(peer) {
+                        if got > c.sent_bytes {
+                            c.sent_bytes = got
+                        }
+                    }
+                }
                 var w = Writer.new()
                 w.varint(c.teleport_id)
                 w.f64(c.at.0)
@@ -600,21 +605,29 @@ impl Harness {
         assert(self.has_chunk(pos), "timed out waiting for chunk ({pos.x}, {pos.z}) to be sent to client")
     }
 
+    fn until_finished(mut self) {
+        let start = unsafe { Instant.now() }
+        loop {
+            let done = match self.client { some(c) => c.finished, none => false }
+            if done {
+                return
+            }
+            let closed = match self.client { some(c) => c.closed, none => true }
+            assert(not closed and unsafe { Instant.now() }.secs_since(start) < 30.0, "login/configuration failed")
+            self.tick()
+        }
+    }
+
     fn join(mut self, name: String) {
         let conn = self.net.connect("127.0.0.1", self.port)!
-        self.client = some(TestClient { conn: conn, codec: Codec.new(), state: State.Login })
-        self.settle()
+        var clients = List<TestClient>()
+        clients.push(TestClient { conn: conn, codec: Codec.new(), state: State.Login })
+        let peer = loopback.accept(self.net, mut self.server, self.now, mut clients)
+        clients[0].server_conn = some(peer)
+        self.client = clients.pop()
         self.send(make_packet(ClientIntention { protocol_version: 778, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
         self.send(make_packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
-        for _ in 0..100 {
-            self.tick()
-            if let c = self.client {
-                if c.finished {
-                    break
-                }
-            }
-        }
-        assert(match self.client { some(c) => c.finished, none => false }, "timed out waiting for login_finished")
+        self.until_finished()
         self.send(make_packet(ServerboundLoginAcknowledged {}, State.Login))
         if let held = self.client.take() {
             var c = held
@@ -624,15 +637,7 @@ impl Harness {
         }
         self.send(make_packet(ServerboundClientInformation { information: client_info() }, State.Configuration))
         self.send(make_packet(ServerboundSelectKnownPacks { packs: [core_pack()] }, State.Configuration))
-        for _ in 0..100 {
-            self.tick()
-            if let c = self.client {
-                if c.finished {
-                    break
-                }
-            }
-        }
-        assert(match self.client { some(c) => c.finished, none => false }, "timed out waiting for finish_configuration")
+        self.until_finished()
         if let held = self.client.take() {
             var c = held
             c.state = State.Play
@@ -676,16 +681,17 @@ impl Harness {
 
     fn stop(mut self) {
         self.server.halt()
-        var waits = 0
-        while (self.server.saves_away() > 0 or self.server.closing() > 0) and waits < 2000 {
-            var events = List<Event>()
-            self.net.poll(2i64, mut events)
-            for e in events {
-                _ = self.server.handle(e, self.now)
-            }
-            waits += 1
+        var clients = List<TestClient>()
+        if let c = self.client.take() {
+            clients.push(c)
         }
-        self.settle()
+        let start = unsafe { Instant.now() }
+        while self.server.saves_away() > 0 or self.server.closing() > 0 {
+            assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "CAL-1418 shutdown timed out")
+            _ = loopback.step(self.net, mut self.server, self.now, mut clients, 50)
+        }
+        loopback.settle(self.net, mut self.server, self.now, mut clients)
+        self.client = clients.pop()
     }
 }
 

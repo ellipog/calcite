@@ -159,6 +159,8 @@ Durante el desarrollo, añade a `trusted-source-plugins` solo los ID de los plug
 
 Ni `--dev` ni `compile-source-plugins` cambian la lista de confianza. Calcite la comprueba para las carpetas, el código de los paquetes y las compilaciones en caché, y coteja las bibliotecas en caché con el registro de compilación. Mantén `plugins/` y `cache/plugins/` bajo el control del servidor. Si un plugin provoca la caída del servidor, queda en cuarentena hasta que ejecutes `quarantine release <id>`.
 
+Las [cámaras y los bordes](../plugins/virtual-objects.md#camera-and-border) son por jugador. Los [sonidos y partículas](../plugins/worlds-and-blocks.md) se pueden enviar a un jugador o a los jugadores cercanos.
+
 ### Paquetes de recursos de plugins {#plugin-resource-packs}
 
 Para servir los recursos de plugins, configura `plugin-resource-pack-bind` (por ejemplo, `127.0.0.1:8660`) y `plugin-resource-pack-url` (por ejemplo, `https://packs.example.org/`) en `calcite.properties`. Ambos valores están vacíos por defecto. La dirección de escucha es local al servidor; los jugadores deben poder acceder a la URL. Si usas un proxy inverso, reenvía la ruta de la URL sin cambiarla.

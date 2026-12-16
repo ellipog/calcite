@@ -29,7 +29,6 @@ import { Avatar, Backdrop } from '../art';
 import { useStore } from '../context';
 import { Icon } from '../icons';
 import { Rich } from '../rich';
-import { useProfile } from './local';
 import { useStudio } from './shell';
 
 /** The listing's media, or why it can't be read: null while loading. */
@@ -216,8 +215,7 @@ export function MediaEditor({ id }: { id: string }) {
 /** The project as the store will show it, with pending media in place of what it replaces. */
 export function Preview({ p, card = false }: { p: StudioProject; card?: boolean }) {
 	const { d } = useStore();
-	const { account } = useStudio();
-	const [profile] = useProfile();
+	const { account, profile } = useStudio();
 	const owned = p.releases.some((u) => u.state === 'approved');
 	const [media] = useMedia(p.id, owned);
 	const icon = media ? iconOf(media) : null;
