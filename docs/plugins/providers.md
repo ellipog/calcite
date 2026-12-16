@@ -392,6 +392,6 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 
 The [provider reference](api/providers.md) gives each op's input and output bytes.
 
-Routed today: `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage. Of the `"combat"` ops only `damage`, `invulnerability` and `knockback` are called. Of the `"block_rules"` ops only `neighbor_changed` is called.
+Routed today: `"auth"`, `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Of the `"worldgen"` ops only `stage` is called, and only for the `terrain` stage. Of the `"combat"` ops only `damage`, `invulnerability` and `knockback` are called. Of the `"block_rules"` ops only `neighbor_changed` is called.
 
 Reference: [provider](api/provider.md), [providers](api/providers.md).

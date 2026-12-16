@@ -392,6 +392,6 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 
 A [referência de provedores](../../../../../docs/plugins/api/providers.md) mostra os bytes de entrada e saída de cada op.
 
-Roteados hoje: `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage`, `invulnerability` e `knockback` são chamadas. Das ops de `"block_rules"`, só `neighbor_changed` é chamada.
+Roteados hoje: `"auth"`, `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`. Das ops de `"combat"`, só `damage`, `invulnerability` e `knockback` são chamadas. Das ops de `"block_rules"`, só `neighbor_changed` é chamada.
 
 Referência (em inglês): [provider](../../../../../docs/plugins/api/provider.md), [providers](../../../../../docs/plugins/api/providers.md).

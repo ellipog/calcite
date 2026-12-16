@@ -392,6 +392,6 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 
 La [referencia de proveedores](../../../../../docs/plugins/api/providers.md) indica los bytes de entrada y salida de cada op.
 
-Se enrutan hoy: `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. De las ops de `"worldgen"` solo se llama a `stage`, y solo para la etapa `terrain`. De las ops de `"combat"` solo se llama a `damage`, `invulnerability` y `knockback`. De las ops de `"block_rules"` solo se llama a `neighbor_changed`.
+Se enrutan hoy: `"auth"`, `"block_rules"`, `"combat"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. De las ops de `"worldgen"` solo se llama a `stage`, y solo para la etapa `terrain`. De las ops de `"combat"` solo se llama a `damage`, `invulnerability` y `knockback`. De las ops de `"block_rules"` solo se llama a `neighbor_changed`.
 
 Referencia (en inglés): [proveedor](../../../../../docs/plugins/api/provider.md), [proveedores](../../../../../docs/plugins/api/providers.md).
