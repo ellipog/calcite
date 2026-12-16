@@ -1,11 +1,11 @@
 ---
 title: サンプルアドオン
-description: ホーム、チャットフィルター、テレポートリクエストは SDK（API 1.0）でビルドでき、残りの 2 つはドラフトです。
+description: ホーム、チャットフィルター、テレポートリクエスト、ゾンビの心臓は SDK（API 1.0）でビルドできます。救援物資はドラフトです。
 ---
 
 # サンプルアドオン
 
-これら 5 つのプラグインは、言語仕様もホスト API もまだ存在しない段階で、構想段階の Calx 構文を使って最初に書かれました（`P0.1`）。実際に書いてみることで双方に必要な要件を洗い出しています。ホーム、チャットフィルター、テレポートリクエストは SDK（API 1.0）を使い、ネイティブライブラリまたは WebAssembly としてビルドできます。Calcite はテストサーバーで両方をテストします。残りの 2 つはドラフトです。Phase 7 でこれらも移植され、5 つ全体がプラグインホストの受け入れ基準（G7.1）の一部になりますが、この基準はまだ達成されていません。Phase 9 でチュートリアルになります。
+これらの 5 つのプラグインは、構想段階の Calx 構文で最初に書かれました（`P0.1`）。ホーム、チャットフィルター、テレポートリクエスト、ゾンビの心臓はネイティブライブラリまたは WebAssembly としてビルドでき、Calcite は両方をテストします。救援物資はドラフトです。
 
 | アドオン | 検証する要素 | ファイル |
 | --- | --- | --- |
@@ -25,11 +25,18 @@ description: ホーム、チャットフィルター、テレポートリクエ�
 
 [マニフェスト](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
 
+ゾンビの心臓は、プレイヤーが倒したゾンビのドロップに食べられるアイテムを追加します。ゾンビが死んだ時点でプレイヤーが持っていた武器のドロップ増加で確率が上がります。`zombieheart/` で `calx build --plugin zombieheart.calx` または `calx build --target wasm32 zombieheart.calx` を実行します。バイナリを `zombieheart.toml` と一緒にインストールし、`registries` と `world_write` を許可します。`plugins/zombieheart/config.toml` で `chance`、`looting_bonus`、`heal` を設定できます。
+
 ## MOD クライアントの実例 {#modded-client-showcase}
 
 `modded_showcase/` で `calx build --plugin modded_showcase.calx` または `calx build --target wasm32 modded_showcase.calx` を実行し、[`modded_showcase.calx`](modded_showcase/modded_showcase.calx) をビルドします。バイナリを [`modded_showcase.toml`](modded_showcase/modded_showcase.toml) と同じ場所に置き、`plugins/capabilities.toml` の `[plugins.modded_showcase]` に `registries` と `modded_clients` を付与します。
 
 テスト用サーバーで使ってください。Select Known Packs に応答する前に `minecraft:register` で `modded_showcase:version` を通知しないクライアントは参加できません。サーバーはダメージタイプ `modded_showcase:resonance` を同期し、`modded_showcase:version` で 1 バイトのバージョン照会（`1`）を送ります。クライアントはレジストリの項目を確認し、対応バージョンを 1 バイトで同じチャンネルに返信します。バージョン `1` の場合のみ設定が完了します。TCP テストはこのクライアントを模擬します。Fabric や NeoForge 用のクライアント MOD は同梱していません。
+
+## ワールド生成と Mob AI・戦闘の実例 {#world-generation-and-mob-aicombat-showcases}
+
+- [ワールド生成](../../../../../plugins/samples/worldgen_showcase/README.md)：オーバーワールドの地形を、花崗岩の尾根とシードで決まる閃緑岩の筋に置き換えます。
+- [Mob AI・戦闘](../../../../../plugins/samples/mob_ai_showcase/README.md)：ゾンビがブタを狩るようにし、ゾンビが受けるダメージを半分にします。
 
 ## プラグインの構造 {#how-a-plugin-is-laid-out}
 

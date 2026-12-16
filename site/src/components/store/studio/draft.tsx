@@ -5,11 +5,31 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { createPortal } from 'react-dom';
 import { fill, type StoreDict } from '@/lib/i18n/store-en';
 import { STUDIO, studioPath } from '@/lib/store/config';
 import { CATEGORIES, SUMMARY_MAX, TAGS_MAX } from '@/lib/store/listing';
-import { DESCRIPTION_FILE, directoryToml, draftProblems, emptyDraft, listOf, NAME_MAX, type Draft, type DraftField, type DraftProblem } from '@/lib/store/studio';
+import {
+	canUndo,
+	currentOf,
+	DESCRIPTION_FILE,
+	directoryToml,
+	draftProblems,
+	editsOf,
+	emptyDraft,
+	isDirty,
+	linesOf,
+	listOf,
+	NAME_MAX,
+	revertEdits,
+	undoEdit,
+	withEdit,
+	type Draft,
+	type DraftField,
+	type DraftProblem,
+	type Edits,
+} from '@/lib/store/studio';
 import { Problems, Requirement } from '../admin/shell';
 import { useStore } from '../context';
 import { Icon } from '../icons';
@@ -57,29 +77,88 @@ export function TableOut({ draft }: { draft: Draft }) {
 	);
 }
 
+/** Asks before leaving a form with unsaved changes. */
+function LossPrompt({ onKeep, onDiscard }: { onKeep: () => void; onDiscard: () => void }) {
+	const { d } = useStore();
+	const s = d.studio;
+	const ref = useRef<HTMLDialogElement>(null);
+	useEffect(() => {
+		const el = ref.current;
+		el?.showModal();
+		return () => {
+			if (el?.open) el.close();
+		};
+	}, []);
+	return createPortal(
+		<dialog ref={ref} className="loss-prompt" aria-labelledby="loss-prompt" onClose={(e) => !e.currentTarget.open && onKeep()}>
+			<h3 id="loss-prompt">{s.discardPrompt}</h3>
+			<button type="button" className="btn" onClick={() => ref.current?.close()}>
+				{s.keepEditing}
+			</button>
+			<button type="button" className="action" onClick={onDiscard}>
+				{s.discard}
+			</button>
+		</dialog>,
+		document.querySelector<HTMLElement>('.store') ?? document.body,
+	);
+}
+
+/** While `dirty`, a click on a link to another page here calls `ask` with it instead, and leaving the site asks the browser's own question. */
+function useLeaveGuard(dirty: boolean, ask: (to: string) => void) {
+	useEffect(() => {
+		if (!dirty) return;
+		const click = (e: MouseEvent) => {
+			if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+			const a = e.target instanceof Element ? e.target.closest('a[href]') : null;
+			if (!(a instanceof HTMLAnchorElement) || a.target || a.hasAttribute('download')) return;
+			const to = new URL(a.href);
+			if (to.origin !== location.origin || (to.pathname === location.pathname && to.search === location.search)) return;
+			e.preventDefault();
+			e.stopPropagation();
+			ask(to.pathname + to.search + to.hash);
+		};
+		const unload = (e: BeforeUnloadEvent) => e.preventDefault();
+		addEventListener('click', click, true);
+		addEventListener('beforeunload', unload);
+		return () => {
+			removeEventListener('click', click, true);
+			removeEventListener('beforeunload', unload);
+		};
+	}, [dirty, ask]);
+}
+
+type DraftEdit = { draft: Draft; tags: string; authors: string; commands: string };
+const editOf = (draft: Draft): DraftEdit => ({ draft, tags: draft.tags.join(', '), authors: draft.authors.join(', '), commands: draft.commands.join('\n') });
+
 export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixedId?: boolean }) {
 	const { d, href, locale } = useStore();
 	const s = d.studio;
 	const f = s.fields;
 	const router = useRouter();
 	const { projects, saveDraft, run } = useStudio();
-	const [draft, setDraft] = useState<Draft>(initial ?? emptyDraft());
-	const [tags, setTags] = useState((initial?.tags ?? []).join(', '));
-	const [authors, setAuthors] = useState((initial?.authors ?? []).join(', '));
+	const [edits, setEdits] = useState<Edits<DraftEdit>>(() => editsOf(editOf(initial ?? emptyDraft())));
+	const { draft, tags, authors, commands } = currentOf(edits);
+	const dirty = isDirty(edits);
+	const [leaving, setLeaving] = useState<string | null>(null);
+	useLeaveGuard(dirty, setLeaving);
 	const [wrong, setWrong] = useState<Set<DraftField>>(new Set());
-	const set = <K extends keyof Draft>(key: K, value: Draft[K]) => setDraft((x) => ({ ...x, [key]: value }));
+	const change = (field: string, next: (x: DraftEdit) => DraftEdit) => setEdits((e) => withEdit(e, field, next(currentOf(e))));
+	const set = <K extends keyof Draft>(key: K, value: Draft[K]) => change(key, (x) => ({ ...x, draft: { ...x.draft, [key]: value } }));
+	const setTags = (tags: string) => change('tags', (x) => ({ ...x, tags }));
+	const setAuthors = (authors: string) => change('authors', (x) => ({ ...x, authors }));
+	const setCommands = (commands: string) => change('commands', (x) => ({ ...x, commands }));
 	const invalid = (field: DraftField) => (wrong.has(field) ? true : undefined);
 
 	async function submit(e: FormEvent) {
 		e.preventDefault();
-		const next = { ...draft, tags: listOf(tags).map((t) => t.toLowerCase()), authors: listOf(authors) };
+		const next = { ...draft, tags: listOf(tags).map((t) => t.toLowerCase()), authors: listOf(authors), commands: linesOf(commands) };
 		const taken = fixedId ? [] : projects.map((p) => p.id);
 		const problems = draftProblems(next, CATEGORIES.map((c) => c.id), taken);
 		setWrong(new Set(problems.map((p) => p.field)));
 		await run(async () => {
 			if (problems.length) throw new Problems(problems.map((p) => problemLine(d, p)));
 			const saved = await saveDraft(next);
-			setDraft(saved);
+			setEdits(editsOf(editOf(saved)));
 			if (!fixedId) router.push(href(studioPath(next.id, 'listing')));
 			return s.draftSaved;
 		});
@@ -172,6 +251,11 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 					</>
 				)}
 				<label>
+					{f.commands} <Requirement required={false} />
+					<textarea name="commands" rows={3} value={commands} aria-invalid={invalid('commands')} placeholder={'/home set <name>\n/home <name>'} onChange={(e) => setCommands(e.target.value)} />
+				</label>
+				{text('trailer', false, { type: 'url', placeholder: 'https://' })}
+				<label>
 					{s.description} <Requirement required={false} />
 					<textarea name="description" className="long" value={draft.description} onChange={(e) => set('description', e.target.value)} />
 				</label>
@@ -179,14 +263,35 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 					<button className="action">
 						{fixedId ? s.saveDraft : s.createDraft} <Icon name="arrow" />
 					</button>
+					{fixedId && (
+						<button type="button" className="btn" disabled={!dirty} onClick={() => setEdits(revertEdits)}>
+							{s.revert}
+						</button>
+					)}
+					{canUndo(edits) && (
+						<button type="button" className="link" onClick={() => setEdits(undoEdit)}>
+							{s.undo}
+						</button>
+					)}
 					{!fixedId && (
 						<Link className="link" href={href(STUDIO)}>
 							{d.admin.cancel}
 						</Link>
 					)}
+					<span role="status">{dirty ? s.unsaved : ''}</span>
 				</div>
 			</form>
 			<div>{draft.revision > 0 && <TableOut draft={draft} />}</div>
+			{leaving && (
+				<LossPrompt
+					onKeep={() => setLeaving(null)}
+					onDiscard={() => {
+						setLeaving(null);
+						setEdits((e) => editsOf(currentOf(e)));
+						router.push(leaving);
+					}}
+				/>
+			)}
 		</div>
 	);
 }

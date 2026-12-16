@@ -1223,6 +1223,21 @@ Vanilla post-processes a chunk as it starts to tick, `LevelChunk.postProcessGene
 
 ## A real client
 
+### Fabric plugin showcase
+
+On Linux x86-64, install a JDK 25, curl, Xvfb, xauth and Mesa software OpenGL. From the repo root:
+
+```sh
+calx build --release src/calcite.calx -o build/server/calcite
+xvfb-run -a calx run --release rig/runner/realclient.calx -- --showcase
+```
+
+The rig checks the custom damage type in Configuration and Play and checks the exact refusal for a wrong version and an absent companion, with both native and WASM plugins. It uses a loopback server and does not require a Minecraft account or a launcher cache. The first run downloads about 620 MB into `~/.cache/calcite/realclient`; use `--cache PATH` to change that location.
+
+The **Real modded client** workflow runs on manual dispatch or when the `real-client` label is applied to a PR. The fast TCP fixture remains in regular PR checks.
+
+### Launcher-backed sessions
+
 ```sh
 calx rig/runner/realclient.calx
 calx rig/runner/realclient.calx --message "anyone here" --keep-open 30

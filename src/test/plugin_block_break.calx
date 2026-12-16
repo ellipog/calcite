@@ -1770,7 +1770,7 @@ fn decoded(blob: own List<u8>) -> HandedServer {
 // plugins installed, then the handed players staged and taken over on stand-in sockets. One
 // process can't bind a started plugin library again, so `host` is the old server's, as the
 // in-process restart tests in `play.calx` carry it, with its unload undone.
-fn adopted(dir: String, host: own PluginHost, handed: mut HandedServer, now: u64) -> Rig {
+fn adopted(dir: String, host: own PluginHost, handed: mut HandedServer, now: u64, listening: bool = false) -> Rig {
     let net = Net.new()!
     var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir, "world"), false)
     var plugins = host
@@ -1781,7 +1781,7 @@ fn adopted(dir: String, host: own PluginHost, handed: mut HandedServer, now: u64
     for p in mut handed.players {
         let (conn, socket) = rig.net.pair()!
         p.socket = socket
-        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, name: String("Steve") })
+        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, name: String("Steve"), listening: listening })
     }
     rig.server.continue_counts(handed)
     rig.server.stage_handed(handed.players, rig.now)
@@ -1794,6 +1794,49 @@ fn adopted(dir: String, host: own PluginHost, handed: mut HandedServer, now: u64
     rig.server.settle_carried_plugins()
     rig.settle()
     return rig
+}
+
+fn restart_kept_sign(dir: String) {
+    if os() == "windows" { return }
+    var rig = live_server(dir.copy(), ["miner"])
+    let client = rig.join("Steve")
+    rig.clients[client].listening = true
+    rig.console("gamemode survival Steve")
+    rig.console("tp Steve 0.5 -60 9.5")
+    rig.console("attribute Steve minecraft:block_break_speed base set 1024")
+    rig.tick()
+    rig.clients[client].block_entities.clear()
+    rig.console(#"setblock 0 -60 11 minecraft:oak_sign{front_text:{messages:["kept","","",""]}}"#)
+    rig.tick()
+    let at = BlockPos { x: 0, y: -60, z: 11 }
+    let sent = rig.clients[client].block_entities[0].copy()
+    assert(sent.pos == at and sent.tag.to_snbt().contains("kept"))
+    rig.clients[client].heard.clear()
+    rig.clients[client].block_entities.clear()
+    rig.clients[client].acks.clear()
+    let sequence = 60
+    rig.send(client, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: at, direction: 2u8, sequence: sequence }, State.Play))
+    rig.server.freeze_for_restart(rig.now)
+    var waits = 0
+    while not rig.server.restart_settled() and waits < 2000 {
+        rig.wait_step()
+        waits += 1
+    }
+    assert(rig.server.restart_settled(), "the freeze didn't settle")
+    rig.settle()
+    assert(heard_count(rig.clients[client].heard, "block_update") == 1 and rig.clients[client].acks.is_empty() and rig.clients[client].block_entities.is_empty(), "before takeover: {rig.clients[client].heard}")
+    let handed = rig.server.handed(rig.net, -1, rig.port, none, 0, rig.now)
+    var used = decoded(handed.to_blob())
+    let host = rig.server.driver.value.take()!.host
+    var next = adopted(dir.copy(), host, mut used, rig.now, listening: true)
+    next.tick()
+    let heard = next.clients[0].heard.copy()
+    let entities = next.clients[0].block_entities.copy()
+    let ack = heard.position(|name| name == "block_changed_ack") ?? panic("after takeover: no ack in {heard}")
+    let data = heard.position(|name| name == "block_entity_data") ?? panic("after takeover: no sign data in {heard}")
+    assert(next.clients[0].acks == [sequence] and ack < data, "after takeover: {heard}")
+    assert(entities.len() == 1 and entities[0].pos == sent.pos and entities[0].kind == sent.kind and entities[0].tag == sent.tag, "after takeover: wrong sign data")
+    stopped(mut next)
 }
 
 fn restart_guard(dir: String, mode: str) {
@@ -2586,6 +2629,10 @@ pub fn main() {
             return
         }
     }
+    if let dir = variable("CALCITE_KEPT_SIGN_DIR") {
+        restart_kept_sign(dir)
+        return
+    }
     let dir = miner_dir()
     if published(dir.copy(), "CALCITE_BUILD_BREAK_FIXTURES", "miner") { return }
     run_child("plugin_block_break", "CALCITE_SPILL_DIR", dir.copy(), true)
@@ -2593,6 +2640,7 @@ pub fn main() {
     for (_, key) in guard_cases() {
         run_child("plugin_block_break", key, dir.copy(), true)
     }
+    run_child("plugin_block_break", "CALCITE_KEPT_SIGN_DIR", dir.copy(), true)
     run_child("plugin_block_break", "CALCITE_UPDATES_DIR", dir)
     println("ok")
 }
