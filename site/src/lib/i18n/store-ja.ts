@@ -328,11 +328,11 @@ export const STORE_JA: StoreDict = {
 		description: '説明',
 		createDraft: '下書きを作成',
 		saveDraft: '下書きを保存',
-		draftSaved: '下書きをこのブラウザに保存しました',
+		draftSaved: '下書きを保存しました',
 		downloadFile: '{file} をダウンロード',
 		profileFields: { name: '表示名', bio: '自己紹介', website: 'ウェブサイト', discord: 'Discord', x: 'X' },
 		saveProfile: 'プロフィールを保存',
-		profileSaved: 'プロフィールをこのブラウザに保存しました',
+		profileSaved: 'プロフィールを保存しました',
 		analytics: {
 			project: 'プロジェクト',
 			allProjects: 'すべてのプロジェクト',

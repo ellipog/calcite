@@ -328,11 +328,11 @@ export const STORE_ZH: StoreDict = {
 		description: '描述',
 		createDraft: '创建草稿',
 		saveDraft: '保存草稿',
-		draftSaved: '草稿已保存在此浏览器中',
+		draftSaved: '草稿已保存',
 		downloadFile: '下载 {file}',
 		profileFields: { name: '显示名称', bio: '简介', website: '网站', discord: 'Discord', x: 'X' },
 		saveProfile: '保存资料',
-		profileSaved: '资料已保存在此浏览器中',
+		profileSaved: '资料已保存',
 		analytics: {
 			project: '项目',
 			allProjects: '全部项目',
