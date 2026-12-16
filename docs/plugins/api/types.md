@@ -819,3 +819,51 @@ What `block_rules`' `neighbor_changed` op answers. 8 bytes, aligned to 4.
 | --- | --- | --- | --- |
 | `action` | `u32` | 0 | The `BlockRuleAction`. |
 | `state` | `u32` | 4 | For `set`, the runtime block-state ID the block becomes. Ignored otherwise. |
+
+### FluidTickCall
+
+A live, matching scheduled fluid tick. 40 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | World handle. |
+| `x` | `i32` | 8 | Block X. |
+| `y` | `i32` | 12 | Block Y. |
+| `z` | `i32` | 16 | Block Z. |
+| `state` | `u32` | 20 | Runtime block state ID. |
+| `fluid` | `u32` | 24 | Fluid registry ID. |
+| `amount` | `i32` | 28 | Fluid amount, 1 through 8. |
+| `flags` | `u32` | 32 | Bit 0: source. A non-source at amount 8 is falling. |
+| `reserved` | `u32` | 36 | Zero. |
+
+### FluidSpreadCall
+
+A destination selected for spread during a scheduled fluid tick. 56 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | World handle. |
+| `x` | `i32` | 8 | Origin X. |
+| `y` | `i32` | 12 | Origin Y. |
+| `z` | `i32` | 16 | Origin Z. |
+| `to_x` | `i32` | 20 | Destination X. |
+| `to_y` | `i32` | 24 | Destination Y. |
+| `to_z` | `i32` | 28 | Destination Z. |
+| `state` | `u32` | 32 | Origin runtime block state ID. |
+| `to_state` | `u32` | 36 | Destination runtime block state ID. |
+| `fluid` | `u32` | 40 | Proposed fluid registry ID. |
+| `amount` | `i32` | 44 | Proposed fluid amount. |
+| `flags` | `u32` | 48 | Bit 0: proposed source. |
+| `direction` | `u32` | 52 | Direction: 0 down, 2 north, 3 south, 4 west, 5 east. |
+
+### FluidTickAnswer
+
+The decision for a scheduled fluid tick. 20 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `action` | `u32` | 0 | 0 vanilla, 1 keep, 2 override. Other fields are ignored unless overriding. |
+| `drop_off` | `i32` | 4 | Amount lost per block, 1 through 8. |
+| `slope` | `i32` | 8 | Maximum slope search distance, 1 through 4. |
+| `delay` | `i32` | 12 | Base delay, 1 through 1200 ticks. Vanilla's lava multiplier still applies. |
+| `converts` | `u32` | 16 | 0 or 1: whether two neighboring sources can make a source. |

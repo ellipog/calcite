@@ -32,6 +32,8 @@ import {
 	withEdit,
 	isPageLink,
 	linesOf,
+	cropAxis,
+	dragged,
 	emptyDraft,
 	galleryOf,
 	iconOf,
@@ -43,8 +45,11 @@ import {
 	profileProblems,
 	projectsOf,
 	removeDraft,
+	runCropSave,
 	saveDraft,
+	saveCrop,
 	saveProfile,
+	setFocus,
 	STATUSES,
 	tomlString,
 	uploadBundle,
@@ -99,7 +104,7 @@ function upload(over: Partial<Upload> = {}): Upload {
 const draft = (over: Partial<Draft> = {}): Draft => ({ ...emptyDraft(), id: 'teacup', name: 'Teacup', category: 'utility', summary: 'Tea.', calcite: '0.1.0', ...over });
 
 function media(over: Partial<MediaItem>): MediaItem {
-	return { kind: 'gallery', sha256: 'b'.repeat(64), state: 'approved', position: 0, alt: '', url: null, width: 1920, height: 1080, reason: null, ...over } as MediaItem;
+	return { kind: 'gallery', sha256: 'b'.repeat(64), state: 'approved', position: 0, focus: 50, alt: '', url: null, width: 1920, height: 1080, reason: null, ...over } as MediaItem;
 }
 
 test('uploads follows the pages to the end', async () => {
@@ -176,6 +181,83 @@ test('the gallery is in order without refusals, and the icon in review shows fir
 	assert.deepEqual(moved(g, 0, 1), ['1', '2']);
 	assert.deepEqual(moved(g, 0, -1), ['2', '1']);
 	assert.deepEqual(moved(g, 1, 1), ['2', '1']);
+});
+
+test('a banner crop counts as saved only once the directory takes it', async () => {
+	const kept: number[] = [];
+	const digest = 'b'.repeat(64);
+	fake([{ error: 'bad_request', message: 'No.' }], 400);
+	await assert.rejects(
+		saveCrop('tok', 'teacup', digest, 30, (f) => kept.push(f)),
+		(e: unknown) => e instanceof ApiError && e.status === 400,
+	);
+	assert.equal(kept.length, 0);
+	globalThis.fetch = (async () => {
+		throw new TypeError('offline');
+	}) as unknown as typeof fetch;
+	await assert.rejects(saveCrop('tok', 'teacup', digest, 30, (f) => kept.push(f)), TypeError);
+	assert.equal(kept.length, 0);
+	const sent = fake([{ changed: true }]);
+	await saveCrop('tok', 'teacup', digest, 30, (f) => kept.push(f));
+	assert.deepEqual(kept, [30]);
+	assert.equal(sent[0].url, `/api/v1/ids/teacup/media/${digest}`);
+	assert.equal(sent[0].init.method, 'PUT');
+	assert.equal(sent[0].init.body, JSON.stringify({ focus: 30 }));
+	assert.equal((sent[0].init.headers as Record<string, string>)['X-Form-Token'], 'tok');
+});
+
+test('a busy crop save does not send the discarded value and can save the latest value when free', async () => {
+	const sent = fake([{ changed: true }]);
+	const saved: number[] = [];
+	let reloads = 0;
+	const save = (focus: number) => () => saveCrop('tok', 'teacup', 'b'.repeat(64), focus, (f) => saved.push(f));
+	const reload = async () => { reloads++; };
+	assert.equal(await runCropSave(async () => false, save(30), reload), 'busy');
+	assert.deepEqual(saved, []);
+	assert.equal(sent.length, 0);
+	assert.equal(reloads, 0);
+	assert.equal(await runCropSave(async (action) => { await action(); return true; }, save(40), reload), 'saved');
+	assert.deepEqual(saved, [40]);
+	assert.equal(sent[0].init.body, JSON.stringify({ focus: 40 }));
+	assert.equal(reloads, 1);
+});
+
+test('a rejected crop save stays unsaved and the same value can be retried', async () => {
+	const saved: number[] = [];
+	const save = () => saveCrop('tok', 'teacup', 'b'.repeat(64), 30, (f) => saved.push(f));
+	const reload = async () => {};
+	const run = async (action: () => Promise<void>) => {
+		try {
+			await action();
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	fake([{ error: 'bad_request', message: 'No.' }], 400);
+	assert.equal(await runCropSave(run, save, reload), 'failed');
+	assert.deepEqual(saved, []);
+	fake([{ changed: true }]);
+	assert.equal(await runCropSave(run, save, reload), 'saved');
+	assert.deepEqual(saved, [30]);
+});
+
+test('the banner is cropped on the side its frame cuts, and a drag moves the crop across what is cut', async () => {
+	assert.equal(cropAxis(1920, 1080), 'y');
+	assert.equal(cropAxis(3000, 1000), 'x');
+	assert.equal(cropAxis(2000, 1000), null);
+	assert.equal(dragged(50, 0, 200), 50);
+	assert.equal(dragged(50, 100, 200), 0);
+	assert.equal(dragged(50, -40, 200), 70);
+	assert.equal(dragged(10, 100, 200), 0);
+	assert.equal(dragged(90, -100, 200), 100);
+	assert.equal(dragged(50, 1, 3), 17);
+	const sha = 'b'.repeat(64);
+	const sent = fake([{ changed: true }]);
+	await setFocus('t', 'teacup', sha, 30);
+	assert.equal(sent[0].init.method, 'PUT');
+	assert.ok(sent[0].url.endsWith(`/ids/teacup/media/${sha}`), sent[0].url);
+	assert.deepEqual(JSON.parse(String(sent[0].init.body)), { focus: 30 });
 });
 
 test('projects group uploads by ID and take their state from them', () => {

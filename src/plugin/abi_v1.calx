@@ -25,7 +25,7 @@ pub const FN_COUNT: u32 = 171
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 53
 /// How many providers the ABI defines.
-pub const PROVIDER_COUNT: u32 = 14
+pub const PROVIDER_COUNT: u32 = 15
 
 /// The call succeeded.
 pub const STATUS_OK: i32 = 0
@@ -1036,6 +1036,16 @@ pub const PROVIDER_VIEW: u32 = 13
 pub const PROVIDER_VIEW_OP_CHUNK: u32 = 0
 /// The `view` provider's `entity` op. Decides how a player sees an entity.
 pub const PROVIDER_VIEW_OP_ENTITY: u32 = 1
+/// The `fluid_rules` provider. Scheduled spreading of water and lava. Claim `minecraft:water` or
+/// `minecraft:lava`. Wraps run by descending priority then load order, before the winning
+/// replacement and vanilla. Calls are read-only. Faults and invalid answers use vanilla.
+pub const PROVIDER_FLUID_RULES: u32 = 14
+/// The `fluid_rules` provider's `scheduled_tick` op. Runs after checking the live fluid and before
+/// any mutation or random draw.
+pub const PROVIDER_FLUID_RULES_OP_SCHEDULED_TICK: u32 = 0
+/// The `fluid_rules` provider's `spread` op. Runs before a selected placement. Skipping it does not
+/// repeat the slope search.
+pub const PROVIDER_FLUID_RULES_OP_SPREAD: u32 = 1
 
 /// The `abi_version` function's ID.
 pub const FN_ABI_VERSION: u32 = 0
@@ -3397,6 +3407,258 @@ impl BlockRuleAnswer {
     }
 }
 
+/// The size of a `FluidTickCall` record, in bytes.
+pub const FLUID_TICK_CALL_SIZE: usize = 40
+
+/// A live, matching scheduled fluid tick.
+pub struct FluidTickCall {
+    /// World handle.
+    pub world: u64 = 0
+    /// Block X.
+    pub x: i32 = 0
+    /// Block Y.
+    pub y: i32 = 0
+    /// Block Z.
+    pub z: i32 = 0
+    /// Runtime block state ID.
+    pub state: u32 = 0
+    /// Fluid registry ID.
+    pub fluid: u32 = 0
+    /// Fluid amount, 1 through 8.
+    pub amount: i32 = 0
+    /// Bit 0: source. A non-source at amount 8 is falling.
+    pub flags: u32 = 0
+    /// Zero.
+    pub reserved: u32 = 0
+}
+
+impl FluidTickCall {
+    /// The record as its little-endian bytes.
+    pub fn encode(self) -> List<u8> {
+        var out: List<u8> = []
+        self.put(mut out)
+        return out
+    }
+
+    /// Adds the record's bytes to the end of `out`.
+    pub fn put(self, out: mut List<u8>) {
+        bytes.put_u64_le(mut out, self.world)
+        bytes.put_i32_le(mut out, self.x)
+        bytes.put_i32_le(mut out, self.y)
+        bytes.put_i32_le(mut out, self.z)
+        bytes.put_u32_le(mut out, self.state)
+        bytes.put_u32_le(mut out, self.fluid)
+        bytes.put_i32_le(mut out, self.amount)
+        bytes.put_u32_le(mut out, self.flags)
+        bytes.put_u32_le(mut out, self.reserved)
+    }
+
+    /// The record at byte `at` of `b`, which must hold all 40 of its bytes.
+    pub fn read(b: List<u8>, at: usize) -> FluidTickCall {
+        return FluidTickCall { world: bytes.u64_le(b, at + 0), x: bytes.i32_le(b, at + 8), y: bytes.i32_le(b, at + 12), z: bytes.i32_le(b, at + 16), state: bytes.u32_le(b, at + 20), fluid: bytes.u32_le(b, at + 24), amount: bytes.i32_le(b, at + 28), flags: bytes.u32_le(b, at + 32), reserved: bytes.u32_le(b, at + 36) }
+    }
+
+    /// The record `b` holds, or none if `b` isn't exactly one record long.
+    pub fn decode(b: List<u8>) -> FluidTickCall? {
+        if b.len() != FLUID_TICK_CALL_SIZE {
+            return none
+        }
+        return some(FluidTickCall.read(b, 0))
+    }
+
+    /// Every record `b` holds, or none if its length isn't a whole number of records.
+    pub fn decode_all(b: List<u8>) -> List<FluidTickCall>? {
+        if b.len() % FLUID_TICK_CALL_SIZE != 0 {
+            return none
+        }
+        var out: List<FluidTickCall> = []
+        var at: usize = 0
+        while at < b.len() {
+            out.push(FluidTickCall.read(b, at))
+            at += FLUID_TICK_CALL_SIZE
+        }
+        return some(out)
+    }
+
+    /// The records as their bytes, one after another.
+    pub fn encode_all(records: List<FluidTickCall>) -> List<u8> {
+        var out: List<u8> = []
+        out.reserve(records.len() * FLUID_TICK_CALL_SIZE)
+        for r in records {
+            r.put(mut out)
+        }
+        return out
+    }
+}
+
+/// The size of a `FluidSpreadCall` record, in bytes.
+pub const FLUID_SPREAD_CALL_SIZE: usize = 56
+
+/// A destination selected for spread during a scheduled fluid tick.
+pub struct FluidSpreadCall {
+    /// World handle.
+    pub world: u64 = 0
+    /// Origin X.
+    pub x: i32 = 0
+    /// Origin Y.
+    pub y: i32 = 0
+    /// Origin Z.
+    pub z: i32 = 0
+    /// Destination X.
+    pub to_x: i32 = 0
+    /// Destination Y.
+    pub to_y: i32 = 0
+    /// Destination Z.
+    pub to_z: i32 = 0
+    /// Origin runtime block state ID.
+    pub state: u32 = 0
+    /// Destination runtime block state ID.
+    pub to_state: u32 = 0
+    /// Proposed fluid registry ID.
+    pub fluid: u32 = 0
+    /// Proposed fluid amount.
+    pub amount: i32 = 0
+    /// Bit 0: proposed source.
+    pub flags: u32 = 0
+    /// Direction: 0 down, 2 north, 3 south, 4 west, 5 east.
+    pub direction: u32 = 0
+}
+
+impl FluidSpreadCall {
+    /// The record as its little-endian bytes.
+    pub fn encode(self) -> List<u8> {
+        var out: List<u8> = []
+        self.put(mut out)
+        return out
+    }
+
+    /// Adds the record's bytes to the end of `out`.
+    pub fn put(self, out: mut List<u8>) {
+        bytes.put_u64_le(mut out, self.world)
+        bytes.put_i32_le(mut out, self.x)
+        bytes.put_i32_le(mut out, self.y)
+        bytes.put_i32_le(mut out, self.z)
+        bytes.put_i32_le(mut out, self.to_x)
+        bytes.put_i32_le(mut out, self.to_y)
+        bytes.put_i32_le(mut out, self.to_z)
+        bytes.put_u32_le(mut out, self.state)
+        bytes.put_u32_le(mut out, self.to_state)
+        bytes.put_u32_le(mut out, self.fluid)
+        bytes.put_i32_le(mut out, self.amount)
+        bytes.put_u32_le(mut out, self.flags)
+        bytes.put_u32_le(mut out, self.direction)
+    }
+
+    /// The record at byte `at` of `b`, which must hold all 56 of its bytes.
+    pub fn read(b: List<u8>, at: usize) -> FluidSpreadCall {
+        return FluidSpreadCall { world: bytes.u64_le(b, at + 0), x: bytes.i32_le(b, at + 8), y: bytes.i32_le(b, at + 12), z: bytes.i32_le(b, at + 16), to_x: bytes.i32_le(b, at + 20), to_y: bytes.i32_le(b, at + 24), to_z: bytes.i32_le(b, at + 28), state: bytes.u32_le(b, at + 32), to_state: bytes.u32_le(b, at + 36), fluid: bytes.u32_le(b, at + 40), amount: bytes.i32_le(b, at + 44), flags: bytes.u32_le(b, at + 48), direction: bytes.u32_le(b, at + 52) }
+    }
+
+    /// The record `b` holds, or none if `b` isn't exactly one record long.
+    pub fn decode(b: List<u8>) -> FluidSpreadCall? {
+        if b.len() != FLUID_SPREAD_CALL_SIZE {
+            return none
+        }
+        return some(FluidSpreadCall.read(b, 0))
+    }
+
+    /// Every record `b` holds, or none if its length isn't a whole number of records.
+    pub fn decode_all(b: List<u8>) -> List<FluidSpreadCall>? {
+        if b.len() % FLUID_SPREAD_CALL_SIZE != 0 {
+            return none
+        }
+        var out: List<FluidSpreadCall> = []
+        var at: usize = 0
+        while at < b.len() {
+            out.push(FluidSpreadCall.read(b, at))
+            at += FLUID_SPREAD_CALL_SIZE
+        }
+        return some(out)
+    }
+
+    /// The records as their bytes, one after another.
+    pub fn encode_all(records: List<FluidSpreadCall>) -> List<u8> {
+        var out: List<u8> = []
+        out.reserve(records.len() * FLUID_SPREAD_CALL_SIZE)
+        for r in records {
+            r.put(mut out)
+        }
+        return out
+    }
+}
+
+/// The size of a `FluidTickAnswer` record, in bytes.
+pub const FLUID_TICK_ANSWER_SIZE: usize = 20
+
+/// The decision for a scheduled fluid tick.
+pub struct FluidTickAnswer {
+    /// 0 vanilla, 1 keep, 2 override. Other fields are ignored unless overriding.
+    pub action: u32 = 0
+    /// Amount lost per block, 1 through 8.
+    pub drop_off: i32 = 0
+    /// Maximum slope search distance, 1 through 4.
+    pub slope: i32 = 0
+    /// Base delay, 1 through 1200 ticks. Vanilla's lava multiplier still applies.
+    pub delay: i32 = 0
+    /// 0 or 1: whether two neighboring sources can make a source.
+    pub converts: u32 = 0
+}
+
+impl FluidTickAnswer {
+    /// The record as its little-endian bytes.
+    pub fn encode(self) -> List<u8> {
+        var out: List<u8> = []
+        self.put(mut out)
+        return out
+    }
+
+    /// Adds the record's bytes to the end of `out`.
+    pub fn put(self, out: mut List<u8>) {
+        bytes.put_u32_le(mut out, self.action)
+        bytes.put_i32_le(mut out, self.drop_off)
+        bytes.put_i32_le(mut out, self.slope)
+        bytes.put_i32_le(mut out, self.delay)
+        bytes.put_u32_le(mut out, self.converts)
+    }
+
+    /// The record at byte `at` of `b`, which must hold all 20 of its bytes.
+    pub fn read(b: List<u8>, at: usize) -> FluidTickAnswer {
+        return FluidTickAnswer { action: bytes.u32_le(b, at + 0), drop_off: bytes.i32_le(b, at + 4), slope: bytes.i32_le(b, at + 8), delay: bytes.i32_le(b, at + 12), converts: bytes.u32_le(b, at + 16) }
+    }
+
+    /// The record `b` holds, or none if `b` isn't exactly one record long.
+    pub fn decode(b: List<u8>) -> FluidTickAnswer? {
+        if b.len() != FLUID_TICK_ANSWER_SIZE {
+            return none
+        }
+        return some(FluidTickAnswer.read(b, 0))
+    }
+
+    /// Every record `b` holds, or none if its length isn't a whole number of records.
+    pub fn decode_all(b: List<u8>) -> List<FluidTickAnswer>? {
+        if b.len() % FLUID_TICK_ANSWER_SIZE != 0 {
+            return none
+        }
+        var out: List<FluidTickAnswer> = []
+        var at: usize = 0
+        while at < b.len() {
+            out.push(FluidTickAnswer.read(b, at))
+            at += FLUID_TICK_ANSWER_SIZE
+        }
+        return some(out)
+    }
+
+    /// The records as their bytes, one after another.
+    pub fn encode_all(records: List<FluidTickAnswer>) -> List<u8> {
+        var out: List<u8> = []
+        out.reserve(records.len() * FLUID_TICK_ANSWER_SIZE)
+        for r in records {
+            r.put(mut out)
+        }
+        return out
+    }
+}
+
 /// A status code's name, such as `stale_handle`, or `unknown` for one this version doesn't define.
 pub fn status_name(code: i32) -> str {
     if code == 0 {
@@ -4562,6 +4824,7 @@ pub fn provider_info(id: u32) -> ProviderInfo? {
         11 => some(ProviderInfo { id: 11, name: "auth", scope: 4, feature: 4, exclusive: true, ops: 1 }),
         12 => some(ProviderInfo { id: 12, name: "permissions", scope: 1, feature: 4, exclusive: true, ops: 1 }),
         13 => some(ProviderInfo { id: 13, name: "view", scope: 1, feature: 4, exclusive: false, ops: 2 }),
+        14 => some(ProviderInfo { id: 14, name: "fluid_rules", scope: 1, feature: 4, exclusive: false, ops: 2 }),
         _ => none,
     }
 }
@@ -5652,10 +5915,10 @@ pub interface HostV1 {
         return STATUS_UNSUPPORTED
     }
 
-    /// Limits one of this plugin's `combat` or `block_rules` claims to some of the provider's ops.
-    /// Its plugin isn't called for the others, which run the rest of the chain as if it weren't
-    /// there. Without it a claim covers every op. Another provider's claim returns `unsupported`,
-    /// and one that isn't this plugin's returns `stale_handle`.
+    /// Limits one of this plugin's `combat`, `block_rules` or `fluid_rules` claims to some of the
+    /// provider's ops. Its plugin isn't called for the others, which run the rest of the chain as
+    /// if it weren't there. Without it a claim covers every op. Another provider's claim returns
+    /// `unsupported`, and one that isn't this plugin's returns `stale_handle`.
     fn provider_claim_ops(mut self, ctx: CtxToken, provider: AbiHandle, ops: u32) -> i32 {
         return STATUS_UNSUPPORTED
     }
