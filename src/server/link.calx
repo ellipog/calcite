@@ -22,8 +22,9 @@ import protocol.ids.{game_version}
 import protocol.wire.{DecodeError, Reader, Writer}
 import server.handoff.{HandedPlayer, MOST_MESSAGE}
 import server.light_service.{RESET_STEP}
-import server.log.{Entry, Level}
+import server.log.{Entry, Level, Look}
 import std.crypto.{RsaKey, random_bytes}
+import std.fs.{File, create}
 import std.http.{Error, Header, Request, Response, Timings, get as http_get, post as http_post}
 import std.lz4.{xxh32}
 import std.net.{Address, Conn, Event, Ip, Net, NetError, Waker}
@@ -41,6 +42,18 @@ pub enum Mode {
     Recording
     /// It takes each answer from a log, in the order the log has them.
     Replaying
+}
+
+pub enum LocateAnswer {
+    Vanilla
+    Missing
+    Found(BlockPos)
+}
+
+pub struct LocateRequest {
+    pub dim: usize
+    pub structure: String
+    pub from: BlockPos
 }
 
 /// What a replay hands the server next, as the server's loop handed it over as it ran: an event
@@ -314,6 +327,9 @@ const PLUGIN_CLOCKS: u8 = 60
 // the log would be other blocks; a log without one was recorded with no provider live, and its
 // replay runs none either (CAL-1696). 61 is held for a recorded reload.
 const BLOCK_NUMBERING: u8 = 62
+const WORLDGEN_LOCATE: u8 = 63
+
+const PACK_LISTENER_THREAD: str = "Plugin resource pack"
 
 // Staging and joining ask for files and can be separated by ordinary
 // worker inputs. Keep the calls in the stream, not in a startup snapshot.
@@ -438,6 +454,7 @@ fn kind_name(tag: u8) -> String {
         ROUTES => String("settled what the clock decided of service calls"),
         PLUGIN_CLOCKS => String("settled what the clock decided of plugin calls"),
         BLOCK_NUMBERING => String("numbered plugins' block states"),
+        WORLDGEN_LOCATE => String("took a worldgen provider's locate answer"),
         _ => "did something this build doesn't know ({tag})",
     }
 }
@@ -471,6 +488,9 @@ pub struct Link {
     pub has_counts: bool = false
     packets: Deque<Record>
     lines: Deque<Record>
+    pack_publications: Deque<Entry> = Deque<Entry>()
+    packet_dump: File? = none
+    packet_offset: u64 = 0
     // The ticks so far, which say where something happened.
     ticks: u64
     // Replaying: what's been compared, what differed, and why the replay stopped, if it did.
@@ -567,6 +587,10 @@ impl Link {
             } else if tag == BLOCK_NUMBERING {
                 link.numbering = some(body)
             } else if tag == LOGGED {
+                var line = Reader.new(body.copy())
+                if let ok(entry) = read_pack_publication(mut line) {
+                    if let publication = entry { link.pack_publications.push_last(publication) }
+                }
                 link.lines.push_last(Record { tag: tag, body: body })
             } else {
                 if tag == ADOPTION {
@@ -588,6 +612,24 @@ impl Link {
     pub fn take_log(mut self) -> List<u8> {
         let log = self.log.replace(Writer.new()) ?? Writer.new()
         return log.into_bytes()
+    }
+
+    pub fn dump_packets(mut self, path: String) ! String {
+        if self.mode == Mode.Live {
+            fail "a packet dump requires input recording or replay"
+        }
+        self.packet_dump = some(match create(path) {
+            ok(file) => file,
+            err(e) => fail "opening packet dump: {e}",
+        })
+    }
+
+    pub fn finish_packet_dump(mut self) ! String {
+        if let file = self.packet_dump.take() {
+            if let err(e) = file.close() {
+                fail "closing packet dump: {e}"
+            }
+        }
     }
 
     /// What the replay found so far.
@@ -914,8 +956,8 @@ impl Link {
         self.waits_read.clear()
     }
 
-    /// Records where the generator found a new world's spawn, as the server is handed it.
-    pub fn spawn_found(mut self, pos: BlockPos) {
+    /// Records a new world's spawn, marked if the provider supplied it when opening the world.
+    pub fn spawn_found(mut self, pos: BlockPos, opening: bool = false) {
         if not self.recording() {
             return
         }
@@ -923,7 +965,26 @@ impl Link {
         w.varint(pos.x)
         w.varint(pos.y)
         w.varint(pos.z)
+        if opening { w.bool(true) }
         self.put(SPAWN, w)
+    }
+
+    pub fn replay_opening_spawn(mut self) -> BlockPos? {
+        if not self.replaying() or self.inputs.is_empty() or self.inputs[0].tag != SPAWN { return none }
+        var r = Reader.new(self.inputs[0].body.copy())
+        match read_input(SPAWN, mut r) {
+            ok(some(Input.Spawn(pos))) => {
+                if r.left() != 1 { return none }
+                match r.bool() {
+                    ok(true) => {
+                        _ = self.next_input()
+                        return some(pos)
+                    },
+                    _ => return none,
+                }
+            },
+            _ => return none,
+        }
     }
 
     /// Records what the IO thread read of the chunk at `pos` of dimension `dim`, with the lines
@@ -1712,6 +1773,44 @@ impl Link {
         }
     }
 
+    pub fn worldgen_locate(mut self, request: LocateRequest, live: LocateAnswer?) -> LocateAnswer {
+        if self.replaying() {
+            if self.inputs.is_empty() or self.inputs[0].tag != WORLDGEN_LOCATE { return LocateAnswer.Vanilla }
+            var r = Reader.new(self.inputs[0].body.copy())
+            let key = match read_locate_request(mut r) {
+                ok(got) => got,
+                err(e) => {
+                    self.damaged(e)
+                    return LocateAnswer.Vanilla
+                },
+            }
+            if key.dim != request.dim or key.structure != request.structure or not same_block(key.from, request.from) { return LocateAnswer.Vanilla }
+            _ = self.inputs.pop_first()
+            match read_locate_answer(mut r) {
+                ok(answer) => return answer,
+                err(e) => self.damaged(e),
+            }
+            return LocateAnswer.Vanilla
+        }
+        let answer = live else return LocateAnswer.Vanilla
+        if self.recording() {
+            var w = Writer.new()
+            w.varint(i32.wrap(request.dim))
+            w.string(request.structure, 32767)
+            write_locate_pos(mut w, request.from)
+            match answer {
+                LocateAnswer.Vanilla => w.u8(0),
+                LocateAnswer.Missing => w.u8(1),
+                LocateAnswer.Found(pos) => {
+                    w.u8(2)
+                    write_locate_pos(mut w, pos)
+                },
+            }
+            self.put(WORLDGEN_LOCATE, w)
+        }
+        return answer
+    }
+
     /// Replaying, stops: what the recording kept of its plugins' clocks can't be read (CAL-1737).
     pub fn clocks_damaged(mut self) {
         self.stop("the log is damaged: what the clock decided of its plugins' calls can't be read")
@@ -2000,11 +2099,28 @@ impl Link {
 
     // --- What the server sends and logs, as a check ---
 
+    /// What publishing a changed plugin pack logged in the recording. Keep this in the
+    /// ordinary log stream for comparison too, even if the caller hasn't drained its logs yet.
+    pub fn replay_pack_publication(mut self) -> Entry? {
+        return self.pack_publications.pop_first()
+    }
+
     /// Records that the server queued `packet`, its ID then its fields, or bytes that go as they
     /// are, for the connection; replaying, compares it with what the recording queued next.
     pub fn sent(mut self, c: Conn, packet: List<u8>) {
         if self.mode == Mode.Live {
             return
+        }
+        if self.packet_dump != none {
+            var raw = Writer.new()
+            raw.varlong(i64(c.id()))
+            raw.byte_array(packet)
+            let bytes = raw.into_bytes()
+            let next = self.packet_offset + u64(bytes.len())
+            if let err(e) = self.packet_dump!.write_parts([(self.packet_offset, bytes)], false) {
+                panic("writing packet dump: {e}")
+            }
+            self.packet_offset = next
         }
         var w = Writer.new()
         w.varlong(i64(c.id()))
@@ -2464,7 +2580,36 @@ fn read_fetched_starts(r: mut Reader) -> (usize, ChunkPos, Tag?) ! DecodeError {
 // Whether a record of the kind `tag` is something the server asked for as it handled what it
 // was handed, rather than what its loop hands it.
 fn asked(tag: u8) -> bool {
-    return tag == READ or tag == PEER or tag == RANDOM or tag == KEY or tag == DONE or tag == RESPONSE or tag == WORLD or tag == FILE or tag == ENTITY_FOLDERS or tag == JSON_FILE or tag == STARTS or tag == SAVED_POIS or tag == LIGHT_WAITED or tag == ANSWERS or tag == FETCHED_STARTS or tag == ADOPTED or tag == PLUGIN_IO or tag == TERRAIN_SETTLED or tag == MOB_AI_SETTLED
+    return tag == READ or tag == PEER or tag == RANDOM or tag == KEY or tag == DONE or tag == RESPONSE or tag == WORLD or tag == FILE or tag == ENTITY_FOLDERS or tag == JSON_FILE or tag == STARTS or tag == SAVED_POIS or tag == LIGHT_WAITED or tag == ANSWERS or tag == FETCHED_STARTS or tag == ADOPTED or tag == PLUGIN_IO or tag == TERRAIN_SETTLED or tag == MOB_AI_SETTLED or tag == WORLDGEN_LOCATE
+}
+
+fn read_locate_answer(r: mut Reader) -> LocateAnswer ! DecodeError {
+    let answer = match try r.u8() {
+        0 => LocateAnswer.Vanilla,
+        1 => LocateAnswer.Missing,
+        2 => LocateAnswer.Found(try read_locate_pos(mut r)),
+        _ => fail DecodeError { message: String("invalid worldgen locate answer") },
+    }
+    if r.left() != 0 { fail DecodeError { message: String("trailing worldgen locate answer data") } }
+    return answer
+}
+
+fn same_block(a: BlockPos, b: BlockPos) -> bool {
+    return a.x == b.x and a.y == b.y and a.z == b.z
+}
+
+fn write_locate_pos(w: mut Writer, pos: BlockPos) {
+    w.varint(pos.x)
+    w.varint(pos.y)
+    w.varint(pos.z)
+}
+
+fn read_locate_pos(r: mut Reader) -> BlockPos ! DecodeError {
+    return BlockPos { x: try r.varint(), y: try r.varint(), z: try r.varint() }
+}
+
+fn read_locate_request(r: mut Reader) -> LocateRequest ! DecodeError {
+    return LocateRequest { dim: try read_dim(mut r), structure: try r.string(32767), from: try read_locate_pos(mut r) }
 }
 
 // A JSON file's read, as `json_file` records it, its lines added to `lines`: its path and its
@@ -2726,4 +2871,19 @@ fn read_logged(r: mut Reader) -> String ! DecodeError {
         _ = try r.byte_array_in_left()
     }
     return String.from_utf8(try r.byte_array_in_left()) ?? String()
+}
+
+fn read_pack_publication(r: mut Reader) -> Entry? ! DecodeError {
+    let level = try r.u8()
+    if not (try r.bool()) { return none }
+    if (try r.byte_array_in_left()) != PACK_LISTENER_THREAD.to_bytes() { return none }
+    return some(pack_publication(level == 0, text(try r.byte_array_in_left())))
+}
+
+pub fn pack_publication(ready: bool, message: own String) -> Entry {
+    return if ready {
+        Entry.info(message).on(String(PACK_LISTENER_THREAD)).calcite(Look.Quiet)
+    } else {
+        Entry.warn(message).on(String(PACK_LISTENER_THREAD))
+    }
 }

@@ -9,6 +9,7 @@ import { meta, snippet } from '@/lib/meta';
 import { catalogue, featured, findProject } from '@/lib/store/api';
 import { projectPath, tabPath, type Tab } from '@/lib/store/config';
 import { ProjectPage } from './project';
+import { Rich } from './rich';
 import { Shop } from './shop';
 
 type LocaleParams = { params: Promise<{ locale: string }> };
@@ -44,6 +45,6 @@ export function projectPage(tab: Tab) {
 		const { id } = await params;
 		const p = await findProject(tab, id);
 		if (!p) notFound();
-		return <ProjectPage project={p} />;
+		return <ProjectPage project={p} description={p.listing.description ? <Rich markdown={p.listing.description} /> : null} />;
 	};
 }

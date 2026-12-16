@@ -20,6 +20,10 @@ export interface Project {
 	/** Newest publication first. */
 	releases: ProjectRelease[];
 	listing: Listing;
+	/** Every download of every release the directory counted. */
+	downloads: number;
+	/** The directory's trend score: higher is rising faster. */
+	trend: number;
 }
 
 /** Unix seconds as the YYYY-MM-DD day the store shows, in UTC. */
@@ -38,6 +42,8 @@ export function projectOf(releases: ApiListing[]): Project {
 			return { version, published: at ? ymd(at) : '', ...(entry.notes ? { notes: entry.notes } : {}), entry };
 		}),
 		listing: listingOf(latest),
+		downloads: latest.downloads,
+		trend: latest.trend,
 	};
 }
 

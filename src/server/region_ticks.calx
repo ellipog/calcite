@@ -5,10 +5,11 @@ module server.region_ticks
 import server.regions.{GLOBAL, Owners}
 import storage.chunk.{SavedTick}
 import world.pos.{ChunkPos}
-import world.ticks.{ChunkTicks, ScheduledTick, TickOrder, TickShard, TickTransfer}
+import world.ticks.{ChunkTicks, LevelTicks, ScheduledTick, TickOrder, TickShard, TickTransfer, moved_ticks}
 
 pub struct RegionTicks {
     dim: usize
+    owners: Owners = Owners()
     order: TickOrder
     locals: List<TickShard> = List<TickShard>()
     slots: Map<u32, usize> = Map<u32, usize>()
@@ -19,6 +20,20 @@ impl RegionTicks {
     pub fn new(dim: usize, owners: Owners) -> RegionTicks {
         var out = RegionTicks { dim: dim, order: TickOrder.new() }
         out.barrier(owners)
+        return out
+    }
+
+    pub fn from_level(dim: usize, owners: Owners, ticks: own LevelTicks) -> RegionTicks {
+        var level = ticks
+        var transfers = level.separate()
+        var out = RegionTicks { dim: dim, order: TickOrder.from_level(level) }
+        out.barrier(owners)
+        while let item = transfers.pop() {
+            let k = item.chunk
+            let id = owners.of(dim, i32.wrap(k), i32.wrap(k >> 32))
+            out.chunks.insert(k, id)
+            out.locals[out.slots[id]].adopt(item)
+        }
         return out
     }
 
@@ -49,6 +64,7 @@ impl RegionTicks {
             self.chunks.insert(item.chunk, to)
             self.locals[self.slots[to]].adopt(item)
         }
+        self.owners = owners.copy()
     }
 
     pub fn add_container(mut self, owners: Owners, chunk: i64, ticks: own ChunkTicks) {
@@ -57,6 +73,76 @@ impl RegionTicks {
         let i = self.slots[id]
         self.locals[i].ticks.add_container(chunk, ticks)
         self.order.track(chunk, self.locals[i].ticks)
+    }
+
+    pub fn add(mut self, chunk: i64, ticks: own ChunkTicks) {
+        let owners = self.owners.copy()
+        self.add_container(owners, chunk, ticks)
+    }
+
+    pub fn has_container(self, chunk: i64) -> bool {
+        return self.chunks.contains(chunk)
+    }
+
+    pub fn membership(self, chunk: i64) -> ChunkTicks? {
+        let id = self.chunks.get(chunk) else return none
+        return self.locals[self.slots[id]].ticks.membership(chunk)
+    }
+
+    pub fn has(self, kind: u32, x: i32, y: i32, z: i32) -> bool {
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        let id = self.chunks.get(k) else return false
+        return self.locals[self.slots[id]].ticks.has(kind, x, y, z)
+    }
+
+    pub fn wake_stalled(mut self, k: i64) {
+        let id = self.chunks.get(k) else return
+        self.locals[self.slots[id]].ticks.wake_stalled(k)
+    }
+
+    pub fn defer_stalled(mut self, k: i64) {
+        let id = self.chunks.get(k) else return
+        self.locals[self.slots[id]].ticks.defer_stalled(k)
+    }
+
+    pub fn count(self) -> usize {
+        var n = 0usize
+        for shard in self.locals {
+            n += shard.ticks.count()
+        }
+        return n
+    }
+
+    pub fn ticks_in(self, min: (i32, i32, i32), max: (i32, i32, i32)) -> List<ScheduledTick> {
+        var out = List<ScheduledTick>()
+        for x in (min.0 >> 4)..=(max.0 >> 4) {
+            for z in (min.2 >> 4)..=(max.2 >> 4) {
+                let k = ChunkPos { x: x, z: z }.pack()
+                if let id = self.chunks.get(k) {
+                    self.locals[self.slots[id]].ticks.ticks_in_chunk(k, min, max, mut out)
+                }
+            }
+        }
+        return out
+    }
+
+    pub fn clear_area(mut self, min: (i32, i32, i32), max: (i32, i32, i32)) {
+        for x in (min.0 >> 4)..=(max.0 >> 4) {
+            for z in (min.2 >> 4)..=(max.2 >> 4) {
+                let k = ChunkPos { x: x, z: z }.pack()
+                if let id = self.chunks.get(k) {
+                    let i = self.slots[id]
+                    self.locals[i].ticks.clear_area_in_chunk(k, min, max)
+                    self.order.track(k, self.locals[i].ticks)
+                }
+            }
+        }
+    }
+
+    pub fn schedule_moved(mut self, ticks: List<ScheduledTick>, dx: i32, dy: i32, dz: i32) {
+        for tick in moved_ticks(ticks, dx, dy, dz) {
+            _ = self.schedule(tick)
+        }
     }
 
     pub fn remove_container(mut self, chunk: i64) -> ChunkTicks? {
@@ -89,6 +175,191 @@ impl RegionTicks {
     /// The owner accompanies each tick in level order, so dispatch can preserve the
     /// subsequence for each region without giving every region its own tick limit.
     pub fn collect(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>, recheck: bool) -> List<(u32, ScheduledTick)> {
-        return self.order.collect(mut self.locals, self.chunks, time, max, ticking, recheck)
+        _ = self.due(time, recheck)
+        return self.collect_due(time, max, ticking)
+    }
+
+    pub fn due(mut self, time: i64, recheck: bool) -> List<i64> {
+        if self.locals.len() == 1 {
+            self.locals[0].prepare(time, recheck)
+        } else {
+            parallel for i in 0usize..self.locals.len() {
+                self.locals[i].prepare(time, recheck)
+            }
+        }
+        var due = List<i64>()
+        for shard in self.locals {
+            due.extend(shard.candidates())
+        }
+        return due
+    }
+
+    pub fn collect_due(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>) -> List<(u32, ScheduledTick)> {
+        return self.order.collect(mut self.locals, self.chunks, time, max, ticking)
+    }
+
+    pub fn collect_due_with_owner(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>) -> List<(i64, ScheduledTick)> {
+        return self.order.collect_with_owner(mut self.locals, time, max, ticking)
+    }
+}
+
+pub struct TickQueues {
+    whole: LevelTicks? = some(LevelTicks())
+    region: RegionTicks? = none
+}
+
+impl TickQueues {
+    pub fn reconcile(mut self, dim: usize, owners: Owners) {
+        if let region = mut self.region {
+            region.barrier(owners)
+        } else {
+            self.region = some(RegionTicks.from_level(dim, owners, self.whole.take()!))
+        }
+    }
+
+    pub fn add_container(mut self, chunk: i64, ticks: own ChunkTicks) {
+        if let region = mut self.region {
+            region.add(chunk, ticks)
+        } else if let whole = mut self.whole {
+            whole.add_container(chunk, ticks)
+        }
+    }
+
+    pub fn has_container(self, chunk: i64) -> bool {
+        if let region = self.region {
+            return region.has_container(chunk)
+        } else {
+            return self.whole!.has_container(chunk)
+        }
+    }
+
+    pub fn membership(self, chunk: i64) -> ChunkTicks? {
+        if let region = self.region {
+            return region.membership(chunk)
+        } else {
+            return self.whole!.membership(chunk)
+        }
+    }
+
+    pub fn has(self, kind: u32, x: i32, y: i32, z: i32) -> bool {
+        if let region = self.region {
+            return region.has(kind, x, y, z)
+        } else {
+            return self.whole!.has(kind, x, y, z)
+        }
+    }
+
+    pub fn wake_stalled(mut self, chunk: i64) {
+        if let region = mut self.region {
+            region.wake_stalled(chunk)
+        } else if let whole = mut self.whole {
+            whole.wake_stalled(chunk)
+        }
+    }
+
+    pub fn count(self) -> usize {
+        if let region = self.region {
+            return region.count()
+        } else {
+            return self.whole!.count()
+        }
+    }
+
+    pub fn ticks_in(self, min: (i32, i32, i32), max: (i32, i32, i32)) -> List<ScheduledTick> {
+        if let region = self.region {
+            return region.ticks_in(min, max)
+        } else {
+            return self.whole!.ticks_in(min, max)
+        }
+    }
+
+    pub fn clear_area(mut self, min: (i32, i32, i32), max: (i32, i32, i32)) {
+        if let region = mut self.region {
+            region.clear_area(min, max)
+        } else if let whole = mut self.whole {
+            whole.clear_area(min, max)
+        }
+    }
+
+    pub fn schedule_moved(mut self, ticks: List<ScheduledTick>, dx: i32, dy: i32, dz: i32) {
+        if let region = mut self.region {
+            region.schedule_moved(ticks, dx, dy, dz)
+        } else if let whole = mut self.whole {
+            whole.schedule_moved(ticks, dx, dy, dz)
+        }
+    }
+
+    pub fn schedule(mut self, tick: ScheduledTick) -> bool {
+        if let region = mut self.region {
+            return region.schedule(tick)
+        } else if let whole = mut self.whole {
+            return whole.schedule(tick)
+        } else {
+            panic("missing tick queues")
+        }
+    }
+
+    pub fn unpack(mut self, chunk: i64, time: i64) {
+        if let region = mut self.region {
+            region.unpack(chunk, time)
+        } else if let whole = mut self.whole {
+            whole.unpack(chunk, time)
+        }
+    }
+
+    pub fn pack(self, chunk: i64, time: i64) -> List<SavedTick>? {
+        if let region = self.region {
+            return region.pack(chunk, time)
+        } else {
+            return self.whole!.pack(chunk, time)
+        }
+    }
+
+    pub fn remove_container(mut self, chunk: i64) -> ChunkTicks? {
+        if let region = mut self.region {
+            return region.remove_container(chunk)
+        } else if let whole = mut self.whole {
+            return whole.remove_container(chunk)
+        } else {
+            panic("missing tick queues")
+        }
+    }
+
+    pub fn due_fast(mut self, time: i64, recheck: bool) -> List<i64> {
+        if let region = mut self.region {
+            return region.due(time, recheck)
+        } else if let whole = mut self.whole {
+            return whole.due_fast(time, recheck)
+        } else {
+            panic("missing tick queues")
+        }
+    }
+
+    pub fn defer_stalled(mut self, chunk: i64) {
+        if let region = mut self.region {
+            region.defer_stalled(chunk)
+        } else if let whole = mut self.whole {
+            whole.defer_stalled(chunk)
+        }
+    }
+
+    pub fn collect_fast(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>) -> List<ScheduledTick> {
+        if let region = mut self.region {
+            return region.collect_due(time, max, ticking).map(|pair| pair.1)
+        } else if let whole = mut self.whole {
+            return whole.collect_fast(time, max, ticking)
+        } else {
+            panic("missing tick queues")
+        }
+    }
+
+    pub fn collect_fast_with_owner(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>) -> List<(i64, ScheduledTick)> {
+        if let region = mut self.region {
+            return region.collect_due_with_owner(time, max, ticking)
+        } else if let whole = mut self.whole {
+            return whole.collect_fast_with_owner(time, max, ticking)
+        } else {
+            panic("missing tick queues")
+        }
     }
 }

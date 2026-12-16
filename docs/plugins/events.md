@@ -214,6 +214,8 @@ The optional `filter_mask` is a compound with a `type` of `pass_through`, `fully
 
 `"command_preprocess"` also runs in the global instance for console commands.
 
+`"player_respawn"` fires before the server sends the respawn packet, including after the End credits. A handler can change `world` and `at` for this respawn without changing the saved spawn point. `"player_change_world"` fires after the player enters a different world, including on respawn.
+
 ### Blocks, items and inventories
 
 | Event | Cancellable | Fields |
@@ -273,4 +275,4 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 
 `"tick_start"` and `"tick_end"` are defined for each region and the global instance. The rest run in the global instance.
 
-Fired today: `"block_break"`, `"configuration_start"`, `"hot_restart_adopt"`, `"item_consumed"`, `"player_chat"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.
+Fired today: `"block_break"`, `"configuration_start"`, `"entity_death"`, `"hot_restart_adopt"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`. The server doesn't fire the other events yet, and fires `"tick_start"` only in the global instance.

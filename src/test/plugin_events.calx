@@ -1926,37 +1926,6 @@ fn unharmed(rig: Rig, what: str) {
     assert(d.host.plugins[i].enabled and faults == 0 and left == whole, "{what}: enabled {d.host.plugins[i].enabled}, {faults} faults, {left} of {whole} ns of its own budget left")
 }
 
-// The time a call of the warden's takes here, by its guard: the middle of five of the client at
-// `c`'s turns, a tick apart.
-fn call_ns(rig: mut Rig, c: usize) -> u64 {
-    var took = List<u64>()
-    for i in 0..5 {
-        let (calls, busy) = warden_spent(rig)
-        turn(mut rig, c, if i % 2 == 0 { 10.0 } else { 20.0 }, 0.0)
-        let (after, busy_after) = warden_spent(rig)
-        assert(after > calls, "a turn wasn't heard")
-        took.push((busy_after - busy) / (after - calls))
-    }
-    took.sort()
-    return took[2]
-}
-
-// The time a call of the warden's for a ping takes here, by its guard: the middle of five, a tick
-// apart.
-fn ping_ns(rig: mut Rig) -> u64 {
-    var took = List<u64>()
-    for _ in 0..5 {
-        let (calls, busy) = warden_spent(rig)
-        _ = ping(mut rig)
-        let (after, busy_after) = warden_spent(rig)
-        assert(after > calls, "a ping wasn't heard")
-        took.push((busy_after - busy) / (after - calls))
-        rig.tick()
-    }
-    took.sort()
-    return took[2]
-}
-
 // The tick budget, in whole milliseconds, of 32 calls that take `ns` each.
 fn budget_of(ns: u64) -> i32 {
     return i32.wrap((32 * ns + 999999) / 1000000)
@@ -2046,7 +2015,11 @@ fn breaks(rig: mut Rig, c: usize, pos: BlockPos, sequence: i32) {
 fn flooded(dir: String) {
     let net = Net.new()!
     var server = open_server_on(load_vanilla_data(), Link.record(net), join(dir.copy(), "world"), true)
-    server.install_plugins(warden_host(dir.copy(), false))
+    var host = warden_host(dir.copy(), false)
+    host.use_set_clock()
+    let call_ns = 1000000u64
+    assert(host.set_call_time("warden", 0, call_ns), "no warden clock")
+    server.install_plugins(host)
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     let steve = rig.join("Steve")
@@ -2060,9 +2033,8 @@ fn flooded(dir: String) {
     for what in ["pre_auth Steve", "login Steve", "configuration Steve", "pre_auth Ann", "login Ann", "configuration Ann"] {
         assert(joined.contains(String(what)), "the joins: {joined}")
     }
-    let one = call_ns(mut rig, steve)
-    let pinging = ping_ns(mut rig)
-    warden_budget(mut rig, budget_of(pinging))
+    let budget = budget_of(call_ns)
+    warden_budget(mut rig, budget)
     rig.tick()
     _ = warden_lines(mut rig)
     let cap = usize(NET_EVENTS_PER_TICK)
@@ -2072,7 +2044,9 @@ fn flooded(dir: String) {
         _ = ping(mut rig)
     }
     let pinged = counted(warden_lines(mut rig), "ping")
-    assert(pinged >= 1 and pinged < cap, "{pinged} of {cap} pings were heard")
+    let quarter_ns = u64.wrap(budget) * 1000000 / CLIENT_SHARES
+    let cutoff = (quarter_ns + call_ns - 1) / call_ns
+    assert(cutoff > 0 and cutoff < u64(cap) and u64(pinged) == cutoff, "{pinged} pings were heard, expected {cutoff} before the cap of {cap}")
     unharmed(rig, "a flood of pings")
     _ = rig.join("Late")
     let late = warden_lines(mut rig)
@@ -2131,7 +2105,6 @@ fn flooded(dir: String) {
     // Turns: the first of Steve's past his quarter is refused, as if cancelled, which sends him
     // back, and the server reads none of his moves until he accepts that, as Ann's is heard; once
     // he's paid back what his flood ran past his quarter, his are heard again.
-    warden_budget(mut rig, budget_of(one))
     rig.tick()
     _ = warden_lines(mut rig)
     rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
@@ -2229,10 +2202,9 @@ fn flooded(dir: String) {
     // pass his quarter, what else he sent waits for a later tick, so the warden's time on him in a
     // tick stays under his quarter and one call, and Ann's is heard as his wait. Each tick takes
     // more of his, till all are heard, in the order he sent them.
-    warden_budget(mut rig, budget_of(pinging))
     repaid(mut rig)
     _ = warden_lines(mut rig)
-    let whole = u64.wrap(budget_of(pinging)) * 1000000
+    let whole = u64.wrap(budget) * 1000000
     let many = 200usize
     let (_, busy) = warden_spent(rig)
     payloads(mut rig, steve, "steve", many)
@@ -2258,12 +2230,14 @@ fn flooded(dir: String) {
     }
     assert(heard_payloads(heard, "steve") == sent, "Steve's payloads, in {ticks} ticks: {heard}")
     unharmed(rig, "a flood of payloads")
-    warden_budget(mut rig, budget_of(one))
     repaid(mut rig)
     _ = warden_lines(mut rig)
     // A completion slow on every call, four times the budget: each that runs is a fault, and the
     // fifth disables the warden. Steve owes what each ran past his quarter, so his next waits
     // some ticks.
+    if let d = mut rig.server.driver.value {
+        assert(d.host.set_call_time("warden", 0, 4 * whole), "no warden clock")
+    }
     var faults = 0u64
     var tries = 0
     var request = 200
