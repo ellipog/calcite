@@ -55,13 +55,13 @@ impl IoLoopHarness {
         self.to_asks.send(Ask.Write(pos, bytes))
     }
 
-    fn send_save(mut self, pos: ChunkPos) {
+    fn send_save(mut self, pos: ChunkPos, last_update: i64 = 0) {
         let table = BlockStates.new(List<i32>(), List<i32>(), 1)
         let whole = Whole {
             chunk: Shared(Chunk.new(table, 0, 1, 0)),
             rest: PackedRest.of(ChunkRest.empty(1)),
             light_on: false,
-            last_update: 0,
+            last_update: last_update,
             inhabited: 0,
             spawn_due: false,
         }
@@ -1367,6 +1367,55 @@ fn deterministic_save_point_preserves_gate() {
     remove_dir_all(dir)!
 }
 
+fn older_level_save_failure_leaves_newer_save_pending() {
+    let dir = temp_dir()!
+    var h = IoLoopHarness.new(dir.copy())
+    let pos = ChunkPos { x: 0, z: 0 }
+    let other = ChunkPos { x: 1, z: 0 }
+    h.send_save(pos)
+    h.send_save(pos)
+    h.send_save(other)
+    check(h.step() and h.step() and h.step(), "start three level saves")
+    h.send_saved(pos, 1, 0, none)
+    check(h.step() and h.next_written_gens() == none, "an older encode failure told the generator to drop the newer save")
+    h.send_saved(other, 3, 0, none)
+    check(h.step(), "process the newest failure for another chunk")
+    let (_, failed) = h.next_written_gens() ?? panic("the newest failure for another chunk must reach the generator")
+    check(failed == [(other.pack(), 0u64)], "unexpected failure sent to the generator")
+    h.send_saved(pos, 2, 0, none)
+    check(h.step(), "process the newest failure for the original chunk")
+    let (_, newest_failed) = h.next_written_gens() ?? panic("the newest failure for the original chunk must reach the generator")
+    check(newest_failed == [(pos.pack(), 0u64)], "unexpected failure sent to the generator")
+    h.send_close()
+    check(h.step(), "close the region")
+    remove_dir_all(dir)!
+}
+
+fn seal_preserves_gate_for_in_flight_save() {
+    let dir = temp_dir()!
+    var h = IoLoopHarness.new(dir.copy(), true)
+    let pos = ChunkPos { x: 0, z: 0 }
+    h.send_gate()
+    h.send_save(pos)
+    check(h.step() and h.step(), "accept the first gated save")
+    h.send_durable(1)
+    h.send_saved(pos, 1, 0, some(chunk_with_start(pos)))
+    h.send_save(pos, 9)
+    check(h.step() and h.step() and h.step(), "hold the first save and start the second encode")
+    var seal = h.send_seal()
+    check(h.step() and seal.next() == some(true), "seal and drain the first write")
+    check(h.writes_len() == 0, "the first write was not drained")
+    h.send_saved(pos, 2, 0, some(chunk_with_start(pos)))
+    h.send_unseal()
+    check(h.step() and h.step() and h.step(), "process the in-flight save after unseal")
+    check(h.writes_len() == 1 and h.ready_len() == 0, "the newer write lost its journal gate")
+    h.send_durable(10)
+    check(h.step() and h.ready_len() == 1, "durability did not release the newer write")
+    h.send_close()
+    check(h.step(), "close the region")
+    remove_dir_all(dir)!
+}
+
 pub fn main() {
     decisions()
     pending_model()
@@ -1377,8 +1426,10 @@ pub fn main() {
     io_region_flush_reports_failed_keys()
     io_failed_encode_retried_and_written()
     io_older_held_write_does_not_clear_newer_encode_failure()
+    older_level_save_failure_leaves_newer_save_pending()
     io_chunk_gate_failed_rejects_flush_at_above_durable()
     deterministic_save_point()
     deterministic_save_point_preserves_gate()
+    seal_preserves_gate_for_in_flight_save()
     println("ok")
 }

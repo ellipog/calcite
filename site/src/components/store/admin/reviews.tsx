@@ -33,7 +33,7 @@ function Pair({ dt, dd }: { dt: string; dd: ReactNode }) {
 	);
 }
 
-function Bundle({ r }: { r: ReleaseDetails }) {
+export function Bundle({ r }: { r: Pick<ReleaseDetails, 'ci' | 'entry' | 'route' | 'sha256' | 'size'> }) {
 	const { d, intl } = useStore();
 	const a = d.admin;
 	const targets = d.targets as Record<string, string>;
