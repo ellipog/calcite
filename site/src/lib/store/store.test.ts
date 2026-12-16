@@ -12,7 +12,7 @@ import { avatarOf, creatorsOf, displayName, publisherOf } from '@/lib/store/crea
 import { buildFor, loadedBadges, runsOn, weakestBadge, type Entry } from '@/lib/store/directory';
 import { INDEX } from '@/lib/store/fixtures/index';
 import { AS_OF, MEDIA_HOST, NEWEST, RELEASES, releasesOf, SHELVES } from '@/lib/store/fixtures/listings';
-import { apiListingOf, eventOf, imageOf, listingOf, shelfOf } from '@/lib/store/listing';
+import { apiListingOf, eventOf, imageOf, listingOf, objectPosition, shelfOf } from '@/lib/store/listing';
 import { hostOf, httpsUrl, imageSrc } from '@/lib/store/safe';
 import { matches, rank, tagsOf, withEvent } from '@/lib/store/search';
 import { dayRange, tagLabel } from '@/lib/store/format';
@@ -197,6 +197,7 @@ test('what the directory sends is checked before a page shows it', () => {
 	const cleaned = odd(
 		{
 			icon: { url: 'javascript:alert(1)', alt: '', width: 512, height: 512 },
+			video: { url: 'javascript:alert(1)', alt: '', width: 1920, height: 1080 },
 			gallery: [
 				{ url: 'http://media.example.invalid/a.png', alt: '', width: 1, height: 1 },
 				{ url: '//evil.invalid/b.png', alt: '', width: 1, height: 1 },
@@ -209,6 +210,7 @@ test('what the directory sends is checked before a page shows it', () => {
 	);
 	assert.ok(cleaned);
 	assert.equal(cleaned.icon, null);
+	assert.equal(cleaned.video, null);
 	assert.deepEqual(
 		cleaned.gallery.map((g) => g.alt),
 		['D'],
@@ -235,6 +237,9 @@ test('what the directory sends is checked before a page shows it', () => {
 	assert.equal(page.trailer, null, 'an https trailer only');
 	assert.equal(page.downloads, 0);
 	assert.equal(page.trend, 0);
+	assert.equal(listingOf(good).video, undefined);
+	const video = { url: 'https://media.example.invalid/t.webm', alt: '', width: 1920, height: 1080 };
+	assert.deepEqual(listingOf(odd({ video }) ?? good).video, video);
 	const described = listingOf(good);
 	assert.ok(described.description?.startsWith('# '));
 	assert.deepEqual(described.commands, ['/ferry', '/ferry list']);
@@ -242,6 +247,10 @@ test('what the directory sends is checked before a page shows it', () => {
 	assert.equal(listingOf(NEWEST[0]).description, undefined);
 
 	assert.equal(imageOf({ url: '/media/x.png', alt: 7, width: 2, height: 2 })?.alt, '');
+	assert.equal(imageOf({ url: '/media/x.png', alt: '', width: 2, height: 2, focus: 30 })?.focus, 30);
+	for (const bad of [101, -1, 50.5, '50', null]) assert.equal(imageOf({ url: '/media/x.png', alt: '', width: 2, height: 2, focus: bad })?.focus, undefined, String(bad));
+	assert.equal(objectPosition(0), '0% 0%');
+	assert.equal(objectPosition(), '50% 50%');
 	assert.equal(imageSrc('/media/x.png'), '/media/x.png');
 	for (const bad of ['//evil.invalid/x.png', '/\\evil', 'data:image/png;base64,AA', 'http://media.example.invalid/x.png', null]) assert.equal(imageSrc(bad), null, String(bad));
 });

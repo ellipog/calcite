@@ -188,7 +188,7 @@ int32_t calcite_v1_path_block_type_set(uint64_t ctx, uint32_t state, uint32_t pa
 
 ## provider_claim_ops
 
-将此插件的一项 `combat` 或 `block_rules` 声明限制在提供程序的部分操作上。其他操作不调用此插件，继续执行链的其余部分。未设置限制时涵盖全部操作。其他提供程序的声明返回 `unsupported`，不属于此插件的声明返回 `stale_handle`。
+将此插件的一项 `combat`、`block_rules` 或 `fluid_rules` 声明限制在提供程序的部分操作上。其他操作不调用此插件，继续执行链的其余部分。未设置限制时涵盖全部操作。其他提供程序的声明返回 `unsupported`，不属于此插件的声明返回 `stale_handle`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

@@ -27,7 +27,7 @@ import random.source.{RandomSource}
 import registry.components.{BLOCK_ITEM_DEPTH, CONTAINER_STACK_DEPTH, ItemCodecs}
 import world.block_entity_ticks.{play_song, playing_song, song_changed, stop_song, update_signal_strength}
 import world.block_level.{BlockLevel, destroy_block, dragon_egg_teleport, remove_block, update_output_signal}
-import world.containers.{Opening, opening}
+import world.containers.{Opening, opening, set_book, slot_of}
 import world.drops.{DropLevel, loot_too_deep}
 import world.loot.{Loot, LootEntity, LootParams, block_int, context_int}
 import world.furnace.{campfire_place}
@@ -592,11 +592,12 @@ pub fn use_item_on<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fa
                 }
             }
             let removed = try book_in(level, x, y, z, slot)
-            try set_shelf_item(mut level, x, y, z, slot, u.held.copy())
-            handed.push(Handed.Swapped(removed.copy()))
-            // What they get: what was there, or what they put where they've infinite materials and
-            // nothing was.
-            let got = if u.infinite and removed == none { u.held.copy() } else { removed.copy() }
+            let placed = shelf_stack(items, u.held.copy())
+            try set_shelf_item(items, mut level, x, y, z, slot, placed.copy())
+            // What they get: what was there, or what they put, limited, where they've infinite
+            // materials and nothing was.
+            let got = if u.infinite and removed == none { placed.copy() } else { removed.copy() }
+            handed.push(Handed.Swapped(got.copy()))
             var vibrates = true
             if let g = got {
                 if let Tag.Compound(m) = items.component(g, String("minecraft:use_effects")) ?? Tag.End {
@@ -645,7 +646,7 @@ pub fn use_item_on<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fa
                 }
                 let placed = if hotbar < 9 and usize.wrap(hotbar) < u.hotbar.len() { u.hotbar[usize.wrap(hotbar)].copy() } else { none }
                 let taken = try book_in(level, at.x, at.y, at.z, s)
-                try set_shelf_item(mut level, at.x, at.y, at.z, s, placed.copy())
+                try set_shelf_item(items, mut level, at.x, at.y, at.z, s, placed.copy())
                 if placed != none or taken != none {
                     handed.push(Handed.Slot(hotbar, taken.copy()))
                     swapped = true
@@ -1516,21 +1517,39 @@ fn book_in<L: BlockAccess>(level: L, x: i32, y: i32, z: i32, slot: i32) -> Tag? 
     return none
 }
 
+// What a shelf stores for `stack`, `ItemStack.limitSize` as `ListBackedContainer.setItemNoUpdate`
+// limits it: no more than 99 or the item's own max stack size; none for none or an empty stack.
+fn shelf_stack(items: ItemCodecs, stack: Tag?) -> Tag? {
+    let s = stack else return none
+    let count = count_of(s.copy())
+    if count <= 0 {
+        return none
+    }
+    var most = items.max_stack_size(s.copy())
+    if most > 99 {
+        most = 99
+    }
+    let kept = if count > most { most } else { count }
+    return some(with_count(s.copy(), kept))
+}
+
 // A shelf's slot `slot` given `stack`, or emptied, `swapItemNoUpdate`: its block entity's
-// `Items`, by slot, `ContainerHelper.saveAllItems` (CAL-143).
-fn set_shelf_item<L: BlockAccess + BlockLevel>(level: mut L, x: i32, y: i32, z: i32, slot: i32, stack: Tag?) ! Thrown {
-    var items = List<Tag>()
+// `Items`, by slot, `ContainerHelper.saveAllItems`, the stack limited as the container stores it
+// (CAL-143).
+fn set_shelf_item<L: BlockAccess + BlockLevel>(items: ItemCodecs, level: mut L, x: i32, y: i32, z: i32, slot: i32, stack: Tag?) ! Thrown {
+    let placed = shelf_stack(items, stack.copy())
+    var kept = List<Tag>()
     for i in 0..3 {
-        let kept = if i == slot { stack.copy() } else { try book_in(level, x, y, z, i) }
-        if let k = kept {
+        let one = if i == slot { placed.copy() } else { try book_in(level, x, y, z, i) }
+        if let k = one {
             if let Tag.Compound(m) = k {
                 var entry = m.copy()
                 entry.insert(String("Slot"), Tag.Byte(i8.wrap(i)))
-                items.push(Tag.Compound(entry))
+                kept.push(Tag.Compound(entry))
             }
         }
     }
-    level.set_block_entity_value(x, y, z, "Items", Tag.List(items))
+    level.set_block_entity_value(x, y, z, "Items", Tag.List(kept))
 }
 
 // `ShelfBlockEntity.setChanged`: the comparators by the shelf `block` at x, y, z told,
@@ -1543,66 +1562,6 @@ fn shelf_changed<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, block: u32
         try post(f, mut level, String(e), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(now))
     }
     level.send_block_updated(x, y, z)
-}
-
-/// A chiseled bookshelf's slot `slot` given `book`, or emptied: its block entity's `Items`, by
-/// slot, `ContainerHelper.saveAllItems`, and `last_interacted_slot`; then `updateState`, each
-/// slot's `occupied` as its items have it, set with flags 3, and `BLOCK_CHANGE` from nothing.
-pub fn set_book<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, slot: i32, book: Tag?) ! Thrown {
-    var kept = List<Tag>()
-    if let tag = level.block_entity_tag(x, y, z) {
-        if let Tag.Compound(m) = tag {
-            if m.contains("Items") {
-                if let Tag.List(l) = m["Items"] {
-                    for t in l {
-                        if slot_of(t) != slot {
-                            kept.push(t.copy())
-                        }
-                    }
-                }
-            }
-        }
-    }
-    var books = List<Tag>()
-    var now = state
-    for i in 0..6 {
-        var occupied = false
-        if i == slot {
-            if let b = book {
-                if let Tag.Compound(m) = b {
-                    var entry = JavaHashMap<String, Tag>()
-                    entry.insert(String("Slot"), Tag.Byte(i8.wrap(slot)))
-                    for (k, v) in m {
-                        entry.insert(k.copy(), v.copy())
-                    }
-                    books.push(Tag.Compound(entry))
-                    occupied = true
-                }
-            }
-        } else {
-            for t in kept {
-                if slot_of(t) == i {
-                    books.push(t.copy())
-                    occupied = true
-                }
-            }
-        }
-        now = try f.with_bool(now, "slot_{i}_occupied", occupied)
-    }
-    level.set_block_entity_value(x, y, z, "Items", Tag.List(books))
-    level.set_block_entity_value(x, y, z, "last_interacted_slot", Tag.Int(slot))
-    _ = level.set_block_limited(x, y, z, now, 3, UPDATE_LIMIT)
-    try post(f, mut level, String("minecraft:block_change"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(now))
-}
-
-// The `Slot` of a saved stack, 0 for none, -1 for one that doesn't read.
-fn slot_of(t: Tag) -> i32 {
-    let Tag.Compound(m) = t else return -1
-    if not m.contains("Slot") {
-        return 0
-    }
-    let n = m["Slot"].number_int() else return -1
-    return n & 255
 }
 
 // Whether a written book's content is resolved, `WrittenBookContent.resolved`.
