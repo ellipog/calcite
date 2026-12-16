@@ -34,6 +34,8 @@ issues = "https://example.org/homes/issues"
 license = "MIT"
 notes = "Homes can have names."
 description_file = "assets/description.md"
+commands = ["/home set <name>", "/home <name>"]
+trailer = "https://example.org/homes/trailer"
 
 [[directory.compatibility]]
 mc_version = "26.4"
@@ -49,6 +51,8 @@ players = "no_client_install"
 - `license`: the release's license, as an SPDX license expression of at most 256 bytes, such as `MIT` or `Apache-2.0 OR MIT`. A port's upstream license stays in `license_or_permission`.
 - `notes`: what changed in this release, at most 2000 characters. It can run over several lines.
 - `description_file`: a Markdown file in the archive's `assets/` directory, such as `assets/description.md`, that describes the plugin on its directory page. It's UTF-8, at most 20000 characters, and follows the same character rules as the other text, apart from tabs and line breaks. The directory checks it at upload and shows it beside the entry, but it isn't part of the signed entry.
+- `commands`: how the plugin's commands are used, for its directory page: at most 16, none twice, each at most 128 characters and starting with `/` and the command's name, such as `/home set <name>`.
+- `trailer`: an `https://` link to a page with a video of the plugin, with a path, under the same rules as `homepage`. The directory page links to it and doesn't play it. Like the description, `commands` and `trailer` aren't part of the signed entry.
 - `[[directory.compatibility]]` (at least one): a Minecraft version and protocol the release supports, and the Calcite version it runs on. If `plugin.toml` sets `mc_version` or `protocol`, every row must match it. `players` is `no_client_install`, or a `[directory.compatibility.players]` table naming the mod players install: `mod`, `mod_version`, `loader`, `loader_version` and an optional `dependencies` table of mod names and versions. The entry gives each row the hard dependencies from `[dependencies]`.
 
 A mod port adds a `[directory.port]` table with `upstream`, `project_page` (an `https://` page with a path, not a `.jar` or `.zip` download), `authors`, `maintainers` and `license_or_permission`, and every row of a port gives `players`.
