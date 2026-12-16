@@ -1,0 +1,217 @@
+#ifndef _WIN32
+#define _GNU_SOURCE
+#endif
+#include <stdint.h>
+#include <stdlib.h>
+
+#if defined(_WIN32)
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <pthread.h>
+#else
+#include <pthread.h>
+#include <time.h>
+#endif
+
+extern uint64_t cx_clock_ns(void);
+extern uint64_t cx_clock_thread_cpu_ns(void);
+
+typedef struct Watch Watch;
+typedef struct Deadline {
+    struct Deadline *next;
+    struct Deadline *outer;
+    Watch *watch;
+    uint32_t interrupted;
+    uint64_t began_wall, began_cpu, limit, backstop, nested;
+    const uint64_t *clock;
+#if defined(_WIN32)
+    HANDLE thread;
+    double ns_per_cycle;
+#elif defined(__APPLE__)
+    mach_port_t thread;
+#else
+    clockid_t thread;
+#endif
+    int cpu_clock;
+} Deadline;
+
+struct Watch {
+#ifdef _WIN32
+    SRWLOCK lock;
+#else
+    pthread_mutex_t lock;
+#endif
+    Deadline *head;
+};
+
+static _Thread_local Deadline *active;
+
+static void lock(Watch *w) {
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&w->lock);
+#else
+    pthread_mutex_lock(&w->lock);
+#endif
+}
+
+static void unlock(Watch *w) {
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&w->lock);
+#else
+    pthread_mutex_unlock(&w->lock);
+#endif
+}
+
+static uint64_t cpu_ns(const Deadline *d) {
+    if (!d->cpu_clock) return 0;
+#if defined(_WIN32)
+    ULONG64 cycles;
+    if (d->ns_per_cycle != 0 && QueryThreadCycleTime(d->thread, &cycles))
+        return (uint64_t)(cycles * d->ns_per_cycle);
+    FILETIME made, ended, kernel, user;
+    if (!GetThreadTimes(d->thread, &made, &ended, &kernel, &user)) return 0;
+    uint64_t k = (uint64_t)kernel.dwHighDateTime << 32 | kernel.dwLowDateTime;
+    uint64_t u = (uint64_t)user.dwHighDateTime << 32 | user.dwLowDateTime;
+    return (k + u) * 100;
+#elif defined(__APPLE__)
+    thread_basic_info_data_t info;
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(d->thread, THREAD_BASIC_INFO, (thread_info_t)&info, &count) != KERN_SUCCESS)
+        return 0;
+    return ((uint64_t)info.user_time.seconds + info.system_time.seconds) * 1000000000 +
+        ((uint64_t)info.user_time.microseconds + info.system_time.microseconds) * 1000;
+#else
+    struct timespec t;
+    if (clock_gettime(d->thread, &t) != 0) return 0;
+    return (uint64_t)t.tv_sec * 1000000000 + (uint64_t)t.tv_nsec;
+#endif
+}
+
+static void begin_cpu(Deadline *d) {
+#if defined(_WIN32)
+    HANDLE self = GetCurrentThread();
+    d->cpu_clock = DuplicateHandle(GetCurrentProcess(), self, GetCurrentProcess(),
+        &d->thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    // Like the runtime's thread CPU clock, prefer cycles to Windows' coarse thread times.
+    ULONG64 before, after;
+    if (d->cpu_clock && QueryThreadCycleTime(self, &before)) {
+        uint64_t ns = cx_clock_thread_cpu_ns();
+        if (QueryThreadCycleTime(self, &after) && after > 0 && ns > 0)
+            d->ns_per_cycle = (double)ns / (before + (after - before) / 2.0);
+    }
+#elif defined(__APPLE__)
+    d->thread = mach_thread_self();
+    d->cpu_clock = d->thread != MACH_PORT_NULL;
+#else
+    d->cpu_clock = pthread_getcpuclockid(pthread_self(), &d->thread) == 0;
+#endif
+    d->began_cpu = cpu_ns(d);
+}
+
+uint64_t calcite_deadline_clock_load(uint64_t at) {
+    return __atomic_load_n((const uint64_t *)(uintptr_t)at, __ATOMIC_RELAXED);
+}
+
+static int expired(const Deadline *d, uint64_t wall) {
+    if (wall >= d->backstop) return 1;
+    uint64_t elapsed = wall - d->began_wall;
+    if (elapsed < d->limit || d->cpu_clock < 0) return 0;
+    uint64_t clock = d->clock ? __atomic_load_n(d->clock, __ATOMIC_RELAXED) : 0;
+    uint64_t credit = clock >= d->nested ? clock - d->nested : 0;
+    if (elapsed - d->limit < credit) return 0;
+    if (!d->cpu_clock) return 1;
+    uint64_t cpu = cpu_ns(d);
+    return cpu >= d->began_cpu && cpu - d->began_cpu >= d->limit + credit;
+}
+
+void calcite_deadline_clock_store(uint64_t at, uint64_t ns) {
+    uint64_t *clock = (uint64_t *)(uintptr_t)at;
+    __atomic_store_n(clock, ns, __ATOMIC_RELAXED);
+    for (Deadline *d = active; d; d = d->outer) {
+        if (d->clock != clock) continue;
+        lock(d->watch);
+        // Credit just published by a routed call can invalidate an earlier interrupt.
+        if (__atomic_load_n(&d->interrupted, __ATOMIC_RELAXED) && !expired(d, cx_clock_ns()))
+            __atomic_store_n(&d->interrupted, 0, __ATOMIC_RELAXED);
+        unlock(d->watch);
+    }
+}
+
+uint64_t calcite_deadline_watch_new(void) {
+    Watch *w = calloc(1, sizeof(*w));
+    if (!w) abort();
+#ifdef _WIN32
+    InitializeSRWLock(&w->lock);
+#else
+    if (pthread_mutex_init(&w->lock, NULL)) abort();
+#endif
+    return (uint64_t)(uintptr_t)w;
+}
+
+void calcite_deadline_watch_poll(uint64_t watch) {
+    Watch *w = (Watch *)(uintptr_t)watch;
+    lock(w);
+    if (w->head) {
+        uint64_t wall = cx_clock_ns();
+        for (Deadline *d = w->head; d; d = d->next)
+            __atomic_store_n(&d->interrupted, expired(d, wall), __ATOMIC_RELAXED);
+    }
+    unlock(w);
+}
+
+void calcite_deadline_watch_free(uint64_t watch) {
+    Watch *w = (Watch *)(uintptr_t)watch;
+    if (w->head) abort();
+#ifndef _WIN32
+    pthread_mutex_destroy(&w->lock);
+#endif
+    free(w);
+}
+
+uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t limit,
+                              uint64_t backstop, uint64_t clock, uint64_t nested, int wall) {
+    Watch *w = (Watch *)(uintptr_t)watch;
+    Deadline *d = calloc(1, sizeof(*d));
+    if (!d) abort();
+    d->watch = w;
+    d->outer = active;
+    active = d;
+    d->began_wall = began;
+    d->limit = limit;
+    d->backstop = backstop;
+    d->clock = (const uint64_t *)(uintptr_t)clock;
+    d->nested = nested;
+    if (!wall) {
+        begin_cpu(d);
+        if (!d->cpu_clock) d->cpu_clock = -1;
+    }
+    lock(w);
+    d->next = w->head;
+    w->head = d;
+    unlock(w);
+    return (uint64_t)(uintptr_t)d;
+}
+
+int calcite_deadline_interrupted(uint64_t deadline) {
+    Deadline *d = (Deadline *)(uintptr_t)deadline;
+    return __atomic_load_n(&d->interrupted, __ATOMIC_RELAXED);
+}
+
+void calcite_deadline_disarm(uint64_t watch, uint64_t deadline) {
+    Watch *w = (Watch *)(uintptr_t)watch;
+    Deadline *d = (Deadline *)(uintptr_t)deadline;
+    if (active != d) abort();
+    active = d->outer;
+    lock(w);
+    Deadline **at = &w->head;
+    while (*at != d) at = &(*at)->next;
+    *at = d->next;
+    unlock(w);
+#if defined(_WIN32)
+    if (d->thread) CloseHandle(d->thread);
+#elif defined(__APPLE__)
+    if (d->thread) mach_port_deallocate(mach_task_self(), d->thread);
+#endif
+    free(d);
+}

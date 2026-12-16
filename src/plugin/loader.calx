@@ -56,7 +56,7 @@ import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, Plug
 import world.mob.{species_named}
 import world.paths.{PathTable}
 import world.states.{StateCodec}
-import plugin.isolation.{Budget, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, FUEL_PER_MS, Fault, FaultKind, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, own_ns, routed_clock, set_clock, set_table, stalled_clock}
+import plugin.isolation.{Budget, CLOCK_FUEL, CLOCK_OVER, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportTrace, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, own_ns, routed_clock, set_clock, set_table, stalled_clock, start_report_traces}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.registries.{PluginRegistries, entry_handle}
@@ -798,6 +798,8 @@ impl Plugin {
             account: self.guard.share_stages(), claim: claim, id: self.manifest.id.copy(), runner: runner, terrain_inputs: settings.terrain_inputs,
             features: features, granted: self.granted, budgets: self.guard.budgets,
             limit: settings.fault_limit, seconds: settings.fault_window_seconds, reports: self.guard.reports.copy(),
+            traces: self.guard.traces.copy(),
+            deadline_watch: self.guard.deadline_watch.copy(),
             vanilla: b.vanilla, items: b.items, states: b.states, custom: b.custom, worlds: b.worlds, plugin: b.plugin, info: info, seed: seed, targets: targets,
         })
     }
@@ -851,6 +853,8 @@ pub struct TerrainSlot {
     limit: i32
     seconds: i32
     reports: String
+    traces: Shared<Sender<ReportTrace?>>?
+    deadline_watch: Shared<DeadlineWatch>?
     vanilla: Shared<Registries>?
     items: Shared<ItemCodecs>? = none
     states: Shared<StateCodec>? = none
@@ -917,6 +921,8 @@ impl TerrainSlot {
     fn worker(self, given: own Guard) -> TerrainWorker {
         var guard = given
         guard.reports = self.reports.copy()
+        guard.traces = self.traces.copy()
+        guard.deadline_watch = self.deadline_watch.copy()
         match self.runner {
             StageRunner.Native(scope, _) => guard.use_worker(scope.copy()),
             StageRunner.Wasm(_) => guard.as_worker(),
@@ -1230,6 +1236,7 @@ const ROUTE_CAPPED: u8 = 1
 const ROUTE_LATE: u8 = 2
 // It ended past its cap and the grace: dropped, and the service faults.
 const ROUTE_OVERRAN: u8 = 3
+const ROUTE_NATIVE_STOP: u8 = 128
 
 /// What the clock decided of a routed call: whether its caller's time refused it, the fuel it was
 /// capped at, what became of it, a `ROUTE_*`, and its own budget's verdict (CAL-1760).
@@ -1305,7 +1312,9 @@ fn encode_verdicts(verdicts: List<RouteVerdict>) -> List<u8> {
         w.i64(v.fuel)
         w.u8(v.end)
         w.i64(v.clock.ms)
-        w.u8(v.clock.fault)
+        let stopped = v.clock.fault == CLOCK_OVER and v.clock.fuel > 0
+        w.u8(if stopped { v.clock.fault | ROUTE_NATIVE_STOP } else { v.clock.fault })
+        if stopped { w.varlong(v.clock.fuel) }
         w.bool(v.own_cap)
         w.i64(i64.wrap(v.charged_ns))
     }
@@ -1320,10 +1329,15 @@ fn decode_verdicts(bytes: own List<u8>) -> List<RouteVerdict> ! DecodeError {
         let fuel = try r.i64()
         let end = try r.u8()
         let ms = try r.i64()
-        let fault = try r.u8()
+        let flags = try r.u8()
+        let fault = flags & ~ROUTE_NATIVE_STOP
+        let stopped = if flags & ROUTE_NATIVE_STOP != 0 { try r.varlong() } else { -1 }
+        if flags & ROUTE_NATIVE_STOP != 0 and (fault != CLOCK_OVER or stopped <= 0) {
+            fail DecodeError { message: "invalid native route stop point {stopped}" }
+        }
         let own_cap = try r.bool()
         let charged = try r.i64()
-        out.push(RouteVerdict { refused: refused, fuel: fuel, end: end, clock: Clocked { ms: ms, fault: fault }, own_cap: own_cap, charged_ns: u64.wrap(charged) })
+        out.push(RouteVerdict { refused: refused, fuel: fuel, end: end, clock: Clocked { ms: ms, fault: fault, fuel: stopped }, own_cap: own_cap, charged_ns: u64.wrap(charged) })
     }
     return out
 }
@@ -2086,6 +2100,9 @@ pub struct PluginHost {
     tick_ns: u64 = 0
     // Live reloads (CAL-1734).
     reloads: Reloads = Reloads()
+    traces: Shared<Sender<ReportTrace?>>? = none
+    trace_writer: Thread? = none
+    deadline_watch: Shared<DeadlineWatch>? = none
 }
 
 impl PluginHost {
@@ -2207,6 +2224,7 @@ impl PluginHost {
         let began = unsafe { Instant.now() }
         var ready = warm
         var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes, bindings: Bindings.empty(vanilla) }
+        host.settings.replays = host.settings.replays or tape.tape_replays()
         host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO) | (1u64 << FEATURE_SERVICES) | (1u64 << FEATURE_PLUGIN_EVENTS) | (1u64 << FEATURE_VIRTUAL) | (1u64 << FEATURE_MANAGEMENT_RPC)
         let (found, unreadable) = discover(host.settings.dir.copy())
         if before_packs and not found.is_empty() {
@@ -2468,6 +2486,13 @@ impl PluginHost {
             return false
         }
         guard.reports = self.settings.reports.copy()
+        if self.traces == none {
+            let (sender, writer) = start_report_traces()
+            self.traces = some(sender)
+            self.trace_writer = some(writer)
+        }
+        guard.traces = self.traces.copy()
+        if native != none and not self.settings.replays { guard.deadline_watch = some(self.start_deadline_watch()) }
         guard.call_clock = self.call_clock
         var backend = Backend.None
         var runtime = String("native")
@@ -2996,7 +3021,11 @@ impl PluginHost {
         self.clock_tape()
         var read = false
         if let t = mut self.clocks { read = t.value.replay(clocks) }
-        if read { self.tick_times() }
+        if read {
+            self.settings.replays = true
+            self.stop_deadline_watch()
+            self.tick_times()
+        }
         return read
     }
 
@@ -3887,6 +3916,12 @@ impl PluginHost {
         self.mob_resolved = 0
         self.combat_policy = Selection()
         self.combat_conflicts.clear()
+        if let sender = self.traces.take() {
+            var queue = sender.value.share()
+            queue.send(none)
+        }
+        if let writer = self.trace_writer.take() { writer.join() }
+        self.stop_deadline_watch()
         self.combat_resolved = 0
         self.rules_policy = Selection()
         self.rules_conflicts.clear()
@@ -3895,6 +3930,16 @@ impl PluginHost {
         self.plugin_subs = Shared(Map<u32, List<(usize, u32)>>())
         self.hooks = ActiveHooks()
         if let s = mut self.services { s.value.stop() }
+    }
+
+    fn start_deadline_watch(mut self) -> Shared<DeadlineWatch> {
+        if self.deadline_watch == none { self.deadline_watch = some(Shared(DeadlineWatch.start())) }
+        return self.deadline_watch!.copy()
+    }
+
+    fn stop_deadline_watch(mut self) {
+        for p in mut self.plugins { p.guard.deadline_watch = none }
+        self.deadline_watch = none
     }
 
     // Makes the services the plugins load with, their data beside the world in the folder
@@ -4432,6 +4477,8 @@ impl PluginHost {
             ok(v) => v,
             err(_) => return false,
         }
+        self.settings.replays = true
+        self.stop_deadline_watch()
         self.route_tape()
         if let t = mut self.routes {
             t.value.mode = TAPE_REPLAYING
@@ -5577,6 +5624,8 @@ impl PluginHost {
             return self.not_reloaded(id, from, Problem.HeapUnavailable)
         }
         guard.reports = self.settings.reports.copy()
+        guard.traces = self.traces.copy()
+        if native and not self.settings.replays { guard.deadline_watch = some(self.start_deadline_watch()) }
         guard.call_clock = self.call_clock
 
         // The old version's region writes land, it unloads, and what the host keeps of it is set

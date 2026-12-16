@@ -29,18 +29,18 @@ module plugin.isolation
 
 import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, status_name}
 import plugin.capabilities.{Budgets}
-import plugin.host.{Effects, LogLine, collect_effects}
+import plugin.host.{Effects, LogLine, NativeDeadline, arm_native_deadline, collect_effects, disarm_native_deadline}
 import server.contain.{panic_exception}
 import server.crash.{CrashReport, ReportKind, file_time, push_plugin_context}
-import std.fs.{FsError, absolute, create_new, make_dir_all}
+import std.fs.{FsError, absolute, append_text, create_new, make_dir_all}
 import std.panic.{Panic, isolate, pop_context}
 import std.plugin.{Heap, Slots, Stop}
 import std.pool.{workers}
+import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 
 /// How many ticks of fuel a millisecond of budget is: about what `--plugin` code counts in a
-/// millisecond of loop turns and calls. The clock check after each call catches what fuel
-/// doesn't, such as time spent in the host.
+/// millisecond of loop turns and calls. Clock checks also account for time spent in the host.
 pub const FUEL_PER_MS: i64 = 1000000
 /// A load's or an unload's budget, in milliseconds.
 pub const LOAD_BUDGET_MS: i32 = 5000
@@ -486,6 +486,8 @@ pub struct Guard {
     stages_ran: Box<StageTally>
     /// Where its fault reports go.
     pub reports: String = REPORTS_DIR
+    pub traces: Shared<Sender<ReportTrace?>>? = none
+    pub deadline_watch: Shared<DeadlineWatch>? = none
     heap: Heap? = none
     slots: Slots? = none
     worker_setter: u64 = 0
@@ -547,8 +549,8 @@ pub const CLOCK_FUEL: u8 = 2
 pub struct Clocked {
     pub ms: i64 = 0
     pub fault: u8 = CLOCK_NONE
-    /// For a WASM call it stopped, the fuel the call had burned by then, which stops a replay's at
-    /// the same instruction; -1 for any other (CAL-1737).
+    /// For CLOCK_FUEL, the WASM fuel burned when stopped; for CLOCK_OVER, the native ABI entry
+    /// where it stopped. Either lets replay stop at the same point. -1 when not recorded.
     pub fuel: i64 = -1
 }
 
@@ -768,19 +770,13 @@ impl CallClock {
 /// too.
 pub fn clock_ns(at: u64) -> u64 {
     if at == 0 { return 0 }
-    return unsafe {
-        let cell: [u64; 1] = [at]
-        cell.as_ptr().cast<*u64>().read().read()
-    }
+    return unsafe { calcite_deadline_clock_load(at) }
 }
 
 /// Sets the service clock at `at`, if there's one.
 pub fn set_clock(at: u64, ns: u64) {
     if at == 0 { return }
-    unsafe {
-        let cell: [u64; 1] = [at]
-        cell.as_ptr().cast<*u64>().read().write(ns)
-    }
+    unsafe { calcite_deadline_clock_store(at, ns) }
 }
 
 /// The second cell of the service clock at `at`, 0 without one: the time of every routed service
@@ -1285,6 +1281,21 @@ impl Guard {
         push_plugin_context(self.id, handler)
         let start = self.begin_call(budget)
         let nested = clock_ns(clock)
+        var interrupt: u64 = 0
+        let watch = if let w = self.deadline_watch { w.value.addr } else { 0u64 }
+        if state != 0 and watch != 0 and self.forced == none and not self.call_clock.is_set() {
+            let limit = self.left_ns(budget)
+            let backstop = start.wall + self.backstop_left_ns(budget)
+            let wall = if self.call_clock.walled() { 1 } else { 0 }
+            interrupt = unsafe { calcite_deadline_arm(watch, start.wall, limit, backstop, clock, nested, wall) }
+            arm_native_deadline(state, NativeDeadline { interrupt: interrupt })
+        } else if state != 0 {
+            if let recorded = self.forced {
+                if recorded.fault == CLOCK_OVER and recorded.fuel > 0 {
+                    arm_native_deadline(state, NativeDeadline { replay_entry: recorded.fuel })
+                }
+            }
+        }
         var returned: i32? = none
         var stop: Stop? = none
         var fresh: Slots? = none
@@ -1325,6 +1336,8 @@ impl Guard {
             },
             none => stop = some(Stop.Stopped),
         }
+        let stopped_entry = disarm_native_deadline(state)
+        if interrupt != 0 { unsafe { calcite_deadline_disarm(watch, interrupt) } }
         self.call_clock.end()
         let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
         if effects.sections.rejected { returned = some(STATUS_BAD_ARGUMENT) }
@@ -1333,7 +1346,7 @@ impl Guard {
         pop_context()
         // A service or layer that ran out of what its caller had left, not its own fuel, isn't
         // at fault (CAL-1760, CAL-1800).
-        if capped {
+        if capped and stopped_entry < 0 {
             if let Stop.OutOfFuel(_) = stop.copy() {
                 var stopped = self.stopped_outer(budget, ns)
                 stopped.ran = true
@@ -1341,7 +1354,7 @@ impl Guard {
                 return stopped
             }
         }
-        var out = self.settle(handler, budget, status_faults, ms, returned, stop, ns, some(start))
+        var out = self.settle(handler, budget, status_faults, ms, returned, stop, ns, some(start), stopped_entry)
         if out.fault == none and out.code() >= 0 {
             out.effects = effects
             if loading { self.slots = fresh }
@@ -1386,7 +1399,7 @@ impl Guard {
     /// thread's CPU time, and on `ns` against the backstop; with no `start`, on `ns` alone. `run`
     /// settles each call it makes; a `Runtime` that runs a call itself, as Wasmtime does, has its
     /// call settled with this.
-    pub fn settle(mut self, handler: String, budget: Budget, status_faults: bool, ms: i64, returned: i32?, stop: Stop?, ns: u64, start: Stamp? = none) -> Outcome {
+    pub fn settle(mut self, handler: String, budget: Budget, status_faults: bool, ms: i64, returned: i32?, stop: Stop?, ns: u64, start: Stamp? = none, stopped_entry: i64 = -1) -> Outcome {
         self.calls += 1
         self.busy_ns += ns
         let micros = ns / 1000
@@ -1411,17 +1424,17 @@ impl Guard {
         let backstop = backstop_ns(limit_ns)
         let held = wall > backstop
         let over = spent > limit_ns or held
-        let natural = match stop {
+        let natural = if stopped_entry > 0 { CLOCK_OVER } else { match stop {
             some(Stop.OutOfFuel(_)) => CLOCK_FUEL,
             none => if over { CLOCK_OVER } else { CLOCK_NONE },
             _ => CLOCK_NONE,
-        }
+        } }
         // A forced verdict stands, except that a call this clock stopped can't be made to finish.
         let verdict = match self.forced.take() {
             some(f) => if f.fault != CLOCK_NONE or natural != CLOCK_FUEL { f.fault } else { natural },
             none => natural,
         }
-        self.last_clock = Clocked { ms: ms, fault: verdict }
+        self.last_clock = Clocked { ms: ms, fault: verdict, fuel: stopped_entry }
         // A call over the tick budget spends it, one past the backstop with CPU time to spare too,
         // so the tick's later calls are skipped, not each a fault of the same time (CAL-1967).
         if budget == Budget.Tick and verdict == CLOCK_OVER and self.tick_spent_ns < limit_ns {
@@ -1435,7 +1448,7 @@ impl Guard {
         }
         let status = returned ?? 0
         var out = if verdict == CLOCK_OVER {
-            let message = if held and spent <= limit_ns { "{f64.nearest(wall) / 1000000.0:.6} ms on the wall clock / {backstop / 1000000} ms" } else { "{f64.nearest(spent) / 1000000.0:.6} ms / {limit} ms" }
+            let message = if stopped_entry > 0 { "ran past its {limit} ms budget" } else if held and spent <= limit_ns { "{f64.nearest(wall) / 1000000.0:.6} ms on the wall clock / {backstop / 1000000} ms" } else { "{f64.nearest(spent) / 1000000.0:.6} ms / {limit} ms" }
             let fault = self.fault(handler, FaultKind.OverBudget, message, micros, none)
             Outcome { status: some(status), fault: some(fault), micros: micros }
         } else if verdict == CLOCK_FUEL {
@@ -1512,7 +1525,7 @@ impl Guard {
         }
         var report: String? = none
         if kind != FaultKind.Failed {
-            report = write_report(self.reports.copy(), self.id.copy(), handler.copy(), kind, message.copy(), micros, count, trip, p)
+            report = write_report(self.reports.copy(), self.id.copy(), handler.copy(), kind, message.copy(), micros, count, trip, p, self.traces)
         }
         let fault = Fault { plugin: self.id.copy(), handler: handler.copy(), kind: kind, message: message, micros: micros, report: report, count: count, disabled: disabled, deferred: deferred }
         if deferred { self.deferred_notice = some(fault.copy()) }
@@ -1535,12 +1548,88 @@ pub fn set_table(entry: u64, table_addr: u64) -> u32 {
     }
 }
 
+pub struct ReportTrace {
+    path: String
+    panic: Panic
+}
+
+extern "C" fn calcite_deadline_clock_load(at: u64) -> u64
+extern "C" fn calcite_deadline_clock_store(at: u64, ns: u64)
+extern "C" fn calcite_deadline_watch_new() -> u64
+extern "C" fn calcite_deadline_watch_poll(watch: u64)
+extern "C" fn calcite_deadline_watch_free(watch: u64)
+extern "C" fn calcite_deadline_arm(watch: u64, began: u64, limit: u64, backstop: u64, clock: u64, nested: u64, wall: i32) -> u64
+extern "C" fn calcite_deadline_disarm(watch: u64, deadline: u64)
+
+struct DeadlineTicker {
+    watch: u64
+    done: Receiver<bool>
+}
+
+impl Task for DeadlineTicker {
+    fn run(own self) {
+        thread_name("Plugin deadlines")
+        var done = self.done
+        while unsafe { done.wait_for(1000000) } == none {
+            unsafe { calcite_deadline_watch_poll(self.watch) }
+        }
+    }
+}
+
+@handle
+pub struct DeadlineWatch {
+    pub addr: u64
+    done: Sender<bool>
+    ticker: Thread?
+}
+
+impl DeadlineWatch {
+    pub fn start() -> DeadlineWatch {
+        let addr = unsafe { calcite_deadline_watch_new() }
+        let done = Receiver<bool>()
+        let send = done.sender()
+        let ticker = unsafe { Thread.spawn(DeadlineTicker { watch: addr, done: done }) }
+        return DeadlineWatch { addr: addr, done: send, ticker: some(ticker) }
+    }
+
+    fn drop(mut self) {
+        self.done.send(true)
+        if let ticker = self.ticker.take() { ticker.join() }
+        unsafe { calcite_deadline_watch_free(self.addr) }
+    }
+}
+
+struct TraceWriter {
+    pending: Receiver<ReportTrace?>
+}
+
+impl Task for TraceWriter {
+    fn run(own self) {
+        thread_name("Plugin fault traces")
+        var pending = self.pending
+        while let next = pending.wait() {
+            let report = next else break
+            let text = report.panic.trace.copy()
+            if not text.is_empty() {
+                if let err(_) = append_text(report.path, "\n\nStacktrace:\n{text}") { continue }
+            }
+        }
+    }
+}
+
+pub fn start_report_traces() -> (Shared<Sender<ReportTrace?>>, Thread) {
+    let pending = Receiver<ReportTrace?>()
+    let send = Shared(pending.sender())
+    let thread = unsafe { Thread.spawn(TraceWriter { pending: pending }) }
+    return (send, thread)
+}
+
 /// Writes the report on a fault in plugin `id`'s `handler` to `<dir>/plugin-<time>-<id>.txt`,
 /// `-2` and on after it for more in a second, in vanilla's crash report's layout: where it was
 /// written, or none where it couldn't be.
-pub fn write_report(dir: String, id: String, handler: String, kind: FaultKind, message: String, micros: u64, count: usize, disabled: bool, p: Panic?) -> String? {
+pub fn write_report(dir: String, id: String, handler: String, kind: FaultKind, message: String, micros: u64, count: usize, disabled: bool, p: Panic?, traces: Shared<Sender<ReportTrace?>>?) -> String? {
     let exception = match p {
-        some(caught) => panic_exception(caught),
+        some(caught) => if traces == none { panic_exception(caught) } else { "calx.Panic: {caught.message}" },
         none => "calx.PluginBudget: {message}",
     }
     var c = CrashReport.new("Plugin {id} {kind.name()}", exception, u32.wrap(unsafe { workers() }))
@@ -1587,9 +1676,16 @@ pub fn write_report(dir: String, id: String, handler: String, kind: FaultKind, m
             return none
         }
         if let err(_) = file.close() { return none }
-        return match absolute(path) {
-            ok(full) => some(full),
-            err(_) => some(path),
+        let full = match absolute(path) {
+            ok(resolved) => resolved,
+            err(_) => path,
         }
+        if let caught = p {
+            if let sender = traces {
+                var queue = sender.value.share()
+                queue.send(some(ReportTrace { path: full.copy(), panic: caught.copy() }))
+            }
+        }
+        return some(full)
     }
 }

@@ -558,8 +558,8 @@ fn recorded_tight(v: Vanilla, run: String, fixtures: String, wasm: String?) -> S
     assert(not slows.is_empty(), "slow never stalled: {tight.logs}")
     for t in slows {
         assert(not tight.logs.contains("clocks: after {t}"), "after ran on tick {t}, after slow's stall")
-        // A WASM call the clock stopped doesn't finish.
-        assert(tight.logs.contains("clocks: slow {t}") == (wasm == none), "slow's stall on tick {t} on WASM {wasm != none}: {tight.logs}")
+        // A call the clock stopped must not resume after its host-work loop.
+        assert(not tight.logs.contains("clocks: slow {t}"), "slow's stall on tick {t} on WASM {wasm != none}: {tight.logs}")
     }
     let votes = stalls(tight, "keeper: vote")
     assert(not votes.is_empty(), "the keeper never stalled: {tight.logs}")
@@ -732,7 +732,6 @@ fn mob_call() -> MobCall {
 // the next tick runs clean. With a tape and without one, each `mob_ai` call's own record gets
 // its own verdict, not the slow task's, and the tape keeps each call's own.
 fn verdicts_never_carry_over(run: String, fixtures: String) {
-    let over = Clocked { ms: 5, fault: CLOCK_OVER }
     let skipped = Clocked { ms: 0, fault: CLOCK_NONE }
     let clean = Clocked { ms: 5, fault: CLOCK_NONE }
     for taped in [true, false] {
@@ -741,23 +740,32 @@ fn verdicts_never_carry_over(run: String, fixtures: String) {
         if taped { host.record_clocks() }
         let staller = host.find("staller")!
         host.new_tick()
-        stall(mut host, staller, name)
+        let first = stall(mut host, staller, name)
         let mob_skipped = mob_once(mut host, staller)
         assert(mob_skipped.ms == skipped.ms and mob_skipped.fault == skipped.fault, "{name}: a skipped mob AI call's own record: {mob_skipped.ms} ms, verdict {mob_skipped.fault}")
         let spent = host.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, [])
         assert(spent.status == none and spent.fault == none, "{name}: a task ran with the budget spent")
         host.new_tick()
-        stall(mut host, staller, name)
+        let second = stall(mut host, staller, name)
         host.new_tick()
         let mob_clean = mob_once(mut host, staller)
         assert(mob_clean.ms == clean.ms and mob_clean.fault == clean.fault, "{name}: a clean mob AI call's own record: {mob_clean.ms} ms, verdict {mob_clean.fault}")
         let tape = host.take_clocks()
         if taped {
-            let want: List<Decision> = [Decision.Call(over), Decision.Call(skipped), Decision.Call(skipped), Decision.Call(over), Decision.Call(clean)]
+            let want: List<Decision> = [Decision.Call(first), Decision.Call(skipped), Decision.Call(skipped), Decision.Call(second), Decision.Call(clean)]
             // After the mark of a recording that charges CPU time (CAL-1967).
             var marked: List<u8> = [CPU_MARK]
             marked.extend(encode(want))
             assert(tape == marked, "{name}: the tape doesn't keep each call's own verdict")
+            var back = scene_host(run.copy(), fixtures.copy(), String("stall"), "stall-stop-replay", none, 5000, 1000, 60, true)
+            assert(back.replay_clocks(encode([Decision.Call(first), Decision.Call(second)])))
+            let plugin = back.find("staller")!
+            for expected in [first, second] {
+                back.new_tick()
+                let played = stall(mut back, plugin, "stall-stop-replay")
+                assert(played.fuel == expected.fuel, "native replay did not stop at the recorded entry")
+            }
+            back.shutdown()
         } else {
             assert(tape.is_empty(), "{name}: a host with no tape kept verdicts")
         }
@@ -765,10 +773,13 @@ fn verdicts_never_carry_over(run: String, fixtures: String) {
 }
 
 // Has the staller run over its 5 ms, with host calls that take some 20 ms on little fuel.
-fn stall(host: mut PluginHost, staller: usize, name: str) {
+fn stall(host: mut PluginHost, staller: usize, name: str) -> Clocked {
     let slow = host.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, u64.wrap(rounds(false)), [])
     let f = slow.fault else panic("{name}: the slow task ran inside its 5 ms")
     assert(f.kind == FaultKind.OverBudget, "{name}: the slow task: {f.kind.name()} after {f.micros} us")
+    let clock = host.plugins[staller].guard.clock()
+    assert(clock.ms == 5 and clock.fault == CLOCK_OVER and clock.fuel > 0, "{name}: no native ABI stop point on the clock")
+    return clock
 }
 
 // The host's thread held up inside the staller's calls, as a loaded machine's waits to run, on a
