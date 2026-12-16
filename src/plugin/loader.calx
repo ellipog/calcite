@@ -32,6 +32,7 @@ import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CA
 import plugin.async_io.{Completion, IoTape}
 import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
+import plugin.abi_v1.{STATUS_PENDING}
 import plugin.service_host.{LiveInputs, ServiceHost, Snapshot}
 import plugin.services.{Delivery, Firing, Follows, Place, Scheduler, Target}
 import plugin.callbacks.{answer_ok}
@@ -63,7 +64,7 @@ import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.registries.{PluginRegistries, entry_handle}
 import plugin.reload.{MOST_NATIVE_RELOADS, copy_library, forget_copy, lock_run, prune_copies, run_name}
 import plugin.rpc_methods.{RpcMethod}
-import plugin.abi_v1.{FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
+import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE, PROVIDER_WORLDGEN_OP_SPAWN_POSITION}
 import plugin.abi_v1.{WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_SURFACE_AND_CARVERS}
 import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainResult}
@@ -90,7 +91,7 @@ import protocol.ids.{PROTOCOL_VERSION}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import server.crash.{push_plugin_context}
-import server.i18n.{Locale}
+import server.i18n.{Locale, dynamic_worlds_need_journal_support}
 import server.world_opens.{OpenRequest}
 import std.env.{os}
 import std.fs.{FileLock, kind as file_kind, list, read_text}
@@ -135,6 +136,7 @@ pub struct Settings {
     pub calx: String = "calx"
     /// The features this host provides, one bit each.
     pub features: u64 = 1
+    dynamic_worlds_blocked_by_journal: bool = false
     pub live_terrain: bool = false
     /// Whether the server records or replays an input log: terrain providers' calls then settle
     /// at ticks and managed waits, where the log keeps the result (CAL-1689).
@@ -155,6 +157,17 @@ pub struct Settings {
     /// What a hot restart's old server carried of the services, which they start from.
     pub carried: Carried? = none
     pub probation: bool = false
+}
+
+impl Settings {
+    pub fn configure_dynamic_worlds(mut self, rescue_journal: bool) {
+        self.dynamic_worlds_blocked_by_journal = rescue_journal
+        if rescue_journal {
+            self.features &= ~(1u64 << FEATURE_DYNAMIC_WORLDS)
+        } else {
+            self.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
+        }
+    }
 }
 
 /// Which export a `Runtime` calls.
@@ -2288,6 +2301,7 @@ fn compound_of(input: List<u8>) -> JavaHashMap<String, Tag> {
 @handle
 pub struct PluginHost {
     pub world_open_requests: List<OpenRequest> = []
+    pub world_unload_requests: List<u64> = []
     pub player_changes: List<(usize, PlayerChange)> = []
     /// The entities the calls spawned, in the order they spawned them, which the network adds
     /// after the call (CAL-1592).
@@ -2530,6 +2544,9 @@ impl PluginHost {
         if before_packs and not found.is_empty() {
             host.bindings = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
             host.bindings.before_packs = true
+        }
+        if host.settings.dynamic_worlds_blocked_by_journal {
+            host.bindings.dynamic_worlds_refusal = some(dynamic_worlds_need_journal_support(host.settings.locale))
         }
         unsafe {
             let p = Box([0u64]).into_ptr()
@@ -3493,7 +3510,7 @@ impl PluginHost {
             return some(claim)
         }
         let world = AbiHandle { raw: info.world }
-        if not world.is(HANDLE_WORLD) or world.generation() != 1 or usize(world.index()) >= self.dimensions.len() { return none }
+        if not world.is(HANDLE_WORLD) { return none }
         for (handle, key) in self.dimensions {
             if handle == info.world and not key.is_empty() {
                 return self.generation_policy.for_stage(info.stage, self.stage_claims).op_replacement(key, 0, self.worldgen_enabled())
@@ -3565,13 +3582,12 @@ impl PluginHost {
     fn stage_choices(mut self, stage: u32, world: usize, worlds: usize, type_id: i32, seed: i64, min_y: i32, height: i32) -> List<TerrainChoice> {
         if not self.has_explicit_stage(stage) or world >= worlds or world >= self.dimensions.len() or type_id < 0 or self.unload_prepared { return [] }
         let info = StageInfo {
-            world: AbiHandle.make(HANDLE_WORLD, u32.wrap(world), 1).raw,
+            world: self.dimensions[world].0,
             dimension: entry_handle(REGISTRY_DIMENSION_TYPE, u32.wrap(type_id)).raw,
             min_y: min_y, height: height, stage: stage,
         }
-        let handle = self.dimensions[world].0
         let key = self.dimensions[world].1.copy()
-        if handle != info.world or key.is_empty() { return [] }
+        if key.is_empty() { return [] }
         var choices = List<TerrainChoice>()
         let policy = self.generation_policy.for_stage(info.stage, self.stage_claims)
         for (i, claim) in policy.op_chain(key, 0, self.worldgen_enabled()) {
@@ -3583,7 +3599,7 @@ impl PluginHost {
     fn terrain_choices(mut self, world: usize, worlds: usize, type_id: i32, seed: i64, min_y: i32, height: i32) -> List<TerrainChoice> {
         if self.generation_policy.claims.is_empty() or world >= worlds or world >= self.dimensions.len() or type_id < 0 or self.unload_prepared { return [] }
         let info = StageInfo {
-            world: AbiHandle.make(HANDLE_WORLD, u32.wrap(world), 1).raw,
+            world: self.dimensions[world].0,
             dimension: entry_handle(REGISTRY_DIMENSION_TYPE, u32.wrap(type_id)).raw,
             min_y: min_y, height: height, stage: WORLDGEN_STAGE_TERRAIN,
         }
@@ -3817,6 +3833,19 @@ impl PluginHost {
             if gate(self.bindings.clocks, self.plugins[i].guard.client_over(self.client)) { self.waiting_clients.push(self.client) }
         }
         self.end_service_call(token, mut out)
+        if out.fault == none and out.status != none and out.code() >= 0 {
+            if not out.effects.world_unloads.is_empty() {
+                var statuses = if let active = self.bindings.world_unloads { active.value.copy() } else { Map<u64, i32>() }
+                for (handle, acknowledge) in out.effects.world_unloads {
+                    if acknowledge { _ = statuses.remove(handle) }
+                    else {
+                        statuses.insert(handle, STATUS_PENDING)
+                        self.world_unload_requests.push(handle)
+                    }
+                }
+                self.bindings.world_unloads = some(Shared(statuses))
+            }
+        }
         self.settle_service_faults()
         if out.effects.invalidate { self.permissions_changed() }
         if not out.effects.posts.is_empty() { self.posts.extend(out.effects.posts) }
@@ -4945,10 +4974,15 @@ impl PluginHost {
         if let s = mut self.services {
             s.value.set_world(world.copy())
             if self.dimensions != world.worlds {
-                self.dimensions = world.worlds.copy()
-                for (_, name) in world.worlds {
-                    problems.extend(s.value.joined_with_inputs(Owner.World(name.copy()), mut tape))
+                for (handle, name) in self.dimensions {
+                    if handle != 0 and not world.worlds.contains((handle, name.copy())) { s.value.left(Owner.World(name.copy())) }
                 }
+                for (handle, name) in world.worlds {
+                    if handle != 0 and not self.dimensions.contains((handle, name.copy())) {
+                        problems.extend(s.value.joined_with_inputs(Owner.World(name.copy()), mut tape))
+                    }
+                }
+                self.dimensions = world.worlds.copy()
             }
             for id in left {
                 s.value.left(Owner.Player(id))
