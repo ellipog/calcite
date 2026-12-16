@@ -47,7 +47,7 @@ Resultado: `str`. El identificador.
 
 ## world_create
 
-Crea o carga un mundo en tiempo de ejecución. Está disponible desde el siguiente tick.
+Crea o carga un mundo durante la ejecución. El identificador se devuelve en estado pendiente. Consulta su estado con `world_open_state`. El mundo se publica en la primera barrera de tick después de abrirse correctamente.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -148,3 +148,21 @@ int32_t calcite_v1_world_particles(uint64_t ctx, uint64_t world, uint64_t partic
 | `speed` | `f32` | La velocidad de las partículas. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## world_open_state
+
+Indica si el mundo solicitado está pendiente, publicado o si su apertura falló. No se puede buscar por nombre un mundo pendiente o cuya apertura falló.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 170 | 1.0 | global | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Identificador devuelto por `world_create`. |
+
+Resultado: [`enum:WorldOpenState`](types.md#worldopenstate). Resultado en la última barrera de tick.
