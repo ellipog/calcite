@@ -74,8 +74,8 @@ description: calcite_v1 中所有可替换的游戏系统及其操作。
 
 | 操作 | ID | 说明 | 输入 | 输出 |
 | --- | --- | --- | --- | --- |
-| `natural` | 0 | 选出区块在本刻自然生成的实体。 | 操作 ID，后跟包含 `chunk`、`category` 和 `caps` 的 NBT 复合标签。 | 待生成实体的 NBT 列表，每项含 `type`、`pos` 和 `nbt`。 |
-| `special` | 1 | 运行一种特殊生成逻辑。 | 操作 ID，后跟指定生成器的 NBT 复合标签，例如 `phantom` 或 `wandering_trader`。 | 待生成实体的 NBT 列表。 |
+| `natural` | 0 | 选出区块在本刻自然生成的实体。 | 操作 ID，后跟 NBT 复合标签：`world`（long）、`chunk`（X/Z 整型数组）、`category`（字符串）和 `caps`（整型 `count`、`limit` 及字节型 `regional`、`local_eligible`）。 | 字节 `0` 委托给原版，或包含最多 16 个复合标签的 NBT 列表，每项含 `type`（字符串）、`pos`（XYZ double 列表）和 `nbt`（复合标签）。空列表阻止此次生成。 |
+| `special` | 1 | 运行一种特殊生成逻辑。 | 操作 ID，后跟 NBT 复合标签：`world`（long）、`spawner`（带命名空间的字符串）和可选的 `origin`（XYZ double 列表）。 | 字节 `0` 委托给原版，或包含最多 16 个复合标签的 NBT 列表，每项含 `type`（字符串）、`pos`（XYZ double 列表）和 `nbt`（复合标签）。空列表阻止此次生成。 |
 
 ## combat
 

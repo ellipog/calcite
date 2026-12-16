@@ -401,6 +401,10 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 
 La [referencia de proveedores](../../../../../docs/plugins/api/providers.md) indica los bytes de entrada y salida de cada op.
 
-Se enrutan hoy: `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"permissions"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. De las ops de `"worldgen"` solo se llama a `stage`, y solo para la etapa `terrain`. De las ops de `"combat"` solo se llama a `damage`, `invulnerability` y `knockback`. De las ops de `"block_rules"` solo se llama a `neighbor_changed`.
+Se enrutan hoy: `"block_rules"`, `"combat"`, `"fluid_rules"`, `"mob_ai"`, `"permissions"`, `"spawning"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. De las ops de `"worldgen"` solo se llama a `stage`, y solo para la etapa `terrain`. De las ops de `"combat"` solo se llama a `damage`, `invulnerability` y `knockback`. De las ops de `"block_rules"` solo se llama a `neighbor_changed`.
+
+Reclama `spawning` sobre una categoría con espacio de nombres, como `minecraft:monster`, para `natural`, o sobre `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` o `minecraft:wandering_trader` para `special`. Solo se llama a las categorías aptas o cuando toca un intento especial. Los límites son de solo lectura. Ambas operaciones devuelven una lista NBT binaria (vacía para suprimir) o el byte `0` para usar el comportamiento original. Delegar devuelve el marcador sin generar entidades dentro de la llamada. Se excluyen los bloques generadores, los de desafío, las vagonetas, las incursiones y la generación de criaturas al crear chunks.
+
+Al reemplazar una patrulla, el primer saqueador aceptado la lidera y el servidor aplica a los saqueadores la configuración original de la patrulla. Por cada vendedor ambulante aceptado en un reemplazo de vendedor, el servidor fija su hogar, busca lugares para sus dos llamas atadas y restablece la probabilidad de aparición del vendedor.
 
 Referencia (en inglés): [proveedor](../../../../../docs/plugins/api/provider.md), [proveedores](../../../../../docs/plugins/api/providers.md).
