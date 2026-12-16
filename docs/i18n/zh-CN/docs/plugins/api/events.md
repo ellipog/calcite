@@ -725,3 +725,20 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `command` | `str` | 否 | 玩家输入的内容，不含开头的斜杠。 |
 | `suggestions` | `list:str` | 是 | 命令补全建议，每条都替换命令中的同一段。 |
+
+## virtual_interact
+
+玩家攻击或使用了已显示的假实体。只有拥有该实体的插件会收到此事件，并计入客户端预算。不会执行原版实体操作。`hand`、`hit` 和 `secondary` 字段由客户端提供。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 52 | 1.0 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `object` | [`handle:virtual_object`](README.md#handles) | 否 | 当前假实体的虚拟对象，而非其网络 ID。 |
+| `action` | [`enum:VirtualInteractAction`](types.md#virtualinteractaction) | 否 | 攻击或交互。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。攻击时省略。 可选。 |
+| `hit` | `vec3` | 否 | 命中点相对于实体的位置。攻击时省略。 可选。 |
+| `secondary` | `bool` | 否 | 玩家是否按住潜行键。攻击时省略。 可选。 |

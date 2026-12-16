@@ -337,6 +337,15 @@ Qué mano se usa en una interacción.
 | `main` | 0 | La mano principal. |
 | `off` | 1 | La mano secundaria. |
 
+### VirtualInteractAction
+
+Lo que el jugador intentó hacer con una entidad falsa.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `attack` | 0 | Un ataque. |
+| `interact` | 1 | Un uso con cualquiera de las manos. |
+
 ### Face
 
 Una cara de un bloque.

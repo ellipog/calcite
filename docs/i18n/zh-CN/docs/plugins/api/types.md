@@ -337,6 +337,15 @@ description: calcite_v1 的枚举及批量记录布局。
 | `main` | 0 | 主手。 |
 | `off` | 1 | 副手。 |
 
+### VirtualInteractAction
+
+玩家尝试对假实体执行的操作。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `attack` | 0 | 攻击。 |
+| `interact` | 1 | 使用任意一只手进行交互。 |
+
 ### Face
 
 方块的一个面。
