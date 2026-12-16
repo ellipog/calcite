@@ -63,7 +63,7 @@ import plugin.service_host.{Snapshot as PluginSnapshot}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_ITEM_CONSUMED, EVENT_PLAYER_CHAT, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_CONTAINER_OPEN, EVENT_ENTITY_DEATH, EVENT_ITEM_CONSUMED, EVENT_PLAYER_CHAT, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.abi_v1.{EVENT_INVENTORY_CLICK, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY}
 import plugin.abi_v1.{EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_RESPAWN}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
@@ -1038,6 +1038,12 @@ pub enum DryStop {
     OtherEntity
     /// A function that isn't `rollback_safe`.
     UnsafeFunction
+}
+
+enum OpenResult {
+    Accepted
+    LootRejected
+    PluginCancelled
 }
 
 // What a dry run runs (CAL-1685): a break, or a container's loot with its awards, in a block, by
@@ -31666,11 +31672,11 @@ impl Network {
     }
 
     // `Player.openMenu` of the container `o` opens (CAL-144): `menu_opening`, then `open_made`.
-    fn open_container(mut self, con: mut Connection, o: Opening) -> bool {
+    fn open_container(mut self, con: mut Connection, o: Opening, clicked: (i32, i32, i32)? = none) -> OpenResult {
         if self.menu_opening(mut con) {
-            return self.open_made(mut con, o)
+            return self.open_made(mut con, o, clicked)
         }
-        return true
+        return OpenResult.Accepted
     }
 
     // `Player.openMenu`'s start (CAL-144): the menu the player has open closed first,
@@ -31695,10 +31701,10 @@ impl Network {
     // (CAL-295); the menu made, whose `startOpen` counts them, unless they're a spectator, its
     // sounds sent at once; then `ClientboundOpenScreenPacket` with its type and title, and the
     // whole menu sent, `setSynchronizer`.
-    // Only a rejected loot fill cancels the interaction. A lock still consumes the click.
-    fn open_made(mut self, con: mut Connection, o: Opening) -> bool {
+    // A lock still consumes the click.
+    fn open_made(mut self, con: mut Connection, o: Opening, clicked: (i32, i32, i32)? = none) -> OpenResult {
         let d = con.player.dim
-        let shared = self.levels[d].shared_env() else return true
+        let shared = self.levels[d].shared_env() else return OpenResult.Accepted
         let Env { facts: f, .. } = shared.value
         // A spectator's refused a container block whose loot's yet to be made, its loot table still
         // there, `RandomizableContainerBlockEntity.canOpen`, nothing made of it:
@@ -31706,20 +31712,42 @@ impl Network {
         // A chest vehicle's refused before this, `open_boat_chest` (CAL-730).
         if con.player.mode == GameType.Spectator and self.loot_unmade(d, o) {
             self.send(mut con, ClientboundSystemChat { content: Component.translatable("container.spectatorCantOpen", []).colored("red"), overlay: true }, State.Play)
-            return true
+            return OpenResult.Accepted
         }
         if not o.locks.is_empty() and con.player.mode != GameType.Spectator and not self.unlocks(con, o.locks) {
             self.send(mut con, ClientboundSystemChat { content: Component.translatable(String("container.isLocked"), [o.title.copy()]), overlay: true }, State.Play)
             let (lx, ly, lz) = o.locked_at
             self.levels[d].play_sound_at(lx, ly, lz, String("block.chest.locked"), 1.0f32, 1.0f32)
             self.send_level_events_with(d, mut con)
-            return true
+            return OpenResult.Accepted
         }
         if not o.ender {
             for p in o.parts {
                 if not self.unpack_for(mut con, p.x, p.y, p.z) {
-                    return false
+                    return OpenResult.LootRejected
                 }
+            }
+        }
+        if self.plugins_listen(EVENT_CONTAINER_OPEN) {
+            let pos = if o.parts.is_empty() { o.at } else {
+                let p = o.parts[0]
+                some((p.x, p.y, p.z))
+            }
+            var inventory = if o.ender { con.player.ender.items.copy() } else if let vehicle = o.vehicle {
+                self.boat_items(d, vehicle)
+            } else {
+                items_of(self.levels[d], o)
+            }
+            while inventory.len() < o.slots() { inventory.push(none) }
+            if not self.allow_container_open(mut con, pos, inventory) { return OpenResult.PluginCancelled }
+            if not self.open_still_reachable(con, d, o, clicked ?? pos) { return OpenResult.PluginCancelled }
+            if let trader = o.trader {
+                var es = self.take_entities(d)
+                var mob = es.list.lend_mob(trader)!
+                let who = player_id(con)
+                mob.start_trading(con.player.entity_id, (who.most, who.least), hero_of(con.player.effects))
+                es.list.give_back_mob(mob)
+                self.put_entities(d, es)
             }
         }
         var opened = o.copy()
@@ -31778,7 +31806,42 @@ impl Network {
         // so the player's, added after, hears nothing then (CAL-1233).
         self.listening(mut con, not crafter)
         self.send_container(mut con)
-        return true
+        return OpenResult.Accepted
+    }
+
+    fn open_still_reachable(self, con: Connection, d: usize, o: Opening, pos: (i32, i32, i32)?) -> bool {
+        if con.player.awaiting or con.player.dim != d { return false }
+        let pose = con.player.entity_data.number(POSE_ID)
+        if let (x, y, z) = pos {
+            return in_reach(con.player.attributes, pose, con.player.scale, con.player.x, con.player.y, con.player.z, x, y, z)
+        }
+        let es = self.entities[d] else return false
+        let bounds = if let trader = o.trader {
+            let (trading, alive, b) = es.list.merchant(trader) else return false
+            if trading != none or not alive { return false }
+            b
+        } else if let vehicle = o.vehicle {
+            let b = es.list.bounds_of(vehicle) else return false
+            b
+        } else {
+            return true
+        }
+        return entity_in_reach(con.player.attributes, pose, con.player.scale, con.player.x, con.player.y, con.player.z, bounds, 3.0)
+    }
+
+    fn allow_container_open(mut self, con: mut Connection, pos: (i32, i32, i32)?, inventory: own List<Tag?>) -> bool {
+        let lent = self.lend_player(con)
+        if not lent { return true }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+        if let (x, y, z) = pos {
+            fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+        }
+        let outcome = self.slot_event_with_inventory(con.conn.slot(), EVENT_CONTAINER_OPEN, fields, true, some(inventory))
+        self.take_lent(mut con, lent)
+        if not outcome.cancelled { return true }
+        self.send_inventory(mut con)
+        return false
     }
 
     // Whether any of the blocks the opening `o` in the level `d` opens has a loot table it's yet to
@@ -31838,6 +31901,15 @@ impl Network {
         }
         let (saddle, body, _, _, _, _, _) = view else return
         let (columns, chested) = chest else return
+        let o = Opening { kind: HORSE_MENU, menu_type: String(), title: Component.empty(), parts: List<Part>(), mount: some(horse), mount_slots: chested.len(), mount_made: made }
+        var held: List<Tag?> = [saddle, body]
+        for s in chested {
+            held.push(s.copy())
+        }
+        if self.plugins_listen(EVENT_CONTAINER_OPEN) {
+            if not self.allow_container_open(mut con, none, held.copy()) { return }
+            if con.player.awaiting or con.player.dim != d or not self.mount_valid(con, horse, made) { return }
+        }
         if con.player.container != none {
             self.close_and_tell(mut con)
         }
@@ -31845,11 +31917,6 @@ impl Network {
         let id = con.player.container_counter
         // Its columns, a donkey's chest's 5, each of 3 slots after its saddle's and armour's.
         self.send(mut con, ClientboundMountScreenOpen { container_id: id, columns: columns, entity_id: horse }, State.Play)
-        let o = Opening { kind: HORSE_MENU, menu_type: String(), title: Component.empty(), parts: List<Part>(), mount: some(horse), mount_slots: chested.len(), mount_made: made }
-        var held: List<Tag?> = [saddle, body]
-        for s in chested {
-            held.push(s.copy())
-        }
         con.player.container = some(OpenContainer { id: id, opening: o, menu: Menu.of(38 + chested.len()), held: held })
         self.listen_container(mut con)
         self.send_container(mut con)
@@ -78591,7 +78658,7 @@ impl Network {
             // A menu opened or a portal used is `CONSUME`, which neither swings their arm nor
             // resets their attack strength (CAL-1353).
             if let o = found {
-                _ = self.open_container(mut con, o)
+                _ = self.open_container(mut con, o, some((x, y, z)))
                 self.quiet_use = true
                 return true
             }
@@ -78688,7 +78755,7 @@ impl Network {
             let took = self.block_used(mut con, d, f, p, state, x, y, z, who, mut handed) else return false
             block_took = took
         }
-        if not self.hand_over(mut con, hand, handed) {
+        if not self.hand_over(mut con, hand, handed, some((x, y, z))) {
             return false
         }
         // `ITEM_USED_ON_BLOCK` of the stack as it was, where a use with it consumed the click,
@@ -78860,7 +78927,7 @@ impl Network {
     // `drop(stack, false, PREDICTED)` drops it, once the rest's done, `drop_unfit`, held in a
     // mob's use till its level's entities are back (CAL-1226). A shut shulker box whose lid has
     // no room opens nothing and counts no stat, `ShulkerBoxBlock.canOpen` (CAL-489).
-    fn hand_over(mut self, con: mut Connection, hand: i32, handed: List<Handed>) -> bool {
+    fn hand_over(mut self, con: mut Connection, hand: i32, handed: List<Handed>, clicked: (i32, i32, i32)? = none) -> bool {
         if handed.is_empty() {
             return true
         }
@@ -78873,7 +78940,7 @@ impl Network {
                     if let room = o.room {
                         shut = not self.lid_has_room(con.player.dim, room)
                     }
-                    shut or self.open_container(mut con, o)
+                    shut or self.open_container(mut con, o, clicked) == OpenResult.Accepted
                 },
                 Handed.Honeycomb(x, y, z) => {
                     let tool = held_in(con, hand)
@@ -89919,9 +89986,11 @@ impl Network {
         }
         let title = self.shown_in_own_team(entity_display_name(kind, uuid, custom), (uuid.most, uuid.least))
         if hopper {
-            return self.open_made(mut con, Opening { kind: HOPPER_MENU, menu_type: String("minecraft:hopper"), title: title, parts: List<Part>(), vehicle: some(id) })
+            return self.open_made(mut con, Opening { kind: HOPPER_MENU, menu_type: String("minecraft:hopper"), title: title, parts: List<Part>(), vehicle: some(id) }) == OpenResult.Accepted
         }
-        _ = self.open_made(mut con, Opening { kind: CHEST_MENU, menu_type: String("minecraft:generic_9x3"), title: title, parts: List<Part>(), vehicle: some(id) })
+        if self.open_made(mut con, Opening { kind: CHEST_MENU, menu_type: String("minecraft:generic_9x3"), title: title, parts: List<Part>(), vehicle: some(id) }) == OpenResult.PluginCancelled {
+            return false
+        }
         // A spectator reaches `openMenu` only through `Player.interactOn`, which posts nothing and
         // angers no piglins (CAL-730). Anyone else's open is the vehicle's `interact`:
         // `CONTAINER_OPEN` where it is, made by them (CAL-275), then the piglins about them that
@@ -93726,10 +93795,12 @@ impl Network {
         // reputation with it, and their merchant menu's opened once it's back among its level's
         // entities, `openTradingScreen`, titled with its name, `getDisplayName`.
         var trade: (Opening, List<Tag>, i32, i32, bool)? = none
+        let defer_trade = done.trades and self.plugins_listen(EVENT_CONTAINER_OPEN)
         if done.trades {
-            mob.start_trading(con.player.entity_id, (who.most, who.least), hero_of(con.player.effects))
+            if not defer_trade { mob.start_trading(con.player.entity_id, (who.most, who.least), hero_of(con.player.effects)) }
             let o = Opening { kind: MERCHANT_MENU, menu_type: String("minecraft:merchant"), title: self.shown_in_own_team(mob_display_name(mob), mob.living.body.uuid), parts: List<Part>(), trader: some(mob.living.body.id) }
-            trade = some((o, mob.offers(), mob.villager_level(), mob.villager_xp, mob.villager_merchant()))
+            let offers = if defer_trade { List<Tag>() } else { mob.offers() }
+            trade = some((o, offers, mob.villager_level(), mob.villager_xp, mob.villager_merchant()))
         }
         // A wolf's armor put on, or mended by an eighth of its most durability, rounded down,
         // `setDamageValue`, `Wolf.mobInteract` (CAL-201); its scute taken even from a creative
@@ -94283,8 +94354,15 @@ impl Network {
             }
         }
         if let (o, offers, level, xp, villager) = trade {
-            _ = self.open_container(mut con, o)
-            self.send_offers(mut con, offers, level, xp, villager)
+            if self.open_container(mut con, o) != OpenResult.PluginCancelled {
+                if defer_trade {
+                    if let (priced, current_level, current_xp) = self.entities[d]!.list.merchant_offers(id) {
+                        self.send_offers(mut con, priced, current_level, current_xp, villager)
+                    }
+                } else {
+                    self.send_offers(mut con, offers, level, xp, villager)
+                }
+            }
         }
         // Its particles, before its sounds, as a brown mooshroom's fed a flower, `sendParticles`
         // with the speeds of one each way and `ALTERNATIVE_WITH_SPEED` (CAL-179).
