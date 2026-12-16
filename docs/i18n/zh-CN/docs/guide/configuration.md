@@ -161,6 +161,12 @@ heap-mb = 512
 
 [相机和边界](../plugins/virtual-objects.md#camera-and-border)按玩家设置。[声音和粒子](../plugins/worlds-and-blocks.md)可以发送给单个玩家或附近玩家。
 
+### 插件资源包 {#plugin-resource-packs}
+
+在 `calcite.properties` 中同时设置 `plugin-resource-pack-bind`（例如 `127.0.0.1:8660`）和 `plugin-resource-pack-url`（例如 `https://packs.example.org/`），即可提供插件资源。两项默认为空。监听地址是服务端本地地址，URL 必须可供玩家访问。使用反向代理时，请原样转发 URL 路径。
+
+Calcite 会合并已启用插件的包或源码目录中的 `assets/`。如果多个插件提供相同路径，最后加载的插件优先，冲突会记入日志。玩家加入时会收到生成的资源包，它与 `resource-pack` 分开。插件重载成功且内容变化时，只替换生成的资源包。`data/` 的改动仍需重启才能应用到插件；原版 `/reload` 不会重新生成此资源包。
+
 ### 插件目录 {#the-plugin-directory}
 
 `update --plugins` 会从插件目录获取签名的密钥列表和索引。`calcite.properties` 中的三个设置决定使用哪个目录：

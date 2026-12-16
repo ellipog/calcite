@@ -161,6 +161,12 @@ heap-mb = 512
 
 [カメラとボーダー](../plugins/virtual-objects.md#camera-and-border)はプレイヤーごとに設定できます。[サウンドとパーティクル](../plugins/worlds-and-blocks.md)は一人または近くのプレイヤーに送れます。
 
+### プラグインのリソースパック {#plugin-resource-packs}
+
+プラグインの素材を配信するには、`calcite.properties` に `plugin-resource-pack-bind`（例: `127.0.0.1:8660`）と `plugin-resource-pack-url`（例: `https://packs.example.org/`）の両方を設定します。既定ではどちらも空です。待ち受けアドレスはサーバー側のもので、URL はプレイヤーからアクセスできる必要があります。リバースプロキシを使う場合は、URL のパスを変更せずに転送してください。
+
+Calcite は有効なプラグインのバンドルまたはソースフォルダーにある `assets/` を統合します。同じパスを複数のプラグインが提供する場合、最後に読み込んだものが優先され、競合はログに記録されます。参加時に生成したパックを `resource-pack` とは別に配信します。プラグインのリロードに成功し、パックの内容が変わった場合は、生成したパックだけを置き換えます。`data/` の変更には引き続き再起動が必要です。バニラの `/reload` はこのパックを再生成しません。
+
 ### プラグインディレクトリ {#the-plugin-directory}
 
 `update --plugins` は、署名された鍵リストとインデックスをプラグインディレクトリから取得します。どのディレクトリを使うかは `calcite.properties` の 3 つの設定で決まります。
