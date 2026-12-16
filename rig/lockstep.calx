@@ -63,7 +63,7 @@ module rig.lockstep
 import rig.runner.servers.{players_json}
 import std.cli.{cli}
 import std.env.{variable}
-import std.fs.{absolute, copy_dir_all, exists, glob, is_file, make_dir_all, metadata, remove_dir_all, write_text}
+import std.fs.{absolute, copy_dir_all, exists, glob, is_file, make_dir_all, metadata, open_read, remove_dir_all, write_text}
 import std.path
 import std.process.{Child, Command, Stdio}
 import std.regex.{Regex}
@@ -875,9 +875,17 @@ fn read_to_end(server: Child, lines: mut List<String>) -> bool {
 /// Runs the server with the bots on it, seeing `view` chunks, and gives the input log it
 /// recorded, the bots' report and the last of the server's lines (CAL-1347). With `calx`, the
 /// server builds its source plugins with it.
-fn record(server: String, swarm: String, world: String, bots: i64, seconds: i64, view: i64, port: i64, ci_role: bool, calx: String?) -> (String, String, List<String>) {
+fn record(server: String, swarm: String, world: String, args: Args, view: i64, port: i64, ci_role: bool, calx: String?) -> (String, String, List<String>) {
+    let bots = args.bots
+    let seconds = args.seconds
     var lines: List<String> = []
     var srv_cmd = Command.new(server).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout)
+    if args.raw {
+        srv_cmd = with_packet_dump(srv_cmd, "recorded.packets", args.pool)
+    }
+    if args.actors {
+        srv_cmd = srv_cmd.args(["--live-region-actors"])
+    }
     if ci_role {
         srv_cmd = srv_cmd.env(String("CALCITE_CI_ROLE"), String("server"))
     }
@@ -904,11 +912,19 @@ fn record(server: String, swarm: String, world: String, bots: i64, seconds: i64,
             die("lockstep: starting the bots: {e}")
         }
     }
+    var spread = false
     loop {
         if let _ = b.try_wait() {
             break
         }
         if let line = p.read_line(100) {
+            if args.split and not spread and line.contains("bot1[/") and line.contains(JOINED) {
+                if let err(e) = p.write_text("tp bot1 1024 100 0\n") {
+                    p.kill()
+                    die("lockstep: placing the east population: {e}")
+                }
+                spread = true
+            }
             keep(mut lines, line)
         }
     }
@@ -936,6 +952,9 @@ fn record(server: String, swarm: String, world: String, bots: i64, seconds: i64,
     if not got.status.success() {
         die("lockstep: the bots failed with status {got.status.code ?? -1}:\n{got.text()}{got.error_text()}")
     }
+    if args.split and not spread {
+        die("lockstep: the east bot never joined")
+    }
     if not ended.status.success() {
         die("lockstep: the server ended with status {ended.status.code ?? -1}:\n{last(lines, 20)}")
     }
@@ -953,12 +972,49 @@ fn record(server: String, swarm: String, world: String, bots: i64, seconds: i64,
     return (logs[logs.len() - 1].copy(), report[report.len() - 1].copy(), lines)
 }
 
+fn with_packet_dump(cmd: own Command, name: str, pool: i64) -> Command {
+    return cmd.env(String("CALCITE_LOCKSTEP_PACKETS"), String(name)).env(String("CALCITE_LOCKSTEP_POOL"), "{pool}")
+}
+
+fn compare_packets(world: String, name: str) {
+    let from = open_read(path.join(world, "recorded.packets"))!
+    let to = open_read(path.join(world, name))!
+    let size = from.size()!
+    if size == 0 or to.size()! != size {
+        die("lockstep: raw packet stream {name} has {to.size()!} bytes, expected {size} nonempty bytes")
+    }
+    var at: u64 = 0
+    while at < size {
+        let n = usize.wrap((size - at).min(1048576))
+        let a = from.read_part(at, n)!
+        let b = to.read_part(at, n)!
+        if a.len() != n or b.len() != n or a != b {
+            for i in 0..a.len().min(b.len()) {
+                if a[i] != b[i] {
+                    die("lockstep: raw packet stream {name} differs at byte {at + u64(i)}")
+                }
+            }
+            die("lockstep: short packet stream read at byte {at}")
+        }
+        at += u64(n)
+    }
+    from.close()!
+    to.close()!
+    println("lockstep: identical raw packet stream {name} ({size} bytes)")
+}
+
 /// Plays the input log back, and gives whether it went as recorded, its last lines: 6, or 60
 /// where it failed, so a panic's message shows above its whole trace (CAL-297), and whether it
 /// disabled the terrain provider (CAL-1696). With `calx`, as the recording had.
-fn replay(server: String, world: String, log: String, ci_role: bool, calx: String?) -> (bool, List<String>, bool) {
+fn replay(server: String, world: String, log: String, ci_role: bool, calx: String?, packet_dump: str = "", pool: i64 = 1, actors: bool = false) -> (bool, List<String>, bool) {
     let name = path.file_name(log) ?? log.copy()
     var cmd = Command.new(server).args(["--replay", "recordings/{name}"]).dir(world)
+    if not packet_dump.is_empty() {
+        cmd = with_packet_dump(cmd, packet_dump, pool)
+    }
+    if actors {
+        cmd = cmd.args(["--live-region-actors"])
+    }
     if ci_role {
         cmd = cmd.env(String("CALCITE_CI_ROLE"), String("server"))
     }
@@ -1002,6 +1058,14 @@ struct Args {
     seconds: i64 = 20
     /// The chunk workers the recording runs with.
     workers: i64 = 8
+    /// Also compare full recorded and replayed packet bytes at one and many pool workers.
+    raw: bool = false
+    /// Pool workers for the raw recording and its second replay.
+    pool: i64 = 4
+    /// Teleport a bot away from spawn to exercise a split logical layout.
+    split: bool = false
+    /// Enable read-only live region actors in the recording and replays.
+    actors: bool = false
     /// How many sessions are recorded and replayed, each carrying on in the world the last left.
     sessions: i64 = 2
     /// A server already built, instead of building one.
@@ -1039,6 +1103,9 @@ fn fresh(world: String, args: Args) {
 
 pub fn main() {
     let args = Args.parse()
+    if (args.raw and args.pool < 2) or (args.split and (not args.raw or args.bots < 2)) {
+        die("lockstep: --raw needs --pool >= 2; --split needs --raw and at least two bots")
+    }
     if args.workers < 2 {
         die("lockstep: the recording needs at least 2 chunk workers, or there's nothing to compare")
     }
@@ -1177,7 +1244,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
     let port = free_port()
     settings(world.copy(), workers, view, port, loaded)
     var began = unsafe { Instant.now() }
-    let (log, bots, server_lines) = record(server.copy(), swarm, world.copy(), args.bots, args.seconds, view, port, ci_role, calx.copy())
+    let (log, bots, server_lines) = record(server.copy(), swarm, world.copy(), args, view, port, ci_role, calx.copy())
     let recorded = unsafe { Instant.now() }.secs_since(began)
     let (started, joined) = joined_of(bots)
     if joined < started {
@@ -1276,7 +1343,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         println("session {session}: the interceptions plugin turned {heard} heads")
     }
     began = unsafe { Instant.now() }
-    let (same, tail, replay_disabled) = replay(server, world, log.copy(), ci_role, calx.copy())
+    let (same, tail, replay_disabled) = replay(server.copy(), world.copy(), log.copy(), ci_role, calx.copy(), if args.raw { "replayed-one.packets" } else { "" }, actors: args.actors)
     let replayed = unsafe { Instant.now() }.secs_since(began)
     let size = match metadata(log.copy()) {
         ok(m) => f64.nearest(m.size) / 1048576.0,
@@ -1285,7 +1352,8 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
     let with = if terrain { String(" and the terrain provider") } else if hooks { String(" and the interceptions plugin") } else if virtual { String(" and the fake entity plugin") } else if layers.is_empty() { String() } else { " and the {kind} layers {layers.join(", ")}" }
     println("session {session}: recorded {path.file_name(log) ?? ""}, {size:.1} MiB, with {workers} chunk workers{with} and {args.bots} bots seeing {view} chunks in {recorded:.0} s")
     println("bots: {bots}")
-    println("replayed on one thread in {replayed:.0} s:")
+    let worker = if args.raw { "pool" } else { "chunk" }
+    println("replayed with one {worker} worker in {replayed:.0} s:")
     for line in tail {
         println("  {line}")
     }
@@ -1300,6 +1368,17 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
     }
     if not same {
         die("lockstep: session {session}'s replay went another way than the recording")
+    }
+    if args.raw {
+        check_topology(server_lines, args.pool, args.split, args.actors)
+        check_topology(tail, 1, args.split, args.actors)
+        let (matched, many, _) = replay(server, world.copy(), log.copy(), ci_role, calx, "replayed-many.packets", args.pool, args.actors)
+        if not matched {
+            die("lockstep: replay at pool={args.pool} diverged:\n{many.join("\n")}")
+        }
+        check_topology(many, args.pool, args.split, args.actors)
+        compare_packets(world.copy(), "replayed-one.packets")
+        compare_packets(world.copy(), "replayed-many.packets")
     }
     var pattern = match Regex.new(#"(\d+) ticks, (\d+) packets and lines compared, (\d+) different"#) {
         ok(r) => r,
@@ -1322,4 +1401,20 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
     if hooks and replay_disabled {
         die("lockstep: session {session}'s replay disabled the interceptions plugin")
     }
+}
+
+fn check_topology(lines: List<String>, pool: i64, split: bool, actors: bool) {
+    for line in lines {
+        if line.starts_with("lockstep topology: pool={pool}, peak-logical-owners=") {
+            if split and line.contains("peak-logical-owners=1,") {
+                die("lockstep: split fixture did not create two logical owners: {line}")
+            }
+            if (not actors and not line.ends_with("peak-world-actors=1")) or (actors and split and (line.ends_with("peak-world-actors=0") or line.ends_with("peak-world-actors=1"))) {
+                die("lockstep: unexpected world actor count: {line}")
+            }
+            println(line)
+            return
+        }
+    }
+    die("lockstep: missing topology report at pool={pool}")
 }

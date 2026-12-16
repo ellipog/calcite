@@ -32,6 +32,7 @@ import worldgen.pieces.{read_structures}
 import worldgen.scheduler.{Saved}
 import storage.region.{Compression, External, Stored}
 import storage.regions.{ChunkRead, StartsScan, encode_tag, region_of}
+import std.time.{Instant}
 import world.blocks.{default_offsets, first_states}
 import world.chunk.{AIR_STATE, BlockStates, Chunk}
 import world.collision.{Aabb}
@@ -2024,6 +2025,71 @@ fn light_steps() {
     println("ok light_steps")
 }
 
+fn light_chunk_wait() {
+    let c = context()
+    var service = LightService.new(c.min_section, c.sections, true, flat_chunk())
+    var asks = Deque<LightAsk>()
+    let ready = at(10, 8).pack()
+    let blocked = at(11, 8).pack()
+    let missing = at(12, 8).pack()
+    for x in 0..13 {
+        for z in 0..10 {
+            let k = at(x, z).pack()
+            if k != missing {
+                asks.push_last(LightAsk.Came { k: k, body: LightBody.Flat, sky: [], block: [], lighted: false })
+            }
+            if x > 0 and x < 12 and z > 0 and z < 9 {
+                asks.push_last(LightAsk.Full { k: k, full: true })
+            }
+        }
+    }
+    asks.push_last(LightAsk.ChunkWait([blocked, ready]))
+    let n = asks.len()
+    let first = service.step(mut asks, n) else panic("a step with urgent light did nothing")
+    check(first.lit.len() == LIGHT_STEP and first.lit[0] == ready, "an urgent ready chunk gets into the first full light batch")
+    check(not first.lit.contains(blocked), "urgency does not bypass the initialized neighborhood")
+    asks.push_last(LightAsk.ChunkWait([]))
+    asks.push_last(LightAsk.Came { k: missing, body: LightBody.Flat, sky: [], block: [], lighted: false })
+    let second = service.step(mut asks, 2) else panic("a step with the missing neighbor did nothing")
+    check(second.lit.contains(blocked) and second.lit[0] != blocked, "clearing the wait restores normal light selection")
+    check(service.step(mut asks, 0) == none, "there is no extra light work after both batches")
+    println("ok light_chunk_wait")
+}
+
+fn light_forward_chunks() {
+    let c = context()
+    var service = LightService.new(c.min_section, c.sections, true, flat_chunk())
+    var asks = Deque<LightAsk>()
+    let urgent = at(9, 8).pack()
+    let forward = at(10, 8).pack()
+    let blocked = at(11, 8).pack()
+    let missing = at(12, 8).pack()
+    for x in 0..13 {
+        for z in 0..10 {
+            let k = at(x, z).pack()
+            if k != missing {
+                asks.push_last(LightAsk.Came { k: k, body: LightBody.Flat, sky: [], block: [], lighted: false })
+            }
+            if x > 0 and x < 12 and z > 0 and z < 9 {
+                asks.push_last(LightAsk.Full { k: k, full: true })
+            }
+        }
+    }
+    asks.push_last(LightAsk.ForwardChunks([forward, blocked, at(30, 30).pack()]))
+    asks.push_last(LightAsk.ChunkWait([urgent]))
+    let n = asks.len()
+    let first = service.step(mut asks, n) else panic("a step with forward light did nothing")
+    check(first.lit.len() == LIGHT_STEP and first.lit[0] == urgent and first.lit[1] == forward, "the urgent chunk is lit before the predicted one, and the predicted one before ordinary chunks")
+    check(not first.lit.contains(blocked), "forward priority cannot light a chunk without its neighborhood")
+    asks.push_last(LightAsk.ChunkWait([]))
+    asks.push_last(LightAsk.ForwardChunks([]))
+    asks.push_last(LightAsk.Came { k: missing, body: LightBody.Flat, sky: [], block: [], lighted: false })
+    let second = service.step(mut asks, 3) else panic("a step with the missing neighbor did nothing")
+    check(second.lit.contains(blocked) and second.lit[0] != blocked, "clearing prediction restores normal light selection")
+    check(service.step(mut asks, 0) == none, "unused predictions do not create light work")
+    println("ok light_forward_chunks")
+}
+
 // A chunk saved lit is saved with its light on again once it's initialized, though its holder
 // never came to be full, as its light can change as those beside it are lit; one saved unlit
 // isn't, until it's lit (CAL-71), though it's saved with what light the engine has (CAL-855).
@@ -3349,7 +3415,33 @@ fn load_proto_keeps_real_starts() {
     println("ok load_proto_keeps_real_starts")
 }
 
+fn budgeted_unloads() {
+    var level = Level.new(4, 4)
+    for x in 0..3 {
+        check(level.dm.update_forced(at(x * 100, 0), true), "force chunk")
+    }
+    level.pump()
+    for x in 0..3 {
+        check(level.dm.update_forced(at(x * 100, 0), false), "release forced chunk")
+    }
+    level.pump()
+    check(level.dm.dropping_chunks().len() > 2000, "enough holders to require unloads past the deadline")
+    let expired = some((unsafe { Instant.now() }, 0u64))
+    level.no_save = true
+    level.tick_unload(expired)
+    check(level.dm.unloads_queued() == 0, "save-off must not move holders to the unload queue")
+    level.no_save = false
+    level.tick_unload(expired)
+    check(level.dm.dropping_chunks().is_empty(), "all dropped holders are queued even past the deadline")
+    check_int(i64.wrap(level.dm.unloads_queued()), 2000, "only the vanilla backlog may remain past the deadline")
+    level.tick_unload(expired)
+    check_int(i64.wrap(level.dm.unloads_queued()), 2000, "expired budget holds the remaining unloads")
+    level.save_all_flush()
+    check(level.dm.unloads_queued() == 0 and level.dm.unloading_chunks().is_empty(), "flush drains the deferred unloads")
+}
+
 pub fn main() {
+    budgeted_unloads()
     block_changes()
     watched_changes()
     light_changes()
@@ -3371,6 +3463,8 @@ pub fn main() {
     let_go()
     steps()
     light_steps()
+    light_chunk_wait()
+    light_forward_chunks()
     saved_light_kept()
     save_between_light_edits()
     light_lost_engine()

@@ -103,7 +103,11 @@ A descoberta de releases lê `https://calcitemc.com/api/releases.json` para evit
 
 ## Plugins {#plugins}
 
+Plugins podem exibir elementos virtuais para jogadores selecionados sem alterar o placar do mundo.
+
 O padrão `plugin-reload-registry-policy=refuse` exige `/restart` quando recarregar um plugin alteraria registros sincronizados. A reconfiguração com jogadores conectados ainda não está disponível. Se você definir `reconfigure`, o servidor não inicia.
+
+Ao [recarregar em execução](../plugins/reloading.md#services) um plugin que exporta serviços, o servidor também verifica se a nova versão pode manter os handles usados pelos plugins que o chamam.
 
 Os plugins ficam em `plugins/`, ao lado de `server.properties`:
 
@@ -154,6 +158,12 @@ Abrir uma biblioteca nativa pré-compilada pode executar código antes que o Cal
 Durante o desenvolvimento, adicione a `trusted-source-plugins` apenas os IDs dos plugins em cujo código-fonte você confia, separados por vírgulas. Isso permite compilar com `--safe-only` sem conceder permissões extras nem autorizar bibliotecas pré-compiladas. Não há isolamento do sistema: até um módulo auxiliar pode gravar arquivos ou parar o servidor. Se o código usar `unsafe`, `extern`, C (`[c]`) ou dependências extras, use `trusted-plugins` em vez disso.
 
 Nem `--dev` nem `compile-source-plugins` alteram a lista de confiança. O Calcite verifica a lista para pastas, código-fonte em pacotes e compilações em cache, e confere as bibliotecas em cache com o registro de compilação. Mantenha `plugins/` e `cache/plugins/` sob controle do servidor. Se um plugin derrubar o servidor, ele fica em quarentena até você executar `quarantine release <id>`.
+
+### Pacotes de recursos de plugins {#plugin-resource-packs}
+
+Para servir os recursos dos plugins, configure `plugin-resource-pack-bind` (por exemplo, `127.0.0.1:8660`) e `plugin-resource-pack-url` (por exemplo, `https://packs.example.org/`) em `calcite.properties`. Ambos ficam vazios por padrão. O endereço de escuta é local ao servidor; a URL deve estar acessível aos jogadores. Se usar um proxy reverso, encaminhe o caminho da URL sem alterá-lo.
+
+O Calcite combina `assets/` dos pacotes ou das pastas de código-fonte dos plugins ativos. Se dois plugins fornecerem o mesmo caminho, prevalece o último a ser carregado e o Calcite registra o conflito. Os jogadores recebem o pacote gerado ao entrar, separadamente de `resource-pack`. Um recarregamento de plugins bem-sucedido substitui apenas o pacote gerado se o conteúdo mudar. Alterações em `data/` ainda exigem reinício para recarregar plugins; o comando original `/reload` não gera o pacote novamente.
 
 ### O diretório de plugins {#the-plugin-directory}
 

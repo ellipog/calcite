@@ -191,7 +191,7 @@ Wraps or replaces selected stages or operations for a dimension. Use the same ma
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 164 | 1.0 | global, load phase only | `providers` | `worldgen` | version-resilient |
+| 166 | 1.0 | global, load phase only | `providers` | `worldgen` | version-resilient |
 
 ```c
 int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint32_t stages, uint64_t* out);
