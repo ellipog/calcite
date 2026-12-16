@@ -187,7 +187,7 @@ Returns 0 on success.
 
 ## worldgen_claim
 
-Wraps or replaces selected stages or operations for a dimension. Use the same mask for a whole generator across dimensions, with an empty target or `*`. A legacy worldgen claim only covers terrain.
+Wraps or replaces selected chunk stages for a dimension. Spawn position and structure lookup are replace-only; a wrap mask containing either operation returns `bad_argument`. Use the same mask for a whole generator across dimensions, with an empty target or `*`. A legacy worldgen claim only covers terrain.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

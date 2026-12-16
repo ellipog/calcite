@@ -1742,9 +1742,10 @@ CALCITE_V1_IMPORT("player_heal") int32_t calcite_v1_player_heal(uint64_t ctx, ui
  * block_set. (ID 165)
  */
 CALCITE_V1_IMPORT("container_set_loot_table") int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
-/* Wraps or replaces selected stages or operations for a dimension. Use the same mask for a whole
- * generator across dimensions, with an empty target or `*`. A legacy worldgen claim only covers
- * terrain. (ID 166)
+/* Wraps or replaces selected chunk stages for a dimension. Spawn position and structure lookup are
+ * replace-only; a wrap mask containing either operation returns `bad_argument`. Use the same mask
+ * for a whole generator across dimensions, with an empty target or `*`. A legacy worldgen claim
+ * only covers terrain. (ID 166)
  */
 CALCITE_V1_IMPORT("worldgen_claim") int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint32_t stages, uint64_t* out);
 
