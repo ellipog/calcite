@@ -49,6 +49,8 @@ Un plugin que no es de confianza solo recibe la capacidad `dynamic_worlds` si el
 
 `storage_claim(target, format)` registra al cargar una oferta de almacenamiento con nombre y una versión de formato distinta de cero. `anvil` y `memory` son nombres reservados. La selección negociada de proveedores sigue desactivada; registrar una oferta no abre el almacenamiento.
 
+En un callback de un proveedor fijado, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove` y `storage_file_sync` usan el identificador opaco de la solicitud de apertura. Solo funcionan en el worker de almacenamiento con el identificador activo de la instancia. Los nombres son relativos al directorio del almacén y siguen las reglas del entorno aislado de archivos del plugin.
+
 ## Bloques {#blocks}
 
 Las escrituras reciben flags [`BlockUpdate`](../../../../../docs/plugins/api/types.md#blockupdate), como `setBlock` de vanilla. El valor habitual es `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS`. Las escrituras requieren `world_write`.

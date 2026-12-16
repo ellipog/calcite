@@ -49,6 +49,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 `storage_claim(target, format)` はロード時に名前付きのストレージ候補を登録します。形式のバージョンは 0 以外で、`anvil` と `memory` は予約名です。ストレージプロバイダーの選択はまだ無効で、登録してもストレージは開きません。
 
+固定されたプロバイダーのコールバックでは、`storage_file_read`、`storage_file_replace`、`storage_file_rename`、`storage_file_remove`、`storage_file_sync` がオープン要求で渡された不透明なハンドルを使います。有効なインスタンスのハンドルを持つストレージワーカーでのみ呼び出せます。名前はストアのディレクトリからの相対名で、プラグインのファイルサンドボックスの規則に従います。
+
 ## ブロック {#blocks}
 
 書き込みは、バニラの `setBlock` と同じく [`BlockUpdate`](../../../../../docs/plugins/api/types.md#blockupdate) フラグを受け取ります。通常の値は `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS` です。書き込みには `world_write` が必要です。
