@@ -33,6 +33,11 @@ Compile [`modded_showcase.calx`](modded_showcase/modded_showcase.calx) em `modde
 
 Use um servidor de testes: clientes que não anunciam `modded_showcase:version` em `minecraft:register` antes de responder a Select Known Packs não podem entrar. O servidor sincroniza o tipo de dano `modded_showcase:resonance` e envia um desafio de versão de um byte (`1`) por `modded_showcase:version`. O cliente verifica a entrada no registro e responde pelo mesmo canal com um byte que indica a versão que suporta. Só a versão `1` conclui a configuração. O teste TCP simula esse cliente; não há um mod de cliente para Fabric ou NeoForge incluído.
 
+## Demonstrações de geração de mundo e IA e combate de criaturas {#world-generation-and-mob-aicombat-showcases}
+
+- [Geração de mundo](../../../../../plugins/samples/worldgen_showcase/README.md): Substitui o terreno do mundo normal por cristas de granito com veios de diorito definidos pela semente.
+- [IA e combate de criaturas](../../../../../plugins/samples/mob_ai_showcase/README.md): Faz zumbis caçarem porcos e receberem metade do dano.
+
 ## Como um plugin é organizado {#how-a-plugin-is-laid-out}
 
 Um plugin é um único módulo com uma declaração `@plugin(...)`. O código fica em três tipos de lugar:

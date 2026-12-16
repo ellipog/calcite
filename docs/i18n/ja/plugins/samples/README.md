@@ -33,6 +33,11 @@ description: ホーム、チャットフィルター、テレポートリクエ�
 
 テスト用サーバーで使ってください。Select Known Packs に応答する前に `minecraft:register` で `modded_showcase:version` を通知しないクライアントは参加できません。サーバーはダメージタイプ `modded_showcase:resonance` を同期し、`modded_showcase:version` で 1 バイトのバージョン照会（`1`）を送ります。クライアントはレジストリの項目を確認し、対応バージョンを 1 バイトで同じチャンネルに返信します。バージョン `1` の場合のみ設定が完了します。TCP テストはこのクライアントを模擬します。Fabric や NeoForge 用のクライアント MOD は同梱していません。
 
+## ワールド生成と Mob AI・戦闘の実例 {#world-generation-and-mob-aicombat-showcases}
+
+- [ワールド生成](../../../../../plugins/samples/worldgen_showcase/README.md)：オーバーワールドの地形を、花崗岩の尾根とシードで決まる閃緑岩の筋に置き換えます。
+- [Mob AI・戦闘](../../../../../plugins/samples/mob_ai_showcase/README.md)：ゾンビがブタを狩るようにし、ゾンビが受けるダメージを半分にします。
+
 ## プラグインの構造 {#how-a-plugin-is-laid-out}
 
 プラグインは `@plugin(...)` 宣言を持つ 1 つのモジュールです。コードは次の 3 種類の場所に配置されます。
