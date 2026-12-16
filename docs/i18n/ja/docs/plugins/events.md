@@ -277,4 +277,4 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 `"tick_start"` と `"tick_end"` は、各リージョンとグローバルインスタンスに対して定義されています。それ以外はグローバルインスタンスで実行されます。
 
-現在発火するもの：`"block_break"`、`"configuration_start"`、`"entity_death"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"player_change_world"`、`"player_chat"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_transfer"`、`"pre_auth"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`。サーバーはほかのイベントをまだ発火せず、`"tick_start"` もグローバルインスタンスでしか発火しません。
+現在発火するもの：`"block_break"`、`"configuration_start"`、`"entity_death"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"player_change_world"`、`"player_chat"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_join"`、`"player_login"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_respawn"`、`"player_transfer"`、`"pre_auth"`、`"status_ping"`、`"tab_complete"`、`"tick_start"`、`"virtual_interact"`。サーバーはほかのイベントをまだ発火せず、`"tick_start"` もグローバルインスタンスでしか発火しません。

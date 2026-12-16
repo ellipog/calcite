@@ -9,7 +9,7 @@ import { useState, type FormEvent } from 'react';
 import { fill, type StoreDict } from '@/lib/i18n/store-en';
 import { STUDIO, studioPath } from '@/lib/store/config';
 import { CATEGORIES, SUMMARY_MAX, TAGS_MAX } from '@/lib/store/listing';
-import { DESCRIPTION_FILE, directoryToml, draftProblems, emptyDraft, listOf, NAME_MAX, type Draft, type DraftField, type DraftProblem } from '@/lib/store/studio';
+import { DESCRIPTION_FILE, directoryToml, draftProblems, emptyDraft, linesOf, listOf, NAME_MAX, type Draft, type DraftField, type DraftProblem } from '@/lib/store/studio';
 import { Problems, Requirement } from '../admin/shell';
 import { useStore } from '../context';
 import { Icon } from '../icons';
@@ -66,13 +66,14 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 	const [draft, setDraft] = useState<Draft>(initial ?? emptyDraft());
 	const [tags, setTags] = useState((initial?.tags ?? []).join(', '));
 	const [authors, setAuthors] = useState((initial?.authors ?? []).join(', '));
+	const [commands, setCommands] = useState((initial?.commands ?? []).join('\n'));
 	const [wrong, setWrong] = useState<Set<DraftField>>(new Set());
 	const set = <K extends keyof Draft>(key: K, value: Draft[K]) => setDraft((x) => ({ ...x, [key]: value }));
 	const invalid = (field: DraftField) => (wrong.has(field) ? true : undefined);
 
 	async function submit(e: FormEvent) {
 		e.preventDefault();
-		const next = { ...draft, tags: listOf(tags).map((t) => t.toLowerCase()), authors: listOf(authors) };
+		const next = { ...draft, tags: listOf(tags).map((t) => t.toLowerCase()), authors: listOf(authors), commands: linesOf(commands) };
 		const taken = fixedId ? [] : projects.map((p) => p.id);
 		const problems = draftProblems(next, CATEGORIES.map((c) => c.id), taken);
 		setWrong(new Set(problems.map((p) => p.field)));
@@ -171,6 +172,11 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 						</div>
 					</>
 				)}
+				<label>
+					{f.commands} <Requirement required={false} />
+					<textarea name="commands" rows={3} value={commands} aria-invalid={invalid('commands')} placeholder={'/home set <name>\n/home <name>'} onChange={(e) => setCommands(e.target.value)} />
+				</label>
+				{text('trailer', false, { type: 'url', placeholder: 'https://' })}
 				<label>
 					{s.description} <Requirement required={false} />
 					<textarea name="description" className="long" value={draft.description} onChange={(e) => set('description', e.target.value)} />
