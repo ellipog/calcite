@@ -110,6 +110,8 @@ Para el handshake, Calcite divide después el nombre de host en los bytes NUL, d
 
 Las intercepciones de lo que envía un cliente usan el presupuesto para clientes del plugin, como toda llamada net para un cliente. Su tiempo cuenta para lo que puede tardar su cliente en el tick, así que una intercepción lenta hace que los paquetes posteriores de ese cliente esperen a un tick posterior, todavía en el orden en que los envió, y no afecta a los paquetes de los demás clientes.
 
+Si un plugin intercepta handshakes, Calcite ejecuta la cadena de intercepciones para un máximo de 16 handshakes por tick de red entre todos los clientes. Al alcanzar el límite, los handshakes restantes y los paquetes que los siguen esperan. En ticks posteriores, los handshakes pendientes se procesan en el orden de aceptación de sus conexiones. Sin intercepciones de handshakes, este límite no se aplica.
+
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
 | `packet_intercept(state, direction, packet, priority)` | Se suscribe a un tipo de paquete, al cargar. Devuelve la suscripción. | `unsupported` en el login. `bad_argument` para un estado o una dirección que no existe, un ID más allá de los paquetes del estado en esa dirección, o una prioridad más allá de `PRIORITY_OBSERVE`. `denied` para los paquetes de arriba, y para los paquetes que envía el servidor que [siguen siendo de Calcite](#what-an-interception-may-change). `wrong_phase` después de la carga. |

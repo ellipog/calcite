@@ -494,6 +494,7 @@ pub const MAX_LOGIN_TICKS: i32 = 600
 /// levels are prepared, a sprint's, catching up) add at most one more count in a tick's time,
 /// a tick run a little late or early on its schedule still starts one, and a replay, handed the
 /// same times, starts them at the same ticks.
+/// Handshake interceptions have their own count (CAL-1988).
 pub const NET_EVENTS_PER_TICK: u32 = 16
 
 /// How often a player is sent a keep-alive, in milliseconds, as vanilla's
@@ -724,6 +725,7 @@ struct Connection {
     // Whether anything has arrived yet, since only the first read can be an old ping.
     started: bool
     status_requested: bool
+    pending_handshake: ClientIntention? = none
     // The protocol version a status connection's handshake gave, for `status_ping` (D2315).
     status_protocol: i32 = 0
     // When the connection last sent something, in the caller's nanoseconds.
@@ -5034,6 +5036,8 @@ pub struct Network {
     // whether a login waits for its turn at `pre_auth` (D2315).
     net_pings: u32 = 0
     net_logins: u32 = 0
+    net_handshakes: u32 = 0
+    handshakes_waiting: bool = false
     net_count_until: u64 = 0
     logins_waiting: bool = false
     // The addresses a login waits from, each `origin_key`'s, at most one login each (D2315).
@@ -11986,6 +11990,7 @@ impl Network {
         if now >= self.net_count_until {
             self.net_pings = 0
             self.net_logins = 0
+            self.net_handshakes = 0
             self.net_admits = 0
             self.net_count_until = now + self.tick_nanos() / 2
         }
@@ -12177,7 +12182,7 @@ impl Network {
             return false
         }
         if c.phase == Phase.Handshake {
-            return true
+            return c.pending_handshake == none
         }
         if c.phase == Phase.Login {
             return c.login == LoginState.Hello or c.login == LoginState.Key or c.login == LoginState.Forwarding or c.login == LoginState.ApplyingEncryption or c.login == LoginState.Cookie or c.login == LoginState.ProtocolSwitching
@@ -12275,6 +12280,7 @@ impl Network {
         // The frame callbacks read is made afresh in each tick (CAL-2160).
         self.tick_callbacks = none
         self.link.tick(now)
+        if self.handshakes_waiting { self.resume_handshakes(now) }
         self.settle_plugin_terrain()
         self.services.tick(now, mut self.logs, mut self.link)
         self.authenticate()
@@ -21678,7 +21684,7 @@ impl Network {
     // it only at debug level, so it's dropped there. Later the client is told.
     fn decode(mut self, con: mut Connection, now: u64) -> bool {
         loop {
-            if con.held or self.deferred(con) {
+            if con.held or con.pending_handshake != none or self.deferred(con) {
                 return true
             }
             let body = match con.codec.next() {
@@ -21712,22 +21718,12 @@ impl Network {
                 }
                 let HandshakeIn.Intention(intention) = decoded.got else return false
                 con.received += 1
-                // Plugins see and may change the handshake before it's read (CAL-1565).
-                if self.net_hooks.active() {
-                    // Installation precedes usercache.json and the first clock reading.
-                    // Until gameplay starts, expire profiles at each handshake's time.
-                    if not self.net_tick_started {
-                        if let d = mut self.driver.value {
-                            d.host.bindings.net_profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
-                        }
-                    }
-                    con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
-                    self.plugins_client(plugin_client(con, 0))
-                    let changed = self.net_hooks.handshake_with(mut self.driver.value, mut con.hooks, intention)
-                    self.plugins_client(0)
-                    return self.intention(mut con, changed, now)
+                if self.net_hooks.has_handshake() and self.net_handshakes >= NET_EVENTS_PER_TICK {
+                    con.pending_handshake = some(intention.copy())
+                    self.handshakes_waiting = true
+                    return true
                 }
-                return self.intention(mut con, intention, now)
+                return self.handshake(mut con, intention, now)
             },
             Phase.Status => {
                 if self.net_hooks.intercepted(PROTOCOL_STATE_STATUS, first) and not self.intercept(mut con, PROTOCOL_STATE_STATUS, mut r) {
@@ -21933,6 +21929,47 @@ impl Network {
         let details = ConnectionDetails.from_intent(raw, 0)
         let id = details.connection_id() else return false
         return allowed.contains(id)
+    }
+
+    fn resume_handshakes(mut self, now: u64) {
+        if self.net_hooks.has_handshake() and self.net_handshakes >= NET_EVENTS_PER_TICK {
+            return
+        }
+        self.handshakes_waiting = false
+        for slot in self.by_accepting() {
+            let waiting = if let c = self.connections[slot] { c.pending_handshake != none and not c.closing and not c.gone } else { false }
+            if not waiting { continue }
+            if self.net_hooks.has_handshake() and self.net_handshakes >= NET_EVENTS_PER_TICK {
+                self.handshakes_waiting = true
+                break
+            }
+            var con = self.connections[slot].take()!
+            let p = con.pending_handshake.take()!
+            if not self.handshake(mut con, p, now) or not self.decode(mut con, now) {
+                self.close(mut con)
+            }
+            self.connections[slot] = some(con)
+            self.expire_network_changes()
+            self.run_queued()
+        }
+    }
+
+    // Plugins see and may change the handshake before it's read (CAL-1565).
+    fn handshake(mut self, con: mut Connection, p: ClientIntention, now: u64) -> bool {
+        if not self.net_hooks.active() { return self.intention(mut con, p, now) }
+        if self.net_hooks.has_handshake() { self.net_handshakes += 1 }
+        // Installation precedes usercache.json and the first clock reading.
+        // Until gameplay starts, expire profiles at each handshake's time.
+        if not self.net_tick_started {
+            if let d = mut self.driver.value {
+                d.host.bindings.net_profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
+            }
+        }
+        con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+        self.plugins_client(plugin_client(con, 0))
+        let changed = self.net_hooks.handshake_with(mut self.driver.value, mut con.hooks, p)
+        self.plugins_client(0)
+        return self.intention(mut con, changed, now)
     }
 
     // The handshake, as `ServerHandshakePacketListenerImpl.handleIntention`.
