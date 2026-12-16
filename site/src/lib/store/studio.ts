@@ -226,6 +226,25 @@ export const MINECRAFT = { version: '26.4', protocol: 778 } as const;
 /** A comma-separated list as its distinct, trimmed items. */
 export const listOf = (text: string) => [...new Set(text.split(',').map((t) => t.trim()).filter(Boolean))];
 
+/** A form's edits since it was saved: each step's value, the last one shown, and the field it changed. */
+export interface Edits<T> {
+	saved: T;
+	steps: { value: T; field: string | null }[];
+}
+export const EDITS_MAX = 100;
+export const editsOf = <T>(saved: T): Edits<T> => ({ saved, steps: [{ value: saved, field: null }] });
+export const currentOf = <T>(e: Edits<T>): T => e.steps[e.steps.length - 1].value;
+export const canUndo = <T>(e: Edits<T>) => e.steps.length > 1;
+export const isDirty = <T>(e: Edits<T>) => JSON.stringify(currentOf(e)) !== JSON.stringify(e.saved);
+/** `e` with `value`: typing on in the field the last step changed stays that one step. */
+export function withEdit<T>(e: Edits<T>, field: string, value: T): Edits<T> {
+	const same = canUndo(e) && e.steps[e.steps.length - 1].field === field;
+	return { ...e, steps: [...(same ? e.steps.slice(0, -1) : e.steps), { value, field }].slice(-EDITS_MAX) };
+}
+export const undoEdit = <T>(e: Edits<T>): Edits<T> => (canUndo(e) ? { ...e, steps: e.steps.slice(0, -1) } : e);
+/** Back to the saved value, as one more step, so Undo brings the edits back. */
+export const revertEdits = <T>(e: Edits<T>): Edits<T> => (isDirty(e) ? { ...e, steps: [...e.steps, { value: e.saved, field: null }].slice(-EDITS_MAX) } : e);
+
 export type DraftField = 'id' | 'name' | 'category' | 'summary' | 'tags' | 'source' | 'homepage' | 'issues' | 'license' | 'calcite' | 'upstream' | 'projectPage' | 'permission' | 'description';
 export type DraftProblem = { field: DraftField; kind: 'required' | 'format' | 'long' | 'taken' | 'tags'; max?: number };
 
