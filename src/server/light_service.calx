@@ -216,7 +216,7 @@ const SAVE_PANIC: str = "--contain-test: light panics as it's asked to save chun
 // The chunks light sees, as vanilla's `getChunkForLighting` gives them: each that came and
 // hasn't gone, and the flat chunk each flat one is.
 struct LightColumns {
-    slots: OpenHashMap<i64, LightBody> = OpenHashMap<i64, LightBody>()
+    slots: Map<i64, LightBody> = Map<i64, LightBody>()
     flat: FlatChunk
 }
 
@@ -307,17 +307,17 @@ pub struct LightService {
     // The chunks that came, to be initialized, in the order they came; those initialized; those
     // saved lit; and those lit.
     arrived: LinkedSet<i64> = LinkedSet<i64>()
-    initialized: OpenHashSet<i64> = OpenHashSet<i64>()
-    lighted: OpenHashSet<i64> = OpenHashSet<i64>()
-    lit: OpenHashSet<i64> = OpenHashSet<i64>()
+    initialized: Set<i64> = Set<i64>()
+    lighted: Set<i64> = Set<i64>()
+    lit: Set<i64> = Set<i64>()
     // The holders that are full, and the chunks initialized that may be ready to light, in the
     // order they came to be.
-    full: OpenHashSet<i64> = OpenHashSet<i64>()
+    full: Set<i64> = Set<i64>()
     to_light: LinkedSet<i64> = LinkedSet<i64>()
     urgent_chunks: OpenHashSet<i64> = OpenHashSet<i64>()
     forward_chunks: OpenHashSet<i64> = OpenHashSet<i64>()
     // The chunks whose light the level wants, and those of them whose light goes with this step.
-    watched: OpenHashSet<i64> = OpenHashSet<i64>()
+    watched: Set<i64> = Set<i64>()
     sending: OpenHashSet<i64> = OpenHashSet<i64>()
     // How many asks it's taken.
     taken: u64 = 0
@@ -371,15 +371,15 @@ impl LightService {
         self.diff_vals_b = List<u32>()
         self.diff_states_out = List<(i32, u32, u32)>()
         if self.columns.slots.is_empty() and self.arrived.is_empty() and self.initialized.is_empty() and self.lighted.is_empty() and self.lit.is_empty() and self.full.is_empty() and self.to_light.is_empty() and self.watched.is_empty() and self.sending.is_empty() {
-            self.columns.slots = OpenHashMap<i64, LightBody>()
+            self.columns.slots = Map<i64, LightBody>()
             self.moved = List<i64>()
             self.arrived = LinkedSet<i64>()
-            self.initialized = OpenHashSet<i64>()
-            self.lighted = OpenHashSet<i64>()
-            self.lit = OpenHashSet<i64>()
-            self.full = OpenHashSet<i64>()
+            self.initialized = Set<i64>()
+            self.lighted = Set<i64>()
+            self.lit = Set<i64>()
+            self.full = Set<i64>()
             self.to_light = LinkedSet<i64>()
-            self.watched = OpenHashSet<i64>()
+            self.watched = Set<i64>()
             self.sending = OpenHashSet<i64>()
             var fresh = Light.new(self.min_section * 16, self.sections * 16, self.light.sky_enabled())
             fresh.note_changes()
@@ -401,14 +401,58 @@ impl LightService {
     pub fn step(mut self, asks: mut Deque<LightAsk>, n: usize) -> LightDone? {
         var done = LightDone { covered: 0 }
         var worked = false
+        // Cache the active chunk across consecutive `LightAsk.Block` edits to the same column,
+        // avoiding repeated map remove/insert churn.
+        var edit_k: i64 = 0
+        var edit_body: (Chunk, SkySources)? = none
         for _ in 0..n {
             let a = asks.pop_first() else break
-            self.take(a, mut done)
+            match a {
+                LightAsk.Block { k, x, y, z, state } => {
+                    if let (ch, src) = edit_body.take() {
+                        if k == edit_k {
+                            var chunk = ch
+                            var sources = src
+                            self.apply_block_set(k, mut chunk, mut sources, x, y, z, state)
+                            edit_body = some((chunk, sources))
+                        } else {
+                            self.columns.slots.insert(edit_k, LightBody.Changed(ch, src))
+                            if let body = self.columns.slots.remove(k) {
+                                let (c, s) = owned(body, self.columns.flat)
+                                var chunk = c
+                                var sources = s
+                                self.apply_block_set(k, mut chunk, mut sources, x, y, z, state)
+                                edit_k = k
+                                edit_body = some((chunk, sources))
+                            }
+                        }
+                    } else if let body = self.columns.slots.remove(k) {
+                        let (c, s) = owned(body, self.columns.flat)
+                        var chunk = c
+                        var sources = s
+                        self.apply_block_set(k, mut chunk, mut sources, x, y, z, state)
+                        edit_k = k
+                        edit_body = some((chunk, sources))
+                    }
+                },
+                other => {
+                    if let (ch, src) = edit_body.take() {
+                        self.columns.slots.insert(edit_k, LightBody.Changed(ch, src))
+                    }
+                    self.take(other, mut done)
+                },
+            }
             self.taken += 1
             worked = true
             if self.tasks >= LIGHT_BATCH {
+                if let (ch, src) = edit_body.take() {
+                    self.columns.slots.insert(edit_k, LightBody.Changed(ch, src))
+                }
                 self.run_batch(mut done)
             }
+        }
+        if let (ch, src) = edit_body.take() {
+            self.columns.slots.insert(edit_k, LightBody.Changed(ch, src))
         }
         self.forget_moved()
         if not self.arrived.is_empty() and self.initialize(mut done) {
@@ -593,6 +637,11 @@ impl LightService {
         let (c, s) = owned(body, self.columns.flat)
         var chunk = c
         var sources = s
+        self.apply_block_set(k, mut chunk, mut sources, x, y, z, state)
+        self.columns.slots.insert(k, LightBody.Changed(chunk, sources))
+    }
+
+    fn apply_block_set(mut self, k: i64, chunk: mut Chunk, sources: mut SkySources, x: i32, y: i32, z: i32, state: u32) {
         let pos = unpacked(k)
         if let t = self.table.take() {
             if y >= chunk.min_y() and y < chunk.min_y() + i32.wrap(chunk.section_count()) * 16 {
@@ -603,7 +652,6 @@ impl LightService {
             }
             self.table = some(t)
         }
-        self.columns.slots.insert(k, LightBody.Changed(chunk, sources))
     }
 
     fn swap_diff(mut self, k: i64, was: own Shared<Chunk>, fresh: own Shared<Chunk>, sections: List<usize>) {
@@ -694,6 +742,7 @@ impl LightService {
             self.light.queue_section_data(true, pos.x, y, pos.z, none)
         }
         var ys = List<i32>()
+        ys.reserve(usize.wrap(self.sections))
         for y in self.min_section..self.min_section + self.sections {
             ys.push(y)
         }
@@ -712,7 +761,7 @@ impl LightService {
     // columns yet, empty.
     fn initialize_order(self) -> List<i64> {
         var order = List<i64>()
-        var placed = OpenHashSet<i64>()
+        var placed = Set<i64>()
         for k in self.arrived {
             if not self.full.contains(k) or not self.around_came(k) {
                 continue
@@ -796,7 +845,7 @@ impl LightService {
         if order.is_empty() {
             return false
         }
-        var chosen = OpenHashSet<i64>()
+        var chosen = Set<i64>()
         for k in order {
             chosen.insert(k)
         }
@@ -1000,11 +1049,8 @@ impl Task for LightThread {
         var asks = self.asks
         var back = self.back
         let waker = self.waker
-        var taken = Deque<LightAsk>()
-        var first = asks.wait() else return
-        while let a = first.pop_first() {
-            taken.push_last(a)
-        }
+        let first = asks.wait() else return
+        var taken = first
         var s = setup.service(0)
         var quiet = false
         var budget = Budget.new(Site.Light)
@@ -1038,15 +1084,20 @@ impl Task for LightThread {
                 if next == none {
                     next = asks.wait()
                 }
-                var got = next else return
-                while let a = got.pop_first() {
-                    taken.push_last(a)
-                }
+                let got = next else return
+                taken = got
                 quiet = false
                 continue
             }
             let n = taken.len().min(LIGHT_ASKS)
-            match try_step(s, mut taken, n) {
+            let res = if taken.len() <= LIGHT_ASKS {
+                let batch = taken
+                taken = Deque<LightAsk>()
+                try_step_owned(s, batch)
+            } else {
+                try_step(s, mut taken, n)
+            }
+            match res {
                 LightTry.Stepped(kept, done) => {
                     s = kept
                     if let d = done {
@@ -1076,10 +1127,32 @@ pub enum LightTry {
 /// into `isolate_owned` apart from the asks after them, so a panic loses only them (CAL-1050).
 pub fn try_step(s: own LightService, asks: mut Deque<LightAsk>, n: usize) -> LightTry {
     var mine = Deque<LightAsk>()
+    var saves: usize = 0
     for _ in 0..n {
         let a = asks.pop_first() else break
+        match a {
+            LightAsk.Save(_) => saves += 1,
+            LightAsk.Went { save, .. } => {
+                if save {
+                    saves += 1
+                }
+            },
+            _ => {},
+        }
         mine.push_last(a)
     }
+    let had = s.covered()
+    let took = mine.len()
+    return match isolate_owned(LightRun { service: s, asks: mine, n: took }, stepped) {
+        ok(back) => {
+            let (kept, done) = back
+            LightTry.Stepped(kept, done)
+        },
+        err(p) => LightTry.Lost(p, had, took, saves),
+    }
+}
+
+fn try_step_owned(s: own LightService, mine: own Deque<LightAsk>) -> LightTry {
     let had = s.covered()
     let took = mine.len()
     let saves = saves_in(mine, took)

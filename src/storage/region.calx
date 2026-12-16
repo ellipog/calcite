@@ -19,6 +19,8 @@ import std.text.mutf8.{decode as utf_decode}
 import std.zlib.{Error as ZipError, Format, compress_into as zlib_compress, decompress_into as zlib_decompress}
 import world.pos.{ChunkPos}
 
+extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+
 /// The bytes in a sector.
 pub const SECTOR: i64 = 4096
 // The header's two tables, of 1,024 ints each: where each chunk is, then when it was saved.
@@ -111,9 +113,13 @@ pub fn encode(payload: List<u8>, compression: Compression) -> List<u8> {
         Compression.Gzip => zlib_compress(payload, 0, payload.len(), Format.Gzip, 6, mut out),
         Compression.Deflate => zlib_compress(payload, 0, payload.len(), Format.Zlib, 6, mut out),
         Compression.Stored => {
-            out.reserve(payload.len())
-            for b in payload {
-                out.push(b)
+            let m = payload.len()
+            if m > 0 {
+                out.reserve(m)
+                unsafe {
+                    _ = memcpy(out.as_mut_ptr().add(5), payload.as_ptr(), m)
+                    out.set_len(5 + m)
+                }
             }
         },
         Compression.Lz4 => lz4_compress(payload, 0, payload.len(), mut out),
@@ -139,15 +145,13 @@ pub fn encode_cached(payload: List<u8>, compression: Compression, scratch: mut L
         Compression.Gzip => zlib_compress(payload, 0, payload.len(), Format.Gzip, 6, mut scratch),
         Compression.Deflate => zlib_compress(payload, 0, payload.len(), Format.Zlib, 6, mut scratch),
         Compression.Stored => {
-            scratch.reserve(payload.len())
             let m = payload.len()
-            unsafe {
-                let sp = payload.as_ptr()
-                let dp = scratch.as_mut_ptr().add(5)
-                for i in 0..m {
-                    dp.add(i).write(sp.add(i).read())
+            if m > 0 {
+                scratch.reserve(m)
+                unsafe {
+                    _ = memcpy(scratch.as_mut_ptr().add(5), payload.as_ptr(), m)
+                    scratch.set_len(5 + m)
                 }
-                scratch.set_len(5 + m)
             }
         },
         Compression.Lz4 => lz4_compress(payload, 0, payload.len(), mut scratch),
@@ -161,11 +165,7 @@ pub fn encode_cached(payload: List<u8>, compression: Compression, scratch: mut L
     var tight = List<u8>()
     tight.reserve(len)
     unsafe {
-        let sp = scratch.as_ptr()
-        let dp = tight.as_mut_ptr()
-        for i in 0..len {
-            dp.add(i).write(sp.add(i).read())
-        }
+        _ = memcpy(tight.as_mut_ptr(), scratch.as_ptr(), len)
         tight.set_len(len)
     }
     return tight
@@ -297,10 +297,13 @@ pub fn stored_in(bytes: List<u8>, index: usize) -> Stored? {
         end = bytes.len()
     }
     var sectors = List<u8>()
-    var at = start
-    while at < end {
-        sectors.push(bytes[at])
-        at += 1
+    if end > start {
+        let n = end - start
+        sectors.reserve(n)
+        unsafe {
+            _ = memcpy(sectors.as_mut_ptr(), bytes.as_ptr().add(start), n)
+            sectors.set_len(n)
+        }
     }
     var external = External.None
     if sectors.len() >= 5 and int_at(sectors, 0) != 0 and sectors[4] & EXTERNAL_FLAG != 0 {
@@ -808,11 +811,28 @@ impl RegionFile {
     fn write_header(mut self, sync: bool) ! FsError {
         var header = List<u8>()
         header.reserve(HEADER)
-        for v in self.offsets {
-            put_int(mut header, v)
-        }
-        for v in self.timestamps {
-            put_int(mut header, v)
+        unsafe {
+            let dp = header.as_mut_ptr()
+            let op = self.offsets.as_ptr()
+            let tp = self.timestamps.as_ptr()
+            var p: usize = 0
+            for i in 0usize..1024usize {
+                let v = op.add(i).read()
+                dp.add(p).write(u8.wrap(v >> 24))
+                dp.add(p + 1).write(u8.wrap(v >> 16))
+                dp.add(p + 2).write(u8.wrap(v >> 8))
+                dp.add(p + 3).write(u8.wrap(v))
+                p += 4
+            }
+            for i in 0usize..1024usize {
+                let v = tp.add(i).read()
+                dp.add(p).write(u8.wrap(v >> 24))
+                dp.add(p + 1).write(u8.wrap(v >> 16))
+                dp.add(p + 2).write(u8.wrap(v >> 8))
+                dp.add(p + 3).write(u8.wrap(v))
+                p += 4
+            }
+            header.set_len(HEADER)
         }
         let parts: List<(u64, List<u8>)> = [(0, header)]
         try self.write_at(parts, sync)
@@ -873,28 +893,47 @@ impl RegionFile {
         }
     }
 
-    fn is_taken(self, s: i32) -> bool {
-        let w = usize.wrap(s >> 6)
-        return w < self.used.len() and (self.used[w] >> u64.wrap(s & 63)) & 1 != 0
-    }
-
     fn next_clear(self, from: i32) -> i32 {
-        var s = from
-        while self.is_taken(s) {
-            s += 1
+        var w = usize.wrap(from >> 6)
+        let n = self.used.len()
+        if w >= n {
+            return from
         }
-        return s
+        let bit = u64.wrap(from & 63)
+        let first = (self.used[w] ^ 0xFFFFFFFFFFFFFFFFu64) >> bit
+        if first != 0 {
+            return from + first.trailing_zeros()
+        }
+        w += 1
+        while w < n {
+            let inv = self.used[w] ^ 0xFFFFFFFFFFFFFFFFu64
+            if inv != 0 {
+                return i32.wrap(w * 64) + inv.trailing_zeros()
+            }
+            w += 1
+        }
+        return i32.wrap(n * 64)
     }
 
     // The first taken sector from `from` on, or -1 if there's none.
     fn next_set(self, from: i32) -> i32 {
-        let last = i32.wrap(self.used.len() * 64)
-        var s = from
-        while s < last {
-            if self.is_taken(s) {
-                return s
+        var w = usize.wrap(from >> 6)
+        let n = self.used.len()
+        if w >= n {
+            return -1
+        }
+        let bit = u64.wrap(from & 63)
+        let first = self.used[w] >> bit
+        if first != 0 {
+            return from + first.trailing_zeros()
+        }
+        w += 1
+        while w < n {
+            let cur = self.used[w]
+            if cur != 0 {
+                return i32.wrap(w * 64) + cur.trailing_zeros()
             }
-            s += 1
+            w += 1
         }
         return -1
     }
@@ -951,13 +990,11 @@ fn uncompress_into(pos: ChunkPos, id: u8, bytes: List<u8>, from: usize, to: usiz
         Compression.Stored => {
             let n = to - from
             out.reserve(n)
-            unsafe {
-                let sp = bytes.as_ptr().add(from)
-                let dp = out.as_mut_ptr()
-                for k in 0..n {
-                    dp.add(k).write(sp.add(k).read())
+            if n > 0 {
+                unsafe {
+                    _ = memcpy(out.as_mut_ptr(), bytes.as_ptr().add(from), n)
+                    out.set_len(n)
                 }
-                out.set_len(n)
             }
         },
         Compression.Lz4 => match lz4_decompress(bytes, from, to, limit, mut out) {
