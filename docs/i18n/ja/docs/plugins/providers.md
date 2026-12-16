@@ -67,7 +67,9 @@ permissions = "ranks"
 | `path_malus_set(target, path_type, malus)` | なし。[経路のコスト](#path-costs)のとおり、モブの種類の経路タイプに対するマルスを設定します。 | `providers` がなければ `missing_capability`。モブでない種類は `unsupported`。`*` や名前空間付き ID でない対象、存在しない経路タイプ、有限でないか -1 より小さいマルスは `bad_argument`。以前の変更が設定したマルスは `conflict`。読み込み後は `wrong_phase`。 |
 | `path_block_type_set(state, path_type)` | なし。ブロックステートに経路タイプを与えます。 | `providers` がなければ `missing_capability`。どのブロックにもないステートや、ブロックがそれ自体では持てない経路タイプは `bad_argument`。以前の変更がタイプを与えたステートは `conflict`。読み込み後は `wrong_phase`。 |
 
-`providers` と `auth` を持つプラグインは、対象を空にして置き換えモードで `auth` を取得できます。`login` はオフラインモードの直接接続にのみ適用され、Mojang 認証や Velocity 転送には適用されません。コールバックから戻る前に `auth_complete` を呼び出してください。拒否時は指定した理由が送られ、判定がない場合やプラグインが異常終了した場合も拒否されます。承認されたプロフィールも、BAN、ホワイトリスト、定員、重複ログインのチェックを通ります。後から判定することはできません。
+`providers` と `auth` を持つプラグインは、対象を空にして置き換えモードで `auth` を取得できます。`login` はオフラインモードの直接接続にのみ適用され、Mojang 認証や Velocity 転送には適用されません。戻る前に `auth_complete` を呼ぶか、1 を返し、HTTP や SQLite の完了時など、後のグローバルコールバックで `token` を `auth_complete` に渡します。拒否時には指定した理由が送られます。判定がない場合、プラグインが異常終了した場合、または時間切れの場合も拒否されます。承認されたプロフィールも、BAN、ホワイトリスト、定員、重複ログインのチェックを通ります。
+
+`calcite.properties` の `plugin-auth-timeout-ticks` の既定値は 100 ティック (20 TPS で 5 秒) です。判定を延期しても通常のログイン期限は延びません。
 
 ## パーミッションチェック {#permission-checks}
 

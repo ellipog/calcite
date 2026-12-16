@@ -164,7 +164,7 @@ Custom identity for direct offline-mode logins only, with both the providers and
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `login` | 0 | A direct offline-mode client is logging in. | The op ID as a little-endian u32, then an unnamed NBT compound: `connection` (long), `name` and `address` (strings). | Nothing. Decide with `auth_complete` in this call. |
+| `login` | 0 | A direct offline-mode client is logging in. | The op ID as a little-endian u32, then an unnamed NBT compound: `connection` and `token` (longs), `name` and `address` (strings). | Decide with `auth_complete` in this call, or return 1 and complete later from a global callback using the token. Returning without either refuses the login. |
 
 ## permissions
 

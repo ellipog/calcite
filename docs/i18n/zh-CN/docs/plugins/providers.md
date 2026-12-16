@@ -67,7 +67,9 @@ permissions = "ranks"
 | `path_malus_set(target, path_type, malus)` | 无。按[路径代价](#path-costs)所述，设置某种生物对某个路径类型的惩罚值。 | 没有 `providers` 时返回 `missing_capability`。不是生物的类型返回 `unsupported`。`*` 或不是命名空间 ID 的目标、不存在的路径类型、非有限或小于 -1 的惩罚值，返回 `bad_argument`。已被之前的修改设置的惩罚值返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `path_block_type_set(state, path_type)` | 无。给一个方块状态指定路径类型。 | 没有 `providers` 时返回 `missing_capability`。没有任何方块拥有的状态，或方块自身不可能有的路径类型，返回 `bad_argument`。已被之前的修改指定类型的状态返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 
-一个拥有 `providers` 和 `auth` 权限的插件可以在替换模式下以空目标声明 `auth`。`login` 操作只处理离线模式的直连登录，不处理 Mojang 验证或 Velocity 转发。必须在回调返回前调用 `auth_complete`。拒绝时会发送给定的原因；没有决定或插件出错时将拒绝登录。通过验证的档案仍需经过封禁、白名单、人数上限和重复登录检查。不支持稍后完成决定。
+一个拥有 `providers` 和 `auth` 权限的插件可以在替换模式下以空目标声明 `auth`。`login` 操作只处理离线模式的直连登录，不处理 Mojang 验证或 Velocity 转发。可以在返回前调用 `auth_complete`，也可以返回 1，在之后的全局回调中（例如 HTTP 或 SQLite 操作完成时）将登录的 `token` 传给 `auth_complete`。拒绝时会发送给定的原因。没有决定、插件出错或超时都会拒绝登录。通过验证的档案仍需经过封禁、白名单、人数上限和重复登录检查。
+
+`calcite.properties` 中的 `plugin-auth-timeout-ticks` 默认为 100 个刻（20 TPS 时为五秒）。延期不会延长正常的登录期限。
 
 ## 权限检查 {#permission-checks}
 

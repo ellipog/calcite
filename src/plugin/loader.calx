@@ -41,7 +41,7 @@ import server.saving.{Save, Saving}
 import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.resource_assets.{Assets, local_data_hash, snapshot as snapshot_assets}
-import plugin.host.{PermissionSubject, services_at}
+import plugin.host.{AuthCompletion, PermissionSubject, services_at}
 import plugin.host.{BlockWrite, Effects, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, SpawnOrder}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
@@ -2026,6 +2026,8 @@ pub struct PluginHost {
     /// The built-in events an enabled plugin subscribes to (D2315).
     pub hooks: ActiveHooks = ActiveHooks()
     pub bindings: Bindings
+    pub auth_revision: u64 = 0
+    auth_answers: Map<u64, AuthCompletion> = Map<u64, AuthCompletion>()
     /// The client whose packet the events and net calls under way are for, which run on
     /// `Budget.Client` and `Budget.Packet` (CAL-2019): a player's handle in configuration and
     /// play, else the key of the address a connection comes from; 0 for the server's own. The
@@ -3306,6 +3308,12 @@ impl PluginHost {
             if gate(self.bindings.clocks, self.plugins[i].guard.client_over(self.client)) { self.waiting_clients.push(self.client) }
         }
         self.end_service_call(token, mut out)
+        if out.fault == none and out.status != none and out.code() >= 0 {
+            if let answer = out.effects.auth_completion {
+                self.remove_auth_token(answer.token)
+                self.auth_answers.insert(answer.token, answer.copy())
+            }
+        }
         self.settle_service_faults()
         if out.effects.invalidate { self.permissions_changed() }
         if not out.effects.posts.is_empty() { self.posts.extend(out.effects.posts) }
@@ -3336,6 +3344,31 @@ impl PluginHost {
         if not self.plugins[i].enabled { return false }
         if let pool = self.plugins[i].pool { return not pool.account.disabled() }
         return true
+    }
+
+    pub fn defer_auth(mut self, token: u64) {
+        var pending = if let waiting = self.bindings.auth_pending { waiting.value.copy() } else { Set<u64>() }
+        pending.insert(token)
+        self.bindings.auth_pending = some(Shared(pending))
+    }
+
+    fn remove_auth_token(mut self, token: u64) {
+        if let waiting = self.bindings.auth_pending.copy() {
+            if waiting.value.contains(token) {
+                var pending = waiting.value.copy()
+                pending.remove(token)
+                self.bindings.auth_pending = if pending.is_empty() { none } else { some(Shared(pending)) }
+            }
+        }
+    }
+
+    pub fn take_auth_answer(mut self, token: u64) -> AuthCompletion? {
+        return self.auth_answers.remove(token)
+    }
+
+    pub fn drop_auth(mut self, token: u64) {
+        self.remove_auth_token(token)
+        _ = self.take_auth_answer(token)
     }
 
     // Restore any borrowed plugin first: claims use permanent load-order slots.
@@ -5722,6 +5755,7 @@ impl PluginHost {
         }
 
         // The new version took over.
+        if self.bindings.auth_owner == some(u32.wrap(i)) { self.auth_revision += 1 }
         fresh.enabled = true
         let to = "{fresh.manifest.version}"
         let was_mob = old.mob_ai
