@@ -206,7 +206,10 @@ enum StoreAsk {
     // its feedback.
     Decide(u64, String, Decision, bool, String, Owner, i64)
     Publish(u64, String, i64)
-    Revoke(u64, String, Owner, i64)
+    // A revoke of the release of this digest, with the admin's reason if they gave one, and a
+    // takedown of it, with their reason (CAL-2284).
+    Revoke(u64, String, String?, Owner, i64)
+    TakeDown(u64, String, String, Owner, i64)
     // A hand-over of the plugin ID offered by its owner to another publisher, taken by the one
     // it was offered to, or forced by an admin.
     Offer(u64, String, Owner, Owner, i64)
@@ -521,13 +524,28 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
                 err(e) => [failed(t, e)],
             }
         },
-        StoreAsk.Revoke(t, digest, admin, now) => {
-            let event = match revoke_event(store, digest.copy()) {
+        StoreAsk.Revoke(t, digest, reason, admin, now) => {
+            let event = match revoke_event(store, digest.copy(), "revoked") {
                 ok(e) => e,
                 err(e) => return [failed(t, e)],
             }
             match store.published_size(digest.copy()) {
-                ok(was) => match store.revoke(digest.copy(), admin, now) {
+                ok(was) => match store.revoke(digest.copy(), admin, reason, now) {
+                    ok(true) => changed(store, signer, lifetime, t, digest, now, was != none, event, mut resigned),
+                    ok(false) => [StoreAnswer.Changed(t, some(false))],
+                    err(e) => [next_index(store, signer, now, lifetime, mut resigned), failed(t, e)],
+                },
+                err(e) => [failed(t, e)],
+            }
+        },
+        // A takedown changes what the index lists as a revoke does: only when it was listed.
+        StoreAsk.TakeDown(t, digest, reason, admin, now) => {
+            let event = match revoke_event(store, digest.copy(), "taken_down") {
+                ok(e) => e,
+                err(e) => return [failed(t, e)],
+            }
+            match store.published_size(digest.copy()) {
+                ok(was) => match store.take_down(digest.copy(), admin, reason, now) {
                     ok(true) => changed(store, signer, lifetime, t, digest, now, was != none, event, mut resigned),
                     ok(false) => [StoreAnswer.Changed(t, some(false))],
                     err(e) => [next_index(store, signer, now, lifetime, mut resigned), failed(t, e)],
@@ -709,12 +727,13 @@ fn release_event(store: DirectoryStore, digest: String) -> StoreAnswer? ! StoreE
     return some(StoreAnswer.Event(kind, review_data(d.review.copy(), d.publisher.copy())))
 }
 
-// The event a revoke of `digest` makes if it changes anything: its project is updated.
-fn revoke_event(store: DirectoryStore, digest: String) -> StoreAnswer? ! StoreError {
+// The event a revoke or takedown of `digest` makes if it changes anything: its project is
+// updated, with `change` saying which.
+fn revoke_event(store: DirectoryStore, digest: String, change: str) -> StoreAnswer? ! StoreError {
     let d = try store.details(digest) else return none
     let owned = try store.owner(d.review.id.copy())
     let owner = owned ?? d.publisher.copy()
-    return some(StoreAnswer.Event(EventKind.ProjectUpdated, revoked_data(d.review.id.copy(), owner, d.review.version.copy())))
+    return some(StoreAnswer.Event(EventKind.ProjectUpdated, revoked_data(d.review.id.copy(), owner, d.review.version.copy(), change)))
 }
 
 // Where the image the media host was asked for with ticket `t` is: an approved one shown on a
@@ -1716,8 +1735,36 @@ impl Loop {
                 self.park(t, at, Then.Change)
             },
             Route.Revoke(digest) => {
+                // No body, `{}` or a null reason revokes without one.
+                var reason: String? = none
+                if not at.req.body.is_empty() {
+                    let doc = body_json(at.req.body) else {
+                        self.bad_request(at)
+                        return
+                    }
+                    let given = match doc.get(String("reason")) ?? Json.Null {
+                        Json.Null => false,
+                        _ => true,
+                    }
+                    if given {
+                        let kept = reason_in(doc) else {
+                            self.bad_request(at)
+                            return
+                        }
+                        reason = some(kept)
+                    }
+                }
                 let t = self.ticket()
-                self.store_asks.send(StoreAsk.Revoke(t, digest.copy(), owner_of(session.account), now))
+                self.store_asks.send(StoreAsk.Revoke(t, digest.copy(), reason, owner_of(session.account), now))
+                self.park(t, at, Then.Change)
+            },
+            Route.TakeDown(digest) => {
+                let reason = reason_in(body_json(at.req.body) ?? Json.Null) else {
+                    self.bad_request(at)
+                    return
+                }
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.TakeDown(t, digest.copy(), reason, owner_of(session.account), now))
                 self.park(t, at, Then.Change)
             },
             Route.ForceHandover(id) => {
@@ -2557,7 +2604,7 @@ impl Loop {
             },
             StoreAnswer.Changed(_, some(false)) => self.send(at, refusal(409, "unchanged", directory_unchanged(loc))),
             StoreAnswer.Unserved(_, digest) => {
-                self.note("the publish or revoke of {digest} isn't in the served index yet; asking again in {CHANGE_RETRY_SECONDS} s")
+                self.note("the publish, revoke or takedown of {digest} isn't in the served index yet; asking again in {CHANGE_RETRY_SECONDS} s")
                 self.timer.unserved(now)
                 self.send(at, unserved())
             },

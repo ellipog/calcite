@@ -9,10 +9,12 @@
 /// extracting or swapping the binary.
 module server.updater
 
-import plugin.bundle.{discover}
-import plugin.directory_client.{FetchProblem, Source, build_time, check_directory}
-import plugin.directory_index.{Directory, Index, official_directory}
+import plugin.bundle.{Kind, discover}
+import plugin.directory_client.{FetchProblem, Source, build_time, check_directory, fetch_release}
+import plugin.directory_index.{Directory, Index, VerifiedBlob, official_directory}
+import plugin.directory_review.{submission}
 import plugin.directory_setting.{DirectorySettings, SettingProblem}
+import plugin.directory_store.{ReleasePin}
 import plugin.loader.{made_manifest}
 import plugin.manifest.{Manifest, UpgradeProblem, UpgradeTarget}
 import plugin.wasm_sidecar.{library_name}
@@ -25,8 +27,9 @@ import server.i18n.{
     updater_available_upgrades, updater_backing_up, updater_backup_failed, updater_backup_saved, updater_check_failed,
     updater_dev_build, updater_downloading, updater_downloading_upgrade, updater_invalid_tag, updater_library_kept,
     updater_library_staged, updater_newer_mc, updater_no_builds_for_mc, updater_no_legacy_archive, updater_no_release_for_mc,
-    updater_no_target_archive, updater_no_upgrade_releases, updater_plugin_not_ready, updater_plugin_skip,
+    updater_no_target_archive, updater_no_upgrade_releases, updater_plugin_not_ready, updater_plugin_skip, updater_plugin_withdrawn,
     updater_plugins_backing_up, updater_plugins_backup_failed, updater_plugins_backup_saved, updater_plugins_checked,
+    updater_plugins_install_failed, updater_plugins_installed, updater_plugins_recovery,
     updater_plugins_rollback_failed, updater_plugins_rollback_marked, updater_plugins_rollback_restart,
     updater_plugins_setting_stopped, updater_plugins_stopped, updater_refuse_downgrade, updater_rollback_failed, updater_rollback_ok, updater_rollback_undone,
     updater_same_mc_use_update,
@@ -34,7 +37,7 @@ import server.i18n.{
     updater_swap_settle_failed, updater_swap_undone, updater_swap_unsettled, updater_up_to_date, updater_update_failed,
     updater_upgrade_check_failed, updater_upgrade_failed,
 }
-import server.plugin_set.{BACKUPS, PluginPaths, free_path, mark_restore, rollback_point, snapshot, unmark_restore}
+import server.plugin_set.{BACKUPS, InstallProblem, PluginPaths, free_path, install_verified, mark_restore, rollback_plugins_only, rollback_point, snapshot, unmark_restore}
 import server.log.{Level, Log, Look}
 import std.bytes.{hex}
 import std.env.{os}
@@ -1209,7 +1212,7 @@ pub fn plugin_state_beside(world_dir: String) -> String {
 
 /// Future Phase 7 hook for upgrading plugins from the official Calcite plugin store: `upgrade`
 /// includes plugins by default unless `--no-plugins` is passed. `update` leaves plugins pinned
-/// unless `--plugins` is passed, which checks the plugin directory first (`check_plugins`).
+/// unless `--plugins` is passed, which checks the plugin directory first.
 fn plugin_sync_note(loc: Locale, include_plugins: bool) -> String? {
     if not include_plugins {
         return some(updater_plugin_skip(loc))
@@ -1329,12 +1332,13 @@ fn matches_staged_line(line: VersionLine, staged_commit: String, staged_tag: Str
     return false
 }
 
-/// A verified update already swapped onto disk, waiting for a hot restart to take effect
+/// A verified update already swapped onto disk, waiting for a restart to take effect
 /// (either after an in-progress restart finishes or once 0 players are online, CAL-1559).
 pub struct StagedUpdate {
     pub tag: String
     pub commit: String
     pub wait_empty: bool
+    pub cold: bool = false
 }
 
 /// Pure helper for `matches_running_build`, exposed for unit tests.
@@ -1364,7 +1368,7 @@ fn clean_control_token(raw: String) -> String {
 
 /// Encodes a deferred staged update as a single control-channel line for hot-restart handoff.
 pub fn encode_pending_update(u: StagedUpdate) -> String {
-    let mode = if u.wait_empty { "empty" } else { "now" }
+    let mode = if u.cold { "cold" } else if u.wait_empty { "empty" } else { "now" }
     let tag = clean_control_token(u.tag.copy())
     let commit = clean_control_token(u.commit.copy())
     if commit.is_empty() {
@@ -1385,7 +1389,7 @@ pub fn decode_pending_update(line: String) -> StagedUpdate? {
     }
     let wait_empty = if parts[0] == "empty" {
         true
-    } else if parts[0] == "now" {
+    } else if parts[0] == "now" or parts[0] == "cold" {
         false
     } else {
         return none
@@ -1395,7 +1399,7 @@ pub fn decode_pending_update(line: String) -> StagedUpdate? {
         return none
     }
     let commit = if parts.len() == 3 { parts[2].copy() } else { String() }
-    return some(StagedUpdate { tag: tag, commit: commit, wait_empty: wait_empty })
+    return some(StagedUpdate { tag: tag, commit: commit, wait_empty: wait_empty, cold: parts[0] == "cold" })
 }
 
 /// Commands queued from the server thread to the background `Updater` worker.
@@ -1414,6 +1418,7 @@ pub enum UpdateMsg {
 pub enum UpdateEvent {
     Log(Level, String)
     ReadyHotRestart { tag: String, commit: String, auto: bool }
+    ReadyColdPluginUpdate { tag: String, commit: String, with_binary: bool }
     ReadyColdUpgrade { target_version: String, tag: String, reason: String }
 }
 
@@ -1554,31 +1559,74 @@ impl UpdaterWorker {
         return try check_directory(self.setup.plugin_state_dir.copy(), directory, source, wall, build_time())
     }
 
-    // `update --plugins` checks the plugin directory before anything else, and stops the whole
-    // update on any failure. A directory with no root key yet isn't a failure: nobody else can
-    // cause it, so the binary still updates. Installing plugin updates comes later (CAL-1917).
-    fn check_plugins(self) -> bool {
+    fn plugin_downloads(self) -> List<VerifiedBlob> ! String {
         let loc = self.setup.locale
         let directory = match self.plugin_directory() {
             ok(d) => d,
             err(p) => {
-                self.log(Level.Error, updater_plugins_setting_stopped(loc, p.words(loc)))
+                fail updater_plugins_setting_stopped(loc, p.words(loc))
+            },
+        }
+        let index = match self.plugin_index(directory.copy()) {
+            ok(i) => i,
+            err(FetchProblem.NotSetUp) => {
+                self.log(Level.Info, updater_plugin_not_ready(loc))
+                return []
+            },
+            err(p) => fail updater_plugins_stopped(loc, directory.id.copy(), p.words(loc)),
+        }
+        self.log(Level.Info, updater_plugins_checked(loc, directory.id.copy(), index.sequence, index.release_count()))
+        let source = match Source.new(self.setup.plugin_source.copy()) {
+            ok(s) => s,
+            err(p) => fail updater_plugins_stopped(loc, directory.id.copy(), p.words(loc)),
+        }
+        let (found, _) = discover(self.setup.plugins_dir.copy())
+        var downloads = List<VerifiedBlob>()
+        for artifact in found {
+            if artifact.kind != Kind.Bundle {
+                continue
+            }
+            let current = submission(artifact) else continue
+            let (id, version) = (current.id.copy(), current.version.copy())
+            let check = index.update_check(current, ReleasePin.Latest)
+            // Revoked or taken down since it was installed (CAL-2284): said, and left in place.
+            if check.withdrawn {
+                self.log(Level.Warn, updater_plugin_withdrawn(loc, id, version, directory.id.copy()))
+            }
+            if let next = check.next.copy() {
+                match fetch_release(source, index, next) {
+                    ok(blob) => downloads.push(blob),
+                    err(p) => fail updater_plugins_stopped(loc, directory.id.copy(), p.words(loc)),
+                }
+            }
+        }
+        return downloads
+    }
+
+    fn apply_plugins(self, blobs: own List<VerifiedBlob>, with_binary: bool) -> bool {
+        let loc = self.setup.locale
+        let paths = PluginPaths.beside(self.setup.world_dir.copy(), self.setup.plugins_dir.copy())
+        match install_verified(paths, self.setup.backups_dir.copy(), blobs, not with_binary) {
+            ok(installed) => {
+                self.log(Level.Info, updater_plugins_installed(loc, installed.ids.join(", "), installed.snapshot))
+                return true
+            },
+            err(e) => {
+                self.log(Level.Error, updater_plugins_install_failed(loc, e.describe(loc)))
+                if let InstallProblem.Stuck(_, backup) = e {
+                    self.log(Level.Error, updater_plugins_recovery(loc, backup.copy()))
+                }
                 return false
             },
         }
-        return match self.plugin_index(directory.copy()) {
-            ok(index) => {
-                self.log(Level.Info, updater_plugins_checked(loc, directory.id.copy(), index.sequence, index.release_count()))
-                true
-            },
-            err(FetchProblem.NotSetUp) => {
-                self.log(Level.Info, updater_plugin_not_ready(loc))
-                true
-            },
-            err(p) => {
-                self.log(Level.Error, updater_plugins_stopped(loc, directory.id.copy(), p.words(loc)))
-                false
-            },
+    }
+
+    fn apply_plugins_only(mut self, blobs: own List<VerifiedBlob>) {
+        let with_binary = not self.staged_tag.is_empty()
+        if self.apply_plugins(blobs, with_binary) {
+            let tag = if with_binary { self.staged_tag.copy() } else if self.setup.current_tag.is_empty() { String("plugins") } else { self.setup.current_tag.copy() }
+            let commit = if with_binary { self.staged_commit.copy() } else { self.setup.current_commit.copy() }
+            self.out.send(UpdateEvent.ReadyColdPluginUpdate { tag: tag, commit: commit, with_binary: with_binary })
         }
     }
 
@@ -1641,15 +1689,28 @@ impl UpdaterWorker {
 
     fn handle_apply_update(mut self, tag_override: String, include_plugins: bool, force: bool, auto: bool) {
         let loc = self.setup.locale
-        if include_plugins and not self.check_plugins() {
-            return
+        var blobs = List<VerifiedBlob>()
+        if include_plugins {
+            match self.plugin_downloads() {
+                ok(found) => blobs = found,
+                err(why) => {
+                    self.log(Level.Error, why)
+                    return
+                },
+            }
         }
         if self.setup.target.is_empty() {
-            self.log(Level.Error, updater_no_target_archive(loc, false))
+            if blobs.is_empty() {
+                self.log(Level.Error, updater_no_target_archive(loc, false))
+            } else {
+                self.apply_plugins_only(blobs)
+            }
             return
         }
         if self.setup.current_commit.is_empty() and not force {
-            if not auto {
+            if not blobs.is_empty() {
+                self.apply_plugins_only(blobs)
+            } else if not auto {
                 self.log(Level.Warn, updater_dev_build(loc, self.setup.current_version.copy()))
             }
             return
@@ -1679,10 +1740,15 @@ impl UpdaterWorker {
                 if not auto {
                     self.log(Level.Info, updater_already_latest_build(loc, self.setup.current_version.copy(), line.tag.copy()))
                 }
+                if not blobs.is_empty() {
+                    self.apply_plugins_only(blobs)
+                }
                 return
             }
             if not force and matches_staged_line(line.copy(), self.staged_commit.copy(), self.staged_tag.copy()) {
-                if not auto {
+                if not blobs.is_empty() {
+                    self.apply_plugins_only(blobs)
+                } else if not auto {
                     self.out.send(UpdateEvent.ReadyHotRestart { tag: line.tag, commit: line.commit, auto: false })
                 }
                 return
@@ -1697,13 +1763,32 @@ impl UpdaterWorker {
             return
         }
         self.log(Level.Info, updater_downloading(loc, chosen_tag.copy(), self.setup.target.copy()))
+        let plugins = not blobs.is_empty()
         match download_verify_and_swap(self.setup.release_base.copy(), chosen_tag.copy(), self.setup.target.copy(), self.setup.exe_path.copy()) {
             ok(swapped) => {
+                if plugins and not self.apply_plugins(blobs, true) {
+                    match rollback_binary(self.setup.exe_path.copy(), past_undone: true) {
+                        ok(why) => {
+                            self.staged_tag = String()
+                            self.staged_commit = String()
+                            self.log(Level.Info, updater_rollback_ok(loc))
+                            if let detail = why {
+                                self.log(Level.Warn, updater_swap_unsettled(loc, self.setup.exe_path.copy(), detail))
+                            }
+                        },
+                        err(e) => self.log(Level.Error, updater_rollback_failed(loc, e)),
+                    }
+                    return
+                }
                 self.staged_tag = chosen_tag.copy()
                 self.staged_commit = chosen_commit.copy()
                 self.log(Level.Info, updater_staged(loc, chosen_tag.copy(), swapped.prev.copy()))
                 self.log_library(chosen_tag.copy(), swapped.library, swapped.unsettled.copy())
-                self.out.send(UpdateEvent.ReadyHotRestart { tag: chosen_tag, commit: chosen_commit, auto: auto })
+                if plugins {
+                    self.out.send(UpdateEvent.ReadyColdPluginUpdate { tag: chosen_tag, commit: chosen_commit, with_binary: true })
+                } else {
+                    self.out.send(UpdateEvent.ReadyHotRestart { tag: chosen_tag, commit: chosen_commit, auto: auto })
+                }
             },
             err(e) => self.log(Level.Error, updater_update_failed(loc, e)),
         }
@@ -1842,7 +1927,8 @@ impl UpdaterWorker {
         if undone and plugins_from == none {
             return
         }
-        let has_prev = is_file(prev_binary_path(self.setup.exe_path.copy())) and not undone
+        let plugins_only = plugins_from != none and rollback_plugins_only(backups.copy())
+        let has_prev = is_file(prev_binary_path(self.setup.exe_path.copy())) and not undone and not plugins_only
         var unsettled: String? = none
         if has_prev or plugins_from == none {
             match rollback_binary(self.setup.exe_path.copy(), past_undone: not undone) {
@@ -1869,7 +1955,11 @@ impl UpdaterWorker {
         } else {
             self.log(Level.Info, updater_plugins_rollback_restart(loc))
         }
-        self.out.send(UpdateEvent.ReadyHotRestart { tag: String("previous"), commit: String(), auto: false })
+        if plugins_only {
+            self.out.send(UpdateEvent.ReadyColdPluginUpdate { tag: String("previous"), commit: String(), with_binary: false })
+        } else {
+            self.out.send(UpdateEvent.ReadyHotRestart { tag: String("previous"), commit: String(), auto: false })
+        }
     }
 
     fn run_auto_tick(mut self) {
