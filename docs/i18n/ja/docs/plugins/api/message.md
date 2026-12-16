@@ -1,17 +1,17 @@
 ---
-title: Messages
-description: The calcite_v1 functions in the message group.
+title: メッセージ
+description: calcite_v1 のメッセージグループの関数。
 ---
 
-# Messages
+# メッセージ
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-Messages between a plugin's instances and to other plugins, delivered at the barrier in a fixed order (D16, D50).
+同じプラグインのインスタンス間や別のプラグインに送るメッセージ。バリアで決まった順序で配信します (D16、D50)。
 
 ## message_send
 
-Sends a message to one of the plugin's own instances, delivered at the barrier.
+同じプラグインのインスタンスにメッセージを送り、バリアで配信します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,17 +23,17 @@ int32_t calcite_v1_message_send(uint64_t ctx, uint32_t target, uint64_t key, uin
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `target` | [`enum:MessageTarget`](types.md#messagetarget) | Where it goes. |
-| `key` | `u64` | The target's handle, or 0 for the global instance. |
-| `channel` | `u32` | The channel the receiver's `on_call` gets. |
-| `payload` | `bytes` | The payload, encoded by the plugin. |
-| `flags` | `u32` | Bits: 1 keep it for an offline player until they join, 2 load the target's chunk if it isn't loaded. |
+| `target` | [`enum:MessageTarget`](types.md#messagetarget) | メッセージの宛先。 |
+| `key` | `u64` | 対象のハンドル。0 はグローバルインスタンスを表します。 |
+| `channel` | `u32` | 受信側の `on_call` が受け取るチャンネル。 |
+| `payload` | `bytes` | プラグインがエンコードしたペイロード。 |
+| `flags` | `u32` | フラグビット: 1 はオフラインのプレイヤーが参加するまで保持し、2 は対象チャンクが未ロードならロードします。 |
 
 成功時は 0 を返します。
 
 ## message_send_plugin
 
-Sends a message to another plugin's global instance, delivered at the barrier.
+別のプラグインのグローバルインスタンスにメッセージを送り、バリアで配信します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -45,8 +45,8 @@ int32_t calcite_v1_message_send_plugin(uint64_t ctx, const uint8_t* plugin_ptr, 
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `plugin` | `str` | The receiving plugin's ID. |
-| `channel` | `u32` | The channel. |
-| `payload` | `bytes` | The payload. |
+| `plugin` | `str` | 受信側プラグインの ID。 |
+| `channel` | `u32` | チャンネル。 |
+| `payload` | `bytes` | ペイロード。 |
 
 成功時は 0 を返します。

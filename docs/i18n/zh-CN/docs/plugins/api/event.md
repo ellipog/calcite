@@ -1,17 +1,17 @@
 ---
-title: Events
-description: The calcite_v1 functions in the event group.
+title: 事件
+description: calcite_v1 事件组中的函数。
 ---
 
-# Events
+# 事件
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-Subscribing to events, changing and cancelling the current one, and plugin-defined events.
+订阅事件、更改和取消当前事件，以及定义插件事件。
 
 ## event_subscribe
 
-Subscribes the plugin to an event. The host dispatches only events some plugin subscribed to, so an unused event costs nothing.
+让插件订阅事件。宿主只分发有插件订阅的事件，因此没有订阅者的事件不产生开销。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,14 +23,14 @@ int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priori
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `event` | `event` | The event's ID. |
-| `priority` | [`enum:Priority`](types.md#priority) | When the handler runs. |
+| `event` | `event` | 事件 ID。 |
+| `priority` | [`enum:Priority`](types.md#priority) | 处理程序运行的时机。 |
 
-结果： [`handle:subscription`](README.md#handles). The subscription.
+结果： [`handle:subscription`](README.md#handles). 订阅。
 
 ## event_cancel
 
-Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler uncancels it. Returns `denied` in an `observe` handler, or where this event can't be cancelled, such as a `block_break` that can't be. What a handler does is committed when it returns, whether or not the event ends up cancelled.
+取消当前事件或撤销取消。取消后会保持该状态，除非后续处理程序撤销。在 `observe` 处理程序中，或事件不可取消时（例如不可取消的 `block_break`），返回 `denied`。无论事件最终是否取消，处理程序的操作都会在它返回时提交。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -42,13 +42,13 @@ int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `cancelled` | `bool` | Whether it's cancelled. |
+| `cancelled` | `bool` | 是否取消。 |
 
 成功时返回 0。
 
 ## event_cancelled
 
-Whether the current event is cancelled so far.
+当前事件是否已被取消。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -62,7 +62,7 @@ int32_t calcite_v1_event_cancelled(uint64_t ctx);
 
 ## event_set_field
 
-Changes one of the current event's mutable fields, which later handlers see, and for a plugin event its firer too. Returns `denied` in an `observe` handler, for a plugin event's read-only field, or for a field that can't be changed any more, such as a `block_break`'s `drops` once some have spawned. For a plugin event, returns `not_found` for a field its schema doesn't name and `bad_argument` for a value whose NBT tag differs from the field's.
+修改当前事件的一个可变字段。后续处理程序可以看到更改；若是插件事件，触发者也能看到。在 `observe` 处理程序中、对插件事件的只读字段，或对已不能修改的字段（例如已经生成了部分掉落物的 `block_break` 的 `drops`），返回 `denied`。对于插件事件，模式中不存在的字段返回 `not_found`，NBT 标签类型不符的值返回 `bad_argument`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -74,14 +74,14 @@ int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `field` | `str` | The field's name. |
-| `value` | `bytes` | The new value, as the NBT tag its type uses. Empty leaves an optional field out; a plugin event's fields can't be left out. |
+| `field` | `str` | 字段名称。 |
+| `value` | `bytes` | 采用该类型对应 NBT 标签的新值。传空值可省略可选字段；插件事件的字段不能省略。 |
 
 成功时返回 0。
 
 ## event_define
 
-Defines a plugin event other plugins can subscribe to. An event keeps its ID across the plugin's live reloads: a new version that defines it again may add fields, and one that drops a field or changes a field's type or whether it's mutable isn't reloaded. Returns `bad_argument` for a bad name or schema, `conflict` for a name the plugin already defined in this load and `budget_exceeded` past 256 events a plugin defined in this run.
+定义可供其他插件订阅的插件事件。实时重载时事件 ID 不变。重新定义事件的新版本可以添加字段；如果删除字段或改变字段类型或可变性，则拒绝重载。名称或模式无效时返回 `bad_argument`，本次加载已定义同名事件时返回 `conflict`，本次运行中插件定义的事件超过 256 个时返回 `budget_exceeded`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -93,14 +93,14 @@ int32_t calcite_v1_event_define(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `name` | `str` | The event's name, in the plugin's namespace: 1 to 128 of `a-z`, `0-9`, `_`, `-` and `.`, as a service's. |
-| `schema` | `bytes` | An NBT compound with an entry for each field, at most 64: a compound with `type`, a string naming the field's type to subscribers, and `mutable`, a byte, 1 where subscribers may change the field with `event_set_field`. A field without `mutable` is read-only. |
+| `name` | `str` | 插件命名空间中的事件名称。与服务同样，可使用 `a-z`、`0-9`、`_`、`-` 和 `.`，长度为 1 至 128 个字符。 |
+| `schema` | `bytes` | 每个字段对应一个条目的 NBT 复合标签，最多 64 项。条目是复合标签，包含字符串 `type`（向订阅者声明字段类型）和字节 `mutable`（为 1 时，订阅者可用 `event_set_field` 修改字段）。没有 `mutable` 的字段为只读。 |
 
-结果： `u32`. The event's ID, at or above `plugin_event_base`.
+结果： `u32`. 事件 ID，不小于 `plugin_event_base`。
 
 ## event_fire
 
-Fires a plugin event the plugin defined, running its subscribers in this scope before it returns, in the order and with the cancelling built-in events have. Each handler runs as a service call does: capped at the firer's time left, at most 4 calls deep counting service calls and fires, and kept only if the firer's call succeeds. A handler refused for time, or whose plugin is in the chain already, is skipped. Returns `denied` for another plugin's event and in a `mob_ai` call, `on_unload` or a permission provider's call, `not_found` for an unknown one, `bad_argument` for a payload without exactly the schema's fields, by name, each once and in its shortest form, or with a raw zero byte in a string, whether or not anyone subscribes, and `wrong_phase` in `on_load`. The fields' types aren't checked.
+触发此插件定义的事件。在返回前，于当前作用域内运行订阅处理程序，使用与内置事件相同的顺序和取消机制。处理程序按服务调用的规则运行：不得超过触发者剩余时间，服务调用与事件触发的总深度最多 4 层，且只在触发者的调用成功时保留其操作。时间不足或其插件已在调用链中的处理程序会被跳过。触发其他插件的事件，或在 `mob_ai`、`on_unload` 或权限提供程序的调用中触发时，返回 `denied`。未知事件返回 `not_found`。负载必须按名称包含模式中的全部字段且不能有其他字段，每个字段只出现一次并采用最短形式，字符串不得含原始零字节；不符合要求时，无论是否有人订阅，都会返回 `bad_argument`。在 `on_load` 中返回 `wrong_phase`。不检查字段类型。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -112,14 +112,14 @@ int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* paylo
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `event` | `u32` | The ID `event_define` gave. |
-| `payload` | `bytes` | The fields, as an NBT compound with each of the schema's. |
+| `event` | `u32` | `event_define` 返回的 ID。 |
+| `payload` | `bytes` | 包含模式中每个字段的 NBT 复合标签。 |
 
-结果： `bytes`. One byte, 1 where the event ended cancelled and 0 where not, then its fields as the handlers left them, as an NBT compound: the payload's own bytes where no handler set one.
+结果： `bytes`. 先返回一个字节（事件最终取消为 1，否则为 0），随后返回处理完成后以 NBT 复合标签表示的字段。未被任何处理程序设置的字段保留负载中的原始字节。
 
 ## event_lookup
 
-Finds another plugin's event by its name, to subscribe to with `event_subscribe`. The plugin that defines it loads first where the caller depends on it, hard or soft. Returns `not_found` where that plugin isn't loaded or defines no such event.
+按名称查找另一个插件的事件，以便用 `event_subscribe` 订阅。若调用方对定义插件有硬依赖或软依赖，定义插件先加载。插件未加载或未定义该事件时返回 `not_found`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -131,7 +131,7 @@ int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t 
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `plugin` | `str` | The defining plugin's ID. |
-| `name` | `str` | The event's name. |
+| `plugin` | `str` | 定义该事件的插件 ID。 |
+| `name` | `str` | 事件名称。 |
 
-结果： `u32`. The event's ID.
+结果： `u32`. 事件 ID。

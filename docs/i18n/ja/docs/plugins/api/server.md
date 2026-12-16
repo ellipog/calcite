@@ -1,17 +1,17 @@
 ---
-title: Server, time and randomness
-description: The calcite_v1 functions in the server group.
+title: サーバー、時刻、乱数
+description: calcite_v1 のサーバーグループの関数。
 ---
 
-# Server, time and randomness
+# サーバー、時刻、乱数
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-Game time, the tick's wall clock, the player directory, broadcasts and the plugin's own deterministic random streams (D44).
+ゲーム内時間、ティックの実時刻、プレイヤーディレクトリ、ブロードキャスト、プラグイン固有の決定的乱数ストリーム (D44)。
 
 ## server_tick
 
-Ticks since the world was created, vanilla's game time.
+ワールド作成からのティック数。バニラのゲーム内時間です。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -21,11 +21,11 @@ Ticks since the world was created, vanilla's game time.
 int32_t calcite_v1_server_tick(uint64_t ctx, int64_t* out);
 ```
 
-結果: `i64`. The game time.
+結果: `i64`. ゲーム内時間。
 
 ## server_now_millis
 
-The wall clock read once at the start of this tick and recorded in the input log, so every caller in a tick sees the same time and `--replay` reproduces it (D44).
+ティック開始時に一度だけ読み取って入力ログに記録した実時刻。同じティックの呼び出し元には同じ時刻が見え、`--replay` でも再現されます (D44)。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -35,11 +35,11 @@ The wall clock read once at the start of this tick and recorded in the input log
 int32_t calcite_v1_server_now_millis(uint64_t ctx, int64_t* out);
 ```
 
-結果: `i64`. Milliseconds since the Unix epoch.
+結果: `i64`. Unix エポックからのミリ秒数。
 
 ## server_players
 
-The player directory as of the start of this tick, in a fixed order.
+このティックの開始時点のプレイヤーディレクトリ。順序は固定です。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -49,11 +49,11 @@ The player directory as of the start of this tick, in a fixed order.
 int32_t calcite_v1_server_players(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-結果: [`layouts:PlayerInfo`](types.md#playerinfo). One record per online player.
+結果: [`layouts:PlayerInfo`](types.md#playerinfo). オンラインプレイヤーごとに 1 レコード。
 
 ## server_broadcast
 
-Sends a system message to every online player, or every one with a permission. It fans out at the barrier, in the same tick.
+すべてのオンラインプレイヤー、または指定権限を持つオンラインプレイヤーにシステムメッセージを送ります。同じティックのバリアで配信します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -65,14 +65,14 @@ int32_t calcite_v1_server_broadcast(uint64_t ctx, const uint8_t* text_ptr, size_
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `text` | `bytes` | The message, as an NBT text component. |
-| `permission` | `str` | The permission node a player needs, or empty for everyone. |
+| `text` | `bytes` | NBT テキストコンポーネントで表したメッセージ。 |
+| `permission` | `str` | プレイヤーに必要な権限ノード。空なら全員が対象です。 |
 
 成功時は 0 を返します。
 
 ## server_protocol
 
-The protocol version this server speaks.
+サーバーが使用するプロトコルのバージョン。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -82,11 +82,11 @@ The protocol version this server speaks.
 int32_t calcite_v1_server_protocol(uint64_t ctx, uint32_t* out);
 ```
 
-結果: `u32`. The protocol version number.
+結果: `u32`. プロトコルのバージョン番号。
 
 ## server_game_version
 
-The Minecraft version this server runs, such as `26.4`.
+サーバーが稼働している Minecraft バージョン。例: `26.4`。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -96,11 +96,11 @@ The Minecraft version this server runs, such as `26.4`.
 int32_t calcite_v1_server_game_version(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-結果: `str`. The version name.
+結果: `str`. バージョン名。
 
 ## random_u64
 
-The next value from the plugin's own random stream in this region, the global instance, or this chunk stage, seeded deterministically (D44).
+このリージョン、グローバルインスタンス、またはこのチャンク段階でのプラグイン固有の乱数ストリームの次の値。シードは決定的です (D44)。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -110,11 +110,11 @@ The next value from the plugin's own random stream in this region, the global in
 int32_t calcite_v1_random_u64(uint64_t ctx, uint64_t* out);
 ```
 
-結果: `u64`. 64 random bits.
+結果: `u64`. 64 ビットの乱数。
 
 ## random_bytes
 
-Bytes from the same stream as `random_u64`.
+`random_u64` と同じ乱数ストリームのバイト列。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -126,6 +126,6 @@ int32_t calcite_v1_random_bytes(uint64_t ctx, uint32_t len, uint8_t* out_ptr, si
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `len` | `u32` | How many bytes. |
+| `len` | `u32` | バイト数。 |
 
-結果: `bytes`. `len` random bytes.
+結果: `bytes`. `len` バイトの乱数。
