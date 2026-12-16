@@ -87,6 +87,18 @@ pub fn analog_output<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32,
         // Its `outputSignal`, as its tick left it (CAL-412).
         return r.heart_output(x, y, z)
     }
+    if kind == "AbstractFurnaceBlock" or kind == "BarrelBlock" or kind == "BrewingStandBlock" or kind == "DispenserBlock" or kind == "HopperBlock" or kind == "ShulkerBoxBlock" or kind == "DecoratedPotBlock" {
+        if r.block_entity_waits(x, y, z) {
+            fail Thrown { exception: BLOCK_ENTITY_WAITING, message: "{x} {y} {z}" }
+        }
+        let size = container_size(f.block_entity_kind(block) ?? String())
+        if size == 0 {
+            return 0
+        }
+        if let signal = r.container_signal(f, block, size, x, y, z) {
+            return signal
+        }
+    }
     // Those of the block entity.
     let tags = try own_block_entity(f, r, block, x, y, z)
     if kind == "ChestBlock" {
@@ -98,10 +110,11 @@ pub fn analog_output<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32,
         if size == 0 {
             return 0
         }
+        if let signal = container_signal_of(f, tags, size) {
+            return signal
+        }
         try check_loot(tags, x, y, z)
-        var stacks = Stacks.of(size)
-        stacks.add(f, tags, 0, size)
-        return stacks.signal()
+        return 0
     }
     if kind == "CrafterBlock" {
         // `CrafterBlockEntity.getRedstoneSignal`: its slots that hold something or are disabled.
@@ -267,6 +280,22 @@ fn check_loot(tags: JavaHashMap<String, Tag>, x: i32, y: i32, z: i32) ! Thrown {
     }
 }
 
+pub fn container_signal_of(f: Facts, tags: JavaHashMap<String, Tag>, size: usize) -> i32? {
+    if tags.contains("LootTable") {
+        return none
+    }
+    var stacks = Stacks.of(size)
+    stacks.add(f, tags, 0, size)
+    return some(stacks.signal())
+}
+
+pub fn container_id_matches(f: Facts, block: u32, tags: JavaHashMap<String, Tag>) -> bool {
+    if let Tag.Str(id) = tags.find("id") {
+        return f.block_entity_kind_is(block, id)
+    }
+    return f.block_entity_type(block) < 0
+}
+
 // What a container's slots hold, for `getRedstoneSignalFromContainer`: each slot's count and the
 // most it holds of its item, `Container.getMaxStackSize`, the least of 99 and the stack's.
 struct Stacks {
@@ -278,6 +307,9 @@ struct Stacks {
 impl Stacks {
     fn of(size: usize) -> Stacks {
         var s = Stacks { filled: List<bool>(), counts: List<i32>(), most: List<i32>() }
+        s.filled.reserve(size)
+        s.counts.reserve(size)
+        s.most.reserve(size)
         for _ in 0..size {
             s.filled.push(false)
             s.counts.push(0)
@@ -325,27 +357,25 @@ impl Stacks {
     // A stack at slot `at`, unless it's empty: its `count`, and the most of it, its
     // `max_stack_size` as its components have it, else its item's.
     fn put(mut self, f: Facts, stack: JavaHashMap<String, Tag>, at: usize) {
-        let id = text_at(stack, "id") ?? String("minecraft:air")
         let count = int_at(stack, "count") ?? 1
-        if id == "minecraft:air" or count <= 0 {
-            return
-        }
-        var most = f.max_stack_size(id)
-        if stack.contains("components") {
-            match stack["components"] {
-                Tag.Compound(c) => {
-                    if c.contains("minecraft:max_stack_size") {
-                        most = int_at(c, "minecraft:max_stack_size") ?? most
-                    } else if c.contains("!minecraft:max_stack_size") {
-                        most = 1
-                    }
-                },
-                _ => {},
+        if let Tag.Str(id) = stack.find("id") {
+            if id == "minecraft:air" or count <= 0 {
+                return
             }
+            var most = f.max_stack_size(id)
+            if let Tag.Compound(c) = stack.find("components") {
+                if let value = c.find("minecraft:max_stack_size") {
+                    if let Tag.Int(max) = value {
+                        most = max
+                    }
+                } else if c.contains("!minecraft:max_stack_size") {
+                    most = 1
+                }
+            }
+            self.filled[at] = true
+            self.counts[at] = count
+            self.most[at] = most.min(99)
         }
-        self.filled[at] = true
-        self.counts[at] = count
-        self.most[at] = most.min(99)
     }
 
     // `AbstractContainerMenu.getRedstoneSignalFromContainer`: the share of each slot full, added
@@ -369,31 +399,45 @@ pub fn slots_signal(f: Facts, slots: List<Tag?>) -> i32 {
         return 0
     }
     var any = false
+    var sum: f32 = 0.0
     for i in 0..slots.len() {
-        if slots[i] != none {
-            any = true
-            break
+        let slot = slots[i] else continue
+        any = true
+        if let Tag.Compound(stack) = slot {
+            let count = int_at(stack, "count") ?? 1
+            if let Tag.Str(id) = stack.find("id") {
+                if id == "minecraft:air" or count <= 0 {
+                    continue
+                }
+                var most = f.max_stack_size(id)
+                if let Tag.Compound(c) = stack.find("components") {
+                    if let value = c.find("minecraft:max_stack_size") {
+                        if let Tag.Int(max) = value {
+                            most = max
+                        }
+                    } else if c.contains("!minecraft:max_stack_size") {
+                        most = 1
+                    }
+                }
+                most = most.min(99)
+                sum = sum + f32.nearest(count) / f32.nearest(most)
+            }
         }
     }
     if not any {
         return 0
     }
-    var s = Stacks.of(slots.len())
-    for i in 0..slots.len() {
-        let stack = slots[i].copy() else continue
-        if let Tag.Compound(m) = stack {
-            s.put(f, m, i)
-        }
-    }
-    return s.signal()
+    let share = sum / f32.nearest(i32.wrap(slots.len()))
+    return floor_f32(share * 14.0) + if share > 0.0 { 1 } else { 0 }
 }
+
+const COPPER_GOLEM_POSES: [str; 4] = ["standing", "sitting", "running", "star"]
 
 // `CopperGolemStatueBlock.Pose`'s ordinal, the statue's `copper_golem_pose`.
 fn pose_of(f: Facts, state: u32) -> i32 {
-    let pose = f.get_name(state, String("copper_golem_pose")) ?? String("standing")
-    let poses: List<str> = ["standing", "sitting", "running", "star"]
-    for i in 0..poses.len() {
-        if pose == String(poses[i]) {
+    let pose = f.get_name(state, "copper_golem_pose") ?? String("standing")
+    for i in 0..COPPER_GOLEM_POSES.len() {
+        if pose == COPPER_GOLEM_POSES[i] {
             return i32.wrap(i)
         }
     }
@@ -413,7 +457,8 @@ fn own_block_entity<R: BlockAccess>(f: Facts, r: R, block: u32, x: i32, y: i32, 
         _ => return JavaHashMap<String, Tag>(),
     }
     let kind = f.block_entity_kind(block) else return JavaHashMap<String, Tag>()
-    if (text_at(tags, "id") ?? String()) != kind {
+    let has_string_id = if let Tag.Str(_) = tags.find("id") { true } else { false }
+    if not text_is(tags, "id", kind) and (not kind.is_empty() or has_string_id) {
         return JavaHashMap<String, Tag>()
     }
     return tags
@@ -444,7 +489,7 @@ pub fn book_pages(tags: JavaHashMap<String, Tag>) -> i32? {
             }
         }
     }
-    if (text_at(book, "id") ?? String()) == "minecraft:writable_book" and not patch.contains("!minecraft:writable_book_content") {
+    if text_is(book, "id", "minecraft:writable_book") and not patch.contains("!minecraft:writable_book_content") {
         return some(0)
     }
     return none
@@ -461,21 +506,22 @@ fn unimplemented(what: own String) -> Thrown {
 }
 
 fn int_at(tags: JavaHashMap<String, Tag>, key: str) -> i32? {
-    if not tags.contains(key) {
-        return none
+    if let Tag.Int(v) = tags.find(key) {
+        return some(v)
     }
-    return match tags[key] {
-        Tag.Int(v) => some(v),
-        _ => none,
-    }
+    return none
 }
 
-fn text_at(tags: JavaHashMap<String, Tag>, key: str) -> String? {
-    if not tags.contains(key) {
-        return none
+pub fn text_at(tags: JavaHashMap<String, Tag>, key: str) -> String? {
+    if let Tag.Str(s) = tags.find(key) {
+        return some(s.copy())
     }
-    return match tags[key] {
-        Tag.Str(s) => some(s.copy()),
-        _ => none,
+    return none
+}
+
+pub fn text_is(tags: JavaHashMap<String, Tag>, key: str, want: String) -> bool {
+    if let Tag.Str(s) = tags.find(key) {
+        return s == want
     }
+    return false
 }

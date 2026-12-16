@@ -39,7 +39,7 @@ import std.process.{Command, current_exe}
 import std.time.{Instant}
 import std.zip.{Writer as ZipWriter, Zip}
 import test.cal_1580.{before_delivery, player_owner, tagged as tagged_entity}
-import test.support.hostile.{Rig, answer, load_vanilla_data, named, open_server, open_server_on, packet, stopped, use_item, with_registries}
+import test.support.hostile.{Rig, answer, load_vanilla_data, named, open_server, open_server_on, packet, stopped, use_item, use_on, with_registries}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.advancements.{Advancement, Advancements, Progress, SentAdvancements}
 import world.dragon.{BODY as DRAGON_BODY}
@@ -47,9 +47,9 @@ import world.states.{StateCodec}
 import world.pos.{BlockPos}
 
 const GEMS: str = #"
-import calcite.{AbiError, Entity, GlobalCtx, Inventory, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx, Vec3, World}
+import calcite.{AbiError, DATA_OWNER_PLAYER, Entity, GlobalCtx, Inventory, LIFETIME_SESSION, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx, STATUS_STALE_HANDLE, Vec3, World}
 import calcite.attrs.{on, plugin}
-import calcite.kit.{Event, Part}
+import calcite.kit.{Event, Part, from_bytes}
 import std.nbt.{Tag, encode_any, parse_snbt}
 
 @plugin(id: "gems")
@@ -57,6 +57,7 @@ pub struct Gems {
     content: Content
     join: Join
     consumed: Consumed
+    opened: Opened
     use_block: UseBlock
     use_entity: UseEntity
     inventory_click: InventoryClick
@@ -67,9 +68,9 @@ pub struct Gems {
 
 pub struct Content {}
 
-fn nbt(snbt: str) -> List<u8> {
+fn nbt(snbt: String) -> List<u8> {
     var out = List<u8>()
-    match parse_snbt(String(snbt)) {
+    match parse_snbt(snbt) {
         ok(t) => encode_any(t, mut out),
         err(_) => {},
     }
@@ -77,7 +78,7 @@ fn nbt(snbt: str) -> List<u8> {
 }
 
 fn status(ctx: GlobalCtx, name: str, definition: str) -> String {
-    return match ctx.registry_register(REGISTRY_ITEM, String(name), nbt(definition)) {
+    return match ctx.registry_register(REGISTRY_ITEM, String(name), nbt(String(definition))) {
         ok(_) => String("ok"),
         err(x) => String(x.name()),
     }
@@ -137,11 +138,63 @@ pub fn consumed(ctx: RegionCtx, e: Event) ! AbiError {
     try ctx.log(LOG_LEVEL_INFO, "consumed {id} {count}")
 }
 
+@on("container_open")
+pub fn opened(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let where = try ctx.player_location(player)
+    if where.x != 0.5 { return }
+    let raw = e.get<u64>("inventory") else fail AbiError { code: -1 }
+    let bag = Inventory { raw: raw }
+    let previous = try ctx.data_read(DATA_OWNER_PLAYER, player.raw, LIFETIME_SESSION, "PreviousContainer")
+    if not previous.is_empty() {
+        let Tag.Compound(kept) = try from_bytes(previous) else fail AbiError { code: -1 }
+        let Tag.Long(handle) = kept["handle"] else fail AbiError { code: -1 }
+        let err(fault) = ctx.inventory_size(Inventory { raw: u64.wrap(handle) }) else fail AbiError { code: -1 }
+        if fault.code != STATUS_STALE_HANDLE { fail AbiError { code: -1 } }
+    } else if not e.fields.contains(String("pos")) {
+        fail AbiError { code: -1 }
+    }
+    try ctx.data_write(DATA_OWNER_PLAYER, player.raw, LIFETIME_SESSION, "PreviousContainer", nbt("\{handle:{raw}L\}"))
+    let size = try ctx.inventory_size(bag)
+    let write = match ctx.inventory_set(bag, 0, []) {
+        ok => String("ok"),
+        err(x) => String(x.name()),
+    }
+    var filled = 0
+    for i in 0..size {
+        let bytes = try ctx.inventory_get(bag, u32.wrap(i))
+        if bytes.is_empty() { continue }
+        let Tag.Compound(stack) = try from_bytes(bytes) else fail AbiError { code: -1 }
+        let Tag.String(id) = stack["id"] else fail AbiError { code: -1 }
+        if id != "minecraft:air" { filled += 1 }
+    }
+    if let Tag.IntArray(pos) = e.fields.find(String("pos")) {
+        if pos[0] == 3 {
+            var to = try ctx.player_location(player)
+            to.x = 12.5
+            try ctx.player_teleport(player, to)
+        } else {
+            try Event.cancel(ctx, true)
+        }
+        try ctx.log(LOG_LEVEL_INFO, "opened {pos[0]} {pos[1]} {pos[2]} {size} {filled} {write}")
+    } else {
+        if size == 2 {
+            var to = try ctx.player_location(player)
+            to.x = 12.5
+            try ctx.player_teleport(player, to)
+        } else if size == 3 or filled == 0 {
+            try Event.cancel(ctx, true)
+        }
+        try ctx.log(LOG_LEVEL_INFO, "opened entity {size} {filled} {write}")
+    }
+}
+
 @on("player_interact_block")
 pub fn use_block(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else fail AbiError { code: -1 }
     _ = try ctx.player_location(player)
     let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    if pos[0] != 1 { return }
     let Tag.Int(face) = e.fields["face"] else fail AbiError { code: -1 }
     let Tag.Int(hand) = e.fields["hand"] else fail AbiError { code: -1 }
     if pos[2] == 2 { try Event.cancel(ctx, true) }
@@ -157,7 +210,8 @@ pub fn use_block(ctx: RegionCtx, e: Event) ! AbiError {
 @on("player_interact_entity")
 pub fn use_entity(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else fail AbiError { code: -1 }
-    _ = try ctx.player_location(player)
+    let where = try ctx.player_location(player)
+    if where.x == 0.5 { return }
     let Tag.Long(raw) = e.fields["entity"] else fail AbiError { code: -1 }
     if raw == 0 { fail AbiError { code: -1 } }
     let Tag.Int(hand) = e.fields["hand"] else fail AbiError { code: -1 }
@@ -654,6 +708,129 @@ fn consume(rig: mut Rig, at: usize, runtime: String) {
     }
 }
 
+fn open_containers(rig: mut Rig, at: usize, runtime: String) {
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.tick()
+    rig.accept_pending(at)
+    rig.console(#"setblock 2 -60 0 minecraft:chest{LootTable:"minecraft:chests/abandoned_mineshaft",LootTableSeed:42L}"#)
+    rig.tick()
+    _ = lines(mut rig)
+    let table = answer(mut rig, "data get block 2 -60 0 LootTable")
+    assert(table.contains("abandoned_mineshaft"), "{runtime}: the chest starts without a loot table: {table}")
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.client = 0 }
+    let before = kept_count(rig, at)
+    rig.send(at, use_on(BlockPos { x: 2, y: -60, z: 0 }, 5))
+    rig.tick()
+    let heard = lines(mut rig)
+    assert(heard.len() == 1, "{runtime}: block container notices: {heard}")
+    let words = heard[0].split(" ")
+    assert(words.len() == 7 and heard[0].starts_with("opened 2 -60 0 27 ") and words[5] != "0" and words[6] == "denied", "{runtime}: block snapshot: {heard}")
+    if let d = rig.server.driver.value {
+        assert(d.host.plugins[0].guard.client != 0 and d.host.client == 0, "{runtime}: container opening did not use and clear the client budget")
+    } else {
+        panic("{runtime}: no plugins")
+    }
+    let saved_items = answer(mut rig, "data get block 2 -60 0 Items")
+    assert(saved_items.contains("id:"), "{runtime}: loot did not remain after cancellation: {saved_items}")
+    let after = answer(mut rig, "data get block 2 -60 0 LootTable")
+    assert(not after.contains("abandoned_mineshaft"), "{runtime}: the chest kept its loot table")
+    check_open_packets(rig, at, before, false, runtime)
+
+    rig.console("setblock 3 -60 0 minecraft:barrel")
+    rig.tick()
+    let before_move = kept_count(rig, at)
+    rig.send(at, use_on(BlockPos { x: 3, y: -60, z: 0 }, 6))
+    rig.tick()
+    assert(lines(mut rig) == ["opened 3 -60 0 27 0 denied"], "{runtime}: allowing handler did not teleport")
+    let moved = answer(mut rig, "data get entity Steve Pos[0]")
+    assert(moved.contains("12.5"), "{runtime}: allowing handler did not move Steve: {moved}")
+    check_open_packets(rig, at, before_move, false, runtime, require_sync: false)
+    rig.accept_pending(at)
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.tick()
+    rig.accept_pending(at)
+
+    rig.console(#"summon minecraft:chest_minecart 0.5 -60 2.5 {Tags:["opencart"],Items:[{Slot:0b,id:"minecraft:diamond",count:1}]}"#)
+    rig.tick()
+    let cart = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
+    let before_cart = kept_count(rig, at)
+    rig.send(at, packet(ServerboundInteract { entity_id: cart, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    assert(lines(mut rig) == ["opened entity 27 1 denied"], "{runtime}: did not read the entity snapshot")
+    check_open_packets(rig, at, before_cart, true, runtime)
+    rig.console("kill @e[tag=opencart]")
+    rig.console("summon minecraft:chest_minecart 0.5 -60 2.5")
+    rig.tick()
+    let empty_cart = rig.clients[at].seen[rig.clients[at].seen.len() - 1]
+    let before_empty = kept_count(rig, at)
+    rig.send(at, packet(ServerboundInteract { entity_id: empty_cart, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    assert(lines(mut rig) == ["opened entity 27 0 denied"], "{runtime}: cancelled minecart callback")
+    check_open_packets(rig, at, before_empty, false, runtime)
+
+    rig.console("effect give Steve minecraft:hero_of_the_village 60 0")
+    rig.console(#"summon villager 1.5 -60 1.5 {Tags:["shop"],NoAI:1b,VillagerData:{type:"minecraft:plains",profession:"minecraft:farmer",level:1},Offers:{Recipes:[{buy:{id:"minecraft:wheat",count:20},sell:{id:"minecraft:emerald",count:1},specialPrice:2}]}}"#)
+    rig.tick()
+    let merchant = tagged_entity(rig, String("shop")).id
+    let before_offers = answer(mut rig, "data get entity @e[tag=shop,limit=1] Offers")
+    assert(before_offers.contains("specialPrice: 2"), "{runtime}: villager did not start with the fixture price: {before_offers}")
+    let before_trade = kept_count(rig, at)
+    for _ in 0..2 {
+        rig.send(at, packet(ServerboundInteract { entity_id: merchant, hand: 0, rest: [0u8, 0u8] }, State.Play))
+        rig.tick()
+        let notices = lines(mut rig)
+        assert(notices == ["opened entity 3 0 denied"], "{runtime}: cancelled merchant must still be available to trade: {notices}")
+    }
+    let after_offers = answer(mut rig, "data get entity @e[tag=shop,limit=1] Offers")
+    assert(after_offers == before_offers, "{runtime}: cancelling repriced the villager: {before_offers}, {after_offers}")
+    check_open_packets(rig, at, before_trade, false, runtime)
+
+    rig.console(#"summon minecraft:camel 0.5 -60 2.5 {Tags:["openmount"],NoAI:1b}"#)
+    rig.tick()
+    let mount = tagged_entity(rig, String("openmount")).id
+    let before_mount = kept_count(rig, at)
+    rig.send(at, packet(ServerboundInteract { entity_id: mount, hand: 0, rest: [0u8, 1u8] }, State.Play))
+    rig.tick()
+    assert(lines(mut rig) == ["opened entity 2 0 denied"], "{runtime}: allowing mount callback")
+    let mounted_move = answer(mut rig, "data get entity Steve Pos[0]")
+    assert(mounted_move.contains("12.5"), "{runtime}: allowing mount handler did not move Steve: {mounted_move}")
+    check_open_packets(rig, at, before_mount, false, runtime, require_sync: false)
+    rig.accept_pending(at)
+}
+
+fn exercise_containers(dir: String, runtime: String) {
+    let scene = join(dir.copy(), "container-scene")
+    copy_dir_all(join(dir, "plugins"), join(scene.copy(), "plugins"))!
+    let (started, _, _) = start(scene, runtime)
+    var rig = started
+    let at = rig.configure(String("Steve"))
+    rig.clients[at].play_bytes = some([])
+    rig.finish_join(at)
+    rig.console(String("gamemode survival Steve"))
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:glass_bottle"))
+    rig.tick()
+    open_containers(mut rig, at, runtime)
+    stopped(mut rig)
+}
+
+fn check_open_packets(rig: Rig, at: usize, from: usize, allowed: bool, runtime: String, require_sync: bool = true) {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let raw = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
+    var opened = false
+    var synced = false
+    for i in from..raw.len() {
+        let (id, payload) = raw[i].copy()
+        let name = names[usize.wrap(id)].copy()
+        if name == "open_screen" or name == "mount_screen_open" { opened = true }
+        if not allowed { assert(name != "merchant_offers", "{runtime}: merchant offers sent without opening") }
+        if name == "container_set_content" {
+            var rd = Reader.new(payload)
+            if (rd.varint()! != 0) == allowed { synced = true }
+        }
+    }
+    assert(opened == allowed and (not require_sync or synced), "{runtime}: allowed {allowed}, menu sent {opened}, contents sent {synced}")
+}
+
 fn use_block_at(z: i32, sequence: i32) -> List<u8> {
     return packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 1, y: -60, z: z }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: sequence }, State.Play)
 }
@@ -1040,7 +1217,7 @@ fn exercise(dir: String, runtime: String) {
 }
 
 fn build(dir: String, wasm: bool) {
-    assert(build_plugin(dir, "gems", String(GEMS), "\"events\", \"world_write\", \"registries\"", wasm), "gems: building the fixture needs calx")
+    assert(build_plugin(dir, "gems", String(GEMS), "\"events\", \"world_write\", \"registries\", \"persistence\"", wasm), "gems: building the fixture needs calx")
 }
 
 const ASSET_PLUGIN: str = #"
@@ -1237,7 +1414,10 @@ pub fn main() {
             else if step == "bind-replay" { replay_pack_bind_failure(dir, runtime) }
             else { resource_pack_case(dir, runtime, step == "again") }
         }
-        else { exercise(dir, runtime) }
+        else {
+            exercise(dir.copy(), runtime)
+            exercise_containers(dir, runtime)
+        }
         return
     }
     let prebuilt = variable("CALCITE_VANILLA_ITEMS_FIXTURES")

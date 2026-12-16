@@ -1466,7 +1466,7 @@ pub struct LivingFacts {
     pub zero_damage_knockback: List<String> = List<String>()
     /// `#minecraft:sulfur_cube_swallowable` (CAL-402, CAL-1454): items a dispenser's
     /// `equip_sulfur_cube` behavior feeds to a sulfur cube.
-    pub sulfur_swallowable: List<String> = List<String>()
+    pub sulfur_swallowable: Shared<List<String>> = Shared(List<String>())
     pub tempt_range: u32
     /// The attribute `waypoint_transmit_range`, which a living entity's tick end reads (CAL-490).
     pub waypoint_transmit: u32
@@ -1501,6 +1501,11 @@ pub struct LivingFacts {
     pub suffocation: BlockSet
     /// `#fall_damage_resetting` (26.4), checked in `Entity.onInsideBlock` with `center_inside`.
     pub fall_resetting: BlockSet
+    /// The end portal, end gateway and nether portal, which forget a player's fall as they are
+    /// inside them, `ServerPlayer.isFallDamageResettingPortal` (26.4).
+    pub end_portal: u32
+    pub end_gateway: u32
+    pub nether_portal: u32
     /// The blocks a hoglin keeps away from, `minecraft:hoglin_repellents` (CAL-200).
     pub hoglin_repellents: BlockSet
     /// The blocks a piglin keeps away from, `minecraft:piglin_repellents`, a soul campfire only lit
@@ -1861,6 +1866,9 @@ impl LivingFacts {
             combination_step: f.tag_or_empty(String("minecraft:combination_step_sound_blocks")),
             suffocation: f.tag_or_empty(String("minecraft:causes_suffocation")),
             fall_resetting: f.tag_or_empty(String("minecraft:fall_damage_resetting")),
+            end_portal: f.block_named(String("minecraft:end_portal")) ?? u32.MAX,
+            end_gateway: f.block_named(String("minecraft:end_gateway")) ?? u32.MAX,
+            nether_portal: f.block_named(String("minecraft:nether_portal")) ?? u32.MAX,
             hoglin_repellents: f.tag_or_empty(String("minecraft:hoglin_repellents")),
             piglin_repellents: f.tag_or_empty(String("minecraft:piglin_repellents")),
             cats_lie_on: f.tag_or_empty(String("minecraft:cats_can_lie_on")),
@@ -5870,7 +5878,7 @@ impl Living {
                 if self.strider_steps and self.body.in_lava() {
                     sound = String("entity.strider.step_lava")
                 } else if let sandy = self.sand_step {
-                    if f.in_set(state, f.tag(String("minecraft:camel_sand_step_sound_blocks"))) {
+                    if f.in_tag(state, "minecraft:camel_sand_step_sound_blocks") {
                         sound = sandy.copy()
                     }
                 }
@@ -6147,10 +6155,9 @@ impl Living {
         // it doesn't read, as `clearSleepingPos` clears it.
         var slept: (i32, i32, i32)? = none
         if tag.contains("sleeping_pos") {
-            if let at = tag["sleeping_pos"].int_stream() {
-                if at.len() == 3 {
-                    slept = some((at[0], at[1], at[2]))
-                }
+            var error: String? = none
+            if let at = tag["sleeping_pos"].fixed_ints(3, mut error) {
+                slept = some((at[0], at[1], at[2]))
             }
         }
         if let at = slept {
@@ -6827,7 +6834,7 @@ impl ArmorStand {
             self.living.tell_met(told.before(i), sounds.len())
             if i.block {
                 c.advance(i.step)
-                if i.center_inside and f.in_set(i.state, lf.fall_resetting) {
+                if i.center_inside and forgets_fall(lf, f, i.state, self.living.body.player, self.living.body.portal) {
                     self.living.body.reset_fall()
                 }
                 match self.living.touch(f, i, mut c) {
@@ -7611,13 +7618,14 @@ fn float_or(tag: JavaHashMap<String, Tag>, key: str, fallback: f32) -> f32 {
     return tag[key].number_float() ?? fallback
 }
 
-/// The three numbers saved as `key`, as `Vec3.CODEC` reads them, or none.
+/// The three numbers saved as `key`, as `Vec3.CODEC` reads them, the first three of a longer list
+/// as its fixed-size partial value, or none.
 pub fn vec3_of(tag: JavaHashMap<String, Tag>, key: str) -> (f64, f64, f64)? {
     if not tag.contains(key) {
         return none
     }
     let Tag.List(items) = tag[key] else return none
-    if items.len() != 3 {
+    if items.len() < 3 {
         return none
     }
     let x = items[0].number_double() else return none
@@ -7627,8 +7635,9 @@ pub fn vec3_of(tag: JavaHashMap<String, Tag>, key: str) -> (f64, f64, f64)? {
 }
 
 // An armor stand's poses as `ArmorStandPose.CODEC` reads them: each of the six its default where
-// it's missing, else three floats, each within a turn, `Rotations`; none where one's there but
-// isn't three numbers, which fails the whole.
+// it's missing, else three floats, each within a turn, `Rotations`; the first three of a longer
+// list as its fixed-size partial value; none where one's there but isn't three numbers, which
+// fails the whole.
 fn read_poses(t: Tag) -> List<(f32, f32, f32)>? {
     let Tag.Compound(m) = t else return none
     let names: List<str> = ["Head", "Body", "LeftArm", "RightArm", "LeftLeg", "RightLeg"]
@@ -7638,11 +7647,11 @@ fn read_poses(t: Tag) -> List<(f32, f32, f32)>? {
             continue
         }
         let Tag.List(items) = m[names[i]] else return none
-        if items.len() != 3 {
+        if items.len() < 3 {
             return none
         }
         var v = List<f32>()
-        for item in items {
+        for item in items[0..3] {
             let n = item.number_float() else return none
             v.push(if n - n == 0.0f32 { n % 360.0f32 } else { 0.0f32 })
         }
@@ -8278,4 +8287,18 @@ pub fn same_worn(a: List<Tag?>, b: List<Tag?>) -> bool {
         }
     }
     return true
+}
+
+/// Whether being inside `state` forgets a fall: a block in `#fall_damage_resetting`,
+/// `Entity.onInsideBlock`, or, for a player, `ServerPlayer.isFallDamageResettingPortal` (26.4):
+/// an end portal or gateway, or a nether portal where it takes no wait, `portal`.
+pub fn forgets_fall(lf: LivingFacts, f: Facts, state: u32, player: bool, portal: bool) -> bool {
+    if f.in_set(state, lf.fall_resetting) {
+        return true
+    }
+    if not player {
+        return false
+    }
+    let block = f.block(state)
+    return block == lf.end_portal or block == lf.end_gateway or (portal and block == lf.nether_portal)
 }
