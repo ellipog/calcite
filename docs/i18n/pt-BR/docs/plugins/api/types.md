@@ -833,3 +833,51 @@ A resposta da operação `neighbor_changed` de `block_rules`. 8 bytes, com alinh
 | --- | --- | --- | --- |
 | `action` | `u32` | 0 | O valor de `BlockRuleAction`. |
 | `state` | `u32` | 4 | Com `set`, o ID de estado de bloco em tempo de execução que o bloco assume. Nos demais casos, é ignorado. |
+
+### FluidTickCall
+
+Tick agendado que corresponde ao fluido atual. 40 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Identificador do mundo. |
+| `x` | `i32` | 8 | Coordenada X do bloco. |
+| `y` | `i32` | 12 | Coordenada Y do bloco. |
+| `z` | `i32` | 16 | Coordenada Z do bloco. |
+| `state` | `u32` | 20 | ID de estado de bloco em execução. |
+| `fluid` | `u32` | 24 | ID no registro de fluidos. |
+| `amount` | `i32` | 28 | Quantidade de 1 a 8. |
+| `flags` | `u32` | 32 | Bit 0: fonte. Sem fonte, 8 indica queda. |
+| `reserved` | `u32` | 36 | Zero. |
+
+### FluidSpreadCall
+
+Destino selecionado em um tick de fluido agendado. 56 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | Identificador do mundo. |
+| `x` | `i32` | 8 | Coordenada X da origem. |
+| `y` | `i32` | 12 | Coordenada Y da origem. |
+| `z` | `i32` | 16 | Coordenada Z da origem. |
+| `to_x` | `i32` | 20 | Coordenada X do destino. |
+| `to_y` | `i32` | 24 | Coordenada Y do destino. |
+| `to_z` | `i32` | 28 | Coordenada Z do destino. |
+| `state` | `u32` | 32 | ID do estado de bloco de origem. |
+| `to_state` | `u32` | 36 | ID do estado de bloco de destino. |
+| `fluid` | `u32` | 40 | ID do fluido proposto. |
+| `amount` | `i32` | 44 | Quantidade proposta. |
+| `flags` | `u32` | 48 | Bit 0: fonte proposta. |
+| `direction` | `u32` | 52 | 0 abaixo, 2 norte, 3 sul, 4 oeste, 5 leste. |
+
+### FluidTickAnswer
+
+Decisão de um tick de fluido agendado. 20 bytes, com alinhamento de 4.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `action` | `u32` | 0 | 0 vanilla, 1 manter, 2 alterar. Só 2 usa os outros campos. |
+| `drop_off` | `i32` | 4 | Quantidade perdida por bloco, de 1 a 8. |
+| `slope` | `i32` | 8 | Distância máxima de busca, de 1 a 4. |
+| `delay` | `i32` | 12 | Atraso base de 1 a 1200 ticks. O multiplicador de lava ainda vale. |
+| `converts` | `u32` | 16 | 0 ou 1: duas fontes vizinhas podem formar uma fonte. |

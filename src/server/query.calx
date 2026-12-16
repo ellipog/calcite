@@ -6,9 +6,10 @@
 ///
 /// Vanilla answers on a thread of its own; Calcite answers on the server thread, between ticks,
 /// as the datagrams come, since the answers read the players on. A challenge lasts until the
-/// client asks for another: vanilla's check every 30 seconds keeps those made before then, which
-/// it means to drop, as it compares the wall clock's time each was made at with `Util.getMillis`,
-/// which counts from the machine's start, and is always the smaller.
+/// client asks for another, or for 30 seconds, and at most `MAX_CHALLENGES` addresses have one
+/// at a time. Vanilla's check every 30 seconds never drops one, as it compares the wall clock's
+/// time each was made at with `Util.getMillis`, which counts from the machine's start, and is
+/// always the smaller; its map can grow without bound from unauthenticated handshakes.
 module server.query
 
 import server.i18n.{console_query_running}
@@ -23,6 +24,12 @@ pub const MAX_PACKET_SIZE: usize = 1460
 
 // How long the full status is kept and sent again, in milliseconds, `RESPONSE_CACHE_TIME`.
 const RESPONSE_CACHE_MS: u64 = 5000
+
+// How long a challenge lasts, in milliseconds.
+const CHALLENGE_MS: u64 = 30000
+
+/// The most addresses that have a challenge at once.
+pub const MAX_CHALLENGES: usize = 1024
 
 /// What the answers say that doesn't change while the server runs, as vanilla's constructor
 /// reads it: the `motd`, the world's folder's name, `max-players`, `server-port`, the address
@@ -45,6 +52,7 @@ struct Challenge {
     challenge: i32
     ident: List<u8>
     answer: List<u8>
+    made: u64
 }
 
 /// The query's state: the buffer each datagram is read into, which keeps what a longer one left
@@ -84,18 +92,23 @@ impl Answers {
         }
         let kind = self.buffer[2]
         if kind == 9 {
+            self.expire_challenges(now)
             // The session ID is read from the buffer whatever the datagram's length.
             let ident = self.buffer[3..7]
             let challenge = i32.wrap(self.random.below(16777216))
             var answer: List<u8> = [9]
             answer.extend("{decode_lossy(ident, 0, 4)}{challenge}".to_bytes())
             answer.push(0)
-            self.challenges.insert(from.copy(), Challenge { challenge: challenge, ident: ident, answer: answer.copy() })
+            self.challenges.insert(from.copy(), Challenge { challenge: challenge, ident: ident, answer: answer.copy(), made: now })
+            if self.challenges.len() > MAX_CHALLENGES {
+                self.evict_oldest()
+            }
             return some(answer)
         }
         if kind != 0 {
             return none
         }
+        self.expire_challenges(now)
         let (challenge, ident) = self.challenge_of(from) else return none
         if challenge != int_be(self.buffer, 7, len) {
             return none
@@ -119,8 +132,40 @@ impl Answers {
 
     // The challenge `from` was given, and its handshake's session ID.
     fn challenge_of(self, from: String) -> (i32, List<u8>)? {
-        let c = self.challenges.find(from) else return none
-        return some((c.challenge, c.ident.copy()))
+        if let c = self.challenges.find(from) {
+            return some((c.challenge, c.ident.copy()))
+        }
+        return none
+    }
+
+    // Drops every challenge made `CHALLENGE_MS` ago or more.
+    fn expire_challenges(mut self, now: u64) {
+        var old = List<String>()
+        for (key, c) in self.challenges {
+            if now >= c.made and now - c.made >= CHALLENGE_MS {
+                old.push(key.copy())
+            }
+        }
+        for key in old {
+            _ = self.challenges.remove(key)
+        }
+    }
+
+    // Drops the challenge made longest ago, keeping the map within `MAX_CHALLENGES`.
+    fn evict_oldest(mut self) {
+        var have = false
+        var oldest = String()
+        var at: u64 = 0
+        for (key, c) in self.challenges {
+            if not have or c.made < at {
+                have = true
+                oldest = key.copy()
+                at = c.made
+            }
+        }
+        if have {
+            _ = self.challenges.remove(oldest)
+        }
     }
 
     /// Whether a full status asked at `now` is built again: none was, or the last is 5 seconds

@@ -56,6 +56,7 @@ import server.gate.{ack_channel}
 import server.handoff.{HandedPlayer, HandedServer, Received, from_blob}
 import plugin.services.{Follows}
 import plugin.storage.{Owner}
+import plugin.wasm_sidecar.{locate}
 import server.link.{Link}
 import server.log.{Entry}
 import server.management.{Job}
@@ -73,10 +74,10 @@ import std.bytes.{find as find_bytes}
 import std.http.server.{Response as Answer, Server}
 import std.crypto.{RsaKey}
 import std.hash.{Algorithm}
-import std.env.{os}
-import std.fs.{is_file, make_dir_all, read, remove_dir_all, write}
+import std.env.{os, variable}
+import std.fs.{absolute, glob, is_file, make_dir_all, read, remove_dir_all, write, write_text}
 import std.net.{Net, Conn, Event}
-import std.process.{Command, processors}
+import std.process.{Command, Stdio, current_exe, processors}
 import std.thread.{Task, sleep}
 import std.time.{Instant, Timestamp}
 import storage.level.{LevelData, MINECART_IMPROVEMENTS, Spawn}
@@ -2659,6 +2660,171 @@ pub fn plugin_io_lockstep(settings: own PluginSettings, replay: own Command?) {
     assert(http.next(50) == none, "replay repeated the HTTP POST")
     assert(read(file)! == "changed since recording".to_bytes(), "replay repeated the file append")
     assert(read(database)! == saved_db, "replay repeated a SQLite write")
+}
+
+fn cli_packet(net: Net, conn: Conn, codec: mut Codec, state: State, name: str) {
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    while unsafe { Instant.now() }.secs_since(start) < 15.0 {
+        net.poll(20, mut events)
+        for event in events {
+            if let Event.Closed(c) = event {
+                assert(c != conn, "server closed the connection waiting for {name}")
+            }
+            if let Event.Received(c) = event {
+                if c == conn { _ = codec.read_from(net, conn) }
+            }
+        }
+        events.clear()
+        while let body = codec.next()! {
+            var r = Reader.new(body)
+            let id = usize.wrap(r.varint()!)
+            if packet_names(state, Bound.Clientbound)[id] == name { return }
+        }
+    }
+    panic("server did not send {name}")
+}
+
+fn cli_join(net: Net, port: u16) -> Conn {
+    let conn = net.connect("127.0.0.1", port)!
+    var codec = Codec.new()
+    let intention = ClientIntention { protocol_version: 778, host_name: "localhost", port: port, intention: ClientIntent.Login }
+    net.write(conn, codec.encode(packet(intention, State.Handshake))!)
+    net.write(conn, codec.encode(packet(ServerboundHello { name: "Steve", profile_id: Uuid.new(0, 0) }, State.Login))!)
+    cli_packet(net, conn, mut codec, State.Login, "login_finished")
+    net.write(conn, codec.encode(packet(ServerboundLoginAcknowledged {}, State.Login))!)
+    net.write(conn, codec.encode(packet(ServerboundClientInformation { information: information() }, State.Configuration))!)
+    net.write(conn, codec.encode(packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))!)
+    cli_packet(net, conn, mut codec, State.Configuration, "finish_configuration")
+    net.write(conn, codec.encode(packet(ServerboundFinishConfiguration {}, State.Configuration))!)
+    return conn
+}
+
+fn cli_callbacks(lines: List<String>) -> List<String> {
+    var seen = List<String>()
+    for line in lines {
+        let parts = line.split("[io_lockstep] ")
+        if parts.len() == 2 { seen.push(parts[1].copy()) }
+    }
+    return seen
+}
+
+fn io_cli(dir: String, dump: str, wasmtime: String?) -> Command {
+    let server = Command.new(variable("CALCITE_TEST_SERVER") ?? current_exe()).dir(dir).env("CALCITE_CI_ROLE", "server").own_group()
+    let cmd = server.env("CALCITE_LOCKSTEP_PACKETS", String(dump)).env("CALCITE_LOCKSTEP_POOL", "1")
+    if let library = wasmtime { return cmd.env("CALCITE_WASMTIME", library) }
+    return cmd
+}
+
+pub fn plugin_io_cli(dir: String, wasm: bool) {
+    var notes = List<String>()
+    let wasmtime = if wasm {
+        let library = match locate(none, true, absolute("cache")!, mut notes) {
+            ok(p) => p,
+            err(e) => panic("cannot locate Wasmtime for CLI replay: {e}"),
+        }
+        some(absolute(library)!)
+    } else {
+        none
+    }
+    let probe = Net.new()!
+    let port = match probe.listen("127.0.0.1", 0) {
+        ok(p) => p,
+        err(e) => panic("could not reserve a loopback port for CLI replay: {e}"),
+    }
+    probe.free()
+    let net = Net.new()!
+    let wasm_only = if wasm { "wasm-plugins=io_lockstep\n" } else { "" }
+    write_text("{dir}/eula.txt", "eula=true\n")!
+    write_text("{dir}/server.properties", "online-mode=false\nserver-ip=127.0.0.1\nserver-port={port}\nlevel-type=minecraft:flat\nlevel-seed=12345\nview-distance=2\nsimulation-distance=2\nnetwork-compression-threshold=-1\n")!
+    write_text("{dir}/calcite.properties", "console-dashboard=off\nrecord-inputs=true\ncrash-guard=false\nheartbeat=false\nchunk-workers=1\ntrusted-plugins=io_lockstep\nplugin-tick-budget-ms=500\n{wasm_only}")!
+    let folder = "{dir}/plugins/io_lockstep"
+    let file = "{folder}/files/endpoint"
+    let database = "{folder}/plugin.sqlite"
+    var http = Server.listen(0)!
+    http.log = false
+    let endpoint = "{http.url()}effect"
+    make_dir_all("{folder}/files")!
+    write_text(file.copy(), endpoint.copy())!
+    var server = io_cli(dir.copy(), "recorded.packets", wasmtime.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn()!
+    var lines = List<String>()
+    let started = unsafe { Instant.now() }
+    var ready = false
+    while unsafe { Instant.now() }.secs_since(started) < 60.0 {
+        let line = server.read_line(1000) else {
+            if server.ended() { break }
+            continue
+        }
+        ready = line.contains("Done (")
+        lines.push(line)
+        if ready { break }
+    }
+    if not ready { server.kill_tree() }
+    assert(ready, "recording server did not start: {lines.join("\n")}")
+    let conn = cli_join(net, port)
+    var posts = 0
+    var unexpected = List<String>()
+    var events = List<Event>()
+    var bytes = List<u8>()
+    let joined = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.secs_since(joined) < 15.0 and cli_callbacks(lines).len() < 6 {
+        net.poll(0, mut events)
+        events.clear()
+        bytes.clear()
+        _ = net.read(conn, mut bytes)
+        if let request = http.next(5) {
+            if request.method == "POST" and request.path == "/effect" and request.body == [0u8, 255] {
+                posts += 1
+            } else {
+                unexpected.push("{request.method} {request.path}: {request.body}")
+            }
+            http.respond(request, Answer.new(201, String("application/octet-stream"), [20u8, 0, 255]))
+        }
+        if let line = server.read_line(10) { lines.push(line) }
+        if server.ended() { break }
+    }
+    if not server.ended() { server.write_text("stop\n")! }
+    if server.wait_timeout(30000) == none { server.kill_tree() }
+    let result = server.wait()
+    lines.extend(result.text().lines())
+    assert(result.status.success(), "recording server failed: {lines.join("\n")}")
+    let recorded = cli_callbacks(lines)
+    assert(posts == 1 and unexpected.is_empty() and http.next(50) == none, "expected exactly one live POST, got {posts} valid POSTs and {unexpected}:\n{lines.join("\n")}")
+    assert(recorded.len() == 6, "expected six live async callbacks, got {recorded.len()}:\n{lines.join("\n")}")
+    for i in 0..recorded.len() { assert(recorded[i].starts_with("{i + 1} "), "{recorded}") }
+    assert(read(file.copy())! == "{endpoint}!".to_bytes(), "recording did not append exactly once")
+    let saved_db = read(database.copy())!
+    assert(not saved_db.is_empty(), "recording produced no SQLite database")
+    let changed = "{http.url()}changed"
+    write_text(file.copy(), changed.copy())!
+
+    let logs = glob("{dir}/recordings/*.inputs")!
+    assert(logs.len() == 1, "expected one input recording: {logs}")
+    var child = io_cli(dir.copy(), "replayed.packets", wasmtime).args(["--replay", logs[0].copy()]).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn()!
+    let began = unsafe { Instant.now() }
+    var requests = 0
+    var replay_lines = List<String>()
+    while not child.ended() and unsafe { Instant.now() }.secs_since(began) < 60.0 {
+        if let request = http.next(5) {
+            requests += 1
+            http.respond(request, Answer.new(201, String("application/octet-stream"), [20u8, 0, 255]))
+        }
+        if let line = child.read_line(10) { replay_lines.push(line) }
+    }
+    if not child.ended() { child.kill_tree() }
+    let replay = child.wait()
+    replay_lines.extend(replay.text().lines())
+    assert(requests == 0 and http.next(50) == none, "CLI replay sent an HTTP request")
+    assert(read(file)! == changed.to_bytes(), "CLI replay modified the file")
+    assert(read(database)! == saved_db, "CLI replay modified the SQLite database")
+    let output = replay_lines.join("\n")
+    assert(replay.status.success() and output.contains("Replayed "), output)
+    let replayed = cli_callbacks(replay_lines)
+    assert(replayed == recorded, "CLI replay changed callback ticks or result bytes:\nrecorded {recorded}\nreplayed {replayed}")
+    let packets = read("{dir}/recorded.packets")!
+    assert(find_bytes(packets, "async I/O complete".to_bytes()) != none, "recording did not send the plugin's completion message")
+    assert(not packets.is_empty() and read("{dir}/replayed.packets")! == packets, "CLI replay changed the raw packet stream")
+    println("ok CLI async replay ({if wasm { "WASM" } else { "native" }}): {replayed.len()} callbacks, {packets.len()} packet bytes")
 }
 
 // The join callback writes before the player's buffered save-all, then its global
