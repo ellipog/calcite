@@ -6,14 +6,17 @@ import { notFound } from 'next/navigation';
 import { isLocale } from '@/lib/i18n/config';
 import { getStoreDict } from '@/lib/i18n/store';
 import { meta, snippet } from '@/lib/meta';
-import { catalogue, currentEvent, featured, findProject } from '@/lib/store/api';
+import { catalogue, currentEvent, featured, findProject, findPublisher } from '@/lib/store/api';
 import { projectPath, tabPath, type Tab } from '@/lib/store/config';
+import { CREATORS, creatorPath, creatorsOf, displayName, isAccount, sameAccount } from '@/lib/store/creators';
+import { CreatorList, CreatorPage } from './creators';
 import { ProjectPage } from './project';
 import { Rich } from './rich';
 import { Shop } from './shop';
 
 type LocaleParams = { params: Promise<{ locale: string }> };
 type ProjectParams = { params: Promise<{ locale: string; id: string }> };
+type CreatorParams = { params: Promise<{ locale: string; provider: string; account: string }> };
 
 export function browseMetadata(tab: Tab) {
 	return async ({ params }: LocaleParams): Promise<Metadata> => {
@@ -45,6 +48,48 @@ export function projectPage(tab: Tab) {
 		const { id } = await params;
 		const p = await findProject(tab, id);
 		if (!p) notFound();
-		return <ProjectPage project={p} description={p.listing.description ? <Rich markdown={p.listing.description} /> : null} />;
+		const publisher = await findPublisher(p.listing.publisher).catch(() => null);
+		return <ProjectPage project={p} publisher={publisher} description={p.listing.description ? <Rich markdown={p.listing.description} /> : null} />;
 	};
+}
+
+const allCreators = async () => {
+	const { projects } = await catalogue();
+	return creatorsOf([...projects.plugins, ...projects.ports]);
+};
+
+export async function creatorsMetadata({ params }: LocaleParams): Promise<Metadata> {
+	const { locale } = await params;
+	if (!isLocale(locale)) return {};
+	const d = getStoreDict(locale);
+	return meta({ title: `${d.creators.title} · ${d.meta.title}`, description: d.meta.description, path: CREATORS, locale });
+}
+
+export async function creatorsPage() {
+	const creators = await allCreators();
+	const publishers = await Promise.all(creators.map((c) => findPublisher(c.account).catch(() => null)));
+	return <CreatorList creators={creators.map((c, i) => ({ ...c, publisher: publishers[i] }))} />;
+}
+
+async function creatorOf(provider: string, account: string) {
+	if (!isAccount(provider, account)) return null;
+	const a = { provider, account_id: account };
+	const [publisher, creators] = await Promise.all([findPublisher(a), allCreators()]);
+	return publisher && { publisher, projects: creators.find((c) => sameAccount(c.account, a))?.projects ?? [] };
+}
+
+export async function creatorMetadata({ params }: CreatorParams): Promise<Metadata> {
+	const { locale, provider, account } = await params;
+	const found = await creatorOf(provider, account);
+	if (!isLocale(locale) || !found) return {};
+	const d = getStoreDict(locale);
+	const { publisher } = found;
+	return meta({ title: displayName(d, publisher), description: snippet(publisher.profile.bio) || d.meta.description, path: creatorPath(publisher.account), locale });
+}
+
+export async function creatorPage({ params }: CreatorParams) {
+	const { provider, account } = await params;
+	const found = await creatorOf(provider, account);
+	if (!found) notFound();
+	return <CreatorPage publisher={found.publisher} projects={found.projects} />;
 }

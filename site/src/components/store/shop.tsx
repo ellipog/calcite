@@ -8,6 +8,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import type { Project } from '@/lib/store/catalogue';
 import { tabPath, type Tab } from '@/lib/store/config';
+import { CREATORS } from '@/lib/store/creators';
 import { BADGES, mcVersions, TARGETS } from '@/lib/store/directory';
 import { tagLabel } from '@/lib/store/format';
 import type { Shelf, StoreEvent } from '@/lib/store/listing';
@@ -160,6 +161,7 @@ export function Shop({ tab, projects: listed, counts, shelves, event }: { tab: T
 							{d.tabs[t]} <small>{counts[t]}</small>
 						</Link>
 					))}
+					<Link href={href(CREATORS)}>{d.creators.title}</Link>
 				</nav>
 				<label className="search">
 					<Icon name="search" size={22} />
