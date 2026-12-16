@@ -140,6 +140,8 @@ fn release_thread_mem() {
 /// The journal's format.
 pub const FORMAT: i32 = 2
 const SECTION_FORMAT: i32 = 3
+const POI_FORMAT: i32 = 4
+const POI_PREFIX: str = "entities-poi-"
 
 /// What a journal file starts with.
 pub const MAGIC: str = "calcite-rescue\n"
@@ -149,6 +151,7 @@ pub const KIND_HEADER: u8 = 0
 pub const KIND_FILE: u8 = 1
 const KIND_SECTION_SNAPSHOT: u8 = 2
 const KIND_SECTION_DELTA: u8 = 3
+const KIND_POI: u8 = 4
 
 /// The saver's journals' prefix.
 pub const SAVER: str = "journal"
@@ -503,6 +506,7 @@ pub enum Target {
     Chunk(String, ChunkPos)
     /// An entity chunk in the region files of the folder given, a dimension's `entities/`.
     Entities(String, ChunkPos)
+    Poi(String, ChunkPos)
     /// A plugin's data file, `plugins-data/<plugin>/....dat`, beside the world's folder: the plugin.
     Plugin(String)
 }
@@ -548,7 +552,7 @@ pub fn target_of(key: String) -> Target? {
         }
         let x = i32.parse(at[0].copy()) else return none
         let z = i32.parse(at[1].copy()) else return none
-        // `region` or `entities` at the top, or in a dimension's folder.
+        // A spatial record at the top, or in a dimension's folder.
         if n != 2 and not (n >= 5 and parts[0] == "dimensions") {
             return none
         }
@@ -558,6 +562,9 @@ pub fn target_of(key: String) -> Target? {
         }
         if parts[n - 2] == "entities" {
             return some(Target.Entities(folder, ChunkPos { x: x, z: z }))
+        }
+        if parts[n - 2] == "poi" {
+            return some(Target.Poi(folder, ChunkPos { x: x, z: z }))
         }
         return none
     }
@@ -588,6 +595,7 @@ pub fn spatial(key: String) -> bool {
     return match target_of(key) {
         some(Target.Chunk(_, _)) => true,
         some(Target.Entities(_, _)) => true,
+        some(Target.Poi(_, _)) => true,
         _ => false,
     }
 }
@@ -629,8 +637,29 @@ pub fn last_update(root: JavaHashMap<String, Tag>) -> i64? {
 /// with its own place and that version, or nothing for an entity chunk that's cleared or a chunk left
 /// as saved.
 pub fn record_problem(key: String, payload: List<u8>, version: i32) -> String? {
+    return journal_record_problem(key, payload, version, false)
+}
+
+fn journal_record_problem(key: String, payload: List<u8>, version: i32, poi: bool) -> String? {
     let target = target_of(key) else return some("{key}: isn't a file the journal writes")
+    if poi {
+        let pos = match target {
+            Target.Poi(_, p) => p,
+            _ => return some("{key}: isn't a POI record"),
+        }
+        if payload.is_empty() { return none }
+        let root = match chunk_root(pos, payload) {
+            ok(r) => r,
+            err(e) => return some("{key}: {e}"),
+        }
+        if not root.contains("Sections") { return some("{key}: has no Sections") }
+        match root["Sections"] {
+            Tag.Compound(_) => return version_problem(key, root, version),
+            _ => return some("{key}: its Sections isn't a compound"),
+        }
+    }
     match target {
+        Target.Poi(_, _) => return some("{key}: isn't a file the journal writes"),
         Target.Progress => {
             let text = String.from_utf8(payload.copy()) else return some("{key}: isn't UTF-8")
             let members = parse_object(text) else return some("{key}: isn't a JSON object")
@@ -883,6 +912,7 @@ fn later(a: (String, u64, String), b: (String, u64, String)) -> bool {
 
 /// What `recover` applied.
 pub struct Applied {
+    pub pois: usize = 0
     pub players: usize = 0
     pub levels: usize = 0
     pub saved: usize = 0
@@ -1409,7 +1439,7 @@ pub fn recover(rescue: String, world: String, level: String, stamp: String, afte
 /// region files, so an attempt begun through a provider's store isn't finished here (CAL-1939).
 pub fn recover_in(rescue: String, world: String, level: String, stamp: String, after_crash: String?, loc: Locale, lines: mut List<Entry>) -> Recovery {
     var anvil = AnvilRecovery {}
-    return recover_through(rescue, world, level, level.copy(), stamp, after_crash, loc, mut anvil, mut lines)
+    return recover_with(rescue, world, level, level.copy(), stamp, after_crash, loc, mut anvil, mut lines, false)
 }
 
 /// Like `recover_in`, with each region folder's records in the store `stores` gives for it, as
@@ -1417,6 +1447,10 @@ pub fn recover_in(rescue: String, world: String, level: String, stamp: String, a
 /// provider's store given must name as its world; one that's the world's own region files isn't
 /// taken as a provider's (CAL-1939).
 pub fn recover_through<S: RecoveryStores>(rescue: String, world: String, level: String, world_id: String, stamp: String, after_crash: String?, loc: Locale, stores: mut S, lines: mut List<Entry>) -> Recovery {
+    return recover_with(rescue, world, level, world_id, stamp, after_crash, loc, mut stores, mut lines, true)
+}
+
+fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String, world_id: String, stamp: String, after_crash: String?, loc: Locale, stores: mut S, lines: mut List<Entry>, allow_poi: bool) -> Recovery {
     // A start before this one began applying the journal through the stores and didn't finish:
     // the world is part way to it, so whatever's wrong with it now, nothing's set aside or
     // removed, and the server doesn't start till it's applied (D2306). One cut off before its
@@ -1524,6 +1558,16 @@ pub fn recover_through<S: RecoveryStores>(rescue: String, world: String, level: 
     // Each journal read, by its name: its length and SHA-256, for the marker of an attempt that
     // applies it and the record it's let go of with.
     var sums = Map<String, (u64, String)>()
+    var provider_journal = false
+    for (prefix, _, _) in journals {
+        if prefix.starts_with(POI_PREFIX) {
+            provider_journal = true
+            break
+        }
+    }
+    if provider_journal and not allow_poi {
+        return unfinished(rescue, String("a POI journal requires its pinned provider"), loc, mut lines)
+    }
     for (prefix, _, file) in journals {
         let name = path.file_name(file.copy()) ?? file.copy()
         let bytes = match read(file.copy()) {
@@ -1534,7 +1578,8 @@ pub fn recover_through<S: RecoveryStores>(rescue: String, world: String, level: 
             },
         }
         sums.insert(name.copy(), (u64(bytes.len()), hex(sha256(bytes))))
-        let r = read_journal(bytes)
+        let poi = prefix.starts_with(POI_PREFIX)
+        let r = read_journal_format(bytes, if poi { POI_FORMAT } else { FORMAT })
         if let p = r.problem {
             problem = some("{name}: {p}")
             break
@@ -1559,11 +1604,11 @@ pub fn recover_through<S: RecoveryStores>(rescue: String, world: String, level: 
                 tick = b.tick
             }
             for rec in b.records {
-                if rec.kind != KIND_FILE {
+                if rec.kind != (if poi { KIND_POI } else { KIND_FILE }) {
                     problem = some("{name}: {rec.key}: a record of kind {rec.kind} past the header")
                     break
                 }
-                if let p = record_problem(rec.key, rec.payload, DATA_VERSION) {
+                if let p = journal_record_problem(rec.key, rec.payload, DATA_VERSION, poi) {
                     problem = some("{name}: {p}")
                     break
                 }
@@ -1622,6 +1667,9 @@ pub fn recover_through<S: RecoveryStores>(rescue: String, world: String, level: 
         }
     }
     if let p = problem {
+        if provider_journal {
+            return unfinished(rescue, p, loc, mut lines)
+        }
         if half_applied {
             return half_done(rescue, p, loc, mut lines)
         }
@@ -1655,6 +1703,10 @@ pub fn recover_through<S: RecoveryStores>(rescue: String, world: String, level: 
             Target.Entities(f, _) => {
                 folder = f
                 kind = RecordKind.Entities
+            },
+            Target.Poi(f, _) => {
+                folder = f
+                kind = RecordKind.Poi
             },
             _ => continue,
         }
@@ -1694,6 +1746,10 @@ pub fn recover_through<S: RecoveryStores>(rescue: String, world: String, level: 
                 held.push(FolderStore { folder: folder, kind: kind, store: s })
             },
             ok(StoreFor.Anvil) => {
+                if provider_journal {
+                    unopened = some("the journal needs the pinned provider's store for {folder}")
+                    break
+                }
                 through.push((folder.copy(), false))
                 anvil_folders.push((folder, kind))
             },
@@ -2311,6 +2367,10 @@ fn plan_records(latest: Map<String, Latest>, order: List<String>, folders: mut L
                 folder = f
                 pos = p
             },
+            Target.Poi(f, p) => {
+                folder = f
+                pos = p
+            },
             _ => continue,
         }
         let payload = latest[key].payload.copy()
@@ -2393,6 +2453,8 @@ fn plan_records(latest: Map<String, Latest>, order: List<String>, folders: mut L
         }
         if chunk {
             done.chunks += 1
+        } else if folders[at].kind == RecordKind.Poi {
+            done.pois += 1
         } else {
             done.entities += 1
         }
@@ -2955,6 +3017,7 @@ fn prune_applied(rescue: String) {
 
 /// Where a journal goes and how big it may grow.
 pub struct JournalSetup {
+    pub poi_records: bool = false
     /// The level's rescue folder, `rescue_folder`.
     pub folder: String
     /// The level's name, its folder's.
@@ -2971,6 +3034,7 @@ pub struct JournalSetup {
 }
 
 struct SyncedFile {
+    poi: bool
     path: String
     number: u64
     size: u64
@@ -3033,7 +3097,7 @@ impl LiveJournal {
                 err(e) => fail "can't read the published journal {f.path}: {e}",
             }
             if u64(bytes.len()) != f.size { fail "the published journal {f.path} is truncated" }
-            let parsed = read_journal(bytes)
+            let parsed = read_journal_format(bytes, if f.poi { POI_FORMAT } else { FORMAT })
             let header = parsed.header else fail "the published journal {f.path} has no header"
             if parsed.problem != none or parsed.torn != 0 or header.level != self.level or header.data_version != DATA_VERSION {
                 fail "the published journal {f.path} is invalid"
@@ -3042,21 +3106,28 @@ impl LiveJournal {
                 for i in 0..batch.records.len() {
                     let r = batch.records[i].copy()
                     let target = target_of(r.key)
+                    if f.poi {
+                        if r.kind != KIND_POI { fail "invalid record kind in {r.key}" }
+                        if let problem = journal_record_problem(r.key, r.payload, DATA_VERSION, true) { fail problem.copy() }
+                    }
                     let (folder, pos, kind) = match target {
                         some(Target.Chunk(fold, p)) => (fold.copy(), p, RecordKind.Chunk),
                         some(Target.Entities(fold, p)) => (fold.copy(), p, RecordKind.Entities),
+                        some(Target.Poi(fold, p)) => (fold.copy(), p, RecordKind.Poi),
                         _ => continue,
                     }
                     if dimension_of(folder.copy()) != id.dimension {
                         continue
                     }
-                    if r.kind != KIND_FILE { fail "invalid record kind in {r.key}" }
+                    if not f.poi {
+                        if r.kind != KIND_FILE { fail "invalid record kind in {r.key}" }
+                        if let problem = record_problem(r.key, r.payload, DATA_VERSION) { fail problem.copy() }
+                    }
                     let revision = JournalRevision { tick: r.tick, saver: prefix == SAVER, prefix: prefix.copy(), file: f.number, batch: batch.seq, index: i }
                     let key = (folder.copy(), pos.pack())
                     if let prev = latest.get(key) {
                         if revision.precedes(records[prev].revision) { continue }
                     }
-                    if let problem = record_problem(r.key, r.payload, DATA_VERSION) { fail problem.copy() }
                     var ignored = List<Entry>()
                     let nbt: List<u8>? = if r.payload.is_empty() { none } else {
                         let b = r.payload.copy()
@@ -3162,6 +3233,14 @@ pub struct Journal {
 }
 
 impl Journal {
+    fn format(self) -> i32 {
+        return if self.setup.poi_records { POI_FORMAT } else { FORMAT }
+    }
+
+    fn record_kind(self) -> u8 {
+        return if self.setup.poi_records { KIND_POI } else { KIND_FILE }
+    }
+
     /// A journal in `setup`'s folder for the world in `world`, empty for an entity thread's log,
     /// whose header doesn't hash `level.dat`; a new file started, the folder made if it's not
     /// there. A server's first journal leaves those before it, a hot restart's old server's, as
@@ -3169,6 +3248,9 @@ impl Journal {
     pub fn open(setup: own JournalSetup, world: own String, lines: mut List<Entry>) -> Journal {
         let max_b = setup.max_bytes
         var j = Journal { setup: setup, world: world, file: none, current_path: none, size: 0, seq: 0, meta: Map<String, LatestMeta>(), order: [], compact_at: max_b, last_ok: false, next_sync_fails: false }
+        if j.setup.poi_records != j.setup.prefix.starts_with(POI_PREFIX) {
+            panic("a POI journal must use the {POI_PREFIX} prefix")
+        }
         j.last_ok = j.start_file(Keep.Nothing, false, mut lines)
         return j
     }
@@ -3181,7 +3263,7 @@ impl Journal {
 
     fn publish(self) {
         if let live = self.live {
-            let file = if let p = self.current_path { some(SyncedFile { path: p.copy(), number: self.number, size: self.size }) } else { none }
+            let file = if let p = self.current_path { some(SyncedFile { path: p.copy(), number: self.number, size: self.size, poi: self.setup.poi_records }) } else { none }
             live.publish(self.setup.prefix, file)
         }
     }
@@ -3242,7 +3324,7 @@ impl Journal {
                 return false
             }
             let synced_raw = if raw.len() == synced_len { raw } else { raw[..synced_len].copy() }
-            let parsed = read_journal(synced_raw)
+            let parsed = read_journal_format(synced_raw, self.format())
             if parsed.header == none or parsed.problem != none {
                 lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, prev)))
                 return false
@@ -3266,7 +3348,7 @@ impl Journal {
                     lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, prev)))
                     return false
                 }
-                records.push(Record { kind: KIND_FILE, tick: t, key: key.copy(), payload: payload })
+                records.push(Record { kind: self.record_kind(), tick: t, key: key.copy(), payload: payload })
                 kept_order.push(key.copy())
             }
         }
@@ -3283,7 +3365,7 @@ impl Journal {
         }
         let level_hash = if self.world.is_empty() { String() } else { file_hash(join(self.world.copy(), String("level.dat"))) }
         let header = Header { level: self.setup.level.copy(), data_version: DATA_VERSION, id: self.setup.id.copy(), level_hash: level_hash, started_ms: self.setup.started_ms }
-        var bytes = file_start(header)
+        var bytes = file_start_format(header, self.format())
         var new_seq: u64 = 0
         if not records.is_empty() {
             new_seq = 1
@@ -3383,7 +3465,7 @@ impl Journal {
             }
             batch_oldest = lower(batch_oldest, gen)
             batch_meta.insert(key.copy(), LatestMeta { tick: t, sum: sum, len: len, gen: gen })
-            records.push(Record { kind: KIND_FILE, tick: t, key: key.copy(), payload: bytes.copy() })
+            records.push(Record { kind: self.record_kind(), tick: t, key: key.copy(), payload: bytes.copy() })
         }
         if records.is_empty() {
             self.last_ok = self.file != none

@@ -2,6 +2,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { KeyRow, Publishing } from '@/components/store/studio/publishing';
+import { ReleaseRow } from '@/components/store/studio/project';
+import { StudioContext } from '@/components/store/studio/shell';
 import { STORE_EN, type StoreDict } from '@/lib/i18n/store-en';
 import { STORE_ES } from '@/lib/i18n/store-es';
 import { STORE_JA } from '@/lib/i18n/store-ja';
@@ -9,13 +14,16 @@ import { STORE_PT } from '@/lib/i18n/store-pt';
 import { STORE_ZH } from '@/lib/i18n/store-zh';
 import { change, csv, daily, dates, DOWNLOADS, split, timesOf, total } from './analytics';
 import { ApiError } from './admin';
-import { mcpUrl, serverTools, sessionTools, TOOLS, Unavailable, PublishingError } from './publishing';
+import { creatorKeys, issueCreatorKey, MCP_TOOLS, mcpUrl, revokeCreatorKey } from './publishing';
 import {
 	directoryToml,
 	draftOf,
 	drafts,
 	draftProblems,
+	emptyProfile,
 	fieldsOf,
+	isPageLink,
+	linesOf,
 	emptyDraft,
 	galleryOf,
 	iconOf,
@@ -31,6 +39,7 @@ import {
 	saveProfile,
 	STATUSES,
 	tomlString,
+	uploadBundle,
 	uploads,
 	type Draft,
 	type MediaItem,
@@ -71,6 +80,8 @@ function upload(over: Partial<Upload> = {}): Upload {
 		decided_at: null,
 		published_at: null,
 		revoked_at: null,
+		revoked_reason: null,
+		taken_down: false,
 		...over,
 	};
 }
@@ -97,10 +108,9 @@ test('uploads follows the pages to the end', async () => {
 
 test('a bundle goes up as its bytes, with the form token', async () => {
 	const sent = fake([{ upload: { id: 'teacup', version: '1.0.0', sha256: 'a'.repeat(64), state: 'pending' } }]);
-	const tools = sessionTools('tok');
 	const file = new Blob([new Uint8Array([1, 2, 3])]);
-	const r = (await tools({ name: 'upload_bundle', arguments: { bundle: file } })) as { upload: { id: string } };
-	assert.equal(r.upload.id, 'teacup');
+	const staged = await uploadBundle('tok', file);
+	assert.equal(staged.id, 'teacup');
 	assert.equal(sent[0].url, '/api/v1/uploads');
 	assert.equal(sent[0].init.method, 'POST');
 	assert.equal(sent[0].init.body, file);
@@ -109,27 +119,27 @@ test('a bundle goes up as its bytes, with the form token', async () => {
 	assert.equal(headers['X-Form-Token'], 'tok');
 });
 
-test('session tools refuse what the directory has no route for', async () => {
-	fake([{}]);
-	const tools = sessionTools('tok');
-	for (const name of Object.keys(TOOLS).filter((n) => !TOOLS[n as keyof typeof TOOLS])) {
-		await assert.rejects(tools({ name: name as keyof typeof TOOLS, arguments: {} }), (e) => e instanceof Unavailable && e.tool === name);
-	}
-	await assert.rejects(tools({ name: 'upload_state', arguments: {} }), TypeError);
+test('creator keys go through the session routes, writes with the form token', async () => {
+	const key = { id: 'k'.repeat(43), created: 60 };
+	const sent = fake([{ keys: [key] }, { key, token: 'secret' }, null]);
+	assert.deepEqual(await creatorKeys(), [key]);
+	assert.equal((await issueCreatorKey('tok')).token, 'secret');
+	await revokeCreatorKey('tok', key.id);
+	assert.deepEqual(
+		sent.map((s) => [s.init.method, s.url]),
+		[
+			['GET', '/api/v1/creator-keys'],
+			['POST', '/api/v1/creator-keys'],
+			['DELETE', `/api/v1/creator-keys/${key.id}`],
+		],
+	);
+	assert.equal((sent[1].init.headers as Record<string, string>)['X-Form-Token'], 'tok');
+	assert.equal((sent[2].init.headers as Record<string, string>)['X-Form-Token'], 'tok');
+	assert.equal(mcpUrl('https://calcitemc.com/'), 'https://calcitemc.com/mcp');
+	assert.equal(new Set(MCP_TOOLS.map((t) => t.name)).size, MCP_TOOLS.length);
 });
 
-test('the publishing server is called in the prototype shape', async () => {
-	const sent = fake([{ uploads: [] }]);
-	await serverTools('https://publish.example/', 'publisher', 'key')({ name: 'list_uploads', arguments: {} });
-	assert.equal(sent[0].url, 'https://publish.example/publisher');
-	assert.equal((sent[0].init.headers as Record<string, string>).Authorization, 'Bearer key');
-	assert.deepEqual(JSON.parse(String(sent[0].init.body)), { name: 'list_uploads', arguments: {} });
-	fake([{ error: 'Wrong key' }], 401);
-	await assert.rejects(serverTools('https://publish.example', 'publisher', 'x')({ name: 'list_uploads', arguments: {} }), (e) => e instanceof PublishingError && e.status === 401 && e.message === 'Wrong key');
-	assert.equal(mcpUrl(null), null);
-	assert.equal(mcpUrl('https://publish.example/'), 'https://publish.example/mcp');
-	assert.equal(mcpUrl(), null, 'no server until CAL-1956 lands');
-});
+
 
 test('media sources are this site or https only', () => {
 	assert.equal(mediaSrc('/store-fixtures/x.png'), '/store-fixtures/x.png');
@@ -356,4 +366,92 @@ test('the profile comes from the directory as text', async () => {
 	assert.deepEqual(await saveProfile('tok', p), p);
 	assert.equal(put[0].init.method, 'PUT');
 	assert.deepEqual(JSON.parse(String(put[0].init.body)), p);
+});
+
+test('a draft carries its commands and trailer into the table and back', () => {
+	const cats = ['utility'];
+	const shown = draft({ commands: ['/home set <name>', '/home <name>'], trailer: 'https://example.org/trailer' });
+	assert.deepEqual(draftProblems(shown, cats), []);
+	assert.match(directoryToml(shown), /\ncommands = \["\/home set <name>", "\/home <name>"\]\ntrailer = "https:\/\/example.org\/trailer"\n/);
+	assert.deepEqual(draftProblems(draft({ commands: Array.from({ length: 17 }, (_, i) => `/c${i}`) }), cats), [{ field: 'commands', kind: 'commands', max: 16 }]);
+	for (const c of ['home', '/ home', `/${'x'.repeat(128)}`]) assert.deepEqual(draftProblems(draft({ commands: [c] }), cats), [{ field: 'commands', kind: 'format' }], c);
+	for (const t of [
+		'http://example.org/trailer',
+		'https://example.org',
+		'https://example.org/video.zip',
+		'https://example.org/watch?v=1',
+		'https://example.org/watch#t',
+		'https://example.org:8443/trailer',
+		'https://user@example.org/trailer',
+		'https://localhost/trailer',
+		'https://example..org/trailer',
+		'https://example.org/a%zz',
+		'https://example.org/a%2',
+		'https://example.org/a b',
+		`https://example.org/${'a'.repeat(240)}`,
+	]) {
+		assert.deepEqual(draftProblems(draft({ trailer: t }), cats), [{ field: 'trailer', kind: 'format' }], t);
+		assert.equal(isPageLink(t), false, t);
+	}
+	for (const t of ['https://example.org/trailer', 'https://www.example.org/watch%20it/a-b_c~d', `https://example.org/${'a'.repeat(236)}`]) {
+		assert.ok(isPageLink(t), t);
+		assert.deepEqual(draftProblems(draft({ trailer: t }), cats), [], t);
+	}
+	assert.deepEqual(linesOf(' /a\n\n/b \n/a'), ['/a', '/b']);
+	const body = fieldsOf(shown);
+	assert.deepEqual([body.commands, body.trailer], [shown.commands, shown.trailer]);
+	assert.deepEqual([fieldsOf(draft()).commands, fieldsOf(draft()).trailer], [null, null]);
+	const back = draftOf({ id: 'teacup', revision: 1, commands: ['/a', 3], trailer: 'https://example.org/trailer' });
+	assert.deepEqual([back?.commands, back?.trailer], [['/a'], 'https://example.org/trailer']);
+});
+
+test('the publishing page lists the stdio agent, the tools and no placeholder tools', () => {
+	const studio = {
+		token: 'tok',
+		account: { provider: 'github' as const, account_id: '1' },
+		uploads: [],
+		projects: [],
+		drafts: [],
+		saveDraft: async (x: Draft) => x,
+		removeDraft: async () => {},
+		profile: emptyProfile(),
+		saveProfile: async () => {},
+		reload: async () => {},
+		version: 0,
+		run: async () => true,
+		fail: () => {},
+		busy: false,
+	};
+	const html = renderToStaticMarkup(createElement(StudioContext.Provider, { value: studio }, createElement(Publishing)));
+	assert.ok(html.includes('value="calx build src/directory/agent.calx -o build/directory-agent"'), html);
+	for (const t of MCP_TOOLS) assert.ok(html.includes(`<code>${t.name}</code>`), t.name);
+	assert.ok(html.includes('<small> stdio only</small>'), html);
+	assert.ok(!html.includes('list_uploads') && !html.includes('Not yet'), html);
+	assert.ok(/<button type="button" class="action" disabled="">New key<\/button>/.test(html), html);
+});
+
+test('a creator key shows when it was made, and an upload a short hash', () => {
+	const studio = {
+		token: 'tok',
+		account: { provider: 'github' as const, account_id: '1' },
+		uploads: [],
+		projects: [],
+		drafts: [],
+		saveDraft: async (x: Draft) => x,
+		removeDraft: async () => {},
+		profile: emptyProfile(),
+		saveProfile: async () => {},
+		reload: async () => {},
+		version: 0,
+		run: async () => true,
+		fail: () => {},
+		busy: false,
+	};
+	const key = renderToStaticMarkup(createElement(StudioContext.Provider, { value: studio }, createElement(KeyRow, { k: { id: 'k'.repeat(43), created: 60 }, reload: async () => {} })));
+	assert.ok(!key.includes('k'.repeat(43)), key);
+	assert.ok(key.includes('Jan 1, 1970, 00:01 UTC'), key);
+	const row = renderToStaticMarkup(createElement(ReleaseRow, { u: upload({ sha256: 'c'.repeat(64) }), id: true }));
+	assert.ok(row.includes(`<summary><code>${'c'.repeat(12)}</code></summary>`), row);
+	assert.ok(!row.includes(`<code>${'c'.repeat(64)}</code>`), row);
+	assert.ok(row.includes('v1.0.0'), row);
 });
