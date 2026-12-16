@@ -12,7 +12,7 @@ import directory.blob_cache.{CachedBlobs}
 import directory.blobs.{BlobError, DiskBlobs, MediaCopy, MediaType, media_key, media_path}
 import directory.limits.{Limits, Over, Usage}
 import directory.media.{Intake, JPEG_SCANS_MAX, MediaKind, MediaLimits, MediaRefusal, alt_text, header_size, take_image, take_trailer}
-import directory.media_host.{ImageRequest, ImageRoute, image_headers, image_route, token_shaped}
+import directory.media_host.{ImageRequest, ImageRoute, image_headers, image_route, preview_headers, token_shaped}
 import directory.remote_blobs.{Credentials, RemoteBlobs}
 import directory.routes.{Route, focus_in, media_decision_in, media_page_of, order_in, reason_in, route}
 import plugin.directory_handover.{Owner}
@@ -608,7 +608,7 @@ fn catalog() {
 }
 
 // A trailer's way through the catalog (CAL-2108): one pending and one approved per ID, previewed
-// by its token as WebM, public only once approved and the ID has a published release, replaced,
+// only to its owner or an admin, never by its token, public only once approved and the ID has a published release, replaced,
 // and taken down with the file it was made from blocked.
 fn trailers() {
     let dir = temp_dir()!
@@ -624,7 +624,11 @@ fn trailers() {
     check(row.kind == MediaKind.Trailer and row.ty == MediaType.Webm and row.width == 640 and row.height == 360 and row.state == "pending", "staged")
     let staged_clip = "{root}/staging/media/{clip.sha256}.webm"
     check(read(staged_clip.copy())! == clip.bytes, "its voided file staged")
-    check(store.preview_media(String(TOKEN), clip.sha256.copy(), MediaType.Webm)! == some(staged_clip.copy()), "previewed as WebM")
+    check(store.preview_media(String(TOKEN), clip.sha256.copy(), MediaType.Webm)! == none, "no preview by its token")
+    check(store.pending_trailer(String("sample"), clip.sha256.copy(), alice.copy(), false)! == some(staged_clip.copy()), "its owner plays it")
+    check(store.pending_trailer(String("sample"), clip.sha256.copy(), account("70000002"), false)! == none, "another account doesn't")
+    check(store.pending_trailer(String("sample"), clip.sha256.copy(), account("70000002"), true)! == some(staged_clip.copy()), "an admin does")
+    check(store.pending_trailer(String("other"), clip.sha256.copy(), alice.copy(), true)! == none, "only under its ID")
     check(store.preview_media(String(TOKEN), clip.sha256.copy(), MediaType.Png)! == none, "not as an image")
     check(public_file(store, clip.sha256.copy(), MediaType.Webm) == none, "not public while pending")
 
@@ -635,10 +639,12 @@ fn trailers() {
     check(not exists(staged_clip), "the replaced trailer's file is gone")
     let g = taken(MediaKind.Gallery, jpeg(640, 360, 42))
     check(accepted(stage(store, MediaKind.Gallery, g.copy(), "A view", alice.copy(), 1, fresh(g))).position == 0, "the gallery starts empty")
+    check(store.pending_trailer(String("sample"), g.sha256.copy(), alice.copy(), true)! == none, "only a trailer")
 
     // Approved: public once a release is published.
     check(store.decide_media(String("sample"), clip2.sha256.copy(), true, none, admin(), NOW)!, "approved")
     check(read("{root}/media/{clip2.sha256}.webm")! == clip2.bytes, "its public file")
+    check(store.pending_trailer(String("sample"), clip2.sha256.copy(), alice.copy(), false)! == none, "not from the directory once approved")
     check(public_file(store, clip2.sha256.copy(), MediaType.Webm) == none and shown(store).is_empty(), "nothing before a release is published")
     let keys = "{dir}/keys"
     make_dir_all(keys.copy())!
@@ -849,7 +855,9 @@ fn addresses() {
     check(route(String("DELETE"), at.copy(), cb.copy()) == Route.WrongMethod("GET, POST, PUT"), "no DELETE of them all")
     check(route(String("DELETE"), "{at}/{d}", cb.copy()) == Route.MediaRemove(String("sample"), d.copy()), "a removal")
     check(route(String("PUT"), "{at}/{d}", cb.copy()) == Route.MediaFocus(String("sample"), d.copy()), "a crop")
-    check(route(String("GET"), "{at}/{d}", cb.copy()) == Route.WrongMethod("PUT, DELETE"), "only PUT or DELETE of one")
+    check(route(String("GET"), "{at}/{d}", cb.copy()) == Route.MediaTrailer(String("sample"), d.copy()), "a pending trailer")
+    check(route(String("POST"), "{at}/{d}", cb.copy()) == Route.WrongMethod("GET, PUT, DELETE"), "only GET, PUT or DELETE of one")
+    check(not Route.MediaTrailer(String("a"), d.copy()).writes() and Route.MediaTrailer(String("a"), d.copy()).media() and not Route.MediaTrailer(String("a"), d.copy()).admins_only(), "a pending trailer read")
     check(route(String("DELETE"), "{at}/nothex", cb.copy()) == Route.Unknown, "not a hash")
     check(route(String("GET"), String("/api/v1/admin/media"), cb.copy()) == Route.PendingMedia, "pending images")
     check(route(String("POST"), "/api/v1/admin/media/{d}", cb.copy()) == Route.DecideMedia(d.copy()), "a decision")
@@ -890,6 +898,7 @@ fn addresses() {
     check(match public { ImageRoute.Image(ImageRequest.Public(x, MediaType.Png)) => x == d, _ => false }, "a public image")
     check(match image_route(String("HEAD"), "/preview/{TOKEN}/{d}.jpg") { ImageRoute.Image(ImageRequest.Preview(t, x, MediaType.Jpeg)) => t == TOKEN and x == d, _ => false }, "a preview")
     check(match image_route(String("POST"), "/media/{d}.png") { ImageRoute.WrongMethod => true, _ => false }, "only GET and HEAD")
+    check(match image_route(String("GET"), "/preview/{TOKEN}/{d}.webm") { ImageRoute.Unknown => true, _ => false }, "no trailer preview by token")
     for bad in ["/media/{d}.gif", "/media/{d}", "/media/x/{d}.png", "/preview/{String(TOKEN).to_upper_root()}/{d}.png", "/preview/{d}.png", "/blobs/{d}.calcite", String("/"), "media/{d}.png"] {
         check(match image_route(String("GET"), bad.copy()) { ImageRoute.Unknown => true, _ => false }, "not an image: {bad}")
     }
@@ -898,6 +907,8 @@ fn addresses() {
     let fleeting = image_headers(MediaType.Jpeg, d.copy(), false)
     check(has(kept, "Cache-Control", "public, max-age=31536000, immutable") and has(fleeting, "Cache-Control", "private, no-store"), "cached by its name, previews never")
     check(has(kept, "Content-Type", "image/png") and has(fleeting, "Content-Type", "image/jpeg"), "typed")
+    let played = preview_headers(d.copy())
+    check(has(played, "Content-Type", "video/webm") and has(played, "Cache-Control", "private, no-store") and has(played, "Cross-Origin-Resource-Policy", "same-origin") and has(played, "X-Content-Type-Options", "nosniff"), "a pending trailer's headers")
     check(has(kept, "ETag", "\"{d}\"") and has(kept, "X-Content-Type-Options", "nosniff") and has(kept, "Content-Security-Policy", "default-src 'none'; sandbox"), "guarded")
     println("ok addresses")
 }

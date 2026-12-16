@@ -47,7 +47,7 @@ import directory.ci_gate.{KEY_SET_BYTES_MAX, KeyRing, KeyStep, key_set, trigger_
 import directory.ci_token.{CiKeys, CiToken, CiTokenProblem, official, verify_ci_token}
 import directory.limits.{Inspections, Over}
 import directory.media.{Intake, MediaKind, MediaLimits, MediaRefusal, alt_text, take_media}
-import directory.media_host.{ImageRequest, ImageRoute, WAITING_MAX, busy as image_busy, image_bytes, image_headers, image_route, not_found as image_not_found, wrong_method as image_wrong_method}
+import directory.media_host.{ImageRequest, ImageRoute, WAITING_MAX, busy as image_busy, image_bytes, image_headers, image_route, not_found as image_not_found, preview_headers, wrong_method as image_wrong_method}
 import directory.online_key.{OnlineKey}
 import directory.public_blobs.{PublicBlobs}
 import directory.mcp
@@ -253,6 +253,8 @@ enum StoreAsk {
     Takedown(u64, String, String, Owner, i64)
     // An image the media host was asked for.
     Image(u64, ImageRequest)
+    // The plugin ID's pending trailer of this digest, for this account, an admin's or not.
+    PendingTrailer(u64, String, String, Owner, bool)
     // A new index, the one served being halfway to its end.
     Sign(i64)
     Stop
@@ -302,6 +304,8 @@ enum StoreAnswer {
     // the store couldn't say, in English.
     Image(u64, MediaCopy?)
     ImageFailed(u64, String)
+    // A pending trailer's staged file, or none when the account asking can't have it.
+    Trailer(u64, String?)
 }
 
 impl StoreAnswer {
@@ -328,6 +332,7 @@ impl StoreAnswer {
             StoreAnswer.Media(t, _) => t,
             StoreAnswer.Image(t, _) => t,
             StoreAnswer.ImageFailed(t, _) => t,
+            StoreAnswer.Trailer(t, _) => t,
             _ => 0,
         }
     }
@@ -683,6 +688,10 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
             err(e) => [failed(t, e)],
         },
         StoreAsk.Image(t, asked) => [image_found(store, t, asked, image_max)],
+        StoreAsk.PendingTrailer(t, id, digest, asker, admin) => match store.pending_trailer(id, digest, asker, admin) {
+            ok(path) => [StoreAnswer.Trailer(t, path)],
+            err(e) => [failed(t, e)],
+        },
         StoreAsk.Sign(now) => [next_index(store, signer, now, lifetime, mut resigned)],
         StoreAsk.Prune(now) => match store.prune_activity(now) {
             ok => List<StoreAnswer>(),
@@ -1105,6 +1114,8 @@ struct MediaUpload {
 enum Then {
     // Sends it as it is.
     Plain
+    // Sends the pending trailer of this SHA-256 from its file.
+    Trailer(String)
     // A publish or revoke: not served yet while the store has a change no index lists.
     Change
     // An upload by this account, of this many bytes, being staged: it's logged.
@@ -1951,6 +1962,11 @@ impl Loop {
                 self.store_asks.send(StoreAsk.RemoveMedia(t, id.copy(), digest.copy(), owner_of(session.account)))
                 self.park(t, at, Then.Plain)
             },
+            Route.MediaTrailer(id, digest) => {
+                let t = self.ticket()
+                self.store_asks.send(StoreAsk.PendingTrailer(t, id.copy(), digest.copy(), owner_of(session.account), admin))
+                self.park(t, at, Then.Trailer(digest.copy()))
+            },
             Route.MediaFocus(id, digest) => {
                 let focus = focus_in(body_json(at.req.body) ?? Json.Null) else {
                     self.bad_request(at)
@@ -2789,6 +2805,17 @@ impl Loop {
                 }
                 self.media_staged(at, id, s)
             },
+            StoreAnswer.Trailer(_, some(path)) => {
+                let Then.Trailer(digest) = then else {
+                    self.unavailable(at)
+                    return
+                }
+                if let err(e) = self.server.respond_file(at.req, path.copy(), preview_headers(digest)) {
+                    self.note("{path}: {e}")
+                    self.unavailable(at)
+                }
+            },
+            StoreAnswer.Trailer(_, none) => self.send(at, refusal(404, "not_found", directory_not_found(loc))),
             StoreAnswer.Media(_, rows) => self.media_answered(at, then, rows),
             StoreAnswer.Publisher(_, listed, profile) => {
                 let Then.Publisher(owner) = then else {
