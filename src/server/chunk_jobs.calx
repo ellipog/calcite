@@ -73,8 +73,9 @@ import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{Start, read_structures, start_ids_read}
 import worldgen.generator.{BLOCK_SHIFT, GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, parked_data, setup_shared_data, started_data}
-import worldgen.generator.{TerrainHook, TerrainProvider, TerrainResult}
-import worldgen.terrain_tape.{PendingTerrain, biome_snapshot, encode_terrain}
+import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainResult}
+import plugin.abi_v1.{WORLDGEN_STAGE_BIOMES}
+import worldgen.terrain_tape.{PendingTerrain, RecordedStarts, biome_snapshot, encode_recorded_chunk_stage, encode_recorded_starts, encode_terrain}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, reads_after}
 import worldgen.references.{chunk_key}
 import worldgen.region.{Placing, PoiChange, RegionChunk}
@@ -529,13 +530,17 @@ impl PendingWrites {
     /// Takes every held write whose gate requirement is at most `limit` along with its save
     /// generation, without advancing `self.durable` (CAL-1761).
     pub fn take_up_to_with_gens(mut self, limit: u64) -> (List<(ChunkPos, List<u8>?)>, List<u64>) {
+        return self.take_allowed(some(limit))
+    }
+
+    fn take_allowed(mut self, limit: u64?) -> (List<(ChunkPos, List<u8>?)>, List<u64>) {
         var go = List<(ChunkPos, List<u8>?)>()
         var gens = List<u64>()
         var wait = List<(ChunkPos, List<u8>?)>()
         while let w = self.list.pop() {
             let key = chunk_key(w.0.x, w.0.z)
-            let need = self.need.get(key) ?? 0
-            if need <= limit {
+            let allowed = if let tick = limit { (self.need.get(key) ?? 0) <= tick } else { self.ready.contains(key) }
+            if allowed {
                 _ = self.need.remove(key)
                 if self.ready.remove(key) != none {
                     self.ready_byte_count -= byte_count(w.1)
@@ -1813,6 +1818,7 @@ pub enum Ask {
     // A save encoded, with the place it was asked in among saves, its save generation, and its
     // bytes (none if encoding failed).
     Saved(ChunkPos, u64, u64, List<u8>?)
+    SavePoint
     Trim
     Close
     /// Every chunk being saved written once it's encoded, then `true` sent back, for a hot
@@ -1920,6 +1926,7 @@ struct RecentFull {
 // worker to encode, and a read of it waits until its bytes are back and written, so it reads
 // what was saved; closing waits for every one (D258). Once it's closed, it writes nothing more.
 struct IoThread {
+    deterministic_saves: bool = false
     table: BlockStates
     light: LightStates? = none
     storage: RecordStore
@@ -1939,6 +1946,8 @@ struct IoThread {
 
 // What the IO thread keeps as it goes.
 pub struct IoState {
+    deterministic_saves: bool = false
+    save_point: u64? = none
     table: BlockStates? = none
     storage: RecordStore
     report: IoReport?
@@ -2031,23 +2040,67 @@ impl Task for IoThread {
     fn run(own self) {
         thread_name("Chunk IO")
         var asks = self.asks
-        var s = IoState { table: some(self.table), light_states: self.light, storage: self.storage, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker, cache_recent: self.cache_recent, min_section: self.min_section, sections: self.sections, sky_light: self.sky_light, empty_chunk: self.empty_chunk, began: unsafe { Instant.now() } }
+        var s = IoState { table: some(self.table), light_states: self.light, storage: self.storage, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker, cache_recent: self.cache_recent, min_section: self.min_section, sections: self.sections, sky_light: self.sky_light, empty_chunk: self.empty_chunk, deterministic_saves: self.deterministic_saves, began: unsafe { Instant.now() } }
         while step_io(mut s, mut asks, true) {}
     }
 }
 
+const SAVE_POINT_WAIT_NS: u64 = 2000000000
+
+// A save point admits completions for work already accepted, not the next point's requests.
+fn next_save_done(queue: mut Deque<Ask>) -> Ask? {
+    var found: Ask? = none
+    for _ in 0..queue.len() {
+        let next = queue.pop_first()!
+        if found == none {
+            if let Ask.Saved(_, _, _, _) = next {
+                found = some(next)
+                continue
+            }
+        }
+        queue.push_last(next)
+    }
+    return found
+}
+
 pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> bool {
+    var got: Ask? = none
     if not s.sealed {
         s.drain_asks(mut asks)
+        if let until = s.save_point {
+            let now = s.now_ns()
+            if s.encoding.is_empty() or now >= until {
+                s.save_point = none
+                s.write_save_point()
+                return true
+            }
+            got = next_save_done(mut s.deferred) ?? next_save_done(mut s.inbox)
+            while got == none and wait_for_ask {
+                let t = s.now_ns()
+                if t >= until { break }
+                let next = unsafe { asks.wait_for(until - t) } else break
+                if let Ask.Saved(_, _, _, _) = next {
+                    got = some(next)
+                } else {
+                    if is_read_ask(next) { s.inbox_reads += 1 }
+                    s.inbox.push_last(next)
+                }
+            }
+            if got == none {
+                if not wait_for_ask { return false }
+                s.save_point = none
+                s.write_save_point()
+                return true
+            }
+        }
         // Drain pending writes proactively once `writes_first_due` (CAL-1750, CAL-1796).
-        if s.writes_first() {
+        if got == none and s.writes_first() {
             s.write_ready()
             return true
         }
     }
     // What waited while the files were sealed goes first, in the order it was asked.
-    var got: Ask? = none
-    if not s.sealed {
+    if got == none and not s.sealed {
         got = s.pop_deferred()
     }
     if got == none {
@@ -2058,13 +2111,26 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
     }
     if got == none {
         if not s.sealed and not s.close_asked and s.writes.ready_len() > 0 {
-            s.write_ready()
-            return true
+            if not s.deterministic_saves {
+                s.write_ready()
+                return true
+            }
+            let left = SAVE_POINT_WAIT_NS.saturating_sub(s.writes.waited(s.now_ns()) ?? 0)
+            if left == 0 {
+                s.write_save_point()
+                return true
+            }
+            if not wait_for_ask { return false }
+            got = unsafe { asks.wait_for(left) }
+            if got == none {
+                s.write_save_point()
+                return true
+            }
         }
         if not wait_for_ask {
             return false
         }
-        got = asks.wait()
+        if got == none { got = asks.wait() }
     }
     let ask = got else return false
     if s.sealed {
@@ -2072,6 +2138,11 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         return true
     }
     match ask {
+        Ask.SavePoint => {
+            if s.deterministic_saves and not s.close_asked {
+                s.save_point = some(s.now_ns() + SAVE_POINT_WAIT_NS)
+            }
+        },
         Ask.Seal(to) => {
             s.recent.clear()
             s.recent_order.clear()
@@ -2674,6 +2745,9 @@ impl IoState {
         if ready == 0 {
             return false
         }
+        if self.deterministic_saves {
+            return not self.close_asked and (self.writes.waited(self.now_ns()) ?? 0) >= SAVE_POINT_WAIT_NS
+        }
         if self.close_asked {
             return ready >= CLOSE_WRITE_BATCH or self.writes.ready_bytes() >= CLOSE_WRITE_BYTES
         }
@@ -2898,6 +2972,10 @@ impl IoState {
     // keeping two syncs per region file touched (CAL-1040, CAL-1750, CAL-1796). A flush, seal or
     // close writes everything pending via `write_out`.
     fn write_ready(mut self) {
+        if self.deterministic_saves {
+            self.write_save_point()
+            return
+        }
         if self.close_asked {
             let (taken, gens) = self.writes.take_ready_region_with_gens(true)
             var batch = taken
@@ -2929,6 +3007,14 @@ impl IoState {
         }
     }
 
+    fn write_save_point(mut self) {
+        let (taken, gens) = self.writes.take_allowed(none)
+        var batch = taken
+        if not batch.is_empty() {
+            self.flush_batch(mut batch, gens)
+        }
+    }
+
     // Hands the server the late calls' lines in `logged` at once, taking them out of it: not
     // with the next chunk the generator hands back, which a quiet server may not have before it
     // stops, nor lost with lines no one logs. A call given up on isn't made again, so its line is
@@ -2946,7 +3032,23 @@ impl IoState {
         self.waker.wake()
     }
 
-    fn flush_batch(mut self, batch: mut List<(ChunkPos, List<u8>?)>, gens: List<u64>) {
+    fn flush_batch(mut self, batch: mut List<(ChunkPos, List<u8>?)>, gens: own List<u64>) {
+        var ordered_gens = gens
+        if self.deterministic_saves {
+            var indices = List<(i64, usize)>()
+            for i in 0..batch.len() {
+                indices.push((chunk_key(batch[i].0.x, batch[i].0.z), i))
+            }
+            indices.sort()
+            var ordered = List<(ChunkPos, List<u8>?)>()
+            let original_gens = ordered_gens
+            ordered_gens = []
+            for (_, i) in indices {
+                ordered.push(batch[i].copy())
+                ordered_gens.push(original_gens[i])
+            }
+            batch = ordered
+        }
         var batch_io_gens = List<u64>()
         for (pos, _) in batch {
             let key = chunk_key(pos.x, pos.z)
@@ -2957,7 +3059,7 @@ impl IoState {
             }
         }
         var late = List<Entry>()
-        let ok_keys = write_out_result(mut self.storage, mut batch, gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut late)
+        let ok_keys = write_out_result(mut self.storage, mut batch, ordered_gens, batch_io_gens, mut self.gen, self.report, mut self.failed_writes, mut late, self.deterministic_saves)
         self.tell_late(mut late)
         for (key, g) in ok_keys {
             if g > 0 {
@@ -3429,14 +3531,14 @@ impl IoGenReader {
 /// Builds an unstarted `IoState` and its channels against caller-supplied `store` and `waker`
 /// (`test.held_writes`); stays in `server.chunk_jobs` because `IoState`'s fields and `GenIn` are
 /// module-private.
-pub fn open_io_state(storage: own RecordStore, waker: Waker) -> (IoState, Receiver<Ask>, Sender<Ask>, Receiver<Work>, Receiver<Work>, Receiver<Done>, IoGenReader) {
+pub fn open_io_state(storage: own RecordStore, waker: Waker, deterministic_saves: bool = false) -> (IoState, Receiver<Ask>, Sender<Ask>, Receiver<Work>, Receiver<Work>, Receiver<Done>, IoGenReader) {
     let asks = Receiver<Ask>()
     let to_asks = asks.sender()
     let work = Receiver<Work>()
     let saves = Receiver<Work>()
     let done = Receiver<Done>()
     let gen = Receiver<GenIn>()
-    let state = IoState { storage: storage, report: none, work: work.sender(), saves: saves.sender(), done: done.sender(), gen: gen.sender(), waker: waker, began: unsafe { Instant.now() } }
+    let state = IoState { storage: storage, report: none, work: work.sender(), saves: saves.sender(), done: done.sender(), gen: gen.sender(), waker: waker, deterministic_saves: deterministic_saves, began: unsafe { Instant.now() } }
     return (state, asks, to_asks, work, saves, done, IoGenReader { rx: gen })
 }
 
@@ -3473,10 +3575,10 @@ fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, 
 
 // As `write_out`, the late calls' lines its store logged put in `late`, for the IO thread to hand
 // on at once (CAL-1886).
-fn write_out_result(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, late: mut List<Entry>) -> List<(i64, u64)> {
+fn write_out_result(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, gens: List<u64>, io_gens: List<u64>, gen: mut Sender<GenIn>, report: IoReport?, failed_writes: mut Map<i64, u64>, late: mut List<Entry>, deterministic_saves: bool = false) -> List<(i64, u64)> {
     var logged = List<Entry>()
     var keys = List<(i64, u64)>()
-    let now = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000)
+    let now = if deterministic_saves { 0 } else { i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000) }
     let result = storage.write(writes, now, mut logged)
     late = take_late(mut logged)
     var key_io_gen = Map<i64, u64>()
@@ -4415,6 +4517,7 @@ enum GenIn {
     // The biome source's biomes at some quarts (CAL-167).
     Sample(SampleAsk)
     Terrain(i32, i32, List<u8>)
+    ProviderStage(i32, i32, List<u8>)
     Made(u32, Made, u64)
     Finished(u32, i32, i32, SavedChunk, u64, List<Entry>)
     // `(key, gen)` pairs confirmed written and failed, plus IO log lines (CAL-1879).
@@ -4729,8 +4832,9 @@ impl Task for GenWorker {
                         if finished {
                             match result {
                                 Made.Finished(x, z, chunk, rest, lines) => {
+                                    let due = held[0].mob_generation and not chunk.skip_vanilla_mobs
                                     var saved = generated(chunk, rest, light, context.value.sections)
-                                    saved.spawn_due = held[0].mob_generation and not saved.upgrading
+                                    saved.spawn_due = due and not saved.upgrading
                                     saved.legacy = held[0].legacy
                                     out.send(GenIn.Finished(epoch, x, z, saved, unsafe { Instant.now() }.nanos_since(began), lines))
                                 },
@@ -5422,7 +5526,7 @@ impl GenOut {
         }
         // What its jobs and looks bring back isn't asked of it (CAL-1751).
         let asked = match m {
-            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.ProviderLookFailed(_, _, _) | GenIn.Presence(_, _) => false,
+            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.ProviderStage(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.ProviderLookFailed(_, _, _) | GenIn.Presence(_, _) => false,
             _ => true,
         }
         if asked {
@@ -5594,6 +5698,10 @@ impl GenOut {
                 }
             },
             GenIn.Terrain(x, z, bytes) => s.terrain.made(x, z, bytes),
+            GenIn.ProviderStage(x, z, bytes) => {
+                self.done.send(Done.Terrain(ChunkPos { x: x, z: z }, bytes))
+                self.waker.wake()
+            },
             GenIn.Made(epoch, made, nanos) => {
                 let stage = stage_of(made)
                 s.stage_nanos[stage] += nanos
@@ -7569,6 +7677,44 @@ struct TerrainRecorder {
 }
 
 impl TerrainProvider for TerrainRecorder {
+    fn claims_starts(self) -> bool { return self.inner.value.claims_starts() }
+
+    fn claims_biomes(self) -> bool { return self.inner.value.claims_biomes() }
+
+    fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk) -> TerrainResult {
+        let before = biome_snapshot(chunk)
+        let result = self.inner.value.replace_biomes(x, z, states, source, mut chunk)
+        if let TerrainResult.Replaced(id) = result {
+            if biome_snapshot(chunk) != before {
+                var back = self.inbox.value.sender()
+                back.send(GenIn.ProviderStage(x, z, encode_recorded_chunk_stage(WORLDGEN_STAGE_BIOMES, id, before, chunk, true)))
+            }
+        }
+        return result
+    }
+
+    fn claims_chunk_stage(self, stage: u32) -> bool { return self.inner.value.claims_chunk_stage(stage) }
+
+    fn replace_chunk_stage(self, stage: u32, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, vanilla: mut bool) -> TerrainResult {
+        let vanilla_biomes = biome_snapshot(chunk)
+        let result = self.inner.value.replace_chunk_stage(stage, x, z, states, source, mut chunk, mut vanilla)
+        if let TerrainResult.Replaced(id) = result {
+            let before = if vanilla { vanilla_biomes } else { biome_snapshot(source) }
+            var back = self.inbox.value.sender()
+            back.send(GenIn.ProviderStage(x, z, encode_recorded_chunk_stage(stage, id, before, chunk, vanilla)))
+        }
+        return result
+    }
+
+    fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>) -> StartOutput? {
+        return self.inner.value.replace_starts(x, z, states, chunk, vanilla)
+    }
+
+    fn record_starts(self, x: i32, z: i32, result: StartOutput) {
+        let bytes = encode_recorded_starts(RecordedStarts { id: result.id.copy(), output: result.bytes.copy(), rejected: result.rejected.copy() })
+        var back = self.inbox.value.sender()
+        back.send(GenIn.ProviderStage(x, z, bytes))
+    }
     fn capacity(self) -> bool { return self.inner.value.capacity() }
     fn queue(self, joining: bool) { self.inner.value.queue(joining) }
     fn batch(self, opening: bool) { self.inner.value.batch(opening) }
@@ -7613,6 +7759,7 @@ impl TerrainTurn {
 /// The IO thread and the chunk workers, and the generator's thread if the world generates, and
 /// the queues to and from them, which start with the first thing asked.
 pub struct ChunkJobs {
+    deterministic_saves: bool = false
     terrain: Shared<TerrainHook>? = none
     wave: TerrainWave? = none
     turn: TerrainTurn? = none
@@ -8108,6 +8255,17 @@ impl ChunkJobs {
         self.to_asks.send(Ask.Save(pos, whole, light))
     }
 
+    pub fn enable_deterministic_saves(mut self) {
+        let enabled = if let store = self.storage { store.is_anvil() } else { false }
+        self.deterministic_saves = enabled
+    }
+
+    pub fn save_point(mut self) {
+        if self.deterministic_saves and self.storage == none and self.closing_away == 0 {
+            self.to_asks.send(Ask.SavePoint)
+        }
+    }
+
     // Expands savers up to the full CPU budget once the tick thread has stopped, scaled by how
     // many saves are pending so small tests don't spawn idle threads (CAL-1791).
     fn expand_savers_for_stop(mut self, gen_drained: bool) {
@@ -8560,7 +8718,7 @@ impl ChunkJobs {
             }
             empty_chunk = some(Chunk.of(self.context.min_section * 16, empty_secs).into_shared())
         }
-        _ = unsafe { Thread.spawn(IoThread { table: self.context.table.copy(), light: self.context.light.copy(), storage: storage, report: self.context.io_report.copy(), asks: self.asks.share(), work: self.to_work.share(), saves: self.to_saves.share(), done: self.to_done.share(), gen: self.gen_inbox.sender(), waker: self.waker, cache_recent: cache_recent, min_section: self.context.min_section, sections: self.context.sections, sky_light: self.context.sky_light, empty_chunk: empty_chunk }) }
+        _ = unsafe { Thread.spawn(IoThread { table: self.context.table.copy(), light: self.context.light.copy(), storage: storage, report: self.context.io_report.copy(), asks: self.asks.share(), work: self.to_work.share(), saves: self.to_saves.share(), done: self.to_done.share(), gen: self.gen_inbox.sender(), waker: self.waker, cache_recent: cache_recent, min_section: self.context.min_section, sections: self.context.sections, sky_light: self.context.sky_light, empty_chunk: empty_chunk, deterministic_saves: self.deterministic_saves }) }
     }
 
     // Starts the generator thread and its first chunk reader + saver workers on demand.

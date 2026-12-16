@@ -39,8 +39,8 @@ O host busca mundos, lê blocos e heightmaps nas chamadas de região, e define b
 | `world_by_name(name)` | O mundo carregado de um ID de dimensão, como `minecraft:the_nether`. | `not_found`. `wrong_phase` onde o host não tem lista de mundos. |
 | `world_name(world)` | O ID de dimensão do mundo. Também funciona em chamadas de worldgen. | `stale_handle` para um mundo que não está carregado. |
 | `world_top_y(world, x, z, heightmap)` | O Y acima do bloco mais alto de uma coluna, por um dos heightmaps do vanilla, `HEIGHTMAP_WORLD_SURFACE` e os outros, a partir dos mesmos blocos que `block_get` lê. | `bad_argument` para `HEIGHTMAP_WORLD_SURFACE_WG` e `HEIGHTMAP_OCEAN_FLOOR_WG`, que só um chunk sendo gerado guarda. `out_of_region` para outro mundo ou uma coluna fora da região que chama. `not_found` onde o chunk da coluna não está totalmente carregado. `stale_handle` para um mundo que não está carregado. `wrong_phase` na chamada de um provedor de permissões. |
-| `world_play_sound(world, sound, at, volume, pitch)` | Toca um evento de som para os jogadores ao alcance. Volume e tom normais são 1. | `unsupported`. |
-| `world_particles(world, particle, at, spread, count, speed)` | Mostra partículas aos jogadores ao alcance, como `/particle` faz. | `unsupported`. |
+| `world_play_sound(world, sound, at, volume, pitch)` | Toca um evento de som para os jogadores ao alcance. Volume e tom normais são 1. | |
+| `world_particles(world, particle, at, spread, count, speed)` | Mostra partículas aos jogadores ao alcance, como `/particle` faz. | |
 | `world_create(name, settings)` | Cria ou carrega um mundo no namespace do plugin, pronto a partir do próximo tick. `settings` é um compound NBT: `dimension_type`, `generator`, `storage` e `seed`. Só na instância global. Exige o recurso e a capacidade `dynamic_worlds`. | `unsupported`. |
 | `world_unload(world, save)` | Descarrega um mundo que o plugin criou, movendo antes os jogadores dele para o spawn do overworld. Exige `dynamic_worlds`. | `unsupported`. |
 
@@ -77,6 +77,8 @@ Então nem a chamada nem os handlers depois dela no mesmo passo leem as escritas
 | `chunk_at(world, chunk_x, chunk_z)` | O chunk nessas coordenadas de chunk, para ler o NBT dele. | `unsupported`. |
 | `chunk_nbt_read(chunk)` | O NBT do chunk como o Anvil o salva, em um buffer temporário para `scratch_read`. | `unsupported`. |
 
-Ainda não estão no host: `world_play_sound`, `world_particles`, `world_create`, `world_unload`, `block_entity_nbt_read`, `block_entity_nbt_merge`, `chunk_section_read`, `chunk_section_write`, `chunk_at`, `chunk_nbt_read`. Elas retornam `unsupported`.
+`player_play_sound` e `player_particles` enviam só ao jogador escolhido, sem verificar a distância no servidor. As duas funções de partículas só aceitam tipos sem opções.
+
+Ainda não estão no host: `world_create`, `world_unload`, `block_entity_nbt_read`, `block_entity_nbt_merge`, `chunk_section_read`, `chunk_section_write`, `chunk_at`, `chunk_nbt_read`. Elas retornam `unsupported`.
 
 Referência (em inglês): [world](../../../../../docs/plugins/api/world.md), [block](../../../../../docs/plugins/api/block.md).

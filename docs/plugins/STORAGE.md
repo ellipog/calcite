@@ -100,6 +100,8 @@ The host reports a world save done only when the durable prefix covers the save.
 
 **Ephemeral storage.** `memory` storage and providers that declare themselves ephemeral are never journaled and never reported as durable. Their worlds are gone after a stop. A provider is not described as persistent until its recovery tests pass.
 
+The internal pinned store uses the recoverable worker and its caller deadline. A timeout cannot interrupt a provider callback. The old instance must return and close before the worker can open a replacement, and the pinned world and dimension stay claimed while it waits. The replacement replays synced journal records without retiring them. This does not enable selecting a storage plugin.
+
 **Tests (P0).** Crash cuts between each step of a save across player, chunk, entity and POI changes; redelivered and failed flushes; a provider absent at start and reconnecting; two worlds with identical coordinates; Anvil parity with no provider; ephemeral worlds; deterministic `--replay`; and native and WASM providers with the same results. A fault in a storage call after accepted but unflushed saves, recovered by a new instance from the journal; an entity chunk emptied, unloaded and loaded again, matching Anvil's cleared record; two dimensions with identical coordinates kept in separate stores.
 
 Move an item from a player to a chest in one batch. Delay or fail the player write and crash after only the chunk provider has flushed. The batch must survive. After recovery, including repeated replay, the chest holds the item exactly once and the player no longer has it.

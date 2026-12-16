@@ -7,7 +7,7 @@ description: Objetos que solo existen en paquetes, como hologramas, barras de je
 
 Un objeto virtual solo existe en los paquetes que se envían a algunos jugadores: bloques que se muestran en lugar de los reales, entidades, texto flotante, barras de jefe, etc. El servidor no guarda ningún bloque ni entidad para él, y solo lo ven los jugadores a los que se muestra.
 
-Funcionan los bloques y entidades falsos, hologramas, barras de jefe, barras laterales, equipos y entradas de lista. Los demás tipos aún no están hechos, y `virtual_create` devuelve `unsupported` para ellos. La tabla de [tipos](#kinds) dice cuál es cuál. Comprueba `has_feature(FEATURE_VIRTUAL)` antes de depender de cualquiera.
+Funcionan los bloques y entidades falsos, hologramas, barras de jefe, barras laterales, equipos, entradas de lista, diálogos, cámaras y bordes por jugador. Los demás tipos aún no están hechos, y `virtual_create` devuelve `unsupported` para ellos. La tabla de [tipos](#kinds) dice cuál es cuál. Comprueba `has_feature(FEATURE_VIRTUAL)` antes de depender de cualquiera.
 
 ## Llamadas {#calls}
 
@@ -41,9 +41,19 @@ Los cambios de una llamada surten efecto cuando vuelve, y se envían a los jugad
 | `VIRTUAL_KIND_BOSS_BAR` | Una barra de jefe. | Sí |
 | `VIRTUAL_KIND_SCOREBOARD` | Una barra lateral o un equipo. | Sí |
 | `VIRTUAL_KIND_TAB_LIST` | Una entrada de la lista de jugadores. | Sí |
-| `VIRTUAL_KIND_DIALOG` | Una pantalla de diálogo. | No |
-| `VIRTUAL_KIND_CAMERA` | Una posición de cámara desde la que ve el jugador. | No |
-| `VIRTUAL_KIND_WORLD_BORDER` | Un borde del mundo que solo ve ese jugador. | No |
+| `VIRTUAL_KIND_DIALOG` | Una pantalla de diálogo. | Sí |
+| `VIRTUAL_KIND_CAMERA` | Una posición de cámara desde la que ve el jugador. | Sí |
+| `VIRTUAL_KIND_WORLD_BORDER` | Un borde del mundo que solo ve ese jugador. | Sí |
+
+## Diálogos {#dialogs}
+
+Crea un diálogo con `calcite.kit.Dialog.notice`, `Dialog.confirmation` o un `Dialog` con hasta ocho botones y ocho campos de texto. Pasa `dialog.spec()` a `virtual_create(VIRTUAL_KIND_DIALOG, ...)` y llama a `virtual_show` para un jugador. Usa `virtual_hide` antes de mostrar el mismo objeto a otro jugador. La actualización reemplaza toda la especificación.
+
+Añade el manejador `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` e incluye su parte en `@plugin`. La respuesta contiene el objeto, el jugador, el índice del botón desde cero y valores de campos no confiables. Un diálogo nuevo reemplaza al anterior y cada presentación admite como máximo una respuesta. La recarga invalida el diálogo anterior y los diálogos no sobreviven al reinicio en caliente.
+
+## Cámara y borde {#camera-and-border}
+
+La cámara recibe `world`, `pos` (tres doubles) y `rotation` opcional (giro e inclinación, dos floats). Funciona en el mundo del jugador, dentro del alcance y en un chunk ya enviado. El borde admite `center` (dos doubles), `size` (double), `warning_blocks` y `warning_time` (enteros no negativos, tiempo en segundos). Por defecto usa los valores de vanilla. Gana el identificador más alto; al ocultarlo se restaura la vista anterior o la del juego. El borde real no cambia.
 
 ## Interfaz virtual {#virtual-hud}
 
@@ -139,7 +149,9 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 
 A un jugador se le envía una entidad falsa que se le muestra en cuanto está en un chunk que tiene su cliente y a no más distancia en horizontal que su alcance o la distancia de visión del jugador, la que sea menor, como con una entidad real. Se quita cuando sale de ahí y se vuelve a enviar cuando vuelve. Un movimiento o un cambio de sus valores se envía como tal, y un cambio de tipo o de mundo la quita y la vuelve a enviar.
 
-Solo el cliente ve una entidad falsa. No se mueve, no cae ni hace sonidos por sí misma, y el servidor ignora los ataques y usos de un jugador sobre ella. Su ID de red es negativo, así que nunca toma ni comparte uno con una entidad real. Si un paquete crudo de un plugin hace aparecer en un cliente una entidad real con el ID de una entidad falsa, la falsa pasa a otro ID en ese cliente.
+Solo el cliente ve una entidad falsa. No se mueve, no cae ni hace sonidos por sí misma. Su ID de red es negativo, así que nunca toma ni comparte uno con una entidad real. Si un paquete crudo de un plugin hace aparecer en un cliente una entidad real con el ID de una entidad falsa, la falsa pasa a otro ID en ese cliente.
+
+Suscríbete a `virtual_interact` para recibir los ataques y usos sobre tus propias entidades falsas que se hayan mostrado al jugador. El evento incluye al jugador, el identificador del objeto virtual y la acción. Si es un uso, también indica la mano, el punto de impacto relativo a la entidad y si el jugador mantenía pulsada la tecla de agacharse. Estos tres valores vienen del cliente. No se ejecuta ninguna acción de vanilla y se ignoran los clics sobre entidades falsas retiradas al recargar un plugin.
 
 ## Recargas y reinicios {#reloads-and-restarts}
 

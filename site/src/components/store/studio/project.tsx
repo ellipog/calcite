@@ -12,6 +12,7 @@ import { size } from '@/lib/store/format';
 import { emptyDraft, uploadBundle, type StudioProject, type Upload } from '@/lib/store/studio';
 import { useStore } from '../context';
 import { Icon } from '../icons';
+import { CopyField } from '../parts';
 import { DraftForm, TableOut } from './draft';
 import { MediaEditor, Preview } from './media';
 import { Mark, StatusMark, UploadForm } from './parts';
@@ -43,8 +44,14 @@ export function ReleaseRow({ u, id = false }: { u: Upload; id?: boolean }) {
 				</>
 			)}
 			<small>
-				{size(intl, d, u.size)} · {d.admin.routes[u.route]} · <code>{u.sha256}</code>
+				{size(intl, d, u.size)} · {d.admin.routes[u.route]}
 			</small>
+			<details className="hash">
+				<summary>
+					<code>{u.sha256.slice(0, 12)}</code>
+				</summary>
+				<CopyField label="SHA-256" value={u.sha256} />
+			</details>
 		</li>
 	);
 }
@@ -100,7 +107,7 @@ function Overview({ p }: { p: StudioProject }) {
 					</div>
 					<Preview p={p} card />
 				</section>
-				{p.draft && p.draft.updated > 0 && <TableOut draft={p.draft} />}
+				{p.draft && p.draft.revision > 0 && <TableOut draft={p.draft} />}
 			</div>
 		</div>
 	);

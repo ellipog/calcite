@@ -167,7 +167,9 @@ import world.pos.{BlockPos, ChunkPos}
 import world.spawn.{respawn_pos_in_cave_live, respawn_pos_live, standing_y_live}
 import world.tickets.{FULL_LEVEL, Holders, REFERENCES_LEVEL, Ticket, TicketStorage, TicketType}
 import world.chunk_reads.{ChunkReads, FullReads, HELD_CHUNK, HELD_NONE, NOT_HELD, READ_BIOMES, READ_FULL, READ_STARTS, READ_STRUCTURES, read_level}
-import world.ticks.{ChunkTicks, LevelTicks, ScheduledTick}
+import world.ticks.{ChunkTicks, ScheduledTick}
+import server.region_ticks.{TickQueues}
+import server.regions.{Owners}
 import world.tnt.{DEFAULT_FUSE, short_fuse}
 import worldgen.signals.{best_neighbour_signal, is_source, redstone_conductor_at, weak_of}
 import worldgen.access.{BlockAccess, FeatureAccess}
@@ -2091,8 +2093,9 @@ pub struct Level {
     // full or to tick since `check_ticks` last looked, each whose holder's level changed and those
     // around each that came to be loaded; and `subTickCount`, how many ticks have been
     // scheduled, which orders those due together.
-    block_ticks: LevelTicks = LevelTicks()
-    fluid_ticks: LevelTicks = LevelTicks()
+    block_ticks: TickQueues = TickQueues()
+    fluid_ticks: TickQueues = TickQueues()
+    tick_drain_for_test: List<(bool, ScheduledTick)>? = none
     ticking_gen: u64 = 1
     block_ticks_gen: u64 = 0
     fluid_ticks_gen: u64 = 0
@@ -2491,6 +2494,9 @@ pub struct Level {
     /// which `TrialSpawnerStateData` rolls once and keeps unsaved for as long as its block entity
     /// lasts, `getDispensingItems`, but where it rolled none (CAL-1332).
     pub trial_dispensing: Map<i64, List<(Tag, i32)>> = Map<i64, List<(Tag, i32)>>()
+    /// The bucket counts of each trial spawner's player and mob sets, by its place packed, while
+    /// its block entity is loaded, which a set that grew past 12 keeps after losing members.
+    pub trial_buckets: Map<i64, (i32, i32)> = Map<i64, (i32, i32)>()
     /// When each vault, by place packed, last told a player its key was wrong,
     /// `VaultServerData.lastInsertFailTimestamp`, which its block entity keeps unsaved, so a new
     /// one, the block replaced or its chunk loaded again, starts from 0 (CAL-1073).
@@ -2650,6 +2656,25 @@ fn terrain_check_env() -> bool {
 }
 
 impl Level {
+    pub fn reconcile_tick_owners(mut self, dim: usize, owners: Owners) {
+        self.block_ticks.reconcile(dim, owners)
+        self.fluid_ticks.reconcile(dim, owners)
+    }
+
+    pub fn schedule_tied_tick_for_test(mut self, fluid: bool, kind: u32, pos: BlockPos, delay: i64) {
+        let tick = ScheduledTick { kind: kind, x: pos.x, y: pos.y, z: pos.z, trigger: self.game_time + delay, priority: 0, sub: -1 }
+        let queued = if fluid { self.fluid_ticks.schedule(tick) } else { self.block_ticks.schedule(tick) }
+        assert(queued, "tied tick needs a full chunk")
+    }
+
+    pub fn watch_tick_drain_for_test(mut self) {
+        self.tick_drain_for_test = some([])
+    }
+
+    pub fn take_tick_drain_for_test(mut self) -> List<(bool, ScheduledTick)> {
+        return self.tick_drain_for_test.take()!
+    }
+
     /// A world whose player tickets reach `view` chunks and whose simulation distance is
     /// `simulation`, as the chunk map sets them, which reads nothing until it's opened. Its
     /// player tickets load `PLAYER_LOADS` chunks at once.
@@ -4066,11 +4091,12 @@ impl Level {
         return false
     }
 
-    /// Whether the chunk at `pos` has an end portal's block entity, as `hasActiveExitPortal` looks
-    /// in each (D625).
+    /// Whether the chunk at `pos` has an end portal's or end gateway's block entity, both
+    /// `TheEndPortalBlockEntity`, as `hasActiveExitPortal` looks in each (D625).
     pub fn end_portal_in(self, pos: ChunkPos) -> bool {
         for (_, tag) in self.columns.block_entities_of(pos.pack()) {
-            if (kind_of(tag) ?? String()) == "minecraft:end_portal" {
+            let kind = kind_of(tag) ?? String()
+            if kind == "minecraft:end_portal" or kind == "minecraft:end_gateway" {
                 return true
             }
         }
@@ -4097,7 +4123,8 @@ impl Level {
         for x in -8..9 {
             for z in -8..9 {
                 for (pos, tag) in self.columns.block_entities_of(ChunkPos { x: x, z: z }.pack()) {
-                    if (kind_of(tag) ?? String()) != "minecraft:end_portal" {
+                    let kind = kind_of(tag) ?? String()
+                    if kind != "minecraft:end_portal" and kind != "minecraft:end_gateway" {
                         continue
                     }
                     match exit_portal_match(f, self, pos.x, pos.y, pos.z) {
@@ -4615,12 +4642,10 @@ impl Level {
             p.fresh = true
             return p
         }
-        self.terrain_lookup(true)
         p.starts = match g.starts_at(pos.x, pos.z) {
             some(t) => starts_of(t),
             none => none,
         }
-        self.terrain_lookup(false)
         for e in g.problems {
             lines.push(e.copy().on(gen_thread()))
         }
@@ -6212,13 +6237,24 @@ impl Level {
         if ticking.is_empty() {
             return List<ScheduledTick>()
         }
-        let taken = self.block_ticks.collect_fast(self.game_time, MOST_TICKS, ticking)
-        if not self.settled_saved.is_empty() {
-            for t in taken {
-                self.mark_post_settled_dirty(ChunkPos { x: t.x >> 4, z: t.z >> 4 }.pack())
+        let out = if self.settled_saved.is_empty() {
+            self.block_ticks.collect_fast(self.game_time, MOST_TICKS, ticking)
+        } else {
+            let taken = self.block_ticks.collect_fast_with_owner(self.game_time, MOST_TICKS, ticking)
+            var list = List<ScheduledTick>()
+            list.reserve(taken.len())
+            for (k, t) in taken {
+                self.mark_post_settled_dirty(k)
+                list.push(t)
+            }
+            list
+        }
+        if let drain = mut self.tick_drain_for_test {
+            for tick in out {
+                drain.push((false, tick))
             }
         }
-        return taken
+        return out
     }
 
     /// The fluid ticks due now, as `take_block_ticks` takes the blocks'.
@@ -6240,13 +6276,24 @@ impl Level {
         if ticking.is_empty() {
             return List<ScheduledTick>()
         }
-        let taken = self.fluid_ticks.collect_fast(self.game_time, MOST_TICKS, ticking)
-        if not self.settled_saved.is_empty() {
-            for t in taken {
-                self.mark_post_settled_dirty(ChunkPos { x: t.x >> 4, z: t.z >> 4 }.pack())
+        let out = if self.settled_saved.is_empty() {
+            self.fluid_ticks.collect_fast(self.game_time, MOST_TICKS, ticking)
+        } else {
+            let taken = self.fluid_ticks.collect_fast_with_owner(self.game_time, MOST_TICKS, ticking)
+            var list = List<ScheduledTick>()
+            list.reserve(taken.len())
+            for (k, t) in taken {
+                self.mark_post_settled_dirty(k)
+                list.push(t)
+            }
+            list
+        }
+        if let drain = mut self.tick_drain_for_test {
+            for tick in out {
+                drain.push((true, tick))
             }
         }
-        return taken
+        return out
     }
 
     /// Pre-caches full chunk `k` in `columns.rtick_*` for zero-HashMap `state_here`/`own_state` reads.
@@ -7341,6 +7388,7 @@ impl Level {
         self.test_triggered.remove(pos.pack())
         self.trial_displays.remove(pos.pack())
         _ = self.trial_dispensing.remove(pos.pack())
+        _ = self.trial_buckets.remove(pos.pack())
         _ = self.vault_fails.remove(pos.pack())
         self.note_listener_read(pos, tag)
         self.note_spawner_read(pos, tag)
@@ -10767,6 +10815,7 @@ impl Level {
         _ = self.brushing.remove(p)
         self.test_triggered.remove(p)
         _ = self.recipe_hints.remove(p)
+        _ = self.trial_buckets.remove(p)
         if self.block_entity_made.remove(p) != none {
             let ck = BlockPos.unpack(p).chunk().pack()
             var empty = false
@@ -12655,6 +12704,7 @@ impl Level {
         self.forget_unsaved(pos.pack())
         self.trial_displays.remove(pos.pack())
         _ = self.trial_dispensing.remove(pos.pack())
+        _ = self.trial_buckets.remove(pos.pack())
         _ = self.vault_fails.remove(pos.pack())
         self.remove_binding(pos.pack())
         if effects {
@@ -13001,6 +13051,7 @@ impl Level {
         // anyone their key was wrong (CAL-1073).
         self.trial_displays.remove(pos.pack())
         _ = self.trial_dispensing.remove(pos.pack())
+        _ = self.trial_buckets.remove(pos.pack())
         _ = self.vault_fails.remove(pos.pack())
         self.block_entity_came(pos.pack())
         self.debug_listener_came(pos, kind.copy())
@@ -15705,8 +15756,9 @@ impl Level {
             loaded = match g.full(pos.x, pos.z) {
                 ok(made) => {
                     let (chunk, rest) = made
+                    let spawn_due = due and not chunk.skip_vanilla_mobs
                     var saved = generated(chunk, rest, f.states, self.sections)
-                    saved.spawn_due = due and not saved.upgrading
+                    saved.spawn_due = spawn_due and not saved.upgrading
                     saved.legacy = legacy
                     Loaded.Saved(saved)
                 },
@@ -16843,6 +16895,19 @@ impl Level {
                 _ = self.trial_dispensing.remove(p)
             }
         }
+        // A trial spawner's set buckets go with its block entity, which loads anew.
+        if not self.trial_buckets.is_empty() {
+            var gone_buckets = List<i64>()
+            for (p, _) in self.trial_buckets {
+                let at = BlockPos.unpack(p)
+                if (ChunkPos { x: at.x >> 4, z: at.z >> 4 }.pack()) == k {
+                    gone_buckets.push(p)
+                }
+            }
+            for p in gone_buckets {
+                _ = self.trial_buckets.remove(p)
+            }
+        }
         // And a vault's last wrong key's time (CAL-1073).
         if not self.vault_fails.is_empty() {
             var gone_fails = List<i64>()
@@ -17595,6 +17660,10 @@ impl Level {
     /// Keeps the chunks changed in play for the rescue journal from now on (CAL-1040).
     pub fn journal_chunks(mut self) {
         self.journaling = true
+    }
+
+    pub fn chunk_save_point(mut self) {
+        if let jobs = mut self.jobs { jobs.save_point() }
     }
 
     /// Whether any chunk changed in play is waiting in the rescue journal's dirty queue (CAL-1761).

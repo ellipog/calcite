@@ -2,26 +2,42 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { KeyRow, Publishing } from '@/components/store/studio/publishing';
+import { ReleaseRow } from '@/components/store/studio/project';
+import { StudioContext } from '@/components/store/studio/shell';
 import { STORE_EN, type StoreDict } from '@/lib/i18n/store-en';
 import { STORE_ES } from '@/lib/i18n/store-es';
 import { STORE_JA } from '@/lib/i18n/store-ja';
 import { STORE_PT } from '@/lib/i18n/store-pt';
 import { STORE_ZH } from '@/lib/i18n/store-zh';
 import { change, csv, daily, dates, DOWNLOADS, split, timesOf, total } from './analytics';
-import { mcpUrl, serverTools, sessionTools, TOOLS, Unavailable, PublishingError } from './publishing';
+import { ApiError } from './admin';
+import { creatorKeys, issueCreatorKey, MCP_TOOLS, mcpUrl, revokeCreatorKey } from './publishing';
 import {
 	directoryToml,
+	draftOf,
+	drafts,
 	draftProblems,
+	emptyProfile,
+	fieldsOf,
 	emptyDraft,
 	galleryOf,
 	iconOf,
 	listOf,
 	mediaSrc,
 	moved,
+	profile,
+	profileOf,
 	profileProblems,
 	projectsOf,
+	removeDraft,
+	saveDraft,
+	saveProfile,
 	STATUSES,
 	tomlString,
+	uploadBundle,
 	uploads,
 	type Draft,
 	type MediaItem,
@@ -88,10 +104,9 @@ test('uploads follows the pages to the end', async () => {
 
 test('a bundle goes up as its bytes, with the form token', async () => {
 	const sent = fake([{ upload: { id: 'teacup', version: '1.0.0', sha256: 'a'.repeat(64), state: 'pending' } }]);
-	const tools = sessionTools('tok');
 	const file = new Blob([new Uint8Array([1, 2, 3])]);
-	const r = (await tools({ name: 'upload_bundle', arguments: { bundle: file } })) as { upload: { id: string } };
-	assert.equal(r.upload.id, 'teacup');
+	const staged = await uploadBundle('tok', file);
+	assert.equal(staged.id, 'teacup');
 	assert.equal(sent[0].url, '/api/v1/uploads');
 	assert.equal(sent[0].init.method, 'POST');
 	assert.equal(sent[0].init.body, file);
@@ -100,27 +115,27 @@ test('a bundle goes up as its bytes, with the form token', async () => {
 	assert.equal(headers['X-Form-Token'], 'tok');
 });
 
-test('session tools refuse what the directory has no route for', async () => {
-	fake([{}]);
-	const tools = sessionTools('tok');
-	for (const name of Object.keys(TOOLS).filter((n) => !TOOLS[n as keyof typeof TOOLS])) {
-		await assert.rejects(tools({ name: name as keyof typeof TOOLS, arguments: {} }), (e) => e instanceof Unavailable && e.tool === name);
-	}
-	await assert.rejects(tools({ name: 'upload_state', arguments: {} }), TypeError);
+test('creator keys go through the session routes, writes with the form token', async () => {
+	const key = { id: 'k'.repeat(43), created: 60 };
+	const sent = fake([{ keys: [key] }, { key, token: 'secret' }, null]);
+	assert.deepEqual(await creatorKeys(), [key]);
+	assert.equal((await issueCreatorKey('tok')).token, 'secret');
+	await revokeCreatorKey('tok', key.id);
+	assert.deepEqual(
+		sent.map((s) => [s.init.method, s.url]),
+		[
+			['GET', '/api/v1/creator-keys'],
+			['POST', '/api/v1/creator-keys'],
+			['DELETE', `/api/v1/creator-keys/${key.id}`],
+		],
+	);
+	assert.equal((sent[1].init.headers as Record<string, string>)['X-Form-Token'], 'tok');
+	assert.equal((sent[2].init.headers as Record<string, string>)['X-Form-Token'], 'tok');
+	assert.equal(mcpUrl('https://calcitemc.com/'), 'https://calcitemc.com/mcp');
+	assert.equal(new Set(MCP_TOOLS.map((t) => t.name)).size, MCP_TOOLS.length);
 });
 
-test('the publishing server is called in the prototype shape', async () => {
-	const sent = fake([{ uploads: [] }]);
-	await serverTools('https://publish.example/', 'publisher', 'key')({ name: 'list_uploads', arguments: {} });
-	assert.equal(sent[0].url, 'https://publish.example/publisher');
-	assert.equal((sent[0].init.headers as Record<string, string>).Authorization, 'Bearer key');
-	assert.deepEqual(JSON.parse(String(sent[0].init.body)), { name: 'list_uploads', arguments: {} });
-	fake([{ error: 'Wrong key' }], 401);
-	await assert.rejects(serverTools('https://publish.example', 'publisher', 'x')({ name: 'list_uploads', arguments: {} }), (e) => e instanceof PublishingError && e.status === 401 && e.message === 'Wrong key');
-	assert.equal(mcpUrl(null), null);
-	assert.equal(mcpUrl('https://publish.example/'), 'https://publish.example/mcp');
-	assert.equal(mcpUrl(), null, 'no server until CAL-1956 lands');
-});
+
 
 test('media sources are this site or https only', () => {
 	assert.equal(mediaSrc('/store-fixtures/x.png'), '/store-fixtures/x.png');
@@ -282,4 +297,120 @@ test('directory categories match the server list', () => {
 		CATEGORIES.map((c) => [c.id, c.name.en, c.name.zh, c.name.ja, c.name.es, c.name.pt]),
 		rows,
 	);
+});
+
+test('drafts come from the directory, and anything that is not one is left out', async () => {
+	const stored = { id: 'teacup', revision: 3, updated: NOW, kind: 'port', name: 'Teacup', summary: 'Tea.', category: 'utility', tags: ['tea'], repository: 'https://example.invalid/src', original: 'Old Teacup', upstream: 'https://example.invalid/mod', authors: 'Ann, Bo', permission: 'Asked' };
+	const sent = fake([{ projects: [stored, { id: 'Bad ID', revision: 1 }, { id: 'norev' }, 'text', null] }]);
+	const list = await drafts();
+	assert.equal(sent[0].url, '/api/v1/projects');
+	assert.deepEqual(
+		list.map((d) => d.id),
+		['teacup'],
+	);
+	const d = list[0];
+	assert.equal(d.port, true);
+	assert.equal(d.revision, 3);
+	assert.equal(d.updated, NOW * 1000);
+	assert.deepEqual([d.source, d.upstream, d.projectPage, d.permission], ['https://example.invalid/src', 'Old Teacup', 'https://example.invalid/mod', 'Asked']);
+	assert.deepEqual(d.authors, ['Ann', 'Bo']);
+	assert.equal(d.homepage, '');
+	assert.equal(draftOf({ ...stored, name: 7, tags: ['ok', 3] })?.name, '');
+	assert.deepEqual(draftOf({ ...stored, tags: ['ok', 3] })?.tags, ['ok']);
+	assert.equal(draftOf([]), null);
+});
+
+test('a new draft goes up with its kind, an edit with its revision, and empty fields clear', async () => {
+	const fresh = draft({ homepage: ' ', description: '  ', authors: [] });
+	const body = fieldsOf(fresh);
+	assert.equal(body.kind, 'plugin');
+	assert.equal('revision' in body, false);
+	assert.equal(body.homepage, null);
+	assert.equal(body.description, null);
+	assert.equal(body.authors, null);
+	assert.equal(body.calcite, '0.1.0');
+	const edited = draft({ revision: 2, port: true, authors: ['Ann', 'Bo'] });
+	const edit = fieldsOf(edited);
+	assert.equal(edit.revision, 2);
+	assert.equal('kind' in edit, false);
+	assert.equal(edit.authors, 'Ann, Bo');
+
+	const sent = fake([{ project: { id: 'teacup', revision: 1, updated: NOW, kind: 'plugin', name: 'Teacup', summary: 'Tea.' } }]);
+	const saved = await saveDraft('tok', fresh);
+	assert.equal(saved.revision, 1);
+	assert.equal(sent[0].url, '/api/v1/projects/teacup');
+	assert.equal(sent[0].init.method, 'PUT');
+	assert.equal((sent[0].init.headers as Record<string, string>)['X-Form-Token'], 'tok');
+	assert.deepEqual(JSON.parse(String(sent[0].init.body)), body);
+	fake([{ project: null }]);
+	await assert.rejects(saveDraft('tok', fresh), TypeError);
+	fake([{ error: 'revision_conflict', message: 'The draft changed since this page loaded it' }], 409);
+	await assert.rejects(saveDraft('tok', edited), (e) => e instanceof ApiError && e.code === 'revision_conflict');
+	const removed = fake([{ removed: true }]);
+	await removeDraft('tok', 'teacup');
+	assert.equal(removed[0].url, '/api/v1/projects/teacup');
+	assert.equal(removed[0].init.method, 'DELETE');
+});
+
+test('the profile comes from the directory as text', async () => {
+	const sent = fake([{ profile: { name: 'Ann', bio: 7, website: 'https://example.invalid', x: 'ann' } }]);
+	assert.deepEqual(await profile(), { name: 'Ann', bio: '', website: 'https://example.invalid', discord: '', x: 'ann' });
+	assert.equal(sent[0].url, '/api/v1/profile');
+	assert.deepEqual(profileOf(null), { name: '', bio: '', website: '', discord: '', x: '' });
+	const put = fake([{ profile: { name: 'Bo', bio: '', website: '', discord: '', x: '' } }]);
+	const p = { name: 'Bo', bio: '', website: '', discord: '', x: '' };
+	assert.deepEqual(await saveProfile('tok', p), p);
+	assert.equal(put[0].init.method, 'PUT');
+	assert.deepEqual(JSON.parse(String(put[0].init.body)), p);
+});
+
+test('the publishing page lists the stdio agent, the tools and no placeholder tools', () => {
+	const studio = {
+		token: 'tok',
+		account: { provider: 'github' as const, account_id: '1' },
+		uploads: [],
+		projects: [],
+		drafts: [],
+		saveDraft: async (x: Draft) => x,
+		removeDraft: async () => {},
+		profile: emptyProfile(),
+		saveProfile: async () => {},
+		reload: async () => {},
+		version: 0,
+		run: async () => true,
+		fail: () => {},
+		busy: false,
+	};
+	const html = renderToStaticMarkup(createElement(StudioContext.Provider, { value: studio }, createElement(Publishing)));
+	assert.ok(html.includes('value="calx build src/directory/agent.calx -o build/directory-agent"'), html);
+	for (const t of MCP_TOOLS) assert.ok(html.includes(`<code>${t.name}</code>`), t.name);
+	assert.ok(html.includes('<small> stdio only</small>'), html);
+	assert.ok(!html.includes('list_uploads') && !html.includes('Not yet'), html);
+	assert.ok(/<button type="button" class="action" disabled="">New key<\/button>/.test(html), html);
+});
+
+test('a creator key shows when it was made, and an upload a short hash', () => {
+	const studio = {
+		token: 'tok',
+		account: { provider: 'github' as const, account_id: '1' },
+		uploads: [],
+		projects: [],
+		drafts: [],
+		saveDraft: async (x: Draft) => x,
+		removeDraft: async () => {},
+		profile: emptyProfile(),
+		saveProfile: async () => {},
+		reload: async () => {},
+		version: 0,
+		run: async () => true,
+		fail: () => {},
+		busy: false,
+	};
+	const key = renderToStaticMarkup(createElement(StudioContext.Provider, { value: studio }, createElement(KeyRow, { k: { id: 'k'.repeat(43), created: 60 }, reload: async () => {} })));
+	assert.ok(!key.includes('k'.repeat(43)), key);
+	assert.ok(key.includes('Jan 1, 1970, 00:01 UTC'), key);
+	const row = renderToStaticMarkup(createElement(ReleaseRow, { u: upload({ sha256: 'c'.repeat(64) }), id: true }));
+	assert.ok(row.includes(`<summary><code>${'c'.repeat(12)}</code></summary>`), row);
+	assert.ok(!row.includes(`<code>${'c'.repeat(64)}</code>`), row);
+	assert.ok(row.includes('v1.0.0'), row);
 });

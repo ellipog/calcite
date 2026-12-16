@@ -1,0 +1,232 @@
+---
+title: 方块和区块
+description: calcite_v1 方块组中的函数。
+---
+
+# 方块和区块
+
+由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
+
+单个、方框批量及区块区段的方块状态，以及方块实体 NBT。
+
+## block_get
+
+读取当前位置在调用执行时的方块状态。在 `mob_ai` 的 `sense` 中，读取本刻任何实体移动前的状态；在 `act` 中，读取生物轮次开始时的状态，含之前轮次的改动；在 `goal` 中，读取该生物轮次执行到此处的状态；在 `combat` 中，读取命中时的状态。`block_set` 和 `blocks_write` 的写入要到发起调用的步骤结束才生效。世界上方或下方与原版一样是 `minecraft:void_air`。其他世界或调用区域外的位置返回 `out_of_region`，区块未完全加载返回 `not_found`，权限提供程序调用中返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 58 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_get(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 本区域内的位置。 |
+
+结果： `u32`. 运行时方块状态 ID。
+
+## block_set
+
+像原版的 `setBlock` 一样，用 `flags` 设置指定位置的方块状态。写入在发起调用的步骤结束时生效，且调用必须成功；若返回错误、异常终止或超时，不会设置任何方块。同一步骤按调用顺序写入，因此调用本身及该步骤中后续处理程序都读不到改动。其他世界或调用区域外的位置返回 `out_of_region`；超出世界高度、无效状态或未知标志返回 `bad_argument`；区块未完全加载返回 `not_found`；一次调用（含其服务）超过 32,768 个方块返回 `budget_exceeded`；在 `mob_ai`、`combat`、`block_rules` 或权限提供程序调用中返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 59 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 本区域内的位置。 |
+| `state` | `u32` | 运行时方块状态 ID。 |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | 应用方式。 |
+
+成功时返回 0。
+
+## blocks_read
+
+一次调用读取方框中的所有方块状态，每个方块的读取规则同 `block_get`。方框最多包含 4,096 个方块，例如 16 × 16 × 16 的立方体。体积超限或某边坐标顺序颠倒时返回 `bad_argument`。其他世界或方框占用的区块超出区域时返回 `out_of_region`；若任何区块未完全加载，则不读取任何数据并返回 `not_found`；在权限提供程序调用中返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 60 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | 本区域内的方框。 |
+
+结果： `bytes`. 每个方块的状态是一个小端序 `u32`，依次按 Y、Z、X 顺序排列。
+
+## blocks_write
+
+一次调用按 Y、Z、X 顺序设置方框中的所有方块状态，每个方块的规则同 `block_set`。与 `blocks_read` 一样，方框最多包含 4,096 个方块；若超限、某边端点颠倒，或状态数据并非每方块 4 字节，返回 `bad_argument`。任何方块若会被 `block_set` 拒绝，则整个方框不做任何更改。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 61 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_blocks_write(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* states_ptr, size_t states_len, uint32_t flags);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | 本区域内的方框。 |
+| `states` | `bytes` | 每个方块的状态是一个小端序 `u32`，依次按 Y、Z、X 顺序排列。 |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | 应用方式。 |
+
+成功时返回 0。
+
+## block_entity_nbt_read
+
+方块实体的 NBT，与 `/data get block` 显示的一致。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 62 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_entity_nbt_read(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 本区域内的位置。 |
+
+结果： `bytes`. NBT 复合标签。
+
+## block_entity_nbt_merge
+
+像 `/data merge block` 一样将 NBT 合并到方块实体，并同步到客户端。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 63 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_entity_nbt_merge(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 本区域内的位置。 |
+| `nbt` | `bytes` | 要合并的 NBT 复合标签。 |
+
+成功时返回 0。
+
+## chunk_section_read
+
+区块整个区段的方块状态和生物群系。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 64 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_chunk_section_read(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `chunk_x` | `i32` | 本区域内的区块 X 坐标。 |
+| `section_y` | `i32` | 区段的 Y 索引。 |
+| `chunk_z` | `i32` | 本区域内的区块 Z 坐标。 |
+
+结果： [`layout:ChunkSection`](types.md#chunksection). 区段。
+
+## chunk_section_write
+
+替换区块整个区段的方块状态和生物群系，重新计算光照并将区段发给客户端。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 65 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_chunk_section_write(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t section_y, int32_t chunk_z, const uint8_t* section_ptr, size_t section_len, uint32_t flags);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `chunk_x` | `i32` | 本区域内的区块 X 坐标。 |
+| `section_y` | `i32` | 区段的 Y 索引。 |
+| `chunk_z` | `i32` | 本区域内的区块 Z 坐标。 |
+| `section` | [`layout:ChunkSection`](types.md#chunksection) | 新内容。 |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | 应用方式。 |
+
+成功时返回 0。
+
+## chunk_at
+
+按区块坐标获取区块，用于区块数据和区块任务。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 66 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_chunk_at(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `chunk_x` | `i32` | 本区域内的区块 X 坐标。 |
+| `chunk_z` | `i32` | 本区域内的区块 Z 坐标。 |
+
+结果： [`handle:chunk`](README.md#handles). 区块。
+
+## chunk_nbt_read
+
+在临时缓冲区中返回区块的 NBT，与 Anvil 保存的格式一致。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 67 | 1.0 | region | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_chunk_nbt_read(uint64_t ctx, uint64_t chunk, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | 本区域内的区块。 |
+
+结果： [`handle:scratch`](README.md#handles). 持有 NBT 复合标签的缓冲区。
+
+## container_set_loot_table
+
+为本区域内已加载的容器方块设置尚未抽取的战利品表和种子。调用成功后，按方块写入顺序更新方块实体数据，替换原有物品。首次访问容器时按常规方式生成战利品。也可以在同一次调用中先用 `block_set` 放置容器。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 165 | 1.0 | region | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 本区域所在的世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 可生成战利品的容器方块的位置。 |
+| `table` | `str` | 战利品表的资源 ID。省略命名空间时使用 `minecraft`。 |
+| `seed` | `i64` | 种子。设为零时使用常规随机源。 |
+
+成功时返回 0。
