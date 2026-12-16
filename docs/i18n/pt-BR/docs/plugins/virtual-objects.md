@@ -149,7 +149,9 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 
 Um jogador recebe uma entidade falsa que lhe é mostrada assim que ela está num chunk que o cliente dele tem, e a uma distância na horizontal não maior que o alcance dela ou a distância de visão dele, o que for menor, como uma entidade real. Ela é removida quando sai disso, e enviada de novo quando volta. Um movimento ou uma mudança nos valores é enviado como tal, e uma mudança de tipo ou de mundo a remove e a envia de novo.
 
-Só o cliente vê uma entidade falsa. Ela não se move, não cai nem faz sons por si mesma, e o servidor ignora os ataques e usos de um jogador nela. O ID de rede dela é negativo, então ela nunca pega nem divide um com uma entidade real. Se o pacote bruto de um plugin faz surgir num cliente uma entidade real com o ID de uma entidade falsa, a falsa passa para outro ID nesse cliente.
+Só o cliente vê uma entidade falsa. Ela não se move, não cai nem faz sons por si mesma. O ID de rede dela é negativo, então ela nunca pega nem divide um com uma entidade real. Se o pacote bruto de um plugin faz surgir num cliente uma entidade real com o ID de uma entidade falsa, a falsa passa para outro ID nesse cliente.
+
+Inscreva-se em `virtual_interact` para receber ataques e usos nas entidades falsas que seu plugin mostrou ao jogador. O evento traz o jogador, o identificador do objeto virtual e a ação. Em um uso, também informa a mão, o ponto atingido em relação à entidade e se o jogador estava segurando a tecla de agachar. Esses três valores vêm do cliente. Nenhuma ação do jogo original é executada, e cliques em entidades falsas removidas ao recarregar um plugin são ignorados.
 
 ## Recargas e reinícios {#reloads-and-restarts}
 
