@@ -159,6 +159,12 @@ Durante o desenvolvimento, adicione a `trusted-source-plugins` apenas os IDs dos
 
 Nem `--dev` nem `compile-source-plugins` alteram a lista de confiança. O Calcite verifica a lista para pastas, código-fonte em pacotes e compilações em cache, e confere as bibliotecas em cache com o registro de compilação. Mantenha `plugins/` e `cache/plugins/` sob controle do servidor. Se um plugin derrubar o servidor, ele fica em quarentena até você executar `quarantine release <id>`.
 
+### Pacotes de recursos de plugins {#plugin-resource-packs}
+
+Para servir os recursos dos plugins, configure `plugin-resource-pack-bind` (por exemplo, `127.0.0.1:8660`) e `plugin-resource-pack-url` (por exemplo, `https://packs.example.org/`) em `calcite.properties`. Ambos ficam vazios por padrão. O endereço de escuta é local ao servidor; a URL deve estar acessível aos jogadores. Se usar um proxy reverso, encaminhe o caminho da URL sem alterá-lo.
+
+O Calcite combina `assets/` dos pacotes ou das pastas de código-fonte dos plugins ativos. Se dois plugins fornecerem o mesmo caminho, prevalece o último a ser carregado e o Calcite registra o conflito. Os jogadores recebem o pacote gerado ao entrar, separadamente de `resource-pack`. Um recarregamento de plugins bem-sucedido substitui apenas o pacote gerado se o conteúdo mudar. Alterações em `data/` ainda exigem reinício para recarregar plugins; o comando original `/reload` não gera o pacote novamente.
+
 ### O diretório de plugins {#the-plugin-directory}
 
 `update --plugins` baixa uma lista de chaves e um índice assinados de um diretório de plugins. Três configurações do `calcite.properties` escolhem qual:
