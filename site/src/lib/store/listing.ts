@@ -51,7 +51,18 @@ export interface Image {
 	alt: string;
 	width: number;
 	height: number;
+	/** Where a gallery image is cropped as the banner, from 0 at its left or top edge to FOCUS_MAX. */
+	focus?: number;
 }
+
+/** The furthest a banner's crop goes, as the directory's FOCUS_MAX. */
+export const FOCUS_MAX = 100;
+
+/** Whether `v` is a banner crop the directory takes: a whole number from 0 to FOCUS_MAX. */
+export const isFocus = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= FOCUS_MAX;
+
+/** The object-position that crops a banner at `focus`, the middle when it has none. */
+export const objectPosition = (focus = FOCUS_MAX / 2) => `${focus}% ${focus}%`;
 
 /** One release as /api/v1/listings and /api/v1/listings/<id> send it (LISTING). */
 export interface ApiListing {
@@ -100,6 +111,20 @@ export interface Shelf {
 	ranked: boolean;
 }
 
+/** An event an admin sets beside the shelves, as /api/v1/featured sends it: its first and last
+ *  UTC days, its art, and its entries, which the store tags with its title. */
+export interface StoreEvent {
+	tab: 'plugins' | 'ports';
+	title: Record<Locale, string>;
+	starts: string;
+	ends: string;
+	art: string | null;
+	/** Plugin IDs. */
+	entries: string[];
+	/** In place of the featured shelves, or above them. */
+	placement: 'feature' | 'strip';
+}
+
 /** A category: its ID, as listings name it, and its name in every language. */
 export interface Category {
 	id: string;
@@ -131,7 +156,7 @@ const isCommand = (c: unknown): c is string => typeof c === 'string' && c.starts
 export function imageOf(v: unknown): Image | null {
 	if (!isObject(v) || !count(v.width) || !count(v.height)) return null;
 	const url = imageSrc(text(v.url) ?? null);
-	return url ? { url, alt: text(v.alt) ?? '', width: v.width, height: v.height } : null;
+	return url ? { url, alt: text(v.alt) ?? '', width: v.width, height: v.height, ...(isFocus(v.focus) ? { focus: v.focus } : {}) } : null;
 }
 
 /** A LISTING from the service, or null when it is malformed. Only what the pages read is checked;
@@ -176,6 +201,30 @@ export function shelfOf(v: unknown): Shelf | null {
 		title: Object.fromEntries(LOCALES.map((l) => [l, title[l]])) as Record<Locale, string>,
 		items: v.items.filter((i): i is string => typeof i === 'string'),
 		ranked: v.ranked === true,
+	};
+}
+
+/** A UTC day as `YYYY-MM-DD`. */
+export const DAY = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+
+/** Whether `s` is a day of the calendar as `YYYY-MM-DD`, so not 2026-02-31. */
+export const isDay = (s: string) => DAY.test(s) && new Date(`${s}T00:00:00Z`).toISOString().startsWith(s);
+
+export function eventOf(v: unknown): StoreEvent | null {
+	if (!isObject(v) || !isObject(v.title) || !Array.isArray(v.entries)) return null;
+	const title = v.title;
+	const starts = text(v.starts) ?? '';
+	const ends = text(v.ends) ?? '';
+	if ((v.tab !== 'plugins' && v.tab !== 'ports') || (v.placement !== 'feature' && v.placement !== 'strip')) return null;
+	if (!isDay(starts) || !isDay(ends) || ends < starts || !LOCALES.every((l) => typeof title[l] === 'string')) return null;
+	return {
+		tab: v.tab,
+		title: Object.fromEntries(LOCALES.map((l) => [l, title[l]])) as Record<Locale, string>,
+		starts,
+		ends,
+		art: imageSrc(text(v.art) ?? null),
+		entries: v.entries.filter((i): i is string => typeof i === 'string'),
+		placement: v.placement,
 	};
 }
 

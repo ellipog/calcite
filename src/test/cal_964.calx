@@ -9,12 +9,15 @@
 ///   and restores the old listener if the new address is already in use.
 module test.cal_964
 
+import calcite.{main as run_server}
 import server.handoff.{Control, FORMAT, HandedServer, Heard, Received, SwitchResult, canonical_listen_ip, from_blob, gate_listen_line, listen_label, same_listen_ip, signal_line, socket_local_ip, switch_listener}
 import server.i18n.{Locale, log_restart_ip_unknown}
 import server.restart.{Restarter, receive}
 import std.c.{CLibrary}
-import std.env.{os}
+import std.env.{os, variable}
+import std.fs.{absolute, remove_dir_all, temp_dir, write_text}
 import std.net.{Conn, Event, Net, NetError}
+import std.process.{Command, current_exe, Stdio}
 import std.signal.{Signal}
 import std.thread.{Task}
 import std.time.{Instant}
@@ -166,7 +169,7 @@ fn test_labels_and_blob() {
     check(listen_label(String(""), 25565), "*:25565", "empty server-ip label")
     check(listen_label(String("127.0.0.1"), 25565), "127.0.0.1:25565", "IPv4 server-ip label")
     check(listen_label(String("::1"), 25565), "[::1]:25565", "IPv6 server-ip label")
-    check("{FORMAT}", "9", "latest handoff format")
+    check("{FORMAT}", "10", "latest handoff format")
 
     // Format 7 round-trip: specific IP, empty wildcard IP, and none (with locale preserved).
     for case in [(some(String("127.0.0.2")), "some:127.0.0.2"), (some(String("")), "some:"), (none, "none")] {
@@ -804,10 +807,64 @@ fn test_gate_listen_channel() {
     println("ok gate_listen_channel")
 }
 
+fn test_direct_user1() {
+    if os() != "linux" and os() != "macos" { return }
+    let dir = temp_dir()!
+    write_text("{dir}/eula.txt", "eula=true\n")!
+    write_text("{dir}/calcite.properties", "crash-guard=false\nconsole-dashboard=off\nheartbeat=false\n")!
+    write_text("{dir}/server.properties", "online-mode=false\nserver-ip=127.0.0.1\nserver-port=0\nlevel-type=minecraft:flat\nview-distance=2\nsimulation-distance=2\n")!
+    let cmd = if let bin = variable("CALCITE_TEST_SERVER") {
+        Command.new(absolute(bin)!)
+    } else {
+        Command.new(current_exe()).arg("cal_964").env("CAL_964_CHILD", "1")
+    }
+    var server = cmd.dir(dir.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn()!
+    var lines = List<String>()
+    var ready = false
+    let began = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.secs_since(began) < 60.0 and not server.ended() {
+        if let line = server.read_line(1000) {
+            ready = line.contains("Done (")
+            lines.push(line)
+            if ready { break }
+        }
+    }
+    if not ready {
+        server.kill()
+        _ = server.wait()
+        remove_dir_all(dir)!
+        panic("direct signal server did not start: {lines.join("\n")}")
+    }
+    let sent = Command.new("kill").args(["-USR1", "{server.id()}"]).output()!
+    let survived = server.wait_timeout(500) == none
+    let stopped = if survived {
+        match server.write_text("stop\n") {
+            ok => true,
+            err(_) => false,
+        }
+    } else {
+        false
+    }
+    if stopped {
+        if server.wait_timeout(30000) == none { server.kill() }
+    } else {
+        server.kill()
+    }
+    let result = server.wait()
+    remove_dir_all(dir)!
+    assert(sent.status.success() and survived and result.status.success(), "direct SIGUSR1 did not leave the server able to stop normally: {sent.text()} {result.text()}")
+    println("ok direct_user1")
+}
+
 pub fn main() {
+    if variable("CAL_964_CHILD") != none {
+        run_server()!
+        return
+    }
     test_labels_and_blob()
     test_listener_switches()
     test_socket_local_ip_and_format6_upgrade()
     test_gate_listen_channel()
+    test_direct_user1()
     println("ok")
 }

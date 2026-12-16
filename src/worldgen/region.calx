@@ -159,7 +159,7 @@ pub struct RegionChunk {
     /// Cached maximum of `filled.ocean_floor` across all 256 columns, for O(1) sky-vein rejection.
     pub max_ocean_floor: i32 = i32.MAX
     // The final heightmaps, by kind, each made when it's first asked for.
-    finals: List<List<i32>>
+    pub finals: List<List<i32>>
     primed: List<bool>
     all_primed: bool = false
     provider_heights: List<i32> = []
@@ -1583,21 +1583,23 @@ impl Region {
     fn put_block(mut self, facts: Facts, c: usize, x: i32, y: i32, z: i32, state: u32, flags: i32) {
         let old = self.set_in_chunk(facts, c, x, y, z, state)
         if let o = old {
-            if facts.block(o) != facts.block(state) {
-                if not self.shulker_lids.is_empty() {
-                    _ = self.shulker_lids.remove(BlockPos { x: x, y: y, z: z }.pack())
+            if o != state {
+                if facts.block(o) != facts.block(state) {
+                    if not self.shulker_lids.is_empty() {
+                        _ = self.shulker_lids.remove(BlockPos { x: x, y: y, z: z }.pack())
+                    }
+                    if not self.open_counts.is_empty() {
+                        _ = self.open_counts.remove(BlockPos { x: x, y: y, z: z }.pack())
+                    }
+                    if not self.moving_pistons.is_empty() {
+                        _ = self.moving_pistons.remove(BlockPos { x: x, y: y, z: z }.pack())
+                    }
                 }
-                if not self.open_counts.is_empty() {
-                    _ = self.open_counts.remove(BlockPos { x: x, y: y, z: z }.pack())
+                let before = facts.poi(o)
+                let after = facts.poi(state)
+                if before != after {
+                    self.poi.push(PoiChange { x: x, y: y, z: z, old: before, new: after })
                 }
-                if not self.moving_pistons.is_empty() {
-                    _ = self.moving_pistons.remove(BlockPos { x: x, y: y, z: z }.pack())
-                }
-            }
-            let before = facts.poi(o)
-            let after = facts.poi(state)
-            if before != after {
-                self.poi.push(PoiChange { x: x, y: y, z: z, old: before, new: after })
             }
         }
         if self.in_level() {
@@ -1660,17 +1662,22 @@ impl Region {
         }
         let i = index(self.min_y, x, y, z)
         self.reach(c, i, facts.ids.air_state)
-        let old = u32(self.chunks[c].filled.states[i])
-        self.chunks[c].filled.states[i] = u16.wrap(state)
+        let old = unsafe { u32(self.chunks[c].filled.states.as_ptr().add(i).read()) }
+        unsafe { self.chunks[c].filled.states.as_mut_ptr().add(i).write(u16.wrap(state)) }
         if old != state and c < 16usize {
             self.dirty_chunks = self.dirty_chunks | u16.wrap(1u32 << u32.wrap(c))
         }
-        if facts.is_air(old) and not facts.is_air(state) {
+        let (old_air, new_entry) = unsafe {
+            let ep = facts.table.entries_ptr()
+            ((ep.add(usize(old)).read() & AIR) != 0, ep.add(usize(state)).read())
+        }
+        let new_air = (new_entry & AIR) != 0
+        if old_air and not new_air {
             self.chunks[c].non_air[section] += 1
             if section < 64usize {
                 self.chunks[c].non_air_mask = self.chunks[c].non_air_mask | (1u64 << u64(section))
             }
-        } else if not facts.is_air(old) and facts.is_air(state) {
+        } else if not old_air and new_air {
             let rem = self.chunks[c].non_air[section] - 1
             self.chunks[c].non_air[section] = rem
             if rem == 0 and section < 64usize {
@@ -1679,22 +1686,24 @@ impl Region {
         }
         // The final heightmaps: each kept one updated, the others made now, after the block.
         if self.chunks[c].all_primed {
-            self.update_height(facts, c, WORLD_SURFACE, x, y, z, state)
-            self.update_height(facts, c, OCEAN_FLOOR, x, y, z, state)
-            self.update_height(facts, c, MOTION_BLOCKING, x, y, z, state)
-            self.update_height(facts, c, MOTION_BLOCKING_NO_LEAVES, x, y, z, state)
+            let col = usize.wrap((x & 15) + (z & 15) * 16)
+            self.update_height_entry(facts, c, WORLD_SURFACE, col, x, y, z, new_entry)
+            self.update_height_entry(facts, c, OCEAN_FLOOR, col, x, y, z, new_entry)
+            self.update_height_entry(facts, c, MOTION_BLOCKING, col, x, y, z, new_entry)
+            self.update_height_entry(facts, c, MOTION_BLOCKING_NO_LEAVES, col, x, y, z, new_entry)
         } else {
+            let col = usize.wrap((x & 15) + (z & 15) * 16)
             if self.chunks[c].primed[usize.wrap(WORLD_SURFACE)] {
-                self.update_height(facts, c, WORLD_SURFACE, x, y, z, state)
+                self.update_height_entry(facts, c, WORLD_SURFACE, col, x, y, z, new_entry)
             }
             if self.chunks[c].primed[usize.wrap(OCEAN_FLOOR)] {
-                self.update_height(facts, c, OCEAN_FLOOR, x, y, z, state)
+                self.update_height_entry(facts, c, OCEAN_FLOOR, col, x, y, z, new_entry)
             }
             if self.chunks[c].primed[usize.wrap(MOTION_BLOCKING)] {
-                self.update_height(facts, c, MOTION_BLOCKING, x, y, z, state)
+                self.update_height_entry(facts, c, MOTION_BLOCKING, col, x, y, z, new_entry)
             }
             if self.chunks[c].primed[usize.wrap(MOTION_BLOCKING_NO_LEAVES)] {
-                self.update_height(facts, c, MOTION_BLOCKING_NO_LEAVES, x, y, z, state)
+                self.update_height_entry(facts, c, MOTION_BLOCKING_NO_LEAVES, col, x, y, z, new_entry)
             }
             self.chunks[c].prime_missing(facts)
         }
@@ -1711,20 +1720,34 @@ impl Region {
         // To the end of `i`'s section and no further: grown by doubling, the blocks held up to
         // twice what they used, 44 MB at the peak of a view-32 flight.
         let to = (i / 4096 + 1) * 4096
-        let grown = grown_states(self.chunks[c].filled.states, to, u16.wrap(air))
+        let air16 = u16.wrap(air)
+        if to <= self.chunks[c].filled.states.capacity() {
+            unsafe {
+                let p = self.chunks[c].filled.states.as_mut_ptr()
+                var k = len
+                while k < to {
+                    p.add(k).write(air16)
+                    k += 1
+                }
+                self.chunks[c].filled.states.set_len(to)
+            }
+            return
+        }
+        let grown = grown_states(self.chunks[c].filled.states, to, air16)
         self.chunks[c].filled.states = grown
     }
 
-    // `Heightmap.update` of a kept heightmap.
-    fn update_height(mut self, facts: Facts, c: usize, kind: i32, x: i32, y: i32, z: i32, state: u32) {
-        let column = usize.wrap((x & 15) + (z & 15) * 16)
-        let first = self.chunks[c].finals[usize.wrap(kind)][column]
+    // `Heightmap.update` of a kept heightmap using pre-fetched state table entry and column index.
+    fn update_height_entry(mut self, facts: Facts, c: usize, kind: i32, column: usize, x: i32, y: i32, z: i32, entry: u32) {
+        let ku = usize.wrap(kind)
+        let first = unsafe { self.chunks[c].finals[ku].as_ptr().add(column).read() }
         if y <= first - 2 {
             return
         }
-        if facts.table.counts_in(kind, state) {
+        let mask = heightmap_mask(kind)
+        if (entry & mask) != 0 {
             if y >= first {
-                self.chunks[c].finals[usize.wrap(kind)][column] = y + 1
+                unsafe { self.chunks[c].finals[ku].as_mut_ptr().add(column).write(y + 1) }
             }
             return
         }
@@ -1732,23 +1755,31 @@ impl Region {
             return
         }
         var below = y - 1
-        while below >= self.min_y {
-            if facts.table.counts_in(kind, self.read_for_height(facts, c, x, below, z)) {
-                self.chunks[c].finals[usize.wrap(kind)][column] = below + 1
-                return
+        let xz_off = usize.wrap(((z & 15) << 4) | (x & 15))
+        unsafe {
+            let ep = facts.table.entries_ptr()
+            let sp = self.chunks[c].filled.states.as_ptr()
+            while below >= self.min_y {
+                let ry = below - self.min_y
+                let sec = usize.wrap(ry >> 4)
+                let empty = if sec < 64usize {
+                    (self.chunks[c].non_air_mask & (1u64 << u64(sec))) == 0u64
+                } else {
+                    self.chunks[c].non_air[sec] == 0
+                }
+                if empty {
+                    below = ((ry & ~15) + self.min_y) - 1
+                    continue
+                }
+                let st = u32(sp.add(usize.wrap(ry << 8) | xz_off).read())
+                if (ep.add(usize(st)).read() & mask) != 0 {
+                    self.chunks[c].finals[ku].as_mut_ptr().add(column).write(below + 1)
+                    return
+                }
+                below -= 1
             }
-            below -= 1
+            self.chunks[c].finals[ku].as_mut_ptr().add(column).write(self.min_y)
         }
-        self.chunks[c].finals[usize.wrap(kind)][column] = self.min_y
-    }
-
-    // A block as the chunk's `getBlockState` reads it.
-    fn read_for_height(self, facts: Facts, c: usize, x: i32, y: i32, z: i32) -> u32 {
-        let section = usize.wrap((y - self.min_y) >> 4)
-        if self.chunks[c].non_air[section] == 0 {
-            return facts.ids.air_state
-        }
-        return u32(self.chunks[c].filled.states[index(self.min_y, x, y, z)])
     }
 
     // `Heightmap.primeHeightmaps` for one kind of the chunk `c` of the nine.
@@ -1868,9 +1899,17 @@ impl Region {
         }
         var components = JavaHashMap<String, Tag>()
         if tag.contains("components") {
-            match tag["components"] {
-                Tag.Compound(m) => components = m.copy(),
-                _ => {},
+            let raw = tag["components"].copy()
+            if let codecs = items {
+                let (parsed, comp_err) = codecs.value.component_map_reporting(raw.copy())
+                if let e = comp_err {
+                    problems.push("Failed to decode value '{raw.to_snbt()}' from field 'components': {e}")
+                }
+                if let Tag.Compound(m) = parsed ?? Tag.End {
+                    components = m
+                }
+            } else if let Tag.Compound(m) = raw {
+                components = m.copy()
             }
         }
         self.chunks[c].block_entities[i].fields = fields
