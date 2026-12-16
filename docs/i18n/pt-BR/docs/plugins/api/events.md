@@ -384,7 +384,7 @@ An entity is about to take damage.
 
 ## entity_death
 
-A living entity died.
+Uma criatura morreu.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -394,7 +394,7 @@ A living entity died.
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | não | The entity. |
 | `killer` | [`handle:player`](README.md#handles) | não | The player who hurt it in the last 100 ticks, if any. Optional. |
-| `weapon` | `item` | não | What the killer held, as a snapshot. Optional. |
+| `weapon` | `item` | não | Uma captura da arma de quem matou a criatura, no momento da morte. Optional. |
 | `drops` | `list:item` | sim | What it drops. |
 | `xp` | `i32` | sim | The experience it drops. |
 

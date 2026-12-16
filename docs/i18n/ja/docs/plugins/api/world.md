@@ -106,7 +106,7 @@ int32_t calcite_v1_world_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t 
 
 ## world_play_sound
 
-Plays a sound to the players in range, as vanilla does.
+呼び出し元リージョンのワールドで、バニラの可聴範囲内にいるプレイヤーに音を再生します。位置は呼び出し元のリージョン内でなければなりません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -128,7 +128,7 @@ int32_t calcite_v1_world_play_sound(uint64_t ctx, uint64_t world, uint64_t sound
 
 ## world_particles
 
-Shows particles to the players in range, as `/particle` does.
+バニラで通常使われる 32 ブロックの範囲内にパーティクルを表示します。位置は呼び出し元のリージョン内でなければなりません。オプションが必要なパーティクルの種類では `unsupported` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

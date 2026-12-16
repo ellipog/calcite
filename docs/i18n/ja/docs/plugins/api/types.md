@@ -379,10 +379,9 @@ The chunk generation stages a worldgen provider can replace or wrap.
 | `structure_starts` | 0 | Places structure starts. |
 | `biomes` | 1 | Fills the biome buffers. |
 | `terrain` | 2 | Fills the block-state buffers with the base terrain. |
-| `surface` | 3 | Applies surface rules. |
-| `carvers` | 4 | Carves caves and canyons. |
+| `surface_and_carvers` | 3 | 統合された地表ルールを適用し、洞窟や峡谷を掘ります。値 4 は独立したステージではありません。 |
 | `features` | 5 | Places features and structure pieces. |
-| `initial_mobs` | 6 | Spawns the chunk's first mobs. |
+| `initial_mobs` | 6 | チャンクの最初のモブをスポーンさせます。ラッパーはバニラのスポーンを維持または抑制し、エンティティを追加できますが、バニラが生成したモブを調べたり書き換えたりはできません。 |
 
 ### PathType
 

@@ -384,7 +384,7 @@ An entity is about to take damage.
 
 ## entity_death
 
-A living entity died.
+一个生物死亡。
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -394,7 +394,7 @@ A living entity died.
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | The entity. |
 | `killer` | [`handle:player`](README.md#handles) | 否 | The player who hurt it in the last 100 ticks, if any. Optional. |
-| `weapon` | `item` | 否 | What the killer held, as a snapshot. Optional. |
+| `weapon` | `item` | 否 | 击杀者在该生物死亡时所用武器的快照。 Optional. |
 | `drops` | `list:item` | 是 | What it drops. |
 | `xp` | `i32` | 是 | The experience it drops. |
 

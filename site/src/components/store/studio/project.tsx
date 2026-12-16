@@ -100,7 +100,7 @@ function Overview({ p }: { p: StudioProject }) {
 					</div>
 					<Preview p={p} card />
 				</section>
-				{p.draft && p.draft.updated > 0 && <TableOut draft={p.draft} />}
+				{p.draft && p.draft.revision > 0 && <TableOut draft={p.draft} />}
 			</div>
 		</div>
 	);

@@ -40,7 +40,15 @@ Provedores nativos precisam ser compilados a partir do código-fonte com a tabel
 
 Sem o recurso, `provider_claim` falha com `unsupported` e o plugin não carrega. `@override` faz sua reivindicação enquanto o plugin carrega, com ou sem o recurso, então um provedor que deve ser opcional precisa de um registro próprio. Uma forma é colocar o provedor em um plugin à parte. Outra mantém um só plugin: implemente `Part` à mão, faça seu `part_target` chamar o `part_target` do provedor gerado só quando `has_feature(FEATURE_WORLDGEN)` for verdadeiro e encaminhe `part_call` para ele.
 
-O provedor substitui o estágio `terrain` do vanilla, que preenche os estados de bloco. O vanilla ainda executa os outros estágios: os biomas antes dele e, depois dele, as regras de superfície, os carvers, as features e os mobs. O host ainda não chama o provedor nesses estágios.
+Uma reivindicação de dimensão antiga substitui apenas o estágio `terrain` do vanilla, que preenche os estados de bloco.
+
+Um wrapper de `initial_mobs` pode manter ou suprimir a geração de mobs do vanilla e adicionar entidades com `worldgen_add_entity`, mas não pode inspecionar nem alterar os mobs do vanilla. O vanilla ainda gera seus mobs depois da iluminação. As entidades do provedor usam os IDs e as seeds normais. A reprodução usa a decisão e as entidades gravadas.
+
+O registro explícito com `worldgen_claim` usa uma máscara de estágios. Nessa máscara, as regras de superfície e a escavação formam um único estágio, `surface_and_carvers`. O vanilla intercala as duas operações, então elas não podem ser reivindicadas separadamente. Um wrapper que apenas delega ao vanilla deve gerar um chunk idêntico ao do vanilla.
+
+Por enquanto, a escolha do ponto de nascimento e a busca de estruturas só aceitam substituições. Uma máscara de wrapper que inclua qualquer uma dessas operações retorna `bad_argument`.
+
+Para `structure_starts`, uma substituição retorna por `invocation_output` uma lista NBT de inícios de estruturas no formato de salvamento. Um início inválido descarta todo o resultado e gera um aviso. O vanilla só é usado se for solicitado explicitamente. A reprodução usa o resultado gravado sem chamar o provedor, e os inícios são recarregados sem alterações do mundo salvo.
 
 As chamadas rodam em várias threads de trabalho ao mesmo tempo, então o provedor não deve guardar estado entre elas. Tudo de que um chunk precisa vem do estágio, da seed e das próprias seções do chunk. Uma chamada que falha ou gera uma falha grave conta para o limite de falhas do plugin e, depois que ele é desativado, a próxima reivindicação ou o vanilla gera os chunks seguintes.
 

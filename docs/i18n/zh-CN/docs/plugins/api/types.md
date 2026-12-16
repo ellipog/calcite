@@ -379,10 +379,9 @@ The chunk generation stages a worldgen provider can replace or wrap.
 | `structure_starts` | 0 | Places structure starts. |
 | `biomes` | 1 | Fills the biome buffers. |
 | `terrain` | 2 | Fills the block-state buffers with the base terrain. |
-| `surface` | 3 | Applies surface rules. |
-| `carvers` | 4 | Carves caves and canyons. |
+| `surface_and_carvers` | 3 | 应用合并后的地表规则并雕刻洞穴和峡谷。值 4 不再代表单独的阶段。 |
 | `features` | 5 | Places features and structure pieces. |
-| `initial_mobs` | 6 | Spawns the chunk's first mobs. |
+| `initial_mobs` | 6 | 生成区块中的首批生物。包装器可以保留或禁止原版生成，也可以添加实体，但不能查看或改写原版生成的生物。 |
 
 ### PathType
 

@@ -379,10 +379,9 @@ The chunk generation stages a worldgen provider can replace or wrap.
 | `structure_starts` | 0 | Places structure starts. |
 | `biomes` | 1 | Fills the biome buffers. |
 | `terrain` | 2 | Fills the block-state buffers with the base terrain. |
-| `surface` | 3 | Applies surface rules. |
-| `carvers` | 4 | Carves caves and canyons. |
+| `surface_and_carvers` | 3 | Aplica las reglas de superficie combinadas y excava cuevas y cañones. El valor 4 no representa una etapa independiente. |
 | `features` | 5 | Places features and structure pieces. |
-| `initial_mobs` | 6 | Spawns the chunk's first mobs. |
+| `initial_mobs` | 6 | Genera las primeras criaturas del chunk. Un envoltorio puede conservar o suprimir la aparición de criaturas de vanilla y añadir entidades, pero no puede inspeccionar ni modificar las criaturas de vanilla. |
 
 ### PathType
 

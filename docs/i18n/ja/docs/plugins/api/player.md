@@ -491,3 +491,48 @@ int32_t calcite_v1_player_heal(uint64_t ctx, uint64_t player, float amount);
 | `amount` | `f32` | 加える体力。有限かつ非負でなければなりません。死亡したプレイヤーは復活しません。 |
 
 成功時は 0 を返します。
+
+## player_play_sound
+
+呼び出し元のリージョンにいるこのプレイヤーだけに音を送信します。サーバー側では距離を確認しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 166 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_play_sound(uint64_t ctx, uint64_t player, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 効果の送信先となるプレイヤー。 |
+| `sound` | [`handle:registry_entry`](README.md#handles) | サウンドイベント。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | プレイヤーのワールド内の位置。 |
+| `volume` | `f32` | 音量。1 が標準です。 |
+| `pitch` | `f32` | ピッチ。1 が標準です。 |
+
+成功時は 0 を返します。
+
+## player_particles
+
+呼び出し元のリージョンにいるこのプレイヤーだけにパーティクルを送信します。サーバー側では距離を確認しません。オプションが必要なパーティクルの種類では `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 167 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 効果の送信先となるプレイヤー。 |
+| `particle` | [`handle:registry_entry`](README.md#handles) | パーティクルの種類。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | プレイヤーのワールド内の位置。 |
+| `spread` | [`layout:Vec3`](types.md#vec3) | 各軸方向の広がり。 |
+| `count` | `i32` | パーティクルの数。 |
+| `speed` | `f32` | パーティクルの速さ。 |
+
+成功時は 0 を返します。

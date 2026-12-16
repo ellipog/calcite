@@ -106,7 +106,7 @@ int32_t calcite_v1_world_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t 
 
 ## world_play_sound
 
-Plays a sound to the players in range, as vanilla does.
+在调用区域所在的世界中，向原版声音范围内的玩家播放声音。位置必须在调用区域内。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -128,7 +128,7 @@ int32_t calcite_v1_world_play_sound(uint64_t ctx, uint64_t world, uint64_t sound
 
 ## world_particles
 
-Shows particles to the players in range, as `/particle` does.
+在原版通常的 32 格范围内显示粒子。位置必须在调用区域内。需要选项的粒子类型返回 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

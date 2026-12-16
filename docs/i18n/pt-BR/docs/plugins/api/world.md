@@ -106,7 +106,7 @@ Resultado: `i32`. The Y above the highest matching block.
 
 ## world_play_sound
 
-Plays a sound to the players in range, as vanilla does.
+Reproduz um som no mundo da região que faz a chamada, para os jogadores dentro do alcance do jogo base. A posição deve estar nessa região.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -128,7 +128,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## world_particles
 
-Shows particles to the players in range, as `/particle` does.
+Mostra partículas no alcance normal de 32 blocos do jogo base. A posição deve estar na região que faz a chamada. Tipos de partícula que exigem opções retornam `unsupported`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

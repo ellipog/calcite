@@ -384,7 +384,7 @@ An entity is about to take damage.
 
 ## entity_death
 
-A living entity died.
+モブが死亡しました。
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -394,7 +394,7 @@ A living entity died.
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | The entity. |
 | `killer` | [`handle:player`](README.md#handles) | いいえ | The player who hurt it in the last 100 ticks, if any. Optional. |
-| `weapon` | `item` | いいえ | What the killer held, as a snapshot. Optional. |
+| `weapon` | `item` | いいえ | モブの死亡時点における、倒したプレイヤーの武器のスナップショット。 Optional. |
 | `drops` | `list:item` | はい | What it drops. |
 | `xp` | `i32` | はい | The experience it drops. |
 
