@@ -365,64 +365,70 @@ impl LevelTicks {
     /// z, as its queue holds them, as `copyAreaFrom` gathers them from `forContainersInArea`
     /// (CAL-165).
     pub fn ticks_in(self, min: (i32, i32, i32), max: (i32, i32, i32)) -> List<ScheduledTick> {
-        let (x0, y0, z0) = min
-        let (x1, y1, z1) = max
+        let (x0, _, z0) = min
+        let (x1, _, z1) = max
         var out = List<ScheduledTick>()
         for cx in (x0 >> 4)..(x1 >> 4) + 1 {
             for cz in (z0 >> 4)..(z1 >> 4) + 1 {
                 let k = ChunkPos { x: cx, z: cz }.pack()
-                if not self.containers.contains(k) {
-                    continue
-                }
-                for t in self.containers[k].queue {
-                    if t.x >= x0 and t.x <= x1 and t.y >= y0 and t.y <= y1 and t.z >= z0 and t.z <= z1 {
-                        out.push(t)
-                    }
-                }
+                self.ticks_in_chunk(k, min, max, mut out)
             }
         }
         return out
+    }
+
+    pub fn ticks_in_chunk(self, k: i64, min: (i32, i32, i32), max: (i32, i32, i32), out: mut List<ScheduledTick>) {
+        let chunk = self.containers.find(k) else return
+        for t in chunk.queue {
+            if t.x >= min.0 and t.x <= max.0 and t.y >= min.1 and t.y <= max.1 and t.z >= min.2 and t.z <= max.2 {
+                out.push(t)
+            }
+        }
     }
 
     /// Takes out the ticks scheduled inside the box from `min` to `max`, `clearArea` (CAL-365):
     /// from each chunk it reaches, as `removeIf` takes them out of its queue, the time its first
     /// is due told again where its first changed.
     pub fn clear_area(mut self, min: (i32, i32, i32), max: (i32, i32, i32)) {
-        let (x0, y0, z0) = min
-        let (x1, y1, z1) = max
+        let (x0, _, z0) = min
+        let (x1, _, z1) = max
         for cx in (x0 >> 4)..(x1 >> 4) + 1 {
             for cz in (z0 >> 4)..(z1 >> 4) + 1 {
                 let k = ChunkPos { x: cx, z: cz }.pack()
-                if not self.containers.contains(k) {
-                    continue
-                }
-                let before = self.containers[k].queue.peek()
-                var marks = List<bool>()
-                var gone = List<ScheduledTick>()
-                for t in self.containers[k].queue {
-                    let inside = t.x >= x0 and t.x <= x1 and t.y >= y0 and t.y <= y1 and t.z >= z0 and t.z <= z1
-                    marks.push(inside)
-                    if inside {
-                        gone.push(t)
-                    }
-                }
-                if gone.is_empty() {
-                    continue
-                }
-                self.containers[k].queue.remove_marked(marks)
-                for t in gone {
-                    self.containers[k].places.remove(place_of(t.kind, t.x, t.y, t.z))
-                }
-                let after = self.containers[k].queue.peek()
-                if after != before {
-                    match after {
-                        some(t) => self.note_next(k, t.trigger),
-                        none => {
-                            _ = self.next_tick.remove(k)
-                            self.unstall(k)
-                        },
-                    }
-                }
+                self.clear_area_in_chunk(k, min, max)
+            }
+        }
+    }
+
+    pub fn clear_area_in_chunk(mut self, k: i64, min: (i32, i32, i32), max: (i32, i32, i32)) {
+        if not self.containers.contains(k) {
+            return
+        }
+        let before = self.containers[k].queue.peek()
+        var marks = List<bool>()
+        var gone = List<ScheduledTick>()
+        for t in self.containers[k].queue {
+            let inside = t.x >= min.0 and t.x <= max.0 and t.y >= min.1 and t.y <= max.1 and t.z >= min.2 and t.z <= max.2
+            marks.push(inside)
+            if inside {
+                gone.push(t)
+            }
+        }
+        if gone.is_empty() {
+            return
+        }
+        self.containers[k].queue.remove_marked(marks)
+        for t in gone {
+            self.containers[k].places.remove(place_of(t.kind, t.x, t.y, t.z))
+        }
+        let after = self.containers[k].queue.peek()
+        if after != before {
+            match after {
+                some(t) => self.note_next(k, t.trigger),
+                none => {
+                    _ = self.next_tick.remove(k)
+                    self.unstall(k)
+                },
             }
         }
     }
@@ -431,21 +437,8 @@ impl LevelTicks {
     /// when it was, its order moved past the highest of them, `subTickOrder - min + max + 1`, as
     /// `copyAreaFrom` schedules them (CAL-165).
     pub fn schedule_moved(mut self, ticks: List<ScheduledTick>, dx: i32, dy: i32, dz: i32) {
-        if ticks.is_empty() {
-            return
-        }
-        var low = ticks[0].sub
-        var high = ticks[0].sub
-        for t in ticks {
-            if t.sub < low {
-                low = t.sub
-            }
-            if t.sub > high {
-                high = t.sub
-            }
-        }
-        for t in ticks {
-            _ = self.schedule(ScheduledTick { kind: t.kind, x: t.x + dx, y: t.y + dy, z: t.z + dz, trigger: t.trigger, priority: t.priority, sub: t.sub - low + high + 1 })
+        for t in moved_ticks(ticks, dx, dy, dz) {
+            _ = self.schedule(t)
         }
     }
 
@@ -764,11 +757,45 @@ impl LevelTicks {
     }
 }
 
+pub fn moved_ticks(ticks: List<ScheduledTick>, dx: i32, dy: i32, dz: i32) -> List<ScheduledTick> {
+    var moved = List<ScheduledTick>()
+    if ticks.is_empty() {
+        return moved
+    }
+    var low = ticks[0].sub
+    var high = low
+    for t in ticks {
+        low = low.min(t.sub)
+        high = high.max(t.sub)
+    }
+    for t in ticks {
+        moved.push(ScheduledTick { kind: t.kind, x: t.x + dx, y: t.y + dy, z: t.z + dz, trigger: t.trigger, priority: t.priority, sub: t.sub - low + high + 1 })
+    }
+    return moved
+}
+
 /// A full chunk in transit at a barrier, not unloaded or repacked.
 pub struct TickTransfer {
     pub chunk: i64
     ticks: ChunkTicks
     stalled: bool
+}
+
+impl LevelTicks {
+    pub fn separate(mut self) -> List<TickTransfer> {
+        var keys = List<i64>()
+        for (k, _) in self.containers {
+            keys.push(k)
+        }
+        var transfers = List<TickTransfer>()
+        for chunk in keys {
+            let ticks = self.containers.remove(chunk)!
+            transfers.push(TickTransfer { chunk: chunk, ticks: ticks, stalled: self.stalled_set.contains(chunk) })
+        }
+        self.stalled_set.clear()
+        self.due_heap = PriorityQueue<DueChunk>()
+        return transfers
+    }
 }
 
 /// One owner's queues and the candidates it found for the current drain.
@@ -798,15 +825,12 @@ impl TickShard {
         }
     }
 
-    fn prepare(mut self, time: i64, ticking: OpenHashSet<i64>, recheck: bool) {
-        self.due.clear()
-        for k in self.ticks.due_fast(time, recheck) {
-            if ticking.contains(k) {
-                self.due.push(k)
-            } else {
-                self.ticks.defer_stalled(k)
-            }
-        }
+    pub fn prepare(mut self, time: i64, recheck: bool) {
+        self.due = self.ticks.due_fast(time, recheck)
+    }
+
+    pub fn candidates(self) -> List<i64> {
+        return self.due.copy()
     }
 }
 
@@ -835,33 +859,45 @@ impl TickOrder {
         _ = self.drain.next_tick.remove(chunk)
     }
 
-    pub fn collect(mut self, shards: mut List<TickShard>, chunks: Map<i64, u32>, time: i64, max: usize, ticking: OpenHashSet<i64>, recheck: bool) -> List<(u32, ScheduledTick)> {
-        if shards.len() == 1 {
-            shards[0].prepare(time, ticking, recheck)
-        } else {
-            parallel for i in 0usize..shards.len() {
-                shards[i].prepare(time, ticking, recheck)
-            }
-        }
+    pub fn from_level(ticks: own LevelTicks) -> TickOrder {
+        return TickOrder { drain: ticks }
+    }
+
+    pub fn collect(mut self, shards: mut List<TickShard>, chunks: Map<i64, u32>, time: i64, max: usize, ticking: OpenHashSet<i64>) -> List<(u32, ScheduledTick)> {
+        return self.collect_into(mut shards, time, max, ticking, |k, tick| (chunks[k], tick))
+    }
+
+    /// Like `collect`, returning each due tick with the key of the chunk whose container held it.
+    pub fn collect_with_owner(mut self, shards: mut List<TickShard>, time: i64, max: usize, ticking: OpenHashSet<i64>) -> List<(i64, ScheduledTick)> {
+        return self.collect_into(mut shards, time, max, ticking, |k, tick| (k, tick))
+    }
+
+    fn collect_into<T>(mut self, shards: mut List<TickShard>, time: i64, max: usize, ticking: OpenHashSet<i64>, emit: Fn(i64, ScheduledTick) -> T) -> List<T> {
         var active = OpenHashSet<i64>()
         for i in 0..shards.len() {
             for j in 0..shards[i].due.len() {
                 let k = shards[i].due[j]
+                if not ticking.contains(k) {
+                    shards[i].ticks.defer_stalled(k)
+                    continue
+                }
                 let ticks = shards[i].ticks.remove_container(k) else panic("missing due chunk")
                 self.drain.containers.insert(k, ticks)
                 active.insert(k)
             }
         }
         if active.is_empty() {
-            return List<(u32, ScheduledTick)>()
+            return List<T>()
         }
-        // Even distinct heads need iterator removal: the remaining table orders later ties.
         // A relocated save's tick position need not be in its container (D1930).
-        let run = self.drain.collect_with(time, max, active, false, |k, tick| (chunks[k], tick))
+        let run = self.drain.collect_with(time, max, active, true, emit)
         // Only the owners use due_fast. Their heaps get the new heads on return.
         self.drain.due_heap = PriorityQueue<DueChunk>()
         for i in 0..shards.len() {
             while let k = shards[i].due.pop() {
+                if not active.contains(k) {
+                    continue
+                }
                 let ticks = self.drain.containers.remove(k) else panic("missing lent chunk")
                 shards[i].ticks.add_container(k, ticks)
             }
