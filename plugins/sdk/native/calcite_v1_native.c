@@ -1423,4 +1423,12 @@ int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player) {
     return t->player_merchant_reset(t->host, ctx, player);
 }
 
+int32_t calcite_v1_inventory_close(uint64_t ctx, uint64_t inventory) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 174u || (size_t)t->struct_size < offsetof(CalciteHostV1, inventory_close) + sizeof(t->inventory_close) || t->inventory_close == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->inventory_close(t->host, ctx, inventory);
+}
+
 #endif

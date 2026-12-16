@@ -64,7 +64,7 @@ import plugin.service_host.{Snapshot as PluginSnapshot}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_CONTAINER_OPEN, EVENT_ENTITY_DEATH, EVENT_ITEM_CONSUMED, EVENT_PLAYER_CHAT, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_ENTITY_DEATH, EVENT_ITEM_CONSUMED, EVENT_PLAYER_CHAT, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
 import plugin.abi_v1.{EVENT_INVENTORY_CLICK, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY}
 import plugin.abi_v1.{EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_RESPAWN}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
@@ -75,7 +75,7 @@ import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_L
 import plugin.host.{NetCall, NetSubject, Post}
 import plugin.host.{PacketFx}
 import plugin.abi_v1.{Vec3 as AbiVec3}
-import plugin.host.{InventoryChange, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, player_slot_id}
+import plugin.host.{InventoryChange, MAX_TRANSFER_HOST, MenuChange, PLAYER_SLOTS, PlayerItems, PluginMenu, player_slot_id}
 import plugin.host.{BlockWrite, EntityDraws, LentWorlds, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, mob_handle}
 import plugin.abi_v1.{BlockBox, BlockPos as PluginBlockPos}
 import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
@@ -24941,6 +24941,7 @@ impl Network {
             if phase == PluginPhase.Global { d.host.global_services(i64(self.ticks), self.world.game_time, self.clock.unix_ms, view) }
             if phase == PluginPhase.World { d.host.world_services(view) }
             d.host.bindings.inventories = none
+            d.host.bindings.menus = none
             d.host.bindings.owners = none
             d.host.bindings.worlds = none
             d.host.bindings.levels = none
@@ -25018,6 +25019,7 @@ impl Network {
             d.host.bindings.region_world = 0
             d.host.bindings.region_player = 0
             d.host.bindings.inventories = none
+            d.host.bindings.menus = none
             d.host.bindings.online = none
             d.host.bindings.profiles = none
             d.host.bindings.owners = none
@@ -26383,6 +26385,7 @@ impl Network {
             if projected or self.plugin_enabled(owner) { self.player_change(owner, change, leaving) }
         }
         self.apply_inventory_changes(leaving)
+        self.apply_menu_changes(leaving)
         for (owner, change) in sends {
             if self.plugin_enabled(owner) { self.player_change(owner, change, leaving) }
         }
@@ -26477,6 +26480,7 @@ impl Network {
                 break
             }
             d.host.bindings.inventories = none
+            d.host.bindings.menus = none
             d.host.bindings.online = none
             d.host.bindings.profiles = none
             d.host.bindings.owners = none
@@ -26559,6 +26563,7 @@ impl Network {
                 break
             }
             d.host.bindings.inventories = none
+            d.host.bindings.menus = none
             pending = d.host.player_changes.copy()
             d.host.player_changes.clear()
         }
@@ -26637,6 +26642,7 @@ impl Network {
                 break
             }
             d.host.bindings.inventories = none
+            d.host.bindings.menus = none
         }
         // Queued before the break it fired for goes on, set as the packet ends (CAL-2200, D2372).
         self.queue_plugin_writes()
@@ -26647,13 +26653,22 @@ impl Network {
     fn bind_player_inventories(mut self, directory: List<OnlinePlayer>, leaving: u64? = none) {
         self.bind_plugin_items()
         var inventories = List<PlayerItems>()
+        var menus = List<PluginMenu>()
         for p in directory {
             if p.removed { continue }
             let slot = self.plugin_slot(p.info.player, leaving) else continue
             let c = self.connections[slot] else continue
             inventories.push(plugin_items(p.info.player, c.player.inventory, c.player.selected))
+            if let open = c.player.container {
+                if open.opening.plugin_menu != 0 {
+                    menus.push(PluginMenu { handle: open.opening.plugin_menu, player: p.info.player, plugin: open.opening.plugin_owner, slots: open.held.copy() })
+                }
+            }
         }
-        if let d = mut self.driver.value { d.host.bindings.inventories = some(Shared(inventories)) }
+        if let d = mut self.driver.value {
+            d.host.bindings.inventories = some(Shared(inventories))
+            d.host.bindings.menus = some(Shared(menus))
+        }
     }
 
     fn entity_death_event(mut self, d: usize, sight: MobSight, credit: (i64, i64)?, stacks: List<Tag>, reward: i32, star: bool) -> EventOutcome {
@@ -26695,6 +26710,7 @@ impl Network {
             driver.host.clear_region()
             driver.host.bindings.dying_entity = none
             driver.host.bindings.inventories = none
+            driver.host.bindings.menus = none
             driver.host.bindings.online = none
             driver.host.bindings.profiles = none
             driver.host.bindings.owners = none
@@ -32356,7 +32372,7 @@ impl Network {
                 match select_in_menu(mut slots, b.slot_id, b.selected_item_index, taken, mut warned) {
                     ok(_) => {
                         con.player.inventory = slots.inv.copy()
-                        if holds_own(kept.opening.kind) {
+                        if kept.opening.keeps_slots() {
                             kept.held = slots.container.copy()
                         } else {
                             self.container_kept(mut con, kept.opening, slots.container.copy())
@@ -32582,6 +32598,87 @@ impl Network {
             self.broadcast_menu(mut con)
         }
         return true
+    }
+
+    // `container_close` for the plugin menu `menu` that `con` has open, which its handlers can
+    // still read.
+    fn plugin_menu_closed(mut self, con: mut Connection, menu: u64) {
+        let lent = self.lend_player(con)
+        if not lent { return }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+        fields.insert(String("inventory"), Tag.Long(i64.wrap(menu)))
+        _ = self.slot_event_with_inventory(con.conn.slot(), EVENT_CONTAINER_CLOSE, fields, false, none)
+        self.take_lent(mut con, lent)
+    }
+
+    // What plugins asked of their menus, in order (`inventory_open_virtual`): one opened for its
+    // player, its slots set and sent as a container's are, or closed as the player closing it
+    // would. A menu its player has closed meanwhile is gone, and what was asked of it with it.
+    fn apply_menu_changes(mut self, leaving: u64? = none) {
+        var pending = List<MenuChange>()
+        if let d = mut self.driver.value {
+            pending = d.host.menu_changes.copy()
+            d.host.menu_changes.clear()
+        }
+        for change in pending {
+            match change {
+                MenuChange.Open(handle, player, plugin, menu_type, title, size) => {
+                    if leaving == some(player) { continue }
+                    let slot = self.plugin_slot(player) else continue
+                    var c = self.connections[slot].take() else continue
+                    if not c.player.removed { self.open_plugin_menu(mut c, handle, plugin, menu_type, title, size) }
+                    self.connections[slot] = some(c)
+                },
+                MenuChange.Slot(handle, index, stack) => {
+                    let slot = self.menu_holder(handle) else continue
+                    var c = self.connections[slot].take() else continue
+                    if let open = mut c.player.container {
+                        if usize(index) < open.held.len() { open.held[usize(index)] = stack.copy() }
+                    }
+                    self.broadcast_container(mut c)
+                    self.connections[slot] = some(c)
+                },
+                MenuChange.Close(handle) => {
+                    let slot = self.menu_holder(handle) else continue
+                    var c = self.connections[slot].take() else continue
+                    self.close_and_tell(mut c)
+                    self.connections[slot] = some(c)
+                },
+            }
+        }
+    }
+
+    // The connection whose open menu is the plugin menu `handle`.
+    fn menu_holder(self, handle: u64) -> usize? {
+        for slot in 0..self.connections.len() {
+            if let c = self.connections[slot] {
+                if let open = c.player.container {
+                    if open.opening.plugin_menu == handle { return some(slot) }
+                }
+            }
+        }
+        return none
+    }
+
+    // A plugin's menu opened as `Player.openMenu` opens a container's: the one open closed, the
+    // next container ID, `ClientboundOpenScreenPacket` with its type and title, then the whole
+    // menu, its slots empty, which it holds itself as no block entity does.
+    fn open_plugin_menu(mut self, con: mut Connection, handle: u64, plugin: u32, menu_type: String, title: List<u8>, size: usize) {
+        var reader = Reader.new(title.copy())
+        let ok(name) = Component.read(mut reader) else return
+        if not self.menu_opening(mut con) { return }
+        let kind = if menu_type == "minecraft:hopper" { HOPPER_MENU } else if menu_type == "minecraft:generic_3x3" { DISPENSER_MENU } else { CHEST_MENU }
+        let opened = Opening { kind: kind, menu_type: menu_type.copy(), title: name.copy(), parts: List<Part>(), plugin_menu: handle, plugin_owner: plugin }
+        let id = con.player.container_counter
+        let type_id = self.item_registry_id("menu", menu_type.copy())
+        self.send(mut con, ClientboundOpenScreen { container_id: id, menu_type: type_id, title: name }, State.Play)
+        var held = List<Tag?>()
+        for _ in 0..size { held.push(none) }
+        let spectator = con.player.mode == GameType.Spectator
+        con.player.container = some(OpenContainer { id: id, opening: opened, menu: Menu.of(size + 36), spectator: spectator, held: held })
+        self.listening(mut con, true)
+        self.send_container(mut con)
     }
 
     // `doCloseContainer`, as `handleContainerClose` runs it whatever container the client names:
@@ -32980,7 +33077,7 @@ impl Network {
     fn container_slots(self, con: Connection) -> Slots {
         let open = con.player.container else return Slots { inv: con.player.inventory.copy() }
         let d = con.player.dim
-        let menu_held = holds_own(open.opening.kind)
+        let menu_held = open.opening.keeps_slots()
         var held = if menu_held { open.held.copy() } else if open.opening.ender { con.player.ender.items.copy() } else if let boat = open.opening.vehicle { self.boat_items(d, boat) } else { items_of(self.levels[d], open.opening) }
         if open.opening.vehicle != none and held.is_empty() {
             // A chest boat or minecart gone while its menu's open, till `stillValid` closes it: its
@@ -33187,7 +33284,7 @@ impl Network {
             self.items = some(taken)
             open.menu.used = slots.used
             con.player.inventory = slots.inv.copy()
-            if holds_own(open.opening.kind) {
+            if open.opening.keeps_slots() {
                 open.held = slots.container.copy()
             }
             var changed = false
@@ -33250,7 +33347,7 @@ impl Network {
         var fx = List<Effect>()
         let clicked = click_button(mut slots, b.button_id, items, mut fx)
         open.menu.used = slots.used
-        if holds_own(open.opening.kind) {
+        if open.opening.keeps_slots() {
             open.held = slots.container.copy()
         }
         open.selected = slots.selected
@@ -34502,7 +34599,7 @@ impl Network {
         let broadcast = slots.broadcast
         self.items = some(taken)
         con.player.inventory = slots.inv.copy()
-        if holds_own(open.opening.kind) {
+        if open.opening.keeps_slots() {
             open.held = slots.container.copy()
         }
         // A horse's menu's slots are what it wears, `createEquipmentSlotContainer` (CAL-179).
@@ -34794,6 +34891,11 @@ impl Network {
     // merchant's, `merchant_valid` (CAL-160).
     fn container_valid(mut self, con: Connection) -> bool {
         let open = con.player.container else return true
+        // A plugin's menu, while its plugin runs, so one that's gone or disabled can't be emptied
+        // as a chest.
+        if open.opening.plugin_menu != 0 {
+            return self.plugin_enabled(usize(open.opening.plugin_owner))
+        }
         let d = con.player.dim
         if let trader = open.opening.trader {
             return self.merchant_valid(con, trader)
@@ -35033,6 +35135,14 @@ impl Network {
     // the container's `stopOpen`, unless they opened it as a spectator; then the inventory menu
     // takes what the client was sent of the inventory, `transferState`, and is theirs again.
     fn close_container(mut self, con: mut Connection) {
+        // A plugin's menu's `container_close`, while its slots can still be read.
+        let plugin_menu = match con.player.container {
+            some(kept) => kept.opening.plugin_menu,
+            none => 0u64,
+        }
+        if plugin_menu != 0 and self.plugins_listen(EVENT_CONTAINER_CLOSE) {
+            self.plugin_menu_closed(mut con, plugin_menu)
+        }
         let open = con.player.container.take() else return
         if not self.items_ready() {
             return
@@ -79264,7 +79374,13 @@ impl Network {
         return clear
     }
 
+    // A plugin's menu's clicks name its own inventory, which its plugin can read and change, in
+    // place of a snapshot.
     fn inventory_click_cancelled(mut self, con: mut Connection, slot: i32, button: i32, action: i32, contents: own List<Tag?>) -> bool {
+        let menu = match con.player.container {
+            some(open) => open.opening.plugin_menu,
+            none => 0u64,
+        }
         let lent = self.lend_player(con)
         if not lent { return false }
         var fields = JavaHashMap<String, Tag>()
@@ -79272,7 +79388,8 @@ impl Network {
         fields.insert(String("slot"), Tag.Int(slot))
         fields.insert(String("button"), Tag.Int(button))
         fields.insert(String("action"), Tag.Int(action))
-        let outcome = self.slot_event_with_inventory(con.conn.slot(), EVENT_INVENTORY_CLICK, fields, true, some(contents))
+        if menu != 0 { fields.insert(String("inventory"), Tag.Long(i64.wrap(menu))) }
+        let outcome = self.slot_event_with_inventory(con.conn.slot(), EVENT_INVENTORY_CLICK, fields, true, if menu != 0 { none } else { some(contents) })
         self.take_lent(mut con, lent)
         return outcome.cancelled
     }
@@ -116685,6 +116802,7 @@ impl Network {
                 break
             }
             d.host.bindings.inventories = none
+            d.host.bindings.menus = none
             d.host.bindings.online = none
             d.host.bindings.profiles = none
             d.host.bindings.owners = none
@@ -136243,7 +136361,7 @@ pub fn spin_went_to(input: i32, slot: i32, mine: usize?, held_by: Opening?) -> (
         return (false, none)
     }
     let o = held_by else return (false, none)
-    if holds_own(o.kind) or o.mount != none or o.trader != none {
+    if o.keeps_slots() or o.mount != none or o.trader != none {
         return (false, none)
     }
     return (false, some((o.copy(), usize.wrap(slot))))
@@ -139771,6 +139889,7 @@ impl Admin for Network {
                 skipped = true
             }
             d.host.bindings.inventories = none
+            d.host.bindings.menus = none
             d.host.bindings.online = none
             d.host.bindings.profiles = none
             d.host.bindings.owners = none

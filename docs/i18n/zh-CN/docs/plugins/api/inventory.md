@@ -68,7 +68,7 @@ int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 ## inventory_open_virtual
 
-打开不关联任何方块的容器界面。点击以 `inventory_click` 事件发送给插件。
+在调用返回时打开不关联任何方块的容器界面，并关闭玩家已打开的界面。其槽位初始为空，归插件所有：界面打开期间，任何调用都可以用 `inventory_get`、`inventory_set` 和 `inventory_size` 操作它们。每次点击都会带着此句柄发送给 `inventory_click`；未被取消的点击会像在箱子里一样移动物品。界面关闭时触发 `container_close`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -81,10 +81,10 @@ int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 位于本区域的玩家。 |
-| `menu` | [`handle:registry_entry`](README.md#handles) | 菜单类型。 |
+| `menu` | [`handle:registry_entry`](README.md#handles) | 菜单类型：`minecraft:generic_9x1` 到 `minecraft:generic_9x6`、`minecraft:generic_3x3` 或 `minecraft:hopper`。 |
 | `title` | `bytes` | 采用 NBT 文本组件的标题。 |
 
-结果： [`handle:inventory`](README.md#handles). 容器的物品栏。
+结果： [`handle:inventory`](README.md#handles). 菜单的物品栏，在关闭前有效。
 
 ## item_make
 
@@ -124,3 +124,21 @@ int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t
 | `component` | [`handle:registry_entry`](README.md#handles) | 数据组件类型。 |
 
 结果： `bytes`. NBT 格式的组件值；物品堆没有该组件时返回空值。
+
+## inventory_close
+
+在调用返回时关闭 `inventory_open_virtual` 打开的菜单，如同玩家自己关闭一样。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 174 | 1.0 | region | `virtual` | `virtual` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_inventory_close(uint64_t ctx, uint64_t inventory);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | 菜单的物品栏。 |
+
+成功时返回 0。

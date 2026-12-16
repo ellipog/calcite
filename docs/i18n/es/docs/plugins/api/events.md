@@ -315,7 +315,7 @@ Un jugador está abriendo un contenedor.
 
 ## container_close
 
-Un jugador cerró un contenedor.
+Un jugador cerró un contenedor. Se dispara para los menús que abrió `inventory_open_virtual`, cierren por el motivo que sea, antes de que desaparezcan sus ranuras.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -324,7 +324,7 @@ Un jugador cerró un contenedor.
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
-| `inventory` | [`handle:inventory`](README.md#handles) | no | El inventario del contenedor. |
+| `inventory` | [`handle:inventory`](README.md#handles) | no | El inventario del contenedor, legible en este manejador. |
 
 ## craft_item
 

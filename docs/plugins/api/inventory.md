@@ -68,7 +68,7 @@ Returns 0 on success.
 
 ## inventory_open_virtual
 
-Opens a container screen backed by no block, whose clicks come to the plugin as `inventory_click` events.
+Opens a container screen backed by no block when the call returns, closing the one the player had open. Its slots start empty and belong to the plugin: `inventory_get`, `inventory_set` and `inventory_size` work on them from any call while it's open. Each click comes to `inventory_click` with this handle; one not cancelled moves items as in a chest. `container_close` fires as it closes.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -81,10 +81,10 @@ int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | The player, in this region. |
-| `menu` | [`handle:registry_entry`](README.md#handles) | The menu type. |
+| `menu` | [`handle:registry_entry`](README.md#handles) | The menu type: `minecraft:generic_9x1` to `minecraft:generic_9x6`, `minecraft:generic_3x3` or `minecraft:hopper`. |
 | `title` | `bytes` | The title, as an NBT text component. |
 
-Result: [`handle:inventory`](README.md#handles). The container's inventory.
+Result: [`handle:inventory`](README.md#handles). The menu's inventory, valid until it closes.
 
 ## item_make
 
@@ -124,3 +124,21 @@ int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t
 | `component` | [`handle:registry_entry`](README.md#handles) | The data component type. |
 
 Result: `bytes`. The component's value as NBT, empty if the stack has none.
+
+## inventory_close
+
+Closes a menu `inventory_open_virtual` opened, as the player closing it would, when the call returns.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 174 | 1.0 | region | `virtual` | `virtual` | version-resilient |
+
+```c
+int32_t calcite_v1_inventory_close(uint64_t ctx, uint64_t inventory);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | The menu's inventory. |
+
+Returns 0 on success.

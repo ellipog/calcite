@@ -18,7 +18,7 @@ import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, event_field}
 import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
-import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
+import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, REGISTRY_MENU, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{FN_WORLD_CREATE, FN_WORLD_UNLOAD, LOG_LEVEL_WARN}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, GOAL_SELECTOR_GOALS, GOAL_SELECTOR_TARGETS, HANDLE_ENTITY, PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_MOB_AI, Vec3}
@@ -513,6 +513,35 @@ pub struct PlayerItems {
     pub slots: List<Tag?>
 }
 
+/// A menu a plugin opened with `inventory_open_virtual`, as a call sees it: its inventory handle,
+/// the player who has it open, the plugin's load-order index, and its slots, which it holds itself.
+pub struct PluginMenu {
+    pub handle: u64
+    pub player: u64
+    pub plugin: u32
+    pub slots: List<Tag?>
+}
+
+/// What a plugin asked of the menus it opens, applied in order after its call returns: one opened
+/// for a player, of a `menu` registry type, with a title as wire NBT text and its slot count; a
+/// slot set; or one closed.
+pub enum MenuChange {
+    Open(u64, u64, u32, String, List<u8>, usize)
+    Slot(u64, u32, Tag?)
+    Close(u64)
+}
+
+/// How many slots a plugin's menu of the `menu` type `name` holds: a chest's 9 to 54, a
+/// dispenser's 9 or a hopper's 5; none for a type `inventory_open_virtual` doesn't open.
+pub fn menu_slots(name: String) -> usize? {
+    for rows in 1usize..7 {
+        if name == "minecraft:generic_9x{rows}" { return some(rows * 9) }
+    }
+    if name == "minecraft:generic_3x3" { return some(9) }
+    if name == "minecraft:hopper" { return some(5) }
+    return none
+}
+
 /// A stack a plugin put in an inventory slot, applied after its call returns.
 pub struct InventoryChange {
     pub player: u64
@@ -629,6 +658,7 @@ pub struct Effects {
     /// service made it: where among `players` it came, its plugin's load-order slot, the change.
     pub service_players: List<(usize, usize, PlayerChange)> = []
     pub inventory: List<InventoryChange> = []
+    pub menus: List<MenuChange> = []
     pub invalidate: bool = false
     pub cancelled: bool? = none
     // One checked event snapshot for the whole invocation, including same-priority handlers.
@@ -1027,6 +1057,8 @@ pub struct Bindings {
     pub dying_entity: EntitySnapshot? = none
     /// The online players' own inventories, in a call that may read and change them.
     pub inventories: Shared<List<PlayerItems>>? = none
+    /// The menus plugins opened that those players have open, `inventory_open_virtual`.
+    pub menus: Shared<List<PluginMenu>>? = none
     /// The item codecs, once the world has its registries.
     pub items: Shared<ItemCodecs>? = none
     /// The address of the loader's `ServiceHost`, which serves data, config, permissions,
@@ -1457,6 +1489,53 @@ impl CoreState {
             return handle
         }
         fail STATUS_STALE_HANDLE
+    }
+
+    // A new handle for a plugin menu, from the same serials as its inventory grants.
+    fn menu_handle(mut self) -> AbiHandle {
+        self.next_inventory = (self.next_inventory + 1) & INVENTORY_SERIAL_MASK
+        return AbiHandle.make(HANDLE_INVENTORY, u32.wrap(self.next_inventory), u32.wrap(self.next_inventory >> 32))
+    }
+
+    // The menu `handle` names, of the plugin making this call, as the call sees it: as the network
+    // bound it or this call opened it, with the slots this call set; none once this call closed it.
+    fn menu_in(mut self, handle: u64) -> PluginMenu? {
+        var found: PluginMenu? = none
+        let (caller, bound) = match self.bindings {
+            some(b) => (b.plugin, b.menus.copy()),
+            none => return none,
+        }
+        if let all = bound {
+            for m in all.value {
+                if m.handle == handle and m.plugin == caller { found = some(m.copy()) }
+            }
+        }
+        if self.effects != 0 {
+            let e = self.changes()
+            for c in e.value.menus {
+                match c {
+                    MenuChange.Open(h, player, plugin, _, _, size) => {
+                        if h == handle {
+                            var slots = List<Tag?>()
+                            for _ in 0..size { slots.push(none) }
+                            found = some(PluginMenu { handle: h, player: player, plugin: plugin, slots: slots })
+                        }
+                    },
+                    MenuChange.Slot(h, slot, stack) => {
+                        if h == handle {
+                            if let m = mut found {
+                                if usize(slot) < m.slots.len() { m.slots[usize(slot)] = stack.copy() }
+                            }
+                        }
+                    },
+                    MenuChange.Close(h) => {
+                        if h == handle { found = none }
+                    },
+                }
+            }
+            unsafe { _ = e.into_ptr() }
+        }
+        return found
     }
 
     fn inventory_owner(self, inventory: AbiHandle) -> u64? {
@@ -1922,6 +2001,30 @@ impl CoreHost {
         let player = owner else fail STATUS_STALE_HANDLE
         _ = try self.local_player(AbiHandle { raw: player }, true)
         return player
+    }
+
+    fn plugin_menu(self, inventory: AbiHandle) -> PluginMenu? {
+        var s = unsafe { state_at(self.state) }
+        let m = s.value.menu_in(inventory.raw)
+        unsafe { _ = s.into_ptr() }
+        return m
+    }
+
+    // A slot of a plugin's menu set as the call returns, its player in this region.
+    fn menu_set(self, m: PluginMenu, slot: u32, item: List<u8>) -> i32 {
+        if let err(e) = self.local_player(AbiHandle { raw: m.player }, true) { return e }
+        if usize(slot) >= m.slots.len() { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        let codecs = if let b = s.value.bindings { b.items.copy() } else { none }
+        let (read, stack) = read_stack(item, codecs)
+        if read != STATUS_OK {
+            unsafe { _ = s.into_ptr() }
+            return read
+        }
+        if not s.value.reserve(item.len()) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.menus.push(MenuChange.Slot(m.handle, slot, stack))
+        return leave(s, e, STATUS_OK)
     }
 
     fn inventory_snapshot(self, inventory: AbiHandle) -> Shared<List<Tag?>>? {
@@ -2715,6 +2818,7 @@ impl HostV1 for CoreHost {
 
     fn inventory_size(mut self, ctx: CtxToken, inventory: AbiHandle) -> i32 {
         if let slots = self.inventory_snapshot(inventory) { return i32.wrap(slots.value.len()) }
+        if let m = self.plugin_menu(inventory) { return i32.wrap(m.slots.len()) }
         if let err(e) = self.inventory_player(inventory) { return e }
         return i32.wrap(PLAYER_SLOTS)
     }
@@ -2723,6 +2827,9 @@ impl HostV1 for CoreHost {
         let stack = if let slots = self.inventory_snapshot(inventory) {
             if usize(slot) >= slots.value.len() { return STATUS_BAD_ARGUMENT }
             slots.value[usize(slot)].copy()
+        } else if let m = self.plugin_menu(inventory) {
+            if usize(slot) >= m.slots.len() { return STATUS_BAD_ARGUMENT }
+            m.slots[usize(slot)].copy()
         } else {
             let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
             var s = unsafe { state_at(self.state) }
@@ -2743,6 +2850,7 @@ impl HostV1 for CoreHost {
 
     fn inventory_set(mut self, ctx: CtxToken, inventory: AbiHandle, slot: u32, item: List<u8>) -> i32 {
         if self.inventory_snapshot(inventory) != none { return STATUS_DENIED }
+        if let m = self.plugin_menu(inventory) { return self.menu_set(m, slot, item) }
         let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
         if slot >= PLAYER_SLOTS { return STATUS_BAD_ARGUMENT }
         var s = unsafe { state_at(self.state) }
@@ -2755,6 +2863,42 @@ impl HostV1 for CoreHost {
         if not s.value.reserve(item.len()) { return exhausted(s) }
         var e = s.value.changes()
         e.value.inventory.push(InventoryChange { player: player, slot: slot, stack: stack })
+        return leave(s, e, STATUS_OK)
+    }
+
+    // A container screen with no block, held by the plugin, opened for a player in this region as
+    // the call returns, as `Player.openMenu` opens one: the one they had open is closed first.
+    fn inventory_open_virtual(mut self, ctx: CtxToken, player: AbiHandle, menu: AbiHandle, title: List<u8>, out: mut AbiHandle) -> i32 {
+        let (mob, _) = self.mob_phase()
+        if mob { return STATUS_WRONG_PHASE }
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
+        let (registry, _) = entry_of(menu) else return STATUS_BAD_HANDLE
+        if registry != REGISTRY_MENU { return STATUS_BAD_HANDLE }
+        var name = String()
+        let named = self.id_name(ctx, menu, mut name)
+        if named != STATUS_OK { return named }
+        let size = menu_slots(name) else return STATUS_BAD_ARGUMENT
+        let (checked, bytes) = match checked_wire(title, self.message_codecs()) {
+            ok(c) => c,
+            err(status) => return status,
+        }
+        var s = unsafe { state_at(self.state) }
+        let plugin = if let b = s.value.bindings { b.plugin } else { 0u32 }
+        if not s.value.reserve(bytes + name.len()) { return exhausted(s) }
+        let handle = s.value.menu_handle()
+        var e = s.value.changes()
+        e.value.menus.push(MenuChange.Open(handle.raw, player.raw, plugin, name, checked, size))
+        out = handle
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn inventory_close(mut self, ctx: CtxToken, inventory: AbiHandle) -> i32 {
+        let m = self.plugin_menu(inventory) else return STATUS_STALE_HANDLE
+        if let err(e) = self.local_player(AbiHandle { raw: m.player }, true) { return e }
+        var s = unsafe { state_at(self.state) }
+        var e = s.value.changes()
+        e.value.menus.push(MenuChange.Close(m.handle))
         return leave(s, e, STATUS_OK)
     }
 

@@ -27,7 +27,7 @@ One invocation (a handler, task or command) may make at most 16384 changes to it
 
 Every plugin's objects share one total of 128 MiB, so one plugin's objects can leave no room for another's. An object counts what a hot restart carries of it: 16 bytes for each fake block, a fake entity's or hologram's fields (the same bytes its 256 KiB limit counts), 16 bytes for each player it's shown to, and 32 bytes with its world's and plugin's names. A create, a show, or an update that makes an object take more fails with `denied` past the total, and the server logs a warning naming the plugin, at most once a minute for each plugin. A destroy, a hide, or an update that makes an object take less gives the room back.
 
-Not in the host yet: `inventory_open_virtual`. It returns `unsupported`.
+Container screens with no block behind them are [plugin menus](inventories.md#plugin-menus), which `inventory_open_virtual` opens.
 
 A call's changes take effect when it returns, and the players are sent them at the end of the tick. Later calls in the same invocation already see them, so an object can be created, shown and destroyed in one command. If the invocation faults, none of its changes stand.
 

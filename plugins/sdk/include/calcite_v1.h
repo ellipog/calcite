@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 174u
+#define CALCITE_V1_FN_COUNT 175u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1210,6 +1210,7 @@ typedef struct CalciteHostV1 {
     int32_t (*connection_player)(void* host, uint64_t ctx, uint64_t connection, uint64_t* out);
     int32_t (*player_merchant)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_merchant_reset)(void* host, uint64_t ctx, uint64_t player);
+    int32_t (*inventory_close)(void* host, uint64_t ctx, uint64_t inventory);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1451,8 +1452,11 @@ CALCITE_V1_IMPORT("inventory_size") int32_t calcite_v1_inventory_size(uint64_t c
 CALCITE_V1_IMPORT("inventory_get") int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
 /* Puts an item stack in a slot. (ID 70) */
 CALCITE_V1_IMPORT("inventory_set") int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
-/* Opens a container screen backed by no block, whose clicks come to the plugin as
- * `inventory_click` events. (ID 71)
+/* Opens a container screen backed by no block when the call returns, closing the one the player
+ * had open. Its slots start empty and belong to the plugin: `inventory_get`, `inventory_set` and
+ * `inventory_size` work on them from any call while it's open. Each click comes to
+ * `inventory_click` with this handle; one not cancelled moves items as in a chest.
+ * `container_close` fires as it closes. (ID 71)
  */
 CALCITE_V1_IMPORT("inventory_open_virtual") int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len, uint64_t* out);
 /* Builds an item stack, checking its data components against their codecs. (ID 72) */
@@ -1897,6 +1901,10 @@ CALCITE_V1_IMPORT("player_merchant") int32_t calcite_v1_player_merchant(uint64_t
  * `bad_argument` for a wandering trader's. (ID 173)
  */
 CALCITE_V1_IMPORT("player_merchant_reset") int32_t calcite_v1_player_merchant_reset(uint64_t ctx, uint64_t player);
+/* Closes a menu `inventory_open_virtual` opened, as the player closing it would, when the call
+ * returns. (ID 174)
+ */
+CALCITE_V1_IMPORT("inventory_close") int32_t calcite_v1_inventory_close(uint64_t ctx, uint64_t inventory);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
