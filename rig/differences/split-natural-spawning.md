@@ -14,7 +14,8 @@ spawned mob is available to later chunks in that pass.
 dimension, regions spawn over their own chunks in shuffled order, with their
 own spawn random streams, IDs and seeds. Foreign biome charges and newly spawned
 mobs become visible across regions at the barrier. Thundering ticks spawn
-serially on the coordinator. The same layout is byte-identical across worker
+serially on the coordinator. Dimensions with a natural-spawning plugin provider installed also spawn serially on the coordinator.
+The same layout is byte-identical across worker
 counts (D21).
 
 **Why:** [D2450](../../docs/decisions.md) permits parallel natural spawning in

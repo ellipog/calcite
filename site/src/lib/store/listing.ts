@@ -51,7 +51,18 @@ export interface Image {
 	alt: string;
 	width: number;
 	height: number;
+	/** Where a gallery image is cropped as the banner, from 0 at its left or top edge to FOCUS_MAX. */
+	focus?: number;
 }
+
+/** The furthest a banner's crop goes, as the directory's FOCUS_MAX. */
+export const FOCUS_MAX = 100;
+
+/** Whether `v` is a banner crop the directory takes: a whole number from 0 to FOCUS_MAX. */
+export const isFocus = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= FOCUS_MAX;
+
+/** The object-position that crops a banner at `focus`, the middle when it has none. */
+export const objectPosition = (focus = FOCUS_MAX / 2) => `${focus}% ${focus}%`;
 
 /** One release as /api/v1/listings and /api/v1/listings/<id> send it (LISTING). */
 export interface ApiListing {
@@ -145,7 +156,7 @@ const isCommand = (c: unknown): c is string => typeof c === 'string' && c.starts
 export function imageOf(v: unknown): Image | null {
 	if (!isObject(v) || !count(v.width) || !count(v.height)) return null;
 	const url = imageSrc(text(v.url) ?? null);
-	return url ? { url, alt: text(v.alt) ?? '', width: v.width, height: v.height } : null;
+	return url ? { url, alt: text(v.alt) ?? '', width: v.width, height: v.height, ...(isFocus(v.focus) ? { focus: v.focus } : {}) } : null;
 }
 
 /** A LISTING from the service, or null when it is malformed. Only what the pages read is checked;

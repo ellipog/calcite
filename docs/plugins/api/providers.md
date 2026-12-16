@@ -74,8 +74,8 @@ Natural and special spawners: what spawns where and when.
 
 | Op | ID | Does | Input | Output |
 | --- | --- | --- | --- | --- |
-| `natural` | 0 | Picks a chunk's natural spawns for a tick. | The op ID, then an NBT compound: `chunk`, `category` and `caps`. | An NBT list of entities to spawn, each with `type`, `pos` and `nbt`. |
-| `special` | 1 | Runs a special spawner. | The op ID, then an NBT compound naming the spawner, such as `phantom` or `wandering_trader`. | An NBT list of entities to spawn. |
+| `natural` | 0 | Picks a chunk's natural spawns for a tick. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `chunk` (X/Z int array), `category` (namespaced string), and `caps` (`count` and `limit` ints, `regional` and `local_eligible` bytes). | Byte `0` for vanilla, or a nameless binary NBT list of up to 16 compounds with `type` (string), `pos` (XYZ double list), and `nbt` (compound). An empty list suppresses the attempt. |
+| `special` | 1 | Runs a special spawner. | The little-endian op ID, then one nameless binary NBT compound: `world` (long), `spawner` (namespaced string), and optional `origin` (XYZ double list). | Byte `0` for vanilla, or a nameless binary NBT list of up to 16 compounds with `type` (string), `pos` (XYZ double list), and `nbt` (compound). An empty list suppresses the attempt. |
 
 ## combat
 
@@ -190,3 +190,16 @@ What each player is sent: per-player block and entity rewrites, for per-player v
 | --- | --- | --- | --- | --- |
 | `chunk` | 0 | Rewrites a chunk before a player is sent it. | The op ID, the player's handle as a little-endian `u64`, then the chunk's X and Z as little-endian `i32`s. | Nothing, or `ChunkSection` records to send in place of the real ones, after a little-endian `i32` lowest section Y. |
 | `entity` | 1 | Decides how a player sees an entity. | The op ID, the player's handle, then the entity's handle, as little-endian `u64`s. | One byte: 0 show, 1 hide; then an optional entity type handle to show it as. |
+
+## fluid_rules
+
+Scheduled spreading of water and lava. Claim `minecraft:water` or `minecraft:lava`. Wraps run by descending priority then load order, before the winning replacement and vanilla. Calls are read-only. Faults and invalid answers use vanilla.
+
+| ID | Since | Scope | Feature | Exclusive |
+| --- | --- | --- | --- | --- |
+| 14 | 1.0 | region | `providers` | no |
+
+| Op | ID | Does | Input | Output |
+| --- | --- | --- | --- | --- |
+| `scheduled_tick` | 0 | Runs after checking the live fluid and before any mutation or random draw. | The little-endian `u32` op ID followed by a `FluidTickCall`. | A `FluidTickAnswer`. Vanilla returns action 0 without running the tick inside the call. |
+| `spread` | 1 | Runs before a selected placement. Skipping it does not repeat the slope search. | The little-endian `u32` op ID followed by a `FluidSpreadCall`. | A little-endian `u32`: 0 place as vanilla, 1 skip this destination. |

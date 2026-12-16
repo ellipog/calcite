@@ -264,6 +264,8 @@ export interface StudioDict {
 	mediaRemoved: string;
 	moveUp: string;
 	moveDown: string;
+	banner: string;
+	position: string;
 	fields: Record<DraftField | 'kind', string>;
 	problems: { required: string; format: string; long: string; taken: string; tags: string; commands: string };
 	chooseCategory: string;
@@ -645,6 +647,8 @@ export const STORE_EN: StoreDict = {
 		mediaRemoved: 'Removed',
 		moveUp: 'Move image {n} up',
 		moveDown: 'Move image {n} down',
+		banner: 'Banner',
+		position: 'Position',
 		fields: {
 			kind: 'Type',
 			id: 'Plugin ID',

@@ -325,6 +325,8 @@ export const STORE_ES: StoreDict = {
 		mediaRemoved: 'Eliminado',
 		moveUp: 'Subir la imagen {n}',
 		moveDown: 'Bajar la imagen {n}',
+		banner: 'Banner',
+		position: 'Posición',
 		fields: {
 			kind: 'Tipo',
 			id: 'ID del plugin',
