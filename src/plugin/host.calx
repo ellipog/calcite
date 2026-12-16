@@ -16,10 +16,8 @@ import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, event_field}
 import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
-import plugin.abi_v1.{CAP_MODDED_CLIENTS, HANDLE_INVENTORY, STATUS_INTERNAL, STATUS_SERVICE_FAILED}
-import plugin.abi_v1.{STATUS_PENDING}
+import plugin.abi_v1.{CAP_MODDED_CLIENTS, HANDLE_INVENTORY, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{FN_WORLD_CREATE, FN_WORLD_UNLOAD, LOG_LEVEL_WARN}
-import plugin.world_lifecycle.{DynamicWorld, WorldLifecycle, WorldOpen, WorldPhase, WorldRequest}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, GOAL_SELECTOR_GOALS, GOAL_SELECTOR_TARGETS, HANDLE_ENTITY, PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_MOB_AI, Vec3}
 import plugin.block_rules.{RULE_NAMED, vanilla_rule_answer}
@@ -49,6 +47,7 @@ import resources.identifier.{Identifier}
 import server.counters.{IdBlock, Seeds}
 import server.regions.{Owners}
 import server.users.{Profiles}
+import server.world_opens.{OpenRequest, WorldOpens}
 import std.bytes.{i32_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
 import std.random.{Random}
@@ -192,7 +191,13 @@ impl PathEditReg {
     }
 }
 
+pub struct StorageClaim {
+    pub handle: AbiHandle
+    pub format: u32
+}
+
 pub struct Registration {
+    pub storage: Map<String, StorageClaim> = Map<String, StorageClaim>()
     pub worldgen: Map<String, Claim> = Map<String, Claim>()
     pub worldgen_stages: List<StageClaim> = []
     /// The mob types whose AI it replaces, by entity type ID (CAL-1568).
@@ -563,7 +568,8 @@ pub struct SpawnOrder {
 }
 
 pub struct Effects {
-    pub worlds: List<(String, WorldRequest)> = []
+    pub world_opens: List<OpenRequest> = []
+    pub world_unloads: List<(u64, bool)> = []
     pub sections: SectionEdits = SectionEdits()
     pub players: List<PlayerChange> = []
     /// The player changes the services this call called made, each owned by the plugin whose
@@ -884,8 +890,10 @@ pub fn ordered_players(e: Effects, slot: usize) -> List<(usize, PlayerChange)> {
 }
 
 pub struct Bindings {
-    pub lifecycle: Shared<WorldLifecycle>? = none
     pub dynamic_worlds_refusal: String? = none
+    pub world_opens: Shared<WorldOpens>? = none
+    pub world_unloads: Shared<Map<u64, i32>>? = none
+    pub anvil_worlds: bool = false
     pub generation: Shared<Generation>? = none
     pub worldgen: WorldgenCall? = none
     pub online: Shared<List<OnlinePlayer>>? = none
@@ -1577,6 +1585,7 @@ pub fn named_claim_ops(kind: u32) -> u32? {
 // The first generation of `block_rules` claims' handles, past the goal handles' and below the
 // mobs' entity generation (CAL-2203).
 const BLOCK_RULE_CLAIMS: u32 = 0x700000
+const STORAGE_CLAIMS: u32 = 0x800000
 
 // Whether `provider` is a `block_rules` claim's handle (CAL-2203).
 fn rule_claim(provider: AbiHandle) -> bool {
@@ -1597,27 +1606,23 @@ pub struct CoreHost {
 }
 
 impl CoreHost {
-    fn dynamic_world(self, handle: u64) -> DynamicWorld? {
-        let s = unsafe { state_at(self.state) }
-        let lifecycle = if let b = s.value.bindings { b.lifecycle.copy() } else { none }
-        unsafe { _ = s.into_ptr() }
-        return if let current = lifecycle { current.value.find(handle) } else { none }
+    fn world_open_status(self, world: AbiHandle) -> i32 {
+        var host = self.copy()
+        var state = 0u32
+        let status = host.world_open_state(CtxToken { raw: 0 }, world, mut state)
+        if status != STATUS_OK { return status }
+        return match state {
+            WORLD_OPEN_STATE_PENDING => STATUS_PENDING,
+            WORLD_OPEN_STATE_FAILED => STATUS_IO_ERROR,
+            _ => STATUS_OK,
+        }
     }
 
-    fn open_queued_here(self, handle: u64) -> bool {
-        var s = unsafe { state_at(self.state) }
-        var queued = false
-        if s.value.effects != 0 {
-            let e = s.value.changes()
-            for (_, change) in e.value.worlds {
-                if let WorldRequest.Open(opened, _) = change {
-                    if opened == handle { queued = true }
-                }
-            }
-            unsafe { _ = e.into_ptr() }
-        }
+    fn anvil_worlds(self) -> bool {
+        let s = unsafe { state_at(self.state) }
+        let enabled = if let b = s.value.bindings { b.anvil_worlds } else { false }
         unsafe { _ = s.into_ptr() }
-        return queued
+        return enabled
     }
 
     // Whether `connection`, a connection handle, is an online player's, as a region or the global
@@ -2686,8 +2691,14 @@ impl HostV1 for CoreHost {
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
         // Neither an immediate move nor a barrier handoff can run after disconnect.
         if p.removed or p.departing { return STATUS_STALE_HANDLE }
-        let dim = usize(world.index())
         let worlds = self.worlds() else return STATUS_STALE_HANDLE
+        var dim = usize(world.index())
+        if world.generation() == 2 {
+            dim = worlds.value.len()
+            for d in 0..worlds.value.len() {
+                if worlds.value[d].0 == world.raw { dim = d; break }
+            }
+        }
         if dim >= worlds.value.len() or worlds.value[dim].0 != world.raw { return STATUS_STALE_HANDLE }
         var s = unsafe { state_at(self.state) }
         let layout = if let b = s.value.bindings { b.owners.copy() } else { none }
@@ -2907,6 +2918,25 @@ impl HostV1 for CoreHost {
         fields.insert("y", Tag.Int(pos.y))
         fields.insert("z", Tag.Int(pos.z))
         return self.stage_generation_tag(Tag.Compound(fields), true)
+    }
+
+    fn storage_claim(mut self, ctx: CtxToken, target: String, format: u32, out: mut AbiHandle) -> i32 {
+        if not valid_target(target) or target == "*" or target == "anvil" or target == "memory" or format == 0 {
+            return STATUS_BAD_ARGUMENT
+        }
+        var s = unsafe { state_at(self.state) }
+        if not ctx.in_load() or s.value.bindings == none {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        let plugin = s.value.bindings!.plugin
+        if not s.value.reserve(target.len()) { return exhausted(s) }
+        var e = s.value.registration()
+        if e.value.load!.storage.contains(target) { return leave(s, e, STATUS_CONFLICT) }
+        if e.value.load!.storage.len() >= usize(STORAGE_CLAIMS) { return leave(s, e, STATUS_BAD_ARGUMENT) }
+        out = AbiHandle.make(HANDLE_PROVIDER, plugin, STORAGE_CLAIMS + u32.wrap(e.value.load!.storage.len()))
+        if let reg = mut e.value.load { reg.storage.insert(target.copy(), StorageClaim { handle: out, format: format }) }
+        return leave(s, e, STATUS_OK)
     }
 
     fn provider_claim(mut self, ctx: CtxToken, provider: u32, target: String, mode: u32, priority: i32, out: mut AbiHandle) -> i32 {
@@ -3460,98 +3490,134 @@ impl HostV1 for CoreHost {
         return STATUS_NOT_FOUND
     }
 
+    fn world_create(mut self, ctx: CtxToken, name: String, settings: List<u8>, out: mut AbiHandle) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        let ok(id) = Identifier.parse(name) else return STATUS_BAD_ARGUMENT
+        if self.anvil_worlds() {
+            if id.namespace != self.id { return STATUS_DENIED }
+            if name.len() > 255 or id.to_string() != name { return STATUS_BAD_ARGUMENT }
+            for part in id.path.split("/") {
+                if part.is_empty() or part == "." or part == ".." or part.ends_with(".") { return STATUS_BAD_ARGUMENT }
+            }
+            let fields = match generation_nbt(settings) { ok(v) => v, err(e) => return e }
+            let Tag.Str(_) = fields.find(String("dimension_type")) else return STATUS_BAD_ARGUMENT
+            let Tag.Str(_) = fields.find(String("generator")) else return STATUS_BAD_ARGUMENT
+            let Tag.Long(_) = fields.find(String("seed")) else return STATUS_BAD_ARGUMENT
+            if let storage = fields.find(String("storage")) {
+                let Tag.Str(kind) = storage else return STATUS_BAD_ARGUMENT
+                if kind != "anvil" and kind != "minecraft:anvil" { return STATUS_UNSUPPORTED }
+            }
+        }
+        if id.namespace != self.id or id.path.is_empty() { return STATUS_BAD_ARGUMENT }
+        let ok(Tag.Compound(_)) = component_tag(settings) else return STATUS_BAD_LAYOUT
+        var s = unsafe { state_at(self.state) }
+        let (enabled, allowed, shared, worlds) = if let b = s.value.bindings {
+            (true, not b.serving and b.subject == none, b.world_opens.copy(), b.worlds.copy())
+        } else { (false, false, none, none) }
+        if not enabled or not allowed {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        let opens = shared else {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_UNSUPPORTED
+        }
+        let taken = opens.value.contains(id) or if let published = worlds {
+            published.value.any(|entry| id.is_named(entry.1))
+        } else { false }
+        if not s.value.reserve(settings.len() + name.len()) { return exhausted(s) }
+        var e = s.value.changes()
+        if taken or e.value.world_opens.any(|request| request.name.is_named(id.to_string())) {
+            return leave(s, e, STATUS_CONFLICT)
+        }
+        let seq = opens.value.next_sequence() + u64(e.value.world_opens.len())
+        if seq > 0xffffffff { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        out = WorldOpens.handle(seq)
+        e.value.world_opens.push(OpenRequest { sequence: seq, handle: out, name: id, settings: settings.copy() })
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn world_open_state(mut self, ctx: CtxToken, world: AbiHandle, out: mut u32) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        var state: u32? = none
+        if let b = s.value.bindings {
+            if let opens = b.world_opens { state = opens.value.state(world) }
+        }
+        if state == none and s.value.effects != 0 {
+            let e = s.value.changes()
+            if e.value.world_opens.any(|request| request.handle.raw == world.raw) { state = some(WORLD_OPEN_STATE_PENDING) }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        let found = state else return STATUS_STALE_HANDLE
+        out = found
+        return STATUS_OK
+    }
+
     fn world_name(mut self, ctx: CtxToken, world: AbiHandle, out: mut String) -> i32 {
         if let p = self.permission_subject() {
             if p.location.world != world.raw { return STATUS_STALE_HANDLE }
             out = p.dimension
             return STATUS_OK
         }
-        if let dynamic = self.dynamic_world(world.raw) {
-            let status = dynamic.status()
+        if world.generation() == 2 {
+            let status = self.world_open_status(world)
             if status != STATUS_OK { return status }
-            out = dynamic.name
-            return STATUS_OK
         }
-        if self.open_queued_here(world.raw) { return STATUS_PENDING }
         let worlds = self.worlds() else return STATUS_WRONG_PHASE
+        if world.generation() == 2 {
+            for (raw, name) in worlds.value {
+                if raw == world.raw {
+                    out = name.copy()
+                    return STATUS_OK
+                }
+            }
+            return STATUS_STALE_HANDLE
+        }
         let dim = usize(world.index())
         if dim >= worlds.value.len() or worlds.value[dim].0 != world.raw { return STATUS_STALE_HANDLE }
         out = worlds.value[dim].1.copy()
         return STATUS_OK
     }
-
-    fn world_create(mut self, ctx: CtxToken, name: String, settings: List<u8>, out: mut AbiHandle) -> i32 {
-        let id = match Identifier.parse(name) { ok(v) => v, err(_) => return STATUS_BAD_ARGUMENT }
-        if id.namespace != self.id { return STATUS_DENIED }
-        if name.len() > 255 or id.to_string() != name { return STATUS_BAD_ARGUMENT }
-        for part in id.path.split("/") {
-            if part.is_empty() or part == "." or part == ".." or part.ends_with(".") { return STATUS_BAD_ARGUMENT }
-        }
-        let fields = match generation_nbt(settings) { ok(v) => v, err(e) => return e }
-        let Tag.Str(dimension_type) = fields.find(String("dimension_type")) else return STATUS_BAD_ARGUMENT
-        let Tag.Str(generator) = fields.find(String("generator")) else return STATUS_BAD_ARGUMENT
-        let Tag.Long(seed) = fields.find(String("seed")) else return STATUS_BAD_ARGUMENT
-        let storage_tag = if let storage = fields.find(String("storage")) { storage.copy() } else { Tag.Str(String("anvil")) }
-        let Tag.Str(storage) = storage_tag else return STATUS_BAD_ARGUMENT
-        if storage != "anvil" and storage != "minecraft:anvil" { return STATUS_UNSUPPORTED }
-        if let worlds = self.worlds() {
-            for (_, key) in worlds.value { if key == name { return STATUS_CONFLICT } }
-        }
-        var s = unsafe { state_at(self.state) }
-        let lifecycle: Shared<WorldLifecycle>? = if let b = s.value.bindings {
-            if b.serving or b.subject != none or ctx.in_load() { none } else { b.lifecycle.copy() }
-        } else { none }
-        let current = lifecycle else {
-            unsafe { _ = s.into_ptr() }
-            return STATUS_WRONG_PHASE
-        }
-        if current.value.reserved(name) {
-            unsafe { _ = s.into_ptr() }
-            return STATUS_CONFLICT
-        }
-        if not s.value.reserve(name.len() + settings.len()) { return exhausted(s) }
-        var e = s.value.changes()
-        var added: usize = 0
-        var duplicate = false
-        for (_, request) in e.value.worlds {
-            if let WorldRequest.Open(_, open) = request {
-                if open.id.to_string() == name { duplicate = true }
-                added += 1
-            }
-        }
-        if duplicate { return leave(s, e, STATUS_CONFLICT) }
-        let handle = current.value.next(added)
-        e.value.worlds.push((self.id.copy(), WorldRequest.Open(handle, WorldOpen { id: id, dimension_type: dimension_type.copy(), generator: generator.copy(), seed: seed })))
-        out = AbiHandle { raw: handle }
-        return leave(s, e, STATUS_OK)
-    }
-
     fn world_unload(mut self, ctx: CtxToken, world: AbiHandle, save: bool) -> i32 {
         if not save { return STATUS_BAD_ARGUMENT }
-        let dynamic = self.dynamic_world(world.raw) else return if self.open_queued_here(world.raw) { STATUS_PENDING } else { STATUS_STALE_HANDLE }
-        if dynamic.owner != self.id { return STATUS_DENIED }
-        if dynamic.phase != WorldPhase.Ready or dynamic.unload == STATUS_PENDING { return dynamic.unload_status() }
+        if not self.anvil_worlds() { return STATUS_UNSUPPORTED }
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        let status = self.world_open_status(world)
         var s = unsafe { state_at(self.state) }
-        let allowed = if let b = s.value.bindings { not b.serving and b.subject == none and not ctx.in_load() } else { false }
+        let (allowed, name, result) = if let b = s.value.bindings {
+            let name = if let opens = b.world_opens { opens.value.name(world) } else { none }
+            let result = if let unloads = b.world_unloads { unloads.value.get(world.raw) } else { none }
+            (not b.serving and b.subject == none, name, result)
+        } else { (false, none, none) }
         if not allowed {
             unsafe { _ = s.into_ptr() }
             return STATUS_WRONG_PHASE
         }
+        if let id = name {
+            if id.namespace != self.id {
+                unsafe { _ = s.into_ptr() }
+                return STATUS_DENIED
+            }
+        } else {
+            unsafe { _ = s.into_ptr() }
+            return status
+        }
+        if result == none and status != STATUS_OK {
+            unsafe { _ = s.into_ptr() }
+            return status
+        }
+        if result == some(STATUS_PENDING) {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_PENDING
+        }
         if not s.value.reserve(0) { return exhausted(s) }
         var e = s.value.changes()
-        var queued = false
-        for (_, request) in e.value.worlds {
-            if let WorldRequest.Unload(handle) = request {
-                if handle == world.raw { queued = true }
-            }
+        if e.value.world_unloads.any(|queued| queued.0 == world.raw) {
+            return leave(s, e, result ?? STATUS_PENDING)
         }
-        if queued { return leave(s, e, STATUS_PENDING) }
-        if dynamic.unload != STATUS_OK {
-            e.value.worlds.push((self.id.copy(), WorldRequest.AcknowledgeUnload(world.raw)))
-            return leave(s, e, dynamic.unload)
-        }
-        e.value.worlds.push((self.id.copy(), WorldRequest.Unload(world.raw)))
-        return leave(s, e, STATUS_PENDING)
+        e.value.world_unloads.push((world.raw, result != none))
+        return leave(s, e, result ?? STATUS_PENDING)
     }
 
     fn id_resolve(mut self, ctx: CtxToken, registry: u32, name: String, out: mut AbiHandle) -> i32 {

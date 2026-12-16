@@ -21,7 +21,7 @@ pub const ABI_VERSION: u32 = 0x10000
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 169
+pub const FN_COUNT: u32 = 171
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 52
 /// How many providers the ABI defines.
@@ -392,6 +392,12 @@ pub const PROVIDER_MODE_WRAP: u32 = 0
 /// `ProviderMode.replace`: Replaces the system for its target outright. One plugin wins each
 /// target, and a conflict is logged and told to operators in chat.
 pub const PROVIDER_MODE_REPLACE: u32 = 1
+/// `WorldOpenState.pending`: Not published yet.
+pub const WORLD_OPEN_STATE_PENDING: u32 = 0
+/// `WorldOpenState.ready`: Published and usable.
+pub const WORLD_OPEN_STATE_READY: u32 = 1
+/// `WorldOpenState.failed`: The world did not open.
+pub const WORLD_OPEN_STATE_FAILED: u32 = 2
 /// `VirtualKind.fake_block`: Blocks shown in place of the real ones.
 pub const VIRTUAL_KIND_FAKE_BLOCK: u32 = 0
 /// `VirtualKind.fake_entity`: An entity, including display entities, that exists only in packets.
@@ -839,8 +845,8 @@ pub const PROVIDER_WORLDGEN_OP_STAGE: u32 = 0
 pub const PROVIDER_WORLDGEN_OP_SPAWN_POSITION: u32 = 1
 /// The `worldgen` provider's `locate_structure` op. Finds the nearest structure for `/locate`.
 pub const PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE: u32 = 2
-/// The `chunk_storage` provider. Where a world's chunks are kept: in memory for ephemeral worlds,
-/// or a custom store. Calls come off the tick, like vanilla's chunk I/O.
+/// The `chunk_storage` provider. The legacy whole-chunk ABI. It cannot open a pinned world. Use
+/// `storage_claim` to offer a negotiated format.
 pub const PROVIDER_CHUNK_STORAGE: u32 = 1
 /// The `chunk_storage` provider's `load` op. Loads a chunk.
 pub const PROVIDER_CHUNK_STORAGE_OP_LOAD: u32 = 0
@@ -1356,6 +1362,10 @@ pub const FN_PLAYER_PLAY_SOUND: u32 = 166
 pub const FN_PLAYER_PARTICLES: u32 = 167
 /// The `worldgen_claim` function's ID.
 pub const FN_WORLDGEN_CLAIM: u32 = 168
+/// The `storage_claim` function's ID.
+pub const FN_STORAGE_CLAIM: u32 = 169
+/// The `world_open_state` function's ID.
+pub const FN_WORLD_OPEN_STATE: u32 = 170
 
 /// The size of a `Uuid` record, in bytes.
 pub const UUID_SIZE: usize = 16
@@ -3599,6 +3609,11 @@ pub fn valid_provider_mode(v: u64) -> bool {
     return v == 0 or v == 1
 }
 
+/// Whether `v` is a `WorldOpenState` value this version defines.
+pub fn valid_world_open_state(v: u64) -> bool {
+    return v == 0 or v == 1 or v == 2
+}
+
 /// Whether `v` is a `VirtualKind` value this version defines.
 pub fn valid_virtual_kind(v: u64) -> bool {
     return v == 0 or v == 1 or v == 2 or v == 3 or v == 4 or v == 5 or v == 6 or v == 7 or v == 8
@@ -3913,6 +3928,8 @@ pub fn fn_info(id: u32) -> FnInfo? {
         166 => some(FnInfo { id: 166, name: "player_play_sound", group: "player", scopes: 1, load_only: false, feature: 0, capability: -1, since_minor: 0, protocol: false, arity: 6, wire: "u64 u64 u64 cptr len f32 f32" }),
         167 => some(FnInfo { id: 167, name: "player_particles", group: "player", scopes: 1, load_only: false, feature: 0, capability: -1, since_minor: 0, protocol: false, arity: 8, wire: "u64 u64 u64 cptr len cptr len i32 f32" }),
         168 => some(FnInfo { id: 168, name: "worldgen_claim", group: "worldgen", scopes: 2, load_only: true, feature: 1, capability: 10, since_minor: 0, protocol: false, arity: 6, wire: "u64 cptr len u32 i32 u32 out_u64" }),
+        169 => some(FnInfo { id: 169, name: "storage_claim", group: "provider", scopes: 2, load_only: true, feature: 2, capability: 11, since_minor: 0, protocol: false, arity: 4, wire: "u64 cptr len u32 out_u64" }),
+        170 => some(FnInfo { id: 170, name: "world_open_state", group: "world", scopes: 2, load_only: false, feature: 2, capability: 11, since_minor: 0, protocol: false, arity: 2, wire: "u64 u64 out_u32" }),
         _ => none,
     }
 }
@@ -4089,6 +4106,8 @@ pub fn fn_by_name(name: String) -> u32? {
         "player_play_sound" => some(166),
         "player_particles" => some(167),
         "worldgen_claim" => some(168),
+        "storage_claim" => some(169),
+        "world_open_state" => some(170),
         _ => none,
     }
 }
@@ -4888,9 +4907,9 @@ pub interface HostV1 {
         return STATUS_UNSUPPORTED
     }
 
-    /// Queues a world open at the tick barrier. The returned handle is pending: poll world_name for
-    /// pending, the ready world's name, or io_error on a failed open. Until ready, world_by_name
-    /// does not find it.
+    /// Creates or loads a world at run time. The returned handle starts pending. Query it with
+    /// `world_open_state`; the world is published at the first tick barrier after a successful
+    /// open.
     fn world_create(mut self, ctx: CtxToken, name: String, settings: List<u8>, out: mut AbiHandle) -> i32 {
         return STATUS_UNSUPPORTED
     }
@@ -5657,6 +5676,19 @@ pub interface HostV1 {
     fn worldgen_claim(mut self, ctx: CtxToken, target: String, mode: u32, priority: i32, stages: u32, out: mut AbiHandle) -> i32 {
         return STATUS_UNSUPPORTED
     }
+
+    /// Offers negotiated storage for a named target. The host refuses an empty target and the
+    /// reserved targets `anvil` and `memory`. A legacy `chunk_storage` claim cannot open a pinned
+    /// world.
+    fn storage_claim(mut self, ctx: CtxToken, target: String, format: u32, out: mut AbiHandle) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
+
+    /// Reports whether the requested world is pending, published or failed. A pending or failed
+    /// world cannot be looked up by name.
+    fn world_open_state(mut self, ctx: CtxToken, world: AbiHandle, out: mut u32) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
 }
 
 fn wire_bool(v: u64) -> bool? {
@@ -5900,6 +5932,8 @@ pub fn dispatch(host: mut dyn HostV1, mem: mut dyn Memory, id: u32, ctx: CtxToke
         166 => call_player_play_sound(mut host, mem, ctx, args),
         167 => call_player_particles(mut host, mem, ctx, args),
         168 => call_worldgen_claim(mut host, mut mem, ctx, args),
+        169 => call_storage_claim(mut host, mut mem, ctx, args),
+        170 => call_world_open_state(mut host, mut mem, ctx, args),
         _ => STATUS_UNSUPPORTED,
     }
 }
@@ -8161,6 +8195,43 @@ fn call_worldgen_claim(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken,
         return status
     }
     if not mem.write(args[5], le_u64(out.raw)) {
+        return STATUS_BAD_ARGUMENT
+    }
+    return status
+}
+
+fn call_storage_claim(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
+    let target_bytes = mem.read(args[0], args[1]) else return STATUS_BAD_ARGUMENT
+    let target = String.from_utf8(target_bytes) else return STATUS_BAD_UTF8
+    let format = u32.wrap(args[2])
+    if not mem.fits(args[3], 8) {
+        return STATUS_BAD_ARGUMENT
+    }
+    var out = AbiHandle { raw: 0 }
+    let status = host.storage_claim(ctx, target, format, mut out)
+    if status < 0 {
+        return status
+    }
+    if not mem.write(args[3], le_u64(out.raw)) {
+        return STATUS_BAD_ARGUMENT
+    }
+    return status
+}
+
+fn call_world_open_state(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
+    let world = AbiHandle { raw: args[0] }
+    if not world.is(HANDLE_WORLD) {
+        return STATUS_BAD_HANDLE
+    }
+    if not mem.fits(args[1], 4) {
+        return STATUS_BAD_ARGUMENT
+    }
+    var out: u32 = 0
+    let status = host.world_open_state(ctx, world, mut out)
+    if status < 0 {
+        return status
+    }
+    if not mem.write(args[1], le_u32(out)) {
         return STATUS_BAD_ARGUMENT
     }
     return status

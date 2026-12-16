@@ -5,7 +5,7 @@ import nbt.snbt.{parse}
 import nbt.tag.{Tag}
 import pack.data.{Data}
 import pack.vanilla.{vanilla_jar}
-import plugin.abi_v1.{AbiHandle, FEATURE_DYNAMIC_WORLDS, HANDLE_WORLD, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_OK, STATUS_STALE_HANDLE}
+import plugin.abi_v1.{AbiHandle, FEATURE_DYNAMIC_WORLDS, HANDLE_WORLD, STATUS_CONFLICT, STATUS_IO_ERROR, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_READY}
 import plugin.abi_v1.{EVENT_TICK_START, LOG_LEVEL_WARN, SCOPE_GLOBAL}
 import plugin.host.{LOG_BYTES, LOG_LINES}
 import plugin.isolation.{MAX_STAGE_REPORTS}
@@ -21,6 +21,7 @@ import server.level.{Level}
 import server.link.{AdoptionStep, Input, Link, LocateAnswer, LocateRequest, StreamOutcome}
 import server.log.{Entry}
 import server.play.{block_states}
+import server.world_opens.{WorldOpens}
 import std.env.{variable}
 import std.fs.{copy_dir_all, make_dir_all, remove_dir, remove_dir_all, rename, temp_dir, write_text}
 import std.net.{Event, Net}
@@ -1935,6 +1936,27 @@ fn create(ctx: u64, name: String, dimension_type: String, world: mut u64) -> i32
     return abi.world_create(ctx, name, to_bytes(Tag.Compound(fields)), mut world)
 }
 
+fn replay_lifecycle(ctx: u64, failed: bool) -> i32 {
+    let step = recall(ctx, String("step")) ?? 0
+    let name = String("ridge:moon")
+    var world = recall(ctx, String("world")) ?? 0
+    if step == 0 {
+        if create(ctx, name, String("minecraft:overworld"), mut world) != STATUS_OK { return -100 }
+        if let err(_) = remember(ctx, String("world"), world) { return -101 }
+    } else if step == 1 {
+        var out = List<u8>()
+        if abi.world_name(ctx, world, mut out) != i32.wrap(name.len()) { return -102 }
+        if abi.world_unload(ctx, world, true) != STATUS_PENDING { return -103 }
+    } else if step == 2 {
+        if abi.world_unload(ctx, world, true) != (if failed { STATUS_IO_ERROR } else { STATUS_OK }) { return -104 }
+        var out = List<u8>()
+        if abi.world_name(ctx, world, mut out) != (if failed { i32.wrap(name.len()) } else { STATUS_STALE_HANDLE }) { return -105 }
+        if abi.log(ctx, LOG_LEVEL_INFO, if failed { "replayable flush failed" } else { "replayable unload succeeded" }) != STATUS_OK { return -106 }
+    }
+    if let err(_) = remember(ctx, String("step"), step + 1) { return -107 }
+    return STATUS_OK
+}
+
 @export_c("calcite_v1_on_call")
 fn call(ctx: u64, kind: u32, target: u64, _len: u32) -> i32 {
     if kind == CALL_KIND_PROVIDER {
@@ -1964,6 +1986,7 @@ fn call(ctx: u64, kind: u32, target: u64, _len: u32) -> i32 {
     let ok(Tag.Compound(fields)) = from_bytes(input) else return -3
     let Tag.Long(tick) = fields.find(String("tick")) else return -4
     if tick < 1000 { return STATUS_OK }
+    if tick >= 2000 { return replay_lifecycle(ctx, tick < 3000) }
     let step = recall(ctx, String("step")) ?? 0
     let name = String("ridge:moon")
     var world = recall(ctx, String("world")) ?? 0
@@ -2005,9 +2028,8 @@ fn call(ctx: u64, kind: u32, target: u64, _len: u32) -> i32 {
 }
 "#
 
-fn exercise_lifecycle(world: World, dir: String, builds: Builds, wasm: String?, rescue: bool = false) {
+fn lifecycle_host(world: World, path: String, builds: Builds, wasm: String?, rescue: bool, replay: bool) -> PluginHost {
     let kind = if wasm == none { "native" } else { "wasm" }
-    let path = "{dir}/lifecycle-{kind}{if rescue { "-rescue" } else { "" }}"
     var settings = if let fixtures = wasm {
         let given = wasm_fixture(path, builds, fixtures, "ridge_lifecycle")
         write_text("{path}/plugins/ridge.toml", "id = \"ridge\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"dynamic_worlds\", \"events\", \"persistence\", \"providers\"]\n")!
@@ -2018,11 +2040,19 @@ fn exercise_lifecycle(world: World, dir: String, builds: Builds, wasm: String?, 
     }
     settings.trusted = ["ridge"]
     settings.configure_dynamic_worlds(rescue)
+    settings.replays = replay
     if rescue { settings.locale = Locale.Es }
     settings.budgets.tick_ms = 5000
     var host = PluginHost.before_packs(settings)
     host.bind_registries(world.regs)
     assert(host.load_order == ["ridge"], "{kind}: {host.take_notices()}")
+    return host
+}
+
+fn exercise_lifecycle(world: World, dir: String, builds: Builds, wasm: String?, rescue: bool = false) {
+    let kind = if wasm == none { "native" } else { "wasm" }
+    let path = "{dir}/lifecycle-{kind}{if rescue { "-rescue" } else { "" }}"
+    var host = lifecycle_host(world, path, builds, wasm, rescue, false)
     if rescue {
         assert(host.settings.features & (1u64 << FEATURE_DYNAMIC_WORLDS) == 0)
         let reason = dynamic_worlds_need_journal_support(Locale.Es)
@@ -2075,18 +2105,20 @@ fn exercise_lifecycle(world: World, dir: String, builds: Builds, wasm: String?, 
     }
     assert(sensing, "{kind}: zombie did not begin claimed block reads")
     rig.server.set_game_time_for_test(0, 1000)
-    for at in 1u64..4 {
+    for at in 1u64..5 {
         _ = rig.server.take_logs()
         rig.tick()
         let logged = rig.server.take_logs()
         let notices = if let driver = mut rig.server.driver.value { driver.host.take_notices() } else { [] }
-        assert(rig.server.driver.value!.host.lifecycle!.slots.len() >= 2, "{kind}: no lifecycle requests: {logged}, {notices}")
+        let opens = rig.server.driver.value!.host.bindings.world_opens.copy()!
+        assert(opens.value.next_sequence() >= 3, "{kind}: no lifecycle requests: {logged}, {notices}")
         assert(notices.any(|notice| match notice { Notice.Log(_, _, line) => line == "lifecycle mob read", _ => false }), "{kind} tick {at}: no claimed mob read: {notices}")
-        let status = rig.server.driver.value!.host.lifecycle!.slots[0].status()
-        assert(status == (if at == 1 { STATUS_OK } else { STATUS_STALE_HANDLE }), "{kind} tick {at}: {status}")
-        if at == 3 {
-            assert(rig.server.driver.value!.host.lifecycle!.slots.len() == 3, "{kind}: no reopen request: {logged}, {notices}")
-            assert(rig.server.driver.value!.host.lifecycle!.slots[2].status() == STATUS_OK, "{kind}: reopen failed: {logged}, {notices}")
+        if at == 2 {
+            assert(opens.value.state(WorldOpens.handle(2)) == some(WORLD_OPEN_STATE_FAILED), "{kind}: expected failed open")
+        }
+        if at == 4 {
+            assert(opens.value.state(WorldOpens.handle(1)) == none, "{kind}: unloaded handle wasn't stale")
+            assert(opens.value.state(WorldOpens.handle(3)) == some(WORLD_OPEN_STATE_READY), "{kind}: reopen failed: {logged}, {notices}")
         }
     }
     let player = rig.join("Moonwalker")
@@ -2100,7 +2132,7 @@ fn exercise_lifecycle(world: World, dir: String, builds: Builds, wasm: String?, 
     assert(position.contains("2.5d"), "{kind}: could not read player position: {position}")
     rig.server.set_game_time_for_test(0, 1100)
     rig.tick()
-    assert(rig.server.driver.value!.host.lifecycle!.slots[2].unload == STATUS_CONFLICT, "{kind}: occupied world did not return conflict")
+    assert(rig.server.driver.value!.host.bindings.world_unloads!.value.get(WorldOpens.handle(3).raw) == some(STATUS_CONFLICT), "{kind}: occupied world did not return conflict")
     rig.tick()
     assert_lifecycle_notice(mut rig, kind, "occupied unload refused")
     rig.console("execute as Moonwalker at @s if dimension ridge:moon")
@@ -2120,7 +2152,8 @@ fn exercise_lifecycle(world: World, dir: String, builds: Builds, wasm: String?, 
     rig.console("execute in ridge:moon run worldborder set 100")
     rig.server.set_game_time_for_test(0, 1200)
     rig.tick()
-    assert(rig.server.driver.value!.host.lifecycle!.slots[2].unload == STATUS_IO_ERROR, "{kind}: failed flush did not return io_error")
+    let result = rig.server.driver.value!.host.bindings.world_unloads!.value.get(WorldOpens.handle(3).raw)
+    assert(result == some(STATUS_IO_ERROR), "{kind}: failed flush returned {result}, not io_error")
     remove_dir(blocked.copy())!
     rename(backup, blocked)!
     rig.tick()
@@ -2142,6 +2175,48 @@ fn assert_lifecycle_notice(rig: mut Rig, kind: str, expected: str) {
     assert(notices.any(|notice| match notice { Notice.Log(_, _, line) => line == expected, _ => false }), "{kind}: missing {expected}: {notices}")
 }
 
+fn exercise_lifecycle_replay(world: World, dir: String, builds: Builds, wasm: String?, failed: bool) {
+    let kind = if wasm == none { "native" } else { "wasm" }
+    let path = "{dir}/lifecycle-record-{kind}-{failed}"
+    let net = Net.new()!
+    let host = lifecycle_host(world, path, builds, wasm, false, false)
+    let (opened, _) = terrain_server("{path}/save", world.setup, world.regs, Link.record(net), host)
+    var server = opened
+    var lines = List<Entry>()
+    let root = WorldFolder.open(path, "save", mut lines)!
+    server.open_saving(PlayerFiles.open(root), root.path.copy())
+    let start = if failed { 2000i64 } else { 3000i64 }
+    server.set_game_time_for_test(0, start)
+    _ = server.take_logs()
+    var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+    rig.tick()
+    _ = rig.server.take_logs()
+    let blocked = "{path}/save/dimensions/ridge/moon/data/minecraft/world_border.dat"
+    if failed {
+        make_dir_all(blocked.copy())!
+        rig.console("execute in ridge:moon run worldborder set 100")
+    }
+    rig.tick()
+    _ = rig.server.take_logs()
+    if failed { remove_dir(blocked)! }
+    rig.tick()
+    assert_lifecycle_notice(mut rig, kind, if failed { "replayable flush failed" } else { "replayable unload succeeded" })
+    _ = rig.server.take_logs()
+    terrain_server_halt(mut rig.server, net)
+    _ = rig.server.take_logs()
+    let log = rig.server.take_log()
+    let absent = "{dir}/lifecycle-replay-{kind}-{failed}"
+    let replay_host = lifecycle_host(world, absent, builds, wasm, false, true)
+    let (again, _) = terrain_server("{absent}/save", world.setup, world.regs, Link.replay(log)!, replay_host)
+    var replay = again
+    replay.set_game_time_for_test(0, start)
+    _ = replay.take_logs()
+    let report = replay.replay_all()
+    assert(report.same(), "{kind}: lifecycle replay diverged: {report.to_string()}")
+    let state = replay.driver.value!.host.bindings.world_opens!.value.state(WorldOpens.handle(1))
+    assert(state == (if failed { some(WORLD_OPEN_STATE_READY) } else { none }), "{kind}: replay applied the wrong unload result")
+}
+
 fn all_replay_sources() -> List<(str, String)> {
     var sources = provider_sources()
     sources.push(("ridge", String(CUSTOM_PROVIDER)))
@@ -2160,12 +2235,14 @@ pub fn run_replay_core() {
     if let (dir, builds) = child_builds(all_replay_sources(), extra_wasm: stages) {
         exercise_core(dir, builds)
         exercise_lifecycle(make_world_only(), dir, builds, none)
+        for failed in [false, true] { exercise_lifecycle_replay(make_world_only(), dir, builds, none, failed) }
         exercise_lifecycle(make_world_only(), dir, builds, none, rescue: true)
         if let wasm = wasm_builds(dir, builds, stages) {
             live_structure_starts(make_world_only(), dir, builds, some(wasm.copy()))
             pass_through_chunks(make_world_only(), dir, builds, some(wasm.copy()))
             generation_commands(make_world_only(), dir, builds, some(wasm.copy()))
             exercise_lifecycle(make_world_only(), dir, builds, some(wasm.copy()))
+            for failed in [false, true] { exercise_lifecycle_replay(make_world_only(), dir, builds, some(wasm.copy()), failed) }
             exercise_lifecycle(make_world_only(), dir, builds, some(wasm), rescue: true)
         } else {
             assert(variable("CI") == none, "CI runs the WASM structure-start provider, but there's no wasm-ld and no published fixture")

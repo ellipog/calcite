@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 169u
+#define CALCITE_V1_FN_COUNT 171u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -235,6 +235,9 @@ extern "C" {
 #define CALCITE_V1_MESSAGE_TARGET_CHUNK 3u
 #define CALCITE_V1_PROVIDER_MODE_WRAP 0u
 #define CALCITE_V1_PROVIDER_MODE_REPLACE 1u
+#define CALCITE_V1_WORLD_OPEN_STATE_PENDING 0u
+#define CALCITE_V1_WORLD_OPEN_STATE_READY 1u
+#define CALCITE_V1_WORLD_OPEN_STATE_FAILED 2u
 #define CALCITE_V1_VIRTUAL_KIND_FAKE_BLOCK 0u
 #define CALCITE_V1_VIRTUAL_KIND_FAKE_ENTITY 1u
 #define CALCITE_V1_VIRTUAL_KIND_HOLOGRAM 2u
@@ -1109,6 +1112,8 @@ typedef struct CalciteHostV1 {
     int32_t (*player_play_sound)(void* host, uint64_t ctx, uint64_t player, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
     int32_t (*player_particles)(void* host, uint64_t ctx, uint64_t player, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
     int32_t (*worldgen_claim)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint32_t stages, uint64_t* out);
+    int32_t (*storage_claim)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t format, uint64_t* out);
+    int32_t (*world_open_state)(void* host, uint64_t ctx, uint64_t world, uint32_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1271,9 +1276,9 @@ CALCITE_V1_IMPORT("entities_in_box") int32_t calcite_v1_entities_in_box(uint64_t
 CALCITE_V1_IMPORT("world_by_name") int32_t calcite_v1_world_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
 /* A world's dimension ID. (ID 52) */
 CALCITE_V1_IMPORT("world_name") int32_t calcite_v1_world_name(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
-/* Queues a world open at the tick barrier. The returned handle is pending: poll world_name for
- * pending, the ready world's name, or io_error on a failed open. Until ready, world_by_name does
- * not find it. (ID 53)
+/* Creates or loads a world at run time. The returned handle starts pending. Query it with
+ * `world_open_state`; the world is published at the first tick barrier after a successful open.
+ * (ID 53)
  */
 CALCITE_V1_IMPORT("world_create") int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
 /* Queues unload of a world the plugin created at the tick barrier and returns pending. Poll this
@@ -1768,6 +1773,15 @@ CALCITE_V1_IMPORT("player_particles") int32_t calcite_v1_player_particles(uint64
  * only covers terrain. (ID 168)
  */
 CALCITE_V1_IMPORT("worldgen_claim") int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint32_t stages, uint64_t* out);
+/* Offers negotiated storage for a named target. The host refuses an empty target and the reserved
+ * targets `anvil` and `memory`. A legacy `chunk_storage` claim cannot open a pinned world. (ID
+ * 169)
+ */
+CALCITE_V1_IMPORT("storage_claim") int32_t calcite_v1_storage_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t format, uint64_t* out);
+/* Reports whether the requested world is pending, published or failed. A pending or failed world
+ * cannot be looked up by name. (ID 170)
+ */
+CALCITE_V1_IMPORT("world_open_state") int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

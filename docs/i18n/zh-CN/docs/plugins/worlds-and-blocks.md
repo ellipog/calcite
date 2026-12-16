@@ -44,7 +44,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `world_create(name, settings)` | 在插件的命名空间中创建或加载一个世界，从下一个游戏刻起可用。`settings` 是一个 NBT 复合标签：`dimension_type`、`generator`、`storage` 和 `seed`。仅限全局实例。需要 `dynamic_worlds` 功能和能力。 用 `world_name` 查询返回的句柄：结果为 `pending`、已就绪的世界名称或 `io_error`。 | 同名世界已加载或正在等待打开时返回 `conflict`。 |
 | `world_unload(world, save)` | 卸载插件创建的世界。如果世界内有任何玩家，则拒绝卸载，不会移动玩家。请将玩家传送到其他世界后重试。只有在写入持久化之后才报告成功。需要 `dynamic_worlds`。 请将 `save` 设为 `true`，收到 `pending` 后再次调用以查询结果。 | 有玩家或待处理工作时返回 `conflict`。 |
 
-未受信任的插件只有在管理员于 `plugins/capabilities.toml` 中授予时，才能获得 `dynamic_worlds` 能力。受信任的插件在请求时即可获得。在支持记录世界打开结果之前，输入记录或回放期间不能调用这两个函数。`rescue-journal=true`（默认值）时，由于恢复功能不涵盖动态世界的存储，两个函数均返回 `unsupported`。可通过 `last_error` 查看原因；服务器也会在首次拒绝该插件的调用时记录原因。
+未受信任的插件只有在管理员于 `plugins/capabilities.toml` 中授予时，才能获得 `dynamic_worlds` 能力。受信任的插件在请求时即可获得。输入日志记录打开和卸载世界的结果。回放使用这些结果，无需打开存储或将更改写入磁盘。`rescue-journal=true`（默认值）时，由于恢复功能不涵盖动态世界的存储，两个函数均返回 `unsupported`。可通过 `last_error` 查看原因；服务器也会在首次拒绝该插件的调用时记录原因。
 
 ## 方块 {#blocks}
 
