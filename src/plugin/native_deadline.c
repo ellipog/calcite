@@ -23,7 +23,7 @@ typedef struct Deadline {
     struct Deadline *outer;
     Watch *watch;
     uint32_t interrupted;
-    uint64_t began_wall, began_cpu, limit, backstop, nested, nested_faulted;
+    uint64_t began_wall, began_cpu, limit, backstop, hard_limit, nested, nested_faulted;
     const uint64_t *clock;
     const uint64_t *service_clock;
 #if defined(_WIN32)
@@ -239,7 +239,12 @@ static uint64_t faulted_ns(const uint64_t *clock) {
     return reports > stalls ? reports - stalls : 0;
 }
 
+static int hard_expired(const Deadline *d, uint64_t wall) {
+    return d->hard_limit && wall - d->began_wall >= d->hard_limit;
+}
+
 static int expired(const Deadline *d, uint64_t wall) {
+    if (hard_expired(d, wall)) return 1;
     uint64_t faulted = faulted_ns(d->service_clock);
     uint64_t wall_credit = faulted > d->nested_faulted ? faulted - d->nested_faulted : 0;
     if (wall >= d->backstop && wall - d->backstop >= wall_credit) return 1;
@@ -258,14 +263,31 @@ void calcite_deadline_clock_store(uint64_t at, uint64_t ns) {
     __atomic_store_n(clock, ns, __ATOMIC_RELAXED);
     for (Deadline *d = active; d; d = d->outer) {
         if (d->clock != clock &&
-            (!d->service_clock || (d->service_clock != clock && d->service_clock + 3 != clock)))
+            (!d->service_clock || (d->service_clock != clock &&
+                d->service_clock + 1 != clock && d->service_clock + 3 != clock)))
             continue;
         lock(d->watch);
-        // Credit just published by a routed call can invalidate an earlier interrupt.
-        if (__atomic_load_n(&d->interrupted, __ATOMIC_RELAXED) && !expired(d, cx_clock_ns()))
+        uint64_t wall = cx_clock_ns();
+        if (hard_expired(d, wall))
+            __atomic_store_n(&d->interrupted, 1, __ATOMIC_RELAXED);
+        else if (__atomic_load_n(&d->interrupted, __ATOMIC_RELAXED) && !expired(d, wall))
             __atomic_store_n(&d->interrupted, 0, __ATOMIC_RELAXED);
         unlock(d->watch);
     }
+}
+
+int calcite_deadline_routes_expired(void) {
+    uint64_t wall = 0;
+    for (Deadline *d = active; d; d = d->outer) {
+        if (!d->hard_limit) continue;
+        if (!wall) wall = cx_clock_ns();
+        if (!hard_expired(d, wall)) continue;
+        lock(d->watch);
+        __atomic_store_n(&d->interrupted, 1, __ATOMIC_RELAXED);
+        unlock(d->watch);
+        return 1;
+    }
+    return 0;
 }
 
 uint64_t calcite_deadline_watch_new(void) {
@@ -300,7 +322,7 @@ void calcite_deadline_watch_free(uint64_t watch) {
 }
 
 uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t limit,
-                              uint64_t backstop, uint64_t clock, uint64_t nested,
+                              uint64_t backstop, uint64_t hard_limit, uint64_t clock, uint64_t nested,
                               uint64_t service_clock, int wall) {
     Watch *w = (Watch *)(uintptr_t)watch;
     Deadline *d = calloc(1, sizeof(*d));
@@ -311,6 +333,7 @@ uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t limit,
     d->began_wall = began;
     d->limit = limit;
     d->backstop = backstop;
+    d->hard_limit = hard_limit;
     d->clock = (const uint64_t *)(uintptr_t)clock;
     d->nested = nested;
     d->service_clock = (const uint64_t *)(uintptr_t)service_clock;
