@@ -1,17 +1,17 @@
 ---
-title: Persistent and session data
-description: The calcite_v1 functions in the data group.
+title: Datos persistentes y de sesión
+description: Funciones de calcite_v1 del grupo de datos.
 ---
 
-# Persistent and session data
+# Datos persistentes y de sesión
 
 Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
 
-Host-owned NBT records per player, entity, chunk, world or the global instance, saved beside the world and in the rescue journal (D36).
+Registros NBT del anfitrión por jugador, entidad, chunk, mundo o instancia global; se guardan junto al mundo y en el diario de rescate (D36).
 
 ## data_read
 
-Reads a stored record. The host owns the bytes, so they move with their owner across regions and survive reloads.
+Lee un registro almacenado. El anfitrión conserva sus bytes, que siguen a su propietario entre regiones y sobreviven a las recargas.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,16 +23,16 @@ int32_t calcite_v1_data_read(uint64_t ctx, uint32_t owner, uint64_t key, uint32_
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `owner` | [`enum:DataOwner`](types.md#dataowner) | What it belongs to. |
-| `key` | `u64` | The owner's handle, or 0 for the global instance. |
-| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | Saved or session data. |
-| `name` | `str` | The record's name, such as the type that holds it. |
+| `owner` | [`enum:DataOwner`](types.md#dataowner) | El tipo de objeto al que pertenece. |
+| `key` | `u64` | El identificador del propietario, o 0 para la instancia global. |
+| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | Datos persistentes o de sesión. |
+| `name` | `str` | El nombre del registro, por ejemplo el tipo que lo contiene. |
 
-Resultado: `bytes`. The record as an NBT compound, empty if there's none yet.
+Resultado: `bytes`. El registro como compuesto NBT, vacío si aún no existe.
 
 ## data_write
 
-Writes a stored record, saved with the world's autosave and journaled in the rescue journal.
+Escribe un registro. Se guarda con el autoguardado del mundo y se registra en el diario de rescate.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -44,17 +44,17 @@ int32_t calcite_v1_data_write(uint64_t ctx, uint32_t owner, uint64_t key, uint32
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `owner` | [`enum:DataOwner`](types.md#dataowner) | What it belongs to. |
-| `key` | `u64` | The owner's handle, or 0 for the global instance. |
-| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | Saved or session data. |
-| `name` | `str` | The record's name. |
-| `nbt` | `bytes` | The record as an NBT compound. |
+| `owner` | [`enum:DataOwner`](types.md#dataowner) | El tipo de objeto al que pertenece. |
+| `key` | `u64` | El identificador del propietario, o 0 para la instancia global. |
+| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | Datos persistentes o de sesión. |
+| `name` | `str` | El nombre del registro. |
+| `nbt` | `bytes` | El registro como compuesto NBT. |
 
 Devuelve 0 si la operación se completa correctamente.
 
 ## data_remove
 
-Removes a stored record.
+Elimina un registro almacenado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -66,9 +66,9 @@ int32_t calcite_v1_data_remove(uint64_t ctx, uint32_t owner, uint64_t key, uint3
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `owner` | [`enum:DataOwner`](types.md#dataowner) | What it belongs to. |
-| `key` | `u64` | The owner's handle, or 0 for the global instance. |
-| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | Saved or session data. |
-| `name` | `str` | The record's name. |
+| `owner` | [`enum:DataOwner`](types.md#dataowner) | El tipo de objeto al que pertenece. |
+| `key` | `u64` | El identificador del propietario, o 0 para la instancia global. |
+| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | Datos persistentes o de sesión. |
+| `name` | `str` | El nombre del registro. |
 
 Devuelve 0 si la operación se completa correctamente.

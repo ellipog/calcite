@@ -1,17 +1,17 @@
 ---
-title: Events
-description: The calcite_v1 functions in the event group.
+title: Eventos
+description: Funciones de calcite_v1 del grupo de eventos.
 ---
 
-# Events
+# Eventos
 
 Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
 
-Subscribing to events, changing and cancelling the current one, and plugin-defined events.
+Suscripción a eventos, modificación y cancelación del evento actual y eventos definidos por plugins.
 
 ## event_subscribe
 
-Subscribes the plugin to an event. The host dispatches only events some plugin subscribed to, so an unused event costs nothing.
+Suscribe el plugin a un evento. El anfitrión solo distribuye eventos con algún plugin suscrito, por lo que no hay coste por eventos sin suscriptores.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,14 +23,14 @@ int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priori
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `event` | `event` | The event's ID. |
-| `priority` | [`enum:Priority`](types.md#priority) | When the handler runs. |
+| `event` | `event` | El ID del evento. |
+| `priority` | [`enum:Priority`](types.md#priority) | Cuándo se ejecuta el manejador. |
 
-Resultado: [`handle:subscription`](README.md#handles). The subscription.
+Resultado: [`handle:subscription`](README.md#handles). La suscripción.
 
 ## event_cancel
 
-Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler uncancels it. Returns `denied` in an `observe` handler, or where this event can't be cancelled, such as a `block_break` that can't be. What a handler does is committed when it returns, whether or not the event ends up cancelled.
+Cancela el evento actual o revierte su cancelación. Sigue cancelado salvo que un manejador posterior la revierta. Devuelve `denied` en un manejador `observe` o si el evento no se puede cancelar, como un `block_break` no cancelable. Los efectos de un manejador se confirman al retornar, se cancele o no el evento al final.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -42,13 +42,13 @@ int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `cancelled` | `bool` | Whether it's cancelled. |
+| `cancelled` | `bool` | Si queda cancelado. |
 
 Devuelve 0 si la operación se completa correctamente.
 
 ## event_cancelled
 
-Whether the current event is cancelled so far.
+Si el evento actual está cancelado hasta el momento.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -62,7 +62,7 @@ Devuelve 1 si se cumple la condición y 0 si no.
 
 ## event_set_field
 
-Changes one of the current event's mutable fields, which later handlers see, and for a plugin event its firer too. Returns `denied` in an `observe` handler, for a plugin event's read-only field, or for a field that can't be changed any more, such as a `block_break`'s `drops` once some have spawned. For a plugin event, returns `not_found` for a field its schema doesn't name and `bad_argument` for a value whose NBT tag differs from the field's.
+Cambia un campo mutable del evento actual. Los manejadores posteriores ven el cambio y, si es un evento de plugin, quien lo dispara también. Devuelve `denied` en un manejador `observe`, para un campo de solo lectura de un evento de plugin o para un campo que ya no se puede cambiar, como `drops` de `block_break` una vez aparecido algún objeto. Para un evento de plugin devuelve `not_found` si el esquema no contiene el campo y `bad_argument` si la etiqueta NBT no coincide con la del campo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -74,14 +74,14 @@ int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `field` | `str` | The field's name. |
-| `value` | `bytes` | The new value, as the NBT tag its type uses. Empty leaves an optional field out; a plugin event's fields can't be left out. |
+| `field` | `str` | El nombre del campo. |
+| `value` | `bytes` | El nuevo valor con la etiqueta NBT de su tipo. Un valor vacío omite un campo opcional. Los campos de eventos de plugin no se pueden omitir. |
 
 Devuelve 0 si la operación se completa correctamente.
 
 ## event_define
 
-Defines a plugin event other plugins can subscribe to. An event keeps its ID across the plugin's live reloads: a new version that defines it again may add fields, and one that drops a field or changes a field's type or whether it's mutable isn't reloaded. Returns `bad_argument` for a bad name or schema, `conflict` for a name the plugin already defined in this load and `budget_exceeded` past 256 events a plugin defined in this run.
+Define un evento al que otros plugins se pueden suscribir. El ID no cambia durante las recargas en caliente. Una nueva versión puede añadir campos al redefinirlo, pero no se recarga si elimina un campo o modifica su tipo o su mutabilidad. Devuelve `bad_argument` si el nombre o esquema no es válido, `conflict` si el plugin ya definió ese nombre en esta carga y `budget_exceeded` si el plugin supera 256 eventos definidos en esta ejecución.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -93,14 +93,14 @@ int32_t calcite_v1_event_define(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `name` | `str` | The event's name, in the plugin's namespace: 1 to 128 of `a-z`, `0-9`, `_`, `-` and `.`, as a service's. |
-| `schema` | `bytes` | An NBT compound with an entry for each field, at most 64: a compound with `type`, a string naming the field's type to subscribers, and `mutable`, a byte, 1 where subscribers may change the field with `event_set_field`. A field without `mutable` is read-only. |
+| `name` | `str` | El nombre del evento en el espacio de nombres del plugin: de 1 a 128 caracteres de `a-z`, `0-9`, `_`, `-` y `.`, igual que para un servicio. |
+| `schema` | `bytes` | Un compuesto NBT de hasta 64 entradas, una por campo. Cada entrada es un compuesto con `type`, la cadena que indica el tipo a los suscriptores, y `mutable`, un byte que vale 1 si pueden modificarlo con `event_set_field`. Sin `mutable`, el campo es de solo lectura. |
 
-Resultado: `u32`. The event's ID, at or above `plugin_event_base`.
+Resultado: `u32`. El ID del evento, igual o superior a `plugin_event_base`.
 
 ## event_fire
 
-Fires a plugin event the plugin defined, running its subscribers in this scope before it returns, in the order and with the cancelling built-in events have. Each handler runs as a service call does: capped at the firer's time left, at most 4 calls deep counting service calls and fires, and kept only if the firer's call succeeds. A handler refused for time, or whose plugin is in the chain already, is skipped. Returns `denied` for another plugin's event and in a `mob_ai` call, `on_unload` or a permission provider's call, `not_found` for an unknown one, `bad_argument` for a payload without exactly the schema's fields, by name, each once and in its shortest form, or with a raw zero byte in a string, whether or not anyone subscribes, and `wrong_phase` in `on_load`. The fields' types aren't checked.
+Dispara un evento definido por el plugin. Antes de retornar ejecuta los suscriptores en este ámbito, con el orden y la cancelación de los eventos incorporados. Cada manejador se ejecuta como una llamada a un servicio: con el tiempo restante de quien dispara el evento, hasta 4 niveles de profundidad contando llamadas a servicios y disparos, y con efectos que solo se conservan si la llamada de origen termina bien. Se omite el manejador si no hay tiempo o si su plugin ya está en la cadena. Devuelve `denied` para eventos de otro plugin o desde `mob_ai`, `on_unload` o un proveedor de permisos, y `not_found` para eventos desconocidos. Devuelve `bad_argument`, haya o no suscriptores, si la carga no contiene exactamente los campos del esquema por nombre, una sola vez y en su forma más corta, o si una cadena contiene un byte cero sin codificar. En `on_load` devuelve `wrong_phase`. No valida los tipos de los campos.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -112,14 +112,14 @@ int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* paylo
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `event` | `u32` | The ID `event_define` gave. |
-| `payload` | `bytes` | The fields, as an NBT compound with each of the schema's. |
+| `event` | `u32` | El ID que devolvió `event_define`. |
+| `payload` | `bytes` | Un compuesto NBT con cada campo del esquema. |
 
-Resultado: `bytes`. One byte, 1 where the event ended cancelled and 0 where not, then its fields as the handlers left them, as an NBT compound: the payload's own bytes where no handler set one.
+Resultado: `bytes`. Un byte, 1 si el evento terminó cancelado o 0 en caso contrario, seguido de los campos tal como los dejaron los manejadores, como compuesto NBT. Los campos que no se cambiaron conservan los bytes de la carga original.
 
 ## event_lookup
 
-Finds another plugin's event by its name, to subscribe to with `event_subscribe`. The plugin that defines it loads first where the caller depends on it, hard or soft. Returns `not_found` where that plugin isn't loaded or defines no such event.
+Busca por nombre un evento de otro plugin para suscribirse con `event_subscribe`. El plugin que lo define se carga primero si es una dependencia obligatoria u opcional del llamante. Devuelve `not_found` si ese plugin no está cargado o no define el evento.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -131,7 +131,7 @@ int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t 
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `plugin` | `str` | The defining plugin's ID. |
-| `name` | `str` | The event's name. |
+| `plugin` | `str` | El ID del plugin que define el evento. |
+| `name` | `str` | El nombre del evento. |
 
-Resultado: `u32`. The event's ID.
+Resultado: `u32`. El ID del evento.

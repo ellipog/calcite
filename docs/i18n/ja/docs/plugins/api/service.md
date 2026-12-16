@@ -1,17 +1,17 @@
 ---
-title: Services
-description: The calcite_v1 functions in the service group.
+title: サービス
+description: calcite_v1 のサービスグループの関数。
 ---
 
-# Services
+# サービス
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-Typed services one plugin exports and others call, native or WASM alike.
+あるプラグインがエクスポートし、他のプラグインが呼び出す型付きサービス。ネイティブでも WASM でも使えます。
 
 ## service_export
 
-Exports a service for other plugins. Calls to it arrive as `service` calls.
+サービスを他のプラグイン向けにエクスポートします。呼び出しは `service` 呼び出しとして届きます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,14 +23,14 @@ int32_t calcite_v1_service_export(uint64_t ctx, const uint8_t* name_ptr, size_t 
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `name` | `str` | The service's name. |
-| `version` | `str` | Its semantic version, such as `1.2.0`. |
+| `name` | `str` | サービス名。 |
+| `version` | `str` | サービスのセマンティックバージョン。例: `1.2.0`。 |
 
-結果: [`handle:service`](README.md#handles). The service.
+結果: [`handle:service`](README.md#handles). サービス。
 
 ## service_lookup
 
-Finds another plugin's service by a version requirement.
+バージョン要件を指定して、別のプラグインのサービスを探します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -42,15 +42,15 @@ int32_t calcite_v1_service_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `plugin` | `str` | The exporting plugin's ID. |
-| `name` | `str` | The service's name. |
-| `version` | `str` | A requirement, such as `^1.2`. |
+| `plugin` | `str` | サービスをエクスポートするプラグインの ID。 |
+| `name` | `str` | サービス名。 |
+| `version` | `str` | バージョン要件。例: `^1.2`。 |
 
-結果: [`handle:service`](README.md#handles). The service.
+結果: [`handle:service`](README.md#handles). サービス。
 
 ## service_call
 
-Calls a function of another plugin's service, in the caller's scope. What the service does stands only if the caller's own call succeeds.
+呼び出し元のスコープで別のプラグインのサービス関数を呼び出します。サービスの処理は呼び出し元自身の呼び出しが成功した場合にのみ確定します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -62,8 +62,8 @@ int32_t calcite_v1_service_call(uint64_t ctx, uint64_t service, uint32_t functio
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `service` | [`handle:service`](README.md#handles) | The service. |
-| `function` | `u32` | The function's index in the service. |
-| `input` | `bytes` | The arguments, as the service defines them. |
+| `service` | [`handle:service`](README.md#handles) | サービス。 |
+| `function` | `u32` | サービス内での関数のインデックス。 |
+| `input` | `bytes` | サービスが定義する引数。 |
 
-結果: `bytes`. The result, as the service defines it.
+結果: `bytes`. サービスが定義する結果。

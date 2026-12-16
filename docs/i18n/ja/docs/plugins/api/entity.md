@@ -1,17 +1,17 @@
 ---
-title: Entities
-description: The calcite_v1 functions in the entity group.
+title: エンティティ
+description: calcite_v1 のエンティティグループの関数。
 ---
 
-# Entities
+# エンティティ
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-Entities by handle, and entity snapshots in bulk.
+ハンドルで扱うエンティティと、エンティティのスナップショットの一括取得。
 
 ## entity_snapshot
 
-An entity's position, motion, health and flags. Players are served everywhere. Mobs are served in `mob_ai` calls: the acting mob as it is now, others as they were when the tick's `sense` calls began; and in `combat` calls, as the `combat` provider says. A mob's handle outside those returns `unsupported`.
+エンティティの位置、動き、体力、フラグ。プレイヤーはどこでも取得できます。`mob_ai` では行動中の Mob は現在、それ以外はティックの `sense` 開始時点の状態です。`combat` では `combat` プロバイダーの指定に従います。それ以外で Mob のハンドルを渡すと `unsupported` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,13 +23,13 @@ int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_p
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
 
-結果: [`layout:EntitySnapshot`](types.md#entitysnapshot). The snapshot.
+結果: [`layout:EntitySnapshot`](types.md#entitysnapshot). スナップショット。
 
 ## entity_spawn
 
-Spawns an entity, as `/summon` does, once the call returns. It takes its ID and UUID in the call, in the order `/summon` would, and an ender dragon's parts take the next ones; a mount or rider `/summon` adds with it, such as a spider jockey's, takes its own after the call's other spawns. Only in a command's call: elsewhere it returns `wrong_phase`. Returns `out_of_region` for another world or a position outside the calling region, `wrong_scope` in a global command's call, and `denied` for a type that can't be summoned or, on peaceful, one `/summon` refuses there. A call that faults spawns nothing.
+呼び出しの戻り後に `/summon` と同じようにエンティティを生成します。呼び出し中に `/summon` と同じ順序で ID と UUID を割り当て、エンダードラゴンの部位には直後の ID を割り当てます。`/summon` が一緒に追加する乗り物や乗り手 (スパイダージョッキーなど) は、呼び出しの他の生成より後に割り当てます。コマンド呼び出し専用で、それ以外は `wrong_phase`。他ワールドやリージョン外は `out_of_region`、グローバルコマンドは `wrong_scope`、召喚できないタイプやピースフルで `/summon` が拒むタイプは `denied`。呼び出しが異常終了すれば何も生成しません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -41,16 +41,16 @@ int32_t calcite_v1_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, con
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
-| `kind` | [`handle:registry_entry`](README.md#handles) | The entity type, vanilla or custom, one that can be summoned. |
-| `at` | [`layout:Vec3`](types.md#vec3) | Where, in this region. |
-| `nbt` | `bytes` | Extra entity NBT, or empty. |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `kind` | [`handle:registry_entry`](README.md#handles) | 召喚可能なバニラまたはカスタムのエンティティタイプ。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | このリージョン内の生成位置。 |
+| `nbt` | `bytes` | エンティティに追加する NBT。空でもかまいません。 |
 
-結果: [`handle:entity`](README.md#handles). The new entity.
+結果: [`handle:entity`](README.md#handles). 新しいエンティティ。
 
 ## entity_remove
 
-Removes an entity without killing it, dropping nothing.
+エンティティを殺さずに取り除きます。何もドロップしません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -62,13 +62,13 @@ int32_t calcite_v1_entity_remove(uint64_t ctx, uint64_t entity);
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
 
 成功時は 0 を返します。
 
 ## entity_teleport
 
-Asks to teleport an entity, handed over at the barrier when it leaves the region.
+エンティティのテレポートを要求します。リージョン外へ移動する場合はバリアで引き渡します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -80,14 +80,14 @@ int32_t calcite_v1_entity_teleport(uint64_t ctx, uint64_t entity, const uint8_t*
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
-| `to` | [`layout:Location`](types.md#location) | Where to. |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
+| `to` | [`layout:Location`](types.md#location) | 移動先。 |
 
 成功時は 0 を返します。
 
 ## entity_set_velocity
 
-Sets an entity's velocity. Served in `mob_ai`'s `act`, and a goal's `start`, `stop` and `tick`, for the acting mob, applied with its other orders before it moves. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, `denied` for another entity and `unsupported` elsewhere.
+エンティティの速度を設定します。`mob_ai` の `act` と、ゴールの `start`、`stop`、`tick` で行動中の Mob に使え、移動前にほかの指示とともに適用されます。`sense`、`can_use`、`can_continue` では `wrong_phase`、別のエンティティには `denied`、それ以外では `unsupported`。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -99,14 +99,14 @@ int32_t calcite_v1_entity_set_velocity(uint64_t ctx, uint64_t entity, const uint
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
-| `velocity` | [`layout:Vec3`](types.md#vec3) | Blocks per tick, each component finite and at most 10 either way. |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
+| `velocity` | [`layout:Vec3`](types.md#vec3) | 単位はブロック毎ティック。各成分は有限で -10～10。 |
 
 成功時は 0 を返します。
 
 ## entity_damage
 
-Damages an entity, running vanilla's damage rules and any combat provider. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns, as `/damage` deals it. No player is credited with the damage, so an attacker that is a player, or a tame animal or horse with an owner, returns `bad_argument`. A mob a player hurt in the last 100 ticks still counts as that player's kill, as with `/damage` in vanilla. Returns `wrong_phase` in `sense` and in `goal`, `denied` for another entity and `unsupported` elsewhere.
+バニラのダメージ規則と戦闘プロバイダーに従ってエンティティにダメージを与えます。`mob_ai` の `act` では行動中の Mob のみ対象となり、戻るときに `/damage` と同様に適用されます。プレイヤーにダメージを帰属させないので、攻撃者がプレイヤーや飼い主のいる飼いならした動物・馬なら `bad_argument` です。ただし直前の 100 ティック以内にプレイヤーに傷つけられた Mob の死亡は、バニラの `/damage` と同じくそのプレイヤーの討伐になります。`sense` と `goal` では `wrong_phase`、別のエンティティは `denied`、それ以外では `unsupported`。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -118,16 +118,16 @@ int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, ui
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
-| `amount` | `f32` | The damage, before armor: finite and at least 0. |
-| `source` | [`handle:registry_entry`](README.md#handles) | The damage type. |
-| `attacker` | [`handle:entity`](README.md#handles) | The attacking mob, in this region, or null: not a player, nor a tame animal or horse with an owner. ヌルハンドルを指定できます。 |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
+| `amount` | `f32` | 防具適用前のダメージ。有限で 0 以上。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | ダメージの種類。 |
+| `attacker` | [`handle:entity`](README.md#handles) | このリージョン内の攻撃側 Mob、または null。プレイヤー、飼い主のいる飼いならした動物や馬は不可。 ヌルハンドルを指定できます。 |
 
 成功時は 0 を返します。
 
 ## entity_heal
 
-Heals a living entity, capped at its maximum health. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns. Returns `wrong_phase` in `sense` and in `goal`, `denied` for another entity and `unsupported` elsewhere.
+生きているエンティティを最大体力まで回復します。`mob_ai` の `act` では行動中の Mob に使用でき、戻るときに適用します。`sense` と `goal` では `wrong_phase`、別のエンティティには `denied`、それ以外では `unsupported`。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -139,14 +139,14 @@ int32_t calcite_v1_entity_heal(uint64_t ctx, uint64_t entity, float amount);
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
-| `amount` | `f32` | Health points, finite and at least 0. |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
+| `amount` | `f32` | 体力ポイント。有限で 0 以上。 |
 
 成功時は 0 を返します。
 
 ## entity_add_effect
 
-Gives a living entity a mob effect. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns, as `/effect give` gives it. Returns `wrong_phase` in `sense` and in `goal`, `denied` for another entity and `unsupported` elsewhere.
+生きているエンティティにステータス効果を付与します。`mob_ai` の `act` では行動中の Mob に対して使え、戻るときに `/effect give` と同じように適用されます。`sense` と `goal` では `wrong_phase`、別のエンティティには `denied`、それ以外では `unsupported` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -158,17 +158,17 @@ int32_t calcite_v1_entity_add_effect(uint64_t ctx, uint64_t entity, uint64_t eff
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
-| `effect` | [`handle:registry_entry`](README.md#handles) | The mob effect. |
-| `duration` | `i32` | Ticks, at least 1, or -1 for infinite. |
-| `amplifier` | `i32` | The level minus one, from 0 to 255. |
-| `flags` | `u32` | Bits: 1 ambient, 2 show particles, 4 show icon. No other bits. |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | ステータス効果。 |
+| `duration` | `i32` | 持続ティック数。1 以上、無期限は -1。 |
+| `amplifier` | `i32` | レベルから 1 を引いた値。0～255。 |
+| `flags` | `u32` | 使用できるビット: 1 環境効果、2 パーティクル表示、4 アイコン表示。他のビットは不可。 |
 
 成功時は 0 を返します。
 
 ## entity_nbt_read
 
-An entity's full NBT, as `/data get entity` shows it.
+エンティティの完全な NBT。`/data get entity` の表示と同じです。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -180,13 +180,13 @@ int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_p
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
 
-結果: `bytes`. The NBT compound.
+結果: `bytes`. NBT コンパウンド。
 
 ## entity_nbt_merge
 
-Merges NBT into an entity, as `/data merge entity` does.
+`/data merge entity` と同様に NBT をエンティティにマージします。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -198,14 +198,14 @@ int32_t calcite_v1_entity_nbt_merge(uint64_t ctx, uint64_t entity, const uint8_t
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
-| `nbt` | `bytes` | The NBT compound to merge. |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
+| `nbt` | `bytes` | マージする NBT コンパウンド。 |
 
 成功時は 0 を返します。
 
 ## entities_in_box
 
-Snapshots of every entity whose position is in a box, in one call. Served in `mob_ai` calls: players first, then mobs in tick order, as they were before any entity moved this tick, when the `sense` calls began; and in `combat` calls, as the `combat` provider says. Elsewhere it returns `unsupported`.
+ボックス内に位置する全エンティティのスナップショットを一度に返します。`mob_ai` 呼び出しでは、プレイヤーの後にティック順で Mob を並べます。`sense` の開始時に、何も移動していない状態です。`combat` 呼び出しでは `combat` プロバイダーの指定に従います。それ以外では `unsupported`。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -217,14 +217,14 @@ int32_t calcite_v1_entities_in_box(uint64_t ctx, uint64_t world, const uint8_t* 
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
-| `box` | [`layout:BlockBox`](types.md#blockbox) | The box, in this region. |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | このリージョン内のボックス。 |
 
-結果: [`layouts:EntitySnapshot`](types.md#entitysnapshot). One snapshot per entity, in a fixed order.
+結果: [`layouts:EntitySnapshot`](types.md#entitysnapshot). エンティティごとに一つのスナップショット。順序は固定です。
 
 ## mob_navigate
 
-Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to walk to a point, as a goal's `moveTo` does: its navigation finds the path and moves it. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
+`mob_ai` の `act`、またはゴールの `start`、`stop`、`tick` で、行動中の Mob にゴールの `moveTo` と同様に点まで歩くよう指示します。ナビゲーションが経路を見つけて移動させます。`sense`、`can_use`、`can_continue` では `wrong_phase`、それ以外や別の Mob には `denied`。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -236,15 +236,15 @@ int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
-| `to` | [`layout:Vec3`](types.md#vec3) | Where to: finite, within 30,000,000 blocks across, and with y between -4,096 and 4,096. |
-| `speed` | `f64` | Its speed modifier, finite and between 0 and 10 inclusive. 1 is its normal walking speed. |
+| `entity` | [`handle:entity`](README.md#handles) | 行動中の Mob。 |
+| `to` | [`layout:Vec3`](types.md#vec3) | 移動先は有限の座標で、水平は絶対値 30,000,000 ブロック以内、Y は -4,096～4,096。 |
+| `speed` | `f64` | 速度倍率。有限で 0 以上 10 以下。1 は通常の歩行速度。 |
 
 成功時は 0 を返します。
 
 ## mob_stop
 
-Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to drop its path. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
+`mob_ai` の `act`、またはゴールの `start`、`stop`、`tick` で、行動中の Mob に経路を破棄させます。`sense`、`can_use`、`can_continue` では `wrong_phase`、それ以外や別の Mob には `denied`。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -256,13 +256,13 @@ int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
+| `entity` | [`handle:entity`](README.md#handles) | 行動中の Mob。 |
 
 成功時は 0 を返します。
 
 ## mob_look_at
 
-Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to turn its head toward a point at its usual speed. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
+`mob_ai` の `act`、またはゴールの `start`、`stop`、`tick` で、行動中の Mob に通常の速さで指定の点へ頭を向けさせます。`sense`、`can_use`、`can_continue` では `wrong_phase`、それ以外や別の Mob には `denied`。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -274,14 +274,14 @@ int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
-| `at` | [`layout:Vec3`](types.md#vec3) | The point: finite, within 30,000,000 blocks across and 20,000,000 up or down. |
+| `entity` | [`handle:entity`](README.md#handles) | 行動中の Mob。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 点の座標は有限で、水平は絶対値 30,000,000 ブロック以内、上下は 20,000,000 ブロック以内。 |
 
 成功時は 0 を返します。
 
 ## mob_set_target
 
-Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to take up a target, as a target goal does, or to drop the one it has. A target it can't attack leaves it with none: a dead entity, a player in creative or spectator mode, a ghast, one an iron golem won't attack, or a tame mob's owner. A mob with an owner takes up only what a tame wolf would for its owner: not its owner, a creeper, a ghast, a tame wolf with the same owner, any other tame animal or tamed horse, or a player its owner can't harm, and no player while its owner is offline. A target it may not take still returns `ok`, and leaves it with no target. A creeper ordered to take a goat keeps the target it had, as in vanilla. Returns `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
+`mob_ai` の `act` またはゴールの `start`、`stop`、`tick` で、行動中の Mob にターゲットゴール同様に攻撃対象を選ぶか、現在の対象を外すよう指示します。死んだ個体、クリエイティブやスペクテイターのプレイヤー、ガスト、アイアンゴーレムが攻撃しない相手、飼い主など、攻撃できない相手ならターゲットなしになります。飼い主がいる Mob は、飼いならしたオオカミが飼い主のために選ぶ相手だけを選びます。飼い主、クリーパー、ガスト、同じ飼い主のオオカミ、その他の飼いならした動物や馬、飼い主が攻撃できないプレイヤーは不可で、飼い主がオフラインならプレイヤーは選びません。不適格な対象でも `ok` を返し、ターゲットなしになります。クリーパーにヤギを指定すると、バニラ同様に元のターゲットを保持します。`sense`、`can_use`、`can_continue` では `wrong_phase`、それ以外や別の Mob には `denied`。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -293,14 +293,14 @@ int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
-| `target` | [`handle:entity`](README.md#handles) | A mob or player in this region other than the acting mob, or null for none. ヌルハンドルを指定できます。 |
+| `entity` | [`handle:entity`](README.md#handles) | 行動中の Mob。 |
+| `target` | [`handle:entity`](README.md#handles) | このリージョン内の行動中の Mob 以外の Mob またはプレイヤー。ターゲットなしは null。 ヌルハンドルを指定できます。 |
 
 成功時は 0 を返します。
 
 ## mob_attack
 
-Orders the acting mob in `mob_ai`'s `act`, or a goal's `start`, `stop` or `tick`, to hit an entity, as a melee goal does: when it thinks, if the entity is within its reach and in its sight, it swings and deals its attack. An entity `mob_set_target` would leave it without, such as a dead one or a player in creative mode, isn't hit, nor is one out of reach or sight, and the call still returns `ok`. Nothing paces the hits, so the plugin sets the cooldown. A mob with an owner hits only what `mob_set_target` would let it take up, and a tame wolf whose type a plugin claims gives its owner nothing for what it deals. A mob with an attack damage but no melee attack in vanilla, such as a guardian, an evoker, an illusioner, a witch, a wither, a parrot or a rabbit, strikes for that damage, and a slime or magma cube for its size; a creeper swings and deals nothing. Returns `unsupported` for a mob whose type has no attack damage, such as a cow or a horse, and for a tiny slime, which hurts nothing, `wrong_phase` in `sense`, `can_use` and `can_continue`, and `denied` elsewhere or for another mob.
+`mob_ai` の `act` またはゴールの `start`、`stop`、`tick` で、行動中の Mob に近接ゴールと同様にエンティティを攻撃させます。思考時に相手が射程内で見えていれば、腕を振ってダメージを与えます。`mob_set_target` が対象にできない死んだエンティティやクリエイティブのプレイヤー、射程外や見えない相手には当たらず、`ok` を返します。攻撃間隔は自動調整されないため、プラグインでクールダウンを設定します。飼い主がいる Mob は `mob_set_target` が選べる相手のみを攻撃します。プラグインがクレームしたタイプの飼いならしたオオカミによるダメージは、飼い主の手柄にはなりません。攻撃力はあるがバニラで近接攻撃しないガーディアン、エヴォーカー、イリュージョナー、ウィッチ、ウィザー、オウム、ウサギなどは攻撃力分、スライムやマグマキューブは大きさに応じたダメージを与え、クリーパーは腕を振ってもダメージなしです。牛や馬など攻撃力のないタイプと、ダメージを与えない最小スライムは `unsupported`、`sense`、`can_use`、`can_continue` では `wrong_phase`、それ以外や別の Mob への指示は `denied` です。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -312,14 +312,14 @@ int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The acting mob. |
-| `target` | [`handle:entity`](README.md#handles) | A mob or player in this region other than the acting mob. |
+| `entity` | [`handle:entity`](README.md#handles) | 行動中の Mob。 |
+| `target` | [`handle:entity`](README.md#handles) | このリージョン内の、行動中の Mob 以外の Mob またはプレイヤー。 |
 
 成功時は 0 を返します。
 
 ## entity_remove_effect
 
-Takes a mob effect off a living entity. Served in `mob_ai`'s `act` for the acting mob, applied as the call returns. Returns `wrong_phase` in `sense` and in `goal`, `denied` for another entity and `unsupported` elsewhere.
+生きているエンティティからステータス効果を取り除きます。`mob_ai` の `act` では行動中の Mob に使え、戻るときに適用されます。`sense` と `goal` では `wrong_phase`、別のエンティティには `denied`、それ以外では `unsupported`。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -331,7 +331,7 @@ int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t 
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
-| `effect` | [`handle:registry_entry`](README.md#handles) | The mob effect. |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | ステータス効果。 |
 
 成功時は 0 を返します。

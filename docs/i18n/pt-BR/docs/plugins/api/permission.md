@@ -1,17 +1,17 @@
 ---
-title: Permissions
-description: The calcite_v1 functions in the permission group.
+title: Permissões
+description: Funções de calcite_v1 do grupo de permissões.
 ---
 
-# Permissions
+# Permissões
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Permission nodes with defaults by op level, and checking them.
+Nós de permissão com valores padrão por nível de operador e verificação de permissões.
 
 ## permission_register
 
-Registers a permission node with its default.
+Registra um nó de permissão com sua concessão padrão.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,14 +23,14 @@ int32_t calcite_v1_permission_register(uint64_t ctx, const uint8_t* node_ptr, si
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `node` | `str` | The node, such as `homes.use`. |
-| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Who has it by default. |
+| `node` | `str` | O nó de permissão, como `homes.use`. |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Quem tem a permissão por padrão. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## permission_check
 
-Whether a player has a permission node, asking the permission provider if one is claimed.
+Verifica se um jogador tem um nó de permissão. Se houver um provedor de permissões registrado, consulta esse provedor.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -42,7 +42,7 @@ int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | The player. |
-| `node` | `str` | The node. |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `node` | `str` | O nó de permissão. |
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.

@@ -1,177 +1,177 @@
 ---
-title: calcite_v1 reference
-description: The calcite_v1 plugin ABI, generated from its one definition, plugins/api/v1/calcite_v1.toml.
+title: calcite_v1 リファレンス
+description: 唯一の定義 plugins/api/v1/calcite_v1.toml から生成した calcite_v1 プラグイン ABI。
 ---
 
-# calcite_v1 reference
+# calcite_v1 リファレンス
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-Version 1.0, from [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). The design is in [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+バージョン 1.0。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
 
-The stable, flat ABI between Calcite and its plugins. Native plugins reach it through the host table handed to `calcite_v1_bind`; WASM plugins import the same functions from the module `calcite_v1`. Arguments are plain C and WASM values only: integers, floats, 64-bit handles, a context token, and pointer and length pairs into the plugin's own memory.
+Calcite とプラグインの間の安定したフラットな ABI です。ネイティブプラグインは `calcite_v1_bind` に渡されたホストテーブルを使い、WASM プラグインは `calcite_v1` モジュールから同じ関数をインポートします。引数は単純な C と WASM の値に限られます。整数、浮動小数点数、64 ビットハンドル、コンテキストトークン、プラグイン自身のメモリを指すポインターと長さの組です。
 
-## Calling convention {#calling-convention}
+## 呼び出し規約 {#calling-convention}
 
-- Every function takes the context token first and returns an `i32`. A negative value is a [status](#statuses). Zero or more is success: 0, a count, a bool, or the length of a result in bytes, as the function says.
-- A `bool` is a `u32` 0 or 1, an enum is a `u32`, and handles and context tokens are `u64`.
-- A `str`, `bytes` or layout argument is a pointer and a length into the plugin's own memory. A `str` is UTF-8. A layout is its record's little-endian bytes, and `layouts:` is several records one after another.
-- A scalar result is written to an out pointer passed last. A `str`, `bytes` or layout result is written to a buffer passed last as a pointer and a capacity: the function returns the result's whole length, and if that's more than the capacity it writes nothing and the host keeps the bytes for this invocation (dropping them when it ends), so the caller grows the buffer and reads them with `take_result` without running the call again. The SDK does this itself.
-- Native plugins call through the `CalciteHostV1` table handed to `calcite_v1_bind`, whose slots are in function ID order and take the table's `host` pointer first. WASM plugins import each function from the module `calcite_v1` under its name. The SDK's `calcite.abi` module calls `calcite_v1_<name>` either way: its native shim defines them over the table, and on `wasm32` they're the imports.
-- The host calls a plugin only through its [exports](#exports), and the plugin pulls each call's input with `invocation_input`, so the host never writes into plugin memory uninvited.
-- Every call is checked the same way for native and WASM plugins: the token matches the exact token the host minted for a live invocation, its scope is one the function accepts, the load phase if the function needs it, the function's feature, and the capability it needs.
+- すべての関数はコンテキストトークンを第 1 引数として受け取り、`i32` を返します。負の値は[ステータス](#statuses)です。0 以上は成功で、関数の仕様に従って 0、件数、真偽値、または結果のバイト数を返します。
+- `bool` は 0 または 1 の `u32`、列挙型は `u32`、ハンドルとコンテキストトークンは `u64` です。
+- `str`、`bytes`、レイアウトの引数は、プラグイン自身のメモリを指すポインターと長さです。`str` は UTF-8 です。レイアウトはレコードのリトルエンディアンのバイト列で、`layouts:` は複数のレコードを連結したものです。
+- スカラー結果は最後に渡された出力ポインターに書き込みます。`str`、`bytes`、レイアウトの結果は、最後にポインターと容量で渡されたバッファに書き込みます。関数は結果の全長を返します。容量を超えると書き込まず、ホストがその呼び出しの間だけバイト列を保持します。呼び出し側はバッファを拡張し、元の処理を再実行せず `take_result` で読み取れます。SDK はこれを自動で行います。
+- ネイティブプラグインは `calcite_v1_bind` に渡された `CalciteHostV1` テーブルを介して呼び出します。スロットは関数 ID 順に並び、第 1 引数はテーブルの `host` ポインターです。WASM プラグインは `calcite_v1` モジュールの各関数を名前でインポートします。SDK の `calcite.abi` モジュールはどちらも `calcite_v1_<name>` を呼びます。ネイティブシムはテーブル経由で定義し、`wasm32` ではインポートになります。
+- ホストはプラグインの[エクスポート](#exports)だけを呼びます。プラグインは各呼び出しの入力を `invocation_input` で取得するため、ホストが勝手にプラグインのメモリに書き込むことはありません。
+- ネイティブと WASM の呼び出しには同じチェックを行います。トークンが実行中の呼び出し用に発行されたものと完全に一致し、スコープが関数に適合し、必要ならロードフェーズであり、関数の機能と必要な権限が備わっていることを確認します。
 
-## Versioning {#versioning}
+## バージョン管理 {#versioning}
 
-- A plugin built against major version N loads on any host of major version N (D35). The host reads `calcite_v1_plugin_abi` first and refuses another major version with a clear message.
-- A minor version only appends: functions, events, providers, enum values, statuses, features and capabilities, each marked with the version that added it. Function IDs are dense and never reused.
-- A plugin checks `has_feature` before relying on any feature but `core`. A function from a newer minor version returns `unsupported` on an older host: the native shim checks the table's `fn_count`, `struct_size` and non-NULL slot pointers, and the host links an unknown WASM import to a stub that returns it.
-- Functions marked protocol-pinned read or write raw packets. A plugin using them declares its `protocol` range in `plugin.toml`, and when the server's protocol is outside it the host refuses to load it and `/upgrade` refuses to go on by default. Everything else is version-resilient: IDs are resolved by name at load, never baked into the plugin.
+- メジャーバージョン N 向けにビルドしたプラグインは、同じメジャーバージョン N の全ホストでロードできます（D35）。ホストは先に `calcite_v1_plugin_abi` を読み、別のメジャーバージョンは明確なメッセージを出して拒否します。
+- マイナーバージョンは関数、イベント、プロバイダー、列挙値、ステータス、機能、権限を追加するだけです。各項目には追加されたバージョンを記します。関数 ID に欠番はなく、再利用もしません。
+- プラグインは `core` 以外の機能に依存する前に `has_feature` を確認します。新しいマイナーバージョンの関数は古いホストで `unsupported` を返します。ネイティブシムはテーブルの `fn_count`、`struct_size`、スロットポインターが NULL でないことを確認し、ホストは未知の WASM インポートを、その値を返すスタブにリンクします。
+- プロトコルバージョンに依存すると明記された関数は生パケットを読み書きします。使用するプラグインは `plugin.toml` に `protocol` 範囲を宣言します。サーバーのプロトコルがその範囲外ならホストはロードを拒み、デフォルトでは `/upgrade` も続行しません。それ以外はバージョンに依存しません。ID は読み込み時に名前で解決し、プラグインに埋め込みません。
 
-## Pages {#pages}
+## ページ {#pages}
 
-| Page | Covers |
+| ページ | 内容 |
 | --- | --- |
-| [Core](core.md) | The ABI version, features, capabilities, errors, logging, and the input and output of the current invocation. |
-| [Server, time and randomness](server.md) | Game time, the tick's wall clock, the player directory, broadcasts and the plugin's own deterministic random streams (D44). |
+| [コア](core.md) | ABI バージョン、機能、ケイパビリティ、エラー、ログ、現在の呼び出しの入出力。 |
+| [サーバー、時刻、乱数](server.md) | ゲーム内時間、ティックの実時刻、プレイヤーディレクトリ、ブロードキャスト、プラグイン固有の決定的乱数ストリーム (D44)。 |
 | [名前空間付き ID](id.md) | ロード時に名前空間付き ID を実行時ハンドルに解決します。プラグインのバイナリにバニラの数値 ID を埋め込まないため、Minecraft を更新しても再コンパイルは不要です。 |
 | [テキスト](text.md) | テキストコンポーネントは、プロトコルと同じ NBT 形式で ABI を通じて受け渡しされます。 |
-| [Players](player.md) | Players by handle: names, locations, messages, teleports, game modes and connections. |
-| [Entities](entity.md) | Entities by handle, and entity snapshots in bulk. |
-| [Worlds](world.md) | Worlds, heightmaps, sounds and particles, and worlds made at run time. |
-| [Blocks and chunks](block.md) | Block states one at a time and in bulk boxes and chunk sections, and block entity NBT. |
-| [Inventories and items](inventory.md) | Inventories by handle, virtual containers, and item stacks as NBT. |
-| [Events](event.md) | Subscribing to events, changing and cancelling the current one, and plugin-defined events. |
-| [Commands](command.md) | Brigadier command trees registered at load, replies to senders, and console commands. |
-| [Permissions](permission.md) | Permission nodes with defaults by op level, and checking them. |
-| [Persistent and session data](data.md) | Host-owned NBT records per player, entity, chunk, world or the global instance, saved beside the world and in the rescue journal (D36). |
+| [プレイヤー](player.md) | ハンドルで扱うプレイヤー。名前、位置、メッセージ、テレポート、ゲームモード、接続。 |
+| [エンティティ](entity.md) | ハンドルで扱うエンティティと、エンティティのスナップショットの一括取得。 |
+| [ワールド](world.md) | ワールド、高さマップ、サウンドとパーティクル、稼働中に作成するワールド。 |
+| [ブロックとチャンク](block.md) | 単体、ボックス一括、チャンクセクション単位で扱うブロック状態と、ブロックエンティティの NBT。 |
+| [インベントリとアイテム](inventory.md) | ハンドルで扱うインベントリ、仮想コンテナー、NBT 形式のアイテムスタック。 |
+| [イベント](event.md) | イベントの購読、現在のイベントの変更とキャンセル、およびプラグイン定義のイベント。 |
+| [コマンド](command.md) | ロード時の Brigadier コマンドツリー登録、送信者への返信、コンソールコマンドの実行。 |
+| [権限](permission.md) | オペレーターレベルに応じた既定値を持つ権限ノードと、その確認。 |
+| [永続データとセッションデータ](data.md) | プレイヤー、エンティティ、チャンク、ワールド、グローバルインスタンスごとにホストが管理する NBT レコード。ワールドに付随して保存し、復旧ジャーナルにも記録します (D36)。 |
 | [設定](config.md) | プラグインの設定ファイル `config.toml`。 |
-| [Tasks](task.md) | Delayed and repeating tasks that follow their owner across regions. |
-| [Messages](message.md) | Messages between a plugin's instances and to other plugins, delivered at the barrier in a fixed order (D16, D50). |
-| [Services](service.md) | Typed services one plugin exports and others call, native or WASM alike. |
-| [Custom registries](registry.md) | Append-only custom registry entries registered at load, before the world loads. |
-| [Providers](provider.md) | Claiming game systems to wrap or replace, and calling the next provider or vanilla's. |
-| [Worldgen](worldgen.md) | A chunk stage's sections, heightmaps, entities and block entities, in a worldgen context. |
-| [Virtual objects](virtual.md) | Packet-only objects shown to chosen players. |
-| [Async I/O](async.md) | Off-tick I/O whose completions enter the tick as recorded inputs, so `--replay` reproduces them without the outside world (D21). |
-| [Protocol and connections](net.md) | Raw packets, the handshake, custom payload channels, configuration tasks, registry remapping and login decisions. Raw packet functions are protocol-pinned. |
-| [Management RPC](rpc.md) | Methods a plugin adds to the management server's JSON-RPC API, which its clients call. |
-| [Events](events.md) | Every event, its scopes and its fields. |
-| [Providers](providers.md) | Every replaceable game system and its ops. |
-| [Types](types.md) | Enums and the layouts of bulk records. |
+| [タスク](task.md) | 所有者に追従してリージョン間を移動する遅延タスクと繰り返しタスク。 |
+| [メッセージ](message.md) | 同じプラグインのインスタンス間や別のプラグインに送るメッセージ。バリアで決まった順序で配信します (D16、D50)。 |
+| [サービス](service.md) | あるプラグインがエクスポートし、他のプラグインが呼び出す型付きサービス。ネイティブでも WASM でも使えます。 |
+| [カスタムレジストリ](registry.md) | プラグインのロード時、ワールドのロード前に登録する追記専用のカスタムレジストリエントリー。 |
+| [プロバイダー](provider.md) | ゲームシステムをラップまたは置き換えるクレームと、次のプロバイダーやバニラ実装の呼び出し。 |
+| [ワールド生成](worldgen.md) | ワールド生成コンテキストにおけるチャンク段階のセクション、高さマップ、エンティティ、ブロックエンティティ。 |
+| [仮想オブジェクト](virtual.md) | 指定したプレイヤーにパケットだけで表示するオブジェクト。 |
+| [非同期 I/O](async.md) | ティック処理の外で行う I/O。完了は記録された入力としてティックに渡るため、`--replay` は外部環境なしで再現できます (D21)。 |
+| [プロトコルと接続](net.md) | 生パケット、ハンドシェイク、カスタムペイロードチャンネル、構成タスク、レジストリの再マッピング、ログイン判定。生パケットの関数はプロトコルバージョンに固定されます。 |
+| [管理 RPC](rpc.md) | プラグインが管理サーバーの JSON-RPC API に追加し、管理クライアントが呼び出すメソッド。 |
+| [イベント](events.md) | 全イベントとそのスコープ、フィールド。 |
+| [プロバイダー](providers.md) | 置き換え可能な全ゲームシステムとその操作。 |
+| [型](types.md) | 列挙型と一括レコードのレイアウト。 |
 
-## Statuses {#statuses}
+## ステータス {#statuses}
 
-| Status | Code | Means |
+| ステータス | コード | 意味 |
 | --- | --- | --- |
-| `ok` | 0 | The call succeeded. |
-| `bad_argument` | -1 | An argument is out of range, an enum value isn't defined, or a pointer and length don't fit in the plugin's memory. |
-| `bad_handle` | -2 | A handle is null where one is required, or of the wrong kind. |
-| `stale_handle` | -3 | A handle's generation no longer matches its slot: the player left, the entity was removed, or the task ended. |
-| `unsupported` | -4 | This host doesn't provide the function or its feature, or a newer minor version added it. Check `has_feature` first. |
-| `wrong_scope` | -5 | The function can't be called from the scope of this context token, such as a region function from a worldgen worker. |
-| `wrong_phase` | -6 | The function isn't valid at this point: it's only valid while the plugin loads, before the world does, and the load has finished; or it changes something and the call only reads, as `mob_ai`'s `sense` does; or it hands a provider's call on outside that call, or a second time in one. |
-| `missing_capability` | -7 | The plugin wasn't granted the capability the function needs. |
-| `stale_context` | -8 | The context token doesn't match a live invocation, or belongs to one that has ended, so its views are gone. |
-| `not_found` | -9 | The named thing doesn't exist: an ID, a world, a player, a service or a stored record. |
-| `denied` | -10 | The host refused the request, such as a teleport another plugin cancelled or a permission the player lacks. |
-| `out_of_region` | -11 | A position or entity is outside the chunks the calling region owns. Send a message to reach it instead. |
-| `conflict` | -12 | The name, ID or exclusive provider target is already taken by another plugin. |
-| `bad_utf8` | -13 | A string argument isn't valid UTF-8. |
-| `bad_layout` | -14 | A bulk buffer's length doesn't match its layout, or NBT bytes don't decode. |
-| `budget_exceeded` | -15 | The plugin ran past its tick or worldgen budget, and the host stopped the invocation. |
-| `protocol_mismatch` | -16 | A protocol-pinned call doesn't match the protocol version this server speaks, or the plugin's declared `protocol` range. |
-| `io_error` | -17 | An async operation failed outside the plugin: the network, the disk or the database. |
-| `pending` | -18 | An async operation hasn't completed yet. |
-| `internal` | -19 | The host failed in a way the plugin can't fix. The host logs the details. |
-| `service_failed` | -20 | The service a `service_call` reached, or the provider `provider_call_next` reached, panicked, trapped, ran past its own budget or answered over 1 MiB. Nothing it did stands. |
+| `ok` | 0 | 呼び出しは成功しました。 |
+| `bad_argument` | -1 | 引数が範囲外、列挙値が未定義、またはポインターと長さがプラグインのメモリ範囲外です。 |
+| `bad_handle` | -2 | ハンドルが必要な箇所で null か、種別が違います。 |
+| `stale_handle` | -3 | プレイヤーの退出、エンティティの削除、タスクの終了などで、ハンドルの世代がスロットと一致しなくなりました。 |
+| `unsupported` | -4 | このホストは関数やその機能を提供していないか、関数は新しいマイナーバージョンで追加されました。先に `has_feature` を確認してください。 |
+| `wrong_scope` | -5 | 現在のコンテキストトークンのスコープからは関数を呼べません。たとえばワールド生成ワーカーからリージョンの関数を呼んだ場合です。 |
+| `wrong_phase` | -6 | この時点では関数を使えません。ワールドに先立つプラグインのロード中のみ有効なのにロードが終わった、`mob_ai` の `sense` のように読み取り専用の呼び出しで変更しようとした、またはプロバイダー呼び出しの外や同じ呼び出しの 2 回目に処理を渡そうとした場合です。 |
+| `missing_capability` | -7 | 関数が必要とする権限がプラグインに付与されていません。 |
+| `stale_context` | -8 | コンテキストトークンが実行中の呼び出しと一致しないか、呼び出しが終了してビューが失効しています。 |
+| `not_found` | -9 | 名前で指定したものが存在しません。ID、ワールド、プレイヤー、サービス、保存レコードなどです。 |
+| `denied` | -10 | 別のプラグインにテレポートをキャンセルされた、プレイヤーに権限がないなどの理由で、ホストが要求を拒否しました。 |
+| `out_of_region` | -11 | 座標やエンティティが呼び出し元リージョンのチャンク外にあります。代わりにメッセージを送ってください。 |
+| `conflict` | -12 | 名前、ID、または排他的プロバイダーの対象を別のプラグインが使用しています。 |
+| `bad_utf8` | -13 | 文字列引数が有効な UTF-8 ではありません。 |
+| `bad_layout` | -14 | 一括バッファの長さがレイアウトに合わないか、NBT のバイト列をデコードできません。 |
+| `budget_exceeded` | -15 | プラグインがティックやワールド生成の予算を超過したため、ホストが呼び出しを止めました。 |
+| `protocol_mismatch` | -16 | プロトコルバージョンに依存する呼び出しが、サーバーのプロトコルバージョンやプラグインの `protocol` 範囲と一致しません。 |
+| `io_error` | -17 | 非同期操作がプラグインの外部で失敗しました。原因はネットワーク、ディスク、データベースのいずれかです。 |
+| `pending` | -18 | 非同期操作はまだ完了していません。 |
+| `internal` | -19 | プラグインでは修正できない障害がホストで起きました。詳細はホストのログに記録されます。 |
+| `service_failed` | -20 | `service_call` の呼び出し先サービスか `provider_call_next` の呼び出し先プロバイダーがパニック、トラップ、予算超過を起こしたか、1 MiB を超える応答を返しました。その処理は何も反映されません。 |
 
-## Scopes {#scopes}
+## スコープ {#scopes}
 
-| Scope | Token value | SDK type | Covers |
+| スコープ | トークン値 | SDK 型 | 内容 |
 | --- | --- | --- | --- |
-| `region` | 1 | `RegionCtx` | A region's tick: events, player commands, tasks on players, entities and chunks, and messages to a position. Views of anything in the region are valid until the handler returns (D16, D50). |
-| `global` | 2 | `GlobalCtx` | The global phase on one thread: loading and unloading, `@every` timers, messages to the global instance, and console commands. It reaches regions only through messages. |
-| `worldgen` | 3 | `WorldgenCtx` | A chunk worker thread: a generation stage or a chunk storage call. Stateless, and seeded per world seed, plugin, chunk and stage, so calls may run in any order and in parallel. |
-| `net` | 4 | `NetCtx` | A connection's network handling: status pings, login, configuration, raw packets and custom payloads, before or outside the region tick. |
+| `region` | 1 | `RegionCtx` | リージョンのティックです。イベント、プレイヤーコマンド、プレイヤー・エンティティ・チャンクのタスク、座標宛てのメッセージを処理します。リージョン内のビューはハンドラーが戻るまで有効です（D16、D50）。 |
+| `global` | 2 | `GlobalCtx` | 単一スレッドで動くグローバルフェーズです。ロードとアンロード、`@every` タイマー、グローバルインスタンスへのメッセージ、コンソールコマンドを処理します。リージョンとはメッセージを通じてのみ通信します。 |
+| `worldgen` | 3 | `WorldgenCtx` | チャンクのワーカースレッドで生成ステージやチャンクストレージの呼び出しを処理します。状態を持たず、ワールドシード、プラグイン、チャンク、ステージからシードを決めるため、順不同かつ並列に実行できます。 |
+| `net` | 4 | `NetCtx` | 接続のネットワーク処理です。リージョンのティック前または外で、ステータスの ping、ログイン、設定、生パケット、カスタムペイロードを処理します。 |
 
-## Context tokens {#context-tokens}
+## コンテキストトークン {#context-tokens}
 
-The context token is a `u64` minted by the host for each invocation: the invocation slot in bits 0 to 31, its serial in bits 32 to 55, the scope (1 region, 2 global, 3 worldgen, 4 net) in bits 56 to 59, and flags in bits 60 to 63, where bit 60 marks the load phase. Every function takes it first. A token that doesn't match the exact token the host minted for a live invocation gives `stale_context`.
+コンテキストトークンはホストが呼び出しごとに発行する `u64` です。ビット 0～31 は呼び出しスロット、32～55 は通し番号、56～59 はスコープ（1 リージョン、2 グローバル、3 ワールド生成、4 ネットワーク）、60～63 はフラグで、ビット 60 はロードフェーズを示します。すべての関数の第 1 引数です。実行中の呼び出し用にホストが発行したトークンと完全に一致しなければ `stale_context` になります。
 
-## Handles {#handles}
+## ハンドル {#handles}
 
-A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bits 32 to 55 and the handle kind in bits 56 to 63. Zero is the null handle. A handle whose generation no longer matches its slot gives `stale_handle`. For a `registry_entry` handle the index is the entry's runtime numeric ID in its registry, which bulk buffers carry as a `u32`, except during pack discovery. A custom entry in a pack-backed registry then has bit 31 set in its index. Its handle remains valid for `id_name`; resolve the name again after load for the numeric ID.
+ハンドルは `u64` です。ビット 0～31 はスロットのインデックス、32～55 はその世代、56～63 はハンドル種別です。0 は null ハンドルです。世代がスロットと一致しなくなったハンドルには `stale_handle` が返ります。`registry_entry` のインデックスは、パック検出中を除き、レジストリ内の実行時数値 ID です。一括バッファでは `u32` で渡します。パック検出中は、パック由来のレジストリのカスタム項目ではインデックスのビット 31 が立ちます。そのハンドルは `id_name` では有効です。読み込み後に名前を再解決して数値 ID を得てください。
 
-| Kind | Code | Storable | Is |
+| 種別 | コード | 保存可 | 意味 |
 | --- | --- | --- | --- |
-| `player` | 1 | はい | An online or known player. |
-| `entity` | 2 | はい | An entity in a loaded chunk. |
-| `world` | 3 | はい | A loaded world (a dimension). |
-| `chunk` | 4 | はい | A chunk column, for chunk data and chunk tasks. |
-| `inventory` | 5 | いいえ | A container's or player's inventory, or a virtual container. |
-| `registry_entry` | 6 | はい | An entry valid for this server run. Its index is the runtime ID unless bit 31 is set during pack discovery. Resolve the name after load for the final ID. |
-| `task` | 7 | はい | A scheduled task. |
-| `scratch` | 8 | いいえ | A host-owned scratch buffer holding a large result, read in slices from an offset with `scratch_read` and released with `scratch_free` (or when the invocation ends). |
-| `connection` | 9 | いいえ | A client connection, from the handshake on. In a net call, `0x0900000000000000` (kind 9, generation and slot zero) names the current connection. Region and global calls require a live handle. |
-| `config_task` | 10 | はい | A configuration task the plugin registered. |
-| `virtual_object` | 11 | はい | A packet-only object shown to chosen players. |
-| `async_op` | 12 | はい | An async I/O operation in flight or completed. |
-| `service` | 13 | はい | A service one plugin exports for others. |
-| `subscription` | 14 | はい | An event or packet subscription. |
-| `provider` | 15 | はい | A claim on a game system. |
-| `command` | 16 | はい | A registered command. |
-| `rpc_method` | 17 | はい | A method registered on the management server's JSON-RPC API. |
+| `player` | 1 | はい | オンラインまたはサーバーが把握しているプレイヤー。 |
+| `entity` | 2 | はい | 読み込み済みチャンク内のエンティティ。 |
+| `world` | 3 | はい | 読み込み済みのワールド（ディメンション）。 |
+| `chunk` | 4 | はい | チャンクデータやチャンクタスクに使うチャンク列。 |
+| `inventory` | 5 | いいえ | コンテナやプレイヤーのインベントリ、または仮想コンテナ。 |
+| `registry_entry` | 6 | はい | 今回のサーバー実行中に有効な項目です。パック検出中にビット 31 が立っている場合を除き、インデックスは実行時 ID です。読み込み後に名前を解決して最終 ID を得ます。 |
+| `task` | 7 | はい | スケジュール済みのタスク。 |
+| `scratch` | 8 | いいえ | 大きな結果を保持するホスト所有の一時バッファです。`scratch_read` でオフセットから分割して読み、`scratch_free` か呼び出しの終了で解放します。 |
+| `connection` | 9 | いいえ | ハンドシェイク以降のクライアント接続です。ネットワーク呼び出しでは `0x0900000000000000`（種別 9、世代とスロットは 0）が現在の接続を指します。リージョンやグローバルの呼び出しには有効なハンドルが必要です。 |
+| `config_task` | 10 | はい | プラグインが登録した設定タスク。 |
+| `virtual_object` | 11 | はい | 指定したプレイヤーにパケットだけで表示するオブジェクト。 |
+| `async_op` | 12 | はい | 実行中または完了済みの非同期 I/O 操作。 |
+| `service` | 13 | はい | あるプラグインが他のプラグイン向けにエクスポートするサービス。 |
+| `subscription` | 14 | はい | イベントまたはパケットの購読。 |
+| `provider` | 15 | はい | ゲームシステムへの登録。 |
+| `command` | 16 | はい | 登録済みのコマンド。 |
+| `rpc_method` | 17 | はい | 管理サーバーの JSON-RPC API に登録されたメソッド。 |
 
-## Features {#features}
+## 機能 {#features}
 
-| Feature | Bit | Since | Covers |
+| 機能 | ビット | 導入バージョン | 内容 |
 | --- | --- | --- | --- |
-| `core` | 0 | 1.0 | Logging, time, IDs, text, players, entities, worlds, blocks, inventories, events, commands, permissions, data, config, tasks and messages. Every host has it. |
-| `worldgen` | 1 | 1.0 | Worldgen providers and the worldgen functions that read and write a chunk stage's sections. |
-| `dynamic_worlds` | 2 | 1.0 | Creating and unloading worlds at run time, with custom generators and chunk storage. |
-| `custom_registries` | 3 | 1.0 | Registering custom blocks, block states, items, data components, entities, block entities, fluids, menus, recipes, particles and sounds before the world loads. |
-| `providers` | 4 | 1.0 | Claiming replaceable game systems: mob AI, pathfinding, spawning, combat, physics, block rules, loot, recipes, trades, chunk storage, authentication, permissions and per-player views. |
+| `core` | 0 | 1.0 | ログ、時刻、ID、テキスト、プレイヤー、エンティティ、ワールド、ブロック、インベントリ、イベント、コマンド、権限、データ、設定、タスク、メッセージ。すべてのホストが備えています。 |
+| `worldgen` | 1 | 1.0 | ワールド生成プロバイダーと、チャンク生成ステージのセクションを読み書きするワールド生成関数です。 |
+| `dynamic_worlds` | 2 | 1.0 | 実行時にワールドを作成、アンロードします。カスタムの生成器とチャンクストレージが使えます。 |
+| `custom_registries` | 3 | 1.0 | ワールドの読み込み前に、カスタムのブロック、ブロック状態、アイテム、データコンポーネント、エンティティ、ブロックエンティティ、流体、メニュー、レシピ、パーティクル、サウンドを登録します。 |
+| `providers` | 4 | 1.0 | 置き換え可能なゲームシステムを登録します。モブ AI、経路探索、スポーン、戦闘、物理、ブロックルール、戦利品、レシピ、取引、チャンクストレージ、認証、権限、プレイヤー別の表示が含まれます。 |
 | `virtual` | 5 | 1.0 | 指定したプレイヤーにパケットだけで表示するオブジェクトです。仮想ブロックとエンティティ、ホログラム、ボスバー、サイドバーのスコアボード、チーム、Tab リストのエントリ、カメラ、プレイヤー個別のワールド境界に対応します。他の種類と `inventory_open_virtual` は `unsupported` を返します。 |
-| `async_io` | 6 | 1.0 | Off-tick HTTP, files in the plugin's folder, a per-plugin SQLite database and sockets, whose results enter the tick as recorded inputs (D21). |
-| `raw_packets` | 7 | 1.0 | Protocol-pinned access to raw packets and the handshake. A plugin using it declares its `protocol` range in `plugin.toml`. |
-| `modded_clients` | 8 | 1.0 | Configuration tasks, custom payload channels and per-connection registry remapping, for server-side ports of client mods. |
-| `services` | 9 | 1.0 | Services one plugin exports and others call, across native and WASM plugins. |
-| `plugin_events` | 10 | 1.0 | Events one plugin defines and fires, which other plugins subscribe to. Native and WebAssembly plugins have it; a plugin on another runtime doesn't. |
-| `management_rpc` | 11 | 1.0 | Methods a plugin adds to the management server's JSON-RPC API. |
+| `async_io` | 6 | 1.0 | ティック外の HTTP、プラグインのフォルダー内のファイル、プラグインごとの SQLite データベース、ソケットです。結果は記録対象の入力としてティックに入ります（D21）。 |
+| `raw_packets` | 7 | 1.0 | プロトコルバージョンに依存する生パケットとハンドシェイクへのアクセスです。使用するプラグインは `plugin.toml` に `protocol` 範囲を宣言します。 |
+| `modded_clients` | 8 | 1.0 | クライアント MOD のサーバー側移植向けの設定タスク、カスタムペイロードチャンネル、接続単位のレジストリ再割り当てです。 |
+| `services` | 9 | 1.0 | あるプラグインがエクスポートし、他のプラグインが呼び出すサービスです。ネイティブと WASM の間でも利用できます。 |
+| `plugin_events` | 10 | 1.0 | あるプラグインが定義、発火し、他のプラグインが購読するイベントです。ネイティブと WebAssembly のプラグインが対応し、他のランタイムのプラグインは対応しません。 |
+| `management_rpc` | 11 | 1.0 | プラグインが管理サーバーの JSON-RPC API に追加するメソッドです。 |
 
-## Capabilities {#capabilities}
+## 権限 {#capabilities}
 
-A plugin requests capabilities in `plugin.toml`. Those granted on request need nothing more; the rest need the operator to grant them in `plugins/capabilities.toml` (D15).
+プラグインは `plugin.toml` で権限を要求します。要求だけで付与されるものは追加の手続きが不要です。それ以外は運用者が `plugins/capabilities.toml` で付与する必要があります（D15）。
 
-| Capability | Bit | Granted on request | Allows |
+| 権限 | ビット | 要求で付与 | 許可する操作 |
 | --- | --- | --- | --- |
-| `events` | 0 | はい | Subscribe to events and change their outcome. |
-| `commands` | 1 | はい | Register commands and reply to their senders. |
-| `world_write` | 2 | はい | Change blocks, block entities, entities and inventories. |
-| `player_admin` | 3 | はい | Kick and transfer players and change their game mode or abilities. |
-| `persistence` | 4 | はい | Store saved and session data beside the world (D36). |
-| `messaging` | 5 | はい | Send messages to other plugins, define plugin events, and export and call services. |
-| `virtual` | 6 | はい | Show packet-only objects and virtual containers to players. |
-| `files` | 7 | はい | Read and write files inside the plugin's own folder. |
-| `sqlite` | 8 | はい | Use the plugin's own SQLite database. |
-| `registries` | 9 | いいえ | Register custom content, which changes saved worlds and what clients must know. |
-| `providers` | 10 | いいえ | Wrap or replace a game system. |
-| `dynamic_worlds` | 11 | いいえ | Create and unload worlds. |
-| `console` | 12 | いいえ | Run commands as the console. |
-| `net_http` | 13 | いいえ | Make HTTP and HTTPS requests to other hosts. |
-| `sockets` | 14 | いいえ | Open TCP, UDP and WebSocket connections. |
-| `raw_packets` | 15 | いいえ | Read, change and cancel the raw packets clients send and are sent, send raw packets, and change handshakes. |
-| `auth` | 16 | いいえ | Decide logins as the authentication provider. |
-| `modded_clients` | 17 | いいえ | Register custom payload channels and configuration tasks, send custom payloads, remap registry IDs per connection, register items with no `base`, which only a modded client shows, and register blocks a vanilla client would be shown otherwise than the server has them. |
-| `session_op` | 18 | いいえ | Override online players' operator levels until disconnect. Requires an explicit grant, even for trusted plugins. |
-| `management_rpc` | 19 | いいえ | Register methods on the management server's JSON-RPC API, which its clients call with the management secret. |
+| `events` | 0 | はい | イベントを購読し、その結果を変更します。 |
+| `commands` | 1 | はい | コマンドを登録し、実行者に応答します。 |
+| `world_write` | 2 | はい | ブロック、ブロックエンティティ、エンティティ、インベントリを変更します。 |
+| `player_admin` | 3 | はい | プレイヤーをキック、転送し、ゲームモードや能力を変更します。 |
+| `persistence` | 4 | はい | ワールドデータの隣に永続データとセッションデータを保存します（D36）。 |
+| `messaging` | 5 | はい | 他のプラグインへのメッセージ送信、プラグインイベントの定義、サービスのエクスポートと呼び出しを行います。 |
+| `virtual` | 6 | はい | パケットだけで表示するオブジェクトや仮想コンテナをプレイヤーに表示します。 |
+| `files` | 7 | はい | プラグイン自身のフォルダー内のファイルを読み書きします。 |
+| `sqlite` | 8 | はい | プラグイン自身の SQLite データベースを使用します。 |
+| `registries` | 9 | いいえ | カスタムコンテンツを登録します。保存されたワールドと、クライアントに必要な情報が変わります。 |
+| `providers` | 10 | いいえ | ゲームシステムをラップまたは置き換えます。 |
+| `dynamic_worlds` | 11 | いいえ | ワールドを作成、アンロードします。 |
+| `console` | 12 | いいえ | コンソールとしてコマンドを実行します。 |
+| `net_http` | 13 | いいえ | 他のホストに HTTP、HTTPS リクエストを送ります。 |
+| `sockets` | 14 | いいえ | TCP、UDP、WebSocket 接続を開きます。 |
+| `raw_packets` | 15 | いいえ | クライアントが送受信する生パケットの読み取り、変更、キャンセル、生パケットの送信、ハンドシェイクの変更を行います。 |
+| `auth` | 16 | いいえ | 認証プロバイダーとしてログインを判定します。 |
+| `modded_clients` | 17 | いいえ | カスタムペイロードのチャンネルと設定タスクを登録し、カスタムペイロードを送信し、接続ごとにレジストリ ID を再割り当てします。また、MOD 入りのクライアントだけに表示される `base` のないアイテムや、バニラのクライアントにはサーバーと異なる形で表示されるブロックを登録します。 |
+| `session_op` | 18 | いいえ | オンラインプレイヤーのオペレーターレベルを切断まで上書きします。信頼済みプラグインでも明示的な許可が必要です。 |
+| `management_rpc` | 19 | いいえ | 管理サーバーの JSON-RPC API にメソッドを登録します。クライアントは管理用シークレットで呼び出します。 |
 
-### Imports by capability {#imports-by-capability}
+### 権限別インポート {#imports-by-capability}
 
-A `plugin.wasm` that imports one of these `calcite_v1` functions must ask for its capability in `plugin.toml`. The plugin directory checks an upload's imports against this table before review. Functions not listed need no capability.
+ここにある `calcite_v1` 関数をインポートする `plugin.wasm` は、対応する権限を `plugin.toml` で要求する必要があります。プラグインディレクトリは審査前に、アップロードのインポートをこの表と照合します。一覧にない関数に権限は不要です。
 
-| Capability | Imports |
+| 権限 | インポート |
 | --- | --- |
 | `events` | `event_subscribe`, `event_lookup` |
 | `commands` | `command_register` |
@@ -194,12 +194,12 @@ A `plugin.wasm` that imports one of these `calcite_v1` functions must ask for it
 | `session_op` | `player_set_op_level`, `player_clear_op_level` |
 | `management_rpc` | `rpc_register` |
 
-## Exports {#exports}
+## エクスポート {#exports}
 
-| Symbol | C signature | Returns | Does |
+| シンボル | C シグネチャ | 戻り値 | 内容 |
 | --- | --- | --- | --- |
-| `calcite_v1_plugin_abi` | `uint32_t calcite_v1_plugin_abi(void)` | The ABI version the plugin was built against, as `major << 16 \| minor`. | Read before anything else. A plugin whose major version differs from the host's is refused with a clear message (D35). |
-| `calcite_v1_bind` | `uint32_t calcite_v1_bind(const CalciteHostV1* host)` | The plugin's ABI version on success, or 0 if the table is invalid or its major version differs. | Native plugins only. Hands the plugin the host table, which the SDK's native shim keeps and calls through. The host calls it once, after `calx_init` and before `on_load`. Native only. |
-| `calcite_v1_on_load` | `int32_t calcite_v1_on_load(uint64_t ctx)` | Zero or more on success; a negative status fails the load, and the host logs it. | The plugin's load, in a global context in the load phase: register commands, permissions, events, registries, providers and services here. |
-| `calcite_v1_on_unload` | `int32_t calcite_v1_on_unload(uint64_t ctx)` | Zero or more on success. | The plugin's unload, in a global context, before a reload, a hot restart's handoff or shutdown. Host-owned data stays with the host. |
-| `calcite_v1_on_call` | `int32_t calcite_v1_on_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t input_len)` | Zero or more on success; a negative status counts as a fault toward auto-disable (D25). | Every other call from the host to the plugin: events, commands, tasks, messages, provider operations, services, async completions, packets and configuration tasks. |
+| `calcite_v1_plugin_abi` | `uint32_t calcite_v1_plugin_abi(void)` | プラグインのビルドに使った ABI バージョンを `major << 16 \| minor` で返します。 | 何よりも先に読み取ります。ホストとメジャーバージョンが異なるプラグインは、明確なメッセージを出して拒否します（D35）。 |
+| `calcite_v1_bind` | `uint32_t calcite_v1_bind(const CalciteHostV1* host)` | 成功時はプラグインの ABI バージョン、テーブルが無効かメジャーバージョンが異なる場合は 0 です。 | ネイティブプラグイン専用です。プラグインにホストテーブルを渡し、SDK のネイティブシムはこれを保持して呼び出しに使います。ホストは `calx_init` の後、`on_load` の前に一度だけ呼びます。 ネイティブ専用です。 |
+| `calcite_v1_on_load` | `int32_t calcite_v1_on_load(uint64_t ctx)` | 成功時は 0 以上です。負のステータスはロード失敗となり、ホストがログに記録します。 | ロードフェーズのグローバルコンテキストでプラグインを読み込みます。ここでコマンド、権限、イベント、レジストリ、プロバイダー、サービスを登録します。 |
+| `calcite_v1_on_unload` | `int32_t calcite_v1_on_unload(uint64_t ctx)` | 成功時は 0 以上です。 | 再読み込み、ホットリスタートの引き継ぎ、停止の前に、グローバルコンテキストでプラグインをアンロードします。ホストのデータはホストに残ります。 |
+| `calcite_v1_on_call` | `int32_t calcite_v1_on_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t input_len)` | 成功時は 0 以上です。負のステータスは自動無効化の判定に使う障害として数えます（D25）。 | その他すべてのホストからプラグインへの呼び出しです。イベント、コマンド、タスク、メッセージ、プロバイダー操作、サービス、非同期処理の完了、パケット、設定タスクが含まれます。 |
