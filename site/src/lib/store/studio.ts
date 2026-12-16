@@ -1,7 +1,8 @@
 // The creator pages' side of the directory service (CAL-1931): a publisher's own uploads and
-// listing media, and what the pages work out from them. A listing's text is the [directory] table
-// of plugin.toml in each bundle (CAL-1927), so a draft listing stays in this browser until its
-// table goes into a bundle. Everything a publisher or the server wrote stays text.
+// listing media, their draft listings and profile (CAL-2248), and what the pages work out from
+// them. A listing's text is the [directory] table of plugin.toml in each bundle (CAL-1927), so a
+// draft listing stays a draft until its table goes into a bundle. Everything a publisher or the
+// server wrote stays text.
 
 import { api, type ReviewState, type Route } from './admin';
 import type { Entry } from './directory';
@@ -104,7 +105,7 @@ export function moved(gallery: MediaItem[], from: number, by: -1 | 1): string[] 
 	return order;
 }
 
-// Projects: a publisher's uploads by ID, with the drafts kept in this browser.
+// Projects: a publisher's uploads by ID, with their drafts.
 
 export const STATUSES = ['live', 'review', 'approved', 'rejected', 'revoked', 'draft'] as const;
 export type ProjectStatus = (typeof STATUSES)[number];
@@ -186,6 +187,8 @@ export interface Draft {
 	projectPage: string;
 	authors: string[];
 	permission: string;
+	/** The revision the directory has, or 0 before it's saved. */
+	revision: number;
 	/** When it was last saved, in milliseconds. */
 	updated: number;
 }
@@ -207,6 +210,7 @@ export const emptyDraft = (): Draft => ({
 	projectPage: '',
 	authors: [],
 	permission: '',
+	revision: 0,
 	updated: 0,
 });
 
@@ -288,7 +292,78 @@ export function directoryToml(d: Draft): string {
 	return `${lines.join('\n')}\n`;
 }
 
-// The publisher profile, kept in this browser until profiles exist on the service (CAL-1930).
+const text = (v: unknown): string => (typeof v === 'string' ? v : '');
+const positive = (v: unknown): number => (typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : 0);
+
+/** A draft as GET /api/v1/projects lists it, or null when it isn't one. */
+export function draftOf(v: unknown): Draft | null {
+	if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+	const p = v as Record<string, unknown>;
+	const id = text(p.id);
+	const revision = positive(p.revision);
+	if (!PLUGIN_ID.test(id) || !revision) return null;
+	return {
+		id,
+		name: text(p.name),
+		port: p.kind === 'port',
+		category: text(p.category),
+		summary: text(p.summary),
+		tags: Array.isArray(p.tags) ? p.tags.filter((t): t is string => typeof t === 'string') : [],
+		source: text(p.repository),
+		homepage: text(p.homepage),
+		issues: text(p.issues),
+		license: text(p.license),
+		description: text(p.description),
+		calcite: text(p.calcite),
+		upstream: text(p.original),
+		projectPage: text(p.upstream),
+		authors: listOf(text(p.authors)),
+		permission: text(p.permission),
+		revision,
+		updated: positive(p.updated) * 1000,
+	};
+}
+
+/** The body PUT /api/v1/projects/<id> takes for the draft: a new one with its kind, or an edit at
+ *  the revision it was read at. An empty field goes as null, which clears it. */
+export function fieldsOf(d: Draft): Record<string, unknown> {
+	const or = (s: string) => s.trim() || null;
+	return {
+		...(d.revision > 0 ? { revision: d.revision } : { kind: d.port ? 'port' : 'plugin' }),
+		name: d.name.trim(),
+		summary: d.summary.trim(),
+		category: or(d.category),
+		tags: d.tags,
+		repository: or(d.source),
+		homepage: or(d.homepage),
+		issues: or(d.issues),
+		license: or(d.license),
+		description: d.description.trim() ? d.description : null,
+		calcite: or(d.calcite),
+		original: or(d.upstream),
+		upstream: or(d.projectPage),
+		authors: d.authors.length ? d.authors.join(', ') : null,
+		permission: or(d.permission),
+	};
+}
+
+/** The signed-in publisher's drafts, the newest first. */
+export async function drafts(): Promise<Draft[]> {
+	const r = await api<{ projects?: unknown }>('GET', '/projects');
+	return (Array.isArray(r.projects) ? r.projects : []).map(draftOf).filter((x): x is Draft => x !== null);
+}
+
+/** Saves the draft, answering it as the directory keeps it. */
+export async function saveDraft(token: string, d: Draft): Promise<Draft> {
+	const r = await api<{ project?: unknown }>('PUT', `/projects/${enc(d.id)}`, token, fieldsOf(d));
+	const saved = draftOf(r.project);
+	if (!saved) throw new TypeError('the directory answered something that is not a draft');
+	return saved;
+}
+
+export const removeDraft = (token: string, id: string) => api<{ removed: boolean }>('DELETE', `/projects/${enc(id)}`, token).then(() => undefined);
+
+// The publisher profile. Nothing public shows it yet (CAL-1930).
 
 export interface Profile {
 	name: string;
@@ -315,3 +390,12 @@ export function profileProblems(p: Profile): ProfileProblem[] {
 	if (p.x && !X_HANDLE.test(p.x)) out.push({ field: 'x', kind: 'format' });
 	return out;
 }
+
+/** A profile as GET /api/v1/profile gives it, each member text. */
+export function profileOf(v: unknown): Profile {
+	const p = v && typeof v === 'object' ? (v as Record<string, unknown>) : {};
+	return { name: text(p.name), bio: text(p.bio), website: text(p.website), discord: text(p.discord), x: text(p.x) };
+}
+
+export const profile = () => api<{ profile?: unknown }>('GET', '/profile').then((r) => profileOf(r.profile));
+export const saveProfile = (token: string, p: Profile) => api<{ profile?: unknown }>('PUT', '/profile', token, p).then((r) => profileOf(r.profile));

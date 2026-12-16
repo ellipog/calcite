@@ -11,12 +11,12 @@ import plugin.directory_handover.{Owner}
 import plugin.directory_index.{Directory, Seen, verify_text}
 import plugin.directory_review.{Decision, Review}
 import plugin.directory_sign.{INDEX_LIFETIME_MAX}
-import plugin.directory_store.{CiSource, DirectoryStore, INDEX_ISSUED_AHEAD_MAX, ReleasePin, Staged, StoreError}
+import plugin.directory_store.{CiSource, DirectoryStore, INDEX_ISSUED_AHEAD_MAX, ReleasePin, Staged, StoreError, trend_score, unix_day}
 import server.i18n.{Locale}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir}
 import std.json.{Json}
 import std.sqlite.{Database, Value}
-import test.support.directory_uploads.{DIRECTORY, NOW, ROOT_ID, account, admin, ci_run, inspected, key, key_list, loaded, native_upload, online, port_upload, refusal, root, stage_from, staged, unlisted, upload}
+import test.support.directory_uploads.{DIRECTORY, NOW, ROOT_ID, account, admin, ci_run, described_upload, inspected, key, key_list, loaded, native_upload, online, port_upload, refusal, root, stage_from, staged, unlisted, upload}
 
 // How long the online keys in these tests sign for.
 const MONTH: i64 = 2592000
@@ -380,5 +380,64 @@ pub fn main() {
     entry_members_checked()
     issue_times()
     stronger_badges()
+    pages_and_downloads()
+    trends()
     println("ok")
+}
+
+// A release's page is kept from its upload, and each blob served whole counts by the day.
+fn pages_and_downloads() {
+    let dir = temp_dir()!
+    let keys = "{dir}/keys"
+    make_dir_all(keys.copy())!
+    let list = key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + MONTH)])
+    let signer = loaded(keys.copy(), 7, "online-1", list.copy(), NOW)
+    let store = DirectoryStore.open("{dir}/store")!
+    let first = staged(store, described_upload("sample", "1.0.0", "one"), alice())
+    check(approve(store, first) and store.publish(first.sha256.copy(), signer, NOW)!, "publish")
+    let plain = staged(store, upload("another", "1.0.0", "plain"), bob())
+    check(approve(store, plain) and store.publish(plain.sha256.copy(), signer, NOW + 1)!, "publish another ID")
+    let sample = store.listing("sample")!
+    let page = sample[0].page.copy() ?? panic("no page")
+    check(page.get(String("description")) == some(Json.Str(String("# Homes\n\nSet a home with `/home set`.\n"))), "the description, CR LF as LF: {page}")
+    check(page.get(String("commands")) == some(Json.Array([Json.Str(String("/home set <name>")), Json.Str(String("/home <name>"))].to_list())), "the commands: {page}")
+    check(page.get(String("trailer")) == some(Json.Str(String("https://example.invalid/homes/trailer"))), "the trailer: {page}")
+    let both = store.listings(none, 10)!
+    let bare = both[0].page.copy() ?? panic("no page for another")
+    check(bare.get(String("description")) == some(Json.Null) and bare.get(String("commands")) == some(Json.Array(List<Json>())) and bare.get(String("trailer")) == some(Json.Null), "a plain release's page: {bare}")
+
+    let release = store.download(first.sha256.copy())!!.release
+    let day: i64 = 86400
+    for at in [NOW - 20 * day, NOW - day, NOW, NOW + 5] {
+        store.count_download(release.copy(), at)!
+    }
+    let counted = store.counted(store.listings(none, 10)!, NOW)!
+    check(counted[0].id == "another" and counted[0].downloads == 0 and counted[0].trend == 0, "nothing downloaded")
+    check(counted[1].id == "sample" and counted[1].downloads == 4 and counted[1].trend > 0, "four downloads, rising: {counted[1].downloads} {counted[1].trend}")
+    let later = store.counted(store.listing("sample")!, NOW + 30 * day)!
+    check(later[0].downloads == 4 and later[0].trend == 0, "none in the last two weeks: {later[0].trend}")
+    let rows = Database.open("{dir}/store/catalog.sqlite")!
+    check(rows.query_one("SELECT count(*), sum(count) FROM downloads")!! == [Value.Int(3), Value.Int(4)].to_list(), "one row per release and day")
+    rows.close()!
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+// The trend: rising beats steady, and a one-day burst counts little.
+fn trends() {
+    check(unix_day(0) == 0 and unix_day(86399) == 0 and unix_day(86400) == 1 and unix_day(-1) == -1, "Unix days")
+    check(trend_score(List<i64>()) == 0, "no downloads")
+    var flat: List<i64> = []
+    var rising: List<i64> = []
+    for i in 0..14 {
+        flat.push(10)
+        rising.push(if i < 7 { 0 } else { 10 })
+    }
+    check(trend_score(flat.copy()) == 4263, "steady: {trend_score(flat.copy())}")
+    check(trend_score(rising.copy()) > trend_score(flat.copy()), "rising beats steady")
+    let burst: List<i64> = [0i64, 0, 0, 0, 0, 0, 1000].to_list()
+    let steady: List<i64> = [20i64, 20, 20, 20, 20, 20, 20].to_list()
+    check(trend_score(burst.copy()) < trend_score(steady.copy()), "a burst counts little: {trend_score(burst.copy())}")
+    let falling: List<i64> = [50i64, 50, 50, 50, 50, 50, 50, 0, 0, 0, 0, 0, 0, 0].to_list()
+    check(trend_score(falling) < 0, "falling scores below none")
 }

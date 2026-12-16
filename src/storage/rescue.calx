@@ -123,6 +123,7 @@ import std.time.{Timestamp}
 import storage.check.{Checked, RegionKind, check_json, check_nbt, check_region}
 import storage.region.{External, Stored, file_name as region_file, index_of, region_of, stored_in, unpack}
 import storage.regions.{ChunkRead, unpack_root}
+import storage.section_delta.{SectionEntry, decode_section_entry}
 import storage.store.{JournalReplay, JournalRevision, JournalWrite, RecordKind, RecordStore, StoreId, keep_late}
 import storage.world.{join, read_gzipped, replace_file}
 import world.pos.{ChunkPos}
@@ -625,6 +626,7 @@ fn release_thread_mem() {
 
 /// The journal's format.
 pub const FORMAT: i32 = 2
+const SECTION_FORMAT: i32 = 3
 
 /// What a journal file starts with.
 pub const MAGIC: str = "calcite-rescue\n"
@@ -632,6 +634,8 @@ pub const MAGIC: str = "calcite-rescue\n"
 /// A record's kinds: the header, and a file or chunk of the world.
 pub const KIND_HEADER: u8 = 0
 pub const KIND_FILE: u8 = 1
+const KIND_SECTION_SNAPSHOT: u8 = 2
+const KIND_SECTION_DELTA: u8 = 3
 
 /// The saver's journals' prefix.
 pub const SAVER: str = "journal"
@@ -788,16 +792,49 @@ pub struct Header {
 }
 
 impl Header {
-    fn text(self) -> String {
-        return "format={FORMAT}\nlevel={self.level}\ndata-version={self.data_version}\nid={self.id}\nlevel-sha256={self.level_hash}\nstarted={self.started_ms}\n"
+    fn text(self, format: i32) -> String {
+        return "format={format}\nlevel={self.level}\ndata-version={self.data_version}\nid={self.id}\nlevel-sha256={self.level_hash}\nstarted={self.started_ms}\n"
     }
 }
 
 /// What a journal file starts with: the magic and the header's batch.
 pub fn file_start(header: Header) -> List<u8> {
+    return file_start_format(header, FORMAT)
+}
+
+pub fn section_file_start(header: Header) -> List<u8> {
+    return file_start_format(header, SECTION_FORMAT)
+}
+
+fn file_start_format(header: Header, format: i32) -> List<u8> {
     var out = MAGIC.to_bytes()
-    out.extend(frame(0, 0, [Record { kind: KIND_HEADER, tick: 0, key: String(), payload: header.text().to_bytes() }]))
+    out.extend(frame(0, 0, [Record { kind: KIND_HEADER, tick: 0, key: String(), payload: header.text(format).to_bytes() }]))
     return out
+}
+
+pub fn section_record(key: String, tick: u64, entry: SectionEntry) -> Record ! String {
+    if not section_key(key) { fail "a section entry needs a chunk record key" }
+    let payload = try entry.encode()
+    if payload.len() > usize(4294967295u32) - key.len() - RECORD_HEAD - BATCH_HEAD {
+        fail "section record is too large for a journal batch"
+    }
+    return Record { kind: if entry.snapshot { KIND_SECTION_SNAPSHOT } else { KIND_SECTION_DELTA }, tick: tick, key: key.copy(), payload: payload }
+}
+
+pub fn read_section_record(record: own Record) -> SectionEntry ! String {
+    if not section_key(record.key) { fail "a section entry needs a chunk record key" }
+    if record.kind != KIND_SECTION_SNAPSHOT and record.kind != KIND_SECTION_DELTA {
+        fail "not a section entry"
+    }
+    return try decode_section_entry(record.payload, record.kind == KIND_SECTION_SNAPSHOT)
+}
+
+fn section_key(key: String) -> bool {
+    if key.len() > 65535 { return false }
+    return match target_of(key) {
+        some(Target.Chunk(_, _)) => true,
+        _ => false,
+    }
 }
 
 /// A journal file read.
@@ -818,6 +855,14 @@ pub struct Read {
 /// a crash or a power cut leaves the end of a file. One with more after it is damage, which the
 /// journal is refused for: what follows it may be newer than the world's files.
 pub fn read_journal(bytes: List<u8>) -> Read {
+    return read_journal_format(bytes, FORMAT)
+}
+
+pub fn read_section_journal(bytes: List<u8>) -> Read {
+    return read_journal_format(bytes, SECTION_FORMAT)
+}
+
+fn read_journal_format(bytes: List<u8>, format: i32) -> Read {
     var out = Read { header: none, batches: [], torn: 0, problem: none }
     let magic = MAGIC.to_bytes()
     if bytes.len() < magic.len() {
@@ -862,7 +907,7 @@ pub fn read_journal(bytes: List<u8>) -> Read {
         }
         next = batch.seq + 1
         if out.header == none {
-            let h = header_of(batch) else {
+            let h = header_of(batch, format) else {
                 out.problem = some(String("it has no header"))
                 return out
             }
@@ -943,7 +988,7 @@ fn parse_batch_range(bytes: List<u8>, from: usize, to: usize) -> Batch? {
 }
 
 // The header the first batch holds.
-fn header_of(batch: Batch) -> Header? {
+fn header_of(batch: Batch, expected: i32) -> Header? {
     if batch.seq != 0 or batch.records.len() != 1 or batch.records[0].kind != KIND_HEADER {
         return none
     }
@@ -968,7 +1013,7 @@ fn header_of(batch: Batch) -> Header? {
             h.started_ms = i64.parse(value) ?? 0
         }
     }
-    if format != FORMAT {
+    if format != expected {
         return none
     }
     return some(h)
