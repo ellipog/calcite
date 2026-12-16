@@ -632,6 +632,24 @@ fn call(ctx: u64, _kind: u32, target: u64, _len: u32) -> i32 {
 "#).replace("GOOD_BYTES", good_bytes).replace("BAD_BYTES", bad_bytes)
 }
 
+const PASS_THROUGH: str = #"
+import calcite.abi
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    return abi.worldgen_claim(ctx, "*", 0, 0, 47, mut claim)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, _kind: u32, target: u64, _len: u32) -> i32 {
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) != 4 { return -1 }
+    var out = List<u8>()
+    return abi.provider_call_next(ctx, target, input, mut out)
+}
+"#
+
 // The same folders as the release fixtures' builds were made from.
 fn plugins(dir: String, providers: List<(str, String)>) {
     make_dir_all("{dir}/plugins")!
@@ -1274,12 +1292,45 @@ fn live_structure_starts(world: World, dir: String, builds: Builds, wasm: String
     regions.close()!
 }
 
+fn pass_through_chunks(world: World, dir: String, builds: Builds, wasm: String?) {
+    let ids: List<String> = [String("ridge")]
+    if wasm == none { plugins("{dir}/pass-through", [("ridge", String(PASS_THROUGH))]) }
+    var host = if let fixtures = wasm {
+        wasm_host(world, "{dir}/pass-through-wasm", builds, fixtures, "ridge_pass_through", false, true)
+    } else {
+        open_host(world, dir, builds, "pass-through", "live", ids, 40, false)
+    }
+    let hook = host.terrain_hook(0, 3, world.type_id, world.setup.seed, -64, 384)
+    assert(hook != none, "no pass-through hook")
+    let pos = ChunkPos { x: 0, z: 0 }
+    let asks: List<ChunkPos> = [pos]
+    let kind = if wasm == none { "native" } else { "wasm" }
+    let vanilla = record_waves(world, mut host, none, "{dir}/pass-vanilla-{kind}", 1, [asks.copy()], false, false, save_generated: true)
+    let wrapped = record_waves(world, mut host, hook, "{dir}/pass-wrapped-{kind}", 1, [asks], false, false, save_generated: true)
+    let packed = pos.pack()
+    let a = vanilla.chunks[packed].copy()
+    let b = wrapped.chunks[packed].copy()
+    same(a, b, "{kind} pass-through")
+    for i in 0..a.section_count() {
+        var plain = List<u8>()
+        var given = List<u8>()
+        a.section(i).write(mut plain)
+        b.section(i).write(mut given)
+        assert(plain == given, "{kind} pass-through changed section bytes at {i}")
+    }
+    assert(a.heightmap_longs(WORLD_SURFACE) == b.heightmap_longs(WORLD_SURFACE), "{kind} pass-through changed heightmaps")
+    assert(vanilla.starts[packed].java_equals(wrapped.starts[packed]), "{kind} pass-through changed starts")
+    assert(vanilla.details[packed] == wrapped.details[packed], "{kind} pass-through changed decoration details")
+    host.shutdown()
+}
+
 fn exercise_core(dir: String, builds: Builds) {
     tags()
     locate_answers()
     let (world, _) = make_world(dir)
     replay_structure_starts(world)
     live_structure_starts(world, dir, builds)
+    pass_through_chunks(world, dir, builds, none)
     let type_id = world.type_id
     let seed = world.setup.seed
     codec(world.setup.table, world.ctx.format.plains)
@@ -1709,6 +1760,7 @@ fn all_replay_sources() -> List<(str, String)> {
     var sources = provider_sources()
     sources.push(("ridge", String(CUSTOM_PROVIDER)))
     sources.push(("ridge", starts_source()))
+    sources.push(("ridge", String(PASS_THROUGH)))
     return sources
 }
 
@@ -1717,11 +1769,12 @@ pub fn run_replay_core() {
         run_child("plugin_terrain_replay")
         return
     }
-    let stages: List<(str, String)> = [("ridge_starts", starts_source())]
+    let stages: List<(str, String)> = [("ridge_starts", starts_source()), ("ridge_pass_through", String(PASS_THROUGH))]
     if let (dir, builds) = child_builds(all_replay_sources(), extra_wasm: stages) {
         exercise_core(dir, builds)
         if let wasm = wasm_builds(dir, builds, stages) {
-            live_structure_starts(make_world_only(), dir, builds, some(wasm))
+            live_structure_starts(make_world_only(), dir, builds, some(wasm.copy()))
+            pass_through_chunks(make_world_only(), dir, builds, some(wasm))
         } else {
             assert(variable("CI") == none, "CI runs the WASM structure-start provider, but there's no wasm-ld and no published fixture")
         }
