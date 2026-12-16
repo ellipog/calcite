@@ -60,13 +60,13 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `name` | `str` | O ID da nova dimensão no namespace do plugin. |
-| `settings` | `bytes` | Um composto NBT: `dimension_type`, `generator` (um gerador do jogo base ou o destino de um provedor de geração do plugin), `storage` (`anvil`, `memory` ou o destino de armazenamento de chunks de um plugin) e `seed`. |
+| `settings` | `bytes` | Um composto NBT: `dimension_type` e `generator` como strings (`generator` é um ID de configuração de ruído do jogo base), `seed` como inteiro longo e `storage` como string opcional (o padrão é `anvil`, o único armazenamento compatível). |
 
-Resultado: [`handle:world`](README.md#handles). O mundo.
+Resultado: [`handle:world`](README.md#handles). O mundo pendente.
 
 ## world_unload
 
-Descarrega um mundo criado pelo plugin após mover seus jogadores ao ponto de surgimento do mundo principal.
+Enfileira o descarregamento de um mundo criado pelo plugin na barreira de tick e retorna `pending`. Repita a chamada para consultar o resultado. `conflict` significa que o mundo está ocupado ou em uso; o plugin pode teleportar os jogadores para fora e tentar novamente. Nenhum jogador é movido, e o descarregamento só é concluído após a gravação durável dos dados.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -79,7 +79,7 @@ int32_t calcite_v1_world_unload(uint64_t ctx, uint64_t world, uint32_t save);
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | O mundo. |
-| `save` | `bool` | Se o mundo deve ser salvo antes de descarregar. |
+| `save` | `bool` | Deve ser `true`; descarregar sem salvar não é permitido. |
 
 Retorna 0 se a operação for bem-sucedida.
 

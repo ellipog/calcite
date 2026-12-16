@@ -110,7 +110,7 @@ Para o handshake, o Calcite depois divide o nome do host nos bytes NUL, onde cli
 
 As interceptações do que um cliente envia usam o orçamento para clientes do plugin, como toda chamada net para um cliente. O tempo delas conta para o que o cliente delas pode levar no tick, então uma interceptação lenta faz os pacotes seguintes desse cliente esperarem por um tick posterior, ainda na ordem em que ele os enviou, e não afeta os pacotes dos outros clientes.
 
-Se um plugin intercepta handshakes, o Calcite executa a cadeia de interceptações para no máximo 16 handshakes por tick de rede, somando todos os clientes. Quando o limite é atingido, os handshakes restantes e os pacotes seguintes aguardam. Nos ticks seguintes, os handshakes pendentes são processados na ordem em que suas conexões foram aceitas. Sem interceptação de handshakes, esse limite não se aplica.
+Se um plugin intercepta handshakes, o Calcite executa a cadeia de interceptações para no máximo 16 handshakes por tick de jogo, somando todos os clientes. Quando o limite é atingido, os handshakes restantes e os pacotes seguintes aguardam. Nos ticks seguintes, os handshakes pendentes são processados na ordem em que suas conexões foram aceitas. Sem interceptação de handshakes, esse limite não se aplica.
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |

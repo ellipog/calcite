@@ -2,6 +2,7 @@
 
 import type { EventType } from '@/lib/store/admin';
 import type { Metric } from '@/lib/store/analytics';
+import type { Source } from '@/lib/store/visits';
 import type { DraftField, ProfileField, ProjectStatus } from '@/lib/store/studio';
 import type { Badge, Capability, Target } from '@/lib/store/directory';
 
@@ -11,6 +12,7 @@ export interface StoreDict {
 	creators: { title: string; project: string; projects: string; downloads: string; website: string; discord: string; x: string; unnamed: string };
 	search: { label: string; plugins: string; ports: string; one: string; many: string };
 	featured: { plugins: string; ports: string; previous: string; next: string; viewPlugin: string; viewPort: string; preview: string };
+	event: { browse: string; browseOne: string };
 	browse: {
 		heading: string;
 		results: string;
@@ -40,6 +42,7 @@ export interface StoreDict {
 	page: {
 		downloads: string;
 		trailer: string;
+		play: string;
 		source: string;
 		homepage: string;
 		issues: string;
@@ -86,6 +89,24 @@ export interface StoreDict {
 	capabilities: Record<Capability, string>;
 	targets: Record<Target, string>;
 	gallery: { label: string; enlarge: string; shot: string; previous: string; next: string; prev: string; nextShort: string; close: string };
+	player: {
+		label: string;
+		play: string;
+		pause: string;
+		replay: string;
+		mute: string;
+		unmute: string;
+		seek: string;
+		volume: string;
+		speed: string;
+		fullscreen: string;
+		exitFullscreen: string;
+		close: string;
+		buffering: string;
+		unavailable: string;
+		resume: string;
+		fullscreenUnavailable: string;
+	};
 	units: { b: string; kb: string; mb: string };
 	admin: AdminDict;
 	studio: StudioDict;
@@ -211,7 +232,15 @@ export interface AdminDict {
 	save: string;
 	shelvesSaved: string;
 	shelfN: string;
-	problems: { shelves: string; items: string; id: string; duplicateId: string; title: string; duplicateItem: string };
+	event: string;
+	addEvent: string;
+	removeEvent: string;
+	placement: string;
+	placements: { feature: string; strip: string };
+	starts: string;
+	ends: string;
+	art: string;
+	problems: { shelves: string; items: string; id: string; duplicateId: string; title: string; duplicateItem: string; dates: string; art: string };
 }
 
 /** The creator pages: projects, releases, media, performance, profile and publishing. */
@@ -254,6 +283,12 @@ export interface StudioDict {
 	mediaRemoved: string;
 	moveUp: string;
 	moveDown: string;
+	banner: string;
+	position: string;
+	trailer: string;
+	trailerFile: string;
+	replace: string;
+	trailerProblems: Record<'type' | 'size' | 'length' | 'frame', string>;
 	fields: Record<DraftField | 'kind', string>;
 	problems: { required: string; format: string; long: string; taken: string; tags: string; commands: string };
 	chooseCategory: string;
@@ -263,6 +298,8 @@ export interface StudioDict {
 	createDraft: string;
 	saveDraft: string;
 	draftSaved: string;
+	releaseNotes: string;
+	gitTag: string;
 	unsaved: string;
 	undo: string;
 	revert: string;
@@ -282,12 +319,13 @@ export interface StudioDict {
 		export: string;
 		metric: string;
 		metrics: Record<Metric, string>;
-		notCounted: string;
+		points: string;
+		traffic: string;
+		sources: Record<Source, string>;
 		change: string;
 		chart: string;
 		thisPeriod: string;
 		lastPeriod: string;
-		downloadsLater: string;
 		events: string;
 		noEvents: string;
 		date: string;
@@ -326,6 +364,10 @@ export const STORE_EN: StoreDict = {
 		viewPort: 'View port',
 		preview: 'Preview {n}',
 	},
+	event: {
+		browse: 'Browse {n} entries',
+		browseOne: 'Browse 1 entry',
+	},
 	browse: {
 		heading: 'Browse',
 		results: 'Results',
@@ -356,6 +398,7 @@ export const STORE_EN: StoreDict = {
 		source: 'Source',
 		downloads: '{n} downloads',
 		trailer: 'Video',
+		play: 'Play video',
 		homepage: 'Homepage',
 		issues: 'Issues',
 		compatibility: 'Compatibility',
@@ -441,6 +484,24 @@ export const STORE_EN: StoreDict = {
 		prev: 'Previous',
 		nextShort: 'Next',
 		close: 'Close',
+	},
+	player: {
+		label: '{name} video',
+		play: 'Play',
+		pause: 'Pause',
+		replay: 'Replay',
+		mute: 'Mute',
+		unmute: 'Unmute',
+		seek: 'Seek',
+		volume: 'Volume',
+		speed: 'Playback speed',
+		fullscreen: 'Fullscreen',
+		exitFullscreen: 'Exit fullscreen',
+		close: 'Close video',
+		buffering: 'Buffering',
+		unavailable: 'Video unavailable',
+		resume: 'Press play to resume',
+		fullscreenUnavailable: 'Fullscreen unavailable',
 	},
 	units: { b: '{n} B', kb: '{n} KB', mb: '{n} MB' },
 	admin: {
@@ -570,6 +631,14 @@ export const STORE_EN: StoreDict = {
 		save: 'Save shelves',
 		shelvesSaved: 'Shelves saved',
 		shelfN: 'Shelf {n}',
+		event: 'Event',
+		addEvent: 'Add event',
+		removeEvent: 'Remove event',
+		placement: 'Placement',
+		placements: { feature: 'In place of the shelves', strip: 'Above the shelves' },
+		starts: 'Starts',
+		ends: 'Ends',
+		art: 'Art',
 		problems: {
 			shelves: 'At most {n} shelves',
 			items: '{shelf}: 1 to {n} plugins',
@@ -577,6 +646,8 @@ export const STORE_EN: StoreDict = {
 			duplicateId: 'Shelf ID {id} is used more than once',
 			title: '{shelf}: the {language} title needs 1 to {n} characters',
 			duplicateItem: '{shelf}: {item} is listed more than once',
+			dates: '{shelf}: give a start and an end on or after it',
+			art: '{shelf}: the art needs an https address',
 		},
 	},
 	studio: {
@@ -618,6 +689,17 @@ export const STORE_EN: StoreDict = {
 		mediaRemoved: 'Removed',
 		moveUp: 'Move image {n} up',
 		moveDown: 'Move image {n} down',
+		banner: 'Banner',
+		position: 'Position',
+		trailer: 'Video',
+		trailerFile: 'WebM file',
+		replace: 'Replace',
+		trailerProblems: {
+			type: 'The video must be a WebM file',
+			size: 'The video is over {n} MB',
+			length: 'The video is over {n} seconds',
+			frame: 'The video is larger than {w} × {h}',
+		},
 		fields: {
 			kind: 'Type',
 			id: 'Plugin ID',
@@ -652,6 +734,8 @@ export const STORE_EN: StoreDict = {
 		createDraft: 'Create draft',
 		saveDraft: 'Save draft',
 		draftSaved: 'Draft saved',
+		releaseNotes: 'Release notes',
+		gitTag: 'Git tag',
 		unsaved: 'Unsaved changes',
 		undo: 'Undo',
 		revert: 'Revert',
@@ -670,13 +754,14 @@ export const STORE_EN: StoreDict = {
 			compare: 'Compare with the period before',
 			export: 'Export CSV',
 			metric: 'Metric',
-			metrics: { downloads: 'Downloads', uploads: 'Uploads', approvals: 'Approvals', releases: 'Releases published' },
-			notCounted: 'Not counted',
+			metrics: { downloads: 'Downloads', views: 'Page views', saves: 'Saves', conversion: 'Conversion', uploads: 'Uploads', approvals: 'Approvals', releases: 'Releases published' },
+			points: '{n} pp',
+			traffic: 'Traffic sources',
+			sources: { search: 'Search', browse: 'Browse', featured: 'Featured', direct: 'Direct links' },
 			change: '{n}%',
 			chart: '{metric}, last {n} days',
 			thisPeriod: 'This period',
 			lastPeriod: 'Period before',
-			downloadsLater: 'The directory does not count downloads yet.',
 			events: 'Published releases',
 			noEvents: 'None in this period',
 			date: 'Date',

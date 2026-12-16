@@ -4,9 +4,9 @@
 /// The bundle holds the folder's plugin.toml, plugin.wasm, native/, src/, data/ and assets/, and
 /// nothing else in it. Each file is added with std.zip's Writer and its defaults, in the order of
 /// its name's bytes, dated 1980-01-01 and with mode 0o644, so the same files always pack to the
-/// same bytes. Folders get no entries of their own. A link or any other special file, a name
-/// `name_fault` refuses and names `find_clash` refuses stop the packing, so the bundle loads the
-/// same on every system.
+/// same bytes. Folders get no entries of their own, and names beginning with a dot are skipped.
+/// A link or any other special file, a name `name_fault` refuses and names `find_clash` refuses
+/// stop the packing, so the bundle loads the same on every system.
 ///
 /// The packing also stops at everything else the loader refuses a bundle for (`read_bundle_bytes`):
 /// a file in `native/` other than a library right in it (`is_native_entry`), a plugin.toml that
@@ -19,9 +19,11 @@ module plugin.pack
 import plugin.bundle.{BUNDLE_EXT, BUNDLE_MAX, MANIFEST, NAME_MAX, NAME_PART_MAX, NameClash, NameFault, WASM_ENTRY, entry_max, find_clash, is_native_entry, name_fault}
 import plugin.directory_inspect.{UPLOAD_ENTRIES_MAX, UPLOAD_MANIFEST_MAX, UPLOAD_MAX}
 import plugin.escape.{escaped}
-import server.i18n.{Locale, pack_bundle_too_large, pack_changed, pack_clash, pack_clash_case, pack_clash_folder, pack_clash_folder_case, pack_directory_refuses, pack_file_too_large, pack_gone, pack_manifest_not_utf8, pack_name, pack_name_character, pack_name_device, pack_name_dot, pack_name_empty, pack_name_empty_part, pack_name_long, pack_name_long_part, pack_no_manifest, pack_not_a_file, pack_not_a_folder, pack_not_native, pack_over_files, pack_over_manifest, pack_over_size, pack_over_unpacked, pack_read, pack_too_large, pack_too_many, pack_write}
+import plugin.manifest.{CALCITE_NAMESPACE, reserved_namespace}
+import server.i18n.{Locale, pack_bundle_too_large, pack_changed, pack_clash, pack_clash_case, pack_clash_folder, pack_clash_folder_case, pack_directory_refuses, pack_file_too_large, pack_gone, pack_manifest_not_utf8, pack_name, pack_name_character, pack_name_device, pack_name_dot, pack_name_empty, pack_name_empty_part, pack_name_long, pack_name_long_part, pack_no_manifest, pack_not_a_file, pack_not_a_folder, pack_not_native, pack_over_files, pack_over_manifest, pack_over_size, pack_over_unpacked, pack_read, pack_too_large, pack_too_many, pack_write, plugin_refused, plugin_why_reserved_calcite, plugin_why_reserved_vanilla}
 import std.fs.{File, FsError, Kind, create_new, kind, list, open_read, real_path, remove_file, rename_synced}
 import std.path.{file_name, join}
+import std.toml
 import std.zip.{Writer}
 
 /// The most files a bundle may have, below the count at which std.zip's Writer turns to Zip64.
@@ -39,6 +41,7 @@ pub enum PackError {
     NoManifest
     /// The folder's plugin.toml isn't UTF-8.
     ManifestNotUtf8
+    ReservedId(String)
     /// The entry the bundle would have, by its name there, is a link or another kind of file than
     /// a bundle can hold there.
     NotAFile(String)
@@ -97,6 +100,7 @@ pub fn describe(loc: Locale, e: PackError) -> String {
         PackError.NotAFolder(path) => pack_not_a_folder(loc, escaped(path.copy())),
         PackError.NoManifest => pack_no_manifest(loc),
         PackError.ManifestNotUtf8 => pack_manifest_not_utf8(loc),
+        PackError.ReservedId(id) => plugin_refused(loc, String(MANIFEST), if id == CALCITE_NAMESPACE { plugin_why_reserved_calcite(loc) } else { plugin_why_reserved_vanilla(loc) }),
         PackError.NotAFile(name) => pack_not_a_file(loc, escaped(name.copy())),
         PackError.NotNative(name) => pack_not_native(loc, escaped(name.copy())),
         PackError.Name(name, fault) => pack_name(loc, escaped(name.copy()), fault_words(loc, fault)),
@@ -184,7 +188,7 @@ pub fn pack_folder(folder: String, limit: u64 = BUNDLE_MAX) -> Packed ! PackErro
         let disk = join(folder.copy(), String(top))
         match kind(disk.copy()) {
             ok(none) => {},
-            ok(some(Kind.Dir)) => try gather(disk, String(top), mut names),
+            ok(some(Kind.Dir)) => try gather(disk, String(top), mut names, true),
             ok(_) => fail PackError.NotAFile("{top}/"),
             err(e) => fail PackError.Read(disk, "{e}"),
         }
@@ -205,8 +209,13 @@ pub fn pack_folder(folder: String, limit: u64 = BUNDLE_MAX) -> Packed ! PackErro
         total += u64(bytes.len())
         if name == MANIFEST {
             manifest = u64(bytes.len())
-            if String.from_utf8(bytes.copy()) == none {
+            let source = String.from_utf8(bytes.copy()) else {
                 fail PackError.ManifestNotUtf8
+            }
+            if let ok(doc) = toml.parse(source) {
+                if let id = doc.get("id")?.as_str() {
+                    if reserved_namespace(id.copy()) { fail PackError.ReservedId(id) }
+                }
             }
         }
         w.add(name.copy(), bytes)
@@ -246,6 +255,11 @@ fn read_open(file: File, disk: own String, name: String, left: u64, max: u64) ->
         ok(n) => n,
         err(e) => return (List<u8>(), some(PackError.Read(disk, "{e}"))),
     }
+    return read_sized(file, disk, name, left, max, size)
+}
+
+/// Reads a bundle entry after its size has been measured from the open file.
+pub fn read_sized(file: File, disk: own String, name: String, left: u64, max: u64, size: u64) -> (List<u8>, PackError?) {
     let cap = entry_max(name)
     if size > cap {
         return (List<u8>(), some(PackError.FileTooLarge(name.copy(), cap)))
@@ -266,7 +280,7 @@ fn read_open(file: File, disk: own String, name: String, left: u64, max: u64) ->
 
 // Adds to `names` the files in the folder `disk`, which the bundle names `inside`, and in every
 // folder in it.
-pub fn gather(disk: String, inside: String, names: mut List<String>) ! PackError {
+pub fn gather(disk: String, inside: String, names: mut List<String>, skip_dotfiles: bool = false) ! PackError {
     if let fault = name_fault("{inside}/") {
         fail PackError.Name("{inside}/", fault)
     }
@@ -275,6 +289,7 @@ pub fn gather(disk: String, inside: String, names: mut List<String>) ! PackError
         err(e) => fail PackError.Read(disk.copy(), "{e}"),
     }
     for name in found {
+        if skip_dotfiles and name.starts_with(".") { continue }
         let at = join(disk.copy(), name.copy())
         let entry = "{inside}/{name}"
         match kind(at.copy()) {
@@ -290,7 +305,7 @@ pub fn gather(disk: String, inside: String, names: mut List<String>) ! PackError
                     fail PackError.TooMany
                 }
             },
-            ok(some(Kind.Dir)) => try gather(at, entry, mut names),
+            ok(some(Kind.Dir)) => try gather(at, entry, mut names, skip_dotfiles),
             ok(some(_)) => fail PackError.NotAFile(entry),
             ok(none) => fail PackError.Gone(at),
             err(e) => fail PackError.Read(at, "{e}"),
