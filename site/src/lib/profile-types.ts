@@ -93,6 +93,9 @@ export interface ProfileSummary {
 	spike_count: number;
 	spike_threshold_ms: number;
 	total_work_ns: number;
+	plugin_ns?: number;
+	plugin_share?: number;
+	plugin_between_ns?: number;
 }
 
 export interface ProfilePhase {
@@ -165,6 +168,7 @@ export interface ProfileTick {
 	ns: number;
 	flags: number;
 	p: number[];
+	plugin_ns?: number;
 }
 
 export interface ProfileSpike {
@@ -174,6 +178,37 @@ export interface ProfileSpike {
 	flags: number;
 	dominant: string;
 	p: number[];
+	plugin_ns?: number;
+	plugin?: string;
+	plugin_top_ns?: number;
+	handler?: string;
+	handler_ns?: number;
+}
+
+interface ProfilePluginStats {
+	calls: number;
+	self_ns: number;
+	max_ns: number;
+	budget_hits: number;
+	faults: number;
+}
+
+export interface ProfilePluginHandler extends ProfilePluginStats {
+	handler: string;
+}
+
+export interface ProfilePlugin extends ProfilePluginStats {
+	id: string;
+	version: string;
+	runtime: string;
+	enabled: boolean;
+	ms_per_tick: number;
+	heap_bytes: number;
+	worker_calls: number;
+	worker_ns: number;
+	worker_budget_hits: number;
+	worker_faults: number;
+	handlers: ProfilePluginHandler[];
 }
 
 export interface CalciteProfile {
@@ -197,6 +232,7 @@ export interface CalciteProfile {
 	worldgen: ProfileWorldgen;
 	ticks: ProfileTick[];
 	spikes: ProfileSpike[];
+	plugins?: ProfilePlugin[];
 }
 
 export type ProfileMode = 'ephemeral' | 'shared' | 'local';
@@ -245,6 +281,25 @@ function sanitizePhasesArr(raw: unknown): number[] {
 		out.push(Math.max(0, num(arr[i])));
 	}
 	return out;
+}
+
+function optionalNumbers<K extends string>(raw: Partial<Record<K, unknown>>, keys: readonly K[]): Partial<Record<K, number>> {
+	const out: Partial<Record<K, number>> = {};
+	for (const key of keys) {
+		const value = raw[key];
+		if (typeof value === 'number' && Number.isFinite(value)) out[key] = Math.max(0, value);
+	}
+	return out;
+}
+
+function pluginStats(raw: Record<string, unknown>): ProfilePluginStats {
+	return {
+		calls: Math.max(0, Math.floor(num(raw.calls))),
+		self_ns: Math.max(0, num(raw.self_ns)),
+		max_ns: Math.max(0, num(raw.max_ns)),
+		budget_hits: Math.max(0, Math.floor(num(raw.budget_hits))),
+		faults: Math.max(0, Math.floor(num(raw.faults))),
+	};
 }
 
 /** Validates and strips any unknown fields from a raw parsed JSON value. Returns null if invalid. */
@@ -320,6 +375,7 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 			ns: Math.max(0, num(t.ns)),
 			flags: Math.floor(num(t.flags)) & 0xff,
 			p: sanitizePhasesArr(t.p),
+			...optionalNumbers(t, ['plugin_ns']),
 		}));
 
 	const spikes: ProfileSpike[] = (Array.isArray(raw.spikes) ? raw.spikes.slice(0, 128) : [])
@@ -331,7 +387,32 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 			flags: Math.floor(num(sp.flags)) & 0xff,
 			dominant: str(sp.dominant, 'other', 48),
 			p: sanitizePhasesArr(sp.p),
+			...optionalNumbers(sp, ['plugin_ns', 'plugin_top_ns', 'handler_ns']),
+			...(typeof sp.plugin === 'string' && { plugin: str(sp.plugin, '', 128) }),
+			...(typeof sp.handler === 'string' && { handler: str(sp.handler, '', 128) }),
 		}));
+
+	const plugins: ProfilePlugin[] | undefined = Array.isArray(raw.plugins)
+		? raw.plugins.slice(0, 300).filter(isObj).map((p) => ({
+			...pluginStats(p),
+			id: str(p.id, 'unknown', 128),
+			version: str(p.version, '', 64),
+			runtime: str(p.runtime, '', 32),
+			enabled: p.enabled === true,
+			ms_per_tick: Math.max(0, num(p.ms_per_tick)),
+			heap_bytes: Math.max(0, num(p.heap_bytes)),
+			worker_calls: Math.max(0, Math.floor(num(p.worker_calls))),
+			worker_ns: Math.max(0, num(p.worker_ns)),
+			worker_budget_hits: Math.max(0, Math.floor(num(p.worker_budget_hits))),
+			worker_faults: Math.max(0, Math.floor(num(p.worker_faults))),
+			handlers: (Array.isArray(p.handlers) ? p.handlers.slice(0, 128) : []).filter(isObj).map((h) => ({
+				...pluginStats(h),
+				handler: str(h.handler, 'unknown', 128),
+			})),
+		}))
+		: undefined;
+	const pluginSummary = optionalNumbers(sum, ['plugin_ns', 'plugin_share', 'plugin_between_ns']);
+	if (pluginSummary.plugin_share !== undefined) pluginSummary.plugin_share = Math.min(100, pluginSummary.plugin_share);
 
 	return {
 		format: 'calcite-profile',
@@ -376,6 +457,7 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 			spike_count: Math.max(0, Math.floor(num(sum.spike_count))),
 			spike_threshold_ms: Math.max(1, num(sum.spike_threshold_ms, 50)),
 			total_work_ns: Math.max(0, num(sum.total_work_ns)),
+			...pluginSummary,
 		},
 		phases,
 		tree: sanitizeTree(raw.tree),
@@ -394,6 +476,7 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 		},
 		ticks,
 		spikes,
+		...(plugins && { plugins }),
 	};
 }
 

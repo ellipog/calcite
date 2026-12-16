@@ -58,6 +58,7 @@ As escritas recebem flags [`BlockUpdate`](../../../../../docs/plugins/api/types.
 | `blocks_write(world, box, states, flags)` | Define todos os estados em uma caixa, na mesma ordem, cada um como `block_set` o define. No máximo 4.096 blocos. | `bad_argument` para mais de 4.096 blocos, um lado invertido ou estados que não têm 4 bytes por bloco. Qualquer recusa que `block_set` daria a um dos blocos recusa a caixa inteira, e nada é definido. |
 | `block_entity_nbt_read(world, pos)` | O NBT de uma entidade de bloco, como `/data get block` o mostra. | `unsupported`. |
 | `block_entity_nbt_merge(world, pos, nbt)` | Mescla NBT em uma entidade de bloco, como `/data merge block` faz, e a envia aos clientes. | `unsupported`. |
+| `container_set_loot_table(world, pos, table, seed)` | Define a tabela de saque ainda não gerada e a semente de um contêiner carregado nesta região, como `/data merge block`. Requer `world_write`. Chame depois de `block_set` para configurar um contêiner recém-colocado na mesma chamada. Zero usa a fonte aleatória normal. | `bad_argument` se o ID for inválido ou o bloco não aceitar uma tabela de saque. |
 
 ## Quando os blocos são definidos {#when-blocks-are-set}
 

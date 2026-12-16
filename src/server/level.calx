@@ -1795,6 +1795,9 @@ pub struct Level {
     light_pending: LightThread? = none
     light_here: LightService? = none
     light_asks: Deque<LightAsk>? = none
+    urgent_chunk_wait: List<i64> = List<i64>()
+    forward_chunks: List<i64> = List<i64>()
+    urgent_gen_wait: List<i64> = List<i64>()
     light_eager: bool = false
     light_sent: u64 = 0
     light_covered: u64 = 0
@@ -2387,6 +2390,10 @@ pub struct Level {
     // a sequence of their own, as vanilla's `threadSafeRandom` is seeded as the server starts
     // (CAL-125).
     block_events: List<BlockEvent> = List<BlockEvent>()
+    // The next block event to run in `block_events`, those before it done; and the keys of the
+    // waiting events whose place hasn't moved, as `event_waiting` finds them (D593).
+    block_events_head: usize = 0
+    block_events_seen: Set<(i32, i32, i32, u32, i32, i32)> = Set<(i32, i32, i32, u32, i32, i32)>()
     // The bells rung by the block events run, whose block entities find who hears them, which the
     // level's entities do (CAL-160).
     rung: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
@@ -9555,13 +9562,21 @@ impl Level {
         let some_env = self.env.copy()
         let shared = some_env else {
             self.block_events.clear()
+            self.block_events_head = 0
+            self.block_events_seen.clear()
             return false
         }
         let Env { facts: f, .. } = shared.value
-        if self.block_events.is_empty() {
+        if self.block_events_head >= self.block_events.len() {
+            self.block_events.clear()
+            self.block_events_head = 0
             return false
         }
-        let e = self.block_events.remove(0)
+        let e = self.block_events[self.block_events_head]
+        self.block_events_head += 1
+        if not e.moved {
+            self.block_events_seen.remove((e.x, e.y, e.z, e.block, e.b0, e.b1))
+        }
         if not self.dm.in_block_ticking_range(ChunkPos { x: e.x >> 4, z: e.z >> 4 }.pack()) {
             self.block_events_later.push(e)
             return true
@@ -10537,18 +10552,31 @@ impl Level {
         if self.event_waiting(e) {
             return
         }
+        if not e.moved {
+            self.block_events_seen.insert((e.x, e.y, e.z, e.block, e.b0, e.b1))
+        }
+        self.compact_block_events()
         self.block_events.push(e)
+    }
+
+    // Drops done events once they are half the list, keeping memory bounded when events are
+    // added and stepped over many ticks.
+    fn compact_block_events(mut self) {
+        if self.block_events_head == 0 or self.block_events_head * 2 < self.block_events.len() {
+            return
+        }
+        var kept = List<BlockEvent>()
+        for i in self.block_events_head..self.block_events.len() {
+            kept.push(self.block_events[i])
+        }
+        self.block_events = kept
+        self.block_events_head = 0
     }
 
     // Whether the same event as `e` is waiting, of those whose place hasn't moved since they were
     // kept (D593).
     fn event_waiting(self, e: BlockEvent) -> bool {
-        for w in self.block_events {
-            if not w.moved and w.x == e.x and w.y == e.y and w.z == e.z and w.block == e.block and w.b0 == e.b0 and w.b1 == e.b1 {
-                return true
-            }
-        }
-        return false
+        return self.block_events_seen.contains((e.x, e.y, e.z, e.block, e.b0, e.b1))
     }
 
     // `BoundTickingBlockEntity.tick`'s `isTicking` and `shouldTickBlocksAt`: whether a block
@@ -17027,12 +17055,20 @@ impl Level {
         let (x0, y0, z0) = min
         let (x1, y1, z1) = max
         var kept = List<BlockEvent>()
-        for e in self.block_events {
+        for i in self.block_events_head..self.block_events.len() {
+            let e = self.block_events[i]
             if not (e.x >= x0 and e.x <= x1 and e.y >= y0 and e.y <= y1 and e.z >= z0 and e.z <= z1) {
                 kept.push(e)
             }
         }
         self.block_events = kept
+        self.block_events_head = 0
+        self.block_events_seen.clear()
+        for e in self.block_events {
+            if not e.moved {
+                self.block_events_seen.insert((e.x, e.y, e.z, e.block, e.b0, e.b1))
+            }
+        }
     }
 
     /// Sets the block entity at x, y, z's `key` to `value` and sends the block again, as a block
@@ -18542,6 +18578,33 @@ impl Level {
         self.light_parked = parked
     }
 
+    pub fn prioritize_forward_chunks(mut self, keys: own List<i64>) {
+        self.dm.prioritize_forward_chunks(keys)
+        if let j = mut self.jobs {
+            j.prioritize_forward_chunks(keys.copy())
+        }
+        if self.light_to != none {
+            self.send_light(LightAsk.ForwardChunks(keys.copy()))
+            self.wake_light()
+        }
+        self.forward_chunks = keys
+    }
+
+    pub fn prioritize_chunk_wait(mut self, keys: own List<i64>, generation: own List<i64>) -> (List<i64>, List<i64>) {
+        if let j = mut self.jobs {
+            j.prioritize_chunk_wait(generation.copy())
+        }
+        if self.light_to != none {
+            self.send_light(LightAsk.ChunkWait(keys.copy()))
+            self.wake_light()
+        }
+        let previous = self.urgent_chunk_wait.copy()
+        let old_generation = self.urgent_gen_wait.copy()
+        self.urgent_chunk_wait = keys
+        self.urgent_gen_wait = generation
+        return (previous, old_generation)
+    }
+
     /// The main thread wakes: what light's been told goes to its thread, if it has one, as
     /// `tryScheduleUpdate` schedules light's work (CAL-183).
     pub fn wake_light(mut self) {
@@ -18969,6 +19032,14 @@ impl Level {
     fn light_lost(mut self, covered: u64) {
         if self.light_closing {
             return
+        }
+        if not self.urgent_chunk_wait.is_empty() {
+            let priority = self.urgent_chunk_wait.copy()
+            self.send_light(LightAsk.ChunkWait(priority))
+        }
+        if not self.forward_chunks.is_empty() {
+            let priority = self.forward_chunks.copy()
+            self.send_light(LightAsk.ForwardChunks(priority))
         }
         var told = List<i64>()
         for (k, at) in self.came_at {
@@ -23118,6 +23189,10 @@ impl BlockLevel for Level {
             return
         }
         let moved = ex != x or ey != y or ez != z
+        if not moved {
+            self.block_events_seen.insert((ex, ey, ez, block, b0, b1))
+        }
+        self.compact_block_events()
         self.block_events.push(BlockEvent { x: ex, y: ey, z: ez, block: block, b0: b0, b1: b1, moved: moved })
     }
 

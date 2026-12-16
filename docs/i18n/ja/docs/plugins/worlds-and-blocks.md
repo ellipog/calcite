@@ -58,6 +58,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `blocks_write(world, box, states, flags)` | 同じ順序で、ボックス内のすべてのステートを設定します。各ブロックは `block_set` と同じように設定されます。最大 4,096 ブロックです。 | 4,096 ブロックを超える場合、辺の向きが逆の場合、ステートが 1 ブロックあたり 4 バイトでない場合は `bad_argument`。いずれかのブロックに `block_set` が返すはずの拒否があれば、ボックス全体が拒否され、何も設定されません。 |
 | `block_entity_nbt_read(world, pos)` | `/data get block` で表示されるブロックエンティティの NBT。 | `unsupported`。 |
 | `block_entity_nbt_merge(world, pos, nbt)` | `/data merge block` と同じように NBT をブロックエンティティにマージし、クライアントに送信します。 | `unsupported`。 |
+| `container_set_loot_table(world, pos, table, seed)` | `/data merge block` と同様に、このリージョンに読み込まれたコンテナブロックの未生成の戦利品テーブルとシードを設定する。`world_write` が必要。同じ呼び出しの `block_set` の後で使うと、設置したばかりのコンテナに設定できる。シードが 0 なら通常の乱数を使う。 | 無効な ID、または戦利品テーブルを持てないブロックでは `bad_argument`。 |
 
 ## ブロックが設定されるタイミング {#when-blocks-are-set}
 

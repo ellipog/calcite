@@ -75,6 +75,12 @@ fn invalid_params(data: own String) -> RpcError {
     return RpcError { code: Code.InvalidParams, data: some(data) }
 }
 
+impl From<String> for RpcError {
+    fn from(value: own String) -> RpcError {
+        return invalid_params(value)
+    }
+}
+
 /// The text of `value` as Gson's `JsonElement.toString` writes it.
 pub fn text(value: Json) -> String {
     var w = JsonWriter.new()
@@ -846,38 +852,11 @@ fn read_players(v: Json) -> List<PlayerDto> ! String {
 
 /// `UUID.fromString`, with the message of the exception it throws.
 pub fn parse_uuid(s: String) -> Uuid ! String {
-    if s.len() > 36 {
+    if s.utf16_len() > 36 {
         fail String("UUID string too large")
     }
-    var dashes = List<usize>()
-    for i in 0..s.len() {
-        if s.byte_at(i) == 45 {
-            dashes.push(i)
-        }
-    }
-    if dashes.len() != 4 {
-        fail "Invalid UUID string: {s}"
-    }
-    let parts = [s[..dashes[0]], s[dashes[0] + 1..dashes[1]], s[dashes[1] + 1..dashes[2]], s[dashes[2] + 1..dashes[3]], s[dashes[3] + 1..]]
-    var values = List<i64>()
-    for p in parts {
-        if p.is_empty() or p.len() > 16 {
-            fail "Invalid UUID string: {s}"
-        }
-        var v: i64 = 0
-        for i in 0..p.len() {
-            let c = p.byte_at(i)
-            let d: i64 = if c >= 48 and c <= 57 { i64(c - 48) } else if c >= 97 and c <= 102 { i64(c - 87) } else if c >= 65 and c <= 70 { i64(c - 55) } else { -1 }
-            if d < 0 {
-                fail "Invalid UUID string: {s}"
-            }
-            v = (v << 4) | d
-        }
-        values.push(v)
-    }
-    let most = ((values[0] & 0xFFFFFFFF) << 32) | ((values[1] & 0xFFFF) << 16) | (values[2] & 0xFFFF)
-    let least = ((values[3] & 0xFFFF) << 48) | (values[4] & 0xFFFFFFFFFFFF)
-    return Uuid.new(most, least)
+    let u = Uuid.parse(s.copy()) else fail "Invalid UUID string: {s}"
+    return u
 }
 
 /// A time as Java's `Instant` holds it: seconds since 1970, and nanoseconds into the second.
@@ -892,9 +871,17 @@ impl Instant {
         return Instant { seconds: ms.floor_div(1000), nanos: i32.wrap(ms.floor_mod(1000)) * 1000000 }
     }
 
-    /// `Date.from`: its milliseconds since 1970.
-    pub fn millis(self) -> i64 {
-        return self.seconds * 1000 + i64(self.nanos / 1000000)
+    /// `Date.from`: its milliseconds since 1970, or the overflow `Instant.toEpochMilli` throws
+    /// when the instant is past the range a `long` holds.
+    pub fn millis(self) -> i64 ! String {
+        if self.seconds < 0 and self.nanos > 0 {
+            let scaled = (self.seconds + 1).checked_mul(1000) else fail String("java.lang.ArithmeticException: long overflow")
+            let total = scaled.checked_add(i64(self.nanos / 1000000) - 1000) else fail String("java.lang.ArithmeticException: long overflow")
+            return total
+        }
+        let scaled = self.seconds.checked_mul(1000) else fail String("java.lang.ArithmeticException: long overflow")
+        let total = scaled.checked_add(i64(self.nanos / 1000000)) else fail String("java.lang.ArithmeticException: long overflow")
+        return total
     }
 }
 
@@ -1850,15 +1837,12 @@ pub fn call<A: Admin>(api: mut A, name: String, params: Json?, client: i32) -> J
             }
         }
     }
-    return match run(mut api, name, given, client) {
-        ok(r) => r,
-        err(e) => fail invalid_params(e),
-    }
+    return try run(mut api, name, given, client)
 }
 
 // The service behind the method, with its parameter; a parameter that doesn't read fails with
 // DFU's message.
-fn run<A: Admin>(api: mut A, name: String, p: Json?, client: i32) -> Json ! String {
+fn run<A: Admin>(api: mut A, name: String, p: Json?, client: i32) -> Json ! RpcError {
     let v = p.copy() ?? Json.Null
     if name == "allowlist" {
         return allowlist_json(api)
@@ -1914,7 +1898,7 @@ fn run<A: Admin>(api: mut A, name: String, p: Json?, client: i32) -> Json ! Stri
         let bans = try read_user_bans(v)
         for b in bans {
             let n = api.rpc_user(b.player.id, b.player.name.copy()) else continue
-            let ban = UserBan { named: n.copy(), reason: b.reason.copy(), source: b.source.copy() ?? String("Management server"), expires: millis_of(b.expires) }
+            let ban = UserBan { named: n.copy(), reason: b.reason.copy(), source: b.source.copy() ?? String("Management server"), expires: try millis_of(b.expires) }
             add_ban(mut api, ban, client)
         }
         return bans_json(api)
@@ -1937,7 +1921,7 @@ fn run<A: Admin>(api: mut A, name: String, p: Json?, client: i32) -> Json ! Stri
         }
         for k in target {
             if not current.contains(k) {
-                add_ban(mut api, UserBan { named: k.n.copy(), reason: k.reason.copy(), source: k.source.copy(), expires: millis_of(k.expires) }, client)
+                add_ban(mut api, UserBan { named: k.n.copy(), reason: k.reason.copy(), source: k.source.copy(), expires: try millis_of(k.expires) }, client)
             }
         }
         return bans_json(api)
@@ -1971,7 +1955,7 @@ fn run<A: Admin>(api: mut A, name: String, p: Json?, client: i32) -> Json ! Stri
                 }
             }
             let address = ip else continue
-            let ban = IpBan { ip: address.copy(), reason: b.reason.copy(), source: b.source.copy() ?? String("Management server"), expires: millis_of(b.expires) }
+            let ban = IpBan { ip: address.copy(), reason: b.reason.copy(), source: b.source.copy() ?? String("Management server"), expires: try millis_of(b.expires) }
             api.rpc_log(client, "Add ip '{address}' to ban list")
             api.rpc_ban_ip(ban)
             for id in api.rpc_players_from(address) {
@@ -2000,7 +1984,7 @@ fn run<A: Admin>(api: mut A, name: String, p: Json?, client: i32) -> Json ! Stri
         for k in target {
             if not current.contains(k) {
                 api.rpc_log(client, "Add ip '{k.ip}' to ban list")
-                api.rpc_ban_ip(IpBan { ip: k.ip.copy(), reason: k.reason.copy(), source: k.source.copy(), expires: millis_of(k.expires) })
+                api.rpc_ban_ip(IpBan { ip: k.ip.copy(), reason: k.reason.copy(), source: k.source.copy(), expires: try millis_of(k.expires) })
             }
         }
         for k in target {
@@ -2307,9 +2291,13 @@ fn add_ban<A: Admin>(api: mut A, ban: UserBan, client: i32) {
     }
 }
 
-fn millis_of(i: Instant?) -> i64? {
+fn millis_of(i: Instant?) -> i64? ! RpcError {
     let at = i else return none
-    return some(at.millis())
+    let ms = match at.millis() {
+        ok(ms) => ms,
+        err(_) => fail RpcError { code: Code.Internal, data: none },
+    }
+    return some(ms)
 }
 
 fn instant_of(ms: i64?) -> Instant? {

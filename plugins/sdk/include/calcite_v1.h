@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 164u
+#define CALCITE_V1_FN_COUNT 168u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1104,6 +1104,10 @@ typedef struct CalciteHostV1 {
     int32_t (*path_block_type_set)(void* host, uint64_t ctx, uint32_t state, uint32_t path_type);
     int32_t (*packet_intercept_for)(void* host, uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
     int32_t (*provider_claim_ops)(void* host, uint64_t ctx, uint64_t provider, uint32_t ops);
+    int32_t (*worldgen_sections_read)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*worldgen_sections_write)(void* host, uint64_t ctx, const uint8_t* sections_ptr, size_t sections_len);
+    int32_t (*player_heal)(void* host, uint64_t ctx, uint64_t player, float amount);
+    int32_t (*container_set_loot_table)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
     int32_t (*player_play_sound)(void* host, uint64_t ctx, uint64_t player, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
     int32_t (*player_particles)(void* host, uint64_t ctx, uint64_t player, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
 } CalciteHostV1;
@@ -1727,12 +1731,30 @@ CALCITE_V1_IMPORT("packet_intercept_for") int32_t calcite_v1_packet_intercept_fo
  * isn't this plugin's returns `stale_handle`. (ID 161)
  */
 CALCITE_V1_IMPORT("provider_claim_ops") int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t ops);
+/* Reads every section of the chunk stage in one call, including the stage's pending writes. (ID
+ * 162)
+ */
+CALCITE_V1_IMPORT("worldgen_sections_read") int32_t calcite_v1_worldgen_sections_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Stages a replacement for every section in one call. An invalid record leaves all pending writes
+ * unchanged. (ID 163)
+ */
+CALCITE_V1_IMPORT("worldgen_sections_write") int32_t calcite_v1_worldgen_sections_write(uint64_t ctx, const uint8_t* sections_ptr, size_t sections_len);
+/* Heals a living player in this region after a successful call, clamped to their current maximum
+ * health. The normal player tick sends any changed health to the client. (ID 164)
+ */
+CALCITE_V1_IMPORT("player_heal") int32_t calcite_v1_player_heal(uint64_t ctx, uint64_t player, float amount);
+/* Sets the unrolled loot table and seed of a loaded block container in this region. Applies as a
+ * block entity data change in block write order after a successful call, replacing its stored
+ * items. Loot is rolled normally on first access. The same call may place the container first with
+ * block_set. (ID 165)
+ */
+CALCITE_V1_IMPORT("container_set_loot_table") int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
 /* Sends a sound only to this player in the calling region, without a server-side distance check.
- * (ID 162)
+ * (ID 166)
  */
 CALCITE_V1_IMPORT("player_play_sound") int32_t calcite_v1_player_play_sound(uint64_t ctx, uint64_t player, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
 /* Sends particles only to this player in the calling region, without a server-side distance check.
- * Particle types that need options return `unsupported`. (ID 163)
+ * Particle types that need options return `unsupported`. (ID 167)
  */
 CALCITE_V1_IMPORT("player_particles") int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
 

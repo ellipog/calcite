@@ -104,6 +104,8 @@ Cada paquete que envía un cliente pasa por todas las intercepciones de su tipo 
 
 Un reemplazo de un paquete que envía un cliente debe leerse como exactamente un paquete de su tipo, tal como lo lee Calcite. Uno que no se lee así se ignora, el paquete sigue como estaba, y el registro del servidor lo indica la primera vez que lo hace cada intercepción. Un paquete de juego que Calcite aún no lee acepta cualquier cuerpo.
 
+Los reemplazos de paquetes de juego también pasan las comprobaciones normales del códec, incluidas las de los clics en contenedores y las pilas del inventario creativo. Las intercepciones posteriores ven el último cuerpo aceptado.
+
 Para el handshake, Calcite divide después el nombre de host en los bytes NUL, donde los clientes de Forge y NeoForge añaden marcadores como `FML3`. El reenvío moderno de Velocity llega más tarde, en el inicio de sesión, y estas llamadas no lo tocan.
 
 Las intercepciones de lo que envía un cliente usan el presupuesto para clientes del plugin, como toda llamada net para un cliente. Su tiempo cuenta para lo que puede tardar su cliente en el tick, así que una intercepción lenta hace que los paquetes posteriores de ese cliente esperen a un tick posterior, todavía en el orden en que los envió, y no afecta a los paquetes de los demás clientes.

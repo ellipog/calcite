@@ -1,6 +1,18 @@
 import type { ClientDict } from './client-en';
 
 export const CLIENT_ES: ClientDict = {
+	profilePlugins: {
+		plugin: 'Plugin',
+		time: 'Tiempo de plugins en los ticks',
+		share: 'Proporción del trabajo de los ticks',
+		handler: 'Manejador',
+		total: 'Total',
+		calls: 'Llamadas',
+		selfTime: 'Tiempo propio',
+		longestCall: 'Llamada más larga',
+		budgetHits: 'Excesos de presupuesto',
+		faults: 'Fallos',
+	},
 	tools: {
 		plan: 'Tiempo de pregeneración', radius: 'Radio del cuadrado en bloques', estimate: 'Estimación basada en las mediciones seleccionadas. El disco, el terreno y los jugadores conectados pueden cambiar el resultado.',
 		search: 'Buscar redstone, proxies, locate…', tests: 'Escenarios de prueba', differences: 'Diferencias', empty: 'Sin resultados. Esto no significa que la función no sea compatible.',

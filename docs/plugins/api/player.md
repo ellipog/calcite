@@ -473,13 +473,32 @@ int32_t calcite_v1_player_set_abilities(uint64_t ctx, uint64_t player, const uin
 
 Returns 0 on success.
 
+## player_heal
+
+Heals a living player in this region after a successful call, clamped to their current maximum health. The normal player tick sends any changed health to the client.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 164 | 1.0 | region | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_heal(uint64_t ctx, uint64_t player, float amount);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `amount` | `f32` | Finite, nonnegative health points to add. Does not revive a dead player. |
+
+Returns 0 on success.
+
 ## player_play_sound
 
 Sends a sound only to this player in the calling region, without a server-side distance check.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 162 | 1.0 | region | none | `core` | version-resilient |
+| 166 | 1.0 | region | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_play_sound(uint64_t ctx, uint64_t player, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
@@ -501,7 +520,7 @@ Sends particles only to this player in the calling region, without a server-side
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 163 | 1.0 | region | none | `core` | version-resilient |
+| 167 | 1.0 | region | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
