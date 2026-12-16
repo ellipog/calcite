@@ -9,6 +9,7 @@ import type { Badge, Capability, Target } from '@/lib/store/directory';
 export interface StoreDict {
 	meta: { title: string; description: string };
 	tabs: { plugins: string; ports: string; label: string };
+	creators: { title: string; project: string; projects: string; downloads: string; website: string; discord: string; x: string; unnamed: string };
 	search: { label: string; plugins: string; ports: string; one: string; many: string };
 	featured: { plugins: string; ports: string; previous: string; next: string; viewPlugin: string; viewPort: string; preview: string };
 	browse: {
@@ -296,6 +297,7 @@ export interface StudioDict {
 export const STORE_EN: StoreDict = {
 	meta: { title: 'Plugin store', description: 'Plugins and mod ports for Calcite servers.' },
 	tabs: { plugins: 'Plugins', ports: 'Mod Ports', label: 'Directory sections' },
+	creators: { title: 'Creators', project: '1 project', projects: '{n} projects', downloads: 'Downloads', website: 'Website', discord: 'Discord', x: 'X', unnamed: 'Creator' },
 	search: { label: 'Search', plugins: 'Search plugins', ports: 'Search mod ports', one: '{n} match', many: '{n} matches' },
 	featured: {
 		plugins: 'Featured plugins',

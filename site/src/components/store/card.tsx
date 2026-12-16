@@ -11,7 +11,7 @@ import { SaveButton, StatusText, Tags } from './parts';
 import { cameFrom, type Source } from '@/lib/store/visits';
 
 /** A project in a list, with `source` where opening it counts its page view from. */
-export function Card({ project, saved, onSave, onTag, source }: { project: Project; saved: boolean; onSave: () => void; onTag: (tag: string) => void; source?: Source }) {
+export function Card({ project, saved, onSave, onTag, source }: { project: Project; saved: boolean; onSave: () => void; onTag?: (tag: string) => void; source?: Source }) {
 	const { d, intl, href, asOf } = useStore();
 	const latest = project.releases[0];
 	return (

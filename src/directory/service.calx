@@ -52,11 +52,11 @@ import directory.online_key.{OnlineKey}
 import directory.public_blobs.{PublicBlobs}
 import directory.mcp
 import directory.remote_blobs.{Credentials, RemoteBlobs}
-import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, activity_days, activity_json, answer, bearer, blob, blob_head, body_json, decision_in, details_json, document, empty_profile, event_in, forced_in, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, too_busy, upload_json, view_source, wrapped}
+import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, bearer, blob, blob_head, body_json, decision_in, details_json, document, empty_profile, event_in, forced_in, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, too_busy, upload_json, view_source, wrapped}
 import directory.sessions.{CreatorKey, SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, cookie, set_cookie}
 import directory.settings.{Account, Backend, CiSettings, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
-import directory.sign_in.{SignIn, account_of_user, token_of, unanswered}
+import directory.sign_in.{SignIn, token_of, unanswered, user_of}
 import directory.webhooks.{ANSWER_MAX, CONNECT_TIMEOUT_MS, EventKind, LIST_MAX, SEND_TIMEOUT_MS, Saved, WebhookDb, delivery_json, event_json, hook_json, project_data, review_data, revoked_data}
 import plugin.directory_featured.{Shelf, ShelfProblem, shelves_of}
 import plugin.directory_handover.{ForcedReason, Owner}
@@ -224,6 +224,8 @@ enum StoreAsk {
     CountSave(u64, String, i64)
     // This publisher's activity from the first Unix day to the last.
     Activity(u64, Owner, i64, i64)
+    // Whether the publisher has a public page, and their profile.
+    Publisher(u64, Owner)
     // The featured shelves, and new ones on an admin's say.
     Featured(u64)
     SetFeatured(u64, List<Shelf>, Owner, i64)
@@ -271,6 +273,8 @@ enum StoreAnswer {
     // Whether a view or save was counted: false when none of the plugin ID's releases is listed.
     Counted(u64, bool)
     Activity(u64, List<DayCounts>)
+    // Whether the publisher has a listing, and their profile, or none before they set one.
+    Publisher(u64, bool, Json?)
     // The featured shelves' text, or none before an admin sets any; and whether new ones were
     // set, or why not.
     Featured(u64, String?)
@@ -309,6 +313,7 @@ impl StoreAnswer {
             StoreAnswer.Listed(t, _) => t,
             StoreAnswer.Counted(t, _) => t,
             StoreAnswer.Activity(t, _) => t,
+            StoreAnswer.Publisher(t, _, _) => t,
             StoreAnswer.Featured(t, _) => t,
             StoreAnswer.Shelved(t, _) => t,
             StoreAnswer.Handovers(t, _) => t,
@@ -619,6 +624,14 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, image_max: 
         },
         StoreAsk.Activity(t, asker, first, last) => match store.activity_of(asker, first, last) {
             ok(days) => [StoreAnswer.Activity(t, days)],
+            err(e) => [failed(t, e)],
+        },
+        StoreAsk.Publisher(t, owner) => match store.lists_for(owner.copy()) {
+            ok(false) => [StoreAnswer.Publisher(t, false, none)],
+            ok(true) => match store.creator_profile(owner) {
+                ok(p) => [StoreAnswer.Publisher(t, true, p)],
+                err(e) => [failed(t, e)],
+            },
             err(e) => [failed(t, e)],
         },
         StoreAsk.Handovers(t, id) => match store.handover_records(id) {
@@ -1089,6 +1102,8 @@ enum Then {
     Decisions
     // The releases of this plugin ID.
     Listing(String)
+    // This publisher's page.
+    Publisher(Owner)
     // A blob or its size.
     Blob
     // The hand-over records of this plugin ID.
@@ -1109,6 +1124,7 @@ impl Then {
         return match self {
             Then.Listings(_) => true,
             Then.Listing(_) => true,
+            Then.Publisher(_) => true,
             Then.Blob => true,
             Then.Handovers(_) => true,
             Then.Featured => true,
@@ -1487,6 +1503,12 @@ impl Loop {
                 let t = self.ticket()
                 self.store_asks.send(StoreAsk.CountSave(t, id.copy(), now))
                 self.park(t, at, Then.Plain)
+            },
+            Route.Publisher(provider, account) => {
+                let t = self.ticket()
+                let owner = Owner { provider: provider.copy(), account: account.copy() }
+                self.store_asks.send(StoreAsk.Publisher(t, owner.copy()))
+                self.park(t, at, Then.Publisher(owner))
             },
             Route.Handovers(id) => {
                 let t = self.ticket()
@@ -2167,14 +2189,19 @@ impl Loop {
                 }
                 continue
             }
-            match account_of_user(resp) {
-                ok(account) => self.signed_in(c.at, account, now),
+            match user_of(resp) {
+                ok((account, login)) => self.signed_in(c.at, account, login, now),
                 err(why) => self.sign_in_failed(c.at, why),
             }
         }
     }
 
-    fn signed_in(mut self, at: own Parked, account: Account, now: i64) {
+    fn signed_in(mut self, at: own Parked, account: Account, login: String?, now: i64) {
+        if let l = login {
+            if let err(e) = self.db.set_login(account.copy(), l) {
+                self.note("{e}")
+            }
+        }
         let (token, _) = match self.db.new_session(account, now) {
             ok(s) => s,
             err(e) => {
@@ -2688,6 +2715,29 @@ impl Loop {
                 self.media_staged(at, id, s)
             },
             StoreAnswer.Media(_, rows) => self.media_answered(at, then, rows),
+            StoreAnswer.Publisher(_, listed, profile) => {
+                let Then.Publisher(owner) = then else {
+                    self.unavailable(at)
+                    return
+                }
+                if not listed {
+                    self.send(at, refusal(404, "not_found", directory_not_found(loc)))
+                    return
+                }
+                let login = match self.db.login(Account { provider: owner.provider.copy(), account: owner.account.copy() }) {
+                    ok(l) => l,
+                    err(e) => {
+                        self.note("{e}")
+                        self.unavailable(at)
+                        return
+                    },
+                }
+                var body = LinkedMap<String, Json>()
+                body.insert(String("publisher"), account_json(owner))
+                body.insert(String("login"), if let l = login { Json.Str(l) } else { Json.Null })
+                body.insert(String("profile"), profile ?? empty_profile())
+                self.send(at, answer(200, Json.Object(body)))
+            },
             StoreAnswer.Listed(_, list) => {
                 let media_url = self.media_url()
                 let described = match then {
@@ -2803,6 +2853,7 @@ fn public_wait(r: Route) -> bool {
         Route.Listing(_) => true,
         Route.CountView(_) => true,
         Route.CountSave(_) => true,
+        Route.Publisher(_, _) => true,
         Route.Handovers(_) => true,
         Route.Featured => true,
         _ => false,
