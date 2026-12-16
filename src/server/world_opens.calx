@@ -3,13 +3,69 @@ module server.world_opens
 import plugin.abi_v1.{AbiHandle, HANDLE_WORLD, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_READY}
 import resources.identifier.{Identifier}
 import server.link.{WorldOpen, WorldOpenOutcome}
-import storage.store.{WorldId}
+import server.log.{Entry as LogEntry}
+import std.thread.{Task}
+import storage.store.{DimensionStores, Refused, StoreOwners, WorldId}
 
 pub struct OpenRequest {
     pub sequence: u64
     pub handle: AbiHandle
     pub name: Identifier
     pub settings: List<u8>
+}
+
+pub struct OpenedWorld {
+    pub sequence: u64
+    pub outcome: WorldOpenOutcome
+    pub stores: DimensionStores?
+}
+
+pub struct PinnedOpens {
+    pub requests: Sender<OpenRequest>
+    pub replies: Receiver<OpenedWorld>
+}
+
+pub interface PinnedFactory {
+    fn claim(mut self, owners: mut StoreOwners, folder: String, id: WorldId, dimension: String) -> DimensionStores ! Refused
+}
+
+struct OpenWorker<F> {
+    requests: Receiver<OpenRequest>
+    replies: Sender<OpenedWorld>
+    folder: String
+    factory: F
+}
+
+impl<F: PinnedFactory + Send> Task for OpenWorker<F> {
+    fn run(own self) {
+        var worker = self
+        var owners = StoreOwners.new()
+        while let request = worker.requests.wait() {
+            let id = WorldId.mint()
+            let folder = "{worker.folder}/{id.to_string()}"
+            var result = OpenedWorld { sequence: request.sequence, outcome: WorldOpenOutcome.Failed("could not claim the pinned store"), stores: none }
+            if let ok(given) = worker.factory.claim(mut owners, folder, id, request.name.to_string()) {
+                var stores = given
+                var lines = List<LogEntry>()
+                if let why = stores.open_provider(mut lines) {
+                    result.outcome = WorldOpenOutcome.Failed(why)
+                    _ = stores.drain_rest()
+                } else {
+                    result.outcome = WorldOpenOutcome.Ready(id)
+                    result.stores = some(stores)
+                }
+            }
+            worker.replies.send(result)
+        }
+    }
+}
+
+pub fn pinned_opens<F: PinnedFactory + Send>(folder: own String, factory: own F) -> PinnedOpens {
+    let requests = Receiver<OpenRequest>()
+    let replies = Receiver<OpenedWorld>()
+    let send = requests.sender()
+    _ = unsafe { Thread.spawn(OpenWorker { requests: requests, replies: replies.sender(), folder: folder, factory: factory }) }
+    return PinnedOpens { requests: send, replies: replies }
 }
 
 enum Phase {
