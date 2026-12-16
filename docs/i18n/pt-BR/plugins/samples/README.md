@@ -1,11 +1,11 @@
 ---
 title: Addons de exemplo
-description: Homes, Filtro de chat e Pedidos de teletransporte compilam com o SDK (API 1.0); os outros dois são rascunhos.
+description: Homes, Filtro de chat, Pedidos de teletransporte e Supply drop compilam com o SDK (API 1.0). Coração de zumbi ainda é um rascunho.
 ---
 
 # Addons de exemplo
 
-Estes cinco plugins foram escritos antes de tudo, em uma sintaxe imaginada de Calx, quando nem a linguagem nem a API de host existiam (`P0.1`). Escrever os exemplos mostrou o que as duas precisam ter. Homes, Filtro de chat e Pedidos de teletransporte compilam como bibliotecas nativas ou WebAssembly com o SDK (API 1.0). O Calcite testa as duas versões em um servidor de teste. Os outros dois ainda são rascunhos. A Fase 7 também os porta, e os cinco fazem parte do critério de aceitação do host de plugins (G7.1), que ainda não foi cumprido. Na Fase 9 eles viram tutoriais.
+Estes cinco plugins foram escritos primeiro em uma sintaxe imaginada de Calx (`P0.1`). Homes, Filtro de chat, Pedidos de teletransporte e Supply drop compilam como bibliotecas nativas ou WebAssembly. O Calcite testa as duas versões. Coração de zumbi ainda é um rascunho.
 
 | Addon | O que testa | Arquivo |
 | --- | --- | --- |
@@ -24,6 +24,8 @@ O Filtro de chat usa [`chatfilter/chatfilter.toml`](chatfilter/chatfilter.toml) 
 `/tpa <jogador>` pede para se teletransportar até outro jogador. Quem recebe pode clicar em Aceitar ou Recusar, ou usar `/tpaccept [jogador]` e `/tpdeny [jogador]`. Sem nome, esses comandos usam o pedido pendente mais recente. Os três comandos usam `tpa.use`. Os pedidos expiram após `expire_ticks` (por padrão, 1200 ticks do servidor, cerca de 60 segundos). O teletransporte usa a posição mais recente de quem aceitou quando a aceitação é entregue. Se um dos jogadores tiver saído, não ocorre.
 
 [Manifesto](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
+
+Supply drop coloca baús com saque perto de jogadores conectados e remove os que expiram sem serem abertos. Em `supplydrop/`, execute `calx build --plugin supplydrop.calx` ou `calx build --target wasm32 supplydrop.calx`. Empacote o binário com `supplydrop.toml` como `plugin.toml`. Inclua `data/` em um pacote nativo confiável ou copie a pasta para `plugins/supplydrop/data/` para qualquer uma das duas versões. Conceda `persistence` e `world_write`.
 
 ## Como um plugin é organizado {#how-a-plugin-is-laid-out}
 

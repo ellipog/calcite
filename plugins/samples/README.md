@@ -1,11 +1,11 @@
 ---
 title: Sample addons
-description: Homes, Chat filter, and Teleport requests build with the plugin SDK (API 1.0); the other two are drafts in imagined Calx.
+description: Homes, Chat filter, Teleport requests, and Supply drops build with the plugin SDK (API 1.0). Zombie heart is a draft.
 ---
 
 # Sample addons
 
-These five plugins were written first, in imagined Calx syntax, before the language or the host API existed (`P0.1`). Writing them showed what both need. Homes, Chat filter, and Teleport requests now build as native libraries or as WebAssembly with the plugin SDK (API 1.0). Calcite tests both builds on a test server. The other two are still drafts. Phase 7 ports them too, and all five are part of the plugin host's acceptance gate (G7.1), which hasn't passed yet. In Phase 9 they become tutorials.
+These five plugins were first drafted in imagined Calx syntax (`P0.1`). Homes, Chat filter, Teleport requests, and Supply drops now build as native libraries or as WebAssembly with the plugin SDK (API 1.0). Calcite tests both builds on a test server. Zombie heart is still a draft.
 
 | Addon | Stresses | File |
 | --- | --- | --- |
@@ -24,6 +24,8 @@ Chat filter uses [`chatfilter/chatfilter.toml`](chatfilter/chatfilter.toml) and 
 `/tpa <player>` asks to teleport to another player. The recipient can click Accept or Deny, or use `/tpaccept [player]` and `/tpdeny [player]`. Without a name, these commands use the newest pending request. All three use `tpa.use`. Requests expire after `expire_ticks` (default: 1200 server ticks, about 60 seconds). Teleport uses the recipient's latest position when acceptance is delivered. If either player has left, no teleport occurs.
 
 [Manifest](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
+
+Supply drops places loot chests near online players and removes expired chests that no one opened. Build from `supplydrop/` with `calx build --plugin supplydrop.calx` or `calx build --target wasm32 supplydrop.calx`. [Package the build](../../docs/plugins/packaging.md) with [`supplydrop.toml`](supplydrop/supplydrop.toml) as `plugin.toml`. Include the supplied `data/` directory in a trusted native bundle, or copy it to `plugins/supplydrop/data/` for either runtime. Grant `persistence` and `world_write`. Set `every` and `lifetime` in ticks, `min_players`, `radius` in blocks, and `loot` in `plugins/supplydrop/config.toml`. A drop tries the player's column if its chosen column is unavailable. An expired crate waits until a player is in a region that can edit it.
 
 ## How a plugin is laid out
 

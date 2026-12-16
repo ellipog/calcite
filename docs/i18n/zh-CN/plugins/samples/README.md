@@ -1,11 +1,11 @@
 ---
 title: 示例扩展
-description: 家园传送、聊天过滤器和传送请求可通过 SDK（API 1.0）构建，其余两个仍是草案。
+description: 家园传送、聊天过滤器、传送请求和空投补给可通过 SDK（API 1.0）构建。僵尸之心仍是草案。
 ---
 
 # 示例扩展
 
-这五个插件在 Calx 语言与宿主 API 尚未存在时先行以设想语法编写（`P0.1`），借此摸清语言与 API 各自需要具备的能力。家园传送、聊天过滤器和传送请求使用 SDK（API 1.0）构建为原生库或 WebAssembly。Calcite 在测试服务器上测试两种构建。其余两个仍是草案。第 7 阶段也会迁移它们，五个示例共同构成插件宿主验收标准（G7.1）的一部分，该标准尚未通过。第 9 阶段它们会转化为教程。
+这五个插件最初以设想中的 Calx 语法编写（`P0.1`）。家园传送、聊天过滤器、传送请求和空投补给可以构建为原生库或 WebAssembly，Calcite 会测试两种构建。僵尸之心仍是草案。
 
 | 扩展 | 重点验证 | 文件 |
 | --- | --- | --- |
@@ -24,6 +24,8 @@ description: 家园传送、聊天过滤器和传送请求可通过 SDK（API 1.
 `/tpa <玩家>` 请求传送到另一位玩家身边。接收者可以点击接受或拒绝按钮，也可以使用 `/tpaccept [玩家]` 和 `/tpdeny [玩家]`。省略名字时处理最新的待定请求。三个命令都需要 `tpa.use`。请求在 `expire_ticks` 后过期（默认为 1200 个服务器刻，约 60 秒）。传送使用接受消息送达时接收者的最新位置，任一玩家已离线则不传送。
 
 [清单](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
+
+空投补给在在线玩家附近放置战利品箱，移除到期仍未打开的箱子。在 `supplydrop/` 中运行 `calx build --plugin supplydrop.calx` 或 `calx build --target wasm32 supplydrop.calx`，然后将二进制文件与改名为 `plugin.toml` 的 `supplydrop.toml` 一起打包。将 `data/` 放入受信任的原生包，或复制到 `plugins/supplydrop/data/` 供两种运行时使用。授予 `persistence` 和 `world_write`。
 
 ## 插件代码结构 {#how-a-plugin-is-laid-out}
 
