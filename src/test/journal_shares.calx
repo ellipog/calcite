@@ -634,25 +634,13 @@ fn journal_three_dims_backpressure(v: Vanilla, rsa: RsaKey) {
     wait_saves(mut rig)
     rig.tick_n(6)
     wait_saves(mut rig)
-    // Run 3 rounds with periodic `saver_busy` backpressure before every round:
-    // cursor must stay pinned during every busy window and rotate 0 -> 1 -> 2 -> 0 across
-    // eligible chunk-draining steps, giving each dimension an equal turn with zero starvation.
     var led = [0, 0, 0]
     for round in 0..3 {
-        // Hold saver and let 2 empty batches queue so `saving_busy()` becomes true.
-        rig.server.hold_saving()
-        for _ in 0..11 {
-            let prev_cur = rig.server.journal_dim_cursor()
-            rig.tick_step()
-            let next_cur = rig.server.journal_dim_cursor()
-            if next_cur != prev_cur {
-                assert(next_cur == (prev_cur + 1) % 3, "cursor skipped a dimension before saver_busy in round {round}")
-                led[prev_cur % 3] += 1
-            }
-        }
-        rig.settle()
-        assert(rig.server.saving_busy(), "expected saver_busy in round {round}")
         let pinned = rig.server.journal_dim_cursor()
+        rig.server.hold_saving()
+        assert(rig.server.saving_busy(), "held saver did not report backpressure in round {round}")
+        rig.tick_n(11)
+        assert(rig.server.journal_dim_cursor() == pinned, "cursor advanced before the held saver filled its queue")
         // Dirty 20 chunks (>16 budget) in every dimension while saver is busy.
         let bx = 4 + round
         for dim in dims {
@@ -670,30 +658,33 @@ fn journal_three_dims_backpressure(v: Vanilla, rsa: RsaKey) {
         // (respecting the 2 ms time budget on busy runners), and advances cursor to `(pinned + 1) % 3`.
         rig.server.release_saving()
         wait_saves(mut rig)
-        led[pinned % 3] += 1
+        led[pinned] += 1
         rig.tick()
         let first_staged = rig.server.journal_staged_chunks()
         assert(first_staged >= 1usize and first_staged <= 16usize, "round {round} first eligible step staged {first_staged} chunks (expected 1..=16)")
         assert(rig.server.journal_dim_cursor() == (pinned + 1) % 3, "round {round} cursor should advance from {pinned} to {(pinned + 1) % 3}, got {rig.server.journal_dim_cursor()}")
         // Drain all remaining chunks from all 3 dimensions in a bounded loop, asserting strict
         // cursor rotation on every eligible chunk-draining step regardless of 1..=16 chunk steps.
+        var turns: usize = 1
         var drained = false
         for _ in 0..80 {
             let prev_cur = rig.server.journal_dim_cursor()
-            led[prev_cur % 3] += 1
+            led[prev_cur] += 1
             rig.tick()
             assert(rig.server.journal_dim_cursor() == (prev_cur + 1) % 3, "round {round} cursor should rotate from {prev_cur} to {(prev_cur + 1) % 3}, got {rig.server.journal_dim_cursor()}")
+            turns += 1
             if rig.server.journal_staged_chunks() == 0usize {
                 drained = true
                 break
             }
         }
         assert(drained, "round {round} left staged chunks uncommitted")
+        assert(turns >= dims.len(), "round {round} did not give each dimension a turn ({turns} turns)")
         wait_saves(mut rig)
     }
     assert(led[0] >= 4 and led[1] >= 4 and led[2] >= 4, "starved dimension under backpressure: {led[0]}, {led[1]}, {led[2]}")
-    let min_led = if led[0] < led[1] { if led[0] < led[2] { led[0] } else { led[2] } } else { if led[1] < led[2] { led[1] } else { led[2] } }
-    let max_led = if led[0] > led[1] { if led[0] > led[2] { led[0] } else { led[2] } } else { if led[1] > led[2] { led[1] } else { led[2] } }
+    let min_led = led[0].min(led[1]).min(led[2])
+    let max_led = led[0].max(led[1]).max(led[2])
     assert(max_led - min_led <= 1, "uneven 3-dim lead counts under backpressure: {led[0]}, {led[1]}, {led[2]}")
     copy_dir_files(rescue.copy(), crashed.copy())
     fresh(restored.copy())
