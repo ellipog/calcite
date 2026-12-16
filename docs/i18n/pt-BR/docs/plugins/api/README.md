@@ -36,7 +36,7 @@ A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a ta
 | [Servidor, tempo e números aleatórios](server.md) | Tempo de jogo, hora real do tick, diretório de jogadores, transmissões e fluxos aleatórios determinísticos do plugin (D44). |
 | [IDs com namespace](id.md) | Os IDs com namespace são resolvidos para identificadores de execução durante o carregamento. Assim, os plugins compilados não embutem os IDs numéricos do jogo vanilla e continuam funcionando quando o Minecraft é atualizado, sem recompilação. |
 | [Texto](text.md) | Os componentes de texto atravessam a ABI em NBT, o mesmo formato que o protocolo usa. |
-| [Players](player.md) | Players by handle: names, locations, messages, teleports, game modes and connections. |
+| [Jogadores](player.md) | Jogadores acessíveis por identificador: nomes, localizações, mensagens, teletransportes, modos de jogo e conexões. |
 | [Entidades](entity.md) | Entidades acessíveis por identificador e instantâneos de entidades em lote. |
 | [Mundos](world.md) | Mundos, mapas de altura, sons, partículas e mundos criados em tempo de execução. |
 | [Blocos e chunks](block.md) | Estados de bloco individuais, em caixas e em seções de chunk, e NBT de entidades de bloco. |
