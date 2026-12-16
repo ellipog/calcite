@@ -2005,11 +2005,12 @@ pub struct IoState {
     up_to_flushes: List<(u64, Sender<bool>)> = List<(u64, Sender<bool>)>()
     gate_failed_from: u64 = 0
     // Monotonic write generation across `Ask.Write` and encoded saves, the generation of each
-    // currently held write, the generation assigned to each in-flight encode `n`, and the highest
+    // currently held write, the generation and journal tick of each in-flight encode `n`, and the highest
     // unresolved failed generation per chunk key (cleared only when a write at >= failed_gen
     // succeeds), plus whether the last region sync failed (CAL-1761).
     write_seq: u64 = 0
-    save_seq: Map<u64, u64> = Map<u64, u64>()
+    save_seq: Map<u64, (u64, u64)> = Map<u64, (u64, u64)>()
+    latest_save: Map<i64, u64> = Map<i64, u64>()
     write_gens: Map<i64, u64> = Map<i64, u64>()
     failed_writes: Map<i64, u64> = Map<i64, u64>()
     sync_failed: bool = false
@@ -2226,8 +2227,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                             }
                         }
                         // Written once the journal has a batch after its game time (CAL-1040).
-                        s.writes.need_at_least(key, u64.wrap(whole.last_update) + 1)
-                        let save_n = s.next_save()
+                        let save_n = s.next_save(key, u64.wrap(whole.last_update) + 1)
                         s.saves.send(Work.Save(pos, save_n, whole, shared_light))
                         return true
                     } else {
@@ -2235,8 +2235,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                     }
                 }
                 // Written once the journal has a batch after its game time (CAL-1040).
-                s.writes.need_at_least(key, u64.wrap(whole.last_update) + 1)
-                let save_n = s.next_save()
+                let save_n = s.next_save(key, u64.wrap(whole.last_update) + 1)
                 let shared_light_out: Shared<LightData>? = match light {
                     some(l) => some(Shared(l)),
                     none => none,
@@ -2291,12 +2290,17 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
         },
         Ask.Saved(pos, n, gen, bytes) => {
             let key = chunk_key(pos.x, pos.z)
-            let io_gen = s.save_seq.remove(n)
+            let save = s.save_seq.remove(n)
             // One older than a save of the chunk written already isn't written over it (CAL-1049).
             let hi = s.written.get(key) ?? 0
             if let b = bytes {
                 if n > hi {
-                    let ig = io_gen ?? s.next_gen()
+                    let ig = if let (saved_gen, need) = save {
+                        if not s.kept.contains(key) {
+                            s.writes.need_at_least(key, need)
+                        }
+                        saved_gen
+                    } else { s.next_gen() }
                     s.write_gen_io(pos, some(b), gen, ig)
                     s.written.insert(key, n)
                     s.written_gen.insert(key, gen)
@@ -2317,13 +2321,15 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                     s.gen.send(GenIn.Superseded(key, gen, not s.writes.has(key)))
                 }
             } else if n > hi {
-                if let ig = io_gen {
+                if let (ig, _) = save {
                     s.record_failed(key, ig)
                 }
                 // Report failed encodes with their generation so GenState retries matching partial
                 // saves (and drops stale full_unwritten/init_saved for gen == 0) while older held
                 // writes carry their own generation and never falsely ack newer saves (CAL-1879).
-                s.gen.send(GenIn.Written(List<(i64, u64)>(), [(key, gen)], List<Entry>()))
+                if gen != 0 or n >= (s.latest_save.get(key) ?? 0) {
+                    s.gen.send(GenIn.Written(List<(i64, u64)>(), [(key, gen)], List<Entry>()))
+                }
             } else if gen > 0 and (s.written_gen.get(key) ?? 0) == 0 {
                 if let (pn, _) = s.latest_park.get(key) {
                     if pn == n {
@@ -2335,6 +2341,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             let left = (s.encoding.get(key) ?? 1) - 1
             if left == 0 {
                 _ = s.encoding.remove(key)
+                _ = s.latest_save.remove(key)
                 _ = s.written.remove(key)
                 _ = s.written_gen.remove(key)
                 s.update_save_pressure()
@@ -2672,10 +2679,12 @@ impl IoState {
         return self.write_seq
     }
 
-    fn next_save(mut self) -> u64 {
+    fn next_save(mut self, key: i64, need: u64) -> u64 {
         self.asked_saves += 1
         let gen = self.next_gen()
-        self.save_seq.insert(self.asked_saves, gen)
+        self.writes.need_at_least(key, need)
+        self.save_seq.insert(self.asked_saves, (gen, if self.writes.gated() { need } else { 0 }))
+        self.latest_save.insert(key, self.asked_saves)
         return self.asked_saves
     }
 
@@ -8537,6 +8546,10 @@ impl ChunkJobs {
     /// How many chunks and regions are asked for and not back, and the spawn if it is.
     pub fn away(self) -> usize {
         return self.chunks_away + self.regions_away + self.spawn_away
+    }
+
+    pub fn away_by_kind_for_test(self) -> (usize, usize, usize) {
+        return (self.chunks_away, self.regions_away, self.spawn_away)
     }
 
     /// What wakes the server's poll, for another thread that hands it work, as light's does
