@@ -22,7 +22,7 @@ import protocol.ids.{game_version}
 import protocol.wire.{DecodeError, Reader, Writer}
 import server.handoff.{HandedPlayer, MOST_MESSAGE}
 import server.light_service.{RESET_STEP}
-import server.log.{Entry, Level}
+import server.log.{Entry, Level, Look}
 import std.crypto.{RsaKey, random_bytes}
 import std.fs.{File, create}
 import std.http.{Error, Header, Request, Response, Timings, get as http_get, post as http_post}
@@ -316,6 +316,8 @@ const PLUGIN_CLOCKS: u8 = 60
 // replay runs none either (CAL-1696). 61 is held for a recorded reload.
 const BLOCK_NUMBERING: u8 = 62
 
+const PACK_LISTENER_THREAD: str = "Plugin resource pack"
+
 // Staging and joining ask for files and can be separated by ordinary
 // worker inputs. Keep the calls in the stream, not in a startup snapshot.
 pub enum AdoptionStep {
@@ -472,6 +474,7 @@ pub struct Link {
     pub has_counts: bool = false
     packets: Deque<Record>
     lines: Deque<Record>
+    pack_publications: Deque<Entry> = Deque<Entry>()
     packet_dump: File? = none
     packet_offset: u64 = 0
     // The ticks so far, which say where something happened.
@@ -570,6 +573,10 @@ impl Link {
             } else if tag == BLOCK_NUMBERING {
                 link.numbering = some(body)
             } else if tag == LOGGED {
+                var line = Reader.new(body.copy())
+                if let ok(entry) = read_pack_publication(mut line) {
+                    if let publication = entry { link.pack_publications.push_last(publication) }
+                }
                 link.lines.push_last(Record { tag: tag, body: body })
             } else {
                 if tag == ADOPTION {
@@ -2021,6 +2028,12 @@ impl Link {
 
     // --- What the server sends and logs, as a check ---
 
+    /// What publishing a changed plugin pack logged in the recording. Keep this in the
+    /// ordinary log stream for comparison too, even if the caller hasn't drained its logs yet.
+    pub fn replay_pack_publication(mut self) -> Entry? {
+        return self.pack_publications.pop_first()
+    }
+
     /// Records that the server queued `packet`, its ID then its fields, or bytes that go as they
     /// are, for the connection; replaying, compares it with what the recording queued next.
     pub fn sent(mut self, c: Conn, packet: List<u8>) {
@@ -2758,4 +2771,19 @@ fn read_logged(r: mut Reader) -> String ! DecodeError {
         _ = try r.byte_array_in_left()
     }
     return String.from_utf8(try r.byte_array_in_left()) ?? String()
+}
+
+fn read_pack_publication(r: mut Reader) -> Entry? ! DecodeError {
+    let level = try r.u8()
+    if not (try r.bool()) { return none }
+    if (try r.byte_array_in_left()) != PACK_LISTENER_THREAD.to_bytes() { return none }
+    return some(pack_publication(level == 0, text(try r.byte_array_in_left())))
+}
+
+pub fn pack_publication(ready: bool, message: own String) -> Entry {
+    return if ready {
+        Entry.info(message).on(String(PACK_LISTENER_THREAD)).calcite(Look.Quiet)
+    } else {
+        Entry.warn(message).on(String(PACK_LISTENER_THREAD))
+    }
 }
