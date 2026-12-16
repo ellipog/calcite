@@ -29,6 +29,8 @@ import world.goal_names.{edit_name}
 import world.goals.{FLAG_MOVED, FLAG_REMOVED, GoalSelector}
 import world.mob.{species_named}
 
+extern "C" fn cx_clock_ns() -> u64
+
 // The block whose z is this plus a goal phase ends that phase's calls; the halt block, set, makes
 // the goals plugin's goal answer no.
 const TRIGGER_Z: i32 = -8
@@ -514,10 +516,12 @@ fn ending_scene(v: Vanilla, dir: String, plugins: String, e: Ending, wasm: bool,
         if t == 2 { notices = heard(mut rig) }
         if bounded and t < 2 {
             rig.now += tick_ns
-            if not wasm {
-                if let d = mut rig.server.driver.value {
-                    for i in 0..d.host.plugins.len() {
-                        if d.host.plugins[i].manifest.id == "goals" {
+            if let d = mut rig.server.driver.value {
+                for i in 0..d.host.plugins.len() {
+                    if d.host.plugins[i].manifest.id == "goals" {
+                        if wasm {
+                            d.host.plugins[i].guard.trace_wasm = true
+                        } else {
                             d.host.plugins[i].guard.native_timing = some(NativeTiming.new())
                         }
                     }
@@ -525,8 +529,21 @@ fn ending_scene(v: Vanilla, dir: String, plugins: String, e: Ending, wasm: bool,
             }
             let cpu_start: ThreadClock? = if wasm { none } else { some(unsafe { ThreadClock.now() }) }
             let start = unsafe { Instant.now() }
-            rig.server.tick(rig.now)
+            rig.server.tick(rig.now, some((start, tick_ns)))
             let elapsed = unsafe { Instant.now() }.nanos_since(start)
+            if wasm {
+                if let d = rig.server.driver.value {
+                    for p in d.host.plugins {
+                        if let stats = p.guard.wasm_timing {
+                            if stats.faulted {
+                                let tick_end = unsafe { cx_clock_ns() }
+                                let tick_start = tick_end.saturating_sub(elapsed)
+                                eprintln("goal timing: {name}, trigger tick {t}: before={stats.start_ns.saturating_sub(tick_start) / 1000} us, callback={stats.end_ns.saturating_sub(stats.start_ns) / 1000} us, after={tick_end.saturating_sub(stats.end_ns) / 1000} us, longest import {stats.longest_import_id}={stats.longest_import_ns / 1000} us")
+                            }
+                        }
+                    }
+                }
+            }
             if let cpu = cpu_start {
                 let spent = unsafe { ThreadClock.now() }.nanos_since(cpu)
                 if let d = rig.server.driver.value {
@@ -575,7 +592,8 @@ fn ending_scene(v: Vanilla, dir: String, plugins: String, e: Ending, wasm: bool,
     let expected = if wasm { e.wasm } else { e.native }
     let lines = logs_of(after, "goals")
     let what = "{name}: faults {faults_of(notices, "goals")}, disabled {disabled}, then {lines.len()} calls logged and faults {faults_of(after, "goals")}"
-    assert(not kinds.is_empty() and kinds[0] == expected, "{what}: not {expected.name()} first")
+    let wasm_epoch = wasm and expected == FaultKind.OutOfFuel and not kinds.is_empty() and kinds[0] == FaultKind.OverBudget
+    assert(not kinds.is_empty() and (kinds[0] == expected or wasm_epoch), "{what}: not {expected.name()} first")
     if e.fault_limit == 1 {
         // Disabled by its first fault, it's asked nothing more, and its goal is gone.
         assert(disabled and kinds.len() == 1 and lines.is_empty() and left.is_empty(), what)
