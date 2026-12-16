@@ -64,6 +64,7 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`query-challenge-expiry-and-cap.md`](query-challenge-expiry-and-cap.md) | exploit | GS4 query challenges expire after 30 s and are capped at 1024 active addresses, where vanilla's clock mismatch keeps them forever |
 | [`query-local-host.md`](query-local-host.md) | platform | Query `hostip` reads an IPv4-mapped name service answer as IPv4, doesn't look up a machine name outside ASCII, and on macOS skips interfaces that are up without a link, when `server-ip` is empty or `0.0.0.0` |
 | [`save-pending-light.md`](save-pending-light.md) | bug | Chunk saves include pending light changes from earlier block edits |
+| [`set-game-rule-entry-cap.md`](set-game-rule-entry-cap.md) | exploit | `ServerboundSetGameRule` rejects packets with more than 64 entries before decoding them |
 | [`snbt-depth.md`](snbt-depth.md) | bug | Deeply nested SNBT is rejected at depth 512, instead of overflowing the stack |
 | [`text-filtering-player-safety.md`](text-filtering-player-safety.md) | platform | Microsoft Player Safety text filter (`text-filtering-version=1`) is not ported, and HTTPS handshake shares the connect timeout |
 | [`usercache-renamed-expiry.md`](usercache-renamed-expiry.md) | bug | Expiring a renamed player's old `usercache.json` entry keeps the same UUID's newer profile |
