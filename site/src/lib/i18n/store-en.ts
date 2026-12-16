@@ -263,6 +263,12 @@ export interface StudioDict {
 	createDraft: string;
 	saveDraft: string;
 	draftSaved: string;
+	unsaved: string;
+	undo: string;
+	revert: string;
+	discardPrompt: string;
+	keepEditing: string;
+	discard: string;
 	downloadFile: string;
 	profileFields: Record<ProfileField, string>;
 	saveProfile: string;
@@ -646,6 +652,12 @@ export const STORE_EN: StoreDict = {
 		createDraft: 'Create draft',
 		saveDraft: 'Save draft',
 		draftSaved: 'Draft saved',
+		unsaved: 'Unsaved changes',
+		undo: 'Undo',
+		revert: 'Revert',
+		discardPrompt: 'Discard unsaved changes?',
+		keepEditing: 'Keep editing',
+		discard: 'Discard',
 		downloadFile: 'Download {file}',
 		profileFields: { name: 'Display name', bio: 'Bio', website: 'Website', discord: 'Discord', x: 'X' },
 		saveProfile: 'Save profile',
