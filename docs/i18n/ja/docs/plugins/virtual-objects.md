@@ -7,7 +7,7 @@ description: ホログラム、ボスバー、偽のブロックなど、パケ�
 
 仮想オブジェクトは、一部のプレイヤーに送られるパケットの中だけに存在します：本物の代わりに表示されるブロック、エンティティ、浮かぶテキスト、ボスバーなどです。サーバーはそのためのブロックやエンティティを保持せず、表示されたプレイヤーだけがそれを見ます。
 
-偽のブロック、偽のエンティティ、ホログラム、ボスバー、サイドバー、チーム、タブリストの項目を利用できます。ほかの種類はまだ作られておらず、`virtual_create` はそれらに `unsupported` を返します。どれが動作するかは[種類](#kinds)の表にあります。どれかを使う前に `has_feature(FEATURE_VIRTUAL)` で確認してください。
+偽のブロック、偽のエンティティ、ホログラム、ボスバー、サイドバー、チーム、タブリストの項目、ダイアログ、カメラ、プレイヤーごとのボーダーを利用できます。ほかの種類はまだ作られておらず、`virtual_create` はそれらに `unsupported` を返します。どれが動作するかは[種類](#kinds)の表にあります。どれかを使う前に `has_feature(FEATURE_VIRTUAL)` で確認してください。
 
 ## 呼び出し {#calls}
 
@@ -41,9 +41,19 @@ description: ホログラム、ボスバー、偽のブロックなど、パケ�
 | `VIRTUAL_KIND_BOSS_BAR` | ボスバー。 | はい |
 | `VIRTUAL_KIND_SCOREBOARD` | サイドバーまたはチーム。 | はい |
 | `VIRTUAL_KIND_TAB_LIST` | タブリストの項目 1 つ。 | はい |
-| `VIRTUAL_KIND_DIALOG` | ダイアログ画面。 | いいえ |
-| `VIRTUAL_KIND_CAMERA` | プレイヤーが見るカメラの位置。 | いいえ |
-| `VIRTUAL_KIND_WORLD_BORDER` | そのプレイヤーだけが見るワールドボーダー。 | いいえ |
+| `VIRTUAL_KIND_DIALOG` | ダイアログ画面。 | はい |
+| `VIRTUAL_KIND_CAMERA` | プレイヤーが見るカメラの位置。 | はい |
+| `VIRTUAL_KIND_WORLD_BORDER` | そのプレイヤーだけが見るワールドボーダー。 | はい |
+
+## ダイアログ {#dialogs}
+
+`calcite.kit.Dialog.notice`、`Dialog.confirmation`、またはボタンとテキスト入力をそれぞれ最大 8 個持つ `Dialog` を使います。`dialog.spec()` を `virtual_create(VIRTUAL_KIND_DIALOG, ...)` に渡し、`virtual_show` で 1 人のプレイヤーに表示します。同じオブジェクトを別のプレイヤーに表示する前に `virtual_hide` を呼びます。更新は仕様全体を置き換えます。
+
+`@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` を定義し、そのパートを `@plugin` に含めます。回答にはオブジェクト、プレイヤー、0 始まりのボタン番号、未信頼の入力値が含まれます。新しいダイアログは前のものを置き換え、1 回の表示につき回答は最大 1 回です。リロードは古い表示を無効にし、ホット再起動でダイアログは引き継がれません。
+
+## カメラとボーダー {#camera-and-border}
+
+カメラには `world`、`pos`（double 3 個）、任意の `rotation`（ヨーとピッチ、float 2 個）を指定します。同じワールドの送信済みチャンクで、範囲内の場合に有効です。ボーダーには `center`（double 2 個）、`size`（double）、`warning_blocks`、`warning_time`（非負整数、時間は秒）を指定でき、省略時はバニラの既定値を使います。ハンドルが最大のものが優先され、非表示にすると次の表示かゲーム本来の表示に戻ります。実際のボーダーは変わりません。
 
 ## 仮想 HUD {#virtual-hud}
 

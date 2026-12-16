@@ -1,0 +1,337 @@
+---
+title: エンティティ
+description: calcite_v1 のエンティティグループの関数。
+---
+
+# エンティティ
+
+tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
+
+ハンドルで扱うエンティティと、エンティティのスナップショットの一括取得。
+
+## entity_snapshot
+
+エンティティの位置、動き、体力、フラグ。プレイヤーはどこでも取得できます。`mob_ai` では行動中の Mob は現在、それ以外はティックの `sense` 開始時点の状態です。`combat` では `combat` プロバイダーの指定に従います。それ以外で Mob のハンドルを渡すと `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 40 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
+
+結果: [`layout:EntitySnapshot`](types.md#entitysnapshot). スナップショット。
+
+## entity_spawn
+
+呼び出しの戻り後に `/summon` と同じようにエンティティを生成します。呼び出し中に `/summon` と同じ順序で ID と UUID を割り当て、エンダードラゴンの部位には直後の ID を割り当てます。`/summon` が一緒に追加する乗り物や乗り手 (スパイダージョッキーなど) は、呼び出しの他の生成より後に割り当てます。コマンド呼び出し専用で、それ以外は `wrong_phase`。他ワールドやリージョン外は `out_of_region`、グローバルコマンドは `wrong_scope`、召喚できないタイプやピースフルで `/summon` が拒むタイプは `denied`。呼び出しが異常終了すれば何も生成しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 41 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `kind` | [`handle:registry_entry`](README.md#handles) | 召喚可能なバニラまたはカスタムのエンティティタイプ。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | このリージョン内の生成位置。 |
+| `nbt` | `bytes` | エンティティに追加する NBT。空でもかまいません。 |
+
+結果: [`handle:entity`](README.md#handles). 新しいエンティティ。
+
+## entity_remove
+
+エンティティを殺さずに取り除きます。何もドロップしません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 42 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_remove(uint64_t ctx, uint64_t entity);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
+
+成功時は 0 を返します。
+
+## entity_teleport
+
+エンティティのテレポートを要求します。リージョン外へ移動する場合はバリアで引き渡します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 43 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_teleport(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
+| `to` | [`layout:Location`](types.md#location) | 移動先。 |
+
+成功時は 0 を返します。
+
+## entity_set_velocity
+
+エンティティの速度を設定します。`mob_ai` の `act` と、ゴールの `start`、`stop`、`tick` で行動中の Mob に使え、移動前にほかの指示とともに適用されます。`sense`、`can_use`、`can_continue` では `wrong_phase`、別のエンティティには `denied`、それ以外では `unsupported`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 44 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_set_velocity(uint64_t ctx, uint64_t entity, const uint8_t* velocity_ptr, size_t velocity_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
+| `velocity` | [`layout:Vec3`](types.md#vec3) | 単位はブロック毎ティック。各成分は有限で -10～10。 |
+
+成功時は 0 を返します。
+
+## entity_damage
+
+バニラのダメージ規則と戦闘プロバイダーに従ってエンティティにダメージを与えます。`mob_ai` の `act` では行動中の Mob のみ対象となり、戻るときに `/damage` と同様に適用されます。プレイヤーにダメージを帰属させないので、攻撃者がプレイヤーや飼い主のいる飼いならした動物・馬なら `bad_argument` です。ただし直前の 100 ティック以内にプレイヤーに傷つけられた Mob の死亡は、バニラの `/damage` と同じくそのプレイヤーの討伐になります。`sense` と `goal` では `wrong_phase`、別のエンティティは `denied`、それ以外では `unsupported`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 45 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_damage(uint64_t ctx, uint64_t entity, float amount, uint64_t source, uint64_t attacker);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
+| `amount` | `f32` | 防具適用前のダメージ。有限で 0 以上。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | ダメージの種類。 |
+| `attacker` | [`handle:entity`](README.md#handles) | このリージョン内の攻撃側 Mob、または null。プレイヤー、飼い主のいる飼いならした動物や馬は不可。 ヌルハンドルを指定できます。 |
+
+成功時は 0 を返します。
+
+## entity_heal
+
+生きているエンティティを最大体力まで回復します。`mob_ai` の `act` では行動中の Mob に使用でき、戻るときに適用します。`sense` と `goal` では `wrong_phase`、別のエンティティには `denied`、それ以外では `unsupported`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 46 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_heal(uint64_t ctx, uint64_t entity, float amount);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
+| `amount` | `f32` | 体力ポイント。有限で 0 以上。 |
+
+成功時は 0 を返します。
+
+## entity_add_effect
+
+生きているエンティティにステータス効果を付与します。`mob_ai` の `act` では行動中の Mob に対して使え、戻るときに `/effect give` と同じように適用されます。`sense` と `goal` では `wrong_phase`、別のエンティティには `denied`、それ以外では `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 47 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_add_effect(uint64_t ctx, uint64_t entity, uint64_t effect, int32_t duration, int32_t amplifier, uint32_t flags);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | ステータス効果。 |
+| `duration` | `i32` | 持続ティック数。1 以上、無期限は -1。 |
+| `amplifier` | `i32` | レベルから 1 を引いた値。0～255。 |
+| `flags` | `u32` | 使用できるビット: 1 環境効果、2 パーティクル表示、4 アイコン表示。他のビットは不可。 |
+
+成功時は 0 を返します。
+
+## entity_nbt_read
+
+エンティティの完全な NBT。`/data get entity` の表示と同じです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 48 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
+
+結果: `bytes`. NBT コンパウンド。
+
+## entity_nbt_merge
+
+`/data merge entity` と同様に NBT をエンティティにマージします。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 49 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_nbt_merge(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
+| `nbt` | `bytes` | マージする NBT コンパウンド。 |
+
+成功時は 0 を返します。
+
+## entities_in_box
+
+ボックス内に位置する全エンティティのスナップショットを一度に返します。`mob_ai` 呼び出しでは、プレイヤーの後にティック順で Mob を並べます。`sense` の開始時に、何も移動していない状態です。`combat` 呼び出しでは `combat` プロバイダーの指定に従います。それ以外では `unsupported`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 50 | 1.0 | region | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entities_in_box(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | このリージョン内のボックス。 |
+
+結果: [`layouts:EntitySnapshot`](types.md#entitysnapshot). エンティティごとに一つのスナップショット。順序は固定です。
+
+## mob_navigate
+
+`mob_ai` の `act`、またはゴールの `start`、`stop`、`tick` で、行動中の Mob にゴールの `moveTo` と同様に点まで歩くよう指示します。ナビゲーションが経路を見つけて移動させます。`sense`、`can_use`、`can_continue` では `wrong_phase`、それ以外や別の Mob には `denied`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 147 | 1.0 | region | `providers` | `providers` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_mob_navigate(uint64_t ctx, uint64_t entity, const uint8_t* to_ptr, size_t to_len, double speed);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 行動中の Mob。 |
+| `to` | [`layout:Vec3`](types.md#vec3) | 移動先は有限の座標で、水平は絶対値 30,000,000 ブロック以内、Y は -4,096～4,096。 |
+| `speed` | `f64` | 速度倍率。有限で 0 以上 10 以下。1 は通常の歩行速度。 |
+
+成功時は 0 を返します。
+
+## mob_stop
+
+`mob_ai` の `act`、またはゴールの `start`、`stop`、`tick` で、行動中の Mob に経路を破棄させます。`sense`、`can_use`、`can_continue` では `wrong_phase`、それ以外や別の Mob には `denied`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 148 | 1.0 | region | `providers` | `providers` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_mob_stop(uint64_t ctx, uint64_t entity);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 行動中の Mob。 |
+
+成功時は 0 を返します。
+
+## mob_look_at
+
+`mob_ai` の `act`、またはゴールの `start`、`stop`、`tick` で、行動中の Mob に通常の速さで指定の点へ頭を向けさせます。`sense`、`can_use`、`can_continue` では `wrong_phase`、それ以外や別の Mob には `denied`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 149 | 1.0 | region | `providers` | `providers` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_mob_look_at(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 行動中の Mob。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 点の座標は有限で、水平は絶対値 30,000,000 ブロック以内、上下は 20,000,000 ブロック以内。 |
+
+成功時は 0 を返します。
+
+## mob_set_target
+
+`mob_ai` の `act` またはゴールの `start`、`stop`、`tick` で、行動中の Mob にターゲットゴール同様に攻撃対象を選ぶか、現在の対象を外すよう指示します。死んだ個体、クリエイティブやスペクテイターのプレイヤー、ガスト、アイアンゴーレムが攻撃しない相手、飼い主など、攻撃できない相手ならターゲットなしになります。飼い主がいる Mob は、飼いならしたオオカミが飼い主のために選ぶ相手だけを選びます。飼い主、クリーパー、ガスト、同じ飼い主のオオカミ、その他の飼いならした動物や馬、飼い主が攻撃できないプレイヤーは不可で、飼い主がオフラインならプレイヤーは選びません。不適格な対象でも `ok` を返し、ターゲットなしになります。クリーパーにヤギを指定すると、バニラ同様に元のターゲットを保持します。`sense`、`can_use`、`can_continue` では `wrong_phase`、それ以外や別の Mob には `denied`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 150 | 1.0 | region | `providers` | `providers` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_mob_set_target(uint64_t ctx, uint64_t entity, uint64_t target);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 行動中の Mob。 |
+| `target` | [`handle:entity`](README.md#handles) | このリージョン内の行動中の Mob 以外の Mob またはプレイヤー。ターゲットなしは null。 ヌルハンドルを指定できます。 |
+
+成功時は 0 を返します。
+
+## mob_attack
+
+`mob_ai` の `act` またはゴールの `start`、`stop`、`tick` で、行動中の Mob に近接ゴールと同様にエンティティを攻撃させます。思考時に相手が射程内で見えていれば、腕を振ってダメージを与えます。`mob_set_target` が対象にできない死んだエンティティやクリエイティブのプレイヤー、射程外や見えない相手には当たらず、`ok` を返します。攻撃間隔は自動調整されないため、プラグインでクールダウンを設定します。飼い主がいる Mob は `mob_set_target` が選べる相手のみを攻撃します。プラグインがクレームしたタイプの飼いならしたオオカミによるダメージは、飼い主の手柄にはなりません。攻撃力はあるがバニラで近接攻撃しないガーディアン、エヴォーカー、イリュージョナー、ウィッチ、ウィザー、オウム、ウサギなどは攻撃力分、スライムやマグマキューブは大きさに応じたダメージを与え、クリーパーは腕を振ってもダメージなしです。牛や馬など攻撃力のないタイプと、ダメージを与えない最小スライムは `unsupported`、`sense`、`can_use`、`can_continue` では `wrong_phase`、それ以外や別の Mob への指示は `denied` です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 151 | 1.0 | region | `providers` | `providers` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_mob_attack(uint64_t ctx, uint64_t entity, uint64_t target);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 行動中の Mob。 |
+| `target` | [`handle:entity`](README.md#handles) | このリージョン内の、行動中の Mob 以外の Mob またはプレイヤー。 |
+
+成功時は 0 を返します。
+
+## entity_remove_effect
+
+生きているエンティティからステータス効果を取り除きます。`mob_ai` の `act` では行動中の Mob に使え、戻るときに適用されます。`sense` と `goal` では `wrong_phase`、別のエンティティには `denied`、それ以外では `unsupported`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 152 | 1.0 | region | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t effect);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | ステータス効果。 |
+
+成功時は 0 を返します。

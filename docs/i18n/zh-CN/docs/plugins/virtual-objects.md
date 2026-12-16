@@ -7,7 +7,7 @@ description: 只存在于数据包中的对象，如全息图、Boss 栏和假�
 
 虚拟对象只存在于发送给部分玩家的数据包中：代替真实方块显示的方块、实体、浮动文字、Boss 栏等。服务器不为其保留任何方块或实体，只有向其显示的玩家才能看到它。
 
-假方块、假实体、全息图、Boss 栏、侧边栏、队伍和玩家列表条目已经可用。其他类型尚未实现，`virtual_create` 对它们返回 `unsupported`。[类型](#kinds)表列出了哪些可用。依赖其中任何功能之前，请先检查 `has_feature(FEATURE_VIRTUAL)`。
+假方块、假实体、全息图、Boss 栏、侧边栏、队伍、玩家列表条目、对话框、相机和单人边界已经可用。其他类型尚未实现，`virtual_create` 对它们返回 `unsupported`。[类型](#kinds)表列出了哪些可用。依赖其中任何功能之前，请先检查 `has_feature(FEATURE_VIRTUAL)`。
 
 ## 调用 {#calls}
 
@@ -41,9 +41,19 @@ description: 只存在于数据包中的对象，如全息图、Boss 栏和假�
 | `VIRTUAL_KIND_BOSS_BAR` | 一个 Boss 栏。 | 是 |
 | `VIRTUAL_KIND_SCOREBOARD` | 侧边栏或队伍。 | 是 |
 | `VIRTUAL_KIND_TAB_LIST` | 一个玩家列表条目。 | 是 |
-| `VIRTUAL_KIND_DIALOG` | 一个对话框界面。 | 否 |
-| `VIRTUAL_KIND_CAMERA` | 玩家观看所用的相机位置。 | 否 |
-| `VIRTUAL_KIND_WORLD_BORDER` | 只有该玩家能看到的世界边界。 | 否 |
+| `VIRTUAL_KIND_DIALOG` | 一个对话框界面。 | 是 |
+| `VIRTUAL_KIND_CAMERA` | 玩家观看所用的相机位置。 | 是 |
+| `VIRTUAL_KIND_WORLD_BORDER` | 只有该玩家能看到的世界边界。 | 是 |
+
+## 对话框 {#dialogs}
+
+用 `calcite.kit.Dialog.notice`、`Dialog.confirmation` 或带有最多八个按钮和八个文本字段的 `Dialog` 构建对话框。将 `dialog.spec()` 传给 `virtual_create(VIRTUAL_KIND_DIALOG, ...)`，然后调用 `virtual_show` 向一名玩家显示。要向其他玩家显示同一对象，先调用 `virtual_hide`。更新会替换整个规格。
+
+定义 `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` 并将对应组件加入 `@plugin`。应答包含对象、玩家、从零开始的按钮索引及不可信的字段值。新对话框替换旧对话框，每次显示只接受一次应答。重载会使旧显示失效，热重启不会保留对话框。
+
+## 相机和边界 {#camera-and-border}
+
+相机接受 `world`、`pos`（三个 double）和可选的 `rotation`（偏航和俯仰，两个 float）。它必须和玩家处于同一世界，位于玩家已加载的区块且在范围内。边界接受 `center`（两个 double）、`size`（double）、`warning_blocks` 和 `warning_time`（非负整数，时间以秒计），未指定时使用原版默认值。使用句柄最大的对象；隐藏后恢复下一层视图或游戏原有视图。真实边界不变。
 
 ## 虚拟界面 {#virtual-hud}
 

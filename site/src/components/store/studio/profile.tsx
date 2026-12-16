@@ -1,7 +1,7 @@
 'use client';
 
-// The publisher profile: the name, bio and links the store will show beside the account. Kept in
-// this browser until the directory keeps profiles (CAL-1930). Every field is shown as text.
+// The publisher profile: the name, bio and links the store will show beside the account, kept in
+// the directory. Nothing public shows it until CAL-1930. Every field is shown as text.
 
 import { useState, type FormEvent } from 'react';
 import { fill } from '@/lib/i18n/store-en';
@@ -10,15 +10,13 @@ import { BIO_MAX, NAME_MAX, profileProblems, type Profile as ProfileValue, type 
 import { Problems, Requirement } from '../admin/shell';
 import { Avatar } from '../art';
 import { useStore } from '../context';
-import { useProfile } from './local';
 import { useStudio } from './shell';
 
 export function Profile() {
 	const { d } = useStore();
 	const s = d.studio;
 	const f = s.profileFields;
-	const { account, run } = useStudio();
-	const [saved, save] = useProfile();
+	const { account, run, profile: saved, saveProfile } = useStudio();
 	const [draft, setDraft] = useState<ProfileValue | null>(null);
 	const value = draft ?? saved;
 	const [wrong, setWrong] = useState<Set<ProfileField>>(new Set());
@@ -32,7 +30,7 @@ export function Profile() {
 		setWrong(new Set(problems.map((p) => p.field)));
 		await run(async () => {
 			if (problems.length) throw new Problems(problems.map((p) => fill(s.problems[p.kind], { field: f[p.field], n: p.max ?? 0 })));
-			save(next);
+			await saveProfile(next);
 			setDraft(null);
 			return s.profileSaved;
 		});

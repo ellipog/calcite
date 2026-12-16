@@ -1,0 +1,145 @@
+---
+title: 非同期 I/O
+description: calcite_v1 の非同期グループの関数。
+---
+
+# 非同期 I/O
+
+tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
+
+ティック処理の外で行う I/O。完了は記録された入力としてティックに渡るため、`--replay` は外部環境なしで再現できます (D21)。
+
+## async_http
+
+ティック外で HTTP または HTTPS リクエストを開始します。net スコープでは、オフライン認証プロバイダーのログインコールバックからのみ開始できます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 115 | 1.0 | region, global, net | `net_http` | `async_io` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_async_http(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `request` | `bytes` | NBT コンパウンド: `method`、`url`、`headers`、`body`。 |
+| `callback` | `u32` | 完了時にプラグインの `on_call` が受け取るコールバック番号。 |
+
+結果: [`handle:async_op`](README.md#handles). 操作。
+
+## async_file
+
+ティック処理の外で `plugins/<id>/files/` 内のファイル操作を開始します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 116 | 1.0 | region, global | `files` | `async_io` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len, uint32_t callback, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `op` | [`enum:FileOp`](types.md#fileop) | 操作の種類。 |
+| `path` | `str` | `plugins/<id>/files/` からの相対パス。このディレクトリの外は指定できません。 |
+| `data` | `bytes` | 書き込むか追記する内容。空でもかまいません。 |
+| `callback` | `u32` | コールバック番号。 |
+
+結果: [`handle:async_op`](README.md#handles). 操作。
+
+## async_sql
+
+ティック外でプラグイン自身の SQLite データベースに文を実行します。net スコープでは、オフライン認証プロバイダーのログインコールバックからのみ開始できます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 117 | 1.0 | region, global, net | `sqlite` | `async_io` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_len, const uint8_t* params_ptr, size_t params_len, uint32_t callback, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `sql` | `str` | `?` パラメーターを含む文。 |
+| `params` | `bytes` | パラメーターの NBT リスト。 |
+| `callback` | `u32` | コールバック番号。 |
+
+結果: [`handle:async_op`](README.md#handles). 操作。
+
+## async_socket
+
+ティック処理の外でソケットを開きます。メッセージを受信するたびに操作が再度完了します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 118 | 1.0 | region, global | `sockets` | `async_io` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `kind` | [`enum:SocketKind`](types.md#socketkind) | プロトコルは TCP、UDP、WebSocket のいずれか。 |
+| `address` | `str` | `host:port`、または `ws://` か `wss://` で始まる URL。 |
+| `callback` | `u32` | コールバック番号。 |
+
+結果: [`handle:async_op`](README.md#handles). ソケット。
+
+## async_send
+
+開いているソケットでバイト列を送信します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 119 | 1.0 | region, global | なし | `async_io` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_async_send(uint64_t ctx, uint64_t op, const uint8_t* data_ptr, size_t data_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `op` | [`handle:async_op`](README.md#handles) | ソケット。 |
+| `data` | `bytes` | 送信するバイト列。 |
+
+成功時は 0 を返します。
+
+## async_result
+
+完了した操作の結果。入力ログに記録された値です。完了するまでは `pending` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 120 | 1.0 | region, global | なし | `async_io` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_async_result(uint64_t ctx, uint64_t op, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `op` | [`handle:async_op`](README.md#handles) | 操作。 |
+
+結果: `bytes`. NBT コンパウンド。先頭に `ok` があり、その後に HTTP なら `status`、`headers`、`body`、ファイルとソケットなら `data`、SQL なら `rows`、エラーなら `error` が続きます。
+
+## async_cancel
+
+操作をキャンセルするか、ソケットを閉じます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 121 | 1.0 | region, global | なし | `async_io` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `op` | [`handle:async_op`](README.md#handles) | 操作。 |
+
+成功時は 0 を返します。

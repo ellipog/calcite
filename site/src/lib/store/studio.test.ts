@@ -8,18 +8,27 @@ import { STORE_JA } from '@/lib/i18n/store-ja';
 import { STORE_PT } from '@/lib/i18n/store-pt';
 import { STORE_ZH } from '@/lib/i18n/store-zh';
 import { change, csv, daily, dates, DOWNLOADS, split, timesOf, total } from './analytics';
+import { ApiError } from './admin';
 import { mcpUrl, serverTools, sessionTools, TOOLS, Unavailable, PublishingError } from './publishing';
 import {
 	directoryToml,
+	draftOf,
+	drafts,
 	draftProblems,
+	fieldsOf,
 	emptyDraft,
 	galleryOf,
 	iconOf,
 	listOf,
 	mediaSrc,
 	moved,
+	profile,
+	profileOf,
 	profileProblems,
 	projectsOf,
+	removeDraft,
+	saveDraft,
+	saveProfile,
 	STATUSES,
 	tomlString,
 	uploads,
@@ -282,4 +291,69 @@ test('directory categories match the server list', () => {
 		CATEGORIES.map((c) => [c.id, c.name.en, c.name.zh, c.name.ja, c.name.es, c.name.pt]),
 		rows,
 	);
+});
+
+test('drafts come from the directory, and anything that is not one is left out', async () => {
+	const stored = { id: 'teacup', revision: 3, updated: NOW, kind: 'port', name: 'Teacup', summary: 'Tea.', category: 'utility', tags: ['tea'], repository: 'https://example.invalid/src', original: 'Old Teacup', upstream: 'https://example.invalid/mod', authors: 'Ann, Bo', permission: 'Asked' };
+	const sent = fake([{ projects: [stored, { id: 'Bad ID', revision: 1 }, { id: 'norev' }, 'text', null] }]);
+	const list = await drafts();
+	assert.equal(sent[0].url, '/api/v1/projects');
+	assert.deepEqual(
+		list.map((d) => d.id),
+		['teacup'],
+	);
+	const d = list[0];
+	assert.equal(d.port, true);
+	assert.equal(d.revision, 3);
+	assert.equal(d.updated, NOW * 1000);
+	assert.deepEqual([d.source, d.upstream, d.projectPage, d.permission], ['https://example.invalid/src', 'Old Teacup', 'https://example.invalid/mod', 'Asked']);
+	assert.deepEqual(d.authors, ['Ann', 'Bo']);
+	assert.equal(d.homepage, '');
+	assert.equal(draftOf({ ...stored, name: 7, tags: ['ok', 3] })?.name, '');
+	assert.deepEqual(draftOf({ ...stored, tags: ['ok', 3] })?.tags, ['ok']);
+	assert.equal(draftOf([]), null);
+});
+
+test('a new draft goes up with its kind, an edit with its revision, and empty fields clear', async () => {
+	const fresh = draft({ homepage: ' ', description: '  ', authors: [] });
+	const body = fieldsOf(fresh);
+	assert.equal(body.kind, 'plugin');
+	assert.equal('revision' in body, false);
+	assert.equal(body.homepage, null);
+	assert.equal(body.description, null);
+	assert.equal(body.authors, null);
+	assert.equal(body.calcite, '0.1.0');
+	const edited = draft({ revision: 2, port: true, authors: ['Ann', 'Bo'] });
+	const edit = fieldsOf(edited);
+	assert.equal(edit.revision, 2);
+	assert.equal('kind' in edit, false);
+	assert.equal(edit.authors, 'Ann, Bo');
+
+	const sent = fake([{ project: { id: 'teacup', revision: 1, updated: NOW, kind: 'plugin', name: 'Teacup', summary: 'Tea.' } }]);
+	const saved = await saveDraft('tok', fresh);
+	assert.equal(saved.revision, 1);
+	assert.equal(sent[0].url, '/api/v1/projects/teacup');
+	assert.equal(sent[0].init.method, 'PUT');
+	assert.equal((sent[0].init.headers as Record<string, string>)['X-Form-Token'], 'tok');
+	assert.deepEqual(JSON.parse(String(sent[0].init.body)), body);
+	fake([{ project: null }]);
+	await assert.rejects(saveDraft('tok', fresh), TypeError);
+	fake([{ error: 'revision_conflict', message: 'The draft changed since this page loaded it' }], 409);
+	await assert.rejects(saveDraft('tok', edited), (e) => e instanceof ApiError && e.code === 'revision_conflict');
+	const removed = fake([{ removed: true }]);
+	await removeDraft('tok', 'teacup');
+	assert.equal(removed[0].url, '/api/v1/projects/teacup');
+	assert.equal(removed[0].init.method, 'DELETE');
+});
+
+test('the profile comes from the directory as text', async () => {
+	const sent = fake([{ profile: { name: 'Ann', bio: 7, website: 'https://example.invalid', x: 'ann' } }]);
+	assert.deepEqual(await profile(), { name: 'Ann', bio: '', website: 'https://example.invalid', discord: '', x: 'ann' });
+	assert.equal(sent[0].url, '/api/v1/profile');
+	assert.deepEqual(profileOf(null), { name: '', bio: '', website: '', discord: '', x: '' });
+	const put = fake([{ profile: { name: 'Bo', bio: '', website: '', discord: '', x: '' } }]);
+	const p = { name: 'Bo', bio: '', website: '', discord: '', x: '' };
+	assert.deepEqual(await saveProfile('tok', p), p);
+	assert.equal(put[0].init.method, 'PUT');
+	assert.deepEqual(JSON.parse(String(put[0].init.body)), p);
 });

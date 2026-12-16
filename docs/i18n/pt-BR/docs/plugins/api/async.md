@@ -1,0 +1,145 @@
+---
+title: E/S assíncrona
+description: Funções de calcite_v1 do grupo assíncrono.
+---
+
+# E/S assíncrona
+
+Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
+
+E/S fora do tick. As conclusões entram no tick como entradas registradas, então `--replay` as reproduz sem depender do ambiente externo (D21).
+
+## async_http
+
+Inicia uma solicitação HTTP ou HTTPS fora do tick. No escopo net, somente o callback de login do provedor de autenticação offline pode iniciá-la.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 115 | 1.0 | region, global, net | `net_http` | `async_io` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_async_http(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `request` | `bytes` | Um composto NBT: `method`, `url`, `headers` e `body`. |
+| `callback` | `u32` | O número do callback que o `on_call` do plugin recebe na conclusão. |
+
+Resultado: [`handle:async_op`](README.md#handles). A operação.
+
+## async_file
+
+Inicia uma operação de arquivo em `plugins/<id>/files/` fora do tick.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 116 | 1.0 | region, global | `files` | `async_io` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len, uint32_t callback, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `op` | [`enum:FileOp`](types.md#fileop) | O tipo de operação. |
+| `path` | `str` | Um caminho relativo a `plugins/<id>/files/` que não pode sair desse diretório. |
+| `data` | `bytes` | O conteúdo a gravar ou acrescentar, ou um valor vazio. |
+| `callback` | `u32` | O número do callback. |
+
+Resultado: [`handle:async_op`](README.md#handles). A operação.
+
+## async_sql
+
+Executa uma instrução no banco SQLite do plugin fora do tick. No escopo net, somente o callback de login do provedor de autenticação offline pode iniciá-la.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 117 | 1.0 | region, global, net | `sqlite` | `async_io` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_len, const uint8_t* params_ptr, size_t params_len, uint32_t callback, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `sql` | `str` | A instrução com parâmetros `?`. |
+| `params` | `bytes` | Uma lista NBT dos parâmetros. |
+| `callback` | `u32` | O número do callback. |
+
+Resultado: [`handle:async_op`](README.md#handles). A operação.
+
+## async_socket
+
+Abre um socket fora do tick. Cada mensagem recebida conclui a operação novamente.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 118 | 1.0 | region, global | `sockets` | `async_io` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `kind` | [`enum:SocketKind`](types.md#socketkind) | O protocolo: TCP, UDP ou WebSocket. |
+| `address` | `str` | `host:port` ou uma URL `ws://` ou `wss://`. |
+| `callback` | `u32` | O número do callback. |
+
+Resultado: [`handle:async_op`](README.md#handles). O socket.
+
+## async_send
+
+Envia bytes por um socket aberto.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 119 | 1.0 | region, global | nenhuma | `async_io` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_async_send(uint64_t ctx, uint64_t op, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `op` | [`handle:async_op`](README.md#handles) | O socket. |
+| `data` | `bytes` | Os bytes a enviar. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## async_result
+
+O resultado de uma operação concluída, como consta no log de entrada. Antes da conclusão, retorna `pending`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 120 | 1.0 | region, global | nenhuma | `async_io` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_async_result(uint64_t ctx, uint64_t op, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `op` | [`handle:async_op`](README.md#handles) | A operação. |
+
+Resultado: `bytes`. Um composto NBT com `ok` e, em seguida, `status`, `headers` e `body` para HTTP, `data` para arquivos e sockets, `rows` para SQL ou `error`.
+
+## async_cancel
+
+Cancela uma operação ou fecha um socket.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 121 | 1.0 | region, global | nenhuma | `async_io` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_async_cancel(uint64_t ctx, uint64_t op);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `op` | [`handle:async_op`](README.md#handles) | A operação. |
+
+Retorna 0 se a operação for bem-sucedida.
