@@ -113,6 +113,13 @@ export const removeMedia = (token: string, id: string, sha256: string) => api<{ 
 export const setFocus = (token: string, id: string, sha256: string, focus: number) =>
 	api<{ changed: true }>('PUT', `/ids/${enc(id)}/media/${enc(sha256)}`, token, { focus });
 
+/** Saves the banner crop of image `sha256`, then passes it to `saved`. A refusal throws first, so the
+ *  crop stays unsaved. */
+export async function saveCrop(token: string, id: string, sha256: string, focus: number, saved: (focus: number) => void): Promise<void> {
+	await setFocus(token, id, sha256, focus);
+	saved(focus);
+}
+
 /** A media address the service gave, as an <img> may load it. */
 export const mediaSrc = imageSrc;
 

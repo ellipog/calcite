@@ -47,6 +47,7 @@ import {
 	projectsOf,
 	removeDraft,
 	saveDraft,
+	saveCrop,
 	saveProfile,
 	setFocus,
 	STATUSES,
@@ -184,6 +185,29 @@ test('the gallery is in order without refusals, and the icon in review shows fir
 	assert.deepEqual(moved(g, 0, 1), ['1', '2']);
 	assert.deepEqual(moved(g, 0, -1), ['2', '1']);
 	assert.deepEqual(moved(g, 1, 1), ['2', '1']);
+});
+
+test('a banner crop counts as saved only once the directory takes it', async () => {
+	const kept: number[] = [];
+	const digest = 'b'.repeat(64);
+	fake([{ error: 'bad_request', message: 'No.' }], 400);
+	await assert.rejects(
+		saveCrop('tok', 'teacup', digest, 30, (f) => kept.push(f)),
+		(e: unknown) => e instanceof ApiError && e.status === 400,
+	);
+	assert.equal(kept.length, 0);
+	globalThis.fetch = (async () => {
+		throw new TypeError('offline');
+	}) as unknown as typeof fetch;
+	await assert.rejects(saveCrop('tok', 'teacup', digest, 30, (f) => kept.push(f)), TypeError);
+	assert.equal(kept.length, 0);
+	const sent = fake([{ changed: true }]);
+	await saveCrop('tok', 'teacup', digest, 30, (f) => kept.push(f));
+	assert.deepEqual(kept, [30]);
+	assert.equal(sent[0].url, `/api/v1/ids/teacup/media/${digest}`);
+	assert.equal(sent[0].init.method, 'PUT');
+	assert.equal(sent[0].init.body, JSON.stringify({ focus: 30 }));
+	assert.equal((sent[0].init.headers as Record<string, string>)['X-Form-Token'], 'tok');
 });
 
 test('the banner is cropped on the side its frame cuts, and a drag moves the crop across what is cut', async () => {
