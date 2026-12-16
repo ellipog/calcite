@@ -64,6 +64,7 @@ import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_ITEM_CONSUMED, EVENT_PLAYER_CHAT, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, MOVE_CAUSE_WALK}
+import plugin.abi_v1.{EVENT_INVENTORY_CLICK, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY}
 import plugin.abi_v1.{EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_RESPAWN}
 import plugin.loader.{EventOutcome}
 import plugin.resource_assets.{Assets, Pack as PluginPackZip, merge as merge_plugin_assets}
@@ -25230,6 +25231,10 @@ impl Network {
     // done (D2336). Charge an explicit initiating client, or this player's client where `sent`
     // (CAL-2019).
     fn slot_event(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, sent: bool = false, client: u64 = 0) -> EventOutcome {
+        return self.slot_event_with_inventory(slot, event, fields, sent, none, client)
+    }
+
+    fn slot_event_with_inventory(mut self, slot: usize, event: u32, fields: own JavaHashMap<String, Tag>, sent: bool, inventory: own List<Tag?>?, client: u64 = 0) -> EventOutcome {
         let raw = match self.connections[slot] {
             some(c) => plugin_player(c),
             none => return EventOutcome(),
@@ -25261,7 +25266,11 @@ impl Network {
                 } else if sent {
                     d.host.client = p.info.player
                 }
-                outcome = d.host.dispatch_fields(event, SCOPE_REGION, input)
+                outcome = if let contents = inventory {
+                    d.host.dispatch_inventory_event(event, input, Shared(contents.copy()))
+                } else {
+                    d.host.dispatch_fields(event, SCOPE_REGION, input)
+                }
                 d.host.clear_region()
                 d.host.bindings.online = none
                 d.host.bindings.profiles = none
@@ -30770,6 +30779,15 @@ impl Network {
         let resync = c.state_id != con.player.menu_state
         // `ContainerInput.BY_ID`, whose IDs out of range are `PICKUP`'s.
         let input = if c.input >= 0 and c.input <= 6 { c.input } else { 0 }
+        if self.plugins_listen(EVENT_INVENTORY_CLICK) {
+            var contents = List<Tag?>()
+            for n in 0..MENU_SLOTS { contents.push(con.player.inventory.menu_slot(n)) }
+            if self.inventory_click_cancelled(mut con, slot, i32(c.button), input, contents) {
+                con.player.menu.reset_quickcraft()
+                self.send_inventory(mut con)
+                return true
+            }
+        }
         // A swap moves stacks whole, the one held among them where it's swapped (CAL-1308).
         if input == SWAP {
             hand_moving(mut con)
@@ -32612,6 +32630,18 @@ impl Network {
             return true
         }
         let input = if c.input >= 0 and c.input <= 6 { c.input } else { 0 }
+        if self.plugins_listen(EVENT_INVENTORY_CLICK) {
+            let slots = self.container_slots(con)
+            var contents = List<Tag?>()
+            for n in 0..size { contents.push(stack_in(slots, n)) }
+            if self.inventory_click_cancelled(mut con, slot, i32(c.button), input, contents) {
+                if let open = mut con.player.container {
+                    open.menu.reset_quickcraft()
+                }
+                self.send_container(mut con)
+                return true
+            }
+        }
         // A swap moves stacks whole, the one held among them where it's swapped (CAL-1308).
         if input == SWAP {
             hand_moving(mut con)
@@ -77246,6 +77276,33 @@ impl Network {
         return clear
     }
 
+    fn inventory_click_cancelled(mut self, con: mut Connection, slot: i32, button: i32, action: i32, contents: own List<Tag?>) -> bool {
+        let lent = self.lend_player(con)
+        if not lent { return false }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+        fields.insert(String("slot"), Tag.Int(slot))
+        fields.insert(String("button"), Tag.Int(button))
+        fields.insert(String("action"), Tag.Int(action))
+        let outcome = self.slot_event_with_inventory(con.conn.slot(), EVENT_INVENTORY_CLICK, fields, true, some(contents))
+        self.take_lent(mut con, lent)
+        return outcome.cancelled
+    }
+
+    fn block_interact_cancelled(mut self, con: mut Connection, hand: i32, face: i32, x: i32, y: i32, z: i32) -> bool {
+        let lent = self.lend_player(con)
+        if not lent { return false }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+        fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+        fields.insert(String("face"), Tag.Int(face))
+        fields.insert(String("hand"), Tag.Int(hand))
+        if let item = held_in(con, hand) { fields.insert(String("item"), item) }
+        let outcome = self.slot_event(con.conn.slot(), EVENT_PLAYER_INTERACT_BLOCK, fields, true)
+        self.take_lent(mut con, lent)
+        return outcome.cancelled
+    }
+
     // `handleUseItemOn` (CAL-139): the player using what one hand holds on the block they clicked.
     // The sequence number's acked as the connection next ticks, the most of those asked, one below
     // 0 throwing before anything's done, which is logged; a hand past the last is the main one, and
@@ -77305,6 +77362,14 @@ impl Network {
             let text = Component.translatable("build.spawn_protection", [Component.literal("{x}, {y}, {z}")]).colored("red")
             self.send(mut con, ClientboundSystemChat { content: text, overlay: true }, State.Play)
         } else if not con.player.awaiting and self.world.dims[d].border.within(f64(x), f64(z)) {
+            if self.plugins_listen(EVENT_PLAYER_INTERACT_BLOCK) {
+                let cancelled = self.block_interact_cancelled(mut con, hand, face, x, y, z)
+                if cancelled or con.player.awaiting or con.player.dim != d or not in_reach(con.player.attributes, con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z, x, y, z) {
+                    self.send_inventory(mut con)
+                    if con.player.dim == d { self.resync_use_on(mut con, d, face, x, y, z) }
+                    return true
+                }
+            }
             let (kind, duration) = self.interact_animation(con, hand)
             let before_hand = held_in(con, hand)
             self.server_swing = false
@@ -77356,6 +77421,11 @@ impl Network {
         } else {
             self.build_limit(mut con, true, max_y)
         }
+        self.resync_use_on(mut con, d, face, x, y, z)
+        return true
+    }
+
+    fn resync_use_on(mut self, con: mut Connection, d: usize, face: i32, x: i32, y: i32, z: i32) {
         // Both read from the level the use began in, `level`, though the use took the player to
         // another, as a spectator's nether portal does (CAL-1266).
         if let shared = self.levels[d].shared_env() {
@@ -77364,7 +77434,6 @@ impl Network {
             self.send_block_in(mut con, d, f, x + step_x(face), y + step_y(face), z + step_z(face))
         }
         self.send_level_events_with(d, mut con)
-        return true
     }
 
     // `ItemStack.getInteractAnimation` of what the player's hand `hand` holds: its
@@ -91878,6 +91947,51 @@ impl Network {
         return all
     }
 
+    fn entity_interact_in_reach(self, con: Connection, d: usize, id: i32) -> bool {
+        let (bounds, x, z) = if let slot = self.slot_of_entity(id) {
+            let target = self.connections[slot] else return false
+            if target.player.dim != d { return false }
+            let box = self.player_box(slot) else return false
+            box
+        } else {
+            let es = self.entities[d] else return false
+            if let part = es.list.dragon_part(id) {
+                part
+            } else {
+                let (x, _, z) = es.list.place(id) else return false
+                let bounds = es.list.bounds_of(id) else return false
+                (bounds, x, z)
+            }
+        }
+        if not self.world.dims[d].border.within(x.floor(), z.floor()) { return false }
+        let pose = con.player.entity_data.number(POSE_ID)
+        return entity_in_reach(con.player.attributes, pose, con.player.scale, con.player.x, con.player.y, con.player.z, bounds, 3.0)
+    }
+
+    fn entity_interact_handle(mut self, id: i32) -> u64? {
+        if let slot = self.slot_of_entity(id) {
+            if let target = mut self.connections[slot] {
+                let handle = player_handle(mut target.player, mut self.plugin_entities)
+                if handle != 0 { return some(handle) }
+            }
+            return none
+        }
+        return some(mob_handle(id))
+    }
+
+    fn entity_interact_cancelled(mut self, con: mut Connection, id: i32, hand: i32) -> bool {
+        let target = self.entity_interact_handle(id) else return false
+        let lent = self.lend_player(con)
+        if not lent { return false }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+        fields.insert(String("entity"), Tag.Long(i64.wrap(target)))
+        fields.insert(String("hand"), Tag.Int(hand))
+        let outcome = self.slot_event(con.conn.slot(), EVENT_PLAYER_INTERACT_ENTITY, fields, true)
+        self.take_lent(mut con, lent)
+        return outcome.cancelled
+    }
+
     // `handleInteract` (CAL-158): the player's sneak key held as the packet's last byte says,
     // `setShiftKeyDown`, its shared flag with it; then what their hand, a hand past the last the
     // main one, holds used on the entity of the ID in their level, where its block's inside the
@@ -91912,6 +92026,13 @@ impl Network {
         // server doesn't know (CAL-2075).
         if con.fake_entities.spawned_as(p.entity_id) {
             return true
+        }
+        if self.plugins_listen(EVENT_PLAYER_INTERACT_ENTITY) and self.entity_interact_in_reach(con, d, p.entity_id) {
+            let cancelled = self.entity_interact_cancelled(mut con, p.entity_id, hand)
+            if cancelled or con.player.awaiting or con.player.dim != d or not self.entity_interact_in_reach(con, d, p.entity_id) {
+                self.send_inventory(mut con)
+                return true
+            }
         }
         var es = self.take_entities(d)
         var mob = es.list.lend_mob(p.entity_id) else {
