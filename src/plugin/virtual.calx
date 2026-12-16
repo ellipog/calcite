@@ -16,7 +16,8 @@ module plugin.virtual
 import java.uuid.{Uuid}
 import plugin.abi_v1.{AbiHandle, HANDLE_VIRTUAL_OBJECT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_KIND_HOLOGRAM}
 import plugin.storage.{fits_depth, fits_payload}
-import plugin.abi_v1.{VIRTUAL_KIND_CAMERA, VIRTUAL_KIND_WORLD_BORDER}
+import plugin.abi_v1.{VIRTUAL_KIND_CAMERA, VIRTUAL_KIND_DIALOG, VIRTUAL_KIND_WORLD_BORDER}
+import plugin.virtual_dialog.{Dialog, read_dialog}
 import plugin.virtual_hud.{Hud, hud_kind, read_hud}
 import protocol.play.{ClientboundInitializeBorder}
 import protocol.wire.{DecodeError, Reader, Writer}
@@ -172,6 +173,7 @@ pub struct Spec {
     pub entity: FakeEntity? = none
     pub border: ClientboundInitializeBorder? = none
     pub hud: Hud? = none
+    pub dialog: Dialog? = none
 }
 
 impl Spec {
@@ -188,7 +190,8 @@ impl Spec {
     // entity 1 and a block's worth for each `BLOCK_BYTES` of its own.
     fn weight(self) -> usize {
         let hud = if let h = self.hud { 1 + h.bytes.len() / BLOCK_BYTES } else { 0usize }
-        return self.blocks.len() + self.entity_weight() + hud + (if self.border == none { 0usize } else { 1usize })
+        let dialog = if let d = self.dialog { 1 + d.bytes / BLOCK_BYTES } else { 0usize }
+        return self.blocks.len() + self.entity_weight() + hud + dialog + (if self.border == none { 0usize } else { 1usize })
     }
 
     fn entity_weight(self) -> usize {
@@ -205,7 +208,8 @@ impl Spec {
     /// What its blocks or entity count toward `MAX_TOTAL_BYTES`.
     pub fn total_bytes(self) -> usize {
         let hud = if let h = self.hud { h.bytes.len() } else { 0usize }
-        return self.blocks.len() * BLOCK_BYTES + self.entity_bytes() + hud + (if self.border == none { 0usize } else { 64usize })
+        let dialog = if let d = self.dialog { d.bytes } else { 0usize }
+        return self.blocks.len() * BLOCK_BYTES + self.entity_bytes() + hud + dialog + (if self.border == none { 0usize } else { 64usize })
     }
 }
 
@@ -292,7 +296,7 @@ fn read_blocks(items: List<Tag>, states: u32) -> List<FakeBlock> ! i32 {
 /// `states` block states: `unsupported` for a kind not built yet, `bad_layout` for bytes that
 /// aren't one NBT compound, `bad_argument` for anything else wrong with it.
 pub fn read_spec(kind: u32, bytes: List<u8>, states: u32, before: Spec?) -> Spec ! i32 {
-    if kind != VIRTUAL_KIND_FAKE_BLOCK and kind != VIRTUAL_KIND_FAKE_ENTITY and kind != VIRTUAL_KIND_HOLOGRAM and kind != VIRTUAL_KIND_CAMERA and kind != VIRTUAL_KIND_WORLD_BORDER and not hud_kind(kind) { fail STATUS_UNSUPPORTED }
+    if kind != VIRTUAL_KIND_FAKE_BLOCK and kind != VIRTUAL_KIND_FAKE_ENTITY and kind != VIRTUAL_KIND_HOLOGRAM and kind != VIRTUAL_KIND_CAMERA and kind != VIRTUAL_KIND_WORLD_BORDER and kind != VIRTUAL_KIND_DIALOG and not hud_kind(kind) { fail STATUS_UNSUPPORTED }
     if bytes.len() > MAX_SPEC { fail STATUS_BAD_ARGUMENT }
     var at: usize = 0
     let tag = match decode_any(bytes, mut at) {
@@ -301,6 +305,9 @@ pub fn read_spec(kind: u32, bytes: List<u8>, states: u32, before: Spec?) -> Spec
     }
     if at != bytes.len() { fail STATUS_BAD_LAYOUT }
     let Tag.Compound(m) = tag else fail STATUS_BAD_ARGUMENT
+    if kind == VIRTUAL_KIND_DIALOG {
+        return Spec { world: "", blocks: [], dialog: some(try read_dialog(m, bytes.len())) }
+    }
     if hud_kind(kind) {
         let old = if let spec = before { spec.hud.copy() } else { none }
         return Spec { world: String(), blocks: [], hud: some(try read_hud(kind, m, old, MAX_SPEC)) }
@@ -989,6 +996,10 @@ impl VirtualTable {
         try self.check(plugin, draft, id)
         var viewers = self.viewers_of(draft, id)
         if viewers.contains(who) == shown { return }
+        if shown and not viewers.is_empty() {
+            let (kind, _) = try self.before_update(plugin, draft, id)
+            if kind == VIRTUAL_KIND_DIALOG { fail STATUS_DENIED }
+        }
         let (blocks, entities) = self.shown_of(draft, id)
         let n = i64.wrap(blocks)
         let m = i64.wrap(entities)
@@ -1197,6 +1208,12 @@ impl VirtualTable {
         return out
     }
 
+    pub fn dialog_owner(self, id: u64, who: Uuid) -> String? {
+        let o = self.live.find(id) else return none
+        if o.spec.dialog == none or not o.viewers.contains(who) { return none }
+        return some(o.plugin.copy())
+    }
+
     /// What `who`, a player a hot restart carried, was shown as the old process let go: the
     /// objects still kept, those of plugins that didn't load again, whose blocks their client
     /// shows till they're sent the real ones and whose entities till they're removed, and the
@@ -1258,7 +1275,9 @@ impl VirtualTable {
     /// entities whose removal may not have been sent are held.
     pub fn snapshot(self) -> (u64, EidPool, List<(u64, Live)>) {
         var objects = List<(u64, Live)>()
-        for (id, o) in self.live { objects.push((id, o.copy())) }
+        for (id, o) in self.live {
+            if o.spec.dialog == none { objects.push((id, o.copy())) }
+        }
         var pool = self.eids.copy()
         for e in self.releasing { pool.held.push(e) }
         for (id, o) in self.orphans {
