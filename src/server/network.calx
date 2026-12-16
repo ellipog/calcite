@@ -206,7 +206,7 @@ import storage.players.{PlayerFiles, SavedPosition, saved_position}
 import storage.progress.{ProgressFiles}
 import storage.poi.{PoiFormat}
 import storage.saved.{SavedFiles}
-import storage.store.{DimensionStores, RecordKind, RecordStore, StoreId, store_error, store_line}
+import storage.store.{DimensionStores, ProviderCheckpoint, RecordKind, RecordStore, StoreId, store_error, store_line}
 import std.fs.{current_dir, disk_usage, is_dir, is_file, make_dir, make_dir_all, read_text, remove_dir_all, set_current_dir, temp_dir, write as write_bytes}
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{join as join_path, read_compressed, write_compressed}
@@ -5401,6 +5401,8 @@ pub struct Network {
     stores: List<DimensionStores> = List<DimensionStores>()
     // Which of those keep their records in an instance, by dimension (CAL-1867).
     in_instance: List<bool> = List<bool>()
+    provider_checkpoints: Map<usize, ProviderCheckpoint> = Map<usize, ProviderCheckpoint>()
+    provider_dimensions: Set<usize> = Set<usize>()
     // Which dimensions' kinds' stores a thread has taken, by `store_taken`, so none is taken twice.
     stores_taken: Set<String> = Set<String>()
     saving: Saving? = none
@@ -10580,6 +10582,9 @@ impl Network {
         let entity_setups = self.entity_journal_setups(setup)
         saving.open_journal(setup)
         for d in self.all_levels() {
+            if let checkpoint = self.provider_checkpoints.remove(d) {
+                saving.provider(self.world.dims[d].id.to_string(), checkpoint)
+            }
             self.levels[d].journal_chunks()
             if let context = self.levels[d].chunks_saved_with() {
                 saving.context("{self.dim_folder(d)}/region", context)
@@ -10595,7 +10600,9 @@ impl Network {
             es.journal_reloaded.clear()
             if let held = es.jobs.take() {
                 var jobs = held
-                jobs.journal(s.copy(), "{self.dim_folder(d)}/entities")
+                if not self.provider_dimensions.contains(d) {
+                    jobs.journal(s.copy(), "{self.dim_folder(d)}/entities")
+                }
                 // The full saves the saver's been handed so far, which a thread started since
                 // wasn't told of: its writes from here are marked as after the last's base, as the
                 // saver's records are (CAL-1976).
@@ -10907,6 +10914,11 @@ impl Network {
         for d in dims {
             let folder = self.dim_folder(d)
             self.journal_entities(d, prev_slot, cur_slot, shares, batch_seq, "{folder}/entities", mut saves)
+            if self.provider_dimensions.contains(d) {
+                for (pos, tag) in self.levels[d].journal_pois() {
+                    saves.push(Save.Poi("{folder}/poi", pos, tag.copy()))
+                }
+            }
         }
         if drain_all and self.journal_in == 0 {
             self.journal_in = self.journal_every
@@ -63437,6 +63449,11 @@ impl Network {
     pub fn use_stores(mut self, stores: own List<DimensionStores>) {
         self.in_instance = List<bool>()
         for s in stores {
+            let d = self.in_instance.len()
+            if let checkpoint = s.checkpoint() {
+                self.provider_dimensions.insert(d)
+                self.provider_checkpoints.insert(d, checkpoint)
+            }
             self.in_instance.push(s.in_instance())
         }
         self.stores = stores
@@ -63609,8 +63626,10 @@ impl Network {
             if refused {
                 continue
             }
-            let evict = jobs != none and not self.link.recording() and not self.link.replaying()
+            let provider = self.provider_dimensions.contains(d)
+            let evict = jobs != none and not provider and not self.link.recording() and not self.link.replaying()
             self.levels[d].open_pois(jobs, self.entities_logged, format.copy())
+            if provider { self.levels[d].checkpoint_pois() }
             self.levels[d].set_poi_evict(evict)
         }
     }

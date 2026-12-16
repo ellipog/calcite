@@ -9,10 +9,14 @@ import plugin.native_v1.{table as native_table}
 import plugin.storage_files.{StorageFiles}
 import plugin.storage_wire.{Revision, StorageReply, StorageRequest, decode_reply, encode_request}
 import plugin.wasm.{WasmInstance, WasmStores}
+import server.i18n.{Locale}
+import server.log.{Entry}
 import std.bytes.{from_hex, u64_le}
 import std.crypto.{random_bytes}
 import std.fs.{make_dir_all}
-import storage.store.{InstanceFactory, InstanceRead, JournalWrite, RecordKind, RevisionRead, StorageInstance, StoreId}
+import storage.rescue.{LiveJournal, RecoveryStores, StoreFor, dimension_of}
+import storage.store.{DimensionStores, InstanceFactory, InstanceRead, JournalWrite, RecordKind, RevisionRead, StorageInstance, StoreId, StoreOwners, WorldId}
+import storage.world.{join}
 import world.pos.{ChunkPos}
 
 pub enum StorageRunner {
@@ -38,6 +42,75 @@ pub struct StorageFactory {
 impl InstanceFactory for StorageFactory {
     fn make(mut self) -> dyn StorageInstance {
         return ProviderInstance { factory: self.copy(), session: Shared(Receiver<ProviderSession>()) }
+    }
+}
+
+impl StorageFactory {
+    pub fn in_dimension(self, folder: String, dimension: String) -> StorageFactory ! String {
+        let names = dimension.split(":")
+        if names.len() != 2 { fail "invalid journal dimension {dimension}" }
+        var factory = self.copy()
+        factory.root = join(folder, "dimensions/{names[0]}/{names[1]}/storage/{factory.plugin}")
+        return factory
+    }
+}
+
+pub struct PinnedRecovery {
+    factory: StorageFactory
+    folder: String
+    world: WorldId
+    owners: StoreOwners
+    dimensions: Map<String, DimensionStores> = Map<String, DimensionStores>()
+    pub notices: List<Entry> = []
+}
+
+impl PinnedRecovery {
+    pub fn new(factory: own StorageFactory, folder: String, world: own WorldId) -> PinnedRecovery {
+        return PinnedRecovery { factory: factory, folder: folder.copy(), world: world, owners: StoreOwners.new() }
+    }
+}
+
+impl RecoveryStores for PinnedRecovery {
+    fn store(mut self, folder: String, kind: RecordKind) -> StoreFor ! String {
+        let dimension = dimension_of(folder)
+        var stores = if let opened = self.dimensions.remove(dimension) {
+            opened
+        } else {
+            let factory = try self.factory.in_dimension(self.folder, dimension)
+            match self.owners.open_pinned(self.folder, self.world, dimension, factory, LiveJournal.new("", self.world.to_string())) {
+                ok(opened) => opened,
+                err(refused) => fail refused.words(Locale.En),
+            }
+        }
+        let store = stores.take(kind)
+        self.dimensions.insert(dimension.copy(), stores)
+        let taken = store else fail "the {kind.folder()} store for {dimension} was already taken"
+        return StoreFor.Pinned(taken)
+    }
+
+    fn before_change(mut self) {}
+
+    fn tell(mut self, line: Entry) {
+        self.notices.push(line.copy())
+    }
+
+    fn finish(mut self, lines: mut List<Entry>) -> String? {
+        var why: String? = none
+        var names = List<String>()
+        for (dimension, _) in self.dimensions { names.push(dimension.copy()) }
+        for dimension in names {
+            var stores = self.dimensions.remove(dimension)!
+            for kind in [RecordKind.Chunk, RecordKind.Entities, RecordKind.Poi] {
+                if let held = stores.take(kind) {
+                    var store = held
+                    if let issue = store.close() {
+                        if why == none { why = some(issue.copy()) }
+                    }
+                    lines.extend(store.untold())
+                }
+            }
+        }
+        return why
     }
 }
 

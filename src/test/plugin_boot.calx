@@ -16,8 +16,11 @@ import plugin.bundle.{native_ext}
 import plugin.loader.{Driver, Notice, PluginHost, Problem, Settings}
 import plugin.net_hooks.{ConnHooks, connection_handle}
 import plugin.notices.{why}
+import plugin.storage.{DiskFiles, FORMAT as PLUGIN_DATA_FORMAT}
+import plugin.storage_instance.{PinnedRecovery}
 import plugin.wasm.{WasmConfig}
 import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{DATA_VERSION}
 import registry.components.{ItemCodecs}
 import registry.load.{load_registries}
 import registry.registries.{Registries}
@@ -37,13 +40,16 @@ import server.properties.{ServerProperties}
 import server.saving.{Save}
 import std.bytes.{u64_le}
 import std.env.{variable}
-import std.fs.{copy, copy_dir_all, is_dir, make_dir_all, read, remove_dir_all, temp_dir, write_text}
+import std.fs.{copy, copy_dir_all, is_dir, make_dir_all, read, remove_dir_all, temp_dir, write as write_bytes, write_text}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
 import std.net.{Net}
+import std.nbt.{NbtFile, Tag as DataTag}
 import std.thread.{sleep}
 import storage.chunk.{ChunkData}
-import storage.rescue.{LiveJournal}
+import storage.pin.{pin_first}
+import storage.rescue.{Journal, JournalSetup, LiveJournal, ProviderMutation, Recovery, preview_pinned_recovery, provider_record, recover_through, spatial_key}
+import storage.world.{gzipped}
 import storage.store.{DimensionStores, InstanceFactory, InstanceRead, RecordKind, Refused, StorageInstance, StoreId, StoreOwners, WorldId}
 import storage.store.{JournalRevision, JournalWrite, ProviderRevision, RevisionRead}
 import storage.world_gen.{WorldGenSettings}
@@ -96,6 +102,11 @@ fn storage_callback(ctx: u64, target: u64, input_len: u32) -> i32 {
         if handle == 1 { return abi.invocation_output(ctx, [2, 3, 0, 0, 0, 98, 97, 100]) }
         if handle == 2 { return abi.invocation_output(ctx, [3, 0, 4, 0, 0, 0, 98, 117, 115, 121]) }
         if handle == 3 { return -93 }
+        if handle == 9 {
+            out.extend([42u8; 16])
+            put_u32_le(mut out, 0)
+            return abi.invocation_output(ctx, out)
+        }
         var bytes = List<u8>()
         let result = abi.storage_file_read(ctx, handle, "record", mut bytes)
         if result == STATUS_NOT_FOUND {
@@ -166,7 +177,12 @@ fn on_load(ctx: u64) -> i32 {
         if abi.storage_claim(ctx, "testmod:store", 7, mut claim) != 0 or abi.storage_claim(ctx, "testmod:store", 8, mut claim) != STATUS_CONFLICT {
             return -17
         }
-        if abi.storage_claim(ctx, "testmod:close-fails", 7, mut claim) != 0 { return -78 }
+        if abi.storage_claim(ctx, "testmod:close-fails", 8, mut claim) != 0 { return -78 }
+        var recovered = List<u8>()
+        let read = abi.data_read(ctx, 0, 0, 0, "Startup", mut recovered)
+        if read > 0 {
+            if recovered != to_bytes(Tag.Compound(LinkedMap<String, Tag>())) or abi.storage_claim(ctx, "testmod:recovered", 9, mut claim) != 0 { return -77 }
+        }
     }
     if abi.event_subscribe(ctx, EVENT_PLAYER_JOIN, PRIORITY_LATE, mut subscription) != 0 { return -9 }
     if abi.event_subscribe(ctx, EVENT_TICK_START, 1, mut subscription) != 0 { return -9 }
@@ -764,7 +780,7 @@ fn pinned_world_replay(dir: String, settings: Settings, regs: Shared<Registries>
 
 fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>) {
     let config = isolated_settings(settings.copy(), "{dir}/wire-plugins")
-    var host = PluginHost.before_packs(config)
+    var host = PluginHost.before_packs(config.copy())
     host.bind_registries(regs)
     let factory = host.storage_factory("testmod:store", 7, "{dir}/wire-store")!
     let world = WorldId.mint()
@@ -804,7 +820,7 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>) {
     check(store.open_provider(mut lines) == none, "wire replacement must reject the faulted handle")
     check(u64_le(read(handle_file)!, 0) != reopened, "wire replacement reused the faulted handle")
     check(store.close() == none and stores.drain_rest().is_empty(), "wire close")
-    let refused = host.storage_factory("testmod:close-fails", 7, "{dir}/wire-close-fails")!
+    let refused = host.storage_factory("testmod:close-fails", 8, "{dir}/wire-close-fails")!
     let other = WorldId.mint()
     var bad = owners.open_pinned("{dir}/wire-close-case", other, id.dimension.copy(), refused, LiveJournal.new("world", other.to_string()))!
     var entities = bad.take(RecordKind.Entities)!
@@ -813,7 +829,75 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>) {
     check(entities.open_provider(mut lines) == none, "wire open before refused close")
     check(entities.close() == none and poi.close() == none, "wire close of shared store kinds")
     check(chunk.close() == some(String("nope")), "wire close did not propagate the failure")
+    let folder = "{dir}/startup-world"
+    make_dir_all(folder.copy())!
+    let pin = pin_first(folder.copy(), "testmod", 7)!
+    let initial = gzipped(parse_compound("\{Data:\{Time:11L,LevelName:\"world\",DataVersion:{DATA_VERSION}\}\}")!)
+    write_bytes("{folder}/level.dat", initial)!
+    let recovered = gzipped(parse_compound("\{Data:\{Time:37L,LevelName:\"world\",DataVersion:{DATA_VERSION}\}\}")!)
+    var data = LinkedMap<String, DataTag>()
+    data.insert(String("CalcitePluginData"), DataTag.Int(PLUGIN_DATA_FORMAT))
+    data.insert(String("plugin"), DataTag.String(String("testmod")))
+    var records = LinkedMap<String, DataTag>()
+    records.insert(String("Startup"), DataTag.Compound(LinkedMap<String, DataTag>()))
+    var entries = LinkedMap<String, DataTag>()
+    entries.insert(String(), DataTag.Compound(records))
+    data.insert(String("entries"), DataTag.Compound(entries))
+    let plugin_bytes = NbtFile.new(DataTag.Compound(data)).encode()
+    make_dir_all("{dir}/plugins-data/testmod")!
+    let put = String("plugins-data/testmod/global.dat")
+    let gone = String("plugins-data/testmod/gone.dat")
+    let kept = String("plugins-data/testmod/kept.dat")
+    for path in [put.copy(), gone.copy(), kept.copy()] {
+        write_bytes("{dir}/{path}", [1])!
+    }
+    let rescue = "{dir}/startup-rescue"
+    let setup = JournalSetup { folder: rescue.copy(), level: String("world"), provider_records: true, max_bytes: 1048576, id: String("0112"), started_ms: 1, prefix: String("entities-provider-startup") }
+    var journal = Journal.open(setup, folder.copy(), mut lines)
+    let key = spatial_key("dimensions/minecraft/overworld/entities", ChunkPos { x: 9, z: 0 })
+    let mutation = provider_record(key.copy(), 1, ProviderMutation { base: none, next: [42; 16], payload: [] })!
+    journal.add(1, [(key, 1u64, mutation.payload)], mut lines)
+    check(journal.active(), "startup fixture journal did not sync")
+    journal.close()
+    let saver = JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1048576, id: String("0112"), started_ms: 1, prefix: String("journal") }
+    var checkpoint = Journal.open(saver, folder.copy(), mut lines)
+    checkpoint.add(1, [(String("level.dat"), 1u64, recovered.copy()), (put.copy(), 1u64, plugin_bytes.copy()), (gone.copy(), 1u64, [])], mut lines)
+    check(checkpoint.active(), "startup fixture checkpoint did not sync")
+    checkpoint.close()
+    let preview = preview_pinned_recovery(rescue.copy(), folder.copy(), "world", pin.world.to_string(), Locale.En, mut lines)!
+    check(preview.level == some(recovered.copy()) and read("{folder}/level.dat")! == initial, "preview did not expose the recovered level without applying it")
+    let view = DiskFiles { root: dir.copy(), recovered: some(Shared(preview.plugin_data.copy())) }
+    check(view.read_file(put.copy())! == some(plugin_bytes) and view.read_file(gone.copy())! == none and view.read_file(kept.copy())! == some([1u8]), "preview plugin data view")
+    check(read("{dir}/{put}")! == [1u8] and read("{dir}/{gone}")! == [1u8], "preview changed plugin data on disk")
+    if let ok(_) = host.pinned_storage_factory("testmod", 9) {
+        panic("startup plugin data was visible before recovery")
+    }
     host.shutdown()
+    var recovered_settings = isolated_settings(settings.copy(), "{dir}/wire-recovery-plugins")
+    recovered_settings.cache = "{dir}/wire-recovery-cache"
+    recovered_settings.recovered_data = some(Shared(preview.plugin_data.copy()))
+    var recovering_host = PluginHost.before_packs(recovered_settings)
+    if let err(e) = recovering_host.pinned_storage_factory("testmod", 9) {
+        panic("recovered plugin data was not visible on load: {e}, {recovering_host.take_notices()}")
+    }
+    let pinned = recovering_host.pinned_storage_factory(pin.provider.copy(), pin.format)!
+    var recovery = PinnedRecovery.new(pinned, folder.copy(), pin.world.copy())
+    match recover_through(rescue, folder.copy(), "world", pin.world.to_string(), "2026-12-16_05-00-00", none, Locale.En, mut recovery, mut lines) {
+        Recovery.Done(_) => {},
+        _ => panic("pinned startup journal did not replay: {lines}"),
+    }
+    check(read("{folder}/dimensions/minecraft/overworld/storage/testmod/handle")!.len() == 8, "pinned startup replay did not open the plugin")
+    let applied = DiskFiles { root: dir.copy() }
+    for path in [put, gone, kept] {
+        check(applied.read_file(path.copy())! == view.read_file(path.copy())!, "plugin data view changed after applying {path}")
+    }
+    check(read("{folder}/level.dat")! == recovered, "pinned startup replay did not apply the previewed level")
+    recovering_host.shutdown()
+    var disk_settings = isolated_settings(settings.copy(), "{dir}/wire-disk-plugins")
+    disk_settings.cache = "{dir}/wire-disk-cache"
+    var disk_host = PluginHost.before_packs(disk_settings)
+    _ = disk_host.pinned_storage_factory("testmod", 9)!
+    disk_host.shutdown()
 }
 
 fn exercise(dir: String, wasm: bool) {

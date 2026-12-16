@@ -57,11 +57,12 @@ import java.text.{split_trimmed}
 import json.strict.{parse_strict}
 import json.tree.{Json, get}
 import worldgen.density.{data_json}
-import nbt.tag.{Tag}
+import nbt.tag.{Accounter, Tag}
 import pack.data.{Data}
 import pack.repository.{Repository, Setup, discover, discover_for_boot, ensure_datapacks, fingerprint, is_owned_pack, pack_list, selected_found, try_vanilla_fingerprint, world_datapacks_empty}
 import pack.resources.{Resources}
 import plugin.datapacks.{find_packs, prewarm_packs}
+import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS}
 import pack.vanilla.{data_path, vanilla_data, vanilla_data_disk}
 import protocol.ids.{game_version}
 import registry.components.{ItemCodecs}
@@ -77,6 +78,7 @@ import plugin.bundle.{may_have_plugins}
 import plugin.capabilities.{Budgets, parse_trusted}
 import plugin.clocks.{CPU_MARK}
 import plugin.loader.{Notice, PluginHost, Settings, WarmPlugins}
+import plugin.storage_instance.{PinnedRecovery, StorageFactory}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{beside_server}
 import plugin.escape.{escaped}
@@ -137,14 +139,14 @@ import std.time.{Instant, Timestamp}
 import storage.check.{check_world}
 import storage.filefix.{UpgradeNote, fix_world, needs_file_fixing}
 import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, Openable, Spawn, VANILLA_FEATURES, feature_ids, openable}
-import storage.pin.{journal_refusal}
+import storage.pin.{Pin, journal_refusal, pin_read}
 import storage.players.{PlayerFiles}
 import storage.progress.{ProgressFiles}
-import storage.rescue.{JournalSetup, Recovery, recover_in, rescue_folder}
+import storage.rescue.{JournalSetup, LiveJournal, LiveProviderJournal, PROVIDER_PREFIX, Recovery, RecoveryPreview, preview_pinned_recovery, recover_in, recover_through, rescue_folder}
 import storage.saved.{SavedFiles, dimension_folder, parse_failed}
 import storage.store.{DimensionStores, StoreId, StoreOwners}
 import storage.symlinks.{AllowList, read_allow_list}
-import storage.world.{WorldFolder, exception as fs_exception, file_date, join, level_path}
+import storage.world.{LEVEL_QUOTA, WorldFolder, exception as fs_exception, file_date, join, level_path, read_gzipped}
 import storage.upgrade.{UpgradeDimension, force_upgrade_told}
 import storage.region.{Compression}
 import server.chunk_jobs.{IoReport}
@@ -2191,6 +2193,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // process that ends without a stop would lose it. Such a world doesn't start with it off, nor
     // one whose record can't be read, before anything of it is read or changed (CAL-1867). With
     // the journal on nothing's read here, and an Anvil world has no record.
+    var pinned: Pin? = none
     if let f = folder {
         if let refused = journal_refusal(f.path.copy(), config.rescue_journal) {
             // A hot restart's old server runs on, told why.
@@ -2200,17 +2203,36 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             out.write("ServerMain", Level.Error, refused.words(Locale.En), Look.Words(refused.words(server_locale)))
             return
         }
+        if config.rescue_journal {
+            match pin_read(f.path.copy()) {
+                ok(p) => pinned = p,
+                err(refused) => fail refused.words(Locale.En),
+            }
+        }
+    }
+    if pinned != none and handoff_flag != none {
+        let why = String("Pinned storage requires a cold restart")
+        if let a = adoption.take() { a.give_up(why.copy()) }
+        out.log("ServerMain", Level.Error, why)
+        return
     }
     // Then what the rescue journal holds of a server that didn't stop cleanly is put back into
     // the world, before anything of it is read, so it's read as if it had been saved (CAL-1039).
     // A hot restart's new process leaves it, as the old server may yet run on.
     let rescue_level = if level_id.is_empty() { String("world") } else { level_id.copy() }
+    var recovery_preview: RecoveryPreview? = none
     if handoff_flag == none {
         if let f = folder {
             var recovered = List<Entry>()
             let now = unsafe { Timestamp.now() }
             let stamp = file_date(now.date_time(unsafe { now.local_offset() }))
-            let recovery = recover_in(rescue_folder(universe.copy(), rescue_level.copy()), f.path.copy(), rescue_level.copy(), stamp, flag(arguments, "--after-crash"), server_locale, mut recovered)
+            let rescue = rescue_folder(universe.copy(), rescue_level.copy())
+            let recovery = if let pin = pinned {
+                recovery_preview = some(try preview_pinned_recovery(rescue, f.path.copy(), rescue_level.copy(), pin.world.to_string(), server_locale, mut recovered))
+                Recovery.Nothing
+            } else {
+                recover_in(rescue, f.path.copy(), rescue_level.copy(), stamp, flag(arguments, "--after-crash"), server_locale, mut recovered)
+            }
             for e in recovered {
                 main_log(mut out, e)
             }
@@ -2237,11 +2259,23 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     var upgrade_notes = List<UpgradeNote>()
     if let held = folder.take() {
         var f = held
-        if f.has_level() {
+        let planned = if let preview = recovery_preview { preview.level.copy() } else { none }
+        if f.has_level() or planned != none {
             let now = unsafe { Timestamp.now() }
-            found = match f.load_level(now.date_time(unsafe { now.local_offset() }), mut level_lines) {
+            let loaded = if let bytes = planned {
+                var account = Accounter.with_quota(LEVEL_QUOTA)
+                let root = try read_gzipped(bytes, mut account)
+                let Tag.Compound(data) = root["Data"] else fail "the recovered level.dat has no Data compound"
+                some(data.copy())
+            } else {
+                f.load_level(now.date_time(unsafe { now.local_offset() }), mut level_lines)
+            }
+            found = match loaded {
                 some(data) => match openable(data) {
-                    ok(Openable.Yes) => if adopting and needs_file_fixing(data) {
+                    ok(Openable.Yes) => if pinned != none and needs_file_fixing(data) {
+                        stop = some((Level.Error, String("Pinned storage requires an already upgraded world")))
+                        FileRead.Absent
+                    } else if adopting and needs_file_fixing(data) {
                         stop = some((Level.Error, String("This build would upgrade the world's files, which the old server still has open: stop the server and start this build to upgrade them")))
                         FileRead.Absent
                     } else {
@@ -2411,6 +2445,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         // them (CAL-1689).
         plugin_config.terrain_inputs = replaying != none or config.record_inputs
         if let level = level_data { plugin_config.game_time = level.time }
+        if pinned != none {
+            plugin_config.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
+        }
+        if let preview = recovery_preview {
+            plugin_config.recovered_data = some(Shared(preview.plugin_data.copy()))
+        }
         // A hot restart's plugin services are back before any plugin loads (CAL-909).
         if let a = adoption {
             plugin_config.probation = true
@@ -2433,6 +2473,27 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         } else {
             PluginHost.before_packs_with_inputs(plugin_config, mut link)
         }
+    }
+    var pinned_factory: StorageFactory? = none
+    if let pin = pinned {
+        let factory = try plugins.pinned_storage_factory(pin.provider, pin.format)
+        if let f = folder {
+            if handoff_flag == none {
+                let now = unsafe { Timestamp.now() }
+                let stamp = file_date(now.date_time(unsafe { now.local_offset() }))
+                var recovered = List<Entry>()
+                var recovery = PinnedRecovery.new(factory.copy(), f.path, pin.world.copy())
+                let result = recover_through(rescue_folder(universe.copy(), rescue_level.copy()), f.path.copy(), rescue_level.copy(), pin.world.to_string(), stamp, flag(arguments, "--after-crash"), server_locale, mut recovery, mut recovered)
+                for e in recovery.notices { main_log(mut out, e) }
+                for e in recovered { main_log(mut out, e) }
+                match result {
+                    Recovery.Retry(_) | Recovery.Refused(_) => return,
+                    _ => {},
+                }
+                plugins.clear_recovered_data()
+            }
+        }
+        pinned_factory = some(factory)
     }
     let plugin_packs = find_packs(plugins)
     for issue in plugin_packs.problems {
@@ -2804,12 +2865,29 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     var store_owners = StoreOwners.new()
     var stores = List<DimensionStores>()
     if let f = folder {
+        let provider_journal_id = if pinned != none { hex(random_bytes(16)) } else { String() }
+        let provider_journal_start = if pinned != none { unsafe { Timestamp.now() }.unix_ms } else { 0 }
         for d in world.dims {
             regions.push(join(f.dimension(d.id), String("region")))
             entity_folders.push(join(f.dimension(d.id), String("entities")))
             poi_folders.push(join(f.dimension(d.id), String("poi")))
             let id = StoreId { world: level_name.copy(), dimension: d.id.to_string() }
-            stores.push(try store_owners.open_anvil(id, f.dimension(d.id), world.settings.sync_chunk_writes))
+            if let pin = pinned {
+                let factory = try pinned_factory!.in_dimension(f.path, id.dimension)
+                let provider_setup = JournalSetup { folder: rescue_folder(universe.copy(), rescue_level.copy()), level: rescue_level.copy(), max_bytes: u64.wrap(config.rescue_journal_max_mb) * 1048576, id: provider_journal_id.copy(), started_ms: provider_journal_start, prefix: "{PROVIDER_PREFIX}{hex(id.dimension.to_bytes())}", provider_records: true, locale: server_locale }
+                var lines = List<Entry>()
+                let journal = try LiveProviderJournal.open(provider_setup, f.path, id.dimension, LiveJournal.new(rescue_level, pin.world.to_string()), mut lines)
+                var opened = match store_owners.open_pinned(f.path, pin.world, id.dimension, factory, journal) {
+                    ok(s) => s,
+                    err(refused) => fail refused.words(Locale.En),
+                }
+                let why = opened.open_provider(mut lines)
+                for e in lines { main_log(mut out, e) }
+                if let issue = why { fail issue.copy() }
+                stores.push(opened)
+            } else {
+                stores.push(try store_owners.open_anvil(id, f.dimension(d.id), world.settings.sync_chunk_writes))
+            }
         }
     }
     // The card names the world's preset as the create-world screen does, such as `Default` or
