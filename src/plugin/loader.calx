@@ -81,8 +81,9 @@ import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_ARG
 import plugin.worldgen.{Generation}
 import plugin.worldgen_selection.{Claim, Claimant, Selection, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_LOCATE, WORLDGEN_TARGETS}
 import plugin.block_rules.{RULE_OPS, RULE_RUNS}
+import plugin.fluid_rules.{FLUID_OP_MASK, fluid_handler}
 import plugin.combat.{COMBAT_OPS, COMBAT_RUNS, op_handler}
-import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT}
+import plugin.abi_v1.{PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_FLUID_RULES}
 import plugin.stats.{SLOT_BLOCK_NEIGHBOR}
 import world.living.{WORKER_COMBAT_OPS}
 import plugin.hooks.{ActiveHooks}
@@ -320,6 +321,7 @@ pub enum Notice {
     CombatEveryMob(String)
     /// Plugins replaced one block's rules: the block, the plugin chosen and the others (CAL-2203).
     BlockRulesConflict(String, String, List<String>)
+    FluidRulesConflict(String, String, List<String>)
     /// `[block_rules]` in `plugins/overrides.toml` is invalid or names a plugin without that
     /// claim.
     InvalidBlockRulesOverride
@@ -398,6 +400,7 @@ pub struct Plugin {
     combat: bool = false
     // Whether it claimed a block's rules (CAL-2203).
     block_rules: bool = false
+    fluid_rules: Shared<Map<String, Claim>>? = none
     terrain_stops: List<TerrainLease> = []
     terrain_worlds: List<u64> = []
     pool: TerrainPool? = none
@@ -1735,6 +1738,10 @@ impl ServiceRouter for Router {
             // server runs (CAL-2203).
             handler = String("block_rules.neighbor_changed")
             stat = SLOT_BLOCK_NEIGHBOR
+        } else if call.provider == PROVIDER_FLUID_RULES {
+            let (name, slot) = fluid_handler(call.op)
+            handler = String(name)
+            stat = slot
         }
         let lending = Lending { handler: handler, budget: Budget.Tick, kind: CALL_KIND_PROVIDER, subject: next.claim, stat: stat, mob: some(inner) }
         return self.run_lent(frame, found!, scope, lending, input, parent, owner)
@@ -2321,6 +2328,9 @@ pub struct PluginHost {
     // among (CAL-2203).
     rules_policy: Selection = Selection()
     rules_resolved: usize = 0
+    fluid_conflicts: List<Notice> = []
+    fluid_chains: Shared<List<List<(usize, u64)>>>? = none
+    fluid_dirty: bool = false
     /// How many times the enabled plugins' goal edits have changed, as a plugin with some loads
     /// or is disabled, which the server reads between ticks to edit its mobs' goals again
     /// (CAL-1853).
@@ -2920,6 +2930,10 @@ impl PluginHost {
                     if every_mob(registration.combat) { self.notices.push(Notice.CombatEveryMob(id.copy())) }
                 }
                 p.block_rules = not registration.block_rules.is_empty()
+                if not registration.fluid_rules.is_empty() {
+                    p.fluid_rules = some(Shared(registration.fluid_rules.copy()))
+                    self.fluid_dirty = true
+                }
                 if p.block_rules {
                     self.rules_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.block_rules.copy() })
                 }
@@ -3213,6 +3227,42 @@ impl PluginHost {
             if p.block_rules and p.enabled { return true }
         }
         return false
+    }
+
+    pub fn fluid_rule_chains(mut self) -> Shared<List<List<(usize, u64)>>>? {
+        if not self.fluid_dirty { return self.fluid_chains.copy() }
+        self.fluid_dirty = false
+        var selection = Selection()
+        var enabled = Set<usize>()
+        for (i, p) in self.plugins.enumerate() {
+            if not p.enabled { continue }
+            let rules = p.fluid_rules else continue
+            enabled.insert(i)
+            selection.claims.push(Claimant { index: i, id: p.manifest.id.copy(), targets: rules.value.copy() })
+        }
+        if enabled.is_empty() {
+            self.fluid_conflicts.clear()
+            self.fluid_chains = none
+            return none
+        }
+        let keys: List<String> = [String("minecraft:water"), String("minecraft:lava")]
+        var current = List<Notice>()
+        for c in selection.op_conflicts(keys, FLUID_OP_MASK, enabled) {
+            let notice = Notice.FluidRulesConflict(c.target.copy(), c.winner.copy(), c.others.copy())
+            if not self.fluid_conflicts.contains(notice.copy()) { self.notices.push(notice.copy()) }
+            current.push(notice)
+        }
+        self.fluid_conflicts = current
+        var out = List<List<(usize, u64)>>()
+        for key in keys {
+            for op in 0u32..2u32 {
+                var chain = List<(usize, u64)>()
+                for (i, claim) in selection.op_chain(key.copy(), op, enabled) { chain.push((i, claim.raw)) }
+                out.push(chain)
+            }
+        }
+        self.fluid_chains = some(Shared(out))
+        return self.fluid_chains.copy()
     }
 
     /// Each block enabled plugins' `block_rules` claims name, by ID in name order, with each op's
@@ -3860,6 +3910,7 @@ impl PluginHost {
         if self.plugins[i].combat { self.combat_policy.remove(i) }
         // Its blocks' rules fall to the next claim, or back to vanilla's (CAL-2203).
         if self.plugins[i].block_rules { self.rules_policy.remove(i) }
+        if self.plugins[i].fluid_rules != none { self.fluid_dirty = true }
         // Its goal edits end, which the server undoes in its mobs between ticks, never under a
         // goal selector's pass (CAL-1853).
         if self.bindings.drop_goal_edits(u32.wrap(i)) { self.goal_version += 1 }
@@ -4449,6 +4500,9 @@ impl PluginHost {
         self.combat_resolved = 0
         self.rules_policy = Selection()
         self.rules_conflicts.clear()
+        self.fluid_conflicts.clear()
+        self.fluid_chains = none
+        self.fluid_dirty = false
         self.rules_resolved = 0
         self.events.clear()
         self.plugin_subs = Shared(Map<u32, List<(usize, u32)>>())
@@ -6325,6 +6379,7 @@ impl PluginHost {
         let was_mob = old.mob_ai
         let was_combat = old.combat
         let was_rules = old.block_rules
+        let had_fluid_rules = old.fluid_rules != none
         let was_provider = self.bindings.permissions == some(u32.wrap(i))
         let claimed = old.permission_priority != none
         if was_mob { self.mob_policy.remove(i) }
@@ -6351,6 +6406,7 @@ impl PluginHost {
                 if every_mob(reg.combat) { self.notices.push(Notice.CombatEveryMob(id.copy())) }
             }
             fresh.block_rules = not reg.block_rules.is_empty()
+            if not reg.fluid_rules.is_empty() { fresh.fluid_rules = some(Shared(reg.fluid_rules.copy())) }
             if fresh.block_rules {
                 var place = 0usize
                 while place < self.rules_policy.claims.len() and self.rules_policy.claims[place].index < i {
@@ -6390,6 +6446,7 @@ impl PluginHost {
         if was_mob or is_mob { self.resolve_mob_ai(true) }
         if was_combat or is_combat { self.resolve_combat(true) }
         if was_rules or is_rules { self.resolve_block_rules(true) }
+        if had_fluid_rules or self.plugins[i].fluid_rules != none { self.fluid_dirty = true }
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         self.notices.push(Notice.Reloaded(id.copy(), from.copy(), to, runtime, took))
         _ = self.call(i, String("on_reload"), SCOPE_GLOBAL, Budget.Load, CALL_KIND_RELOAD, 0, from.to_bytes())
