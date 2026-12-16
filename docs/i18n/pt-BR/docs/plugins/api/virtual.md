@@ -1,17 +1,17 @@
 ---
-title: Virtual objects
-description: The calcite_v1 functions in the virtual group.
+title: Objetos virtuais
+description: Funções de calcite_v1 do grupo de objetos virtuais.
 ---
 
-# Virtual objects
+# Objetos virtuais
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Packet-only objects shown to chosen players.
+Objetos representados apenas por pacotes e exibidos a jogadores selecionados.
 
 ## virtual_create
 
-Creates a packet-only object, shown to no one yet.
+Cria um objeto representado apenas por pacotes. Por enquanto, não é exibido a ninguém.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,14 +23,14 @@ int32_t calcite_v1_virtual_create(uint64_t ctx, uint32_t kind, const uint8_t* sp
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `kind` | [`enum:VirtualKind`](types.md#virtualkind) | What it is. |
-| `spec` | `bytes` | Its contents as an NBT compound, in the shape the virtual objects guide gives for its kind. |
+| `kind` | [`enum:VirtualKind`](types.md#virtualkind) | O tipo do objeto. |
+| `spec` | `bytes` | O conteúdo como composto NBT, na estrutura indicada para esse tipo pelo guia de objetos virtuais. |
 
-Resultado: [`handle:virtual_object`](README.md#handles). The object.
+Resultado: [`handle:virtual_object`](README.md#handles). O objeto.
 
 ## virtual_update
 
-Changes a packet-only object, resending it to the players who see it.
+Altera um objeto representado apenas por pacotes e o reenvia aos jogadores que o veem.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -42,14 +42,14 @@ int32_t calcite_v1_virtual_update(uint64_t ctx, uint64_t object, const uint8_t* 
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `object` | [`handle:virtual_object`](README.md#handles) | The object. |
-| `spec` | `bytes` | The changed fields, as an NBT compound. |
+| `object` | [`handle:virtual_object`](README.md#handles) | O objeto. |
+| `spec` | `bytes` | Os campos alterados, como composto NBT. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## virtual_show
 
-Shows a packet-only object to a player.
+Mostra a um jogador um objeto representado apenas por pacotes.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -61,14 +61,14 @@ int32_t calcite_v1_virtual_show(uint64_t ctx, uint64_t object, uint64_t player);
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `object` | [`handle:virtual_object`](README.md#handles) | The object. |
-| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `object` | [`handle:virtual_object`](README.md#handles) | O objeto. |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## virtual_hide
 
-Hides a packet-only object from a player.
+Oculta de um jogador um objeto representado apenas por pacotes.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -80,14 +80,14 @@ int32_t calcite_v1_virtual_hide(uint64_t ctx, uint64_t object, uint64_t player);
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `object` | [`handle:virtual_object`](README.md#handles) | The object. |
-| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `object` | [`handle:virtual_object`](README.md#handles) | O objeto. |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## virtual_destroy
 
-Destroys a packet-only object, removing it from every player who sees it.
+Destrói um objeto representado apenas por pacotes e o remove para todos os jogadores que o veem.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -99,6 +99,6 @@ int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `object` | [`handle:virtual_object`](README.md#handles) | The object. |
+| `object` | [`handle:virtual_object`](README.md#handles) | O objeto. |
 
 Retorna 0 se a operação for bem-sucedida.

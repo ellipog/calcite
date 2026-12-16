@@ -1,17 +1,17 @@
 ---
-title: Inventories and items
-description: The calcite_v1 functions in the inventory group.
+title: インベントリとアイテム
+description: calcite_v1 のインベントリグループの関数。
 ---
 
-# Inventories and items
+# インベントリとアイテム
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-Inventories by handle, virtual containers, and item stacks as NBT.
+ハンドルで扱うインベントリ、仮想コンテナー、NBT 形式のアイテムスタック。
 
 ## inventory_size
 
-How many slots an inventory has.
+インベントリのスロット数を取得します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,13 +23,13 @@ int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `inventory` | [`handle:inventory`](README.md#handles) | The inventory. |
+| `inventory` | [`handle:inventory`](README.md#handles) | インベントリ。 |
 
-件数を返します。 How many slots it has.
+件数を返します。 スロット数。
 
 ## inventory_get
 
-The item stack in a slot.
+スロット内のアイテムスタック。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -41,14 +41,14 @@ int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `inventory` | [`handle:inventory`](README.md#handles) | The inventory. |
-| `slot` | `u32` | The slot. |
+| `inventory` | [`handle:inventory`](README.md#handles) | インベントリ。 |
+| `slot` | `u32` | スロット。 |
 
-結果: `bytes`. The item stack as NBT, empty for an empty slot.
+結果: `bytes`. NBT 形式のアイテムスタック。空スロットなら空です。
 
 ## inventory_set
 
-Puts an item stack in a slot.
+スロットにアイテムスタックを入れます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -60,15 +60,15 @@ int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `inventory` | [`handle:inventory`](README.md#handles) | The inventory. |
-| `slot` | `u32` | The slot. |
-| `item` | `bytes` | The item stack as NBT, or empty to clear the slot. |
+| `inventory` | [`handle:inventory`](README.md#handles) | インベントリ。 |
+| `slot` | `u32` | スロット。 |
+| `item` | `bytes` | NBT 形式のアイテムスタック。空を渡すとスロットを空にします。 |
 
 成功時は 0 を返します。
 
 ## inventory_open_virtual
 
-Opens a container screen backed by no block, whose clicks come to the plugin as `inventory_click` events.
+ブロックと結び付かないコンテナー画面を開きます。クリックは `inventory_click` イベントとしてプラグインに届きます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -80,15 +80,15 @@ int32_t calcite_v1_inventory_open_virtual(uint64_t ctx, uint64_t player, uint64_
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
-| `menu` | [`handle:registry_entry`](README.md#handles) | The menu type. |
-| `title` | `bytes` | The title, as an NBT text component. |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `menu` | [`handle:registry_entry`](README.md#handles) | メニューの種類。 |
+| `title` | `bytes` | NBT テキストコンポーネントで表したタイトル。 |
 
-結果: [`handle:inventory`](README.md#handles). The container's inventory.
+結果: [`handle:inventory`](README.md#handles). コンテナーのインベントリ。
 
 ## item_make
 
-Builds an item stack, checking its data components against their codecs.
+アイテムスタックを作成し、データコンポーネントを対応するコーデックで検証します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -100,15 +100,15 @@ int32_t calcite_v1_item_make(uint64_t ctx, uint64_t item, int32_t count, const u
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `item` | [`handle:registry_entry`](README.md#handles) | The item. |
-| `count` | `i32` | The stack size. |
-| `components` | `bytes` | An NBT compound of data component patches, or empty. |
+| `item` | [`handle:registry_entry`](README.md#handles) | アイテム。 |
+| `count` | `i32` | スタック内の個数。 |
+| `components` | `bytes` | データコンポーネントの変更を含む NBT コンパウンド。空でもかまいません。 |
 
-結果: `bytes`. The item stack as NBT.
+結果: `bytes`. NBT 形式のアイテムスタック。
 
 ## item_component
 
-One data component of an item stack, with the item's default if the stack doesn't patch it.
+アイテムスタックのデータコンポーネントを取得します。スタックが上書きしていなければアイテムの既定値を使います。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -120,7 +120,7 @@ int32_t calcite_v1_item_component(uint64_t ctx, const uint8_t* stack_ptr, size_t
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `stack` | `bytes` | The item stack as NBT. |
-| `component` | [`handle:registry_entry`](README.md#handles) | The data component type. |
+| `stack` | `bytes` | NBT 形式のアイテムスタック。 |
+| `component` | [`handle:registry_entry`](README.md#handles) | データコンポーネントの型。 |
 
-結果: `bytes`. The component's value as NBT, empty if the stack has none.
+結果: `bytes`. NBT 形式のコンポーネント値。スタックにそのコンポーネントがなければ空です。

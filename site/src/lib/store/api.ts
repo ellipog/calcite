@@ -5,7 +5,8 @@
 
 import { catalogueOf, projectOf, ymd, type Project } from './catalogue';
 import type { Tab } from './config';
-import { apiListingOf, PLUGIN_ID, shelfOf, type ApiListing, type Shelf } from './listing';
+import { isAccount, publisherOf, sameAccount, type Publisher } from './creators';
+import { apiListingOf, PLUGIN_ID, shelfOf, type Account, type ApiListing, type Shelf } from './listing';
 
 export const REVALIDATE = 60;
 /** Pages of listings read at most, so a service that never ends its list can't hold a render. */
@@ -78,3 +79,12 @@ export async function findProject(tab: Tab, id: string, get = directory()): Prom
 export async function featured(tab: Tab, get = directory()): Promise<Shelf[]> {
 	return (await readShelves(get)).filter((s) => s.tab === tab);
 }
+
+/** A publisher's public page, or null when the directory has none for them. */
+export async function readPublisher(get: Get | null, a: Account): Promise<Publisher | null> {
+	if (!get || !isAccount(a.provider, a.account_id)) return null;
+	const p = publisherOf(await get(`/publishers/${a.provider}/${a.account_id}`));
+	return p && sameAccount(p.account, a) ? p : null;
+}
+
+export const findPublisher = (a: Account, get = directory()) => readPublisher(get, a);

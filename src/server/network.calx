@@ -2518,7 +2518,6 @@ struct ActiveLocated {
 }
 
 struct MobTurn {
-    owner: usize
     at: usize = 0
     list: Box<Entities> = Box(Entities())
     blocks: Box<Level>
@@ -2540,6 +2539,7 @@ impl MobTurn {
 struct MobViews {
     owners: List<MobTurn?> = List<MobTurn?>()
     terrain: Shared<MobTerrain>? = none
+    wave: List<MobTurn>? = none
 }
 
 // A search found ahead of the turn of the mob `id`, what it asks for, then what it found
@@ -5411,6 +5411,7 @@ pub struct Network {
     // The rescue journal's batches (CAL-1039): the ticks between them, 0 where it's off, the
     // ticks to the next, how many there have been, and elapsed-tick progress tracking (CAL-1761).
     journal_every: i32 = 0
+    deterministic_saves: bool = false
     journal_in: i32 = 0
     journal_batches: u64 = 0
     journal_server_tick: u64 = 0
@@ -8024,6 +8025,7 @@ fn note_bar(bars: mut List<Uuid>, packet: List<u8>) {
         ok(b) => b,
         err(_) => return,
     }
+    if operation != 0 and operation != 1 { return }
     var kept = List<Uuid>()
     for b in bars {
         if b != bar {
@@ -8767,7 +8769,8 @@ impl Network {
     /// and otherwise in Anvil's region files in its folder (CAL-1716). Opened again, as when a
     /// dimension's added, a dimension a thread already reads keeps its level as it is, its store
     /// refused to a second thread (CAL-1827).
-    pub fn open_world(mut self, regions: List<String>) {
+    pub fn open_world(mut self, regions: List<String>, deterministic_saves: bool = false) {
+        self.deterministic_saves = deterministic_saves
         var all_jobs = List<ChunkJobs?>()
         var reads = false
         // The world's `generated` folder, whose templates its generators read before the data's,
@@ -8833,6 +8836,7 @@ impl Network {
                                     }
                                 }
                                 var j = ChunkJobs.with_store(store, made.copy(), self.world.dims[d].gen.copy(), waker, self.world.settings.chunk_workers)
+                                if deterministic_saves { j.enable_deterministic_saves() }
                                 if let hook = terrain { j.bind_terrain(hook, self.link.recording()) }
                                 if let path = self.world.settings.stage_times {
                                     j.set_stage_times(if d == 0 { path.copy() } else { "{path}.{d}" })
@@ -12369,6 +12373,13 @@ impl Network {
         return self.regions.actors.len() - 1
     }
 
+    pub fn live_actor_turns(self) -> u64 {
+        if let actors = self.live_actors {
+            return actors.turn_count()
+        }
+        return 0
+    }
+
     fn tick_with_live_actors(mut self, now: u64) -> bool {
         let start = unsafe { Instant.now() }
         if not self.packet_phase(now) {
@@ -12377,9 +12388,6 @@ impl Network {
         let packets = unsafe { Instant.now() }
         self.global_phase(now)
         let global = unsafe { Instant.now() }
-        if let actors = mut self.live_actors {
-            actors.observe(self.regions.layout)
-        }
         self.world_phase(now)
         let world = unsafe { Instant.now() }
         self.barrier()
@@ -12466,6 +12474,9 @@ impl Network {
             self.profiler.mark_flag(FLAG_JOURNAL)
         }
         self.journal_tick()
+        if self.deterministic_saves and self.ticks % 20 == 0 {
+            for d in self.all_levels() { self.levels[d].chunk_save_point() }
+        }
         self.profiler.add_phase_since(PHASE_PERSISTENCE, p_save_0)
         // Trim the main thread allocator only after chunk/IO activity settles for
         // `ALLOC_IDLE_TICKS` quiet ticks using `cx_alloc_idle()` (`trim_all(0)`), avoiding
@@ -37509,6 +37520,9 @@ impl Network {
         // Never run past a callback on the same queue. Commands, riders and
         // pre-tick hooks run alone; re-read the heads after each such turn.
         var views = MobViews()
+        if let actors = self.live_actors {
+            actors.require_owners(self.entities[d]!.regions!.value.ids)
+        }
         loop {
             var ready = List<usize>()
             var coordinator: usize? = none
@@ -37575,16 +37589,18 @@ impl Network {
         var base = self.levels[d].lend_random()
         var es = self.take_entities(d)
         var regions = es.regions.take() else panic("missing entity owners")
-        var turns = List<MobTurn>()
+        var turns = views.wave.take() ?? List<MobTurn>()
+        var global: MobTurn? = none
+        let global_first = self.live_actors != none and ready[0] == 0
         for k in ready {
             while views.owners.len() <= k {
                 views.owners.push(none)
             }
-            if views.owners[k] == none {
+            let cached = views.owners[k].take()
+            if cached == none {
                 regions.value.mob_views += 1
-                views.owners[k] = some(MobTurn { owner: k, blocks: Box(Level.new(0, 0)) })
             }
-            var turn = views.owners[k].take()!
+            var turn = cached ?? MobTurn { blocks: Box(Level.new(0, 0)) }
             turn.players = regions.value.followers(k, now)
             self.levels[d].mob_view(mut turn.blocks, terrain)
             es.list.begin_owner(k)
@@ -37604,25 +37620,32 @@ impl Network {
             if self.profiler.active {
                 turn.elapsed = self.profiler.clock_ns() - start
             }
-            turns.push(turn)
+            if global_first and k == 0 {
+                global = some(turn)
+            } else {
+                turns.push(turn)
+            }
         }
         views.terrain = some(terrain)
-        if turns.len() <= 1 {
-            for turn in mut turns {
-                turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
-            }
-        } else {
-            parallel for turn in mut turns {
-                turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
-            }
+        if let actors = mut self.live_actors {
+            actors.count_turns(turns.len())
+        }
+        if let turn = mut global {
+            turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
+        }
+        parallel for turn in mut turns {
+            turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
         }
         // Publish all completed stages before any callback can visit a row.
         // The next wave starts only after their effects and resumes have run.
-        regions.value.mob_width = regions.value.mob_width.max(turns.len())
+        regions.value.mob_width = regions.value.mob_width.max(ready.len())
         turns.reverse()
-        while let done = turns.pop() {
-            var turn = done
-            let k = turn.owner
+        for k in ready {
+            var turn = if global_first and k == 0 {
+                global.take()!
+            } else {
+                turns.pop()!
+            }
             self.levels[d].accept_mob_reads(turn.blocks.value)
             self.levels[d].accept_rule_skips(mut turn.blocks.value)
             var used = turn.list.value.level_random.take()!
@@ -37631,6 +37654,7 @@ impl Network {
             es.list.publish_turn(k, turn.at, mut turn.list.value, turn.sample, turn.elapsed)
             views.owners[k] = some(turn)
         }
+        views.wave = some(turns)
         es.regions = some(regions)
         self.levels[d].give_back_random(base)
         self.put_entities(d, es)
@@ -94231,6 +94255,13 @@ impl Network {
             // Its tab read as `readIdentifier` reads it, and nothing after (CAL-1148).
             PlayIn.SeenAdvancements(s) => {
                 match s.tab() {
+                    ok(_) => {},
+                    err(fault) => return some(fault),
+                }
+            },
+            // Its location and sneak bit, as `LpVec3` and the packet's codec read them.
+            PlayIn.Interact(i) => {
+                match i.parts() {
                     ok(_) => {},
                     err(fault) => return some(fault),
                 }

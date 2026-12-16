@@ -1,17 +1,17 @@
 ---
-title: Management RPC
-description: The calcite_v1 functions in the rpc group.
+title: RPC de administración
+description: Funciones de calcite_v1 del grupo RPC.
 ---
 
-# Management RPC
+# RPC de administración
 
 Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
 
-Methods a plugin adds to the management server's JSON-RPC API, which its clients call.
+Métodos que un plugin añade a la API JSON-RPC del servidor de administración para que sus clientes los llamen.
 
 ## rpc_register
 
-Registers a method on the management server's JSON-RPC API as `plugin:<id>/<name>`, `<id>` being this plugin's ID. Its calls arrive as `rpc` calls in the global scope, on the server's thread on the budget for clients, as a player's command does, and are recorded for `--replay` with the requests. `rpc.discover` doesn't list it; `calcite:plugins` lists each plugin's methods with their descriptions. The method is gone once the plugin is disabled or unloaded, and a live reload's new version registers its own.
+Registra un método en la API JSON-RPC del servidor de administración como `plugin:<id>/<name>`, donde `<id>` es el ID de este plugin. Las llamadas llegan como llamadas `rpc` en el ámbito global y se ejecutan en el hilo del servidor, con el presupuesto de los clientes, igual que los comandos de un jugador. Se registran junto con las solicitudes para `--replay`. `rpc.discover` no lo muestra; `calcite:plugins` lista los métodos de cada plugin con sus descripciones. Al desactivar o descargar el plugin, el método desaparece. Tras una recarga en caliente, la nueva versión registra sus propios métodos.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,7 +23,7 @@ int32_t calcite_v1_rpc_register(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `name` | `str` | The method's name: 1 to 64 of `a` to `z`, `0` to `9`, `_`, `-`, `.` and `/`, not starting or ending with `/`, else `bad_argument`. One this plugin registered already gives `conflict`. |
-| `description` | `str` | What it does, as `calcite:plugins` lists it, at most 256 bytes, else `bad_argument`. |
+| `name` | `str` | El nombre del método: de 1 a 64 caracteres entre `a` y `z`, `0` y `9`, `_`, `-`, `.` y `/`, sin empezar ni terminar con `/`. Si no cumple estas reglas, devuelve `bad_argument`. Si el plugin ya registró el nombre, devuelve `conflict`. |
+| `description` | `str` | Qué hace el método, tal como aparece en `calcite:plugins`. Hasta 256 bytes; si se supera ese límite, devuelve `bad_argument`. |
 
-Resultado: [`handle:rpc_method`](README.md#handles). The method, the target of its `rpc` calls.
+Resultado: [`handle:rpc_method`](README.md#handles). El método, destino de sus llamadas `rpc`.

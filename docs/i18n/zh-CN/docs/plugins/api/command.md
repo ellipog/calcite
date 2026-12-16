@@ -1,17 +1,17 @@
 ---
-title: Commands
-description: The calcite_v1 functions in the command group.
+title: 命令
+description: calcite_v1 命令组中的函数。
 ---
 
-# Commands
+# 命令
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-Brigadier command trees registered at load, replies to senders, and console commands.
+加载时注册 Brigadier 命令树、回复发送者以及运行控制台命令。
 
 ## command_register
 
-Registers a command tree. The host sends it to clients inside vanilla's tree, filtered by permission, so it completes and checks arguments as vanilla's do.
+注册命令树。宿主按权限过滤后，将它放入原版命令树发给客户端，因此参数补全和验证与原版命令相同。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,13 +23,13 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `spec` | `bytes` | An NBT compound: the literal path, the arguments with their Brigadier parsers, the permission node, and whether the console may run it. |
+| `spec` | `bytes` | 一个 NBT 复合标签，包含字面量路径、带 Brigadier 解析器的参数、权限节点，以及是否允许控制台运行。 |
 
-结果： [`handle:command`](README.md#handles). The command.
+结果： [`handle:command`](README.md#handles). 命令。
 
 ## command_reply
 
-Replies to the sender of the current command.
+回复当前命令的发送者。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -41,14 +41,14 @@ int32_t calcite_v1_command_reply(uint64_t ctx, const uint8_t* text_ptr, size_t t
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `text` | `bytes` | The reply, as an NBT text component. |
-| `failure` | `bool` | Show it as a failure, in red, as vanilla's errors are. |
+| `text` | `bytes` | 回复内容，使用 NBT 文本组件。 |
+| `failure` | `bool` | 将回复显示为失败，与原版错误一样使用红色。 |
 
 成功时返回 0。
 
 ## command_run_console
 
-Runs a command as the console, at the barrier.
+在屏障处以控制台身份运行命令。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -60,6 +60,6 @@ int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, si
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `line` | `str` | The command, without the `/`. |
+| `line` | `str` | 命令，不含 `/`。 |
 
 成功时返回 0。
