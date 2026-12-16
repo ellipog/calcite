@@ -6,16 +6,16 @@ import { StoreProvider } from '@/components/store/context';
 import { CreatorPage } from '@/components/store/creators';
 import { Rich } from '@/components/store/rich';
 import { STORE_EN } from '@/lib/i18n/store-en';
-import { catalogue, directory, featured, findProject, readListings, readPublisher, readReleases, readShelves, type Get } from '@/lib/store/api';
+import { catalogue, currentEvent, directory, featured, findProject, readEvent, readListings, readPublisher, readReleases, readShelves, type Get } from '@/lib/store/api';
 import { catalogueOf, projectOf, ymd, type Project } from '@/lib/store/catalogue';
 import { avatarOf, creatorsOf, displayName, publisherOf } from '@/lib/store/creators';
 import { buildFor, loadedBadges, runsOn, weakestBadge, type Entry } from '@/lib/store/directory';
 import { INDEX } from '@/lib/store/fixtures/index';
 import { AS_OF, MEDIA_HOST, NEWEST, RELEASES, releasesOf, SHELVES } from '@/lib/store/fixtures/listings';
-import { apiListingOf, imageOf, listingOf, shelfOf } from '@/lib/store/listing';
+import { apiListingOf, eventOf, imageOf, listingOf, shelfOf } from '@/lib/store/listing';
 import { hostOf, httpsUrl, imageSrc } from '@/lib/store/safe';
-import { matches, rank } from '@/lib/store/search';
-import { tagLabel } from '@/lib/store/format';
+import { matches, rank, tagsOf, withEvent } from '@/lib/store/search';
+import { dayRange, tagLabel } from '@/lib/store/format';
 
 const entry = (id: string, version: string, targets: Entry['targets']): Entry => ({
 	...INDEX.releases[0].entry,
@@ -259,6 +259,48 @@ test('featured shelves come from the directory, by tab, without malformed ones',
 	assert.equal(shelfOf({ ...SHELVES[0], tab: 'mods' }), null);
 	assert.deepEqual(shelfOf({ ...SHELVES[0], items: ['a', 1], ranked: 'yes' }), { ...SHELVES[0], items: ['a'], ranked: false });
 	assert.deepEqual(await readShelves(async () => null), []);
+});
+
+const JAM = {
+	tab: 'plugins',
+	title: { en: 'Winter Plugin Jam', zh: '冬季插件大赛', ja: '冬のプラグインジャム', es: 'Jam de plugins de invierno', pt: 'Jam de plugins de inverno' },
+	starts: '2026-12-01',
+	ends: '2026-12-14',
+	art: 'https://media.example.invalid/ice.webp',
+	entries: ['pillowferry'],
+	placement: 'strip',
+};
+
+test('the event comes from the directory, on its tab, from its first day to its last', async () => {
+	const get: Get = async () => ({ shelves: [], event: JAM });
+	assert.deepEqual(await readEvent(get), JAM);
+	assert.equal((await currentEvent('plugins', '2026-12-01', get))?.placement, 'strip');
+	assert.ok(await currentEvent('plugins', '2026-12-14', get));
+	assert.equal(await currentEvent('plugins', '2026-11-30', get), null);
+	assert.equal(await currentEvent('plugins', '2026-12-15', get), null);
+	assert.equal(await currentEvent('ports', '2026-12-05', get), null);
+	assert.equal(await readEvent(async () => ({ shelves: [], event: null })), null);
+	assert.equal(await readEvent(null), null);
+	assert.equal(eventOf({ ...JAM, placement: 'banner' }), null);
+	assert.equal(eventOf({ ...JAM, ends: '2026-11-30' }), null);
+	assert.equal(eventOf({ ...JAM, starts: '2026-13-01' }), null);
+	assert.equal(eventOf({ ...JAM, art: 'http://media.example.invalid/x.webp' })?.art, null);
+	assert.deepEqual(eventOf({ ...JAM, entries: ['a', 2] })?.entries, ['a']);
+});
+
+test('an event tags its entries with its title, so the tag filter finds them', () => {
+	const { plugins } = catalogueOf(NEWEST);
+	const tagged = withEvent(plugins, ['pillowferry'], 'Winter Plugin Jam');
+	assert.deepEqual(
+		tagged.filter((p) => matches(p, { tag: 'Winter Plugin Jam' }, new Set())).map((p) => p.id),
+		['pillowferry'],
+	);
+	assert.ok(!plugins.some((p) => tagsOf(p).includes('Winter Plugin Jam')), 'the projects as given are unchanged');
+});
+
+test('event days read as one range', () => {
+	assert.match(dayRange('en-US', '2026-12-01', '2026-12-14'), /^Dec 1\s\u2013\s14, 2026$/);
+	assert.equal(dayRange('en-US', '2026-12-14', '2026-12-14'), 'Dec 14, 2026');
 });
 
 test('without a directory address the store is empty, and with one it reads /api/v1', async () => {

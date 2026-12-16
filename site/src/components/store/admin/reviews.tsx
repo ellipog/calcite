@@ -5,16 +5,13 @@
 
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { fill } from '@/lib/i18n/store-en';
-import { decide, decisions, publish, REASON_MAX, revoke, takeDown, utc, type Account, type ReleaseDetails } from '@/lib/store/admin';
+import { decide, decisions, publish, REASON_MAX, revoke, takeDown, utc, type Named, type ReleaseDetails } from '@/lib/store/admin';
 import { number, size } from '@/lib/store/format';
 import { httpsUrl } from '@/lib/store/safe';
 import { useStore } from '../context';
 import { Requirement, useAdmin } from './shell';
 
-function useAccount() {
-	const { d } = useStore();
-	return (a: Account) => fill(d.admin.account, { provider: d.admin.providers[a.provider] ?? a.provider, id: a.account_id });
-}
+const named = (n: Named, fallback: string) => (n.login ? `@${n.login}` : fallback);
 
 function Rows({ rows }: { rows: [string, ReactNode][] }) {
 	if (!rows.length) return null;
@@ -215,7 +212,6 @@ function ReleaseActions({ r, onDone }: { r: ReleaseDetails; onDone: () => Promis
 
 export function Release({ r, onDone }: { r: ReleaseDetails; onDone: () => Promise<void> }) {
 	const { d, intl } = useStore();
-	const account = useAccount();
 	const a = d.admin;
 	const port = r.entry.port;
 	const page = port && httpsUrl(port.project_page);
@@ -228,7 +224,7 @@ export function Release({ r, onDone }: { r: ReleaseDetails; onDone: () => Promis
 				<small>{a.states[r.state] ?? r.state}</small>
 			</summary>
 			<small>
-				{account(r.publisher)} / {utc(intl, r.staged_at)}
+				{named(r.publisher, d.creators.unnamed)} / {utc(intl, r.staged_at)}
 			</small>
 			{port && (
 				<Rows
@@ -252,15 +248,22 @@ export function Release({ r, onDone }: { r: ReleaseDetails; onDone: () => Promis
 			{r.state !== 'pending' && (
 				<Rows
 					rows={[
-						...(r.decided_by ? [[a.decidedBy, account(r.decided_by)] as [string, ReactNode]] : []),
+						...(r.decided_by ? [[a.decidedBy, named(r.decided_by, a.anAdmin)] as [string, ReactNode]] : []),
 						...(r.decided_at !== null ? [[a.decided, utc(intl, r.decided_at)] as [string, ReactNode]] : []),
 						...(r.official ? [[a.official, a.yes] as [string, ReactNode]] : []),
 						...(r.published_at !== null ? [[a.published, utc(intl, r.published_at)] as [string, ReactNode]] : []),
 						...(r.revoked_at !== null ? [[r.taken_down ? a.takenDown : a.revoked, utc(intl, r.revoked_at)] as [string, ReactNode]] : []),
-						...(r.revoked_by ? [[a.withdrawnBy, r.revoked_by.login ? `@${r.revoked_by.login}` : a.anAdmin] as [string, ReactNode]] : []),
+						...(r.revoked_by ? [[a.withdrawnBy, named(r.revoked_by, a.anAdmin)] as [string, ReactNode]] : []),
 						...(r.revoked_reason ? [[a.reason, r.revoked_reason] as [string, ReactNode]] : []),
 					]}
 				/>
+			)}
+			{r.tag && <Rows rows={[[d.studio.gitTag, <code key="tag">{r.tag}</code>]]} />}
+			{r.release_notes && (
+				<>
+					<h3>{d.studio.releaseNotes}</h3>
+					<p className="release-notes">{r.release_notes}</p>
+				</>
 			)}
 			{r.notes.length > 0 && (
 				<>

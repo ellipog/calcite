@@ -1,0 +1,63 @@
+/// Checks that signed-in requests waiting for the directory store share the waiting bound, so a
+/// store lock cannot grow the waiting list without limit.
+module test.directory_waiting
+
+import directory.routes.{SESSION_COOKIE}
+import std.fs.{remove_dir_all, temp_dir}
+import std.http
+import std.sqlite.{Database}
+import std.thread.{sleep}
+import std.time.{Instant}
+import test.support.directory_web.{DISK_BLOBS, h, json_of, service_settings, sign_in_as, started}
+import test.support.fake_github.{FakeGitHub}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+pub fn main() {
+    let gh = FakeGitHub.start("kid-1")
+    let dir = temp_dir()!
+    let svc = started(service_settings(dir.copy(), gh, false, String(DISK_BLOBS)))
+    let session = sign_in_as(svc.port, "4242")
+    let db = Database.open("{dir}/store/catalog.sqlite")!
+    _ = db.execute(String("BEGIN EXCLUSIVE"))!
+    var requests = List<http.Request>()
+    for _ in 0..40 {
+        requests.push(http.request(String("GET"), "http://127.0.0.1:{svc.port}/api/v1/uploads", [h("Cookie", "{SESSION_COOKIE}={session}")], [], 10000, 1 << 20, http.Version.Http1, 0))
+    }
+    let start = unsafe { Instant.now() }
+    var ready = 0
+    while ready < 8 {
+        ready = 0
+        for r in requests {
+            if r.done() {
+                ready += 1
+            }
+        }
+        if ready >= 8 or unsafe { Instant.now() }.nanos_since(start) > 3000000000 {
+            break
+        }
+        unsafe { sleep(1000000) }
+    }
+    _ = db.execute(String("ROLLBACK"))!
+    db.close()!
+    var busy = 0
+    var rest = 0
+    for r in requests {
+        var req = r
+        let resp = req.wait()!
+        if resp.status == 503 and (json_of(resp).get(String("error"))?.as_str() ?? String()) == "busy" {
+            busy += 1
+        } else {
+            rest += 1
+        }
+    }
+    check(busy == 8 and rest == 32, "signed-in store waiting: {busy} busy, {rest} other")
+    svc.stop()
+    gh.stop()
+    remove_dir_all(dir)!
+    println("ok")
+}

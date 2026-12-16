@@ -24,6 +24,9 @@ export interface Upload {
 	decided_at: number | null;
 	published_at: number | null;
 	revoked_at: number | null;
+	/** The release notes and Git tag sent with it, or null. */
+	release_notes: string | null;
+	tag: string | null;
 	revoked_reason: string | null;
 	/** Whether it was taken down rather than revoked. */
 	taken_down: boolean;
@@ -52,7 +55,21 @@ export async function uploads(): Promise<Upload[]> {
 	return out;
 }
 
-export const uploadBundle = (token: string, file: Blob) => api<{ upload: Staged }>('POST', '/uploads', token, file).then((r) => r.upload);
+/** What a publisher can send with a bundle. */
+export interface Said {
+	notes?: string;
+	tag?: string;
+}
+
+export function uploadPath({ notes, tag }: Said = {}): string {
+	const q = new URLSearchParams();
+	if (notes?.trim()) q.set('notes', notes.trim());
+	if (tag?.trim()) q.set('tag', tag.trim());
+	const query = q.toString();
+	return query ? `/uploads?${query}` : '/uploads';
+}
+
+export const uploadBundle = (token: string, file: Blob, said: Said = {}) => api<{ upload: Staged }>('POST', uploadPath(said), token, file).then((r) => r.upload);
 
 export type MediaKind = 'icon' | 'gallery';
 export type MediaState = 'pending' | 'approved' | 'rejected';
@@ -235,6 +252,25 @@ export const MINECRAFT = { version: '26.4', protocol: 778 } as const;
 export const listOf = (text: string) => [...new Set(text.split(',').map((t) => t.trim()).filter(Boolean))];
 /** Text, one item a line, as its distinct, trimmed lines. */
 export const linesOf = (text: string) => [...new Set(text.split('\n').map((t) => t.trim()).filter(Boolean))];
+
+/** A form's edits since it was saved: each step's value, the last one shown, and the field it changed. */
+export interface Edits<T> {
+	saved: T;
+	steps: { value: T; field: string | null }[];
+}
+export const EDITS_MAX = 100;
+export const editsOf = <T>(saved: T): Edits<T> => ({ saved, steps: [{ value: saved, field: null }] });
+export const currentOf = <T>(e: Edits<T>): T => e.steps[e.steps.length - 1].value;
+export const canUndo = <T>(e: Edits<T>) => e.steps.length > 1;
+export const isDirty = <T>(e: Edits<T>) => JSON.stringify(currentOf(e)) !== JSON.stringify(e.saved);
+/** `e` with `value`: typing on in the field the last step changed stays that one step. */
+export function withEdit<T>(e: Edits<T>, field: string, value: T): Edits<T> {
+	const same = canUndo(e) && e.steps[e.steps.length - 1].field === field;
+	return { ...e, steps: [...(same ? e.steps.slice(0, -1) : e.steps), { value, field }].slice(-EDITS_MAX) };
+}
+export const undoEdit = <T>(e: Edits<T>): Edits<T> => (canUndo(e) ? { ...e, steps: e.steps.slice(0, -1) } : e);
+/** Back to the saved value, as one more step, so Undo brings the edits back. */
+export const revertEdits = <T>(e: Edits<T>): Edits<T> => (isDirty(e) ? { ...e, steps: [...e.steps, { value: e.saved, field: null }].slice(-EDITS_MAX) } : e);
 
 /** The longest link the directory takes, in bytes. */
 export const LINK_MAX = 256;

@@ -2,6 +2,7 @@
 
 import type { EventType } from '@/lib/store/admin';
 import type { Metric } from '@/lib/store/analytics';
+import type { Source } from '@/lib/store/visits';
 import type { DraftField, ProfileField, ProjectStatus } from '@/lib/store/studio';
 import type { Badge, Capability, Target } from '@/lib/store/directory';
 
@@ -11,6 +12,7 @@ export interface StoreDict {
 	creators: { title: string; project: string; projects: string; downloads: string; website: string; discord: string; x: string; unnamed: string };
 	search: { label: string; plugins: string; ports: string; one: string; many: string };
 	featured: { plugins: string; ports: string; previous: string; next: string; viewPlugin: string; viewPort: string; preview: string };
+	event: { browse: string; browseOne: string };
 	browse: {
 		heading: string;
 		results: string;
@@ -211,7 +213,15 @@ export interface AdminDict {
 	save: string;
 	shelvesSaved: string;
 	shelfN: string;
-	problems: { shelves: string; items: string; id: string; duplicateId: string; title: string; duplicateItem: string };
+	event: string;
+	addEvent: string;
+	removeEvent: string;
+	placement: string;
+	placements: { feature: string; strip: string };
+	starts: string;
+	ends: string;
+	art: string;
+	problems: { shelves: string; items: string; id: string; duplicateId: string; title: string; duplicateItem: string; dates: string; art: string };
 }
 
 /** The creator pages: projects, releases, media, performance, profile and publishing. */
@@ -263,6 +273,14 @@ export interface StudioDict {
 	createDraft: string;
 	saveDraft: string;
 	draftSaved: string;
+	releaseNotes: string;
+	gitTag: string;
+	unsaved: string;
+	undo: string;
+	revert: string;
+	discardPrompt: string;
+	keepEditing: string;
+	discard: string;
 	downloadFile: string;
 	profileFields: Record<ProfileField, string>;
 	saveProfile: string;
@@ -276,12 +294,13 @@ export interface StudioDict {
 		export: string;
 		metric: string;
 		metrics: Record<Metric, string>;
-		notCounted: string;
+		points: string;
+		traffic: string;
+		sources: Record<Source, string>;
 		change: string;
 		chart: string;
 		thisPeriod: string;
 		lastPeriod: string;
-		downloadsLater: string;
 		events: string;
 		noEvents: string;
 		date: string;
@@ -319,6 +338,10 @@ export const STORE_EN: StoreDict = {
 		viewPlugin: 'View plugin',
 		viewPort: 'View port',
 		preview: 'Preview {n}',
+	},
+	event: {
+		browse: 'Browse {n} entries',
+		browseOne: 'Browse 1 entry',
 	},
 	browse: {
 		heading: 'Browse',
@@ -564,6 +587,14 @@ export const STORE_EN: StoreDict = {
 		save: 'Save shelves',
 		shelvesSaved: 'Shelves saved',
 		shelfN: 'Shelf {n}',
+		event: 'Event',
+		addEvent: 'Add event',
+		removeEvent: 'Remove event',
+		placement: 'Placement',
+		placements: { feature: 'In place of the shelves', strip: 'Above the shelves' },
+		starts: 'Starts',
+		ends: 'Ends',
+		art: 'Art',
 		problems: {
 			shelves: 'At most {n} shelves',
 			items: '{shelf}: 1 to {n} plugins',
@@ -571,6 +602,8 @@ export const STORE_EN: StoreDict = {
 			duplicateId: 'Shelf ID {id} is used more than once',
 			title: '{shelf}: the {language} title needs 1 to {n} characters',
 			duplicateItem: '{shelf}: {item} is listed more than once',
+			dates: '{shelf}: give a start and an end on or after it',
+			art: '{shelf}: the art needs an https address',
 		},
 	},
 	studio: {
@@ -646,6 +679,14 @@ export const STORE_EN: StoreDict = {
 		createDraft: 'Create draft',
 		saveDraft: 'Save draft',
 		draftSaved: 'Draft saved',
+		releaseNotes: 'Release notes',
+		gitTag: 'Git tag',
+		unsaved: 'Unsaved changes',
+		undo: 'Undo',
+		revert: 'Revert',
+		discardPrompt: 'Discard unsaved changes?',
+		keepEditing: 'Keep editing',
+		discard: 'Discard',
 		downloadFile: 'Download {file}',
 		profileFields: { name: 'Display name', bio: 'Bio', website: 'Website', discord: 'Discord', x: 'X' },
 		saveProfile: 'Save profile',
@@ -658,13 +699,14 @@ export const STORE_EN: StoreDict = {
 			compare: 'Compare with the period before',
 			export: 'Export CSV',
 			metric: 'Metric',
-			metrics: { downloads: 'Downloads', uploads: 'Uploads', approvals: 'Approvals', releases: 'Releases published' },
-			notCounted: 'Not counted',
+			metrics: { downloads: 'Downloads', views: 'Page views', saves: 'Saves', conversion: 'Conversion', uploads: 'Uploads', approvals: 'Approvals', releases: 'Releases published' },
+			points: '{n} pp',
+			traffic: 'Traffic sources',
+			sources: { search: 'Search', browse: 'Browse', featured: 'Featured', direct: 'Direct links' },
 			change: '{n}%',
 			chart: '{metric}, last {n} days',
 			thisPeriod: 'This period',
 			lastPeriod: 'Period before',
-			downloadsLater: 'The directory does not count downloads yet.',
 			events: 'Published releases',
 			noEvents: 'None in this period',
 			date: 'Date',

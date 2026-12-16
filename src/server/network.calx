@@ -192,9 +192,9 @@ import std.crypto.{RsaPublicKey, X25519Key, compare_digest}
 import std.bytes.{hex as bytes_hex, put_u32_le, put_u64_le, u64_le}
 import std.hash.{Algorithm, digest}
 import std.net.{Conn, Event, Net, NetError, Address, Ip, Waker, close_socket}
-import std.process.{memory as process_memory, memory_limit as process_memory_limit, processors as process_processors}
+import std.process.{Command, current_exe, memory as process_memory, memory_limit as process_memory_limit, processors as process_processors}
 import std.pool.{workers}
-import std.env.{variable}
+import std.env.{args as program_args, variable}
 import std.thread
 import std.thread.{Task as ThreadTask}
 import std.panic.{Panic, isolate, isolate_owned}
@@ -212,7 +212,7 @@ import storage.progress.{ProgressFiles}
 import storage.poi.{PoiFormat}
 import storage.saved.{SavedFiles}
 import storage.store.{DimensionStores, RecordKind, RecordStore, StoreId, store_error, store_line}
-import std.fs.{current_dir, disk_usage, is_dir, is_file, make_dir, make_dir_all, read_text, remove_dir_all, set_current_dir, temp_dir, write as write_bytes}
+import std.fs.{disk_usage, is_dir, is_file, make_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write as write_bytes}
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{join as join_path, read_compressed, write_compressed}
 import storage.world_gen.{world_gen_id}
@@ -296,7 +296,7 @@ import world.tickets.{Ticket, TicketType, saved_id as tickets_id}
 import world.weather.{RAIN_DELAY_MAX, RAIN_DELAY_MIN, RAIN_DURATION_MAX, RAIN_DURATION_MIN, THUNDER_DURATION_MAX, THUNDER_DURATION_MIN, WeatherLevels, advance as advance_weather, between as weather_between, joining as weather_joining, saved_id as weather_id}
 import world.flat.{SURFACE_Y}
 import world.brewing.{brewing_data, potions_match}
-import world.furnace.{furnace_data, furnace_slots, input_set, is_item_enabled}
+import world.furnace.{furnace_data, furnace_slots, input_set}
 import world.precipitation.{Precipitation}
 import world.random_ticks.{BlockRandom, RandomTicks}
 import worldgen.temperature.{Temperatures}
@@ -362,7 +362,7 @@ import world.grindstone.{crafting_enchantments, damageable as stack_damageable, 
 import world.enchanting.{upgrade}
 import world.menu.{menu_of}
 import world.menu.{BookPlaced, bundle_marked, bundle_unmarked, select_bundle_item as select_in_menu, PICKUP, empty_stack, is_empty_stack, QUICK_MOVE, SWAP, THROW, QUICK_CRAFT, same_components, LECTERN_MENU, SHULKER_MENU, DISPENSER_MENU, CARTOGRAPHY_MENU, CHEST_MENU, HOPPER_MENU, CRAFTING_MENU, place_recipe, ANVIL_MENU, CRAFTER_MENU, LOOM_MENU, SMITHING_MENU, BEACON_MENU, BREWING_MENU, ENCHANTMENT_MENU, FURNACE_MENU, HORSE_MENU, GRINDSTONE_MENU, STONECUTTER_MENU, Mount, Clicker, Effect, click_button, continue_quick_move, continue_throw, equipment_slot_for, HashedStack, INVENTORY_MENU, MERCHANT_MENU, Menu, OUTSIDE, Slots, UsedRecipe, add_item, holds_own, menu_removed_range, contains_like, of_inventory, pick_up, put_by_player, inventory_slots_changed, same_stack, select_trade, stack_in, update_sell, with_count}
-import world.item.{ItemStack, SentOffers, SentStack, WornSlot, WornSlots}
+import world.item.{ItemStack, SentOffers, SentStack, WornSlot, WornSlots, is_item_enabled}
 import world.modes.{Difficulty, GameType, PreviousGameType}
 import world.poi.{BEE_HOME_TYPES, MEETING, HOME, LIGHTNING_ROD, NETHER_PORTAL, Occupancy, TEST_INSTANCE, VILLAGE_TYPES, types_of}
 import world.villager_brain.{ALL_ACQUIRABLE_JOBS}
@@ -393,6 +393,21 @@ import world.spawn.{BORDER_HALF, Candidate, DEFAULT_RESPAWN_RADIUS, SpawnSearch,
 import world.stats.{PlayerStats, stat_ids}
 
 extern "C" fn cx_alloc_idle()
+extern "C" fn cx_alloc_trim() -> usize
+
+fn trim_all_mem(flush_pool: bool) {
+    if flush_pool {
+        let lanes = unsafe { workers() }.max(1usize) * 4usize
+        parallel for _ in 0usize..lanes {
+            unsafe { cx_alloc_idle() }
+        }
+    }
+    unsafe {
+        cx_alloc_idle()
+        _ = cx_alloc_trim()
+    }
+    trim_system_malloc()
+}
 
 fn trim_system_malloc() {
     unsafe {
@@ -5135,6 +5150,7 @@ pub struct Network {
     alloc_trim: AllocTrimGate = AllocTrimGate()
     alloc_trims: u32 = 0
     post_trim_idle: u32 = 0
+    players_ever_joined: bool = false
     // With `rig-gate`, when the next tick began to wait for the players' acks, on the caller's
     // clock, and what the loop's to log of the last wait (CAL-539).
     gate_since: u64? = none
@@ -5446,6 +5462,7 @@ pub struct Network {
     journal_in: i32 = 0
     journal_batches: u64 = 0
     journal_server_tick: u64 = 0
+    rig_trace: List<String>? = none
     journal_opened_tick: u64 = 0
     journal_progress_slot: u64 = 0
     journal_durable_seq: u64 = 0
@@ -11444,7 +11461,7 @@ impl Network {
         var saving = self.saving.take() else return
         var done = saving.take_done()
         self.saving = some(saving)
-        if not done.is_empty() {
+        if not done.is_empty() and self.has_active_players() {
             self.note_alloc_activity()
         }
         while let lines = done.pop_first() {
@@ -11483,6 +11500,7 @@ impl Network {
     }
 
     fn maybe_trim_alloc(mut self) {
+        self.saves_done()
         if self.sending.away() == 0 {
             for d in 0..self.levels.len() {
                 if self.levels[d].kept() > 0 {
@@ -11497,7 +11515,18 @@ impl Network {
                     }
                     if not any_waiting {
                         self.levels[d].clear_packets()
+                        unsafe {
+                            cx_alloc_idle()
+                        }
                     }
+                }
+            }
+        }
+        if self.has_active_players() {
+            self.players_ever_joined = true
+            if not self.alloc_busy() and (self.ticks % 20 == 0) {
+                unsafe {
+                    cx_alloc_idle()
                 }
             }
         }
@@ -11515,14 +11544,18 @@ impl Network {
                 self.commands = none
                 self.living_facts = none
                 self.kept_living_facts = none
+                self.loot = none
+                self.ready_loot = none
+                self.reads = none
+                self.ahead_lanes = List<AheadLane>()
                 self.world.release_natural_idle()
                 for d in 0..self.levels.len() {
                     self.levels[d].recipes = none
                     self.levels[d].clear_env()
+                    self.levels[d].shrink_idle()
                 }
             }
-            unsafe { cx_alloc_idle() }
-            trim_system_malloc()
+            trim_all_mem(self.players_ever_joined)
             self.alloc_trims += 1
             self.post_trim_idle = 1
         } else if self.post_trim_idle > 0 {
@@ -11530,10 +11563,11 @@ impl Network {
                 self.post_trim_idle = 0
             } else {
                 self.post_trim_idle += 1
-                if self.post_trim_idle == 40 {
-                    unsafe { cx_alloc_idle() }
-                    trim_system_malloc()
-                    self.post_trim_idle = 0
+                if self.post_trim_idle == 40 or self.post_trim_idle == 100 {
+                    trim_all_mem(self.players_ever_joined)
+                    if self.post_trim_idle == 100 {
+                        self.post_trim_idle = 0
+                    }
                 }
             }
         }
@@ -11541,8 +11575,7 @@ impl Network {
 
     fn trim_alloc_now(mut self) {
         if self.alloc_trim.try_trim_now(self.link.replaying(), self.alloc_busy(), self.has_active_players()) {
-            unsafe { cx_alloc_idle() }
-            trim_system_malloc()
+            trim_all_mem(self.players_ever_joined)
             self.alloc_trims += 1
         }
     }
@@ -11680,6 +11713,28 @@ impl Network {
 
     pub fn watch_lockstep_topology(mut self) {
         self.lockstep_topology = some(self.lockstep_region_counts())
+    }
+
+    pub fn start_live_rig_trace(mut self) {
+        self.rig_trace = some([])
+        for i in 0..self.levels.len() {
+            self.levels[i].rig_tick = self.journal_server_tick
+            self.levels[i].rig_loads = some([])
+        }
+    }
+
+    pub fn take_live_rig_trace(mut self) -> List<String> {
+        var trace = self.rig_trace.take()!
+        self.rig_trace = some([])
+        for d in 0..self.levels.len() {
+            if let loads = self.levels[d].rig_loads.take() {
+                for (tick, x, z) in loads {
+                    trace.push("load {tick} {d} {x} {z}")
+                }
+                self.levels[d].rig_loads = some([])
+            }
+        }
+        return trace
     }
 
     pub fn finish_lockstep_dump(mut self) ! String {
@@ -12473,6 +12528,11 @@ impl Network {
         }
         self.ticks += 1
         self.journal_server_tick += 1
+        if self.rig_trace != none {
+            for d in 0..self.levels.len() {
+                self.levels[d].rig_tick = self.journal_server_tick
+            }
+        }
         self.tick_rate.tick()
         self.tick_sample_out(now)
         return true
@@ -12506,6 +12566,10 @@ impl Network {
             self.profiler.mark_flag(FLAG_AUTOSAVE)
             self.autosave()
         }
+        // Trim the main thread allocator before the periodic rescue journal heartbeat runs so a
+        // 1-2 s journal snapshot on an empty server does not keep `saves_away()` > 0 and starve
+        // `ALLOC_IDLE_TICKS` (CLX-607, CAL-1508, CAL-1575).
+        self.maybe_trim_alloc()
         // Then the rescue journal's batch, as the tick left everything (CAL-1039).
         if self.journal_every > 0 and self.journal_in <= 1 {
             self.profiler.mark_flag(FLAG_JOURNAL)
@@ -12515,11 +12579,6 @@ impl Network {
             for d in self.all_levels() { self.levels[d].chunk_save_point() }
         }
         self.profiler.add_phase_since(PHASE_PERSISTENCE, p_save_0)
-        // Trim the main thread allocator only after chunk/IO activity settles for
-        // `ALLOC_IDLE_TICKS` quiet ticks using `cx_alloc_idle()` (`trim_all(0)`), avoiding
-        // `std.memory.trim()` (`trim_all(1)`) while worker threads are active and avoiding
-        // periodic spikes on hot ticks (CLX-607, CAL-1508, CAL-1575).
-        self.maybe_trim_alloc()
         // Counted, `tallying`, with the time the caller says it took, `tick_took` (CAL-360).
         self.tallied = true
         // Who's sent the next tick's sample, as `endMetricsRecordingTick` asks (CAL-465).
@@ -13354,6 +13413,9 @@ impl Network {
     // `PlayerChunkSender.sendChunk` (CAL-505): each synchronizer that has them sends what it has
     // of it.
     fn debug_chunk_sent(mut self, d: usize, con: mut Connection, pos: ChunkPos) {
+        if let trace = mut self.rig_trace {
+            trace.push("send {self.journal_server_tick} {d} {pos.x} {pos.z} {con.player.entity_id}")
+        }
         if not self.levels[d].debug_views.awake {
             return
         }
@@ -63659,7 +63721,9 @@ impl Network {
                     let taken = self.store_for(d, RecordKind.Entities, folders[d])
                     if let store = taken {
                         var es = self.take_entities(d)
-                        es.jobs = some(EntityJobs.entities_with_store(store, compression, waker, self.link.recording()))
+                        var jobs = EntityJobs.entities_with_store(store, compression, waker, self.link.recording())
+                        if self.deterministic_saves { jobs.enable_deterministic_saves() }
+                        es.jobs = some(jobs)
                         self.put_entities(d, es)
                         opened = true
                     }
@@ -63706,7 +63770,9 @@ impl Network {
                     ok(waker) => {
                         let taken = self.store_for(d, RecordKind.Poi, folders[d])
                         if let store = taken {
-                            jobs = some(EntityJobs.with_store(store, compression, waker))
+                            var io = EntityJobs.with_store(store, compression, waker)
+                            if self.deterministic_saves { io.enable_deterministic_saves() }
+                            jobs = some(io)
                         } else {
                             refused = true
                         }
@@ -72388,6 +72454,9 @@ impl Network {
         if self.uuid_refused(d, "Mob", m.living.body) {
             return
         }
+        if let trace = mut self.rig_trace {
+            trace.push("spawn {self.journal_server_tick} {d} {m.living.body.id} {m.species} {m.living.body.x} {m.living.body.y} {m.living.body.z}")
+        }
         self.entries += 1
         var mb = m
         mb.living.body.entered = self.entries
@@ -78932,7 +79001,8 @@ impl Network {
     // `QUERY` answered with the test the screen names described, `QUERY` with its structure's
     // size too; the rest set the block's data to the screen's, then `RESET` resets the test,
     // `SAVE` saves its structure, `EXPORT` saves it and tells why it's not exported, and `RUN`
-    // runs it, each telling the player; and the block sent again.
+    // runs it, each telling the player; and the block sent again. An action outside 0 to 6 reads
+    // as `INIT`, as `ByIdMap.OutOfBoundsStrategy.ZERO` reads its enum.
     fn test_block_action(mut self, con: mut Connection, t: ServerboundTestInstanceBlockAction) {
         let d = con.player.dim
         let (x, y, z) = (t.pos.x, t.pos.y, t.pos.z)
@@ -78940,13 +79010,14 @@ impl Network {
             some(id) => some(id.to_string()),
             none => none,
         }
-        if t.action == 0 or t.action == 1 {
+        let action = if t.action >= 0 and t.action <= 6 { t.action } else { 0 }
+        if action == 0 or action == 1 {
             var status = Component.translatable("test_instance.description.no_test", []).colored("red")
             var size: TestSize? = none
             if let id = test.copy() {
                 if let def = self.test_def_named(id.copy()) {
                     status = test_described(def.copy())
-                    if t.action == 1 {
+                    if action == 1 {
                         if let made = self.saved_template(d, def.structure.copy()) {
                             size = some(TestSize { x: made.value.size_x, y: made.value.size_y, z: made.value.size_z })
                         } else {
@@ -78969,7 +79040,7 @@ impl Network {
         let b = TestBlock { test: test, size: (t.size.x, t.size.y, t.size.z), rotation: ((t.rotation % 4) + 4) % 4, ignore_entities: t.ignore_entities, status: String(status), error: if let e = t.error_message { some(e.to_nbt()) } else { none }, errors: had.errors.copy() }
         self.set_test_block(d, x, y, z, b.copy())
         let pos = (x, y, z)
-        if t.action == 3 {
+        if action == 3 {
             // `resetTest`: its barriers gone, its errors cleared, its structure placed, and it's
             // cleared.
             self.remove_test_barriers(d, b.copy(), pos)
@@ -78987,14 +79058,14 @@ impl Network {
             }
             let now = self.test_block_at(d, x, y, z) ?? b.copy()
             self.set_test_block(d, x, y, z, now.with_status("cleared"))
-        } else if t.action == 4 or t.action == 5 {
+        } else if action == 4 or action == 5 {
             let saved = self.save_test_block(mut con, d, b.copy(), pos)
-            if t.action == 5 and saved {
+            if action == 5 and saved {
                 // `export`: Calcite's server writes no test structures, as vanilla's doesn't
                 // outside its game test server, `testTemplates`.
                 self.system_message(mut con, Component.literal("Test structure exporting is disabled").colored("red"))
             }
-        } else if t.action == 6 {
+        } else if action == 6 {
             self.run_test_block(mut con, d, b.copy(), pos)
         }
         // `sendBlockUpdated(pos, AIR, state, 3)` (CAL-1073).
@@ -85565,7 +85636,7 @@ impl Network {
         // Ranked from the chunk the player's in, `player.chunkPosition()`, not their view's center
         // (CAL-1351).
         let player_chunk = ChunkPos.containing(con.player.x, con.player.z)
-        let batch = con.player.sender.next_batch_at(mut self.spiral, mut self.levels[d], player_chunk)
+        let batch = con.player.sender.next_batch_at(mut self.spiral, mut self.levels[d], player_chunk, self.rig_trace != none)
         let (waited, lost) = self.levels[d].take_light_waited()
         self.light_waits_back(d)
         if lost {
@@ -139081,10 +139152,35 @@ fn connected_server(net: Net) -> (Network, Conn, Conn) {
 
 @test
 fn worker_panic_on_wake() {
-    // Each @test has its own process. Keep the contained crash report out of the server's files.
-    let original = current_dir()!
-    let folder = temp_dir()!
-    set_current_dir(folder)!
+    let child = String("worker_panic_on_wake")
+    if program_args() == [child.copy()] {
+        check_worker_panic_on_wake()
+        return
+    }
+
+    // isolate_owned leaves the panicking job allocated. The batched leak check counts it (CLX-716).
+    let exe = current_exe()
+    let tests = Command.new(exe.copy()).output()!
+    assert(tests.status.success(), "listing network tests: {tests.error_text()}")
+    let names = tests.text().lines()
+    for (i, name) in names.enumerate() {
+        if name.trim() != child { continue }
+        let folder = temp_dir()!
+        let out = match Command.new(exe.copy()).args(["--calx-test={i}", child.copy()]).dir(folder.copy()).timeout(15000).output() {
+            ok(o) => o,
+            err(e) => {
+                remove_dir_all(folder)!
+                panic("starting codec wake test subprocess: {e}")
+            },
+        }
+        remove_dir_all(folder)!
+        assert(out.status.success(), "codec wake test subprocess: {out.status}\n{out.text()}{out.error_text()}")
+        return
+    }
+    panic("worker_panic_on_wake is missing from the network test list")
+}
+
+fn check_worker_panic_on_wake() {
     let net = Net.new()!
     let (network, conn, client) = connected_server(net)
     var server = network
@@ -139122,8 +139218,6 @@ fn worker_panic_on_wake() {
     assert(server.codec_panics != Budget.new(Site.PacketEncode))
     let logs = server.take_logs()
     assert(logs.len() == 1 and logs[0].message.contains("Contained a panic at packet_encode") and logs[0].message.contains("its report is at"))
-    set_current_dir(original)!
-    remove_dir_all(folder)!
 }
 
 fn ticking_server(net: Net) -> (Network, usize) {
