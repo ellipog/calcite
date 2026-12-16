@@ -1,141 +1,242 @@
-// Sample addon 2 of 5: chat filter.
-// Stresses events that can cancel or change what happens, and string handling.
-// Imagined Calx syntax from Phase 0. Nothing here compiles yet. ../README.md explains the conventions.
+import calcite.{AbiError, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SAVED, Player, RegionCtx, STATUS_BAD_LAYOUT, Uuid}
+import calcite.attrs.{Access, Owner, Priority, config, message, on, permission, plugin, save, session}
+import calcite.kit.{CommandInput, Delivery, Event, Part, Text, To, arg_spec, arg_text, arg_value, command_spec, decode_record, encode_record, is_command, reply, str_field, tell, to_bytes}
+import std.nbt.{Tag}
+import std.unicode.{Form, combining, normalize}
 
-@plugin(id: "chatfilter", name: "Chat filter", version: "0.1.0", api: 1)
-module chatfilter
-
-import calcite.{Player, PlayerRef, Sender, PlayerChat, Text, Permission, Instant, Duration, op}
-import std.text.{Matcher, MatchOptions}
-
-enum Action {
-    Mask      // Hide the matched words. The message still goes out and its signature stays valid
-    Block     // Don't send the message
-    Strike    // Don't send it, and count a strike. Enough strikes and the player is muted
+@plugin(id: "chatfilter", name: "Chat filter", version: "0.2.0")
+pub struct ChatFilter {
+    config: Config
+    moderate: Moderate
+    notify: Notify
+    mute: Mute
+    strikes: Strikes
+    alert: Alert
+    chat: Chat
+    commands: Commands
 }
 
 @config
-struct Config {
-    words: List<String> = []
-    action: Action = Action.Mask
-    strikes_to_mute: i32 = 3
-    mute_for: Duration = Duration.minutes(10)
-
-    // Computed from the fields above each time the config loads, then shared read-only by every region.
-    // Regions hold no state of their own, so there's nothing to rebuild when they split or merge (D42).
-    @derived
-    matcher: Matcher = Matcher.build(words, MatchOptions { ignore_case: true, fold_accents: true, leet: true })
+pub struct Config {
+    pub words: List<String> = []
+    pub action: String = "mask"
+    pub strikes_to_mute: i32 = 3
+    pub mute_minutes: i32 = 10
 }
 
-@permission("chatfilter.moderate", default: op)
-const MODERATE: Permission
+@permission("chatfilter.moderate", default: Access.Op)
+pub struct Moderate {}
 
-// Staff who see what was filtered.
-@permission("chatfilter.notify", default: op)
-const NOTIFY: Permission
+@permission("chatfilter.notify", default: Access.Op)
+pub struct Notify {}
 
-// Saved, so logging out doesn't end a mute.
-@save(per: Player)
-struct Mute {
-    until: Instant? = none
+@save(per: Owner.Global)
+pub struct Mute {
+    pub until: i64 = 0
 }
 
-// Reset when the player logs out.
-@session(per: Player)
-struct Strikes {
-    count: i32 = 0
+@session(per: Owner.Player)
+pub struct Strikes {
+    pub count: i32 = 0
 }
 
-// Sent to a player's region to change their mute. A player who is offline gets it when they next join.
-@message
-struct SetMute {
-    until: Instant?
-    by: String
+@message(region: "alert")
+pub struct Alert {
+    pub player: Uuid
+    pub text: String
 }
 
-region {
-    // Early, so plugins that run later never see a message this one cancels.
-    @on(PlayerChat, priority: early)
-    fn chat(e: PlayerChat) {
-        let p = e.player
-        if still_muted(p) {
-            e.cancel()
-            return
+fn alert(ctx: RegionCtx, m: Alert) ! AbiError {
+    let p = try ctx.player_by_uuid(m.player)
+    try tell(ctx, p, Text.plain(m.text))
+}
+
+fn mute_key(uuid: Uuid) -> String {
+    return "mute:{uuid.most}:{uuid.least}"
+}
+
+fn read_mute(ctx: RegionCtx, key: String) -> Mute ! AbiError {
+    let bytes = try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, key)
+    let ok(mute) = decode_record<Mute>(bytes) else fail AbiError { code: STATUS_BAD_LAYOUT }
+    return mute
+}
+
+fn folded(r: rune) -> List<rune> {
+    var text = String()
+    text.push(r)
+    var out = List<rune>()
+    for c in normalize(text.to_lower_root(), Form.NFD).runes() {
+        if combining(c) != 0 { continue }
+        out.push(match c {
+            '0' => 'o',
+            '1' => 'i',
+            '3' => 'e',
+            '4' => 'a',
+            '5' => 's',
+            '7' => 't',
+            _ => c,
+        })
+    }
+    return out
+}
+
+fn mask_words(text: String, words: List<String>) -> List<i64> {
+    var runes = List<rune>()
+    var spans = List<(usize, usize)>()
+    var units: usize = 0
+    for r in text.runes() {
+        let start = units
+        units += if u32(r) > 0xffff { 2 } else { 1 }
+        let chars = folded(r)
+        if chars.is_empty() and not spans.is_empty() {
+            spans[spans.len() - 1].1 = units
         }
-        // Byte ranges into e.message, which is UTF-8 (D28). The host converts them to the UTF-16
-        // positions that vanilla's filter mask uses.
-        let hits = config.matcher.find_all(e.message)
-        if hits.is_empty() {
-            return
+        for c in chars {
+            runes.push(c)
+            spans.push((start, units))
         }
-        server.broadcast(t"<gray>[filter] {p.name()}: {e.message}", permission: NOTIFY)
-        match config.action {
-            Action.Mask => {
-                // Changing the text would break the chat signature, so filtered words are masked the way
-                // vanilla's own filter does it: the client shows them as #### (D45).
-                for r in hits {
-                    e.mask(r)
+    }
+    var mask = List<i64>()
+    for word in words {
+        var needle = List<rune>()
+        for r in word.runes() { needle.extend(folded(r)) }
+        if needle.is_empty() or needle.len() > runes.len() { continue }
+        for at in 0..(runes.len() - needle.len() + 1) {
+            var matches = true
+            for i in 0..needle.len() {
+                if runes[at + i] != needle[i] {
+                    matches = false
+                    break
                 }
             }
-            Action.Block => {
-                e.cancel()
-                p.send(t"<red>That message wasn't sent.")
+            if not matches { continue }
+            for i in spans[at].0..spans[at + needle.len() - 1].1 {
+                while mask.len() <= i / 64 { mask.push(0) }
+                mask[i / 64] |= i64.wrap(1u64 << u32.wrap(i % 64))
             }
-            Action.Strike => {
-                e.cancel()
-                let strikes = p.data(Strikes)
-                strikes.count += 1
-                if strikes.count < config.strikes_to_mute {
-                    p.send(t"<yellow>Watch your language ({strikes.count}/{config.strikes_to_mute}).")
-                    return
+        }
+    }
+    return mask
+}
+
+fn set_mask(ctx: RegionCtx, e: Event, mask: own List<i64>) ! AbiError {
+    var bits = mask
+    if let Tag.Compound(previous) = e.fields.find(String("filter_mask")) {
+        if let ok(some(kind)) = str_field(previous, ["type"]) {
+            if kind == "fully_filtered" { return }
+            if kind == "partially_filtered" {
+                if let Tag.LongArray(prior) = previous.find(String("mask")) {
+                    while bits.len() < prior.len() { bits.push(0) }
+                    for i in 0..prior.len() { bits[i] |= prior[i] }
                 }
-                strikes.count = 0
-                p.data(Mute).until = server.now() + config.mute_for
-                p.send(t"<red>You've been muted for {config.mute_for}.")
             }
         }
     }
+    var fields = LinkedMap<String, Tag>()
+    fields.insert(String("type"), Tag.String(String("partially_filtered")))
+    fields.insert(String("mask"), Tag.LongArray(bits))
+    try ctx.event_set_field("filter_mask", to_bytes(Tag.Compound(fields)))
+}
 
-    // Runs in the target's region with a view of the target, the next time that region runs (D50).
-    @receive
-    fn set_mute(p: Player, m: SetMute) {
-        p.data(Mute).until = m.until
-        match m.until {
-            none => p.send(t"<green>You were unmuted by {m.by}."),
-            some(until) => p.send(t"<red>You were muted by {m.by} for {until - server.now()}."),
+@on("player_chat", priority: Priority.Early)
+pub fn chat(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    let now = try ctx.server_now_millis()
+    let key = mute_key(try ctx.player_uuid(p))
+    let mute = try read_mute(ctx, key)
+    if mute.until > now {
+        try Event.cancel(ctx, true)
+        let seconds = (mute.until - now + 999) / 1000
+        try tell(ctx, p, Text.plain("You're muted for another {seconds}s."))
+        return
+    }
+    let cfg = try Config.get(ctx)
+    if cfg.words.is_empty() { return }
+    let ok(some(text)) = str_field(e.fields, ["message"]) else return
+    let mask = mask_words(text, cfg.words)
+    if mask.is_empty() { return }
+    if cfg.action == "block" {
+        try Event.cancel(ctx, true)
+        try tell(ctx, p, Text.plain("That message wasn't sent."))
+    } else if cfg.action == "strike" {
+        try Event.cancel(ctx, true)
+        var strikes = try Strikes.of(ctx, p)
+        let limit = cfg.strikes_to_mute.max(1)
+        strikes.count += 1
+        if strikes.count >= limit {
+            let minutes = cfg.mute_minutes.max(1)
+            try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, key, encode_record(Mute { until: now + i64(minutes) * 60000 }))
+            try Strikes {}.put(ctx, p)
+            try tell(ctx, p, Text.plain("You've been muted for {minutes} minute(s)."))
+        } else {
+            try strikes.put(ctx, p)
+            try tell(ctx, p, Text.plain("Watch your language ({strikes.count}/{limit})."))
+        }
+    } else {
+        try set_mask(ctx, e, mask)
+    }
+    let name = try ctx.player_name(p)
+    for info in try ctx.server_players() {
+        let staff = Player { raw: info.player }
+        if not (try Notify.check(ctx, staff)) { continue }
+        try Alert { player: Uuid { most: info.uuid_most, least: info.uuid_least }, text: "[filter] {name}: {text}" }.send(ctx, To.Player(staff), Delivery {})
+    }
+}
+
+fn moderate(ctx: GlobalCtx, cmd: CommandInput) -> Text ! Text {
+    let mute = try arg_text(cmd, "mute_target")
+    let muting = mute != none
+    let name = mute ?? (try arg_text(cmd, "unmute_target")) else fail Text.plain("A player name is required.")
+    let p = match ctx.player_by_name(name) {
+        ok(target) => target,
+        err(_) => fail Text.plain("Unknown player: {name}."),
+    }
+    let uuid = try ctx.player_uuid(p)
+    let by = if let sender = cmd.sender.player() { try ctx.player_name(sender) } else { String("the server") }
+    var until = 0i64
+    if muting {
+        let cfg = try Config.get(ctx)
+        let minutes = (try arg_value<i32>(cmd, "minutes")) ?? cfg.mute_minutes.max(1)
+        if minutes < 1 { fail Text.plain("Mute duration must be at least one minute.") }
+        until = (try ctx.server_now_millis()) + i64(minutes) * 60000
+    }
+    try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, mute_key(uuid), encode_record(Mute { until: until }))
+    for info in try ctx.server_players() {
+        if info.player != p.raw { continue }
+        let action = if until == 0 { "unmuted" } else { "muted" }
+        try Alert { player: uuid, text: "You were {action} by {by}." }.send(ctx, To.Player(p), Delivery {})
+        break
+    }
+    let action = if until == 0 { "Unmute" } else { "Mute" }
+    return Text.plain("{action} set for {name}.")
+}
+
+pub struct Commands {}
+
+impl Part for Commands {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let mute = arg_spec("mute_target", "word", LinkedMap<String, Tag>(), false)
+        let unmute = arg_spec("unmute_target", "word", LinkedMap<String, Tag>(), false)
+        let minutes = arg_spec("minutes", "integer", LinkedMap<String, Tag>(), false)
+        _ = try ctx.command_register(command_spec(["chatfilter", "mute"], [mute, minutes], 1, "chatfilter.moderate", "global"))
+        _ = try ctx.command_register(command_spec(["chatfilter", "unmute"], [unmute], -1, "chatfilter.moderate", "global"))
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if not is_command(kind) { return none }
+        let ok(cmd) = CommandInput.read(data) else return none
+        if cmd.command != "chatfilter" or cmd.suggest != none { return none }
+        let ctx = GlobalCtx { token: token }
+        return match moderate(ctx, cmd) {
+            ok(text) => command_reply(ctx, text, false),
+            err(text) => command_reply(ctx, text, true),
         }
     }
 }
 
-// Moderator commands. They're outside region { } and global { } because the console can run them too:
-// a player's command runs in the player's region and the console's runs in the global instance, so the
-// body may use only what works in both, like server, send and the sender.
-// The literal path "chatfilter mute" becomes nested Brigadier literals. A PlayerRef argument completes
-// from every player the server has seen, online or not, the way vanilla's /ban does, because the target
-// may be offline or in another region.
-@command("chatfilter mute", permission: MODERATE)
-fn mute(sender: Sender, target: PlayerRef, length: Duration = Duration.minutes(10)) {
-    send target SetMute { until: server.now() + length, by: sender.name() }, offline: keep
-    sender.send(t"<green>Muted <white>{target.name()}</white> for {length}.")
-}
-
-@command("chatfilter unmute", permission: MODERATE)
-fn unmute(sender: Sender, target: PlayerRef) {
-    send target SetMute { until: none, by: sender.name() }, offline: keep
-    sender.send(t"<green>Unmuted <white>{target.name()}</white>.")
-}
-
-// Tells a muted player how long is left, and clears a mute that has run out.
-fn still_muted(p: Player) -> bool {
-    let mute = p.data(Mute)
-    let until = mute.until else return false
-    // The wall-clock time captured at the start of this tick and recorded in the input log, so a replay
-    // sees the same value (D44). Every handler in the tick sees the same instant.
-    let now = server.now()
-    if now >= until {
-        mute.until = none
-        return false
+fn command_reply(ctx: GlobalCtx, text: Text, failure: bool) -> i32? {
+    return match reply(ctx, text, failure) {
+        ok => some(0),
+        err(e) => some(e.code),
     }
-    p.send(t"<red>You're muted for another {until - now}.")
-    return true
 }

@@ -107,6 +107,8 @@ Los plugins pueden mostrar elementos virtuales a jugadores concretos sin cambiar
 
 El valor predeterminado `plugin-reload-registry-policy=refuse` exige `/restart` cuando recargar un plugin cambiaría los registros sincronizados. La reconfiguración en directo aún no está disponible. Si eliges `reconfigure`, el servidor no arranca.
 
+Al [recargar en directo](../plugins/reloading.md#services) un plugin que exporta servicios, el servidor también comprueba si la nueva versión puede conservar los handles que usan los plugins que lo llaman.
+
 Los plugins van en `plugins/`, junto a `server.properties`:
 
 | Qué | Se carga como |

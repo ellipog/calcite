@@ -1,6 +1,18 @@
 import type { ClientDict } from './client-en';
 
 export const CLIENT_JA: ClientDict = {
+	profilePlugins: {
+		plugin: 'プラグイン',
+		time: 'ティック内のプラグイン時間',
+		share: 'ティック処理時間に占める割合',
+		handler: 'ハンドラー',
+		total: '合計',
+		calls: '呼び出し回数',
+		selfTime: '自己処理時間',
+		longestCall: '最長の呼び出し',
+		budgetHits: '予算超過',
+		faults: '障害',
+	},
 	tools: {
 		plan: '事前生成の所要時間', radius: '正方形の半径（ブロック）', estimate: '選択したベンチマークの実測値から推定しています。ディスク速度、地形、接続中のプレイヤーによって変わります。',
 		search: 'redstone、プロキシ、locate などを検索', tests: 'テストシナリオ', differences: '相違点', empty: '一致する項目がありません。未対応とは限りません。',

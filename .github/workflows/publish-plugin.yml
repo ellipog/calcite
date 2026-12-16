@@ -1,0 +1,403 @@
+# Builds a Calcite plugin for every system the directory lists, packs it, and uploads it to a
+# plugin directory with a GitHub Actions OIDC token instead of a key (CAL-1574). A plugin's own
+# repository calls it on a tag push or a release:
+#
+#   on:
+#     push:
+#       tags: ["v*"]
+#   jobs:
+#     publish:
+#       permissions:
+#         contents: read
+#         id-token: write
+#       uses: ellipog/calcite/.github/workflows/publish-plugin.yml@<ref>
+#       with:
+#         directory: https://plugins.example.org
+#         audience: plugins.example.org
+#         source: myplugin.calx
+#         calx: 0.1.0-nightly.202612151309
+#         calcite: nightly-2026-12-15
+#
+# `plugin` is the folder with `plugin.toml` (or `manifest`), `calx.toml` and `source`, from the
+# repository's root. Each native build runs `calx build --release --plugin --safe-only`, x86-64
+# builds at x86-64-v2 so Calcite's Legacy builds load them too, and `plugin.wasm` is built with
+# `--target wasm32 --safe-only`. The bundle holds those, the manifest as `plugin.toml`, and the
+# folder's `data/` and `assets/` when it has them, packed by `calcite --pack-plugin` from the
+# Calcite release `calcite` names. `calx` is the Calx release the builds use.
+#
+# The runners are fixed here, not inputs: the upload token names only the upload job's runner, so
+# the directory's `Verified CI Build` badge can only vouch for the builds if this file picks them.
+# Each build passes its SHA-256 on as a job output, and the pack job checks the artifact against
+# it. Only the upload job can get a token, and it sends each token once. The directory takes an
+# upload only from a tag push or a release, and runs its own review before anything is published.
+# With `upload: false` the plugin is built and packed and nothing is sent, which needs no token.
+name: publish-plugin
+
+on:
+  workflow_call:
+    inputs:
+      directory:
+        description: The directory's base URL, https://
+        type: string
+        default: ""
+      audience:
+        description: The audience the directory checks CI tokens for
+        type: string
+        default: ""
+      plugin:
+        description: The plugin's folder, from the repository's root
+        type: string
+        default: "."
+      manifest:
+        description: The plugin's manifest in that folder, packed as plugin.toml
+        type: string
+        default: plugin.toml
+      source:
+        description: The Calx file to build, in that folder
+        type: string
+        required: true
+      calx:
+        description: The Calx release to build with, such as 0.1.0-nightly.202612151309
+        type: string
+        required: true
+      calcite:
+        description: The Calcite release whose --pack-plugin packs the bundle, such as nightly-2026-12-15
+        type: string
+        required: true
+      upload:
+        description: Upload the bundle; false only builds and packs it
+        type: boolean
+        default: true
+    outputs:
+      sha256:
+        description: The bundle's SHA-256
+        value: ${{ jobs.pack.outputs.sha256 }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check inputs
+        env:
+          DIRECTORY: ${{ inputs.directory }}
+          AUDIENCE: ${{ inputs.audience }}
+          PLUGIN: ${{ inputs.plugin }}
+          MANIFEST: ${{ inputs.manifest }}
+          SOURCE: ${{ inputs.source }}
+          CALX: ${{ inputs.calx }}
+          CALCITE: ${{ inputs.calcite }}
+          UPLOAD: ${{ inputs.upload }}
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          bad() { echo "::error::$1"; exit 1; }
+          part='[A-Za-z0-9_][A-Za-z0-9._-]*'
+          [[ "$PLUGIN" == "." || "$PLUGIN" =~ ^$part(/$part)*$ ]] || bad "plugin must be a relative folder such as plugins/homes"
+          [[ "$MANIFEST" =~ ^$part\.toml$ ]] || bad "manifest must be a .toml file in the plugin's folder"
+          [[ "$SOURCE" =~ ^$part(/$part)*\.calx$ ]] || bad "source must be a .calx file in the plugin's folder"
+          for p in "$PLUGIN" "$SOURCE"; do
+            [[ "/$p/" != *"/../"* ]] || bad "$p goes out of the plugin's folder"
+          done
+          [[ "$CALX" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || bad "calx must be a Calx release version such as 0.1.0-nightly.202612151309"
+          [[ "$CALCITE" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || bad "calcite must be a Calcite release tag such as nightly-2026-12-15"
+          if [ "$UPLOAD" = "true" ]; then
+            [[ "$DIRECTORY" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$ ]] || bad "directory must be an https:// URL"
+            [[ "$AUDIENCE" =~ ^[!-~]{1,128}$ ]] || bad "audience must be printable ASCII, at most 128 characters"
+            if ! { [ "$EVENT" = "push" ] || [ "$EVENT" = "release" ]; } || [ "$REF_TYPE" != "tag" ]; then
+              bad "the directory takes uploads only from a tag push or a release, not $EVENT on a $REF_TYPE"
+            fi
+          fi
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: check
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # The oldest supported Ubuntu, so the Linux builds run on glibc 2.35 and later.
+          - target: linux-x64
+            os: ubuntu-22.04
+            file: native/linux-x64.so
+            args: --plugin --safe-only --cpu x86-64-v2
+            calx: linux-x64.tar.gz
+          - target: linux-arm64
+            os: ubuntu-22.04-arm
+            file: native/linux-arm64.so
+            args: --plugin --safe-only
+            calx: linux-arm64.tar.gz
+          - target: windows-x64
+            os: windows-2025
+            file: native/windows-x64.dll
+            args: --plugin --safe-only --cpu x86-64-v2
+            calx: windows-x64.zip
+          - target: windows-arm64
+            os: windows-11-arm
+            file: native/windows-arm64.dll
+            args: --plugin --safe-only
+            calx: windows-arm64.zip
+          - target: macos-arm64
+            os: macos-15
+            file: native/macos-arm64.dylib
+            args: --plugin --safe-only
+            calx: macos-arm64.tar.gz
+          - target: wasm
+            os: ubuntu-24.04
+            file: plugin.wasm
+            args: --target wasm32 --safe-only
+            calx: linux-x64.tar.gz
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    outputs:
+      linux-x64: ${{ steps.built.outputs.linux-x64 }}
+      linux-arm64: ${{ steps.built.outputs.linux-arm64 }}
+      windows-x64: ${{ steps.built.outputs.windows-x64 }}
+      windows-arm64: ${{ steps.built.outputs.windows-arm64 }}
+      macos-arm64: ${{ steps.built.outputs.macos-arm64 }}
+      wasm: ${{ steps.built.outputs.wasm }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Calx builds with the clang on the path. Ubuntu 22.04 ships LLVM 14, so the Linux builds
+      # take an image's LLVM 18 or later, or else clang-20 and lld-20 from apt.llvm.org.
+      - name: Install clang and lld
+        if: runner.os == 'Linux'
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          llvm=""
+          for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
+            ver=${d#/usr/lib/llvm-}
+            ver=${ver%/bin}
+            if [[ "$ver" =~ ^[0-9]+$ ]] && [ "$ver" -ge 18 ] && [ -x "$d/clang" ] && [ -x "$d/ld.lld" ] && [ -x "$d/wasm-ld" ]; then
+              llvm="$d"
+            fi
+          done
+          if [ -z "$llvm" ]; then
+            apt_opts="-o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20"
+            codename=$(lsb_release -cs)
+            wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+            echo "deb http://apt.llvm.org/$codename/ llvm-toolchain-$codename-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list > /dev/null
+            for try in 1 2 3; do
+              if sudo timeout 300 apt-get $apt_opts update && sudo timeout 600 apt-get $apt_opts install -y --no-install-recommends clang-20 lld-20; then
+                llvm=/usr/lib/llvm-20/bin
+                break
+              fi
+              echo "apt-get failed or hung on try $try"
+              sleep 15
+            done
+            [ -n "$llvm" ] || exit 1
+          fi
+          echo "$llvm" >> "$GITHUB_PATH"
+          "$llvm/clang" --version | head -1
+
+      # Puts the MSVC libraries the linker needs on the environment: whatever Visual Studio's
+      # vcvars64.bat, or vcvarsarm64.bat on Arm, sets or changes is kept for the steps after.
+      - name: MSVC environment
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tools = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+          $vcvars = "vcvars64.bat"
+          if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq "Arm64") {
+            $tools = "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
+            $vcvars = "vcvarsarm64.bat"
+          }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires $tools -property installationPath
+          if (-not $vs) { throw "there's no Visual Studio with the C++ tools" }
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          $lines = cmd /c "`"$vs\VC\Auxiliary\Build\$vcvars`" > nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "$vcvars failed" }
+          foreach ($line in $lines) {
+            if ($line -match '^([^=]+)=(.*)$' -and $before[$matches[1]] -ne $matches[2]) {
+              "$($matches[1])=$($matches[2])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+            }
+          }
+
+      - name: Install calx ${{ inputs.calx }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.calx }}
+          ARCHIVE: calx-${{ inputs.calx }}-${{ matrix.calx }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/calx-release"
+          mkdir -p "$dir"
+          cd "$dir"
+          gh release download "v$VERSION" -R ellipog/calx -p "$ARCHIVE" -p "$ARCHIVE.sha256"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            shasum -a 256 -c "$ARCHIVE.sha256"
+          else
+            sha256sum -c "$ARCHIVE.sha256"
+          fi
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z x "$ARCHIVE" > /dev/null
+          else
+            tar -xzf "$ARCHIVE"
+          fi
+          echo "$dir/calx/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        id: built
+        shell: bash
+        env:
+          PLUGIN: ${{ inputs.plugin }}
+          SOURCE: ${{ inputs.source }}
+          TARGET: ${{ matrix.target }}
+          FILE: ${{ matrix.file }}
+          BUILD_ARGS: ${{ matrix.args }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/build"
+          mkdir -p "$out/native"
+          cd "$PLUGIN"
+          read -r -a args <<< "$BUILD_ARGS"
+          calx build --release "${args[@]}" "$SOURCE" -o "$out/$FILE"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            sha=$(shasum -a 256 < "$out/$FILE" | cut -d' ' -f1)
+          else
+            sha=$(sha256sum < "$out/$FILE" | cut -d' ' -f1)
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::couldn't hash the $TARGET build"; exit 1; }
+          echo "$TARGET: $sha"
+          echo "$TARGET=$sha" >> "$GITHUB_OUTPUT"
+          echo "path=$out/$FILE" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: publish-plugin-build-${{ matrix.target }}
+          path: ${{ steps.built.outputs.path }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  pack:
+    name: Pack
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      sha256: ${{ steps.packed.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: publish-plugin-build-*
+          path: ${{ runner.temp }}/built
+
+      - name: Install calcite ${{ inputs.calcite }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.calcite }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/calcite-release"
+          mkdir -p "$dir"
+          cd "$dir"
+          gh release download "$RELEASE" -R ellipog/calcite -p calcite-linux-x64.tar.gz -p SHA256SUMS
+          grep -E '^[0-9a-f]{64}  calcite-linux-x64\.tar\.gz$' SHA256SUMS > want
+          sha256sum -c want
+          tar -xzf calcite-linux-x64.tar.gz
+
+      - name: Pack
+        id: packed
+        env:
+          PLUGIN: ${{ inputs.plugin }}
+          MANIFEST: ${{ inputs.manifest }}
+          BUILDS: ${{ toJSON(needs.build.outputs) }}
+        run: |
+          set -euo pipefail
+          built="$RUNNER_TEMP/built"
+          pkg="$RUNNER_TEMP/package"
+          mkdir -p "$pkg/native"
+          for t in linux-x64 linux-arm64 windows-x64 windows-arm64 macos-arm64 wasm; do
+            case "$t" in
+              linux-*) f="native/$t.so" ;;
+              windows-*) f="native/$t.dll" ;;
+              macos-*) f="native/$t.dylib" ;;
+              wasm) f="plugin.wasm" ;;
+            esac
+            want=$(jq -r --arg t "$t" '.[$t] // ""' <<< "$BUILDS")
+            [[ "$want" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the $t build gave no SHA-256"; exit 1; }
+            from="$built/publish-plugin-build-$t/$(basename "$f")"
+            have=$(sha256sum "$from" | cut -d' ' -f1)
+            [ "$have" = "$want" ] || { echo "::error::the $t artifact isn't what its build made"; exit 1; }
+            cp "$from" "$pkg/$f"
+          done
+          cp "$PLUGIN/$MANIFEST" "$pkg/plugin.toml"
+          for d in data assets; do
+            if [ -d "$PLUGIN/$d" ]; then
+              cp -R "$PLUGIN/$d" "$pkg/$d"
+            fi
+          done
+          "$RUNNER_TEMP/calcite-release/calcite/calcite" --pack-plugin "$pkg"
+          bundle="$RUNNER_TEMP/package.calcite"
+          sha=$(sha256sum "$bundle" | cut -d' ' -f1)
+          unzip -Z1 "$bundle"
+          echo "Bundle SHA-256: $sha"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: publish-plugin-bundle
+          path: ${{ runner.temp }}/package.calcite
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  upload:
+    name: Upload
+    needs: pack
+    if: inputs.upload
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: publish-plugin-bundle
+          path: ${{ runner.temp }}/bundle
+
+      - name: Upload
+        env:
+          DIRECTORY: ${{ inputs.directory }}
+          AUDIENCE: ${{ inputs.audience }}
+          WANT: ${{ needs.pack.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/bundle/package.calcite"
+          have=$(sha256sum "$bundle" | cut -d' ' -f1)
+          [ "$have" = "$WANT" ] || { echo "::error::the bundle isn't the one packed"; exit 1; }
+          aud=$(jq -rn --arg a "$AUDIENCE" '$a | @uri')
+          token=$(curl -fsS --max-time 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$aud" | jq -r '.value // ""')
+          [ -n "$token" ] || { echo "::error::GitHub gave no OIDC token"; exit 1; }
+          echo "::add-mask::$token"
+          headers="$RUNNER_TEMP/headers"
+          umask 077
+          printf 'Authorization: Bearer %s\n' "$token" > "$headers"
+          status=$(curl -sS --max-time 300 -o "$RUNNER_TEMP/answer.json" -w '%{http_code}' -X POST \
+            -H @"$headers" -H "Content-Type: application/octet-stream" \
+            --data-binary @"$bundle" "${DIRECTORY%/}/api/v1/ci/uploads")
+          rm -f -- "$headers"
+          jq . "$RUNNER_TEMP/answer.json" || cat "$RUNNER_TEMP/answer.json"
+          case "$status" in
+            2??) echo "Uploaded $WANT: HTTP $status" ;;
+            *) echo "::error::the directory refused the upload: HTTP $status"; exit 1 ;;
+          esac
