@@ -17,9 +17,10 @@ import plugin.directory_index.{Directory, Index, published_keys}
 import plugin.directory_listing.{VERIFIED_CI_BUILD}
 import plugin.directory_review.{Decision, Review}
 import plugin.directory_sign.{KeySet}
-import plugin.directory_store.{ReleasePin}
+import plugin.directory_store.{ReleasePin, pin_version}
+import server.i18n.{Locale}
 import std.bytes.{hex}
-import std.fs.{copy_dir_all, remove_dir_all, temp_dir, write, write_text}
+import std.fs.{copy_dir_all, is_file, remove_dir_all, temp_dir, write, write_text}
 import std.hash.{sha256}
 import std.http
 import std.http.{Header}
@@ -195,7 +196,7 @@ fn round(dir: String, tables: String, blob_dir: String) {
     check(decided[0].get(String("feedback")) == some(Json.Str(String("Fix the name.\nThen send it again."))), "with its feedback")
     check(decided[0].pointer(String("/decided_by/account_id")) == some(Json.Str(String(ADMIN))) and decided[0].get(String("decided_at")) != some(Json.Null), "who decided it, and when")
     refused(send("POST", port, "/api/v1/admin/reviews/{bad_sha}", admin.copy(), String(#"{"decision":"reject"}"#).to_bytes()), 409, "unchanged", "rejected twice")
-    // A publisher lists their own uploads, by SHA-256, with each one's state and feedback, and
+    // A publisher lists their theirs uploads, by SHA-256, with each one's state and feedback, and
     // without what only admins read (CAL-1931).
     let my_uploads = items(json_of(send("GET", port, String("/api/v1/uploads"), [h("Cookie", "calcite_directory_session={me}")], [])).get(String("uploads")))
     var by_sha = [first_sha.copy(), bad_sha.copy()]
@@ -474,10 +475,96 @@ fn unserved() {
     println("ok unserved")
 }
 
+// The review of `sha` among `GET` `path`'s `key` list, as `who` reads it.
+fn review_listed(port: u16, session: String, path: str, key: str, sha: String) -> Json {
+    let resp = send("GET", port, String(path), [h("Cookie", "calcite_directory_session={session}")], [])
+    check(resp.status == 200, "{path}: HTTP {resp.status}")
+    for r in items(json_of(resp).get(String(key))) {
+        if r.get(String("sha256")) == some(Json.Str(sha.copy())) {
+            return r.copy()
+        }
+    }
+    panic("{path} doesn't list {sha}")
+}
+
+// A published release taken down (CAL-2284): its bytes leave storage, nothing serves, lists or
+// installs it, the index lists it as withdrawn, so a client that has it installed is told, and
+// the release before it is listed and installed again. The admins see who took it down and why,
+// and its publisher why. A revoke keeps the reason it's given, and the bytes.
+fn taken_down() {
+    let dir = temp_dir()!
+    let gh = FakeGitHub.start("kid-1")
+    let svc = started(service_settings(dir.copy(), gh, false, String(DISK_BLOBS)))
+    let port = svc.port
+    let (admin_session, admin_form) = signed_in(port, ADMIN)
+    let (me, my_form) = signed_in(port, PUBLISHER)
+    let admin = write_headers(admin_session.copy(), admin_form)
+    let mine = write_headers(me.copy(), my_form)
+    let client = temp_dir()!
+    let blobs = "{dir}/blobs/blobs"
+    let first = upload("sample", "1.0.0", "kept")
+    let first_sha = staged(port, mine.copy(), first.copy(), "the first release")
+    approve(port, admin.copy(), first_sha.copy())
+    publish(port, admin.copy(), first_sha.copy())
+    let second = upload("sample", "1.1.0", "taken down")
+    let second_sha = staged(port, mine.copy(), second.copy(), "the second release")
+    approve(port, admin.copy(), second_sha.copy())
+    publish(port, admin.copy(), second_sha.copy())
+    check(installed(client.copy(), port, "sample")! == second, "the second release installs")
+    let seen = sequence_of(port)
+
+    refused(send("POST", port, "/api/v1/admin/takedown/{second_sha}", admin.copy(), []), 400, "bad_request", "a takedown without a reason")
+    changed(port, admin.copy(), "/api/v1/admin/takedown/{second_sha}", #"{"reason":"Mines on players' machines"}"#)
+    refused(send("POST", port, "/api/v1/admin/takedown/{second_sha}", admin.copy(), String(#"{"reason":"Again"}"#).to_bytes()), 409, "unchanged", "taken down twice")
+    refused(send("POST", port, "/api/v1/admin/revoke/{second_sha}", admin.copy(), []), 409, "unchanged", "revoked after its takedown")
+    check(not is_file("{blobs}/{second_sha}.calcite"), "its bytes are removed")
+    refused(send("GET", port, "/blobs/{second_sha}.calcite", [], []), 404, "not_found", "a blob taken down")
+    check(send("HEAD", port, "/blobs/{second_sha}.calcite", [], []).status == 404, "HEAD of a blob taken down")
+    let listed = indexed(port)
+    check(sequence_of(port) == seen + 1 and listed.len() == 1 and listed[0] == "sample 1.0.0", "the next index lists the release before: {listed}")
+    let index = checked(client.copy(), port)
+    check(index.withdrawn.len() == 1 and index.withdrawn[0].sha256 == second_sha, "and the one taken down as withdrawn")
+    let was = Review { id: String("sample"), version: String("1.1.0"), sha256: second_sha.copy(), decision: Decision.ManuallyApproved }
+    let update = index.update_check(was, ReleasePin.Latest)
+    check(update.withdrawn, "a client with it installed is told it's withdrawn")
+    if let n = update.next {
+        panic("an update offered from a release taken down: {n.sha256}")
+    }
+    let ReleasePin.Version(v) = pin_version(String("1.1.0"), Locale.En)! else panic("the pin 1.1.0")
+    let pinned = match index.install_candidate(String("sample"), ReleasePin.Exact(v, second_sha.copy())) {
+        some(_) => true,
+        none => false,
+    }
+    check(not pinned, "an exact pin finds nothing")
+    check(installed(client.copy(), port, "sample")! == first, "the release before installs")
+    let releases = items(json_of(send("GET", port, String("/api/v1/listings/sample"), [], [])).get(String("releases")))
+    check(releases.len() == 1 and releases[0].pointer(String("/entry/approval/sha256")) == some(Json.Str(first_sha.copy())), "and is listed")
+
+    let decided = review_listed(port, admin_session.copy(), "/api/v1/admin/decisions", "decided", second_sha.copy())
+    check(decided.get(String("taken_down")) == some(Json.Bool(true)) and decided.get(String("revoked_reason")) == some(Json.Str(String("Mines on players' machines"))), "the admins see why: {decided}")
+    check(decided.pointer(String("/revoked_by/account_id")) == some(Json.Str(String(ADMIN))), "and who: {decided}")
+    let theirs = review_listed(port, me.copy(), "/api/v1/uploads", "uploads", second_sha.copy())
+    check(theirs.get(String("taken_down")) == some(Json.Bool(true)) and theirs.get(String("revoked_reason")) == some(Json.Str(String("Mines on players' machines"))) and theirs.get(String("revoked_by")) == none, "its publisher sees why: {theirs}")
+
+    // A revoke with a reason keeps it, and the bytes.
+    changed(port, admin.copy(), "/api/v1/admin/revoke/{first_sha}", #"{"reason":"Crashes on start"}"#)
+    let revoked = review_listed(port, admin_session.copy(), "/api/v1/admin/decisions", "decided", first_sha.copy())
+    check(revoked.get(String("taken_down")) == some(Json.Bool(false)) and revoked.get(String("revoked_reason")) == some(Json.Str(String("Crashes on start"))), "a revoke's reason: {revoked}")
+    check(is_file("{blobs}/{first_sha}.calcite"), "a revoke keeps the bytes")
+    refused(send("GET", port, "/blobs/{first_sha}.calcite", [], []), 404, "not_found", "a revoked blob")
+    check(match installed(client.copy(), port, "sample") { ok(_) => false, err(_) => true }, "nothing left to install")
+    svc.stop()
+    gh.stop()
+    remove_dir_all(client)!
+    remove_dir_all(dir)!
+    println("ok taken_down")
+}
+
 pub fn main() {
     on_disk()
     on_remote()
     refuses_this_machine()
     unserved()
+    taken_down()
     println("ok")
 }
