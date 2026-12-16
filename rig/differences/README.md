@@ -54,6 +54,7 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`log-second-roll.md`](log-second-roll.md) | bug | logs/latest.log rolls once at start, so an archive isn't lost |
 | [`log-standing-on-air.md`](log-standing-on-air.md) | bug | Support-block resends still send the packets, without logging vanilla's noisy `standing on air` line (MC-311474) |
 | [`lone-surrogate.md`](lone-surrogate.md) | platform | Half a surrogate pair escaped in lenient JSON text reads as U+FFFD, where vanilla keeps the half |
+| [`management-client-cap.md`](management-client-cap.md) | exploit | Open management client connections are capped at 32 instead of growing without bound |
 | [`management-server-tls.md`](management-server-tls.md) | platform | Management server TLS is TLS 1.3-only (P-256, RSA 2048-4096, Ed25519) and rejects certificate-only keystores at startup |
 | [`no-flight-recorder.md`](no-flight-recorder.md) | platform | `jfr` and `--jfrProfile` fail as on a JVM without the Flight Recorder |
 | [`own-commands.md`](own-commands.md) | identity | Game masters and owners get Calcite's own commands in their commands packet, after vanilla's |
