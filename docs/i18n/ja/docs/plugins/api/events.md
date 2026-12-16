@@ -725,3 +725,20 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `command` | `str` | いいえ | プレイヤーが入力した内容。先頭のスラッシュは含みません。 |
 | `suggestions` | `list:str` | はい | 補完候補。どの候補もコマンドの同じ範囲を置き換えます。 |
+
+## virtual_interact
+
+プレイヤーが表示中の偽のエンティティを攻撃または使用しました。イベントは所有するプラグインだけに届き、クライアントの予算を消費します。バニラのエンティティ操作は行われません。`hand`、`hit`、`secondary` はクライアントが送信した値です。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 52 | 1.0 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `object` | [`handle:virtual_object`](README.md#handles) | いいえ | 有効な偽のエンティティの仮想オブジェクト。ネットワーク ID ではありません。 |
+| `action` | [`enum:VirtualInteractAction`](types.md#virtualinteractaction) | いいえ | 攻撃または操作。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使用した手。攻撃の場合は省略されます。 省略できます。 |
+| `hit` | `vec3` | いいえ | エンティティからの相対位置で表した命中点。攻撃の場合は省略されます。 省略できます。 |
+| `secondary` | `bool` | いいえ | プレイヤーがスニークキーを押していたかどうか。攻撃の場合は省略されます。 省略できます。 |

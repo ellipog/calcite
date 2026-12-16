@@ -19,6 +19,7 @@ import {
 	editsOf,
 	emptyDraft,
 	isDirty,
+	linesOf,
 	listOf,
 	NAME_MAX,
 	revertEdits,
@@ -126,8 +127,8 @@ function useLeaveGuard(dirty: boolean, ask: (to: string) => void) {
 	}, [dirty, ask]);
 }
 
-type DraftEdit = { draft: Draft; tags: string; authors: string };
-const editOf = (draft: Draft): DraftEdit => ({ draft, tags: draft.tags.join(', '), authors: draft.authors.join(', ') });
+type DraftEdit = { draft: Draft; tags: string; authors: string; commands: string };
+const editOf = (draft: Draft): DraftEdit => ({ draft, tags: draft.tags.join(', '), authors: draft.authors.join(', '), commands: draft.commands.join('\n') });
 
 export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixedId?: boolean }) {
 	const { d, href, locale } = useStore();
@@ -136,7 +137,7 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 	const router = useRouter();
 	const { projects, saveDraft, run } = useStudio();
 	const [edits, setEdits] = useState<Edits<DraftEdit>>(() => editsOf(editOf(initial ?? emptyDraft())));
-	const { draft, tags, authors } = currentOf(edits);
+	const { draft, tags, authors, commands } = currentOf(edits);
 	const dirty = isDirty(edits);
 	const [leaving, setLeaving] = useState<string | null>(null);
 	useLeaveGuard(dirty, setLeaving);
@@ -145,11 +146,12 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 	const set = <K extends keyof Draft>(key: K, value: Draft[K]) => change(key, (x) => ({ ...x, draft: { ...x.draft, [key]: value } }));
 	const setTags = (tags: string) => change('tags', (x) => ({ ...x, tags }));
 	const setAuthors = (authors: string) => change('authors', (x) => ({ ...x, authors }));
+	const setCommands = (commands: string) => change('commands', (x) => ({ ...x, commands }));
 	const invalid = (field: DraftField) => (wrong.has(field) ? true : undefined);
 
 	async function submit(e: FormEvent) {
 		e.preventDefault();
-		const next = { ...draft, tags: listOf(tags).map((t) => t.toLowerCase()), authors: listOf(authors) };
+		const next = { ...draft, tags: listOf(tags).map((t) => t.toLowerCase()), authors: listOf(authors), commands: linesOf(commands) };
 		const taken = fixedId ? [] : projects.map((p) => p.id);
 		const problems = draftProblems(next, CATEGORIES.map((c) => c.id), taken);
 		setWrong(new Set(problems.map((p) => p.field)));
@@ -248,6 +250,11 @@ export function DraftForm({ initial, fixedId = false }: { initial?: Draft; fixed
 						</div>
 					</>
 				)}
+				<label>
+					{f.commands} <Requirement required={false} />
+					<textarea name="commands" rows={3} value={commands} aria-invalid={invalid('commands')} placeholder={'/home set <name>\n/home <name>'} onChange={(e) => setCommands(e.target.value)} />
+				</label>
+				{text('trailer', false, { type: 'url', placeholder: 'https://' })}
 				<label>
 					{s.description} <Requirement required={false} />
 					<textarea name="description" className="long" value={draft.description} onChange={(e) => set('description', e.target.value)} />
