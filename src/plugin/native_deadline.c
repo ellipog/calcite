@@ -23,8 +23,9 @@ typedef struct Deadline {
     struct Deadline *outer;
     Watch *watch;
     uint32_t interrupted;
-    uint64_t began_wall, began_cpu, limit, backstop, nested;
+    uint64_t began_wall, began_cpu, limit, backstop, nested, nested_faulted;
     const uint64_t *clock;
+    const uint64_t *service_clock;
 #if defined(_WIN32)
     HANDLE thread;
     double ns_per_cycle;
@@ -46,6 +47,124 @@ struct Watch {
 };
 
 static _Thread_local Deadline *active;
+
+typedef struct ReportNode {
+    struct ReportNode *next;
+    uint64_t work;
+} ReportNode;
+
+typedef struct ReportInbox {
+#ifdef _WIN32
+    SRWLOCK lock;
+    CONDITION_VARIABLE ready;
+#else
+    pthread_mutex_t lock;
+    pthread_cond_t ready;
+#endif
+    ReportNode *first, *last;
+    unsigned refs;
+    int closed;
+} ReportInbox;
+
+uint64_t calcite_report_inbox_new(void) {
+    ReportInbox *q = calloc(1, sizeof *q);
+    if (!q) abort();
+    q->refs = 2;
+#ifdef _WIN32
+    InitializeSRWLock(&q->lock);
+    InitializeConditionVariable(&q->ready);
+#else
+    if (pthread_mutex_init(&q->lock, NULL) || pthread_cond_init(&q->ready, NULL)) abort();
+#endif
+    return (uint64_t)(uintptr_t)q;
+}
+
+static void report_lock(ReportInbox *q) {
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&q->lock);
+#else
+    pthread_mutex_lock(&q->lock);
+#endif
+}
+
+static void report_unlock(ReportInbox *q) {
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&q->lock);
+#else
+    pthread_mutex_unlock(&q->lock);
+#endif
+}
+
+static void report_wake(ReportInbox *q) {
+#ifdef _WIN32
+    WakeConditionVariable(&q->ready);
+#else
+    pthread_cond_signal(&q->ready);
+#endif
+}
+
+int calcite_report_inbox_send(uint64_t inbox, uint64_t work) {
+    ReportInbox *q = (ReportInbox *)(uintptr_t)inbox;
+    report_lock(q);
+    if (q->closed) {
+        report_unlock(q);
+        return 0;
+    }
+    ReportNode *node = malloc(sizeof *node);
+    if (!node) abort();
+    *node = (ReportNode){ .work = work };
+    if (q->last) q->last->next = node;
+    else q->first = node;
+    q->last = node;
+    report_wake(q);
+    report_unlock(q);
+    return 1;
+}
+
+uint64_t calcite_report_inbox_take(uint64_t inbox) {
+    ReportInbox *q = (ReportInbox *)(uintptr_t)inbox;
+    report_lock(q);
+#ifdef _WIN32
+    while (!q->first && !q->closed) SleepConditionVariableSRW(&q->ready, &q->lock, INFINITE, 0);
+#else
+    while (!q->first && !q->closed) pthread_cond_wait(&q->ready, &q->lock);
+#endif
+    ReportNode *node = q->first;
+    if (!node) {
+        report_unlock(q);
+        return 0;
+    }
+    q->first = node->next;
+    if (!q->first) q->last = NULL;
+    report_unlock(q);
+    uint64_t work = node->work;
+    free(node);
+    return work;
+}
+
+void calcite_report_inbox_close(uint64_t inbox) {
+    ReportInbox *q = (ReportInbox *)(uintptr_t)inbox;
+    report_lock(q);
+    q->closed = 1;
+    report_wake(q);
+    report_unlock(q);
+}
+
+void calcite_report_inbox_release(uint64_t inbox) {
+    ReportInbox *q = (ReportInbox *)(uintptr_t)inbox;
+    if (__atomic_sub_fetch(&q->refs, 1, __ATOMIC_ACQ_REL)) return;
+    if (q->first) abort();
+#ifndef _WIN32
+    pthread_cond_destroy(&q->ready);
+    pthread_mutex_destroy(&q->lock);
+#endif
+    free(q);
+}
+
+uint64_t calcite_next_report(void) {
+    static uint64_t next;
+    return __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED);
+}
 
 static void lock(Watch *w) {
 #ifdef _WIN32
@@ -113,8 +232,17 @@ uint64_t calcite_deadline_clock_load(uint64_t at) {
     return __atomic_load_n((const uint64_t *)(uintptr_t)at, __ATOMIC_RELAXED);
 }
 
+static uint64_t faulted_ns(const uint64_t *clock) {
+    if (!clock) return 0;
+    uint64_t reports = __atomic_load_n(clock, __ATOMIC_RELAXED);
+    uint64_t stalls = __atomic_load_n(clock + 3, __ATOMIC_RELAXED);
+    return reports > stalls ? reports - stalls : 0;
+}
+
 static int expired(const Deadline *d, uint64_t wall) {
-    if (wall >= d->backstop) return 1;
+    uint64_t faulted = faulted_ns(d->service_clock);
+    uint64_t wall_credit = faulted > d->nested_faulted ? faulted - d->nested_faulted : 0;
+    if (wall >= d->backstop && wall - d->backstop >= wall_credit) return 1;
     uint64_t elapsed = wall - d->began_wall;
     if (elapsed < d->limit || d->cpu_clock < 0) return 0;
     uint64_t clock = d->clock ? __atomic_load_n(d->clock, __ATOMIC_RELAXED) : 0;
@@ -129,7 +257,9 @@ void calcite_deadline_clock_store(uint64_t at, uint64_t ns) {
     uint64_t *clock = (uint64_t *)(uintptr_t)at;
     __atomic_store_n(clock, ns, __ATOMIC_RELAXED);
     for (Deadline *d = active; d; d = d->outer) {
-        if (d->clock != clock) continue;
+        if (d->clock != clock &&
+            (!d->service_clock || (d->service_clock != clock && d->service_clock + 3 != clock)))
+            continue;
         lock(d->watch);
         // Credit just published by a routed call can invalidate an earlier interrupt.
         if (__atomic_load_n(&d->interrupted, __ATOMIC_RELAXED) && !expired(d, cx_clock_ns()))
@@ -170,7 +300,8 @@ void calcite_deadline_watch_free(uint64_t watch) {
 }
 
 uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t limit,
-                              uint64_t backstop, uint64_t clock, uint64_t nested, int wall) {
+                              uint64_t backstop, uint64_t clock, uint64_t nested,
+                              uint64_t service_clock, int wall) {
     Watch *w = (Watch *)(uintptr_t)watch;
     Deadline *d = calloc(1, sizeof(*d));
     if (!d) abort();
@@ -182,6 +313,8 @@ uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t limit,
     d->backstop = backstop;
     d->clock = (const uint64_t *)(uintptr_t)clock;
     d->nested = nested;
+    d->service_clock = (const uint64_t *)(uintptr_t)service_clock;
+    d->nested_faulted = faulted_ns(d->service_clock);
     if (!wall) {
         begin_cpu(d);
         if (!d->cpu_clock) d->cpu_clock = -1;

@@ -32,7 +32,9 @@ import plugin.capabilities.{Budgets}
 import plugin.host.{Effects, LogLine, NativeDeadline, arm_native_deadline, collect_effects, disarm_native_deadline}
 import server.contain.{panic_exception}
 import server.crash.{CrashReport, ReportKind, file_time, push_plugin_context}
-import std.fs.{FsError, absolute, append_text, create_new, make_dir_all}
+import std.bytes.{hex}
+import std.crypto.{random_bytes}
+import std.fs.{File, FsError, absolute, create_new, make_dir_all}
 import std.panic.{Panic, isolate, pop_context}
 import std.plugin.{Heap, Slots, Stop}
 import std.pool.{workers}
@@ -146,7 +148,7 @@ pub struct Fault {
     pub message: String
     /// How long the call took, in microseconds.
     pub micros: u64
-    /// The report written for it, where one was.
+    /// The report path, where one was queued or written.
     pub report: String?
     /// The faults within the window, this one included.
     pub count: usize
@@ -486,7 +488,7 @@ pub struct Guard {
     stages_ran: Box<StageTally>
     /// Where its fault reports go.
     pub reports: String = REPORTS_DIR
-    pub traces: Shared<Sender<ReportTrace?>>? = none
+    pub reports_out: Shared<ReportQueue>? = none
     pub deadline_watch: Shared<DeadlineWatch>? = none
     heap: Heap? = none
     slots: Slots? = none
@@ -1269,7 +1271,7 @@ impl Guard {
     /// that's less than its own budget (CAL-1760, CAL-1800): what its caller has left, less what
     /// the caller keeps to go on with. With `own_cap`, the cap is a layer's own budget, short of
     /// the whole milliseconds it gives only as it's rounded, and running out is its own fault.
-    pub fn run<F: Fn() -> i32>(mut self, handler: String, budget: Budget, status_faults: bool, f: F, state: u64 = 0, loading: bool = false, clock: u64 = 0, cap: i64 = -1, own_cap: bool = false) -> Outcome {
+    pub fn run<F: Fn() -> i32>(mut self, handler: String, budget: Budget, status_faults: bool, f: F, state: u64 = 0, loading: bool = false, service_clock: u64 = 0, cap: i64 = -1, own_cap: bool = false) -> Outcome {
         let ms = self.call_ms(budget)
         if ms <= 0 {
             return Outcome { status: none, fault: none, micros: 0 }
@@ -1280,6 +1282,7 @@ impl Guard {
         let capped = limited and not own_cap
         push_plugin_context(self.id, handler)
         let start = self.begin_call(budget)
+        let clock = if budget == Budget.Service { routed_clock(service_clock) } else { service_clock }
         let nested = clock_ns(clock)
         var interrupt: u64 = 0
         let watch = if let w = self.deadline_watch { w.value.addr } else { 0u64 }
@@ -1287,7 +1290,7 @@ impl Guard {
             let limit = self.left_ns(budget)
             let backstop = start.wall + self.backstop_left_ns(budget)
             let wall = if self.call_clock.walled() { 1 } else { 0 }
-            interrupt = unsafe { calcite_deadline_arm(watch, start.wall, limit, backstop, clock, nested, wall) }
+            interrupt = unsafe { calcite_deadline_arm(watch, start.wall, limit, backstop, clock, nested, service_clock, wall) }
             arm_native_deadline(state, NativeDeadline { interrupt: interrupt })
         } else if state != 0 {
             if let recorded = self.forced {
@@ -1496,7 +1499,7 @@ impl Guard {
         self.heap = none
     }
 
-    // Counts a fault in `handler`, writes its report, and disables the plugin past its limit.
+    // Counts a fault in `handler`, disables the plugin past its limit, and queues its report.
     fn fault(mut self, handler: String, kind: FaultKind, message: own String, micros: u64, p: Panic?) -> Fault {
         self.faults += 1
         if kind == FaultKind.OverBudget or kind == FaultKind.OutOfFuel {
@@ -1525,7 +1528,12 @@ impl Guard {
         }
         var report: String? = none
         if kind != FaultKind.Failed {
-            report = write_report(self.reports.copy(), self.id.copy(), handler.copy(), kind, message.copy(), micros, count, trip, p, self.traces)
+            let data = FaultReport { id: self.id.copy(), handler: handler.copy(), kind: kind, message: message.copy(), micros: micros, count: count, disabled: trip, panic: p.copy(), now: unsafe { Timestamp.now() } }
+            if let queue = self.reports_out {
+                report = queue.value.enqueue(data)
+            } else {
+                report = write_report_in(self.reports, data)
+            }
         }
         let fault = Fault { plugin: self.id.copy(), handler: handler.copy(), kind: kind, message: message, micros: micros, report: report, count: count, disabled: disabled, deferred: deferred }
         if deferred { self.deferred_notice = some(fault.copy()) }
@@ -1548,9 +1556,16 @@ pub fn set_table(entry: u64, table_addr: u64) -> u32 {
     }
 }
 
-pub struct ReportTrace {
-    path: String
-    panic: Panic
+struct FaultReport {
+    id: String
+    handler: String
+    kind: FaultKind
+    message: String
+    micros: u64
+    count: usize
+    disabled: bool
+    panic: Panic?
+    now: Timestamp
 }
 
 extern "C" fn calcite_deadline_clock_load(at: u64) -> u64
@@ -1558,8 +1573,14 @@ extern "C" fn calcite_deadline_clock_store(at: u64, ns: u64)
 extern "C" fn calcite_deadline_watch_new() -> u64
 extern "C" fn calcite_deadline_watch_poll(watch: u64)
 extern "C" fn calcite_deadline_watch_free(watch: u64)
-extern "C" fn calcite_deadline_arm(watch: u64, began: u64, limit: u64, backstop: u64, clock: u64, nested: u64, wall: i32) -> u64
+extern "C" fn calcite_deadline_arm(watch: u64, began: u64, limit: u64, backstop: u64, clock: u64, nested: u64, service_clock: u64, wall: i32) -> u64
 extern "C" fn calcite_deadline_disarm(watch: u64, deadline: u64)
+extern "C" fn calcite_next_report() -> u64
+extern "C" fn calcite_report_inbox_new() -> u64
+extern "C" fn calcite_report_inbox_send(inbox: u64, work: u64) -> i32
+extern "C" fn calcite_report_inbox_take(inbox: u64) -> u64
+extern "C" fn calcite_report_inbox_close(inbox: u64)
+extern "C" fn calcite_report_inbox_release(inbox: u64)
 
 struct DeadlineTicker {
     watch: u64
@@ -1568,7 +1589,7 @@ struct DeadlineTicker {
 
 impl Task for DeadlineTicker {
     fn run(own self) {
-        thread_name("Plugin deadlines")
+        thread_name("Plugin deadline")
         var done = self.done
         while unsafe { done.wait_for(1000000) } == none {
             unsafe { calcite_deadline_watch_poll(self.watch) }
@@ -1599,53 +1620,109 @@ impl DeadlineWatch {
     }
 }
 
-struct TraceWriter {
-    pending: Receiver<ReportTrace?>
+enum ReportWork {
+    Write(String, FaultReport)
+    Flush(Sender<bool>)
 }
 
-impl Task for TraceWriter {
+struct ReportWriter {
+    dir: String
+    inbox: u64
+}
+
+impl Task for ReportWriter {
     fn run(own self) {
-        thread_name("Plugin fault traces")
-        var pending = self.pending
-        while let next = pending.wait() {
-            let report = next else break
-            let text = report.panic.trace.copy()
-            if not text.is_empty() {
-                if let err(_) = append_text(report.path, "\n\nStacktrace:\n{text}") { continue }
+        thread_name("Plugin reports")
+        loop {
+            let cell: [u64; 1] = [unsafe { calcite_report_inbox_take(self.inbox) }]
+            if cell[0] == 0 { break }
+            let job = unsafe { cell.as_ptr().cast<*ReportWork>().read().to_box() }
+            match job.value {
+                ReportWork.Write(path, data) => {
+                    if let ok = make_dir_all(self.dir) {
+                        if let ok(file) = create_new(path, 0o600) { _ = write_report_file(file, data) }
+                    }
+                },
+                ReportWork.Flush(done) => {
+                    var reply = done.share()
+                    reply.send(true)
+                },
             }
         }
+        unsafe { calcite_report_inbox_release(self.inbox) }
     }
 }
 
-pub fn start_report_traces() -> (Shared<Sender<ReportTrace?>>, Thread) {
-    let pending = Receiver<ReportTrace?>()
-    let send = Shared(pending.sender())
-    let thread = unsafe { Thread.spawn(TraceWriter { pending: pending }) }
-    return (send, thread)
+@handle
+pub struct ReportQueue {
+    dir: String
+    nonce: String
+    inbox: u64
 }
 
-/// Writes the report on a fault in plugin `id`'s `handler` to `<dir>/plugin-<time>-<id>.txt`,
-/// `-2` and on after it for more in a second, in vanilla's crash report's layout: where it was
-/// written, or none where it couldn't be.
-pub fn write_report(dir: String, id: String, handler: String, kind: FaultKind, message: String, micros: u64, count: usize, disabled: bool, p: Panic?, traces: Shared<Sender<ReportTrace?>>?) -> String? {
-    let exception = match p {
-        some(caught) => if traces == none { panic_exception(caught) } else { "calx.Panic: {caught.message}" },
-        none => "calx.PluginBudget: {message}",
+impl ReportQueue {
+    pub fn start(dir: String) -> (Shared<ReportQueue>, Thread) {
+        let full = match absolute(dir) {
+            ok(path) => path,
+            err(_) => dir.copy(),
+        }
+        let inbox = unsafe { calcite_report_inbox_new() }
+        let queue = Shared(ReportQueue { dir: full.copy(), nonce: hex(random_bytes(12)), inbox: inbox })
+        let thread = unsafe { Thread.spawn(ReportWriter { dir: full, inbox: inbox }) }
+        return (queue, thread)
     }
-    var c = CrashReport.new("Plugin {id} {kind.name()}", exception, u32.wrap(unsafe { workers() }))
+
+    fn enqueue(self, data: own FaultReport) -> String? {
+        let serial = unsafe { calcite_next_report() }
+        let path = "{self.dir}/plugin-{data.now.unix_ms}-{self.nonce}-{serial}-{data.id}.txt"
+        return if self.send(ReportWork.Write(path.copy(), data)) { some(path) } else { none }
+    }
+
+    pub fn flush(self) {
+        var done = Receiver<bool>()
+        if self.send(ReportWork.Flush(done.sender())) { _ = done.wait() }
+    }
+
+    pub fn stop(self) {
+        unsafe { calcite_report_inbox_close(self.inbox) }
+    }
+
+    // Native host ABI callbacks allocate in program memory, but Calx queues still
+    // reject sends there while a plugin is active (including nested service faults).
+    fn send(self, work: own ReportWork) -> bool {
+        unsafe {
+            let ptr = Box(work).into_ptr()
+            if calcite_report_inbox_send(self.inbox, u64(ptr.addr())) != 0 { return true }
+            _ = ptr.to_box()
+            return false
+        }
+    }
+
+    fn drop(mut self) {
+        self.stop()
+        unsafe { calcite_report_inbox_release(self.inbox) }
+    }
+}
+
+fn write_report_file(file: own File, data: FaultReport) -> bool {
+    let exception = match data.panic {
+        some(caught) => panic_exception(caught),
+        none => "calx.PluginBudget: {data.message}",
+    }
+    var c = CrashReport.new("Plugin {data.id} {data.kind.name()}", exception, u32.wrap(unsafe { workers() }))
     var about: List<(String, String)> = [
-        (String("Plugin"), id.copy()),
-        (String("Handler"), handler.copy()),
-        (String("Fault"), String(kind.name())),
-        (String("Message"), message.copy()),
-        (String("Took"), "{micros} µs"),
+        (String("Plugin"), data.id.copy()),
+        (String("Handler"), data.handler.copy()),
+        (String("Fault"), String(data.kind.name())),
+        (String("Message"), data.message.copy()),
+        (String("Took"), "{data.micros} µs"),
     ]
     // A live worker writes crash details before the owner settles the batch.
-    if count != 0 {
-        about.push((String("Faults in window"), "{count}"))
-        about.push((String("Disabled"), "{disabled}"))
+    if data.count != 0 {
+        about.push((String("Faults in window"), "{data.count}"))
+        about.push((String("Disabled"), "{data.disabled}"))
     }
-    if let caught = p {
+    if let caught = data.panic {
         about.push((String("Thread"), caught.thread.copy()))
         about.push((String("Location"), caught.location.copy()))
         for f in caught.context {
@@ -1653,9 +1730,29 @@ pub fn write_report(dir: String, id: String, handler: String, kind: FaultKind, m
         }
     }
     c.add_category(String("Plugin fault"), about)
-    let now = unsafe { Timestamp.now() }
+    let now = data.now
     let time = now.date_time(unsafe { now.local_offset() })
-    let base = "plugin-{file_time(time)}-{id}"
+    let text = c.friendly(ReportKind.Crash, time, u64.wrap(now.unix_ms) * 1000000)
+    let wrote = match file.write_parts([(0u64, text.to_bytes())], false) {
+        ok => true,
+        err(_) => false,
+    }
+    return match file.close() {
+        ok => wrote,
+        err(_) => false,
+    }
+}
+
+/// Writes a report for a standalone guard without a host report queue.
+pub fn write_report(dir: String, id: String, handler: String, kind: FaultKind, message: String, micros: u64, count: usize, disabled: bool, p: Panic?) -> String? {
+    let data = FaultReport { id: id.copy(), handler: handler.copy(), kind: kind, message: message.copy(), micros: micros, count: count, disabled: disabled, panic: p.copy(), now: unsafe { Timestamp.now() } }
+    return write_report_in(dir, data)
+}
+
+fn write_report_in(dir: String, data: FaultReport) -> String? {
+    let now = data.now
+    let time = now.date_time(unsafe { now.local_offset() })
+    let base = "plugin-{file_time(time)}-{data.id}"
     var name = "{base}.txt"
     var n = 2
     if let err(_) = make_dir_all(dir) { return none }
@@ -1670,22 +1767,10 @@ pub fn write_report(dir: String, id: String, handler: String, kind: FaultKind, m
             },
             err(_) => return none,
         }
-        let text = c.friendly(ReportKind.Crash, time, u64.wrap(now.unix_ms) * 1000000)
-        if let err(_) = file.write_parts([(0u64, text.to_bytes())], false) {
-            if let err(_) = file.close() {}
-            return none
-        }
-        if let err(_) = file.close() { return none }
-        let full = match absolute(path) {
+        if not write_report_file(file, data) { return none }
+        return some(match absolute(path) {
             ok(resolved) => resolved,
             err(_) => path,
-        }
-        if let caught = p {
-            if let sender = traces {
-                var queue = sender.value.share()
-                queue.send(some(ReportTrace { path: full.copy(), panic: caught.copy() }))
-            }
-        }
-        return some(full)
+        })
     }
 }

@@ -56,7 +56,7 @@ import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, Plug
 import world.mob.{species_named}
 import world.paths.{PathTable}
 import world.states.{StateCodec}
-import plugin.isolation.{Budget, CLOCK_FUEL, CLOCK_OVER, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportTrace, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, own_ns, routed_clock, set_clock, set_table, stalled_clock, start_report_traces}
+import plugin.isolation.{Budget, CLOCK_FUEL, CLOCK_OVER, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, Guard, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, own_ns, routed_clock, set_clock, set_table, stalled_clock}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.registries.{PluginRegistries, entry_handle}
@@ -798,7 +798,7 @@ impl Plugin {
             account: self.guard.share_stages(), claim: claim, id: self.manifest.id.copy(), runner: runner, terrain_inputs: settings.terrain_inputs,
             features: features, granted: self.granted, budgets: self.guard.budgets,
             limit: settings.fault_limit, seconds: settings.fault_window_seconds, reports: self.guard.reports.copy(),
-            traces: self.guard.traces.copy(),
+            reports_out: self.guard.reports_out.copy(),
             deadline_watch: self.guard.deadline_watch.copy(),
             vanilla: b.vanilla, items: b.items, states: b.states, custom: b.custom, worlds: b.worlds, plugin: b.plugin, info: info, seed: seed, targets: targets,
         })
@@ -853,7 +853,7 @@ pub struct TerrainSlot {
     limit: i32
     seconds: i32
     reports: String
-    traces: Shared<Sender<ReportTrace?>>?
+    reports_out: Shared<ReportQueue>?
     deadline_watch: Shared<DeadlineWatch>?
     vanilla: Shared<Registries>?
     items: Shared<ItemCodecs>? = none
@@ -921,7 +921,7 @@ impl TerrainSlot {
     fn worker(self, given: own Guard) -> TerrainWorker {
         var guard = given
         guard.reports = self.reports.copy()
-        guard.traces = self.traces.copy()
+        guard.reports_out = self.reports_out.copy()
         guard.deadline_watch = self.deadline_watch.copy()
         match self.runner {
             StageRunner.Native(scope, _) => guard.use_worker(scope.copy()),
@@ -2100,8 +2100,8 @@ pub struct PluginHost {
     tick_ns: u64 = 0
     // Live reloads (CAL-1734).
     reloads: Reloads = Reloads()
-    traces: Shared<Sender<ReportTrace?>>? = none
-    trace_writer: Thread? = none
+    reports_out: Shared<ReportQueue>? = none
+    report_writer: Thread? = none
     deadline_watch: Shared<DeadlineWatch>? = none
 }
 
@@ -2486,12 +2486,12 @@ impl PluginHost {
             return false
         }
         guard.reports = self.settings.reports.copy()
-        if self.traces == none {
-            let (sender, writer) = start_report_traces()
-            self.traces = some(sender)
-            self.trace_writer = some(writer)
+        if self.reports_out == none {
+            let (queue, writer) = ReportQueue.start(self.settings.reports)
+            self.reports_out = some(queue)
+            self.report_writer = some(writer)
         }
-        guard.traces = self.traces.copy()
+        guard.reports_out = self.reports_out.copy()
         if native != none and not self.settings.replays { guard.deadline_watch = some(self.start_deadline_watch()) }
         guard.call_clock = self.call_clock
         var backend = Backend.None
@@ -3916,11 +3916,8 @@ impl PluginHost {
         self.mob_resolved = 0
         self.combat_policy = Selection()
         self.combat_conflicts.clear()
-        if let sender = self.traces.take() {
-            var queue = sender.value.share()
-            queue.send(none)
-        }
-        if let writer = self.trace_writer.take() { writer.join() }
+        if let queue = self.reports_out.take() { queue.value.stop() }
+        if let writer = self.report_writer.take() { writer.join() }
         self.stop_deadline_watch()
         self.combat_resolved = 0
         self.rules_policy = Selection()
@@ -4721,6 +4718,11 @@ impl PluginHost {
         if let s = mut self.services { s.value.journal(mut saves) }
     }
 
+    /// Waits until previously queued crash reports have been written.
+    pub fn flush_reports(self) {
+        if let queue = self.reports_out { queue.value.flush() }
+    }
+
     /// Whether there are notices to take.
     pub fn has_notices(self) -> bool {
         return not self.notices.is_empty()
@@ -5030,7 +5032,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
                 },
                 Entry.Call => {
                     let at = lib.call_entry()
-                    p.guard.run(handler, budget, status_faults, || run_call(at, token, kind, subject, n), state, clock: clock, cap: if bindings.lent { bindings.service_fuel } else { -1 }, own_cap: bindings.lent and bindings.service_own)
+                    p.guard.run(handler, budget, status_faults, || run_call(at, token, kind, subject, n), state, service_clock: bindings.service_clock, cap: if bindings.lent { bindings.service_fuel } else { -1 }, own_cap: bindings.lent and bindings.service_own)
                 },
             }
             lib.end(load and out.fault == none and out.code() >= 0)
@@ -5624,7 +5626,7 @@ impl PluginHost {
             return self.not_reloaded(id, from, Problem.HeapUnavailable)
         }
         guard.reports = self.settings.reports.copy()
-        guard.traces = self.traces.copy()
+        guard.reports_out = self.reports_out.copy()
         if native and not self.settings.replays { guard.deadline_watch = some(self.start_deadline_watch()) }
         guard.call_clock = self.call_clock
 
