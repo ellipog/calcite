@@ -1,0 +1,74 @@
+---
+title: Datos persistentes y de sesión
+description: Funciones de calcite_v1 del grupo de datos.
+---
+
+# Datos persistentes y de sesión
+
+Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
+
+Registros NBT del anfitrión por jugador, entidad, chunk, mundo o instancia global; se guardan junto al mundo y en el diario de rescate (D36).
+
+## data_read
+
+Lee un registro almacenado. El anfitrión conserva sus bytes, que siguen a su propietario entre regiones y sobreviven a las recargas.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 85 | 1.0 | region, global | `persistence` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_read(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `owner` | [`enum:DataOwner`](types.md#dataowner) | El tipo de objeto al que pertenece. |
+| `key` | `u64` | El identificador del propietario, o 0 para la instancia global. |
+| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | Datos persistentes o de sesión. |
+| `name` | `str` | El nombre del registro, por ejemplo el tipo que lo contiene. |
+
+Resultado: `bytes`. El registro como compuesto NBT, vacío si aún no existe.
+
+## data_write
+
+Escribe un registro. Se guarda con el autoguardado del mundo y se registra en el diario de rescate.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 86 | 1.0 | region, global | `persistence` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_write(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `owner` | [`enum:DataOwner`](types.md#dataowner) | El tipo de objeto al que pertenece. |
+| `key` | `u64` | El identificador del propietario, o 0 para la instancia global. |
+| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | Datos persistentes o de sesión. |
+| `name` | `str` | El nombre del registro. |
+| `nbt` | `bytes` | El registro como compuesto NBT. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## data_remove
+
+Elimina un registro almacenado.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 87 | 1.0 | region, global | `persistence` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_remove(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t lifetime, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `owner` | [`enum:DataOwner`](types.md#dataowner) | El tipo de objeto al que pertenece. |
+| `key` | `u64` | El identificador del propietario, o 0 para la instancia global. |
+| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | Datos persistentes o de sesión. |
+| `name` | `str` | El nombre del registro. |
+
+Devuelve 0 si la operación se completa correctamente.

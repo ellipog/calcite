@@ -1,0 +1,52 @@
+---
+title: Mensagens
+description: Funções de calcite_v1 do grupo de mensagens.
+---
+
+# Mensagens
+
+Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
+
+Mensagens entre instâncias do mesmo plugin e para outros plugins, entregues na barreira em ordem fixa (D16, D50).
+
+## message_send
+
+Envia uma mensagem a uma instância do mesmo plugin. A entrega ocorre na barreira.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 92 | 1.0 | region, global | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_message_send(uint64_t ctx, uint32_t target, uint64_t key, uint32_t channel, const uint8_t* payload_ptr, size_t payload_len, uint32_t flags);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `target` | [`enum:MessageTarget`](types.md#messagetarget) | O destino da mensagem. |
+| `key` | `u64` | O identificador do destino, ou 0 para a instância global. |
+| `channel` | `u32` | O canal que o `on_call` do destinatário recebe. |
+| `payload` | `bytes` | A carga útil codificada pelo plugin. |
+| `flags` | `u32` | Bits: 1 guarda a mensagem para um jogador offline até ele entrar; 2 carrega o chunk de destino se ele não estiver carregado. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## message_send_plugin
+
+Envia uma mensagem à instância global de outro plugin. A entrega ocorre na barreira.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 93 | 1.0 | region, global | `messaging` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_message_send_plugin(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint32_t channel, const uint8_t* payload_ptr, size_t payload_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `plugin` | `str` | O ID do plugin destinatário. |
+| `channel` | `u32` | O canal. |
+| `payload` | `bytes` | A carga útil. |
+
+Retorna 0 se a operação for bem-sucedida.
