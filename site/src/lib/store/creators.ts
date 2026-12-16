@@ -2,7 +2,7 @@
 // sends, the publisher's projects from the catalogue, and the pixel avatar drawn from the account.
 // The profile is publisher text: the pages render it as text and link https only.
 
-import { fill, type StoreDict } from '@/lib/i18n/store-en';
+import type { StoreDict } from '@/lib/i18n/store-en';
 import type { Project } from './catalogue';
 import { STORE_BASE } from './config';
 import type { Account } from './listing';
@@ -67,8 +67,8 @@ export function publisherOf(v: unknown): Publisher | null {
 	};
 }
 
-/** What the pages call a publisher: their profile's name, else their login, else their account. */
-export const displayName = (d: StoreDict, a: Account, p: Publisher | null | undefined) => p?.profile.name || p?.login || fill(d.creators.account, { id: a.account_id });
+/** What the pages call a publisher: their profile's name, else their login, else a generic name. */
+export const displayName = (d: StoreDict, p: Publisher | null | undefined) => p?.profile.name || p?.login || d.creators.unnamed;
 
 /** Each publisher in the catalogue, most downloaded first. */
 export function creatorsOf(projects: Project[]): Creator[] {

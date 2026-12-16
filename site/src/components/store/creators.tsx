@@ -53,7 +53,7 @@ export function CreatorList({ creators }: { creators: (Creator & { publisher: Pu
 						<Link href={href(creatorPath(c.account))}>
 							<Avatar account={c.account} />
 							<div>
-								<h2>{displayName(d, c.account, c.publisher)}</h2>
+								<h2>{displayName(d, c.publisher)}</h2>
 								<small>
 									{c.projects.length === 1 ? d.creators.project : fill(d.creators.projects, { n: c.projects.length })} &middot; {fill(d.page.downloads, { n: count(intl, c.downloads) })}
 								</small>
@@ -74,7 +74,7 @@ export function CreatorPage({ publisher, projects }: { publisher: Publisher; pro
 	const [saved, toggleSaved] = useSaved();
 	const [kind, setKind] = useState<Kind>('all');
 	const { account, login, profile } = publisher;
-	const name = displayName(d, account, publisher);
+	const name = displayName(d, publisher);
 	const of: Record<Kind, Project[]> = { all: projects, plugins: projects.filter((p) => p.tab === 'plugins'), ports: projects.filter((p) => p.tab === 'ports') };
 	const downloads = projects.reduce((n, p) => n + p.downloads, 0);
 	const kinds: Kind[] = of.plugins.length && of.ports.length ? ['all', 'plugins', 'ports'] : [];
