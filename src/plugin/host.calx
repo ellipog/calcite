@@ -16,7 +16,7 @@ import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, event_field}
 import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
-import plugin.abi_v1.{CAP_MODDED_CLIENTS, HANDLE_INVENTORY, STATUS_INTERNAL, STATUS_SERVICE_FAILED}
+import plugin.abi_v1.{CAP_MODDED_CLIENTS, HANDLE_INVENTORY, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, GOAL_SELECTOR_GOALS, GOAL_SELECTOR_TARGETS, HANDLE_ENTITY, PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_MOB_AI, Vec3}
 import plugin.block_rules.{RULE_NAMED, vanilla_rule_answer}
@@ -46,6 +46,7 @@ import resources.identifier.{Identifier}
 import server.counters.{IdBlock, Seeds}
 import server.regions.{Owners}
 import server.users.{Profiles}
+import server.world_opens.{OpenRequest, WorldOpens}
 import std.bytes.{i32_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
 import std.random.{Random}
@@ -189,7 +190,13 @@ impl PathEditReg {
     }
 }
 
+pub struct StorageClaim {
+    pub handle: AbiHandle
+    pub format: u32
+}
+
 pub struct Registration {
+    pub storage: Map<String, StorageClaim> = Map<String, StorageClaim>()
     pub worldgen: Map<String, Claim> = Map<String, Claim>()
     pub worldgen_stages: List<StageClaim> = []
     /// The mob types whose AI it replaces, by entity type ID (CAL-1568).
@@ -564,6 +571,7 @@ pub struct SpawnOrder {
 }
 
 pub struct Effects {
+    pub world_opens: List<OpenRequest> = []
     pub sections: SectionEdits = SectionEdits()
     pub players: List<PlayerChange> = []
     /// The player changes the services this call called made, each owned by the plugin whose
@@ -884,6 +892,7 @@ pub fn ordered_players(e: Effects, slot: usize) -> List<(usize, PlayerChange)> {
 }
 
 pub struct Bindings {
+    pub world_opens: Shared<WorldOpens>? = none
     pub generation: Shared<Generation>? = none
     pub worldgen: WorldgenCall? = none
     pub online: Shared<List<OnlinePlayer>>? = none
@@ -1572,6 +1581,7 @@ pub fn named_claim_ops(kind: u32) -> u32? {
 // The first generation of `block_rules` claims' handles, past the goal handles' and below the
 // mobs' entity generation (CAL-2203).
 const BLOCK_RULE_CLAIMS: u32 = 0x700000
+const STORAGE_CLAIMS: u32 = 0x800000
 
 // Whether `provider` is a `block_rules` claim's handle (CAL-2203).
 fn rule_claim(provider: AbiHandle) -> bool {
@@ -2901,6 +2911,25 @@ impl HostV1 for CoreHost {
         return self.stage_generation_tag(Tag.Compound(fields), true)
     }
 
+    fn storage_claim(mut self, ctx: CtxToken, target: String, format: u32, out: mut AbiHandle) -> i32 {
+        if not valid_target(target) or target == "*" or target == "anvil" or target == "memory" or format == 0 {
+            return STATUS_BAD_ARGUMENT
+        }
+        var s = unsafe { state_at(self.state) }
+        if not ctx.in_load() or s.value.bindings == none {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        let plugin = s.value.bindings!.plugin
+        if not s.value.reserve(target.len()) { return exhausted(s) }
+        var e = s.value.registration()
+        if e.value.load!.storage.contains(target) { return leave(s, e, STATUS_CONFLICT) }
+        if e.value.load!.storage.len() >= usize(STORAGE_CLAIMS) { return leave(s, e, STATUS_BAD_ARGUMENT) }
+        out = AbiHandle.make(HANDLE_PROVIDER, plugin, STORAGE_CLAIMS + u32.wrap(e.value.load!.storage.len()))
+        if let reg = mut e.value.load { reg.storage.insert(target.copy(), StorageClaim { handle: out, format: format }) }
+        return leave(s, e, STATUS_OK)
+    }
+
     fn provider_claim(mut self, ctx: CtxToken, provider: u32, target: String, mode: u32, priority: i32, out: mut AbiHandle) -> i32 {
         let worldgen = provider == PROVIDER_WORLDGEN and self.features & (1u64 << FEATURE_WORLDGEN) != 0
         let mob_ai = provider == PROVIDER_MOB_AI and self.features & (1u64 << FEATURE_PROVIDERS) != 0
@@ -3452,6 +3481,55 @@ impl HostV1 for CoreHost {
         return STATUS_NOT_FOUND
     }
 
+    fn world_create(mut self, ctx: CtxToken, name: String, settings: List<u8>, out: mut AbiHandle) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        let ok(id) = Identifier.parse(name) else return STATUS_BAD_ARGUMENT
+        if id.namespace != self.id or id.path.is_empty() { return STATUS_BAD_ARGUMENT }
+        let ok(Tag.Compound(_)) = component_tag(settings) else return STATUS_BAD_LAYOUT
+        var s = unsafe { state_at(self.state) }
+        let (enabled, allowed, shared, worlds) = if let b = s.value.bindings {
+            (true, not b.serving and b.subject == none, b.world_opens.copy(), b.worlds.copy())
+        } else { (false, false, none, none) }
+        if not enabled or not allowed {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        let opens = shared else {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_UNSUPPORTED
+        }
+        let taken = opens.value.contains(id) or if let published = worlds {
+            published.value.any(|entry| id.is_named(entry.1))
+        } else { false }
+        if not s.value.reserve(settings.len() + name.len()) { return exhausted(s) }
+        var e = s.value.changes()
+        if taken or e.value.world_opens.any(|request| request.name.is_named(id.to_string())) {
+            return leave(s, e, STATUS_CONFLICT)
+        }
+        let seq = opens.value.next_sequence() + u64(e.value.world_opens.len())
+        if seq > 0xffffffff { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        out = WorldOpens.handle(seq)
+        e.value.world_opens.push(OpenRequest { sequence: seq, handle: out, name: id, settings: settings.copy() })
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn world_open_state(mut self, ctx: CtxToken, world: AbiHandle, out: mut u32) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        var state: u32? = none
+        if let b = s.value.bindings {
+            if let opens = b.world_opens { state = opens.value.state(world) }
+        }
+        if state == none and s.value.effects != 0 {
+            let e = s.value.changes()
+            if e.value.world_opens.any(|request| request.handle.raw == world.raw) { state = some(WORLD_OPEN_STATE_PENDING) }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        let found = state else return STATUS_STALE_HANDLE
+        out = found
+        return STATUS_OK
+    }
+
     fn world_name(mut self, ctx: CtxToken, world: AbiHandle, out: mut String) -> i32 {
         if let p = self.permission_subject() {
             if p.location.world != world.raw { return STATUS_STALE_HANDLE }
@@ -3459,6 +3537,15 @@ impl HostV1 for CoreHost {
             return STATUS_OK
         }
         let worlds = self.worlds() else return STATUS_WRONG_PHASE
+        if world.generation() == 2 {
+            for (raw, name) in worlds.value {
+                if raw == world.raw {
+                    out = name.copy()
+                    return STATUS_OK
+                }
+            }
+            return STATUS_STALE_HANDLE
+        }
         let dim = usize(world.index())
         if dim >= worlds.value.len() or worlds.value[dim].0 != world.raw { return STATUS_STALE_HANDLE }
         out = worlds.value[dim].1.copy()

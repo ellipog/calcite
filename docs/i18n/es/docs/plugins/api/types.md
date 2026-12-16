@@ -172,6 +172,16 @@ Cómo un proveedor reclama un sistema del juego.
 | `wrap` | 0 | Envuelve al siguiente proveedor, al que puede llamar con `provider_call_next`. Las envolturas se componen en orden de prioridad. |
 | `replace` | 1 | Reemplaza por completo el sistema para su objetivo. Solo un plugin gana por objetivo. Los conflictos quedan en el registro y se notifican a los operadores por el chat. |
 
+### WorldOpenState
+
+Estado de la apertura de un mundo dinámico en la última barrera de tick.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `pending` | 0 | Todavía no se ha publicado. |
+| `ready` | 1 | Publicado y disponible. |
+| `failed` | 2 | El mundo no se abrió. |
+
 ### VirtualKind
 
 Los tipos de objetos que solo existen en paquetes.
@@ -326,6 +336,15 @@ Qué mano se usa en una interacción.
 | --- | --- | --- |
 | `main` | 0 | La mano principal. |
 | `off` | 1 | La mano secundaria. |
+
+### VirtualInteractAction
+
+Lo que el jugador intentó hacer con una entidad falsa.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `attack` | 0 | Un ataque. |
+| `interact` | 1 | Un uso con cualquiera de las manos. |
 
 ### Face
 

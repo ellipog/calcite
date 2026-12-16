@@ -2633,6 +2633,15 @@ fn send_status_handshake(rig: mut Rig, at: usize) {
     rig.settle()
 }
 
+fn accept_status_peer(rig: mut Rig) {
+    let net = rig.net
+    let at = rig.clients.len()
+    let conn = net.connect("127.0.0.1", rig.port)!
+    rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Status, name: "status-{at}" })
+    let peer = loopback.accept(net, mut rig.server, rig.now, mut rig.clients)
+    rig.clients[at].server_conn = some(peer)
+}
+
 fn handshake_watched(dir: String) {
     let net = Net.new()!
     var server = open_server_on(load_vanilla_data(), Link.record(net), join(dir.copy(), "world"), true)
@@ -2641,11 +2650,8 @@ fn handshake_watched(dir: String) {
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     rig.tick()
     let cap = usize(NET_EVENTS_PER_TICK)
-    for at in 0..cap + 3 {
-        let conn = net.connect("127.0.0.1", port)!
-        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Status, name: "status-{at}" })
-        let peer = loopback.accept(net, mut rig.server, rig.now, mut rig.clients)
-        rig.clients[at].server_conn = some(peer)
+    for _ in 0..cap + 3 {
+        accept_status_peer(mut rig)
     }
     var first = List<String>()
     for at in 0..cap {
@@ -2666,6 +2672,34 @@ fn handshake_watched(dir: String) {
     for at in 0..cap + 3 {
         assert(not rig.clients[at].closed and rig.clients[at].got == 1, "status request for {at} did not get exactly one response")
     }
+    var next = cap + 3
+    for round in 0..4 {
+        let arrivals = if round == 0 { 2 * cap + 1 } else { cap + 1 }
+        for _ in 0..arrivals {
+            let at = rig.clients.len()
+            accept_status_peer(mut rig)
+            send_status_handshake(mut rig, at)
+        }
+        let before_tick = if round == 0 { cap - 3 } else { 0usize }
+        var admitted = List<String>()
+        for at in next..next + before_tick { admitted.push("handshake {at}") }
+        assert(logged(mut rig) == admitted.join(", "), "new arrivals overtook queued handshakes or exceeded the cap")
+        next += before_tick
+        rig.tick()
+        let observed = logged(mut rig)
+        var expected = List<String>()
+        for at in next..next + cap { expected.push("handshake {at}") }
+        assert(observed == expected.join(", "), "queued handshakes missed their next full tick: {observed}")
+        next += cap
+    }
+    assert(rig.clients.len() - next <= cap, "flood left more than one tick of work")
+    rig.tick()
+    var remaining = List<String>()
+    for at in next..rig.clients.len() { remaining.push("handshake {at}") }
+    assert(logged(mut rig) == remaining.join(", "), "queued handshakes did not drain in accept order")
+    for at in 0..rig.clients.len() {
+        assert(not rig.clients[at].closed and rig.clients[at].got == 1, "handshake {at} starved during the flood")
+    }
     stopped(mut rig)
     _ = rig.server.take_logs()
     write(join(dir.copy(), "handshake.log"), rig.server.take_log())!
@@ -2680,6 +2714,7 @@ fn handshake_replayed(dir: String) {
     server.install_plugins(handshake_watch_host(dir.copy(), true))
     let report = server.replay_all()
     assert(report.same(), "{threads} workers: {report.to_string()}")
+    println("handshake flood on {threads} workers: {report.to_string()}")
     if let d = mut server.driver.value { d.host.shutdown() }
 }
 

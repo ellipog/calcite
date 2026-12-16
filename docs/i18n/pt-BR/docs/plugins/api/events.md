@@ -725,3 +725,20 @@ Um jogador pediu sugestões de um comando. O host envia as primeiras 1000 que re
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `command` | `str` | não | O que o jogador digitou, sem a barra inicial. |
 | `suggestions` | `list:str` | sim | As sugestões. Cada uma substitui o mesmo trecho do comando. |
+
+## virtual_interact
+
+Um jogador atacou ou usou uma entidade falsa visível. Apenas o plugin proprietário recebe este evento, que usa o orçamento do cliente. Nenhuma ação de entidade do vanilla é executada. Os campos `hand`, `hit` e `secondary` vêm do cliente.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 52 | 1.0 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `object` | [`handle:virtual_object`](README.md#handles) | não | O objeto virtual da entidade falsa ativa, não seu ID de rede. |
+| `action` | [`enum:VirtualInteractAction`](types.md#virtualinteractaction) | não | Atacar ou interagir. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. Omitida em ataques. Opcional. |
+| `hit` | `vec3` | não | A posição do acerto relativa à entidade. Omitida em ataques. Opcional. |
+| `secondary` | `bool` | não | Se o jogador manteve pressionado o controle de agachar. Omitido em ataques. Opcional. |
