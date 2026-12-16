@@ -1,0 +1,151 @@
+/// Serverbound actions with items whose feature flags are off: vanilla checks
+/// `ItemStack.isItemEnabled(level.enabledFeatures())` before creative slot edits, item picks,
+/// item use on blocks, item use, entity attacks and entity interactions. Calcite only checked it
+/// for campfires (CAL-1422), so a world without vanilla features still let such items work.
+module test.item_features
+
+import json.tree.{Json}
+import nbt.tag.{Tag}
+import protocol.play.{ServerboundAttack, ServerboundInteract, ServerboundPickItemFromBlock, ServerboundUseItem}
+import protocol.state.{State}
+import protocol.wire.{Writer}
+import registry.streams.{Streams}
+import std.crypto.{RsaKey}
+import storage.level.{VANILLA_FEATURES}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, named, one_player, packet, stopped, use_on}
+import world.pos.{BlockPos}
+
+fn parse_int(out: String) -> i32 {
+    let idx = out.find(": ") ?? panic("expected ': ' in int output: {out}")
+    var tail = out[idx + 2..out.len()].trim()
+    if tail.ends_with("s") or tail.ends_with("b") or tail.ends_with("L") or tail.ends_with("f") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return i32.parse(tail) ?? panic("bad int '{tail}' in: {out}")
+}
+
+fn parse_float(out: String) -> f32 {
+    let idx = out.find(": ") ?? panic("expected ': ' in float output: {out}")
+    var tail = out[idx + 2..out.len()].trim()
+    if tail.ends_with("f") or tail.ends_with("d") {
+        tail = tail[0..tail.len() - 1]
+    }
+    return f32.parse(tail) ?? panic("bad float '{tail}' in: {out}")
+}
+
+fn creative_slot(v: Vanilla, slot: i16, id: String) -> List<u8> {
+    var w = Writer.new()
+    w.i16(slot)
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("id"), Tag.Str(id.copy()))
+    m.insert(String("count"), Tag.Int(1))
+    let streams = Streams.new()
+    streams.write_stack(some(Tag.Compound(m)), Json.Null, v.registries.value.copy(), mut w)
+    return named(String("set_creative_mode_slot"), w)
+}
+
+fn ids_seen(rig: Rig, c: usize, before: usize) -> List<i32> {
+    return rig.clients[c].seen[before..rig.clients[c].seen.len()].copy()
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let (made, c) = one_player(v, rsa, String("item-features"), String("Prober"))
+    var rig = made
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("forceload add -16 -16 16 16"))
+    rig.console(String("setblock 0 -60 2 minecraft:stone"))
+    rig.console(String("setblock 2 -60 1 minecraft:diamond_block"))
+    rig.console(String("gamemode creative Prober"))
+    rig.console(String("tp Prober 0.5 -60 0.5 0 0"))
+    rig.tick()
+    rig.accept_pending(c)
+    rig.tick()
+
+    // 1. A creative slot edit of a disabled item.
+    rig.console(String("clear Prober"))
+    rig.server.set_features_for_test(0, 0u32)
+    rig.send(c, creative_slot(v.copy(), 37i16, String("minecraft:dirt")))
+    rig.tick()
+    let slot_changed = answer(mut rig, String("data get entity Prober Inventory")).contains("minecraft:dirt")
+    rig.server.set_features_for_test(0, VANILLA_FEATURES)
+
+    // 2. Pick block from a disabled block's item.
+    rig.console(String("clear Prober"))
+    rig.server.set_features_for_test(0, 0u32)
+    rig.send(c, packet(ServerboundPickItemFromBlock { pos: BlockPos { x: 2, y: -60, z: 1 }, include_data: false }, State.Play))
+    rig.tick()
+    let picked = answer(mut rig, String("data get entity Prober Inventory")).contains("minecraft:diamond_block")
+    rig.server.set_features_for_test(0, VANILLA_FEATURES)
+
+    // 3. Use a disabled item on a block.
+    rig.console(String("clear Prober"))
+    rig.console(String("setblock 0 -59 2 minecraft:air"))
+    rig.console(String("item replace entity Prober weapon.mainhand with minecraft:stone 1"))
+    rig.tick()
+    rig.server.set_features_for_test(0, 0u32)
+    rig.send(c, use_on(BlockPos { x: 0, y: -60, z: 2 }, 1))
+    rig.tick()
+    let placed = answer(mut rig, String("execute if block 0 -59 2 minecraft:stone")).contains("Test passed")
+    rig.server.set_features_for_test(0, VANILLA_FEATURES)
+
+    // 4. Use a disabled item by itself.
+    rig.console(String("gamemode survival Prober"))
+    rig.console(String("clear Prober"))
+    rig.console(String("item replace entity Prober weapon.mainhand with minecraft:snowball 2"))
+    rig.tick()
+    let held_before = answer(mut rig, String("data get entity Prober SelectedItem"))
+    rig.server.set_features_for_test(0, 0u32)
+    rig.send(c, packet(ServerboundUseItem { hand: 0, sequence: 2, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    rig.tick_n(2)
+    let held_after = answer(mut rig, String("data get entity Prober SelectedItem"))
+    let thrown = held_after != held_before
+    rig.server.set_features_for_test(0, VANILLA_FEATURES)
+    rig.console(String("kill @e[type=minecraft:snowball]"))
+
+    // 5. Attack an entity with a disabled item in the main hand.
+    rig.console(String("clear Prober"))
+    rig.console(String("item replace entity Prober weapon.mainhand with minecraft:stone 1"))
+    let before_pig = rig.clients[c].seen.len()
+    rig.console(String(#"summon minecraft:pig 1.5 -60 0.5 {NoAI:1b,Tags:["feature_pig"]}"#))
+    rig.tick()
+    let pigs = ids_seen(rig, c, before_pig)
+    assert(not pigs.is_empty(), "pig must be seen")
+    let pig = pigs[0]
+    let hp_before = parse_float(answer(mut rig, String("data get entity @e[tag=feature_pig,limit=1] Health")))
+    rig.server.set_features_for_test(0, 0u32)
+    rig.send(c, packet(ServerboundAttack { entity_id: pig }, State.Play))
+    rig.tick_n(2)
+    let hp_after = parse_float(answer(mut rig, String("data get entity @e[tag=feature_pig,limit=1] Health")))
+    let attacked = hp_after < hp_before
+    rig.server.set_features_for_test(0, VANILLA_FEATURES)
+    rig.console(String("kill @e[tag=feature_pig]"))
+
+    // 6. Interact with an entity while holding a disabled item.
+    rig.console(String("clear Prober"))
+    rig.console(String("item replace entity Prober weapon.mainhand with minecraft:red_dye 1"))
+    let before_sheep = rig.clients[c].seen.len()
+    rig.console(String(#"summon minecraft:sheep 1.5 -60 0.5 {NoAI:1b,Color:0b,Tags:["feature_sheep"]}"#))
+    rig.tick()
+    let sheep = ids_seen(rig, c, before_sheep)
+    assert(not sheep.is_empty(), "sheep must be seen")
+    let target = sheep[0]
+    rig.server.set_features_for_test(0, 0u32)
+    rig.send(c, packet(ServerboundInteract { entity_id: target, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick_n(2)
+    let color = parse_int(answer(mut rig, String("data get entity @e[tag=feature_sheep,limit=1] Color")))
+    let interacted = color != 0
+    rig.server.set_features_for_test(0, VANILLA_FEATURES)
+    rig.console(String("kill @e[tag=feature_sheep]"))
+
+    println("disabled feature actions: creative_slot={slot_changed} pick={picked} use_on={placed} use_item={thrown} attack={attacked} interact={interacted}")
+    assert(not slot_changed, "creative slot edit accepted an item whose feature is off")
+    assert(not picked, "pick block gave an item whose feature is off")
+    assert(not placed, "use on block accepted an item whose feature is off")
+    assert(not thrown, "use item accepted an item whose feature is off")
+    assert(not attacked, "attack accepted an item whose feature is off")
+    assert(not interacted, "interact accepted an item whose feature is off")
+    stopped(mut rig)
+    println("ok item features")
+}
