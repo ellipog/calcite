@@ -1,9 +1,12 @@
 /// Plugin file callbacks share the replay stream with ordinary server inputs.
 module test.plugin_replay
 
-import plugin.abi_v1.{FILE_OP_READ, FILE_OP_WRITE, STATUS_OK}
+import plugin.abi_v1.{AbiHandle, FEATURES_ALL, FILE_OP_READ, FILE_OP_WRITE, SCOPE_GLOBAL, STATUS_NOT_FOUND, STATUS_OK, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_READY}
 import plugin.async_io.{AsyncIo, Completion, IoQueue, success}
+import plugin.host.{Bindings, HostBox, collect_effects}
+import resources.identifier.{Identifier}
 import server.link.{Input, Link, WorldOpen, WorldOpenOutcome}
+import server.world_opens.{WorldOpens}
 import std.fs.{read, remove_dir_all, temp_dir, write}
 import std.net.{Net}
 import std.path
@@ -89,6 +92,43 @@ fn run(dir: String, link: mut Link) -> List<(u64, Completion)> {
     return seen
 }
 
+fn pending_world_handles() {
+    let first = Identifier.parse("testmod:first")!
+    let second = Identifier.parse("testmod:second")!
+    let id = WorldId.parse("0123456789abcdef0123456789abcdef")!
+    var worlds = WorldOpens()
+    let a = worlds.request(first, [])!
+    let b = worlds.request(second, [])!
+    assert(worlds.state(a.handle) == some(WORLD_OPEN_STATE_PENDING))
+    assert(worlds.dimension(a.handle) == none)
+    assert(worlds.settle(WorldOpen { request: b.sequence, tick: 2, outcome: WorldOpenOutcome.Ready(id) }, some(3)))
+    assert(worlds.state(b.handle) == some(WORLD_OPEN_STATE_READY) and worlds.dimension(b.handle) == some(3))
+    assert(worlds.world_id(b.handle)!.to_string() == "0123456789abcdef0123456789abcdef")
+    assert(worlds.state(a.handle) == some(WORLD_OPEN_STATE_PENDING))
+    assert(worlds.settle(WorldOpen { request: a.sequence, tick: 3, outcome: WorldOpenOutcome.Failed("open timed out") }, none))
+    assert(worlds.state(a.handle) == some(WORLD_OPEN_STATE_FAILED) and worlds.dimension(a.handle) == none)
+    assert(not worlds.settle(WorldOpen { request: a.sequence, tick: 4, outcome: WorldOpenOutcome.Failed("late") }, none))
+}
+
+fn stage_world_open() {
+    var host = HostBox.new("testmod", 0xffffffffffffffff, FEATURES_ALL)
+    var bindings = Bindings.empty(none)
+    bindings.world_opens = some(Shared(WorldOpens()))
+    bindings.worlds = some(Shared(List<(u64, String)>()))
+    let address = host.attach(bindings)
+    let ctx = host.begin(SCOPE_GLOBAL, false, [])
+    var core = host.wasm_host()
+    var handle = AbiHandle { raw: 0 }
+    assert(core.world_create(ctx, "testmod:pinned", [10u8, 0u8], mut handle) == STATUS_OK)
+    var state: u32 = WORLD_OPEN_STATE_FAILED
+    assert(core.world_open_state(ctx, handle, mut state) == STATUS_OK and state == WORLD_OPEN_STATE_PENDING)
+    var found = AbiHandle { raw: 0 }
+    assert(core.world_by_name(ctx, "testmod:pinned", mut found) == STATUS_NOT_FOUND)
+    let effects = collect_effects(address, true)
+    host.end()
+    assert(effects.world_opens.len() == 1 and effects.world_opens[0].handle.raw == handle.raw)
+}
+
 fn world_open_log() {
     let id = WorldId.parse(String("0123456789abcdef0123456789abcdef"))!
     var link = Link.record(Net.new()!)
@@ -123,6 +163,8 @@ fn world_open_log() {
 }
 
 pub fn main() {
+    pending_world_handles()
+    stage_world_open()
     world_open_log()
     let dir = temp_dir()!
     assert(idle_log(dir, true) == idle_log(dir, false), "idle cuts changed the input log")

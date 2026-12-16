@@ -1,0 +1,103 @@
+module server.world_opens
+
+import plugin.abi_v1.{AbiHandle, HANDLE_WORLD, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_READY}
+import resources.identifier.{Identifier}
+import server.link.{WorldOpen, WorldOpenOutcome}
+import storage.store.{WorldId}
+
+pub struct OpenRequest {
+    pub sequence: u64
+    pub handle: AbiHandle
+    pub name: Identifier
+    pub settings: List<u8>
+}
+
+enum Phase {
+    Pending
+    Ready(usize, WorldId)
+    Failed
+}
+
+struct Entry {
+    name: Identifier
+    phase: Phase
+}
+
+pub struct WorldOpens {
+    entries: List<Entry> = []
+    named: Set<String> = Set<String>()
+}
+
+impl WorldOpens {
+    pub fn next_sequence(self) -> u64 {
+        return u64(self.entries.len()) + 1
+    }
+
+    pub fn handle(sequence: u64) -> AbiHandle {
+        return AbiHandle.make(HANDLE_WORLD, u32.wrap(sequence), 2)
+    }
+
+    pub fn contains(self, name: Identifier) -> bool {
+        return self.named.contains(name.to_string())
+    }
+
+    pub fn request(mut self, name: Identifier, settings: own List<u8>) -> OpenRequest? {
+        let seq = self.next_sequence()
+        if seq > 0xffffffff or self.contains(name) { return none }
+        self.named.insert(name.to_string())
+        self.entries.push(Entry { name: name.copy(), phase: Phase.Pending })
+        return some(OpenRequest { sequence: seq, handle: WorldOpens.handle(seq), name: name.copy(), settings: settings })
+    }
+
+    fn index(self, handle: AbiHandle) -> usize? {
+        if not handle.is(HANDLE_WORLD) or handle.generation() != 2 { return none }
+        let seq = usize(handle.index())
+        if seq == 0 or seq > self.entries.len() { return none }
+        return some(seq - 1)
+    }
+
+    pub fn state(self, handle: AbiHandle) -> u32? {
+        let slot = self.index(handle) else return none
+        return some(match self.entries[slot].phase {
+            Phase.Pending => WORLD_OPEN_STATE_PENDING,
+            Phase.Ready(_, _) => WORLD_OPEN_STATE_READY,
+            Phase.Failed => WORLD_OPEN_STATE_FAILED,
+        })
+    }
+
+    pub fn dimension(self, handle: AbiHandle) -> usize? {
+        let slot = self.index(handle) else return none
+        let Phase.Ready(dim, _) = self.entries[slot].phase else return none
+        return some(dim)
+    }
+
+    pub fn world_id(self, handle: AbiHandle) -> WorldId? {
+        let slot = self.index(handle) else return none
+        let Phase.Ready(_, world) = self.entries[slot].phase else return none
+        return some(world.copy())
+    }
+
+    pub fn pending(self, sequence: u64) -> Identifier? {
+        if sequence == 0 or sequence > u64(self.entries.len()) { return none }
+        let slot = usize.wrap(sequence - 1)
+        let Phase.Pending = self.entries[slot].phase else return none
+        return some(self.entries[slot].name.copy())
+    }
+
+    pub fn settle(mut self, result: own WorldOpen, dimension: usize?) -> bool {
+        let name = self.pending(result.request) else return false
+        let slot = usize.wrap(result.request - 1)
+        match result.outcome {
+            WorldOpenOutcome.Ready(world) => {
+                let dim = dimension else return false
+                self.entries[slot].phase = Phase.Ready(dim, world.copy())
+            },
+            WorldOpenOutcome.Failed(_) => {
+                if dimension != none { return false }
+                self.entries[slot].phase = Phase.Failed
+                self.named.remove(name.to_string())
+            },
+        }
+        return true
+    }
+}
