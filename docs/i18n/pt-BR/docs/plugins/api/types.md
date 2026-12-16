@@ -13,322 +13,322 @@ Enums passam pela ABI como `u32`. Um enum de sinalizadores é um conjunto de bit
 
 ### LogLevel
 
-How severe a log line is.
+A gravidade de uma linha do log.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `trace` | 0 | Detail for tracing a problem. |
-| `debug` | 1 | Detail for debugging. |
-| `info` | 2 | Normal operation. |
-| `warn` | 3 | Something the operator should look at. |
-| `error` | 4 | Something failed. |
+| `trace` | 0 | Detalhes para rastrear um problema. |
+| `debug` | 1 | Detalhes de depuração. |
+| `info` | 2 | Operação normal. |
+| `warn` | 3 | Algo que o operador deve verificar. |
+| `error` | 4 | Algo falhou. |
 
 ### GameMode
 
-A player's game mode.
+O modo de jogo de um jogador.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `survival` | 0 | Survival. |
-| `creative` | 1 | Creative. |
-| `adventure` | 2 | Adventure. |
-| `spectator` | 3 | Spectator. |
+| `survival` | 0 | Modo sobrevivência. |
+| `creative` | 1 | Modo criativo. |
+| `adventure` | 2 | Modo aventura. |
+| `spectator` | 3 | Modo espectador. |
 
 ### Registry
 
-The registries a namespaced ID is resolved in or registered into.
+Os registros em que um ID com namespace é resolvido ou registrado.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `block` | 0 | Blocks. |
-| `item` | 1 | Items. |
-| `entity_type` | 2 | Entity types. |
-| `block_entity_type` | 3 | Block entity types. |
-| `fluid` | 4 | Fluids. |
-| `biome` | 5 | Biomes. |
-| `dimension_type` | 6 | Dimension types. |
-| `sound_event` | 7 | Sound events. |
-| `particle_type` | 8 | Particle types. |
-| `mob_effect` | 9 | Mob effects. |
-| `enchantment` | 10 | Enchantments. |
-| `data_component_type` | 11 | Data component types, with their wire and NBT codecs. |
-| `menu` | 12 | Menu (screen) types. |
-| `recipe_type` | 13 | Recipe types. |
-| `recipe_serializer` | 14 | Recipe serializers. |
-| `command_argument_type` | 15 | Command argument types. |
-| `damage_type` | 16 | Damage types. |
-| `potion` | 17 | Potions. |
-| `attribute` | 18 | Entity attributes. |
-| `game_event` | 19 | Game events, such as sculk vibrations. |
-| `density_function` | 20 | Worldgen density functions. |
-| `structure` | 21 | Worldgen structures. |
-| `loot_table` | 22 | Loot tables. |
-| `dimension` | 23 | Dimensions (level stems). |
-| `villager_profession` | 24 | Villager professions. |
+| `block` | 0 | Blocos. |
+| `item` | 1 | Itens. |
+| `entity_type` | 2 | Tipos de entidades. |
+| `block_entity_type` | 3 | Tipos de entidades de bloco. |
+| `fluid` | 4 | Fluidos. |
+| `biome` | 5 | Biomas. |
+| `dimension_type` | 6 | Tipos de dimensões. |
+| `sound_event` | 7 | Eventos sonoros. |
+| `particle_type` | 8 | Tipos de partículas. |
+| `mob_effect` | 9 | Efeitos de criaturas. |
+| `enchantment` | 10 | Encantamentos. |
+| `data_component_type` | 11 | Tipos de componentes de dados, com seus codecs de rede e NBT. |
+| `menu` | 12 | Tipos de menus (telas). |
+| `recipe_type` | 13 | Tipos de receitas. |
+| `recipe_serializer` | 14 | Serializadores de receitas. |
+| `command_argument_type` | 15 | Tipos de argumentos de comandos. |
+| `damage_type` | 16 | Tipos de dano. |
+| `potion` | 17 | Poções. |
+| `attribute` | 18 | Atributos de entidades. |
+| `game_event` | 19 | Eventos do jogo, como vibrações de sculk. |
+| `density_function` | 20 | Funções de densidade da geração do mundo. |
+| `structure` | 21 | Estruturas da geração do mundo. |
+| `loot_table` | 22 | Tabelas de saque. |
+| `dimension` | 23 | Dimensões (level stems). |
+| `villager_profession` | 24 | Profissões de aldeões. |
 
 ### Heightmap
 
-Vanilla's heightmap types.
+Os tipos de mapas de altura do vanilla.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `world_surface_wg` | 0 | The highest non-air block, during generation. |
-| `world_surface` | 1 | The highest non-air block. |
-| `ocean_floor_wg` | 2 | The highest motion-blocking block, during generation. |
-| `ocean_floor` | 3 | The highest motion-blocking block. |
-| `motion_blocking` | 4 | The highest block that blocks motion or holds a fluid. |
-| `motion_blocking_no_leaves` | 5 | As `motion_blocking`, leaving out leaves. |
+| `world_surface_wg` | 0 | O bloco que não é ar mais alto durante a geração. |
+| `world_surface` | 1 | O bloco mais alto que não é ar. |
+| `ocean_floor_wg` | 2 | O bloco mais alto que impede o movimento durante a geração. |
+| `ocean_floor` | 3 | O bloco mais alto que impede o movimento. |
+| `motion_blocking` | 4 | O bloco mais alto que impede o movimento ou contém um fluido. |
+| `motion_blocking_no_leaves` | 5 | Como `motion_blocking`, sem contar as folhas. |
 
 ### BlockUpdate
 
-How a block change is applied, as vanilla's `setBlock` flags. The usual value is `neighbors` plus `clients`. Um conjunto de bits.
+Como aplicar uma alteração de bloco, segundo os sinalizadores de `setBlock` do vanilla. O comum é combinar `neighbors` e `clients`. Um conjunto de bits.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `neighbors` | 1 | Update neighboring blocks. |
-| `clients` | 2 | Send the change to clients. |
-| `invisible` | 4 | Don't re-render on clients. |
-| `immediate` | 8 | Re-render on clients at once. |
-| `known_shape` | 16 | Skip neighbor shape updates. |
-| `suppress_drops` | 32 | Drop nothing from a block that is replaced. |
-| `move_by_piston` | 64 | The block is being moved by a piston. |
-| `skip_shape_update_on_wire` | 128 | Skip redstone wire's shape updates around the block. |
-| `skip_block_entity_sideeffects` | 256 | The block entity taken away does nothing as it goes: a container doesn't drop what it holds. |
-| `skip_on_place` | 512 | Don't run the new block's `onPlace`. |
+| `neighbors` | 1 | Atualiza os blocos vizinhos. |
+| `clients` | 2 | Envia a alteração aos clientes. |
+| `invisible` | 4 | Não renderiza novamente nos clientes. |
+| `immediate` | 8 | Renderiza novamente nos clientes de imediato. |
+| `known_shape` | 16 | Ignora as atualizações de forma dos blocos vizinhos. |
+| `suppress_drops` | 32 | O bloco substituído não derruba nada. |
+| `move_by_piston` | 64 | Um pistão está movendo o bloco. |
+| `skip_shape_update_on_wire` | 128 | Ignora as atualizações de forma do fio de redstone ao redor do bloco. |
+| `skip_block_entity_sideeffects` | 256 | A entidade de bloco removida não executa sua lógica de remoção: um contêiner não derruba o que contém. |
+| `skip_on_place` | 512 | Não executa `onPlace` do bloco novo. |
 
 ### Priority
 
-When a handler runs among others for the same event or packet. Within a priority, dependencies run first, then plugins in ID order.
+Quando um manipulador roda em relação aos outros do mesmo evento ou pacote. Em uma mesma prioridade, executam primeiro as dependências e depois os plugins em ordem de ID.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `early` | 0 | First. Can change and cancel the outcome. |
-| `normal` | 1 | The default. Can change and cancel the outcome. |
-| `late` | 2 | After `normal`. Can change and cancel the outcome. |
-| `observe` | 3 | Last, seeing the final outcome. Can't change it. |
+| `early` | 0 | Executa primeiro. Pode alterar e cancelar o resultado. |
+| `normal` | 1 | A prioridade padrão. Pode alterar e cancelar o resultado. |
+| `late` | 2 | Depois de `normal`. Pode alterar e cancelar o resultado. |
+| `observe` | 3 | Executa por último e vê o resultado final. Não pode alterá-lo. |
 
 ### PermissionDefault
 
-Who has a permission node when no permission provider says otherwise.
+Quem tem um nó de permissão quando nenhum provedor de permissões determina o contrário.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `everyone` | 0 | Every player. |
-| `op_level_1` | 1 | Operators of level 1 and up. |
-| `op_level_2` | 2 | Operators of level 2 and up. |
-| `op_level_3` | 3 | Operators of level 3 and up. |
-| `op_level_4` | 4 | Operators of level 4. |
-| `nobody` | 5 | No one, until granted. |
+| `everyone` | 0 | Todos os jogadores. |
+| `op_level_1` | 1 | Operadores de nível 1 ou superior. |
+| `op_level_2` | 2 | Operadores de nível 2 ou superior. |
+| `op_level_3` | 3 | Operadores de nível 3 ou superior. |
+| `op_level_4` | 4 | Operadores de nível 4. |
+| `nobody` | 5 | Ninguém até que a permissão seja concedida. |
 
 ### DataOwner
 
-What a stored record belongs to and moves with (D36).
+A que um registro armazenado pertence e o que ele acompanha (D36).
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `global` | 0 | The plugin's global instance. The key is 0. |
-| `player` | 1 | A player, by player handle, stored by UUID. |
-| `entity` | 2 | An entity, by entity handle, stored by UUID. |
-| `chunk` | 3 | A chunk, by chunk handle, moving through region splits and merges. |
-| `world` | 4 | A world, by world handle. |
+| `global` | 0 | A instância global do plugin. A chave é 0. |
+| `player` | 1 | Um jogador, identificado pelo handle e armazenado pelo UUID. |
+| `entity` | 2 | Uma entidade, identificada pelo handle e armazenada pelo UUID. |
+| `chunk` | 3 | Um chunk identificado pelo seu handle, que se move com as divisões e fusões de regiões. |
+| `world` | 4 | Um mundo, identificado pelo seu handle. |
 
 ### Lifetime
 
-How long a stored record lasts.
+Quanto tempo dura um registro armazenado.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `saved` | 0 | Saved beside the world with autosaves, at shutdown and in the rescue journal. |
-| `session` | 1 | Kept in memory until its owner goes away or the server stops, and carried through hot restarts. |
+| `saved` | 0 | É salvo junto ao mundo nos salvamentos automáticos e no desligamento, e também no diário de resgate. |
+| `session` | 1 | Fica na memória até seu dono sair ou o servidor parar, e é preservado nas reinicializações a quente. |
 
 ### TaskOwner
 
-What a scheduled task follows. It runs in whichever region its owner is in when it fires.
+O que uma tarefa agendada acompanha. Quando dispara, executa na região em que seu dono estiver.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `global` | 0 | The global instance. The key is 0. |
-| `player` | 1 | A player, dropped when they log out. |
-| `entity` | 2 | An entity, dropped when it is removed. |
-| `chunk` | 3 | A chunk, dropped when it unloads. |
+| `global` | 0 | A instância global. A chave é 0. |
+| `player` | 1 | Um jogador, descartado ao sair do servidor. |
+| `entity` | 2 | Uma entidade, descartada quando é removida. |
+| `chunk` | 3 | Um chunk, descartado quando é descarregado. |
 
 ### MessageTarget
 
-Where a message goes. Messages are delivered at the barrier, in ascending sender ID then send order (D50).
+O destino de uma mensagem. As mensagens são entregues na barreira, em ordem crescente de ID do remetente e depois por ordem de envio (D50).
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `global` | 0 | The plugin's global instance. The key is 0. |
-| `player` | 1 | The region holding a player. |
-| `entity` | 2 | The region holding an entity. |
-| `chunk` | 3 | The region holding a chunk. |
+| `global` | 0 | A instância global do plugin. A chave é 0. |
+| `player` | 1 | A região onde está um jogador. |
+| `entity` | 2 | A região onde está uma entidade. |
+| `chunk` | 3 | A região que contém um chunk. |
 
 ### ProviderMode
 
-How a provider claims a game system.
+Como um provedor assume um sistema do jogo.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `wrap` | 0 | Runs around the next provider, which it can call with `provider_call_next`. Wraps compose in priority order. |
-| `replace` | 1 | Replaces the system for its target outright. One plugin wins each target, and a conflict is logged and told to operators in chat. |
+| `wrap` | 0 | Envolve o próximo provedor, que pode ser chamado com `provider_call_next`. As camadas são combinadas por ordem de prioridade. |
+| `replace` | 1 | Substitui completamente o sistema para seu alvo. Só um plugin vence por alvo. Conflitos são registrados no log e informados aos operadores pelo chat. |
 
 ### VirtualKind
 
-The kinds of packet-only objects.
+Os tipos de objetos que só existem em pacotes.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `fake_block` | 0 | Blocks shown in place of the real ones. |
-| `fake_entity` | 1 | An entity, including display entities, that exists only in packets. |
-| `hologram` | 2 | Lines of text floating at a position. |
-| `boss_bar` | 3 | A boss bar. |
+| `fake_block` | 0 | Blocos exibidos no lugar dos reais. |
+| `fake_entity` | 1 | Uma entidade que só existe em pacotes, incluindo entidades de exibição. |
+| `hologram` | 2 | Linhas de texto que flutuam em uma posição. |
+| `boss_bar` | 3 | Uma barra de chefe. |
 | `scoreboard` | 4 | Um objetivo da barra lateral ou uma equipe, exibido sem alterar o placar do mundo. |
 | `tab_list` | 5 | Uma entrada sintética na lista exibida pela tecla Tab do jogador. |
-| `dialog` | 6 | A dialog screen. |
-| `camera` | 7 | A camera position the player sees from. |
-| `world_border` | 8 | A world border shown to the player alone. |
+| `dialog` | 6 | Uma tela de diálogo. |
+| `camera` | 7 | Uma posição de câmera da qual o jogador vê a cena. |
+| `world_border` | 8 | Uma borda do mundo exibida apenas para esse jogador. |
 
 ### FileOp
 
-What an async file operation does, inside the plugin's own folder.
+O que uma operação assíncrona de arquivo faz dentro da pasta do próprio plugin.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `read` | 0 | Reads the whole file. |
-| `write` | 1 | Replaces the file atomically. |
-| `append` | 2 | Appends to the file. |
-| `delete` | 3 | Removes the file. |
-| `list` | 4 | Lists a folder's names, one per line. |
+| `read` | 0 | Lê o arquivo inteiro. |
+| `write` | 1 | Substitui o arquivo de forma atômica. |
+| `append` | 2 | Acrescenta dados ao fim do arquivo. |
+| `delete` | 3 | Remove o arquivo. |
+| `list` | 4 | Lista os nomes em uma pasta, um por linha. |
 
 ### SocketKind
 
-The kinds of async sockets.
+Os tipos de sockets assíncronos.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `tcp` | 0 | A TCP connection. |
-| `udp` | 1 | A UDP socket. |
-| `websocket` | 2 | A WebSocket connection. |
+| `tcp` | 0 | Uma conexão TCP. |
+| `udp` | 1 | Um socket UDP. |
+| `websocket` | 2 | Uma conexão WebSocket. |
 
 ### ProtocolState
 
-The protocol's connection states.
+Os estados de conexão do protocolo.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `handshake` | 0 | The handshake. |
-| `status` | 1 | Status pings. |
+| `handshake` | 0 | O handshake. |
+| `status` | 1 | Consultas de status. |
 | `login` | 2 | Login. |
-| `configuration` | 3 | Configuration. |
-| `play` | 4 | Play. |
+| `configuration` | 3 | Configuração. |
+| `play` | 4 | Jogo. |
 
 ### Direction
 
-Which way a packet travels.
+Em que direção um pacote é enviado.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `serverbound` | 0 | From the client to the server. |
-| `clientbound` | 1 | From the server to the client. |
+| `serverbound` | 0 | Do cliente para o servidor. |
+| `clientbound` | 1 | Do servidor para o cliente. |
 
 ### CallKind
 
-Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read with `invocation_input`.
+Por que o host chama `calcite_v1_on_call` de um plugin. Se houver entrada, ela é lida com `invocation_input`.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `event` | 0 | An event. The target is the event ID. Only when this plugin subscribes to the same event at multiple priorities, the high 32 bits hold the priority plus one. The input is an NBT compound of event fields. |
-| `command` | 1 | A command. The target is the command handle and the input its arguments as an NBT compound. |
-| `task` | 2 | A task fired. The target is the callback number given to `task_schedule` and the input its captures. |
-| `message` | 3 | A message arrived. The target is its channel and the input its payload. |
-| `provider` | 4 | A provider operation. The target is the provider handle, or for `mob_ai`'s `goal` op the handle `goal_add` gave; the operation and input are as the provider's op says. |
-| `service` | 5 | Another plugin called an exported service. The target is the service handle. The input is the function index as a little-endian u32, the calling plugin's ID as a length byte and that many bytes, then the caller's input. A service checks the caller's ID before it acts for it. |
-| `async` | 6 | An async operation completed. The target is the callback number; read the result with `async_result`. |
-| `packet` | 7 | An intercepted packet. The target is the subscription handle; read it with `packet_read`. |
-| `config_task` | 8 | A configuration task step. The target is the task handle. At start, input is the client's NUL-separated channel list (possibly empty). On reply it is the channel as a protocol string followed by the payload. |
-| `reload` | 9 | The plugin was reloaded live, after its new version's `calcite_v1_on_load` succeeded and it took over. The target is 0 and the input the version it replaced, as UTF-8. |
-| `rpc` | 10 | A management server client called a method registered with `rpc_register`. The target is the method handle and the input the request's `params` as JSON text, empty when it has none. The result, set with `invocation_output`, is JSON text, and none answers `null`. A negative status answers error -32603, with the output text, at most 1 KiB, as its `data`, and isn't a fault, as a service's failure isn't; a panic or a budget stop answers it with no `data`. |
-| `callback` | 11 | A custom block's or entity type's callback, one its `callbacks` names, called on the plugin that registered the type. The target is the type's registry entry handle. The input is the callback's bit, a `BlockCallback` or `EntityCallback`, as a little-endian u32, then the layout that callback names. It runs on the tick thread, in the block's or entity's region, on the tick budget: `use`, `break` and `interact` as the player acts, an entity's `tick` as its turn ends, and a block's `neighbor`, `place`, `tick` and `random_tick` as the step that brought them about ends, in the order they were brought about. It can read the blocks of its region with `block_get`, `blocks_read` and `world_top_y`. The answer is empty, or for `use` and `interact` one byte, 1 when the plugin handled it and the template's own doesn't run, or for `neighbor`, `tick`, `random_tick` and `place` a little-endian u32 delay of 1 to 72000 ticks, which schedules a tick at the block's position when the block there is still that state. Any other answer is a failure, and a call that fails does nothing more. |
+| `event` | 0 | Um evento. O alvo é o ID do evento. Somente quando o plugin assina o mesmo evento em várias prioridades, os 32 bits altos guardam a prioridade mais um. A entrada é um composto NBT com os campos do evento. |
+| `command` | 1 | Um comando. O alvo é o handle do comando e a entrada são seus argumentos em um composto NBT. |
+| `task` | 2 | Uma tarefa foi disparada. O alvo é o número de callback passado a `task_schedule` e a entrada são os dados capturados. |
+| `message` | 3 | Uma mensagem chegou. O alvo é o canal e a entrada é a carga útil. |
+| `provider` | 4 | Uma operação de provedor. O alvo é o handle do provedor ou, na operação `goal` de `mob_ai`, o handle retornado por `goal_add`. A operação e a entrada seguem a definição da operação do provedor. |
+| `service` | 5 | Outro plugin chamou um serviço exportado. O alvo é o handle do serviço. A entrada contém o índice da função como u32 little-endian, um byte com o comprimento do ID do plugin chamador, os bytes desse ID e a entrada do chamador. O serviço confere o ID do chamador antes de agir em seu nome. |
+| `async` | 6 | Uma operação assíncrona terminou. O alvo é o número de callback. Leia o resultado com `async_result`. |
+| `packet` | 7 | Um pacote interceptado. O alvo é o handle da assinatura. Leia o pacote com `packet_read`. |
+| `config_task` | 8 | Uma etapa de uma tarefa de configuração. O alvo é o handle da tarefa. No início, a entrada é a lista de canais do cliente, separada por NUL e possivelmente vazia. Na resposta, é o canal como string do protocolo, seguido da carga útil. |
+| `reload` | 9 | O plugin foi recarregado a quente depois que `calcite_v1_on_load` da nova versão concluiu com sucesso e ela assumiu a operação. O alvo é 0 e a entrada é a versão substituída, em UTF-8. |
+| `rpc` | 10 | Um cliente do servidor de administração chamou um método registrado com `rpc_register`. O alvo é o handle do método e a entrada é o texto JSON de `params` da solicitação, vazio se não houver parâmetros. O resultado é definido com `invocation_output` como texto JSON. Se não for definido, a resposta é `null`. Um status negativo retorna o erro -32603 com até 1 KiB do texto de saída em `data`. Assim como uma falha de serviço, isso não é uma falha do plugin. Um pânico ou interrupção por esgotar o orçamento retorna o mesmo erro sem `data`. |
+| `callback` | 11 | Um callback de um bloco personalizado ou tipo de entidade personalizado, indicado em `callbacks`. É chamado no plugin que registrou o tipo. O alvo é o handle da entrada do tipo no registro. A entrada é o bit de `BlockCallback` ou `EntityCallback` em um u32 little-endian, seguido do layout indicado pelo callback. Executa na thread do tick, na região do bloco ou da entidade e dentro do orçamento do tick. `use`, `break` e `interact` executam quando o jogador age, o `tick` da entidade no fim do seu turno e `neighbor`, `place`, `tick` e `random_tick` do bloco no fim da etapa que os provocou, na ordem em que ocorreram. Pode ler os blocos da região com `block_get`, `blocks_read` e `world_top_y`. A resposta pode ser vazia. Para `use` e `interact`, pode retornar um byte: 1 indica que o plugin tratou a ação, então o código do modelo não roda. Para `neighbor`, `tick`, `random_tick` e `place`, pode retornar um u32 little-endian com um atraso de 1 a 72000 ticks para agendar um tick naquela posição, se o bloco continuar no mesmo estado. Qualquer outra resposta é uma falha. Uma chamada que falha não faz mais nada. |
 
 ### BlockCallback
 
-A custom block's callbacks, a bit each, as its definition's `callbacks` names them: which of vanilla's block methods its plugin handles for it.
+Os callbacks de um bloco personalizado, um bit por callback, conforme os nomes em `callbacks` na definição. Indicam quais métodos do bloco vanilla o plugin implementa.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `neighbor` | 1 | `neighborChanged`: a block beside it changed. After the template's own, while the block is still that state. Input `BlockNeighborCall`. |
-| `tick` | 2 | `tick`: a tick scheduled at its position ran. After the template's own. Input `BlockTickCall`. |
-| `random_tick` | 4 | `randomTick`: it got a random tick. Its states tick randomly. After the template's own. Input `BlockTickCall`. |
-| `use` | 8 | `useWithoutItem` and `useItemOn`: a player used it. Before the template's own. Input `BlockUseCall`. |
-| `break` | 16 | `playerDestroy`: a player broke it. After the template's own. Input `BlockBreakCall`. |
-| `place` | 32 | `onPlace`: it was placed. After the template's own. Input `BlockPlaceCall`. |
+| `neighbor` | 1 | `neighborChanged`: um bloco vizinho mudou. Executa depois da lógica do modelo, se o bloco continuar no mesmo estado. A entrada é `BlockNeighborCall`. |
+| `tick` | 2 | `tick`: um tick agendado nessa posição foi executado. Executa depois da lógica do modelo. A entrada é `BlockTickCall`. |
+| `random_tick` | 4 | `randomTick`: o bloco recebeu um tick aleatório. Seus estados recebem ticks aleatórios. Executa depois da lógica do modelo. A entrada é `BlockTickCall`. |
+| `use` | 8 | `useWithoutItem` e `useItemOn`: um jogador usou o bloco. Executa antes da lógica do modelo. A entrada é `BlockUseCall`. |
+| `break` | 16 | `playerDestroy`: um jogador quebrou o bloco. Executa depois da lógica do modelo. A entrada é `BlockBreakCall`. |
+| `place` | 32 | `onPlace`: o bloco foi colocado. Executa depois da lógica do modelo. A entrada é `BlockPlaceCall`. |
 
 ### EntityCallback
 
-A custom entity type's callbacks, a bit each, as its definition's `callbacks` names them.
+Os callbacks de um tipo de entidade personalizado, um bit por callback, conforme os nomes em `callbacks` na definição.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `tick` | 1 | Its tick, after the template's own. Input `EntityTickCall`. |
-| `physics` | 2 | Its movement and physics. Input `EntityPhysicsCall`. Not called yet. |
-| `collide` | 4 | Its collision with other entities. Input `EntityCollideCall`. Not called yet. |
-| `interact` | 8 | A player's interaction with it, before the template's own. Input `EntityInteractCall`. |
-| `hurt` | 16 | Its hurt. Input `EntityHurtCall`. Not called yet. |
+| `tick` | 1 | Seu tick, depois do tick do modelo. A entrada é `EntityTickCall`. |
+| `physics` | 2 | Seu movimento e sua física. A entrada é `EntityPhysicsCall`. Ainda não é chamado. |
+| `collide` | 4 | A colisão com outras entidades. A entrada é `EntityCollideCall`. Ainda não é chamado. |
+| `interact` | 8 | A interação de um jogador com a entidade, antes da lógica do modelo. A entrada é `EntityInteractCall`. |
+| `hurt` | 16 | O dano que recebe. A entrada é `EntityHurtCall`. Ainda não é chamado. |
 
 ### GoalSelector
 
-Which of a mob's goal selectors a goal edit is for.
+A qual seletor de objetivos de uma criatura se aplica uma edição de objetivo.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `goals` | 0 | Its goals, `goalSelector`. |
-| `targets` | 1 | Its target goals, `targetSelector`. |
+| `goals` | 0 | Seus objetivos de comportamento, `goalSelector`. |
+| `targets` | 1 | Seus objetivos de seleção de alvos, `targetSelector`. |
 
 ### GoalPhase
 
-What a mob's goal selector asks a plugin goal in `mob_ai`'s `goal` op.
+O que o seletor de objetivos de uma criatura pede a um objetivo do plugin na operação `goal` de `mob_ai`.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `can_use` | 0 | Whether it can start, `canUse`. |
-| `can_continue` | 1 | Whether it can go on running, `canContinueToUse`. |
-| `start` | 2 | It starts, `start`. |
-| `stop` | 3 | It stops, `stop`. |
-| `tick` | 4 | It runs this tick, `tick`. |
+| `can_use` | 0 | Se pode começar, `canUse`. |
+| `can_continue` | 1 | Se pode continuar executando, `canContinueToUse`. |
+| `start` | 2 | Começa, `start`. |
+| `stop` | 3 | Para, `stop`. |
+| `tick` | 4 | Executa neste tick, `tick`. |
 
 ### MoveCause
 
-Why a player moved.
+Por que um jogador se moveu.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `walk` | 0 | The player's own movement. |
-| `teleport` | 1 | A teleport. |
-| `vehicle` | 2 | A vehicle they ride. |
-| `pushed` | 3 | Pushed by an entity, a piston or water. |
+| `walk` | 0 | O movimento do próprio jogador. |
+| `teleport` | 1 | Um teletransporte. |
+| `vehicle` | 2 | Um veículo em que o jogador está montado. |
+| `pushed` | 3 | Empurrado por uma entidade, um pistão ou pela água. |
 
 ### Adoption
 
-How a hot restart carried a player over.
+Como o jogador foi transferido durante uma reinicialização a quente.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `kept` | 0 | Kept in play on the same connection. |
-| `reconfigured` | 1 | Kept on the same connection, sent through configuration again. |
-| `transferred` | 2 | Sent away by a transfer and back on a new connection. |
+| `kept` | 0 | Continua em jogo na mesma conexão. |
+| `reconfigured` | 1 | Mantém a conexão e passa pela configuração novamente. |
+| `transferred` | 2 | É enviado por uma transferência e volta em uma nova conexão. |
 
 ### Hand
 
-Which hand an interaction uses.
+Qual mão é usada em uma interação.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `main` | 0 | The main hand. |
-| `off` | 1 | The off hand. |
+| `main` | 0 | A mão principal. |
+| `off` | 1 | A mão secundária. |
 
 ### Face
 
-A block face.
+Uma face de um bloco.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
@@ -341,115 +341,115 @@ A block face.
 
 ### ClickAction
 
-What an inventory click does, as vanilla's click types.
+O que um clique no inventário faz, conforme os tipos de clique do vanilla.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `pickup` | 0 | Pick up or put down. |
-| `quick_move` | 1 | Shift-click. |
-| `swap` | 2 | Swap with a hotbar slot or the off hand. |
-| `clone` | 3 | Middle-click clone, in creative mode. |
-| `throw` | 4 | Drop. |
-| `quick_craft` | 5 | Drag across slots. |
-| `pickup_all` | 6 | Double-click to collect. |
+| `pickup` | 0 | Pegar ou colocar. |
+| `quick_move` | 1 | Clique com Shift. |
+| `swap` | 2 | Trocar com um espaço da barra rápida ou com a mão secundária. |
+| `clone` | 3 | Clonar com o botão do meio no modo criativo. |
+| `throw` | 4 | Soltar. |
+| `quick_craft` | 5 | Arrastar por vários espaços. |
+| `pickup_all` | 6 | Clique duplo para coletar. |
 
 ### SpawnReason
 
-Why an entity spawned.
+Por que uma entidade foi gerada.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `natural` | 0 | Natural spawning. |
-| `spawner` | 1 | A spawner or trial spawner. |
-| `spawn_egg` | 2 | A spawn egg. |
-| `breeding` | 3 | Breeding. |
-| `command` | 4 | A command. |
-| `plugin` | 5 | A plugin. |
-| `chunk_generation` | 6 | Chunk generation. |
-| `structure` | 7 | A structure. |
-| `conversion` | 8 | Another entity converting, such as a zombie villager curing. |
-| `other` | 9 | Anything else. |
+| `natural` | 0 | Geração natural. |
+| `spawner` | 1 | Um gerador ou gerador de desafio. |
+| `spawn_egg` | 2 | Um ovo gerador. |
+| `breeding` | 3 | Reprodução. |
+| `command` | 4 | Um comando. |
+| `plugin` | 5 | Um plugin. |
+| `chunk_generation` | 6 | Geração de chunks. |
+| `structure` | 7 | Uma estrutura. |
+| `conversion` | 8 | A conversão de outra entidade, como ao curar um aldeão zumbi. |
+| `other` | 9 | Qualquer outro caso. |
 
 ### WorldgenStage
 
-The chunk generation stages a worldgen provider can replace or wrap.
+As etapas da geração de chunks que um provedor de geração do mundo pode substituir ou envolver.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `structure_starts` | 0 | Places structure starts. |
-| `biomes` | 1 | Fills the biome buffers. |
-| `terrain` | 2 | Fills the block-state buffers with the base terrain. |
-| `surface` | 3 | Applies surface rules. |
-| `carvers` | 4 | Carves caves and canyons. |
-| `features` | 5 | Places features and structure pieces. |
-| `initial_mobs` | 6 | Spawns the chunk's first mobs. |
+| `structure_starts` | 0 | Posiciona pontos de início de estruturas. |
+| `biomes` | 1 | Preenche os buffers de biomas. |
+| `terrain` | 2 | Preenche os buffers de estados de bloco com o terreno base. |
+| `surface` | 3 | Aplica as regras de superfície. |
+| `carvers` | 4 | Escava cavernas e cânions. |
+| `features` | 5 | Posiciona elementos do terreno e peças de estruturas. |
+| `initial_mobs` | 6 | Gera as primeiras criaturas do chunk. |
 
 ### PathType
 
-What pathfinding makes of a block, vanilla's `PathType`, in its order. Each value's default malus is given in brackets.
+Como a busca de caminhos interpreta um bloco, na mesma ordem de `PathType` no vanilla. A penalidade padrão de cada valor aparece entre parênteses.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `blocked` | 0 | `BLOCKED`, a block a mob can't pass (-1). |
-| `open` | 1 | `OPEN`, air or a block it can pass through (0). |
-| `walkable` | 2 | `WALKABLE`, an open block it can stand in, over a solid one (0). |
+| `blocked` | 0 | `BLOCKED`, um bloco que a criatura não pode atravessar (-1). |
+| `open` | 1 | `OPEN`, ar ou um bloco que a criatura pode atravessar (0). |
+| `walkable` | 2 | `WALKABLE`, um bloco aberto sobre um sólido em que a criatura pode ficar em pé (0). |
 | `walkable_door` | 3 | `WALKABLE_DOOR` (0). |
-| `drop_down` | 4 | `DROP_DOWN`, a trapdoor, lily pad or big dripleaf (0). |
+| `drop_down` | 4 | `DROP_DOWN`, um alçapão, uma vitória-régia ou uma gotejafolha grande (0). |
 | `powder_snow` | 5 | `POWDER_SNOW` (-1). |
-| `on_top_of_powder_snow` | 6 | `ON_TOP_OF_POWDER_SNOW`, an open block over powder snow (0). |
-| `fence` | 7 | `FENCE`, a fence, wall or shut fence gate (-1). |
+| `on_top_of_powder_snow` | 6 | `ON_TOP_OF_POWDER_SNOW`, um bloco aberto acima de neve fofa (0). |
+| `fence` | 7 | `FENCE`, uma cerca, um muro ou um portão de cerca fechado (-1). |
 | `lava` | 8 | `LAVA` (-1). |
 | `water` | 9 | `WATER` (8). |
-| `water_border` | 10 | `WATER_BORDER`, an open block beside water (8). |
+| `water_border` | 10 | `WATER_BORDER`, um bloco aberto ao lado da água (8). |
 | `rail` | 11 | `RAIL` (0). |
 | `unpassable_rail` | 12 | `UNPASSABLE_RAIL` (-1). |
-| `fire_in_neighbor` | 13 | `FIRE_IN_NEIGHBOR`, an open block beside fire or lava (8). |
-| `fire` | 14 | `FIRE`, fire, lava, a magma block, a lava cauldron or a lit campfire (16). |
-| `damaging_in_neighbor` | 15 | `DAMAGING_IN_NEIGHBOR`, an open block beside a damaging one (8). |
-| `damaging` | 16 | `DAMAGING`, a cactus or sweet berry bush (-1). |
+| `fire_in_neighbor` | 13 | `FIRE_IN_NEIGHBOR`, um bloco aberto ao lado de fogo ou lava (8). |
+| `fire` | 14 | `FIRE`, fogo, lava, um bloco de magma, um caldeirão com lava ou uma fogueira acesa (16). |
+| `damaging_in_neighbor` | 15 | `DAMAGING_IN_NEIGHBOR`, um bloco aberto ao lado de um que causa dano (8). |
+| `damaging` | 16 | `DAMAGING`, um cacto ou arbusto de frutas doces (-1). |
 | `door_open` | 17 | `DOOR_OPEN` (0). |
-| `door_wood_closed` | 18 | `DOOR_WOOD_CLOSED`, a shut door opened by hand (-1). |
-| `door_iron_closed` | 19 | `DOOR_IRON_CLOSED`, a shut door that isn't (-1). |
-| `breach` | 20 | `BREACH`, air over water that a dolphin may leap through (4). |
+| `door_wood_closed` | 18 | `DOOR_WOOD_CLOSED`, uma porta fechada que pode ser aberta à mão (-1). |
+| `door_iron_closed` | 19 | `DOOR_IRON_CLOSED`, uma porta fechada que não pode ser aberta à mão (-1). |
+| `breach` | 20 | `BREACH`, ar acima da água por onde um golfinho pode saltar (4). |
 | `leaves` | 21 | `LEAVES` (-1). |
-| `sticky` | 22 | `STICKY`, a honey block (8). |
-| `avoid_in_air` | 23 | `AVOID_IN_AIR`, cocoa (0). |
-| `damage_cautious` | 24 | `DAMAGE_CAUTIOUS`, a wither rose or pointed dripstone (0). |
-| `on_top_of_drop_down` | 25 | `ON_TOP_OF_DROP_DOWN`, an open block over a drop-down one (0). |
+| `sticky` | 22 | `STICKY`, um bloco de mel (8). |
+| `avoid_in_air` | 23 | `AVOID_IN_AIR`, cacau (0). |
+| `damage_cautious` | 24 | `DAMAGE_CAUTIOUS`, uma rosa do Wither ou um espeleotema pontiagudo (0). |
+| `on_top_of_drop_down` | 25 | `ON_TOP_OF_DROP_DOWN`, um bloco aberto acima de um bloco pelo qual se pode cair (0). |
 | `big_mobs_close_to_danger` | 26 | `BIG_MOBS_CLOSE_TO_DANGER` (4). |
 
 ### HitCooldown
 
-What a hit does against its victim's damage cooldown, the answer of `combat`'s `invulnerability` op.
+Como um golpe lida com a recarga de dano da vítima. É a resposta da operação `invulnerability` de `combat`.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `ignore` | 0 | Nothing: the hit is dropped. |
-| `excess` | 1 | Only the damage past the hit that began the cooldown, with no knockback, hurt animation or new cooldown. |
-| `full` | 2 | All of it, with knockback and the hurt animation, starting a new cooldown. |
+| `ignore` | 0 | Nenhum: o golpe é descartado. |
+| `excess` | 1 | Apenas o dano que excede o do golpe que iniciou a recarga, sem repulsão, animação de dano ou nova recarga. |
+| `full` | 2 | Aplica todo o dano, com repulsão e animação de dano, e inicia uma nova recarga. |
 
 ### KnockbackKind
 
-What pushes a victim, in `combat`'s `knockback` op.
+O que empurra a vítima na operação `knockback` de `combat`.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `hurt` | 0 | A hurt's own knockback, 0.4 back from where the damage came from or along a projectile's way, as a spear's stab gives too. |
-| `attack` | 1 | A melee attack's extra knockback, from the attacker's `attack_knockback`, its weapon or its sprint, or a goat's ram or a nautilus's charge. |
-| `sweep` | 2 | A sweep attack's push of each entity it sweeps. |
-| `shield` | 3 | The push a player takes from a hit their shield blocks part of. |
-| `projectile` | 4 | An arrow's or trident's knockback from its weapon. |
-| `explosion` | 5 | An explosion's push. |
+| `hurt` | 0 | O repulsão do próprio dano, de 0,4 na direção oposta à origem do dano ou no sentido do projétil. Uma estocada de lança também causa esse efeito. |
+| `attack` | 1 | A repulsão adicional de um ataque corpo a corpo, causada por `attack_knockback`, pela arma ou corrida do atacante, ou pela investida de uma cabra ou de um náutilo. |
+| `sweep` | 2 | O impulso que um ataque de varredura aplica a cada entidade atingida. |
+| `shield` | 3 | O impulso que o jogador recebe de um golpe parcialmente bloqueado pelo escudo. |
+| `projectile` | 4 | A repulsão de uma flecha ou de um tridente causada pela arma. |
+| `explosion` | 5 | O impulso de uma explosão. |
 
 ### BlockRuleAction
 
-What a block does in place of its own code, the `action` of a `BlockRuleAnswer`.
+O que um bloco faz em vez de executar seu próprio código, a `action` de uma `BlockRuleAnswer`.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `vanilla` | 0 | Its own code runs, as with no claim. |
-| `keep` | 1 | Nothing runs, and the block stays as it is. |
-| `set` | 2 | The block becomes the answer's state, and nothing else runs. |
+| `vanilla` | 0 | O código do próprio sistema roda, como se nenhum provedor o assumisse. |
+| `keep` | 1 | Nada roda e o bloco permanece como está. |
+| `set` | 2 | O bloco assume o estado indicado na resposta e nada mais é executado. |
 
 ## Layouts {#layouts}
 

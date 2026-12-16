@@ -13,443 +13,443 @@ description: calcite_v1 的枚举及批量记录布局。
 
 ### LogLevel
 
-How severe a log line is.
+日志行的严重程度。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `trace` | 0 | Detail for tracing a problem. |
-| `debug` | 1 | Detail for debugging. |
-| `info` | 2 | Normal operation. |
-| `warn` | 3 | Something the operator should look at. |
-| `error` | 4 | Something failed. |
+| `trace` | 0 | 追踪问题的细节。 |
+| `debug` | 1 | 调试细节。 |
+| `info` | 2 | 正常运行。 |
+| `warn` | 3 | 需要管理员关注。 |
+| `error` | 4 | 有操作失败。 |
 
 ### GameMode
 
-A player's game mode.
+玩家的游戏模式。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `survival` | 0 | Survival. |
-| `creative` | 1 | Creative. |
-| `adventure` | 2 | Adventure. |
-| `spectator` | 3 | Spectator. |
+| `survival` | 0 | 生存模式。 |
+| `creative` | 1 | 创造模式。 |
+| `adventure` | 2 | 冒险模式。 |
+| `spectator` | 3 | 旁观模式。 |
 
 ### Registry
 
-The registries a namespaced ID is resolved in or registered into.
+解析或注册命名空间标识符的注册表。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `block` | 0 | Blocks. |
-| `item` | 1 | Items. |
-| `entity_type` | 2 | Entity types. |
-| `block_entity_type` | 3 | Block entity types. |
-| `fluid` | 4 | Fluids. |
-| `biome` | 5 | Biomes. |
-| `dimension_type` | 6 | Dimension types. |
-| `sound_event` | 7 | Sound events. |
-| `particle_type` | 8 | Particle types. |
-| `mob_effect` | 9 | Mob effects. |
-| `enchantment` | 10 | Enchantments. |
-| `data_component_type` | 11 | Data component types, with their wire and NBT codecs. |
-| `menu` | 12 | Menu (screen) types. |
-| `recipe_type` | 13 | Recipe types. |
-| `recipe_serializer` | 14 | Recipe serializers. |
-| `command_argument_type` | 15 | Command argument types. |
-| `damage_type` | 16 | Damage types. |
-| `potion` | 17 | Potions. |
-| `attribute` | 18 | Entity attributes. |
-| `game_event` | 19 | Game events, such as sculk vibrations. |
-| `density_function` | 20 | Worldgen density functions. |
-| `structure` | 21 | Worldgen structures. |
-| `loot_table` | 22 | Loot tables. |
-| `dimension` | 23 | Dimensions (level stems). |
-| `villager_profession` | 24 | Villager professions. |
+| `block` | 0 | 方块。 |
+| `item` | 1 | 物品。 |
+| `entity_type` | 2 | 实体类型。 |
+| `block_entity_type` | 3 | 方块实体类型。 |
+| `fluid` | 4 | 流体。 |
+| `biome` | 5 | 生物群系。 |
+| `dimension_type` | 6 | 维度类型。 |
+| `sound_event` | 7 | 声音事件。 |
+| `particle_type` | 8 | 粒子类型。 |
+| `mob_effect` | 9 | 生物状态效果。 |
+| `enchantment` | 10 | 魔咒。 |
+| `data_component_type` | 11 | 数据组件类型，以及各自的网络和 NBT 编解码器。 |
+| `menu` | 12 | 菜单（界面）类型。 |
+| `recipe_type` | 13 | 配方类型。 |
+| `recipe_serializer` | 14 | 配方序列化器。 |
+| `command_argument_type` | 15 | 命令参数类型。 |
+| `damage_type` | 16 | 伤害类型。 |
+| `potion` | 17 | 药水。 |
+| `attribute` | 18 | 实体属性。 |
+| `game_event` | 19 | 游戏事件，例如幽匿振动。 |
+| `density_function` | 20 | 世界生成用的密度函数。 |
+| `structure` | 21 | 世界生成用的结构。 |
+| `loot_table` | 22 | 战利品表。 |
+| `dimension` | 23 | 维度（level stem）。 |
+| `villager_profession` | 24 | 村民职业。 |
 
 ### Heightmap
 
-Vanilla's heightmap types.
+原版的高度图类型。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `world_surface_wg` | 0 | The highest non-air block, during generation. |
-| `world_surface` | 1 | The highest non-air block. |
-| `ocean_floor_wg` | 2 | The highest motion-blocking block, during generation. |
-| `ocean_floor` | 3 | The highest motion-blocking block. |
-| `motion_blocking` | 4 | The highest block that blocks motion or holds a fluid. |
-| `motion_blocking_no_leaves` | 5 | As `motion_blocking`, leaving out leaves. |
+| `world_surface_wg` | 0 | 生成过程中最高的非空气方块。 |
+| `world_surface` | 1 | 最高的非空气方块。 |
+| `ocean_floor_wg` | 2 | 生成过程中阻挡移动的最高方块。 |
+| `ocean_floor` | 3 | 阻挡移动的最高方块。 |
+| `motion_blocking` | 4 | 阻挡移动或含有流体的最高方块。 |
+| `motion_blocking_no_leaves` | 5 | 与 `motion_blocking` 相同，但不计树叶。 |
 
 ### BlockUpdate
 
-How a block change is applied, as vanilla's `setBlock` flags. The usual value is `neighbors` plus `clients`. 位集合。
+以原版 `setBlock` 标志表示如何应用方块变更。通常同时使用 `neighbors` 和 `clients`。 位集合。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `neighbors` | 1 | Update neighboring blocks. |
-| `clients` | 2 | Send the change to clients. |
-| `invisible` | 4 | Don't re-render on clients. |
-| `immediate` | 8 | Re-render on clients at once. |
-| `known_shape` | 16 | Skip neighbor shape updates. |
-| `suppress_drops` | 32 | Drop nothing from a block that is replaced. |
-| `move_by_piston` | 64 | The block is being moved by a piston. |
-| `skip_shape_update_on_wire` | 128 | Skip redstone wire's shape updates around the block. |
-| `skip_block_entity_sideeffects` | 256 | The block entity taken away does nothing as it goes: a container doesn't drop what it holds. |
-| `skip_on_place` | 512 | Don't run the new block's `onPlace`. |
+| `neighbors` | 1 | 更新相邻方块。 |
+| `clients` | 2 | 向客户端发送变更。 |
+| `invisible` | 4 | 不在客户端重新渲染。 |
+| `immediate` | 8 | 立即在客户端重新渲染。 |
+| `known_shape` | 16 | 跳过相邻方块的形状更新。 |
+| `suppress_drops` | 32 | 被替换的方块不产生掉落物。 |
+| `move_by_piston` | 64 | 方块正由活塞移动。 |
+| `skip_shape_update_on_wire` | 128 | 跳过该方块周围的红石线形状更新。 |
+| `skip_block_entity_sideeffects` | 256 | 移除方块实体时不执行其移除逻辑，例如容器不会掉落其中的物品。 |
+| `skip_on_place` | 512 | 不运行新方块的 `onPlace`。 |
 
 ### Priority
 
-When a handler runs among others for the same event or packet. Within a priority, dependencies run first, then plugins in ID order.
+同一事件或数据包的多个处理器之间的运行顺序。优先级相同时，先运行依赖项，再按 ID 顺序运行插件。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `early` | 0 | First. Can change and cancel the outcome. |
-| `normal` | 1 | The default. Can change and cancel the outcome. |
-| `late` | 2 | After `normal`. Can change and cancel the outcome. |
-| `observe` | 3 | Last, seeing the final outcome. Can't change it. |
+| `early` | 0 | 最先运行。可以更改或取消结果。 |
+| `normal` | 1 | 默认优先级。可以更改或取消结果。 |
+| `late` | 2 | 在 `normal` 之后。可以更改或取消结果。 |
+| `observe` | 3 | 最后运行，可查看最终结果，但不能更改。 |
 
 ### PermissionDefault
 
-Who has a permission node when no permission provider says otherwise.
+没有权限提供方另作规定时，谁拥有某个权限节点。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `everyone` | 0 | Every player. |
-| `op_level_1` | 1 | Operators of level 1 and up. |
-| `op_level_2` | 2 | Operators of level 2 and up. |
-| `op_level_3` | 3 | Operators of level 3 and up. |
-| `op_level_4` | 4 | Operators of level 4. |
-| `nobody` | 5 | No one, until granted. |
+| `everyone` | 0 | 所有玩家。 |
+| `op_level_1` | 1 | 等级 1 及以上的管理员。 |
+| `op_level_2` | 2 | 等级 2 及以上的管理员。 |
+| `op_level_3` | 3 | 等级 3 及以上的管理员。 |
+| `op_level_4` | 4 | 等级 4 的管理员。 |
+| `nobody` | 5 | 在授予前无人拥有权限。 |
 
 ### DataOwner
 
-What a stored record belongs to and moves with (D36).
+存储记录归谁所有，并随谁迁移（D36）。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `global` | 0 | The plugin's global instance. The key is 0. |
-| `player` | 1 | A player, by player handle, stored by UUID. |
-| `entity` | 2 | An entity, by entity handle, stored by UUID. |
-| `chunk` | 3 | A chunk, by chunk handle, moving through region splits and merges. |
-| `world` | 4 | A world, by world handle. |
+| `global` | 0 | 插件的全局实例。键为 0。 |
+| `player` | 1 | 玩家，以玩家句柄标识，按 UUID 存储。 |
+| `entity` | 2 | 实体，以实体句柄标识，按 UUID 存储。 |
+| `chunk` | 3 | 以区块句柄标识的区块，随区域的拆分和合并迁移。 |
+| `world` | 4 | 世界，以世界句柄标识。 |
 
 ### Lifetime
 
-How long a stored record lasts.
+存储记录的保留期限。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `saved` | 0 | Saved beside the world with autosaves, at shutdown and in the rescue journal. |
-| `session` | 1 | Kept in memory until its owner goes away or the server stops, and carried through hot restarts. |
+| `saved` | 0 | 随自动保存和关服一同保存到世界旁，也写入救援日志。 |
+| `session` | 1 | 保存在内存中，直到所有者离开或服务器停止；热重启时会保留。 |
 
 ### TaskOwner
 
-What a scheduled task follows. It runs in whichever region its owner is in when it fires.
+计划任务随哪个对象迁移。任务触发时，在其所有者当时所在的区域内运行。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `global` | 0 | The global instance. The key is 0. |
-| `player` | 1 | A player, dropped when they log out. |
-| `entity` | 2 | An entity, dropped when it is removed. |
-| `chunk` | 3 | A chunk, dropped when it unloads. |
+| `global` | 0 | 全局实例。键为 0。 |
+| `player` | 1 | 玩家，在其登出时丢弃。 |
+| `entity` | 2 | 实体，在移除时丢弃。 |
+| `chunk` | 3 | 区块，在卸载时丢弃。 |
 
 ### MessageTarget
 
-Where a message goes. Messages are delivered at the barrier, in ascending sender ID then send order (D50).
+消息的去向。消息在同步屏障处投递，先按发送方 ID 升序，再按发送顺序（D50）。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `global` | 0 | The plugin's global instance. The key is 0. |
-| `player` | 1 | The region holding a player. |
-| `entity` | 2 | The region holding an entity. |
-| `chunk` | 3 | The region holding a chunk. |
+| `global` | 0 | 插件的全局实例。键为 0。 |
+| `player` | 1 | 玩家所在的区域。 |
+| `entity` | 2 | 实体所在的区域。 |
+| `chunk` | 3 | 区块所在的区域。 |
 
 ### ProviderMode
 
-How a provider claims a game system.
+提供方如何接管游戏系统。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `wrap` | 0 | Runs around the next provider, which it can call with `provider_call_next`. Wraps compose in priority order. |
-| `replace` | 1 | Replaces the system for its target outright. One plugin wins each target, and a conflict is logged and told to operators in chat. |
+| `wrap` | 0 | 包裹下一个提供方，可用 `provider_call_next` 调用它。多层包裹按优先级顺序组合。 |
+| `replace` | 1 | 完全替换目标所用的系统。每个目标只有一个胜出的插件；发生冲突时记录日志，并通过聊天通知管理员。 |
 
 ### VirtualKind
 
-The kinds of packet-only objects.
+仅存在于数据包中的对象类型。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `fake_block` | 0 | Blocks shown in place of the real ones. |
-| `fake_entity` | 1 | An entity, including display entities, that exists only in packets. |
-| `hologram` | 2 | Lines of text floating at a position. |
-| `boss_bar` | 3 | A boss bar. |
+| `fake_block` | 0 | 代替实际方块显示的方块。 |
+| `fake_entity` | 1 | 仅存在于数据包中的实体，包括展示实体。 |
+| `hologram` | 2 | 悬浮于指定位置的多行文本。 |
+| `boss_bar` | 3 | Boss 血条。 |
 | `scoreboard` | 4 | 在不更改世界计分板的情况下显示的侧栏计分项或队伍。 |
 | `tab_list` | 5 | 玩家的 Tab 列表中的一条虚拟条目。 |
-| `dialog` | 6 | A dialog screen. |
-| `camera` | 7 | A camera position the player sees from. |
-| `world_border` | 8 | A world border shown to the player alone. |
+| `dialog` | 6 | 对话框界面。 |
+| `camera` | 7 | 玩家观察场景时所处的摄像机位置。 |
+| `world_border` | 8 | 仅向该玩家显示的世界边界。 |
 
 ### FileOp
 
-What an async file operation does, inside the plugin's own folder.
+异步文件操作在插件自己的目录中执行的动作。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `read` | 0 | Reads the whole file. |
-| `write` | 1 | Replaces the file atomically. |
-| `append` | 2 | Appends to the file. |
-| `delete` | 3 | Removes the file. |
-| `list` | 4 | Lists a folder's names, one per line. |
+| `read` | 0 | 读取整个文件。 |
+| `write` | 1 | 以原子操作替换文件。 |
+| `append` | 2 | 追加到文件末尾。 |
+| `delete` | 3 | 删除文件。 |
+| `list` | 4 | 列出目录中的名称，每行一个。 |
 
 ### SocketKind
 
-The kinds of async sockets.
+异步套接字的类型。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `tcp` | 0 | A TCP connection. |
-| `udp` | 1 | A UDP socket. |
-| `websocket` | 2 | A WebSocket connection. |
+| `tcp` | 0 | TCP 连接。 |
+| `udp` | 1 | UDP 套接字。 |
+| `websocket` | 2 | WebSocket 连接。 |
 
 ### ProtocolState
 
-The protocol's connection states.
+协议的连接状态。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `handshake` | 0 | The handshake. |
-| `status` | 1 | Status pings. |
-| `login` | 2 | Login. |
-| `configuration` | 3 | Configuration. |
-| `play` | 4 | Play. |
+| `handshake` | 0 | 握手阶段。 |
+| `status` | 1 | 状态查询。 |
+| `login` | 2 | 登录阶段。 |
+| `configuration` | 3 | 配置阶段。 |
+| `play` | 4 | 游戏阶段。 |
 
 ### Direction
 
-Which way a packet travels.
+数据包传输的方向。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `serverbound` | 0 | From the client to the server. |
-| `clientbound` | 1 | From the server to the client. |
+| `serverbound` | 0 | 从客户端发往服务器。 |
+| `clientbound` | 1 | 从服务器发往客户端。 |
 
 ### CallKind
 
-Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read with `invocation_input`.
+宿主调用插件的 `calcite_v1_on_call` 的原因。如果有输入，用 `invocation_input` 读取。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `event` | 0 | An event. The target is the event ID. Only when this plugin subscribes to the same event at multiple priorities, the high 32 bits hold the priority plus one. The input is an NBT compound of event fields. |
-| `command` | 1 | A command. The target is the command handle and the input its arguments as an NBT compound. |
-| `task` | 2 | A task fired. The target is the callback number given to `task_schedule` and the input its captures. |
-| `message` | 3 | A message arrived. The target is its channel and the input its payload. |
-| `provider` | 4 | A provider operation. The target is the provider handle, or for `mob_ai`'s `goal` op the handle `goal_add` gave; the operation and input are as the provider's op says. |
-| `service` | 5 | Another plugin called an exported service. The target is the service handle. The input is the function index as a little-endian u32, the calling plugin's ID as a length byte and that many bytes, then the caller's input. A service checks the caller's ID before it acts for it. |
-| `async` | 6 | An async operation completed. The target is the callback number; read the result with `async_result`. |
-| `packet` | 7 | An intercepted packet. The target is the subscription handle; read it with `packet_read`. |
-| `config_task` | 8 | A configuration task step. The target is the task handle. At start, input is the client's NUL-separated channel list (possibly empty). On reply it is the channel as a protocol string followed by the payload. |
-| `reload` | 9 | The plugin was reloaded live, after its new version's `calcite_v1_on_load` succeeded and it took over. The target is 0 and the input the version it replaced, as UTF-8. |
-| `rpc` | 10 | A management server client called a method registered with `rpc_register`. The target is the method handle and the input the request's `params` as JSON text, empty when it has none. The result, set with `invocation_output`, is JSON text, and none answers `null`. A negative status answers error -32603, with the output text, at most 1 KiB, as its `data`, and isn't a fault, as a service's failure isn't; a panic or a budget stop answers it with no `data`. |
-| `callback` | 11 | A custom block's or entity type's callback, one its `callbacks` names, called on the plugin that registered the type. The target is the type's registry entry handle. The input is the callback's bit, a `BlockCallback` or `EntityCallback`, as a little-endian u32, then the layout that callback names. It runs on the tick thread, in the block's or entity's region, on the tick budget: `use`, `break` and `interact` as the player acts, an entity's `tick` as its turn ends, and a block's `neighbor`, `place`, `tick` and `random_tick` as the step that brought them about ends, in the order they were brought about. It can read the blocks of its region with `block_get`, `blocks_read` and `world_top_y`. The answer is empty, or for `use` and `interact` one byte, 1 when the plugin handled it and the template's own doesn't run, or for `neighbor`, `tick`, `random_tick` and `place` a little-endian u32 delay of 1 to 72000 ticks, which schedules a tick at the block's position when the block there is still that state. Any other answer is a failure, and a call that fails does nothing more. |
+| `event` | 0 | 事件。目标是事件 ID。仅当同一插件以多个优先级订阅同一事件时，高 32 位存储优先级加一。输入是包含事件字段的 NBT 复合标签。 |
+| `command` | 1 | 命令。目标是命令句柄，输入是存为 NBT 复合标签的命令参数。 |
+| `task` | 2 | 任务触发。目标是传给 `task_schedule` 的回调编号，输入是捕获的数据。 |
+| `message` | 3 | 收到消息。目标是频道，输入是消息的负载。 |
+| `provider` | 4 | 提供方操作。目标是提供方句柄；对于 `mob_ai` 的 `goal` 操作，目标改为 `goal_add` 返回的句柄。操作和输入由该提供方的操作定义。 |
+| `service` | 5 | 其他插件调用了导出的服务。目标是服务句柄。输入依次为小端 u32 函数索引、调用插件 ID 的单字节长度和对应字节，最后是调用方提供的输入。服务在为调用方执行操作前会检查其 ID。 |
+| `async` | 6 | 异步操作完成。目标是回调编号；用 `async_result` 读取结果。 |
+| `packet` | 7 | 被拦截的数据包。目标是订阅句柄；用 `packet_read` 读取数据包。 |
+| `config_task` | 8 | 配置任务的一步。目标是任务句柄。开始时，输入是客户端的频道列表，以 NUL 分隔，列表可以为空。回复时，输入是以协议字符串编码的频道，后接负载。 |
+| `reload` | 9 | 插件已热重载：新版的 `calcite_v1_on_load` 成功运行，且新版已经接管。目标为 0，输入是用 UTF-8 编码的旧版本号。 |
+| `rpc` | 10 | 管理服务器客户端调用了通过 `rpc_register` 注册的方法。目标是方法句柄，输入是请求的 `params` JSON 文本，没有参数时为空。用 `invocation_output` 设置的结果是 JSON 文本，未设置时回复 `null`。负状态码返回错误 -32603，将最多 1 KiB 的输出文本作为 `data`，与服务失败一样不算故障。发生 panic 或因预算耗尽而停止时，返回同一错误但不带 `data`。 |
+| `callback` | 11 | 由 `callbacks` 指定的自定义方块或实体类型回调，在注册该类型的插件中调用。目标是该类型的注册表条目句柄。输入先是以小端 u32 编码的 `BlockCallback` 或 `EntityCallback` 位，然后是该回调指定的布局。它在刻线程上、方块或实体所在的区域内运行，计入刻预算。玩家行动时运行 `use`、`break` 和 `interact`；实体回合结束时运行其 `tick`；触发步骤结束时，按触发顺序运行方块的 `neighbor`、`place`、`tick` 和 `random_tick`。可用 `block_get`、`blocks_read` 和 `world_top_y` 读取该区域内的方块。返回值可以为空；对于 `use` 和 `interact`，可以返回一个字节，值为 1 时表示插件已处理，不再运行模板自身的逻辑；对于 `neighbor`、`tick`、`random_tick` 和 `place`，可以返回小端 u32，表示延迟 1 到 72000 刻，在该位置仍为同一方块状态时安排一次刻更新。其他返回值均视为失败，失败后不再执行任何操作。 |
 
 ### BlockCallback
 
-A custom block's callbacks, a bit each, as its definition's `callbacks` names them: which of vanilla's block methods its plugin handles for it.
+自定义方块的回调，每种回调各占一位，由定义中的 `callbacks` 指定：它们决定该插件为该方块处理哪些原版方块方法。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `neighbor` | 1 | `neighborChanged`: a block beside it changed. After the template's own, while the block is still that state. Input `BlockNeighborCall`. |
-| `tick` | 2 | `tick`: a tick scheduled at its position ran. After the template's own. Input `BlockTickCall`. |
-| `random_tick` | 4 | `randomTick`: it got a random tick. Its states tick randomly. After the template's own. Input `BlockTickCall`. |
-| `use` | 8 | `useWithoutItem` and `useItemOn`: a player used it. Before the template's own. Input `BlockUseCall`. |
-| `break` | 16 | `playerDestroy`: a player broke it. After the template's own. Input `BlockBreakCall`. |
-| `place` | 32 | `onPlace`: it was placed. After the template's own. Input `BlockPlaceCall`. |
+| `neighbor` | 1 | `neighborChanged`：相邻方块发生变化。在模板自身逻辑之后，且方块仍为原状态时运行。输入为 `BlockNeighborCall`。 |
+| `tick` | 2 | `tick`：该位置上计划的刻更新已运行。在模板自身逻辑之后运行。输入为 `BlockTickCall`。 |
+| `random_tick` | 4 | `randomTick`：方块收到了随机刻更新。它的各个状态均可收到随机刻更新。在模板自身逻辑之后运行。输入为 `BlockTickCall`。 |
+| `use` | 8 | `useWithoutItem` 和 `useItemOn`：玩家使用了方块。在模板自身逻辑之前运行。输入为 `BlockUseCall`。 |
+| `break` | 16 | `playerDestroy`：玩家破坏了方块。在模板自身逻辑之后运行。输入为 `BlockBreakCall`。 |
+| `place` | 32 | `onPlace`：方块被放置。在模板自身逻辑之后运行。输入为 `BlockPlaceCall`。 |
 
 ### EntityCallback
 
-A custom entity type's callbacks, a bit each, as its definition's `callbacks` names them.
+自定义实体类型的回调，每种回调各占一位，由定义中的 `callbacks` 指定。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `tick` | 1 | Its tick, after the template's own. Input `EntityTickCall`. |
-| `physics` | 2 | Its movement and physics. Input `EntityPhysicsCall`. Not called yet. |
-| `collide` | 4 | Its collision with other entities. Input `EntityCollideCall`. Not called yet. |
-| `interact` | 8 | A player's interaction with it, before the template's own. Input `EntityInteractCall`. |
-| `hurt` | 16 | Its hurt. Input `EntityHurtCall`. Not called yet. |
+| `tick` | 1 | 实体的刻更新，在模板自身的刻更新后运行。输入为 `EntityTickCall`。 |
+| `physics` | 2 | 实体的移动和物理计算。输入为 `EntityPhysicsCall`。尚未调用。 |
+| `collide` | 4 | 与其他实体碰撞。输入为 `EntityCollideCall`。尚未调用。 |
+| `interact` | 8 | 玩家与它交互，在模板自身的处理之前。输入为 `EntityInteractCall`。 |
+| `hurt` | 16 | 实体受伤。输入为 `EntityHurtCall`。尚未调用。 |
 
 ### GoalSelector
 
-Which of a mob's goal selectors a goal edit is for.
+目标编辑针对生物的哪个目标选择器。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `goals` | 0 | Its goals, `goalSelector`. |
-| `targets` | 1 | Its target goals, `targetSelector`. |
+| `goals` | 0 | 其行为目标，即 `goalSelector`。 |
+| `targets` | 1 | 其目标选择行为，即 `targetSelector`。 |
 
 ### GoalPhase
 
-What a mob's goal selector asks a plugin goal in `mob_ai`'s `goal` op.
+在 `mob_ai` 的 `goal` 操作中，生物的目标选择器向插件目标请求的操作。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `can_use` | 0 | Whether it can start, `canUse`. |
-| `can_continue` | 1 | Whether it can go on running, `canContinueToUse`. |
-| `start` | 2 | It starts, `start`. |
-| `stop` | 3 | It stops, `stop`. |
-| `tick` | 4 | It runs this tick, `tick`. |
+| `can_use` | 0 | 是否可以启动，即 `canUse`。 |
+| `can_continue` | 1 | 是否可以继续运行，即 `canContinueToUse`。 |
+| `start` | 2 | 开始，即 `start`。 |
+| `stop` | 3 | 停止，即 `stop`。 |
+| `tick` | 4 | 在本刻运行，即 `tick`。 |
 
 ### MoveCause
 
-Why a player moved.
+玩家移动的原因。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `walk` | 0 | The player's own movement. |
-| `teleport` | 1 | A teleport. |
-| `vehicle` | 2 | A vehicle they ride. |
-| `pushed` | 3 | Pushed by an entity, a piston or water. |
+| `walk` | 0 | 玩家自身的移动。 |
+| `teleport` | 1 | 传送。 |
+| `vehicle` | 2 | 玩家乘坐的载具。 |
+| `pushed` | 3 | 受实体、活塞或水推动。 |
 
 ### Adoption
 
-How a hot restart carried a player over.
+热重启如何接续玩家。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `kept` | 0 | Kept in play on the same connection. |
-| `reconfigured` | 1 | Kept on the same connection, sent through configuration again. |
-| `transferred` | 2 | Sent away by a transfer and back on a new connection. |
+| `kept` | 0 | 在同一连接上保持游戏阶段。 |
+| `reconfigured` | 1 | 保留同一连接，重新进入配置阶段。 |
+| `transferred` | 2 | 通过转移离开，再经新连接返回。 |
 
 ### Hand
 
-Which hand an interaction uses.
+交互使用哪只手。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `main` | 0 | The main hand. |
-| `off` | 1 | The off hand. |
+| `main` | 0 | 主手。 |
+| `off` | 1 | 副手。 |
 
 ### Face
 
-A block face.
+方块的一个面。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `down` | 0 | -Y. |
-| `up` | 1 | +Y. |
-| `north` | 2 | -Z. |
-| `south` | 3 | +Z. |
-| `west` | 4 | -X. |
-| `east` | 5 | +X. |
+| `down` | 0 | -Y。 |
+| `up` | 1 | +Y。 |
+| `north` | 2 | -Z。 |
+| `south` | 3 | +Z。 |
+| `west` | 4 | -X。 |
+| `east` | 5 | +X。 |
 
 ### ClickAction
 
-What an inventory click does, as vanilla's click types.
+物品栏点击执行的动作，对应原版的点击类型。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `pickup` | 0 | Pick up or put down. |
-| `quick_move` | 1 | Shift-click. |
-| `swap` | 2 | Swap with a hotbar slot or the off hand. |
-| `clone` | 3 | Middle-click clone, in creative mode. |
-| `throw` | 4 | Drop. |
-| `quick_craft` | 5 | Drag across slots. |
-| `pickup_all` | 6 | Double-click to collect. |
+| `pickup` | 0 | 拿起或放下。 |
+| `quick_move` | 1 | 按住 Shift 点击。 |
+| `swap` | 2 | 与快捷栏槽位或副手交换。 |
+| `clone` | 3 | 创造模式下用中键复制。 |
+| `throw` | 4 | 丢弃。 |
+| `quick_craft` | 5 | 拖过多个槽位。 |
+| `pickup_all` | 6 | 双击收集。 |
 
 ### SpawnReason
 
-Why an entity spawned.
+实体生成的原因。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `natural` | 0 | Natural spawning. |
-| `spawner` | 1 | A spawner or trial spawner. |
-| `spawn_egg` | 2 | A spawn egg. |
-| `breeding` | 3 | Breeding. |
-| `command` | 4 | A command. |
-| `plugin` | 5 | A plugin. |
-| `chunk_generation` | 6 | Chunk generation. |
-| `structure` | 7 | A structure. |
-| `conversion` | 8 | Another entity converting, such as a zombie villager curing. |
-| `other` | 9 | Anything else. |
+| `natural` | 0 | 自然生成。 |
+| `spawner` | 1 | 刷怪笼或试炼刷怪笼。 |
+| `spawn_egg` | 2 | 刷怪蛋。 |
+| `breeding` | 3 | 繁殖。 |
+| `command` | 4 | 命令。 |
+| `plugin` | 5 | 插件。 |
+| `chunk_generation` | 6 | 区块生成。 |
+| `structure` | 7 | 结构。 |
+| `conversion` | 8 | 其他实体转化而来，例如僵尸村民被治愈。 |
+| `other` | 9 | 其他情况。 |
 
 ### WorldgenStage
 
-The chunk generation stages a worldgen provider can replace or wrap.
+世界生成提供方可以替换或包裹的区块生成阶段。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `structure_starts` | 0 | Places structure starts. |
-| `biomes` | 1 | Fills the biome buffers. |
-| `terrain` | 2 | Fills the block-state buffers with the base terrain. |
-| `surface` | 3 | Applies surface rules. |
-| `carvers` | 4 | Carves caves and canyons. |
-| `features` | 5 | Places features and structure pieces. |
-| `initial_mobs` | 6 | Spawns the chunk's first mobs. |
+| `structure_starts` | 0 | 放置结构起点。 |
+| `biomes` | 1 | 填充生物群系缓冲区。 |
+| `terrain` | 2 | 用基础地形填充方块状态缓冲区。 |
+| `surface` | 3 | 应用地表规则。 |
+| `carvers` | 4 | 雕刻洞穴和峡谷。 |
+| `features` | 5 | 放置地物和结构部件。 |
+| `initial_mobs` | 6 | 生成区块中的首批生物。 |
 
 ### PathType
 
-What pathfinding makes of a block, vanilla's `PathType`, in its order. Each value's default malus is given in brackets.
+寻路时如何看待方块，按原版 `PathType` 的顺序列出。括号内是各值的默认惩罚。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `blocked` | 0 | `BLOCKED`, a block a mob can't pass (-1). |
-| `open` | 1 | `OPEN`, air or a block it can pass through (0). |
-| `walkable` | 2 | `WALKABLE`, an open block it can stand in, over a solid one (0). |
-| `walkable_door` | 3 | `WALKABLE_DOOR` (0). |
-| `drop_down` | 4 | `DROP_DOWN`, a trapdoor, lily pad or big dripleaf (0). |
-| `powder_snow` | 5 | `POWDER_SNOW` (-1). |
-| `on_top_of_powder_snow` | 6 | `ON_TOP_OF_POWDER_SNOW`, an open block over powder snow (0). |
-| `fence` | 7 | `FENCE`, a fence, wall or shut fence gate (-1). |
-| `lava` | 8 | `LAVA` (-1). |
-| `water` | 9 | `WATER` (8). |
-| `water_border` | 10 | `WATER_BORDER`, an open block beside water (8). |
-| `rail` | 11 | `RAIL` (0). |
-| `unpassable_rail` | 12 | `UNPASSABLE_RAIL` (-1). |
-| `fire_in_neighbor` | 13 | `FIRE_IN_NEIGHBOR`, an open block beside fire or lava (8). |
-| `fire` | 14 | `FIRE`, fire, lava, a magma block, a lava cauldron or a lit campfire (16). |
-| `damaging_in_neighbor` | 15 | `DAMAGING_IN_NEIGHBOR`, an open block beside a damaging one (8). |
-| `damaging` | 16 | `DAMAGING`, a cactus or sweet berry bush (-1). |
-| `door_open` | 17 | `DOOR_OPEN` (0). |
-| `door_wood_closed` | 18 | `DOOR_WOOD_CLOSED`, a shut door opened by hand (-1). |
-| `door_iron_closed` | 19 | `DOOR_IRON_CLOSED`, a shut door that isn't (-1). |
-| `breach` | 20 | `BREACH`, air over water that a dolphin may leap through (4). |
-| `leaves` | 21 | `LEAVES` (-1). |
-| `sticky` | 22 | `STICKY`, a honey block (8). |
-| `avoid_in_air` | 23 | `AVOID_IN_AIR`, cocoa (0). |
-| `damage_cautious` | 24 | `DAMAGE_CAUTIOUS`, a wither rose or pointed dripstone (0). |
-| `on_top_of_drop_down` | 25 | `ON_TOP_OF_DROP_DOWN`, an open block over a drop-down one (0). |
-| `big_mobs_close_to_danger` | 26 | `BIG_MOBS_CLOSE_TO_DANGER` (4). |
+| `blocked` | 0 | `BLOCKED`，生物无法通过的方块（-1）。 |
+| `open` | 1 | `OPEN`，空气或生物可通过的方块（0）。 |
+| `walkable` | 2 | `WALKABLE`，实心方块上方可供生物站立的空旷方块（0）。 |
+| `walkable_door` | 3 | `WALKABLE_DOOR`（0）。 |
+| `drop_down` | 4 | `DROP_DOWN`，活板门、睡莲或大型垂滴叶（0）。 |
+| `powder_snow` | 5 | `POWDER_SNOW`（-1）。 |
+| `on_top_of_powder_snow` | 6 | `ON_TOP_OF_POWDER_SNOW`，细雪上方的空旷方块（0）。 |
+| `fence` | 7 | `FENCE`，栅栏、墙或关闭的栅栏门（-1）。 |
+| `lava` | 8 | `LAVA`（-1）。 |
+| `water` | 9 | `WATER`（8）。 |
+| `water_border` | 10 | `WATER_BORDER`，紧邻水的空旷方块（8）。 |
+| `rail` | 11 | `RAIL`（0）。 |
+| `unpassable_rail` | 12 | `UNPASSABLE_RAIL`（-1）。 |
+| `fire_in_neighbor` | 13 | `FIRE_IN_NEIGHBOR`，紧邻火或熔岩的空旷方块（8）。 |
+| `fire` | 14 | `FIRE`，火、熔岩、岩浆块、装有熔岩的炼药锅或点燃的营火（16）。 |
+| `damaging_in_neighbor` | 15 | `DAMAGING_IN_NEIGHBOR`，紧邻伤害方块的空旷方块（8）。 |
+| `damaging` | 16 | `DAMAGING`，仙人掌或甜浆果丛（-1）。 |
+| `door_open` | 17 | `DOOR_OPEN`（0）。 |
+| `door_wood_closed` | 18 | `DOOR_WOOD_CLOSED`，可用手打开的关门（-1）。 |
+| `door_iron_closed` | 19 | `DOOR_IRON_CLOSED`，无法用手打开的关门（-1）。 |
+| `breach` | 20 | `BREACH`，海豚可以跃过的水面上方空气（4）。 |
+| `leaves` | 21 | `LEAVES`（-1）。 |
+| `sticky` | 22 | `STICKY`，蜂蜜块（8）。 |
+| `avoid_in_air` | 23 | `AVOID_IN_AIR`，可可果（0）。 |
+| `damage_cautious` | 24 | `DAMAGE_CAUTIOUS`，凋灵玫瑰或滴水石锥（0）。 |
+| `on_top_of_drop_down` | 25 | `ON_TOP_OF_DROP_DOWN`，可下落方块上方的空旷方块（0）。 |
+| `big_mobs_close_to_danger` | 26 | `BIG_MOBS_CLOSE_TO_DANGER`（4）。 |
 
 ### HitCooldown
 
-What a hit does against its victim's damage cooldown, the answer of `combat`'s `invulnerability` op.
+命中如何处理受击者的伤害冷却，即 `combat` 的 `invulnerability` 操作的返回值。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `ignore` | 0 | Nothing: the hit is dropped. |
-| `excess` | 1 | Only the damage past the hit that began the cooldown, with no knockback, hurt animation or new cooldown. |
-| `full` | 2 | All of it, with knockback and the hurt animation, starting a new cooldown. |
+| `ignore` | 0 | 无效果：忽略此次命中。 |
+| `excess` | 1 | 只应用超过启动冷却的那次命中的伤害部分，不产生击退、受伤动画或新的冷却。 |
+| `full` | 2 | 承受全部伤害，产生击退和受伤动画，并启动新的冷却。 |
 
 ### KnockbackKind
 
-What pushes a victim, in `combat`'s `knockback` op.
+在 `combat` 的 `knockback` 操作中，推动受击者的来源。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `hurt` | 0 | A hurt's own knockback, 0.4 back from where the damage came from or along a projectile's way, as a spear's stab gives too. |
-| `attack` | 1 | A melee attack's extra knockback, from the attacker's `attack_knockback`, its weapon or its sprint, or a goat's ram or a nautilus's charge. |
-| `sweep` | 2 | A sweep attack's push of each entity it sweeps. |
-| `shield` | 3 | The push a player takes from a hit their shield blocks part of. |
-| `projectile` | 4 | An arrow's or trident's knockback from its weapon. |
-| `explosion` | 5 | An explosion's push. |
+| `hurt` | 0 | 受伤本身产生的击退，从伤害来源向后或沿弹射物方向击退 0.4，长矛刺击也会产生同样的击退。 |
+| `attack` | 1 | 近战攻击额外产生的击退，来自攻击者的 `attack_knockback`、武器或疾跑，也包括山羊撞击或鹦鹉螺冲锋。 |
+| `sweep` | 2 | 横扫攻击对扫到的每个实体施加的推力。 |
+| `shield` | 3 | 玩家用盾牌挡住部分命中时受到的推力。 |
+| `projectile` | 4 | 弓箭或三叉戟由武器产生的击退。 |
+| `explosion` | 5 | 爆炸产生的推力。 |
 
 ### BlockRuleAction
 
-What a block does in place of its own code, the `action` of a `BlockRuleAnswer`.
+方块用来替代自身逻辑的行为，由 `BlockRuleAnswer` 的 `action` 指定。
 
 | 值 | 数字 | 含义 |
 | --- | --- | --- |
-| `vanilla` | 0 | Its own code runs, as with no claim. |
-| `keep` | 1 | Nothing runs, and the block stays as it is. |
-| `set` | 2 | The block becomes the answer's state, and nothing else runs. |
+| `vanilla` | 0 | 运行系统自身的代码，就像没有提供方接管一样。 |
+| `keep` | 1 | 不运行任何逻辑，方块保持原样。 |
+| `set` | 2 | 方块变为答案指定的状态，不运行其他逻辑。 |
 
 ## 布局 {#layouts}
 

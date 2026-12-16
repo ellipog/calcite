@@ -13,443 +13,443 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ### LogLevel
 
-How severe a log line is.
+ログ行の重大度。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `trace` | 0 | Detail for tracing a problem. |
-| `debug` | 1 | Detail for debugging. |
-| `info` | 2 | Normal operation. |
-| `warn` | 3 | Something the operator should look at. |
-| `error` | 4 | Something failed. |
+| `trace` | 0 | 問題を追跡するための詳細。 |
+| `debug` | 1 | デバッグ用の詳細。 |
+| `info` | 2 | 通常の動作。 |
+| `warn` | 3 | オペレーターが確認すべき内容。 |
+| `error` | 4 | 何かが失敗した。 |
 
 ### GameMode
 
-A player's game mode.
+プレイヤーのゲームモード。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `survival` | 0 | Survival. |
-| `creative` | 1 | Creative. |
-| `adventure` | 2 | Adventure. |
-| `spectator` | 3 | Spectator. |
+| `survival` | 0 | サバイバルモード。 |
+| `creative` | 1 | クリエイティブモード。 |
+| `adventure` | 2 | アドベンチャーモード。 |
+| `spectator` | 3 | スペクテイターモード。 |
 
 ### Registry
 
-The registries a namespaced ID is resolved in or registered into.
+名前空間付き ID の解決先または登録先となるレジストリ。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `block` | 0 | Blocks. |
-| `item` | 1 | Items. |
-| `entity_type` | 2 | Entity types. |
-| `block_entity_type` | 3 | Block entity types. |
-| `fluid` | 4 | Fluids. |
-| `biome` | 5 | Biomes. |
-| `dimension_type` | 6 | Dimension types. |
-| `sound_event` | 7 | Sound events. |
-| `particle_type` | 8 | Particle types. |
-| `mob_effect` | 9 | Mob effects. |
-| `enchantment` | 10 | Enchantments. |
-| `data_component_type` | 11 | Data component types, with their wire and NBT codecs. |
-| `menu` | 12 | Menu (screen) types. |
-| `recipe_type` | 13 | Recipe types. |
-| `recipe_serializer` | 14 | Recipe serializers. |
-| `command_argument_type` | 15 | Command argument types. |
-| `damage_type` | 16 | Damage types. |
-| `potion` | 17 | Potions. |
-| `attribute` | 18 | Entity attributes. |
-| `game_event` | 19 | Game events, such as sculk vibrations. |
-| `density_function` | 20 | Worldgen density functions. |
-| `structure` | 21 | Worldgen structures. |
-| `loot_table` | 22 | Loot tables. |
-| `dimension` | 23 | Dimensions (level stems). |
-| `villager_profession` | 24 | Villager professions. |
+| `block` | 0 | ブロック。 |
+| `item` | 1 | アイテム。 |
+| `entity_type` | 2 | エンティティの種類。 |
+| `block_entity_type` | 3 | ブロックエンティティの種類。 |
+| `fluid` | 4 | 流体。 |
+| `biome` | 5 | バイオーム。 |
+| `dimension_type` | 6 | ディメンションの種類。 |
+| `sound_event` | 7 | サウンドイベント。 |
+| `particle_type` | 8 | パーティクルの種類。 |
+| `mob_effect` | 9 | モブ効果。 |
+| `enchantment` | 10 | エンチャント。 |
+| `data_component_type` | 11 | データコンポーネント型と、その通信および NBT コーデック。 |
+| `menu` | 12 | メニュー（画面）の種類。 |
+| `recipe_type` | 13 | レシピの種類。 |
+| `recipe_serializer` | 14 | レシピのシリアライザー。 |
+| `command_argument_type` | 15 | コマンド引数の型。 |
+| `damage_type` | 16 | ダメージの種類。 |
+| `potion` | 17 | ポーション。 |
+| `attribute` | 18 | エンティティの属性。 |
+| `game_event` | 19 | スカルクの振動などのゲームイベント。 |
+| `density_function` | 20 | ワールド生成の密度関数。 |
+| `structure` | 21 | ワールド生成の構造物。 |
+| `loot_table` | 22 | ルートテーブル。 |
+| `dimension` | 23 | ディメンション（レベルステム）。 |
+| `villager_profession` | 24 | 村人の職業。 |
 
 ### Heightmap
 
-Vanilla's heightmap types.
+バニラの高さマップの種類。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `world_surface_wg` | 0 | The highest non-air block, during generation. |
-| `world_surface` | 1 | The highest non-air block. |
-| `ocean_floor_wg` | 2 | The highest motion-blocking block, during generation. |
-| `ocean_floor` | 3 | The highest motion-blocking block. |
-| `motion_blocking` | 4 | The highest block that blocks motion or holds a fluid. |
-| `motion_blocking_no_leaves` | 5 | As `motion_blocking`, leaving out leaves. |
+| `world_surface_wg` | 0 | 生成中の空気以外で最も高いブロック。 |
+| `world_surface` | 1 | 空気以外で最も高いブロック。 |
+| `ocean_floor_wg` | 2 | 生成中に移動を遮る最も高いブロック。 |
+| `ocean_floor` | 3 | 移動を遮る最も高いブロック。 |
+| `motion_blocking` | 4 | 移動を遮る、または流体を含む最も高いブロック。 |
+| `motion_blocking_no_leaves` | 5 | `motion_blocking` と同じだが、葉を除く。 |
 
 ### BlockUpdate
 
-How a block change is applied, as vanilla's `setBlock` flags. The usual value is `neighbors` plus `clients`. ビット集合です。
+ブロックの変更方法を、バニラの `setBlock` フラグで指定する。通常は `neighbors` と `clients` を併用する。 ビット集合です。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `neighbors` | 1 | Update neighboring blocks. |
-| `clients` | 2 | Send the change to clients. |
-| `invisible` | 4 | Don't re-render on clients. |
-| `immediate` | 8 | Re-render on clients at once. |
-| `known_shape` | 16 | Skip neighbor shape updates. |
-| `suppress_drops` | 32 | Drop nothing from a block that is replaced. |
-| `move_by_piston` | 64 | The block is being moved by a piston. |
-| `skip_shape_update_on_wire` | 128 | Skip redstone wire's shape updates around the block. |
-| `skip_block_entity_sideeffects` | 256 | The block entity taken away does nothing as it goes: a container doesn't drop what it holds. |
-| `skip_on_place` | 512 | Don't run the new block's `onPlace`. |
+| `neighbors` | 1 | 隣接ブロックを更新する。 |
+| `clients` | 2 | 変更をクライアントに送信する。 |
+| `invisible` | 4 | クライアントで再描画しない。 |
+| `immediate` | 8 | クライアントですぐに再描画する。 |
+| `known_shape` | 16 | 隣接ブロックの形状更新を省略する。 |
+| `suppress_drops` | 32 | 置き換えられるブロックのドロップを抑止する。 |
+| `move_by_piston` | 64 | ブロックはピストンで移動中。 |
+| `skip_shape_update_on_wire` | 128 | 周囲のレッドストーンワイヤーの形状更新を省略する。 |
+| `skip_block_entity_sideeffects` | 256 | 取り除かれるブロックエンティティは除去時の処理を実行しない。コンテナも中身をドロップしない。 |
+| `skip_on_place` | 512 | 新しいブロックの `onPlace` を実行しない。 |
 
 ### Priority
 
-When a handler runs among others for the same event or packet. Within a priority, dependencies run first, then plugins in ID order.
+同じイベントやパケットを処理するハンドラーの実行順。優先度が同じなら依存先を先に実行し、その後はプラグイン ID 順に実行する。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `early` | 0 | First. Can change and cancel the outcome. |
-| `normal` | 1 | The default. Can change and cancel the outcome. |
-| `late` | 2 | After `normal`. Can change and cancel the outcome. |
-| `observe` | 3 | Last, seeing the final outcome. Can't change it. |
+| `early` | 0 | 最初に実行する。結果の変更やキャンセルが可能。 |
+| `normal` | 1 | 既定の優先度。結果の変更やキャンセルが可能。 |
+| `late` | 2 | `normal` の後。結果の変更やキャンセルが可能。 |
+| `observe` | 3 | 最後に実行し、最終結果を参照する。結果は変更できない。 |
 
 ### PermissionDefault
 
-Who has a permission node when no permission provider says otherwise.
+権限プロバイダーによる上書きがない場合に、誰が権限ノードを持つか。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `everyone` | 0 | Every player. |
-| `op_level_1` | 1 | Operators of level 1 and up. |
-| `op_level_2` | 2 | Operators of level 2 and up. |
-| `op_level_3` | 3 | Operators of level 3 and up. |
-| `op_level_4` | 4 | Operators of level 4. |
-| `nobody` | 5 | No one, until granted. |
+| `everyone` | 0 | すべてのプレイヤー。 |
+| `op_level_1` | 1 | レベル 1 以上のオペレーター。 |
+| `op_level_2` | 2 | レベル 2 以上のオペレーター。 |
+| `op_level_3` | 3 | レベル 3 以上のオペレーター。 |
+| `op_level_4` | 4 | レベル 4 のオペレーター。 |
+| `nobody` | 5 | 権限が付与されるまで誰も持たない。 |
 
 ### DataOwner
 
-What a stored record belongs to and moves with (D36).
+保存したレコードが属し、それと一緒に移動する対象（D36）。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `global` | 0 | The plugin's global instance. The key is 0. |
-| `player` | 1 | A player, by player handle, stored by UUID. |
-| `entity` | 2 | An entity, by entity handle, stored by UUID. |
-| `chunk` | 3 | A chunk, by chunk handle, moving through region splits and merges. |
-| `world` | 4 | A world, by world handle. |
+| `global` | 0 | プラグインのグローバルインスタンス。キーは 0。 |
+| `player` | 1 | プレイヤー。プレイヤーハンドルで指定し、UUID で保存する。 |
+| `entity` | 2 | エンティティ。エンティティハンドルで指定し、UUID で保存する。 |
+| `chunk` | 3 | チャンクハンドルで指定するチャンク。リージョンの分割や結合に伴って移動する。 |
+| `world` | 4 | ワールド。ワールドハンドルで指定する。 |
 
 ### Lifetime
 
-How long a stored record lasts.
+保存したレコードの保持期間。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `saved` | 0 | Saved beside the world with autosaves, at shutdown and in the rescue journal. |
-| `session` | 1 | Kept in memory until its owner goes away or the server stops, and carried through hot restarts. |
+| `saved` | 0 | 自動保存時とサーバー終了時にワールドと一緒に保存され、救出ジャーナルにも記録される。 |
+| `session` | 1 | 所有者がいなくなるかサーバーが停止するまでメモリに保持され、ホット再起動でも引き継がれる。 |
 
 ### TaskOwner
 
-What a scheduled task follows. It runs in whichever region its owner is in when it fires.
+予約タスクが追従する対象。発火時に所有者がいるリージョンで実行する。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `global` | 0 | The global instance. The key is 0. |
-| `player` | 1 | A player, dropped when they log out. |
-| `entity` | 2 | An entity, dropped when it is removed. |
-| `chunk` | 3 | A chunk, dropped when it unloads. |
+| `global` | 0 | グローバルインスタンス。キーは 0。 |
+| `player` | 1 | プレイヤー。ログアウト時に破棄される。 |
+| `entity` | 2 | エンティティ。削除時に破棄される。 |
+| `chunk` | 3 | チャンク。アンロード時に破棄される。 |
 
 ### MessageTarget
 
-Where a message goes. Messages are delivered at the barrier, in ascending sender ID then send order (D50).
+メッセージの宛先。バリアで、送信者 ID の昇順、次に送信順で配信する（D50）。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `global` | 0 | The plugin's global instance. The key is 0. |
-| `player` | 1 | The region holding a player. |
-| `entity` | 2 | The region holding an entity. |
-| `chunk` | 3 | The region holding a chunk. |
+| `global` | 0 | プラグインのグローバルインスタンス。キーは 0。 |
+| `player` | 1 | プレイヤーがいるリージョン。 |
+| `entity` | 2 | エンティティがいるリージョン。 |
+| `chunk` | 3 | チャンクが属するリージョン。 |
 
 ### ProviderMode
 
-How a provider claims a game system.
+プロバイダーがゲームシステムを引き受ける方法。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `wrap` | 0 | Runs around the next provider, which it can call with `provider_call_next`. Wraps compose in priority order. |
-| `replace` | 1 | Replaces the system for its target outright. One plugin wins each target, and a conflict is logged and told to operators in chat. |
+| `wrap` | 0 | 次のプロバイダーを包み、`provider_call_next` で呼び出せる。ラッパーは優先度順に合成する。 |
+| `replace` | 1 | ターゲットのシステムを完全に置き換える。ターゲットごとに 1 つのプラグインだけが採用され、競合はログとオペレーター向けチャットで通知される。 |
 
 ### VirtualKind
 
-The kinds of packet-only objects.
+パケットにのみ存在するオブジェクトの種類。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `fake_block` | 0 | Blocks shown in place of the real ones. |
-| `fake_entity` | 1 | An entity, including display entities, that exists only in packets. |
-| `hologram` | 2 | Lines of text floating at a position. |
-| `boss_bar` | 3 | A boss bar. |
+| `fake_block` | 0 | 実際のブロックの代わりに表示されるブロック。 |
+| `fake_entity` | 1 | パケットにのみ存在するエンティティ。ディスプレイエンティティも含む。 |
+| `hologram` | 2 | 指定位置に浮かぶテキスト行。 |
+| `boss_bar` | 3 | ボスバー。 |
 | `scoreboard` | 4 | ワールドのスコアボードを変更せずに表示する、サイドバーの目標またはチーム。 |
 | `tab_list` | 5 | プレイヤーの Tab リストに表示する仮想エントリ 1 件。 |
-| `dialog` | 6 | A dialog screen. |
-| `camera` | 7 | A camera position the player sees from. |
-| `world_border` | 8 | A world border shown to the player alone. |
+| `dialog` | 6 | ダイアログ画面。 |
+| `camera` | 7 | プレイヤーの視点となるカメラの位置。 |
+| `world_border` | 8 | そのプレイヤーにだけ表示されるワールド境界。 |
 
 ### FileOp
 
-What an async file operation does, inside the plugin's own folder.
+プラグイン自身のフォルダー内で行う非同期ファイル操作。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `read` | 0 | Reads the whole file. |
-| `write` | 1 | Replaces the file atomically. |
-| `append` | 2 | Appends to the file. |
-| `delete` | 3 | Removes the file. |
-| `list` | 4 | Lists a folder's names, one per line. |
+| `read` | 0 | ファイル全体を読む。 |
+| `write` | 1 | ファイルをアトミックに置き換える。 |
+| `append` | 2 | ファイルの末尾に追記する。 |
+| `delete` | 3 | ファイルを削除する。 |
+| `list` | 4 | フォルダー内の名前を 1 行に 1 件ずつ列挙する。 |
 
 ### SocketKind
 
-The kinds of async sockets.
+非同期ソケットの種類。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `tcp` | 0 | A TCP connection. |
-| `udp` | 1 | A UDP socket. |
-| `websocket` | 2 | A WebSocket connection. |
+| `tcp` | 0 | TCP 接続。 |
+| `udp` | 1 | UDP ソケット。 |
+| `websocket` | 2 | WebSocket 接続。 |
 
 ### ProtocolState
 
-The protocol's connection states.
+プロトコルの接続状態。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `handshake` | 0 | The handshake. |
-| `status` | 1 | Status pings. |
-| `login` | 2 | Login. |
-| `configuration` | 3 | Configuration. |
-| `play` | 4 | Play. |
+| `handshake` | 0 | ハンドシェイク。 |
+| `status` | 1 | ステータス問い合わせ。 |
+| `login` | 2 | ログイン。 |
+| `configuration` | 3 | コンフィギュレーション。 |
+| `play` | 4 | プレイ。 |
 
 ### Direction
 
-Which way a packet travels.
+パケットが流れる方向。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `serverbound` | 0 | From the client to the server. |
-| `clientbound` | 1 | From the server to the client. |
+| `serverbound` | 0 | クライアントからサーバーへ。 |
+| `clientbound` | 1 | サーバーからクライアントへ。 |
 
 ### CallKind
 
-Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read with `invocation_input`.
+ホストがプラグインの `calcite_v1_on_call` を呼ぶ理由。入力があれば `invocation_input` で読む。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `event` | 0 | An event. The target is the event ID. Only when this plugin subscribes to the same event at multiple priorities, the high 32 bits hold the priority plus one. The input is an NBT compound of event fields. |
-| `command` | 1 | A command. The target is the command handle and the input its arguments as an NBT compound. |
-| `task` | 2 | A task fired. The target is the callback number given to `task_schedule` and the input its captures. |
-| `message` | 3 | A message arrived. The target is its channel and the input its payload. |
-| `provider` | 4 | A provider operation. The target is the provider handle, or for `mob_ai`'s `goal` op the handle `goal_add` gave; the operation and input are as the provider's op says. |
-| `service` | 5 | Another plugin called an exported service. The target is the service handle. The input is the function index as a little-endian u32, the calling plugin's ID as a length byte and that many bytes, then the caller's input. A service checks the caller's ID before it acts for it. |
-| `async` | 6 | An async operation completed. The target is the callback number; read the result with `async_result`. |
-| `packet` | 7 | An intercepted packet. The target is the subscription handle; read it with `packet_read`. |
-| `config_task` | 8 | A configuration task step. The target is the task handle. At start, input is the client's NUL-separated channel list (possibly empty). On reply it is the channel as a protocol string followed by the payload. |
-| `reload` | 9 | The plugin was reloaded live, after its new version's `calcite_v1_on_load` succeeded and it took over. The target is 0 and the input the version it replaced, as UTF-8. |
-| `rpc` | 10 | A management server client called a method registered with `rpc_register`. The target is the method handle and the input the request's `params` as JSON text, empty when it has none. The result, set with `invocation_output`, is JSON text, and none answers `null`. A negative status answers error -32603, with the output text, at most 1 KiB, as its `data`, and isn't a fault, as a service's failure isn't; a panic or a budget stop answers it with no `data`. |
-| `callback` | 11 | A custom block's or entity type's callback, one its `callbacks` names, called on the plugin that registered the type. The target is the type's registry entry handle. The input is the callback's bit, a `BlockCallback` or `EntityCallback`, as a little-endian u32, then the layout that callback names. It runs on the tick thread, in the block's or entity's region, on the tick budget: `use`, `break` and `interact` as the player acts, an entity's `tick` as its turn ends, and a block's `neighbor`, `place`, `tick` and `random_tick` as the step that brought them about ends, in the order they were brought about. It can read the blocks of its region with `block_get`, `blocks_read` and `world_top_y`. The answer is empty, or for `use` and `interact` one byte, 1 when the plugin handled it and the template's own doesn't run, or for `neighbor`, `tick`, `random_tick` and `place` a little-endian u32 delay of 1 to 72000 ticks, which schedules a tick at the block's position when the block there is still that state. Any other answer is a failure, and a call that fails does nothing more. |
+| `event` | 0 | イベント。ターゲットはイベント ID。同じプラグインが同じイベントを複数の優先度で購読した場合に限り、上位 32 ビットに優先度に 1 を足した値が入る。入力はイベントフィールドを収めた NBT コンパウンド。 |
+| `command` | 1 | コマンド。ターゲットはコマンドハンドルで、入力は NBT コンパウンド形式の引数。 |
+| `task` | 2 | タスクが発火した。ターゲットは `task_schedule` に渡したコールバック番号で、入力はキャプチャしたデータ。 |
+| `message` | 3 | メッセージを受信した。ターゲットはチャンネルで、入力はペイロード。 |
+| `provider` | 4 | プロバイダー操作。ターゲットはプロバイダーハンドル。ただし `mob_ai` の `goal` 操作では `goal_add` が返したハンドル。操作と入力はプロバイダーの操作定義に従う。 |
+| `service` | 5 | 別のプラグインがエクスポートされたサービスを呼んだ。ターゲットはサービスハンドル。入力はリトルエンディアン u32 の関数インデックス、1 バイトの長さとその長さのバイト列で表した呼び出し元のプラグイン ID、呼び出し元が渡した入力の順。サービスは処理の前に呼び出し元の ID を確認する。 |
+| `async` | 6 | 非同期操作が完了した。ターゲットはコールバック番号。`async_result` で結果を読む。 |
+| `packet` | 7 | 傍受したパケット。ターゲットは購読ハンドル。`packet_read` でパケットを読む。 |
+| `config_task` | 8 | コンフィギュレーションタスクのステップ。ターゲットはタスクハンドル。開始時の入力は NUL 区切りのクライアントのチャンネル一覧で、空の場合もある。応答時の入力はプロトコル形式の文字列で表したチャンネルと、それに続くペイロード。 |
+| `reload` | 9 | プラグインがホットリロードされた。新バージョンの `calcite_v1_on_load` が成功して処理を引き継いだ後に呼ばれる。ターゲットは 0、入力は置き換えられたバージョンを表す UTF-8。 |
+| `rpc` | 10 | 管理サーバーのクライアントが `rpc_register` で登録したメソッドを呼んだ。ターゲットはメソッドハンドルで、入力はリクエストの `params` の JSON テキスト。パラメーターがなければ空。`invocation_output` で設定した結果は JSON テキストで、未設定なら `null` を返す。負のステータスはエラー -32603 を返し、最大 1 KiB の出力テキストを `data` に入れる。サービスの失敗と同様にプラグインの障害とはならない。パニックや予算切れで停止した場合は `data` なしで同じエラーを返す。 |
+| `callback` | 11 | `callbacks` で指定されたカスタムブロックまたはエンティティ型のコールバック。この型を登録したプラグインで呼ばれる。ターゲットは型のレジストリエントリのハンドル。入力は `BlockCallback` または `EntityCallback` のビットを表すリトルエンディアン u32 と、そのコールバックが指定するレイアウト。ブロックまたはエンティティのリージョン内で、ティックスレッド上でティックの予算内で動く。プレイヤーが操作したときに `use`、`break`、`interact`、エンティティのターン終了時に `tick`、きっかけとなる処理の終了時にブロックの `neighbor`、`place`、`tick`、`random_tick` を発生順に実行する。`block_get`、`blocks_read`、`world_top_y` でリージョン内のブロックを読める。応答は空でもよい。`use` と `interact` は 1 バイトを返せる。値が 1 ならプラグインが処理済みで、テンプレート自身の処理は走らない。`neighbor`、`tick`、`random_tick`、`place` は 1 から 72000 ティックまでの遅延をリトルエンディアン u32 で返せる。その位置のブロックが同じ状態のままならティックを予約する。それ以外の応答は失敗となり、以降は何もしない。 |
 
 ### BlockCallback
 
-A custom block's callbacks, a bit each, as its definition's `callbacks` names them: which of vanilla's block methods its plugin handles for it.
+カスタムブロックのコールバック。定義の `callbacks` に名前を指定し、各コールバックに 1 ビットを割り当てる。プラグインが処理するバニラのブロックメソッドを表す。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `neighbor` | 1 | `neighborChanged`: a block beside it changed. After the template's own, while the block is still that state. Input `BlockNeighborCall`. |
-| `tick` | 2 | `tick`: a tick scheduled at its position ran. After the template's own. Input `BlockTickCall`. |
-| `random_tick` | 4 | `randomTick`: it got a random tick. Its states tick randomly. After the template's own. Input `BlockTickCall`. |
-| `use` | 8 | `useWithoutItem` and `useItemOn`: a player used it. Before the template's own. Input `BlockUseCall`. |
-| `break` | 16 | `playerDestroy`: a player broke it. After the template's own. Input `BlockBreakCall`. |
-| `place` | 32 | `onPlace`: it was placed. After the template's own. Input `BlockPlaceCall`. |
+| `neighbor` | 1 | `neighborChanged`：隣のブロックが変化した。テンプレート自身の処理の後、ブロックが同じ状態のままなら実行する。入力は `BlockNeighborCall`。 |
+| `tick` | 2 | `tick`：その位置に予約したティックが実行された。テンプレート自身の処理の後に実行する。入力は `BlockTickCall`。 |
+| `random_tick` | 4 | `randomTick`：ブロックがランダムティックを受けた。そのブロックの状態はランダムティックの対象となる。テンプレート自身の処理の後に実行する。入力は `BlockTickCall`。 |
+| `use` | 8 | `useWithoutItem` と `useItemOn`：プレイヤーがブロックを使った。テンプレート自身の処理より前に実行する。入力は `BlockUseCall`。 |
+| `break` | 16 | `playerDestroy`：プレイヤーがブロックを壊した。テンプレート自身の処理の後に実行する。入力は `BlockBreakCall`。 |
+| `place` | 32 | `onPlace`：ブロックが設置された。テンプレート自身の処理の後に実行する。入力は `BlockPlaceCall`。 |
 
 ### EntityCallback
 
-A custom entity type's callbacks, a bit each, as its definition's `callbacks` names them.
+カスタムエンティティ型のコールバック。定義の `callbacks` に名前を指定し、各コールバックに 1 ビットを割り当てる。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `tick` | 1 | Its tick, after the template's own. Input `EntityTickCall`. |
-| `physics` | 2 | Its movement and physics. Input `EntityPhysicsCall`. Not called yet. |
-| `collide` | 4 | Its collision with other entities. Input `EntityCollideCall`. Not called yet. |
-| `interact` | 8 | A player's interaction with it, before the template's own. Input `EntityInteractCall`. |
-| `hurt` | 16 | Its hurt. Input `EntityHurtCall`. Not called yet. |
+| `tick` | 1 | テンプレート自身のティック処理の後に実行するティック。入力は `EntityTickCall`。 |
+| `physics` | 2 | 移動と物理演算。入力は `EntityPhysicsCall`。現時点では呼ばれない。 |
+| `collide` | 4 | 他のエンティティとの衝突。入力は `EntityCollideCall`。現時点では呼ばれない。 |
+| `interact` | 8 | プレイヤーが操作したとき。テンプレート自身の処理より前に実行する。入力は `EntityInteractCall`。 |
+| `hurt` | 16 | 被ダメージ。入力は `EntityHurtCall`。現時点では呼ばれない。 |
 
 ### GoalSelector
 
-Which of a mob's goal selectors a goal edit is for.
+ゴールの編集がモブのどのゴールセレクターに対するものか。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `goals` | 0 | Its goals, `goalSelector`. |
-| `targets` | 1 | Its target goals, `targetSelector`. |
+| `goals` | 0 | 行動目標の `goalSelector`。 |
+| `targets` | 1 | ターゲット選択の `targetSelector`。 |
 
 ### GoalPhase
 
-What a mob's goal selector asks a plugin goal in `mob_ai`'s `goal` op.
+`mob_ai` の `goal` 操作で、モブのゴールセレクターがプラグインのゴールに要求する内容。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `can_use` | 0 | Whether it can start, `canUse`. |
-| `can_continue` | 1 | Whether it can go on running, `canContinueToUse`. |
-| `start` | 2 | It starts, `start`. |
-| `stop` | 3 | It stops, `stop`. |
-| `tick` | 4 | It runs this tick, `tick`. |
+| `can_use` | 0 | 実行を開始できるか。`canUse`。 |
+| `can_continue` | 1 | 実行を継続できるか。`canContinueToUse`。 |
+| `start` | 2 | 開始する。`start`。 |
+| `stop` | 3 | 停止する。`stop`。 |
+| `tick` | 4 | このティックで実行する。`tick`。 |
 
 ### MoveCause
 
-Why a player moved.
+プレイヤーが移動した理由。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `walk` | 0 | The player's own movement. |
-| `teleport` | 1 | A teleport. |
-| `vehicle` | 2 | A vehicle they ride. |
-| `pushed` | 3 | Pushed by an entity, a piston or water. |
+| `walk` | 0 | プレイヤー自身の移動。 |
+| `teleport` | 1 | テレポート。 |
+| `vehicle` | 2 | プレイヤーが乗っている乗り物。 |
+| `pushed` | 3 | エンティティ、ピストン、水に押される。 |
 
 ### Adoption
 
-How a hot restart carried a player over.
+ホット再起動がプレイヤーを引き継いだ方法。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `kept` | 0 | Kept in play on the same connection. |
-| `reconfigured` | 1 | Kept on the same connection, sent through configuration again. |
-| `transferred` | 2 | Sent away by a transfer and back on a new connection. |
+| `kept` | 0 | 同じ接続のままプレイ状態を維持する。 |
+| `reconfigured` | 1 | 同じ接続のまま、再びコンフィギュレーションを通る。 |
+| `transferred` | 2 | 転送で送り出され、新しい接続で戻った。 |
 
 ### Hand
 
-Which hand an interaction uses.
+操作に使う手。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `main` | 0 | The main hand. |
-| `off` | 1 | The off hand. |
+| `main` | 0 | メインハンド。 |
+| `off` | 1 | オフハンド。 |
 
 ### Face
 
-A block face.
+ブロックの面。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `down` | 0 | -Y. |
-| `up` | 1 | +Y. |
-| `north` | 2 | -Z. |
-| `south` | 3 | +Z. |
-| `west` | 4 | -X. |
-| `east` | 5 | +X. |
+| `down` | 0 | -Y。 |
+| `up` | 1 | +Y。 |
+| `north` | 2 | -Z。 |
+| `south` | 3 | +Z。 |
+| `west` | 4 | -X。 |
+| `east` | 5 | +X。 |
 
 ### ClickAction
 
-What an inventory click does, as vanilla's click types.
+インベントリのクリックが行う動作。バニラのクリックの種類に対応する。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `pickup` | 0 | Pick up or put down. |
-| `quick_move` | 1 | Shift-click. |
-| `swap` | 2 | Swap with a hotbar slot or the off hand. |
-| `clone` | 3 | Middle-click clone, in creative mode. |
-| `throw` | 4 | Drop. |
-| `quick_craft` | 5 | Drag across slots. |
-| `pickup_all` | 6 | Double-click to collect. |
+| `pickup` | 0 | 拾うか置く。 |
+| `quick_move` | 1 | Shift キーを押しながらクリックする。 |
+| `swap` | 2 | ホットバーのスロットまたはオフハンドと交換する。 |
+| `clone` | 3 | クリエイティブモードで中クリックして複製する。 |
+| `throw` | 4 | ドロップする。 |
+| `quick_craft` | 5 | スロットをまたいでドラッグする。 |
+| `pickup_all` | 6 | ダブルクリックして集める。 |
 
 ### SpawnReason
 
-Why an entity spawned.
+エンティティがスポーンした理由。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `natural` | 0 | Natural spawning. |
-| `spawner` | 1 | A spawner or trial spawner. |
-| `spawn_egg` | 2 | A spawn egg. |
-| `breeding` | 3 | Breeding. |
-| `command` | 4 | A command. |
-| `plugin` | 5 | A plugin. |
-| `chunk_generation` | 6 | Chunk generation. |
-| `structure` | 7 | A structure. |
-| `conversion` | 8 | Another entity converting, such as a zombie villager curing. |
-| `other` | 9 | Anything else. |
+| `natural` | 0 | 自然スポーン。 |
+| `spawner` | 1 | スポナーまたはトライアルスポナー。 |
+| `spawn_egg` | 2 | スポーンエッグ。 |
+| `breeding` | 3 | 繁殖。 |
+| `command` | 4 | コマンド。 |
+| `plugin` | 5 | プラグイン。 |
+| `chunk_generation` | 6 | チャンク生成。 |
+| `structure` | 7 | 構造物。 |
+| `conversion` | 8 | 別のエンティティからの変化。たとえば村人ゾンビの治療。 |
+| `other` | 9 | その他。 |
 
 ### WorldgenStage
 
-The chunk generation stages a worldgen provider can replace or wrap.
+ワールド生成プロバイダーが置き換えたり包んだりできるチャンク生成の段階。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `structure_starts` | 0 | Places structure starts. |
-| `biomes` | 1 | Fills the biome buffers. |
-| `terrain` | 2 | Fills the block-state buffers with the base terrain. |
-| `surface` | 3 | Applies surface rules. |
-| `carvers` | 4 | Carves caves and canyons. |
-| `features` | 5 | Places features and structure pieces. |
-| `initial_mobs` | 6 | Spawns the chunk's first mobs. |
+| `structure_starts` | 0 | 構造物の開始点を配置する。 |
+| `biomes` | 1 | バイオームのバッファーを埋める。 |
+| `terrain` | 2 | 基礎地形でブロック状態のバッファーを埋める。 |
+| `surface` | 3 | 地表ルールを適用する。 |
+| `carvers` | 4 | 洞窟や峡谷を掘る。 |
+| `features` | 5 | 地物や構造物のパーツを配置する。 |
+| `initial_mobs` | 6 | チャンクの最初のモブをスポーンする。 |
 
 ### PathType
 
-What pathfinding makes of a block, vanilla's `PathType`, in its order. Each value's default malus is given in brackets.
+経路探索でのブロックの扱い。バニラの `PathType` と同じ順序。括弧内は各値の既定のペナルティ。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `blocked` | 0 | `BLOCKED`, a block a mob can't pass (-1). |
-| `open` | 1 | `OPEN`, air or a block it can pass through (0). |
-| `walkable` | 2 | `WALKABLE`, an open block it can stand in, over a solid one (0). |
-| `walkable_door` | 3 | `WALKABLE_DOOR` (0). |
-| `drop_down` | 4 | `DROP_DOWN`, a trapdoor, lily pad or big dripleaf (0). |
-| `powder_snow` | 5 | `POWDER_SNOW` (-1). |
-| `on_top_of_powder_snow` | 6 | `ON_TOP_OF_POWDER_SNOW`, an open block over powder snow (0). |
-| `fence` | 7 | `FENCE`, a fence, wall or shut fence gate (-1). |
-| `lava` | 8 | `LAVA` (-1). |
-| `water` | 9 | `WATER` (8). |
-| `water_border` | 10 | `WATER_BORDER`, an open block beside water (8). |
-| `rail` | 11 | `RAIL` (0). |
-| `unpassable_rail` | 12 | `UNPASSABLE_RAIL` (-1). |
-| `fire_in_neighbor` | 13 | `FIRE_IN_NEIGHBOR`, an open block beside fire or lava (8). |
-| `fire` | 14 | `FIRE`, fire, lava, a magma block, a lava cauldron or a lit campfire (16). |
-| `damaging_in_neighbor` | 15 | `DAMAGING_IN_NEIGHBOR`, an open block beside a damaging one (8). |
-| `damaging` | 16 | `DAMAGING`, a cactus or sweet berry bush (-1). |
-| `door_open` | 17 | `DOOR_OPEN` (0). |
-| `door_wood_closed` | 18 | `DOOR_WOOD_CLOSED`, a shut door opened by hand (-1). |
-| `door_iron_closed` | 19 | `DOOR_IRON_CLOSED`, a shut door that isn't (-1). |
-| `breach` | 20 | `BREACH`, air over water that a dolphin may leap through (4). |
-| `leaves` | 21 | `LEAVES` (-1). |
-| `sticky` | 22 | `STICKY`, a honey block (8). |
-| `avoid_in_air` | 23 | `AVOID_IN_AIR`, cocoa (0). |
-| `damage_cautious` | 24 | `DAMAGE_CAUTIOUS`, a wither rose or pointed dripstone (0). |
-| `on_top_of_drop_down` | 25 | `ON_TOP_OF_DROP_DOWN`, an open block over a drop-down one (0). |
-| `big_mobs_close_to_danger` | 26 | `BIG_MOBS_CLOSE_TO_DANGER` (4). |
+| `blocked` | 0 | `BLOCKED`、モブが通過できないブロック（-1）。 |
+| `open` | 1 | `OPEN`、空気またはモブが通り抜けられるブロック（0）。 |
+| `walkable` | 2 | `WALKABLE`、固体ブロックの上にあり、モブが立てる開けたブロック（0）。 |
+| `walkable_door` | 3 | `WALKABLE_DOOR`（0）。 |
+| `drop_down` | 4 | `DROP_DOWN`、トラップドア、スイレンの葉、または大きなドリップリーフ（0）。 |
+| `powder_snow` | 5 | `POWDER_SNOW`（-1）。 |
+| `on_top_of_powder_snow` | 6 | `ON_TOP_OF_POWDER_SNOW`、粉雪の上にある開けたブロック（0）。 |
+| `fence` | 7 | `FENCE`、フェンス、塀、または閉じたフェンスゲート（-1）。 |
+| `lava` | 8 | `LAVA`（-1）。 |
+| `water` | 9 | `WATER`（8）。 |
+| `water_border` | 10 | `WATER_BORDER`、水に隣接した開けたブロック（8）。 |
+| `rail` | 11 | `RAIL`（0）。 |
+| `unpassable_rail` | 12 | `UNPASSABLE_RAIL`（-1）。 |
+| `fire_in_neighbor` | 13 | `FIRE_IN_NEIGHBOR`、火または溶岩に隣接した開けたブロック（8）。 |
+| `fire` | 14 | `FIRE`、火、溶岩、マグマブロック、溶岩入りの大釜、または火のついた焚き火（16）。 |
+| `damaging_in_neighbor` | 15 | `DAMAGING_IN_NEIGHBOR`、ダメージを与えるブロックに隣接した開けたブロック（8）。 |
+| `damaging` | 16 | `DAMAGING`、サボテンまたはスイートベリーの低木（-1）。 |
+| `door_open` | 17 | `DOOR_OPEN`（0）。 |
+| `door_wood_closed` | 18 | `DOOR_WOOD_CLOSED`、手で開けられる閉じたドア（-1）。 |
+| `door_iron_closed` | 19 | `DOOR_IRON_CLOSED`、手で開けられない閉じたドア（-1）。 |
+| `breach` | 20 | `BREACH`、イルカが飛び出せる水面上の空気（4）。 |
+| `leaves` | 21 | `LEAVES`（-1）。 |
+| `sticky` | 22 | `STICKY`、ハチミツブロック（8）。 |
+| `avoid_in_air` | 23 | `AVOID_IN_AIR`、カカオの実（0）。 |
+| `damage_cautious` | 24 | `DAMAGE_CAUTIOUS`、ウィザーローズまたは鍾乳石（0）。 |
+| `on_top_of_drop_down` | 25 | `ON_TOP_OF_DROP_DOWN`、落下可能なブロックの上にある開けたブロック（0）。 |
+| `big_mobs_close_to_danger` | 26 | `BIG_MOBS_CLOSE_TO_DANGER`（4）。 |
 
 ### HitCooldown
 
-What a hit does against its victim's damage cooldown, the answer of `combat`'s `invulnerability` op.
+ヒット時に対象のダメージクールダウンをどう扱うか。`combat` の `invulnerability` 操作の応答。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `ignore` | 0 | Nothing: the hit is dropped. |
-| `excess` | 1 | Only the damage past the hit that began the cooldown, with no knockback, hurt animation or new cooldown. |
-| `full` | 2 | All of it, with knockback and the hurt animation, starting a new cooldown. |
+| `ignore` | 0 | 何も起こらない。ヒットは無視される。 |
+| `excess` | 1 | クールダウンを始めたヒットを上回る分のダメージだけを適用し、ノックバック、被ダメージアニメーション、新しいクールダウンは発生しない。 |
+| `full` | 2 | 全ダメージを適用し、ノックバックと被ダメージアニメーションを実行して、新たなクールダウンを開始する。 |
 
 ### KnockbackKind
 
-What pushes a victim, in `combat`'s `knockback` op.
+`combat` の `knockback` 操作で、対象を押すもの。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `hurt` | 0 | A hurt's own knockback, 0.4 back from where the damage came from or along a projectile's way, as a spear's stab gives too. |
-| `attack` | 1 | A melee attack's extra knockback, from the attacker's `attack_knockback`, its weapon or its sprint, or a goat's ram or a nautilus's charge. |
-| `sweep` | 2 | A sweep attack's push of each entity it sweeps. |
-| `shield` | 3 | The push a player takes from a hit their shield blocks part of. |
-| `projectile` | 4 | An arrow's or trident's knockback from its weapon. |
-| `explosion` | 5 | An explosion's push. |
+| `hurt` | 0 | ダメージ自体のノックバック。ダメージ源から離れる方向または飛び道具の進行方向に 0.4。槍で突かれた場合も同じ。 |
+| `attack` | 1 | 近接攻撃に伴う追加ノックバック。攻撃側の `attack_knockback`、武器、ダッシュ、ヤギやオウムガイの突進で生じる。 |
+| `sweep` | 2 | 範囲攻撃が巻き込んだ各エンティティへの押し出し。 |
+| `shield` | 3 | 盾で一部を防いだヒットがプレイヤーに与える押し出し。 |
+| `projectile` | 4 | 矢やトライデントに武器が与えるノックバック。 |
+| `explosion` | 5 | 爆発による押し出し。 |
 
 ### BlockRuleAction
 
-What a block does in place of its own code, the `action` of a `BlockRuleAnswer`.
+ブロック自身の処理の代わりに行う動作。`BlockRuleAnswer` の `action` で指定する。
 
 | 値 | 数値 | 意味 |
 | --- | --- | --- |
-| `vanilla` | 0 | Its own code runs, as with no claim. |
-| `keep` | 1 | Nothing runs, and the block stays as it is. |
-| `set` | 2 | The block becomes the answer's state, and nothing else runs. |
+| `vanilla` | 0 | 担当するプロバイダーがない場合と同様に、システム自身の処理を実行する。 |
+| `keep` | 1 | 何も実行せず、ブロックをそのままにする。 |
+| `set` | 2 | ブロックを応答の状態に変え、それ以外は何も実行しない。 |
 
 ## レイアウト {#layouts}
 
