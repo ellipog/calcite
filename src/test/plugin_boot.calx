@@ -41,7 +41,7 @@ import server.properties.{ServerProperties}
 import server.saving.{Save, Saving}
 import std.bytes.{hex, u64_le}
 import std.env.{variable}
-import std.fs.{absolute, copy, copy_dir_all, is_dir, is_file, make_dir_all, read, remove_dir_all, temp_dir, write as write_bytes, write_text}
+import std.fs.{Kind, absolute, copy, copy_dir_all, is_dir, is_file, make_dir_all, read, remove_dir_all, rename, temp_dir, walk, write as write_bytes, write_text}
 import std.path.{join}
 import std.process.{Command, Stdio, current_exe, which}
 import std.net.{Net}
@@ -62,8 +62,8 @@ import world.blocks.{STATE_COUNT}
 import world.chunk.{AIR_STATE, BlockStates, Chunk}
 import world.pos.{ChunkPos}
 
-fn plugin_source() -> String {
-    return String(#"
+fn plugin_source(storage_format: u32) -> String {
+    let code = String(#"
 import calcite.abi
 import calcite.{Abilities, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, EVENT_PLAYER_JOIN, EVENT_TICK_START, GlobalCtx, Location, NetCtx, Player, PRIORITY_EARLY, PRIORITY_LATE, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_PLAY, RegionCtx, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import calcite.kit.{to_bytes}
@@ -250,7 +250,7 @@ fn on_load(ctx: u64) -> i32 {
         if abi.provider_claim(ctx, PROVIDER_CHUNK_STORAGE, "testmod:store", PROVIDER_MODE_REPLACE, 0, mut claim) != STATUS_UNSUPPORTED {
             return -16
         }
-        if abi.storage_claim(ctx, "testmod:store", 7, mut claim) != 0 or abi.storage_claim(ctx, "testmod:store", 8, mut claim) != STATUS_CONFLICT {
+        if abi.storage_claim(ctx, "testmod:store", STORAGE_FORMAT, mut claim) != 0 or abi.storage_claim(ctx, "testmod:store", 8, mut claim) != STATUS_CONFLICT {
             return -17
         }
         if abi.storage_claim(ctx, "testmod:close-fails", 8, mut claim) != 0 { return -78 }
@@ -639,13 +639,14 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     return abi.config_task_finish(ctx, CURRENT, target, true, [])
 }
 "#)
+    return "{code}\nconst STORAGE_FORMAT: u32 = {storage_format}\n"
 }
 
 fn check(okay: bool, detail: String) {
     if not okay { panic(detail) }
 }
 
-fn build(dir: String, calx: String, id: str, wasm: bool) {
+fn build(dir: String, calx: String, id: str, wasm: bool, storage_format: u32 = 7) {
     let src = join(dir.copy(), String(id))
     make_dir_all(src.copy())!
     write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\", \"{id}\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n[c]\nsources = [\"fixture.c\"]\n")!
@@ -662,7 +663,7 @@ static _Thread_local unsigned long long handle;
 unsigned long long fixture_open_handle(void) { return handle; }
 void fixture_set_open_handle(unsigned long long value) { handle = value; }
 "#))!
-    write_text(join(src.copy(), "{id}.calx"), plugin_source())!
+    write_text(join(src.copy(), "{id}.calx"), plugin_source(storage_format))!
     make_dir_all(join(src.copy(), "storage"))!
     copy("src/storage/section_delta.calx", join(src.copy(), "storage/section_delta.calx"))!
     let ext = if wasm { "wasm" } else { native_ext() }
@@ -870,25 +871,22 @@ fn pinned_world_replay(dir: String, settings: Settings, regs: Shared<Registries>
     check(forbidden_calls.next() == none, "replay sent no world opens to the factory")
 }
 
-fn pinned_startup(dir: String, key: String, prior: List<u8>, expected: List<u8>, opens: bool) {
-    let binary = variable("CALCITE_BOOT_SERVER") else return
+fn startup_fixture(dir: String, name: String) -> String {
     let vanilla = absolute(variable("CALCITE_BOOT_VANILLA")!)!
-    let startup = join(dir, "production-{opens}-{prior.len()}")
+    let startup = join(dir, name)
     make_dir_all(join(startup.copy(), "cache"))!
     copy(vanilla, join(startup.copy(), "cache/vanilla-26.4.data"))!
     copy_dir_all(join(dir.copy(), "startup-world"), join(startup.copy(), "world"))!
     copy_dir_all(join(dir.copy(), "startup-rescue"), join(startup.copy(), "rescue/world"))!
     copy_dir_all(join(dir.copy(), "plugins-data"), join(startup.copy(), "plugins-data"))!
     copy_dir_all(join(dir.copy(), "plugins"), join(startup.copy(), "plugins"))!
-    let record = join(startup, "world/dimensions/minecraft/overworld/storage/testmod/record")
-    write_bytes(record.copy(), prior.copy())!
-    let rescue = join(startup, "rescue/world")
-    let journals = journal_files(rescue, "entities-provider-startup")
-    check(not journals.is_empty(), "missing pinned startup journal")
-    let saved = read(journals[0].1.copy())!
     write_text(join(startup.copy(), "eula.txt"), "eula=true\n")!
     write_text(join(startup.copy(), "server.properties"), "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nlevel-seed=1234\nlevel-type=minecraft:flat\n")!
     write_text(join(startup.copy(), "calcite.properties"), "console-dashboard=off\ncrash-guard=false\nheartbeat=false\ntrusted-plugins=testmod,broken\nplugin-tick-budget-ms=500\n")!
+    return startup
+}
+
+fn run_startup(binary: String, startup: String) -> (bool, bool, String) {
     var child = Command.new(absolute(binary)!).dir(startup.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn()!
     var logs = List<String>()
     var ready = false
@@ -905,16 +903,70 @@ fn pinned_startup(dir: String, key: String, prior: List<u8>, expected: List<u8>,
     if child.wait_timeout(30000) == none { child.kill() }
     let result = child.wait()
     let output = "{result.status}:\n{logs.join(String("\n"))}\n{result.text()}"
+    return (ready, result.status.success(), output)
+}
+
+fn pinned_startup(dir: String, key: String, prior: List<u8>, expected: List<u8>, opens: bool) {
+    let binary = variable("CALCITE_BOOT_SERVER") else return
+    let startup = startup_fixture(dir, "production-{opens}-{prior.len()}")
+    let record = join(startup, "world/dimensions/minecraft/overworld/storage/testmod/record")
+    write_bytes(record.copy(), prior.copy())!
+    let rescue = join(startup, "rescue/world")
+    let journals = journal_files(rescue, "entities-provider-startup")
+    check(not journals.is_empty(), "missing pinned startup journal")
+    let saved = read(journals[0].1.copy())!
+    let (ready, exited, output) = run_startup(binary, startup)
     if opens {
-        check(ready and result.status.success(), "pinned production startup:\n{output}")
+        check(ready and exited, "pinned production startup:\n{output}")
         check(read(record)! == expected, "production startup did not apply the provider mutation")
     } else {
-        check(not ready and result.status.success() and output.contains(key) and output.contains("no journal base revision could be verified"), "pinned production startup did not refuse the corrupt record:\n{output}")
+        check(not ready and exited and output.contains(key) and output.contains("no journal base revision could be verified"), "pinned production startup did not refuse the corrupt record:\n{output}")
         check(read(record)! == prior and read(journals[0].1.copy())! == saved, "refusal changed the corrupt record or removed its journal")
     }
 }
 
-fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>) {
+fn startup_tree(dir: String) -> List<(String, Kind, List<u8>)> {
+    var entries = List<(String, Kind, List<u8>)>()
+    for entry in walk(dir.copy())! {
+        let bytes = if entry.kind == Kind.File { read(entry.path.copy())! } else { [] }
+        entries.push((entry.path[dir.len() + 1..].copy(), entry.kind, bytes))
+    }
+    return entries
+}
+
+fn pinned_claim_refusals(dir: String, wasm: bool, expected: List<u8>) {
+    let binary = variable("CALCITE_BOOT_SERVER") else return
+    let ext = if wasm { "wasm" } else { native_ext() }
+    for mismatch in [false, true] {
+        // CAL-2333: add a create-to-reopen control after the slice 3 lifecycle lands.
+        let startup = startup_fixture(dir, "production-refused-{mismatch}")
+        let world = join(startup, "world")
+        let rescue = join(startup, "rescue/world")
+        let region = join(world, "dimensions/minecraft/overworld/region")
+        make_dir_all(region.copy())!
+        write_bytes(join(region, "r.0.0.mca"), [0u8; 8192])!
+        write_text(join(world, "session.lock"), "☃")!
+        let plugin = join(startup, "plugins/testmod.{ext}")
+        let original = join(startup, "original.{ext}")
+        rename(plugin.copy(), original.copy())!
+        if mismatch {
+            copy(join(dir, "plugins/.format-mismatch/testmod.{ext}"), plugin.copy())!
+        }
+        let before_world = startup_tree(world)
+        let before_rescue = startup_tree(rescue)
+        let (ready, _, output) = run_startup(binary, startup)
+        let reason = if mismatch { "testmod does not offer pinned format 7" } else { "the pinned storage plugin testmod is not enabled" }
+        check(not ready and output.contains(reason), "pinned claim was not refused ({reason}):\n{output}")
+        check(startup_tree(world) == before_world, "pin refusal changed the world, pin or region tree ({reason})")
+        check(startup_tree(rescue) == before_rescue, "pin refusal changed the rescue tree ({reason})")
+        copy(original, plugin)!
+        let (retry_ready, retry_exited, retry_output) = run_startup(binary, startup)
+        check(retry_ready and retry_exited, "pinned claim did not open after restoration ({reason}):\n{retry_output}")
+        check(read(join(world, "dimensions/minecraft/overworld/storage/testmod/record"))! == expected, "retry did not recover the provider record ({reason})")
+    }
+}
+
+fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, wasm: bool) {
     let config = isolated_settings(settings.copy(), "{dir}/wire-plugins")
     var host = PluginHost.before_packs(config.copy())
     host.bind_registries(regs)
@@ -1099,6 +1151,7 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>) {
     checkpoint.close()
     var expected: List<u8> = [42u8; 16]
     expected.extend([0u8; 4])
+    pinned_claim_refusals(dir, wasm, expected)
     pinned_startup(dir, key, prior, expected, true)
     var corrupt: List<u8> = [41u8; 16]
     corrupt.push(255)
@@ -1154,7 +1207,7 @@ fn exercise(dir: String, wasm: bool) {
     settings.universe = dir.copy()
     settings.fault_limit = 2
     settings.features |= 1u64 << FEATURE_DYNAMIC_WORLDS
-    pinned_wire(dir.copy(), settings, regs)
+    pinned_wire(dir.copy(), settings, regs, wasm)
     if variable("CALCITE_BOOT_STORAGE_ONLY") == some(String("1")) { return }
     pinned_world_replay(dir.copy(), settings, regs)
     let player = AbiHandle.make(HANDLE_PLAYER, 4, 1).raw
@@ -1302,6 +1355,13 @@ pub fn main() {
             copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
             build(dir, calx, "broken", wasm)
             build(dir, calx, "testmod", wasm)
+            if publish != none or variable("CALCITE_BOOT_SERVER") != none {
+                let other = join(dir, "format-mismatch")
+                make_dir_all(join(other, "plugins"))!
+                copy_dir_all(join(dir, "sdk"), join(other, "sdk"))!
+                build(other, calx, "testmod", wasm, 11)
+                copy_dir_all(join(other, "plugins"), join(plugins, ".format-mismatch"))!
+            }
         }
         if let root = publish {
             copy_dir_all(plugins, join(root.copy(), kind))!
