@@ -1,11 +1,11 @@
 ---
 title: Sample addons
-description: Homes, Chat filter, and Teleport requests build with the plugin SDK (API 1.0); the other two are drafts in imagined Calx.
+description: Homes, Chat filter, Teleport requests, and Zombie heart build with the plugin SDK (API 1.0). Supply drops is a draft.
 ---
 
 # Sample addons
 
-These five plugins were written first, in imagined Calx syntax, before the language or the host API existed (`P0.1`). Writing them showed what both need. Homes, Chat filter, and Teleport requests now build as native libraries or as WebAssembly with the plugin SDK (API 1.0). Calcite tests both builds on a test server. The other two are still drafts. Phase 7 ports them too, and all five are part of the plugin host's acceptance gate (G7.1), which hasn't passed yet. In Phase 9 they become tutorials.
+These five plugins were first drafted in imagined Calx syntax (`P0.1`). Homes, Chat filter, Teleport requests, and Zombie heart now build as native libraries or as WebAssembly with the plugin SDK (API 1.0). Calcite tests both builds on a test server. Supply drops is still a draft.
 
 | Addon | Stresses | File |
 | --- | --- | --- |
@@ -24,6 +24,8 @@ Chat filter uses [`chatfilter/chatfilter.toml`](chatfilter/chatfilter.toml) and 
 `/tpa <player>` asks to teleport to another player. The recipient can click Accept or Deny, or use `/tpaccept [player]` and `/tpdeny [player]`. Without a name, these commands use the newest pending request. All three use `tpa.use`. Requests expire after `expire_ticks` (default: 1200 server ticks, about 60 seconds). Teleport uses the recipient's latest position when acceptance is delivered. If either player has left, no teleport occurs.
 
 [Manifest](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
+
+Zombie heart adds an edible red-dye item to the drops of zombies killed by players. Looting on the weapon held at death improves the odds. Build from `zombieheart/` with `calx build --plugin zombieheart.calx` or `calx build --target wasm32 zombieheart.calx`, then install the binary beside [`zombieheart.toml`](zombieheart/zombieheart.toml). Grant `registries` and `world_write`. Set `chance`, `looting_bonus`, and `heal` in `plugins/zombieheart/config.toml`.
 
 ## How a plugin is laid out
 
