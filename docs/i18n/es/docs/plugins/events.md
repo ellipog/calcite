@@ -214,6 +214,8 @@ El campo opcional `filter_mask` es un compuesto con un `type` que puede ser `pas
 
 `"command_preprocess"` también se ejecuta en la instancia global para los comandos de consola.
 
+`"player_respawn"` se dispara antes de que el servidor envíe el paquete de reaparición, incluso después de los créditos del End. Un manejador puede cambiar `world` y `at` para esa reaparición sin cambiar el punto guardado. `"player_change_world"` se dispara después de que el jugador entra en otro mundo, también al reaparecer.
+
 ### Bloques, objetos e inventarios {#blocks-items-and-inventories}
 
 | Evento | Cancelable | Campos |
@@ -275,4 +277,4 @@ Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos
 
 `"tick_start"` y `"tick_end"` están definidos para cada región y para la instancia global. Los demás se ejecutan en la instancia global.
 
-Se disparan hoy: `"block_break"`, `"configuration_start"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`. El servidor aún no dispara los demás eventos, y dispara `"tick_start"` solo en la instancia global.
+Se disparan hoy: `"block_break"`, `"configuration_start"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"player_change_world"`, `"player_chat"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_join"`, `"player_login"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_respawn"`, `"player_transfer"`, `"pre_auth"`, `"status_ping"`, `"tab_complete"`, `"tick_start"`. El servidor aún no dispara los demás eventos, y dispara `"tick_start"` solo en la instancia global.

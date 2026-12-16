@@ -40,6 +40,7 @@ import plugin.storage.{Owner, SessionRecord}
 import server.saving.{Save, Saving}
 import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
+import plugin.resource_assets.{Assets, local_data_hash, snapshot as snapshot_assets}
 import plugin.host.{PermissionSubject, services_at}
 import plugin.host.{BlockWrite, Effects, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, SpawnOrder}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
@@ -111,6 +112,7 @@ pub struct Settings {
     pub reports: String = "crash-reports"
     /// `compile-source-plugins`, or `--dev`.
     pub compile_source: bool = false
+    pub resource_assets: bool = false
     /// `trusted-source-plugins`: local --safe-only builds only, without capability overrides.
     pub trusted_source: List<String> = List<String>()
     /// `trusted-plugins`.
@@ -354,6 +356,8 @@ enum Backend {
 pub struct Plugin {
     pub manifest: Manifest
     pub artifact: Artifact
+    pub assets: Assets? = none
+    local_pack_hash: String? = none
     /// `native`, or a runtime's name.
     pub runtime: String
     pub trusted: bool
@@ -2040,6 +2044,7 @@ pub struct PluginHost {
     pub plugins: List<Plugin>
     /// Plugin IDs in the order they loaded.
     pub load_order: List<String> = List<String>()
+    pub assets_changed: bool = false
     runtimes: List<dyn Runtime> = List<dyn Runtime>()
     notices: List<Notice> = List<Notice>()
     deferred: List<Work> = List<Work>()
@@ -2561,6 +2566,13 @@ impl PluginHost {
             ok_load = true
         }
         if ok_load {
+            if self.settings.resource_assets {
+                p.local_pack_hash = local_data_hash(self.settings.dir, id)
+                match snapshot_assets(p.artifact) {
+                    ok(a) => p.assets = a,
+                    err(e) => self.notices.push(Notice.Log(id.copy(), LOG_LEVEL_WARN, "resource pack assets: {e}")),
+                }
+            }
             if let registration = out.effects.load.take() {
                 p.permission_priority = registration.permission_priority
                 p.worldgen = not registration.worldgen.is_empty()
@@ -3333,6 +3345,7 @@ impl PluginHost {
         let id = self.plugins[i].manifest.id.copy()
         self.drop_services(id)
         self.plugins[i].enabled = false
+        if self.plugins[i].assets != none { self.assets_changed = true }
         if self.plugins[i].worldgen {
             self.plugins[i].stop_terrain()
             self.generation_policy.remove(i)
@@ -5180,6 +5193,8 @@ struct Readied {
     id: String
     manifest: Manifest? = none
     artifact: Artifact? = none
+    assets: Assets? = none
+    local_pack_hash: String? = none
     trusted: bool = false
     granted: u64 = 0
     budgets: Budgets = Budgets {}
@@ -5339,6 +5354,13 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
                 },
                 err(e) => c.problem = some(Problem.LoadFailed(e)),
             }
+        }
+    }
+    if c.problem == none and s.resource_assets {
+        r.local_pack_hash = local_data_hash(s.dir, id)
+        match snapshot_assets(c.artifact) {
+            ok(a) => r.assets = a,
+            err(e) => c.problem = some(Problem.LoadFailed("resource pack assets: {e}")),
         }
     }
     let d = policy.decide(id.copy(), c.manifest.capabilities.copy())
@@ -5624,6 +5646,8 @@ impl PluginHost {
         // The new version loads at the old one's place.
         var old = self.plugins.remove(i)
         self.plugins.insert(i, Plugin {
+            assets: r.assets.copy(),
+            local_pack_hash: r.local_pack_hash.copy(),
             manifest: m.copy(),
             artifact: a.copy(),
             runtime: runtime.copy(),
@@ -5768,6 +5792,7 @@ impl PluginHost {
         let is_rules = fresh.block_rules
         let claims_now = fresh.permission_priority != none
         old.enabled = false
+        if old.assets != fresh.assets { self.assets_changed = true }
         old.guard.disable()
         self.retire(old.backend)
         self.plugins.insert(i, fresh)
@@ -5853,7 +5878,7 @@ impl PluginHost {
         if r.granted != self.plugins[i].granted or r.trusted != self.plugins[i].trusted {
             return some(Problem.ReloadCapabilities)
         }
-        if a.packs_hash != self.plugins[i].artifact.packs_hash {
+        if a.data_hash != self.plugins[i].artifact.data_hash or (self.settings.resource_assets and (r.local_pack_hash == none or r.local_pack_hash != self.plugins[i].local_pack_hash)) {
             return some(Problem.ReloadPacks)
         }
         if r.input != none and not r.mapped and self.mappings(id.copy()) >= MOST_NATIVE_RELOADS {
