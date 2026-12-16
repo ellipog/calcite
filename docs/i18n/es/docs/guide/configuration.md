@@ -161,7 +161,7 @@ Ni `--dev` ni `compile-source-plugins` cambian la lista de confianza. Calcite la
 
 ### El directorio de plugins {#the-plugin-directory}
 
-`update --plugins` descarga una lista de claves y un índice firmados de un directorio de plugins. Actualiza los paquetes `.calcite` instalados que figuran en ese índice a versiones posteriores aprobadas, aunque el binario del servidor ya esté al día. Antes de instalar, comprueba el ID, la versión y el SHA-256 exactos que se aprobaron. `--force` no omite la aprobación. Los cambios de plugins requieren un reinicio completo, que desconecta a los jugadores. Las actualizaciones programadas no instalan plugins.
+`update --plugins` descarga una lista de claves y un índice firmados de un directorio de plugins. Actualiza los paquetes `.calcite` instalados que figuran en ese índice a versiones posteriores aprobadas, aunque el binario del servidor ya esté al día. Antes de instalar, comprueba el ID, la versión y el SHA-256 exactos que se aprobaron. `--force` no omite la aprobación. Si el directorio retiró después una versión instalada, lo avisa y la deja como está. Los cambios de plugins requieren un reinicio completo, que desconecta a los jugadores. Las actualizaciones programadas no instalan plugins.
 
 Tres ajustes de `calcite.properties` eligen el directorio:
 
