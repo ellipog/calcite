@@ -27,6 +27,12 @@ O Filtro de chat usa [`chatfilter/chatfilter.toml`](chatfilter/chatfilter.toml) 
 
 Coração de zumbi adiciona um item comestível ao saque dos zumbis mortos por jogadores. O encantamento Pilhagem na arma que o jogador segurava quando o zumbi morreu aumenta a chance. Em `zombieheart/`, execute `calx build --plugin zombieheart.calx` ou `calx build --target wasm32 zombieheart.calx`. Instale o binário ao lado de `zombieheart.toml`, conceda `registries` e `world_write` e configure `chance`, `looting_bonus` e `heal` em `plugins/zombieheart/config.toml`.
 
+## Demonstração para clientes com mods {#modded-client-showcase}
+
+Compile [`modded_showcase.calx`](modded_showcase/modded_showcase.calx) em `modded_showcase/` com `calx build --plugin modded_showcase.calx` ou `calx build --target wasm32 modded_showcase.calx`. Instale o binário ao lado de [`modded_showcase.toml`](modded_showcase/modded_showcase.toml). Conceda `registries` e `modded_clients` a `[plugins.modded_showcase]` em `plugins/capabilities.toml`.
+
+Use um servidor de testes: clientes que não anunciam `modded_showcase:version` em `minecraft:register` antes de responder a Select Known Packs não podem entrar. O servidor sincroniza o tipo de dano `modded_showcase:resonance` e envia um desafio de versão de um byte (`1`) por `modded_showcase:version`. O cliente verifica a entrada no registro e responde pelo mesmo canal com um byte que indica a versão que suporta. Só a versão `1` conclui a configuração. O teste TCP simula esse cliente; não há um mod de cliente para Fabric ou NeoForge incluído.
+
 ## Como um plugin é organizado {#how-a-plugin-is-laid-out}
 
 Um plugin é um único módulo com uma declaração `@plugin(...)`. O código fica em três tipos de lugar:

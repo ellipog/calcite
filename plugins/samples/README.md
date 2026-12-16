@@ -27,6 +27,12 @@ Chat filter uses [`chatfilter/chatfilter.toml`](chatfilter/chatfilter.toml) and 
 
 Zombie heart adds an edible red-dye item to the drops of zombies killed by players. Looting on the weapon held at death improves the odds. Build from `zombieheart/` with `calx build --plugin zombieheart.calx` or `calx build --target wasm32 zombieheart.calx`, then install the binary beside [`zombieheart.toml`](zombieheart/zombieheart.toml). Grant `registries` and `world_write`. Set `chance`, `looting_bonus`, and `heal` in `plugins/zombieheart/config.toml`.
 
+## Modded client showcase
+
+Build [`modded_showcase.calx`](modded_showcase/modded_showcase.calx) from `modded_showcase/` with `calx build --plugin modded_showcase.calx` or `calx build --target wasm32 modded_showcase.calx`. Install the binary beside [`modded_showcase.toml`](modded_showcase/modded_showcase.toml). Grant `registries` and `modded_clients` to `[plugins.modded_showcase]` in `plugins/capabilities.toml`.
+
+Use a test server: clients that do not announce `modded_showcase:version` in `minecraft:register` before answering Select Known Packs cannot join. The server syncs the `modded_showcase:resonance` damage type and sends a one-byte version challenge (`1`) on `modded_showcase:version`. A client checks the registry entry and replies on the same channel with its supported version as one byte. Only version `1` lets configuration finish. The TCP test simulates this client; no Fabric or NeoForge client mod is included.
+
 ## How a plugin is laid out
 
 A plugin is one module with an `@plugin(...)` declaration. Its code goes in three kinds of place:
