@@ -233,8 +233,25 @@ export const listOf = (text: string) => [...new Set(text.split(',').map((t) => t
 /** Text, one item a line, as its distinct, trimmed lines. */
 export const linesOf = (text: string) => [...new Set(text.split('\n').map((t) => t.trim()).filter(Boolean))];
 
-/** A link to a page, as the directory takes a trailer: https, with a path, and not a download. */
-export const isPageLink = (s: string) => !!httpsUrl(s) && s.length <= TEXT_MAX && s.slice(8).includes('/') && !/\.(jar|zip)$/i.test(s);
+/** The longest link the directory takes, in bytes. */
+export const LINK_MAX = 256;
+const LINK_PATH = /^(?:[A-Za-z0-9\-._~!$&'()*+,;=:@/]|%[0-9A-Fa-f]{2})*$/;
+
+/** A link as the directory's `link_problem` takes one: https, a domain name of letters, digits
+ *  and `-` with no port or user, and a path of link characters, each `%` before two hex digits,
+ *  with no query or fragment. */
+export function isLink(s: string): boolean {
+	if (new TextEncoder().encode(s).length > LINK_MAX || !s.startsWith('https://')) return false;
+	const rest = s.slice(8);
+	const slash = rest.indexOf('/');
+	const labels = (slash < 0 ? rest : rest.slice(0, slash)).split('.');
+	if (labels.length < 2 || labels.some((l) => !/^[A-Za-z0-9-]+$/.test(l))) return false;
+	return LINK_PATH.test(slash < 0 ? '' : rest.slice(slash));
+}
+
+/** A link to a page, as the directory's `page_link_problem` takes a trailer: a link with a path,
+ *  and not a download. */
+export const isPageLink = (s: string) => isLink(s) && s.slice(8).includes('/') && !/\.(jar|zip)$/i.test(s);
 
 export type DraftField = 'id' | 'name' | 'category' | 'summary' | 'tags' | 'source' | 'homepage' | 'issues' | 'license' | 'calcite' | 'upstream' | 'projectPage' | 'permission' | 'description' | 'commands' | 'trailer';
 export type DraftProblem = { field: DraftField; kind: 'required' | 'format' | 'long' | 'taken' | 'tags' | 'commands'; max?: number };
