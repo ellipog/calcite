@@ -1,11 +1,11 @@
 ---
 title: Complementos de ejemplo
-description: Hogares, Filtro de chat, Solicitudes de teletransporte y Corazón de zombi compilan con el SDK (API 1.0). Suministros aéreos sigue siendo un borrador.
+description: Hogares, Filtro de chat, Solicitudes de teletransporte, Corazón de zombi y Suministros aéreos compilan con el SDK (API 1.0).
 ---
 
 # Complementos de ejemplo
 
-Estos cinco plugins se escribieron primero con una sintaxis proyectada de Calx (`P0.1`). Hogares, Filtro de chat, Solicitudes de teletransporte y Corazón de zombi se compilan como bibliotecas nativas o WebAssembly. Calcite prueba ambas versiones. Suministros aéreos sigue siendo un borrador.
+Estos cinco plugins se escribieron primero con una sintaxis proyectada de Calx (`P0.1`). Los cinco se compilan como bibliotecas nativas o WebAssembly. Calcite prueba ambas versiones.
 
 | Complemento | Qué pone a prueba | Archivo |
 | --- | --- | --- |
@@ -26,6 +26,8 @@ Filtro de chat usa [`chatfilter/chatfilter.toml`](chatfilter/chatfilter.toml) y 
 [Manifiesto](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
 
 Corazón de zombi añade un objeto comestible al botín de los zombis abatidos por jugadores. Saqueo en el arma que se empuñaba al morir el zombi aumenta la probabilidad. Desde `zombieheart/`, ejecuta `calx build --plugin zombieheart.calx` o `calx build --target wasm32 zombieheart.calx`. Instala el binario junto a `zombieheart.toml`, concede `registries` y `world_write` y configura `chance`, `looting_bonus` y `heal` en `plugins/zombieheart/config.toml`.
+
+Suministros aéreos coloca cofres con botín cerca de jugadores conectados y retira los que caducan sin abrirse. Desde `supplydrop/`, ejecuta `calx build --plugin supplydrop.calx` o `calx build --target wasm32 supplydrop.calx`. Empaqueta el binario con `supplydrop.toml` como `plugin.toml`. Incluye `data/` en un paquete nativo de confianza o cópialo a `plugins/supplydrop/data/` para cualquiera de las dos versiones. Concede `persistence` y `world_write`.
 
 ## Demostración para clientes con mods {#modded-client-showcase}
 

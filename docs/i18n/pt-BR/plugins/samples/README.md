@@ -1,11 +1,11 @@
 ---
 title: Addons de exemplo
-description: Homes, Filtro de chat, Pedidos de teletransporte e Coração de zumbi compilam com o SDK (API 1.0). Supply drop ainda é um rascunho.
+description: Homes, Filtro de chat, Pedidos de teletransporte, Coração de zumbi e Supply drop compilam com o SDK (API 1.0).
 ---
 
 # Addons de exemplo
 
-Estes cinco plugins foram escritos primeiro em uma sintaxe imaginada de Calx (`P0.1`). Homes, Filtro de chat, Pedidos de teletransporte e Coração de zumbi compilam como bibliotecas nativas ou WebAssembly. O Calcite testa as duas versões. Supply drop ainda é um rascunho.
+Estes cinco plugins foram escritos primeiro em uma sintaxe imaginada de Calx (`P0.1`). Os cinco compilam como bibliotecas nativas ou WebAssembly. O Calcite testa as duas versões.
 
 | Addon | O que testa | Arquivo |
 | --- | --- | --- |
@@ -26,6 +26,8 @@ O Filtro de chat usa [`chatfilter/chatfilter.toml`](chatfilter/chatfilter.toml) 
 [Manifesto](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
 
 Coração de zumbi adiciona um item comestível ao saque dos zumbis mortos por jogadores. O encantamento Pilhagem na arma que o jogador segurava quando o zumbi morreu aumenta a chance. Em `zombieheart/`, execute `calx build --plugin zombieheart.calx` ou `calx build --target wasm32 zombieheart.calx`. Instale o binário ao lado de `zombieheart.toml`, conceda `registries` e `world_write` e configure `chance`, `looting_bonus` e `heal` em `plugins/zombieheart/config.toml`.
+
+Supply drop coloca baús com saque perto de jogadores conectados e remove os que expiram sem serem abertos. Em `supplydrop/`, execute `calx build --plugin supplydrop.calx` ou `calx build --target wasm32 supplydrop.calx`. Empacote o binário com `supplydrop.toml` como `plugin.toml`. Inclua `data/` em um pacote nativo confiável ou copie a pasta para `plugins/supplydrop/data/` para qualquer uma das duas versões. Conceda `persistence` e `world_write`.
 
 ## Demonstração para clientes com mods {#modded-client-showcase}
 

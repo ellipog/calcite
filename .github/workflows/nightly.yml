@@ -87,6 +87,7 @@ jobs:
           INPUT_BRANCH: ${{ inputs.branch }}
           WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}
           WORKFLOW_RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
@@ -109,7 +110,7 @@ jobs:
             BRANCH="${INPUT_BRANCH:-$REF_NAME}"
             DIRECT_DEEP_RUN=""
             DIRECT_DEEP_EVENT=""
-            if [ "$AUTO" = "true" ] && [[ "$DEEP_RUN_ID" =~ ^[0-9]+$ ]]; then
+            if [[ "$DEEP_RUN_ID" =~ ^[0-9]+$ ]]; then
               dr_status=""
               dr_conclusion=""
               dr_event=""
@@ -128,10 +129,8 @@ jobs:
                 echo "::error::Triggering rig-deep run $DEEP_RUN_ID did not complete within 90s (status=${dr_status:-unknown}); rerun nightly to recover."
                 exit 1
               fi
-              if [ "$dr_conclusion" != "success" ]; then
-                skip "Triggering rig-deep run $DEEP_RUN_ID concluded $dr_conclusion; skipping publication."
-              fi
-              if [ "$dr_event" = "workflow_run" ] || [ "$dr_event" = "workflow_dispatch" ]; then
+              if [ "$dr_conclusion" = "success" ] && [[ "$dr_event" =~ ^(workflow_run|workflow_dispatch)$ ]] &&
+                 [ "$(jq -r '.path' <<< "$dr_json")" = ".github/workflows/rig-deep.yml" ]; then
                 DIRECT_DEEP_RUN="$DEEP_RUN_ID"
                 DIRECT_DEEP_EVENT="$dr_event"
               fi
@@ -211,13 +210,29 @@ jobs:
               skip "A nightly ($latest_tag) was already made at $latest_published, since 03:00 UTC."
             fi
           fi
-          runs_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rig.yml/runs?branch=$BRANCH&event=push&status=completed&per_page=20" --jq '.workflow_runs')
+          tag_sha() {
+            local t="$1"
+            if [ -z "$t" ]; then return 0; fi
+            gh api "repos/$GITHUB_REPOSITORY/commits/$t" --jq .sha
+          }
+          current=$(tag_sha "$latest_tag")
+          # Filter out failed and cancelled runs at the API, so bursts of merges cannot hide a green run.
+          runs_json=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/rig.yml/runs?branch=$BRANCH&event=push&status=success&per_page=100" --jq '.workflow_runs[] | [.id, .head_sha, .created_at] | @tsv')
           run=""
           sha=""
           plan_job=""
           plan_log=""
-          while IFS=$'\t' read -r cand_run cand_sha; do
+          while IFS=$'\t' read -r cand_run cand_sha cand_created; do
             [ -n "$cand_run" ] || continue
+            if [ "$KIND" = "nightly" ] && [ -n "$current" ]; then
+              if [ "$cand_sha" = "$current" ]; then
+                [ "$FORCE" = "true" ] || break
+              else
+                order=$(gh api "repos/$GITHUB_REPOSITORY/compare/$current...$cand_sha?per_page=1" --jq .status)
+                [ "$order" = "behind" ] && break
+                [ "$order" = "ahead" ] || continue
+              fi
+            fi
             cand_plan_log=""
             if ! cand_jobs_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$cand_run/jobs?per_page=100"); then
               continue
@@ -269,10 +284,11 @@ jobs:
               if ! [[ "$cand_calx" =~ ^[0-9a-f]{40}$ ]]; then
                 continue
               fi
-              if ! deep_runs_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rig-deep.yml/runs?status=completed&per_page=100" 2>/dev/null); then
-                deep_runs_json='{"workflow_runs":[]}'
+              if ! deep_candidates=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/rig-deep.yml/runs" \
+                -f status=success -f "created=>=$cand_created" -F per_page=100 \
+                --jq '.workflow_runs[] | select(.event == "workflow_run" or .event == "workflow_dispatch") | [.id, .event] | @tsv'); then
+                continue
               fi
-              deep_candidates=$(jq -r '.workflow_runs[]? | select(.conclusion == "success" and (.event == "workflow_run" or .event == "workflow_dispatch")) | "\(.id)\t\(.event)"' <<< "$deep_runs_json" 2>/dev/null) || deep_candidates=""
               if [ -n "$DIRECT_DEEP_RUN" ] && [ -n "$DIRECT_DEEP_EVENT" ]; then
                 deep_candidates=$(printf '%s\t%s\n%s\n' "$DIRECT_DEEP_RUN" "$DIRECT_DEEP_EVENT" "$deep_candidates" | awk 'NF && !seen[$1]++')
               fi
@@ -334,30 +350,21 @@ jobs:
             plan_job="$cand_plan_job"
             plan_log="$cand_plan_log"
             break
-          done < <(jq -r '.[] | "\(.id)\t\(.head_sha)"' <<< "$runs_json")
+          done <<< "$runs_json"
           if [ -z "$run" ]; then
-            skip "No commit on $BRANCH has a passing full rig run, so there's nothing to build."
+            skip "No newer commit on $BRANCH has passing full Rig and deep checks."
           fi
           # The release's tag is made on the commit built, which GitHub refused this workflow's
-          # token for 865b8b4, whose workflows weren't the branch's, as it guards workflow files,
-          # so a commit from before the branch's workflows last changed waits for a newer one.
+          # token for 865b8b4 because its workflow files differed. Compare against the pinned
+          # main workflow revision, not a mutable branch tip.
           workflows() { gh api "repos/$GITHUB_REPOSITORY/contents/.github?ref=$1" --jq '.[] | select(.name == "workflows") | .sha'; }
-          if [ "$(workflows "$sha")" != "$(workflows "$BRANCH")" ]; then
-            skip "${sha:0:7}, the newest commit with a passing rig run, has other workflows than $BRANCH, so it waits for a newer one to pass."
+          candidate_workflows=$(workflows "$sha")
+          workflow_ref="$BRANCH"
+          if [ "$KIND" = "nightly" ]; then workflow_ref="$WORKFLOW_SHA"; fi
+          release_workflows=$(workflows "$workflow_ref")
+          if [ -z "$candidate_workflows" ] || [ "$candidate_workflows" != "$release_workflows" ]; then
+            skip "${sha:0:7}, the newest commit with passing checks, has different workflows than this release run, so it waits for a newer one to pass."
           fi
-          tag_sha() {
-            local t="$1"
-            if [ -z "$t" ]; then echo ""; return; fi
-            local obj_type obj_sha
-            obj_type=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$t" --jq '.object.type' 2>/dev/null) || obj_type=""
-            obj_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$t" --jq '.object.sha' 2>/dev/null) || obj_sha=""
-            if [ "$obj_type" = "tag" ] && [ -n "$obj_sha" ]; then
-              gh api "repos/$GITHUB_REPOSITORY/git/tags/$obj_sha" --jq '.object.sha' 2>/dev/null || echo ""
-            else
-              echo "$obj_sha"
-            fi
-          }
-          current=$(tag_sha "$latest_tag")
           if [ "$sha" = "$current" ] && [ "$FORCE" != "true" ]; then
             skip "The newest release on $BRANCH ($latest_tag) is already ${sha:0:7}, the newest commit with a passing rig run."
           fi
@@ -527,12 +534,11 @@ jobs:
           path: calcite
       # The archive's readme and changelog generator, from the workflow ref (main), so maintenance
       # branches also have the latest release tooling.
+      # Only linux-x64 runs the Calx tools, which need the complete package declared in calx.toml.
       - uses: actions/checkout@v4
         with:
           path: workflow
-          sparse-checkout: |
-            .github/nightly
-            tools
+          sparse-checkout: ${{ matrix.target != 'linux-x64' && '.github/nightly' || '' }}
       # The objects and ThinLTO's machine code from the last nightly build on this target, so only
       # the modules that changed since are compiled again. They're an artifact, not in the Actions
       # cache: rig's caches fill that past its 10 GB, and GitHub drops the least recently used

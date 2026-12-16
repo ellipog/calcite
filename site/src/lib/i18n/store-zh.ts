@@ -320,6 +320,8 @@ export const STORE_ZH: StoreDict = {
 		mediaRemoved: '已删除',
 		moveUp: '上移第 {n} 张图片',
 		moveDown: '下移第 {n} 张图片',
+		banner: '横幅',
+		position: '位置',
 		fields: {
 			kind: '类型',
 			id: '插件 ID',
