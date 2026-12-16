@@ -5,7 +5,7 @@ module rig.lockstep
 //
 //     calx rig/lockstep.calx [--bots 4] [--seconds 20] [--workers 8] [--sessions 2]
 //                            [--world DIR] [--server EXE] [--swarm EXE]
-//                            [--terrain | --mob-ai | --hooks | --virtual | --combat | --physics]
+//                            [--terrain | --mob-ai | --hooks | --virtual | --combat | --physics | --fluid-rules]
 //
 // The server is Calcite's release build, recording its inputs, in a new world of a fixed seed in
 // build/lockstep/<platform>/, with `chunk-workers` threads generating, reading and lighting chunks
@@ -73,6 +73,35 @@ import tools.repo.{die, exe, find_calx, platform, root, under}
 
 const VIEW: i64 = 8
 const SEED: str = "20261103"
+const FLUID_ID: str = "lockstep_fluid"
+const FLUID_TICK: str = "fluid tick "
+const FLUID_SPREAD: str = "fluid spread "
+
+const FLUID_LOCKSTEP: str = #"
+import calcite.{AbiError, FluidSpreadCall, FluidTickCall, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{override, plugin}
+import std.bytes.{put_u32_le}
+
+@plugin(id: "lockstep_fluid")
+pub struct LockstepFluid {
+    flow: Flow
+}
+
+@override("fluid_rules", target: "minecraft:water", replace: true)
+pub fn flow(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    if op == 0 {
+        let at = FluidTickCall.read(input, 0)
+        try ctx.log(LOG_LEVEL_INFO, "fluid tick {at.x} {at.y} {at.z}")
+        return try Flow.call_vanilla(ctx, op, input)
+    }
+    let at = FluidSpreadCall.read(input, 0)
+    try ctx.log(LOG_LEVEL_INFO, "fluid spread {at.x} {at.y} {at.z}")
+    var answer = List<u8>()
+    put_u32_le(mut answer, if at.direction == 2 { 1 } else { 0 })
+    return answer
+}
+
+"#
 
 // The terrain provider's id, which its folder, trust and grant are named by (CAL-1696).
 const PROVIDER_ID: str = "lockstep_terrain"
@@ -836,7 +865,7 @@ fn said(id: String) -> String {
 /// saying it was called (CAL-1800, CAL-2186), the interceptions plugin's head turns, which come as
 /// bots see each other (CAL-2072), or any line naming the fake entity plugin (CAL-2075).
 fn checked(line: String) -> bool {
-    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD) or line.contains(MOVED)
+    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD) or line.contains(FLUID_TICK) or line.contains(FLUID_SPREAD) or line.contains(MOVED)
 }
 
 /// Keeps a line of the server's, so a failure can show the last of them, and every one a session
@@ -855,6 +884,7 @@ fn keep(lines: mut List<String>, line: own String) {
         marks.push(said(String(id)))
     }
     marks.push(String(MOVED))
+    marks.extend([String(FLUID_TICK), String(FLUID_SPREAD)])
     for mark in marks {
         if line.contains(mark) {
             for l in lines {
@@ -937,6 +967,12 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
     if not read_until(p, mut lines, "Done (") {
         p.kill()
         die("lockstep: the server didn't say it was ready:\n{last(lines, 20)}")
+    }
+    if args.fluid_rules {
+        if let err(e) = p.write_text("forceload add 0 0\nsetblock 2 100 2 minecraft:water\n") {
+            p.kill()
+            die("lockstep: placing the water source: {e}")
+        }
     }
     // The bots run while the server's lines are read, so it never waits on a full pipe.
     var flock = Command.new(swarm).args(["{port}", "{bots}", "{bots}", "{seconds}", "{view}", "--walk-at-once", "--speed=4", "--wait-for-view={WAIT_FOR_VIEW}"]).dir(root()).stdout(Stdio.Pipe).stderr(Stdio.Pipe)
@@ -1128,6 +1164,8 @@ struct Args {
     combat: bool = false
     /// Runs a session with a physics provider replacing claimed mobs' travel.
     physics: bool = false
+    /// Runs a scheduled water source and its spread through a plugin on the tick thread.
+    fluid_rules: bool = false
 }
 
 /// Makes the world folder new, holding a copy of the saved world `--world` names, if it names one.
@@ -1177,11 +1215,11 @@ pub fn main() {
     }
     let world = path.join(build_dir(), "world")
     var modes = 0
-    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat, args.physics] {
+    for on in [args.terrain, args.mob_ai, args.hooks, args.virtual, args.combat, args.physics, args.fluid_rules] {
         if on { modes += 1 }
     }
     if modes > 1 {
-        die("lockstep: --terrain, --mob-ai, --hooks, --virtual, --combat and --physics are separate checks; run them one at a time")
+        die("lockstep: --terrain, --mob-ai, --hooks, --virtual, --combat, --physics and --fluid-rules are separate checks; run them one at a time")
     }
     if args.physics {
         fresh(world.copy(), args)
@@ -1261,6 +1299,14 @@ pub fn main() {
         println("same: combat wraps of every type handing each op on and handing it to vanilla, and a wrap and a replacement of a few types, replayed as recorded on {args.workers} chunk workers")
         return
     }
+    if args.fluid_rules {
+        fresh(world.copy(), args)
+        let loaded = Loaded { calx: find_calx(), ids: [String(FLUID_ID)], terrain: false }
+        plugin_world(world.copy(), args.bots, loaded.ids, FLUID_LOCKSTEP)
+        check(server, swarm, world, args, 1, args.workers, VIEW, ci_role, some(loaded))
+        println("same: fluid tick and spread replayed from {args.workers} chunk workers")
+        return
+    }
     fresh(world.copy(), args)
     for session in 1..args.sessions + 1 {
         check(server.copy(), swarm.copy(), world.copy(), args, session, args.workers, VIEW + 2 * (session - 1), ci_role, none)
@@ -1292,7 +1338,7 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         terrain = l.terrain
         hooks = l.hooks
         virtual = l.virtual
-        if not l.terrain and not l.hooks and not l.virtual { layers = l.ids.copy() }
+        if not l.terrain and not l.hooks and not l.virtual and not args.fluid_rules { layers = l.ids.copy() }
         calx = some(l.calx.copy())
     }
     var combat = false
@@ -1363,6 +1409,16 @@ fn check(server: String, swarm: String, world: String, args: Args, session: i64,
         if showed != started {
             die("lockstep: session {session}: the fake entity plugin showed {showed} of {started} bots their fake entities:\n{last(server_lines, 40)}")
         }
+    }
+    if args.fluid_rules {
+        var tick = false
+        var fluid = false
+        for line in server_lines {
+            if line.contains(DISABLED) { die("lockstep: the host disabled a fluid rules layer: {line}") }
+            if line.contains(FLUID_ID) and line.contains(FLUID_TICK) { tick = true }
+            if line.contains(FLUID_ID) and line.contains(FLUID_SPREAD) { fluid = true }
+        }
+        if not (tick and fluid) { die("lockstep: fluid rules did not receive both ops:\n{last(server_lines, 40)}") }
     }
     // Each mob AI or combat layer ran, and none was disabled (CAL-1800, CAL-2186).
     let kind = if args.physics { "physics" } else if combat { "combat" } else { "mob AI" }

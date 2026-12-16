@@ -1,11 +1,11 @@
 ---
 title: Sample addons
-description: Homes, Chat filter, Teleport requests, and Zombie heart build with the plugin SDK (API 1.0). Supply drops is a draft.
+description: Homes, Chat filter, Teleport requests, Zombie heart, and Supply drops build with the plugin SDK (API 1.0).
 ---
 
 # Sample addons
 
-These five plugins were first drafted in imagined Calx syntax (`P0.1`). Homes, Chat filter, Teleport requests, and Zombie heart now build as native libraries or as WebAssembly with the plugin SDK (API 1.0). Calcite tests both builds on a test server. Supply drops is still a draft.
+These five plugins were first drafted in imagined Calx syntax (`P0.1`). All five now build as native libraries or as WebAssembly with the plugin SDK (API 1.0). Calcite tests both builds on a test server.
 
 | Addon | Stresses | File |
 | --- | --- | --- |
@@ -26,6 +26,8 @@ Chat filter uses [`chatfilter/chatfilter.toml`](chatfilter/chatfilter.toml) and 
 [Manifest](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
 
 Zombie heart adds an edible red-dye item to the drops of zombies killed by players. Looting on the weapon held at death improves the odds. Build from `zombieheart/` with `calx build --plugin zombieheart.calx` or `calx build --target wasm32 zombieheart.calx`, then install the binary beside [`zombieheart.toml`](zombieheart/zombieheart.toml). Grant `registries` and `world_write`. Set `chance`, `looting_bonus`, and `heal` in `plugins/zombieheart/config.toml`.
+
+Supply drops places loot chests near online players and removes expired chests that no one opened. Build from `supplydrop/` with `calx build --plugin supplydrop.calx` or `calx build --target wasm32 supplydrop.calx`. [Package the build](../../docs/plugins/packaging.md) with [`supplydrop.toml`](supplydrop/supplydrop.toml) as `plugin.toml`. Include the supplied `data/` directory in a trusted native bundle, or copy it to `plugins/supplydrop/data/` for either runtime. Grant `persistence` and `world_write`. Set `every` and `lifetime` in ticks, `min_players`, `radius` in blocks, and `loot` in `plugins/supplydrop/config.toml`. A drop tries the player's column if its chosen column is unavailable. An expired crate waits until a player is in a region that can edit it.
 
 ## Modded client showcase
 

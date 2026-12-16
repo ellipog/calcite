@@ -106,6 +106,8 @@ import plugin.stats.{SLOT_PHYSICS_MOVE}
 import world.collision.{TravelCalls}
 import world.living_view.{LivingView}
 import plugin.block_rules.{neighbor_input, rule_answer}
+import plugin.abi_v1.{FluidSpreadCall, FluidTickAnswer, FluidTickCall, PROVIDER_FLUID_RULES, PROVIDER_FLUID_RULES_OP_SCHEDULED_TICK, PROVIDER_FLUID_RULES_OP_SPREAD}
+import plugin.fluid_rules.{fluid_answer_valid, fluid_handler, fluid_input}
 import world.living.{COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HIT_FULL, HIT_IGNORE, KNOCK_ATTACK, KNOCK_EXPLOSION, KNOCK_HURT, KNOCK_PROJECTILE, KNOCK_SHIELD, KNOCK_SWEEP, Knock, Reductions, Victim, armor_step, cooldown_rule, draws_protection, forgets_fall, knock_motion, protection_step, resistance_step}
 import world.effects.{INVISIBILITY}
 import world.entity_data.{GLOWING_FLAG}
@@ -242,6 +244,7 @@ import world.trial_spawner.{ACTIVE, COOLDOWN, EJECTING_REWARD, INACTIVE, TrialCo
 import world.block_entity_updates.{be_after_pre_remove}
 import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RuleAction, RuleCall, RuleSkips}
 import world.currents.{InFluids, apply_impulses, current_impulse, fluids_seen_in, normalize}
+import world.flowing.{FLUID_ROUTED, FLUID_VANILLA, FluidCell, FluidDecision, FluidRules, Liquid, VanillaFluidRules}
 import world.damage.{damage_tag_names, Aim, BYPASSES_COOLDOWN, BYPASSES_INVULNERABILITY, DAMAGES_HELMET, Damage, DamageTypes, IS_FALL, IS_FIRE, IS_FREEZING, IS_EXPLOSION, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, ShotAim, resists}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, orb_values}
 import world.entity_errors.{entity_field_errors, player_field_errors}
@@ -307,7 +310,7 @@ import world.precipitation.{Precipitation}
 import world.random_ticks.{BlockRandom, RandomTicks}
 import worldgen.temperature.{Temperatures}
 import worldgen.providers.{GenContext, IntProvider}
-import worldgen.facts.{BlockSet, DOWN, Facts, NORTH, SOUTH, UP, WATER_FLUID, direction_name, direction_named, opposite, step_x, step_y, step_z}
+import worldgen.facts.{BlockSet, DOWN, Facts, LAVA_FLUID, NORTH, SOUTH, UP, WATER_FLUID, direction_name, direction_named, opposite, step_x, step_y, step_z}
 import worldgen.end.{Spike, fight_gateway_at, level_spikes, spike_blocks, spike_tops}
 import worldgen.interval.{Thrown}
 import worldgen.locate.{BiomeAsk, Nearest, Reach, Wanted as Sought}
@@ -377,7 +380,7 @@ import world.path_finder.{Node as PathNode}
 import world.pos.{BlockPos, ChunkPos}
 import world.ticks.{ScheduledTick}
 import world.entity_facts.{CREATURE, MONSTER, PEACEFUL, SUMMON, living_types, types as type_facts}
-import world.environment.{Environment, creaking_active, cloud_alpha, cloud_height, Reading as AttributeReading, Value as AttributeValue, find as find_attribute, can_pillager_patrol_spawn, can_start_raid, eyeblossom_open, snow_golem_melts, baby_villager_activity, bed_rule, bees_stay_in_hive, fast_lava, increased_fire_burnout, monsters_burn, moon_phase, nether_portal_spawns_piglin, piglins_zombify, respawn_anchor_works, sun_angle, straw_bed_rule, surface_slime_spawn_chance, turtle_egg_hatch_chance, cat_waking_up_gift_chance, villager_activity, water_evaporates}
+import world.environment.{BiomeEntry, Environment, creaking_active, cloud_alpha, cloud_height, Reading as AttributeReading, Value as AttributeValue, find as find_attribute, can_pillager_patrol_spawn, can_start_raid, eyeblossom_open, snow_golem_melts, baby_villager_activity, bed_rule, bees_stay_in_hive, fast_lava, increased_fire_burnout, monsters_burn, moon_phase, nether_portal_spawns_piglin, piglins_zombify, respawn_anchor_works, sun_angle, straw_bed_rule, surface_slime_spawn_chance, turtle_egg_hatch_chance, cat_waking_up_gift_chance, villager_activity, water_evaporates}
 import world.natural.{Natural, spawn_creaking, MobMaker, MobSettings, SpawnPlace, SpawnPlayerIndex, cats_spawn_in, SpawnState, spawn_box, spawn_box_free, spawner_mob_ok, spawner_rules, custom_spawn_ok, reinforce, summon_golem, summon_warden, spawn_for_chunk, spawn_for_chunk_span, spawn_patrol, spawn_phantoms, monster_spawn_rules, spawn_position_ok, spawn_for_generation, spawning_categories, spawns_in, category_mask, filter_categories_by_mask}
 import world.random_sequences.{SequenceRandom, saved_id as sequences_id}
 import world.command_storage.{CommandStorage, storage_id}
@@ -915,6 +918,28 @@ impl Prepare {
 // A container's menu a player has open (CAL-144): its container ID; what it's of, as its block
 // opened it; the menu's state, the cursor and what the client's been sent; its state ID,
 // `incrementStateId`; and whether it opened for a spectator, whose opening isn't counted.
+struct TickAttrMask {
+    b: usize
+    mask: u32
+    evaporating: BiomeEntry? = none
+    burnout: BiomeEntry? = none
+    piglin: BiomeEntry? = none
+    zombify: BiomeEntry? = none
+    melts: BiomeEntry? = none
+    bees: BiomeEntry? = none
+    creaking: BiomeEntry? = none
+    hatch: BiomeEntry? = none
+    gift: BiomeEntry? = none
+    cloud_alpha: BiomeEntry? = none
+    cloud_height: BiomeEntry? = none
+    sun: BiomeEntry? = none
+    villager: BiomeEntry? = none
+    baby_villager: BiomeEntry? = none
+    slime: BiomeEntry? = none
+    moon: BiomeEntry? = none
+    eyeblossom: BiomeEntry? = none
+}
+
 struct OpenContainer {
     id: i32
     opening: Opening
@@ -1966,15 +1991,99 @@ fn rule_chain(host: PluginHost, frame: RuleFrame, block: u32, op: u32) -> List<(
 // world's `seed`, keyed by its plugin's ID and `key`, the op, the level, the block's place, the
 // game time and the calls before it at that time; and where the chain has more layers than that
 // one, each with its own seed so keyed (CAL-2203).
-fn rule_layers(host: PluginHost, layers: List<(usize, u64)>, seed: u64, key: String) -> (u64, Shared<List<MobLayer>>?) {
-    let first = seed_mix(seed, "{host.plugins[layers[0].0].manifest.id}\0block_rules {key}")
+fn rule_layers(host: PluginHost, layers: List<(usize, u64)>, seed: u64, key: String, provider: str = "block_rules") -> (u64, Shared<List<MobLayer>>?) {
+    let first = seed_mix(seed, "{host.plugins[layers[0].0].manifest.id}\0{provider} {key}")
     if layers.len() == 1 { return (first, none) }
     var all = List<MobLayer>()
     for (i, claim) in layers {
-        let mixed = if all.is_empty() { first } else { seed_mix(seed, "{host.plugins[i].manifest.id}\0block_rules {key}") }
+        let mixed = if all.is_empty() { first } else { seed_mix(seed, "{host.plugins[i].manifest.id}\0{provider} {key}") }
         all.push(MobLayer { slot: i, claim: claim, seed: mixed })
     }
     return (first, some(Shared(all)))
+}
+
+struct FluidCaller {
+    driver_addr: u64
+    d: usize
+    world: u64
+    seed: u64
+    time: i64
+    chains: Shared<List<List<(usize, u64)>>>
+    calls: u64 = 0
+    mobs: Shared<List<MobView>>
+    index: Shared<Map<u64, usize>>
+    directory: Shared<List<OnlinePlayer>>
+    owners: Shared<Owners>?
+    worlds: Shared<List<(u64, String)>>
+    profiles: Shared<Profiles>
+}
+
+impl FluidRules for FluidCaller {
+    fn tick(mut self, here: u64, at: FluidCell, liquid: Liquid) -> FluidDecision {
+        let slot = fluid_chain_slot(liquid.fluid, PROVIDER_FLUID_RULES_OP_SCHEDULED_TICK) else return FluidDecision.Vanilla
+        if self.chains.value[slot].is_empty() { return FluidDecision.Vanilla }
+        let record = FluidTickCall { world: self.world, x: at.x, y: at.y, z: at.z, state: at.state, fluid: liquid.fluid, amount: liquid.amount, flags: if liquid.source { 1 } else { 0 }, reserved: 0 }
+        let answer = self.ask(here, at, PROVIDER_FLUID_RULES_OP_SCHEDULED_TICK, slot, record.encode()) else return FluidDecision.Vanilla
+        let a = FluidTickAnswer.decode(answer)!
+        if a.action == 1 { return FluidDecision.Keep }
+        if a.action == 2 { return FluidDecision.Override(a.drop_off, a.slope, a.delay, a.converts != 0) }
+        return FluidDecision.Vanilla
+    }
+
+    fn spread(mut self, here: u64, from: FluidCell, to: FluidCell, liquid: Liquid, direction: i32) -> bool {
+        let slot = fluid_chain_slot(liquid.fluid, PROVIDER_FLUID_RULES_OP_SPREAD) else return true
+        if self.chains.value[slot].is_empty() { return true }
+        let record = FluidSpreadCall { world: self.world, x: from.x, y: from.y, z: from.z, to_x: to.x, to_y: to.y, to_z: to.z, state: from.state, to_state: to.state, fluid: liquid.fluid, amount: liquid.amount, flags: if liquid.source { 1 } else { 0 }, direction: u32.wrap(direction) }
+        let answer = self.ask(here, from, PROVIDER_FLUID_RULES_OP_SPREAD, slot, record.encode()) else return true
+        return answer[0] == 0
+    }
+}
+
+fn fluid_chain_slot(fluid: u32, op: u32) -> usize? {
+    if fluid == WATER_FLUID { return some(usize(op)) }
+    if fluid == LAVA_FLUID { return some(2 + usize(op)) }
+    return none
+}
+
+impl FluidCaller {
+    fn ask(mut self, here: u64, at: FluidCell, op: u32, slot: usize, record: own List<u8>) -> List<u8>? {
+        var driver = unsafe { driver_at(self.driver_addr) }
+        var answer: List<u8>? = none
+        if let dr = mut driver.value {
+            answer = self.dispatch(mut dr, at, here, op, slot, record)
+        }
+        unsafe { _ = driver.into_ptr() }
+        return answer
+    }
+
+    fn dispatch(mut self, dr: mut Driver, at: FluidCell, here: u64, op: u32, slot: usize, record: own List<u8>) -> List<u8>? {
+        if dr.host.bindings.service_ctx != 0 { return none }
+        let chain = self.chains.value[slot].copy()
+        let (i, claim) = chain[0]
+        if not dr.host.plugins[i].enabled { return none }
+        dr.host.bindings.worlds = some(self.worlds.copy())
+        dr.host.bindings.owners = self.owners.copy()
+        dr.host.bindings.profiles = some(self.profiles.copy())
+        dr.host.bindings.online = some(self.directory.copy())
+        dr.host.bindings.region_world = self.world
+        dr.host.bindings.blocks = some(LentLevel { at: here })
+        dr.host.bindings.region = if let o = self.owners { o.value.of(self.d, at.x >> 4, at.z >> 4) } else { GLOBAL }
+        let key = "{op} {self.d} {at.x} {at.y} {at.z} {self.time} {self.calls}"
+        self.calls += 1
+        let (first, layers) = rule_layers(dr.host, chain, self.seed, key, "fluid_rules")
+        dr.host.bindings.mob = some(MobCall { provider: PROVIDER_FLUID_RULES, op: op, entity: 0, acting: false, seed: first, mobs: self.mobs.copy(), index: self.index.copy(), claim: claim, chain: layers })
+        let (handler, stat) = fluid_handler(op)
+        let input = fluid_input(op, record)
+        let out = dr.host.call(i, String(handler), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, input, slot: stat)
+        _ = dr.host.take_clock(i)
+        var answer: List<u8>? = none
+        if out.fault == none and out.status != none and out.code() >= 0 {
+            let output = dr.host.output(i)
+            if fluid_answer_valid(op, output) { answer = some(output) }
+        }
+        unbind_mob_ai(mut dr.host)
+        return answer
+    }
 }
 
 fn player_event(key: own String, value: i64) -> List<u8> {
@@ -5656,10 +5765,9 @@ pub struct Network {
     fill_unoptimized_for_test: bool = false
     fill_nav_calls_for_test: u32 = 0
     fill_sent_scans_for_test: u64 = 0
-    // Per-dimension cached bitmasks of which biomes set each of the 12 tick_place environment
-    // attributes (1 u32 per biome), built lazily and cleared on reload so tick_place does 0
-    // `Environment.sets()` JavaHashMap string hashes per tick.
-    tick_attr_masks: List<List<(usize, u32)>> = List<List<(usize, u32)>>()
+    // Per-dimension cached masks and decoded biome entries for attributes, built lazily and
+    // cleared on reload so tick_place does no biome-tag decoding per tick.
+    tick_attr_masks: List<List<TickAttrMask>> = List<List<TickAttrMask>>()
     waypoint_defaults_dim: List<bool> = List<bool>()
     waypoint_bounds_dim: List<DimBounds?> = List<DimBounds?>()
     waypoint_defaults_valid: bool = false
@@ -8809,6 +8917,22 @@ impl Network {
             }
         }
         return false
+    }
+
+    pub fn loopback_work_for_test(self) -> List<String> {
+        var out = List<String>()
+        for d in 0..self.levels.len() {
+            var entity_reads: usize = 0
+            if d < self.entities.len() {
+                if let es = self.entities[d] {
+                    if let jobs = es.jobs {
+                        entity_reads = jobs.reads_away()
+                    }
+                }
+            }
+            out.push("{self.world.dims[d].id.to_string()}: {self.levels[d].loopback_work_for_test()}, entity_reads={entity_reads}")
+        }
+        return out
     }
 
     /// How many batches of packets are on the codec threads or waiting for one, whose bytes
@@ -13969,6 +14093,33 @@ impl Network {
     // `runsNormally` doesn't keep back (CAL-360): not its border, weather, time, block and fluid
     // ticks, raids, stale tickets' purge, chunks' own ticks, block events, empty time, dragon
     // fight, block entities, or entities but players and what carries one.
+    fn fluid_caller(mut self, d: usize) -> FluidCaller? {
+        var claimed: Shared<List<List<(usize, u64)>>>? = none
+        if let dr = mut self.driver.value { claimed = dr.host.fluid_rule_chains() }
+        let chains = claimed else return none
+        let at = self.driver_at()
+        var joined = List<usize>()
+        let slots = self.by_joining()
+        let (directory, owners) = self.player_directory(slots, false, mut joined, true)
+        let (mobs, index) = self.mob_frame(d, owners.copy())
+        return some(FluidCaller {
+            driver_addr: at, d: d, world: AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw, seed: u64.wrap(self.world.seed),
+            chains: chains, mobs: mobs, index: index, directory: directory, owners: owners, worlds: Shared(self.plugin_worlds()),
+            profiles: self.users.profiles_snapshot(self.clock.unix_ms), time: self.levels[d].game_time,
+        })
+    }
+
+    fn drain_fluid_ticks<R: FluidRules, const ROUTED: usize>(mut self, d: usize, rules: mut R) {
+        let watery = self.cached_watery_biomes()
+        loop {
+            self.maps_to(d, watery.copy())
+            let stepped = self.levels[d].step_fluid_tick_with<R, ROUTED>(mut rules)
+            self.maps_back(d)
+            if not stepped { break }
+            self.flush_level_work(d)
+        }
+    }
+
     fn tick_level(mut self, d: usize) {
         let runs = self.tick_rate.runs
         // The clock, which seeds a structure block's randoms where its seed is 0, and the
@@ -14261,15 +14412,12 @@ impl Network {
             }
             self.levels[d].start_fluid_ticks()
             if self.levels[d].has_fluid_ticks_running() {
-                let fl_watery = self.cached_watery_biomes()
-                loop {
-                    self.maps_to(d, fl_watery.copy())
-                    let stepped = self.levels[d].step_fluid_tick()
-                    self.maps_back(d)
-                    if not stepped {
-                        break
-                    }
-                    self.flush_level_work(d)
+                var caller = self.fluid_caller(d)
+                if let rules = mut caller {
+                    self.drain_fluid_ticks<FluidCaller, FLUID_ROUTED>(d, mut rules)
+                } else {
+                    var vanilla = VanillaFluidRules {}
+                    self.drain_fluid_ticks<VanillaFluidRules, FLUID_VANILLA>(d, mut vanilla)
                 }
             }
         }
@@ -16444,6 +16592,16 @@ impl Network {
                         kind = es.list.entity_kind(id)
                         if kind == 11u8 {
                             let (did, pk) = es.list.track_tnt_send(id, mut es.trackers[id], ticking, has_players, mut out)
+                            if did {
+                                handled = true
+                                packed_dirty = pk
+                                if has_players and not out.is_empty() and not es.trackers[id].seen_by.is_empty() {
+                                    has_viewers = true
+                                    seen_by = es.trackers[id].seen_by.copy()
+                                }
+                            }
+                        } else if kind == 14u8 {
+                            let (did, pk) = es.list.track_cart_send(id, mut es.trackers[id], ticking, mut out)
                             if did {
                                 handled = true
                                 packed_dirty = pk
@@ -20655,8 +20813,8 @@ impl Network {
         let swallowable = match self.living_facts {
             some(lf) => lf.sulfur_swallowable.copy(),
             none => match self.world.registries {
-                some(r) => item_tag_names(r.value, "sulfur_cube_swallowable"),
-                none => List<String>(),
+                some(r) => Shared(item_tag_names(r.value, "sulfur_cube_swallowable")),
+                none => Shared(List<String>()),
             },
         }
         if d < self.entities.len() {
@@ -20677,10 +20835,15 @@ impl Network {
                     }
                     arrows = es.list.arrow_places()
                     touchers = es.list.touchers()
-                    carts = es.list.cart_boxes()
-                    sitting_cats = es.list.sitting_cats()
                     if let shared = self.levels[d].shared_env() {
-                        cart_outputs = es.list.cart_outputs(shared.value.facts)
+                        let (snapshot_cats, snapshot_carts, snapshot_outputs) = es.list.place_snapshot(shared.value.facts)
+                        sitting_cats = snapshot_cats
+                        carts = snapshot_carts
+                        cart_outputs = snapshot_outputs
+                    } else {
+                        let (snapshot_cats, snapshot_carts) = es.list.place_snapshot_plain()
+                        sitting_cats = snapshot_cats
+                        carts = snapshot_carts
                     }
                 }
             }
@@ -20728,84 +20891,135 @@ impl Network {
         // `Environment.sets()` JavaHashMap string-hash lookups per tick.
         if d < self.world.mobs.len() {
             while self.tick_attr_masks.len() <= d {
-                self.tick_attr_masks.push(List<(usize, u32)>())
+                self.tick_attr_masks.push(List<TickAttrMask>())
             }
             if self.tick_attr_masks[d].is_empty() and not self.world.mobs[d].attributes.value.is_empty() {
-                var built = List<(usize, u32)>()
+                var built = List<TickAttrMask>()
                 for b in 0..self.world.mobs[d].attributes.value.len() {
+                    let biome = self.world.mobs[d].attributes.value[b].copy()
                     var mask = 0u32
-                    if self.world.dims[d].environment.sets(evaporating, self.world.mobs[d].attributes.value[b]) { mask |= 1u32 }
-                    if self.world.dims[d].environment.sets(at, self.world.mobs[d].attributes.value[b]) { mask |= 2u32 }
-                    if self.world.dims[d].environment.sets(piglin, self.world.mobs[d].attributes.value[b]) { mask |= 4u32 }
-                    if self.world.dims[d].environment.sets(zombifying, self.world.mobs[d].attributes.value[b]) { mask |= 8u32 }
-                    if self.world.dims[d].environment.sets(melting, self.world.mobs[d].attributes.value[b]) { mask |= 16u32 }
-                    if self.world.dims[d].environment.sets(staying, self.world.mobs[d].attributes.value[b]) { mask |= 32u32 }
-                    if self.world.dims[d].environment.sets(creaking_at, self.world.mobs[d].attributes.value[b]) { mask |= 64u32 }
-                    if self.world.dims[d].environment.sets(hatching, self.world.mobs[d].attributes.value[b]) { mask |= 128u32 }
-                    if self.world.dims[d].environment.sets(gifting, self.world.mobs[d].attributes.value[b]) { mask |= 256u32 }
-                    if self.world.dims[d].environment.sets(c_alpha, self.world.mobs[d].attributes.value[b]) or self.world.dims[d].environment.sets(c_height, self.world.mobs[d].attributes.value[b]) { mask |= 512u32 }
-                    if self.world.dims[d].environment.sets(sun, self.world.mobs[d].attributes.value[b]) { mask |= 1024u32 }
-                    if self.world.dims[d].environment.sets(v_act, self.world.mobs[d].attributes.value[b]) or self.world.dims[d].environment.sets(bv_act, self.world.mobs[d].attributes.value[b]) { mask |= 2048u32 }
-                    if self.world.dims[d].environment.sets(surface_slime_spawn_chance(), self.world.mobs[d].attributes.value[b]) { mask |= 4096u32 }
-                    if self.world.dims[d].environment.sets(moon_phase(), self.world.mobs[d].attributes.value[b]) { mask |= 8192u32 }
-                    if self.world.dims[d].environment.sets(eyeblossom_at, self.world.mobs[d].attributes.value[b]) { mask |= 16384u32 }
+                    if self.world.dims[d].environment.sets(evaporating, biome.copy()) { mask |= 1u32 }
+                    if self.world.dims[d].environment.sets(at, biome.copy()) { mask |= 2u32 }
+                    if self.world.dims[d].environment.sets(piglin, biome.copy()) { mask |= 4u32 }
+                    if self.world.dims[d].environment.sets(zombifying, biome.copy()) { mask |= 8u32 }
+                    if self.world.dims[d].environment.sets(melting, biome.copy()) { mask |= 16u32 }
+                    if self.world.dims[d].environment.sets(staying, biome.copy()) { mask |= 32u32 }
+                    if self.world.dims[d].environment.sets(creaking_at, biome.copy()) { mask |= 64u32 }
+                    if self.world.dims[d].environment.sets(hatching, biome.copy()) { mask |= 128u32 }
+                    if self.world.dims[d].environment.sets(gifting, biome.copy()) { mask |= 256u32 }
+                    if self.world.dims[d].environment.sets(c_alpha, biome.copy()) or self.world.dims[d].environment.sets(c_height, biome.copy()) { mask |= 512u32 }
+                    if self.world.dims[d].environment.sets(sun, biome.copy()) { mask |= 1024u32 }
+                    if self.world.dims[d].environment.sets(v_act, biome.copy()) or self.world.dims[d].environment.sets(bv_act, biome.copy()) { mask |= 2048u32 }
+                    if self.world.dims[d].environment.sets(surface_slime_spawn_chance(), biome.copy()) { mask |= 4096u32 }
+                    if self.world.dims[d].environment.sets(moon_phase(), biome.copy()) { mask |= 8192u32 }
+                    if self.world.dims[d].environment.sets(eyeblossom_at, biome.copy()) { mask |= 16384u32 }
                     if mask != 0u32 {
-                        built.push((b, mask))
+                        var cached = TickAttrMask { b: b, mask: mask }
+                        if (mask & 1u32) != 0u32 {
+                            cached.evaporating = self.world.dims[d].environment.biome_entry(evaporating, biome.copy())
+                        }
+                        if (mask & 2u32) != 0u32 {
+                            cached.burnout = self.world.dims[d].environment.biome_entry(at, biome.copy())
+                        }
+                        if (mask & 4u32) != 0u32 {
+                            cached.piglin = self.world.dims[d].environment.biome_entry(piglin, biome.copy())
+                        }
+                        if (mask & 8u32) != 0u32 {
+                            cached.zombify = self.world.dims[d].environment.biome_entry(zombifying, biome.copy())
+                        }
+                        if (mask & 16u32) != 0u32 {
+                            cached.melts = self.world.dims[d].environment.biome_entry(melting, biome.copy())
+                        }
+                        if (mask & 32u32) != 0u32 {
+                            cached.bees = self.world.dims[d].environment.biome_entry(staying, biome.copy())
+                        }
+                        if (mask & 64u32) != 0u32 {
+                            cached.creaking = self.world.dims[d].environment.biome_entry(creaking_at, biome.copy())
+                        }
+                        if (mask & 128u32) != 0u32 {
+                            cached.hatch = self.world.dims[d].environment.biome_entry(hatching, biome.copy())
+                        }
+                        if (mask & 256u32) != 0u32 {
+                            cached.gift = self.world.dims[d].environment.biome_entry(gifting, biome.copy())
+                        }
+                        if (mask & 512u32) != 0u32 {
+                            cached.cloud_alpha = self.world.dims[d].environment.biome_entry(c_alpha, biome.copy())
+                            cached.cloud_height = self.world.dims[d].environment.biome_entry(c_height, biome.copy())
+                        }
+                        if (mask & 1024u32) != 0u32 {
+                            cached.sun = self.world.dims[d].environment.biome_entry(sun, biome.copy())
+                        }
+                        if (mask & 2048u32) != 0u32 {
+                            cached.villager = self.world.dims[d].environment.biome_entry(v_act, biome.copy())
+                            cached.baby_villager = self.world.dims[d].environment.biome_entry(bv_act, biome.copy())
+                        }
+                        if (mask & 4096u32) != 0u32 {
+                            cached.slime = self.world.dims[d].environment.biome_entry(surface_slime_spawn_chance(), biome.copy())
+                        }
+                        if (mask & 8192u32) != 0u32 {
+                            cached.moon = self.world.dims[d].environment.biome_entry(moon_phase(), biome.copy())
+                        }
+                        if (mask & 16384u32) != 0u32 {
+                            cached.eyeblossom = self.world.dims[d].environment.biome_entry(eyeblossom_at, biome.copy())
+                        }
+                        built.push(cached)
                     }
                 }
                 // Sentinel `(0, 0)` when no biome overrides any attribute so we never rescan.
                 if built.is_empty() {
-                    built.push((0usize, 0u32))
+                    built.push(TickAttrMask { b: 0usize, mask: 0u32 })
                 }
                 self.tick_attr_masks[d] = built
             }
-            for (b, mask) in self.tick_attr_masks[d] {
+            for cached in self.tick_attr_masks[d] {
+                let b = cached.b
+                let mask = cached.mask
                 if mask == 0u32 or b >= self.world.mobs[d].attributes.value.len() {
                     continue
                 }
                 let bi = i32.wrap(b)
                 if (mask & 1u32) != 0u32 {
-                    evaporates_biomes.push((bi, self.world.dims[d].environment.value_at(evaporating, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).flag))
+                    evaporates_biomes.push((bi, self.world.dims[d].environment.value_with(evaporating, cached.evaporating, self.world.clocks, rain, thunder).flag))
                 }
                 if (mask & 2u32) != 0u32 {
-                    burnout_biomes.push((bi, self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).flag))
+                    burnout_biomes.push((bi, self.world.dims[d].environment.value_with(at, cached.burnout, self.world.clocks, rain, thunder).flag))
                 }
                 if (mask & 4u32) != 0u32 {
-                    piglin_biomes.push((bi, self.world.dims[d].environment.value_at(piglin, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).flag))
+                    piglin_biomes.push((bi, self.world.dims[d].environment.value_with(piglin, cached.piglin, self.world.clocks, rain, thunder).flag))
                 }
                 if (mask & 8u32) != 0u32 {
-                    zombify_biomes.push((bi, self.world.dims[d].environment.value_at(zombifying, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).flag))
+                    zombify_biomes.push((bi, self.world.dims[d].environment.value_with(zombifying, cached.zombify, self.world.clocks, rain, thunder).flag))
                 }
                 if (mask & 16u32) != 0u32 {
-                    melts_biomes.push((bi, self.world.dims[d].environment.value_at(melting, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).flag))
+                    melts_biomes.push((bi, self.world.dims[d].environment.value_with(melting, cached.melts, self.world.clocks, rain, thunder).flag))
                 }
                 if (mask & 32u32) != 0u32 {
-                    bees_biomes.push((bi, self.world.dims[d].environment.value_at(staying, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).flag))
+                    bees_biomes.push((bi, self.world.dims[d].environment.value_with(staying, cached.bees, self.world.clocks, rain, thunder).flag))
                 }
                 if (mask & 64u32) != 0u32 {
-                    creaking_biomes.push((bi, self.world.dims[d].environment.value_at(creaking_at, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).flag))
+                    creaking_biomes.push((bi, self.world.dims[d].environment.value_with(creaking_at, cached.creaking, self.world.clocks, rain, thunder).flag))
                 }
                 if (mask & 128u32) != 0u32 {
-                    hatch_biomes.push((bi, self.world.dims[d].environment.value_at(hatching, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number))
+                    hatch_biomes.push((bi, self.world.dims[d].environment.value_with(hatching, cached.hatch, self.world.clocks, rain, thunder).number))
                 }
                 if (mask & 256u32) != 0u32 {
-                    gift_biomes.push((bi, self.world.dims[d].environment.value_at(gifting, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number))
+                    gift_biomes.push((bi, self.world.dims[d].environment.value_with(gifting, cached.gift, self.world.clocks, rain, thunder).number))
                 }
                 if (mask & 512u32) != 0u32 {
-                    let alpha = self.world.dims[d].environment.value_at(c_alpha, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number
-                    let height = self.world.dims[d].environment.value_at(c_height, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number
+                    let alpha = self.world.dims[d].environment.value_with(c_alpha, cached.cloud_alpha, self.world.clocks, rain, thunder).number
+                    let height = self.world.dims[d].environment.value_with(c_height, cached.cloud_height, self.world.clocks, rain, thunder).number
                     cloud_biomes.push((bi, alpha, height))
                 }
                 if (mask & 1024u32) != 0u32 {
-                    sun_biomes.push((bi, self.world.dims[d].environment.value_at(sun, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number))
+                    sun_biomes.push((bi, self.world.dims[d].environment.value_with(sun, cached.sun, self.world.clocks, rain, thunder).number))
                 }
                 if (mask & 2048u32) != 0u32 {
-                    let adult = self.world.dims[d].environment.value_at(v_act, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number
-                    let baby = self.world.dims[d].environment.value_at(bv_act, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number
+                    let adult = self.world.dims[d].environment.value_with(v_act, cached.villager, self.world.clocks, rain, thunder).number
+                    let baby = self.world.dims[d].environment.value_with(bv_act, cached.baby_villager, self.world.clocks, rain, thunder).number
                     villager_biomes.push((bi, i32.saturate(f64(adult)), i32.saturate(f64(baby))))
                 }
                 if (mask & 16384u32) != 0u32 {
-                    eyeblossom_biomes.push((bi, i32.saturate(self.world.dims[d].environment.value_at(eyeblossom_at, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number)))
+                    eyeblossom_biomes.push((bi, i32.saturate(self.world.dims[d].environment.value_with(eyeblossom_at, cached.eyeblossom, self.world.clocks, rain, thunder).number)))
                 }
             }
         }
@@ -20934,9 +21148,9 @@ impl Network {
             let base = self.world.dims[d].environment.number(at, self.world.clocks, rain, thunder)
             chances = [base; nb]
             if d < self.tick_attr_masks.len() and not self.tick_attr_masks[d].is_empty() {
-                for (b, mask) in self.tick_attr_masks[d] {
-                    if (mask & 4096u32) != 0u32 and b < nb {
-                        chances[b] = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number
+                for cached in self.tick_attr_masks[d] {
+                    if (cached.mask & 4096u32) != 0u32 and cached.b < nb {
+                        chances[cached.b] = self.world.dims[d].environment.value_with(at, cached.slime, self.world.clocks, rain, thunder).number
                     }
                 }
             } else {
@@ -21002,10 +21216,10 @@ impl Network {
         let rain = self.world.dims[d].weather.rain_level()
         let thunder = self.world.dims[d].weather.thunder_level()
         if d < self.tick_attr_masks.len() and not self.tick_attr_masks[d].is_empty() {
-            for (b, mask) in self.tick_attr_masks[d] {
-                if (mask & 8192u32) != 0u32 and b < self.world.mobs[d].attributes.value.len() {
-                    let phase = self.world.dims[d].environment.value_at(at, self.world.mobs[d].attributes.value[b], self.world.clocks, rain, thunder).number
-                    moon.biomes.push((i32.wrap(b), moon_brightness(i32.saturate(f64(phase)))))
+            for cached in self.tick_attr_masks[d] {
+                if (cached.mask & 8192u32) != 0u32 and cached.b < self.world.mobs[d].attributes.value.len() {
+                    let phase = self.world.dims[d].environment.value_with(at, cached.moon, self.world.clocks, rain, thunder).number
+                    moon.biomes.push((i32.wrap(cached.b), moon_brightness(i32.saturate(f64(phase)))))
                 }
             }
             return moon
@@ -21496,6 +21710,10 @@ impl Network {
     /// The level `d`'s `Level.catalyst_after_block_entity_read`.
     pub fn catalyst_after_block_entity_read(mut self, d: usize, x: f64, y: f64, z: f64, bx: i32, by: i32, bz: i32) -> (bool, bool, bool) {
         return self.levels[d].catalyst_after_block_entity_read(x, y, z, bx, by, bz)
+    }
+
+    pub fn fast_paths_after_mob_terrain(mut self, d: usize, from: BlockPos, furnace: BlockPos) -> (bool, bool, usize) ! Thrown {
+        return try self.levels[d].fast_paths_after_mob_terrain(from, furnace)
     }
 
     pub fn mob_turn_cost(self, d: usize) -> (usize, usize) {
@@ -41929,14 +42147,39 @@ impl Network {
         // its next, `consumedItemThisFrame` (CAL-700). It's where it was as it tried, a
         // step's place along its track, as a container entity's looked for about there,
         // then put back (CAL-732).
-        self.send_level_events(d)
         var all = es
         if all.list.cart_has_consumed(id) {
             return all
         }
+        if self.levels[d].fast_cart_pull_empty(x, y, z) {
+            if not all.list.has_indexed_items() {
+                return all
+            }
+            let was = all.list.cart_put_at(id, at)
+            if all.list.cart_loot_due(id, false) {
+                self.put_entities(d, all)
+                _ = self.fill_vehicle(d, id, none, 0.0f32)
+                all = self.take_entities(d)
+            }
+            if let codecs = self.items.take() {
+                let gone = all.list.cart_takes_near(id, false, codecs)
+                self.items = some(codecs)
+                if let g = gone {
+                    all.list.cart_consumed(id)
+                    all = self.gone_now(all, d, g)
+                }
+            }
+            if let back_at = was {
+                _ = all.list.cart_put_at(id, back_at)
+            }
+            return all
+        }
+        self.send_level_events(d)
         let was = all.list.cart_put_at(id, at)
-        self.refresh_entity_place_from(d, mut all.list)
-        let w = all.list.hopper_world()
+        if was != some(at) {
+            self.refresh_entity_place_from(d, mut all.list)
+        }
+        let w = all.list.hopper_world_near_cart(id, BlockPos { x: x, y: y, z: z })
         // The world's maps lent for the container's loot to come, made as it's read,
         // `unpackLootTable(null)`, and taken back with the level's entities in (CAL-911).
         let lent_maps = self.maps_acquire(d)
@@ -41946,10 +42189,12 @@ impl Network {
         }
         if let back = pulled {
             let gone = all.list.hopper_world_back(back)
-            for g in gone {
-                all = self.gone_now(all, d, g)
+            if not gone.is_empty() {
+                for g in gone {
+                    all = self.gone_now(all, d, g)
+                }
+                self.refresh_entity_place_from(d, mut all.list)
             }
-            self.refresh_entity_place_from(d, mut all.list)
         }
         self.put_entities(d, all)
         self.maps_release(d, lent_maps)
@@ -60696,7 +60941,7 @@ impl Network {
             lf.eggs = item_tag_names(r.value, "eggs")
             lf.freeze_immune = item_tag_names(r.value, "freeze_immune_wearables")
             lf.zero_damage_knockback = item_tag_names(r.value, "knocks_back_players_even_with_zero_damage")
-            lf.sulfur_swallowable = item_tag_names(r.value, "sulfur_cube_swallowable")
+            lf.sulfur_swallowable = Shared(item_tag_names(r.value, "sulfur_cube_swallowable"))
             // What never freezes (`#immune_to_freezing`), effect immunities (`#immune_to_*`), and
             // what freezing hurts five times as much (`#freeze_hurts_extra_types`), from the
             // world's packs (CAL-1328, CAL-1505).
@@ -63974,10 +64219,9 @@ impl Network {
         while self.entities.len() <= d {
             self.entities.push(some(LevelEntities()))
         }
-        let es = self.entities[d].take() else panic("the entities of level {d} are taken already")
+        var out = self.entities[d].take() else panic("the entities of level {d} are taken already")
         // The crossbow item's loading sounds' flags, one pair for the whole server, as vanilla's
         // one `Items.CROSSBOW` keeps them, lent to each level's entities as they're out (CAL-1278).
-        var out = es
         out.list.crossbow_sounds = self.crossbow_sounds
         return out
     }
@@ -69425,7 +69669,7 @@ impl Network {
         }
         let codecs = self.items.copy() else return none
         let block = codecs.state_tag(state) ?? Tag.End
-        let anvil = f.in_set(state, f.tag(String("minecraft:anvil")))
+        let anvil = f.in_tag(state, "minecraft:anvil")
         return some((state, block, anvil))
     }
 
@@ -71943,7 +72187,7 @@ impl Network {
         let d = con.player.dim
         let (x, y, z) = (c.clicked_x, c.clicked_y, c.clicked_z)
         let clicked = self.levels[d].collision_state(x, y, z) ?? f.ids.air_state
-        if not f.in_set(clicked, f.tag("minecraft:cushion_uses_collision_shape")) {
+        if not f.in_tag(clicked, "minecraft:cushion_uses_collision_shape") {
             return c.copy()
         }
         let eyes = scaled_eye_height(con.player.entity_data.number(POSE_ID), con.player.scale)
@@ -81864,7 +82108,7 @@ impl Network {
         let Env { facts: f, .. } = shared.value
         let (x, y, z) = (c.clicked_x, c.clicked_y, c.clicked_z)
         let state = self.block_at(d, f, x, y, z) else return false
-        if not f.in_set(state, f.tag(String("minecraft:convertible_to_mud"))) {
+        if not f.in_tag(state, "minecraft:convertible_to_mud") {
             return false
         }
         let mud = f.block_named(String("minecraft:mud")) else return false
@@ -82860,7 +83104,7 @@ impl Network {
         let Env { facts: f, .. } = shared.value
         let (x, y, z) = (c.clicked_x, c.clicked_y, c.clicked_z)
         let state = self.block_at(d, f, x, y, z) else return false
-        if not f.in_set(state, f.tag("minecraft:rails")) {
+        if not f.in_tag(state, "minecraft:rails") {
             return false
         }
         let shape = if is_rail(f, state) { rail_shape(f, state) } else { 0 }
@@ -134992,10 +135236,10 @@ fn box_distance_sqr(a: Aabb, b: Aabb) -> f64 {
 fn lightable(f: Facts, state: u32) -> bool {
     let lit = f.get_bool(state, String("lit"))
     let wet = f.get_bool(state, String("waterlogged"))
-    if f.in_set(state, f.tag("minecraft:campfires")) or f.in_set(state, f.tag("minecraft:candles")) {
+    if f.in_tag(state, "minecraft:campfires") or f.in_tag(state, "minecraft:candles") {
         return f.has(state, String("lit")) and f.has(state, String("waterlogged")) and not lit and not wet
     }
-    return f.in_set(state, f.tag("minecraft:candle_cakes")) and f.has(state, String("lit")) and not lit
+    return f.in_tag(state, "minecraft:candle_cakes") and f.has(state, String("lit")) and not lit
 }
 
 fn face_step(face: i32) -> (i32, i32, i32) {
@@ -140075,6 +140319,19 @@ fn connected_server(net: Net) -> (Network, Conn, Conn) {
         }
     }
     panic("no connection")
+}
+
+@test
+fn loopback_work_reports_dimensions_without_entity_stores() {
+    let net = Net.new()!
+    let (server, _, _) = connected_server(net)
+    let work = server.loopback_work_for_test()
+    assert(work.len() == 3)
+    assert(work[0].starts_with("minecraft:overworld: chunk_requests=0, region_reads=0"))
+    assert(work[1].starts_with("minecraft:the_nether:"))
+    assert(work[1].contains("terrain_batches=0, terrain_backlog=false"))
+    assert(work[1].ends_with("light_asks=0, light_more=false, entity_reads=0"))
+    assert(work[2].starts_with("minecraft:the_end:"))
 }
 
 @test
