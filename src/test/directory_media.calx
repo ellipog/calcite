@@ -5,7 +5,7 @@ module test.directory_media
 // image upload limits are checked. Image files are kept on disk, in the cache and on a fake
 // WebDAV store, each checked by its hash. The catalog keeps each image from staging through
 // review, ordering, removal and takedown, and a catalog in the format before gains the tables.
-// Trailers (CAL-2108) go the same way through the catalog, and a format 9 catalog takes them once
+// Trailers (CAL-2108) go the same way through the catalog, and a format 10 catalog takes them once
 // it opens. Also covered: the API's and the media host's addresses for images.
 
 import directory.blob_cache.{CachedBlobs}
@@ -14,7 +14,7 @@ import directory.limits.{Limits, Over, Usage}
 import directory.media.{Intake, JPEG_SCANS_MAX, MediaKind, MediaLimits, MediaRefusal, alt_text, header_size, take_image, take_trailer}
 import directory.media_host.{ImageRequest, ImageRoute, image_headers, image_route, token_shaped}
 import directory.remote_blobs.{Credentials, RemoteBlobs}
-import directory.routes.{Route, media_decision_in, media_page_of, order_in, reason_in, route}
+import directory.routes.{Route, focus_in, media_decision_in, media_page_of, order_in, reason_in, route}
 import plugin.directory_handover.{Owner}
 import plugin.directory_review.{Decision}
 import plugin.directory_store.{CATALOG_FORMAT, DirectoryStore, MediaRow, MediaStaged, StoreError}
@@ -506,6 +506,21 @@ fn catalog() {
     check(store.arrange_media(String("sample"), alice.copy(), [g2.copy(), g1.copy(), g0.copy()])!, "reordered")
     check(owned_media(store)[1..] == ["gallery {g2} pending", "gallery {g1} pending", "gallery {g0} pending"], "in its new order: {owned_media(store)}")
 
+    // Its owner sets where each gallery image is cropped as the banner, the middle at first.
+    let at = String("sample")
+    check(not store.set_focus(at.copy(), g2.copy(), alice.copy(), 50)!, "where it already is")
+    check(not store.set_focus(at.copy(), g2.copy(), alice.copy(), 101)! and not store.set_focus(at.copy(), g2.copy(), alice.copy(), -1)!, "past either edge")
+    check(not store.set_focus(at.copy(), g2.copy(), bob.copy(), 30)!, "by another")
+    check(not store.set_focus(at.copy(), icon2.sha256.copy(), alice.copy(), 30)!, "not the icon")
+    check(store.set_focus(at.copy(), g2.copy(), alice.copy(), 0)! and store.set_focus(at.copy(), g1.copy(), alice.copy(), 100)!, "set")
+    var focus: List<i64> = []
+    for r in store.media_of(at.copy(), alice.copy())!! {
+        if r.kind == MediaKind.Gallery {
+            focus.push(r.focus)
+        }
+    }
+    check(focus == [0, 100, 50], "each image keeps its own: {focus}")
+
     // Pending images page by `<sha256>/<id>`.
     let all = store.pending_media(none, 10)!
     check(all.len() == 4, "four pending")
@@ -661,9 +676,9 @@ fn trailers() {
     println("ok trailers")
 }
 
-// A format 9 catalog, whose listing_media takes no trailers, keeps its images when it's brought to
-// format 10 and takes trailers after.
-fn from_format_9() {
+// A format 10 catalog, whose listing_media takes no trailers, keeps its images when it's brought to
+// format 11 and takes trailers after.
+fn from_format_10() {
     let dir = temp_dir()!
     let root = "{dir}/store"
     let store = DirectoryStore.open(root.copy())!
@@ -679,7 +694,7 @@ fn from_format_9() {
     store.close()!
     let db = Database.open("{root}/catalog.sqlite")!
     db.execute_script(#"
-        CREATE TABLE listing_media_9 (
+        CREATE TABLE listing_media_10 (
             id TEXT NOT NULL,
             sha256 TEXT NOT NULL,
             input_sha256 TEXT NOT NULL,
@@ -699,15 +714,16 @@ fn from_format_9() {
             decided_account TEXT,
             decided_at INTEGER,
             reason TEXT,
+            focus INTEGER NOT NULL DEFAULT 50 CHECK(focus BETWEEN 0 AND 100),
             PRIMARY KEY (id, sha256)
         );
-        INSERT INTO listing_media_9 SELECT * FROM listing_media;
+        INSERT INTO listing_media_10 SELECT * FROM listing_media;
         DROP TABLE listing_media;
-        ALTER TABLE listing_media_9 RENAME TO listing_media;
+        ALTER TABLE listing_media_10 RENAME TO listing_media;
         CREATE INDEX listing_media_by_sha ON listing_media(sha256);
         CREATE UNIQUE INDEX one_pending_icon ON listing_media(id) WHERE kind = 'icon' AND state = 'pending';
         CREATE UNIQUE INDEX one_approved_icon ON listing_media(id) WHERE kind = 'icon' AND state = 'approved';
-        PRAGMA user_version = 9;
+        PRAGMA user_version = 10;
         "#)!
     db.close()!
     let reopened = DirectoryStore.open(root.copy())!
@@ -722,7 +738,7 @@ fn from_format_9() {
     check(migrated.query_one("PRAGMA user_version")!![0].as_int() == some(CATALOG_FORMAT), "current catalog format")
     migrated.close()!
     remove_dir_all(dir)!
-    println("ok from_format_9")
+    println("ok from_format_10")
 }
 
 fn json_doc(text: String) -> Json {
@@ -832,18 +848,23 @@ fn addresses() {
     check(route(String("PUT"), at.copy(), cb.copy()) == Route.MediaOrder(String("sample")), "an order")
     check(route(String("DELETE"), at.copy(), cb.copy()) == Route.WrongMethod("GET, POST, PUT"), "no DELETE of them all")
     check(route(String("DELETE"), "{at}/{d}", cb.copy()) == Route.MediaRemove(String("sample"), d.copy()), "a removal")
-    check(route(String("GET"), "{at}/{d}", cb.copy()) == Route.WrongMethod("DELETE"), "only DELETE of one")
+    check(route(String("PUT"), "{at}/{d}", cb.copy()) == Route.MediaFocus(String("sample"), d.copy()), "a crop")
+    check(route(String("GET"), "{at}/{d}", cb.copy()) == Route.WrongMethod("PUT, DELETE"), "only PUT or DELETE of one")
     check(route(String("DELETE"), "{at}/nothex", cb.copy()) == Route.Unknown, "not a hash")
     check(route(String("GET"), String("/api/v1/admin/media"), cb.copy()) == Route.PendingMedia, "pending images")
     check(route(String("POST"), "/api/v1/admin/media/{d}", cb.copy()) == Route.DecideMedia(d.copy()), "a decision")
     check(route(String("POST"), "/api/v1/admin/media/{d}/takedown", cb.copy()) == Route.Takedown(d.copy()), "a takedown")
-    for r in [Route.MediaUpload(String("a")), Route.MediaOrder(String("a")), Route.MediaRemove(String("a"), d.copy()), Route.DecideMedia(d.copy()), Route.Takedown(d.copy())] {
+    for r in [Route.MediaUpload(String("a")), Route.MediaOrder(String("a")), Route.MediaRemove(String("a"), d.copy()), Route.MediaFocus(String("a"), d.copy()), Route.DecideMedia(d.copy()), Route.Takedown(d.copy())] {
         check(r.writes() and r.media(), "a media write")
     }
     check(not Route.Media(String("a")).writes() and Route.Media(String("a")).media() and not Route.Media(String("a")).admins_only(), "a read for the owner")
     check(Route.PendingMedia.admins_only() and Route.DecideMedia(d.copy()).admins_only() and Route.Takedown(d.copy()).admins_only(), "admins only")
     check(not Route.MediaUpload(String("a")).admins_only() and not Route.Listings.media(), "the rest")
 
+    check(focus_in(json_doc(String(#"{"focus":0}"#))) == some(0) and focus_in(json_doc(String(#"{"focus":100}"#))) == some(100), "a crop from edge to edge")
+    for bad in [#"{"focus":101}"#, #"{"focus":-1}"#, #"{"focus":50.5}"#, #"{"focus":"50"}"#, #"{}"#] {
+        check(focus_in(json_doc(String(bad))) == none, "not a crop: {bad}")
+    }
     check((media_page_of("after={d}/sample&limit=5", 100, 1000) ?? panic("a page")).after == some("{d}/sample"), "a page after a key")
     for bad in ["after={d}", String("after=sample"), "after={d}/Not An ID", String("limit=0")] {
         check(media_page_of(bad.copy(), 100, 1000) == none, "not a page: {bad}")
@@ -898,7 +919,7 @@ pub fn main() {
     backends()
     catalog()
     trailers()
-    from_format_9()
+    from_format_10()
     same_input()
     derived_from_taken()
     handover_media()

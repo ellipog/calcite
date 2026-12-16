@@ -344,6 +344,8 @@ export const STORE_ES: StoreDict = {
 		mediaRemoved: 'Eliminado',
 		moveUp: 'Subir la imagen {n}',
 		moveDown: 'Bajar la imagen {n}',
+		banner: 'Banner',
+		position: 'Posición',
 		trailer: 'Vídeo',
 		trailerFile: 'Archivo WebM',
 		replace: 'Reemplazar',

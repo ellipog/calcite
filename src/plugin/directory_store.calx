@@ -41,10 +41,14 @@ import std.sqlite.{Database, SqliteError, Value}
 /// and the featured shelves (CAL-1955, CAL-2044), format 5 creator projects (CAL-1956), and format
 /// 6 each review's listing page and the download counts (CAL-2253), format 7 when each creator
 /// project last changed and the publisher profiles (CAL-2248), and format 8 why each release was
-/// withdrawn (CAL-2284), format 9 the page views and saves (CAL-2310), and format 10 listing
-/// trailers (CAL-2108). A format 2 to 9 catalog is brought to it, a format at a time, when the
-/// store opens it.
-pub const CATALOG_FORMAT: i64 = 10
+/// withdrawn (CAL-2284), format 9 the page views and saves (CAL-2310), format 10 where each
+/// gallery image is cropped as the banner (CAL-2325), and format 11 listing trailers (CAL-2108). A
+/// format 2 to 10 catalog is brought to it, a format at a time, when the store opens it.
+pub const CATALOG_FORMAT: i64 = 11
+
+/// The furthest a gallery image's banner crop goes, from its left or top edge at 0 to its right
+/// or bottom at this.
+pub const FOCUS_MAX: i64 = 100
 
 /// The most one plugin ID's page views from one source, or its saves, count on one Unix day:
 /// past it, the day's count stays put.
@@ -326,7 +330,7 @@ fn prepare(db: Database) ! StoreError {
     if format == CATALOG_FORMAT {
         return
     }
-    if format >= 2 and format <= 9 {
+    if format >= 2 and format <= 10 {
         // A format at a time, each in one transaction, so a catalog is always one format: one
         // stopped between two is brought the rest of the way when it next opens.
         if format == 2 {
@@ -349,6 +353,9 @@ fn prepare(db: Database) ! StoreError {
         }
         if format < 9 {
             try add_visits(db)
+        }
+        if format < 10 {
+            try add_focus(db)
         }
         try add_trailers(db)
         return
@@ -457,6 +464,7 @@ fn prepare(db: Database) ! StoreError {
     try add_studio(db)
     try add_withdrawals(db)
     try add_visits(db)
+    try add_focus(db)
     try add_trailers(db)
 }
 
@@ -553,13 +561,24 @@ fn add_visits(db: Database) ! StoreError {
         "#)
 }
 
-// Format 9 to 10 (CAL-2108): listing trailers. listing_media takes the kind `trailer` and the
+// Format 9 to 10 (CAL-2325): `focus`, where a gallery image is cropped when it's the banner, from 0
+// at its left or top edge to `FOCUS_MAX` at its right or bottom, the middle by default.
+fn add_focus(db: Database) ! StoreError {
+    try db.execute_script(#"
+        BEGIN;
+        ALTER TABLE listing_media ADD COLUMN focus INTEGER NOT NULL DEFAULT 50 CHECK(focus BETWEEN 0 AND 100);
+        PRAGMA user_version = 10;
+        COMMIT;
+        "#)
+}
+
+// Format 10 to 11 (CAL-2108): listing trailers. listing_media takes the kind `trailer` and the
 // type `webm`, with one trailer of an ID pending and one approved at a time, as with icons.
 // SQLite can't change a CHECK, so the table is made again with the rows it had.
 fn add_trailers(db: Database) ! StoreError {
     try db.execute_script(#"
         BEGIN;
-        CREATE TABLE listing_media_10 (
+        CREATE TABLE listing_media_11 (
             id TEXT NOT NULL,
             sha256 TEXT NOT NULL,
             input_sha256 TEXT NOT NULL,
@@ -579,18 +598,19 @@ fn add_trailers(db: Database) ! StoreError {
             decided_account TEXT,
             decided_at INTEGER,
             reason TEXT,
+            focus INTEGER NOT NULL DEFAULT 50 CHECK(focus BETWEEN 0 AND 100),
             PRIMARY KEY (id, sha256)
         );
-        INSERT INTO listing_media_10(id,sha256,input_sha256,kind,type,width,height,size,alt,position,state,token,provider,account,staged_at,decided_provider,decided_account,decided_at,reason)
-            SELECT id,sha256,input_sha256,kind,type,width,height,size,alt,position,state,token,provider,account,staged_at,decided_provider,decided_account,decided_at,reason FROM listing_media;
+        INSERT INTO listing_media_11(id,sha256,input_sha256,kind,type,width,height,size,alt,position,state,token,provider,account,staged_at,decided_provider,decided_account,decided_at,reason,focus)
+            SELECT id,sha256,input_sha256,kind,type,width,height,size,alt,position,state,token,provider,account,staged_at,decided_provider,decided_account,decided_at,reason,focus FROM listing_media;
         DROP TABLE listing_media;
-        ALTER TABLE listing_media_10 RENAME TO listing_media;
+        ALTER TABLE listing_media_11 RENAME TO listing_media;
         CREATE INDEX listing_media_by_sha ON listing_media(sha256);
         CREATE UNIQUE INDEX one_pending_icon ON listing_media(id) WHERE kind = 'icon' AND state = 'pending';
         CREATE UNIQUE INDEX one_approved_icon ON listing_media(id) WHERE kind = 'icon' AND state = 'approved';
         CREATE UNIQUE INDEX one_pending_trailer ON listing_media(id) WHERE kind = 'trailer' AND state = 'pending';
         CREATE UNIQUE INDEX one_approved_trailer ON listing_media(id) WHERE kind = 'trailer' AND state = 'approved';
-        PRAGMA user_version = 10;
+        PRAGMA user_version = 11;
         COMMIT;
         "#)
 }
@@ -2403,6 +2423,8 @@ pub struct MediaRow {
     pub staged_at: i64
     /// Why it was rejected or taken down.
     pub reason: String?
+    /// Where it's cropped as the banner, from 0 to `FOCUS_MAX`.
+    pub focus: i64
 }
 
 /// What came of an image upload.
@@ -2417,7 +2439,7 @@ pub enum MediaStaged {
     Full(usize)
 }
 
-const MEDIA_COLUMNS: str = "id,sha256,kind,type,width,height,size,alt,position,state,token,provider,account,staged_at,reason"
+const MEDIA_COLUMNS: str = "id,sha256,kind,type,width,height,size,alt,position,state,token,provider,account,staged_at,reason,focus"
 
 fn media_row(row: List<Value>) -> MediaRow ! StoreError {
     let id = row[0].as_text() else fail StoreError.InvalidRecord
@@ -2433,9 +2455,10 @@ fn media_row(row: List<Value>) -> MediaRow ! StoreError {
     let token = row[10].as_text() else fail StoreError.InvalidRecord
     let uploader = owner_at(row, 11) else fail StoreError.InvalidRecord
     let staged_at = row[13].as_int() else fail StoreError.InvalidRecord
+    let focus = row[15].as_int() else fail StoreError.InvalidRecord
     return MediaRow {
         id: id, sha256: digest, kind: what, ty: ty, width: width, height: height, size: size, alt: alt, position: position,
-        state: state, token: token, uploader: uploader, staged_at: staged_at, reason: row[14].as_text(),
+        state: state, token: token, uploader: uploader, staged_at: staged_at, reason: row[14].as_text(), focus: focus,
     }
 }
 
@@ -2627,6 +2650,21 @@ impl DirectoryStore {
             fail StoreError.Catalog(e)
         }
         return true
+    }
+
+    /// Sets where the plugin ID's pending or approved gallery image `digest` is cropped when it's
+    /// the banner. False when `owner` doesn't own the ID, it has no such image, or `focus` is past
+    /// `FOCUS_MAX` or already where it is.
+    pub fn set_focus(self, id: String, digest: String, owner: Owner, focus: i64) -> bool ! StoreError {
+        if focus < 0 or focus > FOCUS_MAX {
+            return false
+        }
+        if try self.owner(id.copy()) != some(owner.copy()) {
+            return false
+        }
+        let changed = try self.db.execute("UPDATE listing_media SET focus=? WHERE id=? AND sha256=? AND kind='gallery' AND state IN ('pending','approved') AND focus != ?",
+            [Value.Int(focus), Value.Text(id.copy()), Value.Text(digest.copy()), Value.Int(focus)])
+        return changed == 1
     }
 
     /// Removes the plugin ID's image `digest` at its owner's say, in any state. A taken-down

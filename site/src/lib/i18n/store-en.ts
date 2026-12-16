@@ -283,6 +283,8 @@ export interface StudioDict {
 	mediaRemoved: string;
 	moveUp: string;
 	moveDown: string;
+	banner: string;
+	position: string;
 	trailer: string;
 	trailerFile: string;
 	replace: string;
@@ -687,6 +689,8 @@ export const STORE_EN: StoreDict = {
 		mediaRemoved: 'Removed',
 		moveUp: 'Move image {n} up',
 		moveDown: 'Move image {n} down',
+		banner: 'Banner',
+		position: 'Position',
 		trailer: 'Video',
 		trailerFile: 'WebM file',
 		replace: 'Replace',

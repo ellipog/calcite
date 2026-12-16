@@ -81,11 +81,11 @@
 /// the video page `[directory]` names, `description` and `trailer` null when it has none, and
 /// `description` null in `GET /api/v1/listings` too. `downloads` counts the plugin ID's, of
 /// every release, and `trend` is how fast they're rising, as `trend_score` scores it. `IMAGE` is `{"url", "alt",
-/// "width", "height"}`, its address on the media host. `DETAILS` is `REVIEW` with what an admin
-/// reviews it by: `{..., "size", "route", "ci", "entry", "notes", "publisher": ACCOUNT,
-/// "staged_at", "decided_by", "decided_at", "feedback", "official", "published_at",
-/// "revoked_at", "revoked_by", "revoked_reason", "taken_down", "release_notes", "tag"}`, and
-/// `UPLOAD` is `REVIEW` with `{..., "feedback", "size", "route", "entry", "staged_at",
+/// "width", "height"}`, its address on the media host, and in `gallery` its `focus` too.
+/// `DETAILS` is `REVIEW` with what an admin reviews it by: `{..., "size", "route", "ci", "entry",
+/// "notes", "publisher": ACCOUNT, "staged_at", "decided_by", "decided_at", "feedback", "official",
+/// "published_at", "revoked_at", "revoked_by", "revoked_reason", "taken_down", "release_notes",
+/// "tag"}`, and `UPLOAD` is `REVIEW` with `{..., "feedback", "size", "route", "entry", "staged_at",
 /// "decided_at", "published_at", "revoked_at", "revoked_reason", "taken_down", "release_notes",
 /// "tag"}`, `DETAILS` without what only admins read.
 /// `route` is `manual`, `byo_ci` or `verified_ci`, `ci` the CI run it came from or null, `entry`
@@ -115,6 +115,8 @@
 /// - `PUT /api/v1/ids/<id>/media`: `{"gallery": [<sha256>, ...]}`, each image of the gallery
 ///   pending or approved once, in the order it's shown.
 /// - `DELETE /api/v1/ids/<id>/media/<sha256>`.
+/// - `PUT /api/v1/ids/<id>/media/<sha256>`: `{"focus"}`, where a gallery image is cropped when it's
+///   the banner, from 0 at its left or top edge to `FOCUS_MAX`, 100, at its right or bottom.
 /// - `GET /api/v1/admin/media`: `{"pending": [MEDIA, ...], "next"}`, by `<sha256>/<id>`.
 /// - `POST /api/v1/admin/media/<sha256>`: `{"id", "decision": "approve" | "reject", "reason"}`,
 ///   the reason needed to reject.
@@ -123,7 +125,7 @@
 ///   again.
 ///
 /// `MEDIA` is `{"id", "sha256", "kind", "type": "png" | "jpg" | "webm", "width", "height", "size",
-/// "alt", "position", "state", "reason", "url"}`, `state` being `pending`, `approved`, `rejected` or
+/// "alt", "position", "focus", "state", "reason", "url"}`, `state` being `pending`, `approved`, `rejected` or
 /// `taken_down`, `url` the image's public address once approved, its preview while pending, and
 /// null otherwise, and `uploader`, an `ACCOUNT`, added for admins. A reason is one line of at
 /// most `REASON_MAX` bytes.
@@ -179,7 +181,7 @@ import directory.media.{MediaKind}
 import plugin.directory_handover.{ForcedReason, Owner, forced_reason}
 import plugin.directory_review.{Decision, Review}
 import directory.webhooks.{EventKind}
-import plugin.directory_store.{ACTIVITY_DAYS, DayCounts, HandoverRecord, Listed, MediaRow, ReviewDetails, Source, route_name, source_named}
+import plugin.directory_store.{ACTIVITY_DAYS, DayCounts, FOCUS_MAX, HandoverRecord, Listed, MediaRow, ReviewDetails, Source, route_name, source_named}
 import plugin.directory_listing.{characters, link_problem, long_text, text_problem}
 import plugin.escape.{hidden}
 import plugin.manifest.{id_problem}
@@ -281,6 +283,9 @@ pub enum Route {
     MediaUpload(String)
     MediaOrder(String)
     MediaRemove(String, String)
+    /// `PUT /api/v1/ids/<id>/media/<sha256>`: where a gallery image is cropped as the banner
+    /// (CAL-2325).
+    MediaFocus(String, String)
     /// `GET /api/v1/admin/media`, `POST /api/v1/admin/media/<sha256>`, `.../takedown`.
     PendingMedia
     DecideMedia(String)
@@ -321,6 +326,7 @@ impl Route {
             Route.MediaUpload(_) => true,
             Route.MediaOrder(_) => true,
             Route.MediaRemove(_, _) => true,
+            Route.MediaFocus(_, _) => true,
             Route.DecideMedia(_) => true,
             Route.Takedown(_) => true,
             _ => false,
@@ -334,6 +340,7 @@ impl Route {
             Route.MediaUpload(_) => true,
             Route.MediaOrder(_) => true,
             Route.MediaRemove(_, _) => true,
+            Route.MediaFocus(_, _) => true,
             Route.PendingMedia => true,
             Route.DecideMedia(_) => true,
             Route.Takedown(_) => true,
@@ -458,7 +465,8 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
     }
     if p0 == "ids" and n >= 3 and id_problem(p1.copy()) == none {
         if n == 4 and parts[2] == "media" and canonical_digest(parts[3].copy()) {
-            return some((Route.MediaRemove(p1, parts[3].copy()), "DELETE"))
+            let digest = parts[3].copy()
+            return some((if method == "PUT" { Route.MediaFocus(p1, digest) } else { Route.MediaRemove(p1, digest) }, "PUT, DELETE"))
         }
         let rest = parts[2..].join("/")
         return match rest {
@@ -1073,6 +1081,7 @@ pub fn listed_json(l: Listed, media_url: String?, described: bool) -> Json {
             } else if r.kind == MediaKind.Trailer {
                 video = Json.Object(shown)
             } else {
+                shown.insert(String("focus"), Json.Int(r.focus))
                 gallery.push(Json.Object(shown))
             }
         }
@@ -1118,6 +1127,7 @@ pub fn media_json(r: MediaRow, media_url: String, admin: bool) -> Json {
     m.insert(String("size"), Json.Int(r.size))
     m.insert(String("alt"), Json.Str(r.alt.copy()))
     m.insert(String("position"), Json.Int(r.position))
+    m.insert(String("focus"), Json.Int(r.focus))
     m.insert(String("state"), Json.Str(r.state.copy()))
     m.insert(String("reason"), if let why = r.reason { Json.Str(why.copy()) } else { Json.Null })
     m.insert(String("url"), url)
@@ -1148,6 +1158,12 @@ pub fn order_in(doc: Json) -> List<String>? {
         out.push(d)
     }
     return some(out)
+}
+
+/// The `focus` member of a body, when it's a whole number from 0 to `FOCUS_MAX`.
+pub fn focus_in(doc: Json) -> i64? {
+    let Json.Int(focus) = doc.get(String("focus")) ?? Json.Null else return none
+    return if focus >= 0 and focus <= FOCUS_MAX { some(focus) } else { none }
 }
 
 /// The `reason` member of a body, trimmed, when it's one: from 1 to `REASON_MAX` bytes, on one

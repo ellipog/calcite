@@ -33,6 +33,8 @@ import {
 	withEdit,
 	isPageLink,
 	linesOf,
+	cropAxis,
+	dragged,
 	emptyDraft,
 	galleryOf,
 	iconOf,
@@ -46,6 +48,7 @@ import {
 	removeDraft,
 	saveDraft,
 	saveProfile,
+	setFocus,
 	STATUSES,
 	tomlString,
 	uploadBundle,
@@ -104,7 +107,7 @@ function upload(over: Partial<Upload> = {}): Upload {
 const draft = (over: Partial<Draft> = {}): Draft => ({ ...emptyDraft(), id: 'teacup', name: 'Teacup', category: 'utility', summary: 'Tea.', calcite: '0.1.0', ...over });
 
 function media(over: Partial<MediaItem>): MediaItem {
-	return { kind: 'gallery', sha256: 'b'.repeat(64), state: 'approved', position: 0, alt: '', url: null, width: 1920, height: 1080, reason: null, ...over } as MediaItem;
+	return { kind: 'gallery', sha256: 'b'.repeat(64), state: 'approved', position: 0, focus: 50, alt: '', url: null, width: 1920, height: 1080, reason: null, ...over } as MediaItem;
 }
 
 test('uploads follows the pages to the end', async () => {
@@ -181,6 +184,24 @@ test('the gallery is in order without refusals, and the icon in review shows fir
 	assert.deepEqual(moved(g, 0, 1), ['1', '2']);
 	assert.deepEqual(moved(g, 0, -1), ['2', '1']);
 	assert.deepEqual(moved(g, 1, 1), ['2', '1']);
+});
+
+test('the banner is cropped on the side its frame cuts, and a drag moves the crop across what is cut', async () => {
+	assert.equal(cropAxis(1920, 1080), 'y');
+	assert.equal(cropAxis(3000, 1000), 'x');
+	assert.equal(cropAxis(2000, 1000), null);
+	assert.equal(dragged(50, 0, 200), 50);
+	assert.equal(dragged(50, 100, 200), 0);
+	assert.equal(dragged(50, -40, 200), 70);
+	assert.equal(dragged(10, 100, 200), 0);
+	assert.equal(dragged(90, -100, 200), 100);
+	assert.equal(dragged(50, 1, 3), 17);
+	const sha = 'b'.repeat(64);
+	const sent = fake([{ changed: true }]);
+	await setFocus('t', 'teacup', sha, 30);
+	assert.equal(sent[0].init.method, 'PUT');
+	assert.ok(sent[0].url.endsWith(`/ids/teacup/media/${sha}`), sent[0].url);
+	assert.deepEqual(JSON.parse(String(sent[0].init.body)), { focus: 30 });
 });
 
 test('the trailer in review plays first, and a file the directory would refuse is caught first', () => {

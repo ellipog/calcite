@@ -339,6 +339,8 @@ export const STORE_ZH: StoreDict = {
 		mediaRemoved: '已删除',
 		moveUp: '上移第 {n} 张图片',
 		moveDown: '下移第 {n} 张图片',
+		banner: '横幅',
+		position: '位置',
 		trailer: '视频',
 		trailerFile: 'WebM 文件',
 		replace: '替换',
