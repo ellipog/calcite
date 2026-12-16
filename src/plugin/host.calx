@@ -429,7 +429,11 @@ pub struct EventCall {
     pub fixed: List<String> = []
     // A plugin event's fields, as its plugin defined them (CAL-2085).
     pub fields: List<EventField> = []
+    pub inventory: (AbiHandle, Shared<List<Tag?>>)? = none
 }
+
+// The top bit of an inventory handle's payload is reserved for event snapshots.
+pub const INVENTORY_SERIAL_MASK: u64 = 0x7fffffffffffff
 
 pub enum PlayerChange {
     Create(String)
@@ -1123,6 +1127,7 @@ impl Bindings {
 /// The live invocation and its host-owned buffers.
 pub struct CoreState {
     bindings: Bindings? = none
+    native_deadline: NativeDeadline = NativeDeadline()
     stage_random: Random? = none
     // Host-owned until collect_effects takes the box, including on failure.
     effects: u64 = 0
@@ -1149,9 +1154,51 @@ pub struct CoreState {
     load_states: (usize, StateCodec)? = none
 }
 
+pub struct NativeDeadline {
+    pub interrupt: u64 = 0
+    pub replay_entry: i64 = -1
+    entry: i64 = 0
+    stopped: i64 = -1
+}
+
+extern "C" fn calcite_deadline_interrupted(interrupt: u64) -> i32
+extern "C" fn cx_fuel_out()
+
+pub fn arm_native_deadline(state: u64, deadline: NativeDeadline) {
+    if state == 0 { return }
+    var s = unsafe { state_at(state) }
+    s.value.native_deadline = deadline
+    unsafe { _ = s.into_ptr() }
+}
+
+pub fn disarm_native_deadline(state: u64) -> i64 {
+    if state == 0 { return -1 }
+    var s = unsafe { state_at(state) }
+    let stopped = s.value.native_deadline.stopped
+    s.value.native_deadline = NativeDeadline()
+    unsafe { _ = s.into_ptr() }
+    return stopped
+}
+
+fn check_native_deadline(at: u64) -> bool {
+    var s = unsafe { state_at(at) }
+    let interrupt = s.value.native_deadline.interrupt
+    let replay = s.value.native_deadline.replay_entry
+    if interrupt == 0 and replay < 0 {
+        unsafe { _ = s.into_ptr() }
+        return false
+    }
+    s.value.native_deadline.entry += 1
+    let entry = s.value.native_deadline.entry
+    let expired = if replay >= 0 { replay == entry } else { unsafe { calcite_deadline_interrupted(interrupt) } != 0 }
+    if expired { s.value.native_deadline.stopped = entry }
+    unsafe { _ = s.into_ptr() }
+    return expired
+}
+
 impl CoreState {
     pub fn new() -> CoreState {
-        return CoreState { next_inventory: u64_le(random_bytes(8), 0) & 0xffffffffffffff }
+        return CoreState { next_inventory: u64_le(random_bytes(8), 0) & INVENTORY_SERIAL_MASK }
     }
 
     /// Starts an invocation in `scope`, with the load flag if `load`, handed `input`: the token
@@ -1319,7 +1366,7 @@ impl CoreState {
         }
         for p in all.value {
             if p.player != player { continue }
-            self.next_inventory = (self.next_inventory + 1) & 0xffffffffffffff
+            self.next_inventory = (self.next_inventory + 1) & INVENTORY_SERIAL_MASK
             let handle = AbiHandle.make(HANDLE_INVENTORY, u32.wrap(self.next_inventory), u32.wrap(self.next_inventory >> 32))
             self.inventory_grants.push((handle, player))
             return handle
@@ -1754,6 +1801,18 @@ impl CoreHost {
         let player = owner else fail STATUS_STALE_HANDLE
         _ = try self.local_player(AbiHandle { raw: player }, true)
         return player
+    }
+
+    fn inventory_snapshot(self, inventory: AbiHandle) -> Shared<List<Tag?>>? {
+        let s = unsafe { state_at(self.state) }
+        let snapshot = if let b = s.value.bindings {
+            if let event = b.event { event.inventory.copy() } else { none }
+        } else {
+            none
+        }
+        unsafe { _ = s.into_ptr() }
+        let (handle, slots) = snapshot else return none
+        return if inventory == handle { some(slots) } else { none }
     }
 
     // How many block states there are, and the worlds' names where the call knows them, as a
@@ -2491,16 +2550,23 @@ impl HostV1 for CoreHost {
     }
 
     fn inventory_size(mut self, ctx: CtxToken, inventory: AbiHandle) -> i32 {
+        if let slots = self.inventory_snapshot(inventory) { return i32.wrap(slots.value.len()) }
         if let err(e) = self.inventory_player(inventory) { return e }
         return i32.wrap(PLAYER_SLOTS)
     }
 
     fn inventory_get(mut self, ctx: CtxToken, inventory: AbiHandle, slot: u32, out: mut List<u8>) -> i32 {
-        let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
-        var s = unsafe { state_at(self.state) }
-        let (status, stack) = s.value.stack_in(player, slot)
-        unsafe { _ = s.into_ptr() }
-        if status != STATUS_OK { return status }
+        let stack = if let slots = self.inventory_snapshot(inventory) {
+            if usize(slot) >= slots.value.len() { return STATUS_BAD_ARGUMENT }
+            slots.value[usize(slot)].copy()
+        } else {
+            let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
+            var s = unsafe { state_at(self.state) }
+            let (status, item) = s.value.stack_in(player, slot)
+            unsafe { _ = s.into_ptr() }
+            if status != STATUS_OK { return status }
+            item
+        }
         out.clear()
         if let t = stack {
             match t.write_any(mut out) {
@@ -2512,6 +2578,7 @@ impl HostV1 for CoreHost {
     }
 
     fn inventory_set(mut self, ctx: CtxToken, inventory: AbiHandle, slot: u32, item: List<u8>) -> i32 {
+        if self.inventory_snapshot(inventory) != none { return STATUS_DENIED }
         let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
         if slot >= PLAYER_SLOTS { return STATUS_BAD_ARGUMENT }
         var s = unsafe { state_at(self.state) }
@@ -4490,17 +4557,28 @@ impl NativeCtx {
 /// Runs ABI function `id` for the plugin whose `NativeCtx` is at the address `host`, with `ctx`
 /// and the call's arguments widened to `u64`: what the generated trampolines call. The context is
 /// borrowed from its box for the call and handed back, never freed here.
-pub fn route(host: u64, id: u32, ctx: u64, args: List<u64>) -> i32 {
+pub fn route(host: u64, id: u32, ctx: u64, args: own List<u64>) -> i32 {
     if host == 0 {
         return STATUS_STALE_CONTEXT
     }
     unsafe {
         let cell: [u64; 1] = [host]
         var b = cell.as_ptr().cast<*NativeCtx>().read().to_box()
+        let state = b.value.state
+        if check_native_deadline(state) {
+            _ = b.into_ptr()
+            discard_native_args(args)
+            cx_fuel_out()
+            return STATUS_BUDGET_EXCEEDED
+        }
         let status = b.value.call(id, CtxToken { raw: ctx }, args)
         _ = b.into_ptr()
         return status
     }
+}
+
+fn discard_native_args(args: own List<u64>) {
+    _ = args
 }
 
 /// One native plugin's host state, in boxes of their own so their addresses stay put for its

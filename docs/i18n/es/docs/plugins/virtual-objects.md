@@ -7,7 +7,7 @@ description: Objetos que solo existen en paquetes, como hologramas, barras de je
 
 Un objeto virtual solo existe en los paquetes que se envían a algunos jugadores: bloques que se muestran en lugar de los reales, entidades, texto flotante, barras de jefe, etc. El servidor no guarda ningún bloque ni entidad para él, y solo lo ven los jugadores a los que se muestra.
 
-Funcionan los bloques y entidades falsos, hologramas, barras de jefe, barras laterales, equipos, entradas de lista, cámaras y bordes por jugador. Los demás tipos aún no están hechos, y `virtual_create` devuelve `unsupported` para ellos. La tabla de [tipos](#kinds) dice cuál es cuál. Comprueba `has_feature(FEATURE_VIRTUAL)` antes de depender de cualquiera.
+Funcionan los bloques y entidades falsos, hologramas, barras de jefe, barras laterales, equipos, entradas de lista, diálogos, cámaras y bordes por jugador. Los demás tipos aún no están hechos, y `virtual_create` devuelve `unsupported` para ellos. La tabla de [tipos](#kinds) dice cuál es cuál. Comprueba `has_feature(FEATURE_VIRTUAL)` antes de depender de cualquiera.
 
 ## Llamadas {#calls}
 
@@ -41,9 +41,15 @@ Los cambios de una llamada surten efecto cuando vuelve, y se envían a los jugad
 | `VIRTUAL_KIND_BOSS_BAR` | Una barra de jefe. | Sí |
 | `VIRTUAL_KIND_SCOREBOARD` | Una barra lateral o un equipo. | Sí |
 | `VIRTUAL_KIND_TAB_LIST` | Una entrada de la lista de jugadores. | Sí |
-| `VIRTUAL_KIND_DIALOG` | Una pantalla de diálogo. | No |
+| `VIRTUAL_KIND_DIALOG` | Una pantalla de diálogo. | Sí |
 | `VIRTUAL_KIND_CAMERA` | Una posición de cámara desde la que ve el jugador. | Sí |
 | `VIRTUAL_KIND_WORLD_BORDER` | Un borde del mundo que solo ve ese jugador. | Sí |
+
+## Diálogos {#dialogs}
+
+Crea un diálogo con `calcite.kit.Dialog.notice`, `Dialog.confirmation` o un `Dialog` con hasta ocho botones y ocho campos de texto. Pasa `dialog.spec()` a `virtual_create(VIRTUAL_KIND_DIALOG, ...)` y llama a `virtual_show` para un jugador. Usa `virtual_hide` antes de mostrar el mismo objeto a otro jugador. La actualización reemplaza toda la especificación.
+
+Añade el manejador `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` e incluye su parte en `@plugin`. La respuesta contiene el objeto, el jugador, el índice del botón desde cero y valores de campos no confiables. Un diálogo nuevo reemplaza al anterior y cada presentación admite como máximo una respuesta. La recarga invalida el diálogo anterior y los diálogos no sobreviven al reinicio en caliente.
 
 ## Cámara y borde {#camera-and-border}
 
