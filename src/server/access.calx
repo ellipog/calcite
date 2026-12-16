@@ -25,7 +25,7 @@ import auth.profile.{GameProfile}
 import auth.services.{Looked}
 import chat.component.{Component}
 import java.date.{zone_name}
-import java.uuid.{Uuid}
+import java.uuid.{Uuid, hex_digit}
 import json.gson.{pretty}
 import json.strict.{Unread, lenient_value}
 import json.tree.{Json, Member, get}
@@ -927,28 +927,35 @@ pub fn ban_ip(address: String) -> String {
 }
 
 /// Whether the text is an IP address, as Guava's `InetAddresses.isInetAddress` reads one, which
-/// `ban-ip` and `pardon-ip` ask (CAL-361): hex digits, dots and colons only, up to a `%`, after
-/// which an IPv6 address's scope is anything; IPv4 as 4 decimal parts of up to 3 digits, none
-/// past 255 and none with a leading zero; IPv6 as 8 groups of up to 4 hex digits, `::` once for
-/// one or more groups of zeros, the last two groups perhaps a dotted IPv4 address.
+/// `ban-ip` and `pardon-ip` ask (CAL-361): digits as Java's `Character.digit` reads them, dots,
+/// colons and up to a `%`, after which an IPv6 address's scope is anything; IPv4 as 4 decimal
+/// parts of up to 3 characters, none past 255 and none starting with an ASCII zero; IPv6 as 8
+/// groups of up to 4 characters, `::` once for one or more groups of zeros, the last two groups
+/// perhaps a dotted IPv4 address.
 pub fn is_inet_address(text: String) -> bool {
     var colon = false
     var dot = false
     var percent: usize? = none
-    for i in 0..text.len() {
+    var i: usize = 0
+    while i < text.len() {
         let c = text.byte_at(i)
         if c == 46 {
             dot = true
+            i += 1
         } else if c == 58 {
             if dot {
                 return false
             }
             colon = true
+            i += 1
         } else if c == 37 {
             percent = some(i)
             break
-        } else if not is_hex(c) {
-            return false
+        } else {
+            if digit16_at(text, i) < 0 {
+                return false
+            }
+            i += char_size_at(text, i)
         }
     }
     if colon {
@@ -978,27 +985,40 @@ pub fn is_inet_address(text: String) -> bool {
 fn v4_parts(text: String) -> List<i32>? {
     var parts = List<i32>()
     var start: usize = 0
-    for i in 0..text.len() + 1 {
-        if i < text.len() and text.byte_at(i) != 46 {
-            continue
-        }
-        let length = i - start
-        if length == 0 or length > 3 or (length > 1 and text.byte_at(start) == 48) {
-            return none
-        }
-        var n = 0
-        for j in start..i {
-            let c = text.byte_at(j)
-            if c < 48 or c > 57 {
+    var i: usize = 0
+    loop {
+        if i == text.len() or text.byte_at(i) == 46 {
+            var units = 0
+            var j = start
+            while j < i {
+                j += char_size_at(text, j)
+                units += 1
+            }
+            if units == 0 or units > 3 or (units > 1 and text.byte_at(start) == 48) {
                 return none
             }
-            n = n * 10 + i32(c - 48)
+            var n = 0
+            j = start
+            while j < i {
+                let d = digit16_at(text, j)
+                if d < 0 or d > 9 {
+                    return none
+                }
+                n = n * 10 + i32.wrap(d)
+                j += char_size_at(text, j)
+            }
+            if n > 255 {
+                return none
+            }
+            parts.push(n)
+            if i == text.len() {
+                break
+            }
+            start = i + 1
+            i += 1
+        } else {
+            i += char_size_at(text, i)
         }
-        if n > 255 {
-            return none
-        }
-        parts.push(n)
-        start = i + 1
     }
     return if parts.len() == 4 { some(parts) } else { none }
 }
@@ -1044,7 +1064,7 @@ fn is_v6(text: String) -> bool {
     if not skip and delimiters + 1 != 8 {
         return false
     }
-    // Each group between the colons, of 1 to 4 hex digits.
+    // Each group between the colons, of 1 to 4 characters that Java reads as hex digits.
     var start: usize = if text.byte_at(0) == 58 { 1 } else { 0 }
     while start < n {
         var end = start
@@ -1052,14 +1072,17 @@ fn is_v6(text: String) -> bool {
             end += 1
         }
         if text.byte_at(start) != 58 {
-            let length = end - start
-            if length == 0 or length > 4 {
-                return false
-            }
-            for j in start..end {
-                if not is_hex(text.byte_at(j)) {
+            var units = 0
+            var j = start
+            while j < end {
+                if digit16_at(text, j) < 0 {
                     return false
                 }
+                j += char_size_at(text, j)
+                units += 1
+            }
+            if units == 0 or units > 4 {
+                return false
             }
         }
         start = end + 1
@@ -1067,8 +1090,30 @@ fn is_v6(text: String) -> bool {
     return true
 }
 
-fn is_hex(c: u8) -> bool {
-    return (c >= 48 and c <= 57) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102)
+// The code point of the character at byte `i`, which starts a character.
+fn code_point_at(text: String, i: usize) -> u32 {
+    let b = u32(text.byte_at(i))
+    if b >= 0xF0 {
+        return ((b & 0x07) << 18) | ((u32(text.byte_at(i + 1)) & 0x3F) << 12) | ((u32(text.byte_at(i + 2)) & 0x3F) << 6) | (u32(text.byte_at(i + 3)) & 0x3F)
+    }
+    if b >= 0xE0 {
+        return ((b & 0x0F) << 12) | ((u32(text.byte_at(i + 1)) & 0x3F) << 6) | (u32(text.byte_at(i + 2)) & 0x3F)
+    }
+    if b >= 0xC0 {
+        return ((b & 0x1F) << 6) | (u32(text.byte_at(i + 1)) & 0x3F)
+    }
+    return b
+}
+
+// How many bytes the character at `i` takes.
+fn char_size_at(text: String, i: usize) -> usize {
+    let b = text.byte_at(i)
+    return if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 }
+}
+
+// Java's `Character.digit(c, 16)` for the character at byte `i`, or -1.
+fn digit16_at(text: String, i: usize) -> i64 {
+    return hex_digit(code_point_at(text, i))
 }
 
 // `Integer.toHexString`.
