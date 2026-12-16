@@ -573,6 +573,8 @@ pub interface MobMaker {
     fn add(mut self, mob: own Mob)
 }
 
+const LAZY_SPAN_BIT: usize = 1usize << 60
+
 /// What natural spawning counts of a level's mobs this tick, `SpawnState` (CAL-156): how many
 /// chunks the natural spawn counter counts; how many mobs the level has of each category, of
 /// those that needn't stay; and for each of its players, those in the chunks they're near,
@@ -588,6 +590,23 @@ pub struct SpawnState {
     // into `near_idx`; and each player's counts in a flat `players.len() * cat_count` array.
     near_spans: OpenHashMap<i64, (usize, usize)> = OpenHashMap<i64, (usize, usize)>()
     near_idx: List<usize> = List<usize>()
+    // Lazy chunk-local spans for `local_span_for_chunk`: `(chunk_x, chunk_z, first_player, mask, cap_gen)`.
+    lazy_spans: List<(i32, i32, usize, u32, u32)> = List<(i32, i32, usize, u32, u32)>()
+    // Spatial 2D grid over `active_players` for fast 128-block chunk-center queries.
+    grid_active: bool = false
+    grid_flat: bool = false
+    grid_min_x: f64 = 0.0
+    grid_max_x: f64 = 0.0
+    grid_min_z: f64 = 0.0
+    grid_max_z: f64 = 0.0
+    grid_min_cx: i32 = 0
+    grid_max_cx: i32 = 0
+    grid_min_cz: i32 = 0
+    grid_max_cz: i32 = 0
+    grid_w: i32 = 0
+    grid_offsets: List<usize> = List<usize>()
+    grid_map: OpenHashMap<i64, (usize, usize)> = OpenHashMap<i64, (usize, usize)>()
+    grid_players: List<(usize, f64, f64)> = List<(usize, f64, f64)>()
     local_has: List<bool>
     local: List<i32>
     under_cap: List<usize>
@@ -653,7 +672,163 @@ impl SpawnState {
         for i in 0..n {
             player_under_mask.push(if players[i].spectator { 0u32 } else { all_cats_mask })
         }
-        return SpawnState { chunks: chunks, counts: counts, cat_count: cat_count, active_players: active, local_has: local_has, local: local, under_cap: under_cap, under_cap_mask: under_cap_mask, player_under_mask: player_under_mask }
+        let expected_chunks = if chunks > 16 { chunks } else { 16 }
+        var near_idx = List<usize>()
+        let near_cap = if active_count > 4 { 4usize } else { active_count }
+        near_idx.reserve(usize.wrap(expected_chunks) * near_cap)
+        var grid_active = false
+        var grid_flat = false
+        var grid_min_x = 0.0
+        var grid_max_x = 0.0
+        var grid_min_z = 0.0
+        var grid_max_z = 0.0
+        var grid_min_cx = 0
+        var grid_max_cx = 0
+        var grid_min_cz = 0
+        var grid_max_cz = 0
+        var grid_w = 0
+        var grid_offsets = List<usize>()
+        var grid_map = OpenHashMap<i64, (usize, usize)>()
+        var grid_players = List<(usize, f64, f64)>()
+        if active_count > 8 {
+            var all_ok = true
+            var mn_x = active[0].1
+            var mx_x = mn_x
+            var mn_z = active[0].2
+            var mx_z = mn_z
+            var ai = 0usize
+            while ai < active_count {
+                let (_, px, pz) = active[ai]
+                if not (player_coord_ok(px) and player_coord_ok(pz)) {
+                    all_ok = false
+                    break
+                }
+                if px < mn_x {
+                    mn_x = px
+                }
+                if px > mx_x {
+                    mx_x = px
+                }
+                if pz < mn_z {
+                    mn_z = pz
+                }
+                if pz > mx_z {
+                    mx_z = pz
+                }
+                ai += 1
+            }
+            if all_ok {
+                grid_active = true
+                grid_min_x = mn_x
+                grid_max_x = mx_x
+                grid_min_z = mn_z
+                grid_max_z = mx_z
+                let c0x = i32.saturate(mn_x.floor()) >> 6
+                let c1x = i32.saturate(mx_x.floor()) >> 6
+                let c0z = i32.saturate(mn_z.floor()) >> 6
+                let c1z = i32.saturate(mx_z.floor()) >> 6
+                let span_x = i64(c1x) - i64(c0x) + 1
+                let span_z = i64(c1z) - i64(c0z) + 1
+                if span_x > 0 and span_z > 0 and span_x * span_z <= 1024 {
+                    grid_flat = true
+                    grid_min_cx = c0x
+                    grid_max_cx = c1x
+                    grid_min_cz = c0z
+                    grid_max_cz = c1z
+                    grid_w = i32.wrap(span_x)
+                    let cells = usize.wrap(span_x * span_z)
+                    var cell_counts = List<usize>()
+                    cell_counts.reserve(cells)
+                    for _ in 0..cells {
+                        cell_counts.push(0usize)
+                    }
+                    ai = 0usize
+                    while ai < active_count {
+                        let (_, px, pz) = active[ai]
+                        let cx = (i32.saturate(px.floor()) >> 6) - c0x
+                        let cz = (i32.saturate(pz.floor()) >> 6) - c0z
+                        let slot = usize.wrap(cz * grid_w + cx)
+                        cell_counts[slot] += 1
+                        ai += 1
+                    }
+                    grid_offsets.reserve(cells + 1)
+                    var acc = 0usize
+                    for ci in 0..cells {
+                        grid_offsets.push(acc)
+                        acc += cell_counts[ci]
+                    }
+                    grid_offsets.push(acc)
+                    grid_players.reserve(active_count)
+                    for _ in 0..active_count {
+                        grid_players.push((0usize, 0.0, 0.0))
+                    }
+                    var write_pos = grid_offsets.copy()
+                    ai = 0usize
+                    while ai < active_count {
+                        let item = active[ai]
+                        let cx = (i32.saturate(item.1.floor()) >> 6) - c0x
+                        let cz = (i32.saturate(item.2.floor()) >> 6) - c0z
+                        let slot = usize.wrap(cz * grid_w + cx)
+                        let dst = write_pos[slot]
+                        grid_players[dst] = item
+                        write_pos[slot] = dst + 1
+                        ai += 1
+                    }
+                } else {
+                    var buckets = OpenHashMap<i64, List<(usize, f64, f64)>>(active_count)
+                    ai = 0usize
+                    while ai < active_count {
+                        let item = active[ai]
+                        let cx = i32.saturate(item.1.floor()) >> 7
+                        let cz = i32.saturate(item.2.floor()) >> 7
+                        let ck = (i64(cz) << 32) | (i64(cx) & 4294967295)
+                        if buckets.contains(ck) {
+                            buckets[ck].push(item)
+                        } else {
+                            var b = List<(usize, f64, f64)>()
+                            b.push(item)
+                            buckets.insert(ck, b)
+                        }
+                        ai += 1
+                    }
+                    grid_players.reserve(active_count)
+                    for (ck, b) in buckets {
+                        let s = grid_players.len()
+                        for item in b {
+                            grid_players.push(item)
+                        }
+                        grid_map.insert(ck, (s, grid_players.len()))
+                    }
+                }
+            }
+        }
+        return SpawnState {
+            chunks: chunks,
+            counts: counts,
+            cat_count: cat_count,
+            active_players: active,
+            near_spans: OpenHashMap<i64, (usize, usize)>(usize.wrap(expected_chunks)),
+            near_idx: near_idx,
+            grid_active: grid_active,
+            grid_flat: grid_flat,
+            grid_min_x: grid_min_x,
+            grid_max_x: grid_max_x,
+            grid_min_z: grid_min_z,
+            grid_max_z: grid_max_z,
+            grid_min_cx: grid_min_cx,
+            grid_max_cx: grid_max_cx,
+            grid_min_cz: grid_min_cz,
+            grid_max_cz: grid_max_cz,
+            grid_w: grid_w,
+            grid_offsets: grid_offsets,
+            grid_map: grid_map,
+            grid_players: grid_players,
+            local_has: local_has,
+            local: local,
+            under_cap: under_cap,
+            under_cap_mask: under_cap_mask,
+            player_under_mask: player_under_mask,
+        }
     }
 
     /// `createState`'s count of a mob of `category` and the type `type_id` at x, y, z that needn't
@@ -770,15 +945,177 @@ impl SpawnState {
         return self.cap_gen
     }
 
+    fn compute_chunk_local_mask(self, chunk_x: i32, chunk_z: i32) -> (usize, u32, bool) {
+        let target = self.under_cap_mask
+        let mid_x = f64(chunk_x * 16 + 8)
+        let mid_z = f64(chunk_z * 16 + 8)
+        var mask = 0u32
+        var first_p = 0usize
+        var found = false
+        if self.grid_active {
+            if mid_x >= self.grid_min_x - 128.0 and mid_x <= self.grid_max_x + 128.0 and mid_z >= self.grid_min_z - 128.0 and mid_z <= self.grid_max_z + 128.0 {
+                if self.grid_flat {
+                    var cx0 = (chunk_x * 16 + 8 - 128) >> 6
+                    var cx1 = (chunk_x * 16 + 8 + 128) >> 6
+                    var cz0 = (chunk_z * 16 + 8 - 128) >> 6
+                    var cz1 = (chunk_z * 16 + 8 + 128) >> 6
+                    if cx0 < self.grid_min_cx {
+                        cx0 = self.grid_min_cx
+                    }
+                    if cx1 > self.grid_max_cx {
+                        cx1 = self.grid_max_cx
+                    }
+                    if cz0 < self.grid_min_cz {
+                        cz0 = self.grid_min_cz
+                    }
+                    if cz1 > self.grid_max_cz {
+                        cz1 = self.grid_max_cz
+                    }
+                    var cz = cz0
+                    while cz <= cz1 {
+                        let cmin_z = f64(cz << 6)
+                        let cmax_z = f64((cz + 1) << 6)
+                        let cdz = if mid_z < cmin_z { cmin_z - mid_z } else if mid_z > cmax_z { mid_z - cmax_z } else { 0.0 }
+                        let cdz2 = cdz * cdz
+                        if cdz2 < 16384.0 {
+                            let row = (cz - self.grid_min_cz) * self.grid_w
+                            var cx = cx0
+                            while cx <= cx1 {
+                                let cmin_x = f64(cx << 6)
+                                let cmax_x = f64((cx + 1) << 6)
+                                let cdx = if mid_x < cmin_x { cmin_x - mid_x } else if mid_x > cmax_x { mid_x - cmax_x } else { 0.0 }
+                                if cdx * cdx + cdz2 < 16384.0 {
+                                    let slot = usize.wrap(row + (cx - self.grid_min_cx))
+                                    var gi = self.grid_offsets[slot]
+                                    let gend = self.grid_offsets[slot + 1]
+                                    let fdx = (mid_x - cmin_x).abs().max((mid_x - cmax_x).abs())
+                                    let fdz = (mid_z - cmin_z).abs().max((mid_z - cmax_z).abs())
+                                    if fdx * fdx + fdz * fdz < 16384.0 {
+                                        while gi < gend {
+                                            let p = self.grid_players[gi].0
+                                            if not found {
+                                                first_p = p
+                                                found = true
+                                            }
+                                            mask = mask | self.player_under_mask[p]
+                                            if mask == target {
+                                                return (first_p, mask, true)
+                                            }
+                                            gi += 1
+                                        }
+                                    } else {
+                                        while gi < gend {
+                                            let (p, px, pz) = self.grid_players[gi]
+                                            let dx = mid_x - px
+                                            let dz = mid_z - pz
+                                            if dx * dx + dz * dz < 16384.0 {
+                                                if not found {
+                                                    first_p = p
+                                                    found = true
+                                                }
+                                                mask = mask | self.player_under_mask[p]
+                                                if mask == target {
+                                                    return (first_p, mask, true)
+                                                }
+                                            }
+                                            gi += 1
+                                        }
+                                    }
+                                }
+                                cx += 1
+                            }
+                        }
+                        cz += 1
+                    }
+                } else {
+                    let mcx = (chunk_x * 16 + 8) >> 7
+                    let mcz = (chunk_z * 16 + 8) >> 7
+                    var cz = mcz - 1
+                    while cz <= mcz + 1 {
+                        var cx = mcx - 1
+                        while cx <= mcx + 1 {
+                            let ck = (i64(cz) << 32) | (i64(cx) & 4294967295)
+                            if let (gs, ge) = self.grid_map.get(ck) {
+                                var gi = gs
+                                while gi < ge {
+                                    let (p, px, pz) = self.grid_players[gi]
+                                    let dx = mid_x - px
+                                    let dz = mid_z - pz
+                                    if dx * dx + dz * dz < 16384.0 {
+                                        if not found {
+                                            first_p = p
+                                            found = true
+                                        }
+                                        mask = mask | self.player_under_mask[p]
+                                        if mask == target {
+                                            return (first_p, mask, true)
+                                        }
+                                    }
+                                    gi += 1
+                                }
+                            }
+                            cx += 1
+                        }
+                        cz += 1
+                    }
+                }
+            }
+        } else {
+            for (p, px, pz) in self.active_players {
+                let dx = mid_x - px
+                let dz = mid_z - pz
+                if dx * dx + dz * dz < 16384.0 {
+                    if not found {
+                        first_p = p
+                        found = true
+                    }
+                    mask = mask | self.player_under_mask[p]
+                    if mask == target {
+                        return (first_p, mask, true)
+                    }
+                }
+            }
+        }
+        return (first_p, mask, found)
+    }
+
     pub fn local_span_for_chunk<L: SpawnLevel>(mut self, level: mut L, chunk_x: i32, chunk_z: i32) -> (usize, usize) {
-        return self.players_near_span(mut level, chunk_x, chunk_z)
+        let k = (i64(chunk_z) << 32) | (i64(chunk_x) & 4294967295)
+        if let span = self.near_spans.get(k) {
+            return span
+        }
+        if not level.players_near(chunk_x, chunk_z) {
+            return (0usize, 0usize)
+        }
+        let (first_p, mask, found) = self.compute_chunk_local_mask(chunk_x, chunk_z)
+        if not found {
+            return (0usize, 0usize)
+        }
+        let idx = self.lazy_spans.len()
+        self.lazy_spans.push((chunk_x, chunk_z, first_p, mask, self.cap_gen))
+        return (LAZY_SPAN_BIT | idx, LAZY_SPAN_BIT | (idx + 1))
     }
 
     pub fn local_eligible_mask_for_span(self, start: usize, end: usize) -> u32 {
+        let target = self.under_cap_mask
+        if target == 0u32 or start >= end {
+            return 0u32
+        }
+        if (start & LAZY_SPAN_BIT) != 0usize {
+            let (cx, cz, _, cached_mask, gen) = self.lazy_spans[start & ~LAZY_SPAN_BIT]
+            if gen == self.cap_gen {
+                return cached_mask
+            }
+            let (_, mask, _) = self.compute_chunk_local_mask(cx, cz)
+            return mask
+        }
         var mask = 0u32
         var idx = start
         while idx < end {
             mask = mask | self.player_under_mask[self.near_idx[idx]]
+            if mask == target {
+                break
+            }
             idx += 1
         }
         return mask
@@ -835,11 +1172,99 @@ impl SpawnState {
         if level.players_near(chunk_x, chunk_z) {
             let mid_x = f64(chunk_x * 16 + 8)
             let mid_z = f64(chunk_z * 16 + 8)
-            for (i, px, pz) in self.active_players {
-                let dx = mid_x - px
-                let dz = mid_z - pz
-                if dx * dx + dz * dz < 16384.0 {
-                    self.near_idx.push(i)
+            if self.grid_active {
+                if mid_x >= self.grid_min_x - 128.0 and mid_x <= self.grid_max_x + 128.0 and mid_z >= self.grid_min_z - 128.0 and mid_z <= self.grid_max_z + 128.0 {
+                    if self.grid_flat {
+                        var cx0 = (chunk_x * 16 + 8 - 128) >> 6
+                        var cx1 = (chunk_x * 16 + 8 + 128) >> 6
+                        var cz0 = (chunk_z * 16 + 8 - 128) >> 6
+                        var cz1 = (chunk_z * 16 + 8 + 128) >> 6
+                        if cx0 < self.grid_min_cx {
+                            cx0 = self.grid_min_cx
+                        }
+                        if cx1 > self.grid_max_cx {
+                            cx1 = self.grid_max_cx
+                        }
+                        if cz0 < self.grid_min_cz {
+                            cz0 = self.grid_min_cz
+                        }
+                        if cz1 > self.grid_max_cz {
+                            cz1 = self.grid_max_cz
+                        }
+                        var cz = cz0
+                        while cz <= cz1 {
+                            let cmin_z = f64(cz << 6)
+                            let cmax_z = f64((cz + 1) << 6)
+                            let cdz = if mid_z < cmin_z { cmin_z - mid_z } else if mid_z > cmax_z { mid_z - cmax_z } else { 0.0 }
+                            let cdz2 = cdz * cdz
+                            if cdz2 < 16384.0 {
+                                let row = (cz - self.grid_min_cz) * self.grid_w
+                                var cx = cx0
+                                while cx <= cx1 {
+                                    let cmin_x = f64(cx << 6)
+                                    let cmax_x = f64((cx + 1) << 6)
+                                    let cdx = if mid_x < cmin_x { cmin_x - mid_x } else if mid_x > cmax_x { mid_x - cmax_x } else { 0.0 }
+                                    if cdx * cdx + cdz2 < 16384.0 {
+                                        let slot = usize.wrap(row + (cx - self.grid_min_cx))
+                                        var gi = self.grid_offsets[slot]
+                                        let gend = self.grid_offsets[slot + 1]
+                                        let fdx = (mid_x - cmin_x).abs().max((mid_x - cmax_x).abs())
+                                        let fdz = (mid_z - cmin_z).abs().max((mid_z - cmax_z).abs())
+                                        if fdx * fdx + fdz * fdz < 16384.0 {
+                                            while gi < gend {
+                                                self.near_idx.push(self.grid_players[gi].0)
+                                                gi += 1
+                                            }
+                                        } else {
+                                            while gi < gend {
+                                                let (i, px, pz) = self.grid_players[gi]
+                                                let dx = mid_x - px
+                                                let dz = mid_z - pz
+                                                if dx * dx + dz * dz < 16384.0 {
+                                                    self.near_idx.push(i)
+                                                }
+                                                gi += 1
+                                            }
+                                        }
+                                    }
+                                    cx += 1
+                                }
+                            }
+                            cz += 1
+                        }
+                    } else {
+                        let mcx = (chunk_x * 16 + 8) >> 7
+                        let mcz = (chunk_z * 16 + 8) >> 7
+                        var cz = mcz - 1
+                        while cz <= mcz + 1 {
+                            var cx = mcx - 1
+                            while cx <= mcx + 1 {
+                                let ck = (i64(cz) << 32) | (i64(cx) & 4294967295)
+                                if let (gs, ge) = self.grid_map.get(ck) {
+                                    var gi = gs
+                                    while gi < ge {
+                                        let (i, px, pz) = self.grid_players[gi]
+                                        let dx = mid_x - px
+                                        let dz = mid_z - pz
+                                        if dx * dx + dz * dz < 16384.0 {
+                                            self.near_idx.push(i)
+                                        }
+                                        gi += 1
+                                    }
+                                }
+                                cx += 1
+                            }
+                            cz += 1
+                        }
+                    }
+                }
+            } else {
+                for (i, px, pz) in self.active_players {
+                    let dx = mid_x - px
+                    let dz = mid_z - pz
+                    if dx * dx + dz * dz < 16384.0 {
+                        self.near_idx.push(i)
+                    }
                 }
             }
         }
@@ -910,7 +1335,25 @@ pub struct Natural {
     golem_refused: List<bool>
     // Whether each state may be the ground of one, solid in the legacy way or powder snow.
     golem_ground: List<bool>
+    // Precomputed per-state spawn fast-path bits:
+    // bits 0..1: empty_kind (0 = always valid empty spawn block, 1 = always blocked, 2 = dynamic/type-dependent)
+    // bit 2 (4): fluid is #minecraft:water
+    // bit 3 (8): fluid is #minecraft:lava
+    // bit 4 (16): static redstone conductor (not lidded and redstone_conductor)
+    // bit 5 (32): lidded
+    // bit 6 (64): is_air
+    fast_flags: List<u8>
 }
+
+const FAST_EMPTY_MASK: u8 = 3u8
+const FAST_EMPTY_SAFE: u8 = 0u8
+const FAST_EMPTY_BLOCKED: u8 = 1u8
+const FAST_EMPTY_CHECK: u8 = 2u8
+const FAST_WATER: u8 = 4u8
+const FAST_LAVA: u8 = 8u8
+const FAST_REDSTONE_STATIC: u8 = 16u8
+const FAST_LIDDED: u8 = 32u8
+const FAST_AIR: u8 = 64u8
 
 impl Natural {
     /// What spawning reads, from `facts`, the world's blocks, fluids and their tags.
@@ -965,8 +1408,44 @@ impl Natural {
         let nether_bricks = facts.block_named(String("minecraft:nether_bricks"))
         let infested = Infested.new(facts)
         var liquid = List<bool>()
-        for s in 0..facts.table.len() {
+        var fast_flags = List<u8>()
+        let state_count = facts.table.len()
+        liquid.reserve(usize(state_count))
+        fast_flags.reserve(usize(state_count))
+        let water_tag = String("minecraft:water")
+        let lava_tag = String("minecraft:lava")
+        let lit_prop = String("lit")
+        let moving_piston_id = facts.ids.moving_piston
+        for s in 0..state_count {
             liquid.push(facts.is_liquid(s))
+            let lidded = facts.lidded(s)
+            let is_moving = facts.block(s) == moving_piston_id
+            var f = 0u8
+            if lidded or is_moving {
+                f = FAST_EMPTY_CHECK
+            } else if facts.collision_full_block(s) or (spawn_facts[usize(s)] & SIGNAL_SOURCE != 0) or facts.fluid(s) != 0 or facts.in_set(s, prevent_inside) {
+                f = FAST_EMPTY_BLOCKED
+            } else {
+                let is_burning = facts.in_set(s, fire) or facts.is(s, lava) or facts.is(s, magma_block) or (facts.in_set(s, campfires) and facts.get_bool(s, lit_prop)) or facts.is(s, lava_cauldron)
+                let is_hazard = is_burning or facts.is(s, wither_rose) or facts.is(s, sweet_berry_bush) or facts.is(s, cactus) or facts.is(s, powder_snow)
+                f = if is_hazard { FAST_EMPTY_CHECK } else { FAST_EMPTY_SAFE }
+            }
+            if facts.fluid_in(s, water_tag) {
+                f = f | FAST_WATER
+            }
+            if facts.fluid_in(s, lava_tag) {
+                f = f | FAST_LAVA
+            }
+            if not lidded and facts.redstone_conductor(s) {
+                f = f | FAST_REDSTONE_STATIC
+            }
+            if lidded {
+                f = f | FAST_LIDDED
+            }
+            if facts.is_air(s) {
+                f = f | FAST_AIR
+            }
+            fast_flags.push(f)
         }
         let paths = PathStates.new(facts)
         let (golem_refused, golem_ground) = golem_states(facts, powder_snow)
@@ -1013,6 +1492,7 @@ impl Natural {
             paths: paths,
             golem_refused: golem_refused,
             golem_ground: golem_ground,
+            fast_flags: fast_flags,
         }
     }
 
@@ -1036,7 +1516,14 @@ impl Natural {
     // Live `BlockState.isRedstoneConductor(level, pos)` aware of open shulker box lids
     // (`moving_piston` uses `Blocks::never`, CAL-1475).
     fn redstone_conductor_at<L: SpawnLevel>(self, level: L, state: u32, x: i32, y: i32, z: i32) -> bool {
-        if self.facts.lidded(state) and level.spawn_lid_progress(x, y, z) > 0.0f32 {
+        if state == 0u32 {
+            return false
+        }
+        let f = self.fast_flags[usize(state)]
+        if (f & FAST_LIDDED) == 0u8 {
+            return (f & FAST_REDSTONE_STATIC) != 0u8
+        }
+        if level.spawn_lid_progress(x, y, z) > 0.0f32 {
             return false
         }
         return self.facts.redstone_conductor(state)
@@ -1117,7 +1604,14 @@ impl Natural {
     // only one facing down has (CAL-747); every other state's by its group.
     fn valid_spawn_at<L: SpawnLevel>(self, level: L, x: i32, y: i32, z: i32, t: TypeFacts) -> bool {
         let state = level.spawn_state(x, y, z)
-        if self.facts.lidded(state) and level.spawn_lid_open(x, y, z) {
+        if (self.fast_flags[usize(state)] & FAST_LIDDED) != 0u8 and level.spawn_lid_open(x, y, z) {
+            return self.facts.open_shulker_sturdy(state, UP)
+        }
+        return self.valid_spawn(state, t)
+    }
+
+    fn valid_spawn_at_state<L: SpawnLevel>(self, level: L, state: u32, x: i32, y: i32, z: i32, t: TypeFacts) -> bool {
+        if (self.fast_flags[usize(state)] & FAST_LIDDED) != 0u8 and level.spawn_lid_open(x, y, z) {
             return self.facts.open_shulker_sturdy(state, UP)
         }
         return self.valid_spawn(state, t)
@@ -1149,6 +1643,16 @@ impl Natural {
     // `NaturalSpawner.isValidEmptySpawnBlock` (CAL-1475).
     pub fn empty_spawn_block<L: SpawnLevel>(self, level: L, x: i32, y: i32, z: i32, type_id: i32) -> bool {
         let state = level.spawn_state(x, y, z)
+        if state == 0u32 {
+            return true
+        }
+        let kind = self.fast_flags[usize(state)] & FAST_EMPTY_MASK
+        if kind == FAST_EMPTY_SAFE {
+            return true
+        }
+        if kind == FAST_EMPTY_BLOCKED {
+            return false
+        }
         if self.collision_full_at(level, state, x, y, z) {
             return false
         }
@@ -1162,6 +1666,14 @@ impl Natural {
             return false
         }
         return not self.dangerous(type_id, state)
+    }
+
+    fn is_water(self, state: u32) -> bool {
+        return (self.fast_flags[usize(state)] & FAST_WATER) != 0u8
+    }
+
+    fn is_lava(self, state: u32) -> bool {
+        return (self.fast_flags[usize(state)] & FAST_LAVA) != 0u8
     }
 
     // Whether the state's fluid is in the fluid tag `name`, as `FluidState.is` reads it.
@@ -1406,7 +1918,7 @@ pub fn cats_spawn_in(mobs: Mobs, starts: List<StartAt>) -> bool {
     return false
 }
 
-// Compact non-spectator player coordinates for `SpawnPlayerIndex`.
+// Compact non-spectator player coordinates for `SpawnPlayerIndex` (24 bytes).
 struct ActivePlayer {
     x: f64
     y: f64
@@ -1440,14 +1952,19 @@ fn axis_val(p: ActivePlayer, axis: i32) -> f64 {
     return if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z }
 }
 
-fn node_box_dist_sq(n: PlayerNode, x: f64, y: f64, z: f64) -> f64 {
-    let dx = if x < n.min_x { n.min_x - x } else if x > n.max_x { x - n.max_x } else { 0.0 }
-    let dy = if y < n.min_y { n.min_y - y } else if y > n.max_y { y - n.max_y } else { 0.0 }
-    let dz = if z < n.min_z { n.min_z - z } else if z > n.max_z { z - n.max_z } else { 0.0 }
+unsafe fn node_box_dist_sq_ptr(nodes: *const PlayerNode, idx: usize, x: f64, y: f64, z: f64) -> f64 {
+    let node = unsafe { nodes.add(idx).read() }
+    let dx = if x < node.min_x { node.min_x - x } else if x > node.max_x { x - node.max_x } else { 0.0 }
+    let dy = if y < node.min_y { node.min_y - y } else if y > node.max_y { y - node.max_y } else { 0.0 }
+    let dz = if z < node.min_z { node.min_z - z } else if z > node.max_z { z - node.max_z } else { 0.0 }
     return dx * dx + dy * dy + dz * dz
 }
 
-fn partition_median(players: mut List<ActivePlayer>, start: usize, end: usize, target: usize, axis: i32) {
+fn node_box_dist_sq(nodes: List<PlayerNode>, idx: usize, x: f64, y: f64, z: f64) -> f64 {
+    return unsafe { node_box_dist_sq_ptr(nodes.as_ptr(), idx, x, y, z) }
+}
+
+fn partition_median(players: mut List<ActivePlayer>, orig: mut List<usize>, alive: mut List<bool>, start: usize, end: usize, target: usize, axis: i32) {
     var lo = start
     var hi = end
     while hi - lo > 1 {
@@ -1462,6 +1979,12 @@ fn partition_median(players: mut List<ActivePlayer>, start: usize, end: usize, t
                 let tmp = players[lt]
                 players[lt] = players[i]
                 players[i] = tmp
+                let to = orig[lt]
+                orig[lt] = orig[i]
+                orig[i] = to
+                let ta = alive[lt]
+                alive[lt] = alive[i]
+                alive[i] = ta
                 lt += 1
                 i += 1
             } else if v > pivot {
@@ -1469,6 +1992,12 @@ fn partition_median(players: mut List<ActivePlayer>, start: usize, end: usize, t
                 let tmp = players[i]
                 players[i] = players[gt]
                 players[gt] = tmp
+                let to = orig[i]
+                orig[i] = orig[gt]
+                orig[gt] = to
+                let ta = alive[i]
+                alive[i] = alive[gt]
+                alive[gt] = ta
             } else {
                 i += 1
             }
@@ -1483,7 +2012,7 @@ fn partition_median(players: mut List<ActivePlayer>, start: usize, end: usize, t
     }
 }
 
-fn build_player_node(players: mut List<ActivePlayer>, nodes: mut List<PlayerNode>, start: usize, end: usize) -> usize {
+fn build_player_node(players: mut List<ActivePlayer>, orig: mut List<usize>, alive: mut List<bool>, nodes: mut List<PlayerNode>, start: usize, end: usize) -> usize {
     var min_x = players[start].x
     var max_x = min_x
     var min_y = players[start].y
@@ -1523,121 +2052,26 @@ fn build_player_node(players: mut List<ActivePlayer>, nodes: mut List<PlayerNode
     let sz = max_z - min_z
     let axis = if sx >= sy and sx >= sz { 0 } else if sy >= sz { 1 } else { 2 }
     let mid = start + (end - start) / 2
-    partition_median(mut players, start, end, mid, axis)
+    partition_median(mut players, mut orig, mut alive, start, end, mid, axis)
     nodes.push(PlayerNode { min_x: min_x, max_x: max_x, min_y: min_y, max_y: max_y, min_z: min_z, max_z: max_z, first: 0u32, count: 0u32, left: 0u32, right: 0u32 })
-    let left = build_player_node(mut players, mut nodes, start, mid)
-    let right = build_player_node(mut players, mut nodes, mid, end)
+    let left = build_player_node(mut players, mut orig, mut alive, mut nodes, start, mid)
+    let right = build_player_node(mut players, mut orig, mut alive, mut nodes, mid, end)
     nodes[idx].left = u32.wrap(left)
     nodes[idx].right = u32.wrap(right)
     return idx
 }
 
-/// Spatial index over non-spectator players for `nearest_player_spawn` (CAL-1845): built once per
-/// tick on `SpawnPlace`, answering exact nearest squared distance (and `d <= 576.0` rejection)
-/// without a linear scan over all players on every pack step.
-pub struct SpawnPlayerIndex {
-    players: List<ActivePlayer> = List<ActivePlayer>()
-    nodes: List<PlayerNode> = List<PlayerNode>()
-}
-
-impl SpawnPlayerIndex {
-    /// Builds the spatial index over the non-spectator players in `players`.
-    pub fn build(players: List<SpawnerPlayer>) -> SpawnPlayerIndex {
-        var active = List<ActivePlayer>()
-        active.reserve(players.len())
-        var all_ok = true
-        for p in players {
-            if p.spectator {
-                continue
-            }
-            if not (player_coord_ok(p.x) and player_coord_ok(p.y) and player_coord_ok(p.z)) {
-                all_ok = false
-            }
-            active.push(ActivePlayer { x: p.x, y: p.y, z: p.z })
-        }
-        var nodes = List<PlayerNode>()
-        let active_len = active.len()
-        if all_ok and active_len > PLAYER_BVH_THRESHOLD {
-            nodes.reserve(active_len)
-            _ = build_player_node(mut active, mut nodes, 0, active_len)
-        }
-        return SpawnPlayerIndex { players: active, nodes: nodes }
-    }
-
-    /// Number of non-spectator players indexed.
-    pub fn active_count(self) -> usize {
-        return self.players.len()
-    }
-
-    /// Whether the 3D BVH is active (more than `PLAYER_BVH_THRESHOLD` finite non-spectator players).
-    pub fn has_bvh(self) -> bool {
-        return not self.nodes.is_empty()
-    }
-
-    /// Exact minimum squared distance to any non-spectator player, or `none` if none exist or any
-    /// non-spectator player is within 24 blocks (`d <= 576.0`). Updates `hint` to the winning or
-    /// rejecting player index for temporal coherence across pack steps.
-    pub fn nearest_spawn(self, x: f64, y: f64, z: f64, hint: mut usize) -> f64? {
-        let n = self.players.len()
-        if n == 0 {
-            return none
-        }
-        if self.nodes.is_empty() or not (player_coord_ok(x) and player_coord_ok(y) and player_coord_ok(z)) {
-            var best_d = 1.0e300
-            var any = false
-            var i = 0usize
-            while i < n {
-                let p = self.players[i]
-                let dx = p.x - x
-                let dy = p.y - y
-                let dz = p.z - z
-                let d = dx * dx + dy * dy + dz * dz
-                if d <= 576.0 {
-                    hint = i
-                    return none
-                }
-                if not any or d < best_d {
-                    best_d = d
-                    hint = i
-                    any = true
-                }
-                i += 1
-            }
-            return if any { some(best_d) } else { none }
-        }
-        var best_d = f64.INFINITY
-        var best_i = 0usize
-        if hint < n {
-            let hp = self.players[hint]
-            let dx = hp.x - x
-            let dy = hp.y - y
-            let dz = hp.z - z
-            let d = dx * dx + dy * dy + dz * dz
-            if d <= 576.0 {
-                return none
-            }
-            best_d = d
-            best_i = hint
-        }
-        if node_box_dist_sq(self.nodes[0], x, y, z) < best_d {
-            if not self.query_node(0, x, y, z, mut best_d, mut best_i) {
-                hint = best_i
-                return none
-            }
-        }
-        hint = best_i
-        return some(best_d)
-    }
-
-    // Returns `false` immediately when any player has `d <= 576.0`.
-    fn query_node(self, idx: usize, x: f64, y: f64, z: f64, best_d: mut f64, best_i: mut usize) -> bool {
-        let node = self.nodes[idx]
+// The nearest player in the node `idx`'s subtree closer than `best_d`, into `best_d` and
+// `best_i`; `false` at once where one is within 24 blocks, `d <= 576.0`.
+unsafe fn query_node_ptr(nodes: *const PlayerNode, players: *const ActivePlayer, idx: usize, x: f64, y: f64, z: f64, best_d: mut f64, best_i: mut usize) -> bool {
+    unsafe {
+        let node = nodes.add(idx).read()
         if node.count > 0u32 {
             let start = usize(node.first)
             let end = start + usize(node.count)
             var i = start
             while i < end {
-                let p = self.players[i]
+                let p = players.add(i).read()
                 let dx = p.x - x
                 let dy = p.y - y
                 let dz = p.z - z
@@ -1656,32 +2090,221 @@ impl SpawnPlayerIndex {
         }
         let li = usize(node.left)
         let ri = usize(node.right)
-        let ld = node_box_dist_sq(self.nodes[li], x, y, z)
-        let rd = node_box_dist_sq(self.nodes[ri], x, y, z)
+        let ld = node_box_dist_sq_ptr(nodes, li, x, y, z)
+        let rd = node_box_dist_sq_ptr(nodes, ri, x, y, z)
         if ld <= rd {
-            if ld < best_d {
-                if not self.query_node(li, x, y, z, mut best_d, mut best_i) {
-                    return false
-                }
+            if ld < best_d and not query_node_ptr(nodes, players, li, x, y, z, mut best_d, mut best_i) {
+                return false
             }
-            if rd < best_d {
-                if not self.query_node(ri, x, y, z, mut best_d, mut best_i) {
-                    return false
-                }
+            if rd < best_d and not query_node_ptr(nodes, players, ri, x, y, z, mut best_d, mut best_i) {
+                return false
             }
         } else {
-            if rd < best_d {
-                if not self.query_node(ri, x, y, z, mut best_d, mut best_i) {
-                    return false
-                }
+            if rd < best_d and not query_node_ptr(nodes, players, ri, x, y, z, mut best_d, mut best_i) {
+                return false
             }
-            if ld < best_d {
-                if not self.query_node(li, x, y, z, mut best_d, mut best_i) {
-                    return false
-                }
+            if ld < best_d and not query_node_ptr(nodes, players, li, x, y, z, mut best_d, mut best_i) {
+                return false
             }
         }
         return true
+    }
+}
+
+/// Spatial index over non-spectator players for `nearest_player_spawn` (CAL-1845): built once per
+/// tick on `SpawnPlace`, answering exact nearest squared distance (and `d <= 576.0` rejection)
+/// without a linear scan over all players on every pack step.
+pub struct SpawnPlayerIndex {
+    players: List<ActivePlayer> = List<ActivePlayer>()
+    alive: List<bool> = List<bool>()
+    nodes: List<PlayerNode> = List<PlayerNode>()
+    orig_to_bvh: List<usize> = List<usize>()
+}
+
+impl SpawnPlayerIndex {
+    /// Builds the spatial index over the non-spectator players in `players`.
+    pub fn build(players: List<SpawnerPlayer>) -> SpawnPlayerIndex {
+        let total = players.len()
+        var active = List<ActivePlayer>()
+        var orig = List<usize>()
+        var alive = List<bool>()
+        active.reserve(total)
+        orig.reserve(total)
+        alive.reserve(total)
+        var all_ok = true
+        var oi = 0usize
+        while oi < total {
+            let p = players[oi]
+            if not p.spectator {
+                if not (player_coord_ok(p.x) and player_coord_ok(p.y) and player_coord_ok(p.z)) {
+                    all_ok = false
+                }
+                active.push(ActivePlayer { x: p.x, y: p.y, z: p.z })
+                orig.push(oi)
+                alive.push(p.alive)
+            }
+            oi += 1
+        }
+        var nodes = List<PlayerNode>()
+        let active_len = active.len()
+        if all_ok and active_len > PLAYER_BVH_THRESHOLD {
+            nodes.reserve(active_len)
+            _ = build_player_node(mut active, mut orig, mut alive, mut nodes, 0, active_len)
+        }
+        var orig_to_bvh = List<usize>()
+        orig_to_bvh.reserve(total)
+        for _ in 0..total {
+            orig_to_bvh.push(active_len)
+        }
+        var bi = 0usize
+        while bi < active_len {
+            orig_to_bvh[orig[bi]] = bi
+            bi += 1
+        }
+        return SpawnPlayerIndex { players: active, alive: alive, nodes: nodes, orig_to_bvh: orig_to_bvh }
+    }
+
+    pub fn hint_for_player(self, orig_idx: usize) -> usize {
+        if orig_idx < self.orig_to_bvh.len() {
+            let h = self.orig_to_bvh[orig_idx]
+            if h < self.players.len() {
+                return h
+            }
+        }
+        return 0usize
+    }
+
+    /// Number of non-spectator players indexed.
+    pub fn active_count(self) -> usize {
+        return self.players.len()
+    }
+
+    /// Whether the 3D BVH is active (more than `PLAYER_BVH_THRESHOLD` finite non-spectator players).
+    pub fn has_bvh(self) -> bool {
+        return not self.nodes.is_empty()
+    }
+
+    pub fn hint_dist_sq(self, hint: usize, x: f64, y: f64, z: f64) -> f64 {
+        if hint >= self.players.len() {
+            return f64.INFINITY
+        }
+        let p = unsafe { self.players.as_ptr().add(hint).read() }
+        let dx = p.x - x
+        let dy = p.y - y
+        let dz = p.z - z
+        return dx * dx + dy * dy + dz * dz
+    }
+
+    /// Exact minimum squared distance to any non-spectator player, or `none` if none exist or any
+    /// non-spectator player is within 24 blocks (`d <= 576.0`). Updates `hint` to the winning or
+    /// rejecting player index for temporal coherence across pack steps.
+    pub fn nearest_spawn(self, x: f64, y: f64, z: f64, hint: mut usize) -> f64? {
+        let n = self.players.len()
+        if n == 0 {
+            return none
+        }
+        unsafe {
+            let pp = self.players.as_ptr()
+            if self.nodes.is_empty() or not (player_coord_ok(x) and player_coord_ok(y) and player_coord_ok(z)) {
+                var best_d = 1.0e300
+                var any = false
+                var i = 0usize
+                while i < n {
+                    let p = pp.add(i).read()
+                    let dx = p.x - x
+                    let dy = p.y - y
+                    let dz = p.z - z
+                    let d = dx * dx + dy * dy + dz * dz
+                    if d <= 576.0 {
+                        hint = i
+                        return none
+                    }
+                    if not any or d < best_d {
+                        best_d = d
+                        hint = i
+                        any = true
+                    }
+                    i += 1
+                }
+                return if any { some(best_d) } else { none }
+            }
+            var best_d = f64.INFINITY
+            var best_i = 0usize
+            if hint < n {
+                let hp = pp.add(hint).read()
+                let dx = hp.x - x
+                let dy = hp.y - y
+                let dz = hp.z - z
+                let d = dx * dx + dy * dy + dz * dz
+                if d <= 576.0 {
+                    return none
+                }
+                best_d = d
+                best_i = hint
+            }
+            let np = self.nodes.as_ptr()
+            if node_box_dist_sq_ptr(np, 0, x, y, z) < best_d {
+                if not query_node_ptr(np, pp, 0, x, y, z, mut best_d, mut best_i) {
+                    hint = best_i
+                    return none
+                }
+            }
+            hint = best_i
+            return some(best_d)
+        }
+    }
+
+    pub fn any_alive_within(self, x: f64, y: f64, z: f64, range_sq: f64) -> bool {
+        let n = self.players.len()
+        if n == 0 {
+            return false
+        }
+        if self.nodes.is_empty() or not (player_coord_ok(x) and player_coord_ok(y) and player_coord_ok(z)) {
+            var i = 0usize
+            while i < n {
+                if self.alive[i] {
+                    let dx = self.players[i].x - x
+                    let dy = self.players[i].y - y
+                    let dz = self.players[i].z - z
+                    if dx * dx + dy * dy + dz * dz < range_sq {
+                        return true
+                    }
+                }
+                i += 1
+            }
+            return false
+        }
+        if node_box_dist_sq(self.nodes, 0, x, y, z) >= range_sq {
+            return false
+        }
+        return self.query_alive_within(0, x, y, z, range_sq)
+    }
+
+    fn query_alive_within(self, idx: usize, x: f64, y: f64, z: f64, range_sq: f64) -> bool {
+        let count = self.nodes[idx].count
+        if count > 0u32 {
+            let start = usize(self.nodes[idx].first)
+            let end = start + usize(count)
+            var i = start
+            while i < end {
+                if self.alive[i] {
+                    let dx = self.players[i].x - x
+                    let dy = self.players[i].y - y
+                    let dz = self.players[i].z - z
+                    if dx * dx + dy * dy + dz * dz < range_sq {
+                        return true
+                    }
+                }
+                i += 1
+            }
+            return false
+        }
+        let li = usize(self.nodes[idx].left)
+        let ri = usize(self.nodes[idx].right)
+        if node_box_dist_sq(self.nodes, li, x, y, z) < range_sq and self.query_alive_within(li, x, y, z, range_sq) {
+            return true
+        }
+        return node_box_dist_sq(self.nodes, ri, x, y, z) < range_sq and self.query_alive_within(ri, x, y, z, range_sq)
     }
 }
 
@@ -1746,8 +2369,19 @@ impl SpawnPlace {
         return some(d)
     }
 
+    fn hint_player_dist_sq(self, hint: usize, x: f64, y: f64, z: f64) -> f64 {
+        if let idx = self.player_index {
+            return idx.hint_dist_sq(hint, x, y, z)
+        }
+        return f64.INFINITY
+    }
+
     // `hasNearbyAlivePlayer`: a player alive and not spectating nearer x, y, z than `range`.
     fn alive_player_within(self, x: f64, y: f64, z: f64, range: f64) -> bool {
+        if let idx = self.player_index {
+            return idx.any_alive_within(x, y, z, range * range)
+        }
+        let r2 = range * range
         for p in self.players {
             if p.spectator or not p.alive {
                 continue
@@ -1755,7 +2389,7 @@ impl SpawnPlace {
             let dx = p.x - x
             let dy = p.y - y
             let dz = p.z - z
-            if dx * dx + dy * dy + dz * dz < range * range {
+            if dx * dx + dy * dy + dz * dz < r2 {
                 return true
             }
         }
@@ -2113,6 +2747,14 @@ pub fn spawn_for_chunk_span<L: SpawnLevel + CollisionBlocks, M: MobMaker + Makin
     var mask = local_mask
     var gen = state.local_cap_gen()
     var player_hint = 0usize
+    if let idx = place.player_index {
+        let first_p = if (start & LAZY_SPAN_BIT) != 0usize {
+            state.lazy_spans[start & ~LAZY_SPAN_BIT].2
+        } else {
+            state.near_idx[start]
+        }
+        player_hint = idx.hint_for_player(first_p)
+    }
     for c in spawning {
         if state.local_cap_gen() != gen {
             gen = state.local_cap_gen()
@@ -2151,12 +2793,31 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
     if n.redstone_conductor_at(level, level.chunk_state(x, y, z), x, y, z) {
         return
     }
+    let cat_far = despawn_distance(category)
+    let cat_far_sq = f64(cat_far * cat_far)
+    let fy = f64(y)
+    let has_respawn = place.respawn != none
+    var rx = 0.0
+    var ry_sq = 0.0
+    var rz = 0.0
+    if let (sx, sy, sz) = place.respawn {
+        rx = f64(sx) + 0.5
+        let dy = f64(sy) + 0.5 - fy
+        ry_sq = dy * dy
+        rz = f64(sz) + 0.5
+    }
+    var has_safe = false
+    var ref_x = 0.0
+    var ref_z = 0.0
+    var safe_r_sq = 0.0
     var cluster = 0
     for _ in 0..3 {
         var px = x
         var pz = z
         var data: Spawner? = none
         var group: SpawnGroup? = none
+        var pack_biome = -1
+        var pack_from_biome = false
         var size = ceil_float(r.next_float() * 4.0f32)
         var step = 0
         while step < size {
@@ -2165,17 +2826,59 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
             step += 1
             let fx = f64(px) + 0.5
             let fz = f64(pz) + 0.5
-            let d = place.nearest_player_dist(fx, f64(y), fz, mut player_hint) else continue
-            if not right_distance(place, level, chunk_x, chunk_z, px, y, pz, d) {
+            if has_respawn {
+                let dx = rx - fx
+                let dz = rz - fz
+                if dx * dx + ry_sq + dz * dz < 576.0 {
+                    continue
+                }
+            }
+            let cx = px >> 4
+            let cz = pz >> 4
+            if (cx != chunk_x or cz != chunk_z) and not spawns_in(place, level, cx, cz) {
                 continue
             }
+            var d = 0.0
+            var got_d = false
+            if has_safe {
+                let mdx = fx - ref_x
+                let mdz = fz - ref_z
+                if mdx * mdx + mdz * mdz < safe_r_sq {
+                    let dh = place.hint_player_dist_sq(player_hint, fx, fy, fz)
+                    if dh <= cat_far_sq {
+                        d = dh
+                        got_d = true
+                    }
+                }
+            }
+            if not got_d {
+                let d_exact = place.nearest_player_dist(fx, fy, fz, mut player_hint) else continue
+                d = d_exact
+                if place.player_index != none {
+                    let r_safe = d_exact.sqrt() - 24.0 - 1.0e-6
+                    if r_safe > 0.0 {
+                        has_safe = true
+                        ref_x = fx
+                        ref_z = fz
+                        safe_r_sq = r_safe * r_safe
+                    }
+                }
+            }
+            var just_picked = false
+            var picked_biome = -1
+            var picked_below: u32? = none
             if data == none {
-                let picked = try random_mob(n, mobs, mut level, category, px, y, pz, mut r) else break
+                let (picked, b, from_biome, b_below) = try random_mob_with_biome(n, mobs, mut level, category, px, y, pz, mut r) else break
                 size = try picked.count.sample(mut r)
                 data = some(picked)
+                just_picked = true
+                picked_biome = b
+                picked_below = b_below
+                pack_biome = b
+                pack_from_biome = from_biome
             }
             let spawner = data else continue
-            if not try valid_position_for_type(n, mobs, place, mut level, maker, category, spawner, px, y, pz, d, mut r) {
+            if not try valid_position_for_type_fast(n, mobs, place, mut level, maker, category, spawner, px, y, pz, d, just_picked, picked_biome, picked_below, pack_biome, pack_from_biome, mut player_hint, mut r) {
                 continue
             }
             // `extraTest`, `SpawnState.canSpawn`: the spawn potential's change within the type's
@@ -2183,10 +2886,16 @@ fn spawn_category_for_position<L: SpawnLevel + CollisionBlocks, M: MobMaker + Ma
             if not state.can_spawn(mut level, mobs, spawner.type_id, px, y, pz) {
                 continue
             }
-            var mob = maker.make(spawner.type_id, fx, f64(y), fz) else return
+            var mob = maker.make(spawner.type_id, fx, fy, fz) else return
             let turn = r.next_float() * 360.0f32
-            mob.living.snap_to(fx, f64(y), fz, turn, 0.0f32)
-            if not valid_position_for_mob(n, place, level, maker, mob, px, y, pz, d) {
+            mob.living.snap_to(fx, fy, fz, turn, 0.0f32)
+            let mob_far = despawn_distance(mob.category)
+            var mob_d = d
+            if mob_d > f64(mob_far * mob_far) {
+                let exact_d = place.nearest_player_dist(fx, fy, fz, mut player_hint) else continue
+                mob_d = exact_d
+            }
+            if not valid_position_for_mob(n, place, level, maker, mob, px, y, pz, mob_d) {
                 continue
             }
             let biome = level.biome(px, y, pz)
@@ -2548,29 +3257,6 @@ pub fn nearest_player_spawn(players: List<SpawnerPlayer>, x: f64, y: f64, z: f64
     return some((best_i, best_d))
 }
 
-// `isRightDistanceToPlayerAndSpawnPoint`: more than 24 blocks from the player, and from the
-// middle of the world's spawn if it's in this level, in the chunk being spawned in or one whose
-// entities tick within the border.
-fn right_distance<L: SpawnLevel>(place: SpawnPlace, level: L, chunk_x: i32, chunk_z: i32, x: i32, y: i32, z: i32, d: f64) -> bool {
-    if d <= 576.0 {
-        return false
-    }
-    if let (sx, sy, sz) = place.respawn {
-        let dx = f64(sx) + 0.5 - (f64(x) + 0.5)
-        let dy = f64(sy) + 0.5 - f64(y)
-        let dz = f64(sz) + 0.5 - (f64(z) + 0.5)
-        if dx * dx + dy * dy + dz * dz < 576.0 {
-            return false
-        }
-    }
-    let cx = x >> 4
-    let cz = z >> 4
-    if cx == chunk_x and cz == chunk_z {
-        return true
-    }
-    return spawns_in(place, level, cx, cz)
-}
-
 /// `NaturalSpawner.spawnMobsForChunkGeneration` of the chunk at `chunk_x`, `chunk_z` (CAL-161), as
 /// `NoiseBasedChunkGenerator.spawnOriginalMobs` has it with the chunk's own random `r`, seeded for
 /// its decoration, and the region's, `region`, `getRandom`, which the types' spawn rules and the
@@ -2740,25 +3426,38 @@ pub fn spawns_in<L: SpawnLevel>(place: SpawnPlace, level: L, cx: i32, cz: i32) -
     return place.within(f64(cx * 16), f64(cz * 16)) and place.within(f64(cx * 16 + 15), f64(cz * 16 + 15))
 }
 
-// `getRandomSpawnMobAt`: in a biome of `#reduce_water_ambient_spawns`, a water ambient mob only
-// one time in fifty; otherwise one of what spawns there, by weight, if any.
-fn random_mob<L: SpawnLevel, T: RandomSource>(n: Natural, mobs: Mobs, level: mut L, category: i32, x: i32, y: i32, z: i32, r: mut T) -> Spawner? ! Thrown {
+fn random_mob_with_biome<L: SpawnLevel, T: RandomSource>(n: Natural, mobs: Mobs, level: mut L, category: i32, x: i32, y: i32, z: i32, r: mut T) -> (Spawner, i32, bool, u32?)? ! Thrown {
     let biome = level.biome(x, y, z)
     if category == WATER_AMBIENT and flag_of(mobs.reduced_water, biome) and r.next_float() < 0.98f32 {
         return none
     }
-    if let over = structure_mobs_for(n, mobs, mut level, category, x, y, z) {
-        return pick_spawner(over, mut r)
+    let (over_opt, below_opt) = structure_mobs_for_below(n, mobs, mut level, category, x, y, z)
+    if let over = over_opt {
+        let picked = pick_spawner(over, mut r) else return none
+        return some((picked, biome, false, below_opt))
     }
     if biome >= 0 and usize.wrap(biome) < mobs.by_biome.len() {
         if let list = mobs.by_biome[usize.wrap(biome)].lists[usize.wrap(category)] {
-            return pick_spawner(list, mut r)
+            let picked = pick_spawner(list, mut r) else return none
+            return some((picked, biome, true, below_opt))
         }
     }
     return none
 }
 
 fn pick_spawner<T: RandomSource>(list: List<Spawner>, r: mut T) -> Spawner? {
+    let len = list.len()
+    if len == 0usize {
+        return none
+    }
+    if len == 1usize {
+        let w = list[0].weight
+        if w <= 0 {
+            return none
+        }
+        _ = r.next_int_below(w)
+        return some(list[0].copy())
+    }
     var total = 0
     for s in list {
         total += s.weight
@@ -2789,17 +3488,18 @@ fn flag_of(flags: List<bool>, biome: i32) -> bool {
     return biome >= 0 and usize.wrap(biome) < flags.len() and flags[usize.wrap(biome)]
 }
 
-// `mobsAt`'s structure override check: a fortress's enemies for a monster on nether bricks,
-// `isInNetherFortressBounds`, else `getMobsAt`'s first structure whose override of `category`
-// holds there. Returns `none` to fall back to the biome's mob list without copying it.
-fn structure_mobs_for<L: SpawnLevel>(n: Natural, mobs: Mobs, level: mut L, category: i32, x: i32, y: i32, z: i32) -> List<Spawner>? {
+fn structure_mobs_for_below<L: SpawnLevel>(n: Natural, mobs: Mobs, level: mut L, category: i32, x: i32, y: i32, z: i32) -> (List<Spawner>?, u32?) {
     if mobs.structures.is_empty() {
-        return none
+        return (none, none)
     }
     // `isInNetherFortressBounds` reads the block below only for a monster, and before the
     // structures there, `getAllStructuresAt`; for another category no block is read (CAL-684).
-    let bricks = category == MONSTER and n.nether_bricks == some(n.facts.block(level.spawn_state(x, y - 1, z)))
-    return level.structure_mobs_at(mobs, bricks, category, x, y, z)
+    if category == MONSTER {
+        let below = level.spawn_state(x, y - 1, z)
+        let bricks = n.nether_bricks == some(n.facts.block(below))
+        return (level.structure_mobs_at(mobs, bricks, category, x, y, z), some(below))
+    }
+    return (level.structure_mobs_at(mobs, false, category, x, y, z), none)
 }
 
 // The chunks `mobsAt` reads on the server's thread as it looks at the structures there, after
@@ -2907,34 +3607,66 @@ fn fixed_biome_mobs(mobs: Mobs, biome: i32, category: i32) -> List<Spawner> {
 }
 
 // `isValidSpawnPostitionForType`, in its order.
-fn valid_position_for_type<L: SpawnLevel + CollisionBlocks, M: MobMaker, T: RandomSource>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: M, category: i32, data: Spawner, x: i32, y: i32, z: i32, d: f64, r: mut T) -> bool ! Thrown {
+fn valid_position_for_type_fast<L: SpawnLevel + CollisionBlocks, M: MobMaker, T: RandomSource>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: M, category: i32, data: Spawner, x: i32, y: i32, z: i32, d: f64, just_picked: bool, picked_biome: i32, picked_below: u32?, pack_biome: i32, pack_from_biome: bool, player_hint: mut usize, r: mut T) -> bool ! Thrown {
     let t = n.types[usize.wrap(data.type_id)]
     if t.category == MISC {
         return false
     }
     let far = despawn_distance(t.category)
     if t.flags & FAR == 0 and d > f64(far * far) {
-        return false
+        if t.category != category {
+            let exact_d = place.nearest_player_dist(f64(x) + 0.5, f64(y), f64(z) + 0.5, mut player_hint) else return false
+            if exact_d > f64(far * far) {
+                return false
+            }
+        } else {
+            return false
+        }
     }
     if t.flags & SUMMON == 0 {
         return false
     }
-    var there = false
-    let biome = level.biome(x, y, z)
-    if let over = structure_mobs_for(n, mobs, mut level, category, x, y, z) {
-        there = has_spawner(over, data)
-    } else if biome >= 0 and usize.wrap(biome) < mobs.by_biome.len() {
-        if let list = mobs.by_biome[usize.wrap(biome)].lists[usize.wrap(category)] {
-            there = has_spawner(list, data)
+    var biome = picked_biome
+    var cached_below: u32? = picked_below
+    if just_picked {
+        if not mobs.structures.is_empty() {
+            level.ask_noise_biome(x >> 2, z >> 2)
+            let bricks = if category == MONSTER {
+                if let below = picked_below {
+                    n.nether_bricks == some(n.facts.block(below))
+                } else {
+                    let below = level.spawn_state(x, y - 1, z)
+                    cached_below = some(below)
+                    n.nether_bricks == some(n.facts.block(below))
+                }
+            } else {
+                false
+            }
+            _ = level.structure_mobs_at(mobs, bricks, category, x, y, z)
+        }
+    } else {
+        var there = false
+        biome = level.biome(x, y, z)
+        let (over_opt, b_st) = structure_mobs_for_below(n, mobs, mut level, category, x, y, z)
+        cached_below = b_st
+        if let over = over_opt {
+            there = has_spawner(over, data)
+        } else if pack_from_biome and biome == pack_biome {
+            there = true
+        } else if biome >= 0 and usize.wrap(biome) < mobs.by_biome.len() {
+            if let list = mobs.by_biome[usize.wrap(biome)].lists[usize.wrap(category)] {
+                there = has_spawner(list, data)
+            }
+        }
+        if not there {
+            return false
         }
     }
-    if not there {
+    let (pos_ok, below, valid_spawn_ok) = position_ok_below(n, place, level, data.type_id, x, y, z, cached_below)
+    if not pos_ok {
         return false
     }
-    if not position_ok(n, place, level, data.type_id, x, y, z) {
-        return false
-    }
-    if not try spawn_rules(n, mobs, place, mut level, data.type_id, x, y, z, mut r) {
+    if not try spawn_rules_with(n, mobs, place, mut level, data.type_id, x, y, z, mut r, false, below, valid_spawn_ok, biome) {
         return false
     }
     let fx = f64(x) + 0.5
@@ -2946,25 +3678,33 @@ fn valid_position_for_type<L: SpawnLevel + CollisionBlocks, M: MobMaker, T: Rand
 
 // `SpawnPlacements.isSpawnPositionOk`: the type's placement's check, within the border.
 fn position_ok<L: SpawnLevel>(n: Natural, place: SpawnPlace, level: L, type_id: i32, x: i32, y: i32, z: i32) -> bool {
+    let (pos_ok, _, _) = position_ok_below(n, place, level, type_id, x, y, z, none)
+    return pos_ok
+}
+
+fn position_ok_below<L: SpawnLevel>(n: Natural, place: SpawnPlace, level: L, type_id: i32, x: i32, y: i32, z: i32, known_below: u32?) -> (bool, u32?, bool) {
     let t = n.types[usize.wrap(type_id)]
     let placement = t.placement ?? NO_RESTRICTIONS
     if placement == NO_RESTRICTIONS {
-        return true
+        return (true, none, false)
     }
     if not place.within(f64(x), f64(z)) {
-        return false
+        return (false, none, false)
     }
     if placement == IN_WATER {
-        return n.fluid_in(level.spawn_state(x, y, z), "minecraft:water") and not n.redstone_conductor_at(level, level.spawn_state(x, y + 1, z), x, y + 1, z)
+        let water_ok = n.is_water(level.spawn_state(x, y, z)) and not n.redstone_conductor_at(level, level.spawn_state(x, y + 1, z), x, y + 1, z)
+        return (water_ok, none, false)
     }
     if placement == IN_LAVA {
-        return n.fluid_in(level.spawn_state(x, y, z), "minecraft:lava")
+        return (n.is_lava(level.spawn_state(x, y, z)), none, false)
     }
     // On the ground: on a block it may spawn on, with room in its block and the one above.
-    if not n.valid_spawn_at(level, x, y - 1, z, t) {
-        return false
+    let below = known_below ?? level.spawn_state(x, y - 1, z)
+    if not n.valid_spawn_at_state(level, below, x, y - 1, z, t) {
+        return (false, none, false)
     }
-    return n.empty_spawn_block(level, x, y, z, type_id) and n.empty_spawn_block(level, x, y + 1, z, type_id)
+    let ground_ok = n.empty_spawn_block(level, x, y, z, type_id) and n.empty_spawn_block(level, x, y + 1, z, type_id)
+    return (ground_ok, some(below), ground_ok)
 }
 
 /// `SpawnPlacements.isSpawnPositionOk` of the type `type_id` at the block x, y, z, as
@@ -3087,6 +3827,10 @@ fn spawn_rules<L: SpawnLevel, T: RandomSource>(n: Natural, mobs: Mobs, place: Sp
 // `spawn_rules` for the reason `REINFORCEMENT` where `reinforcement`, which only a drowned's rule
 // asks of (CAL-1019).
 fn spawn_rules_as<L: SpawnLevel, T: RandomSource>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, type_id: i32, x: i32, y: i32, z: i32, r: mut T, reinforcement: bool) -> bool ! Thrown {
+    return try spawn_rules_with(n, mobs, place, mut level, type_id, x, y, z, mut r, reinforcement, none, false, -1)
+}
+
+fn spawn_rules_with<L: SpawnLevel, T: RandomSource>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, type_id: i32, x: i32, y: i32, z: i32, r: mut T, reinforcement: bool, known_below: u32?, valid_spawn_ok: bool, known_biome: i32) -> bool ! Thrown {
     let t = n.types[usize.wrap(type_id)]
     if t.flags & PEACEFUL == 0 and place.peaceful {
         return false
@@ -3094,35 +3838,56 @@ fn spawn_rules_as<L: SpawnLevel, T: RandomSource>(n: Natural, mobs: Mobs, place:
     let at = t.rule else return true
     let rule = n.rules[usize.wrap(at)]
     return match rule {
-        Rule.Mob => mob_rules(n, level, t, x, y, z),
-        Rule.Monster => try monster_rules(n, place, level, t, x, y, z, mut r),
-        Rule.AnyLightMonster => mob_rules(n, level, t, x, y, z),
-        Rule.SurfaceMonster => try monster_rules(n, place, level, t, x, y, z, mut r) and level.light(true, x, y, z) >= 15,
+        Rule.Mob => valid_spawn_ok or mob_rules(n, level, t, x, y, z),
+        Rule.Monster => try dark_enough(place, level, x, y, z, mut r) and (valid_spawn_ok or mob_rules(n, level, t, x, y, z)),
+        Rule.AnyLightMonster => valid_spawn_ok or mob_rules(n, level, t, x, y, z),
+        Rule.SurfaceMonster => try dark_enough(place, level, x, y, z, mut r) and (valid_spawn_ok or mob_rules(n, level, t, x, y, z)) and level.light(true, x, y, z) >= 15,
         Rule.Animal => {
-            let bright = raw_brightness(level, x, y, z, 0) > 8
-            n.facts.in_set(level.spawn_state(x, y - 1, z), n.animals_on) and bright
+            if let below = known_below {
+                n.facts.in_set(below, n.animals_on) and raw_brightness_gt(level, x, y, z, 0, 8)
+            } else {
+                let bright = raw_brightness_gt(level, x, y, z, 0, 8)
+                n.facts.in_set(level.spawn_state(x, y - 1, z), n.animals_on) and bright
+            }
         },
         Rule.Mushroom => {
-            let bright = raw_brightness(level, x, y, z, 0) > 8
-            n.facts.in_set(level.spawn_state(x, y - 1, z), n.mooshrooms_on) and bright
+            if let below = known_below {
+                n.facts.in_set(below, n.mooshrooms_on) and raw_brightness_gt(level, x, y, z, 0, 8)
+            } else {
+                let bright = raw_brightness_gt(level, x, y, z, 0, 8)
+                n.facts.in_set(level.spawn_state(x, y - 1, z), n.mooshrooms_on) and bright
+            }
         },
         Rule.Armadillo => {
-            let bright = raw_brightness(level, x, y, z, 0) > 8
-            n.facts.in_set(level.spawn_state(x, y - 1, z), n.armadillos_on) and bright
+            if let below = known_below {
+                n.facts.in_set(below, n.armadillos_on) and raw_brightness_gt(level, x, y, z, 0, 8)
+            } else {
+                let bright = raw_brightness_gt(level, x, y, z, 0, 8)
+                n.facts.in_set(level.spawn_state(x, y - 1, z), n.armadillos_on) and bright
+            }
         },
         Rule.Wolf => {
-            let bright = raw_brightness(level, x, y, z, 0) > 8
-            n.facts.in_set(level.spawn_state(x, y - 1, z), n.wolves_on) and bright
+            if let below = known_below {
+                n.facts.in_set(below, n.wolves_on) and raw_brightness_gt(level, x, y, z, 0, 8)
+            } else {
+                let bright = raw_brightness_gt(level, x, y, z, 0, 8)
+                n.facts.in_set(level.spawn_state(x, y - 1, z), n.wolves_on) and bright
+            }
         },
-        Rule.Bat => bat_rules(n, place, level, t, x, y, z, mut r, false),
-        Rule.Slime => try slime_rules(n, mobs, place, mut level, t, x, y, z, mut r),
+        Rule.Bat => bat_rules_with(n, place, level, t, x, y, z, mut r, false, known_below, valid_spawn_ok),
+        Rule.Slime => try slime_rules_with(n, mobs, place, mut level, t, x, y, z, mut r, valid_spawn_ok, known_biome),
         Rule.MagmaCube => not place.peaceful,
-        Rule.ZombifiedPiglin => not place.peaceful and not n.facts.is(level.spawn_state(x, y - 1, z), n.nether_wart_block),
-        Rule.Hoglin => not n.facts.is(level.spawn_state(x, y - 1, z), n.nether_wart_block),
-        Rule.Ghast => not place.peaceful and r.next_int_below(20) == 0 and mob_rules(n, level, t, x, y, z),
+        Rule.ZombifiedPiglin => not place.peaceful and not n.facts.is(known_below ?? level.spawn_state(x, y - 1, z), n.nether_wart_block),
+        Rule.Hoglin => not n.facts.is(known_below ?? level.spawn_state(x, y - 1, z), n.nether_wart_block),
+        Rule.Ghast => not place.peaceful and r.next_int_below(20) == 0 and (valid_spawn_ok or mob_rules(n, level, t, x, y, z)),
         Rule.Stray => {
-            let can_spawn = try monster_rules(n, place, level, t, x, y, z, mut r)
-            let biome = level.biome(x, y, z)
+            let can_spawn = try dark_enough(place, level, x, y, z, mut r) and (valid_spawn_ok or mob_rules(n, level, t, x, y, z))
+            let biome = if known_biome >= 0 {
+                level.ask_noise_biome(x >> 2, z >> 2)
+                known_biome
+            } else {
+                level.biome(x, y, z)
+            }
             if biome >= 0 and usize.wrap(biome) < mobs.cold_variants_underground.len() and mobs.cold_variants_underground[usize.wrap(biome)] {
                 can_spawn
             } else {
@@ -3130,69 +3895,98 @@ fn spawn_rules_as<L: SpawnLevel, T: RandomSource>(n: Natural, mobs: Mobs, place:
             }
         },
         Rule.Drowned => try drowned_rules(n, mobs, place, mut level, x, y, z, mut r, false, true, reinforcement),
-        Rule.Silverfish => mob_rules(n, level, t, x, y, z) and no_player_within_5(place, x, y, z),
-        Rule.Endermite => mob_rules(n, level, t, x, y, z) and no_player_within_5(place, x, y, z),
+        Rule.Silverfish => (valid_spawn_ok or mob_rules(n, level, t, x, y, z)) and no_player_within_5(place, x, y, z),
+        Rule.Endermite => (valid_spawn_ok or mob_rules(n, level, t, x, y, z)) and no_player_within_5(place, x, y, z),
         Rule.Guardian => guardian_rules(n, place, level, x, y, z, mut r, false),
-        Rule.Axolotl => n.facts.in_set(level.spawn_state(x, y - 1, z), n.axolotls_on),
-        Rule.Frog => n.facts.in_set(level.spawn_state(x, y - 1, z), n.frogs_on) and raw_brightness(level, x, y, z, 0) > 8,
-        Rule.Piglin => not n.facts.is(level.spawn_state(x, y - 1, z), n.nether_wart_block),
-        Rule.Patrolling => level.light(false, x, y, z) <= 8 and mob_rules(n, level, t, x, y, z),
-        Rule.SkeletonHorse => n.facts.in_set(level.spawn_state(x, y - 1, z), n.animals_on) and raw_brightness(level, x, y, z, 0) > 8,
+        Rule.Axolotl => n.facts.in_set(known_below ?? level.spawn_state(x, y - 1, z), n.axolotls_on),
+        Rule.Frog => n.facts.in_set(known_below ?? level.spawn_state(x, y - 1, z), n.frogs_on) and raw_brightness_gt(level, x, y, z, 0, 8),
+        Rule.Piglin => not n.facts.is(known_below ?? level.spawn_state(x, y - 1, z), n.nether_wart_block),
+        Rule.Patrolling => level.light(false, x, y, z) <= 8 and (valid_spawn_ok or mob_rules(n, level, t, x, y, z)),
+        Rule.SkeletonHorse => n.facts.in_set(known_below ?? level.spawn_state(x, y - 1, z), n.animals_on) and raw_brightness_gt(level, x, y, z, 0, 8),
         Rule.SulfurCube => true,
         Rule.Ocelot => r.next_int_below(3) != 0,
         Rule.Rabbit => {
             // `Rabbit.checkRabbitSpawnRules` (CAL-201).
-            let bright = raw_brightness(level, x, y, z, 0) > 8
-            n.facts.in_set(level.spawn_state(x, y - 1, z), n.rabbits_on) and bright
+            if let below = known_below {
+                n.facts.in_set(below, n.rabbits_on) and raw_brightness_gt(level, x, y, z, 0, 8)
+            } else {
+                let bright = raw_brightness_gt(level, x, y, z, 0, 8)
+                n.facts.in_set(level.spawn_state(x, y - 1, z), n.rabbits_on) and bright
+            }
         },
         Rule.Goat => {
             // `Goat.checkGoatSpawnRules` (CAL-207).
-            let bright = raw_brightness(level, x, y, z, 0) > 8
-            n.facts.in_set(level.spawn_state(x, y - 1, z), n.goats_on) and bright
+            if let below = known_below {
+                n.facts.in_set(below, n.goats_on) and raw_brightness_gt(level, x, y, z, 0, 8)
+            } else {
+                let bright = raw_brightness_gt(level, x, y, z, 0, 8)
+                n.facts.in_set(level.spawn_state(x, y - 1, z), n.goats_on) and bright
+            }
         },
         Rule.Camel => {
             // `Camel.checkCamelSpawnRules` (CAL-207).
-            let bright = raw_brightness(level, x, y, z, 0) > 8
-            n.facts.in_set(level.spawn_state(x, y - 1, z), n.camels_on) and bright
+            if let below = known_below {
+                n.facts.in_set(below, n.camels_on) and raw_brightness_gt(level, x, y, z, 0, 8)
+            } else {
+                let bright = raw_brightness_gt(level, x, y, z, 0, 8)
+                n.facts.in_set(level.spawn_state(x, y - 1, z), n.camels_on) and bright
+            }
         },
         Rule.PolarBear => {
             // `PolarBear.checkPolarBearSpawnRules` (CAL-201): its biome's where it is, `getBiome`.
             let bright = raw_brightness(level, x, y, z, 0) > 8
-            if flag_of(mobs.polar_alternate, level.biome(x, y, z)) {
-                bright and n.facts.in_set(level.spawn_state(x, y - 1, z), n.polar_alternate)
+            let biome = if known_biome >= 0 {
+                level.ask_noise_biome(x >> 2, z >> 2)
+                known_biome
             } else {
-                n.facts.in_set(level.spawn_state(x, y - 1, z), n.animals_on) and bright
+                level.biome(x, y, z)
+            }
+            let below = known_below ?? level.spawn_state(x, y - 1, z)
+            if flag_of(mobs.polar_alternate, biome) {
+                bright and n.facts.in_set(below, n.polar_alternate)
+            } else {
+                n.facts.in_set(below, n.animals_on) and bright
             }
         },
         Rule.Fox => {
             // `Fox.checkFoxSpawnRules` (CAL-201).
             let bright = raw_brightness(level, x, y, z, 0) > 8
-            n.facts.in_set(level.spawn_state(x, y - 1, z), n.foxes_on) and bright
+            n.facts.in_set(known_below ?? level.spawn_state(x, y - 1, z), n.foxes_on) and bright
         },
         Rule.Parrot => {
             // `Parrot.checkParrotSpawnRules` (CAL-201).
             let bright = raw_brightness(level, x, y, z, 0) > 8
-            n.facts.in_set(level.spawn_state(x, y - 1, z), n.parrots_on) and bright
+            n.facts.in_set(known_below ?? level.spawn_state(x, y - 1, z), n.parrots_on) and bright
         },
         Rule.Turtle => {
             // `Turtle.checkTurtleSpawnRules` (CAL-201), whatever its reason.
-            y < place.sea_level + 4 and n.facts.in_set(level.spawn_state(x, y - 1, z), n.sand) and raw_brightness(level, x, y, z, 0) > 8
+            y < place.sea_level + 4 and n.facts.in_set(known_below ?? level.spawn_state(x, y - 1, z), n.sand) and raw_brightness(level, x, y, z, 0) > 8
         },
         Rule.GlowSquid => y <= place.sea_level - 33 and raw_brightness(level, x, y, z, 0) == 0 and n.facts.is(level.spawn_state(x, y, z), n.water),
-        Rule.SurfaceWater => y >= place.sea_level - 13 and y <= place.sea_level and n.fluid_in(level.spawn_state(x, y - 1, z), "minecraft:water") and n.facts.is(level.spawn_state(x, y + 1, z), n.water),
+        Rule.SurfaceWater => y >= place.sea_level - 13 and y <= place.sea_level and n.is_water(level.spawn_state(x, y - 1, z)) and n.facts.is(level.spawn_state(x, y + 1, z), n.water),
         Rule.TropicalFish => {
             // `TropicalFish.checkTropicalFishSpawnRules` (CAL-201): its biome's where it is.
-            let watered = n.fluid_in(level.spawn_state(x, y - 1, z), "minecraft:water") and n.facts.is(level.spawn_state(x, y + 1, z), n.water)
-            watered and (flag_of(mobs.tropical_anywhere, level.biome(x, y, z)) or (y >= place.sea_level - 13 and y <= place.sea_level))
+            let watered = n.is_water(level.spawn_state(x, y - 1, z)) and n.facts.is(level.spawn_state(x, y + 1, z), n.water)
+            if not watered {
+                false
+            } else {
+                let biome = if known_biome >= 0 {
+                    level.ask_noise_biome(x >> 2, z >> 2)
+                    known_biome
+                } else {
+                    level.biome(x, y, z)
+                }
+                flag_of(mobs.tropical_anywhere, biome) or (y >= place.sea_level - 13 and y <= place.sea_level)
+            }
         },
         Rule.Strider => {
             var above = y + 1
-            while n.fluid_in(level.spawn_state(x, above, z), "minecraft:lava") {
+            while n.is_lava(level.spawn_state(x, above, z)) {
                 above += 1
             }
-            n.facts.is_air(level.spawn_state(x, above, z))
+            (n.fast_flags[usize(level.spawn_state(x, above, z))] & FAST_AIR) != 0u8
         },
-        Rule.Nautilus => y >= place.sea_level - 25 and y <= place.sea_level - 5 and n.fluid_in(level.spawn_state(x, y - 1, z), "minecraft:water") and n.facts.is(level.spawn_state(x, y + 1, z), n.water),
+        Rule.Nautilus => y >= place.sea_level - 25 and y <= place.sea_level - 5 and n.is_water(level.spawn_state(x, y - 1, z)) and n.facts.is(level.spawn_state(x, y + 1, z), n.water),
         Rule.Unknown => false,
     }
 }
@@ -3207,10 +4001,10 @@ fn guardian_rules<L: SpawnLevel, T: RandomSource>(n: Natural, place: SpawnPlace,
     if place.peaceful {
         return false
     }
-    if not spawner and not n.fluid_in(level.spawn_state(x, y, z), "minecraft:water") {
+    if not spawner and not n.is_water(level.spawn_state(x, y, z)) {
         return false
     }
-    return n.fluid_in(level.spawn_state(x, y - 1, z), "minecraft:water")
+    return n.is_water(level.spawn_state(x, y - 1, z))
 }
 
 // `LevelReader.canSeeSkyFromBelowWater` (CAL-482): at the sea's level or above, the sky's light
@@ -3267,7 +4061,7 @@ fn sees_sky_over_snow<L: SpawnLevel>(n: Natural, level: L, x: i32, y: i32, z: i3
 // that alone (CAL-1019); else in a biome of `#more_frequent_drowned_spawns` one in 15, else one
 // in 40 where it's more than 5 below the sea's level, each drawn first.
 fn drowned_rules<L: SpawnLevel, T: RandomSource>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, x: i32, y: i32, z: i32, r: mut T, spawner: bool, light: bool, reinforcement: bool) -> bool ! Thrown {
-    if not spawner and not n.fluid_in(level.spawn_state(x, y - 1, z), "minecraft:water") {
+    if not spawner and not n.is_water(level.spawn_state(x, y - 1, z)) {
         return false
     }
     let biome = level.biome(x, y, z)
@@ -3275,7 +4069,7 @@ fn drowned_rules<L: SpawnLevel, T: RandomSource>(n: Natural, mobs: Mobs, place: 
     if monster and light {
         monster = try dark_enough(place, level, x, y, z, mut r)
     }
-    monster = monster and (spawner or n.fluid_in(level.spawn_state(x, y, z), "minecraft:water"))
+    monster = monster and (spawner or n.is_water(level.spawn_state(x, y, z)))
     if monster and (spawner or reinforcement) {
         return true
     }
@@ -3303,14 +4097,25 @@ fn monster_rules<L: SpawnLevel, T: RandomSource>(n: Natural, place: SpawnPlace, 
 // the type's limit, and the brightest light there, the sky's darkened as in a thunderstorm in
 // one, no more than a draw of the type's test.
 fn dark_enough<L: SpawnLevel, T: RandomSource>(place: SpawnPlace, level: L, x: i32, y: i32, z: i32, r: mut T) -> bool ! Thrown {
-    if level.light(true, x, y, z) > r.next_int_below(32) {
+    let sky = level.light(true, x, y, z)
+    if sky > r.next_int_below(32) {
         return false
     }
-    if place.block_light_limit < 15 and level.light(false, x, y, z) > place.block_light_limit {
-        return false
+    var block = -1
+    if place.block_light_limit < 15 {
+        block = level.light(false, x, y, z)
+        if block > place.block_light_limit {
+            return false
+        }
     }
-    let darken = if place.thundering { 10 } else { place.sky_darken }
-    let light = raw_brightness(level, x, y, z, darken)
+    let light = if x < -30000000 or z < -30000000 or x >= 30000000 or z >= 30000000 {
+        15
+    } else {
+        let darken = if place.thundering { 10 } else { place.sky_darken }
+        let eff_sky = sky - darken
+        let blk = if block >= 0 { block } else { level.light(false, x, y, z) }
+        if blk > eff_sky { blk } else { eff_sky }
+    }
     return light <= try place.light_test.sample(mut r)
 }
 
@@ -3341,41 +4146,61 @@ pub fn raw_brightness<L: SpawnLevel>(level: L, x: i32, y: i32, z: i32, darken: i
     return if block > sky { block } else { sky }
 }
 
+// Short-circuiting `raw_brightness(level, x, y, z, darken) > threshold` without reading block
+// light when sky light alone already exceeds `threshold`.
+fn raw_brightness_gt<L: SpawnLevel>(level: L, x: i32, y: i32, z: i32, darken: i32, threshold: i32) -> bool {
+    if x < -30000000 or z < -30000000 or x >= 30000000 or z >= 30000000 {
+        return 15 > threshold
+    }
+    if level.light(true, x, y, z) - darken > threshold {
+        return true
+    }
+    return level.light(false, x, y, z) > threshold
+}
+
 // `Bat.checkBatSpawnRules`: below the surface, half the time, in light under a draw of 4, on a
 // block bats spawn on.
 fn bat_rules<L: SpawnLevel, T: RandomSource>(n: Natural, place: SpawnPlace, level: L, t: TypeFacts, x: i32, y: i32, z: i32, r: mut T, spawner: bool) -> bool {
+    return bat_rules_with(n, place, level, t, x, y, z, mut r, spawner, none, false)
+}
+
+fn bat_rules_with<L: SpawnLevel, T: RandomSource>(n: Natural, place: SpawnPlace, level: L, t: TypeFacts, x: i32, y: i32, z: i32, r: mut T, spawner: bool, known_below: u32?, valid_spawn_ok: bool) -> bool {
     if y >= level.surface(WORLD_SURFACE, x, z) {
         return false
     }
     if r.next_boolean() {
         return false
     }
-    if raw_brightness(level, x, y, z, place.sky_darken) > r.next_int_below(4) {
+    if raw_brightness_gt(level, x, y, z, place.sky_darken, r.next_int_below(4)) {
         return false
     }
-    if not n.facts.in_set(level.spawn_state(x, y - 1, z), n.bats_on) {
+    if not n.facts.in_set(known_below ?? level.spawn_state(x, y - 1, z), n.bats_on) {
         return false
     }
-    return spawner or mob_rules(n, level, t, x, y, z)
+    return spawner or valid_spawn_ok or mob_rules(n, level, t, x, y, z)
 }
 
 // `Slime.checkSlimeSpawnRules`: none in peaceful. In a biome of `#allows_surface_slime_spawns`
 // from 51 to 69 high, at the biome's chance and in light no more than a draw of 8; otherwise one
 // in ten in a slime chunk under 40 high, the draw made whatever the chunk.
-fn slime_rules<L: SpawnLevel, T: RandomSource>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, t: TypeFacts, x: i32, y: i32, z: i32, r: mut T) -> bool ! Thrown {
+fn slime_rules_with<L: SpawnLevel, T: RandomSource>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, t: TypeFacts, x: i32, y: i32, z: i32, r: mut T, valid_spawn_ok: bool, known_biome: i32) -> bool ! Thrown {
     if place.peaceful {
         return false
     }
-    let b = level.biome(x, y, z)
+    let b = if known_biome >= 0 {
+        level.ask_noise_biome(x >> 2, z >> 2)
+        known_biome
+    } else {
+        level.biome(x, y, z)
+    }
     if flag_of(mobs.surface_slimes, b) and y > 50 and y < 70 {
         let chance = if b >= 0 and usize.wrap(b) < place.slime_chances.len() { place.slime_chances[usize.wrap(b)] } else { 0.0f32 }
-        if r.next_float() < chance and raw_brightness(level, x, y, z, place.sky_darken) <= r.next_int_below(8) {
-            return mob_rules(n, level, t, x, y, z)
+        if r.next_float() < chance and not raw_brightness_gt(level, x, y, z, place.sky_darken, r.next_int_below(8)) {
+            return valid_spawn_ok or mob_rules(n, level, t, x, y, z)
         }
     }
-    let in_slime_chunk = slime_chunk(x >> 4, z >> 4, place.seed)
-    if r.next_int_below(10) == 0 and in_slime_chunk and y < 40 {
-        return mob_rules(n, level, t, x, y, z)
+    if r.next_int_below(10) == 0 and y < 40 and slime_chunk(x >> 4, z >> 4, place.seed) {
+        return valid_spawn_ok or mob_rules(n, level, t, x, y, z)
     }
     return false
 }

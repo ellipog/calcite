@@ -76,11 +76,14 @@ impl Decoder {
 
     /// The next whole packet: its ID, then its fields. `none` until all of it has arrived.
     pub fn next(mut self) -> List<u8>? ! DecodeError {
-        let body = match try self.frames.next() {
-            some(b) => b,
+        if self.threshold < 0 {
+            return try self.frames.next()
+        }
+        let (body, stripped) = match try self.frames.next_with_zero_strip(true) {
+            some(pair) => pair,
             none => return none,
         }
-        if self.threshold < 0 {
+        if stripped {
             return some(body)
         }
         return some(try decompress(body, self.threshold))
@@ -148,20 +151,44 @@ fn write_varint_into(out: mut List<u8>, v: i32) {
     }
 }
 
+fn append_framed_raw(out: mut List<u8>, body: List<u8>, zero_prefix: bool) {
+    let blen = body.len()
+    let flen = if zero_prefix { blen + 1usize } else { blen }
+    let u = u32.wrap(i32.wrap(flen))
+    let hlen: usize = if u < 0x80u32 { 1usize } else if u < 0x4000u32 { 2usize } else { 3usize }
+    let total_add = hlen + flen
+    let start = out.len()
+    out.reserve(total_add)
+    unsafe {
+        let to = out.as_mut_ptr().add(start)
+        if hlen == 1usize {
+            to.write(u8.wrap(u))
+        } else if hlen == 2usize {
+            to.write(u8.wrap((u & 0x7Fu32) | 0x80u32))
+            to.add(1usize).write(u8.wrap(u >> 7))
+        } else {
+            to.write(u8.wrap((u & 0x7Fu32) | 0x80u32))
+            to.add(1usize).write(u8.wrap(((u >> 7) & 0x7Fu32) | 0x80u32))
+            to.add(2usize).write(u8.wrap(u >> 14))
+        }
+        var data_off = hlen
+        if zero_prefix {
+            to.add(data_off).write(0u8)
+            data_off += 1usize
+        }
+        if blen > 0usize {
+            _ = memcpy(to.add(data_off), body.as_ptr(), blen)
+        }
+        out.set_len(start + total_add)
+    }
+}
+
 pub fn frame_body_into(body: List<u8>, out: mut List<u8>) ! String {
     let blen = body.len()
     if blen > MAX_FRAME {
         fail "Packet too large: size {blen} is over 8"
     }
-    out.reserve(out.len() + blen + 3usize)
-    write_varint_into(mut out, i32.wrap(blen))
-    if blen > 0usize {
-        let cur = out.len()
-        unsafe {
-            _ = memcpy(out.as_mut_ptr().add(cur), body.as_ptr(), blen)
-            out.set_len(cur + blen)
-        }
-    }
+    append_framed_raw(mut out, body, false)
 }
 
 pub fn frame_packet_for(packet: List<u8>, threshold: i32, out: mut List<u8>, scratch: mut List<u8>) ! String {
@@ -170,8 +197,7 @@ pub fn frame_packet_for(packet: List<u8>, threshold: i32, out: mut List<u8>, scr
         if plen > MAX_FRAME {
             fail "Packet too large: size {plen} is over 8"
         }
-        write_varint_into(mut out, i32.wrap(plen))
-        out.extend(packet)
+        append_framed_raw(mut out, packet, false)
         return
     }
     if plen > MAX_UNCOMPRESSED {
@@ -182,9 +208,7 @@ pub fn frame_packet_for(packet: List<u8>, threshold: i32, out: mut List<u8>, scr
         if flen > MAX_FRAME {
             fail "Packet too large: size {flen} is over 8"
         }
-        write_varint_into(mut out, i32.wrap(flen))
-        out.push(0u8)
-        out.extend(packet)
+        append_framed_raw(mut out, packet, true)
         return
     }
     scratch.clear()
@@ -228,7 +252,34 @@ impl Encoder {
 
     /// The packet, its ID then its fields, as the bytes to send.
     pub fn encode(mut self, packet: own List<u8>) -> List<u8> ! String {
-        let body = try self.body(packet)
+        let plen = packet.len()
+        if self.threshold < 0 {
+            if plen > MAX_FRAME {
+                fail "Packet too large: size {plen} is over 8"
+            }
+            var out = List<u8>()
+            append_framed_raw(mut out, packet, false)
+            if self.encrypted {
+                self.encrypter.encrypt(mut out)
+            }
+            return out
+        }
+        if plen > MAX_UNCOMPRESSED {
+            fail "Packet too big (is {plen}, should be less than 8388608)"
+        }
+        if self.threshold > 0 and plen < usize.wrap(self.threshold) {
+            let flen = plen + 1usize
+            if flen > MAX_FRAME {
+                fail "Packet too large: size {flen} is over 8"
+            }
+            var out = List<u8>()
+            append_framed_raw(mut out, packet, true)
+            if self.encrypted {
+                self.encrypter.encrypt(mut out)
+            }
+            return out
+        }
+        let body = try compress(packet, self.threshold)
         return try self.encode_body(body)
     }
 
@@ -243,16 +294,13 @@ impl Encoder {
             if plen >= 2097152 {
                 return false
             }
-            write_varint_into(mut out, i32.wrap(plen))
-            out.extend(packet)
+            append_framed_raw(mut out, packet, false)
             return true
         }
         if plen >= usize.wrap(self.threshold) or plen + 1 >= 2097152 {
             return false
         }
-        write_varint_into(mut out, i32.wrap(plen + 1))
-        out.push(0u8)
-        out.extend(packet)
+        append_framed_raw(mut out, packet, true)
         return true
     }
 
@@ -424,18 +472,13 @@ pub fn preframe_plain_into(packet: List<u8>, threshold: i32, out: mut List<u8>) 
         if plen > MAX_FRAME {
             return false
         }
-        out.reserve(plen + 3usize)
-        write_varint_into(mut out, i32.wrap(plen))
-        out.extend(packet)
+        append_framed_raw(mut out, packet, false)
         return true
     }
     if plen >= usize.wrap(threshold) or plen + 1 > MAX_FRAME {
         return false
     }
-    out.reserve(plen + 4usize)
-    write_varint_into(mut out, i32.wrap(plen + 1))
-    out.push(0u8)
-    out.extend(packet)
+    append_framed_raw(mut out, packet, true)
     return true
 }
 
