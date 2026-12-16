@@ -536,3 +536,21 @@ int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t part
 | `speed` | `f32` | 粒子速度。 |
 
 成功时返回 0。
+
+## connection_player
+
+游戏阶段当前连接上的玩家，例如发送自定义负载的人。其句柄与连接的槽位和代数相同。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 171 | 1.0 | net | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_player(uint64_t ctx, uint64_t connection, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 当前连接。 |
+
+结果： [`handle:player`](README.md#handles). 玩家。

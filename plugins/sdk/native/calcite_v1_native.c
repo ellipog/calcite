@@ -1399,4 +1399,12 @@ int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out)
     return t->world_open_state(t->host, ctx, world, out);
 }
 
+int32_t calcite_v1_connection_player(uint64_t ctx, uint64_t connection, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 171u || (size_t)t->struct_size < offsetof(CalciteHostV1, connection_player) + sizeof(t->connection_player) || t->connection_player == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->connection_player(t->host, ctx, connection, out);
+}
+
 #endif

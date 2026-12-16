@@ -536,3 +536,21 @@ int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t part
 | `speed` | `f32` | Their speed. |
 
 Returns 0 on success.
+
+## connection_player
+
+The player on the current connection in play, such as who sent a custom payload. Its handle has the connection's slot and generation.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 171 | 1.0 | net | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_connection_player(uint64_t ctx, uint64_t connection, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | The current connection. |
+
+Result: [`handle:player`](README.md#handles). The player.

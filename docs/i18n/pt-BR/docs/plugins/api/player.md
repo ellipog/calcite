@@ -536,3 +536,21 @@ int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t part
 | `speed` | `f32` | A velocidade das partículas. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## connection_player
+
+O jogador da conexão atual durante o jogo, como quem enviou um payload personalizado. O identificador dele tem o mesmo slot e a mesma geração da conexão.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 171 | 1.0 | net | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_connection_player(uint64_t ctx, uint64_t connection, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão atual. |
+
+Resultado: [`handle:player`](README.md#handles). O jogador.

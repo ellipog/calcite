@@ -536,3 +536,21 @@ int32_t calcite_v1_player_particles(uint64_t ctx, uint64_t player, uint64_t part
 | `speed` | `f32` | パーティクルの速さ。 |
 
 成功時は 0 を返します。
+
+## connection_player
+
+プレイ中の現在の接続のプレイヤー（カスタムペイロードの送信者など）。そのハンドルは接続と同じスロットと世代を持ちます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 171 | 1.0 | net | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_connection_player(uint64_t ctx, uint64_t connection, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 現在の接続。 |
+
+結果: [`handle:player`](README.md#handles). プレイヤー。
