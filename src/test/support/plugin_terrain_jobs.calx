@@ -1643,7 +1643,20 @@ fn biome_surface(dir: String, builds: Builds, source: String, setup: GenSetup, c
 
 // The terrain of (2,0) is parked by (0,0) and participates in (3,0)'s
 // decoration. One stray plains quart would select the snow feature.
-fn biome_restart(dir: String, flat: GenSetup, ctx: ChunkContext, hook: Shared<TerrainHook>) {
+fn asymmetric_biomes(chunk: Chunk, desert: u32, badlands: u32) {
+    for section in 0..2 {
+        for qy in 0..4 {
+            for qz in 0..4 {
+                for qx in 0..4 {
+                    let special = (section == 0 and (qx, qy, qz) == (3, 1, 0)) or (section == 1 and (qx, qy, qz) == (0, 2, 1))
+                    assert(chunk.biome_at(qx * 4, 288 + section * 16 + qy * 4, qz * 4) == (if special { badlands } else { desert }), "wrong provider quart at {section}/{qx}/{qy}/{qz}")
+                }
+            }
+        }
+    }
+}
+
+fn biome_restart(dir: String, flat: GenSetup, ctx: ChunkContext, hook: Shared<TerrainHook>, asymmetric: (u32, u32)? = none) {
     let net = Net.new()!
     var reference: Chunk? = none
     var serialized = List<u8>()
@@ -1665,13 +1678,15 @@ fn biome_restart(dir: String, flat: GenSetup, ctx: ChunkContext, hook: Shared<Te
                 jobs.flush()
                 let parked = jobs.read_starts_now(ChunkPos { x: 2, z: 0 })
                 assert(parked.chunk != none, "missing parked terrain in {mode}")
+                if let (desert, badlands) = asymmetric { asymmetric_biomes(parked.chunk!.value, desert, badlands) }
             }
             jobs.ask_chunk(pos)
             let chunks = finish(net, mut jobs, 1, false)
             let layer = chunks[3].block(5, 306, 7)
             assert(layer == 0, "parked desert selected plains snow: {mode}, {workers} workers, layer={layer}")
+            if let (desert, badlands) = asymmetric { asymmetric_biomes(chunks[3], desert, badlands) }
             if let one = reference { same(one, chunks[3]) } else { reference = some(chunks[3].copy()) }
-            let data = ChunkData.generated(ctx.format, pos, chunks[3], ChunkRest.empty(1))
+            let data = ChunkData.generated(ctx.format, pos, chunks[3], ChunkRest.empty(chunks[3].section_count()))
             assert(data.provider_biomes == none, "decoration quarts leaked into a full save")
             let bytes = encode_tag(data.write(ctx.format)!, Compression.Deflate)
             if serialized.is_empty() { serialized = bytes } else { assert(bytes == serialized, "save changed after {mode}") }
@@ -1730,6 +1745,18 @@ fn biome_features(dir: String, builds: Builds, source: String, setup: GenSetup, 
         }
     }
     assert(host.plugins[0].guard.faults == 50, "wrong rollback count")
+    let badlands = setup.biomes.id_named("minecraft:badlands")!
+    flat.min_y = 288
+    flat.height = 32
+    var layers = List<u32>()
+    for _ in 0..16 { layers.push(0) }
+    layers.push(1)
+    layers.push(0)
+    layers.push(snow)
+    flat.flat = some(FlatGen { layers: layers })
+    short.min_section = 18
+    short.sections = 2
+    biome_restart("{dir}/asymmetric", flat, short, host.terrain_hook(3, 4, type_id, flat.seed, 288, 32)!, some((u32.wrap(desert), u32.wrap(badlands))))
     host.shutdown()
 }
 
@@ -1828,11 +1855,23 @@ fn provider_sources() -> List<(str, String)> {
     if z == 0 and (x == 0 or x == 8 or x == 16) { panic("terrain panic {x}!") }
     return if x < -3 { -1 } else { 0 }
 "#)
-    let edited = source.replace("data[0] = 2", #"
+    let edited = source.replace(#"std.bytes.{i32_le}"#, #"std.bytes.{i32_le, set_u32_le}"#).replace("data[0] = 2", #"
     data[0] = 2
     var desert = 0u64
     if abi.id_resolve(ctx, 5, "minecraft:desert", mut desert) != 0 { return -1 }
-    for i in 0..64usize { if world != 1 or x != 1 or z != 1 or i != 63 { data[16384 + i * 4] = u8.wrap(desert) } }
+    for i in 0..64usize {
+        if world != 1 or x != 1 or z != 1 or i != 63 { set_u32_le(mut data, 16384 + i * 4, u32.wrap(desert)) }
+    }
+    if world == 3 {
+        var lower = List<u8>()
+        var badlands = 0u64
+        if abi.id_resolve(ctx, 5, "minecraft:badlands", mut badlands) != 0 { return -1 }
+        if abi.worldgen_section_read(ctx, 18, mut lower) != 16648 { return -1 }
+        for i in 0..64usize { set_u32_le(mut lower, 16384 + i * 4, u32.wrap(desert)) }
+        set_u32_le(mut lower, 16384 + 19 * 4, u32.wrap(badlands))
+        set_u32_le(mut data, 16384 + 36 * 4, u32.wrap(badlands))
+        if abi.worldgen_section_write(ctx, 18, lower) != 0 { return -1 }
+    }
 "#)
     let surface = source.replace(#"std.bytes.{i32_le}"#, #"std.bytes.{i32_le, set_u32_le}"#).replace("data[0] = 2", #"
     data[0] = 1
