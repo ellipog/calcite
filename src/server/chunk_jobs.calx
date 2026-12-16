@@ -72,7 +72,7 @@ import worldgen.biome_manager.{upscale_single_chunk}
 import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{Start, read_structures, start_ids_read}
-import worldgen.generator.{GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, parked_data, setup_shared_data, started_data}
+import worldgen.generator.{BLOCK_SHIFT, GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, parked_data, setup_shared_data, started_data}
 import worldgen.generator.{TerrainHook, TerrainProvider, TerrainResult}
 import worldgen.terrain_tape.{PendingTerrain, biome_snapshot, encode_terrain}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, reads_after}
@@ -667,6 +667,11 @@ const MOST_FAR_BULK: usize = 2048
 // Base active-wants window inside `Scheduler` for low-worker flight; scales with `s.workers`
 // during high-core pregen while bounding `Scheduler.protos` RAM during sustained flight.
 const MAX_SCHED_ACTIVE: usize = 64
+const CHUNK_WAIT_HEADROOM: usize = 25
+
+fn sched_active_cap(bulk: bool, workers: usize) -> usize {
+    return if bulk { (workers * 8).max(MAX_SCHED_ACTIVE).min(512usize) } else { MAX_SCHED_ACTIVE }
+}
 
 /// What a chunk is made from: the registries its NBT names things from, the block states'
 /// table, and the dimension's sections, from its lowest up, with whether it has sky light; and
@@ -859,6 +864,8 @@ pub enum Done {
     Withdrawn(ChunkPos, List<Entry>, List<Entry>)
     /// No chunk was made. Retry after the provider can allocate a heap.
     Unavailable(ChunkPos, List<Entry>, List<Entry>)
+    ProviderReadFailed(ChunkPos, List<Entry>, ChunkRead)
+    ProviderLookFailed(ChunkPos, ChunkRead)
     /// The IO thread has written every chunk it was handed and closed the region files, as the
     /// server stops, and what it logged doing it, and whether what it wrote is durable: false only
     /// where an instance's store failed its last flush (CAL-1882).
@@ -916,6 +923,7 @@ pub enum Done {
 /// A chunk read for `STRUCTURE_STARTS` or `EMPTY`, as vanilla's `ProtoChunk` is read from its
 /// region file, or made empty and its starts generated (CAL-526).
 pub struct Proto {
+    pub unavailable: bool = false
     /// Its blocks, where it was saved with its terrain, which its points of interest are checked
     /// against as it's read, `checkConsistencyWithBlocks`.
     pub chunk: Shared<Chunk>? = none
@@ -940,6 +948,7 @@ pub fn proto_of(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: Li
 /// to decode current-version chunks directly from raw NBT bytes without building a `Tag` tree
 /// (CAL-72).
 pub fn proto_of_cached(pos: ChunkPos, read: ChunkRead, context: ChunkContext, light: LightStates, lines: mut List<Entry>, cache: mut LoadCache) -> Proto {
+    if read.provider_error() != none { return Proto { unavailable: true } }
     // Fast single-pass path for valid this-version stored chunks: unpacks once into `cache`'s
     // inflate buffer and streams `structures` + POI sections directly from NBT bytes without
     // building a full `Tag` tree or running `prepare` + `saved_of` + `saved_part`.
@@ -1588,6 +1597,7 @@ pub struct Scanned {
     pub fields: JavaHashMap<String, Tag>? = none
     pub stored: bool = false
     pub failed: bool = false
+    pub unavailable: bool = false
     pub lines: List<Entry> = List<Entry>()
 }
 
@@ -1660,8 +1670,8 @@ fn compound_at(m: JavaHashMap<String, Tag>, key: str) -> Tag? {
 // `StructuresBecomeConfiguredFix` picks it. Fixes that throw log `Failed to partially datafix
 // chunk` and fail it.
 fn starts_scan(context: ChunkContext, pos: ChunkPos, got: own Scanned) -> StartsScan {
-    let Scanned { fields: fields, stored: stored, failed: failed, lines: lines } = got
-    var out = StartsScan { stored: stored, failed: failed, lines: lines }
+    let Scanned { fields: fields, stored: stored, failed: failed, unavailable: unavailable, lines: lines } = got
+    var out = StartsScan { stored: stored, failed: failed, unavailable: unavailable, lines: lines }
     let given = fields else return out
     var fixing = List<Entry>()
     // `StructureCheck` catches what the fixes throw and only warns.
@@ -2988,7 +2998,12 @@ impl IoState {
             },
             ok(none) => {},
             err(e) => {
-                if e.message == "Root tag must be a named compound tag" {
+                if e.from_provider() {
+                    self.tell_late(mut logged)
+                    out.unavailable = true
+                    out.failed = true
+                    return out
+                } else if e.message == "Root tag must be a named compound tag" {
                     out.stored = true
                 } else {
                     self.tell_late(mut logged)
@@ -3077,6 +3092,7 @@ impl IoState {
         self.tell_late(mut logged)
         match got {
             ChunkRead.Stored(stored) => self.work.send(Work.Peek(pos, stored, 0)),
+            ChunkRead.Failed(e) if e.from_provider() => self.gen.send(GenIn.ProviderLookFailed(pos, false, e)),
             _ => self.gen.send(GenIn.Peeked(pos.x, pos.z, Saved.Nothing, none, none, none, none, 0)),
         }
     }
@@ -3102,6 +3118,7 @@ impl IoState {
         self.tell_late(mut logged)
         match got {
             ChunkRead.Stored(stored) => self.work.send(Work.Whole(pos, stored)),
+            ChunkRead.Failed(e) if e.from_provider() => self.gen.send(GenIn.ProviderLookFailed(pos, true, e)),
             _ => self.gen.send(GenIn.Whole(pos.x, pos.z, none, none)),
         }
     }
@@ -3629,7 +3646,7 @@ impl Task for ChunkWorker {
                     // Its saved starts as vanilla's read loads them (CAL-1164, CAL-1213).
                     p.starts = proto_starts(mut generate, shared.value, pos, p.starts.copy(), mut lines)
                     // Its starts, where it's to have them and has none saved, the generator's.
-                    if starts and not p.started {
+                    if starts and not p.started and not p.unavailable {
                         if let held = generate.take() {
                             var g = held
                             g.send(GenIn.Proto(ProtoWork { pos: pos, io: io, read: read, made: lines, proto: p }))
@@ -3658,7 +3675,7 @@ impl Task for ChunkWorker {
                     var p = got
                     states = some(made)
                     p.starts = proto_starts(mut generate, shared.value, pos, p.starts.copy(), mut lines)
-                    if not p.started {
+                    if not p.started and not p.unavailable {
                         if let held = generate.take() {
                             var g = held
                             g.send(GenIn.ProtoNow(ProtoNowAsk { pos: pos, proto: p, reply: to }))
@@ -3711,6 +3728,14 @@ impl Task for ChunkWorker {
                     }
                 },
                 Work.Read(pos, seq, io, read) => {
+                    if read.provider_error() != none {
+                        if seq > 0 {
+                            if let g = mut generate { g.send(GenIn.AskDone(seq)) }
+                        }
+                        done.send(Done.ProviderReadFailed(pos, io, read))
+                        self.waker.wake()
+                        continue
+                    }
                     let made = states.take() ?? shared.value.light.copy() ?? LightStates.with_table(some(shared.value.table.copy()))
                     let (loaded, logged) = match isolate_owned(ReadJob { context: shared.copy(), pos: pos, read: read.copy(), light: made.copy(), cache: load_cache }, read_job) {
                         ok((r, l, returned)) => {
@@ -4360,6 +4385,8 @@ fn per_section(bits: List<u8>, given: List<LightLayer>, count: usize) -> List<Li
 // it logged; the chunk a worker found the spawn is looked for from; or a new world's spawn to
 // find; or a chunk nothing wants any more (D243); or a search for the nearest structure (D599).
 enum GenIn {
+    ChunkWait(List<i64>)
+    ForwardChunks(List<i64>)
     Make(GenWork)
     /// An `ask_chunk` sequence served from disk/cache without reaching `Make` (CAL-1795).
     AskDone(u64)
@@ -4410,6 +4437,7 @@ enum GenIn {
     // A full chunk's save read whole as the scheduler asked, none where it couldn't be, with
     // what was read, for the server to record as a look (CAL-1185).
     Whole(i32, i32, WholeChunk?, Stored?)
+    ProviderLookFailed(ChunkPos, bool, ReadError)
     Presence(i64, List<u64>)
     // The server stops: once no chunk's out, what the scheduler keeps part-way is saved, and the
     // IO thread closes the region files after it (CAL-114).
@@ -5058,6 +5086,9 @@ struct GenState {
     save_pressured: bool = false
     // Whether a joining player has pending `PlayerSpawn`/`SpawnSearch` tickets (CAL-1791).
     join_urgent: bool = false
+    urgent_wants: List<i64> = List<i64>()
+    forward_wants: List<i64> = List<i64>()
+    forward_keys: OpenHashSet<i64> = OpenHashSet<i64>()
     pack_lut: List<u8> = List<u8>()
     // The scheduler's epoch, which each job it hands out carries: what jobs of earlier ones
     // make is let go, but for a finished chunk, which is what it is whichever scheduler made it.
@@ -5258,7 +5289,7 @@ impl GenState {
 
 fn gen_in_needs_init(m: GenIn) -> bool {
     return match m {
-        GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.SavePressure(_) | GenIn.JoinUrgent(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) => false,
+        GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.SavePressure(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain | GenIn.Close | GenIn.Drop(_, _) | GenIn.RefsSaved(_, _) | GenIn.InitOnly(_, _, _) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) => false,
         _ => true,
     }
 }
@@ -5383,7 +5414,7 @@ impl GenOut {
     // Takes in what came to the generator's thread: all but a note of what was written is work.
     fn take_in(mut self, s: mut GenState, m: own GenIn) {
         let work = match m {
-            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.SavePressure(_) | GenIn.JoinUrgent(_) | GenIn.AskDone(_) | GenIn.Diag(_) => false,
+            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.SavePressure(_) | GenIn.JoinUrgent(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.AskDone(_) | GenIn.Diag(_) => false,
             _ => true,
         }
         if work {
@@ -5391,7 +5422,7 @@ impl GenOut {
         }
         // What its jobs and looks bring back isn't asked of it (CAL-1751).
         let asked = match m {
-            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.Presence(_, _) => false,
+            GenIn.Written(_, _, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.Made(_, _, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.ProviderLookFailed(_, _, _) | GenIn.Presence(_, _) => false,
             _ => true,
         }
         if asked {
@@ -5497,6 +5528,26 @@ impl GenOut {
             },
             GenIn.JoinUrgent(urgent) => {
                 s.join_urgent = urgent
+            },
+            GenIn.ChunkWait(keys) => {
+                if let held = s.sched.take() {
+                    var sched = held
+                    sched.prioritize_chunks(keys)
+                    s.sched = some(sched)
+                }
+                s.urgent_wants = keys
+            },
+            GenIn.ForwardChunks(keys) => {
+                if let held = s.sched.take() {
+                    var sched = held
+                    sched.prioritize_forward_chunks(keys)
+                    s.sched = some(sched)
+                }
+                s.forward_keys.clear()
+                for k in keys {
+                    s.forward_keys.insert(k)
+                }
+                s.forward_wants = keys
             },
             // A worker places it as soon as one's free; where nothing generates, nothing's placed.
             GenIn.Place(ask) => {
@@ -5892,6 +5943,59 @@ impl GenOut {
                     s.sched = some(sched)
                 }
             },
+            GenIn.ProviderLookFailed(pos, whole, error) => {
+                var problem = error
+                if whole { problem.exception = String("StorageProviderWholeReadException") }
+                let read = ChunkRead.Failed(problem)
+                self.done.send(Done.ProviderLookFailed(pos, read.copy()))
+                self.waker.wake()
+                if let g = s.sched.take() {
+                    var sched = g
+                    let blocks = sched.unavailable_read(pos.x, pos.z, whole)
+                    if not blocks.is_empty() {
+                        var waiting = Deque<ProtoWork>()
+                        while let taken = s.protos.pop_first() {
+                            var w = taken
+                            if blocks.contains((w.pos.x >> BLOCK_SHIFT, w.pos.z >> BLOCK_SHIFT)) {
+                                w.proto.unavailable = true
+                                w.read = read.copy()
+                                self.hand_back_proto(mut s, w)
+                            } else {
+                                waiting.push_last(w)
+                            }
+                        }
+                        s.protos = waiting
+                        var synchronous = List<ProtoNowAsk>()
+                        while not s.protos_now.is_empty() {
+                            let w = s.protos_now.remove(0)
+                            if blocks.contains((w.pos.x >> BLOCK_SHIFT, w.pos.z >> BLOCK_SHIFT)) {
+                                var reply = w.reply
+                                reply.send(Proto { unavailable: true })
+                            } else {
+                                synchronous.push(w)
+                            }
+                        }
+                        s.protos_now = synchronous
+                    }
+                    self.refs_dropped(s.record_terrain, mut sched)
+                    while let (x, z) = sched.unavailable.pop() {
+                        let key = chunk_key(x, z)
+                        s.sched_active.remove(key)
+                        _ = s.init_asks.remove(key)
+                        if let works = s.asked.remove(key) {
+                            for w in works {
+                                self.after_workers(mut s, Done.ProviderReadFailed(w.pos, w.io.copy(), read.copy()))
+                            }
+                        }
+                        if spawn_tries(s, x, z) {
+                            _ = s.spawn.take()
+                            s.spawn_wanted = false
+                            self.spawn_ended(mut s, Done.SpawnUnavailable)
+                        }
+                    }
+                    s.sched = some(sched)
+                }
+            },
             GenIn.Presence(region, bits) => {
                 s.presence.insert(region, bits)
                 let waiting = s.looks.remove(region) ?? List<(i32, i32)>()
@@ -6055,11 +6159,14 @@ impl GenOut {
                 progressed = true
             }
         }
+        if not s.closing and not s.renew_due and promote_chunk_waits(mut s, mut sched) {
+            progressed = true
+        }
         // Refill `Scheduler`'s active-wants window from `s.want_queue` as chunks complete or drop.
-        let active_cap = if bulk { (s.workers * 8).max(MAX_SCHED_ACTIVE).min(512usize) } else { MAX_SCHED_ACTIVE }
+        let active_cap = sched_active_cap(bulk, s.workers)
         let proto_cap = if bulk { (s.workers * 24).max(384usize).min(1024usize) } else { (s.workers * 12).max(96usize).min(256usize) }
         while s.sched_active.len() < active_cap and (sched.proto_count() < proto_cap or s.sched_active.len() < 16usize) and not s.closing and not s.renew_due {
-            let next_w = s.want_queue.pop_first() else break
+            let next_w = pop_forward_want(mut s) ?? s.want_queue.pop_first() else break
             let (wx, wz, winit) = next_w
             let wk = chunk_key(wx, wz)
             if not s.want_queued.contains(wk) or not s.asked.contains(wk) {
@@ -6160,11 +6267,11 @@ impl GenOut {
             // own (D298). Otherwise jobs go out one a task, so a few urgent ones spread over the
             // workers.
             let urgent_gen = s.spawn_wanted or s.spawn != none or s.join_urgent or not s.locates.is_empty() or not s.protos.is_empty() or not s.protos_now.is_empty()
-            let batch = if s.save_pressured { 1usize } else if not bulk and sched.proto_count() >= 384usize { 1usize } else if sched.ready() > s.workers * 2 { TERRAIN_BATCH } else { 1usize }
+            let batch = if s.save_pressured or not s.urgent_wants.is_empty() { 1usize } else if not bulk and sched.proto_count() >= 384usize { 1usize } else if sched.ready() > s.workers * 2 { TERRAIN_BATCH } else { 1usize }
             let task_cap = if bulk { s.workers * 3 } else if s.save_pressured and s.join_urgent { 1usize.max(s.workers / 2) } else { s.workers * 2 }
             let save_throttled = s.save_pressured and not bulk and not urgent_gen
-            while s.tasks_out < task_cap and not s.renew_due and not s.closing and not s.paused and not save_throttled and s.withdrawals.is_empty() {
-                let job = sched.next() else break
+            while s.tasks_out < task_cap and not s.renew_due and not s.closing and not s.paused and (not save_throttled or not s.urgent_wants.is_empty()) and s.withdrawals.is_empty() {
+                let job = sched.next(urgent_only: save_throttled) else break
                 var spots = List<(i32, i32)>()
                 if let spot = job.terrain_at() {
                     spots.push(spot)
@@ -6860,7 +6967,7 @@ fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
     s.want_full.clear()
     s.want_queue.clear()
     let bulk = s.bulk
-    let active_cap = if bulk { (s.workers * 8).max(MAX_SCHED_ACTIVE).min(512usize) } else { MAX_SCHED_ACTIVE }
+    let active_cap = sched_active_cap(bulk, s.workers)
     for o in order {
         let k = keys[usize.wrap(o & 0xFFFFFFFF)]
         let kx = i32.wrap(k)
@@ -6890,7 +6997,73 @@ fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
     if not s.protos.is_empty() or not s.protos_now.is_empty() {
         s.protos_dirty = true
     }
+    fresh.prioritize_chunks(s.urgent_wants)
+    fresh.prioritize_forward_chunks(s.forward_wants)
     return fresh
+}
+
+fn pop_forward_want(s: mut GenState) -> (i32, i32, bool)? {
+    var pending = false
+    for k in s.forward_wants {
+        if s.want_queued.contains(k) {
+            pending = true
+            break
+        }
+    }
+    if not pending {
+        return none
+    }
+    let count = s.want_queue.len()
+    for i in 0..count {
+        let w = s.want_queue.pop_first() else break
+        let (x, z, _) = w
+        let k = chunk_key(x, z)
+        if s.forward_keys.contains(k) and s.want_queued.contains(k) and s.asked.contains(k) {
+            for _ in i + 1..count {
+                let rest = s.want_queue.pop_first() else break
+                s.want_queue.push_last(rest)
+            }
+            return some(w)
+        }
+        s.want_queue.push_last(w)
+    }
+    return none
+}
+
+fn promote_chunk_waits(s: mut GenState, sched: mut Scheduler) -> bool {
+    let cap = sched_active_cap(s.bulk, s.workers) + CHUNK_WAIT_HEADROOM
+    let before = s.sched_active.len()
+    if before >= cap {
+        return false
+    }
+    for k in s.urgent_wants {
+        if not s.want_queued.contains(k) or not s.asked.contains(k) {
+            continue
+        }
+        let x = i32.wrap(k)
+        let z = i32.wrap(k >> 32)
+        if s.want_full.contains(k) {
+            sched.want(x, z)
+        } else {
+            sched.want_decorated(x, z, true)
+        }
+        s.want_queued.remove(k)
+        s.want_full.remove(k)
+        s.sched_active.insert(k)
+        if s.sched_active.len() == cap {
+            break
+        }
+    }
+    if s.sched_active.len() == before {
+        return false
+    }
+    for _ in 0..s.want_queue.len() {
+        let w = s.want_queue.pop_first() else break
+        if s.want_queued.contains(chunk_key(w.0, w.1)) {
+            s.want_queue.push_last(w)
+        }
+    }
+    return true
 }
 
 fn init_gen_state(s: mut GenState, setup: own GenSetup, shared_templates: own Sender<TemplateAsk>?, to_inbox: own Sender<GenIn>) {
@@ -6929,6 +7102,8 @@ fn init_gen_state(s: mut GenState, setup: own GenSetup, shared_templates: own Se
                         sched.refs_saved(pos.x, pos.z)
                     }
                     s.pending_refs_saved.clear()
+                    sched.prioritize_chunks(s.urgent_wants)
+                    sched.prioritize_forward_chunks(s.forward_wants)
                     s.sched = some(sched)
                     let shared = Shared(made)
                     s.made = some(shared.copy())
@@ -7779,6 +7954,20 @@ impl ChunkJobs {
         self.to_gen = some(g)
     }
 
+    pub fn prioritize_chunk_wait(mut self, keys: own List<i64>) {
+        let held = self.to_gen.take() else return
+        var g = held
+        g.send(GenIn.ChunkWait(keys))
+        self.to_gen = some(g)
+    }
+
+    pub fn prioritize_forward_chunks(mut self, keys: own List<i64>) {
+        let held = self.to_gen.take() else return
+        var g = held
+        g.send(GenIn.ForwardChunks(keys))
+        self.to_gen = some(g)
+    }
+
     /// What the job says placed into the running level by a worker, waited for, as vanilla's
     /// commands place it on their tick (CAL-362); none where there's no generator, or it went
     /// away.
@@ -8036,17 +8225,17 @@ impl ChunkJobs {
             }
             if let wave = mut self.wave {
                 match d {
-                    Done.Chunk(_, _, _, _, _) | Done.Withdrawn(_, _, _) | Done.Unavailable(_, _, _) | Done.Spawn(_, _) | Done.SpawnUnavailable => wave.outstanding -= 1,
+                    Done.Chunk(_, _, _, _, _) | Done.Withdrawn(_, _, _) | Done.Unavailable(_, _, _) | Done.ProviderReadFailed(_, _, _) | Done.Spawn(_, _) | Done.SpawnUnavailable => wave.outstanding -= 1,
                     _ => {},
                 }
             }
             match d {
                 Done.Region(_, _, _) => self.regions_away -= 1,
                 Done.Chunk(_, _, _, _, _) => self.chunks_away -= 1,
-                Done.Withdrawn(_, _, _) | Done.Unavailable(_, _, _) => self.chunks_away -= 1,
+                Done.Withdrawn(_, _, _) | Done.Unavailable(_, _, _) | Done.ProviderReadFailed(_, _, _) => self.chunks_away -= 1,
                 Done.Spawn(_, _) | Done.SpawnUnavailable => self.spawn_away -= 1,
                 Done.Closed(_, _) => self.closing_away -= 1,
-                Done.Look(_, _, _) => {},
+                Done.Look(_, _, _) | Done.ProviderLookFailed(_, _) => {},
                 Done.Decorated(_, _, _, _, _) => {},
                 Done.Redecorated(_, _) => {},
                 Done.Drained => {},
@@ -8511,6 +8700,52 @@ pub fn check_gen_save_pressure_dispatch(workers: usize, waker: Waker) -> (usize,
     }
     while let _ = io_rx.next() {}
     return (p1, p2, p3, p4)
+}
+
+pub fn check_chunk_wait_headroom(waker: Waker) {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var sched = Scheduler.new(structures, [])
+    let io_rx = Receiver<Ask>()
+    let done_rx = Receiver<Done>()
+    var out = GenOut { done: done_rx.sender(), waker: waker }
+    var s = GenState { sched: some(sched), to_tasks: none, to_io: io_rx.sender(), workers: 1, began: unsafe { Instant.now() } }
+    for x in 0..i32.wrap(MAX_SCHED_ACTIVE) {
+        s.sched_active.insert(chunk_key(x, 0))
+    }
+    let first = i32.wrap(MAX_SCHED_ACTIVE)
+    let last = first + i32.wrap(CHUNK_WAIT_HEADROOM)
+    for x in first..last + 2 {
+        let pos = ChunkPos { x: x, z: 0 }
+        out.take_in(mut s, GenIn.Make(GenWork { pos: pos, io: [], read: ChunkRead.Absent, made: [] }))
+    }
+    sched = s.sched.take()!
+    assert(not promote_chunk_waits(mut s, mut sched))
+    s.sched = some(sched)
+    var keys: List<i64> = [chunk_key(last, 0)]
+    for x in first..last {
+        keys.push(chunk_key(x, 0))
+    }
+    out.take_in(mut s, GenIn.ChunkWait(keys))
+    sched = s.sched.take()!
+    assert(promote_chunk_waits(mut s, mut sched))
+    let cap = MAX_SCHED_ACTIVE + CHUNK_WAIT_HEADROOM
+    assert(s.sched_active.len() == cap)
+    assert(s.sched_active.contains(chunk_key(last, 0)))
+    assert(s.want_queued.contains(chunk_key(last - 1, 0)))
+    assert(s.want_queue.len() == 2)
+    s.sched = some(sched)
+
+    let next = chunk_key(last + 1, 0)
+    out.take_in(mut s, GenIn.ChunkWait([next]))
+    sched = s.sched.take()!
+    assert(not promote_chunk_waits(mut s, mut sched))
+    assert(s.sched_active.len() == cap and s.want_queued.contains(next))
+    s.sched = some(sched)
+    out.drop_chunk(mut s, ChunkPos { x: last, z: 0 })
+    sched = s.sched.take()!
+    assert(promote_chunk_waits(mut s, mut sched))
+    assert(s.sched_active.len() == cap and s.sched_active.contains(next))
+    assert(s.want_queue.len() == 1 and s.want_queued.contains(chunk_key(last - 1, 0)))
 }
 
 /// End-to-end regression check for CAL-1879: an older held write in `PendingWrites` (still held

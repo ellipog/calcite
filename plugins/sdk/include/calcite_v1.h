@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 162u
+#define CALCITE_V1_FN_COUNT 166u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -364,6 +364,9 @@ extern "C" {
 #define CALCITE_V1_KNOCKBACK_KIND_SHIELD 3u
 #define CALCITE_V1_KNOCKBACK_KIND_PROJECTILE 4u
 #define CALCITE_V1_KNOCKBACK_KIND_EXPLOSION 5u
+#define CALCITE_V1_BLOCK_RULE_ACTION_VANILLA 0u
+#define CALCITE_V1_BLOCK_RULE_ACTION_KEEP 1u
+#define CALCITE_V1_BLOCK_RULE_ACTION_SET 2u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -918,6 +921,15 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, z) == 32, "CalciteV1Knoc
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, kind) == 40, "CalciteV1KnockbackIn.kind is at 40");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1KnockbackIn, flags) == 44, "CalciteV1KnockbackIn.flags is at 44");
 
+/* What `block_rules`' `neighbor_changed` op answers. */
+typedef struct CalciteV1BlockRuleAnswer {
+    uint32_t action;
+    uint32_t state;
+} CalciteV1BlockRuleAnswer;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockRuleAnswer) == 8, "CalciteV1BlockRuleAnswer is 8 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockRuleAnswer, action) == 0, "CalciteV1BlockRuleAnswer.action is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockRuleAnswer, state) == 4, "CalciteV1BlockRuleAnswer.state is at 4");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -1091,6 +1103,10 @@ typedef struct CalciteHostV1 {
     int32_t (*path_block_type_set)(void* host, uint64_t ctx, uint32_t state, uint32_t path_type);
     int32_t (*packet_intercept_for)(void* host, uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
     int32_t (*provider_claim_ops)(void* host, uint64_t ctx, uint64_t provider, uint32_t ops);
+    int32_t (*worldgen_sections_read)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*worldgen_sections_write)(void* host, uint64_t ctx, const uint8_t* sections_ptr, size_t sections_len);
+    int32_t (*player_heal)(void* host, uint64_t ctx, uint64_t player, float amount);
+    int32_t (*container_set_loot_table)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1285,7 +1301,8 @@ CALCITE_V1_IMPORT("block_get") int32_t calcite_v1_block_get(uint64_t ctx, uint64
  * for another world or a position outside the calling region, `bad_argument` for a position above
  * or below the world, a state that isn't one or an unknown flag, `not_found` where its chunk isn't
  * fully loaded, `budget_exceeded` past 32,768 blocks in one call, its services' included, and
- * `wrong_phase` in a `mob_ai` or `combat` call or a permission provider's call. (ID 59)
+ * `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call or a permission provider's call. (ID
+ * 59)
  */
 CALCITE_V1_IMPORT("block_set") int32_t calcite_v1_block_set(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
 /* Every block state in a box, in one call, each block as `block_get` reads it. A box holds at most
@@ -1701,12 +1718,30 @@ CALCITE_V1_IMPORT("path_block_type_set") int32_t calcite_v1_path_block_type_set(
  * connection handle, and `stale_handle` for a connection that has gone. (ID 160)
  */
 CALCITE_V1_IMPORT("packet_intercept_for") int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
-/* Limits one of this plugin's `combat` claims to some of the provider's ops. Its plugin isn't
- * called for the others, which run the rest of the chain as if it weren't there. Without it a
- * claim covers every op. Another provider's claim returns `unsupported`, and one that isn't this
- * plugin's returns `stale_handle`. (ID 161)
+/* Limits one of this plugin's `combat` or `block_rules` claims to some of the provider's ops. Its
+ * plugin isn't called for the others, which run the rest of the chain as if it weren't there.
+ * Without it a claim covers every op. Another provider's claim returns `unsupported`, and one that
+ * isn't this plugin's returns `stale_handle`. (ID 161)
  */
 CALCITE_V1_IMPORT("provider_claim_ops") int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t ops);
+/* Reads every section of the chunk stage in one call, including the stage's pending writes. (ID
+ * 162)
+ */
+CALCITE_V1_IMPORT("worldgen_sections_read") int32_t calcite_v1_worldgen_sections_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Stages a replacement for every section in one call. An invalid record leaves all pending writes
+ * unchanged. (ID 163)
+ */
+CALCITE_V1_IMPORT("worldgen_sections_write") int32_t calcite_v1_worldgen_sections_write(uint64_t ctx, const uint8_t* sections_ptr, size_t sections_len);
+/* Heals a living player in this region after a successful call, clamped to their current maximum
+ * health. The normal player tick sends any changed health to the client. (ID 164)
+ */
+CALCITE_V1_IMPORT("player_heal") int32_t calcite_v1_player_heal(uint64_t ctx, uint64_t player, float amount);
+/* Sets the unrolled loot table and seed of a loaded block container in this region. Applies as a
+ * block entity data change in block write order after a successful call, replacing its stored
+ * items. Loot is rolled normally on first access. The same call may place the container first with
+ * block_set. (ID 165)
+ */
+CALCITE_V1_IMPORT("container_set_loot_table") int32_t calcite_v1_container_set_loot_table(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* table_ptr, size_t table_len, int64_t seed);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -24,6 +24,7 @@ import server.handoff.{HandedPlayer, MOST_MESSAGE}
 import server.light_service.{RESET_STEP}
 import server.log.{Entry, Level}
 import std.crypto.{RsaKey, random_bytes}
+import std.fs.{File, create}
 import std.http.{Error, Header, Request, Response, Timings, get as http_get, post as http_post}
 import std.lz4.{xxh32}
 import std.net.{Address, Conn, Event, Ip, Net, NetError, Waker}
@@ -471,6 +472,8 @@ pub struct Link {
     pub has_counts: bool = false
     packets: Deque<Record>
     lines: Deque<Record>
+    packet_dump: File? = none
+    packet_offset: u64 = 0
     // The ticks so far, which say where something happened.
     ticks: u64
     // Replaying: what's been compared, what differed, and why the replay stopped, if it did.
@@ -588,6 +591,24 @@ impl Link {
     pub fn take_log(mut self) -> List<u8> {
         let log = self.log.replace(Writer.new()) ?? Writer.new()
         return log.into_bytes()
+    }
+
+    pub fn dump_packets(mut self, path: String) ! String {
+        if self.mode == Mode.Live {
+            fail "a packet dump requires input recording or replay"
+        }
+        self.packet_dump = some(match create(path) {
+            ok(file) => file,
+            err(e) => fail "opening packet dump: {e}",
+        })
+    }
+
+    pub fn finish_packet_dump(mut self) ! String {
+        if let file = self.packet_dump.take() {
+            if let err(e) = file.close() {
+                fail "closing packet dump: {e}"
+            }
+        }
     }
 
     /// What the replay found so far.
@@ -1205,12 +1226,13 @@ impl Link {
         if scan.failed {
             flags |= 4u8
         }
-        if scan.structures != none {
+        let structures = if scan.unavailable { some(Tag.Str(String("StorageProviderException"))) } else { scan.structures.copy() }
+        if structures != none {
             flags |= 1u8
         }
         w.u8(flags)
         write_entries(mut w, scan.lines)
-        if let t = scan.structures {
+        if let t = structures {
             var bytes = List<u8>()
             t.write_unnamed(mut bytes)
             w.raw(bytes)
@@ -2005,6 +2027,17 @@ impl Link {
         if self.mode == Mode.Live {
             return
         }
+        if self.packet_dump != none {
+            var raw = Writer.new()
+            raw.varlong(i64(c.id()))
+            raw.byte_array(packet)
+            let bytes = raw.into_bytes()
+            let next = self.packet_offset + u64(bytes.len())
+            if let err(e) = self.packet_dump!.write_parts([(self.packet_offset, bytes)], false) {
+                panic("writing packet dump: {e}")
+            }
+            self.packet_offset = next
+        }
         var w = Writer.new()
         w.varlong(i64(c.id()))
         w.varint(packet_id(packet))
@@ -2379,7 +2412,13 @@ fn read_starts(r: mut Reader) -> (usize, ChunkPos, StartsScan) ! DecodeError {
     var at: usize = 0
     var accounter = Accounter.unlimited()
     match read_unnamed(bytes, mut at, mut accounter) {
-        ok(t) => scan.structures = some(t),
+        ok(t) => {
+            let unavailable = match t {
+                Tag.Str(reason) => scan.failed and reason == "StorageProviderException",
+                _ => false,
+            }
+            if unavailable { scan.unavailable = true } else { scan.structures = some(t) }
+        },
         err(_) => fail DecodeError { message: String("a look at saved starts isn't NBT") },
     }
     return (dim, pos, scan)

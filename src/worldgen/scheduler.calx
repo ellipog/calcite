@@ -98,6 +98,41 @@ pub enum Saved {
     Retrogen(Retro)
 }
 
+@test
+fn chunk_wait_prioritizes_prerequisites_without_adding_wants() {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var sched = Scheduler.new(structures, List<RingSearch>())
+    sched.want_decorated(1, 1, true)
+    sched.want_decorated(-40, -42, true)
+    sched.want_decorated(50, 50, true)
+    let jobs = sched.jobs()
+    sched.prioritize_chunks([chunk_key(-40, -42), chunk_key(8, 8)])
+    assert(sched.jobs() == jobs, "priority must not add unrequested work")
+    assert(sched.next_peek() == some((-40, -42)), "the waiting root's prerequisite must go first")
+    assert(sched.next(urgent_only: true) == none, "do not submit background jobs under save pressure")
+    sched.prioritize_chunks([])
+    assert(sched.next_peek() == some((1, 1)), "clearing the wait restores the background order")
+    assert(sched.next_peek() == some((50, 50)), "do not dispatch a prioritized prerequisite twice")
+    assert(sched.next_peek() == none, "do not emit stale priority entries")
+}
+
+@test
+fn forward_priority_is_between_urgent_and_background() {
+    let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+    var sched = Scheduler.new(structures, List<RingSearch>())
+    sched.want_decorated(0, 0, true)
+    sched.want_decorated(40, 40, true)
+    sched.prioritize_chunks([chunk_key(40, 40)])
+    let jobs = sched.jobs()
+    sched.prioritize_forward_chunks([chunk_key(-40, -40), chunk_key(80, 80)])
+    assert(sched.jobs() == jobs)
+    sched.want_decorated(-40, -40, true)
+    assert(sched.next_peek() == some((40, 40)))
+    assert(sched.next_peek() == some((-40, -40)))
+    assert(sched.next_peek() == some((0, 0)))
+    assert(sched.next_peek() == none)
+}
+
 /// A chunk saved before the world grew down, to be made again below zero, vanilla's
 /// `BelowZeroRetrogen` (CAL-74): what was saved of it, and whether it's to be made so past its
 /// features, so its decoration sets blocks only below zero, and to `minecraft:spawn` or past it,
@@ -191,6 +226,12 @@ pub struct Scheduler {
     nodes: Map<i64, Node>
     // What's ready, by kind.
     queues: List<Deque<i64>>
+    urgent_chunks: Set<i64> = Set<i64>()
+    urgent_nodes: Set<i64> = Set<i64>()
+    urgent_ready: List<Deque<i64>> = List<Deque<i64>>()
+    forward_chunks: Set<i64> = Set<i64>()
+    forward_nodes: Set<i64> = Set<i64>()
+    forward_ready: List<Deque<i64>> = List<Deque<i64>>()
     out: usize
     // Of those out, the ring searches.
     rings_out: usize = 0
@@ -399,7 +440,14 @@ impl Scheduler {
 
     /// Asks for the chunk at `x`, `z` finished, with every job it needs.
     pub fn want(mut self, x: i32, z: i32) {
-        _ = self.need(node(FINISH, x, z))
+        let n = node(FINISH, x, z)
+        _ = self.need(n)
+        if self.urgent_chunks.contains(chunk_key(x, z)) {
+            self.prioritize_node(n)
+        }
+        if self.forward_chunks.contains(chunk_key(x, z)) {
+            self.prioritize_forward_node(n)
+        }
     }
 
     /// Asks for the chunk at `x`, `z` decorated, and no further, as vanilla's level-34 holder takes
@@ -412,8 +460,86 @@ impl Scheduler {
         if not hand {
             self.init_quiet.insert(k, true)
         }
-        if self.need(node(DECORATE, x, z)) {
+        let n = node(DECORATE, x, z)
+        if self.need(n) {
             self.snapshot_due(k)
+        }
+        if self.urgent_chunks.contains(k) {
+            self.prioritize_node(n)
+        }
+        if self.forward_chunks.contains(k) {
+            self.prioritize_forward_node(n)
+        }
+    }
+
+    pub fn prioritize_chunks(mut self, keys: List<i64>) {
+        self.urgent_chunks.clear()
+        self.urgent_nodes.clear()
+        self.urgent_ready.clear()
+        if keys.is_empty() {
+            return
+        }
+        for _ in 0..self.queues.len() {
+            self.urgent_ready.push(Deque<i64>())
+        }
+        for k in keys {
+            self.urgent_chunks.insert(k)
+            let x = i32.wrap(k)
+            let z = i32.wrap(k >> 32)
+            self.prioritize_node(node(FINISH, x, z))
+            self.prioritize_node(node(DECORATE, x, z))
+        }
+    }
+
+    fn prioritize_node(mut self, n: i64) {
+        if not self.nodes.contains(n) or self.nodes[n].state == DONE or self.urgent_nodes.contains(n) {
+            return
+        }
+        self.urgent_nodes.insert(n)
+        if self.nodes[n].state == READY {
+            self.urgent_ready[usize.wrap(kind_of(n))].push_last(n)
+        } else if self.nodes[n].state == WAITING {
+            let deps = self.needs(n)
+            for d in deps {
+                self.prioritize_node(d)
+            }
+        }
+    }
+
+    pub fn prioritize_forward_chunks(mut self, keys: List<i64>) {
+        self.forward_chunks.clear()
+        self.forward_nodes.clear()
+        self.forward_ready.clear()
+        if keys.is_empty() {
+            return
+        }
+        for _ in 0..self.queues.len() {
+            self.forward_ready.push(Deque<i64>())
+        }
+        for k in keys {
+            self.forward_chunks.insert(k)
+            let x = i32.wrap(k)
+            let z = i32.wrap(k >> 32)
+            if self.nodes.contains(node(FINISH, x, z)) {
+                self.prioritize_forward_node(node(FINISH, x, z))
+            }
+            if self.wants_decorated(x, z) {
+                self.prioritize_forward_node(node(DECORATE, x, z))
+            }
+        }
+    }
+
+    fn prioritize_forward_node(mut self, n: i64) {
+        if not self.nodes.contains(n) or self.nodes[n].state == DONE or self.forward_nodes.contains(n) {
+            return
+        }
+        self.forward_nodes.insert(n)
+        if self.nodes[n].state == READY {
+            self.forward_ready[usize.wrap(kind_of(n))].push_last(n)
+        } else if self.nodes[n].state == WAITING {
+            for d in self.needs(n) {
+                self.prioritize_forward_node(d)
+            }
         }
     }
 
@@ -570,19 +696,41 @@ impl Scheduler {
     // decoration ordering edges, before unwant removes those edges. Leave
     // unrelated roots and already completed work alone.
     fn unavailable_terrain(mut self, x: i32, z: i32) {
-        let failed = node(TERRAIN, x, z)
         self.out -= 1
+        _ = self.unavailable_node(node(TERRAIN, x, z))
+    }
+
+    pub fn unavailable_read(mut self, x: i32, z: i32, whole: bool) -> List<(i32, i32)> {
+        let kind = if whole { READ } else { PEEK }
+        let failed = node(kind, x, z)
+        if self.nodes.contains(failed) and self.nodes[failed].state == RUNNING {
+            return self.unavailable_node(failed)
+        }
+        return []
+    }
+
+    fn unavailable_node(mut self, failed: i64) -> List<(i32, i32)> {
         self.nodes[failed].state = WAITING
         var pending: List<i64> = [failed]
         var seen = Set<i64>()
         var roots = List<i64>()
+        var starts = List<i64>()
         while let n = pending.pop() {
             if seen.contains(n) { continue }
             seen.insert(n)
             if kind_of(n) == FINISH or (kind_of(n) == DECORATE and self.wants_decorated(x_of(n), z_of(n))) {
                 roots.push(n)
             }
+            if kind_of(n) == STARTS and self.nodes[n].starts_requested {
+                starts.push(n)
+            }
             for next in self.nodes[n].dependents { pending.push(next) }
+        }
+        var blocks = List<(i32, i32)>()
+        for n in starts {
+            self.nodes[n].starts_requested = false
+            blocks.push((x_of(n), z_of(n)))
+            self.drop_node(n)
         }
         for root in roots {
             let (cx, cz) = (x_of(root), z_of(root))
@@ -595,6 +743,7 @@ impl Scheduler {
         }
         // A withdrawal may have removed the last waiter while this job ran.
         self.drop_node(failed)
+        return blocks
     }
 
     // Drops the node if nothing waits for it and it's waiting or ready; then each node it needed
@@ -614,6 +763,8 @@ impl Scheduler {
         }
         let deps = self.needs(n)
         _ = self.nodes.remove(n)
+        self.urgent_nodes.remove(n)
+        self.forward_nodes.remove(n)
         without(mut self.held_back, n)
         if kind_of(n) == FINISH {
             _ = self.release_refs(x_of(n), z_of(n))
@@ -1023,7 +1174,7 @@ impl Scheduler {
     /// The most urgent job that's ready, which is out until what it made is taken.
     /// A ring search some starts wait for goes out first; the others only once nothing else is
     /// ready, as the chunks near the origin never meet a ring.
-    pub fn next(mut self) -> Job? {
+    pub fn next(mut self, urgent_only: bool = false) -> Job? {
         while let k = self.urgent.pop_first() {
             if let r = self.searches[k].take() {
                 self.out += 1
@@ -1031,21 +1182,21 @@ impl Scheduler {
                 return some(Job.Ring(r))
             }
         }
-        for k in 0..JOBS {
-            while let n = self.queues[k].pop_first() {
-                // One dropped while it was ready isn't there, or is there again, and queued
-                // again, if it was asked for again (D243).
-                if not self.nodes.contains(n) or self.nodes[n].state != READY {
-                    continue
+        for tier in 0..3 {
+            if tier != 0 and urgent_only {
+                return none
+            }
+            for k in 0..JOBS {
+                let ready = if tier == 1 { self.pop_forward_ready(k) } else { self.pop_ready(k, tier == 0) }
+                if let n = ready {
+                    self.out += 1
+                    let job = self.job(n)
+                    self.refs_due_now(n)
+                    return some(job)
                 }
-                self.nodes[n].state = RUNNING
-                self.out += 1
-                let job = self.job(n)
-                self.refs_due_now(n)
-                return some(job)
             }
         }
-        if self.out == 0 and self.rings_out == 0 and self.queues[usize.wrap(PEEK)].is_empty() and self.queues[usize.wrap(READ)].is_empty() {
+        if not urgent_only and self.out == 0 and self.rings_out == 0 and self.queues[usize.wrap(PEEK)].is_empty() and self.queues[usize.wrap(READ)].is_empty() {
             while self.idle_search < self.searches.len() {
                 let k = self.idle_search
                 self.idle_search += 1
@@ -1063,11 +1214,7 @@ impl Scheduler {
     /// (D334), or none if no look is waiting.
     pub fn next_peek(mut self) -> (i32, i32)? {
         let q = usize.wrap(PEEK)
-        while let n = self.queues[q].pop_first() {
-            if not self.nodes.contains(n) or self.nodes[n].state != READY {
-                continue
-            }
-            self.nodes[n].state = RUNNING
+        if let n = self.pop_ready(q, true) ?? self.pop_forward_ready(q) ?? self.pop_ready(q, false) {
             return some((x_of(n), z_of(n)))
         }
         return none
@@ -1078,12 +1225,44 @@ impl Scheduler {
     /// beside it reads through is, as the chunks a look finds full are most of a world.
     pub fn next_read(mut self) -> (i32, i32)? {
         let q = usize.wrap(READ)
+        if let n = self.pop_ready(q, true) ?? self.pop_forward_ready(q) ?? self.pop_ready(q, false) {
+            return some((x_of(n), z_of(n)))
+        }
+        return none
+    }
+
+    fn pop_ready(mut self, q: usize, prioritized: bool) -> i64? {
+        if prioritized {
+            if q >= self.urgent_ready.len() {
+                return none
+            }
+            while let n = self.urgent_ready[q].pop_first() {
+                if self.urgent_nodes.contains(n) and self.nodes.contains(n) and self.nodes[n].state == READY {
+                    self.nodes[n].state = RUNNING
+                    return some(n)
+                }
+            }
+            return none
+        }
         while let n = self.queues[q].pop_first() {
             if not self.nodes.contains(n) or self.nodes[n].state != READY {
                 continue
             }
             self.nodes[n].state = RUNNING
-            return some((x_of(n), z_of(n)))
+            return some(n)
+        }
+        return none
+    }
+
+    fn pop_forward_ready(mut self, q: usize) -> i64? {
+        if q >= self.forward_ready.len() {
+            return none
+        }
+        while let n = self.forward_ready[q].pop_first() {
+            if self.forward_nodes.contains(n) and self.nodes.contains(n) and self.nodes[n].state == READY {
+                self.nodes[n].state = RUNNING
+                return some(n)
+            }
         }
         return none
     }
@@ -1599,6 +1778,12 @@ impl Scheduler {
         let deps = self.needs(n)
         for d in deps {
             if not self.need(d) {
+                if self.urgent_nodes.contains(n) {
+                    self.prioritize_node(d)
+                }
+                if self.forward_nodes.contains(n) {
+                    self.prioritize_forward_node(d)
+                }
                 missing += 1
                 self.nodes[d].dependents.push(n)
             }
@@ -1618,6 +1803,12 @@ impl Scheduler {
         }
         self.nodes[n].state = READY
         self.queues[usize.wrap(kind_of(n))].push_last(n)
+        if self.urgent_nodes.contains(n) {
+            self.urgent_ready[usize.wrap(kind_of(n))].push_last(n)
+        }
+        if self.forward_nodes.contains(n) {
+            self.forward_ready[usize.wrap(kind_of(n))].push_last(n)
+        }
         return false
     }
 
@@ -2436,6 +2627,8 @@ pub struct Generator {
     given_olds: Map<i64, OldChunk> = Map<i64, OldChunk>()
     // Each full chunk's save read whole, as `give_whole` has it, for a read to find (CAL-1185).
     given_wholes: Map<i64, WholeChunk> = Map<i64, WholeChunk>()
+    failed_peeks: Set<i64> = Set<i64>()
+    failed_wholes: Set<i64> = Set<i64>()
     // In a replay, the decorations the recording's generator did, in its order, not yet done
     // here (CAL-903).
     scripted: Deque<(i32, i32)> = Deque<(i32, i32)>()
@@ -2506,6 +2699,26 @@ impl Generator {
     /// generator read it (CAL-1185).
     pub fn give_whole(mut self, x: i32, z: i32, whole: own WholeChunk) {
         self.given_wholes.insert(chunk_key(x, z), whole)
+    }
+
+    pub fn give_failed_read(mut self, x: i32, z: i32, whole: bool) {
+        let key = chunk_key(x, z)
+        if whole {
+            self.failed_wholes.insert(key)
+        } else {
+            self.failed_peeks.insert(key)
+        }
+    }
+
+    fn read_failed(mut self, x: i32, z: i32, whole: bool) -> bool {
+        let key = chunk_key(x, z)
+        let failed = if whole { self.failed_wholes.contains(key) } else { self.failed_peeks.contains(key) }
+        if failed {
+            if whole { self.failed_wholes.remove(key) } else { self.failed_peeks.remove(key) }
+            _ = self.s.unavailable_read(x, z, whole)
+            self.s.unavailable.clear()
+        }
+        return failed
     }
 
     /// The decoration of the chunk at `x`, `z` the recording's generator did next, which this one,
@@ -2639,11 +2852,13 @@ impl Generator {
             }
             if let at = self.s.next_peek() {
                 let (px, pz) = at
+                if self.read_failed(px, pz, false) { continue }
                 self.s.peeked_with(px, pz, self.given.remove(chunk_key(px, pz)) ?? Saved.Nothing, self.given_starts.remove(chunk_key(px, pz)))
                 continue
             }
             if let at = self.s.next_read() {
                 let (rx, rz) = at
+                if self.read_failed(rx, rz, true) { continue }
                 self.s.read_whole(rx, rz, self.given_wholes.remove(chunk_key(rx, rz)))
                 continue
             }
@@ -2695,11 +2910,13 @@ impl Generator {
         loop {
             if let at = self.s.next_peek() {
                 let (px, pz) = at
+                if self.read_failed(px, pz, false) { continue }
                 self.s.peeked_old(px, pz, self.given.remove(chunk_key(px, pz)) ?? Saved.Nothing, self.given_starts.remove(chunk_key(px, pz)), self.given_olds.remove(chunk_key(px, pz)))
                 continue
             }
             if let at = self.s.next_read() {
                 let (rx, rz) = at
+                if self.read_failed(rx, rz, true) { continue }
                 self.s.read_whole(rx, rz, self.given_wholes.remove(chunk_key(rx, rz)))
                 continue
             }
@@ -2736,11 +2953,13 @@ impl Generator {
             while not self.s.is_finished(x, z) {
                 if let at = self.s.next_peek() {
                     let (px, pz) = at
+                    if self.read_failed(px, pz, false) { continue }
                     self.s.peeked_old(px, pz, self.given.remove(chunk_key(px, pz)) ?? Saved.Nothing, self.given_starts.remove(chunk_key(px, pz)), self.given_olds.remove(chunk_key(px, pz)))
                     continue
                 }
                 if let at = self.s.next_read() {
                     let (rx, rz) = at
+                    if self.read_failed(rx, rz, true) { continue }
                     self.s.read_whole(rx, rz, self.given_wholes.remove(chunk_key(rx, rz)))
                     continue
                 }

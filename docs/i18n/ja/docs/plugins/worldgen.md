@@ -36,11 +36,7 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 ## 実行される条件 {#when-it-runs}
 
-次の条件をすべて満たすと、プラグインは `worldgen` 機能を得て、取得が有効になります。
-
-- Calcite が SDK を使ってソースからコンパイルするネイティブプラグインであること。SDK は、ホストがプラグインを呼び出すためのワーカーテーブルをエクスポートします。
-- `trusted-source-plugins` に記載され、`trusted-plugins` には記載されていないこと。`trusted-plugins` のプラグインには、ソースからコンパイルしたものでも付与されません。ビルド済みライブラリと WASM プラグインにも付与されません。
-- サーバーが入力を記録しておらず、記録をリプレイしてもいないこと。
+ネイティブプロバイダーは SDK のワーカーテーブルを使ってソースからビルドし、`trusted-plugins` ではなく `trusted-source-plugins` に登録します。Wasmtime と地形生成が有効なら WASM プロバイダーも実行できます。記録には確定した地形が保存され、リプレイはプロバイダーを呼び出さずにその結果を読み込みます。
 
 この機能がないと `provider_claim` は `unsupported` で失敗し、プラグインは読み込まれません。`@override` は機能の有無にかかわらずプラグインの読み込み中に取得を行うため、省略可能にしたいプロバイダーには独自の登録が必要です。1 つの方法は、プロバイダーを別のプラグインに分けることです。プラグインを 1 つのままにするなら、`Part` を自分で実装し、その `part_target` から `has_feature(FEATURE_WORLDGEN)` が真のときだけ生成されたプロバイダーの `part_target` を呼び出し、`part_call` をそれに転送します。
 
@@ -50,7 +46,7 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 ## 呼び出し {#calls}
 
-これらを持つのは `WorldgenCtx` だけです。ほかのスコープから ABI 経由で呼び出すと `wrong_scope` で失敗します。チャンクステージではないワールド生成の呼び出し（ホストが今後行う `spawn_position` 操作やチャンク保存の操作など）では、`worldgen_stage`、`worldgen_seed` と 2 つのセクション呼び出しが `wrong_phase` で失敗します。
+これらを持つのは `WorldgenCtx` だけです。ほかのスコープから ABI 経由で呼び出すと `wrong_scope` で失敗します。チャンクステージではないワールド生成の呼び出し（ホストが今後行う `spawn_position` 操作やチャンク保存の操作など）では、チャンクステージ用の呼び出しは `wrong_phase` で失敗します。
 
 | 呼び出し | 戻り値 | 失敗するステータス |
 | --- | --- | --- |
@@ -58,12 +54,16 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 | `worldgen_seed()` | ワールドのシード、プラグインの ID、チャンク、ステージから作られる `u64` のシード。チャンクを生成するたびに同じ値になります。 | |
 | `worldgen_section_read(section_y)` | `ChunkSection`：インデックス `(y * 16 + z) * 16 + x` の 4096 個のブロックステート ID、64 個のバイオーム ID、空気以外のブロック数。`section_y` はセクションのインデックスで、ブロックの Y 座標を 16 で割った値です。 | ワールド外のセクションは `bad_argument`。 |
 | `worldgen_section_write(section_y, section)` | なし。ホストが `non_air` を数え直します。 | ワールド外のセクション、または不明なステート ID やバイオーム ID は `bad_argument`。`states` や `biomes` の長さが誤っている場合、または `reserved` が 0 でない場合は `bad_layout`。 |
-| `worldgen_heightmap_write(heightmap, heights)` | なし。 | `unsupported`。 |
-| `worldgen_add_entity(kind, at, nbt)` | なし。 | `unsupported`。 |
-| `worldgen_add_block_entity(pos, nbt)` | なし。 | `unsupported`。 |
+| `worldgen_heightmap_write(heightmap, heights)` | なし。 | 最初の空きブロックの高さを `z * 16 + x` 順に並べた、リトルエンディアンの `i32` 256 個です。範囲は `min_y` 以上 `min_y + height` 以下です。 |
+| `worldgen_add_entity(kind, at, nbt)` | なし。 | 座標はチャンク内に限ります。追加 NBT は空か、乗客を含まない名前なしのコンパウンドです。種類と座標はホストが設定します。 |
+| `worldgen_add_block_entity(pos, nbt)` | なし。 | 既知のブロックエンティティの `id` を持つ名前なしのコンパウンドです。ホストは指定座標を使い、完成した地形のその座標に対応するブロックがある場合だけ保持します。 |
 | `worldgen_density(function, x, y, z)` | ブロック位置での密度。 | `unsupported`。 |
 
-まだホストにないもの：`worldgen_heightmap_write`、`worldgen_add_entity`、`worldgen_add_block_entity`、`worldgen_density`。これらは `unsupported` を返します。
+`worldgen_sections_read()` と `worldgen_sections_write(bytes)` でステージ全体を転送できます。バッファーには正確に `height / 16` 個のリトルエンディアンの `ChunkSection` が最下段から順に並びます。変換には `ChunkSection.decode_all` と `ChunkSection.encode_all` を使います。読み取りには保留中の書き込みが含まれ、一括書き込みが拒否されても保留中のセクションは変わりません。
+
+セクション、高さマップ、エンティティは、呼び出しが成功した場合だけ反映されます。
+
+まだホストにないもの：`worldgen_density`。これは `unsupported` を返します。
 
 `world_name` もワールド生成の呼び出し内で使え、`StageInfo` のワールドについて返します。
 

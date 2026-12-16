@@ -230,7 +230,7 @@ El campo opcional `filter_mask` es un compuesto con un `type` que puede ser `pas
 
 Estas interacciones usan el presupuesto del cliente. Al cancelar una interacción con un bloque o una entidad, se omite la acción habitual. `"player_interact_entity"` incluye un identificador para criaturas y otras entidades que no son jugadores, pero `entity_snapshot` no puede leerlas desde este manejador. Al cancelar `"inventory_click"`, se vuelven a enviar el menú y el objeto del cursor sin aplicar el clic. Su inventario es una instantánea de solo lectura en el orden de las ranuras del menú, válida solo durante el manejador.
 
-Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos que provoca ejecutan algo que el servidor no puede deshacer, como un comando de un plugin o un cambio en otro jugador: para entonces el bloque ya no está y la recompensa se ha ejecutado, así que `Event.cancel` devuelve `denied`. Sus `drops` y `xp` aún se pueden cambiar, salvo un tipo del que ya ha aparecido algo, como el contenido de un cofre o la XP de un horno.
+Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos que provoca ejecutan algo que el servidor no puede deshacer, como un comando de un plugin o un cambio en otro jugador: para entonces el bloque ya no está y la recompensa se ha ejecutado, así que `Event.cancel` devuelve `denied`. Tampoco se puede cancelar uno cuya rotura actualiza un bloque que un plugin reclama con `"block_rules"`, porque el servidor no puede preguntar a ese plugin antes de la rotura. Sus `drops` y `xp` aún se pueden cambiar, salvo un tipo del que ya ha aparecido algo, como el contenido de un cofre o la XP de un horno.
 
 ### Entidades {#entities}
 

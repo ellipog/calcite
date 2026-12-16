@@ -83,7 +83,7 @@ import std.time.{Instant}
 import storage.poi.{PoiChunk, PoiFormat, PoiRecord}
 import storage.problems.{Problems, Step}
 import storage.regions.{ChunkRead, StartsScan, region_of, unpack_root}
-import world.poi.{BEE_HOME_TYPES, LOCATE_RANGE, Occupancy, POI_TYPES, Pois, Scanned, VILLAGE_TYPES, scan}
+import world.poi.{BEE_HOME_TYPES, LOCATE_RANGE, Occupancy, POI_PROVIDER_READ_FAILED, POI_TYPES, Pois, Scanned, VILLAGE_TYPES, scan}
 import world.structure_mobs.{LiveMobs}
 import world.strict_stack.{warning_unmarked}
 import world.be_components.{no_lock}
@@ -156,6 +156,7 @@ import world.bone_meal.{Meal, grow_crop, grow_water_plant}
 import world.level_writer.{LevelWriter, UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UPDATE_LIMIT, UPDATE_MOVE_BY_PISTON, UPDATE_NEIGHBORS, UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, UPDATE_SKIP_ON_PLACE, UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE}
 import world.light.{CompactLayer, CompactLight, SkySources, expand_compact_layer}
 import world.mob.{ChestAt, GoalAnswer, GoalCalls, Mob, MobLight, bed_wake, held_name}
+import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RULE_NEIGHBOR, RuleAction, RuleCall, RuleSkips}
 import world.goals.{Grazed, PluginGoal}
 import world.navigation.{NavLevel, SentBlock, SentLog}
 import world.entity_facts.{MONSTER}
@@ -1775,6 +1776,7 @@ pub struct Level {
     poi_loader_set: bool = false
     poi_format: PoiFormat? = none
     poi_asked: Set<i64> = Set<i64>()
+    poi_unavailable: Set<i64> = Set<i64>()
     // Portal searches and locate can read POIs without a chunk holder. Keep each answer
     // through the next poll, including while the rest of the square is still arriving.
     poi_search: Set<i64> = Set<i64>()
@@ -1793,6 +1795,9 @@ pub struct Level {
     light_pending: LightThread? = none
     light_here: LightService? = none
     light_asks: Deque<LightAsk>? = none
+    urgent_chunk_wait: List<i64> = List<i64>()
+    forward_chunks: List<i64> = List<i64>()
+    urgent_gen_wait: List<i64> = List<i64>()
     light_eager: bool = false
     light_sent: u64 = 0
     light_covered: u64 = 0
@@ -2276,6 +2281,9 @@ pub struct Level {
     pub dry_asks: bool = false
     pub refusing_drops: bool = false
     pub drops_refused: bool = false
+    // A dry run's view: whether it reached an op of a block plugins claim for `block_rules`, which
+    // the live level would ask them about and a dry run can't, so the run stops (CAL-2203).
+    pub dry_ruled: bool = false
     mined_searches: List<MinedSearch> = List<MinedSearch>()
     mined_used: usize = 0
     mined_ask: ExploreAsk? = none
@@ -2382,6 +2390,10 @@ pub struct Level {
     // a sequence of their own, as vanilla's `threadSafeRandom` is seeded as the server starts
     // (CAL-125).
     block_events: List<BlockEvent> = List<BlockEvent>()
+    // The next block event to run in `block_events`, those before it done; and the keys of the
+    // waiting events whose place hasn't moved, as `event_waiting` finds them (D593).
+    block_events_head: usize = 0
+    block_events_seen: Set<(i32, i32, i32, u32, i32, i32)> = Set<(i32, i32, i32, u32, i32, i32)>()
     // The bells rung by the block events run, whose block entities find who hears them, which the
     // level's entities do (CAL-160).
     rung: List<(i32, i32, i32)> = List<(i32, i32, i32)>()
@@ -2562,6 +2574,19 @@ pub struct Level {
     /// may hurt an entity a claim covers on the server's thread and takes away after; none
     /// otherwise, and always on a worker's view of it, whose mobs no such claim covers (CAL-2186).
     pub plugin_combat: dyn CombatCalls? = none
+    /// The blocks plugins claim for `block_rules` ops, as the network last set them; a worker's
+    /// view and a dry run's have the live level's (CAL-2201).
+    pub block_rules: BlockRules = BlockRules {}
+    /// What calls the claimed ops, which the network sets on a live level with claims while a
+    /// phase of the tick runs; none otherwise, and always on a worker's or a dry run's view of it
+    /// (CAL-2203).
+    pub rule_calls: dyn BlockRuleCalls? = none
+    /// The claimed ops reached where no plugin could be asked, each answering vanilla.
+    pub rule_skips: RuleSkips = RuleSkips {}
+    /// Whether a claimed op reached with no caller, or through a caller pointing at a driver a
+    /// mob's turn has, panics, rather than answering vanilla and counting it. Tests set it; it's
+    /// no setting of the server's.
+    pub strict_rules: bool = false
 }
 
 /// How many ticks a level may go without a ticket that keeps it ticking before its fight,
@@ -2663,6 +2688,9 @@ impl Level {
         v.columns.flat = self.columns.flat.copy()
         v.table = self.table.copy()
         v.env = self.env.copy()
+        // The claims, never their caller: an op of a claimed block stops the run, `dry_ruled`
+        // (CAL-2203). The facts above have the claimed blocks hooked.
+        v.block_rules = self.block_rules.copy()
         v.void_air_state = self.void_air_state
         v.place = self.place.copy()
         v.game_time = self.game_time
@@ -2852,6 +2880,9 @@ impl Level {
     pub fn done_mined(mut self) {
         for (key, answer) in self.mined_starts {
             if not answer.0 { continue }
+            if let Tag.Str(word) = answer.1 {
+                if word == "StorageProviderException" { continue }
+            }
             if self.fetched_starts.len() >= 256usize { self.fetched_starts.clear() }
             self.fetched_starts.insert(key, answer.1.copy())
         }
@@ -3226,6 +3257,17 @@ impl Level {
         v.value.ahead_pass = self.ahead_pass
         v.value.shapes_revision = self.shapes_revision
         v.value.block_entity_made = self.block_entity_made.copy()
+        // The claims, never their caller, so a claimed op a view reaches is counted, and the
+        // facts with the claimed blocks hooked, which change with the claims and not the
+        // terrain (CAL-2203).
+        if self.block_rules.on or v.value.block_rules.on {
+            v.value.block_rules = self.block_rules.copy()
+            v.value.env = self.env.copy()
+            // A view is made with no caller and nothing gives it one: a worker never calls a
+            // plugin through the network's driver.
+            if let _ = v.value.rule_calls { panic("a worker's view of a level has a block_rules caller") }
+        }
+        v.value.strict_rules = self.strict_rules
         // A command between waves can move the border without editing terrain.
         v.value.place.border_min_x = self.place.border_min_x
         v.value.place.border_min_z = self.place.border_min_z
@@ -3258,6 +3300,17 @@ impl Level {
     pub fn accept_mob_reads(self, view: Level) {
         self.asked_chunks.collect(view.asked_chunks)
         view.asked_chunks.taken()
+    }
+
+    /// Takes the claimed ops a worker's view `view` reached with no plugin to ask into the
+    /// level's own counts, which stay 0 (CAL-2203).
+    pub fn accept_rule_skips(mut self, view: mut Level) {
+        if not view.rule_skips.is_empty() {
+            self.rule_skips.no_caller += view.rule_skips.no_caller
+            self.rule_skips.mid_call += view.rule_skips.mid_call
+            self.rule_skips.lent += view.rule_skips.lent
+            view.rule_skips = RuleSkips {}
+        }
     }
 
     /// Gives the level `random` as its own, as the server seeds it.
@@ -4475,8 +4528,20 @@ impl Level {
         if not self.proto_asked.contains(k) {
             return false
         }
+        if proto.unavailable {
+            self.proto_asked.remove(k)
+            self.lines.extend(io)
+            self.lines.extend(made)
+            return true
+        }
         if self.poi_asked.contains(k) {
             self.proto_held.insert(k, (io.copy(), proto, made.copy()))
+            return true
+        }
+        if self.poi_unavailable.contains(k) {
+            self.proto_asked.remove(k)
+            self.lines.extend(io)
+            self.lines.extend(made)
             return true
         }
         self.proto_asked.remove(k)
@@ -4513,6 +4578,7 @@ impl Level {
     /// made on this thread as a worker and the generator make it, with what that logs added to
     /// `lines`, for a replay (CAL-526).
     pub fn make_proto(mut self, pos: ChunkPos, read: ChunkRead, lines: mut List<Entry>) -> Proto {
+        if read.provider_error() != none { return Proto { unavailable: true } }
         var p = Proto()
         var checked: Tag? = none
         if let context = self.context {
@@ -4664,7 +4730,7 @@ impl Level {
                 }
                 self.no_starts_stored.insert(k)
             },
-            KnownStarts.Load => {},
+            KnownStarts.Load | KnownStarts.Unavailable => {},
         }
     }
 
@@ -4889,6 +4955,7 @@ impl Level {
         let saved = self.saved_poi_chunks(wanted.copy())
         var back = self.lend_pois()
         for pos in wanted {
+            if back.read_unavailable(pos) and not saved.contains(pos.pack()) { continue }
             let chunk = if saved.contains(pos.pack()) { saved[pos.pack()].copy() } else { none }
             back.load(pos, chunk)
         }
@@ -4900,11 +4967,17 @@ impl Level {
     fn saved_poi_chunks(mut self, chunks: List<ChunkPos>) -> Map<i64, PoiChunk?> {
         var out = Map<i64, PoiChunk?>()
         let format = self.poi_format.copy() else return out
-        for (at, t) in self.saved_pois(some(chunks.copy())) {
+        let got = self.saved_pois(some(chunks.copy()))
+        var pois = self.lend_pois()
+        for (at, t) in got {
+            if let Tag.Str(reason) = t {
+                if reason == POI_PROVIDER_READ_FAILED { pois.read_failed(at) }
+            }
             let Tag.Compound(m) = t else continue
             var ignored = List<Entry>()
             out.insert(at.pack(), some(PoiChunk.read(format, self.min_section, self.sections, m.copy(), mut ignored)))
         }
+        self.give_back_pois(pois)
         return out
     }
 
@@ -4937,6 +5010,10 @@ impl Level {
         for (at, was, is) in changes {
             let c = at.chunk()
             var held = self.lend_pois()
+            if held.read_unavailable(c) and not saved.contains(c.pack()) {
+                self.give_back_pois(held)
+                continue
+            }
             if not held.knows(c) {
                 let chunk = if saved.contains(c.pack()) { saved[c.pack()].copy() } else { none }
                 held.load(c, chunk)
@@ -6875,6 +6952,18 @@ impl Level {
         self.void_air_state = env.facts.ids.void_air_state
         self.env = some(Shared(env))
         self.meal_ticks = none
+    }
+
+    /// The block facts it was given made `facts`, the same blocks and tags with the neighbour
+    /// updates of the blocks plugins' `block_rules` claims name hooked, so the fast neighbour
+    /// updates never skip them (CAL-2203). Only whether a block's neighbour updates may be
+    /// skipped differs, so nothing made of the old facts is let go. Nothing where it hasn't been
+    /// given them.
+    pub fn rehooked(mut self, facts: Facts) {
+        let held = self.env.take() else return
+        var env = held.value.copy()
+        env.facts = facts.copy()
+        self.env = some(Shared(env))
     }
 
     /// What `set_env` gave it, shared, or none before (D376).
@@ -9473,13 +9562,21 @@ impl Level {
         let some_env = self.env.copy()
         let shared = some_env else {
             self.block_events.clear()
+            self.block_events_head = 0
+            self.block_events_seen.clear()
             return false
         }
         let Env { facts: f, .. } = shared.value
-        if self.block_events.is_empty() {
+        if self.block_events_head >= self.block_events.len() {
+            self.block_events.clear()
+            self.block_events_head = 0
             return false
         }
-        let e = self.block_events.remove(0)
+        let e = self.block_events[self.block_events_head]
+        self.block_events_head += 1
+        if not e.moved {
+            self.block_events_seen.remove((e.x, e.y, e.z, e.block, e.b0, e.b1))
+        }
         if not self.dm.in_block_ticking_range(ChunkPos { x: e.x >> 4, z: e.z >> 4 }.pack()) {
             self.block_events_later.push(e)
             return true
@@ -10455,18 +10552,31 @@ impl Level {
         if self.event_waiting(e) {
             return
         }
+        if not e.moved {
+            self.block_events_seen.insert((e.x, e.y, e.z, e.block, e.b0, e.b1))
+        }
+        self.compact_block_events()
         self.block_events.push(e)
+    }
+
+    // Drops done events once they are half the list, keeping memory bounded when events are
+    // added and stepped over many ticks.
+    fn compact_block_events(mut self) {
+        if self.block_events_head == 0 or self.block_events_head * 2 < self.block_events.len() {
+            return
+        }
+        var kept = List<BlockEvent>()
+        for i in self.block_events_head..self.block_events.len() {
+            kept.push(self.block_events[i])
+        }
+        self.block_events = kept
+        self.block_events_head = 0
     }
 
     // Whether the same event as `e` is waiting, of those whose place hasn't moved since they were
     // kept (D593).
     fn event_waiting(self, e: BlockEvent) -> bool {
-        for w in self.block_events {
-            if not w.moved and w.x == e.x and w.y == e.y and w.z == e.z and w.block == e.block and w.b0 == e.b0 and w.b1 == e.b1 {
-                return true
-            }
-        }
-        return false
+        return self.block_events_seen.contains((e.x, e.y, e.z, e.block, e.b0, e.b1))
     }
 
     // `BoundTickingBlockEntity.tick`'s `isTicking` and `shouldTickBlocksAt`: whether a block
@@ -11094,10 +11204,22 @@ impl Level {
     }
 
     // `NeighborUpdater.executeUpdate`: the block `state` at x, y, z told `source` beside it
-    // changed, with the orientation `o` (CAL-704).
+    // changed, with the orientation `o` (CAL-704). A block plugins claim for `neighbor_changed`
+    // runs its chain here, in its `neighborChanged`'s place, and vanilla's code only where the
+    // chain hands it on (CAL-2203).
     fn neighbour_update(mut self, state: u32, x: i32, y: i32, z: i32, source: u32, moved: bool, o: Orientation?) {
         let some_env = self.env.copy()
         let shared = some_env else return
+        if self.block_rules.on and self.block_rules.claims(shared.value.facts.block(state), RULE_NEIGHBOR) {
+            match self.rule_neighbor(NeighborAsk { state: state, block: shared.value.facts.block(state), x: x, y: y, z: z, source: source, moved: moved, o: o }) {
+                RuleAction.Vanilla => {},
+                RuleAction.Keep => return,
+                RuleAction.Set(s) => {
+                    _ = self.set_block_limited(x, y, z, s, 3, UPDATE_LIMIT)
+                    return
+                },
+            }
+        }
         let orientation = if let told = o { u32.wrap(told.index()) } else { NO_ORIENTATION }
         match on_neighbour_changed(shared.value, mut self, state, x, y, z, source, moved, o) {
             ok => {},
@@ -11116,6 +11238,42 @@ impl Level {
             return
         }
         self.queue.push(QueueEntry.Callback(BlockAsk { bit: bit, x: x, y: y, z: z, state: state, other: other, moved: moved, orientation: orientation }))
+    }
+
+    // What the chain for `ask`'s claimed block answers to `neighbor_changed`: vanilla where no
+    // plugin can be asked, each counted: with no caller, as on a worker's view or outside a phase;
+    // while the host is in another plugin's call; or through a caller still pointing where the
+    // network's driver was before a mob's turn took it or gave it back. The first and last panic
+    // with `strict_rules`. A dry run's view asks none and counts nothing: the live level would ask,
+    // so the run stops, `dry_ruled`, and what it was for goes ahead live (CAL-1685).
+    fn rule_neighbor(mut self, ask: NeighborAsk) -> RuleAction {
+        if self.mining_view {
+            self.dry_ruled = true
+            return RuleAction.Vanilla
+        }
+        // The call's block reads go through this view of the level, not a pointer saved before it.
+        let here = unsafe { u64(addr_of(mut self).addr()) }
+        let time = self.game_time
+        var made: RuleCall? = none
+        if let calls = mut self.rule_calls { made = some(calls.neighbor_changed(ask, here, time)) }
+        let call = made else {
+            if self.strict_rules {
+                panic("a claimed block's neighbor_changed was reached at {ask.x}, {ask.y}, {ask.z} with no plugin caller")
+            }
+            self.rule_skips.no_caller += 1
+            return RuleAction.Vanilla
+        }
+        match call {
+            RuleCall.Answered(answer) => return answer,
+            RuleCall.MidCall => self.rule_skips.mid_call += 1,
+            RuleCall.Lent => {
+                if self.strict_rules {
+                    panic("a claimed block's neighbor_changed at {ask.x}, {ask.y}, {ask.z} was called through a caller pointing where the network's driver was before a mob's turn took it or gave it back")
+                }
+                self.rule_skips.lent += 1
+            },
+        }
+        return RuleAction.Vanilla
     }
 
     // `ServerLevel.updateNeighborsAt(pos, block)`: the six around the block at x, y, z told
@@ -13337,6 +13495,20 @@ impl Level {
         for e in io {
             self.lines.push(e.copy())
         }
+        if got.provider_error() != none {
+            self.poi_unavailable.insert(k)
+            var pois = self.lend_pois()
+            pois.read_failed(pos)
+            self.give_back_pois(pois)
+            if let held = self.poi_held.remove(k) {
+                for h in held { _ = self.provider_unavailable(h.pos, h.io, h.made) }
+            }
+            if let (read_io, proto, made) = self.proto_held.remove(k) {
+                _ = self.proto_read(pos, read_io, proto, made)
+            }
+            return true
+        }
+        self.poi_unavailable.remove(k)
         var chunk: PoiChunk? = none
         var failed: String? = none
         var lines = List<Entry>()
@@ -13404,6 +13576,10 @@ impl Level {
         let Env { facts: f, .. } = shared.value
         let pos = unpacked(k)
         var pois = self.lend_pois()
+        if pois.read_unavailable(pos) {
+            self.give_back_pois(pois)
+            return
+        }
         if not pois.knows(pos) {
             pois.load(pos, none)
         }
@@ -15588,6 +15764,9 @@ impl Level {
             self.poi_held.insert(k, held)
             return true
         }
+        if self.poi_unavailable.contains(k) {
+            return self.provider_unavailable(pos, io, made)
+        }
         if n == 1 {
             _ = self.asked.remove(k)
         } else {
@@ -15939,6 +16118,15 @@ impl Level {
     /// nothing too. The starts it saved are read now, what that logs logged now, as the
     /// recording's server logged it as it was handed the look, `look_logged` (CAL-1262).
     pub fn looked(mut self, pos: ChunkPos, read: ChunkRead) {
+        if let e = read.provider_error() {
+            var lines = List<Entry>()
+            self.make_generator(mut lines)
+            self.lines.extend(lines)
+            if let g = mut self.generator {
+                g.give_failed_read(pos.x, pos.z, e.provider_whole())
+            }
+            return
+        }
         var saved = Saved.Full
         var starts: Tag? = none
         var old: OldChunk? = none
@@ -15995,6 +16183,12 @@ impl Level {
 
     pub fn unavailable(mut self, pos: ChunkPos, io: List<Entry>, made: List<Entry>) -> bool {
         return self.unmade(pos, io, made, true)
+    }
+
+    pub fn provider_unavailable(mut self, pos: ChunkPos, io: List<Entry>, made: List<Entry>) -> bool {
+        let accepted = self.unmade(pos, io, made, true)
+        if accepted { self.reading.failed.remove(pos.pack()) }
+        return accepted
     }
 
     fn unmade(mut self, pos: ChunkPos, io: List<Entry>, made: List<Entry>, failed: bool) -> bool {
@@ -16861,12 +17055,20 @@ impl Level {
         let (x0, y0, z0) = min
         let (x1, y1, z1) = max
         var kept = List<BlockEvent>()
-        for e in self.block_events {
+        for i in self.block_events_head..self.block_events.len() {
+            let e = self.block_events[i]
             if not (e.x >= x0 and e.x <= x1 and e.y >= y0 and e.y <= y1 and e.z >= z0 and e.z <= z1) {
                 kept.push(e)
             }
         }
         self.block_events = kept
+        self.block_events_head = 0
+        self.block_events_seen.clear()
+        for e in self.block_events {
+            if not e.moved {
+                self.block_events_seen.insert((e.x, e.y, e.z, e.block, e.b0, e.b1))
+            }
+        }
     }
 
     /// Sets the block entity at x, y, z's `key` to `value` and sends the block again, as a block
@@ -18376,6 +18578,33 @@ impl Level {
         self.light_parked = parked
     }
 
+    pub fn prioritize_forward_chunks(mut self, keys: own List<i64>) {
+        self.dm.prioritize_forward_chunks(keys)
+        if let j = mut self.jobs {
+            j.prioritize_forward_chunks(keys.copy())
+        }
+        if self.light_to != none {
+            self.send_light(LightAsk.ForwardChunks(keys.copy()))
+            self.wake_light()
+        }
+        self.forward_chunks = keys
+    }
+
+    pub fn prioritize_chunk_wait(mut self, keys: own List<i64>, generation: own List<i64>) -> (List<i64>, List<i64>) {
+        if let j = mut self.jobs {
+            j.prioritize_chunk_wait(generation.copy())
+        }
+        if self.light_to != none {
+            self.send_light(LightAsk.ChunkWait(keys.copy()))
+            self.wake_light()
+        }
+        let previous = self.urgent_chunk_wait.copy()
+        let old_generation = self.urgent_gen_wait.copy()
+        self.urgent_chunk_wait = keys
+        self.urgent_gen_wait = generation
+        return (previous, old_generation)
+    }
+
     /// The main thread wakes: what light's been told goes to its thread, if it has one, as
     /// `tryScheduleUpdate` schedules light's work (CAL-183).
     pub fn wake_light(mut self) {
@@ -18803,6 +19032,14 @@ impl Level {
     fn light_lost(mut self, covered: u64) {
         if self.light_closing {
             return
+        }
+        if not self.urgent_chunk_wait.is_empty() {
+            let priority = self.urgent_chunk_wait.copy()
+            self.send_light(LightAsk.ChunkWait(priority))
+        }
+        if not self.forward_chunks.is_empty() {
+            let priority = self.forward_chunks.copy()
+            self.send_light(LightAsk.ForwardChunks(priority))
         }
         var told = List<i64>()
         for (k, at) in self.came_at {
@@ -19784,6 +20021,12 @@ impl Level {
     fn drain_fetched_starts(mut self) {
         while let (pos, starts) = self.fetched_starts_rx.next() {
             let key = pos.pack()
+            if let Tag.Str(word) = starts {
+                if word == "StorageProviderException" {
+                    self.fetched_starts_read.push((pos, starts.copy()))
+                    continue
+                }
+            }
             if not self.fetched_starts.contains(key) {
                 self.fetched_starts_read.push((pos, starts.copy()))
                 if self.fetched_starts.len() >= 256usize {
@@ -20196,6 +20439,9 @@ impl Level {
             return (false, none)
         }
         let starts = self.load_starts_now(key)
+        if let Tag.Str(word) = starts {
+            if word == "StorageProviderException" { return (false, none) }
+        }
         if let Tag.Compound(m) = starts ?? Tag.End {
             if let s = m.find(id) {
                 return (true, some(held_start(id, s.copy())))
@@ -20238,7 +20484,10 @@ impl Level {
                 if entry.0 == pos { return (true, entry.1.copy()) }
             }
         } else if let jobs = self.jobs {
-            if let proto = jobs.read_starts_running(pos) { return (true, proto.starts) }
+            if let proto = jobs.read_starts_running(pos) {
+                if proto.unavailable { return (true, some(Tag.Str(String("StorageProviderException")))) }
+                return (true, proto.starts)
+            }
         }
         return (false, none)
     }
@@ -20287,6 +20536,11 @@ impl Level {
             var jobs = held
             let proto = jobs.read_starts_now(pos)
             self.jobs = some(jobs)
+            if proto.unavailable {
+                let failure = Tag.Str(String("StorageProviderException"))
+                self.fetched_starts_read.push((pos, some(failure.copy())))
+                return some(failure)
+            }
             self.fetched_starts_read.push((pos, proto.starts.copy()))
             if self.fetched_starts.len() >= 256usize {
                 self.fetched_starts.clear()
@@ -20311,6 +20565,9 @@ impl Level {
             }
             for entry in kept {
                 self.fetched_starts_answers.push_last(entry.copy())
+            }
+            if let Tag.Str(word) = found {
+                if word == "StorageProviderException" { return some(Tag.Str(word.copy())) }
             }
             self.fetched_starts.insert(key, found.copy())
             return found
@@ -22932,6 +23189,10 @@ impl BlockLevel for Level {
             return
         }
         let moved = ex != x or ey != y or ez != z
+        if not moved {
+            self.block_events_seen.insert((ex, ey, ez, block, b0, b1))
+        }
+        self.compact_block_events()
         self.block_events.push(BlockEvent { x: ex, y: ey, z: ez, block: block, b0: b0, b1: b1, moved: moved })
     }
 

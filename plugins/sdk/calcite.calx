@@ -20,7 +20,7 @@ pub const ABI_VERSION: u32 = 0x10000
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 162
+pub const FN_COUNT: u32 = 166
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 52
 /// How many providers the ABI defines.
@@ -115,9 +115,8 @@ pub const FEATURE_CUSTOM_REGISTRIES: u32 = 3
 /// authentication, permissions and per-player views.
 pub const FEATURE_PROVIDERS: u32 = 4
 /// The `virtual` feature's bit, for `has_feature`. Packet-only objects shown to chosen players:
-/// fake blocks and entities, holograms, boss bars, scoreboards, tab lists, dialogs, cameras, world
-/// borders and virtual containers. Fake blocks are built; `virtual_create` returns `unsupported`
-/// for the other kinds, and `inventory_open_virtual` returns it too.
+/// fake blocks and entities, holograms, boss bars, sidebar scoreboards, teams and tab list entries.
+/// Other kinds and `inventory_open_virtual` return `unsupported`.
 pub const FEATURE_VIRTUAL: u32 = 5
 /// The `async_io` feature's bit, for `has_feature`. Off-tick HTTP, files in the plugin's folder, a
 /// per-plugin SQLite database and sockets, whose results enter the tick as recorded inputs (D21).
@@ -399,9 +398,10 @@ pub const VIRTUAL_KIND_FAKE_ENTITY: u32 = 1
 pub const VIRTUAL_KIND_HOLOGRAM: u32 = 2
 /// `VirtualKind.boss_bar`: A boss bar.
 pub const VIRTUAL_KIND_BOSS_BAR: u32 = 3
-/// `VirtualKind.scoreboard`: A sidebar, below-name or list objective.
+/// `VirtualKind.scoreboard`: A sidebar objective or a team, shown without changing the world's
+/// scoreboard.
 pub const VIRTUAL_KIND_SCOREBOARD: u32 = 4
-/// `VirtualKind.tab_list`: The tab list's header, footer and entries.
+/// `VirtualKind.tab_list`: One synthetic entry in the player's tab list.
 pub const VIRTUAL_KIND_TAB_LIST: u32 = 5
 /// `VirtualKind.dialog`: A dialog screen.
 pub const VIRTUAL_KIND_DIALOG: u32 = 6
@@ -689,6 +689,12 @@ pub const KNOCKBACK_KIND_SHIELD: u32 = 3
 pub const KNOCKBACK_KIND_PROJECTILE: u32 = 4
 /// `KnockbackKind.explosion`: An explosion's push.
 pub const KNOCKBACK_KIND_EXPLOSION: u32 = 5
+/// `BlockRuleAction.vanilla`: Its own code runs, as with no claim.
+pub const BLOCK_RULE_ACTION_VANILLA: u32 = 0
+/// `BlockRuleAction.keep`: Nothing runs, and the block stays as it is.
+pub const BLOCK_RULE_ACTION_KEEP: u32 = 1
+/// `BlockRuleAction.set`: The block becomes the answer's state, and nothing else runs.
+pub const BLOCK_RULE_ACTION_SET: u32 = 2
 
 /// The `status_ping` event. A client pinged the server list. Changing the fields changes the reply.
 pub const EVENT_STATUS_PING: u32 = 0
@@ -958,10 +964,22 @@ pub const PROVIDER_COMBAT_OP_KNOCKBACK: u32 = 3
 pub const PROVIDER_PHYSICS: u32 = 6
 /// The `physics` provider's `move` op. Moves an entity for a tick.
 pub const PROVIDER_PHYSICS_OP_MOVE: u32 = 0
-/// The `block_rules` provider. Block behavior: neighbor updates, random ticks, redstone, fluid flow
-/// and explosion resistance, for custom and vanilla blocks.
+/// The `block_rules` provider. Block behavior, for vanilla and custom blocks. A claim's target is
+/// one block's ID, never `*`; a custom block can be claimed before its plugin registers it, and a
+/// target that is no block once every plugin's registries are in claims nothing. Each op runs the
+/// block's chain where vanilla's own code for it would run: its wraps, the highest priority first,
+/// then the first loaded; then the replacement, which `[block_rules]` in `plugins/overrides.toml`
+/// picks among plugins; then vanilla. The claims a tick runs are those of the plugins enabled as it
+/// starts, or for a task between ticks, as the task starts. This server runs `neighbor_changed`;
+/// claims of the other ops are kept and not called. Vanilla's answer runs nothing in the call, and
+/// the block's own code runs once the chain returns, so a chain that hands every op on changes
+/// nothing. A call that faults, runs out of time, returns an error or answers out of range gets
+/// vanilla's answer.
 pub const PROVIDER_BLOCK_RULES: u32 = 7
-/// The `block_rules` provider's `neighbor_changed` op. A block's neighbor changed.
+/// The `block_rules` provider's `neighbor_changed` op. A block's neighbor changed: vanilla's
+/// `neighborChanged`, for every neighbor update. `set` sets the block as `setBlock` does with flags
+/// 3. A custom block's template and then its `neighbor` callback run only for `vanilla`; after
+/// `keep` or `set`, neither runs.
 pub const PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED: u32 = 0
 /// The `block_rules` provider's `random_tick` op. A block got a random tick.
 pub const PROVIDER_BLOCK_RULES_OP_RANDOM_TICK: u32 = 1
@@ -3146,6 +3164,69 @@ impl KnockbackIn {
     }
 }
 
+/// The size of a `BlockRuleAnswer` record, in bytes.
+pub const BLOCK_RULE_ANSWER_SIZE: usize = 8
+
+/// What `block_rules`' `neighbor_changed` op answers.
+pub struct BlockRuleAnswer {
+    /// The `BlockRuleAction`.
+    pub action: u32 = 0
+    /// For `set`, the runtime block-state ID the block becomes. Ignored otherwise.
+    pub state: u32 = 0
+}
+
+impl BlockRuleAnswer {
+    /// The record as its little-endian bytes.
+    pub fn encode(self) -> List<u8> {
+        var out: List<u8> = []
+        self.put(mut out)
+        return out
+    }
+
+    /// Adds the record's bytes to the end of `out`.
+    pub fn put(self, out: mut List<u8>) {
+        bytes.put_u32_le(mut out, self.action)
+        bytes.put_u32_le(mut out, self.state)
+    }
+
+    /// The record at byte `at` of `b`, which must hold all 8 of its bytes.
+    pub fn read(b: List<u8>, at: usize) -> BlockRuleAnswer {
+        return BlockRuleAnswer { action: bytes.u32_le(b, at + 0), state: bytes.u32_le(b, at + 4) }
+    }
+
+    /// The record `b` holds, or none if `b` isn't exactly one record long.
+    pub fn decode(b: List<u8>) -> BlockRuleAnswer? {
+        if b.len() != BLOCK_RULE_ANSWER_SIZE {
+            return none
+        }
+        return some(BlockRuleAnswer.read(b, 0))
+    }
+
+    /// Every record `b` holds, or none if its length isn't a whole number of records.
+    pub fn decode_all(b: List<u8>) -> List<BlockRuleAnswer>? {
+        if b.len() % BLOCK_RULE_ANSWER_SIZE != 0 {
+            return none
+        }
+        var out: List<BlockRuleAnswer> = []
+        var at: usize = 0
+        while at < b.len() {
+            out.push(BlockRuleAnswer.read(b, at))
+            at += BLOCK_RULE_ANSWER_SIZE
+        }
+        return some(out)
+    }
+
+    /// The records as their bytes, one after another.
+    pub fn encode_all(records: List<BlockRuleAnswer>) -> List<u8> {
+        var out: List<u8> = []
+        out.reserve(records.len() * BLOCK_RULE_ANSWER_SIZE)
+        for r in records {
+            r.put(mut out)
+        }
+        return out
+    }
+}
+
 /// A context in the `region` scope. A region's tick: events, player commands, tasks on players,
 /// entities and chunks, and messages to a position. Views of anything in the region are valid until
 /// the handler returns (D16, D50).
@@ -4537,6 +4618,36 @@ fn do_provider_claim_ops(token: u64, provider: Provider, ops: u32) ! AbiError {
     }
 }
 
+fn do_worldgen_sections_read(token: u64) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.worldgen_sections_read(token, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_worldgen_sections_write(token: u64, sections: List<u8>) ! AbiError {
+    let status = abi.worldgen_sections_write(token, sections)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_player_heal(token: u64, player: Player, amount: f32) ! AbiError {
+    let status = abi.player_heal(token, player.raw, amount)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_container_set_loot_table(token: u64, world: World, pos: BlockPos, table: String, seed: i64) ! AbiError {
+    let status = abi.container_set_loot_table(token, world.raw, pos.encode(), table, seed)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
 impl RegionCtx {
     /// The host's ABI version. A plugin built against a later minor version checks features before
     /// using functions added since.
@@ -4878,8 +4989,8 @@ impl RegionCtx {
     /// `out_of_region` for another world or a position outside the calling region, `bad_argument`
     /// for a position above or below the world, a state that isn't one or an unknown flag,
     /// `not_found` where its chunk isn't fully loaded, `budget_exceeded` past 32,768 blocks in one
-    /// call, its services' included, and `wrong_phase` in a `mob_ai` or `combat` call or a
-    /// permission provider's call.
+    /// call, its services' included, and `wrong_phase` in a `mob_ai`, `combat` or `block_rules`
+    /// call or a permission provider's call.
     pub fn block_set(self, world: World, pos: BlockPos, state: u32, flags: u32) ! AbiError {
         try do_block_set(self.token, world, pos, state, flags)
     }
@@ -5295,6 +5406,20 @@ impl RegionCtx {
     /// that has gone.
     pub fn packet_intercept_for(self, subscription: Subscription, connection: u64, on: bool) ! AbiError {
         try do_packet_intercept_for(self.token, subscription, connection, on)
+    }
+
+    /// Heals a living player in this region after a successful call, clamped to their current
+    /// maximum health. The normal player tick sends any changed health to the client.
+    pub fn player_heal(self, player: Player, amount: f32) ! AbiError {
+        try do_player_heal(self.token, player, amount)
+    }
+
+    /// Sets the unrolled loot table and seed of a loaded block container in this region. Applies as
+    /// a block entity data change in block write order after a successful call, replacing its
+    /// stored items. Loot is rolled normally on first access. The same call may place the container
+    /// first with block_set.
+    pub fn container_set_loot_table(self, world: World, pos: BlockPos, table: String, seed: i64) ! AbiError {
+        try do_container_set_loot_table(self.token, world, pos, table, seed)
     }
 }
 
@@ -5895,10 +6020,10 @@ impl GlobalCtx {
         try do_packet_intercept_for(self.token, subscription, connection, on)
     }
 
-    /// Limits one of this plugin's `combat` claims to some of the provider's ops. Its plugin isn't
-    /// called for the others, which run the rest of the chain as if it weren't there. Without it a
-    /// claim covers every op. Another provider's claim returns `unsupported`, and one that isn't
-    /// this plugin's returns `stale_handle`.
+    /// Limits one of this plugin's `combat` or `block_rules` claims to some of the provider's ops.
+    /// Its plugin isn't called for the others, which run the rest of the chain as if it weren't
+    /// there. Without it a claim covers every op. Another provider's claim returns `unsupported`,
+    /// and one that isn't this plugin's returns `stale_handle`.
     pub fn provider_claim_ops(self, provider: Provider, ops: u32) ! AbiError {
         try do_provider_claim_ops(self.token, provider, ops)
     }
@@ -6098,6 +6223,17 @@ impl WorldgenCtx {
     /// when the invocation ends.
     pub fn take_result(self) -> List<u8> ! AbiError {
         return try do_take_result(self.token)
+    }
+
+    /// Reads every section of the chunk stage in one call, including the stage's pending writes.
+    pub fn worldgen_sections_read(self) -> List<u8> ! AbiError {
+        return try do_worldgen_sections_read(self.token)
+    }
+
+    /// Stages a replacement for every section in one call. An invalid record leaves all pending
+    /// writes unchanged.
+    pub fn worldgen_sections_write(self, sections: List<u8>) ! AbiError {
+        try do_worldgen_sections_write(self.token, sections)
     }
 }
 

@@ -58,7 +58,7 @@ import nbt.tag.{Tag}
 import pack.data.{Data}
 import pack.repository.{Repository, Setup, discover, discover_for_boot, ensure_datapacks, fingerprint, is_owned_pack, pack_list, selected_found, try_vanilla_fingerprint, world_datapacks_empty}
 import pack.resources.{Resources}
-import plugin.datapacks.{find_packs}
+import plugin.datapacks.{find_packs, prewarm_packs}
 import pack.vanilla.{data_path, vanilla_data, vanilla_data_disk}
 import protocol.ids.{game_version}
 import registry.components.{ItemCodecs}
@@ -73,7 +73,7 @@ import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
 import plugin.bundle.{may_have_plugins}
 import plugin.capabilities.{Budgets, parse_trusted}
 import plugin.clocks.{CPU_MARK}
-import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.loader.{Notice, PluginHost, Settings, WarmPlugins}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{beside_server}
 import plugin.escape.{escaped}
@@ -120,6 +120,7 @@ import std.c.{CLibrary}
 import std.env.{args, os, variable}
 import std.fs.{absolute, append, is_file, make_dir_all, read, read_text, write}
 import std.io.{is_terminal}
+import std.pool.{set_workers}
 import std.path.{parent_dir}
 import std.net.{Certificate, Event, Net, NetError, Udp, Waker, close_socket}
 import std.term.{cooked, raw}
@@ -1974,11 +1975,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // One that records its inputs takes the handoff first, as without, so its recording has the
     // world as the old server left it.
     let warm_asked = handoff_flag != none and arguments.contains("--prewarm")
-    // Plugin packs depend on on_load. Use the recording path's handoff-first
-    // protocol rather than run that code while the old process owns the world.
     // A plugin rollback waiting for this boot goes in once the old server has let go of the
     // world, so it takes the handoff first too (CAL-1732).
-    let prewarming = warm_asked and not config.record_inputs and not may_have_plugins(Settings {}.dir) and not restore_pending(String(BACKUPS))
+    let prewarming = warm_asked and not config.record_inputs and not restore_pending(String(BACKUPS))
+    let warming_plugins = prewarming and may_have_plugins(Settings {}.dir)
     var warm_control: Control? = none
     var adoption: Adoption? = none
     var net: Net? = none
@@ -2054,6 +2054,17 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         net = some(n)
     }
     var link = made else return
+    let packet_dump = variable("CALCITE_LOCKSTEP_PACKETS")
+    if let path = packet_dump {
+        try link.dump_packets(path.copy())
+        if let text = variable("CALCITE_LOCKSTEP_POOL") {
+            let count = usize.parse(text) ?? 0
+            if count == 0 {
+                fail "CALCITE_LOCKSTEP_POOL must be positive"
+            }
+            set_workers(count)
+        }
+    }
     // Vanilla draws a random seed as it reads server.properties, if `level-seed` is empty. It's
     // a new world's; a world that has one keeps its own.
     var seed = parse_seed(props.level_seed) ?? random_seed(link.random(8))
@@ -2127,6 +2138,47 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         if let message = failed {
             out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {message}")
             return
+        }
+    }
+    var warmed_plugins: WarmPlugins? = none
+    if warming_plugins {
+        let control = warm_control.take() else return
+        let settings = plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale)
+        let (warm, packs) = PluginHost.prewarm(settings)
+        warmed_plugins = some(warm)
+        if let f = folder {
+            // No fallback or world writes here. The actual boot reads level.dat after the freeze
+            // and only reuses cached pack data for the successful plugins and matching inputs.
+            if let ok(tag) = f.read_primary_level() {
+                let data = LevelData.parse(tag)
+                let picks = data.packs.copy() ?? DataPacks { enabled: ["vanilla"], disabled: [] }
+                let setup = Setup { datapacks: f.resource("datapacks"), make: false, safe: options.has("safeMode"), init: false, config: picks, features: data.features, plugins: prewarm_packs(settings, packs).packs }
+                var allow = f.allow.copy()
+                var quiet = Log.console()
+                quiet.hold()
+                _ = load_data(setup, PluginHost.empty(), mut allow, mut quiet)
+                quiet.discard()
+            }
+        }
+        let handed = take_warm_handoff(control, holder_fd) else {
+            out.discard()
+            if let f = folder.take() {
+                var ignored = List<Entry>()
+                f.close(mut ignored)
+            }
+            return
+        }
+        out.release()
+        if let held = mut folder {
+            if let err(why) = held.relock() {
+                handed.give_up(why.copy())
+                out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {why}")
+                return
+            }
+        }
+        adoption = some(handed)
+        if let p = props_later.take() {
+            _ = store_properties(mut out, p)
         }
     }
     // A world whose records a storage provider keeps, as its pin record says, needs the rescue
@@ -2302,7 +2354,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // restart's new process alike: one loading now would write data the next start's finish or
     // undo moves over.
     var plugins_held = false
-    if not prewarming and replaying == none {
+    if (not prewarming or warming_plugins) and replaying == none {
         match restore_at_boot(PluginPaths.beside(world_path.copy(), Settings {}.dir), String(BACKUPS), handoff_flag != none) {
             ok(some(r)) => {
                 plugins_rolled_back = true
@@ -2337,7 +2389,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         }
     }
     // Plugins' data packs, `plugins/<id>/data/`, load after the world's (CAL-1564).
-    var plugins = if prewarming or plugins_held {
+    var plugins = if (prewarming and not warming_plugins) or plugins_held {
         PluginHost.empty()
     } else {
         var plugin_config = plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale)
@@ -2371,7 +2423,11 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
                 err(e) => out.write("ServerMain", Level.Warn, log_restart_plugin_state(Locale.En, e), Look.Words(log_restart_plugin_state(server_locale, e))),
             }
         }
-        PluginHost.before_packs_with_inputs(plugin_config, mut link)
+        if let warm = warmed_plugins.take() {
+            PluginHost.after_prewarm(plugin_config, mut link, warm)
+        } else {
+            PluginHost.before_packs_with_inputs(plugin_config, mut link)
+        }
     }
     let plugin_packs = find_packs(plugins)
     for issue in plugin_packs.problems {
@@ -2577,8 +2633,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         // than after the old server's frozen, natural spawning's block facts among them.
         _ = world.natural_ready()
         warm_facts = some(ready_facts(world.registries, language))
-        control.say(String("warm"))
-        let got = receive_prewarmed(control, holder_fd) else {
+        let handed = take_warm_handoff(control, holder_fd) else {
             // Told it's not wanted, or the old server's gone: it ends without a trace.
             out.discard()
             if let f = folder.take() {
@@ -2586,11 +2641,6 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
                 f.close(mut ignored)
             }
             return
-        }
-        let (handed, dropped) = got
-        // The sockets of players who left as it warmed, which the old server closed.
-        for fd in dropped {
-            close_socket(fd)
         }
         adoption = some(handed)
         out.release()
@@ -2765,6 +2815,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     }
     let world_kind = language.get_or_default("generator.minecraft.{preset}", String(preset))
     var network = Network.new(link, status_info(props, none), settings, language, services, configuration, world)
+    if packet_dump != none {
+        network.watch_lockstep_topology()
+    }
     network.set_locale(server_locale, locale_auto)
     // Before the plugins, which are handed the item codecs as they're installed.
     if let facts = warm_facts.take() {
@@ -3219,6 +3272,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
 
     if let path = replaying {
         try replay(mut network, path, mut out)
+        if packet_dump != none {
+            try network.finish_lockstep_dump()
+        }
         if let saved = network.finish_cli_profile() {
             info(mut out, "Wrote replay profile to {saved}")
         }
@@ -3282,6 +3338,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, config.auto_upgrade, server_locale, config.plugin_directory()))
     var cold_exec = false
     run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, hang_diag, hang_diag_waker_rx, responder, mut restarter, mut updater, update_exe.copy(), config.auto_update_when.copy(), mut cold_exec, mut out)
+    if packet_dump != none {
+        try network.finish_lockstep_dump()
+    }
     if let d = mut network.driver.value { d.host.shutdown() }
     network.clear_plugin_players()
     plugin_notices(mut network, mut out)
@@ -4196,6 +4255,15 @@ fn record(network: mut Network, recorder: mut Sender<List<u8>>?) {
         pieces.send(network.take_log())
         recorder = some(pieces)
     }
+}
+
+fn take_warm_handoff(control: own Control, holder: i64) -> Adoption? {
+    control.say(String("warm"))
+    let (handed, dropped) = receive_prewarmed(control, holder) else return none
+    for fd in dropped {
+        close_socket(fd)
+    }
+    return some(handed)
 }
 
 // The world's level.dat read again by a pre-warmed hot restart's new process, once the old server

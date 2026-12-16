@@ -78,6 +78,8 @@ import plugin.stats.{NO_PLUGIN, PluginRow, PluginTick, SLOT_COMMAND, SLOT_MOB_AC
 import plugin.rpc_methods.{RpcMethod, error_data as rpc_error_data}
 import plugin.services.{mix as seed_mix}
 import plugin.virtual.{Spec, VirtualOp, is_fake_id}
+import plugin.virtual_hud.{HudView}
+import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
 import server.fake_entities.{FakeEntities, ShownEntity}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
 import world.entities.{MobClaims, MobSight, sight_of}
@@ -87,7 +89,9 @@ import plugin.host.{Bindings, HostBox, OnlinePlayer, PermissionSubject, PlayerCh
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
 import plugin.registries.{Def as PluginDef, entry_handle}
 import plugin.combat.{cooldown_answer, cooldown_input, damage_answer, damage_input, knockback_answer, knockback_input, op_handler, source_of, victim_snapshot}
-import plugin.abi_v1.{DamageSource, PROVIDER_COMBAT, REGISTRY_DAMAGE_TYPE}
+import plugin.abi_v1.{DamageSource, PROVIDER_BLOCK_RULES, PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED, PROVIDER_COMBAT, REGISTRY_DAMAGE_TYPE}
+import plugin.stats.{SLOT_BLOCK_NEIGHBOR}
+import plugin.block_rules.{neighbor_input, rule_answer}
 import world.living.{COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HIT_FULL, HIT_IGNORE, KNOCK_ATTACK, KNOCK_EXPLOSION, KNOCK_HURT, KNOCK_PROJECTILE, KNOCK_SHIELD, KNOCK_SWEEP, Knock, Reductions, Victim, armor_step, cooldown_rule, draws_protection, knock_motion, protection_step, resistance_step}
 import world.effects.{INVISIBILITY}
 import world.entity_data.{GLOWING_FLAG}
@@ -215,6 +219,7 @@ import world.potent_sulfur.{SULFUR_LAUNCH, geyser_state_passable}
 import world.vault.{VAULT_ACTIVE, VAULT_EJECTING, VAULT_INACTIVE, VAULT_UNLOCKING, VaultConfig, VaultServer, VaultShared}
 import world.trial_spawner.{ACTIVE, COOLDOWN, EJECTING_REWARD, INACTIVE, TrialConfig, TrialData, TrialFull, WAITING_FOR_PLAYERS, WAITING_FOR_REWARD_EJECTION, empty_spawn, entity_of, full_numbers, names_entity}
 import world.block_entity_updates.{be_after_pre_remove}
+import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, RuleAction, RuleCall, RuleSkips}
 import world.currents.{InFluids, apply_impulses, current_impulse, fluids_seen_in, normalize}
 import world.damage.{damage_tag_names, Aim, BYPASSES_COOLDOWN, BYPASSES_INVULNERABILITY, DAMAGES_HELMET, Damage, DamageTypes, IS_FALL, IS_FIRE, IS_FREEZING, IS_EXPLOSION, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, ShotAim, resists}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, orb_values}
@@ -325,7 +330,7 @@ import worldgen.shapes.{concrete_of, mossy_topper, touches_liquid, update_from_n
 import worldgen.generator.{JigsawPlacement, Placement as GenPlacement, StructurePlacement, TemplatePlacement}
 import worldgen.pieces.{Start}
 import worldgen.template.{Bounds, CLOCKWISE_180, CLOCKWISE_90, COUNTERCLOCKWISE_90, FRONT_BACK, LEFT_RIGHT, MIRROR_NONE, ROTATION_NONE, EntityInfo, Template, TemplateAsk, template_path_valid, template_tag}
-import worldgen.block_entities.{light_limit, trial_config as trial_config_read}
+import worldgen.block_entities.{light_limit, randomizable as loot_container_kind, trial_config as trial_config_read}
 import world.containers.{Opening, Part, items_of, keep_items, opening, put_items, start_open, stop_open}
 import world.container_loot.{vehicle_loot, loot_table_of, trade_exploring, unpack_loot, whole_id}
 import world.inventory.{EnderChest, Inventory, MENU_SLOTS, equipment_names, kept_pick}
@@ -804,6 +809,7 @@ struct Connection {
     // The plugins' fake entities and holograms it's shown, empty where no plugin shows it one
     // (CAL-2075).
     fake_entities: FakeEntities = FakeEntities {}
+    virtual_hud: SortedMap<u64, HudView> = SortedMap<u64, HudView>()
 }
 
 // Where a joining player goes, as vanilla's `PrepareSpawnTask` works it out: the search for the
@@ -982,7 +988,8 @@ enum LogTell {
 
 /// What stopped a dry run (CAL-1685): something it would have done that it can't undo.
 pub enum DryStop {
-    /// A plugin's command, which calls into its guest.
+    /// A plugin's command, which calls into its guest, or an op of a block a plugin claims for
+    /// `block_rules`, which the live level would call it for.
     GuestCall
     /// A chunk the live level would have read or loaded there and then.
     ChunkLoad
@@ -1398,7 +1405,8 @@ fn bind_goals(host: mut PluginHost, frame: GoalFrame, world: u64) {
 // run on several threads at once, as their ABI doc allows, nothing may write the level meanwhile.
 // world_create must append to Network.levels at the barrier, never inside a plugin call, because
 // an append can reallocate the list under a held slot address; same for dry_run's remove and
-// insert.
+// insert. A `block_rules` call's is the address the asking level takes of its own view as it asks,
+// so the call's reads go through the view the level is running under (CAL-2203).
 struct LentLevel {
     at: u64
 }
@@ -1501,6 +1509,17 @@ impl LentWorlds for LentLevels {
         let total = level.value.state_total()
         unsafe { _ = level.into_ptr() }
         return total
+    }
+
+    fn loot_container(self, dim: usize, state: u32) -> bool {
+        let lent = self.level(dim) else return false
+        let level = unsafe { level_at(lent.at) }
+        let env = level.value.shared_env()
+        unsafe { _ = level.into_ptr() }
+        let shared = env else return false
+        let f = shared.value.facts.copy()
+        let kind = f.block_entity_kind(f.block(state)) else return false
+        return loot_container_kind(kind)
     }
 }
 
@@ -1716,6 +1735,142 @@ fn combat_call(dr: mut Driver, frame: CombatFrame, at: CombatAt, chain: List<(us
     return answer
 }
 
+/// What a level's `block_rules` calls read (CAL-2203), made as a tick or a task between ticks
+/// starts where a claim names a block: each op's chain of claims for each claimed block, by block
+/// ID; entities as they were then, as a `combat` call reads them, `CombatFrame`; and the server's
+/// block state count, which a `set` answer stays below.
+struct RuleFrame {
+    chains: Shared<Map<u32, List<List<(usize, u64)>>>>
+    mobs: Shared<List<MobView>>
+    index: Shared<Map<u64, usize>>
+    directory: Shared<List<OnlinePlayer>>
+    owners: Shared<Owners>?
+    worlds: Shared<List<(u64, String)>>
+    profiles: Shared<Profiles>
+    states: u32
+}
+
+/// The calls of a level's `block_rules` ops, on the server's thread (CAL-2203): set in the level
+/// as a phase of a tick, or a task between ticks, starts, and taken away as it ends. `at` is where
+/// the network's plugin driver is: the value of its box, or with `turn`, the `GoalTurn` a mob's
+/// turn or hurt has it in, which `lend_goal_turn` points the callers at right after the driver
+/// goes in and `end_goal_turn` points them back from right after it comes out. `loan` is how many
+/// times a turn had taken the driver or given it back as the caller was pointed, which the count
+/// at `loans` must still be for `at` to be where the driver is. `seed` is the world's seed. The
+/// level hands each call the address it asks from, which the call's block reads read through, and
+/// its game time, which with the seed seeds the call.
+struct RuleCaller {
+    at: u64
+    turn: bool
+    loans: u64
+    loan: u64
+    d: usize
+    frame: RuleFrame
+    seed: u64
+}
+
+impl BlockRuleCalls for RuleCaller {
+    fn neighbor_changed(mut self, ask: NeighborAsk, here: u64, time: i64) -> RuleCall {
+        // A caller a turn's start or end didn't point again points where the driver was, which
+        // it never reads.
+        if unsafe { count_at(self.loans) } != self.loan { return RuleCall.Lent }
+        if self.turn {
+            var turn = unsafe { turn_at(self.at) }
+            let turned = rule_call(mut turn.value.driver, self, ask, LentLevel { at: here }, time)
+            unsafe { _ = turn.into_ptr() }
+            return turned
+        }
+        var slot = unsafe { driver_at(self.at) }
+        // An empty box is a driver lent to a turn the caller wasn't pointed at.
+        var made = RuleCall.Lent
+        if let dr = mut slot.value { made = rule_call(mut dr, self, ask, LentLevel { at: here }, time) }
+        unsafe { _ = slot.into_ptr() }
+        return made
+    }
+}
+
+// The network's plugin driver, the value of its box at `addr`, borrowed where it is, which the
+// caller hands back with `into_ptr`. Nothing holds a view of that value while a level call runs
+// that can reach a neighbour update, so this is the only way to it while a call runs.
+unsafe fn driver_at(addr: u64) -> Box<Driver?> {
+    let cell: [u64; 1] = [addr]
+    return unsafe { cell.as_ptr().cast<*(Driver?)>().read().to_box() }
+}
+
+// The network's count of turns' loans, the value of its box at `addr`, which only the server's
+// thread changes, and never while a level call runs.
+unsafe fn count_at(addr: u64) -> u64 {
+    let cell: [u64; 1] = [addr]
+    return unsafe { cell.as_ptr().cast<*u64>().read().read() }
+}
+
+// What the chain of claims `c`'s frame has for `ask`'s block makes of `neighbor_changed`, called
+// through `dr` (CAL-2203): `MidCall` where the host is in another plugin's call, whose bindings
+// the call would take over; else the chain's answer. That's `Vanilla` where the block has no
+// chain for the op, or its first plugin is disabled, as a fault earlier in the tick disables it,
+// and where the call faulted, ran out of time, was skipped, returned an error or answered out of
+// range. Its block reads read `lent`, the asking level, live; its entity reads `c`'s frame. It
+// only reads: no service, event or write. `time` is the asking level's game time.
+fn rule_call(dr: mut Driver, c: RuleCaller, ask: NeighborAsk, lent: LentLevel, time: i64) -> RuleCall {
+    if dr.host.bindings.service_ctx != 0 { return RuleCall.MidCall }
+    let op = PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED
+    let chain = rule_chain(dr.host, c.frame, ask.block, op) else return RuleCall.Answered(RuleAction.Vanilla)
+    let (i, claim) = chain[0]
+    // The calls at a game time are counted from 0, so each call's place among them is its own.
+    if dr.rule_time != time {
+        dr.rule_time = time
+        dr.rule_count = 0
+    }
+    let n = dr.rule_count
+    dr.rule_count += 1
+    let world = AbiHandle.make(HANDLE_WORLD, u32.wrap(c.d), 1).raw
+    dr.host.bindings.worlds = some(c.frame.worlds.copy())
+    dr.host.bindings.owners = c.frame.owners.copy()
+    dr.host.bindings.profiles = some(c.frame.profiles.copy())
+    dr.host.bindings.online = some(c.frame.directory.copy())
+    dr.host.bindings.region_world = world
+    dr.host.bindings.blocks = some(lent)
+    dr.host.bindings.region = if let o = c.frame.owners { o.value.of(c.d, ask.x >> 4, ask.z >> 4) } else { GLOBAL }
+    let key = "{op} {c.d} {ask.x} {ask.y} {ask.z} {time} {n}"
+    let (first, layers) = rule_layers(dr.host, chain, c.seed, key)
+    dr.host.bindings.mob = some(MobCall { provider: PROVIDER_BLOCK_RULES, op: op, entity: 0, acting: false, seed: first, mobs: c.frame.mobs.copy(), index: c.frame.index.copy(), claim: claim, chain: layers })
+    let input = neighbor_input(world, ask, entry_handle(REGISTRY_BLOCK, ask.source).raw)
+    let out = dr.host.call(i, String("block_rules.neighbor_changed"), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, input, slot: SLOT_BLOCK_NEIGHBOR)
+    _ = dr.host.take_clock(i)
+    var action = RuleAction.Vanilla
+    if out.fault == none and out.status != none and out.code() >= 0 {
+        if let answered = rule_answer(dr.host.output(i), c.frame.states) { action = answered }
+    }
+    unbind_mob_ai(mut dr.host)
+    return RuleCall.Answered(action)
+}
+
+// The chain of claims `frame` has the `block_rules` op `op` call for the block `block`
+// (CAL-2203): none where it has none, or where its first plugin is disabled.
+fn rule_chain(host: PluginHost, frame: RuleFrame, block: u32, op: u32) -> List<(usize, u64)>? {
+    let ops = frame.chains.value.find(block) else return none
+    let at = usize(op)
+    if at >= ops.len() or ops[at].is_empty() { return none }
+    let i = ops[at][0].0
+    if i >= host.plugins.len() or not host.plugins[i].enabled { return none }
+    return some(ops[at].copy())
+}
+
+// The seed of the first call of the chain of claims `layers` of a `block_rules` call, from the
+// world's `seed`, keyed by its plugin's ID and `key`, the op, the level, the block's place, the
+// game time and the calls before it at that time; and where the chain has more layers than that
+// one, each with its own seed so keyed (CAL-2203).
+fn rule_layers(host: PluginHost, layers: List<(usize, u64)>, seed: u64, key: String) -> (u64, Shared<List<MobLayer>>?) {
+    let first = seed_mix(seed, "{host.plugins[layers[0].0].manifest.id}\0block_rules {key}")
+    if layers.len() == 1 { return (first, none) }
+    var all = List<MobLayer>()
+    for (i, claim) in layers {
+        let mixed = if all.is_empty() { first } else { seed_mix(seed, "{host.plugins[i].manifest.id}\0block_rules {key}") }
+        all.push(MobLayer { slot: i, claim: claim, seed: mixed })
+    }
+    return (first, some(Shared(all)))
+}
+
 fn player_event(key: own String, value: i64) -> List<u8> {
     var fields = JavaHashMap<String, Tag>()
     fields.insert(key, Tag.Long(value))
@@ -1736,6 +1891,8 @@ struct Player {
     center_x: i32 = 0
     center_z: i32 = 0
     view: i32 = 0
+    forward_move_tick: i32? = none
+    forward_velocity: (f64, f64) = (0.0, 0.0)
     // Their game mode and the one before it, as `ServerPlayerGameMode` keeps them, and what they
     // may do, as their `Abilities` (D239).
     mode: GameType = GameType.Survival
@@ -3805,6 +3962,78 @@ const EMPTY_STATUS_LEVEL: i32 = 44
 // `getNoiseBiome`'s `getChunk` (CAL-1263).
 const BIOMES_STATUS_LEVEL: i32 = 44
 
+fn chunk_wait_keys(reads: List<ChunkPos>, radius: i32) -> List<i64> {
+    var keys = List<i64>()
+    var seen = OpenHashSet<i64>()
+    for pos in reads {
+        let k = pos.pack()
+        if not seen.contains(k) {
+            seen.insert(k)
+            keys.push(k)
+        }
+    }
+    for pos in reads {
+        for x in pos.x - radius..pos.x + radius + 1 {
+            for z in pos.z - radius..pos.z + radius + 1 {
+                let k = ChunkPos { x: x, z: z }.pack()
+                if not seen.contains(k) {
+                    seen.insert(k)
+                    keys.push(k)
+                }
+            }
+        }
+    }
+    return keys
+}
+
+fn forward_heading(vx: f64, vz: f64) -> (i32, i32)? {
+    let speed2 = vx * vx + vz * vz
+    if speed2 < 0.25 {
+        return none
+    }
+    let scale = 8.0 / speed2.sqrt()
+    return some((i32.saturate((vx * scale + 0.5).floor()), i32.saturate((vz * scale + 0.5).floor())))
+}
+
+fn forward_corridor(center: ChunkPos, view: i32, hx: i32, hz: i32, keys: mut OpenHashSet<i64>) {
+    let length = f64(hx * hx + hz * hz).sqrt()
+    let dx = f64(hx) / length
+    let dz = f64(hz) / length
+    for ahead in 0..view + 1 {
+        let cx = i32.saturate((f64(ahead) * dx + 0.5).floor())
+        let cz = i32.saturate((f64(ahead) * dz + 0.5).floor())
+        for x in cx - 2..cx + 3 {
+            for z in cz - 2..cz + 3 {
+                keys.insert(ChunkPos { x: center.x + x, z: center.z + z }.pack())
+            }
+        }
+    }
+}
+
+@test
+fn forward_chunk_corridor() {
+    assert(forward_heading(0.0, 0.0) == none)
+    assert(forward_heading(0.0, -0.49) == none)
+    assert(forward_heading(0.0, -0.5) == some((0, -8)))
+    let center = ChunkPos { x: -3, z: -7 }
+    var keys = OpenHashSet<i64>()
+    forward_corridor(center, 20, 0, -8, mut keys)
+    assert(keys.len() == 125)
+    assert(keys.contains(ChunkPos { x: -5, z: -29 }.pack()))
+    assert(not keys.contains(ChunkPos { x: -3, z: -4 }.pack()))
+}
+
+@test
+fn movement_wait_keys() {
+    assert(chunk_wait_keys([], 2).is_empty())
+    let a = ChunkPos { x: 0, z: 0 }
+    let b = ChunkPos { x: 0, z: -1 }
+    assert(chunk_wait_keys([a], 0) == [a.pack()])
+    let keys = chunk_wait_keys([a, b], 2)
+    assert(keys.len() == 30 and keys[0] == a.pack() and keys[1] == b.pack())
+    assert(keys.contains(ChunkPos { x: -2, z: -3 }.pack()))
+}
+
 // A main-thread pass inside the tick (CAL-478), `pass_open`: the level whose chunk source it
 // waits in, or none for the server's; whether it's a join on that level's points of interest'
 // IO, which runs no tasks as it waits (CAL-527); each level's `in_tick` and light parking as
@@ -3816,6 +4045,7 @@ struct Pass {
     parked: List<bool>
     start: Instant
     steps: u64
+    chunk_wait: (usize, List<i64>, List<i64>)? = none
 }
 
 impl Pass {
@@ -4757,6 +4987,7 @@ struct CondReqs {
 }
 
 pub struct Network {
+    forward_corridors: Map<usize, List<(ChunkPos, i32, i32, i32)>> = Map<usize, List<(ChunkPos, i32, i32, i32)>>()
     // Plugins' handshake interceptions, configuration tasks and custom payload channels, none
     // till the plugin loader sets them (CAL-1565).
     net_hooks: NetHooks = NetHooks()
@@ -5124,6 +5355,24 @@ pub struct Network {
     combat_calls: u64 = 0
     combat_time: i64 = -1
     combat_player: u32? = none
+    // Each level's frame of plugins' `block_rules` calls, as the tick or a task between ticks
+    // started, `frame_block_rules`, with each op's chain of claims for each claimed block; none
+    // with no claim (CAL-2203). A plugin disabled meanwhile is refused at its own layer.
+    rule_frames: Map<usize, RuleFrame> = Map<usize, RuleFrame>()
+    // Whether a window of `block_rules` calls is open: from each phase of a tick's start to its
+    // end, and a task's between ticks, `rule_task`, which `task_ended` ends; and in it, whether the
+    // levels with claims have their callers, `rule_open` (CAL-2203).
+    rule_window: bool = false
+    rule_open: bool = false
+    rule_task: bool = false
+    // How many times a mob's turn has taken the driver or given it back, in a box whose value
+    // stays put, so a caller checks it is pointed where the driver is before it calls (CAL-2203).
+    rule_loans: Box<u64> = Box(0u64)
+    // For tests: whether a window opened while one's still open panics (CAL-2203).
+    strict_rules: bool = false
+    // The blocks claimed for `neighbor_changed` whose neighbour updates every level's facts hook,
+    // `BlockRules.hooked`, as `frame_block_rules` last made them (CAL-2203).
+    rule_hooked: List<u32> = List<u32>()
     // How many times a player has come into a level, which orders each level's players.
     entries: u64 = 0
     level_name: String = "world"
@@ -5251,6 +5500,7 @@ pub struct Network {
     // them out (CAL-63, D283), and the lent state, entity IDs, unique seeds, loot random
     // sequences and map IDs, which every phase draws from the one region, as it holds it alone.
     regions: Regions<Whole, i32>
+    lockstep_topology: (usize, usize)? = none
     // Pausing when empty (CAL-105): `pause-when-empty-seconds`, 0 for never, as a test's network
     // has it until it's set, and the ticks there have been no players, as `emptyTicks` counts
     // them; and the ticks since everyone was last told everyone's latency, as
@@ -6631,8 +6881,13 @@ impl Network {
         self.park_light(true)
         // Their hits read the entities as this tick starts, as a tick's packets do (CAL-2186).
         self.frame_combat()
+        // Their block updates call plugins' `block_rules` claims as the tick's packet phase
+        // would, reading the entities as they are now (CAL-2203).
+        self.frame_block_rules(false)
+        self.open_rules()
         self.run_scheduled(now)
         self.kill_deferred()
+        self.close_rules()
         self.set_in_tick(false)
         self.park_light(false)
         self.close_screens_for_restart()
@@ -7586,6 +7841,7 @@ impl Network {
                     self.send_bytes(mut con, packet.copy())
                 }
             }
+            self.adopt_hud(mut con, true)
             // What this process tells clients in game, which may have changed since they joined:
             // the view distance, then the chunks the view it gives them needs, or those it no
             // longer has let go; the simulation distance; and what three game rules decide that
@@ -8806,11 +9062,23 @@ impl Network {
     /// What happened since the last call that's worth logging, oldest first.
     pub fn take_logs(mut self) -> List<Entry> {
         var out = List<Entry>()
+        var alerts = List<List<String>>()
         for e in self.logs {
             self.link.logged(e)
             out.push(Entry { level: e.level, message: e.message.copy(), thread: e.thread.copy(), look: e.look.copy() })
+            if let Look.Store(line) = e.look {
+                if line.event.provider_load_failed() {
+                    var words = List<String>()
+                    for loc in Locale.all() { words.push(line.words(loc)) }
+                    alerts.push(words)
+                }
+            }
         }
         self.logs.clear()
+        let unreplayed = self.unreplayed
+        self.unreplayed = true
+        for words in alerts { self.tell_ops(words) }
+        self.unreplayed = unreplayed
         return out
     }
 
@@ -8965,6 +9233,12 @@ impl Network {
             Input.Chunk(d, pos, io, bytes) => {
                 if d >= self.levels.len() {
                     self.link.diverged("the IO thread read chunk {pos.x}, {pos.z} of dimension {d}, which the server hasn't")
+                    return
+                }
+                if bytes.provider_error() != none {
+                    _ = self.levels[d].provider_unavailable(pos, io, [])
+                    self.level_lines()
+                    self.levels[d].dispatch()
                     return
                 }
                 // What the workers made of what the IO thread read is made again here, from it.
@@ -11305,6 +11579,20 @@ impl Network {
         return self.link.report()
     }
 
+    pub fn lockstep_region_counts(self) -> (usize, usize) {
+        return (self.regions.entity_owners.total_regions(), self.regions.actors.len() - 1)
+    }
+
+    pub fn watch_lockstep_topology(mut self) {
+        self.lockstep_topology = some(self.lockstep_region_counts())
+    }
+
+    pub fn finish_lockstep_dump(mut self) ! String {
+        try self.link.finish_packet_dump()
+        let (logical, actors) = self.lockstep_topology ?? self.lockstep_region_counts()
+        println("lockstep topology: pool={unsafe { workers() }}, peak-logical-owners={logical}, peak-world-actors={actors}")
+    }
+
     /// How many connections are open.
     pub fn open(self) -> usize {
         var n: usize = 0
@@ -11982,8 +12270,10 @@ impl Network {
         // tick runs none of.
         self.set_in_tick(true)
         self.park_light(true)
-        // What plugins' `combat` calls read this tick, as it starts, before its packets (CAL-2186).
+        // What plugins' `combat` calls read this tick, as it starts, before its packets (CAL-2186),
+        // and the blocks plugins' `block_rules` claim (CAL-2203).
         self.frame_combat()
+        self.frame_block_rules(true)
         if not Regions<Whole, i32>.tick_whole(mut self, now) {
             return
         }
@@ -13180,17 +13470,65 @@ impl PeerLookup for Network {
     }
 }
 
+impl Network {
+    fn prioritize_forward_terrain(mut self) {
+        var next = Map<usize, List<(ChunkPos, i32, i32, i32)>>()
+        if self.chunk_priority_allowed() {
+            for c in self.connections {
+                let p = c else continue
+                let moved = p.player.forward_move_tick else continue
+                if self.ticks - moved > 1 or not in_world(p) or p.closing or p.gone or p.player.removed or p.player.awaiting or p.player.vehicle != none or p.player.view <= 0 {
+                    continue
+                }
+                let (vx, vz) = p.player.forward_velocity
+                let (hx, hz) = forward_heading(vx, vz) else continue
+                let d = p.player.dim
+                let center = ChunkPos.containing(p.player.x, p.player.z)
+                if not next.contains(d) {
+                    next.insert(d, [])
+                }
+                next[d].push((center, p.player.view, hx, hz))
+            }
+        }
+        for (d, _) in self.forward_corridors {
+            if not next.contains(d) {
+                self.levels[d].prioritize_forward_chunks([])
+            }
+        }
+        for (d, corridors) in next {
+            if self.forward_corridors.contains(d) and self.forward_corridors[d] == corridors {
+                continue
+            }
+            var keys = OpenHashSet<i64>()
+            for (center, view, hx, hz) in corridors {
+                forward_corridor(center, view, hx, hz, mut keys)
+            }
+            var ordered = List<i64>()
+            for k in keys {
+                ordered.push(k)
+            }
+            self.levels[d].prioritize_forward_chunks(ordered)
+        }
+        self.forward_corridors = next
+    }
+}
+
 impl WholeTick for Network {
-    // `processPacketsAndTick` runs the packets held for the tick first (CAL-150).
+    // `processPacketsAndTick` runs the packets held for the tick first (CAL-150). Each phase is
+    // a window of plugins' `block_rules` calls, where any level has claims (CAL-2203).
     fn packet_phase(mut self, now: u64) -> bool {
+        self.open_rules()
         let p_sched_0 = self.profiler.clock_ns()
         self.run_scheduled(now)
+        self.prioritize_forward_terrain()
         // What a packet handled off the server's queue left for its sender once they're back
         // (CAL-412).
         self.kill_deferred()
         self.locates_in()
         self.profiler.add_phase_since(PHASE_SCHEDULED, p_sched_0)
-        return self.advance_after_packets(now)
+        let going = self.advance_after_packets(now)
+        self.close_rules()
+        return going
     }
 
     // The global phase (D50), on the server's thread with every actor to hand: what the packet
@@ -13200,6 +13538,7 @@ impl WholeTick for Network {
     // world's world-wide steps, its border, weather, sleep and time, run at vanilla's point in its
     // level's tick in the world phase, as the one region has every world to itself (D52).
     fn global_phase(mut self, now: u64) {
+        self.open_rules()
         self.player_callbacks(PluginPhase.Global)
         let p_fn_0 = self.profiler.clock_ns()
         self.tick_functions()
@@ -13216,10 +13555,12 @@ impl WholeTick for Network {
         // The world's spawn as the levels see it this tick, as `tickChildren` works it out
         // before they tick (CAL-705).
         self.update_effective_respawn()
+        self.close_rules()
     }
 
     // WHOLE holds the lent state throughout, so no actor needs a new share before levels tick.
     fn world_phase(mut self, now: u64) {
+        self.open_rules()
         self.player_callbacks(PluginPhase.World)
         self.observe_hands()
         for d in self.all_levels() {
@@ -13239,6 +13580,7 @@ impl WholeTick for Network {
         self.dispatch_all()
         self.tick_connections(now)
         self.profiler.add_phase_since(PHASE_NETWORK, p_net_0)
+        self.close_rules()
     }
 
     // The barrier (D50), on the server's thread: what was typed into the console, where vanilla's
@@ -13247,6 +13589,7 @@ impl WholeTick for Network {
     // again from where everyone is now, `Regions.barrier`, which hands the lent state out again;
     // and each player sent the chunks that are due.
     fn barrier(mut self) {
+        self.open_rules()
         let p_net_0 = self.profiler.clock_ns()
         // Finish cross-region effects before services snapshot the players.
         self.deliver_entity_mail()
@@ -13271,6 +13614,7 @@ impl WholeTick for Network {
         // The far chunks the players' senders came to are read.
         self.dispatch_all()
         self.profiler.add_phase_since(PHASE_NETWORK, p_chunks_net_0)
+        self.close_rules()
     }
 }
 
@@ -17742,7 +18086,8 @@ impl Network {
             return
         }
         let n = self.world.natural.take() else return
-        let facts = n.facts.copy()
+        // With the blocks plugins claim for `neighbor_changed` hooked (CAL-2203).
+        let facts = n.facts.with_hooked_neighbours(self.rule_hooked.copy())
         self.world.natural = some(n)
         // Whether its lava's fast, for the chunks post-processed as it's given (D329).
         let fast = self.world.dims[d].environment.flag(fast_lava(), self.world.clocks, self.world.dims[d].weather.rain_level(), self.world.dims[d].weather.thunder_level())
@@ -20995,6 +21340,10 @@ impl Network {
         let placed = self.placed_players()
         let tickets = collect_ticket_anchors(self.levels)
         _ = self.regions.barrier_with_tickets(placed, tickets)
+        if let prior = self.lockstep_topology {
+            let (logical, actors) = self.lockstep_region_counts()
+            self.lockstep_topology = some((prior.0.max(logical), prior.1.max(actors)))
+        }
         for d in 0..self.levels.len() {
             let ids = self.regions.entity_owners.regions_in(d)
             if ids.len() <= 1 {
@@ -22747,6 +23096,9 @@ impl Network {
         }
         self.driver.value = some(Driver { host: next })
         self.plugin_hosts += 1
+        // Put in where a window of `block_rules` calls is open, it goes on with this host's claims
+        // (CAL-2203).
+        self.reframe_rules()
         // A handshake can run before the first gameplay tick, even on reload.
         if self.net_callbacks() {
             var joined = List<usize>()
@@ -23370,6 +23722,11 @@ impl Network {
         let time = self.world.game_time
         if with_goals { self.levels[d].plugin_goals = some(GoalCaller { at: at, lent: LentLevel.of(self.levels, d), d: d, seed: seed, time: time }) }
         if with_combat { self.levels[d].plugin_combat = some(CombatCaller { at: at, lent: LentLevel.of(self.levels, d), d: d, seed: seed, time: time }) }
+        // The levels' `block_rules` calls go through the turn while it has the driver: no level
+        // call ran since it left the box, and a caller not pointed again finds the count moved
+        // on (CAL-2203).
+        self.rule_loans.value += 1
+        if self.rule_open { self.point_rules(at, true) }
         return true
     }
 
@@ -23386,6 +23743,12 @@ impl Network {
         if turn.frame != none { self.link.keep_mob_ai_clocks(turn.clocks) }
         self.combat_calls = turn.calls
         self.driver.value = some(turn.driver)
+        // And through the box again, before any level call runs (CAL-2203).
+        self.rule_loans.value += 1
+        if self.rule_open {
+            let at = self.driver_at()
+            self.point_rules(at, false)
+        }
     }
 
     // The frame this tick's custom block and entity callbacks read, made as the first of them is
@@ -23560,6 +23923,274 @@ impl Network {
         if self.combat_time == self.world.game_time { return }
         self.combat_time = self.world.game_time
         self.combat_calls = 0
+    }
+
+    // What a level's block updates ask plugins' `block_rules` claims, as a tick starts, before its
+    // packets, or as a task between ticks starts (CAL-2203): the ops claimed for each block, set in
+    // every level as its `BlockRules` where they changed, and each level's frame of calls, with
+    // each op's chain of claims, which its caller dispatches until the next. A claim names a
+    // block, vanilla's or a plugin's, and one naming no block this server has is left out. A claim
+    // begins, ends or passes to another plugin only between ticks, or as a reload swaps a plugin
+    // in at a tick's barrier. With no claim, it only clears what an earlier call set, and
+    // allocates nothing. The claims' blocks are the world's, as the levels' facts are made from
+    // them, so a tick before any level has its facts frames them too. `combat_framed` is whether
+    // `frame_combat` just framed the levels' entities, which the frames then share.
+    fn frame_block_rules(mut self, combat_framed: bool) {
+        var listed = List<(String, List<List<(usize, AbiHandle)>>)>()
+        if let driver = self.driver.value {
+            if driver.host.has_block_rules() { listed = driver.host.block_rule_chains() }
+        }
+        if not self.rule_frames.is_empty() { self.rule_frames.clear() }
+        var ops = List<u8>()
+        var chains = Map<u32, List<List<(usize, u64)>>>()
+        var states = 0u32
+        if not listed.is_empty() and self.world.natural_ready() {
+            if let n = self.world.natural {
+                states = n.facts.codec.total()
+                for (target, claimed) in listed {
+                    let block = n.facts.block_named(target.copy()) else continue
+                    var layers = List<List<(usize, u64)>>()
+                    var mask = 0u8
+                    for op in 0..claimed.len() {
+                        var one = List<(usize, u64)>()
+                        for (i, handle) in claimed[op] { one.push((i, handle.raw)) }
+                        if not one.is_empty() { mask |= u8.wrap(1u32 << u32.wrap(op)) }
+                        layers.push(one)
+                    }
+                    if mask == 0 { continue }
+                    while ops.len() <= usize(block) { ops.push(0u8) }
+                    ops[usize(block)] = mask
+                    chains.insert(block, layers)
+                }
+            }
+        }
+        if ops.is_empty() {
+            for d in 0..self.levels.len() {
+                if self.levels[d].block_rules.on { self.levels[d].block_rules = BlockRules {} }
+            }
+            if not self.rule_hooked.is_empty() { self.rehook(List<u32>()) }
+            return
+        }
+        let rules = BlockRules.of(ops)
+        for d in 0..self.levels.len() {
+            if self.levels[d].block_rules.same(rules) { continue }
+            self.levels[d].block_rules = rules.copy()
+        }
+        self.rehook(rules.hooked())
+        self.frame_rules(Shared(chains), states, combat_framed)
+    }
+
+    // Each level's frame of `block_rules` calls (CAL-2203): `chains`, `states`, and what its calls
+    // read of entities, as `combat` calls read them: the level's mobs and the online players as
+    // they are now, taken from its combat frame with `combat_framed`, where `frame_combat` just
+    // made one, and read afresh without, as a reload or a restart's save has the entities moved on
+    // since the tick's frames were made.
+    fn frame_rules(mut self, chains: Shared<Map<u32, List<List<(usize, u64)>>>>, states: u32, combat_framed: bool) {
+        var combat = List<CombatFrame?>()
+        for d in 0..self.levels.len() {
+            var found: CombatFrame? = none
+            if combat_framed {
+                if let c = self.combat_frames.find(d) {
+                    if c.host == self.plugin_hosts { found = some(c.copy()) }
+                }
+            }
+            combat.push(found)
+        }
+        var reads: (Shared<List<OnlinePlayer>>, Shared<Owners>?, Shared<List<(u64, String)>>, Shared<Profiles>)? = none
+        for c in combat {
+            if let f = c {
+                reads = some((f.directory.copy(), f.owners.copy(), f.worlds.copy(), f.profiles.copy()))
+                break
+            }
+        }
+        if reads == none {
+            var joined = List<usize>()
+            let slots = self.by_joining()
+            let (online, held) = self.player_directory(slots, false, mut joined, true)
+            reads = some((online, held, Shared(self.plugin_worlds()), self.users.profiles_snapshot(self.clock.unix_ms)))
+        }
+        let (directory, owners, worlds, profiles) = reads ?? panic("the players were just read")
+        for d in 0..self.levels.len() {
+            let (seen, index) = if let f = combat[d] { (f.mobs.copy(), f.index.copy()) } else { self.mob_frame(d, owners.copy()) }
+            self.rule_frames.insert(d, RuleFrame {
+                chains: chains.copy(), mobs: seen, index: index, directory: directory.copy(), owners: owners.copy(), worlds: worlds.copy(),
+                profiles: profiles.copy(), states: states,
+            })
+        }
+    }
+
+    // The mobs of the level `d` as plugins' calls read them, as they are now, and where each is
+    // among them by its handle (CAL-2203); none for a level with no entities.
+    fn mob_frame(self, d: usize, owners: Shared<Owners>?) -> (Shared<List<MobView>>, Shared<Map<u64, usize>>) {
+        var mobs = List<MobView>()
+        var index = Map<u64, usize>()
+        if d < self.entities.len() {
+            if let es = self.entities[d] {
+                for s in es.list.mob_sights() {
+                    let (cx, cz) = (i32.saturate(s.x.floor()) >> 4, i32.saturate(s.z.floor()) >> 4)
+                    let region = if let o = owners { o.value.of(d, cx, cz) } else { GLOBAL }
+                    index.insert(mob_handle(s.id), mobs.len())
+                    mobs.push(MobView { snapshot: mob_snapshot(s, entry_handle(REGISTRY_ENTITY_TYPE, s.kind).raw), region: region, owned: s.owned })
+                }
+            }
+        }
+        return (Shared(mobs), Shared(index))
+    }
+
+    // The address of the value of the network's plugin driver's box, which stays put for the
+    // network's life: the box is never replaced, only what's in it (CAL-2203).
+    fn driver_at(mut self) -> u64 {
+        return unsafe { u64(addr_of(mut self.driver.value).addr()) }
+    }
+
+    // Gives each level with claims a caller of its `block_rules` calls through the driver where it
+    // is now, `at`: the value of its box, or with `turn` the turn that has it (CAL-2203).
+    fn point_rules(mut self, at: u64, turn: bool) {
+        let seed = u64.wrap(self.world.seed)
+        let loan = self.rule_loans.value
+        let loans = unsafe { u64(addr_of(mut self.rule_loans.value).addr()) }
+        for d in 0..self.levels.len() {
+            if not self.levels[d].block_rules.on { continue }
+            var framed: RuleFrame? = none
+            if let frame = self.rule_frames.find(d) { framed = some(frame.copy()) }
+            let frame = framed.take() else continue
+            self.levels[d].rule_calls = some(RuleCaller { at: at, turn: turn, loans: loans, loan: loan, d: d, frame: frame, seed: seed })
+        }
+    }
+
+    // Opens a window of plugins' `block_rules` calls, as a phase of a tick or a task between ticks
+    // starts, `rule_window`, and where any level has claims, with the claims `frame_block_rules`
+    // last framed, gives the levels their callers, `rule_open`; with none, two stores (CAL-2203).
+    // An update of a claimed block outside a window asks no plugin, and is counted. A window still
+    // open is one a phase or task left open: closed first, or with `strict_rules`, a panic.
+    fn open_rules(mut self) {
+        if self.rule_window {
+            if self.strict_rules { panic("a block_rules window opened while the last was still open") }
+            self.close_rules()
+        }
+        self.rule_window = true
+        if self.rule_frames.is_empty() { return }
+        self.rule_open = true
+        let at = self.driver_at()
+        self.point_rules(at, false)
+    }
+
+    // Closes the window `open_rules` opened, as its phase or task ends: no level keeps a caller.
+    fn close_rules(mut self) {
+        self.rule_window = false
+        if not self.rule_open { return }
+        self.rule_open = false
+        for d in 0..self.levels.len() {
+            self.levels[d].rule_calls = none
+        }
+    }
+
+    // The claims framed again and the window opened again with them, where one's open, as the
+    // plugins whose claims it has may have changed: a host put in, or a reload swapped in, which
+    // may bring the first claim or take the last (CAL-2203). The entities are read afresh.
+    fn reframe_rules(mut self) {
+        if not self.rule_window { return }
+        self.close_rules()
+        self.frame_block_rules(false)
+        self.open_rules()
+    }
+
+    /// For tests: what the levels' claimed `block_rules` ops reached with no plugin to ask, added
+    /// up (CAL-2203).
+    pub fn rule_skips_for_test(self) -> RuleSkips {
+        var all = RuleSkips {}
+        for level in self.levels {
+            all.no_caller += level.rule_skips.no_caller
+            all.mid_call += level.rule_skips.mid_call
+            all.lent += level.rule_skips.lent
+        }
+        return all
+    }
+
+    /// For tests: whether the fast neighbour updates of the level `d` skip the block named `name`,
+    /// as they skip `minecraft:stone` unless a `neighbor_changed` claim on it hooks it (CAL-2203).
+    pub fn plain_neighbour_for_test(self, d: usize, name: str) -> bool {
+        let shared = self.levels[d].shared_env() else panic("the level {d} has no facts")
+        let block = shared.value.facts.block_named(String(name)) else panic("no block {name}")
+        return shared.value.facts.is_plain_neighbour(block)
+    }
+
+    /// For tests: how the dry run (CAL-1685) of the player named `name` breaking the block at `x`,
+    /// `y`, `z` with the right tool ended, as a `block_break` handler has it run: "guest call"
+    /// where it stopped there, as at a claimed block's op (CAL-2203), "another stop", or "through".
+    /// It leaves the level and the player as they were.
+    pub fn dry_break_for_test(mut self, name: str, x: i32, y: i32, z: i32) -> str {
+        var found: Connection? = none
+        for slot in self.by_joining() {
+            let c = self.connections[slot] else continue
+            if let p = c.profile {
+                if p.name == name { found = some(c.copy()) }
+            }
+        }
+        let con = found else panic("no player named {name}")
+        let d = con.player.dim
+        let shared = self.levels[d].shared_env() else panic("the level {d} has no facts")
+        let state = self.levels[d].state_here(x, y, z) else panic("no block at {x}, {y}, {z}")
+        let target = BreakTarget { pos: BlockPos { x: x, y: y, z: z }, state: state, correct: true, held: none }
+        let out = self.dry_run(con, x, z, DryTask.Break(target, shared))
+        self.end_mined(d, out.staged, false)
+        let stop = out.stop else return "through"
+        return match stop {
+            DryStop.GuestCall => "guest call",
+            _ => "another stop",
+        }
+    }
+
+    /// For tests: each level's `strict_rules` set to `on`, so a claimed op reached with no plugin
+    /// to ask panics, and the network's, so a window opened while one's still open panics
+    /// (CAL-2203).
+    pub fn strict_rules_for_test(mut self, on: bool) {
+        self.strict_rules = on
+        for d in 0..self.levels.len() {
+            self.levels[d].strict_rules = on
+        }
+    }
+
+    /// For tests: `set_block_for_test` as a task between ticks runs it, with the host as if in
+    /// another plugin's call with `mid_call`, or with the driver lent to a turn in the level `d`
+    /// with `lent`, which needs the level to have a combat frame; and with `after`, the block set
+    /// to that state again once the turn's over, in the same task (CAL-2203).
+    pub fn set_block_ruled_for_test(mut self, d: usize, x: i32, y: i32, z: i32, state: u32, mid_call: bool = false, lent: bool = false, after: u32? = none) -> bool {
+        self.task_begun()
+        var held = 0u64
+        if mid_call {
+            if let dr = mut self.driver.value {
+                held = dr.host.bindings.service_ctx
+                dr.host.bindings.service_ctx = 1
+            }
+        }
+        let lent_turn = lent and self.lend_goal_turn(d, false)
+        assert(lent_turn == lent, "the level {d} has no combat frame to lend a turn")
+        var set = self.levels[d].set_block_limited(x, y, z, state, 3, UPDATE_LIMIT)
+        if lent_turn { self.end_goal_turn(d) }
+        if mid_call {
+            if let dr = mut self.driver.value { dr.host.bindings.service_ctx = held }
+        }
+        if let again = after { set = self.levels[d].set_block_limited(x, y, z, again, 3, UPDATE_LIMIT) and set }
+        self.task_ended()
+        self.drain_between()
+        return set
+    }
+
+    // Every level's facts with the neighbour updates of `hooked`, the blocks claimed for
+    // `neighbor_changed`, hooked where they changed (CAL-2203): made again from the world's facts,
+    // which hook none, so a vanilla block no claim names any more is plain again, and the fast
+    // neighbour updates skip it as vanilla's do. A level given its facts later, or given them
+    // again at `/reload`, gets them hooked so.
+    fn rehook(mut self, hooked: own List<u32>) {
+        if hooked == self.rule_hooked { return }
+        self.rule_hooked = hooked
+        let n = self.world.natural.take() else return
+        let facts = n.facts.with_hooked_neighbours(self.rule_hooked.copy())
+        self.world.natural = some(n)
+        for d in 0..self.levels.len() {
+            self.levels[d].rehooked(facts)
+        }
     }
 
     // What plugins' `combat` calls read from here, as a tick starts, before its packets, as a
@@ -24195,9 +24826,17 @@ impl Network {
         // callbacks, a command's suggestions or a player's leaving between ticks, inventories'
         // too, are applied in a frame of their own: a hit one leads to, as an advancement's
         // reward's `damage`, reads the entities and claims as they are now, not as the last tick
-        // or task began. A task's keep the frame it made as it began (CAL-2186).
+        // or task began. A task's keep the frame it made as it began (CAL-2186). So do the claims of
+        // `block_rules`, in a window of their own where none is open, as a reward's `setblock`
+        // beside a claimed block calls its plugins (CAL-2203).
+        var windowed = false
         if not self.in_tick_now() and not self.in_task_now() and (not pending.is_empty() or self.inventory_queued()) {
             self.frame_combat()
+            if not self.rule_window {
+                self.frame_block_rules(true)
+                self.open_rules()
+                windowed = true
+            }
         }
         // A queued send fires `player_transfer`, whose handlers' changes are applied in turn, so
         // it goes once the rest of what queued it is applied, inventories too (D2336).
@@ -24225,6 +24864,7 @@ impl Network {
             if self.plugin_enabled(owner) { self.player_change(owner, change, leaving) }
         }
         self.expire_player_changes(slots)
+        if windowed { self.close_rules() }
     }
 
     // Whether an enabled plugin subscribes to `event`. Where none ever did, as with no plugins,
@@ -24605,6 +25245,8 @@ impl Network {
         // A swap can change the `combat` claims too, so the frames are made again, with the
         // entities as they are now, for the hits after it in the tick (CAL-2186).
         self.frame_combat()
+        // The rest of the barrier calls the claims of the plugins now in place (CAL-2203).
+        self.reframe_rules()
         self.hooks = self.driver.value!.host.hooks
         if self.permission_paths != none { self.permission_restore = self.connections.len() }
         self.permission_paths = none
@@ -24641,7 +25283,7 @@ impl Network {
         for w in writes {
             let dim = usize(AbiHandle { raw: w.world }.index())
             if dim >= self.levels.len() or AbiHandle.make(HANDLE_WORLD, u32.wrap(dim), 1).raw != w.world { continue }
-            self.levels[dim].queue.push(LevelEntry.Set(PluginBlock { x: w.x, y: w.y, z: w.z, state: w.state, flags: w.flags }))
+            self.levels[dim].queue.push(LevelEntry.Set(PluginBlock { x: w.x, y: w.y, z: w.z, state: w.state, flags: w.flags, loot: w.loot.copy() }))
         }
     }
 
@@ -24657,6 +25299,13 @@ impl Network {
     // Where it replaces a hopper whose tick yielded, the rest of that tick is dropped.
     fn plugin_set(mut self, d: usize, s: PluginBlock, generation: u32) {
         self.give_env(d)
+        if let (table, seed) = s.loot {
+            let outer = self.levels[d].queue.generation
+            self.levels[d].queue.generation = generation + 1
+            self.plugin_container_loot(d, s.x, s.y, s.z, table, seed)
+            self.levels[d].queue.generation = outer
+            return
+        }
         self.ensure_recipes()
         self.levels[d].recipes = self.world.recipes.copy()
         let outer = self.levels[d].queue.generation
@@ -24671,6 +25320,19 @@ impl Network {
         self.restore_sequences(previous)
         self.levels[d].queue.generation = outer
         self.heard_now(d)
+    }
+
+    fn plugin_container_loot(mut self, d: usize, x: i32, y: i32, z: i32, table: String, seed: i64) {
+        if not self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) { return }
+        let target = Accessor.Block(d, x, y, z)
+        let Tag.Compound(saved) = self.data_read(target) else return
+        if not saved.contains("id") { return }
+        let Tag.Str(kind) = saved["id"] else return
+        if not loot_container_kind(kind) { return }
+        var data = saved.copy()
+        data.insert(String("LootTable"), Tag.Str(table.copy()))
+        data.insert(String("LootTableSeed"), Tag.Long(seed))
+        if let err(_) = self.data_write(target, Tag.Compound(data)) { return }
     }
 
     fn plugin_enabled(self, owner: usize) -> bool {
@@ -24830,6 +25492,13 @@ impl Network {
             PlayerChange.Mode(raw, mode) => {
                 let slot = self.plugin_slot(raw, leaving) else return
                 _ = self.change_mode(slot, mode, leaving == some(raw))
+            },
+            PlayerChange.Heal(raw, amount) => {
+                let slot = self.plugin_slot(raw) else return
+                if let c = mut self.connections[slot] {
+                    let (max_health, _) = player_maxes(c.player.attributes)
+                    heal(mut c.player.entity_data, amount, max_health)
+                }
             },
             // `sendSystemMessage(message, overlay)`: hidden chat still shows a hotbar line.
             PlayerChange.Send(raw, text, overlay) => {
@@ -25771,6 +26440,7 @@ impl Network {
         self.send_commands(mut con)
         self.send_recipe_book(mut con)
         self.send_scoreboard(mut con)
+        if con.rejoin.carried and not con.carried.adopting { self.adopt_hud(mut con, false) }
         // The status rebuilt at the tick's end, `invalidateStatus` (CAL-506).
         self.status_due = 0
         // `placeNewPlayer`'s name the cache had for them, then them added to it; a player whose
@@ -29745,6 +30415,7 @@ impl Network {
             var contents = List<Tag?>()
             for n in 0..MENU_SLOTS { contents.push(con.player.inventory.menu_slot(n)) }
             if self.inventory_click_cancelled(mut con, slot, i32(c.button), input, contents) {
+                con.player.menu.reset_quickcraft()
                 self.send_inventory(mut con)
                 return true
             }
@@ -31596,6 +32267,9 @@ impl Network {
             var contents = List<Tag?>()
             for n in 0..size { contents.push(stack_in(slots, n)) }
             if self.inventory_click_cancelled(mut con, slot, i32(c.button), input, contents) {
+                if let open = mut con.player.container {
+                    open.menu.reset_quickcraft()
+                }
                 self.send_container(mut con)
                 return true
             }
@@ -36560,6 +37234,7 @@ impl Network {
             var turn = done
             let k = turn.owner
             self.levels[d].accept_mob_reads(turn.blocks.value)
+            self.levels[d].accept_rule_skips(mut turn.blocks.value)
             var used = turn.list.value.level_random.take()!
             base.collect_lines(mut used)
             regions.value.return_random(k, used)
@@ -76295,10 +76970,13 @@ impl Network {
             let text = Component.translatable("build.spawn_protection", [Component.literal("{x}, {y}, {z}")]).colored("red")
             self.send(mut con, ClientboundSystemChat { content: text, overlay: true }, State.Play)
         } else if not con.player.awaiting and self.world.dims[d].border.within(f64(x), f64(z)) {
-            if self.plugins_listen(EVENT_PLAYER_INTERACT_BLOCK) and self.block_interact_cancelled(mut con, hand, face, x, y, z) {
-                self.send_inventory(mut con)
-                self.resync_use_on(mut con, d, face, x, y, z)
-                return true
+            if self.plugins_listen(EVENT_PLAYER_INTERACT_BLOCK) {
+                let cancelled = self.block_interact_cancelled(mut con, hand, face, x, y, z)
+                if cancelled or con.player.awaiting or con.player.dim != d or not in_reach(con.player.attributes, con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z, x, y, z) {
+                    self.send_inventory(mut con)
+                    if con.player.dim == d { self.resync_use_on(mut con, d, face, x, y, z) }
+                    return true
+                }
             }
             let (kind, duration) = self.interact_animation(con, hand)
             let before_hand = held_in(con, hand)
@@ -83213,6 +83891,9 @@ impl Network {
             var trial = con.copy()
             let marks = self.begin_dry(trial, d)
             let complete = self.dry_body(mut trial, task)
+            // An op of a block plugins claim, which the live level would call them for, stops it
+            // as a plugin's command does (CAL-2203).
+            if self.levels[d].dry_ruled { _ = self.dry_stop(DryStop.GuestCall) }
             let dry = self.end_dry(marks)
             var view = self.levels.remove(d)
             self.levels.insert(d, live)
@@ -90849,25 +91530,29 @@ impl Network {
         return all
     }
 
-    fn entity_interact_target(mut self, con: Connection, d: usize, id: i32) -> u64? {
-        let target_slot = self.slot_of_entity(id)
-        let (place, bounds) = if let slot = target_slot {
-            let target = self.connections[slot] else return none
-            if target.player.dim != d { return none }
-            let (x, y, z) = (target.player.x, target.player.y, target.player.z)
-            let pose = target.player.entity_data.number(POSE_ID)
-            ((x, y, z), scaled_pose_box(pose, target.player.scale, x, y, z))
+    fn entity_interact_in_reach(self, con: Connection, d: usize, id: i32) -> bool {
+        let (bounds, x, z) = if let slot = self.slot_of_entity(id) {
+            let target = self.connections[slot] else return false
+            if target.player.dim != d { return false }
+            let box = self.player_box(slot) else return false
+            box
         } else {
-            let es = self.entities[d] else return none
-            let place = es.list.place(id) else return none
-            let bounds = es.list.bounds_of(id) else return none
-            (place, bounds)
+            let es = self.entities[d] else return false
+            if let part = es.list.dragon_part(id) {
+                part
+            } else {
+                let (x, _, z) = es.list.place(id) else return false
+                let bounds = es.list.bounds_of(id) else return false
+                (bounds, x, z)
+            }
         }
-        let (x, _, z) = place
-        if not self.world.dims[d].border.within(x.floor(), z.floor()) { return none }
+        if not self.world.dims[d].border.within(x.floor(), z.floor()) { return false }
         let pose = con.player.entity_data.number(POSE_ID)
-        if not entity_in_reach(con.player.attributes, pose, con.player.scale, con.player.x, con.player.y, con.player.z, bounds, 3.0) { return none }
-        if let slot = target_slot {
+        return entity_in_reach(con.player.attributes, pose, con.player.scale, con.player.x, con.player.y, con.player.z, bounds, 3.0)
+    }
+
+    fn entity_interact_handle(mut self, id: i32) -> u64? {
+        if let slot = self.slot_of_entity(id) {
             if let target = mut self.connections[slot] {
                 let handle = player_handle(mut target.player, mut self.plugin_entities)
                 if handle != 0 { return some(handle) }
@@ -90877,8 +91562,8 @@ impl Network {
         return some(mob_handle(id))
     }
 
-    fn entity_interact_cancelled(mut self, con: mut Connection, d: usize, id: i32, hand: i32) -> bool {
-        let target = self.entity_interact_target(con, d, id) else return false
+    fn entity_interact_cancelled(mut self, con: mut Connection, id: i32, hand: i32) -> bool {
+        let target = self.entity_interact_handle(id) else return false
         let lent = self.lend_player(con)
         if not lent { return false }
         var fields = JavaHashMap<String, Tag>()
@@ -90925,9 +91610,12 @@ impl Network {
         if con.fake_entities.spawned_as(p.entity_id) {
             return true
         }
-        if self.plugins_listen(EVENT_PLAYER_INTERACT_ENTITY) and self.entity_interact_cancelled(mut con, d, p.entity_id, hand) {
-            self.send_inventory(mut con)
-            return true
+        if self.plugins_listen(EVENT_PLAYER_INTERACT_ENTITY) and self.entity_interact_in_reach(con, d, p.entity_id) {
+            let cancelled = self.entity_interact_cancelled(mut con, p.entity_id, hand)
+            if cancelled or con.player.awaiting or con.player.dim != d or not self.entity_interact_in_reach(con, d, p.entity_id) {
+                self.send_inventory(mut con)
+                return true
+            }
         }
         var es = self.take_entities(d)
         var mob = es.list.lend_mob(p.entity_id) else {
@@ -93029,13 +93717,25 @@ impl Network {
         for d in 0..self.levels.len() {
             self.levels[d].in_task = true
         }
-        // A hit in a task between ticks reads its entities as the task begins (CAL-2186).
-        if not self.in_tick_now() { self.frame_combat() }
+        // A hit in a task between ticks reads its entities as the task begins (CAL-2186), and its
+        // block updates call the blocks claimed then, in a window of its own (CAL-2203).
+        if not self.in_tick_now() {
+            self.frame_combat()
+            self.frame_block_rules(true)
+            if not self.rule_window {
+                self.open_rules()
+                self.rule_task = true
+            }
+        }
     }
 
     // The task ended: what waited of its levels' points of interest queued after what's queued
     // already, as `server.execute` queues it (CAL-604).
     fn task_ended(mut self) {
+        if self.rule_task {
+            self.rule_task = false
+            self.close_rules()
+        }
         for d in 0..self.levels.len() {
             self.levels[d].in_task = false
             let due = self.levels[d].pois_due.copy()
@@ -95523,10 +96223,12 @@ impl Network {
         }
         // The block and fluid tags bound again for natural spawning, random ticks, precipitation
         // and every level's blocks, as each `is(TagKey)` reads them (CAL-880); what's made of
-        // them for items and bodies let go of, made again when it's asked.
+        // them for items and bodies let go of, made again when it's asked; with the blocks plugins
+        // claim for `neighbor_changed` hooked again (CAL-2203).
         if let retagged = self.world.retag(registries.value) {
+            let hooked = retagged.with_hooked_neighbours(self.rule_hooked.copy())
             for d in 0..self.levels.len() {
-                self.levels[d].retagged(retagged)
+                self.levels[d].retagged(hooked)
             }
             self.item_facts = none
         }
@@ -113549,6 +114251,10 @@ impl Network {
         con.player.known_x = con.player.x - sx
         con.player.known_y = con.player.y - sy
         con.player.known_z = con.player.z - sz
+        if packet and walk and self.chunk_priority_allowed() {
+            con.player.forward_move_tick = some(self.ticks)
+            con.player.forward_velocity = (con.player.known_x, con.player.known_z)
+        }
         self.rider_known_told(con)
         con.player.moved_this_tick = true
         if moved_enough(con.player.known_x, con.player.known_y, con.player.known_z) {
@@ -114222,9 +114928,7 @@ impl Network {
         if con.player.mode == GameType.Spectator and con.player.based {
             return
         }
-        for pos in move_reads {
-            _ = self.read_now(d, pos)
-        }
+        self.finish_move_reads(d, move_reads)
     }
 
     // A move the server turns back (D420): the player put where they were, `at`, turned as the
@@ -127001,6 +127705,33 @@ impl Network {
         return self.read_at(d, pos, FULL_STATUS_LEVEL, false)
     }
 
+    fn chunk_priority_allowed(self) -> bool {
+        return not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying()
+    }
+
+    fn finish_move_reads(mut self, d: usize, reads: List<ChunkPos>) {
+        if reads.len() < 2 or self.dry != none or not self.chunk_priority_allowed() or not self.pass_allowed() {
+            for pos in reads {
+                _ = self.read_now(d, pos)
+            }
+            return
+        }
+        let keys = chunk_wait_keys(reads, 1)
+        let generation = chunk_wait_keys(reads, 2)
+        let (old_light, old_generation) = self.levels[d].prioritize_chunk_wait(keys, generation)
+        for pos in reads {
+            self.levels[d].load_now(pos)
+        }
+        self.level_lines()
+        self.levels[d].dispatch()
+        for pos in reads {
+            if not self.levels[d].reached(pos, FULL_STATUS_LEVEL, false) {
+                _ = self.main_pass(d, pos, FULL_STATUS_LEVEL, false, prepared: true)
+            }
+        }
+        _ = self.levels[d].prioritize_chunk_wait(old_light, old_generation)
+    }
+
     /// A block read of the server's own in the chunk `pos` of the level `d`, loading it where it
     /// isn't, for tests that compare other reads with one.
     pub fn read_chunk_now(mut self, d: usize, pos: ChunkPos) -> bool {
@@ -127068,9 +127799,16 @@ impl Network {
     // of the level `d` to be at the status whose level is `level`, with its starts where
     // `starts`, as vanilla's `getChunk` waits in its chunk source's `managedBlock` (CAL-478),
     // `pass_open`'s for that level alone. Whether it's there.
-    fn main_pass(mut self, d: usize, pos: ChunkPos, level: i32, starts: bool) -> bool {
+    fn main_pass(mut self, d: usize, pos: ChunkPos, level: i32, starts: bool, prepared: bool = false) -> bool {
         let opened = self.pass_open(some(d), false) else return false
         var p = opened
+        if not prepared and self.chunk_priority_allowed() {
+            let radius = if level == FULL_STATUS_LEVEL { 1 } else { 0 }
+            let keys = chunk_wait_keys([pos], radius)
+            let generation = chunk_wait_keys([pos], radius * 2)
+            let (old_light, old_generation) = self.levels[d].prioritize_chunk_wait(keys, generation)
+            p.chunk_wait = some((d, old_light, old_generation))
+        }
         loop {
             let there = self.levels[d].reached(pos, level, starts) or self.levels[d].terrain_blocked(some(pos))
             if not self.pass_more(mut p, there) {
@@ -127334,6 +128072,9 @@ impl Network {
 
     // Closes the pass `p` (CAL-478): its levels back in their tick as they were.
     fn pass_close(mut self, p: own Pass) {
+        if let (d, light, generation) = p.chunk_wait {
+            _ = self.levels[d].prioritize_chunk_wait(light.copy(), generation.copy())
+        }
         self.pass_resume(p)
         // Replaying, the reads of saved starts recorded after it, up to the next pass or what's
         // handed over next, for what the server reads after it (CAL-526).
@@ -128241,6 +128982,11 @@ impl Network {
                 Done.Unavailable(pos, io, made) => {
                     _ = self.levels[dim].unavailable(pos, io, made)
                 },
+                Done.ProviderReadFailed(pos, io, failure) => {
+                    self.link.chunk_read(dim, pos, io, failure)
+                    _ = self.levels[dim].provider_unavailable(pos, io, [])
+                },
+                Done.ProviderLookFailed(pos, failure) => self.link.chunk_looked(dim, pos, failure),
                 Done.SpawnUnavailable => self.levels[dim].spawn_unavailable(),
                 Done.Withdrawn(pos, io, made) => {
                     if need_pump {
@@ -128868,14 +129614,14 @@ impl Network {
         }
     }
 
-    fn send<T: Wire + Packet>(mut self, con: mut Connection, p: T, state: State) {
+    fn send<T: Wire + Packet>(mut self, con: mut Connection, p: T, state: State, hud: bool = false) {
         var w = packet_writer(self.world.registries)
         write_packet(p, state, mut w)
         if let problem = w.problem() {
             self.unwritten(mut con, state, T.id(state), problem)
             return
         }
-        self.send_bytes(mut con, w.into_bytes())
+        self.send_bytes_as(mut con, w.into_bytes(), false, hud)
     }
 
     // A packet of the ID `id` in `state` that couldn't be written, `problem`, sent the player
@@ -128906,7 +129652,7 @@ impl Network {
     }
 
     // `send_bytes`, of a packet that already has the client's IDs where `translated`.
-    fn send_bytes_as(mut self, con: mut Connection, packet: own List<u8>, translated: bool) {
+    fn send_bytes_as(mut self, con: mut Connection, packet: own List<u8>, translated: bool, hud: bool = false) {
         // A packet a plugin built, which no interception sees, is this one alone (CAL-2072).
         let plugins_own = self.plugin_bytes
         self.plugin_bytes = false
@@ -128929,6 +129675,25 @@ impl Network {
         }
         if con.outbound == State.Play {
             let pid = leading_varint(packet)
+            if not hud and not con.virtual_hud.is_empty() {
+                if pid == ClientboundSetDisplayObjective.id(State.Play) and hud_sidebar(con.virtual_hud) != none {
+                    if second_varint(packet) != 0 and second_varint(packet) != 2 { return }
+                }
+                if pid == ClientboundSetPlayerTeam.id(State.Play) {
+                    var r = Reader.new(packet.copy())
+                    _ = r.varint()!
+                    if let ok(p) = ClientboundSetPlayerTeam.read(mut r) {
+                        var filtered = p.copy()
+                        filtered.body.players.retain(|who| hud_team(con.virtual_hud, who) == none)
+                        if filtered.body.players.len() != p.body.players.len() {
+                            if not filtered.body.players.is_empty() or p.body.method == 0 {
+                                self.send(mut con, filtered, State.Play, hud: true)
+                            }
+                            return
+                        }
+                    }
+                }
+            }
             // The boss bars the client shows, which a restart's new process takes away (CAL-909).
             if pid == ClientboundBossEvent.id(State.Play) {
                 note_bar(mut con.carried.bars, packet)
@@ -129115,13 +129880,16 @@ impl Network {
         for op in ops {
             match op {
                 VirtualOp.Show(id, who, spec) => {
-                    if spec.entity == none {
+                    if let h = spec.hud {
+                        self.set_hud(id, some([who]), some(h.display.copy()), false)
+                    } else if spec.entity == none {
                         self.show_fakes(id, [who], spec, false)
                     } else {
                         self.show_fake_entity(id, [who], spec, false)
                     }
                 },
                 VirtualOp.Hide(id, who) => {
+                    self.set_hud(id, some([who]), none, true)
                     self.hide_fakes(id, some([who]))
                     self.hide_fake_entity(id, some([who]))
                 },
@@ -129129,13 +129897,16 @@ impl Network {
                 // connection that shows it, whoever the table counts as its viewers: a player back
                 // before their old session's quit settles isn't one.
                 VirtualOp.Change(id, spec, viewers) => {
-                    if spec.entity == none {
+                    if let h = spec.hud {
+                        self.set_hud(id, some(viewers.copy()), some(h.display.copy()), true)
+                    } else if spec.entity == none {
                         self.show_fakes(id, viewers, spec, true)
                     } else {
                         self.show_fake_entity(id, viewers, spec, true)
                     }
                 },
                 VirtualOp.Gone(id, _) => {
+                    self.set_hud(id, none, none, true)
                     self.hide_fakes(id, none)
                     self.hide_fake_entity(id, none)
                 },
@@ -129154,6 +129925,150 @@ impl Network {
         self.fake_entities_shown = any
     }
 
+    fn set_hud(mut self, id: u64, viewers: List<Uuid>?, view: HudView?, shown_only: bool) {
+        for slot in 0..self.connections.len() {
+            if not hud_viewer(self.connections[slot], id, viewers, shown_only) { continue }
+            var con = self.connections[slot].take() else continue
+            self.change_hud(mut con, id, view)
+            self.connections[slot] = some(con)
+        }
+    }
+
+    fn change_hud(mut self, con: mut Connection, id: u64, view: HudView?) {
+        let before = hud_sidebar(con.virtual_hud)
+        let old = con.virtual_hud.remove(id)
+        if let v = view { con.virtual_hud.insert(id, v.copy()) }
+        let after = hud_sidebar(con.virtual_hud)
+        var old_members = List<String>()
+        if let previous = old {
+            match previous {
+                HudView.Team(t) => old_members = t.members.copy(),
+                _ => {},
+            }
+        }
+        if let v = view {
+            match v {
+                HudView.Boss(b) => {
+                    let bar = hud_uuid(id, false)
+                    if old == none {
+                        self.send(mut con, ClientboundBossEvent { bar: bar, operation: BossOperation.Add(b.copy()) }, State.Play)
+                    } else {
+                        for op in [BossOperation.Name(b.name.copy()), BossOperation.Progress(b.progress), BossOperation.Style(b.color, b.overlay), BossOperation.Properties(b.flags)] {
+                            self.send(mut con, ClientboundBossEvent { bar: bar, operation: op.copy() }, State.Play)
+                        }
+                    }
+                },
+                HudView.Sidebar(s) => {
+                    let name = hud_key(id)
+                    let body = ObjectiveBody { method: if old == none { 0i8 } else { 2i8 }, display_name: s.title.to_nbt(), format: some(NumberFormat { kind: 0 }) }
+                    self.send(mut con, ClientboundSetObjective { name: name.copy(), body: body }, State.Play)
+                    if let HudView.Sidebar(prior) = old {
+                        for i in s.lines.len()..prior.lines.len() {
+                            self.send(mut con, ClientboundResetScore { owner: hud_line(id, i), objective: some(name.copy()) }, State.Play)
+                        }
+                    }
+                    for i in 0..s.lines.len() {
+                        let score = ScoreValue { value: 15 - i32.wrap(i), display: some(s.lines[i].to_nbt()) }
+                        self.send(mut con, ClientboundSetScore { owner: hud_line(id, i), objective: name.copy(), value: score }, State.Play)
+                    }
+                },
+                HudView.Team(t) => {
+                    let name = hud_key(id)
+                    let params = TeamParams { display_name: t.name.to_nbt(), prefix: t.prefix.to_nbt(), suffix: t.suffix.to_nbt(), name_tags: 0, collision: 0, color: t.color, options: 0 }
+                    var members = List<String>()
+                    for who in t.members {
+                        if hud_team(con.virtual_hud, who) == some(id) { members.push(who.copy()) }
+                    }
+                    if old == none {
+                        self.send(mut con, ClientboundSetPlayerTeam { name: name, body: TeamBody { method: 0, params: some(params), players: members } }, State.Play, hud: true)
+                    } else {
+                        self.send(mut con, ClientboundSetPlayerTeam { name: name.copy(), body: TeamBody { method: 2, params: some(params) } }, State.Play, hud: true)
+                        let removed = hud_removed_members(con.virtual_hud, id, old_members.copy(), t.members)
+                        if not removed.is_empty() {
+                            self.send(mut con, ClientboundSetPlayerTeam { name: name.copy(), body: TeamBody { method: 4, players: removed } }, State.Play, hud: true)
+                        }
+                        if not members.is_empty() {
+                            self.send(mut con, ClientboundSetPlayerTeam { name: name, body: TeamBody { method: 3, players: members } }, State.Play, hud: true)
+                        }
+                        old_members.retain(|who| not t.members.contains(who.copy()))
+                    }
+                },
+                HudView.Tab(t) => {
+                    let entry = PlayerEntry { id: hud_uuid(id, true), name: "Calcite", listed: true, latency: t.latency, display_name: some(t.label.copy()), list_order: t.order }
+                    let actions = (if old == none { ADD_PLAYER | UPDATE_LISTED } else { 0u8 }) | UPDATE_LATENCY | UPDATE_DISPLAY_NAME | UPDATE_LIST_ORDER
+                    self.send(mut con, ClientboundPlayerInfoUpdate { info: PlayerInfo { actions: actions, entries: [entry] } }, State.Play)
+                },
+            }
+        } else if let previous = old {
+            self.remove_hud_packet(mut con, id, previous)
+        }
+        for who in old_members {
+            if let team_id = hud_team(con.virtual_hud, who) {
+                if team_id < id {
+                    self.send(mut con, ClientboundSetPlayerTeam { name: hud_key(team_id), body: TeamBody { method: 3, players: [who.copy()] } }, State.Play, hud: true)
+                }
+            } else if let team = self.world.scoreboard.team_name(who) {
+                self.send(mut con, ClientboundSetPlayerTeam { name: team, body: TeamBody { method: 3, players: [who.copy()] } }, State.Play, hud: true)
+            }
+        }
+        if before != after { self.show_hud_sidebar(mut con, before, after) }
+    }
+
+    fn remove_hud_packet(mut self, con: mut Connection, id: u64, view: HudView) {
+        match view {
+            HudView.Boss(_) => self.send(mut con, ClientboundBossEvent { bar: hud_uuid(id, false), operation: BossOperation.Remove }, State.Play),
+            HudView.Sidebar(_) => self.send(mut con, ClientboundSetObjective { name: hud_key(id), body: ObjectiveBody { method: 1, display_name: Tag.Str(String()) } }, State.Play),
+            HudView.Team(_) => self.send(mut con, ClientboundSetPlayerTeam { name: hud_key(id), body: TeamBody { method: 1 } }, State.Play, hud: true),
+            HudView.Tab(_) => self.send(mut con, ClientboundPlayerInfoRemove { profile_ids: [hud_uuid(id, true)] }, State.Play),
+        }
+    }
+
+    fn show_hud_sidebar(mut self, con: mut Connection, before: u64?, after: u64?) {
+        if let id = after {
+            if before == none {
+                for i in 3..self.world.scoreboard.display.len() {
+                    if self.world.scoreboard.display[i] != none {
+                        self.send(mut con, ClientboundSetDisplayObjective { slot: i32.wrap(i), objective: "" }, State.Play, hud: true)
+                    }
+                }
+            }
+            self.send(mut con, ClientboundSetDisplayObjective { slot: 1, objective: hud_key(id) }, State.Play, hud: true)
+        } else {
+            for i in 1..self.world.scoreboard.display.len() {
+                if i == 2 { continue }
+                if let actual = self.world.scoreboard.display[i].copy() {
+                    self.send(mut con, ClientboundSetDisplayObjective { slot: i32.wrap(i), objective: actual.copy() }, State.Play, hud: true)
+                }
+            }
+        }
+    }
+
+    fn adopt_hud(mut self, con: mut Connection, kept_play: bool) {
+        let profile = con.profile.copy() else return
+        let (kept, stale, _) = if let d = self.driver.value { d.host.carried_virtuals(profile.id) } else { return }
+        if kept_play {
+            var previous = SortedMap<u64, HudView>()
+            for (id, spec) in stale {
+                if let h = spec.hud { previous.insert(id, h.display.copy()) }
+            }
+            for (id, spec) in kept {
+                if let h = spec.hud { previous.insert(id, h.display.copy()) }
+            }
+            con.virtual_hud = previous
+            for (id, old) in con.virtual_hud.copy() {
+                if let HudView.Boss(_) = old {
+                    // The handoff already removes all the boss bars the client knew.
+                    _ = con.virtual_hud.remove(id)
+                } else {
+                    self.change_hud(mut con, id, none)
+                }
+            }
+        }
+        for (id, spec) in kept {
+            if let h = spec.hud { self.change_hud(mut con, id, some(h.display.copy())) }
+        }
+    }
+
     // What `con`, a player a hot restart carried, was shown of the plugins' fake blocks as the old
     // process let go: each object still kept laid over what it's sent from now, which its client
     // shows already; and, where `resend`, as its client keeps its chunks, the blocks of objects
@@ -129165,7 +130080,9 @@ impl Network {
         let profile = con.profile.copy() else return
         let (kept, stale, held) = if let d = self.driver.value { d.host.carried_virtuals(profile.id) } else { return }
         for (id, spec) in kept {
-            if spec.entity != none {
+            if spec.hud != none {
+                continue
+            } else if spec.entity != none {
                 let shown = self.fake_entity_shown(spec) else continue
                 con.fake_entities.put(id, shown)
                 self.fake_entities_shown = true
@@ -129175,7 +130092,7 @@ impl Network {
         }
         if not resend { return }
         var touched = List<FakeSpot>()
-        for spec in stale {
+        for (_, spec) in stale {
             let d = self.world_index(spec.world) else continue
             for b in spec.blocks { touched.push(FakeSpot { dim: d, x: b.x, y: b.y, z: b.z }) }
         }
@@ -137008,6 +137925,7 @@ fn faked_packet(con: Connection, pid: i32, fake_add: bool) -> bool {
     if con.outbound != State.Play { return false }
     if fake_add { return true }
     if not con.fakes.is_empty() and overlaid(pid) { return true }
+    if not con.virtual_hud.is_empty() and (pid == ClientboundSetDisplayObjective.id(State.Play) or pid == ClientboundSetPlayerTeam.id(State.Play)) { return true }
     // What `send_bytes` checks against the plugins' fake entities (CAL-2075).
     let play = State.Play
     let shows = not con.fake_entities.is_empty() or con.fake_entities.any_taken()
@@ -137064,6 +137982,51 @@ fn out_state(con: Connection) -> u32? {
 fn viewer_of(con: Connection, viewers: List<Uuid>) -> bool {
     let p = con.profile else return false
     return viewers.contains(p.id)
+}
+
+fn hud_key(id: u64) -> String {
+    return "\ncalcite_hud_{id}"
+}
+
+fn hud_viewer(c: Connection?, id: u64, viewers: List<Uuid>?, shown_only: bool) -> bool {
+    let con = c else return false
+    if shown_only and not con.virtual_hud.contains(id) { return false }
+    if let wanted = viewers { if not viewer_of(con, wanted) { return false } }
+    return in_world(con) and con.outbound == State.Play and not con.gone and not con.closing
+}
+
+fn hud_line(id: u64, line: usize) -> String {
+    return "\ncalcite_hud_{id}_{line}"
+}
+
+fn hud_uuid(id: u64, tab: bool) -> Uuid {
+    return Uuid.new(if tab { 0x43616c6369748001 } else { 0x43616c6369748000 }, i64.wrap(id | (1u64 << 63)))
+}
+
+fn hud_sidebar(objects: SortedMap<u64, HudView>) -> u64? {
+    var found: u64? = none
+    for (id, view) in objects {
+        if let HudView.Sidebar(_) = view { found = some(id) }
+    }
+    return found
+}
+
+fn hud_team(objects: SortedMap<u64, HudView>, member: String) -> u64? {
+    var found: u64? = none
+    for (id, view) in objects {
+        if let HudView.Team(t) = view {
+            if t.members.contains(member.copy()) { found = some(id) }
+        }
+    }
+    return found
+}
+
+fn hud_removed_members(objects: SortedMap<u64, HudView>, id: u64, old: List<String>, now: List<String>) -> List<String> {
+    var removed = List<String>()
+    for who in old {
+        if not now.contains(who.copy()) and (hud_team(objects, who) ?? 0) < id { removed.push(who.copy()) }
+    }
+    return removed
 }
 
 struct Fanout {

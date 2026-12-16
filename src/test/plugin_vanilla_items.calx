@@ -131,6 +131,11 @@ pub fn use_block(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.Int(face) = e.fields["face"] else fail AbiError { code: -1 }
     let Tag.Int(hand) = e.fields["hand"] else fail AbiError { code: -1 }
     if pos[2] == 2 { try Event.cancel(ctx, true) }
+    if pos[2] == 4 {
+        var to = try ctx.player_location(player)
+        to.x += 0.5
+        try ctx.player_teleport(player, to)
+    }
     let held = e.fields.contains("item")
     try ctx.log(LOG_LEVEL_INFO, "use block {pos[0]} {pos[1]} {pos[2]} {face} {hand} {held}")
 }
@@ -146,7 +151,13 @@ pub fn use_entity(ctx: RegionCtx, e: Event) ! AbiError {
         ok(_) => String("ok"),
         err(failure) => String(failure.name()),
     }
-    try Event.cancel(ctx, true)
+    if hand == 1 {
+        var to = try ctx.player_location(player)
+        to.x += 0.5
+        try ctx.player_teleport(player, to)
+    } else {
+        try Event.cancel(ctx, true)
+    }
     try ctx.log(LOG_LEVEL_INFO, "use entity {hand} {snapshot}")
 }
 
@@ -160,6 +171,13 @@ pub fn inventory_click(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.Int(action) = e.fields["action"] else fail AbiError { code: -1 }
     let inventory = Inventory { raw: u64.wrap(raw) }
     let size = try ctx.inventory_size(inventory)
+    if action == 5 {
+        if button == 2 {
+            try Event.cancel(ctx, true)
+            try ctx.log(LOG_LEVEL_INFO, "cancel drag finish")
+        }
+        return
+    }
     if slot != 44 and not (size == 63 and slot == 0) { return }
     let item = try ctx.inventory_get(inventory, u32.wrap(slot))
     let read_only = match ctx.inventory_set(inventory, u32.wrap(slot), []) {
@@ -397,6 +415,18 @@ fn click(c: Vanilla, state_id: i32, slot: i16, left: Tag?, carried: Tag?, left_c
     return named(String("container_click"), w)
 }
 
+fn drag(c: Vanilla, menu: i32, state: i32, slot: i16, button: i8, carried: own Tag) -> List<u8> {
+    var w = Writer.new()
+    w.varint(menu)
+    w.varint(state)
+    w.i16(slot)
+    w.i8(button)
+    w.varint(5)
+    w.varint(0)
+    hashed(c, some(carried), mut w)
+    return named(String("container_click"), w)
+}
+
 // The server, with the plugin's items in its registries as a server that loads plugins first has
 // them, those registries, and what the plugin logged as it loaded.
 fn start(dir: String, runtime: String) -> (Rig, Shared<Registries>, List<String>) {
@@ -407,7 +437,7 @@ fn start(dir: String, runtime: String) -> (Rig, Shared<Registries>, List<String>
     } else {
         settings.trusted = ["gems"]
     }
-    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.gems]\ngrant = [\"registries\"]\n")!
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.gems]\ngrant = [\"registries\", \"persistence\"]\n")!
     let vanilla = load_vanilla_data()
     var host = PluginHost.boot(settings, [], some(vanilla.registries.copy()))
     let startup = host.take_notices()
@@ -507,7 +537,8 @@ fn interaction_checks(c: mut Vanilla, rig: mut Rig, at: usize) {
     _ = answer(mut rig, String("item replace entity Steve hotbar.0 with minecraft:stone"))
     _ = answer(mut rig, String("item replace entity Steve hotbar.8 with minecraft:stone"))
     _ = answer(mut rig, String("setblock 1 -60 2 minecraft:lever[face=floor,facing=north]"))
-    _ = answer(mut rig, String(#"setblock 1 -60 3 minecraft:chest{Items:[{Slot:0b,id:"minecraft:stone",count:1}]}"#))
+    _ = answer(mut rig, String(#"setblock 1 -60 3 minecraft:chest{Items:[{Slot:0b,id:"minecraft:stone",count:1},{Slot:1b,id:"minecraft:stone",count:4}]}"#))
+    _ = answer(mut rig, String("setblock 1 -60 4 minecraft:lever[face=floor,facing=north]"))
     _ = answer(mut rig, String("tp Steve 1.5 -60 1.5"))
     rig.accept_pending(at)
     _ = lines(mut rig)
@@ -539,10 +570,32 @@ fn interaction_checks(c: mut Vanilla, rig: mut Rig, at: usize) {
     expected_client_event(mut rig, String("inventory click 63 0 0 0 true denied"))
     let kept = answer(mut rig, String("data get block 1 -60 3 Items[0].id"))
     assert(kept.contains("minecraft:stone"), "cancelled chest click moved the stack")
+    let stones = parse(#"{id:"minecraft:stone",count:4}"#)!
+    let pickup_state = rig.clients[at].state_id
+    rig.send(at, click(c, pickup_state, 1i16, none, some(stones.copy()), none, menu))
+    rig.tick()
+    assert(answer(mut rig, #"execute unless data block 1 -60 3 Items[{Slot:1b}]"#).contains("Test passed"), "drag setup did not pick up the stack")
+    for (slot, button) in [(-999i16, 0i8), (2i16, 1i8), (-999i16, 2i8)] {
+        let state = rig.clients[at].state_id
+        rig.send(at, drag(c, menu, state, slot, button, stones.copy()))
+        rig.tick()
+    }
+    expected_client_event(mut rig, String("cancel drag finish"))
+    let drag_state = rig.clients[at].state_id
+    rig.send(at, drag(c, menu, drag_state, -999i16, 6i8, stones.copy()))
+    rig.tick()
+    assert(answer(mut rig, #"execute unless data block 1 -60 3 Items[{Slot:2b}]"#).contains("Test passed"), "cancelled drag left a queued slot")
     var close = Writer.new()
     close.varint(menu)
     rig.send(at, named(String("container_close"), close))
     rig.tick()
+    _ = answer(mut rig, String("clear Steve minecraft:stone"))
+    rig.send(at, use_block_at(4, 13))
+    rig.tick()
+    expected_client_event(mut rig, String("use block 1 -60 4 1 0 false"))
+    assert(rig.server.player_awaiting_teleport(String("Steve")) != none, "block handler did not teleport")
+    assert(answer(mut rig, String("execute if block 1 -60 4 minecraft:lever[powered=false]")).contains("Test passed"), "teleported block user powered the lever")
+    rig.accept_pending(at)
 
     let seen_before = rig.clients[at].seen.len()
     _ = answer(mut rig, String("summon chest_minecart 1.5 -60 1.5"))
@@ -559,6 +612,25 @@ fn interaction_checks(c: mut Vanilla, rig: mut Rig, at: usize) {
         let (kind, _) = packets[i].copy()
         assert(names[usize.wrap(kind)] != "open_screen", "cancelled use opened the minecart")
     }
+    let from_teleport = kept_count(rig, at)
+    rig.send(at, packet(ServerboundInteract { entity_id: ids[ids.len() - 1], hand: 1, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    expected_client_event(mut rig, String("use entity 1 unsupported"))
+    assert(rig.server.player_awaiting_teleport(String("Steve")) != none, "entity handler did not teleport")
+    let after_teleport = rig.clients[at].play_bytes.copy() ?? panic("no packets kept")
+    for i in from_teleport..after_teleport.len() {
+        let (kind, _) = after_teleport[i].copy()
+        assert(names[usize.wrap(kind)] != "open_screen", "teleported entity user opened the minecart")
+    }
+    rig.accept_pending(at)
+
+    _ = answer(mut rig, String(#"summon ender_dragon 2.5 -57 2.5 {DragonPhase:10}"#))
+    rig.tick()
+    let tracked = rig.clients[at].seen.copy()
+    assert(tracked.len() > ids.len(), "dragon not tracked")
+    rig.send(at, packet(ServerboundInteract { entity_id: tracked[tracked.len() - 1] + 3, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    expected_client_event(mut rig, String("use entity 0 unsupported"))
 }
 
 // Item tags hold no custom item shown as its base, even where a pack puts it in one.

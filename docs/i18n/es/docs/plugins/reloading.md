@@ -51,6 +51,8 @@ Una nueva versión que no vuelve a exportar un servicio, o lo exporta en una ver
 
 `--cascade` recarga, después del plugin, cada plugin en marcha que depende de él en `[dependencies]` o buscó uno de sus servicios, y luego los plugins que dependen de esos, todos en el orden de carga. Cada uno se pone en su lugar por turno, como una recarga propia. Un dependiente recargado así se comprueba con las `[dependencies]` de su nueva versión, así que un plugin y los plugins que lo necesitan pueden pasar juntos a una nueva versión mayor. Un dependiente cuya nueva versión no carga sigue funcionando como estaba, y sus llamadas a un servicio que la nueva versión rompió reciben `stale_handle`. `/calcite plugin reload all` recarga todos los plugins de todos modos, así que un plugin que llama y va después en el orden de carga no la detiene.
 
+Si la recarga de un plugin que llama falla después de buscar un servicio, el host restaura sus requisitos de versión anteriores. Esos requisitos se siguen aplicando en recargas posteriores del proveedor.
+
 ## Cuándo se niega
 
 El servidor se niega a recargar, y la versión antigua sigue funcionando, cuando:
@@ -70,8 +72,18 @@ Cada negativa que necesita un reinicio dice que se use `/restart`, y cada una qu
 
 La mayoría de las negativas llegan antes de tocar nada de la versión antigua. El servidor comprueba los registros y los servicios exportados por la versión nueva después de su `on_load`; para entonces ya se ejecutó el `on_unload` de la versión antigua. Si la nueva versión registra las mismas entradas personalizadas y los mismos hooks de red, el servidor conserva los registros, los ID y los handles existentes. Si difieren o la versión nueva rompe a un plugin que llama a uno de sus servicios, la versión antigua sigue funcionando con sus registros y servicios.
 
+El valor predeterminado `plugin-reload-registry-policy=refuse` de `calcite.properties` exige `/restart` para aplicar cambios en los registros sincronizados. La reconfiguración en directo aún no está disponible. Si eliges `reconfigure`, el servidor no arranca.
+
 ## Bibliotecas nativas
 
 Una biblioteca nativa no se puede descargar, así que cada recarga nativa mapea una copia propia, en `cache/plugins/reload/<run>/`. La copia se escribe junto a su nombre y se renombra a su sitio, así que un fallo no deja una biblioteca a medio escribir que mapear. Cada copia se mapea al final de un tick, al ponerla en su sitio, así que los constructores de la biblioteca se ejecutan ahí y nunca fuera del tick. Las versiones antiguas siguen en memoria hasta que el servidor se detiene, por eso un plugin nativo se puede recargar como mucho 32 veces en una ejecución; una versión rechazada después de mapear su copia también cuenta. Un arranque borra las copias de los servidores que se detuvieron, y conserva las de un servidor que sigue en marcha y comparte la carpeta de caché. El host no detiene los hilos que un plugin nativo inicia por su cuenta: termínalos en `on_unload`, o seguirán ejecutando el código de la versión antigua.
 
 Al arrancar, una biblioteca nativa suelta (`plugins/<id>.so`, `.dylib` o `.dll`) se mapea desde la carpeta de plugins. Windows no deja reemplazar ni borrar un archivo mapeado, así que primero renómbrala a un nombre que no termine en la extensión de la biblioteca, como `<id>.dll.old`, y luego pon la nueva versión en su lugar. Los paquetes y los plugins de código fuente se mapean desde la caché y se pueden reemplazar tal cual.
+
+## Reinicios en caliente {#hot-restarts}
+
+Durante un `/restart` con arranque anticipado, el nuevo proceso prepara las bibliotecas nativas, compila los módulos WASM y llena la caché de paquetes de datos. No ejecuta código de plugins hasta que el proceso anterior guarda y entrega el mundo. El nuevo proceso ejecuta `on_load` con los datos de sesión restaurados y solo carga paquetes de plugins que se iniciaron correctamente.
+
+- Los datos guardados quedan en disco. Los datos de sesión, las tareas programadas, los mensajes en cola y las secuencias aleatorias del juego se conservan para los plugins que se cargan y, en el caso del estado de un jugador, para las conexiones que se traspasan. La memoria del plugin no se conserva.
+- Las operaciones asíncronas en curso no se traspasan. El nuevo proceso solo inicia sus propias operaciones y ejecuta las tareas heredadas cuando el proceso anterior le cede el control.
+- Si solo cambian los comandos, los clientes pueden seguir jugando y recibir el nuevo árbol de comandos. Otros cambios del contrato pueden requerir una reconfiguración o una transferencia. Si el proceso nuevo falla durante el periodo de prueba, el anterior reanuda la ejecución con sus plugins.

@@ -22,7 +22,7 @@ import storage.region.{Compression, External, Stored}
 import storage.regions.{ChunkRead, encode_tag, unpack_root}
 import storage.rescue.{Journal, JournalSetup, spatial_key}
 import storage.store.{RecordKind, RecordStore, StoreId, take_late}
-import world.poi.{PoiSource}
+import world.poi.{POI_PROVIDER_READ_FAILED, PoiSource}
 import world.pos.{ChunkPos}
 import worldgen.references.{chunk_key}
 
@@ -879,7 +879,12 @@ impl EntityIoState {
                         out.push((pos, t))
                     }
                 },
-                _ => {},
+                err(e) => {
+                    if e.from_provider() {
+                        out.push((pos, Tag.Str(String(POI_PROVIDER_READ_FAILED))))
+                    }
+                },
+                ok(none) => {},
             }
         }
         self.tell_late(mut ignored)
@@ -1500,11 +1505,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             s.gate_failed_from = 0
         },
         Ask.Durable(seq) => {
-            let cap = if s.gate_failed_from > 0 { s.gate_failed_from - 1 } else { seq }
-            let target = if seq < cap { seq } else { cap }
-            if target > s.durable {
-                s.durable = target
-            }
+            s.durable = durable_after(s.durable, s.gate_failed_from, seq)
             if not s.waiting_flushes.is_empty() {
                 var any_ready = false
                 for (need, _) in s.waiting_flushes {
@@ -1771,22 +1772,58 @@ impl EntityFlush {
     }
 }
 
+fn durable_after(durable: u64, failed_from: u64, seq: u64) -> u64 {
+    let cap = if failed_from > 0 { failed_from - 1 } else { seq }
+    return durable.max(seq.min(cap))
+}
+
+// A single queue token serializes saver notices with the first start, which publishes the
+// accumulated watermark before releasing the token or accepting any entity IO work.
+struct EntityGateStart {
+    started: bool = false
+    durable: u64 = 0
+    failed_from: u64 = 0
+}
+
 /// What the rescue journal's saver holds to tell a level's entity IO thread how far its atomic
 /// batches are durable on disk (CAL-1761).
 pub struct EntityGate {
     to: Sender<Ask>
+    before_start: Receiver<EntityGateStart>? = none
 }
 
 impl EntityGate {
     /// The saver's atomic rescue-journal batches up to `seq` are durable on disk.
     pub fn durable(mut self, seq: u64) {
-        self.to.send(Ask.Durable(seq))
+        self.notice(seq, false)
     }
 
     /// The saver's atomic rescue-journal batch `seq` failed to write or sync; do not advance
     /// `durable` and fail any `FlushAt` probes waiting on `<= seq`.
     pub fn failed(mut self, seq: u64) {
-        self.to.send(Ask.Failed(seq))
+        self.notice(seq, true)
+    }
+
+    fn notice(mut self, seq: u64, failed: bool) {
+        if let held = self.before_start.take() {
+            var pending = held
+            var put = pending.sender()
+            var state = pending.wait()!
+            if not state.started {
+                if failed {
+                    if seq > 0 and (state.failed_from == 0 or seq < state.failed_from) {
+                        state.failed_from = seq
+                    }
+                } else {
+                    state.durable = durable_after(state.durable, state.failed_from, seq)
+                }
+                put.send(state)
+                self.before_start = some(pending)
+                return
+            }
+            put.send(state)
+        }
+        self.to.send(if failed { Ask.Failed(seq) } else { Ask.Durable(seq) })
     }
 }
 
@@ -1825,6 +1862,7 @@ pub struct EntityJobs {
     grouped_writes: List<(ChunkPos, Tag?, u64, u64)>? = none
     // The last full save `base` was told of before the thread started, which it's told first.
     base_before_start: u64 = 0
+    gate_before_start: Receiver<EntityGateStart>? = none
     // What `take_lines` took that wasn't lines, which `take_done` gives first (CAL-1886).
     held_done: Deque<EntityDone>? = none
 }
@@ -1926,6 +1964,16 @@ impl EntityJobs {
         }
     }
 
+    pub fn unstarted_asks_for_test(mut self) -> usize {
+        assert(self.storage != none, "the entity IO thread has started")
+        var queued = List<Ask>()
+        while let ask = self.asks.next() { queued.push(ask) }
+        let count = queued.len()
+        queued.reverse()
+        while let ask = queued.pop() { self.to_asks.send(ask) }
+        return count
+    }
+
     /// Publishes `entries` as one atomic `Ask.WriteBatch`.
     pub fn write_batch(mut self, entries: own List<(ChunkPos, Tag?, u64)>) {
         if entries.is_empty() {
@@ -1993,8 +2041,19 @@ impl EntityJobs {
     /// returning the gate handle for `Saving` (CAL-1761). Deferred until the thread starts.
     pub fn gate(mut self) -> EntityGate {
         self.flush_write_group()
+        if self.storage == none {
+            self.to_asks.send(Ask.Gate)
+            return EntityGate { to: self.to_asks.copy() }
+        }
+        let held = self.gate_before_start.take()
+        let reset = held != none
+        var pending = held ?? Receiver<EntityGateStart>()
+        var put = pending.sender()
+        if reset { _ = pending.wait()! }
         self.to_asks.send(Ask.Gate)
-        return EntityGate { to: self.to_asks.copy() }
+        put.send(EntityGateStart {})
+        self.gate_before_start = some(pending.share())
+        return EntityGate { to: self.to_asks.copy(), before_start: some(pending) }
     }
 
     /// Lets the rescue journal's log go of the writes handed before the base of the full save
@@ -2260,6 +2319,15 @@ impl EntityJobs {
         let storage = self.storage.take() else return
         if self.base_before_start > 0 {
             self.to_asks.send(Ask.Base(self.base_before_start))
+        }
+        if let held = self.gate_before_start.take() {
+            var pending = held
+            var put = pending.sender()
+            var state = pending.wait()!
+            if state.durable > 0 { self.to_asks.send(Ask.Durable(state.durable)) }
+            if state.failed_from > 0 { self.to_asks.send(Ask.Failed(state.failed_from)) }
+            state.started = true
+            put.send(state)
         }
         _ = unsafe { Thread.spawn(EntityIoThread { storage: storage, compression: self.compression, decode_entities: self.decode_entities, keep_raw: self.keep_raw, asks: self.asks.share(), done: self.to_done.share(), waker: self.waker }) }
     }
