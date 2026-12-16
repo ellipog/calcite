@@ -196,13 +196,16 @@ export function shelfOf(v: unknown): Shelf | null {
 /** A UTC day as `YYYY-MM-DD`. */
 export const DAY = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 
+/** Whether `s` is a day of the calendar as `YYYY-MM-DD`, so not 2026-02-31. */
+export const isDay = (s: string) => DAY.test(s) && new Date(`${s}T00:00:00Z`).toISOString().startsWith(s);
+
 export function eventOf(v: unknown): StoreEvent | null {
 	if (!isObject(v) || !isObject(v.title) || !Array.isArray(v.entries)) return null;
 	const title = v.title;
 	const starts = text(v.starts) ?? '';
 	const ends = text(v.ends) ?? '';
 	if ((v.tab !== 'plugins' && v.tab !== 'ports') || (v.placement !== 'feature' && v.placement !== 'strip')) return null;
-	if (!DAY.test(starts) || !DAY.test(ends) || ends < starts || !LOCALES.every((l) => typeof title[l] === 'string')) return null;
+	if (!isDay(starts) || !isDay(ends) || ends < starts || !LOCALES.every((l) => typeof title[l] === 'string')) return null;
 	return {
 		tab: v.tab,
 		title: Object.fromEntries(LOCALES.map((l) => [l, title[l]])) as Record<Locale, string>,

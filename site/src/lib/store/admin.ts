@@ -5,7 +5,7 @@
 import { LOCALE_LABELS, LOCALES } from '@/lib/i18n/config';
 import { fill, type StoreDict } from '@/lib/i18n/store-en';
 import type { Entry } from './directory';
-import { DAY, type Shelf, type StoreEvent } from './listing';
+import { isDay, type Shelf, type StoreEvent } from './listing';
 import { httpsUrl } from './safe';
 
 export type Account = { provider: 'github'; account_id: string };
@@ -253,7 +253,7 @@ export function eventProblems(e: StoreEvent): EventProblem[] {
 		const n = [...(e.title[locale] ?? '')].length;
 		if (n < 1 || n > SHELF_TITLE_MAX) out.push({ kind: 'title', locale });
 	}
-	if (!DAY.test(e.starts) || !DAY.test(e.ends) || e.ends < e.starts) out.push({ kind: 'dates' });
+	if (!isDay(e.starts) || !isDay(e.ends) || e.ends < e.starts) out.push({ kind: 'dates' });
 	if (e.art !== null && !httpsUrl(e.art)) out.push({ kind: 'art' });
 	if (e.entries.length < 1 || e.entries.length > SHELF_ITEMS_MAX) out.push({ kind: 'items', max: SHELF_ITEMS_MAX });
 	const seen = new Set<string>();

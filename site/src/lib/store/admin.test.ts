@@ -74,6 +74,9 @@ test('event checks catch each limit', () => {
 	assert.deepEqual(eventProblems(jam({ starts: '' })), [{ kind: 'dates' }]);
 	assert.deepEqual(eventProblems(jam({ ends: '2026-11-30' })), [{ kind: 'dates' }]);
 	assert.deepEqual(eventProblems(jam({ starts: '2026-13-01' })), [{ kind: 'dates' }]);
+	assert.deepEqual(eventProblems(jam({ starts: '2026-02-31' })), [{ kind: 'dates' }], 'a day past its month');
+	assert.deepEqual(eventProblems(jam({ ends: '2027-02-29' })), [{ kind: 'dates' }], 'February 29 outside a leap year');
+	assert.deepEqual(eventProblems(jam({ ends: '2028-02-29' })), [], 'February 29 in a leap year');
 	assert.deepEqual(eventProblems(jam({ art: 'http://media.example.invalid/x.webp' })), [{ kind: 'art' }]);
 	assert.deepEqual(eventProblems(jam({ entries: [] })), [{ kind: 'items', max: 24 }]);
 	assert.deepEqual(eventProblems(jam({ entries: ['a', 'a'] })), [{ kind: 'duplicateItem', item: 'a' }]);
