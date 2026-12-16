@@ -40,7 +40,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | [Entities](entity.md) | Entities by handle, and entity snapshots in bulk. |
 | [Worlds](world.md) | Worlds, heightmaps, sounds and particles, and worlds made at run time. |
 | [Blocks and chunks](block.md) | Block states one at a time and in bulk boxes and chunk sections, and block entity NBT. |
-| [Inventories and items](inventory.md) | Inventories by handle, virtual containers, and item stacks as NBT. |
+| [インベントリとアイテム](inventory.md) | ハンドルで扱うインベントリ、仮想コンテナー、NBT 形式のアイテムスタック。 |
 | [イベント](event.md) | イベントの購読、現在のイベントの変更とキャンセル、およびプラグイン定義のイベント。 |
 | [コマンド](command.md) | ロード時の Brigadier コマンドツリー登録、送信者への返信、コンソールコマンドの実行。 |
 | [権限](permission.md) | オペレーターレベルに応じた既定値を持つ権限ノードと、その確認。 |

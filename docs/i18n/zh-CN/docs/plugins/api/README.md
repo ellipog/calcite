@@ -40,7 +40,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | [Entities](entity.md) | Entities by handle, and entity snapshots in bulk. |
 | [Worlds](world.md) | Worlds, heightmaps, sounds and particles, and worlds made at run time. |
 | [Blocks and chunks](block.md) | Block states one at a time and in bulk boxes and chunk sections, and block entity NBT. |
-| [Inventories and items](inventory.md) | Inventories by handle, virtual containers, and item stacks as NBT. |
+| [物品栏和物品](inventory.md) | 通过句柄访问物品栏、虚拟容器和 NBT 格式的物品堆。 |
 | [事件](event.md) | 订阅事件、更改和取消当前事件，以及定义插件事件。 |
 | [命令](command.md) | 加载时注册 Brigadier 命令树、回复发送者以及运行控制台命令。 |
 | [权限](permission.md) | 按管理员级别设置权限节点的默认值，以及检查权限。 |
