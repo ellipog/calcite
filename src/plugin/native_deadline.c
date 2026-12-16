@@ -198,6 +198,11 @@ int calcite_deadline_interrupted(uint64_t deadline) {
     return __atomic_load_n(&d->interrupted, __ATOMIC_RELAXED);
 }
 
+const uint32_t *calcite_deadline_flag(uint64_t deadline) {
+    Deadline *d = (Deadline *)(uintptr_t)deadline;
+    return d ? &d->interrupted : NULL;
+}
+
 void calcite_deadline_disarm(uint64_t watch, uint64_t deadline) {
     Watch *w = (Watch *)(uintptr_t)watch;
     Deadline *d = (Deadline *)(uintptr_t)deadline;

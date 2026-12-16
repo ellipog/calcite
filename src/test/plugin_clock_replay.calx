@@ -236,6 +236,15 @@ fn load(_ctx: u64) -> i32 {
 @export_c("calcite_v1_on_call")
 fn call(ctx: u64, kind: u32, rounds: u64, _len: u32) -> i32 {
     if kind != CALL_KIND_TASK { return -1 }
+    if rounds == u64.MAX {
+        var acc = 1u64
+        var i = 0u64
+        while i < 1000000000 {
+            acc = (acc * 31 + i) % 1000003
+            i += 1
+        }
+        return i32.wrap(acc)
+    }
     var tick = 0i64
     var n = 0u64
     while n < rounds {
@@ -296,7 +305,7 @@ fn source(code: str, every: i64, at: i64, wasm: bool) -> String {
 
 // Builds `code` as the plugin `id` with `capabilities` into `dest`, from a folder of its own in
 // `dir`.
-fn build(dir: String, dest: String, id: str, code: String, capabilities: str, wasm: bool) {
+fn build(dir: String, dest: String, id: str, code: String, capabilities: str, wasm: bool, interrupt: bool = false) {
     let src = join(dir.copy(), String(id))
     make_dir_all(src.copy())!
     make_dir_all(dest.copy())!
@@ -307,6 +316,7 @@ fn build(dir: String, dest: String, id: str, code: String, capabilities: str, wa
     let ext = if wasm { "wasm" } else { native_ext() }
     var args: List<String> = ["build"]
     if wasm { args.extend(["--target", "wasm32"]) } else { args.push("--plugin") }
+    if interrupt { args.push("--plugin-interrupt") }
     args.extend(["{id}.calx", "-o", join(dest, "{id}.{ext}")])
     let calx = variable("CALX") ?? which("calx") else panic("the clock replay fixtures need calx")
     // Instrument the host, not the fixture builds.
@@ -326,6 +336,9 @@ fn build_all(dir: String, fixtures: String, wasm: bool) {
     let spin = join(fixtures, "spin")
     build(join(dir.copy(), "spin"), spin.copy(), "spinner", String(SPINNER), "\"providers\"", wasm)
     build(join(dir.copy(), "spin"), spin, "prober", String(PROBER), "", wasm)
+    if not wasm {
+        build(join(dir.copy(), "poll"), join(fixtures.copy(), "poll"), "staller", String(STALLER), "", false, interrupt: true)
+    }
     build(join(dir, "stall"), join(fixtures, "stall"), "staller", String(STALLER), "", wasm)
 }
 
@@ -782,6 +795,30 @@ fn stall(host: mut PluginHost, staller: usize, name: str) -> Clocked {
     return clock
 }
 
+fn native_poll_replay(run: String, fixtures: String) {
+    var rec = scene_host(run.copy(), fixtures.copy(), String("poll"), "poll-record", none, 5, 1000, 60, false)
+    rec.record_clocks()
+    rec.new_tick()
+    let staller = rec.find("staller")!
+    let live = rec.call(staller, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, u64.MAX, [])
+    assert(live.fault!.kind == FaultKind.OverBudget)
+    let stop = rec.take_clock(staller)
+    assert(stop.fault == CLOCK_OVER and stop.fuel < -1, "missing recorded native poll stop")
+    let tape = rec.take_clocks()
+    rec.shutdown()
+
+    var back = scene_host(run, fixtures, String("poll"), "poll-replay", none, 5000, 1000, 60, true)
+    assert(back.replay_clocks(tape))
+    back.new_tick()
+    let plugin = back.find("staller")!
+    let replay = back.call(plugin, "task", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, u64.MAX, [])
+    assert(replay.fault!.kind == FaultKind.OverBudget)
+    let played = back.take_clock(plugin)
+    assert(played.fuel == stop.fuel, "replay stopped at {played.fuel}, expected {stop.fuel}")
+    assert(back.clocks_unmatched() == (0u64, 0usize))
+    back.shutdown()
+}
+
 // The host's thread held up inside the staller's calls, as a loaded machine's waits to run, on a
 // tick budget of 20 ms: a call's CPU time leaves the stall out, so a stall its wall time is past
 // the budget for isn't at fault, 30 ms of it in one call or three 10 ms ones in a tick, where the
@@ -893,6 +930,7 @@ fn exercise(dir: String, runtime: String) {
         forced_wasm_calls_end_by_fuel(run, fixtures, lib)
     } else {
         verdicts_never_carry_over(run.copy(), fixtures.copy())
+        native_poll_replay(run.copy(), fixtures.copy())
         profiled_live(v, run.copy(), fixtures.copy())
         fault_window(v, run, fixtures)
     }
