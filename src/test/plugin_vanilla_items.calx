@@ -29,13 +29,14 @@ import std.fs.{copy_dir_all, remove_dir_all, temp_dir, write_text}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe}
+import test.cal_1580.{before_delivery, player_owner, tagged as tagged_entity}
 import test.support.hostile.{Rig, answer, load_vanilla_data, named, open_server, packet, stopped, use_item, with_registries}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.advancements.{Advancement, Advancements, Progress, SentAdvancements}
 import world.states.{StateCodec}
 
 const GEMS: str = #"
-import calcite.{AbiError, Entity, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx}
+import calcite.{AbiError, Entity, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx, Vec3, World}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, Part}
 import std.nbt.{Tag, encode_any, parse_snbt}
@@ -46,6 +47,8 @@ pub struct Gems {
     join: Join
     consumed: Consumed
     died: Died
+    respawn: Respawn
+    changed_world: ChangedWorld
 }
 
 pub struct Content {}
@@ -127,7 +130,7 @@ pub fn died(ctx: RegionCtx, e: Event) ! AbiError {
     let zombie = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, String("minecraft:zombie"))
     if snapshot.kind != zombie.raw or snapshot.health != 0.0f32 { fail AbiError { code: -1 } }
     if let killer = e.player("killer") {
-        _ = try ctx.player_location(killer)
+        if try ctx.player_name(killer) != "Steve" { fail AbiError { code: -1 } }
         let Tag.Compound(weapon) = e.fields["weapon"] else fail AbiError { code: -1 }
         let Tag.Compound(components) = weapon["components"] else fail AbiError { code: -1 }
         let Tag.Compound(enchants) = components["minecraft:enchantments"] else fail AbiError { code: -1 }
@@ -145,6 +148,36 @@ pub fn died(ctx: RegionCtx, e: Event) ! AbiError {
         if e.fields.contains("weapon") { fail AbiError { code: -1 } }
         try ctx.log(LOG_LEVEL_INFO, "death zombie no credit")
     }
+}
+
+@on("player_respawn")
+pub fn respawn(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let location = try ctx.player_location(player)
+    let raw: u64 = e.get("world") ?? 0
+    let before = try ctx.world_name(World { raw: raw })
+    let source = try ctx.world_name(World { raw: location.world })
+    let target = try ctx.world_by_name(String("minecraft:the_end"))
+    var edited = e.copy()
+    let invalid = match edited.set(ctx, "at", Vec3 { x: 30000000.0, y: 80.0, z: 0.5 }) {
+        ok => String("ok"),
+        err(reason) => String(reason.name()),
+    }
+    try edited.set(ctx, "world", target.raw)
+    try edited.set(ctx, "at", Vec3 { x: 100.5, y: 80.0, z: 0.5 })
+    try ctx.log(LOG_LEVEL_INFO, "respawn {source} {before} {invalid}")
+}
+
+@on("player_change_world")
+pub fn changed_world(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let from: u64 = e.get("from") ?? 0
+    let to: u64 = e.get("to") ?? 0
+    let location = try ctx.player_location(player)
+    if location.world != to { fail AbiError { code: -1 } }
+    let left = try ctx.world_name(World { raw: from })
+    let entered = try ctx.world_name(World { raw: to })
+    try ctx.log(LOG_LEVEL_INFO, "changed_world {left} {entered}")
 }
 "#
 
@@ -469,6 +502,30 @@ fn death(rig: mut Rig, at: usize, runtime: String) {
     assert(d.host.plugins[0].guard.client == 0 and d.host.client == 0, "{runtime}: console death used the client budget")
 }
 
+fn remote_death(rig: mut Rig, at: usize, runtime: String) {
+    let east = rig.join("East")
+    rig.console("tp East 1024.5 -60 0.5")
+    rig.accept_pending(east)
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(at)
+    rig.tick_n(3)
+    _ = lines(mut rig)
+    rig.console(#"item replace entity Steve weapon.mainhand with minecraft:iron_sword[minecraft:enchantments={looting:1}]"#)
+    rig.console(#"summon zombie 1024.5 -60 4.5 {NoAI:1b,Health:1f,Tags:["remote_death"]}"#)
+    rig.console("summon evoker_fangs 0.5 -60 4.5 \{Warmup:-6,Owner:{player_owner("Steve")}\}")
+    rig.tick()
+    let victim = tagged_entity(rig, "remote_death").id
+    rig.console("tp @e[tag=remote_death] 0.5 -60 4.5")
+    let region = rig.server.entity_region(0, victim)
+    assert(region != none and region != rig.server.entity_region(0, rig.clients[at].id), "{runtime}: killer must be remote")
+    before_delivery(mut rig)
+    assert(rig.server.living_turn(0, victim)!.1 == 1.0f32, "{runtime}: fangs hit before delivery")
+    rig.console(#"item replace entity Steve weapon.mainhand with minecraft:diamond_sword[minecraft:enchantments={looting:3}]"#)
+    rig.server.barrier()
+    let heard = lines(mut rig)
+    assert(line(heard, "death") == "zombie looting=3", "{runtime}: same-tick weapon swap: {heard}")
+}
+
 fn consume(rig: mut Rig, at: usize, runtime: String) {
     rig.console(String("gamerule natural_health_regeneration false"))
     rig.console(String("gamemode survival Steve"))
@@ -592,6 +649,45 @@ fn check_icon(c: Vanilla, r: Registries, runtime: String) {
     _ = rd.varint()!
     if let err(e) = c.streams.read_patch(mut rd, c.codecs, c.r) {
         panic("{runtime}: a vanilla client can't read the icon's components: {e.message}")
+    }
+}
+
+fn respawn_and_change_world(rig: mut Rig, at: usize, runtime: String) {
+    _ = lines(mut rig)
+    _ = answer(mut rig, String("kill Steve"))
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.client = 0 }
+    var requested = Writer.new()
+    requested.varint(0)
+    rig.send(at, named(String("client_command"), requested))
+    rig.tick()
+    rig.accept_pending(at)
+    assert(rig.clients[at].at == (100.5, 80.0, 0.5), "{runtime}: respawn position: {rig.clients[at].at}")
+    let hooks = lines(mut rig)
+    assert(hooks == [String("respawn minecraft:overworld minecraft:overworld bad_argument"), String("changed_world minecraft:overworld minecraft:the_end")], "{runtime}: {hooks}")
+    if let d = rig.server.driver.value {
+        assert(d.host.plugins[0].guard.client != 0 and d.host.client == 0, "{runtime}: respawn did not use and clear the client budget")
+    }
+    if let d = mut rig.server.driver.value { d.host.plugins[0].guard.client = 0 }
+    rig.console(String("execute in minecraft:overworld run tp Steve 0.5 -60 0.5"))
+    rig.tick()
+    rig.accept_pending(at)
+    assert(lines(mut rig) == [String("changed_world minecraft:the_end minecraft:overworld")], "{runtime}: expected only the world change for a cross-world teleport")
+    if let d = rig.server.driver.value {
+        assert(d.host.plugins[0].guard.client == 0, "{runtime}: console teleport used the client budget")
+    }
+    rig.console(String("tp Steve 2.5 -60 0.5"))
+    rig.tick()
+    rig.accept_pending(at)
+    assert(lines(mut rig).is_empty(), "{runtime}: a same-world teleport fired a world change")
+    _ = answer(mut rig, String("op Steve"))
+    var command = Writer.new()
+    command.string("execute in minecraft:the_end run tp Steve 100.5 80 0.5", 256)
+    rig.send(at, named(String("chat_command"), command))
+    rig.tick()
+    rig.accept_pending(at)
+    assert(lines(mut rig) == [String("changed_world minecraft:overworld minecraft:the_end")], "{runtime}: client teleport did not fire a world change")
+    if let d = rig.server.driver.value {
+        assert(d.host.plugins[0].guard.client != 0 and d.host.client == 0, "{runtime}: client teleport did not use and clear the client budget")
     }
 }
 
@@ -731,6 +827,8 @@ fn exercise(dir: String, runtime: String) {
     assert(box_picked.packets.is_empty(), "{runtime}: a box whose ruby is hashed as shown was resynced: {box_picked.packets}")
     consume(mut rig, at, runtime)
     death(mut rig, at, runtime)
+    remote_death(mut rig, at, runtime)
+    respawn_and_change_world(mut rig, at, runtime)
     stopped(mut rig)
 }
 
