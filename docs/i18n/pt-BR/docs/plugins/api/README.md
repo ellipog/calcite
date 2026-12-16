@@ -54,7 +54,7 @@ A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a ta
 | [Geração de mundos](worldgen.md) | Seções, mapas de altura, entidades e entidades de bloco de uma etapa do chunk em um contexto de geração. |
 | [Objetos virtuais](virtual.md) | Objetos representados apenas por pacotes e exibidos a jogadores selecionados. |
 | [E/S assíncrona](async.md) | E/S fora do tick. As conclusões entram no tick como entradas registradas, então `--replay` as reproduz sem depender do ambiente externo (D21). |
-| [Protocol and connections](net.md) | Raw packets, the handshake, custom payload channels, configuration tasks, registry remapping and login decisions. Raw packet functions are protocol-pinned. |
+| [Protocolo e conexões](net.md) | Pacotes brutos, handshake, canais de payload personalizado, tarefas de configuração, remapeamento de registros e decisões de login. As funções de pacotes brutos são vinculadas à versão do protocolo. |
 | [RPC de gerenciamento](rpc.md) | Métodos que um plugin adiciona à API JSON-RPC do servidor de gerenciamento para os clientes desse servidor chamarem. |
 | [Eventos](events.md) | Todos os eventos, seus escopos e campos. |
 | [Provedores](providers.md) | Todos os sistemas de jogo substituíveis e suas operações. |

@@ -54,7 +54,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | [ワールド生成](worldgen.md) | ワールド生成コンテキストにおけるチャンク段階のセクション、高さマップ、エンティティ、ブロックエンティティ。 |
 | [仮想オブジェクト](virtual.md) | 指定したプレイヤーにパケットだけで表示するオブジェクト。 |
 | [非同期 I/O](async.md) | ティック処理の外で行う I/O。完了は記録された入力としてティックに渡るため、`--replay` は外部環境なしで再現できます (D21)。 |
-| [Protocol and connections](net.md) | Raw packets, the handshake, custom payload channels, configuration tasks, registry remapping and login decisions. Raw packet functions are protocol-pinned. |
+| [プロトコルと接続](net.md) | 生パケット、ハンドシェイク、カスタムペイロードチャンネル、構成タスク、レジストリの再マッピング、ログイン判定。生パケットの関数はプロトコルバージョンに固定されます。 |
 | [管理 RPC](rpc.md) | プラグインが管理サーバーの JSON-RPC API に追加し、管理クライアントが呼び出すメソッド。 |
 | [イベント](events.md) | 全イベントとそのスコープ、フィールド。 |
 | [プロバイダー](providers.md) | 置き換え可能な全ゲームシステムとその操作。 |
