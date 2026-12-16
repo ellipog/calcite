@@ -24,6 +24,9 @@ export interface Upload {
 	decided_at: number | null;
 	published_at: number | null;
 	revoked_at: number | null;
+	/** The release notes and Git tag sent with it, or null. */
+	release_notes: string | null;
+	tag: string | null;
 	revoked_reason: string | null;
 	/** Whether it was taken down rather than revoked. */
 	taken_down: boolean;
@@ -52,7 +55,21 @@ export async function uploads(): Promise<Upload[]> {
 	return out;
 }
 
-export const uploadBundle = (token: string, file: Blob) => api<{ upload: Staged }>('POST', '/uploads', token, file).then((r) => r.upload);
+/** What a publisher can send with a bundle. */
+export interface Said {
+	notes?: string;
+	tag?: string;
+}
+
+export function uploadPath({ notes, tag }: Said = {}): string {
+	const q = new URLSearchParams();
+	if (notes?.trim()) q.set('notes', notes.trim());
+	if (tag?.trim()) q.set('tag', tag.trim());
+	const query = q.toString();
+	return query ? `/uploads?${query}` : '/uploads';
+}
+
+export const uploadBundle = (token: string, file: Blob, said: Said = {}) => api<{ upload: Staged }>('POST', uploadPath(said), token, file).then((r) => r.upload);
 
 export type MediaKind = 'icon' | 'gallery';
 export type MediaState = 'pending' | 'approved' | 'rejected';
