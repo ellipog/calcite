@@ -159,6 +159,8 @@ heap-mb = 512
 
 `--dev` 和 `compile-source-plugins` 都不会自动信任插件。对于文件夹、包内源码和缓存的构建，Calcite 都会检查信任设置，并根据构建记录校验缓存的库。请确保 `plugins/` 和 `cache/plugins/` 由服务端控制。导致服务端崩溃的插件会被隔离，直到执行 `quarantine release <id>`。
 
+[相机和边界](../plugins/virtual-objects.md#camera-and-border)按玩家设置。[声音和粒子](../plugins/worlds-and-blocks.md)可以发送给单个玩家或附近玩家。
+
 ### 插件资源包 {#plugin-resource-packs}
 
 在 `calcite.properties` 中同时设置 `plugin-resource-pack-bind`（例如 `127.0.0.1:8660`）和 `plugin-resource-pack-url`（例如 `https://packs.example.org/`），即可提供插件资源。两项默认为空。监听地址是服务端本地地址，URL 必须可供玩家访问。使用反向代理时，请原样转发 URL 路径。
@@ -167,7 +169,9 @@ Calcite 会合并已启用插件的包或源码目录中的 `assets/`。如果�
 
 ### 插件目录 {#the-plugin-directory}
 
-`update --plugins` 会从插件目录获取签名的密钥列表和索引。`calcite.properties` 中的三个设置决定使用哪个目录：
+`update --plugins` 会从插件目录获取签名的密钥列表和索引。即使服务端程序已是最新版本，它也会把索引中已知的已安装 `.calcite` 包更新到获批的较新版本。安装前会验证获批的确切 ID、版本和 SHA-256。`--force` 不会绕过审批。插件变更需要冷重启，玩家会断开连接。定时更新不会安装插件。
+
+`calcite.properties` 中的三个设置决定使用哪个目录：
 
 | 设置 | 默认值 | 作用 |
 | --- | --- | --- |

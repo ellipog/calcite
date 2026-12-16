@@ -40,6 +40,7 @@ typedef struct Deadline {
 struct Watch {
 #ifdef _WIN32
     SRWLOCK lock;
+    HANDLE timer;
 #else
     pthread_mutex_t lock;
 #endif
@@ -295,10 +296,26 @@ uint64_t calcite_deadline_watch_new(void) {
     if (!w) abort();
 #ifdef _WIN32
     InitializeSRWLock(&w->lock);
+    w->timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                      TIMER_MODIFY_STATE | SYNCHRONIZE);
 #else
     if (pthread_mutex_init(&w->lock, NULL)) abort();
 #endif
     return (uint64_t)(uintptr_t)w;
+}
+
+int calcite_deadline_watch_wait(uint64_t watch) {
+#ifdef _WIN32
+    Watch *w = (Watch *)(uintptr_t)watch;
+    // A one-millisecond condition-variable timeout can span a Windows scheduler tick.
+    LARGE_INTEGER due;
+    due.QuadPart = -10000;
+    return w->timer && SetWaitableTimer(w->timer, &due, 0, NULL, NULL, FALSE) &&
+           WaitForSingleObject(w->timer, INFINITE) == WAIT_OBJECT_0;
+#else
+    (void)watch;
+    return 0;
+#endif
 }
 
 void calcite_deadline_watch_poll(uint64_t watch) {
@@ -315,7 +332,9 @@ void calcite_deadline_watch_poll(uint64_t watch) {
 void calcite_deadline_watch_free(uint64_t watch) {
     Watch *w = (Watch *)(uintptr_t)watch;
     if (w->head) abort();
-#ifndef _WIN32
+#ifdef _WIN32
+    if (w->timer) CloseHandle(w->timer);
+#else
     pthread_mutex_destroy(&w->lock);
 #endif
     free(w);
