@@ -41,11 +41,11 @@ El host busca mundos, lee bloques y mapas de altura en las llamadas de región, 
 | `world_top_y(world, x, z, heightmap)` | La Y por encima del bloque más alto de una columna según uno de los mapas de altura de vanilla, `HEIGHTMAP_WORLD_SURFACE` y los demás, a partir de los mismos bloques que lee `block_get`. | `bad_argument` para `HEIGHTMAP_WORLD_SURFACE_WG` y `HEIGHTMAP_OCEAN_FLOOR_WG`, que solo guarda un chunk mientras se genera. `out_of_region` para otro mundo o una columna fuera de la región que llama. `not_found` donde el chunk de la columna no está cargado del todo. `stale_handle` para un mundo que no está cargado. `wrong_phase` en la llamada de un proveedor de permisos. |
 | `world_play_sound(world, sound, at, volume, pitch)` | Reproduce un evento de sonido para los jugadores que están al alcance. El volumen y el tono normales son 1. | |
 | `world_particles(world, particle, at, spread, count, speed)` | Muestra partículas a los jugadores que están al alcance, como hace `/particle`. | |
-| `world_create(name, settings)` | Devuelve un identificador de mundo pendiente en el espacio de nombres del plugin. `settings` es un compuesto NBT: `dimension_type`, `generator`, `storage` y `seed`. Solo en la instancia global. Requiere la característica y la capacidad `dynamic_worlds`. | `conflict` |
+| `world_create(name, settings)` | Crea o carga un mundo en el espacio de nombres del plugin, listo a partir del siguiente tick. `settings` es un compuesto NBT: `dimension_type`, `generator`, `storage` y `seed`. Solo en la instancia global. Requiere la característica y la capacidad `dynamic_worlds`. Consulta el identificador devuelto con `world_name`: `pending`, el nombre del mundo listo o `io_error`. | `conflict` si el nombre ya está cargado o pendiente. |
 | `world_open_state(world)` | Devuelve `pending`, `ready` o `failed`. El mundo se publica en el primer límite de tick tras una apertura correcta; antes no se encuentra por nombre. | `stale_handle` |
-| `world_unload(world, save)` | Descarga un mundo que creó el plugin, después de mover a sus jugadores al punto de aparición del overworld. Requiere `dynamic_worlds`. | `unsupported`. |
+| `world_unload(world, save)` | Descarga un mundo que creó el plugin. Se rechaza si hay algún jugador dentro, sin moverlo. Teletransporta a los jugadores fuera y vuelve a intentarlo. Solo informa de éxito cuando las escrituras se han guardado de forma duradera. Requiere `dynamic_worlds`. Pasa `true` en `save` y repite la llamada para consultar el resultado tras `pending`. | `conflict` si está ocupado o tiene trabajo pendiente. |
 
-Un plugin que no es de confianza solo recibe la capacidad `dynamic_worlds` si el operador se la concede en `plugins/capabilities.toml`. Uno de confianza la recibe al pedirla.
+Un plugin que no es de confianza solo recibe la capacidad `dynamic_worlds` si el operador se la concede en `plugins/capabilities.toml`. Uno de confianza la recibe al pedirla. El registro de entradas guarda los resultados de apertura y descarga. La reproducción usa esos resultados sin abrir el almacenamiento ni guardar cambios. Con `rescue-journal=true` (el valor predeterminado), ambas llamadas devuelven `unsupported` porque la recuperación no cubre el almacenamiento de los mundos dinámicos. El motivo se puede consultar con `last_error`; el servidor también lo registra la primera vez que rechaza una llamada del plugin.
 
 `storage_claim(target, format)` registra al cargar una oferta de almacenamiento con nombre y una versión de formato distinta de cero. `anvil` y `memory` son nombres reservados. La selección negociada de proveedores sigue desactivada; registrar una oferta no abre el almacenamiento.
 
@@ -82,6 +82,6 @@ Así que ni la llamada ni los manejadores que vienen después en el mismo paso l
 
 `player_play_sound` y `player_particles` envían solo al jugador elegido sin comprobar la distancia en el servidor. Ambas funciones de partículas solo aceptan tipos sin opciones.
 
-Aún no están en el host: `world_unload`, `block_entity_nbt_read`, `block_entity_nbt_merge`, `chunk_section_read`, `chunk_section_write`, `chunk_at`, `chunk_nbt_read`. Devuelven `unsupported`.
+Aún no están en el host: `block_entity_nbt_read`, `block_entity_nbt_merge`, `chunk_section_read`, `chunk_section_write`, `chunk_at`, `chunk_nbt_read`. Devuelven `unsupported`.
 
 Referencia (en inglés): [mundo](../../../../../docs/plugins/api/world.md), [bloque](../../../../../docs/plugins/api/block.md).

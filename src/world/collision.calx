@@ -456,6 +456,10 @@ pub fn pose_size(pose: i32) -> (f32, f32) {
     return (0.6f32, 1.8f32)
 }
 
+const SHAPE_EMPTY: u8 = 0
+const SHAPE_FULL_CUBE: u8 = 1
+const SHAPE_GENERAL: u8 = 2
+
 /// What collisions see of each block state.
 pub struct CollisionStates {
     // Each state's shape, and its flags.
@@ -464,6 +468,8 @@ pub struct CollisionStates {
     // Where each shape's boxes start in `boxes`, in boxes, and the boxes, six coordinates each.
     starts: List<u32>
     boxes: List<f64>
+    // Per-shape classification: empty, full 0..1 cube, or general.
+    shape_kind: List<u8>
 }
 
 impl CollisionStates {
@@ -482,7 +488,25 @@ impl CollisionStates {
         if shapes.shapes.len() != flags.len() {
             panic("{shapes.shapes.len()} states' collision shapes for {flags.len()} states")
         }
-        return CollisionStates { shapes: shapes.shapes, flags: flags, starts: shapes.starts, boxes: shapes.boxes }
+        let shape_count = if shapes.starts.len() > 0 { shapes.starts.len() - 1 } else { 0 }
+        var shape_kind = List<u8>()
+        for sh in 0..shape_count {
+            let s = usize(shapes.starts[sh])
+            let e = usize(shapes.starts[sh + 1])
+            if s == e {
+                shape_kind.push(SHAPE_EMPTY)
+            } else if e == s + 1 {
+                let at = s * 6
+                if shapes.boxes[at] == 0.0 and shapes.boxes[at + 1] == 0.0 and shapes.boxes[at + 2] == 0.0 and shapes.boxes[at + 3] == 1.0 and shapes.boxes[at + 4] == 1.0 and shapes.boxes[at + 5] == 1.0 {
+                    shape_kind.push(SHAPE_FULL_CUBE)
+                } else {
+                    shape_kind.push(SHAPE_GENERAL)
+                }
+            } else {
+                shape_kind.push(SHAPE_GENERAL)
+            }
+        }
+        return CollisionStates { shapes: shapes.shapes, flags: flags, starts: shapes.starts, boxes: shapes.boxes, shape_kind: shape_kind }
     }
 
     /// The boxes of the state's collision shape, from its block's least corner, as the table has
@@ -538,27 +562,50 @@ impl CollisionStates {
         let y1 = i32.saturate((b.max_y + 1.0e-7).floor()) + 1
         let z0 = i32.saturate((b.min_z - 1.0e-7).floor()) - 1
         let z1 = i32.saturate((b.max_z + 1.0e-7).floor()) + 1
+        if not moving and blocks.swept_air(x0, y0, z0, x1, y1, z1) {
+            return true
+        }
+        var y_hi = y1
+        let same_chunk = (x0 >> 4) == (x1 >> 4) and (z0 >> 4) == (z1 >> 4)
+        if not moving and same_chunk and y0 + 2 <= y1 and blocks.swept_air(x0, y0 + 2, z0, x1, y1, z1) {
+            y_hi = y0 + 1
+        }
+        let has_liquid = liquid.len() > 0
+        var has_last = false
+        var last_cx = 0
+        var last_cz = 0
         for z in z0..=z1 {
-            for y in y0..=y1 {
+            let z_edge = if z == z0 or z == z1 { 1 } else { 0 }
+            let cz = z >> 4
+            for y in y0..=y_hi {
+                let yz_edges = z_edge + (if y == y0 or y == y1 { 1 } else { 0 })
                 for x in x0..=x1 {
-                    var edges = 0
-                    if x == x0 or x == x1 {
-                        edges += 1
-                    }
-                    if y == y0 or y == y1 {
-                        edges += 1
-                    }
-                    if z == z0 or z == z1 {
-                        edges += 1
-                    }
+                    let edges = yz_edges + (if x == x0 or x == x1 { 1 } else { 0 })
                     if edges >= 3 {
                         continue
                     }
-                    let state = blocks.swept_state(x, y, z) else continue
-                    if liquid.len() > 0 and liquid[usize(state)] {
+                    let cx = x >> 4
+                    if edges == 2 and not moving {
+                        if not has_last or cx != last_cx or cz != last_cz {
+                            blocks.swept_edge(x, y, z)
+                            has_last = true
+                            last_cx = cx
+                            last_cz = cz
+                        }
                         continue
                     }
-                    if moving and self.flags[usize(state)] & BLOCK_ENTITY != 0 {
+                    has_last = true
+                    last_cx = cx
+                    last_cz = cz
+                    let state = blocks.swept_state(x, y, z) else continue
+                    if state == 0u32 {
+                        continue
+                    }
+                    if has_liquid and liquid[usize(state)] {
+                        continue
+                    }
+                    let flags = self.flags[usize(state)]
+                    if moving and flags & BLOCK_ENTITY != 0 {
                         if let pieces = blocks.moving_shape(x, y, z, -1) {
                             for (s, dx, dy, dz) in pieces {
                                 if self.meets_moved(s, x, y, z, dx, dy, dz, b) {
@@ -568,10 +615,10 @@ impl CollisionStates {
                             continue
                         }
                     }
-                    if edges == 2 or (edges == 1 and self.flags[usize(state)] & LARGE_COLLISION == 0) {
+                    if edges == 2 or (edges == 1 and flags & LARGE_COLLISION == 0) {
                         continue
                     }
-                    if self.flags[usize(state)] & BLOCK_ENTITY != 0 {
+                    if flags & BLOCK_ENTITY != 0 {
                         if let lid = blocks.lid_box_at(x, y, z) {
                             if overlaps(lid, b) {
                                 return false
@@ -599,32 +646,55 @@ impl CollisionStates {
         let y1 = i32.saturate((b.max_y + 1.0e-7).floor()) + 1
         let z0 = i32.saturate((b.min_z - 1.0e-7).floor()) - 1
         let z1 = i32.saturate((b.max_z + 1.0e-7).floor()) + 1
+        if not moving and blocks.swept_air(x0, y0, z0, x1, y1, z1) {
+            return true
+        }
+        var y_hi = y1
+        let same_chunk = (x0 >> 4) == (x1 >> 4) and (z0 >> 4) == (z1 >> 4)
+        if not moving and same_chunk and y0 + 2 <= y1 and blocks.swept_air(x0, y0 + 2, z0, x1, y1, z1) {
+            y_hi = y0 + 1
+        }
+        let has_liquid = liquid.len() > 0
+        var has_last = false
+        var last_cx = 0
+        var last_cz = 0
         for z in z0..=z1 {
-            for y in y0..=y1 {
+            let z_edge = if z == z0 or z == z1 { 1 } else { 0 }
+            let cz = z >> 4
+            for y in y0..=y_hi {
+                let yz_edges = z_edge + (if y == y0 or y == y1 { 1 } else { 0 })
                 for x in x0..=x1 {
-                    var edges = 0
-                    if x == x0 or x == x1 {
-                        edges += 1
-                    }
-                    if y == y0 or y == y1 {
-                        edges += 1
-                    }
-                    if z == z0 or z == z1 {
-                        edges += 1
-                    }
+                    let edges = yz_edges + (if x == x0 or x == x1 { 1 } else { 0 })
                     // An edge's chunk is asked for too, as `BlockCollisions.computeNext` asks for it
                     // before it looks for a moving piston there, and the server's chunk cache remembers
                     // it (CAL-848).
                     if edges >= 3 {
                         continue
                     }
-                    let state = blocks.swept_state(x, y, z) else continue
-                    if liquid.len() > 0 and liquid[usize(state)] {
+                    let cx = x >> 4
+                    if edges == 2 and not moving {
+                        if not has_last or cx != last_cx or cz != last_cz {
+                            blocks.swept_edge(x, y, z)
+                            has_last = true
+                            last_cx = cx
+                            last_cz = cz
+                        }
                         continue
                     }
+                    has_last = true
+                    last_cx = cx
+                    last_cz = cz
+                    let state = blocks.swept_state(x, y, z) else continue
+                    if state == 0u32 {
+                        continue
+                    }
+                    if has_liquid and liquid[usize(state)] {
+                        continue
+                    }
+                    let flags = self.flags[usize(state)]
                     // A moving piston's shape is where it's got to, met where it overlaps the box
                     // by more than 1.0E-7 (CAL-445).
-                    if moving and self.flags[usize(state)] & BLOCK_ENTITY != 0 {
+                    if moving and flags & BLOCK_ENTITY != 0 {
                         if let pieces = blocks.moving_shape(x, y, z, -1) {
                             for (s, dx, dy, dz) in pieces {
                                 if self.meets_moved(s, x, y, z, dx, dy, dz, b) {
@@ -634,13 +704,12 @@ impl CollisionStates {
                             continue
                         }
                     }
-                    let is_lid = f.lidded(state)
-                    if edges == 2 or (edges == 1 and self.flags[usize(state)] & LARGE_COLLISION == 0 and not is_lid) {
+                    if edges == 2 or (edges == 1 and flags & LARGE_COLLISION == 0 and not f.lidded(state)) {
                         continue
                     }
                     // An open shulker box's shape is its lid's, met where it overlaps the box by
                     // more than 1.0E-7, as `joinIsNotEmpty` finds it (D706).
-                    if self.flags[usize(state)] & BLOCK_ENTITY != 0 {
+                    if flags & BLOCK_ENTITY != 0 {
                         if let lid = blocks.lid_box_at(x, y, z) {
                             if overlaps(lid, b) {
                                 return false
@@ -679,9 +748,9 @@ impl CollisionStates {
                             continue
                         }
                     }
-                    if self.flags[usize(state)] & OFFSET != 0 {
+                    if flags & OFFSET != 0 {
                         let shape = usize(self.shapes[usize(state)])
-                        if self.starts[shape] != self.starts[shape + 1] {
+                        if self.shape_kind[shape] != SHAPE_EMPTY {
                             let (dx, dy, dz) = f.offset(state, x, z)
                             if dx != 0.0 or dy != 0.0 or dz != 0.0 {
                                 if self.meets_moved(state, x, y, z, dx, dy, dz, b) {
@@ -735,12 +804,12 @@ impl CollisionStates {
     // (0 epsilon), non-full shapes use `Shapes.joinIsNotEmpty` (1.0E-7 epsilon).
     fn meets_block(self, state: u32, x: i32, y: i32, z: i32, b: Aabb) -> bool {
         let shape = usize(self.shapes[usize(state)])
-        let s = usize(self.starts[shape])
-        if usize(self.starts[shape + 1]) == s + 1 {
-            let at = s * 6
-            if self.coordinate(at) == 0.0 and self.coordinate(at + 1) == 0.0 and self.coordinate(at + 2) == 0.0 and self.coordinate(at + 3) == 1.0 and self.coordinate(at + 4) == 1.0 and self.coordinate(at + 5) == 1.0 {
-                return b.intersects(f64(x), f64(y), f64(z), f64(x) + 1.0, f64(y) + 1.0, f64(z) + 1.0)
-            }
+        let kind = self.shape_kind[shape]
+        if kind == SHAPE_EMPTY {
+            return false
+        }
+        if kind == SHAPE_FULL_CUBE {
+            return b.intersects(f64(x), f64(y), f64(z), f64(x) + 1.0, f64(y) + 1.0, f64(z) + 1.0)
         }
         return self.meets(state, x, y, z, b)
     }
