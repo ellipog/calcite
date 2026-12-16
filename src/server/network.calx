@@ -847,6 +847,7 @@ struct Prepare {
     // that block's missing, which the player's told, their spawn forgotten (D576).
     block: bool = false
     missing: bool = false
+    respawn_wait: (usize, List<ChunkPos>)? = none
     // Whether it's where an end portal takes the player out of the End, not a respawn, as
     // `getPortalDestination` asks `findRespawnPositionAndUseSpawnBlock`; whether the block their
     // spawn's set by is kept as it is, `consumeSpawnBlock` false, as it is for that and for the
@@ -5505,6 +5506,7 @@ pub struct Network {
     pregen_touched: bool = false
     // The caller's clock at the last tick.
     now: u64 = 0
+    unload_budget: (Instant, u64)? = none
     // The entity IDs and seeds a plugin's call drew for the entity it spawned, and for an ender
     // dragon's parts after it, last first, which the entities made take in turn as that call's
     // spawn is added (CAL-1592).
@@ -11945,7 +11947,8 @@ impl Network {
     /// is `tick_children`'s, then the status is rebuilt if it's 5 seconds old, and the autosave
     /// counts down. Then the levels settle, as vanilla's do while it waits for the next tick
     /// (D446). A stop that came in the tick stops the server once it's done (D432).
-    pub fn tick(mut self, now: u64) {
+    pub fn tick(mut self, now: u64, budget: (Instant, u64)? = none) {
+        self.unload_budget = if self.link.recording() or self.link.replaying() or self.world.settings.rig_gate { none } else { budget }
         self.plugin_between = self.plugins_pending()
         if let d = mut self.driver.value {
             d.host.tick_time(now)
@@ -14082,7 +14085,7 @@ impl Network {
         self.levels[d].tick_pois()
         let p_unld_0 = self.profiler.clock_ns()
         self.profiler.add_chunk_sub(d, CHUNK_SUB_POIS, p_unld_0 - p_poi_0)
-        self.levels[d].tick_unload()
+        self.levels[d].tick_unload(self.unload_budget)
         let p_esave_0 = self.profiler.clock_ns()
         self.profiler.add_chunk_sub(d, CHUNK_SUB_UNLOAD, p_esave_0 - p_unld_0)
         // The chunks changed in play saved soon after, as `processUnloads` ends with
@@ -127699,8 +127702,23 @@ impl Network {
         }
         let opened = self.pass_open(none, false) else return
         var p = opened
+        let prioritize = self.chunk_priority_allowed()
+        var waiting: (usize, List<ChunkPos>)? = none
         loop {
             let done = not con.player.respawning
+            if prioritize and not done and not con.closing {
+                let next = self.respawn_wait(con)
+                if next != waiting {
+                    if let (d, light, generation) = p.chunk_wait.take() {
+                        _ = self.levels[d].prioritize_chunk_wait(light, generation)
+                    }
+                    if let (d, chunks) = next {
+                        let (light, generation) = self.levels[d].prioritize_chunk_wait(chunk_wait_keys(chunks, 1), chunk_wait_keys(chunks, 2))
+                        p.chunk_wait = some((d, light, generation))
+                    }
+                    waiting = next
+                }
+            }
             if not self.pass_more(mut p, done) {
                 break
             }
@@ -127710,6 +127728,17 @@ impl Network {
             self.pass_suspend(p)
         }
         self.pass_close(p)
+    }
+
+    fn respawn_wait(self, con: Connection) -> (usize, List<ChunkPos>)? {
+        if con.prepare.block {
+            return con.prepare.respawn_wait.copy()
+        }
+        let candidate = con.prepare.candidate else return none
+        let d = con.prepare.dim
+        let pos = ChunkPos { x: candidate.x >> 4, z: candidate.z >> 4 }
+        if self.levels[d].full(pos) { return none }
+        return some((d, [pos]))
     }
 
     // A step of a respawn's search for where it goes (D428): where it waits on the chunks of the
@@ -127772,13 +127801,13 @@ impl Network {
     // has it (D576).
     fn respawn_by(mut self, con: mut Connection, config: RespawnConfig, d: usize, f: Facts) {
         let (x, y, z) = (config.spawn.pos.x, config.spawn.pos.y, config.spawn.pos.z)
-        if not self.chunks_full(d, x, z, 0) {
+        if not self.chunks_full(mut con, d, x, z, 0) {
             return
         }
         let state = self.block_at(d, f, x, y, z) ?? f.ids.air_state
         let anchor = f.is_a(f.block(state), "RespawnAnchorBlock")
         let bed = f.is_a(f.block(state), "AbstractBedBlock")
-        if (anchor or bed) and not self.chunks_full(d, x, z, 3) {
+        if (anchor or bed) and not self.chunks_full(mut con, d, x, z, 3) {
             return
         }
         con.prepare.block = false
@@ -127835,28 +127864,35 @@ impl Network {
 
     // Whether the chunks of the blocks within `r` across of x, z in the level `d` are full, each
     // that isn't loaded as reading a block there on the server's thread would load it (D576).
-    fn chunks_full(mut self, d: usize, x: i32, z: i32, r: i32) -> bool {
-        return self.area_full(d, x - r, z - r, x + r, z + r)
+    fn chunks_full(mut self, con: mut Connection, d: usize, x: i32, z: i32, r: i32) -> bool {
+        let waiting = self.load_area(d, x - r, z - r, x + r, z + r)
+        let full = waiting.is_empty()
+        con.prepare.respawn_wait = if full { none } else { some((d, waiting)) }
+        return full
     }
 
     // Whether the chunks of the blocks from x0, z0 to x1, z1 in the level `d` are full, as
     // `chunks_full` (D577).
     fn area_full(mut self, d: usize, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
-        var all = true
+        return self.load_area(d, x0, z0, x1, z1).is_empty()
+    }
+
+    fn load_area(mut self, d: usize, x0: i32, z0: i32, x1: i32, z1: i32) -> List<ChunkPos> {
+        var waiting = List<ChunkPos>()
         for cx in (x0 >> 4)..((x1 >> 4) + 1) {
             for cz in (z0 >> 4)..((z1 >> 4) + 1) {
                 let c = ChunkPos { x: cx, z: cz }
                 if not self.levels[d].full(c) {
                     self.levels[d].load_now(c)
-                    all = false
+                    waiting.push(c)
                 }
             }
         }
-        if not all {
+        if not waiting.is_empty() {
             self.level_lines()
             self.levels[d].dispatch()
         }
-        return all
+        return waiting
     }
 
     // The chunks of the dragon fight's arena in the level `d` read on the server's thread as its
