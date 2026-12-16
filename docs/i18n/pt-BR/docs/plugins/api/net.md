@@ -1,17 +1,17 @@
 ---
-title: Protocol and connections
-description: The calcite_v1 functions in the net group.
+title: Protocolo e conexões
+description: Funções de calcite_v1 do grupo de rede.
 ---
 
-# Protocol and connections
+# Protocolo e conexões
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Raw packets, the handshake, custom payload channels, configuration tasks, registry remapping and login decisions. Raw packet functions are protocol-pinned.
+Pacotes brutos, handshake, canais de payload personalizado, tarefas de configuração, remapeamento de registros e decisões de login. As funções de pacotes brutos são vinculadas à versão do protocolo.
 
 ## packet_intercept
 
-Intercepts a packet type a client sends or is sent. Its packets arrive as `packet` calls in a net context. Returns `unsupported` in login, and `denied` for the packets Calcite keeps to itself.
+Intercepta um tipo de pacote enviado ou recebido pelo cliente. Os pacotes chegam como chamadas `packet` em contexto de rede. Retorna `unsupported` no login e `denied` para pacotes reservados pelo Calcite.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,16 +23,16 @@ int32_t calcite_v1_packet_intercept(uint64_t ctx, uint32_t state, uint32_t direc
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `state` | [`enum:ProtocolState`](types.md#protocolstate) | The connection state. |
-| `direction` | [`enum:Direction`](types.md#direction) | Which way it travels. |
-| `packet` | `u32` | The packet's ID in this protocol version. |
-| `priority` | [`enum:Priority`](types.md#priority) | When the handler runs. |
+| `state` | [`enum:ProtocolState`](types.md#protocolstate) | O estado da conexão. |
+| `direction` | [`enum:Direction`](types.md#direction) | A direção em que trafega. |
+| `packet` | `u32` | O ID do pacote nesta versão do protocolo. |
+| `priority` | [`enum:Priority`](types.md#priority) | Quando o manipulador é executado. |
 
-Resultado: [`handle:subscription`](README.md#handles). The subscription.
+Resultado: [`handle:subscription`](README.md#handles). A assinatura.
 
 ## packet_read
 
-The intercepted packet's body, without its length and ID.
+O corpo do pacote interceptado, sem comprimento nem ID.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -42,11 +42,11 @@ The intercepted packet's body, without its length and ID.
 int32_t calcite_v1_packet_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Resultado: `bytes`. The body.
+Resultado: `bytes`. O corpo.
 
 ## packet_replace
 
-Replaces the intercepted packet's body. For a packet the server sends, returns `denied` where its client answers by places in its lists, and `bad_argument` for a body over 1 MiB.
+Substitui o corpo do pacote interceptado. Para um pacote do servidor, retorna `denied` quando o cliente responde por posições nas listas do servidor e `bad_argument` para um corpo acima de 1 MiB.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -58,13 +58,13 @@ int32_t calcite_v1_packet_replace(uint64_t ctx, const uint8_t* data_ptr, size_t 
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `data` | `bytes` | The new body. |
+| `data` | `bytes` | O novo corpo. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## packet_cancel
 
-Drops the intercepted packet. Returns `denied` for the handshake, and for a packet the server sends whose content Calcite keeps for the connection or waits on the client to answer.
+Descarta o pacote interceptado. Retorna `denied` para o handshake e para pacotes enviados pelo servidor cujo conteúdo o Calcite guarda para a conexão ou para os quais espera resposta do cliente.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -78,7 +78,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## packet_send
 
-Sends a packet the plugin built to a connection.
+Envia a uma conexão um pacote montado pelo plugin.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -90,16 +90,16 @@ int32_t calcite_v1_packet_send(uint64_t ctx, uint64_t connection, uint32_t state
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | The connection. |
-| `state` | [`enum:ProtocolState`](types.md#protocolstate) | The state it's for, which must be the connection's. |
-| `packet` | `u32` | The packet's ID. |
-| `data` | `bytes` | The body. |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão. |
+| `state` | [`enum:ProtocolState`](types.md#protocolstate) | O estado a que o pacote se destina, que deve ser o da conexão. |
+| `packet` | `u32` | O ID do pacote. |
+| `data` | `bytes` | O corpo. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## handshake_read
 
-The current connection's handshake, as the client sent it.
+O handshake da conexão atual exatamente como o cliente enviou.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -109,11 +109,11 @@ The current connection's handshake, as the client sent it.
 int32_t calcite_v1_handshake_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Resultado: `bytes`. The handshake packet's body.
+Resultado: `bytes`. O corpo do pacote de handshake.
 
 ## handshake_replace
 
-Replaces the current connection's handshake before Calcite reads it, as a proxy's forwarding does.
+Substitui o handshake da conexão atual antes que o Calcite o leia, como no encaminhamento de um proxy.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -125,13 +125,13 @@ int32_t calcite_v1_handshake_replace(uint64_t ctx, const uint8_t* data_ptr, size
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `data` | `bytes` | The new body. |
+| `data` | `bytes` | O novo corpo. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## channel_register
 
-Registers a custom payload channel, announced in `minecraft:register`. Payloads on it arrive as invocation input.
+Registra um canal de payload personalizado, anunciado em `minecraft:register`. Os payloads chegam como entrada da invocação.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -143,14 +143,14 @@ int32_t calcite_v1_channel_register(uint64_t ctx, const uint8_t* channel_ptr, si
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `channel` | `str` | The channel's ID. |
-| `states` | `u32` | The states it's open in, one bit per `ProtocolState` value. |
+| `channel` | `str` | O ID do canal. |
+| `states` | `u32` | Os estados em que fica aberto, um bit por valor de `ProtocolState`. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## custom_payload_send
 
-Sends a custom payload on a registered channel. In region and global calls, success means queued, not delivered. After a successful invocation the network drops the payload if the connection is stale, the protocol state changed to one the channel does not support, or the client has not announced the channel in play.
+Envia um payload personalizado por um canal registrado. Em chamadas regionais e globais, sucesso significa enfileirado, não entregue. Após uma invocação bem-sucedida, a rede descarta o payload se a conexão estiver obsoleta, o estado do protocolo passar a um que o canal não suporta ou o cliente não tiver anunciado o canal no estado de jogo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -162,15 +162,15 @@ int32_t calcite_v1_custom_payload_send(uint64_t ctx, uint64_t connection, const 
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | The connection. |
-| `channel` | `str` | The channel's ID. |
-| `payload` | `bytes` | The payload. |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão. |
+| `channel` | `str` | O ID do canal. |
+| `payload` | `bytes` | O payload. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## config_task_register
 
-Registers a configuration task, which every connection runs before configuration finishes: mod detection, version gating or registry sync.
+Registra uma tarefa que cada conexão executa antes de terminar a configuração, para detectar mods, limitar versões ou sincronizar registros.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -182,13 +182,13 @@ int32_t calcite_v1_config_task_register(uint64_t ctx, const uint8_t* name_ptr, s
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `name` | `str` | The task's name, in the plugin's namespace. |
+| `name` | `str` | O nome da tarefa no namespace do plugin. |
 
-Resultado: [`handle:config_task`](README.md#handles). The task.
+Resultado: [`handle:config_task`](README.md#handles). A tarefa.
 
 ## config_task_finish
 
-Finishes a configuration task for a connection, letting configuration go on or disconnecting the client.
+Conclui uma tarefa de configuração da conexão, permitindo que a configuração prossiga ou desconectando o cliente.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -200,16 +200,16 @@ int32_t calcite_v1_config_task_finish(uint64_t ctx, uint64_t connection, uint64_
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | The connection. |
-| `task` | [`handle:config_task`](README.md#handles) | The task. |
-| `accept` | `bool` | Let the client go on. |
-| `reason` | `bytes` | Why it was refused, as an NBT text component, or empty. |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão. |
+| `task` | [`handle:config_task`](README.md#handles) | A tarefa. |
+| `accept` | `bool` | Se permite que o cliente prossiga. |
+| `reason` | `bytes` | O motivo da recusa como componente de texto NBT, ou um valor vazio. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## registry_remap
 
-Remaps a registry's network IDs for one connection, for a client whose mods number entries differently.
+Remapeia os IDs de rede de um registro para uma conexão, quando os mods do cliente numeram as entradas de outra forma.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -221,15 +221,15 @@ int32_t calcite_v1_registry_remap(uint64_t ctx, uint64_t connection, uint32_t re
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | The connection. |
-| `registry` | [`enum:Registry`](types.md#registry) | The registry. |
-| `mapping` | `bytes` | Little-endian `u32` pairs: the server's ID, then the client's. |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão. |
+| `registry` | [`enum:Registry`](types.md#registry) | O registro. |
+| `mapping` | `bytes` | Pares `u32` little-endian: primeiro o ID do servidor, depois o do cliente. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## auth_complete
 
-Decides a login as the claimed authentication provider.
+Decide um login como provedor de autenticação responsável.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -241,15 +241,15 @@ int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t acc
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | The connection logging in. |
-| `accept` | `bool` | Let them in. |
-| `profile` | `bytes` | An NBT compound: `uuid`, `name` and `properties`, or the refusal's text component under `reason`. |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão que está entrando. |
+| `accept` | `bool` | Se permite a entrada. |
+| `profile` | `bytes` | Um composto NBT com `uuid`, `name` e `properties`, ou com o componente de texto da recusa em `reason`. |
 
 Retorna 0 se a operação for bem-sucedida.
 
 ## packet_intercept_for
 
-Turns one of the plugin's clientbound interceptions on or off for one connection, or for every connection, those that connect later too, which also clears what was set for single connections. A clientbound interception starts on for every connection. Called while loading, only for every connection, it sets how the interception starts. In a net call it applies to the packets sent after the call returns, and elsewhere from the start of the next tick. Returns `bad_handle` for a subscription that isn't one of the plugin's clientbound interceptions or a key that isn't a connection handle, and `stale_handle` for a connection that has gone.
+Ativa ou desativa uma interceptação do plugin de pacotes para o cliente em uma conexão ou em todas. Para todas vale também para conexões futuras e limpa as configurações individuais. Começa ativa para todas. Durante o carregamento, só pode ser chamada para todas e define o estado inicial. Em chamada de rede, afeta pacotes enviados após o retorno; nos outros casos, a partir do próximo tick. Retorna `bad_handle` se a assinatura não for interceptação de saída do plugin ou se a chave não for um identificador de conexão, e `stale_handle` se a conexão já tiver acabado.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -261,8 +261,8 @@ int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uin
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
-| `subscription` | [`handle:subscription`](README.md#handles) | A clientbound interception from `packet_intercept`. |
-| `connection` | `u64` | The connection's handle, or 0 for every connection. |
-| `on` | `bool` | Whether its packets are intercepted. |
+| `subscription` | [`handle:subscription`](README.md#handles) | Uma interceptação de pacotes para o cliente retornada por `packet_intercept`. |
+| `connection` | `u64` | O identificador da conexão, ou 0 para todas. |
+| `on` | `bool` | Se os pacotes dessa conexão são interceptados. |
 
 Retorna 0 se a operação for bem-sucedida.

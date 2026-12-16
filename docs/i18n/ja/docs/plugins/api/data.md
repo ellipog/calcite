@@ -1,17 +1,17 @@
 ---
-title: Persistent and session data
-description: The calcite_v1 functions in the data group.
+title: 永続データとセッションデータ
+description: calcite_v1 のデータグループの関数。
 ---
 
-# Persistent and session data
+# 永続データとセッションデータ
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-Host-owned NBT records per player, entity, chunk, world or the global instance, saved beside the world and in the rescue journal (D36).
+プレイヤー、エンティティ、チャンク、ワールド、グローバルインスタンスごとにホストが管理する NBT レコード。ワールドに付随して保存し、復旧ジャーナルにも記録します (D36)。
 
 ## data_read
 
-Reads a stored record. The host owns the bytes, so they move with their owner across regions and survive reloads.
+保存されたレコードを読みます。バイト列はホストが管理し、所有者とともにリージョンを移動し、再ロード後も残ります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -23,16 +23,16 @@ int32_t calcite_v1_data_read(uint64_t ctx, uint32_t owner, uint64_t key, uint32_
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `owner` | [`enum:DataOwner`](types.md#dataowner) | What it belongs to. |
-| `key` | `u64` | The owner's handle, or 0 for the global instance. |
-| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | Saved or session data. |
-| `name` | `str` | The record's name, such as the type that holds it. |
+| `owner` | [`enum:DataOwner`](types.md#dataowner) | レコードの所属先。 |
+| `key` | `u64` | 所有者のハンドル。0 はグローバルインスタンス。 |
+| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | 永続データまたはセッションデータ。 |
+| `name` | `str` | レコード名。例: レコードを保持する型。 |
 
-結果: `bytes`. The record as an NBT compound, empty if there's none yet.
+結果: `bytes`. NBT コンパウンドとして返すレコード。まだなければ空です。
 
 ## data_write
 
-Writes a stored record, saved with the world's autosave and journaled in the rescue journal.
+レコードを書き込みます。ワールドの自動保存とともに保存され、復旧ジャーナルに記録されます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -44,17 +44,17 @@ int32_t calcite_v1_data_write(uint64_t ctx, uint32_t owner, uint64_t key, uint32
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `owner` | [`enum:DataOwner`](types.md#dataowner) | What it belongs to. |
-| `key` | `u64` | The owner's handle, or 0 for the global instance. |
-| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | Saved or session data. |
-| `name` | `str` | The record's name. |
-| `nbt` | `bytes` | The record as an NBT compound. |
+| `owner` | [`enum:DataOwner`](types.md#dataowner) | レコードの所属先。 |
+| `key` | `u64` | 所有者のハンドル。0 はグローバルインスタンス。 |
+| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | 永続データまたはセッションデータ。 |
+| `name` | `str` | レコード名。 |
+| `nbt` | `bytes` | NBT コンパウンドで表したレコード。 |
 
 成功時は 0 を返します。
 
 ## data_remove
 
-Removes a stored record.
+保存されたレコードを削除します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -66,9 +66,9 @@ int32_t calcite_v1_data_remove(uint64_t ctx, uint32_t owner, uint64_t key, uint3
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `owner` | [`enum:DataOwner`](types.md#dataowner) | What it belongs to. |
-| `key` | `u64` | The owner's handle, or 0 for the global instance. |
-| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | Saved or session data. |
-| `name` | `str` | The record's name. |
+| `owner` | [`enum:DataOwner`](types.md#dataowner) | レコードの所属先。 |
+| `key` | `u64` | 所有者のハンドル。0 はグローバルインスタンス。 |
+| `lifetime` | [`enum:Lifetime`](types.md#lifetime) | 永続データまたはセッションデータ。 |
+| `name` | `str` | レコード名。 |
 
 成功時は 0 を返します。

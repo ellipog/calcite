@@ -1,727 +1,727 @@
 ---
-title: Events
-description: Every calcite_v1 event, the scopes its handlers run in, and its fields.
+title: イベント
+description: calcite_v1 の全イベントと、ハンドラーが実行されるスコープおよび各イベントのフィールドです。
 ---
 
-# Events
+# イベント
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-Subscribe once per event and priority with `event_subscribe`. For `CallKind.event`, the callback target is the event ID. If the plugin subscribes to that event at multiple priorities, the low 32 bits still hold the ID and the high 32 bits hold the priority plus one. Within a priority, plugins run in dependency order, then by ID. The SDK runs matching handlers in plugin field order.
+`event_subscribe` でイベントと優先度の組み合わせごとに 1 回購読します。`CallKind.event` ではコールバックの対象はイベント ID です。同じイベントを複数の優先度で購読した場合も、下位 32 ビットは ID で、上位 32 ビットは優先度に 1 を足した値です。同じ優先度のプラグインは依存関係順、次いで ID 順に実行されます。SDK は一致するハンドラーをプラグインのフィールド順に実行します。
 
-The handler reads the fields with `invocation_input`, an NBT compound keyed by field name, changes mutable ones with `event_set_field`, and cancels a cancellable event with `event_cancel`. Cancellation does not stop dispatch. Later handlers can undo it until `observe`, which is read-only.
+ハンドラーは `invocation_input` でフィールド名をキーとする NBT コンパウンドを読み、`event_set_field` で変更可能なフィールドを変更し、`event_cancel` でキャンセル可能なイベントをキャンセルします。キャンセルしても配信は止まりません。読み取り専用の `observe` に入るまでは、後続のハンドラーがキャンセルを解除できます。
 
-Field types map to NBT tags: integers, floats and bools to their tags (a bool as a byte), handles to longs, `str` to a string, `text` to a text component, `item` to an item stack compound, `nbt` to a compound, `block_pos` to an int array of 3, `vec3` to a list of 3 doubles, and `list:` to a list. An optional field is left out when it has no value.
+フィールド型は NBT タグに対応します。整数、浮動小数点数、真偽値はそれぞれのタグ（真偽値はバイト）、ハンドルは long、`str` は文字列、`text` はテキストコンポーネント、`item` はアイテムスタックのコンパウンド、`nbt` はコンパウンド、`block_pos` は要素数 3 の int 配列、`vec3` は double 3 個のリスト、`list:` はリストです。値のない省略可能フィールドは含まれません。
 
 ## status_ping
 
-A client pinged the server list. Changing the fields changes the reply.
+クライアントがサーバー一覧から ping を送りました。フィールドを変更すると応答が変わります。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 0 | 1.0 | net | いいえ | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | いいえ | The pinging connection. |
-| `protocol` | `u32` | いいえ | The protocol version the client said it speaks. |
-| `motd` | `text` | はい | The message of the day. |
-| `online` | `i32` | はい | The player count shown. |
-| `max_players` | `i32` | はい | The maximum shown. |
-| `version_name` | `str` | はい | The version name shown. |
+| `connection` | [`handle:connection`](README.md#handles) | いいえ | ping を送った接続。 |
+| `protocol` | `u32` | いいえ | クライアントが使用すると申告したプロトコルバージョン。 |
+| `motd` | `text` | はい | サーバーの MOTD。 |
+| `online` | `i32` | はい | 表示されるプレイヤー数。 |
+| `max_players` | `i32` | はい | 表示される最大人数。 |
+| `version_name` | `str` | はい | 表示するバージョン名。 |
 
 ## pre_auth
 
-A client started logging in, before authentication. Cancelling refuses it with the reason.
+クライアントが認証前のログインを開始しました。キャンセルすると理由を通知して拒否します。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 1 | 1.0 | net | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | いいえ | The connection. |
-| `name` | `str` | いいえ | The name the client gave. |
-| `address` | `str` | いいえ | The client's address, or the forwarded one behind a proxy. |
-| `reason` | `text` | はい | Why it's refused, if cancelled. |
+| `connection` | [`handle:connection`](README.md#handles) | いいえ | 接続。 |
+| `name` | `str` | いいえ | クライアントが提示した名前。 |
+| `address` | `str` | いいえ | クライアントのアドレス。プロキシ経由では転送されたアドレス。 |
+| `reason` | `text` | はい | キャンセルした場合にログインを拒否する理由。 |
 
 ## configuration_start
 
-A connection entered the configuration state, after login or when sent back to it.
+接続が設定状態に入りました。ログイン後に初めて入る場合と、設定状態に戻された場合があります。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 2 | 1.0 | net | いいえ | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | いいえ | The connection. |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
+| `connection` | [`handle:connection`](README.md#handles) | いいえ | 接続。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 
 ## player_join
 
-A player joined and is in the world. A hot restart's carried players get `hot_restart_adopt` in its place.
+プレイヤーが参加し、ワールドに入りました。ホットリスタートで引き継いだプレイヤーでは、代わりに `hot_restart_adopt` が発生します。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 3 | 1.0 | region | いいえ | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `message` | `text` | はい | The join message, left out to send none. Optional. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `message` | `text` | はい | 参加メッセージ。省略すると送信しません。 省略できます。 |
 
 ## player_quit
 
-A player left.
+プレイヤーが退出しました。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 4 | 1.0 | region | いいえ | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `message` | `text` | はい | The quit message, left out to send none. Optional. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `message` | `text` | はい | 退出メッセージ。省略すると送信しません。 省略できます。 |
 
 ## player_kick
 
-A player is being kicked. Cancelling keeps them.
+プレイヤーをキックするところです。キャンセルするとサーバーに残ります。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 5 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `reason` | `text` | はい | The reason they see. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `reason` | `text` | はい | プレイヤーに表示する理由。 |
 
 ## player_move_block
 
-A player moved into another block. Listeners are asked only about moves the server accepts. Cancelling makes the server reject the move the way it rejects one itself: the player is corrected back, velocity is zeroed, and what the move already caused before the rejection (support resend, step sounds, game events, jump, fall reset, chunks loaded to check it) stays, as for any rejected move.
+プレイヤーが別のブロックに移動しました。リスナーに通知されるのはサーバーが受理した移動だけです。キャンセルすると通常の移動拒否と同様に、プレイヤーを元の位置に戻して速度をゼロにします。拒否前に生じた結果（足場の再送、足音、ゲームイベント、ジャンプ、落下状態のリセット、検査のために読み込んだチャンク）はそのままです。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 6 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `from` | `block_pos` | いいえ | The block they left. |
-| `to` | `block_pos` | いいえ | The block they entered. |
-| `cause` | [`enum:MoveCause`](types.md#movecause) | いいえ | Why they moved. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `from` | `block_pos` | いいえ | 移動元のブロック。 |
+| `to` | `block_pos` | いいえ | 移動先のブロック。 |
+| `cause` | [`enum:MoveCause`](types.md#movecause) | いいえ | プレイヤーが移動した理由。 |
 
 ## player_teleport
 
-A player is about to teleport.
+プレイヤーがテレポートする直前です。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 7 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `from` | `vec3` | いいえ | Where they are. |
-| `to` | `vec3` | はい | Where they're going. |
-| `to_world` | [`handle:world`](README.md#handles) | はい | The world they're going to. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `from` | `vec3` | いいえ | プレイヤーの現在位置。 |
+| `to` | `vec3` | はい | プレイヤーの移動先の位置。 |
+| `to_world` | [`handle:world`](README.md#handles) | はい | プレイヤーの移動先のワールド。 |
 
 ## player_change_world
 
-A player arrived in another world.
+プレイヤーが別のワールドに到着しました。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 8 | 1.0 | region | いいえ | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `from` | [`handle:world`](README.md#handles) | いいえ | The world they left. |
-| `to` | [`handle:world`](README.md#handles) | いいえ | The world they're in now. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `from` | [`handle:world`](README.md#handles) | いいえ | プレイヤーが出たワールド。 |
+| `to` | [`handle:world`](README.md#handles) | いいえ | プレイヤーが現在いるワールド。 |
 
 ## player_respawn
 
-A player is respawning.
+プレイヤーがリスポーンしています。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 9 | 1.0 | region | いいえ | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `world` | [`handle:world`](README.md#handles) | はい | The world they respawn in. |
-| `at` | `vec3` | はい | Where they respawn. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `world` | [`handle:world`](README.md#handles) | はい | プレイヤーがリスポーンするワールド。 |
+| `at` | `vec3` | はい | プレイヤーのリスポーン位置。 |
 
 ## player_chat
 
-A player sent a signed chat message. It can be cancelled or masked with vanilla's filter mask, never altered, so its signature holds (D45).
+プレイヤーが署名付きチャットメッセージを送りました。キャンセルやバニラのフィルターマスクによる伏字は可能ですが、署名を有効に保つため本文は変更できません（D45）。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 10 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `message` | `str` | いいえ | The message. |
-| `filter_mask` | `nbt` | はい | Vanilla's filter mask: `type`, and `mask` as a long array for a partial mask. Optional. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `message` | `str` | いいえ | メッセージ。 |
+| `filter_mask` | `nbt` | はい | バニラのフィルターマスク。`type` と、部分的に伏字にする場合は long 配列の `mask` が含まれます。 省略できます。 |
 
 ## command_preprocess
 
-A command is about to run, from a player in their region or from the console at the barrier.
+コマンドが実行される直前です。プレイヤーからのコマンドはそのリージョンで、コンソールからのコマンドは同期バリアで実行されます。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 11 | 1.0 | region, global | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player who sent it, left out for the console. Optional. |
-| `command` | `str` | はい | The command, without the `/`. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | コマンドを送ったプレイヤー。コンソールからの場合は省略されます。 省略できます。 |
+| `command` | `str` | はい | コマンド。先頭の `/` は含みません。 |
 
 ## player_interact_block
 
-A player used an item on a block, or clicked it with an empty hand.
+プレイヤーがブロックにアイテムを使うか、素手でクリックしました。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 12 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `pos` | `block_pos` | いいえ | The block. |
-| `face` | [`enum:Face`](types.md#face) | いいえ | The face clicked. |
-| `hand` | [`enum:Hand`](types.md#hand) | いいえ | The hand used. |
-| `item` | `item` | いいえ | The item in that hand, left out if empty. Optional. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | ブロック。 |
+| `face` | [`enum:Face`](types.md#face) | いいえ | クリックしたブロックの面。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使った手。 |
+| `item` | `item` | いいえ | その手に持っているアイテム。素手の場合は省略されます。 省略できます。 |
 
 ## player_interact_entity
 
-A player used an item on an entity, or clicked it with an empty hand.
+プレイヤーがエンティティにアイテムを使うか、素手でクリックしました。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 13 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `entity` | [`handle:entity`](README.md#handles) | いいえ | The entity. |
-| `hand` | [`enum:Hand`](types.md#hand) | いいえ | The hand used. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
+| `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使った手。 |
 
 ## block_break
 
-A player broke a block. Cancelling restores it. A break can't be cancelled when the advancement rewards it sets off run something the server can't take back, such as a plugin command or a change to another player: by then the block is gone and the reward function has run, so `event_cancel` returns `denied`. Its `drops` and `xp` can still be changed, except a kind of which some has already spawned, such as a chest's contents or a furnace's XP: `event_set_field` returns `denied` for it.
+プレイヤーがブロックを壊しました。キャンセルするとブロックが元に戻ります。破壊による進捗の報酬が、プラグインのコマンドや別のプレイヤーの変更など、サーバーが取り消せない処理を行う場合はキャンセルできません。この時点でブロックはなくなり、報酬の関数も実行済みなので、`event_cancel` は `denied` を返します。`drops` と `xp` はまだ変更できますが、チェストの中身やかまどの経験値など、すでに一部が出現した種類の変更では `event_set_field` が `denied` を返します。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 14 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `pos` | `block_pos` | いいえ | The block. |
-| `state` | `u32` | いいえ | Its runtime block-state ID. |
-| `drops` | `list:item` | はい | What it drops. |
-| `xp` | `i32` | はい | The experience it drops. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | ブロック。 |
+| `state` | `u32` | いいえ | そのブロック状態の実行時 ID。 |
+| `drops` | `list:item` | はい | ドロップするアイテム。 |
+| `xp` | `i32` | はい | ドロップする経験値。 |
 
 ## block_place
 
-A player placed a block. Cancelling removes it and gives the item back.
+プレイヤーがブロックを設置しました。キャンセルするとブロックを取り除き、アイテムを返します。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 15 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `pos` | `block_pos` | いいえ | Where it was placed. |
-| `state` | `u32` | はい | Its runtime block-state ID. |
-| `against` | `block_pos` | いいえ | The block it was placed against. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | 設置した位置。 |
+| `state` | `u32` | はい | そのブロック状態の実行時 ID。 |
+| `against` | `block_pos` | いいえ | 設置面になったブロック。 |
 
 ## item_drop
 
-A player dropped an item. Cancelling keeps it in their inventory.
+プレイヤーがアイテムを捨てました。キャンセルするとインベントリに残ります。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 16 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `item` | `item` | はい | The stack dropped. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `item` | `item` | はい | 捨てたアイテムスタック。 |
 
 ## item_pickup
 
-A player is about to pick up an item entity.
+プレイヤーがアイテムエンティティを拾う直前です。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 17 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `entity` | [`handle:entity`](README.md#handles) | いいえ | The item entity. |
-| `item` | `item` | いいえ | Its stack. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | アイテムエンティティ。 |
+| `item` | `item` | いいえ | そのアイテムスタック。 |
 
 ## item_consumed
 
-A player finished eating or drinking an item. Cancelling keeps the item and gives no effect.
+プレイヤーがアイテムを食べ終えたか飲み終えました。キャンセルするとアイテムが残り、効果は発生しません。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 18 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `item` | `item` | いいえ | The stack. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `item` | `item` | いいえ | アイテムスタック。 |
 
 ## inventory_click
 
-A player clicked in an open container or their inventory, a virtual container included.
+プレイヤーが開いているコンテナか自分のインベントリをクリックしました。仮想コンテナも含まれます。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 19 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `inventory` | [`handle:inventory`](README.md#handles) | いいえ | The open inventory. |
-| `slot` | `i32` | いいえ | The slot, or -999 for outside the window. |
-| `button` | `i32` | いいえ | The mouse button or hotbar key. |
-| `action` | [`enum:ClickAction`](types.md#clickaction) | いいえ | What the click does. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | いいえ | 開いているインベントリ。 |
+| `slot` | `i32` | いいえ | スロット。ウィンドウ外の場合は -999。 |
+| `button` | `i32` | いいえ | マウスボタンまたはホットバーのキー。 |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | いいえ | クリックによる操作。 |
 
 ## container_open
 
-A player is opening a container.
+プレイヤーがコンテナを開こうとしています。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 20 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `pos` | `block_pos` | いいえ | The container's block, left out for one without a block, such as an entity's. Optional. |
-| `inventory` | [`handle:inventory`](README.md#handles) | いいえ | The container's inventory. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `pos` | `block_pos` | いいえ | コンテナのブロック。エンティティのコンテナなど、ブロックがない場合は省略されます。 省略できます。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | いいえ | コンテナのインベントリ。 |
 
 ## container_close
 
-A player closed a container.
+プレイヤーがコンテナを閉じました。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 21 | 1.0 | region | いいえ | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `inventory` | [`handle:inventory`](README.md#handles) | いいえ | The container's inventory. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | いいえ | コンテナのインベントリ。 |
 
 ## craft_item
 
-A player is taking a crafting result.
+プレイヤーがクラフトの結果を取り出そうとしています。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 22 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `recipe` | `str` | いいえ | The recipe's ID. |
-| `result` | `item` | はい | The result. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `recipe` | `str` | いいえ | レシピの ID。 |
+| `result` | `item` | はい | 結果。 |
 
 ## entity_spawn
 
-An entity is about to spawn. Cancelling stops it.
+エンティティが出現する直前です。キャンセルすると出現しません。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 23 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | いいえ | The entity. |
-| `reason` | [`enum:SpawnReason`](types.md#spawnreason) | いいえ | Why it spawns. |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
+| `reason` | [`enum:SpawnReason`](types.md#spawnreason) | いいえ | エンティティが出現する理由。 |
 
 ## entity_remove
 
-An entity was removed: killed, discarded or despawned.
+エンティティが死亡、破棄、デスポーンのいずれかで削除されました。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 24 | 1.0 | region | いいえ | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | いいえ | The entity. |
-| `reason` | `str` | いいえ | Vanilla's removal reason, such as `killed` or `discarded`. |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
+| `reason` | `str` | いいえ | バニラの削除理由。`killed` や `discarded` など。 |
 
 ## entity_damage
 
-An entity is about to take damage.
+エンティティがダメージを受ける直前です。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 25 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | いいえ | The entity. |
-| `source` | [`handle:registry_entry`](README.md#handles) | いいえ | The damage type. |
-| `attacker` | [`handle:entity`](README.md#handles) | いいえ | The attacking entity, if any. Optional. |
-| `amount` | `f32` | はい | The damage, before armor. |
-| `knockback` | `f64` | はい | The knockback strength. |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | いいえ | ダメージタイプ。 |
+| `attacker` | [`handle:entity`](README.md#handles) | いいえ | 攻撃元のエンティティ（存在する場合）。 省略できます。 |
+| `amount` | `f32` | はい | 防具で軽減される前のダメージ。 |
+| `knockback` | `f64` | はい | ノックバックの強さ。 |
 
 ## entity_death
 
 モブが死亡しました。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 26 | 1.0 | region | いいえ | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | いいえ | The entity. |
-| `killer` | [`handle:player`](README.md#handles) | いいえ | The player who hurt it in the last 100 ticks, if any. Optional. |
-| `weapon` | `item` | いいえ | モブの死亡時点における、倒したプレイヤーの武器のスナップショット。 Optional. |
-| `drops` | `list:item` | はい | What it drops. |
-| `xp` | `i32` | はい | The experience it drops. |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
+| `killer` | [`handle:player`](README.md#handles) | いいえ | 直近 100 ティック以内にこのエンティティにダメージを与えたプレイヤー（存在する場合）。 省略できます。 |
+| `weapon` | `item` | いいえ | モブの死亡時点における、倒したプレイヤーの武器のスナップショット。 省略できます。 |
+| `drops` | `list:item` | はい | ドロップするアイテム。 |
+| `xp` | `i32` | はい | ドロップする経験値。 |
 
 ## entity_heal
 
-A living entity is about to heal.
+生き物のエンティティが回復する直前です。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 27 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | いいえ | The entity. |
-| `amount` | `f32` | はい | Health points. |
-| `reason` | `str` | いいえ | Why, such as `regen`, `eating` or `magic`. |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
+| `amount` | `f32` | はい | 体力のポイント数。 |
+| `reason` | `str` | いいえ | 回復の理由。`regen`、`eating`、`magic` など。 |
 
 ## effect_apply
 
-A living entity is about to get a mob effect.
+生き物のエンティティにステータス効果が付く直前です。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 28 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | いいえ | The entity. |
-| `effect` | [`handle:registry_entry`](README.md#handles) | いいえ | The mob effect. |
-| `duration` | `i32` | はい | Ticks, or -1 for infinite. |
-| `amplifier` | `i32` | はい | The level minus one. |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | いいえ | ステータス効果。 |
+| `duration` | `i32` | はい | 持続ティック数。無限の場合は -1。 |
+| `amplifier` | `i32` | はい | レベルから 1 を引いた値。 |
 
 ## projectile_hit
 
-A projectile hit an entity or a block. Cancelling lets it pass.
+飛翔体がエンティティかブロックに当たりました。キャンセルすると通過します。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 29 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `projectile` | [`handle:entity`](README.md#handles) | いいえ | The projectile. |
-| `entity` | [`handle:entity`](README.md#handles) | いいえ | The entity hit, if any. Optional. |
-| `pos` | `block_pos` | いいえ | The block hit, if any. Optional. |
+| `projectile` | [`handle:entity`](README.md#handles) | いいえ | 飛翔体。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 命中したエンティティ（存在する場合）。 省略できます。 |
+| `pos` | `block_pos` | いいえ | 命中したブロック（存在する場合）。 省略できます。 |
 
 ## explosion
 
-An explosion is about to break blocks and hurt entities.
+爆発によってブロックが壊れ、エンティティがダメージを受ける直前です。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 30 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | いいえ | The world. |
-| `center` | `vec3` | いいえ | Its center. |
-| `power` | `f32` | はい | Its power. |
-| `blocks` | `list:block_pos` | はい | The blocks it breaks. |
-| `entities` | [`list:handle:entity`](README.md#handles) | いいえ | The entities it reaches. |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `center` | `vec3` | いいえ | その中心。 |
+| `power` | `f32` | はい | 爆発の威力。 |
+| `blocks` | `list:block_pos` | はい | 爆発で壊れるブロック。 |
+| `entities` | [`list:handle:entity`](README.md#handles) | いいえ | 爆発が届くエンティティ。 |
 
 ## entity_target
 
-A mob is choosing a new target.
+モブが新しいターゲットを選んでいます。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 31 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | いいえ | The mob. |
-| `target` | [`handle:entity`](README.md#handles) | はい | The new target, left out for none. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | モブ。 |
+| `target` | [`handle:entity`](README.md#handles) | はい | 新しいターゲット。ない場合は省略されます。 省略できます。 |
 
 ## portal_use
 
-An entity is about to go through a portal.
+エンティティがポータルを通る直前です。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 32 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | いいえ | The entity. |
-| `from` | [`handle:world`](README.md#handles) | いいえ | The world it leaves. |
-| `to` | [`handle:world`](README.md#handles) | はい | The world it goes to. |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
+| `from` | [`handle:world`](README.md#handles) | いいえ | エンティティの移動元のワールド。 |
+| `to` | [`handle:world`](README.md#handles) | はい | エンティティの移動先のワールド。 |
 
 ## chunk_load
 
-A chunk loaded into the region.
+チャンクがリージョンに読み込まれました。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 33 | 1.0 | region | いいえ | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | いいえ | The world. |
-| `chunk` | [`handle:chunk`](README.md#handles) | いいえ | The chunk. |
-| `generated` | `bool` | いいえ | Whether it was generated just now. |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `chunk` | [`handle:chunk`](README.md#handles) | いいえ | チャンク。 |
+| `generated` | `bool` | いいえ | 生成されたばかりかどうか。 |
 
 ## chunk_unload
 
-A chunk is about to unload.
+チャンクがアンロードされる直前です。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 34 | 1.0 | region | いいえ | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | いいえ | The world. |
-| `chunk` | [`handle:chunk`](README.md#handles) | いいえ | The chunk. |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `chunk` | [`handle:chunk`](README.md#handles) | いいえ | チャンク。 |
 
 ## block_physics
 
-A block is about to react to a neighbor's change. Cancelling skips the update.
+ブロックが隣接ブロックの変化に反応する直前です。キャンセルすると更新を省略します。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 35 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | いいえ | The world. |
-| `pos` | `block_pos` | いいえ | The block updated. |
-| `state` | `u32` | いいえ | Its runtime block-state ID. |
-| `source` | `block_pos` | いいえ | The neighbor that changed. |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 更新されたブロック。 |
+| `state` | `u32` | いいえ | そのブロック状態の実行時 ID。 |
+| `source` | `block_pos` | いいえ | 変化した隣接ブロック。 |
 
 ## redstone_change
 
-A redstone component's power is changing.
+レッドストーン部品の信号強度が変化しています。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 36 | 1.0 | region | いいえ | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | いいえ | The world. |
-| `pos` | `block_pos` | いいえ | The component. |
-| `old_power` | `i32` | いいえ | Its power before. |
-| `new_power` | `i32` | はい | Its power after. |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | レッドストーン部品。 |
+| `old_power` | `i32` | いいえ | 変更前の信号強度。 |
+| `new_power` | `i32` | はい | 変更後の信号強度。 |
 
 ## piston_move
 
-A piston is about to extend or retract.
+ピストンが伸びるか縮む直前です。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 37 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | いいえ | The world. |
-| `pos` | `block_pos` | いいえ | The piston. |
-| `extending` | `bool` | いいえ | Whether it extends. |
-| `blocks` | `list:block_pos` | いいえ | The blocks it moves. |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | ピストン。 |
+| `extending` | `bool` | いいえ | ピストンが伸びるかどうか。 |
+| `blocks` | `list:block_pos` | いいえ | ピストンが動かすブロック。 |
 
 ## weather_change
 
-A world's weather is changing.
+ワールドの天候が変化しています。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 38 | 1.0 | global | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | いいえ | The world. |
-| `raining` | `bool` | はい | Whether it rains. |
-| `thundering` | `bool` | はい | Whether it thunders. |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `raining` | `bool` | はい | 雨が降るかどうか。 |
+| `thundering` | `bool` | はい | 雷が鳴るかどうか。 |
 
 ## tick_start
 
-A tick is starting, in each region and the global phase.
+各リージョンとグローバルフェーズで、ティックが始まるところです。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 39 | 1.0 | region, global | いいえ | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `tick` | `i64` | いいえ | The game time. |
+| `tick` | `i64` | いいえ | ゲーム内時間。 |
 
 ## tick_end
 
-A tick's world phase has finished, in each region and the global phase.
+各リージョンとグローバルフェーズで、ティックのワールド処理が終了しました。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 40 | 1.0 | region, global | いいえ | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `tick` | `i64` | いいえ | The game time. |
+| `tick` | `i64` | いいえ | ゲーム内時間。 |
 
 ## datapack_reload
 
-Data packs were reloaded with `/reload`. Resolved tags may have changed.
+`/reload` でデータパックが再読み込みされました。タグの解決結果が変わっている場合があります。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 41 | 1.0 | global | いいえ | `core` |
 
 ## server_started
 
-The server finished starting and listens for players.
+サーバーの起動が完了し、プレイヤーの接続を待ち受けています。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 42 | 1.0 | global | いいえ | `core` |
 
 ## server_stopping
 
-The server is stopping, before it saves.
+サーバーが停止するところです。保存はまだ行われていません。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 43 | 1.0 | global | いいえ | `core` |
 
 ## autosave
 
-An autosave is starting. Plugin data is saved with it.
+自動保存が始まります。プラグインのデータも一緒に保存されます。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 44 | 1.0 | global | いいえ | `core` |
 
 ## plugin_enabled
 
-Another plugin finished loading.
+別のプラグインの読み込みが完了しました。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 45 | 1.0 | global | いいえ | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `plugin` | `str` | いいえ | Its ID. |
+| `plugin` | `str` | いいえ | その ID。 |
 
 ## plugin_disabled
 
-Another plugin was disabled or unloaded.
+別のプラグインが無効化またはアンロードされました。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 46 | 1.0 | global | いいえ | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `plugin` | `str` | いいえ | Its ID. |
-| `reason` | `str` | いいえ | Why: `unload`, `reload`, `faults` or `budget`. |
+| `plugin` | `str` | いいえ | その ID。 |
+| `reason` | `str` | いいえ | 理由。`unload`、`reload`、`faults`、`budget` のいずれか。 |
 
 ## player_login
 
-A client logged in and the server checked its ban, the whitelist and room for it. It starts cancelled, with the server's reason, where the server refuses it. Cancelling refuses it with the reason; uncancelling lets it past the check that refused it, and the server's other checks still apply.
+クライアントがログインし、サーバーが BAN、ホワイトリスト、空き枠を確認しました。サーバーが拒否すると、イベントはその理由を伴うキャンセル済みの状態で始まります。キャンセルすると理由を通知してログインを拒否します。キャンセルを解除すると拒否の原因となったチェックを通過しますが、他のチェックは引き続き適用されます。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 47 | 1.0 | net | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | いいえ | The connection. |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `address` | `str` | いいえ | The client's address, or the forwarded one behind a proxy. |
-| `transferred` | `bool` | いいえ | Whether it came by a transfer. |
-| `reason` | `text` | はい | Why it's refused, if cancelled. |
+| `connection` | [`handle:connection`](README.md#handles) | いいえ | 接続。 |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `address` | `str` | いいえ | クライアントのアドレス。プロキシ経由では転送されたアドレス。 |
+| `transferred` | `bool` | いいえ | 転送による接続かどうか。 |
+| `reason` | `text` | はい | キャンセルした場合にログインを拒否する理由。 |
 
 ## player_transfer
 
-A player is about to be sent to another server, by `/transfer` or `player_transfer`. Cancelling keeps them here. A hot restart's own transfers don't fire it.
+`/transfer` または `player_transfer` によってプレイヤーが別のサーバーへ転送される直前です。キャンセルするとこのサーバーに残ります。ホットリスタート自体による転送では発生しません。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 48 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `host` | `str` | はい | The server's host name or address. An empty one keeps the one before. |
-| `port` | `i32` | はい | The server's port. One outside 1 to 65535 keeps the one before. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `host` | `str` | はい | サーバーのホスト名またはアドレス。空なら変更しません。 |
+| `port` | `i32` | はい | サーバーのポート。1 から 65535 の範囲外なら変更しません。 |
 
 ## hot_restart_adopt
 
-A hot restart carried a player over into this process. It comes in place of `player_join`, with no join message.
+ホットリスタートでプレイヤーがこのプロセスに引き継がれました。`player_join` の代わりに発生し、参加メッセージは送信されません。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 49 | 1.0 | region | いいえ | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `how` | [`enum:Adoption`](types.md#adoption) | いいえ | How they came over. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `how` | [`enum:Adoption`](types.md#adoption) | いいえ | 引き継がれた方法。 |
 
 ## player_move
 
-A player moved or turned on their own, before `player_move_block`. Cancelling sends them back, facing the way they did.
+プレイヤーが自分で移動したか向きを変えました。`player_move_block` より先に発生します。キャンセルすると元の位置と向きに戻します。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 50 | 1.0 | region | はい | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `from` | `vec3` | いいえ | Where they were. |
-| `to` | `vec3` | いいえ | Where they're going. |
-| `from_yaw` | `f32` | いいえ | Their yaw before. |
-| `from_pitch` | `f32` | いいえ | Their pitch before. |
-| `to_yaw` | `f32` | いいえ | Their yaw after. |
-| `to_pitch` | `f32` | いいえ | Their pitch after. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `from` | `vec3` | いいえ | プレイヤーの元の位置。 |
+| `to` | `vec3` | いいえ | プレイヤーの移動先の位置。 |
+| `from_yaw` | `f32` | いいえ | 変更前のヨー角。 |
+| `from_pitch` | `f32` | いいえ | 変更前のピッチ角。 |
+| `to_yaw` | `f32` | いいえ | 変更後のヨー角。 |
+| `to_pitch` | `f32` | いいえ | 変更後のピッチ角。 |
 
 ## tab_complete
 
-A player asked for a command's suggestions. The host sends the first 1000 left after the handlers.
+プレイヤーがコマンドの補完候補を要求しました。ハンドラー実行後に残った候補の先頭 1000 件をホストが送ります。
 
-| ID | Since | Scopes | Cancellable | Feature |
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
 | 51 | 1.0 | region | いいえ | `core` |
 
-| Field | Type | Mutable | Description |
+| フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | いいえ | The player. |
-| `command` | `str` | いいえ | What they typed, without the slash. |
-| `suggestions` | `list:str` | はい | The suggestions, each replacing the same range of the command. |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `command` | `str` | いいえ | プレイヤーが入力した内容。先頭のスラッシュは含みません。 |
+| `suggestions` | `list:str` | はい | 補完候補。どの候補もコマンドの同じ範囲を置き換えます。 |
