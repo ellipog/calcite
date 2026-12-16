@@ -373,7 +373,7 @@ import world.pos.{BlockPos, ChunkPos}
 import world.ticks.{ScheduledTick}
 import world.entity_facts.{CREATURE, MONSTER, PEACEFUL, SUMMON, living_types, types as type_facts}
 import world.environment.{Environment, creaking_active, cloud_alpha, cloud_height, Reading as AttributeReading, Value as AttributeValue, find as find_attribute, can_pillager_patrol_spawn, can_start_raid, eyeblossom_open, snow_golem_melts, baby_villager_activity, bed_rule, bees_stay_in_hive, fast_lava, increased_fire_burnout, monsters_burn, moon_phase, nether_portal_spawns_piglin, piglins_zombify, respawn_anchor_works, sun_angle, straw_bed_rule, surface_slime_spawn_chance, turtle_egg_hatch_chance, cat_waking_up_gift_chance, villager_activity, water_evaporates}
-import world.natural.{Natural, spawn_creaking, MobMaker, MobSettings, SpawnPlace, SpawnPlayerIndex, cats_spawn_in, SpawnState, spawn_box, spawn_box_free, spawner_mob_ok, spawner_rules, custom_spawn_ok, reinforce, summon_golem, summon_warden, spawn_for_chunk, spawn_for_chunk_span, spawn_patrol, spawn_phantoms, monster_spawn_rules, spawn_position_ok, spawn_for_generation, spawning_categories, spawns_in, category_mask, filter_categories_by_mask}
+import world.natural.{Natural, Mobs, spawn_creaking, MobMaker, MobSettings, SpawnCharges, SpawnChunk, SpawnPlace, SpawnPlayerIndex, SpawnRead, cats_spawn_in, SpawnState, spawn_box, spawn_box_free, spawner_mob_ok, spawner_rules, custom_spawn_ok, reinforce, summon_golem, summon_warden, spawn_for_chunk, spawn_for_chunk_span, spawn_patrol, spawn_phantoms, monster_spawn_rules, spawn_position_ok, spawn_for_generation, spawning_categories, spawns_in, category_mask, filter_categories_by_mask}
 import world.random_sequences.{SequenceRandom, saved_id as sequences_id}
 import world.command_storage.{CommandStorage, storage_id}
 import world.lodestone.{TrackerTick, lodestone_tick, with_component}
@@ -2560,6 +2560,51 @@ struct MobViews {
     owners: List<MobTurn?> = List<MobTurn?>()
     terrain: Shared<MobTerrain>? = none
     wave: List<MobTurn>? = none
+}
+
+struct SpawnTurn {
+    slot: usize
+    chunks: List<(usize, ChunkPos)> = []
+    next: usize = 0
+    chunk: SpawnChunk? = none
+    ask: SpawnRead? = none
+    categories: List<i32>
+    state: SpawnState
+    blocks: Box<Level>
+    maker: Box<MobMaking>
+    random: TapedRandom
+    errors: List<String> = []
+    attempted: usize = 0
+}
+
+impl SpawnTurn {
+    fn run(mut self, natural: Natural, mobs: Mobs, place: SpawnPlace) {
+        while self.next < self.chunks.len() {
+            let (i, pos) = self.chunks[self.next]
+            if self.chunk == none {
+                self.blocks.value.set_spawn_ordinal(i)
+                let (start, end) = self.state.local_span_for_chunk(mut self.blocks.value, pos.x, pos.z)
+                let mask = self.state.local_eligible_mask_for_span(start, end)
+                if (mask & category_mask(self.categories)) == 0u32 {
+                    self.next += 1
+                    continue
+                }
+                self.attempted += 1
+                self.chunk = some(SpawnChunk { x: pos.x, z: pos.z, start: start, end: end, mask: mask, gen: self.state.local_cap_gen() })
+            }
+            if let chunk = mut self.chunk {
+                match chunk.advance(natural, mobs, place, mut self.blocks.value, mut self.maker.value, mut self.state, self.categories, mut self.random) {
+                    ok(ask) => self.ask = ask,
+                    err(e) => self.errors.push("Natural spawning in {pos.x}, {pos.z} threw {e.exception}: {e.message}"),
+                }
+            }
+            if self.ask != none {
+                return
+            }
+            self.chunk = none
+            self.next += 1
+        }
+    }
 }
 
 // A search found ahead of the turn of the mob `id`, what it asks for, then what it found
@@ -18924,7 +18969,13 @@ impl Network {
             self.saved_spawn_chunks_total_for_test = chunks.len()
         }
         var ran_hoisted = false
-        if not self.force_unhoisted_spawning {
+        if self.live_actors != none and not can_thunder and not self.world.dims[d].weather.thundering() and not self.force_unhoisted_spawning and not active_masks.is_empty() {
+            if let p = place {
+                self.run_spawn_turns(d, chunks, eligible, active_masks, p)
+                ran_hoisted = true
+            }
+        }
+        if not ran_hoisted and not self.force_unhoisted_spawning {
             if let p = place {
                 if self.spawn_state != none and self.making != none and self.world.natural != none {
                     ran_hoisted = true
@@ -19679,6 +19730,99 @@ impl Network {
         }
     }
 
+    fn run_spawn_turns(mut self, d: usize, chunks: List<ChunkPos>, eligible: List<bool>, masks: List<List<i32>>, place: SpawnPlace) {
+        let inputs = self.levels[d].snapshot_spawn_inputs(chunks)
+        let terrain = self.levels[d].mob_terrain(none)
+        let state = self.spawn_state.take()!
+        var maker = self.making.take()!
+        _ = self.mob_facts_ready()
+        maker.lf = self.living_facts.copy()
+        maker.facts = self.mob_facts.copy()
+        var base = self.levels[d].lend_random()
+        var es = self.take_entities(d)
+        var regions = es.regions.take()!
+        var groups = List<List<(usize, ChunkPos)>>()
+        for _ in masks {
+            groups.push([])
+        }
+        for (i, pos) in chunks.enumerate() {
+            self.levels[d].inhabit(pos)
+            if eligible[i] {
+                let slot = regions.value.slot(self.regions.entity_owners.of(d, pos.x, pos.z))
+                if not masks[slot].is_empty() {
+                    groups[slot].push((i, pos))
+                }
+            }
+        }
+        maker.blocking.extend(es.list.blocking())
+        maker.hard = es.list.hard_boxes()
+        maker.chickens = es.list.free_chickens()
+        var turns = List<SpawnTurn>()
+        let seed_base = self.lend_seeds()
+        let last = self.lend_ids().last()!
+        for slot in 0..groups.len() {
+            if groups[slot].is_empty() {
+                continue
+            }
+            let id = regions.value.ids[slot]
+            let seeds = regions.value.spawn_seeds.remove(id) ?? seed_base.fork(id)
+            let local = MobMaking { kinds: maker.kinds.copy(), lf: maker.lf.copy(), facts: maker.facts.copy(), ids: IdBlock.stride(last, slot, groups.len()), seeds: seeds, now: maker.now, blocking: maker.blocking.copy(), hard: maker.hard.copy(), loot: maker.loot.copy(), chickens: maker.chickens.copy(), dimension: maker.dimension.copy(), moon: maker.moon, peaceful: maker.peaceful }
+            var view = Box(Level.new(0, 0))
+            self.levels[d].spawn_view(mut view, terrain, inputs, id)
+            let random = regions.value.lend_random(slot, base)
+            turns.push(SpawnTurn { slot: slot, chunks: groups[slot].copy(), categories: masks[slot].copy(), state: state.copy(), blocks: view, maker: Box(local), random: random })
+        }
+        es.regions = some(regions)
+        self.put_entities(d, es)
+        let natural = self.world.natural.take()!
+        let mobs = self.world.mobs[d].copy()
+        loop {
+            parallel for turn in mut turns {
+                turn.run(natural, mobs, place)
+            }
+            var waiting = false
+            for turn in mut turns {
+                self.levels[d].accept_mob_reads(turn.blocks.value)
+                if let ask = turn.ask.take() {
+                    let answer = ask.resolve(mobs, mut self.levels[d])
+                    if let chunk = mut turn.chunk {
+                        chunk.resume(answer)
+                    }
+                    waiting = true
+                }
+            }
+            if not waiting {
+                break
+            }
+        }
+        self.world.natural = some(natural)
+        var finished = self.take_entities(d)
+        var highest = last
+        if let restored = mut finished.regions {
+            for turn in mut turns {
+                base.collect_lines(mut turn.random)
+                restored.value.return_random(turn.slot, turn.random.copy())
+                restored.value.spawn_seeds.insert(restored.value.ids[turn.slot], turn.maker.value.seeds)
+                highest = highest.max(turn.maker.value.ids.last_on_stride() ?? last)
+            }
+        }
+        self.give_back_ids(IdBlock.alone(highest))
+        self.put_entities(d, finished)
+        self.levels[d].give_back_random(base)
+        for turn in mut turns {
+            for message in turn.errors {
+                self.logs.push(Entry.error(message.copy()))
+            }
+            if self.record_spawn_state_for_test {
+                self.saved_spawn_chunks_attempted_for_test += turn.attempted
+            }
+            self.seat_boarded(d, mut turn.maker.value)
+            for m in turn.maker.value.made {
+                self.add_mob(d, m.copy())
+            }
+        }
+    }
+
     fn lend_spawning_state(mut self, d: usize, maker: mut MobMaking) -> (Natural, TapedRandom) {
         let natural = self.world.natural.take()!
         maker.ids = self.lend_ids()
@@ -19853,6 +19997,9 @@ impl Network {
             split.value.start_counts(d)
             split.value.decided.clear()
             split.value.allowed.clear()
+            if let charges = split.value.spawn_charges {
+                state.use_barrier_charges(charges.copy())
+            }
         }
         let counted = self.counted_mobs(es)
         self.put_entities(d, es)
@@ -21608,12 +21755,22 @@ impl Network {
             regions.value.split_streams(d, self.regions.layout, base)
             self.levels[d].give_back_random(base)
             regions.value.barrier(d, self.regions.layout, self.regions.entity_owners, mut es.list)
-            for (category, _, x, _, z, id) in self.counted_mobs(es) {
+            var charges: SpawnCharges? = none
+            if self.live_actors != none and self.world.spawn_rules.mobs and d < self.world.mobs.len() {
+                var charge_owners = ids.copy()
+                charge_owners.insert(0, GLOBAL)
+                charges = some(SpawnCharges.new(charge_owners))
+            }
+            for (category, type_id, x, y, z, id) in self.counted_mobs(es) {
                 let pos = ChunkPos.containing(x, z)
                 if self.levels[d].full(pos) {
                     regions.value.count(id, self.regions.entity_owners.of(d, pos.x, pos.z), category)
+                    if let snapshot = mut charges {
+                        snapshot.count(mut self.levels[d], self.world.mobs[d], category, type_id, x, y, z)
+                    }
                 }
             }
+            regions.value.spawn_charges = if let snapshot = charges { some(Shared(snapshot)) } else { none }
             regions.value.publish()
             es.regions = some(regions)
             self.entities[d] = some(es)
