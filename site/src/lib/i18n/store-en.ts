@@ -8,6 +8,7 @@ import type { Badge, Capability, Target } from '@/lib/store/directory';
 export interface StoreDict {
 	meta: { title: string; description: string };
 	tabs: { plugins: string; ports: string; label: string };
+	creators: { title: string; project: string; projects: string; downloads: string; website: string; discord: string; x: string; unnamed: string };
 	search: { label: string; plugins: string; ports: string; one: string; many: string };
 	featured: { plugins: string; ports: string; previous: string; next: string; viewPlugin: string; viewPort: string; preview: string };
 	browse: {
@@ -281,12 +282,19 @@ export interface StudioDict {
 	publishingTab: {
 		connection: string;
 		endpoint: string;
-		noEndpoint: string;
-		role: string;
-		publisher: string;
+		agent: string;
+		keys: string;
+		newKey: string;
+		noKeys: string;
+		token: string;
+		created: string;
+		revoke: string;
+		confirmRevoke: string;
+		keyIssued: string;
+		keyRevoked: string;
 		tools: string;
-		ready: string;
-		later: string;
+		required: string;
+		stdioOnly: string;
 		history: string;
 	};
 }
@@ -294,6 +302,7 @@ export interface StudioDict {
 export const STORE_EN: StoreDict = {
 	meta: { title: 'Plugin store', description: 'Plugins and mod ports for Calcite servers.' },
 	tabs: { plugins: 'Plugins', ports: 'Mod Ports', label: 'Directory sections' },
+	creators: { title: 'Creators', project: '1 project', projects: '{n} projects', downloads: 'Downloads', website: 'Website', discord: 'Discord', x: 'X', unnamed: 'Creator' },
 	search: { label: 'Search', plugins: 'Search plugins', ports: 'Search mod ports', one: '{n} match', many: '{n} matches' },
 	featured: {
 		plugins: 'Featured plugins',
@@ -646,12 +655,19 @@ export const STORE_EN: StoreDict = {
 		publishingTab: {
 			connection: 'Connection',
 			endpoint: 'MCP endpoint',
-			noEndpoint: 'Not available yet',
-			role: 'Role',
-			publisher: 'Publisher',
+			agent: 'stdio agent',
+			keys: 'Creator keys',
+			newKey: 'New key',
+			noKeys: 'No keys',
+			token: 'Token, shown once',
+			created: 'Created',
+			revoke: 'Revoke',
+			confirmRevoke: 'Revoke key',
+			keyIssued: 'Key created',
+			keyRevoked: 'Key revoked',
 			tools: 'Tools',
-			ready: 'Available',
-			later: 'Not yet',
+			required: 'Required arguments',
+			stdioOnly: 'stdio only',
 			history: 'Recent uploads',
 		},
 	},

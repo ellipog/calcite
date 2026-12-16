@@ -25,6 +25,12 @@ description: ホーム、チャットフィルター、テレポートリクエ�
 
 [マニフェスト](tpa/tpa.toml) · [`calx.toml`](tpa/calx.toml)
 
+## MOD クライアントの実例 {#modded-client-showcase}
+
+`modded_showcase/` で `calx build --plugin modded_showcase.calx` または `calx build --target wasm32 modded_showcase.calx` を実行し、[`modded_showcase.calx`](modded_showcase/modded_showcase.calx) をビルドします。バイナリを [`modded_showcase.toml`](modded_showcase/modded_showcase.toml) と同じ場所に置き、`plugins/capabilities.toml` の `[plugins.modded_showcase]` に `registries` と `modded_clients` を付与します。
+
+テスト用サーバーで使ってください。Select Known Packs に応答する前に `minecraft:register` で `modded_showcase:version` を通知しないクライアントは参加できません。サーバーはダメージタイプ `modded_showcase:resonance` を同期し、`modded_showcase:version` で 1 バイトのバージョン照会（`1`）を送ります。クライアントはレジストリの項目を確認し、対応バージョンを 1 バイトで同じチャンネルに返信します。バージョン `1` の場合のみ設定が完了します。TCP テストはこのクライアントを模擬します。Fabric や NeoForge 用のクライアント MOD は同梱していません。
+
 ## プラグインの構造 {#how-a-plugin-is-laid-out}
 
 プラグインは `@plugin(...)` 宣言を持つ 1 つのモジュールです。コードは次の 3 種類の場所に配置されます。

@@ -9,7 +9,7 @@ import { useStore } from './context';
 import { Icon } from './icons';
 import { SaveButton, StatusText, Tags } from './parts';
 
-export function Card({ project, saved, onSave, onTag }: { project: Project; saved: boolean; onSave: () => void; onTag: (tag: string) => void }) {
+export function Card({ project, saved, onSave, onTag }: { project: Project; saved: boolean; onSave: () => void; onTag?: (tag: string) => void }) {
 	const { d, intl, href, asOf } = useStore();
 	const latest = project.releases[0];
 	return (

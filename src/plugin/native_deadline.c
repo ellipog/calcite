@@ -26,6 +26,7 @@ typedef struct Deadline {
     uint64_t began_wall, began_cpu, limit, backstop, hard_limit, nested, nested_faulted;
     const uint64_t *clock;
     const uint64_t *service_clock;
+    uint64_t *timing, last_poll;
 #if defined(_WIN32)
     HANDLE thread;
     double ns_per_cycle;
@@ -40,6 +41,8 @@ typedef struct Deadline {
 struct Watch {
 #ifdef _WIN32
     SRWLOCK lock;
+    HANDLE timer;
+    int high_res_wait;
 #else
     pthread_mutex_t lock;
 #endif
@@ -248,19 +251,21 @@ static int hard_expired(const Deadline *d, uint64_t wall) {
     return d->hard_limit && wall - d->began_wall >= d->hard_limit;
 }
 
-static int expired(const Deadline *d, uint64_t wall) {
-    if (hard_expired(d, wall)) return 1;
+enum Expiry { NOT_EXPIRED, HARD_LIMIT, WALL_BACKSTOP, WALL_LIMIT, CPU_LIMIT };
+
+static enum Expiry expired(const Deadline *d, uint64_t wall) {
+    if (hard_expired(d, wall)) return HARD_LIMIT;
     uint64_t faulted = faulted_ns(d->service_clock);
     uint64_t wall_credit = faulted > d->nested_faulted ? faulted - d->nested_faulted : 0;
-    if (wall >= d->backstop && wall - d->backstop >= wall_credit) return 1;
+    if (wall >= d->backstop && wall - d->backstop >= wall_credit) return WALL_BACKSTOP;
     uint64_t elapsed = wall - d->began_wall;
-    if (elapsed < d->limit || d->cpu_clock < 0) return 0;
+    if (elapsed < d->limit || d->cpu_clock < 0) return NOT_EXPIRED;
     uint64_t clock = d->clock ? __atomic_load_n(d->clock, __ATOMIC_RELAXED) : 0;
     uint64_t credit = clock >= d->nested ? clock - d->nested : 0;
-    if (elapsed - d->limit < credit) return 0;
-    if (!d->cpu_clock) return 1;
+    if (elapsed - d->limit < credit) return NOT_EXPIRED;
+    if (!d->cpu_clock) return WALL_LIMIT;
     uint64_t cpu = cpu_ns(d);
-    return cpu >= d->began_cpu && cpu - d->began_cpu >= d->limit + credit;
+    return cpu >= d->began_cpu && cpu - d->began_cpu >= d->limit + credit ? CPU_LIMIT : NOT_EXPIRED;
 }
 
 void calcite_deadline_clock_store(uint64_t at, uint64_t ns) {
@@ -300,10 +305,27 @@ uint64_t calcite_deadline_watch_new(void) {
     if (!w) abort();
 #ifdef _WIN32
     InitializeSRWLock(&w->lock);
+    w->timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                      TIMER_MODIFY_STATE | SYNCHRONIZE);
 #else
     if (pthread_mutex_init(&w->lock, NULL)) abort();
 #endif
     return (uint64_t)(uintptr_t)w;
+}
+
+int calcite_deadline_watch_wait(uint64_t watch) {
+#ifdef _WIN32
+    Watch *w = (Watch *)(uintptr_t)watch;
+    // A one-millisecond condition-variable timeout can span a Windows scheduler tick.
+    LARGE_INTEGER due;
+    due.QuadPart = -10000;
+    w->high_res_wait = w->timer && SetWaitableTimer(w->timer, &due, 0, NULL, NULL, FALSE) &&
+                       WaitForSingleObject(w->timer, INFINITE) == WAIT_OBJECT_0;
+    return w->high_res_wait;
+#else
+    (void)watch;
+    return 0;
+#endif
 }
 
 void calcite_deadline_watch_poll(uint64_t watch) {
@@ -311,8 +333,25 @@ void calcite_deadline_watch_poll(uint64_t watch) {
     lock(w);
     if (w->head) {
         uint64_t wall = cx_clock_ns();
-        for (Deadline *d = w->head; d; d = d->next)
-            __atomic_store_n(&d->interrupted, expired(d, wall), __ATOMIC_RELAXED);
+        for (Deadline *d = w->head; d; d = d->next) {
+            enum Expiry why = expired(d, wall);
+            if (d->timing) {
+                uint64_t gap = wall - d->last_poll;
+                d->last_poll = wall;
+                if (!d->timing[2]) {
+                    if (gap > d->timing[5]) d->timing[5] = gap;
+                    if (why) {
+                        d->timing[2] = wall - d->began_wall;
+                        d->timing[3] = gap;
+#ifdef _WIN32
+                        d->timing[4] = w->high_res_wait;
+#endif
+                        d->timing[6] = why;
+                    }
+                }
+            }
+            __atomic_store_n(&d->interrupted, why != NOT_EXPIRED, __ATOMIC_RELAXED);
+        }
     }
     unlock(w);
 }
@@ -320,7 +359,9 @@ void calcite_deadline_watch_poll(uint64_t watch) {
 void calcite_deadline_watch_free(uint64_t watch) {
     Watch *w = (Watch *)(uintptr_t)watch;
     if (w->head) abort();
-#ifndef _WIN32
+#ifdef _WIN32
+    if (w->timer) CloseHandle(w->timer);
+#else
     pthread_mutex_destroy(&w->lock);
 #endif
     free(w);
@@ -328,8 +369,9 @@ void calcite_deadline_watch_free(uint64_t watch) {
 
 uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t limit,
                               uint64_t backstop, uint64_t hard_limit, uint64_t clock, uint64_t nested,
-                              uint64_t service_clock, int wall) {
+                              uint64_t service_clock, int wall, uint64_t timing_addr) {
     Watch *w = (Watch *)(uintptr_t)watch;
+    uint64_t *timing = (uint64_t *)(uintptr_t)timing_addr;
     Deadline *d = calloc(1, sizeof(*d));
     if (!d) abort();
     d->watch = w;
@@ -348,6 +390,12 @@ uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t limit,
         if (!d->cpu_clock) d->cpu_clock = -1;
     }
     lock(w);
+    if (timing) {
+        d->timing = timing;
+        d->last_poll = cx_clock_ns();
+        timing[0] = limit;
+        timing[1] = backstop - began;
+    }
     d->next = w->head;
     w->head = d;
     unlock(w);
@@ -357,6 +405,11 @@ uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t limit,
 int calcite_deadline_interrupted(uint64_t deadline) {
     Deadline *d = (Deadline *)(uintptr_t)deadline;
     return __atomic_load_n(&d->interrupted, __ATOMIC_RELAXED);
+}
+
+const uint32_t *calcite_deadline_flag(uint64_t deadline) {
+    Deadline *d = (Deadline *)(uintptr_t)deadline;
+    return d ? &d->interrupted : NULL;
 }
 
 void calcite_deadline_disarm(uint64_t watch, uint64_t deadline) {

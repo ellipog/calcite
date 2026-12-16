@@ -7,7 +7,7 @@ description: Objetos que existem só em pacotes, como hologramas, barras de chef
 
 Um objeto virtual existe só nos pacotes enviados a alguns jogadores: blocos mostrados no lugar dos reais, entidades, texto flutuante, barras de chefe e assim por diante. O servidor não mantém nenhum bloco ou entidade para ele, e só os jogadores a quem ele é mostrado o veem.
 
-Blocos e entidades falsos, hologramas, barras de chefe, barras laterais, equipes, entradas da lista, câmeras e bordas por jogador funcionam. Os outros tipos ainda não foram feitos, e `virtual_create` retorna `unsupported` para eles. A tabela de [tipos](#kinds) diz qual é qual. Verifique `has_feature(FEATURE_VIRTUAL)` antes de contar com qualquer um deles.
+Blocos e entidades falsos, hologramas, barras de chefe, barras laterais, equipes, entradas da lista, diálogos, câmeras e bordas por jogador funcionam. Os outros tipos ainda não foram feitos, e `virtual_create` retorna `unsupported` para eles. A tabela de [tipos](#kinds) diz qual é qual. Verifique `has_feature(FEATURE_VIRTUAL)` antes de contar com qualquer um deles.
 
 ## Chamadas {#calls}
 
@@ -41,9 +41,15 @@ As mudanças de uma chamada valem quando ela retorna, e são enviadas aos jogado
 | `VIRTUAL_KIND_BOSS_BAR` | Uma barra de chefe. | Sim |
 | `VIRTUAL_KIND_SCOREBOARD` | Uma barra lateral ou equipe. | Sim |
 | `VIRTUAL_KIND_TAB_LIST` | Uma entrada na lista de jogadores. | Sim |
-| `VIRTUAL_KIND_DIALOG` | Uma tela de diálogo. | Não |
+| `VIRTUAL_KIND_DIALOG` | Uma tela de diálogo. | Sim |
 | `VIRTUAL_KIND_CAMERA` | Uma posição de câmera de onde o jogador vê. | Sim |
 | `VIRTUAL_KIND_WORLD_BORDER` | Uma borda do mundo que só aquele jogador vê. | Sim |
+
+## Diálogos {#dialogs}
+
+Crie um diálogo com `calcite.kit.Dialog.notice`, `Dialog.confirmation` ou um `Dialog` com até oito botões e oito campos de texto. Passe `dialog.spec()` para `virtual_create(VIRTUAL_KIND_DIALOG, ...)` e chame `virtual_show` para um jogador. Use `virtual_hide` antes de mostrar o mesmo objeto a outro jogador. Uma atualização substitui a especificação inteira.
+
+Adicione `@on_dialog fn answered(ctx: GlobalCtx, answer: DialogAnswer) ! AbiError` e inclua sua parte em `@plugin`. A resposta traz o objeto, o jogador, o índice do botão a partir de zero e valores de campos não confiáveis. Um diálogo novo substitui o anterior, e cada exibição aceita no máximo uma resposta. O recarregamento invalida a exibição anterior e os diálogos não sobrevivem à reinicialização a quente.
 
 ## Câmera e borda {#camera-and-border}
 
@@ -143,7 +149,9 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 
 Um jogador recebe uma entidade falsa que lhe é mostrada assim que ela está num chunk que o cliente dele tem, e a uma distância na horizontal não maior que o alcance dela ou a distância de visão dele, o que for menor, como uma entidade real. Ela é removida quando sai disso, e enviada de novo quando volta. Um movimento ou uma mudança nos valores é enviado como tal, e uma mudança de tipo ou de mundo a remove e a envia de novo.
 
-Só o cliente vê uma entidade falsa. Ela não se move, não cai nem faz sons por si mesma, e o servidor ignora os ataques e usos de um jogador nela. O ID de rede dela é negativo, então ela nunca pega nem divide um com uma entidade real. Se o pacote bruto de um plugin faz surgir num cliente uma entidade real com o ID de uma entidade falsa, a falsa passa para outro ID nesse cliente.
+Só o cliente vê uma entidade falsa. Ela não se move, não cai nem faz sons por si mesma. O ID de rede dela é negativo, então ela nunca pega nem divide um com uma entidade real. Se o pacote bruto de um plugin faz surgir num cliente uma entidade real com o ID de uma entidade falsa, a falsa passa para outro ID nesse cliente.
+
+Inscreva-se em `virtual_interact` para receber ataques e usos nas entidades falsas que seu plugin mostrou ao jogador. O evento traz o jogador, o identificador do objeto virtual e a ação. Em um uso, também informa a mão, o ponto atingido em relação à entidade e se o jogador estava segurando a tecla de agachar. Esses três valores vêm do cliente. Nenhuma ação do jogo original é executada, e cliques em entidades falsas removidas ao recarregar um plugin são ignorados.
 
 ## Recargas e reinícios {#reloads-and-restarts}
 

@@ -1967,6 +1967,7 @@ pub struct Level {
     // changed first (CAL-1040). Chunks that unload while still queued keep their latest unload
     // snapshot in `journal_unloaded` until snapshotted or confirmed pre-flushed (CAL-1761).
     journaling: bool = false
+    chunks_checkpointed: bool = false
     journal_dirty: OpenHashSet<i64> = OpenHashSet<i64>()
     journal_order: Deque<i64> = Deque<i64>()
     journal_unloaded: Map<i64, Whole> = Map<i64, Whole>()
@@ -2495,6 +2496,9 @@ pub struct Level {
     /// which `TrialSpawnerStateData` rolls once and keeps unsaved for as long as its block entity
     /// lasts, `getDispensingItems`, but where it rolled none (CAL-1332).
     pub trial_dispensing: Map<i64, List<(Tag, i32)>> = Map<i64, List<(Tag, i32)>>()
+    /// The bucket counts of each trial spawner's player and mob sets, by its place packed, while
+    /// its block entity is loaded, which a set that grew past 12 keeps after losing members.
+    pub trial_buckets: Map<i64, (i32, i32)> = Map<i64, (i32, i32)>()
     /// When each vault, by place packed, last told a player its key was wrong,
     /// `VaultServerData.lastInsertFailTimestamp`, which its block entity keeps unsaved, so a new
     /// one, the block replaced or its chunk loaded again, starts from 0 (CAL-1073).
@@ -4089,11 +4093,12 @@ impl Level {
         return false
     }
 
-    /// Whether the chunk at `pos` has an end portal's block entity, as `hasActiveExitPortal` looks
-    /// in each (D625).
+    /// Whether the chunk at `pos` has an end portal's or end gateway's block entity, both
+    /// `TheEndPortalBlockEntity`, as `hasActiveExitPortal` looks in each (D625).
     pub fn end_portal_in(self, pos: ChunkPos) -> bool {
         for (_, tag) in self.columns.block_entities_of(pos.pack()) {
-            if (kind_of(tag) ?? String()) == "minecraft:end_portal" {
+            let kind = kind_of(tag) ?? String()
+            if kind == "minecraft:end_portal" or kind == "minecraft:end_gateway" {
                 return true
             }
         }
@@ -4120,7 +4125,8 @@ impl Level {
         for x in -8..9 {
             for z in -8..9 {
                 for (pos, tag) in self.columns.block_entities_of(ChunkPos { x: x, z: z }.pack()) {
-                    if (kind_of(tag) ?? String()) != "minecraft:end_portal" {
+                    let kind = kind_of(tag) ?? String()
+                    if kind != "minecraft:end_portal" and kind != "minecraft:end_gateway" {
                         continue
                     }
                     match exit_portal_match(f, self, pos.x, pos.y, pos.z) {
@@ -7384,6 +7390,7 @@ impl Level {
         self.test_triggered.remove(pos.pack())
         self.trial_displays.remove(pos.pack())
         _ = self.trial_dispensing.remove(pos.pack())
+        _ = self.trial_buckets.remove(pos.pack())
         _ = self.vault_fails.remove(pos.pack())
         self.note_listener_read(pos, tag)
         self.note_spawner_read(pos, tag)
@@ -10810,6 +10817,7 @@ impl Level {
         _ = self.brushing.remove(p)
         self.test_triggered.remove(p)
         _ = self.recipe_hints.remove(p)
+        _ = self.trial_buckets.remove(p)
         if self.block_entity_made.remove(p) != none {
             let ck = BlockPos.unpack(p).chunk().pack()
             var empty = false
@@ -12698,6 +12706,7 @@ impl Level {
         self.forget_unsaved(pos.pack())
         self.trial_displays.remove(pos.pack())
         _ = self.trial_dispensing.remove(pos.pack())
+        _ = self.trial_buckets.remove(pos.pack())
         _ = self.vault_fails.remove(pos.pack())
         self.remove_binding(pos.pack())
         if effects {
@@ -13044,6 +13053,7 @@ impl Level {
         // anyone their key was wrong (CAL-1073).
         self.trial_displays.remove(pos.pack())
         _ = self.trial_dispensing.remove(pos.pack())
+        _ = self.trial_buckets.remove(pos.pack())
         _ = self.vault_fails.remove(pos.pack())
         self.block_entity_came(pos.pack())
         self.debug_listener_came(pos, kind.copy())
@@ -14267,6 +14277,24 @@ impl Level {
             jobs.sync()
             self.poi_jobs = some(jobs)
         }
+    }
+
+    pub fn sync_for_world_unload(mut self) -> bool {
+        var durable = true
+        if let held = self.jobs.take() {
+            var jobs = held
+            if let r = jobs.sync_probe() {
+                var reply = r
+                durable = reply.wait() ?? false
+            }
+            self.jobs = some(jobs)
+        }
+        if let held = self.poi_jobs.take() {
+            var jobs = held
+            durable = jobs.sync_checked() and durable
+            self.poi_jobs = some(jobs)
+        }
+        return durable
     }
 
     /// For a test: the chunk IO thread, if it's started, takes nothing more till a message comes
@@ -16905,6 +16933,19 @@ impl Level {
                 _ = self.trial_dispensing.remove(p)
             }
         }
+        // A trial spawner's set buckets go with its block entity, which loads anew.
+        if not self.trial_buckets.is_empty() {
+            var gone_buckets = List<i64>()
+            for (p, _) in self.trial_buckets {
+                let at = BlockPos.unpack(p)
+                if (ChunkPos { x: at.x >> 4, z: at.z >> 4 }.pack()) == k {
+                    gone_buckets.push(p)
+                }
+            }
+            for p in gone_buckets {
+                _ = self.trial_buckets.remove(p)
+            }
+        }
         // And a vault's last wrong key's time (CAL-1073).
         if not self.vault_fails.is_empty() {
             var gone_fails = List<i64>()
@@ -16973,6 +17014,15 @@ impl Level {
     // Hands the chunk at `k` to the savers with `light`, its light on where `on`, and the reads of
     // it that waited for its saves to the IO thread once it has none left waiting.
     fn save_now(mut self, k: i64, whole: own Whole, light: own LightData?, on: bool) {
+        if self.chunks_checkpointed {
+            if not self.journal_dirty.contains(k) {
+                self.journal_dirty.insert(k)
+                self.journal_order.push_last(k)
+            }
+            if not self.saves_whole(k) {
+                self.journal_unloaded.insert(k, whole.copy())
+            }
+        }
         if let held = self.jobs.take() {
             var jobs = held
             var w = whole
@@ -16980,7 +17030,7 @@ impl Level {
             // One held decorated and no further, let go of: its save is what's saved of it, which
             // the generator's told after it's handed over (CAL-901).
             let gone = (w.part_way != none or w.init_only) and not self.init_bodies.contains(k)
-            jobs.save_chunk(unpacked(k), w, light)
+            if not self.chunks_checkpointed { jobs.save_chunk(unpacked(k), w, light) }
             if gone {
                 jobs.init_only(unpacked(k), INIT_GONE)
             }
@@ -17657,6 +17707,15 @@ impl Level {
     /// Keeps the chunks changed in play for the rescue journal from now on (CAL-1040).
     pub fn journal_chunks(mut self) {
         self.journaling = true
+    }
+
+    pub fn checkpoint_chunks(mut self) {
+        self.journaling = true
+        self.chunks_checkpointed = true
+    }
+
+    pub fn chunk_save_point(mut self) {
+        if let jobs = mut self.jobs { jobs.save_point() }
     }
 
     /// Whether any chunk changed in play is waiting in the rescue journal's dirty queue (CAL-1761).
