@@ -1023,6 +1023,90 @@ fn fragmented_text() {
     thread.join()
 }
 
+// A Hixie length frame whose length digits never end is refused instead of growing the
+// connection's buffer and rescanning it on every read.
+fn hixie_endless_length() {
+    let mnet = Net.new()!
+    let game_net = Net.new()!
+    let port = mnet.listen("127.0.0.1", 0)!
+    let told = Receiver<ToManagement>()
+    var to = told.sender()
+    let jobs = Receiver<Job>()
+    let waker = mnet.waker()!
+    let thread = unsafe { Thread.spawn(Management { net: mnet, secret: String(SECRET), origins: [], heartbeat: 0, log: Log.console(), jobs: jobs.sender(), game: game_net.waker()!, told: told, threads: 4, port: port }) }
+
+    let cnet = Net.new()!
+    let c = cnet.connect("127.0.0.1", port)!
+    var events = List<Event>()
+    var buf = List<u8>()
+    var connected = false
+    var turns = 0
+    while not connected {
+        cnet.poll(50, mut events)
+        for e in events {
+            if e == Event.Connected(c) {
+                connected = true
+            }
+        }
+        turns += 1
+        assert(turns < 50, "Hixie length test client never connected")
+    }
+    cnet.write(c, "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: WebSocket\r\nConnection: Upgrade\r\nOrigin: http://localhost\r\nAuthorization: Bearer {SECRET}\r\n\r\n".to_bytes())
+    var upgraded = false
+    turns = 0
+    while not upgraded {
+        cnet.poll(50, mut events)
+        for e in events {
+            if let Event.Received(rc) = e {
+                _ = cnet.read(rc, mut buf)
+            }
+        }
+        let text = String.from_utf8(buf.copy()) ?? String()
+        if let at = text.find("\r\n\r\n") {
+            assert(text[..at].starts_with("HTTP/1.1 101 "), "Hixie length test upgrade failed: {text[..at]}")
+            buf = buf[at + 4..].copy()
+            upgraded = true
+        }
+        turns += 1
+        assert(turns < 50, "Hixie length test client never upgraded")
+    }
+
+    // Each 0x80 byte has the continuation bit set and no length bits, so the length stays zero
+    // while the decoder waits for a digit without that bit.
+    var endless = List<u8>()
+    for _ in 0..64 {
+        endless.push(0x80)
+    }
+    cnet.write(c, endless)
+    cnet.flush()
+    var closed = false
+    turns = 0
+    while not closed and turns < 20 {
+        cnet.poll(50, mut events)
+        for e in events {
+            match e {
+                Event.Received(rc) => {
+                    if rc == c {
+                        _ = cnet.read(rc, mut buf)
+                    }
+                },
+                Event.Closed(rc) => {
+                    if rc == c {
+                        closed = true
+                    }
+                },
+                _ => {},
+            }
+        }
+        turns += 1
+    }
+    assert(closed, "management server kept an endless Hixie length header open")
+    cnet.free()
+    to.send(ToManagement.Stop)
+    waker.wake()
+    thread.join()
+}
+
 // CRLFs before a request are dropped as they come, so a client can't grow the management
 // server's buffer or rescan it on every read with them.
 fn leading_blank() {
@@ -1089,6 +1173,7 @@ pub fn main() {
     tls_end_to_end(P12_CHAIN_B64, "chainpass", 2)
     tls_end_to_end(P12_RSA2048_B64, "testpass", 1)
     stop_closes_clients()
+    hixie_endless_length()
     leading_blank()
     head_limit()
     fragmented_text()
