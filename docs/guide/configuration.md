@@ -159,6 +159,8 @@ For development, add only IDs whose source you trust to `trusted-source-plugins`
 
 Neither `--dev` nor `compile-source-plugins` grants trust. Calcite checks trust for folders, bundled source and cached builds, and verifies cached libraries against the build record. Keep `plugins/` and `cache/plugins/` under server control. A plugin that crashes the server stays quarantined until `quarantine release <id>`.
 
+[Cameras and borders](../plugins/virtual-objects.md#camera-and-border) are per player. [Sounds and particles](../plugins/worlds-and-blocks.md) can target one player or nearby players.
+
 ### Plugin resource packs
 
 Set both `plugin-resource-pack-bind` (for example, `127.0.0.1:8660`) and `plugin-resource-pack-url` (for example, `https://packs.example.org/`) in `calcite.properties` to serve plugin assets. Both are empty by default. The bind address is local to the server; the URL must be reachable by players. If using a reverse proxy, forward the URL's path unchanged to the listener.

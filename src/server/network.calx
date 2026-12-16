@@ -71,6 +71,8 @@ import plugin.resource_assets.{Assets, Pack as PluginPackZip, merge as merge_plu
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
 import plugin.host.{NetCall, NetSubject, Post}
+import plugin.host.{PacketFx}
+import plugin.abi_v1.{Vec3 as AbiVec3}
 import plugin.host.{InventoryChange, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, player_slot_id}
 import plugin.host.{BlockWrite, EntityDraws, LentWorlds, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, mob_handle}
 import plugin.abi_v1.{BlockBox}
@@ -210,6 +212,7 @@ import storage.world_gen.{world_gen_id}
 import world.dragon.{BODY as DRAGON_BODY, HEAD as DRAGON_HEAD, HOLDING_PATTERN, part_size}
 import world.dragon_fight.{ARENA_REACH, BEAMS_Y, CRYSTAL_SCANS, DragonFight, GATEWAY_Y as FIGHT_GATEWAY_Y, HIGHEST, LOWEST, PILLAR_BLAST, PILLAR_CLEARED, PILLAR_TICKS, PLAYER_SCANS, DRAGON_TICKS, PREPARING_PILLARS, PREPARING_TICKS, RESPAWN_START, SUMMONING_DRAGON, SUMMONING_PILLARS, SUMMON_ROAR, UNSEEN_TICKS, saved_id as fight_id}
 import world.border.{Border, BorderSettings, max_size, saved_id as border_id}
+import protocol.play.{ClientboundInitializeBorder}
 import world.clocks.{saved_id as clocks_id}
 import world.chunk.{BlockStates, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WORLD_SURFACE}
 import world.brain.{MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER}
@@ -814,6 +817,8 @@ struct Connection {
     // The plugins' fake entities and holograms it's shown, empty where no plugin shows it one
     // (CAL-2075).
     fake_entities: FakeEntities = FakeEntities {}
+    virtual_camera: i32? = none
+    virtual_borders: SortedMap<u64, ClientboundInitializeBorder> = SortedMap<u64, ClientboundInitializeBorder>()
     virtual_hud: SortedMap<u64, HudView> = SortedMap<u64, HudView>()
 }
 
@@ -847,6 +852,7 @@ struct Prepare {
     // that block's missing, which the player's told, their spawn forgotten (D576).
     block: bool = false
     missing: bool = false
+    respawn_wait: (usize, List<ChunkPos>)? = none
     // Whether it's where an end portal takes the player out of the End, not a respawn, as
     // `getPortalDestination` asks `findRespawnPositionAndUseSpawnBlock`; whether the block their
     // spawn's set by is kept as it is, `consumeSpawnBlock` false, as it is for that and for the
@@ -5490,6 +5496,7 @@ pub struct Network {
     pregen_touched: bool = false
     // The caller's clock at the last tick.
     now: u64 = 0
+    unload_budget: (Instant, u64)? = none
     // The entity IDs and seeds a plugin's call drew for the entity it spawned, and for an ender
     // dragon's parts after it, last first, which the entities made take in turn as that call's
     // spawn is added (CAL-1592).
@@ -11930,7 +11937,8 @@ impl Network {
     /// is `tick_children`'s, then the status is rebuilt if it's 5 seconds old, and the autosave
     /// counts down. Then the levels settle, as vanilla's do while it waits for the next tick
     /// (D446). A stop that came in the tick stops the server once it's done (D432).
-    pub fn tick(mut self, now: u64) {
+    pub fn tick(mut self, now: u64, budget: (Instant, u64)? = none) {
+        self.unload_budget = if self.link.recording() or self.link.replaying() or self.world.settings.rig_gate { none } else { budget }
         self.plugin_between = self.plugins_pending()
         if let d = mut self.driver.value {
             d.host.tick_time(now)
@@ -14056,7 +14064,7 @@ impl Network {
         self.levels[d].tick_pois()
         let p_unld_0 = self.profiler.clock_ns()
         self.profiler.add_chunk_sub(d, CHUNK_SUB_POIS, p_unld_0 - p_poi_0)
-        self.levels[d].tick_unload()
+        self.levels[d].tick_unload(self.unload_budget)
         let p_esave_0 = self.profiler.clock_ns()
         self.profiler.add_chunk_sub(d, CHUNK_SUB_UNLOAD, p_esave_0 - p_unld_0)
         // The chunks changed in play saved soon after, as `processUnloads` ends with
@@ -25725,6 +25733,7 @@ impl Network {
                 let slot = self.plugin_slot(raw) else return
                 _ = self.transfer_player(slot, host.copy(), port)
             },
+            PlayerChange.Fx(target, world, at, effect) => self.plugin_fx(target, world, at, effect),
             PlayerChange.Level(raw, level) => {
                 let slot = self.plugin_slot(raw) else return
                 var c = self.connections[slot].take() else return
@@ -25740,6 +25749,42 @@ impl Network {
                 self.connections[slot] = some(c)
                 if changed { self.permissions_changed(id) }
             },
+        }
+    }
+
+    fn plugin_fx(mut self, target: u64?, world: u64, at: AbiVec3, effect: PacketFx) {
+        let dim = usize((AbiHandle { raw: world }).index())
+        if dim >= self.levels.len() { return }
+        let slot = if let raw = target {
+            let i = self.plugin_slot(raw) else return
+            if not self.playing(i) or self.connections[i]!.player.dim != dim { return }
+            some(i)
+        } else { none }
+        let (packet, range, centered) = match effect {
+            PacketFx.Sound(name, volume, pitch) => {
+                let id = self.sound_id(name)
+                if id < 0 { return }
+                var random = self.levels[dim].lend_level_random()
+                let seed = random.next_long()
+                self.levels[dim].give_back_level_random(random)
+                let p = ClientboundSound { sound: SoundHolder { id: id + 1 }, source: 0, x: i32.saturate(at.x * 8.0), y: i32.saturate(at.y * 8.0), z: i32.saturate(at.z * 8.0), volume: volume, pitch: pitch, seed: seed }
+                (encode_play(p), 16.0 * f64(volume.max(1.0f32)), false)
+            },
+            PacketFx.Particles(name, spread, count, speed) => {
+                let id = self.particle_id(name)
+                if id < 0 { return }
+                let p = ClientboundLevelParticles { particle: Particle { id: id, option: [] }, override_limiter: false, always_show: false, x: at.x, y: at.y, z: at.z, x_dist: f32.nearest(spread.x), y_dist: f32.nearest(spread.y), z_dist: f32.nearest(spread.z), x_speed: speed, y_speed: speed, z_speed: speed, count: count, randomization: 0 }
+                (encode_play(p), 32.0, true)
+            },
+        }
+        if let i = slot {
+            var c = self.connections[i].take() else return
+            self.send_bytes(mut c, packet)
+            self.connections[i] = some(c)
+        } else {
+            for i in 0..self.connections.len() {
+                if self.playing(i) { self.hear_slot(i, dim, packet, at.x, at.y, at.z, range, -1, centered) }
+            }
         }
     }
 
@@ -27176,8 +27221,8 @@ impl Network {
     // `updateJoiningPlayer` sends it.
     fn level_info(mut self, con: mut Connection) {
         let d = con.player.dim
-        let border = self.world.dims[d].border.packet()
-        self.send(mut con, border, State.Play)
+        let border = visible_border(con.virtual_borders) ?? self.world.dims[d].border.packet()
+        self.send(mut con, border, State.Play, virtual_view: true)
         let time = ClientboundSetTime { game_time: self.world.game_time, clocks: self.world.clocks.updates(self.world.advance_time) }
         self.send(mut con, time, State.Play)
         // The spawn moved inside the border, `getRespawnData` (CAL-705).
@@ -127640,8 +127685,23 @@ impl Network {
         }
         let opened = self.pass_open(none, false) else return
         var p = opened
+        let prioritize = self.chunk_priority_allowed()
+        var waiting: (usize, List<ChunkPos>)? = none
         loop {
             let done = not con.player.respawning
+            if prioritize and not done and not con.closing {
+                let next = self.respawn_wait(con)
+                if next != waiting {
+                    if let (d, light, generation) = p.chunk_wait.take() {
+                        _ = self.levels[d].prioritize_chunk_wait(light, generation)
+                    }
+                    if let (d, chunks) = next {
+                        let (light, generation) = self.levels[d].prioritize_chunk_wait(chunk_wait_keys(chunks, 1), chunk_wait_keys(chunks, 2))
+                        p.chunk_wait = some((d, light, generation))
+                    }
+                    waiting = next
+                }
+            }
             if not self.pass_more(mut p, done) {
                 break
             }
@@ -127651,6 +127711,17 @@ impl Network {
             self.pass_suspend(p)
         }
         self.pass_close(p)
+    }
+
+    fn respawn_wait(self, con: Connection) -> (usize, List<ChunkPos>)? {
+        if con.prepare.block {
+            return con.prepare.respawn_wait.copy()
+        }
+        let candidate = con.prepare.candidate else return none
+        let d = con.prepare.dim
+        let pos = ChunkPos { x: candidate.x >> 4, z: candidate.z >> 4 }
+        if self.levels[d].full(pos) { return none }
+        return some((d, [pos]))
     }
 
     // A step of a respawn's search for where it goes (D428): where it waits on the chunks of the
@@ -127713,13 +127784,13 @@ impl Network {
     // has it (D576).
     fn respawn_by(mut self, con: mut Connection, config: RespawnConfig, d: usize, f: Facts) {
         let (x, y, z) = (config.spawn.pos.x, config.spawn.pos.y, config.spawn.pos.z)
-        if not self.chunks_full(d, x, z, 0) {
+        if not self.chunks_full(mut con, d, x, z, 0) {
             return
         }
         let state = self.block_at(d, f, x, y, z) ?? f.ids.air_state
         let anchor = f.is_a(f.block(state), "RespawnAnchorBlock")
         let bed = f.is_a(f.block(state), "AbstractBedBlock")
-        if (anchor or bed) and not self.chunks_full(d, x, z, 3) {
+        if (anchor or bed) and not self.chunks_full(mut con, d, x, z, 3) {
             return
         }
         con.prepare.block = false
@@ -127776,28 +127847,35 @@ impl Network {
 
     // Whether the chunks of the blocks within `r` across of x, z in the level `d` are full, each
     // that isn't loaded as reading a block there on the server's thread would load it (D576).
-    fn chunks_full(mut self, d: usize, x: i32, z: i32, r: i32) -> bool {
-        return self.area_full(d, x - r, z - r, x + r, z + r)
+    fn chunks_full(mut self, con: mut Connection, d: usize, x: i32, z: i32, r: i32) -> bool {
+        let waiting = self.load_area(d, x - r, z - r, x + r, z + r)
+        let full = waiting.is_empty()
+        con.prepare.respawn_wait = if full { none } else { some((d, waiting)) }
+        return full
     }
 
     // Whether the chunks of the blocks from x0, z0 to x1, z1 in the level `d` are full, as
     // `chunks_full` (D577).
     fn area_full(mut self, d: usize, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
-        var all = true
+        return self.load_area(d, x0, z0, x1, z1).is_empty()
+    }
+
+    fn load_area(mut self, d: usize, x0: i32, z0: i32, x1: i32, z1: i32) -> List<ChunkPos> {
+        var waiting = List<ChunkPos>()
         for cx in (x0 >> 4)..((x1 >> 4) + 1) {
             for cz in (z0 >> 4)..((z1 >> 4) + 1) {
                 let c = ChunkPos { x: cx, z: cz }
                 if not self.levels[d].full(c) {
                     self.levels[d].load_now(c)
-                    all = false
+                    waiting.push(c)
                 }
             }
         }
-        if not all {
+        if not waiting.is_empty() {
             self.level_lines()
             self.levels[d].dispatch()
         }
-        return all
+        return waiting
     }
 
     // The chunks of the dragon fight's arena in the level `d` read on the server's thread as its
@@ -129784,14 +129862,14 @@ impl Network {
         }
     }
 
-    fn send<T: Wire + Packet>(mut self, con: mut Connection, p: T, state: State, hud: bool = false) {
+    fn send<T: Wire + Packet>(mut self, con: mut Connection, p: T, state: State, hud: bool = false, virtual_view: bool = false) {
         var w = packet_writer(self.world.registries)
         write_packet(p, state, mut w)
         if let problem = w.problem() {
             self.unwritten(mut con, state, T.id(state), problem)
             return
         }
-        self.send_bytes_as(mut con, w.into_bytes(), false, hud)
+        self.send_bytes_as(mut con, w.into_bytes(), false, hud, virtual_view)
     }
 
     // A packet of the ID `id` in `state` that couldn't be written, `problem`, sent the player
@@ -129822,7 +129900,7 @@ impl Network {
     }
 
     // `send_bytes`, of a packet that already has the client's IDs where `translated`.
-    fn send_bytes_as(mut self, con: mut Connection, packet: own List<u8>, translated: bool, hud: bool = false) {
+    fn send_bytes_as(mut self, con: mut Connection, packet: own List<u8>, translated: bool, hud: bool = false, virtual_view: bool = false) {
         // A packet a plugin built, which no interception sees, is this one alone (CAL-2072).
         let plugins_own = self.plugin_bytes
         self.plugin_bytes = false
@@ -129845,6 +129923,10 @@ impl Network {
         }
         if con.outbound == State.Play {
             let pid = leading_varint(packet)
+            if not virtual_view {
+                if not con.virtual_borders.is_empty() and border_update(pid) { return }
+                if con.virtual_camera != none and pid == ClientboundSetCamera.id(State.Play) { return }
+            }
             if not hud and not con.virtual_hud.is_empty() {
                 if pid == ClientboundSetDisplayObjective.id(State.Play) and hud_sidebar(con.virtual_hud) != none {
                     if second_varint(packet) != 0 and second_varint(packet) != 2 { return }
@@ -129880,6 +129962,7 @@ impl Network {
                     if con.fake_entities.spawned_as(wire) {
                         self.send(mut con, ClientboundRemoveEntities { entity_ids: [wire] }, State.Play)
                         _ = con.fake_entities.move_off(wire, con.player.entity_id)
+                        if con.virtual_camera == some(wire) { self.refresh_virtual_camera(mut con) }
                     }
                     con.fake_entities.take(wire)
                 }
@@ -129888,6 +129971,7 @@ impl Network {
                     if con.fake_entities.any_taken() { con.fake_entities.removed(removed_entity_ids(packet)) }
                 } else if pid == ClientboundRespawn.id(State.Play) or pid == ClientboundStartConfiguration.id(State.Play) {
                     con.fake_entities.forget_all()
+                    if con.virtual_camera != none { self.refresh_virtual_camera(mut con) }
                 }
             }
         }
@@ -130052,6 +130136,8 @@ impl Network {
                 VirtualOp.Show(id, who, spec) => {
                     if let h = spec.hud {
                         self.set_hud(id, some([who]), some(h.display.copy()), false)
+                    } else if let border = spec.border {
+                        self.change_virtual_border(id, some([who]), some(border), false)
                     } else if spec.entity == none {
                         self.show_fakes(id, [who], spec, false)
                     } else {
@@ -130059,6 +130145,7 @@ impl Network {
                     }
                 },
                 VirtualOp.Hide(id, who) => {
+                    self.change_virtual_border(id, some([who]), none, true)
                     self.set_hud(id, some([who]), none, true)
                     self.hide_fakes(id, some([who]))
                     self.hide_fake_entity(id, some([who]))
@@ -130069,6 +130156,8 @@ impl Network {
                 VirtualOp.Change(id, spec, viewers) => {
                     if let h = spec.hud {
                         self.set_hud(id, some(viewers.copy()), some(h.display.copy()), true)
+                    } else if let border = spec.border {
+                        self.change_virtual_border(id, some(viewers.copy()), some(border), true)
                     } else if spec.entity == none {
                         self.show_fakes(id, viewers, spec, true)
                     } else {
@@ -130076,6 +130165,7 @@ impl Network {
                     }
                 },
                 VirtualOp.Gone(id, _) => {
+                    self.change_virtual_border(id, none, none, true)
                     self.set_hud(id, none, none, true)
                     self.hide_fakes(id, none)
                     self.hide_fake_entity(id, none)
@@ -130093,6 +130183,41 @@ impl Network {
             self.connections[slot] = some(con)
         }
         self.fake_entities_shown = any
+    }
+
+    fn change_virtual_border(mut self, id: u64, viewers: List<Uuid>?, border: ClientboundInitializeBorder?, shown_only: bool) {
+        for slot in 0..self.connections.len() {
+            let sees = if let c = self.connections[slot] {
+                (not shown_only or c.virtual_borders.contains(id)) and (if let v = viewers { viewer_of(c, v) } else { true })
+            } else { false }
+            if not sees { continue }
+            var con = self.connections[slot].take() else continue
+            let was = visible_border(con.virtual_borders)
+            if let b = border {
+                con.virtual_borders.insert(id, b)
+            } else {
+                _ = con.virtual_borders.remove(id)
+            }
+            let next = visible_border(con.virtual_borders)
+            if was != next and con.outbound == State.Play {
+                let shown = next ?? self.world.dims[con.player.dim].border.packet()
+                self.send(mut con, shown, State.Play, virtual_view: true)
+            }
+            self.connections[slot] = some(con)
+        }
+    }
+
+    fn refresh_virtual_camera(mut self, con: mut Connection) {
+        var next: i32? = none
+        for id in con.fake_entities.ids() {
+            if let e = con.fake_entities.get(id) {
+                if e.camera and e.spawned { next = some(e.wire) }
+            }
+        }
+        if con.virtual_camera == next { return }
+        con.virtual_camera = next
+        let camera = next ?? camera_id(con)
+        self.send(mut con, ClientboundSetCamera { camera_id: camera }, State.Play, virtual_view: true)
     }
 
     fn set_hud(mut self, id: u64, viewers: List<Uuid>?, view: HudView?, shown_only: bool) {
@@ -130238,7 +130363,6 @@ impl Network {
             if let h = spec.hud { self.change_hud(mut con, id, some(h.display.copy())) }
         }
     }
-
     // What `con`, a player a hot restart carried, was shown of the plugins' fake blocks as the old
     // process let go: each object still kept laid over what it's sent from now, which its client
     // shows already; and, where `resend`, as its client keeps its chunks, the blocks of objects
@@ -130252,6 +130376,8 @@ impl Network {
         for (id, spec) in kept {
             if spec.hud != none {
                 continue
+            } else if let b = spec.border {
+                con.virtual_borders.insert(id, b)
             } else if spec.entity != none {
                 let shown = self.fake_entity_shown(spec) else continue
                 con.fake_entities.put(id, shown)
@@ -130261,6 +130387,20 @@ impl Network {
             }
         }
         if not resend { return }
+        var restore_border = not con.virtual_borders.is_empty()
+        for (_, spec) in stale {
+            if spec.border != none { restore_border = true }
+            if let e = spec.entity {
+                if e.camera {
+                    let camera = camera_id(con)
+                    self.send(mut con, ClientboundSetCamera { camera_id: camera }, State.Play, virtual_view: true)
+                }
+            }
+        }
+        if restore_border {
+            let border = visible_border(con.virtual_borders) ?? self.world.dims[con.player.dim].border.packet()
+            self.send(mut con, border, State.Play, virtual_view: true)
+        }
         var touched = List<FakeSpot>()
         for (_, spec) in stale {
             let d = self.world_index(spec.world) else continue
@@ -130323,7 +130463,7 @@ impl Network {
         p.data.set_flag(SHARED_FLAGS, INVISIBLE_FLAG, e.invisible)
         p.data.set(POSE_ID, Value.Number(e.pose))
         p.data.clear_dirty()
-        return some(ShownEntity { dim: self.world_index(spec.world), x: e.x, y: e.y, z: e.z, yaw: e.yaw, pitch: e.pitch, type_id: e.type_id, spawn_data: e.data, range: e.range, eid: e.eid, wire: e.eid, data: p.data.copy(), display: p.display() })
+        return some(ShownEntity { dim: self.world_index(spec.world), x: e.x, y: e.y, z: e.z, yaw: e.yaw, pitch: e.pitch, type_id: e.type_id, spawn_data: e.data, range: e.range, eid: e.eid, wire: e.eid, data: p.data.copy(), display: p.display(), camera: e.camera })
     }
 
     // Shows object `id`'s fake entity, `spec`'s, to `viewers`, or, where `shown_only`, what it
@@ -130382,6 +130522,7 @@ impl Network {
             if not sees { continue }
             var con = self.connections[slot].take() else continue
             if let wire = con.fake_entities.remove(id) {
+                if con.virtual_camera == some(wire) { self.refresh_virtual_camera(mut con) }
                 self.send(mut con, ClientboundRemoveEntities { entity_ids: [wire] }, State.Play)
             }
             self.connections[slot] = some(con)
@@ -130431,6 +130572,7 @@ impl Network {
                 con.fake_entities.set_spawned(id, false)
             }
         }
+        self.refresh_virtual_camera(mut con)
         if not removed.is_empty() {
             self.send(mut con, ClientboundRemoveEntities { entity_ids: removed }, State.Play)
         }
@@ -138095,11 +138237,26 @@ fn faked_packet(con: Connection, pid: i32, fake_add: bool) -> bool {
     if con.outbound != State.Play { return false }
     if fake_add { return true }
     if not con.fakes.is_empty() and overlaid(pid) { return true }
+    if not con.virtual_borders.is_empty() and border_update(pid) { return true }
+    if con.virtual_camera != none and pid == ClientboundSetCamera.id(State.Play) { return true }
     if not con.virtual_hud.is_empty() and (pid == ClientboundSetDisplayObjective.id(State.Play) or pid == ClientboundSetPlayerTeam.id(State.Play)) { return true }
     // What `send_bytes` checks against the plugins' fake entities (CAL-2075).
     let play = State.Play
     let shows = not con.fake_entities.is_empty() or con.fake_entities.any_taken()
     return shows and (pid == ClientboundAddEntity.id(play) or pid == ClientboundRemoveEntities.id(play) or pid == ClientboundRespawn.id(play) or pid == ClientboundStartConfiguration.id(play))
+}
+
+fn visible_border(borders: SortedMap<u64, ClientboundInitializeBorder>) -> ClientboundInitializeBorder? {
+    var last: ClientboundInitializeBorder? = none
+    for (_, border) in borders { last = some(border) }
+    return last
+}
+
+fn border_update(pid: i32) -> bool {
+    let play = State.Play
+    return pid == ClientboundInitializeBorder.id(play) or pid == ClientboundSetBorderCenter.id(play) or
+        pid == ClientboundSetBorderSize.id(play) or pid == ClientboundSetBorderLerpSize.id(play) or
+        pid == ClientboundSetBorderWarningDelay.id(play) or pid == ClientboundSetBorderWarningDistance.id(play)
 }
 
 // Whether a play packet of ID `pid` spawns an entity with one of the plugins' fake entities'

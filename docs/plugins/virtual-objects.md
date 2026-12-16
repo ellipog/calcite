@@ -7,7 +7,7 @@ description: Objects that exist only in packets, such as holograms, boss bars an
 
 A virtual object exists only in the packets some players are sent: blocks shown in place of the real ones, entities, floating text, boss bars and so on. The server keeps no block or entity for it, and only the players it's shown to see it.
 
-Fake blocks, fake entities, holograms, boss bars, sidebars, teams and tab entries work. The other kinds aren't built yet, and `virtual_create` returns `unsupported` for them. The [kinds](#kinds) table says which is which. Check `has_feature(FEATURE_VIRTUAL)` before relying on any of it.
+Fake blocks, fake entities, holograms, boss bars, sidebars, teams, tab entries, cameras and per-player borders work. The other kinds aren't built yet, and `virtual_create` returns `unsupported` for them. The [kinds](#kinds) table says which is which. Check `has_feature(FEATURE_VIRTUAL)` before relying on any of it.
 
 ## Calls
 
@@ -42,8 +42,12 @@ A call's changes take effect when it returns, and the players are sent them at t
 | `VIRTUAL_KIND_SCOREBOARD` | A sidebar or team. | Yes |
 | `VIRTUAL_KIND_TAB_LIST` | One tab list entry. | Yes |
 | `VIRTUAL_KIND_DIALOG` | A dialog screen. | No |
-| `VIRTUAL_KIND_CAMERA` | A camera position the player sees from. | No |
-| `VIRTUAL_KIND_WORLD_BORDER` | A world border only that player sees. | No |
+| `VIRTUAL_KIND_CAMERA` | A camera position the player sees from. | Yes |
+| `VIRTUAL_KIND_WORLD_BORDER` | A world border only that player sees. | Yes |
+
+## Camera and border {#camera-and-border}
+
+The camera takes `world`, `pos` (three doubles) and optional `rotation` (yaw and pitch, two floats). It works in the viewer's world, in range and in a chunk already sent to the viewer. The border takes optional `center` (two doubles), `size` (double), `warning_blocks` and `warning_time` (nonnegative integers, time in seconds). Omitted fields use vanilla defaults. The highest handle wins; hiding it restores the next view or the game's own. The real border does not change.
 
 ## Virtual HUD
 

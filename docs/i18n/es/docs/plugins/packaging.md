@@ -40,6 +40,8 @@ issues = "https://example.org/homes/issues"
 license = "MIT"
 notes = "Homes can have names."
 description_file = "assets/description.md"
+commands = ["/home set <name>", "/home <name>"]
+trailer = "https://example.org/homes/trailer"
 
 [[directory.compatibility]]
 mc_version = "26.4"
@@ -55,6 +57,8 @@ players = "no_client_install"
 - `license`: la licencia de la versión, como expresión de licencia SPDX de 256 bytes como máximo, por ejemplo `MIT` o `Apache-2.0 OR MIT`. La licencia original de un port sigue en `license_or_permission`.
 - `notes`: qué cambió en esta versión, 2000 caracteres como máximo. Puede ocupar varias líneas.
 - `description_file`: un archivo Markdown en la carpeta `assets/` del archivo `.calcite`, como `assets/description.md`, que describe el plugin en su página del directorio. Es UTF-8, tiene 20000 caracteres como máximo y sigue las mismas reglas de caracteres que el resto del texto, salvo por los tabuladores y los saltos de línea. El directorio lo comprueba al subirlo y lo muestra junto a la entrada, pero no forma parte de la entrada firmada.
+- `commands`: cómo se usan los comandos del plugin, para su página del directorio: 16 como máximo, sin repetir, cada uno de 128 caracteres como máximo y empezando por `/` y el nombre del comando, como `/home set <name>`.
+- `trailer`: un enlace `https://` a una página con un vídeo del plugin, con ruta, con las mismas reglas que `homepage`. La página del directorio enlaza a él y no lo reproduce. Como la descripción, `commands` y `trailer` no forman parte de la entrada firmada.
 - `[[directory.compatibility]]` (al menos una fila): una versión de Minecraft y un protocolo que admite la versión, y la versión de Calcite en la que funciona. Si `plugin.toml` fija `mc_version` o `protocol`, todas las filas deben coincidir. `players` es `no_client_install` o una tabla `[directory.compatibility.players]` que nombra el mod que instalan los jugadores: `mod`, `mod_version`, `loader`, `loader_version` y una tabla `dependencies` opcional con nombres de mods y versiones. La entrada da a cada fila las dependencias obligatorias de `[dependencies]`.
 
 Un port de un mod añade una tabla `[directory.port]` con `upstream`, `project_page` (una página `https://` con ruta, no una descarga `.jar` o `.zip`), `authors`, `maintainers` y `license_or_permission`, y cada fila de un port indica `players`.
