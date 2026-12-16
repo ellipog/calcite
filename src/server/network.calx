@@ -5669,6 +5669,7 @@ pub struct Network {
     journal_in: i32 = 0
     journal_batches: u64 = 0
     journal_server_tick: u64 = 0
+    read_owners_revision: u64? = none
     rig_trace: List<String>? = none
     journal_opened_tick: u64 = 0
     journal_progress_slot: u64 = 0
@@ -10921,7 +10922,7 @@ impl Network {
             }
             let id = self.world.dims[d].id.copy()
             let slug = "{id.namespace}_{id.path}".replace("/", "_").replace("-", "_")
-            out.push((d, JournalSetup { folder: setup.folder.copy(), level: setup.level.copy(), max_bytes: setup.max_bytes, id: setup.id.copy(), started_ms: setup.started_ms, prefix: "entities-{slug}" }))
+            out.push((d, JournalSetup { folder: setup.folder.copy(), level: setup.level.copy(), max_bytes: setup.max_bytes, id: setup.id.copy(), started_ms: setup.started_ms, prefix: "entities-{slug}", locale: setup.locale }))
         }
         return out
     }
@@ -12690,11 +12691,32 @@ impl Network {
         actors.reconcile(self.regions.layout)
         self.live_actors = some(actors)
         self.reconcile_tick_owners()
+        self.reconcile_read_owners()
     }
 
     fn reconcile_tick_owners(mut self) {
         for d in 0..self.levels.len() {
             self.levels[d].reconcile_tick_owners(d, self.regions.entity_owners)
+        }
+    }
+
+    fn reconcile_read_owners(mut self) {
+        let revision = self.regions.entity_owners_revision()
+        if self.read_owners_revision == some(revision) {
+            return
+        }
+        self.read_owners_revision = some(revision)
+        var owners: Shared<Owners>? = none
+        for d in 0..self.levels.len() {
+            let ids = self.regions.entity_owners.regions_in(d)
+            if ids.len() <= 1 {
+                self.levels[d].use_whole_reads()
+                continue
+            }
+            if owners == none {
+                owners = some(Shared(self.regions.entity_owners.copy()))
+            }
+            self.levels[d].reconcile_read_owners(d, owners!.copy(), ids)
         }
     }
 
@@ -21897,6 +21919,11 @@ impl Network {
         return some(regions.value.ids[k])
     }
 
+    /// How many sources have a pregen choice, for tests.
+    pub fn pregen_choices_len(self) -> usize {
+        return self.choices.len()
+    }
+
     /// The level `d`'s `mined_answers`, for tests (CAL-1685).
     pub fn mined_answers(self, d: usize) -> usize {
         return self.levels[d].mined_answers()
@@ -22325,6 +22352,7 @@ impl Network {
         }
         if self.live_actors != none {
             self.reconcile_tick_owners()
+            self.reconcile_read_owners()
         }
         if let prior = self.lockstep_topology {
             let (logical, actors) = self.lockstep_region_counts()
@@ -38205,7 +38233,7 @@ impl Network {
                 _ = stand.living.body.random.next_float()
                 es.list.give_back_stand(stand)
             }
-            let by = StandHurter { mob_without_griefing: not source.stand_cause and not self.world.mob_griefing }
+            let by = stand_hurter_of(source, self.world.mob_griefing)
             let (back, _) = self.shoot_stand(es, d, id, source, by, false, false)
             self.put_entities(d, back)
         } else if self.entities[d]!.list.is_crystal(id) or self.entities[d]!.list.is_boat(id) or self.entities[d]!.list.is_cart(id) {
@@ -57575,7 +57603,7 @@ impl Network {
             return if gone { self.gone_now(all, d, id) } else { all }
         }
         if kind == 4 {
-            let stander = StandHurter { mob_without_griefing: source.mob_cause() and not self.world.mob_griefing, player_without_building: false }
+            let stander = stand_hurter_of(source, self.world.mob_griefing)
             let (back, _) = self.shoot_stand(all, d, id, source, stander, false, false)
             return back
         }
@@ -81081,7 +81109,7 @@ impl Network {
             let ((low, high), _) = self.test_boxes(b, (x, y, z))
             for cz in (low.2 >> 4)..(high.2 >> 4) + 1 {
                 for cx in (low.0 >> 4)..(high.0 >> 4) + 1 {
-                    if not self.levels[d].entities_ticking_status(ChunkPos { x: cx, z: cz }) {
+                    if not self.levels[d].chunk_loaded(ChunkPos { x: cx, z: cz }) {
                         return
                     }
                 }
@@ -86423,9 +86451,7 @@ impl Network {
                 }
                 let dropping = self.drop_tables(d, adjusted, x, y, z)
                 self.lend_breaking_player(con, d, dropping)
-                // Where its roll may be refused, the world's maps are lent for it too, as they were
-                // where it was rolled ahead of the break (CAL-1685); elsewhere as before.
-                let lent_drops = self.cancellable_loot() and self.maps_acquire(d)
+                let lent_drops = self.maps_acquire(d)
                 self.levels[d].refusing_drops = refusing
                 self.levels[d].drop_resources(f, adjusted, x, y, z, drop_be, some(con.player.entity_id), held.copy())
                 self.levels[d].refusing_drops = false
@@ -99974,7 +100000,7 @@ impl Network {
                 self.plugins_at_profile_start()
                 self.profile_source = some((source, self.source_owner(source)))
                 self.perf_profile_owned = false
-                let note = cmd_profile_started(loc, opts.limit_ns / 1000000000, opts.local_only, opts.share)
+                let note = cmd_profile_started(loc, opts.limit_ns / 1000000000, self.profile_will_upload(opts.local_only), opts.share)
                 self.success(source, Component.literal(note).colored(String("green")), false)
                 return 1
             },
@@ -100064,6 +100090,10 @@ impl Network {
         }
     }
 
+    fn profile_will_upload(self, local_only: bool) -> bool {
+        return self.profiler.upload_enabled and not local_only and not self.link.replaying()
+    }
+
     fn finish_user_profile(mut self, source: Source, override_share: bool?, override_local: bool?) {
         let loc = self.source_locale(source)
         self.profile_source = none
@@ -100074,7 +100104,7 @@ impl Network {
         if let p = saved.copy() {
             self.profiler.last_path = some(p)
         }
-        let will_upload = self.profiler.upload_enabled and not res.local_only and not self.link.replaying()
+        let will_upload = self.profile_will_upload(res.local_only)
         for msg in format_profile_summary_in(res.copy(), saved.copy(), will_upload, res.share, self.profiler.upload_url.copy(), loc) {
             self.success(source, msg.copy(), false)
         }
@@ -108389,6 +108419,9 @@ impl Network {
         }
         // A quit handler changes the save, not the live entity or anyone's tab list.
         if departing { return true }
+        if was_spectator != (mode == GameType.Spectator) {
+            self.clear_waypoint_defaults()
+        }
         let abilities = con.player.abilities
         self.send(mut con, ClientboundPlayerAbilities { abilities: abilities }, State.Play)
         var who: Uuid? = none
@@ -131667,6 +131700,7 @@ impl Network {
             profile = some(p.copy())
         }
         let p = profile else return fresh
+        _ = self.choices.remove(p.id.to_string())
         let d = con.player.dim
         // The status rebuilt at the tick's end, `invalidateStatus` (CAL-506).
         self.status_due = 0
@@ -140533,6 +140567,32 @@ fn connected_server(net: Net) -> (Network, Conn, Conn) {
 }
 
 @test
+fn profile_command_reports_uploads_off() {
+    for replay in [false, true] {
+        let net = Net.new()!
+        let (network, _, _) = connected_server(net)
+        var server = network
+        let dir = temp_dir()!
+        var logs = List<Entry>()
+        server.set_access(Access.load(dir.copy(), false, mut logs))
+        server.profiler.upload_enabled = replay
+        if replay {
+            var recording = Link.record(net)
+            server.link = Link.replay(recording.take_log())!
+        }
+        let source = server.console_source()
+        _ = server.profile_command(source, ProfileAction.Start(String("--share")))!
+        let started = server.take_logs()
+        assert(started.any(|entry| entry.message.contains("[uploads off]")))
+        _ = server.profile_command(source, ProfileAction.Stop(String()))!
+        let stopped = server.take_logs()
+        remove_dir_all(dir)!
+        assert(stopped.any(|entry| entry.message.contains("Profile uploads are off")))
+        assert(server.profiler.last_path != none and server.profile_uploads.is_empty())
+    }
+}
+
+@test
 fn loopback_work_reports_dimensions_without_entity_stores() {
     let net = Net.new()!
     let (server, _, _) = connected_server(net)
@@ -140631,6 +140691,35 @@ fn ticking_server(net: Net) -> (Network, usize) {
     server.connections[conn.slot()] = some(con)
     server.set_entity_slot(2, conn.slot())
     return (server, conn.slot())
+}
+
+@test
+fn game_test_waits_for_chunk_entities() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    let pos = ChunkPos { x: 0, z: 0 }
+    _ = server.levels[0].set_forced(pos, true)
+    server.levels[0].pump()
+    assert(server.levels[0].peek_chunk(pos))
+    server.levels[0].put_block_entity_tag(4, 64, 4, parse_snbt(#"{id:"minecraft:test_instance_block",data:{size:[I;1,1,1]}}"#)!)
+    assert(server.test_block_at(0, 4, 64, 4) != none)
+    server.levels[0].entities_load = true
+    server.levels[0].entities_loaded(pos.pack(), false)
+    server.tests.runs.push(TestRun {
+        def: TestDef { id: "minecraft:always_pass", kind: "minecraft:function", function: "minecraft:always_pass" },
+        pos: some((4, 64, 4)),
+        placed: true,
+        tick: -2,
+    })
+
+    assert(server.levels[0].entities_ticking_status(pos) and not server.levels[0].chunk_loaded(pos))
+    server.tick_test_run(0)
+    assert(not server.tests.runs[0].chunks_loaded and server.tests.runs[0].tick == -2)
+
+    server.levels[0].entities_loaded(pos.pack(), true)
+    server.tick_test_run(0)
+    assert(server.tests.runs[0].chunks_loaded and server.tests.runs[0].tick == -1)
 }
 
 // A real entity's spawn with network ID `id`, as `send_bytes` and the paths around it read one.
@@ -141507,6 +141596,37 @@ fn plugin_entity_removed_before_respawn() {
 }
 
 @test
+fn plugin_spectator_change_clears_waypoint_cache() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    server.install_plugins(PluginHost.empty())
+    var mover = server.connections[slot].take()!
+    let (other, at) = ticking_server(net)
+    var second = other
+    var nearby = second.connections[at].take()!
+    nearby.player.entity_id = 3
+    nearby.profile = some(GameProfile.offline("Alex"))
+    nearby.carried.adopting = true
+    let raw = plugin_player(nearby)
+    while server.connections.len() <= at { server.connections.push(none) }
+    server.connections[at] = some(nearby)
+    server.set_entity_slot(3, at)
+    for mode in [GameType.Spectator, GameType.Survival] {
+        server.waypoint_defaults_valid = true
+        let (before, bounds) = server.waypoint_dim_state(0, mover)
+        assert(before == (mode == GameType.Spectator) and before == (bounds != none))
+        assert(server.waypoint_defaults_dim.len() == 1 and server.waypoint_bounds_dim.len() == 1)
+        if let d = mut server.driver.value { d.host.player_changes.push((0, PlayerChange.Mode(raw, mode))) }
+        server.finish_walk(mut mover)
+        assert(mover.player.mode == GameType.Survival and server.connections[at]!.player.mode == mode)
+        assert(not server.waypoint_defaults_valid and server.waypoint_defaults_dim.is_empty() and server.waypoint_bounds_dim.is_empty())
+        let (after, new_bounds) = server.waypoint_dim_state(0, mover)
+        assert(after != before and after == (new_bounds != none))
+    }
+}
+
+@test
 fn plugin_spectator_visibility() {
     for invisible in [false, true] {
         let net = Net.new()!
@@ -141901,6 +142021,23 @@ fn followers_across_player_turn() {
     assert(cached_after[0].vx == 0.25 and cached_after[0].vz == -0.5)
     assert(server.entities[0]!.list.players_now[0].vx == 0.25 and server.entities[0]!.list.players_now[0].vz == -0.5)
     server.end_items(0)
+}
+
+// Who's behind damage `source` against an armor stand, `StandHurter`: a mob, where
+// `mob_griefing` is off, which the armor stand ignores.
+fn stand_hurter_of(source: Damage, mob_griefing: bool) -> StandHurter {
+    return StandHurter { mob_without_griefing: source.mob_cause() and not mob_griefing }
+}
+
+@test
+fn stand_hurter_of_damage() {
+    let player = Damage { kind: 0, player: some((1i64, 2i64)) }
+    let mob = Damage { kind: 0, living_cause: true }
+    let stand = Damage { kind: 0, living_cause: true, stand_cause: true }
+    assert(not stand_hurter_of(player, false).mob_without_griefing)
+    assert(stand_hurter_of(mob, false).mob_without_griefing)
+    assert(not stand_hurter_of(mob, true).mob_without_griefing)
+    assert(not stand_hurter_of(stand, false).mob_without_griefing)
 }
 
 // The player's motion as the push `k` leaves it, `knock_motion`, or as `answer` has it where that's
