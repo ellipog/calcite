@@ -11,8 +11,10 @@ module test.plugin_vanilla_items
 import json.tree.{Json}
 import nbt.snbt.{parse}
 import nbt.tag.{Accounter, Tag}
-import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.bundle.{native_ext, target}
+import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
 import plugin.wasm.{WasmConfig}
+import protocol.common.{ClientboundResourcePackPop, ClientboundResourcePackPush}
 import protocol.ids.{packet_names}
 import protocol.play.{ServerboundAttack, ServerboundClientTickEnd}
 import protocol.state.{Bound, State}
@@ -23,14 +25,21 @@ import registry.registries.{Registries}
 import registry.streams.{Decoded, Streams, network_id}
 import server.log.{Entry}
 import server.configuration.{update_tags}
+import server.link.{Link}
+import server.plugin_resource_pack.{pack_id, settings as pack_settings}
+import std.bytes.{hex}
 import std.crypto.{RsaKey}
 import std.env.{variable}
-import std.fs.{copy_dir_all, remove_dir_all, temp_dir, write_text}
+import std.fs.{copy_dir_all, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.hash.{sha1}
+import std.http.{Header, fetch, request}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe}
+import std.time.{Instant}
+import std.zip.{Writer as ZipWriter, Zip}
 import test.cal_1580.{before_delivery, player_owner, tagged as tagged_entity}
-import test.support.hostile.{Rig, answer, load_vanilla_data, named, open_server, packet, stopped, use_item, with_registries}
+import test.support.hostile.{Rig, answer, load_vanilla_data, named, open_server, open_server_on, packet, stopped, use_item, with_registries}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 import world.advancements.{Advancement, Advancements, Progress, SentAdvancements}
 import world.states.{StateCodec}
@@ -836,9 +845,201 @@ fn build(dir: String, wasm: bool) {
     assert(build_plugin(dir, "gems", String(GEMS), "\"events\", \"world_write\", \"registries\"", wasm), "gems: building the fixture needs calx")
 }
 
+const ASSET_PLUGIN: str = #"
+import calcite.abi
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    return abi.log(token, 2, "pictures loaded")
+}
+
+@export_c("calcite_v1_on_call")
+fn call(_token: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
+    return 0
+}
+"#
+
+const ASSET: str = "assets/gems/items/ruby.json"
+
+fn pack_bundle(dir: String, runtime: String, asset: String, data: String, revision: i32) {
+    let folder = join(dir.copy(), "asset-plugins")
+    make_dir_all(folder.copy())!
+    let binary = if runtime == "wasm" { String("pictures.wasm") } else { "pictures.{native_ext()}" }
+    let entry = if runtime == "wasm" { String("plugin.wasm") } else { "native/{target()}.{native_ext()}" }
+    var zip = ZipWriter.new()
+    zip.add("plugin.toml", "id = \"pictures\"\nversion = \"1.0.{revision}\"\napi_version = \"1.0\"\n".to_bytes())
+    zip.add(entry, read(join(dir, "plugins/pack-fixture/plugins/{binary}"))!)
+    zip.add(String(ASSET), asset.to_bytes())
+    zip.add("data/gems/test.json", data.to_bytes())
+    write(join(folder, "pictures.calcite"), zip.finish())!
+}
+
+fn offers(rig: Rig, at: usize, from: usize) -> (List<ClientboundResourcePackPush>, List<ClientboundResourcePackPop>) {
+    var pushes = List<ClientboundResourcePackPush>()
+    var pops = List<ClientboundResourcePackPop>()
+    let packets = rig.clients[at].play_bytes.copy()!
+    for i in from..packets.len() {
+        let (pid, bytes) = packets[i].copy()
+        if pid == ClientboundResourcePackPush.id(State.Play) {
+            var reader = Reader.new(bytes)
+            pushes.push(ClientboundResourcePackPush.read(mut reader)!)
+        } else if pid == ClientboundResourcePackPop.id(State.Play) {
+            var reader = Reader.new(bytes)
+            pops.push(ClientboundResourcePackPop.read(mut reader)!)
+        }
+    }
+    return (pushes, pops)
+}
+
+fn downloads(push: ClientboundResourcePackPush, asset: str) {
+    assert(push.pack == pack_id() and not push.required and push.url.ends_with("/{push.hash}.zip"))
+    let response = fetch(push.url.copy(), timeout_ms: 5000)!
+    assert(response.status == 200 and hex(sha1(response.body)) == push.hash)
+    let archive = Zip.open(response.body)!
+    assert(archive.read_named(String(ASSET))! == asset.to_bytes())
+    assert(archive.find("pack.mcmeta") != none and archive.find("data/gems/test.json") == none)
+    let wrong = fetch("{push.url}?other", timeout_ms: 5000)!
+    assert(wrong.status == 404)
+    var post = request("POST", push.url.copy(), [], [], 5000, 4096)
+    assert(post.wait()!.status == 405)
+    var large = request("GET", push.url.copy(), [Header { name: "X-Test", value: "x".repeat(8192) }], [], 5000, 4096)
+    assert(large.wait()!.status == 431)
+}
+
+fn reload_pack(rig: mut Rig) -> List<Notice> {
+    if let d = mut rig.server.driver.value {
+        let ReloadAsked.Readying(_) = d.host.ask_reload(some(["pictures"]), false) else panic("not readying")
+    }
+    let began = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(began) < 60.0, "plugin reload timed out")
+        rig.tick()
+        rig.wait_step()
+    }
+    rig.tick()
+    rig.settle()
+    if let d = mut rig.server.driver.value { return d.host.take_notices() }
+    return []
+}
+
+fn reloaded(n: Notice) -> bool {
+    if let Notice.Reloaded(_, _, _, _, _) = n { return true }
+    return false
+}
+
+fn resource_pack_host(dir: String, runtime: String, registries: own Shared<Registries>) -> PluginHost {
+    let folder = join(dir.copy(), "asset-plugins")
+    var config = Settings { dir: folder, cache: join(dir.copy(), "asset-cache"), universe: dir.copy(), resource_assets: true }
+    config.budgets.tick_ms = 5000
+    if runtime == "wasm" { config.wasm = some(WasmConfig { allow_download: true }) }
+    else { config.trusted = ["pictures"] }
+    var host = PluginHost.boot(config, [], some(registries))
+    let startup = host.take_notices()
+    assert(host.load_order == [String("pictures")] and host.plugins[0].runtime == runtime, "{runtime}: {startup}")
+    return host
+}
+
+fn record_pack_bind_failure(dir: String, runtime: String) {
+    pack_bundle(dir.copy(), runtime.copy(), "first", "original", 0)
+    let vanilla = load_vanilla_data()
+    let net = Net.new()!
+    var server = open_server_on(vanilla, Link.record(net), join(dir.copy(), "asset-world"), true)
+    server.install_plugins(resource_pack_host(dir.copy(), runtime.copy(), vanilla.registries.copy()))
+    let port = server.listen("127.0.0.1", 0)!
+    let reserved = Net.new()!
+    let http = reserved.listen("127.0.0.1", 0)!
+    let settings = pack_settings("127.0.0.1:{http}", "http://127.0.0.1:{http}/packs/")!!
+    server.start_plugin_resource_pack(settings.copy())
+    let startup = server.take_logs()
+    assert(startup.any(|e| e.message.contains("127.0.0.1:{http}:")), "{startup}")
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let at = rig.configure(String("Steve"))
+    rig.clients[at].play_bytes = some([])
+    rig.finish_join(at)
+    assert(rig.server.players_online() == 1 and offers(rig, at, 0) == ([], []))
+    _ = rig.server.take_logs()
+    write(join(dir.copy(), "bind-failure.inputs"), rig.server.take_log())!
+    write_text(join(dir, "bind-failure.port"), "{http}")!
+    stopped(mut rig)
+    reserved.free()
+}
+
+fn replay_pack_bind_failure(dir: String, runtime: String) {
+    let vanilla = load_vanilla_data()
+    let log = read(join(dir.copy(), "bind-failure.inputs"))!
+    let http = read_text(join(dir.copy(), "bind-failure.port"))!!
+    var replay = open_server_on(vanilla, Link.replay(log)!, join(dir.copy(), "asset-replay"), true, false)
+    replay.install_plugins(resource_pack_host(dir, runtime.copy(), vanilla.registries.copy()))
+    replay.start_plugin_resource_pack(pack_settings("127.0.0.1:{http}", "http://127.0.0.1:{http}/packs/")!!)
+    _ = replay.take_logs()
+    let report = replay.replay_all()
+    assert(report.same() and replay.players_online() == 1, report.to_string())
+    println("{runtime} plugin resource pack bind failure replay: {report.to_string()}")
+}
+
+fn resource_pack_case(dir: String, runtime: String, again: bool) {
+    pack_bundle(dir.copy(), runtime.copy(), "first", "original", 0)
+    let vanilla = load_vanilla_data()
+    let host = resource_pack_host(dir.copy(), runtime.copy(), vanilla.registries.copy())
+    let net = Net.new()!
+    var server = open_server(vanilla, net, RsaKey.generate(1024), join(dir.copy(), "asset-world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    let reserved = Net.new()!
+    let http = reserved.listen("127.0.0.1", 0)!
+    reserved.free()
+    server.start_plugin_resource_pack(pack_settings("127.0.0.1:{http}", "http://127.0.0.1:{http}/packs/")!!.copy())
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let at = rig.configure(String("Steve"))
+    rig.clients[at].play_bytes = some([])
+    rig.finish_join(at)
+    let (joined, popped) = offers(rig, at, 0)
+    assert(joined.len() == 1 and popped.is_empty(), "{joined}, {popped}")
+    downloads(joined[0], "first")
+    let hash_file = join(dir.copy(), "pack.sha1")
+    if again {
+        assert(read_text(hash_file)!! == joined[0].hash, "pack hash changed after restarting")
+        var from = kept_count(rig, at)
+        pack_bundle(dir.copy(), runtime.copy(), "first", "original", 1)
+        let same = reload_pack(mut rig)
+        assert(same.any(reloaded), "{same}")
+        assert(offers(rig, at, from) == ([], []), "same assets resent the pack")
+        from = kept_count(rig, at)
+        pack_bundle(dir.copy(), runtime.copy(), "second", "original", 2)
+        let changed = reload_pack(mut rig)
+        assert(changed.any(reloaded), "{changed}")
+        let (new, removed) = offers(rig, at, from)
+        assert(new.len() == 1 and removed.len() == 1 and removed[0].pack == some(pack_id()) and new[0].hash != joined[0].hash)
+        downloads(new[0], "second")
+        let expired = fetch(joined[0].url.copy(), timeout_ms: 5000)!
+        assert(expired.status == 404)
+        from = kept_count(rig, at)
+        pack_bundle(dir.copy(), runtime.copy(), "third", "changed", 3)
+        let refused = reload_pack(mut rig)
+        assert(refused.any(|n| match n {
+            Notice.NotReloaded(_, _, Problem.ReloadPacks) => true,
+            _ => false,
+        }), "{refused}")
+        assert(offers(rig, at, from) == ([], []), "refused reload changed the offer")
+        downloads(new[0], "second")
+    } else {
+        write_text(hash_file, joined[0].hash.copy())!
+    }
+    rig.server.stop_plugin_resource_pack()
+    stopped(mut rig)
+    let checked = if again { "reload and restart" } else { "join" }
+    println("{runtime} plugin resource pack {checked} ok")
+}
+
 pub fn main() {
     if let dir = variable("CALCITE_VANILLA_ITEMS_DIR") {
-        exercise(dir, variable("CALCITE_VANILLA_ITEMS_RUNTIME") ?? String("native"))
+        let runtime = variable("CALCITE_VANILLA_ITEMS_RUNTIME") ?? String("native")
+        if let step = variable("CALCITE_VANILLA_ITEMS_PACK") {
+            if step == "bind-record" { record_pack_bind_failure(dir, runtime) }
+            else if step == "bind-replay" { replay_pack_bind_failure(dir, runtime) }
+            else { resource_pack_case(dir, runtime, step == "again") }
+        }
+        else { exercise(dir, runtime) }
         return
     }
     let prebuilt = variable("CALCITE_VANILLA_ITEMS_FIXTURES")
@@ -849,6 +1050,10 @@ pub fn main() {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
             build(dir.copy(), runtime == "wasm")
+            let fixture = temp_dir()!
+            assert(build_plugin(fixture.copy(), "pictures", String(ASSET_PLUGIN), "", runtime == "wasm"))
+            copy_dir_all(join(fixture.copy(), "plugins"), join(dir.copy(), "plugins/pack-fixture/plugins"))!
+            remove_dir_all(fixture)!
         }
         if let root = variable(publish) {
             copy_dir_all(join(dir.copy(), "plugins"), join(root, String(runtime)))!
@@ -859,6 +1064,11 @@ pub fn main() {
         // keeps their files.
         let child = Command.new(current_exe()).arg("plugin_vanilla_items").env("CALCITE_VANILLA_ITEMS_DIR", dir.copy()).env("CALCITE_VANILLA_ITEMS_RUNTIME", String(runtime)).output()!
         assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+        for step in ["first", "again", "bind-record", "bind-replay"] {
+            let pack = Command.new(current_exe()).arg("plugin_vanilla_items").env("CALCITE_VANILLA_ITEMS_DIR", dir.copy()).env("CALCITE_VANILLA_ITEMS_RUNTIME", String(runtime)).env("CALCITE_VANILLA_ITEMS_PACK", String(step)).output()!
+            assert(pack.status.success(), "{runtime} resource pack: {pack.text()}{pack.error_text()}")
+            print(pack.text())
+        }
         remove_dir_all(dir)!
         println("{runtime} ok")
     }
