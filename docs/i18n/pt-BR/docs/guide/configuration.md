@@ -105,7 +105,7 @@ A descoberta de releases lê `https://calcitemc.com/api/releases.json` para evit
 
 Plugins podem exibir elementos virtuais para jogadores selecionados sem alterar o placar do mundo.
 
-O padrão `plugin-reload-registry-policy=refuse` exige `/restart` quando recarregar um plugin alteraria registros sincronizados. A reconfiguração com jogadores conectados ainda não está disponível. Se você definir `reconfigure`, o servidor não inicia.
+O padrão `plugin-reload-registry-policy=refuse` exige `/restart` para alterar os registros sincronizados. Use `reconfigure` para acrescentar entradas sem desconectar os jogadores. Os IDs, os intervalos de estados de blocos e os identificadores de referência existentes não mudam. Remover ou substituir entradas ou alterar hooks de rede ainda exige `/restart`. O recarregamento não é permitido durante a gravação ou a reprodução.
 
 Ao [recarregar em execução](../plugins/reloading.md#services) um plugin que exporta serviços, o servidor também verifica se a nova versão pode manter os handles usados pelos plugins que o chamam.
 

@@ -62,7 +62,7 @@ El servidor se niega a recargar, y la versión antigua sigue funcionando, cuando
 - ya se está preparando otra recarga;
 - el plugin no está en marcha, su archivo ya no está, o dos archivos tienen su ID;
 - la nueva versión no pasa las comprobaciones de un arranque: su versión de API o de protocolo, su confianza o su compilación;
-- el plugin genera terreno, o la versión nueva añade, elimina o cambia entradas de registros personalizados o hooks de red que los clientes reciben al entrar;
+- el plugin genera terreno, cambia hooks de red, elimina o sustituye entradas de registros personalizados, o añade entradas con la política predeterminada;
 - a la nueva versión se le conceden otras capacidades o no tiene la misma confianza, o trae otros paquetes de datos o de recursos;
 - un plugin que depende de él necesita una versión que la nueva no es, y no se recarga después con una nueva versión que la acepte, o la nueva necesita un plugin que no está en marcha en la versión que pide;
 - la nueva versión rompe a un plugin que llama a uno de sus servicios, y ese plugin no se recarga después;
@@ -70,9 +70,9 @@ El servidor se niega a recargar, y la versión antigua sigue funcionando, cuando
 
 Cada negativa que necesita un reinicio dice que se use `/restart`, y cada una que `--cascade` dejaría pasar lo dice.
 
-La mayoría de las negativas llegan antes de tocar nada de la versión antigua. El servidor comprueba los registros y los servicios exportados por la versión nueva después de su `on_load`; para entonces ya se ejecutó el `on_unload` de la versión antigua. Si la nueva versión registra las mismas entradas personalizadas y los mismos hooks de red, el servidor conserva los registros, los ID y los handles existentes. Si difieren o la versión nueva rompe a un plugin que llama a uno de sus servicios, la versión antigua sigue funcionando con sus registros y servicios.
+La versión antigua ejecuta `on_unload` antes de que la nueva ejecute `on_load`. Si los registros o los servicios exportados no son compatibles, o los procesos de trabajo no pueden cambiar a los registros nuevos, la versión antigua reanuda su ejecución con sus registros y servicios.
 
-El valor predeterminado `plugin-reload-registry-policy=refuse` de `calcite.properties` exige `/restart` para aplicar cambios en los registros sincronizados. La reconfiguración en directo aún no está disponible. Si eliges `reconfigure`, el servidor no arranca.
+El valor predeterminado `plugin-reload-registry-policy=refuse` exige `/restart` para cambiar los registros sincronizados. Con `reconfigure` puedes añadir entradas sin desconectar a los jugadores. Los ID, los rangos de estados de bloques y los identificadores de referencia existentes no cambian. Las eliminaciones, las sustituciones y los cambios en los hooks de red siguen requiriendo `/restart`. No se permiten recargas durante la grabación ni la reproducción.
 
 ## Bibliotecas nativas
 

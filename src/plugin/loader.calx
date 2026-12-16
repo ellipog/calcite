@@ -63,7 +63,7 @@ import plugin.registries.{PluginRegistries, entry_handle}
 import plugin.reload.{MOST_NATIVE_RELOADS, copy_library, forget_copy, lock_run, prune_copies, run_name}
 import plugin.rpc_methods.{RpcMethod}
 import plugin.abi_v1.{FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
-import worldgen.generator.{TerrainHook, TerrainProvider, TerrainResult}
+import worldgen.generator.{TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
 import plugin.native_v1.{table as native_table}
 import plugin.manifest.{Manifest, Version, id_problem, reserved_namespace}
 import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
@@ -178,6 +178,24 @@ pub interface Runtime {
 
     /// Unloads the plugin at `handle`.
     fn unload(mut self, handle: u64)
+}
+
+pub interface ReloadRegistries {
+    fn allowed(self) -> bool
+    fn install(mut self, custom: Shared<PluginRegistries>, previous: PluginRegistries) -> (Shared<Registries>, Shared<ItemCodecs>) ! Problem
+}
+
+struct RefuseRegistryReload {}
+
+impl ReloadRegistries for RefuseRegistryReload {
+    fn allowed(self) -> bool { return false }
+
+    fn install(mut self, custom: Shared<PluginRegistries>, previous: PluginRegistries) -> (Shared<Registries>, Shared<ItemCodecs>) ! Problem {
+        _ = self
+        _ = custom
+        _ = previous
+        fail Problem.ReloadRegistries
+    }
 }
 
 /// Why a plugin didn't load.
@@ -500,6 +518,16 @@ impl TerrainProvider for TerrainChain {
     }
 
     fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> TerrainResult {
+        return self.run(x, z, states, mut chunk, none)
+    }
+
+    fn replace_with_registries(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, registries: TerrainRegistries) -> TerrainResult {
+        return self.run(x, z, states, mut chunk, some(registries.copy()))
+    }
+}
+
+impl TerrainChain {
+    fn run(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, registries: TerrainRegistries?) -> TerrainResult {
         for choice in self.choices {
             if choice.pool.account.disabled() { continue }
             var permits = choice.pool.permits.value.share()
@@ -513,7 +541,7 @@ impl TerrainProvider for TerrainChain {
             // permit before propagating one to the generator's normal retry.
             // Only a native stage took a scratch heap to give back.
             let native = choice.slot.value.native()
-            let result = match isolate(|| choice.slot.value.run_stage(self.scratch, x, z, states, chunk)) {
+            let result = match isolate(|| choice.slot.value.run_stage(self.scratch, x, z, states, chunk, registries)) {
                 ok(generated) => generated,
                 err(p) => {
                     if native { self.scratch.release() }
@@ -882,7 +910,7 @@ const STORE_UNAVAILABLE: i32 = i32.MIN
 impl TerrainSlot {
     pub fn start(own self) -> TerrainWorker? {
         let guard = Guard.new(self.id.copy(), self.budgets, self.limit, self.seconds, native: self.native()) else return none
-        var worker = self.worker(guard)
+        var worker = self.worker(guard, none)
         worker.owner = self.owner
         return some(worker)
     }
@@ -895,11 +923,11 @@ impl TerrainSlot {
         }
     }
 
-    fn run_stage(self, scratch: TerrainScratch, x: i32, z: i32, states: BlockStates, chunk: Chunk) -> (bool, Chunk)? {
+    fn run_stage(self, scratch: TerrainScratch, x: i32, z: i32, states: BlockStates, chunk: Chunk, registries: TerrainRegistries?) -> (bool, Chunk)? {
         // A WASM stage runs in its store's own memory, with no scratch heap.
         let acquired = if self.native() { scratch.acquire(self) } else { Guard.new(self.id.copy(), self.budgets, self.limit, self.seconds, native: false) }
         let guard = acquired else return none
-        var worker = self.worker(guard)
+        var worker = self.worker(guard, registries)
         worker.guard.stages = some(self.account.copy())
         if self.terrain_inputs { worker.guard.input_time(0) }
         var candidate = chunk.copy()
@@ -914,7 +942,7 @@ impl TerrainSlot {
         return some((out.fault == none and out.code() >= 0, candidate))
     }
 
-    fn worker(self, given: own Guard) -> TerrainWorker {
+    fn worker(self, given: own Guard, registries: TerrainRegistries?) -> TerrainWorker {
         var guard = given
         guard.reports = self.reports.copy()
         match self.runner {
@@ -926,10 +954,17 @@ impl TerrainSlot {
         // Only a native library calls the host through a table.
         let words = if self.native() { native_table(host.addr(), self.features) } else { List<u64>() }
         var bindings = Bindings.empty(none)
-        bindings.vanilla = self.vanilla.copy()
-        bindings.items = self.items.copy()
-        bindings.states = self.states.copy()
-        bindings.custom = self.custom.copy()
+        if let updated = registries {
+            bindings.vanilla = some(updated.vanilla.copy())
+            bindings.items = some(updated.items.copy())
+            bindings.states = some(updated.states.copy())
+            bindings.custom = updated.custom.copy()
+        } else {
+            bindings.vanilla = self.vanilla.copy()
+            bindings.items = self.items.copy()
+            bindings.states = self.states.copy()
+            bindings.custom = self.custom.copy()
+        }
         bindings.worlds = self.worlds.copy()
         bindings.plugin = self.plugin
         return TerrainWorker { account: self.account.copy(), claim: self.claim, info: self.info, seed: self.seed, bindings: bindings, runner: self.runner.copy(), guard: guard, host: host, table: words }
@@ -5426,12 +5461,17 @@ impl PluginHost {
     /// At the barrier: puts each new version made ready since in place, in the order asked.
     /// Whether any took over.
     pub fn finish_reloads(mut self) -> bool {
+        var registries = RefuseRegistryReload {}
+        return self.finish_reloads_with(mut registries)
+    }
+
+    pub fn finish_reloads_with<R: ReloadRegistries>(mut self, registries: mut R) -> bool {
         var queue = self.reloads.ready.take() else return false
         let readied = queue.next() else {
             self.reloads.ready = some(queue)
             return false
         }
-        return self.swap_all(readied)
+        return self.swap_all(readied, mut registries)
     }
 
     /// At a barrier while the server stops or restarts: tells of each new version made ready
@@ -5452,14 +5492,14 @@ impl PluginHost {
         }
     }
 
-    fn swap_all(mut self, versions: own List<Readied>) -> bool {
+    fn swap_all<R: ReloadRegistries>(mut self, versions: own List<Readied>, registries: mut R) -> bool {
         var readied = versions
         var swapped = false
         while not readied.is_empty() {
             var r = readied.remove(0)
             self.ask_version(mut r)
             let precompiled = r.precompiled.take()
-            if self.swap_in(r, precompiled, readied) {
+            if self.swap_in(r, precompiled, readied, mut registries) {
                 swapped = true
             }
         }
@@ -5526,7 +5566,7 @@ impl PluginHost {
     // touched until the new one is mapped and has a guard; from its `on_unload` on, what the host
     // keeps of it is set aside, and set back if the new version's `on_load` fails. `later` are
     // the new versions this reload puts in place after it.
-    fn swap_in(mut self, r: own Readied, precompiled: own WasmModule?, later: List<Readied>) -> bool {
+    fn swap_in<R: ReloadRegistries>(mut self, r: own Readied, precompiled: own WasmModule?, later: List<Readied>, registries: mut R) -> bool {
         let began = unsafe { Instant.now() }
         let id = r.id.copy()
         let at = self.find(id.copy())
@@ -5625,6 +5665,7 @@ impl PluginHost {
         let token = self.begin_service_call(id.copy(), SCOPE_GLOBAL, true, [])
         var checking = self.bindings.copy()
         checking.check_reload = true
+        checking.append_reload = registries.allowed()
         var out = invoke(mut self.plugins[i], mut self.runtimes, checking, String("on_load"), SLOT_LOAD, Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])
         self.end_service_call(token, mut out)
         var fresh = self.plugins.remove(i)
@@ -5646,7 +5687,7 @@ impl PluginHost {
                 if let name = s.value.changed_event(id.copy()) { problem = some(Problem.ReloadEventChanged(name)) }
             }
         }
-        let registration = out.effects.load.take()
+        var registration = out.effects.load.take()
         if problem == none {
             let owner = u32.wrap(i)
             if let reg = registration {
@@ -5666,6 +5707,24 @@ impl PluginHost {
                 for b in s.value.broken(id.copy()) {
                     if problem == none and self.swapped_later(later, b.caller.copy()) == none {
                         problem = some(Problem.ReloadBreaks(b.caller.copy(), b.service.copy()))
+                    }
+                }
+            }
+        }
+
+        if problem == none {
+            if let reg = mut registration {
+                if reg.custom.finish_reload() {
+                    let custom = Shared(reg.custom.copy())
+                    match registries.install(custom, self.bindings.custom.value) {
+                        ok((vanilla, items)) => {
+                            self.bindings.custom = custom
+                            self.bindings.vanilla = some(vanilla)
+                            self.bindings.items = some(items)
+                            self.bindings.prepare_text()
+                            self.bindings.prepare_states()
+                        },
+                        err(why) => problem = some(why),
                     }
                 }
             }
