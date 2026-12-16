@@ -204,3 +204,22 @@ int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t 
 | `ops` | `u32` | The ops it covers, `1 << op` for each. Zero, or a bit for an op the provider doesn't have, returns `bad_argument`. |
 
 Returns 0 on success.
+
+## storage_claim
+
+Offers negotiated storage for a named target. The host refuses an empty target and the reserved targets `anvil` and `memory`. A legacy `chunk_storage` claim cannot open a pinned world.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 168 | 1.0 | global, load phase only | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_storage_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t format, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `target` | `str` | The name a world may explicitly select. |
+| `format` | `u32` | The nonzero storage format version used for the pin. |
+
+Result: [`handle:provider`](README.md#handles). The claim used when opening a storage instance.

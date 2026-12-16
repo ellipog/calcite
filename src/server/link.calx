@@ -31,6 +31,7 @@ import std.net.{Address, Conn, Event, Ip, Net, NetError, Waker}
 import std.time.{Timestamp}
 import storage.region.{External, ReadError, Stored}
 import storage.regions.{ChunkRead, StartsScan}
+import storage.store.{WorldId}
 import world.pos.{BlockPos, ChunkPos}
 
 /// Whether a link asks the system, and whether it writes the answers in a log or takes them
@@ -42,6 +43,17 @@ pub enum Mode {
     Recording
     /// It takes each answer from a log, in the order the log has them.
     Replaying
+}
+
+pub struct WorldOpen {
+    pub request: u64
+    pub tick: u64
+    pub outcome: WorldOpenOutcome
+}
+
+pub enum WorldOpenOutcome {
+    Ready(WorldId)
+    Failed(String)
 }
 
 /// What a replay hands the server next, as the server's loop handed it over as it ran: an event
@@ -315,6 +327,7 @@ const PLUGIN_CLOCKS: u8 = 60
 // the log would be other blocks; a log without one was recorded with no provider live, and its
 // replay runs none either (CAL-1696). 61 is held for a recorded reload.
 const BLOCK_NUMBERING: u8 = 62
+const WORLD_OPEN: u8 = 64
 
 const PACK_LISTENER_THREAD: str = "Plugin resource pack"
 
@@ -441,6 +454,7 @@ fn kind_name(tag: u8) -> String {
         ROUTES => String("settled what the clock decided of service calls"),
         PLUGIN_CLOCKS => String("settled what the clock decided of plugin calls"),
         BLOCK_NUMBERING => String("numbered plugins' block states"),
+        WORLD_OPEN => String("settled a provider-backed world open"),
         _ => "did something this build doesn't know ({tag})",
     }
 }
@@ -1719,6 +1733,44 @@ impl Link {
         return self.replaying() and self.numbering != none
     }
 
+    /// Records an off-tick provider open at the barrier that publishes its outcome.
+    pub fn world_open(mut self, result: WorldOpen) {
+        if not self.recording() { return }
+        var w = Writer.new()
+        w.varlong(i64.wrap(result.request))
+        w.varlong(i64.wrap(result.tick))
+        match result.outcome {
+            WorldOpenOutcome.Ready(world) => {
+                w.u8(0)
+                w.byte_array(world.to_string().to_bytes())
+            },
+            WorldOpenOutcome.Failed(why) => {
+                w.u8(1)
+                w.byte_array(why.to_bytes())
+            },
+        }
+        self.put(WORLD_OPEN, w)
+    }
+
+    /// At the same barrier on replay, takes the next provider outcome, if there was one.
+    pub fn next_world_open(mut self, tick: u64) -> WorldOpen? {
+        if not self.replaying() or self.stopped != none or self.inputs.is_empty() or self.inputs[0].tag != WORLD_OPEN {
+            return none
+        }
+        var r = self.answer(WORLD_OPEN) else return none
+        match read_world_open(mut r) {
+            ok(result) => {
+                if result.tick != tick {
+                    self.stop("the provider world open settled at tick {result.tick}, not {tick}")
+                    return none
+                }
+                return some(result)
+            },
+            err(e) => self.damaged(e),
+        }
+        return none
+    }
+
     /// How plugins' custom block states are numbered, `live`, as the plugin host's
     /// `block_numbering` digests it, once the world opens with terrain providers live.
     /// Recording, it's kept. Replaying, a numbering other than the recording's stops the replay,
@@ -2113,6 +2165,26 @@ impl Link {
             self.differ("the recording {check_text(record)}, which the replay didn't")
         }
     }
+}
+
+fn read_world_open(r: mut Reader) -> WorldOpen ! DecodeError {
+    let request = u64.wrap(try r.varlong())
+    let tick = u64.wrap(try r.varlong())
+    let kind = try r.u8()
+    let outcome = match kind {
+        0 => {
+            let id = String.from_utf8(try r.byte_array(32)) ?? String()
+            let world = WorldId.parse(id) else fail DecodeError { message: String("invalid pinned world ID") }
+            WorldOpenOutcome.Ready(world)
+        },
+        1 => {
+            let why = String.from_utf8(try r.byte_array_in_left()) else fail DecodeError { message: String("the world-open failure isn't UTF-8") }
+            WorldOpenOutcome.Failed(why)
+        },
+        _ => fail DecodeError { message: "unknown world-open outcome {kind}" },
+    }
+    if r.left() != 0 { fail DecodeError { message: String("trailing world-open bytes") } }
+    return WorldOpen { request: request, tick: tick, outcome: outcome }
 }
 
 // An input record's body, as what the server's loop hands it: `none` if it's something the
