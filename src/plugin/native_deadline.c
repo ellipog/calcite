@@ -47,6 +47,7 @@ struct Watch {
     pthread_mutex_t lock;
 #endif
     Deadline *head;
+    uint32_t traced;
 };
 
 static _Thread_local Deadline *active;
@@ -328,8 +329,16 @@ int calcite_deadline_watch_wait(uint64_t watch) {
 #endif
 }
 
-void calcite_deadline_watch_poll(uint64_t watch) {
+uint64_t calcite_deadline_watch_due(uint64_t watch, uint64_t interval) {
     Watch *w = (Watch *)(uintptr_t)watch;
+    return __atomic_load_n(&w->traced, __ATOMIC_RELAXED) ? cx_clock_ns() + interval : 0;
+}
+
+void calcite_deadline_watch_poll(uint64_t watch, uint64_t due) {
+    Watch *w = (Watch *)(uintptr_t)watch;
+    uint64_t woke = due ? cx_clock_ns() : 0;
+    // Zero marks a wait that started before tracing was enabled.
+    uint64_t wake_late = due ? 1 + (woke > due ? woke - due : 0) : 0;
     lock(w);
     if (w->head) {
         uint64_t wall = cx_clock_ns();
@@ -340,6 +349,7 @@ void calcite_deadline_watch_poll(uint64_t watch) {
                 d->last_poll = wall;
                 if (!d->timing[2]) {
                     if (gap > d->timing[5]) d->timing[5] = gap;
+                    if (wake_late > d->timing[7]) d->timing[7] = wake_late;
                     if (why) {
                         d->timing[2] = wall - d->began_wall;
                         d->timing[3] = gap;
@@ -347,6 +357,7 @@ void calcite_deadline_watch_poll(uint64_t watch) {
                         d->timing[4] = w->high_res_wait;
 #endif
                         d->timing[6] = why;
+                        d->timing[7] = wake_late;
                     }
                 }
             }
@@ -395,6 +406,7 @@ uint64_t calcite_deadline_arm(uint64_t watch, uint64_t began, uint64_t limit,
         d->last_poll = cx_clock_ns();
         timing[0] = limit;
         timing[1] = backstop - began;
+        __atomic_add_fetch(&w->traced, 1, __ATOMIC_RELAXED);
     }
     d->next = w->head;
     w->head = d;
@@ -421,6 +433,10 @@ void calcite_deadline_disarm(uint64_t watch, uint64_t deadline) {
     Deadline **at = &w->head;
     while (*at != d) at = &(*at)->next;
     *at = d->next;
+    if (d->timing) {
+        if (!d->timing[2]) d->timing[8] = cx_clock_ns() - d->last_poll;
+        __atomic_sub_fetch(&w->traced, 1, __ATOMIC_RELAXED);
+    }
     unlock(w);
 #if defined(_WIN32)
     if (d->thread) CloseHandle(d->thread);

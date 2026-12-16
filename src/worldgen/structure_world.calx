@@ -3,6 +3,7 @@
 /// biomes' temperatures.
 module worldgen.structure_world
 
+import json.tree.{Json}
 import pack.data.{Data}
 import server.log.{Entry}
 import world.chunk.{AIR_STATE, WORLD_SURFACE_WG}
@@ -11,13 +12,15 @@ import worldgen.density.{Functions}
 import worldgen.facts.{Facts}
 import worldgen.interval.{Thrown}
 import worldgen.providers.{GenContext}
+import worldgen.sampler.{Context, sample}
 import worldgen.temperature.{Temperatures}
 import worldgen.template.{Templates}
-import worldgen.terrain.{Column, Shape, base_column, base_height}
+import worldgen.terrain.{Column, Shape, base_column_program, base_height}
 
 /// A world's generator, as structures see it.
 pub struct StructureWorld {
-    pub functions: Functions
+    pub functions: Shared<Functions>
+    extra_functions: Functions? = none
     pub shape: Shape
     pub facts: Facts
     pub biomes: SourceBiomes
@@ -58,7 +61,7 @@ pub const DEBUG_GEN_SEA_LEVEL: i32 = 63
 
 impl StructureWorld {
     /// `getBaseColumn`.
-    pub fn column(mut self, x: i32, z: i32) -> Column? ! Thrown {
+    pub fn column(self, x: i32, z: i32) -> Column? ! Thrown {
         if self.debug {
             return some(Column { min_y: 0, states: List<u32>() })
         }
@@ -73,11 +76,85 @@ impl StructureWorld {
             }
             return some(Column { min_y: self.level_min, states: states })
         }
-        return try base_column(mut self.functions, self.shape, x, z, self.level_min, self.level_height)
+        return try base_column_program(self.functions.value.program, self.shape, x, z, self.level_min, self.level_height)
+    }
+
+    /// Evaluates a jigsaw corner-constraint density predicate across `corners` in order with
+    /// exact short-circuiting, borrowing the shared compiled program directly when `id` is already
+    /// compiled and lazily cloning into `extra_functions` only for uncompiled references.
+    pub fn check_corner_constraint(mut self, zip: Data, id: own String, corners: List<(i32, i32, i32)>, min_density: f64, max_density: f64, min_corners: i32, max_corners: i32) -> bool ! Thrown {
+        let total = i32.wrap(corners.len())
+        var checked = 0
+        var accepted = 0
+        var ctx = Context.new(false)
+        if let s = self.functions.value.compiled_ref(id.copy()) {
+            for (cx, cy, cz) in corners {
+                let density = f64(try sample(self.functions.value.program, mut ctx, s, cx, cy, cz))
+                checked += 1
+                if density >= min_density and density <= max_density {
+                    accepted += 1
+                    if accepted > max_corners {
+                        return false
+                    }
+                }
+                if accepted + (total - checked) < min_corners {
+                    return false
+                }
+            }
+            return true
+        }
+        var f = match self.extra_functions.take() {
+            some(existing) => existing,
+            none => self.functions.value.copy(),
+        }
+        let df = match f.read(zip, Json.Str(id)) {
+            ok(i) => i,
+            err(e) => {
+                self.extra_functions = some(f)
+                fail Thrown { exception: "IllegalStateException", message: e }
+            },
+        }
+        var sampler: usize = 0
+        var thrown: Thrown? = none
+        var passed = true
+        match f.sampler(df) {
+            ok(s) => sampler = s,
+            err(e) => thrown = some(e),
+        }
+        if thrown == none {
+            for (cx, cy, cz) in corners {
+                match sample(f.program, mut ctx, sampler, cx, cy, cz) {
+                    ok(v) => {
+                        let density = f64(v)
+                        checked += 1
+                        if density >= min_density and density <= max_density {
+                            accepted += 1
+                            if accepted > max_corners {
+                                passed = false
+                                break
+                            }
+                        }
+                        if accepted + (total - checked) < min_corners {
+                            passed = false
+                            break
+                        }
+                    },
+                    err(e) => {
+                        thrown = some(e)
+                        break
+                    },
+                }
+            }
+        }
+        self.extra_functions = some(f)
+        if let e = thrown {
+            fail e
+        }
+        return passed
     }
 
     /// `getBaseHeight` for heightmap `kind`.
-    pub fn base_height(mut self, x: i32, z: i32, kind: i32) -> i32 ! Thrown {
+    pub fn base_height(self, x: i32, z: i32, kind: i32) -> i32 ! Thrown {
         if self.debug {
             return 0
         }
@@ -97,7 +174,7 @@ impl StructureWorld {
     }
 
     /// `getFirstOccupiedHeight`: one below the base height.
-    pub fn first_occupied(mut self, x: i32, z: i32, kind: i32) -> i32 ! Thrown {
+    pub fn first_occupied(self, x: i32, z: i32, kind: i32) -> i32 ! Thrown {
         return try self.base_height(x, z, kind) - 1
     }
 
@@ -136,7 +213,7 @@ impl StructureWorld {
 
     /// The biome source's biome at a quart.
     pub fn noise_biome(mut self, qx: i32, qy: i32, qz: i32) -> i32 ! Thrown {
-        return try self.biomes.at(self.functions.program, qx, qy, qz)
+        return try self.biomes.at(self.functions.value.program, qx, qy, qz)
     }
 
     /// `GenerationContext.isValidBiome` of a start at the block.
@@ -198,7 +275,7 @@ impl StructureWorld {
     }
 
     // `Structure.getCornerHeights`, its arguments in vanilla's order.
-    fn corner_heights(mut self, min_x: i32, size_x: i32, min_z: i32, size_z: i32) -> (i32, i32, i32, i32) ! Thrown {
+    fn corner_heights(self, min_x: i32, size_x: i32, min_z: i32, size_z: i32) -> (i32, i32, i32, i32) ! Thrown {
         let a = try self.first_occupied(min_x, min_z, WORLD_SURFACE_WG)
         let b = try self.first_occupied(min_x, min_z + size_z, WORLD_SURFACE_WG)
         let c = try self.first_occupied(min_x + size_x, min_z, WORLD_SURFACE_WG)
@@ -207,13 +284,13 @@ impl StructureWorld {
     }
 
     /// `Structure.getMeanFirstOccupiedHeight`.
-    pub fn mean_height(mut self, min_x: i32, size_x: i32, min_z: i32, size_z: i32) -> i32 ! Thrown {
+    pub fn mean_height(self, min_x: i32, size_x: i32, min_z: i32, size_z: i32) -> i32 ! Thrown {
         let (a, b, c, d) = try self.corner_heights(min_x, size_x, min_z, size_z)
         return (a + b + c + d) / 4
     }
 
     /// `Structure.getLowestY(context, minX, minZ, sizeX, sizeZ)`.
-    pub fn lowest_y(mut self, min_x: i32, min_z: i32, size_x: i32, size_z: i32) -> i32 ! Thrown {
+    pub fn lowest_y(self, min_x: i32, min_z: i32, size_x: i32, size_z: i32) -> i32 ! Thrown {
         let (a, b, c, d) = try self.corner_heights(min_x, size_x, min_z, size_z)
         return a.min(b).min(c.min(d))
     }
