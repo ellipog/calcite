@@ -359,6 +359,8 @@ export const STORE_ES: StoreDict = {
 		createDraft: 'Crear borrador',
 		saveDraft: 'Guardar borrador',
 		draftSaved: 'Borrador guardado',
+		releaseNotes: 'Notas de la versión',
+		gitTag: 'Etiqueta de Git',
 		unsaved: 'Cambios sin guardar',
 		undo: 'Deshacer',
 		revert: 'Revertir',

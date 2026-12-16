@@ -354,6 +354,8 @@ export const STORE_JA: StoreDict = {
 		createDraft: '下書きを作成',
 		saveDraft: '下書きを保存',
 		draftSaved: '下書きを保存しました',
+		releaseNotes: 'リリースノート',
+		gitTag: 'Git タグ',
 		unsaved: '未保存の変更',
 		undo: '元に戻す',
 		revert: '保存済みに戻す',

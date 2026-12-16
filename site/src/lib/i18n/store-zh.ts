@@ -354,6 +354,8 @@ export const STORE_ZH: StoreDict = {
 		createDraft: '创建草稿',
 		saveDraft: '保存草稿',
 		draftSaved: '草稿已保存',
+		releaseNotes: '发布说明',
+		gitTag: 'Git 标签',
 		unsaved: '有未保存的更改',
 		undo: '撤销',
 		revert: '还原',

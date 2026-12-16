@@ -55,6 +55,9 @@ export interface ReleaseDetails {
 	published_at: number | null;
 	/** When it was withdrawn, by a revoke or a takedown, by whom, and why. */
 	revoked_at: number | null;
+	/** The release notes and Git tag its publisher sent with it, or null. */
+	release_notes: string | null;
+	tag: string | null;
 	revoked_by: Named | null;
 	revoked_reason: string | null;
 	/** Whether it was taken down, which also deleted its bundle. */

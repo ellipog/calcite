@@ -146,6 +146,8 @@ test('publisher and server text in a release renders as text, never as HTML', ()
 		official: false,
 		published_at: null,
 		revoked_at: null,
+		release_notes: null,
+		tag: null,
 		revoked_by: null,
 		revoked_reason: null,
 		taken_down: false,
@@ -184,6 +186,8 @@ test('a withdrawn release shows how, when, by whom and why, as text', () => {
 		revoked_by: { provider: 'github', account_id: '3', login: 'mod-ann' },
 		revoked_reason: '<b>Malware</b>',
 		taken_down: true,
+		release_notes: null,
+		tag: null,
 	};
 	const admin = { token: 'tok', version: 0, pending: [], reloadPending: async () => {}, run: async () => true, fail: () => {}, busy: false };
 	const render = (over: Partial<ReleaseDetails>) =>

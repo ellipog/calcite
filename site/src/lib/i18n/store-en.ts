@@ -272,6 +272,8 @@ export interface StudioDict {
 	createDraft: string;
 	saveDraft: string;
 	draftSaved: string;
+	releaseNotes: string;
+	gitTag: string;
 	unsaved: string;
 	undo: string;
 	revert: string;
@@ -675,6 +677,8 @@ export const STORE_EN: StoreDict = {
 		createDraft: 'Create draft',
 		saveDraft: 'Save draft',
 		draftSaved: 'Draft saved',
+		releaseNotes: 'Release notes',
+		gitTag: 'Git tag',
 		unsaved: 'Unsaved changes',
 		undo: 'Undo',
 		revert: 'Revert',
