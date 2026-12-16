@@ -667,6 +667,32 @@ pub fn rescue_folder(universe: String, level: String) -> String {
     return join(join(universe, String("rescue")), level)
 }
 
+fn legacy_rescue_folder(universe: String, level: String) -> String {
+    var names = List<String>()
+    var start: usize = 0
+    for i in 0..level.len() + 1 {
+        if i < level.len() and level.byte_at(i) != 47 and level.byte_at(i) != 92 {
+            continue
+        }
+        let name = level[start..i]
+        start = i + 1
+        if name.is_empty() or name == "." or name == ".." {
+            continue
+        }
+        var kept = String()
+        for c in name.runes() {
+            if u32(c) < 32 or c == '<' or c == '>' or c == ':' or c == '"' or c == '|' or c == '?' or c == '*' {
+                kept.push('_')
+            } else {
+                kept.push(c)
+            }
+        }
+        names.push(kept)
+    }
+    let inside = if names.is_empty() { String("world") } else { names.join("/") }
+    return join(join(universe, String("rescue")), inside)
+}
+
 /// A record: its kind, the tick it's of, its key and its payload.
 pub struct Record {
     pub kind: u8
@@ -1976,6 +2002,87 @@ pub fn recover(rescue: String, world: String, level: String, stamp: String, afte
 pub fn recover_in(rescue: String, world: String, level: String, stamp: String, after_crash: String?, loc: Locale, lines: mut List<Entry>) -> Recovery {
     var anvil = AnvilRecovery {}
     return recover_with(rescue, world, level, level.copy(), stamp, after_crash, loc, mut anvil, mut lines, false)
+}
+
+/// Recover at startup, with the world locked. Path-named levels first move their unfinished
+/// legacy journals, not the shared directory or another level's files.
+pub fn recover_level(universe: String, world: String, level: String, stamp: String, after_crash: String?, loc: Locale, lines: mut List<Entry>) -> Recovery {
+    let rescue = rescue_folder(universe.copy(), level.copy())
+    let legacy = legacy_rescue_folder(universe.copy(), level.copy())
+    if rescue != legacy {
+        if let err(why) = migrate_rescue(universe, legacy, rescue.copy(), level.copy()) {
+            return unfinished(rescue, why, loc, mut lines)
+        }
+    }
+    return recover_in(rescue, world, level, stamp, after_crash, loc, mut lines)
+}
+
+fn migration_read(file: String) -> List<u8> ! String {
+    return match read(file.copy()) {
+        ok(bytes) => bytes,
+        err(e) => fail "{file} can't be read: {e}",
+    }
+}
+
+fn migration_kind(file: String) -> Kind? ! String {
+    return match file_kind(file.copy()) {
+        ok(k) => k,
+        err(e) => fail "{file} can't be read: {e}",
+    }
+}
+
+fn migrate_rescue(universe: String, legacy: String, rescue: String, level: String) ! String {
+    let names = try listed(legacy.copy())
+    var journals = List<String>()
+    var state: String? = none
+    for name in names {
+        let from = join(legacy.copy(), name.copy())
+        if let (prefix, _) = journal_name(name.copy()) {
+            if try migration_kind(from.copy()) != some(Kind.File) { continue }
+            let bytes = try migration_read(from)
+            let journal = read_journal_format(bytes, if prefix.starts_with(POI_PREFIX) { POI_FORMAT } else { FORMAT })
+            if let header = journal.header {
+                if header.level == level { journals.push(name.copy()) }
+            }
+        } else if name == RETIRING {
+            if try migration_kind(from.copy()) != some(Kind.File) { fail "{from} isn't a retirement record" }
+            let r = parse_retiring(try migration_read(from.copy())) else fail "{from} has no readable retirement record"
+            if r.level == level {
+                if state != none { fail "{legacy} holds more than one unfinished recovery for {level}" }
+                state = some(name.copy())
+            }
+        } else if attempt_named(name.copy()) and not name.ends_with(PART) {
+            if try migration_kind(from.copy()) != some(Kind.Dir) { continue }
+            let marker = join(from.copy(), String(ATTEMPT))
+            if try migration_kind(marker.copy()) != some(Kind.File) { continue }
+            let a = parse_attempt(try migration_read(marker.copy())) else fail "{marker} has no readable recovery marker"
+            if a.level != level or a.folder() != name { continue }
+            if state != none { fail "{legacy} holds more than one unfinished recovery for {level}" }
+            for item in try listed(from.copy()) {
+                if item == ATTEMPT or item == CHANGING or item == "replaced" or item == "{ATTEMPT}{PART}" or item == "{CHANGING}{PART}" or item == "replaced{PART}" { continue }
+                var named = false
+                for (journal, _, _) in a.journals {
+                    if journal == item { named = true }
+                }
+                if not named {
+                    fail "{from} contains {item}, which isn't part of the recovery for {level}"
+                }
+            }
+            state = some(name.copy())
+        }
+    }
+    // Keep the marker in the old location until its root journals have moved. If interrupted,
+    // the next start finds the marker there and finishes moving the set before recovering.
+    if let name = state { journals.push(name) }
+    if journals.is_empty() { return }
+    let leaf = path.file_name(rescue.copy())!
+    if let why = make_dirs_synced(universe, "rescue-paths/{leaf}", PART) { fail why }
+    for name in journals {
+        let from = join(legacy.copy(), name.copy())
+        let to = join(rescue.copy(), name.copy())
+        if try migration_kind(to.copy()) != none { fail "{from} can't be moved: {to} already exists" }
+        if let err(e) = rename_synced(from.copy(), to.copy()) { fail "{from} can't be moved to {to}: {e}" }
+    }
 }
 
 /// Like `recover_in`, with each region folder's records in the store `stores` gives for it, as

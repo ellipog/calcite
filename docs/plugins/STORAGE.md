@@ -38,8 +38,8 @@ The 1.0 ops cannot tell two worlds with the same coordinates apart, carry no ent
 Plain level names keep their journal and recovery files in `rescue/<level>`.
 For a level named by a path, the directory is `rescue-paths/<sha256>`, keyed by the exact
 UTF-8 level name. This keeps that world's journals out of another world's recovery and archive
-folders. If upgrading with an unfinished recovery for a path-named level, finish it on the
-previous version first. The new server does not move recovery files from the old nested layout.
+folders. On upgrade, startup moves the level's unfinished journals from the old location
+before recovery and leaves other levels' journals and completed archives in place.
 
 **Storage context.** The host and provider negotiate a dedicated off-tick storage context, separate from the `worldgen` scope. A storage instance lives from open to close: open, then load, save, delete, presence, scan and flush, then drain and close. Calls never run on the tick, and results enter the tick as recorded inputs at the same cut a finished Anvil load would (D21), so `--replay` never calls the provider. Each world and dimension has its own store, written by one instance at a time (Lifecycle below).
 
