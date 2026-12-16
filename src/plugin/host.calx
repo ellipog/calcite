@@ -21,6 +21,8 @@ import plugin.abi_v1.{FN_WORLD_CREATE, FN_WORLD_UNLOAD, LOG_LEVEL_WARN}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, GOAL_SELECTOR_GOALS, GOAL_SELECTOR_TARGETS, HANDLE_ENTITY, PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_MOB_AI, Vec3}
 import plugin.block_rules.{RULE_NAMED, vanilla_rule_answer}
+import plugin.fluid_rules.{FLUID_OP_MASK, fluid_answer_valid, vanilla_fluid_answer}
+import plugin.abi_v1.{PROVIDER_FLUID_RULES}
 import plugin.combat.{COMBAT_NAMED, answer_in_range, vanilla_answer}
 import world.goal_names.{known_goal_name}
 import plugin.abi_v1.{BlockPos, HEIGHTMAP_OCEAN_FLOOR_WG, HEIGHTMAP_WORLD_SURFACE_WG, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_TERRAIN}
@@ -208,6 +210,7 @@ pub struct Registration {
     /// Its `block_rules` claims, by block ID, vanilla or custom, resolved once every plugin's
     /// registries are in (CAL-2203).
     pub block_rules: Map<String, Claim> = Map<String, Claim>()
+    pub fluid_rules: Map<String, Claim> = Map<String, Claim>()
     /// The goal edits of every plugin enabled before it, then its own, in the order they were
     /// made (CAL-1853).
     pub goals: List<GoalEditReg> = List<GoalEditReg>()
@@ -234,6 +237,7 @@ impl Registration {
     fn limit_claim(mut self, kind: u32, handle: AbiHandle, ops: u32) -> bool {
         if kind == PROVIDER_COMBAT { return limit_in(mut self.combat, handle, ops) }
         if kind == PROVIDER_BLOCK_RULES { return limit_in(mut self.block_rules, handle, ops) }
+        if kind == PROVIDER_FLUID_RULES { return limit_in(mut self.fluid_rules, handle, ops) }
         return false
     }
 }
@@ -1588,6 +1592,7 @@ fn claim_kind(provider: AbiHandle) -> u32? {
     if mob_claim(provider) { return some(PROVIDER_MOB_AI) }
     if combat_claim(provider) { return some(PROVIDER_COMBAT) }
     if rule_claim(provider) { return some(PROVIDER_BLOCK_RULES) }
+    if fluid_claim(provider) { return some(PROVIDER_FLUID_RULES) }
     return none
 }
 
@@ -1595,7 +1600,7 @@ fn claim_kind(provider: AbiHandle) -> u32? {
 /// claims to: one row a kind (CAL-2186). The call is `unsupported` for a claim of a kind without
 /// a row, and a kind given one also needs its claims in `Registration.limit_claim` and its chains
 /// built op by op, as `Selection.op_chain` builds them.
-pub const CLAIM_OPS: [(u32, u32); 2] = [(PROVIDER_COMBAT, COMBAT_NAMED), (PROVIDER_BLOCK_RULES, RULE_NAMED)]
+pub const CLAIM_OPS: [(u32, u32); 3] = [(PROVIDER_COMBAT, COMBAT_NAMED), (PROVIDER_BLOCK_RULES, RULE_NAMED), (PROVIDER_FLUID_RULES, FLUID_OP_MASK)]
 
 /// The ops the provider kind `kind` names, from its row in `CLAIM_OPS`, if it has one.
 pub fn named_claim_ops(kind: u32) -> u32? {
@@ -1609,6 +1614,12 @@ pub fn named_claim_ops(kind: u32) -> u32? {
 // mobs' entity generation (CAL-2203).
 const BLOCK_RULE_CLAIMS: u32 = 0x700000
 const STORAGE_CLAIMS: u32 = 0x800000
+const FLUID_CLAIMS: u32 = 0x900000
+
+fn fluid_claim(provider: AbiHandle) -> bool {
+    let generation = provider.generation()
+    return provider.kind() == HANDLE_PROVIDER and generation >= FLUID_CLAIMS and generation < 0xa00000
+}
 
 // Whether `provider` is a `block_rules` claim's handle (CAL-2203).
 fn rule_claim(provider: AbiHandle) -> bool {
@@ -2155,7 +2166,7 @@ impl CoreHost {
             }
             return result
         }
-        var status = if mob_claim(provider) or combat_claim(provider) or rule_claim(provider) { STATUS_WRONG_PHASE } else { STATUS_UNSUPPORTED }
+        var status = if claim_kind(provider) != none { STATUS_WRONG_PHASE } else { STATUS_UNSUPPORTED }
         var running: MobCall? = none
         var router: (dyn ServiceRouter)? = none
         if let b = mut s.value.bindings {
@@ -2163,7 +2174,7 @@ impl CoreHost {
             let called = if vanilla { MOB_CALLED_VANILLA } else { MOB_CALLED_NEXT }
             if let m = mut b.mob {
                 // A `combat` layer hands its op on once, to the next layer or to vanilla (D2374).
-                let spent = if m.provider == PROVIDER_COMBAT { MOB_CALLED_NEXT | MOB_CALLED_VANILLA } else { called }
+                let spent = if m.provider == PROVIDER_COMBAT or m.provider == PROVIDER_FLUID_RULES { MOB_CALLED_NEXT | MOB_CALLED_VANILLA } else { called }
                 status = if elsewhere or m.goal or m.claim == 0 { STATUS_WRONG_PHASE } else if provider.raw != m.claim { STATUS_STALE_HANDLE } else if m.used & spent != 0 { STATUS_WRONG_PHASE } else { STATUS_OK }
                 if status == STATUS_OK {
                     m.used |= spent
@@ -2191,6 +2202,12 @@ impl CoreHost {
                 out = answer
                 return STATUS_OK
             }
+        } else if call.provider == PROVIDER_FLUID_RULES {
+            let answer = vanilla_fluid_answer(call.op, input) else return STATUS_BAD_LAYOUT
+            if vanilla or not call.layered() {
+                out = answer
+                return STATUS_OK
+            }
         } else if vanilla or not call.layered() {
             if not call.acting { return STATUS_OK }
             return self.order(AbiHandle { raw: call.entity }, MobOrder.Goals, true, STATUS_WRONG_PHASE)
@@ -2205,6 +2222,10 @@ impl CoreHost {
         // A `combat` layer's answer out of range comes back as a failed call, as one that faulted
         // does, never as an answer the layer that handed the op on could take (D2374).
         if taken == STATUS_OK and call.provider == PROVIDER_COMBAT and not answer_in_range(call.op, input, out) {
+            out = []
+            return STATUS_SERVICE_FAILED
+        }
+        if taken == STATUS_OK and call.provider == PROVIDER_FLUID_RULES and not fluid_answer_valid(call.op, out) {
             out = []
             return STATUS_SERVICE_FAILED
         }
@@ -2989,9 +3010,13 @@ impl HostV1 for CoreHost {
         let mob_ai = provider == PROVIDER_MOB_AI and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let combat = provider == PROVIDER_COMBAT and self.features & (1u64 << FEATURE_PROVIDERS) != 0
         let rules = provider == PROVIDER_BLOCK_RULES and self.features & (1u64 << FEATURE_PROVIDERS) != 0
-        if provider != PROVIDER_PERMISSIONS and not worldgen and not mob_ai and not combat and not rules { return STATUS_UNSUPPORTED }
+        let fluids = provider == PROVIDER_FLUID_RULES and self.features & (1u64 << FEATURE_PROVIDERS) != 0
+        if provider != PROVIDER_PERMISSIONS and not worldgen and not mob_ai and not combat and not rules and not fluids { return STATUS_UNSUPPORTED }
         let key = if target.is_empty() { String("*") } else { target.copy() }
-        if rules {
+        if fluids {
+            if key != "minecraft:water" and key != "minecraft:lava" { return STATUS_UNSUPPORTED }
+            if mode != PROVIDER_MODE_REPLACE and mode != PROVIDER_MODE_WRAP { return STATUS_UNSUPPORTED }
+        } else if rules {
             // One block, vanilla or custom, replaced or wrapped. Whether it's a block waits for
             // every plugin's registries, so a custom block can be claimed before its plugin
             // defines it (CAL-2203).
@@ -3020,8 +3045,14 @@ impl HostV1 for CoreHost {
             return STATUS_WRONG_PHASE
         }
         let plugin = s.value.bindings!.plugin
-        if (worldgen or mob_ai or combat or rules) and not s.value.reserve(key.len()) { return exhausted(s) }
+        if (worldgen or mob_ai or combat or rules or fluids) and not s.value.reserve(key.len()) { return exhausted(s) }
         var e = s.value.registration()
+        if fluids {
+            if e.value.load!.fluid_rules.contains(key) { return leave(s, e, STATUS_CONFLICT) }
+            out = AbiHandle.make(HANDLE_PROVIDER, plugin, FLUID_CLAIMS + u32.wrap(e.value.load!.fluid_rules.len()))
+            if let reg = mut e.value.load { reg.fluid_rules.insert(key, Claim { handle: out, priority: priority, wrap: mode == PROVIDER_MODE_WRAP }) }
+            return leave(s, e, STATUS_OK)
+        }
         if rules {
             if e.value.load!.block_rules.contains(key) { return leave(s, e, STATUS_CONFLICT) }
             out = AbiHandle.make(HANDLE_PROVIDER, plugin, BLOCK_RULE_CLAIMS + u32.wrap(e.value.load!.block_rules.len()))
