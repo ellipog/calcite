@@ -190,3 +190,16 @@ Lo que recibe cada jugador: bloques y entidades se reescriben individualmente pa
 | --- | --- | --- | --- | --- |
 | `chunk` | 0 | Reescribe un chunk antes de enviarlo al jugador. | ID de operación, identificador del jugador como `u64` little-endian y X y Z del chunk como `i32` little-endian. | Nada, o la Y de la sección más baja como `i32` little-endian, seguida de los registros `ChunkSection` que sustituyen a los reales. |
 | `entity` | 1 | Decide cómo ve una entidad el jugador. | ID de operación, seguido del identificador del jugador y del de la entidad, ambos como `u64` little-endian. | Un byte: 0 muestra y 1 oculta. Puede seguir un identificador opcional del tipo de entidad con el que se mostrará. |
+
+## fluid_rules
+
+Propagación programada de agua y lava. Reclama `minecraft:water` o `minecraft:lava`. Las envolturas van por prioridad y orden de carga, antes del reemplazo y vanilla. Las llamadas son de solo lectura. Los fallos usan vanilla.
+
+| ID | Desde | Ámbito | Funcionalidad | Exclusivo |
+| --- | --- | --- | --- | --- |
+| 14 | 1.0 | region | `providers` | no |
+
+| Operación | ID | Descripción | Entrada | Salida |
+| --- | --- | --- | --- | --- |
+| `scheduled_tick` | 0 | Tras comprobar el fluido actual, antes de mutaciones o sorteos. | ID de operación `u32` little-endian, seguido de `FluidTickCall`. | Un `FluidTickAnswer`. Vanilla devuelve la acción 0 sin ejecutar el tick. |
+| `spread` | 1 | Antes de colocar el fluido. Omitir el destino no repite la búsqueda de pendiente. | ID de operación `u32` little-endian, seguido de `FluidSpreadCall`. | `u32` little-endian: 0 coloca como vanilla, 1 omite el destino. |

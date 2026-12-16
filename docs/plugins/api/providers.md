@@ -190,3 +190,16 @@ What each player is sent: per-player block and entity rewrites, for per-player v
 | --- | --- | --- | --- | --- |
 | `chunk` | 0 | Rewrites a chunk before a player is sent it. | The op ID, the player's handle as a little-endian `u64`, then the chunk's X and Z as little-endian `i32`s. | Nothing, or `ChunkSection` records to send in place of the real ones, after a little-endian `i32` lowest section Y. |
 | `entity` | 1 | Decides how a player sees an entity. | The op ID, the player's handle, then the entity's handle, as little-endian `u64`s. | One byte: 0 show, 1 hide; then an optional entity type handle to show it as. |
+
+## fluid_rules
+
+Scheduled spreading of water and lava. Claim `minecraft:water` or `minecraft:lava`. Wraps run by descending priority then load order, before the winning replacement and vanilla. Calls are read-only. Faults and invalid answers use vanilla.
+
+| ID | Since | Scope | Feature | Exclusive |
+| --- | --- | --- | --- | --- |
+| 14 | 1.0 | region | `providers` | no |
+
+| Op | ID | Does | Input | Output |
+| --- | --- | --- | --- | --- |
+| `scheduled_tick` | 0 | Runs after checking the live fluid and before any mutation or random draw. | The little-endian `u32` op ID followed by a `FluidTickCall`. | A `FluidTickAnswer`. Vanilla returns action 0 without running the tick inside the call. |
+| `spread` | 1 | Runs before a selected placement. Skipping it does not repeat the slope search. | The little-endian `u32` op ID followed by a `FluidSpreadCall`. | A little-endian `u32`: 0 place as vanilla, 1 skip this destination. |
