@@ -60,13 +60,13 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `name` | `str` | 新维度的 ID，位于插件命名空间中。 |
-| `settings` | `bytes` | 一个 NBT 复合标签：`dimension_type`、`generator`（原版生成器或插件的世界生成提供程序目标）、`storage`（`anvil`、`memory` 或插件的区块存储目标）及 `seed`。 |
+| `settings` | `bytes` | 一个 NBT 复合标签：字符串 `dimension_type` 和 `generator`（原版噪声设置 ID）、长整数 `seed`，以及可选的字符串 `storage`（默认为 `anvil`，也是唯一支持的存储方式）。 |
 
-结果： [`handle:world`](README.md#handles). 世界。
+结果： [`handle:world`](README.md#handles). 等待中的世界。
 
 ## world_unload
 
-卸载该插件创建的世界，先将其中的玩家移到主世界的出生点。
+将卸载插件所创建世界的请求排入 tick 屏障队列，并返回 `pending`。再次调用可查询结果。`conflict` 表示世界内有玩家或世界正忙；插件可先将玩家传送到其他世界，再重试。此调用不会移动玩家，只有将数据持久写入存储后才会成功。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -79,7 +79,7 @@ int32_t calcite_v1_world_unload(uint64_t ctx, uint64_t world, uint32_t save);
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 世界。 |
-| `save` | `bool` | 是否先保存世界。 |
+| `save` | `bool` | 必须为 `true`；不支持不保存就卸载。 |
 
 成功时返回 0。
 
