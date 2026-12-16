@@ -62,8 +62,8 @@ As visualizações só são enviadas aos jogadores selecionados. Sair apaga a vi
 Os textos aceitam strings ou componentes. Campos inalterados podem ser omitidos, mas o modo do placar não pode mudar.
 
 - `VIRTUAL_KIND_BOSS_BAR`: `title` é obrigatório. `progress` é um ponto flutuante de 0 a 1 (padrão 1). Os inteiros `color`, `overlay` e `flags` valem 0 por padrão e aceitam 0–6, 0–4 e 0–7.
-- `VIRTUAL_KIND_SCOREBOARD`: `mode: sidebar` (padrão) aceita `title` e até 15 `lines`. `mode: team` aceita `title`, `prefix` e `suffix` opcionais, `color` inteiro (-1 para nenhuma cor, ou 0–15) e até 64 nomes distintos em `members` (40 bytes cada).
-- `VIRTUAL_KIND_TAB_LIST`: `label` é obrigatório. Os inteiros `latency` (milissegundos) e `order` são não negativos e valem 0 por padrão.
+- `VIRTUAL_KIND_SCOREBOARD`: `mode: sidebar` (padrão) aceita `title` e até 15 `lines`. `mode: team` aceita `title`, `prefix` e `suffix` opcionais, `color` inteiro (-1 para nenhuma cor, ou 0–15) e até 64 nomes distintos em `members` (40 bytes cada). `mode: list` e `mode: below_name` aceitam `title` e um composto `scores` com até 64 nomes (até 40 bytes cada) associados a inteiros NBT. O maior identificador prevalece em cada posição de exibição. Ao removê-lo, volta a próxima sobreposição ou o objetivo atual do mundo.
+- `VIRTUAL_KIND_TAB_LIST`: `label` é obrigatório. Os inteiros `latency` (milissegundos) e `order` são não negativos e valem 0 por padrão. `mode: header_footer` aceita `header` e `footer`. O maior identificador prevalece. Ao removê-lo, volta a próxima sobreposição ou ambos os campos são limpos.
 
 ## Blocos falsos {#fake-blocks}
 
@@ -149,7 +149,9 @@ fn sign_for(ctx: RegionCtx, src: Source, x: f64, y: f64, z: f64) -> VirtualObjec
 
 Um jogador recebe uma entidade falsa que lhe é mostrada assim que ela está num chunk que o cliente dele tem, e a uma distância na horizontal não maior que o alcance dela ou a distância de visão dele, o que for menor, como uma entidade real. Ela é removida quando sai disso, e enviada de novo quando volta. Um movimento ou uma mudança nos valores é enviado como tal, e uma mudança de tipo ou de mundo a remove e a envia de novo.
 
-Só o cliente vê uma entidade falsa. Ela não se move, não cai nem faz sons por si mesma, e o servidor ignora os ataques e usos de um jogador nela. O ID de rede dela é negativo, então ela nunca pega nem divide um com uma entidade real. Se o pacote bruto de um plugin faz surgir num cliente uma entidade real com o ID de uma entidade falsa, a falsa passa para outro ID nesse cliente.
+Só o cliente vê uma entidade falsa. Ela não se move, não cai nem faz sons por si mesma. O ID de rede dela é negativo, então ela nunca pega nem divide um com uma entidade real. Se o pacote bruto de um plugin faz surgir num cliente uma entidade real com o ID de uma entidade falsa, a falsa passa para outro ID nesse cliente.
+
+Inscreva-se em `virtual_interact` para receber ataques e usos nas entidades falsas que seu plugin mostrou ao jogador. O evento traz o jogador, o identificador do objeto virtual e a ação. Em um uso, também informa a mão, o ponto atingido em relação à entidade e se o jogador estava segurando a tecla de agachar. Esses três valores vêm do cliente. Nenhuma ação do jogo original é executada, e cliques em entidades falsas removidas ao recarregar um plugin são ignorados.
 
 ## Recargas e reinícios {#reloads-and-restarts}
 

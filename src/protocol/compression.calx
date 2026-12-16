@@ -6,7 +6,10 @@ module protocol.compression
 import protocol.wire.{DecodeError, Reader}
 import std.zlib.{Format, Error, adler32, compress_into, decompress_into}
 
-extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+extern "C" {
+    fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+    fn memmove(to: *u8, from: *const u8, n: usize) -> *u8
+}
 
 /// The longest a packet can be before compression, in either direction.
 pub const MAX_UNCOMPRESSED: usize = 8388608
@@ -50,7 +53,10 @@ pub fn compress_spliced(prefix: List<u8>, tail: DeflatedTail, threshold: i32) ->
     }
     let length = u32.wrap(prefix.len())
     let inverse = 0xFFFFu32 - length
+    let plen = prefix.len()
+    let rlen = tail.raw.len()
     var out = List<u8>()
+    out.reserve(5usize + 7usize + plen + rlen + 4usize)
     var n = u32.wrap(i32.wrap(total))
     loop {
         if (n & 0xFFFFFF80u32) == 0u32 {
@@ -60,20 +66,30 @@ pub fn compress_spliced(prefix: List<u8>, tail: DeflatedTail, threshold: i32) ->
         out.push(u8.wrap((n & 0x7Fu32) | 0x80u32))
         n >>= 7
     }
-    out.push(tail.header.0)
-    out.push(tail.header.1)
-    out.push(0u8)
-    out.push(u8.wrap(length))
-    out.push(u8.wrap(length >> 8))
-    out.push(u8.wrap(inverse))
-    out.push(u8.wrap(inverse >> 8))
-    out.extend(prefix)
-    out.extend(tail.raw)
     let check = adler32_combine(adler32(prefix), tail.adler, tail.len)
-    out.push(u8.wrap(check >> 24))
-    out.push(u8.wrap(check >> 16))
-    out.push(u8.wrap(check >> 8))
-    out.push(u8.wrap(check))
+    let cur = out.len()
+    unsafe {
+        let to = out.as_mut_ptr().add(cur)
+        to.write(tail.header.0)
+        to.add(1usize).write(tail.header.1)
+        to.add(2usize).write(0u8)
+        to.add(3usize).write(u8.wrap(length))
+        to.add(4usize).write(u8.wrap(length >> 8))
+        to.add(5usize).write(u8.wrap(inverse))
+        to.add(6usize).write(u8.wrap(inverse >> 8))
+        if plen > 0usize {
+            _ = memcpy(to.add(7usize), prefix.as_ptr(), plen)
+        }
+        if rlen > 0usize {
+            _ = memcpy(to.add(7usize + plen), tail.raw.as_ptr(), rlen)
+        }
+        let end = 7usize + plen + rlen
+        to.add(end).write(u8.wrap(check >> 24))
+        to.add(end + 1usize).write(u8.wrap(check >> 16))
+        to.add(end + 2usize).write(u8.wrap(check >> 8))
+        to.add(end + 3usize).write(u8.wrap(check))
+        out.set_len(cur + end + 4usize)
+    }
     return some(out)
 }
 
@@ -155,8 +171,21 @@ pub fn compress_with_scratch(packet: List<u8>, threshold: i32, scratch: mut List
 /// most `MAX_UNCOMPRESSED`, and must inflate to the length it gives. Bytes past that length are
 /// ignored, as vanilla's `Inflater` stops when its buffer is full.
 pub fn decompress(body: own List<u8>, threshold: i32) -> List<u8> ! DecodeError {
-    let total = body.len()
-    var r = Reader.new(body)
+    var buf = body
+    let total = buf.len()
+    if total > 0usize and unsafe { buf.as_ptr().read() } == 0u8 {
+        let rest = total - 1usize
+        if rest > 0usize {
+            unsafe {
+                _ = memmove(buf.as_mut_ptr(), buf.as_ptr().add(1usize), rest)
+                buf.set_len(rest)
+            }
+        } else {
+            buf.clear()
+        }
+        return buf
+    }
+    var r = Reader.new(buf)
     let declared = try r.varint()
     if declared == 0 {
         return r.rest()

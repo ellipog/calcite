@@ -14,11 +14,11 @@
 /// The reset after a stolen online key is dropped (D2296) looks for that key in newer key lists,
 /// so an index with no key would never reset and leave the server stuck for good, and a damaged
 /// key would reset once by mistake. Such a file is refused, never reset, and `save_seen` never
-/// writes one.
+/// writes one. Version 2 checks a digest of all state fields to catch damage that still parses.
 module plugin.directory_seen
 
 import directory.blobs.{write_whole}
-import plugin.directory_canonical.{parse_strict}
+import plugin.directory_canonical.{canonical, parse_strict}
 import plugin.directory_index.{Directory, Index, IndexProblem, Seen, verify_text}
 import std.bytes.{from_hex, hex}
 import std.fs.{FsError, Kind, kind, metadata, read_text, try_lock}
@@ -89,6 +89,10 @@ fn member_text(doc: Json, name: str) -> String ! SeenError {
     return found.copy()
 }
 
+fn checksum(doc: Json) -> String ! String {
+    return hex(sha256((try canonical(doc)).to_bytes()))
+}
+
 // What's wrong with `seen` as a saved state, or none. `load_seen` refuses a file that breaks one
 // of these rules and `save_seen` never writes one, so a saved state always loads back.
 fn problem(seen: Seen) -> String? {
@@ -148,20 +152,26 @@ pub fn load_seen(dir: String, id: String) -> Seen ! SeenError {
         ok(d) => d,
         err(e) => fail SeenError.Damaged("the state isn't JSON: {e}"),
     }
-    let Json.Object(members) = doc.copy() else fail damaged("the state isn't an object")
+    let Json.Object(fields) = doc.copy() else fail damaged("the state isn't an object")
+    var members = fields
+    let version = try count(doc, "schema_version")
+    if version != 1 and version != 2 {
+        fail damaged("the state isn't version 1 or 2")
+    }
+    let expected = if version == 2 { some(try member_text(doc, "state_sha256")) } else { none }
+    if version == 2 {
+        _ = members.remove(String("state_sha256"))
+    }
     let names = ["schema_version", "directory", "keys", "keys_sha256", "index", "index_sha256", "index_key"]
     // A state saved before the clock floor (CAL-1835) has no `issued`, and reads as 0.
     let floor = members.contains(String("issued"))
-    if members.len() != names.len() + (if floor { 1 } else { 0 }) {
+    if (version == 2 and not floor) or members.len() != names.len() + (if floor { 1 } else { 0 }) {
         fail damaged("the state has other members")
     }
     for name in names {
         if not members.contains(String(name)) {
             fail damaged("the state has other members")
         }
-    }
-    if doc.get(String("schema_version")) != some(Json.Int(1)) {
-        fail damaged("the state isn't version 1")
     }
     if doc.get(String("directory")) != some(Json.Str(id.copy())) {
         fail damaged("the state is another directory's")
@@ -177,6 +187,12 @@ pub fn load_seen(dir: String, id: String) -> Seen ! SeenError {
     if let why = problem(seen.copy()) {
         fail SeenError.Damaged(why)
     }
+    if let want = expected {
+        match checksum(Json.Object(members)) {
+            ok(got) => if got != want { fail damaged("the state's checksum doesn't match") },
+            err(e) => fail SeenError.Damaged(e),
+        }
+    }
     return seen
 }
 
@@ -188,7 +204,7 @@ pub fn save_seen(dir: String, id: String, seen: Seen) ! SeenError {
         fail SeenError.Invalid(why)
     }
     var doc = LinkedMap<String, Json>()
-    doc.insert(String("schema_version"), Json.Int(1))
+    doc.insert(String("schema_version"), Json.Int(2))
     doc.insert(String("directory"), Json.Str(id.copy()))
     doc.insert(String("keys"), Json.Int(seen.keys))
     doc.insert(String("keys_sha256"), Json.Str(seen.keys_sha256.copy()))
@@ -196,6 +212,11 @@ pub fn save_seen(dir: String, id: String, seen: Seen) ! SeenError {
     doc.insert(String("index_sha256"), Json.Str(seen.index_sha256.copy()))
     doc.insert(String("index_key"), Json.Str(seen.index_key.copy()))
     doc.insert(String("issued"), Json.Int(seen.issued))
+    let digest = match checksum(Json.Object(doc.copy())) {
+        ok(s) => s,
+        err(e) => fail SeenError.Invalid(e),
+    }
+    doc.insert(String("state_sha256"), Json.Str(digest))
     let path = seen_file(dir, id)
     try write_whole("{path}.part", path, "{Json.Object(doc)}\n".to_bytes())
 }

@@ -172,6 +172,16 @@ How a provider claims a game system.
 | `wrap` | 0 | Runs around the next provider, which it can call with `provider_call_next`. Wraps compose in priority order. |
 | `replace` | 1 | Replaces the system for its target outright. One plugin wins each target, and a conflict is logged and told to operators in chat. |
 
+### WorldOpenState
+
+The state of a dynamic world's open at the latest tick barrier.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `pending` | 0 | Not published yet. |
+| `ready` | 1 | Published and usable. |
+| `failed` | 2 | The world did not open. |
+
 ### VirtualKind
 
 The kinds of packet-only objects.
@@ -182,8 +192,8 @@ The kinds of packet-only objects.
 | `fake_entity` | 1 | An entity, including display entities, that exists only in packets. |
 | `hologram` | 2 | Lines of text floating at a position. |
 | `boss_bar` | 3 | A boss bar. |
-| `scoreboard` | 4 | A sidebar objective or a team, shown without changing the world's scoreboard. |
-| `tab_list` | 5 | One synthetic entry in the player's tab list. |
+| `scoreboard` | 4 | A sidebar, list or below-name objective, or a team, shown without changing the world's scoreboard. |
+| `tab_list` | 5 | A synthetic entry or header and footer in the player's tab list. |
 | `dialog` | 6 | A dialog screen. |
 | `camera` | 7 | A camera position the player sees from. |
 | `world_border` | 8 | A world border shown to the player alone. |
@@ -326,6 +336,15 @@ Which hand an interaction uses.
 | --- | --- | --- |
 | `main` | 0 | The main hand. |
 | `off` | 1 | The off hand. |
+
+### VirtualInteractAction
+
+What the player tried to do to a fake entity.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `attack` | 0 | An attack. |
+| `interact` | 1 | A use with either hand. |
 
 ### Face
 
@@ -800,3 +819,51 @@ What `block_rules`' `neighbor_changed` op answers. 8 bytes, aligned to 4.
 | --- | --- | --- | --- |
 | `action` | `u32` | 0 | The `BlockRuleAction`. |
 | `state` | `u32` | 4 | For `set`, the runtime block-state ID the block becomes. Ignored otherwise. |
+
+### FluidTickCall
+
+A live, matching scheduled fluid tick. 40 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | World handle. |
+| `x` | `i32` | 8 | Block X. |
+| `y` | `i32` | 12 | Block Y. |
+| `z` | `i32` | 16 | Block Z. |
+| `state` | `u32` | 20 | Runtime block state ID. |
+| `fluid` | `u32` | 24 | Fluid registry ID. |
+| `amount` | `i32` | 28 | Fluid amount, 1 through 8. |
+| `flags` | `u32` | 32 | Bit 0: source. A non-source at amount 8 is falling. |
+| `reserved` | `u32` | 36 | Zero. |
+
+### FluidSpreadCall
+
+A destination selected for spread during a scheduled fluid tick. 56 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `world` | `u64` | 0 | World handle. |
+| `x` | `i32` | 8 | Origin X. |
+| `y` | `i32` | 12 | Origin Y. |
+| `z` | `i32` | 16 | Origin Z. |
+| `to_x` | `i32` | 20 | Destination X. |
+| `to_y` | `i32` | 24 | Destination Y. |
+| `to_z` | `i32` | 28 | Destination Z. |
+| `state` | `u32` | 32 | Origin runtime block state ID. |
+| `to_state` | `u32` | 36 | Destination runtime block state ID. |
+| `fluid` | `u32` | 40 | Proposed fluid registry ID. |
+| `amount` | `i32` | 44 | Proposed fluid amount. |
+| `flags` | `u32` | 48 | Bit 0: proposed source. |
+| `direction` | `u32` | 52 | Direction: 0 down, 2 north, 3 south, 4 west, 5 east. |
+
+### FluidTickAnswer
+
+The decision for a scheduled fluid tick. 20 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `action` | `u32` | 0 | 0 vanilla, 1 keep, 2 override. Other fields are ignored unless overriding. |
+| `drop_off` | `i32` | 4 | Amount lost per block, 1 through 8. |
+| `slope` | `i32` | 8 | Maximum slope search distance, 1 through 4. |
+| `delay` | `i32` | 12 | Base delay, 1 through 1200 ticks. Vanilla's lava multiplier still applies. |
+| `converts` | `u32` | 16 | 0 or 1: whether two neighboring sources can make a source. |

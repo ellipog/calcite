@@ -32,8 +32,7 @@
 module server.regions
 
 import std.mail.{Inbox, Mail, Outbox}
-import std.time.{Instant}
-import server.layout.{Layout, Placed, Region, TicketAnchor, normalize_tickets, same_tickets}
+import server.layout.{Layout, Placed, TicketAnchor, normalize_tickets, same_tickets}
 import server.log.{Entry}
 import server.counters.{Seeds}
 import server.lent.{Common, Lent, Places, Retired, SpawnTo}
@@ -144,33 +143,18 @@ pub struct View {
     pub common: Common = Common()
 }
 
-struct LiveActor {
-    id: u32
-    last_tick: u64? = none
-    nanos: u64 = 0
-}
-
-impl LiveActor {
-    fn observe(mut self, tick: u64, region: Region) {
-        let start = unsafe { Instant.now() }
-        assert(self.id == region.id and (self.last_tick ?? 0) < tick, "live actor received the wrong tick view")
-        self.last_tick = some(tick)
-        self.nanos = unsafe { Instant.now() }.nanos_since(start)
-    }
-}
-
-/// Read-only live actors. Gameplay and all lent state still belong to the coordinator.
+/// Live actor roster. Each ready owner runs one turn in the existing worker wave.
 pub struct LiveActors {
-    actors: List<LiveActor> = []
+    actors: List<u32> = []
     created: usize = 0
     retired: usize = 0
     peak: usize = 0
     ticks: u64 = 0
+    turns: u64 = 0
     packet_ns: u64 = 0
     global_ns: u64 = 0
     world_ns: u64 = 0
     barrier_ns: u64 = 0
-    slowest_actor_ns: u64 = 0
 }
 
 impl LiveActors {
@@ -179,7 +163,7 @@ impl LiveActors {
         if self.actors.len() == layout.regions.len() {
             var unchanged = true
             for k in 0..self.actors.len() {
-                if self.actors[k].id != layout.regions[k].id {
+                if self.actors[k] != layout.regions[k].id {
                     unchanged = false
                     break
                 }
@@ -188,19 +172,19 @@ impl LiveActors {
                 return
             }
         }
-        var old = List<LiveActor>()
+        var old = List<u32>()
         while let actor = self.actors.pop() {
             old.push(actor)
         }
         for region in layout.regions {
-            while not old.is_empty() and old[old.len() - 1].id < region.id {
+            while not old.is_empty() and old[old.len() - 1] < region.id {
                 _ = old.pop()
                 self.retired += 1
             }
-            if not old.is_empty() and old[old.len() - 1].id == region.id {
+            if not old.is_empty() and old[old.len() - 1] == region.id {
                 self.actors.push(old.pop()!)
             } else {
-                self.actors.push(LiveActor { id: region.id })
+                self.actors.push(region.id)
                 self.created += 1
             }
         }
@@ -212,15 +196,25 @@ impl LiveActors {
         return self.actors.len()
     }
 
-    pub fn observe(mut self, layout: Layout) {
-        assert(self.actors.len() == layout.regions.len(), "live actor roster differs from its tick view")
-        let tick = self.ticks + 1
-        parallel for k in 0usize..self.actors.len() {
-            self.actors[k].observe(tick, layout.regions[k])
+    pub fn require_owners(self, ids: List<u32>) {
+        var at = 0usize
+        for id in ids {
+            if id == GLOBAL {
+                continue
+            }
+            while at < self.actors.len() and self.actors[at] < id {
+                at += 1
+            }
+            assert(at < self.actors.len() and self.actors[at] == id, "entity owner is not a live actor")
         }
-        for actor in self.actors {
-            self.slowest_actor_ns = self.slowest_actor_ns.max(actor.nanos)
-        }
+    }
+
+    pub fn count_turns(mut self, n: usize) {
+        self.turns += u64(n)
+    }
+
+    pub fn turn_count(self) -> u64 {
+        return self.turns
     }
 
     pub fn tally(mut self, packet: u64, global: u64, world: u64, barrier: u64) {
@@ -232,7 +226,7 @@ impl LiveActors {
     }
 
     pub fn report(self) -> String {
-        return "live regions: ticks={self.ticks}, peak-actors={self.peak}, created={self.created}, retired={self.retired}, packet-ns={self.packet_ns}, global-ns={self.global_ns}, world-ns={self.world_ns}, barrier-ns={self.barrier_ns}, slowest-actor-ns={self.slowest_actor_ns}"
+        return "live regions: ticks={self.ticks}, peak-actors={self.peak}, created={self.created}, retired={self.retired}, entity-turns={self.turns}, packet-ns={self.packet_ns}, global-ns={self.global_ns}, world-ns={self.world_ns}, barrier-ns={self.barrier_ns}"
     }
 }
 
@@ -265,6 +259,10 @@ pub struct Owners {
 }
 
 impl Owners {
+    pub fn copy(self) -> Owners {
+        return Owners { dims: self.dims.copy(), cells: self.cells.copy(), dim_claims: self.dim_claims.copy(), all: self.all }
+    }
+
     /// Every chunk of every dimension owned by the region `id`.
     pub fn whole(id: u32) -> Owners {
         return Owners { all: some(id) }
@@ -639,6 +637,7 @@ pub struct Regions<C: Contents, M: Send> {
     pub layout: Layout = Layout()
     /// Claims for entity work while WHOLE still runs the level and connections.
     pub entity_owners: Owners = Owners()
+    owner_revision: u64 = 0
     pub view: View = View()
     pub actors: List<Actor<C, M>>
     mail: Mail<u32, Msg<C.Item, M>>
@@ -653,6 +652,10 @@ pub struct Regions<C: Contents, M: Send> {
 }
 
 impl<C: Contents, M: Send> Regions<C, M> {
+    pub fn entity_owners_revision(self) -> u64 {
+        return self.owner_revision
+    }
+
     /// The global actor alone, holding the lent state `common`, as before anyone's joined.
     pub fn new(common: own Common) -> Regions<C, M> {
         var r = Regions<C, M> { view: View { common: common }, actors: [Actor<C, M>.new(GLOBAL, none)], mail: Mail.new() }
@@ -962,6 +965,7 @@ impl<C: Contents, M: Send> Regions<C, M> {
     // owns every chunk, and what the global actor holds handed to it.
     fn hold_all(mut self, now: own List<Placed>, tickets: own List<TicketAnchor>) {
         self.entity_owners = Owners.of_layout(self.layout, now)
+        self.owner_revision += 1
         var players = List<i32>()
         var slots = List<usize>()
         for p in now {

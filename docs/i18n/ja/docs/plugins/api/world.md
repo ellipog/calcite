@@ -47,7 +47,7 @@ int32_t calcite_v1_world_name(uint64_t ctx, uint64_t world, uint8_t* out_ptr, si
 
 ## world_create
 
-稼働中にワールドを作成またはロードします。次のティックから利用できます。
+実行時にワールドを作成または読み込みます。返されたハンドルは最初は保留中です。`world_open_state` で状態を確認できます。オープンに成功した直後のティック境界でワールドが公開されます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -60,13 +60,13 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `name` | `str` | プラグインの名前空間内にある新しいディメンションの ID。 |
-| `settings` | `bytes` | NBT コンパウンド: `dimension_type`、`generator` (バニラのジェネレーターまたはプラグインのワールド生成プロバイダーのターゲット)、`storage` (`anvil`、`memory`、またはプラグインのチャンクストレージのターゲット)、`seed`。 |
+| `settings` | `bytes` | NBT コンパウンド: 文字列の `dimension_type` と `generator` (`generator` はバニラのノイズ設定 ID)、long 型の `seed`、省略可能な文字列の `storage` (既定値は `anvil` で、唯一サポートされるストレージ)。 |
 
-結果: [`handle:world`](README.md#handles). ワールド。
+結果: [`handle:world`](README.md#handles). 保留中のワールド。
 
 ## world_unload
 
-プラグインが作成したワールドをアンロードします。先にプレイヤーをオーバーワールドのスポーン地点へ移動します。
+プラグインが作成したワールドのアンロードをティック境界に予約し、`pending` を返します。同じ呼び出しで結果を確認します。`conflict` はプレイヤーがいるか処理中であることを示します。プラグインはプレイヤーを別のワールドにテレポートさせてから再試行できます。この呼び出しでプレイヤーは移動せず、データを永続ストレージに書き込んだ後にのみ成功します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -79,7 +79,7 @@ int32_t calcite_v1_world_unload(uint64_t ctx, uint64_t world, uint32_t save);
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | ワールド。 |
-| `save` | `bool` | 先にワールドを保存するかどうか。 |
+| `save` | `bool` | `true` にする必要があります。保存せずにアンロードすることはできません。 |
 
 成功時は 0 を返します。
 
@@ -148,3 +148,21 @@ int32_t calcite_v1_world_particles(uint64_t ctx, uint64_t world, uint64_t partic
 | `speed` | `f32` | パーティクルの速さ。 |
 
 成功時は 0 を返します。
+
+## world_open_state
+
+要求されたワールドが保留中か、公開済みか、オープンに失敗したかを返します。保留中または失敗したワールドは名前で検索できません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 170 | 1.0 | global | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | `world_create` が返したハンドル。 |
+
+結果: [`enum:WorldOpenState`](types.md#worldopenstate). 直近のティック境界での結果。

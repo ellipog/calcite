@@ -5,16 +5,13 @@
 
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { fill } from '@/lib/i18n/store-en';
-import { decide, decisions, publish, revoke, utc, type Account, type ReleaseDetails } from '@/lib/store/admin';
+import { decide, decisions, publish, REASON_MAX, revoke, takeDown, utc, type Named, type ReleaseDetails } from '@/lib/store/admin';
 import { number, size } from '@/lib/store/format';
 import { httpsUrl } from '@/lib/store/safe';
 import { useStore } from '../context';
 import { Requirement, useAdmin } from './shell';
 
-function useAccount() {
-	const { d } = useStore();
-	return (a: Account) => fill(d.admin.account, { provider: d.admin.providers[a.provider] ?? a.provider, id: a.account_id });
-}
+const named = (n: Named, fallback: string) => (n.login ? `@${n.login}` : fallback);
 
 function Rows({ rows }: { rows: [string, ReactNode][] }) {
 	if (!rows.length) return null;
@@ -36,7 +33,7 @@ function Pair({ dt, dd }: { dt: string; dd: ReactNode }) {
 	);
 }
 
-function Bundle({ r }: { r: ReleaseDetails }) {
+export function Bundle({ r }: { r: Pick<ReleaseDetails, 'ci' | 'entry' | 'route' | 'sha256' | 'size'> }) {
 	const { d, intl } = useStore();
 	const a = d.admin;
 	const targets = d.targets as Record<string, string>;
@@ -146,16 +143,47 @@ function ReviewForm({ r, onDone }: { r: ReleaseDetails; onDone: () => Promise<vo
 	);
 }
 
-// Publish and Revoke for an approved release that isn't revoked. Revoke is final, so it asks once more.
+// Publish, Revoke and Take down for an approved release. Both withdrawals are final, so each asks
+// once more, with the reason to keep: a takedown needs one, and also deletes the bundle.
 function ReleaseActions({ r, onDone }: { r: ReleaseDetails; onDone: () => Promise<void> }) {
 	const { d } = useStore();
 	const { token, run } = useAdmin();
-	const [confirming, setConfirming] = useState(false);
+	const [withdrawing, setWithdrawing] = useState<'revoke' | 'take_down' | null>(null);
 	const a = d.admin;
 	const names = { name: r.entry.name, version: r.version };
+	const live = r.revoked_at === null;
+	const submit = (e: FormEvent<HTMLFormElement>) => {
+		e.preventDefault();
+		const reason = String(new FormData(e.currentTarget).get('reason') ?? '').trim();
+		const kind = withdrawing;
+		void run(async () => {
+			if (kind === 'take_down') await takeDown(token, r.sha256, reason);
+			else await revoke(token, r.sha256, reason || undefined);
+			setWithdrawing(null);
+			await onDone();
+			return fill(kind === 'take_down' ? a.takenDownNow : a.revokedNow, names);
+		});
+	};
+	if (withdrawing) {
+		const required = withdrawing === 'take_down';
+		return (
+			<form onSubmit={submit}>
+				<label>
+					{a.reason} <Requirement required={required} />
+					<input name="reason" required={required} maxLength={REASON_MAX} autoComplete="off" />
+				</label>
+				<div className="form-actions">
+					<button className="btn danger">{required ? a.confirmTakeDown : a.confirmRevoke}</button>
+					<button type="button" className="link" onClick={() => setWithdrawing(null)}>
+						{a.cancel}
+					</button>
+				</div>
+			</form>
+		);
+	}
 	return (
 		<div className="row-actions">
-			{r.published_at === null && (
+			{live && r.published_at === null && (
 				<button
 					type="button"
 					className="action"
@@ -170,37 +198,20 @@ function ReleaseActions({ r, onDone }: { r: ReleaseDetails; onDone: () => Promis
 					{a.publish}
 				</button>
 			)}
-			{confirming ? (
-				<>
-					<button
-						type="button"
-						className="btn danger"
-						onClick={() =>
-							run(async () => {
-								await revoke(token, r.sha256);
-								await onDone();
-								return fill(a.revokedNow, names);
-							})
-						}
-					>
-						{a.confirmRevoke}
-					</button>
-					<button type="button" className="link" onClick={() => setConfirming(false)}>
-						{a.cancel}
-					</button>
-				</>
-			) : (
-				<button type="button" className="link" onClick={() => setConfirming(true)}>
+			{live && (
+				<button type="button" className="link" onClick={() => setWithdrawing('revoke')}>
 					{a.revoke}
 				</button>
 			)}
+			<button type="button" className="link" onClick={() => setWithdrawing('take_down')}>
+				{a.takeDown}
+			</button>
 		</div>
 	);
 }
 
 export function Release({ r, onDone }: { r: ReleaseDetails; onDone: () => Promise<void> }) {
 	const { d, intl } = useStore();
-	const account = useAccount();
 	const a = d.admin;
 	const port = r.entry.port;
 	const page = port && httpsUrl(port.project_page);
@@ -213,7 +224,7 @@ export function Release({ r, onDone }: { r: ReleaseDetails; onDone: () => Promis
 				<small>{a.states[r.state] ?? r.state}</small>
 			</summary>
 			<small>
-				{account(r.publisher)} / {utc(intl, r.staged_at)}
+				{named(r.publisher, d.creators.unnamed)} / {utc(intl, r.staged_at)}
 			</small>
 			{port && (
 				<Rows
@@ -237,13 +248,22 @@ export function Release({ r, onDone }: { r: ReleaseDetails; onDone: () => Promis
 			{r.state !== 'pending' && (
 				<Rows
 					rows={[
-						...(r.decided_by ? [[a.decidedBy, account(r.decided_by)] as [string, ReactNode]] : []),
+						...(r.decided_by ? [[a.decidedBy, named(r.decided_by, a.anAdmin)] as [string, ReactNode]] : []),
 						...(r.decided_at !== null ? [[a.decided, utc(intl, r.decided_at)] as [string, ReactNode]] : []),
 						...(r.official ? [[a.official, a.yes] as [string, ReactNode]] : []),
 						...(r.published_at !== null ? [[a.published, utc(intl, r.published_at)] as [string, ReactNode]] : []),
-						...(r.revoked_at !== null ? [[a.revoked, utc(intl, r.revoked_at)] as [string, ReactNode]] : []),
+						...(r.revoked_at !== null ? [[r.taken_down ? a.takenDown : a.revoked, utc(intl, r.revoked_at)] as [string, ReactNode]] : []),
+						...(r.revoked_by ? [[a.withdrawnBy, named(r.revoked_by, a.anAdmin)] as [string, ReactNode]] : []),
+						...(r.revoked_reason ? [[a.reason, r.revoked_reason] as [string, ReactNode]] : []),
 					]}
 				/>
+			)}
+			{r.tag && <Rows rows={[[d.studio.gitTag, <code key="tag">{r.tag}</code>]]} />}
+			{r.release_notes && (
+				<>
+					<h3>{d.studio.releaseNotes}</h3>
+					<p className="release-notes">{r.release_notes}</p>
+				</>
 			)}
 			{r.notes.length > 0 && (
 				<>
@@ -263,7 +283,7 @@ export function Release({ r, onDone }: { r: ReleaseDetails; onDone: () => Promis
 			)}
 			<Bundle r={r} />
 			{r.state === 'pending' && <ReviewForm r={r} onDone={onDone} />}
-			{r.state === 'approved' && r.revoked_at === null && <ReleaseActions r={r} onDone={onDone} />}
+			{r.state === 'approved' && !r.taken_down && <ReleaseActions r={r} onDone={onDone} />}
 		</details>
 	);
 }
