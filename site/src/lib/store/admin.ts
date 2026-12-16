@@ -8,6 +8,7 @@ import type { Entry } from './directory';
 import type { Shelf } from './listing';
 
 export type Account = { provider: 'github'; account_id: string };
+export type Named = Account & { login?: string };
 
 export interface Session {
 	account: Account;
@@ -44,15 +45,23 @@ export interface ReleaseDetails {
 	/** The draft index entry, unsigned until approval. */
 	entry: Omit<Entry, 'signature'>;
 	notes: string[];
-	publisher: Account;
+	publisher: Named;
 	staged_at: number;
-	decided_by: Account | null;
+	decided_by: Named | null;
 	decided_at: number | null;
 	feedback: string | null;
 	official: boolean;
 	published_at: number | null;
+	/** When it was withdrawn, by a revoke or a takedown, by whom, and why. */
 	revoked_at: number | null;
+	revoked_by: Named | null;
+	revoked_reason: string | null;
+	/** Whether it was taken down, which also deleted its bundle. */
+	taken_down: boolean;
 }
+
+/** The longest reason the directory keeps with a revoke or takedown, in bytes. */
+export const REASON_MAX = 1000;
 
 export const EVENT_TYPES = ['project.created', 'project.updated', 'release.created', 'release.updated', 'review.requested', 'review.approved', 'review.rejected'] as const;
 export type EventType = (typeof EVENT_TYPES)[number];
@@ -160,7 +169,10 @@ export const decisions = () => api<{ decided: ReleaseDetails[] }>('GET', '/admin
 export const decide = (token: string, sha256: string, body: { decision: 'approve' | 'reject'; official?: boolean; feedback?: string }) =>
 	api<{ changed: true }>('POST', `/admin/reviews/${encodeURIComponent(sha256)}`, token, body);
 export const publish = (token: string, sha256: string) => api<{ changed: true }>('POST', `/admin/publish/${encodeURIComponent(sha256)}`, token);
-export const revoke = (token: string, sha256: string) => api<{ changed: true }>('POST', `/admin/revoke/${encodeURIComponent(sha256)}`, token);
+export const revoke = (token: string, sha256: string, reason?: string) =>
+	api<{ changed: true }>('POST', `/admin/revoke/${encodeURIComponent(sha256)}`, token, reason ? { reason } : {});
+export const takeDown = (token: string, sha256: string, reason: string) =>
+	api<{ changed: true }>('POST', `/admin/takedown/${encodeURIComponent(sha256)}`, token, { reason });
 
 export const featured = () => api<{ shelves: Shelf[] }>('GET', '/featured').then((r) => r.shelves);
 export const saveFeatured = (token: string, shelves: Shelf[]) => api<{ changed: true }>('PUT', '/admin/featured', token, { shelves });
