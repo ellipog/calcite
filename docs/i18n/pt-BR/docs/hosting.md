@@ -7,6 +7,8 @@ description: Reinícios sem queda, recuperação de crashes, o diário de resgat
 
 O Calcite é código aberto sob a [Licença MIT](../LICENSE). Qualquer pessoa pode rodar ou oferecer o Calcite, inclusive empresas de hospedagem e painéis de controle, sem licença separada nem cadastro. Mantenha o `LICENSE` e o `NOTICE` junto com as cópias que você distribuir, como a Licença MIT exige.
 
+Para o diretório de plugins e o site de publicação, consulte o [guia de operações da Store](../../../store-operations.md) (em inglês).
+
 ## Reinícios sem queda {#hot-restarts}
 
 Um reinício sem queda troca o servidor em execução por um novo processo, com uma build nova ou a mesma, e os jogadores continuam conectados. Eles não veem tela de carregamento e não recebem os chunks de novo. O mundo para por um instante, mais ou menos o tempo de um pico de lag, e depois o jogo continua.

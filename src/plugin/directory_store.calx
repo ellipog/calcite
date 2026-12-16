@@ -41,10 +41,10 @@ import std.sqlite.{Database, SqliteError, Value}
 /// and the featured shelves (CAL-1955, CAL-2044), format 5 creator projects (CAL-1956), and format
 /// 6 each review's listing page and the download counts (CAL-2253), format 7 when each creator
 /// project last changed and the publisher profiles (CAL-2248), and format 8 why each release was
-/// withdrawn (CAL-2284), format 9 the page views and saves (CAL-2310), and format 10 where each
-/// gallery image is cropped as the banner (CAL-2325). A format 2 to 9 catalog is brought to it, a
-/// format at a time, when the store opens it.
-pub const CATALOG_FORMAT: i64 = 10
+/// withdrawn (CAL-2284), format 9 the page views and saves (CAL-2310), format 10 where each
+/// gallery image is cropped as the banner (CAL-2325), and format 11 listing trailers (CAL-2108). A
+/// format 2 to 10 catalog is brought to it, a format at a time, when the store opens it.
+pub const CATALOG_FORMAT: i64 = 11
 
 /// The furthest a gallery image's banner crop goes, from its left or top edge at 0 to its right
 /// or bottom at this.
@@ -330,7 +330,7 @@ fn prepare(db: Database) ! StoreError {
     if format == CATALOG_FORMAT {
         return
     }
-    if format >= 2 and format <= 9 {
+    if format >= 2 and format <= 10 {
         // A format at a time, each in one transaction, so a catalog is always one format: one
         // stopped between two is brought the rest of the way when it next opens.
         if format == 2 {
@@ -354,7 +354,10 @@ fn prepare(db: Database) ! StoreError {
         if format < 9 {
             try add_visits(db)
         }
-        try add_focus(db)
+        if format < 10 {
+            try add_focus(db)
+        }
+        try add_trailers(db)
         return
     }
     if format != 0 {
@@ -462,6 +465,7 @@ fn prepare(db: Database) ! StoreError {
     try add_withdrawals(db)
     try add_visits(db)
     try add_focus(db)
+    try add_trailers(db)
 }
 
 // Format 5 to 6 (CAL-2253): `page`, what the directory serves beside the entry, as `page_json`
@@ -564,6 +568,49 @@ fn add_focus(db: Database) ! StoreError {
         BEGIN;
         ALTER TABLE listing_media ADD COLUMN focus INTEGER NOT NULL DEFAULT 50 CHECK(focus BETWEEN 0 AND 100);
         PRAGMA user_version = 10;
+        COMMIT;
+        "#)
+}
+
+// Format 10 to 11 (CAL-2108): listing trailers. listing_media takes the kind `trailer` and the
+// type `webm`, with one trailer of an ID pending and one approved at a time, as with icons.
+// SQLite can't change a CHECK, so the table is made again with the rows it had.
+fn add_trailers(db: Database) ! StoreError {
+    try db.execute_script(#"
+        BEGIN;
+        CREATE TABLE listing_media_11 (
+            id TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            input_sha256 TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK(kind IN ('icon','gallery','trailer')),
+            type TEXT NOT NULL CHECK(type IN ('png','jpg','webm')),
+            width INTEGER NOT NULL CHECK(width > 0),
+            height INTEGER NOT NULL CHECK(height > 0),
+            size INTEGER NOT NULL CHECK(size > 0),
+            alt TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','approved','rejected','taken_down')),
+            token TEXT NOT NULL UNIQUE,
+            provider TEXT NOT NULL,
+            account TEXT NOT NULL,
+            staged_at INTEGER NOT NULL,
+            decided_provider TEXT,
+            decided_account TEXT,
+            decided_at INTEGER,
+            reason TEXT,
+            focus INTEGER NOT NULL DEFAULT 50 CHECK(focus BETWEEN 0 AND 100),
+            PRIMARY KEY (id, sha256)
+        );
+        INSERT INTO listing_media_11(id,sha256,input_sha256,kind,type,width,height,size,alt,position,state,token,provider,account,staged_at,decided_provider,decided_account,decided_at,reason,focus)
+            SELECT id,sha256,input_sha256,kind,type,width,height,size,alt,position,state,token,provider,account,staged_at,decided_provider,decided_account,decided_at,reason,focus FROM listing_media;
+        DROP TABLE listing_media;
+        ALTER TABLE listing_media_11 RENAME TO listing_media;
+        CREATE INDEX listing_media_by_sha ON listing_media(sha256);
+        CREATE UNIQUE INDEX one_pending_icon ON listing_media(id) WHERE kind = 'icon' AND state = 'pending';
+        CREATE UNIQUE INDEX one_approved_icon ON listing_media(id) WHERE kind = 'icon' AND state = 'approved';
+        CREATE UNIQUE INDEX one_pending_trailer ON listing_media(id) WHERE kind = 'trailer' AND state = 'pending';
+        CREATE UNIQUE INDEX one_approved_trailer ON listing_media(id) WHERE kind = 'trailer' AND state = 'approved';
+        PRAGMA user_version = 11;
         COMMIT;
         "#)
 }
@@ -2456,8 +2503,8 @@ impl DirectoryStore {
     /// Stages the image `intake`, uploaded by `uploader` as the plugin ID `id`'s `what` with
     /// `alt`, for review at `now`, with `token` for its preview address. An image of the ID that's
     /// pending or approved already is accepted as it is, and one rejected before is staged again.
-    /// A new icon takes the place of one still pending; the approved one stays until the new one
-    /// is approved.
+    /// A new icon or trailer takes the place of one still pending; the approved one stays until the
+    /// new one is approved.
     ///
     /// Refused when `uploader` doesn't own the ID, the image or the file it came from was taken
     /// down, or the gallery has `gallery_max` images pending or approved.
@@ -2513,12 +2560,12 @@ impl DirectoryStore {
         return MediaStaged.Accepted(row)
     }
 
-    // In a transaction: the image's row, in place of a rejected one of it and of a pending icon.
-    // Gives the pending icon it replaced.
+    // In a transaction: the file's row, in place of a rejected one of it and of a pending icon or
+    // trailer. Gives the pending one it replaced.
     fn media_insert(self, id: String, what: MediaKind, intake: Intake, alt: String, uploader: Owner, token: String, now: i64) -> (String, MediaType)? ! StoreError {
         var replaced: (String, MediaType)? = none
-        if what == MediaKind.Icon {
-            if let row = try self.db.query_one("SELECT sha256,type FROM listing_media WHERE id=? AND kind='icon' AND state='pending'", [Value.Text(id.copy())]) {
+        if what != MediaKind.Gallery {
+            if let row = try self.db.query_one("SELECT sha256,type FROM listing_media WHERE id=? AND kind=? AND state='pending'", [Value.Text(id.copy()), Value.Text(String(what.name()))]) {
                 let digest = row[0].as_text() else fail StoreError.InvalidRecord
                 let ty = MediaType.of_ext(row[1].as_text() ?? String()) else fail StoreError.InvalidRecord
                 _ = try self.db.execute("DELETE FROM listing_media WHERE id=? AND sha256=?", [Value.Text(id.copy()), Value.Text(digest.copy())])
@@ -2526,7 +2573,7 @@ impl DirectoryStore {
             }
         }
         _ = try self.db.execute("DELETE FROM listing_media WHERE id=? AND sha256=?", [Value.Text(id.copy()), Value.Text(intake.sha256.copy())])
-        let position = if what == MediaKind.Icon {
+        let position = if what != MediaKind.Gallery {
             0i64
         } else {
             let row = try self.db.query_one("SELECT coalesce(max(position),-1)+1 FROM listing_media WHERE id=? AND kind='gallery'", [Value.Text(id.copy())]) else fail StoreError.InvalidRecord
@@ -2700,11 +2747,12 @@ impl DirectoryStore {
         return true
     }
 
-    // In a transaction: the decision on `row`, and the approved icon an approved icon replaces.
+    // In a transaction: the decision on `row`, and the approved icon or trailer an approved one of
+    // its kind replaces.
     fn media_decided(self, row: MediaRow, approve: bool, reason: String?, admin: Owner, now: i64) -> (String, MediaType)? ! StoreError {
         var replaced: (String, MediaType)? = none
-        if approve and row.kind == MediaKind.Icon {
-            if let old = try self.db.query_one("SELECT sha256,type FROM listing_media WHERE id=? AND kind='icon' AND state='approved'", [Value.Text(row.id.copy())]) {
+        if approve and row.kind != MediaKind.Gallery {
+            if let old = try self.db.query_one("SELECT sha256,type FROM listing_media WHERE id=? AND kind=? AND state='approved'", [Value.Text(row.id.copy()), Value.Text(String(row.kind.name()))]) {
                 let digest = old[0].as_text() else fail StoreError.InvalidRecord
                 let ty = MediaType.of_ext(old[1].as_text() ?? String()) else fail StoreError.InvalidRecord
                 _ = try self.db.execute("DELETE FROM listing_media WHERE id=? AND sha256=?", [Value.Text(row.id.copy()), Value.Text(digest.copy())])
@@ -2823,13 +2871,28 @@ impl DirectoryStore {
         return try self.public.media_copy(digest, ty, limit)
     }
 
-    /// The staged file of the pending image `digest` whose preview token is `token`, or none.
+    /// The staged file of the pending image `digest` whose preview token is `token`, or none. A
+    /// trailer has no preview by token: `pending_trailer` checks who's asking.
     pub fn preview_media(self, token: String, digest: String, ty: MediaType) -> String? ! StoreError {
-        if try self.db.query_one("SELECT 1 FROM listing_media WHERE token=? AND sha256=? AND type=? AND state='pending'",
+        if try self.db.query_one("SELECT 1 FROM listing_media WHERE token=? AND sha256=? AND type=? AND state='pending' AND kind!='trailer'",
             [Value.Text(token.copy()), Value.Text(digest.copy()), Value.Text(String(ty.ext()))]) == none {
             return none
         }
         let path = self.staged_media(digest, ty)
+        return if try kind(path.copy()) == some(Kind.File) { some(path) } else { none }
+    }
+
+    /// The staged file of the plugin ID's pending trailer `digest`, for the ID's owner or an admin,
+    /// or none.
+    pub fn pending_trailer(self, id: String, digest: String, asker: Owner, admin: bool) -> String? ! StoreError {
+        if not admin and try self.owner(id.copy()) != some(asker.copy()) {
+            return none
+        }
+        if try self.db.query_one("SELECT 1 FROM listing_media WHERE id=? AND sha256=? AND kind='trailer' AND state='pending'",
+            [Value.Text(id.copy()), Value.Text(digest.copy())]) == none {
+            return none
+        }
+        let path = self.staged_media(digest, MediaType.Webm)
         return if try kind(path.copy()) == some(Kind.File) { some(path) } else { none }
     }
 
