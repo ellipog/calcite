@@ -24,7 +24,7 @@ import worldgen.interval.{Thrown}
 import worldgen.noise.{Layer, Stack, Volume}
 import worldgen.normal.{NormalNoise, read_parameters}
 import worldgen.providers.{Anchor, GenContext, anchor_field}
-import worldgen.sampler.{Context, Program, fill, ore_may_be_positive, sample, volume}
+import worldgen.sampler.{Context, Program, fill, ore_positive_y_range, sample, volume}
 import worldgen.temperature.{Temperatures}
 import worldgen.terrain.{Aquifer, Filled, Shape, UPGRADE_HEIGHT, UPGRADE_MIN_Y, clamped, reprime_wg_heightmaps, terrain_state, update}
 
@@ -577,6 +577,7 @@ struct OreBuffers {
     density: usize
     richness: usize
     gap: usize
+    pos_vol: Volume
     density_values: List<f32>
     any_positive: bool = true
 }
@@ -616,13 +617,18 @@ fn compile_rule(functions: mut Functions, rules: Rules, ctx: mut Context, c: mut
             let ds = try functions.sampler(rules.ores[k].density)
             var any_pos = false
             var dv = List<f32>()
-            if try ore_may_be_positive(functions.program, mut ctx, ds, c.narrowed) {
-                let sz = c.narrowed.size()
+            var pos_vol = c.narrowed
+            let (may_pos, pos_min_y, pos_max_y) = try ore_positive_y_range(functions.program, mut ctx, ds, c.narrowed)
+            if may_pos {
+                if pos_min_y != c.narrowed.min_y or pos_max_y != c.narrowed.min_y + c.narrowed.size_y {
+                    pos_vol = try volume(c.narrowed.size_x, pos_max_y - pos_min_y, c.narrowed.size_z, c.narrowed.min_x, pos_min_y, c.narrowed.min_z, c.narrowed.step_x, c.narrowed.step_y, c.narrowed.step_z)
+                }
+                let sz = pos_vol.size()
                 if sz < 0 {
                     fail Thrown { exception: "NegativeArraySizeException", message: "{sz}" }
                 }
                 dv = ctx.take_f32(usize.wrap(sz))
-                try fill(functions.program, mut ctx, ds, mut dv, c.narrowed)
+                try fill(functions.program, mut ctx, ds, mut dv, pos_vol)
                 let dlen = dv.len()
                 unsafe {
                     let dp = dv.as_ptr()
@@ -667,7 +673,7 @@ fn compile_rule(functions: mut Functions, rules: Rules, ctx: mut Context, c: mut
                 _ = try sample(functions.program, mut ctx, rs, c.narrowed.block_x(0), c.narrowed.block_y(0), c.narrowed.block_z(0))
             }
             let gs = try functions.sampler(rules.ores[k].gap)
-            c.ores[k] = OreBuffers { density: ds, richness: rs, gap: gs, density_values: dv, any_positive: any_pos }
+            c.ores[k] = OreBuffers { density: ds, richness: rs, gap: gs, pos_vol: pos_vol, density_values: dv, any_positive: any_pos }
         },
         _ => {},
     }
@@ -1339,20 +1345,105 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                         return
                     }
                 }
+                if let Condition.Water { offset, multiplier, add } = rules.conditions[condition] {
+                    let base = col.base
+                    var failing = col.take_spans()
+                    unsafe {
+                        let mp = col.made.as_mut_ptr()
+                        for s in spans {
+                            let r = usize(s.run)
+                            let water = col.water[r]
+                            if water == i32.MIN {
+                                var idx = usize.wrap(s.bottom - base)
+                                let end = usize.wrap(s.top - base)
+                                while idx <= end {
+                                    mp.add(idx).write(state)
+                                    idx += 1
+                                }
+                            } else {
+                                let level = water + offset + cur.depth * multiplier
+                                if add {
+                                    if col.top[r] + col.above[r] >= level {
+                                        var idx = usize.wrap(s.bottom - base)
+                                        let end = usize.wrap(s.top - base)
+                                        while idx <= end {
+                                            mp.add(idx).write(state)
+                                            idx += 1
+                                        }
+                                    } else {
+                                        failing.push(s)
+                                    }
+                                } else {
+                                    let hold_bot = s.bottom.max(level)
+                                    if s.top >= hold_bot {
+                                        var idx = usize.wrap(hold_bot - base)
+                                        let end = usize.wrap(s.top - base)
+                                        while idx <= end {
+                                            mp.add(idx).write(state)
+                                            idx += 1
+                                        }
+                                    }
+                                    let fail_top = s.top.min(level - 1)
+                                    if fail_top >= s.bottom {
+                                        failing.push(Span { run: s.run, top: fail_top, bottom: s.bottom })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    spans.clear()
+                    for s in failing {
+                        spans.push(s)
+                    }
+                    col.put_spans(failing)
+                    return
+                }
+                if let Condition.Preliminary = rules.conditions[condition] {
+                    let level = try min_surface(c, p, mut cur, mut ctx)
+                    let base = col.base
+                    var failing = col.take_spans()
+                    unsafe {
+                        let mp = col.made.as_mut_ptr()
+                        for s in spans {
+                            let hold_bot = s.bottom.max(level)
+                            if s.top >= hold_bot {
+                                var idx = usize.wrap(hold_bot - base)
+                                let end = usize.wrap(s.top - base)
+                                while idx <= end {
+                                    mp.add(idx).write(state)
+                                    idx += 1
+                                }
+                            }
+                            let fail_top = s.top.min(level - 1)
+                            if fail_top >= s.bottom {
+                                failing.push(Span { run: s.run, top: fail_top, bottom: s.bottom })
+                            }
+                        }
+                    }
+                    spans.clear()
+                    for s in failing {
+                        spans.push(s)
+                    }
+                    col.put_spans(failing)
+                    return
+                }
                 var holding = col.take_spans()
                 var failing = col.take_spans()
                 try split(rules, c, mat, p, mut biomes, mut cur, mut col, mut ctx, condition, spans, mut holding, mut failing)
-                if not holding.is_empty() {
-                    let base = col.base
-                    unsafe {
-                        let mp = col.made.as_mut_ptr()
-                        for s in holding {
-                            var idx = usize.wrap(s.bottom - base)
-                            let end = usize.wrap(s.top - base)
-                            while idx <= end {
-                                mp.add(idx).write(state)
-                                idx += 1
-                            }
+                if holding.is_empty() {
+                    col.put_spans(holding)
+                    col.put_spans(failing)
+                    return
+                }
+                let base = col.base
+                unsafe {
+                    let mp = col.made.as_mut_ptr()
+                    for s in holding {
+                        var idx = usize.wrap(s.bottom - base)
+                        let end = usize.wrap(s.top - base)
+                        while idx <= end {
+                            mp.add(idx).write(state)
+                            idx += 1
                         }
                     }
                 }
@@ -1373,10 +1464,6 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
             try split(rules, c, mat, p, mut biomes, mut cur, mut col, mut ctx, condition, spans, mut holding, mut failing)
             if holding.is_empty() {
                 col.put_spans(holding)
-                spans.clear()
-                for s in failing {
-                    spans.push(s)
-                }
                 col.put_spans(failing)
                 return
             }
@@ -1410,7 +1497,9 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                     return
                 }
             }
-            let first = if flat { nv.index(rx, 0, rz) } else { 0 }
+            let pv = c.ores[k].pos_vol
+            let first = if flat and c.ores[k].any_positive { pv.index(rx, 0, rz) } else { 0 }
+            let pv_top = pv.min_y + pv.size_y
             var rest = col.take_spans()
             for s in spans {
                 var any = false
@@ -1420,21 +1509,28 @@ fn apply_spans<B: BlockBiomes>(rules: Rules, tree: List<Rule>, c: Compiled, mat:
                         // The column's prefilled densities run up from its first, so the blocks
                         // of the span in the volume whose density is at most 0 are passed over
                         // together.
-                        var ry = y - nv.min_y
-                        if ry >= 0 and ry < nv.size_y {
-                            let stop = s.bottom.max(nv.min_y) - nv.min_y
+                        if y >= nv.min_y and y < nv.min_y + nv.size_y {
                             if not c.ores[k].any_positive {
-                                y = nv.min_y + stop - 1
+                                y = nv.min_y - 1
                                 continue
                             }
-                            ry = last_positive(c.ores[k].density_values, first, ry, stop)
-                            y = nv.min_y + ry
+                            if y >= pv_top {
+                                y = pv_top - 1
+                                continue
+                            }
+                            if y < pv.min_y {
+                                y = nv.min_y - 1
+                                continue
+                            }
+                            let stop = s.bottom.max(pv.min_y) - pv.min_y
+                            let ry = last_positive(c.ores[k].density_values, first, y - pv.min_y, stop)
+                            y = pv.min_y + ry
                             if ry < stop {
                                 continue
                             }
                         }
                     }
-                    let made = try ore_vein(rules.ores[k], c.ores[k], c.narrowed, rules.ore_random, p, cur.bx, y, cur.bz, mut ctx)
+                    let made = try ore_vein(rules.ores[k], c.ores[k], pv, rules.ore_random, p, cur.bx, y, cur.bz, mut ctx)
                     if made != NONE {
                         col.made[usize.wrap(y - col.base)] = made
                         any = true
@@ -2075,6 +2171,7 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, s
         }
     }
     var col_rule_marks = List<i32>()
+    var one_col = Runs.new(0, 1)
     for x in 0..16 {
         for z in 0..16 {
             let bx = (cx << 4) + x
@@ -2279,123 +2376,173 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, s
                     }
                 }
             } else if let cd = carving {
+                col_rule_marks.clear()
                 let col_xz = usize.wrap((z << 4) | x)
                 let air16 = u16.wrap(AIR_STATE)
-                var solid_above = 0
-                var fluid_height = i32.MIN
                 var carved_top = false
-                var run_i: usize = 0
                 let nruns_col = col.top.len()
                 let carve_any = cd.any
                 let carve_min_y = cd.min_y
                 let carve_max_y = cd.max_y
                 let carve_words_per_col = cd.words_per_col
                 let carve_base = usize.wrap((x << 4) | z) * carve_words_per_col
+                let max_col_y = noise_low + top_idx
                 unsafe {
                     let carve_bits = cd.bits.as_ptr()
-                    let noise_marks_ptr = noise_marks.as_ptr()
                     let states_ptr = f.states.as_mut_ptr()
                     let made_ptr = col.made.as_mut_ptr()
                     let flags_ptr = states.entries_ptr()
-                    var y = top_idx
-                    while y >= 0 {
-                        let by = noise_low + y
-                        let at = usize.wrap(by - level_min)
-                        let idx = (at << 8) | col_xz
-                        var carved = false
-                        if carve_any and by >= carve_min_y and by <= carve_max_y {
-                            let r = usize.wrap(by - carve_min_y)
-                            let word = carve_bits.add(carve_base + (r >> 6)).read()
-                            carved = (word & (1u64 << u64(r & 63))) != 0u64
+                    var prev_bot = i32.MIN
+                    for r in 0..nruns_col {
+                        let run_top = col.top[r]
+                        let run_bot = col.bottom[r]
+                        if carved_top and prev_bot != i32.MIN {
+                            // Across air/fluid gap `(run_top + 1)..=(prev_bot - 1)`, `carved_top`
+                            // stays true only if every gap block is carved.
+                            var gy = prev_bot - 1
+                            while gy > run_top {
+                                if not carve_any or gy < carve_min_y or gy > carve_max_y {
+                                    carved_top = false
+                                    break
+                                }
+                                let gr = usize.wrap(gy - carve_min_y)
+                                if (carve_bits.add(carve_base + (gr >> 6)).read() & (1u64 << u64(gr & 63))) == 0u64 {
+                                    carved_top = false
+                                    break
+                                }
+                                gy -= 1
+                            }
                         }
-                        let in_range = by >= w_low and by <= w_high
-                        let old_st = u32(states_ptr.add(idx).read())
-                        let old_flags = flags_ptr.add(usize(old_st)).read()
-                        // Consume any noise fluid mark at or above `by`.
-                        var has_nm_here = false
-                        while nm_idx < nm_len and (noise_marks_ptr.add(nm_idx).read() >> 32) == mark_col {
-                            let noise_mark = noise_marks_ptr.add(nm_idx).read()
-                            let nm_y = noise_low + noise_height - 1 - i32.wrap((noise_mark >> 16) & 0xFFFF)
-                            if nm_y > by {
-                                nm_idx += 1
-                                continue
+                        prev_bot = run_bot
+                        let fluid_height = col.water[r]
+                        let solid_base = col.above[r] + run_top
+                        let ceil_bot = col.ceiling_bottom[r]
+                        var at_y = run_top
+                        let fast_lo = run_bot.max(w_low)
+                        let fast_hi = run_top.min(w_high)
+                        while at_y > fast_hi and at_y >= run_bot {
+                            let at = usize.wrap(at_y - level_min)
+                            if made_ptr.add(at).read() != NONE {
+                                made_ptr.add(at).write(NONE)
                             }
-                            if nm_y == by {
-                                has_nm_here = true
-                                nm_idx += 1
-                            }
-                            break
+                            at_y -= 1
                         }
-                        if (old_flags & AIR) != 0 {
-                            solid_above = 0
-                            fluid_height = i32.MIN
-                            carved_top = carved_top and carved
-                        } else if (old_flags & FLUID) != 0 {
-                            if fluid_height == i32.MIN {
-                                fluid_height = by + 1
+                        while at_y >= fast_lo {
+                            let in_carve_range = carve_any and at_y >= carve_min_y and at_y <= carve_max_y
+                            var word: u64 = 0u64
+                            var chunk_lo = fast_lo
+                            if in_carve_range {
+                                let rb = usize.wrap(at_y - carve_min_y)
+                                let wi = rb >> 6
+                                word = carve_bits.add(carve_base + wi).read()
+                                let word_min_y = carve_min_y + i32.wrap(wi << 6)
+                                if word_min_y > chunk_lo {
+                                    chunk_lo = word_min_y
+                                }
+                            } else if carve_any and at_y > carve_max_y {
+                                let above_carve_lo = carve_max_y + 1
+                                if above_carve_lo > chunk_lo {
+                                    chunk_lo = above_carve_lo
+                                }
                             }
-                            if in_range and has_nm_here {
-                                mark(mut f, x, z, by)
-                            }
-                            carved_top = carved_top and carved
-                        } else {
-                            solid_above += 1
-                            while run_i + 1 < nruns_col and by < col.bottom[run_i] {
-                                run_i += 1
-                            }
-                            var block = made_ptr.add(at).read()
-                            made_ptr.add(at).write(NONE)
-                            if in_range {
-                                states_ptr.add(idx).write(air16)
-                                var skip_solid = false
-                                if carved and (block == NONE or not u32_in(cd.uncarvable, states.block_of(block))) {
-                                    if let shape = shape_opt {
-                                        if has_aquifer {
-                                            let sub = try aquifer.carved(functions.program, mut ctx, shape, bx, by, bz)
-                                            let sched = aquifer.schedules()
-                                            if let aq_block = sub {
-                                                carved_top = carved_top or (solid_above == 1)
-                                                if aq_block != AIR_STATE {
+                            if word == 0u64 and not carved_top {
+                                while at_y >= chunk_lo {
+                                    let at = usize.wrap(at_y - level_min)
+                                    let block = made_ptr.add(at).read()
+                                    if block != NONE {
+                                        made_ptr.add(at).write(NONE)
+                                        states_ptr.add((at << 8) | col_xz).write(u16.wrap(block))
+                                        if (flags_ptr.add(usize(block)).read() & FLUID) != 0 {
+                                            col_rule_marks.push(at_y)
+                                        }
+                                    } else {
+                                        states_ptr.add((at << 8) | col_xz).write(air16)
+                                    }
+                                    at_y -= 1
+                                }
+                            } else {
+                                while at_y >= chunk_lo {
+                                    let at = usize.wrap(at_y - level_min)
+                                    let idx = (at << 8) | col_xz
+                                    let carved = if word != 0u64 {
+                                        let rb = usize.wrap(at_y - carve_min_y)
+                                        (word & (1u64 << u64(rb & 63))) != 0u64
+                                    } else {
+                                        false
+                                    }
+                                    var block = made_ptr.add(at).read()
+                                    made_ptr.add(at).write(NONE)
+                                    var skip_solid = false
+                                    if carved and (block == NONE or not u32_in(cd.uncarvable, states.block_of(block))) {
+                                        if let shape = shape_opt {
+                                            if has_aquifer {
+                                                let sub = try aquifer.carved(functions.program, mut ctx, shape, bx, at_y, bz)
+                                                let sched = aquifer.schedules()
+                                                if let aq_block = sub {
+                                                    carved_top = carved_top or (solid_base - at_y == 1)
                                                     states_ptr.add(idx).write(u16.wrap(aq_block))
-                                                    if sched {
-                                                        mark(mut f, x, z, by)
+                                                    if aq_block != AIR_STATE and sched {
+                                                        col_rule_marks.push(at_y)
                                                     }
+                                                    skip_solid = true
                                                 }
-                                                skip_solid = true
                                             }
                                         }
                                     }
-                                }
-                                if not skip_solid {
-                                    if carved_top {
-                                        if block != NONE and states.block_of(block) == cd.dirt_block and root != NOTHING {
-                                            let ceil_bot = if run_i < nruns_col { col.ceiling_bottom[run_i] } else { by }
-                                            var one_col = Runs.new(by, 1)
-                                            one_col.add_with_ceiling(by, by, ceil_bot, 1, fluid_height)
-                                            var one_spans = one_col.spans()
-                                            try apply_spans(rules, tree, c, mat, functions.program, mut biomes, mut cur, mut one_col, mut ctx, root, mut one_spans)
-                                            block = one_col.made[0]
+                                    if not skip_solid {
+                                        if carved_top {
+                                            if block != NONE and states.block_of(block) == cd.dirt_block and root != NOTHING {
+                                                one_col.base = at_y
+                                                one_col.clear()
+                                                one_col.made[0] = NONE
+                                                one_col.add_with_ceiling(at_y, at_y, ceil_bot, 1, fluid_height)
+                                                var one_spans = one_col.spans()
+                                                try apply_spans(rules, tree, c, mat, functions.program, mut biomes, mut cur, mut one_col, mut ctx, root, mut one_spans)
+                                                block = one_col.made[0]
+                                                one_col.put_spans(one_spans)
+                                            }
+                                            carved_top = false
                                         }
-                                        carved_top = false
-                                    }
-                                    if block != NONE {
-                                        states_ptr.add(idx).write(u16.wrap(block))
-                                        if (flags_ptr.add(usize(block)).read() & FLUID) != 0 {
-                                            mark(mut f, x, z, by)
+                                        if block != NONE {
+                                            states_ptr.add(idx).write(u16.wrap(block))
+                                            if (flags_ptr.add(usize(block)).read() & FLUID) != 0 {
+                                                col_rule_marks.push(at_y)
+                                            }
+                                        } else {
+                                            states_ptr.add(idx).write(air16)
                                         }
                                     }
+                                    at_y -= 1
                                 }
                             }
                         }
-                        y -= 1
-                    }
-                    // Clear any remaining `col.made` entries for this column (if any existed outside `0..=top_idx`).
-                    for r in 0..nruns_col {
-                        var at_y = col.top[r]
-                        let bot_y = col.bottom[r]
-                        while at_y >= bot_y {
-                            made_ptr.add(usize.wrap(at_y - level_min)).write(NONE)
+                        while at_y >= run_bot {
+                            let at = usize.wrap(at_y - level_min)
+                            if made_ptr.add(at).read() != NONE {
+                                made_ptr.add(at).write(NONE)
+                            }
                             at_y -= 1
+                        }
+                    }
+                    // Merge noise fluid marks and carved/rule fluid marks in Y-descending order.
+                    var rmi: usize = 0
+                    let rm_len = col_rule_marks.len()
+                    while rmi < rm_len or (nm_idx < nm_len and (noise_marks[nm_idx] >> 32) == mark_col) {
+                        let has_nm = nm_idx < nm_len and (noise_marks[nm_idx] >> 32) == mark_col
+                        let nm_y = if has_nm { noise_low + noise_height - 1 - i32.wrap((noise_marks[nm_idx] >> 16) & 0xFFFF) } else { i32.MIN }
+                        let rm_y = if rmi < rm_len { col_rule_marks[rmi] } else { i32.MIN }
+                        if has_nm and (rmi >= rm_len or nm_y >= rm_y) {
+                            if nm_y <= max_col_y and nm_y >= w_low and nm_y <= w_high {
+                                let nm_at = usize.wrap(nm_y - level_min)
+                                let nm_st = u32(states_ptr.add((nm_at << 8) | col_xz).read())
+                                if (flags_ptr.add(usize(nm_st)).read() & FLUID) != 0 {
+                                    mark(mut f, x, z, nm_y)
+                                }
+                            }
+                            nm_idx += 1
+                        } else {
+                            mark(mut f, x, z, rm_y)
+                            rmi += 1
                         }
                     }
                 }
@@ -2434,7 +2581,7 @@ fn u32_in(list: List<u32>, value: u32) -> bool {
 fn compile(functions: mut Functions, mat: Materials, rules: Rules, ctx: mut Context, narrowed: Volume, preliminary: Volume) -> Compiled ! Thrown {
     var c = Compiled { narrowed: narrowed, preliminary_volume: preliminary, preliminary: 0, preliminary_thrown: none, ores: [] }
     for _ in 0..rules.ores.len() {
-        c.ores.push(OreBuffers { density: 0, richness: 0, gap: 0, density_values: [] })
+        c.ores.push(OreBuffers { density: 0, richness: 0, gap: 0, pos_vol: narrowed, density_values: [] })
     }
     var seen: List<bool> = [false; rules.rules.len()]
     var seen_conditions: List<bool> = [false; rules.conditions.len()]
