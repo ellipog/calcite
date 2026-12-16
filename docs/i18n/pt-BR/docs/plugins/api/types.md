@@ -172,6 +172,16 @@ Como um provedor assume um sistema do jogo.
 | `wrap` | 0 | Envolve o próximo provedor, que pode ser chamado com `provider_call_next`. As camadas são combinadas por ordem de prioridade. |
 | `replace` | 1 | Substitui completamente o sistema para seu alvo. Só um plugin vence por alvo. Conflitos são registrados no log e informados aos operadores pelo chat. |
 
+### WorldOpenState
+
+Estado da abertura de um mundo dinâmico na última barreira de tick.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `pending` | 0 | Ainda não foi publicado. |
+| `ready` | 1 | Publicado e disponível. |
+| `failed` | 2 | O mundo não foi aberto. |
+
 ### VirtualKind
 
 Os tipos de objetos que só existem em pacotes.

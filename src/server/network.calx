@@ -151,7 +151,9 @@ import server.layout.{Layout, Placed}
 import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
 import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FillRow, FullChange, Heard, Level, LevelEvent, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, collect_ticket_anchors, promotion_order, region_about, section_key}
-import server.link.{AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateRequest, Report, StreamOutcome, pack_publication}
+import server.link.{AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateRequest, Report, StreamOutcome, WorldOpen, WorldOpenOutcome, pack_publication}
+import server.play.{Dimension}
+import server.world_opens.{OpenedWorld, PinnedOpens, WorldOpens}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, needs_stamp, read_function, stamped}
 import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
 import server.log.{Entry, Level as LogLevel, Log, Look}
@@ -190,9 +192,9 @@ import std.crypto.{RsaPublicKey, X25519Key, compare_digest}
 import std.bytes.{hex as bytes_hex, put_u32_le, put_u64_le, u64_le}
 import std.hash.{Algorithm, digest}
 import std.net.{Conn, Event, Net, NetError, Address, Ip, Waker, close_socket}
-import std.process.{memory as process_memory, memory_limit as process_memory_limit, processors as process_processors}
+import std.process.{Command, current_exe, memory as process_memory, memory_limit as process_memory_limit, processors as process_processors}
 import std.pool.{workers}
-import std.env.{variable}
+import std.env.{args as program_args, variable}
 import std.thread
 import std.thread.{Task as ThreadTask}
 import std.panic.{Panic, isolate, isolate_owned}
@@ -210,7 +212,7 @@ import storage.progress.{ProgressFiles}
 import storage.poi.{PoiFormat}
 import storage.saved.{SavedFiles}
 import storage.store.{DimensionStores, RecordKind, RecordStore, StoreId, store_error, store_line}
-import std.fs.{current_dir, disk_usage, is_dir, is_file, make_dir, make_dir_all, read_text, remove_dir_all, set_current_dir, temp_dir, write as write_bytes}
+import std.fs.{disk_usage, is_dir, is_file, make_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write as write_bytes}
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{join as join_path, read_compressed, write_compressed}
 import storage.world_gen.{world_gen_id}
@@ -293,7 +295,7 @@ import world.tickets.{Ticket, TicketType, saved_id as tickets_id}
 import world.weather.{RAIN_DELAY_MAX, RAIN_DELAY_MIN, RAIN_DURATION_MAX, RAIN_DURATION_MIN, THUNDER_DURATION_MAX, THUNDER_DURATION_MIN, WeatherLevels, advance as advance_weather, between as weather_between, joining as weather_joining, saved_id as weather_id}
 import world.flat.{SURFACE_Y}
 import world.brewing.{brewing_data, potions_match}
-import world.furnace.{furnace_data, furnace_slots, input_set}
+import world.furnace.{furnace_data, furnace_slots, input_set, is_item_enabled}
 import world.precipitation.{Precipitation}
 import world.random_ticks.{BlockRandom, RandomTicks}
 import worldgen.temperature.{Temperatures}
@@ -5479,6 +5481,10 @@ pub struct Network {
     // What plugins took between the last tick's close and this tick's start, which `tick_took`
     // keeps apart from the tick's own (CAL-1733).
     plugin_between: u64 = 0
+    pending_worlds: Map<String, Dimension>? = none
+    pinned_opens: PinnedOpens? = none
+    refused_world_opens: List<u64> = []
+    dynamic_handles: Map<usize, u64> = Map<usize, u64>()
     // The trace `debug function` writes as the queue runs, `ExecutionContext.tracer` (CAL-363).
     tracer: Trace? = none
     // The `fetchprofile` lookups waiting on Mojang's services (CAL-363).
@@ -12012,6 +12018,7 @@ impl Network {
         if self.logins_waiting { self.pre_auth_waiting(now) }
         self.work_gate.ticked()
         self.ticked(now)
+        self.dispatch_world_opens()
         self.record_starts()
         self.management_turn()
     }
@@ -12286,6 +12293,7 @@ impl Network {
         // The frame callbacks read is made afresh in each tick (CAL-2160).
         self.tick_callbacks = none
         self.link.tick(now)
+        self.cut_world_opens()
         self.settle_plugin_terrain()
         self.services.tick(now, mut self.logs, mut self.link)
         self.authenticate()
@@ -23347,6 +23355,13 @@ impl Network {
         // (CAL-1737) is recorded, and a replay forces it: a host replacing another carries on
         // with its verdicts and its tape.
         var next = host
+        if self.pending_worlds != none {
+            next.bindings.world_opens = some(Shared(WorldOpens()))
+            if let old = self.driver.value {
+                next.bindings.world_opens = old.host.bindings.world_opens.copy()
+                next.world_open_requests = old.host.world_open_requests.copy()
+            }
+        }
         // Its plugins' loads ran before any tick, so they're no tick's (CAL-1733).
         next.forget_tick()
         if let old = mut self.driver.value {
@@ -25554,9 +25569,154 @@ impl Network {
     fn plugin_worlds(self) -> List<(u64, String)> {
         var worlds = List<(u64, String)>()
         for d in 0..self.world.dims.len() {
-            worlds.push((AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw, self.world.dims[d].id.to_string()))
+            let raw = self.dynamic_handles.get(d) ?? AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw
+            worlds.push((raw, self.world.dims[d].id.to_string()))
         }
         return worlds
+    }
+
+    pub fn pinned_world_opener(mut self, dimensions: own Map<String, Dimension>, worker: own PinnedOpens?) {
+        self.pending_worlds = some(dimensions)
+        self.pinned_opens = worker
+        if let d = mut self.driver.value { d.host.bindings.world_opens = some(Shared(WorldOpens())) }
+    }
+
+    fn cut_world_opens(mut self) {
+        if self.pending_worlds == none { return }
+        let tick = self.link.tick_count()
+        if self.link.replaying() {
+            while let record = self.link.next_world_open(tick) {
+                self.settle_world_open(record, none)
+            }
+            return
+        }
+        var outcomes = Deque<OpenedWorld>()
+        if let worker = mut self.pinned_opens {
+            while let result = worker.replies.next() { outcomes.push_last(result) }
+        }
+        while let answer = outcomes.pop_first() {
+            let record = WorldOpen { request: answer.sequence, tick: tick, outcome: answer.outcome.copy() }
+            self.link.world_open(record)
+            self.settle_world_open(record.copy(), answer.stores)
+        }
+        let refused = self.refused_world_opens.copy()
+        self.refused_world_opens.clear()
+        for sequence in refused {
+            let record = WorldOpen { request: sequence, tick: tick, outcome: WorldOpenOutcome.Failed("no pinned opener for that world") }
+            self.link.world_open(record)
+            self.settle_world_open(record.copy(), none)
+        }
+    }
+
+    fn dispatch_world_opens(mut self) {
+        if self.pending_worlds == none { return }
+        let requests = if let d = mut self.driver.value {
+            let queued = d.host.world_open_requests.copy()
+            d.host.world_open_requests.clear()
+            queued
+        } else { return }
+        if self.link.replaying() { return }
+        for open in requests {
+            if self.pending_worlds!.contains(open.name.to_string()) {
+                if let worker = mut self.pinned_opens {
+                    worker.requests.send(open.copy())
+                    continue
+                }
+            }
+            self.refused_world_opens.push(open.sequence)
+        }
+    }
+
+    fn settle_world_open(mut self, record: own WorldOpen, stores: own DimensionStores?) {
+        let current = self.driver.value!.host.bindings.world_opens.copy()!
+        let name = current.value.pending(record.request) else {
+            self.link.world_open_mismatch(record.request)
+            return
+        }
+        var published: usize? = none
+        if let WorldOpenOutcome.Ready(_) = record.outcome {
+            let dim = if let dims = mut self.pending_worlds { dims.remove(name.to_string()) } else { none }
+            let template = dim else {
+                self.link.world_open_mismatch(record.request)
+                return
+            }
+            published = some(self.publish_world(record.request, template, stores))
+        }
+        var state = current.value.copy()
+        assert(state.settle(record, published))
+        if let d = mut self.driver.value { d.host.bindings.world_opens = some(Shared(state)) }
+    }
+
+    fn publish_world(mut self, sequence: u64, dimension: own Dimension, stores: own DimensionStores?) -> usize {
+        let d = self.world.dims.len()
+        var dim = dimension
+        let key = dim.id.to_string()
+        var level = Level.new(self.world.settings.server_view(), self.world.settings.simulation_distance)
+        level.set_player_loads(usize.wrap(self.world.settings.player_chunk_loads))
+        level.hold_light_steps(self.world.settings.rig_gate)
+        level.set_dimension(d, key.copy())
+        level.set_bounds(dim.min_y, dim.height, self.world.settings.hashed_seed)
+        level.set_flat_light(dim.ground.light())
+        level.entities_load = true
+        level.sea = dim.sea_level
+        level.game_time = self.world.game_time
+        level.clocks = self.clock_totals()
+        let seed = level_random_seed(self.world.seed, dim.id)
+        level.set_random(TapedRandom.new(seed))
+        dim.block_random.value = i32.wrap(seed)
+        if let ground = dim.ground.take_chunk() { level.ground(ground) }
+        var store_jobs: ChunkJobs? = none
+        var entity_jobs: EntityJobs? = none
+        var poi_jobs: EntityJobs? = none
+        let context = dim.context.copy()
+        if let pinned = stores {
+            var held = pinned
+            if let ok(waker) = self.link.waker() {
+                if let c = context {
+                    if let chunks = held.take(RecordKind.Chunk) {
+                        var jobs = ChunkJobs.with_store(chunks, c.copy(), dim.gen.copy(), waker, self.world.settings.chunk_workers)
+                        if self.link.recording() { jobs.hand_back_looks() }
+                        store_jobs = some(jobs)
+                    }
+                }
+                let compression = if let c = context { c.compression } else { Compression.Deflate }
+                if let entities = held.take(RecordKind.Entities) {
+                    entity_jobs = some(EntityJobs.entities_with_store(entities, compression, waker, self.link.recording()))
+                }
+                if let format = self.world.registries {
+                    if let ok(_) = PoiFormat.new(format.value) {
+                        if let poi = held.take(RecordKind.Poi) {
+                            poi_jobs = some(EntityJobs.with_store(poi, compression, waker))
+                        }
+                    }
+                }
+            }
+            while self.stores.len() < d { self.stores.push(DimensionStores.empty()) }
+            while self.in_instance.len() < d { self.in_instance.push(false) }
+            self.in_instance.push(true)
+            self.stores.push(held)
+        }
+        if let c = context {
+            let (village, bee_home) = self.poi_tags()
+            level.set_poi_tags(village, bee_home)
+            if self.link.recording() or self.link.replaying() { level.set_settled_saving(false) }
+            level.open(store_jobs, c.copy(), dim.gen.copy())
+            level.place_with(dim.place_gen.copy())
+            if self.link.replaying() { level.light_as_recorded() }
+        }
+        let format = if let registries = self.world.registries {
+            match PoiFormat.new(registries.value) { ok(f) => some(f), err(_) => none }
+        } else { none }
+        level.open_pois(poi_jobs, self.link.replaying(), format)
+        self.world.dims.push(dim)
+        self.levels.push(level)
+        if let given = entity_jobs {
+            var entities = self.take_entities(d)
+            entities.jobs = some(given)
+            self.put_entities(d, entities)
+        }
+        self.dynamic_handles.insert(d, WorldOpens.handle(sequence).raw)
+        return d
     }
 
     fn has_plugin_services(self) -> bool {
@@ -34278,7 +34438,8 @@ impl Network {
     // predicted by their client, `drop(stack, true, PREDICTED)`, where they've not thrown too
     // much lately, `dropSpamThrottler`, else it's let be with a warning (CAL-496). Every
     // component type's stream is read (D365); a stack whose component's codec Calcite can't find
-    // all the same is let be, with a warning, where vanilla has no such case (CAL-709).
+    // all the same is let be, with a warning, where vanilla has no such case (CAL-709). A stack
+    // whose item the world's features keep off is let be (26.4).
     fn creative_slot(mut self, con: mut Connection, c: ServerboundSetCreativeModeSlot) -> bool {
         var stack: Tag? = none
         var kept = false
@@ -34305,6 +34466,9 @@ impl Network {
             },
         }
         if not con.player.abilities.instabuild {
+            return true
+        }
+        if not is_item_enabled(stack.copy(), self.levels[con.player.dim].features) {
             return true
         }
         let slot = i32(c.slot)
@@ -77427,7 +77591,8 @@ impl Network {
     // with what the hand held as it was used (CAL-143), `swingAndResetAttackStrength`: where their
     // swing state lets it start, their attack strength from 0 again (CAL-186). Any other use that
     // took the click but one without a swing, `CONSUME`, is one the client predicted, `SUCCESS`,
-    // swung for those who see them, not them (CAL-285).
+    // swung for those who see them, not them (CAL-285). What the hand holds whose item the
+    // world's features keep off does nothing (26.4).
     fn use_item_on(mut self, con: mut Connection, u: ServerboundUseItemOn) -> bool {
         if u.sequence < 0 {
             self.suppress("use_item_on", "net.minecraft.network.protocol.game.ServerboundUseItemOnPacket", "java.lang.IllegalArgumentException: Expected packet sequence nr >= 0")
@@ -77437,6 +77602,9 @@ impl Network {
             con.player.ack = u.sequence
         }
         let hand = if u.hand == 1 { 1 } else { 0 }
+        if not is_item_enabled(held_in(con, hand), self.levels[con.player.dim].features) {
+            return true
+        }
         let (x, y, z) = (u.pos.x, u.pos.y, u.pos.z)
         if not in_reach(con.player.attributes, con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z, x, y, z) {
             return true
@@ -83100,12 +83268,16 @@ impl Network {
         self.try_pick(mut con, s)
     }
 
-    // `tryPickItem` (CAL-446): the first of the inventory's 36 slots with the same item and
-    // components, `findSlotMatchingItem`, held where it's on the hotbar, else swapped into the
-    // hotbar slot `getSuitableHotbarSlot` gives and held, `pickSlot`; none, a player with infinite
-    // materials gets it there, what was there moved to the first free slot, `addAndPickItem`.
+    // `tryPickItem` (CAL-446): a stack whose item the world's features keep off is let be; the
+    // first of the inventory's 36 slots with the same item and components,
+    // `findSlotMatchingItem`, held where it's on the hotbar, else swapped into the hotbar slot
+    // `getSuitableHotbarSlot` gives and held, `pickSlot`; none, a player with infinite materials
+    // gets it there, what was there moved to the first free slot, `addAndPickItem`.
     // Then the slot they hold sent, `ClientboundSetHeldSlot`, and the inventory's changes.
     fn try_pick(mut self, con: mut Connection, stack: Tag) {
+        if not is_item_enabled(some(stack.copy()), self.levels[con.player.dim].features) {
+            return
+        }
         if let items = self.packet_items {
             if not items.fits_in_save(stack, PLAYER_STACK_DEPTH) {
                 return
@@ -87401,12 +87573,15 @@ impl Network {
         return none
     }
 
-    // Whether what's in the player's main hand has the charge to attack with,
-    // `cannotAttackWithItem` with 5 ticks more (D416): its `minimum_attack_charge`, where it has
-    // one, no more than their strength would be by then.
+    // Whether what's in the player's main hand may attack: its item the world's features keep on
+    // (26.4), and the charge to attack with, `cannotAttackWithItem` with 5 ticks more (D416): its
+    // `minimum_attack_charge`, where it has one, no more than their strength would be by then.
     fn charged(self, con: Connection) -> bool {
-        let items = self.items else return true
         let s = held_in(con, 0) else return true
+        if not is_item_enabled(some(s.copy()), self.levels[con.player.dim].features) {
+            return false
+        }
+        let items = self.items else return true
         let need = items.component(s, String("minecraft:minimum_attack_charge")) else return true
         let required = need.number_float() ?? 0.0f32
         let optimistic = (f32.nearest(f64(con.player.attack_ticker + 5))) / strength_delay(con)
@@ -92149,7 +92324,8 @@ impl Network {
     // infinite materials; and a use the server swings for, `SUCCESS_SERVER`, swings the player's
     // arm for them too and for those who see them, with what the hand held as it was used. Their
     // idle time's from now, `resetLastActionTime` (CAL-356); `play_packet` sends it here only
-    // once their client's loaded, `hasClientLoaded` (D423).
+    // once their client's loaded, `hasClientLoaded` (D423). What the hand holds whose item the
+    // world's features keep off does nothing (26.4).
     fn interact_with(mut self, con: mut Connection, p: ServerboundInteract) -> bool {
         if is_fake_id(p.entity_id) and self.fake_click(mut con, p.entity_id, some(p.copy())) { return true }
         self.acted(mut con)
@@ -92157,6 +92333,9 @@ impl Network {
         con.player.shift = secondary
         con.player.entity_data.set_flag(SHARED_FLAGS, CROUCHING_FLAG, secondary)
         let hand = if p.hand == 1 { 1 } else { 0 }
+        if not is_item_enabled(held_marked(con, hand), self.levels[con.player.dim].features) {
+            return true
+        }
         // `Player.interactOn` (26.4): non-spectators return `PASS` when the held item is on cooldown.
         if con.player.mode != GameType.Spectator {
             if let held = held_marked(con, hand) {
@@ -111641,6 +111820,12 @@ impl Network {
         self.levels[d].experimental_redstone = on
     }
 
+    /// For tests: the feature flags on in the level `d`, as a world with
+    /// `enabled_features` has them (CAL-1422).
+    pub fn set_features_for_test(mut self, d: usize, features: u32) {
+        self.levels[d].features = features
+    }
+
     pub fn set_block_pending_for_test(mut self, d: usize, x: i32, y: i32, z: i32, state: u32) -> bool {
         return self.levels[d].set_block_limited(x, y, z, state, 2 | 256, UPDATE_LIMIT)
     }
@@ -119618,7 +119803,8 @@ impl Network {
         }
         let hand = if u.hand == 1 { 1 } else { 0 }
         self.acted(mut con)
-        if held_in(con, hand) == none {
+        let held = held_in(con, hand) else return true
+        if not is_item_enabled(some(held.copy()), self.levels[con.player.dim].features) {
             return true
         }
         let y_rot = wrap_degrees(u.y_rot)
@@ -138941,10 +139127,35 @@ fn connected_server(net: Net) -> (Network, Conn, Conn) {
 
 @test
 fn worker_panic_on_wake() {
-    // Each @test has its own process. Keep the contained crash report out of the server's files.
-    let original = current_dir()!
-    let folder = temp_dir()!
-    set_current_dir(folder)!
+    let child = String("worker_panic_on_wake")
+    if program_args() == [child.copy()] {
+        check_worker_panic_on_wake()
+        return
+    }
+
+    // isolate_owned leaves the panicking job allocated. The batched leak check counts it (CLX-716).
+    let exe = current_exe()
+    let tests = Command.new(exe.copy()).output()!
+    assert(tests.status.success(), "listing network tests: {tests.error_text()}")
+    let names = tests.text().lines()
+    for (i, name) in names.enumerate() {
+        if name.trim() != child { continue }
+        let folder = temp_dir()!
+        let out = match Command.new(exe.copy()).args(["--calx-test={i}", child.copy()]).dir(folder.copy()).timeout(15000).output() {
+            ok(o) => o,
+            err(e) => {
+                remove_dir_all(folder)!
+                panic("starting codec wake test subprocess: {e}")
+            },
+        }
+        remove_dir_all(folder)!
+        assert(out.status.success(), "codec wake test subprocess: {out.status}\n{out.text()}{out.error_text()}")
+        return
+    }
+    panic("worker_panic_on_wake is missing from the network test list")
+}
+
+fn check_worker_panic_on_wake() {
     let net = Net.new()!
     let (network, conn, client) = connected_server(net)
     var server = network
@@ -138982,8 +139193,6 @@ fn worker_panic_on_wake() {
     assert(server.codec_panics != Budget.new(Site.PacketEncode))
     let logs = server.take_logs()
     assert(logs.len() == 1 and logs[0].message.contains("Contained a panic at packet_encode") and logs[0].message.contains("its report is at"))
-    set_current_dir(original)!
-    remove_dir_all(folder)!
 }
 
 fn ticking_server(net: Net) -> (Network, usize) {

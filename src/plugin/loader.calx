@@ -41,7 +41,7 @@ import server.saving.{Save, Saving}
 import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.resource_assets.{Assets, local_data_hash, snapshot as snapshot_assets}
-import plugin.host.{PermissionSubject, services_at}
+import plugin.host.{PermissionSubject, StorageClaim, services_at}
 import plugin.host.{BlockWrite, Effects, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, SpawnOrder, WorldgenCall, WorldgenContinuation}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
@@ -90,6 +90,7 @@ import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import server.crash.{push_plugin_context}
 import server.i18n.{Locale}
+import server.world_opens.{OpenRequest}
 import std.env.{os}
 import std.fs.{FileLock, kind as file_kind, list, read_text}
 import std.panic.{Panic, isolate, pop_context}
@@ -375,6 +376,7 @@ pub struct Plugin {
     /// table adds a pointer to what each call copies, not 88 bytes.
     pub stats: Box<PluginStats>
     permission_priority: i32? = none
+    storage: Map<String, StorageClaim> = Map<String, StorageClaim>()
     worldgen: bool = false
     // Whether it claimed a mob type's AI (CAL-1568).
     mob_ai: bool = false
@@ -2278,6 +2280,7 @@ fn compound_of(input: List<u8>) -> JavaHashMap<String, Tag> {
 /// The plugins, loaded or not, and everything else the host keeps about them.
 @handle
 pub struct PluginHost {
+    pub world_open_requests: List<OpenRequest> = []
     pub player_changes: List<(usize, PlayerChange)> = []
     /// The entities the calls spawned, in the order they spawned them, which the network adds
     /// after the call (CAL-1592).
@@ -2881,6 +2884,7 @@ impl PluginHost {
             }
             if let registration = out.effects.load.take() {
                 p.permission_priority = registration.permission_priority
+                p.storage = registration.storage.copy()
                 p.worldgen = not registration.worldgen.is_empty() or not registration.worldgen_stages.is_empty()
                 if not registration.worldgen.is_empty() {
                     self.generation_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.worldgen.copy() })
@@ -3270,6 +3274,20 @@ impl PluginHost {
             if p.mob_ai and p.enabled { return true }
         }
         return false
+    }
+
+    /// Finds the one enabled plugin that offers negotiated storage for this exact target.
+    pub fn storage_provider(self, target: String) -> (usize, StorageClaim) ! String {
+        var found: (usize, StorageClaim)? = none
+        for i in 0..self.plugins.len() {
+            if not self.plugins[i].enabled { continue }
+            if let claim = self.plugins[i].storage.get(target) {
+                if found != none { fail "more than one storage provider claims {target}" }
+                found = some((i, claim))
+            }
+        }
+        let offer = found else fail "no negotiated storage provider claims {target}"
+        return offer
     }
 
     /// Each mob type whose AI an enabled plugin runs, in name order: the type, the plugin's
@@ -3753,6 +3771,17 @@ impl PluginHost {
         if out.effects.invalidate { self.permissions_changed() }
         if not out.effects.posts.is_empty() { self.posts.extend(out.effects.posts) }
         if not out.effects.blocks.is_empty() { self.block_writes.extend(out.effects.blocks) }
+        if not out.effects.world_opens.is_empty() {
+            if let active = self.bindings.world_opens.copy() {
+                var opens = active.value.copy()
+                for request in out.effects.world_opens {
+                    let committed = opens.request(request.name, request.settings.copy()) else panic("a staged world request conflicts at commit")
+                    assert(committed.handle.raw == request.handle.raw)
+                    self.world_open_requests.push(committed)
+                }
+                self.bindings.world_opens = some(Shared(opens))
+            }
+        }
         // A change a service made stays its plugin's, so it can undo it and loses it on a disable.
         for (owner, change) in ordered_players(out.effects, i) {
             self.bindings.project_player(change)
@@ -6232,6 +6261,7 @@ impl PluginHost {
         if was_rules { self.rules_policy.remove(i) }
         if let reg = registration {
             fresh.permission_priority = reg.permission_priority
+            fresh.storage = reg.storage.copy()
             fresh.mob_ai = not reg.mob_ai.is_empty()
             if fresh.mob_ai {
                 var place = 0usize
