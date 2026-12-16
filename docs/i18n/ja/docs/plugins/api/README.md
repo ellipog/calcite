@@ -94,6 +94,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `global` | 2 | `GlobalCtx` | 単一スレッドで動くグローバルフェーズです。ロードとアンロード、`@every` タイマー、グローバルインスタンスへのメッセージ、コンソールコマンドを処理します。リージョンとはメッセージを通じてのみ通信します。 |
 | `worldgen` | 3 | `WorldgenCtx` | チャンクのワーカースレッドで生成ステージやチャンクストレージの呼び出しを処理します。状態を持たず、ワールドシード、プラグイン、チャンク、ステージからシードを決めるため、順不同かつ並列に実行できます。 |
 | `net` | 4 | `NetCtx` | 接続のネットワーク処理です。リージョンのティック前または外で、ステータスの ping、ログイン、設定、生パケット、カスタムペイロードを処理します。 |
+| `storage` | 5 | `StorageCtx` | 固定されたプロバイダーインスタンスのストレージワーカーです。ストアハンドルは他の呼び出しでは無効です。 |
 
 ## コンテキストトークン {#context-tokens}
 
@@ -184,7 +185,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register` |
 | `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add`, `path_malus_set`, `path_block_type_set`, `provider_claim_ops`, `worldgen_claim` |
-| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state` |
+| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync` |
 | `console` | `command_run_console` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |
