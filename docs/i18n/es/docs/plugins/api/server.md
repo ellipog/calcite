@@ -1,0 +1,131 @@
+---
+title: Servidor, tiempo y números aleatorios
+description: Funciones de calcite_v1 del grupo de servidor.
+---
+
+# Servidor, tiempo y números aleatorios
+
+Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
+
+Tiempo de juego, hora real del tick, directorio de jugadores, mensajes generales y flujos aleatorios deterministas del plugin (D44).
+
+## server_tick
+
+Ticks desde la creación del mundo, el tiempo de juego de vanilla.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 10 | 1.0 | region, global, worldgen, net | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_tick(uint64_t ctx, int64_t* out);
+```
+
+Resultado: `i64`. El tiempo de juego.
+
+## server_now_millis
+
+La hora real, leída una vez al inicio del tick y guardada en el registro de entradas. Todas las llamadas del tick ven la misma hora y `--replay` la reproduce (D44).
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 11 | 1.0 | region, global, net | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_now_millis(uint64_t ctx, int64_t* out);
+```
+
+Resultado: `i64`. Milisegundos desde la época Unix.
+
+## server_players
+
+El directorio de jugadores al comienzo del tick, en un orden fijo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 12 | 1.0 | region, global, net | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_players(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: [`layouts:PlayerInfo`](types.md#playerinfo). Un registro por jugador conectado.
+
+## server_broadcast
+
+Envía un mensaje del sistema a todos los jugadores conectados o a los que tengan un permiso. Se distribuye en la barrera del mismo tick.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 13 | 1.0 | region, global | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_broadcast(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, const uint8_t* permission_ptr, size_t permission_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `text` | `bytes` | El mensaje como componente de texto NBT. |
+| `permission` | `str` | El nodo de permiso requerido, o vacío para enviar a todos. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## server_protocol
+
+La versión del protocolo que usa el servidor.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 14 | 1.0 | region, global, worldgen, net | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_protocol(uint64_t ctx, uint32_t* out);
+```
+
+Resultado: `u32`. El número de versión del protocolo.
+
+## server_game_version
+
+La versión de Minecraft que ejecuta el servidor, por ejemplo `26.4`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 15 | 1.0 | region, global, worldgen, net | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_game_version(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `str`. El nombre de la versión.
+
+## random_u64
+
+El siguiente valor del flujo aleatorio del plugin en esta región, instancia global o etapa del chunk, con semilla determinista (D44).
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 16 | 1.0 | region, global, worldgen | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_random_u64(uint64_t ctx, uint64_t* out);
+```
+
+Resultado: `u64`. 64 bits aleatorios.
+
+## random_bytes
+
+Bytes del mismo flujo que `random_u64`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 17 | 1.0 | region, global, worldgen | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_random_bytes(uint64_t ctx, uint32_t len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `len` | `u32` | El número de bytes. |
+
+Resultado: `bytes`. `len` bytes aleatorios.

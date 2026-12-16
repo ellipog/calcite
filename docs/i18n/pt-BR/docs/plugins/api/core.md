@@ -1,0 +1,191 @@
+---
+title: Núcleo
+description: Funções de calcite_v1 do grupo principal.
+---
+
+# Núcleo
+
+Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
+
+Versão da ABI, recursos, capacidades, erros, logs e entrada e saída da invocação atual.
+
+## abi_version
+
+A versão da ABI do host. Um plugin compilado para uma versão secundária mais recente verifica os recursos antes de usar funções adicionadas desde então.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 1.0 | region, global, worldgen, net | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_abi_version(uint64_t ctx, uint32_t* out);
+```
+
+Resultado: `u32`. A versão como `major << 16 | minor`.
+
+## has_feature
+
+Se o host oferece um recurso (`host.has(feature)`).
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 1.0 | region, global, worldgen, net | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_has_feature(uint64_t ctx, uint32_t feature);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `feature` | `u32` | O bit do recurso. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## has_capability
+
+Se uma capacidade foi concedida a este plugin.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 2 | 1.0 | region, global, worldgen, net | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_has_capability(uint64_t ctx, uint32_t capability);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `capability` | `u32` | O bit da capacidade. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## last_error
+
+O motivo da falha da última chamada nesta invocação, em texto para logs e mensagens.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 3 | 1.0 | region, global, worldgen, net | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_last_error(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `str`. A mensagem, vazia se nenhuma chamada falhou.
+
+## log
+
+Escreve uma linha no log do servidor com o nome do plugin.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 4 | 1.0 | region, global, worldgen, net | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_log(uint64_t ctx, uint32_t level, const uint8_t* message_ptr, size_t message_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `level` | [`enum:LogLevel`](types.md#loglevel) | O nível de gravidade da linha. |
+| `message` | `str` | A linha do log. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## plugin_id
+
+O ID do plugin, de seu `plugin.toml`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 5 | 1.0 | region, global, worldgen, net | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_plugin_id(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `str`. O identificador.
+
+## invocation_input
+
+A entrada da chamada atual do host, conforme seu `CallKind`. O plugin busca a entrada, de modo que o host nunca escreve na memória do plugin sem solicitação.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 6 | 1.0 | region, global, worldgen, net | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_invocation_input(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. A entrada.
+
+## invocation_output
+
+Define a saída da chamada atual do host: o resultado de uma operação de provedor ou chamada de serviço, ou as sugestões de um comando.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 7 | 1.0 | region, global, worldgen, net | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_invocation_output(uint64_t ctx, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `data` | `bytes` | A saída, que substitui qualquer valor anterior. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## scratch_read
+
+Lê até `len` bytes de um buffer temporário a partir de `offset`, para recuperar resultados grandes em partes.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 8 | 1.0 | region, global, worldgen, net | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_scratch_read(uint64_t ctx, uint64_t buffer, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `buffer` | [`handle:scratch`](README.md#handles) | O buffer. |
+| `offset` | `u64` | O primeiro byte a ler. |
+| `len` | `u32` | O número máximo de bytes a ler. |
+
+Resultado: `bytes`. Até `len` bytes a partir de `offset`, ou vazio se `offset` estiver no fim ou além dele.
+
+## scratch_free
+
+Libera um buffer temporário antes do fim da invocação, que o liberaria de qualquer forma.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 9 | 1.0 | region, global, worldgen, net | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_scratch_free(uint64_t ctx, uint64_t buffer);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `buffer` | [`handle:scratch`](README.md#handles) | O buffer. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## take_result
+
+Retorna o resultado completo da última chamada desta invocação cujo retorno `str`, `bytes` ou de layout não coube no buffer e foi guardado pelo host. Não é preciso repetir a chamada. Retorna `not_found` se não houver resultado guardado. Os bytes pertencem à invocação: são limpos quando cabem no buffer, mantidos se ele for pequeno demais e descartados ao fim da invocação.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 135 | 1.0 | region, global, worldgen, net | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Os bytes do resultado guardado.

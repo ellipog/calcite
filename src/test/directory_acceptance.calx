@@ -9,8 +9,10 @@ module test.directory_acceptance
 // public until it's published; an update from CI stays private while pending and after
 // rejection, with the last approved release still installed and offered, and its verified build
 // badge doesn't skip review; a published update is
-// offered and installed; and a revoke takes a release out of installs and updates, the last
-// approved one staying. A port's listing and signed entry give each supported combination's
+// offered and installed; a takedown (CAL-2284) takes a release out of listings, storage,
+// installs and updates, a server that has it installed being told, and the last approved one is
+// served again; and a revoke does the same but keeps the bytes. A port's listing and signed
+// entry give each supported combination's
 // server and player requirements, the original project's page, its authors and the port's
 // maintainers apart, the license or permission, and its status, unofficial until a review
 // confirms it official.
@@ -128,6 +130,11 @@ fn decide(port: u16, admin: List<Header>, sha: String, body: str) {
 
 fn publish(port: u16, admin: List<Header>, sha: String) {
     changed(port, admin, "/api/v1/admin/publish/{sha}", "")
+}
+
+fn take_down(port: u16, admin: List<Header>, sha: String, reason: str) {
+    let resp = send("POST", port, "/api/v1/admin/takedown/{sha}", admin, "\{\"reason\":\"{reason}\"\}".to_bytes())
+    check(resp.status == 200, "takedown: HTTP {resp.status}, {String.from_utf8(resp.body.copy()) ?? String()}")
 }
 
 fn revoke(port: u16, admin: List<Header>, sha: String) {
@@ -300,9 +307,15 @@ fn round(port: u16, admin: List<Header>, mine: List<Header>, gh: FakeGitHub, p: 
     refused(send("POST", port, String("/api/v1/uploads"), mine.copy(), p.bundle("1.0.0", "a replacement")), 409, "refused", "uploading other bytes of an approved version")
     refused(from_ci(port, gh, "{jti}-1", p.bundle("1.0.0", "a replacement from CI")), 409, "refused", "the same from CI")
     check(not listed(port).contains(id.copy()), "an approved release listed before it's published")
+    let page = "/api/v1/publishers/github/{PUBLISHER}"
+    refused(send("GET", port, page.copy(), [], []), 404, "not_found", "a publisher page before a listing")
     kept_private(client.copy(), port, id.copy(), "1.0.0", first_sha.copy(), "approved, not published")
     publish(port, admin.copy(), first_sha.copy())
     check(listed(port).contains(id.copy()) and indexed(port).contains("{id} 1.0.0 {first_sha}"), "published: listed and indexed")
+    let shown = send("GET", port, page.copy(), [], [])
+    let who = json_of(shown)
+    check(shown.status == 200 and who.pointer(String("/publisher/account_id")) == some(Json.Str(String(PUBLISHER))), "the publisher's page once listed: HTTP {shown.status}")
+    check(who.get(String("login")) == some(Json.Str(String("someone"))) and who.pointer(String("/profile/name")) == some(Json.Str(String())), "the login signed in with, and no profile set")
     let blob = send("GET", port, "/blobs/{first_sha}.calcite", [], [])
     check(blob.status == 200 and blob.body == first, "its blob served")
     check(install(client.copy(), port, id.copy(), ReleasePin.Latest)! == first, "installed")
@@ -347,24 +360,28 @@ fn round(port: u16, admin: List<Header>, mine: List<Header>, gh: FakeGitHub, p: 
         port_listed(client.copy(), port, id.copy(), first_sha.copy(), "unofficial")
     }
 
-    // Revoked, the update is neither installed nor offered, not even from an index a server
-    // checked before the revoke; the last approved release is installed again. Revoking that too
+    // Taken down, the update is neither listed, served, installed nor offered, not even from an
+    // index a server checked before the takedown, and a server that has it installed is told it's
+    // withdrawn. The last approved release is listed and installed again. Revoking that too
     // leaves nothing to install.
     let stale = checked(client.copy(), port)
-    let stale_release = stale.install_candidate(id.copy(), ReleasePin.Latest) ?? panic("no release before the revoke")
-    revoke(port, admin.copy(), newer_sha.copy())
-    kept_private(client.copy(), port, id.copy(), "1.2.0", newer_sha.copy(), "a revoked update")
+    let stale_release = stale.install_candidate(id.copy(), ReleasePin.Latest) ?? panic("no release before the takedown")
+    refused(send("POST", port, "/api/v1/admin/takedown/{newer_sha}", admin.copy(), []), 400, "bad_request", "a takedown without a reason")
+    take_down(port, admin.copy(), newer_sha.copy(), "Mines on players' machines")
+    kept_private(client.copy(), port, id.copy(), "1.2.0", newer_sha.copy(), "an update taken down")
     let fetched = match fetch_release(source(port), stale, stale_release) {
         ok(_) => true,
         err(_) => false,
     }
-    check(not fetched, "a revoked update fetched from an earlier index")
+    check(not fetched, "an update taken down fetched from an earlier index")
     let (still, nothing) = offered(client.copy(), port, installed.copy())
-    check(not still and nothing == none, "a revoked update offered")
+    check(not still and nothing == none, "an update taken down offered")
     let (withdrawn, older) = offered(client.copy(), port, approved(id.copy(), "1.2.0", newer_sha.copy()))
     check(withdrawn and older == none, "a server that had it told it's withdrawn, and offered nothing older")
-    check(install(client.copy(), port, id.copy(), ReleasePin.Latest)! == first, "the last approved release installed again")
+    check(listed(port).contains(id.copy()) and indexed(port).contains("{id} 1.0.0 {first_sha}"), "the last approved release listed and indexed again")
+    check(install(client.copy(), port, id.copy(), ReleasePin.Latest)! == first, "and installed again")
     revoke(port, admin.copy(), first_sha.copy())
+    refused(send("GET", port, page, [], []), 404, "not_found", "a publisher page once nothing is listed")
     kept_private(client.copy(), port, id.copy(), "1.0.0", first_sha.copy(), "a revoked first release")
     check(not installs(client.copy(), port, id.copy(), ReleasePin.Latest), "nothing left to install")
     let (also_gone, none_left) = offered(client.copy(), port, installed)

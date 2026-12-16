@@ -43,11 +43,11 @@ struct IoLoopHarness {
 }
 
 impl IoLoopHarness {
-    fn new(dir: String) -> IoLoopHarness {
+    fn new(dir: String, deterministic_saves: bool = false) -> IoLoopHarness {
         let net = Net.new()!
         let waker = net.waker()!
         let store = RecordStore.anvil(StoreId.of_folder(dir.copy()), RecordKind.Chunk, dir.copy(), true)
-        let (state, asks, to_asks, work, saves, done, gen) = open_io_state(store, waker)
+        let (state, asks, to_asks, work, saves, done, gen) = open_io_state(store, waker, deterministic_saves)
         return IoLoopHarness { net: net, asks: asks, to_asks: to_asks, work: work, saves: saves, done: done, gen: gen, state: state }
     }
 
@@ -1319,6 +1319,54 @@ fn io_chunk_gate_failed_rejects_flush_at_above_durable() {
     remove_dir_all(dir)!
 }
 
+fn deterministic_save_point() {
+    let dir = temp_dir()!
+    let file = "{dir}/r.0.0.mca"
+    var h = IoLoopHarness.new(dir.copy(), true)
+    let a = ChunkPos { x: 1, z: 0 }
+    let b = ChunkPos { x: 2, z: 0 }
+    h.send_gate()
+    h.send_save(a)
+    h.send_save(b)
+    check(h.step() and h.step() and h.step(), "accept the gated saves")
+    h.send_durable(1)
+    h.send_saved(b, 2, 0, some(encode_tag(parse_compound(#"{xPos:2,zPos:0}"#)!, Compression.Deflate)))
+    check(h.step() and h.step(), "complete b first")
+    check(not h.step() and not exists(file.copy()), "a ready write escaped before the save point")
+    h.to_asks.send(Ask.SavePoint)
+    check(h.step(), "cut the save point")
+    h.send_write(ChunkPos { x: 3, z: 0 }, encode_tag(parse_compound(#"{xPos:3,zPos:0}"#)!, Compression.Deflate))
+    check(not h.step() and not exists(file.copy()), "save point did not wait for a")
+    h.send_saved(a, 1, 0, some(encode_tag(parse_compound(#"{xPos:1,zPos:0}"#)!, Compression.Deflate)))
+    check(h.step() and h.step(), "complete the save point")
+    check(exists(file.copy()) and h.state.writes.is_empty(), "save point did not merge both writes")
+    check(h.step() and not h.state.writes.is_empty(), "post-cut write was not kept for its own point")
+    h.send_close()
+    check(h.step(), "close the region")
+    remove_dir_all(dir)!
+}
+
+fn deterministic_save_point_preserves_gate() {
+    let dir = temp_dir()!
+    let file = "{dir}/r.0.0.mca"
+    var h = IoLoopHarness.new(dir.copy(), true)
+    let pos = ChunkPos { x: 0, z: 0 }
+    h.send_gate()
+    h.send_save(pos)
+    check(h.step() and h.step(), "accept a gated save")
+    h.send_saved(pos, 1, 0, some(encode_tag(parse_compound(#"{xPos:0,zPos:0}"#)!, Compression.Deflate)))
+    h.to_asks.send(Ask.SavePoint)
+    check(h.step() and h.step() and h.step(), "run a save point before journal durability")
+    check(not exists(file.copy()) and h.state.writes.len() == 1, "the save point bypassed the journal")
+    h.send_durable(1)
+    h.to_asks.send(Ask.SavePoint)
+    check(h.step() and h.step() and h.step(), "run a save point after journal durability")
+    check(exists(file) and h.state.writes.is_empty(), "the durable save did not reach Anvil")
+    h.send_close()
+    check(h.step(), "close the gated region")
+    remove_dir_all(dir)!
+}
+
 pub fn main() {
     decisions()
     pending_model()
@@ -1330,5 +1378,7 @@ pub fn main() {
     io_failed_encode_retried_and_written()
     io_older_held_write_does_not_clear_newer_encode_failure()
     io_chunk_gate_failed_rejects_flush_at_above_durable()
+    deterministic_save_point()
+    deterministic_save_point_preserves_gate()
     println("ok")
 }

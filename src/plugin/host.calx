@@ -16,7 +16,8 @@ import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, event_field}
 import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
-import plugin.abi_v1.{CAP_MODDED_CLIENTS, HANDLE_INVENTORY, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING}
+import plugin.abi_v1.{CAP_MODDED_CLIENTS, HANDLE_INVENTORY, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
+import plugin.abi_v1.{FN_WORLD_CREATE, FN_WORLD_UNLOAD, LOG_LEVEL_WARN}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.abi_v1.{BlockBox, FEATURE_PROVIDERS, GOAL_SELECTOR_GOALS, GOAL_SELECTOR_TARGETS, HANDLE_ENTITY, PROVIDER_BLOCK_RULES, PROVIDER_COMBAT, PROVIDER_MOB_AI, Vec3}
 import plugin.block_rules.{RULE_NAMED, vanilla_rule_answer}
@@ -438,7 +439,11 @@ pub struct EventCall {
     pub fixed: List<String> = []
     // A plugin event's fields, as its plugin defined them (CAL-2085).
     pub fields: List<EventField> = []
+    pub inventory: (AbiHandle, Shared<List<Tag?>>)? = none
 }
+
+// The top bit of an inventory handle's payload is reserved for event snapshots.
+pub const INVENTORY_SERIAL_MASK: u64 = 0x7fffffffffffff
 
 pub enum PlayerChange {
     Create(String)
@@ -570,6 +575,7 @@ pub struct SpawnOrder {
 
 pub struct Effects {
     pub world_opens: List<OpenRequest> = []
+    pub world_unloads: List<(u64, bool)> = []
     pub sections: SectionEdits = SectionEdits()
     pub players: List<PlayerChange> = []
     /// The player changes the services this call called made, each owned by the plugin whose
@@ -676,8 +682,7 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
                     let world = AbiHandle { raw: u64.wrap(raw) }
                     if not world.is(HANDLE_WORLD) { fail STATUS_BAD_HANDLE }
                     let worlds = bindings.worlds else fail STATUS_STALE_HANDLE
-                    let d = usize(world.index())
-                    if d >= worlds.value.len() or worlds.value[d].0 != world.raw { fail STATUS_STALE_HANDLE }
+                    if world_slot(worlds.value, world) == none { fail STATUS_STALE_HANDLE }
                 } else if name == "at" {
                     let Tag.List(at) = tag else fail STATUS_BAD_ARGUMENT
                     let Tag.Double(x) = at[0] else fail STATUS_BAD_ARGUMENT
@@ -890,7 +895,10 @@ pub fn ordered_players(e: Effects, slot: usize) -> List<(usize, PlayerChange)> {
 }
 
 pub struct Bindings {
+    pub dynamic_worlds_refusal: String? = none
     pub world_opens: Shared<WorldOpens>? = none
+    pub world_unloads: Shared<Map<u64, i32>>? = none
+    pub anvil_worlds: bool = false
     pub generation: Shared<Generation>? = none
     pub worldgen: WorldgenCall? = none
     pub online: Shared<List<OnlinePlayer>>? = none
@@ -1152,6 +1160,8 @@ pub struct CoreState {
     kept: List<u8> = List<u8>()
     kept_set: bool = false
     error: List<u8> = List<u8>()
+    explained_refusal: bool = false
+    journal_refusal_logged: bool = false
     // Each line logged: its level, its length as 4 bytes little-endian, then its UTF-8.
     logs: List<u8> = List<u8>()
     log_bytes: usize = 0
@@ -1206,7 +1216,7 @@ fn check_native_deadline(at: u64) -> bool {
 
 impl CoreState {
     pub fn new() -> CoreState {
-        return CoreState { next_inventory: u64_le(random_bytes(8), 0) & 0xffffffffffffff }
+        return CoreState { next_inventory: u64_le(random_bytes(8), 0) & INVENTORY_SERIAL_MASK }
     }
 
     /// Starts an invocation in `scope`, with the load flag if `load`, handed `input`: the token
@@ -1226,6 +1236,7 @@ impl CoreState {
         self.kept.clear()
         self.kept_set = false
         self.error.clear()
+        self.explained_refusal = false
         self.log_bytes = 0
         self.log_lines = 0
         // A `mob_ai` call draws from its own stream, apart from every vanilla one (CAL-1568).
@@ -1374,7 +1385,7 @@ impl CoreState {
         }
         for p in all.value {
             if p.player != player { continue }
-            self.next_inventory = (self.next_inventory + 1) & 0xffffffffffffff
+            self.next_inventory = (self.next_inventory + 1) & INVENTORY_SERIAL_MASK
             let handle = AbiHandle.make(HANDLE_INVENTORY, u32.wrap(self.next_inventory), u32.wrap(self.next_inventory >> 32))
             self.inventory_grants.push((handle, player))
             return handle
@@ -1615,6 +1626,25 @@ impl CoreHost {
         return files
     }
 
+    fn world_open_status(self, world: AbiHandle) -> i32 {
+        var host = self.copy()
+        var state = 0u32
+        let status = host.world_open_state(CtxToken { raw: 0 }, world, mut state)
+        if status != STATUS_OK { return status }
+        return match state {
+            WORLD_OPEN_STATE_PENDING => STATUS_PENDING,
+            WORLD_OPEN_STATE_FAILED => STATUS_IO_ERROR,
+            _ => STATUS_OK,
+        }
+    }
+
+    fn anvil_worlds(self) -> bool {
+        let s = unsafe { state_at(self.state) }
+        let enabled = if let b = s.value.bindings { b.anvil_worlds } else { false }
+        unsafe { _ = s.into_ptr() }
+        return enabled
+    }
+
     // Whether `connection`, a connection handle, is an online player's, as a region or the global
     // instance reaches a connection (CAL-2069): `stale_handle` for the current-connection handle
     // and a player who has left or is leaving.
@@ -1823,6 +1853,18 @@ impl CoreHost {
         let player = owner else fail STATUS_STALE_HANDLE
         _ = try self.local_player(AbiHandle { raw: player }, true)
         return player
+    }
+
+    fn inventory_snapshot(self, inventory: AbiHandle) -> Shared<List<Tag?>>? {
+        let s = unsafe { state_at(self.state) }
+        let snapshot = if let b = s.value.bindings {
+            if let event = b.event { event.inventory.copy() } else { none }
+        } else {
+            none
+        }
+        unsafe { _ = s.into_ptr() }
+        let (handle, slots) = snapshot else return none
+        return if inventory == handle { some(slots) } else { none }
     }
 
     // How many block states there are, and the worlds' names where the call knows them, as a
@@ -2336,8 +2378,7 @@ fn spawn_checked(b: Bindings, world: AbiHandle, kind: AbiHandle, at: Vec3, nbt: 
     }
     if not lent { fail STATUS_WRONG_PHASE }
     let worlds = b.worlds.copy() else fail STATUS_WRONG_PHASE
-    let dim = usize(world.index())
-    if dim >= worlds.value.len() or worlds.value[dim].0 != world.raw { fail STATUS_STALE_HANDLE }
+    let dim = world_slot(worlds.value, world) else fail STATUS_STALE_HANDLE
     if not in_world(at) { fail STATUS_BAD_ARGUMENT }
     if b.region == 0 or world.raw != b.region_world { fail STATUS_OUT_OF_REGION }
     let owners = b.owners.copy() else fail STATUS_WRONG_PHASE
@@ -2383,12 +2424,24 @@ fn spawn_checked(b: Bindings, world: AbiHandle, kind: AbiHandle, at: Vec3, nbt: 
 // `out_of_region` in another world or where a chunk the box is in is outside the call's region;
 // `bad_argument` for a box with a side the wrong way round or more than `MAX_BLOCKS_READ` blocks;
 // else `ok`, as `entities_in_box` checks a box (CAL-1832).
+fn world_slot(worlds: List<(u64, String)>, world: AbiHandle) -> usize? {
+    if not world.is(HANDLE_WORLD) { return none }
+    if world.generation() == 2 {
+        for d in 0..worlds.len() {
+            if worlds[d].0 == world.raw { return some(d) }
+        }
+        return none
+    }
+    let d = usize(world.index())
+    if d >= worlds.len() or worlds[d].0 != world.raw { return none }
+    return some(d)
+}
+
 fn block_status(b: Bindings, world: AbiHandle, box: BlockBox) -> i32 {
     if b.subject != none { return STATUS_WRONG_PHASE }
     if b.blocks == none and b.levels == none { return STATUS_UNSUPPORTED }
     let worlds = b.worlds.copy() else return STATUS_WRONG_PHASE
-    let dim = usize(world.index())
-    if dim >= worlds.value.len() or worlds.value[dim].0 != world.raw { return STATUS_STALE_HANDLE }
+    let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
     if b.region == 0 or world.raw != b.region_world { return STATUS_OUT_OF_REGION }
     if box.min_x > box.max_x or box.min_y > box.max_y or box.min_z > box.max_z { return STATUS_BAD_ARGUMENT }
     let (dx, dy, dz) = (i64(box.max_x) - i64(box.min_x) + 1, i64(box.max_y) - i64(box.min_y) + 1, i64(box.max_z) - i64(box.min_z) + 1)
@@ -2411,7 +2464,7 @@ fn write_status(b: Bindings, world: AbiHandle, box: BlockBox, states: List<u32>)
     if b.mob != none { return STATUS_WRONG_PHASE }
     let status = block_status(b, world, box)
     if status != STATUS_OK { return status }
-    let dim = usize(world.index())
+    let dim = world_slot(b.worlds!.value, world)!
     if let levels = b.levels {
         let (low, high) = levels.height(dim) else return STATUS_STALE_HANDLE
         if box.min_y < low or box.max_y >= high { return STATUS_BAD_ARGUMENT }
@@ -2560,16 +2613,23 @@ impl HostV1 for CoreHost {
     }
 
     fn inventory_size(mut self, ctx: CtxToken, inventory: AbiHandle) -> i32 {
+        if let slots = self.inventory_snapshot(inventory) { return i32.wrap(slots.value.len()) }
         if let err(e) = self.inventory_player(inventory) { return e }
         return i32.wrap(PLAYER_SLOTS)
     }
 
     fn inventory_get(mut self, ctx: CtxToken, inventory: AbiHandle, slot: u32, out: mut List<u8>) -> i32 {
-        let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
-        var s = unsafe { state_at(self.state) }
-        let (status, stack) = s.value.stack_in(player, slot)
-        unsafe { _ = s.into_ptr() }
-        if status != STATUS_OK { return status }
+        let stack = if let slots = self.inventory_snapshot(inventory) {
+            if usize(slot) >= slots.value.len() { return STATUS_BAD_ARGUMENT }
+            slots.value[usize(slot)].copy()
+        } else {
+            let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
+            var s = unsafe { state_at(self.state) }
+            let (status, item) = s.value.stack_in(player, slot)
+            unsafe { _ = s.into_ptr() }
+            if status != STATUS_OK { return status }
+            item
+        }
         out.clear()
         if let t = stack {
             match t.write_any(mut out) {
@@ -2581,6 +2641,7 @@ impl HostV1 for CoreHost {
     }
 
     fn inventory_set(mut self, ctx: CtxToken, inventory: AbiHandle, slot: u32, item: List<u8>) -> i32 {
+        if self.inventory_snapshot(inventory) != none { return STATUS_DENIED }
         let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
         if slot >= PLAYER_SLOTS { return STATUS_BAD_ARGUMENT }
         var s = unsafe { state_at(self.state) }
@@ -2681,9 +2742,8 @@ impl HostV1 for CoreHost {
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
         // Neither an immediate move nor a barrier handoff can run after disconnect.
         if p.removed or p.departing { return STATUS_STALE_HANDLE }
-        let dim = usize(world.index())
         let worlds = self.worlds() else return STATUS_STALE_HANDLE
-        if dim >= worlds.value.len() or worlds.value[dim].0 != world.raw { return STATUS_STALE_HANDLE }
+        let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
         var s = unsafe { state_at(self.state) }
         let layout = if let b = s.value.bindings { b.owners.copy() } else { none }
         let local = if let owners = layout {
@@ -3209,8 +3269,7 @@ impl HostV1 for CoreHost {
     fn entities_in_box(mut self, ctx: CtxToken, world: AbiHandle, box: BlockBox, out: mut List<EntitySnapshot>) -> i32 {
         let (call, region, region_world) = self.mob_call() else return STATUS_UNSUPPORTED
         let worlds = self.worlds() else return STATUS_WRONG_PHASE
-        let dim = usize(world.index())
-        if dim >= worlds.value.len() or worlds.value[dim].0 != world.raw { return STATUS_STALE_HANDLE }
+        let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
         if region == 0 or world.raw != region_world { return STATUS_OUT_OF_REGION }
         if box.min_x > box.max_x or box.min_y > box.max_y or box.min_z > box.max_z { return STATUS_BAD_ARGUMENT }
         let (cx0, cz0, cx1, cz1) = (box.min_x >> 4, box.min_z >> 4, box.max_x >> 4, box.max_z >> 4)
@@ -3251,7 +3310,7 @@ impl HostV1 for CoreHost {
                 if let blocks = b.blocks {
                     found = blocks.state(pos.x, pos.y, pos.z)
                 } else if let levels = b.levels {
-                    found = levels.state(usize(world.index()), pos.x, pos.y, pos.z)
+                    found = levels.state(world_slot(b.worlds!.value, world)!, pos.x, pos.y, pos.z)
                 }
                 match found {
                     some(state) => out = state,
@@ -3274,7 +3333,7 @@ impl HostV1 for CoreHost {
                 if let blocks = b.blocks {
                     whole = blocks.read(box, mut out)
                 } else if let levels = b.levels {
-                    whole = levels.read(usize(world.index()), box, mut out)
+                    whole = levels.read(world_slot(b.worlds!.value, world)!, box, mut out)
                 }
                 if not whole { status = STATUS_NOT_FOUND }
             }
@@ -3306,7 +3365,7 @@ impl HostV1 for CoreHost {
             return status
         }
         let levels = b.levels!
-        let dim = usize(world.index())
+        let dim = world_slot(b.worlds!.value, world)!
         var state = levels.state(dim, pos.x, pos.y, pos.z)
         var e = s.value.changes()
         var i = e.value.blocks.len()
@@ -3358,7 +3417,7 @@ impl HostV1 for CoreHost {
                 if let blocks = b.blocks {
                     found = blocks.top(i32.wrap(heightmap), x, z)
                 } else if let levels = b.levels {
-                    found = levels.top(usize(world.index()), i32.wrap(heightmap), x, z)
+                    found = levels.top(world_slot(b.worlds!.value, world)!, i32.wrap(heightmap), x, z)
                 }
                 match found {
                     some(top) => out = top,
@@ -3466,7 +3525,7 @@ impl HostV1 for CoreHost {
     fn world_by_name(mut self, ctx: CtxToken, name: String, out: mut AbiHandle) -> i32 {
         let worlds = self.worlds() else return STATUS_WRONG_PHASE
         for (handle, key) in worlds.value {
-            if key == name {
+            if handle != 0 and key == name {
                 out = AbiHandle { raw: handle }
                 return STATUS_OK
             }
@@ -3477,6 +3536,21 @@ impl HostV1 for CoreHost {
     fn world_create(mut self, ctx: CtxToken, name: String, settings: List<u8>, out: mut AbiHandle) -> i32 {
         if ctx.in_load() { return STATUS_WRONG_PHASE }
         let ok(id) = Identifier.parse(name) else return STATUS_BAD_ARGUMENT
+        if self.anvil_worlds() {
+            if id.namespace != self.id { return STATUS_DENIED }
+            if name.len() > 255 or id.to_string() != name { return STATUS_BAD_ARGUMENT }
+            for part in id.path.split("/") {
+                if part.is_empty() or part == "." or part == ".." or part.ends_with(".") { return STATUS_BAD_ARGUMENT }
+            }
+            let fields = match generation_nbt(settings) { ok(v) => v, err(e) => return e }
+            let Tag.Str(_) = fields.find(String("dimension_type")) else return STATUS_BAD_ARGUMENT
+            let Tag.Str(_) = fields.find(String("generator")) else return STATUS_BAD_ARGUMENT
+            let Tag.Long(_) = fields.find(String("seed")) else return STATUS_BAD_ARGUMENT
+            if let storage = fields.find(String("storage")) {
+                let Tag.Str(kind) = storage else return STATUS_BAD_ARGUMENT
+                if kind != "anvil" and kind != "minecraft:anvil" { return STATUS_UNSUPPORTED }
+            }
+        }
         if id.namespace != self.id or id.path.is_empty() { return STATUS_BAD_ARGUMENT }
         let ok(Tag.Compound(_)) = component_tag(settings) else return STATUS_BAD_LAYOUT
         var s = unsafe { state_at(self.state) }
@@ -3529,6 +3603,10 @@ impl HostV1 for CoreHost {
             out = p.dimension
             return STATUS_OK
         }
+        if world.generation() == 2 {
+            let status = self.world_open_status(world)
+            if status != STATUS_OK { return status }
+        }
         let worlds = self.worlds() else return STATUS_WRONG_PHASE
         if world.generation() == 2 {
             for (raw, name) in worlds.value {
@@ -3543,6 +3621,46 @@ impl HostV1 for CoreHost {
         if dim >= worlds.value.len() or worlds.value[dim].0 != world.raw { return STATUS_STALE_HANDLE }
         out = worlds.value[dim].1.copy()
         return STATUS_OK
+    }
+    fn world_unload(mut self, ctx: CtxToken, world: AbiHandle, save: bool) -> i32 {
+        if not save { return STATUS_BAD_ARGUMENT }
+        if not self.anvil_worlds() { return STATUS_UNSUPPORTED }
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        let status = self.world_open_status(world)
+        var s = unsafe { state_at(self.state) }
+        let (allowed, name, result) = if let b = s.value.bindings {
+            let name = if let opens = b.world_opens { opens.value.name(world) } else { none }
+            let result = if let unloads = b.world_unloads { unloads.value.get(world.raw) } else { none }
+            (not b.serving and b.subject == none, name, result)
+        } else { (false, none, none) }
+        if not allowed {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        if let id = name {
+            if id.namespace != self.id {
+                unsafe { _ = s.into_ptr() }
+                return STATUS_DENIED
+            }
+        } else {
+            unsafe { _ = s.into_ptr() }
+            return status
+        }
+        if result == none and status != STATUS_OK {
+            unsafe { _ = s.into_ptr() }
+            return status
+        }
+        if result == some(STATUS_PENDING) {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_PENDING
+        }
+        if not s.value.reserve(0) { return exhausted(s) }
+        var e = s.value.changes()
+        if e.value.world_unloads.any(|queued| queued.0 == world.raw) {
+            return leave(s, e, result ?? STATUS_PENDING)
+        }
+        e.value.world_unloads.push((world.raw, result != none))
+        return leave(s, e, result ?? STATUS_PENDING)
     }
 
     fn id_resolve(mut self, ctx: CtxToken, registry: u32, name: String, out: mut AbiHandle) -> i32 {
@@ -4485,6 +4603,26 @@ impl HostV1 for CoreHost {
         return some(Invocation { token: ctx, granted: self.granted, features: self.features })
     }
 
+    fn feature_refused(mut self, ctx: CtxToken, id: u32) {
+        if id != FN_WORLD_CREATE and id != FN_WORLD_UNLOAD { return }
+        var s = unsafe { state_at(self.state) }
+        let reason = if let b = s.value.bindings { b.dynamic_worlds_refusal.copy() } else { none }
+        let log = not s.value.journal_refusal_logged
+        if let text = reason {
+            s.value.error.clear()
+            s.value.error.extend(text.to_bytes())
+            s.value.explained_refusal = true
+        }
+        unsafe { _ = s.into_ptr() }
+        if let text = reason {
+            if log and self.log(ctx, LOG_LEVEL_WARN, text) == STATUS_OK {
+                var state = unsafe { state_at(self.state) }
+                state.value.journal_refusal_logged = true
+                unsafe { _ = state.into_ptr() }
+            }
+        }
+    }
+
     fn keep_result(mut self, ctx: CtxToken, data: List<u8>) {
         _ = ctx
         var s = unsafe { state_at(self.state) }
@@ -4658,8 +4796,11 @@ impl NativeCtx {
             let name = if let info = fn_info(id) { info.name } else { "unknown" }
             let message = "{name}: {status_name(status)}"
             var s = unsafe { state_at(self.state) }
-            s.value.error.clear()
-            s.value.error.extend(message.to_bytes())
+            if not s.value.explained_refusal {
+                s.value.error.clear()
+                s.value.error.extend(message.to_bytes())
+            }
+            s.value.explained_refusal = false
             unsafe {
                 _ = s.into_ptr()
             }

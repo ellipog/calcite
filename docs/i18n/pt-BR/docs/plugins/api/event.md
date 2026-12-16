@@ -1,0 +1,137 @@
+---
+title: Eventos
+description: Funções de calcite_v1 do grupo de eventos.
+---
+
+# Eventos
+
+Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
+
+Assinatura de eventos, alteração e cancelamento do evento atual e eventos definidos por plugins.
+
+## event_subscribe
+
+Inscreve o plugin em um evento. O host só distribui eventos que algum plugin assina, então eventos sem assinantes não têm custo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 74 | 1.0 | global, somente durante o carregamento | `events` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `event` | `event` | O ID do evento. |
+| `priority` | [`enum:Priority`](types.md#priority) | Quando o manipulador é executado. |
+
+Resultado: [`handle:subscription`](README.md#handles). A assinatura.
+
+## event_cancel
+
+Cancela o evento atual ou desfaz o cancelamento. Ele permanece cancelado até que um manipulador posterior desfaça o cancelamento. Retorna `denied` em um manipulador `observe` ou se o evento não puder ser cancelado, como um `block_break` não cancelável. Os efeitos do manipulador são confirmados no retorno, mesmo se o evento acabar cancelado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 75 | 1.0 | region, global, net | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `cancelled` | `bool` | Se fica cancelado. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## event_cancelled
+
+Se o evento atual está cancelado até o momento.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 76 | 1.0 | region, global, net | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_event_cancelled(uint64_t ctx);
+```
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## event_set_field
+
+Altera um campo mutável do evento atual. Os manipuladores posteriores veem a alteração e, em um evento de plugin, quem o disparou também. Retorna `denied` em um manipulador `observe`, para um campo somente leitura de um evento de plugin ou para um campo que não pode mais mudar, como `drops` de `block_break` depois que algum item já apareceu. Para eventos de plugin, retorna `not_found` se o esquema não tiver o campo e `bad_argument` se a tag NBT não corresponder à do campo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 77 | 1.0 | region, global, net | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `field` | `str` | O nome do campo. |
+| `value` | `bytes` | O novo valor com a tag NBT do tipo do campo. Um valor vazio omite um campo opcional. Campos de eventos de plugin não podem ser omitidos. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## event_define
+
+Define um evento que outros plugins podem assinar. O ID é preservado em recargas a quente. Uma nova versão pode adicionar campos ao redefini-lo, mas não é recarregada se remover um campo ou alterar seu tipo ou sua mutabilidade. Retorna `bad_argument` se o nome ou esquema for inválido, `conflict` se o plugin já definiu esse nome nesta carga e `budget_exceeded` se passar de 256 eventos definidos pelo plugin nesta execução.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 78 | 1.0 | global, somente durante o carregamento | `messaging` | `plugin_events` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_event_define(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* schema_ptr, size_t schema_len, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | O nome do evento no namespace do plugin: de 1 a 128 caracteres entre `a-z`, `0-9`, `_`, `-` e `.`, como em um serviço. |
+| `schema` | `bytes` | Um composto NBT de até 64 entradas, uma por campo. Cada entrada é um composto com `type`, a string que informa o tipo aos assinantes, e `mutable`, um byte igual a 1 se eles puderem alterá-lo com `event_set_field`. Sem `mutable`, o campo é somente leitura. |
+
+Resultado: `u32`. O ID do evento, igual ou superior a `plugin_event_base`.
+
+## event_fire
+
+Dispara um evento definido pelo plugin. Antes do retorno, executa os assinantes neste escopo, com a ordem e o cancelamento dos eventos nativos. Cada manipulador roda como uma chamada de serviço: limitado ao tempo restante de quem disparou o evento, com profundidade máxima de 4 contando chamadas de serviço e disparos, e com efeitos preservados apenas se a chamada de origem tiver sucesso. Ignora o manipulador se faltar tempo ou se seu plugin já estiver na cadeia. Retorna `denied` para eventos de outro plugin ou em `mob_ai`, `on_unload` ou em chamada de provedor de permissões, e `not_found` para eventos desconhecidos. Retorna `bad_argument`, com ou sem assinantes, se a carga não contiver exatamente os campos do esquema por nome, apenas uma vez cada e em sua forma mais curta, ou se uma string contiver um byte zero bruto. Em `on_load`, retorna `wrong_phase`. Não verifica os tipos dos campos.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 79 | 1.0 | region, global | `messaging` | `plugin_events` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_event_fire(uint64_t ctx, uint32_t event, const uint8_t* payload_ptr, size_t payload_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `event` | `u32` | O ID retornado por `event_define`. |
+| `payload` | `bytes` | Um composto NBT com cada campo do esquema. |
+
+Resultado: `bytes`. Um byte, 1 se o evento terminou cancelado ou 0 caso contrário, seguido dos campos resultantes dos manipuladores, como composto NBT. Os campos não alterados mantêm os bytes da carga original.
+
+## event_lookup
+
+Busca pelo nome um evento de outro plugin para assiná-lo com `event_subscribe`. O plugin que o define é carregado primeiro se for uma dependência obrigatória ou opcional do chamador. Retorna `not_found` se esse plugin não estiver carregado ou não definir o evento.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 156 | 1.0 | global, somente durante o carregamento | `events` | `plugin_events` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_event_lookup(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, const uint8_t* name_ptr, size_t name_len, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `plugin` | `str` | O ID do plugin que define o evento. |
+| `name` | `str` | O nome do evento. |
+
+Resultado: `u32`. O ID do evento.
