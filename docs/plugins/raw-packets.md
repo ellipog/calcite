@@ -104,6 +104,8 @@ Each packet a client sends goes to every interception of its type as a `CALL_KIN
 
 A replacement of a packet a client sends must read as exactly one packet of its type, as Calcite reads it. One that doesn't is ignored, the packet goes on as it was, and the server log says so the first time each interception does it. A play packet Calcite doesn't read yet takes any body.
 
+Play replacements also pass the normal codec checks for the packet, including those for container clicks and creative inventory stacks. Later interceptions see the last accepted body.
+
 For the handshake, Calcite then splits the host name at NUL bytes, where Forge and NeoForge clients add markers such as `FML3`. Velocity's modern forwarding comes later, in login, and these calls don't touch it.
 
 Interceptions of what a client sends run on the plugin's budget for clients, as every net call for a client does. Their time counts toward what their client may take in the tick, so a slow interception makes that client's later packets wait for a later tick, still in the order it sent them, and leaves other clients' packets alone.
