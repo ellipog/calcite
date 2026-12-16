@@ -1,0 +1,147 @@
+module test.plugin_supplydrop
+
+import pack.repository.{Setup, discover}
+import pack.vanilla.{vanilla_jar}
+import plugin.bundle.{native_ext, target}
+import plugin.datapacks.{find_packs}
+import plugin.loader.{PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import registry.load.{reload_registries}
+import server.link.{Link}
+import server.log.{Entry}
+import std.env.{variable}
+import std.fs.{make_dir_all, read, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, which}
+import std.zip.{Writer}
+import storage.level.{DataPacks}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, stopped, use_on, with_registries}
+import test.support.plugin_fixture.{fixture_runtimes, run_child}
+import world.pos.{BlockPos}
+
+const SAMPLE: str = "plugins/samples/supplydrop"
+const LOOT: str = "data/supplydrop/loot_table/crate.json"
+
+fn build(dir: String, runtime: str) {
+    let calx = variable("CALX") ?? which("calx") else panic("Supply drops needs calx")
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let wasm = runtime == "wasm"
+    let ext = if wasm { "wasm" } else { native_ext() }
+    let binary = join(dir, "supplydrop.{ext}")
+    var args: List<String> = if wasm { ["build", "--target", "wasm32"] } else { ["build", "--plugin"] }
+    args.extend(["supplydrop.calx", "-o", binary.copy()])
+    let built = Command.new(calx).args(args).dir(String(SAMPLE)).env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").output()!
+    assert(built.status.success(), "{built.text()}{built.error_text()}")
+    var bundle = Writer.new()
+    bundle.add("plugin.toml", read("{SAMPLE}/supplydrop.toml")!)
+    bundle.add(if wasm { String("plugin.wasm") } else { "native/{target()}.{ext}" }, read(binary)!)
+    let loot = read("{SAMPLE}/{LOOT}")!
+    if wasm {
+        let pack = join(plugins.copy(), "supplydrop")
+        make_dir_all(join(pack.copy(), "data/supplydrop/loot_table"))!
+        write(join(pack, LOOT), loot)!
+    } else {
+        bundle.add(String(LOOT), loot)
+    }
+    write(join(plugins, "supplydrop.calcite"), bundle.finish())!
+}
+
+fn start(dir: String, runtime: str) -> Rig {
+    let plugins = join(dir.copy(), "plugins")
+    let config = join(plugins.copy(), "supplydrop")
+    make_dir_all(config.copy())!
+    write_text(join(config, "config.toml"), "every = 100\nmin_players = 1\nradius = 0\nlifetime = 60\n")!
+    write_text(join(plugins.copy(), "capabilities.toml"), "[plugins.supplydrop]\ngrant = [\"persistence\", \"world_write\"]\n")!
+    var settings = Settings { dir: plugins, universe: dir.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports") }
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" {
+        settings.wasm = some(WasmConfig { allow_download: variable("CI") != none })
+    } else {
+        settings.trusted = ["supplydrop"]
+    }
+    var host = PluginHost.before_packs(settings)
+    let startup = host.take_notices()
+    assert(host.load_order == ["supplydrop"] and host.plugins[0].runtime == runtime, "{runtime}: {startup}")
+    let packs = find_packs(host)
+    assert(packs.packs.len() == 1 and packs.problems.is_empty(), "{packs.problems}")
+    let setup = Setup {
+        datapacks: join(dir.copy(), "datapacks"), make: true, safe: false, init: true, features: 1,
+        config: DataPacks { enabled: ["vanilla"], disabled: [] }, plugins: packs.packs,
+    }
+    var logs = List<Entry>()
+    var allow = AllowList.nothing()
+    let repo = discover(vanilla_jar("oracle/jars/server-26.4.jar")!, setup, mut allow, mut logs)
+    let selection = repo.select(setup, mut logs)
+    let resources = repo.open(selection, mut logs)
+    let vanilla = load_vanilla_data()
+    let registries = reload_registries(resources, vanilla.registries.value, some(vanilla.lang.value.copy()), mut logs) ?? panic("loading crate loot table: {logs}")
+    let v = with_registries(vanilla, registries)
+    host.bind_registries(v.registries.copy())
+    let net = Net.new()!
+    var server = open_server_on(v, Link.live(net), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+fn wait_crate(rig: mut Rig, x: i32, runtime: str) {
+    var last = String()
+    for _ in 0..15 {
+        rig.tick_n(10)
+        last = answer(mut rig, "data get block {x} -60 0 LootTable")
+        if last.contains("supplydrop:crate") { return }
+    }
+    let notices = if let d = mut rig.server.driver.value { d.host.take_notices() } else { [] }
+    panic("{runtime}: no unrolled supply crate at {x}: {last}; {notices}")
+}
+
+fn exercise(dir: String, runtime: str) {
+    var rig = start(dir, runtime)
+    let at = rig.join("Steve")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("tp Steve 2.5 -60 0.5")
+    rig.accept_pending(at)
+    wait_crate(mut rig, 2, runtime)
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(at)
+    rig.send(at, use_on(BlockPos { x: 2, y: -60, z: 0 }, 1))
+    rig.tick_n(3)
+    assert(rig.clients[at].container > 0, "{runtime}: supply crate did not open")
+    let items = answer(mut rig, "data get block 2 -60 0 Items")
+    assert(items.contains("minecraft:bread") or items.contains("minecraft:iron_ingot") or items.contains("minecraft:golden_apple"), "{runtime}: the supply table did not roll: {items}")
+    rig.console("tp Steve 6.5 -60 0.5")
+    rig.accept_pending(at)
+    wait_crate(mut rig, 6, runtime)
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(at)
+    rig.tick_n(85)
+    let claimed = answer(mut rig, "execute if block 2 -60 0 minecraft:chest")
+    let expired = answer(mut rig, "execute if block 6 -60 0 minecraft:air")
+    let notices = if let d = mut rig.server.driver.value { d.host.take_notices() } else { [] }
+    assert(claimed.contains("Test passed") and expired.contains("Test passed"), "{runtime}: claimed={claimed}; expired={expired}; {notices}")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_SUPPLYDROP_NATIVE") {
+        exercise(dir, "native")
+        return
+    }
+    if let dir = variable("CALCITE_SUPPLYDROP_WASM") {
+        exercise(dir, "wasm")
+        return
+    }
+    let runtimes = fixture_runtimes(none, "CALCITE_BUILD_SUPPLYDROP_FIXTURES", ["supplydrop"])
+    assert(variable("CI") == none or runtimes.len() == 2, "CI needs both Supply drops runtimes")
+    for runtime in runtimes {
+        let dir = temp_dir()!
+        build(dir.copy(), runtime)
+        run_child("plugin_supplydrop", if runtime == "wasm" { "CALCITE_SUPPLYDROP_WASM" } else { "CALCITE_SUPPLYDROP_NATIVE" }, dir)
+        println("supplydrop-{runtime} ok")
+    }
+    println("ok")
+}

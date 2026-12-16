@@ -32,6 +32,8 @@
 /// the biome's `minecraft:gameplay/natural_mob_spawns` over the dimension type's.
 module world.natural
 
+import plugin.spawning.{SpawnChoice}
+
 import nbt.tag.{Tag}
 import random.legacy.{LegacyRandom}
 import random.source.{RandomSource}
@@ -571,6 +573,19 @@ pub interface MobMaker {
     fn no_entity_collision(self, b: Aabb) -> bool
     /// `addFreshEntityWithPassengers`: the mob in the level.
     fn add(mut self, mob: own Mob)
+    fn choice_kind(self, choice: SpawnChoice) -> i32? {
+        _ = choice
+        return none
+    }
+    fn make_choice(mut self, kind: i32, choice: SpawnChoice) -> Mob? {
+        _ = kind
+        _ = choice
+        return none
+    }
+}
+
+pub interface SpawnChooser {
+    fn natural(mut self, chunk_x: i32, chunk_z: i32, category: i32, count: i32, limit: i32, regional: bool) -> List<SpawnChoice>?
 }
 
 const LAZY_SPAN_BIT: usize = 1usize << 60
@@ -2740,6 +2755,16 @@ pub fn spawn_for_chunk<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T:
     }
 }
 
+pub fn spawn_for_chunk_with<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T: RandomSource, R: SpawnChooser, const ROUTED: usize>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: mut M, state: mut SpawnState, chunk_x: i32, chunk_z: i32, spawning: List<i32>, r: mut T, chooser: mut R, regional_counts: List<i32>?) ! Thrown {
+    var player_hint = 0usize
+    for c in spawning {
+        if state.can_spawn_local(mut level, c, chunk_x, chunk_z) {
+            if ROUTED == 2 and try spawn_category_with(n, mobs, place, mut level, mut maker, mut state, chunk_x, chunk_z, c, mut r, mut chooser, regional_counts) { continue }
+            try spawn_category_for_chunk(n, mobs, place, mut level, mut maker, mut state, chunk_x, chunk_z, c, mut player_hint, mut r)
+        }
+    }
+}
+
 pub fn spawn_for_chunk_span<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T: RandomSource>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: mut M, state: mut SpawnState, chunk_x: i32, chunk_z: i32, start: usize, end: usize, spawning: List<i32>, local_mask: u32, r: mut T) ! Thrown {
     if start >= end or local_mask == 0u32 {
         return
@@ -2767,6 +2792,74 @@ pub fn spawn_for_chunk_span<L: SpawnLevel + CollisionBlocks, M: MobMaker + Makin
             try spawn_category_for_chunk(n, mobs, place, mut level, mut maker, mut state, chunk_x, chunk_z, c, mut player_hint, mut r)
         }
     }
+}
+
+pub fn spawn_for_chunk_span_with<L: SpawnLevel + CollisionBlocks, M: MobMaker + Making, T: RandomSource, R: SpawnChooser, const ROUTED: usize>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: mut M, state: mut SpawnState, chunk_x: i32, chunk_z: i32, start: usize, end: usize, spawning: List<i32>, local_mask: u32, r: mut T, chooser: mut R, regional_counts: List<i32>?) ! Thrown {
+    if start >= end or local_mask == 0u32 {
+        return
+    }
+    var mask = local_mask
+    var gen = state.local_cap_gen()
+    var player_hint = 0usize
+    if let idx = place.player_index {
+        let first_p = if (start & LAZY_SPAN_BIT) != 0usize {
+            state.lazy_spans[start & ~LAZY_SPAN_BIT].2
+        } else {
+            state.near_idx[start]
+        }
+        player_hint = idx.hint_for_player(first_p)
+    }
+    for c in spawning {
+        if state.local_cap_gen() != gen {
+            gen = state.local_cap_gen()
+            mask = state.local_eligible_mask_for_span(start, end)
+            if mask == 0u32 {
+                return
+            }
+        }
+        if c >= 0 and c < 32 and (mask & (1u32 << u32.wrap(c))) != 0u32 {
+            if ROUTED == 2 and try spawn_category_with(n, mobs, place, mut level, mut maker, mut state, chunk_x, chunk_z, c, mut r, mut chooser, regional_counts) { continue }
+            try spawn_category_for_chunk(n, mobs, place, mut level, mut maker, mut state, chunk_x, chunk_z, c, mut player_hint, mut r)
+        }
+    }
+}
+
+fn spawn_category_with<L: SpawnLevel + CollisionBlocks, M: MobMaker, T: RandomSource, R: SpawnChooser>(n: Natural, mobs: Mobs, place: SpawnPlace, level: mut L, maker: mut M, state: mut SpawnState, cx: i32, cz: i32, category: i32, r: mut T, chooser: mut R, regional_counts: List<i32>?) -> bool ! Thrown {
+    let at = usize.wrap(category)
+    let count = if let counts = regional_counts { counts[at] } else { state.counts[at] }
+    let limit = max_per_chunk(category) * state.chunks / 289
+    let choices = chooser.natural(cx, cz, category, count, limit, regional_counts != none) else return false
+    var kinds = List<i32>()
+    for choice in choices {
+        let kind = maker.choice_kind(choice) else return false
+        if usize.wrap(kind) >= n.types.len() or n.types[usize.wrap(kind)].category != category { return false }
+        kinds.push(kind)
+    }
+    var made = 0
+    var hint = 0usize
+    for (i, choice) in choices.enumerate() {
+        if count + made >= limit { break }
+        let (x, y, z) = (i32.saturate(choice.x.floor()), i32.saturate(choice.y.floor()), i32.saturate(choice.z.floor()))
+        let kind = kinds[i]
+        if (x >> 4) != cx or (z >> 4) != cz or y <= place.min_y or y > level.surface(WORLD_SURFACE, x, z) { continue }
+        if not state.can_spawn_local(mut level, category, cx, cz) { break }
+        if let (sx, sy, sz) = place.respawn {
+            let (dx, dy, dz) = (choice.x - f64(sx) - 0.5, choice.y - f64(sy) - 0.5, choice.z - f64(sz) - 0.5)
+            if dx * dx + dy * dy + dz * dz < 576.0 { continue }
+        }
+        let dist = place.nearest_player_dist(choice.x, choice.y, choice.z, mut hint) else continue
+        let far = despawn_distance(category)
+        if n.types[usize.wrap(kind)].flags & FAR == 0 and dist > f64(far * far) { continue }
+        if not position_ok(n, place, level, kind, x, y, z) { continue }
+        if not try spawn_rules(n, mobs, place, mut level, kind, x, y, z, mut r) { continue }
+        if not state.can_spawn(mut level, mobs, kind, x, y, z) { continue }
+        let mob = maker.make_choice(kind, choice) else continue
+        if not valid_position_for_mob(n, place, level, maker, mob, x, y, z, dist) { continue }
+        maker.add(mob)
+        state.after_spawn(mut level, mobs, category, kind, choice.x, choice.y, choice.z)
+        made += 1
+    }
+    return true
 }
 
 // `spawnCategoryForChunk`: a place in the chunk, as `getRandomPosWithin` picks it, a column and
