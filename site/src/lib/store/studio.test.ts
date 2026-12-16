@@ -22,6 +22,14 @@ import {
 	draftProblems,
 	emptyProfile,
 	fieldsOf,
+	canUndo,
+	currentOf,
+	editsOf,
+	EDITS_MAX,
+	isDirty,
+	revertEdits,
+	undoEdit,
+	withEdit,
 	isPageLink,
 	linesOf,
 	emptyDraft,
@@ -377,6 +385,30 @@ test('a bundle upload sends its release notes and Git tag in the query', async (
 	assert.match(sent[0].url, /\/uploads\?notes=Fixes\+spawns\.%0AAnd\+kettles\.&tag=v1\.0\.0$/);
 	assert.match(sent[1].url, /\/uploads$/);
 	assert.equal(sent[0].init.method, 'POST');
+});
+
+test('a draft form undoes its last change and reverts to the saved draft', () => {
+	const saved = { name: 'Teacup', summary: 'Tea.' };
+	let e = editsOf(saved);
+	assert.equal(isDirty(e), false);
+	assert.equal(canUndo(e), false);
+	assert.equal(undoEdit(e), e);
+	assert.equal(revertEdits(e), e, 'nothing to revert');
+	e = withEdit(e, 'name', { name: 'Teacu', summary: 'Tea.' });
+	e = withEdit(e, 'name', { name: 'Teacups', summary: 'Tea.' });
+	e = withEdit(e, 'summary', { name: 'Teacups', summary: 'Cups.' });
+	assert.equal(isDirty(e), true);
+	assert.deepEqual(currentOf(undoEdit(e)), { name: 'Teacups', summary: 'Tea.' });
+	assert.deepEqual(currentOf(undoEdit(undoEdit(e))), saved, 'typing on in one field is one step');
+	assert.equal(isDirty(undoEdit(undoEdit(e))), false);
+	const reverted = revertEdits(e);
+	assert.deepEqual(currentOf(reverted), saved);
+	assert.equal(isDirty(reverted), false);
+	assert.deepEqual(currentOf(undoEdit(reverted)), currentOf(e), 'a revert can be undone');
+	let long = editsOf(0);
+	for (let i = 1; i <= 2 * EDITS_MAX; i++) long = withEdit(long, i % 2 ? 'a' : 'b', i);
+	assert.equal(long.steps.length, EDITS_MAX);
+	assert.equal(currentOf(long), 2 * EDITS_MAX);
 });
 
 test('a draft carries its commands and trailer into the table and back', () => {
