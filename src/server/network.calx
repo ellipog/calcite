@@ -392,6 +392,21 @@ import world.spawn.{BORDER_HALF, Candidate, DEFAULT_RESPAWN_RADIUS, SpawnSearch,
 import world.stats.{PlayerStats, stat_ids}
 
 extern "C" fn cx_alloc_idle()
+extern "C" fn cx_alloc_trim() -> usize
+
+fn trim_all_mem(flush_pool: bool) {
+    if flush_pool {
+        let lanes = unsafe { workers() }.max(1usize) * 4usize
+        parallel for _ in 0usize..lanes {
+            unsafe { cx_alloc_idle() }
+        }
+    }
+    unsafe {
+        cx_alloc_idle()
+        _ = cx_alloc_trim()
+    }
+    trim_system_malloc()
+}
 
 fn trim_system_malloc() {
     unsafe {
@@ -5114,6 +5129,7 @@ pub struct Network {
     alloc_trim: AllocTrimGate = AllocTrimGate()
     alloc_trims: u32 = 0
     post_trim_idle: u32 = 0
+    players_ever_joined: bool = false
     // With `rig-gate`, when the next tick began to wait for the players' acks, on the caller's
     // clock, and what the loop's to log of the last wait (CAL-539).
     gate_since: u64? = none
@@ -11433,7 +11449,7 @@ impl Network {
         var saving = self.saving.take() else return
         var done = saving.take_done()
         self.saving = some(saving)
-        if not done.is_empty() {
+        if not done.is_empty() and self.has_active_players() {
             self.note_alloc_activity()
         }
         while let lines = done.pop_first() {
@@ -11472,6 +11488,7 @@ impl Network {
     }
 
     fn maybe_trim_alloc(mut self) {
+        self.saves_done()
         if self.sending.away() == 0 {
             for d in 0..self.levels.len() {
                 if self.levels[d].kept() > 0 {
@@ -11486,7 +11503,18 @@ impl Network {
                     }
                     if not any_waiting {
                         self.levels[d].clear_packets()
+                        unsafe {
+                            cx_alloc_idle()
+                        }
                     }
+                }
+            }
+        }
+        if self.has_active_players() {
+            self.players_ever_joined = true
+            if not self.alloc_busy() and (self.ticks % 20 == 0) {
+                unsafe {
+                    cx_alloc_idle()
                 }
             }
         }
@@ -11504,14 +11532,18 @@ impl Network {
                 self.commands = none
                 self.living_facts = none
                 self.kept_living_facts = none
+                self.loot = none
+                self.ready_loot = none
+                self.reads = none
+                self.ahead_lanes = List<AheadLane>()
                 self.world.release_natural_idle()
                 for d in 0..self.levels.len() {
                     self.levels[d].recipes = none
                     self.levels[d].clear_env()
+                    self.levels[d].shrink_idle()
                 }
             }
-            unsafe { cx_alloc_idle() }
-            trim_system_malloc()
+            trim_all_mem(self.players_ever_joined)
             self.alloc_trims += 1
             self.post_trim_idle = 1
         } else if self.post_trim_idle > 0 {
@@ -11519,10 +11551,11 @@ impl Network {
                 self.post_trim_idle = 0
             } else {
                 self.post_trim_idle += 1
-                if self.post_trim_idle == 40 {
-                    unsafe { cx_alloc_idle() }
-                    trim_system_malloc()
-                    self.post_trim_idle = 0
+                if self.post_trim_idle == 40 or self.post_trim_idle == 100 {
+                    trim_all_mem(self.players_ever_joined)
+                    if self.post_trim_idle == 100 {
+                        self.post_trim_idle = 0
+                    }
                 }
             }
         }
@@ -11530,8 +11563,7 @@ impl Network {
 
     fn trim_alloc_now(mut self) {
         if self.alloc_trim.try_trim_now(self.link.replaying(), self.alloc_busy(), self.has_active_players()) {
-            unsafe { cx_alloc_idle() }
-            trim_system_malloc()
+            trim_all_mem(self.players_ever_joined)
             self.alloc_trims += 1
         }
     }
@@ -12522,6 +12554,10 @@ impl Network {
             self.profiler.mark_flag(FLAG_AUTOSAVE)
             self.autosave()
         }
+        // Trim the main thread allocator before the periodic rescue journal heartbeat runs so a
+        // 1-2 s journal snapshot on an empty server does not keep `saves_away()` > 0 and starve
+        // `ALLOC_IDLE_TICKS` (CLX-607, CAL-1508, CAL-1575).
+        self.maybe_trim_alloc()
         // Then the rescue journal's batch, as the tick left everything (CAL-1039).
         if self.journal_every > 0 and self.journal_in <= 1 {
             self.profiler.mark_flag(FLAG_JOURNAL)
@@ -12531,11 +12567,6 @@ impl Network {
             for d in self.all_levels() { self.levels[d].chunk_save_point() }
         }
         self.profiler.add_phase_since(PHASE_PERSISTENCE, p_save_0)
-        // Trim the main thread allocator only after chunk/IO activity settles for
-        // `ALLOC_IDLE_TICKS` quiet ticks using `cx_alloc_idle()` (`trim_all(0)`), avoiding
-        // `std.memory.trim()` (`trim_all(1)`) while worker threads are active and avoiding
-        // periodic spikes on hot ticks (CLX-607, CAL-1508, CAL-1575).
-        self.maybe_trim_alloc()
         // Counted, `tallying`, with the time the caller says it took, `tick_took` (CAL-360).
         self.tallied = true
         // Who's sent the next tick's sample, as `endMetricsRecordingTick` asks (CAL-465).
@@ -79318,7 +79349,8 @@ impl Network {
     // `QUERY` answered with the test the screen names described, `QUERY` with its structure's
     // size too; the rest set the block's data to the screen's, then `RESET` resets the test,
     // `SAVE` saves its structure, `EXPORT` saves it and tells why it's not exported, and `RUN`
-    // runs it, each telling the player; and the block sent again.
+    // runs it, each telling the player; and the block sent again. An action outside 0 to 6 reads
+    // as `INIT`, as `ByIdMap.OutOfBoundsStrategy.ZERO` reads its enum.
     fn test_block_action(mut self, con: mut Connection, t: ServerboundTestInstanceBlockAction) {
         let d = con.player.dim
         let (x, y, z) = (t.pos.x, t.pos.y, t.pos.z)
@@ -79326,13 +79358,14 @@ impl Network {
             some(id) => some(id.to_string()),
             none => none,
         }
-        if t.action == 0 or t.action == 1 {
+        let action = if t.action >= 0 and t.action <= 6 { t.action } else { 0 }
+        if action == 0 or action == 1 {
             var status = Component.translatable("test_instance.description.no_test", []).colored("red")
             var size: TestSize? = none
             if let id = test.copy() {
                 if let def = self.test_def_named(id.copy()) {
                     status = test_described(def.copy())
-                    if t.action == 1 {
+                    if action == 1 {
                         if let made = self.saved_template(d, def.structure.copy()) {
                             size = some(TestSize { x: made.value.size_x, y: made.value.size_y, z: made.value.size_z })
                         } else {
@@ -79355,7 +79388,7 @@ impl Network {
         let b = TestBlock { test: test, size: (t.size.x, t.size.y, t.size.z), rotation: ((t.rotation % 4) + 4) % 4, ignore_entities: t.ignore_entities, status: String(status), error: if let e = t.error_message { some(e.to_nbt()) } else { none }, errors: had.errors.copy() }
         self.set_test_block(d, x, y, z, b.copy())
         let pos = (x, y, z)
-        if t.action == 3 {
+        if action == 3 {
             // `resetTest`: its barriers gone, its errors cleared, its structure placed, and it's
             // cleared.
             self.remove_test_barriers(d, b.copy(), pos)
@@ -79373,14 +79406,14 @@ impl Network {
             }
             let now = self.test_block_at(d, x, y, z) ?? b.copy()
             self.set_test_block(d, x, y, z, now.with_status("cleared"))
-        } else if t.action == 4 or t.action == 5 {
+        } else if action == 4 or action == 5 {
             let saved = self.save_test_block(mut con, d, b.copy(), pos)
-            if t.action == 5 and saved {
+            if action == 5 and saved {
                 // `export`: Calcite's server writes no test structures, as vanilla's doesn't
                 // outside its game test server, `testTemplates`.
                 self.system_message(mut con, Component.literal("Test structure exporting is disabled").colored("red"))
             }
-        } else if t.action == 6 {
+        } else if action == 6 {
             self.run_test_block(mut con, d, b.copy(), pos)
         }
         // `sendBlockUpdated(pos, AIR, state, 3)` (CAL-1073).

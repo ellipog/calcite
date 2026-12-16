@@ -79,7 +79,7 @@ import worldgen.terrain_tape.{PendingTerrain, RecordedStarts, biome_snapshot, en
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, reads_after}
 import worldgen.references.{chunk_key}
 import worldgen.region.{Placing, PoiChange, RegionChunk}
-import worldgen.scheduler.{Retro, Saved, Scheduler, WholeChunk}
+import worldgen.scheduler.{Carried, Retro, Saved, Scheduler, WholeChunk}
 import worldgen.structures.{Rings, Structures}
 import worldgen.template.{Template, TemplateAsk}
 
@@ -5234,6 +5234,8 @@ struct GenState {
     // The worker as it was first made, which each thread copies, and which `/reload` makes again
     // with the tags it bound, where none's been made again (CAL-880).
     made: Shared<Worker>? = none
+    saved_setup: GenSetup? = none
+    saved_templates: Sender<TemplateAsk>? = none
     collisions: CollisionStates? = none
     // The chunks asked for and not handed back, by `chunk_key`, and each finished, as it was
     // handed back, until it's written, to hand back again if it's asked for again. Those
@@ -5283,6 +5285,7 @@ struct GenState {
     // jobs and looks didn't bring: started again, it makes again what the chunks the server holds
     // decorated need, so settling again would only start it again to make the same (CAL-1751).
     idle_renewed: bool = false
+    saved_carried: Map<i64, Carried> = Map<i64, Carried>()
     // `--stage-times`: the file, the nanoseconds the workers have spent on each kind of job, by
     // `write_stages`'s order, when they were last written, and whether they've changed since (D287).
     stage_file: String? = none
@@ -5405,6 +5408,8 @@ impl Task for GenThread {
         s.live_terrain = setup.terrain_hook != none
         let saved_setup = setup
         let saved_templates: Sender<TemplateAsk>? = if let st = shared_templates { some(st.share()) } else { none }
+        s.saved_setup = some(saved_setup.copy())
+        s.saved_templates = if let st = saved_templates { some(st.share()) } else { none }
         var dispatch_out = dispatch_tx
         if let held = start_hold {
             var hold = held
@@ -5478,10 +5483,25 @@ impl Task for GenThread {
                         }
                     }
                 }
-                if next == none and not s.init_pending and s.settled and can_release_gen(s) {
-                    release_gen_state(mut s)
-                    s.init_pending = true
-                    release_thread_mem()
+                if next == none and not s.init_pending and s.settled {
+                    if can_settle(s) and s.init_held.is_empty() and s.full_unwritten.is_empty() and s.parking.is_empty() and s.parked_failed.is_empty() and s.parked_pending.is_empty() and s.waiting_peeks.is_empty() and s.pending_seq.is_empty() and s.want_queue.is_empty() and s.tasks_out == 0 {
+                        if let g = s.sched.take() {
+                            if g.holds_any() and g.chunk_jobs_out() == 0 {
+                                s.sched = some(renewed(mut s, g, mut out))
+                                forget(mut s)
+                            } else {
+                                s.sched = some(g)
+                            }
+                        }
+                    }
+                    if can_release_gen(s) {
+                        release_gen_state(mut s)
+                        s.init_pending = true
+                        release_thread_mem()
+                    } else if can_release_made(s) {
+                        release_made(mut s)
+                        release_thread_mem()
+                    }
                 }
                 if next == none {
                     if let tx = mut dispatch_out {
@@ -6143,6 +6163,9 @@ impl GenOut {
             // after the reload is handed out, as vanilla's chunks read the tags bound once
             // `/reload` is done.
             GenIn.Retag(registries, mob_facts) => {
+                if s.changes.value.base == none and s.made == none {
+                    ensure_made(mut s)
+                }
                 let from = s.changes.value.base.copy() ?? s.made.copy()
                 if let b = from {
                     match b.value.retagged(registries, mob_facts) {
@@ -6297,14 +6320,16 @@ impl GenOut {
         if not s.locates.is_empty() {
             if not sched.rings_whole() {
                 sched.hurry_rings()
-            } else if let t = s.to_tasks.take() {
+            } else {
                 ensure_gen_workers(mut s, 1usize)
-                var tasks = t
-                while not s.locates.is_empty() {
-                    tasks.send(GenGiven { task: GenTask.Locate(s.locates.remove(0), sched.found_rings()), changes: s.changes.copy() })
+                if let t = s.to_tasks.take() {
+                    var tasks = t
+                    while not s.locates.is_empty() {
+                        tasks.send(GenGiven { task: GenTask.Locate(s.locates.remove(0), sched.found_rings()), changes: s.changes.copy() })
+                    }
+                    s.to_tasks = some(tasks)
+                    progressed = true
                 }
-                s.to_tasks = some(tasks)
-                progressed = true
             }
         }
         // The chunks read for `STRUCTURE_STARTS` whose starts are made go back, each kept to be
@@ -6362,6 +6387,9 @@ impl GenOut {
             let (x, z) = spot
             s.to_io.send(Ask.Whole(ChunkPos { x: x, z: z }))
             progressed = true
+        }
+        if s.to_tasks == none and s.made == none and sched.ready() > 0 {
+            ensure_made(mut s)
         }
         if let t = s.to_tasks.take() {
             var tasks = t
@@ -7206,6 +7234,10 @@ fn init_gen_state(s: mut GenState, setup: own GenSetup, shared_templates: own Se
                         sched.refs_saved(pos.x, pos.z)
                     }
                     s.pending_refs_saved.clear()
+                    if not s.saved_carried.is_empty() {
+                        sched.restore_carried(s.saved_carried.copy())
+                        s.saved_carried = Map<i64, Carried>()
+                    }
                     sched.prioritize_chunks(s.urgent_wants)
                     sched.prioritize_forward_chunks(s.forward_wants)
                     s.sched = some(sched)
@@ -7236,7 +7268,48 @@ fn init_gen_state(s: mut GenState, setup: own GenSetup, shared_templates: own Se
     }
 }
 
+fn ensure_made(s: mut GenState) {
+    if s.made != none {
+        return
+    }
+    let setup = s.saved_setup.copy() else return
+    match setup_shared_data(setup, mut s.lines) {
+        ok(zip) => {
+            match Worker.new_shared(zip, setup) {
+                ok(first) => {
+                    var made = first
+                    for e in made.take_compile_lines() {
+                        s.lines.push(e.copy().on(gen_thread()))
+                    }
+                    if s.to_templates == none {
+                        s.to_templates = some(match s.saved_templates {
+                            some(link) => made.use_templates(link.share()),
+                            none => made.serve_templates(),
+                        })
+                    } else if let link = s.to_templates {
+                        _ = made.use_templates(link.share())
+                    }
+                    s.made = some(Shared(made))
+                    let tasks = Receiver<GenGiven>()
+                    s.to_tasks = some(tasks.sender())
+                    s.task_rx = some(tasks)
+                    var shared_ls: LightStates? = none
+                    if let ctx = s.context {
+                        shared_ls = ctx.value.light.copy()
+                    }
+                    s.light_states = some(shared_ls ?? LightStates.with_table(s.block_table()))
+                },
+                err(_) => {},
+            }
+        },
+        err(_) => {},
+    }
+}
+
 fn ensure_gen_workers(s: mut GenState, want: usize) {
+    if s.made == none and s.sched != none {
+        ensure_made(mut s)
+    }
     let target = want.min(s.workers)
     if s.workers_spawned >= target {
         return
@@ -7281,14 +7354,51 @@ fn can_release_gen(s: GenState) -> bool {
         return false
     }
     if let g = s.sched {
-        if g.chunk_jobs_out() != 0 or g.holds_any() or g.carried_count() != 0 {
+        if g.chunk_jobs_out() != 0 or g.holds_any() {
+            return false
+        }
+    }
+    return s.made != none or s.sched != none
+}
+
+fn can_release_made(s: GenState) -> bool {
+    if not can_settle(s) {
+        return false
+    }
+    if not s.want_queue.is_empty() or s.tasks_out != 0 {
+        return false
+    }
+    if s.changes.value.reloads != 0 or s.changes.value.retags != 0 or not s.changes.value.saved.is_empty() {
+        return false
+    }
+    if let g = s.sched {
+        if g.chunk_jobs_out() != 0 {
             return false
         }
     }
     return s.made != none
 }
 
+fn release_made(s: mut GenState) {
+    if let t = s.to_templates {
+        var to = t.share()
+        to.send(TemplateAsk.Forget)
+    }
+    s.to_io.send(Ask.Trim)
+    s.made = none
+    s.to_tasks = none
+    s.task_rx = none
+    s.workers_spawned = 0
+    s.light_states = none
+}
+
 fn release_gen_state(s: mut GenState) {
+    if let g = mut s.sched {
+        let c = g.take_carried()
+        if not c.is_empty() {
+            s.saved_carried = c
+        }
+    }
     if let t = s.to_templates {
         var to = t.share()
         to.send(TemplateAsk.Forget)
@@ -8097,6 +8207,13 @@ impl ChunkJobs {
         self.to_gen = some(g)
     }
 
+    /// Asks the IO thread to drop recent-chunk caches and trim thread-local slabs when idle.
+    pub fn trim_idle(mut self) {
+        if self.started > 0 {
+            self.to_asks.send(Ask.Trim)
+        }
+    }
+
     pub fn prioritize_chunk_wait(mut self, keys: own List<i64>) {
         let held = self.to_gen.take() else return
         var g = held
@@ -8110,7 +8227,6 @@ impl ChunkJobs {
         g.send(GenIn.ForwardChunks(keys))
         self.to_gen = some(g)
     }
-
     /// What the job says placed into the running level by a worker, waited for, as vanilla's
     /// commands place it on their tick (CAL-362); none where there's no generator, or it went
     /// away.
