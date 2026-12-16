@@ -5,7 +5,7 @@
 module server.watchdog
 
 import java.text.{format_fixed}
-import server.chunk_jobs.{GenDiag, GenSeqDiag}
+import server.chunk_jobs.{GenDiag, GenSeqDiag, IoDiag}
 import server.crash.{CrashReport, ReportKind, ServerNow, crash_file, system_details}
 import server.i18n.{log_watchdog_stop}
 import server.log.{Level, Log, Look}
@@ -34,8 +34,7 @@ pub enum Watch {
     Stop
 }
 
-/// How long the watchdog and the hang guard's responder wait for the dimensions' generators to say
-/// what they're working on, all of them together (CAL-1958).
+/// How long the watchdog and the hang guard's responder wait for all generator and IO replies.
 pub const GEN_DIAG_MS: u64 = 250
 
 /// Each started dimension's generator, asked what it's working on, all at once, and waited for
@@ -43,6 +42,7 @@ pub const GEN_DIAG_MS: u64 = 250
 pub struct GenAsks {
     names: List<String>
     replies: List<Receiver<GenSeqDiag>>
+    io_replies: List<Receiver<IoDiag>>
     began: Instant
     timeout_ns: u64
     at: usize = 0
@@ -53,11 +53,13 @@ impl GenAsks {
     pub fn new(probes: List<(String, GenDiag)>, timeout_ms: u64) -> GenAsks {
         var names = List<String>()
         var replies = List<Receiver<GenSeqDiag>>()
+        var io_replies = List<Receiver<IoDiag>>()
         for (dim, probe) in probes {
             names.push(dim.copy())
             replies.push(probe.ask())
+            io_replies.push(probe.ask_io())
         }
-        return GenAsks { names: names, replies: replies, began: unsafe { Instant.now() }, timeout_ns: timeout_ms * 1000000 }
+        return GenAsks { names: names, replies: replies, io_replies: io_replies, began: unsafe { Instant.now() }, timeout_ns: timeout_ms * 1000000 }
     }
 
     /// The next dimension, in order, and what its generator said, or why it said nothing: its
@@ -70,7 +72,8 @@ impl GenAsks {
         self.at += 1
         let spent = unsafe { Instant.now() }.nanos_since(self.began)
         let left = if spent < self.timeout_ns { self.timeout_ns - spent } else { 0 }
-        let said = match unsafe { self.replies[i].wait_for(left) } {
+        let replied = if left > 0 { unsafe { self.replies[i].wait_for(left) } } else { self.replies[i].next() }
+        let said = match replied {
             some(d) => gen_said(d),
             none => {
                 // Nothing came: either the time ran out, or its thread dropped the question,
@@ -82,16 +85,48 @@ impl GenAsks {
                 }
             },
         }
-        return some((self.names[i].copy(), said))
+        let io_spent = unsafe { Instant.now() }.nanos_since(self.began)
+        let io_left = self.timeout_ns.saturating_sub(io_spent)
+        let io = if io_left > 0 { unsafe { self.io_replies[i].wait_for(io_left) } } else { self.io_replies[i].next() }
+        let io_said = match io {
+            some(d) => "io=(queued={d.queued}, reads={d.reads}, writes={d.writes}, ready={d.ready}, encoding={d.encoding}, oldest_ready_write={d.oldest_write_ms}ms, sealed={d.sealed})",
+            none => String("io-unresponsive"),
+        }
+        return some((self.names[i].copy(), "{said}, {io_said}"))
     }
+}
+
+pub fn check_gen_diag_budget() {
+    var names = List<String>()
+    var replies = List<Receiver<GenSeqDiag>>()
+    var io_replies = List<Receiver<IoDiag>>()
+    var gen_senders = List<Sender<GenSeqDiag>>()
+    var io_senders = List<Sender<IoDiag>>()
+    for i in 0..3 {
+        let gen = Receiver<GenSeqDiag>()
+        let io = Receiver<IoDiag>()
+        gen_senders.push(gen.sender())
+        io_senders.push(io.sender())
+        replies.push(gen)
+        io_replies.push(io)
+        names.push("dimension-{i}")
+    }
+    var ready = io_senders[2].copy()
+    ready.send(IoDiag { queued: 42 })
+    let began = unsafe { Instant.now() }
+    var asks = GenAsks { names: names, replies: replies, io_replies: io_replies, began: began, timeout_ns: GEN_DIAG_MS * 1000000 }
+    assert(asks.next()!.1.contains("no answer"))
+    assert(asks.next()!.1.contains("io-unresponsive"))
+    assert(asks.next()!.1.contains("queued=42"))
+    assert(unsafe { Instant.now() }.nanos_since(began) < GEN_DIAG_MS * 3000000)
+    assert(gen_senders.len() == 3 and io_senders.len() == 3)
 }
 
 /// What a dimension's generator said it's working on, as the reports give it.
 fn gen_said(d: GenSeqDiag) -> String {
-    if not d.has_oldest {
-        return "oldest=none, asked={d.asked_len}"
-    }
-    return "oldest=(chunk=({d.chunk_x}, {d.chunk_z}), age={d.age_ms}ms), asked={d.asked_len}"
+    let kind = if d.oldest_init { "initialize_light" } else { "chunk" }
+    let oldest = if d.has_oldest { "(kind={kind}, chunk=({d.chunk_x}, {d.chunk_z}), age={d.age_ms}ms, seq={d.oldest_seq})" } else { String("none") }
+    return "oldest={oldest}, asked={d.asked_len}, next_seq={d.next_seq}, pending_seq={d.pending_seq}, done_seq={d.done_seq}"
 }
 
 /// What the server thread tells the hang guard's responder: each started dimension's generator,
@@ -203,6 +238,10 @@ fn answer(net: Net, conn: Conn, id: String, probes: List<(String, GenDiag)>) {
     net.flush()
 }
 
+pub fn performance_details(server: ServerNow) -> List<(String, String)> {
+    return [(String("Random tick rate"), server.tick_speed.copy()), (String("Level stats"), server.level_stats.copy())]
+}
+
 /// The watchdog, as `initServer` starts it where `max-tick-time` is more than 0.
 pub struct Watchdog {
     /// `max-tick-time`, in milliseconds.
@@ -268,7 +307,7 @@ impl Task for Watchdog {
                 for (k, v) in system_details(self.before_players, self.after_players, server, suppressed) {
                     report.system_detail(k.copy(), v.copy())
                 }
-                report.add_category(String("Performance stats"), [(String("Random tick rate"), server.tick_speed.copy())])
+                report.add_category(String("Performance stats"), performance_details(server))
                 var asks = GenAsks.new(probes, GEN_DIAG_MS)
                 var gen_details = List<(String, String)>()
                 while let line = asks.next() {
