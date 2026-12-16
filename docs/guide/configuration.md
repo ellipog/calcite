@@ -169,7 +169,9 @@ Calcite merges `assets/` from enabled plugins' bundles or source folders. If two
 
 ### The plugin directory
 
-`update --plugins` fetches a signed key list and index from a plugin directory. Three settings in `calcite.properties` pick which:
+`update --plugins` fetches a signed key list and index from a plugin directory. It updates installed `.calcite` bundles known to that index to newer approved releases, even if the server binary is current. It verifies the exact approved ID, version, and SHA-256 before installing. `--force` does not bypass approval. Plugin changes require a cold restart, which disconnects players. Scheduled updates never install plugins.
+
+Three settings in `calcite.properties` pick the directory:
 
 | Setting | Default | What it sets |
 | --- | --- | --- |
