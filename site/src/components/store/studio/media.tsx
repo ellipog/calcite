@@ -4,7 +4,7 @@
 // store card and page they make. Media belongs to the ID's owner, so it opens once a release of
 // the ID is approved. Alt text and refusal reasons are text; images load only from the service.
 
-import { useEffect, useRef, useState, type FormEvent, type PointerEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type PointerEvent } from 'react';
 import { fill } from '@/lib/i18n/store-en';
 import { ApiError } from '@/lib/store/admin';
 import { bannerOf, FOCUS_MAX, objectPosition } from '@/lib/store/listing';
@@ -21,6 +21,7 @@ import {
 	moved,
 	orderGallery,
 	removeMedia,
+	runCropSave,
 	saveCrop,
 	uploadMedia,
 	type MediaItem,
@@ -39,7 +40,7 @@ function useMedia(id: string, enabled: boolean): [MediaItem[] | null, string | n
 	const { version, fail } = useStudio();
 	const [media, setMedia] = useState<MediaItem[] | null>(null);
 	const [closed, setClosed] = useState<string | null>(null);
-	const load = async () => setMedia(await mediaOf(id));
+	const load = useCallback(async () => setMedia(await mediaOf(id)), [id]);
 	useEffect(() => {
 		if (!enabled) return;
 		let live = true;
@@ -120,28 +121,27 @@ function AddMedia({ id, kind, disabled, onDone }: { id: string; kind: MediaKind;
 function BannerCrop({ id, m, onDone }: { id: string; m: MediaItem; onDone: () => Promise<void> }) {
 	const { d } = useStore();
 	const s = d.studio;
-	const { token, run } = useStudio();
+	const { token, run, busy } = useStudio();
 	const [focus, setLocal] = useState(m.focus);
 	const [saved, setSaved] = useState(m.focus);
-	const [failed, setFailed] = useState(false);
+	const [failed, setFailed] = useState<number | null>(null);
+	const [retry, setRetry] = useState(0);
 	const axis = cropAxis(m.width, m.height);
 	const src = mediaSrc(m.url);
 	useEffect(() => {
-		if (focus === saved) return;
+		if (busy || focus === saved || focus === failed) return;
 		const wait = setTimeout(() => {
-			void run(async () => {
-				try {
-					await saveCrop(token, id, m.sha256, focus, setSaved);
-				} catch (e) {
-					setFailed(true);
-					throw e;
-				}
-				setFailed(false);
-				await onDone();
+			void runCropSave(run, () => saveCrop(token, id, m.sha256, focus, setSaved), onDone).then((result) => {
+				if (result === 'failed') setFailed(focus);
+				if (result === 'busy') setRetry((n) => n + 1);
 			});
 		}, 400);
 		return () => clearTimeout(wait);
-	}, [focus, saved, id, m.sha256, token, run, onDone]);
+	}, [busy, failed, focus, saved, id, m.sha256, token, run, onDone, retry]);
+	function changeFocus(next: number) {
+		setFailed(null);
+		setLocal(next);
+	}
 	function drag(e: PointerEvent<HTMLSpanElement>) {
 		if (!axis || !e.isPrimary || e.button !== 0) return;
 		const frame = e.currentTarget;
@@ -152,7 +152,7 @@ function BannerCrop({ id, m, onDone }: { id: string; m: MediaItem; onDone: () =>
 		const start = focus;
 		const from = axis === 'x' ? e.clientX : e.clientY;
 		frame.setPointerCapture(e.pointerId);
-		frame.onpointermove = (move) => setLocal(dragged(start, (axis === 'x' ? move.clientX : move.clientY) - from, extra));
+		frame.onpointermove = (move) => changeFocus(dragged(start, (axis === 'x' ? move.clientX : move.clientY) - from, extra));
 		frame.onlostpointercapture = () => {
 			frame.onpointermove = null;
 		};
@@ -161,7 +161,12 @@ function BannerCrop({ id, m, onDone }: { id: string; m: MediaItem; onDone: () =>
 		<div className="banner-crop">
 			<div className="section-head">
 				<h2>{s.banner}</h2>
-				<span role="status">{failed && focus !== saved ? s.unsaved : ''}</span>
+				<span role="status">{focus !== saved ? s.unsaved : ''}</span>
+				{focus !== saved && focus === failed && (
+					<button type="button" className="link" disabled={busy} onClick={() => setFailed(null)}>
+						{d.admin.retry}
+					</button>
+				)}
 			</div>
 			<span className="banner" data-crop={axis ?? undefined} onPointerDown={drag}>
 				{/* eslint-disable-next-line @next/next/no-img-element */}
@@ -170,7 +175,7 @@ function BannerCrop({ id, m, onDone }: { id: string; m: MediaItem; onDone: () =>
 			{axis && (
 				<label className="crop">
 					{s.position}
-					<input type="range" min={0} max={FOCUS_MAX} value={focus} onChange={(e) => setLocal(Number(e.target.value))} />
+					<input type="range" min={0} max={FOCUS_MAX} value={focus} onChange={(e) => changeFocus(Number(e.target.value))} />
 				</label>
 			)}
 		</div>

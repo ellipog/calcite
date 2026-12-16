@@ -45,6 +45,7 @@ import {
 	profileProblems,
 	projectsOf,
 	removeDraft,
+	runCropSave,
 	saveDraft,
 	saveCrop,
 	saveProfile,
@@ -203,6 +204,42 @@ test('a banner crop counts as saved only once the directory takes it', async () 
 	assert.equal(sent[0].init.method, 'PUT');
 	assert.equal(sent[0].init.body, JSON.stringify({ focus: 30 }));
 	assert.equal((sent[0].init.headers as Record<string, string>)['X-Form-Token'], 'tok');
+});
+
+test('a busy crop save does not send the discarded value and can save the latest value when free', async () => {
+	const sent = fake([{ changed: true }]);
+	const saved: number[] = [];
+	let reloads = 0;
+	const save = (focus: number) => () => saveCrop('tok', 'teacup', 'b'.repeat(64), focus, (f) => saved.push(f));
+	const reload = async () => { reloads++; };
+	assert.equal(await runCropSave(async () => false, save(30), reload), 'busy');
+	assert.deepEqual(saved, []);
+	assert.equal(sent.length, 0);
+	assert.equal(reloads, 0);
+	assert.equal(await runCropSave(async (action) => { await action(); return true; }, save(40), reload), 'saved');
+	assert.deepEqual(saved, [40]);
+	assert.equal(sent[0].init.body, JSON.stringify({ focus: 40 }));
+	assert.equal(reloads, 1);
+});
+
+test('a rejected crop save stays unsaved and the same value can be retried', async () => {
+	const saved: number[] = [];
+	const save = () => saveCrop('tok', 'teacup', 'b'.repeat(64), 30, (f) => saved.push(f));
+	const reload = async () => {};
+	const run = async (action: () => Promise<void>) => {
+		try {
+			await action();
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	fake([{ error: 'bad_request', message: 'No.' }], 400);
+	assert.equal(await runCropSave(run, save, reload), 'failed');
+	assert.deepEqual(saved, []);
+	fake([{ changed: true }]);
+	assert.equal(await runCropSave(run, save, reload), 'saved');
+	assert.deepEqual(saved, [30]);
 });
 
 test('the banner is cropped on the side its frame cuts, and a drag moves the crop across what is cut', async () => {
