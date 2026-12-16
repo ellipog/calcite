@@ -204,3 +204,22 @@ int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t 
 | `ops` | `u32` | The ops it covers, `1 << op` for each. Zero, or a bit for an op the provider doesn't have, returns `bad_argument`. |
 
 成功時は 0 を返します。
+
+## storage_claim
+
+名前付きの対象にネゴシエーション可能なストレージを提供します。ホストは空の対象名と予約名 `anvil`、`memory` を拒否します。旧式の `chunk_storage` の申請では、プロバイダーに固定されたワールドは開けません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 169 | 1.0 | global, ロード時のみ | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_storage_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t format, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `target` | `str` | ワールドが明示的に選択できる名前。 |
+| `format` | `u32` | 固定情報に記録される、ゼロ以外のストレージ形式バージョン。 |
+
+結果: [`handle:provider`](README.md#handles). ストレージインスタンスを開くときに使う申請。

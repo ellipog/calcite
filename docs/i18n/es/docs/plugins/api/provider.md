@@ -204,3 +204,22 @@ int32_t calcite_v1_provider_claim_ops(uint64_t ctx, uint64_t provider, uint32_t 
 | `ops` | `u32` | The ops it covers, `1 << op` for each. Zero, or a bit for an op the provider doesn't have, returns `bad_argument`. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## storage_claim
+
+Ofrece almacenamiento negociado para un destino con nombre. El host rechaza un destino vacío y los nombres reservados `anvil` y `memory`. Una declaración antigua de `chunk_storage` no puede abrir un mundo fijado a un proveedor.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 169 | 1.0 | global, solo durante la carga | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_storage_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t format, uint64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `target` | `str` | Nombre que un mundo puede seleccionar explícitamente. |
+| `format` | `u32` | Versión no nula del formato de almacenamiento registrado en la fijación. |
+
+Resultado: [`handle:provider`](README.md#handles). Declaración que se usa al abrir una instancia de almacenamiento.
