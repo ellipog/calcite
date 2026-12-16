@@ -79,7 +79,7 @@ import plugin.host.{BlockWrite, EntityDraws, LentWorlds, MobBlocks, MobCall, Mob
 import plugin.abi_v1.{BlockBox, BlockPos as PluginBlockPos}
 import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
-import plugin.isolation.{Clocked}
+import plugin.isolation.{Clocked, tick_cutoff_ns}
 import plugin.stats.{NO_PLUGIN, PluginRow, PluginTick, SLOT_COMMAND, SLOT_MOB_ACT, SLOT_MOB_GOAL, SLOT_MOB_SENSE, SLOT_RPC, SLOT_SUGGEST, slot_name as plugin_slot_name}
 import plugin.rpc_methods.{RpcMethod, error_data as rpc_error_data}
 import plugin.services.{mix as seed_mix}
@@ -12082,11 +12082,20 @@ impl Network {
     /// counts down. Then the levels settle, as vanilla's do while it waits for the next tick
     /// (D446). A stop that came in the tick stops the server once it's done (D432).
     pub fn tick(mut self, now: u64, budget: (Instant, u64)? = none) {
+        let cutoff = if self.link.replaying() { 0u64 } else if let d = self.driver.value {
+            if d.host.plugins.is_empty() { 0u64 } else if let (origin, deadline) = budget {
+                let period = self.tick_nanos()
+                if self.tick_rate.sprinting() { tick_cutoff_ns(period, period) } else {
+                    let elapsed = unsafe { Instant.now() }.nanos_since(origin)
+                    tick_cutoff_ns(period, deadline.saturating_sub(elapsed))
+                }
+            } else { 0u64 }
+        } else { 0u64 }
         self.unload_budget = if self.link.recording() or self.link.replaying() or self.world.settings.rig_gate { none } else { budget }
         self.plugin_between = self.plugins_pending()
         if let d = mut self.driver.value {
             d.host.tick_time(now)
-            d.host.new_tick()
+            d.host.new_tick(cutoff)
             d.host.start_service_tick(i64(self.ticks) + 1, self.world.game_time, self.clock.unix_ms)
         }
         if now >= self.net_count_until {
@@ -12110,6 +12119,9 @@ impl Network {
         self.dispatch_world_opens()
         self.record_starts()
         self.management_turn()
+        if cutoff != 0 {
+            if let d = mut self.driver.value { d.host.leave_tick() }
+        }
     }
 
     /// With `rig-gate` and `rig-unpaced`, whether the next tick starts as soon as the gate opens,
