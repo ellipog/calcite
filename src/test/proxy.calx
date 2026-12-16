@@ -382,6 +382,23 @@ fn inbound() {
         }
         check("{i.sound()} {i.keep_alives}", String("true [41]"), "the gate's copy at {cut}")
     }
+
+    // A modern handshake whose frame length begins `FE 01` isn't the old ping.
+    var host = String()
+    for _ in 0..246 {
+        host.push('a')
+    }
+    var codec = Codec.new()
+    let big = codec.encode(packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: host, port: 25565, intention: ClientIntent.Login }, State.Handshake))!
+    if big[0] != 0xFE or big[1] != 1 {
+        panic("the test handshake didn't start FE 01: {big[0]} {big[1]}")
+    }
+    var modern = Inbound.new()
+    modern.push(big)
+    check("{modern.legacy} {modern.broken} {modern.state} {modern.sound()}", String("false false Login true"), "a modern handshake starting FE 01")
+    var old = Inbound.new()
+    old.push([0xFEu8, 1])
+    check("{old.legacy} {old.sound()}", String("true false"), "an old ping stays legacy")
 }
 
 // The register the gate keeps carries the server's stream on: the client reads what the server
@@ -532,6 +549,7 @@ struct Run {
     pending_threshold: i32 = -1
     gate_client_reads: u64 = 0
     gate_local_reads: u64 = 0
+    closed: bool = false
 }
 
 impl Run {
@@ -555,6 +573,9 @@ impl Run {
         for e in events {
             if e == Event.Received(self.client) {
                 _ = self.codec.read_from(self.other, self.client)
+            }
+            if e == Event.Closed(self.client) {
+                self.closed = true
             }
         }
         loop {
@@ -758,6 +779,41 @@ fn through() {
     check("{run.got}", "[{ClientboundStartConfiguration.id(State.Play)}, {ClientboundKeepAlive.id(State.Configuration)}, {ClientboundSystemChat.id(State.Play)}]", "the client reads the new server")
     check("{server2.keep_alives}", String("[77, 5]"), "the new server reads the client, the half-sent frame finished")
     check("{run.gate.counts()}", String("(1, 0)"), "carried on")
+}
+
+// A client that sends more than the gate keeps for a waiting server is closed, not buffered
+// without bound while no server has taken it.
+fn waiting_cap() {
+    let gate_net = Net.new()!
+    var gate = Proxy.open(gate_net, String("127.0.0.1"), 0)!
+    gate.up = true
+    let other = Net.new()!
+    let client = other.connect(String("127.0.0.1"), gate.port)!
+    var run = Run { gate: gate, other: other, client: client, codec: Codec.new() }
+    let id = match run.wait_offer(String("the gate offered no client")) {
+        Offer.Client { id, .. } => id,
+        _ => panic("the gate offered no client"),
+    }
+    // `MOST_GIVEN`: the most the gate keeps for a server that hasn't taken the client yet.
+    let cap: usize = 65536
+    var at_cap = List<u8>()
+    at_cap.reserve(cap)
+    for _ in 0..cap {
+        at_cap.push(0u8)
+    }
+    run.gate.feed_client_chunk(id, at_cap)
+    for _ in 0..10 {
+        run.step(1)
+    }
+    check("{run.closed}", "false", "a client at the waiting limit stays open")
+    run.gate.feed_client_chunk(id, [0u8])
+    let began = unsafe { Instant.now() }
+    while not run.closed and unsafe { Instant.now() }.nanos_since(began) / 1000000 < 5000 {
+        run.step(5)
+    }
+    if not run.closed {
+        panic("a client past the waiting limit stayed open")
+    }
 }
 
 // Deterministic pseudo-random printable ASCII so zlib does not collapse large payloads below
@@ -1191,6 +1247,7 @@ pub fn main() {
     outbound()
     lines()
     through()
+    waiting_cap()
     bytes_across_shrink_and_handoff()
     println("ok")
 }
